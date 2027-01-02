@@ -202,6 +202,9 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// Whether the rail row holds guide rails or the centerline the walls follow
                 /// (#7754): an index into the sweep dialog's rail types, as Loft's.
                 rail_type: usize,
+                /// How the walls close at a sketch point among the sections (#26416): 0 pointed,
+                /// 1 tangent, as Loft's.
+                tip: usize,
                 /// How smoothly each end meets its section's extrusion or the face beside its
                 /// edges (#20545), [first, last].
                 continuity: [Continuity; 2],
@@ -372,6 +375,14 @@ pub(crate) fn loft_continuity_rows(host: &mut impl ToolBody, id: &str, continuit
     continuity_row_noted(host, "End continuity", &format!("{id}_cont1"), last, &offered, note);
 }
 
+/// How a Loft or Surface Loft closes at a sketch point, once one is among its sections, the
+/// first input (#12195).
+pub(crate) fn loft_tip_row(host: &mut impl ToolBody, id: &str, inputs: &[SelInput], tip: &mut usize) {
+    if inputs.first().is_some_and(|inp| inp.items.iter().any(|x| matches!(x, Sel::SketchPoint { .. }))) {
+        render(host, [Field::choice(&format!("{id}_tip"), "ui.loft_tip", tip, &["ui.loft_tip_pointed", "ui.loft_tip_tangent"])]);
+    }
+}
+
 /// The Surface Loft's "keep part between sections" rows (#36116): a toggle, and while it is on the
 /// two sections, counted from 1 for the user and stored from 0. `picks`, the section picks, bounds
 /// the steppers (each section is at least one pick); the command checks the real section count.
@@ -464,7 +475,7 @@ pub struct StoredSection {
 
 impl StoredSection {
     fn of(app: &SolveApp, sec: &solidcraft_engine::doc::SheetSection) -> Option<Self> {
-        if sec.body.is_some() || !sec.curves.is_empty() {
+        if sec.body.is_some() || sec.point.is_some() || !sec.curves.is_empty() {
             return None;
         }
         let sketch = sec.sketch.0;
@@ -834,7 +845,7 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
         }
         Surf::Loft { .. } => {
             let [rail, rail2] = crate::dialogs_sweep::rail_inputs(crate::dialogs_sweep::SURFACE_LOFT_RAIL_TIP);
-            vec![SelInput::new("Sections", PROFILES | CURVES | EDGES, true).chains().tip("ui.surface_loft_sections_tip"), rail, rail2]
+            vec![SelInput::new("Sections", PROFILES | CURVES | EDGES | POINTS, true).chains().tip("ui.surface_loft_sections_tip"), rail, rail2]
         }
         // The align points are optional: one each end leaves towards, for edges whose faces do not
         // say which way that is (#24876).
@@ -905,7 +916,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         },
         "surface.revolve" => Surf::Revolve { angle: "360 deg".into(), symmetric: false, axis: None },
         "surface.sweep" => Surf::Sweep(crate::dialogs_sweep::SweepOpts::default()),
-        "surface.loft" => Surf::Loft { rail_fit: 0, rail_type: 0, continuity: [Continuity::G0; 2], keep_between: None, stored: Vec::new() },
+        "surface.loft" => Surf::Loft { rail_fit: 0, rail_type: 0, tip: 0, continuity: [Continuity::G0; 2], keep_between: None, stored: Vec::new() },
         "surface.offset_curve" => {
             Surf::OffsetCurve(crate::dialogs_offset_curve::OffsetCurveOpts::new(crate::dialogs::length_default(&app.session, "5")))
         }
@@ -1276,7 +1287,8 @@ pub(crate) fn rows(
         Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, crate::dialogs_sweep::Picks { inputs, active, drafts }, "ss"),
         Surf::OffsetCurve(o) => enter |= crate::dialogs_offset_curve::rows(host, o),
         Surf::Helix(o) => enter |= crate::dialogs_helix::rows(host, o, inputs, active, drafts),
-        Surf::Loft { rail_fit, rail_type, continuity, keep_between, .. } => {
+        Surf::Loft { rail_fit, rail_type, tip, continuity, keep_between, .. } => {
+            loft_tip_row(host, "sl", inputs, tip);
             crate::dialogs_sweep::rail_type_row(host, "sl", rail_type);
             // A centerline carries the sections as they are: it has no fit.
             if !crate::dialogs_sweep::is_centerline(*rail_type) {
@@ -1950,7 +1962,7 @@ pub(crate) fn commands_in(
             crate::dialogs_sweep::params(app, opts, inputs, &mut p)?;
             ("surface.sweep", p)
         }
-        Surf::Loft { rail_fit, rail_type, continuity, keep_between, stored } => {
+        Surf::Loft { rail_fit, rail_type, tip, continuity, keep_between, stored } => {
             need(0, "the sections")?;
             // Each picked profile is a section, and so is each chain of picked curves (those of
             // one sketch that meet end to end), in the order of their first pick: two sections
@@ -1962,6 +1974,14 @@ pub(crate) fn commands_in(
                 sections.push(match section {
                     SurfaceSection::Stored(own) => own.section.clone(),
                     SurfaceSection::Profile { sketch, index } => json!({"sketch": sketch, "profiles": [index]}),
+                    SurfaceSection::Point { sketch, point } => {
+                        let mut section = json!({"sketch": sketch, "point": point});
+                        // Pointed is the command's default, and stays out of the parameters.
+                        if *tip == 1 {
+                            section["tip"] = json!("tangent");
+                        }
+                        section
+                    }
                     SurfaceSection::Chain(Chain::Sketch { sketch, ids }) => json!({"sketch": sketch, "curves": ids}),
                     SurfaceSection::Chain(Chain::Edges { body, points }) => {
                         json!({"body": body, "edges": points.into_iter().map(pt).collect::<Vec<_>>()})
@@ -1972,15 +1992,19 @@ pub(crate) fn commands_in(
                 return Err("pick at least two sections".into());
             }
             let count = sections.len();
+            let to_point = sections.iter().any(|s| s.get("point").is_some());
             let mut p = json!({ "sections": sections });
             let rails: Vec<&[Sel]> = (1..inputs.len()).map(|i| items(inputs, i)).collect();
             crate::dialogs_sweep::rail_params(app, *rail_fit, &rails, &mut p)?;
             // The rail row's one chain is the centerline the walls follow (#7754).
-            if crate::dialogs_sweep::is_centerline(*rail_type) {
-                // A loft along a centerline takes no connectors or end leaves, and the canvas
-                // offers no handles for them: the ones the dialog holds (an edited loft's, or
-                // ones dragged before the type was set) are left out, so the loft builds.
+            let centerline = crate::dialogs_sweep::is_centerline(*rail_type);
+            if centerline {
                 crate::dialogs_sweep::rails_as_centerline(&mut p)?;
+            }
+            if centerline || to_point {
+                // A loft along a centerline or to a sketch point (#26416) takes no connectors or
+                // end leaves, and the canvas offers no handles for them: the ones the dialog holds
+                // (an edited loft's, or ones dragged before) are left out, so the loft builds.
                 crate::loft_handles::no_shape_params(extra, &mut p);
             } else {
                 // Connectors and end leaves set with the canvas handles (#16528).
@@ -2901,6 +2925,8 @@ pub fn for_feature(
                 .flat_map(|sec| {
                     if let Some(body) = &sec.body {
                         sec.edges.iter().filter_map(|p| crate::dialogs::edge_sel_on(&app.session, Some(body), p.0)).collect()
+                    } else if let Some(point) = &sec.point {
+                        vec![Sel::SketchPoint { id: format!("{}:{point}", sec.sketch.0) }]
                     } else {
                         // Neither profiles nor curves: the section is the whole sketch.
                         let whole = sec.curves.is_empty().then_some(&ProfileSel::All);
@@ -2913,10 +2939,12 @@ pub fn for_feature(
             let fill = std::iter::once(picked).chain(crate::dialogs_sweep::rail_sels(rail_rows, s.active_sketch)).collect();
             let rail_type = crate::dialogs_sweep::rail_type_index(centerline.is_some());
             let stored = sections.iter().filter_map(|sec| StoredSection::of(app, sec)).collect();
+            let tangent = sections.iter().any(|sec| sec.point.is_some() && sec.tip == solidcraft_engine::doc::LoftTip::Tangent);
             (
                 Surf::Loft {
                     rail_fit: crate::dialogs_sweep::rail_fit_index(*rail_fit),
                     rail_type,
+                    tip: usize::from(tangent),
                     continuity: *continuity,
                     keep_between: *keep_between,
                     stored,

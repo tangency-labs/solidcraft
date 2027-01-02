@@ -109,6 +109,9 @@ fn feature_on(kind: &FeatureKind, hit: Hit<'_>) -> bool {
         FeatureKind::Loft { sections, .. } => {
             sections.iter().any(|s| s.point.as_deref().is_some_and(|point| hit(PickOn::SketchPoint { sketch: s.sketch.0, point })))
         }
+        FeatureKind::SurfaceLoft { sections, .. } => {
+            sections.iter().any(|s| s.point.as_deref().is_some_and(|point| hit(PickOn::SketchPoint { sketch: s.sketch.0, point })))
+        }
         FeatureKind::Align { from_frame, to_frame, .. } => from_frame.iter().chain(to_frame).any(|frame| match frame {
             AlignFrame::Origin { origin } => origin_on(origin, hit),
             AlignFrame::SketchPoint { sketch, point } => hit(PickOn::SketchPoint { sketch: sketch.0, point }),
@@ -165,8 +168,8 @@ mod tests {
     }
 
     /// What a command does not easily make: joints, motion links, a motion trace, the origins that
-    /// place a Combine's tool, a mirror plane, an annotation plane and a projection inside a
-    /// projection. Each holds point `p2` of sketch 3, and none of them point `p1`, nor `p2` of
+    /// place a Combine's tool, a surface loft's end, a mirror plane, an annotation plane and a
+    /// projection inside a projection. Each holds point `p2` of sketch 3, and none of them point `p1`, nor `p2` of
     /// another sketch.
     #[test]
     fn what_holds_a_sketch_point_by_its_id_is_named() {
@@ -210,6 +213,10 @@ mod tests {
         doc.add_feature(read(combine), Some("Fit")).unwrap();
         cases.push(("Fit", doc));
         let mut doc = Document::default();
+        let walls = json!({"type": "surface_loft", "sections": [{"sketch": 5, "curves": ["c1"]}, {"sketch": 3, "point": "p2"}]});
+        doc.add_feature(read(walls), Some("Walls")).unwrap();
+        cases.push(("Walls", doc));
+        let mut doc = Document::default();
         let nested = json!({"type": "intersection", "a": {"type": "origin"}, "b": {"type": "sketch_point", "sketch": 3, "point": "p2"}});
         let mut copy = solidcraft_sketch::Sketch::new();
         copy.links.push(read(json!({"id": "k1", "source": nested})));
@@ -235,7 +242,8 @@ mod tests {
         ),
         (
             "read by `feature_on`",
-            "FeatureKind.Hole.points SketchPoints.ids FeatureKind.Loft.sections LoftSection.point FeatureKind.Align.from_frame \
+            "FeatureKind.Hole.points SketchPoints.ids FeatureKind.Loft.sections LoftSection.point \
+             FeatureKind.SurfaceLoft.sections SheetSection.point FeatureKind.Align.from_frame \
              FeatureKind.Align.to_frame AlignFrame.Origin.origin AlignFrame.SketchPoint.point FeatureKind.Combine.placement \
              CombineConstraint.target CombineConstraint.tool FeatureKind.Sketch.sketch",
         ),
@@ -276,7 +284,7 @@ mod tests {
     /// `Walk`, a text called a point, and a text beside a sketch that is not called a curve. Read
     /// from the source as rustfmt leaves it, since the types do not say it themselves.
     fn places(source: &str) -> BTreeSet<String> {
-        const HOLDERS: [&str; 16] = [
+        const HOLDERS: [&str; 17] = [
             "JointOrigin",
             "Snap",
             "AxisRef",
@@ -286,6 +294,7 @@ mod tests {
             "Sketch",
             "SketchPoints",
             "LoftSection",
+            "SheetSection",
             "AlignFrame",
             "CombineConstraint",
             "CanvasAnchor",

@@ -4,9 +4,10 @@
 //! A Loft makes one section of profiles picked one after another in one sketch (#11720); a later
 //! return to that sketch is a section of its own, so a loft can go there and back (#8221); a
 //! sketch point and a flat body face are sections of their own. A Surface Loft makes a section of
-//! each profile and of each chain of picked curves or edges, in the order of its first pick; the
-//! profiles an edited one stores as one section (a whole sketch, #36436) stay one section. Both
-//! dialogs build their sections from [`solid`] and [`surface`], the same grouping the list shows.
+//! each profile, of each sketch point and of each chain of picked curves or edges, in the order of
+//! its first pick; the profiles an edited one stores as one section (a whole sketch, #36436) stay
+//! one section. Both dialogs build their sections from [`solid`] and [`surface`], the same grouping
+//! the list shows.
 //!
 //! With two or more sections the list shows one row a section, numbered in loft order, each with
 //! Move Up, and Reverse Order under them. Moving a section moves its picks together, so its
@@ -43,7 +44,7 @@ pub(crate) fn solid(picks: &[Sel]) -> Vec<Vec<usize>> {
     out.into_iter().map(|(_, held)| held).collect()
 }
 
-/// A Loft's sketch point pick `"<sketch>:<point>"`: its sketch and point.
+/// A Loft's or Surface Loft's sketch point pick `"<sketch>:<point>"`: its sketch and point.
 pub(crate) fn point_section(id: &str) -> Option<(u64, &str)> {
     id.split_once(':').and_then(|(sk, point)| Some((sk.parse::<u64>().ok()?, point)))
 }
@@ -56,13 +57,18 @@ pub(crate) enum SurfaceSection<'a> {
         sketch: u64,
         index: usize,
     },
+    /// A sketch point the walls close at (#26416).
+    Point {
+        sketch: u64,
+        point: &'a str,
+    },
     Chain(Chain),
 }
 
 /// The sections of a Surface Loft, each with its picks (indices into its picks), in loft order:
 /// each section of `stored` whose picks are there as they came back, then a section of each other
-/// profile and of each chain of curves or edges, at its first pick.
-pub(crate) fn surface<'a>(s: &Session, picks: &[Sel], stored: &'a [StoredSection]) -> Result<Vec<(SurfaceSection<'a>, Vec<usize>)>, String> {
+/// profile, of each sketch point and of each chain of curves or edges, at its first pick.
+pub(crate) fn surface<'a>(s: &Session, picks: &'a [Sel], stored: &'a [StoredSection]) -> Result<Vec<(SurfaceSection<'a>, Vec<usize>)>, String> {
     let lines: Vec<usize> = (0..picks.len()).filter(|&i| matches!(picks.get(i), Some(Sel::SketchCurve { .. } | Sel::Edge { .. }))).collect();
     let line_picks: Vec<Sel> = lines.iter().filter_map(|&i| picks.get(i).cloned()).collect();
     let mut chains: Vec<Option<(Chain, Vec<usize>)>> = crate::dialogs_surface::grouped(s, &line_picks)?
@@ -85,6 +91,11 @@ pub(crate) fn surface<'a>(s: &Session, picks: &[Sel], stored: &'a [StoredSection
         }
         match x {
             Sel::Profile { sketch, index } => out.push((SurfaceSection::Profile { sketch: *sketch, index: *index }, vec![i])),
+            Sel::SketchPoint { id } => {
+                if let Some((sketch, point)) = point_section(id) {
+                    out.push((SurfaceSection::Point { sketch, point }, vec![i]));
+                }
+            }
             Sel::SketchCurve { .. } | Sel::Edge { .. } => {
                 if let Some(Some((chain, held))) =
                     chains.iter_mut().find(|c| c.as_ref().is_some_and(|(_, held)| held.first() == Some(&i))).map(Option::take)
@@ -135,6 +146,7 @@ pub(crate) fn listed(s: &Session, kind: &Kind, picks: &[Sel]) -> Vec<Listed> {
                 let what = match &section {
                     SurfaceSection::Stored(own) => profiles(&sketch_name(own.sketch), own.picks.len()),
                     SurfaceSection::Profile { sketch, .. } => profiles(&sketch_name(*sketch), 1),
+                    SurfaceSection::Point { sketch, .. } => tr!("ui.loft_section_point", sketch = &sketch_name(*sketch)),
                     SurfaceSection::Chain(Chain::Sketch { sketch, ids }) => {
                         let (source, count) = (sketch_name(*sketch), ids.len().to_string());
                         if ids.len() == 1 {

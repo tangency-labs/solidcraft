@@ -625,9 +625,9 @@ fn wave(s: &mut Session) -> (String, Vec<String>) {
 }
 
 /// What holds one of the spline's points by its id from outside the sketch stops a rebuild that
-/// takes the point away, and is named: a To Object, a hole, a loft that ends at it, a construction
-/// point, a projection into another sketch, a joint origin, an Align and an image that follows the
-/// sketch. The design stays as it was. Held at the spline's end, which the rebuild keeps, they do
+/// takes the point away, and is named: a To Object, a hole, a loft or a surface loft that
+/// ends at it, a construction point, a projection into another sketch, a joint origin, an Align and
+/// an image that follows the sketch. The design stays as it was. Held at the spline's end, which the rebuild keeps, they do
 /// not stop it, and nothing fails after it.
 #[test]
 fn a_spline_point_used_outside_the_sketch_stops_the_rebuild_unless_it_stays() {
@@ -645,6 +645,7 @@ fn a_spline_point_used_outside_the_sketch_stops_the_rebuild_unless_it_stays() {
             }
             "Hole" => run(s, "solid.hole", json!({"sketch": side, "points": [point], "diameter": 3, "depth": 4, "name": user})),
             "Loft" => run(s, "solid.loft", json!({"sections": [{"sketch": "Base"}, at], "name": user})),
+            "Walls" => run(s, "surface.loft", json!({"sections": [{"sketch": "Base", "profiles": [0]}, at], "name": user})),
             "Pin" => run(s, "construct.point.vertex", json!({"point": at, "name": user})),
             "Copy" => {
                 run(s, "sketch.create", json!({"plane": "XZ", "name": user}));
@@ -660,7 +661,7 @@ fn a_spline_point_used_outside_the_sketch_stops_the_rebuild_unless_it_stays() {
         };
         user.to_string()
     };
-    for user in ["Post", "Hole", "Loft", "Pin", "Copy", "On", "Put", "Picture"] {
+    for user in ["Post", "Hole", "Loft", "Walls", "Pin", "Copy", "On", "Put", "Picture"] {
         let (mut s, side, id, points) = side_spline();
         let name = hold(&mut s, user, side, &points[20]);
         run(&mut s, "sketch.edit", json!({"sketch": side}));

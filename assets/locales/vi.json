@@ -13361,7 +13361,7 @@
   "ui.surface_loft_keep_from": "Từ mặt cắt",
   "ui.surface_loft_keep_to": "Đến mặt cắt",
   "ui.surface_loft_rail_tip": "Tùy chọn: một đường ray dẫn hướng, chọn các đường cong theo thứ tự từ mặt cắt đầu đến mặt cắt cuối. Đường ray phải chạm mọi mặt cắt, và các đường cong có thể nằm trong nhiều phác thảo hoặc là các cạnh của một vật thể. Khi có đường ray, mọi mặt cắt phải lấy từ phác thảo và cả hai đầu phải giữ ở Vị trí (G0). Khi loại đường ray là Đường tâm, đây là đường dẫn duy nhất mà mặt cong đi theo: nó không cần chạm các mặt cắt, và các mặt cắt phải kín và lấy từ phác thảo phẳng.",
-  "ui.surface_loft_sections_tip": "Hai mặt cắt trở lên, theo thứ tự mặt cong đi qua: biên dạng phác thảo, chuỗi đường cong phác thảo hoặc chuỗi cạnh của thân khối. Tất cả phải cùng hở hoặc cùng kín.",
+  "ui.surface_loft_sections_tip": "Hai mặt cắt trở lên, theo thứ tự mặt cong đi qua: biên dạng phác thảo, chuỗi đường cong phác thảo hoặc chuỗi cạnh của thân khối. Tất cả phải cùng hở hoặc cùng kín. Mặt cắt đầu hoặc cuối có thể là một điểm phác thảo, nơi mặt cong khép lại; khi đó các mặt cắt khác phải kín và thuộc phác thảo phẳng.",
   "ui.surface_sweep_profile_tip": "Biên dạng hoặc đường cong của một phác thảo, hoặc các cạnh của thân khối cùng nằm quanh một mặt phẳng. Mặt cong đi theo các cạnh khi thân khối thay đổi.",
   "ui.surface_types": "Loại bề mặt",
   "ui.surface_types_area": "Diện tích {area}",

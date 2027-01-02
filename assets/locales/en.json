@@ -13356,7 +13356,7 @@
   "ui.surface_loft_keep_from": "From section",
   "ui.surface_loft_keep_to": "To section",
   "ui.surface_loft_rail_tip": "Optional: a guide rail, its curves picked in order from the first section to the last. It must touch every section, and its curves can be in several sketches or be edges of a body. With rails, every section must come from a sketch and both ends must stay at Position (G0). When Rail Type is Centerline, this is the one path the surface follows instead: it need not touch the sections, which must be closed and from flat sketches.",
-  "ui.surface_loft_sections_tip": "Two or more sections, in the order the surface runs through them: sketch profiles, chains of sketch curves, or chains of a body's edges. They must be all open or all closed.",
+  "ui.surface_loft_sections_tip": "Two or more sections, in the order the surface runs through them: sketch profiles, chains of sketch curves, or chains of a body's edges. They must be all open or all closed. The first or the last can be a sketch point, where the surface closes; the other sections must then be closed and from flat sketches.",
   "ui.surface_sweep_profile_tip": "Profiles or curves of one sketch, or edges of a body that all lie round one flat face. The sweep follows the edges when the body changes.",
   "ui.surface_types": "Surface types",
   "ui.surface_types_area": "Area {area}",

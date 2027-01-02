@@ -13350,7 +13350,7 @@
   "ui.surface_loft_keep_from": "Von Querschnitt",
   "ui.surface_loft_keep_to": "Bis Querschnitt",
   "ui.surface_loft_rail_tip": "Optional: eine Leitkurve, deren Kurven der Reihe nach vom ersten bis zum letzten Querschnitt ausgewählt werden. Sie muss jeden Querschnitt berühren, und ihre Kurven können in mehreren Skizzen liegen oder Kanten eines Körpers sein. Mit Leitkurven muss jeder Querschnitt aus einer Skizze stammen, und beide Enden müssen auf Position (G0) bleiben. Ist als Leitkurventyp die Mittellinie gewählt, ist dies stattdessen der eine Pfad, dem die Fläche folgt: Er muss die Querschnitte nicht berühren; diese müssen geschlossen sein und aus ebenen Skizzen stammen.",
-  "ui.surface_loft_sections_tip": "Zwei oder mehr Querschnitte in der Reihenfolge, in der die Fläche sie durchläuft: Skizzenprofile, Ketten von Skizzenkurven oder Ketten von Körperkanten. Alle müssen offen oder alle geschlossen sein.",
+  "ui.surface_loft_sections_tip": "Zwei oder mehr Querschnitte in der Reihenfolge, in der die Fläche sie durchläuft: Skizzenprofile, Ketten von Skizzenkurven oder Ketten von Körperkanten. Alle müssen offen oder alle geschlossen sein. Der erste oder letzte kann ein Skizzenpunkt sein, in dem sich die Fläche schließt; die übrigen müssen dann geschlossen sein und aus ebenen Skizzen stammen.",
   "ui.surface_sweep_profile_tip": "Profile oder Kurven einer Skizze oder Körperkanten, die alle um eine ebene Fläche liegen. Die Fläche folgt den Kanten, wenn sich der Körper ändert.",
   "ui.surface_types": "Flächentypen",
   "ui.surface_types_area": "Fläche {area}",

@@ -606,9 +606,23 @@ fn surface_loft_contract_and_reply() {
         loft(json!({"keep_between": [0, 1]})),
         loft_of(json!({"sketch": 1, "profiles": [0]})),
         loft_of(json!({"body": "Box", "edges": [[0, 0, 10], {"x": 1, "y": 0, "z": 10}]})),
+        loft_of(json!({"sketch": "Tip", "point": "apex"})),
+        loft_of(json!({"sketch": "Tip", "point": "apex", "tip": "Tangent"})),
     ] {
         assert!(conforms(schema, schema, &p), "{p} doesn't match {schema}");
+        assert!(crate::schema::issues("surface.loft", &p).is_empty(), "{p}");
     }
+    for p in [
+        loft_of(json!({"sketch": "Tip", "point": 5})),
+        loft_of(json!({"sketch": "Tip", "point": "apex", "curves": ["a"]})),
+        loft_of(json!({"sketch": "A", "curves": ["a"], "tip": "tangent"})),
+    ] {
+        assert!(!conforms(schema, schema, &p), "{p} matches");
+        assert!(!crate::schema::issues("surface.loft", &p).is_empty(), "{p}");
+    }
+    // `conforms` leaves `pattern` out, which is what holds the tip's names.
+    let p = loft_of(json!({"sketch": "Tip", "point": "apex", "tip": "round"}));
+    assert!(!crate::schema::issues("surface.loft", &p).is_empty(), "{p}");
     let replies = output_schema_for::<FeatureResult>();
     let replies = replies.as_value();
     let r = two_lines(ParamCheck::Off).execute("surface.loft", &loft(json!({"body_name": "Skin"}))).unwrap_or_else(|e| panic!("{e}"));
