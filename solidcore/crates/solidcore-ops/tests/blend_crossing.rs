@@ -1186,45 +1186,40 @@ fn rounds_either_side_of_a_notch_in_one_chamfered_edge_build() {
     }
 }
 
-/// SolidCraft #25137: the lower edge of the notch's -X side chamfer in [`chamfered_notch`]
-/// (gap 4.8, so the notch is 2.4 deep), at x = -2.4, z = 23, y from 17.6 to 20, rounded alone.
+/// SolidCraft #25137: the lower edge of the notch's side chamfer in [`chamfered_notch`] (gap 4.8,
+/// so the notch is 2.4 deep), at x = -2.4 or 2.4, z = 23, y from 17.6 to 20, rounded alone.
 ///
-/// At the notch's inner corner (y = 17.6) the side runs into the notch's back: above the edge
-/// into the back chamfer, y = 17.6 - 2 (z - 23), and below it into the back wall, y = 17.6,
-/// square to the edge. The round ends on both, each on its own side of the edge, as the side
-/// it is taken from does. At the outer end it ends on the outer chamfer, y = 20 - 2 (z - 23),
-/// above the edge and on the block's side, y = 20, below it. So with `w = z - 23` the round is
-/// `(20 - 2 w) - (17.6 - 2 w) = 2.4` long at every height `w > 0` and `20 - 17.6 = 2.4` at
-/// every `w < 0`: it takes off its whole section, `r^2 (tan(phi / 2) - phi / 2)` with
-/// `phi = atan 2`, over 2.4. That is 0.0386758 at R0.5, 0.1547031 at R1 and 0.5012381 at R1.8.
+/// In the section (`w = z - 23`) each end lies on two faces that meet at the edge's vertex, and
+/// the round ends on both (#43468). The inner end is the back chamfer, y = 17.6 - 2 w, above the
+/// edge and the notch's back wall, y = 17.6, below it; the outer end the outer chamfer,
+/// y = 20 - 2 w, above and the block's side, y = 20, below. So the round is 2.4 long at every
+/// height and takes its section over 2.4, on either side of the notch.
 ///
-/// (It was closed on the back chamfer's plane alone before, carried on below the edge across
-/// the wall, which left a wedge standing in the corner, 0.0739426 at R1.8. That plane cut the
-/// wall's rail back by `r (sqrt 5 - 1)`, all of it from R1.9416408 on, so R1.95, R2 and R2.1
-/// were refused. The back wall doesn't cut it back, and they build.)
+/// (The inner end was closed on one of its two faces, which one by the order of the vertex's
+/// edges, so the two sides differed. At x = -2.4 it was the back chamfer carried on below the
+/// edge, which left a sliver on the wall, 0.0739426 at R1.8, and refused R2 and R2.1, as that
+/// end used up the wall's whole edge from 2.4 / (sqrt 5 - 1) = 1.9416408 on.)
 #[test]
-#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
-fn a_round_on_a_notch_sides_chamfered_lower_edge_alone_ends_on_the_notchs_back() {
+fn a_round_on_a_notch_sides_chamfered_lower_edge_alone_ends_on_both_faces_either_side() {
     all_fixes();
     let part = chamfered_notch(4.8);
     let before = volume(&part);
-    let edge = edge_at(&part, [-2.4, 18.8, 23.0]);
-    let takes = |r: f64| {
-        let half = (5.0_f64.sqrt() - 1.0) / 2.0; // tan(atan(2) / 2)
-        2.4 * r * r * (half - det::atan(2.0) / 2.0)
-    };
-    assert!((takes(1.8) - 0.501_238_082).abs() < 1e-8, "{}", takes(1.8));
-    for r in [0.5, 1.0, 1.8, 1.95, 2.0, 2.1] {
-        let c = part.copy().unwrap();
-        blend(&c, Blend::Round, &[edge], &[r], &[], Corners::Filled)
-            .unwrap_or_else(|e| panic!("R{r}: {e:?}"));
-        assert!(c.check(CheckLevel::All).unwrap().is_valid(), "R{r}");
-        let took = before - volume(&c);
-        assert!(
-            (took - takes(r)).abs() < 1e-6,
-            "R{r}: took {took}, want {}",
-            takes(r)
-        );
+    for x in [-2.4, 2.4] {
+        let edge = edge_at(&part, [x, 18.8, 23.0]);
+        for r in [0.5, 1.0, 1.8, 1.95, 2.0, 2.1] {
+            let c = part.copy().unwrap();
+            blend(&c, Blend::Round, &[edge], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("x {x} R{r}: {e:?}"));
+            assert!(c.check(CheckLevel::All).unwrap().is_valid(), "x {x} R{r}");
+            let section =
+                round_off_chamfer_lower_edge(r, 2.0) - round_off_chamfer_lower_edge(r, 1.0);
+            let took = before - volume(&c);
+            let want = 2.4 * section;
+            assert!(
+                (took - want).abs() < 1e-6,
+                "x {x} R{r}: took {took}, want {want}"
+            );
+        }
     }
 }
 

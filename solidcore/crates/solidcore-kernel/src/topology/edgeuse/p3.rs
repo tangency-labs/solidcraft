@@ -3036,6 +3036,13 @@ fn are_very_long(knots: &[usize]) -> bool {
 /// Nor is `B` bisected where the trim is sampled as far from the edge curve as `upstream`
 /// (`sampled_trim_gap`, #20170) and twice either distance is past the B-rep check's limit:
 /// `upstream` is the raise. Only past the record limit (below) is a `B` asked for there.
+/// Under that limit, where the trim is seen at samples as far off as `upstream`, up to the
+/// rounding of the points, and that rounding is at most half of `upstream` (`trim_seen_as_far`),
+/// `B` is bisected only until it is at most twice `upstream` (#43919): from there down to the
+/// distance seen, the raise is `upstream`. Pieces farther off than twice `upstream` are cut as
+/// before, so a larger `B` is the same one; but the bisection no longer runs out of pieces below a
+/// distance the trim is seen at, which left it with the loose bound of those still open and raised
+/// the edge to that.
 ///
 /// [`GapEnclosure::keeps_raise`]: crate::query::curve_surface_gap::GapEnclosure::keeps_raise
 ///
@@ -3137,6 +3144,15 @@ pub fn trim_raise_distance(
             // (not sampled, or an evaluation not ported: bounded as before)
             Ok(None) | Err(_) => false,
         };
+    // (#43919: under that limit, where the trim is seen as far from the curve as `upstream`, no
+    // bound lowers the raise either, and all it is asked is whether it is above twice `upstream`:
+    // a piece at most that is not cut. A sample, no proof: it only decides how far the bisection
+    // goes. What it returns is a bound either way, but where a `budget` runs out before a gap
+    // past twice `upstream` is met: nothing is enclosed then, and `upstream` is the raise)
+    let twice = known.is_none()
+        && within_edge_tolerance_limit(b, 2.0 * upstream)
+        && trim_seen_as_far(k, b, eu, trim, upstream)?;
+    let enough = if twice { 2.0 * upstream } else { 0.5 * tol };
     let bound_at = |enough| match trim.kind() {
         CurveKind::Line(line) => line_trim_bound(k, b, eu, line, fit, [enough, over]),
         _ => trim_deviation_bound(k, b, eu, trim, fit, [enough, over], budget),
@@ -3151,7 +3167,7 @@ pub fn trim_raise_distance(
     let bound = if known.is_some() || seen {
         None
     } else {
-        bound_at(0.5 * tol)?
+        bound_at(enough)?
     };
     let distance = match bound.filter(|bound| bound.is_finite()) {
         Some(bound) if bound > 2.0 * upstream && within_edge_tolerance_limit(b, bound) => {
@@ -3351,8 +3367,8 @@ const TRIM_GAP_STEPS: usize = 6;
 /// samples), and the distance between the trim's image and the curve at the interval's two ends
 /// (an image that stops short of an end). For "Certify geometry" off ([`sampled_trim_raise_distance`]
 /// and `keep_trim_covered`, `topology::face::p2`), and for [`trim_raise_distance`] to tell that no
-/// bound lowers a raise. `None` without an edge, face, surface or curve,
-/// where the trim's interval does not hold the edge's, or where an evaluation fails.
+/// bound lowers a raise, or how far to bisect ([`trim_seen_as_far`]). `None` without an edge, face,
+/// surface or curve, where the trim's interval does not hold the edge's, or where an evaluation fails.
 ///
 /// # Errors
 ///
@@ -3364,6 +3380,45 @@ pub(crate) fn sampled_trim_gap(
     trim: &Curve,
 ) -> Result<Option<f64>> {
     Ok(sampled_trim_gap_parts(k, b, eu, trim)?.map(|(along, ends)| along.max(ends)))
+}
+
+/// Not upstream: whether `trim`, a UV trim of `eu`, is seen ([`sampled_trim_gap`]) at least
+/// `distance` from its edge, up to the rounding of the points both are measured between
+/// ([`GAP_ROUNDING`] of the largest coordinate of the edge curve's two ends). A sample, no
+/// proof. False where the trim is not sampled, or an evaluation is not ported, and where
+/// `distance` is within twice that rounding: far from the origin, a trim on its edge would be
+/// seen that far off too.
+///
+/// [`GAP_ROUNDING`]: crate::query::curve_surface_gap::GAP_ROUNDING
+///
+/// # Errors
+///
+/// The kernel's cancelled status; [`SolidError::NotFound`] for a dangling id.
+fn trim_seen_as_far(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+    trim: &Curve,
+    distance: f64,
+) -> Result<bool> {
+    use crate::query::curve_surface_gap::GAP_ROUNDING;
+    let gap = match sampled_trim_gap(k, b, eu, trim) {
+        Ok(Some(gap)) => gap,
+        Err(err) if err.is_cancelled() => return Err(err),
+        Ok(None) | Err(_) => return Ok(false),
+    };
+    let Some(e) = edge(b, eu)? else {
+        return Ok(false);
+    };
+    let rec = b.edge(e)?;
+    let mut size = 0.0_f64;
+    for t in [rec.interval.min(), rec.interval.max()] {
+        if let Some(Ok(p)) = rec.curve.as_ref().map(|curve| curve.evaluate_point(k, t)) {
+            size = size.max(p.x.abs()).max(p.y.abs()).max(p.z.abs());
+        }
+    }
+    let rounding = GAP_ROUNDING * size;
+    Ok(distance >= 2.0 * rounding && gap + rounding >= distance)
 }
 
 /// Not upstream: [`sampled_trim_gap`] in its two parts: the largest distance seen along the
@@ -7395,6 +7450,93 @@ mod tests {
                 "{raise:e} {expected:e}"
             );
         }
+    }
+
+    /// The pieces the raise of an edge arched `height` off its trim cuts, and those the whole
+    /// bisection cuts, where the drop reported `upstream`. The raise is the one the whole
+    /// bisection decides, bit for bit.
+    fn arched_trim_pieces(height: f64, upstream: f64) -> (u64, u64) {
+        let (k, mut b, _, eu, trim) = box_with_arched_edge(height);
+        let raise = trim_raise_distance(&k, &mut b, eu, &trim, upstream).unwrap();
+        let pieces = k.work_counters.trim_bisection_pieces();
+        let bound = bisected(&k, &mut b, eu, &trim, upstream);
+        let whole = k.work_counters.trim_bisection_pieces() - pieces;
+        let expected = bisected_raise(&k, &mut b, eu, bound, upstream);
+        assert_eq!(
+            raise.to_bits(),
+            expected.to_bits(),
+            "{raise:e} {expected:e}"
+        );
+        (pieces, whole)
+    }
+
+    /// The B-rep check's edge tolerance limit of the box, and the distance below which the
+    /// bisection of its arched edge tells no two bounds apart.
+    fn arched_trim_scales() -> (f64, f64) {
+        let (k, mut b, e, _, _) = box_with_arched_edge(1e-3);
+        let limit = crate::geom::tol::LARGE_SMALL_SIZE_RATIO * b.tolerance();
+        (
+            limit,
+            TRIM_BOUND_FLOOR * fit_tolerance(&k, &mut b, e).unwrap(),
+        )
+    }
+
+    /// #43919: where the trim is seen as far off as the drop reports, up to the rounding of the
+    /// points, the trim is cut only until each piece is shown at most twice that far off: no
+    /// bound below it changes the raise.
+    #[test]
+    fn a_trim_seen_as_far_off_as_the_drop_is_cut_only_as_far_as_its_raise_needs() {
+        let (limit, _) = arched_trim_scales();
+        for height in [0.4 * limit, 0.05 * limit] {
+            for upstream in [height, height + 4.0 * f64::EPSILON] {
+                let (pieces, whole) = arched_trim_pieces(height, upstream);
+                assert!(pieces < whole, "{upstream:e}: {pieces} of {whole} pieces");
+            }
+        }
+    }
+
+    /// #43919: where the drop reports a distance the trim is not seen at, be it by a ten-millionth
+    /// of it, a bound could lower the raise: the trim is cut as finely as the whole bisection
+    /// cuts it.
+    #[test]
+    fn a_trim_seen_nearer_than_the_drop_is_cut_as_finely_as_before() {
+        let (limit, floor) = arched_trim_scales();
+        for over in [0.4e-7 * limit, 2.0 * floor, 0.05 * limit] {
+            let (pieces, whole) = arched_trim_pieces(0.4 * limit, 0.4 * limit + over);
+            assert_eq!(pieces, whole, "{over:e}");
+        }
+    }
+
+    /// #43919: a distance within the rounding of the points is not seen: a trim on its edge would
+    /// pass for one that far off. One of four times the rounding is seen, where the trim is as
+    /// far off.
+    #[test]
+    fn a_trim_is_not_seen_as_far_off_as_the_rounding_of_its_points() {
+        use crate::query::curve_surface_gap::GAP_ROUNDING;
+        let (k, b, e, eu, on_it) = box_with_arched_edge(0.0);
+        let rec = b.edge(e).unwrap();
+        let mut size = 0.0_f64;
+        for t in [rec.interval.min(), rec.interval.max()] {
+            let p = rec.curve.as_ref().unwrap().evaluate_point(&k, t).unwrap();
+            size = size.max(p.x.abs()).max(p.y.abs()).max(p.z.abs());
+        }
+        let rounding = GAP_ROUNDING * size;
+        for times in [0.5, 1.0, 1.9, 4.0] {
+            let seen = trim_seen_as_far(&k, &b, eu, &on_it, times * rounding).unwrap();
+            assert!(!seen, "{times} times the rounding");
+        }
+        let (k, b, _, eu, off_it) = box_with_arched_edge(4.0 * rounding);
+        assert!(trim_seen_as_far(&k, &b, eu, &off_it, 4.0 * rounding).unwrap());
+    }
+
+    /// #43919: where the trim is more than twice as far off as the drop reports, the bound raises
+    /// the edge further. Only pieces shown within twice that distance are cut less: the farthest
+    /// one, and with it the raise, is worked out as finely as before.
+    #[test]
+    fn a_trim_farther_off_than_twice_the_drop_is_raised_to_the_same_bound() {
+        let (limit, _) = arched_trim_scales();
+        let (pieces, whole) = arched_trim_pieces(0.4 * limit, 0.15 * limit);
+        assert!(pieces < whole, "{pieces} of {whole} pieces");
     }
 
     /// While a file's import sews its faces, only long edges are raised by a sampled

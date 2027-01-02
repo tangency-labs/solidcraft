@@ -15,6 +15,7 @@ use solidcraft_sketch::{
     intersections_within, touches_by_corner,
 };
 
+use super::optional_flag;
 use super::sketch::{add_c, coincident_points, dof_now, edit, ids_of, line_or_axis_ref, mark_construction, measured_now, solve_current, unsolved};
 use super::sketch_cut_notes as cut_notes;
 use super::sketch_store;
@@ -7192,7 +7193,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let expression = if value > 0.0 { expression } else { format!("-({})", solidcraft_doc::expr::without_formula_marker(&expression)) };
     let d0 = if bool_(p, "flip").unwrap_or(false) { -value } else { value };
     let side = p.get("side").and_then(vec2);
-    let use_chain = bool_(p, "chain").unwrap_or(true);
+    let use_chain = optional_flag(p, "chain", true, cmd)?;
     // Both sides at once: `symmetric` is
     // one distance applied each way, `distance2` is an independent distance the other way.
     let symmetric = match str_(p, "direction").map(str::to_ascii_lowercase).as_deref() {
@@ -8410,7 +8411,7 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
         None => 0.0,
         Some(v) => v.as_f64().filter(|z| z.is_finite() && z.abs() <= 1e6).ok_or_else(|| bad(cmd, "`z` must be a distance in mm"))?,
     };
-    let rotate_constraints = bool_(p, "rotate_constraints").unwrap_or(true);
+    let rotate_constraints = optional_flag(p, "rotate_constraints", true, cmd)?;
     let state = if s.sheet_sketching() {
         None
     } else {
