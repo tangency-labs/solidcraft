@@ -27,6 +27,9 @@ pub const PAIRING_SMOOTH: f64 = 0.5;
 /// A section plane must cross the chain at least this steeply (sin 30 degrees) to set how a
 /// side leaves: flatter, the side leaves square to the chain.
 pub const SECTION_ACROSS: f64 = 0.5;
+/// How far from its ends, in gaps, a section plane turns from square to the spine to square to each
+/// side's own chain ([`Pairing::square_at_ends`]).
+pub const END_REACH: f64 = 1.0;
 /// How far a square partner's chord may lean off square to either chain's own direction, as the
 /// sine of the angle (45 degrees): a chord running nearer along a chain than across it pairs
 /// nothing.
@@ -202,10 +205,6 @@ pub fn square_pairing(a: &[Vec3], b: &[Vec3]) -> Option<Pairing> {
     if run_in + run_out >= total {
         return None;
     }
-    let ease = |x: f64| {
-        let x = x.clamp(0.0, 1.0);
-        x * x * (3.0 - 2.0 * x)
-    };
     let swing = |x: f64, run: f64| if run > 0.0 { ease(x / run) } else { 1.0 };
     let cell = total / PAIRING_CELLS as f64;
     let leads: Vec<f64> = (0..=PAIRING_CELLS)
@@ -280,6 +279,8 @@ pub fn square_pairing(a: &[Vec3], b: &[Vec3]) -> Option<Pairing> {
         lengths: [la, lb],
         along: [sa, sb],
         directions: [da, db],
+        own: [true_at_ends(ua)?, true_at_ends(ub)?],
+        end_reach: END_REACH * gap,
     })
 }
 
@@ -287,7 +288,8 @@ pub fn square_pairing(a: &[Vec3], b: &[Vec3]) -> Option<Pairing> {
 /// the first at equal steps `cell` of their mean arclength, and the pairing's `measure` there: the
 /// longer of the two chains' steps, summed. Stations even in that measure space neither chain
 /// wider than the even spacing. With the chains' `lengths`, their points' arclengths (`along`) and
-/// directions there, each scaled by its chain's share of the spine.
+/// directions there, each scaled by its chain's share of the spine (`directions`) and as the chain
+/// itself runs (`own`), and how far from an end its own direction counts (`end_reach`).
 #[derive(Clone, Debug)]
 pub struct Pairing {
     cell: f64,
@@ -296,6 +298,8 @@ pub struct Pairing {
     lengths: [f64; 2],
     along: [Vec<f64>; 2],
     directions: [Vec<Vec3>; 2],
+    own: [Vec<Vec3>; 2],
+    end_reach: f64,
 }
 
 impl Pairing {
@@ -345,6 +349,26 @@ impl Pairing {
             spine.push((point_at(da, sa, s)? + point_at(db, sb, t)?).normalized()?);
         }
         Some((out, spine))
+    }
+
+    /// What each side's section plane runs square to at `pairs` with the spines `spine`
+    /// ([`Self::pairs`]): the spine, turning to the side's own chain over the last [`END_REACH`]
+    /// gaps to an end. The spine there says how the chains turn on this side of the end, and a
+    /// blend that carries on past it has only the end in common.
+    #[must_use]
+    pub fn square_at_ends(&self, pairs: &[[f64; 2]], spine: &[Vec3]) -> Option<Vec<[Vec3; 2]>> {
+        let side = |k: usize, at: &[f64; 2], spine: Vec3| -> Option<Vec3> {
+            let length = *self.lengths.get(k)?;
+            let s = at.get(k)? * length;
+            let own = point_at(self.own.get(k)?, self.along.get(k)?, s)?.normalized()?;
+            let share = ease(s.min(length - s) / self.end_reach);
+            (own * (1.0 - share) + spine * share).normalized()
+        };
+        pairs
+            .iter()
+            .zip(spine)
+            .map(|(at, spine)| Some([side(0, at, *spine)?, side(1, at, *spine)?]))
+            .collect()
     }
 
     /// The fraction of the measure where chain `side` (0: the first, 1: the second) reaches
@@ -416,6 +440,23 @@ fn turning_rates(d: &[Vec3], at: &[f64]) -> Option<Vec<f64>> {
             })
         })
         .collect()
+}
+
+/// 0 up to `x` = 0, 1 from `x` = 1, and level at both.
+fn ease(x: f64) -> f64 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// The directions `d` of a chain's points, each read across its neighbours, with the first and last
+/// made the chain's own at its ends: those are read along one chord, whose middle runs that way, so
+/// the chain at its end runs as the point beside it mirrored in that chord.
+fn true_at_ends(mut d: Vec<Vec3>) -> Option<Vec<Vec3>> {
+    let mirrored = |d: Vec3, chord: Vec3| chord * (2.0 * d.dot(chord)) - d;
+    let first = mirrored(*d.get(1)?, *d.first()?);
+    let last = mirrored(*d.get(d.len().checked_sub(2)?)?, *d.last()?);
+    (*d.first_mut()?, *d.last_mut()?) = (first, last);
+    Some(d)
 }
 
 /// Each of `values` (at arclengths `at`) averaged with those within `reach` of it, weighed down

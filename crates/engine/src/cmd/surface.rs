@@ -23980,6 +23980,82 @@ mod tests {
         assert_eq!(sewn["warning"], json!("Stitch result `PatchA` remains open (boundary edges: 6)."), "{sewn}");
     }
 
+    /// Two blends end to end round the z axis (#46705), each from a flat ring to a wall below it, one
+    /// turned to y > 0 and one to y < 0: each ends in the plane y = 0 they share, so Stitch sews the
+    /// six sheets into one, leaving only its 10 outer edges open.
+    #[test]
+    fn blends_end_to_end_round_an_axis_end_in_one_plane_and_stitch() {
+        for (ring, wall, degrees, continuity) in
+            [(13.0, 10.0, 90.0, "g1"), (13.0, 10.0, 90.0, "g0"), (13.0, 10.0, 90.0, "g2"), (17.0, 12.5, 70.0, "g1"), (13.0, 10.0, 20.0, "g1")]
+        {
+            let case = format!("radius {ring} to {wall}, {degrees} degrees, {continuity}");
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+            run(&mut s, "sketch.line", json!({"points": [[ring, 0], [30, 0]]}));
+            run(&mut s, "sketch.line", json!({"points": [[wall, 3], [wall, 10]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            for (side, turn) in [("L", degrees), ("R", -degrees)] {
+                for (curve, body) in [("l1", "Ring"), ("l2", "Wall")] {
+                    let revolve =
+                        json!({"sketch": "S", "curves": [curve], "axis": "Z", "angle": format!("{turn} deg"), "body_name": format!("{body}{side}")});
+                    run(&mut s, "surface.revolve", revolve);
+                }
+                let (sin, cos) = (turn / 2.0_f64).to_radians().det_sin_cos();
+                let blend = json!({
+                    "from": {"body": format!("Ring{side}"), "edges": [[ring * cos, ring * sin, 0]]},
+                    "to": {"body": format!("Wall{side}"), "edges": [[wall * cos, wall * sin, -3]]},
+                    "continuity": [continuity, continuity],
+                    "body_name": format!("Blend{side}"),
+                });
+                let r = run(&mut s, "surface.blend", blend);
+                assert_eq!(r["warning"], json!(null), "{case}: {r}");
+            }
+            let (left, right) = (bbox(&s, "BlendL"), bbox(&s, "BlendR"));
+            assert!(left.min.y.abs() < 1e-6 && right.max.y.abs() < 1e-6, "{case}: the blends end at y {} and {}", left.min.y, right.max.y);
+            let sewn = run(&mut s, "surface.stitch", json!({"bodies": ["RingL", "RingR", "WallL", "WallR", "BlendL", "BlendR"]}));
+            assert_eq!(sewn["warning"], json!("Stitch result `RingL` remains open (boundary edges: 10)."), "{case}: {sewn}");
+        }
+    }
+
+    /// `surface.blend`, `surface.stitch`: two blends end to end between walls whose edges run
+    /// different ways where the blends meet still share that end, and a Stitch without a tolerance
+    /// sews them to the walls and to each other.
+    #[test]
+    fn blends_end_to_end_between_edges_running_apart_stitch() {
+        for (apart, continuity) in [(5.0, "g1"), (15.0, "g1"), (15.0, "g2")] {
+            let case = format!("{apart} degrees apart, {continuity}");
+            let mut s = Session::default();
+            let arc = |[x, y]: [f64; 2], r: f64, degrees: f64| {
+                let (sin, cos) = degrees.to_radians().det_sin_cos();
+                [x + r * cos, y + r * sin]
+            };
+            for (wall, centre, r, turned, z, height) in [("A", [0.0, 0.0], 30.0, 0.0, 0, "-5 mm"), ("B", [4.0, 3.0], 20.0, apart, 10, "5 mm")] {
+                for (part, from) in [(0, turned - 60.0), (1, turned)] {
+                    let (sketch, [start, through, end]) = (format!("S{wall}{part}"), [0.0, 30.0, 60.0].map(|d| arc(centre, r, from + d)));
+                    run(&mut s, "sketch.create", json!({"plane": "XY", "name": sketch, "offset": z}));
+                    run(&mut s, "sketch.arc.three_point", json!({"start": start, "end": end, "through": through}));
+                    run(&mut s, "sketch.finish", json!({}));
+                    let extrude = json!({"sketch": sketch, "curves": ["a1"], "distance": height, "body_name": format!("{wall}{part}")});
+                    run(&mut s, "surface.extrude", extrude);
+                }
+            }
+            for part in 0..2 {
+                let middle = 60.0 * f64::from(part) - 30.0;
+                let ([ax, ay], [bx, by]) = (arc([0.0, 0.0], 30.0, middle), arc([4.0, 3.0], 20.0, middle + apart));
+                let blend = json!({
+                    "from": {"body": format!("A{part}"), "edges": [[ax, ay, 0]]},
+                    "to": {"body": format!("B{part}"), "edges": [[bx, by, 10]]},
+                    "continuity": [continuity, continuity],
+                    "body_name": format!("Blend{part}"),
+                });
+                let r = run(&mut s, "surface.blend", blend);
+                assert_eq!(r["warning"], json!(null), "{case}: {r}");
+            }
+            let sewn = run(&mut s, "surface.stitch", json!({"bodies": ["A0", "A1", "B0", "B1", "Blend0", "Blend1"]}));
+            assert_eq!(sewn["warning"], json!("Stitch result `A0` remains open (boundary edges: 10)."), "{case}: {sewn}");
+        }
+    }
+
     /// `surface.blend`: the top rims of two boxes facing each other across a 10 mm gap, bridged
     /// tangentially. The bridge leaves both top faces flat, so it is the sheet between them; the
     /// replies and the timeline carry it, undo takes it back, and `stitch` sews it on.

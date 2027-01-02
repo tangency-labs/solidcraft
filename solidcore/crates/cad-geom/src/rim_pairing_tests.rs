@@ -87,6 +87,77 @@ fn square_pairs_meet_straight_across_and_pin_the_ends() {
     }
 }
 
+/// An arc of radius `r` in a level plane from `start`, which lies in the direction `from` from its
+/// centre, turning `degrees`.
+fn arc(start: Vec3, r: f64, from: f64, degrees: f64) -> Vec<Vec3> {
+    let out = |at: f64| Vec3::new(at.to_radians().det_cos(), at.to_radians().det_sin(), 0.0);
+    path(2049, |f| start + (out(from + degrees * f) - out(from)) * r)
+}
+
+/// The direction the arc of [`arc`] runs in at `at` degrees, turning by `degrees`.
+fn running(at: f64, degrees: f64) -> Vec3 {
+    let t = at.to_radians();
+    Vec3::new(-t.det_sin(), t.det_cos(), 0.0) * degrees.signum()
+}
+
+#[test]
+fn blends_of_arcs_about_one_axis_end_in_planes_through_it() {
+    // Blends on either side of the end meet there when both end in the plane through the axis. The
+    // last two arcs are shorter than the gap between them.
+    for (r0, r1, z, degrees) in [
+        (13.0, 10.0, -3.0, 90.0),
+        (13.0, 10.0, -3.0, -90.0),
+        (30.0, 22.0, 10.0, 60.0),
+        (13.0, 10.0, -3.0, 20.0),
+        (6.0, 5.0, 12.0, 90.0),
+    ] {
+        let (a, b) = (
+            arc(Vec3::new(r0, 0.0, 0.0), r0, 0.0, degrees),
+            arc(Vec3::new(r1, 0.0, z), r1, 0.0, degrees),
+        );
+        let pairing = square_pairing(&a, &b).unwrap();
+        let (pairs, spine) = pairing.pairs(&even(41)).unwrap();
+        let planes = pairing.square_at_ends(&pairs, &spine).unwrap();
+        for (got, at) in [(planes[0], 0.0), (planes[40], degrees)] {
+            let want = running(at, degrees);
+            assert!(
+                got.iter().all(|n| n.dist(want) < 1e-6),
+                "radius {r0} to {r1}, {degrees} degrees: at {at} the planes are square to {got:?}, not {want:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn at_an_end_each_side_leaves_square_to_its_own_chain() {
+    // Two arcs that run 15 degrees apart where they start and alike where they end. What the spine
+    // makes of that start is this side's: a blend that carries on past it makes something else.
+    for (r, degrees) in [(30.0, 60.0), (45.0, -40.0)] {
+        let apart = 15.0 * f64::signum(degrees);
+        let r1 = r * degrees / (degrees - apart);
+        let (a, b) = (
+            arc(Vec3::ZERO, r, 0.0, degrees),
+            arc(Vec3::new(-6.0, 0.0, 5.0), r1, apart, degrees - apart),
+        );
+        let pairing = square_pairing(&a, &b).unwrap();
+        let (pairs, spine) = pairing.pairs(&even(41)).unwrap();
+        let planes = pairing.square_at_ends(&pairs, &spine).unwrap();
+        for (got, at) in [(planes[0], 0.0), (planes[40], degrees)] {
+            let other = if at == 0.0 { apart } else { at };
+            let want = [running(at, degrees), running(other, degrees)];
+            assert!(
+                got.iter().zip(want).all(|(n, w)| n.dist(w) < 1e-6),
+                "radius {r}, {degrees} degrees: at {at} square to {got:?}, not {want:?}"
+            );
+        }
+        let middle = planes[20];
+        assert!(
+            middle.iter().all(|n| n.dist(spine[20]) < 1e-12),
+            "radius {r}, {degrees} degrees: half way along, one plane square to the spine, not {middle:?}"
+        );
+    }
+}
+
 /// A line, and 3 beside it one that climbs 2 between x = 40 and 44.
 fn line_and_step() -> (Vec<Vec3>, Vec<Vec3>) {
     let a = path(2049, |f| Vec3::new(100.0 * f, 0.0, 0.0));

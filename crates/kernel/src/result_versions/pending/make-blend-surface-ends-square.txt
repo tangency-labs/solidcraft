@@ -1,0 +1,1 @@
+make: a blend surface between open chains leaves each face square to its own edge at the ends and states how far its edges lie off, so two blends end to end stitch (#46705)
