@@ -85,6 +85,7 @@ impl Weld {
         let fillet = WeldSide {
             kind: Kind::Fillet,
             size: Some(size),
+            groove_depth_mm: None,
             length_mm: None,
             intermittent: None,
             contour: None,

@@ -3890,6 +3890,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     {
         nf.keep_pattern_names_with_sources(old);
     }
+    // An Unstitch given names, or of another body, names its pieces anew.
+    if set.get("body_names").is_some() || nf.kind != f.kind {
+        nf.pieces_by_face.clear();
+    }
     // Names the edit gives are those of the picks it gives.
     if f.names_by_pick && set.get("body_names").is_none() && !nf.keeps_places_of_picks(&f) {
         s.flush_deferred_edits();
@@ -3920,6 +3924,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             s.flush_deferred_edits_checked()?;
             let before = s.model.state_before(id);
             nf.face_names = solidcraft_doc::face_point_names(&s.doc, &before, &nf.kind, nf.component)?;
+            super::face::keep_names_sent_again(&before, &f, &mut nf);
+            super::face::name_on_picked_bodies(&before, &nf.kind, None, &mut nf.face_names);
             nf.sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &before, &nf.kind, &nf.face_names, nf.component);
             nf.plain_face_names = false;
             nf.piece_face_names = solidcraft_doc::offset_face_names_one_piece(&before, &nf.kind, &nf.face_names);
@@ -6741,11 +6747,15 @@ fn made_bodies_of(s: &Session, id: u64) -> Vec<String> {
 }
 
 /// Whether another body is called `name` in feature `id` or after it, as one can be once a step between took
-/// away the one of `id`: what is kept under the name, and the steps after it, are that body's (#43075).
+/// away the one of `id`: what is kept under the name, and the steps after it, are that body's (#43075). What a
+/// feature built says so. The names stored in one only count while it isn't built: a cut can store a name and
+/// make no body.
 fn a_later_body_has(s: &Session, id: u64, name: &str) -> bool {
     let Some(at) = s.doc.feature_index(id) else { return false };
-    let mut built = s.doc.features.iter().skip(at).filter_map(|f| s.model.result(f.id));
-    built.any(|r| r.state.body(name).is_some_and(|b| b.feature != id)) || super::clipboard::body_names_from(s, at + 1).contains(name)
+    s.doc.features.iter().skip(at).any(|f| match s.model.result(f.id).filter(|r| r.error.is_none() && !r.skipped) {
+        Some(built) => built.state.body(name).is_some_and(|b| b.feature != id),
+        None => f.id != id && super::clipboard::stored_body_names(f).any(|stored| stored == name),
+    })
 }
 
 /// Bodies a feature is redefined with new names for are renamed first, as `body.rename` does it, so
@@ -7711,7 +7721,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
             // the unfold, the model lacks what the unfold saw, so nothing is assumed.
             let built = s.doc.marker.is_none_or(|marker| idx < marker);
             named == body.as_ref().map(|b| b.0.as_str())
-                || (body.is_none() && built && matches!(&s.model.state().bodies[..], [only] if Some(only.name.as_str()) == named))
+                || (body.is_none() && built && matches!(s.model.state().bodies.as_slice(), [only] if Some(only.name.as_str()) == named))
         }
     {
         parameters.entry("fixed").or_insert_with(|| json!(fixed));
@@ -8630,6 +8640,9 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         {
             slot.keep_pattern_names_with_sources(old_bodies);
         }
+        if names_given || old.kind != slot.kind {
+            slot.pieces_by_face.clear();
+        }
         if matches!(by_profile, NamesByProfile::Move { .. }) {
             // The names are those of the bodies there are, one after another.
             slot.names_by_pick = false;
@@ -8767,8 +8780,9 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         && !s.keep_failed_features
     {
         // A blend's only build is this one: its failure is the constructor's, with its code.
-        // Preserve `unretried` for any feature so a live preview can retry certified (#29568).
-        return Err(if blend || res.unretried { EngineError::of_feature(res, e) } else { EngineError::Other(e) });
+        // Preserve `unretried` for any feature so a live preview can retry certified (#29568), and
+        // `size_unsearched` so that it can search at rest.
+        return Err(if blend || res.unretried || res.size_unsearched { EngineError::of_feature(res, e) } else { EngineError::Other(e) });
     }
     // The pieces of a joined Pattern keep their names, for the checks below. The names given with the
     // edit are kept as they are.
