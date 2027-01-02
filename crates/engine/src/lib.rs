@@ -1425,6 +1425,8 @@ pub(crate) struct SketchEntry {
     pub(crate) doc: Arc<Document>,
     /// Features that worked at entry. Each new edit owns one set, shared with its snapshots and workers.
     pub(crate) working_features: Arc<std::collections::BTreeSet<u64>>,
+    /// Features that failed at entry. One that was skipped then, as it was after the marker, is in neither set.
+    pub(crate) failed_features: Arc<std::collections::BTreeSet<u64>>,
     /// What could be stored then of the names of bodies ([`Session::name_marks`]).
     pub(crate) name_marks: Arc<NameMarks>,
     /// The features' warnings when Edit Sketch opened the sketch, by id, for Finish to say which
@@ -2075,6 +2077,9 @@ pub struct Session {
     pub(crate) numbered_views: Vec<(u64, solidcraft_doc::bom::View)>,
     sketch_finish_sequence: u64,
     sketch_finish_pending: bool,
+    /// While `sketch_finish_pending`: the features that failed when the finished sketch was opened. The
+    /// model still has those after the sketch as skipped.
+    sketch_finish_failed: Arc<std::collections::BTreeSet<u64>>,
     /// The commands that leave the evaluation of their change to the next command that reads
     /// the model: a standard part's drawing commands while `parts.insert` or `parts.resize`
     /// builds it. None otherwise.
@@ -3783,6 +3788,7 @@ impl Session {
             numbered_views: Vec::new(),
             sketch_finish_sequence: 0,
             sketch_finish_pending: false,
+            sketch_finish_failed: Arc::default(),
             leaves_evaluation: &[],
             sketch_by_person: None,
             edit_source_sketch: None,
@@ -8075,6 +8081,13 @@ impl Session {
             }
             _ => None,
         };
+        // These can bring a failing feature back, or build one for the first time, so they are compared with
+        // what failed before (#30933). It is read from the results there are: nothing more is evaluated.
+        let failed_before = match spec.id {
+            "edit.undo" | "edit.redo" => Some(cmd::failed_before_history_step(self)),
+            "timeline.rollback" | "timeline.roll_to" | "timeline.roll_to_end" | "timeline.step_forward" => Some(cmd::failed_features(self)),
+            _ => None,
+        };
         // The warnings to compare with, likewise: a wall can be left floating (#36378).
         let warned_before = match spec.id {
             "timeline.suppress" | "timeline.delete" | "timeline.reorder" | "timeline.reorder_many" | "timeline.move_many" => {
@@ -8665,6 +8678,11 @@ impl Session {
                     if !failing.is_empty() {
                         v["failing"] = serde_json::json!(failing);
                     }
+                } else if let Some(failed) = failed_before {
+                    let failing = cmd::failing_except(self, &failed);
+                    if !failing.is_empty() {
+                        v["failing"] = serde_json::json!(failing);
+                    }
                 }
                 if let Some(warned) = warned_before {
                     cmd::add_changed_warnings(&mut v, self, Arc::unwrap_or_clone(warned));
@@ -9242,6 +9260,7 @@ impl Session {
             numbered_views: Vec::new(),
             sketch_finish_sequence: self.sketch_finish_sequence,
             sketch_finish_pending: self.sketch_finish_pending,
+            sketch_finish_failed: self.sketch_finish_failed.clone(),
             leaves_evaluation: &[],
             sketch_by_person: self.sketch_by_person,
             edit_source_sketch: self.edit_source_sketch,
@@ -9575,6 +9594,7 @@ impl Session {
             numbered_views: Vec::new(),
             sketch_finish_sequence: 0,
             sketch_finish_pending: false,
+            sketch_finish_failed: Arc::default(),
             leaves_evaluation: &[],
             sketch_by_person: None,
             edit_source_sketch: None,
@@ -10871,6 +10891,7 @@ impl Session {
         }
         merge_view(&mut self.visibility, &start, own);
         self.sketch_finish_pending = computed.sketch_finish_pending;
+        self.sketch_finish_failed = computed.sketch_finish_failed;
         self.noted_patterns = computed.noted_patterns;
         self.split_picks_asked = computed.split_picks_asked;
         self.sketch_by_person = computed.sketch_by_person;
