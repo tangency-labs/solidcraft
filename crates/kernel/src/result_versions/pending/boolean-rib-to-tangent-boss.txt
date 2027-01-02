@@ -1,0 +1,1 @@
+boolean: A rib extended up to a tangent boss joins both wedges along their common edge.

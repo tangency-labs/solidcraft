@@ -127,6 +127,15 @@ union leaves such a copy apart. Left as copies, the other operand's edge along t
 to one copy only, the face sets flood across the other, and a union filling a notch beside the line
 lost a solid to the outside (refused by the leak check of §8).
 
+One face can run along a copy in both directions, so gluing it before the imprint would
+make a crack on a shared edge. The imprint can split that face in two. When a coincident
+face pair takes an edge mate from another matched face, `fix_face_coincidence` checks the
+two copies again with the same whole-curve and distinct-face tests. If they can now share
+an edge, both pairs keep their match; copies of two solids that only touch stay apart. Without
+this, at a rib tangent to a boss, the rib and the boss took the wedge's tip edge from each
+other on successive passes
+(`a_rib_extended_to_the_boss_it_touches_joins_both_wedges` in `solidcore-ops/tests/boolean.rs`).
+
 **A solid folded onto one surface.** Where a face of one operand stands out of a face of the other
 by a hair, the pieces kept on the two sides of the hair bound a lens: a rod's round end, cut across
 by a cylinder a billionth of a millimetre thinner, leaves one 3e-4 wide and 1e-9 thick. Merging

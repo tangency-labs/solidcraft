@@ -966,7 +966,97 @@ impl RegionLookup for Regions<'_> {
     }
 }
 
+/// The material regions that the faces at edge `e` bound; one the kernel is unsure of counts
+/// as material.
+fn material_beside(b: &Brep, e: EdgeId) -> Result<BTreeSet<RegionId>> {
+    let mut material = BTreeSet::new();
+    for f in crate::topology::edge::faces(b, e, None)? {
+        let sides = crate::topology::face::p2::face_side_regions(b, f)?;
+        for r in sides.into_iter().flatten() {
+            if b.region(r)?.is_void() != 1 {
+                material.insert(r);
+            }
+        }
+    }
+    Ok(material)
+}
+
 impl ManifoldKernelAdapter<'_> {
+    /// A relation can move between two copies of a contact edge. The imprint may
+    /// have split the face that used one copy twice, so they can now share one
+    /// edge (#40229). Otherwise the two incident face pairs can take the same
+    /// mate back from each other on every classification pass.
+    fn join_contact_edges(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        other: bool,
+        attributes: &mut AttributeStore,
+        keep: EdgeId,
+        old: EdgeId,
+    ) -> Result<()> {
+        // A move away from an edge with no matched face is enough on its own.
+        // Only a second matched face needs the old edge to stay common too.
+        let faces = &self.merge.intersector.faces;
+        if !crate::topology::edge::faces(b, old, None)?
+            .into_iter()
+            .any(|f| {
+                if other {
+                    faces.primary(f).is_some()
+                } else {
+                    faces.other(f).is_some()
+                }
+            })
+        {
+            return Ok(());
+        }
+        // Two solids of one body that only touch keep an edge each, as without a
+        // moved relation (#39345).
+        if material_beside(b, keep)? != material_beside(b, old)? {
+            return Ok(());
+        }
+        let pairs = crate::boolean::api_brep::copies_sharing_ends(
+            b,
+            &[keep, old],
+            crate::boolean::api_brep::Cracks::Left,
+        )?;
+        let Some(pair) = pairs.first() else {
+            return Ok(());
+        };
+        // A pair that can't be glued is left as it was, and the merge goes on as without this
+        // step. The observers hear of a gluing only once it is kept.
+        let records = self.records.undo_point();
+        let saved_attributes = attributes.clone();
+        let ub = k.upstream_ub_passed.clone();
+        let (glued, _) = b.with_undo_log(
+            |b| {
+                Context::with_notification_context(k, |k, context| {
+                    let scope = context.open_candidate();
+                    let mut env = crate::topology::edge::NotifyEnv {
+                        records: &mut self.records,
+                        attributes: &mut *attributes,
+                        context: Some(&mut *context),
+                        key_of: &|e| self.keys.object(other, e),
+                    };
+                    let glued = crate::boolean::api_brep::glue_pair(k, b, pair, &mut env);
+                    context.close_candidate(scope, glued.is_ok());
+                    glued
+                })?
+            },
+            Result::is_ok,
+        );
+        self.records.settle_undo(records, glued.is_ok());
+        if glued.is_err() {
+            *attributes = saved_attributes;
+            k.upstream_ub_passed = ub;
+        }
+        // (a port defect or a cancellation goes on)
+        if crate::error::native_failure(glued)?.is_some() {
+            b.refresh_cached_topology();
+        }
+        Ok(())
+    }
+
     /// [`ManifoldIntersector::transform_brep`], or with `kept` the temporary scope's
     /// [`ManifoldIntersector::shift_brep`]: the operand moved in its live kernel with the
     /// adapter's notification records and the scope's attributes.
@@ -1458,38 +1548,35 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         // below does not copy each onto the other face as a second edge between the two
         // vertices (coincident_edges).
         if matches!(status, p1::FaceCoincidenceCheck::NeedsMerge { .. }) {
-            // (the mates of the two faces' edges: a relation can move only off one of them)
-            let edges = &self.merge.intersector.edges;
-            let mates: Vec<_> = crate::topology::topology_traverser::face_edges(primary, face)?
-                .into_iter()
-                .map(|pe| (pe, edges.other(pe)))
-                .collect();
-            let other_mates: Vec<_> =
-                crate::topology::topology_traverser::face_edges(other, other_face)?
-                    .into_iter()
-                    .map(|oe| (oe, edges.primary(oe)))
-                    .collect();
-            if crate::boolean::merge::coincident_edges::relate_coincident_edges_with_kernel(
-                kernels.primary,
-                primary,
-                other,
-                face,
-                other_face,
-                &mut self.merge.intersector,
-            )? > 0
-            {
-                // A relation moved off a common edge (#24090) leaves the classification's
-                // list of common edges stale: it starts again, as after a topology change.
-                let edges = &self.merge.intersector.edges;
-                let moved = mates
-                    .iter()
-                    .any(|&(pe, mate)| mate.is_some_and(|m| edges.other(pe) != Some(m)))
-                    || other_mates
-                        .iter()
-                        .any(|&(oe, mate)| mate.is_some_and(|m| edges.primary(oe) != Some(m)));
-                if moved {
-                    return Ok((vec![face], vec![other_face], true));
+            let change =
+                crate::boolean::merge::coincident_edges::relate_coincident_edges_with_kernel(
+                    kernels.primary,
+                    primary,
+                    other,
+                    face,
+                    other_face,
+                    &mut self.merge.intersector,
+                )?;
+            // Moving a relation makes the classification's common edges stale (#24090).
+            // Before restarting, join any copies that the imprint has freed (#40229).
+            if !change.primary_moves.is_empty() || !change.other_moves.is_empty() {
+                for (keep, old) in change.primary_moves {
+                    self.join_contact_edges(
+                        kernels.primary,
+                        primary,
+                        false,
+                        attributes,
+                        keep,
+                        old,
+                    )?;
                 }
+                for (keep, old) in change.other_moves {
+                    let k = kernels.other.as_deref_mut().unwrap_or(kernels.primary);
+                    self.join_contact_edges(k, other, true, attributes, keep, old)?;
+                }
+                return Ok((vec![face], vec![other_face], true));
+            }
+            if change.count > 0 {
                 status = check(&self.merge.intersector, primary, other)?;
             }
         }
