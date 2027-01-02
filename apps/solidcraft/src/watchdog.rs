@@ -343,11 +343,30 @@ fn mesa_egl_manifest() -> Option<PathBuf> {
 /// Start the next process with Mesa's software OpenGL driver after Vulkan's software driver crashed.
 #[cfg(target_os = "linux")]
 fn software_opengl(command: &mut std::process::Command, mesa: &Path) {
-    command.env(crate::startup::WGPU_BACKEND_ENV, "gl").env("LIBGL_ALWAYS_SOFTWARE", "1").env("__EGL_VENDOR_LIBRARY_FILENAMES", mesa);
+    command
+        .env(crate::startup::WGPU_BACKEND_ENV, "gl")
+        .env("LIBGL_ALWAYS_SOFTWARE", "1")
+        .env("__EGL_VENDOR_LIBRARY_FILENAMES", mesa)
+        .env(crate::startup::SOFTWARE_GL_ENV, "1");
 }
 
 /// The command for one start of the app, `restart` describing a crash restart.
 fn command(exe: &Path, args: &[OsString], token: &Token, restart: Option<&Restart>) -> std::process::Command {
+    #[cfg(target_os = "linux")]
+    let mesa = mesa_egl_manifest();
+    #[cfg(not(target_os = "linux"))]
+    let mesa = None;
+    command_with_mesa(exe, args, token, restart, mesa.as_deref(), std::env::var_os(crate::startup::WGPU_BACKEND_ENV).is_some())
+}
+
+fn command_with_mesa(
+    exe: &Path,
+    args: &[OsString],
+    token: &Token,
+    restart: Option<&Restart>,
+    mesa: Option<&Path>,
+    backend_override: bool,
+) -> std::process::Command {
     let mut command = std::process::Command::new(exe);
     command.args(args).env(CHILD_ENV, &token.0);
     if let Some(restart) = restart {
@@ -358,12 +377,14 @@ fn command(exe: &Path, args: &[OsString], token: &Token, restart: Option<&Restar
         }
         #[cfg(target_os = "linux")]
         if restart.software_failed
-            && std::env::var_os(crate::startup::WGPU_BACKEND_ENV).is_none()
-            && let Some(mesa) = mesa_egl_manifest()
+            && !backend_override
+            && let Some(mesa) = mesa
         {
-            software_opengl(&mut command, &mesa);
+            software_opengl(&mut command, mesa);
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (mesa, backend_override);
     command
 }
 
@@ -1126,16 +1147,37 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         {
-            let mut command = std::process::Command::new("solidcraft");
-            software_opengl(&mut command, Path::new("/mesa/50_mesa.json"));
-            let env: std::collections::HashMap<_, _> =
-                command.get_envs().map(|(name, value)| (name.to_os_string(), value.map(std::ffi::OsStr::to_os_string))).collect();
-            assert_eq!(env.get(std::ffi::OsStr::new(crate::startup::WGPU_BACKEND_ENV)).and_then(Option::as_deref), Some(std::ffi::OsStr::new("gl")));
-            assert_eq!(env.get(std::ffi::OsStr::new("LIBGL_ALWAYS_SOFTWARE")).and_then(Option::as_deref), Some(std::ffi::OsStr::new("1")));
+            let token = Token::create(None).unwrap();
+            let mesa = Path::new("/mesa/50_mesa.json");
+            let build = |restart: &Restart, backend_override| {
+                let command = command_with_mesa(Path::new("solidcraft"), &[], &token, Some(restart), Some(mesa), backend_override);
+                command
+                    .get_envs()
+                    .map(|(name, value)| (name.to_os_string(), value.map(std::ffi::OsStr::to_os_string)))
+                    .collect::<std::collections::HashMap<_, _>>()
+            };
+            let first_retry = build(&second, false);
+            assert!(!first_retry.contains_key(std::ffi::OsStr::new(crate::startup::WGPU_BACKEND_ENV)));
+            let mesa_retry = build(&third, false);
             assert_eq!(
-                env.get(std::ffi::OsStr::new("__EGL_VENDOR_LIBRARY_FILENAMES")).and_then(Option::as_deref),
+                mesa_retry.get(std::ffi::OsStr::new(crate::startup::WGPU_BACKEND_ENV)).and_then(Option::as_deref),
+                Some(std::ffi::OsStr::new("gl"))
+            );
+            assert_eq!(mesa_retry.get(std::ffi::OsStr::new("LIBGL_ALWAYS_SOFTWARE")).and_then(Option::as_deref), Some(std::ffi::OsStr::new("1")));
+            assert_eq!(
+                mesa_retry.get(std::ffi::OsStr::new("__EGL_VENDOR_LIBRARY_FILENAMES")).and_then(Option::as_deref),
                 Some(std::ffi::OsStr::new("/mesa/50_mesa.json"))
             );
+            assert_eq!(
+                mesa_retry.get(std::ffi::OsStr::new(crate::startup::SOFTWARE_GL_ENV)).and_then(Option::as_deref),
+                Some(std::ffi::OsStr::new("1"))
+            );
+            let explicit = build(&third, true);
+            assert!(!explicit.contains_key(std::ffi::OsStr::new(crate::startup::WGPU_BACKEND_ENV)));
+            assert!(!explicit.contains_key(std::ffi::OsStr::new(crate::startup::SOFTWARE_GL_ENV)));
+            let non_graphics = Restart { software_failed: false, ..third.clone() };
+            assert!(!build(&non_graphics, false).contains_key(std::ffi::OsStr::new(crate::startup::WGPU_BACKEND_ENV)));
+            token.remove();
         }
     }
 

@@ -782,7 +782,17 @@ fn graphics_restart_command(program: &std::path::Path, args: &[String], designs:
     ] {
         command.env_remove(variable);
     }
+    clear_software_gl(&mut command, startup::env_on(std::env::var(startup::SOFTWARE_GL_ENV).ok().as_deref()));
     command
+}
+
+/// A watchdog-owned Mesa retry does not follow a Graphics restart; a user's own override does.
+fn clear_software_gl(command: &mut std::process::Command, watchdog_owned: bool) {
+    if watchdog_owned {
+        for variable in [startup::SOFTWARE_GL_ENV, startup::WGPU_BACKEND_ENV, "LIBGL_ALWAYS_SOFTWARE", "__EGL_VENDOR_LIBRARY_FILENAMES"] {
+            command.env_remove(variable);
+        }
+    }
 }
 
 /// Re-enter an AppImage through its outer executable only when this process actually lives
@@ -1482,7 +1492,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         graphics_adapters: Vec::new(),
         graphics_adapter_at_start: None,
         graphics_backend: None,
-        graphics_backend_override: std::env::var(startup::WGPU_BACKEND_ENV).is_ok_and(|v| !v.trim().is_empty()),
+        graphics_backend_override: startup::user_backend_override(),
         graphics_restart: graphics_restart_program(
             std::env::current_exe().ok().as_deref(),
             std::env::var_os("APPIMAGE").as_deref(),
@@ -3246,7 +3256,7 @@ fn no_window(
             Err(reason) => log::warn!("could not restore the previous graphics API: {reason}"),
         }
     }
-    let explicit = std::env::var(startup::WGPU_BACKEND_ENV).is_ok_and(|v| !v.trim().is_empty());
+    let explicit = startup::user_backend_override();
     if !explicit
         && !tried_cpu
         && let Ok(exe) = std::env::current_exe()

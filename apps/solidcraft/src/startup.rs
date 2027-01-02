@@ -705,6 +705,18 @@ pub fn window_backends(windows: bool, env_set: bool, cpu: bool, preference: Opti
 
 /// `WGPU_BACKEND`: when set, wgpu picks the backends from it, over a Preferences choice.
 pub const WGPU_BACKEND_ENV: &str = "WGPU_BACKEND";
+/// Set when the watchdog, rather than the user, supplies the Mesa OpenGL environment.
+pub const SOFTWARE_GL_ENV: &str = "SOLIDCRAFT_WATCHDOG_SOFTWARE_GL";
+
+/// Whether the graphics API comes from the user rather than the watchdog's Mesa retry.
+pub fn user_backend_override() -> bool {
+    user_backend_override_from(std::env::var(WGPU_BACKEND_ENV).ok().as_deref(), std::env::var(SOFTWARE_GL_ENV).ok().as_deref())
+}
+
+/// [`user_backend_override`] from the two environment values.
+pub fn user_backend_override_from(backend: Option<&str>, software_gl: Option<&str>) -> bool {
+    env_on(backend) && !env_on(software_gl)
+}
 
 /// Set on the launch that replaces one the app closed itself (a lost device, a hung GPU) when
 /// that one couldn't keep every design's unsaved changes for recovery: each such design and why
@@ -1541,6 +1553,36 @@ mod tests {
     fn switches_read_from_the_environment() {
         assert!(env_on(Some("1")) && env_on(Some("yes")) && !env_on(Some("0")) && !env_on(Some(" ")) && !env_on(None) && !env_on(Some("false")));
         assert!(cpu_renderer_env(Some("cpu")) && cpu_renderer_env(Some("Software")) && !cpu_renderer_env(Some("gpu")) && !cpu_renderer_env(None));
+    }
+
+    /// A watchdog-owned Mesa retry leaves Graphics restarts available; a user's API override keeps them refused.
+    #[test]
+    fn a_watchdog_mesa_retry_is_not_a_user_backend_override() {
+        assert!(user_backend_override_from(Some("vulkan"), None));
+        assert!(!user_backend_override_from(Some("gl"), Some("1")));
+        assert!(user_backend_override_from(Some("vulkan"), Some("0")));
+        assert!(!user_backend_override_from(None, Some("1")));
+    }
+
+    #[test]
+    fn graphics_restart_clears_only_watchdog_owned_mesa_variables() {
+        let mut command = std::process::Command::new("solidcraft");
+        for variable in [SOFTWARE_GL_ENV, WGPU_BACKEND_ENV, "LIBGL_ALWAYS_SOFTWARE", "__EGL_VENDOR_LIBRARY_FILENAMES"] {
+            command.env(variable, "value");
+        }
+        crate::clear_software_gl(&mut command, true);
+        let env: std::collections::HashMap<_, _> =
+            command.get_envs().map(|(name, value)| (name.to_os_string(), value.map(std::ffi::OsStr::to_os_string))).collect();
+        for variable in [SOFTWARE_GL_ENV, WGPU_BACKEND_ENV, "LIBGL_ALWAYS_SOFTWARE", "__EGL_VENDOR_LIBRARY_FILENAMES"] {
+            assert!(matches!(env.get(std::ffi::OsStr::new(variable)), Some(None)), "{variable} is cleared");
+        }
+
+        let mut command = std::process::Command::new("solidcraft");
+        command.env(WGPU_BACKEND_ENV, "vulkan");
+        crate::clear_software_gl(&mut command, false);
+        let env: std::collections::HashMap<_, _> =
+            command.get_envs().map(|(name, value)| (name.to_os_string(), value.map(std::ffi::OsStr::to_os_string))).collect();
+        assert_eq!(env.get(std::ffi::OsStr::new(WGPU_BACKEND_ENV)).and_then(Option::as_deref), Some(std::ffi::OsStr::new("vulkan")));
     }
 
     #[test]
