@@ -1526,14 +1526,17 @@ fn add_zone(
         if far_line - near_line > 1e-12 { n + (f - n) * (across - near_line) / (far_line - near_line) } else { n }
     };
     let relieved = |r: &Relief| matches!(r, Relief::Notch | Relief::Outline | Relief::Taper | Relief::Lean { .. } | Relief::Tear { .. });
-    // A panel that runs on past an end by less than the bend relief's width keeps none of it in
-    // its band: left, it would lie against the zone's end, face on face. Only what a relief left
-    // stays, where a cut took the panel beyond it and the relief with it: the bend keeps that.
-    let narrow = |r: &Relief, run_on: f64| match *r {
-        Relief::Slot { width, .. } | Relief::Obround { width, .. } => width > 0.0 && run_on < width + EDGE_TOL,
-        _ => false,
-    };
     for (side_no, (panel, place, (u0, u1), line, depth, tail)) in bands.into_iter().enumerate() {
+        // A panel that runs on past an end by less than the bend relief's width keeps none of it in
+        // its band: left, it would lie against the zone's end, face on face. Only what a relief left
+        // stays, where a cut took the panel beyond it and the relief with it: the bend keeps that.
+        // A leaning end has its relief in the `a` panel alone (its band runs up from its tangent
+        // line), cut as at a square end.
+        let narrow = |r: &Relief, run_on: f64| match *r {
+            Relief::Slot { width, .. } | Relief::Obround { width, .. } => width > 0.0 && run_on < width + EDGE_TOL,
+            Relief::Lean { width, .. } if depth > 0.0 => width > 0.0 && run_on < width + EDGE_TOL,
+            _ => false,
+        };
         let keeps = bend.keeps_overhang.get(side_no).copied().unwrap_or_default();
         let goes = |end: usize, r: &Relief, run_on: f64| narrow(r, run_on) && !keeps.get(end).copied().unwrap_or_default();
         // The band's ends run on past the panel wherever nothing of the panel lies beyond them
@@ -1639,11 +1642,12 @@ fn add_zone(
         let side = |relief: &Relief, u: f64, way: f64| match *relief {
             Relief::Outline | Relief::Taper if tail == Tail::Keep => follow_side(u, way),
             // The `a` panel (its band runs up from its tangent line) ends square at the end where
-            // it runs on far enough for its relief, and is trimmed past it where it does not; the
-            // `b` panel's side bounds what the zone takes of it.
+            // it runs on far enough for its relief or the bend keeps what runs on, and is trimmed
+            // past it where it does not; the `b` panel's side bounds what the zone takes of it.
             Relief::Lean { width, .. } if tail == Tail::Keep && depth > 0.0 => extent.map(|(lo, hi)| {
-                let run_on = if way < 0.0 { u - lo } else { hi - u };
-                let x = if run_on < width + EDGE_TOL { u + way * reach } else { u };
+                let (end, run_on) = if way < 0.0 { (0, u - lo) } else { (1, hi - u) };
+                let kept = run_on > EDGE_TOL && narrow(relief, run_on) && !goes(end, relief, run_on);
+                let x = if run_on < width + EDGE_TOL && !kept { u + way * reach } else { u };
                 (x, x)
             }),
             Relief::Lean { .. } if tail == Tail::Keep => follow_side(u, way),
