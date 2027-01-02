@@ -371,6 +371,95 @@ fn a_shadow_from_an_outline_is_drawn_again_from_the_mesh() {
     assert!(std::sync::Arc::ptr_eq(&meshed, &shadow_geometry(&app, &world).bytes), "and kept");
 }
 
+/// Forty different parts a drag moves wait for their meshes in one list: at most 16 are made at
+/// once, none on the window thread, and a drag that is over begins no more.
+#[test]
+fn the_meshes_of_many_dragged_parts_are_made_a_few_at_a_time() {
+    use solidcraft_engine::doc::ModelBody;
+    use solidcraft_engine::kernel::{self, api};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::sync::{Arc, Mutex};
+    use std::thread::ThreadId;
+    use std::time::{Duration, Instant};
+
+    /// How many meshes are being made at once, the most of them, and which by which threads.
+    #[derive(Debug, Default)]
+    struct Reads {
+        dragging: AtomicBool,
+        now: AtomicUsize,
+        most: AtomicUsize,
+        made: Mutex<Vec<(usize, ThreadId)>>,
+    }
+    /// A body whose kernel takes a while to hand over what its mesh is made from. (It gets none in
+    /// the end: only solidcore's bodies have a display plan.)
+    #[derive(Debug)]
+    struct Slow(usize, api::record::brep::Brep, Arc<Reads>);
+    impl api::HeldBody for Slow {
+        fn backend(&self) -> api::BackendId {
+            api::BackendId("test")
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn export(&self) -> Result<api::Exported, api::BackendError> {
+            let reads = &self.2;
+            if reads.dragging.load(SeqCst) {
+                reads.made.lock().unwrap().push((self.0, std::thread::current().id()));
+                reads.most.fetch_max(reads.now.fetch_add(1, SeqCst) + 1, SeqCst);
+                std::thread::sleep(Duration::from_millis(50));
+                reads.now.fetch_sub(1, SeqCst);
+            }
+            Ok(api::Exported { record: self.1.clone(), history: None })
+        }
+    }
+
+    let reads = Arc::new(Reads::default());
+    let app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+    let mut parts: Vec<(ModelBody, Aabb3)> = (0..40_usize)
+        .map(|i| {
+            let size = Vec3::new(10.0 + i as f64, 10.0, 10.0);
+            let record = kernel::box_solid(Vec3::ZERO, size).unwrap().try_record().unwrap().clone();
+            let body = ModelBody::new(format!("Part{i}"), kernel::Body::held(Arc::new(Slow(i, record, reads.clone()))), 1);
+            (body, Aabb3 { min: Vec3::ZERO, max: size })
+        })
+        .collect();
+    let bar = Vec3::new(5.0, 5.0, 60.0);
+    parts.push((ModelBody::new("Bar".into(), kernel::box_solid(Vec3::ZERO, bar).unwrap(), 1), Aabb3 { min: Vec3::ZERO, max: bar }));
+    let quality = crate::prefs::drawn_quality(&app);
+    let begin = |trees: &mut ground::MeshTrees| -> Vec<_> { parts.iter().map(|(b, bb)| ground::MovedBody::new(&app, b, *bb, trees)).collect() };
+    reads.dragging.store(true, SeqCst);
+
+    let mut trees = ground::MeshTrees::default();
+    let mut moved = begin(&mut trees);
+    ground::measure(&app, moved.iter_mut(), &mut trees);
+    assert!(moved.iter().all(ground::MovedBody::cold), "the boxes of the outlines meanwhile");
+    drop((moved, trees));
+    let began = Instant::now();
+    while ground::meshing(&app) {
+        assert!(began.elapsed() < Duration::from_secs(60), "the thread ends with its drag");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let most = reads.most.load(SeqCst);
+    assert!(most <= 16, "{most} at once");
+    let made: std::collections::HashSet<usize> = reads.made.lock().unwrap().iter().map(|(part, _)| *part).collect();
+    assert!(made.len() <= 16, "no more begun once the drag is over: {}", made.len());
+
+    let mut trees = ground::MeshTrees::default();
+    let mut moved = begin(&mut trees);
+    while moved.iter().any(|b| b.waits(quality)) {
+        assert!(began.elapsed() < Duration::from_secs(60), "the next drag's meshes are made");
+        ground::measure(&app, moved.iter_mut(), &mut trees);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    ground::measure(&app, moved.iter_mut(), &mut trees);
+    assert!(!moved[40].cold(), "a part with a mesh is measured by it");
+    let made: std::collections::HashSet<usize> = reads.made.lock().unwrap().iter().map(|(part, _)| *part).collect();
+    assert_eq!(made.len(), 40, "every part's turn came");
+    let most = reads.most.load(SeqCst);
+    assert!((1..=16).contains(&most), "{most} at once");
+    assert!(reads.made.lock().unwrap().iter().all(|(_, by)| *by != std::thread::current().id()), "none on the window thread");
+}
+
 /// So it stays while a loose part is dragged through the ground in Assemble mode, and while a
 /// motion study is played as a preview.
 #[test]

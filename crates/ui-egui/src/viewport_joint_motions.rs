@@ -333,12 +333,10 @@ impl DragMotions {
     /// Each moving body's box where its carrier's move has it, again when that has `stepped` or a
     /// body has got its mesh since.
     fn place_boxes(&mut self, app: &SolveApp, stepped: bool) {
-        let mut measured = false;
-        for b in self.bodies.iter_mut().filter(|b| b.body.cold()) {
-            b.body.measure(app, &mut self.trees);
-            measured |= !b.body.cold();
-        }
-        if !stepped && !measured {
+        let cold = |bodies: &[Moving]| bodies.iter().filter(|b| b.body.cold()).count();
+        let waited = cold(&self.bodies);
+        super::ground::measure(app, self.bodies.iter_mut().map(|b| &mut b.body), &mut self.trees);
+        if !stepped && cold(&self.bodies) == waited {
             return;
         }
         let moved = |b: &mut Moving| b.body.moved(&self.carriers.get(b.carrier).map_or(IDENTITY, |c| c.delta));

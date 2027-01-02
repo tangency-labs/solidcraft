@@ -6,11 +6,14 @@
 //! the bodies that stay along. So the ground keeps the height it had until the motion is over.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use cad_geom::moved_bounds::{Farthest, PointBoxes};
-use solidcraft_engine::doc::{IDENTITY, Mat, ModelBody, apply_point, is_identity, mat_mul};
+use solidcraft_engine::doc::display_quality::DisplayQuality;
+use solidcraft_engine::doc::{IDENTITY, Mat, ModelBody, apply_point, is_identity, mat_mul, warm_plan_meshes_in_place};
 use solidcraft_engine::geom::{Aabb3, Mesh};
+use solidcraft_engine::kernel;
 use solidcraft_viewport::UpAxis;
 
 use super::SolveApp;
@@ -24,6 +27,8 @@ pub(crate) struct Ground {
     pub(super) dragging: bool,
     /// The model scene has the ground of a motion: once it is over, [`settled`] has the ground.
     moving_scene: bool,
+    /// A thread makes the meshes a drag's bodies wait for ([`measure`]).
+    meshing: Arc<AtomicBool>,
 }
 
 struct Rest {
@@ -84,6 +89,50 @@ pub(super) fn settled(app: &SolveApp) -> Option<solidcraft_viewport_gpu::view::G
     super::ground_ao(app, super::ground_bounds(app, &crate::open_meshing::shown_world(app)))
 }
 
+/// Measures the bodies a drag moves by their meshes ([`MovedBody::measure`]). Those without one wait
+/// in one list for a thread of the view, which shares the list out over a few; until then, and where
+/// no thread starts (the browser), their boxes are those of their outlines. The next drag's list
+/// waits for the meshes already begun for the last one.
+pub(super) fn measure<'a>(app: &SolveApp, bodies: impl Iterator<Item = &'a mut MovedBody>, trees: &mut MeshTrees) {
+    let q = crate::prefs::drawn_quality(app);
+    let mut waiting = Vec::new();
+    for b in bodies.filter(|b| b.cold()) {
+        b.measure(app, trees);
+        if b.waits(q) {
+            waiting.push(&b.body);
+        }
+    }
+    let meshing = &app.viewport.ground.meshing;
+    if cfg!(target_arch = "wasm32") || waiting.is_empty() || meshing.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let (done, drag) = (Done(meshing.clone()), Arc::downgrade(&trees.drag));
+    let waiting: Vec<ModelBody> = waiting.into_iter().cloned().collect();
+    // (`done` goes with the work, also when its thread does not start: a later frame asks again)
+    let make = move || {
+        let _done = done;
+        warm_plan_meshes_in_place(&waiting, q, || drag.strong_count() > 0);
+    };
+    if let Err(e) = kernel::kernel_thread("drag meshes").spawn(kernel::held_kernel::carrying(make)) {
+        log::debug!("no thread for the meshes of a drag: {e}");
+    }
+}
+
+/// A thread makes the meshes of a drag.
+#[cfg(test)]
+pub(super) fn meshing(app: &SolveApp) -> bool {
+    app.viewport.ground.meshing.load(Ordering::Acquire)
+}
+
+/// Says that the thread making a drag's meshes is done when it is dropped.
+struct Done(Arc<AtomicBool>);
+
+impl Drop for Done {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// A body a drag moves, with what gives its box wherever it is moved to.
 pub(super) struct MovedBody {
     body: ModelBody,
@@ -102,11 +151,15 @@ struct Points {
 
 /// The trees of the meshes a drag moves, by address: placements of one part share theirs.
 #[derive(Default)]
-pub(super) struct MeshTrees(HashMap<usize, (Arc<Mesh>, Arc<OnceLock<PointBoxes>>)>);
+pub(super) struct MeshTrees {
+    trees: HashMap<usize, (Arc<Mesh>, Arc<OnceLock<PointBoxes>>)>,
+    /// Gone with the drag: no mesh is begun for it then.
+    drag: Arc<()>,
+}
 
 impl MeshTrees {
     fn of(&mut self, mesh: &Arc<Mesh>) -> Arc<OnceLock<PointBoxes>> {
-        self.0.entry(Arc::as_ptr(mesh) as usize).or_insert_with(|| (mesh.clone(), Arc::default())).1.clone()
+        self.trees.entry(Arc::as_ptr(mesh) as usize).or_insert_with(|| (mesh.clone(), Arc::default())).1.clone()
     }
 }
 
@@ -123,19 +176,29 @@ impl MovedBody {
         self.points.is_none()
     }
 
+    /// It is [`MovedBody::cold`] and its mesh was not tried yet.
+    pub(super) fn waits(&self, q: DisplayQuality) -> bool {
+        self.cold() && !self.body.plan_mesh_in_place_made(q)
+    }
+
     #[cfg(test)]
     pub(super) fn forget_mesh(&mut self) {
         self.points = None;
     }
 
-    /// Takes its points from the mesh [`super::body_bounds`] measures it by, when that is made; one
-    /// that is not is made beside the drag.
-    pub(super) fn measure(&mut self, app: &SolveApp, trees: &mut MeshTrees) {
+    /// Takes its points from the mesh [`super::body_bounds`] measures it by, when that is made.
+    fn measure(&mut self, app: &SolveApp, trees: &mut MeshTrees) {
         if self.points.is_some() {
             return;
         }
         let q = crate::prefs::drawn_quality(app);
-        let made = if self.body.mesh_in_place_made() { Some(self.body.mesh_in_place()) } else { self.body.plan_mesh_in_place_soon(q) };
+        let made = if self.body.mesh_in_place_made() {
+            Some(self.body.mesh_in_place())
+        } else if self.body.plan_mesh_in_place_made(q) {
+            self.body.plan_mesh_in_place_at(q)
+        } else {
+            None
+        };
         self.points = made.map(|(mesh, placed)| Points { tree: trees.of(&mesh), mesh, placed, farthest: Farthest::default() });
     }
 

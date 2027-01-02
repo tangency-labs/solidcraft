@@ -436,6 +436,7 @@ pub use eval::to_object_body;
 pub use eval::trusted_edge_name;
 pub use eval::turned_axis_line;
 pub use eval::turned_profile_frame;
+pub use eval::warm_plan_meshes_in_place;
 pub use eval::with_placed_copies;
 pub use eval::world_axis_in_plane;
 pub use eval::world_body_paths;

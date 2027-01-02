@@ -165,7 +165,7 @@ fn next_layer(app: &SolveApp, layer: Option<DragLayer>) -> Option<DragLayer> {
         let found = from.world.bodies.iter().zip(boxes.iter()).zip(&moved.moving);
         bodies = found.map(|((b, (_, bb)), moving)| moving.then(|| MovedBody::new(app, b, *bb, &mut trees))).collect();
     }
-    bodies.iter_mut().flatten().for_each(|b| b.measure(app, &mut trees));
+    super::ground::measure(app, bodies.iter_mut().flatten(), &mut trees);
     if let Some(now_boxes) = moved_boxes(&boxes, &moved, &mut bodies) {
         let cold = |i: &usize| bodies.get(*i).and_then(Option::as_ref).is_some_and(MovedBody::cold);
         let cold = moved.from.iter().enumerate().filter_map(|(k, i)| cold(i).then_some(k)).collect();
