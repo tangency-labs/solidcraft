@@ -2424,6 +2424,17 @@ impl Plane {
             }
         }
 
+        // As at a boundary crossing, compare the unit normals at a middle
+        // drop. A transverse spline on long knot intervals can have every
+        // partial smaller than the angular tolerance, even at a right angle.
+        let agrees = |uv| -> Result<bool> {
+            if !surface_evaluate_normal(k, other, uv)?.is_parallel_to(norm0, ang_tol_deg) {
+                return Ok(false);
+            }
+            let d2 = evaluate_2nd_derivatives(k, other, uv)?;
+            Ok(in_plane(norm0, &d2, ang_tol_deg))
+        };
+
         // If there is coincidence, then one surface completely contains the other.
         // Drop to this first because planes are easy.
         let uv1 = domain1.mid();
@@ -2436,12 +2447,8 @@ impl Plane {
             res.max_distance = dist;
         }
 
-        if success && dist <= tol_3d {
-            // Point coincidence, check 2nd order terms, not just normals.
-            let d2 = evaluate_2nd_derivatives(k, other, uv1)?;
-            if in_plane(norm0, &d2, ang_tol_deg) {
-                return Ok(res);
-            }
+        if success && dist <= tol_3d && agrees(uv1)? {
+            return Ok(res);
         }
 
         // Repeat the other way around.
@@ -2454,11 +2461,8 @@ impl Plane {
             res.max_distance = dist;
         }
 
-        if success && dist <= tol_3d {
-            let d2 = evaluate_2nd_derivatives(k, other, uv1)?;
-            if in_plane(norm0, &d2, ang_tol_deg) {
-                return Ok(res);
-            }
+        if success && dist <= tol_3d && agrees(uv1)? {
+            return Ok(res);
         }
 
         // If we arrive here, we haven't found coincidence.

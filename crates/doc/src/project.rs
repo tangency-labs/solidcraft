@@ -1494,10 +1494,7 @@ fn resolve_uncached(
         }
         LinkSource::Spun { body, origin, dir } => {
             let b = st.body(body).ok_or_else(|| lost(&format!("body {body}")))?;
-            let pts = crate::project3d::spun_outline(&b.mesh(), *origin, *dir, plane);
-            let mut g = Vec::new();
-            fit_chain(&pts, Some(b.mesh().bounds().diagonal().max(1e-9) * 2e-3), &mut g);
-            g
+            crate::project3d::spun_outline(b, *origin, *dir, plane)?
         }
         LinkSource::SketchPoint { sketch, point } => {
             let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
@@ -4954,6 +4951,9 @@ pub(crate) fn refresh_sketch_links_with(
                     }
                 }
             }
+            Err(e @ DocError::Kernel(solidcraft_kernel::api::KernelError::Stopped(_))) if matches!(l.source, LinkSource::Spun { .. }) => {
+                return Err(e);
+            }
             // The outline of the face the sketch is attached to that can't be read again fails the
             // sketch, as a projection lost by its name does: kept at its last geometry, it would
             // hand the features after it the face as it was, not as it is. A sketch saved without
@@ -7772,10 +7772,16 @@ pub(crate) fn fit_chain(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom
     fit_chain_with_arcs(raw, loose, out, ChainFit::Standard);
 }
 
+pub(crate) fn fit_spun_chain(raw: &[Vec2], tolerance: f64, out: &mut Vec<LinkGeom>) {
+    fit_chain_with_arcs(raw, Some(tolerance), out, ChainFit::Spun);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChainFit {
     Standard,
     Close,
+    /// Keep a small section run between the shoulders of a much larger body.
+    Spun,
     /// Loose fit of a mesh body without shading normals.
     Scan,
 }
@@ -7793,6 +7799,7 @@ fn fit_chain_with_arcs(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom>
         _ => return,
     };
     let exact = loose.is_none();
+    let loose = if mode == ChainFit::Spun { loose.map(|tol| tol.min(ext * 2e-3)) } else { loose };
     let tol = loose.unwrap_or(1e-6 * scale.max(ext)).max(1e-9);
     for q in raw {
         if !q.is_finite() {
@@ -8101,10 +8108,18 @@ fn fit_piece(p: &[Vec2], tol: f64, exact: bool, mode: ChainFit, out: &mut Vec<Li
     }
     // A near-straight run is a line, not an arc of huge radius.
     let curved = |sw: f64| !preserve_arcs || exact || sw.abs() >= 20f64.to_radians();
+    let make_arc = |points: &[Vec2], c, r, sweep| {
+        let geom = arc_geom(points, c, r, sweep, tol)?;
+        if mode == ChainFit::Spun && matches!(geom, LinkGeom::Circle(..)) {
+            // A short open spun run can have ends closer than the fit tolerance.
+            return None;
+        }
+        Some(geom)
+    };
     let fitted_arc = || {
         fits_circle(p, tol, exact, preserve_arcs)
             .filter(|(_, _, sw)| curved(*sw) || (!fits_line(p, tol) && sw.abs() >= 2f64.to_radians()))
-            .and_then(|(c, r, sw)| arc_geom(p, c, r, sw, tol))
+            .and_then(|(c, r, sw)| make_arc(p, c, r, sw))
     };
     if preserve_arcs
         && (exact || p.len() >= 4)
@@ -8164,7 +8179,7 @@ fn fit_piece(p: &[Vec2], tol: f64, exact: bool, mode: ChainFit, out: &mut Vec<Li
             && let Some((c, r, sw)) = arc.filter(|(_, _, sw)| curved(*sw))
             && let Some(run) = p.get(i..=jc)
             && (mode != ChainFit::Scan || scan_bend(run, c, r, sw, tol))
-            && let Some(g) = arc_geom(run, c, r, sw, tol)
+            && let Some(g) = make_arc(run, c, r, sw)
         {
             out.push(g);
             i = jc;
