@@ -250,10 +250,20 @@ fn in_use(held: &std::fs::File, path: &Path, now: SystemTime, keep: Duration) ->
 /// program holds locked is in use, however old, and one changed since the folder was read is not
 /// old any more: both stay. Asked with the file locked here, so nobody takes it in between ([`in_use`]).
 pub fn sweep(dir: &Path, now: SystemTime, keep: Duration) -> usize {
+    sweep_but(dir, now, keep, &[])
+}
+
+/// [`sweep`] that leaves the files at `wanted`, however old they are.
+fn sweep_but(dir: &Path, now: SystemTime, keep: Duration, wanted: &[&str]) -> usize {
+    // Compared by name first, so a path on a drive that answers slowly is not read for every old file.
+    let is_wanted = |file: &Path| {
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+        wanted.iter().any(|w| name(Path::new(w)) == name(file) && solidcraft_io::vfs::same_file(w, &file.to_string_lossy()))
+    };
     let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
     let mut gone = 0;
     for e in entries.flatten().take(5_000) {
-        if !e.metadata().is_ok_and(|m| old(&m, now, keep)) {
+        if !e.metadata().is_ok_and(|m| old(&m, now, keep)) || is_wanted(&e.path()) {
             continue;
         }
         let held = std::fs::File::open(e.path());
@@ -265,10 +275,12 @@ pub fn sweep(dir: &Path, now: SystemTime, keep: Duration) -> usize {
     gone
 }
 
-/// Delete the sent files older than [`KEEP`]. Run at startup, never right after a send.
-pub fn clean_old() {
+/// Delete the sent files older than [`KEEP`]. Run at startup, never right after a send. The slicer projects
+/// at `projects` stay: someone may have saved theirs over the file they were sent, and a design takes its
+/// print settings from there (#34951).
+pub fn clean_old(projects: &[&str]) {
     if let Some(dir) = dir() {
-        sweep(&dir, SystemTime::now(), KEEP);
+        sweep_but(&dir, SystemTime::now(), KEEP, projects);
     }
 }
 
@@ -380,6 +392,24 @@ mod tests {
         drop(held);
         assert_eq!((sweep(&dir, later, KEEP), file.exists()), (1, false));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #36103 review: a slicer project saved over the sent file is remembered for its design, and stays
+    /// when it is old, also where its path is spelt another way. The other old files go, one of the
+    /// same name as a project kept elsewhere too.
+    #[test]
+    fn the_sweep_leaves_a_remembered_slicer_project() {
+        let (dir, elsewhere) = (scratch("project"), scratch("project-elsewhere"));
+        let [project, same_name, other] = ["plate", "lid", "old"].map(|stem| write(&dir, stem, "3mf", b"1", None).unwrap().0);
+        let kept_elsewhere = write(&elsewhere, "lid", "3mf", b"1", None).unwrap().0;
+        let spelt = dir.join(".").join("plate.3mf");
+        let wanted = [spelt.to_str().unwrap(), kept_elsewhere.to_str().unwrap()];
+        let later = SystemTime::now() + KEEP + Duration::from_secs(60);
+        assert_eq!(sweep_but(&dir, later, KEEP, &wanted), 2);
+        assert_eq!([&project, &same_name, &other].map(|f| f.exists()), [true, false, false]);
+        assert_eq!((sweep(&dir, later, KEEP), project.exists()), (1, false), "once no design takes its settings from it");
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(elsewhere).unwrap();
     }
 
     /// #36829 review: two windows can sweep one old file at once. While the first is between opening and locking it, the

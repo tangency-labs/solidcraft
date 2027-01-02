@@ -1811,8 +1811,6 @@ impl SolveApp {
         }
         let mut render_workspace = render_workspace::State::default();
         render_workspace.image_host = image_host;
-        #[cfg(not(target_arch = "wasm32"))]
-        solidcraft_engine::slicer_files::clean_old();
         let tree = browser::TreeState::for_session(session.uid);
         let mut app = SolveApp {
             panel_runtime: None,
@@ -2652,6 +2650,14 @@ impl SolveApp {
     /// Call after [`Self::load_prefs`].
     pub fn share_plugin_grants(&mut self) {
         crate::plugins::share_grants(self);
+    }
+
+    /// Delete the files sent to other apps a while ago, but not the slicer projects that designs take
+    /// their print settings from (#34951). Call once at the start, after [`Self::load_prefs`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn clean_sent_files(&self) {
+        let projects: Vec<&str> = self.preferences.slicer_projects.values().map(String::as_str).collect();
+        solidcraft_engine::slicer_files::clean_old(&projects);
     }
 
     pub fn with_control(mut self, rx: Receiver<ControlRequest>) -> Self {

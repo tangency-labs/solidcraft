@@ -2694,9 +2694,11 @@ pub fn run() -> eframe::Result {
         let stored_ui = cc.storage.and_then(|s| solidcraft_ui_egui::prefs::stored(|k| s.get_string(k)));
         restore_preferences(&mut app, stored_ui.as_deref(), graphics().as_ref(), safe_mode);
         // Plugin approvals live in the plugins folder's grant store, shared with the command
-        // line and headless MCP; safe mode keeps to its own empty preferences.
+        // line and headless MCP; safe mode keeps to its own empty preferences, which don't say
+        // either which sent files are still wanted.
         if !safe_mode {
             app.share_plugin_grants();
+            app.clean_sent_files();
         }
         // The administrator's policy holds in safe mode too.
         app.policy = policy;
