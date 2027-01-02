@@ -353,6 +353,21 @@ fn the_last_area_of_several_picked_by_number_stays_picked_where_more_are_found()
     assert_eq!(one_of_two, json!([9, 5]), "the same beside another: {opened}");
 }
 
+/// A build of the format after 0.80.0's that finds the area already, but doesn't know this change, saves
+/// today's numbers: they stay.
+#[test]
+fn numbers_saved_since_the_area_is_found_stay_without_the_change_that_moves_older_ones() {
+    let mut design: Value = serde_json::from_str(&std::fs::read_to_string(fixture("doubled-arc-0.80.0.sc")).unwrap()).unwrap();
+    assert_eq!(design["format"], "solidcraft/110");
+    design["format"] = json!("solidcraft/111");
+    design["format_pending"] = json!(["weld-symbol-groove-depth"]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("between.sc");
+    std::fs::write(&path, design.to_string()).unwrap();
+    let (s, _, opened) = open(&path);
+    assert_eq!(numbers(&s.doc.to_json_checked().unwrap()), numbers(&design.to_string()), "{opened}");
+}
+
 /// Where the list is the same as ever no number changes, not even one past the areas of the sketch as it is
 /// stored: solved again it can have more. Here the plate's corner arc is drawn once.
 #[test]

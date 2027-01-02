@@ -1374,7 +1374,12 @@ const PROFILES_LISTED_AS_NOW: &str = "extrude-to-sketch-point";
 /// line as a profile (#45523 took it out of the list and has no change of its own here).
 const LAST_WITH_HAIRLINE_CAPS: u32 = 109;
 
-/// The change since which a profile beside another is found where a side of it is drawn twice (#44941).
+/// The format 0.80.0 saved, the last release that missed a profile beside another where a side of it is
+/// drawn twice. #44941 finds it and has no change of its own: a build that has it without the change
+/// below saves today's numbers in the format after this one.
+const LAST_MISSING_BESIDE_A_DOUBLED_SIDE: u32 = 110;
+
+/// The change that puts the numbers saved up to then right.
 const FOUND_BESIDE_A_DOUBLED_SIDE: &str = "areas-beside-a-doubled-side";
 
 /// Give each profile that a feature of `d` picks by its number the number it has today, for a design
@@ -1393,7 +1398,7 @@ fn renumber_profiles(d: &mut Document, version: u32, applied: Option<&[String]>)
         solidcraft_sketch::profile_numbers_up_to_0_61
     } else if (1..=LAST_WITH_HAIRLINE_CAPS).contains(&version) {
         solidcraft_sketch::profile_numbers_up_to_0_79
-    } else if DESIGN.predates_change(version, applied, FOUND_BESIDE_A_DOUBLED_SIDE) {
+    } else if version <= LAST_MISSING_BESIDE_A_DOUBLED_SIDE && DESIGN.predates_change(version, applied, FOUND_BESIDE_A_DOUBLED_SIDE) {
         solidcraft_sketch::profile_numbers_up_to_0_80
     } else {
         return;
