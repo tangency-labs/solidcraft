@@ -18376,9 +18376,9 @@ fn block_with_bowed_edges(sides: [f64; 3], bowed: &[[f64; 3]]) -> String {
     out
 }
 
-/// The 20 x 20 x 10 mm block, its twelve edges bowed `out` off a face, in a file of 0.00002 mm
-/// accuracy. A parabola's middle control point is twice as far out as its middle: the bow is half of
-/// `out`.
+/// The 20 x 20 x 10 mm block, its twelve edges bowed `out` off a face (into the block for one below
+/// zero), in a file of 0.00002 mm accuracy. A parabola's middle control point is twice as far out as
+/// its middle: the bow is half of `out`.
 fn block_with_every_edge_bowed(out: f64) -> String {
     let sides = [20.0, 20.0, 10.0];
     let mut bowed = Vec::new();
@@ -18409,8 +18409,19 @@ fn block_with_every_edge_bowed(out: f64) -> String {
 /// are straight on its faces, so the bows move no volume.
 #[test]
 fn a_cut_or_split_across_bowed_edges_leaves_trims_on_their_edges() {
+    cuts_and_splits_leave_trims_on_their_edges(0.0145);
+}
+
+/// #46356: the same with the edges bowed 0.00725 mm into the block. The new edge's trim then ended
+/// short of the edge's end by as much as it ran past it in the test above.
+#[test]
+fn a_cut_or_split_across_edges_bowed_inwards_leaves_trims_on_their_edges() {
+    cuts_and_splits_leave_trims_on_their_edges(-0.0145);
+}
+
+fn cuts_and_splits_leave_trims_on_their_edges(out: f64) {
     use solidcore_ops::record_check::agreement;
-    let imp = step_import(&block_with_every_edge_bowed(0.0145)).unwrap();
+    let imp = step_import(&block_with_every_edge_bowed(out)).unwrap();
     let part = &imp.bodies[0].body;
     agreement(part.record()).unwrap();
     let widest = |b: &solidcore_record::brep::Brep| b.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);

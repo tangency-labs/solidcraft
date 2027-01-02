@@ -1,11 +1,11 @@
-//! A straight edge's trim on a flat face, drawn again from the edge's own line where it runs past
-//! the edge's end.
+//! A straight edge's trim on a flat face, drawn again from the edge's own line where it ends past
+//! the edge's end or short of it.
 //!
 //! Not upstream. A face's loop is made to close in (u, v): each trim ends where the next starts.
 //! Where a new straight edge ends on an edge that lies off the face, that edge's trim runs beside
-//! its curve. The new edge's trim is then carried on to it, along the new edge's own line but past
-//! its end. A trim is held to its edge at the same parameter, so it is off by the gap there, though
-//! every point of it lies on the edge's line.
+//! its curve. The new edge's trim is then made to end on it, along the new edge's own line but past
+//! its end, or short of it where the loose edge bows inwards. A trim is held to its edge at the
+//! same parameter, so it is off by the gap there, though every point of it lies on the edge's line.
 
 use crate::eval::vec::VecExt as _;
 use crate::math::Vec3;
@@ -99,11 +99,13 @@ mod tests {
     }
 
     #[test]
-    fn a_trim_past_the_end_is_drawn_to_the_end() {
-        // (5.015, 0) is 0.03 past the edge's end
-        let laid = drawn_from_edge(&SLANTED, &edge(), [[0.0, 0.0], [5.015, 0.0]]).unwrap();
-        for (found, by_hand) in laid.iter().flatten().zip([0.0, 0.0, 5.0, 0.0]) {
-            assert!((found - by_hand).abs() < 1e-12, "{laid:?}");
+    fn a_trim_past_the_end_or_short_of_it_is_drawn_to_the_end() {
+        // 0.03 past the edge's end, and 0.03 short of it
+        for end in [5.015, 4.985] {
+            let laid = drawn_from_edge(&SLANTED, &edge(), [[0.0, 0.0], [end, 0.0]]).unwrap();
+            for (found, by_hand) in laid.iter().flatten().zip([0.0, 0.0, 5.0, 0.0]) {
+                assert!((found - by_hand).abs() < 1e-12, "{end}: {laid:?}");
+            }
         }
     }
 

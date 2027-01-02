@@ -347,7 +347,8 @@ pub(crate) fn decode_record_body(bytes: &[u8], make: fn(solidcore_record::brep::
 
 /// An SMLib body as a kernel body: SMLib's export mapped by `solidcraft_smlib` (canonical order,
 /// radians, pcurves) is the body's record ([`Body::from_smlib_record`]), a straight edge's trim
-/// that runs past its edge drawn from it again ([`solidcore_ops::line_trims`]).
+/// that ends past the edge's end, or short of it where the loose edge it ends on bows inwards, drawn
+/// from its edge again ([`solidcore_ops::line_trims`]).
 pub fn body_from_smlib(brep: &solidcraft_smlib::Brep) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "body_from_smlib");
     body_from_smlib_ordered(brep).map(|(body, _)| body)

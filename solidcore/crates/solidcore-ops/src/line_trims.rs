@@ -1,7 +1,8 @@
-//! A record's straight trims that run past their edges' ends, drawn from the edges again by the
-//! kernel's [`solidcore::line_trims`] primitive (which computes every point).
+//! A record's straight trims that end past their edges' ends or short of them, drawn from the edges
+//! again by the kernel's [`solidcore::line_trims`] primitive (which computes every point).
 //!
-//! A cut that ends on an imported edge that lies off its face leaves one: the record is refused
+//! A cut that ends on an imported edge that lies off its face leaves one: the new edge's trim ends
+//! past its end, or short of it where the loose edge bows inwards. The record is refused
 //! ([`crate::record_check::agreement`]), though the shape is right. Drawn from its edge, the trim
 //! ends where the edge does. The loop is then open in (u, v) at that corner by the gap, which the
 //! vertex there covers, as the kernel leaves it where it builds such a trim from a record.
@@ -101,7 +102,7 @@ mod tests {
     use crate::body::{make_box, make_cylinder};
     use crate::record_check::agreement;
 
-    /// How far past its edge's end the long trim runs.
+    /// How far past its edge's end, or short of it, the trim ends.
     const GAP: f64 = 0.03;
 
     /// A 20 x 20 x 10 box, its vertices 0.04 mm wide, and one edge of it on a side along x.
@@ -135,7 +136,8 @@ mod tests {
         points
     }
 
-    /// `b` with that trim carried on along its own line, past its end, by `gap`.
+    /// `b` with that trim carried on along its own line, past its end, by `gap` (short of its end
+    /// for one below zero).
     fn carried_on(b: &Brep, edge: usize, gap: f64) -> Brep {
         let mut b = b.clone();
         let points = trim(&mut b, edge);
@@ -144,32 +146,53 @@ mod tests {
         b
     }
 
-    /// A trim that runs 0.03 mm past its edge's end is refused, and passes once it is laid. Every other
-    /// trim, every edge, vertex and tolerance is as it was.
+    /// A trim that ends 0.03 mm past its edge's end, or 0.03 mm short of it, is refused, and passes
+    /// once it is laid. Every other trim, every edge, vertex and tolerance is as it was.
     #[test]
-    fn a_trim_that_runs_past_its_edge_is_laid_on_it() {
+    fn a_trim_that_ends_past_its_edge_or_short_of_it_is_laid_on_it() {
         let (clean, long) = wide_cornered_box();
         agreement(&clean).unwrap();
-        let mut b = carried_on(&clean, long, GAP);
-        agreement(&b).expect_err("the trim is 0.03 mm off at its end");
-        lay(&mut b);
-        agreement(&b).unwrap();
-        let (laid, was) = (
-            trim(&mut b, long).to_vec(),
-            trim(&mut clean.clone(), long).to_vec(),
-        );
-        for (laid, was) in laid.iter().zip(&was) {
-            assert!(
-                laid.iter().zip(was).all(|(x, y)| (x - y).abs() < 1e-12),
-                "{laid:?} against {was:?}"
+        for gap in [GAP, -GAP] {
+            let mut b = carried_on(&clean, long, gap);
+            agreement(&b).expect_err("the trim is 0.03 mm off at its end");
+            lay(&mut b);
+            agreement(&b).unwrap();
+            let (laid, was) = (
+                trim(&mut b, long).to_vec(),
+                trim(&mut clean.clone(), long).to_vec(),
             );
+            for (laid, was) in laid.iter().zip(&was) {
+                assert!(
+                    laid.iter().zip(was).all(|(x, y)| (x - y).abs() < 1e-12),
+                    "{gap}: {laid:?} against {was:?}"
+                );
+            }
+            trim(&mut b, long).copy_from_slice(&was);
+            assert_eq!(b, clean, "{gap}");
         }
-        trim(&mut b, long).copy_from_slice(&was);
-        assert_eq!(b, clean);
+    }
+
+    /// A face's (u, v) box that ends where its short trim does grows to hold the end the trim is
+    /// laid to, and no further.
+    #[test]
+    fn a_face_s_box_grows_to_hold_the_end_a_trim_is_laid_to() {
+        let (clean, long) = wide_cornered_box();
+        let mut b = carried_on(&clean, long, -GAP);
+        let [from, to] = [trim(&mut b, long)[0], trim(&mut b, long)[1]];
+        let face = b.edges[long].uses[0].face as usize;
+        let along = usize::from((to[1] - from[1]).abs() > (to[0] - from[0]).abs());
+        let side = usize::from(to[along] > from[along]);
+        b.faces[face].domain[along][side] = to[along];
+        let mut by_hand = b.faces[face].domain;
+        lay(&mut b);
+        by_hand[along][side] = trim(&mut b, long)[1][along];
+        assert!((by_hand[along][side] - to[along]).abs() > 0.9 * GAP);
+        assert_eq!(b.faces[face].domain, by_hand);
     }
 
     /// Left to the bit: a trim within its edge's tolerance; one whose end, or whose edge's end, the
-    /// vertex does not cover; one over more than its edge; one whose edge is off the face; and a round wall's.
+    /// vertex does not cover; one over more than its edge; one whose edge is off the face; and a
+    /// round wall's.
     #[test]
     fn a_trim_that_is_sound_or_that_nothing_covers_is_left() {
         let (clean, long) = wide_cornered_box();
