@@ -203,7 +203,10 @@ pub(super) fn laid(
     let mut fillet = build(&own.iter().map(|&i| picks[i]).collect::<Vec<_>>())?;
     fillet.notices.iter_mut().for_each(|n| number(n, &own));
     fillet.length = fillet.length.map(|length| length + round.iter().flatten().sum::<f64>());
-    let mut bodies = united(std::iter::once(&fillet.body).chain(&fillet.more).chain(&bends)).into_iter();
+    // (beads that cross inside one body are solids of their own there, which no bend's bead unites with)
+    let apart = |bead: &Body| super::crossing_within(bead).unwrap_or_else(|| vec![bead.clone()]);
+    let laid: Vec<Body> = std::iter::once(&fillet.body).chain(&fillet.more).flat_map(apart).collect();
+    let mut bodies = united(laid.iter().chain(&bends)).into_iter();
     fillet.body = bodies.next()?;
     fillet.more = bodies.collect();
     Some(fillet)

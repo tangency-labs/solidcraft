@@ -623,12 +623,44 @@ impl AsSaved {
     }
 }
 
-/// How `built`, a weld's beads as this build makes them, differ from its `saved` ones; none where they are the same.
+/// How far the boxes of two beads that count as the same may lie apart on any side, in mm: far more than [`difference`]
+/// lets a corner slide.
+const ONE_PLACE_MM: f64 = 0.1;
+
+/// How `built`, a weld's beads as this build makes them, differ from its `saved` ones; none where they are the same,
+/// in whatever order.
 fn beads_differ(saved: &[ModelBody], built: &Result<Vec<ModelBody>, String>) -> Option<String> {
     match built {
         Err(why) => Some(format!("it is no longer built: {}", why.trim_end_matches('.'))),
         Ok(built) if built.len() != saved.len() => Some(format!("beads: {} saved, {} rebuilt", saved.len(), built.len())),
-        Ok(built) => saved.iter().zip(built).find_map(|(saved, built)| difference(saved, Some(built))),
+        Ok(built) => {
+            let boxed = |b: &ModelBody| b.body.exact_bounds().ok();
+            // (beads with no box read are compared as if they lay together)
+            let off = |a: &Option<Aabb3>, b: &Option<Aabb3>| match (a, b) {
+                (Some(a), Some(b)) => [(a.min, b.min), (a.max, b.max)]
+                    .into_iter()
+                    .flat_map(|(a, b)| [a.x - b.x, a.y - b.y, a.z - b.z])
+                    .fold(0.0, |most: f64, by| most.max(by.abs())),
+                _ => 0.0,
+            };
+            // each saved one takes one rebuilt one that is the same; only those in one place are compared
+            let mut left: Vec<(&ModelBody, Option<Aabb3>)> = built.iter().map(|b| (b, boxed(b))).collect();
+            let mut lost = Vec::new();
+            for saved in saved {
+                let at = boxed(saved);
+                let same = left.iter().position(|(built, its)| off(&at, its) <= ONE_PLACE_MM && difference(saved, Some(built)).is_none());
+                match same {
+                    Some(k) => drop(left.remove(k)),
+                    None => lost.push((saved, at)),
+                }
+            }
+            // what is left over is told against the nearest
+            lost.into_iter().find_map(|(saved, at)| {
+                let (k, _) = left.iter().enumerate().min_by(|(_, (_, a)), (_, (_, b))| off(&at, a).total_cmp(&off(&at, b)))?;
+                let (built, _) = left.remove(k);
+                difference(saved, Some(built))
+            })
+        }
     }
 }
 
@@ -4642,6 +4674,122 @@ fn a_bead_kept_as_saved_is_kept_by_a_save_in_an_exploded_view() {
     assert!(told.contains("came out differently"), "{told}");
 }
 
+/// A plate 240 x 240 x 10 under z 0 ("Base") and `ribs` on it, 40 high: each a name, its outline and the ribs cut from it.
+#[cfg(test)]
+fn ribs_on_a_plate(s: &mut Session, ribs: &[(&str, [[f64; 2]; 4], &[&str])]) {
+    use serde_json::json;
+    let plate = json!({"corner":[-120,-120,-10],"length":240,"width":240,"height":10,"operation":"new","body_name":"Base"});
+    s.execute("solid.box", &plate).unwrap();
+    for (name, outline, cuts) in ribs {
+        let sketch = format!("S{name}");
+        let plane = json!({"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,1,0]});
+        s.execute("sketch.create", &json!({"plane":plane,"name":sketch})).unwrap();
+        s.execute("sketch.line", &json!({"points":outline,"closed":true})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"sketch":sketch,"distance":40,"operation":"new","body_name":name})).unwrap();
+        for tool in *cuts {
+            let cut = json!({"target":name,"tools":[tool],"operation":"cut","keep_tools":true});
+            s.execute("solid.combine", &cut).unwrap();
+        }
+    }
+}
+
+/// The ribs' foot edges at `feet`, as a weld's picks.
+#[cfg(test)]
+fn foot_picks(s: &Session, feet: &[[f64; 2]]) -> Vec<serde_json::Value> {
+    let world = s.world_state().unwrap();
+    let pick = |&[x, y]: &[f64; 2]| {
+        let on = world.bodies.iter().filter(|b| b.name != "Base").filter_map(|b| {
+            let (edge, off) = b.body.nearest_edge([x, y, 0.0].into(), 1e-3).unwrap()?;
+            Some((off, edge, &b.name))
+        });
+        let (off, edge, name) = on.min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+        assert!(off < 1e-3, "no edge at {x}, {y}: {off}");
+        serde_json::json!({"body":name,"index":edge,"edge":[x,y,0]})
+    };
+    feet.iter().map(pick).collect()
+}
+
+/// #46272: three ribs through one point, the second cut in two by the first and the third by both, all ten foot edges in one
+/// weld: a bead in each of the six corners, and the metal of ten welds, one on each edge, united (15473.265 mm3). The two beads
+/// between the halves of the cut ribs reach a little way into the first rib's: united with it, they went with what is cut off
+/// there as a crumb, and 12929.66 mm3 in five bodies was left.
+#[test]
+fn three_ribs_through_a_point_keep_the_bead_in_every_corner() {
+    use serde_json::json;
+    let mut s = Session::default();
+    ribs_on_a_plate(
+        &mut s,
+        &[
+            ("R1", [[-64.1221, -50.31592], [68.93424, 43.49031], [64.1221, 50.31592], [-68.93424, -43.49031]], &[]),
+            ("R2", [[17.59299, -79.58532], [-9.35683, 80.96781], [-17.59299, 79.58532], [9.35683, -80.96781]], &["R1"]),
+            ("R3", [[75.63592, -30.37341], [-72.13083, 37.95365], [-75.63592, 30.37341], [72.13083, -37.95365]], &["R1", "R2"]),
+        ],
+    );
+    let feet = [
+        [14.89801, -63.53001],
+        [-55.6286, -34.10969],
+        [-57.35416, 31.12094],
+        [57.35416, -31.12094],
+        [-14.89801, 63.53001],
+        [-6.66185, 64.9125],
+        [-60.85925, 23.5407],
+        [6.66185, -64.9125],
+        [-50.81647, -40.9353],
+        [60.85925, -23.5407],
+    ];
+    let line = foot_picks(&s, &feet);
+    let weld = json!({"weld_type":"fillet","face":"concave","size":{"a":3.99768},"picks":{"line":line}});
+    s.execute("weld.create", &weld).unwrap();
+    let _ = s.weld_beads();
+    let held = s.weld_beads.lock().unwrap();
+    let beads = held.built[&s.doc.welds[0].id].beads.as_ref().unwrap();
+    let volume: f64 = beads.iter().map(|b| b.body.volume_at(1e-9).unwrap()).sum();
+    assert!((volume - 15473.265).abs() < 0.01 && beads.len() == 6, "{volume} in {}", beads.len());
+}
+
+/// #46272: two ribs end to end and a third across them, cut by both, all eight foot edges in one weld: a bead in each of the
+/// four corners, mitred there. As bodies they join with the plate and the ribs into one, whichever bead comes first; they only
+/// touch these and each other, so it has the metal of all of them.
+#[test]
+fn beads_at_a_third_rib_across_two_end_to_end_join_their_parts() {
+    use serde_json::json;
+    let mut s = Session::default();
+    ribs_on_a_plate(
+        &mut s,
+        &[
+            ("R1", [[83.1924, -12.53136], [0.61151, 3.20836], [-0.61151, -3.20836], [81.96939, -18.94807]], &[]),
+            ("R2", [[0.61151, 3.20836], [-81.96939, 18.94807], [-83.1924, 12.53136], [-0.61151, -3.20836]], &[]),
+            ("R3", [[8.95728, 83.87361], [-22.52215, -81.28818], [-8.95728, -83.87361], [22.52215, 81.28818]], &["R2", "R1"]),
+        ],
+    );
+    let feet = [
+        [19.37421, 64.772],
+        [-8.86959, -1.63439],
+        [73.7113, -17.3741],
+        [5.80933, 67.35743],
+        [74.93431, -10.95739],
+        [-19.37421, -64.772],
+        [-7.64658, 4.78233],
+        [-5.80933, -67.35743],
+    ];
+    let line = foot_picks(&s, &feet);
+    s.execute("weld.create", &json!({"weld_type":"fillet","face":"concave","size":{"a":5.50619},"picks":{"line":line}})).unwrap();
+    s.execute("weld.to_bodies", &json!({})).unwrap();
+    let whole = |s: &Session| -> f64 { s.world_state().unwrap().bodies.iter().map(|b| b.body.volume_at(1e-9).unwrap()).sum() };
+    let (names, metal) = (s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>(), whole(&s));
+    let (beads, ribs): (Vec<_>, Vec<_>) = names.iter().filter(|n| *n != "Base").partition(|n| n.starts_with("W1"));
+    assert_eq!((beads.len(), ribs.len()), (4, 4), "{names:?}");
+    for first in 0..beads.len() {
+        let tools: Vec<_> = ribs.iter().chain(&beads[first..]).chain(&beads[..first]).collect();
+        s.execute("solid.combine", &json!({"target":"Base","tools":tools,"operation":"join"})).unwrap();
+        let joined = whole(&s);
+        let count = s.world_state().unwrap().bodies.len();
+        assert!(count == 1 && (joined - metal).abs() < 0.1, "bead {first} first: {joined} in {count}, not {metal}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
 /// A bead another version saved that this one builds differently goes through the check of the saved bodies: it stays as
 /// it was saved, which is said, and Use Rebuilt Body shows the rebuilt one. Along a web 40 long a flat fillet of throat 3
 /// is 3 x 3 x 40 = 360 mm3; the file holds one of throat 4, 640 mm3. Saved before or after the two are compared, the
@@ -4726,6 +4874,15 @@ fn a_bead_that_comes_out_differently_stays_as_it_was_saved() {
 
     let saved = s.weld_beads.lock().unwrap().built[&id].beads.clone().unwrap();
     assert_eq!(beads_differ(&saved, &Ok(saved.clone())), None);
+    // the same beads in another order are the same weld; one of them twice is not
+    let (three, four) = (saved[0].clone(), older.weld_beads.lock().unwrap().built[&older.doc.welds[0].id].beads.clone().unwrap().remove(0));
+    let both = [three.clone(), four.clone()];
+    assert_eq!(beads_differ(&both, &Ok(vec![four, three.clone()])), None);
+    assert!(beads_differ(&both, &Ok(vec![three.clone(), three.clone()])).is_some());
+    // where one differs, it is the one told of, not the one that now has its place in the list
+    let five = edited.weld_beads.lock().unwrap().built[&id].beads.clone().unwrap().remove(0);
+    let told = beads_differ(&both, &Ok(vec![both[1].clone(), five])).unwrap();
+    assert!(told.contains("360.000 mm³ saved, 1000.000 mm³ rebuilt"), "{told}");
     assert_eq!(beads_differ(&saved, &Err("no joint.".into())).as_deref(), Some("it is no longer built: no joint"));
     assert_eq!(beads_differ(&saved, &Ok(Vec::new())).as_deref(), Some("beads: 1 saved, 0 rebuilt"));
 }

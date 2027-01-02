@@ -1,0 +1,1 @@
+blend: beads of one weld that run into each other are each closed alone and keep their volume (#46272)

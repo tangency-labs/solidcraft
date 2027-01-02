@@ -2099,9 +2099,8 @@ fn beads_together(
     crate::profile::profile_scope!(k, "weld::bead::beads_together");
     use crate::blend::foot_blend::{close_bead_body, BeadWeld, WELD_FIT_TOLERANCE};
     let tol = WELD_FIT_TOLERANCE;
-    let mut body = Brep::new_with_infinite_region()?;
-    body.set_editing_enabled(true);
-    let mut defined = Vec::new();
+    // each joint's own, closed alone
+    let mut alone: Vec<Brep> = Vec::new();
     // what does not depend on the sagitta first, on every joint: a leg below the body's
     // resolution (as the planar bead's frame refuses it: built, such a leg is a sliver, or
     // fails in the skin) and a toe off its face. So a retry at the sagitta that fits is not
@@ -2173,7 +2172,12 @@ fn beads_together(
                     && ends == [BeadEnd::Square; 2];
                 if plain && toe_off_face(&refused) {
                     if let Some(beads) = carried_beads(k, parts, joint, &blend, legs, face, mine)? {
-                        carried.extend(beads);
+                        // (one body per span: the joint's own bead)
+                        let mut own = None;
+                        for bead in beads {
+                            own = Some(united(k, own, bead)?);
+                        }
+                        carried.extend(own);
                         continue;
                     }
                 }
@@ -2244,11 +2248,14 @@ fn beads_together(
         resolutions.push(resolution);
         which.push(i);
     }
+    let mut defined = Vec::new();
     for (b, ((legs, blend, params), &resolution)) in built.iter().zip(&resolutions).enumerate() {
         crate::profile::profile_scope!(k, "weld::bead::together_spans");
         let i = which.get(b).copied().unwrap_or(b);
         let legs = *legs;
         let mut made = Vec::new();
+        let mut body = Brep::new_with_infinite_region()?;
+        body.set_editing_enabled(true);
         // on a closed joint a span that starts at the joint's start and one that ends at its
         // end meet at the seam: one piece, with no caps and no shaped ends there; at a corner
         // a span's end is square, capped
@@ -2276,24 +2283,24 @@ fn beads_together(
             ends,
             tol,
         };
+        alone.push(body);
         defined.push((made, weld));
     }
-    let mut joined = None;
-    if !built.is_empty() {
+    // Each joint's faces are closed alone and its beads then put beside the others'. Beads that
+    // run into each other (two ribs crossing) lie partly inside one another and may share an
+    // edge: stitched together, which faces belong to which bead is found again by rays, and a
+    // bead taken for another's hollow gave the wrong volume.
+    {
         crate::profile::profile_scope!(k, "weld::bead::together_close");
-        close_bead_body(k, &mut body, tol)?;
-        for ((_, blend, _), (made, weld)) in built.iter().zip(&defined) {
-            blend.define_faces(&mut body, made, weld)?;
+        for ((body, (_, blend, _)), (made, weld)) in alone.iter_mut().zip(&built).zip(&defined) {
+            k.check_cancelled(OP)?;
+            close_bead_body(k, body, tol)?;
+            blend.define_faces(body, made, weld)?;
         }
-        joined = Some(body);
     }
-    for bead in carried {
-        crate::profile::profile_scope!(k, "weld::bead::together_carried_union");
-        joined = Some(match joined {
-            None => bead,
-            Some(all) => crate::boolean::api_brep::boolean_union(k, all, bead)?,
-        });
-    }
+    let first = alone.len();
+    alone.extend(carried);
+    let joined = beside_each_other(k, alone, first)?;
     for (((legs, ..), &i), (toes, (blend, params))) in built.iter().zip(&which).zip(toes_read) {
         // (none where the bead is cut away)
         let cuts = behind.get(i).map_or(&[][..], Vec::as_slice);
@@ -2317,6 +2324,48 @@ fn beads_together(
         }
     }
     joined.ok_or_else(|| defect("no bead was made, though every joint is built or refused"))
+}
+
+/// `bead` united with `body`, the beads joined with it so far (none yet: itself).
+///
+/// # Errors
+///
+/// The union's.
+fn united(k: &mut Kernel, body: Option<Brep>, bead: Brep) -> Result<Brep> {
+    match body {
+        None => Ok(bead),
+        Some(body) => crate::boolean::api_brep::boolean_union(k, body, bead),
+    }
+}
+
+/// `beads` in one body, each as it is: copied in beside the others, nothing glued, cut or sorted
+/// into solids and hollows again, so beads may run into each other. The body's tolerance is the
+/// widest of theirs, as if they had been closed together. `None` for no beads.
+///
+/// The faces of the beads from the one at `planes` on are copied as the planes they lie in where they
+/// are flat, as a union copies those of the body it adds: a carried bead. The first bead stays as it is.
+///
+/// # Errors
+///
+/// Those of the copies and of the tolerance; [`SolidError::Cancelled`].
+fn beside_each_other(k: &mut Kernel, beads: Vec<Brep>, planes: usize) -> Result<Option<Brep>> {
+    let widest = beads.iter().map(Brep::tolerance).fold(0.0, f64::max);
+    let mut beads = beads.into_iter();
+    let Some(mut all) = beads.next() else {
+        return Ok(None);
+    };
+    if beads.as_slice().is_empty() {
+        return Ok(Some(all));
+    }
+    for (i, bead) in (1..).zip(beads) {
+        k.check_cancelled(OP)?;
+        let flat = i >= planes;
+        crate::boolean::merge::p3::combine_brep(k, &mut all, &bead, None, None, flat)?;
+    }
+    crate::topology::brep::p2::set_tolerance(k, &mut all, widest, true, true)?;
+    all.refresh_cached_topology();
+    all.use_arena_naming()?;
+    Ok(Some(all))
 }
 
 /// Whether `refused` is a toe off its face ([`NoRoomReason::LegPastFace`]) or a station with

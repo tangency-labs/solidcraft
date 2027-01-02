@@ -224,7 +224,8 @@ pub(super) fn rejoined(cells: Vec<Body>) -> Vec<Body> {
 
 /// `left`, the pieces of `bead`, without those that hold nothing of its root: what the bead's
 /// thickness leaves behind a part standing at an angle on the joint's end (B42-5). All of them where
-/// no root is read or none holds any. `cut`: the part cut out of the bead.
+/// no root is read or none holds any. `cut`: the part cut out of the bead. A bead along a foot of that part
+/// too, one with the one it cuts off, holds the whole root it has there and is no crumb (#46272).
 fn rooted(bead: &Body, left: Vec<Body>, cut: &Body, parts: &[(&str, &Body)]) -> Vec<Body> {
     if left.len() < 2 {
         return left;
@@ -248,20 +249,59 @@ fn rooted(bead: &Body, left: Vec<Body>, cut: &Body, parts: &[(&str, &Body)]) -> 
     }
     // (`Body::edge_faces_and_points` runs its lines a thousandth of the body off a curved edge)
     let chord = (bead.size() * 1e-3).max(TOUCH);
+    let long = |line: &[P3]| -> f64 { line.windows(2).map(|w| length(vsub(w[1], w[0]))).sum() };
     let holds = |piece: &Body| {
         lines(piece).iter().any(|line| {
-            let long: f64 = line.windows(2).map(|w| length(vsub(w[1], w[0]))).sum();
             roots.iter().any(|root| {
                 let near = if root.len() == 2 { TOUCH } else { chord };
-                long > 4.0 * near && [line[0], middle_of(line), line[line.len() - 1]].iter().all(|p| off_line(*p, root) <= near)
+                long(line) > 4.0 * near && [line[0], middle_of(line), line[line.len() - 1]].iter().all(|p| off_line(*p, root) <= near)
             })
         })
     };
     let held: Vec<bool> = left.iter().map(holds).collect();
-    if !held.contains(&true) {
+    if !held.contains(&true) || !held.contains(&false) {
         return left;
     }
-    left.into_iter().zip(held).filter_map(|(piece, held)| held.then_some(piece)).collect()
+    let at_cut = roots_at_cut(bead, cut, parts);
+    // (all of such a root, and the piece may run on past it, where the bead cut off was: of a bead's end that
+    // stands on the part a crumb has a bit)
+    let whole = |piece: &Body| {
+        lines(piece).iter().any(|line| {
+            at_cut.iter().any(|root| {
+                let near = if root.len() == 2 && line.len() == 2 { TOUCH } else { chord };
+                long(root) > 4.0 * near && [root[0], middle_of(root), root[root.len() - 1]].iter().all(|p| off_line(*p, line) <= near)
+            })
+        })
+    };
+    left.into_iter().zip(held).filter_map(|(piece, held)| (held || whole(&piece)).then_some(piece)).collect()
+}
+
+/// The edges of `bead` along a foot of the part `cut`: one of the two faces there lies on that part, the other on
+/// another one. Not where the bead's end only stands flush with the part's corner: that end lies on no part.
+fn roots_at_cut(bead: &Body, cut: &Body, parts: &[(&str, &Body)]) -> Vec<Vec<P3>> {
+    let edges: Vec<(Vec<u32>, Vec<P3>)> =
+        bead.edge_faces_and_points().into_iter().map(|(on, points)| (on, points.into_iter().map(arr).collect())).collect();
+    let lies = |part: &Body, p: P3| {
+        !box_beyond(part, p, DEFAULT_REACH_MM) && part.classify_point(Vec3::from(p)).is_ok_and(|class| class == PointClass::OnBoundary)
+    };
+    let others = || parts.iter().map(|(_, part)| *part).filter(|part| !std::ptr::eq(*part, cut));
+    let mut roots = Vec::new();
+    for (i, (faces, line)) in edges.iter().enumerate() {
+        let &[f, g] = &faces[..] else { continue };
+        if line.len() < 2 || f == g || !lies(cut, middle_of(line)) {
+            continue;
+        }
+        // (a face lies on a part that another of its edges lies on too)
+        let on = |face: u32, part: &Body| {
+            let mut more = edges.iter().enumerate().filter(|(k, (on, line))| *k != i && on.contains(&face) && line.len() > 1);
+            more.any(|(_, (_, line))| lies(part, middle_of(line)))
+        };
+        let mut along = others().filter(|part| lies(part, middle_of(line)));
+        if along.any(|part| (on(f, cut) && on(g, part)) || (on(g, cut) && on(f, part))) {
+            roots.push(line.clone());
+        }
+    }
+    roots
 }
 
 pub(super) fn length(v: P3) -> f64 {
