@@ -65,6 +65,8 @@ struct SavedCamera {
     up: UpAxis,
     #[serde(default, deserialize_with = "solidcraft_viewport::frame_or_none")]
     frame: Option<ViewFrame>,
+    #[serde(default)]
+    shift: [f64; 2],
 }
 
 impl Default for RenderSetup {
@@ -225,7 +227,7 @@ impl RenderSetup {
             || !camera.fov.is_finite()
             || !(0.0..std::f64::consts::PI).contains(&camera.fov)
         {
-            return Err(DocError::Invalid("invalid render camera (finite mm/radians, positive distance, 0 <= fov < pi required)".into()));
+            return Err(DocError::Invalid("invalid render camera (finite mm/radians, positive distance, 0 <= fov < pi, and a picture shift of at most the picture's height either way required)".into()));
         }
         if !self.exposure_ev.is_finite() || !(-32.0..=32.0).contains(&self.exposure_ev) {
             return Err(DocError::Invalid("render exposure must be finite and between -32 and 32 EV".into()));

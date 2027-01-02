@@ -1268,6 +1268,8 @@ fn ribbon_navigation_reuses_inspector_and_preserves_exact_unsaved_intent() {
         ("render.stage.backdrop", Editor::Environment),
         ("render.quality.prepare", Editor::Sampling),
         ("render.status", Editor::Check),
+        ("render.camera.align", Editor::Camera),
+        ("render.camera.focus", Editor::Camera),
         ("render.camera.get", Editor::Camera),
         ("render.camera.set", Editor::Camera),
         ("render.preset.apply", Editor::Scene),

@@ -2128,18 +2128,27 @@ fn gpu_thin_lens_focus_and_defocus_match_geometric_oracle() {
         compilation_options: Default::default(),
         cache: None,
     });
-    for (yaw, pitch, roll, fov) in [(0.0, 0.0, 0.0, 0.7), (-0.45, 0.5, 0.7, 0.7), (-0.45, 0.5, 0.7, 2.0)] {
+    for (yaw, pitch, roll, fov, shift) in [
+        (0.0, 0.0, 0.0, 0.7, [0.0; 2]),
+        (-0.45, 0.5, 0.7, 0.7, [0.0; 2]),
+        (-0.45, 0.5, 0.7, 2.0, [0.0; 2]),
+        // A picture moved in the lens plane (#45622) keeps the focus plane square to the sight.
+        (-0.45, 0.5, 0.7, 0.7, [0.2, -0.35]),
+    ] {
         let mut request = request(2);
-        request.camera = Camera { distance: 12.0, fov, yaw, pitch, roll, ..Default::default() };
+        request.camera = Camera { distance: 12.0, fov, yaw, pitch, roll, shift, ..Default::default() };
         let camera = request.camera;
         let lens = solidcraft_render::job::ThinLens { aperture_radius_mm: 0.4, focus_distance_mm: 9.0 };
         let options = JobOptions { lens: Some(lens), ..Default::default() };
         let mut task = Task::new(context.clone(), sphere(white()), request, options, CancelToken::default()).unwrap();
         let (right, up, back) = camera.basis();
         let eye = back * camera.distance;
+        // Where the middle of the picture lies from the line of sight, in the plane of focus.
+        let [x, y] = camera.shift_at_target().map(|moved| -moved * lens.focus_distance_mm / camera.distance);
+        let middle = right * x + up * y;
         for (ux, uy) in [(0.0_f64, 0.0_f64), (0.7, -0.6)] {
-            let focal =
-                eye + (right * ux + up * uy) * (camera.half_height() * lens.focus_distance_mm / camera.distance) - back * lens.focus_distance_mm;
+            let focal = eye + middle + (right * ux + up * uy) * (camera.half_height() * lens.focus_distance_mm / camera.distance)
+                - back * lens.focus_distance_mm;
             for (radial, azimuth) in [(0.0_f64, 0.0_f64), (0.25, 0.125), (0.75, 0.625), (0.999, 0.999)] {
                 let mut params = task.parameters(1).unwrap();
                 params.truncate(96);
@@ -2163,7 +2172,9 @@ fn gpu_thin_lens_focus_and_defocus_match_geometric_oracle() {
                 // Differentiate independently constructed f64 rays with the lens
                 // point fixed; the production helper keeps no camera live state.
                 let direction_at = |x: f64, y: f64| {
-                    ((right * x + up * y) * (camera.half_height() * lens.focus_distance_mm / camera.distance) - back * lens.focus_distance_mm - disk)
+                    (middle + (right * x + up * y) * (camera.half_height() * lens.focus_distance_mm / camera.distance)
+                        - back * lens.focus_distance_mm
+                        - disk)
                         .normalized()
                         .unwrap()
                 };
@@ -2197,6 +2208,68 @@ fn gpu_thin_lens_focus_and_defocus_match_geometric_oracle() {
                     assert!(miss < f32_limit(reach), "fov={fov},uv=({ux},{uy}),depth={depth}: off by {miss:e}");
                 }
             }
+        }
+    }
+}
+
+/// #45622: a shifted picture shows the same view moved by as many pixels, and every renderer
+/// moves it alike: raster, CPU rays, the path tracer and the wavefront tracer.
+#[test]
+fn every_renderer_moves_a_shifted_picture_alike() {
+    use solidcraft_render::job::{CpuHost, Integrator, JobId, RaytraceOptions};
+    let Some(executor) = executor() else { return };
+    let mut scene = sphere_grid(white(), 24, 48);
+    // The wavefront tracer takes no flat triangles, and every second one at the poles is.
+    let mesh = Arc::make_mut(&mut scene.meshes[0].mesh);
+    mesh.triangles.retain(|corners| {
+        let [a, b, c] = corners.map(|corner| mesh.positions[corner as usize]);
+        a.dist(b).min(b.dist(c)).min(c.dist(a)) > 1e-6
+    });
+    mesh.tri_face.truncate(mesh.triangles.len());
+    // The middle of the silhouette and its area, in pixels.
+    let outline = |(host, integrator, progressive): (&ImageHost, Integrator, bool), fov: f64, shift: [f64; 2]| {
+        let mut image = request(80);
+        image.camera = Camera { target: Vec3::new(0.4, 0.3, 0.0), fov, shift, distance: 6.0, ..image.camera };
+        image.transparent_background = true;
+        image.integrator = integrator;
+        image.raytrace = (integrator == Integrator::Raytrace).then(RaytraceOptions::default);
+        let options = if progressive { JobOptions { samples: 16, max_depth: 2, seed: 7, ..Default::default() } } else { JobOptions::default() };
+        let job = host.submit_with_options(JobId { session: 1, serial: 1, generation: 1 }, 1, scene.clone(), image, options).unwrap();
+        let status = job.wait_timeout(Duration::from_secs(120)).unwrap();
+        let frame = job.frame().unwrap().unwrap_or_else(|| panic!("{integrator:?}: {:?}", status.error));
+        let picture = ::image::load_from_memory(frame.png()).unwrap().to_rgba8();
+        let covered: Vec<[f64; 2]> =
+            picture.enumerate_pixels().filter(|(_, _, pixel)| pixel.0[3] > 127).map(|(x, y, _)| [f64::from(x), f64::from(y)]).collect();
+        let count = covered.len() as f64;
+        ([0, 1].map(|axis| covered.iter().map(|at| at[axis]).sum::<f64>() / count), count)
+    };
+    let cpu = CpuHost::for_platform().unwrap();
+    let path = ImageHost::with_executor(Arc::new(executor)).unwrap();
+    let wavefront = crate::wavefront::host().unwrap();
+    for fov in [0.0, 0.7] {
+        let mut seen = Vec::new();
+        for (name, renderer) in [
+            ("raster", (&cpu, Integrator::Raster, false)),
+            ("CPU rays", (&cpu, Integrator::Raytrace, false)),
+            ("path tracer", (&path, Integrator::Raster, true)),
+            ("wavefront", (&wavefront, Integrator::Raster, true)),
+        ] {
+            let (at, area) = outline(renderer, fov, [0.0; 2]);
+            // 0.1 of 80 pixels to the right, 0.15 up, and the other way round.
+            for (shift, pixels) in [([0.1, 0.15], [8.0, -12.0]), ([-0.1, -0.05], [-8.0, 4.0])] {
+                let (moved, moved_area) = outline(renderer, fov, shift);
+                assert!((area - moved_area).abs() <= 0.02 * area, "{name}, fov {fov}: {area} became {moved_area} pixels");
+                for axis in [0, 1] {
+                    let by = moved[axis] - at[axis];
+                    assert!((by - pixels[axis]).abs() < 0.2, "{name}, fov {fov}, {shift:?}: moved {by}, not {}", pixels[axis]);
+                }
+                seen.push((name, shift, moved));
+            }
+        }
+        for (name, shift, at) in &seen {
+            let (_, _, first) = seen.iter().find(|(_, other, _)| other == shift).unwrap();
+            let apart = (at[0] - first[0]).hypot(at[1] - first[1]);
+            assert!(apart < 0.3, "{name}, fov {fov}, {shift:?}: {at:?} against the raster's {first:?}");
         }
     }
 }
@@ -6914,6 +6987,7 @@ fn gpu_ui_box_coat_and_color_map_keep_every_raw_sample_finite() {
         up: solidcraft_viewport::UpAxis::Z,
         // Test change: Camera gained `frame` (the design's own orientation, #6455); None is the camera as before.
         frame: None,
+        shift: [0.0; 2],
     };
     let options: JobOptions = serde_json::from_value(json!({
         "samples":4,"max_depth":3,"seed":7,"exposure_ev":0.5,"tone_map":"aces_fitted",

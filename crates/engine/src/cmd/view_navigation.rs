@@ -397,7 +397,7 @@ fn facing(cam: &Camera, direction: cad_values::Vec3, top: Option<(cad_values::Ve
     .unwrap_or_else(|| cam.looking_from(direction))
 }
 
-fn pick_target(s: &Session, selection: &Sel) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
+pub(super) fn pick_target(s: &Session, selection: &Sel) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
     let state = s.world_state().ok()?;
     match selection {
         Sel::Face { body, index, point } if point.is_finite() => {
@@ -1909,7 +1909,8 @@ mod tests {
                 let mut s = Session::default();
                 let before = s.doc.to_json();
                 // Test change: Camera gained `frame` (the design's own orientation, #6455); None is the camera as before.
-                let cam = Camera { up, yaw, pitch, roll, target: Vec3::new(10.0, 20.0, 30.0), distance: 123.0, fov: 0.6, frame: None };
+                let cam =
+                    Camera { up, yaw, pitch, roll, target: Vec3::new(10.0, 20.0, 30.0), distance: 123.0, fov: 0.6, frame: None, shift: [0.0; 2] };
                 let (right, screen_up, back) = cam.basis();
                 for fit in [false, true] {
                     let result = s.execute("view.navigate", &json!({"camera":cam,"action":"turn_around","fit":fit})).unwrap();

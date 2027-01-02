@@ -5890,6 +5890,7 @@ impl SolveApp {
             }
         }
         v.extend(agent_chat::hovered_chip(self).iter().cloned());
+        v.extend(render_workspace::shot::line_up::lit(self));
         v.extend(agent_chat::model_changes_targets(self));
         v.extend(sketch_text::highlighted(self));
         v.extend(sketch_tools::highlighted(self));
@@ -7028,6 +7029,8 @@ impl SolveApp {
             self.ui.up_axis = to.up;
         } else {
             to.up = self.cam.up;
+            // Only a render shot moves its picture.
+            to.shift = [0.0; 2];
         }
         if animate {
             self.animate_to(to);

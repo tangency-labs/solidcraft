@@ -11,7 +11,9 @@ fn wavefront_texture_gradients(record:u32,n:vec3<f32>,d:vec3<f32>,distance:f32,p
     var dy=camera_dy;
     if primary && abs(incidence)>1e-6 {
         if perspective {
-            let scale=distance*dot(d,-camera.back.xyz);
+            // The back vector leans with a picture shift (eye.w 2); the line of sight does not.
+            let back=select(camera.back.xyz,cross(unit(camera.right.xyz),unit(camera.up.xyz)),camera.eye.w>1.5);
+            let scale=distance*dot(d,-back);
             dx=(dx-d*dot(d,dx))*scale;
             dy=(dy-d*dot(d,dy))*scale;
         }

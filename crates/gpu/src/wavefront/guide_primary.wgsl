@@ -30,7 +30,9 @@ fn guide_primary(@builtin(global_invocation_id) id: vec3<u32>) {
     if h.index==MISS || h.index>=GLASS_SIDE_BASE {return;}
     let t=triangles[h.index];
     let g=normalize(cross(t.b.xyz-t.a.xyz,t.c.xyz-t.a.xyz));
-    let depth=dot(o+d*h.distance-camera.eye.xyz,-camera.back.xyz);
+    // The back vector leans with a picture shift (eye.w 2); the line of sight does not.
+    let back=select(camera.back.xyz,cross(normalize(camera.right.xyz),normalize(camera.up.xyz)),camera.eye.w>1.5);
+    let depth=dot(o+d*h.distance-camera.eye.xyz,-back);
     if depth<=0.0 {return;}
     guide_pixels[i]=GuidePixel(vec4(g,depth),vec4(u32(t.a.w),bitcast<vec3<u32>>(t.color.xyz)));
 }

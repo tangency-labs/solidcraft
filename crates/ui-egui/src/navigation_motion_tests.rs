@@ -92,6 +92,7 @@ fn random_camera(rng: &mut Rng) -> Camera {
         fov: if rng.coin() { 0.0 } else { rng.range(0.1, 1.2) },
         up: if rng.below(5) == 0 { UpAxis::Y } else { UpAxis::Z },
         frame: None,
+        shift: [0.0; 2],
     }
 }
 

@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 use solidcraft_doc::render_settings::{RenderSettings, RenderSetup};
 
 use super::check::whole;
-use super::types::not_blank_pattern;
+use super::delete::SelectionItems;
+use super::types::{Point3, not_blank_pattern};
 
 /// The largest size a camera's target coordinates and distance may have, in mm, as a saved
 /// render setup keeps them (`RenderSetup::validate`).
@@ -70,6 +71,7 @@ impl JsonSchema for RenderCamera {
         if given {
             distance["maximum"] = json!(MAX_LENGTH_MM);
         }
+        let shift = picture_shift();
         let bounds = if given { " Lengths are at most 1e9 mm in size, and angles at most 1e6 radians." } else { "" };
         json_schema!({
             "description": format!("A render camera orbiting a target point. Lengths are in mm and angles in radians, about the design frame in `frame` when there is one, else about the up axis.{bounds}"),
@@ -88,12 +90,26 @@ impl JsonSchema for RenderCamera {
                 "distance": distance,
                 "fov": {"description": "Vertical field of view in radians; 0 is orthographic, with visible height 0.8 times distance.", "type": "number", "minimum": 0, "exclusiveMaximum": std::f64::consts::PI},
                 "up": {"description": "The world's up axis. Default: z.", "enum": ["z", "y"], "default": "z"},
-                "frame": {"description": "The design's own frame the angles are in (#6455): {front, top}, two principal world axes at right angles, or null for none (the up axis). A render camera is kept as given, not turned into the design's frame, so omitted is null, as in render setups saved before frames. Every camera given back has it. A given camera with a bad `frame` is refused.", "type": ["object", "null"]}
+                "frame": {"description": "The design's own frame the angles are in (#6455): {front, top}, two principal world axes at right angles, or null for none (the up axis). A render camera is kept as given, not turned into the design's frame, so omitted is null, as in render setups saved before frames. Every camera given back has it. A given camera with a bad `frame` is refused.", "type": ["object", "null"]},
+                "shift": shift
             },
             "required": ["target", "yaw", "pitch", "distance", "fov"],
             "additionalProperties": false
         })
     }
+}
+
+/// The schema of a camera's `shift`, here and in the view commands' cameras.
+pub(super) fn picture_shift() -> Value {
+    let most = solidcraft_viewport::MAX_PICTURE_SHIFT;
+    json!({
+        "description": "How far the lens moves the picture, [right, up], as shares of the picture's height; the eye and the line of sight stay. Left out of a camera given back when zero. Default: [0, 0].",
+        "type": "array",
+        "items": {"type": "number", "minimum": -most, "maximum": most},
+        "minItems": 2,
+        "maxItems": 2,
+        "default": [0.0, 0.0]
+    })
 }
 
 /// `serde(default)` makes schemars publish `"default": null` on a key; drop it from a key the
@@ -187,6 +203,66 @@ fn aspect_schema(_: &mut SchemaGenerator) -> Schema {
     })
 }
 
+/// Line the camera in the view up with the product. Nothing in the design changes, and there is
+/// no undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AlignParams {
+    pub mode: AlignMode,
+    /// The items to line up with, in order: a planar face for `face`, and a reference: a straight
+    /// edge, an axis, a round face for its axis, two points, or a planar face for its normal. Default: the selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SelectionItems")]
+    pub items: Option<SelectionItems>,
+    /// Which way the reference is to run in the picture, for `face` and `level`. `uprights` always
+    /// puts it up the picture.
+    #[serde(default)]
+    pub across: ReferenceRuns,
+    /// Turn the reference the other way round: the picture ends half a turn on.
+    #[serde(default)]
+    pub flip: bool,
+}
+
+/// What `render.camera.align` lines up.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AlignMode {
+    /// Look squarely at the face, from its outer side, with the picked point in the middle. A
+    /// reference among the other items sets the roll; without one the up axis stays up.
+    Face,
+    /// Keep the line of sight and change the roll alone.
+    Level,
+    /// Turn about the target until the line of sight is square to the reference, which then runs
+    /// up the picture: lines along it stay upright and parallel in perspective too.
+    Uprights,
+}
+
+/// Which way a reference runs in the picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferenceRuns {
+    /// From side to side.
+    #[default]
+    Horizontal,
+    /// From bottom to top.
+    Up,
+}
+
+/// Find the focus distance that makes a point sharp for the camera in the view. Nothing moves and
+/// nothing is saved.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FocusParams {
+    /// The point to focus on. Default: the newest of `items` that names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Point3")]
+    pub point: Option<Point3>,
+    /// A face, an edge, a vertex or a point, as it was picked. Default: the selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SelectionItems")]
+    pub items: Option<SelectionItems>,
+}
+
 /// Put a saved render setup's camera, with its roll and up axis, in the view. Nothing in the
 /// design changes, and there is no undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -254,6 +330,48 @@ pub struct CameraFitted {
     /// Whether nothing visible was there to frame. The camera then isn't moved: it stays the
     /// one set in the view, or the default camera when none was.
     pub empty: bool,
+    /// Always false: the design doesn't change.
+    pub document_changed: bool,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `render.camera.align` returns: the camera, now in the view.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CameraAligned {
+    pub camera: RenderCamera,
+    /// The line the picture was lined up with, or `null` for a face without a reference.
+    pub reference: Option<SeenReference>,
+    /// Always false: the design doesn't change.
+    pub document_changed: bool,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// A reference line, in space and in the picture.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SeenReference {
+    /// A point on it, in mm.
+    pub point: [f64; 3],
+    /// A unit vector along it.
+    pub direction: [f64; 3],
+    /// The way it runs in the picture now, `[right, up]`, a unit vector.
+    pub in_picture: Option<[f64; 2]>,
+}
+
+/// What `render.camera.focus` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FocusFound {
+    /// The point, in mm: on the exact face or edge for a pick on one.
+    pub point: [f64; 3],
+    /// From the eye along the line of sight: the lens's `focus_distance_mm`.
+    pub focus_distance_mm: f64,
+    /// How far the point is off the line of sight, in mm.
+    pub lateral_mm: f64,
+    /// From the eye straight to the point, in mm.
+    pub slant_mm: f64,
     /// Always false: the design doesn't change.
     pub document_changed: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.

@@ -1878,12 +1878,20 @@ impl Task {
         let camera = self.request.camera;
         let (right, up, back) = camera.basis();
         let perspective = camera.fov > 0.0;
+        // 2 says that `back` leans with the picture shift: the shader then takes the line of sight
+        // from the picture's axes (`line_of_sight_back` in path.wgsl).
+        let kind = match (perspective, camera.shift == [0.0; 2]) {
+            (false, _) => 0.0,
+            (true, true) => 1.0,
+            (true, false) => 2.0,
+        };
         // The geometry is rebased on `origin`, not on the camera target: the eye carries the offset.
         let offset = camera.target - self.origin;
         let eye = back * (camera.distance * if perspective { 1.0 } else { 4.0 });
         // Adding an exactly zero offset would still turn a -0.0 component into +0.0.
         let eye = if offset == Vec3::ZERO { eye } else { offset + eye };
-        scene::vector(bytes, eye, if perspective { 1.0 } else { 0.0 });
+        let (eye, back) = camera.shifted_rays(eye);
+        scene::vector(bytes, eye, kind);
         scene::vector(
             bytes,
             right * camera.half_height() * (f64::from(self.request.width) / f64::from(self.request.height)),

@@ -263,8 +263,9 @@ fn admit_layout_with_workers(scene: &ProductScene, request: &ImageRequest, optio
         let camera = &request.camera;
         let radius = if scene.meshes.is_empty() { 10.0 } else { scene.bounds.diagonal().max(10.0) + scene.bounds.center().dist(camera.target) };
         let clip = camera.clip(radius);
-        let slope = (camera.half_height() / camera.distance) * (f64::from(width) / f64::from(height)).hypot(1.0)
-            + lens.aperture_radius_mm / lens.focus_distance_mm;
+        // The picture shift leans the outermost rays further.
+        let [half_width, half_height] = camera.half_holding_shift(f64::from(width) / f64::from(height));
+        let slope = half_width.hypot(half_height) / camera.distance + lens.aperture_radius_mm / lens.focus_distance_mm;
         let scale = slope.hypot(1.0);
         let eye = camera.eye();
         let origin_bound = eye.x.abs().max(eye.y.abs()).max(eye.z.abs()) + lens.aperture_radius_mm + clip.0.abs() * scale;

@@ -30,6 +30,7 @@ pub(crate) use jobs::{
 mod library;
 mod library_data;
 mod lights;
+pub(crate) mod line_up;
 mod optical_bindings;
 mod physical_library;
 mod resources;
@@ -147,6 +148,14 @@ CommandSpec::new("render.camera.fit", "Frame Render Subject", crate::checked!("r
     .contract(&crate::schema::TypedContract::<crate::schema::render_camera::FitParams>::new())
     .output(crate::schema::output_schema_for::<crate::schema::render_camera::CameraFitted>)
     .params("aspect?: the picture's width over its height, 0.000001 to 1000000 (default 1). Fits the current camera to the visible product bounds through the shared Camera::fit contract, moving back for a picture taller than wide so its sides hold the product too; changes only view state, not a saved setup, rendering job, stage or engineering geometry."),
+CommandSpec::new("render.camera.align", "Line Up Render Camera", crate::checked!("render.camera.align", line_up::align)).icon("camera").noundo()
+    .contract(&crate::schema::TypedContract::<crate::schema::render_camera::AlignParams>::new())
+    .output(crate::schema::output_schema_for::<crate::schema::render_camera::CameraAligned>)
+    .params("mode: face|level|uprights; items?: selection items, default the selection; across?: horizontal|up (default horizontal); flip?: false. face looks squarely at the first planar face, with the other items as its reference. level keeps the line of sight and rolls until the reference (a straight edge, an axis, the axis of a round face, two points or a planar face's normal) runs across the picture that way. uprights turns about the target until the sight is square to the reference, which then runs up the picture, so lines along it stay parallel; move the picture with the camera's shift. flip turns the reference the other way round. A reference the picture shows as a point is refused and nothing changes. Changes only view state, not a saved setup."),
+CommandSpec::new("render.camera.focus", "Find Focus Distance", crate::checked!("render.camera.focus", line_up::focus)).icon("camera").noundo()
+    .contract(&crate::schema::TypedContract::<crate::schema::render_camera::FocusParams>::new())
+    .output(crate::schema::output_schema_for::<crate::schema::render_camera::FocusFound>)
+    .params("point?: [x, y, z] in mm, or items?: selection items, default the selection (the newest that names a point). Returns the lens's focus_distance_mm for that point, measured along the line of sight, with its distance off it and straight from the eye. Needs a perspective camera. Nothing moves and nothing is saved: put the distance in a saved setup's lens to use it."),
 CommandSpec::new("render.preset.resolve", "Review Native Studio", crate::checked!("render.preset.resolve", studio_presets::resolve)).icon("render_scene").noundo()
     .contract(&studio_presets::PRESET_CONTRACT)
     .output(crate::schema::output_schema_for::<crate::schema::render_presets::StudioComposition>)
