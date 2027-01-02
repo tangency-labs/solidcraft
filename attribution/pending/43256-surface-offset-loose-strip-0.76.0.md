@@ -1,1 +1,0 @@
-| crates/engine/src/tests/fixtures/surface-offset-loose-strip-0.76.0.sc | SolidCraft contributors | Original synthetic sheet of a floor and two leaning walls with a Surface Offset, saved by the SolidCraft 0.76.0 release CLI for issue #43256; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |

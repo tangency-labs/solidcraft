@@ -1,4 +1,0 @@
-| `crates/engine/src/tests/fixtures/rounded-end-shell-0.73.0.sc` | SolidCraft | made for the test, not from anyone's model: a block with a cylinder joined at its end and a shell to the outside, saved with SolidCraft 0.73.0 (#42675) | MIT OR Apache-2.0 |
-| `crates/engine/src/tests/fixtures/rounded-end-shell-0.75.0.sc` | SolidCraft | made for the test, not from anyone's model: a block with a cylinder joined at its end and a shell to the outside, saved with SolidCraft 0.75.0 (#42675) | MIT OR Apache-2.0 |
-| `crates/engine/src/tests/fixtures/rounded-end-shell-0.76.0.sc` | SolidCraft | made for the test, not from anyone's model: a block with a cylinder joined at its end and a shell to the outside, saved with SolidCraft 0.76.0 (#42675) | MIT OR Apache-2.0 |
-| assets/locales/pending/42675-shell-metal-over-opening.json | SolidCraft contributors | Original Shell note on metal left over an opening, and translations | MIT OR Apache-2.0 |

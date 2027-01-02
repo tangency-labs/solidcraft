@@ -1635,6 +1635,9 @@ impl FilletSession<'_> {
                     ),
                     trimmed => trimmed,
                 };
+                // not the fork's (#10843): any other overflow that does not trim names the size
+                // at which its blends stay on their faces
+                let result = session.size_overflow_not_trimmed(k, result);
                 session.objects.target.set_editing_enabled(editing);
                 if let Some(output) = error_out {
                     output.assign(&session.executive.error);

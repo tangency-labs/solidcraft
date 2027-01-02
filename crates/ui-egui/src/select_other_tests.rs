@@ -662,6 +662,38 @@ fn holding_still_opens_the_list_while_a_navigation_mode_is_lit() {
     }
 }
 
+/// A press held still on an arrow or the angle handle of the open tool is about that handle: no
+/// list of what lies behind it, and no "Nothing to select here" (#45946). The pull works after it.
+#[test]
+fn a_press_held_still_on_a_tools_handle_lists_nothing() {
+    for (handle, pull) in [("arrow", egui::vec2(0.0, -60.0)), ("taper", egui::vec2(60.0, 0.0))] {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [8, 6]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.call("ui.view", json!({"view": "iso"}));
+        h.app.start("solid.extrude");
+        h.settle();
+        let at = crate::scenario::handle_at(handle).unwrap_or_else(|| panic!("no {handle}"));
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.step(&json!({"move": [at.x, at.y]})).unwrap();
+        h.frames(2);
+        let status = h.app.status.clone();
+        h.app.synthetic.push(button(at, true));
+        h.frames(60);
+        assert!(!crate::select_other::is_open(&h.app), "{handle}: no list");
+        assert_eq!(h.app.status, status, "{handle}: no message");
+        let values = |h: &Harness| format!("{:?}", h.app.dialog.as_ref().unwrap().kind);
+        let before = values(&h);
+        let to = at + pull;
+        h.app.synthetic.push(egui::Event::PointerMoved(to));
+        h.frames(3);
+        h.app.synthetic.push(button(to, false));
+        h.frames(3);
+        assert_ne!(values(&h), before, "{handle}: pulled after the hold");
+    }
+}
+
 /// A press held still on a line keeps the line lit until the list opens, with Orbit, Pan or
 /// Zoom lit as with none: the press is not navigating yet (#8864).
 #[test]
@@ -1243,6 +1275,80 @@ fn covered_edge() -> (Harness, egui::Pos2) {
     h.call("ui.view", json!({"view":"fit"}));
     let at = h.at(&json!({"world":[5,0,10]})).unwrap();
     (h, egui::pos2(at[0] as f32, at[1] as f32))
+}
+
+/// #42042: Selection distance is how near the pointer must be to an edge or a sketch curve, and corners, points and
+/// axes follow it in proportion. The highlight under the pointer and the click agree at every setting, a change of the
+/// setting counts at once, with the pointer where it was, and of two lines in reach the nearer one is taken.
+#[test]
+fn the_selection_distance_decides_how_near_a_pick_must_be() {
+    use crate::viewport::{Hit, pick, pick_cached, projection};
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Left"})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[10.5,0,0],"body_name":"Right"})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+    let screen = |x: f64, y: f64, z: f64| proj.to_screen(cad_values::Vec3::new(x, y, z)).unwrap();
+    // Away from the model: left of the Left box, beside the middle of its side, and off its corner.
+    let (side, corner) = (screen(0.0, 5.0, 10.0), screen(0.0, 0.0, 10.0));
+    let hits = |h: &mut Harness, distance: f32, at: egui::Pos2| -> Vec<Hit> {
+        h.app.preferences.selection_distance = distance;
+        let hover = pick_cached(&mut h.app, &proj, at);
+        assert_eq!(format!("{hover:?}"), format!("{:?}", pick(&h.app, &proj, at)), "the highlight is what a click takes, at {distance}");
+        hover
+    };
+    assert_eq!(crate::prefs::Prefs::default().selection_distance, 6.0);
+    let edge = |hits: &[Hit]| hits.iter().any(|hit| matches!(hit, Hit::Edge { .. }));
+    let vertex = |hits: &[Hit]| hits.iter().any(|hit| matches!(hit, Hit::Vertex { .. }));
+    for distance in [1.0, 2.0, 6.0, 12.0, 20.0_f32] {
+        let mut off = |pixels: f32| edge(&hits(&mut h, distance, side - egui::vec2(pixels, 0.0)));
+        assert_eq!((off(distance - 0.4), off(distance + 0.4)), (true, false), "an edge at {distance} pixels");
+        // A corner reaches 7 pixels where an edge reaches 6.
+        let reach = distance * 7.0 / 6.0;
+        let mut off = |pixels: f32| vertex(&hits(&mut h, distance, corner - egui::vec2(pixels, 0.0)));
+        assert_eq!((off(reach - 0.4), off(reach + 0.4)), (true, false), "a corner at {distance} pixels");
+    }
+    // The pointer stays, the setting changes: 6 reaches the edge 5 pixels off, 2 does not.
+    let near = side - egui::vec2(5.0, 0.0);
+    assert!(edge(&hits(&mut h, 6.0, near)) && !edge(&hits(&mut h, 2.0, near)) && edge(&hits(&mut h, 6.0, near)));
+
+    // Between the two boxes, nearer the Right one: that one, however far the setting reaches.
+    let (left, right) = (screen(10.0, 5.0, 10.0), screen(10.5, 5.0, 10.0));
+    let between = left + (right - left) * 0.9;
+    for distance in [6.0, 20.0] {
+        let first = hits(&mut h, distance, between).into_iter().find(|hit| matches!(hit, Hit::Edge { .. }));
+        assert!(matches!(&first, Some(Hit::Edge { body, .. }) if body == "Right"), "{distance}: {first:?}");
+    }
+
+    // A line and a point of the open sketch: what is being edited reaches 2 further at 6, as before.
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-30,-20],[-10,-20]],"infer":false,"connect":false})).unwrap();
+    h.frames(2);
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.frames(1);
+    assert!(crate::sketch_view::active_sketch(&h.app).is_some(), "the sketch is the one edited in the view");
+    let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+    let line = proj.to_screen(cad_values::Vec3::new(-20.0, -20.0, 0.0)).unwrap();
+    let hits = |h: &mut Harness, distance: f32, at: egui::Pos2| -> Vec<Hit> {
+        h.app.preferences.selection_distance = distance;
+        pick(&h.app, &proj, at)
+    };
+    let curve = |hits: &[Hit]| hits.iter().any(|hit| matches!(hit, Hit::SketchCurve { .. }));
+    for (distance, reach) in [(1.5, 2.0), (6.0, 8.0), (12.0, 16.0_f32)] {
+        let mut off = |pixels: f32| curve(&hits(&mut h, distance, line + egui::vec2(0.0, pixels)));
+        assert_eq!((off(reach - 0.4), off(reach + 0.4)), (true, false), "a sketch line at {distance} pixels");
+    }
+
+    // The setting is kept, and one out of range is refused or, in a saved file, the usual one.
+    assert_eq!(h.call("ui.prefs", json!({"selection_distance": 3.0}))["ok"], true);
+    assert_eq!(h.app.preferences.selection_distance, 3.0);
+    for wrong in [0.0, 0.5, 21.0, -6.0] {
+        assert_eq!(h.call("ui.prefs", json!({"selection_distance": wrong}))["ok"], false, "{wrong}");
+    }
+    assert_eq!(h.app.preferences.selection_distance, 3.0);
 }
 
 #[test]
