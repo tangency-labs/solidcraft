@@ -1,0 +1,1 @@
+make: a Stitch of solids that touch keeps each of them solid; one could be counted as a hollow, the volume too small by twice that solid (#43775)

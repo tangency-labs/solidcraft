@@ -1,0 +1,1 @@
+offset: a moved side of a body with a hollow flush with its walls keeps the hollow empty; it could be counted as material, the volume too large by twice the hollow (#43775)

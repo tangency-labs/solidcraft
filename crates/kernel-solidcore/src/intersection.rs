@@ -203,7 +203,7 @@ pub(crate) fn edges_in_reach(body: &Body, edges: &[usize], e: &Edge, tol: f64) -
 
 /// A box holding edge `e`; `None` where none is proved (an intersection curve, solved off its
 /// leader).
-fn edge_box(e: &Edge) -> Option<Aabb3> {
+pub(crate) fn edge_box(e: &Edge) -> Option<Aabb3> {
     let mut b = Aabb3::EMPTY;
     crate::body::edge_curve_bounds(e.parameters(), e.interval, &mut b)?;
     Some(b)

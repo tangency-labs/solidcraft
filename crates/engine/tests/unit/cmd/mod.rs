@@ -128,6 +128,7 @@ pub(crate) mod features {
     mod sweep_rails_tests;
     mod thickened_loft_round_tests;
     mod thin_extrude_tests;
+    mod touching_solids_round_tests;
 }
 #[path = "."]
 pub(crate) mod file {

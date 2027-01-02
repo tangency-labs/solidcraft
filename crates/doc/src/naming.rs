@@ -1312,6 +1312,7 @@ pub(crate) fn names(b: &ModelBody) -> Arc<Names> {
                         &mesh_adjacency(b),
                         crate::history_names::by_place(&o.feature, b, &centres),
                     )
+                    .with_stitched_places(b, o)
                 }),
                 past => past
                     .filter(|o| follows_history(&b.names, o))
@@ -1484,6 +1485,9 @@ pub(crate) fn geometric_names_from(
                     && let Some(n) = behind(ps, nn, &inputs)
                 {
                     return format!("F{fid}:inner({})", strip_piece(&n));
+                }
+                if let Some(place) = crate::history_names::stitched_then(o, b.body.places_sewn_as_one(), fi) {
+                    return format!("F{fid}:face:{}", place.unwrap_or(nf + fi));
                 }
                 role_name(&o.feature, &o.before, ps, nn, fi, fid, &curves)
             })

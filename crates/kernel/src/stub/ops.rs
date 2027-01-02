@@ -748,6 +748,14 @@ pub fn stitch_at_requested_tolerance(_bodies: &[&Body], _tol: f64) -> Result<Bod
     refused("stitch")
 }
 
+/// A copy of what the Stitch command sewed, as a pattern of it makes.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stitch_copy(_bodies: &[&Body], _tol: f64, _stays_surface: bool, _one_way: bool) -> Result<Body> {
+    refused("stitch")
+}
+
 /// Sew for the explicit Sew command, its sheets facing one way across a seam.
 ///
 /// # Errors
@@ -3236,6 +3244,23 @@ pub fn chamfer_end(_body: &Body, _end: &solidcraft_kernel_api::EndChamfer) -> Re
 #[must_use]
 pub fn blend_edge_groups(_body: &Body, _pts: &[Vec3]) -> Option<Vec<Vec<usize>>> {
     unanswered("blend_edge_groups", None)
+}
+
+/// Whether `edges` lie on each other, each the edge of another solid of the body.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn edges_of_touching_solids(_body: &Body, _edges: &[usize]) -> Result<bool> {
+    refused("the edges of touching solids")
+}
+
+/// Per pair of lists of edges: those of the first that an edge of the second lies on, each the edge
+/// of another solid of the body, `at_most` so many.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn edges_shared_by_touching_solids(_body: &Body, _lists: &[(Vec<usize>, Vec<usize>)], _at_most: usize) -> Result<Vec<usize>> {
+    refused("the edges touching solids share")
 }
 
 /// A point on each half of `plane` either side of the axis through `origin` along `axis`: where

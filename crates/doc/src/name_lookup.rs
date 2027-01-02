@@ -259,6 +259,9 @@ fn locate_edge_for(b: &ModelBody, name: &str, near: Vec3, line_only: bool, skip:
     let numbered = wanted.len() != name.len();
     let gone = || formerly_numbered_edge(b, name, near)?.map(at_pick).ok_or_else(|| format!("edge `{name}` no longer exists"));
     let Some((_, cands)) = best else {
+        if let Some((i, on)) = edge_of_touching_solids(b, &faces, wanted, near, numbered) {
+            return exact(i, on);
+        }
         if let Some(hit) = recover_numbered_sphere_edge(b, &faces, wanted, near) {
             return hit;
         }
@@ -310,8 +313,65 @@ fn locate_edge_for(b: &ModelBody, name: &str, near: Vec3, line_only: bool, skip:
             .map(|i| Ok(at_pick(i)))
             .or_else(|| resuffixed_edge(b, lookup.faces(), &faces, wanted, near, false, line_only).map(resuffixed))
             .or_else(|| numbered.then(|| retied_piece(b, &faces, &edges.names, &cands, wanted, near)).flatten().map(|i| Ok(at_pick(i))))
+            .or_else(|| piece_on_a_touching_solid(b, &cands, near).map(|i| Ok(at_pick(i))))
             .unwrap_or_else(|| Err(format!("edge `{name}` is no longer one edge"))),
     }
+}
+
+/// The edge two solids of `b` share to look at that `wanted` (without its number) names by a face of
+/// one of them and a face of the other, and whether `near` lies on it. Builds before sewed such
+/// solids as one (#43775), and the edges along their common rim then lay between faces of both. Each
+/// solid has an edge of its own there now, one on the other, so either is the place that was meant,
+/// and a blend of it is made on both: the two are one place here. Of several such places it is the
+/// one `near` lies on, as it is for a name that was `numbered`. Asked only where no edge's faces
+/// answer to the name.
+fn edge_of_touching_solids(b: &ModelBody, faces: &Names, wanted: &str, near: Vec3, numbered: bool) -> Option<(usize, bool)> {
+    if b.body.is_mesh() || b.body.material_region_count() < 2 {
+        return None;
+    }
+    let topology = b.body.topology();
+    // the edges of the faces that answer to `x` exactly
+    let edges_at = |x: &str| -> Vec<usize> {
+        let named = |f: u32| crate::history_names::matches(faces, f as usize, x).is_some_and(exactly);
+        (0..topology.edge_count()).filter(|i| topology.edge_face_pair(*i).is_some_and(|pair| pair.into_iter().any(named))).collect()
+    };
+    // (the two cut faces of one Split Body answer to each other's names, so both edges can come up: the
+    // place counts once). A stop says no, and the rebuild that asked ends with it.
+    let shared = |sides: &[(Vec<usize>, Vec<usize>)]| solidcraft_kernel::edges_shared_by_touching_solids(&b.body, sides, 2).ok();
+    let sides: Vec<_> = face_splits(wanted).into_iter().map(|(x, y)| (edges_at(x), edges_at(y))).collect();
+    // The edges the pick lies on come first: a rim can have thousands, and there the pick tells.
+    let lookup = LookupEdges::of(b);
+    let mut on: std::collections::BTreeSet<usize> = sides.iter().flat_map(|(edges, _)| edges.iter().copied()).collect();
+    on.retain(|i| lookup.near(*i, near).unwrap_or(false));
+    let at_pick: Vec<_> = sides.iter().map(|(edges, others)| (edges.iter().copied().filter(|i| on.contains(i)).collect(), others.clone())).collect();
+    match shared(&at_pick)?.as_slice() {
+        [] if numbered => None,
+        [] => match shared(&sides)?.as_slice() {
+            [i] => Some((*i, false)),
+            _ => None,
+        },
+        [i] => Some((*i, true)),
+        _ => None,
+    }
+}
+
+/// Whether edges `i` and `j` of `b` lie on each other, each the edge of another solid that touches
+/// there. A stop says no, and the rebuild that asked ends with it.
+fn lie_on_each_other(b: &ModelBody, i: usize, j: usize) -> bool {
+    solidcraft_kernel::edges_of_touching_solids(&b.body, &[i, j]).unwrap_or(false)
+}
+
+/// The piece of a rim two solids of `b` share to look at that a name without a number meant, where
+/// several edges lie between the faces it names (`cands`): the one `near` lies on, clear of its ends.
+/// Builds before sewed such solids as one (#43775) and named the pieces of the rim each by a face of
+/// another solid, so a piece that was the only one between its faces is one of several now.
+fn piece_on_a_touching_solid(b: &ModelBody, cands: &[usize], near: Vec3) -> Option<usize> {
+    if b.body.is_mesh() || !near.is_finite() || b.body.material_region_count() < 2 {
+        return None;
+    }
+    let mut at = cands.iter().copied().filter(|i| holds_pick(b, *i, near) && clear_of_ends(b, *i, near));
+    let i = at.next().filter(|_| at.next().is_none())?;
+    (0..b.body.topology().edge_count()).any(|j| j != i && holds_pick(b, j, near) && lie_on_each_other(b, i, j)).then_some(i)
 }
 
 /// The edges of `b` that the one edge named `name` is in now, cut since by a later feature: all those between

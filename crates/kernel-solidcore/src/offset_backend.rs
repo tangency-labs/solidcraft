@@ -267,6 +267,23 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
     Ok((body, history))
 }
 
+/// `moved`, made of `b` by moving faces; or, for a body of several solids where the check left to
+/// the feature's end will refuse it, the body `alone` makes, if it makes one. `sb` is the SMLib form
+/// `b` keeps.
+///
+/// # Errors
+/// What `alone` refuses, or a stop.
+fn passing_or_alone(name: &str, b: &Body, sb: &Brep, moved: Body, alone: crate::swept_face::Alone<'_>) -> Result<Body> {
+    if b.material_region_count() < 2 || crate::validation::step() != crate::validation::Step::Defer {
+        return Ok(moved);
+    }
+    match check_result(name, b, sb, &moved, &moved.history().cloned()) {
+        Err(e) if stopped() => Err(e),
+        Err(e) if crate::validation::is_result_only_check_refusal(&e) => Ok(alone()?.unwrap_or(moved)),
+        _ => Ok(moved),
+    }
+}
+
 /// SMLib's check of `body`, the result of `name` on `b` with `history`: an error with its
 /// reason unless it passes, or fails only as `sb`, the input, already does.
 fn check_result(name: &str, b: &Body, sb: &Brep, body: &Body, history: &Option<History>) -> Result<()> {
@@ -1091,6 +1108,15 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
         true => Ok(()),
         false => crate::swept_face::one_meant(NAME, b, &picked.input, at, [distance; 2], moved),
     };
+    let alone = || {
+        // (an open surface body has no solids to move one of)
+        if sheet || !crate::swept_face::tells_the_solid(NAME, b, &picked.input, at)? {
+            return Ok(None);
+        }
+        crate::swept_face::each_solid_alone(NAME, b, &picked.input, |solid, own| {
+            Ok(offset_faces_numbered(solid, own, distance)?.map(|(moved, _)| moved))
+        })
+    };
     let run = tagged.offset_faces_by_index(&picked.smlib, distance);
     let past = run.as_ref().is_err_and(went_past);
     let (r, extended) = match run.map_err(|e| refused(NAME, None, e)) {
@@ -1113,19 +1139,32 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
             {
                 return Ok((record::after(moved, &healed, &record::counts(&[b])), picked.input));
             }
+            let moved = match moved {
+                None => alone()?,
+                moved => moved,
+            };
             let moved = moved.ok_or(e)?;
             one_meant(&moved)?;
+            let moved = passing_or_alone(NAME, b, sb, moved, &alone)?;
             return Ok((moved, picked.input));
         }
     };
-    let (r, h) = finish_run(NAME, b, sb, order, r)?;
+    let (r, h) = match finish_run(NAME, b, sb, order, r) {
+        Ok(made) => made,
+        Err(e) if crate::validation::is_result_only_check_refusal(&e) => {
+            let alone = alone()?.ok_or(e)?;
+            return Ok((alone, picked.input));
+        }
+        Err(e) => return Err(e),
+    };
     let mut moved = moved_faces(r, h, b, &picked.input);
     if sheet {
         sheet_crosses_nothing(b, &picked.input, &moved)?;
-    } else if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
+    } else if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved, &alone)? {
         one_meant(&settled)?;
         moved = settled;
     }
+    moved = passing_or_alone(NAME, b, sb, moved, &alone)?;
     // (on the settled body too: the same faces moved, beside the same rounds)
     moved.rounds_extended = (!extended.is_empty()).then(|| std::sync::Arc::new(extended));
     Ok((moved, picked.input))
@@ -1184,6 +1223,15 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     // Not turned, a flat face moves by the part of the motion along its normal.
     let along = b.planar_face(chosen).filter(|_| angle == 0.0).map(|plane| plane.height(plane.origin + translate));
+    let alone = || {
+        if !crate::swept_face::tells_the_solid(NAME, b, &[chosen], &[at])? {
+            return Ok(None);
+        }
+        crate::swept_face::each_solid_alone(NAME, b, &[chosen], |solid, own| match solid.face_within(at, tolerance)? {
+            Some(face) if own == [face] => transform_face(solid, at, translate, origin, axis, angle).map(Some),
+            _ => Ok(None),
+        })
+    };
     let (r, changed) = match tagged.transform_face(pick, translate.into(), origin.into(), axis.into(), angle) {
         Ok(r) => r,
         Err(e) if stopped() => return Err(refused(NAME, None, e)),
@@ -1202,7 +1250,11 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
                 let moved = record::after(moved, &healed, &record::counts(&[b]));
                 return Ok(moved.with_split_lines(b.splits.clone()).inherit_regularization_protection(b));
             }
-            let past = past.ok_or_else(|| refused(NAME, None, e))?;
+            let past = match past {
+                None => alone()?,
+                past => past,
+            };
+            let past = passing_or_alone(NAME, b, &sb, past.ok_or_else(|| refused(NAME, None, e))?, &alone)?;
             return Ok(past.with_split_lines(b.splits.clone()).inherit_regularization_protection(b));
         }
     };
@@ -1213,13 +1265,14 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
     let (r, h) = finish_run(NAME, b, &sb, Some(order), r)?;
     let mut moved = moved_faces(r, h, b, &[chosen]);
     let apart = solidcore_ops::boolean::kept_so_far();
-    if let Some(settled) = crate::swept_face::settled(NAME, b, &[chosen], along, &moved)? {
+    if let Some(settled) = crate::swept_face::settled(NAME, b, &[chosen], along, &moved, &alone)? {
         if let Some(along) = along.filter(|_| solidcore_ops::boolean::kept_so_far() != apart) {
             // (moved the same way, a face that lies on this one goes into its own solid where this goes out)
             crate::swept_face::one_meant(NAME, b, &[chosen], &[at], [along, -along], &settled)?;
         }
         moved = settled;
     }
+    let moved = passing_or_alone(NAME, b, &sb, moved, &alone)?;
     Ok(moved.with_split_lines(b.splits.clone()).inherit_regularization_protection(b))
 }
 

@@ -1423,6 +1423,13 @@ impl Body {
         unanswered("Body::history", None)
     }
 
+    /// Where a stitch's faces lie in the order one sewing gives (see solidcore's body). Nothing is
+    /// sewn in the stub build, so no order differs.
+    #[must_use]
+    pub fn places_sewn_as_one(&self) -> Option<&[Option<usize>]> {
+        None
+    }
+
     /// Where each face came from, for its name. No operation runs in the stub build, so no body
     /// has them.
     #[must_use]
@@ -2560,7 +2567,7 @@ pub fn tangent_chain_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> 
 ///
 /// # Errors
 /// Always, in the stub build: it reads no edge.
-pub fn tangent_chains(_body: &Body, _groups: &[Vec<Vec3>]) -> Result<Vec<Vec<(usize, Vec3)>>> {
+pub fn tangent_chains(_body: &Body, _groups: &[Vec<Vec3>], _on_each_solid: bool) -> Result<Vec<Vec<(usize, Vec3)>>> {
     refused("a tangent chain")
 }
 

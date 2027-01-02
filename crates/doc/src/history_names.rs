@@ -163,6 +163,21 @@ impl Names {
         qualify_at(named, adjacent, place)
     }
 
+    /// These names, worked out from geometry for the body `b` that `o`'s feature made, each face of
+    /// solids a Stitch sewed that lie on each other also answering to its place from then (see
+    /// [`stitched_places`]). Such solids could come out turned over then, so that geometry found no
+    /// face of the bodies under one and a reference holds its place, where it finds one now.
+    pub(crate) fn with_stitched_places(mut self, b: &ModelBody, o: &NamingOrigin) -> Names {
+        for (fi, (name, info)) in self.faces.iter().zip(&mut self.info).enumerate() {
+            let Some(place) = stitched_then(o, b.body.places_sewn_as_one(), fi).flatten() else { continue };
+            let place = format!("F{}:face:{place}", o.feature.id);
+            if *name != place && !info.synonyms.contains(&place) {
+                info.synonyms.push(place);
+            }
+        }
+        self
+    }
+
     /// Names given as they are (a moved copy keeps its source's), taken as exact.
     pub(crate) fn given(names: Arc<Vec<String>>) -> Names {
         let info = vec![FaceInfo { verified: true, ..FaceInfo::default() }; names.len()];
@@ -309,7 +324,7 @@ fn finish(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage, operands: &[Operan
     let h = &lineage.history;
     let fid = o.feature.id;
     let unnamed_before = unnamed_before(lineage);
-    let named = stitched_places(named, b, o, h, operands);
+    let named = stitched_places(named, b, o, lineage, operands);
     let named = pushed_faces(named, o, h, operands);
     let centres = PieceCentres::of(b);
     let parents: Vec<(String, bool)> = named.iter().map(|n| (n.name.clone(), n.verified)).collect();
@@ -607,7 +622,7 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
     let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new_no_mesh(op, o)).collect::<Option<_>>()?;
     let fid = o.feature.id;
     let named: Vec<Named> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect::<Option<_>>()?;
-    let named = stitched_places(named, b, o, h, &operands);
+    let named = stitched_places(named, b, o, lineage, &operands);
     let named = pushed_faces(named, o, h, &operands);
     let centres = PieceCentres::unmeasured();
     let parents: Vec<(String, bool)> = named.iter().map(|n| (n.name.clone(), n.verified)).collect();
@@ -631,23 +646,48 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
     (!centres.needed()).then_some(names)
 }
 
+/// Whether `o`'s feature is a Stitch of bodies.
+fn is_stitch(o: &NamingOrigin) -> bool {
+    matches!(o.feature.kind, crate::FeatureKind::Stitch { form_seam: None, .. })
+}
+
+/// The place face `fi` of what a Stitch sewed had before (`places`, see
+/// [`solidcraft_kernel::Body::places_sewn_as_one`]), `Some(None)` where that isn't known; `None` where it is
+/// the one it has.
+pub(crate) fn stitched_then(o: &NamingOrigin, places: Option<&[Option<usize>]>, fi: usize) -> Option<Option<usize>> {
+    places.filter(|_| is_stitch(o)).map(|places| places.get(fi).copied().flatten())
+}
+
 /// `named` (the faces of the body `b` feature `o` made), those of a Stitch also answering to their
 /// place in the result. A Stitch named its faces from geometry before it kept its history (#20633),
 /// and by their place where geometry found no face of its bodies under them: a curved face whose two
 /// meshes lay too far apart, or any face of a body sewn where its component is placed. A reference
-/// saved then still finds the face. A flat face where it was on its own body kept its name.
-fn stitched_places(mut named: Vec<Named>, b: &ModelBody, o: &NamingOrigin, h: &History, operands: &[OperandNames]) -> Vec<Named> {
-    if !matches!(o.feature.kind, crate::FeatureKind::Stitch { form_seam: None, .. }) {
+/// saved then still finds the face. A flat face where it was on its own body kept its name. Solids
+/// that lie on each other were sewn in one go then, in another order than each alone (#40899): the
+/// place is the one from then ([`Lineage::sewn_as_one`]). Where that isn't known the face answers to
+/// no place, so that such a reference is lost rather than on another face.
+fn stitched_places(mut named: Vec<Named>, b: &ModelBody, o: &NamingOrigin, lineage: &Lineage, operands: &[OperandNames]) -> Vec<Named> {
+    if !is_stitch(o) {
         return named;
     }
+    let h = &lineage.history;
+    let count = named.len();
+    let named_by = |k: usize| format!("F{}:face:{k}", o.feature.id);
     let stayed = |fi: usize| {
         let [FaceOrigin::Face { operand, face }] = h.faces.get(fi)?.origins.as_slice() else { return None };
         let before = operands.get(*operand)?.body.as_ref()?.body.planar_face(*face)?;
         let now = b.body.planar_face(fi)?;
         Some(now.origin == before.origin && now.x == before.x && now.y == before.y)
     };
-    for (fi, n) in named.iter_mut().enumerate().filter(|(fi, _)| stayed(*fi) != Some(true)) {
-        let place = format!("F{}:face:{fi}", o.feature.id);
+    // Then one of such solids could come out turned over, and none of its flat faces kept its name.
+    let told_apart = lineage.sewn_as_one.is_some();
+    for (fi, n) in named.iter_mut().enumerate().filter(|(fi, _)| told_apart || stayed(*fi) != Some(true)) {
+        let then = stitched_then(o, lineage.sewn_as_one.as_ref().map(|places| places.as_slice()), fi).unwrap_or(Some(fi));
+        // Geometry found nothing under it either, and numbered it by its place now.
+        if n.name == named_by(fi) {
+            n.name = named_by(then.unwrap_or(count + fi));
+        }
+        let Some(place) = then.map(named_by) else { continue };
         if n.name != place && !n.synonyms.contains(&place) {
             n.synonyms.push(place);
         }

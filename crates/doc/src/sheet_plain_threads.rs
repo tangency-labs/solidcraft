@@ -65,6 +65,7 @@ pub(crate) fn plain_threads(mb: &ModelBody) -> Option<(ModelBody, Lineage)> {
         cap_pieces: Vec::new(),
         pieces: None,
         placed: Vec::new(),
+        sewn_as_one: None,
     };
     let mut plain = ModelBody::new(mb.name.clone(), body, mb.feature);
     plain.source_name = mb.source_name.clone();

@@ -17,13 +17,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cad_geom::affine::directions_parallel;
 use cad_geom::axis_geom::is_square_to;
+use cad_geom::vector::directions_aligned;
 use solidcore_record::brep::{Curve, Loop, Shell};
 use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
-use crate::history::{EdgeOrigin, FaceOrigin, faces_of};
+use crate::history::{EdgeOrigin, FaceOrigin, History, faces_of};
 use crate::{BoolOp, KernelError, PointClass, Result};
 
 /// How closely two volumes agree, as a share of the swept space's and of the body's.
@@ -47,7 +48,7 @@ thread_local! {
 }
 
 /// Whether the caller's stop flag is set: an error of a step then is the stop, not an answer.
-fn stopped() -> bool {
+pub(crate) fn stopped() -> bool {
     solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
 }
 
@@ -63,14 +64,17 @@ pub(crate) fn unless_stopped<T>(r: Result<T>) -> Result<Option<T>> {
 /// The body that `moved` should be, `None` where `moved` is right as it is: [`trimmed`] for flat
 /// faces that are not turned (`along`, how far they moved along their outward normals), and where
 /// that cannot tell, or for a turned one, `moved` as long as no face of it runs through another and
-/// it has every piece of `body`. Solids of `body` that touch stay the solids they are where `moved`
-/// has them right.
+/// it has every piece of `body`; where a face is not flat, only the pieces are asked. Solids of `body`
+/// that touch stay the solids they are where `moved` has them right. Where a solid is lost and the
+/// swept space does not tell, `alone` is asked.
 ///
 /// # Errors
 /// A face ran through another face of `body`, or a piece of `body` is lost in `moved`
 /// ([`loses_a_piece`]), and the space the face swept cannot be trimmed, or a stop.
-pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>, moved: &Body) -> Result<Option<Body>> {
-    let Some(flat) = faces.iter().map(|&f| Some((f, body.planar_face(f)?))).collect::<Option<Vec<(usize, Plane)>>>() else { return Ok(None) };
+pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>, moved: &Body, alone: Alone<'_>) -> Result<Option<Body>> {
+    let Some(flat) = faces.iter().map(|&f| Some((f, body.planar_face(f)?))).collect::<Option<Vec<(usize, Plane)>>>() else {
+        return keeps_its_solids(op, body, faces, moved, alone);
+    };
     // A move of a body of separate pieces or with a hollow can lose the face it moves (#38145): where
     // the faces beside it run along the move, the way it should have gone counts too.
     let several = body.shell_count() > 1;
@@ -108,7 +112,7 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
         }
     }
     if lost {
-        return Err(KernelError::Invalid(format!("{op}: a separate piece of the body would be lost; try another distance or angle")));
+        return instead_of_a_lost_piece(op, body, alone).map(Some);
     }
     // A hollow the face passed whole is left standing in the space it emptied as a loose lump.
     let mut through = moved.material_region_count() > body.material_region_count();
@@ -141,6 +145,35 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
     Ok(None)
 }
 
+/// [`settled`] for faces that are not all flat: a collar round a plug, its outer side moved, can come
+/// out as a hollow in the solids it touches (#43775). `None` where `moved` has every solid and hollow
+/// of `body`.
+///
+/// # Errors
+/// A solid is lost and `alone` makes no body, or a stop.
+fn keeps_its_solids(op: &str, body: &Body, faces: &[usize], moved: &Body, alone: Alone<'_>) -> Result<Option<Body>> {
+    if body.shell_count() < 2 {
+        return Ok(None);
+    }
+    let (before, after) = (body.face_boxes(), moved.face_boxes());
+    let space =
+        faces.iter().try_fold(Aabb3::EMPTY, |space, &f| Some(space.union(&swept_box(f, before.as_deref()?, after.as_deref()?, moved, None)?)));
+    if !loses_a_piece(body, faces, space.as_ref(), moved)? {
+        return Ok(None);
+    }
+    instead_of_a_lost_piece(op, body, alone).map(Some)
+}
+
+/// What `alone` makes of `body`, of which the kernel's move lost a piece.
+///
+/// # Errors
+/// It makes none, or a stop.
+fn instead_of_a_lost_piece(op: &str, body: &Body, alone: Alone<'_>) -> Result<Body> {
+    // (another distance loses the other solid as well)
+    let way = || if body.material_region_count() > 1 { solids_first("move the face") } else { "try another distance or angle".into() };
+    alone()?.ok_or_else(|| KernelError::Invalid(format!("{op}: a separate piece of the body would be lost; {}", way())))
+}
+
 /// The body with its flat face `face` moved out by `along`, where the kernel refused the move:
 /// [`trimmed`] without the kernel's result, for a face whose neighbours run along the move. The
 /// kernel's own move can come to nothing where a corner or an edge of a piece it passes lies on the
@@ -157,6 +190,157 @@ pub(crate) fn instead(op: &str, body: &Body, faces: &[usize], along: f64) -> Res
         Swept::Trimmed(body) => Some(*body),
         Swept::Right | Swept::Untold => None,
     })
+}
+
+/// What helps where a step can't be made on one body of several solids: take them apart, do what
+/// `then` says, and join them. It needs no flat cut between them (a post in a ring has none).
+pub(crate) fn solids_first(then: &str) -> String {
+    format!("unstitch the body, stitch the faces of each solid on their own, {then}, then join them with Combine (Join)")
+}
+
+/// The body with each of its solids moved on its own ([`each_solid_alone`]), made when it is asked for.
+pub(crate) type Alone<'a> = &'a dyn Fn() -> Result<Option<Body>>;
+
+/// `body`, of several solids, with its faces `faces` moved, where the kernel lost a solid in the
+/// move or refused it (#43775): `on_one` moves the given faces of one solid that has some of them,
+/// and the solids with none stay as they are. Taken only where no two of them then share space,
+/// which is proved. `None` for a body of one solid, and where a solid cannot be moved on its own or
+/// the proof is missing.
+///
+/// # Errors
+/// The moved face goes into another solid of the body, or a stop.
+pub(crate) fn each_solid_alone(
+    op: &str,
+    body: &Body,
+    faces: &[usize],
+    on_one: impl Fn(&Body, &[usize]) -> Result<Option<Body>>,
+) -> Result<Option<Body>> {
+    if faces.is_empty() || body.is_mesh() || body.held_body().is_some() || body.material_region_count() < 2 {
+        return Ok(None);
+    }
+    let Some(mut solids) = unless_stopped(body.lumps())? else { return Ok(None) };
+    let mut moved = BTreeSet::new();
+    let mut found = 0;
+    for (k, solid) in solids.iter_mut().enumerate() {
+        let Some(history) = solid.history() else { return Ok(None) };
+        let own: Vec<usize> =
+            history.faces.iter().enumerate().filter(|(_, f)| faces_from(&f.origins).any(|f| faces.contains(&f))).map(|(g, _)| g).collect();
+        if own.is_empty() {
+            continue;
+        }
+        found += own.len();
+        // (the faces asked for and no other: a move takes every face on their surface)
+        if crate::offset::with_same_surface(solid, &own).len() != own.len() {
+            return Ok(None);
+        }
+        let Some(Some(made)) = unless_stopped(on_one(solid, &own))? else { return Ok(None) };
+        *solid = crate::record::after(made, solid, &crate::record::counts(&[body]));
+        moved.insert(k);
+    }
+    if found != faces.len() {
+        return Ok(None);
+    }
+    match solids_apart(&solids, &moved)? {
+        Together::Made(made, history) => Ok(Some(crate::offset_backend::moved_faces(*made, history, body, faces))),
+        Together::Overlap => Err(KernelError::Invalid(format!(
+            "{op}: moved this far, the face goes into another solid of this body; to make them one there, {}",
+            solids_first("move the face")
+        ))),
+        Together::Unproved => Ok(None),
+    }
+}
+
+/// What [`solids_apart`] makes of the solids of a body.
+pub(crate) enum Together {
+    /// One body again, and its history over the body they were.
+    Made(Box<Body>, Option<History>),
+    /// Two of them share space.
+    Overlap,
+    /// Not proved that no two of them do.
+    Unproved,
+}
+
+/// `solids`, the pieces of one body with a history over it each, as one body again after those at
+/// `changed` were changed by themselves, where it is proved that no two of them share space.
+///
+/// # Errors
+/// A stop.
+pub(crate) fn solids_apart(solids: &[Body], changed: &BTreeSet<usize>) -> Result<Together> {
+    for &k in changed {
+        for (other, solid) in solids.iter().enumerate().filter(|(other, _)| *other != k && !(changed.contains(other) && *other < k)) {
+            let Some(one) = solids.get(k) else { return Ok(Together::Unproved) };
+            let apart = share_no_space(one, solid)?;
+            if apart != Some(true) {
+                log::debug!("solids {k} and {other}, each changed on its own, are not proved apart: {apart:?}");
+                return Ok(if apart.is_some() { Together::Overlap } else { Together::Unproved });
+            }
+        }
+    }
+    let Some(Some(made)) = unless_stopped(crate::ops::join_apart(solids))? else { return Ok(Together::Unproved) };
+    // (over the solids, then over the one body they all are of)
+    let mut history = made.history().cloned();
+    for (k, solid) in solids.iter().enumerate().rev() {
+        history = history.zip(solid.history()).and_then(|(h, inner)| crate::boolean_record::composed(h.substituted(k, inner)));
+    }
+    let history = history.and_then(|h| crate::boolean_record::composed(h.renumbered(&vec![Some(0); solids.len()], 1)));
+    Ok(Together::Made(Box::new(made), history))
+}
+
+/// Whether the solids `a` and `b` share no space, though they may touch; `None` where it is not known. Where the test of their
+/// faces does not decide (walls that lie on each other along a slanted cut), their booleans are
+/// asked: nothing is in both, and `a` less `b` holds as much as `a`. The same is asked the other way
+/// round only where one of these is refused ([`Said::apart`]).
+///
+/// # Errors
+/// A stop.
+fn share_no_space(a: &Body, b: &Body) -> Result<Option<bool>> {
+    let apart = crate::distance::interiors_disjoint(a, b);
+    if stopped() {
+        return Err(crate::watch::cancelled_error("offset faces"));
+    }
+    if apart.is_some() {
+        return Ok(apart);
+    }
+    let volume = |b: &Body| unless_stopped(b.measured_volume());
+    let kept_whole = |a: &Body, b: &Body| -> Result<Option<bool>> {
+        let Some(left) = unless_stopped(crate::boolean(a, b, BoolOp::Cut))? else { return Ok(None) };
+        let Some(left) = left else { return Ok(Some(false)) };
+        Ok(volume(a)?.zip(volume(&left)?).map(|(whole, left)| (whole - left).abs() <= SWEPT_SHARE * whole))
+    };
+    let mut said = Said::default();
+    for (a, b) in [(a, b), (b, a)] {
+        said.nothing_in_both.push(unless_stopped(crate::boolean(a, b, BoolOp::Intersect))?.map(|both| both.is_none()));
+        if said.overlap() || said.apart() {
+            break;
+        }
+        said.kept_whole.push(kept_whole(a, b)?);
+        if said.overlap() || said.apart() {
+            break;
+        }
+    }
+    Ok((said.overlap() || said.apart()).then(|| said.apart()))
+}
+
+/// What the booleans of two solids said of whether they are apart, each asked once or, the other
+/// way round, twice; `None` where one was refused.
+#[derive(Default)]
+struct Said {
+    nothing_in_both: Vec<Option<bool>>,
+    kept_whole: Vec<Option<bool>>,
+}
+
+impl Said {
+    /// Whether one of them found the solids in each other. That is never outvoted.
+    fn overlap(&self) -> bool {
+        self.nothing_in_both.iter().chain(&self.kept_whole).any(|said| *said == Some(false))
+    }
+
+    /// Whether they tell that the solids are apart: two say so, one of them by what is left of a
+    /// solid (an empty result alone, asked twice, is one answer).
+    fn apart(&self) -> bool {
+        let whole = self.kept_whole.iter().flatten().count();
+        !self.overlap() && whole > 0 && whole + self.nothing_in_both.iter().flatten().count() >= 2
+    }
 }
 
 /// The body with its flat face moved by `along`, where the kernel refused the move because an edge
@@ -392,6 +576,39 @@ pub(crate) fn one_meant(op: &str, body: &Body, faces: &[usize], at: &[Vec3], alo
     Err(KernelError::Invalid(format!("{op}: two faces of the body lie on each other at the picked point; pick the face where no other lies on it")))
 }
 
+/// Whether the points `at` that picked the faces `faces` tell which solid of `body` is meant, asked
+/// before a face is moved on its own solid alone ([`each_solid_alone`]): that moves one solid's face
+/// and leaves the other's where it is. `false` where it cannot be told. No points: the faces were
+/// given by their numbers, and are meant.
+///
+/// # Errors
+/// A second face lies on a picked one at the point, facing it (#39345), or a stop.
+pub(crate) fn tells_the_solid(op: &str, body: &Body, faces: &[usize], at: &[Vec3]) -> Result<bool> {
+    for &p in at {
+        let Some(there) = unless_stopped(body.faces_within(p, crate::offset_backend::exact_pick_reach(body)))? else { return Ok(false) };
+        if there.len() < 2 {
+            continue;
+        }
+        let mut normals = Vec::with_capacity(there.len());
+        for (f, _) in there {
+            let normal = match body.planar_face(f) {
+                Some(plane) => Some(plane.normal()),
+                None => unless_stopped(normals_at(body, &[(f, p)]))?.and_then(|n| n.into_iter().next().flatten()),
+            };
+            let Some(normal) = normal else { return Ok(false) };
+            normals.push((faces.contains(&f), normal));
+        }
+        let facing = |n: Vec3| normals.iter().any(|&(picked, m)| !picked && directions_aligned(n.into(), (-m).into(), 0.999, false));
+        if normals.iter().any(|&(picked, n)| picked && facing(n)) {
+            return Err(KernelError::Invalid(format!(
+                "{op}: two faces of the body lie on each other at the picked point; pick the face where no other lies on it, or {}",
+                solids_first("move the face")
+            )));
+        }
+    }
+    Ok(true)
+}
+
 /// What [`trimmed`] finds.
 enum Swept {
     /// The kernel's result is the body the move means.
@@ -502,8 +719,8 @@ fn trimmed(op: &str, body: &Body, flat: &[(usize, Plane)], along: f64, moved: Op
 /// `body` with its faces `faces` moved through `space`, the box round what they swept (`None` where
 /// it has none): no face of a piece that holds no moved face is left, though the piece reaches out
 /// of `space` and so was not moved over whole, or the faces left of a piece are inside out, which
-/// makes it a hollow. The moved faces themselves are not asked. A piece that cannot be told, and a
-/// `result` without a history, counts as kept.
+/// makes it a hollow, or those left of a hollow, which makes it a solid. The moved faces themselves
+/// are not asked. A piece that cannot be told, and a `result` without a history, counts as kept.
 ///
 /// # Errors
 /// A stop.
@@ -524,9 +741,16 @@ pub(crate) fn loses_a_piece(body: &Body, faces: &[usize], space: Option<&Aabb3>,
     let mut left = Vec::new();
     for region in record.material_regions() {
         // a region's first shell is its outer one
-        let outer = record.regions.get(region).and_then(|r| r.shells.first()).and_then(|&s| record.shells.get(s as usize));
-        let Some(Shell::Faces { faces: skin, .. }) = outer else { continue };
-        let skin: Vec<usize> = skin.iter().map(|f| f.face as usize).collect();
+        let shells = record.regions.get(region).map_or(&[][..], |r| &r.shells);
+        let mut skins = shells.iter().map(|&s| match record.shells.get(s as usize) {
+            Some(Shell::Faces { faces: skin, .. }) => skin.iter().map(|f| f.face as usize).collect(),
+            _ => Vec::new(),
+        });
+        let mut kept = |skin: &[usize]| {
+            let kept: Vec<(usize, usize)> = skin.iter().filter(|f| !faces.contains(f)).filter_map(|&f| Some((f, *now.get(&f)?))).collect();
+            left.push(kept.into_iter());
+        };
+        let Some(skin) = skins.next() else { continue };
         if !skin.iter().any(|f| now.contains_key(f)) {
             let boxes = || boxes.get_or_init(|| body.face_boxes()).as_deref();
             if !skin.iter().any(|f| faces.contains(f)) && reaches_out_of(boxes(), &skin, space, body.tolerance()) {
@@ -534,8 +758,9 @@ pub(crate) fn loses_a_piece(body: &Body, faces: &[usize], space: Option<&Aabb3>,
             }
             continue;
         }
-        let kept: Vec<(usize, usize)> = skin.iter().filter(|f| !faces.contains(f)).filter_map(|&f| Some((f, *now.get(&f)?))).collect();
-        left.push(kept.into_iter());
+        kept(&skin);
+        // the others are its hollows: inside out, one would be a solid
+        skins.for_each(|hollow| kept(&hollow));
     }
     any_inside_out(body, result, left)
 }
@@ -984,4 +1209,42 @@ fn source(body: &Body, face: usize, sheet: &Body, swept: &Body, g: usize) -> Opt
     let from =
         sheet.history()?.edges.get(edge)?.origins.iter().find_map(|o| if let EdgeOrigin::Edge { edge, .. } = o { Some(*edge) } else { None })?;
     faces_of(body.record().edges.get(from)?).into_iter().find(|&f| f != face)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_answer_that_finds_an_overlap_is_never_outvoted() {
+        let all = [None, Some(false), Some(true)];
+        for (a, b) in all.into_iter().flat_map(|a| all.map(|b| (a, b))) {
+            for (c, d) in all.into_iter().flat_map(|c| all.map(|d| (c, d))) {
+                let said = Said { nothing_in_both: vec![a, b], kept_whole: vec![c, d] };
+                let overlap = [a, b, c, d].contains(&Some(false));
+                assert_eq!(said.overlap(), overlap, "{a:?} {b:?} {c:?} {d:?}");
+                let yes = [a, b, c, d].iter().filter(|said| **said == Some(true)).count();
+                let enough = yes >= 2 && (c == Some(true) || d == Some(true));
+                assert_eq!(said.apart(), enough && !overlap, "{a:?} {b:?} {c:?} {d:?}");
+            }
+        }
+        let empty_twice = Said { nothing_in_both: vec![Some(true), Some(true)], kept_whole: vec![None, None] };
+        assert!(!empty_twice.apart());
+        let one = Said { nothing_in_both: vec![None, None], kept_whole: vec![Some(true), None] };
+        assert!(!one.apart(), "one answer is not enough");
+    }
+
+    /// Two blocks with a wall on each other are apart; one that stands into the other by 0.001 mm is
+    /// not, whichever is asked about first.
+    #[test]
+    fn blocks_that_touch_are_apart_and_blocks_that_overlap_are_not() {
+        let block = |x: f64| crate::build::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 10.0, 20.0, 30.0)).unwrap();
+        let one = block(0.0);
+        for (x, apart) in [(10.0, true), (9.999, false), (5.0, false), (25.0, true)] {
+            let other = block(x);
+            assert_eq!(share_no_space(&one, &other).unwrap(), Some(apart), "{x}");
+            assert_eq!(share_no_space(&other, &one).unwrap(), Some(apart), "{x}, asked the other way round");
+        }
+    }
 }
