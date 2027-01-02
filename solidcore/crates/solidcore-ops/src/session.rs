@@ -82,9 +82,9 @@ pub use solidcore::kernel::SharedMemos;
 
 static SHARED_MEMOS: Mutex<Option<SharedMemos>> = Mutex::new(None);
 
-/// Names the memos this session's kernels share ([`fresh`] gives them to every kernel the
-/// pool makes). The application calls it once, beside [`set_fixes`], with the memos its
-/// own kernel pool shares.
+/// Names the memos this session's kernels share ([`call_memos`] gives them to every kernel a
+/// call runs on, one an earlier call left idle among them). The application calls it once,
+/// beside [`set_fixes`], with the memos its own kernel pool shares.
 pub fn set_shared_memos(m: SharedMemos) {
     *SHARED_MEMOS.lock().unwrap_or_else(PoisonError::into_inner) = Some(m);
 }
@@ -1713,24 +1713,25 @@ where
         .collect()
 }
 
-/// The memos the calls this thread makes share, when the application named none
-/// ([`set_shared_memos`]): every kernel a call or its workers run on shares them for the call
-/// ([`run_with`], [`run_parallel`]), so what one of this thread's calls worked out serves its
-/// next ones, whichever pooled kernel each ran on, and other threads' calls add nothing to them.
-/// `None` when the application named memos: those are every kernel's already ([`fresh`]).
-fn thread_memos() -> Option<SharedMemos> {
+/// The memos a call this thread makes shares: every kernel the call or its workers run on shares
+/// them for the call ([`run_with`], [`run_parallel`]). They are the application's when it named
+/// some ([`set_shared_memos`]), also on a kernel that waited idle from before it named them: such
+/// a kernel kept its own for good, and proved again what every other kernel had proved
+/// (tangency-labs/solidcraft#41979). When it named none they are this thread's own, so what one
+/// of its calls worked out serves its next ones, whichever pooled kernel each ran on, and other
+/// threads' calls add nothing to them.
+fn call_memos() -> SharedMemos {
     let named = SHARED_MEMOS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .is_some();
-    if named {
-        return None;
-    }
-    Some(THREAD_MEMOS.with(|m| {
-        m.borrow_mut()
-            .get_or_insert_with(SharedMemos::default)
-            .clone()
-    }))
+        .clone();
+    named.unwrap_or_else(|| {
+        THREAD_MEMOS.with(|m| {
+            m.borrow_mut()
+                .get_or_insert_with(SharedMemos::default)
+                .clone()
+        })
+    })
 }
 
 /// A kernel for a call: the idle one given back last, or a fresh one when none is idle.
@@ -1959,7 +1960,7 @@ where
 struct Empty(Option<(u64, u64)>);
 
 thread_local! {
-    /// The memos this thread's calls share when the application names none ([`thread_memos`]).
+    /// The memos this thread's calls share when the application names none ([`call_memos`]).
     static THREAD_MEMOS: std::cell::RefCell<Option<SharedMemos>> =
         const { std::cell::RefCell::new(None) };
     /// The memos of the work this thread runs on memos of its own ([`with_memos_of_its_own`]).
@@ -2491,9 +2492,7 @@ fn run_work(
         || token.as_ref().is_some_and(|c| c.polls().is_some());
     let mut k = if counted { fresh() } else { take() };
     let own_memos = memos_of_its_own();
-    if let Some(memos) = own_memos.clone().or_else(thread_memos) {
-        k.share_memos(&memos);
-    }
+    k.share_memos(&own_memos.clone().unwrap_or_else(call_memos));
     start_clean(&mut k);
     k.fixes = current_fixes();
     k.certify_geometry = certifies();
