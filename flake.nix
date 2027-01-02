@@ -135,6 +135,11 @@
           # neither.
           doCheck = false;
 
+          # Built without SLP vectorisation, like the released programs (packaging/env.sh). Nixpkgs'
+          # compiler wrapper adds this to each step's flags; RUSTFLAGS would replace those Nixpkgs
+          # sets, and env.sh's CARGO_BUILD_RUSTFLAGS would lose to them.
+          env.NIX_RUSTFLAGS = "-C no-vectorize-slp";
+
           # zstd is used by the native-format import crates; pkg-config lets them link
           # the system zstd instead of building it.
           nativeBuildInputs = [

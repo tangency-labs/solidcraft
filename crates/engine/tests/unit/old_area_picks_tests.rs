@@ -1,0 +1,249 @@
+//! #19163: areas of a sketch picked by their number, in designs saved by older releases. Each
+//! `equal-areas-<release>.sc` was saved by that release's command line, as steps only: every area of ten
+//! sketches as its own body, named after where that release built it (`Rim 200 at 180.25 -80.11 size 52.65`).
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use serde_json::Value;
+use solidcraft_derive::json;
+
+use crate::Session;
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name)
+}
+
+/// Opens the design at `path`: the session, and the steps the reply says to check, in one message.
+fn open(path: &std::path::Path) -> (Session, Vec<String>, Value) {
+    let mut s = crate::session();
+    let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(opened["errors"], 0, "{opened}");
+    let said = opened["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let check: Vec<_> = said.filter_map(solidcraft_doc::old_profile_places::PicksToCheck::read).collect();
+    assert!(check.len() <= 1 && check.iter().all(|c| c.more == 0), "{opened}");
+    let check = check.iter().flat_map(|c| &c.steps).map(|step| (*step).to_owned()).collect();
+    (s, check, opened)
+}
+
+/// The bodies that aren't where their names say, by the sketch they are of.
+fn misplaced(s: &Session) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 73);
+    for b in &state.bodies {
+        let (sketch, place) = b.name.split_once(" at ").unwrap();
+        let numbers: Vec<f64> = place.split(' ').filter_map(|n| n.parse().ok()).collect();
+        let [x, y, size] = numbers[..] else { panic!("{}", b.name) };
+        let m = solidcraft_kernel::measure(&b.body).unwrap();
+        let middle = (m.bbox.min + m.bbox.max) * 0.5;
+        if (middle.x - x).abs() > 0.02 || (middle.y - y).abs() > 0.02 || (m.volume - size).abs() > 0.02 {
+            wrong.push(sketch.to_owned());
+        }
+    }
+    wrong
+}
+
+/// Every pick by number of a design, as its text has it.
+fn numbers(design: &str) -> Vec<(u64, Value)> {
+    let design: Value = serde_json::from_str(design).unwrap();
+    let features = design["features"].as_array().unwrap();
+    features.iter().filter(|f| f["profiles"]["type"] == "indices").map(|f| (f["id"].as_u64().unwrap(), f["profiles"]["indices"].clone())).collect()
+}
+
+fn saved_again(s: &Session) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("again.sc");
+    std::fs::write(&path, s.doc.to_json_checked().unwrap()).unwrap();
+    (dir, path)
+}
+
+/// The sketch each feature before `id` last made, by name.
+fn sketch_of(s: &Session, id: u64) -> String {
+    let mut sketches = s.doc.features.iter().filter(|f| f.id < id && matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. }));
+    sketches.next_back().unwrap().name.clone()
+}
+
+/// 0.62.0 numbered areas of one size in another order. On main before, 15 of the 73 areas of the design
+/// 0.60.2 saved and 50 of the one 0.49.1 saved were built as another area, without a word. Where circles
+/// cross, the order also hung on the system's sines and square roots: such a pick is said, right or not.
+#[test]
+fn an_area_picked_by_number_in_an_older_design_stays_that_area() {
+    for release in ["0.49.1", "0.60.2", "0.76.0"] {
+        let path = fixture(&format!("equal-areas-{release}.sc"));
+        let (s, check, opened) = open(&path);
+        let told = |s: &Session| -> Vec<String> { misplaced(s).into_iter().filter(|sketch| !sketch.starts_with("Rim ")).collect() };
+        assert_eq!(told(&s), [""; 0], "{release}");
+        let circles: BTreeSet<String> = check.iter().map(|step| sketch_of(&s, s.doc.features.iter().find(|f| f.name == *step).unwrap().id)).collect();
+        if release == "0.49.1" {
+            assert!(misplaced(&s).len() <= 2, "{:?}", misplaced(&s));
+            assert_eq!(circles.iter().collect::<Vec<_>>(), ["Notch", "Rim 182", "Rim 200", "Two circles"], "{opened}");
+            // Every piece of those but the lens of the two circles, which has no twin: 16 + 12 + 4 + 2.
+            assert_eq!(check.len(), 34);
+        } else {
+            assert_eq!((misplaced(&s).len(), check.len()), (0, 0), "{release}: {opened}");
+        }
+        let (before, after) = (numbers(&std::fs::read_to_string(&path).unwrap()), numbers(&s.doc.to_json_checked().unwrap()));
+        assert_eq!(before == after, release == "0.76.0", "{release}: only the picks of designs from before 0.62.0 change");
+        // Once: the design saved again is one of today's.
+        let (_dir, again) = saved_again(&s);
+        let first = misplaced(&s);
+        let (s, check, _) = open(&again);
+        assert_eq!(numbers(&s.doc.to_json_checked().unwrap()), after, "{release}");
+        assert_eq!((misplaced(&s), check), (first, Vec::new()), "{release}");
+    }
+}
+
+/// A slab saved by 0.48.1 whose notch, picked by a point at (28, 0), has a twin at (-28, 0), and one lobe of
+/// three circles in a row, picked at (4, 0). Both were on the other side (the notch cut nothing).
+#[test]
+fn one_area_picked_by_a_point_in_0_48_1_stays_on_its_side() {
+    // The 40 x 20 x 4 mm slab less the part of the r 5 disc round (25, 0) outside the r 25 circle: 40.938 mm².
+    let (s, check, _) = open(&fixture("notched-plate-0.48.1.sc"));
+    let volume = |s: &Session| solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().volume;
+    assert!((volume(&s) - 3036.247).abs() < 1e-3, "{}", volume(&s));
+    assert_eq!(check, ["Notch"]);
+    let (s, check, _) = open(&fixture("three-circles-0.48.1.sc"));
+    assert!((lobe_x(&s, 0) - 3.717).abs() < 1e-3);
+    assert_eq!(check, ["P"]);
+}
+
+/// How far along x the middle of the material of body `at` is.
+fn lobe_x(s: &Session, at: usize) -> f64 {
+    solidcraft_kernel::measure(&s.model.state().bodies[at].body).unwrap().centroid.x
+}
+
+/// Every way into a design brings such a pick up to date, and only once: a design placed in another one, that
+/// part read again from its file, and its component copied into a third.
+#[test]
+fn an_area_of_an_older_design_keeps_its_side_where_it_is_placed_and_pasted() {
+    let path = fixture("three-circles-0.48.1.sc");
+    let run = |s: &mut Session, command: &str, params: Value| s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+
+    let mut host = crate::session();
+    // Said at each read of the file: the part's own number is as its old release saved it.
+    let told = |said: Value| {
+        let named = |w: &str| w.contains("three-circles") && w.contains("`P`: check which area it uses");
+        assert_eq!(said["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| named(w)).count(), 1, "{said}");
+    };
+    told(run(&mut host, "component.insert_design", json!({"path": path.to_string_lossy()})));
+    assert_eq!(host.model.state().bodies.len(), 1);
+    assert!((lobe_x(&host, 0) - 3.717).abs() < 1e-3, "placed");
+    told(run(&mut host, "component.update_links", json!({"force": true})));
+    assert!((lobe_x(&host, 0) - 3.717).abs() < 1e-3, "placed, read again");
+
+    // Opened itself, the lobe made in a component of its own, and that copied with its history.
+    let (mut s, _, _) = open(&path);
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Body1"], "component": "Part"}));
+    let part = s.doc.components.iter().find(|c| c.name == "Part").unwrap().id;
+    let occurrence = s.doc.occurrence_of(part).unwrap().id;
+    let mut target = crate::session();
+    target.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap()));
+    run(&mut target, "component.paste_from_design", json!({}));
+    assert_eq!(target.model.state().bodies.len(), 1);
+    assert!((lobe_x(&target, 0) - 3.717).abs() < 1e-3, "pasted");
+    let (_dir, again) = saved_again(&target);
+    assert!((lobe_x(&open(&again).0, 0) - 3.717).abs() < 1e-3, "pasted, saved and opened");
+}
+
+/// Up to 0.44 an ellipse another one cuts ended in a straight chord, and up to 0.41 two arcs met where
+/// their circles cross: the areas of such pieces differed a little from today's, and with them the order
+/// of those of one size. Every step whose area came out as another one is among those the open names.
+#[test]
+fn an_area_whose_old_number_cannot_be_told_is_said() {
+    let (s, check, _) = open(&fixture("equal-areas-0.40.0.sc"));
+    let unsure: BTreeSet<&str> = check.iter().map(String::as_str).collect();
+    assert_eq!(unsure.len(), check.len(), "each once");
+    for (id, was) in numbers(&std::fs::read_to_string(fixture("equal-areas-0.40.0.sc")).unwrap()) {
+        let sketch = sketch_of(&s, id);
+        let told = unsure.contains(s.doc.feature(id).unwrap().name.as_str());
+        // The lens between the two circles has no twin.
+        let alone = sketch == "Two circles" && was == json!([2]);
+        assert_eq!(told, sketch != "Sectors" && !alone, "{sketch}: {was}");
+    }
+    assert!(!misplaced(&s).iter().any(|sketch| sketch == "Sectors"));
+    // Saved again, it says so no more.
+    let (_dir, again) = saved_again(&s);
+    assert_eq!(open(&again).1, [""; 0]);
+}
+
+/// The outline wall of one lobe of three circles in a row, picked by its number in 0.60.2: r 2 round (3, 0)
+/// less r 3 round (0, 0). A thin extrude's pick is brought up to date and said as any other; on main before,
+/// the wall was round the lobe on the other side, at x = -3.6, without a word.
+#[test]
+fn a_thin_extrude_of_an_area_picked_by_number_stays_on_its_side() {
+    let (s, check, _) = open(&fixture("thin-lobe-0.60.2.sc"));
+    assert!((lobe_x(&s, 0) - 3.6).abs() < 0.01, "{}", lobe_x(&s, 0));
+    assert_eq!(check, ["Wall"]);
+}
+
+/// With the model the old release saved, the design is compared with it as any other: the pick 0.60.2 saved
+/// builds the same lobe again, so nothing is said. The model 0.40.0 saved is too old to be read, so there is
+/// nothing to compare with: the open says to check the pick, which is another lobe now.
+#[test]
+fn an_older_design_with_its_model_is_judged_by_that() {
+    let (s, check, opened) = open(&fixture("equal-lobe-with-model-0.60.2.sc"));
+    assert_eq!(check, [""; 0], "{opened}");
+    assert!(!opened.to_string().contains("differently"), "{opened}");
+    let state = s.model.state();
+    let [body] = state.bodies.as_slice() else { panic!("one lobe") };
+    let bounds = solidcraft_kernel::measure(&body.body).unwrap().bbox;
+    assert!(bounds.min.x > 100.0, "the lobe on the right of the middle at x = 100: {bounds:?}");
+    assert_eq!(open(&fixture("equal-lobe-with-model-0.40.0.sc")).1, ["Lobe"]);
+}
+
+/// A suppressed step and one after the timeline marker have no body to compare, and the design saved again
+/// says nothing more: the open names them, also where the model 0.60.2 saved is compared with the rebuild,
+/// at once or, in a window, beside it, or was at an earlier open. Without that model it names the built one
+/// too. Each wall is [`a_thin_extrude_of_an_area_picked_by_number_stays_on_its_side`]'s, or the one across.
+#[test]
+fn a_step_that_is_not_built_is_named_whatever_model_the_design_has() {
+    let path = fixture("walls-not-built-with-model-0.60.2.sc");
+    let (s, check, opened) = open(&path);
+    assert_eq!((s.model.state().bodies.len(), s.doc.marker), (1, Some(3)));
+    assert!((lobe_x(&s, 0) - 3.6).abs() < 0.01, "{}", lobe_x(&s, 0));
+    assert_eq!(check, ["Wall not built", "Wall after the marker"], "{opened}");
+
+    // Again with the model this build kept at that open, and in a window: with 0.60.2's model taken
+    // (`reuse_import` false: not the one kept here), with the one kept here, and in steps.
+    assert_eq!(open(&path).1, check, "opened again");
+    for (reuse, stepped) in [(false, false), (true, false), (true, true)] {
+        let mut window = crate::session();
+        window.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        let params = json!({"path": path.to_string_lossy(), "reuse_import": reuse});
+        let opened = if stepped {
+            let mut steps = crate::OpenSteps::start(&params, window.validation()).unwrap().unwrap();
+            while steps.step() {}
+            steps.finish(&mut window).unwrap()
+        } else {
+            window.execute("doc.open", &params).unwrap()
+        };
+        assert!(reuse || window.rechecking(), "0.60.2's model is taken, and the design rebuilt beside the window");
+        let said: Vec<_> = opened["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("check which")).collect();
+        assert!(matches!(said[..], [one] if one.starts_with("`Wall not built`, `Wall after the marker`: ")), "{reuse} {stepped}: {opened}");
+    }
+
+    // Its steps alone, as 0.60.2 has them.
+    let dir = tempfile::tempdir().unwrap();
+    let steps = dir.path().join("walls.sc");
+    let mut container = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+    let text = std::io::read_to_string(container.by_name("document.json").unwrap()).unwrap();
+    std::fs::write(&steps, text).unwrap();
+    assert_eq!(open(&steps).1, ["Wall", "Wall not built", "Wall after the marker"]);
+    let (_dir, again) = saved_again(&s);
+    assert_eq!(open(&again).1, [""; 0]);
+}
+
+/// Such a design says nothing when the picked area has no other of its size to be taken for: here the lens of
+/// two circles, r 10 round (0, 0) and r 8 round (12, 0), saved by 0.40.0 with its model.
+#[test]
+fn an_area_with_no_other_of_its_size_opens_quietly_from_an_old_design() {
+    let (s, check, opened) = open(&fixture("lens-with-model-0.40.0.sc"));
+    assert_eq!(check, [""; 0], "{opened}");
+    assert!(matches!(&s.doc.features.last().unwrap().kind, solidcraft_doc::FeatureKind::Extrude { .. }));
+    // The circles cross at x = (10² - 8² + 12²) / 24 = 7.5; the lens reaches from 12 - 8 to 10.
+    let bounds = solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().bbox;
+    assert!((bounds.min.x - 4.0).abs() < 1e-6 && (bounds.max.x - 10.0).abs() < 1e-6, "{bounds:?}");
+}

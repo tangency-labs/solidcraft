@@ -9430,6 +9430,80 @@ mod tests {
         }
     }
 
+    /// A straight edge stored as a fitted cubic, its control points `wobble` off the line in turn, is covered on a flat face with
+    /// no search as one stored as a line is, and one off its trim by more than its tolerance is searched and raised as before
+    /// (#24180 W225). Counted in bisection pieces.
+    #[test]
+    fn a_fitted_straight_edge_on_a_flat_face_is_covered_without_a_search_w225() {
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::primitive::api_primitives::create_box;
+
+        let fitted = |k: &Kernel, line: &Curve, [a, b]: [f64; 2], wobble: f64| {
+            let long = b - a;
+            let knots: Vec<f64> = [0.0, 0.0, 0.0, 0.0, 0.3, 0.7, 1.0, 1.0, 1.0, 1.0]
+                .iter()
+                .map(|t| a + long * t)
+                .collect();
+            let points = (0..6)
+                .map(|i| {
+                    let p = line
+                        .evaluate_point(k, knots[i + 1..=i + 3].iter().sum::<f64>() / 3.0)
+                        .unwrap();
+                    let by = if i % 2 == 0 { wobble } else { -wobble };
+                    CPoint::new(p.x + by, p.y + by, p.z + by, NOW)
+                })
+                .collect();
+            Curve::from(BSplineCurve::from_nurb(
+                NlCurve::new(points, 3, knots).unwrap(),
+                3,
+                false,
+            ))
+        };
+        for (wobble, raised) in [(1e-7, false), (4e-5, true)] {
+            let mut edges = 0;
+            for n in 0.. {
+                let mut k = Kernel::default();
+                let mut b = create_box(&mut k, Point3::ZERO, 2.0, 3.0, 4.0).unwrap();
+                let Some(eu) = b.edgeuses().ids().nth(n) else {
+                    break;
+                };
+                let Some(e) = edge(&b, eu).unwrap() else {
+                    continue;
+                };
+                let _ = get_or_create_uv_trim_curve(&k, &mut b, eu, false, false, true).unwrap();
+                let Some(trim) = b.edgeuse(eu).unwrap().uv_trim_curve.clone() else {
+                    continue;
+                };
+                if !matches!(trim.kind(), CurveKind::Line(_)) {
+                    continue;
+                }
+                let rec = b.edge(e).unwrap();
+                let (tol, range) = (rec.tolerance, [rec.interval.min(), rec.interval.max()]);
+                let line = rec.curve.clone().unwrap();
+                assert!(tol > 1e-6 && tol < 4e-5, "{tol:e}");
+                b.edge_mut(e).unwrap().curve = Some(fitted(&k, &line, range, wobble));
+                k.work_counters.reset();
+                let bound = raised_trim_bound(&k, &b, eu, &trim, tol, true)
+                    .unwrap()
+                    .unwrap();
+                let pieces = k.work_counters.trim_bisection_pieces();
+                assert_eq!(bound > tol, raised, "{bound:e} at {tol:e}");
+                assert_eq!(pieces > 0, raised, "{wobble:e}: {pieces} pieces");
+                cover_joined_edge_trims(&k, &mut b, e).unwrap();
+                let after = b.edge(e).unwrap().tolerance;
+                if raised {
+                    assert!(after >= bound, "{after:e} under {bound:e}");
+                } else {
+                    // (its other face's trim may be a spline, which is searched still)
+                    assert_eq!(after, tol);
+                }
+                edges += 1;
+            }
+            assert!(edges >= 12, "{edges} edges with a straight trim");
+        }
+    }
+
     #[test]
     fn plane_affine_fast_path_matches_raised_and_line_trim_bounds_on_box() {
         use crate::primitive::api_primitives::create_box;

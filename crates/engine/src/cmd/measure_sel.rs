@@ -54,14 +54,31 @@ fn polyline_dist(e: &[Vec3], point: Vec3) -> f64 {
     e.windows(2).map(|w| point.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min)
 }
 
-/// The mesh edge a selection means: by index if it still passes through the point, otherwise
-/// (or with no index) the nearest.
-fn edge_index(m: &Mesh, index: Option<usize>, point: Vec3) -> Option<usize> {
+/// The edge of `b`, drawn in `m`, a selection means: by index if it still passes through the point,
+/// as drawn or on its own curve, otherwise (or with no index) the nearest. A point on no drawn line
+/// goes by the exact curves: two circles nearer each other than their drawn lines lie inside them
+/// are told apart.
+fn edge_index(b: &solidcraft_doc::ModelBody, m: &Mesh, index: Option<usize>, point: Vec3) -> Option<usize> {
     let tol = m.bounds().diagonal().max(1.0) * 1e-6;
-    if let Some(index) = index.filter(|&i| m.edges.get(i).is_some_and(|e| polyline_dist(e, point) < tol)) {
+    let exact = |edge: usize| solidcraft_kernel::edge_distance(&b.body, edge, point).ok().flatten();
+    if let Some(index) = index
+        && let Some(drawn) = m.edges.get(index)
+        && (polyline_dist(drawn, point) < tol || exact(index).is_some_and(|d| d < tol))
+    {
         return Some(index);
     }
-    m.edges.iter().enumerate().min_by(|(_, a), (_, b)| polyline_dist(a, point).total_cmp(&polyline_dist(b, point))).map(|(i, _)| i)
+    let drawn: Vec<f64> = m.edges.iter().map(|e| polyline_dist(e, point)).collect();
+    let (nearest, off) = drawn.iter().copied().enumerate().min_by(|(_, x), (_, y)| x.total_cmp(y))?;
+    if off < tol || b.body.is_mesh() {
+        return Some(nearest);
+    }
+    // A drawn line lies within the display tolerance of its curve: no edge further off is nearer,
+    // and an exact distance larger than that allows is a nearest point missed: the drawn one stands.
+    let reach = off + 2.0 * b.display_tol();
+    let near = drawn.iter().copied().enumerate().filter(|(_, d)| *d <= reach);
+    near.map(|(edge, d)| (edge, exact(edge).filter(|x| *x <= d + b.display_tol()).unwrap_or(d)))
+        .min_by(|(_, x), (_, y)| x.total_cmp(y))
+        .map(|(edge, _)| edge)
 }
 
 fn face_tris(m: &Mesh, f: usize) -> Vec<[Vec3; 3]> {
@@ -554,7 +571,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
         Sel::Edge { body, index, point } => {
             let b = st.body(body)?;
             let m = b.mesh();
-            let index = if is_stand_in(body) { *index } else { edge_index(&m, Some(*index), *point)? };
+            let index = if is_stand_in(body) { *index } else { edge_index(b, &m, Some(*index), *point)? };
             let pts = m.edges.get(index)?;
             let rim = m.circular_rim(index);
             if rim.len() > 1 {
@@ -617,6 +634,18 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
                 if let Some((outer, inner)) = perimeter.outer_inner {
                     json["outer_perimeter_mm"] = json!(outer);
                     json["inner_perimeter_mm"] = json!(inner);
+                }
+            }
+            // A flat round end has the size of the circle around it (#37720). It stays a plane: a
+            // distance to it is still measured from the face, not from its centre.
+            if measure && planar.is_some() {
+                let circle = |edge: usize| match edge_round_within(b, &m, edge, false, tol)? {
+                    (Shape::Round { center, radius, angle, .. }, true) => Some((center, radius, angle)),
+                    _ => None,
+                };
+                if let Some(radius) = super::measure_exact::patch_circle(&m, &patch, tol * 10.0, circle) {
+                    json["diameter"] = json!(2.0 * radius);
+                    json["radius"] = json!(radius);
                 }
             }
             let verts: Vec<Vec3> = tris.iter().flat_map(|t| t.iter().copied()).collect();
@@ -1369,12 +1398,19 @@ fn resolve_pick(st: &solidcraft_doc::ModelState, face: bool, value: &Value) -> s
             Some(i) => i,
             None => solidcraft_doc::appearance::face_index_at(b, point).ok_or_else(|| format!("no face of '{body}' at the picked point"))?,
         };
+        // A number the body has no face for would be measured as a face of no area. One of its
+        // faces the display mesh left out is still measured on its surface.
+        if index >= b.body.face_count() && face_tris(&m, index).is_empty() {
+            return Err(format!("'{body}' has no face {index}"));
+        }
         let index = m.surface_patch(index).first().copied().unwrap_or(index);
         return Ok(Sel::Face { body, index, point });
     }
-    let resolved = edge_index(&m, index, point)
-        .filter(|&i| index.is_some() || m.edges.get(i).is_some_and(|e| polyline_dist(e, point) <= solidcraft_doc::appearance::pick_tolerance(b)))
-        .or(index)
+    // A number the body has no edge for names nothing: only the point can find the edge then.
+    let named = index.filter(|&i| i < m.edges.len());
+    let resolved = edge_index(b, &m, index, point)
+        .filter(|&i| named.is_some() || m.edges.get(i).is_some_and(|e| polyline_dist(e, point) <= solidcraft_doc::appearance::pick_tolerance(b)))
+        .or(named)
         .ok_or_else(|| format!("no edge of '{body}' at the picked point"))?;
     let index = m.circular_rim(resolved).first().copied().unwrap_or(resolved);
     Ok(Sel::Edge { body, index, point })
