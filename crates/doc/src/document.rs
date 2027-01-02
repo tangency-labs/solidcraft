@@ -4132,6 +4132,12 @@ pub enum FeatureKind {
         flip: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
+        /// For each of `edges`, whether the hem takes only the part of it that the edge flanges
+        /// before it leave free (#46670). Every edge picked since says so. Without it the edge is
+        /// read as before: the whole of it, even where the hem then runs into a flange, and the
+        /// free part only where nothing else is found.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        beside_flanges: Vec<bool>,
     },
     /// A perforation field (#732): round holes of `diameter` on a staggered (60°) or square grid of `pitch` over the
     /// whole flat sheet, or inside the closed profiles of `sketch` when it is given, kept `margin` (default: the

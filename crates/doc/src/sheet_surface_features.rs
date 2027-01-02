@@ -1055,6 +1055,14 @@ impl SurfaceSheet {
         Some(points)
     }
 
+    /// The whole straight edge of its panel's outline or holes that `edge` is a stretch of; `edge`
+    /// itself where it lies on none.
+    pub(crate) fn outline_edge(&self, edge: &FreeEdge) -> FreeEdge {
+        let region = self.sheet.panels.get(edge.panel).map(|panel| &panel.region);
+        let line = region.and_then(|r| solidcraft_feature_sheet_metal::flat::stretch_through(&r.outer, &r.holes, edge.a, edge.b));
+        line.map_or(*edge, |[a, b]| FreeEdge { a, b, ..*edge })
+    }
+
     /// Joins the straight edges of panel `i`'s outline that [`SurfaceSheet::part_edge`] parted at
     /// `points`, where they still run on in one line. The outline is then as an edge flange that
     /// moves nothing of it has always left it, and a hem or any other feature after the flange

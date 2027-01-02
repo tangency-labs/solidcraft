@@ -3728,8 +3728,16 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.flush_deferred_edits_checked()?;
         let points = solidcraft_doc::plain(&now);
-        let fresh = solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state_before(id), body, nf.component, &points);
+        let before = s.model.state_before(id);
+        let named = match &nf.kind {
+            FeatureKind::SheetHem { .. } => solidcraft_doc::sheet::flange_edge_names_for,
+            _ => solidcraft_doc::sheet::sheet_edge_names_for,
+        };
+        let fresh = named(&s.doc, &before, body, nf.component, &points);
         nf.edge_names = sheet_pick_names(&f, &nf.kind, fresh);
+        if let FeatureKind::SheetHem { edges, body, beside_flanges, .. } = &mut nf.kind {
+            *beside_flanges = super::features::hem_beside_flanges(&before, Some(&f), edges, body, &nf.edge_names);
+        }
     }
     // A hole's `direction: null` (#24113): back to the way a hole made without a `direction` drills, against the
     // outward normal of the face its position lies on, kept as numbers like any direction.

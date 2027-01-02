@@ -1674,23 +1674,34 @@ fn flange_edges_it_had(
     by_name: bool,
 ) -> Vec<Option<usize>> {
     let had = old.and_then(|f| match &f.kind {
-        FeatureKind::SheetFlange { edges, .. } => Some((edges, &f.edge_names)),
+        FeatureKind::SheetFlange { edges, .. } => Some((edges.iter().map(|e| e.point).collect::<Vec<_>>(), f.edge_names.as_slice())),
         _ => None,
     });
-    edges
+    let points: Vec<_> = edges.iter().map(|e| e.point).collect();
+    sheet_edges_it_had(st, had.as_ref().map(|(was, named)| (was.as_slice(), *named)), &points, names, by_name)
+}
+
+/// [`flange_edges_it_had`] for the `points` any sheet metal feature is picked at, `had` the ones it
+/// had before with their names.
+fn sheet_edges_it_had(
+    st: &solidcraft_doc::ModelState,
+    had: Option<(&[Position], &[String])>,
+    points: &[Position],
+    names: &[String],
+    by_name: bool,
+) -> Vec<Option<usize>> {
+    points
         .iter()
         .enumerate()
-        .map(|(k, e)| {
+        .map(|(k, point)| {
             let (was, was_named) = had?;
-            let point = e.point.0;
+            let point = point.0;
             let named = |j: usize| was_named.get(j).filter(|n| !n.is_empty());
-            let found_here = |(j, o): (usize, &solidcraft_doc::FlangeEdge)| {
-                named(j).is_some_and(|n| {
-                    st.bodies.iter().any(|b| solidcraft_doc::naming::find_edge(b, n, o.point.0).is_ok_and(|at| at.dist(point) < 1e-6))
-                })
+            let found_here = |(j, o): (usize, &Position)| {
+                named(j).is_some_and(|n| st.bodies.iter().any(|b| solidcraft_doc::naming::find_edge(b, n, o.0).is_ok_and(|at| at.dist(point) < 1e-6)))
             };
             was.iter()
-                .position(|o| o.point.0.dist(point) < 1e-9)
+                .position(|o| o.0.dist(point) < 1e-9)
                 .or_else(|| was.iter().enumerate().position(found_here))
                 .or_else(|| (0..was.len()).find(|j| by_name && named(*j).is_some_and(|n| names.get(k) == Some(n))))
         })
@@ -1738,6 +1749,28 @@ pub(super) fn flange_setback_from(
         })
         .collect();
     if from.iter().flatten().all(|from| *from == solidcraft_doc::SetbackFrom::AsSaved) { Vec::new() } else { from }
+}
+
+/// A hem's `beside_flanges` for its `edges`, named `names` in the model `st` before it: an edge the
+/// hem being edited, `old`, already had keeps what it says, and a new pick takes only the part of
+/// its edge that is free (#46670). The same edge picked at another place is a new pick, and so is
+/// every edge where the hem went to another body.
+pub(super) fn hem_beside_flanges(
+    st: &solidcraft_doc::ModelState,
+    old: Option<&solidcraft_doc::Feature>,
+    edges: &[Position],
+    body: &Option<solidcraft_doc::BodyName>,
+    names: &[String],
+) -> Vec<bool> {
+    let had = old.and_then(|f| match &f.kind {
+        FeatureKind::SheetHem { edges, body: was, beside_flanges, .. } if body.is_none() || was.is_none() || body == was => {
+            Some((edges.as_slice(), f.edge_names.as_slice(), beside_flanges))
+        }
+        _ => None,
+    });
+    let same = sheet_edges_it_had(st, had.map(|(was, named, _)| (was, named)), edges, names, false);
+    let beside: Vec<bool> = same.into_iter().map(|j| j.is_none_or(|j| had.is_some_and(|(_, _, beside)| beside.get(j) == Some(&true)))).collect();
+    if beside.contains(&true) { beside } else { Vec::new() }
 }
 
 /// Whether the edge flange `old`, edited into `new`, stays on its sheet in the model `st` before
@@ -1888,7 +1921,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         }
         FeatureKind::SheetHem { edges, body, .. } => (
             Vec::new(),
-            solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state(), body, s.active_component, &solidcraft_doc::plain(edges)),
+            solidcraft_doc::sheet::flange_edge_names_for(&s.doc, &s.model.state(), body, s.active_component, &solidcraft_doc::plain(edges)),
         ),
         FeatureKind::SheetPath { edge, body, .. } => (
             Vec::new(),
@@ -1944,6 +1977,10 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             *open_picks = flange_open_picks(&st, edited, edges, &names);
             *setback_from = flange_setback_from(&st, edited, edges, &names);
         }
+    }
+    if let FeatureKind::SheetHem { edges, body, beside_flanges, .. } = &mut kind {
+        let edited = s.redefining.and_then(|id| s.doc.feature(id));
+        *beside_flanges = hem_beside_flanges(&s.model.state(), edited, edges, body, &names);
     }
     let face_names = {
         let pts = kind.face_points();

@@ -1098,8 +1098,8 @@ pub fn sheet_edge_names_for(doc: &crate::Document, st: &crate::ModelState, body:
     sheet_edge_names_in(st, pts, false, |s| found.is_some_and(|sheet| sheet.body == s.body))
 }
 
-/// [`sheet_edge_names_for`] for an edge flange, which also takes what an earlier flange on part of
-/// an edge leaves of it (#46502). A hem or a path flange doesn't.
+/// [`sheet_edge_names_for`] for an edge flange or a hem, which also take what an earlier flange on
+/// part of an edge leaves of it (#46502, #46670). A path flange doesn't.
 pub fn flange_edge_names_for(doc: &crate::Document, st: &crate::ModelState, body: &Option<crate::BodyName>, owner: u64, pts: &[Vec3]) -> Vec<String> {
     let found = pts.first().and_then(|p| crate::eval::edge_sheet(doc, st, body, *p, owner)).and_then(|i| st.surface_sheets.get(i));
     sheet_edge_names_in(st, pts, true, |s| found.is_some_and(|sheet| sheet.body == s.body))
