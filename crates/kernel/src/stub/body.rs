@@ -2111,6 +2111,14 @@ pub fn faces_closest(_a: &Body, _faces: &[usize], _b: &Body, _to: &[usize]) -> R
     refused("the closest points between faces")
 }
 
+/// Whether faces `faces` of `a` and faces `to` of `b` come within `reach` of each other.
+///
+/// # Errors
+/// Always, in the stub build: it measures no face.
+pub fn faces_within(_a: &Body, _faces: &[usize], _b: &Body, _to: &[usize], _reach: f64) -> Result<Option<bool>> {
+    refused("whether faces come within a distance of each other")
+}
+
 /// A body made ready for distance queries. The stub build keeps the body's mesh, where it is
 /// placed and its chord tolerance, which give the box around the body, and answers no exact query
 /// ([`body_distance`], [`overlap_witness`]).
@@ -3356,6 +3364,7 @@ mod tests {
             limit: crate::ExtendLimit::UpToBody(&body),
             neighbours: false,
             angle: 0.0,
+            face: None,
         };
         assert!(crate::extend_surface_growing_target(&body, &[], &opts).is_err());
         assert!(crate::query::FaceSurface::of_body(&body, 0).is_err());
