@@ -56,6 +56,51 @@ fn reopens_the_same() {
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
 }
 
+/// #37028: `oblique-cone-0.75.0.sc`, saved with its model by the SolidCraft 0.75.0 release CLI,
+/// holds one imported body: a cone between a circle of radius 1200 and one of radius 50, 300 mm up
+/// and 400 mm aside, its side one spline face. The STEP file is written from numbers, as the
+/// kernel's test `an_oblique_cone_s_rims_are_proved_on_its_spline_face_without_bisecting_them`
+/// writes it.
+///
+/// The file states 1e-7 mm, and the large rim's gap from its trim is 4.9995e-8 mm, nearer to half
+/// of that than any proof rounds. 0.75.0 took 13 s to read it and left the rim the file's
+/// tolerance. This build proves the gap to within a hundredth of 1e-7 mm and gives the rim twice
+/// the bound (`exchange-edge-gap-closed-at-its-cutoff.txt`) and the 1e-9 mm of room every proved
+/// gap has (#42762): at most 2 (5e-8 + 1e-9 + 1e-9) = 1.04e-7 mm, 4e-9 mm more than the file's.
+/// The other two edges keep theirs.
+///
+/// Opened, the design is shown as saved and then rebuilt from its STEP file: nothing is said, and
+/// the body keeps its faces, edges, vertices, area and volume. The section at each height is a
+/// circle whose radius runs evenly from one to the other, so the volume is
+/// `π h (R² + R r + r²) / 3`.
+#[test]
+fn an_oblique_cone_saved_by_0_75_0_reopens_the_same() {
+    solidcraft_kernel::rigor::following_designs(the_cone_reopens_the_same);
+}
+
+fn the_cone_reopens_the_same() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/oblique-cone-0.75.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = body_of(&mut opened, "oblique cone");
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty(), "nothing came out differently: {said:?}");
+    // (else the recompute takes the read the rebuild made)
+    solidcraft_kernel::forget_recent_step_imports();
+    run(&mut opened, "timeline.compute_all", json!({}));
+    let rebuilt = body_of(&mut opened, "oblique cone");
+    let volume = std::f64::consts::PI * 300.0 * (1200.0 * 1200.0 + 1200.0 * 50.0 + 50.0 * 50.0) / 3.0;
+    for (counts, size, _) in [&saved, &rebuilt] {
+        assert_eq!(*counts, [3, 3, 2]);
+        assert!((size[1] - volume).abs() <= 1e-9 * volume, "{} for {volume}", size[1]);
+        assert!((size[0] - saved.1[0]).abs() <= 1e-9 * saved.1[0], "{} for {}", size[0], saved.1[0]);
+    }
+    assert_eq!(saved.2, [1e-7; 3]);
+    let raised: Vec<f64> = rebuilt.2.iter().copied().filter(|t| *t != 1e-7).collect();
+    assert!(raised.len() <= 1 && raised.iter().all(|t| (1e-7..=1.04e-7).contains(t)), "{:?}", rebuilt.2);
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+}
+
 /// #17740: `import-face-of-no-area-0.77.0.sc`, saved by the SolidCraft 0.77.0 release CLI, holds
 /// an imported prism over a circular segment (radius 7.3 mm, 1.9 rad, height 10 mm). Its top rim
 /// is one arc on the top and two on the wall, with a face of no area between them. 0.77.0 turned

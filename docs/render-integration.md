@@ -37,11 +37,9 @@ Optional [CPU progressive camera sampling](render-cpu-progressive.md)
 through its existing CPU executor and shared image-job protocol.
 
 Tracked in #842, with parent render design #620 and physical/visual material roadmap
-#922. The combined integration records retained merge ancestry and scoped donor
-adaptations separately in the [source ledger](render-materials-lab.md). It is an
-alternative review path, not evidence that individual PRs have merged. Each result in GitHub
-is pinned to its tested source revision. Do not reuse an older green result for a new
-merge or describe compiled wasm as verified browser interaction.
+#922. Each result in GitHub is pinned to its tested source revision. Do not reuse an
+older green result for a new merge or describe compiled wasm as verified browser
+interaction.
 
 ## Delivery phases
 
@@ -69,10 +67,9 @@ The GPU product **viewport** and bounded CPU product raster **PNG** executor
 remain available. The raster [fixed studio consumer](render-opaque-pbr.md) provides
 direct lighting, opt-in opaque PBR and approximate sorted transparency; it does
 not add HDRI, cast shadows, transmission or indirect bounces. Those raster limits
-do not describe the separate CPU raytrace and GPU path consumers now integrated
-in the personal branch. Their illumination, certified transmission and progressive
-sampling contracts are recorded in the [branch capability table](render-materials-lab.md),
-[CPU progressive contract](render-cpu-progressive.md) and [HDR resources](render-hdr-resources.md).
+do not describe the separate CPU raytrace and GPU path consumers. See the
+[CPU progressive contract](render-cpu-progressive.md) and [HDR resources](render-hdr-resources.md)
+for supported combinations and limits.
 The Radiance utility alone prepares linear RGB; supported consumers apply the
 explicit color policy and lighting. Imported data or saved intent never silently
 adds an unsupported capability or EXR output. Unsupported requests fail and

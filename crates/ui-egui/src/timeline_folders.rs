@@ -335,6 +335,7 @@ pub(crate) fn folder_chip(
     strip: &Strip,
 ) -> f32 {
     let name = history.folders.name(folder.id).to_string();
+    let weld_part = crate::timeline::weld_part_of(app, folder.id);
     // While the bar shows one component's features, a folder counts those and its own joints.
     let own_joints = history.folders.joints.get(&folder.id).map_or(0, Vec::len);
     let count = match history.within {
@@ -348,10 +349,12 @@ pub(crate) fn folder_chip(
     let picked = app.tree.picked_timeline_groups.contains(&folder.id)
         || (!folder.open && history.folders.joints.get(&folder.id).is_some_and(|j| j.iter().any(|j| app.tree.picked_joints.contains(j))));
     let icon = crate::timeline::folder_kind_icon(app, folder.id).unwrap_or("feature_group");
+    // (a weld-on part is one step to the user: its icon, and how many of it there are)
+    let placed = weld_part.map(|part| app.session.doc.occurrences.iter().filter(|o| o.component == part).count());
     let chip = HistoryGroupChip {
         icon,
-        name: &name,
-        count,
+        name: if weld_part.is_some() { "" } else { &name },
+        count: placed.unwrap_or(count),
         open: folder.open,
         selected: state.selected || picked,
         hovered: state.hovered,
@@ -384,7 +387,15 @@ pub(crate) fn folder_chip(
         }
         None => response.backing_on_hover_text(format!("{name}: {what}, {tip}")),
     };
-    if response.clicked() {
+    let on_arrow = HistoryGroupChip::on_arrow(rect, response.interact_pointer_pos());
+    if weld_part.is_some() && !on_arrow {
+        if response.double_clicked() {
+            crate::timeline::edit_weld_part(app, folder.id);
+        } else if response.clicked() {
+            app.tree.picked_joints.clear();
+            app.tree.picked_timeline_groups = vec![folder.id];
+        }
+    } else if response.clicked() {
         set_open(app, folder.id, !folder.open);
     }
     folder_menu(app, &response, folder, &history.view, rect.left_bottom());

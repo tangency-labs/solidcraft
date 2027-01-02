@@ -8,7 +8,9 @@
 use cad_refusals::{DatumRefusal, DomeRefusal};
 
 use crate::BackendError;
-use crate::fit::{BlendFit, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, trimmed_mm};
+use crate::fit::{
+    BlendFit, largest_blend_fit, largest_fit_note, leading_fit, named_blend_fit, names_largest_fit, stays_on_its_faces_at, trimmed_mm, with_fit_note,
+};
 use crate::refusals::{CallError, HealFailure, LipRefusal, RepairRefusal};
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -208,18 +210,21 @@ impl KernelError {
         matches!(self, KernelError::Wrapper { error, .. } if error.operation_failed)
     }
 
-    /// The largest fitting size in mm named by a [`KernelError::TooLarge`] refusal, if any.
+    /// The largest fitting size in mm named by a [`KernelError::TooLarge`] refusal, if any. A size at
+    /// which the blend only stays on its faces is not one: larger ones may build
+    /// ([`crate::fit::stays_on_its_faces_at`]).
     pub fn largest_fit(&self) -> Option<f64> {
         match self {
-            KernelError::TooLarge(why) => named_fit(why),
+            KernelError::TooLarge(why) => leading_fit(why),
             _ => None,
         }
     }
 
-    /// The typed largest fitting size named by a [`KernelError::TooLarge`] refusal, if any.
+    /// The typed largest fitting size named by a [`KernelError::TooLarge`] refusal, if any
+    /// ([`Self::largest_fit`]).
     pub fn blend_fit(&self) -> Option<BlendFit> {
         match self {
-            KernelError::TooLarge(why) => named_blend_fit(why),
+            KernelError::TooLarge(why) => largest_blend_fit(why),
             _ => None,
         }
     }
@@ -235,7 +240,7 @@ impl From<KernelError> for BackendError {
             // The same words the record check gave before this had its own variant.
             KernelError::CoordinateCeiling => BackendError::Invalid(solidcore_record::brep::Invalid(BREP_COORDINATE_CEILING).to_string()),
             KernelError::TooLarge(why) => {
-                let largest = named_fit(&why);
+                let largest = leading_fit(&why);
                 BackendError::TooLarge { why, largest }
             }
             KernelError::Internal(m) => BackendError::Internal(m),
@@ -263,26 +268,42 @@ impl From<KernelError> for BackendError {
 /// Another kernel's failure as the application's error: what the user reads.
 impl From<BackendError> for KernelError {
     fn from(e: BackendError) -> KernelError {
-        match e {
-            BackendError::Invalid(m) => KernelError::Invalid(m),
-            BackendError::TooLarge { why, largest } => {
-                let why = match largest {
-                    Some(size) if size.is_finite() && size > 0.0 && !names_largest_fit(&why) => {
-                        format!("{why}; {}", largest_fit_note("radius", size))
-                    }
-                    _ => why,
+        let sized = |why: String, size: &str, largest: f64| {
+            // The size at which the blend only stays on its faces is no largest: the one the
+            // kernel gives beside it takes its place (#36093 review).
+            if stays_on_its_faces_at(&why).is_some() {
+                let named = match named_blend_fit(&why) {
+                    Some(BlendFit::Distance(_)) => "distance",
+                    Some(BlendFit::Chord(_)) => "chord width",
+                    _ => "radius",
                 };
-                KernelError::TooLarge(why)
+                return KernelError::TooLarge(with_fit_note(&why, named, largest));
             }
+            let named = names_largest_fit(&why);
+            KernelError::TooLarge(if named { why } else { format!("{why}; {}", largest_fit_note(size, largest)) })
+        };
+        let usable = |largest: Option<f64>| largest.filter(|size| size.is_finite() && *size > 0.0);
+        match e.into_kind() {
+            BackendError::Invalid(m) => KernelError::Invalid(m),
+            BackendError::TooLarge { why, largest } => match usable(largest) {
+                Some(largest) => sized(why, "radius", largest),
+                None => KernelError::TooLarge(why),
+            },
+            // With a size that builds a smaller one may work, which is what `TooLarge` says.
+            BackendError::NoRoom { why, largest } => match usable(largest) {
+                Some(largest) => sized(why, "size", largest),
+                None => KernelError::Failed(why),
+            },
             BackendError::Internal(m) => KernelError::Internal(m),
             BackendError::ContactUndecided(m) => KernelError::ContactUndecided(m),
-            e @ BackendError::Cancelled(_) => KernelError::Failed(e.to_string()),
+            // A stop, not the kernel's answer about the input; the same words as a failure's.
+            e @ BackendError::Cancelled(_) => KernelError::Stopped(e.to_string()),
             e @ BackendError::Unsupported(_) => KernelError::Failed(e.to_string()),
-            BackendError::NoRoom { why: m, .. }
-            | BackendError::Numerical(m)
-            | BackendError::InvalidResult(m)
-            | BackendError::Failed(m)
-            | BackendError::Exchange(m) => KernelError::Failed(m),
+            BackendError::Numerical(m) | BackendError::InvalidResult(m) | BackendError::Failed(m) | BackendError::Exchange(m) => {
+                KernelError::Failed(m)
+            }
+            // `into_kind` took the place off.
+            e @ BackendError::Located { .. } => KernelError::Failed(e.to_string()),
         }
     }
 }
@@ -290,6 +311,30 @@ impl From<BackendError> for KernelError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failure with a place reads as the same failure without one: its words, its kind and the
+    /// size it names. `NoRoom` keeps its size too, as a size that may work; without one it fails.
+    #[test]
+    fn a_place_changes_no_kind_and_no_size() {
+        let at = |edge| crate::Place { on: crate::PlaceOn::Operand(0), point: None, edge: Some(edge), face: None };
+        let located = |error: BackendError, at| BackendError::Located { error: Box::new(error), at };
+        let too_large = BackendError::TooLarge { why: "the round leaves the face".into(), largest: Some(2.5) };
+        let no_room = |largest| BackendError::NoRoom { why: "the walls touch".into(), largest };
+        for error in
+            [too_large.clone(), no_room(Some(2.0)), no_room(None), BackendError::Cancelled("shell".into()), BackendError::Failed("no".into())]
+        {
+            let placed = located(located(error.clone(), vec![at(3), at(4)]), vec![]);
+            assert_eq!((placed.kind(), placed.to_string()), (&error, error.to_string()));
+            assert_eq!(placed.places(), [at(3), at(4)]);
+            assert_eq!(KernelError::from(placed), KernelError::from(error));
+        }
+        assert_eq!(KernelError::from(located(too_large, vec![at(3)])).largest_fit(), Some(2.5));
+        let sized = KernelError::from(no_room(Some(2.0)));
+        assert_eq!(sized, KernelError::TooLarge("the walls touch; the largest size that fits is 2 mm".into()));
+        assert_eq!(sized.largest_fit(), Some(2.0));
+        assert_eq!(KernelError::from(no_room(None)), KernelError::Failed("the walls touch".into()));
+        assert_eq!(at(3).to_string(), "edge 3 of operand 0");
+    }
 
     /// Every kind's words, byte for byte as solidcore's adapter gave them before the error moved
     /// here: what a user reads, and what a stored failing feature keeps.
@@ -304,6 +349,9 @@ mod tests {
         assert_eq!(words(BackendError::from(crossing.clone()).into()), words(crossing));
         assert_eq!(words(KernelError::Failed("no section".into())), "the operation failed: no section");
         assert_eq!(words(KernelError::Stopped("walls: cancelled".into())), "the operation failed: walls: cancelled");
+        let cancelled = KernelError::from(BackendError::Cancelled("shell".into()));
+        assert_eq!(cancelled, KernelError::Stopped("shell cancelled".into()), "a kernel's stop is a stop, not a failure");
+        assert_eq!(words(cancelled), "the operation failed: shell cancelled");
         let wrapper = KernelError::Wrapper { call: "SMLib chamfer: operation".into(), error: call.clone(), note: "; try a smaller size".into() };
         assert_eq!(words(wrapper.clone()), "the operation failed: SMLib chamfer: operation: SMLib status 1001; try a smaller size");
         assert_eq!(words(KernelError::TooLarge("the round leaves the face".into())), "the operation failed: the round leaves the face");
@@ -348,6 +396,32 @@ mod tests {
         assert_eq!(cut.failed_and("; hint"), KernelError::GrazingCut { detail: "Bad CurveCusp; hint".into(), target_id: 11, face: 2 });
         let sized = KernelError::TooLarge(format!("the round leaves the face; {}", largest_fit_note("radius", 3.0)));
         assert_eq!((sized.largest_fit(), sized.blend_fit()), (Some(3.0), Some(BlendFit::Radius(3.0))));
+    }
+
+    /// #36093 review: a size at which the blend only stays on its faces is not read as the largest
+    /// that fits, here or across the interface, and its words come back whole.
+    #[test]
+    fn a_size_that_stays_on_its_faces_is_not_the_largest_that_fits() {
+        let note = crate::fit::on_its_faces(crate::fit::built_fit_note("radius", 0.29));
+        let stays = KernelError::TooLarge(format!("the round runs past its faces; {note}"));
+        assert_eq!((stays.largest_fit(), stays.blend_fit()), (None, None));
+        let sent = BackendError::from(stays.clone());
+        assert!(matches!(&sent, BackendError::TooLarge { largest: None, .. }), "{sent:?}");
+        assert_eq!(KernelError::from(sent), stays);
+    }
+
+    /// #36093 review: a largest size a kernel gives beside such a refusal is not lost to the size the
+    /// words name: it takes that size's place, as a radius or a distance as the words have it, and
+    /// goes back as the largest.
+    #[test]
+    fn a_largest_size_given_beside_one_that_stays_on_its_faces_is_kept() {
+        for size in ["radius", "distance"] {
+            let note = crate::fit::on_its_faces(crate::fit::built_fit_note(size, 0.29));
+            let sent = BackendError::TooLarge { why: format!("the blend runs past its faces; {note}"), largest: Some(3.5) };
+            let read = KernelError::from(sent);
+            assert_eq!(read, KernelError::TooLarge(format!("the blend runs past its faces; the largest {size} that fits is 3.5 mm")));
+            assert!(matches!(BackendError::from(read), BackendError::TooLarge { largest: Some(3.5), .. }));
+        }
     }
 
     /// The way to the interface's kinds and back keeps the words a user reads.

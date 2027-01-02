@@ -166,7 +166,22 @@ fn construction_line_contracts_and_replies_match() {
     use super::{ConstructionLineParams, ConstructionLineResult};
     assert_keys(
         input_schema_for::<ConstructionLineParams>(),
-        &["alternate", "angle", "at", "construction", "curve", "curve2", "length", "mode", "near", "offset", "sketch", "solution", "through"],
+        &[
+            "alternate",
+            "angle",
+            "at",
+            "bounded",
+            "construction",
+            "curve",
+            "curve2",
+            "length",
+            "mode",
+            "near",
+            "offset",
+            "sketch",
+            "solution",
+            "through",
+        ],
     );
     let schema = output_schema_for::<ConstructionLineResult>();
     let schema = schema.as_value();
@@ -270,6 +285,7 @@ fn creation_schemas_and_the_key_check_agree() {
             "text",
             "text_expression",
             "vertical_align",
+            "width",
         ],
     );
     assert_keys(
@@ -295,6 +311,7 @@ fn creation_schemas_and_the_key_check_agree() {
             "text",
             "text_expression",
             "vertical_align",
+            "width",
         ],
     );
     // Every command has a contract and an output schema, and the edit's items too.
@@ -465,6 +482,8 @@ fn strict_keeps_todays_errors_before_the_sketch() {
         ("sketch.text", json!({"at": at, "text": "x", "vertical_align": "left"})),
         ("sketch.text", json!({"at": at, "text": "x", "vertical_align": 5})),
         ("sketch.text", json!({"at": at, "text": "x", "letter_spacing": "wide"})),
+        ("sketch.text", json!({"at": at, "text": "x", "width": -5})),
+        ("sketch.text", json!({"at": at, "text": "x", "width": "wide"})),
         ("sketch.text", json!({"at": at, "text": "x", "line_spacing": 0})),
         ("sketch.text", json!({"at": at, "text": "x", "line_spacing": "1 - 1"})),
         ("sketch.text", json!({"at": at, "text": "x", "line_spacing": "no_such_parameter"})),
@@ -581,6 +600,7 @@ fn strict_keeps_todays_errors_in_a_sketch() {
         ("sketch.edit_text", json!({"link": t, "align": "middle"})),
         ("sketch.edit_text", json!({"link": t, "vertical_align": "left"})),
         ("sketch.edit_text", json!({"link": t, "letter_spacing": true})),
+        ("sketch.edit_text", json!({"link": t, "width": true})),
         ("sketch.edit_text", json!({"link": t, "line_spacing": -1})),
         ("sketch.edit_text", json!({"link": t, "path": 3})),
         ("sketch.edit_text", json!({"edits": []})),
@@ -1152,4 +1172,31 @@ fn strict_names_a_size_that_is_too_large_as_the_handlers_do() {
         ("sketch.slot.overall", json!({"p0": at, "p1": [20, 0], "width": 1e12})),
         ("sketch.offset", json!({"curves": ["c1"], "distance": 1e12})),
     ]);
+}
+
+/// `sketch.text` and `sketch.edit_text` say how large the text is (#14160).
+#[test]
+fn a_text_reply_has_the_size_of_the_text() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let size = |r: &Value| [r["size"]["width"].as_f64().unwrap_or(f64::NAN), r["size"]["height"].as_f64().unwrap_or(f64::NAN)];
+    let near = |a: [f64; 2], b: [f64; 2]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+    let level = run(&mut s, "sketch.text", json!({"text": "HI", "at": [3, 4], "height": 10}));
+    matches(output_schema_for::<TextResult>(), &level);
+    let [width, height] = size(&level);
+    assert!((height - 10.0).abs() < 1e-3 && width > 5.0, "{level}");
+    // Turned, it is as large as before; twice as high, twice as large.
+    let turned = run(&mut s, "sketch.text", json!({"text": "HI", "at": [60, 4], "height": 10, "angle": 30}));
+    assert!(near(size(&turned), [width, height]), "{turned}");
+    let link = level["link"].as_str().unwrap_or_default().to_string();
+    let larger = run(&mut s, "sketch.edit_text", json!({"link": link, "height": 20}));
+    matches(output_schema_for::<EditTextResult>(), &larger);
+    assert!(near(size(&larger), [2.0 * width, 2.0 * height]), "{larger}");
+    let several = run(&mut s, "sketch.edit_text", json!({"edits": [{"link": link, "height": 10}]}));
+    matches(output_schema_for::<EditTextResult>(), &several);
+    assert!(near(size(&several["edits"][0]), [width, height]), "{several}");
+    // On a path, along the sketch's x and y, whatever its angle.
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 100], [0, 200]]}))["curves"][0].clone();
+    let on_path = run(&mut s, "sketch.text", json!({"text": "HI", "at": [0, 0], "height": 10, "angle": 30, "path": line}));
+    assert!(near(size(&on_path), [height, width]), "{on_path}");
 }

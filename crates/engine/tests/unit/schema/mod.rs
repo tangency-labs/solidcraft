@@ -355,6 +355,13 @@ pub(crate) mod motion_load_case {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod motion_motor_check {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::motion_motor_check::*;
+    #[path = "motion_motor_check_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod motion_play {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::motion_play::*;
@@ -747,10 +754,24 @@ pub(crate) mod timeline_clipboard {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod tolerance_simulation {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::tolerance_simulation::*;
+    #[path = "tolerance_simulation_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod tolerance_stack {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::tolerance_stack::*;
     #[path = "tolerance_stack_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod tolerance_study {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::tolerance_study::*;
+    #[path = "tolerance_study_tests.rs"]
     mod tests;
 }
 #[path = "."]
