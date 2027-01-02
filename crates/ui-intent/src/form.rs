@@ -346,6 +346,17 @@ pub struct CatalogItem {
     pub removable: bool,
 }
 
+/// A row of [`Accessory::Grouped`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupedOption {
+    pub key: String,
+    pub label: String,
+    /// Shown dimmed at the end of the row, such as a material's density.
+    pub detail: String,
+    /// The heading it is under; empty for none. Rows of one heading come together.
+    pub heading: String,
+}
+
 pub struct Swatch {
     pub key: String,
     pub rgba: [u8; 4],
@@ -468,6 +479,17 @@ pub enum Accessory<'a> {
         options: Vec<(&'a str, &'a str)>,
         pending: Option<&'a str>,
         font_preview: Option<FontPreview>,
+    },
+    /// A searchable list under headings. Its rows are made only while it is open.
+    Grouped {
+        label: &'a str,
+        /// The text shown while it is closed.
+        current: &'a str,
+        /// The key of the row chosen now: two rows may show one text.
+        current_key: &'a str,
+        options: &'a dyn Fn() -> Vec<GroupedOption>,
+        /// The key of the row the user picks.
+        selected: &'a mut Option<String>,
     },
     Scroll {
         visible_rows: usize,
@@ -918,6 +940,16 @@ pub enum Control<'a> {
         picked: Option<&'a mut Option<usize>>,
         /// Whether to scroll to the picked row, as one picked for the user; off once it is seen.
         reveal: Option<&'a mut bool>,
+    },
+    /// [`Control::Results`] whose rows are clicked: each row is named by its group and its place in
+    /// it, both from 0. A list with another `answer` starts at its top.
+    PickedResults {
+        id: &'a str,
+        answer: u64,
+        columns: [&'a str; 2],
+        groups: Vec<ResultGroup>,
+        selected: Option<(usize, usize)>,
+        clicked: &'a mut Option<(usize, usize)>,
     },
     FocusedExpression {
         id: &'a str,

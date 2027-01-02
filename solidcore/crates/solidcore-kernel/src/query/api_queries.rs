@@ -4381,6 +4381,163 @@ pub fn edgeuse_binormal_away_from(
     Ok(Some(part))
 }
 
+/// Whether the unit vectors in `dirs` span a right angle or more (`a · b <= 1e-6` for some pair).
+fn directions_span_right_angle(dirs: &[Vec3]) -> bool {
+    const RIGHT_ANGLE_COS: f64 = 1e-6;
+    let Some(&first) = dirs.first() else {
+        return true;
+    };
+    let mut sum = Vec3::ZERO;
+    for &v in dirs {
+        if first.dot(v) <= RIGHT_ANGLE_COS {
+            return true;
+        }
+        sum += v;
+    }
+    if let Ok(mean) = unit_direction(sum) {
+        if dirs
+            .iter()
+            .all(|v| mean.dot(*v) > std::f64::consts::FRAC_1_SQRT_2 + RIGHT_ANGLE_COS)
+        {
+            return false;
+        }
+    }
+    for (i, a) in dirs.iter().enumerate() {
+        for b in dirs.iter().skip(i + 1) {
+            if a.dot(*b) <= RIGHT_ANGLE_COS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether the surfaces of `faces` in `brep` may turn back by a right angle or more over their
+/// trimmed domains (not upstream: guards the topological wrap-around check of `stop_extension`).
+///
+/// - When every face in `faces` is planar (within its face tolerance) and all lie on one plane,
+///   returns `Ok(false)`: a plane never turns back.
+/// - Otherwise, when `single_surface` is `false` (faces came from more than one source face of
+///   the extension), returns `Ok(true)` conservatively.
+/// - When `single_surface` is `true`, samples unit `u`-tangents, `v`-tangents and surface normals
+///   on a grid across each face's trimmed UV domain and returns `Ok(true)` if any family spans 90°
+///   or more (`dot <= 0`), or if any surface or derivative is degenerate.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling face id; those of face tolerance or domain queries.
+pub fn faces_turn_back(
+    k: &Kernel,
+    brep: &mut Brep,
+    faces: &[FaceId],
+    single_surface: bool,
+) -> Result<bool> {
+    const STATIONS: usize = 17;
+    if faces.is_empty() {
+        return Ok(true);
+    }
+    let mut plane_ref: Option<(Point3, Vec3, f64)> = None;
+    let mut all_coplanar = true;
+    for &f in faces {
+        let tol = face::tolerance(brep, f)?.max(1e-6);
+        let Some(surface) = face::surface(brep, f)? else {
+            return Ok(true);
+        };
+        let Ok(planar) = surface.is_planar(k, tol) else {
+            all_coplanar = false;
+            break;
+        };
+        if !planar.is_planar {
+            all_coplanar = false;
+            break;
+        }
+        let Ok(n) = unit_direction(planar.normal) else {
+            all_coplanar = false;
+            break;
+        };
+        match plane_ref {
+            None => plane_ref = Some((planar.point, n, tol)),
+            Some((p0, n0, tol0)) => {
+                let d_tol = tol.max(tol0);
+                if n0.dot(n).abs() < 1.0 - 1e-6 || (planar.point - p0).dot(n0).abs() > d_tol {
+                    all_coplanar = false;
+                    break;
+                }
+            }
+        }
+    }
+    if all_coplanar && plane_ref.is_some() {
+        return Ok(false);
+    }
+    if !single_surface {
+        return Ok(true);
+    }
+    let mut us = Vec::new();
+    let mut vs = Vec::new();
+    let mut ns = Vec::new();
+    let flags = crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags::default();
+    for &f in faces {
+        let mut dom = face::uv_domain(brep, f)?;
+        if !dom.is_init() {
+            let Ok(calc) = crate::topology::face::p1::calculate_uv_domain_from_uv_trim_curves(
+                k, brep, f, true, false, false,
+            ) else {
+                return Ok(true);
+            };
+            dom = calc.domain;
+        }
+        let Some(surface) = face::surface(brep, f)? else {
+            return Ok(true);
+        };
+        let Ok(nat) = surface.natural_uv_domain_with_nurb(k) else {
+            return Ok(true);
+        };
+        let u0 = dom.min.x.max(nat.min.x);
+        let u1 = dom.max.x.min(nat.max.x);
+        let v0 = dom.min.y.max(nat.min.y);
+        let v1 = dom.max.y.min(nat.max.y);
+        if !(u0.is_finite()
+            && u1.is_finite()
+            && v0.is_finite()
+            && v1.is_finite()
+            && u0 < u1
+            && v0 < v1)
+        {
+            return Ok(true);
+        }
+        for i in 0..STATIONS {
+            let fu = i as f64 / (STATIONS - 1) as f64;
+            let u = u0 + (u1 - u0) * fu;
+            for j in 0..STATIONS {
+                let fv = j as f64 / (STATIONS - 1) as f64;
+                let v = v0 + (v1 - v0) * fv;
+                let Ok(d) = surface.evaluate(k, Point2::new(u, v), 1, 1, flags) else {
+                    return Ok(true);
+                };
+                let (Some(du), Some(dv)) = (
+                    d.get(1).and_then(|row| row.first()).copied(),
+                    d.first().and_then(|row| row.get(1)).copied(),
+                ) else {
+                    return Ok(true);
+                };
+                let (Ok(eu), Ok(ev), Ok(n)) = (
+                    unit_direction(du),
+                    unit_direction(dv),
+                    unit_direction(du.cross(dv)),
+                ) else {
+                    return Ok(true);
+                };
+                us.push(eu);
+                vs.push(ev);
+                ns.push(n);
+            }
+        }
+    }
+    Ok(directions_span_right_angle(&us)
+        || directions_span_right_angle(&vs)
+        || directions_span_right_angle(&ns))
+}
+
 #[cfg(test)]
 mod unit_direction_tests {
     use super::*;
@@ -4399,6 +4556,24 @@ mod unit_direction_tests {
         assert!(!is_unit_direction(Vec3::new(0.0, 0.0, 2.0)));
         assert!((vertex_match_tolerance(1e-6, 10.0) - 1e-5).abs() < 1e-18);
         assert!((vertex_match_tolerance(0.0, 1e3) - 1e-5).abs() < 1e-18);
+    }
+
+    #[test]
+    fn directions_span_right_angle_checks_exact_threshold() {
+        assert!(directions_span_right_angle(&[]));
+        let at = |deg: f64| {
+            let r = deg.to_radians();
+            Vec3::new(cad_geom::det::cos(r), cad_geom::det::sin(r), 0.0)
+        };
+        assert!(!directions_span_right_angle(&[at(0.0), at(30.0)]));
+        assert!(!directions_span_right_angle(&[
+            at(-40.0),
+            at(0.0),
+            at(40.0)
+        ]));
+        assert!(directions_span_right_angle(&[at(0.0), at(90.0)]));
+        assert!(directions_span_right_angle(&[at(-50.0), at(0.0), at(50.0)]));
+        assert!(directions_span_right_angle(&[at(0.0), at(60.0), at(120.0)]));
     }
 }
 

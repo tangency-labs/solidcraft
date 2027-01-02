@@ -1688,6 +1688,8 @@ fn build_to(
             };
             record.iter().flat_map(copied).collect()
         });
+        // The list names the original's faces: the copy's pieces get one of their own.
+        f.pieces_by_face.clear();
         if let Some(names) = shown.get(&old.id) {
             // Stored as `X`, `X`, `X` and built as `X`, `X (2)`, `X (3)`: the copy is stored under the
             // names of the bodies, so that it builds the names the copied features after it use.

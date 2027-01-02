@@ -369,9 +369,13 @@ closed sheet thickened inward; a body with room that no sample finds is refused.
 no proof that there is none. Whether a feature is one the wall fills (`thin_features`, taken off
 before the shell) keeps the old margin, `feature_wall_room`.
 
-For one planar face moved inward, if the grid finds no interior sample, the kernel classifies
-isoparameter lines across the certified trim box on a copy. A split can leave a small cap on
-a plane with a much larger UV domain. Line intervals can also reach the narrow arms of a cap.
+For one planar face moved inward, if the climbs from the grid show no room, the kernel searches
+again from the middles of the intervals in which isoparameter lines across the certified trim box
+cross the face, classified on a copy. A split can leave a small cap on a plane with a much larger
+UV domain, of which the grid finds no point, or one beside an edge from which no climb gets away.
+Line intervals can also reach the narrow arms of a cap. The second search is skipped where no
+sampled edge point lies deeper behind the plane than the move and its margin (`reaches_past`):
+a body that ends before the move does has no room, and refusing it stays as fast.
 The first ball of the climb can also be halved down to the room test's resolution. A plate
 can be too thin for the usual ball across its thickness and still have room along its length.
 In a curved wall, such as a cut across an annulus, the inward normal can lead out through
@@ -576,7 +580,7 @@ closes at the same wall, is offset as any other face, and refused as before wher
 turns inside out.
 
 A band that runs on smoothly into a ball or a ring round (the straight side of a tank under a
-dome or a rounded edge, solidcraft#43217) has no ridge there: the two faces have one normal n at
+dome or a rounded edge) has no ridge there: the two faces have one normal n at
 that rail q, so the band's inset always ends in q − d n. Its other rail, on the floor, moves along
 the band, and the band is used up once it reaches that point. The floor's inset then cuts the
 ball's, and the two are mated across the band in the same way (`smooth_section`,
@@ -1748,8 +1752,13 @@ keeps its split, and so does the result. The pieces of a sphere are first given 
 joined sphere is placed about the wall's axis, so that no pole lies beside its rim. The joined
 copy stands only where no wall loses a crossing it had and, where some lacked theirs, one gains
 it; where each edge keeps to ten times the body's tolerance (or its own, if larger); and where the
-joined face passes the trimming check. Otherwise the faces stay as they were. A shell refused with
-the pieces joined, and with the seams turned clear, is made again with the pieces apart
+joined face passes the trimming check. Otherwise the faces stay as they were. A shell
+refused with the pieces joined, and with the seams turned clear, is made again with the pieces
+joined before the seams are turned: turned on the pieces these stand elsewhere than on a dome never
+split, and the joined face could be refused
+(`a_pin_with_a_hole_across_and_its_dome_split_beside_the_middle_is_shelled`,
+`crates/engine/tests/shell_opening_regressions.rs`). Refused so too, it is made with the pieces
+apart
 (`shell_brep_simple_reporting`): a block open at a round along one edge builds with the round in
 two pieces and is refused with it in one, as the two walls' insets meet before either reaches the
 opening (`a_block_open_at_a_split_round_shells_with_its_walls_cut_square`)
@@ -1820,8 +1829,10 @@ With faces left open, only a feature clear of the opening comes off (`clear_of`)
 is open and it stands on no open face, so it is still filled by the wall of its own sides and the
 face it stands on is kept. A feature on an open face leaves the refusal as it was.
 Under a feature taken off, the wall may not come out thicker than asked (`thicker_under_a_cap`).
-That is measured to the faces that stay closed only: an open face is no outside of the wall
-(solidcraft#43217).
+That is measured to the faces that stay closed only: an open face is no outside of the wall.
+It is measured in two places on the way in from the feature: where the wall ends under it, and the first
+place past the wall from the feature itself, since the rim of a round can be near the one and not the
+other.
 
 Round bosses that overlap keep their hollows joined only while the wall leaves their insets
 crossing. Past that each boss holds a column of its own, and a shared top would need a disc for
