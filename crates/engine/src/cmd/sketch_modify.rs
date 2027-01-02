@@ -996,9 +996,14 @@ fn follow_corners(doc: &mut solidcraft_doc::Document, sketch: Option<u64>, drawn
     }
 }
 
-fn follow_cut(doc: &mut solidcraft_doc::Document, watch: Option<(u64, Sketch)>, after: &Sketch) {
+fn follow_cut(
+    doc: &mut solidcraft_doc::Document,
+    watch: Option<(u64, Sketch)>,
+    after: &Sketch,
+    live_driven: Option<&std::collections::BTreeMap<String, solidcraft_doc::expr::Value>>,
+) {
     if let Some((sketch, before)) = watch {
-        doc.follow_loft_connectors(sketch, &before, after);
+        doc.follow_loft_connectors(sketch, &before, after, live_driven);
     }
 }
 
@@ -1051,7 +1056,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
             cuts.push((cut, pieces));
             warnings = on_lines.follow(doc, whole.as_ref(), sk, &cuts);
         }
-        follow_cut(doc, watch, sk);
+        follow_cut(doc, watch, sk, live_driven.as_ref());
         Ok(out.released(released))
     })?;
     if let Some(sketch) = sketch {
@@ -1880,7 +1885,7 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
             }
             warnings = on_lines.follow(doc, whole.as_ref(), sk, &cuts);
         }
-        follow_cut(doc, watch, sk);
+        follow_cut(doc, watch, sk, live_driven.as_ref());
         followed = cuts;
         Ok(trims)
     })?;
@@ -2081,6 +2086,7 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let mut cuts = Vec::new();
     let on_lines = cut_notes::Watch::of(s, sketch);
     let (mut patterns, mut warnings) = (Vec::new(), Vec::new());
+    let live_driven = measured_now(s);
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         patterns.clone_from(&sk.patterns);
         let whole = on_lines.sketch(sk, doc);
@@ -2129,7 +2135,7 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                 doc.follow_split_curve(sketch, &cut, &pieces);
                 cuts.push((cut, pieces));
             }
-            follow_cut(doc, watch, sk);
+            follow_cut(doc, watch, sk, live_driven.as_ref());
             return Ok(r["curves"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default());
         }
         // Its new ends would follow the source curves as trim's and extend's would: a broken
@@ -2261,7 +2267,7 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             cuts.push((cut, pieces));
             warnings = on_lines.follow(doc, whole.as_ref(), sk, &cuts);
         }
-        follow_cut(doc, watch, sk);
+        follow_cut(doc, watch, sk, live_driven.as_ref());
         Ok(ids_of(sk, &pieces))
     })?;
     if let Some(sketch) = sketch {

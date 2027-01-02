@@ -13636,6 +13636,254 @@ fn a_loft_connector_turns_the_square_to_circle_walls_and_none_change_nothing() {
 }
 
 #[cfg(feature = "solidcore")]
+/// What feature `name` of `s` holds as the places of its first connector's points, as saved.
+fn connector_places(s: &Session, name: &str) -> Vec<Value> {
+    let kind = serde_json::to_value(&s.doc.find_feature(name).unwrap().kind).unwrap();
+    kind["connectors"][0]["points"].as_array().unwrap().iter().map(|point| point["at"].clone()).collect()
+}
+
+#[cfg(feature = "solidcore")]
+/// The issue's case (#44657): a connector's place given by a parameter. The loft is the one made with
+/// the number, for a solid and for a sheet, and after the parameter changes the one made with the new
+/// number. The text is kept by an edit of something else and by saving, and follows a new name of the parameter.
+#[test]
+fn a_loft_connector_follows_a_parameter() {
+    let at = |square: Value, circle: Value| json!({"name": "Walls", "connectors": [[{"curve": "s1", "at": square}, {"curve": "c", "at": circle}]]});
+    for cmd in ["solid.loft", "surface.loft"] {
+        let mut s = square_and_circle();
+        run(&mut s, "parameters.add", json!({"name": "share", "expression": "0.5", "unit": ""}));
+        let sizes: Vec<f64> = [0.5, 0.25].iter().map(|x| square_to_circle(&s, cmd, at(json!(x), json!(x / 2.0 + 0.625))).unwrap().0).collect();
+        assert!((sizes[0] - sizes[1]).abs() > 1e-3 * sizes[0], "{cmd}: {sizes:?}");
+        let size = |s: &Session| {
+            let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+            assert!(errors.is_empty(), "{cmd}: {errors:?}");
+            let m = solidcraft_kernel::measure(&s.model.state().body("Loft").unwrap().body).unwrap();
+            if cmd == "surface.loft" { m.area } else { m.volume }
+        };
+        let given = at(json!("share"), json!("share / 2 + 0.625"));
+        let shown = s.loft_handles(cmd, &square_to_circle_params(cmd, given.clone())).unwrap();
+        let by_number = s.loft_handles(cmd, &square_to_circle_params(cmd, at(json!(0.5), json!(0.875)))).unwrap();
+        assert_eq!(shown, by_number, "{cmd}");
+        run(&mut s, cmd, square_to_circle_params(cmd, given));
+        assert!((size(&s) - sizes[0]).abs() < 1e-9 * sizes[0], "{cmd}: {} vs {}", size(&s), sizes[0]);
+        run(&mut s, "parameters.change", json!({"name": "share", "expression": "0.25"}));
+        assert!((size(&s) - sizes[1]).abs() < 1e-9 * sizes[1], "{cmd}: {} vs {}", size(&s), sizes[1]);
+        // An edit that gives no connectors keeps the text.
+        let mut edit = square_to_circle_params(cmd, json!({}));
+        edit.as_object_mut().unwrap().remove("body_name");
+        run(&mut s, "timeline.redefine", json!({"feature": "Walls", "command": cmd, "params": edit}));
+        assert_eq!(connector_places(&s, "Walls"), [json!("share"), json!("share / 2 + 0.625")], "{cmd}");
+        let kind = serde_json::to_value(&s.doc.find_feature("Walls").unwrap().kind).unwrap();
+        let read: solidcraft_doc::FeatureKind = serde_json::from_value(kind).unwrap();
+        assert_eq!(read, s.doc.find_feature("Walls").unwrap().kind, "{cmd}");
+        run(&mut s, "parameters.rename", json!({"name": "share", "new_name": "part"}));
+        assert_eq!(connector_places(&s, "Walls"), [json!("part"), json!("part / 2 + 0.625")], "{cmd}");
+        assert!((size(&s) - sizes[1]).abs() < 1e-9 * sizes[1], "{cmd}: {}", size(&s));
+    }
+}
+
+#[cfg(feature = "solidcore")]
+/// A connector's place that comes out past the ends of its curve, or can't be worked out, is refused
+/// with the reason, when the loft is made and when a parameter changes.
+#[test]
+fn a_loft_connector_expression_off_its_curve_is_refused() {
+    let at = |square: Value| json!({"name": "Walls", "connectors": [[{"curve": "s1", "at": square}, {"curve": "c", "at": 0.875}]]});
+    for cmd in ["solid.loft", "surface.loft"] {
+        let mut s = square_and_circle();
+        run(&mut s, "parameters.add", json!({"name": "share", "expression": "0.5", "unit": ""}));
+        // A parameter added without a unit is a length, which is no share of a curve.
+        run(&mut s, "parameters.add", json!({"name": "wide", "expression": "0.5"}));
+        for (given, why) in [("share + 0.6", "from 0 to 1"), ("nothing", "nothing"), ("wide", "expected a unit-less number")] {
+            let e = square_to_circle(&s, cmd, at(json!(given))).unwrap_err();
+            assert!(e.contains(why), "{cmd} {given}: {e}");
+        }
+        for given in [json!(1.5), json!(""), json!(null)] {
+            let e = square_to_circle(&s, cmd, at(given.clone())).unwrap_err();
+            assert!(e.contains("needs `at`: a number from 0 to 1, or an expression"), "{cmd} {given}: {e}");
+        }
+        run(&mut s, cmd, square_to_circle_params(cmd, at(json!("share"))));
+        // The change may be refused or leave the loft failed: either way the reason is given.
+        let refused = s.execute("parameters.change", &json!({"name": "share", "expression": "1.5"})).err().map(|e| e.to_string());
+        let failed = s.model.results.iter().filter_map(|r| r.error.as_ref()).map(ToString::to_string);
+        assert!(refused.into_iter().chain(failed).any(|e| e.contains("from 0 to 1")), "{cmd}");
+    }
+}
+
+#[cfg(feature = "solidcore")]
+/// Breaking a curve keeps a connector's point where it is (#16528). A place given by an expression
+/// was a share of the whole curve, so the point that has to move is a number from then on; one on
+/// a curve that isn't cut keeps its text. Each stays the input it was: a parameter that reads the
+/// moved one reads its new place, not the next one's expression.
+#[test]
+fn a_break_leaves_a_number_only_on_the_curve_it_cuts() {
+    let mut s = square_and_circle();
+    run(&mut s, "parameters.add", json!({"name": "share", "expression": "0.5", "unit": ""}));
+    let given = json!({"name": "Walls", "connectors": [[{"curve": "s1", "at": "share"}, {"curve": "c", "at": "share + 0.375"}]]});
+    run(&mut s, "solid.loft", square_to_circle_params("solid.loft", given));
+    let names = connector_names(&s, "Walls");
+    run(&mut s, "parameters.add", json!({"name": "twice", "expression": format!("{} * 2", names[0]), "unit": ""}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Square"}));
+    run(&mut s, "sketch.break", json!({"curve": "s1", "points": [[6, -10]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let places = connector_places(&s, "Walls");
+    assert!((places[0].as_str().unwrap().parse::<f64>().unwrap() - 0.625).abs() < 1e-6, "{places:?}");
+    assert_eq!(places[1], json!("share + 0.375"));
+    assert_eq!(connector_names(&s, "Walls"), names);
+    let (values, errors) = s.doc.param_values();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!((values["twice"].v - 1.25).abs() < 1e-6, "{:?}", values["twice"]);
+}
+
+#[cfg(feature = "solidcore")]
+/// The names of a loft's connector places stay with their expressions through an edit (#44657): one
+/// place given as a number, a connector taken away, the connectors in another order, one changed.
+#[test]
+fn a_loft_connectors_names_stay_with_their_expressions() {
+    let point = |square: Value, circle: Value| json!([{"curve": "s1", "at": square}, {"curve": "c", "at": circle}]);
+    let first = || point(json!("share"), json!("share + 0.25"));
+    let second = || point(json!("share + 0.2"), json!("share + 0.3"));
+    let with = |connectors: Vec<Value>| square_to_circle_params("solid.loft", json!({"name": "Walls", "connectors": connectors}));
+    // The new connectors, and for each place that is an expression the old place whose name it has.
+    let edits = [
+        (vec![point(json!(0.5), json!("share + 0.25")), second()], vec![Some(1), Some(2), Some(3)]),
+        (vec![second()], vec![Some(2), Some(3)]),
+        (vec![second(), first()], vec![Some(2), Some(3), Some(0), Some(1)]),
+        (vec![point(json!("share + 0.01"), json!("share + 0.25")), second()], vec![Some(0), Some(1), Some(2), Some(3)]),
+    ];
+    for (connectors, wanted) in edits {
+        let mut s = square_and_circle();
+        run(&mut s, "parameters.add", json!({"name": "share", "expression": "0.5", "unit": ""}));
+        run(&mut s, "solid.loft", with(vec![first(), second()]));
+        let names = connector_names(&s, "Walls");
+        assert_eq!(names.len(), 4, "{names:?}");
+        let mut params = with(connectors);
+        params.as_object_mut().unwrap().remove("body_name");
+        run(&mut s, "timeline.redefine", json!({"feature": "Walls", "command": "solid.loft", "params": params}));
+        let wanted: Vec<_> = wanted.into_iter().flatten().map(|i: usize| names[i].clone()).collect();
+        assert_eq!(connector_names(&s, "Walls"), wanted, "of {names:?}");
+    }
+}
+
+#[cfg(feature = "solidcore")]
+/// Connectors with the same text on other curves (#44657): with the others taken away, the one left
+/// keeps its own name, not that of the first with its text.
+#[test]
+fn a_loft_connector_left_alone_keeps_its_own_name() {
+    let point = |line: &str, square: &str, circle: f64| json!([{"curve": line, "at": square}, {"curve": "c", "at": circle}]);
+    let with = |connectors: Vec<Value>| square_to_circle_params("solid.loft", json!({"name": "Walls", "connectors": connectors}));
+    let mut s = square_and_circle();
+    run(&mut s, "parameters.add", json!({"name": "share", "expression": "0.25", "unit": ""}));
+    let left = || point("s1", "share * 2", 0.7);
+    // Round the square and the circle in the same direction: s1 at 1/4, s1 at 1/2, s2 at 1/2.
+    run(&mut s, "solid.loft", with(vec![point("s1", "share", 0.65), point("s2", "share * 2", 0.95), left()]));
+    let names = connector_names(&s, "Walls");
+    let mut params = with(vec![left()]);
+    params.as_object_mut().unwrap().remove("body_name");
+    run(&mut s, "timeline.redefine", json!({"feature": "Walls", "command": "solid.loft", "params": params}));
+    assert_eq!(connector_names(&s, "Walls"), names[2..], "of {names:?}");
+}
+
+#[cfg(feature = "solidcore")]
+/// Two squares whose lines have the same ids (#44657): with the sections and the connector's points
+/// turned round, each name stays with its sketch's place, also when that gets another text; with one
+/// section's sketch replaced, the names stay in place.
+#[test]
+fn a_loft_connectors_names_follow_their_sketches() {
+    for cmd in ["solid.loft", "surface.loft"] {
+        let with = |[(a, at_a), (b, at_b)]: [(&str, &str); 2]| {
+            let section = |name: &str| {
+                if cmd == "surface.loft" { json!({"sketch": name, "curves": ["s1", "s2", "s3", "s4"]}) } else { json!({"sketch": name}) }
+            };
+            json!({"name": "Walls", "sections": [section(a), section(b)], "connectors": [[{"curve": "s1", "at": at_a}, {"curve": "s1", "at": at_b}]]})
+        };
+        let edits = [
+            ([("Top", "q"), ("Low", "p")], [1, 0]),
+            ([("Top", "q"), ("Low", "p + 0.1")], [1, 0]),
+            ([("Low", "p"), ("Other", "q")], [0, 1]),
+            ([("Low", "p"), ("Other", "q + 0.1")], [0, 1]),
+        ];
+        for (edit, wanted) in edits {
+            let mut s = Session::default();
+            for (name, offset) in [("Low", 0), ("Top", 20), ("Other", 30)] {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "offset": offset, "name": name}));
+                let corners = [[-10, -10], [10, -10], [10, 10], [-10, 10]];
+                run(&mut s, "sketch.line", json!({"points": corners, "closed": true, "ids": ["s1", "s2", "s3", "s4"]}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            for (name, value) in [("p", "0.4"), ("q", "0.6")] {
+                run(&mut s, "parameters.add", json!({"name": name, "expression": value, "unit": ""}));
+            }
+            run(&mut s, cmd, with([("Low", "p"), ("Top", "q")]));
+            let names = connector_names(&s, "Walls");
+            assert_eq!(names.len(), 2, "{cmd}: {names:?}");
+            run(&mut s, "timeline.redefine", json!({"feature": "Walls", "command": cmd, "params": with(edit)}));
+            assert_eq!(connector_places(&s, "Walls"), edit.map(|(_, at)| json!(at)), "{cmd} {edit:?}");
+            assert_eq!(connector_names(&s, "Walls"), wanted.map(|i: usize| names[i].clone()), "{cmd} {edit:?} of {names:?}");
+        }
+    }
+}
+
+#[cfg(feature = "solidcore")]
+/// A connector's place that reads a driven dimension (#44657). The block it measures is dragged from
+/// 30 to 28 wide, which leaves 30 stored: the handles show the place the loft is built with, and a
+/// Break keeps the point there. A dimension of a sketch after the cut one counts just the same.
+#[test]
+fn a_loft_connector_reads_a_driven_dimension_as_the_model_has_it() {
+    let given = |at: Value| {
+        square_to_circle_params("solid.loft", json!({"name": "Walls", "connectors": [[{"curve": "s1", "at": at}, {"curve": "c", "at": 0.875}]]}))
+    };
+    for (width, measured_first) in [(28.0, true), (30.0, true), (30.0, false)] {
+        let what = format!("{width} {measured_first}");
+        let mut s = if measured_first { Session::default() } else { square_and_circle() };
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": -40, "name": "Base"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 20], [0, 20]], "closed": true, "ids": ["b1", "b2", "b3", "b4"]}));
+        run(&mut s, "sketch.constraint.horizontal", json!({"line": "b1"}));
+        run(&mut s, "sketch.constraint.vertical", json!({"line": "b2"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 5}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": -40, "name": "Measure"}));
+        run(&mut s, "sketch.dimension", json!({"entities": [{"edge": [15, 0, -40]}], "driven": true, "name": "run"}));
+        run(&mut s, "sketch.finish", json!({}));
+        if measured_first {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Square"}));
+            let corners = [[-10, -10], [10, -10], [10, 10], [-10, 10]];
+            run(&mut s, "sketch.line", json!({"points": corners, "closed": true, "ids": ["s1", "s2", "s3", "s4"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "Circle"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "c"}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "solid.loft", given(json!("run / (60 mm)")));
+        if width != 30.0 {
+            run(&mut s, "sketch.edit", json!({"sketch": "Base"}));
+            run(&mut s, "sketch.move_point", json!({"point": "b2.start", "to": [width, 0]}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        // What makes the case: the measurement stored with the design is not the model's.
+        let stored = s.doc.driven_params().iter().find(|d| d.name == "run").and_then(|d| d.value).unwrap().v;
+        let live = s.model.state().driven_params()["run"].v;
+        assert!((stored - 30.0).abs() < 1e-6 && (live - width).abs() < 1e-6, "{what}: stored {stored}, live {live}");
+        let shown = s.loft_handles("solid.loft", &given(json!("run / (60 mm)"))).unwrap();
+        assert_eq!(shown, s.loft_handles("solid.loft", &given(json!(live / 60.0))).unwrap(), "{what}");
+
+        run(&mut s, "sketch.edit", json!({"sketch": "Square"}));
+        run(&mut s, "sketch.break", json!({"curve": "s1", "points": [[6, -10]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let place = connector_places(&s, "Walls")[0].as_str().unwrap().parse::<f64>().unwrap();
+        // The point is `width / 60` of 20 mm from the start, and the piece left is 16 mm long.
+        assert!((place - width / 48.0).abs() < 1e-6, "{what}: {place}");
+    }
+}
+
+#[cfg(feature = "solidcore")]
+/// The names (`d5`) of a loft's inputs that are connector places, in order.
+fn connector_names(s: &Session, name: &str) -> Vec<String> {
+    let f = s.doc.find_feature(name).unwrap();
+    let inputs = f.kind.inputs();
+    inputs.iter().zip(&f.param_names).filter(|((label, ..), _)| *label == "Connector (0 to 1)").map(|(_, name)| name.clone()).collect()
+}
+
+#[cfg(feature = "solidcore")]
 /// One of the four ruled patches of an oloid (#30146): R = 30, circle 1 about (-R/2, 0, 0) in the
 /// XZ plane, circle 2 about (R/2, 0, 0) in the XY plane. The patch is ruled between the arc of
 /// circle 1 from t = 60 to 180 degrees and the arc of circle 2 from s = 0 to 120 degrees; its
