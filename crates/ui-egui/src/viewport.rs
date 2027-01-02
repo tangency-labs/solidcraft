@@ -515,6 +515,8 @@ pub struct ViewportState {
     /// the same for every slice of one camera move, so this is what gives the highlight built again
     /// a key the renderer does not hold yet.
     hl_made: u64,
+    /// The faces a feature's light waits for ([`faces_soon`]).
+    pub(crate) face_measures: FaceMeasures,
     /// The highlight last built drew dashed axes cut to its view ([`axis_dashes`]), so it is
     /// built again when the view moves.
     hl_follows_view: bool,
@@ -5673,6 +5675,11 @@ fn body_scene(
                 let mut look_of: Vec<u32> = Vec::new();
                 let mut looks: Vec<(crate::gpu::PaletteIndex, crate::gpu::InstanceLook)> = Vec::new();
                 let mut look_keys: Vec<([u8; 4], crate::gpu::TriClass, crate::gpu::Material)> = Vec::new();
+                // Only a face with a palette entry of its own has its cone there: an instance's faces
+                // share one, as all do once the palette is full, and their outlines are guessed.
+                let shared = instances.candidates.contains_key(&b.name) || !slots.own_faces();
+                let cones: std::collections::HashMap<u32, solidcraft_viewport::Cone> =
+                    if shared { Default::default() } else { solidcraft_engine::view::face_cones(&b.body).into_iter().collect() };
                 for f in 0..faces {
                     let look = face_looks.get(&f);
                     let color = look.map_or(base, look_color);
@@ -5695,6 +5702,8 @@ fn body_scene(
                         material.turn = turn.map(|t| [t.at.to_f32(), t.along.to_f32()]);
                         material.sphere = turn.is_some_and(|t| t.sphere);
                     }
+                    let cone = u32::try_from(f).ok().and_then(|f| cones.get(&f));
+                    material.cone = cone.map(|c| (c.along.to_f32(), c.half_angle as f32));
                     arena.set_material(slot, material);
                     face_colors.push(slot);
                     face_classes.push(class);
@@ -6009,6 +6018,7 @@ fn finish(color: Color32, pbr: Option<solidcraft_engine::doc::pbr_appearance::Pb
         two_sided: false,
         turn: None,
         sphere: false,
+        cone: None,
     })
 }
 
@@ -9308,9 +9318,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // enabled face lies along the ray, and is picked as any face when none does.
     let mut bestd: Option<(f64, Hit)> = None;
     let mut faces = Near::new(all);
-    // The corners of the mesh body's triangle in `bestf`, for an input that snaps to them.
+    // The corners of the mesh body's triangle in `bestf` and in `bestd`, for an input that snaps to them.
     let snap_corners = snapping_mesh_corners(app);
-    let mut corners: Option<(f64, [Vec3; 3])> = None;
+    let (mut corners, mut disabled_corners): (Option<[Vec3; 3]>, Option<[Vec3; 3]>) = (None, None);
     // While the Endplate Connector picks ends, only member end faces are: every other body, and a
     // member's other faces, let the ray through.
     let ends = if picking_member_ends(app) { member_ends(app, &st) } else { None };
@@ -9338,7 +9348,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             None => None,
         };
         let wanted = |face: usize| end_faces.is_none_or(|faces| faces.contains(&face));
-        let best = if app.session.body_disabled(&b.name) { &mut bestd } else { &mut bestf };
+        let (best, best_corners) = if app.session.body_disabled(&b.name) { (&mut bestd, &mut disabled_corners) } else { (&mut bestf, &mut corners) };
         // Bodies whose box the ray misses (or enters behind the best hit so far) are skipped.
         if let Some(bb) = body_box(i, b) {
             let pad = bb.diagonal() * 1e-6 + 1e-9;
@@ -9363,6 +9373,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                         let hit = Hit::Face { body: b.name.clone(), index: crossing.face, point };
                         if best.as_ref().is_none_or(|(depth, _)| t < *depth) {
                             *best = Some((t, hit.clone()));
+                            *best_corners = None;
                         }
                         faces.offer(t, hit);
                     }
@@ -9389,7 +9400,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 *best = Some((t, hit.clone()));
                 if snap_corners {
                     let triangle = if b.body.is_mesh() { m.triangle_indices().get(ti).and_then(|c| m.tri(c)) } else { None };
-                    corners = triangle.map(|c| (t, c.map(|p| solidcraft_engine::doc::apply_point(&place, p))));
+                    *best_corners = triangle.map(|c| c.map(|p| solidcraft_engine::doc::apply_point(&place, p)));
                 }
             }
             if all {
@@ -9402,6 +9413,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // A disabled placement's face is picked only when no enabled face lies along the ray.
     if bestf.is_none() {
         bestf = bestd;
+        corners = disabled_corners;
     }
     if crate::render_workspace::active(app) {
         return Some(if all { faces.sorted().into_iter().map(|(_, hit)| hit).collect() } else { bestf.into_iter().map(|(_, hit)| hit).collect() });
@@ -9547,15 +9559,53 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             }
         }
     }
+    // Whether a point is in view, looked at along its own ray: beside a step or on a steep face, the
+    // depth under the cursor says nothing of what lies over the point.
+    let in_view = |at: Vec3| -> Option<bool> {
+        let Some(on_screen) = proj.to_screen(at).filter(|_| kept(at)) else { return Some(false) };
+        let (o, d) = proj.ray(on_screen);
+        let depth = o.dist(at);
+        // Nearer than where the ray starts: nothing is in front of it.
+        if (o + d * depth).dist(at) > depth {
+            return Some(true);
+        }
+        let cap = crate::view_pick::section_entry(&section, o, d).filter(|(t, _)| *t < depth - slack);
+        if let Some((t, _)) = cap {
+            // The cut of a disabled body hides no more than its faces do.
+            let mut passed = app.preview.effective_replaced().to_vec();
+            passed.extend(st.bodies.iter().filter(|b| app.session.body_disabled(&b.name)).map(|b| b.name.clone()));
+            if crate::view_pick::body_cut_at(app, &st, &bounds, o, d, t, true, &passed, &None).is_some() {
+                return Some(false);
+            }
+        }
+        for (i, b) in st.bodies.iter().enumerate() {
+            if passed_over(&b.name) || frame_ghosted(app, b) || wire_faces_absent(app, b, wireframe) || app.session.body_disabled(&b.name) {
+                continue;
+            }
+            // What counts as lying on a face is its body's own mesh error, as for its edges.
+            let bb = body_box(i, b);
+            let limit = depth - bb.as_ref().map_or(slack, |bb| pick_slack(bb.diagonal()));
+            if bb.is_some_and(|bb| ray_box(o, d, &bb, bb.diagonal() * 1e-6 + 1e-9).is_none_or(|t| t >= limit)) {
+                continue;
+            }
+            let (m, place) = placed(b);
+            let index = app.viewport.pick_index.of(&m);
+            if postpone_triangle_scan(feedback, m.triangle_count(), index.is_some()) {
+                return None;
+            }
+            if first_kept_mesh_face(&m, index.as_deref(), &place, (o, d), limit, walk_eps, |t, _| kept(o + d * t)).is_some() {
+                return Some(false);
+            }
+        }
+        Some(true)
+    };
     // The corners of the mesh triangle under the cursor. A smooth mesh has corners on no outline.
-    if let (Some((depth, corners)), Some((t, Hit::Face { body, .. }))) = (corners, &bestf)
-        && depth == *t
-    {
+    if let (Some(corners), Some((_, Hit::Face { body, .. }))) = (corners, &bestf) {
         for corner in corners {
             let Some(at) = proj.to_screen(corner) else { continue };
             let dd = apart(cad_geom::dimension::screen_distance([at.x.into(), at.y.into()], [pos.x.into(), pos.y.into()]) as f32);
             let key = corner_nearness(dd, along_ray(corner));
-            if dd < 7.0 && visible(corner, slack) && bestv.wants(key) {
+            if dd < 7.0 && bestv.wants(key) && (if through || wireframe { kept(corner) } else { in_view(corner)? }) {
                 bestv.offer(key, Hit::Vertex { body: body.clone(), point: corner });
             }
         }
@@ -9654,44 +9704,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let selecting = app.tool.is_none() && app.dialog.is_none();
     // A dialog taking points still takes one a face hides, but not while another in view is as
     // much under the cursor: a hole meant for this side of the part went in from the other (#36538).
-    // Each point is looked at along its own ray: beside a step, the face under the cursor is not
-    // the one the point lies on.
     if near_points.len() > 1 && !wireframe {
-        let in_view = |at: Vec3| -> Option<bool> {
-            let Some(on_screen) = proj.to_screen(at).filter(|_| kept(at)) else { return Some(false) };
-            let (o, d) = proj.ray(on_screen);
-            let depth = o.dist(at);
-            // Nearer than where the ray starts: nothing is in front of it.
-            if (o + d * depth).dist(at) > depth {
-                return Some(true);
-            }
-            let cap = crate::view_pick::section_entry(&section, o, d).filter(|(t, _)| *t < depth - slack);
-            if let Some((t, _)) = cap
-                && crate::view_pick::body_cut_at(app, &st, &bounds, o, d, t, true, app.preview.effective_replaced(), &None).is_some()
-            {
-                return Some(false);
-            }
-            for (i, b) in st.bodies.iter().enumerate() {
-                if passed_over(&b.name) || frame_ghosted(app, b) || wire_ghost(app, b) || app.session.body_disabled(&b.name) {
-                    continue;
-                }
-                // What counts as lying on a face is its body's own mesh error, as for its edges.
-                let bb = body_box(i, b);
-                let limit = depth - bb.as_ref().map_or(slack, |bb| pick_slack(bb.diagonal()));
-                if bb.is_some_and(|bb| ray_box(o, d, &bb, bb.diagonal() * 1e-6 + 1e-9).is_none_or(|t| t >= limit)) {
-                    continue;
-                }
-                let (m, place) = placed(b);
-                let index = app.viewport.pick_index.of(&m);
-                if postpone_triangle_scan(feedback, m.triangle_count(), index.is_some()) {
-                    return None;
-                }
-                if first_kept_mesh_face(&m, index.as_deref(), &place, (o, d), limit, walk_eps, |t, _| kept(o + d * t)).is_some() {
-                    return Some(false);
-                }
-            }
-            Some(true)
-        };
         let picked =
             hits.iter().enumerate().find_map(|(i, h)| near_points.iter().find(|(_, near, _)| same_target(near, h)).map(|(_, _, at)| (i, *at)));
         if let Some((slot, at)) = picked
@@ -9999,6 +10012,8 @@ fn section_preview_state(app: &SolveApp, d: &crate::dialogs::Dialog) -> solidcra
     // own command, with `save`, on the real session.
     if let Some(p) = p.as_object_mut() {
         p.remove("save");
+        // It names a plane of that saved section, and is refused without it.
+        p.remove("save_plane");
     }
     let on_show = app.session.section_state();
     // Every reader of a frame, and every frame until something it depends on changes, takes the
@@ -10309,6 +10324,72 @@ fn rigid_moves_all_points(rigid: &MoveRigid<'_>, bounds: &solidcraft_engine::geo
     None
 }
 
+/// The bodies whose faces the highlight needs measured ([`changed_faces`]). Measuring every face of
+/// a converted mesh takes a second, so the window's own highlight does not wait for it: a thread
+/// measures them ([`crate::timeline::measure_followed`]) and the highlight is then built again.
+#[derive(Default)]
+pub(crate) struct FaceMeasures {
+    /// The window's own highlight is being built: nothing is measured on its thread. A picture or
+    /// a question about a feature's faces waits for them instead.
+    beside: std::sync::atomic::AtomicBool,
+    /// The bodies to measure, each with its chord tolerance, the last asked for at the end.
+    asked: std::sync::Arc<std::sync::Mutex<Vec<(solidcraft_engine::doc::ModelBody, f64)>>>,
+    /// How many were measured so far.
+    done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// `done` as [`refresh_highlight`] began. The highlight's key holds this count, not the one
+    /// now: a body measured while the highlight is built may be missing from it.
+    seen: usize,
+}
+
+impl FaceMeasures {
+    /// Whether bodies wait for a thread to measure them.
+    pub(crate) fn waiting(&self) -> bool {
+        self.asked.lock().is_ok_and(|asked| !asked.is_empty())
+    }
+
+    /// Whether a body was measured since the highlight drawn now was begun.
+    pub(crate) fn measured_since(&self) -> bool {
+        self.measured() != self.seen
+    }
+
+    fn measured(&self) -> usize {
+        self.done.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The work of that thread: every body asked for, also those asked for meanwhile, the last
+    /// one first (the row under the pointer now, not those it passed over).
+    pub(crate) fn work(&self) -> impl FnOnce() + Send + 'static {
+        let (asked, done) = (self.asked.clone(), self.done.clone());
+        move || {
+            while let Some((body, tol)) = asked.lock().ok().and_then(|mut asked| asked.pop()) {
+                let _ = body.faces_at(tol);
+                done.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+}
+
+/// [`ModelBody::faces_at`](solidcraft_engine::doc::ModelBody::faces_at), or `None` while the
+/// window's highlight is built and they are not measured yet: they are then asked for.
+fn faces_soon(
+    app: &SolveApp,
+    b: &solidcraft_engine::doc::ModelBody,
+    tol: f64,
+) -> Option<solidcraft_engine::kernel::Result<std::sync::Arc<[solidcraft_engine::kernel::FaceInfo]>>> {
+    let measures = &app.viewport.face_measures;
+    if !measures.beside.load(std::sync::atomic::Ordering::Relaxed) {
+        return Some(b.faces_at(tol));
+    }
+    let ready = b.faces_at_ready(tol);
+    if ready.is_none()
+        && let Ok(mut asked) = measures.asked.lock()
+    {
+        asked.retain(|(body, at)| *at != tol || !body.body.same(&b.body));
+        asked.push((b.clone(), tol));
+    }
+    ready
+}
+
 /// The faces a feature changed, for the states either side of it, on the bodies as they are now:
 /// a face whose name is new, or whose area, centroid or plane moved. A face a later feature
 /// renamed is found again by its plane and nearest centre, in the body's own coordinates. Each
@@ -10373,9 +10454,9 @@ fn changed_faces(app: &SolveApp, id: u64, now: &solidcraft_engine::doc::ModelSta
                             current_names.push(now_names[k].as_str());
                             continue;
                         }
-                        let new_faces = lazy_faces.get_or_insert_with(|| b.faces_at(tol).ok()).as_deref();
+                        let new_faces = lazy_faces.get_or_insert_with(|| faces_soon(app, b, tol).and_then(Result::ok)).as_deref();
                         let Some(new) = new_faces.and_then(|faces| faces.get(i)) else { continue };
-                        if let Some(current_name) = current_face(now_body, &now_names, name, new, tol).and_then(|k| now_names.get(k)) {
+                        if let Some(current_name) = current_face(app, now_body, &now_names, name, new).and_then(|k| now_names.get(k)) {
                             current_names.push(current_name.as_str());
                         }
                     }
@@ -10384,8 +10465,9 @@ fn changed_faces(app: &SolveApp, id: u64, now: &solidcraft_engine::doc::ModelSta
                 None => {
                     // The rotation axis passes through or near this body: measure `b` alone and
                     // recover each pre-move face by applying `matrix^-1` instead of also meshing `old`.
+                    let Some(measured) = faces_soon(app, b, tol) else { continue };
                     if let Some(inv) = solidcraft_engine::doc::mat_inverse(&rigid.matrix)
-                        && let Ok(new_faces) = b.faces_at(tol)
+                        && let Ok(new_faces) = measured
                     {
                         for (i, name) in names.iter().enumerate() {
                             let Some(new) = new_faces.get(i) else { continue };
@@ -10398,7 +10480,7 @@ fn changed_faces(app: &SolveApp, id: u64, now: &solidcraft_engine::doc::ModelSta
                             }
                             if let Some(&k) = now_index.get(name.as_str()) {
                                 current_names.push(now_names[k].as_str());
-                            } else if let Some(current_name) = current_face(now_body, &now_names, name, new, tol).and_then(|k| now_names.get(k)) {
+                            } else if let Some(current_name) = current_face(app, now_body, &now_names, name, new).and_then(|k| now_names.get(k)) {
                                 current_names.push(current_name.as_str());
                             }
                         }
@@ -10414,7 +10496,7 @@ fn changed_faces(app: &SolveApp, id: u64, now: &solidcraft_engine::doc::ModelSta
         if !rigid_handled {
             // A body the feature did change is measured once ([`ModelBody::faces_at`]), not at
             // every rebuild.
-            let (Ok(new_faces), Ok(old_faces)) = (b.faces_at(tol), old.faces_at(tol)) else { continue };
+            let (Some(Ok(new_faces)), Some(Ok(old_faces))) = (faces_soon(app, b, tol), faces_soon(app, old, tol)) else { continue };
             let old_index: std::collections::HashMap<&str, usize> = old_names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
             for (i, name) in names.iter().enumerate() {
                 let Some(new) = new_faces.get(i) else { continue };
@@ -10436,7 +10518,7 @@ fn changed_faces(app: &SolveApp, id: u64, now: &solidcraft_engine::doc::ModelSta
                 let current_name = now_index
                     .get(name.as_str())
                     .copied()
-                    .or_else(|| current_face(now_body, &now_names, name, new, tol))
+                    .or_else(|| current_face(app, now_body, &now_names, name, new))
                     .and_then(|k| now_names.get(k));
                 if let Some(current_name) = current_name {
                     current_names.push(current_name.as_str());
@@ -10474,7 +10556,7 @@ fn changed_faces(app: &SolveApp, id: u64, now: &solidcraft_engine::doc::ModelSta
 }
 
 /// `items` grouped by `key`, each group in the order of `items`.
-fn group_by_key<'a, T>(items: &'a [T], key: impl Fn(&'a T) -> &'a str) -> std::collections::HashMap<&'a str, Vec<&'a T>> {
+fn group_by_key<'a, T: 'a>(items: impl IntoIterator<Item = &'a T>, key: impl Fn(&'a T) -> &'a str) -> std::collections::HashMap<&'a str, Vec<&'a T>> {
     let mut groups: std::collections::HashMap<&str, Vec<&T>> = std::collections::HashMap::new();
     for item in items {
         groups.entry(key(item)).or_default().push(item);
@@ -10485,17 +10567,20 @@ fn group_by_key<'a, T>(items: &'a [T], key: impl Fn(&'a T) -> &'a str) -> std::c
 /// Face `name` of `now`, whose faces are `names`, or the nearest face on its plane when a later
 /// feature renamed it.
 fn current_face(
+    app: &SolveApp,
     now: &solidcraft_engine::doc::ModelBody,
     names: &[String],
     name: &str,
     sample: &solidcraft_engine::kernel::FaceInfo,
-    tol: f64,
 ) -> Option<usize> {
     if let Some(index) = names.iter().position(|n| n == name) {
         return Some(index);
     }
     let normal = sample.plane_normal?;
-    let faces = now.faces_at(tol).ok()?;
+    // At a tolerance of its own size, not of the step's body: however many steps are lit, a body is
+    // then asked at two, its own and that of the next step's body. One for each step would be more
+    // than a body keeps, and measuring them anew would never end.
+    let faces = faces_soon(app, now, (now.body.size() * 1e-3).max(1e-4))?.ok()?;
     // The same face, moved on by later edits: the nearest centre on a parallel plane, a face
     // still on the plane it was on winning over one that only faces the same way.
     let mut best: Option<(f64, f64, usize)> = None;
@@ -12311,10 +12396,15 @@ fn hash_sel(sel: &Sel, h: &mut impl Hasher) {
     }
 }
 
-/// How many bodies the light of the face under the pointer is read from have their face names: the
-/// highlight is made again as [`crate::timeline::name_followed`] has them worked out, under a
-/// pointer that does not move.
-pub(crate) fn followed_names_known(app: &SolveApp) -> usize {
+/// How many bodies the light of the face under the pointer is read from have their face names, and
+/// how many bodies were measured for a feature's light ([`FaceMeasures`]): the highlight is made
+/// again as a thread has them worked out ([`crate::timeline::name_followed`],
+/// [`crate::timeline::measure_followed`]), under a pointer that does not move.
+pub(crate) fn followed_names_known(app: &SolveApp) -> (usize, usize) {
+    (hovered_names_known(app), app.viewport.face_measures.seen)
+}
+
+fn hovered_names_known(app: &SolveApp) -> usize {
     let Some(Hit::Face { body, .. }) = &app.viewport.hover else { return 0 };
     let known = |b: &solidcraft_engine::doc::ModelBody| crate::timeline::followed_names(b).is_some();
     if crate::selection_mode::lights_features(app) {
@@ -12554,12 +12644,21 @@ fn lit_blocks(hl: &GpuScene) -> std::collections::HashSet<u64> {
 /// Build the highlight over the model scene keyed `model_key` and hand it to the renderer, when it
 /// is not the one it has.
 fn refresh_highlight(app: &mut SolveApp, model_key: u64, proj: Proj) {
+    app.viewport.face_measures.seen = app.viewport.face_measures.measured();
     let routes = shown_route_lines(app);
     let key = highlight_key_with_projection_and_scene(app, model_key, &routes, || proj);
     if key == app.viewport.hl_key {
         return;
     }
+    // The browser build has no thread to measure on.
+    let beside = &app.viewport.face_measures.beside;
+    beside.store(!cfg!(target_arch = "wasm32"), std::sync::atomic::Ordering::Relaxed);
     let (hl, follows_view) = build_highlight_with_projection(app, &routes, Some(proj));
+    beside.store(false, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    if tests::MEASURED_WHILE_BUILT.take() {
+        app.viewport.face_measures.work()();
+    }
     drop(routes);
     // The key hashes the view only while the highlight follows it: keep the key of what was built.
     let key = if follows_view == app.viewport.hl_follows_view {
@@ -15179,6 +15278,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             ui.ctx().request_repaint();
         }
         refresh_highlight(app, key, proj);
+        if crate::timeline::measure_followed(app) {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
+        }
         crate::frame_watch::step(app, "highlight scene");
         let ssaa = supersampling(app, ui.ctx(), paint_vp.to_f32(), size_px);
         let ao_samples = ao_samples(app, ui.ctx(), paint_vp.to_f32(), size_px);
@@ -24497,6 +24599,204 @@ mod tests {
         h.app.run("timeline.redefine", json!({"feature":id,"command":"solid.move","params":{"bodies":[pin],"translate":[0,0,15]}})).unwrap();
         let lit = feature_geometry(&h.app, id);
         assert!(lit.len() == faces_of(pin) && lit.iter().all(|x| matches!(x, Sel::Face { body, .. } if body == pin)), "{lit:?}");
+    }
+
+    /// One frame's highlight as the window builds it, and the thread it asks for run to its end;
+    /// `false` when it asked for none.
+    fn highlight_frame(app: &mut SolveApp) -> bool {
+        refresh_highlight(app, scene_key(app), display_proj(app));
+        let asked = app.viewport.face_measures.waiting();
+        crate::timeline::measure_followed(app);
+        crate::timeline::finish_naming();
+        asked
+    }
+
+    /// The triangles and lines of the window's highlight.
+    fn window_highlight(app: &SolveApp) -> [Vec<u8>; 3] {
+        let scene = app.viewport.hl_slot.lock().unwrap().clone().unwrap().merged();
+        [scene.tris, scene.lines, scene.hidden]
+    }
+
+    /// The same, built at once with every measurement waited for and nothing kept from before.
+    fn whole_highlight(app: &SolveApp) -> [Vec<u8>; 3] {
+        *app.viewport.hover_block.lock().unwrap() = None;
+        let scene = build_highlight(app).merged();
+        [scene.tris, scene.lines, scene.hidden]
+    }
+
+    /// A block a pin was joined to: the Combine named no face, so its row lights the faces that
+    /// changed, found by measuring the block before and after.
+    fn joined_pin() -> (crate::scenario::Harness, u64) {
+        let mut h = crate::scenario::Harness::new();
+        h.app.set_origin_shown(false);
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"operation":"new","body_name":"Block"})).unwrap();
+        h.app.run("solid.cylinder", json!({"radius":5,"height":30,"base":[10,10,0],"operation":"new","body_name":"Pin"})).unwrap();
+        h.app.run("solid.combine", json!({"target":"Block","tools":["Pin"],"operation":"join"})).unwrap();
+        crate::timeline::finish_naming();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        (h, id)
+    }
+
+    /// Blocks of one footprint, each on top of the one before, joined into the first one after
+    /// another. Returns the Combines.
+    fn joined_stack(blocks: usize) -> (crate::scenario::Harness, Vec<u64>) {
+        let mut h = crate::scenario::Harness::new();
+        h.app.set_origin_shown(false);
+        for i in 0..blocks {
+            let block = json!({"length":20,"width":20,"height":10,"corner":[0,0,10 * i],"operation":"new","body_name":format!("B{i}")});
+            h.app.run("solid.box", block).unwrap();
+        }
+        let combines = (1..blocks)
+            .map(|i| {
+                h.app.run("solid.combine", json!({"target":"B0","tools":[format!("B{i}")],"operation":"join"})).unwrap();
+                h.app.session.doc.features.last().unwrap().id
+            })
+            .collect();
+        crate::timeline::finish_naming();
+        (h, combines)
+    }
+
+    /// #34268: the row of a Combine lights the faces it changed, which measures every face of the
+    /// body before and after it: a second a row on a converted mesh, in the frame that drew it.
+    /// The window's highlight measures nothing: it is built, the thread measures, and it is built
+    /// once more, the same as when it waits.
+    #[test]
+    fn a_picked_combine_is_measured_beside_the_window() {
+        let (mut h, id) = joined_pin();
+        let (before, after) = (h.app.session.model.state_before(id), h.app.session.model.state());
+        let sides = [before.body("Block").unwrap(), after.body("Block").unwrap()];
+        let tol = (sides[1].body.size() * 1e-3).max(1e-4);
+        let measured = || sides.iter().filter(|b| b.faces_at_ready(tol).is_some()).count();
+        h.app.session.selection = vec![Sel::Feature { id }];
+        let (key, proj) = (scene_key(&h.app), display_proj(&h.app));
+        refresh_highlight(&mut h.app, key, proj);
+        assert_eq!(measured(), 0, "the window's frame measured the body");
+        let unlit = window_highlight(&h.app);
+        assert!(unlit[0].is_empty(), "no face is lit before it is known");
+        assert!(h.app.viewport.face_measures.waiting(), "they are asked for");
+        crate::timeline::measure_followed(&h.app);
+        crate::timeline::finish_naming();
+        assert_eq!(measured(), 2, "the body before and after the Combine");
+        assert!(!highlight_frame(&mut h.app), "nothing is left to measure");
+        let lit = window_highlight(&h.app);
+        assert!(!lit[0].is_empty(), "the faces the Combine changed are lit without the pointer moving");
+        assert!(lit == whole_highlight(&h.app), "the same picture as when the window waits");
+        let key = h.app.viewport.hl_key;
+        highlight_frame(&mut h.app);
+        assert_eq!(h.app.viewport.hl_key, key, "a still view keeps the highlight");
+    }
+
+    /// The thread can be done before the view asks whether it is at work: the view still draws
+    /// again, or the faces would stay unlit until something else moved.
+    #[test]
+    fn faces_measured_before_the_view_asks_still_draw_again() {
+        let (mut h, id) = joined_pin();
+        h.app.session.selection = vec![Sel::Feature { id }];
+        let (key, proj) = (scene_key(&h.app), display_proj(&h.app));
+        refresh_highlight(&mut h.app, key, proj);
+        assert!(window_highlight(&h.app)[0].is_empty(), "no face is lit before it is known");
+        h.app.viewport.face_measures.work()();
+        assert!(!h.app.viewport.face_measures.waiting() && !crate::timeline::naming_at_work(), "all measured, no thread at work");
+        assert!(crate::timeline::measure_followed(&h.app), "the view draws again");
+        let proj = display_proj(&h.app);
+        refresh_highlight(&mut h.app, key, proj);
+        assert!(!window_highlight(&h.app)[0].is_empty(), "with the faces lit");
+        assert!(!crate::timeline::measure_followed(&h.app), "and then rests");
+    }
+
+    std::thread_local! {
+        /// The next [`refresh_highlight`] has the bodies it asks for measured before it ends.
+        pub(super) static MEASURED_WHILE_BUILT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// A dashed axis comes into the highlight, so its key is made again after it is built. Faces
+    /// measured in between are not in that highlight: the next frame builds it with them.
+    #[test]
+    fn faces_measured_while_the_highlight_is_built_are_lit_in_the_next() {
+        let (mut h, id) = joined_pin();
+        h.app.run("construct.axis.two_points", json!({"a":{"point":[0,0,40]},"b":{"point":[20,0,40]},"name":"Edge"})).unwrap();
+        h.app.session.selection = vec![Sel::Feature { id }];
+        assert!(!h.app.viewport.hl_follows_view);
+        MEASURED_WHILE_BUILT.set(true);
+        let (key, proj) = (scene_key(&h.app), display_proj(&h.app));
+        refresh_highlight(&mut h.app, key, proj);
+        assert!(h.app.viewport.hl_follows_view, "the axis came: the key was made again");
+        assert!(!h.app.viewport.face_measures.waiting(), "all measured meanwhile");
+        assert!(window_highlight(&h.app)[0].is_empty(), "too late for this highlight");
+        assert!(crate::timeline::measure_followed(&h.app), "the view draws again");
+        let proj = display_proj(&h.app);
+        refresh_highlight(&mut h.app, key, proj);
+        let lit = window_highlight(&h.app);
+        assert!(!lit[0].is_empty(), "the next highlight has the faces");
+        assert!(lit == whole_highlight(&h.app), "the same picture as when the window waits");
+    }
+
+    /// #34268: after each change, the highlight measured beside the window ends as the one that
+    /// waits: another row, a body changed or hidden or coloured, a step undone, another design
+    /// whose features have the same ids.
+    #[test]
+    fn a_highlight_measured_beside_the_window_follows_every_change() {
+        let (mut h, id) = joined_pin();
+        let settled = |h: &mut crate::scenario::Harness, what: &str| {
+            let frames = (0..8).take_while(|_| highlight_frame(&mut h.app)).count();
+            assert!(frames < 8, "{what}: the measuring never ends");
+            let lit = window_highlight(&h.app);
+            assert!(lit == whole_highlight(&h.app), "{what}: another picture than when the window waits");
+            lit
+        };
+        h.app.session.selection = vec![Sel::Feature { id }];
+        let joined = settled(&mut h, "the Combine's row");
+        assert!(!joined[0].is_empty());
+        // Turned about an axis through the body: some faces stay, so it is measured.
+        h.app.run("solid.move", json!({"bodies":["Block"],"origin":[10,10,0],"axis":[0,0,1],"angle":"30 deg"})).unwrap();
+        let turn = h.app.session.doc.features.last().unwrap().id;
+        h.app.session.selection = vec![Sel::Feature { id }];
+        assert!(settled(&mut h, "the body turned") != joined, "the lit faces turn with the body");
+        h.app.session.selection = vec![Sel::Feature { id: turn }];
+        assert!(!settled(&mut h, "the turn's row")[0].is_empty());
+        h.app.run("solid.scale", json!({"bodies":["Block"],"factor":2})).unwrap();
+        h.app.session.selection = vec![Sel::Feature { id: h.app.session.doc.features.last().unwrap().id }];
+        assert!(!settled(&mut h, "the scale's row")[0].is_empty());
+        h.app.run("appearance.assign", json!({"bodies":["Block"],"color":"#2f6db0"})).unwrap();
+        h.app.session.selection = vec![Sel::Feature { id }];
+        assert!(!settled(&mut h, "the body coloured")[0].is_empty());
+        h.app.session.visibility.hidden_bodies.push("Block".into());
+        assert!(settled(&mut h, "the body hidden")[0].is_empty(), "a hidden body lights nothing");
+        h.app.session.visibility.hidden_bodies.clear();
+        for _ in 0..3 {
+            h.app.run("edit.undo", json!({})).unwrap();
+        }
+        h.app.session.selection = vec![Sel::Feature { id }];
+        assert!(settled(&mut h, "undone to the Combine") == joined, "the first picture again");
+        // Many steps lit at once, more than a body keeps measurements. Each Combine makes one body
+        // larger and covers the top face the one before it left, so that face is looked for in the
+        // finished body.
+        for blocks in [7, 20] {
+            let (mut h, combines) = joined_stack(blocks);
+            h.app.session.selection = combines.iter().map(|id| Sel::Feature { id: *id }).collect();
+            assert!(!settled(&mut h, &format!("{} Combines", combines.len()))[0].is_empty());
+        }
+        // One body turned about its own middle again and again, then made larger and smaller.
+        let (mut h, _) = joined_pin();
+        for i in 0..20 {
+            let turn = json!({"bodies":["Block"],"origin":[10,10,0],"axis":[0,0,1],"angle":format!("{} deg", 3 + i)});
+            h.app.run("solid.move", turn).unwrap();
+        }
+        for factor in [1.5, 0.8].repeat(4) {
+            h.app.run("solid.scale", json!({"bodies":["Block"],"factor":factor})).unwrap();
+        }
+        h.app.session.selection = h.app.session.doc.features.iter().map(|f| Sel::Feature { id: f.id }).collect();
+        assert!(!settled(&mut h, "20 turns and 8 scales")[0].is_empty());
+        // Another design: the same feature ids, a wider pin.
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.set_origin_shown(false);
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"operation":"new","body_name":"Block"})).unwrap();
+        h.app.run("solid.cylinder", json!({"radius":8,"height":30,"base":[10,10,0],"operation":"new","body_name":"Pin"})).unwrap();
+        h.app.run("solid.combine", json!({"target":"Block","tools":["Pin"],"operation":"join"})).unwrap();
+        assert_eq!(h.app.session.doc.features.last().unwrap().id, id, "the same id in the other design");
+        h.app.session.selection = vec![Sel::Feature { id }];
+        let other = settled(&mut h, "another design");
+        assert!(!other[0].is_empty() && other != joined, "its own faces");
     }
 
     /// Rigid-motion classification avoids `Body::faces` whenever the rigid transform and body

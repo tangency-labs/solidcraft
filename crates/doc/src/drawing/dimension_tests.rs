@@ -312,14 +312,16 @@ fn an_older_drawings_extension_lines_keep_starting_from_their_points() {
     assert_eq!(Drawing::from_json(&saved).unwrap(), older, "and keeps it");
 }
 
-/// A drawing from before extension lines started past a rounded corner's round (#44296) marks its
-/// linear and length dimensions as it opens, but not its angle, so each draws as it did; the mark is
-/// saved and read back. A dimension placed now has none.
+/// A drawing from before extension lines started past a rounded corner's round (#44296; format 39
+/// without this change in its `format_pending`) marks its linear and length dimensions as it opens,
+/// but not its angle, so each draws as it did; the mark is saved and read back. A dimension placed
+/// now has none.
 #[test]
 fn an_older_drawings_extension_lines_keep_starting_beside_a_round() {
     let (d, [linear, length, angle]) = measured();
     assert!(!d.to_json().unwrap().contains("extension_beside_round"), "a dimension placed now saves no mark");
     let mut v = file(&d);
+    v["format"] = json!(DRAWING.format_string(39));
     v["format_pending"] = json!(DRAWING.pending_names().into_iter().filter(|name| name != "dimension-extension-past-round").collect::<Vec<_>>());
     let older = Drawing::from_json(&v.to_string()).unwrap();
     let marked = |id| older.dimension(id).unwrap().extension_beside_round;
