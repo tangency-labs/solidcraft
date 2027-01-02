@@ -784,6 +784,9 @@ pub enum DimensionInput {
 pub const DIMENSION_STEP_MM: std::ops::RangeInclusive<f64> = 0.001..=1000.0;
 pub const DIMENSION_STEP_DEG: std::ops::RangeInclusive<f64> = 0.001..=180.0;
 
+/// The fixed steps (millimetres) Fillet's and Chamfer's arrows may be dragged in (#27544).
+pub const BLEND_STEP_MM: std::ops::RangeInclusive<f64> = 0.001..=1000.0;
+
 /// How far a sketch dimension's text may be scaled (Preferences › Sketch › Dimension text size).
 pub const DIMENSION_TEXT_SCALE: std::ops::RangeInclusive<f32> = 0.5..=2.5;
 /// The `sketch_line_scale` values Preferences › Sketch offers and sketch curves honour (#12374).
@@ -5063,6 +5066,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::drag_arrow_scale(&p) {
         p.drag_arrow_scale = Prefs::default().drag_arrow_scale;
     }
+    if !accepted::blend_step_mm(&p) {
+        p.blend_step_mm = Prefs::default().blend_step_mm;
+    }
     if !accepted::constraint_glyph_scale(&p) {
         p.constraint_glyph_scale = Prefs::default().constraint_glyph_scale;
     }
@@ -5518,6 +5524,9 @@ fn prepare_preferences(
     }
     if !accepted::drag_arrow_scale(&new) {
         return Err("`drag_arrow_scale` must be 1…2".into());
+    }
+    if !accepted::blend_step_mm(&new) {
+        return Err("`blend_step_mm` must be 0.001…1000".into());
     }
     if !accepted::constraint_glyph_scale(&new) {
         return Err("`constraint_glyph_scale` must be 1…3".into());

@@ -52,6 +52,7 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
             base_dot: false,
             rests: false,
             wall: None,
+            step: None,
         };
         let ink = if letter == "z2" { second_inks() } else { [t.manipulator, t.accent] };
         let mut dragged = format_len(doc, size);

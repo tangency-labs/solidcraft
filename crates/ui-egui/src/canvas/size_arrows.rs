@@ -283,6 +283,7 @@ fn pull(
         base_dot: false,
         rests,
         wall: Some(Wall { share: size.wall.share, range: size.range, runs: stand.runs, handle: handle_name(size.key) }),
+        step: None,
     };
     let decimals = app.preferences.length_decimals;
     let (tip, ..) = super::drag_arrow_to(&app.session.doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, text, ink)?;

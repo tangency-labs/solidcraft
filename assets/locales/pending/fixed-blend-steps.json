@@ -1,0 +1,29 @@
+{
+  "ar": {
+    "ui.blend_steps_help": "تتبع الخطوات التلقائية مستوى التكبير. الثابتة تُبقي الخطوة التي تُدخلها عند أي تكبير، وتبقى محفوظة للتدوير أو الشطف التالي."
+  },
+  "de": {
+    "ui.blend_steps_help": "Automatisch folgt dem Zoom. Fest behält den eingegebenen Schritt bei jedem Zoom, auch für die nächste Verrundung oder Fase."
+  },
+  "en": {
+    "ui.blend_steps_help": "Automatic follows the zoom. Fixed keeps the step you enter at any zoom, also for the next fillet or chamfer."
+  },
+  "fr": {
+    "ui.blend_steps_help": "Automatique suit le zoom. Fixe garde le pas saisi à tout niveau de zoom, y compris pour le prochain congé ou chanfrein."
+  },
+  "he": {
+    "ui.blend_steps_help": "אוטומטי עוקב אחר הזום. קבוע שומר על הצעד שהזנת בכל זום, גם לעיגול או לקיטום הבא."
+  },
+  "ja": {
+    "ui.blend_steps_help": "「自動」はズームに合わせます。「固定」は入力したステップをどのズームでも保ち、次のフィレットや面取りにも使います。"
+  },
+  "ko": {
+    "ui.blend_steps_help": "자동은 확대/축소를 따릅니다. 고정은 입력한 단계를 어떤 배율에서도 유지하며 다음 필렛이나 모따기에도 사용합니다."
+  },
+  "vi": {
+    "ui.blend_steps_help": "Tự động theo mức thu phóng. Cố định giữ bước bạn nhập ở mọi mức thu phóng, cả cho lần bo góc hoặc vát cạnh tiếp theo."
+  },
+  "zh": {
+    "ui.blend_steps_help": "自动步长随缩放变化。固定步长在任何缩放下都保持您输入的值，并用于下一个圆角或倒角。"
+  }
+}

@@ -157,6 +157,18 @@ fn every_edge_of_a_spline_fillet_has_handles_for_its_one_spline() {
     assert!((moved.radii[2] - 5.0).abs() < 0.05, "{:?}", moved.radii);
 }
 
+/// The radius handles take Drag steps' fixed step as the arrow does (#27544): pulled to 5.2 mm,
+/// the middle one ends on the multiple of 0.75 mm nearest to it, 5.25 mm.
+#[test]
+fn a_radius_handle_moves_in_the_fixed_drag_step() {
+    let mut h = spline_fixture();
+    crate::prefs::set(&mut h.app, &json!({"blend_fixed_steps": true, "blend_step_mm": 0.75})).unwrap();
+    let u = dialog_spline(&h).greville()[2];
+    h.step(&json!({"drag": [{"handle": "fillet_r2"}, into_box(u, 0.0, 5.2)]})).unwrap();
+    let radii = dialog_spline(&h).radii;
+    assert!((radii[2] - 5.25).abs() < 1e-9, "{radii:?}");
+}
+
 #[test]
 fn double_clicks_add_and_remove_control_radii() {
     let mut h = spline_fixture();
