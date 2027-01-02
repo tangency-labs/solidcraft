@@ -838,6 +838,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             corner: _,
             setbacks: _,
             turn: _,
+            swept_sheets: false,
             tangent_chain: _,
             edge_radii: _,
             overflow: _,

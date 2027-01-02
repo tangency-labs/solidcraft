@@ -5639,6 +5639,7 @@ fn fillet_at_marker(s: &mut Session, p: &Value) -> Result<Value> {
         corner,
         setbacks,
         turn,
+        swept_sheets: turn == solidcraft_doc::FilletTurn::Swept,
         tangent_chain,
         edge_radii,
         overflow,

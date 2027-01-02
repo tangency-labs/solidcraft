@@ -4193,29 +4193,70 @@ fn a_sheets_corner_too_sharp_for_the_mitre_is_swept_by_default() {
     }
 }
 
-/// #46634: `sheet-swept-corner-mitred-0.79.0.sc` was saved by SolidCraft 0.79.0 (`solidcraft-cli
-/// run --save`): two walls 10 × 10 at a right angle sewn to a 20 × 20 floor less the quarter behind
-/// them, 500 in all, rounded at 2 with `turn: swept`, which the release mitred without a word. It opens as
-/// saved, mitred: 500 − 40r − r² + 2r((10 + r)π/2 − r). The rebuild says the sheet came out
-/// differently and keeps it, and Undo shows the corner swept: 500 − 40r − πr²/4 + 10πr +
-/// π/2·r²(π/2 − 1).
+/// #46634: `sheet-swept-corner-mitred-0.80.0.sc` was saved by SolidCraft 0.80.0 (`solidcraft-cli run
+/// --save`). `W` is two walls 10 × 10 at a right angle sewn to a 20 × 20 floor less the quarter
+/// behind them, 500 in all, rounded at 2 with `turn: swept`, which the release mitred without a
+/// word; `V` is the same 100 further on, thickened by 1. Mitred at r the sheet is 500 − 40r − r² +
+/// 2r((10 + r)π/2 − r); the wall's volumes are the release's, at 2 and at 1.5. Both stay so when
+/// opened, rebuilt, built from nothing, edited by either way of editing and when that is undone.
+///
+/// The turn chosen anew, named in the edit or changed to mitre and back, sweeps the corner: 500 −
+/// 40r − πr²/4 + 10πr + π/2·r²(π/2 − 1). So does a new fillet. No such sheet thickens, and the
+/// refusal says to set the turn to mitre, which thickens it.
 #[test]
-fn a_sheets_swept_corner_mitred_by_0_79_0_is_kept_and_undo_shows_it_swept() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-swept-corner-mitred-0.79.0.sc");
-    let r = 2.0;
-    let mitred = 500.0 - 40.0 * r - r * r + 2.0 * r * ((10.0 + r) * PI / 2.0 - r);
-    let swept = 500.0 - 40.0 * r - PI * r * r / 4.0 + 10.0 * PI * r + PI / 2.0 * r * r * (PI / 2.0 - 1.0);
+fn a_sheets_swept_corner_mitred_by_0_80_0_stays_mitred_until_its_turn_is_chosen_anew() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-swept-corner-mitred-0.80.0.sc");
+    let mitred = |r: f64| 500.0 - 40.0 * r - r * r + 2.0 * r * ((10.0 + r) * PI / 2.0 - r);
+    let swept = |r: f64| 500.0 - 40.0 * r - PI * r * r / 4.0 + 10.0 * PI * r + PI / 2.0 * r * r * (PI / 2.0 - 1.0);
+    let holds = |s: &mut Session, r: f64, wall: f64, when: &str| {
+        let (area, faces) = sheet_area(s, "W");
+        assert!(rel(area, mitred(r)) < 1e-7 && faces == 5, "{when}: {area}, not {}, {faces} faces", mitred(r));
+        let v = volume(s);
+        assert!(rel(v, wall) < 1e-7, "{when}: {v}, not {wall}");
+    };
+    let from_nothing = |s: &Session| Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let (at_2, at_1_5) = (475.882_001_097_950, 480.211_648_849_614);
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
-    let (area, faces) = sheet_area(&mut s, "W");
-    assert!(rel(area, mitred) < 1e-7 && faces == 5, "shown as 0.79.0 saved it: {area}, {faces} faces");
-    assert!(s.rechecking(), "the saved round must be rechecked");
+    holds(&mut s, 2.0, at_2, "opened");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("W came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
-    assert!(rel(sheet_area(&mut s, "W").0, mitred) < 1e-7, "kept as 0.79.0 saved it");
+    assert!(!said.contains("differently"), "{said}");
+    holds(&mut s, 2.0, at_2, "rechecked");
+    holds(&mut from_nothing(&s), 2.0, at_2, "built from nothing");
+
+    run(&mut s, "timeline.edit", json!({"feature": "Round W", "set": {"radius": "1.5 mm"}}));
+    let again = json!({"body": "V", "edges": [[95, 0, 0], [100, 5, 0]], "radius": 1.5, "turn": "swept"});
+    run(&mut s, "timeline.redefine", json!({"feature": "Round V", "command": "solid.fillet", "params": again}));
+    holds(&mut s, 1.5, at_1_5, "edited");
+    holds(&mut from_nothing(&s), 1.5, at_1_5, "edited and built from nothing");
+    for _ in 0..2 {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    holds(&mut s, 2.0, at_2, "undone");
+
+    let sweeps = |s: &mut Session, when: &str| {
+        let (area, faces) = sheet_area(s, "W");
+        assert!(rel(area, swept(2.0)) < 1e-7 && faces == 6, "{when}: {area}, not {}, {faces} faces", swept(2.0));
+    };
+    run(&mut s, "timeline.edit", json!({"feature": "Round W", "set": {"turn": "swept"}}));
+    sweeps(&mut s, "named");
+    sweeps(&mut from_nothing(&s), "named, built from nothing");
     run(&mut s, "edit.undo", json!({}));
-    let (area, faces) = sheet_area(&mut s, "W");
-    assert!(rel(area, swept) < 1e-7 && faces == 6, "rebuilt: {area}, not {swept}, {faces} faces");
+    holds(&mut s, 2.0, at_2, "named and undone");
+    let picks = |turn: &str| json!({"body": "W", "edges": [[-5, 0, 0], [0, 5, 0]], "radius": 2, "turn": turn});
+    for turn in ["mitre", "swept"] {
+        run(&mut s, "timeline.redefine", json!({"feature": "Round W", "command": "solid.fillet", "params": picks(turn)}));
+    }
+    sweeps(&mut s, "changed to mitre and back");
+
+    for thickness in [1, -1] {
+        let e = s.execute("surface.thicken", &json!({"bodies": ["W"], "thickness": thickness})).unwrap_err().to_string();
+        assert!(e.contains("set that fillet's turn to mitre"), "{e}");
+    }
+    run(&mut s, "timeline.edit", json!({"feature": "Round W", "set": {"turn": "mitre"}}));
+    run(&mut s, "surface.thicken", json!({"bodies": ["W"], "thickness": 1}));
+    let v = volume(&mut s);
+    assert!(rel(v, 2.0 * at_2) < 1e-7, "both thickened: {v}");
 }
 
 /// #37602: a bar of radius 12 and height 24 with a blind hole of radius 0.24, 1.06 deep, in its
