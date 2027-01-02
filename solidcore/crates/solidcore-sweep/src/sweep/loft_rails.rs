@@ -25,9 +25,12 @@
 //! parameters in proportion to the mean distance between their curves' starts. The plain loft
 //! at a parameter `v` moves each control point of each section curve along the curve through
 //! its counterparts in every section (a line between two sections; the kernel's interpolation
-//! of degree `min(3, sections - 1)` at the sections' parameters across more). Where
-//! some neighbouring sections are equal and only shifted, each control point goes from section to
-//! section on its own cubic instead, so the loft keeps their shape between them
+//! of degree `min(3, sections - 1)` at the sections' parameters across more). Counterpart curves
+//! of different weights are first put over one denominator, the product of theirs
+//! (`common_denominators`). Where that would pass the kernel's largest degree each keeps its own,
+//! brought close to 1 (`own_denominators`), and the weights go across as the control points do.
+//! Where some neighbouring sections are equal and only shifted, each control point goes from
+//! section to section on its own cubic instead, so the loft keeps their shape between them
 //! ([`HeldSections`]). A rail meets each
 //! section where it crosses the section's plane, at a point of the section's curves within the
 //! loft's tolerance ([`RailLoftOptions::tolerance`]); that point, as a wire parameter
@@ -81,8 +84,9 @@
 //! faces lies on both).
 //!
 //! **Refused**, naming why: no section or one, no rail or more than sixteen; sections whose curves
-//! do not pair (counts, degrees, knots or weights differing by more than `1e-9` relative,
-//! SolidCraft's convention); two sections on top of each other; a rail not crossing a section's
+//! do not pair (counts, or degrees or knots once made compatible, differing by more than `1e-9`
+//! relative, SolidCraft's convention), or whose own weights would fall to 0 on the way from one
+//! section to the next; two sections on top of each other; a rail not crossing a section's
 //! plane exactly once, or crossing it farther than the loft's tolerance from its curves; two
 //! rails at one point of a section; a rail through the stations' middle without guiding every
 //! section at its middle, or two rails meeting
@@ -148,7 +152,7 @@ use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData
 use crate::nurbs::certificate;
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::crv_fit::p1::{interp_given_params, interp_knot_vector};
-use crate::nurbs::knots::{KnotVector, Side};
+use crate::nurbs::knots::{KnotVector, Side, MAX_DEGREE};
 use crate::nurbs::math::{CPoint, NOW};
 use crate::query::distance_bound::BezierPatches;
 use crate::sweep::api_surfaces::{
@@ -375,13 +379,18 @@ impl Plain {
         }
     }
 
+    /// The weight of its control point `i`, 1 on a polynomial curve.
+    fn weight(&self, i: usize) -> f64 {
+        let weight = self.weights.as_ref().and_then(|w| w.get(i)).copied();
+        weight.unwrap_or(1.0)
+    }
+
     /// Its control points, each with its weight.
     fn weighted_points(&self) -> Vec<[f64; 4]> {
-        let weight = |i: usize| self.weights.as_ref().and_then(|w| w.get(i)).copied();
         self.points
             .iter()
             .enumerate()
-            .map(|(i, p)| [p.x, p.y, p.z, weight(i).unwrap_or(1.0)])
+            .map(|(i, p)| [p.x, p.y, p.z, self.weight(i)])
             .collect()
     }
 
@@ -395,12 +404,11 @@ impl Plain {
     /// Whether `other` pairs with it (SolidCraft's `pairs`): the same degree, counts, and
     /// knots and weights within `1e-9` relative.
     fn pairs(&self, other: &Self) -> bool {
-        let near = |x: f64, y: f64| (x - y).abs() <= 1e-9 * (1.0 + x.abs());
-        let weights = match (&self.weights, &other.weights) {
-            (None, None) => true,
-            (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| near(*x, *y)),
-            (Some(w), None) | (None, Some(w)) => w.iter().all(|x| near(*x, 1.0)),
-        };
+        self.same_basis(other) && self.same_weights(other)
+    }
+
+    /// Whether `other` has the same degree, counts, and knots within `1e-9` relative.
+    fn same_basis(&self, other: &Self) -> bool {
         self.degree == other.degree
             && self.points.len() == other.points.len()
             && self.knots.len() == other.knots.len()
@@ -409,7 +417,15 @@ impl Plain {
                 .iter()
                 .zip(&other.knots)
                 .all(|(x, y)| near(*x, *y))
-            && weights
+    }
+
+    /// Whether `other` has the same weights within `1e-9` relative.
+    fn same_weights(&self, other: &Self) -> bool {
+        match (&self.weights, &other.weights) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| near(*x, *y)),
+            (Some(w), None) | (None, Some(w)) => w.iter().all(|x| near(*x, 1.0)),
+        }
     }
 
     fn nurb(&self) -> Result<NurbCurve> {
@@ -454,6 +470,11 @@ impl Plain {
         };
         nurb.eval(t0 + (t1 - t0) * f.clamp(0.0, 1.0), Side::Left)
     }
+}
+
+/// Whether two knots or weights are the same within `1e-9` relative (SolidCraft's convention).
+fn near(x: f64, y: f64) -> bool {
+    (x - y).abs() <= 1e-9 * (1.0 + x.abs())
 }
 
 /// Whether `points` are collinear, to `1e-9` of their extent (a point not finite is not).
@@ -539,19 +560,8 @@ fn one_denominator(a: &NurbCurve, b: &NurbCurve) -> bool {
     })
 }
 
-/// Put compatible splines over the product of their denominators, a polynomial's being 1.
-/// Multiplying all four homogeneous coordinates by the other denominators leaves
-/// each curve and its parameter unchanged. Bernstein products are exact to rounding.
-/// Curves with one denominator count it once, so the degree grows with the denominators there
-/// are and not with the sections.
-fn common_denominators(curves: &mut [NurbCurve]) -> Result<()> {
-    use crate::nurbs::bezier::{func_multiply_crv_4d, product_matrix};
-    let pieces = curves
-        .iter()
-        .map(NurbCurve::decompose_bez)
-        .collect::<Result<Vec<_>>>()?;
-    let spans = pieces.first().map_or(0, Vec::len);
-    // the curve that stands for each curve's denominator: the first with it, itself if none
+/// Per curve, the one that stands for its denominator: the first with it, itself if none.
+fn denominators(curves: &[NurbCurve]) -> Vec<usize> {
     let mut stands_for: Vec<usize> = Vec::new();
     for (i, c) in curves.iter().enumerate() {
         let known = stands_for
@@ -562,6 +572,79 @@ fn common_denominators(curves: &mut [NurbCurve]) -> Result<()> {
             .find(|j| curves.get(*j).is_some_and(|d| one_denominator(d, c)));
         stands_for.push(known.unwrap_or(i));
     }
+    stands_for
+}
+
+/// Put compatible splines over the product of their denominators, a polynomial's being 1.
+/// Curves with one denominator (`stands_for`) count it once, so the degree grows with the
+/// denominators there are and not with the sections.
+fn common_denominators(curves: &mut [NurbCurve], stands_for: &[usize]) -> Result<()> {
+    multiply_spans(curves, |pieces, own, span| {
+        let mut others = Vec::new();
+        for (other, column) in pieces.iter().enumerate() {
+            if stands_for.get(other) != Some(&other) || stands_for.get(own) == Some(&other) {
+                continue;
+            }
+            let factor = column
+                .get(span)
+                .ok_or_else(|| invalid("compatible section spans"))?;
+            others.push(factor.cpts().iter().map(|p| weight_of(factor, p)).collect());
+        }
+        Ok(others)
+    })
+}
+
+/// Bring the weights of each compatible spline close to 1, each curve still over a denominator
+/// of its own, where the product of them all would be of too high a degree. On each Bezier span
+/// the factor is the cubic with the value and the slope of one over the weight at both ends, so
+/// the weight is 1 there and has no slope. Blended point by point with the others, a curve that
+/// is smooth where its spans meet then stays smooth there. The skin runs through the control
+/// points times their weights. So where two curves of a section meet, their walls share an edge
+/// between the stations too only if each curve's weight there is the same in every section, as
+/// it is here and over a common denominator. (Beside an end the weight rises steeply from, the
+/// cubic falls by at most three quarters, so it stays positive; the weight then keeps some of
+/// its slope there.) The degree grows by three, whatever the number of denominators.
+fn own_denominators(curves: &mut [NurbCurve]) -> Result<()> {
+    multiply_spans(curves, |pieces, own, span| {
+        let piece = pieces
+            .get(own)
+            .and_then(|spans| spans.get(span))
+            .ok_or_else(|| invalid("compatible section spans"))?;
+        let weights: Vec<f64> = piece.cpts().iter().map(|p| weight_of(piece, p)).collect();
+        let ([first, second, ..], [.., before, last]) = (weights.as_slice(), weights.as_slice())
+        else {
+            return Err(invalid("compatible section spans"));
+        };
+        #[allow(clippy::cast_precision_loss)] // at most the kernel's largest degree
+        let degree = piece.degree() as f64;
+        // the cubic's coefficient beside an end, from the weight there and the one beside it
+        let beside = |end: f64, next: f64| {
+            let falls = degree * (next / end - 1.0) / 3.0;
+            (1.0 - falls.min(0.75)) / end
+        };
+        Ok(vec![vec![
+            1.0 / first,
+            beside(*first, *second),
+            beside(*last, *before),
+            1.0 / last,
+        ]])
+    })
+}
+
+/// Multiply compatible splines by polynomials, span by Bezier span: `factors` gives the
+/// Bernstein coefficients of each one for a curve on a span, from all the curves' pieces
+/// (`pieces[curve][span]`). Multiplying all four homogeneous coordinates leaves each curve and
+/// its parameter unchanged. Bernstein products are exact to rounding.
+fn multiply_spans(
+    curves: &mut [NurbCurve],
+    factors: impl Fn(&[Vec<NurbCurve>], usize, usize) -> Result<Vec<Vec<f64>>>,
+) -> Result<()> {
+    use crate::nurbs::bezier::{func_multiply_crv_4d, product_matrix};
+    let pieces = curves
+        .iter()
+        .map(NurbCurve::decompose_bez)
+        .collect::<Result<Vec<_>>>()?;
+    let spans = pieces.first().map_or(0, Vec::len);
     let mut outputs = Vec::new();
     for (own, source) in pieces.iter().enumerate() {
         let mut points = Vec::new();
@@ -578,29 +661,14 @@ fn common_denominators(curves: &mut [NurbCurve]) -> Result<()> {
                 }
             }
             degree = piece.degree();
-            for (other, column) in pieces.iter().enumerate() {
-                if stands_for.get(other) != Some(&other) || stands_for.get(own) == Some(&other) {
-                    continue;
-                }
-                let factor = column
-                    .get(span)
-                    .ok_or_else(|| invalid("compatible section spans"))?;
-                let weights: Vec<_> = factor.cpts().iter().map(|p| weight_of(factor, p)).collect();
+            for factor in factors(&pieces, own, span)? {
+                let by = factor.len().saturating_sub(1);
                 let next = degree
-                    .checked_add(factor.degree())
+                    .checked_add(by)
                     .ok_or_else(|| invalid("section degree"))?;
-                let pm = product_matrix(factor.degree(), degree)?;
+                let pm = product_matrix(by, degree)?;
                 let mut out = vec![CPoint::new(0.0, 0.0, 0.0, 0.0); next + 1];
-                func_multiply_crv_4d(
-                    &weights,
-                    factor.degree(),
-                    &cp,
-                    degree,
-                    &pm,
-                    0,
-                    next,
-                    &mut out,
-                )?;
+                func_multiply_crv_4d(&factor, by, &cp, degree, &pm, 0, next, &mut out)?;
                 cp = out;
                 degree = next;
             }
@@ -632,7 +700,8 @@ fn common_denominators(curves: &mut [NurbCurve]) -> Result<()> {
 
 /// The sections' curves (`given`: each section's, in order) as plain curves, a straight curve
 /// given its partner's weights ([`take_partner_weights`]). Refused as `unpaired` unless every
-/// section's k-th curve pairs with the others' ([`Plain::pairs`]).
+/// section's k-th curve has the degree and the knots of the others' ([`Plain::same_basis`]). Its
+/// weights are theirs too, or its own where there are too many for one ([`own_denominators`]).
 fn pair_section_column(sections: &mut [Vec<(Plain, NurbCurve)>], column: usize) -> Result<()> {
     let plains: Vec<_> = sections.iter().filter_map(|s| s.get(column)).collect();
     if plains
@@ -649,7 +718,19 @@ fn pair_section_column(sections: &mut [Vec<(Plain, NurbCurve)>], column: usize) 
         .windows(2)
         .any(|pair| matches!(pair, [a, b] if !one_denominator(a, b)))
     {
-        common_denominators(&mut curves)?;
+        let stands_for = denominators(&curves);
+        let distinct = stands_for
+            .iter()
+            .enumerate()
+            .filter(|(i, at)| i == *at)
+            .count();
+        let degree = curves.first().map_or(0, NurbCurve::degree);
+        // the degree over the product of the denominators
+        if degree.saturating_mul(distinct) <= MAX_DEGREE {
+            common_denominators(&mut curves, &stands_for)?;
+        } else {
+            own_denominators(&mut curves)?;
+        }
     }
     for (section, curve) in sections.iter_mut().zip(curves) {
         let rational = curve.is_rational();
@@ -715,7 +796,7 @@ fn paired_sections(
     let n = lead.len();
     if sections
         .iter()
-        .any(|s| s.len() != n || s.iter().zip(lead).any(|(a, b)| !a.0.pairs(&b.0)))
+        .any(|s| s.len() != n || s.iter().zip(lead).any(|(a, b)| !a.0.same_basis(&b.0)))
     {
         return Err(unsupported(unpaired));
     }
@@ -738,13 +819,20 @@ fn size_of(sections: &[Vec<(Plain, NurbCurve)>]) -> Result<f64> {
     Ok(lo.distance(hi))
 }
 
+/// One of a section's curves across more than two sections ([`across_curves`]).
+struct Across {
+    /// Per control point, the curve through its counterparts in every section.
+    points: Vec<NurbCurve>,
+    /// Per control point, the curve through their weights (its x), where the sections' curves
+    /// have weights of their own ([`own_denominators`]); else none.
+    weights: Vec<NurbCurve>,
+}
+
 /// The plain loft across more than two sections at the parameters `along`: per (curve, control
 /// point), the curve through its counterparts in every section (the kernel's interpolation of
-/// degree `min(3, sections - 1)`). None for two sections: [`blend`] goes straight between them.
-fn across_curves(
-    sections: &[Vec<(Plain, NurbCurve)>],
-    along: &[f64],
-) -> Result<Vec<Vec<NurbCurve>>> {
+/// degree `min(3, sections - 1)`), and through their weights where those differ. None for two
+/// sections: [`blend`] goes straight between them.
+fn across_curves(sections: &[Vec<(Plain, NurbCurve)>], along: &[f64]) -> Result<Vec<Across>> {
     let count = sections.len();
     let mut across = Vec::new();
     if count <= 2 {
@@ -755,17 +843,29 @@ fn across_curves(
     let knots = interp_knot_vector(along, degree)?;
     let kv = KnotVector::from_slice(&knots)?;
     for (kk, (plain, _)) in lead.iter().enumerate() {
-        let mut per = Vec::new();
+        let mut column = sections.iter().filter_map(|s| s.get(kk));
+        let own_weights = column.any(|(c, _)| !c.same_weights(plain));
+        let mut per = Across {
+            points: Vec::new(),
+            weights: Vec::new(),
+        };
         for j in 0..plain.points.len() {
             let mut pts = Vec::new();
+            let mut weights = Vec::new();
             for s in sections {
-                let q = s
+                let (q, w) = s
                     .get(kk)
-                    .and_then(|(c, _)| c.points.get(j))
+                    .and_then(|(c, _)| c.points.get(j).map(|q| (*q, c.weight(j))))
                     .ok_or_else(|| invalid("a section's control point"))?;
-                pts.push(*q);
+                pts.push(q);
+                weights.push(Vec3::X * w);
             }
-            per.push(interp_given_params(&pts, along, &kv, degree)?);
+            per.points
+                .push(interp_given_params(&pts, along, &kv, degree)?);
+            if own_weights {
+                per.weights
+                    .push(interp_given_params(&weights, along, &kv, degree)?);
+            }
         }
         across.push(per);
     }
@@ -773,10 +873,11 @@ fn across_curves(
 }
 
 /// The plain loft's curves at the parameter `v`: each control point `v` of the way between
-/// two sections, or on its curve across more ([`across_curves`]).
+/// two sections, or on its curve across more ([`across_curves`]), and so its weight where the
+/// sections' curves have weights of their own.
 fn blend(
     sections: &[Vec<(Plain, NurbCurve)>],
-    across: &[Vec<NurbCurve>],
+    across: &[Across],
     v: f64,
 ) -> Result<Vec<(Plain, NurbCurve)>> {
     let lead = sections.first().ok_or_else(|| invalid("sections"))?;
@@ -790,7 +891,11 @@ fn blend(
                 .zip(&b.points)
                 .map(|(p, q)| *p + (*q - *p) * v)
                 .collect();
-            let plain = a.with(pts);
+            let mut plain = a.with(pts);
+            if !b.same_weights(a) {
+                let between = |i| a.weight(i) + (b.weight(i) - a.weight(i)) * v;
+                plain.weights = Some((0..a.points.len()).map(between).collect());
+            }
             let nurb = plain.nurb()?;
             out.push((plain, nurb));
         }
@@ -798,10 +903,23 @@ fn blend(
     }
     for ((a, _), per) in lead.iter().zip(across) {
         let mut pts = Vec::new();
-        for c in per {
+        for c in &per.points {
             pts.push(c.eval(v, Side::Left)?);
         }
-        let plain = a.with(pts);
+        let mut plain = a.with(pts);
+        if !per.weights.is_empty() {
+            let mut weights = Vec::new();
+            for c in &per.weights {
+                let w = c.eval(v, Side::Left)?.x;
+                if !w.is_finite() || w <= 0.0 {
+                    return Err(invalid(
+                        "sections whose curves change too abruptly for one loft through them all: add a section between the two that differ most",
+                    ));
+                }
+                weights.push(w);
+            }
+            plain.weights = Some(weights);
+        }
         let nurb = plain.nurb()?;
         out.push((plain, nurb));
     }
@@ -1448,8 +1566,8 @@ struct Loft<'a> {
     rails: &'a [&'a Curve],
     opts: &'a RailLoftOptions,
     along: Vec<f64>,
-    /// Per (curve, control point), its curve across the sections (none for two sections).
-    across: Vec<Vec<NurbCurve>>,
+    /// Per curve, its control points' curves across the sections (none for two sections).
+    across: Vec<Across>,
     /// The plain loft where some neighbouring sections are equal, instead of `across`.
     held: Option<HeldSections>,
     normals: Vec<Vec3>,
@@ -1834,7 +1952,8 @@ impl<'a> Loft<'a> {
         Ok(out)
     }
 
-    /// The plain loft's control points at `v`, with the first section's weights.
+    /// The plain loft's control points at `v`, with the first section's weights or, where the
+    /// sections' are their own, those at `v`.
     fn plain(&self, v: f64) -> Result<Vec<(Plain, NurbCurve)>> {
         let Some(held) = &self.held else {
             return blend(&self.sections, &self.across, v);
@@ -1842,9 +1961,13 @@ impl<'a> Loft<'a> {
         let lead = self.sections.first().ok_or_else(|| invalid("sections"))?;
         lead.iter()
             .zip(held.at(v)?)
-            .map(|((c, _), points)| {
-                let points = points.iter().map(|p| Point3::new(p[0], p[1], p[2]));
-                let plain = c.with(points.collect());
+            .zip(&self.across)
+            .map(|(((c, _), points), per)| {
+                let places = points.iter().map(|p| Point3::new(p[0], p[1], p[2]));
+                let mut plain = c.with(places.collect());
+                if !per.weights.is_empty() {
+                    plain.weights = Some(points.iter().map(|p| p[3]).collect());
+                }
                 let nurb = plain.nurb()?;
                 Ok((plain, nurb))
             })
@@ -3554,6 +3677,136 @@ mod tests {
         assert_eq!(plain.knots.len(), pts.len() + 2);
         assert!(plain.weights.is_none());
         assert!(polyline(&pts[..1]).is_err());
+    }
+
+    /// The arc of half angle `b` from (2, 0, z) over the y axis to (-2, 0, z), as `spans` rational
+    /// quadratics.
+    fn arc_over_a_chord(b: f64, spans: usize, z: f64) -> Curve {
+        let r = 2.0 / det::sin(b);
+        let half = b / spans as f64;
+        let mut points = Vec::new();
+        let mut weights = Vec::new();
+        for i in 0..=2 * spans {
+            let angle = b - half * i as f64;
+            let w = if i % 2 == 0 { 1.0 } else { det::cos(half) };
+            let (x, y) = (r / w * det::sin(angle), r / w * det::cos(angle));
+            points.push(Point3::new(x, y - r * det::cos(b), z));
+            weights.push(w);
+        }
+        let mut knots = vec![0.0];
+        for i in 0..=spans {
+            knots.extend([i as f64 / spans as f64; 2]);
+        }
+        knots.push(1.0);
+        Plain {
+            degree: 2,
+            knots,
+            points,
+            weights: Some(weights),
+        }
+        .curve()
+        .unwrap()
+    }
+
+    /// Eight arcs of eight denominators are put over their product, of degree 16; a ninth would
+    /// take it to 18, so each keeps its own. Either way every arc stays the curve it was, at the
+    /// same parameters.
+    ///
+    /// The arcs are of one, two and three spans, so the stations between nine have joints that are
+    /// inside some of the sections' arcs and between two spans of others. Every station is tangent
+    /// to itself at the joints, as every arc is (with the arcs' drawn weights it would bend there
+    /// by up to 0.004 radians), and ends on the straight lines through the sections' ends, with
+    /// the weight 1.
+    #[test]
+    fn nine_arcs_keep_their_own_weights_and_their_stations_stay_smooth() {
+        let arcs: Vec<Curve> = (0..9)
+            .map(|i| arc_over_a_chord(0.5 + 0.2 * i as f64, 1 + i / 3, 5.0 * i as f64))
+            .collect();
+        let paired = |n: usize| {
+            let curves: Vec<Vec<&Curve>> = arcs.iter().take(n).map(|c| vec![c]).collect();
+            let given: Vec<&[&Curve]> = curves.iter().map(Vec::as_slice).collect();
+            paired_sections(&given, "unpaired", Ok(())).unwrap()
+        };
+        let (eight, nine) = (paired(8), paired(9));
+        assert!(eight.iter().all(|s| s[0].0.pairs(&eight[0][0].0)));
+        assert!(nine.iter().any(|s| !s[0].0.pairs(&nine[0][0].0)));
+        for (sections, degree) in [(&eight, 16), (&nine, 5)] {
+            for (section, arc) in sections.iter().zip(&arcs) {
+                let (plain, nurb) = &section[0];
+                assert_eq!(plain.degree, degree);
+                let drawn = Plain::of(arc).unwrap().nurb().unwrap();
+                for i in 0..=24 {
+                    let t = f64::from(i) / 24.0;
+                    let was = drawn.eval(t, Side::Left).unwrap();
+                    let off = nurb.eval(t, Side::Left).unwrap().distance(was);
+                    assert!(off < 1e-12, "degree {degree}, t = {t}: {off}");
+                }
+            }
+        }
+
+        let along: Vec<f64> = (0..9).map(|i| f64::from(i) / 8.0).collect();
+        let across = across_curves(&nine, &along).unwrap();
+        for i in 0..=80 {
+            let v = f64::from(i) / 80.0;
+            let station = blend(&nine, &across, v).unwrap();
+            let (plain, nurb) = &station[0];
+            for (t, x) in [(0.0, 2.0), (1.0, -2.0)] {
+                let end = nurb.eval(t, Side::Left).unwrap();
+                assert!(end.distance(Point3::new(x, 0.0, 40.0 * v)) < 1e-11);
+            }
+            let weights = plain.weights.as_ref().unwrap();
+            for w in [weights.first(), weights.last()] {
+                assert!((w.unwrap() - 1.0).abs() < 1e-13, "v = {v}: {w:?}");
+            }
+            for joint in [1.0 / 3.0, 0.5, 2.0 / 3.0] {
+                let (_, before) = nurb.eval_tangent(joint, Side::Right).unwrap();
+                let (_, after) = nurb.eval_tangent(joint, Side::Left).unwrap();
+                let sine = before.cross(after).length();
+                assert!(
+                    sine < 1e-10 && before.dot(after) > 0.0,
+                    "v = {v}, t = {joint}: {sine}"
+                );
+            }
+        }
+    }
+
+    /// Two curves of degree 9 and of different weights have a product of degree 18 too. Between
+    /// them the loft goes straight, from the first curve as it was drawn to the second. They were
+    /// drawn with weights of 1.5 and 3 at one end; both get 1 there, as at the other.
+    #[test]
+    fn two_curves_of_their_own_weights_are_blended_from_one_to_the_other() {
+        let curve = |rise: f64, z: f64| {
+            let at = |i: i32| f64::from(i) / 9.0;
+            Plain {
+                degree: 9,
+                knots: [[0.0; 10], [1.0; 10]].concat(),
+                points: (0..10)
+                    .map(|i| Point3::new(at(i), rise * at(i) * (1.0 - at(i)), z))
+                    .collect(),
+                weights: Some((0..10).map(|i| 1.0 + rise * at(i)).collect()),
+            }
+            .curve()
+            .unwrap()
+        };
+        let ends = [curve(0.5, 0.0), curve(2.0, 10.0)];
+        let given: [&[&Curve]; 2] = [&[&ends[0]], &[&ends[1]]];
+        let sections = paired_sections(&given, "unpaired", Ok(())).unwrap();
+        for section in &sections {
+            let weights = section[0].0.weights.as_ref().unwrap();
+            for w in [weights.first(), weights.last()] {
+                assert!((w.unwrap() - 1.0).abs() < 1e-14, "{w:?}");
+            }
+        }
+        for (v, end) in [(0.0, &ends[0]), (1.0, &ends[1])] {
+            let station = blend(&sections, &[], v).unwrap();
+            let drawn = Plain::of(end).unwrap().nurb().unwrap();
+            for i in 0..=8 {
+                let t = f64::from(i) / 8.0;
+                let was = drawn.eval(t, Side::Left).unwrap();
+                let off = station[0].1.eval(t, Side::Left).unwrap().distance(was);
+                assert!(off < 1e-12, "v = {v}, t = {t}: {off}");
+            }
+        }
     }
 
     /// The square of half side 10 at z = 0 as four lines, each from corner `i` to corner `i + 1`.

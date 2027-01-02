@@ -4,11 +4,13 @@
     clippy::expect_used,
     clippy::panic,
     clippy::indexing_slicing,
-    clippy::float_arithmetic
+    clippy::float_arithmetic,
+    clippy::disallowed_methods // closed-form oracles, not ops geometry
 )]
 
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
+use solidcore::math::det;
 use solidcore_ops::sweep::centerline::{loft_centerline, straightened_planes};
 use solidcore_ops::sweep::controlled::Piece;
 use solidcore_ops::sweep::railed::RailSection;
@@ -218,27 +220,45 @@ impl Outline {
     }
 
     /// The section at the angle of cosine `c` and sine `s` along [`quarter`], square to it.
-    fn section(self, [c, s]: [f64; 2]) -> RailSection {
-        RailSection {
-            origin: [R * c, R * s, 0.0],
-            normal: [-s, c, 0.0],
-            curves: (0..4)
-                .map(|i| {
-                    let points: Vec<[f64; 4]> = self
-                        .quarter(i)
-                        .iter()
-                        .map(|p| [(R + p[0]) * c, (R + p[0]) * s, p[1], p[2]])
-                        .collect();
-                    let n = points.len();
-                    Curve::Nurbs {
-                        degree: n - 1,
-                        points,
-                        knots: [vec![0.0; n], vec![1.0; n]].concat(),
-                    }
-                })
-                .collect(),
-        }
+    fn section(self, place: [f64; 2]) -> RailSection {
+        placed((0..4).map(|i| self.quarter(i)), place)
     }
+}
+
+/// The section at the angle of cosine `c` and sine `s` along [`quarter`], square to it, of
+/// `curves` in order, each by its Bezier control points `[x, y, weight]`, `x` away from the
+/// path's centre.
+fn placed(curves: impl Iterator<Item = Vec<[f64; 3]>>, [c, s]: [f64; 2]) -> RailSection {
+    RailSection {
+        origin: [R * c, R * s, 0.0],
+        normal: [-s, c, 0.0],
+        curves: curves
+            .map(|curve| {
+                let points: Vec<[f64; 4]> = curve
+                    .iter()
+                    .map(|p| [(R + p[0]) * c, (R + p[0]) * s, p[1], p[2]])
+                    .collect();
+                let n = points.len();
+                Curve::Nurbs {
+                    degree: n - 1,
+                    points,
+                    knots: [vec![0.0; n], vec![1.0; n]].concat(),
+                }
+            })
+            .collect(),
+    }
+}
+
+/// `n` sections evenly along [`quarter`], `outline(f)` the curves of the one at the share `f`
+/// of the way ([`placed`]).
+fn along_the_quarter(n: usize, outline: impl Fn(f64) -> Vec<Vec<[f64; 3]>>) -> Vec<RailSection> {
+    (0..n)
+        .map(|i| {
+            let f = i as f64 / (n - 1) as f64;
+            let angle = f * FRAC_PI_2;
+            placed(outline(f).into_iter(), [det::cos(angle), det::sin(angle)])
+        })
+        .collect()
 }
 
 /// Half the integral of `p x dq` once round, `p` and `q` read at the same parameter: the
@@ -311,5 +331,105 @@ fn curved_cubics_and_arcs_loft_along_a_quarter_circle() {
             (v - want).abs() <= h * h * h * h * want,
             "{n} sections: {v} against {want}"
         );
+    }
+}
+
+/// Lenses of two arcs over the chord of half length 2, their half angle growing evenly along the
+/// path from 0.5 to 1.1, are lofted through 9 and 14 of them as through 8 (#46883): the arcs of
+/// every section have a weight of their own, and putting nine quadratics over one denominator
+/// would take degree 18, past the kernel's 17.
+///
+/// An arc of half angle `b` has the radius `2 / sin b`, so a lens has the area
+/// `8 (b / sin^2 b - cot b)`, whose integral is `-8 b cot b`. The lenses are even about the path,
+/// so by Pappus the volume is `R pi / 2` times the mean area. The stations between nine sections
+/// are 8e-7 of it off that (a cubic through nine heights of the arc), between fourteen 6e-8.
+#[test]
+fn lenses_of_as_many_arcs_as_sections_loft_along_a_quarter_circle() {
+    let cot = |b: f64| det::cos(b) / det::sin(b);
+    let (b0, b1) = (0.5, 1.1);
+    let want = R * FRAC_PI_2 * 8.0 * (b0 * cot(b0) - b1 * cot(b1)) / (b1 - b0);
+    let lens = |f: f64| {
+        let b = b0 + (b1 - b0) * f;
+        let (top, w) = (2.0 * det::sin(b) / det::cos(b), det::cos(b));
+        vec![
+            vec![[2.0, 0.0, 1.0], [0.0, top, w], [-2.0, 0.0, 1.0]],
+            vec![[-2.0, 0.0, 1.0], [0.0, -top, w], [2.0, 0.0, 1.0]],
+        ]
+    };
+    for n in [8, 9, 14] {
+        let body = loft_centerline(&along_the_quarter(n, lens), &quarter(), true, false).unwrap();
+        let v = body.volume(1e-10).unwrap();
+        assert!(
+            (v - want).abs() <= 2e-6 * want,
+            "{n} sections: {v} against {want}"
+        );
+    }
+}
+
+/// The square of side `2 h` about the path, its first side a rational curve with these weights
+/// at evenly spaced control points.
+fn weighted_square(h: f64, weights: &[f64]) -> Vec<Vec<[f64; 3]>> {
+    let last = (weights.len() - 1) as f64;
+    let side = weights
+        .iter()
+        .enumerate()
+        .map(|(i, w)| [h, h * (2.0 * i as f64 / last - 1.0), *w])
+        .collect();
+    let straight = |a: [f64; 2], b: [f64; 2]| vec![[a[0], a[1], 1.0], [b[0], b[1], 1.0]];
+    vec![
+        side,
+        straight([h, h], [-h, h]),
+        straight([-h, h], [-h, -h]),
+        straight([-h, -h], [h, -h]),
+    ]
+}
+
+/// Weights that differ at a curve's two ends and from section to section leave the loft's corners
+/// closed and its flat sides flat: squares of side 2 to 4, one side a rational curve along the
+/// straight line, have the volume of [`squares_lofted_along_a_quarter_circle_have_the_pappus_volume`].
+/// Nine sections are crossed by a cubic, two by a straight blend. Nine quadratics, or two curves
+/// of degree 9, over one denominator would be of degree 18.
+#[test]
+fn sides_whose_end_weights_differ_still_meet_their_neighbours() {
+    let want = R * FRAC_PI_2 * 28.0 / 3.0;
+    let nine = along_the_quarter(9, |f| {
+        weighted_square(1.0 + f, &[1.0, 1.1 + 0.8 * f, 1.2 + 1.6 * f])
+    });
+    let two = along_the_quarter(2, |f| {
+        let weights: Vec<f64> = (0..10)
+            .map(|i| 1.0 + 0.1 * (1.0 + f) * f64::from(i))
+            .collect();
+        weighted_square(1.0 + f, &weights)
+    });
+    for sections in [nine, two] {
+        let body = loft_centerline(&sections, &quarter(), true, false).unwrap();
+        let v = body.volume(1e-10).unwrap();
+        assert!(
+            (v - want).abs() <= 1e-6 * want,
+            "{} sections: {v} against {want}",
+            sections.len()
+        );
+    }
+}
+
+/// Eight flat conics and a sharp one of weight 200 in the middle: the cubic through the weights
+/// falls below 0 beside the sharp one, and the loft is refused with what to change.
+#[test]
+fn one_sharp_conic_among_flat_ones_is_refused_by_name() {
+    let sections = along_the_quarter(9, |f| {
+        let w = if f == 0.5 { 200.0 } else { 1.1 + 0.1 * f };
+        vec![
+            vec![[2.0, 0.0, 1.0], [0.0, 3.0, w], [-2.0, 0.0, 1.0]],
+            vec![[-2.0, 0.0, 1.0], [2.0, 0.0, 1.0]],
+        ]
+    });
+    match loft_centerline(&sections, &quarter(), true, false) {
+        Err(Error::Refused { reason, .. }) => {
+            assert!(
+                reason.contains("add a section between the two that differ most"),
+                "{reason}"
+            );
+        }
+        other => panic!("{other:?}"),
     }
 }

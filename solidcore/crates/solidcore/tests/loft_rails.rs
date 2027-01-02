@@ -1772,6 +1772,78 @@ fn different_rational_sections_with_three_rails() {
     }
 }
 
+/// The diamond with its corners on the axes, 1 from the middle, at the height `z`: its first
+/// side a conic towards (1, 1) of middle weight `w`, the others straight.
+fn diamond(z: f64, w: f64) -> Vec<Curve> {
+    let at = |x: f64, y: f64| Point3::new(x, y, z);
+    let c = [at(1.0, 0.0), at(0.0, 1.0), at(-1.0, 0.0), at(0.0, -1.0)];
+    let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    vec![
+        rational(2, &[c[0], at(1.0, 1.0), c[1]], &[1.0, w, 1.0], &knots),
+        line(c[1], c[2]),
+        line(c[2], c[3]),
+        line(c[3], c[0]),
+    ]
+}
+
+/// The loft through [`diamond`]s of these weights, 5 apart, along straight rails through three
+/// of their corners.
+fn diamonds_along_three_rails(k: &mut Kernel, weights: &[f64]) -> RailedLoft {
+    let drawn: Vec<Vec<Curve>> = weights
+        .iter()
+        .enumerate()
+        .map(|(i, w)| diamond(5.0 * i as f64, *w))
+        .collect();
+    let sections: Vec<RailSection> = drawn
+        .iter()
+        .enumerate()
+        .map(|(i, curves)| RailSection {
+            origin: Point3::new(0.0, 0.0, 5.0 * i as f64),
+            normal: Vec3::Z,
+            curves: curves.iter().collect(),
+        })
+        .collect();
+    let top = 5.0 * (weights.len() - 1) as f64;
+    let rails: Vec<Curve> = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)]
+        .map(|(x, y)| line(Point3::new(x, y, 0.0), Point3::new(x, y, top)))
+        .into();
+    let refs: Vec<&Curve> = rails.iter().collect();
+    let made = loft_rails(k, &sections, &refs, &RailLoftOptions::new(1e-3)).unwrap();
+    assert!(made.bounds.iter().all(|b| *b <= 1e-3), "{:?}", made.bounds);
+    made
+}
+
+/// Nine sections whose conics all have weights of their own, which one denominator would take to
+/// degree 18, past the kernel's 17 (#46883). The weight grows evenly with the height, so half
+/// way between two sections the loft runs through the conic of the weight between theirs. With
+/// the first section's weights there it would be up to 8e-5 off that.
+#[test]
+fn nine_conics_of_their_own_weights_loft_along_three_rails() {
+    let mut k = Kernel::default();
+    let weight = |z: f64| 0.5 + 0.01 * z;
+    let weights: Vec<f64> = (0..9).map(|i| weight(5.0 * f64::from(i))).collect();
+    let made = diamonds_along_three_rails(&mut k, &weights);
+    for z in [0.0, 2.5, 17.5, 20.0, 37.5, 40.0] {
+        let off = sampled_off(&k, &made, &diamond(z, weight(z))[0], 16);
+        assert!(off <= 1e-5, "z = {z}: {off}");
+    }
+}
+
+/// The same where two neighbouring sections are equal, so the loft holds their shape
+/// (`HeldSections`) and takes the weights it goes through from there. From the second section on
+/// the weight grows evenly again. Half way between two sections, at the heights 22.5 and 32.5,
+/// the loft would be 5e-5 and 7e-5 off the conic between theirs with the first section's weights.
+#[test]
+fn ten_conics_two_of_them_equal_loft_along_three_rails() {
+    let mut k = Kernel::default();
+    let weights = [0.5, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9];
+    let made = diamonds_along_three_rails(&mut k, &weights);
+    for (z, w) in [(2.5, 0.5), (22.5, 0.675), (32.5, 0.775), (45.0, 0.9)] {
+        let off = sampled_off(&k, &made, &diamond(z, w)[0], 16);
+        assert!(off <= 1e-5, "z = {z}: {off}");
+    }
+}
+
 /// Independent 23-piece profiles with interior rail hits and degree-six rational
 /// partners (degree twelve after the common-denominator conversion). The upper
 /// profile turns ninety degrees and tilts; the rails join corresponding points.

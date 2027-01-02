@@ -7,6 +7,7 @@
 
 use std::f64::consts::PI;
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_doc::{FeatureKind, SweepRail};
 use solidcraft_geom::Vec3Geom;
@@ -167,6 +168,53 @@ fn circles_on_one_plane_lofted_along_a_half_circle_make_half_a_torus() {
     loft(&mut s, ["Start", "Far"], "Back", json!({"centerline": {"sketch": "Path", "curves": ["rest", "quarter"]}})).unwrap();
     let back = volume(&s, "Back");
     assert!((back - built).abs() < 1e-6 * want, "volume {back} vs {built}");
+}
+
+/// Nine and more sections of two arcs each, no two sections' arcs of one angle, are lofted along a
+/// centerline as eight are (#46883). Section `k` is the lens over the chord from (-8, 0) to (8, 0)
+/// whose arcs pass 12 + 0.4 `k` to each side, on a plane square to z that stands 4 `k` degrees along
+/// an arc of radius 300. At the angle `a` along it the cut square to z is the lens of the width
+/// between, so the volume is the integral of its area over the height `300 sin(a)`.
+#[test]
+fn more_than_eight_sections_of_their_own_arcs_loft_along_a_centerline() {
+    let (chord, radius) = (8.0, 300.0);
+    let at = |degrees: f64| {
+        let a = degrees.to_radians();
+        (radius * (1.0 - a.det_cos()), radius * a.det_sin())
+    };
+    let width = |k: f64| 12.0 + 0.4 * k;
+    // two segments of a circle, each under an arc of half angle `b`
+    let area = |w: f64| {
+        let (r, b) = ((w * w + chord * chord) / (2.0 * w), 2.0 * (w / chord).det_atan());
+        r * r * (2.0 * b - (2.0 * b).det_sin())
+    };
+    for n in [8_u32, 9, 14] {
+        let mut s = crate::session();
+        for k in 0..n {
+            let ((x, z), w) = (at(4.0 * f64::from(k)), width(f64::from(k)));
+            run(&mut s, "sketch.create", json!({"name": format!("S{k}"), "plane": {"origin": [x, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": [-chord, 0], "through": [0, w], "end": [chord, 0], "id": "u"}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": [chord, 0], "through": [0, -w], "end": [-chord, 0], "id": "v"}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let whole = 4.0 * f64::from(n - 1);
+        run(&mut s, "sketch.create", json!({"name": "Line", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": at(-1.0), "through": at(whole / 2.0), "end": at(whole + 1.0), "id": "p"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sections: Vec<Value> = (0..n).map(|k| json!({"sketch": format!("S{k}")})).collect();
+        let along = json!({"sections": sections, "operation": "new", "body_name": "Horn", "centerline": {"sketch": "Line", "curves": ["p"]}});
+        run(&mut s, "solid.loft", along);
+        // Simpson's rule
+        let cut = |i: u32| {
+            let degrees = whole * f64::from(i) / 200.0;
+            area(width(degrees / 4.0)) * radius * degrees.to_radians().det_cos()
+        };
+        let sum: f64 = (0..=200).map(|i| cut(i) * if i == 0 || i == 200 { 1.0 } else { f64::from(2 + 2 * (i % 2)) }).sum();
+        let want = sum * whole.to_radians() / 600.0;
+        let built = volume(&s, "Horn");
+        assert!((built - want).abs() < 1e-6 * want, "{n} sections: volume {built} vs {want}");
+        assert_eq!(s.world_state().unwrap().body("Horn").unwrap().body.face_count(), 4, "{n} sections");
+    }
 }
 
 /// Refused, and the design stays as it was: a centerline that is not a chain of curves of a
