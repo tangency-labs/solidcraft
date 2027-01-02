@@ -771,11 +771,20 @@ fn is_of_mass(table: &Table, filter: &TextFilter) -> bool {
 
 /// The threads the bodies of `from`'s design have, each by what its groove takes from a mass: where it is on
 /// its body isn't told. `from` has its modelled threads as symbols, which lists them with the others, and how
-/// long each fades out is its feature's.
+/// long each fades out is its feature's. Each counts as often as its part is placed: a configuration can leave
+/// the part out, and the part keeps its threads.
 fn threads_of(from: &Session) -> Vec<String> {
+    let state = from.model.state();
+    let mut placements: HashMap<u64, usize> = HashMap::new();
+    for (part, ..) in from.doc.placements_as_designed() {
+        *placements.entry(part).or_default() += 1;
+    }
+    let bodies = state.bodies.iter().zip(from.doc.model_body_components(&state));
+    let placed: HashMap<&str, usize> = bodies.map(|(body, part)| (body.name.as_str(), placements.get(&part).copied().unwrap_or_default())).collect();
     let one = |t: &ThreadInfo| {
+        let times = placed.get(t.body.as_str());
         let sizes = [t.major_diameter, t.radius, t.pitch, (t.end - t.start).abs()].map(|mm| format!("{mm:.6}"));
-        format!("{:?} {} {:?} {} {} {sizes:?}", t.body, t.designation, t.class, t.internal, t.starts)
+        format!("{times:?} {:?} {} {:?} {} {} {sizes:?}", t.body, t.designation, t.class, t.internal, t.starts)
     };
     let values = from.doc.param_values().0;
     let fades = from.doc.features.iter().filter(|f| !f.suppressed).filter_map(|f| match &f.kind {
@@ -785,7 +794,7 @@ fn threads_of(from: &Session) -> Vec<String> {
         }
         _ => None,
     });
-    let mut threads: Vec<String> = from.model.state().threads.iter().map(one).chain(fades).collect();
+    let mut threads: Vec<String> = state.threads.iter().map(one).chain(fades).collect();
     threads.sort_unstable();
     threads
 }

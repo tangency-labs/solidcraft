@@ -2237,6 +2237,47 @@ fn another_configuration_with_other_threads_has_its_mass_given_with_thread_symbo
     assert_eq!(others_on(&s, &sheet), ([None, None], 2), "no thread is cut for it");
 }
 
+/// A configuration that places other parts than the active one is read with its threads cut where the two weigh the
+/// same uncut (#43638): a part left out keeps its thread. Threaded is the rod of [`rod_by_hand`], and Plain
+/// one with no thread. `Cut` places a Threaded, `Blank` a Plain, `Mixed` one of each and `Pair` two Threaded.
+#[test]
+fn another_configuration_with_a_plain_part_for_a_threaded_one_is_told_of_with_thread_symbols() {
+    let mut s = Session::default();
+    let [threaded, plain] = [("Threaded", 0), ("Plain", 100)].map(|(name, x)| {
+        let placed = run(&mut s, "component.create", json!({"name": name}))["occurrence"].clone();
+        run(&mut s, "solid.cylinder", json!({"radius": 32, "height": 24, "base": [x, 0, 0], "operation": "new", "body_name": name}));
+        run(&mut s, "material.assign", json!({"bodies": [name], "material": "Steel"}));
+        if name == "Threaded" {
+            run(&mut s, "solid.thread", json!({"face": [32, 0, 12], "designation": "M64x6", "modeled": true}));
+        }
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        placed
+    });
+    let second = run(&mut s, "occurrence.copy", json!({"component": "Threaded", "translate": [200, 0, 0]}))["occurrence"].clone();
+    run(&mut s, "config.configure", json!({"occurrences": [threaded, plain, second]}));
+    let [threaded, plain, second] = [threaded, plain, second].map(|occurrence| format!("suppress_occurrence:{occurrence}"));
+    for (name, values) in [
+        ("Cut", json!({&plain: true, &second: true})),
+        ("Blank", json!({&threaded: true, &second: true})),
+        ("Mixed", json!({&second: true})),
+        ("Pair", json!({&plain: true})),
+    ] {
+        run(&mut s, "config.row", json!({"name": name, "values": values}));
+    }
+    let (mut s, views, sheet) = drawn_twice(s, "Cut");
+    for (active, shows, now, there) in
+        [("Cut", "Blank", "0.54 kg", "0.61 kg"), ("Blank", "Cut", "0.61 kg", "0.54 kg"), ("Mixed", "Pair", "1.15 kg", "1.08 kg")]
+    {
+        with_the_model(&mut s, |s| run(s, "config.activate", json!({"row": active})));
+        show(&mut s, &views, shows, [false, false]);
+        let (cut, _) = others_on(&s, &sheet);
+        let [Some(block), Some(_)] = &cut else { panic!("{active}, {shows}: {cut:?}") };
+        assert!(block.starts_with(&format!("its mass is \"{now}\"")) && block.contains(&format!("where it is \"{there}\":")), "{block}");
+        show(&mut s, &views, shows, [true, true]);
+        assert_eq!(others_on(&s, &sheet).0, cut, "{active}, {shows}: with the symbols");
+    }
+}
+
 /// A parts list that picks its rows by their mass is told of a quantity that is different in another configuration
 /// shown only with thread symbols (#43638): of two threaded bolts `One` has one, and the filter lets the bolt
 /// through with its thread cut and without.
