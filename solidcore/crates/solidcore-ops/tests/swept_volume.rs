@@ -4614,13 +4614,18 @@ fn a_slide_that_does_not_join_directly_is_refused_directly() {
     assert!((v - whole).abs() < 1e-6 * whole, "{v}");
 }
 
-/// Flat rings slid in their plane, within 2 degrees of where their surface starts and ends: no
-/// union with a prism for each face builds these. In the last, of radii 9.382 and 3.475, the
-/// curves where the faces' prisms meet do not close, and the other ways round are tried for that
-/// too. The volumes are
-/// the integral of [`a_standing_ring_moved_a_little_is_whole`], 2 (outer radius) times the slide
-/// more than the ring's outer disc at each height less the lens its hole keeps (none once the
-/// slide is longer than the hole is wide), the same to 1e-12 at 2000 and 200 000 steps.
+/// Flat rings slid in their plane, within 2 degrees of where their surface starts and ends: a
+/// union with a prism for each face refuses all but the third. In the last, of radii 9.382 and
+/// 3.475, the curves where the faces' prisms meet do not close, and the other ways round are
+/// tried for that too. The volumes are the integral of
+/// [`a_standing_ring_moved_a_little_is_whole`], 2 (outer radius) times the slide more than the
+/// ring's outer disc at each height less the lens its hole keeps (none once the slide is longer
+/// than the hole is wide), the same to 1e-12 at 2000 and 200 000 steps.
+///
+/// The third, of radii R = 13.4 and r = 2.672, the direct way builds too. Its slide D = 54.554 is
+/// longer than the hole is wide (2R at most), so at the height z, with c = √(r² - z²), the slice
+/// is the outer disc carried along, π(R + c)² + 2(R + c)D. Over z from -r to r, c adds up to
+/// πr²/2 and c² to 4r³/3, so the volume is π(2R²r + πRr² + 4r³/3) + D(4Rr + πr²) = 13 075.5206.
 #[test]
 fn a_ring_slid_almost_along_its_seam() {
     all_fixes();
@@ -4664,13 +4669,22 @@ fn a_ring_slid_almost_along_its_seam() {
     ] {
         let ring = make_torus([0.0; 3], big, r).unwrap();
         let slide = Motion::Slide { by };
-        let v = swept_volume(&ring, &slide).unwrap().volume(1e-10).unwrap();
-        assert!(
-            (v - volume).abs() < 1e-6 * volume,
-            "{big} / {r} by {by:?}: {v}, expected {volume}"
-        );
-        // a search that asks for many slides does not wait for it
-        assert!(swept_volume_direct(&ring, &slide).is_err(), "{big} / {r}");
+        let holds = |body: &Body| {
+            body.check_solid().unwrap();
+            let v = body.volume(1e-10).unwrap();
+            assert!(
+                (v - volume).abs() < 1e-6 * volume,
+                "{big} / {r} by {by:?}: {v}, expected {volume}"
+            );
+        };
+        holds(&swept_volume(&ring, &slide).unwrap());
+        let direct = swept_volume_direct(&ring, &slide);
+        if big == 13.4 {
+            holds(&direct.unwrap());
+        } else {
+            // a search that asks for many slides does not wait for it
+            assert!(direct.is_err(), "{big} / {r}");
+        }
     }
 }
 

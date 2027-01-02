@@ -8138,6 +8138,7 @@ mod trim_further_side;
 mod trim_past_a_sharp_corner_saved;
 mod trim_three_kept_end_saved;
 mod tspline_sheets_saved;
+mod tube_rims_joined_saved;
 mod tube_trim_extended_saved;
 mod tube_under_a_fillet;
 mod turned_pocket_wall_lost_saved;

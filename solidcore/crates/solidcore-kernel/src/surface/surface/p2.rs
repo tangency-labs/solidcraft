@@ -6765,9 +6765,11 @@ fn tubes_cross(tubes: [(f64, f64, f64); 2]) -> Option<([(f64, f64); 2], f64)> {
 ///
 /// Not upstream: a cylinder takes the cone's case (an `SmCylinder` is not `SmCone_TYPE`
 /// there and goes to the general intersection), so a torus and a cylinder about one axis
-/// meet in their exact circles. So do two tori about one axis (an `SmTorus` is not
-/// `SmSurfOfRevolution_TYPE` there), whose crossings were fitted curves
-/// (tangency-labs/solidcraft#29892). Two tori that share a stretch of their tubes keep the
+/// meet in their exact circles; and a cylinder of the tube's radius whose axis is tangent to
+/// the torus's centre circle takes the circle they touch along
+/// ([`crate::surface::tube_rim::rim_contact`]). Two tori about one axis meet in their exact
+/// circles too (an `SmTorus` is not `SmSurfOfRevolution_TYPE` there); their crossings were fitted
+/// curves (tangency-labs/solidcraft#29892). Two tori that share a stretch of their tubes keep the
 /// general intersection, which gives that region its UV curves, and so do two tori of which
 /// one reaches the axis ([`clear_of_axis`]).
 #[allow(clippy::too_many_arguments)]
@@ -6814,7 +6816,28 @@ fn torus_special_cases_into(
             out,
         )?,
         SurfaceKind::Sphere(o) => revolved(o.as_ref(), out)?,
-        SurfaceKind::Cone(o) => revolved(o.as_ref(), out)?,
+        SurfaceKind::Cone(o) => {
+            if !revolved(o.as_ref(), out)? {
+                return Ok(false);
+            }
+            // (not upstream) the cylinder of the torus's own tube, touching it along a circle
+            let tol = approx_tol_3d.unwrap_or(k.tolerances.zone_tol_3d);
+            let contact = crate::surface::tube_rim::rim_contact(
+                k,
+                t,
+                uv_domain,
+                o.as_ref(),
+                other_uv_domain,
+                tol,
+            );
+            match native_failure(contact)?.flatten() {
+                Some(rim) => {
+                    *out = rim;
+                    false
+                }
+                None => true,
+            }
+        }
         // (a torus that reaches its axis has circles the generators don't show)
         SurfaceKind::Torus(o)
             if !clear_of_axis(t, approx_tol_3d) || !clear_of_axis(o.as_ref(), approx_tol_3d) =>
