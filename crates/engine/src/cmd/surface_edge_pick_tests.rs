@@ -185,6 +185,49 @@ fn a_boundary_surface_picked_on_a_corner_is_built_as_before() {
     }
 }
 
+/// A plate B of 40 by 30, 10 high, with a step in its back: 20 deep left of x = `A` (30) and 30 deep right of it.
+/// A pick at (20, 20) is on the edge at y = 20, and at A = 20 on its end, while the plate's box stays the same.
+fn stepped_plate() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "30 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "K"}));
+    let outline = json!([[0, 0], [40, 0], [40, 30], ["A", 30], ["A", 20], [0, 20]]);
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "K", "distance": 10, "body_name": "B"}));
+    s
+}
+
+/// A boundary surface from the point (10, 10, 60) to the stepped plate's edge at y = 20 stays on it when
+/// the step moves to its pick: a triangle, A across and sqrt(10² + 50²) high. It went to the edge at
+/// x = 20 there, 254.951 mm2, in silence.
+#[test]
+fn a_boundary_surface_keeps_its_edge_where_a_step_moves_to_its_pick() {
+    let mut s = stepped_plate();
+    let u = json!([{"point": [10, 10, 60]}, {"edges": [[20, 20, 10]], "body": "B"}]);
+    run(&mut s, "surface.boundary", json!({"u": u, "body_name": "S", "name": "Fan"}));
+    for a in [30.0, 25.0, 20.0, 19.95, 30.0] {
+        set(&mut s, "A", &format!("{a} mm"));
+        let (got, want) = (area_of(&mut s, "S"), a / 2.0 * 2600.0_f64.sqrt());
+        assert!((got - want).abs() < 1e-6, "{a}: {got}, not {want}");
+        assert_eq!(said(&mut s, "Fan"), "", "{a}");
+    }
+}
+
+/// The same for a patch on the six edges round the stepped plate's top, which failed at A = 20 ("the
+/// edges do not form a closed loop").
+#[test]
+fn a_patch_keeps_its_edges_where_a_step_moves_to_a_pick() {
+    let mut s = stepped_plate();
+    let edges = json!([[20, 0, 10], [40, 15, 10], [35, 30, 10], [30, 25, 10], [20, 20, 10], [0, 10, 10]]);
+    run(&mut s, "surface.patch", json!({"body": "B", "body_name": "S", "edges": edges}));
+    for a in [30.0, 25.0, 20.0, 30.0] {
+        set(&mut s, "A", &format!("{a} mm"));
+        let got = area_of(&mut s, "S");
+        assert!((got - (1200.0 - 10.0 * a)).abs() < 1e-6, "{a}: {got}");
+    }
+}
+
 /// An extension picked where the seam between two faces of a sheet meets its rim is of the rim, also when
 /// the sheet changes: only a free edge can be extended. The name of this pick is the seam's. A straight
 /// side L long (20) and a quarter round of radius 10, 12 high, each 5 higher.

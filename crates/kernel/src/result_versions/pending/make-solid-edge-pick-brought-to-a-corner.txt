@@ -1,0 +1,1 @@
+make: a patch or boundary surface on a solid keeps its edge also where a change brings the pick to a corner while the solid's outer size stays the same, as when a step moves (#45534)

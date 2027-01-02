@@ -228,6 +228,15 @@ impl<'a> PickBody<'a> {
         held.is_kept() && self.bounds().is_some_and(|now| now.min.dist(held.min) <= reach && now.max.dist(held.max) <= reach)
     }
 
+    /// Whether the pick `p`, at an end of its edge `edge` now, was made there, as `held` says: the body's box
+    /// is the one it had then, and a pick made here now is named after `edge` too. Where edges meet, a
+    /// pick is named after one of them, so one that a change of the outline brought here is mostly
+    /// told by another edge's name.
+    fn picked_at_an_end(&self, edge: usize, p: Vec3, held: Option<&EdgeRef>) -> bool {
+        let named_here = || edge_names_at(self.b, &[p]).pop().and_then(|name| locate_edge(self.b, &name, p).ok());
+        !clear_of_ends(self.b, edge, p) && held.is_some_and(|r| self.in_its_box(r)) && named_here().is_some_and(|hit| hit.edge == edge)
+    }
+
     /// Whether the body is as it was when an edge was picked at `p`, and an edge there still runs
     /// as `held` says.
     fn unchanged_at(&self, p: Vec3, held: &EdgeRef) -> bool {
@@ -298,10 +307,9 @@ pub(super) fn followed(bodies: &[&ModelBody], held: Held, picks: &[Position], do
                     go_on()?;
                     doubts.may_be_another(p, &hit);
                 }
-                // In a body that has not changed, a pick on a corner was made there. Where two edges
-                // meet, its name can be the one's and the edge built on the other: it stays so.
-                let made_there = || !clear_of_ends(b.b, hit.edge, p) && place.is_some_and(|r| b.in_its_box(r));
-                off_corners(b.b, &hit, p, held.between_faces && !made_there())
+                // Of a pick made on a corner, where two edges meet, the name can be the one's and the edge
+                // built on the other: it stays so.
+                off_corners(b.b, &hit, p, held.between_faces && !b.picked_at_an_end(hit.edge, p, place))
             }
             None => {
                 let still_there = |b: &PickBody| place.is_some_and(|r| b.unchanged_at(p, r)) || b.has_piece_at(p, name, place);
