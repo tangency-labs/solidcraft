@@ -6700,7 +6700,7 @@ mod tests {
         let mut body = ModelBody::new("Block".into(), solid, 1);
         let faces = body.body.faces(0.01).unwrap();
         let mut names = Names::default();
-        names.info.resize(faces.len(), FaceInfo::default());
+        names.info.resize(faces.len(), FaceInfo::default().into());
         let names_of_faces = Arc::make_mut(&mut names.faces);
         names_of_faces.resize(faces.len(), String::new());
         for face in &faces {
@@ -6714,7 +6714,7 @@ mod tests {
                 continue;
             };
             names_of_faces[face.index] = name;
-            names.info[face.index] = FaceInfo { bounds: bounds.into_iter().collect(), verified: true, ..FaceInfo::default() };
+            names.info[face.index] = FaceInfo { bounds: bounds.into_iter().collect(), verified: true, ..FaceInfo::default() }.into();
         }
         body.names = NameCell::saved(Arc::new(names), None);
         let saved = "F3:side:l4#[F1:side,F3:start]#1";
@@ -6739,7 +6739,7 @@ mod tests {
         let mut body = ModelBody::new("Block".into(), solid, 1);
         let faces = body.body.faces(0.01).unwrap();
         let mut names = Names::default();
-        names.info.resize(faces.len(), FaceInfo::default());
+        names.info.resize(faces.len(), FaceInfo::default().into());
         let names_of_faces = Arc::make_mut(&mut names.faces);
         names_of_faces.resize(faces.len(), String::new());
         for face in &faces {
@@ -6756,7 +6756,7 @@ mod tests {
                 continue;
             };
             names_of_faces[face.index] = name;
-            names.info[face.index] = FaceInfo { bounds: bounds.into_iter().collect(), verified: true, ..FaceInfo::default() };
+            names.info[face.index] = FaceInfo { bounds: bounds.into_iter().collect(), verified: true, ..FaceInfo::default() }.into();
         }
         body.names = NameCell::saved(Arc::new(names), None);
         let locate = |name: &str, p: Option<Vec3>| locate_in(std::iter::once((0, &body)), name, p).ok();
@@ -6831,7 +6831,7 @@ mod tests {
             faces.faces = Arc::new(
                 (0..solid.face_count()).map(|k| if k == wall { "F1:side#[F5:side:l1,F6:side:l1]".into() } else { format!("F1:face:{k}") }).collect(),
             );
-            faces.info = (0..solid.face_count()).map(|_| FaceInfo { verified: true, ..FaceInfo::default() }).collect();
+            faces.info = (0..solid.face_count()).map(|_| FaceInfo { verified: true, ..FaceInfo::default() }.into()).collect();
             faces.info[wall].bounds = ["F5:side:l1", "F6:side:l1"].map(String::from).into();
             let mut body = ModelBody::new(name.into(), solid, 1);
             body.names = NameCell::saved(Arc::new(faces), None);
@@ -6885,7 +6885,7 @@ mod tests {
             let wall = (0..solid.face_count()).find(|&k| matches!(face_surface(&solid, k), Some(FaceSurface::Cylinder { .. }))).unwrap();
             let mut faces = Names::default();
             faces.faces = Arc::new((0..solid.face_count()).map(|k| if k == wall { "F1:side".into() } else { format!("F1:face:{k}") }).collect());
-            faces.info = (0..solid.face_count()).map(|_| FaceInfo { verified: true, ..FaceInfo::default() }).collect();
+            faces.info = (0..solid.face_count()).map(|_| FaceInfo { verified: true, ..FaceInfo::default() }.into()).collect();
             let mut body = ModelBody::new(name.into(), solid, 1);
             body.names = NameCell::saved(Arc::new(faces), None);
             body
@@ -6935,7 +6935,7 @@ mod tests {
         let mut body = ModelBody::new("Block".into(), solid, 1);
         let mut faces = Names::default();
         faces.faces = Arc::new((0..6).map(|f| format!("F1:face:{f}")).collect());
-        faces.info = (0..6).map(|_| FaceInfo { verified: true, ..FaceInfo::default() }).collect();
+        faces.info = (0..6).map(|_| FaceInfo { verified: true, ..FaceInfo::default() }.into()).collect();
         body.names = NameCell::saved(Arc::new(faces), None);
         let mut named = BodyEdges::new(&body);
         // A box has 12 edges, each the intersection of exactly two of its six planes.
@@ -7568,7 +7568,7 @@ mod tests {
         let mut body = ModelBody::new("Block".into(), solid, 1);
         let faces = body.body.faces(0.01).unwrap();
         let mut names = Names::default();
-        names.info.resize(faces.len(), FaceInfo::default());
+        names.info.resize(faces.len(), FaceInfo::default().into());
         let nf = Arc::make_mut(&mut names.faces);
         nf.resize(faces.len(), String::new());
         let mut top_face = 0usize;
@@ -7576,11 +7576,11 @@ mod tests {
             let n = f.plane_normal.unwrap();
             if n.z > 0.9 {
                 nf[f.index] = "F2:top#1".to_string();
-                names.info[f.index] = FaceInfo { verified: true, ..FaceInfo::default() };
+                names.info[f.index] = FaceInfo { verified: true, ..FaceInfo::default() }.into();
                 top_face = f.index;
             } else if n.x > 0.9 {
                 nf[f.index] = "F2:side:l1".to_string();
-                names.info[f.index] = FaceInfo { verified: true, ..FaceInfo::default() };
+                names.info[f.index] = FaceInfo { verified: true, ..FaceInfo::default() }.into();
             }
         }
         body.names = NameCell::saved(Arc::new(names), None);

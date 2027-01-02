@@ -495,8 +495,9 @@ impl Body {
             // face, the first decides which the rest are compared with.
             candidates.sort_by(|a, b| a.plane.normal().x.total_cmp(&b.plane.normal().x));
             let mut decide = SupportDecisions::new(&candidates, &unknown_supports, &competing, at);
-            let mut result = Vec::new();
-            for (index, actual) in actual_planes(&self)?.into_iter().enumerate() {
+            let planes = actual_planes(&self)?;
+            let mut result = Vec::with_capacity(planes.len());
+            for (index, actual) in planes.into_iter().enumerate() {
                 // A face no candidate names keeps what it had, where an operation could have left
                 // it a source no role describes.
                 let existing = || {

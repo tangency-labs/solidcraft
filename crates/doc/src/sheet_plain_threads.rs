@@ -60,7 +60,7 @@ pub(crate) fn plain_threads(mb: &ModelBody) -> Option<(ModelBody, Lineage)> {
         })
         .collect();
     let lineage = Lineage {
-        history: History { operands: 1, faces, edges: Vec::new() },
+        history: Arc::new(History { operands: 1, faces, edges: Vec::new() }),
         operands: vec![Arc::new(Operand::Body(mb.name.clone()))],
         cap_pieces: Vec::new(),
         pieces: None,
