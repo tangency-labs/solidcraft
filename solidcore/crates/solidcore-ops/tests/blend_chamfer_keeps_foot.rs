@@ -679,59 +679,64 @@ fn a_chamfer_past_a_line_or_onto_a_round_cuts_past_nothing() {
         (10., 10.5),
     ];
     let (edge, step) = ([20., 0., 10.], [20., 10., 13.]);
+    // (boxed: eight bodies side by side are too much for the stack)
     for (what, b, pick, d, taken) in [
         (
             "a line on the top",
-            split_at(&plate(), top, line(2.)),
+            Box::new(split_at(&plate(), top, line(2.))),
             edge,
             4.,
             320.,
         ),
         (
             "two lines on the top",
-            split_at(&split_at(&plate(), top, line(2.)), [20., 1., 10.], line(1.)),
+            Box::new(split_at(
+                &split_at(&plate(), top, line(2.)),
+                [20., 1., 10.],
+                line(1.),
+            )),
             edge,
             4.,
             320.,
         ),
         (
             "a line on the side",
-            split_at(&plate(), [20., 0., 5.], level(8.)),
+            Box::new(split_at(&plate(), [20., 0., 5.], level(8.))),
             edge,
             4.,
             320.,
         ),
         (
             "a line askew",
-            split_at(&plate(), top, askew),
+            Box::new(split_at(&plate(), top, askew)),
             edge,
             4.5,
             405.,
         ),
         (
             "a slot past the line",
-            split_at(&slotted, top, line(2.)),
+            Box::new(split_at(&slotted, top, line(2.))),
             edge,
             4.,
             315.,
         ),
         (
             "a line on a step's side",
-            split_at(&high, [20., 10., 12.], level(13.)),
+            Box::new(split_at(&high, [20., 10., 12.], level(13.))),
             [20., 10., 16.],
             4.,
             320.,
         ),
         (
             "a round under the side",
-            rounded(&plate(), [20., 0., 0.], 7.),
+            Box::new(rounded(&plate(), [20., 0., 0.], 7.)),
             edge,
             4.,
             40. * (within(&on_round) + beside_arc(7.)),
         ),
         (
             "a cove at a step's foot",
-            rounded(&plate_with(PLATE, &[STEP]), [20., 10., 10.], 0.5),
+            Box::new(rounded(&plate_with(PLATE, &[STEP]), [20., 10., 10.], 0.5)),
             step,
             4.,
             40. * (within(&on_cove) - beside_arc(0.5)),
