@@ -11210,7 +11210,7 @@ fn a_slot_under_the_web_is_no_hole_under_its_toe_w393() {
     }
 }
 
-/// The least throat of 3 mm (EN 1993-1-8:2005 4.5.2(2)) all around a foot. Legs 4 make 4 / √2 = 2.83,
+/// The least throat of 3 mm (EN 1993-1-8:2005 4.5.2(2), 2024 6.5.2(2)) all around a foot. Legs 4 make 4 / √2 = 2.83,
 /// told once for the four sides (B8-12); legs 4.2, a 3 mm throat's 4.243 to the tenth, are not told. Nor
 /// is a wall 2 thick, thinner than the 4 mm the clause starts at (4.1(1)), at its two ends either, where
 /// it is 60 long and 40 high (B32-11).
@@ -11285,7 +11285,7 @@ fn a_penetration_deeper_than_the_parts_stops_inside_them_w393() {
     assert!(!build(8.0).notices.iter().any(any), "8 lies inside them");
 }
 
-/// Every fillet is told outside the fusion faces' 60 to 120 degrees (EN 1993-1-8 4.3.2.1), a T outside
+/// Every fillet is told outside the fusion faces' 60 to 120 degrees (EN 1993-1-8:2005 4.3.2.1, 2024 6.3.2.1), a T outside
 /// 70 to 100 as well (ISO 9692-1): one plain bead in the 50 degree corner of a leaning web is told
 /// each once, the same bead on an upright web neither.
 #[test]
@@ -15989,7 +15989,7 @@ fn a_t_s_fillet_is_as_large_as_worked_out_whatever_is_set_w572() {
 /// W572: a web leaning 1 to 45 degrees, its foot cut to stand flat, by its side and the plate or by its foot's edge: a
 /// throat a in a corner of c degrees has legs a / cos(c / 2) and the section a² tan(c / 2), here 90 - lean in front and
 /// 90 + lean behind, 100 long. Nothing stops the build (design rules, Fit): every fillet is told outside 60 to 120
-/// degrees (EN 1993-1-8 4.3.2.1) and a T welded from one side outside 70 to 100 (ISO 9692-1), once each.
+/// degrees (EN 1993-1-8:2005 4.3.2.1, 2024 6.3.2.1) and a T welded from one side outside 70 to 100 (ISO 9692-1), once each.
 #[test]
 fn a_fillet_beside_a_web_leaning_1_to_45_degrees_keeps_its_throat_w572() {
     use crate::weld_fillet::FilletNotice as N;
@@ -40284,6 +40284,25 @@ fn a_resistance_seam_is_marked_on_both_outer_faces() {
     for (p, what) in [([-5.0, 0.0, 2.5 + 0.015], "on the top"), ([-5.0, 0.0, -0.015], "under the lower sheet")] {
         let hit = bodies.iter().any(|b| b.classify_point(p.into()).unwrap() == PointClass::Inside);
         assert!(hit, "no seam mark {what} at {p:?}");
+    }
+}
+
+/// W230: the reply of a fillet angle names the sentence on the two editions only under 60 degrees, not at 60, 120 or 121.
+#[test]
+fn an_angle_under_60_says_both_editions_in_the_reply_w230() {
+    let sentence = crate::weld_fillet::ANGLE_UNDER_EDITIONS;
+    for (degrees, under) in [(59.0, true), (60.0, false), (120.0, false), (121.0, false)] {
+        let n = WeldNotice::Fillet(crate::weld_fillet::FilletNotice::AngleOutsideStandard {
+            joint: 1,
+            degrees,
+            band: [60.0, 120.0],
+            source: crate::weld_fillet::FUSION_FACES,
+            zone: None,
+        });
+        let said = n.to_string();
+        assert_eq!(said.ends_with(sentence), under, "{degrees}°: {said}");
+        assert_eq!(said.contains(sentence), under, "{degrees}°: {said}");
+        assert!(said.contains("EN 1993-1-8:2024 6.3.2.1"), "{degrees}°: {said}");
     }
 }
 

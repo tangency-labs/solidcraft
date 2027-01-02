@@ -195,6 +195,7 @@ mod i18n_ui_tests;
 pub mod icon_svg;
 pub mod icons;
 pub mod import_options;
+mod inertia_about_row;
 pub mod inference;
 pub mod input_sources;
 mod insert_design_options;
@@ -5238,7 +5239,7 @@ impl SolveApp {
     pub(crate) fn interactive(&self, id: &str) -> bool {
         matches!(id, "form.prototype.create" | "form.pipe" | "form.extrude" | "form.revolve" | "form.surface")
             || tools::Tool::for_command(id).is_some()
-            || dialogs::Dialog::for_command(self, id).is_some()
+            || dialogs::Dialog::opens_for(self, id)
     }
 
     /// Does `start` do something of its own with `id`, rather than run it with no values: open a
