@@ -17,9 +17,10 @@
 //! have no more spans between them than that, of five corners each at first. The steps along `v`
 //! double until the pieces are flat enough. How many triangles they give is worked out before any is
 //! made, and before a line is read finer, so the doubling ends, and for each triangle allowed no more
-//! than about 600 bytes of lines are held, lists included, beside the triangles themselves. A face that still isn't flat enough then is not told. For each
-//! number of steps, two more places are read in each step of a line and four in each cell between two
-//! lines, at most once.
+//! than about 600 bytes of lines are held, lists included, beside the triangles themselves. Each time
+//! the list of these grows, the old one is held beside the new one for a moment, half as large. A face
+//! that still isn't flat enough then is not told. For each number of steps, two more places are read in
+//! each step of a line and four in each cell between two lines, at most once.
 //!
 //! Not upstream. Deviations: none (no upstream counterpart). No recursion.
 
@@ -814,7 +815,9 @@ pub fn patches(
         // one of them there may be a narrow band, and the rest of the surface looks as the corners do.
         let lean = normal.dot(up);
         let most = shares.iter().map(|(_, share)| share.abs());
-        let most = most.fold(0.0, f64::max) + angle;
+        // An angle below 0 holds no share for level, as 0 does. One that is no number stays one, and then
+        // nothing leans further.
+        let most = most.fold(0.0, f64::max) + if angle < 0.0 { 0.0 } else { angle };
         let leans = |normal: &Vec3| {
             let normal = normal.normalized();
             normal.is_some_and(|n| n.dot(up) * lean.signum() > most)
@@ -1754,6 +1757,63 @@ mod tests {
                 };
                 near(patch_area(&got), whole, 1e-9);
             }
+        }
+    }
+
+    /// An angle below 0 is taken for none, and with one that is no number nothing leans further than its
+    /// corners. An upright piece that is level all over stays a wall with any, and a flank looks the way it
+    /// leans with the first.
+    #[test]
+    fn an_upright_piece_stays_a_wall_at_any_angle() {
+        let up = v(0.0, 0.0, 1.0);
+        let out = v(0.0, 1.0, 0.0);
+        let level = |x: f64, y: f64, z: f64| Corner {
+            at: v(x, y, z),
+            normal: out,
+        };
+        // Of what faces which way, along Z.
+        let looks = |back: f64, angle: f64| {
+            let piece = even([
+                level(0.0, 0.0, 0.0),
+                level(10.0, 0.0, 0.0),
+                level(0.0, back, 10.0),
+            ]);
+            let leaning = Triangle {
+                inside: [v(0.0, 1.0, -back * 0.1); 3],
+                ..piece
+            };
+            let got = patches(0, 0, &[leaning], up, CHORD, angle);
+            let [
+                Patch {
+                    shape: Shape::Piece { faces, .. },
+                    ..
+                },
+            ] = got[..]
+            else {
+                panic!("{got:?}")
+            };
+            faces.dot(up)
+        };
+        for angle in [
+            1e-6,
+            0.0,
+            -1e-6,
+            -1.0,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            near(looks(0.0, angle), 0.0, 0.0);
+        }
+        // It rises outwards by 0.5 over 10, and looks down.
+        for (angle, want) in [
+            (1e-6, -1.0),
+            (0.0, -1.0),
+            (-1e-6, -1.0),
+            (-1.0, -1.0),
+            (f64::NAN, 0.0),
+        ] {
+            near(looks(0.5, angle), want, 0.0);
         }
     }
 
