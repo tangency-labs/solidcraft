@@ -1013,6 +1013,76 @@ fn rotate_member_dialog_reports_an_unresolved_parallel_to() {
     assert!(e.contains("only one sketch"), "{e}");
 }
 
+/// #39315: Rotate Member's line fields took a round edge, which the command refused. They take
+/// straight edges, sketch lines and axes.
+#[test]
+fn rotate_member_line_fields_take_only_straight_lines() {
+    let mut app = post_app();
+    app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "body_name": "Block"})).unwrap();
+    app.run("solid.cylinder", json!({"base": [300, 0, 0], "radius": 5, "height": 10, "body_name": "Shaft"})).unwrap();
+    app.run("sketch.create", json!({"plane": "XY", "name": "Marks"})).unwrap();
+    app.run("sketch.line", json!({"points": [[200, 100], [250, 150]], "ids": ["slant"]})).unwrap();
+    app.run("sketch.circle.center", json!({"center": [300, 100], "radius": 10})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let (side, _) = post_side(&app);
+    let marks = app.session.doc.find_feature("Marks").unwrap();
+    let (marks, ring) = (marks.id, {
+        let st = app.session.world_state().unwrap();
+        st.sketch(marks.id).unwrap().sketch.curves.iter().find(|c| c.id != "slant").unwrap().id.clone()
+    });
+    let edge = |body: &str, want: &dyn Fn(&[Vec3]) -> bool| {
+        let st = app.session.world_state().unwrap();
+        let edges = &st.body(body).unwrap().mesh().edges;
+        let index = edges.iter().position(|e| want(e)).unwrap();
+        Sel::Edge { body: body.into(), index, point: crate::viewport::polyline_mid(&edges[index]) }
+    };
+    let level = edge("Block", &|e| e.iter().all(|p| p.z > 9.0));
+    let rim = edge("Shaft", &|e| e.len() > 2 && e.iter().all(|p| p.z > 9.0));
+    let curve = |id: &str| Sel::SketchCurve { id: id.into(), sketch: Some(marks) };
+    let axis = Sel::Axis { name: "X".into(), feature: None };
+    for field in 1..4 {
+        for (sel, good) in [(&level, true), (&curve("slant"), true), (&axis, true), (&rim, false), (&curve(&ring), false)] {
+            app.start("frame.rotate_member");
+            let mut d = app.dialog.take().unwrap();
+            d.inputs[0].items = vec![side.clone()];
+            d.active = field;
+            let hit = match sel {
+                Sel::Edge { body, index, point } => Hit::Edge { body: body.clone(), index: *index, mid: *point, point: *point },
+                Sel::SketchCurve { id, .. } => {
+                    Hit::SketchCurve { sketch: marks, id: id.clone(), straight: id == "slant", point: Vec3::ZERO, ink_frame: None }
+                }
+                _ => Hit::Axis { name: "X".into(), feature: None },
+            };
+            assert_eq!(d.candidate(&app.session, &hit).as_ref(), good.then_some(sel), "field {field}: {sel:?}");
+            let mut boxed = d.clone();
+            boxed.take_box(&app.session, vec![sel.clone()], false);
+            assert_eq!(!boxed.inputs[field].items.is_empty(), good, "a marquee over {sel:?} in field {field}");
+        }
+    }
+    // The command itself: each of them as the line the member is turned parallel to.
+    for (sel, good) in [(&level, true), (&curve("slant"), true), (&axis, true), (&rim, false), (&curve(&ring), false)] {
+        app.start("frame.rotate_member");
+        let mut d = app.dialog.take().unwrap();
+        d.inputs[0].items = vec![side.clone()];
+        d.inputs[1].items = vec![sel.clone()];
+        sync(&app, &mut d);
+        let steps = app.session.doc.features.len();
+        let built = apply_commands(&app, &d)
+            .and_then(|cmds| cmds.into_iter().try_for_each(|(id, p)| app.session.execute(&id, &p).map(|_| ()).map_err(|e| e.to_string())));
+        assert_eq!(built.is_ok(), good, "{sel:?}: {built:?}");
+        // The next line finds the side where it was picked.
+        if app.session.doc.features.len() > steps {
+            app.run("edit.undo", json!({})).unwrap();
+        }
+        // Selected first, a line fills the field and the others do not.
+        app.session.selection = vec![sel.clone()];
+        app.start("frame.rotate_member");
+        let d = app.dialog.take().unwrap();
+        assert_eq!(d.inputs[1].items.is_empty(), !good, "starts with {sel:?}");
+        app.session.selection.clear();
+    }
+}
+
 /// Edit Feature opens on the step's member and angle, and runs `timeline.redefine` even with the
 /// angle unchanged.
 #[test]

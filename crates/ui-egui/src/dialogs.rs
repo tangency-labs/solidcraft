@@ -2707,7 +2707,7 @@ impl Dialog {
                     && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
                     && (!i.is_axis() || axis_input_takes(s, i, sel))
                     && takes_as_plane_or_cylinder(s, i, sel)
-                    && construct_axis_takes(s, &d.kind, sel)
+                    && command_takes(s, &d.kind, i, sel)
                     && (feature_body_ok || i.accept & BODIES == 0 || i.accept & selection::FEATURES == 0)
                     && !i.rejects(sel)
             };
@@ -3783,7 +3783,7 @@ impl Dialog {
             snap.and_then(|f| f.planar(body, face))
                 .unwrap_or_else(|| if sketch { sketch_plane_face(s, body, face) } else { planar_face(s, body, face) }.is_some())
         })?;
-        if inp.rejects(&sel) || !construct_axis_takes(s, &self.kind, &sel) {
+        if inp.rejects(&sel) || !command_takes(s, &self.kind, inp, &sel) {
             return None;
         }
         let coil = matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. });
@@ -4524,6 +4524,10 @@ impl Dialog {
             Kind::SketchModify(_) => sels.into_iter().filter(|x| !crate::sketch_modify_ui::from_other_sketch(s, x)).collect(),
             _ => sels,
         };
+        // What the field's command cannot use, a marquee leaves out as a click does (#39315).
+        if let Some(inp) = self.inputs.get(self.active) {
+            sels.retain(|x| command_takes(s, &self.kind, inp, x));
+        }
         // A marquee that takes nothing leaves the picks as they are (#27315): a click whose
         // pointer moved a few pixels is read as a tiny box, and it must not clear what was picked.
         if sels.is_empty() {
@@ -16541,16 +16545,47 @@ pub(crate) fn axis_input_takes(s: &Session, inp: &SelInput, sel: &Sel) -> bool {
 /// What a field for a plane or a cylinder takes of the picks its kinds let in: a curved face only
 /// where it is a cylinder. True for every other field.
 pub(crate) fn takes_as_plane_or_cylinder(s: &Session, inp: &SelInput, sel: &Sel) -> bool {
-    use solidcraft_engine::kernel::{self, FaceSurface};
     let Sel::Face { body, index, .. } = sel else { return true };
-    if inp.purpose != selection::Purpose::PlaneOrCylinder || planar_face(s, body, *index).is_some() {
-        return true;
-    }
+    inp.purpose != selection::Purpose::PlaneOrCylinder || planar_face(s, body, *index).is_some() || is_cylinder_face(s, body, *index)
+}
+
+/// Whether a face's exact surface is a cylinder.
+fn is_cylinder_face(s: &Session, body: &str, index: usize) -> bool {
+    use solidcraft_engine::kernel::{self, FaceSurface};
     let st = crate::open_meshing::session_world(s);
     st.body(body).is_some_and(|b| {
-        let surface = kernel::guard("cylinder picked as a reference", || Ok(kernel::face_surface(&b.body, *index)));
+        let surface = kernel::guard("cylinder picked as a reference", || Ok(kernel::face_surface(&b.body, index)));
         matches!(surface, Ok(Some(FaceSurface::Cylinder { .. })))
     })
+}
+
+/// Whether the command of this window can use the pick in `inp`, so that the field does not light
+/// up for or hold what the command then refuses (#39315). A click, a selection made before the
+/// start and a marquee all ask it. `true` for every field not named here.
+fn command_takes(s: &Session, kind: &Kind, inp: &SelInput, sel: &Sel) -> bool {
+    use crate::dialogs_sheet::Sm;
+    let line = |sketch: &Option<u64>, id: &str| sketch.or(s.active_sketch).is_none_or(|sketch| straight_sketch_curve(s, sketch, id));
+    let direction = inp.purpose == selection::Purpose::Direction;
+    match (kind, sel) {
+        (Kind::Construct { .. }, _) => construct_axis_takes(s, kind, sel),
+        // Fold and Jog bend along a line of a 2D sketch. They read no axis and no 3D curve.
+        (Kind::Sheet(Sm::Fold { .. } | Sm::Jog { .. }), Sel::Axis { .. }) => false,
+        (Kind::Sheet(Sm::Fold { .. } | Sm::Jog { .. }), Sel::SketchCurve { sketch, id }) => {
+            let st = crate::open_meshing::session_world(s);
+            let flat = |sketch: u64| st.sketch(sketch).is_some_and(|ss| ss.sketch.curve_index(id).is_some());
+            sketch.or(s.active_sketch).is_none_or(flat) && line(sketch, id)
+        }
+        // Rotate Member lays the member along a line: a round edge has none, only an axis.
+        (Kind::RotateMember(_), Sel::Edge { .. }) => is_exact_line(s, sel),
+        (Kind::RotateMember(_), Sel::SketchCurve { sketch, id }) => line(sketch, id),
+        (Kind::Thread { .. }, Sel::Face { body, index, .. }) if inp.purpose == selection::Purpose::RoundFace => is_cylinder_face(s, body, *index),
+        // A round edge stands for its axis. A mesh body has no exact edges: its drawn ones are all there is.
+        (Kind::PatternRect { .. } | Kind::Sweep { .. } | Kind::Surface(_), Sel::Edge { body, .. }) if direction => {
+            is_exact_line(s, sel) || round_axis(s, sel).is_some() || (is_mesh_body(s, body) && is_straight_edge(s, sel))
+        }
+        (Kind::PatternRect { .. } | Kind::Sweep { .. } | Kind::Surface(_), Sel::SketchCurve { sketch, id }) if direction => line(sketch, id),
+        _ => true,
+    }
 }
 
 /// Whether Axis Through Edge or Axis Through Cylinder can use this pick, so that the field does
