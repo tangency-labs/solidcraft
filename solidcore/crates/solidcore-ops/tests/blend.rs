@@ -44927,7 +44927,7 @@ fn filled_beside_a_tube(off: f64, height: f64, square: bool, chamfer: bool) -> f
 /// at the tube's near side, 1.36 at the bore's), 0.3 (over the bore's whole mouth, not the whole
 /// tube: 0.41 at the bore's far side, 0.19 at the tube's), and 0.15, inside the round, where only the
 /// bore is left, going up through the round. One 0.6 high, the round over a part of its bore's
-/// mouth, is not built yet: refused, the part left as it was.
+/// mouth, as well: the bore goes on up through the round where the round covers it (#46440).
 #[test]
 fn a_concave_round_keeps_a_tube_in_its_band() {
     all_fixes();
@@ -44941,6 +44941,7 @@ fn a_concave_round_keeps_a_tube_in_its_band() {
         (0.3, false),
         (0.15, false),
         (0.3, true),
+        (0.6, false),
     ] {
         let what = format!("{height} high, square {square}");
         let b = wall_and_tube(3.0, height, square);
@@ -44956,12 +44957,6 @@ fn a_concave_round_keeps_a_tube_in_its_band() {
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
-    let b = wall_and_tube(3.0, 0.6, false);
-    let before = volume(&b);
-    let foot = edge_at(&b, [0.0, 15.0, 0.0]);
-    let made = blend(&b, Blend::Round, &[foot], &[6.0], &[], Corners::Filled);
-    assert!(made.is_err(), "0.6 high: {} from {before}", volume(&b));
-    assert_eq!(volume(&b).to_bits(), before.to_bits());
 }
 
 /// [`floor_and_wall`]'s floor with a slot 3 deep from 1.2 off the wall to 10, 4 wide at its bottom,
@@ -60271,6 +60266,119 @@ fn a_concave_chamfer_keeps_the_protruding_part_of_a_post() {
             "mixed enclosed post: added {added:.6}, want {want:.6}"
         );
     }
+}
+
+/// #46440: a concave chamfer at a wall's foot that runs over a boss with a blind hole in its top
+/// keeps the hole open and the boss on, as a round does. A block 40 x 30 x 10 with a wall 10 thick
+/// and 12 high on its back, y from -10 to 0: 12000 + 4800 = 16800. The chamfer of 6 adds
+/// 6 x 6 / 2 x 40 = 720, its face `z = y + 26` from y = -16 to -10. The boss, x from 10 to 13, y
+/// from -14 to -11 and z from 9 to 14, stands out of that face where y < -12, by `14 - (y + 26)`:
+/// 3 x 2 x 2 / 2 = 6 more, 17526 in all. Each hole lies within y from -13.6 to -12.2, where the
+/// face is at most 13.8 high, under the boss's top at 14: it takes its cross-section times its
+/// whole depth up to 14. A round hole of radius 0.5 from z = 5: pi 0.25 x 9 = 7.0686, 17518.9314.
+/// From 9.8: pi 0.25 x 4.2 = 3.2987, 17522.7013. A square of 1 x 1 from 9.8: 4.2, 17521.8. An L of
+/// two bars, 0.6 x 1.4 and 2 x 0.5, which share 0.6 x 0.5: 1.54 x 4.2 = 6.468, 17519.532. A U, the
+/// L and a third bar of 0.6 x 1.4 sharing 0.6 x 0.5 with the second: 2.08 x 4.2 = 8.736, so the
+/// part is 17517.264. The chamfer filled each hole up to its face, and cut the boss off over the
+/// deepest one.
+#[test]
+fn a_concave_chamfer_over_a_boss_keeps_the_blind_hole_in_its_top() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp::{Subtract, Union};
+    all_fixes();
+    let bar = |x: [f64; 2], y: [f64; 2]| {
+        make_box([x[0], y[0], 9.8], [x[1] - x[0], y[1] - y[0], 10.0]).unwrap()
+    };
+    let l = || {
+        vec![
+            bar([11.9, 12.5], [-13.6, -12.2]),
+            bar([10.5, 12.5], [-13.6, -13.1]),
+        ]
+    };
+    let mut u = l();
+    u.push(bar([10.5, 11.1], [-13.6, -12.2]));
+    let round = |bottom: f64| vec![make_cylinder([11.5, -13.0, bottom], 0.5, 10.0).unwrap()];
+    let cases = [
+        (
+            "round from 5",
+            round(5.0),
+            17_526.0 - PI * 0.25 * 9.0,
+            17_518.931_4,
+        ),
+        (
+            "round from 9.8",
+            round(9.8),
+            17_526.0 - PI * 0.25 * 4.2,
+            17_522.701_3,
+        ),
+        (
+            "square",
+            vec![bar([11.0, 12.0], [-13.5, -12.5])],
+            17_526.0 - 4.2,
+            17_521.8,
+        ),
+        ("L", l(), 17_526.0 - 1.54 * 4.2, 17_519.532),
+        ("U", u, 17_526.0 - 2.08 * 4.2, 17_517.264),
+    ];
+    for (what, holes, want, known) in cases {
+        assert!((want - known).abs() < 1e-4, "{what}: {want}");
+        let join = |a: Body, b: Body| boolean(a, b, Union).unwrap().unwrap();
+        let block = make_box([0.0, -30.0, 0.0], [40.0, 30.0, 10.0]).unwrap();
+        let wall = make_box([0.0, -10.0, 10.0], [40.0, 10.0, 12.0]).unwrap();
+        let boss = make_box([10.0, -14.0, 9.0], [3.0, 3.0, 5.0]).unwrap();
+        let mut b = join(join(block, wall), boss);
+        for hole in holes {
+            b = boolean(b, hole, Subtract).unwrap().unwrap();
+        }
+        let foot = edge_at(&b, [2.0, -10.0, 10.0]);
+        blend(&b, Blend::Chamfer, &[foot], &[6.0], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{what}: {}", report.text);
+        let got = volume(&b);
+        assert!((got - want).abs() < 1e-6, "{what}: {got} for {want}");
+    }
+}
+
+/// #46440: a U-shaped hole right through a boss at a wall's foot, where the chamfer of the test
+/// above covers the tongue inside the U but for its tip: the hole goes on straight up through the
+/// chamfer, which covers the tongue. The boss is 4 x 3 from x = 10, y = -14, and stands 2.5 over
+/// the block, to z = 12.5, higher than the chamfer's face `z = y + 26` only where y < -13.5: that
+/// adds 4 x 0.5 x 0.5 / 2 = 0.5 to the 16800 + 720. The U, two legs x 10.5 to 11.2 and 12.8 to 13.5
+/// from y = -13.7 to -11.5 and the bar y -12.2 to -11.5 between them, takes all the part over it:
+/// the block's 10 and over that the higher of the boss's 2.5 and the chamfer's `y + 16`. Each leg
+/// of width 0.7: 10 x 2.2 + 2.5 x 0.2 + (4.5^2 - 2.5^2) / 2 = 29.5, so 20.65. The bar between the
+/// legs, 1.6 wide: 10 x 0.7 + (4.5^2 - 3.8^2) / 2 = 9.905, so 15.848. The part is so 17520.5
+/// less 57.148, 17463.352. The chamfer left the space over the tongue open: 17462.
+#[test]
+fn a_concave_chamfer_over_a_u_through_a_boss_covers_the_tongue() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp::{Subtract, Union};
+    all_fixes();
+    let join = |a: Body, b: Body| boolean(a, b, Union).unwrap().unwrap();
+    let block = make_box([0.0, -30.0, 0.0], [40.0, 30.0, 10.0]).unwrap();
+    let wall = make_box([0.0, -10.0, 10.0], [40.0, 10.0, 12.0]).unwrap();
+    let boss = make_box([10.0, -14.0, 9.0], [4.0, 3.0, 3.5]).unwrap();
+    let mut b = join(join(block, wall), boss);
+    for (corner, size) in [
+        ([10.5, -13.7, 0.0], [0.7, 2.2, 13.5]),
+        ([12.8, -13.7, 0.0], [0.7, 2.2, 13.5]),
+        ([10.5, -12.2, 0.0], [3.0, 0.7, 13.5]),
+    ] {
+        b = boolean(b, make_box(corner, size).unwrap(), Subtract)
+            .unwrap()
+            .unwrap();
+    }
+    let foot = edge_at(&b, [2.0, -10.0, 10.0]);
+    blend(&b, Blend::Chamfer, &[foot], &[6.0], &[], Corners::Filled).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let leg: f64 = 10.0 * 2.2 + 2.5 * 0.2 + (4.5 * 4.5 - 2.5 * 2.5) / 2.0;
+    let bar: f64 = 10.0 * 0.7 + (4.5 * 4.5 - 3.8 * 3.8) / 2.0;
+    let want = 17_520.5 - 2.0 * 0.7 * leg - 1.6 * bar;
+    assert!((want - 17_463.352).abs() < 1e-9, "{want}");
+    let got = volume(&b);
+    assert!((got - want).abs() < 1e-6, "{got} for {want}");
 }
 
 /// A block 30 by 30 by `top` beside one 6 high, their fronts in one plane.

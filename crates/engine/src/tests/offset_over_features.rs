@@ -484,6 +484,33 @@ fn a_chamfer_at_a_walls_foot_keeps_what_stands_beside_a_tube() {
     }
 }
 
+/// #46440: `chamfer-over-a-bored-boss-0.80.0.sc`, saved by SolidCraft 0.80.0 with
+/// `solidcraft-cli run --save`: a block 40 x 30 x 10 with a wall 10 thick and 12 high on its back,
+/// a boss 3 x 3 from z = 9 to 14 at the wall's foot (x from 10, y from -14 to -11), a hole of
+/// radius 0.5 down from the boss's top to z = 5, and a 6 mm chamfer of the wall's foot. The
+/// chamfer's face `z = y + 26` is higher than the boss's top where y > -12 and lower where
+/// y < -12. 0.80.0 filled the hole and cut the boss off, with no message: 16800 + 720 = 17520. The
+/// boss stands out of the face by `14 - (y + 26)` over 3 x 2, adding 6, and the hole, inside the
+/// boss, takes pi 0.25 x 9: the part is 17518.9314. Opened, it is shown as saved; the rebuild says
+/// that it came out differently and keeps it, and Undo shows it.
+#[test]
+fn a_chamfer_0_80_0_made_over_a_bored_boss_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-over-a-bored-boss-0.80.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 16_800.0 + 720.0;
+    assert!((volume_of(&mut s, "Blind") - saved).abs() < 1e-6, "shown as saved: {}", volume_of(&mut s, "Blind"));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Blind") && said.contains("came out differently"), "{said}");
+    assert!((volume_of(&mut s, "Blind") - saved).abs() < 1e-6, "kept: {}", volume_of(&mut s, "Blind"));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let want = saved + 6.0 - PI * 0.25 * 9.0;
+    assert!((want - 17_518.931_4).abs() < 1e-4, "{want}");
+    let got = volume_of(&mut s, "Blind");
+    assert!((got - want).abs() < 1e-6, "rebuilt: {got} against {want}");
+}
+
 /// What of a 6 mm fillet at a wall's foot stands over a circle of radius `r` whose middle is 3 from
 /// the wall: `6 - sqrt(36 - (6 - x)^2)` high at `x` from it, over the circle's chord there, summed
 /// over its half angle.
