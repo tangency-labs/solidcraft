@@ -101,6 +101,18 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "component.design_parameters",
+            reason: "only reads a design's parameters, for the Link Parameters dialog",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "component.link_parameters",
+            reason: "the Link Parameters dialog fills in its expressions; it picks nothing in the viewport",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "select.components",
             reason: "it selects at once, from the component given or the selection",
         })

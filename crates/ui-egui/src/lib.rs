@@ -221,6 +221,7 @@ mod library_places;
 #[cfg(test)]
 mod library_places_tests;
 pub mod link_folders_prompt;
+pub mod link_parameters_dialog;
 mod linked_source;
 pub mod links;
 #[cfg(test)]
@@ -1471,6 +1472,25 @@ pub struct SolveApp {
     pub(crate) cut_faces: cut_face::Finder,
     /// An STL or OBJ file waiting for the unit its coordinates are in (`mesh_units`).
     pub mesh_units: Option<mesh_units::Ask>,
+    /// Which values a link passes, while its dialog is open (`link_parameters_dialog`).
+    pub link_parameters: Option<link_parameters_dialog::Form>,
+    /// A linked design's parameters being read for that dialog.
+    pub link_parameters_reading: Option<link_parameters_dialog::Reading>,
+    /// The Link Parameters dialog whose OK computes beside the window, by its operation
+    /// ([`SolveApp::run_heavy_serial`]): back with the reason when the edit is refused, or as it
+    /// was when it is stopped. It goes with its design's other jobs (`deferred::DocJobs`).
+    pub link_parameters_waiting: Option<(u64, link_parameters_dialog::Form)>,
+    /// The Insert Design dialogs whose OK is inserting, each by its file operation's serial
+    /// (`file_load::Request::serial`): back with the reason when the insert fails, or as it was
+    /// when it is stopped, in the design it was opened in. File operations are the window's, not
+    /// one design's, so these are too, one for each design whose insert is under way.
+    pub link_parameters_inserting: Vec<(u64, link_parameters_dialog::Form)>,
+    /// Insert Design drafts whose insert failed or was stopped, each opened again once its design
+    /// is the one shown and no other of these dialogs is open.
+    pub link_parameters_back: Vec<link_parameters_dialog::Form>,
+    /// What the last value edit's links could not pass, and why (`parameters.change`'s
+    /// `link_warnings`), for the Parameters window.
+    pub link_warnings: Vec<String>,
     /// A STEP, IGES, FreeCAD, Rhino or glTF file waiting for its import options (`import_options`).
     /// Add Drawing Revision's window, while it is open.
     pub revision_dialog: Option<revision_dialog::AddRevision>,
@@ -1486,6 +1506,9 @@ pub struct SolveApp {
     /// Keep its components, as last chosen in Insert Design's panel (`dialogs_insert_design`):
     /// a paste of a copied occurrence brings its design the same way. Off at start; not saved.
     pub(crate) insert_design_keeps_components: bool,
+    /// Ask for its parameters, as last chosen in Insert Design's panel (`dialogs_insert_design`):
+    /// on, a design with user parameters lists them before it comes in. On at start; not saved.
+    pub(crate) insert_design_asks_parameters: bool,
     /// The Plugins menu and the open plugin entry dialog (`plugin_menu`).
     pub(crate) plugin_menu: plugin_menu::State,
     /// Running live plugin screens (`screen@0.1`) and where their faces are.
@@ -2007,6 +2030,12 @@ impl SolveApp {
             quick_measure: Default::default(),
             cut_faces: Default::default(),
             mesh_units: None,
+            link_parameters: None,
+            link_parameters_reading: None,
+            link_parameters_waiting: None,
+            link_parameters_inserting: Vec::new(),
+            link_parameters_back: Vec::new(),
+            link_warnings: Vec::new(),
             revision_dialog: None,
             weld_import: None,
             import_options: None,
@@ -2014,6 +2043,7 @@ impl SolveApp {
             open_picks: Vec::new(),
             insert_design_options: None,
             insert_design_keeps_components: false,
+            insert_design_asks_parameters: true,
             plugin_menu: Default::default(),
             plugin_screens: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -2949,6 +2979,10 @@ impl SolveApp {
         r: Result<Value, String>,
     ) -> Result<Value, String> {
         self.drop_stale_undo(revision);
+        // The design tab the command was given in: one that switches tabs (`view.next_tab`, a
+        // design opened or closed) brings in another design's session, whose revision says
+        // nothing about this one's.
+        let tab = self.docs.active_tab();
         let done = self.command_completed_with_params(id, Some(params), r);
         if done.is_ok()
             && id == "view.navigate"
@@ -2962,6 +2996,20 @@ impl SolveApp {
             self.cam_anim = self.cam_anim.map(|animation| Self::screen_up_turn(animation).about(pivot));
         }
         issue_report::ticket::step_params(self, id, params);
+        // What the last edit's links could not take (a value edit, or any edit that changed what
+        // a link is passed: a feature input, a rename): any later change to the design (Undo,
+        // Update Links, another edit) makes it old news. Going to another tab is no change to
+        // either design: the one shown keeps what its own last edit said.
+        let link_warnings = |v: &Value| -> Vec<String> {
+            v["link_warnings"].as_array().map(|w| w.iter().filter_map(|w| w.as_str().map(str::to_string)).collect()).unwrap_or_default()
+        };
+        if id == "parameters.change"
+            && let Ok(v) = &done
+        {
+            self.link_warnings = link_warnings(v);
+        } else if self.session.revision != revision && self.docs.active_tab() == tab {
+            self.link_warnings = done.as_ref().map(link_warnings).unwrap_or_default();
+        }
         if self.session.revision != revision {
             timeline::stop_playback(self);
         }
@@ -3780,6 +3828,7 @@ impl SolveApp {
                     // that one told what was pasted into the old.
                     self.pastes.clear();
                     self.cancel_computing();
+                    link_parameters_dialog::design_replaced(self);
                     self.tool = None;
                     self.preview.reset();
                     // A design opens at its own Home: its orientation, when it has one.
@@ -7764,6 +7813,8 @@ impl SolveApp {
             } else {
                 dialogs::poll_apply(self, ui.ctx());
             }
+            // Its OK reads the design's parameters and may ask for them before inserting.
+            link_parameters_dialog::show(self, ui.ctx());
             insert_design_options::show(self, ui.ctx());
             network_prompt::show(self, ui.ctx());
             // Quitting waits for an export, then for its answer, clean view or not. The operations
@@ -7879,6 +7930,7 @@ impl SolveApp {
         material_card_review::show(self, ui.ctx());
         recovery_ui::show(self, ui.ctx());
         mesh_units::show(self, ui.ctx());
+        link_parameters_dialog::show(self, ui.ctx());
         plugin_menu::show(self, ui.ctx());
         stand_up::show(self, ui.ctx());
         prefs_notice::show(self, ui.ctx());

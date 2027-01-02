@@ -630,6 +630,8 @@ fn accept_plugin_session(live: &mut Session, computed: Session) -> Result<()> {
     let limits = computed.thickness_limits.clone();
     if changed_by(live, &computed) {
         live.accept_computed(computed)?;
+        // A design the plugin opened is not driven afterwards with the caller's authority.
+        crate::cmd::mark_links_reconciled(live);
         adopt_analysis(live, analysis, limits);
         return Ok(());
     }
@@ -1689,14 +1691,28 @@ impl PluginHost for SolidCraftHost {
         let finish_sequence = s.sketch_finish_sequence;
         let camera_before = s.camera;
         let before = s.doc.clone();
-        // Even implicit font and linked-design reads have no authority from a command grant.
+        // Even implicit font and linked-design reads have no authority from a command grant. The
+        // linked designs an edit drives are read from the folders the user let this plugin read,
+        // and only those (`cmd::reading_links_in`), and they follow the edit here
+        // (`Session::follow_links`): the command runs inside `plugin.run`, whose own follow-up
+        // would read them with the caller's authority.
+        let undoable = crate::find_command(name).is_some_and(|c| c.undoable);
+        let reads = &self.file_read_folders;
         let ui_caller = s.plugin_state.ui_caller.clone();
         let own_grants = s.plugin_state.user.own_grants.clone();
         let link_scope = scope.clone();
         let refused_paths = solidcraft_io::vfs::refused_paths();
         let reply = solidcraft_io::vfs::scoped(Some(scope), || {
-            let _frame = crate::frames::host_call();
-            s.execute(name, params)
+            crate::cmd::reading_links_in(reads, || {
+                let mut reply = {
+                    let _frame = crate::frames::host_call();
+                    s.execute(name, params)?
+                };
+                if undoable && !std::sync::Arc::ptr_eq(&before, &s.doc) {
+                    s.follow_links(&mut reply)?;
+                }
+                Ok::<Value, crate::EngineError>(reply)
+            })
         });
         // Replacing the design clears ambient callers. This component still owns its
         // active transaction and may populate its panels for the newly opened design.

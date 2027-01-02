@@ -357,6 +357,10 @@ fn param_change_needs_settle(s: &Session, names: &[&str]) -> bool {
         return true;
     }
     let doc = &s.doc;
+    // A link that sets its design's parameters is worked out again by the settle alone.
+    if doc.links.values().any(|link| link.parameters_by_name || !link.parameter_expressions.is_empty()) {
+        return true;
+    }
     let has_linked_sketch = doc.features.iter().any(|f| {
         matches!(
             &f.kind,
@@ -473,6 +477,9 @@ pub fn is_taper_dimension(doc: &solidcraft_doc::Document, name: &str) -> bool {
 
 fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.change";
+    // What an earlier edit's driven links did is not this edit's to report.
+    super::take_drive_report();
+    super::forget_kept();
     // The joints as they were before the deferred edits this one evaluates too.
     let issues_before = s.joint_issues_before_a_change();
     let driven = has_driven_params(s);
@@ -489,15 +496,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc_mut().remove_param(n.trim())?;
         s.finish_deferred_edits(Some(&solved))?;
         let mate_warnings = broken_mates(s, &issues_before);
-        return reply(
-            cmd,
-            ParamChanged {
-                body: ParamChangedBody::Deleted { deleted: n.trim().to_string() },
-                param_warnings: Vec::new(),
-                mate_warnings,
-                lost_with_copies: Vec::new(),
-            },
-        );
+        return reply(cmd, changed_reply(ParamChangedBody::Deleted { deleted: n.trim().to_string() }, mate_warnings, Vec::new()));
     }
     let mut name = param_name(cmd, p)?.to_string();
     let warned = WarnedFeature::before(&s.model.results);
@@ -620,6 +619,8 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
             cmd,
             ParamChanged {
                 body: ParamChangedBody::One(Box::new(one)),
+                linked: Vec::new(),
+                link_warnings: Vec::new(),
                 param_warnings: Vec::new(),
                 mate_warnings: Vec::new(),
                 lost_with_copies: Vec::new(),
@@ -651,7 +652,14 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mate_warnings = broken_mates(s, &issues_before);
     let lost_with_copies = lost_with_pattern_copies(s, &patterned);
-    reply(cmd, ParamChanged { body: ParamChangedBody::One(Box::new(one)), param_warnings: Vec::new(), mate_warnings, lost_with_copies })
+    reply(cmd, changed_reply(ParamChangedBody::One(Box::new(one)), mate_warnings, lost_with_copies))
+}
+
+/// A `parameters.change` reply, with the linked components the edit drove, the joints it broke and
+/// what it lost with pattern copies.
+fn changed_reply(body: ParamChangedBody, mate_warnings: Vec<String>, lost_with_copies: Vec<LostWithCopy>) -> ParamChanged {
+    let (linked, link_warnings) = super::take_drive_report();
+    ParamChanged { body, linked, link_warnings, param_warnings: Vec::new(), mate_warnings, lost_with_copies }
 }
 
 /// A negative value on a sided distance dimension flips the free side to the opposite side of its
@@ -991,7 +999,17 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
         let changed = list.iter().map(|(n, _)| (n.clone(), vals.get(n).map(|v| expr::round_reported(expr::reported_value(*v))))).collect();
         s.defer_param_edit();
         let body = ParamChangedBody::Many { changed, recomputed: 0, restored: 0, errors: Vec::new(), warnings: Vec::new(), switched };
-        return reply(cmd, ParamChanged { body, param_warnings: Vec::new(), mate_warnings: Vec::new(), lost_with_copies: Vec::new() });
+        return reply(
+            cmd,
+            ParamChanged {
+                body,
+                linked: Vec::new(),
+                link_warnings: Vec::new(),
+                param_warnings: Vec::new(),
+                mate_warnings: Vec::new(),
+                lost_with_copies: Vec::new(),
+            },
+        );
     }
     s.finish_deferred_edits(Some(solved))?;
     let live_driven = s.model.state().driven_params();
@@ -1008,7 +1026,7 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
     };
     let mate_warnings = broken_mates(s, issues_before);
     let lost_with_copies = lost_with_pattern_copies(s, &patterned);
-    reply(cmd, ParamChanged { body, param_warnings: Vec::new(), mate_warnings, lost_with_copies })
+    reply(cmd, changed_reply(body, mate_warnings, lost_with_copies))
 }
 
 /// A line for each joint that held before the value edit and does not now: one the solve now

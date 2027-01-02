@@ -283,6 +283,7 @@ pub struct DocJobs {
     weld_ahead: crate::weld_drag::Ahead,
     start_after_roll: Option<(String, Option<u64>)>,
     delete_check: Option<DeleteCheck>,
+    link_parameters_waiting: Option<(u64, crate::link_parameters_dialog::Form)>,
     dim_waiting: Vec<crate::dim_view::Waiting>,
     breaking_links: Vec<crate::break_links::BreakLinks>,
     pastes: Vec<crate::paste_job::Paste>,
@@ -466,6 +467,7 @@ impl SolveApp {
             weld_ahead: std::mem::replace(&mut self.weld_ahead, incoming.weld_ahead),
             start_after_roll: std::mem::replace(&mut self.start_after_roll, incoming.start_after_roll),
             delete_check: std::mem::replace(&mut self.delete_check, incoming.delete_check),
+            link_parameters_waiting: std::mem::replace(&mut self.link_parameters_waiting, incoming.link_parameters_waiting),
             dim_waiting: std::mem::replace(&mut self.dim_waiting, incoming.dim_waiting),
             breaking_links: std::mem::replace(&mut self.breaking_links, incoming.breaking_links),
             pastes: std::mem::replace(&mut self.pastes, incoming.pastes),
@@ -530,6 +532,19 @@ impl SolveApp {
     /// its outcome then shows as any command's does (an error in the status line).
     pub fn run_heavy(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.run_heavy_as(id, params, crate::operations::serial())
+    }
+
+    /// [`Self::run_heavy`], and which operation it is: while [`Self::heavy_pending`] says it is
+    /// under way, its `Ok` says only that it was taken on.
+    pub(crate) fn run_heavy_serial(&mut self, id: &str, params: Value) -> (u64, Result<Value, String>) {
+        let serial = crate::operations::serial();
+        (serial, self.run_heavy_as(id, params, serial))
+    }
+
+    /// Whether the history command `serial` ([`Self::run_heavy_serial`]) still computes or waits
+    /// its turn.
+    pub(crate) fn heavy_pending(&self, serial: u64) -> bool {
+        self.deferred.as_ref().is_some_and(|d| d.serial == serial) || self.deferred_queue.iter().any(|(_, _, s)| *s == serial)
     }
 
     /// [`Self::run_heavy`], as the operation `serial` (the operations panel's row).
@@ -598,6 +613,7 @@ impl SolveApp {
                     Err(e) => crate::operations::Outcome::Failed(crate::friendly_error(id, e)),
                 };
                 crate::operations::ended(self, &format!("history:{serial}"), outcome);
+                crate::link_parameters_dialog::heavy_ended(self, serial, r.as_ref().err());
                 r
             }
         }
@@ -1008,14 +1024,16 @@ impl SolveApp {
                     {
                         crate::context_menu::remove_history_report(self, out);
                     }
-                    let outcome = match r {
+                    let outcome = match &r {
                         Ok(_) => crate::operations::Outcome::Done,
-                        Err(e) => crate::operations::Outcome::Failed(crate::friendly_error(&id, &e)),
+                        Err(e) => crate::operations::Outcome::Failed(crate::friendly_error(&id, e)),
                     };
                     crate::operations::ended(self, &key, outcome);
+                    crate::link_parameters_dialog::heavy_ended(self, job.serial, r.as_ref().err());
                 } else {
                     // A later one of the same kind does it (where the marker ends is all that counts).
                     crate::operations::ended(self, &key, crate::operations::Outcome::Done);
+                    crate::link_parameters_dialog::heavy_ended(self, job.serial, None);
                 }
             }
         }
