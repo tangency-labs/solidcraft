@@ -923,8 +923,11 @@ fn bend_corners(bent: &[BendEdge], near: impl Fn(Vec3, Vec3) -> bool) -> Vec<Ben
 /// A tear at corner `k`, where a rip parts the bends' other panels: each bend's ends there, on
 /// its `a` and `b` sides, and the tear. On the panel the bends share, the bend ends where their
 /// tangent lines cross; on its other panel, where that panel's material, cut back by the rip,
-/// meets its tangent line; and between, it runs tight against the rip's plane. `None` at an open
-/// corner, where no rip parts the two panels.
+/// meets its tangent line; and between, it runs tight against the plane the two bends meet in
+/// (the one halving the corner through the crossing of their tangent lines, where they have one
+/// radius and turn alike; else the rip's plane). `None` at an open corner, where no rip parts the
+/// two panels. With them, where the bends' tangent lines cross on the panel they share, in its
+/// chart, when they meet in the plane halving the corner: the tear should part the flat up to it.
 #[allow(clippy::too_many_arguments)]
 fn tear(
     bent: &[BendEdge],
@@ -934,7 +937,7 @@ fn tear(
     k: &BendCorner,
     t: f64,
     near: impl Fn(Vec3, Vec3) -> bool,
-) -> std::result::Result<Option<[(f64, f64, Relief); 2]>, String> {
+) -> std::result::Result<Option<([(f64, f64, Relief); 2], Option<Vec2>)>, String> {
     let [(i, _), (j, _)] = k.ends;
     let (Some(bi), Some(bj)) = (bent.get(i), bent.get(j)) else { return Ok(None) };
     let (Some(wi), Some(wj)) = (bi.other(k.panel), bj.other(k.panel)) else { return Ok(None) };
@@ -953,8 +956,22 @@ fn tear(
     };
     let turn = if end == 0 { rip.turns.first() } else { rip.turns.last() };
     let cut = rip.lap.cuts(turn.copied().unwrap_or_default(), t);
+    // Bends of one radius that turn alike meet in the plane square to the panel they share that
+    // halves the corner between their tangent lines there, through their crossing (#43188): the
+    // rip's plane, halfway between their walls, misses that crossing where the bends turn by
+    // different angles. Its normal toward each bend's own side, and a point of it.
+    let halving = match (bi.on(k.panel), bj.on(k.panel), places.get(k.panel)) {
+        (Some(ai), Some(aj), Some(place)) if bi.toward == bj.toward && (bi.radius - bj.radius).abs() <= 1e-9 * bi.radius.abs().max(1.0) => {
+            let out = |(at, side): (Anchor, f64)| at.dir.perp() * -side;
+            cad_geom::sheet_tear::corner_halving_plane(bi.tangent(ai), out(ai), bj.tangent(aj), out(aj)).map(|(c, n)| {
+                let normal = place.vector(n.extend(0.0));
+                ([normal, -normal], place.point(c.extend(0.0)), c)
+            })
+        }
+        _ => None,
+    };
     let mut out = [(0.0, 0.0, Relief::None); 2];
-    for ((slot, (b, wall)), corner_at) in out.iter_mut().zip([(bi, wi), (bj, wj)]).zip(k.at) {
+    for (n, ((slot, (b, wall)), corner_at)) in out.iter_mut().zip([(bi, wi), (bj, wj)]).zip(k.at).enumerate() {
         // The wall's edge at the corner, cut back into its material (on the left of the rip's
         // way on its `a` panel, on the right on its `b` one), and the bend's tangent line on the
         // wall.
@@ -963,14 +980,17 @@ fn tear(
         let Some(wall_at) = cad_geom::sheet_tear::rip_tangent_at(wall.0.origin, wall.0.dir, b.tangent(wall).0, point, way, back) else {
             return Err("a bend runs along the rip".into());
         };
-        // The rip's plane through the corner, toward the bend's own wall, in the bend's frame
-        // at its `a` anchor.
-        let own = if joint.a.panel == wall.0.panel { m } else { -m };
-        let Some((normal, offset)) = anchor_plane(places, b.a, own, k.v) else { return Err("a bend's panel has no place".into()) };
+        // The plane halving the corner, else the rip's plane through the corner, toward the
+        // bend's own side, in the bend's frame at its `a` anchor.
+        let (own, through) = match halving {
+            Some((normals, point, _)) => (normals.get(n).copied().unwrap_or(m), point),
+            None => (if joint.a.panel == wall.0.panel { m } else { -m }, k.v),
+        };
+        let Some((normal, offset)) = anchor_plane(places, b.a, own, through) else { return Err("a bend's panel has no place".into()) };
         let (near_at, far_at) = if b.a.panel == k.panel { (corner_at, wall_at) } else { (wall_at, corner_at) };
         *slot = (near_at, far_at, Relief::Tear { normal, offset });
     }
-    Ok(Some(out))
+    Ok(Some((out, halving.map(|(_, _, c)| c))))
 }
 
 /// Tears bend `b`'s end `e` (0 at its start, 1 at its length) tight against the rip plane that
@@ -3588,7 +3608,8 @@ fn read_surfaces(
     // A body that is sheet metal already is read as it stands: only a conversion ends its bends by
     // its panels.
     let panel_clearance = panel_clearance && !recognizing;
-    let mut notes = settle(&mut model, &places, &reliefs, panel_clearance, &|_| None, &|_| None, &|_, _| false, tol, &at, &mut Vec::new())?;
+    let mut notes =
+        settle(&mut model, &places, &reliefs, panel_clearance, &|_| None, &|_| None, &|_, _| false, tol, &at, &mut Vec::new(), &mut Vec::new())?;
     notes.extend(coverage_notes);
     notes.extend(joined_note);
     // Where walls round an opening were cut on its corners' diagonals, say so.
@@ -4263,7 +4284,9 @@ fn cut_opening_corners(model: &mut Sheet, panel_origins: &mut [RegionOrigins], g
 /// in whichever panel runs on past the end. A bend's edge is its
 /// anchors' first [`Bend::length`], so a sheet settled again ends its bends where it did; the
 /// corners are the sheet's again. Why any relief asked for was not cut comes back; `at` names a
-/// point in what is said.
+/// point in what is said. Each torn corner whose bends meet in the plane halving it adds to
+/// `crossings` the panel they share, where their tangent lines cross in its chart, and the corner.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn settle(
     sheet: &mut Sheet,
     places: &[Rigid3],
@@ -4275,6 +4298,7 @@ pub(crate) fn settle(
     tol: f64,
     at: &dyn Fn(Vec3) -> String,
     torn: &mut Vec<(usize, usize, bool)>,
+    crossings: &mut Vec<(usize, Vec2, Vec3)>,
 ) -> Result<Vec<String>> {
     let t = sheet.thickness;
     let (bent, rips) = in_space(sheet, places);
@@ -4342,7 +4366,12 @@ pub(crate) fn settle(
         let (relief, size) = chosen(joints).unwrap_or((reliefs.corner, reliefs.corner_size));
         let values = match relief {
             CornerRelief::Tear => match tear(&bent, &sheet.joints, &rips, places, k, t, near) {
-                Ok(Some(torn)) => torn,
+                Ok(Some((torn, crossing))) => {
+                    if let Some(c) = crossing {
+                        crossings.push((k.panel, c, k.v));
+                    }
+                    torn
+                }
                 Ok(None) => notched(),
                 Err(why) => {
                     notes.push(format!("the corner at {} keeps its notch: {why}", at(k.v)));
@@ -4507,6 +4536,27 @@ pub(crate) fn settle(
     }
     sheet.corners = corners;
     Ok(notes)
+}
+
+/// The torn corners whose tear stops short of where their bends start in the flat (#43188): the
+/// flat's material `regions` lies all round that point, `crossings` as [`settle`] gives them,
+/// laid out by `dev`. A wall of one bend, at angles far apart or a small gap, runs into the
+/// other bend there and holds the two together; a larger gap parts them.
+fn torn_short(dev: &Development, regions: &[Region2], crossings: &[(usize, Vec2, Vec3)]) -> Vec<String> {
+    use solidcraft_geom::{Region2Geom, Seg2Geom};
+    let reach = regions.iter().map(|r| crate::sheet_surface_cuts::loop_box(&r.outer).size().len()).fold(1.0, f64::max);
+    let tol = (reach * 1e-6).max(1e-6);
+    crossings
+        .iter()
+        .filter(|(panel, c, _)| {
+            let Some(p) = dev.placements.get(*panel).copied().flatten().map(|place| place.point(*c)) else { return false };
+            let clear = regions.iter().flat_map(|r| r.loops()).flat_map(|l| l.segs.iter()).all(|s| s.distance_to(p) > tol);
+            clear && regions.iter().any(|r| r.contains(p))
+        })
+        .map(|(_, _, v)| {
+            format!("the corner at {} is torn, but its bends stay joined in the flat short of where they start: a larger gap parts them", at(*v))
+        })
+        .collect()
 }
 
 /// How far past its own outline the flat may carry a panel that a lap runs past its edge, in
@@ -6942,7 +6992,7 @@ impl SurfaceSheet {
             let name = self.sheet.panels.get(panel).map_or("", |p| p.name.as_str());
             return err(format!("the sheet closes a ring of bends and seams at {name}: cut one of the ring's joints open"));
         }
-        self.settle(&dev)?;
+        let crossings = self.settle(&dev)?;
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
         let unrelieved = self.unrelieved(&dev)?;
         self.notes.extend(unrelieved);
@@ -6960,6 +7010,7 @@ impl SurfaceSheet {
         let cuts = crate::sheet_surface::refuse_overlaps(&self.sheet, &self.junctions, &dev, &pieces, &mut work)?;
         let regions = crate::sheet_surface::join_pieces(&pieces, &mut work)?;
         let over = crate::sheet_surface::lies_over_itself(&dev, &pieces, &regions);
+        self.notes.extend(torn_short(&dev, &regions, &crossings));
         self.check_countersinks(&dev, &pieces)?;
         // An edit can enlarge a hole without replacing the original cut in
         // sheet.cuts. Replay its drill only while some of its rim survives.
@@ -7517,8 +7568,8 @@ impl SurfaceSheet {
     }
 
     /// Settles where the sheet's bends end (see [`settle`]), from where its development `dev`
-    /// folds its panels.
-    pub(crate) fn settle(&mut self, dev: &Development) -> Result<()> {
+    /// folds its panels. Where the torn corners' bends start, as [`settle`] gives them.
+    pub(crate) fn settle(&mut self, dev: &Development) -> Result<Vec<(usize, Vec2, Vec3)>> {
         let folded = fold_onto(&self.sheet, dev, &self.places)?;
         let places: Vec<Rigid3> =
             folded.places.iter().copied().collect::<Option<_>>().ok_or_else(|| DocError::Invalid("a panel of the sheet has no place".into()))?;
@@ -7538,11 +7589,12 @@ impl SurfaceSheet {
         let shaped = move |joint: usize| shapes.iter().rev().find(|(j, _)| *j == joint).map(|(_, shape)| *shape);
         let junctions = self.junctions.clone();
         let butt = move |joint: usize, at_end: bool| butts(&junctions, joint, at_end);
-        let mut torn = Vec::new();
+        let (mut torn, mut crossings) = (Vec::new(), Vec::new());
         let (reliefs, clearance, tol) = (&self.reliefs, self.panel_clearance, (reach * 1e-6).max(1e-6));
-        self.notes = settle(&mut self.sheet, &places, reliefs, clearance, &chosen, &shaped, &butt, tol, &at, &mut torn)?;
+        self.notes = settle(&mut self.sheet, &places, reliefs, clearance, &chosen, &shaped, &butt, tol, &at, &mut torn, &mut crossings)?;
         self.torn = torn;
-        self.settle_leaning()
+        self.settle_leaning()?;
+        Ok(crossings)
     }
 
     /// The bend ends where a profile flange's side leans across the bend, as [`settle`] left them.
@@ -9401,7 +9453,7 @@ mod settled_again_tests {
     /// Settles `sheet` and gives where its bend ends, along its `a` anchor.
     fn settled(sheet: &mut Sheet, places: &[Rigid3], gap: f64) -> f64 {
         let reliefs = Reliefs { gap, corner: CornerRelief::Notch, corner_size: 8.0, width: 2.0, depth: 1.0, shape: BendReliefShape::Rectangular };
-        settle(sheet, places, &reliefs, true, &|_| None, &|_| None, &|_, _| false, 1e-6, &|_| String::new(), &mut Vec::new())
+        settle(sheet, places, &reliefs, true, &|_| None, &|_| None, &|_, _| false, 1e-6, &|_| String::new(), &mut Vec::new(), &mut Vec::new())
             .unwrap_or_else(|e| panic!("{e}"));
         match sheet.joints.first().map(|j| &j.kind) {
             Some(JointKind::Bend(bend)) => bend.ends.near.1,
