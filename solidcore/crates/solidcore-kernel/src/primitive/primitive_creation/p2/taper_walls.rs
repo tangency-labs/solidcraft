@@ -37,6 +37,7 @@
 //! | `lines_and_arcs`              | `sm_DraftLinesAndArcs`                |
 //! | `curvature_keeping_walls`     | `sm_CreateCurvatureKeepingWalls`      |
 //! | `circle_closing_at_apex`      | none (#22149)                         |
+//! | `ends_run_along`              | none (#46910)                         |
 //!
 //! The method (from the fork): each profile curve's wall is the surface its draft
 //! sweeps, a line's plane or an arc's cone, ruled from the curve to its offset at the
@@ -1118,6 +1119,52 @@ pub(super) fn lines_and_arcs(
         }
     }
     Ok(true)
+}
+
+/// Whether the walls of `composite`, a part of a closed profile, run along `rest`, the curves of
+/// the profile left out of it, once they are continued past its ends: the middle of each is
+/// within `reach` of the line or circle of `composite`'s first curve or of its last. `inputs`
+/// and `tol` as for [`lines_and_arcs`]; `false` where one of the two is neither a line nor an
+/// arc.
+pub(super) fn ends_run_along(
+    k: &Kernel,
+    composite: &CompositeCurve,
+    inputs: &[Curve],
+    tol: f64,
+    rest: &[BSplineCurve],
+    reach: f64,
+) -> Result<bool> {
+    let curves = composite.canonical().curves;
+    let (Some(&first), Some(&last)) = (curves.first(), curves.last()) else {
+        return Ok(false);
+    };
+    let (Some(first_input), Some(last_input)) = (
+        draft_input(k, first, inputs, tol)?,
+        draft_input(k, last, inputs, tol)?,
+    ) else {
+        return Ok(false);
+    };
+    for curve in rest {
+        let middle = curve.evaluate_point(curve.natural_interval().mid())?;
+        if off_continued(k, first, first_input, middle)? > reach
+            && off_continued(k, last, last_input, middle)? > reach
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// How far `q` is from the whole line or circle that the profile's segment `c` is a part of,
+/// `input` its [`draft_input`].
+fn off_continued(k: &Kernel, c: &Curve, input: &Curve, q: Point3) -> Result<f64> {
+    if let CurveKind::Ellipse(circle) = input.kind() {
+        let from_center = q.distance(circle.position().origin());
+        return Ok((from_center - circle.radius()).abs());
+    }
+    let ends = c.ends(k)?;
+    let dir = (ends.end - ends.start).unitize()?;
+    Ok((q - ends.start).cross(dir).length())
 }
 
 /// A refusal of `reason` at `corner`.

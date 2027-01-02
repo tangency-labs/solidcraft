@@ -33,11 +33,12 @@
 //! upstream's edge is the rail, 120 rational cubic spans per quarter of a drafted ellipse);
 //! the face is otherwise made as `CreateFaceFromSurface` makes it.
 //! A profile with two or more joints wider than the same-point tolerance is connected within
-//! the tolerance it was chained with (#46910; upstream builds walls on one part of it only).
+//! the tolerance it was chained with (#46910), unless the walls upstream builds, on one part of
+//! it only, can close without the rest.
 
 use super::taper_walls::{
-    circle_closing_at_apex, curvature_keeping_walls, has_corner, lines_and_arcs, ClosingPart,
-    CornerRefusal, TaperCornerRefusal, WallClosing, WallsInput,
+    circle_closing_at_apex, curvature_keeping_walls, ends_run_along, has_corner, lines_and_arcs,
+    ClosingPart, CornerRefusal, TaperCornerRefusal, WallClosing, WallsInput,
 };
 use super::{as_bspline, PrimitiveCreationAccess};
 use crate::curve::composite_curve::{
@@ -63,6 +64,7 @@ use crate::primitive::primitive_creation::p3::{
     ruled_wall_from_offset, OffsetRuleOptions, RuledWall,
 };
 use crate::surface::surface::Surface;
+use crate::topology::brep::p5::widest_stitch_tolerance;
 use crate::topology::{BrepId, RegionId};
 
 const OP: &str = "primitive::primitive_creation::p2::taper";
@@ -137,19 +139,40 @@ fn sync_generators(composite: &mut CompositeCurve, generators: &[BSplineCurve]) 
     }
 }
 
-/// How many joints of the closed chain `split`, its last curve's with its first included, are
-/// at least `tol` wide.
-fn joints_apart(split: &[BSplineCurve], tol: f64) -> Result<usize> {
+/// The composite curve of the first of the split curves `split` and those connected to it, ends
+/// within `tol` of each other taken for one point.
+fn first_composite(k: &Kernel, split: &[BSplineCurve], tol: f64) -> Result<CompositeCurve> {
+    let curves = split.iter().map(|c| Curve::from(c.clone())).collect();
+    let built = CompositeCurve::build_composites_from_curves(k, curves, tol, 0.0)?;
+    built.composites.into_iter().next().ok_or_else(|| {
+        SolidError::primitive(
+            OP,
+            PrimitiveFailure::ProfileNotOneComposite { composites: 0 },
+        )
+    })
+}
+
+/// Where two or more joints of the closed chain `split`, its last curve's with its first
+/// included, are at least `tol` wide, the run of curves between two of them that its first curve
+/// is in: how far apart its ends are, and the curves left out of it.
+fn outside_first_run(split: &[BSplineCurve], tol: f64) -> Result<Option<(f64, &[BSplineCurve])>> {
     let ends = split
         .iter()
         .map(BSplineCurve::ends)
         .collect::<Result<Vec<_>>>()?;
     let following = ends.iter().cycle().skip(1);
-    Ok(ends
+    let apart: Vec<_> = ends
         .iter()
         .zip(following)
-        .filter(|(curve, next)| curve.end.distance(next.start) >= tol)
-        .count())
+        .enumerate()
+        .filter(|(_, (curve, next))| curve.end.distance(next.start) >= tol)
+        .collect();
+    Ok(match apart.as_slice() {
+        [(last, (curve, _)), .., (before, (_, next))] => split
+            .get(last + 1..=*before)
+            .map(|rest| (curve.end.distance(next.start), rest)),
+        _ => None,
+    })
 }
 
 /// One ruled surface between an offset curve and its generating curve
@@ -452,30 +475,29 @@ fn taper(
         )?);
     }
 
+    // connect the split curves into composite curves, and expect one
+    let mut composite = first_composite(a.kernel(brep)?, &split, same_point_tol)?;
     // Not upstream (#46910): a single joint at least the same-point tolerance wide is where the
-    // composite curve begins and ends. Two or more cut the profile into several composite
-    // curves, of which only the first gets walls, so the curves are then connected within the
-    // tolerance they were chained with. They keep their ends: stitching the walls closes the
-    // gaps, as it does the single one.
-    let joint_tol = if joints_apart(&split, same_point_tol)? > 1 {
-        2.0 * zone_tol
-    } else {
-        same_point_tol
-    };
-    // connect the split curves into composite curves
-    let built = CompositeCurve::build_composites_from_curves(
-        a.kernel(brep)?,
-        split.iter().map(|c| Curve::from(c.clone())).collect(),
-        joint_tol,
-        0.0,
-    )?;
-    // expect one composite curve
-    let mut composite = built.composites.into_iter().next().ok_or_else(|| {
-        SolidError::primitive(
-            OP,
-            PrimitiveFailure::ProfileNotOneComposite { composites: 0 },
-        )
-    })?;
+    // composite curve begins and ends. Two or more cut the profile into several, of which only
+    // the first gets walls. Those can close without the rest in two cases, left as they are:
+    // where the ends of the first are within the widest tolerance the result is stitched with,
+    // and where it is lines and arcs with a corner, so that its walls are continued, and they
+    // run along the curves left out within that tolerance (pieces of one side). Otherwise the
+    // curves are connected within the tolerance they were chained with. They keep their ends:
+    // stitching the walls closes the gaps, as it does the single one.
+    if let Some((open_by, rest)) = outside_first_run(&split, same_point_tol)? {
+        let k = a.kernel(brep)?;
+        let reach = widest_stitch_tolerance(brep_tol);
+        let covers_rest = matches!(
+            corner,
+            OffsetCornerType::CurveExtension | OffsetCornerType::LinearExtension
+        ) && has_corner(k, &composite, *normal)
+            && lines_and_arcs(k, &composite, &input, brep_tol)?
+            && ends_run_along(k, &composite, &input, brep_tol, rest, reach)?;
+        if open_by > reach && !covers_rest {
+            composite = first_composite(k, &split, 2.0 * zone_tol)?;
+        }
+    }
     let mut generators = Vec::with_capacity(composite.segments().len());
     for segment in composite.segments() {
         generators.push(

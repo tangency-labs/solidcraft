@@ -3528,6 +3528,17 @@ pub fn initial_stitch_tolerance(brep_tolerance: f64, requested: f64) -> f64 {
     }
 }
 
+/// How much wider than its first pass, at the default tolerance, [`stitch_and_orient`]'s
+/// second is.
+const SECOND_PASS: f64 = 20.0;
+
+/// The widest tolerance [`stitch_and_orient`] stitches a B-rep of tolerance `brep_tolerance`
+/// with at its default options, its second pass's: an open edge shorter than that is squeezed
+/// out, and open edges farther apart stay open.
+pub(crate) fn widest_stitch_tolerance(brep_tolerance: f64) -> f64 {
+    SECOND_PASS * initial_stitch_tolerance(brep_tolerance, 0.0)
+}
+
 /// Stitches twice if needed, then orients surfaces. Upstream ignores the stitch and
 /// orientation statuses; they are passed on here, as the fork does (60a8a51, WR-658), so
 /// a failed first stitch pass returns before the second pass and the orientation.
@@ -3795,7 +3806,7 @@ fn stitch_and_orient_searching(
     }
     if second_pass && lamina > 1 {
         tolerance = if options.stitch_tolerance <= 0.0 {
-            tolerance * 20.0
+            tolerance * SECOND_PASS
         } else {
             tolerance * 10.0
         };
@@ -3857,7 +3868,7 @@ pub(crate) fn stitch_and_orient_notified(
     )?;
     if lamina > 1 {
         tolerance = if options.stitch_tolerance <= 0.0 {
-            tolerance * 20.0
+            tolerance * SECOND_PASS
         } else {
             tolerance * 10.0
         };
@@ -4022,7 +4033,7 @@ fn stitch_and_orient_reported_inner(
     )?;
     if lamina > 1 {
         tolerance = if options.stitch_tolerance <= 0.0 {
-            tolerance * 20.0
+            tolerance * SECOND_PASS
         } else {
             tolerance * 10.0
         };
