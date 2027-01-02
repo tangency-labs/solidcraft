@@ -1640,6 +1640,10 @@ impl Ready {
                     NotDragged::BetweenEnds => "the dimension line cannot be placed between the measured ends. Place it past an end.",
                     NotDragged::WithinSet => "a set's lines stand outside what it measures: drag past its outermost point on one side",
                     NotDragged::TextWaits => TEXT_WAITS,
+                    NotDragged::VertexTooFar => {
+                        "the two lines are nearly parallel: they meet more than 5000 mm away on paper, too far for an angle's arc. \
+                         Dimension the distance between their ends instead."
+                    }
                 };
                 bad(self.cmd, words)
             })
