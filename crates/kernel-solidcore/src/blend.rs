@@ -209,7 +209,7 @@ pub(crate) fn fillet_g2_removing(body: &Body, edges: &[Vec3], radius: f64) -> Re
             let b = or_carried_on(plain, body, edges, radius, |carried| straight(carried, one(carried)?))?;
             Ok((b, gone))
         };
-        then_past_split_faces(|| then_at_end_rims(&build))
+        then_past_split_faces(|| then_at_end_rims(build))
     };
     let sized = |radius: f64| crate::blend_smlib::fillet_g2_removing(body, edges, radius).map(drop);
     let named = |e| naming_a_size(e, ("radius", radius), sized, |radius| tried(body, radius).map(drop));
