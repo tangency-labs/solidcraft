@@ -132,6 +132,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     crate::dialogs_check_body::registration,
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "form.prototype.fit_circle",
+            reason: "takes the edges of the loop and the diameter as parameters, from the Edit Form panel or a script",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "motion.motor_check",
             reason: "checks the motors of a motion run against the numbers it is given and changes nothing in the design",
         })

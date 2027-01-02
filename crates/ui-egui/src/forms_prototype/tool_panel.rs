@@ -2,6 +2,7 @@
 use super::*;
 
 mod bridge_panel;
+mod circle_panel;
 mod circular_panel;
 mod curve_panel;
 mod face_points_panel;
@@ -29,6 +30,7 @@ pub(super) enum Mode {
     EraseFill,
     Extrude,
     Fill,
+    FitCircle,
     Flatten,
     Inset,
     Interpolate,
@@ -58,6 +60,7 @@ impl Mode {
             Self::EraseFill => "forms.prototype.erase_and_fill",
             Self::Extrude => "cmd.form.extrude",
             Self::Fill => "forms.prototype.fill_hole",
+            Self::FitCircle => "forms.fit_circle.title",
             Self::Flatten => "forms.prototype.flatten",
             Self::Inset => "forms.inset.inset_faces",
             Self::Interpolate => "forms.interpolate.interpolate",
@@ -136,6 +139,7 @@ pub(super) struct State {
     slide: Option<slide_panel::Inputs>,
     smooth: Option<smooth_panel::Inputs>,
     curve: Option<curve_panel::Inputs>,
+    circle: Option<circle_panel::Inputs>,
     /// Add face's picked points, in order around the new face.
     face_points: Vec<usize>,
     bridge: Option<bridge_panel::Inputs>,
@@ -235,11 +239,14 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
         return Some("forms.prototype.reattach_before_tool");
     }
     if form.profile.is_some()
-        && !matches!(mode, Some(Mode::Surface | Mode::EditCurve | Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull | Mode::SlideEdge))
+        && !matches!(
+            mode,
+            Some(Mode::Surface | Mode::EditCurve | Mode::FitCircle | Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull | Mode::SlideEdge)
+        )
     {
         return Some("forms.prototype.surface_fixed_grid");
     }
-    if form.matching.is_some() && mode == Some(Mode::Interpolate) {
+    if form.matching.is_some() && matches!(mode, Some(Mode::Interpolate | Mode::FitCircle)) {
         return Some("forms.symmetry.detach_match");
     }
     if form.hierarchy.as_ref().is_some_and(|h| h.has_quad_cap()) && matches!(mode, Some(Mode::Bridge | Mode::Match)) {
@@ -331,13 +338,16 @@ pub(super) fn unavailable(app: &SolveApp, mode: Mode) -> Option<&'static str> {
             return Some("forms.symmetry.detach_match");
         }
     }
-    if matches!(mode, Mode::EditCurve | Mode::Flatten | Mode::Interpolate | Mode::Smooth | Mode::Straighten | Mode::Pull)
+    if matches!(mode, Mode::EditCurve | Mode::FitCircle | Mode::Flatten | Mode::Interpolate | Mode::Smooth | Mode::Straighten | Mode::Pull)
         && surface::cap_selected(app)
     {
         return Some("forms.fill.cap_rim_editing");
     }
     if mode == Mode::EditCurve && curve_panel::Inputs::new(form, &tool_selection(app, mode).0).is_none() {
         return Some("forms.edit_curve.select_chain");
+    }
+    if mode == Mode::FitCircle && circle_panel::Inputs::new(form, &tool_selection(app, mode).0).is_none() {
+        return Some("forms.fit_circle.select_loop");
     }
     if mode == Mode::Fill
         && form.hierarchy.is_some()
@@ -613,6 +623,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         slide,
         smooth,
         curve: (mode == Mode::EditCurve).then(|| curve_panel::Inputs::new(form, &edges)).flatten(),
+        circle: (mode == Mode::FitCircle).then(|| circle_panel::Inputs::new(form, &edges)).flatten(),
         face_points: Vec::new(),
         bridge: (mode == Mode::Bridge).then(|| bridge_panel::Inputs::new(&first_openings, &edges, local_bridge)),
         inset_each: false,
@@ -715,6 +726,9 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     }
     if state.mode == Mode::EditCurve {
         return curve_panel::params(app, state);
+    }
+    if state.mode == Mode::FitCircle {
+        return circle_panel::params(app, state);
     }
     if state.mode == Mode::AddFace {
         return face_points_panel::params(state);
@@ -1028,6 +1042,9 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     }
     if state.mode == Mode::EditCurve {
         curve_panel::show(app, ui, state);
+    }
+    if state.mode == Mode::FitCircle {
+        circle_panel::show(app, ui, state);
     }
     if state.mode == Mode::AddFace {
         face_points_panel::show(app, ui, state);
@@ -1468,9 +1485,9 @@ fn update_request(state: &mut State, request: Result<serde_json::Value, String>,
     }
 }
 /// What a preview's reply tells about the tool's result, for the tools that show it: Pull,
-/// Interpolate, Merge Edge and Weld's result, the curve of Edit by Curve.
+/// Interpolate, Merge Edge and Weld's result, the curve of Edit by Curve, the circle of Fit to circle.
 fn told(reply: &serde_json::Value) -> Option<serde_json::Value> {
-    ["pull", "interpolate", "merge_edge", "weld", "edit_curve"].into_iter().find_map(|key| reply.get(key).cloned())
+    ["pull", "interpolate", "merge_edge", "weld", "edit_curve", "fit_circle"].into_iter().find_map(|key| reply.get(key).cloned())
 }
 /// The report of the preview on screen; none while its inputs are not the panel's.
 fn shown_report(state: &State) -> Option<&serde_json::Value> {

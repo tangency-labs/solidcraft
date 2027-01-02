@@ -16,6 +16,7 @@ pub mod inset;
 pub mod interpolate;
 pub mod projection;
 pub mod pull;
+pub mod ring_circle;
 pub mod slide;
 pub mod smooth;
 
