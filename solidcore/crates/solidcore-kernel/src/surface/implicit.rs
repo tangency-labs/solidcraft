@@ -2663,6 +2663,13 @@ pub enum ClassSurface {
         /// cancel to far below their rounding where its axis point `p` lies far along the axis
         /// from the round (#23148).
         sizes: Box<[QuadricSizes; 2]>,
+        /// How far the spine may be from the offsets besides rounding: 0 for a class whose
+        /// spine the offsets give, the class's tolerance for a conic pair (#44203). Two
+        /// quadrics have a pair of plane conics in common only where they touch a common ball
+        /// exactly. Supports read from a body do so within its tolerance, so the spine is the
+        /// one offset's own conic, near the other offset and not on it. The net may be as far
+        /// from the canal surface about that spine.
+        within: f64,
         /// The ball's radius.
         radius: f64,
     },
@@ -2719,15 +2726,16 @@ pub fn check_exact_net(k: &Kernel, net: &Surface, check: &ExactNetCheck) -> Resu
             map,
             offsets,
             sizes,
+            within,
             radius,
         } => {
-            if !spine_on_offsets(spine, offsets, **sizes)? {
+            if !spine_on_offsets(spine, offsets, **sizes, *within)? {
                 return Err(SolidError::invalid_input(
                     OP_EXACT,
                     "the spine is off the faces' offsets",
                 ));
             }
-            lies_on_canal(&form, spine, map, *radius)?
+            lies_on_canal(&form, spine, map, *radius, *within)?
         }
     };
     if !on {
@@ -2781,7 +2789,10 @@ fn curve_segments(curve: &BSplineCurve) -> Result<(Vec<CurveSegment>, Vec3)> {
 /// rounding of computing it, `gamma_K` times the size of its terms in the spine's
 /// absolute points (the move to `O` is exact algebra; its rounding is theirs), as
 /// [`lies_on`]. Each quadric's linear part and constant count at the larger of their own
-/// size and `sizes`, the size of the terms they were computed from.
+/// size and `sizes`, the size of the terms they were computed from. With `within` above 0
+/// the curve may also be that far from a quadric, to first order: `|q| <= within |grad q|`,
+/// the gradient bounded below over the segment by its Bernstein coefficients along their mean
+/// direction (0 where they do not agree on one, which leaves the rounding alone).
 ///
 /// # Errors
 ///
@@ -2790,6 +2801,7 @@ fn spine_on_offsets(
     spine: &BSplineCurve,
     offsets: &[QuadricEquation; 2],
     sizes: [QuadricSizes; 2],
+    within: f64,
 ) -> Result<bool> {
     let (segs, o) = curve_segments(spine)?;
     let oa = [o.x, o.y, o.z];
@@ -2821,7 +2833,28 @@ fn spine_on_offsets(
             // their own size
             let scale =
                 amax * ya * ya + 2.0 * bmax.max(b_terms) * ya * vs + c.abs().max(c_terms) * vs * vs;
-            let tol = gamma(8 * (p + 1) + 16) * scale;
+            let mut tol = gamma(8 * (p + 1) + 16) * scale;
+            if within > 0.0 {
+                // half the gradient, homogeneous: `(A Y + b' V)`, of the curve's own degree
+                let half: Vec<Vec3> = (0..v.c.len())
+                    .map(|i| {
+                        let at = |poly: &BPoly| poly.c.get(i).copied().unwrap_or(0.0);
+                        let yi = [at(&y[0]), at(&y[1]), at(&y[2])];
+                        let g = |row: &[f64; 3], b: f64| dot3(row, &yi) + b * at(v);
+                        Vec3::new(g(&a[0], b1[0]), g(&a[1], b1[1]), g(&a[2], b1[2]))
+                    })
+                    .collect();
+                let mean = half.iter().fold(Vec3::ZERO, |m, g| m + *g);
+                let least = |x: f64, y: f64| x.min(y);
+                let slope = mean.unitize().map_or(0.0, |m| {
+                    half.iter().map(|g| g.dot(m)).fold(f64::INFINITY, least)
+                });
+                let weight = v.c.iter().copied().fold(f64::INFINITY, least);
+                let room = within * 2.0 * slope.max(0.0) * weight.max(0.0);
+                if room.is_finite() {
+                    tol += room;
+                }
+            }
             if !f.c.iter().all(|x| x.abs() <= tol) {
                 return Ok(false);
             }
@@ -2840,7 +2873,7 @@ pub(crate) fn spine_offsets_rounding(
     offsets: &[QuadricEquation; 2],
     sizes: [QuadricSizes; 2],
 ) -> Result<(bool, f64)> {
-    let on = spine_on_offsets(spine, offsets, sizes)?;
+    let on = spine_on_offsets(spine, offsets, sizes, 0.0)?;
     let mut within = true;
     let mut used = 0.0_f64;
     let (segs, o) = curve_segments(spine)?;
@@ -2890,7 +2923,7 @@ pub(crate) fn spine_offsets_rounding(
 ///
 /// `SM_ERR` without NURB data; those of the Bezier decomposition.
 pub fn curve_on_quadrics(curve: &BSplineCurve, q: &[QuadricEquation; 2]) -> Result<bool> {
-    spine_on_offsets(curve, q, [[0.0; 2]; 2])
+    spine_on_offsets(curve, q, [[0.0; 2]; 2], 0.0)
 }
 
 /// As [`curve_on_quadrics`], with each quadric's constant `c` rounded at the size `constants`
@@ -2905,7 +2938,7 @@ pub fn curve_on_quadrics_with_constants(
     q: &[QuadricEquation; 2],
     constants: [f64; 2],
 ) -> Result<bool> {
-    spine_on_offsets(curve, q, constants.map(|c| [0.0, c]))
+    spine_on_offsets(curve, q, constants.map(|c| [0.0, c]), 0.0)
 }
 
 /// How many halvings [`conic_turn`] makes of one Bézier segment before it gives up: a
@@ -3239,6 +3272,11 @@ fn spine_piece(
 /// the net, both about the spine's first point) is within the rounding of computing it,
 /// `gamma_K` times the size of its terms in the absolute points, as [`lies_on`]. A patch
 /// whose span runs over a joint of the spine's segments, or off the spine, is not on it.
+/// With `within` above 0 the net may also be that far from the canal surface: the round of a
+/// conic pair runs between its supports, and a support is that far from the ball about a spine
+/// that is the other offset's own conic (#44203). `||X V - W Y|^2 - r^2 W^2 V^2|` is then at most
+/// `2 r within W^2 V^2`, which for positive weights its coefficients prove against the least of
+/// them.
 ///
 /// # Errors
 ///
@@ -3248,6 +3286,7 @@ fn lies_on_canal(
     spine: &BSplineCurve,
     map: &LeaderMap,
     radius: f64,
+    within: f64,
 ) -> Result<bool> {
     let nurb = form.gw_nurb().ok_or_else(|| {
         Failure::new(OP_EXACT, SurfaceFailure::NoNurb)
@@ -3321,7 +3360,16 @@ fn lies_on_canal(
             let ya = y.iter().map(BPoly::max_abs).fold(0.0_f64, f64::max) + om * vm;
             let size = xa * vm + wm * ya + radius * wm * vm;
             let spine_degree = v.p.max(v.q);
-            let tol = gamma(8 * (p + spine_degree + 1) * (q + spine_degree + 1) + 16) * size * size;
+            let mut tol =
+                gamma(8 * (p + spine_degree + 1) * (q + spine_degree + 1) + 16) * size * size;
+            if within > 0.0 {
+                let least = |p: &BPoly| p.c.iter().copied().fold(f64::INFINITY, f64::min).max(0.0);
+                let weights = least(&ws) * least(&v);
+                let room = 2.0 * radius.abs() * within * weights * weights;
+                if room.is_finite() {
+                    tol += room;
+                }
+            }
             if !f.c.iter().all(|c| c.abs() <= tol) {
                 return Ok(false);
             }

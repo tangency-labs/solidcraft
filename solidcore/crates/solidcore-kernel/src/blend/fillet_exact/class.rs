@@ -1998,7 +1998,7 @@ pub fn arc_section_implicit(
 /// offsets' meridians cross, the crossing nearest the classified centre); for the conic,
 /// conic-pair and nodal-quartic classes the canal surface of the ball's radius about
 /// `leader`, the round's rational centre line (its parameter the net's through `map`),
-/// which must lie on both offsets. `None` for
+/// which must lie on both offsets (a conic pair's within the class's tolerance). `None` for
 /// a traced round, a blend classified without its inputs, offsets whose meridians do not
 /// cross and a rational class without its leader.
 pub fn class_surface(
@@ -2046,6 +2046,11 @@ pub fn class_surface(
                     blend.offsets[0].implicit_term_sizes(),
                     blend.offsets[1].implicit_term_sizes(),
                 ]),
+                // the pair is read within the class's tolerance (#44203)
+                within: match (blend.spine, blend.inputs) {
+                    (BlendSpine::ConicPair, Some(inputs)) => inputs.tol,
+                    _ => 0.0,
+                },
                 radius: r,
             });
         }
