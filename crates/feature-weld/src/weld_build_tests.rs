@@ -17668,6 +17668,47 @@ fn a_groove_s_passes_build_from_its_record() {
     same_moved(&here, &build(true), "passes");
 }
 
+/// A round tube of 60, its wall 4, on an 8 mm plate, and a fillet with legs of 3 all round its outside: in lengths of 20, on both
+/// sides, or both. No solid operation is spent on beads that share nothing with the tube or with each other. How often the kernel
+/// asks whether to stop counts its work (not a time, which a loaded machine stretches): with any one of the proofs off, a weld here
+/// asks more often than its limit (W215).
+#[test]
+fn lengths_and_both_sides_round_a_tube_take_no_solid_operation_w215() {
+    let up: solidcraft_kernel::api::Vec3 = [0.0, 0.0, 1.0].into();
+    let outer = solidcraft_kernel::cylinder([0.0; 3].into(), up, 30.0, 40.0).unwrap();
+    let bore = solidcraft_kernel::cylinder([0.0, 0.0, -1.0].into(), up, 26.0, 42.0).unwrap();
+    let tube = solidcraft_kernel::boolean(&outer, &bore, BoolOp::Cut).unwrap().unwrap();
+    let plate = block([-50.0, -50.0, -8.0], [50.0, 50.0, 0.0]);
+    let parts = [("tube", &tube), ("plate", &plate)];
+    let (p, q) = ([30.0, 0.0, 20.0], [32.0, 0.0, 0.0]);
+    let line = vec![face("tube", tube.nearest_face(p.into()).unwrap().1, p), face("plate", face_at(&plate, UP, q), q)];
+    // a flat face: 4.5 mm2 along the way of the section's middle, 1 mm off the wall (four lengths outside, three in the bore)
+    let round = std::f64::consts::TAU;
+    let outside = [4.5 * 31.0 * round, 4.5 * 31.0 * 4.0 * 20.0 / 30.0];
+    let inside = [4.5 * 25.0 * round, 4.5 * 25.0 * 3.0 * 20.0 / 26.0];
+    for face in ["flat", "convex", "concave"] {
+        for (lengths, both, most, volume, lumps) in [
+            (true, false, 5_000, outside[1], &[4][..]),
+            (false, true, 8_000, outside[0] + inside[0], &[1, 1]),
+            (true, true, 9_000, outside[1] + inside[1], &[4, 3]),
+        ] {
+            let s = saved("fillet", &[("z", 3.0)], vec![("line", line.clone())], |s| {
+                s.face = face.into();
+                s.size_by_leg = true;
+                s.all_around = true;
+                s.both_sides = both;
+                s.spans = lengths.then_some(WeldSpans { count: 4, length_mm: 20.0, pitch_mm: round * 30.0 / 4.0 });
+            });
+            let (got, stopped) = solidcraft_kernel::within_polls(most, || build_weld(&s, &parts));
+            assert!(!stopped, "{face}, lengths {lengths}, both sides {both}: more than {most} polls");
+            let got = got.unwrap().bodies;
+            assert_eq!(got.iter().map(|b| b.lumps().unwrap().len()).collect::<Vec<_>>(), lumps, "{face}, lengths {lengths}, both sides {both}");
+            let laid: f64 = got.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+            assert!(face != "flat" || (laid - volume).abs() < 1e-6 * volume, "lengths {lengths}, both sides {both}: {laid} mm3 for {volume} by hand");
+        }
+    }
+}
+
 /// W203: a straight bead's lengths laid from its section are the ones the kernel cuts out of it: of a
 /// 100 x 10 x 5 bead two of 20 are 1000 mm³ each, of a half-round one of radius 5, 25 π / 2 x 20;
 /// each with as many faces. A bead with a notch in it is left to the kernel's cut.

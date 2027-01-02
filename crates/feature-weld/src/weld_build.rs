@@ -2188,8 +2188,9 @@ fn crossings_joined(beads: Vec<Body>) -> Vec<Body> {
         let mut k = 0;
         while k < joined.len() {
             let (other, its) = &joined[k];
-            // (beads whose boxes do not cross share nothing: no volume measured)
-            if (own.is_some() && own == *its) || !boxes_cross(&bead, other) {
+            // (beads whose boxes do not cross share nothing: no volume measured; nor do two proved clear of each other, as
+            // the beads on both sides of a tube's wall)
+            if (own.is_some() && own == *its) || !boxes_cross(&bead, other) || clear::clear(&bead, other) {
                 k += 1;
                 continue;
             }

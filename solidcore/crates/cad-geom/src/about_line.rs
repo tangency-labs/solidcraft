@@ -67,6 +67,22 @@ pub fn beside_bar(
     Some([under, under + out * (radius + past)])
 }
 
+/// How far off the line `about` (a point and its unit direction) what lies in a plane along it reaches at most and at least: the
+/// plane, `off` the line, goes through `on` with the unit normal `up`, and `reach` tells how far what lies in it reaches along a unit
+/// direction, measured from the origin. The least is taken for a thing with no opening in it, so it is never more than it should be.
+#[must_use]
+pub fn radii_in_plane(
+    about: (Vec3, Vec3),
+    (on, up): (Vec3, Vec3),
+    reach: impl Fn(Vec3) -> f64,
+) -> [f64; 2] {
+    let (at, way) = about;
+    let (off, aside) = ((on - at).dot(up), up.cross(way));
+    let [far, back] = [aside, aside * -1.0].map(|way| reach(way) - at.dot(way));
+    let (most, least) = (far.max(back), (-far).max(-back).max(0.0));
+    [most, least].map(|by| (off * off + by * by).sqrt())
+}
+
 /// How far `v` reaches along `line`.
 #[must_use]
 pub fn lean(v: Vec3, line: Vec3) -> f64 {
@@ -236,6 +252,33 @@ impl Swing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A square from 3 to 7 aside of the Z axis, in the plane y = 4: from 5 to the root of 65 off it. One across the plane's middle comes as
+    /// near as the plane, and the line moved with it reads the same.
+    #[test]
+    fn what_lies_in_a_plane_along_a_line_is_as_far_off_as_its_ends() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        for (lo, hi, want) in [
+            (3.0, 7.0, [65.0_f64.sqrt(), 5.0]),
+            (-7.0, -3.0, [65.0_f64.sqrt(), 5.0]),
+            (-1.0, 2.0, [20.0_f64.sqrt(), 4.0]),
+        ] {
+            for at in [Vec3::ZERO, Vec3::new(10.0, -20.0, 5.0)] {
+                let corners = [lo, hi].map(|x| at + Vec3::new(x, 4.0, 1.0));
+                let reach = |way: Vec3| {
+                    corners
+                        .iter()
+                        .map(|c| c.dot(way))
+                        .fold(f64::NEG_INFINITY, f64::max)
+                };
+                let got = radii_in_plane((at, z), (corners[0], Vec3::new(0.0, 1.0, 0.0)), reach);
+                assert!(
+                    got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9),
+                    "{lo} to {hi}: {got:?}"
+                );
+            }
+        }
+    }
 
     fn near(a: Vec3, b: Vec3) -> bool {
         (a - b).len() < 1e-12
