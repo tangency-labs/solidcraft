@@ -1,6 +1,6 @@
 //! What a sphere's own parameterisation must not change in a blend beside it: its seam at a
-//! corner (T-7759), where a section circle of it starts (#36541, at its test), and where its
-//! poles lie (#41978, at its tests).
+//! corner (T-7759), where a section circle of it starts (#36541, at its test), beside a rim that
+//! it does not meet (#22901, at its tests), and where its poles lie (#41978, at its tests).
 //!
 //! T-7759: a box set into a sphere, turned about the sphere's axis so that one of its bottom
 //! corners lies on the sphere's seam (the meridian its seam edge runs on), all twelve of the
@@ -26,6 +26,7 @@ use common::{all_fixes, edge_at, kernel_copy, rel, volume};
 use solidcore::topology::edge;
 use solidcore_ops::affine::rotation;
 use solidcore_ops::boolean::boolean;
+use solidcore_ops::cancel::{self, CancelToken};
 use solidcore_ops::{
     blend, chamfer_sides_facing, make_box, make_cylinder, make_sphere, Blend, Body, BooleanOp,
     ChamferSecond, CheckLevel, Corners,
@@ -337,6 +338,105 @@ fn a_corner_on_the_spheres_pole_rounds_the_same_whichever_way_it_points() {
                 );
             }
         }
+    }
+}
+
+/// The ball r 40 at the origin and a cylinder r 13 along Z, its axis 20 from the centre in the
+/// direction `turn` degrees about Z, put together by `op`; and a point of the upper rim.
+fn off_centre_cylinder(turn: f64, op: BooleanOp) -> (Body, [f64; 3]) {
+    let (s, c) = turn.to_radians().sin_cos();
+    let cylinder = make_cylinder([20.0 * c, 20.0 * s, -60.0], 13.0, 120.0).unwrap();
+    let ball = make_sphere([0.0; 3], 40.0).unwrap();
+    // the rim's point furthest from the ball's axis, 33 from it
+    let at = [33.0 * c, 33.0 * s, 511.0_f64.sqrt()];
+    (boolean(ball, cylinder, op).unwrap().unwrap(), at)
+}
+
+/// #22901: the ball is the same all round Z, so its rim with an off-centre cylinder takes the same
+/// chamfer or round in every direction. At 45 degrees the rim passes 1.14 from the ball's seam
+/// without meeting it, and the blend's line on the ball crosses the seam twice. The chamfer of the
+/// bore's rim then took 25.36 off for 88.59, and the other three were refused.
+/// At 135 degrees the seam is out of reach.
+#[test]
+fn a_blend_on_a_rim_beside_the_balls_seam_is_the_one_on_a_rim_away_from_it() {
+    all_fixes();
+    let blended = |turn: f64, op: BooleanOp, kind: Blend| {
+        let (b, at) = off_centre_cylinder(turn, op);
+        let whole = volume(&b);
+        let edge = common::nearest_edge(&b, at);
+        blend(&b, kind, &[edge], &[1.5], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{turn} degrees, {op:?}, {kind:?}: {e:?}"));
+        b.check_solid().unwrap();
+        (volume(&b) - whole).abs()
+    };
+    for (op, kind) in [
+        (BooleanOp::Subtract, Blend::Chamfer),
+        (BooleanOp::Subtract, Blend::Round),
+        (BooleanOp::Union, Blend::Chamfer),
+        (BooleanOp::Union, Blend::Round),
+    ] {
+        let (beside, away) = (blended(45.0, op, kind), blended(135.0, op, kind));
+        assert!(
+            (beside / away - 1.0).abs() < 1e-5,
+            "{op:?}, {kind:?}: {beside} beside the seam, {away} away from it"
+        );
+    }
+}
+
+/// The most cancellation polls a round over the ball's pole takes in
+/// [`a_round_over_the_balls_pole_is_the_one_away_from_it`]: 65,322 and 73,831 there, and about
+/// 70,000 and 29,000 more with the ball turned about Z as well.
+const MOST_POLLS: u64 = 90_000;
+
+/// #22901: a bore's rim nearer to the ball's pole than the round's size. The round lies over the
+/// pole, where the ball's seam ends however the ball is turned about Z, so that turn is not tried:
+/// its pass took up to minutes to be refused like the pass before it. The round builds on the ball
+/// placed with its poles elsewhere (#41978), and takes what it takes on the same part made about Y,
+/// with the pole and the seam out of reach.
+#[test]
+fn a_round_over_the_balls_pole_is_the_one_away_from_it() {
+    all_fixes();
+    for (ball, bore, off, turn, r) in [
+        (94.45_f64, 30.698, 31.17, 252.17_f64, 0.9209),
+        (32.384, 13.182, 13.402, 155.92, 1.0546),
+    ] {
+        // the rim's point nearest the ball's axis
+        let near = off - bore;
+        let height = (ball * ball - near * near).sqrt();
+        let rounded = |turn: f64, about_y: bool| {
+            let (s, c) = turn.to_radians().sin_cos();
+            let cylinder =
+                make_cylinder([off * c, off * s, -3.0 * ball], bore, 6.0 * ball).unwrap();
+            let mut at = [near * c, near * s, height];
+            if about_y {
+                let turned =
+                    rotation([0.0; 3], [1.0, 0.0, 0.0], std::f64::consts::FRAC_PI_2).unwrap();
+                cylinder.transform(&turned).unwrap();
+                at = [at[0], -at[2], at[1]];
+            }
+            let whole = make_sphere([0.0; 3], ball).unwrap();
+            let part = boolean(whole, cylinder, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let before = volume(&part);
+            let edge = common::nearest_edge(&part, at);
+            let counted = CancelToken::after_polls(u64::MAX);
+            cancel::within(&counted, || {
+                blend(&part, Blend::Round, &[edge], &[r], &[], Corners::Filled)
+            })
+            .unwrap_or_else(|e| panic!("ball {ball}, about Y {about_y}: {e:?}"));
+            part.check_solid().unwrap();
+            if !about_y {
+                let polls = counted.polls().unwrap();
+                assert!(polls < MOST_POLLS, "ball {ball}: {polls} polls");
+            }
+            before - volume(&part)
+        };
+        let (over, away) = (rounded(turn, false), rounded(180.0, true));
+        assert!(
+            (over / away - 1.0).abs() < 1e-5,
+            "ball {ball}: {over} over the pole, {away} away from it"
+        );
     }
 }
 

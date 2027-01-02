@@ -1,0 +1,1 @@
+blend: a chamfer or round on a rim beside a ball's seam is the one on a rim away from it (#22901)
