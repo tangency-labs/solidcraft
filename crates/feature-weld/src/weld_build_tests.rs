@@ -40579,6 +40579,23 @@ fn weld_timing_probe() {
         cases.push(("stud d10 on a plate", s, vec![("plate", plate), ("stud", stud)]));
     }
 
+    // the slow joints of the weld epic (W213)
+    cases.extend(risky("W213 contact weld, a shaft d20 in its bore", &|| {
+        let shaft = bar_of([0.0, 0.0, -30.0], UP, 10.0, 80.0);
+        let bored = without(&block([-40.0, -40.0, 0.0], [40.0, 40.0, 20.0]), &shaft);
+        let area = vec![face_pick_at(&shaft, "shaft", [10.0, 0.0, 40.0]), face_pick_at(&bored, "plate", [30.0, 30.0, 20.0])];
+        (saved("interface", &[], vec![("area", area)], |_| ()), vec![("shaft", shaft), ("plate", bored)])
+    }));
+    cases.extend(risky("W213 contact weld, two round bars d20 end to end", &|| {
+        let (low, high) = (bar_of([0.0, 0.0, -50.0], UP, 10.0, 50.0), bar_of([0.0, 0.0, 0.0], UP, 10.0, 50.0));
+        let area = vec![face_pick_at(&low, "low", [10.0, 0.0, -25.0]), face_pick_at(&high, "high", [10.0, 0.0, 25.0])];
+        (saved("interface", &[], vec![("area", area)], |_| ()), vec![("low", low), ("high", high)])
+    }));
+    // (WELD_TIMING_ONLY: the cases alone whose name holds it)
+    if let Ok(only) = std::env::var("WELD_TIMING_ONLY") {
+        cases.retain(|(name, ..)| name.contains(&only));
+    }
+
     // what the kernel's own profiler holds, by scope name: (calls, total ns, self ns)
     type Scopes = BTreeMap<String, (u64, u64, u64)>;
     let pooled = |into: &mut Scopes| {

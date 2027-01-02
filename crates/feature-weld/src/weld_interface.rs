@@ -13,8 +13,9 @@
 //! [`MARK_HEIGHT`], less the parts. It is as high off the parts as a butt weld's seam mark, and
 //! nothing of it is left where the rim lies in a part.
 
-use solidcraft_geom::{Aabb3, Vec3Geom as _};
-use solidcraft_kernel::api::Vec3;
+use cad_geom::about_line::{lean, off_line, same_line};
+use solidcraft_geom::{Aabb3, PlaneGeom as _, Vec3Geom as _};
+use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, KernelError, PointClass, face_surface, same_exact_surface, same_surface};
 
 use crate::weld_groove::MARK_HEIGHT;
@@ -135,13 +136,69 @@ fn sides_and_skins(area: &Body, part: &Body, face: usize) -> Result<[Vec<Vec3>; 
     Ok([sides, skins])
 }
 
+/// `area`, a layer with `sides`, with those moved out by [`MARK_HEIGHT`], where it is a whole disc or a whole ring: between
+/// two planes square to one axis and one or two cylinders about it (a shaft in its bore, bars end to end). Drawn anew: the
+/// kernel's offset of faces takes most of the weld's time there (W213). `None` for any other layer.
+fn grown_round(area: &Body, sides: &[Vec3]) -> Result<Option<Body>> {
+    // (how far apart two readings of one face lie)
+    const SAME: f64 = 1e-7;
+    let Some(surfaces) = (0..area.face_count()).map(|f| face_surface(area, f)).collect::<Option<Vec<_>>>() else { return Ok(None) };
+    let axis = surfaces.iter().find_map(|s| if let FaceSurface::Cylinder { origin, axis, .. } = s { Some((*origin, axis.vec())) } else { None });
+    let Some((o, a)) = axis else { return Ok(None) };
+    let (level, off) = (|p: Vec3| lean(p - o, a), |p: Vec3| off_line(p, o, a).len());
+    let (mut levels, mut radii): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
+    for surface in &surfaces {
+        // (the line it lies square to or round: the axis)
+        let (read, line, found) = match surface {
+            FaceSurface::Plane { normal, point } => (&mut levels, (o, normal.vec()), level(*point)),
+            FaceSurface::Cylinder { origin, axis, radius } => (&mut radii, (*origin, axis.vec()), *radius),
+            _ => return Ok(None),
+        };
+        if !same_line(line, (o, a), SAME, SAME) {
+            return Ok(None);
+        }
+        // (a round face may be in pieces)
+        if !read.iter().any(|known| (known - found).abs() <= SAME) {
+            read.push(found);
+        }
+    }
+    levels.sort_by(f64::total_cmp);
+    radii.sort_by(f64::total_cmp);
+    let (&[low, high], &[.., outer]) = (&levels[..], &radii[..]) else { return Ok(None) };
+    let inner = match radii[..] {
+        [_] => 0.0,
+        [inner, _] => inner,
+        _ => return Ok(None),
+    };
+    // bounded by those faces alone, it is the whole disc or ring where it is as large
+    let whole = std::f64::consts::PI * (outer * outer - inner * inner) * (high - low);
+    if area.volume_at(1e-9).is_none_or(|volume| (volume - whole).abs() > 1e-6 * whole) {
+        return Ok(None);
+    }
+    // (a point inside a side lies on that face alone)
+    let on = |read: &dyn Fn(Vec3) -> f64, face: f64| if sides.iter().any(|p| (read(*p) - face).abs() <= 1e-5) { MARK_HEIGHT } else { 0.0 };
+    let (low, high, outer) = (low - on(&level, low), high + on(&level, high), outer + on(&off, outer));
+    let base = o + a * low;
+    if inner == 0.0 {
+        return Ok(Some(solidcraft_kernel::cylinder(base, a, outer, high - low)?));
+    }
+    let inner = inner - on(&off, inner);
+    let Some(plane) = Plane::from_normal(base, a).filter(|_| inner > SAME) else { return Ok(None) };
+    let circle = |radius: f64| Loop2::circle(Vec2::new(0.0, 0.0), radius);
+    let ring = Region2 { outer: circle(outer), holes: vec![circle(inner)] };
+    Ok(Some(solidcraft_kernel::extrude_planar_regions(&plane, &[ring], 0.0, high - low)?))
+}
+
 /// What of the line round `area`, a layer with `sides`, lies outside `parts`; none where the rim lies in
 /// them all round, or the contact has none (a ball in its socket).
 fn rim(area: &Body, sides: &[Vec3], parts: &[&Body]) -> Result<Option<Body>> {
     if sides.is_empty() {
         return Ok(None);
     }
-    let mut line = Some(solidcraft_kernel::offset_faces(area, sides, MARK_HEIGHT)?);
+    let mut line = Some(match grown_round(area, sides)? {
+        Some(grown) => grown,
+        None => solidcraft_kernel::offset_faces(area, sides, MARK_HEIGHT)?,
+    });
     for part in parts {
         let Some(left) = &line else { break };
         if shared(&left.exact_bounds()?, &part.exact_bounds()?, 0.0).is_some() {

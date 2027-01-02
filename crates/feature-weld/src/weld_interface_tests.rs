@@ -98,6 +98,31 @@ fn a_shaft_in_its_bore_is_welded_round() {
     close(weld(&shaft, &bored).1, 160.0 * PI + 2.0 * PI * (10.2 * 10.2 - 100.0) * 0.2);
 }
 
+/// W213: a whole disc or ring is drawn with its sides moved out as the kernel's offset of faces makes it, and nothing else is:
+/// a quarter of the disc, the disc with a hole off its middle.
+#[test]
+fn a_round_layer_s_sides_move_out_as_the_kernel_moves_them_w213() {
+    let way = Vec3::new(1.0, 2.0, 2.0);
+    let at = |along: f64| Vec3::new(3.0, -4.0, 5.0) + way * (along / 3.0);
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let disc = cylinder(at(0.0), way, 10.0, 0.4).unwrap();
+    let ring = cut(&cylinder(at(0.0), way, 10.2, 20.0).unwrap(), &cylinder(at(-1.0), way, 9.8, 22.0).unwrap());
+    for (what, layer, round) in [("disc", &disc, true), ("ring", &ring, false)] {
+        let side = |f: &usize| matches!(face_surface(layer, *f), Some(FaceSurface::Cylinder { .. })) == round;
+        let sides: Vec<Vec3> = (0..layer.face_count()).filter(side).map(|f| layer.point_inside_face(f).unwrap()).collect();
+        let (ours, kernels) = (grown_round(layer, &sides).unwrap().unwrap(), solidcraft_kernel::offset_faces(layer, &sides, MARK_HEIGHT).unwrap());
+        close(ours.volume_at(1e-9).unwrap(), kernels.volume_at(1e-9).unwrap());
+        let (p, q) = (ours.exact_bounds().unwrap(), kernels.exact_bounds().unwrap());
+        assert!((p.min - q.min).len() < 1e-6 && (p.max - q.max).len() < 1e-6, "{what}: {p:?} {q:?}");
+    }
+    let upright = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 10.0, 0.4).unwrap();
+    let quarter = solidcraft_kernel::boolean(&upright, &block([0.0, 0.0, -1.0], [20.0, 20.0, 1.0]), BoolOp::Intersect).unwrap().unwrap();
+    let holed = cut(&upright, &cylinder(Vec3::new(4.0, 0.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 2.0, 3.0).unwrap());
+    for layer in [&quarter, &holed] {
+        assert!(grown_round(layer, &[layer.point_inside_face(0).unwrap()]).unwrap().is_none());
+    }
+}
+
 /// The same shaft in a bore 0.045 larger in radius, its axis 0.04 off: 0.085 of room on the far side, 0.005 on the near.
 /// The layer is the shaft's own ring all round, 160 pi, and the line is there at both ends. A pin of radius 0.3 through a
 /// plate of 10 is too thin for the wider layer: its ring pi (0.5^2 - 0.1^2) x 10, and two lines, pi (0.5^2 - 0.3^2) x 0.2.
