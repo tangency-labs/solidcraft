@@ -8045,6 +8045,7 @@ mod shell_post_with_a_side_boss;
 mod shell_ring_open_end_saved;
 mod shell_ring_round_read_back_saved;
 mod shell_round_past_corner_saved;
+mod shell_shallow_tilt_saved;
 mod shell_strip_beside_hole_saved;
 mod shell_thin_rounds_saved;
 mod shelled_ball_saved;

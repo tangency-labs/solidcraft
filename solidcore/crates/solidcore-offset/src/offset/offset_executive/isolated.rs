@@ -94,7 +94,7 @@ pub(super) fn private_cavity(
         let mut executive = configured_shell_executive(source, options, open);
         executive.recharted_shell_triangles = recharted_shell_triangles;
         executive.loop_gaps = loop_gaps;
-        executive.use_creator_tangency_tol(kernel);
+        executive.use_shell_tangency_tol(kernel);
         executive.do_solid_offset(
             kernel,
             Some(&mut *source),

@@ -1935,6 +1935,27 @@ impl ShortWalls {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#37984): the angle a shell counts faces as smooth within,
+/// where it is finer than the geometry creator's half a degree. Only a shell asks for it: one that
+/// was refused where flat faces meet at a finer angle is made again with those taken for corners.
+#[derive(Debug, Default)]
+pub struct SmoothAngle {
+    finer: Cell<Option<f64>>,
+}
+
+impl SmoothAngle {
+    /// The finer angle in radians, `None` for the creator's.
+    #[must_use]
+    pub fn finer(&self) -> Option<f64> {
+        self.finer.get()
+    }
+
+    /// Takes `finer` from here on. What it was before.
+    pub fn set(&self, finer: Option<f64>) -> Option<f64> {
+        self.finer.replace(finer)
+    }
+}
+
 /// Not upstream (tangency-labs/solidcraft#33240): whether an inset takes out the corner patch of a
 /// boss's foot round whose tube passes its axis, its two foot cylinders mated across it. The caller
 /// that asks for it puts the part of the patch short of the axis back into the result; nobody else
@@ -4897,6 +4918,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#37233): how a shell takes a short wall that closes
     /// up beside a corner of the void.
     pub short_walls: ShortWalls,
+    /// Not upstream (tangency-labs/solidcraft#37984): the angle a shell counts faces as smooth
+    /// within.
+    pub smooth_angle: SmoothAngle,
     /// Not upstream (tangency-labs/solidcraft#33240): how an inset takes the corner patches of a
     /// boss's foot round whose tube passes its axis.
     pub foot_corners: FootCorners,
@@ -5162,6 +5186,7 @@ impl Kernel {
             // (building cache trees insets no face)
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            smooth_angle: SmoothAngle::default(),
             foot_corners: FootCorners::default(),
             narrow_gaps: NarrowGaps::default(),
             parted_edges: PartedEdges::default(),
@@ -5374,6 +5399,7 @@ impl Kernel {
             work_counters: WorkCounters::default(),
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            smooth_angle: SmoothAngle::default(),
             foot_corners: FootCorners::default(),
             narrow_gaps: NarrowGaps::default(),
             parted_edges: PartedEdges::default(),

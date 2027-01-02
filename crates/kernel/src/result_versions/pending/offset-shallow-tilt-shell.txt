@@ -1,0 +1,1 @@
+offset: a shell of a part with a cut or pocket tilted by less than half a degree from the face it starts at builds instead of being refused (#37984)

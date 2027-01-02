@@ -181,9 +181,13 @@ fn lacking(all: &[Met], pieces: &BTreeSet<FaceId>) -> BTreeSet<FaceId> {
 
 /// Each wall of `b` beside a face of `open` that it runs smoothly into, whose offset by `wall`
 /// is certified to cross that face's surface on the face's side ([`opening_crossing`]), edge by
-/// edge.
+/// edge. Smooth is as the shell being made asks ([`super::shallow_edges`]).
 fn crossings(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<Vec<Met>> {
-    let tangency = OffsetGeometryCreation::default_tangency_tol_radians().to_degrees();
+    let tangency = k
+        .smooth_angle
+        .finer()
+        .unwrap_or_else(OffsetGeometryCreation::default_tangency_tol_radians)
+        .to_degrees();
     let mut found = Vec::new();
     for at in smooth_openings(k, b, open, tangency)? {
         k.check_cancelled(OP)?;

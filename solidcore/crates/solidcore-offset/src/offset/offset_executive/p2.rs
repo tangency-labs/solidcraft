@@ -7493,7 +7493,7 @@ fn run_shell_offset_closing(
         )? {
             executive.set_approximation_tol_3d(coarse);
         }
-        executive.use_creator_tangency_tol(kernel);
+        executive.use_shell_tangency_tol(kernel);
         let shell = executive.do_solid_offset(
             kernel,
             Some(original),

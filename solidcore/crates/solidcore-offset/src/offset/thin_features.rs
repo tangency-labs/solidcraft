@@ -74,13 +74,14 @@ use crate::offset::offset_executive::consumed::{
 use crate::offset::offset_executive::p2::{
     inset_face_collapses, inset_face_folds, shell_brep_simple_reporting, ShellOptions, SimpleShell,
 };
+use crate::offset::offset_executive::shallow_edges::finer_tangency;
 use crate::offset::wall_room::{feature_wall_room, thicker_under_a_cap, WallRoom};
 use crate::primitive::api_primitives::{create_cylinder_on, create_sphere};
 use crate::query::distance_bound::face_distance_lower_bound;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p1::regions;
-use crate::topology::brep::p2::is_manifold_solid;
-use crate::topology::brep::validation::tolerance_too_wide;
+use crate::topology::brep::p2::{is_closed_manifold, is_manifold_solid};
+use crate::topology::brep::validation::{standing, tolerance_too_wide};
 use crate::topology::brep::vertex_fans::split_kept_face_pinches;
 use crate::topology::edgeuse::{p1 as eu1, p2 as eu2};
 use crate::topology::face::p3::set_tolerance as face_set_tolerance;
@@ -1577,10 +1578,76 @@ fn only_sharp_corners(made: SimpleShell) -> (Brep, ShellNotes) {
 /// meet inwards, as in the notch between two overlapping bosses, whether their hollows still meet
 /// or the wall parts them ([`parted_row`]): that is the shell asked for.
 ///
+/// Where flat faces of a closed `b` side by side lie less than half a degree apart and the shell is
+/// refused, or gives a body that fails the validity check, it is made again with those taken for
+/// the corners they are ([`finer_tangency`], solidcraft#37984), and kept only if it passes the check.
+///
 /// # Errors
 ///
 /// Those of [`shell_brep`].
 pub fn shell_brep_noted(
+    k: &mut Kernel,
+    b: &Brep,
+    options: ShellOptions,
+    open: &[FaceId],
+) -> Result<(Brep, ShellNotes)> {
+    let first = shell_with_parted_rows(k, b, options, open);
+    // (an offset whose walls touch is refused as an unported case: that is tried again too)
+    if first.as_ref().is_err_and(SolidError::is_cancelled) {
+        return first;
+    }
+    // (a sheet given a wall is no shell: its caller has its own ways where this one is refused)
+    if asked(is_closed_manifold(b))? != Some(true) {
+        return first;
+    }
+    let Some(finer) = asked(finer_tangency(b))?.flatten() else {
+        return first;
+    };
+    if let Ok((made, _)) = &first {
+        // (where the check can't be made, the shell stays as it is)
+        if stands(k, made)? != Some(false) {
+            return first;
+        }
+    }
+    let before = k.smooth_angle.set(Some(finer));
+    let again = shell_with_parted_rows(k, b, options, open);
+    k.smooth_angle.set(before);
+    match again {
+        Err(e) if e.is_cancelled() => Err(e),
+        Ok(made) if stands(k, &made.0)? == Some(true) => Ok(made),
+        _ => first,
+    }
+}
+
+/// Whether `made` passes the validity check; `None` where the check can't be made.
+///
+/// # Errors
+///
+/// A cancellation.
+fn stands(k: &mut Kernel, made: &Brep) -> Result<Option<bool>> {
+    let Some(mut copy) = asked(made.clone_standing_for_self())? else {
+        return Ok(None);
+    };
+    let checked = asked(standing(k, &mut copy))?;
+    Ok(checked.map(|s| s.check.failures().next().is_none()))
+}
+
+/// The answer to a question about a shell whose result stands without it: `None` where it can't be
+/// answered, for a step not ported too.
+///
+/// # Errors
+///
+/// A cancellation, and a preparation request.
+fn asked<T>(answer: Result<T>) -> Result<Option<T>> {
+    match answer {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.is_cancelled() || matches!(e, SolidError::PreparationRequired { .. }) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// [`shell_brep_noted`]'s one try, with faces counted as smooth as the kernel says.
+fn shell_with_parted_rows(
     k: &mut Kernel,
     b: &Brep,
     options: ShellOptions,
@@ -1635,7 +1702,7 @@ pub fn shell_brep_noted(
     Err(refused)
 }
 
-/// [`shell_brep_noted`] without the rows of [`shell_with_parted_columns`]. A failure that
+/// [`shell_with_parted_rows`] without the rows of [`shell_with_parted_columns`]. A failure that
 /// refuses is the first one met.
 fn shell_but_for_parted_rows(
     k: &mut Kernel,

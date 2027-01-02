@@ -770,6 +770,15 @@ impl OffsetExecutive {
         self.tangency_tol_radians = OffsetGeometryCreation::default_tangency_tol_radians();
     }
 
+    /// [`Self::use_creator_tangency_tol`], or the finer angle the shell being made asks for
+    /// ([`super::shallow_edges`]).
+    pub(super) fn use_shell_tangency_tol(&mut self, kernel: &Kernel) {
+        self.use_creator_tangency_tol(kernel);
+        if let Some(finer) = kernel.smooth_angle.finer() {
+            self.tangency_tol_radians = finer;
+        }
+    }
+
     /// Offset distance supplied by the geometry creator.
     pub const fn offset_distance(&self) -> f64 {
         self.offset_distance

@@ -53,6 +53,7 @@ mod patch_walls;
 mod periodic_boundary;
 pub mod reach;
 mod round_end;
+pub(in crate::offset) mod shallow_edges;
 mod short_wall;
 mod spline_seams;
 mod spurs;
