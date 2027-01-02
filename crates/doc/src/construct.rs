@@ -1406,15 +1406,8 @@ fn coil_end_face_on(st: &ModelState, at: Vec3, name: &Option<String>, body: &Opt
         .max_by(|a, b| a.radius.total_cmp(&b.radius));
     let centre = match circle {
         Some(c) => c.center,
-        None => {
-            let tol = (b.body.size() * 2e-3).max(1e-3);
-            let faces = b.body.faces(tol).map_err(|e| bad(format!("the face has no centre: {e}")))?;
-            faces
-                .into_iter()
-                .find(|f| f.index == fi && f.area > 0.0 && f.centroid.is_finite())
-                .map(|f| f.centroid)
-                .ok_or_else(|| bad("the face has no centre"))?
-        }
+        // Only that face is measured, to the same bits as with the body's other faces (`Body::faces`).
+        None => crate::face_anchor::face_centroid(b, &[fi]).ok_or_else(|| bad("the face has no centre"))?,
     };
     Ok(Some((centre, *normal, circle.map(|c| 2.0 * c.radius))))
 }
@@ -3052,7 +3045,66 @@ impl GeoRef {
     pub fn face_bodies(&self, st: &ModelState) -> Vec<String> {
         match self {
             GeoRef::Face { at, name: Some(n), body: None } if crate::name_lookup::locate_face(st, n, *at).is_none() => face_bodies(st, n, *at),
+            GeoRef::Snap { of, kind: SnapAt::FaceCentre, .. } => of.face_bodies(st),
             _ => Vec::new(),
+        }
+    }
+
+    /// Whether this is a picked edge or corner, or a snap point of one, with no names yet.
+    pub fn is_unnamed_edge_or_corner(&self) -> bool {
+        match self {
+            GeoRef::Edge { name: None, .. } | GeoRef::Vertex { edges: None, .. } => true,
+            GeoRef::Snap { of, .. } => of.is_unnamed_edge_or_corner(),
+            _ => false,
+        }
+    }
+
+    /// Take the names a new edge or corner pick got in `st` away where they do not keep it on the
+    /// picked part: the placements of one component share their edge names. A corner's names find
+    /// the first placement's corner, and an edge's find another placement's edge once the picked
+    /// one has moved away. Such a pick goes by its place. An edge that `unplaced`, the model as it
+    /// was made, names the same there keeps its name: it stands where it was made.
+    pub fn drop_names_of_another_placement(&mut self, st: &ModelState, unplaced: &ModelState) {
+        match self {
+            GeoRef::Snap { of, .. } => of.drop_names_of_another_placement(st, unplaced),
+            GeoRef::Edge { at, name } => {
+                let Some(n) = name.as_deref() else { return };
+                if bodies(st).filter(|b| crate::name_lookup::locate_edge(b, n, *at).is_ok()).nth(1).is_none() {
+                    return;
+                }
+                let mut made = GeoRef::Edge { at: *at, name: None };
+                made.name_picks(unplaced);
+                if !matches!(&made, GeoRef::Edge { name: Some(there), .. } if there == n) {
+                    *name = None;
+                }
+            }
+            GeoRef::Vertex { at, edges } => {
+                let reach = bodies(st).map(|b| (b.body.size() * 1e-3).max(1e-3)).fold(1e-3, f64::max);
+                if edges.as_deref().and_then(|names| named_vertex(st, *at, names)).is_some_and(|v| v.dist(*at) > reach) {
+                    *edges = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the faces this pick's name finds at its point on the bodies `on`
+    /// ([`Self::face_bodies`]) all face the same way there. A body whose face of the name lies
+    /// elsewhere is not one of them: the name finds the first placement's face too where two
+    /// further placements meet.
+    pub fn faces_point_one_way(&self, st: &ModelState, on: &[String]) -> bool {
+        match self {
+            GeoRef::Face { at, name: Some(name), .. } => {
+                let mut normals = on.iter().filter_map(|body| match crate::name_lookup::locate_face_on_body(st, Some(body), name, *at) {
+                    Some(hit) if !hit.on_point => None,
+                    Some(hit) => Some(st.bodies.get(hit.body).and_then(|b| b.body.face_normal_at(hit.face, *at).ok().flatten())),
+                    None => Some(None),
+                });
+                let Some(Some(first)) = normals.next() else { return false };
+                normals.all(|n| n.is_some_and(|n| kernel::points::same_direction(first.into(), n.into())))
+            }
+            GeoRef::Snap { of, .. } => of.faces_point_one_way(st, on),
+            _ => false,
         }
     }
 
@@ -3117,6 +3169,9 @@ impl GeoRef {
                 *end = face_axis_ends(st, of).and_then(|ends| nearest(ends, *at)).map(|(i, _)| i);
                 of.name_picks(st);
             }
+            // The halves of a split body share their cut face's name and centre: the body picked on
+            // says which is meant.
+            GeoRef::Snap { of, kind: SnapAt::FaceCentre, .. } => of.name_picks_on(st, picked),
             GeoRef::Snap { of, .. } => of.name_picks(st),
             _ => {}
         }
