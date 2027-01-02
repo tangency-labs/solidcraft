@@ -51,6 +51,7 @@ fn schemas_and_the_key_check_agree() {
             "name",
             "participants",
             "plane",
+            "shrink_surface",
             "sketch",
             "tool",
             "wires",

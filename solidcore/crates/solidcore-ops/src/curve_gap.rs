@@ -317,10 +317,16 @@ impl GapFace {
     }
 }
 
-/// The scale of [`state_pcurve_gaps`]'s proofs, as a fraction of the tolerance an edge holds: the
-/// proof does not tighten a bound to less than this above the gap
-/// ([`GapFace::same_parameter_gap`]'s `floor`), so a raised tolerance is a little above the gap.
+/// The scale of the proofs that hold a pcurve to its edge ([`state_pcurve_gaps`]'s, and a net
+/// edit's), as a fraction of the tolerance the edge holds: the proof does not tighten a bound to
+/// less than this above the gap ([`GapFace::same_parameter_gap`]'s `floor`), so a raised tolerance
+/// is a little above the gap.
 const STATED_GAP_FLOOR: f64 = 1e-2;
+
+/// [`STATED_GAP_FLOOR`] of `tolerance`, rounded down.
+pub(crate) fn stated_gap_floor(tolerance: f64) -> f64 {
+    (Ivl::from(STATED_GAP_FLOOR) * Ivl::from(tolerance)).lo
+}
 
 /// `b` with each edge whose pcurve, lifted onto its face's surface, lies off the edge's curve past
 /// its tolerance given a proved bound of that gap as its tolerance, and each of the edge's two
@@ -438,12 +444,11 @@ fn edge_pcurve_gap(b: &Brep, edge: usize, most: f64) -> Result<Option<f64>> {
         let Some(face) = GapFace::new(f.parameters(), f.domain)? else {
             return Ok(None);
         };
-        let floor = (Ivl::from(STATED_GAP_FLOOR) * Ivl::from(e.tolerance)).lo;
         let bound = face.same_parameter_gap(
             e.parameters(),
             e.interval,
             pcurve,
-            floor,
+            stated_gap_floor(e.tolerance),
             [e.tolerance, most],
         )?;
         match bound {
