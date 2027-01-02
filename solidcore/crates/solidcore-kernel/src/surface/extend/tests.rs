@@ -2971,6 +2971,60 @@ fn a_revolved_arc_carried_on_before_takes_a_quarter_of_what_is_left() {
     refused_just_short_of_its_reach(&once, first, 6.9);
 }
 
+/// Quarter circles of radius 1 to 2 that all start at one point: that side is the point, and
+/// nothing is carried on past it. The other end asked 4, at the middle of the side where the
+/// radius is 1.5 and 9 pi / 4 of the circle is open, takes all of it, whether the point is asked
+/// for beside it or not. Counted as an end, the point had the two close the turn, and the other
+/// end took a quarter of it.
+#[test]
+fn an_arcs_end_that_is_a_point_takes_nothing_from_the_other_end() {
+    let row = |x: f64, y: f64, w: f64| [1.0, 2.0].map(|r| [w * r * x, w * r * y, 0.0, w]).to_vec();
+    let s = spline(
+        &[
+            row(0.0, 0.0, 1.0),
+            row(1.0, 0.0, 0.5 * FRAC_1_SQRT_2),
+            row(1.0, 1.0, 0.25),
+        ],
+        2,
+        1,
+        &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        &[0.0, 0.0, 1.0, 1.0],
+        true,
+    );
+    for asked in [&[BoxSide::UMax][..], &[BoxSide::UMin, BoxSide::UMax]] {
+        let e = s
+            .extended_sides(&k(), asked, Continuity::Natural, 4.0)
+            .unwrap();
+        for (side, done) in BoxSide::ALL.into_iter().zip(e.sides) {
+            match done {
+                SideExtension::NotAsked if !asked.contains(&side) => {}
+                SideExtension::Collapsed if side == BoxSide::UMin => {}
+                SideExtension::Extended(a) if side == BoxSide::UMax => {
+                    assert!((a.enclosure.mid() - 4.0).abs() <= 4e-6, "{a:?}");
+                }
+                other => panic!("{side:?} of {asked:?}: {other:?}"),
+            }
+        }
+    }
+}
+
+/// A distance that is not finite is invalid input whatever the surface, also where a limit of its
+/// own, a quarter of the open turn, could stand in for it.
+#[test]
+fn a_distance_that_is_not_finite_is_never_cut_to_a_limit() {
+    for s in [
+        quarter(),
+        parabola(),
+        revolved_quarter_circle(&k(), 0.0, 90.0),
+    ] {
+        for distance in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let made = s.extended_sides(&k(), &[BoxSide::UMax], Continuity::Natural, distance);
+            let refused = matches!(made, Err(SolidError::InvalidInput { .. }));
+            assert!(refused, "{distance}: {:?}", made.map(|e| e.sides));
+        }
+    }
+}
+
 /// `distance` past `side`, just short of what the arc's rows reach, is refused as not exact,
 /// naming a shorter one.
 fn refused_just_short_of_its_reach(s: &Surface, side: BoxSide, distance: f64) {

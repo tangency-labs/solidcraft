@@ -243,6 +243,10 @@ impl Surface {
         runs: &[AxisRun],
         name_reach: bool,
     ) -> Result<ExtendedSides> {
+        // before any limit below (a quarter of an open turn) can stand in for it
+        if !distance.is_finite() {
+            return Err(SolidError::invalid_input(OP, "the distance is not finite"));
+        }
         // a label its form does not prove is dropped (owner 22254, as a face's read label is,
         // `face_surface::labelled`): the surface is its exact NURBS, extended as one. A body
         // can carry such a label from recognition, rounding in its frame (an axis 1.4e-13 off
@@ -448,11 +452,16 @@ impl Surface {
                     }
                     Some(Turn::Across(lower, _)) => ask = ask.min(0.25 * lower),
                     Some(Turn::Open { open, reach }) => {
-                        let ends = BoxSide::ALL
-                            .iter()
-                            .filter(|s| s.is_u() == source_side.is_u() && asked.contains(s))
-                            .count();
-                        if ends as f64 * distance >= open || distance >= reach {
+                        // the other end counts where it grows too: one that is a point does not
+                        let mut both = false;
+                        for other in BoxSide::ALL {
+                            both |= other.is_u() == source_side.is_u()
+                                && other != source_side
+                                && asked.contains(&other)
+                                && own.side_diameter(k, &face, other)?.lower > 0.0;
+                        }
+                        let between = if both { 2.0 * distance } else { distance };
+                        if between >= open || distance >= reach {
                             ask = ask.min(0.25 * open);
                         }
                     }

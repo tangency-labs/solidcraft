@@ -3619,20 +3619,20 @@ fn a_variable_fillet_of_one_radius_along_a_twice_notched_rim_is_the_constant_fil
 /// and after it the one at the other end, each a fillet of its own, as the app runs them. The
 /// second needs the rims' rounds carried on once more, after the first has carried them on: it
 /// was refused past 0.574 mm on the reported ball. Each end takes the volume that the ball, the
-/// slot and the rolling ball give by hand, the same at both ends.
+/// slot and the rolling ball give by hand, the same at both ends. Each case gives the ball's
+/// radius, the slot's width and floor, the rims' round, the y of a point of the floor's edge a
+/// quarter of the width from its middle, the height of the rims at y = 5, and the rounds.
 #[test]
 fn both_ends_of_a_slotted_balls_floor_round_one_after_the_other() {
     let cases = [
-        (50.0, 33.752, 22.0, 2.0, &[(0.5, 0.664155), (0.58, 0.893751), (2.0, 10.75922), (3.0, 24.558369)][..]),
-        (25.0, 15.0, 16.0, 2.0, &[(2.0, 2.689612), (3.0, 6.240449)][..]),
-        (40.0, 18.0, 5.0, 4.0, &[(1.2, 6.433487), (3.0, 40.498351)][..]),
+        (50.0, 33.752, 22.0, 2.0, 44.09988839, 46.799579314, &[(0.5, 0.664155), (0.58, 0.893751), (2.0, 10.75922), (3.0, 24.558369)][..]),
+        (25.0, 15.0, 16.0, 2.0, 18.839785031, 23.318447633, &[(2.0, 2.689612), (3.0, 6.240449)][..]),
+        (40.0, 18.0, 5.0, 4.0, 39.430318284, 38.65229618, &[(1.2, 6.433487), (3.0, 40.498351)][..]),
     ];
-    for (ball, width, floor, rim, rounds) in cases {
+    for (ball, width, floor, rim, along, top, rounds) in cases {
         let half: f64 = 0.5 * width;
-        let ring = f64::sqrt(ball * ball - floor * floor);
         // a point of the floor's edge clear of its middle, where the ball's seam is
-        let end = [0.5 * half, f64::sqrt(ring * ring - 0.25 * half * half), floor];
-        let top = f64::sqrt(ball * ball - half * half - 25.0);
+        let end = [0.5 * half, along, floor];
         for &(radius, takes) in rounds {
             let mut s = Session::default();
             run(&mut s, "solid.sphere", json!({"center":[0, 0, 0], "radius":ball, "body_name":"Block"}));
