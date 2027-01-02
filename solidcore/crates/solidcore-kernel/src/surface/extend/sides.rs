@@ -40,6 +40,10 @@
 //!   side's edge row is proved one ellipse's arc, the side is extended up to a quarter of the
 //!   turn the source leaves open there (the shorter of its two edge rows'), as an analytic's
 //!   round its axis, and said so; one proved a full turn already is closed (solidcore#3481).
+//!   A revolution's generator proved a circle's arc, and a B-spline whose edge rows are such arcs
+//!   with the turn out of their reach, are held to that quarter only where the sides asked at the
+//!   arc's ends would together take the whole turn left open, or where the distance is refused
+//!   (#19788); any other distance is extended in full.
 //!
 //! - **Ball patches as themselves.** A ball patch (the sphere's triangle with a pole) is
 //!   extended by its own net continued Natural (the source bit for bit, every point still on
@@ -239,6 +243,10 @@ impl Surface {
         runs: &[AxisRun],
         name_reach: bool,
     ) -> Result<ExtendedSides> {
+        // before any limit below (a quarter of an open turn) can stand in for it
+        if !distance.is_finite() {
+            return Err(SolidError::invalid_input(OP, "the distance is not finite"));
+        }
         // a label its form does not prove is dropped (owner 22254, as a face's read label is,
         // `face_surface::labelled`): the surface is its exact NURBS, extended as one. A body
         // can carry such a label from recognition, rounding in its frame (an axis 1.4e-13 off
@@ -426,7 +434,15 @@ impl Surface {
             };
             // Natural round a B-spline's edge row that closes on an ellipse: up to a quarter of
             // the turn the source leaves open there, as an analytic's round its axis, and said
-            // so; a source proved a full turn there already is closed (solidcore#3481)
+            // so; a source proved a full turn there already is closed (solidcore#3481). A
+            // circle's arc whose rows do not reach the turn is held to it only where the sides
+            // asked at its ends would close the turn between them, or where the distance is
+            // past what the rows reach: neither can be built whole. Just short of the reach the
+            // rows' parameter runs too fast for an exact length, and that refusal stands (#19788,
+            // pinned by
+            // `a_revolved_arc_asked_past_its_open_turn_at_both_ends_takes_a_quarter_at_each`,
+            // `a_revolved_arc_carried_on_before_takes_a_quarter_of_what_is_left` and
+            // `a_tapered_arc_is_held_to_its_turn_where_the_distance_is_measured`)
             let mut ask = distance;
             if how == Continuity::Natural {
                 match own.natural_turn_across(k, &face, &face, source_side)? {
@@ -435,6 +451,20 @@ impl Surface {
                         continue;
                     }
                     Some(Turn::Across(lower, _)) => ask = ask.min(0.25 * lower),
+                    Some(Turn::Open { open, reach }) => {
+                        // the other end counts where it grows too: one that is a point does not
+                        let mut both = false;
+                        for other in BoxSide::ALL {
+                            both |= other.is_u() == source_side.is_u()
+                                && other != source_side
+                                && asked.contains(&other)
+                                && own.side_diameter(k, &face, other)?.lower > 0.0;
+                        }
+                        let between = if both { 2.0 * distance } else { distance };
+                        if between >= open || distance >= reach {
+                            ask = ask.min(0.25 * open);
+                        }
+                    }
                     None => {}
                 }
             }

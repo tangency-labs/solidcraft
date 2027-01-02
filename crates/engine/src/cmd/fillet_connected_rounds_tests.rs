@@ -3615,6 +3615,42 @@ fn a_variable_fillet_of_one_radius_along_a_twice_notched_rim_is_the_constant_fil
     assert!((variable - constant).abs() < 1e-6 * constant, "{variable}, constant {constant}");
 }
 
+/// #19788: a slot through a ball, its rims rounded, then the edge of the slot's floor at one end
+/// and after it the one at the other end, each a fillet of its own, as the app runs them. The
+/// second needs the rims' rounds carried on once more, after the first has carried them on: it
+/// was refused past 0.574 mm on the reported ball. Each end takes the volume that the ball, the
+/// slot and the rolling ball give by hand, the same at both ends. Each case gives the ball's
+/// radius, the slot's width and floor, the rims' round, the y of a point of the floor's edge a
+/// quarter of the width from its middle, the height of the rims at y = 5, and the rounds.
+#[test]
+fn both_ends_of_a_slotted_balls_floor_round_one_after_the_other() {
+    let cases = [
+        (50.0, 33.752, 22.0, 2.0, 44.09988839, 46.799579314, &[(0.5, 0.664155), (0.58, 0.893751), (2.0, 10.75922), (3.0, 24.558369)][..]),
+        (25.0, 15.0, 16.0, 2.0, 18.839785031, 23.318447633, &[(2.0, 2.689612), (3.0, 6.240449)][..]),
+        (40.0, 18.0, 5.0, 4.0, 39.430318284, 38.65229618, &[(1.2, 6.433487), (3.0, 40.498351)][..]),
+    ];
+    for (ball, width, floor, rim, along, top, rounds) in cases {
+        let half: f64 = 0.5 * width;
+        // a point of the floor's edge clear of its middle, where the ball's seam is
+        let end = [0.5 * half, along, floor];
+        for &(radius, takes) in rounds {
+            let mut s = Session::default();
+            run(&mut s, "solid.sphere", json!({"center":[0, 0, 0], "radius":ball, "body_name":"Block"}));
+            let slot = json!({"corner":[-half, -2.0 * ball, floor], "length":width, "width":4.0 * ball, "height":2.0 * ball, "operation":"cut", "targets":["Block"]});
+            run(&mut s, "solid.box", slot);
+            run(&mut s, "solid.fillet", json!({"edges":[[-half, 5, top], [half, 5, top]], "radius":rim}));
+            let mut before = volume(&mut s);
+            for y in [end[1], -end[1]] {
+                run(&mut s, "solid.fillet", json!({"edges":[[end[0], y, floor]], "radius":radius}));
+                let after = volume(&mut s);
+                let took = before - after;
+                assert!((took - takes).abs() < 1e-3 * takes, "ball {ball}, round {radius}, end {y}: took {took}, by hand {takes}");
+                before = after;
+            }
+        }
+    }
+}
+
 /// `rim-rounds-past-a-side-boss-0.69.0.sc` was saved by SolidCraft 0.69.0: a 20 x 20 mm cylinder with
 /// a side boss whose foot is rounded 4 mm, both of the cylinder's rims rounded 3.9 mm (#36528).
 /// 0.69.0 left scraps of the boss's round beside the rims' rounds, each under 0.002 mm² and lying

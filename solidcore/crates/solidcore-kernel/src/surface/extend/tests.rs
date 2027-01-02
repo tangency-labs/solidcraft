@@ -2842,6 +2842,255 @@ fn a_revolved_circle_turns_on_no_farther_than_a_quarter_of_its_open_turn() {
     }
 }
 
+/// A revolved quarter circle of radius 6 leaves three quarters of its circle open, 9 pi. Its two
+/// ends asked 20 each, 40 together, are carried on a quarter of that each, 9 pi / 4, said so,
+/// where the second was refused as over a turn; asked 10 each, or 12 at one end alone, they are
+/// carried on in full. The net it had is kept bit for bit and every point is still on the torus.
+/// It is the round of a slot's rim at the end of another round (#19788).
+#[test]
+fn a_revolved_arc_asked_past_its_open_turn_at_both_ends_takes_a_quarter_at_each() {
+    let kk = k();
+    let s = revolved_quarter_circle(&kk, 0.0, 90.0);
+    let round = round_sides(&s);
+    let ends: Vec<BoxSide> = BoxSide::ALL
+        .into_iter()
+        .filter(|b| !round.contains(b))
+        .collect();
+    let [first, _] = ends[..] else {
+        panic!("{ends:?}");
+    };
+    for (asked, distance, want, held) in [
+        (&ends[..], 20.0, 2.25 * PI, true),
+        (&ends[..], 10.0, 10.0, false),
+        (&[first][..], 12.0, 12.0, false),
+        (&[first][..], 100.0, 2.25 * PI, true),
+    ] {
+        let e = s
+            .extended_sides(&kk, asked, Continuity::Natural, distance)
+            .unwrap();
+        for (side, done) in BoxSide::ALL.into_iter().zip(e.sides) {
+            let across = match done {
+                SideExtension::NotAsked if !asked.contains(&side) => continue,
+                SideExtension::UpToLimit(a) if held => a,
+                SideExtension::Extended(a) if !held => a,
+                other => panic!("{side:?} asked {distance}: {other:?}"),
+            };
+            assert!(
+                (across.enclosure.mid() - want).abs() <= 1e-6 * want,
+                "{side:?} asked {distance}: {across:?}, by hand {want}"
+            );
+        }
+        let d = dom(&s);
+        let grown = dom(&e.surface);
+        for i in 0..=8 {
+            for j in 0..=8 {
+                let (u, v) = (f64::from(i) / 8.0, f64::from(j) / 8.0);
+                let at = |d: &Extent2d| {
+                    Point2::new(
+                        d.min().x + u * (d.max().x - d.min().x),
+                        d.min().y + v * (d.max().y - d.min().y),
+                    )
+                };
+                let kept = e.surface.evaluate_point(&kk, at(&d)).unwrap()
+                    - s.evaluate_point(&kk, at(&d)).unwrap();
+                assert!(kept.length() <= 1e-12, "asked {distance}: {kept:?}");
+                let x = e.surface.evaluate_point(&kk, at(&grown)).unwrap();
+                // The tube is wider than its circle: past the axis its points lie across it.
+                let r = det::hypot(x.x, x.y);
+                let off = [r, -r]
+                    .map(|r| (det::hypot(r - 4.0, x.z - 4.0) - 6.0).abs())
+                    .into_iter()
+                    .fold(f64::INFINITY, f64::min);
+                assert!(off <= 1e-10, "asked {distance}: {off}");
+            }
+        }
+    }
+}
+
+/// The same arc carried on at both ends once is a B-spline of three arcs, 9 pi / 4 longer at each
+/// end, with 9 pi / 2 of its circle left open. Its rows do not reach round the rest, and a second
+/// round beside the first (#19788) asks it to be carried on again: 100 at both ends, or 8 at one,
+/// which is short of closing the turn and still past the reach, gives a quarter of what is left,
+/// 9 pi / 8, where both were refused. A distance within the reach, which ends opposite the first
+/// arc's middle, 9 pi / 4 further on, is met in full; one as good as at its end, 6.9 of 7.07,
+/// where the parameter runs too fast for an exact length, keeps its typed refusal.
+#[test]
+fn a_revolved_arc_carried_on_before_takes_a_quarter_of_what_is_left() {
+    let kk = k();
+    let s = revolved_quarter_circle(&kk, 0.0, 90.0);
+    let round = round_sides(&s);
+    let ends: Vec<BoxSide> = BoxSide::ALL
+        .into_iter()
+        .filter(|b| !round.contains(b))
+        .collect();
+    let [first, _] = ends[..] else {
+        panic!("{ends:?}");
+    };
+    let once = s
+        .extended_sides(&kk, &ends, Continuity::Natural, 100.0)
+        .unwrap()
+        .surface;
+    for (asked, distance, want, held) in [
+        (&ends[..], 100.0, 1.125 * PI, true),
+        (&[first][..], 8.0, 1.125 * PI, true),
+        (&[first][..], 6.6, 6.6, false),
+        (&ends[..], 1.0, 1.0, false),
+    ] {
+        let e = once
+            .extended_sides(&kk, asked, Continuity::Natural, distance)
+            .unwrap();
+        for (side, done) in BoxSide::ALL.into_iter().zip(e.sides) {
+            let across = match done {
+                SideExtension::NotAsked if !asked.contains(&side) => continue,
+                SideExtension::UpToLimit(a) if held => a,
+                SideExtension::Extended(a) if !held => a,
+                other => panic!("{side:?} asked {distance}: {other:?}"),
+            };
+            assert!(
+                (across.enclosure.mid() - want).abs() <= 1e-6 * want,
+                "{side:?} asked {distance}: {across:?}, by hand {want}"
+            );
+        }
+        let grown = dom(&e.surface);
+        for i in 0..=8 {
+            for j in 0..=8 {
+                let at = Point2::new(
+                    grown.min().x + f64::from(i) / 8.0 * (grown.max().x - grown.min().x),
+                    grown.min().y + f64::from(j) / 8.0 * (grown.max().y - grown.min().y),
+                );
+                let x = e.surface.evaluate_point(&kk, at).unwrap();
+                let r = det::hypot(x.x, x.y);
+                let off = [r, -r]
+                    .map(|r| (det::hypot(r - 4.0, x.z - 4.0) - 6.0).abs())
+                    .into_iter()
+                    .fold(f64::INFINITY, f64::min);
+                assert!(off <= 1e-8, "asked {distance}: {off}");
+            }
+        }
+    }
+    refused_just_short_of_its_reach(&once, first, 6.9);
+}
+
+/// Quarter circles of radius 1 to 2 that all start at one point: that side is the point, and
+/// nothing is carried on past it. The other end asked 4, at the middle of the side where the
+/// radius is 1.5 and 9 pi / 4 of the circle is open, takes all of it, whether the point is asked
+/// for beside it or not. Counted as an end, the point had the two close the turn, and the other
+/// end took a quarter of it.
+#[test]
+fn an_arcs_end_that_is_a_point_takes_nothing_from_the_other_end() {
+    let row = |x: f64, y: f64, w: f64| [1.0, 2.0].map(|r| [w * r * x, w * r * y, 0.0, w]).to_vec();
+    let s = spline(
+        &[
+            row(0.0, 0.0, 1.0),
+            row(1.0, 0.0, 0.5 * FRAC_1_SQRT_2),
+            row(1.0, 1.0, 0.25),
+        ],
+        2,
+        1,
+        &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        &[0.0, 0.0, 1.0, 1.0],
+        true,
+    );
+    for asked in [&[BoxSide::UMax][..], &[BoxSide::UMin, BoxSide::UMax]] {
+        let e = s
+            .extended_sides(&k(), asked, Continuity::Natural, 4.0)
+            .unwrap();
+        for (side, done) in BoxSide::ALL.into_iter().zip(e.sides) {
+            match done {
+                SideExtension::NotAsked if !asked.contains(&side) => {}
+                SideExtension::Collapsed if side == BoxSide::UMin => {}
+                SideExtension::Extended(a) if side == BoxSide::UMax => {
+                    assert!((a.enclosure.mid() - 4.0).abs() <= 4e-6, "{a:?}");
+                }
+                other => panic!("{side:?} of {asked:?}: {other:?}"),
+            }
+        }
+    }
+}
+
+/// A distance that is not finite is invalid input whatever the surface, also where a limit of its
+/// own, a quarter of the open turn, could stand in for it.
+#[test]
+fn a_distance_that_is_not_finite_is_never_cut_to_a_limit() {
+    for s in [
+        quarter(),
+        parabola(),
+        revolved_quarter_circle(&k(), 0.0, 90.0),
+    ] {
+        for distance in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let made = s.extended_sides(&k(), &[BoxSide::UMax], Continuity::Natural, distance);
+            let refused = matches!(made, Err(SolidError::InvalidInput { .. }));
+            assert!(refused, "{distance}: {:?}", made.map(|e| e.sides));
+        }
+    }
+}
+
+/// `distance` past `side`, just short of what the arc's rows reach, is refused as not exact,
+/// naming a shorter one.
+fn refused_just_short_of_its_reach(s: &Surface, side: BoxSide, distance: f64) {
+    match s.extended_sides(&k(), &[side], Continuity::Natural, distance) {
+        Err(SolidError::ExtendRefused {
+            refusal: ExtendRefusal::NotExact,
+            distance: Some(works),
+            ..
+        }) if works > 0.0 && works < distance => {}
+        other => panic!("{side:?} asked {distance}: {:?}", other.map(|e| e.sides)),
+    }
+}
+
+/// A quarter circle of radius 1 ruled to one of 10 about a parallel axis, no cone of revolution:
+/// 5.5 at the side's middle, where a distance is measured. 5 there is 5 / 5.5 of a radian, met in
+/// full though it is longer than the three quarters of the small circle left open, 3 pi / 2; the
+/// arc goes on to the point opposite its middle, 3 pi / 4 past its end, so 12 is met, and 13 (past
+/// 5.5 * 3 pi / 4 = 12.96) gives a quarter of the middle's open turn, as 13 at each end does. 12.9,
+/// where the parameter runs too fast for an exact length, keeps its typed refusal.
+#[test]
+fn a_tapered_arc_is_held_to_its_turn_where_the_distance_is_measured() {
+    let h = FRAC_1_SQRT_2;
+    let row = |x: f64, y: f64, w: f64| {
+        let at = |r: f64, cx: f64, z: f64| [w * (cx + r * x), w * r * y, w * z, w];
+        vec![at(1.0, 0.0, 0.0), at(10.0, 2.0, 9.0)]
+    };
+    let rows = [row(1.0, 0.0, 1.0), row(1.0, 1.0, h), row(0.0, 1.0, 1.0)];
+    let ends = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let along = spline(&rows, 2, 1, &ends, &[0.0, 0.0, 1.0, 1.0], true);
+    let turned: Vec<Vec<[f64; 4]>> = (0..2)
+        .map(|j| rows.iter().map(|r| r[j]).collect())
+        .collect();
+    let across = spline(&turned, 1, 2, &[0.0, 0.0, 1.0, 1.0], &ends, true);
+    let quarter = 0.25 * 1.5 * PI * 5.5;
+    for (s, sides) in [
+        (&along, [BoxSide::UMin, BoxSide::UMax]),
+        (&across, [BoxSide::VMin, BoxSide::VMax]),
+    ] {
+        for (asked, distance, want) in [
+            (&sides[..1], 5.0, 5.0),
+            (&sides[1..], 5.0, 5.0),
+            (&sides[1..], 12.0, 12.0),
+            (&sides[1..], 13.0, quarter),
+            (&sides[..], 13.0, quarter),
+        ] {
+            let e = s
+                .extended_sides(&k(), asked, Continuity::Natural, distance)
+                .unwrap();
+            for side in asked {
+                let across = match e.sides[BoxSide::ALL.iter().position(|b| b == side).unwrap()] {
+                    SideExtension::Extended(a) if want == distance => a,
+                    SideExtension::UpToLimit(a) if want < distance => a,
+                    other => panic!("{side:?} asked {distance}: {other:?}"),
+                };
+                assert!(
+                    (across.enclosure.mid() - want).abs() <= 1e-6 * want,
+                    "{side:?} asked {distance}: {across:?}, by hand {want}"
+                );
+            }
+        }
+        for side in sides {
+            refused_just_short_of_its_reach(s, side, 12.9);
+        }
+    }
+}
+
 /// An offset surface of a revolved quarter circle (the shell's offset of the round) turns on
 /// round the axis as its base does: the offset, by the same distance, of its base turned on
 /// the torus.

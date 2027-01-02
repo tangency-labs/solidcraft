@@ -119,7 +119,7 @@ use crate::nurbs::knots::MAX_DEGREE;
 use crate::nurbs::math::gamma;
 use crate::nurbs::math::{CPoint, RealMatrix, NOW};
 use crate::nurbs::srf_basic::{Direction, Surface as Net};
-use crate::nurbs::srf_tool::p1::insert_knot;
+use crate::nurbs::srf_tool::p1::{extract_iso_crv, insert_knot};
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use crate::surface::side::{Across, BoxSide};
@@ -611,13 +611,22 @@ pub(super) enum Turn {
     /// The length across the side at the turn: its certified enclosure `(lower, upper)`,
     /// converged, `0 < lower <= upper < inf`.
     Across(f64, f64),
+    /// Rows that are arcs of circles, all turning alike, whose turn is out of the continuation's
+    /// reach: the lengths across the side that the turn leaves `open` (less its rounding) and that
+    /// the continuation comes short of ([`CircleArc::reach`]).
+    Open { open: f64, reach: f64 },
 }
 
 impl Surface {
     /// Where Natural closes a full turn on the edge rows of side `side` of the form's box
-    /// `dom`, the length measured at `at`'s middle ([`turn_across`]), on a B-spline's own net:
-    /// `None` for any other kind (an analytic's turn is its label's, [`Surface::continued`])
-    /// and where the side is not its form's clamped end.
+    /// `dom`, the length measured at `at`'s middle ([`turn_across`]), on a B-spline's own net.
+    /// On a revolution of one circle arc, past an end of the arc, [`Turn::Open`]: past one arc of
+    /// equal end weights the continuation comes no farther than the point opposite the arc's
+    /// middle, so its turn is never in reach until the other end is carried on, and then what is
+    /// left was taken already (#19788). So is a B-spline whose rows are such arcs with the turn
+    /// out of their reach: the same round once it was carried on at both ends, for a second round
+    /// beside it. `None` for any other kind (an analytic's turn is its label's,
+    /// [`Surface::continued`]) and where the side is not its form's clamped end.
     pub(super) fn natural_turn_across(
         &self,
         k: &Kernel,
@@ -625,8 +634,15 @@ impl Surface {
         at: &Extent2d,
         side: BoxSide,
     ) -> Result<Option<Turn>> {
-        let SurfaceKind::BSpline(b) = self.kind() else {
-            return Ok(None);
+        let (b, revolved) = match self.kind() {
+            SurfaceKind::BSpline(b) => (b, false),
+            SurfaceKind::SurfOfRevolution(_) if round_the_axis(self, side) == Some(false) => {
+                let SurfaceKind::SurfOfRevolution(rev) = self.kind_with_nurb(k)? else {
+                    return Ok(None);
+                };
+                (rev.base(), true)
+            }
+            _ => return Ok(None),
         };
         let Some(net) = b.gw_nurb() else {
             return Ok(None);
@@ -642,7 +658,12 @@ impl Surface {
         if side.at(dom) != end {
             return Ok(None);
         }
-        turn_across(k, net, &source, at, side)
+        if !revolved {
+            if let Some(turn) = turn_across(k, net, &source, at, side)? {
+                return Ok(Some(turn));
+            }
+        }
+        source.open_circle(net, at, side)
     }
 }
 
@@ -2105,6 +2126,47 @@ impl Local {
         Ok(turn)
     }
 
+    /// How far round their circles the side's rows go on, measured at `at`'s middle, where the
+    /// length across the side is ([`Surface::length_across_side`]): the row there an arc of a
+    /// circle, and both edge rows arcs that turn with it ([`CircleArc::turns_with`]), so one
+    /// extension carries all three the same angle on whatever their radii. `None` where that is
+    /// not proved.
+    fn open_circle(&self, net: &Net, at: &Extent2d, side: BoxSide) -> Result<Option<Turn>> {
+        let (Some(first), Some(last)) = (self.rows.first(), self.rows.last()) else {
+            return Ok(None);
+        };
+        if !self.rational || self.p != 2 {
+            return Ok(None);
+        }
+        let middle = side.point(at, 0.5);
+        let (along, t) = if side.is_u() {
+            (Direction::U, middle.y)
+        } else {
+            (Direction::V, middle.x)
+        };
+        let mut row: Vec<H> = extract_iso_crv(net, t, along)?
+            .cpts()
+            .iter()
+            .copied()
+            .map(CPoint::to_array)
+            .collect();
+        if !side.is_high() {
+            row.reverse();
+        }
+        let arc = |row: &[H]| -> Result<Option<CircleArc>> {
+            Ok(CircleArc::of(&bezier_pieces(row, &self.knots, self.p)?))
+        };
+        let (Some(middle), Some(first), Some(last)) = (arc(&row)?, arc(first)?, arc(last)?) else {
+            return Ok(None);
+        };
+        Ok(
+            (middle.turns_with(&first) && middle.turns_with(&last)).then(|| Turn::Open {
+                open: middle.radius * middle.open,
+                reach: middle.radius * middle.reach(),
+            }),
+        )
+    }
+
     /// Ruled: each row continued by the homogeneous line `H_n + s D`, `D = (p / h) (rho
     /// H_n - H_(n-1))` with one `rho`, the rows' largest `w_(n-1) / w_n` (module docs),
     /// written by degree elevation over `[b, b + e]`: the points `H_n + (i e / h) (rho H_n -
@@ -2882,6 +2944,91 @@ fn row_turn(pts: &[H], h: f64) -> Option<f64> {
     (r < -1.0).then_some(())?;
     Some(-h / (1.0 + r))
 }
+
+/// A rational quadratic row that is one arc of a circle, as its continuation past the end sees it.
+#[derive(Debug, Clone, Copy)]
+struct CircleArc {
+    radius: f64,
+    /// The angle the row leaves open, less its rounding.
+    open: f64,
+    /// Half the angle of its last piece.
+    half: f64,
+    /// `sqrt(w2 / w0)` of the last piece's end weights.
+    scale: f64,
+}
+
+impl CircleArc {
+    /// The row in Bezier pieces `pts` ([`bezier_pieces`]): `None` where a piece is not an arc of
+    /// the last piece's circle turning the same way, to 1e-8 of the radius, or the row makes the
+    /// whole turn.
+    ///
+    /// A piece is a circle's arc of half angle `a` where its normalised middle weight is `cos a`,
+    /// its legs are as long as each other and its chord is `2 cos a` legs; the circle's centre
+    /// then lies `r / cos a` from the middle point, through the middle of the chord.
+    fn of(pts: &[H]) -> Option<Self> {
+        let euclid = |x: &H| (x[3] > 0.0).then(|| Vec3::new(x[0] / x[3], x[1] / x[3], x[2] / x[3]));
+        // the arc, and its centre and the normal it turns about
+        let arc = |piece: &[H]| -> Option<(Self, Vec3, Vec3)> {
+            let [a, b, c] = piece else {
+                return None;
+            };
+            let cos = b[3] / det::sqrt(a[3] * c[3]);
+            let scale = det::sqrt(c[3] / a[3]);
+            let (a, b, c) = (euclid(a)?, euclid(b)?, euclid(c)?);
+            let (leg, other) = ((b - a).length(), (c - b).length());
+            let chord = 0.5 * (c - a).length();
+            let arc = cos > 0.0
+                && cos < 1.0
+                && (leg - other).abs() <= CIRCLE * leg
+                && (chord - cos * leg).abs() <= CIRCLE * leg;
+            arc.then_some(())?;
+            let (half, radius) = (det::acos(cos), chord / det::sqrt(1.0 - cos * cos));
+            let to_centre = ((a + c) * 0.5 - b).unitize().ok()?;
+            let normal = (b - a).cross(c - b).unitize().ok()?;
+            let open = 2.0 * (std::f64::consts::PI - half) - CIRCLE;
+            let arc = Self {
+                radius,
+                open,
+                half,
+                scale,
+            };
+            Some((arc, b + to_centre * (radius / cos), normal))
+        };
+        let mut pieces = pts.windows(3).step_by(2).rev();
+        let (mut row, centre, normal) = arc(pieces.next()?)?;
+        for piece in pieces {
+            let (on, c, n) = arc(piece)?;
+            let same = (on.radius - row.radius).abs() <= CIRCLE * row.radius
+                && (c - centre).length() <= CIRCLE * row.radius
+                && (n - normal).length() <= CIRCLE;
+            same.then_some(())?;
+            row.open -= 2.0 * on.half;
+        }
+        (row.open > 0.0 && (row.radius * row.open).is_finite()).then_some(row)
+    }
+
+    /// The angle past the row's end that Natural comes short of, however long it is made. At
+    /// `t` on the last piece's conic the point stands `x` from the piece's middle, with
+    /// `tan(x / 2) = tan(a / 2) (s t - (1 - t)) / (s t + (1 - t))`, `s` its [`Self::scale`]
+    /// ([`row_turn`]'s map): `t` infinite is as far as that goes. An extension is one Bezier
+    /// piece, which turns less than half round while its middle weight is positive.
+    fn reach(&self) -> f64 {
+        let s = self.scale;
+        let end = 2.0 * det::atan2(det::tan(0.5 * self.half) * (s + 1.0), s - 1.0);
+        (end - self.half).min(std::f64::consts::PI)
+    }
+
+    /// Whether `other`, a row of the same net, turns the same angle as this one at every parameter
+    /// past the end, and leaves the same angle open.
+    fn turns_with(&self, other: &Self) -> bool {
+        (self.half - other.half).abs() <= CIRCLE
+            && (self.scale - other.scale).abs() <= CIRCLE * self.scale
+            && (self.open - other.open).abs() <= CIRCLE
+    }
+}
+
+/// How far from one circle's, relative to its radius, the arcs of [`CircleArc::of`] may be.
+const CIRCLE: f64 = 1e-8;
 
 /// (#2878) The product of the curve `a` and the scalar curve `w`, both in Bezier pieces of
 /// degree `q` ([`bezier_pieces`]), in Bezier pieces of degree `2 q`; `pm` is the Bernstein
