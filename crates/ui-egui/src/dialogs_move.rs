@@ -1835,13 +1835,14 @@ fn items(d: &Dialog, i: usize) -> &[Sel] {
 }
 
 /// The box around the picked bodies (see [`bodies_of`]) in the world, where they are before this move.
+/// The window asks for it at every frame: each body keeps its own box.
 fn bodies_bounds(app: &SolveApp, d: &Dialog) -> Aabb3 {
     let names = bodies_of(app, d);
     let mut bb = Aabb3::EMPTY;
     let Some((id, _)) = d.editing else {
         let st = crate::open_meshing::session_world(&app.session);
         for b in names.iter().filter_map(|n| st.body(n)) {
-            bb = bb.union(&b.mesh().bounds());
+            bb = bb.union(&b.mesh_bounds());
         }
         return bb;
     };
@@ -1851,7 +1852,7 @@ fn bodies_bounds(app: &SolveApp, d: &Dialog) -> Aabb3 {
         if !names.contains(&name) {
             continue;
         }
-        let Some(x) = st.body(&source).map(|b| b.mesh().bounds()) else { continue };
+        let Some(x) = st.body(&source).map(|b| b.mesh_bounds()) else { continue };
         for corner in 0..8 {
             let pick = |bit: u8, lo: f64, hi: f64| if corner >> bit & 1 == 0 { lo } else { hi };
             bb.add(apply_point(&m, Vec3::new(pick(0, x.min.x, x.max.x), pick(1, x.min.y, x.max.y), pick(2, x.min.z, x.max.z))));
@@ -2304,7 +2305,7 @@ pub(crate) fn axes_through(app: &SolveApp, editing: Option<u64>, bodies: &[Strin
         }
         None => crate::open_meshing::session_world(&app.session),
     };
-    let boxes: Vec<_> = bodies.iter().filter_map(|n| world.body(n).map(|b| b.mesh().bounds())).collect();
+    let boxes: Vec<_> = bodies.iter().filter_map(|n| world.body(n).map(|b| b.mesh_bounds())).collect();
     let mut through = Vec::new();
     for c in &world.construct {
         let solidcraft_engine::doc::construct::ConstructGeom::Axis { origin, dir } = c.geom else { continue };

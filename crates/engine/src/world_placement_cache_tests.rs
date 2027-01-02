@@ -4,6 +4,7 @@ use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
+use solidcraft_doc::ModelBody;
 use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
@@ -266,6 +267,54 @@ fn selection_visibility_section_and_view_revisions_reuse_world_geometry() {
     session.invalidate_view(session.revision + 10);
     assert!(Arc::ptr_eq(&world, &session.world_state().unwrap()));
     assert!(Arc::ptr_eq(&world, &session.scratch().world_state().unwrap()));
+}
+
+/// #46641: the box a body keeps is that of its mesh, to the last bit, for a part's own bodies, its
+/// placed, turned, mirrored and patterned copies, an inserted mesh, a part shown where a drag has it,
+/// and after the design changed.
+#[test]
+fn a_kept_box_is_the_box_of_the_mesh() {
+    let mut session = Session::default();
+    run(&mut session, "parameters.add", json!({"name":"width","expression":"20 mm"}));
+    let first = run(&mut session, "component.create", json!({"name":"Part","grounded":false}))["occurrence"].as_u64().unwrap();
+    run(&mut session, "solid.box", json!({"length":"width","width":10,"height":8,"corner":[3,0,0],"body_name":"Flat"}));
+    run(&mut session, "solid.sphere", json!({"radius":7,"center":[40,5,2],"operation":"new","body_name":"Ball"}));
+    run(&mut session, "solid.mirror", json!({"bodies":["Ball"],"plane":"YZ"}));
+    run(&mut session, "solid.pattern.rectangular", json!({"bodies":["Flat"],"dir1":[0,1,0],"count1":3,"spacing1":25}));
+    let path = std::env::temp_dir().join(format!("solidcraft-kept-box-{}.stl", std::process::id()));
+    run(&mut session, "file.save_mesh", json!({"path":path}));
+    run(&mut session, "component.activate", json!({"component":0}));
+    run(&mut session, "file.insert_mesh", json!({"path":path,"name":"Scan"}));
+    let _ = std::fs::remove_file(&path);
+    let turned = json!({"occurrence":first,"translate":[9,80,3],"axis":[1,2,3],"angle":"35 deg"});
+    let second = run(&mut session, "occurrence.copy", turned)["occurrence"].as_u64().unwrap();
+    let mut boxes = Vec::new();
+    let mut check = |session: &Session, step: &str| {
+        let world = session.world_state().unwrap();
+        assert!(world.bodies.len() >= 11 && world.bodies.iter().any(|b| b.body.is_mesh()), "{step}: {} bodies", world.bodies.len());
+        for b in world.bodies.iter().chain(&session.model.state().bodies) {
+            let kept = b.mesh_bounds();
+            assert!(!kept.is_empty() && b.mesh_bounds_made(), "{step}: {}", b.name);
+            assert_eq!(kept, b.mesh().bounds(), "{step}: {}", b.name);
+            assert_eq!(kept, b.mesh_bounds(), "{step}: {}, with its own mesh made", b.name);
+        }
+        boxes.push(world.bodies.iter().map(ModelBody::mesh_bounds).collect::<Vec<_>>());
+    };
+    check(&session, "placed");
+    run(&mut session, "occurrence.move", json!({"occurrence":second,"translate":[10,20,0],"capture":false}));
+    check(&session, "moved, not captured");
+    let mut moved = crate::doc::IDENTITY;
+    moved[3] = [0., 0., 30., 1.];
+    session.drag_preview = Some(crate::DragPreview { design: session.doc.clone(), moves: [(second, moved)].into() });
+    check(&session, "dragged");
+    session.drag_preview = None;
+    run(&mut session, "parameters.change", json!({"name":"width","expression":"31 mm"}));
+    check(&session, "a parameter changed");
+    run(&mut session, "edit.undo", json!({}));
+    check(&session, "undone");
+    for pair in boxes.windows(2) {
+        assert_ne!(pair[0], pair[1], "each step moves a box");
+    }
 }
 
 #[test]
