@@ -297,6 +297,23 @@ const KICAD_IMPORT: &[OptionSpec] = &[
 const STL_ENCODING: OptionSpec =
     OptionSpec { param: "format", label: "Encoding", kind: OptionKind::Choice { choices: &[("stl", "Binary"), ("stla", "ASCII")], default: 0 } };
 
+/// Length unit of a unitless mesh export (`stl`, `stla`, `obj`).
+pub(super) const MESH_UNITS: OptionSpec = OptionSpec {
+    param: "units",
+    label: "Units",
+    kind: OptionKind::Choice {
+        choices: &[("mm", "Millimeters (mm)"), ("cm", "Centimeters (cm)"), ("m", "Meters (m)"), ("in", "Inches (in)"), ("ft", "Feet (ft)")],
+        default: 0,
+    },
+};
+
+/// How an exported mesh groups its triangles (`stla`, `obj`).
+pub(super) const MESH_SOLIDS: OptionSpec = OptionSpec {
+    param: "solids",
+    label: "Grouping",
+    kind: OptionKind::Choice { choices: &[("body", "Whole body"), ("face", "One per face"), ("named", "By named selection")], default: 0 },
+};
+
 const URDF_OPTIONS: &[OptionSpec] = &[
     OptionSpec { param: "mesh_prefix", label: "Mesh file prefix", kind: OptionKind::Text { default: "", hint: "package://robot/meshes/" } },
     OptionSpec {

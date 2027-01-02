@@ -2169,6 +2169,264 @@ fn an_ordinate_sets_preview_reads_a_view_changed_since_the_page_drew_it_as_the_s
     assert!(previewed.min.dist(drawn.min) < 1e-6 && previewed.max.dist(drawn.max) < 1e-6, "previewed {previewed:?}, drawn {drawn:?}");
 }
 
+/// What a Dimension tool shows at one step of the pointer: its preview, and what its text snaps to.
+type ShownAtStep = (String, std::result::Result<Value, String>);
+
+fn previews_and_snaps_at_steps(s: &Session, steps: &[Value]) -> Vec<ShownAtStep> {
+    let scene = |p| format!("{:?}", preview_scene(s, p).unwrap_or_else(|e| panic!("{p}: {e}")).groups);
+    steps.iter().map(|p| (scene(p), preview_snaps(s, p).map_err(|e| e.to_string()))).collect()
+}
+
+/// Checks that the tool shows on `s` at each of `steps` what it showed `before`.
+fn assert_tool_shows_the_same_at_steps(s: &Session, steps: &[Value], before: &[ShownAtStep], when: &str) {
+    let now = previews_and_snaps_at_steps(s, steps);
+    assert_eq!(now.len(), before.len(), "{when}");
+    let other = steps.iter().zip(now.iter().zip(before)).filter(|(_, (now, before))| now != before);
+    let other: Vec<&Value> = other.map(|(step, _)| step).collect();
+    assert!(other.is_empty(), "{when}: the tool shows something else at {other:?}");
+}
+
+/// What this thread did since the last ask that a preview has no need to: the designs it copied, the
+/// worlds it placed, the views it measured, the views it drew and the hidden sets it worked out.
+fn preview_work_since_last_ask() -> [usize; 5] {
+    let (measured, drawn) = (crate::drawing_view::VIEWS_MEASURED.take(), crate::drawing_scene::VIEWS_DRAWN_ALONE.take());
+    let (placed, hidden) = (crate::tests::WORLDS_PLACED.take(), crate::occurrences::DESIGN_HIDDEN_BUILDS.take());
+    [crate::tests::doc_copies::take(), placed, measured, drawn, hidden]
+}
+
+/// An assembly on two sheets, as the Dimension tool meets one: a Frame with a Base of 120 x 80 x 10 mm
+/// and, in it, a Bracket whose drilled Block of 30 x 20 x 15 mm is turned 25° about Y and moved to
+/// (40, 20, 30); the Frame again, 150 along Y; and a Lid over it all that the browser hides. What the
+/// design shows is drawn from the front at 1:1 and from the top at 1:2 on the first sheet, and from the
+/// right at 1:2 on the second.
+struct TiltedBrackets {
+    s: Session,
+    /// The front, top and right views.
+    views: [String; 3],
+    /// The Frame's two placements.
+    frames: [u64; 2],
+    bracket: u64,
+    /// How far the Brackets were raised since, in mm.
+    raised: f64,
+}
+
+fn tilted_brackets_on_two_sheets() -> TiltedBrackets {
+    let mut s = Session::default();
+    let placed = |s: &mut Session, id: &str, p: Value| run(s, id, p)["occurrence"].as_u64().unwrap();
+    let frame = placed(&mut s, "component.create", json!({"name": "Frame"}));
+    run(&mut s, "solid.box", json!({"length": 120, "width": 80, "height": 10, "body_name": "Base"}));
+    let bracket = placed(&mut s, "component.create", json!({"name": "Bracket"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 15, "body_name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"base": [15, 10, 0], "axis": [0, 0, 1], "radius": 4, "height": 15, "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let turned = json!({"occurrence": bracket, "axis": [0, 1, 0], "angle": "25 deg", "translate": [40, 20, 30], "capture": true});
+    run(&mut s, "occurrence.move", turned);
+    let second = placed(&mut s, "occurrence.copy", json!({"occurrence": frame, "translate": [0, 150, 0]}));
+    run(&mut s, "component.create", json!({"name": "Cover"}));
+    let lid = json!({"length": 120, "width": 80, "height": 3, "corner": [0, 0, 60], "body_name": "Lid", "operation": "new"});
+    run(&mut s, "solid.box", lid);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "browser.visibility", json!({"items": ["Lid"], "visible": false}));
+    run(&mut s, "drawing.create", json!({}));
+    run(&mut s, "drawing.sheet.add", json!({"name": "Second"}));
+    let views = [("Sheet 1", "front", [120, 90], "1:1"), ("Sheet 1", "top", [300, 150], "1:2"), ("Second", "right", [200, 150], "1:2")];
+    let views = views.map(|(sheet, view, at, scale)| {
+        let p = json!({"sheet": sheet, "view": view, "position_mm": at, "scale": scale, "shows": "design"});
+        run(&mut s, "drawing.view.base", p)["view"].as_str().unwrap().to_string()
+    });
+    TiltedBrackets { s, views, frames: [frame, second], bracket, raised: 0.0 }
+}
+
+/// Draws both sheets of [`tilted_brackets_on_two_sheets`], as the app does when each is opened.
+fn draw_both_sheets_of_brackets(s: &mut Session) {
+    for sheet in ["Sheet 1", "Second"] {
+        run(s, "drawing.scene", json!({"sheet": sheet}));
+    }
+}
+
+/// What a click with the Dimension tool asks for over [`tilted_brackets_on_two_sheets`]: each kind with
+/// its ends on the turned blocks and the bases, on every view, with the pointer on either side or on the
+/// text (its drag, alone), and placed by default.
+fn dimension_steps_over_brackets(a: &TiltedBrackets) -> Vec<(Value, Option<Value>)> {
+    let turn = cad_geom::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], 25f64.to_radians()).unwrap();
+    // A point of a block where the design places it, picked through its frame's placement.
+    let block = |p: [f64; 3], frame: usize| {
+        let [x, y, z] = cad_geom::affine::apply_point(&turn, p);
+        json!({"point": [x + 40.0, y + 20.0 + 150.0 * frame as f64, z + 30.0 + a.raised], "path": [a.frames[frame], a.bracket]})
+    };
+    let base = |p: [f64; 3]| json!({"point": p, "path": [a.frames[0]]});
+    let (near, far) = (block([0.0; 3], 0), block([30.0, 0.0, 0.0], 0));
+    let (corner, end) = (base([0.0, 0.0, 10.0]), base([120.0, 0.0, 10.0]));
+    let across = json!({"linear": {"a": block([0.0; 3], 1), "b": block([0.0, 20.0, 0.0], 1), "direction": "aligned"}});
+    let line = |x: f64, y: f64| json!({"line_through_mm": [x, y]});
+    let text = |x: f64, y: f64| json!({"text_to_mm": [x, y]});
+    let [front, top, right] = &a.views;
+    let asked = [
+        (front, json!({"linear": {"a": &near, "b": &far, "direction": "aligned"}}), vec![line(130.0, 125.0), line(130.0, 70.0), text(118.0, 128.0)]),
+        (
+            front,
+            json!({"linear": {"a": &corner, "b": block([30.0, 0.0, 15.0], 0), "direction": "horizontal"}}),
+            vec![line(120.0, 130.0), text(120.0, 60.0)],
+        ),
+        (front, json!({"length": {"edge": block([15.0, 0.0, 15.0], 0)}}), vec![line(130.0, 132.0), text(118.0, 128.0)]),
+        (front, json!({"chain": {"points": [&corner, &near, &far, &end], "direction": "horizontal"}}), vec![line(120.0, 130.0), line(120.0, 50.0)]),
+        (
+            front,
+            json!({"baseline": {"origin": &corner, "targets": [&near, &far], "direction": "horizontal"}}),
+            vec![line(120.0, 135.0), line(120.0, 50.0)],
+        ),
+        (
+            front,
+            json!({"ordinate": {"origin": base([0.0; 3]), "targets": [&near, &far], "direction": "horizontal"}}),
+            vec![line(120.0, 50.0), line(120.0, 140.0)],
+        ),
+        (right, across.clone(), vec![line(200.0, 180.0), line(200.0, 130.0)]),
+        (top, across, vec![line(340.0, 180.0)]),
+    ];
+    let mut steps = Vec::new();
+    for (view, kind, drags) in asked {
+        for drag in drags.into_iter().map(Some).chain([None]) {
+            steps.push((json!({"view": view, "kind": &kind}), drag));
+        }
+    }
+    steps
+}
+
+/// The parameters of one of [`dimension_steps_over_brackets`], its drag among them.
+fn dimension_step_with_its_drag((asked, drag): &(Value, Option<Value>)) -> Value {
+    let mut p = asked.clone();
+    if let Some(drag) = drag.as_ref().and_then(Value::as_object) {
+        p.as_object_mut().unwrap().extend(drag.clone());
+    }
+    p
+}
+
+/// A Dimension tool's preview goes over no part of an assembly (#32755): once its pages are drawn, the
+/// previews and snaps of every kind, on views of both sheets, copy no design, place no body, measure and
+/// draw no view and work out no hidden part again. They are what a session with nothing kept works out by
+/// doing all that: before the pages are drawn, from the pages, once the turned Brackets were raised, and
+/// once the browser shows the Lid, when the pages are out of date and again when they are drawn. Nor do
+/// they leave anything behind that holds the design, its placed bodies or its model.
+#[test]
+fn a_preview_on_an_assembly_copies_places_measures_and_draws_nothing() {
+    let mut a = tilted_brackets_on_two_sheets();
+    let raise = json!({"occurrence": a.bracket, "translate": [0, 0, 5], "capture": true});
+    let show = json!({"items": ["Lid"], "visible": true});
+    for edit in [None, Some(("occurrence.move", raise)), Some(("browser.visibility", show))] {
+        let when = edit.as_ref().map_or("first drawn", |(id, _)| *id);
+        if let Some((id, p)) = edit {
+            run(&mut a.s, id, p);
+            a.raised = 5.0;
+        }
+        let steps: Vec<Value> = dimension_steps_over_brackets(&a).iter().map(dimension_step_with_its_drag).collect();
+        let afresh = a.s.scratch();
+        *afresh.world_cache.lock().unwrap() = None;
+        *afresh.design_hidden_cache.lock().unwrap() = None;
+        let anew = previews_and_snaps_at_steps(&afresh, &steps);
+        preview_work_since_last_ask();
+        assert_tool_shows_the_same_at_steps(&a.s, &steps, &anew, &format!("{when}, the pages out of date"));
+        let [copied, _, measured, drawn, _] = preview_work_since_last_ask();
+        assert!(copied == 0 && measured >= steps.len() && drawn > 0, "{when}: {copied} copied, {measured} measured, {drawn} drawn");
+
+        draw_both_sheets_of_brackets(&mut a.s);
+        let world = a.s.world_state().unwrap();
+        let held = |s: &Session| [Arc::strong_count(&s.doc), Arc::weak_count(&s.doc), Arc::strong_count(&world), Arc::strong_count(&s.model.state())];
+        let before = held(&a.s);
+        preview_work_since_last_ask();
+        assert_tool_shows_the_same_at_steps(&a.s, &steps, &anew, &format!("{when}, from the pages"));
+        let done = preview_work_since_last_ask();
+        assert_eq!(done, [0; 5], "{when}: designs copied, worlds placed, views measured, views drawn, hidden sets worked out");
+        assert_eq!(held(&a.s), before, "{when}: what holds the design, its placed bodies and its model");
+    }
+}
+
+/// A click places on an assembly what the tool previewed, and leaves the pages' views as they are
+/// (#32755): each of the dimensions a preview shows is added without a body placed or a view measured or
+/// drawn again, and the sheets draw each where its preview was.
+#[test]
+fn a_click_places_the_previewed_dimension_and_keeps_the_pages_views() {
+    let mut a = tilted_brackets_on_two_sheets();
+    draw_both_sheets_of_brackets(&mut a.s);
+    let world = a.s.world_state().unwrap();
+    let (mut previewed, mut done) = (Vec::new(), Vec::new());
+    for step in &dimension_steps_over_brackets(&a) {
+        let p = dimension_step_with_its_drag(step);
+        let preview = preview_scene(&a.s, &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        preview_work_since_last_ask();
+        let added = run(&mut a.s, ADD, p.clone());
+        let [_, placed, measured, drawn, _] = preview_work_since_last_ask();
+        done.push([placed, measured, drawn]);
+        previewed.push((p, added, crate::drawing_scene::group_bounds(&preview.groups[0], &preview.fonts)));
+    }
+    assert_eq!(done, vec![[0; 3]; done.len()], "for each: worlds placed, views measured, views drawn");
+    assert!(Arc::ptr_eq(&world, &a.s.world_state().unwrap()), "the bodies were placed again");
+    let d = a.s.drawing("test").unwrap().clone();
+    let sheets: Vec<_> = d.sheets.iter().map(|sheet| crate::drawing_scene::build(&a.s, &d, sheet.id).unwrap()).collect();
+    for (p, added, preview) in &previewed {
+        let sheet = &sheets[usize::from(p["view"] == json!(&a.views[2]))];
+        let drawn = drawn_box(sheet, added);
+        assert!(preview.min.dist(drawn.min) < 1e-6 && preview.max.dist(drawn.max) < 1e-6, "{p}: previewed {preview:?}, drawn {drawn:?}");
+    }
+}
+
+/// A new dimension dragged as it is placed lies where a placed one is dragged to, though no side is
+/// worked out for it first: the drag would replace it. On a drawing whose pages aren't drawn its view is
+/// measured twice, for the drag and for the answer, not a third time for that side (#32755).
+#[test]
+fn a_new_dimensions_drag_works_out_no_side_for_it_to_replace() {
+    let mut a = tilted_brackets_on_two_sheets();
+    let mut measured = Vec::new();
+    for step in dimension_steps_over_brackets(&a) {
+        let p = dimension_step_with_its_drag(&step);
+        let (asked, Some(drag)) = step else { continue };
+        preview_work_since_last_ask();
+        let dragged = run(&mut a.s, ADD, p.clone());
+        measured.push(preview_work_since_last_ask()[2]);
+        let placed = run(&mut a.s, ADD, asked);
+        let (_, moved) = drag_to(&mut a.s, &placed, drag);
+        for field in ["offset_mm", "text"] {
+            assert_eq!(dragged["record"][field], moved["record"][field], "{p}: {field}");
+        }
+    }
+    assert_eq!(measured, vec![2; measured.len()], "the views measured for each dragged dimension");
+}
+
+/// A Dimension tool's preview, asked for at every step of the pointer, takes its view's lines and the boxes
+/// of the views beside it from what the page last drew (#32755): once the page is drawn, neither the
+/// preview nor its snaps draw a view, for a part and for a design of placed components alike, and both
+/// are what a session whose page was never drawn works out by drawing its views. A view the page would
+/// draw otherwise now is still drawn.
+#[test]
+fn a_dimensions_preview_draws_no_view_its_page_has_drawn() {
+    use crate::drawing_scene::VIEWS_DRAWN_ALONE;
+    for assembly in [false, true] {
+        let (mut s, front, others) = the_block_beside(&[(NamedView::Top, [200.0, 195.0])]);
+        if assembly {
+            run(&mut s, "component.create", json!({"name": "Bracket"}));
+            run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "corner": [0, 0, 40], "operation": "new"}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+        }
+        let first = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+        let kinds = [
+            json!({"ordinate": {"origin": [0.0, 0.0, 20.0], "targets": [[60.0, 0.0, 20.0]], "direction": "horizontal"}}),
+            json!({"linear": {"a": [0.0, 0.0, 20.0], "b": [60.0, 0.0, 20.0], "direction": "horizontal"}}),
+        ];
+        let at = |kind: &Value, offset: f64| json!({"view": ids::encode(front), "kind": kind, "offset_mm": offset});
+        let steps: Vec<Value> = kinds.iter().flat_map(|kind| [8.0, 10.0, 23.0].map(|offset| at(kind, offset))).collect();
+        VIEWS_DRAWN_ALONE.take();
+        let by_drawing = previews_and_snaps_at_steps(&s, &steps);
+        assert!(VIEWS_DRAWN_ALONE.take() >= steps.len(), "with no page drawn each preview draws its view");
+        run(&mut s, "drawing.scene", json!({"sheet": first}));
+        VIEWS_DRAWN_ALONE.take();
+        assert_tool_shows_the_same_at_steps(&s, &steps, &by_drawing, &format!("assembly {assembly}, from the page"));
+        assert_eq!(VIEWS_DRAWN_ALONE.take(), 0, "assembly {assembly}: a preview drew a view the page has");
+        run(&mut s, "drawing.view.edit", json!({"view": ids::encode(others[0]), "set": {"scale": "1:4"}}));
+        VIEWS_DRAWN_ALONE.take();
+        previews_and_snaps_at_steps(&s, &steps);
+        assert!(VIEWS_DRAWN_ALONE.take() > 0, "assembly {assembly}: a view changed since the page drew it is drawn");
+    }
+}
+
 /// An ordinate set is laid out among the views of its own sheet, so a view on another sheet leaves it
 /// as it is: the drawing's standing, which reads every sheet's views at once, still has it current.
 #[test]
@@ -3180,8 +3438,9 @@ fn an_overall_size_reads_to_the_tangent_of_a_spherical_cap() {
     let read = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
     reads(&read, 7.0, "7.00");
     // The view centres the cap's outline at (200, 150) at 1:1. The tangent is half the
-    // 7 mm width to its right, at mid-height, and the extension line starts a gap above it.
-    let tangent_start = Vec2::new(200.0 + 7.0 / 2.0, 150.0 + GAP_MM);
+    // 7 mm width to its right, at mid-height. The outline, a circle of 10, runs up from there and is
+    // a gap (1) aside sqrt(10² - 9²) further up: the extension line starts a gap above that (#44296).
+    let tangent_start = Vec2::new(200.0 + 7.0 / 2.0, 150.0 + 19.0_f64.sqrt() + GAP_MM);
     let extensions = layout_lines(&read, "extension_lines");
     assert!(extensions.iter().any(|line| line.first().is_some_and(|start| start.dist(tangent_start) < 1e-9)), "{read}");
 }
@@ -6427,6 +6686,64 @@ fn a_corner_shared_with_a_hidden_part_is_dimensioned_without_a_path() {
     }
 }
 
+/// A view of another configuration names a part by where that configuration keeps it (follow-up to
+/// #44554): the design moves the box into component A, whose occurrence the view hides, and the row
+/// the view draws leaves the box out of A. Its corners are named and its dimension has no warning; a
+/// view of the design itself leaves the box out.
+#[test]
+fn a_corner_is_named_where_the_views_configuration_keeps_its_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 80, "body_name": "Box"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "operation": "new_body", "body_name": "Other"}));
+    run(&mut s, "component.create", json!({"name": "A", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Box"], "component": "A"}));
+    let transfer = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::BodyTransfer { .. })).unwrap().name.clone();
+    run(&mut s, "config.configure", json!({"params": [], "features": [transfer]}));
+    run(&mut s, "config.row", json!({"name": "In A", "values": {(format!("suppress:{transfer}")): false}}));
+    run(&mut s, "config.row", json!({"name": "Apart", "values": {(format!("suppress:{transfer}")): true}}));
+    run(&mut s, "config.activate", json!({"row": "In A"}));
+    let hidden = s.doc.first_path(s.doc.model_body_component(s.model.state().body("Box").unwrap()));
+    assert_eq!(hidden.len(), 1, "the design keeps the box in A");
+    let (mut s, view) = drawn_from_the_front(s);
+    let v = ids::encode(view);
+    let across = json!({"view": v, "kind": {"linear": {"a": [0, 0, 0], "b": [100, 0, 0], "direction": "horizontal"}}});
+    run(&mut s, "drawing.view.edit", json!({"view": v, "set": {"hide": [hidden]}}));
+    let e = refused(&mut s, across.clone());
+    assert!(e.contains("doesn't draw that part"), "{e}");
+    run(&mut s, "drawing.view.edit", json!({"view": v, "set": {"configuration": "Apart"}}));
+    let added = run(&mut s, ADD, across);
+    assert!((added["value"].as_f64().unwrap() - 100.0).abs() < 1e-9, "{added}");
+    let read = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
+    assert!(read["warnings"].is_null(), "{read}");
+    run(&mut s, "drawing.view.edit", json!({"view": v, "set": {"configuration": "active"}}));
+    let read = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
+    assert!(read["warnings"][0].as_str().is_some_and(|w| w.contains("doesn't draw this part now")), "{read}");
+}
+
+/// A body the view's configuration leaves out keeps the place the design gives it: hidden there, it
+/// takes no part in naming a corner it shares with a body the view draws.
+#[test]
+fn a_corner_shared_with_a_hidden_part_the_views_configuration_leaves_out_is_named() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 80, "body_name": "Left"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 80, "corner": [100, 0, 0], "operation": "new", "body_name": "Right"}));
+    let right_box = s.doc.features.last().unwrap().name.clone();
+    run(&mut s, "component.from_bodies", json!({"bodies": ["Right"]}));
+    let right = s.doc.first_path(s.doc.model_body_component(s.model.state().body("Right").unwrap()));
+    assert_eq!(right.len(), 1, "the design keeps it in a component");
+    run(&mut s, "config.configure", json!({"params": [], "features": [right_box]}));
+    run(&mut s, "config.row", json!({"name": "Both", "values": {(format!("suppress:{right_box}")): false}}));
+    run(&mut s, "config.row", json!({"name": "Left only", "values": {(format!("suppress:{right_box}")): true}}));
+    run(&mut s, "config.activate", json!({"row": "Both"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let v = ids::encode(view);
+    run(&mut s, "drawing.view.edit", json!({"view": v, "set": {"hide": [right], "configuration": "Left only"}}));
+    let across = json!({"view": v, "kind": {"linear": {"a": [0, 0, 0], "b": [100, 0, 0], "direction": "horizontal"}}});
+    let added = run(&mut s, ADD, across);
+    let kind = &added["record"]["kind"]["linear"];
+    assert_eq!((&kind["a"]["body"], &kind["b"]["body"]), (&json!("Left"), &json!("Left")), "{added}");
+}
+
 /// A view that shows only what the design shows (#22107) leaves out a body hidden in the browser: a
 /// dimension on it is refused in words that say so, and one added before warns until the body is
 /// shown again. A view of every body still takes it.
@@ -6614,8 +6931,8 @@ fn a_cylinders_drag_placement_works_on_a_full_section_view() {
 
 /// Refusal cases for cylinder drag placement on section views (#509): dragging `line_through_mm`
 /// between a cylinder's ends on a full section view is refused with advice to place it past an end. Drag
-/// placement on an undrawn section view (a `"shaded"` full section view) is still refused
-/// with `"its view isn't drawn"`, leaving drawing and undo unchanged; an `"aligned"` section can't be made.
+/// placement on a shaded full section still works. A saved aligned section, which cannot be
+/// drawn, refuses both placements without changing the drawing or its undo history.
 #[test]
 fn a_cylinders_drag_on_undrawn_or_invalid_section_is_refused() {
     let (mut s, top, _, section, on_boss, on_bore) = sectioned_cylinder_views();
@@ -6649,14 +6966,33 @@ fn a_cylinders_drag_on_undrawn_or_invalid_section_is_refused() {
     assert!(e.contains("not supported yet: an aligned section"), "{e}");
     assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), (before, steps));
 
-    // A "shaded" full section view is not drawn yet either.
+    // Shading changes no dimension. The boss has radius 5, so both drag previews read diameter 10.
     run(&mut s, "drawing.view.edit", json!({"view": sec, "set": {"visual_style": "shaded"}}));
     let (before, steps) = (s.drawing("test").unwrap().to_json().unwrap(), s.undo.len());
-    for p in [
+    let drags = [
         json!({"view": sec, "kind": {"cylinder": {"face": on_boss}}, "text_to_mm": [345.0, 163.0]}),
         json!({"view": sec, "kind": {"cylinder": {"face": on_boss}}, "line_through_mm": [345.0, 145.0]}),
-    ] {
-        let e = refused_alike(&mut s, &p);
+    ];
+    for p in &drags {
+        let dry = previewed(&mut s, p);
+        reads(&dry, 10.0, "⌀10.00");
+    }
+    assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), (before, steps));
+
+    // A saved aligned cut can still be opened. Keep the same first leg and arrow side
+    // as the full section so the X-axis boss stays side-on for these dimension drags.
+    s.edit_drawing(EDIT, |d| {
+        use solidcraft_doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
+        let points = vec![Vec2::new(-10.0, 20.0), Vec2::new(50.0, 20.0), Vec2::new(50.0, 45.0)];
+        let v = d.views.iter_mut().find(|v| v.id == section).unwrap();
+        let ViewKind::Section { line, .. } = &mut std::sync::Arc::make_mut(v).kind else { panic!("expected a section") };
+        *line = CuttingLine::new(SectionKind::Aligned, points, ArrowSide::Left).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let (before, steps) = (s.drawing("test").unwrap().to_json().unwrap(), s.undo.len());
+    for p in &drags {
+        let e = refused_alike(&mut s, p);
         assert!(e.contains("its view isn't drawn"), "{p}: {e}");
     }
     assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), (before, steps));
@@ -6988,6 +7324,38 @@ fn tolerance_respects_drawing_units_angles_overrides_and_refusals() {
         let err = refused(&mut s, json!({"view": view_id, "kind": {"length": {"edge": [12.7, 0, 10]}}, "tolerance": bad}));
         assert!(!err.is_empty());
     }
+}
+
+/// A new drawing with a comma profile writes a dimension's tolerance and both its limits with a comma, and one
+/// that prints as it was saved with the point it had. Setting the profile again gives it the comma too.
+#[test]
+fn a_drawings_decimal_mark_reaches_tolerances_and_limits() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 62.5, "width": 30, "height": 10, "body_name": "Plate"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let v = ids::encode(view);
+    let mut add_with =
+        |tolerance: Value| run(&mut s, ADD, json!({"view": v, "kind": {"overall": {"body": "Plate"}}, "tolerance": tolerance}))["dimension"].clone();
+    let dimensions = [
+        add_with(json!({"plus": 0.05, "minus": 0.05})),
+        add_with(json!({"plus": 0.1, "minus": 0.05})),
+        add_with(json!({"upper": 62.6, "lower": 62.45})),
+    ];
+    let said = |s: &mut Session| dimensions.each_ref().map(|id| run(s, INSPECT, json!({"dimension": id}))["text"].as_str().unwrap().to_string());
+    assert_eq!(said(&mut s), ["62.50 ±0.05", "62.50 +0.10/−0.05", "62.60/62.45"]);
+    run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
+    let comma = ["62,50 ±0,05", "62,50 +0,10/−0,05", "62,60/62,45"];
+    assert_eq!(said(&mut s), comma);
+    s.edit_drawing("test", |d| {
+        d.prints_as_saved = true;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(said(&mut s), ["62,50 ±0.05", "62,50 +0.10/−0.05", "62.60/62.45"], "as it was saved");
+    run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
+    assert_eq!(said(&mut s), comma);
+    run(&mut s, "drawing.set", json!({"show_units": true}));
+    assert_eq!(said(&mut s), comma.map(|text| format!("{text} mm")), "with the unit after it");
 }
 
 /// First cylindrical face index of `body` in `s`, for picking cylinder axes cleanly in tests.
@@ -8147,6 +8515,50 @@ fn a_flat_pattern_view_dimensions_its_flat() {
     }
 }
 
+/// On a detail of a flat pattern view (#35304), a flat pattern dimension reads the flat's own size and is
+/// laid out at the detail's scale: the cut-out's centre is 30 mm from the left edge, 60 on paper at
+/// 2:1, and its diameter 10. One that measures to the right edge, or along the whole bend line, past
+/// the region, is refused, and so is one of the model's edges. A pick finds the flat's cut-out in the
+/// region, and nothing past its circle. Saved and opened again, both read the same.
+#[test]
+fn a_detail_of_a_flat_view_dimensions_its_flat() {
+    let (mut s, flat, _) = flat_plate("1:1", 0);
+    let region = json!({"circle": {"centre": [20, 35], "radius": 22}});
+    let made =
+        run(&mut s, "drawing.view.detail", json!({"parent": ids::encode(flat), "boundary": region, "scale": "2:1", "place": {"at": [340, 150]}}));
+    let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let from_left = add_flat(&mut s, detail, json!({"flat_distance": {"a": {"hole": [30, 35]}, "b": {"edge": [0, 35]}}}));
+    let [a, b] = dimension_line(&from_left);
+    assert!((value_of(&from_left) - 30.0).abs() < 1e-9 && (a.dist(b) - 60.0).abs() < 1e-6, "{from_left}");
+    let diameter = add_flat(&mut s, detail, json!({"flat_radial": {"hole": {"hole": [30, 35]}}}));
+    assert!((value_of(&diameter) - 10.0).abs() < 1e-9, "{diameter}");
+    for (kind, why) in [
+        (json!({"flat_distance": {"a": {"hole": [30, 35]}, "b": {"edge": [100, 35]}}}), "outside the detail"),
+        (json!({"flat_length": {"line": {"bend": 1}}}), "outside the detail"),
+        (json!({"length": {"edge": [50, 60, 2]}}), "nothing on it points at the model"),
+    ] {
+        let said = refused(&mut s, json!({"view": ids::encode(detail), "kind": kind}));
+        assert!(said.contains(why), "{kind}: {said}");
+    }
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let mut under = |x: f64, y: f64| {
+        let at = [340.0 + (x - 20.0) * 2.0, 150.0 + (y - 35.0) * 2.0];
+        s.execute("drawing.scene.line", &json!({"sheet": sheet, "point_mm": at, "band_mm": 1.0})).unwrap()
+    };
+    let hole = under(35.0, 35.0);
+    assert!(hole["flat"]["place"].get("hole").is_some(), "{hole}");
+    // On the left edge 21 mm above the region's middle: in its box, 29 mm from its centre.
+    let past = under(0.0, 56.0);
+    assert!(past.get("flat").is_none_or(Value::is_null), "{past}");
+
+    let drawing = s.open_drawing.unwrap();
+    let mut opened = reopened(&mut s, drawing, "flat-detail-dimensions.sc");
+    for added in [&from_left, &diameter] {
+        let p = json!({"dimension": added["dimension"]});
+        assert_eq!(run(&mut opened, INSPECT, p.clone())["value"], run(&mut s, INSPECT, p)["value"]);
+    }
+}
+
 /// A flat with tear reliefs, whose cuts the view draws (#39391), measures its edges and bend line as before:
 /// a cut is no edge of it, though each lies in line with a side of the flange. By hand
 /// ([`crate::cmd::drawing_view::tests::torn_sheet`]): the sheet is 40 across, the flange 40 − 2 · 10 = 20, and
@@ -8751,6 +9163,26 @@ fn an_extension_from_an_end_with_no_edge_in_line_is_unchanged() {
     let mut starts: Vec<Vec2> = layout_lines(&top, "extension_lines").iter().map(|line| line[0]).collect();
     starts.sort_by(|a, b| a.x.total_cmp(&b.x));
     assert!(same_points(&starts, &[Vec2::new(160.0, 166.0), Vec2::new(230.0, 166.0)], 1e-9), "{top}");
+}
+
+/// #44296's part: a 60 x 40 plate with its corners rounded, from above at 3:2 on (90, 130), its width
+/// between its side faces with its line above. The top of the view is at y 160. With R10 the sides end at
+/// y 145 and the round (15 on paper) is 1 mm aside sqrt(15² - 14²) = 5.385 further up, so each line starts at
+/// 151.385; with R0.76 (1.14 on paper) at 158.86 + sqrt(1.14² - 0.14²) + 1 = 160.991, a gap above the view.
+#[test]
+fn a_width_between_rounded_corners_starts_its_extension_lines_past_the_rounds() {
+    for (radius, y) in [(10.0, 146.0 + 29.0_f64.sqrt()), (0.76, 159.86 + (1.14_f64 * 1.14 - 0.14 * 0.14).sqrt())] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10}));
+        run(&mut s, "solid.fillet", json!({"edges": [[60, 0, 5], [60, 40, 5], [0, 0, 5], [0, 40, 5]], "radius": radius}));
+        run(&mut s, "drawing.create", json!({"name": "D", "template": "iso-a4-part", "first_sheet_name": "S"}));
+        run(&mut s, "drawing.view.base", json!({"sheet": "S", "view": "top", "scale": "3:2", "position_mm": [90, 130]}));
+        let faces = json!({"faces": {"a": [0, 20, 5], "b": [60, 20, 5], "direction": "horizontal"}});
+        let width = run(&mut s, ADD, json!({"view": "Top", "kind": faces, "offset_mm": 30}));
+        let mut starts: Vec<Vec2> = layout_lines(&width, "extension_lines").iter().map(|line| line[0]).collect();
+        starts.sort_by(|a, b| a.x.total_cmp(&b.x));
+        assert!(same_points(&starts, &[Vec2::new(45.0, y), Vec2::new(135.0, y)], 1e-6), "R{radius}: {width}");
+    }
 }
 
 /// Both ends on edges in line: a slot's floor (the 60 x 40 x 40 block of

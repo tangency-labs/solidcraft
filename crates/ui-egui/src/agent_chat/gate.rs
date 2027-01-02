@@ -229,6 +229,7 @@ const FILE_EXTENSIONS: &[&str] = &[
 
 /// Commands that read or write the file their `path` names although their id has no file verb.
 const FILE_PATH_COMMANDS: &[&str] = &[
+    "file.list",
     "assembly.bom",
     "assembly.propagate",
     "inspect.where_used",
@@ -262,12 +263,16 @@ fn reads_only(id: &str) -> bool {
                 | "plugin.check"
                 | "plugin.tools"
                 | "doc.info"
+                | "inspect.section.curves"
                 | "drawing.dimension.compare"
                 | "library.entry.status"
                 | "library.entry.picks"
+                | "mesh.check"
                 | "motion.load_case"
                 | "motion.motor_check"
                 | "canvas.check_dimensions"
+                | "scan.mesh_source"
+                | "view.camera"
                 | "tolerance.study.evaluate"
                 | "tolerance.study.simulate"
         )
@@ -517,6 +522,7 @@ fn command_on(id: &str, params: &Value, undo_left: usize, reach: Reach, unsaved:
     let file_command = id.starts_with("file.")
         || id.starts_with("doc.")
         || matches!(id, "render.export" | "render.start" | "document.close")
+        || matches!(id, "weld.library.set" | "weld.library.delete" | "weld.library.import")
         || crate::library_places::writes(id);
     // The question says which program a send to a slicer would start.
     // An app is named by its `target`: the user added it, and the question says which one starts.
@@ -1180,6 +1186,15 @@ mod tests {
         // A hostile name is shown without its control characters and cut at 200 characters.
         let Verdict::Ask(question) = exec("library.create", json!({"place": "/srv/lib", "name": long})) else { panic!("a write asks") };
         assert_eq!(question, format!("library.create: /srv/lib, Steel{}", "x".repeat(195)));
+        // The user's weld library: no undo brings an entry back.
+        for (id, p) in [
+            ("weld.library.set", json!({"procedure": {"number": "WPS-017"}})),
+            ("weld.library.delete", json!({"procedure": "WPS-017"})),
+            ("weld.library.import", json!({"text": "{}"})),
+        ] {
+            assert_eq!(exec(id, p), Verdict::Ask(id.into()));
+        }
+        assert_eq!(exec("weld.library.list", json!({})), Verdict::Run { change: false });
         // Nothing named: the command alone, as before.
         assert_eq!(exec("library.entry.remove", json!({})), Verdict::Ask("library.entry.remove".into()));
         assert_eq!(exec("library.entry.list", json!({"library": "user.shop"})), Verdict::Run { change: false });
@@ -1422,15 +1437,18 @@ mod tests {
             "select.all",
             "select.boundary",
             "select.clear",
+            "select.components",
             "select.edge_loop",
             "select.filter",
             "select.invert",
             "select.mode",
             "select.parallel_edges",
+            "select.region",
             "select.same_look",
             "select.same_surface",
             "select.set",
             "select.sharp_edges",
+            "select.tangent_faces",
             "tab.view.activate",
             "tab.view.beside",
             "tab.view.close",
@@ -1458,6 +1476,7 @@ mod tests {
             "tab.window.set_options",
             "ui.appBarCustomize",
             "ui.assistant",
+            "ui.dialog_apply",
             "ui.dialog_ok",
             "ui.palette",
             "ui.toggle_visibility",
@@ -1719,6 +1738,14 @@ mod tests {
         assert_eq!(asking_keys("engine.batch", &batch, 0), ["file.save", "file.export"]);
         assert_eq!(asking_keys("engine.batch", &json!({"commands": [{"command": "solid.box"}]}), 0), ["batch"]);
         assert_eq!(asking_keys("engine.execute", &json!({"command": "File.Save"}), 0), ["file.save"]);
+    }
+
+    #[test]
+    fn file_list_is_read_only_and_asks_for_path_in_app_only_mode() {
+        solidcraft_engine_app::install();
+        assert!(reads_only("file.list") && is_file_verb("file.list"));
+        assert!(matches!(command("file.list", &json!({"path": "/tmp/lib"}), 0), Verdict::Ask(_)));
+        assert_eq!(command_as("file.list", &json!({"path": "/tmp/lib"}), 0, Reach::OwnFiles), Verdict::Run { change: false });
     }
 
     #[test]
