@@ -58,6 +58,7 @@ mod convert;
 mod edit;
 mod field;
 pub mod relief;
+pub mod sides;
 pub use convert::{convert_faces, convert_faces_unchecked, ConvertRefusal, FaceConverted};
 pub use edit::{
     edit_faces, EdgeEdited, EdgeKind, EditLimits, EditRefusal, EditReport, FaceEdited, FaceRebuild,

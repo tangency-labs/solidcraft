@@ -6654,10 +6654,18 @@ fn keep_rebuild_directions(before: &FeatureKind, after: &mut FeatureKind) {
 }
 
 /// A Match Surface saved before it took the side of a turned target (`turned_side`, #42459) goes
-/// on facing as it did, whatever a redefine changes: the steps after it were made on that side.
+/// on facing as it did, whatever a redefine changes: the steps after it were made on that side. So
+/// does one saved before it looked for the target's face at the edges' own middle (`edge_middle`,
+/// #46635): it goes on from the face it had. A match of several sides (#46636) is new in both.
 fn keep_match_side(before: &FeatureKind, after: &mut FeatureKind) {
-    if let (FeatureKind::SurfaceMatch { turned_side: was, .. }, FeatureKind::SurfaceMatch { turned_side, .. }) = (before, after) {
-        *turned_side = *was;
+    if let (
+        FeatureKind::SurfaceMatch { turned_side: side_was, edge_middle: middle_was, .. },
+        FeatureKind::SurfaceMatch { turned_side, edge_middle, also, .. },
+    ) = (before, after)
+        && also.is_empty()
+    {
+        *turned_side = *side_was;
+        *edge_middle = *middle_was;
     }
 }
 
@@ -7494,6 +7502,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
     // also when it is edited, as its window's OK does: what was made on that face still fits.
     if let FeatureKind::SurfaceMatch { keep_other_faces, .. } = &old.kind
         && cid == "surface.match"
+        && params.get("sides").is_none_or(Value::is_null)
         && params.get("keep_other_faces").is_none_or(Value::is_null)
         && let Some(parameters) = params.as_object_mut()
     {

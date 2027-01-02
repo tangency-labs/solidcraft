@@ -1129,7 +1129,8 @@ pub fn profile_curve_point(_pieces: &[Seg2], _fraction: f64) -> Result<Vec2> {
 /// stay as close to the original surface as the conditions allow. Its history is over
 /// `[body, target]`: the face is the body's face, modified; its edges are new. With it comes a
 /// warning naming a trim at the kept side it could not keep. The body's other faces stay with
-/// `keep_others`; without, the rebuilt face is alone.
+/// `keep_others`; without, the rebuilt face is alone. Without `edge_middle` it goes on from the face
+/// of the target 0.80.0 found.
 ///
 /// # Errors
 /// Always, in the stub build.
@@ -1141,7 +1142,28 @@ pub fn match_surface(
     _seam: solidcraft_kernel_api::op_values::MatchSeam,
     _turned_side: bool,
     _keep_others: bool,
+    _edge_middle: bool,
 ) -> Result<(Body, Option<String>)> {
+    refused("match surface")
+}
+
+/// One side of a face a match moves with others: the body whose edges are picked, points on them, and
+/// the order the side holds there, G0 to G3.
+pub struct SideTarget<'a> {
+    /// The body whose edges are picked.
+    pub target: &'a Body,
+    /// Points on those edges.
+    pub pick: &'a [Vec3],
+    /// The order of contact, G0 to G3.
+    pub order: solidcraft_kernel_api::Continuity,
+}
+
+/// One to four sides of a face of `_body` matched together, each to its own target. Its history is
+/// over the body and the targets, in order.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn match_sides(_body: &Body, _faces: &[Vec3], _sides: &[SideTarget<'_>]) -> Result<(Body, Option<String>)> {
     refused("match surface")
 }
 

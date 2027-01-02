@@ -68,9 +68,9 @@ use solidcraft_kernel_solidcore::{
     face_split_extended_with, fillet_g2_with_g2_corners, fillet_max, fillet_max_each, fillet_max_each_by, foot_blend_body,
     half_space_body_sized_with, half_space_part_with, half_space_with, heal_curve_cusps, heal_tolerance_defects, intersect_prism_with,
     loft_regions_joined, loft_sheet_space_with_rails, loft_sheet_with_rails_joined, loft_sheet_with_rails_legacy_sides, loft_with_rails_joined,
-    match_surface_with_warning, native, neutral, offset_solid, patch_edges_crowned, patch_edges_with, patch_loops_across_with, plain_blend,
-    point_path, replace_matched_face_with, ruled_surface, sew_blend, sew_touching, stitch_split_with, sweep_path, sweep_path_with,
-    thicken_opposite_sides_with, trim, trim_sheet_keep_with, tspline_sheet, walls_of_loft,
+    match_sides_with_warning, match_surface_with_warning, native, neutral, offset_solid, patch_edges_crowned, patch_edges_with,
+    patch_loops_across_with, plain_blend, point_path, replace_matched_face_with, ruled_surface, sew_blend, sew_touching, stitch_split_with,
+    sweep_path, sweep_path_with, thicken_opposite_sides_with, trim, trim_sheet_keep_with, tspline_sheet, walls_of_loft,
 };
 /// Bodies through the exact exchange and back, for measuring it (the CLI's `exact_corpus` example).
 #[cfg(feature = "solidcore")]
@@ -163,12 +163,12 @@ pub use unrouted::{
     fitted_nurbs_region_sheet, fitted_nurbs_sheet, half_space, half_space_body_sized, half_space_part, inset_face, intersect_prism,
     loft_along_centerline, loft_blend, loft_blend_strips, loft_regions_shaped, loft_sheet_along_centerline, loft_sheet_planar_g1,
     loft_sheet_relimited, loft_sheet_shaped, loft_sheet_space_connected, loft_sheet_space_with_rails_joined,
-    loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends, loft_with_rails_shaped, match_surface, mesh_body, nurbs_region_sheet,
-    nurbs_region_sheet_with_planar_support, nurbs_sheet, offset_loop, offset_on_face, offset_on_face_to, offset_surface, offset_surface_with,
-    offset_tool, paired_riser_rounds, patch_path, patch_region, planar_regions_boolean_with_history, reduce_mesh, reduce_mesh_with_cleanup, repair,
-    replace_matched_face, revolve_about_axis, rounded_parts, ruled_chain_edge_direction, ruled_surface_noted, seam_ends_rejoined,
-    seam_ends_set_apart, sew, sew_touching_traced, solid_from_faces, split_at_facing_side, split_body_not_continued, split_by_plane,
-    split_sheet_where_it_cuts, stitch_split, stop_at_bodies, sweep_smooth, thicken_opposite_sides, thicken_tapered, touch_on_plane,
+    loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends, loft_with_rails_shaped, match_sides, match_surface, mesh_body,
+    nurbs_region_sheet, nurbs_region_sheet_with_planar_support, nurbs_sheet, offset_loop, offset_on_face, offset_on_face_to, offset_surface,
+    offset_surface_with, offset_tool, paired_riser_rounds, patch_path, patch_region, planar_regions_boolean_with_history, reduce_mesh,
+    reduce_mesh_with_cleanup, repair, replace_matched_face, revolve_about_axis, rounded_parts, ruled_chain_edge_direction, ruled_surface_noted,
+    seam_ends_rejoined, seam_ends_set_apart, sew, sew_touching_traced, solid_from_faces, split_at_facing_side, split_body_not_continued,
+    split_by_plane, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, sweep_smooth, thicken_opposite_sides, thicken_tapered, touch_on_plane,
     trim_dropped_keep, trim_sheet_keep, untrim, wall_to_next,
 };
 

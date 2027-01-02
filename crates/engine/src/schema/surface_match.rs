@@ -17,7 +17,8 @@ use crate::params;
 
 /// Rebuild one face of a surface body so that its boundary nearest a picked edge chain of another
 /// body lies on that chain and repeats that body's shape there up to `order`, while the opposite
-/// boundary keeps its place. The body keeps its name: a match changes it rather than making one.
+/// boundary keeps its place; or, with `sides`, so that up to four of its sides do so together. The
+/// body keeps its name: a match changes it rather than making one.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = target_unless_mirror)]
 pub struct MatchSurfaceParams {
@@ -31,7 +32,10 @@ pub struct MatchSurfaceParams {
     #[serde(default, deserialize_with = "target")]
     #[schemars(with = "String")]
     pub target: Option<String>,
-    pub edges: MatchEdges,
+    /// Points on one edge chain of the target: the rebuilt boundary takes its place.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "MatchEdges")]
+    pub edges: Option<MatchEdges>,
     /// How closely the seam follows the target: `g1` (tangent), `g2` (curvature, the default) or
     /// `g3`; or `mirror`: the picked edges lie in a mirror plane, which the rebuilt face leaves at a
     /// right angle, so that its mirror image carries on from it smoothly. In any case.
@@ -42,6 +46,12 @@ pub struct MatchSurfaceParams {
     /// picked edges, which must then not be straight.
     #[serde(default)]
     pub plane: Option<PlaneOrFace>,
+    /// In place of `target`, `edges` and `order`: one to four sides of the face, each with its own,
+    /// matched together so that all of them hold, at the corners they share too. Each entry is for
+    /// the side nearest its edges; the order of the entries does not matter. Sides matched one after
+    /// another undo each other where they share a corner.
+    #[serde(default)]
+    pub sides: Option<MatchSides>,
     /// Whether the body's other faces stay, joined to the rebuilt one. Default: true;
     /// `timeline.redefine` without it keeps what the match has. False leaves the rebuilt face alone in
     /// the body, and of several faces on one surface rebuilds the first, not the picked one, as
@@ -64,14 +74,108 @@ pub struct MatchSurfaceParams {
     pub participants: Option<StringList>,
 }
 
-/// The handler takes a match with no `target`, or with a `plane`, only with `order` mirror.
+/// One side of a match of several.
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MatchSideParams {
+    /// The body this side must meet, by name.
+    pub target: String,
+    pub edges: MatchEdges,
+    /// How closely the side follows its target: `g0` (position only), `g1` (tangent), `g2`
+    /// (curvature, the default) or `g3`, in any case.
+    #[serde(default)]
+    pub order: Option<SideOrder>,
+}
+
+/// The sides of a match of several, 1 to 4.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MatchSides(pub Vec<MatchSideParams>);
+
+impl<'de> Deserialize<'de> for MatchSides {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let sides = Vec::<Value>::deserialize(d)?;
+        if !(1..=4).contains(&sides.len()) {
+            return Err(D::Error::custom(whole("`sides` must list 1 to 4 sides, each {target, edges, order}")));
+        }
+        let known = ["target", "edges", "order"];
+        let mut out = Vec::new();
+        for (i, side) in sides.into_iter().enumerate() {
+            let n = i + 1;
+            if let Some(key) = side.as_object().and_then(|o| o.keys().find(|k| !known.contains(&k.as_str()))) {
+                return Err(D::Error::custom(whole(format!("side {n} of `sides` takes `target`, `edges` and `order`, not `{key}`"))));
+            }
+            let read = serde_json::from_value(side).map_err(|e| D::Error::custom(whole(format!("side {n} of `sides`: {}", plain(&e)))))?;
+            out.push(read);
+        }
+        Ok(MatchSides(out))
+    }
+}
+
+/// The words of an error a value of this file gave, without the mark that they are a whole message.
+fn plain(e: &serde_json::Error) -> String {
+    super::check::said(&e.to_string())
+}
+
+impl JsonSchema for MatchSides {
+    fn schema_name() -> Cow<'static, str> {
+        "MatchSides".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let side = generator.subschema_for::<MatchSideParams>();
+        json_schema!({"type": "array", "items": side, "minItems": 1, "maxItems": 4})
+    }
+}
+
+/// The continuity of one side of several: g0 to g3.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SideOrder(pub Continuity);
+
+impl<'de> Deserialize<'de> for SideOrder {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        if is_mirror(Some(&v)) {
+            return Err(D::Error::custom(whole("`order` mirror is not supported yet beside other sides: match the side in the mirror plane alone")));
+        }
+        v.as_str()
+            .and_then(Continuity::parse)
+            .filter(|g| g.order() <= Continuity::G3.order())
+            .map(SideOrder)
+            .ok_or_else(|| D::Error::custom(whole("`order` must be g0, g1, g2 or g3")))
+    }
+}
+
+impl JsonSchema for SideOrder {
+    fn schema_name() -> Cow<'static, str> {
+        "SideOrder".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"type": "string", "pattern": "^[gG][0123]$"})
+    }
+}
+
+/// The handler takes a match with no `target`, or with a `plane`, only with `order` mirror, and
+/// `sides` only without any of the keys it stands for.
 fn target_unless_mirror(schema: &mut Schema) {
-    let mirror = json!({"properties": {"order": {"pattern": "^\\s*[mM][iI][rR][rR][oO][rR]\\s*$"}}, "required": ["order"]});
-    let with_target = json!({"properties": {"plane": {"type": "null"}}, "required": ["target"]});
-    schema.insert("anyOf".into(), json!([with_target, mirror]));
+    let mirror = json!({"properties": {"order": {"pattern": "^\\s*[mM][iI][rR][rR][oO][rR]\\s*$"}}, "required": ["order", "edges"]});
+    let with_target = json!({"properties": {"plane": {"type": "null"}}, "required": ["target", "edges"]});
+    let several = json!({
+        "properties": {"sides": {"type": "array"}},
+        "required": ["sides"],
+        "not": {"anyOf": [{"required": ["target"]}, {"required": ["edges"]}, {"required": ["order"]}, {"required": ["plane"]}]}
+    });
+    let one = json!({"properties": {"sides": {"type": "null"}}, "anyOf": [with_target, mirror]});
+    schema.insert("anyOf".into(), json!([one, several]));
     // Left out is not the same as `null`, which the handler refuses.
-    if let Some(target) = schema.pointer_mut("/properties/target").and_then(Value::as_object_mut) {
-        target.remove("default");
+    for key in ["/properties/target", "/properties/edges"] {
+        if let Some(property) = schema.pointer_mut(key).and_then(Value::as_object_mut) {
+            property.remove("default");
+        }
     }
 }
 

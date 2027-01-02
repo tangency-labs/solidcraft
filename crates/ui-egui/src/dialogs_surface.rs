@@ -3102,7 +3102,11 @@ pub fn for_feature(
             };
             let mut fill = vec![source];
             let mut k = Surf::simple_restore(kind)?;
-            if let FeatureKind::SurfaceMatch { target, edges, mirror, .. } = kind {
+            if let FeatureKind::SurfaceMatch { target, edges, mirror, also, .. } = kind {
+                // The window has one target: its OK would drop the other sides (#46636).
+                if !also.is_empty() {
+                    return None;
+                }
                 // Edges of the surface itself were matched with no target.
                 fill.push(if target == body && mirror.is_some() { Vec::new() } else { vec![Sel::Body { name: target.to_string() }] });
                 fill.push(edges.iter().map(|p| crate::dialogs::edge_sel_on(s, Some(target.as_ref()), p.0)).collect::<Option<Vec<_>>>()?);

@@ -591,6 +591,7 @@ pub use loft_shape::{
 };
 pub use matchsurf::match_surface_with_warning;
 pub use matchsurf::seam_continuity;
+pub use matchsurf::sides::{MAX_SIDES, SideTarget, match_sides_with_warning};
 pub use measure::BodyMeasure;
 pub use measure::MassMeasure;
 pub use measure::box_levels;

@@ -13568,10 +13568,13 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             }
         }
         // A match reads its target where it is shown from the sheet's frame (#36313).
-        FeatureKind::SurfaceMatch { body, target, .. } => {
+        FeatureKind::SurfaceMatch { body, target, also, .. } => {
             frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
             reads.placed_body(st, body);
             reads.placed_body(st, target);
+            for side in also {
+                reads.placed_body(st, &side.target);
+            }
         }
         // A Stitch sews each body where it is shown from its first body's frame.
         FeatureKind::Stitch { bodies, body_features, form_seam: None, .. } => {

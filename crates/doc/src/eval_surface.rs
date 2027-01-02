@@ -1247,13 +1247,9 @@ pub(super) fn eval(
             }
             Ok(())
         }
-        FeatureKind::SurfaceMatch { body, faces, target, edges, order, mirror, turned_side, keep_other_faces } => {
+        FeatureKind::SurfaceMatch { body, faces, target, edges, order, mirror, turned_side, keep_other_faces, edge_middle, also } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let own = st.body(target).cloned().ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
-            if edges.is_empty() {
-                return Err(DocError::Invalid("a match needs a chain of the target's edges".into()));
-            }
             // Picked by a point on the face; without picks, the body's first face.
             let picked: Vec<cad_values::Vec3> = if faces.is_empty() {
                 let faces = mb.body.faces(mb.body.size() * 1e-2)?;
@@ -1269,13 +1265,19 @@ pub(super) fn eval(
             } else {
                 crate::plain(faces)
             };
-            // Read the target where it is shown from `body`, taking its saved edge picks with it
+            // Read a target where it is shown from `body`, taking its saved edge picks with it
             // (#36313).
-            let placed = shown_from(doc, &mb, &own, false)?;
-            let (tb, edge_points) = match &placed {
-                Some(m) => (st.body_in_frame(&own, m)?.body, edges.iter().map(|p| crate::apply_point(m, p.0)).collect::<Vec<_>>()),
-                None => (own.body.clone(), crate::plain(edges)),
+            let read = |target: &crate::BodyName, edges: &[crate::Position]| -> Result<(kernel::Body, Vec<cad_values::Vec3>)> {
+                let own = st.body(target).cloned().ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
+                if edges.is_empty() {
+                    return Err(DocError::Invalid("a match needs a chain of the target's edges".into()));
+                }
+                Ok(match &shown_from(doc, &mb, &own, false)? {
+                    Some(m) => (st.body_in_frame(&own, m)?.body, edges.iter().map(|p| crate::apply_point(m, p.0)).collect()),
+                    None => (own.body.clone(), crate::plain(edges)),
+                })
             };
+            let (tb, edge_points) = read(target, edges)?;
             // A trim at the kept side the match could not keep is named in the warning: the face
             // is rebuilt without it, as before such trims were carried (#34302). So is a face of
             // the sheet no longer joined to the rebuilt one, or crossed by it (#36287).
@@ -1285,7 +1287,16 @@ pub(super) fn eval(
                 ),
                 None => kernel::MatchSeam::Continue(*order),
             };
-            let (made, lost) = kernel::match_surface(&mb.body, &picked, &tb, &edge_points, seam, *turned_side, *keep_other_faces)?;
+            let (made, lost) = if also.is_empty() {
+                kernel::match_surface(&mb.body, &picked, &tb, &edge_points, seam, *turned_side, *keep_other_faces, *edge_middle)?
+            } else {
+                // The sides hold together only when they are matched together (#46636).
+                let more = also.iter().map(|side| Ok((read(&side.target, &side.edges)?, side.order))).collect::<Result<Vec<_>>>()?;
+                let first = kernel::SideTarget { target: &tb, pick: &edge_points, order: *order };
+                let more = more.iter().map(|((target, pick), order)| kernel::SideTarget { target, pick, order: *order });
+                let sides: Vec<_> = std::iter::once(first).chain(more).collect();
+                kernel::match_sides(&mb.body, &picked, &sides)?
+            };
             if let Some(lost) = lost {
                 append_warning(warning, lost);
             }

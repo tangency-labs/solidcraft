@@ -5195,6 +5195,17 @@ pub enum FeatureKind {
         /// (`format/pending/match-keeps-other-faces.rs`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep_other_faces: bool,
+        /// The face of the target the match goes on from is looked for at the middle of the picked
+        /// edges themselves (#46635), as in every match made since. Off in a match saved before, also
+        /// once it is edited: it goes on from the face found beside the edge, as it did
+        /// (`format/pending/surface-match-reads-the-edges-middle.rs`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        edge_middle: bool,
+        /// More sides of the face, matched together with the one `target`, `edges` and `order` are
+        /// for (#46636): each side nearest its own edges, all of them holding at once. None in a
+        /// match of one side, as in every one saved before.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        also: Vec<MatchSide>,
     },
     /// The B-spline faces at `faces` of `body` faired (`surface.fair`): each face's interior
     /// control vertices move to flatten the thin-plate (curvature-variation) energy of the face,
@@ -6200,6 +6211,16 @@ pub struct NetworkCurve {
 pub struct MirrorSide {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plane: Option<PlaneRef>,
+}
+
+/// A side of a face matched together with others (`SurfaceMatch`): the edge chain of `target` picked
+/// by `edges`, which the side nearest it moves to, and the order it holds there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct MatchSide {
+    pub target: BodyName,
+    pub edges: Vec<Position>,
+    #[serde(default = "match_order")]
+    pub order: Continuity,
 }
 
 impl crate::FeatureKind {
