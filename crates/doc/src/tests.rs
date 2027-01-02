@@ -5132,6 +5132,7 @@ fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
                 leave: Vec::new(),
                 follows_bodies: None,
                 copy_frames: Vec::new(),
+                turn_line: None,
             },
             None,
         )
@@ -5272,6 +5273,7 @@ fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
         leave: Vec::new(),
         follows_bodies: None,
         copy_frames: Vec::new(),
+        turn_line: None,
     };
     let moved = doc.add_feature(shift(&[made], true), None).unwrap();
     doc.feature_mut(moved).unwrap().body_names = vec!["C".into()];
@@ -9587,6 +9589,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
                 leave: Vec::new(),
                 follows_bodies: None,
                 copy_frames: Vec::new(),
+                turn_line: None,
             },
             Some("MoveAbout"),
         )
@@ -11915,6 +11918,7 @@ pub(crate) mod copy_lineage {
             leave: Vec::new(),
             follows_bodies: None,
             copy_frames: Vec::new(),
+            turn_line: None,
         }
     }
 

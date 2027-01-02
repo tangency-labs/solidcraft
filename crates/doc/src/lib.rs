@@ -406,7 +406,6 @@ pub use eval::lost_blend_picks;
 pub use eval::map_wire;
 pub use eval::mesh_content_digest;
 pub use eval::missing_copied_bodies;
-pub use eval::move_turn_point;
 pub use eval::new_setback_from;
 pub use eval::object_height;
 pub use eval::offset_face_names_one_piece;
@@ -477,6 +476,7 @@ pub use eval::{ThreadStartAsk, thread_start_in};
 pub use eval::{cable_centreline_now, installation_now, part_frame, solved_shape};
 #[doc(hidden)]
 pub use eval::{cable_part_frame_salt, edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt, tapped_wall_probe_salt};
+pub use eval::{copy_turn_line, move_turn_point, turn_edge_body};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, records_kept_piece};
 pub use eval::{patch_picks_kept, picks_to_keep, surface_edge_picks};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
