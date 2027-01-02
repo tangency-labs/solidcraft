@@ -1856,16 +1856,8 @@ fn bent(foot: &Foot, plan: &Plan, ask: &Ask) -> Option<Bent> {
     if !on_faces(foot.post.1, &on_walls) || !on_faces(foot.floor.1, &on_floor) {
         return None;
     }
-    let edge = |s: &SpaceBezier| if s.degree() == 1 { line(arr(s.start()), arr(s.end())) } else { EdgeSpec::Rational(Box::new(*s)) };
-    let skin = skin.into_iter().map(|face| {
-        let edges: Vec<EdgeSpec> = face.edges.iter().map(edge).collect();
-        match face.rows {
-            Some(rows) => Skin::Patch(rows, edges),
-            None => Skin::Flat(edges),
-        }
-    });
     Some(Bent {
-        bead: laid(foot, skin.collect(), 0.0).ok()?,
+        bead: laid(foot, skin.into_iter().map(skin_of).collect(), 0.0).ok()?,
         clear: proved_clear(foot, &cells, slack_of(ask.size), false),
         raised: furthest(toes.into_iter(), LEANS_AWAY),
         under: [throats, climbs].map(|sizes| furthest(sizes.into_iter().filter(|[asked, built]| built < asked), SHOWN)),
@@ -1880,12 +1872,36 @@ fn sewn(foot: &Foot, plan: &Plan, ask: &Ask) -> Result<Body> {
 /// The closed skin `skin` round `foot`, its first face on the floor, as one body; cut to the floor's part
 /// where it runs on `depth` under it.
 fn laid(foot: &Foot, skin: Vec<Skin>, depth: f64) -> Result<Body> {
+    let mut bead = closed(skin, foot.m)?;
+    if depth > 0.0 {
+        bead = solidcraft_kernel::boolean(&bead, foot.floor.1, BoolOp::Cut)?.ok_or(APART)?;
+    }
+    if bead.lumps()?.len() == 1 { Ok(bead) } else { Err(APART) }
+}
+
+/// The body whose skin is `faces`, the first one on a floor of unit normal `m`.
+pub(super) fn of_faces(faces: Vec<RingFace>, m: P3) -> Option<Body> {
+    closed(faces.into_iter().map(skin_of).collect(), m).ok()
+}
+
+/// `face` as it is sewn.
+fn skin_of(face: RingFace) -> Skin {
+    let edge = |s: &SpaceBezier| if s.degree() == 1 { line(arr(s.start()), arr(s.end())) } else { EdgeSpec::Rational(Box::new(*s)) };
+    let edges: Vec<EdgeSpec> = face.edges.iter().map(edge).collect();
+    match face.rows {
+        Some(rows) => Skin::Patch(rows, edges),
+        None => Skin::Flat(edges),
+    }
+}
+
+/// The closed skin `skin`, its first face on a floor of unit normal `m`, as one body.
+fn closed(skin: Vec<Skin>, m: P3) -> Result<Body> {
     let edges: Vec<Vec<EdgeSpec>> = skin.iter().map(Skin::edges).collect();
     let loops: Vec<Vec<[P3; 3]>> = edges.iter().map(|e| e.iter().map(three).collect()).collect();
     let mut over = one_sided(&loops).ok_or(APART)?;
     // the first face, on the floor, looks down
     let look = |points: &[[P3; 3]]| points.iter().fold([0.0; 3], |sum, [a, _, b]| vadd(sum, cross(vsub(*a, points[0][0]), vsub(*b, points[0][0]))));
-    if loops.first().is_none_or(|l| l.is_empty() || dot(look(l), foot.m) > 0.0) {
+    if loops.first().is_none_or(|l| l.is_empty() || dot(look(l), m) > 0.0) {
         over.iter_mut().for_each(|o| *o = !*o);
     }
     let specs: Vec<FaceSpec> = skin
@@ -1907,11 +1923,7 @@ fn laid(foot: &Foot, skin: Vec<Skin>, depth: f64) -> Result<Body> {
             FaceSpec { loops: vec![turned], surface, probe }
         })
         .collect();
-    let mut bead = sew_touching_traced(&specs)?.0;
-    if depth > 0.0 {
-        bead = solidcraft_kernel::boolean(&bead, foot.floor.1, BoolOp::Cut)?.ok_or(APART)?;
-    }
-    if bead.lumps()?.len() == 1 { Ok(bead) } else { Err(APART) }
+    Ok(sew_touching_traced(&specs)?.0)
 }
 
 /// The root all the way round `foot`, from the start of the side picked and back to it (an open one's

@@ -173,6 +173,7 @@ mod told;
 mod touching;
 mod tube_foot;
 mod tube_groove;
+mod unlike_corner;
 mod walls;
 mod whole_faces;
 
@@ -7419,7 +7420,7 @@ fn joint_faces(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<([[f64; 3];
 }
 
 /// A point of face `face` of `body` at `p` (within `reach` of it) and the face's normal there.
-fn on_face(body: &Body, face: usize, p: [f64; 3], reach: f64) -> Option<([f64; 3], [f64; 3])> {
+pub(crate) fn on_face(body: &Body, face: usize, p: [f64; 3], reach: f64) -> Option<([f64; 3], [f64; 3])> {
     let v = body.point_lies_on_face(face, p.into(), reach).ok().flatten()?;
     let n = body.face_normal_at(face, v).ok().flatten()?;
     Some(([v.x, v.y, v.z], [n.x, n.y, n.z]))

@@ -856,9 +856,10 @@ mod tests {
 
     /// B42-4b: a stem 100 x 8 welded along its front and at its end, a weld each. Alike (a5, legs L 7.0711) the later one
     /// runs on round the corner to the first, a quarter cone, pi L^3 / 12 = 92.56 mm3: 25 x 100 and 25 x 8 + 92.56, drawn,
-    /// opened again and weighed. An a3 (9 mm2) after an a5, and an a5 after an a3: the later one's corner grows from the one
-    /// size to the other, 47.657741 mm3 (k031, two integrals that agree), and no step is told. The first one a body, the
-    /// corner stays; gone, it is bare.
+    /// opened again and weighed. An a3 (9 mm2) after an a5, and an a5 after an a3: the a5 goes round at its full size and comes down
+    /// beside the a3, over 3.2 of the end's 8 mm and over 7.0711 of the front's 100 (W246), and no step is told. By hand that
+    /// is (l² + l Δ + 13/35 Δ²) / 2 - 9 = 7.485714 mm2 in the mean, with l = 3 √2 and Δ = 2 √2. (The corner grew from the one size to the
+    /// other, 47.657741 mm3.) The first one a body, the corner stays; gone, it is bare.
     #[test]
     fn welds_that_meet_at_an_outside_corner_run_round_it_w622() {
         let cone = |a: f64| std::f64::consts::PI * leg(a) * leg(a) * leg(a) / 12.0;
@@ -871,7 +872,8 @@ mod tests {
                 let weld = fillet(&s, "Stem", at, a);
                 s.execute("weld.create", &weld).unwrap();
             }
-            let corner = if first == then { cone(then) } else { 47.657_741 };
+            let down = 7.485_714_286 * if first > then { 3.2 } else { leg(5.0) };
+            let corner = if first == then { cone(then) } else { cone(5.0) + down };
             let want = [first * first * 100.0, then * then * 8.0 + corner];
             is(&what("drawn"), &drawn(&s, &s.weld_beads()), &want);
             let ids: Vec<u64> = s.doc.welds.iter().map(|w| w.id).collect();
@@ -892,7 +894,8 @@ mod tests {
     }
 
     /// The a5 along the stem's front and the a3 at its end, 72 mm3, with a post whose corner stands 2 mm off the stem's both
-    /// ways: the corner between them, 47.657741 mm3, without the 6.105112 that lie in the post (integrated apart), no step.
+    /// ways: the corner between them, a quarter cone of 92.560060 mm3 and 3.2 mm of the way down (above), without the 22.144785 that lie in the post
+    /// (integrated apart), no step.
     #[test]
     fn a_corner_between_two_sizes_stays_out_of_a_post_w622c() {
         let mut s = Session::default();
@@ -903,9 +906,33 @@ mod tests {
             let weld = fillet(&s, "Stem", at, a);
             s.execute("weld.create", &weld).unwrap();
         }
-        is("drawn", &drawn(&s, &s.weld_beads()), &[2500.0, 72.0 + 47.657_741 - 6.105_112]);
+        is("drawn", &drawn(&s, &s.weld_beads()), &[2500.0, 72.0 + 92.560_060 + 23.954_286 - 22.144_785]);
         let later = s.doc.welds[1].id;
         assert!(!s.weld_notices(later).unwrap().iter().any(|n| n.text().is_some_and(|t| t.contains("with a step"))));
+    }
+
+    /// W246: an a3 at the end of a stem 12 thick, 9 mm2 x 12, between two a5 along its sides, 25 mm2 x 100, in every order they can be made in.
+    /// Each a5 goes round its corner, a quarter cone, and comes down over 2/5 of the 12 mm, so both have room there. Whoever lays them, the
+    /// metal of the three together is the same by hand, and no step is told.
+    #[test]
+    fn a_short_side_between_two_larger_welds_has_room_for_both_w246() {
+        let cone = std::f64::consts::PI * leg(5.0) * leg(5.0) * leg(5.0) / 12.0;
+        let want = 2.0 * 2500.0 + 108.0 + 2.0 * (cone + 7.485_714_286 * 4.8);
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut s = Session::default();
+            boxed(&mut s, "Plate", [200.0, 100.0, 10.0], [-100.0, -50.0, -10.0]);
+            boxed(&mut s, "Stem", [100.0, 12.0, 40.0], [-50.0, -6.0, 0.0]);
+            for k in order {
+                let (at, a) = [([0.0, -6.0, 0.0], 5.0), ([50.0, 0.0, 0.0], 3.0), ([0.0, 6.0, 0.0], 5.0)][k];
+                let weld = fillet(&s, "Stem", at, a);
+                s.execute("weld.create", &weld).unwrap();
+            }
+            let all: f64 = drawn(&s, &s.weld_beads()).iter().sum();
+            assert!((all - want).abs() < 1e-2, "{order:?}: {all}, by hand {want}");
+            let ids: Vec<u64> = s.doc.welds.iter().map(|w| w.id).collect();
+            let corner = |n: &WeldNotice| n.text().is_some_and(|t| t.contains("corner"));
+            assert!(!ids.iter().any(|id| s.weld_notices(*id).unwrap().iter().any(corner)), "{order:?}");
+        }
     }
 
     /// How many corners weld `id` is told to leave bare.
