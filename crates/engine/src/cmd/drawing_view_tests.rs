@@ -8925,6 +8925,106 @@ fn a_view_with_thread_symbols_takes_the_rows_chamfer_depth() {
     assert!((volume - want).abs() < 1e-2, "{volume} for {want}");
 }
 
+/// The shaft of [`a_view_draws_a_modelled_shaft_thread_as_a_symbol`], whose cut M8 is called T in a timeline
+/// folder Threads, with the parameter Plain, 0.
+fn threaded_shaft() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "Plain", "expression": "0", "unit": ""}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "body_name": "Shaft"}));
+    let thread = json!({
+        "name": "T", "face": [4, 0, 10], "designation": "M8", "length": 10, "from": [4, 0, 20], "modeled": true, "clearance": 0.1, "ease_out": 1.5
+    });
+    run(&mut s, "solid.thread", thread);
+    run(&mut s, "timeline.group", json!({"name": "Threads", "features": ["T"]}));
+    s
+}
+
+/// `s` with what `config.configure` takes as `targets` configured, and two rows: Threaded, with `column` at
+/// `threaded`, and Blank, with it at `blank`.
+fn threaded_and_blank(mut s: Session, targets: Value, column: &str, [threaded, blank]: [Value; 2]) -> Session {
+    run(&mut s, "config.configure", targets);
+    for (name, value) in [("Threaded", threaded), ("Blank", blank)] {
+        run(&mut s, "config.row", json!({"name": name, "values": {column: value}}));
+    }
+    s
+}
+
+/// Whether view `view` draws from another copy with thread symbols than without ([`ViewSessions::choice`]).
+fn symbols_count(s: &Session, view: u64) -> bool {
+    let mut resolved = s.drawing("test").unwrap().resolve_view(view).unwrap();
+    let sessions = ViewSessions::new(s);
+    let [with, without] = [true, false].map(|symbols| {
+        resolved.thread_symbols.value = symbols;
+        sessions.choice(&resolved)
+    });
+    with != without
+}
+
+/// #46919: a view with thread symbols draws those of the configuration it shows, whichever is active. Threaded
+/// has the shaft's two root lines and its limit line, its outline from the exact shape, also while the active
+/// Blank suppresses the thread: by a column of the thread or of its timeline folder, or by a rule of the table.
+/// Blank has none, and by a column it draws from the copy a view without the symbols draws from.
+#[test]
+fn a_view_draws_thread_symbols_by_the_configuration_it_shows() {
+    for by in ["a column of the thread", "a column of its folder", "a rule"] {
+        let s = threaded_shaft();
+        let mut s = match by {
+            "a column of the thread" => threaded_and_blank(s, json!({"features": ["T"]}), "suppress:T", [json!(false), json!(true)]),
+            "a column of its folder" => {
+                threaded_and_blank(s, json!({"folders": ["Threads"]}), "suppress_folder:Threads", [json!(false), json!(true)])
+            }
+            _ => {
+                let mut s = threaded_and_blank(s, json!({"params": ["Plain"]}), "Plain", [json!("0"), json!("1")]);
+                let rule = json!({"id": "plain", "name": "No thread when plain",
+                    "condition": {"type": "parameter", "parameter": "Plain", "operator": "eq", "expression": "1"},
+                    "effect": {"type": "drive_suppression", "feature": "T", "value": true}});
+                run(&mut s, "config.rule", json!({ "rule": rule }));
+                s
+            }
+        };
+        run(&mut s, "config.activate", json!({"row": "Blank"}));
+        assert!(!s.doc.has_modelled_threads(), "{by}: Blank has no thread");
+        let (mut s, [front, ..]) = three_views_of(s);
+        for active in ["Blank", "Threaded"] {
+            in_the_model(&mut s, "config.activate", json!({"row": active}));
+            for (shows, lines) in [("Threaded", 3), ("Blank", 0)] {
+                edit_view(&mut s, front, json!({"configuration": shows, "thread_symbols": true}));
+                let (threads, exact) = drawn_threads(&s, front);
+                assert_eq!((threads.len(), exact), (lines, 1), "{by}, {active} active, {shows} shown: {threads:?}");
+                if by != "a rule" {
+                    assert_eq!(symbols_count(&s, front), lines > 0, "{by}, {active} active, {shows} shown");
+                }
+            }
+        }
+    }
+}
+
+/// #46919: the same where a motion study's step switches the configuration: from the active Blank to Threaded at
+/// step 5, and from the Threaded a view shows to Blank. A view of the design as it is, in Blank, draws from the
+/// design itself, and a thread suppressed by hand, which no row names, has no symbol in any row.
+#[test]
+fn thread_symbols_count_by_the_configuration_a_motion_study_switches_to() {
+    let mut s = threaded_and_blank(threaded_shaft(), json!({"features": ["T"]}), "suppress:T", [json!(false), json!(true)]);
+    run(&mut s, "motion.study", json!({"name": "Cut", "steps": 10, "configs": [{"step": 5, "config": "Threaded"}]}));
+    run(&mut s, "motion.study", json!({"name": "Strip", "steps": 10, "configs": [{"step": 0, "config": "Blank"}]}));
+    run(&mut s, "config.activate", json!({"row": "Blank"}));
+    let (mut s, [front, ..]) = three_views_of(s);
+    edit_view(&mut s, front, json!({"thread_symbols": true}));
+    let resolved = s.drawing("test").unwrap().resolve_view(front).unwrap();
+    assert!(ViewSessions::new(&s).choice(&resolved).is_placed(), "the design as it is has no thread");
+    for (shows, study, step, lines) in [("active", "Cut", 4, 0), ("active", "Cut", 5, 3), ("Threaded", "Strip", 0, 0)] {
+        edit_view(&mut s, front, json!({"configuration": shows, "pose": {"study": study, "step": step}}));
+        let (threads, _) = drawn_threads(&s, front);
+        assert_eq!((threads.len(), symbols_count(&s, front)), (lines, lines > 0), "{shows}, step {step} of {study}: {threads:?}");
+    }
+
+    let mut s = threaded_and_blank(threaded_shaft(), json!({"params": ["Plain"]}), "Plain", [json!("0"), json!("1")]);
+    run(&mut s, "timeline.suppress", json!({"feature": "T", "suppressed": true}));
+    let (mut s, [front, ..]) = three_views_of(s);
+    edit_view(&mut s, front, json!({"configuration": "Threaded"}));
+    assert!(!symbols_count(&s, front), "no row gives the thread back");
+}
+
 /// A view's list of failing features is that of the copy it draws: the sphere that fails in its
 /// row, and that its motion study's step puts right, is not listed (#30710).
 #[test]
