@@ -100,6 +100,12 @@ pub(crate) struct FaceInfo {
     pub parted: BTreeSet<String>,
 }
 
+/// The most names builds before #3438 gave the pieces of one face that each face around them is told
+/// apart by too ([`Names::as_guessed`]): past it those are told apart by the face's name of today alone.
+/// A design holds one or two of them, while a damaged model cache could hold one per face, and each face
+/// would get them all.
+const MOST_STEMS: usize = 16;
+
 impl Names {
     /// These names as builds before #3438 gave them ([`FaceInfo::guessed`]), with the faces around each
     /// piece named so too. `None` where they are the names of today. A name those builds saved is
@@ -118,7 +124,10 @@ impl Names {
             }
             let (mut faces, mut info) = (self.faces.to_vec(), self.info.clone());
             for (name, face) in faces.iter_mut().zip(&mut info) {
-                let then = |bound: &String| stems.get(bound.as_str()).cloned().unwrap_or_else(|| BTreeSet::from([bound.clone()]));
+                let then = |bound: &String| match stems.get(bound.as_str()) {
+                    Some(stems) if stems.len() <= MOST_STEMS => stems.clone(),
+                    _ => BTreeSet::from([bound.clone()]),
+                };
                 face.bounds = face.bounds.iter().flat_map(then).collect();
                 let Some(guessed) = face.guessed.take() else { continue };
                 // (another face has it on this body; a later one may not)
@@ -350,7 +359,8 @@ pub(crate) fn guessed_before(lineage: &Lineage, f: &crate::Feature) -> BTreeSet<
 /// `names` with the names builds before #3438 gave the faces (`then`): each face that had another one
 /// keeps it ([`FaceInfo::guessed`]), for edge names only where another face has it now
 /// ([`FaceInfo::edge_former`]). The names still older builds gave are those a face had besides its
-/// name then, not any written with a name of today.
+/// name then, not any written with a name of today. A face such a face was merged into keeps its own
+/// name and answers to the other's of then as builds before did ([`FaceInfo::aliases`]).
 fn keep_guessed_names(mut names: Names, then: &Names) -> Names {
     #[cfg(test)]
     NAMED_AS_BEFORE.with(|n| n.set(n.get() + 1));
@@ -358,6 +368,8 @@ fn keep_guessed_names(mut names: Names, then: &Names) -> Names {
     let free = |name: &Option<String>| name.clone().filter(|name| !taken.contains(name));
     for ((now, info), (name, had)) in names.faces.iter().zip(names.info.iter_mut()).zip(then.faces.iter().zip(&then.info)) {
         (info.former, info.edge_former, info.lent) = (free(&had.former), had.edge_former.clone(), free(&had.lent));
+        info.synonyms.extend(had.synonyms.iter().filter(|other| !taken.contains(*other)).cloned());
+        info.aliases.extend(had.aliases.iter().filter(|other| !taken.contains(*other)).cloned());
         if now == name {
             continue;
         }
@@ -365,7 +377,6 @@ fn keep_guessed_names(mut names: Names, then: &Names) -> Names {
         if taken.contains(name) {
             info.edge_former = Some(name.clone());
         }
-        info.synonyms.extend(had.synonyms.iter().filter(|other| !taken.contains(*other)).cloned());
         for (earlier, alone) in &had.earlier {
             info.earlier.entry(earlier.clone()).or_insert(*alone);
         }

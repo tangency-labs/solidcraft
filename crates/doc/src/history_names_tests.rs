@@ -1357,6 +1357,51 @@ fn a_saved_name_of_an_end_wall_that_means_two_faces_now_is_refused() {
     }
 }
 
+/// The end wall can become part of another face of the same plane: here a Combine joins a tab to the
+/// shell, whose side lies in the wall's plane and, the tab being the target, gives the face its name.
+/// The chamfer a design saved on a corner of the wall, by the name the wall had before #3438, stays on
+/// that corner and fills it from the opening up to the round inside, whose radius is 1: at a distance `u`
+/// from the corner it is `0.4 - u` wide and `3.5 - sqrt(1 - u^2)` high.
+#[test]
+fn an_end_wall_joined_into_another_face_answers_to_the_name_designs_saved() {
+    use cad_geom::det::DetMath;
+    let tab = json!({"id": 4, "name": "Plate", "type": "box", "operation": "new_body", "body_names": ["Tab"],
+                     "corner": [2.5, 34.5, -5.0], "length": "21.5", "width": "5.5", "height": "6"});
+    let join = json!({"id": 5, "name": "Join", "type": "combine", "target": "Tab", "tools": ["Body1"], "operation": "join"});
+    let chamfer = json!({"id": 6, "name": "Chamfer", "type": "chamfer", "edge_names": [format!("F3:inner(F1:-x)|{END_WALL}")],
+                         "edges": [[2.5, 34.5, 1.25]], "distance": "0.4"});
+    let volume = |later: &[serde_json::Value]| {
+        let model = round_ended_shell(later);
+        let errors: Vec<_> = model.results.iter().filter_map(|result| result.error.as_ref()).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let state = model.state();
+        let body = state.body("Tab").unwrap();
+        let names = crate::naming::names(body);
+        let merged = names.info.iter().filter(|info| info.aliases.iter().any(|alias| alias == END_WALL)).count();
+        assert_eq!(merged, 1, "{:?}", names.faces);
+        body.body.volume_at(1e-3).unwrap()
+    };
+    let plain = volume(&[tab.clone(), join.clone()]);
+    let change = volume(&[tab, join, chamfer]) - plain;
+    let (t, chord) = (0.4f64, 0.84f64.sqrt());
+    let want = 3.5 * t * t / 2.0 - t * (t * chord + t.det_asin()) / 2.0 + (1.0 - chord * chord * chord) / 3.0;
+    assert!((change - want).abs() < 1e-6, "{change}, not {want}");
+}
+
+/// A damaged model cache can give each of many faces of one stem another name of before, and each of
+/// them the others as the faces around it. Worked out as those builds did, they hold no more names
+/// than were read, and few such names all stay.
+#[test]
+fn names_of_before_take_no_more_room_than_was_read() {
+    for (count, held) in [(MOST_STEMS, MOST_STEMS * MOST_STEMS), (1000, 1000)] {
+        let faces = (0..count).map(|i| format!("F3:wall#{i}")).collect();
+        let info = |i| FaceInfo { guessed: Some(format!("F2:round{i}:old")), bounds: BTreeSet::from(["F3:wall".to_string()]), ..FaceInfo::default() };
+        let names = Names::new(faces, (0..count).map(info).collect());
+        let then = names.as_guessed().unwrap();
+        assert_eq!(then.info.iter().map(|info| info.bounds.len()).sum::<usize>(), held, "{count} faces");
+    }
+}
+
 /// Only a body with a face builds before #3438 named otherwise is named a second time, as they named
 /// it: after each step of a timeline without such a wall (the rounded edge is not at the opening) not
 /// once, and after each step of the same timeline with one, exactly once.
