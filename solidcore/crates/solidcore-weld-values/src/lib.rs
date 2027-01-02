@@ -136,6 +136,8 @@ pub struct ToeUnproved {
     /// A point of the face's boundary there; `None` where the place is not known (the proof stopped
     /// at its limit, or failed).
     pub at: Option<[f64; 3]>,
+    /// The bead is proved to run into the part there, a rib or a boss under its toe.
+    pub runs_into: bool,
 }
 
 /// What `solidcore-ops`' `meet_read` reads of a [`Meet`].

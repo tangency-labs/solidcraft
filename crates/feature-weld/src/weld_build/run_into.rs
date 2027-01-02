@@ -1,6 +1,7 @@
 //! A bead cut off at a part it runs into ([`super::out_of_parts`]): what counts as running into it,
 //! the cut where the kernel refuses the plain one, and the crumb left behind the part.
 
+use solidcraft_geom::Aabb3;
 use solidcraft_kernel::api::{Plane, Vec3};
 use solidcraft_kernel::{Body, BoolOp, PointClass, half_space};
 
@@ -13,15 +14,17 @@ type P3 = [f64; 3];
 const ALIKE: f64 = 1e-6;
 
 /// `bead` with what runs inside `part` cut away, a body each side; none where it lies wholly inside.
-/// `parts`: all of them, for the roots. And whether anything was cut.
-pub(super) fn without(bead: Body, part: &Body, parts: &[(&str, &Body)]) -> (Vec<Body>, bool) {
+/// `parts`: all of them, for the roots. And whether anything was cut. The box of what stood in its way off its
+/// root goes to `met`: a web it crosses or a wall at its end holds some of the root.
+pub(super) fn without(bead: Body, part: &Body, parts: &[(&str, &Body)], met: &mut Vec<Aabb3>) -> (Vec<Body>, bool) {
     // (one body of several pieces, a bead each on crossing webs: the kernel refuses to cut it at a
     // wall one piece runs through and another lies along, B18-7)
     let (mut left, mut cut) = (Vec::new(), false);
     for piece in bead.lumps().unwrap_or_else(|_| vec![bead.clone()]) {
         match cut_off(&piece, part) {
-            Some(rest) => {
+            Some((rest, shared)) => {
                 cut = true;
+                met.extend(off_root(&piece, &shared, part, parts));
                 // (by the piece's own root: by the whole bead's, the other joints' stretches went as crumbs, B18-1)
                 left.extend(rooted(&piece, rest, part, parts));
             }
@@ -31,8 +34,8 @@ pub(super) fn without(bead: Body, part: &Body, parts: &[(&str, &Body)]) -> (Vec<
     if cut { (left, true) } else { (vec![bead], false) }
 }
 
-/// What is left of `bead` outside `part`; `None` where it stays whole.
-fn cut_off(bead: &Body, part: &Body) -> Option<Vec<Body>> {
+/// What is left of `bead` outside `part`, and the pieces cut away; `None` where it stays whole.
+fn cut_off(bead: &Body, part: &Body) -> Option<(Vec<Body>, Vec<Body>)> {
     if !boxes_cross(bead, part) {
         return None;
     }
@@ -44,10 +47,34 @@ fn cut_off(bead: &Body, part: &Body) -> Option<Vec<Body>> {
         return None;
     }
     match solidcraft_kernel::boolean(bead, part, BoolOp::Cut) {
-        Ok(Some(rest)) => Some(pieces(rest)),
-        Ok(None) => Some(Vec::new()),
+        Ok(rest) => Some((rest.map(pieces).unwrap_or_default(), pieces(shared))),
         Err(_) => by_its_flats(bead, part),
     }
+}
+
+/// The boxes of those of `shared`, the pieces `part` takes out of `bead`, that touch nothing of the bead's
+/// root. None where no root is read: an outer pass has none.
+fn off_root(bead: &Body, shared: &[Body], part: &Body, parts: &[(&str, &Body)]) -> Vec<Aabb3> {
+    let chord = (bead.size() * 1e-3).max(TOUCH);
+    let near = |line: &[P3]| if line.len() == 2 { TOUCH } else { chord };
+    let mut roots = roots(bead, part, parts);
+    if roots.is_empty() {
+        // (both faces of one part: the root lies along an edge of it)
+        let beside = parts.iter().filter(|(_, other)| boxes_cross(bead, other));
+        let edges: Vec<Vec<P3>> = beside.flat_map(|(_, other)| lines(other)).collect();
+        let along = |line: &Vec<P3>| {
+            let ends = [line[0], middle_of(line), line[line.len() - 1]];
+            edges.iter().any(|edge| ends.iter().all(|p| off_line(*p, edge) <= near(edge)))
+        };
+        roots = lines(bead).into_iter().filter(along).collect();
+    }
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    let touches = |piece: &Body| lines(piece).iter().flatten().any(|p| roots.iter().any(|root| off_line(*p, root) <= near(root)));
+    let boxes = shared.iter().filter(|piece| !touches(piece)).filter_map(|piece| piece.exact_bounds().ok());
+    // (two bodies that touch may share a film)
+    boxes.filter(|b| b.size().x.min(b.size().y).min(b.size().z) > TOUCH).collect()
 }
 
 /// Whether `bead` shares nothing at all with `part`, as the kernel says: not where it cannot say.
@@ -118,9 +145,9 @@ fn flats(body: &Body) -> Vec<(P3, P3)> {
 /// face, B18-4, B42-2): the bead split along the planes of the part's flat faces and the pieces inside
 /// the part left out. `None` where a face of the part beside the bead is not flat, a split is refused
 /// too, or nothing lies inside.
-fn by_its_flats(bead: &Body, part: &Body) -> Option<Vec<Body>> {
+fn by_its_flats(bead: &Body, part: &Body) -> Option<(Vec<Body>, Vec<Body>)> {
     let [outside, inside] = split_by_flats(bead, part)?;
-    (!inside.is_empty()).then(|| rejoined(outside))
+    (!inside.is_empty()).then(|| (rejoined(outside), rejoined(inside)))
 }
 
 /// The pieces of `bead` along the planes of the part's flat faces: those outside `part`, and those inside it. `None`
@@ -222,6 +249,26 @@ pub(super) fn rejoined(cells: Vec<Body>) -> Vec<Body> {
     out
 }
 
+/// The edges of `body`, each as points along it.
+fn lines(body: &Body) -> Vec<Vec<P3>> {
+    let all = body.edge_faces_and_points().into_iter().map(|(_, points)| points.into_iter().map(arr).collect::<Vec<P3>>());
+    all.filter(|line| line.len() > 1).collect()
+}
+
+/// The root of `bead`: its edges that lie on two parts, neither of them `cut`, the one cut out of it, where
+/// there are such (its back corner may stand flush with the bead's end, up the wall there); else on any two.
+fn roots(bead: &Body, cut: &Body, parts: &[(&str, &Body)]) -> Vec<Vec<P3>> {
+    let on = |p: P3, own: bool| {
+        let parts = parts.iter().filter(|(_, part)| own || !std::ptr::eq(*part, cut));
+        // (a part whose box is well clear of the point does not have it on its skin: not asked)
+        let near = parts.filter(|(_, part)| !box_beyond(part, p, DEFAULT_REACH_MM));
+        near.filter(|(_, part)| part.classify_point(Vec3::from(p)).is_ok_and(|class| class == PointClass::OnBoundary)).count()
+    };
+    let roots_on = |own: bool| -> Vec<Vec<P3>> { lines(bead).into_iter().filter(|line| on(middle_of(line), own) > 1).collect() };
+    let roots = roots_on(false);
+    if roots.is_empty() { roots_on(true) } else { roots }
+}
+
 /// `left`, the pieces of `bead`, without those that hold nothing of its root: what the bead's
 /// thickness leaves behind a part standing at an angle on the joint's end (B42-5). All of them where
 /// no root is read or none holds any. `cut`: the part cut out of the bead.
@@ -229,23 +276,7 @@ fn rooted(bead: &Body, left: Vec<Body>, cut: &Body, parts: &[(&str, &Body)]) -> 
     if left.len() < 2 {
         return left;
     }
-    // the root: the bead's edges that lie on two parts, neither of them the one cut out where there are
-    // such (its back corner may stand flush with the bead's end, up the wall there); else on any two
-    let on = |p: P3, own: bool| {
-        let parts = parts.iter().filter(|(_, part)| own || !std::ptr::eq(*part, cut));
-        // (a part whose box is well clear of the point does not have it on its skin: not asked)
-        let near = parts.filter(|(_, part)| !box_beyond(part, p, DEFAULT_REACH_MM));
-        near.filter(|(_, part)| part.classify_point(Vec3::from(p)).is_ok_and(|class| class == PointClass::OnBoundary)).count()
-    };
-    let lines = |body: &Body| -> Vec<Vec<P3>> {
-        let all = body.edge_faces_and_points().into_iter().map(|(_, points)| points.into_iter().map(arr).collect::<Vec<P3>>());
-        all.filter(|line| line.len() > 1).collect()
-    };
-    let roots_on = |own: bool| -> Vec<Vec<P3>> { lines(bead).into_iter().filter(|line| on(middle_of(line), own) > 1).collect() };
-    let mut roots = roots_on(false);
-    if roots.is_empty() {
-        roots = roots_on(true);
-    }
+    let roots = roots(bead, cut, parts);
     // (`Body::edge_faces_and_points` runs its lines a thousandth of the body off a curved edge)
     let chord = (bead.size() * 1e-3).max(TOUCH);
     let holds = |piece: &Body| {

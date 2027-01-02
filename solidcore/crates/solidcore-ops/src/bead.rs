@@ -48,7 +48,9 @@ fn corner_reads(notices: &[BeadNotice]) -> Vec<CornerRead> {
                 mitred,
                 mitre_builds,
             }),
-            BeadNotice::WrapOnLeaningWalls { .. } | BeadNotice::ToeNotProved { .. } => None,
+            BeadNotice::WrapOnLeaningWalls { .. }
+            | BeadNotice::ToeNotProved { .. }
+            | BeadNotice::RunsInto { .. } => None,
         })
         .collect()
 }
@@ -66,6 +68,12 @@ fn toes_unproved(notices: &[BeadNotice], joint: impl Fn(usize) -> usize) -> Vec<
             BeadNotice::ToeNotProved { joint: own, at } => Some(ToeUnproved {
                 joint: joint(own),
                 at: at.map(|p| [p.x, p.y, p.z]),
+                runs_into: false,
+            }),
+            BeadNotice::RunsInto { joint: own, at } => Some(ToeUnproved {
+                joint: joint(own),
+                at: Some([at.x, at.y, at.z]),
+                runs_into: true,
             }),
             BeadNotice::OutsideCorner { .. } | BeadNotice::WrapOnLeaningWalls { .. } => None,
         })

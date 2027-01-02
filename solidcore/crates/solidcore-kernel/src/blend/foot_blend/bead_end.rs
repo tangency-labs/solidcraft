@@ -157,27 +157,26 @@ pub fn hole_loops(k: &Kernel, b: &mut Brep, face: FaceId) -> Result<Vec<LoopId>>
     )
 }
 
-/// Which of the edge uses `rims` of faces of `b` are convex all along, the material falling away
-/// from the face there ([`rim_falls_away`]): a toe past one hangs over a notch or past the part's
-/// end. Not one the material rises from somewhere (a wall, a boss: a bead would run into it), nor
-/// one not proved either way or not read. Read on an exact copy of `b`, which is left as it came
-/// in.
+/// What is proved of each of the edge uses `rims` of faces of `b` ([`rim_falls_away`]): `Some(true)`
+/// where the material falls away from the face all along it, `Some(false)` where it rises from the
+/// face somewhere (a wall, a boss), `None` where neither is proved or the edge is not read. Read on
+/// an exact copy of `b`, which is left as it came in.
 ///
 /// # Errors
 ///
 /// Those of the copy; a cancelled reading.
-pub fn rims_fall_away(k: &Kernel, b: &mut Brep, rims: &[EdgeuseId]) -> Result<Vec<bool>> {
+pub fn rims_read(k: &Kernel, b: &mut Brep, rims: &[EdgeuseId]) -> Result<Vec<Option<bool>>> {
     b.with_rollback_untouched(
         |copy| {
-            let mut falls = Vec::with_capacity(rims.len());
+            let mut read = Vec::with_capacity(rims.len());
             for &eu in rims {
-                falls.push(match rim_falls_away(k, copy, eu) {
-                    Ok(falls) => falls == Some(true),
+                read.push(match rim_falls_away(k, copy, eu) {
+                    Ok(falls) => falls,
                     Err(e) if e.is_cancelled() => return Err(e),
-                    Err(_) => false,
+                    Err(_) => None,
                 });
             }
-            Ok(falls)
+            Ok(read)
         },
         |_| false,
     )

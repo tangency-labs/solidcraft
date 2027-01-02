@@ -484,6 +484,11 @@ pub enum WeldNotice {
     /// are shorter than [`WeldNotice::Sections`] tells. For the weld list (`weld.export`), so it
     /// has no text of its own.
     LengthsCut,
+    /// Something of a part stands in the way of the finished weld, off its root: the weld keeps its size
+    /// and is cut there, round `at` (W27).
+    InTheWay {
+        at: [f64; 3],
+    },
     /// A resistance spot's, seam's or projection's sheets as found (#24180 W24): part `part` (its
     /// name among the weld's parts) lies apart from or is pressed into the sheet before it along
     /// the weld's line, or one of its faces (a record face of that part) is tilted off square to
@@ -1014,6 +1019,13 @@ impl WeldNotice {
                 "It could not be checked all along joint {joint} that the weld lies on its faces, and the place is not known. It is \
                  built all the same; look for a notch or a cut under its edge."
             )),
+            Self::Fillet(crate::weld_fillet::FilletNotice::RunsIntoPart { joint, at: [x, y, z] }) => Some(format!(
+                "Near x {x:.1} mm, y {y:.1} mm, z {z:.1} mm the weld on joint {joint} runs into a rib or a boss of its part. The \
+                 weld keeps its size and is cut there."
+            )),
+            Self::InTheWay { at: [x, y, z] } => Some(format!(
+                "Near x {x:.1} mm, y {y:.1} mm, z {z:.1} mm something stands in the weld's way. The weld keeps its size and is cut there."
+            )),
             Self::Float(crate::weld_float::FloatNote::UTurn { .. }) => {
                 Some("The path doubles back on itself: the weld is split there into two.".to_owned())
             }
@@ -1234,6 +1246,11 @@ impl std::fmt::Display for WeldNotice {
                     f,
                     "a toe of joint {joint}'s bead is not proved to lie on its face near x {x:.1} mm, y {y:.1} mm, z {z:.1} mm: \
                      the bead is built all the same"
+                ),
+                FilletNotice::RunsIntoPart { joint, at: [x, y, z] } => write!(
+                    f,
+                    "joint {joint}'s bead runs into a rib or a boss of its part near x {x:.1} mm, y {y:.1} mm, z {z:.1} mm: \
+                     it keeps its size and is cut there"
                 ),
                 FilletNotice::ToeNotProved { joint, at: None } => write!(
                     f,
@@ -2023,10 +2040,18 @@ fn build_as_set(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&
     if settings.weld_type == "fillet" {
         // (deep penetration's fused roots lie inside the parts on purpose)
         if !settings.size.contains_key("s") {
-            let (bodies, cut) = out_of_parts(built.bodies, parts);
+            let (bodies, cut, met) = kept_out(built.bodies, parts);
             built.bodies = bodies;
+            in_the_way_told(met, &mut built.notices);
             if cut && settings.spans.is_some() {
                 built.notices.push(WeldNotice::LengthsCut);
+            }
+        } else {
+            // (not cut there: the place is told as one to look at)
+            for told in &mut built.notices {
+                if let WeldNotice::Fillet(FilletNotice::RunsIntoPart { joint, at }) = *told {
+                    *told = WeldNotice::Fillet(FilletNotice::ToeNotProved { joint, at: Some(at) });
+                }
             }
         }
         if settings.merge_crossing {
@@ -2127,9 +2152,32 @@ fn shared_volume(a: &Body, b: &Body) -> f64 {
 /// holding more than [`INSIDE_SHARE`] of the bead there is cut ([`run_into`]), and a run cut through
 /// is a bead each side; a bead wholly inside one is dropped. And whether a part took anything.
 fn out_of_parts(beads: Vec<Body>, parts: &[(&str, &Body)]) -> (Vec<Body>, bool) {
+    let (left, cut, _) = kept_out(beads, parts);
+    (left, cut)
+}
+
+/// Tells of what stood in the beads' way ([`WeldNotice::InTheWay`]), each place once: not where the
+/// kernel told the bead to run into its part there already.
+fn in_the_way_told(met: Vec<solidcraft_geom::Aabb3>, notices: &mut Vec<WeldNotice>) {
+    for b in met {
+        let (lo, hi) = (arr(b.min), arr(b.max));
+        let within = |p: &[f64; 3]| (0..3).all(|k| p[k] >= lo[k] - TOUCH && p[k] <= hi[k] + TOUCH);
+        let known = notices.iter().any(|n| match n {
+            WeldNotice::Fillet(crate::weld_fillet::FilletNotice::RunsIntoPart { at, .. }) | WeldNotice::InTheWay { at } => within(at),
+            _ => false,
+        });
+        if !known {
+            notices.push(WeldNotice::InTheWay { at: b.center().into() });
+        }
+    }
+}
+
+/// [`out_of_parts`], and the boxes of what stood in the beads' way off their roots.
+fn kept_out(beads: Vec<Body>, parts: &[(&str, &Body)]) -> (Vec<Body>, bool, Vec<solidcraft_geom::Aabb3>) {
     let _span = solidcraft_profile::span("weld", "beads kept out of the parts");
     let mut pieces = beads;
     let mut any = false;
+    let mut met = Vec::new();
     for (_, part) in parts {
         let mut next = Vec::with_capacity(pieces.len());
         for piece in pieces {
@@ -2148,14 +2196,14 @@ fn out_of_parts(beads: Vec<Body>, parts: &[(&str, &Body)]) -> (Vec<Body>, bool) 
                 next.push(piece);
                 continue;
             }
-            let (left, cut) = run_into::without(piece.clone(), part, parts);
+            let (left, cut) = run_into::without(piece.clone(), part, parts, &mut met);
             any |= cut;
             keep_of_bead(&piece, &left);
             next.extend(left);
         }
         pieces = next;
     }
-    (pieces, any)
+    (pieces, any, met)
 }
 
 /// The parts a butt weld runs across that are none of its own: a web standing on the seam, which a
@@ -9279,7 +9327,10 @@ fn fillet_side_built(
         // (a length may stop short of such an end, a corner go round it: only where the kernel tells a toe off that wall)
         let hangs = |&(part, f): &(usize, usize)| {
             let on = |p: [f64; 3]| parts[part].1.point_lies_on_face(f, p.into(), TOUCH).is_ok_and(|on| on.is_some());
-            built.notices.iter().any(|n| matches!(n, crate::weld_fillet::FilletNotice::ToeNotProved { at: Some(p), .. } if on(*p)))
+            built.notices.iter().any(|n| match n {
+                FilletNotice::ToeNotProved { at: Some(p), .. } | FilletNotice::RunsIntoPart { at: p, .. } => on(*p),
+                _ => false,
+            })
         };
         let refused = past.into_iter().find(|(wall, _)| hangs(wall));
         refused.map_or(Ok(built), |(_, why)| Err(why))

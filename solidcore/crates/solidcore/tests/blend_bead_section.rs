@@ -5492,6 +5492,62 @@ fn a_span_clear_of_a_notch_builds_at_the_full_legs() {
     assert!(smb(&k, &b) == before, "the part changed");
 }
 
+/// What stands under a toe between the stations is told for what it is: a rib 1 wide (z 20.5 to
+/// 21.5, stations at 18.75 and 21.875) 3 high across the toe of legs 35, and a boss wholly between
+/// the root and the toe, which no station of the toe meets, are proved to run into the bead, each
+/// with a point of its foot; a rib with the station at 21.875 in it is no different:
+/// the bead keeps its size. The bead is built whole, 61250 mm3, and the part is unchanged; legs
+/// that stay short of them tell of nothing.
+#[test]
+fn a_rib_or_a_boss_under_a_bead_is_told_as_run_into() {
+    use solidcore::boolean::api_brep::boolean_union;
+    let size = |leg: f64| ChamferSize::Distances([leg; 2]);
+    for (what, x, long, z) in [
+        ("rib", 30.0, 8.0, 20.5),
+        ("rib on a station", 30.0, 8.0, 21.375),
+        ("boss", 15.0, 10.0, 20.5),
+    ] {
+        let mut k = kernel();
+        let (b, at) = corner(&mut k, FRAC_PI_2);
+        let stands = create_box(&mut k, Point3::new(x, -1.0, z), long, 4.0, 1.0).unwrap();
+        let mut b = boolean_union(&mut k, b, stands).unwrap();
+        let edge = pick(&k, &b, at);
+        let before = smb(&k, &b);
+        for (leg, want) in [(35.0, 1), (x - 1.0, 0)] {
+            let (mut body, notices) = bead_body_with_notices(
+                &mut k,
+                &mut b,
+                &[edge],
+                &[size(leg)],
+                0.0,
+                &[],
+                &[],
+                SQUARE,
+                OutsideCorner::Wrap,
+            )
+            .unwrap_or_else(|e| panic!("{what}, legs {leg}: {e:?}"));
+            let (got, full) = (volume(&k, &mut body), 50.0 * leg * leg);
+            assert!(
+                (got - full).abs() <= 1e-5 * full,
+                "{what}: {got} for {full}"
+            );
+            assert_eq!(notices.len(), want, "{what}, legs {leg}: {notices:?}");
+            for notice in &notices {
+                let BeadNotice::RunsInto { joint: 0, at } = notice else {
+                    panic!("{what}: {notice:?}");
+                };
+                assert!(
+                    (x - 1e-6..=35.0 + 1e-6).contains(&at.x)
+                        && at.y.abs() < 1e-6
+                        && (z - 1e-6..=z + 1.0 + 1e-6).contains(&at.z),
+                    "{what}: {at:?}"
+                );
+            }
+        }
+        assert!(smb(&k, &b) == before, "the part changed");
+    }
+}
+
 /// A toe in a notch of its face narrower than the stations' step (3.125 mm: 32 pieces of the
 /// 100 mm edge) is missed by the stations: two notches 1 wide, from z 20.5 (stations at 18.75 and
 /// 21.875) and from z 51 (50 and 53.125), each from 30 mm off the root out through the arm's end.

@@ -136,6 +136,7 @@ pub(super) fn number(notice: &mut FilletNotice, own: &[usize]) {
     | N::StopsAtGap { joint, .. }
     | N::HoleUnderToe { joint, .. }
     | N::ToeNotProved { joint, .. }
+    | N::RunsIntoPart { joint, .. }
     | N::RowPastJoint { joint, .. }
     | N::ThroatUnderMinimum { joint, .. }
     | N::ThroatThinner { joint, .. }

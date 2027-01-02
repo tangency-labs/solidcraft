@@ -1085,13 +1085,32 @@ pub enum BeadNotice {
         /// limit, or an error in it): the place is not known.
         at: Option<Point3>,
     },
+    /// A bead along an edge of one part is built, and is proved to run into that part: under a toe
+    /// the face ends at an edge the material rises from, a rib or a boss
+    /// ([`crate::blend::foot_blend::StripOpen::rises`]). One for each such place, in place of
+    /// [`BeadNotice::ToeNotProved`].
+    RunsInto {
+        /// The bead's joint, its place among those given.
+        joint: usize,
+        /// A point of the face's boundary there.
+        at: Point3,
+    },
+}
+
+/// What a bead on joint `joint` tells of the place `open` of its strip.
+fn told_of(joint: usize, open: crate::blend::foot_blend::StripOpen) -> BeadNotice {
+    match open.at {
+        Some(at) if open.rises => BeadNotice::RunsInto { joint, at },
+        at => BeadNotice::ToeNotProved { joint, at },
+    }
 }
 
 /// The notices of beads built from some of a call's joints, each toe's joint named by its place
 /// in the call: `at` has it for each joint built.
 fn named_by(mut notices: Vec<BeadNotice>, at: &[usize]) -> Vec<BeadNotice> {
     for notice in &mut notices {
-        if let BeadNotice::ToeNotProved { joint, .. } = notice {
+        if let BeadNotice::ToeNotProved { joint, .. } | BeadNotice::RunsInto { joint, .. } = notice
+        {
             *joint = at.get(*joint).copied().unwrap_or(*joint);
         }
     }
@@ -1961,9 +1980,8 @@ fn planar_and_foot(
                     let blend = FootBlend::of_edge(k, target, edge, pair_of(i))?;
                     let square = [BeadEnd::Square; 2];
                     let kept = |_: Point3| false;
-                    for at in blend.strip_unproved_on(k, target, *legs, &[], square, &kept)? {
-                        notices.push(BeadNotice::ToeNotProved { joint: i, at });
-                    }
+                    let open = blend.strip_unproved_on(k, target, *legs, &[], square, &kept)?;
+                    notices.extend(open.into_iter().map(|open| told_of(i, open)));
                 }
             }
             Err(refused)
@@ -2097,7 +2115,7 @@ fn beads_together(
     notices: &mut Vec<BeadNotice>,
 ) -> Result<Brep> {
     crate::profile::profile_scope!(k, "weld::bead::beads_together");
-    use crate::blend::foot_blend::{close_bead_body, BeadWeld, WELD_FIT_TOLERANCE};
+    use crate::blend::foot_blend::{close_bead_body, BeadWeld, StripOpen, WELD_FIT_TOLERANCE};
     let tol = WELD_FIT_TOLERANCE;
     let mut body = Brep::new_with_infinite_region()?;
     body.set_editing_enabled(true);
@@ -2306,15 +2324,17 @@ fn beads_together(
                 blend.strip_unproved_on(k, part, *legs, &params, ends, &cut)?
             }
             // two parts' strips are proved before anything is built
-            (_, Some(places)) => places.into_iter().map(Some).collect(),
+            (_, Some(places)) => places
+                .into_iter()
+                .map(|at| StripOpen {
+                    at: Some(at),
+                    rises: false,
+                })
+                .collect(),
             _ => Vec::new(),
         };
-        for at in places {
-            if at.is_some_and(cut) {
-                continue;
-            }
-            notices.push(BeadNotice::ToeNotProved { joint: i, at });
-        }
+        let open = places.into_iter().filter(|open| !open.at.is_some_and(cut));
+        notices.extend(open.map(|open| told_of(i, open)));
     }
     joined.ok_or_else(|| defect("no bead was made, though every joint is built or refused"))
 }
