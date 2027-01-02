@@ -70,6 +70,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::tol::ANG_TOL_RAD;
+use crate::intersect::api_intersectors::curve_plane_parameters;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
@@ -2267,7 +2268,8 @@ fn rails_wholly_past(
 /// away from the edge, the face beyond is shorter than the edge: next to an end the ball's contact
 /// lies beside that face, though the round ends on the end face before it gets there. Such a roll is
 /// taken where the contact lies on the face beyond at one unbroken run of sections and is off it
-/// only from there to the edge's ends ([`off_only_at_the_ends`]). It is a proposal, as every roll
+/// only from there to the edge's ends ([`off_only_at_the_ends`]), and there past the smooth edge
+/// still ([`past_the_smooth_edge`]). It is a proposal, as every roll
 /// from sections: the rail as traced and trimmed by the end faces is proved on the face beyond
 /// after the trace ([`rail_within_face`]), or the blend is refused.
 ///
@@ -2323,6 +2325,58 @@ fn rolls_between_leaning_ends(
     })();
     sides.beside_ends = false;
     rolled
+}
+
+/// Whether `contact`, the ball's in the plane square to the filleted edge `curve` at `t`, lies past
+/// the smooth edge `over` of the face beside the round, on the side of the face beyond it. There an
+/// end face that leans can have cut the round off already. Short of that edge the ball is back on
+/// the face beside the round: it rests on two faces in turn along the edge, which is no roll onto
+/// one of them (SolidCraft #44820).
+///
+/// Read in that plane, from the filleted edge's point to the smooth edge's. `false` where the
+/// smooth edge does not cross the plane: a straight one is carried on for it, as an end face may
+/// cut it off before.
+///
+/// # Errors
+/// Those of the evaluations and of the crossing.
+fn past_the_smooth_edge(
+    k: &Kernel,
+    target: &Brep,
+    curve: &Curve,
+    t: f64,
+    over: EdgeId,
+    contact: Point3,
+    tolerance: f64,
+) -> Result<bool> {
+    let Some(smooth) = edge::evaluation_curve(target, over)? else {
+        return Ok(false);
+    };
+    let pv = curve.evaluate(k, t, 1, true, false)?;
+    let (Some(&from), Some(&along)) = (pv.first(), pv.get(1)) else {
+        return Ok(false);
+    };
+    let crossing = if let Some((origin, direction)) = smooth.is_line(k, 3, tolerance)? {
+        let run = direction.dot(along);
+        if run.abs() <= EFF_ZERO * direction.length() * along.length() {
+            return Ok(false);
+        }
+        Some(origin + direction * ((from - origin).dot(along) / run))
+    } else {
+        let whole = smooth.natural_interval();
+        let mut nearest: Option<(f64, Point3)> = None;
+        for s in curve_plane_parameters(k, &smooth, &whole, from, along)? {
+            let at = smooth.evaluate_point(k, s)?;
+            let far = at.distance(contact);
+            if nearest.is_none_or(|(least, _)| far < least) {
+                nearest = Some((far, at));
+            }
+        }
+        nearest.map(|(_, at)| at)
+    };
+    Ok(crossing.is_some_and(|at| {
+        let across = at - from;
+        (contact - at).dot(across) >= -tolerance * across.length()
+    }))
 }
 
 /// Whether `on`, a contact on its face or not at each section along an edge, is on it at one
@@ -4085,8 +4139,27 @@ fn carried_rolled(
                     .then(|| end_contact_beside(k, target, solver, inputs, rail, rollover.face, uv))
                     .transpose()?
                     .unwrap_or(false);
-            if beside && !sides.beside_ends {
-                return Ok(false);
+            if beside {
+                let past = sides.beside_ends
+                    && match (t, solver.base().surface(rail)?) {
+                        (Some(t), Some(slot)) => {
+                            let contact =
+                                slot.surface.surface.base_point_extending_for_call(k, uv)?;
+                            past_the_smooth_edge(
+                                k,
+                                target,
+                                &sides.curve,
+                                t,
+                                rollover.edge,
+                                contact,
+                                tolerance,
+                            )?
+                        }
+                        _ => false,
+                    };
+                if !past {
+                    return Ok(false);
+                }
             }
             if let Some(on) = on_beyond.get_mut(rail) {
                 on.push(!beside);

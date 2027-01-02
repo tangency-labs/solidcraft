@@ -15655,7 +15655,8 @@ mod low_wall_on_a_sphere {
     }
 
     /// The volume a round `r` takes off the edge between the wall and the sphere of radius
-    /// `floor` about (`cx`, 0, `cz`), `cz` = sqrt(`floor`^2 - `cx`^2).
+    /// `floor` about (`cx`, 0, `cz`), `cz` = sqrt(`floor`^2 - `cx`^2). A negative `floor` is a floor
+    /// that bulges up, `cz` below it, and the lengths below are then read with its sign.
     ///
     /// The ball's centre at y lies `floor` - r from the sphere's centre and either r from the
     /// wall's plane, or, where that puts it above the wall's flat, `HOLLOW` + r from the hollow
@@ -15669,9 +15670,10 @@ mod low_wall_on_a_sphere {
     /// centre C has (P - C) . C' = 0. The integral runs over eta (y = across(eta, x)), and over
     /// angles for x, x = r (1 - cos u) and x = -`HOLLOW` (1 - cos v), in which all of it is smooth.
     fn removed(cx: f64, floor: f64, lean: [f64; 2], r: f64) -> f64 {
-        let cz = (floor * floor - cx * cx).sqrt();
+        let up = floor.signum();
+        let cz = up * (floor * floor - cx * cx).sqrt();
         let centre = |y: f64| -> (f64, f64) {
-            let z = cz - ((floor - r).powi(2) - (r - cx).powi(2) - y * y).sqrt();
+            let z = cz - up * ((floor - r).powi(2) - (r - cx).powi(2) - y * y).sqrt();
             if z <= WALL {
                 return (r, z);
             }
@@ -15679,7 +15681,7 @@ mod low_wall_on_a_sphere {
             let apart = dx * dx + dz * dz;
             let reach = (HOLLOW + r).powi(2);
             let s = (reach - ((floor - r).powi(2) - y * y) + apart) / (2.0 * apart);
-            let h = (reach / apart - s * s).sqrt();
+            let h = up * (reach / apart - s * s).sqrt();
             (-HOLLOW + s * dx + h * dz, WALL + s * dz - h * dx)
         };
         let on_the_wall = |y: f64| {
@@ -15717,7 +15719,7 @@ mod low_wall_on_a_sphere {
             let over_the_floor = simpson(0.0, det::acos(1.0 - high / r), 120, |u| {
                 let x = r * (1.0 - det::cos(u));
                 let y = across(lean, eta, x);
-                let under = cz - (floor * floor - (x - cx).powi(2) - y * y).sqrt();
+                let under = cz - up * (floor * floor - (x - cx).powi(2) - y * y).sqrt();
                 half(lean, x) * (ball(x, y) - under) * r * det::sin(u)
             });
             let over_the_hollow = simpson(0.0, det::acos(1.0 + low / HOLLOW), 120, |v| {
@@ -15795,6 +15797,15 @@ mod low_wall_on_a_sphere {
         ] {
             let got = removed(cx, FLOOR, SQUARE, r);
             assert!((got - want).abs() < 1e-4, "cx {cx}, r {r}: {got}");
+        }
+        // and of the foot on a floor that bulges up, its ends leaning apart
+        for (cx, lean, r, want) in [
+            (4.35, 0.11, 1.162, 2.359_91),
+            (4.35, 0.26, 1.162, 2.389_6),
+            (3.45, 0.19, 1.19, 2.374_23),
+        ] {
+            let got = removed(cx, -FLOOR, [-lean, lean], r);
+            assert!((got - want).abs() < 3e-5, "cx {cx}, r {r}: {got}");
         }
     }
 

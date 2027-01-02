@@ -3522,6 +3522,35 @@ fn a_round_past_a_low_wall_builds_over_the_pole_of_a_spherical_floor() {
     }
 }
 
+/// #44820: the foot of the test above on a floor that bulges up, a sphere of 43 about (`cx`, 0), between
+/// ends that lean by `lean` for each mm away from the wall. The floor falls towards the ends, so the
+/// round's contact lies on the hollow round in the middle of the edge and comes down onto the flat wall
+/// just before the ends. The round then lies on two faces in turn along one edge, and is not rolled onto
+/// the hollow round as a whole. The volumes are those integrated in solidcore's `low_wall_on_a_sphere`.
+#[test]
+fn a_round_that_comes_down_onto_its_low_wall_just_before_the_ends_builds() {
+    for (cx, lean, radius, want) in [(4.35_f64, 0.11, 1.162, 2.359_91), (4.35, 0.26, 1.162, 2.389_6), (3.45, 0.19, 1.19, 2.374_23)] {
+        let mut s = Session::default();
+        let level = 43.0 * 43.0 - cx * cx;
+        run(&mut s, "solid.box", json!({"corner":[0, -20, -3], "length":11, "width":40, "height":10.5, "operation":"new", "body_name":"Block"}));
+        run(&mut s, "solid.box", json!({"corner":[-4.35, -20, 3.5], "length":15.35, "width":40, "height":4, "operation":"join"}));
+        run(&mut s, "solid.fillet", json!({"edges":[[0, 0, 3.5]], "radius":2.35}));
+        for side in [-1.0, 1.0] {
+            let y = |x: f64| side * (3.35 + lean * x);
+            run(&mut s, "sketch.create", json!({"plane":{"origin":[0, 0, -10], "x_dir":[1, 0, 0], "y_dir":[0, 1, 0]}, "name":format!("End {side}")}));
+            run(&mut s, "sketch.line", json!({"points":[[-5, y(-5.0)], [14, y(14.0)], [14, 34.0 * side], [-5, 34.0 * side]], "closed":true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch":format!("End {side}"), "distance":30, "operation":"cut"}));
+        }
+        run(&mut s, "solid.sphere", json!({"center":[cx, 0, -level.sqrt()], "diameter":86, "body_name":"Ball"}));
+        run(&mut s, "solid.combine", json!({"target":"Block", "tools":["Ball"], "operation":"cut"}));
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges":[[0, 0.1, (level - 0.01).sqrt() - level.sqrt()]], "radius":radius}));
+        let taken = before - volume(&mut s);
+        assert!((taken - want).abs() < 1e-4, "sphere at {cx}, lean {lean}, radius {radius}: took {taken}, by hand {want}");
+    }
+}
+
 /// `rim-rounds-past-a-side-boss-0.69.0.sc` was saved by SolidCraft 0.69.0: a 20 x 20 mm cylinder with
 /// a side boss whose foot is rounded 4 mm, both of the cylinder's rims rounded 3.9 mm (#36528).
 /// 0.69.0 left scraps of the boss's round beside the rims' rounds, each under 0.002 mm² and lying
