@@ -349,7 +349,7 @@ pub fn with_open_chains_one_offset<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// Whether [`with_open_chains_one_offset`] is running on this thread.
-fn open_chains_one_offset() -> bool {
+pub(in crate::blend) fn open_chains_one_offset() -> bool {
     OPEN_CHAINS_ONE_OFFSET.with(std::cell::Cell::get)
 }
 

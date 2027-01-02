@@ -42129,6 +42129,16 @@ fn loft_from_circle_aside(corners: &[[f64; 2]], aside: f64) -> (Body, Vec<usize>
 
 /// [`loft_from_circle_aside`] with the polygon `height` above the circle.
 fn loft_from_circle_at(corners: &[[f64; 2]], aside: f64, height: f64) -> (Body, Vec<usize>) {
+    loft_from_circle_of(10.0, corners, [aside, 0.0], height)
+}
+
+/// [`loft_from_circle_at`] from a circle of `radius`, the polygon moved `aside` in x and y.
+fn loft_from_circle_of(
+    radius: f64,
+    corners: &[[f64; 2]],
+    aside: [f64; 2],
+    height: f64,
+) -> (Body, Vec<usize>) {
     let n = corners.len();
     let mut ends: Vec<f64> = corners.iter().map(|c| det::atan2(c[1], c[0])).collect();
     for i in 1..n {
@@ -42143,7 +42153,7 @@ fn loft_from_circle_at(corners: &[[f64; 2]], aside: f64, height: f64) -> (Body, 
             center: [0.0; 3],
             axis: [0.0, 0.0, 1.0],
             reference: [1.0, 0.0, 0.0],
-            radius: 10.0,
+            radius,
             start: a[0],
             end: a[1],
         })
@@ -42152,8 +42162,8 @@ fn loft_from_circle_at(corners: &[[f64; 2]], aside: f64, height: f64) -> (Body, 
         .map(|i| {
             let ([x0, y0], [x1, y1]) = (corners[i], corners[(i + 1) % n]);
             Curve::Line {
-                start: [x0 + aside, y0, height],
-                end: [x1 + aside, y1, height],
+                start: [x0 + aside[0], y0 + aside[1], height],
+                end: [x1 + aside[0], y1 + aside[1], height],
             }
         })
         .collect();
@@ -42162,7 +42172,7 @@ fn loft_from_circle_at(corners: &[[f64; 2]], aside: f64, height: f64) -> (Body, 
         .windows(2)
         .map(|a| {
             let (sin, cos) = det::sin_cos((a[0] + a[1]) / 2.0);
-            edge_at(&loft, [10.0 * cos, 10.0 * sin, 0.0])
+            edge_at(&loft, [radius * cos, radius * sin, 0.0])
         })
         .collect();
     (loft, foot)
@@ -42309,6 +42319,42 @@ fn the_feet_of_the_other_circle_to_polygon_lofts_chamfer() {
     let (loft, foot) = loft_from_circle_aside(&HEXAGON, 5.0);
     let made = chamfered_copy(&loft, &foot, 2.0).unwrap();
     assert_chamfered_foot(&loft, &made, 2.0, 11.6, "moved hexagon by 2");
+}
+
+/// #39098: lofts from a circle to a square beside it, whose wall on the far side is nearly upright.
+/// A chamfer round the whole foot is as wide as asked all round, on both faces, and no width is
+/// noted. The foot's edges run on into each other there, so the rails touch at each corner and run
+/// on in each other: started off the rails, as a corner where the edges meet at an angle is
+/// (solidcraft#43029), the search missed the first's, and one offset took 15.06, 0.27 wide at its
+/// narrowest where 1.248 was asked.
+///
+/// The wall leans in by `u = r - Q . n` over the loft's height at a foot point of normal `n`
+/// whose ruling ends at `Q`, so the triangle taken there has two sides `d` at the angle
+/// `w = atan2(height, u)`: an area `d^2 sin(w) / 2`, its centroid `d (1 + cos w) / 3` inside the
+/// foot. Summed round the foot (Pappus) that is 40.516 and 8.942; the walls' bend across the
+/// foot is within 3 in 100 of it.
+#[test]
+fn the_feet_of_lofts_with_an_upright_wall_chamfer_as_wide_as_asked() {
+    use solidcore_ops::blend::take_narrow_rim_chamfer;
+
+    all_fixes();
+    for (radius, side, aside, height, d, taken) in [
+        (10.112, 11.98, [-3.51, 4.949], 8.094, 1.248, 40.516),
+        (9.599, 7.318, [5.759, 0.0], 22.039, 0.563, 8.942),
+    ] {
+        let h = side / 2.0;
+        let square = [[h, -h], [h, h], [-h, h], [-h, -h]];
+        let (loft, foot) = loft_from_circle_of(radius, &square, aside, height);
+        let _ = take_narrow_rim_chamfer();
+        let made = chamfered_copy(&loft, &foot, d).unwrap();
+        assert_eq!(take_narrow_rim_chamfer(), None, "radius {radius}");
+        assert!(made.check(CheckLevel::All).unwrap().is_valid());
+        let removed = volume(&loft) - volume(&made);
+        assert!(
+            (removed - taken).abs() < 0.03 * taken,
+            "radius {radius}: {removed} removed, not {taken}"
+        );
+    }
 }
 
 /// `made` is valid, and `loft` less a chamfer of `d` round its foot, `far` the farthest the
@@ -53607,6 +53653,142 @@ fn an_open_rim_chamfered_with_an_edge_it_meets_keeps_its_setback() {
         assert!(
             (low - 1.0).abs() < bend && (high - 1.0).abs() < bend,
             "setback on the {what} {low} to {high}"
+        );
+    }
+}
+
+/// What chamfers of `d` on the round and the straight edge of a half shaft's slanted end take off,
+/// worked out without the kernel. The shaft is the half `y > 0` of a cylinder of radius `r` about
+/// z, its end the plane through the origin that falls towards +x at the angle `slant`.
+///
+/// At each angle about the axis the round edge's chamfer runs straight from a point on the end
+/// to one on the cylinder, each `d` from the edge's tangent and square to it, in that face's
+/// tangent plane there: the cylinder's normal is one all along its line at that angle, so the
+/// ball touches it on that line. The straight edge's chamfer is a prism, `(d - y) / cos(slant)`
+/// deep below the end. Over each point the part loses the deeper of the two: the prism, and
+/// what the round edge's chamfer reaches below it, summed over the strips between angles. The
+/// strips run on past the edge's ends, where their inner parts still lie over the half `y > 0`.
+fn off_a_half_shafts_slanted_end(r: f64, slant: f64, d: f64) -> f64 {
+    const TURNS: u32 = 4000;
+    const ACROSS: u32 = 200;
+    const PAST: f64 = 0.9;
+    let (sin, cos) = det::sin_cos(slant);
+    let into_end = Vec3::new(-sin, 0.0, -cos);
+    // the chamfer's points on the end and on the cylinder
+    let feet = |angle: f64| {
+        let (s, c) = det::sin_cos(angle);
+        let edge = Vec3::new(r * c, r * s, -r * c * sin / cos);
+        let (into_wall, round) = (Vec3::new(-c, -s, 0.0), Vec3::new(-s, c, 0.0));
+        let q = into_end.dot(into_wall);
+        let along = into_end.cross(into_wall).unitize().unwrap();
+        let on_end = (into_wall - into_end * q).unitize().unwrap();
+        let on_wall = (into_end - into_wall * q).unitize().unwrap();
+        let from = edge - along * (d * on_wall.dot(round) / along.dot(round));
+        [from + on_end * d, from + on_wall * d]
+    };
+    let middle = |i: u32, n: u32| (f64::from(i) + 0.5) / f64::from(n);
+    let mut off = 0.0;
+    for i in 0..ACROSS * 100 {
+        let y = d * middle(i, ACROSS * 100);
+        off += (d - y) / cos * 2.0 * (r * r - y * y).sqrt() * d / f64::from(ACROSS * 100);
+    }
+    let step = (PI + 2.0 * PAST) / f64::from(TURNS);
+    let mut last = feet(-PAST);
+    for i in 1..=TURNS {
+        let next = feet(step * f64::from(i) - PAST);
+        let [end, wall] = [0, 1].map(|f| (last[f] + next[f]) * 0.5);
+        let [end_step, wall_step] = [0, 1].map(|f| next[f] - last[f]);
+        for j in 0..ACROSS {
+            let t = middle(j, ACROSS);
+            let p = end * (1.0 - t) + wall * t;
+            if p.y <= 0.0 {
+                continue;
+            }
+            let u = end_step * (1.0 - t) + wall_step * t;
+            let v = (wall - end) * (1.0 / f64::from(ACROSS));
+            let deep = -p.x * sin / cos - p.z;
+            let prism = ((d - p.y) / cos).max(0.0);
+            off += (deep - prism).max(0.0) * (u.x * v.y - u.y * v.x).abs();
+        }
+        last = next;
+    }
+    off
+}
+
+/// solidcraft#43029: the round and the straight edge of a half shaft's slanted end, chamfered in
+/// one step, lose what they lose one after the other. The two chamfers' lines on the end cross
+/// twice, once near each end of the straight edge. Two faults had the chamfers made with one
+/// offset for the whole edge instead:
+/// - the shaft's seam splits its side in two faces and the round edge in two pieces, as the
+///   application's parts have it (`seam`: its angle about the axis, where it crosses the round
+///   edge). Where the crossing lay past the seam's end, the shorter piece was refused as all
+///   taken by the corner: at 3 and 45 degrees 256.4 was taken off instead of 244.1;
+/// - the search for the crossing by a corner started from the corner itself, and past half the
+///   round edge's radius of curvature there (3.54 of 7.07 for a radius of 10 at 45 degrees) its
+///   second start was as poor: it found the crossing by the other end, or none. At 3.9 and 45
+///   degrees 517.7 was taken off instead of 394.6. Which sizes failed changed with the seam's
+///   place, off the edge too, and with the order of the picks.
+#[test]
+fn a_half_shafts_slanted_round_and_straight_edges_chamfered_together_keep_their_size() {
+    use solidcore_ops::affine::rotation;
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    for (r, degrees, d, seam, straight_first) in [
+        (10.0, 45.0, 3.9, 0.0, true),
+        (10.0, 45.0, 3.6, 0.0, false),
+        (10.0, 30.0, 4.7, 0.0, false),
+        (10.0, 45.0, 2.8, 35.0, true),
+        (10.0, 45.0, 3.0, 35.0, true),
+        (10.0, 45.0, 3.0, 35.0, false),
+        (10.0, 45.0, 3.9, 35.0, true),
+        (10.0, 45.0, 3.9, 35.0, false),
+        (20.0, 45.0, 7.8, 60.0, false),
+        (10.0, 45.0, 4.0, 200.0, false),
+        (10.0, 45.0, 4.0, 35.0, false),
+    ] {
+        let slant = f64::to_radians(degrees);
+        let shaft = make_cylinder([0.0, 0.0, -2.0 * r], r, 4.0 * r).unwrap();
+        let seam = f64::to_radians(seam);
+        shaft
+            .transform(&rotation([0.0; 3], [0.0, 0.0, 1.0], seam).unwrap())
+            .unwrap();
+        let other_half = make_box([-r, -r, -2.0 * r], [2.0 * r, r, 4.0 * r]).unwrap();
+        let half = boolean(shaft, other_half, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let above = make_cylinder([0.0; 3], 5.0 * r, 5.0 * r).unwrap();
+        above
+            .transform(&rotation([0.0; 3], [0.0, 1.0, 0.0], slant).unwrap())
+            .unwrap();
+        let part = boolean(half, above, BooleanOp::Subtract).unwrap().unwrap();
+        // the slanted plane halves the half shaft: it falls as much on one side as it rises on
+        // the other
+        let whole = PI * r * r * r;
+        assert!(rel(volume(&part), whole) < 1e-6);
+        let on_round = |angle: f64| {
+            let (s, c) = det::sin_cos(angle);
+            edge_at(&part, [r * c, r * s, -r * c * det::tan(slant)])
+        };
+        let straight = edge_at(&part, [0.5 * r, 0.0, -0.5 * r * det::tan(slant)]);
+        let split = seam > 0.0 && seam < PI;
+        let mut picks = vec![on_round(0.5 * (if split { seam } else { 0.0 } + PI))];
+        if split {
+            picks.push(on_round(0.5 * seam));
+            assert_ne!(picks[0], picks[1], "the seam splits the round edge");
+        }
+        picks.insert(if straight_first { 0 } else { picks.len() }, straight);
+        blend(&part, Blend::Chamfer, &picks, &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("radius {r}, {degrees} degrees, {d}: {e:?}"));
+        assert!(part.check(CheckLevel::All).unwrap().is_valid());
+        let (off, right) = (
+            whole - volume(&part),
+            off_a_half_shafts_slanted_end(r, slant, d),
+        );
+        // the sum's steps leave it within a few parts in a million; the faults were 5 % and 31 %
+        assert!(
+            rel(off, right) < 2e-5,
+            "radius {r}, {degrees} degrees, {d}, seam at {seam}: {off} taken off, {right} is right"
         );
     }
 }
