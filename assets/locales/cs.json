@@ -3795,7 +3795,7 @@
   "help.inspect.section": "Rozřízne pohled podél roviny a vyšrafuje řezné plochy, aniž by změnil model. Použijte to k nahlédnutí dovnitř dílů a sestav.",
   "help.inspect.socket_reach": "Ukáže prostor, který nástrčný klíč potřebuje kolem spojovacího prvku, od kruhové hrany podél její osy, a díly, které mu překážejí. Použijte to ke kontrole, že klíč dosáhne na šroub nebo matici, ještě než se díly vyrobí.",
   "help.inspect.surface_types": "Obarví každou plochu podle druhu: rovina, válec, kužel, koule, anuloid nebo spline.",
-  "help.inspect.thickness": "Obarví každé plné těleso podle toho, jak silný je materiál za každým bodem, červeně tam, kde je tenčí než minimum. Použijte to k nalezení stěn, které zaoblení, díra nebo kapsa ztenčily natolik, že je nelze vytisknout, odlít nebo obrobit.",
+  "help.inspect.thickness": "Obarví každé plné těleso podle toho, jak silný je materiál za každým bodem, šrafovaně tam, kde je tenčí než minimum. Použijte to k nalezení stěn, které zaoblení, díra nebo kapsa ztenčily natolik, že je nelze vytisknout, odlít nebo obrobit.",
   "help.inspect.zebra": "Zobrazí na plochách modelu odražené černobílé pruhy. Použijte to k posouzení hladkosti: pruhy, které se na hraně přeruší nebo zlomí, ukazují špatný přechod.",
   "help.joint.as_built": "Spojí dva díly tam, kde už jsou, aniž by některý přesunul, a nastaví, jak se mohou dál pohybovat. Použijte to pro díly, které jste už umístili do konečné polohy.",
   "help.joint.cam": "Spojí otáčející se vačku se zdvihátkem, které se posouvá nebo kývá podle toho, jak pod ním prochází obrys vačky. Použijte to pro vačky, excentry a rozvody ventilů.",

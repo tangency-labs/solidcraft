@@ -160,7 +160,7 @@
   "help.inspect.draft": "Colours faces by their draft angle to a pull direction, marking those with too little. Use it to check a part before moulding or casting.",
   "help.inspect.socket_reach": "Shows the space a socket needs around a fastener, from a circular edge along its axis, and the parts that block it. Use it to check that a socket spanner can reach a bolt or nut before the parts are made.",
   "help.inspect.surface_types": "Colour each face by the kind of surface it is: plane, cylinder, cone, sphere, torus or spline.",
-  "help.inspect.thickness": "Colours each solid body by how thick its material is behind each point, red where it is thinner than the minimum. Use it to find walls that a fillet, hole or pocket has made too thin to print, mould or machine.",
+  "help.inspect.thickness": "Colours each solid body by how thick its material is behind each point, hatched where it is thinner than the minimum. Use it to find walls that a fillet, hole or pocket has made too thin to print, mould or machine.",
   "help.inspect.weld_check": "Colour the weld beads by how they stand in the model: green with nothing off, yellow with a notice, red past a standard's last limit, not built, or with a closed space without a hole in a galvanised part. It checks the model, not the welds made.",
   "help.joint.origin": "Places a named joint origin on a part: at the centre of a face or round end, the middle of an edge, a corner or a point. Use it to prepare where joints attach; one picked on a face follows it when the part changes size.",
   "help.licences": "Licences",

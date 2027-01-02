@@ -3406,7 +3406,7 @@
   "help.inspect.overhang": "Izceļ pārkares, kas pārsniedz leņķa ierobežojumu izvēlētajam būvēšanas virzienam. Izmantojiet to, lai pārbaudītu detaļu pirms 3D drukāšanas.",
   "help.inspect.section": "Atver skatu griezumā pa plakni un iesvītro griezuma skaldnes, nemainot modeli. Izmantojiet to, lai ieskatītos detaļās un montāžās.",
   "help.inspect.socket_reach": "Parāda vietu, kas galatslēgai nepieciešama ap stiprinājumu, no apļveida šķautnes gar tās asi, un detaļas, kas to bloķē. Izmantojiet to, lai pirms detaļu izgatavošanas pārbaudītu, vai galatslēga var piekļūt skrūvei vai uzgrieznim.",
-  "help.inspect.thickness": "Iekrāso katru cietķermeni pēc tā, cik biezs ir materiāls aiz katra punkta, sarkanā krāsā tur, kur tas ir plānāks par minimumu. Izmantojiet to, lai atrastu sienas, ko noapaļojums, caurums vai kabata padarījusi pārāk plānas drukāšanai, liešanai vai apstrādei.",
+  "help.inspect.thickness": "Iekrāso katru cietķermeni pēc tā, cik biezs ir materiāls aiz katra punkta, ar svītrojumu tur, kur tas ir plānāks par minimumu. Izmantojiet to, lai atrastu sienas, ko noapaļojums, caurums vai kabata padarījusi pārāk plānas drukāšanai, liešanai vai apstrādei.",
   "help.inspect.zebra": "Parāda uz modeļa skaldnēm atstarotas melnas un baltas svītras. Izmantojiet to, lai novērtētu gludumu: svītras, kas pie šķautnes pārtrūkst vai lūzt, norāda uz sliktu pāreju.",
   "help.joint.as_built": "Savieno divas detaļas tur, kur tās jau atrodas, nepārvietojot nevienu no tām, un nosaka, kā tās vēl var kustēties. Izmantojiet to detaļām, kas jau novietotas galīgajā pozīcijā.",
   "help.joint.cam": "Sasaista rotējošu izcilni ar sekotāju, lai sekotājs slīdētu vai šūpotos, izciļņa kontūrai slīdot zem tā. Izmantojiet to izciļņiem, ekscentriem un vārstu piedziņām.",

@@ -4356,7 +4356,7 @@
   "help.inspect.section": "Cắt mở khung nhìn theo một mặt phẳng và tô gạch các mặt bị cắt, không thay đổi mô hình. Dùng để nhìn vào bên trong chi tiết và cụm lắp ráp.",
   "help.inspect.socket_reach": "Hiển thị không gian mà đầu tuýp cần quanh chi tiết ghép, từ một cạnh tròn dọc theo trục của nó, và các chi tiết chặn nó. Dùng để kiểm tra cờ lê tuýp có với tới bu lông hay đai ốc trước khi chế tạo chi tiết.",
   "help.inspect.surface_types": "Tô màu mỗi mặt theo loại bề mặt của nó: mặt phẳng, trụ, nón, cầu, xuyến hoặc spline.",
-  "help.inspect.thickness": "Tô màu mỗi khối đặc theo độ dày của vật liệu phía sau mỗi điểm, màu đỏ ở nơi mỏng hơn mức tối thiểu. Dùng để tìm những thành mà một góc bo, lỗ hoặc hốc đã làm quá mỏng để in, đúc hoặc gia công.",
+  "help.inspect.thickness": "Tô màu mỗi khối đặc theo độ dày của vật liệu phía sau mỗi điểm, có sọc chéo ở nơi mỏng hơn mức tối thiểu. Dùng để tìm những thành mà một góc bo, lỗ hoặc hốc đã làm quá mỏng để in, đúc hoặc gia công.",
   "help.inspect.weld_check": "Tô màu đường hàn theo trạng thái trong mô hình: xanh lá khi không có gì sai lệch, vàng khi có thông báo, đỏ khi vượt giới hạn cuối của tiêu chuẩn, không dựng được, hoặc chi tiết mạ kẽm nhúng nóng có khoang kín không có lỗ. Lệnh kiểm tra mô hình, không phải mối hàn thực tế.",
   "help.inspect.zebra": "Hiển thị các sọc đen trắng phản chiếu trên các mặt của mô hình. Dùng để đánh giá độ mượt: sọc bị đứt hoặc gãy tại một cạnh cho thấy chỗ chuyển tiếp kém.",
   "help.joint.as_built": "Nối hai chi tiết tại vị trí hiện có mà không di chuyển chi tiết nào, đồng thời đặt cách chúng còn có thể chuyển động. Dùng cho các chi tiết đã được đặt ở vị trí cuối cùng.",

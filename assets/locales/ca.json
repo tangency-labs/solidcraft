@@ -3636,7 +3636,7 @@
   "help.inspect.section": "Talla la vista al llarg d'un pla i ratlla les cares tallades, sense canviar el model. Feu-ho servir per mirar dins de peces i ensamblatges.",
   "help.inspect.socket_reach": "Mostra l'espai que necessita una clau de vas al voltant d'un cargol, des d'una aresta circular al llarg del seu eix, i les peces que el bloquegen. Serveix per comprovar que la clau arriba al cargol o a la femella abans de fabricar les peces.",
   "help.inspect.surface_types": "Pinta cada cara segons el tipus de superfície que és: pla, cilindre, con, esfera, tor o spline.",
-  "help.inspect.thickness": "Pinta cada cos sòlid segons el gruix de material que hi ha darrere de cada punt, en vermell on és més prim que el mínim. Serveix per trobar parets que un arrodoniment, un forat o una cavitat han deixat massa primes per imprimir, motllejar o mecanitzar.",
+  "help.inspect.thickness": "Pinta cada cos sòlid segons el gruix de material que hi ha darrere de cada punt, amb ratllat on és més prim que el mínim. Serveix per trobar parets que un arrodoniment, un forat o una cavitat han deixat massa primes per imprimir, motllejar o mecanitzar.",
   "help.inspect.zebra": "Mostra franges blanques i negres reflectides a les cares del model. Feu-ho servir per jutjar la suavitat: les franges que es trenquen en una aresta mostren una transició dolenta.",
   "help.joint.as_built": "Uneix dues peces on ja són, sense moure'n cap, i defineix com es poden moure encara. Feu-ho servir per a peces que ja heu col·locat en la seva posició final.",
   "help.joint.cam": "Vincula una lleva que gira amb un seguidor, de manera que el seguidor llisca o bascula quan el perfil de la lleva passa per sota. Feu-ho servir per a lleves, excèntriques i accionaments de vàlvules.",

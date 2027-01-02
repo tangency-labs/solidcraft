@@ -4133,7 +4133,7 @@
   "help.inspect.section": "Zobrazí rez rovinou a vyšrafuje prerezané steny bez zmeny modelu. Umožňuje nahliadnuť dovnútra súčiastok a zostáv.",
   "help.inspect.socket_reach": "Zobrazí priestor potrebný na nasadenie nástrčného kľúča okolo spojovacieho prvku od kruhovej hrany pozdĺž jej osi a súčiastky, ktoré mu prekážajú. Pred výrobou tak môžete overiť prístup k skrutke alebo matici.",
   "help.inspect.surface_types": "Vyfarbí každú stenu podľa typu plochy (rovina, valec, kužeľ, guľa, anuloid alebo splajnová plocha).",
-  "help.inspect.thickness": "Zafarbí objemové telesá podľa hrúbky materiálu za každým bodom. Miesta pod minimálnou hrúbkou označí červenou. Nájdete tak steny, ktoré sú po zaoblení, vytvorení otvoru alebo vrecka príliš tenké na tlač, lisovanie či obrábanie.",
+  "help.inspect.thickness": "Zafarbí objemové telesá podľa hrúbky materiálu za každým bodom. Miesta pod minimálnou hrúbkou označí šrafovaním. Nájdete tak steny, ktoré sú po zaoblení, vytvorení otvoru alebo vrecka príliš tenké na tlač, lisovanie či obrábanie.",
   "help.inspect.zebra": "Zobrazí odraz čiernych a bielych pruhov na stenách modelu. Podľa pruhov môžete posúdiť hladkosť plôch. Prerušenie alebo zlom pruhu na hrane poukazuje na neplynulý prechod.",
   "help.joint.as_built": "Spojí dve súčiastky v aktuálnej polohe bez presunu a určí ich ďalší možný pohyb. Použite pre súčiastky, ktoré už sú na svojom mieste.",
   "help.joint.cam": "Prepojí otáčajúcu sa vačku so zdvihátkom. Podľa obrysu vačky sa zdvihátko posúva alebo kýva. Použite pre vačky, výstredníky a ventilové rozvody.",

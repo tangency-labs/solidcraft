@@ -3636,7 +3636,7 @@
   "help.inspect.section": "Görünümü bir düzlem boyunca keserek açar ve kesilen yüzleri tarar; modeli değiştirmez. Parçaların ve montajların içine bakmak için kullanın.",
   "help.inspect.socket_reach": "Bir soketin, bir bağlantı elemanının çevresinde ekseni boyunca dairesel bir kenardan ne kadar alana ihtiyacı olduğunu ve onu engelleyen parçaları gösterir. Parçalar yapılmadan önce bir soket anahtarının cıvataya veya somuna ulaşıp ulaşamayacağını denetlemek için kullanın.",
   "help.inspect.surface_types": "Her yüzü olduğu yüzey türüne göre renklendirin: düzlem, silindir, koni, küre, torus veya spline.",
-  "help.inspect.thickness": "Her katı gövdeyi, her noktanın arkasındaki malzeme kalınlığına göre renklendirir; minimumdan ince yerler kırmızıdır. Bir yuvarlatma, delik veya cebin baskıya, kalıba veya işlemeye göre çok incelttiği duvarları bulmak için kullanın.",
+  "help.inspect.thickness": "Her katı gövdeyi, her noktanın arkasındaki malzeme kalınlığına göre renklendirir; minimumdan ince yerler taramalıdır. Bir yuvarlatma, delik veya cebin baskıya, kalıba veya işlemeye göre çok incelttiği duvarları bulmak için kullanın.",
   "help.inspect.zebra": "Modelin yüzlerinde yansıyan siyah beyaz şeritleri gösterir. Pürüzsüzlüğü değerlendirmek için kullanın: bir kenarda kopan veya kırılan şeritler zayıf bir geçişe işaret eder.",
   "help.joint.as_built": "İki parçayı, ikisini de oynatmadan bulundukları yerde birbirine bağlar ve hâlâ nasıl hareket edebileceklerini belirler. Son konumlarına zaten yerleştirdiğiniz parçalar için kullanın.",
   "help.joint.cam": "Dönen bir kamı bir izleyiciye bağlar; kamın dış hattı altından geçerken izleyici kayar veya salınır. Kamlar, eksantrikler ve supap tahrikleri için kullanın.",

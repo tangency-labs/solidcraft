@@ -4225,7 +4225,7 @@
   "help.inspect.section": "Corta la vista a lo largo de un plano y raya las caras cortadas, sin cambiar el modelo. Úsalo para mirar dentro de piezas y ensamblajes.",
   "help.inspect.socket_reach": "Muestra el espacio que necesita una llave de vaso alrededor de una fijación, desde una arista circular a lo largo de su eje, y las piezas que lo bloquean. Úsalo para comprobar que una llave de vaso llega a un tornillo o una tuerca antes de fabricar las piezas.",
   "help.inspect.surface_types": "Colorea cada cara según el tipo de superficie que es: plano, cilindro, cono, esfera, toro o spline.",
-  "help.inspect.thickness": "Colorea cada cuerpo sólido según el grosor del material detrás de cada punto, en rojo donde es menor que el mínimo. Úsalo para encontrar paredes que un redondeo, un agujero o un vaciado han dejado demasiado finas para imprimir, moldear o mecanizar.",
+  "help.inspect.thickness": "Colorea cada cuerpo sólido según el grosor del material detrás de cada punto, con rayado donde es menor que el mínimo. Úsalo para encontrar paredes que un redondeo, un agujero o un vaciado han dejado demasiado finas para imprimir, moldear o mecanizar.",
   "help.inspect.zebra": "Muestra rayas blancas y negras reflejadas en las caras del modelo. Úsalo para juzgar la suavidad: las rayas que se rompen o se doblan en una arista indican una mala transición.",
   "help.joint.as_built": "Une dos piezas donde ya están, sin mover ninguna, y define cómo pueden seguir moviéndose. Úsalo para piezas que ya colocaste en su posición final.",
   "help.joint.cam": "Enlaza una leva giratoria con un seguidor, de modo que el seguidor se desliza o oscila cuando el contorno de la leva pasa por debajo. Úsalo para levas, excéntricas y accionamientos de válvulas.",

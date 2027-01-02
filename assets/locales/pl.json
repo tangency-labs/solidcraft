@@ -3949,7 +3949,7 @@
   "help.inspect.section": "Rozcina widok wzdłuż płaszczyzny i kreskuje przecięte ściany, bez zmiany modelu. Służy do zajrzenia do wnętrza części i złożeń.",
   "help.inspect.socket_reach": "Pokazuje przestrzeń potrzebną kluczowi nasadowemu wokół elementu złącznego, od krawędzi kołowej wzdłuż jej osi, oraz części, które ją blokują. Służy do sprawdzenia, czy klucz nasadowy dosięgnie śruby lub nakrętki, zanim części powstaną.",
   "help.inspect.surface_types": "Koloruje każdą ścianę według rodzaju powierzchni: płaszczyzna, walec, stożek, kula, torus lub splajn.",
-  "help.inspect.thickness": "Koloruje każdą bryłę według grubości materiału za każdym punktem, na czerwono tam, gdzie jest cieńszy od minimum. Służy do znajdowania ścian, które zaokrąglenie, otwór lub kieszeń uczyniły zbyt cienkimi do druku, formowania lub obróbki.",
+  "help.inspect.thickness": "Koloruje każdą bryłę według grubości materiału za każdym punktem, z kreskowaniem tam, gdzie jest cieńszy od minimum. Służy do znajdowania ścian, które zaokrąglenie, otwór lub kieszeń uczyniły zbyt cienkimi do druku, formowania lub obróbki.",
   "help.inspect.zebra": "Pokazuje czarne i białe pasy odbite na ścianach modelu. Służy do oceny gładkości: pasy przerwane lub załamane na krawędzi wskazują słabe przejście.",
   "help.joint.as_built": "Łączy dwie części tam, gdzie już są, bez przesuwania żadnej z nich, i ustala, jak mogą się jeszcze poruszać. Służy do części już umieszczonych w położeniu końcowym.",
   "help.joint.cam": "Łączy obracającą się krzywkę z popychaczem, który przesuwa się lub wychyla, gdy pod nim przechodzi obrys krzywki. Służy do krzywek, mimośrodów i napędów zaworów.",

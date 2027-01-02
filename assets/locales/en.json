@@ -4354,7 +4354,7 @@
   "help.inspect.section": "Cuts the view open along a plane and hatches the cut faces, without changing the model. Use it to look inside parts and assemblies.",
   "help.inspect.socket_reach": "Shows the space a socket needs around a fastener, from a circular edge along its axis, and the parts that block it. Use it to check that a socket wrench can reach a bolt or nut before the parts are made.",
   "help.inspect.surface_types": "Color each face by the kind of surface it is: plane, cylinder, cone, sphere, torus or spline.",
-  "help.inspect.thickness": "Colors each solid body by how thick its material is behind each point, red where it is thinner than the minimum. Use it to find walls that a fillet, hole or pocket has made too thin to print, mold or machine.",
+  "help.inspect.thickness": "Colors each solid body by how thick its material is behind each point, hatched where it is thinner than the minimum. Use it to find walls that a fillet, hole or pocket has made too thin to print, mold or machine.",
   "help.inspect.weld_check": "Color the weld beads by how they stand in the model: green with nothing off, yellow with a notice, red past a standard's last limit, not built, or with a closed space without a hole in a galvanized part. It checks the model, not the welds made.",
   "help.inspect.zebra": "Shows black and white stripes reflected on the model's faces. Use it to judge smoothness: stripes that break or kink at an edge show a poor transition.",
   "help.joint.as_built": "Joins two parts where they already are, without moving either one, and sets how they may still move. Use it for parts you have already placed in their final position.",
