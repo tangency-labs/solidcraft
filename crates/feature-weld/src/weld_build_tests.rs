@@ -640,6 +640,39 @@ fn a_gap_at_the_corner_the_lengths_start_at_stays_open_w241() {
     }
 }
 
+/// W241: a piece is told for a length or for the gap by its edges on the joint. Of a toe the nearest place can lie on another side of the
+/// part. An I-section 60 x 60 x 6 that leans 45 degrees, throat 2.5 all around in lengths of 20 at 40, each side for itself: seven beads, and
+/// those cut square a² tan(θ / 2) by their length, on the web's side at 135 degrees 20 and 8 mm, on the flanges' ends 6. A bar 10 x 60 that
+/// leans 20 has five lengths of 10 at 24, those on its long sides at 110 and 70 degrees.
+#[test]
+fn a_length_is_told_from_its_gap_by_the_joint_w241() {
+    let plate = block([-400.0, -400.0, -8.0], [400.0, 400.0, 0.0]);
+    let beads = |upright: &Body, lean: f64, (count, length_mm, pitch_mm): (u32, f64, f64)| -> Vec<f64> {
+        let bar = solidcraft_kernel::transform(upright, [0.0; 3].into(), [0.0; 3].into(), [0.0, 1.0, 0.0].into(), lean.to_radians()).unwrap();
+        let bar = solidcraft_kernel::boolean(&bar, &block([-900.0, -900.0, -1000.0], [900.0, 900.0, 0.0]), BoolOp::Cut).unwrap().unwrap();
+        let at = [0.0, -30.0, 0.0];
+        let pick = edge_pick("bar", bar.nearest_edge(at.into(), 1e-3).unwrap().unwrap().0, at);
+        let s = saved("fillet", &[("a", 2.5)], vec![("line", vec![pick])], |s| {
+            (s.face, s.all_around) = ("flat".into(), true);
+            s.spans = Some(WeldSpans { count, length_mm, pitch_mm });
+        });
+        built(&s, &[("plate", &plate), ("bar", &bar)]).iter().map(|b| b.volume_at(1e-9).unwrap()).collect()
+    };
+    let long = |degrees: f64, length: f64| 6.25 * (degrees / 2.0).to_radians().det_tan() * length;
+    let hold = |got: &[f64], count: usize, want: &[f64]| {
+        assert_eq!(got.len(), count, "{got:?}");
+        for w in want {
+            assert!(got.iter().any(|v| (v - w).abs() < 1e-3), "none of {w}: {got:?}");
+        }
+    };
+    let join = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Union).unwrap().unwrap();
+    let flange = |y: f64| block([-30.0, y, -160.0], [30.0, y + 6.0, 260.0]);
+    let section = join(&join(&flange(-30.0), &block([-3.0, -24.0, -160.0], [3.0, 24.0, 260.0])), &flange(24.0));
+    hold(&beads(&section, 45.0, (3, 20.0, 40.0)), 7, &[long(90.0, 20.0), long(135.0, 20.0), long(135.0, 8.0), long(135.0, 6.0), long(45.0, 6.0)]);
+    let bar = block([-5.0, -30.0, -160.0], [5.0, 30.0, 260.0]);
+    hold(&beads(&bar, 20.0, (5, 10.0, 24.0)), 5, &[long(110.0, 10.0), long(70.0, 10.0)]);
+}
+
 /// B8-6: two channels 80 x 40 x 4, bends r 8, back to back, a butt weld picked on their two bottom flats: the
 /// flare-V at the bottom, 2 x 64 (1 - π/4), whatever their length; 150 and 300 long it was laid at the top.
 #[test]
