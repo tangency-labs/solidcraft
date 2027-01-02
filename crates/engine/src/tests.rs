@@ -6659,6 +6659,33 @@ fn a_cut_that_splits_a_body_says_so_in_its_result() {
     }
 }
 
+/// #45011: a join that leaves an extra body beside its target warns of it, which `run` prints, and
+/// still says it in `note`. The cube is 20³ = 8000 mm³ on z from -10 to 10. The first rod, radius 4 and
+/// 10 long with its axis at z = 14, touches its top along a line: π·16·10 = 503 mm³ of its own. The
+/// second, radius 3 and 3 long on the same axis, stands on the first one's end, 1 mm over the cube:
+/// π·9·3 = 85 mm³. One that reaches into the cube makes one body, and a cut's pieces stay a note.
+#[test]
+fn a_join_that_leaves_an_extra_body_warns_of_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"center": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "Cube"}));
+    let mut rod = |x: i32, height: i32, radius: i32, z: i32| {
+        let p = json!({"base": [x, 0, z], "axis": "X", "height": height, "radius": radius, "operation": "join", "targets": ["Cube"]});
+        run(&mut s, "solid.cylinder", p)
+    };
+    for (r, extra) in [(rod(-5, 10, 4, 14), "`Cube (1)` (503 mm³)"), (rod(5, 3, 3, 14), "`Cube (2)` (85 mm³)")] {
+        let note = format!("`Cube` was split into 2 bodies: `Cube` (8,000 mm³) and {extra}.");
+        assert_eq!(r["note"], json!(note), "{r}");
+        assert_eq!(r["warning"], json!(format!("the join left more than one body. {note}")), "{r}");
+    }
+    let one = rod(8, 10, 3, 0);
+    assert!(one["warning"].is_null() && one.get("note").is_none(), "one body: {one}");
+    let slot = json!({"corner": [-1, -15, -15], "length": 2, "width": 30, "height": 24, "operation": "cut", "targets": ["Cube"]});
+    run(&mut s, "solid.box", slot);
+    let through = json!({"corner": [-1, -15, 8], "length": 2, "width": 30, "height": 3, "operation": "cut", "targets": ["Cube"]});
+    let cut = run(&mut s, "solid.box", through);
+    assert!(cut["note"].as_str().is_some_and(|n| n.contains("was split into 2 bodies")) && cut["warning"].is_null(), "a cut: {cut}");
+}
+
 /// #38045: a 50 × 50 × 10 block with a 16 × 12 pocket 4 deep whose floor is a freeform face, one
 /// corner of it 0.4 mm up, shelled 1 mm with its top open. A tray and a loose cup round the
 /// pocket come out, and with "Certify geometry" off, as in the app, the cup keeps that its
@@ -7902,6 +7929,7 @@ mod graze_side_saved;
 mod groove_a_hair_beside_a_disc;
 mod grown_dome_flat_cap_saved;
 mod hair_offset_cut_saved;
+mod half_ball_inside_out_import_saved;
 mod hole_across_two_breaks_saved;
 mod hole_touches_bore_saved;
 mod hole_wider_than_pocket_saved;
@@ -9207,6 +9235,7 @@ fn hostile_params_never_panic() {
         "measure",
         "members",
         "mid",
+        "min_wall",
         "minor",
         "minor_radius",
         "mode",

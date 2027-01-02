@@ -2540,9 +2540,12 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         object.insert("face2".into(), json!(halves.then(|| face_name(p.face2))));
         object.insert("density".into(), json!((!p.density.trim().is_empty()).then_some(&p.density)));
         object.insert("overlap".into(), json!((overlapped && !p.overlap.trim().is_empty() && !no_overlap).then_some(&p.overlap)));
-        // (what is set on the symbol alone, else the weld's own)
+        // (what is set on the symbol alone, else the weld's own — unless an edited weld's symbol
+        // carries a groove depth, which `weld.create` keeps on the rebuilt symbol or refuses to lose)
         let set = crate::weld_panel::symbol::by_hand_sent(p);
-        let symbol = if set.is_empty() { json!(crate::weld_panel::symbol::record(p).ok()) } else { json!({"by_hand": set}) };
+        let given_depth = p.groove_depths.iter().any(Option::is_some);
+        let symbol =
+            if !set.is_empty() { json!({"by_hand": set}) } else { json!(crate::weld_panel::symbol::record(p).ok().filter(|_| !given_depth)) };
         object.insert("symbol".into(), symbol);
     }
     // a text of the symbol's tail: one trimmed line, left out when empty
@@ -3158,6 +3161,7 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     let mut d = opened_with(app, &w.settings)?;
     if let Kind::Weld(state) = &mut d.kind {
         (state.panel.number, state.editing) = (w.name(), Some(id));
+        state.panel.groove_depths = w.symbol.as_ref().map(|symbol| symbol.groove_depths()).unwrap_or_default();
         state.saved = Some(Box::new(w.settings.clone()));
     }
     Some(d)
@@ -4746,6 +4750,7 @@ pub(crate) fn applied_again(app: &SolveApp, state: &mut WeldDialog) {
         state.panel.add_fillet &= state.panel.takes_fillet.is_some();
     }
     (state.editing, state.saved, state.start) = (None, None, None);
+    state.panel.groove_depths = [None; 2];
     state.panel.spot_row = None;
     // the next bead is a weld of its own: it replaces none and takes none in
     (state.editing, state.start, state.fuse, state.offered) = (None, None, None, Value::Null);

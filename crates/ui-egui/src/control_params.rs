@@ -136,7 +136,7 @@ pub(crate) struct Execute {
     #[serde(default, deserialize_with = "object_or_null")]
     pub params: Value,
     /// A step of a dry run: the client puts the design back afterwards, and the app keeps the
-    /// user's library picks as they were.
+    /// user's library picks and places as they were.
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -169,7 +169,8 @@ pub(crate) struct Batch {
     pub coalesce_parameters: bool,
     #[serde(default)]
     pub coalesce_edits: bool,
-    /// A dry run: the client puts the design back afterwards, and the app the user's library picks.
+    /// A dry run: the client puts the design back afterwards, and the app the user's library picks
+    /// and places.
     #[serde(default)]
     pub discard: bool,
     /// A dry run whose client reads the changed design before it puts it back: as `discard`, but

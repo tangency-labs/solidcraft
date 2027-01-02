@@ -124,6 +124,14 @@ pub fn certified_retry_follows() -> bool {
     rigor() == Rigor::Fast && RETRY_FOLLOWS.with(std::cell::Cell::get)
 }
 
+/// Whether this thread's fast work is run again certified whatever refusal it ends on: work before
+/// it in the same scope worded a refusal by its rigor ([`CertifiedRetry::worded_by_rigor`]). What a
+/// refusal could say after a search is then the certified run's to find.
+#[must_use]
+pub fn certified_retry_is_due() -> bool {
+    certified_retry_follows() && WORDING_LEFT.with(std::cell::Cell::get)
+}
+
 /// Whether this thread's certified work stands in for the fast work of a design whose "Certify
 /// geometry" is off ([`CertifiedRetry`]). A size such work names has to build as that design
 /// builds it: a fast refusal as too large is final, so a size that builds only with the proofs is
@@ -162,6 +170,58 @@ pub fn within_retry<R>(retried: bool, f: impl FnOnce() -> R) -> (R, bool) {
 /// where none follows ([`CertifiedRetry::worded_by_rigor`]).
 pub fn worded_by_rigor() {
     WORDING_LEFT.with(|c| c.set(true));
+}
+
+thread_local! {
+    /// Whether a refusal of this thread's work leaves the search for a size it can name to a later
+    /// run, and whether one did ([`SizesLeft`]).
+    static SIZES_LEFT: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+}
+
+/// While it lives, whether a blend refused on this thread leaves the search for a smaller size that
+/// builds to a later run ([`sizes_left_to_a_later_run`]). That search makes the blend several times.
+/// A live preview's first pass runs at each step of a drag, so it leaves the search to the pass that
+/// follows once the inputs stand still. Work whose refusal nobody reads leaves it too. Dropped, the
+/// thread's own setting is back, also on a panic.
+///
+/// Not an option of the user: it only says how long a preview may search, as Fast and Certified do;
+/// only solidcore reads it, and it goes with solidcore.
+#[must_use = "the scope ends when the value is dropped"]
+pub struct SizesLeft((bool, bool));
+
+impl SizesLeft {
+    pub fn to_a_later_run(later: bool) -> Self {
+        Self(SIZES_LEFT.with(|c| c.replace((later, false))))
+    }
+
+    /// Whether a refusal inside this scope left its search to the later run, which may name a size:
+    /// it is not kept.
+    #[must_use]
+    pub fn left_out(&self) -> bool {
+        SIZES_LEFT.with(std::cell::Cell::get).1
+    }
+}
+
+impl Drop for SizesLeft {
+    fn drop(&mut self) {
+        SIZES_LEFT.with(|c| c.set(self.0));
+    }
+}
+
+/// Whether this thread is inside a [`SizesLeft`] scope that leaves the search to a later run, for the
+/// work it hands to other threads. Notes nothing, unlike [`sizes_left_to_a_later_run`].
+#[must_use]
+pub fn leaves_sizes() -> bool {
+    SIZES_LEFT.with(std::cell::Cell::get).0
+}
+
+/// Whether the refusal being worded on this thread is to name no size it has to search for
+/// ([`SizesLeft`]), noted in that scope: asked only where there is such a search.
+#[must_use]
+pub fn sizes_left_to_a_later_run() -> bool {
+    let (later, left) = SIZES_LEFT.with(std::cell::Cell::get);
+    SIZES_LEFT.with(|c| c.set((later, left || later)));
+    later
 }
 
 /// What proving a body's unchecked faces gave: the certainty of every face looked at after the

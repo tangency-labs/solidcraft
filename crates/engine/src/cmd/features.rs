@@ -419,6 +419,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "cb_diameter?, cb_depth? (measured from the same place as depth: the snapped entry face by default, `position` with measure_from), bridge?: length (counterbore: two 3D-printing bridge layers this thick below its floor, a slot along X then a square; e.g. 0.2 mm); ",
             "cs_diameter?, cs_angle?, head_clearance?: length (countersink: cylindrical access pocket above the cone, from where the hole starts; e.g. 1 mm); ",
             "far?: {type: counterbore, cb_diameter, cb_depth} | {type: countersink, cs_diameter, cs_angle? (default 90°)} | \"same\" (the type's own counterbore or countersink) (a seat on the far side, cut into the face where the hole comes out of the part for the last time along its axis; needs Through All, or a depth or `to` that ends on that face); ",
+            "min_wall?: length over 0 (the least material the hole must leave beside it, under a blind one and between its own holes, e.g. 1.6 mm for a heat-set insert; measured on every rebuild, the hole warns when there is less and is cut all the same; default: not measured); ",
             "thread?: the tapped thread's designation as the thread service reads it, of any of its series: \"M6\", \"M7x0.9\", \"1/4-20 UNC\", \"1/4-32 UNEF\", \"1/4-20 BSW\", \"G 1/4\", \"Rp 1/4\", \"Rc 1/4\", \"1/4-18 NPT\", \"Pg 9\", \"Tr20x4\", \"1/2-10 ACME\", or a custom thread off the standards' lists, \"Custom <d>x<P>x<angle>\" for a V (20 to 90 degrees) or \"Custom <symbol><d>x<P>\" for Tr, Acme, S, Butt or Square, in mm (\"Custom 10x1.5x60\", \"Custom Tr20x2.5\"), drilled to its basic minor diameter (cosmetic unless modeled; a designation without a class suffix: the class is `thread_class`); ",
             "series?: the series the thread is of, by its key (iso_metric_coarse, iso_metric_fine, mj, unc, unf, unef, un_constant_pitch, uns, unj, npt, nptf, npsm, npsl, npsh, bspp_g, bspt_r, pg, acme, stub_acme, trapezoidal, square, buttress_metric, buttress_inch, whitworth_bsw, whitworth_bsf, ba, knuckle, sti_inch, sti_metric, camera_filter, custom) or the catalogue's name for it (\"UNC\", \"Whitworth BSW\", \"Custom\"); with it the designation must name a thread of that series; needs thread; ",
             "hand?: right|left (the tapped thread's hand; default right; needs thread); ",
@@ -1933,7 +1934,9 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         } else if matches!(kind, FeatureKind::Hole { .. }) {
             hole_face_names(s, p, &kind)?
         } else {
-            solidcraft_doc::face_point_names(&s.doc, &s.model.state(), &kind, s.active_component)?
+            let mut names = solidcraft_doc::face_point_names(&s.doc, &s.model.state(), &kind, s.active_component)?;
+            super::face::name_on_picked_bodies(&s.model.state(), &kind, p.get("faces"), &mut names);
+            names
         }
     };
     // Primitives have no `targets` of their own: their `targets` are the bodies taking part (#259).
@@ -2283,6 +2286,12 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     // removed lands on a neighbour, and a script sees that here, at the step that did it (#31962).
     let picks = if existing { Vec::new() } else { edge_picks(s, id) };
     let warning = [warning, off_edge_warning(&picks)].into_iter().flatten().reduce(|a, b| format!("{a} {b}"));
+    // A join is asked to add to its target, so an extra body beside it is one to look at, not only
+    // to know of as a cut's pieces are: a script that goes on with the target alone leaves it out,
+    // and `run` prints warnings and no notes (#45011).
+    let joins = s.doc.feature(id).and_then(solidcraft_doc::feature_operation) == Some(solidcraft_doc::Operation::Join);
+    let extra = split.as_ref().filter(|_| joins).map(|split| format!("the join left more than one body. {split}"));
+    let warning = [warning, extra].into_iter().flatten().reduce(|a, b| format!("{a}; {b}"));
     let picks = picks
         .into_iter()
         .map(|p| crate::schema::features::PickedEdge {
@@ -6367,10 +6376,31 @@ fn finger_joint(s: &mut Session, p: &Value) -> Result<Value> {
 /// `solid.move`. Welded parts move as one (#24180): a move of bodies that are not copied takes
 /// every body welded to them along, in the same feature, and its reply's `note` names them.
 fn move_bodies(s: &mut Session, p: &Value) -> Result<Value> {
-    let Some((p, note)) = with_welded(s, p, "moved") else { return move_bodies_as_given(s, p) };
-    let mut reply = move_bodies_as_given(s, &p)?;
-    add_note(&mut reply, &note);
+    let mut reply = match with_welded(s, p, "moved") {
+        Some((welded, note)) => {
+            let mut reply = move_bodies_as_given(s, &welded)?;
+            add_note(&mut reply, &note);
+            reply
+        }
+        None => move_bodies_as_given(s, p)?,
+    };
+    // Accepted as before, but said: a misspelt key (`to` for `translate`) reads as no movement.
+    if p.get("copy").and_then(Value::as_bool) != Some(true)
+        && ["translate", "angle", "matrix"].iter().all(|key| p.get(key).is_none_or(Value::is_null))
+    {
+        add_warning(&mut reply, "nothing moved: the call gives no `translate`, `angle` or `matrix`");
+    }
     Ok(reply)
+}
+
+/// Adds `warning` to a feature reply's `warning`, after any it has.
+fn add_warning(reply: &mut Value, warning: &str) {
+    let Some(out) = reply.as_object_mut() else { return };
+    let warning = match out.get("warning").and_then(Value::as_str) {
+        Some(had) if !had.is_empty() => format!("{had}; {warning}"),
+        _ => warning.to_owned(),
+    };
+    out.insert("warning".into(), Value::from(warning));
 }
 
 /// The bodies a `solid.move` or `solid.align` of `p` moves, by name: those `bodies` lists and
@@ -10686,6 +10716,18 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         (None, None | Some(Value::Null)) => None,
         (None, v) => return Err(bad(cmd, format!("`bridge` {}", expr_problem(v)))),
     };
+    // As `bridge`: a wall that was asked for and cannot be read is refused, never left unchecked.
+    let min_wall = match (expr(p, "min_wall"), p.get("min_wall")) {
+        (Some(w), _) => {
+            let v = built_length(s, w.as_str()).map_err(|why| bad(cmd, format!("min_wall: {why}")))?;
+            if !(v > 0.0) {
+                return Err(bad(cmd, "`min_wall` must be more than 0"));
+            }
+            Some(w)
+        }
+        (None, None | Some(Value::Null)) => None,
+        (None, v) => return Err(bad(cmd, format!("`min_wall` {}", expr_problem(v)))),
+    };
     // Given but unreadable (`true`, a list, an empty text): refused, never a plain countersink.
     let head_clearance = match (expr(p, "head_clearance"), p.get("head_clearance")) {
         (Some(hc), _) => Some(hc),
@@ -10926,6 +10968,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             hardware,
             far,
             clearance,
+            min_wall,
             allowance,
         },
     )?;
@@ -11379,6 +11422,7 @@ pub(super) fn faces_body(s: &Session, p: &Value, faces: &[Vec3]) -> super::face:
 /// bodies touching flush ([`super::face::FacesBody::warn`]), and a refusal that lost the face
 /// because of that says so ([`super::face::FacesBody::explain`]).
 pub(super) fn add_face_feature(picked: &super::face::FacesBody, s: &mut Session, p: &Value, kind: FeatureKind) -> Result<Value> {
+    picked.refuse_hidden(&kind)?;
     match add_feature(s, p, kind) {
         Ok(out) => Ok(picked.warn(out)),
         Err(e) => Err(picked.explain(s, e)),
