@@ -1743,7 +1743,11 @@ fn placement_drag(dragged: &Dragged) -> Option<&PlacementDrag> {
 /// an open dialog's body picker or had nothing to select.
 fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) -> bool {
     if let Some(How::Range(ids) | How::RangeAdd(ids)) = how {
-        let items: Vec<Sel> = ids.iter().filter_map(|id| app.tree.node_keys.get(id)).filter_map(|key| sel_of_key(key)).collect();
+        let items: Vec<Sel> = ids
+            .iter()
+            .filter_map(|id| app.tree.node_keys.get(id))
+            .filter_map(|key| sel_of_key(key).or_else(|| construction_of_key(app, key)))
+            .collect();
         // Move/Copy (and any open command whose active input takes bodies) gets every body
         // in the range. Otherwise the range is an ordinary selection.
         let names: Vec<String> = items
@@ -1790,6 +1794,12 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) -> bool
 pub(crate) fn joints_of_rows(app: &SolveApp, rows: &[NodeId]) -> Vec<u64> {
     let key = |row: &NodeId| app.tree.node_keys.get(row);
     rows.iter().filter_map(key).filter_map(|k| k.rsplit('/').next()?.strip_prefix("joint:")?.parse().ok()).collect()
+}
+
+/// What a construction plane, axis or point row (`p:<feature id>`) stands for.
+fn construction_of_key(app: &SolveApp, key: &str) -> Option<Sel> {
+    let id = key.strip_prefix("p:")?.parse().ok()?;
+    app.session.doc.feature(id).map(solidcraft_engine::browser_find::construction_sel)
 }
 
 fn sel_of_key(k: &str) -> Option<Sel> {
@@ -6023,10 +6033,8 @@ fn pick_from_browser(app: &mut SolveApp, x: Sel, how: Option<&How>) {
         app.dialog = Some(d);
         return;
     }
-    if !matches!(how, Some(How::Toggle | How::RangeAdd(_))) {
-        let_go_of_picks(app);
-    }
-    let _ = app.run("select.set", json!({ "items": [x] }));
+    // With no dialog open, the row is picked as any other: the add key and Shift add to it.
+    click_select(app, how, Some(x));
 }
 
 /// One item of a component folder.

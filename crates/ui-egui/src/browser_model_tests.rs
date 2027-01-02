@@ -1679,3 +1679,51 @@ fn a_right_click_on_an_unpicked_row_lets_go_of_the_picked_design_row() {
         }
     }
 }
+
+/// A construction row takes Cmd-click (Ctrl-click) and Shift-click as a body row does: Cmd adds
+/// or takes out the one row, Shift takes the rows from the anchor to it.
+#[test]
+fn construction_rows_add_to_the_selection_with_the_add_and_range_keys() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+    for (name, offset) in [("Low", 20), ("Mid", 30), ("High", 40)] {
+        h.app.run("construct.plane.offset", json!({"base": "XY", "offset": offset, "name": name})).unwrap();
+    }
+    h.app.tree.expanded.insert("c0/construction".into());
+    h.settle();
+    let picked = |h: &crate::scenario::Harness| {
+        let mut names: Vec<String> = h
+            .app
+            .session
+            .selection
+            .iter()
+            .filter_map(|s| match s {
+                Sel::Plane { name, .. } | Sel::Body { name } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        names.sort();
+        names
+    };
+    let click = |h: &mut crate::scenario::Harness, row: &str, ctrl: bool, shift: bool| {
+        h.step(&json!({"click": {"handle": row}, "ctrl": ctrl, "shift": shift})).unwrap();
+        h.frames(3);
+    };
+    click(&mut h, "row:Low", false, false);
+    click(&mut h, "row:High", true, false);
+    assert_eq!(picked(&h), ["High", "Low"], "the add key adds a plane to a plane");
+    click(&mut h, "row:High", true, false);
+    assert_eq!(picked(&h), ["Low"], "and takes it out again");
+    click(&mut h, "row:Block", false, false);
+    click(&mut h, "row:Mid", true, false);
+    assert_eq!(picked(&h), ["Block", "Mid"], "and adds a plane to a body");
+    // The plane row's menu then deletes what is picked, as the Del key does.
+    let mid = h.app.session.doc.features.iter().find(|f| f.name == "Mid").expect("the plane").id;
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Plane { id: mid });
+    let delete = menu.iter().find(|i| i.id == "ui.delete").expect("the plane's menu has Delete");
+    assert_eq!(delete.params, Some(crate::delete::selection_params(&h.app)), "the body goes with the plane");
+    click(&mut h, "row:Low", false, false);
+    click(&mut h, "row:High", false, true);
+    assert_eq!(picked(&h), ["High", "Low", "Mid"], "Shift takes the rows between");
+}
