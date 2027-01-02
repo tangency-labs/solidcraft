@@ -25,7 +25,8 @@ pub struct EdgeNumbers {
     /// The pick these are for: its point and its saved name. Picked anew, it has others.
     pub at: Vec3,
     pub name: String,
-    /// How many pieces each face of the edge was in when the point last said which one it is on.
+    /// How many pieces each face of the edge was in when the point last said which one it is on, the
+    /// least first.
     pub pieces: Vec<u32>,
     /// Its name among numbers of pieces where it isn't the saved one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -76,11 +77,14 @@ fn alike(a: &str, b: &str) -> bool {
 }
 
 /// How many pieces each face of edge name `name` is in on the bodies of `st`, all of them: the
-/// pieces of a body that a cut parted are numbered together.
+/// pieces of a body that a cut parted are numbered together. The least first: a copy's name can have
+/// the faces the other way round.
 fn pieces_now(st: &ModelState, name: &str) -> Vec<u32> {
     let bodies: Vec<_> = st.bodies.iter().filter(|b| !b.body.is_mesh()).map(naming::names).collect();
     let count = |face: &str| bodies.iter().flat_map(|names| names.faces.iter()).filter(|n| unnumbered(n) == face).count();
-    faces_of(name).into_iter().map(|face| u32::try_from(count(face)).unwrap_or(u32::MAX)).collect()
+    let mut pieces: Vec<u32> = faces_of(name).into_iter().map(|face| u32::try_from(count(face)).unwrap_or(u32::MAX)).collect();
+    pieces.sort_unstable();
+    pieces
 }
 
 /// The numbers `f` keeps for its edge `i`, picked at `p`.

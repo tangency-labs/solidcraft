@@ -4,4 +4,4 @@
 //! change the blend goes by the number for the pieces there are. An older design has none and needs no
 //! step: where the saved name still finds the edge at its pick as it opens, the count is read then; where
 //! it finds another, the blend stays as it was saved and says so, as before. The last release warns about
-//! the newer format number, keeps the field and goes by the saved name alone, as it always did.
+//! the newer format number, keeps the field and finds the edge without it, as it always did.

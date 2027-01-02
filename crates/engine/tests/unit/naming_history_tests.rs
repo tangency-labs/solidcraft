@@ -5717,7 +5717,8 @@ fn same_as_drawn(s: &Session, body: &str, humps: &[i64], blend: (&str, Value), p
 }
 
 /// A copy of the part made after a hump more came and the plate got thicker has its blend on the same
-/// hump as the original: pasted in the timeline, and as a component of its own.
+/// hump as the original: pasted in the timeline, also when copied with the history rolled back to
+/// before the cut, and as a component of its own.
 #[test]
 fn a_copy_of_a_blend_on_a_numbered_piece_is_on_the_same_piece() {
     let humps = [10, 40, 70, 100];
@@ -5728,13 +5729,22 @@ fn a_copy_of_a_blend_on_a_numbered_piece_is_on_the_same_piece() {
             plate_thicker(s, 2);
             same_as_drawn(s, "Part", &humps, blend(), &[70]);
         };
-        let mut s = wavy_pocket_before(&[40, 70, 100], &[("After", &humps)], blend(), &[70]);
-        changed(&mut s);
-        run(&mut s, "timeline.copy", json!({"features": ["Plate", "Before", "After", "Pocket", "Blend"]}));
-        run(&mut s, "timeline.paste", json!({"translate": [0, 100, 0]}));
         let copies = |s: &Session| s.model.state().bodies.iter().filter(|b| b.name != "Part").map(|b| b.name.clone()).collect::<Vec<_>>();
-        let [copy] = copies(&s).try_into().unwrap();
-        same_as_drawn(&s, &copy, &humps, blend(), &[70]);
+        for rolled_back in [false, true] {
+            let mut s = wavy_pocket_before(&[40, 70, 100], &[("After", &humps)], blend(), &[70]);
+            changed(&mut s);
+            if rolled_back {
+                let pocket = s.doc.features.iter().position(|f| f.name == "Pocket").unwrap();
+                run(&mut s, "timeline.roll_to", json!({"position": pocket}));
+            }
+            run(&mut s, "timeline.copy", json!({"features": ["Plate", "Before", "After", "Pocket", "Blend"]}));
+            if rolled_back {
+                run(&mut s, "timeline.roll_to", json!({"position": "end"}));
+            }
+            run(&mut s, "timeline.paste", json!({"translate": [0, 100, 0]}));
+            let [copy] = copies(&s).try_into().unwrap();
+            same_as_drawn(&s, &copy, &humps, blend(), &[70]);
+        }
 
         let mut s = crate::session();
         let unit = run(&mut s, "component.create", json!({"name": "Unit", "parent": 0, "grounded": false}))["component"].clone();
