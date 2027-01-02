@@ -27,6 +27,9 @@ pub struct Edge {
     pub nurbs: Option<Curve>,
     /// Its interval, from its start vertex to its end vertex.
     pub interval: [f64; 2],
+    /// How far the curve may lie from the surfaces of the faces it bounds (mm): the record edge's
+    /// tolerance. An imported edge is often a spline fitted to where its faces meet.
+    pub tolerance: f64,
 }
 
 impl Edge {
@@ -330,6 +333,7 @@ impl Brep {
                             None => None,
                         },
                         interval: e.interval,
+                        tolerance: e.tolerance,
                     })
                 })
                 .collect::<Option<_>>()?,

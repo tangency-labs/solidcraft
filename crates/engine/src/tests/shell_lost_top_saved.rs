@@ -206,9 +206,10 @@ fn a_shell_0_73_0_left_without_its_wall_round_a_hole_at_the_rim_says_so_when_ope
 
 /// `shell-lost-hollow-under-bosses-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`):
 /// the block of #40635 with three bosses in a row and a pocket cut up from below, shelled by 2.01 with
-/// its bottom open. 0.73.0 took out 46 mm3 of a hollow of 10,438.98 and said nothing. This build refuses
-/// the shell. Opened, the block is shown as saved, the shell is said not to build, and the block is kept;
-/// Undo shows it without the shell, 21,744.184 mm3 by hand.
+/// its bottom open. 0.73.0 took out 46 mm3 of a hollow of 10,438.98 and said nothing. Each boss gets a
+/// hollow of its own now (#18284), so the shell builds whole. Opened, the block is shown as saved, the
+/// block is said to come out differently, and the block is kept; Undo shows the rebuild. By hand that is
+/// the block without the shell less the whole hollow: 21,744.184 - 10,438.98 = 11,305.204 mm3.
 #[test]
 fn a_shell_left_solid_under_bosses_by_0_73_0_is_said_and_kept() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-lost-hollow-under-bosses-0.73.0.sc");
@@ -217,13 +218,12 @@ fn a_shell_left_solid_under_bosses_by_0_73_0_is_said_and_kept() {
     let got = volume(&mut s);
     assert!((got - 21_698.074).abs() < 1e-3, "as saved: {got}");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Shell1 can't be rebuilt in this version") && said.contains("The body as it was saved is kept"), "{said}");
-    assert!(said.contains("Use Rebuilt Body would show the part without Shell1"), "{said}");
+    assert!(said.contains("Block came out differently") && said.contains("The body as it was saved is kept"), "{said}");
     let got = volume(&mut s);
     assert!((got - 21_698.074).abs() < 1e-3, "kept: {got}");
     run(&mut s, "edit.undo", json!({}));
     let got = volume(&mut s);
-    assert!((got - 21_744.184).abs() < 1e-3, "without the shell: {got}");
+    assert!((got - (21_744.184 - 10_438.98)).abs() < 0.01, "rebuilt: {got}");
 }
 
 /// `shell-rounded-tank-floor-too-high-0.76.0.sc`, saved by SolidCraft 0.76.0 (`solidcraft-cli run
@@ -266,4 +266,26 @@ fn a_domed_tank_shelled_with_its_floor_too_high_by_0_76_0_says_it_came_out_diffe
     run(&mut s, "edit.undo", json!({}));
     let got = volume(&mut s);
     assert!((got - 12_227.715).abs() < 1e-2, "rebuilt: {got}");
+}
+
+/// `shell-widening-tank-floor-too-high-0.76.0.sc`, saved by SolidCraft 0.76.0 (`solidcraft-cli run
+/// --save`): a cone of radius 14 at the bottom and 19.83 at the top, 20 high, its top edge rounded
+/// 12.5, shelled 10 with its top open (#43457). By hand the hollow is 314.898, the opening's circle
+/// of radius 3.166 down to 10. 0.76.0 stopped it at 14.002 and said nothing: 12,052.545. This build
+/// refuses the shell. Opened, the tank is shown as saved, the shell is said not to build, and the
+/// tank is kept; Undo shows it without the shell, 12,241.426 mm3 by hand.
+#[test]
+fn a_widening_tank_shelled_with_its_floor_too_high_by_0_76_0_is_said_and_kept() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-widening-tank-floor-too-high-0.76.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let got = volume(&mut s);
+    assert!((got - 12_052.545).abs() < 1e-2, "as saved: {got}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Shell1 can't be rebuilt in this version") && said.contains("The body as it was saved is kept"), "{said}");
+    let got = volume(&mut s);
+    assert!((got - 12_052.545).abs() < 1e-2, "kept: {got}");
+    run(&mut s, "edit.undo", json!({}));
+    let got = volume(&mut s);
+    assert!((got - 12_241.426).abs() < 1e-2, "without the shell: {got}");
 }

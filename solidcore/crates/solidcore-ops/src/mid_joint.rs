@@ -9,16 +9,21 @@
 
 use solidcore::prism::profile as kp;
 use solidcore::surface::face_pair::OutwardPlane as KernelPlane;
+use solidcore::surface::face_pair_cylinder::CylinderFace as KernelCylinder;
 use solidcore::surface::mid_joint::{
     along_axis_to_plane as kernel_along_axis, area_left, band_coverage as kernel_band_coverage,
     circle_joint_bands, circle_on_plane as kernel_circle_on_plane, corner_count,
-    ellipse_in_frame as kernel_ellipse_in_frame, joint_lines as kernel_joint_lines,
-    joint_lines_counts, move_edge_onto_line as kernel_move_edge,
+    ellipse_in_frame as kernel_ellipse_in_frame, fillet_end_planes as kernel_fillet_end_planes,
+    fillet_end_planes_counts, fillet_wedge_holds as kernel_fillet_wedge_holds,
+    fillet_wedge_interior as kernel_fillet_wedge_interior, fillet_wedge_points_count,
+    joint_lines as kernel_joint_lines, joint_lines_counts, move_side_onto_line as kernel_move_side,
     onto_cylinder as kernel_onto_cylinder, plane_meets_cylinder as kernel_plane_meets_cylinder,
     planes_angle as kernel_planes_angle, planes_meeting as kernel_planes_meeting,
+    root_fillet as kernel_root_fillet, sharp_edge_meets_joint as kernel_sharp_edge_meets_joint,
     sides_along as kernel_sides_along, sides_on_line as kernel_sides_on_line,
-    without_slits as kernel_without_slits, Along as KernelAlong, Coverage,
-    EdgeMove as KernelEdgeMove, Ellipse3, JointCircle as KernelJointCircle, Line3,
+    without_slits_beside as kernel_without_slits, Along as KernelAlong, Coverage,
+    CurvedSide as KernelCurvedSide, EdgeMove as KernelEdgeMove, Ellipse3,
+    FilletWedge as KernelFilletWedge, JointCircle as KernelJointCircle, Line3,
     Meeting as KernelMeeting, PlaneCylinder as KernelPlaneCylinder, SheetOnPlane as KernelSheet,
     MOVE, SIDES, SLITS,
 };
@@ -26,11 +31,11 @@ use solidcore::surface::mid_sheet::Frame as KernelFrame;
 use solidcore::Vec3;
 use solidcore_convert as convert;
 use solidcore_record::brep::{Brep, Curve};
-use solidcore_record::{Region2, Vec2};
+use solidcore_record::{Region2, Seg2, Vec2};
 
 use crate::boolean::BooleanOp;
 use crate::error::status;
-use crate::face_pair::OutwardPlane;
+use crate::face_pair::{CylinderFace, OutwardPlane};
 use crate::mid_sheet::Frame;
 use crate::prism::planar_regions_boolean;
 use crate::session::{run, Answer};
@@ -154,9 +159,53 @@ pub enum EdgeMove {
         /// The side that would be crossed.
         side: usize,
     },
+    /// Side `side`, the one moved or one beside it, is curved ([`CurvedSide`]): not moved.
+    Curved {
+        /// The curved side.
+        side: usize,
+    },
 }
 
 impl Answer for EdgeMove {}
+
+/// A side of a sheet's outline that runs along a curve to the next corner, not straight to it
+/// ([`solidcore::surface::mid_joint::CurvedSide`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CurvedSide {
+    /// The side, by its first corner's index.
+    pub side: usize,
+    /// The curve from that corner to the next, in `frame`'s coordinates.
+    pub curve: Seg2,
+    /// The sheet's plane frame.
+    pub frame: Frame,
+}
+
+/// `curves` as the kernel's, for an outline of `corners` corners: refused, for `operation`, when
+/// there are more of them than sides, before any is copied.
+fn curved_sides(
+    operation: &'static str,
+    corners: usize,
+    curves: &[CurvedSide],
+) -> solidcore::Result<Vec<KernelCurvedSide>> {
+    if curves.len() > corners {
+        return Err(solidcore::SolidError::InvalidInput {
+            operation,
+            reason: "an outline has more curved sides than sides",
+        });
+    }
+    Ok(curves
+        .iter()
+        .map(|c| KernelCurvedSide {
+            side: c.side,
+            curve: convert::seg2(&c.curve),
+            frame: KernelFrame {
+                origin: vec(c.frame.origin),
+                x: vec(c.frame.x),
+                y: vec(c.frame.y),
+            },
+        })
+        .collect())
+}
 
 /// Edge `edge` of the planar polygon `polygon` (from its corner `edge` to the next) moved onto
 /// `line`, with the edges beside it met again there: the sheet grows where the line lies outside
@@ -168,6 +217,22 @@ impl Answer for EdgeMove {}
 /// corner or line that is not finite, an edge past the corners, a line's direction of zero
 /// length, or a line outside the polygon's plane.
 pub fn move_edge_onto_line(polygon: &[[f64; 3]], edge: usize, line: &Line) -> Result<EdgeMove> {
+    move_side_onto_line(polygon, &[], edge, line)
+}
+
+/// [`move_edge_onto_line`] for an outline with curved sides: `polygon` holds its corners, `curves`
+/// the sides that do not run straight between them
+/// ([`solidcore::surface::mid_joint::move_side_onto_line`]). Only a straight side between two
+/// straight ones is moved; the curves stay as they are.
+///
+/// # Errors
+/// As [`move_edge_onto_line`], and for a curved side past the corners.
+pub fn move_side_onto_line(
+    polygon: &[[f64; 3]],
+    curves: &[CurvedSide],
+    edge: usize,
+    line: &Line,
+) -> Result<EdgeMove> {
     run("mid_joint::move_edge_onto_line", |k| {
         // The count first: nothing too large is copied before the kernel would refuse it.
         corner_count(MOVE, polygon.len())?;
@@ -176,12 +241,14 @@ pub fn move_edge_onto_line(polygon: &[[f64; 3]], edge: usize, line: &Line) -> Re
             point: vec(line.point),
             direction: vec(line.direction),
         };
-        Ok(match kernel_move_edge(k, &corners, edge, &line)? {
+        let curves = curved_sides(MOVE, corners.len(), curves)?;
+        Ok(match kernel_move_side(k, &corners, &curves, edge, &line)? {
             KernelEdgeMove::Moved(moved) => EdgeMove::Moved(moved.into_iter().map(array).collect()),
             KernelEdgeMove::NotParallel => EdgeMove::NotParallel,
             KernelEdgeMove::Folds { side } => EdgeMove::Folds { side },
             KernelEdgeMove::Collapsed { side } => EdgeMove::Collapsed { side },
             KernelEdgeMove::Crosses { side } => EdgeMove::Crosses { side },
+            KernelEdgeMove::Curved { side } => EdgeMove::Curved { side },
         })
     })
 }
@@ -215,12 +282,34 @@ pub fn sides_on_line(polygon: &[[f64; 3]], line: &Line) -> Result<Vec<usize>> {
 /// [`crate::Error::Refused`], the kernel's refusal of fewer than three or too many corners, or a
 /// corner that is not finite.
 pub fn without_slits(polygon: &[[f64; 3]]) -> Result<Option<Vec<[f64; 3]>>> {
+    let whole = without_slits_beside(polygon, &[])?;
+    Ok(whole.map(|corners| corners.into_iter().map(|(corner, _)| corner).collect()))
+}
+
+/// A corner [`without_slits_beside`] keeps, and the curved side of the outline given that runs from
+/// it to the next one, if one does.
+pub type OutlineCorner = ([f64; 3], Option<usize>);
+
+/// [`without_slits`] for an outline whose sides `curved` (each by its first corner's index) are
+/// curved ([`solidcore::surface::mid_joint::without_slits_beside`]): every curved side is kept.
+///
+/// # Errors
+/// As [`without_slits`].
+pub fn without_slits_beside(
+    polygon: &[[f64; 3]],
+    curved: &[usize],
+) -> Result<Option<Vec<OutlineCorner>>> {
     run("mid_joint::without_slits", |k| {
         // The count first: nothing too large is copied before the kernel would refuse it.
         corner_count(SLITS, polygon.len())?;
         let corners: Vec<Vec3> = polygon.iter().copied().map(vec).collect();
-        let whole = kernel_without_slits(k, &corners)?;
-        Ok(whole.map(|corners| corners.into_iter().map(array).collect()))
+        let whole = kernel_without_slits(k, &corners, curved)?;
+        Ok(whole.map(|corners| {
+            corners
+                .into_iter()
+                .map(|(corner, curve)| (array(corner), curve))
+                .collect()
+        }))
     })
 }
 
@@ -258,12 +347,14 @@ pub fn sides_along(polygon: &[[f64; 3]], along: &Along, slack: f64) -> Result<Ve
     })
 }
 
-/// A flat sheet as [`joint_lines`] reads it: its corners in order and the halfway plane it lies
-/// in.
+/// A flat sheet as [`joint_lines`] reads it: its corners in order, its curved sides, and the
+/// halfway plane it lies in.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SheetOnPlane {
-    /// The polygon's corners, in order.
+    /// The outline's corners, in order.
     pub corners: Vec<[f64; 3]>,
+    /// The sides that are curved; the others run straight from corner to corner.
+    pub curves: Vec<CurvedSide>,
     /// The halfway plane the sheet lies in.
     pub plane: OutwardPlane,
 }
@@ -350,11 +441,16 @@ pub fn joint_lines(sheets: &[SheetOnPlane], meetings: &[Meeting]) -> Result<Vec<
             .iter()
             .map(|s| s.corners.iter().copied().map(vec).collect())
             .collect();
+        let curves = sheets
+            .iter()
+            .map(|s| curved_sides("mid_joint::joint_lines", s.corners.len(), &s.curves))
+            .collect::<solidcore::Result<Vec<_>>>()?;
         let on: Vec<KernelSheet> = sheets
             .iter()
-            .zip(&corners)
-            .map(|(s, c)| KernelSheet {
-                corners: c,
+            .zip(corners.iter().zip(&curves))
+            .map(|(s, (corners, curves))| KernelSheet {
+                corners,
+                curves,
                 plane: plane(&s.plane),
             })
             .collect();
@@ -656,6 +752,256 @@ pub fn join_on_circles(
     })
 }
 
+/// The concave corner volume behind a root fillet ([`solidcore::surface::mid_joint::FilletWedge`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FilletWedge {
+    /// A point on the fillet cylinder's axis.
+    pub axis_point: [f64; 3],
+    /// The fillet cylinder's unit axis direction.
+    pub axis: [f64; 3],
+    /// The fillet cylinder's radius (positive).
+    pub radius: f64,
+    /// Foot of the cylinder axis on plane A's tangent generatrix.
+    pub q_a: [f64; 3],
+    /// Unit outward normal of plane A.
+    pub n_a: [f64; 3],
+    /// Unit direction in plane A from `q_a` toward the sharp root corner.
+    pub v_a: [f64; 3],
+    /// Foot of the cylinder axis on plane B's tangent generatrix.
+    pub q_b: [f64; 3],
+    /// Unit outward normal of plane B.
+    pub n_b: [f64; 3],
+    /// Unit direction in plane B from `q_b` toward the sharp root corner.
+    pub v_b: [f64; 3],
+    /// Start of the fillet's axial span along `axis` from `axis_point`.
+    pub t_min: f64,
+    /// End of the fillet's axial span along `axis` from `axis_point`.
+    pub t_max: f64,
+    /// Optional outward end trim plane at the low end (`p · n <= point · n + slack`).
+    pub end_lo: Option<OutwardPlane>,
+    /// Optional outward end trim plane at the high end (`p · n <= point · n + slack`).
+    pub end_hi: Option<OutwardPlane>,
+}
+
+/// The closed-form sharp-corner reconstruction of a concave cylindrical root fillet
+/// ([`solidcore::surface::mid_joint::RootFillet`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RootFillet {
+    /// The virtual sharp root edge along the intersection of the two planes.
+    pub sharp_edge: [[f64; 3]; 2],
+    /// The planar extension strip on face A up to `sharp_edge`.
+    pub strip_a: [[f64; 3]; 4],
+    /// The planar extension strip on face B up to `sharp_edge`.
+    pub strip_b: [[f64; 3]; 4],
+    /// A point strictly inside `strip_a`.
+    pub probe_a: [f64; 3],
+    /// A point strictly inside `strip_b`.
+    pub probe_b: [f64; 3],
+    /// The point on `sharp_edge` halfway along the overlap span.
+    pub probe_corner: [f64; 3],
+    /// Distance from each tangent edge to the sharp root line.
+    pub setback: f64,
+    /// The three directed span rays along the reconstructed bridge (sharp root edge, strip A
+    /// midline, strip B midline), each paired with its segment length.
+    pub span_rays: [(Line, f64); 3],
+    /// The closed-form corner volume behind the fillet for rim-point membership tests.
+    pub wedge: FilletWedge,
+}
+
+fn kernel_wedge(wedge: &FilletWedge) -> KernelFilletWedge {
+    KernelFilletWedge {
+        axis_point: vec(wedge.axis_point),
+        axis: vec(wedge.axis),
+        radius: wedge.radius,
+        q_a: vec(wedge.q_a),
+        n_a: vec(wedge.n_a),
+        v_a: vec(wedge.v_a),
+        q_b: vec(wedge.q_b),
+        n_b: vec(wedge.n_b),
+        v_b: vec(wedge.v_b),
+        t_min: wedge.t_min,
+        t_max: wedge.t_max,
+        end_lo: wedge.end_lo.as_ref().map(plane),
+        end_hi: wedge.end_hi.as_ref().map(plane),
+    }
+}
+
+/// Checks whether a concave cylindrical face is a root fillet between two planar faces along
+/// straight tangent edges ([`solidcore::surface::mid_joint::root_fillet`]).
+///
+/// # Errors
+/// The kernel's refusal ([`crate::Error::Refused`]) of non-finite inputs, a non-positive radius, a
+/// negative tolerance, or a zero-length axis or normal.
+#[allow(clippy::too_many_arguments)]
+pub fn root_fillet(
+    cylinder: &CylinderFace,
+    plane_a: &OutwardPlane,
+    edge_a: [[f64; 3]; 2],
+    plane_b: &OutwardPlane,
+    edge_b: [[f64; 3]; 2],
+    end_planes: [Option<&OutwardPlane>; 2],
+    tol: f64,
+) -> Result<Option<RootFillet>> {
+    let cyl = KernelCylinder {
+        axis_point: vec(cylinder.axis_point),
+        axis: vec(cylinder.axis),
+        radius: cylinder.radius,
+        material_toward_axis: cylinder.material_toward_axis,
+    };
+    let ea = [vec(edge_a[0]), vec(edge_a[1])];
+    let eb = [vec(edge_b[0]), vec(edge_b[1])];
+    let e0 = end_planes[0].map(plane);
+    let e1 = end_planes[1].map(plane);
+    let from_kernel_plane = |p: solidcore::surface::face_pair::OutwardPlane| OutwardPlane {
+        point: array(p.point),
+        outward: array(p.outward),
+    };
+    run("mid_joint::root_fillet", |k| {
+        Ok(kernel_root_fillet(
+            k,
+            &cyl,
+            &plane(plane_a),
+            ea,
+            &plane(plane_b),
+            eb,
+            [e0.as_ref(), e1.as_ref()],
+            tol,
+        )?
+        .map(|rf| {
+            let [r0, r1, r2] = rf.span_rays;
+            RootFillet {
+                sharp_edge: [array(rf.sharp_edge[0]), array(rf.sharp_edge[1])],
+                strip_a: [
+                    array(rf.strip_a[0]),
+                    array(rf.strip_a[1]),
+                    array(rf.strip_a[2]),
+                    array(rf.strip_a[3]),
+                ],
+                strip_b: [
+                    array(rf.strip_b[0]),
+                    array(rf.strip_b[1]),
+                    array(rf.strip_b[2]),
+                    array(rf.strip_b[3]),
+                ],
+                probe_a: array(rf.probe_a),
+                probe_b: array(rf.probe_b),
+                probe_corner: array(rf.probe_corner),
+                setback: rf.setback,
+                span_rays: [
+                    (line(&r0.0), r0.1),
+                    (line(&r1.0), r1.1),
+                    (line(&r2.0), r2.1),
+                ],
+                wedge: FilletWedge {
+                    axis_point: array(rf.wedge.axis_point),
+                    axis: array(rf.wedge.axis),
+                    radius: rf.wedge.radius,
+                    q_a: array(rf.wedge.q_a),
+                    n_a: array(rf.wedge.n_a),
+                    v_a: array(rf.wedge.v_a),
+                    q_b: array(rf.wedge.q_b),
+                    n_b: array(rf.wedge.n_b),
+                    v_b: array(rf.wedge.v_b),
+                    t_min: rf.wedge.t_min,
+                    t_max: rf.wedge.t_max,
+                    end_lo: rf.wedge.end_lo.map(from_kernel_plane),
+                    end_hi: rf.wedge.end_hi.map(from_kernel_plane),
+                },
+            }
+        }))
+    })
+}
+
+/// Validates and deduplicates the planar end faces bordering a candidate root fillet's non-tangent
+/// edges ([`solidcore::surface::mid_joint::fillet_end_planes`]).
+///
+/// # Errors
+/// The kernel's refusal ([`crate::Error::Refused`]) of too many end edges or points, non-finite
+/// inputs, a negative tolerance, or a zero-length normal. [`crate::Error::Cancelled`] or
+/// [`crate::Error::OutOfFuel`] when the work is stopped while it reads.
+pub fn fillet_end_planes(
+    ends: &[(OutwardPlane, Vec<[f64; 3]>)],
+    tol: f64,
+) -> Result<Option<[OutwardPlane; 2]>> {
+    run("mid_joint::fillet_end_planes", |k| {
+        fillet_end_planes_counts(ends.len(), ends.iter().map(|(_, pts)| pts.len()))?;
+        let converted: Vec<(KernelPlane, Vec<Vec3>)> = ends
+            .iter()
+            .map(|(p, pts)| (plane(p), pts.iter().copied().map(vec).collect()))
+            .collect();
+        let refs: Vec<(KernelPlane, &[Vec3])> = converted
+            .iter()
+            .map(|(p, pts)| (*p, pts.as_slice()))
+            .collect();
+        Ok(kernel_fillet_end_planes(k, &refs, tol)?.map(|[p0, p1]| {
+            [
+                OutwardPlane {
+                    point: array(p0.point),
+                    outward: array(p0.outward),
+                },
+                OutwardPlane {
+                    point: array(p1.point),
+                    outward: array(p1.outward),
+                },
+            ]
+        }))
+    })
+}
+
+/// Whether every point in `points` lies inside or on the boundary of `wedge` within `slack`
+/// ([`solidcore::surface::mid_joint::fillet_wedge_holds`]).
+///
+/// # Errors
+/// The kernel's refusal ([`crate::Error::Refused`]) of too many points, non-finite inputs,
+/// negative `slack`, a non-positive radius, inverted span, or zero-length vectors.
+pub fn fillet_wedge_holds(wedge: &FilletWedge, points: &[[f64; 3]], slack: f64) -> Result<bool> {
+    let w = kernel_wedge(wedge);
+    run("mid_joint::fillet_wedge_holds", |_| {
+        fillet_wedge_points_count(points.len(), "surface::mid_joint::fillet_wedge_holds")?;
+        let pts: Vec<Vec3> = points.iter().copied().map(vec).collect();
+        kernel_fillet_wedge_holds(&w, &pts, slack)
+    })
+}
+
+/// Whether **any** point in `points` lies strictly inside the open interior of `wedge`, separated
+/// from its planar wall and end boundaries by more than `margin`
+/// ([`solidcore::surface::mid_joint::fillet_wedge_interior`]).
+///
+/// # Errors
+/// The kernel's refusal ([`crate::Error::Refused`]) of too many points, non-finite inputs,
+/// negative `margin`, a non-positive radius, inverted span, or zero-length vectors.
+/// [`crate::Error::Cancelled`] or [`crate::Error::OutOfFuel`] when the work is stopped.
+pub fn fillet_wedge_interior(
+    wedge: &FilletWedge,
+    points: &[[f64; 3]],
+    margin: f64,
+) -> Result<bool> {
+    let w = kernel_wedge(wedge);
+    run("mid_joint::fillet_wedge_interior", |k| {
+        fillet_wedge_points_count(points.len(), "surface::mid_joint::fillet_wedge_interior")?;
+        let pts: Vec<Vec3> = points.iter().copied().map(vec).collect();
+        kernel_fillet_wedge_interior(k, &w, &pts, margin)
+    })
+}
+
+/// Whether a reconstructed root fillet's `sharp_edge` runs parallel to `joint_ends` and overlaps
+/// its axial span by more than `tol` ([`solidcore::surface::mid_joint::sharp_edge_meets_joint`]).
+///
+/// # Errors
+/// The kernel's refusal ([`crate::Error::Refused`]) of non-finite endpoints or a negative or
+/// non-finite tolerance.
+pub fn sharp_edge_meets_joint(
+    sharp_edge: [[f64; 3]; 2],
+    joint_ends: [[f64; 3]; 2],
+    tol: f64,
+) -> Result<bool> {
+    let [s0, s1] = sharp_edge;
+    let [j0, j1] = joint_ends;
+    run("mid_joint::sharp_edge_meets_joint", |k| {
+        kernel_sharp_edge_meets_joint(k, [vec(s0), vec(s1)], [vec(j0), vec(j1)], tol)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,6 +1027,7 @@ mod tests {
                     [40.0, 40.0, 1.0],
                     [1.0, 40.0, 1.0],
                 ],
+                curves: Vec::new(),
                 plane: floor,
             },
             SheetOnPlane {
@@ -690,6 +1037,7 @@ mod tests {
                     [1.0, 40.0, 30.0],
                     [1.0, 1.0, 30.0],
                 ],
+                curves: Vec::new(),
                 plane: wall,
             },
         ];
@@ -746,6 +1094,7 @@ mod tests {
         // kernel's refusal, read from the counts before anything is copied.
         let big = SheetOnPlane {
             corners: vec![[1.0, 1.0, 1.0]; solidcore::surface::mid_joint::MAX_CORNERS + 1],
+            curves: Vec::new(),
             plane: floor,
         };
         assert!(joint_lines(&[big], &[]).is_err());
@@ -822,7 +1171,7 @@ mod tests {
     /// A clockwise circle of `r` about `c`: a hole.
     fn hole(c: Vec2, r: f64) -> solidcore_record::Loop2 {
         solidcore_record::Loop2 {
-            segs: vec![solidcore_record::Seg2::Arc {
+            segs: vec![Seg2::Arc {
                 center: c,
                 radius: r,
                 start: 0.0,
@@ -1173,5 +1522,100 @@ mod tests {
         )
         .unwrap());
         assert!(rim_on_plane(&tilted_rim, &floor, f64::NAN).is_err());
+    }
+
+    #[test]
+    fn a_concave_root_fillet_and_its_wedge_round_trip_through_ops() {
+        let floor = OutwardPlane {
+            point: [0.0, 0.0, 4.0],
+            outward: [0.0, 0.0, 1.0],
+        };
+        let rib = OutwardPlane {
+            point: [28.5, 0.0, 10.0],
+            outward: [-1.0, 0.0, 0.0],
+        };
+        let cyl = CylinderFace {
+            axis_point: [26.5, 0.0, 6.0],
+            axis: [0.0, 1.0, 0.0],
+            radius: 2.0,
+            material_toward_axis: false,
+        };
+        let rf = root_fillet(
+            &cyl,
+            &floor,
+            [[26.5, 0.0, 4.0], [26.5, 100.0, 4.0]],
+            &rib,
+            [[28.5, 0.0, 6.0], [28.5, 100.0, 6.0]],
+            [None, None],
+            1e-4,
+        )
+        .unwrap()
+        .unwrap();
+        assert!((rf.setback - 2.0).abs() < 1e-12);
+        assert!(rf
+            .span_rays
+            .iter()
+            .all(|(_, len)| (*len - 100.0).abs() < 1e-12));
+        assert!(fillet_wedge_holds(&rf.wedge, &[[28.5, 50.0, 4.0]], 1e-6).unwrap());
+        assert!(!fillet_wedge_holds(&rf.wedge, &[[10.0, 50.0, 2.0]], 1e-6).unwrap());
+        assert!(!fillet_wedge_interior(&rf.wedge, &[[28.5, 50.0, 4.0]], 1e-4).unwrap());
+        assert!(fillet_wedge_interior(&rf.wedge, &[[28.3, 50.0, 4.2]], 1e-4).unwrap());
+        let lo = OutwardPlane {
+            point: [0.0, 0.0, 0.0],
+            outward: [0.0, -1.0, 0.0],
+        };
+        let hi = OutwardPlane {
+            point: [0.0, 100.0, 0.0],
+            outward: [0.0, 1.0, 0.0],
+        };
+        let eps = fillet_end_planes(
+            &[
+                (lo, vec![[26.5, 0.0, 4.0], [28.5, 0.0, 6.0]]),
+                (hi, vec![[26.5, 100.0, 4.0], [28.5, 100.0, 6.0]]),
+            ],
+            1e-4,
+        )
+        .unwrap();
+        assert!(eps.is_some());
+        assert!(sharp_edge_meets_joint(
+            rf.sharp_edge,
+            [[28.5, 0.0, 2.0], [28.5, 100.0, 2.0]],
+            1e-4
+        )
+        .unwrap());
+        assert!(!sharp_edge_meets_joint(
+            rf.sharp_edge,
+            [[0.0, 50.0, 2.0], [100.0, 50.0, 2.0]],
+            1e-4
+        )
+        .unwrap());
+        assert!(matches!(
+            root_fillet(
+                &cyl,
+                &floor,
+                [[26.5, 0.0, 4.0], [26.5, 100.0, 4.0]],
+                &rib,
+                [[28.5, 0.0, 6.0], [28.5, 100.0, 6.0]],
+                [None, None],
+                -1.0,
+            ),
+            Err(crate::Error::Refused { .. })
+        ));
+        assert!(matches!(
+            fillet_wedge_holds(&rf.wedge, &[[28.5, 50.0, 4.0]], -1.0),
+            Err(crate::Error::Refused { .. })
+        ));
+        assert!(matches!(
+            fillet_wedge_interior(&rf.wedge, &[[28.3, 50.0, 4.2]], -1.0),
+            Err(crate::Error::Refused { .. })
+        ));
+        assert!(matches!(
+            fillet_end_planes(&[(lo, vec![[26.5, 0.0, 4.0]])], -1.0),
+            Err(crate::Error::Refused { .. })
+        ));
+        assert!(matches!(
+            sharp_edge_meets_joint(rf.sharp_edge, rf.sharp_edge, -1.0),
+            Err(crate::Error::Refused { .. })
+        ));
     }
 }

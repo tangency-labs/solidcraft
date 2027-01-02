@@ -95,7 +95,7 @@ use crate::geom::extent2d::{Extent2d, SS_UMAX, SS_UMIN, SS_VMIN};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::tol::ANG_TOL_DEG;
-use crate::geom::vector2d::Point2;
+use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::acos;
 use crate::geom::vector3d::Point3;
 use crate::geom::vector3d::Vec3;
@@ -113,18 +113,20 @@ use crate::nurbs::crv_tool::p2::KnotMap;
 use crate::nurbs::geom::Rectangle;
 use crate::nurbs::index::at;
 use crate::nurbs::knots::Side;
-use crate::nurbs::math::{gamma, srf_power_basis_eval_derivs, MAX_DERIVATIVE, UNIT};
+use crate::nurbs::math::{
+    gamma, srf_power_basis_eval_derivs, MAX_DERIVATIVE, MODEL_TOL, NOW, UNIT,
+};
 use crate::nurbs::srf_adv::p1::{create_skin_spine, SkinDerivs, SkinSpineOptions, SpineAlignment};
 use crate::nurbs::srf_adv::p5::{
     create_skin_srf_boundary_continuity_mapped, BoundaryContinuity, SkinBoundaryOptions,
 };
-use crate::nurbs::srf_basic::{Direction, Surface};
+use crate::nurbs::srf_basic::{Direction, NetSide, Surface};
 use crate::nurbs::srf_tool::p1::extract_patch;
 use crate::surface::surface::Surface as SmSurface;
 
 use super::p1::{
     create_nlib_curve, create_nlib_surface, create_non_rational_curve_with_context, make_knots,
-    COONS_FACE_BOTTOM, COONS_FACE_LEFT, COONS_FACE_RIGHT, COONS_FACE_TOP,
+    tangent_repair_scale, COONS_FACE_BOTTOM, COONS_FACE_LEFT, COONS_FACE_RIGHT, COONS_FACE_TOP,
 };
 use crate::intersect::surface_drop_lib::p3::DropSolveContext;
 
@@ -1653,14 +1655,89 @@ impl BSplineSurface {
             .then(|| self.natural_uv_domain())
     }
 
+    /// Lengths used by both the fast paths and the full tangent repair. At a
+    /// clamped pole the whole boundary iso-line is one point. Differentiating
+    /// its repeated controls on a short span can amplify rounding enough to
+    /// swamp the tangent even a little way inside the pole.
+    fn tangent_repair_lengths(&self, uv: Point2, limit: f64, su: Vec3, sv: Vec3) -> Vec2 {
+        let domain = self.natural_uv_domain();
+        let span = tangent_repair_scale(&domain);
+        let speed = Vec2::new(su.length(), sv.length());
+        let mut lengths = Vec2::new(speed.x * span.x, speed.y * span.y);
+        if self.form == BSplineSurfaceForm::Polynomial {
+            return lengths;
+        }
+        let Some(s) = self.gw_nurb() else {
+            return lengths;
+        };
+        // A slow tangent can be real on a long interval, even close to a pole.
+        // But if every control polygon along it fits in a ball of diameter
+        // MODEL_TOL, the whole direction is unresolved. With constant weights
+        // along each polygon, the other parameter blends those polygons with
+        // the same convex coefficients at both ends of any displacement.
+        let collapsed = |along_u: bool| {
+            s.rows().enumerate().all(|(i, row)| {
+                row.iter().enumerate().all(|(j, p)| {
+                    let first = if along_u { s.cpt(0, j) } else { s.cpt(i, 0) };
+                    first.is_ok_and(|q| {
+                        p.w == q.w
+                            && (p.w == NOW || p.w > 0.0)
+                            && p.to_euclid().distance(q.to_euclid()) < 0.5 * MODEL_TOL
+                    })
+                })
+            })
+        };
+        if speed.x < limit && lengths.x >= limit && collapsed(true) {
+            lengths.x = 0.0;
+        }
+        if speed.y < limit && lengths.y >= limit && collapsed(false) {
+            lengths.y = 0.0;
+        }
+        let (n, m) = (s.n(), s.m());
+        let lo = domain.min();
+        let hi = domain.max();
+        let at_pole = |side, t: f64, end: f64, inner: Option<&f64>, tangent: Vec3| {
+            // Measure proximity in the end knot span, not the full domain.
+            let Some(k) = inner else {
+                return false;
+            };
+            let fraction = (t - end) / (k - end);
+            if !(0.0..=10.0 * EFF_ZERO).contains(&fraction) {
+                return false;
+            }
+            let resolved = tangent.length() >= limit;
+            if resolved && fraction > f64::EPSILON {
+                return false;
+            }
+            s.rounded_pole(side, resolved)
+        };
+        let u = s.u_knots();
+        let v = s.v_knots();
+        let u_first = u.get(s.p().saturating_add(1));
+        let v_first = v.get(s.q().saturating_add(1));
+        if at_pole(NetSide::VMin, uv.y, lo.y, v_first, su)
+            || at_pole(NetSide::VMax, uv.y, hi.y, v.get(m), su)
+        {
+            lengths.x = 0.;
+        }
+        if at_pole(NetSide::UMin, uv.x, lo.x, u_first, sv)
+            || at_pole(NetSide::UMax, uv.x, hi.x, u.get(n), sv)
+        {
+            lengths.y = 0.;
+        }
+        lengths
+    }
+
     /// The point and partial derivatives at `uv` (`Evaluate`).
     ///
     /// Returns `D[i][j] = d^(i+j) S / du^i dv^j` for `i <= highest_u_deriv`,
     /// `j <= highest_v_deriv` ([`BSplineSurface::evaluate_simple`] semantics: `uv` is
     /// clamped to the natural domain unless out-of-bounds evaluation is enabled or the
-    /// surface is in power-basis form). With `flags.non_zero_tangents` a first
-    /// derivative shorter than `10 * SM_EFF_ZERO * (1 + max|P|)` is replaced: from the
-    /// second derivatives (`Suv`, else `Suu` / `Svv`), or else by the direction of a
+    /// surface is in power-basis form). With `flags.non_zero_tangents` a tangent
+    /// along a collapsed boundary or an unresolved net direction needs repair.
+    /// Otherwise a tangent below `10 * SM_EFF_ZERO * (1 + max|P|)` both per
+    /// parameter unit and across its interval is replaced using the second derivatives
+    /// (`Suv`, else `Suu` / `Svv`), or else by the direction of a
     /// good first derivative at a nearby point (stepping `1e-5 .. 0.1` towards the
     /// middle of the domain and diagonally), scaled to `1.1` times that limit.
     ///
@@ -1717,7 +1794,8 @@ impl BSplineSurface {
         let orig_du = out[1][0];
         let orig_dv = out[0][1];
         let deriv_lim = surface_derivative_limit(orig_pnt);
-        if orig_du.length() >= deriv_lim && orig_dv.length() >= deriv_lim {
+        let lengths = self.tangent_repair_lengths(s_uv, deriv_lim, orig_du, orig_dv);
+        if lengths.x >= deriv_lim && lengths.y >= deriv_lim {
             return Ok(());
         }
         // Rare zero-tangent repair (pole / degenerate boundary): delegate to `evaluate_impl`.
@@ -1791,7 +1869,8 @@ impl BSplineSurface {
         let [[p, sv], [su, _]] = sd;
         if non_zero_tangents {
             let deriv_lim = surface_derivative_limit(p);
-            if su.length() < deriv_lim || sv.length() < deriv_lim {
+            let lengths = self.tangent_repair_lengths(s_uv, deriv_lim, su, sv);
+            if lengths.x < deriv_lim || lengths.y < deriv_lim {
                 let m = self.evaluate(uv, 1, 1, flags)?;
                 let at = |i: usize, j: usize| {
                     m.get(i).and_then(|r| r.get(j)).copied().ok_or_else(|| {
@@ -1864,7 +1943,8 @@ impl BSplineSurface {
         if non_zero_tangents {
             let [[p, sv, _], [su, _, _], [_, _, _]] = *out;
             let deriv_lim = surface_derivative_limit(p);
-            if su.length() < deriv_lim || sv.length() < deriv_lim {
+            let lengths = self.tangent_repair_lengths(s_uv, deriv_lim, su, sv);
+            if lengths.x < deriv_lim || lengths.y < deriv_lim {
                 let m = self.evaluate(uv, 2, 2, flags)?;
                 return copy_from(&m, out);
             }
@@ -2030,23 +2110,18 @@ impl BSplineSurface {
             let orig_du = if highest_u_deriv >= 1 {
                 at(d, nv1)?
             } else {
-                at(d, 1)?
+                Vec3::ZERO
             };
             let orig_dv = if highest_v_deriv >= 1 {
                 at(d, 1)?
             } else {
-                at(d, nv1)?
+                Vec3::ZERO
             };
-
-            // tangent sizes
-            let orig_du_len = orig_du.length();
-            let orig_dv_len = orig_dv.length();
-
             let deriv_lim = surface_derivative_limit(orig_pnt);
+            let lengths = self.tangent_repair_lengths(s_uv, deriv_lim, orig_du, orig_dv);
 
-            // test
-            let zero_du = orig_du_len < deriv_lim;
-            let zero_dv = orig_dv_len < deriv_lim;
+            let zero_du = highest_u_deriv >= 1 && lengths.x < deriv_lim;
+            let zero_dv = highest_v_deriv >= 1 && lengths.y < deriv_lim;
 
             // no work - no zero tangents to fix
             if !zero_du && !zero_dv {
@@ -2094,8 +2169,9 @@ impl BSplineSurface {
 
             // Ok, now we have at least two derivatives.
             let lnv = highest_v_deriv;
-            let mut su = at(d, lnv + 1)?;
-            let mut sv = at(d, 1)?;
+            // Discard residuals in collapsed directions before testing second derivatives.
+            let mut su = if lengths.x == 0. { Vec3::ZERO } else { orig_du };
+            let mut sv = if lengths.y == 0. { Vec3::ZERO } else { orig_dv };
             let ok = super::p1::check_zero_surface_derivs(
                 s_uv,
                 &natural_uv_domain,
@@ -2137,7 +2213,7 @@ impl BSplineSurface {
                 // for this step size: try 5 directions; last 4 are diagonals.
                 // Make the first step go in the most likely direction: direction of good
                 // deriv, towards center of surface.
-                let first = if orig_du_len < orig_dv_len {
+                let first = if lengths.x < lengths.y {
                     // step in v
                     Point2::new(s_uv.x, s_uv.y + step_dir_v * step)
                 } else {
@@ -2172,37 +2248,39 @@ impl BSplineSurface {
                         continue;
                     };
                     // aReDer[2] = Su, aReDer[1] = Sv
-                    let mut re_su =
-                        re.get(1).and_then(|r| r.first()).copied().ok_or_else(|| {
-                            SolidError::b_spline(
-                                OP,
-                                BSplineFailure::Defect {
-                                    why: SHORT_SURFACE_EVALUATION,
-                                },
-                            )
-                        })?;
-                    let mut re_sv =
-                        re.first().and_then(|r| r.get(1)).copied().ok_or_else(|| {
-                            SolidError::b_spline(
-                                OP,
-                                BSplineFailure::Defect {
-                                    why: SHORT_SURFACE_EVALUATION,
-                                },
-                            )
-                        })?;
+                    let re_su = re.get(1).and_then(|r| r.first()).copied().ok_or_else(|| {
+                        SolidError::b_spline(
+                            OP,
+                            BSplineFailure::Defect {
+                                why: SHORT_SURFACE_EVALUATION,
+                            },
+                        )
+                    })?;
+                    let re_sv = re.first().and_then(|r| r.get(1)).copied().ok_or_else(|| {
+                        SolidError::b_spline(
+                            OP,
+                            BSplineFailure::Defect {
+                                why: SHORT_SURFACE_EVALUATION,
+                            },
+                        )
+                    })?;
 
                     // Save the nearby tangent values, if they're good enough.
-                    if re_su.length() >= deriv_lim && re_sv.length() >= deriv_lim {
+                    let nearby = self.tangent_repair_lengths(t_uv, deriv_lim, re_su, re_sv);
+                    if nearby.x >= deriv_lim && nearby.y >= deriv_lim {
+                        // A sample can be resolved over its interval even when
+                        // the native speed is below the absolute unitize cutoff.
+                        let (Some((_, u_dir)), Some((_, v_dir))) =
+                            (re_su.length_and_unit(), re_sv.length_and_unit())
+                        else {
+                            continue;
+                        };
                         // Set magnitudes of degenerate derivatives to 1.1 * dDerivLim.
                         if zero_du {
-                            re_su = re_su.unitize_or_z();
-                            re_su *= 1.1 * deriv_lim;
-                            set(d, highest_v_deriv + 1, re_su)?;
+                            set(d, highest_v_deriv + 1, u_dir * (1.1 * deriv_lim))?;
                         }
                         if zero_dv {
-                            re_sv = re_sv.unitize_or_z();
-                            re_sv *= 1.1 * deriv_lim;
-                            set(d, 1, re_sv)?;
+                            set(d, 1, v_dir * (1.1 * deriv_lim))?;
                         }
 
                         // all done
@@ -4272,6 +4350,67 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_tangent_needs_resolvable_motion_across_the_net() {
+        // Both patches have speed 1e-12. Only the longer interval spans
+        // a full unit. The other moves just 1e-9 everywhere.
+        for (span, width) in [(1e3, 1e-9), (1e12, 1.)] {
+            let row = |x| vec![CPoint::new(x, 0., 0., NOW), CPoint::new(x, 1., 0., NOW)];
+            let u = vec![0., 0., span, span];
+            let v = vec![0., 0., 1., 1.];
+            let mut net = Surface::new(vec![row(0.), row(width)], 1, 1, u, v).unwrap();
+            for uv in [Point2::new(span / 2., 0.5), Point2::new(0.5, span / 2.)] {
+                let s = BSplineSurface::from_nurb(net.clone(), false);
+                let d = s.evaluate(uv, 2, 2, EvaluateFlags::default());
+                assert_eq!(d.is_ok(), width == 1., "{d:?}");
+                net.swap_uv();
+            }
+        }
+    }
+
+    #[test]
+    fn sampled_tangent_keeps_its_direction_on_a_long_interval() {
+        // x = 1000 (u/10000)^3 has zero first and second derivatives at 0.
+        let rows = [0., 0., 0., 1000.]
+            .map(|x| vec![CPoint::new(x, 0., 0., NOW), CPoint::new(x, 1., 0., NOW)]);
+        let knots = vec![0., 0., 0., 0., 1e4, 1e4, 1e4, 1e4];
+        let mut net = Surface::new(rows.to_vec(), 3, 1, knots, vec![0., 0., 1., 1.]).unwrap();
+        for (uv, i, j) in [(Point2::new(0., 0.5), 1, 0), (Point2::new(0.5, 0.), 0, 1)] {
+            let s = BSplineSurface::from_nurb(net.clone(), false);
+            let d = s.evaluate(uv, 1, 1, EvaluateFlags::default()).unwrap();
+            let t = d[i][j];
+            // At the first accepted step (0.001), dx/du = 3e-15.
+            // The y terms cancel analytically. Their absolute sum is at
+            // most 2 * degree / span, with 24 rounding steps covering the
+            // basis recursion, derivative, products and four-term sum.
+            let roundoff = gamma(24) * 6. / 1e4;
+            assert!(t.x > 0. && t.z == 0., "{t:?}");
+            assert!(t.y.abs() * 3e-15 <= t.x * roundoff, "{t:?}");
+            assert!((t.length() - 1.65e-11).abs() < 1e-25, "{t:?}");
+            net.swap_uv();
+        }
+    }
+
+    #[test]
+    fn open_boundary_keeps_its_resolved_native_tangent() {
+        let a = 1e8;
+        let b = a + det::powi(2., -23);
+        let rows = vec![
+            vec![CPoint::new(a, a, a, NOW), CPoint::new(a, a, a + 1., NOW)],
+            vec![
+                CPoint::new(b, a, a, NOW),
+                CPoint::new(b, a + 1., a + 1., NOW),
+            ],
+        ];
+        let h = det::powi(2., -20);
+        let net = Surface::new(rows, 1, 1, vec![0., 0., h, h], vec![0., 0., 1., 1.]).unwrap();
+        let s = BSplineSurface::from_nurb(net, false);
+        let d = s
+            .evaluate(Point2::new(0., 0.), 1, 1, EvaluateFlags::default())
+            .unwrap();
+        assert_eq!(d[1][0], Vec3::new(0.125, 0., 0.));
+    }
+
+    #[test]
     fn evaluate_matches_simple_without_zero_tangents() {
         let s = plane(2, 2, |i, j| (i * j) as f64 * 0.3);
         let uv = Point2::new(0.3, 0.6);
@@ -4312,6 +4451,75 @@ mod tests {
         assert!(d[0][1].length() > 0.0);
         let raw = s.evaluate_simple(uv, 1, 1, true, true, false).unwrap();
         assert_eq!(raw[0][1].length(), 0.0);
+    }
+
+    #[test]
+    fn cone_apex_normal_on_a_short_knot_span_matches_the_ruling() {
+        // A radius 1000 cone centred 120 m out. Split the first quarter
+        // circle after 0.19 mm of its 6283 mm parameter range.
+        let centre = Vec3::new(80_000., 80_000., 40_000.);
+        let apex = centre + Vec3::new(0., 0., 1000.);
+        let row = |u: f64, w: f64| {
+            let angle = u * (2. * PI / 6283.);
+            let radial = Vec3::new(det::cos(angle), det::sin(angle), 0.);
+            vec![
+                CPoint::weighted(centre + radial * (1000. / w), w),
+                CPoint::weighted(apex, w),
+            ]
+        };
+        let mut net = vec![row(0., 1.)];
+        let mut knots = vec![0.; 3];
+        let mut a = 0.;
+        for b in [0.19, 1570.75, 3141.5, 4712.25, 6283.] {
+            net.push(row((a + b) / 2., det::cos((b - a) * PI / 6283.)));
+            net.push(row(b, 1.));
+            knots.extend([b, b]);
+            a = b;
+        }
+        knots.push(a);
+        let s = Surface::new(net, 2, 1, knots, vec![0., 0., 1000., 1000.]).unwrap();
+        let cone = SmSurface::from(BSplineSurface::from_nurb(s, false));
+        let k = crate::kernel::Kernel::default();
+        for i in 0..40 {
+            let u = 0.19 * (f64::from(i) + 0.5) / 40.;
+            let normal = |v| {
+                cone.evaluate_normal(&k, Point2::new(u, v), Side::Left, Side::Left)
+                    .unwrap()
+            };
+            // The normal is constant along each straight generator.
+            assert!((normal(1000.) - normal(0.)).length() < 1e-8, "u = {u}");
+        }
+    }
+
+    #[test]
+    fn sphere_octant_keeps_the_latitude_tangent_up_to_the_pole() {
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let arc = [(1., 0., 1.), (1., 1., h), (0., 1., 1.)];
+        let net = arc
+            .map(|(x, y, w)| {
+                arc.map(|(r, z, t)| CPoint::weighted(Vec3::new(r * x, r * y, z) * 5., w * t))
+                    .to_vec()
+            })
+            .to_vec();
+        let end = 67_108_864.;
+        let knots = vec![0., 0., 0., end, end, end];
+        let s = Surface::new(net, 2, 2, knots.clone(), knots).unwrap();
+        let sphere = SmSurface::from(BSplineSurface::from_nurb(s, false));
+        let k = crate::kernel::Kernel::default();
+        let uv = Point2::new(end / 2., end - 1.);
+        let (p, du, _) = sphere.evaluate_1st_derivatives(&k, uv, true, true).unwrap();
+        // At the midpoint of a quarter circle the angular speed on [0,1]
+        // is 4 tan(pi/8). The latitude radius here is sqrt(2) times p.x.
+        let speed = 4. * (2f64.sqrt() - 1.) * 2f64.sqrt() * p.x / end;
+        assert!((du.length() / speed - 1.).abs() < 1e-8);
+        for v in [uv.y, end] {
+            let at = Point2::new(uv.x, v);
+            let n = sphere
+                .evaluate_normal(&k, at, Side::Left, Side::Left)
+                .unwrap();
+            let expected = if v == end { Vec3::Z } else { p / 5. };
+            assert!((n - expected).length() < 1e-10);
+        }
     }
 
     #[test]

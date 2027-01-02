@@ -6,7 +6,7 @@
 use serde_json::Value;
 use solidcraft_sketch::{LinkKind, LinkSource};
 
-use super::sketch_project::{one_link, relink, source};
+use super::sketch_project::{one_link, own_part_source, relink, source};
 use super::{CommandSpec, in_sketch};
 use crate::params::{bad, num, str_, vec3};
 use crate::schema::surface_offset_curve::{FROM_MESSAGE, OffsetCurveParams, OffsetCurveResult};
@@ -52,7 +52,7 @@ fn offset_curve(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_str().filter(|l| !l.is_empty()).ok_or_else(|| bad(cmd, "`link` must be the id of an offset curve's link"))?.to_string()),
     };
-    let src = LinkSource::FaceOffset { body, at, from: Box::new(from), distance, tolerance, flip, side: None };
+    let src = own_part_source(s, LinkSource::FaceOffset { body, at, from: Box::new(from), distance, tolerance, flip, side: None });
     let report = |st: &solidcraft_doc::ModelState, src: &LinkSource| solidcraft_doc::project::face_offset(st, src).map(|r| r.2);
     let (made, report) = match link {
         None => {

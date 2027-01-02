@@ -981,8 +981,8 @@ impl OffsetExecutive {
         Ok(())
     }
 
-    /// (#1126) A closed edge must close on both sides across the same original edge.
-    /// Each face closes only that edge and both faces retain at least three edges.
+    /// (#1126) A closed edge must close on both sides across the same original edge, once
+    /// on each ([`closed_back_across`]), and both faces retain at least three edges.
     ///
     /// # Errors
     ///
@@ -2434,13 +2434,15 @@ impl OffsetExecutive {
     pub(super) fn split_edges_at_step_corners(
         &mut self,
         kernel: &mut Kernel,
+        original: &Brep,
         gap_ends: &[Point3],
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<()> {
         let mut b = self
             .take_offset_brep()
             .ok_or_else(|| null("no offset B-rep"))?;
-        let r = self.split_edges_at_step_corners_in(kernel, &mut b, gap_ends, notifications);
+        let r =
+            self.split_edges_at_step_corners_in(kernel, original, &mut b, gap_ends, notifications);
         self.set_offset_brep(b);
         r
     }
@@ -2448,6 +2450,7 @@ impl OffsetExecutive {
     fn split_edges_at_step_corners_in(
         &mut self,
         kernel: &mut Kernel,
+        original: &Brep,
         b: &mut Brep,
         gap_ends: &[Point3],
         notifications: &mut OffsetNotifications<'_>,
@@ -2519,6 +2522,15 @@ impl OffsetExecutive {
                         Site::point(p),
                     ));
                 }
+                // The old uses now belong to just one piece. Restoring their
+                // source would give that piece the whole edge's interval again.
+                for &u in &b.edge(e)?.edgeuses {
+                    for source in self.edgeuse_to_edgeuses.firsts(u) {
+                        if let Some(orig_e) = eu::edge(original, source)? {
+                            self.unkeep_original_edge(original, orig_e)?;
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -2526,11 +2538,13 @@ impl OffsetExecutive {
 }
 
 /// (#1126) The offset face across from `face` that closed `face`'s closed edge with it:
-/// the one offset face whose original face is `across`, where it closed exactly one edge,
-/// on the same original `edge`, across onto `this_orig` (`face`'s original face), and
-/// `face` closed only this one. Two faces whose originals share two edges, each closing a
-/// different one, closed no edge between them. `original_of` maps an offset face to its
-/// original face.
+/// the one offset face whose original face is `across`, where it closed the same original
+/// `edge` exactly once, across onto `this_orig` (`face`'s original face), and `face` closed it
+/// exactly once. Two faces whose originals share two edges, each closing a different one,
+/// closed no edge between them. Either face may have closed others: a wall moved back to a
+/// corner closes one at each end of the corner where both ends are folded there
+/// (tangency-labs/solidcraft#39955), and each of those is matched by itself. `original_of` maps
+/// an offset face to its original face.
 ///
 /// # Errors
 ///
@@ -2542,18 +2556,21 @@ fn closed_back_across(
     this_orig: FaceId,
     original_of: impl Fn(FaceId) -> Result<Option<FaceId>>,
 ) -> Result<Option<FaceId>> {
-    // the closed edges of the offset face across, and that face
-    let mut across_closed = Vec::new();
+    let (mut own, mut back) = (0_usize, Vec::new());
     for &(other, other_across) in closed_edges {
-        if other != face && original_of(other)? == Some(across) {
-            across_closed.push((other, other_across));
+        let Some((_, onto)) = other_across.filter(|&(e, _)| e == edge) else {
+            continue;
+        };
+        if other == face {
+            own += 1;
+        } else if original_of(other)? == Some(across) {
+            back.push((other, onto));
         }
     }
-    let once = closed_edges.iter().filter(|&&(f, _)| f == face).count() == 1;
-    let [(other, Some((back_edge, back)))] = across_closed[..] else {
+    let [(other, onto)] = back[..] else {
         return Ok(None);
     };
-    Ok((once && back_edge == edge && back == this_orig).then_some(other))
+    Ok((own == 1 && onto == this_orig).then_some(other))
 }
 
 /// Whether offset face `f` closed to nothing: `IsDegenerate`, or (not upstream) a flat face that
@@ -5570,13 +5587,39 @@ mod tests {
             merge_identities: None,
         };
         let mut exec = OffsetExecutive::new(OffsetOperation::LocalOperation, -0.2, b.tolerance());
+        // Only one use on the copy needs to identify the stationary source.
+        // A skipped split keeps it whole. An interior split disqualifies every use.
+        let original = b.clone_for_trial().unwrap();
+        let uses = edge::edgeuses(&original, e, None, None).unwrap();
+        exec.kept_edges.insert(e);
+        exec.kept_edgeuses.extend(uses.iter().copied());
+        exec.relate_edgeuses(uses[1], uses[1]);
         exec.split_edges_at_step_corners_in(
             &mut kernel,
+            &original,
             &mut b,
-            &[near_end, inner],
+            &[near_end],
             &mut notifications,
         )
         .unwrap();
+        assert!(exec.kept_edges.contains(&e));
+        assert!(uses.iter().all(|&u| exec.keeps_edgeuse(u)));
+
+        exec.split_edges_at_step_corners_in(
+            &mut kernel,
+            &original,
+            &mut b,
+            &[inner],
+            &mut notifications,
+        )
+        .unwrap();
+        assert!(!exec.kept_edges.contains(&e));
+        assert!(uses.iter().all(|&u| !exec.keeps_edgeuse(u)));
+        let piece = edge::interval(&b, e).unwrap();
+        assert_ne!(piece, edge::interval(&original, e).unwrap());
+        exec.restore_kept_edges_in(&mut kernel, &original, &mut b, &mut notifications)
+            .unwrap();
+        assert_eq!(edge::interval(&b, e).unwrap(), piece);
         assert_eq!(bp1::edges(&b, None).unwrap().len(), edges.len() + 1);
         assert!(bp1::vertices(&b, None)
             .unwrap()

@@ -986,6 +986,92 @@ fn searchable_dropdown_empty_match_keeps_enter_and_escape_in_the_popup() {
 }
 
 #[test]
+fn searchable_dropdown_keeps_the_current_of_two_options_shown_by_one_name() {
+    /// Knows the option in use by its value.
+    struct InUse;
+    impl SearchRowPainter for InUse {
+        fn is_current(&self, option: &SearchOption<'_>) -> Option<bool> {
+            Some(option.value == "second")
+        }
+        fn paint_row(&mut self, _ui: &mut Ui, _rect: egui::Rect, _option: &SearchOption<'_>, _ink: egui::Color32) -> SearchRowPaint {
+            SearchRowPaint::Fallback
+        }
+    }
+    let options = ["first", "second"].map(|value| SearchOption { value, label: "Same", handle: None });
+    for (known, wanted) in [(true, "second"), (false, "first")] {
+        let ctx = crate::test_support::context();
+        let mut filter = String::new();
+        let picked = std::cell::RefCell::new(None);
+        let mut draw = |ui: &mut Ui| {
+            row(ui, "Font", |ui| {
+                let value = if known {
+                    searchable_dropdown_fitting_with_painter(ui, "same_names", "Same", &mut filter, &options, None, true, &mut InUse)
+                } else {
+                    searchable_dropdown_fitting(ui, "same_names", "Same", &mut filter, &options, None, true)
+                };
+                if value.is_some() {
+                    *picked.borrow_mut() = value;
+                }
+            });
+        };
+        frame(&ctx, vec![], &mut draw);
+        let at = registry::handle_at("dialog:Font").unwrap();
+        frame(&ctx, pointer(at, true), &mut draw);
+        frame(&ctx, pointer(at, false), &mut draw);
+        frame(&ctx, vec![], &mut draw);
+        frame(&ctx, key(egui::Key::Enter), &mut draw);
+        assert_eq!(picked.borrow().as_deref(), Some(wanted), "Enter keeps the option in use, known by value: {known}");
+    }
+}
+
+#[test]
+fn searchable_dropdown_finds_an_option_by_what_its_painter_knows_it_as() {
+    /// Knows the option by its value as well, as the font lists know a family's other names.
+    struct Known;
+    impl SearchRowPainter for Known {
+        fn also_found(&self, option: &SearchOption<'_>, query: &str) -> bool {
+            option.value.to_lowercase().contains(query)
+        }
+        fn paint_row(&mut self, _ui: &mut Ui, _rect: egui::Rect, _option: &SearchOption<'_>, _ink: egui::Color32) -> SearchRowPaint {
+            SearchRowPaint::Fallback
+        }
+    }
+    let options = [
+        SearchOption { value: "Arial", label: "Arial", handle: Some("other:arial") },
+        SearchOption { value: "SimSun", label: "宋体", handle: Some("other:simsun") },
+    ];
+    for (fitting, query, known, listed) in [
+        (false, "simsun", true, [false, true]),
+        (true, "SimSun", true, [false, true]),
+        (true, "宋", true, [false, true]),
+        (true, "arial", true, [true, false]),
+        // Without a painter an option is known by its label alone.
+        (true, "simsun", false, [false, false]),
+    ] {
+        let ctx = crate::test_support::context();
+        let mut filter = String::new();
+        let mut draw = |ui: &mut Ui| {
+            row(ui, "Font", |ui| match (fitting, known) {
+                (_, false) => searchable_dropdown_fitting(ui, "other_names", "", &mut filter, &options, None, true),
+                (true, true) => searchable_dropdown_fitting_with_painter(ui, "other_names", "", &mut filter, &options, None, true, &mut Known),
+                (false, true) => searchable_dropdown_with_painter(ui, "other_names", "", &mut filter, &options, None, None, &mut Known),
+            });
+        };
+        frame(&ctx, vec![], &mut draw);
+        let at = registry::handle_at("dialog:Font").unwrap();
+        frame(&ctx, pointer(at, true), &mut draw);
+        frame(&ctx, pointer(at, false), &mut draw);
+        frame(&ctx, vec![], &mut draw);
+        frame(&ctx, vec![egui::Event::Text(query.into())], &mut draw);
+        for _ in 0..3 {
+            frame(&ctx, vec![], &mut draw);
+        }
+        let shown = ["other:arial", "other:simsun"].map(|handle| registry::handle_at(handle).is_some());
+        assert_eq!(shown, listed, "{query}, fitting {fitting}, painter {known}");
+    }
+}
+
+#[test]
 fn searchable_dropdown_with_painter_visits_only_visible_and_overscan_rows_and_falls_back_on_false() {
     struct CountingPainter {
         painted: Vec<String>,
@@ -2770,4 +2856,138 @@ fn a_tab_past_the_pick_fields_leaves_them_to_shift_tab() {
     let back = egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT };
     draw(vec![back], false);
     assert_eq!(draw(vec![], false), (true, false));
+}
+
+struct Headed;
+impl SearchRowPainter for Headed {
+    fn paint_row(&mut self, _: &mut Ui, _: egui::Rect, _: &SearchOption<'_>, _: egui::Color32) -> SearchRowPaint {
+        SearchRowPaint::Fallback
+    }
+    fn heading(&self, option: &SearchOption<'_>) -> Option<&str> {
+        match option.value {
+            "none" => None,
+            "one" | "two" => Some("First"),
+            _ => Some("Second"),
+        }
+    }
+}
+
+/// Says which row is the current one, by its value.
+struct CurrentIs(&'static str);
+impl SearchRowPainter for CurrentIs {
+    fn paint_row(&mut self, _: &mut Ui, _: egui::Rect, _: &SearchOption<'_>, _: egui::Color32) -> SearchRowPaint {
+        SearchRowPaint::Fallback
+    }
+    fn is_current(&self, option: &SearchOption<'_>) -> Option<bool> {
+        Some(option.value == self.0)
+    }
+}
+
+#[test]
+fn searchable_dropdown_enter_keeps_the_current_one_of_two_rows_of_one_name() {
+    let options = ["first", "second"].map(|value| SearchOption { value, label: "Steel", handle: None });
+    for current in ["first", "second"] {
+        let ctx = crate::test_support::context();
+        let mut filter = String::new();
+        let mut picked = None;
+        let mut draw = |ui: &mut Ui| {
+            row(ui, "Material", |ui| {
+                let value = searchable_dropdown_fitting_with_painter(ui, "same", "Steel", &mut filter, &options, None, true, &mut CurrentIs(current));
+                picked = value.or(picked.take());
+            });
+        };
+        frame(&ctx, vec![], &mut draw);
+        let at = registry::handle_at("dialog:Material").unwrap();
+        frame(&ctx, pointer(at, true), &mut draw);
+        frame(&ctx, pointer(at, false), &mut draw);
+        frame(&ctx, vec![], &mut draw);
+        frame(&ctx, key(egui::Key::Enter), &mut draw);
+        assert_eq!(picked.as_deref(), Some(current));
+    }
+}
+
+/// A heading takes a row of its own above the first option listed under it, and a search that
+/// hides all its options hides it. Rows stay where they are clicked and the arrows step over it.
+#[test]
+fn searchable_dropdown_rows_come_under_their_headings() {
+    let options = ["none", "one", "two", "three"].map(|v| SearchOption { value: v, label: v, handle: Some(v) });
+    let y = |filter: &str| {
+        let ctx = crate::test_support::context();
+        let mut filter = filter.to_string();
+        let mut chosen = None;
+        let mut draw = |ui: &mut Ui| {
+            if let Some(v) = searchable_dropdown_fitting_with_painter(ui, "headed", "", &mut filter, &options, None, true, &mut Headed) {
+                chosen = Some(v);
+            }
+        };
+        frame(&ctx, vec![], &mut draw);
+        let at = registry::handle_at("dialog:").or_else(|| registry::handle_at("dialog:headed")).unwrap();
+        frame(&ctx, pointer(at, true), &mut draw);
+        frame(&ctx, pointer(at, false), &mut draw);
+        for _ in 0..3 {
+            frame(&ctx, vec![], &mut draw);
+        }
+        let rows = options.iter().map(|o| registry::handle_at(o.value).map(|p| p.y)).collect::<Vec<_>>();
+        let last = registry::handle_at("three").unwrap();
+        frame(&ctx, pointer(last, true), &mut draw);
+        frame(&ctx, pointer(last, false), &mut draw);
+        assert_eq!(chosen.as_deref(), Some("three"));
+        rows
+    };
+    let all = y("");
+    let gap = |a: usize, b: usize| all[b].unwrap() - all[a].unwrap();
+    let step = gap(1, 2);
+    assert!(step > 0.0, "{all:?}");
+    assert!((gap(0, 1) - 2.0 * step).abs() < 0.5 && (gap(2, 3) - 2.0 * step).abs() < 0.5, "{all:?}");
+    let found = y("three");
+    assert!(found[1].is_none() && (found[3].unwrap() - all[0].unwrap() - step).abs() < 0.5, "only its own heading above it: {found:?} {all:?}");
+}
+
+/// Typed in place: a double click, F2 or Enter starts it, Enter takes the text and keeps that key from the dialog, Escape
+/// leaves the value; the text of an option picks that option.
+#[test]
+fn dropdown_typed_takes_text_in_the_same_box() {
+    registry::isolated(|| {
+        let ctx = context();
+        let state = std::cell::RefCell::new((0_usize, String::new()));
+        let widget = std::cell::Cell::new(egui::Id::NULL);
+        let (enter_left, escaped) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+        let mut draw = |ui: &mut Ui| {
+            row(ui, "Length", |ui| {
+                widget.set(ui.make_persistent_id(egui::IdSalt::new("typed_test")));
+                let (selected, value) = &mut *state.borrow_mut();
+                escaped.set(dropdown_typed(ui, "typed_test", selected, &["20 mm", "25 mm"], value, false).1);
+            });
+            enter_left.set(ui.input(|input| input.key_pressed(egui::Key::Enter)));
+        };
+        let text = |text: &str| vec![egui::Event::Text(text.into())];
+        frame(&ctx, vec![], &mut draw);
+        let at = registry::handle_at("dialog:Length").unwrap();
+        for pressed in [true, false, true, false] {
+            frame(&ctx, pointer(at, pressed), &mut draw);
+        }
+        frame(&ctx, vec![], &mut draw);
+        assert!(!egui::ComboBox::is_open(&ctx, widget.get()), "the list is closed again");
+        frame(&ctx, text("33 mm"), &mut draw);
+        frame(&ctx, key(egui::Key::Enter), &mut draw);
+        assert_eq!(*state.borrow(), (2, "33 mm".to_owned()));
+        assert!(!enter_left.get(), "that Enter is no OK");
+        for start in [egui::Key::F2, egui::Key::Enter] {
+            frame(&ctx, vec![], &mut draw);
+            ctx.memory_mut(|memory| memory.request_focus(widget.get()));
+            frame(&ctx, vec![], &mut draw);
+            frame(&ctx, key(start), &mut draw);
+            frame(&ctx, vec![], &mut draw);
+            frame(&ctx, text("25 MM"), &mut draw);
+            frame(&ctx, key(egui::Key::Escape), &mut draw);
+            assert!(escaped.get(), "{start:?}");
+            assert_eq!(*state.borrow(), (2, "33 mm".to_owned()), "{start:?}");
+        }
+        frame(&ctx, vec![], &mut draw);
+        frame(&ctx, key(egui::Key::F2), &mut draw);
+        frame(&ctx, vec![], &mut draw);
+        frame(&ctx, text("25 MM"), &mut draw);
+        frame(&ctx, key(egui::Key::Enter), &mut draw);
+        assert_eq!(state.borrow().0, 1);
+    });
 }

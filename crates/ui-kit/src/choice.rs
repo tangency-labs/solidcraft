@@ -568,6 +568,37 @@ pub fn list_picker(ui: &mut Ui, key: &str, text: &str, selected: bool) -> egui::
     response
 }
 
+/// A line of results that can be chosen: laid out as [`super::Text::Report`], so it stands among
+/// the lines that can only be read, with the selection fill behind it once chosen or pointed at.
+/// Its text can be marked and copied as theirs can: a drag marks it, a click chooses the line.
+/// The fill reaches into the card's margin and the gaps between lines, so nothing moves for it.
+/// Tokens: font_label, form_ink, space_3/6, radius_md, selected_bg, nav_hover, form_primary.
+pub fn line_picker(ui: &mut Ui, key: &str, text: &str, selected: bool) -> egui::Response {
+    let t = Tokens::get();
+    let width = super::metrics::dimension(ui.available_width());
+    let galley = ui.painter().layout(text.to_owned(), egui::FontId::proportional(t.font_label), t.form_ink, width);
+    let (id, line) = ui.allocate_space(vec2(width, galley.size().y));
+    let back = line.expand2(vec2(t.space_6, t.space_3));
+    // As a label's text: on a touch screen a drag scrolls the panel.
+    let sense = if ui.input(egui::InputState::has_touch_screen) { egui::Sense::click() } else { egui::Sense::click_and_drag() };
+    let response = ui.interact(back, id, sense);
+    if selected {
+        // As a chosen table row: the fill with the accent bar at its start.
+        ui.painter().add(super::CardSurface(t).selection(back, response.hovered()));
+        let bar = egui::Rect::from_min_max(back.min, egui::pos2(back.left() + t.space_3, back.bottom()));
+        ui.painter().with_clip_rect(ui.clip_rect().intersect(bar)).rect_filled(back, t.radius_md, t.form_primary);
+    } else if response.hovered() {
+        ui.painter().rect_filled(back, t.radius_md, t.nav_hover);
+    }
+    if response.has_focus() {
+        ui.painter().add(super::CardSurface(t).focus(back, t.radius_md));
+    }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, text));
+    egui::text_selection::LabelSelectionState::label_text_selection(ui, &response, line.min, galley, t.form_ink, egui::Stroke::NONE);
+    solidcraft_ui_registry::publish_target(&format!("dialog:list:{key}"), response.rect);
+    response
+}
+
 /// Intrinsic-width selection chip for horizontal lists, sharing list-picker styling.
 pub fn choice_chip(ui: &mut Ui, key: &str, text: &str, selected: bool) -> egui::Response {
     super::settings_search::note_unlabelled(ui, &[text]);
@@ -1078,12 +1109,12 @@ pub fn popup_list_with_icons(
     chosen
 }
 
-/// Compact draggable library thumbnail, retaining the caller's distinct payload type.
-/// Tokens: space_16, radius_sm, border.
+/// Draggable library thumbnail, wide enough to tell similar colours apart, retaining the caller's
+/// distinct payload type. Tokens: space_16, radius_sm, border.
 pub fn color_thumbnail<T: Send + Sync + 'static>(ui: &mut Ui, id: egui::Id, color: egui::Color32, tip: &str, payload: T) -> egui::Response {
     let t = Tokens::get();
     ui.dnd_drag_source(id, payload, |ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(t.space_16, t.space_16), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(t.space_16 * 2.0, super::row_height() - t.space_2), egui::Sense::hover());
         ui.painter().rect(rect, t.radius_sm, color, t.control_border_stroke(t.border), egui::StrokeKind::Inside);
     })
     .response

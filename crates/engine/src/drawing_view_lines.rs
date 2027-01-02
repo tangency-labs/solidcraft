@@ -13,7 +13,7 @@ use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_doc::Mat;
 use solidcraft_doc::drawing::thread_lines::ThreadStroke;
 use solidcraft_geom::drawing_view::ViewFrame;
-use solidcraft_geom::paper::line::{LineGroup, LineKind};
+use solidcraft_geom::paper::line::{LineGroup, LineKind, Pen, Pens};
 use solidcraft_geom::paper::{Dashes, Grid, Group, Item, MAX_COORDINATE_MM, MAX_RECORDS, MAX_SIDE_MM, ObjectKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::CurveAccuracy;
@@ -189,6 +189,7 @@ pub fn lines(s: &Session, shown: &ShownSet, frame: &ViewFrame, request: &LineReq
 /// is visible and none is worked out from the rest of the part. Threads draw where these lines
 /// show their crests.
 pub(super) fn of_cut_faces(shown: &ShownSet, frame: &ViewFrame, faces: &[FaceOutline], chord_mm: f64) -> Lines {
+    let edgeless = |face: &&FaceOutline| shown.bodies.get(face.shown).is_some_and(|body| body.edgeless);
     let line = |shown: usize, edge: usize, run: &super::hatch::EdgeRun| {
         let (accuracy, chorded) = match run.sampled_mm {
             None => (CurveAccuracy::Analytic, false),
@@ -198,7 +199,8 @@ pub(super) fn of_cut_faces(shown: &ShownSet, frame: &ViewFrame, faces: &[FaceOut
         let pieces = vec![Piece { visibility: Visibility::Visible, path, accuracy }];
         ViewLine { shown, reference: false, source: Source::Edge { edge, tangent: false }, pieces }
     };
-    let lines: Vec<ViewLine> = faces.iter().flat_map(|face| face.edges.iter().map(|(edge, run)| line(face.shown, *edge, run))).collect();
+    let lines: Vec<ViewLine> =
+        faces.iter().filter(|face| !edgeless(face)).flat_map(|face| face.edges.iter().map(|(edge, run)| line(face.shown, *edge, run))).collect();
     let model_chord_mm = chord_mm / frame.scale().factor();
     let threads = threads(shown, frame, &lines, model_chord_mm);
     let stats = Stats { bodies: faces.len(), ..Stats::default() };
@@ -255,6 +257,8 @@ fn lines_with(
     let mut from_mesh = vec![false; placed.len()];
     for (i, lines) in drawn.drawn.into_iter().enumerate() {
         match lines {
+            // It draws no lines, so none has to come from the mesh.
+            Err(_) if shown.bodies.get(i).is_some_and(|body| body.edgeless) => {}
             Ok(lines) => {
                 made.exact += 1;
                 out.extend(lines);
@@ -322,6 +326,7 @@ fn meshed(
         && shown.cut.is_empty()
         && shown.uncut.is_none()
         && shown.closed.is_none()
+        && !shown.bodies.iter().any(|body| body.edgeless)
         && !has_reference
         && prepared.serves(&shown.state);
     let key = cacheable.then(|| exact::ProjectionOf::new(of.clone(), &frame.basis()));
@@ -343,6 +348,7 @@ fn meshed(
         // The scene places the shown bodies in the shown set's order, one placement each.
         for (placement, body) in scene.placements.iter_mut().zip(&shown.bodies) {
             placement.reference = body.reference;
+            placement.edgeless = body.edgeless;
             if let Some(omit) = shown.section_edges.get(&body.index) {
                 omit.show_wall_edges(&mut placement.visibility, &mut placement.tangent);
                 for edge in &omit.omitted {
@@ -451,24 +457,32 @@ pub(super) fn within(a: Vec2, b: Vec2, area: &Aabb2) -> Option<(Vec2, Vec2)> {
     inside.then(|| (a + (b - a) * lo, a + (b - a) * hi))
 }
 
-/// `lines` as the paper scene group of the view `object`, in line `group` ([`paper_lines`]).
-pub fn paper_group(lines: &Lines, object: u64, group: LineGroup) -> Group {
-    paper_lines(lines, object, group).0
+/// `lines` as the paper scene group of the view `object`, drawn with `pens` ([`paper_lines`]).
+pub fn paper_group(lines: &Lines, object: u64, pens: impl Into<Pens>) -> Group {
+    paper_lines(lines, object, pens).0
 }
 
-/// `lines` as the paper scene group of the view `object`, in line `group`, and the index in `lines`
+/// `lines` as the paper scene group of the view `object`, drawn with `pens`, and the index in `lines`
 /// of the line each stroke draws (none for a thread's): each piece one stroke, closed when it ends
 /// where it starts. Painted from the bottom: hidden pieces, dashed hidden lines, then reference
-/// parts' visible ones as thin lines, then the model's as visible lines; each with its threads after
-/// it: root lines thin, limit lines as the part's edges.
-pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<Option<usize>>) {
+/// parts' visible ones as thin lines, then the model's as visible lines (its tangent edges on their
+/// own layer); each with its threads after it: root lines thin, limit lines as the part's edges.
+/// Widths come from the pens' layers; dash lengths from the line group alone.
+pub fn paper_lines(lines: &Lines, object: u64, pens: impl Into<Pens>) -> (Group, Vec<Option<usize>>) {
+    let pens = pens.into();
+    let group = pens.group;
     let drawn = |piece: &Piece, width_mm: f64| {
         let hidden = piece.visibility == Visibility::Hidden;
         stroke(piece, width_mm, hidden.then(|| LineKind::Hidden.dashes_mm(group)).flatten().map(|d| d.to_vec()))
     };
+    let visible_mm = pens.width_mm(Pen::Visible);
+    let tangent_mm = pens.width_mm(Pen::Tangent);
+    let is_tangent = |line: &ViewLine| matches!(line.source, Source::Edge { tangent: true, .. });
     let strokes = |reference: bool, visibility: Visibility, width_mm: f64| {
         let pieces = lines.lines.iter().enumerate().filter(move |(_, line)| line.reference == reference);
         pieces.flat_map(move |(at, line)| {
+            // A model's visible tangent edge is on its own layer; every other line keeps the width given.
+            let width_mm = if !reference && visibility == Visibility::Visible && is_tangent(line) { tangent_mm } else { width_mm };
             let mut phase = cad_geom::path::DashPhase::default();
             line.pieces.iter().filter_map(move |piece| {
                 if piece.visibility != visibility {
@@ -512,9 +526,9 @@ pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<
     let painted = |reference: bool, visibility: Visibility, width_mm: f64| {
         strokes(reference, visibility, width_mm).chain(threads(reference, visibility, width_mm))
     };
-    let hidden_mm = LineKind::Hidden.width_mm(group);
+    let hidden_mm = pens.width_mm(Pen::Hidden);
     let hidden = painted(true, Visibility::Hidden, hidden_mm).chain(painted(false, Visibility::Hidden, hidden_mm));
-    let visible = painted(true, Visibility::Visible, thin_mm).chain(painted(false, Visibility::Visible, LineKind::Visible.width_mm(group)));
+    let visible = painted(true, Visibility::Visible, thin_mm).chain(painted(false, Visibility::Visible, visible_mm));
     let (items, drew) = hidden.chain(visible).unzip();
     (Group { object, kind: ObjectKind::View, items }, drew)
 }
@@ -568,9 +582,11 @@ pub(crate) fn centred(lengths_mm: Vec<f64>, length_mm: f64) -> Dashes {
 /// `lines`' visible pieces as phantom lines in line `group` (#13048), as an overlay draws the parts its
 /// position moves: each piece one narrow stroke of ISO 128-20's long dash and two dots
 /// ([`chain_dashes_mm`]). No piece is hidden: an overlay draws none.
-pub fn phantom_items(lines: &Lines, group: LineGroup) -> Vec<Item> {
+pub fn phantom_items(lines: &Lines, pens: impl Into<Pens>) -> Vec<Item> {
+    let pens = pens.into();
     let pieces = lines.lines.iter().flat_map(|line| &line.pieces).filter(|piece| piece.visibility == Visibility::Visible);
-    pieces.filter_map(|piece| stroke(piece, LineKind::Thin.width_mm(group), Some(chain_dashes_mm(2, group)))).collect()
+    let width_mm = pens.width_mm(Pen::Centre);
+    pieces.filter_map(|piece| stroke(piece, width_mm, Some(chain_dashes_mm(2, pens.group)))).collect()
 }
 
 /// `piece` as one stroke `width_mm` wide, dashed `dashes` from its start: closed when it ends where
@@ -806,7 +822,7 @@ fn refused(e: Refused) -> String {
         Refused::Work
         | Refused::Pieces { .. }
         | Refused::MeshBuffers(_)
-        | Refused::MeshTriangles(_)
+        | Refused::IndexMemory(_)
         | Refused::ViewNodes(_)
         | Refused::SketchPoints(_) => {
             format!("{e}: {SIMPLIFY_VIEW}")
@@ -826,7 +842,7 @@ mod tests {
         for (error, reason) in [
             (Refused::Work, "the lines take more work than the limit allows"),
             (Refused::MeshBuffers(512), "the mesh buffers exceed the 512 MiB limit"),
-            (Refused::MeshTriangles(2_000_000), "the meshes contain more than 2000000 triangles before placement"),
+            (Refused::IndexMemory(700), "finding the view's lines needs at least 700 MiB of memory, more than this computer has free for it"),
             (Refused::ViewNodes(256), "the projected mesh index exceeds the 256 MiB limit"),
         ] {
             assert_eq!(refused(error), format!("{reason}: show fewer parts in the view or use a simpler model"));
@@ -1313,6 +1329,7 @@ mod tests {
             state: both.state.clone(),
             bodies: both.bodies[1..].to_vec(),
             uncut: None,
+            uncut_placements: Vec::new(),
             closed: None,
             cut: Default::default(),
             section_edges: Default::default(),

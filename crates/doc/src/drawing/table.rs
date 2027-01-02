@@ -14,7 +14,7 @@
 //! listed by id.
 
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::cell::{CellAlign, Content, Format, PaperText, Part, Source};
+use solidcraft_geom::cell::{CellAlign, Content, Format, PADDING_MM, PaperText, Part, Source};
 use solidcraft_geom::drawing_view::is_paper_coordinate;
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::table::{self, BALLOONED, Column, Filter, Heading, Table};
@@ -188,7 +188,7 @@ impl PartsList {
             // In one of the row it is listed under, as a list reads; `count` has them all.
             let quantity = match row.each_quantity.unwrap_or(row.quantity) {
                 Quantity::Count => Some(row.each.to_string()),
-                Quantity::Pieces(n) => Some(n.to_string()),
+                Quantity::Pieces(n) => Some(pieces_text(n)),
                 Quantity::Length(mm) => Some(format_length(mm, units, 2)),
                 Quantity::Unknown(_) => None,
             };
@@ -205,6 +205,12 @@ impl PartsList {
         }
         rows
     }
+}
+
+/// A number of pieces as a list prints it: to twelve significant digits, which leave out the
+/// rounding noise of an expression such as `0.1 + 0.2` and keep a small quantity apart from 0 (#46072).
+fn pieces_text(n: f64) -> String {
+    format!("{n:.11e}").parse().unwrap_or(n).to_string()
 }
 
 /// The row of one kind of press-in hardware, called `shown` and its sizes with `marker`: its key is
@@ -279,6 +285,8 @@ impl Kind {
             columns,
             heading: Heading::Top,
             row_height_mm: 7.0,
+            padding_horizontal_mm: PADDING_MM,
+            padding_vertical_mm: PADDING_MM,
             cap_mm: 3.5,
             outline_line_mm: 0.7,
             cell_line_mm: 0.35,

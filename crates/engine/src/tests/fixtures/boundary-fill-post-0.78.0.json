@@ -1,0 +1,81 @@
+{
+  "format": "solidcraft/108",
+  "name": "saved078",
+  "units": "mm",
+  "params": [
+    {
+      "name": "W",
+      "expr": "40 mm",
+      "unit": "mm",
+      "model": false
+    }
+  ],
+  "features": [
+    {
+      "id": 1,
+      "name": "Box1",
+      "suppressed": false,
+      "body_names": [
+        "Block"
+      ],
+      "requested_body_names": [
+        "Block"
+      ],
+      "param_names": [
+        "d1",
+        "d2",
+        "d3"
+      ],
+      "type": "box",
+      "corner": [0.0, 0.0, 0.0],
+      "length": "W",
+      "width": "30",
+      "height": "10",
+      "operation": "new_body"
+    },
+    {
+      "id": 2,
+      "name": "Box2",
+      "suppressed": false,
+      "body_names": [
+        "Post"
+      ],
+      "requested_body_names": [
+        "Post"
+      ],
+      "param_names": [
+        "d4",
+        "d5",
+        "d6"
+      ],
+      "type": "box",
+      "corner": [10.0, 5.0, 5.0],
+      "length": "50",
+      "width": "10",
+      "height": "20",
+      "operation": "new_body"
+    },
+    {
+      "id": 3,
+      "name": "F",
+      "suppressed": false,
+      "body_names": [
+        "Fill"
+      ],
+      "requested_body_names": [
+        "Fill"
+      ],
+      "type": "boundary_fill",
+      "tools": [
+        "Block",
+        "Post"
+      ],
+      "cells": [
+        [50.0, 10.0, 7.0]
+      ],
+      "operation": "new_body"
+    }
+  ],
+  "next_id": 4,
+  "next_component_color_index": 0
+}

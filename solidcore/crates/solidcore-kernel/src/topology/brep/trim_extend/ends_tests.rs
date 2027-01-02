@@ -181,7 +181,8 @@ fn a_curved_side_at_an_inside_corner_runs_on_straight_to_its_neighbour() {
     let top = [[20.0, 15.0], [22.4, 13.2], [37.6, 13.2], [40.0, 15.0]];
     assert_corners(&out.brep, &[&base[..], &top].concat());
     assert_eq!((out.edges.len(), out.added.len()), (6, 2));
-    assert_eq!(out.run_on, out.added);
+    let carried: Vec<_> = out.added.iter().map(|a| (e, *a)).collect();
+    assert_eq!(out.run_on, carried);
     let ring = det::asin(0.6) * (radius * radius - (radius - 4.0) * (radius - 4.0));
     assert_area(&k, &out, before + ring + 12.0);
     let out = extend_trim(&mut k, &b, f, e, 12.0).expect("gone");

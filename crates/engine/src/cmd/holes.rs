@@ -54,6 +54,11 @@ const PARALLEL: f64 = 1.0 - 1e-7;
 /// Two bores share an axis when one's entry is this near the other's line, in mm, and meet end to
 /// end when their runs are this near, in mm.
 const COAXIAL_MM: f64 = 1e-3;
+/// How many floors, one within the other, a hole's counterbore is followed out through.
+const MAX_FLOORS: usize = 16;
+/// A counterbore's wall goes round its hole by more than this, in degrees: half a turn, and room
+/// for rounding.
+const HALF_TURN_DEG: f64 = 180.01;
 /// How near a probe point must lie to a face to be on it, in mm.
 const ON_FACE_MM: f64 = 1e-4;
 /// The width of the cells bores are bucketed in to find those that share an axis, in mm.
@@ -182,6 +187,11 @@ impl BodyFaces {
             }
         }
         out
+    }
+
+    /// The plane face `face`; they are listed in the order of the body's faces.
+    fn plane(&self, face: usize) -> Option<&PlaneFace> {
+        self.planes.binary_search_by_key(&face, |p| p.face).ok().and_then(|i| self.planes.get(i))
     }
 }
 
@@ -368,6 +378,7 @@ fn body_holes<'a>(
         return Err(format!("more than {MAX_BORES} bores"));
     }
     let mut faces = BodyFaces { thread_seats: seats, ..BodyFaces::of(&b.body) };
+    faces.cones.retain(|c| !taper_thread_crest(c, threads));
     let runs: Vec<Run> = coaxial_groups(&bores).iter().filter_map(|members| Run::of(&bores, members)).collect();
     let classes = EndClasses::of(&b.body, &faces, &runs);
     let mut open: Vec<_> = runs
@@ -386,6 +397,21 @@ fn body_holes<'a>(
         p[0].total_cmp(&q[0]).then(p[1].total_cmp(&q[1])).then(p[2].total_cmp(&q[2]))
     });
     Ok(found)
+}
+
+/// Whether cone `c` is the crests of a modelled taper thread (NPT, Rc: 1:16 on the diameter):
+/// that cone is the thread, not a countersink of its hole.
+fn taper_thread_crest(c: &ConeFace, threads: &[(&ThreadInfo, bool)]) -> bool {
+    threads.iter().any(|&(t, modeled)| {
+        let axis = t.axis.vec();
+        modeled
+            && cosine(c.axis, axis).abs() >= PARALLEL
+            && off_line(t.axis_point, axis, c.apex) <= COAXIAL_MM
+            && solidcraft_doc::read_thread(&t.designation)
+                .ok()
+                .and_then(|s| s.taper)
+                .is_some_and(|taper| (c.half - (taper * 0.5).det_atan()).abs() <= 1e-6)
+    })
 }
 
 #[derive(Default)]
@@ -891,7 +917,7 @@ fn one_hole(
     let widest = [entry_r, countersink.as_ref().map_or(0.0, |c| c.diameter * 0.5), counterbore.as_ref().map_or(0.0, |c| c.diameter * 0.5)]
         .into_iter()
         .fold(0.0, f64::max);
-    let deviation = host_deviation(b, faces, entry, into, widest);
+    let deviation = host_deviation(b, faces, &sources.floors, entry, into, widest);
     let profile = Profile::of(
         b,
         faces,
@@ -1087,7 +1113,10 @@ fn countersink_at(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, rad
 /// The angle in degrees between a hole entered at `entry` going `into` the material and the
 /// inward normal of the plane face it starts on: among the plane faces that face the hole and
 /// lie within its radius of the entry, the nearest. `None` when there is none (a curved face).
-fn host_deviation(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, radius: f64) -> Option<f64> {
+/// The floor of the hole's own counterbore is not that face (#44744) but the plane face the
+/// counterbore's wall opens into, where there is one: of several, one square to the hole (a
+/// chamfer or a rib beside it is only cut into), else the nearest.
+fn host_deviation(b: &ModelBody, faces: &BodyFaces, floors: &OnceCell<Floors>, entry: Vec3, into: Vec3, radius: f64) -> Option<f64> {
     let reach = radius * 1.001 + 1e-6;
     let exact = |p: &PlaneFace| {
         if let Some(&d) = faces.measured.get(&(p.face, point_key(entry))) {
@@ -1105,7 +1134,7 @@ fn host_deviation(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, rad
     };
     // The face must be the hole's own: its plane within the radius, and the face itself (trimmed)
     // not far from the entry, so a plane that merely passes by does not count.
-    let (face, _) = faces
+    let (mut face, _) = faces
         .planes
         .iter()
         .filter(|p| cosine(into, p.normal) < -1e-9 && along(p.point, p.normal, entry).abs() <= reach)
@@ -1113,8 +1142,107 @@ fn host_deviation(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, rad
         .map(|p| (p, exact(p)))
         .filter(|(_, d)| *d <= reach * 2.0)
         .min_by(|(_, a), (_, c)| a.total_cmp(c))?;
+    // Out of the counterbore, floor by floor where it has several.
+    let floor = face;
+    for _ in 0..MAX_FLOORS {
+        if cosine(into, face.normal) > -PARALLEL {
+            break;
+        }
+        let around = floors.get_or_init(|| Floors::of(&b.body, faces)).around(face, entry, into);
+        let around: Vec<&PlaneFace> = around.iter().filter_map(|f| faces.plane(*f)).filter(|p| cosine(into, p.normal) < -1e-9).collect();
+        let square = around.iter().find(|p| cosine(into, p.normal) <= -PARALLEL);
+        face = match (square, around.as_slice()) {
+            (Some(square), _) => *square,
+            (None, []) => break,
+            (None, [one]) => *one,
+            (None, several) => several.iter().map(|p| (*p, exact(p))).min_by(|(_, a), (_, c)| a.total_cmp(c))?.0,
+        };
+    }
+    // A face square to the hole out there, as the floor is, changes nothing: the floor's answer stays, to the bit.
+    if cosine(into, face.normal) <= -PARALLEL {
+        face = floor;
+    }
     let inward = -face.normal;
     Some(solidcraft_kernel::angle_between_deg(arr(into), arr(inward)))
+}
+
+/// A round wall that stands on a plane face, on the side the face looks to.
+struct StandingWall {
+    /// A point of its axis, which is square to the face.
+    origin: Vec3,
+    radius: f64,
+    /// How far it goes round on the face, in degrees.
+    turn: f64,
+    /// The other plane faces that share an edge with it.
+    around: Vec<usize>,
+}
+
+/// The plane faces of a body with round walls standing on them, as a counterbore's stands on its
+/// floor. The wall of a boss doesn't stand on the boss's top, nor a bore's on the face it opens in.
+#[derive(Default)]
+struct Floors(HashMap<usize, Vec<StandingWall>>);
+
+impl Floors {
+    fn of(body: &Body, faces: &BodyFaces) -> Self {
+        let edges = body.edge_faces_and_points();
+        // Each cylinder face's origin, axis, radius and edges.
+        let mut walls: BTreeMap<usize, (Vec3, Vec3, f64, Vec<usize>)> = BTreeMap::new();
+        let mut other: BTreeSet<usize> = BTreeSet::new();
+        for (e, (sides, _)) in edges.iter().enumerate() {
+            for face in sides.iter().map(|f| *f as usize) {
+                if let Some((_, _, _, own)) = walls.get_mut(&face) {
+                    own.push(e);
+                } else if faces.plane(face).is_none() && !other.contains(&face) {
+                    match solidcraft_kernel::face_surface(body, face) {
+                        Some(FaceSurface::Cylinder { origin, axis, radius }) => {
+                            walls.insert(face, (origin, axis.vec(), radius, vec![e]));
+                        }
+                        _ => {
+                            other.insert(face);
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = Floors::default();
+        for (origin, axis, radius, own) in walls.values() {
+            let points = || own.iter().filter_map(|e| edges.get(*e)).flat_map(|(_, points)| points);
+            let planes: BTreeSet<usize> = own
+                .iter()
+                .filter_map(|e| edges.get(*e))
+                .flat_map(|(sides, _)| sides)
+                .map(|f| *f as usize)
+                .filter(|f| faces.plane(*f).is_some())
+                .collect();
+            for floor in planes.iter().filter_map(|f| faces.plane(*f)).filter(|p| cosine(*axis, p.normal).abs() >= PARALLEL) {
+                let above = points().map(|p| along(floor.point, floor.normal, *p));
+                let [low, high] = above.fold([0.0_f64; 2], |[low, high], h| [low.min(h), high.max(h)]);
+                if low >= -ON_FACE_MM && high > ON_FACE_MM {
+                    let around = planes.iter().copied().filter(|f| *f != floor.face).collect();
+                    let foot = own.iter().filter_map(|e| edges.get(*e)).filter(|(sides, _)| sides.iter().any(|f| *f as usize == floor.face));
+                    let turn = foot.map(|(_, points)| turn_about(*origin, *axis, points)).sum();
+                    out.0.entry(floor.face).or_default().push(StandingWall { origin: *origin, radius: *radius, turn, around });
+                }
+            }
+        }
+        out
+    }
+
+    /// The plane faces that the wall standing on `floor` around the hole entered at `entry` going
+    /// `into` the material shares an edge with. It may be in pieces, and goes more than half way
+    /// round, as a counterbore's does in a slanted face too: a slot's round end does not.
+    fn around(&self, floor: &PlaneFace, entry: Vec3, into: Vec3) -> BTreeSet<usize> {
+        let walls: Vec<&StandingWall> =
+            self.0.get(&floor.face).into_iter().flatten().filter(|w| off_line(entry, into, w.origin) <= COAXIAL_MM).collect();
+        let turn = |r: f64| walls.iter().filter(|w| (w.radius - r).abs() <= COAXIAL_MM).map(|w| w.turn).sum::<f64>();
+        walls.iter().filter(|w| turn(w.radius) > HALF_TURN_DEG).flat_map(|w| w.around.iter().copied()).collect()
+    }
+}
+
+/// How many degrees the points of an arc go round the axis through `origin` along the unit `axis`.
+fn turn_about(origin: Vec3, axis: Vec3, points: &[Vec3]) -> f64 {
+    let arm = |p: Vec3| arr(p - (origin + axis * along(origin, axis, p)));
+    points.windows(2).map(|w| if let [p, q] = w { solidcraft_kernel::angle_between_deg(arm(*p), arm(*q)) } else { 0.0 }).sum()
 }
 
 // The exact distances `host_deviation` asks the kernel for, to prove its cost in tests.
@@ -1135,6 +1263,8 @@ struct Sources<'a> {
     starts: Option<&'a BoreStarts<'a>>,
     names: Option<Arc<Vec<String>>>,
     values: Option<BTreeMap<String, solidcraft_doc::expr::Value>>,
+    /// For [`host_deviation`]: read at the first plane face square to a hole.
+    floors: OnceCell<Floors>,
 }
 
 /// What a hole feature keeps of the standard it was made to (#36051): the bolt a clearance hole was
@@ -1460,12 +1590,12 @@ mod backing_face_tests {
         let (mut old, mut new) = (0, 0);
         for b in &st.bodies {
             let found = body_holes(&s.doc, None, b, &[], DEFAULT_ANGLE_TOLERANCE_DEG).unwrap();
-            let faces = BodyFaces::of(&b.body);
+            let (faces, floors) = (BodyFaces::of(&b.body), OnceCell::new());
             for (entry, into, r) in probes(b, &found) {
                 calls();
                 let want = old_host_deviation(b, &faces, entry, into, r);
                 old += calls();
-                let got = host_deviation(b, &faces, entry, into, r);
+                let got = host_deviation(b, &faces, &floors, entry, into, r);
                 new += calls();
                 assert_eq!(got.map(f64::to_bits), want.map(f64::to_bits), "{} {entry:?} {into:?} {r}", b.name);
             }

@@ -51,7 +51,15 @@ const ALPHA: f64 = 0.5;
 const BETA: f64 = 0.35;
 
 fn spec() -> IsoSpec<'static> {
-    IsoSpec { tol: 1e-6, angle_tol: 0.05f64.to_radians(), crown: 0.0, corner_turn: 1f64.to_radians(), points: &[], least_degree: 1 }
+    IsoSpec {
+        tol: 1e-6,
+        angle_tol: 0.05f64.to_radians(),
+        crown: 0.0,
+        crease_free: false,
+        corner_turn: 1f64.to_radians(),
+        points: &[],
+        least_degree: 1,
+    }
 }
 
 /// The arc of the circle about `frame`'s z of radius `r` from angle `a0` to `a1`, on its NURBS
@@ -768,6 +776,106 @@ fn a_crowned_fill_cannot_report_a_pre_crown_guide_measurement() {
     assert!(matches!(result, Err(SplineError::Invalid(message)) if message.contains("crowned fill")));
 }
 
+/// The hole at the blended corner of the crowned plate (#38006): the plate's corner is rounded
+/// R40 about (−110, −110), crowned by the cubic (−150, 25), (−115, 30), (−102, 30), (−90, 30)
+/// in (x, z) swept along both sides. The loop: the round's arc at z = 25 from (−150, −110, 25)
+/// to (−110, −150, 25); up the side on the crown of y's side; the R20 arc at z = 30 from
+/// (−70, −90, 30) to (−90, −70, 30); down the side on the crown of x's side. Each slanted side is
+/// the crown's curve over a straight line of the plan, so it is the cubic itself in all three
+/// coordinates (y = −110 + ⅔·(x + 150)).
+fn crown_corner() -> Vec<IsoEdge> {
+    let side = [[-150.0, -110.0, 25.0], [-115.0, -260.0 / 3.0, 30.0], [-102.0, -78.0, 30.0], [-90.0, -70.0, 30.0]];
+    let cubic = |points: Vec<Vec3>| IsoEdge { degree: 3, knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], points, weights: None };
+    let turn = [std::f64::consts::PI, 1.5 * std::f64::consts::PI];
+    vec![
+        arc(frame(Vec3::new(-110.0, -110.0, 25.0), Vec3::X, Vec3::Y), 40.0, turn, false),
+        cubic(side.iter().map(|[x, y, z]| Vec3::new(*y, *x, *z)).collect()),
+        arc(frame(Vec3::new(-70.0, -70.0, 30.0), Vec3::X, Vec3::Y), 20.0, turn, true),
+        cubic(side.iter().rev().map(|[x, y, z]| Vec3::new(*x, *y, *z)).collect()),
+    ]
+}
+
+/// The faces round [`crown_corner`], met G2: the crown `z = f(x)` (or `f(y)`) beside the slanted
+/// sides, the flat top beside the R20 arc, and nothing (G0) at the R40 arc. On the cubic at `s`,
+/// with `r = 1 − s`: `x′ = 3(35r² + 26rs + 12s²)`, `z′ = 15r²`, `x″ = −6(22r + s)`,
+/// `z″ = −30r`, so `f′ = z′/x′` and `f″ = (z″x′ − x″z′)/x′³`; the graph's normal is
+/// `(−f′, 0, 1)/L`, `L = |(f′, 0, 1)|`, and its second form `f″/L · vₓ²`.
+fn crown_beside(edges: &[IsoEdge]) -> impl FnMut(usize, &[f64]) -> Result<Vec<Option<Across>>, String> + '_ {
+    move |k, ts| {
+        ts.iter()
+            .map(|&t| {
+                if k == 0 {
+                    return Ok(None);
+                }
+                let p = eval_edge_h(&edges[k], t).unwrap().project().unwrap();
+                // The axis the crown varies along, and its slope and bend there.
+                let (axis, slope, bend) = if k == 2 {
+                    (Vec3::X, 0.0, 0.0)
+                } else {
+                    let s = if k == 1 { t } else { 1.0 - t };
+                    let r = 1.0 - s;
+                    let (dx, dz) = (3.0 * (35.0 * r * r + 26.0 * r * s + 12.0 * s * s), 15.0 * r * r);
+                    let (ddx, ddz) = (-6.0 * (22.0 * r + s), -30.0 * r);
+                    (if k == 1 { Vec3::Y } else { Vec3::X }, dz / dx, (ddz * dx - ddx * dz) / (dx * dx * dx))
+                };
+                let length = Vec3::new(slope, 0.0, 1.0).len();
+                let normal = (Vec3::Z - axis * slope) * (1.0 / length);
+                let cross = normal.cross(edges[k].tangent(t).unwrap()).normalized().unwrap();
+                let leave = if cross.dot(Vec3::new(-105.0, -105.0, p.z) - p) < 0.0 { cross * -1.0 } else { cross };
+                let (a, b) = (normal.cross(leave).dot(axis), leave.dot(axis));
+                let c = bend / length;
+                let mut forms = [[0.0; MAX_CONTINUITY + 1]; MAX_CONTINUITY - 1];
+                forms[0] = [c * a * a, 2.0 * c * a * b, c * b * b, 0.0, 0.0];
+                Ok(Some(Across { leave, normal, bend: None, jet: Some(crate::linkage::Jet { order: 2, forms }) }))
+            })
+            .collect()
+    }
+}
+
+/// Where the R40 arc leaves (−150, −110, 25) along −y it curves towards +x by 1/40, and the
+/// crown there has the normal `(−1, 0, 7)/√50` (slope 1/7) and no curvature along y: the arc's
+/// normal curvature `−1/(40·√50) = −0.0035` is not the face's 0, so no surface holding the arc is
+/// G2 to the crown there. At (−90, −70, 30) the crown is level and straight, and the level R20 arc
+/// lies on the flat top's plane curving within it: nothing is capped.
+#[test]
+fn a_g0_edge_that_curves_off_the_face_beside_caps_its_corner_at_g1() {
+    let edges = crown_corner();
+    let mut beside = crown_beside(&edges);
+    let angle = 0.05f64.to_radians();
+    let at = beside(3, &[1.0]).unwrap()[0].unwrap();
+    let points = edges[0].ring_points();
+    let ring = RingEdge { degree: edges[0].degree, knots: &edges[0].knots, points: &points };
+    let got = ring.curvature_beside(edges[0].domain()[0], &at.jet.unwrap(), at.normal, at.leave).unwrap();
+    assert!(got.out_of_plane < 1e-12, "{got:?}");
+    assert!((got.excess - 1.0 / (40.0 * Vec3::new(1.0, 0.0, 7.0).len())).abs() < 1e-12, "{got:?}");
+    assert_eq!(edge_agreement(&at, &edges[0], edges[0].domain()[0], 100.0, angle), 1);
+    let at = beside(3, &[0.0]).unwrap()[0].unwrap();
+    assert_eq!(edge_agreement(&at, &edges[2], edges[2].domain()[1], 100.0, angle), usize::MAX);
+}
+
+/// Asked G2 up to the R40 arc's corners, the fit folded its control net along that arc and Stitch
+/// refused the patch (#38006). Asked G1 near those corners only, every row and column of the net
+/// goes on the way it was going: no leg turns back past a right angle.
+#[test]
+fn a_patch_capped_at_its_g0_edge_has_a_net_that_does_not_turn_back() {
+    let edges = crown_corner();
+    let fill = iso_fill_at_edges(&edges, &mut crown_beside(&edges), &spec(), &|| false).unwrap().unwrap();
+    assert_eq!(fill.patches.len(), 1);
+    assert!(fill.achieved.normal_excess <= spec().angle_tol);
+    // The two corners of the R40 arc.
+    assert_eq!(fill.achieved.edge_corners, 2);
+    let surface = &fill.patches[0].surface;
+    let [nu, nv] = surface.count();
+    let at = |i: usize, j: usize| surface.point(i, j).project().unwrap();
+    let rows = (0..nv).map(|j| (0..nu).map(|i| at(i, j)).collect::<Vec<_>>());
+    let columns = (0..nu).map(|i| (0..nv).map(|j| at(i, j)).collect::<Vec<_>>());
+    for line in rows.chain(columns) {
+        for w in line.windows(3) {
+            assert!((w[1] - w[0]).dot(w[2] - w[1]) > 0.0, "the net turns back at {:?}", w[1]);
+        }
+    }
+}
+
 #[test]
 fn a_square_g1_cap_leaves_incompatible_corner_conditions_out_and_stays_regular() {
     let corners = [Vec3::new(0.0, 0.0, 2.0), Vec3::new(10.0, 0.0, 2.0), Vec3::new(10.0, 10.0, 2.0), Vec3::new(0.0, 10.0, 2.0)];
@@ -1230,6 +1338,110 @@ fn a_loop_constants_close_keeps_its_edges_control_points() {
             assert!(patch.at(i, j).dist(*p) < 1e-12 && (patch.weight(i, j) - w).abs() < 1e-13, "({i}, {j})");
         }
     }
+}
+
+/// A 10 x 10 square whose bottom and top edges are lines that break at `at`: past it they run
+/// `fast[0]` and `fast[1]` times as fast along the bottom and the top, both seen from the left. All
+/// four edges have `simple` as their other knots.
+fn broken_square(at: f64, fast: [f64; 2], simple: &[f64]) -> Vec<IsoEdge> {
+    let edge = |x: &dyn Fn(f64) -> Vec3, breaks: &[f64]| {
+        let mut knots: Vec<f64> = simple.iter().chain(breaks).chain(&[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).copied().collect();
+        knots.sort_by(f64::total_cmp);
+        // A line's control points are its points half way between the knots each depends on.
+        let points = (1..knots.len() - 2).map(|i| x(0.5 * (knots[i] + knots[i + 1]))).collect();
+        IsoEdge { degree: 2, knots, points, weights: None }
+    };
+    let broken = move |fast: f64, y: f64| {
+        let x = 10.0 / (1.0 + fast * (1.0 - at) / at);
+        move |t: f64| Vec3::new(if t <= at { x * t / at } else { x + (10.0 - x) * (t - at) / (1.0 - at) }, y, 0.0)
+    };
+    let (bottom, top) = (broken(fast[0], 0.0), broken(fast[1], 10.0));
+    vec![
+        edge(&bottom, &[at, at]),
+        edge(&|t| Vec3::new(10.0, 10.0 * t, 0.0), &[]),
+        edge(&|t| top(1.0 - t), &[1.0 - at, 1.0 - at]),
+        edge(&|t| Vec3::new(0.0, 10.0 * (1.0 - t), 0.0), &[]),
+    ]
+}
+
+/// The plane the square lies in, met tangent from all four sides.
+fn flat_beside(p: Vec3) -> (Vec3, Vec3) {
+    let leave = if p.y < 1e-9 {
+        Vec3::Y
+    } else if p.x > 10.0 - 1e-9 {
+        -Vec3::X
+    } else if p.y > 10.0 - 1e-9 {
+        -Vec3::Y
+    } else {
+        Vec3::X
+    };
+    (Vec3::Z, leave)
+}
+
+/// The largest angle (degrees) a fill's normal turns by across the breaks of its patches' spaces
+/// that are as many times as the degree.
+fn largest_crease(fill: &IsoFill) -> f64 {
+    let mut worst = 0.0f64;
+    for patch in &fill.patches {
+        let s = &patch.surface;
+        for d in 0..2 {
+            let space = Space::new(s.degree()[d], s.knots()[d].clone()).unwrap();
+            for (x, m) in interior_knots(&space) {
+                if m < space.degree() {
+                    continue;
+                }
+                for k in 1..40 {
+                    let t = f64::from(k) / 40.0;
+                    let normal = |x: f64| {
+                        let (_, su, sv) = s.derivs(if d == 0 { [x, t] } else { [t, x] }).unwrap();
+                        su.cross(sv)
+                    };
+                    let (a, b) = (normal(x - 1e-9), normal(x + 1e-9));
+                    worst = worst.max(a.cross(b).len().det_atan2(a.dot(b)).to_degrees());
+                }
+            }
+        }
+    }
+    worst
+}
+
+/// A crown on a tangent fill whose edges break creases it across the breaks, and kept tangent it
+/// does not (#37173): with the edges as fast on both sides of a break, three times as fast past it,
+/// and three times on one edge and twice on the other. Past a break off the middle, the crown's own
+/// slopes on the two sides differ, so a plain average of the rows beside it, without the speeds,
+/// would leave 15 degrees and more there. Where the ratio changes along the break it is followed at
+/// the control points, to within the degree Stitch takes. The loop stays to the bit.
+#[test]
+fn a_crown_kept_tangent_leaves_no_crease_where_the_edges_break() {
+    let eighths: Vec<f64> = (1..8).map(|k| f64::from(k) / 8.0).filter(|k| *k != 0.375 && *k != 0.625).collect();
+    for (fast, most) in [([1.0, 1.0], 0.05), ([3.0, 3.0], 0.05), ([3.0, 2.0], 1.0)] {
+        let edges = broken_square(0.375, fast, &eighths);
+        let fill =
+            |crown: f64, crease_free: bool| iso_fill(&edges, &mut beside_by(&edges, flat_beside), &IsoSpec { crown, crease_free, ..spec() }).unwrap();
+        let (plain, creased, smooth) = (fill(0.0, false), fill(0.2, false), fill(0.2, true));
+        let turns = [&plain, &creased, &smooth].map(largest_crease);
+        eprintln!("{fast:?}: the normal turns by {turns:?} degrees across the breaks: plain, crowned, crowned and kept tangent");
+        assert!(turns[0] < 0.01 && turns[1] > 5.0 && turns[2] < most, "{fast:?}: {turns:?}");
+        for i in 0..=20 {
+            let x = f64::from(i) / 20.0;
+            for uv in [[x, 0.0], [x, 1.0], [0.0, x], [1.0, x]] {
+                let at = |f: &IsoFill| f.patches[0].surface.eval(uv[0], uv[1]).unwrap();
+                assert_eq!(at(&plain), at(&smooth), "the loop moved at {uv:?}");
+            }
+        }
+        let beside = |f: &IsoFill| f.patches[0].surface.eval(0.7, 0.5).unwrap().z;
+        assert!((beside(&smooth) - beside(&creased)).abs() < 0.05 * beside(&creased), "{fast:?}: {} for {}", beside(&smooth), beside(&creased));
+    }
+}
+
+/// With one break and no other knots, the only row the crown moves is the one on the break: kept
+/// tangent there it would be flat. The spaces are refined for it, and it rises.
+#[test]
+fn a_crown_kept_tangent_is_not_flattened_where_only_the_break_has_room() {
+    let edges = broken_square(0.375, [1.0, 1.0], &[]);
+    let fill = iso_fill(&edges, &mut beside_by(&edges, flat_beside), &IsoSpec { crown: 0.2, crease_free: true, ..spec() }).unwrap();
+    let (rise, turn) = (fill.patches[0].surface.eval(0.5, 0.5).unwrap().z, largest_crease(&fill));
+    assert!(rise > 1.0 && turn < 0.05, "risen {rise}, turned {turn} degrees");
 }
 
 /// #41578: a round opening of radius 10 whose rim is two half-ellipses lying in two slightly
