@@ -1,0 +1,29 @@
+{
+  "ar": {
+    "ui.palette_snap_to_model_edges": "الالتقاط إلى حواف النموذج"
+  },
+  "de": {
+    "ui.palette_snap_to_model_edges": "An Modellkanten fangen"
+  },
+  "en": {
+    "ui.palette_snap_to_model_edges": "Snap to model edges"
+  },
+  "es": {
+    "ui.palette_snap_to_model_edges": "Ajustar a aristas del modelo"
+  },
+  "he": {
+    "ui.palette_snap_to_model_edges": "הצמדה לקצוות המודל"
+  },
+  "ja": {
+    "ui.palette_snap_to_model_edges": "モデルのエッジにスナップ"
+  },
+  "ko": {
+    "ui.palette_snap_to_model_edges": "모델 모서리에 스냅"
+  },
+  "vi": {
+    "ui.palette_snap_to_model_edges": "Bắt dính vào cạnh mô hình"
+  },
+  "zh": {
+    "ui.palette_snap_to_model_edges": "捕捉到模型边线"
+  }
+}

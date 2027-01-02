@@ -1,4 +1,4 @@
-//! Sketch points snap to point-cloud samples (#14352).
+//! Sketch points snap to point-cloud samples (#14352) and to model edges (#25242).
 #![allow(clippy::unwrap_used)]
 use cad_values::{Vec2, Vec3};
 use serde_json::json;
@@ -340,5 +340,94 @@ fn the_sketch_palette_switches_the_snap_under_snap() {
         h.step(&json!({"click": {"handle": "sketch_palette:toggle:snap_to_point_clouds"}})).unwrap();
         h.settle();
         assert_eq!(h.app.preferences.sketch_snap_to_point_clouds, on);
+    }
+}
+
+/// A plate with a step on it, a sketch on the plate's top face with none of its edges projected,
+/// seen from above, and Snap to model edges as given (#25242).
+fn stepped_plate(snap: bool) -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.navigation.look_at_anim = false;
+    h.app.preferences.sketch_snap_to_model_edges = snap;
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "body_name": "Base"})).unwrap();
+    h.app.run("solid.box", json!({"corner": [30, 0, 10], "length": 30, "width": 40, "height": 10, "operation": "new", "body_name": "Step"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": {"face": [10, 20, 10]}, "project_edges": false})).unwrap();
+    h.settle();
+    h.app.cam = Camera {
+        target: Vec3::new(30.0, 20.0, 10.0),
+        yaw: 0.0,
+        pitch: 1.5,
+        roll: 0.0,
+        distance: 110.0,
+        fov: 0.0,
+        up: Default::default(),
+        frame: None,
+    };
+    h.settle();
+    h
+}
+
+/// Clicks a line from the plate's bare part to `end`, a place in the design; the line's curves,
+/// projections and point-on-curve constraints, and its two ends, in the design.
+fn line_to(h: &mut Harness, end: [f64; 3]) -> (usize, usize, [Vec3; 2]) {
+    for s in
+        [json!({"start": "sketch.line"}), json!({"click": {"world": [13.0, 27.0, 10.0]}}), json!({"click": {"world": end}}), json!({"frames": 2})]
+    {
+        h.step(&s).unwrap();
+    }
+    h.step(&json!({"key": "Escape"})).unwrap();
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let ss = st.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    let line = ss.sketch.curves.iter().find(|c| c.link.is_none()).expect("the line is drawn");
+    let solidcraft_engine::sketch::CurveKind::Line { a, b, .. } = line.kind else { panic!("{line:?}") };
+    let on = ss.sketch.constraints.iter().filter(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::PointOnCurve { .. })).count();
+    (ss.sketch.links.len(), on, [a, b].map(|p| ss.plane.to_world(ss.sketch.points[p].pos)))
+}
+
+/// #25242: with the snap on, a line's end on an edge of another body lands on the edge, which is
+/// projected into the sketch and holds it, in one undo step. Off, as it is by default, the end is
+/// a free point and nothing is projected.
+#[test]
+fn a_line_end_on_a_model_edge_lands_on_it_and_projects_it() {
+    // A little off the edge, and well off level with the line's start.
+    let end = [30.3, 11.0, 20.0];
+    assert!(!crate::prefs::Prefs::default().sketch_snap_to_model_edges);
+    let (links, on, _) = line_to(&mut stepped_plate(false), end);
+    assert_eq!((links, on), (0, 0), "off: nothing is projected");
+
+    let mut h = stepped_plate(true);
+    let (links, on, [_, at]) = line_to(&mut h, end);
+    assert_eq!((links, on), (1, 1), "the edge is projected and holds the end");
+    assert!((at.x - 30.0).abs() < 1e-9 && (at.y - 11.0).abs() < 0.5, "{at:?}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let sk = &st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    assert!(sk.links.is_empty() && sk.curves.is_empty(), "one undo takes the line and the projection back");
+}
+
+/// A line drawn nearly level meets a straight model edge exactly level with its start (#25242).
+#[test]
+fn a_level_line_meets_a_model_edge_level() {
+    let (links, on, [start, at]) = line_to(&mut stepped_plate(true), [30.2, 27.2, 20.0]);
+    assert_eq!((links, on), (1, 1));
+    assert!((at.x - 30.0).abs() < 1e-9 && (at.y - start.y).abs() < 1e-6, "{start:?} {at:?}");
+}
+
+/// Snap to model edges is switched in the Sketch Palette under Snap, and kept as a preference
+/// (#25242).
+#[test]
+fn the_sketch_palette_switches_the_model_edge_snap() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.settle();
+    let snap = crate::scenario::rect_of("sketch_palette:toggle:snap").expect("palette's Snap row");
+    let row = crate::scenario::rect_of("sketch_palette:toggle:snap_to_model_edges").expect("palette's Snap to model edges row");
+    assert!(row.top() >= snap.bottom(), "row {row:?} must come under Snap {snap:?}");
+    for on in [true, false] {
+        h.step(&json!({"click": {"handle": "sketch_palette:toggle:snap_to_model_edges"}})).unwrap();
+        h.settle();
+        assert_eq!(h.app.preferences.sketch_snap_to_model_edges, on);
     }
 }
