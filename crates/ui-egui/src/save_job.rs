@@ -2450,12 +2450,14 @@ mod tests {
             let log: Vec<(&str, bool)> = h.app.messages.iter().map(|m| (m.text.as_str(), m.error)).collect();
             assert!(log.iter().any(|(m, error)| m.starts_with("block: ") && m.contains("print faces of Block") && !error), "{window}: {log:?}");
             assert!(
-                log.iter().any(|(m, error)| m.starts_with("stopped: ") && m.contains("there are no evaluated bodies to cache") && *error),
+                log.iter()
+                    .any(|(m, error)| m.starts_with("stopped: Design saved. ") && m.contains("there are no evaluated bodies to cache") && !error),
                 "{window}: {log:?}"
             );
             assert!(!log.iter().any(|(m, _)| m.starts_with("plain: ")), "{window}: {log:?}");
+            // A model cache left out is a notice that the design was saved (#46823).
             let (text, _, error) = h.app.status.clone().unwrap_or_default();
-            assert!(text.starts_with("stopped: ") && error, "{window}: {text}");
+            assert!(text.starts_with("stopped: Design saved. ") && !error, "{window}: {text}");
         }
     }
 
