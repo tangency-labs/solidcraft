@@ -14,6 +14,7 @@ use solidcraft_doc::metadata::{BOM_QUANTITY, VIRTUAL};
 use solidcraft_doc::{CapturedJoint, CapturedOccurrenceMove, Document, Expr, Feature, FeatureKind, Mat, MoveSpace, Occurrence};
 
 use super::CommandSpec;
+use super::optional_flag;
 use crate::params::{bad, bool_, name_or_id_values, str_, string_list, vec3};
 use crate::schema::component::{
     ActivateParams, ActivateParentParams, ActivateResult, CapturePositionParams, CapturePositionResult, ChildEntry, CompactPlacement, ComponentNode,
@@ -1737,7 +1738,7 @@ fn move_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "space must be local or world"));
     }
     let move_space = if space == "world" { MoveSpace::World } else { MoveSpace::Local };
-    let capture = bool_(p, "capture").unwrap_or(true);
+    let capture = optional_flag(p, "capture", true, cmd)?;
     let target = absolute_target(s, p, cmd)?;
     // Expressions in `translate`, `origin` or the translation column of `matrix` that name
     // parameters: the occurrence keeps them and follows them.
@@ -1873,7 +1874,7 @@ fn move_until_contact(s: &mut Session, p: &Value, id: u64, cmd: &str) -> Result<
     {
         return Err(bad(cmd, format!("`until_contact` moves along `translate` only, not with `{k}`")));
     }
-    if bool_(p, "capture") == Some(false) {
+    if !optional_flag(p, "capture", true, cmd)? {
         return Err(bad(cmd, "`until_contact` captures the move: leave out `capture: false`"));
     }
     if p.get("translate").is_none_or(Value::is_null) {
@@ -2000,7 +2001,7 @@ fn place_occurrence(
     if !valid_position(&next) {
         return Err(bad(cmd, "move transform exceeds supported numeric range"));
     }
-    let capture = bool_(p, "capture").unwrap_or(true);
+    let capture = optional_flag(p, "capture", true, cmd)?;
     let mut warning = None;
     // `keep_joints` (#24112): the rigid joints holding the occurrence take the new relative pose
     // before it moves, so the solve agrees with the move instead of putting it back.
@@ -2286,7 +2287,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "feature name is too long"));
     }
     let feature_name = params.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
-    let entry = bool_(p, "timeline").unwrap_or(true);
+    let entry = optional_flag(p, "timeline", true, cmd)?;
     if !entry && (explicit || feature_name.is_some()) {
         return Err(bad(cmd, "`moves`, `joints` and `name` are for a timeline entry, and `timeline: false` makes none"));
     }

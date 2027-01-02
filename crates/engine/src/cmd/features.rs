@@ -14,6 +14,7 @@ use solidcraft_doc::{Dir, FacePick, Position};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
+use super::optional_flag;
 use crate::params::{
     UNKNOWN_COMMAND, bad, bool_, direction3, expr, expr_problem, name_or_id_values, opt_vec3, pattern_skip, req_expr, str_, string_list,
     string_list_or_default, vec2, vec3,
@@ -4663,7 +4664,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
     // (#24659). A variable or spline radius runs from the picked edge on a closed chain, where
     // the edge does matter.
     let chained = matches!(cmd, "solid.fillet" | "solid.chamfer")
-        && bool_(p, "tangent_chain").unwrap_or(true)
+        && optional_flag(p, "tangent_chain", true, cmd)?
         && !matches!(str_(p, "type").map(str::to_ascii_lowercase).as_deref(), Some("variable" | "spline"));
     let st = s.model.state();
     // A picked point must lie on an edge (within the distance the kernel re-finds an edge from)
@@ -5623,7 +5624,7 @@ fn fillet_at_marker(s: &mut Session, p: &Value) -> Result<Value> {
     // What a round bigger than a face beside its edge does at that face's far edge: a new
     // fillet keeps it (#30466); `roll_past` rolls past it and swallows it, as before.
     let overflow = overflow_param(p, cmd)?.unwrap_or(solidcraft_doc::FilletOverflow::NEW);
-    let tangent_chain = bool_(p, "tangent_chain").unwrap_or(!full_round && !between);
+    let tangent_chain = optional_flag(p, "tangent_chain", !full_round && !between, cmd)?;
     if !edge_radii.is_empty()
         && (!style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || !turn.takes_edge_radii() || tangent_chain)
     {

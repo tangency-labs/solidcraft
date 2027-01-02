@@ -29545,3 +29545,44 @@ fn a_set_screw_in_a_hole_into_a_cross_bore_follows_the_plate() {
     let z = joint["a"]["frame"]["origin"][2].as_f64().unwrap_or(f64::NAN);
     assert!((z - 8.0).abs() < 1e-6, "the screw stays at z = {z}");
 }
+
+/// A true/false option that is on when left out is refused when it is neither: read as left out,
+/// `"false"` switched the option on.
+#[test]
+fn a_flag_that_is_neither_true_nor_false_is_refused_not_read_as_on() {
+    let mut s = Session::default();
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "7 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": "10 mm"}));
+    let refused = |s: &mut Session, id: &str, p: Value, key: &str| {
+        let before = (*s.doc).clone();
+        let error = s.execute(id, &p).expect_err(id).to_string();
+        assert!(error.contains(&format!("`{key}` must be true or false")), "{id}: {error}");
+        assert!(*s.doc == before, "{id} changed the design");
+    };
+    refused(&mut s, "contact.enable_sets", json!({"enabled": "false"}), "enabled");
+    refused(&mut s, "parameters.favorite", json!({"name": "w", "favorite": "false"}), "favorite");
+    refused(&mut s, "component.capture_position", json!({"timeline": 0}), "timeline");
+    // `"false"` kept the history the caller wanted left out of the package.
+    let package = std::env::temp_dir().join(format!("solidcraft-flag-{}.sczip", std::process::id()));
+    refused(&mut s, "file.package", json!({"path": package.to_string_lossy(), "keep_history": "false"}), "keep_history");
+    assert!(!package.exists());
+    refused(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 1, "tangent_chain": "false"}), "tangent_chain");
+    refused(&mut s, "solid.chamfer", json!({"edges": [[20, 0, 10]], "distance": 1, "tangent_chain": "false"}), "tangent_chain");
+    // Faces picked in place of edges read the flag on another path.
+    refused(&mut s, "solid.fillet", json!({"faces": [[20, 10, 10]], "radius": 1, "tangent_chain": "false"}), "tangent_chain");
+    // `"false"` made the capturing move the caller asked not to make.
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].clone();
+    let until = json!({"occurrence": part, "translate": [1, 0, 0], "until_contact": {}, "capture": "false"});
+    refused(&mut s, "occurrence.move", until, "capture");
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 40], [30, 40]]}))["created"]["curves"][0].clone();
+    refused(&mut s, "sketch.offset", json!({"curves": [line.clone()], "distance": 3, "chain": "false"}), "chain");
+    refused(&mut s, "sketch.move", json!({"curves": [line], "translate": [1, 0], "rotate_constraints": "false"}), "rotate_constraints");
+    // Left out or given as null, the option is on, as before.
+    assert_eq!(run(&mut s, "contact.enable_sets", json!({"enabled": null}))["enabled"], true);
+    assert_eq!(run(&mut s, "contact.enable_sets", json!({"enabled": false}))["enabled"], false);
+}

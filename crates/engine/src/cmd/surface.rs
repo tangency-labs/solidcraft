@@ -15,6 +15,7 @@ use super::CommandSpec;
 use super::features::{
     add_feature, add_feature_local, axis_param, built_length, check_expr, extent_param, feature_sketch, operation, plane_param, sketch_id,
 };
+use super::optional_flag;
 use super::varying_size::{is_stored_length, varying_size};
 use crate::params::{bad, bool_, direction3, expr, expr_problem, listed_points, num_any, str_, string_list, vec3};
 use crate::schema::features::{FeatureResult, SurfaceSweepParams};
@@ -1065,16 +1066,6 @@ fn required_expr(p: &Value, key: &str, cmd: &str, missing: &str) -> Result<Expr>
     }
 }
 
-/// An optional true/false under `key`: `default` when absent or null; any other value (such as
-/// the string "false") is refused rather than read as absent, so it cannot flip to the default.
-fn optional_flag(p: &Value, key: &str, default: bool, cmd: &str) -> Result<bool> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(default),
-        Some(Value::Bool(b)) => Ok(*b),
-        Some(_) => Err(bad(cmd, format!("`{key}` must be true or false"))),
-    }
-}
-
 /// Midsurface's body and limits, read and checked: the body, its name, the thickness range (the
 /// given limit or the analysis's suggestion) and the aspect limit.
 struct MidsurfaceInput {
@@ -2056,7 +2047,7 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => return Err(bad(cmd, "`distance` is required (or `up_to`)")),
     };
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
-    let neighbours = bool_(p, "neighbours").unwrap_or(true);
+    let neighbours = optional_flag(p, "neighbours", true, cmd)?;
     let extend_target = optional_flag(p, "extend_target", false, cmd)?;
     if extend_target && !matches!(up_to, Some(ExtendTo::Body(_))) {
         return Err(bad(cmd, "`extend_target` belongs to an extension up to a whole body (`up_to: {body}`)"));
