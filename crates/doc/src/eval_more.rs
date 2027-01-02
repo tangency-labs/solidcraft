@@ -11,6 +11,7 @@ use cad_geom::extrude::{WallContact, WallFoot, WallSection, point_on_polyline, w
 use cad_geom::panel_drill;
 use cad_geom::plane_geom::FaceOntoPlane;
 use cad_geom::profile::Region2Geom;
+use cad_geom::sheet_gain::{Gain, area_gained, gain, weighs_the_same};
 use cad_values::{Loop2, Seg2};
 use solidcraft_feature_sheet_metal::Rigid3;
 use solidcraft_geom::{Aabb3, ArcMap, Ring};
@@ -2806,7 +2807,7 @@ fn convert_to_sheet(
     match keep_body {
         // Recognize: the body becomes the sheet.
         None => {
-            if let Some(b) = st.bodies.iter_mut().find(|b| b.name == *body) {
+            if let Some(b) = st.bodies.find_mut(|b| b.name == *body) {
                 replace_traced_sheet_body(b, solid, lineage, &sheet.frames);
             }
         }
@@ -4208,7 +4209,7 @@ fn rebuild_surface_sheet(st: &mut ModelState, i: usize) -> Result<()> {
     }
     // Built from the sheet, the body is at the sheet's size again.
     sk.scaled = None;
-    let b = st.bodies.iter_mut().find(|b| b.name == sk.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", sk.body)))?;
+    let b = st.bodies.find_mut(|b| b.name == sk.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", sk.body)))?;
     let lineage = crate::lineage::SheetBefore::of(b, &prev).and_then(|before| crate::lineage::sheet_lineage(Some(before), &sk, &solid));
     replace_traced_sheet_body(b, solid, lineage, &sk.frames);
     sk.mirror_join = None;
@@ -5864,11 +5865,14 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
 /// surfaces (#6748), folded or flat, of the bodies the join takes part in (see [`takes_part`]),
 /// that touches that panel's material and no other piece of the sheet: its footprint becomes part
 /// of the panel's outline, so the flat, its DXF and a refold keep it, and it follows its sketch as
-/// a cut there does. The sheets' bodies it joined; none, and nothing changed, for any other join,
-/// which the generic path takes.
+/// a cut there does. It may lie on the panel in part, as a profile drawn over the sheet's edge does
+/// (#15191): only what it adds past the panel is new, and `tools`, the join's own solids, say whether
+/// it adds anything else, such as the metal of a pocket it fills. The sheets' bodies it joined; none,
+/// and nothing changed, for any other join, which the generic path takes.
 pub(super) fn surface_sheet_join(
     f: &Feature,
     st: &mut ModelState,
+    tools: &[Body],
     targets: &[String],
     constructor: Option<&ExtrudeConstructor>,
 ) -> Result<Vec<String>> {
@@ -5902,6 +5906,7 @@ pub(super) fn surface_sheet_join(
         // every other piece in the flat.
         let mut out = sk.clone();
         let mut placed = 0usize;
+        let mut gained = 0.0;
         for region in &regions {
             let mut found = None;
             for (p, frame, own) in &panels {
@@ -5924,9 +5929,8 @@ pub(super) fn surface_sheet_join(
                 else {
                     continue;
                 };
-                if joined.len() != 1 {
-                    continue;
-                }
+                let [whole] = joined.as_slice() else { continue };
+                let gains = area_gained(own, whole);
                 let Some(Some(at)) = dev.placements.get(*p) else { continue };
                 let flat = at.region(&mapped);
                 let others: Vec<Region2> =
@@ -5936,10 +5940,11 @@ pub(super) fn surface_sheet_join(
                 if !overlap.is_ok_and(|a| a <= 1e-9) {
                     return Ok(Vec::new());
                 }
-                found = Some((*p, mapped));
+                found = Some((*p, mapped, gains));
                 break;
             }
-            let Some((p, mapped)) = found else { break };
+            let Some((p, mapped, gains)) = found else { break };
+            gained += gains;
             let origins = out.panel_origins(p);
             let Some(panel) = out.sheet.panels.get(p) else { return Ok(Vec::new()) };
             let grown = crate::sheet_surface::compose_regions(
@@ -5969,11 +5974,16 @@ pub(super) fn surface_sheet_join(
         }
         // The flat grows by what was joined, or the sheet can't hold it (a tab beside a bend
         // that its zone's trim would take back).
-        let area = |rs: &[Region2]| rs.iter().map(Region2::area).sum::<f64>();
         let mut built = out.clone();
-        built.build()?;
-        let added = regions.iter().map(Region2::area).sum::<f64>();
-        if ((area(&built.regions) - area(&sk.regions)) - added).abs() > 1e-6 * added.max(1.0) {
+        let solid = built.build()?;
+        // Where some of it lies on the sheet, it may fill a pocket or a hole there, which the outline
+        // doesn't show: the sheet built again must weigh what the two solids joined do.
+        let joins = match gain(&sk.regions, &built.regions, &regions, gained) {
+            Gain::Nothing => false,
+            Gain::Whole => true,
+            Gain::Part => weighs_joined(st, &sk.body, tools, &solid)?,
+        };
+        if !joins {
             return Ok(Vec::new());
         }
         let body = out.body.clone();
@@ -5982,6 +5992,16 @@ pub(super) fn surface_sheet_join(
         return Ok(vec![body]);
     }
     Ok(Vec::new())
+}
+
+/// Whether `built` weighs what `body` and `tools` joined to it do.
+fn weighs_joined(st: &ModelState, body: &str, tools: &[Body], built: &Body) -> Result<bool> {
+    let Some(mut joined) = st.body(body).map(|mb| mb.body.clone()) else { return Ok(false) };
+    for tool in tools {
+        let Some(next) = kernel::boolean(&joined, tool, BoolOp::Union)? else { return Ok(false) };
+        joined = next;
+    }
+    Ok(weighs_the_same(kernel::measure_mass(built)?.volume, kernel::measure_mass(&joined)?.volume))
 }
 
 /// The letters `f` cut, where it is an extrude cut from a sketch with text: the sketch's plane
@@ -6526,7 +6546,7 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
             if !*groove {
                 match solidcraft_feature_plastic::lip::raise_band(&mb.body, face.0, w, h, *outside) {
                     Ok(b) => {
-                        let slot = st.bodies.iter_mut().find(|x| x.name == target).ok_or_else(|| DocError::Invalid("body".into()))?;
+                        let slot = st.bodies.find_mut(|x| x.name == target).ok_or_else(|| DocError::Invalid("body".into()))?;
                         *slot = ModelBody::traced_new(target.clone(), Traced::step(b, &[&mb.traced()]), slot.feature);
                         return Ok(());
                     }

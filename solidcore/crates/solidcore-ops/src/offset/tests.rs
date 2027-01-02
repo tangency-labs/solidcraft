@@ -5766,30 +5766,39 @@ fn sphere_trims_proved(b: &Body) -> usize {
 }
 
 /// Cut capsules whose dome does not hold the inner wall's meeting with it as the cut leaves it
-/// (#34220): they keep the bridged rim, and are not refused. A plane leaning in so far that its
-/// inset cuts the whole meeting off; one that only nicks the dome's foot, whose inset cuts none of
-/// it; and a flat nearer the axis than the wall is thick, whose inset has passed the dome's pole.
+/// (#34220, #46115): the rest of the rim still stands up to the inner wall. A plane leaning in so
+/// far that its inset cuts the whole meeting off; one that only nicks the dome's foot, whose inset
+/// cuts none of it; and a flat nearer the axis than the wall is thick, whose inset has passed the
+/// dome's pole.
 ///
-/// Bridged, the side ends square where the dome begins: its cavity, within the radius 5 - t, runs
-/// from z = t to 10, and the whole dome above is taken off, each up to the plane moved `t` inward.
-/// With the rim kept up to the inner wall more is left, the part of the dome outside that radius.
+/// The cavity is the capsule within the radius 5 - t and above z = t, up to the plane moved `t`
+/// inward. Until #46115 the side ended square where the dome begins, and the part of the dome
+/// outside that radius was missing: 397.296070, 309.986459, 291.465989 and 503.519314 were left.
+///
+/// The volume is measured on a cavity made by cuts alone, without an offset, and beside each case
+/// stands what was worked out without the kernel, in two ways that share nothing. Slices along z:
+/// the disc of radius `min(5 - t, sqrt(25 - (z - 10)^2))`, or of the capsule's own, less its
+/// segment past the plane, by Simpson's rule between the heights where either changes, in 10,000
+/// steps each (2,000 give the same six decimals). Columns over x and y: the length of each inside
+/// the sphere, the floor and the plane; they agree to 0.02.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's own oracle, not ops geometry
-fn a_cut_capsule_that_does_not_hold_the_inner_walls_meeting_is_still_bridged() {
+fn a_cut_capsule_that_does_not_hold_the_inner_walls_meeting_keeps_its_rim() {
     all_fixes();
-    for (turn, d, lean, t) in [
-        (0.0, 4.0, -2.0, 1.0),
-        (0.0, 4.5, 0.3, 1.0),
-        (0.3, 0.5, 0.0, 1.0),
-        (0.3, 1.0, 0.0, 2.0),
+    for (turn, d, lean, t, by_hand) in [
+        (0.0, 4.0, -2.0, 1.0, 423.166_425),
+        (0.0, 4.5, 0.3, 1.0, 357.594_560),
+        (0.3, 0.5, 0.0, 1.0, 317.692_095),
+        (0.3, 1.0, 0.0, 2.0, 559.217_242),
     ] {
         let b = less(capsule([0.0; 3]), beyond_flat(turn, d, lean));
         let moved = d - t * (1.0 + lean * lean).sqrt();
         let inside = |part: Body| volume(&less(part, beyond_flat(turn, moved, lean)));
-        let below = make_cylinder([0.0, 0.0, t], 5.0 - t, 10.0 - t).unwrap();
-        let side = make_box([-6.0, -6.0, -1.0], [12.0, 12.0, 11.0]).unwrap();
-        let dome = less(capsule([0.0; 3]), side);
-        let want = volume(&b) - inside(below) - inside(dome);
+        let within = make_cylinder([0.0, 0.0, t], 5.0 - t, 16.0).unwrap();
+        let cavity =
+            crate::boolean::boolean(within, capsule([0.0; 3]), crate::BooleanOp::Intersect);
+        let want = volume(&b) - inside(cavity.unwrap().unwrap());
+        assert!(rel(want, by_hand) < 1e-8, "{turn} {d} {lean} {t}: {want}");
         let o = order(&b);
         let open = on_the_dome(&b, &o);
         if let Err(e) = shell(&b, &o, &open, -t) {
@@ -5804,6 +5813,100 @@ fn a_cut_capsule_that_does_not_hold_the_inner_walls_meeting_is_still_bridged() {
             "turned {turn}, at {d} leaning {lean}, wall {t}: {} {want}",
             volume(&b)
         );
+    }
+}
+
+/// A pin of radius `r` from z = 0 up to `h` with a half ball on top, and an upright hole of radius
+/// `hole` at `off` from its axis, right through or down to `floor`, shelled `t` inward and open at
+/// the ball.
+fn domed_pin_beside_a_hole(
+    [r, h]: [f64; 2],
+    [hole, off]: [f64; 2],
+    floor: Option<f64>,
+    t: f64,
+) -> Result<Body, Error> {
+    let side = make_cylinder([0.0; 3], r, h).unwrap();
+    let ball = make_sphere([0.0, 0.0, h], r).unwrap();
+    let pin = crate::boolean::boolean(side, ball, crate::BooleanOp::Union);
+    let tool = make_cylinder([off, 0.0, floor.unwrap_or(-r)], hole, h + 3.0 * r).unwrap();
+    let b = less(pin.unwrap().unwrap(), tool);
+    let o = order(&b);
+    let open = on_the_dome(&b, &o);
+    shell(&b, &o, &open, -t).map(|()| b)
+}
+
+/// A domed pin open at its dome keeps the dome's rim up to the inner wall also where a hole runs
+/// down beside it, so near that the hole's own wall takes some of the rim (#46115). The rim was cut
+/// off flat where the dome begins, or the shell was refused.
+///
+/// The cavity is the pin within the radius r - t and above z = t, less the cylinder a wall wider
+/// than the hole, from a wall below its floor. Each volume is worked out without the kernel: slices
+/// along z, each a disc less what it shares with the hole's, by Simpson's rule between the heights
+/// where the circles touch.
+#[test]
+fn a_dome_beside_a_hole_keeps_its_rim() {
+    all_fixes();
+    for (pin, hole, floor, t, want) in [
+        ([20.0, 36.0], [4.0, 9.0], None, 7.0, 45_744.846_880),
+        ([20.0, 36.0], [4.0, 9.0], None, 8.0, 49_657.355_341),
+        ([20.0, 36.0], [4.0, 9.0], None, 10.0, 55_622.684_033),
+        ([30.0, 53.0], [8.0, 15.0], None, 11.0, 152_795.820_015),
+        (
+            [10.0, 10.0],
+            [0.661, 5.225],
+            Some(6.0),
+            3.892,
+            3_977.651_669,
+        ),
+    ] {
+        let b = domed_pin_beside_a_hole(pin, hole, floor, t);
+        let b = b.unwrap_or_else(|e| panic!("{pin:?}, wall {t}: {e:?}"));
+        assert!(b.is_manifold_solid().unwrap(), "{pin:?}, wall {t}");
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+        let left = volume(&b);
+        assert!(rel(left, want) < 1e-9, "{pin:?}, wall {t}: {left}");
+    }
+}
+
+/// A wall for which the hole's own takes all of the hollow is refused, and says so (#46115): the rim
+/// was cut off flat, and the dome left hollow there. The hollow of the pin without its hole is the
+/// radius r - t, and the hole's wall reaches past it from `off + r - t = hole + t` on: 12.5 and 18.5
+/// here. Just under it a sliver of a hollow is left, 1.495922185 of 190671.806675 at 18.49: that is
+/// built right, or refused for another reason.
+#[test]
+fn a_hole_whose_wall_takes_the_whole_hollow_is_told_so() {
+    all_fixes();
+    let told = |e: &Error| {
+        matches!(
+            e,
+            Error::OffsetRefused {
+                why: crate::OffsetRefusal::CutsTakeHollow { .. },
+                ..
+            }
+        )
+    };
+    for (pin, hole, t) in [
+        ([20.0, 36.0], [4.0, 9.0], 14.0),
+        ([20.0, 36.0], [4.0, 9.0], 12.6),
+        ([30.0, 53.0], [8.0, 15.0], 22.0),
+        ([30.0, 53.0], [8.0, 15.0], 18.6),
+    ] {
+        let refused = domed_pin_beside_a_hole(pin, hole, None, t).unwrap_err();
+        assert!(told(&refused), "{pin:?}, wall {t}: {refused:?}");
+    }
+    for (pin, hole, t, want) in [
+        ([20.0, 36.0], [4.0, 9.0], 12.4, 59_273.221_794_767),
+        ([20.0, 36.0], [4.0, 9.0], 12.49, 59_298.806_562_213),
+        ([30.0, 53.0], [8.0, 15.0], 18.4, 190_624.368_474_650),
+        ([30.0, 53.0], [8.0, 15.0], 18.49, 190_670.310_752_569),
+    ] {
+        match domed_pin_beside_a_hole(pin, hole, None, t) {
+            Ok(b) => {
+                let left = volume(&b);
+                assert!(rel(left, want) < 1e-9, "{pin:?}, wall {t}: {left} {want}");
+            }
+            Err(e) => assert!(!told(&e), "{pin:?}, wall {t} leaves a hollow: {e:?}"),
+        }
     }
 }
 
@@ -9993,6 +10096,258 @@ fn turned_by(axis: [f64; 3], degrees: f64) -> [[f64; 4]; 4] {
 /// Where `turn` takes the point `p`.
 fn turned_point(turn: &[[f64; 4]; 4], p: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|c| (0..3).map(|r| p[r] * turn[r][c]).sum())
+}
+
+/// A slanted corner, 4x - 3y = 108, and a bore along x about (y,z) = (5,5).
+/// The exit plane is x = 30 + lean (y - 5). Its intersection with the corner
+/// is y = (3 - 5 lean) / (3/4 - lean). Drawing the profile makes the picked
+/// plane independent of any face order produced by a corner-cut boolean.
+fn slanted_corner_with_side_bore(lean: f64) -> Body {
+    use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+    let y = (3.0 - 5.0 * lean) / (0.75 - lean);
+    let section = Region2 {
+        outer: Loop2::polygon(&[
+            Vec2::new(0.0, 0.0),
+            Vec2::new(27.0, 0.0),
+            Vec2::new(27.0 + 0.75 * y, y),
+            Vec2::new(30.0 + 15.0 * lean, 20.0),
+            Vec2::new(0.0, 20.0),
+        ]),
+        holes: vec![],
+    };
+    let xy = Plane {
+        origin: Vec3::ZERO,
+        x: Vec3::X,
+        y: Vec3::Y,
+    };
+    let block = crate::prism::extrude_planar_regions(&xy, &[section], 0.0, 10.0).unwrap();
+    let bore = side_bore_tool(5.0, 2.0);
+    crate::boolean::boolean(block, bore, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+fn side_bore_tool(y: f64, radius: f64) -> Body {
+    let bore = make_cylinder([0.0; 3], radius, 40.0).unwrap();
+    // Row-vector transform: cylinder z -> x, x -> y, y -> z.
+    bore.transform(&[
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [-1.0, y, 5.0, 1.0],
+    ])
+    .unwrap();
+    bore
+}
+
+/// Geometry-only volume oracle. The uncut prism is 6000 + 1000 lean.
+/// Moving the unit-normal plane by d gives 4x - 3y = 108 + 5d.
+/// At y=0 the removed triangle has horizontal leg L=3-5 lean-5d/4,
+/// vertical leg b=L/(3/4-lean), and volume 10 L b/2. The whole bore
+/// removes pi 2² 30: the exit's lean integrates to zero over the round disc.
+/// If b>3 the corner also removes part of that bore, which must be added
+/// back once. With t=b-5 and s=y-5, that overlap is
+/// (3/4-lean) integral[-2,t] (t-s) 2 sqrt(4-s²) ds.
+/// Its area primitive is t sqrt(4-t²)+4(asin(t/2)+pi/2), and its first
+/// moment is -2(4-t²)^(3/2)/3. Once b<=3 there is no overlap.
+#[allow(clippy::disallowed_methods)] // analytic test oracle
+fn slanted_bore_volume(distance: f64, lean: f64) -> f64 {
+    let leg = 3.0 - 5.0 * lean - 1.25 * distance;
+    let b = leg / (0.75 - lean);
+    let t = b - 5.0;
+    let overlap = if t > -2.0 {
+        let root = (4.0 - t * t).sqrt();
+        let area = t * root + 4.0 * ((t / 2.0).asin() + PI / 2.0);
+        (0.75 - lean) * (t * area + 2.0 * root * root * root / 3.0)
+    } else {
+        0.0
+    };
+    6000.0 + 1000.0 * lean - 5.0 * leg * b - 120.0 * PI + overlap
+}
+
+fn offset_slanted_side_bore(b: &Body, distance: f64, lean: f64, mirrored: bool) {
+    offset_slanted_side_bore_at(
+        b,
+        distance,
+        lean,
+        [27.75, if mirrored { 19.0 } else { 1.0 }, 5.0],
+    );
+}
+
+fn offset_slanted_side_bore_at(b: &Body, distance: f64, lean: f64, at: [f64; 3]) {
+    use solidcore::surface::surface::SurfaceKind;
+    let o = order(b);
+    let picked = through(b, &o, at);
+    offset_faces(b, &o, &[picked], distance)
+        .unwrap_or_else(|e| panic!("distance {distance}, lean {lean}, at {at:?}: {e:?}"));
+    let want = slanted_bore_volume(distance, lean);
+    let got = volume(b);
+    assert!(
+        rel(got, want) < 1e-9,
+        "distance {distance}: {got} vs {want}"
+    );
+    assert!(b.is_manifold_solid().unwrap());
+    b.check_solid().unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "distance {distance}: {}", report.text);
+    if distance > 0.6 && lean == 0.0 {
+        // Seven outer planes and the bore. A through bore has two additional
+        // rim edges and one seam: V=12, E=18, F=8, two inner loops, hence
+        // V-E+F-2=0, the Euler characteristic of a genus-one boundary.
+        // Check the two full rims and the wall seam directly as well as volume.
+        assert_eq!(b.counts().unwrap(), [8, 18, 12]);
+        let order = order(b);
+        let brep = b.lock();
+        let wall = order
+            .faces
+            .iter()
+            .copied()
+            .find(|&f| {
+                solidcore::topology::face::p2::surface(&brep, f)
+                    .unwrap()
+                    .is_some_and(|s| matches!(s.kind(), SurfaceKind::Cone(_)))
+            })
+            .unwrap();
+        let edges = solidcore::topology::face::p4::edges(&brep, wall, None, false, None).unwrap();
+        assert_eq!(edges.len(), 3, "two complete rims and one seam");
+        let closed = edges
+            .iter()
+            .filter(|&&e| {
+                let (s, t) = solidcore::topology::edge::start_end_vertices(&brep, e).unwrap();
+                s.is_some() && s == t
+            })
+            .count();
+        assert_eq!(closed, 2, "the exit arc must become a full circle");
+    }
+}
+
+/// The plane at x=30 has y=4-5d/3; its lowest hole point is y=5-2=3.
+/// Thus the exact limiting move is d=3/5. Short of it the existing arcs stay;
+/// beyond it the hole's exit is a full circle. Every distance is checked
+/// against the same integral, including the reported values rounded to 4 places.
+#[test]
+fn a_slanted_face_moves_off_a_side_bore_onto_its_next_face() {
+    all_fixes();
+    for (d, rounded) in [
+        (0.5, 5585.4137),
+        (0.59, 5588.8829),
+        (0.6, 5589.2589),
+        (1.0, 5602.5922),
+        (2.0, 5621.3422),
+    ] {
+        assert!((slanted_bore_volume(d, 0.0) - rounded).abs() < 0.00005);
+        offset_slanted_side_bore(&slanted_corner_with_side_bore(0.0), d, 0.0, false);
+    }
+    let limit = 3.0 / 5.0;
+    for d in [limit - 0.0001, limit + 0.0001] {
+        offset_slanted_side_bore(&slanted_corner_with_side_bore(0.0), d, 0.0, false);
+    }
+}
+
+/// Reflection keeps both the analytic volume and the end-on-bore topology.
+/// A second inner loop in the end is deliberately outside the proof: it must
+/// retain the refusal and the input, rather than delete a hole to make a disc.
+#[test]
+fn a_mirrored_side_bore_closes_but_an_unproved_end_keeps_its_refusal() {
+    all_fixes();
+    let b = slanted_corner_with_side_bore(0.0);
+    b.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 20.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    offset_slanted_side_bore(&b, 1.0, 0.0, true);
+    let b = crate::boolean::boolean(
+        slanted_corner_with_side_bore(0.0),
+        side_bore_tool(10.0, 0.5),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let before = b.to_record().unwrap().0;
+    let o = order(&b);
+    let picked = through(&b, &o, [27.75, 1.0, 5.0]);
+    let error = offset_faces(&b, &o, &[picked], 1.0).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::OffsetRefused {
+                why: crate::OffsetRefusal::SideMissesFace { .. },
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        b.to_record().unwrap().0,
+        before,
+        "refusal must leave the body intact"
+    );
+}
+
+/// Reflecting in x=15 or z=5 preserves the volume integral and both bore
+/// rims, but changes the cylinder frame and the kept seam's traversal.
+#[test]
+fn a_side_bore_closes_after_reflection_in_x_or_z() {
+    all_fixes();
+    for (reflection, at) in [
+        (
+            [
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [30.0, 0.0, 0.0, 1.0],
+            ],
+            [2.25, 1.0, 5.0],
+        ),
+        (
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 0.0, 10.0, 1.0],
+            ],
+            [27.75, 1.0, 5.0],
+        ),
+    ] {
+        for distance in [1.0, 2.0] {
+            let b = slanted_corner_with_side_bore(0.0);
+            b.transform(&reflection).unwrap();
+            offset_slanted_side_bore_at(&b, distance, 0.0, at);
+        }
+    }
+}
+
+/// A rigid turn keeps the volume, and leaves the bore's axis unit only to rounding.
+#[test]
+fn a_side_bore_closes_on_a_turned_part() {
+    use crate::affine::{apply_point, rotation};
+    let third = 1.0 / 3.0;
+    for (axis, angle) in [
+        ([2.0 * third, third, 2.0 * third], 1.0),
+        ([third, -2.0 * third, 2.0 * third], 2.0),
+    ] {
+        let turn = rotation([0.0; 3], axis, angle).unwrap();
+        let b = slanted_corner_with_side_bore(0.0);
+        b.transform(&turn).unwrap();
+        offset_slanted_side_bore_at(&b, 1.0, 0.0, apply_point(&turn, [27.75, 1.0, 5.0]));
+    }
+}
+
+/// The exit leans by 1/4: x=30+(y-5)/4. Its plane cuts the bore in
+/// an ellipse, not a circle. Its centroid is still x=30, so the bore's volume
+/// stays 120 pi. At d=1 the triangle has legs 1/2 and 1, volume 5/2,
+/// and the complete volume is 6250-5/2-120 pi.
+#[test]
+fn a_side_bore_left_by_a_slanted_face_closes_on_an_oblique_end() {
+    all_fixes();
+    assert!((slanted_bore_volume(1.0, 0.25) - (6247.5 - 120.0 * PI)).abs() < 1e-10);
+    offset_slanted_side_bore(&slanted_corner_with_side_bore(0.25), 1.0, 0.25, false);
+    // Opposite lean: the exit's greatest axial height is across the cylinder
+    // from its seam. Bounding the rebuilt wall by seam endpoints would clip it.
+    offset_slanted_side_bore(&slanted_corner_with_side_bore(-0.25), 2.0, -0.25, false);
 }
 
 /// The faces of `b` through `points` (each once) moved `d`: one closed, sound solid of `expected` volume,
@@ -14220,6 +14575,11 @@ fn every_other_offset_refusal_says_why_and_where() {
             O::ShellHollowNotKept { distance: -2.0 },
             None,
             R::HollowNotKept { distance: -2.0 },
+        ),
+        (
+            O::ShellCutsTakeHollow { distance: -22.0 },
+            None,
+            R::CutsTakeHollow { distance: -22.0 },
         ),
         // a routine's own failure, so far only a phrase: its class, whether it is the kernel's
         // fault, and the kernel's words, as it said them when it arrived as text
@@ -31897,13 +32257,16 @@ fn a_shell_open_between_a_hook_and_a_leaning_wall_keeps_the_back_wall_or_is_refu
 
 /// The capsule of [`capsule_with_its_rim_in_three`] with a cube of side 1 cut from its rim at
 /// x = -5, shelled 1 inward and open at the dome (#34220). The cut leaves two rim pieces on the
-/// same wall, 1 apart across the notch: not pieces of one edge that a seam splits. The dome does
-/// not hold the strip past the notch, so the rim stays bridged, as before: the cavity is the
-/// cylinder r 4 from z = 1 to 10 and the whole dome, each less the notch grown 1 (the cube of
-/// side 3 about it, the notch's walls moved 1 inward meeting square).
+/// same wall, 1 apart across the notch: not pieces of one edge that a seam splits. The rest of
+/// the rim stands up to the inner wall (#46115): the cavity is the capsule within the radius 4 and
+/// above z = 1, less the notch grown 1 (the cube of side 3 about it, the notch's walls moved 1
+/// inward meeting square). The seam changes no shape: 392.707507 is left at each, worked out without
+/// the kernel in the two ways of
+/// `a_cut_capsule_that_does_not_hold_the_inner_walls_meeting_keeps_its_rim`. With the rim ended square
+/// it was 340.400162.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's own oracle, not ops geometry
-fn a_capsule_notched_at_its_rim_keeps_the_rim_bridged() {
+fn a_capsule_notched_at_its_rim_keeps_the_rest_of_it() {
     all_fixes();
     for seam in [80.0, 88.0, 89.5] {
         let b = less(
@@ -31911,10 +32274,10 @@ fn a_capsule_notched_at_its_rim_keeps_the_rim_bridged() {
             make_box([-5.5, -0.5, 9.5], [1.0, 1.0, 1.0]).unwrap(),
         );
         let grown = || make_box([-6.5, -1.5, 8.5], [3.0, 3.0, 3.0]).unwrap();
-        let below = less(make_cylinder([0.0, 0.0, 1.0], 4.0, 9.0).unwrap(), grown());
-        let side = make_box([-6.0, -6.0, -1.0], [12.0, 12.0, 11.0]).unwrap();
-        let dome = less(less(capsule_with_its_rim_in_three(seam), side), grown());
-        let want = volume(&b) - volume(&below) - volume(&dome);
+        let within = || less(make_cylinder([0.0, 0.0, 1.0], 4.0, 16.0).unwrap(), grown());
+        let past_the_dome = less(within(), capsule([0.0; 3]));
+        let want = volume(&b) - (volume(&within()) - volume(&past_the_dome));
+        assert!(rel(want, 392.707_507) < 1e-8, "seam {seam}: {want}");
         let o = order(&b);
         let open = on_the_dome(&b, &o);
         if let Err(e) = shell(&b, &o, &open, -1.0) {

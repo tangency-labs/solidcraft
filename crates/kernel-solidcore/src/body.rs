@@ -2423,6 +2423,13 @@ impl Body {
         let refused = |r: &Refusal| {
             if r.internal { KernelError::Internal(format!("SMLib: {}", r.why)) } else { KernelError::Failed(format!("SMLib: {}", r.why)) }
         };
+        // An operation tried again on the cylinders found (#38997) reads the record again so,
+        // and does not keep that form: the body's own reading stays the written one.
+        if solidcore_ops::session::cylinders_as_found() {
+            return solidcraft_smlib::stop::unstoppable(|| self.smlib_import())
+                .map(std::sync::Arc::new)
+                .map_err(|e| refused(&refusal_of(&self.record, &e)));
+        }
         let kept = || match self.smlib.refusal() {
             Some(r) => Some(Err(refused(r))),
             None => self.smlib.get().map(Ok),
@@ -2452,6 +2459,11 @@ impl Body {
         }
     }
 
+    /// The body's SMLib form where it keeps one now; none is made.
+    pub(crate) fn kept_smlib(&self) -> Option<std::sync::Arc<solidcraft_smlib::Brep>> {
+        self.own().unwrap_or(self).smlib.get()
+    }
+
     /// [`Body::smlib`] for an operation that consumes the form: the form the body keeps, when it
     /// keeps one, else one made from the record now and not kept, so that the operation may take
     /// it over rather than copy it. Made as [`Body::smlib`] makes it, so it is the same form; a
@@ -2461,7 +2473,7 @@ impl Body {
             return own.smlib_to_consume();
         }
         self.require_brep("an SMLib operation")?;
-        if self.smlib.refusal().is_some() || self.smlib.get().is_some() {
+        if self.smlib.refusal().is_some() || self.smlib.get().is_some() || solidcore_ops::session::cylinders_as_found() {
             return self.smlib();
         }
         match solidcraft_smlib::stop::unstoppable(|| self.smlib_import()) {

@@ -830,9 +830,10 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   `solidcore-ops/src/offset/tests.rs`). The open face must hold the strip up to the crossing
   (`holds`): its other edges stay farther from the tangent edge than the crossing does, an
   edge that starts on the tangent edge counting as a side of the strip by its other end.
-  A dome cut off below the crossing is bridged, and one split below it is made one face first
-  (§7, an open face split into pieces of one surface). The case is decided before any
-  edge is built.
+  A dome split below the crossing is made one face first (§7, an open face split into pieces of
+  one surface), and one cut off below it by a hole or a cut is bridged, and then made again
+  without that cut (`broken_pocket.rs`, §7, a cut beside an open dome). The case is decided before
+  any edge is built.
 - **The cancellation** (`offset_executive/cancel.rs`, `coincident_opposites`) comes just before
   the merge: where two insets lie on one plane and face opposite ways, they enclose no cavity,
   and their common part is taken off both. The copy of an open face takes no part. It keeps its
@@ -1588,10 +1589,18 @@ tangent edge. Proved in rounded interval arithmetic: some of C lies inside the i
 ends; followed from there past each end, over the pieces a seam splits the edge into and on round its
 circle, C leaves that end's inset first; the open face's seam does not run across C there, and its
 pole lies inside; and every other wall beside the open face is clear of both insets. An open face's
-tangent edges are all mated or all bridged. A dome cut off below C, one only nicked at its foot, and
-one whose flat's inset has passed the pole keep the bridge
-(`a_capsule_with_a_flat_side_keeps_the_dome_up_to_the_inner_wall`,
-`a_cut_capsule_that_does_not_hold_the_inner_walls_meeting_is_still_bridged`,
+tangent edges are all mated or all bridged
+(`a_capsule_with_a_flat_side_keeps_the_dome_up_to_the_inner_wall`, `solidcore-ops/src/offset/tests.rs`).
+Where a cut keeps the proof from holding (a dome cut off below C, one only nicked at its foot, one
+whose flat's inset has passed the pole, a hole down through the dome beside C), the bridge is noted
+(`FlatRims`) and the shell made again without the cut (`broken_pocket.rs`,
+`shell_keeping_the_dome`): the cut is filled, the filled body shelled, and the cut, grown by the
+wall, taken out of that hollow. It stands where the body less the cut is the body again, by
+volume, the wall is kept everywhere, and more is left than with the bridge. Where the grown cut
+takes all of the hollow, the shell is refused and says that (`ShellCutsTakeHollow`). Anything that
+can't be made so stays bridged
+(`a_cut_capsule_that_does_not_hold_the_inner_walls_meeting_keeps_its_rim`,
+`a_dome_beside_a_hole_keeps_its_rim`, `a_hole_whose_wall_takes_the_whole_hollow_is_told_so`,
 `solidcore-ops/src/offset/tests.rs`).
 
 **An opening the body passes through** (`offset_executive/past_opening.rs`). The open faces

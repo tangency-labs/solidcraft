@@ -1962,7 +1962,7 @@ pub fn held_between_voids_only(
     if hollow.is_empty() {
         return Ok(vec![false; points.len()]);
     }
-    let mut scratch = b.clone_sharing_surface_caches();
+    let mut scratch = b.clone_for_query();
     points
         .iter()
         .map(|&p| {
@@ -1984,7 +1984,7 @@ pub fn first_on_boundary(
     points: &[(crate::math::Point3, f64)],
 ) -> Result<Option<usize>> {
     let [_, bounding] = faces_between_voids(b)?;
-    let mut scratch = b.clone_sharing_surface_caches();
+    let mut scratch = b.clone_for_query();
     for (i, &p) in points.iter().enumerate() {
         if on_one_of(k, &mut scratch, &bounding, p)? {
             return Ok(Some(i));

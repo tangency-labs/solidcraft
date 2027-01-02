@@ -9570,7 +9570,7 @@ fn a_dry_run_that_starts_a_new_design_goes_back() {
 /// its batch on a copy (`discard: true`). An app that did so (`discarded: true`) never changed the
 /// design: the checkpoint is dropped, not restored, whether the batch went through or failed. An
 /// app that does not know the field ran it on the design, which the checkpoint restores as before.
-/// With `expect` or `report` the batch is sent without `discard`.
+/// With `expect` or `report` the batch is sent as a `dry_run`, without `discard`.
 #[test]
 fn batch_dry_run_drops_the_checkpoint_when_the_app_ran_it_on_a_copy() {
     solidcraft_engine_app::install();
@@ -9618,6 +9618,37 @@ fn batch_dry_run_drops_the_checkpoint_when_the_app_ran_it_on_a_copy() {
     // Nor a batch that is no dry run.
     let (b, _, _) = recorded_batch(Ok(plain), json!({"commands": steps}));
     assert!(batch_params(&b).get("discard").is_none(), "{:?}", b.calls);
+}
+
+/// #45157: every dry run says so to the app, which then keeps none of the library picks its steps
+/// make: a batch the client reads the changed design after, the steps of one sent one by one, and
+/// a script's. The same calls without `dry_run` are ordinary edits.
+#[test]
+fn every_dry_run_tells_the_app_that_its_steps_are_one() {
+    solidcraft_engine_app::install();
+    let assign = json!({"bodies": ["Block"], "entry": "solidcraft.builtin/material-steel"});
+    let steps = json!([{"command": "material.assign", "params": assign}]);
+    let whole = json!({"completed": 1, "results": [{}], "undone": 0});
+    let said = |b: &Recorder, method: &str| -> Vec<Value> {
+        let assigns = |p: &Value| method == "engine.batch" || p["command"] == "material.assign";
+        b.calls.iter().filter(|(m, p)| m == method && assigns(p)).map(|(_, p)| p["dry_run"].clone()).collect()
+    };
+    for dry in [true, false] {
+        let want = [if dry { json!(true) } else { Value::Null }];
+        for read in [json!({"report": true}), json!({"expect": {"bodies": 0}})] {
+            let mut args = json!({"dry_run": dry, "commands": steps});
+            args.as_object_mut().unwrap().extend(read.as_object().unwrap().clone());
+            let (b, _, _) = recorded_batch(Ok(whole.clone()), args);
+            assert_eq!(said(&b, "engine.batch"), want, "{read}: {:?}", b.calls);
+        }
+        let (b, _, _) = recorded_batch(Err("unknown method `engine.batch`".into()), json!({"dry_run": dry, "commands": steps}));
+        assert_eq!(said(&b, "engine.execute"), want, "one by one: {:?}", b.calls);
+
+        let mut b = Recorder { calls: Vec::new(), batch: Ok(whole.clone()) };
+        let source = format!("material.assign({assign})");
+        crate::tools::call_tool(&mut b, "run_script", &json!({"source": source, "dry_run": dry, "deltas": false}));
+        assert_eq!(said(&b, "engine.execute"), want, "a script: {:?}", b.calls);
+    }
 }
 
 /// Standard MCP `notifications/progress` during `batch` steps for string and integer
