@@ -42,6 +42,9 @@ pub(crate) fn add_number<'a>(
     let id = ui.next_auto_id();
     let key = id.with("sc_number_shown");
     let (shown_ctx, parse_ctx) = (ui.ctx().clone(), ui.ctx().clone());
+    // Whether the text was last read as no number: egui then keeps the old value.
+    let unread = std::rc::Rc::new(std::cell::Cell::new(false));
+    let reads = unread.clone();
     let drag = drag
         .custom_formatter(move |value, decimals| {
             let text = format(value, decimals);
@@ -58,7 +61,7 @@ pub(crate) fn add_number<'a>(
         })
         .custom_parser(move |text| {
             let shown = parse_ctx.data(|data| data.get_temp::<Shown>(key));
-            match shown {
+            let read = match shown {
                 Some(shown) if shown.text.trim() == text.trim() => Some(shown.value),
                 Some(shown) => {
                     let typed = parse(text);
@@ -66,9 +69,14 @@ pub(crate) fn add_number<'a>(
                     typed
                 }
                 None => parse(text),
-            }
+            };
+            reads.set(read.is_none() && !text.trim().is_empty());
+            read
         });
     let response = ui.add(drag);
+    if unread.get() && response.lost_focus() {
+        crate::refuse_typed(ui.ctx(), "");
+    }
     note_value_focus(ui.ctx(), &response);
     let (pass, focus) = (ui.ctx().cumulative_pass_nr(), ui.memory(|memory| memory.has_focus(id)));
     ui.data_mut(|data| {
@@ -240,6 +248,36 @@ pub fn last_value_field(ctx: &egui::Context) -> Option<egui::Id> {
 pub fn editor_has_focus(ctx: &egui::Context) -> bool {
     ctx.data(|data| data.get_temp::<egui::Id>(egui::Id::unique("sc_focused_editor")))
         .is_some_and(|id| ctx.memory(|memory| memory.focused() == Some(id)))
+}
+
+/// Marks the widget ids of pick fields ([`crate::selection_field`]).
+#[derive(Clone)]
+struct PickField;
+
+pub(crate) fn note_pick_field(response: &egui::Response) {
+    response.ctx.data_mut(|data| data.insert_temp(response.id, PickField));
+}
+
+/// True while a pick field holds the keyboard. It is no other field, so the active pick field
+/// keeps its accent look beside the focus ring (#39320).
+pub fn pick_field_has_focus(ctx: &egui::Context) -> bool {
+    ctx.memory(|memory| memory.focused()).is_some_and(|id| ctx.data(|data| data.get_temp::<PickField>(id)).is_some())
+}
+
+fn tab_past_picks_id() -> egui::Id {
+    egui::Id::unique("sc_tab_past_pick_fields")
+}
+
+/// The Tab that starts from no field goes to the first other control: the pick fields drawn in the
+/// rest of this pass don't take it.
+pub fn tab_past_pick_fields(ctx: &egui::Context) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|data| data.insert_temp(tab_past_picks_id(), pass));
+}
+
+pub(crate) fn tab_passes_pick_fields(ctx: &egui::Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|data| data.get_temp::<u64>(tab_past_picks_id())) == Some(pass)
 }
 
 /// Only value boxes drawn this pass can receive the keyboard after a viewport pick.

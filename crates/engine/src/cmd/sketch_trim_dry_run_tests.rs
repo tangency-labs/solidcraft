@@ -16,7 +16,9 @@ use crate::params::{bad, bool_, vec2_list};
 use crate::schema::sketch_modify::{MAX_PATH_POINTS, TrimOutcome, TrimPathResult};
 
 /// `trim_path_reply` before #27954: a dry run trims on a scratch session, whose edit copies the
-/// design and prunes its model parameters. Counted as the command counts it.
+/// design and prunes its model parameters. Counted as the command counts it. The one change since:
+/// it prunes after the edit, as the command now does; inside it, a removed dimension's parameter
+/// still counted as used and stayed.
 fn old_trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
     let cmd = "sketch.trim.path";
     let path = vec2_list(cmd, p, "points", MAX_PATH_POINTS)?;
@@ -35,7 +37,10 @@ fn old_trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
         return Ok(out);
     }
     let model_edit = !s.sheet_sketching();
+    let mut patterns = Vec::new();
+    let live_driven = super::super::sketch::measured_now(s);
     let ((trimmed, removed, skipped), info) = edit(s, p, cmd, false, |sk, doc| {
+        patterns.clone_from(&sk.patterns);
         let mut trimmed: Vec<TrimOutcome> = Vec::new();
         let mut removed: Vec<Vec<[f64; 2]>> = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
@@ -47,8 +52,8 @@ fn old_trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
             let before = sk.clone();
             let id: Vec<String> = sk.curves.get(ci).map(|c| c.id.clone()).into_iter().collect();
             let cut = super::super::sketch_group::refuse_members(sk, &id, cmd)
-                .and_then(|()| release_trim_offsets(sk, &mut super::TrimDoc::Edit(doc, None), ci, q, cmd))
-                .and_then(|released| {
+                .and_then(|()| release_trim_offsets(sk, &mut super::TrimDoc::Edit(doc, None), live_driven.as_ref(), ci, q, cmd))
+                .and_then(|(ci, released)| {
                     let ci = detach_linked(sk, ci, cmd)?;
                     let follows = sk.curves.get(ci).and_then(|c| c.cut_from.clone());
                     let (out, gone) = remove_piece(sk, ci, q, cmd)?;
@@ -71,13 +76,24 @@ fn old_trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
         if trimmed.is_empty() {
             return Err(bad(cmd, skipped.first().cloned().unwrap_or_else(|| "the path crosses no curve that can be trimmed".into())));
         }
-        if model_edit {
-            trim_path_counts::prune();
-            doc.prune_model_params();
-        }
         Ok((trimmed, removed, skipped))
     })?;
-    Ok(TrimPathResult { trimmed, removed, skipped, sketch: info, dry_run: None, created: None, param_warnings: Vec::new() })
+    if model_edit {
+        trim_path_counts::prune();
+        s.doc_mut().prune_model_params();
+    }
+    let released_patterns = super::released_patterns(s, p, cmd, &patterns)?;
+    Ok(TrimPathResult {
+        trimmed,
+        removed,
+        skipped,
+        sketch: info,
+        released_patterns,
+        warnings: Vec::new(),
+        dry_run: None,
+        created: None,
+        param_warnings: Vec::new(),
+    })
 }
 
 /// The work one call did, as the thread's counters saw it.

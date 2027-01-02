@@ -2,13 +2,16 @@
 //! [`solidcore::sweep::loft_rails`] and [`solidcore::sweep::section_blend`] behind ops. Ops
 //! converts and checks shapes and maps the kernel's refusals; it computes no geometry.
 
+use std::collections::BTreeMap;
+
 use solidcore::geom::geom_utility::p2::segment_segment_closest_point;
 use solidcore::geom::tol::USE_DEFAULT;
 use solidcore::surface::surface::Surface;
 use solidcore::sweep::loft_rails::{
     arc_nurbs as kernel_arc_nurbs, loft_rails as kernel_loft_rails,
-    loft_rails_space as kernel_loft_rails_space, polyline, RailLoftOptions,
-    RailSection as KernelSection, SpaceRailSection as KernelSpaceSection, DEFAULT_MAX_WIRES,
+    loft_rails_space as kernel_loft_rails_space, polyline,
+    scale_rails_pass as kernel_scale_rails_pass, RailLoftOptions, RailSection as KernelSection,
+    SpaceRailSection as KernelSpaceSection, DEFAULT_MAX_WIRES,
 };
 use solidcore::sweep::section_blend::{
     section_blend_surface, ClosedSection as KernelLoop, EndOrder, Pairing, SectionFrame,
@@ -16,9 +19,10 @@ use solidcore::sweep::section_blend::{
 };
 use solidcore::sweep::stations::RailFit as KernelRailFit;
 use solidcore::topology::brep::p3::new_brep;
+use solidcore::topology::{Brep, FaceId};
 use solidcore::Vec3;
 
-use super::{making, parse, Curve, LoftEnd};
+use super::{making, parse, Curve, LoftEnd, Out, Traced};
 use crate::body::{finish_closed, Body, Expect};
 use crate::error::status;
 use crate::{Error, Result};
@@ -110,6 +114,21 @@ impl RailLoft {
     }
 }
 
+/// Where two rails' guided wire parameters pass each other in a span of a loft, as fractions of
+/// the span, asked before its stations are made. Unless the rails themselves are at one point
+/// there, the loft has no size at that height, scaled or stretched ([`solidcore::sweep::loft_rails::scale_rails_pass`]).
+/// `ends[r]` is rail `r`'s parameter on the first and last sections, after pairing their
+/// `curves` curves; `closed` says whether each section closes.
+///
+/// # Errors
+/// [`Error::Refused`] for a count or parameter out of range; cancellation keeps its status.
+pub fn scale_rails_pass(ends: [[f64; 2]; 2], curves: usize, closed: bool) -> Result<Vec<f64>> {
+    crate::session::run("scale_rails_pass", |k| {
+        k.check_cancelled("sweep::loft_rails")?;
+        Ok(kernel_scale_rails_pass(ends, curves, closed).map_err(refused))
+    })?
+}
+
 /// A railed loft's ends as the kernel takes them: both free as they are, else as
 /// [`super::loft_with_ends`] checks them ([`Error::Argument`] for a weight, order or draft
 /// refused).
@@ -181,15 +200,7 @@ pub fn loft_rails(sections: &[RailSection], rails: &[Curve], how: &RailLoft) -> 
             homogeneous_spacing: how.homogeneous_spacing,
         };
         match kernel_loft_rails(k, &kernel_sections, &rail_refs, &opts) {
-            Ok(made) => finish_closed(
-                k,
-                made.skin.brep,
-                if how.cap {
-                    Expect::SOLID
-                } else {
-                    Expect::FACES
-                },
-            ),
+            Ok(made) => super::finish_strengthened_loft(k, made.skin.brep, how.cap, how.ends),
             Err(e) => Ok(Err(refused(e))),
         }
     })
@@ -257,15 +268,7 @@ pub fn loft_rails_space(
             homogeneous_spacing: how.homogeneous_spacing,
         };
         match kernel_loft_rails_space(k, &kernel_sections, &rail_refs, &opts) {
-            Ok(made) => finish_closed(
-                k,
-                made.skin.brep,
-                if how.cap {
-                    Expect::SOLID
-                } else {
-                    Expect::FACES
-                },
-            ),
+            Ok(made) => super::finish_strengthened_loft(k, made.skin.brep, how.cap, how.ends),
             Err(e) => Ok(Err(refused(e))),
         }
     })
@@ -373,6 +376,117 @@ pub fn loft_side_planes(
         .collect()
 }
 
+/// Whether a two-rail loft loses a kept sizing direction over its whole height, before its
+/// stations are placed. The kernel's [`solidcore::sweep::loft_rails::loft_kept_direction_lost`]
+/// decides from the paired section curves and guided wire parameters (`ends[r]` on the first
+/// and last sections). A true result selects the turned construction, with no kept planes.
+///
+/// # Errors
+/// The kernel's invalid-input and cancellation errors.
+pub fn loft_kept_direction_lost(
+    sections: &[Vec<super::LoftCurve>],
+    ends: [[f64; 2]; 2],
+    closed: bool,
+    planes: &[SidePlane],
+) -> Result<bool> {
+    use solidcore::sweep::loft_rails::side_planes::SidePlane as KernelPlane;
+    let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+    let planes: Vec<_> = planes
+        .iter()
+        .map(|p| KernelPlane {
+            origin: v(p.origin),
+            normal: v(p.normal),
+        })
+        .collect();
+    crate::session::run("loft_kept_direction_lost", |k| {
+        k.check_cancelled("sweep::loft_rails")?;
+        Ok(solidcore::sweep::loft_rails::loft_kept_direction_lost(
+            k, sections, ends, closed, &planes,
+        )
+        .map_err(refused))
+    })?
+}
+
+/// The kernel's exact guide contact events, with the same shorter-way wire interpolation
+/// as [`loft_kept_direction_lost`].
+///
+/// # Errors
+/// The kernel's invalid-input error for a count or guided parameter outside the section.
+pub fn guide_contact_stations(ends: &[[f64; 2]], curves: usize, closed: bool) -> Result<Vec<f64>> {
+    solidcore::sweep::loft_rails::guide_contact_stations(ends, curves, closed).map_err(refused)
+}
+
+/// The even stations and the contact events as one rising list, and the contacts' places in it
+/// ([`solidcore::sweep::loft_rails::stations_with_contacts`]).
+#[must_use]
+pub fn stations_with_contacts(even: &[f64], contacts: &[f64]) -> (Vec<f64>, Vec<usize>) {
+    solidcore::sweep::loft_rails::stations_with_contacts(even, contacts)
+}
+
+/// Skin placed rail stations on separate contact intervals, joining their common row curves.
+/// `contacts` contains interior row indices; the kernel gives each side its own tangent.
+/// `how` supplies the caps, end conditions and spacing, and `leaves` supplies the ordinary
+/// end derivatives where `how.ends` is free. No rail certificate is implied by this skin.
+///
+/// With the body, which columns of `rows` each of its record faces (in order) runs along: the
+/// places in a row of the curves it was swept from, ascending, none for a cap. It is the
+/// kernel's own account of the skin, so it holds on every piece, also one between two contacts
+/// that reaches neither end. `None` where the kernel has no account.
+///
+/// # Errors
+/// Invalid contact rows or curves, the kernel's skin and stitch errors, or a body that does
+/// not close when capped.
+pub fn skin_rail_stations(
+    rows: &[Vec<super::LoftCurve>],
+    contacts: &[usize],
+    how: &RailLoft,
+    leaves: [super::LoftLeave; 2],
+) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
+    let ends = if how.ends == [LoftEnd::Free; 2] {
+        super::leave_ends(leaves)
+    } else {
+        rail_ends(how.ends)?
+    };
+    let opts = RailLoftOptions {
+        cap: how.cap,
+        ends,
+        homogeneous_spacing: how.homogeneous_spacing,
+        ..RailLoftOptions::new(1e-4)
+    };
+    let made = crate::session::run(
+        "skin_rail_stations",
+        |k| -> solidcore::Result<Out<(Brep, Traced)>> {
+            let made = solidcore::sweep::loft_rails::skin_rail_stations(k, rows, contacts, &opts);
+            let made = match made {
+                Ok(made) => made,
+                Err(e) => return Ok(Err(refused(e))),
+            };
+            let skin = made.skin;
+            // a cap runs along no column
+            let caps = skin.start_faces.iter().chain(&skin.end_faces);
+            let columns = made.columns.map(|mut faces| {
+                faces.extend(caps.map(|f| (*f, Vec::new())));
+                faces
+            });
+            let expect = if how.cap {
+                Expect::SOLID
+            } else {
+                Expect::FACES
+            };
+            Ok(finish_closed(k, skin.brep, expect)?.map(|b| (b, columns)))
+        },
+    )?;
+    let (brep, columns) = made?;
+    let body = Body::new(brep);
+    let Some(columns) = columns else {
+        return Ok((body, None));
+    };
+    let (_, order) = body.to_record()?;
+    let mut columns: BTreeMap<FaceId, Vec<usize>> = columns.into_iter().collect();
+    let faces = order.faces.iter().map(|f| columns.remove(f)).collect();
+    Ok((body, faces))
+}
+
 /// A loft station's curves moved so that the points one or two guide rails guide land on them,
 /// as the kernel's railed loft moves its own stations
 /// ([`solidcore::sweep::loft_rails::move_rail_station`]): `pairs` holds each guided point with
@@ -451,6 +565,33 @@ pub fn loft_stations_fold_back(
 ) -> Result<LoftFold> {
     let normal = Vec3::new(normal[0], normal[1], normal[2]);
     solidcore::sweep::loft_rails::folds_back(rows, normal, tol).map_err(refused)
+}
+
+/// How far apart the volumes are that two placings of a span's stations sweep (`rows` and
+/// `others`, each its sections and stations in order), as a share of the second
+/// ([`solidcore::sweep::loft_rails::stations_apart`]); `None` where a row is not a polygon of
+/// single lines.
+///
+/// # Errors
+/// [`Error::Refused`] in the kernel's words for a curve not valid.
+pub fn loft_stations_apart(
+    rows: &[Vec<super::LoftCurve>],
+    others: &[Vec<super::LoftCurve>],
+) -> Result<Option<f64>> {
+    solidcore::sweep::loft_rails::stations_apart(rows, others).map_err(refused)
+}
+
+/// The most two neighbouring stations turn about `normal` and change size by
+/// ([`solidcore::sweep::loft_rails::stations_step`]): each station given by the points its two
+/// rails guide, each with its rail's point. `None` where a station has no size.
+#[must_use]
+pub fn loft_stations_step(stations: &[[([f64; 3], [f64; 3]); 2]], normal: [f64; 3]) -> Option<f64> {
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let stations: Vec<_> = stations
+        .iter()
+        .map(|s| s.map(|(p, q)| (v(p), v(q))))
+        .collect();
+    solidcore::sweep::loft_rails::stations_step(&stations, v(normal))
 }
 
 /// A guide rail through `points` in order: solidcore's [`polyline`] (a degree-1 curve through
@@ -572,8 +713,36 @@ pub fn loft_blend(
     orders: [Continuity; 2],
     crown: [f64; 2],
 ) -> Result<Body> {
+    blend_sheet(kernel_sections(sections), orders.map(end_order), crown)
+}
+
+/// [`loft_blend`] in strips side by side along the cross-sections, `strips[j][i]` being section
+/// `i` of strip `j`: a sheet of one face for each, in order. A strip starts at the stations the
+/// one before it ends at, so neighbours have the same side curve and sew along it.
+///
+/// # Errors
+/// Those of [`loft_blend`]; [`Error::Refused`] for strips that do not carry on from one another
+/// where they meet ([`solidcore::sweep::section_blend::share_corners`], to the kernel's default
+/// angle).
+pub fn loft_blend_strips(
+    strips: &[Vec<Vec<BlendFrame>>],
+    orders: [Continuity; 2],
+    crown: [f64; 2],
+) -> Result<Vec<Body>> {
+    let orders = orders.map(end_order);
+    let mut frames: Vec<_> = strips.iter().map(|s| kernel_sections(s)).collect();
+    let angle = solidcore::nurbs::crv_common::DEFAULT_ANGLE_TOL;
+    solidcore::sweep::section_blend::share_corners(&mut frames, orders, angle).map_err(status)?;
+    frames
+        .into_iter()
+        .map(|f| blend_sheet(f, orders, crown))
+        .collect()
+}
+
+/// The frames of a blend's cross-sections as the kernel's.
+fn kernel_sections(sections: &[Vec<BlendFrame>]) -> Vec<Vec<SectionFrame>> {
     let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
-    let frames: Vec<Vec<SectionFrame>> = sections
+    sections
         .iter()
         .map(|s| {
             s.iter()
@@ -585,15 +754,7 @@ pub fn loft_blend(
                 })
                 .collect()
         })
-        .collect();
-    let ends = [end_order(orders[0]), end_order(orders[1])];
-    making("loft_blend", |k| {
-        let surface = match section_blend_surface(frames, ends, crown) {
-            Ok(s) => s,
-            Err(e) => return Ok(Err(status(e))),
-        };
-        sheet_of(k, &surface)
-    })
+        .collect()
 }
 
 /// A closed cross-section of [`closed_loft`].
@@ -854,7 +1015,7 @@ fn closed_surface(
 
 /// The edges a chain names, by its body's record order or the body's own list.
 fn chain_edges(
-    b: &solidcore::topology::Brep,
+    b: &Brep,
     order: Option<&crate::Order>,
     edges: &[usize],
 ) -> Result<Vec<solidcore::topology::EdgeId>> {
@@ -882,7 +1043,7 @@ const fn end_order(c: Continuity) -> EndOrder {
 fn sheet_of(
     k: &mut solidcore::kernel::Kernel,
     surface: &Surface,
-) -> solidcore::Result<Result<solidcore::topology::Brep>> {
+) -> solidcore::Result<Result<Brep>> {
     let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
     if let Err(e) =
         solidcore::blend::fillet_executive::api::create_face_from_surface(k, &mut b, surface)
@@ -891,6 +1052,21 @@ fn sheet_of(
     }
     b.refresh_cached_topology();
     finish_closed(k, b, Expect::FACES)
+}
+
+/// The sheet of one face of a blend through `frames`.
+fn blend_sheet(
+    frames: Vec<Vec<SectionFrame>>,
+    orders: [EndOrder; 2],
+    crown: [f64; 2],
+) -> Result<Body> {
+    making("loft_blend", |k| {
+        let surface = match section_blend_surface(frames, orders, crown) {
+            Ok(s) => s,
+            Err(e) => return Ok(Err(status(e))),
+        };
+        sheet_of(k, &surface)
+    })
 }
 
 /// The kernel's refusal of a railed loft as ops' error.
@@ -930,14 +1106,19 @@ pub fn section_frames(
     stations: usize,
     min_in_plane: f64,
 ) -> Result<Vec<BlendFrame>> {
-    section_frames_ordered(body, None, edges, leave, stations, min_in_plane)
+    let parts = [[0.0, 1.0]];
+    section_frames_ordered(body, None, edges, leave, stations, min_in_plane, &parts)?
+        .pop()
+        .ok_or(Error::Argument)
 }
 
 /// [`section_frames`] with `edges` as indices into the body's record through `order` (its
-/// record's [`crate::Order`]), or into the body's own edge list without one.
+/// record's [`crate::Order`]), or into the body's own edge list without one, on each of the
+/// `parts` of the chain, a part running between two shares of its length (0 to 1 for all of it)
+/// ([`solidcore::sweep::section_blend::section_frames_in_parts`]).
 ///
 /// # Errors
-/// As [`section_frames`].
+/// As [`section_frames`]; [`Error::Refused`] for a part that is not in the chain.
 pub fn section_frames_ordered(
     body: &Body,
     order: Option<&crate::Order>,
@@ -945,37 +1126,28 @@ pub fn section_frames_ordered(
     leave: [f64; 3],
     stations: usize,
     min_in_plane: f64,
-) -> Result<Vec<BlendFrame>> {
-    use solidcore::sweep::section_blend::{section_frames as kernel_frames, FrameOptions};
-    let arr = |v: Vec3| [v.x, v.y, v.z];
+    parts: &[[f64; 2]],
+) -> Result<Vec<Vec<BlendFrame>>> {
+    use solidcore::sweep::section_blend::{section_frames_in_parts as kernel_frames, FrameOptions};
     crate::session::read_body("section_frames", body, |k, b| {
-        let list = b.edge_list();
-        let mut chain = Vec::with_capacity(edges.len());
-        for &i in edges {
-            let e = match order {
-                Some(order) => crate::order::edge(order, i).ok(),
-                None => list.get(i).copied(),
-            };
-            let Some(e) = e else {
-                return Ok(Err(Error::Argument));
-            };
-            chain.push(e);
-        }
+        let chain = match chain_edges(b, order, edges) {
+            Ok(chain) => chain,
+            Err(e) => return Ok(Err(e)),
+        };
         let opts = FrameOptions {
             stations,
             min_in_plane,
         };
         Ok(
-            match kernel_frames(k, b, &chain, Vec3::new(leave[0], leave[1], leave[2]), &opts) {
-                Ok(frames) => Ok(frames
-                    .into_iter()
-                    .map(|f| BlendFrame {
-                        p: arr(f.p),
-                        leave: arr(f.leave),
-                        bend: arr(f.bend),
-                        bend_change: arr(f.bend_change),
-                    })
-                    .collect()),
+            match kernel_frames(
+                k,
+                b,
+                &chain,
+                Vec3::new(leave[0], leave[1], leave[2]),
+                &opts,
+                parts,
+            ) {
+                Ok(parts) => Ok(parts.iter().map(|p| blend_frames(p)).collect()),
                 Err(e) => Err(status(e)),
             },
         )
@@ -995,11 +1167,25 @@ pub fn point_frames(
     leave: [f64; 3],
     stations: usize,
 ) -> Result<Vec<BlendFrame>> {
-    use solidcore::sweep::section_blend::point_frames as kernel_frames;
+    point_frames_between(points, leave, stations, [0.0, 1.0])
+}
+
+/// [`point_frames`] on the part of the chain `between` two shares of its length
+/// ([`solidcore::sweep::section_blend::point_frames_between`]).
+///
+/// # Errors
+/// As [`point_frames`]; [`Error::Refused`] for a part that is not in the chain.
+pub fn point_frames_between(
+    points: &[[f64; 3]],
+    leave: [f64; 3],
+    stations: usize,
+    between: [f64; 2],
+) -> Result<Vec<BlendFrame>> {
+    use solidcore::sweep::section_blend::point_frames_between as kernel_frames;
     let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
     let arr = |v: Vec3| [v.x, v.y, v.z];
     let points: Vec<Vec3> = points.iter().map(|&p| v(p)).collect();
-    match kernel_frames(&points, v(leave), stations) {
+    match kernel_frames(&points, v(leave), stations, between) {
         Ok(frames) => Ok(frames
             .into_iter()
             .map(|f| BlendFrame {
@@ -1028,36 +1214,31 @@ pub fn section_positions(
     leave: [f64; 3],
     stations: usize,
 ) -> Result<Vec<BlendFrame>> {
-    section_positions_ordered(body, None, edges, leave, stations)
+    section_positions_ordered(body, None, edges, leave, stations, &[[0.0, 1.0]])?
+        .pop()
+        .ok_or(Error::Argument)
 }
 
 /// [`section_positions`] with `edges` as indices into the body's record through `order` (its
-/// record's [`crate::Order`]), or into the body's own edge list without one.
+/// record's [`crate::Order`]), or into the body's own edge list without one, on each of the
+/// `parts` of the chain, as [`section_frames_ordered`] takes them.
 ///
 /// # Errors
-/// As [`section_positions`].
+/// As [`section_positions`]; [`Error::Refused`] for a part that is not in the chain.
 pub fn section_positions_ordered(
     body: &Body,
     order: Option<&crate::Order>,
     edges: &[usize],
     leave: [f64; 3],
     stations: usize,
-) -> Result<Vec<BlendFrame>> {
-    use solidcore::sweep::section_blend::section_positions as kernel_positions;
-    let arr = |v: Vec3| [v.x, v.y, v.z];
+    parts: &[[f64; 2]],
+) -> Result<Vec<Vec<BlendFrame>>> {
+    use solidcore::sweep::section_blend::section_positions_in_parts as kernel_positions;
     crate::session::read_body("section_positions", body, |k, b| {
-        let list = b.edge_list();
-        let mut chain = Vec::with_capacity(edges.len());
-        for &i in edges {
-            let e = match order {
-                Some(order) => crate::order::edge(order, i).ok(),
-                None => list.get(i).copied(),
-            };
-            let Some(e) = e else {
-                return Ok(Err(Error::Argument));
-            };
-            chain.push(e);
-        }
+        let chain = match chain_edges(b, order, edges) {
+            Ok(chain) => chain,
+            Err(e) => return Ok(Err(e)),
+        };
         Ok(
             match kernel_positions(
                 k,
@@ -1065,20 +1246,57 @@ pub fn section_positions_ordered(
                 &chain,
                 Vec3::new(leave[0], leave[1], leave[2]),
                 stations,
+                parts,
             ) {
-                Ok(frames) => Ok(frames
-                    .into_iter()
-                    .map(|f| BlendFrame {
-                        p: arr(f.p),
-                        leave: arr(f.leave),
-                        bend: arr(f.bend),
-                        bend_change: arr(f.bend_change),
-                    })
-                    .collect()),
+                Ok(parts) => Ok(parts.iter().map(|p| blend_frames(p)).collect()),
                 Err(e) => Err(status(e)),
             },
         )
     })?
+}
+
+/// Where the edge chain `edges` of `body` (as in [`section_frames_ordered`]) passes from one
+/// support face to the next, as shares of its length
+/// ([`solidcore::sweep::section_blend::face_breaks`]): empty when one face bounds all of it.
+///
+/// # Errors
+/// [`Error::Argument`] for an edge index off the body; the kernel's refusals.
+pub fn face_breaks_ordered(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+) -> Result<Vec<f64>> {
+    crate::session::read_body("face_breaks", body, |k, b| {
+        let chain = match chain_edges(b, order, edges) {
+            Ok(chain) => chain,
+            Err(e) => return Ok(Err(e)),
+        };
+        Ok(solidcore::sweep::section_blend::face_breaks(k, b, &chain).map_err(status))
+    })?
+}
+
+/// The kernel's frames as this crate's.
+fn blend_frames(frames: &[SectionFrame]) -> Vec<BlendFrame> {
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    frames
+        .iter()
+        .map(|f| BlendFrame {
+            p: arr(f.p),
+            leave: arr(f.leave),
+            bend: arr(f.bend),
+            bend_change: arr(f.bend_change),
+        })
+        .collect()
+}
+
+pub use solidcore::sweep::section_blend::{
+    STRIPS_BEND_APART, STRIPS_BEND_CHANGE_APART, STRIPS_LEAVE_APART,
+};
+
+/// Where to cut the cross-sections of a blend into strips, for each section its parts in strip
+/// order ([`solidcore::sweep::section_blend::strip_parts`]).
+pub fn strip_parts(breaks: [&[f64]; 2], turned: &[bool]) -> Vec<Vec<[f64; 2]>> {
+    solidcore::sweep::section_blend::strip_parts(breaks, turned)
 }
 
 /// Which open cross-sections of a blend to turn round so that each runs the way the one before

@@ -660,6 +660,36 @@ mod tests {
         }
     }
 
+    /// #11436: a lip on the rim of a tube cut at a slope of 20 degrees, whose edges are ellipses. In the
+    /// cut's plane the bore of radius 25 is an ellipse with half axes 25 / cos 20° and 25, and the
+    /// lip beside it has its length times 1.5 and π·1.5² more, 3 high: 750.9227 mm³. Made again from
+    /// the saved design it is the same.
+    #[test]
+    fn a_lip_on_a_tube_cut_at_a_slope_follows_its_ellipse() {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 30, "height": 40, "body_name": "Tube"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 25, "height": 40, "operation": "cut"}));
+        let slope = 20f64.to_radians();
+        let (sin, cos) = slope.det_sin_cos();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 25], "x_dir": [cos, 0, sin], "y_dir": [0, 1, 0]}, "name": "Above"}));
+        run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [100, 100]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Above", "distance": 100, "operation": "cut"}));
+        let before = volume(&mut s);
+        run(&mut s, "plastic.lip", json!({"face": [-27.0, 0.0, 25.0 - 27.0 * sin / cos], "width": 1.5, "height": 3, "side": "inside"}));
+        let (a, b, n) = (25.0 / cos, 25.0, 2000);
+        let speed = |i: i32| (2.0 * PI * f64::from(i) / f64::from(n)).det_sin_cos();
+        let length: f64 = (0..n).map(speed).map(|(s, c)| ((a * s).det_powi(2) + (b * c).det_powi(2)).sqrt()).sum::<f64>() * 2.0 * PI / f64::from(n);
+        let want = (length * 1.5 + PI * 2.25) * 3.0;
+        assert!((want - 750.9227).abs() < 1e-4, "{want}");
+        for mut s in [Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), s] {
+            let after = volume(&mut s);
+            assert!((after - before - want).abs() < 1e-3, "{} vs {want}", after - before);
+            assert_eq!(s.model.state().bodies.len(), 1);
+            assert!(s.model.state().body("Tube").is_some_and(|b| b.body.validity().is_empty()));
+        }
+    }
+
     /// An outside lip on a shelled cylinder of radius 40 (#20625) left a body SMLib's check
     /// refused ("Edge endpoints within face domain"), so the next join failed. The join under
     /// the floor builds and adds its 20 × 10 × 1.

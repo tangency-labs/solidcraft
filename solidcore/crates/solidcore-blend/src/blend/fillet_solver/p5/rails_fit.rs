@@ -45,6 +45,7 @@ use super::edge_ride::{edge_ride, ride_beyond};
 use super::{RailClassificationContext, LENT_CLASSIFICATION, OP};
 use crate::blend::fillet_classification::FilletClassObject;
 use crate::blend::fillet_geom::p1::{CornerLookup, FilletBrep, FilletGeomType};
+use crate::blend::fillet_geom::p6::rail_end_inside_body;
 use crate::blend::fillet_solver::p1::{
     test_manifold_tangent_rollover_at, FilletSolver, FilletSolverOps,
 };
@@ -179,6 +180,32 @@ pub fn is_knife_edge(
     Ok(smaller < tangency_tol_rad)
 }
 
+/// Not upstream: a scope that reads knife edges by how their faces curve ([`eu2::CuspScope`]),
+/// where `edge_id`, an edge to blend, is a concave one: the faces fold back on each other with air
+/// between them. `None` for any other edge, and for one that can't be read.
+///
+/// # Errors
+///
+/// A cancel, an unported dependency or a preparation request.
+pub fn concave_cusp(
+    k: &Kernel,
+    target: &mut Brep,
+    edge_id: EdgeId,
+    tangency_tol_rad: f64,
+) -> Result<Option<eu2::CuspScope>> {
+    let folded = {
+        // asked of every edge to blend: a round of an earlier session answers by its net
+        let _net = crate::surface::procedural_blend::NetScope::within(k, target.tolerance());
+        crate::error::ignored(is_knife_edge(k, target, edge_id, tangency_tol_rad))?
+    };
+    if folded != Some(true) {
+        return Ok(None);
+    }
+    let scope = eu2::CuspScope::new(k);
+    let concave = crate::error::ignored(is_concave_edge(k, target, edge_id))?;
+    Ok((concave == Some(true)).then_some(scope))
+}
+
 /// `SmFilletSolver::IsConcaveEdge` (fork, WR-631): whether the body's material wedge
 /// at `edge` spans more than a half turn (a wall's foot), rather than less (a cliff's
 /// rim). The first loop edge use of the edge on the material side (its shell's region
@@ -218,11 +245,20 @@ fn is_concave_edge_at(
     let options = eu2::StepOffOptions::default();
     let first = eu2::evaluate_binormal_step_off(k, target, use_, parameter, 0.0, &options)?;
     let second = eu2::evaluate_binormal_step_off(k, target, radial, parameter, 0.0, &options)?;
-    // The same sign criterion as IsConvexRadialSector at zero angular tolerance.
-    concave_from_dots(
-        second.face_normal.dot(first.binormal),
-        first.face_normal.dot(second.binormal),
-    )
+    // The same sign criterion as IsConvexRadialSector at zero angular tolerance,
+    // including second-order resolution at knife-edge cusps where one is blended.
+    let first_dot = second.face_normal.dot(first.binormal);
+    let second_dot = first.face_normal.dot(second.binormal);
+    let concave = concave_from_dots(first_dot, second_dot)?;
+    if !eu2::CuspScope::open(k) {
+        return Ok(concave);
+    }
+    if let eu2::CuspSector::Decided(cusp_concave) =
+        eu2::cusp_sector_is_convex_from_eval(k, target, use_, radial, parameter, &first, &second)?
+    {
+        return Ok(cusp_concave);
+    }
+    Ok(concave)
 }
 
 /// The sign test of [`is_concave_edge_at`] on its two dot products. A non-finite one is
@@ -744,6 +780,7 @@ fn leaves_past_an_end(
     rail_param: f64,
     leave: &PointClassification<FilletClassObject>,
     run_on: &[RunOnEdge],
+    inside_body: [bool; 2],
 ) -> Result<bool> {
     let fil_edge = filleted_edge(solver, target)?;
     // `NER(pEdgeCurve)` before either test
@@ -754,8 +791,49 @@ fn leaves_past_an_end(
         return Ok(true);
     }
 
-    // On or beyond the cross section at an end.
-    Ok(beyond_end_section(solver, k, target, rail, rail_param)?.is_some())
+    // On or beyond the cross section at an end, where the corner there trims the rail; not where
+    // the rail runs on inside the body from here to that corner's own end of it
+    Ok(beyond_end_section(solver, k, target, rail, rail_param)?
+        .is_some_and(|end| inside_body.get(end) != Some(&true)))
+}
+
+/// Not upstream (SolidCraft #39694): for each end of the filleted edge (0 its start vertex, 1 its
+/// end vertex) whether the End there ends `rail` inside the body, on its side edge's line carried
+/// on into a wall ([`rail_end_inside_body`]). The rail leaves its face at that wall's foot, which
+/// can lie past the end's cross section where the side edge is not square to the filleted edge:
+/// the corner does not trim it there, the wall does.
+///
+/// # Errors
+/// Those of the topology and corner lookups and of the test.
+fn ends_inside_body(
+    k: &Kernel,
+    target: &mut Brep,
+    fillets: &FilletBrep,
+    corners: CornerLookup<'_>,
+    fil_edge: EdgeId,
+    rail: EdgeId,
+) -> Result<[bool; 2]> {
+    let (fil_start, fil_end) = edge::start_end_vertices(target, fil_edge)?;
+    let mut found = [false; 2];
+    if fil_start == fil_end {
+        return Ok(found);
+    }
+    let (start, end) = edge::start_end_vertices(fillets.brep(), rail)?;
+    for rail_end in [start, end].into_iter().flatten() {
+        let Some(corner) = fillets.fillet_vertex(rail_end)?.fillet_corner() else {
+            continue;
+        };
+        let corner = corners.corner(corner)?;
+        let Some(at) = corner.filleted_vertex() else {
+            continue;
+        };
+        for (slot, vertex) in found.iter_mut().zip([fil_start, fil_end]) {
+            if vertex == Some(at) && !*slot {
+                *slot = rail_end_inside_body(k, target, fillets, corner, rail_end)?;
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The edge of the rail's face on which the End at an end of the filleted edge found the rail's
@@ -808,6 +886,52 @@ fn run_on_edges(
         for (end, vertex) in [fil_start, fil_end].into_iter().enumerate() {
             if vertex == Some(at) {
                 found.push(RunOnEdge { edge, end });
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The edges of `rolled`, the face a rail rolled onto from its own face `own`, that carry the
+/// side edges at the ends of `fil_edge` on (#17221): the side edge of `own` at an end lies on a
+/// face there, and where that face goes on beside `rolled` too, their edge starts where the side
+/// edge stops. The End on that face trims the rolled rail there, as it trims a rail that stays
+/// on `own` at the side edge itself.
+///
+/// # Errors
+/// Those of the topology lookups.
+fn rolled_side_edges(
+    target: &Brep,
+    fil_edge: EdgeId,
+    own: FaceId,
+    rolled: FaceId,
+) -> Result<Vec<RunOnEdge>> {
+    let beside = edge::faces(target, fil_edge, None)?;
+    let (fil_start, fil_end) = edge::start_end_vertices(target, fil_edge)?;
+    let mut found = Vec::new();
+    for (end, vertex) in [fil_start, fil_end].into_iter().enumerate() {
+        let Some(vertex) = vertex else {
+            continue;
+        };
+        for side in crate::topology::vertex::edges(target, vertex, None)? {
+            let faces = edge::faces(target, side, None)?;
+            let Some(&end_face) = faces.iter().find(|f| !beside.contains(f) && **f != rolled)
+            else {
+                continue;
+            };
+            if side == fil_edge || !faces.contains(&own) {
+                continue;
+            }
+            let (first, second) = edge::start_end_vertices(target, side)?;
+            let far = if first == Some(vertex) { second } else { first };
+            let Some(far) = far else {
+                continue;
+            };
+            for edge in crate::topology::vertex::edges(target, far, None)? {
+                let faces = edge::faces(target, edge, None)?;
+                if faces.contains(&rolled) && faces.contains(&end_face) {
+                    found.push(RunOnEdge { edge, end });
+                }
             }
         }
     }
@@ -1397,6 +1521,17 @@ impl FilletSolver {
                         },
                     )
                 })?;
+                // Not upstream: a link of a planned End beyond the edge its rail ends on is
+                // off its face by construction, and the End trims it; the side's link on the
+                // face is the one judged, and a side wholly beyond the End has none
+                let rail = if fillets.fillet_edge(rail)?.off_face {
+                    match fillets.rail_on_face(id, ii)? {
+                        Some(on_face) => on_face,
+                        None => continue,
+                    }
+                } else {
+                    rail
+                };
                 let curve = edge::curve(fillets.brep(), rail)?
                     // a rail edge with no curve is [`FilletSetUp::RailCurve`]
                     .ok_or_else(|| SolidError::blend(OP, BlendFailure::FilletSetUpInvalid(FilletSetUp::RailCurve)))?
@@ -1434,9 +1569,24 @@ impl FilletSolver {
                 let intervals = intervals
                     .ok_or_else(|| SolidError::blend_null_defect(OP, LENT_CLASSIFICATION))?;
 
-                let run_on = match filleted {
+                let mut run_on = match filleted {
                     Some(e) => run_on_edges(target, fillets, context.corners(), e, rail)?,
                     None => Vec::new(),
+                };
+                let over_a_gap = !run_on.is_empty();
+                if let Some(e) = filleted {
+                    let rolled = solver.solver().rolled_faces.get(ii).copied().flatten();
+                    let own = match solver.solver().edgeuse(ii)? {
+                        Some(u) => eu::face(target, u)?,
+                        None => None,
+                    };
+                    if let (Some(own), true) = (own, rolled == Some(face)) {
+                        run_on.extend(rolled_side_edges(target, e, own, face)?);
+                    }
+                }
+                let inside_body = match filleted {
+                    Some(e) => ends_inside_body(k, target, fillets, context.corners(), e, rail)?,
+                    None => [false; 2],
                 };
                 // the same edges for a run that comes back onto the face, which has crossed a gap
                 // in it: none where the round is to run on past the gap
@@ -1481,7 +1631,7 @@ impl FilletSolver {
                     while off_face(j_last + 1) {
                         j_last += 1;
                     }
-                    crosses_gap |= !run_on.is_empty() && (closed_rail || (j > 0 && j_last + 1 < n));
+                    crosses_gap |= over_a_gap && (closed_rail || (j > 0 && j_last + 1 < n));
                     // the run at the rail's start goes on from the run at its end
                     if across_seam && j == 0 {
                         continue;
@@ -1614,6 +1764,7 @@ impl FilletSolver {
                             d_leave,
                             leave,
                             &run_on,
+                            inside_body,
                         )? {
                             let fil_edge = filleted_edge(solver.solver(), target)?;
                             if let Some(&end) =

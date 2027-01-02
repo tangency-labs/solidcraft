@@ -43,7 +43,7 @@ use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
 const CURVE_TOL: f64 = 1.0e-8;
 
 /// The sine of the angle below which two directions count as parallel.
-const DIR_TOL: f64 = 1.0e-9;
+pub(crate) const DIR_TOL: f64 = 1.0e-9;
 
 /// The most intervals [`trig_roots`] holds at once.
 const TRIG_INTERVALS: usize = 256;
@@ -152,25 +152,25 @@ pub(crate) enum NoPlan {
 /// A face as a support of the ball: its plane or cylinder with the surface's normal, and the
 /// signed offset of the ball's centre along that normal.
 #[derive(Debug, Clone, Copy)]
-struct Support {
-    face: FaceId,
-    quadric: BlendQuadric,
-    offset: f64,
+pub(crate) struct Support {
+    pub(crate) face: FaceId,
+    pub(crate) quadric: BlendQuadric,
+    pub(crate) offset: f64,
 }
 
 impl Support {
     /// The centre of the ball that touches the support at `foot`.
-    fn centre_at(&self, foot: Point3) -> Point3 {
+    pub(crate) fn centre_at(&self, foot: Point3) -> Point3 {
         foot + self.quadric.normal(foot) * self.offset
     }
 
     /// The foot of the ball centred at `centre`.
-    fn foot_of(&self, centre: Point3) -> Option<Point3> {
+    pub(crate) fn foot_of(&self, centre: Point3) -> Option<Point3> {
         self.quadric.foot(centre)
     }
 
     /// The support's offset: the plane or cylinder the centres lie on.
-    fn offset_quadric(&self, tol: f64) -> Option<BlendQuadric> {
+    pub(crate) fn offset_quadric(&self, tol: f64) -> Option<BlendQuadric> {
         let moved = self.quadric.offset(self.offset, tol);
         matches!(moved.kind, QuadricKind::Plane | QuadricKind::Cylinder).then_some(moved)
     }
@@ -178,7 +178,7 @@ impl Support {
 
 /// A curve of centres: `origin + dir t`, or `origin + a cos t + b sin t`.
 #[derive(Debug, Clone, Copy)]
-enum Locus {
+pub(crate) enum Locus {
     Line { origin: Point3, dir: Vec3 },
     Trig { origin: Point3, a: Vec3, b: Vec3 },
 }
@@ -220,7 +220,7 @@ fn plane_section(plane: &BlendQuadric, cylinder: &BlendQuadric, radius: f64) -> 
 }
 
 /// The roots of a locus on a surface: the centres, or `None` where they are not certified.
-type Roots = Option<Vec<Point3>>;
+pub(crate) type Roots = Option<Vec<Point3>>;
 
 /// The points of `locus` on the plane or cylinder `on`, or `None` where they cannot be
 /// certified (the locus lies in it, or touches it).
@@ -228,7 +228,7 @@ type Roots = Option<Vec<Point3>>;
 /// # Errors
 ///
 /// A cancellation ([`trig_roots`]).
-fn locus_roots(k: &Kernel, locus: &Locus, on: &BlendQuadric, tol: f64) -> Result<Roots> {
+pub(crate) fn locus_roots(k: &Kernel, locus: &Locus, on: &BlendQuadric, tol: f64) -> Result<Roots> {
     Ok(match (locus, on.kind) {
         (Locus::Line { origin, dir }, QuadricKind::Plane) => {
             let slope = on.dir.dot(*dir);
@@ -371,7 +371,12 @@ fn trig_roots(k: &Kernel, h: [f64; 5]) -> Result<Option<Vec<f64>>> {
 }
 
 /// The face's plane or cylinder with its surface's normal.
-fn face_quadric(k: &Kernel, b: &Brep, face: FaceId, tol: f64) -> Result<Option<BlendQuadric>> {
+pub(crate) fn face_quadric(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    tol: f64,
+) -> Result<Option<BlendQuadric>> {
     let Some(surface) = face2::surface(b, face)? else {
         return Ok(None);
     };
@@ -425,8 +430,32 @@ fn proven_line(curve: &Curve) -> Result<Option<(Point3, Vec3)>> {
     }
 }
 
+/// The line the edge `e` lies on where that is proved ([`proven_line`]), as a point of it on
+/// the edge, at the middle of the edge's interval, and a vector along it. The point
+/// [`proven_line`] gives is the start of the curve, and an unbounded line (a straight edge
+/// of a body read from its record is one) starts at the kernel's stand-in for infinity, 3e7
+/// away for a line of scale 26: a root worked out from there loses the digits that distance
+/// takes, and the root of a line with a cylinder, which takes the difference of two squares
+/// of it, loses them twice over (9e-3 on a body 30 across). `None` for an edge without a
+/// curve or one not proved straight.
+///
+/// # Errors
+///
+/// Those of [`proven_line`] and of the curve's evaluation.
+pub(crate) fn edge_line(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<(Point3, Vec3)>> {
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None);
+    };
+    let Some((_, vector)) = proven_line(curve)? else {
+        return Ok(None);
+    };
+    let ivl = edge::interval(b, e)?;
+    let middle = curve.evaluate_point(k, 0.5 * (ivl.min() + ivl.max()))?;
+    Ok(Some((middle, vector)))
+}
+
 /// The centres of the balls that touch `rolling` at a point of the curve of `edge`, one of its
-/// face's edges: a line for an edge proved straight ([`proven_line`]), the section of a
+/// face's edges: a line for an edge proved straight ([`edge_line`]), the section of a
 /// cylinder by a plane for an edge between one of each. `None` for any other edge.
 fn edge_locus(
     k: &Kernel,
@@ -435,10 +464,10 @@ fn edge_locus(
     rolling: &Support,
     tol: f64,
 ) -> Result<Option<Locus>> {
-    let Some(curve) = edge::curve(b, e)? else {
+    if edge::curve(b, e)?.is_none() {
         return Ok(None);
-    };
-    if let Some((point, vector)) = proven_line(curve)? {
+    }
+    if let Some((point, vector)) = edge_line(k, b, e)? {
         let Ok(dir) = vector.unitize() else {
             return Ok(None);
         };
@@ -731,6 +760,28 @@ struct Walk {
     far: Section,
 }
 
+impl Walk {
+    /// Whether both rails end at one ball: the walk takes such a pair of ends as one event.
+    fn ends_at_one_ball(&self) -> bool {
+        let [(fixed, _, _), (side, _, _)] = &self.ends;
+        fixed.section == side.section
+    }
+
+    /// Whether a rail crosses a smooth edge that ends at `at` itself.
+    fn crosses_an_edge_of(&self, b: &Brep, at: VertexId) -> Result<bool> {
+        for transfer in &self.transfers {
+            let ends = [
+                edge::start_vertex(b, transfer.edge)?,
+                edge::end_vertex(b, transfer.edge)?,
+            ];
+            if ends.contains(&Some(at)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 /// The cutting plane against the ball section `section`: the signed distances of the side
 /// foot and of the fixed foot (negative on the start's side), the largest signed distance of
 /// the arc between them, and the crossings strictly between them by `tol`.
@@ -872,10 +923,11 @@ impl FilletSession<'_> {
                         Err(e) if e.is_unported_or_cancelled() => return Err(e),
                         Err(_) => Err(NoPlan::Uncertified("query failed")),
                     };
-                    // kept: a run-out wholly on the last piece (the end face meets no ball
-                    // section of a transfer)
+                    // kept: a chain run-out (the end face crosses each of the last ball
+                    // sections once, or meets none); one that crosses a section twice is not
+                    // built yet
                     if let Ok(plan) = planned {
-                        if matches!(&plan.run_out, RunOut::Chain { ks } if ks.is_empty()) {
+                        if matches!(plan.run_out, RunOut::Chain { .. }) {
                             plans.push((id, end, plan));
                         }
                     }
@@ -917,7 +969,7 @@ impl FilletSession<'_> {
         let Some(inputs) = self.rollover_inputs(id)? else {
             return Ok(Err(NoPlan::NotARound));
         };
-        if inputs.chamfer {
+        if inputs.not_circular {
             return Ok(Err(NoPlan::NotARound));
         }
         let target = &*self.objects.target;
@@ -990,29 +1042,53 @@ fn walk_sides(
     let Some(curve) = edge::curve(b, inputs.edge)? else {
         return Ok(Err(NoPlan::Class));
     };
-    let middle = curve.evaluate_point(k, edge::interval(b, inputs.edge)?.evaluate(0.5))?;
-    let end_point = crate::topology::vertex::point(b, at)?;
+    let interval = edge::interval(b, inputs.edge)?;
+    let middle = curve.evaluate_point(k, interval.evaluate(0.5))?;
+    // the direction toward the end: the straight line from the middle, then the edge's own at
+    // the far vertex and at the middle, since along a curved edge that line can point back at
+    // the far vertex. An end only the second walk reaches, or one with both rail ends at one
+    // ball, is planned where the edge ends on the smooth edge a rail crosses. Beside it the end
+    // is left to the trace, which needs no plan
+    let straight = crate::topology::vertex::point(b, at)? - middle;
+    let (far_at, sense) = if edge::start_vertex(b, inputs.edge)? == Some(at) {
+        (1.0, -1.0)
+    } else {
+        (0.0, 1.0)
+    };
+    let mut toward = [Vec3::ZERO; 2];
+    for (direction, at) in toward.iter_mut().zip([far_at, 0.5]) {
+        let values = curve.evaluate(k, interval.evaluate(at), 1, true, true)?;
+        let Some(&tangent) = values.get(1) else {
+            return Ok(Err(NoPlan::Class));
+        };
+        *direction = tangent * sense;
+    }
     let far_point = crate::topology::vertex::point(b, far_vertex)?;
     // the fixed side is a plane; where both are, each is tried as the fixed one and the side
     // that transfers decides
     let mut found: Option<Walk> = None;
     let mut why = NoPlan::FixedSupport;
-    for (fixed, side, side_index) in [(s0, s1, 1_usize), (s1, s0, 0)] {
-        if fixed.quadric.kind != QuadricKind::Plane {
-            continue;
-        }
-        match walk_from(
-            reader, fixed, side, side_index, middle, end_point, far_point,
-        )? {
-            Ok(walk) => {
-                // where both orders walk to the end neither rail transfers
-                if found.is_none() {
-                    found = Some(walk);
-                }
+    for (toward, along_the_edge) in [([straight; 2], false), (toward, true)] {
+        for (fixed, side, side_index) in [(s0, s1, 1_usize), (s1, s0, 0)] {
+            // the first walk that can give a plan is kept
+            if fixed.quadric.kind != QuadricKind::Plane || found.is_some() {
+                continue;
             }
-            Err(reason) => {
-                if why == NoPlan::FixedSupport || reason != NoPlan::Transfers {
-                    why = reason;
+            match walk_from(reader, fixed, side, side_index, middle, far_point, toward)? {
+                Ok(walk) => {
+                    // a walk without a crossing gives no plan, and can have gone the wrong way
+                    let anywhere =
+                        !along_the_edge && !walk.transfers.is_empty() && !walk.ends_at_one_ball();
+                    if anywhere || walk.crosses_an_edge_of(reader.lazy.get(), at)? {
+                        found = Some(walk);
+                    } else {
+                        why = NoPlan::Transfers;
+                    }
+                }
+                Err(reason) => {
+                    if why == NoPlan::FixedSupport || reason != NoPlan::Transfers {
+                        why = reason;
+                    }
                 }
             }
         }
@@ -1020,7 +1096,8 @@ fn walk_sides(
     Ok(found.ok_or(why))
 }
 
-/// The walk with `fixed` the fixed support and `side` the one that transfers.
+/// The walk with `fixed` the fixed support and `side` the one that transfers. The last argument
+/// is the edge's direction toward the planned end, at the far vertex and at the middle.
 #[allow(clippy::too_many_lines)]
 fn walk_from(
     reader: &mut Reader<'_, '_>,
@@ -1028,8 +1105,8 @@ fn walk_from(
     side: &Support,
     side_index: usize,
     middle: Point3,
-    end_point: Point3,
     far_point: Point3,
+    [far_toward, middle_toward]: [Vec3; 2],
 ) -> Result<std::result::Result<Walk, NoPlan>> {
     let tol = reader.tol;
     let Some(fixed_offset) = fixed.offset_quadric(tol) else {
@@ -1070,8 +1147,8 @@ fn walk_from(
     let Some((start, from_far)) = chosen else {
         return Ok(Err(NoPlan::Uncertified("start feet")));
     };
-    let Some(mut spine) = spine_through(&fixed_offset, &side_offset, start, end_point - middle)
-    else {
+    let toward = if from_far { far_toward } else { middle_toward };
+    let Some(mut spine) = spine_through(&fixed_offset, &side_offset, start, toward) else {
         return Ok(Err(NoPlan::FixedSupport));
     };
     let section_at = |centre: Point3, spine: &Spine, side: &Support, station: f64| {
@@ -1191,15 +1268,25 @@ fn walk_from(
             return Ok(Err(NoPlan::Uncertified("u4@1050")));
         };
         // certified order: nothing else within the tolerance of the first, the first not
-        // within it of the entry, and strictly inside its edge
-        let crowded = list
+        // within it of the entry, and strictly inside its edge. The one pair allowed is both
+        // rails ending on sharp edges at one ball, as where the supports meet the end face at
+        // equal angles: neither end depends on the other
+        let mut crowd = list
             .iter()
             .skip(1)
-            .any(|c| c.centre.distance(next.centre) <= tol);
-        if crowded {
-            return Ok(Err(NoPlan::Uncertified("two events within the tolerance")));
-        }
-        if !next.clean {
+            .filter(|c| c.centre.distance(next.centre) <= tol);
+        let with = match (crowd.next().copied(), crowd.next()) {
+            (None, _) => None,
+            (Some(c), None)
+                if c.walker != next.walker
+                    && !reader.smooth(next.edge, next.edge_param)?.0
+                    && !reader.smooth(c.edge, c.edge_param)?.0 =>
+            {
+                Some(c)
+            }
+            _ => return Ok(Err(NoPlan::Uncertified("two events within the tolerance"))),
+        };
+        if !next.clean || with.is_some_and(|c| !c.clean) {
             return Ok(Err(NoPlan::Uncertified("event at an end of its edge")));
         }
         if next.centre.distance(entry) <= tol {
@@ -1278,6 +1365,22 @@ fn walk_from(
             };
             if let Some(slot) = ends.get_mut(next.walker) {
                 *slot = Some((event, beyond, transfers.len()));
+            }
+            if let Some(c) = with {
+                let faces = edge::faces(b, c.edge, None)?;
+                let (&[f0, f1], true) = (faces.as_slice(), other_face != rolling_face) else {
+                    return Ok(Err(NoPlan::Uncertified("the edge of a rail's end")));
+                };
+                let event = EndEvent {
+                    side: 1_usize.saturating_sub(event.side),
+                    edge: c.edge,
+                    edge_param: c.edge_param,
+                    section,
+                };
+                if let Some(slot) = ends.get_mut(c.walker) {
+                    let across = if f0 == other_face { f1 } else { f0 };
+                    *slot = Some((event, across, transfers.len()));
+                }
             }
             entry = next.centre;
             entry_edge = Some(next.edge);

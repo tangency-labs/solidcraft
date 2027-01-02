@@ -28,6 +28,7 @@ pub const fn no_room_class(reason: NoRoomReason) -> ErrorKind {
         // a weld bead larger than its faces take: the error names the size that builds
         R::BeadCutsFace => ErrorKind::FilletTooLarge,
         R::BreaksThrough => ErrorKind::BreaksThrough,
+        R::ChamferOffsetsUnavailable => ErrorKind::ChamferOffsetFolds,
         R::CliffBoundaryBranches => ErrorKind::CliffOverflowShape,
         R::CliffBoundaryClosed => ErrorKind::CliffOverflowShape,
         R::CliffBoundaryLeavesAlongNoSideEdge => ErrorKind::CliffOverflowShape,
@@ -36,6 +37,7 @@ pub const fn no_room_class(reason: NoRoomReason) -> ErrorKind {
         R::CliffEndFaceNotPlanar => ErrorKind::CliffEndFaceNotPlanar,
         R::CliffEndNotCut => ErrorKind::CliffOverflowShape,
         R::CliffLawNotHeld => ErrorKind::CliffOverflowShape,
+        R::CliffSectionEndNotCut => ErrorKind::CliffOverflowShape,
         R::CliffSubtractionLeavesNoSolid => ErrorKind::CliffSubtractionLeavesNoSolid,
         R::ConcaveOverflow => ErrorKind::RailLeavesFace,
         R::CornersTakeWholeEdge => ErrorKind::CornersTakeWholeEdge,
@@ -67,6 +69,7 @@ pub const fn no_room_class(reason: NoRoomReason) -> ErrorKind {
         R::RailLeavesFace => ErrorKind::RailLeavesFace,
         R::RailPastAxis => ErrorKind::RailPastAxis,
         R::RailRunsPastFaceIntoMaterial => ErrorKind::RunsIntoMaterial,
+        R::RailRunsPastUnboundedFace => ErrorKind::RunsIntoMaterial,
         R::RoundIntoMaterial => ErrorKind::RunsIntoMaterial,
         R::StripBelowResolution => ErrorKind::StripBelowResolution,
         R::TangentContinuationEndUnsupported => ErrorKind::TangentContinuationEnd,
@@ -102,6 +105,8 @@ pub enum NoRoomReason {
     /// it through an inner face: the blend would break through a wall into the hollow
     /// behind (a round on a wall thinner than it reaches; not the fork's, WR-707, #2299).
     BreaksThrough,
+    /// Both chamfer feet exist, but their normals give no usable pair of offsets.
+    ChamferOffsetsUnavailable,
     /// A cliff overflow's fillet boundary branches on a face (WR-631).
     CliffBoundaryBranches,
     /// A cliff overflow's fillet boundary closes on one face (WR-631).
@@ -122,6 +127,9 @@ pub enum NoRoomReason {
     /// A variable round of a cliff overflow, traced on its faces' continuations, does not
     /// hold its radius law (the fork's `sm_HoldsItsLaw`, WR-631).
     CliffLawNotHeld,
+    /// The plane of a section end does not cut a blend that overflows there in a single edge: the
+    /// size noted is the one at which the blend stays on its faces (not the fork's, #10843).
+    CliffSectionEndNotCut,
     /// Subtracting a cliff overflow's removal region from a manifold solid left no manifold
     /// solid (an empty or open body; not the fork's, WR-631 addendum).
     CliffSubtractionLeavesNoSolid,
@@ -236,6 +244,10 @@ pub enum NoRoomReason {
     /// face cannot be carried on to it (the fork's `sm_Extend`, tangency-labs/smlib@99e57b8,
     /// 2d4b154 and bc8c44d; WR-695); the error's comment names which case.
     RailRunsPastFaceIntoMaterial,
+    /// [`Self::RailRunsPastFaceIntoMaterial`] where no boundary of that face limits the rail (a
+    /// slab ending in a ball, the rail past the sphere): the size noted is the one at which the
+    /// blends stay on all their faces (not the fork's, #10843).
+    RailRunsPastUnboundedFace,
     /// A round or curvature-continuous blend whose rail leaves its face into the body's
     /// material, beyond a wall (WR-631).
     RoundIntoMaterial,

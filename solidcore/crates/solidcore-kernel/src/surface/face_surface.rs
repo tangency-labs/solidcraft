@@ -711,7 +711,8 @@ pub fn record_face(k: &Kernel, s: &Surface, uv_domain: &Extent2d) -> Result<Reco
 }
 
 /// The record's label of an analytic support: its own numbers, frame copied (no cross
-/// product), angles in radians.
+/// product), angles in radians. The recognizers have no cylinder of their own: they give one
+/// back as a cone of no angle, and here it gets its name.
 fn support_record(support: AnalyticSupport) -> Result<Record> {
     use crate::geom::axis2_placement::Axis2Placement;
     let frame = |p: &Axis2Placement| {
@@ -723,7 +724,12 @@ fn support_record(support: AnalyticSupport) -> Result<Record> {
         }
     };
     Ok(match support {
-        AnalyticSupport::Cylinder { placement, radius } => Record::Cylinder {
+        AnalyticSupport::Cylinder { placement, radius }
+        | AnalyticSupport::Cone {
+            placement,
+            base_radius: radius,
+            semi_angle_deg: 0.0,
+        } => Record::Cylinder {
             frame: frame(&placement),
             radius,
         },

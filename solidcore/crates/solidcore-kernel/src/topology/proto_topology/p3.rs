@@ -16,6 +16,11 @@
 //! | [`ProtoTopologyManager::resolve_overlapping_proto_edges`] | `SmProtoTopologyManager::ResolveOverlappingProtoEdges` |
 //!
 //! Deviations:
+//! - **Consistent corner gluing**: the usual gluing runs first. After a complete Boolean
+//!   refusal, a later reading can keep corners apart only with distinct parallel wall
+//!   supports. Alongside boundaries on a common face require their far corners to be
+//!   joined too; dependencies are resolved together. Nearby crossings alone prove no
+//!   wall and cannot authorize separation (tangency-labs/solidcraft#39970).
 //! - **Vertices placed by their best certified edge crossing** (not upstream, WR-410,
 //!   tangency-labs/solidcore#1059, the default since its flag was retired;
 //!   the SolidCraft fork's `FindOrCreateProtoEdge` change): after each end's proto vertex,
@@ -148,6 +153,8 @@
 //!   topology, offset and fillet intersector units, four calls replace a group, one
 //!   each.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::curve::curve::p2::Curve;
 use crate::curve::curve::p6::is_measurable_box;
 use crate::curve::curve::p8::CurveIntersectOptions;
@@ -157,10 +164,10 @@ use crate::error::topology::TopologyFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
-use crate::geom::geom_utility::p1::{circle_coplanar_circle_intersect_in_contact, CircleCircle};
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
 use crate::geom::tol::{coincidence_reach_3d, contact_tol_3d, xsect_tol_3d_from_zones, zone_tol3d};
+use crate::intersect::curve_class::p3::curve_runs_along_strictly;
 use crate::intersect::curve_class::p5::ExtractOptions;
 use crate::intersect::curve_class::{ClassificationInit, CurveClassification, CurveInterval};
 use crate::intersect::point_class::{
@@ -168,13 +175,14 @@ use crate::intersect::point_class::{
     PointClassification,
 };
 use crate::kernel::Kernel;
-use crate::math::{max2, min2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
+use crate::math::{max2, min2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::knots::Side;
 use crate::query::face::p2 as face_p2;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::p6::COINCIDENT_TANGENT_SINE;
+use crate::topology::VertexId;
 
 use super::p1::proto::{are_connected, can_imprint, find_position_from_pcs, topo_dimension};
 use super::p1::DeclaredContact;
@@ -2611,6 +2619,206 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         Ok(own)
     }
 
+    /// Read the proposed corner identifications before either operand is edited. A short
+    /// chain may collapse to a corner, but two boundaries leaving it alongside each other
+    /// on a common face must end at another identified corner. Otherwise the identification
+    /// makes a partial coincidence, rather than removing a redundant split.
+    ///
+    /// Record those dependencies first, then remove inconsistent corners to a fixed point.
+    /// This is the greatest subset satisfying all dependencies, independent of vertex,
+    /// definition and operand visitation order. Cycles with no inconsistent end survive.
+    /// A later reading may separate that subset only where distinct plane supports prove
+    /// the walls apart; unresolved curved continuations leave the original refusal intact.
+    fn inconsistent_glue_corners(
+        &self,
+        k: &Kernel,
+        geometry: &impl ProtoBrep<O>,
+    ) -> Result<Vec<ProtoVertexId>> {
+        let mut dependencies = Vec::new();
+        let mut unproved = Vec::new();
+        for which in [1, 2] {
+            // Only a corner of two or more vertices can depend on another, or be one that
+            // is depended on. The rest are left out, so a B-rep without any costs one pass.
+            let mut corners: Vec<(ProtoVertexId, Vec<Vec<VertexId>>)> = Vec::new();
+            let mut corners_at: BTreeMap<VertexId, Vec<usize>> = BTreeMap::new();
+            for &pv in self.proto_vertices() {
+                let definitions = self
+                    .proto_vertex(pv)
+                    .ok_or(dangling("proto vertex is deleted"))?
+                    .vertex_definitions();
+                if definitions.len() < 2 {
+                    continue;
+                }
+                let mut snaps = Vec::new();
+                let mut owner = None;
+                let mut groups: Vec<Vec<VertexId>> = Vec::new();
+                for &vd in definitions {
+                    let v = self
+                        .vertex_def(vd)
+                        .ok_or(dangling("vertex definition is deleted"))?
+                        .final_vertex(which);
+                    let snap = match v.and_then(|v| geometry.topology_entity(v)) {
+                        Some((b, EntityRef::Vertex(id))) => {
+                            owner = Some(b);
+                            Some((id, b.vertex(id)?.point))
+                        }
+                        _ => None,
+                    };
+                    snaps.push(snap);
+                }
+                if let Some(b) = owner {
+                    // Any definition may be listed first. Check each possible root with
+                    // the same chain rule the edit uses, without moving a native vertex.
+                    for root in 0..snaps.len() {
+                        let ordered: Vec<_> = snaps
+                            .iter()
+                            .skip(root)
+                            .chain(snaps.iter().take(root))
+                            .copied()
+                            .collect();
+                        let (_, depths) = glue_chain(&ordered, |a, c| {
+                            Ok(b.vertex(a)?.tolerance + b.vertex(c)?.tolerance)
+                        })?;
+                        let mut vertices = Vec::new();
+                        for (snap, depth) in ordered.into_iter().zip(depths) {
+                            if depth == usize::MAX {
+                                continue;
+                            }
+                            if let Some((v, _)) = snap.filter(|(v, _)| !vertices.contains(v)) {
+                                vertices.push(v);
+                            }
+                        }
+                        vertices.sort_unstable();
+                        if !groups.contains(&vertices) {
+                            groups.push(vertices);
+                        }
+                    }
+                }
+                if groups.iter().any(|vertices| vertices.len() > 1) {
+                    if let Some(first) = groups.first() {
+                        for &v in first {
+                            corners_at.entry(v).or_default().push(corners.len());
+                        }
+                    }
+                    corners.push((pv, groups));
+                }
+            }
+            if corners.is_empty() {
+                continue;
+            }
+            // The same points on the other operand. An edge cut into this one lies on two
+            // pieces of one face here; the wall that cut it is a face there.
+            let mut mates: BTreeMap<VertexId, Vec<O>> = BTreeMap::new();
+            for &pv in self.proto_vertices() {
+                for &vd in self
+                    .proto_vertex(pv)
+                    .ok_or(dangling("proto vertex is deleted"))?
+                    .vertex_definitions()
+                {
+                    let def = self
+                        .vertex_def(vd)
+                        .ok_or(dangling("vertex definition is deleted"))?;
+                    if let (Some(own), Some(mate)) =
+                        (def.final_vertex(which), def.final_vertex(3 - which))
+                    {
+                        if let Some((_, EntityRef::Vertex(id))) = geometry.topology_entity(own) {
+                            mates.entry(id).or_default().push(mate);
+                        }
+                    }
+                }
+            }
+            for (pv, vertices) in corners
+                .iter()
+                .flat_map(|(pv, groups)| groups.iter().map(|vertices| (*pv, vertices)))
+            {
+                // The handles of this operand resolve into the same B-rep. Resolve it
+                // through a definition, rather than keeping references across any edits.
+                let Some(b) = self
+                    .proto_vertex(pv)
+                    .into_iter()
+                    .flat_map(super::p1::proto::ProtoVertex::vertex_definitions)
+                    .filter_map(|&vd| self.vertex_def(vd)?.final_vertex(which))
+                    .find_map(|v| geometry.topology_entity(v).map(|(b, _)| b))
+                else {
+                    continue;
+                };
+                for (i, &a) in vertices.iter().enumerate() {
+                    for &c in vertices.iter().skip(i + 1) {
+                        let reach = 2.0 * (b.vertex(a)?.tolerance + b.vertex(c)?.tolerance);
+                        if b.vertex(a)?.point.distance(b.vertex(c)?.point) > reach {
+                            continue;
+                        }
+                        for ea in crate::topology::vertex::edges(b, a, None)? {
+                            let Some(va) = crate::topology::edge::other_vertex(b, ea, Some(a))?
+                            else {
+                                continue;
+                            };
+                            // An edge inside this corner's chain is squeezed, not a
+                            // continuation of the corner into the rest of a face.
+                            if vertices.contains(&va) {
+                                continue;
+                            }
+                            let faces = crate::topology::edge::faces(b, ea, None)?;
+                            for ec in crate::topology::vertex::edges(b, c, None)? {
+                                let Some(vc) = crate::topology::edge::other_vertex(b, ec, Some(c))?
+                                else {
+                                    continue;
+                                };
+                                if va == vc || vertices.contains(&vc) {
+                                    continue;
+                                }
+                                let other_faces = crate::topology::edge::faces(b, ec, None)?;
+                                if !faces.iter().any(|f| other_faces.contains(f))
+                                    || !boundaries_run_together(k, b, (ea, a), (ec, c), reach)?
+                                {
+                                    continue;
+                                }
+                                // Near continuations alone can be the two crossings of
+                                // one curved wall. Keeping those apart can split connected
+                                // material without changing its volume. Require distinct
+                                // parallel supports for the walls leaving the common face.
+                                let mut wall = false;
+                                for &fa in faces.iter().filter(|f| !other_faces.contains(f)) {
+                                    for &fc in other_faces.iter().filter(|f| !faces.contains(f)) {
+                                        wall |= crate::topology::edge::separate_plane_supports(
+                                            b, fa, fc,
+                                        )?;
+                                    }
+                                }
+                                if !wall {
+                                    wall = separate_mate_walls(geometry, &mates, (a, va), (c, vc))?;
+                                }
+                                if !wall && !unproved.contains(&pv) {
+                                    unproved.push(pv);
+                                }
+                                // Both ends must be in every group of a corner, so in its
+                                // first one, which is the one it is found by.
+                                let next: Vec<ProtoVertexId> = corners_at
+                                    .get(&va)
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|&at| corners.get(at))
+                                    .filter(|(_, groups)| {
+                                        groups.iter().all(|vs| vs.contains(&va) && vs.contains(&vc))
+                                    })
+                                    .map(|&(candidate, _)| candidate)
+                                    .collect();
+                                dependencies.push((pv, next));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let separate = separate_glue_corners(&dependencies);
+        // The dependency closure is one construction. Do not apply just its proved
+        // portion: its other corners may depend on one of the unproved separations.
+        if separate.iter().any(|pv| unproved.contains(pv)) {
+            return Ok(Vec::new());
+        }
+        Ok(separate)
+    }
+
     /// `SmProtoTopologyManager::GlueCoincidentBrepVertices()`: glues the final
     /// vertices of the vertex definitions of each proto vertex, squeezing or deleting
     /// the short edges between them, and drops the definitions that referred to what
@@ -2632,6 +2840,14 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // statuses SMLib drops, passed on as the fork does (bcc6f01)
         let mut deleted_curves: Vec<O> = Vec::new();
         let pvs: Vec<ProtoVertexId> = self.proto_vertices().to_vec();
+        // Main's gluing always gets the first try. In particular, separate definitions of
+        // two nearby crossings can be the one corner that keeps the result connected.
+        // Do not even query continuations in that try: the query spends fuel and fills caches.
+        let separate = if k.contact_readings().glue_corners().separates() {
+            self.inconsistent_glue_corners(k, &*brep)?
+        } else {
+            Vec::new()
+        };
 
         // We need to check whether these are in any other ProtoVertices, ProtoEdges, or
         // ProtoFaces:
@@ -2688,6 +2904,14 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             if num_vds < 2 {
                 continue;
             }
+            k.contact_readings().glue_corners().note_group();
+            // Only after the whole first Boolean was refused, keep this inconsistent
+            // corner's definitions and both operands intact. Squeezing only one side
+            // would still identify the separate walls later.
+            if separate.contains(&pv) {
+                k.contact_readings().glue_corners().note_separate();
+                continue;
+            }
 
             let [own1, own2] = self.own_final_vertices(&vds)?;
 
@@ -2741,59 +2965,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     };
                     snaps.push(entry);
                 }
-                if let Some((v0, p0)) = snaps.first().copied().flatten() {
-                    if let Some(slot) = hop_depth.get_mut(side_idx).and_then(|row| row.get_mut(0)) {
-                        *slot = 0;
-                    }
-                    let mut queue = std::collections::VecDeque::new();
-                    queue.push_back(0_usize);
-                    while let Some(cur) = queue.pop_front() {
-                        let Some((vc, pc)) = snaps.get(cur).copied().flatten() else {
-                            continue;
-                        };
-                        let cur_depth = hop_depth
-                            .get(side_idx)
-                            .and_then(|row| row.get(cur))
-                            .copied()
-                            .unwrap_or(usize::MAX);
-                        let next_depth = cur_depth.saturating_add(1);
-                        for (cand, snap) in snaps.iter().enumerate() {
-                            if hop_depth
-                                .get(side_idx)
-                                .and_then(|row| row.get(cand))
-                                .copied()
-                                .unwrap_or(usize::MAX)
-                                != usize::MAX
-                            {
-                                continue;
-                            }
-                            let Some((vn, pn)) = *snap else {
-                                continue;
-                            };
-                            let pair_xs = xsect_tol(brep, vc, vn)?;
-                            let round_slack = EFF_ZERO * (1.0 + pc.length().max(pn.length()));
-                            if pc.distance(pn) <= pair_xs + round_slack {
-                                let span_from_0 = p0.distance(pn);
-                                let root_xs = xsect_tol(brep, v0, vn)?;
-                                let root_slack = EFF_ZERO * (1.0 + p0.length().max(pn.length()));
-                                if span_from_0 <= 2.0 * root_xs + root_slack {
-                                    if let Some(slot) = hop_depth
-                                        .get_mut(side_idx)
-                                        .and_then(|row| row.get_mut(cand))
-                                    {
-                                        *slot = next_depth;
-                                    }
-                                    if let Some(slot) = chain_span
-                                        .get_mut(side_idx)
-                                        .and_then(|row| row.get_mut(cand))
-                                    {
-                                        *slot = Some(span_from_0);
-                                    }
-                                    queue.push_back(cand);
-                                }
-                            }
-                        }
-                    }
+                let (spans, depths) = glue_chain(&snaps, |a, b| xsect_tol(brep, a, b))?;
+                if let Some(row) = chain_span.get_mut(side_idx) {
+                    *row = spans;
+                }
+                if let Some(row) = hop_depth.get_mut(side_idx) {
+                    *row = depths;
                 }
             }
             let final_of = |s: &Self, vd: VertexDefId, which: i32| -> Result<Option<O>> {
@@ -3278,7 +3455,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 // down after a removal, so how many of such definitions went hung on how the
                 // proto faces had been split (`update_faces` no longer splits them).
                 let mut coinc: Vec<ProtoEdgeId> = Vec::new();
-                let mut seen = std::collections::BTreeSet::new();
+                let mut seen = BTreeSet::new();
                 for &this_pf in self.proto_faces() {
                     let listed = self
                         .proto_face(this_pf)
@@ -3980,6 +4157,282 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         }
         Ok(inside)
     }
+
+    /// Not upstream (tangency-labs/solidcraft#41733): deletes every proto edge that says once
+    /// more, as a curve of the faces beside them, what two edges that coincide say already
+    /// ([`Self::is_beside_coincident_edges`]). Returns the curves deleted. Where the kernel's
+    /// readings keep such curves they stay, and that there were some is noted
+    /// ([`crate::kernel::ContactReadings::without_lines_beside`]): most booleans build with them,
+    /// and only one that fails is done again without.
+    ///
+    /// Two edges that follow each other to within their tolerances are one edge over the whole
+    /// stretch they share. The crossing of the one's face with the face beside the other runs
+    /// there too, but no closer to an edge than its face does. Where the gaps come near the
+    /// tolerance (a tool swept along a pocket's curved rim ran up to 7.6e-6 beside it, and its
+    /// wall met the pocket's floor up to 2.5e-5 beside the rim) that crossing leaves the
+    /// tolerance of one edge, or of both, for a stretch in the middle, and is then a curve in a
+    /// face. Imprinted, it splits both edges at its ends and is related to one part of the edge
+    /// that the whole one is related to. Such a curve ends on the two edges and meets no other,
+    /// or only others like it: one that another curve reaches is part of the intersection.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a deleted object; [`SolidError::Cancelled`]; those of
+    /// the closest point that are unported.
+    pub(crate) fn drop_curves_beside_coincident_edges(
+        &mut self,
+        k: &Kernel,
+        geometry: &impl ProtoBrep<O>,
+    ) -> Result<Vec<O>> {
+        let mut coincident: Vec<EdgeDefId> = Vec::new();
+        for &pe in self.proto_edges() {
+            let e = self
+                .proto_edge(pe)
+                .ok_or(dangling("proto edge is deleted"))?;
+            for &ed in e.edge_definitions() {
+                let d = self
+                    .edge_def(ed)
+                    .ok_or(dangling("edge definition is deleted"))?;
+                if edge_pair(d.src_topo(1), d.src_topo(2)).is_some() {
+                    coincident.push(ed);
+                }
+            }
+        }
+        let mut beside = Vec::new();
+        if !coincident.is_empty() {
+            for &pe in self.proto_edges() {
+                k.check_cancelled(
+                    "topology::proto_topology::p3::drop_curves_beside_coincident_edges",
+                )?;
+                if self.is_beside_coincident_edges(k, geometry, pe, &coincident)? {
+                    beside.push(pe);
+                }
+            }
+        }
+        let beside = self.reached_by_no_other(k, beside)?;
+        let mut deleted_curves = Vec::new();
+        if beside.is_empty() {
+            return Ok(deleted_curves);
+        }
+        if k.contact_readings().drops_lines_beside() {
+            self.take_out_proto_edges(&beside, &mut deleted_curves)?;
+        } else {
+            k.contact_readings().note_line_beside();
+        }
+        Ok(deleted_curves)
+    }
+
+    /// Those of `candidates`, in their order, that no other proto edge reaches: at both ends of
+    /// each only others of the result meet it. One that meets a proto edge which stays is part
+    /// of the intersection and stays too, and so on along a chain.
+    ///
+    /// Each proto vertex where one stays is gone through once, so the work grows with the proto
+    /// edges at the candidates' ends and not with the length of a chain.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a deleted object; [`SolidError::Cancelled`].
+    fn reached_by_no_other(
+        &self,
+        k: &Kernel,
+        mut candidates: Vec<ProtoEdgeId>,
+    ) -> Result<Vec<ProtoEdgeId>> {
+        const OP_REACHED: &str = "topology::proto_topology::p3::reached_by_no_other";
+        let ends = |pe: ProtoEdgeId| -> Result<[ProtoVertexId; 2]> {
+            let e = self
+                .proto_edge(pe)
+                .ok_or(dangling("proto edge is deleted"))?;
+            let end = |pv: Option<ProtoVertexId>| pv.ok_or(dangling("proto edge has no end"));
+            Ok([end(e.start_proto_vertex())?, end(e.end_proto_vertex())?])
+        };
+        let edges_at = |pv: ProtoVertexId| -> Result<&[ProtoEdgeId]> {
+            Ok(self
+                .proto_vertex(pv)
+                .ok_or(dangling("proto vertex is deleted"))?
+                .proto_edges())
+        };
+        let mut left: BTreeSet<ProtoEdgeId> = candidates.iter().copied().collect();
+        // the proto vertices where a proto edge stays, each taken up once
+        let mut stays_at: BTreeSet<ProtoVertexId> = BTreeSet::new();
+        let mut seen: BTreeSet<ProtoVertexId> = BTreeSet::new();
+        let mut pending = Vec::new();
+        for &pe in &candidates {
+            k.check_cancelled(OP_REACHED)?;
+            for pv in ends(pe)? {
+                if seen.insert(pv)
+                    && edges_at(pv)?.iter().any(|other| !left.contains(other))
+                    && stays_at.insert(pv)
+                {
+                    pending.push(pv);
+                }
+            }
+        }
+        while let Some(pv) = pending.pop() {
+            k.check_cancelled(OP_REACHED)?;
+            for pe in edges_at(pv)? {
+                if left.remove(pe) {
+                    pending.extend(ends(*pe)?.into_iter().filter(|&pv| stays_at.insert(pv)));
+                }
+            }
+        }
+        candidates.retain(|pe| left.contains(pe));
+        Ok(candidates)
+    }
+
+    /// Whether `pe` runs beside two coincident edges, one of each B-rep: every definition of it
+    /// is in a face of one B-rep at least; every point its ends stand for is on one of the two
+    /// edges and on the other or in a face, one of them on both; and the curve of every
+    /// definition of it is proved within the two edges' tolerances, taken twice (the curve is
+    /// within the tolerance of the one, and that one of the other), over its whole length, of
+    /// the curve one of the definitions `coincident` says the two edges share, between its ends
+    /// ([`runs_beside`], [`Self::drop_curves_beside_coincident_edges`]).
+    fn is_beside_coincident_edges(
+        &self,
+        k: &Kernel,
+        geometry: &impl ProtoBrep<O>,
+        pe: ProtoEdgeId,
+        coincident: &[EdgeDefId],
+    ) -> Result<bool> {
+        let e = self
+            .proto_edge(pe)
+            .ok_or(dangling("proto edge is deleted"))?;
+        let (Some(start), Some(end)) = (e.start_proto_vertex(), e.end_proto_vertex()) else {
+            return Ok(false);
+        };
+        if e.edge_definitions().is_empty() {
+            return Ok(false);
+        }
+        for &ed in e.edge_definitions() {
+            let d = self
+                .edge_def(ed)
+                .ok_or(dangling("edge definition is deleted"))?;
+            if [1, 2]
+                .into_iter()
+                .all(|w| as_kind(d.src_topo(w), ClassObjectKind::Face).is_none())
+            {
+                return Ok(false);
+            }
+        }
+        // the points the ends stand for
+        let mut places: Vec<(Option<O>, Option<O>)> = Vec::new();
+        for pv in [start, end] {
+            let v = self
+                .proto_vertex(pv)
+                .ok_or(dangling("proto vertex is deleted"))?;
+            for &vd in v.vertex_definitions() {
+                let d = self
+                    .vertex_def(vd)
+                    .ok_or(dangling("vertex definition is deleted"))?;
+                places.push((d.src_topo(1), d.src_topo(2)));
+            }
+        }
+        let Some((edge1, edge2)) = places.iter().find_map(|&(a, b)| edge_pair(a, b)) else {
+            return Ok(false);
+        };
+        let on_or_in = |at: Option<O>, edge: O| {
+            as_topology(at) == Some(edge) || as_kind(at, ClassObjectKind::Face).is_some()
+        };
+        if !places.iter().all(|&(a, b)| {
+            on_or_in(a, edge1)
+                && on_or_in(b, edge2)
+                && (as_topology(a) == Some(edge1) || as_topology(b) == Some(edge2))
+        }) {
+            return Ok(false);
+        }
+        let near = self.raw_tolerance();
+        for &shared in coincident {
+            let d = self
+                .edge_def(shared)
+                .ok_or(dangling("edge definition is deleted"))?;
+            if edge_pair(d.src_topo(1), d.src_topo(2)) != Some((edge1, edge2)) {
+                continue;
+            }
+            let reach = 2.0 * xsect_tol(geometry, edge1, edge2)?;
+            let curve = curve_of(geometry, d.xsect_curve_3d())?;
+            let over = d.xsect_interval();
+            let mut beside = true;
+            for &ed in e.edge_definitions() {
+                let own = self
+                    .edge_def(ed)
+                    .ok_or(dangling("edge definition is deleted"))?;
+                beside = beside
+                    && runs_beside(
+                        k,
+                        (
+                            curve_of(geometry, own.xsect_curve_3d())?,
+                            &own.xsect_interval(),
+                        ),
+                        (curve, &over),
+                        reach,
+                        near,
+                    )?;
+            }
+            if beside {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// The two edges `a` and `b` name, one of each B-rep; `None` unless both are edges.
+fn edge_pair<O: ClassObject>(a: Option<O>, b: Option<O>) -> Option<(O, O)> {
+    as_kind(a, ClassObjectKind::Edge).zip(as_kind(b, ClassObjectKind::Edge))
+}
+
+/// Whether the whole of `curve` over its interval is proved within `reach` of a stretch of
+/// `other` over its interval, the one between the points closest to the curve's two ends:
+/// [`curve_runs_along_strictly`], a bound from control points with their rounding, never samples.
+/// A curve too far away, or one the bound cannot settle, is not beside. A point within `near` of
+/// an end of `other` is that end.
+///
+/// # Errors
+///
+/// Those of the evaluations; those of the closest point that are unported or cancelled.
+fn runs_beside(
+    k: &Kernel,
+    (curve, interval): (&Curve, &Extent1d),
+    (other, over): (&Curve, &Extent1d),
+    reach: f64,
+    near: f64,
+) -> Result<bool> {
+    let mut stretch = [0.0; 2];
+    for (at, end) in stretch.iter_mut().zip([interval.min(), interval.max()]) {
+        let p = curve.evaluate_point(k, end)?;
+        match closest_on(k, other, over, p, near)? {
+            Some((t, gap)) if gap <= reach && over.contains_value(t, -EFF_ZERO) => *at = t,
+            _ => return Ok(false),
+        }
+    }
+    let [a, b] = stretch;
+    if a == b {
+        return Ok(false);
+    }
+    let stretch = Extent1d::from_min_max(min2(a, b), max2(a, b));
+    match curve_runs_along_strictly(k, curve, interval, other, &stretch, reach) {
+        Err(e) if !e.is_unported_or_cancelled() => Ok(false),
+        settled => settled,
+    }
+}
+
+/// The parameter of the point of `curve` over `over` closest to `p`, and its distance; `None`
+/// where the search finds none. A point within `tol` of an end of `over` is that end.
+///
+/// # Errors
+///
+/// Those of the search that are unported or cancelled.
+fn closest_on(
+    k: &Kernel,
+    curve: &Curve,
+    over: &Extent1d,
+    p: Point3,
+    tol: f64,
+) -> Result<Option<(f64, f64)>> {
+    match curve.drop_point(k, over, p, None, tol, None, SolverOperation::Minimize) {
+        Ok(at) => Ok(Some((at.parameter, at.distance))),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// The dimension `sm_TopoDimension` returns, as the `ULONG` upstream stores it
@@ -4020,6 +4473,188 @@ fn xsect_tol<O: Copy>(brep: &impl ProtoBrep<O>, v1: O, v2: O) -> Result<f64> {
         .topology_tolerance(v2)
         .ok_or(dangling("vertex is unknown"))?;
     Ok(t1 + t2)
+}
+
+/// Whether two boundaries, each given by its two ends, lie on faces of the other operand
+/// whose exact plane supports have no common point. A face counts for a boundary only if it
+/// has both of its ends. `mates` are the ends' vertices on that operand.
+fn separate_mate_walls<O: Copy>(
+    geometry: &impl ProtoBrep<O>,
+    mates: &BTreeMap<VertexId, Vec<O>>,
+    (a, far_a): (VertexId, VertexId),
+    (c, far_c): (VertexId, VertexId),
+) -> Result<bool> {
+    let faces_at = |v: VertexId| -> Result<Vec<crate::topology::FaceId>> {
+        let mut faces = Vec::new();
+        for &mate in mates.get(&v).into_iter().flatten() {
+            if let Some((b, EntityRef::Vertex(id))) = geometry.topology_entity(mate) {
+                faces.extend(crate::topology::vertex::faces(b, id)?);
+            }
+        }
+        Ok(faces)
+    };
+    let along = |near: VertexId, far: VertexId| -> Result<Vec<crate::topology::FaceId>> {
+        let far = faces_at(far)?;
+        let mut faces = faces_at(near)?;
+        faces.retain(|f| far.contains(f));
+        Ok(faces)
+    };
+    let Some(b) = mates
+        .get(&a)
+        .into_iter()
+        .flatten()
+        .find_map(|&mate| geometry.topology_entity(mate).map(|(b, _)| b))
+    else {
+        return Ok(false);
+    };
+    let others = along(c, far_c)?;
+    for fa in along(a, far_a)? {
+        for &fc in &others {
+            if crate::topology::edge::separate_plane_supports(b, fa, fc)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Greatest set of consistent corners. Each row requires at least one of its far-corner
+/// alternatives to survive; a corner must satisfy every row naming it. An empty list
+/// is an unjoinable far end. Evaluate each round from the previous round's immutable set.
+fn separate_glue_corners(
+    dependencies: &[(ProtoVertexId, Vec<ProtoVertexId>)],
+) -> Vec<ProtoVertexId> {
+    let mut separate = Vec::new();
+    loop {
+        let mut added = Vec::new();
+        for (pv, next) in dependencies {
+            if next.iter().all(|next| separate.contains(next))
+                && !separate.contains(pv)
+                && !added.contains(pv)
+            {
+                added.push(*pv);
+            }
+        }
+        if added.is_empty() {
+            return separate;
+        }
+        separate.extend(added);
+    }
+}
+
+/// The pre-glue connected component of the first definition, in hop order. Preserve
+/// the existing pair tolerance, rounding allowance and twice-xs cap for all callers.
+fn glue_chain<O: Copy>(
+    snaps: &[Option<(O, Point3)>],
+    xs: impl Fn(O, O) -> Result<f64>,
+) -> Result<(Vec<Option<f64>>, Vec<usize>)> {
+    let mut spans = vec![None; snaps.len()];
+    let mut depths = vec![usize::MAX; snaps.len()];
+    if let Some((v0, p0)) = snaps.first().copied().flatten() {
+        if let Some(slot) = depths.first_mut() {
+            *slot = 0;
+        }
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(0_usize);
+        while let Some(cur) = queue.pop_front() {
+            let Some((vc, pc)) = snaps.get(cur).copied().flatten() else {
+                continue;
+            };
+            let next_depth = depths
+                .get(cur)
+                .copied()
+                .unwrap_or(usize::MAX)
+                .saturating_add(1);
+            for (cand, snap) in snaps.iter().enumerate() {
+                if depths.get(cand).copied().unwrap_or(usize::MAX) != usize::MAX {
+                    continue;
+                }
+                let Some((vn, pn)) = *snap else {
+                    continue;
+                };
+                let round_slack = EFF_ZERO * (1.0 + pc.length().max(pn.length()));
+                if pc.distance(pn) <= xs(vc, vn)? + round_slack {
+                    let span = p0.distance(pn);
+                    let root_slack = EFF_ZERO * (1.0 + p0.length().max(pn.length()));
+                    if span <= 2.0 * xs(v0, vn)? + root_slack {
+                        if let Some(slot) = depths.get_mut(cand) {
+                            *slot = next_depth;
+                        }
+                        if let Some(slot) = spans.get_mut(cand) {
+                            *slot = Some(span);
+                        }
+                        queue.push_back(cand);
+                    }
+                }
+            }
+        }
+    }
+    Ok((spans, depths))
+}
+
+/// Whether either boundary, leaving its corner, runs along a prefix of the other beyond
+/// the corner's capture region. Drops only choose the prefix: `curve_runs_along` certifies
+/// the entire stretch from the curves' enclosures. The reach is the existing chain's
+/// `2 * xs`, not a new coincidence tolerance or a tolerance assigned to any entity.
+fn boundaries_run_together(
+    k: &Kernel,
+    b: &crate::topology::Brep,
+    a: (crate::topology::EdgeId, VertexId),
+    c: (crate::topology::EdgeId, VertexId),
+    reach: f64,
+) -> Result<bool> {
+    let attempt = || -> Result<bool> {
+        for ((ea, va), (ec, vc)) in [(a, c), (c, a)] {
+            let (ra, rc) = (b.edge(ea)?, b.edge(ec)?);
+            let (Some(ca), Some(cc)) = (&ra.curve, &rc.curve) else {
+                continue;
+            };
+            let ta = if crate::topology::edge::start_vertex(b, ea)? == Some(va) {
+                ra.interval.max()
+            } else {
+                ra.interval.min()
+            };
+            let sc = if crate::topology::edge::start_vertex(b, ec)? == Some(vc) {
+                rc.interval.min()
+            } else {
+                rc.interval.max()
+            };
+            let far = ca.evaluate_point(k, ta)?;
+            if far.distance(b.vertex(va)?.point) <= reach {
+                continue;
+            }
+            let drop = cc.drop_point(
+                k,
+                &rc.interval,
+                far,
+                None,
+                reach,
+                None,
+                SolverOperation::Minimize,
+            )?;
+            if !drop.success || drop.parameter == sc {
+                continue;
+            }
+            let prefix = Extent1d::from_min_max(sc.min(drop.parameter), sc.max(drop.parameter));
+            if crate::intersect::curve_class::p3::curve_runs_along(
+                k,
+                ca,
+                &ra.interval,
+                cc,
+                &prefix,
+                reach,
+            )? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    match attempt() {
+        Err(e) if e.is_cancelled() => Err(e),
+        // An unavailable enclosure is no evidence of a partial coincidence.
+        Err(_) => Ok(false),
+        result => result,
+    }
 }
 
 /// Not upstream (tangency-labs/solidcraft#37090): whether `edge` is a closed non-wire edge
@@ -4969,7 +5604,7 @@ fn unsnap_apart_vertex_crossing<O: ClassObject>(
     }
 
     let collect_hits = |b: &crate::topology::Brep,
-                        vid: crate::topology::VertexId,
+                        vid: VertexId,
                         fid: crate::topology::FaceId,
                         v_pt: Point3,
                         v_tol: f64,
@@ -5282,8 +5917,8 @@ fn on_edge_curve<O: ClassObject>(
 
 /// Not upstream: moves `pc1` and `pc2`, a point classified onto an edge of each B-rep, to
 /// where those two edges touch when they are circles in one plane that the contact rule
-/// takes for touching (`circle_coplanar_circle_intersect_in_contact` at `contact_tol_3d`,
-/// as the edge/curve intersections of the boolean read them), or (#15049) a circle and a
+/// takes for touching (`Ellipse::touch_of_circles` at `contact_tol_3d`, as the edge/curve
+/// intersections of the boolean read them), or (#15049) a circle and a
 /// line in its plane a hair inside it ([`line_touch`]) or meeting it at one point near which
 /// the surface intersection put its touch ([`meeting_beside`], only with `beside`: a point
 /// with no curve through it), and the touching point lies on both edges within their
@@ -5321,24 +5956,7 @@ fn touch_of_edges<O: ClassObject>(
     );
     let touch = match (curve1.kind(), curve2.kind()) {
         (CurveKind::Ellipse(a), CurveKind::Ellipse(b)) if a.is_circle() && b.is_circle() => {
-            let (pa, pb) = (a.position(), b.position());
-            let (c1, n1, r1) = (pa.origin(), pa.z_axis(), a.x_radius());
-            let (c2, n2, r2) = (pb.origin(), pb.z_axis(), b.x_radius());
-            // one plane: parallel normals (the angle test of the circles' own intersection)
-            // and the second centre on the first plane within the tolerance
-            if n1.cross(n2).length() > EFF_ZERO_SQRT || (c2 - c1).dot(n1).abs() > tol {
-                return Ok(());
-            }
-            let CircleCircle::Tangent(touch) = circle_coplanar_circle_intersect_in_contact(
-                n1,
-                c1,
-                r1,
-                c2,
-                r2,
-                tol,
-                contact_tol_3d(k),
-            )?
-            else {
+            let Some(touch) = a.touch_of_circles(b, tol, contact_tol_3d(k))? else {
                 return Ok(());
             };
             touch
@@ -6184,6 +6802,52 @@ mod tests {
         pc
     }
 
+    /// A redundant split chain still joins all three points: the third is beyond xs
+    /// from the first, but inside xs of the second and inside the twice-xs root cap.
+    #[test]
+    fn glue_chain_keeps_the_intermediate_hop_before_the_far_split() {
+        let snaps = [0.0, 1.4e-5, 2.7e-5].map(|x| Some(((), Point3::new(x, 0.0, 0.0))));
+        let (spans, depths) = glue_chain(&snaps, |(), ()| Ok(2e-5)).unwrap();
+        assert_eq!(depths, vec![0, 1, 2]);
+        assert_eq!(spans, vec![None, Some(1.4e-5), Some(2.7e-5)]);
+    }
+
+    /// A top depends on its floor, and another corner on that top. An unjoinable
+    /// floor separates all three, even if the rows are visited in the opposite order.
+    /// Mutually supported ends of a whole thin strip remain joinable; an alternative
+    /// far-corner identification must not depend on which definition was listed first.
+    #[test]
+    fn glue_corner_dependencies_propagate_without_visitation_order() {
+        let k = Kernel::default();
+        let b = H(100, ClassObjectKind::Other);
+        let e = Brep::new();
+        let mut m = ProtoTopologyManager::new(&k, (b, &e), (b, &e), b, 1e-5, 1e-3, -1.0).unwrap();
+        let a = m
+            .new_proto_vertex(Point3::new(0.0, 0.0, 0.0), 1e-5)
+            .unwrap();
+        let c = m
+            .new_proto_vertex(Point3::new(0.0, 0.0, 4.0), 1e-5)
+            .unwrap();
+        let d = m
+            .new_proto_vertex(Point3::new(0.0, 8.0, 0.0), 1e-5)
+            .unwrap();
+        for rows in [
+            vec![(a, vec![c]), (c, vec![]), (d, vec![a])],
+            vec![(d, vec![a]), (c, vec![]), (a, vec![c])],
+        ] {
+            let separate = separate_glue_corners(&rows);
+            assert_eq!(separate.len(), 3);
+            assert!([a, c, d].iter().all(|v| separate.contains(v)));
+        }
+        assert!(separate_glue_corners(&[(a, vec![c]), (c, vec![a])]).is_empty());
+        for alternatives in [vec![c, d], vec![d, c]] {
+            assert_eq!(
+                separate_glue_corners(&[(a, alternatives), (c, vec![])]),
+                vec![c]
+            );
+        }
+    }
+
     #[test]
     fn glue_stops_once_the_second_vertex_is_glued_away() {
         // da8d05e (#371): two coincident vertices joined by two long common edges;
@@ -6908,6 +7572,145 @@ mod tests {
             assert_eq!(ends_there, 4, "x = {x}: {:?}", m.proto_edges());
         }
         assert_eq!(m.proto_edges().len(), 6, "{:?}", m.proto_edges());
+    }
+
+    /// A curve is beside another only when all of it is: one whose gap is within the reach at
+    /// both ends and in the middle, and 1.44 times it at a quarter, is not, and one of the same
+    /// shape that stays within the reach is, whichever way it runs and over a part of the other.
+    #[test]
+    fn a_curve_that_leaves_the_reach_between_its_ends_and_middle_is_not_beside() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+        let k = Kernel::default();
+        let reach = 4e-5;
+        let quartic = |ys: [f64; 5], reversed: bool| {
+            let mut points: Vec<CPoint> = (0..5)
+                .map(|i| CPoint::new(1.0 + 2.0 * i as f64, ys[i] * reach, 0.0, 1.0))
+                .collect();
+            if reversed {
+                points.reverse();
+            }
+            let knots = [[0.0; 5], [1.0; 5]].concat();
+            let nurb = NurbCurve::new(points, 4, knots).unwrap();
+            Curve::from(BSplineCurve::from_nurb(nurb, 3, false))
+        };
+        let pool = Pool::new();
+        let line = &pool.curves[0];
+        let over = line.natural_interval();
+        let beside = |curve: &Curve| {
+            let interval = curve.natural_interval();
+            runs_beside(&k, (curve, &interval), (line, &over), reach, 1e-5).unwrap()
+        };
+        for reversed in [false, true] {
+            // the gap over the reach is 0.5 + t (1 - t) (1 + 64 (t - 0.5)^2)
+            let leaves = quartic([0.5, 4.75, -4.5, 4.75, 0.5], reversed);
+            for (t, gap) in [(0.0, 0.5), (0.25, 1.4375), (0.5, 0.75), (1.0, 0.5)] {
+                let y = leaves.evaluate_point(&k, t).unwrap().y / reach;
+                assert!((y - gap).abs() < 1e-9, "t = {t}: {y}");
+            }
+            assert!(!beside(&leaves));
+            // half as far away: at most 0.72 of the reach
+            assert!(beside(&quartic(
+                [0.25, 2.375, -2.25, 2.375, 0.25],
+                reversed
+            )));
+        }
+    }
+
+    /// The bound is the reach itself, for two circles in one plane too, which
+    /// `curve_runs_along` lets pass it by the coordinates' resolution: a boss's arc whose two ends
+    /// lie within the reach of a round edge, and whose middle passes it by less than that, is not
+    /// beside the edge; the arc drawn in by a millionth of a millimetre is.
+    #[test]
+    fn an_arc_past_the_reach_by_a_rounding_between_its_ends_is_not_beside() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        use crate::intersect::curve_class::p3::curve_runs_along;
+        let k = Kernel::default();
+        let all = Extent1d::from_raw(0.0, 360.0);
+        let circle = |centre: Vec3, x: Vec3, y: Vec3, radius: f64| {
+            let options = EllipseOptions::default();
+            Curve::from(Ellipse::new_circle(&k, centre, x, y, all, radius, &options).unwrap())
+        };
+        let (c, s) = (0.8178681931579774, 0.5754056122601738);
+        let boss = |cx: f64| {
+            let (x, y) = (Vec3::new(c, s, 0.0), Vec3::new(-s, c, 0.0));
+            circle(Vec3::new(cx, 0.0, 0.0), x, y, 0.07000000000000013)
+        };
+        let (x, y) = (Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, -1.0, 0.0));
+        let edge = circle(Vec3::new(0.0, 0.0, 0.0), x, y, 2.4);
+        let reach = 2.0e-5;
+        let past = boss(2.33002);
+        // the arc's middle is the boss's point farthest from the edge's centre
+        let beyond = Vec3::new(3.0, 0.0, 0.0);
+        let (middle, _) = closest_on(&k, &past, &all, beyond, reach).unwrap().unwrap();
+        let arc = Extent1d::from_raw(middle - 0.0016, middle + 0.0016);
+        let end = |t: f64| {
+            let p = past.evaluate_point(&k, t).unwrap();
+            let (at, gap) = closest_on(&k, &edge, &all, p, reach).unwrap().unwrap();
+            assert!(gap <= reach, "{gap:e}");
+            at
+        };
+        let (a, b) = (end(arc.min()), end(arc.max()));
+        let stretch = Extent1d::from_min_max(min2(a, b), max2(a, b));
+        assert!(curve_runs_along(&k, &past, &arc, &edge, &stretch, reach).unwrap());
+        let beside =
+            |curve: &Curve| runs_beside(&k, (curve, &arc), (&edge, &all), reach, reach).unwrap();
+        assert!(!beside(&past));
+        assert!(beside(&boss(2.33002 - 1.0e-6)));
+    }
+
+    /// Proto edges in a chain or a ring are the ones no other reaches; a chain that another
+    /// proto edge meets anywhere stays whole, and one beside it, which it does not touch, is
+    /// still told. The chains are long enough for work that grew with the square of the length
+    /// to show.
+    #[test]
+    fn a_chain_that_another_proto_edge_reaches_stays_whole() {
+        const LONG: usize = 2_000;
+        let k = Kernel::default();
+        let (b1, b2) = (
+            H(100, ClassObjectKind::Other),
+            H(101, ClassObjectKind::Other),
+        );
+        let (e1, e2) = (Brep::new(), Brep::new());
+        let mut m =
+            ProtoTopologyManager::new(&k, (b1, &e1), (b2, &e2), b1, 1e-5, 1e-3, -1.0).unwrap();
+        let mut place = 0.0;
+        let mut vertex = |m: &mut ProtoTopologyManager<H>| {
+            place += 1.0;
+            let pv = m
+                .new_proto_vertex(Vec3::new(place, 0.0, 0.0), 1e-5)
+                .unwrap();
+            m.add_proto_vertex(pv);
+            pv
+        };
+        let edge = |m: &mut ProtoTopologyManager<H>, s: ProtoVertexId, t: ProtoVertexId| {
+            let ivl = Extent1d::from_min_max(0.0, 1.0);
+            let pe = m.new_proto_edge(&k, Some(s), Some(t), ivl).unwrap();
+            m.add_proto_edge(pe);
+            for pv in [s, t] {
+                m.proto_vertex_mut(pv).unwrap().add_proto_edge(pe);
+            }
+            pe
+        };
+        let mut chain = |m: &mut ProtoTopologyManager<H>| {
+            let at: Vec<ProtoVertexId> = (0..=LONG).map(|_| vertex(m)).collect();
+            let along: Vec<ProtoEdgeId> = at.windows(2).map(|w| edge(m, w[0], w[1])).collect();
+            (at, along)
+        };
+        let (_, alone) = chain(&mut m);
+        let (at, mut ring) = chain(&mut m);
+        ring.push(edge(&mut m, at[LONG], at[0]));
+        let (at, reached_at_the_end) = chain(&mut m);
+        edge(&mut m, at[LONG], at[LONG - 1]);
+        let (at, reached_inside) = chain(&mut m);
+        let (far, _) = chain(&mut m);
+        edge(&mut m, at[LONG / 2], far[0]);
+
+        let candidates = [&alone, &reached_at_the_end, &ring, &reached_inside];
+        let candidates: Vec<ProtoEdgeId> = candidates.into_iter().flatten().copied().collect();
+        let told = m.reached_by_no_other(&k, candidates).unwrap();
+        assert!(told == [alone, ring].concat(), "{} told", told.len());
     }
 
     /// An interval whose end proto vertices exist but whose `CreateProtoEdge` fails (its

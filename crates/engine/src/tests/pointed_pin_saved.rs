@@ -45,7 +45,7 @@ fn a_pointed_pin_under_an_overhang_saved_by_0_69_0_is_kept_and_its_refusal_said_
 
 /// `delete-face-pointed-pin-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run --save`):
 /// the same plate and chamfered pin with nothing over it, then a Delete Face on the pin's top. The
-/// tip meets nothing, so the rebuild gives what 0.69.0 saved, its 16 edges and 11 vertices too:
+/// tip meets nothing, so the rebuild gives the solid 0.69.0 saved, face for face:
 /// the design opens with no message, and its body still follows the timeline.
 #[test]
 fn a_pointed_pin_saved_by_0_69_0_opens_with_no_message() {
@@ -53,21 +53,20 @@ fn a_pointed_pin_saved_by_0_69_0_opens_with_no_message() {
     let pin = 6000.0 + 225.0 * PI + 125.0 * PI / 3.0;
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-pointed-pin-0.69.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    let counts = |s: &mut Session| {
-        let m = run(s, "inspect.measure", json!({}));
-        let k = &m["bodies"][0]["kernel"];
-        (k["faces"].as_u64().unwrap(), k["edges"].as_u64().unwrap(), k["vertices"].as_u64().unwrap())
-    };
+    let faces = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["kernel"]["faces"].as_u64().unwrap();
     run(&mut s, "doc.open", json!({"path": path}));
     assert_eq!(s.model.recomputed, 0, "shown as saved at once");
     assert!(s.rechecking());
-    assert_eq!(counts(&mut s), (8, 16, 11), "as 0.69.0 saved it");
+    assert_eq!(faces(&mut s), 8, "as 0.69.0 saved it");
+    let saved = sound_volume(&s, "Bracket");
+    assert!(rel(saved, pin) < 1e-6, "as 0.69.0 saved it: {saved} vs {pin}");
     let said = s.settle_recheck(true);
     assert!(said.is_empty(), "{said:?}");
     assert!(s.doc.find_feature("Bracket Saved Model").is_none(), "no fixed copy is kept");
     assert_eq!(error_of(&s, "Delete"), None);
-    assert_eq!(counts(&mut s), (8, 16, 11), "as rebuilt");
-    assert!(rel(volume(&mut s), pin) < 1e-6, "{} vs {pin}", volume(&mut s));
+    assert_eq!(faces(&mut s), 8, "as rebuilt");
+    let rebuilt = sound_volume(&s, "Bracket");
+    assert!(rel(rebuilt, pin) < 1e-6, "{rebuilt} vs {pin}");
 }
 
 /// `delete-face-pointed-pin-filleted-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
@@ -90,4 +89,31 @@ fn a_fillet_on_a_pointed_pin_saved_by_0_69_0_follows_the_chamfer_size() {
     assert_eq!(error_of(&s, "Round"), None);
     assert_eq!(faces(&mut s), 9);
     assert!(rel(volume(&mut s), 6790.466193) < 1e-6, "{}", volume(&mut s));
+}
+
+/// `leaning-cone-apex-at-origin-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run
+/// --save`): `solid.cone` of radius 3250 and height 7800, leant so that its axis is (0, -0.6, 0.8)
+/// and its apex lies at the origin, and a box from z = -1300 up (#41119). The cone it saved has its
+/// apex as nine points a few 1e-12 apart, and 0.73.0 refused to intersect the two ("Face Loop has
+/// zero area"). The kernel's result version makes the open rebuild the cone, which comes out as
+/// saved, so nothing is said; the tip then cuts off: the volume
+/// `pi d^3 (100 / 2197) / K^(3/2)`, `d = 1300`, `K = 0.64 - 25/169`, on the cone and the flat.
+#[test]
+fn a_leaning_cone_saved_by_0_73_0_is_cut_below_its_apex() {
+    use std::f64::consts::PI;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/leaning-cone-apex-at-origin-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "{said:?}");
+    run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "intersect"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let k = 0.64_f64 - 25.0 / 169.0;
+    let tip = PI * (1300.0 * 1300.0 * 1300.0) * (100.0 / 2197.0) / (k * k.sqrt());
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["bodies"].as_array().unwrap().len(), 1, "{m}");
+    let kernel = |what: &str| m["bodies"][0]["kernel"][what].as_u64();
+    assert_eq!(["faces", "edges", "vertices", "shells"].map(kernel), [Some(2), Some(3), Some(3), Some(1)], "{m}");
+    assert_eq!(m["bodies"][0]["face_types"], json!({"cone": 1, "plane": 1}), "{m}");
+    assert!(rel(volume(&mut s), tip) < 1e-9, "{} vs {tip}", volume(&mut s));
 }

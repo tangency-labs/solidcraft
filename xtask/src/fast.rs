@@ -9,8 +9,9 @@
 //!    here.
 //! 2. Format (`cargo xtask fmt`, and solidcore/ when it changed).
 //! 3. The quick repository checks of `cargo xtask ci`: assets, lists, skills, layers,
-//!    ui-containers, mesh-decisions, raw-files; shared, building each shared crate the change can affect on
-//!    its own; licences when a manifest or the lockfile changed, icons when an icon file changed.
+//!    ui-containers, mesh-decisions, raw-files, step-records; shared, building each shared crate
+//!    the change can affect on its own; licences when a manifest or the lockfile changed, icons
+//!    when an icon file changed.
 //! 4. `cargo clippy --workspace --all-targets --profile ci -- -D warnings`, as `cargo xtask ci`
 //!    runs it (and reusing its build), so a change that breaks a dependent crate still fails.
 //! 5. The selected packages' tests, with nextest's `ci` profile (no heavy tests), from the
@@ -95,7 +96,8 @@ struct Selection {
 pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let o = parse(args)?;
     let sc_root = root.join("solidcore");
-    let paths = changed_paths(root, o.base.as_deref())?;
+    let base = base_ref(root, o.base.as_deref())?;
+    let paths = changed_paths(root, Some(&base))?;
     let sc_dirs = if sc_root.join("Cargo.toml").is_file() { package_dirs(&metadata_of(solidcore_cargo(&sc_root))?)? } else { Vec::new() };
     let mut sel = if o.packages.is_empty() {
         let (sc_paths, rest): (Vec<String>, Vec<String>) = paths.iter().cloned().partition(|p| p.starts_with("solidcore/"));
@@ -141,6 +143,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     step("ui-modules", crate::ui_modules::run(root, o.base.as_deref()));
     step("mesh-decisions", crate::mesh_decisions::run(root));
     step("raw-files", crate::raw_files::run(root, &[]));
+    step("step-records", crate::step_records::run(root, &["--base", &base]));
     let manifests = paths.iter().any(|p| p == "Cargo.lock" || p == "Cargo.toml" || (p.ends_with("/Cargo.toml") && !p.starts_with("solidcore/")));
     step("shared", crate::shared::check(root, Some(&paths), crate::shared::Tests::Build));
     if manifests {
@@ -263,22 +266,25 @@ fn units_hint() -> String {
 /// The changed files, relative to the repository root: the commits since the merge base with
 /// `base`, uncommitted changes and untracked files.
 pub(crate) fn changed_paths(root: &Path, base: Option<&str>) -> Result<Vec<String>, String> {
-    let git = |args: &[&str]| -> Result<Vec<u8>, String> {
-        let out = Command::new("git").args(args).current_dir(root).output().map_err(|e| format!("git: {e}"))?;
-        if out.status.success() { Ok(out.stdout) } else { Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim())) }
-    };
-    let base = match base {
-        Some(b) => b.to_string(),
-        None => ["origin/main", "main"]
-            .into_iter()
-            .find(|b| git(&["rev-parse", "--verify", "-q", &format!("{b}^{{commit}}")]).is_ok())
-            .ok_or("no origin/main or main to compare with: pass --base REF")?
-            .to_string(),
-    };
-    let mut out = git(&["diff", "-z", "--no-renames", "--name-only", &format!("{base}...HEAD")])?;
-    out.extend(git(&["diff", "-z", "--no-renames", "--name-only", "HEAD"])?);
-    out.extend(git(&["ls-files", "-z", "--others", "--exclude-standard"])?);
+    let base = base_ref(root, base)?;
+    let mut out = git(root, &["diff", "-z", "--no-renames", "--name-only", &format!("{base}...HEAD")])?;
+    out.extend(git(root, &["diff", "-z", "--no-renames", "--name-only", "HEAD"])?);
+    out.extend(git(root, &["ls-files", "-z", "--others", "--exclude-standard"])?);
     Ok(split_nul(&out))
+}
+
+/// The ref a change is compared with: `base` (`--base REF`), else `origin/main`, else `main`.
+fn base_ref(root: &Path, base: Option<&str>) -> Result<String, String> {
+    let found = base.or_else(|| {
+        let exists = |b: &&str| git(root, &["rev-parse", "--verify", "-q", &format!("{b}^{{commit}}")]).is_ok();
+        ["origin/main", "main"].into_iter().find(exists)
+    });
+    Ok(found.ok_or("no origin/main or main to compare with: pass --base REF")?.to_owned())
+}
+
+fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = Command::new("git").args(args).current_dir(root).output().map_err(|e| format!("git: {e}"))?;
+    if out.status.success() { Ok(out.stdout) } else { Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim())) }
 }
 
 fn split_nul(bytes: &[u8]) -> Vec<String> {
@@ -587,6 +593,26 @@ mod tests {
             "packages": [{"name": "a", "manifest_path": "C:\\ws\\crates\\a\\Cargo.toml"}, {"name": "root", "manifest_path": "C:\\ws\\Cargo.toml"}]
         });
         assert_eq!(package_dirs(&meta).unwrap(), vec![("crates/a/".to_string(), "a".to_string()), (String::new(), "root".to_string())]);
+    }
+
+    /// The checks that read the base get the one the changed files are listed against: in a clone
+    /// without `origin/main` that is `main`, not the commit before the last.
+    #[test]
+    fn the_base_is_the_one_named_else_origin_main_else_main() {
+        let dir = std::env::temp_dir().join(format!("sc-fast-base-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"];
+        let run = |args: &[&str]| git(&dir, &[&config[..], args].concat()).unwrap();
+        run(&["init", "-q", "-b", "trunk"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "first"]);
+        assert!(base_ref(&dir, None).unwrap_err().contains("pass --base REF"));
+        assert_eq!(base_ref(&dir, Some("trunk")).unwrap(), "trunk");
+        run(&["branch", "main"]);
+        assert_eq!(base_ref(&dir, None).unwrap(), "main");
+        run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        assert_eq!(base_ref(&dir, None).unwrap(), "origin/main");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

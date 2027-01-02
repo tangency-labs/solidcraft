@@ -8,10 +8,10 @@
 use std::collections::BTreeSet;
 
 use cad_values::{Seg2, Vec2};
-use solidcraft_doc::drawing::SolvedSheetSketch;
+use solidcraft_doc::drawing::{MAX_SHEET_SPLINE_DEGREE, SolvedSheetSketch};
 use solidcraft_doc::ids;
 use solidcraft_geom::drawing_view::ViewFrame;
-use solidcraft_geom::paper::line::LineGroup;
+use solidcraft_geom::paper::line::{LineGroup, LineKind, Pens};
 use solidcraft_geom::paper::{Group, Item, MAX_LINE_MM, MAX_RECORDS, ObjectKind, Scene};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{EPS, Similarity2};
@@ -22,17 +22,36 @@ use crate::params::bad;
 
 /// Printable curves in authored order, in physical paper millimetres. Construction geometry
 /// (including infinite construction lines) is excluded independently of editor visibility.
-/// The caller supplies the ordinary stroke width. Without a sheet, centerlines use the default
+/// The caller supplies the ordinary stroke width ([`paper_group_by_curve`]: each curve's by its id). Without a sheet, centerlines use the default
 /// ISO line group. A view's sketch comes out in its plane's coordinates, and [`through`] puts it on paper.
 pub fn paper_group(solved: &SolvedSheetSketch, width_mm: f64) -> Result<Group> {
     styled_group(solved, width_mm, LineGroup::DEFAULT, true)
 }
 
 /// The sheet or view supplies the same centerline style as its manual center marks.
-pub(super) fn styled_group(solved: &SolvedSheetSketch, width_mm: f64, group_style: LineGroup, iso: bool) -> Result<Group> {
+pub(super) fn styled_group(solved: &SolvedSheetSketch, width_mm: f64, group_style: impl Into<Pens>, iso: bool) -> Result<Group> {
     if !width_mm.is_finite() || width_mm <= 0.0 || width_mm > MAX_LINE_MM {
         return Err(error(solved, None, "paper line width must be finite, above zero and at most 10 mm"));
     }
+    styled_group_by_curve(solved, width_mm, |_| None, group_style, iso)
+}
+
+/// [`paper_group`] with each curve's width from `width_of`, given the curve's id, a centerline's too.
+pub fn paper_group_by_curve(solved: &SolvedSheetSketch, width_of: impl Fn(&str) -> f64) -> Result<Group> {
+    styled_group_by_curve(solved, LineKind::Visible.width_mm(LineGroup::DEFAULT), |id| Some(width_of(id)), LineGroup::DEFAULT, true)
+}
+
+/// [`styled_group`] with a curve's own width from `own_of`, given its id (#25625): none draws an
+/// ordinary curve `width_mm` wide and a centerline as its style's; one of its own draws either at
+/// that width, a centerline keeping its chain.
+pub(super) fn styled_group_by_curve(
+    solved: &SolvedSheetSketch,
+    width_mm: f64,
+    own_of: impl Fn(&str) -> Option<f64>,
+    group_style: impl Into<Pens>,
+    iso: bool,
+) -> Result<Group> {
+    let group_style = group_style.into();
     let printable = check(solved)?;
     let mut group = Group { object: solved.id, kind: ObjectKind::Sketch, items: Vec::with_capacity(printable.len()) };
     for (index, count) in printable {
@@ -66,11 +85,20 @@ pub(super) fn styled_group(solved: &SolvedSheetSketch, width_mm: f64, group_styl
             CurveKind::Spline { periodic, .. } => periodic || same_ends(),
             CurveKind::Arc { .. } | CurveKind::Conic { .. } => same_ends(),
         };
+        let own = own_of(&curve.id);
+        let width_mm = own.unwrap_or(width_mm);
+        if !width_mm.is_finite() || width_mm <= 0.0 || width_mm > MAX_LINE_MM {
+            return Err(error(solved, Some(&curve.id), "paper line width must be finite, above zero and at most 10 mm"));
+        }
         let item = if curve.centerline {
             let [line @ Seg2::Line { .. }] = path.as_slice() else {
                 return Err(error(solved, Some(&curve.id), "a centerline must have one straight segment"));
             };
-            super::marks::stroke(*line, group_style, iso)
+            let mut stroke = super::marks::stroke(*line, group_style, iso);
+            if let (Some(own), Item::Stroke { width_mm, .. }) = (own, &mut stroke) {
+                *width_mm = own;
+            }
+            stroke
         } else {
             Item::Stroke { path, closed, width_mm, pattern: None }
         };
@@ -235,7 +263,10 @@ fn check(solved: &SolvedSheetSketch) -> Result<Vec<(usize, usize)>> {
 fn pieces(solved: &SolvedSheetSketch, curve: &Curve, sk: &Sketch, entities: &mut usize) -> Result<usize> {
     let fail = |why| error(solved, Some(&curve.id), why);
     if let CurveKind::Spline { pts, degree, control, periodic, nurbs, handles } = &curve.kind {
-        if !(2..=MAX_SPLINE_POINTS).contains(&pts.len()) || !(1..=5).contains(degree) || (*control && pts.len() <= usize::from(*degree)) {
+        if !(2..=MAX_SPLINE_POINTS).contains(&pts.len())
+            || !(1..=MAX_SHEET_SPLINE_DEGREE).contains(degree)
+            || (*control && pts.len() <= usize::from(*degree))
+        {
             return Err(fail("invalid sheet spline size or degree"));
         }
         if *periodic && (*control || *degree != 3 || pts.len() < 4) {
@@ -276,6 +307,8 @@ fn pieces(solved: &SolvedSheetSketch, curve: &Curve, sk: &Sketch, entities: &mut
             }
             Ok(1)
         }
+        // A curvature-continuous fillet draws as a run of polynomial pieces.
+        kind if kind.lead_in().is_some() => Ok(cad_geom::lead_in::PIECES),
         CurveKind::Spline { nurbs: Some(nurbs), .. } => Ok(nurbs.knots.windows(2).filter(|pair| pair[0] < pair[1]).count()),
         CurveKind::Spline { pts, degree, control, .. } => Ok(pts.len() - if *control { usize::from(*degree) } else { 1 }),
     }

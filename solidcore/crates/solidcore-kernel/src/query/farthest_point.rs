@@ -1,11 +1,11 @@
-//! The point of a B-rep farthest from a given point, on its exact vertices, edges and trimmed
-//! faces: branch and bound on their rational Bézier pieces, never on a tessellation.
+//! The point of a B-rep farthest from a given point or axis, on its exact vertices, edges and
+//! trimmed faces: branch and bound on their rational Bézier pieces, never on a tessellation.
 //!
 //! Upstream: none (not in SMLib).
 //!
 //! | Rust | Upstream |
 //! |------|----------|
-//! | [`farthest_point`], [`FarthestPoint`] | none |
+//! | [`farthest_point`], [`farthest_from_axis`], [`FarthestPoint`] | none |
 //!
 //! With a piece's homogeneous coordinates taken about the given point, `(X, Y, Z, W)`, the
 //! squared distance is `N / W^2`, `N = X^2 + Y^2 + Z^2`. Both are Bernstein polynomials and `W^2`
@@ -39,6 +39,9 @@
 //! definition's farthest place is not the one its net's leads to. (For a blend built with "Certify
 //! geometry" off, `e` is the estimate the build took, not a proved bound.)
 //!
+//! From an axis, `X` and `Y` are taken across it and `Z` is left out. All else holds as it is, but
+//! a blend is refused: its climb is for a point.
+//!
 //! Deviations: none (no upstream counterpart). No recursion: the pieces wait on a heap, at most
 //! [`MAX_CELLS`] are taken from it and none is halved more than [`MAX_DEPTH`] times.
 
@@ -46,7 +49,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use crate::blend::blend_corner::on_face::bezier_spans;
-use crate::curve::curve::CurveKind;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::zone_tol3d;
 use crate::intersect::point_class::PointClassType;
@@ -78,13 +81,44 @@ const LEVEL: f64 = 1e-13;
 /// How many rounding units of its coordinates a piece's points are taken to be off by.
 const ROUNDING: f64 = 16.0 * f64::EPSILON;
 
-/// The point of a B-rep farthest from a given point ([`farthest_point`]).
+/// The point of a B-rep farthest from a given point or axis ([`farthest_point`],
+/// [`farthest_from_axis`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FarthestPoint {
-    /// Its distance from the given point.
+    /// Its distance from the given point or axis.
     pub distance: f64,
     /// The point, on a vertex, an edge or a face as it is trimmed.
     pub point: Point3,
+}
+
+/// What the distances are from: a point, or the axis through it that two unit vectors lie across.
+#[derive(Debug, Clone, Copy)]
+struct Start {
+    p: Point3,
+    across: Option<[Vec3; 2]>,
+}
+
+impl Start {
+    fn squared(&self, q: Point3) -> f64 {
+        let d = q - self.p;
+        match self.across {
+            None => d.length_squared(),
+            Some([u, v]) => d.dot(u) * d.dot(u) + d.dot(v) * d.dot(v),
+        }
+    }
+
+    /// A piece's homogeneous coordinates `h` about the point, or those across the axis.
+    fn seen(&self, h: &[Bernstein2; 4], bi: &Binomials) -> Result<[Bernstein2; 4]> {
+        let [x, y, z, w] = h;
+        let Some([u, v]) = self.across else {
+            return Ok(h.clone());
+        };
+        let along = |d: Vec3| {
+            let level = x.scale(d.x).add_scaled(y, d.y, bi)?;
+            level.add_scaled(z, d.z, bi)
+        };
+        Ok([along(u)?, along(v)?, z.scale(0.0), w.clone()])
+    }
 }
 
 /// What a piece is a part of, in whose parameters its rectangle lies.
@@ -438,22 +472,22 @@ fn size_of(p: Point3) -> f64 {
     p.x.abs().max(p.y.abs()).max(p.z.abs())
 }
 
-/// Wait edge `e`'s pieces, their ends taken at once. A straight edge has none: its farthest point is an end.
-fn push_edge(k: &Kernel, b: &Brep, e: EdgeId, p: Point3, search: &mut Search) -> Result<()> {
-    let edge = b.edge(e)?;
-    let Some(curve) = edge.curve.as_ref() else {
-        return Ok(());
-    };
-    if matches!(curve.kind(), CurveKind::Line(_)) {
-        return Ok(());
-    }
+/// Bound the squared distance on each rational span, restricted to the curve's trim.
+fn curve_cells(
+    k: &Kernel,
+    curve: &Curve,
+    [lo, hi]: [f64; 2],
+    start: &Start,
+    of: Of,
+    bi: &Binomials,
+) -> Result<Vec<Cell>> {
     let refused = |reason| SolidError::Unsupported {
         operation: OP,
         reason,
     };
+    k.check_cancelled(OP)?;
     let spans = bezier_spans(k, curve)?
         .ok_or_else(|| refused("an edge whose curve has no B-spline of positive weights"))?;
-    let (lo, hi) = (edge.interval.min(), edge.interval.max());
     let (first, last) = spans
         .iter()
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), ([s, t], _)| {
@@ -463,13 +497,16 @@ fn push_edge(k: &Kernel, b: &Brep, e: EdgeId, p: Point3, search: &mut Search) ->
     if !(lo >= first - room && hi <= last + room) {
         return Err(refused("an edge that runs past its curve's B-spline"));
     }
+    let mut cells = Vec::new();
+    let p = start.p;
     for ([a, b], piece) in spans {
+        k.check_cancelled(OP)?;
         let (from, to) = (a.max(lo), b.min(hi));
         if from >= to {
             continue;
         }
         let degree = piece.len().saturating_sub(1);
-        let of = |f: &dyn Fn(&[f64; 4]) -> f64| -> Result<Bernstein2> {
+        let coordinate = |f: &dyn Fn(&[f64; 4]) -> f64| -> Result<Bernstein2> {
             let c = Bernstein2::new(degree, 0, piece.iter().map(f).collect())?;
             Ok(if from == a && to == b {
                 c
@@ -478,19 +515,34 @@ fn push_edge(k: &Kernel, b: &Brep, e: EdgeId, p: Point3, search: &mut Search) ->
             })
         };
         let h = [
-            of(&|h| h[0] - p.x * h[3])?,
-            of(&|h| h[1] - p.y * h[3])?,
-            of(&|h| h[2] - p.z * h[3])?,
-            of(&|h| h[3])?,
+            coordinate(&|h| h[0] - p.x * h[3])?,
+            coordinate(&|h| h[1] - p.y * h[3])?,
+            coordinate(&|h| h[2] - p.z * h[3])?,
+            coordinate(&|h| h[3])?,
         ];
-        let cell = Cell::new(
-            Of::Edge(e),
-            &h,
+        cells.push(Cell::new(
+            of,
+            &start.seen(&h, bi)?,
             [from, to, 0.0, 0.0],
             size_of(p),
             0.0,
-            &search.bi,
-        )?;
+            bi,
+        )?);
+    }
+    Ok(cells)
+}
+
+/// Wait edge `e`'s pieces, their ends taken at once. A straight edge has none: its farthest point is an end.
+fn push_edge(k: &Kernel, b: &Brep, e: EdgeId, start: &Start, search: &mut Search) -> Result<()> {
+    let edge = b.edge(e)?;
+    let Some(curve) = edge.curve.as_ref() else {
+        return Ok(());
+    };
+    if matches!(curve.kind(), CurveKind::Line(_)) {
+        return Ok(());
+    }
+    let interval = [edge.interval.min(), edge.interval.max()];
+    for cell in curve_cells(k, curve, interval, start, Of::Edge(e), &search.bi)? {
         // the ends of a piece, where the curve may have a corner
         for end in [0.0, 1.0] {
             let at = cell.at([end, 0.0]);
@@ -501,6 +553,68 @@ fn push_edge(k: &Kernel, b: &Brep, e: EdgeId, p: Point3, search: &mut Search) ->
     Ok(())
 }
 
+/// The greatest radius about the z axis on the trimmed curve of a horizontal section.
+///
+/// # Errors
+/// The curve's evaluation and span errors, cancellation, or subdivision past the work limit.
+pub(crate) fn farthest_radius_on_section(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &crate::geom::extent1d::Extent1d,
+    face: FaceId,
+    bi: &Binomials,
+) -> Result<f64> {
+    k.check_cancelled(OP)?;
+    let [a, b] = [interval.min(), interval.max()];
+    let squared_radius = |p: Point3| p.x * p.x + p.y * p.y;
+    if let CurveKind::Ellipse(round) = curve.kind() {
+        let frame = &round.position;
+        if round.radius_x == round.radius_y && frame.x_axis().z == 0.0 && frame.y_axis().z == 0.0 {
+            let center = squared_radius(frame.origin());
+            let whole =
+                *interval == curve.natural_interval() && round.anal_domain.length() >= 360.0;
+            if center == 0.0 || whole {
+                return Ok(center.sqrt() + round.radius_x);
+            }
+        }
+    }
+    let mut best = squared_radius(curve.evaluate_point(k, a)?)
+        .max(squared_radius(curve.evaluate_point(k, b)?));
+    if a == b || matches!(curve.kind(), CurveKind::Line(_)) {
+        return Ok(best.sqrt());
+    }
+    let start = Start {
+        p: Point3::ZERO,
+        across: Some([Vec3::X, Vec3::Y]),
+    };
+    let mut cells = curve_cells(k, curve, [a, b], &start, Of::Face(face), bi)?;
+    for _ in 0..MAX_CELLS {
+        let Some(cell) = cells.pop() else {
+            return Ok(best.sqrt());
+        };
+        k.check_cancelled(OP)?;
+        best = best.max(cell.value(0.0, 0.0)).max(cell.value(1.0, 0.0));
+        if cell.upper <= best + cell.tol {
+            continue;
+        }
+        let slopes = cell.slopes(bi)?;
+        if cell.one_way(&slopes) {
+            continue;
+        }
+        best = best.max(cell.summit(&slopes).1);
+        if cell.upper > best + cell.tol {
+            if cell.depth >= MAX_DEPTH {
+                break;
+            }
+            cells.extend(cell.halves(bi)?);
+        }
+    }
+    Err(SolidError::Unsupported {
+        operation: OP,
+        reason: "a section search past its limit of pieces",
+    })
+}
+
 /// Wait face `f`'s patches that reach past the greatest value found, and their borders and
 /// corners, where the surface may have a crease or end, so that the distance can be greatest
 /// there without its derivatives being zero.
@@ -508,9 +622,10 @@ fn push_face(
     k: &Kernel,
     lb: &mut LazyBrep<'_>,
     f: FaceId,
-    p: Point3,
+    from: &Start,
     search: &mut Search,
 ) -> Result<()> {
+    let p = from.p;
     let face = lb.get().face(f)?;
     let Some(surface) = face.surface.as_ref() else {
         return Ok(());
@@ -523,14 +638,8 @@ fn push_face(
     let zone = zone_tol3d(k, face.tolerance) + slack;
     // (the bounds take the coefficients as they are, `piece.err` is not for them: module docs)
     for piece in pieces {
-        let patch = Cell::new(
-            Of::Face(f),
-            &piece.h,
-            piece.uv,
-            size_of(p),
-            zone,
-            &search.bi,
-        )?;
+        let seen = from.seen(&piece.h, &search.bi)?;
+        let patch = Cell::new(Of::Face(f), &seen, piece.uv, size_of(p), zone, &search.bi)?;
         if patch.upper <= search.best.value + patch.tol {
             continue;
         }
@@ -553,7 +662,7 @@ fn push_face(
                     Bernstein2::new(du, 0, c)
                 }
             };
-            let [x, y, z, w] = &piece.h;
+            let [x, y, z, w] = &seen;
             let h = [of(x)?, of(y)?, of(z)?, of(w)?];
             let border = Cell::new(Of::Face(f), &h, uv, size_of(p), zone, &search.bi)?;
             for at in [[0.0, 0.0], [1.0, 1.0]] {
@@ -587,7 +696,7 @@ fn search_blend(
         place: Place::None,
     };
     let known = std::mem::replace(&mut search.best, own);
-    push_face(k, lb, f, p, search)?;
+    push_face(k, lb, f, &Start { p, across: None }, search)?;
     search.run(k, lb)?;
     let found = std::mem::replace(&mut search.best, known);
     let Place::On(of, at) = found.place else {
@@ -677,6 +786,36 @@ pub fn farthest_point(k: &Kernel, brep: &mut Brep, p: Point3) -> Result<Farthest
     if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
         return Err(SolidError::invalid_input(OP, "a point not finite"));
     }
+    farthest(k, brep, &Start { p, across: None })
+}
+
+/// The point of `brep` farthest from the axis through `p` along `axis`, found as [`farthest_point`]
+/// finds the one farthest from a point.
+///
+/// # Errors
+///
+/// Those of [`farthest_point`]; `InvalidInput` for an axis that is not finite or has no length;
+/// `Unsupported` for a blend whose net is not its definition.
+pub fn farthest_from_axis(
+    k: &Kernel,
+    brep: &mut Brep,
+    p: Point3,
+    axis: Vec3,
+) -> Result<FarthestPoint> {
+    let refused = || SolidError::invalid_input(OP, "an axis not finite or of no length");
+    if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+        return Err(refused());
+    }
+    let [_, u, v] = axis.make_unit_ortho_vectors(None).map_err(|_| refused())?;
+    if !(u.length_squared() + v.length_squared()).is_finite() {
+        return Err(refused());
+    }
+    let across = Some([u, v]);
+    farthest(k, brep, &Start { p, across })
+}
+
+fn farthest(k: &Kernel, brep: &mut Brep, from: &Start) -> Result<FarthestPoint> {
+    let p = from.p;
     let mut search = Search {
         bi: Binomials::new(),
         heap: BinaryHeap::new(),
@@ -690,10 +829,10 @@ pub fn farthest_point(k: &Kernel, brep: &mut Brep, p: Point3) -> Result<Farthest
     };
     for v in bp1::vertices(brep, None)? {
         let at = brep.vertex(v)?.point;
-        search.raise((at - p).length_squared(), Place::At(at));
+        search.raise(from.squared(at), Place::At(at));
     }
     for e in bp1::edges(brep, None)? {
-        push_edge(k, brep, e, p, &mut search)?;
+        push_edge(k, brep, e, from, &mut search)?;
     }
     let faces = bp1::faces(brep, None)?;
     let mut lb = LazyBrep::from(brep);
@@ -703,8 +842,14 @@ pub fn farthest_point(k: &Kernel, brep: &mut Brep, p: Point3) -> Result<Farthest
     for f in faces {
         let slack = lb.get().face(f)?.surface.as_ref().map(definition_bound);
         match slack {
+            Some(slack) if slack > 0.0 && from.across.is_some() => {
+                return Err(SolidError::Unsupported {
+                    operation: OP,
+                    reason: "a blend's distance from an axis",
+                })
+            }
             Some(slack) if slack > 0.0 => blends.push((f, slack)),
-            _ => push_face(k, &mut lb, f, p, &mut search)?,
+            _ => push_face(k, &mut lb, f, from, &mut search)?,
         }
     }
     search.run(k, &mut lb)?;
@@ -725,7 +870,10 @@ pub fn farthest_point(k: &Kernel, brep: &mut Brep, p: Point3) -> Result<Farthest
         Place::None => return Err(SolidError::invalid_input(OP, "a B-rep with no geometry")),
     };
     Ok(FarthestPoint {
-        distance: (point - p).length(),
+        distance: match from.across {
+            None => (point - p).length(),
+            Some(_) => from.squared(point).sqrt(),
+        },
         point,
     })
 }
@@ -733,11 +881,35 @@ pub fn farthest_point(k: &Kernel, brep: &mut Brep, p: Point3) -> Result<Farthest
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nurbs::b_spline_curve::BSplineCurve;
     use crate::nurbs::b_spline_surface::BSplineSurface;
+    use crate::nurbs::crv_basic::Curve as Nurb;
     use crate::nurbs::math::{CPoint, NOW};
     use crate::nurbs::srf_basic::Surface as Net;
     use crate::surface::surface::Surface;
     use crate::topology::brep::sheet::sheet_on;
+
+    #[test]
+    fn a_section_radius_is_independent_of_its_height() {
+        let k = Kernel::default();
+        let bi = Binomials::default();
+        for z in [0.0, 1e15] {
+            // x = 1 + 2t(1-t), y = 2t-1. The radius is largest at t = 1/2.
+            let points =
+                [(1.0, -1.0), (2.0, 0.0), (1.0, 1.0)].map(|(x, y)| CPoint::new(x, y, z, NOW));
+            let nurb = Nurb::new(points.to_vec(), 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+            let curve = Curve::from(BSplineCurve::from_nurb(nurb, 3, false));
+            let radius = farthest_radius_on_section(
+                &k,
+                &curve,
+                &curve.natural_interval(),
+                FaceId::from_index(0),
+                &bi,
+            )
+            .unwrap();
+            assert!((radius - 1.5).abs() < 1e-10, "{z}: {radius}");
+        }
+    }
 
     /// A sheet of one face on the surface (x, y, a(x) + b(y)) over x -10…10 and y -6…6, of degree
     /// 2 both ways with a double knot in the middle: `a` and `b` are the five control heights
@@ -781,6 +953,28 @@ mod tests {
             let peak = Point3::new(0.0, 0.0, height);
             assert!(found.point.distance(peak) <= 1e-6, "{found:?}");
         }
+    }
+
+    /// From an axis 20 under the same ridge, y along it and x across: along it the middle is 31
+    /// away, wherever on the axis the given point lies. Across it, at y = 5, the ridge's height 11
+    /// - y^2 / 12 gives the greatest (y - 5)^2 + (31 - y^2 / 12)^2, near y = -1.2.
+    #[test]
+    fn the_farthest_point_from_an_axis_leaves_out_the_way_along_it() {
+        let mut k = Kernel::default();
+        let mut sheet = tent(&mut k, [0.0, 1.0, 8.0, 1.0, 0.0], [0.0, 3.0, 3.0, 3.0, 0.0]);
+        let from = Point3::new(0.0, 5.0, -20.0);
+        let along = farthest_from_axis(&k, &mut sheet, from, Vec3::new(0.0, 2.0, 0.0)).unwrap();
+        assert!((along.distance - 31.0).abs() <= 1e-11, "{along:?}");
+        let across = farthest_from_axis(&k, &mut sheet, from, Vec3::new(-0.5, 0.0, 0.0)).unwrap();
+        let ridge = (0..=60_000).map(|i| {
+            let y = -6.0 + 1e-4 * f64::from(i);
+            let up = 31.0 - y * y / 12.0;
+            (y - 5.0) * (y - 5.0) + up * up
+        });
+        let want = ridge.fold(0.0, f64::max).sqrt();
+        assert!((across.distance - want).abs() <= 1e-8, "{across:?} {want}");
+        let refused = farthest_from_axis(&k, &mut sheet, from, Vec3::ZERO);
+        assert!(matches!(refused, Err(SolidError::InvalidInput { .. })));
     }
 
     /// A net whose Bezier pieces need knots put in, 200000 out: the paraboloid

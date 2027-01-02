@@ -12,7 +12,9 @@ use solidcraft_kernel_api::record::brep::{Curve, Curve2};
 use solidcraft_kernel_api::record::projection::PlanarSpline;
 use solidcraft_kernel_api::record::{Plane, Seg2, Vec2};
 
-pub use solidcraft_kernel_api::curves::{BezierChain, CurveAt, CurveOrder, CurveRefused, CurveSample, EllipseArc, RimError};
+pub use solidcraft_kernel_api::curves::{
+    BezierChain, CurveAt, CurveOrder, CurveRefused, CurveSample, EllipseArc, RebuiltSpline, RimError, SplineSource,
+};
 pub use solidcraft_kernel_api::record::curve_query::{
     Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget, FitSplineBounds, PlanarBsplineClosest, PlanePart,
     PlaneSection,
@@ -168,6 +170,17 @@ pub fn join_bezier_chains(pieces: &[Vec<[f64; 2]>], tolerance: f64) -> Vec<Bezie
     }
 }
 
+/// `source` rebuilt to `degree` within `tolerance` with at most `most` control points, or with
+/// `most` of them, and its certified bound ([`Curves::rebuild_spline`]).
+pub fn rebuild_spline(source: SplineSource<'_>, degree: usize, tolerance: Option<f64>, most: usize) -> Result<RebuiltSpline, CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.rebuild_spline(source, degree, tolerance, most),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
 /// `curve` with the joints it does not need taken out ([`Curves::without_smooth_joints`]).
 pub fn without_smooth_joints(curve: &Curve, tolerance: f64) -> Result<Curve, CurveRefused> {
     match which(OpKind::Curves) {
@@ -222,7 +235,7 @@ pub fn curve_interval(curve: &Curve, nurbs: Option<&Curve>, interval: [f64; 2]) 
 /// The interval of `edge` on its own curve ([`curve_interval`] of its curve, NURBS form and
 /// interval).
 pub fn edge_curve_interval(edge: &solidcraft_kernel_api::record::brep::Edge) -> Option<[f64; 2]> {
-    curve_interval(&edge.curve, edge.nurbs.as_ref(), edge.interval)
+    curve_interval(&edge.curve, edge.nurbs.as_deref(), edge.interval)
 }
 
 /// The point of `curve` at parameter `t` in its own parameter, for every kind of curve (a traced

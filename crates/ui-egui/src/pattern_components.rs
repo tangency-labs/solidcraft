@@ -1,6 +1,7 @@
 //! A pattern of the bodies of whole components offers to pattern those components instead: a
 //! component pattern places each again (one shared part, moved), where a body pattern copies
 //! every body's geometry, which for a large assembly takes far longer and far more memory.
+//! Mirror offers the same (#34438): mirrored bodies are not another placement of the component.
 
 use crate::dialogs::tool_body::ToolBody;
 use crate::dialogs::{Dialog, Kind, pick_depth};
@@ -76,8 +77,8 @@ fn cached_whole(d: &mut Dialog, s: &Session) -> Vec<Vec<u64>> {
     placements
 }
 
-/// Under a pattern's Object Type: when its bodies are whole components, say so and offer to
-/// pattern the components.
+/// Under a pattern's or Mirror's Object Type: when its bodies are whole components, say so and
+/// offer to pattern or mirror the components.
 pub(crate) fn offer_row(d: &mut Dialog, host: &mut impl ToolBody, s: &Session) {
     if d.inputs.first().is_none_or(|i| i.accept != BODIES || i.items.is_empty()) {
         return;
@@ -86,12 +87,16 @@ pub(crate) fn offer_row(d: &mut Dialog, host: &mut impl ToolBody, s: &Session) {
     if placements.is_empty() {
         return;
     }
-    let note = match placements.len() {
-        1 => tr!("pattern.whole_component").to_string(),
-        n => tr!("pattern.whole_components", count = &n.to_string()),
+    let mirror = matches!(d.kind, Kind::Mirror);
+    let note = match (mirror, placements.len()) {
+        (false, 1) => tr!("pattern.whole_component").to_string(),
+        (false, n) => tr!("pattern.whole_components", count = &n.to_string()),
+        (true, 1) => tr!("mirror.whole_component").to_string(),
+        (true, n) => tr!("mirror.whole_components", count = &n.to_string()),
     };
+    let button = if mirror { tr!("mirror.use_components") } else { tr!("pattern.use_components") };
     let mut use_components = false;
-    host.show([Field::hint("component_note", &note), Field::action("use_components", tr!("pattern.use_components"), true, &mut use_components)]);
+    host.show([Field::hint("component_note", &note), Field::action("use_components", button, true, &mut use_components)]);
     if use_components && let Some(inp) = d.inputs.first_mut() {
         let bodies = std::mem::replace(&mut inp.items, placements.into_iter().map(|path| Sel::Occurrence { path }).collect());
         inp.accept = OCCURRENCES;

@@ -137,7 +137,26 @@ fn distance_stream_keeps_feature_selection_and_extent_context() {
     assert_eq!(stream_key(&fillet(1), 7, colors()), stream_key(&fillet(2), 7, colors()));
     let other_edge = vec![("solid.fillet".into(), json!({"edges":[[0,5,10]],"radius":1}))];
     assert_ne!(stream_key(&fillet(1), 7, colors()), stream_key(&other_edge, 7, colors()), "other edges are another setup");
-    assert!(stream_key(&[("solid.shell".into(), json!({"thickness":1}))], 7, colors()).is_none());
+    assert!(stream_key(&[("solid.combine".into(), json!({"target":"A","tools":["B"]}))], 7, colors()).is_none());
+    // The one size of a Shell, a Dome and a Bounding Solid streams while its arrow is pulled, in
+    // Edit Feature too, and with the parameter it names set first; what they are made of does not.
+    let wall = |thickness, direction| vec![("solid.shell".into(), json!({"faces":[[5,5,10]],"thickness":thickness,"direction":direction}))];
+    assert!(stream_key(&wall(1, "inside"), 7, colors()).is_some());
+    assert_eq!(stream_key(&wall(1, "inside"), 7, colors()), stream_key(&wall(2, "inside"), 7, colors()));
+    assert_ne!(stream_key(&wall(1, "inside"), 7, colors()), stream_key(&wall(1, "both"), 7, colors()));
+    for (command, size) in [("solid.dome", "height"), ("solid.bounding_solid", "margin")] {
+        let edit = |v| vec![("timeline.redefine".into(), json!({"feature": 4, "command": command, "params": {size: v}}))];
+        assert!(stream_key(&edit(1), 7, colors()).is_some(), "{command}");
+        assert_eq!(stream_key(&edit(1), 7, colors()), stream_key(&edit(2), 7, colors()), "{command}");
+    }
+    let named = |value| {
+        let mut cmds = wall(1, "inside");
+        cmds.insert(0, ("parameters.change".into(), json!({"name": "wall", "expression": value})));
+        cmds
+    };
+    assert!(stream_key(&named("1 mm"), 7, colors()).is_some());
+    assert_eq!(stream_key(&named("1 mm"), 7, colors()), stream_key(&named("2 mm"), 7, colors()));
+    assert!(stream_key(&named("1 mm")[..1], 7, colors()).is_none(), "a parameter on its own doesn't stream");
     let draft = |angle| vec![("solid.draft".into(), json!({"faces":[[5,0,5]],"neutral":"XY","angle":angle}))];
     assert!(stream_key(&draft(1), 7, colors()).is_some(), "a Draft angle streams");
     assert_eq!(stream_key(&draft(1), 7, colors()), stream_key(&draft(15), 7, colors()), "a typed-over angle is dropped, not waited for");
@@ -261,6 +280,308 @@ fn coil_preview_keeps_moving_while_its_pitch_changes() {
         let at = |v: i32| vec![(command.to_string(), json!({ field: v }))];
         assert!(stream_key(&at(from), 7, colors()).is_some(), "{command} {field} streams");
         assert_eq!(stream_key(&at(from), 7, colors()), stream_key(&at(to), 7, colors()), "{command} {field}");
+    }
+}
+
+/// Takes the finished preview of each size while the next one is asked for, and returns the top of
+/// what is shown after each.
+fn tops_while_dragged(s: &Session, commands: impl Fn(i32) -> Vec<(String, Value)>, sizes: [i32; 3]) -> Vec<f64> {
+    let [a, b, c] = sizes;
+    let mut pv = PreviewState::default();
+    let mut tops = Vec::new();
+    for (finished, wanted) in [(a, b), (b, c), (c, c)] {
+        let (old, new) = (commands(finished), commands(wanted));
+        let (old_key, key) = (job_key(&old, s.revision, colors()), job_key(&new, s.revision, colors()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        pv.running = Some((old_key, rx));
+        pv.running_tool = false;
+        pv.running_stream_key = stream_key(&old, s.revision, colors());
+        assert!(pv.running_stream_key.is_some(), "{old:?} streams");
+        tx.send(WorkerResult::settled(compute(s, &old, colors()))).unwrap();
+        pv.poll(key, stream_key(&new, s.revision, colors()));
+        assert!(pv.active && pv.error.is_none(), "{old:?} shows during the drag: {:?}", pv.error);
+        assert_eq!(pv.shown_key, Some(old_key));
+        assert_eq!(pv.shown_key == Some(key), finished == wanted, "only the final size satisfies the latest request");
+        tops.push(pv.bounds.max.z);
+    }
+    tops
+}
+
+/// A size of Revolve, Pipe or Hole dragged (#37089): each finished preview shows while the next
+/// computes; before, every one was dropped until the slider held still.
+#[test]
+fn feature_previews_keep_moving_while_a_size_changes() {
+    // The 10 mm square turned up about the X axis: its far edge stands at 10 sin(angle).
+    let turned = |angle: i32| vec![("solid.revolve".into(), json!({"sketch":"Profile","axis":"X","angle":format!("{angle} deg"),"operation":"new"}))];
+    let tops = tops_while_dragged(&fixture(), turned, [30, 45, 60]);
+    assert!(tops.iter().zip([5.0, 7.071068, 8.660254]).all(|(top, want)| (top - want).abs() < 1e-3), "{tops:?}");
+
+    let mut s = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::new("Feature drag"));
+    let body = s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Block"})).unwrap();
+    assert!(body.is_object(), "{body}");
+    // Round the block's top edge: half the pipe stands above it.
+    let pipe = |d: i32| vec![("solid.pipe".into(), json!({"path_body":"Block","path_edges":[[5,0,10]],"diameter":d,"operation":"new"}))];
+    let tops = tops_while_dragged(&s, pipe, [2, 4, 6]);
+    assert!(tops.iter().zip([11.0, 12.0, 13.0]).all(|(top, want)| (top - want).abs() < 0.05), "{tops:?}");
+    let hole = |d: i32| vec![("solid.hole".into(), json!({"position":[5,5,10],"type":"simple","diameter":d,"depth":4}))];
+    tops_while_dragged(&s, hole, [2, 3, 4]);
+}
+
+/// Which values of these features stream (#37089), in Edit Feature too; everything else is their
+/// setup, whose change starts a fresh preview.
+#[test]
+fn feature_sizes_stream_and_their_setup_does_not() {
+    let cases = [
+        ("solid.revolve", json!({"sketch":"P","axis":"X","angle":1,"angle2":1}), &["angle", "angle2"][..], &["sketch", "axis", "direction"][..]),
+        (
+            "solid.hole",
+            json!({"position":[0,0,0],"type":"simple","diameter":1,"depth":1,"cb_diameter":1,"cb_depth":1,"cs_diameter":1,"cs_angle":1,"tip_angle":1,"thread_depth":1}),
+            &["diameter", "depth", "cb_diameter", "cb_depth", "cs_diameter", "cs_angle", "tip_angle", "thread_depth"][..],
+            &["position", "type", "thread", "clearance", "to"][..],
+        ),
+        (
+            "solid.thread",
+            json!({"faces":[],"length":1,"offset":1,"clearance":1,"chamfer_depth":1,"chamfer_angle":1}),
+            &["length", "offset", "clearance", "chamfer_depth", "chamfer_angle"][..],
+            &["faces", "designation", "modeled"][..],
+        ),
+        ("solid.pipe", json!({"path_edges":[],"diameter":1,"wall":1}), &["diameter", "wall"][..], &["path_edges", "section"][..]),
+        ("solid.sweep", json!({"sketch":"P","path":[],"twist":1,"scale":1}), &["twist", "scale"][..], &["sketch", "path", "orientation"][..]),
+        ("solid.rib", json!({"curves":[],"thickness":1,"depth":1,"draft":1}), &["thickness", "depth", "draft"][..], &["curves", "flip"][..]),
+        ("solid.web", json!({"curves":[],"thickness":1,"depth":1,"draft":1}), &["thickness", "depth", "draft"][..], &["curves", "extend"][..]),
+        ("surface.offset", json!({"body":"S","faces":[],"distance":1}), &["distance"][..], &["faces", "chain"][..]),
+    ];
+    let key = |command: &str, params: &Value| stream_key(&[(command.to_string(), params.clone())], 7, colors());
+    let edit = |command: &str, params: &Value| {
+        stream_key(&[("timeline.redefine".into(), json!({"feature":3,"command":command,"params":params}))], 7, colors())
+    };
+    for (command, params, sizes, setup) in cases {
+        assert!(key(command, &params).is_some() && edit(command, &params).is_some(), "{command} streams");
+        for size in sizes {
+            let mut changed = params.clone();
+            changed[*size] = json!(2);
+            assert_eq!(key(command, &params), key(command, &changed), "{command} {size}");
+            assert_eq!(edit(command, &params), edit(command, &changed), "{command} {size}, edited");
+            changed.as_object_mut().unwrap().remove(*size);
+            assert_ne!(key(command, &params), key(command, &changed), "{command} without {size} is another setup");
+        }
+        for field in setup {
+            let mut changed = params.clone();
+            changed[*field] = json!("other");
+            assert_ne!(key(command, &params), key(command, &changed), "{command} {field}");
+        }
+    }
+}
+
+/// A 100 x 60 mm plate 2 mm thick, its bends 2 mm in radius.
+fn sheet_plate() -> Session {
+    let mut s = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::new("Sheet metal drag"));
+    for (command, params) in [
+        ("sheet.manage_rules", json!({"name":"AL2","thickness":"2 mm","bend_radius":"2 mm","active":true})),
+        ("sketch.create", json!({"plane":"XY","name":"Base"})),
+        ("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[100,60]})),
+        ("sketch.finish", json!({})),
+        ("sheet.flange", json!({"sketch":"Base","body_name":"Plate"})),
+    ] {
+        s.execute(command, &params).unwrap();
+    }
+    s
+}
+
+/// A size of Flange, Hem, Jog or Fold dragged (#37089): each finished preview shows while the next
+/// computes, new and in Edit Feature; before, every one was dropped until the drag stopped. What
+/// is shown is as high as the finished size makes it, not the size asked for since.
+#[test]
+fn sheet_metal_previews_keep_moving_while_a_size_changes() {
+    let mut s = sheet_plate();
+    let grows = |tops: &[f64], step: f64| tops.windows(2).all(|w| (w[1] - w[0] - step).abs() < 1e-3);
+
+    // Square to the plate, a flange reaches as much further up as its height grows.
+    let flange = |height: i32| json!({"edges":[[50,0,2]],"height":height});
+    let tops = tops_while_dragged(&s, |h| vec![("sheet.flange".into(), flange(h))], [20, 25, 30]);
+    assert!(grows(&tops, 5.0), "flange height {tops:?}");
+    // Its edge's own height does the same.
+    let own = |h: i32| vec![("sheet.flange".into(), json!({"edges":[{"point":[50,0,2],"height":h}],"height":10}))];
+    let tops = tops_while_dragged(&s, own, [20, 25, 30]);
+    assert!(grows(&tops, 5.0), "an edge's own height {tops:?}");
+    // Up to a right angle, a steeper flange stands higher.
+    let turned = |angle: i32| vec![("sheet.flange".into(), json!({"edges":[[50,0,2]],"height":20,"angle":format!("{angle} deg")}))];
+    let tops = tops_while_dragged(&s, turned, [30, 45, 60]);
+    assert!(tops.windows(2).all(|w| w[1] > w[0] + 1.0), "flange angle {tops:?}");
+
+    // The hem lies over the plate: a wider gap lifts its top by as much.
+    let hem = |gap: i32| vec![("sheet.hem".into(), json!({"edges":[[50,0,0]],"length":12,"gap":gap}))];
+    let tops = tops_while_dragged(&s, hem, [1, 2, 3]);
+    assert!(grows(&tops, 1.0), "hem gap {tops:?}");
+
+    // A jog lifts the plate past its line by its offset.
+    let line = json!([[50, 0, 2], [50, 60, 2]]);
+    let jog = |offset: i32| vec![("sheet.jog".into(), json!({"points":line,"fixed":[10,30,2],"offset":offset}))];
+    let tops = tops_while_dragged(&s, jog, [10, 12, 14]);
+    assert!(grows(&tops, 2.0), "jog offset {tops:?}");
+    let fold = |angle: i32| vec![("sheet.fold".into(), json!({"points":line,"fixed":[10,30,2],"angle":format!("{angle} deg")}))];
+    let tops = tops_while_dragged(&s, fold, [30, 45, 60]);
+    assert!(tops.windows(2).all(|w| w[1] > w[0] + 1.0), "fold angle {tops:?}");
+
+    let feature = s.execute("sheet.flange", &flange(15)).unwrap()["feature"].as_u64().unwrap();
+    let edit = |h: i32| vec![("timeline.redefine".into(), json!({"feature":feature,"command":"sheet.flange","params":flange(h)}))];
+    let tops = tops_while_dragged(&s, edit, [20, 25, 30]);
+    assert!(grows(&tops, 5.0), "flange height, edited {tops:?}");
+}
+
+/// Two flanges that meet at a corner, their height dragged (#37089): the finished height shows, but
+/// its corner is not offered for the height asked for since. The last height, once it is in, offers
+/// the corner again.
+#[test]
+fn a_dragged_flange_offers_its_corners_for_the_current_size_only() {
+    let s = sheet_plate();
+    let flanges = |height: i32| vec![("sheet.flange".to_string(), json!({"edges":[[50,0,2],[100,30,2]],"height":height}))];
+    let mut pv = PreviewState::default();
+    let mut tops = Vec::new();
+    for (finished, wanted) in [(20, 25), (25, 30), (30, 30)] {
+        let (old, new) = (flanges(finished), flanges(wanted));
+        let key = job_key(&new, s.revision, colors());
+        let built = compute(&s, &old, colors()).unwrap();
+        assert_eq!(built.flange_corners.len(), 1, "the two flanges meet at one corner");
+        let (tx, rx) = std::sync::mpsc::channel();
+        pv.running = Some((job_key(&old, s.revision, colors()), rx));
+        pv.running_stream_key = stream_key(&old, s.revision, colors());
+        tx.send(WorkerResult::settled(Ok(built))).unwrap();
+        pv.poll(key, stream_key(&new, s.revision, colors()));
+        assert!(pv.active && pv.error.is_none(), "the finished height shows during the drag: {:?}", pv.error);
+        let current = finished == wanted;
+        assert_eq!(pv.flange_corners.len(), usize::from(current));
+        assert_eq!(pv.flange_faces.len(), usize::from(current));
+        assert_eq!(pv.shown_key == Some(key), current, "only the final height satisfies the latest request");
+        tops.push(pv.bounds.max.z);
+    }
+    assert!(tops.windows(2).all(|w| (w[1] - w[0] - 5.0).abs() < 1e-3), "{tops:?}");
+
+    // A height refused on the way is not reported for the one asked for since: the last good
+    // flange stays.
+    let (old, new) = (flanges(0), flanges(35));
+    let (tx, rx) = std::sync::mpsc::channel();
+    pv.running = Some((job_key(&old, s.revision, colors()), rx));
+    pv.running_stream_key = stream_key(&old, s.revision, colors());
+    tx.send(WorkerResult::settled(Err("the height is refused".into()))).unwrap();
+    pv.poll(job_key(&new, s.revision, colors()), stream_key(&new, s.revision, colors()));
+    assert!(pv.running.is_none() && pv.error.is_none() && pv.active, "{:?}", pv.error);
+    assert_eq!(Some(pv.bounds.max.z), tops.last().copied());
+}
+
+/// Which values of the sheet metal features stream (#37089), a flange's also in its rows for each
+/// edge, segment, further bend and corner; everything else is their setup, whose change starts a
+/// fresh preview.
+#[test]
+fn sheet_metal_sizes_stream_and_their_setup_does_not() {
+    let flange = json!({
+        "type":"edge", "position":"inside", "flip":false, "distance":1, "height":1, "angle":1, "radius":1, "offset":1,
+        "start_setback":1, "end_setback":1, "start_extension":1, "end_extension":1, "corner_relief":1, "corner_relief_shape":"round",
+        "bend_relief_shape":"tear", "height_from":"inner", "rule":"AL2", "body":"Plate",
+        "edges":[[50,0,2], {"point":[100,30,2], "height":1, "angle":1,
+            "segments":[{"from":0.1, "to":0.5, "height":1, "angle":1, "flip":false, "relief":{"shape":"round", "width":1, "depth":1}}]}],
+        "then":[{"height":1, "angle":1, "flip":true}],
+        "corners":[{"covering":"a", "covered":"b", "kind":"partial_overlap", "overlap":1, "gap":1}],
+    });
+    let cases = [
+        (
+            "sheet.flange",
+            flange,
+            &[
+                "/distance",
+                "/height",
+                "/angle",
+                "/radius",
+                "/offset",
+                "/start_setback",
+                "/end_setback",
+                "/start_extension",
+                "/end_extension",
+                "/corner_relief",
+                "/edges/1/height",
+                "/edges/1/angle",
+                "/edges/1/segments/0/from",
+                "/edges/1/segments/0/to",
+                "/edges/1/segments/0/height",
+                "/edges/1/segments/0/angle",
+                "/edges/1/segments/0/relief/width",
+                "/edges/1/segments/0/relief/depth",
+                "/then/0/height",
+                "/then/0/angle",
+                "/corners/0/overlap",
+                "/corners/0/gap",
+            ][..],
+            &[
+                "/type",
+                "/position",
+                "/flip",
+                "/corner_relief_shape",
+                "/bend_relief_shape",
+                "/height_from",
+                "/rule",
+                "/body",
+                "/edges/0",
+                "/edges/1/point",
+                "/edges/1/segments/0/flip",
+                "/edges/1/segments/0/relief/shape",
+                "/then/0/flip",
+                "/corners/0/covering",
+                "/corners/0/kind",
+            ][..],
+        ),
+        (
+            "sheet.hem",
+            json!({"edges":[[50,0,2]],"length":1,"gap":1,"flip":false,"body":"Plate"}),
+            &["/length", "/gap"][..],
+            &["/edges", "/flip", "/body"][..],
+        ),
+        (
+            "sheet.jog",
+            json!({"sketch":1,"curve":"l1","offset":1,"angle":1,"radius":1,"measure":"outside","position":"start","stays":"left","flip":false}),
+            &["/offset", "/angle", "/radius"][..],
+            &["/sketch", "/curve", "/measure", "/position", "/stays", "/flip"][..],
+        ),
+        (
+            "sheet.fold",
+            json!({"sketch":1,"curve":"l1","angle":1,"radius":1,"position":"centerline","fixed":[0,0,0],"stays":"left","flip":false}),
+            &["/angle", "/radius"][..],
+            &["/sketch", "/curve", "/position", "/fixed", "/stays", "/flip"][..],
+        ),
+        ("sheet.path_flange", json!({"edge":[50,0,2],"sketch":1,"curves":["l1"],"radius":1}), &["/radius"][..], &["/edge", "/sketch", "/curves"][..]),
+        (
+            "sheet.corner_join",
+            json!({"covering":"a","covered":"b","kind":"partial_overlap","overlap":1,"gap":1}),
+            &["/overlap", "/gap"][..],
+            &["/covering", "/covered", "/kind"][..],
+        ),
+    ];
+    let key = |command: &str, params: &Value| stream_key(&[(command.to_string(), params.clone())], 7, colors());
+    let edit = |command: &str, params: &Value| {
+        stream_key(&[("timeline.redefine".into(), json!({"feature":3,"command":command,"params":params}))], 7, colors())
+    };
+    for (command, params, sizes, setup) in cases {
+        assert!(key(command, &params).is_some() && edit(command, &params).is_some(), "{command} streams");
+        for size in sizes {
+            let mut changed = params.clone();
+            *changed.pointer_mut(size).unwrap() = json!(2);
+            assert_eq!(key(command, &params), key(command, &changed), "{command} {size}");
+            assert_eq!(edit(command, &params), edit(command, &changed), "{command} {size}, edited");
+            let (row, name) = size.rsplit_once('/').unwrap();
+            changed.pointer_mut(row).unwrap().as_object_mut().unwrap().remove(name);
+            assert_ne!(key(command, &params), key(command, &changed), "{command} without {size} is another setup");
+        }
+        for field in setup {
+            let mut changed = params.clone();
+            *changed.pointer_mut(field).unwrap() = json!("other");
+            assert_ne!(key(command, &params), key(command, &changed), "{command} {field}");
+        }
+        // One more row in a list is another setup.
+        for list in ["edges", "then", "corners"] {
+            let mut changed = params.clone();
+            let Some(rows) = changed.get_mut(list).and_then(Value::as_array_mut) else { continue };
+            rows.extend(rows.last().cloned());
+            assert_ne!(key(command, &params), key(command, &changed), "{command} with another of its {list}");
+        }
     }
 }
 
