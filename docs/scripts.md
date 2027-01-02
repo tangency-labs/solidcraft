@@ -59,6 +59,17 @@ the script. `eval` (also called `inspect`) still writes its report. The
 sketch's timeline entry includes the warning. `--quiet` silences stdout
 and leaves the warning on stderr.
 
+## A sketch that does not follow the model
+
+A parameter change can move the model so far that a later sketch, which projects its edges, can't follow:
+its constraints conflict. The sketch then stays as it was, or follows only in part, and what is built on it,
+such as a hole, may be in the wrong place although no feature fails. `run` and `eval` name each such sketch
+on stderr, with or without `--quiet`. The exit status stays the same, and the files are written.
+
+```text
+Arms: warning: the sketch constraints conflict (k1, k2, k3, k4); the sketch did not follow as its constraints ask, so what is built on it may be in the wrong place
+```
+
 ## Stop on an import warning
 
 A STEP file can load even when the reader has to leave out a solid. By default,
@@ -78,8 +89,14 @@ with or without this option. Without it, a part that needs repair is still
 named on stderr.
 The warning still appears on stderr. The command stops before it runs a script
 or writes `--save`, `--out` or `--json-out`, even with `--allow-errors`.
-This applies to a positional input file or `--in`. Imports inside scripts keep
-their normal behavior.
+This applies to a positional input file or `--in`.
+
+The option also covers a file that a script step imports, with
+`file.insert_step`, `file.insert_mesh`, `file.import` or `doc.open`. That step
+fails when the import has such a warning, so the steps after it don't run and
+nothing is written by `--save`, `--out` or `--json-out`. With `--results`, the
+report names the step that stopped. Only a STEP, mesh or point cloud file is
+checked: a file that a plugin imports through `file.import` is not covered.
 
 ## Stop on a warning in the timeline
 

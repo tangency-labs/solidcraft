@@ -208,7 +208,6 @@ pub(super) fn rounds_without_strips(
         edges,
         each,
         edge_turns,
-        split,
     } = asked;
     let Some((&size, rest)) = each.split_first() else {
         return Ok(None);
@@ -283,7 +282,6 @@ pub(super) fn rounds_without_strips(
         Corners::Filled,
         options,
         InTurn::No,
-        split,
     )
     .map_err(refusal)?;
     if !body.take_from_unchanged(&now.body, seen) {

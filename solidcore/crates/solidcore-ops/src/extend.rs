@@ -21,7 +21,7 @@
 //! other such face (one with holes, or trimmed within its plane), or one whose widening is
 //! refused (but for a distance below the side's resolution, which no route extends), is
 //! extended by growing its trim within the surface instead, as the kernel's
-//! [`extend_trim`] makes it: the edge moved outward by the distance, its neighbours carried
+//! [`extend_trim_together`] makes it: the edge moved outward by the distance, its neighbours carried
 //! along their tangents to meet it, its holes kept; every continuation is the plane itself.
 //!
 //! A curved face that is its surface's whole box, the edge all of one side of it, grows its
@@ -74,11 +74,15 @@ use solidcore::topology::brep::trim_extend::curved::{
 use solidcore::topology::brep::trim_extend::turn::room_to_a_turn;
 /// The room a sheet's edges have round their cylinder ([`extend_room_to_a_turn`]).
 pub use solidcore::topology::brep::trim_extend::turn::TurnRoom;
-use solidcore::topology::brep::trim_extend::{extend_circular_rim, extend_trim, TrimExtension};
+use solidcore::topology::brep::trim_extend::{
+    extend_circular_rim, extend_trim_together, TrimExtension,
+};
 use solidcore::topology::face::{p1 as face_p1, p2 as face_p2, p4 as face_p4};
 use solidcore::topology::{Brep, EdgeId, FaceId};
 use solidcore::{EntityRef, SolidError};
 use solidcore_convert::brep::Order;
+
+use std::collections::BTreeSet;
 
 use crate::body::{copy_attributes, finish, upward, Body, Expect};
 use crate::error::status;
@@ -386,7 +390,7 @@ fn extension(
 ///   its surface as a trimmed one does (below), every point of the new edge the distance from
 ///   the old, or where that cannot be built its surface as before ([`extend_sheet_measured`]). A
 ///   face on a surface that goes on past its trims (a plane) that is not its surface's whole box,
-///   or has holes, is extended by growing its trim ([`extend_trim`]: the edge, on its outer loop,
+///   or has holes, is extended by growing its trim ([`extend_trim_together`]: the edge, on its outer loop,
 ///   moved `distance` outward, its neighbours carried along their tangents or, at a rounded or an
 ///   inside corner, kept or cut back), the same for every `how`; so is a whole one whose surface's widening is refused. A curved face that is not its
 ///   surface's whole box, has holes, or whose edge is not all of one side of the box (a trimmed
@@ -414,7 +418,7 @@ fn extension(
 ///   into one, an edge between two faces, a side whose collapse is undecided, a surface with no
 ///   exact extension; on a curved face trimmed within its surface, the trim refused
 ///   ([`extend_trim_on_surface`]: an outer loop of fewer than three edges, a neighbour that never
-///   meets the moved edge, neighbours meeting it the wrong way round); on a plane, the trim refused ([`extend_trim`]:
+///   meets the moved edge, neighbours meeting it the wrong way round); on a plane, the trim refused ([`extend_trim_together`]:
 ///   neighbours that cross, a moved edge crossing the others); across a curved face
 ///   and the planes beside it, the sheet not that ([`extended_side`]'s refusals: a plane's edge
 ///   that does not run on into a curved face, faces beyond the curved face and the planes beside
@@ -462,6 +466,48 @@ pub fn extend_sheet_measured(
     measure: Measure,
 ) -> Result<(Body, Option<ExtendNote>)> {
     extend_sheet_with_splits(sheet, order, edge, distance, how, measure, false)
+}
+
+/// A sheet of one flat face continued `distance` past several of its outer edges at once
+/// ([`extend_trim_together`]): the edges `edges` (named twice, taken once) all move together, so
+/// two that run smoothly into each other still do, in whatever order they are named, and every
+/// continuation is the same. `None` for any other sheet and for fewer than two edges: extended
+/// one after another by [`extend_sheet`].
+///
+/// # Errors
+/// Those of [`extend_sheet`] on a flat face; [`Error::NoEffect`] for a distance within the body's
+/// tolerance.
+pub fn extend_flat_sheet(
+    sheet: &Body,
+    order: &Order,
+    edges: &[usize],
+    distance: f64,
+) -> Result<Option<Body>> {
+    if !(distance.is_finite() && distance > 0.0) {
+        return Err(Error::Argument);
+    }
+    let picked = edges
+        .iter()
+        .map(|&e| order.edges.get(e).copied().ok_or(Error::Argument))
+        .collect::<Result<BTreeSet<EdgeId>>>()?;
+    if picked.len() < 2 {
+        return Ok(None);
+    }
+    let picked: Vec<EdgeId> = picked.into_iter().collect();
+    read_body("extend_flat_sheet", sheet, |k, b| {
+        let faces = brep_p1::faces(b, None)?;
+        let [f] = faces.as_slice() else {
+            return Ok(Ok(None));
+        };
+        if !face_p2::surface(b, *f)?.is_some_and(Surface::reaches_past_trims) {
+            return Ok(Ok(None));
+        }
+        if distance <= b.tolerance() {
+            return Ok(Err(Error::NoEffect));
+        }
+        Ok(trim_grown(k, b, *f, &picked, distance)?.map(Some))
+    })
+    .and_then(|r| r.map(|b| b.map(Body::new)))
 }
 
 /// [`extend_sheet_measured`] preserving interior split vertices along ungrown sides of a
@@ -629,7 +675,7 @@ fn one_face(
             return Ok(r.map(plain));
         }
     }
-    Ok(trim_grown(k, b, f, picked, distance)?.map(plain))
+    Ok(trim_grown(k, b, f, &[picked], distance)?.map(plain))
 }
 
 /// [`one_face`] on a curved face that is its surface's whole box, side `grow` of which the
@@ -709,7 +755,7 @@ pub fn extend_circular_rim_with_history(
             let Some(trim) = extend_circular_rim(k, b, *f, distance)? else {
                 return Ok(Ok(false));
             };
-            Ok(trim_finished(k, b, *f, None, trim)?.map(|grown| {
+            Ok(trim_finished(k, b, *f, trim, Vec::new())?.map(|grown| {
                 *b = grown;
                 true
             }))
@@ -718,20 +764,21 @@ pub fn extend_circular_rim_with_history(
     Ok(edit.map(|(history, record, _)| (record, history)))
 }
 
-/// [`one_face`] on a plane face by its trim ([`extend_trim`]): the edge, on its outer loop,
-/// moved `distance` outward, its neighbours carried along their tangents.
+/// [`one_face`] on a plane face by its trim ([`extend_trim_together`]): the edges, on its outer
+/// loop, moved `distance` outward, their neighbours carried along their tangents.
 fn trim_grown(
     k: &mut Kernel,
     b: &Brep,
     f: FaceId,
-    picked: EdgeId,
+    picked: &[EdgeId],
     distance: f64,
 ) -> solidcore::Result<Result<Brep>> {
-    // the trim grows past an edge of its outer loop, not of a hole
-    if !face_p4::edges(b, f, None, true, None)?.contains(&picked) {
+    // the trim grows past edges of its outer loop, not of a hole
+    let outer = face_p4::edges(b, f, None, true, None)?;
+    if !picked.iter().all(|e| outer.contains(e)) {
         return Ok(Err(Error::Argument));
     }
-    let made = match extend_trim(k, b, f, picked, distance) {
+    let (made, run_on) = match extend_trim_together(k, b, f, picked, distance) {
         Ok(made) => made,
         Err(e) if e.is_unported() || e.is_cancelled() => return Err(e),
         Err(SolidError::NotConverged { .. }) => {
@@ -741,25 +788,22 @@ fn trim_grown(
         }
         Err(e) => return Ok(Err(refused(e))),
     };
-    trim_finished(k, b, f, Some(picked), made)
+    trim_finished(k, b, f, made, run_on)
 }
 
-/// Tag the grown face and edges as those of `b` they continue. A whole circular rim
-/// has no single picked edge and no extra segments carrying one on.
+/// The face `f` of `b` with its trim grown, `made`, as the new sheet, `run_on` each picked edge with an
+/// edge that carries it on once moved: its face and
+/// edges tagged as those of `b` they continue.
 fn trim_finished(
     k: &mut Kernel,
     b: &Brep,
     f: FaceId,
-    picked: Option<EdgeId>,
     made: TrimExtension,
+    run_on: Vec<(EdgeId, EdgeId)>,
 ) -> solidcore::Result<Result<Brep>> {
     let mut r = made.brep;
     copy_attributes(b, EntityRef::Face(f), &mut r, EntityRef::Face(made.face))?;
-    // (the edges that carry the moved edge on are the picked edge moved out, as it is)
-    let run_on = made
-        .run_on
-        .into_iter()
-        .filter_map(|to| picked.map(|from| (from, to)));
+    // (the edges that carry a moved edge on are the picked edge moved out, as it is)
     for (from, to) in made.edges.into_iter().chain(run_on) {
         copy_attributes(b, EntityRef::Edge(from), &mut r, EntityRef::Edge(to))?;
     }
@@ -818,7 +862,8 @@ fn finish_curved_trim(
         }
         Err(e) => return Ok(Err(refused(e))),
     };
-    trim_finished(k, b, f, Some(picked), made)
+    let run_on = made.run_on.iter().map(|to| (picked, *to)).collect();
+    trim_finished(k, b, f, made, run_on)
 }
 
 /// The side of the box `dom` of face `f`'s surface `surf` that `picked` runs along all of, the
@@ -1144,7 +1189,7 @@ pub fn past_corner_ordered(
 /// [`extend_sheet_measured`]'s route for it at [`Measure::AtMiddle`], and the caller sews them.
 ///
 /// Ops tells the kernel which faces grow their trim within their surfaces (the faces
-/// [`extend_sheet`] routes to [`extend_trim`] or [`extend_trim_on_surface`]): only
+/// [`extend_sheet`] routes to [`extend_trim_together`] or [`extend_trim_on_surface`]): only
 /// corners with such a face are solved; a corner of faces that grow their surfaces past a side of
 /// their boxes keeps `distance` on both, as they meet today. It computes nothing.
 ///
@@ -1154,7 +1199,7 @@ pub fn past_corner_ordered(
 /// - [`Error::Unsupported`] (with what): an edge between two faces; the kernel's refusals (a face
 ///   with another picked edge that must move on to meet a corner, a face that would move more than four times the distance to meet a corner, faces that carry their
 ///   shared side along different curves, corners that do not settle) and those of each face's
-///   grown trim ([`extend_trim`], [`extend_trim_on_surface`]);
+///   grown trim ([`extend_trim_together`], [`extend_trim_on_surface`]);
 /// - [`Error::NotExact`]: an offset or a corner not met to the kernel's stop;
 /// - the kernel's errors.
 pub fn extend_distances_at_corners(
@@ -1335,6 +1380,53 @@ mod tests {
             .iter()
             .position(|&e| edge_distance(&k, &b, e, p) < 1e-9)
             .unwrap()
+    }
+
+    /// The trapezoid between (0, 0)-(10, 0) and (2, 6)-(7, 6) as a sheet, turned over if
+    /// `turned`, and its order. Not its plane's whole box, so its trim grows.
+    fn trapezoid(turned: bool) -> (Body, Order) {
+        let line = |start, end| vec![Curve::Line { start, end }];
+        let sections = [
+            line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+            line([2.0, 6.0, 0.0], [7.0, 6.0, 0.0]),
+        ];
+        let body = crate::sweep::loft(&sections, 1, false).unwrap();
+        let mut order = body.own_order();
+        if turned {
+            order = body.turn_over(&order).unwrap().order;
+        }
+        (body, order)
+    }
+
+    /// A flat sheet moved out at one edge or at two at once faces the way it did, turned over or
+    /// not (#42126): its side is its plane's own, and its trim is drawn anew on that plane.
+    #[test]
+    fn a_flat_sheet_extended_at_one_edge_or_two_faces_the_way_it_did() {
+        let normal = |body: &Body, order: &Order| {
+            let at = body.face_normal_at_point(order, 0, [5.0, 3.0, 0.0]);
+            at.unwrap().unwrap().value
+        };
+        let was = |turned: bool| {
+            let (body, order) = trapezoid(turned);
+            normal(&body, &order)
+        };
+        assert!((was(false)[2] + was(true)[2]).abs() < 1e-12);
+        for turned in [false, true] {
+            let (body, order) = trapezoid(turned);
+            let picks = [[8.5, 3.0, 0.0], [4.5, 6.0, 0.0]].map(|p| edge_at(&body, &order, p));
+            let two = extend_flat_sheet(&body, &order, &picks, 2.0)
+                .unwrap()
+                .unwrap();
+            let one = extend_sheet(&body, &order, picks[0], 2.0, Continuation::Natural).unwrap();
+            for out in [two, one] {
+                let now = normal(&out, &out.own_order());
+                assert_eq!(
+                    now[2].signum(),
+                    was(turned)[2].signum(),
+                    "{turned}: {now:?}"
+                );
+            }
+        }
     }
 
     fn step_box(body: &Body) -> (SurfaceKind, Extent2d) {

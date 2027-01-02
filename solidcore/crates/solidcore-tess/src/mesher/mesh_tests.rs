@@ -16,7 +16,7 @@ use solidcore::Vec3;
 
 use crate::vec::VecExt as _;
 
-use super::{Lenient, Planar, Planned, PoleCap, Purpose, Shape, Sides, SplitSide, cap_fan, cap_ring, edges, on_edges, plan_face, poles, ring_off_boundary, seam, size, uv};
+use super::{Lenient, Line, Planar, Planned, PoleCap, Purpose, Shape, Sides, SplitSide, cap_fan, cap_ring, edges, on_edges, plan_face, poles, ring_off_boundary, seam, size, uv};
 use solidcore::math::det;
 
 fn record(body: &solidcore_ops::Body) -> brep::Brep {
@@ -972,6 +972,50 @@ fn a_ball_cut_where_its_seam_touches_a_face_is_planned_whole() {
     }
 }
 
+/// tangency-labs/solidcraft#43471: a ball of radius 7.78 joined to a cylinder of radius 13.7
+/// along X, 3 long, as SolidCraft's kernel builds them: 6 faces, all of which mesh at the
+/// Normal, Fine and Ultra display qualities, and one of which got no triangles at the Coarse
+/// display quality (a chord of 3/1000 of its size, facets turning up to 30 degrees) and at the
+/// coarse chord the body's validity is checked at (a hundredth of its size): the body was
+/// called unsound, "1 face(s) don't mesh". Every face is planned at those tolerances.
+#[test]
+fn a_ball_joined_to_a_short_cylinder_is_planned_whole_when_coarse() {
+    let name = "issue_43471_ball_on_cylinder_x";
+    let b = crate::fixtures::fixture(name);
+    let size = crate::fixtures::size_of(name);
+    assert_eq!(b.faces.len(), 6);
+    let coarse_display = crate::MeshTolerance { chord: size * 3e-3, angle: Some(30f64.to_radians()) };
+    for t in [crate::MeshTolerance::chord(size * 0.01), coarse_display, crate::MeshTolerance::display_of(size)] {
+        let (plan, stats) = crate::plan(&b, &t, size).expect("a plan");
+        assert!(stats.unmeshed.is_empty(), "{t:?}: {:?}", stats.unmeshed);
+        let meshed: std::collections::BTreeSet<u32> = plan.faces.iter().filter(|f| !f.triangles.is_empty()).map(|f| f.face).collect();
+        assert_eq!(meshed.len(), 6, "{t:?}: the faces with triangles {meshed:?}");
+    }
+}
+
+/// tangency-labs/solidcraft#43471: a ball of radius 7 joined to a cylinder of radius 43.5 and
+/// height 44.5 about Z, the ball's centre 6.4 off the axis and 5.8 under the top, as
+/// SolidCraft's kernel builds them. Its STL export at the chords 0.5, 1 and 2 mm was refused,
+/// "face 3 (rational spline): triangulation does not follow the boundary"; at 0.2 mm it
+/// exported. It meshes closed at all four.
+#[test]
+fn a_ball_joined_into_a_cylinders_top_meshes_at_coarse_chords() {
+    let name = "issue_43471_ball_on_cylinder_z";
+    let b = crate::fixtures::fixture(name);
+    let size = crate::fixtures::size_of(name);
+    for chord in [0.2, 0.5, 1.0, 2.0] {
+        let what = format!("chord {chord}");
+        let (plan, stats) = match crate::mesh(&b, &MeshSpec::chord(chord), size, None) {
+            Ok(done) => done,
+            Err(e) => panic!("{what}: {e}"),
+        };
+        assert!(stats.unmeshed.is_empty(), "{what}: {:?}", stats.unmeshed);
+        let (w, refused) = plan.welded().expect("welded");
+        assert!(refused.is_empty(), "{what}: {refused:?}");
+        assert_closed(&w, &what);
+    }
+}
+
 /// A rational spline sphere of radius 10, as a kernel writes one: u round the axis in four
 /// quarter arcs, v from the south pole to the north in two, each arc's middle weight 1/2^(1/2).
 /// Its parameters run unevenly round each arc.
@@ -1879,6 +1923,65 @@ fn a_slit_inside_a_face_needs_its_triangles() {
     }
 }
 
+/// The straight generators add no sag. Each pair of matching rim segments bounds
+/// one quadrilateral, hence two wall triangles regardless of the pin's length.
+#[test]
+fn chord_only_cylinder_joins_matching_rims_without_axial_rows() {
+    let faces = FaceModes { planar: PlanarFaces::Compact, curved: CurvedFaces::Chord };
+    let spec = MeshSpec::chord(0.01);
+    let radius = 2.2;
+    for height in [5.0_f64, 20.0, 50.0, 100.0] {
+        let b = record(&make_cylinder([0.0; 3], radius, height).expect("pin"));
+        let size = (height * height + 8.0 * radius * radius).sqrt();
+        let (plan, _) = crate::mesh_with_planar(&b, &spec, faces, size, None).expect("chord");
+        let (w, refused) = plan.welded().expect("welded");
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_closed(&w, "pin");
+        let rim = w.positions.iter().filter(|p| p.z == 0.0).count();
+        let mut walls = 0;
+        for (t, &f) in w.triangles.iter().zip(&w.tri_face) {
+            if !matches!(b.faces[f as usize].surface, brep::Surface::Cylinder { .. }) {
+                continue;
+            }
+            walls += 1;
+            let [a, b, c] = t.map(|i| {
+                let p = w.positions[i as usize];
+                [p.x, p.y, 0.0]
+            });
+            // A strip projects onto its rim chord. Its nearest point to the axis
+            // sets the largest inward deviation, and its farthest is a corner.
+            let nearest = segment_distance(a, b).min(segment_distance(b, c)).min(segment_distance(c, a));
+            assert!(radius - nearest <= spec.chord);
+            assert!(norm(a).max(norm(b)).max(norm(c)) - radius <= spec.chord);
+        }
+        assert_eq!(walls, 2 * rim, "pin height {height}");
+    }
+}
+
+#[test]
+fn chord_only_cylinder_respects_requested_side_lengths() {
+    let b = record(&make_cylinder([0.0; 3], 2.2, 5.0).expect("pin"));
+    let faces = FaceModes { planar: PlanarFaces::Compact, curved: CurvedFaces::Chord };
+    let size = (5.0_f64 * 5.0 + 2.0 * 4.4 * 4.4).sqrt();
+    let limit = 0.5;
+    let field = |_: P| limit;
+    let spec = MeshSpec::chord(0.01);
+    for (spec, local) in [(MeshSpec { size: Some(limit), ..spec }, false), (spec, true)] {
+        let (plan, _) = crate::mesh_with_planar(&b, &spec, faces, size, if local { Some(&field) } else { None }).expect("sized");
+        let (w, refused) = plan.welded().expect("welded");
+        assert!(refused.is_empty());
+        assert_closed(&w, "sized pin");
+        for (t, &f) in w.triangles.iter().zip(&w.tri_face) {
+            if matches!(b.faces[f as usize].surface, brep::Surface::Cylinder { .. }) {
+                let [a, b, c] = t.map(|i| w.positions[i as usize]);
+                for (p, q) in [(a, b), (b, c), (c, a)] {
+                    assert!(length(sub(p, q)) <= 1.5 * limit);
+                }
+            }
+        }
+    }
+}
+
 /// #25950: `CurvedFaces::Chord` meshes a curved face to the chord alone. A sheet 0.75 mm thick
 /// bent about 10 degrees at radius 600, 90 long (the reporter's roof sheet, smaller): its long
 /// planar sides are strips 0.75 wide, sharp triangles on boundary nodes alone, which make the
@@ -2664,8 +2767,8 @@ fn a_cones_pole_ring_on_its_circles_pcurve_splits_the_seam() {
     let mut pts = rim.to_vec();
     pts.extend([vertex, apex, vertex]);
     let circle: Vec<Vec3> = std::iter::once(vertex).chain(rim).chain(std::iter::once(vertex)).collect();
-    let lines = vec![circle.clone(), vec![vertex, apex], vec![apex, vertex]];
-    let plan = |uv: Vec<[f64; 2]>, pts: Vec<Vec3>, lines: &[Vec<Vec3>]| {
+    let lines: Vec<Line> = [circle.clone(), vec![vertex, apex], vec![apex, vertex]].into_iter().map(Line::new).collect();
+    let plan = |uv: Vec<[f64; 2]>, pts: Vec<Vec3>, lines: &[Line]| {
         let mut stats = PlanStats::default();
         let l = seam::Loop { uv, pts };
         plan_face(174, "rational spline", &s, std::slice::from_ref(&l), lines, &rules, size, 0.01, &mut stats, Lenient::No, Purpose::Mesh(shape))
@@ -2686,7 +2789,7 @@ fn a_cones_pole_ring_on_its_circles_pcurve_splits_the_seam() {
     uv.splice(10..10, [[0.0, v_mid]]);
     pts.splice(8..8, [mid]);
     pts.splice(10..10, [mid]);
-    let lines = vec![circle, vec![vertex, mid, apex], vec![apex, mid, vertex]];
+    let lines: Vec<Line> = [circle, vec![vertex, mid, apex], vec![apex, mid, vertex]].into_iter().map(Line::new).collect();
     let kept = Shape { sides: Sides::Kept, ..shape };
     let mut stats = PlanStats::default();
     let l = seam::Loop { uv, pts };

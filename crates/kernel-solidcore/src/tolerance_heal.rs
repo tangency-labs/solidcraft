@@ -22,7 +22,10 @@
 
 use std::collections::BTreeMap;
 
+use solidcore_record::brep::{Curve2, Edge, Loop, Surface};
+
 use crate::body::Body;
+use crate::history::{BodyHistory as _, Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
 use crate::validation::CheckFailure;
 use crate::{KernelError, Result};
 
@@ -88,7 +91,10 @@ pub(crate) fn heal_ahead_unless(body: &Body, unneeded: Option<&solidcore_ops::ca
     if unneeded.is_some_and(solidcore_ops::cancel::CancelToken::is_cancelled) {
         return None;
     }
-    let form = body.ops_body()?;
+    let form = match body.ops_body_as_read()? {
+        Ok(form) => form,
+        Err(e) => return Some(OpsHeal(Err(e))),
+    };
     let (ops, order) = &*form;
     let heal = || solidcore_ops::heal::heal_tolerance_defects_beside(ops, order, join_unless(unneeded));
     Some(OpsHeal(match stop_also(unneeded) {
@@ -99,7 +105,10 @@ pub(crate) fn heal_ahead_unless(body: &Body, unneeded: Option<&solidcore_ops::ca
 
 /// [`heal_ahead`], stopped once it makes more changes than `most`, which its caller would not take.
 fn heal_within(body: &Body, most: solidcore_ops::heal::Most) -> Option<OpsHeal> {
-    let form = body.ops_body()?;
+    let form = match body.ops_body_as_read()? {
+        Ok(form) => form,
+        Err(e) => return Some(OpsHeal(Err(e))),
+    };
     let (ops, order) = &*form;
     let heal = || solidcore_ops::heal::heal_tolerance_defects_within(ops, order, most);
     Some(OpsHeal(match stop_also(None) {
@@ -118,8 +127,9 @@ fn stop_also(also: Option<&solidcore_ops::cancel::CancelToken>) -> Option<solidc
 }
 
 /// [`heal_given_check`], taking solidcore-ops' heal of the body's form from `ahead` where the
-/// caller ran it ([`heal_ahead`]): it is a function of the form alone, which nothing writes
-/// between, so the heal decides as it would have.
+/// caller ran it ([`heal_ahead`]): it is a function of the record alone, as it runs on a form of its
+/// own as the record gives it ([`Body::ops_body_as_read`]), whatever was asked of the body's shared
+/// form meanwhile (#45447), so the heal decides as it would have.
 pub(crate) fn heal_given_check_ahead(
     body: &Body,
     own: Option<&CheckFailure>,
@@ -868,6 +878,106 @@ fn periodic_seam_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Seam
     Ok(SeamHealOutcome::Healed(Box::new(out), seam_heal))
 }
 
+/// Where pcurve `c` starts and ends: its end control points where its knots are clamped there.
+fn pcurve_ends(c: &Curve2) -> Option<[[f64; 2]; 2]> {
+    let [t0, t1] = c.interval()?;
+    let (knots, first, last) = match c {
+        Curve2::Spline { knots, points } => (knots, *points.first()?, *points.last()?),
+        Curve2::RationalSpline { knots, homogeneous } => {
+            let at = |h: &[f64; 3]| [h[0] / h[2], h[1] / h[2]];
+            (knots, at(homogeneous.first()?), at(homogeneous.last()?))
+        }
+    };
+    let clamped = |end: Option<&f64>, t: f64| end.is_some_and(|k| k.to_bits() == t.to_bits());
+    Some([
+        if clamped(knots.first(), t0) { first } else { solidcore_ops::pcurve::eval(c, t0)? },
+        if clamped(knots.last(), t1) { last } else { solidcore_ops::pcurve::eval(c, t1)? },
+    ])
+}
+
+/// Whether a free-form face of `body` has a loop that winds round its surface: followed in
+/// (u, v) it ends a period from where it starts, as only a face with no seam edge has one. Read
+/// from the record alone, so it costs an ordinary body next to nothing.
+fn winds_round_a_spline(body: &Body) -> bool {
+    body.kernel_record().faces.iter().any(|f| {
+        if !matches!(f.parameters(), Surface::Spline { .. } | Surface::RationalSpline { .. }) {
+            return false;
+        }
+        let half = f.domain.map(|[a, b]| (b - a) / 2.0);
+        f.loops.iter().any(|l| {
+            let Loop::Edges { edges } = l else { return false };
+            let mut went = [0.0; 2];
+            for e in edges {
+                let Some([a, b]) = pcurve_ends(&e.pcurve) else { return false };
+                let sign = if e.forward { 1.0 } else { -1.0 };
+                went[0] += sign * (b[0] - a[0]);
+                went[1] += sign * (b[1] - a[1]);
+            }
+            went[0].abs() > half[0] || went[1].abs() > half[1]
+        })
+    })
+}
+
+/// `body` with the seams its closed free-form faces need, for an operation that intersects it:
+/// `None` when it lacks none and is to be taken as it is. The history of the body given is over
+/// `[body]`: every face kept, every edge kept or a piece of one, the seams new.
+///
+/// SMLib tells the inside of a closed face from its outside by its seam. Without one it takes
+/// the wrong region and may give a closed body that passes its check with a wrong volume.
+///
+/// # Errors
+/// [`KernelError::Invalid`] where a face lacks its seam and none can be put in; a stopped or
+/// failed check or heal.
+pub(crate) fn with_missing_seams(body: &Body) -> Result<Option<Body>> {
+    if body.is_mesh() || !winds_round_a_spline(body) {
+        return Ok(None);
+    }
+    // The check tests a loop's ends first, and stops there where a winding loop's do not meet in
+    // (u, v); only past that does it look for the seam itself.
+    let lacks_a_seam = |c: &CheckFailure| {
+        let kinds = ["SmTrimmingTools::Test #1", "SmFace::Test #29", "SmFace::Test #31", "SmFace::Test #36", "SmVertexuse::Test #5"];
+        c.tests.iter().filter_map(|t| kind(&t.name)).any(|k| kinds.contains(&k.as_str()))
+    };
+    if !crate::validation::failing_check(body)?.into_failure().is_some_and(|c| lacks_a_seam(&c)) {
+        return Ok(None);
+    }
+    let refused = || {
+        KernelError::Invalid(
+            "a closed spline face of the body has no seam edge and none could be added, so the result could be wrong; run Repair on the body first"
+                .into(),
+        )
+    };
+    let (seamed, heal) = match heal_periodic_seams(body, None) {
+        Ok(SeamHealOutcome::Healed(seamed, heal)) if !heal.check.as_ref().is_some_and(lacks_a_seam) => (*seamed, heal),
+        Err(e @ (KernelError::Heal(HealFailure::Stopped) | KernelError::Internal(_))) => return Err(e),
+        Ok(_) | Err(_) => return Err(refused()),
+    };
+    let history = seam_history(body, &seamed, &heal.face_source);
+    let sources = std::sync::Arc::new(history.face_sources(&[body]));
+    let seamed = seamed.with_checked_history(Some(history), &crate::record::counts(&[body]));
+    Ok(Some(seamed.with_face_sources(Some(sources)).inherit_split_lines(&[body])))
+}
+
+/// The history over `[body]` of `seamed`, its face `i` the body's `face_source[i]`: an edge on the
+/// curve of one of the body's, within its interval, is that edge or a piece of it; any other is
+/// a seam put in, and comes from none.
+fn seam_history(body: &Body, seamed: &Body, face_source: &[usize]) -> History {
+    let (was, now) = (body.record(), seamed.record());
+    let origin = |e: &Edge| {
+        let slack = 1e-9 * (e.interval[1] - e.interval[0]);
+        was.edges
+            .iter()
+            .position(|o| o.interval[0] <= e.interval[0] + slack && e.interval[1] <= o.interval[1] + slack && o.parameters() == e.parameters())
+    };
+    let edges = crate::history::edge_faces(now)
+        .into_iter()
+        .zip(&now.edges)
+        .map(|(faces, e)| EdgeProv { faces, origins: origin(e).map(|edge| EdgeOrigin::Edge { operand: 0, edge }).into_iter().collect() })
+        .collect();
+    let faces = face_source.iter().map(|&face| FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face }], change: Change::Kept }).collect();
+    History { operands: 1, faces, edges }
+}
+
 /// Whether `check` fails a face loop's orientation tests (`SmTrimmingTools::Test #2–#4`, "unable
 /// to compute loop orientation", "bad orientation", "zero area"), which [`heal_face_loops`]
 /// looks at. A test it cannot name counts, so the heal still looks.
@@ -1093,6 +1203,35 @@ mod tests {
         assert!(!part.ops_settled());
         assert!(heal_ahead_unless(&part, Some(&solidcore_ops::cancel::CancelToken::new())).is_some());
         assert!(part.ops_settled());
+    }
+
+    /// A heal starts from the part as it was read, though a question asked before made trims on the
+    /// shared form and raised an edge tolerance with them (#45447). This part has all its trims, so
+    /// the test raises the edge itself.
+    #[test]
+    fn a_heal_starts_from_the_part_as_read_after_a_question_raised_a_tolerance() {
+        use solidcore_record::brep::{Brep, Curve};
+        let part = || crate::step_in::tests::hair_step_body(3e-4, 1e-3);
+        let healed = |heal: Option<OpsHeal>| heal.expect("the part has a form").0.unwrap().0.expect("healed").record;
+        let tolerances = |r: &Brep| r.edges.iter().map(|e| e.tolerance).chain(r.vertices.iter().map(|v| v.tolerance)).collect::<Vec<_>>();
+        let read = healed(heal_ahead(&part()));
+        assert_eq!((part().face_count(), read.faces.len()), (8, 7), "the riser is healed away");
+
+        let asked = part();
+        let form = asked.ops_body().unwrap();
+        let on_the_bottom = |c: &Curve| matches!(c, Curve::Line { start, end } if start[2].abs() < 1e-6 && end[2].abs() < 1e-6);
+        let edge = form.1.edges[asked.record().edges.iter().position(|e| on_the_bottom(&e.curve)).unwrap()];
+        form.0.lock().edge_mut(edge).unwrap().tolerance = 2e-3;
+        let (carried, _) = solidcore_ops::heal::heal_tolerance_defects(&form.0, &form.1).unwrap();
+        assert_ne!(tolerances(&carried.expect("healed").record), tolerances(&read), "a heal of the shared form carries the raise on");
+
+        let most = solidcore_ops::heal::Most { squeezed: 2, collapsed: 1 };
+        for record in [healed(heal_ahead(&asked)), healed(heal_within(&asked, most))] {
+            assert_eq!(tolerances(&record), tolerances(&read));
+            assert_eq!(record, read);
+        }
+        assert!(std::sync::Arc::ptr_eq(&form, &asked.ops_body().unwrap()), "the heal's own form is not kept");
+        assert_eq!(form.0.lock().edge(edge).unwrap().tolerance, 2e-3, "the heal leaves the shared form as it is");
     }
 
     fn failed(tests: &[(&str, usize)]) -> CheckFailure {

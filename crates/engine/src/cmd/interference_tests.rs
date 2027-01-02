@@ -2617,3 +2617,45 @@ fn a_pin_that_fills_its_hole_far_from_the_origin_is_checked_in_little_work() {
         }
     }
 }
+
+/// #43183: the exact query tells a pair far apart from a near one and from one body inside
+/// another, whose boxes overlap either way.
+#[cfg(feature = "solidcore")]
+#[test]
+fn apart_by_tells_far_bodies_from_near_and_enclosed_ones() {
+    let mut s = Session::default();
+    for (name, size, x) in [("A", 10.0, 0.0), ("Near", 10.0, 10.1), ("Far", 10.0, 40.0), ("Inside", 2.0, 4.0)] {
+        run(&mut s, "solid.box", json!({"length": size, "width": size, "height": size, "corner": [x, 4, 4], "operation": "new", "body_name": name}));
+    }
+    let st = s.world_state().unwrap();
+    let a = &st.body("A").unwrap().body;
+    let apart = |other: &str| a.apart_by(&st.body(other).unwrap().body, 0.5).unwrap();
+    assert!(apart("Far"));
+    assert!(!apart("Near"));
+    assert!(!apart("Inside"));
+}
+
+/// A coil in the groove it was cut with, 0.2 mm clear all along its three turns: the contact
+/// phase finds the two near in a few of the kernel's checks (a count of work, not of time). It
+/// looked for their nearest distance, thousands of checks here and over 25 minutes on a longer
+/// pair, where every place along the turns is about as near as the next. None of that work was
+/// counted either, so a call's time budget could not stop it: a limit of one check does now.
+#[test]
+fn a_coil_along_its_groove_is_found_near_in_little_work() {
+    let mut s = Session::default();
+    let coil = |section: f64| json!({"diameter": 40, "revolutions": 3, "height": 24, "section": "circular", "section_size": section});
+    let with = |mut p: Value, more: Value| {
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        p
+    };
+    run(&mut s, "solid.cylinder", json!({"radius": 30, "height": 60, "base": [0, 0, -15], "operation": "new", "body_name": "Grooved"}));
+    run(&mut s, "solid.coil", with(coil(4.4), json!({"operation": "cut", "targets": ["Grooved"]})));
+    run(&mut s, "solid.coil", with(coil(4.0), json!({"operation": "new", "body_name": "Coil"})));
+    let st = s.model.state();
+    let bodies: Vec<_> = ["Grooved", "Coil"].iter().map(|n| st.bodies.iter().find(|b| b.name == *n).unwrap()).collect();
+    let contact = |polls: u64| solidcraft_kernel::within_polls(polls, || super::NearFaces::new(2).contact(&bodies, 0, 1));
+    let (found, spent) = contact(500);
+    assert!(!spent && matches!(found, super::Contact::Near), "stopped: {spent}");
+    let (found, spent) = contact(1);
+    assert!(spent && matches!(found, super::Contact::Undecided), "stopped: {spent}");
+}

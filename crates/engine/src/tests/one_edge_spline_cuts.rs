@@ -89,7 +89,8 @@ fn designs_with_spline_cuts_saved_by_0_70_0_open_unchanged() {
             let said = s.settle_recheck(true).join(" ");
             assert!(!said.contains("came out differently"), "{file}: {said}");
             let again = read(&mut s);
-            assert!((again.0 - opened.0).abs() < 1e-6 && again.1 == opened.1, "{file}: {again:?}, saved {opened:?}");
+            // The two bodies' edges were fitted by different versions: 2e-8 of the size apart is the same body.
+            assert!((again.0 - opened.0).abs() < 2e-8 * opened.0 && again.1 == opened.1, "{file}: {again:?}, saved {opened:?}");
         });
     }
 }

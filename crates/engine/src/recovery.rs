@@ -26,6 +26,16 @@ pub fn assistant_dir() -> PathBuf {
     data_dir().map(|d| d.join("agent-chat").join("work")).unwrap_or_else(|| solidcraft_io::vfs::temp_dir().join("solidcraft-agent-chat"))
 }
 
+/// What an agent is told after it saved a design in the system's temporary folder `temp` (#35583):
+/// the design is saved, but it is not safe there, and belongs in one of the user's folders.
+pub fn saved_in_temp_dir_warning(temp: &Path) -> String {
+    format!(
+        "Saved in the system's temporary folder ({}). The system may delete files there. \
+         To keep the design, save it in one of the user's own folders.",
+        temp.display()
+    )
+}
+
 /// The folders an agent was given, those the program adds itself first ([`assistant_dir`], given with
 /// every message of the Assistant, and the recovery and scratch folders, which MCP servers up to
 /// 0.75 sent along with the named ones) and those a person named second: only a named one opens the
@@ -333,8 +343,21 @@ pub fn form_revision(session: &Session) -> Option<FormRevision> {
 
 /// Encode one coherent autosave for a host that supplies its own file storage.
 pub fn capture_bytes(session: &Session) -> Result<Vec<u8>> {
+    capture_bytes_reusing(session, None)
+}
+
+/// [`capture_bytes`] copying an unchanged import from `previous`, an earlier autosave, instead of
+/// deflating it again. The copy reads back as the same design either way, and any earlier autosave
+/// will do: a part is copied only when it holds the same content.
+pub fn capture_bytes_reusing(session: &Session, previous: Option<&[u8]>) -> Result<Vec<u8>> {
     let draft = capture_draft(session);
-    encode(&session.design(), draft, None)
+    encode(&session.design(), draft, previous)
+}
+
+/// Whether an autosave of this design is worth keeping for the next one to copy from: an import's
+/// STEP is the slowest part to deflate, and it rarely changes.
+pub fn holds_import(doc: &Document) -> bool {
+    doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. }))
 }
 
 /// Write the accepted Form without history for a preview on an isolated host.
@@ -356,6 +379,12 @@ fn base_is_dirty(s: &Session) -> bool {
 /// stored instead of deflated again; the bytes are the same either way.
 fn encode(doc: &Document, draft: Option<Draft>, previous: Option<&[u8]>) -> Result<Vec<u8>> {
     let draft = draft.map(Draft::encode).transpose()?;
+    let mut doc = std::borrow::Cow::Borrowed(doc);
+    if let Some((kernel, kept)) = solidcraft_doc::kernel_stamp::of_a_copy(&doc) {
+        let copy = doc.to_mut();
+        (copy.kernel, copy.kept_on_solidcore) = (kernel, kept);
+    }
+    let doc = &*doc;
     Ok(match previous {
         Some(previous) => solidcraft_io::write_recovery_container_reusing(doc, draft.as_deref(), previous)?,
         None => solidcraft_io::write_recovery_container(doc, draft.as_deref())?,
@@ -380,6 +409,8 @@ pub fn attach_draft(session: &mut Session, expected: &Document, bytes: &[u8]) ->
     let mut expected = expected.clone();
     // Opening moves saved visibility from the document into Session.
     expected.take_visibility();
+    // It also settles which kernel the design runs on, which is no part of what was saved.
+    expected.runs_on = session.doc.runs_on.clone();
     if session.doc.as_ref() != &expected || session.active_sketch.is_some() || session.forms_prototype.is_some() {
         return Err(EngineError::Other("the recovered Form's base document changed while opening".into()));
     }
@@ -401,7 +432,13 @@ pub(crate) fn restore_validating(doc: Document, draft: Option<&[u8]>, path: Opti
     restore_draft(Session::opened_at_validating(doc, None, path, validation), draft)
 }
 
-pub(crate) fn restore_draft(mut session: Session, draft: Option<&[u8]>) -> Result<Session> {
+/// The design of `session`, just opened, with the Form that was being edited, on the design's kernel.
+pub(crate) fn restore_draft(session: Session, draft: Option<&[u8]>) -> Result<Session> {
+    let runs_on = session.doc.runs_on.clone();
+    runs_on.run(|| restore_draft_there(session, draft))
+}
+
+fn restore_draft_there(mut session: Session, draft: Option<&[u8]>) -> Result<Session> {
     let base_dirty = if let Some(bytes) = draft {
         let (form, dirty) = Draft::restore(&session, bytes)?;
         session.active_component = form.authoring_component;
@@ -757,11 +794,9 @@ impl Snapshot {
             design.to_mut().linked_bodies_left_out = true;
         }
         let path = file(&self.dir, &self.id, solidcraft_io::DESIGN_EXT);
-        // An import's STEP is the slowest part to deflate and rarely changes: the copy this one
-        // replaces holds it as this writer stores it, so it is read here (on the writer's thread)
-        // and its part copied. The first copy has none to read.
-        let imported = design.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. }));
-        let previous = imported.then(|| solidcraft_io::read_container_bytes(&path.to_string_lossy())).flatten();
+        // The copy this one replaces holds an unchanged import as this writer stores it, so it is
+        // read here (on the writer's thread) and its part copied. The first copy has none to read.
+        let previous = holds_import(&design).then(|| solidcraft_io::read_container_bytes(&path.to_string_lossy())).flatten();
         let bytes = encode(&design, self.draft, previous.as_deref())?;
         drop(previous);
         solidcraft_io::write_atomic(&path, &bytes, false).map_err(io)?;
@@ -1394,6 +1429,8 @@ mod tests {
         wrong.name = "Different base".into();
         assert!(attach_draft(&mut staged, &wrong, &draft).is_err());
         assert!(attach_draft(&mut staged, &document, b"invalid draft").is_err());
+        // Opened on a kernel of its own, it is the same design still.
+        staged.opened_on(solidcraft_doc::kernel_stamp::RunsOn::only(solidcraft_kernel::held_kernel::WorkKernel::solidcore()));
         assert!(staged.forms_prototype.is_none());
         assert!(Arc::ptr_eq(&state, &staged.model.state()));
         assert!(!staged.is_dirty());
@@ -2223,6 +2260,16 @@ mod tests {
         kept.discard();
         fresh.discard();
         let _ = fs::remove_dir_all(&d);
+        // A host with its own storage (the web app) passes the earlier copy itself.
+        let fresh = capture_bytes(&s).unwrap();
+        let planted = recompressed(&fresh);
+        assert_ne!(stored(&planted), stored(&fresh), "the planted part is stored otherwise");
+        let reused = capture_bytes_reusing(&s, Some(&planted)).unwrap();
+        assert_eq!(stored(&reused), stored(&planted), "the part was copied from the earlier copy");
+        for previous in [&fresh[..], &fresh[..fresh.len() / 2], b"PK\x03\x04 cut short", b""] {
+            assert_eq!(capture_bytes_reusing(&s, Some(previous)).unwrap(), fresh, "the same bytes as with nothing to copy from");
+        }
+        assert!(holds_import(&s.doc) && !holds_import(&Document::new("Empty")));
     }
 
     /// One timed copy: `remove` takes away the copy it replaces first (each copy before #29329).

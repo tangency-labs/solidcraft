@@ -378,6 +378,36 @@ fn a_surface_offset_keeps_its_extended_corners_through_a_script() {
 }
 
 #[test]
+fn placement_order_survives_rebuild_and_is_reported_once_when_exporting_a_script() {
+    use solidcraft_doc::placement_order::Order;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Block"}));
+    for name in ["Washer", "Bolt"] {
+        run(&mut s, "component.create", json!({"name":name,"activate":false}));
+    }
+    let baseline = run(&mut s, "timeline.export_script", json!({}));
+    let report = |r: &Value| r["omitted"].as_array().unwrap().iter().filter(|v| v.as_str() == Some("Browser folders and order")).count();
+    assert_eq!(report(&baseline), 0);
+    run(&mut s, "browser.name_order", json!({"path":[],"direction":"ascending"}));
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(s.visibility.placement_orders.get(&[]), Order::Ascending);
+    let exported = run(&mut s, "timeline.export_script", json!({}));
+    assert_eq!(report(&exported), 1);
+    assert_eq!(exported["script"]["commands"], baseline["script"]["commands"]);
+    assert_eq!(s.visibility.placement_orders.get(&[]), Order::Ascending);
+    let saved = crate::as_saved(&s.doc, &s.visibility, &s.dimension_values).into_owned();
+    let (_, omitted) = super::script::script_steps(&saved, &Default::default(), &|_| true, None).unwrap();
+    assert_eq!(omitted.iter().filter(|v| v.as_str() == "Browser folders and order").count(), 1);
+    let opened = Session::new(saved);
+    assert_eq!(opened.visibility.placement_orders.get(&[]), Order::Ascending);
+    let mut rebuilt = replay(&exported["script"]);
+    assert!(rebuilt.visibility.placement_orders.is_empty());
+    same(&mut s, &mut rebuilt);
+    run(&mut s, "browser.name_order", json!({"path":[],"direction":"manual"}));
+    assert_eq!(report(&run(&mut s, "timeline.export_script", json!({}))), 0);
+}
+
+#[test]
 fn export_reports_kept_measurements_alongside_mass_and_contact_properties() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Block"}));
@@ -1306,6 +1336,25 @@ fn a_standard_part_replays_with_its_seat_joint() {
     assert_eq!(insert["params"]["size"], "M6", "{insert}");
     assert_eq!(insert["params"]["name"], "SHCS M6x20", "{insert}");
     assert!(insert["params"].get("at").is_none(), "the seat joint travels through the joint pass, not as picks: {insert}");
+    let mut t = replay(&script);
+    same(&mut s, &mut t);
+}
+
+/// #45023: a standard part whose body was named keeps that name in the script; one the design
+/// named itself is counted again by the replay.
+#[test]
+fn a_standard_part_replays_with_its_bodys_name() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5}));
+    run(&mut s, "parts.insert", json!({"family": "hex_nut", "size": "M6", "point": [10, 10, 5], "body_name": "Lock nut"}));
+    run(&mut s, "parts.insert", json!({"family": "washer", "size": "M6", "point": [30, 10, 5]}));
+    // Asked for, a name that looks counted, and one that another body has.
+    run(&mut s, "parts.insert", json!({"family": "washer", "size": "M6", "point": [10, 30, 5], "body_name": "Body42"}));
+    run(&mut s, "parts.insert", json!({"family": "hex_nut", "size": "M6", "point": [30, 30, 5], "body_name": "Lock nut"}));
+    let script = script(&mut s);
+    let inserts: Vec<&Value> = script["commands"].as_array().unwrap().iter().filter(|c| c["command"] == "parts.insert").collect();
+    let names: Vec<Option<&str>> = inserts.iter().map(|c| c["params"]["body_name"].as_str()).collect();
+    assert_eq!(names, [Some("Lock nut"), None, Some("Body42"), Some("Lock nut")], "{script:#}");
     let mut t = replay(&script);
     same(&mut s, &mut t);
 }

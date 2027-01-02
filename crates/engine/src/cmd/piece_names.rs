@@ -20,6 +20,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use solidcraft_doc::{Document, Feature, ModelState, SavedModel, SplitBody, Touching};
+use solidcraft_geom::Vec3Geom;
 
 use super::open_saved_model::difference;
 use crate::Session;
@@ -35,7 +36,8 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
 
 /// [`settle`] after the names of the caps have already been settled.
 pub(super) fn settle_pieces(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String> {
-    let said = name_pieces(s, saved);
+    let mut said = name_pieces(s, saved);
+    said.extend(settle_unstitch(s, saved));
     super::round_names::settle(s, saved);
     said
 }
@@ -147,10 +149,53 @@ fn never_asked(doc: &Document) -> BTreeSet<u64> {
     joins().filter(|f| f.name_kept_by.is_none() && f.id < first).map(|f| f.id).collect()
 }
 
-/// Whether an older build saved `doc` with a step on a face of a round, or with a join that may split
-/// a body into pieces and stores no name for them, which [`settle`] has not looked at yet.
+/// Whether an older build saved `doc` with a step on a face of a round, with a join that may split
+/// a body into pieces and stores no name for them, or with an Unstitch whose pieces were ordered
+/// by kernel face order, which [`settle`] has not looked at yet.
 pub(crate) fn unsettled(doc: &Document) -> bool {
-    doc.pieces_named_before && doc.features.iter().any(|f| !f.suppressed && nameless(f)) || super::round_names::unsettled(doc)
+    doc.pieces_named_before && doc.features.iter().any(|f| !f.suppressed && nameless(f))
+        || doc.has_active_unsettled_unstitch()
+        || super::round_names::unsettled(doc)
+}
+
+/// Drop the faces an Unstitch of `doc`, a design just opened, keeps for its pieces
+/// (`Feature::pieces_by_face`, #46046) where they don't give the pieces the names the design was saved
+/// with: an older version counts the pieces, and its later steps are on those it counted. The same where
+/// that can't be seen, as the Unstitch is suppressed, after the history marker or failed. `model`: the
+/// design evaluated by this build. Whether any was dropped; the design is then evaluated again.
+pub(crate) fn drop_unfit_pieces(doc: &mut std::sync::Arc<Document>, model: &solidcraft_doc::Model) -> bool {
+    let fits = |f: &Feature| {
+        model.result(f.id).is_some_and(|r| r.error.is_none() && !r.skipped && !f.suppressed && solidcraft_doc::fits_stored_names(&r.state, f))
+    };
+    let unfit: Vec<u64> = doc.features.iter().filter(|f| !f.pieces_by_face.is_empty() && !fits(f)).map(|f| f.id).collect();
+    if unfit.is_empty() {
+        return false;
+    }
+    let doc = std::sync::Arc::make_mut(doc);
+    for id in unfit {
+        if let Some(f) = doc.feature_mut(id) {
+            f.pieces_by_face.clear();
+        }
+    }
+    true
+}
+
+/// Whether `f` is an Unstitch without explicit face picks.
+fn is_open_unstitch(f: &Feature) -> bool {
+    matches!(&f.kind, solidcraft_doc::FeatureKind::Unstitch { faces, .. } if faces.is_empty())
+}
+
+/// Whether feature `f` at index `at` in `doc` is active (unsuppressed and before any history marker).
+fn feature_active(doc: &Document, at: usize, f: &Feature) -> bool {
+    !f.suppressed && doc.marker.is_none_or(|m| at < m)
+}
+
+/// Remove every settled (active) or deleted Unstitch ID from `doc.unstitch_names_unsettled`,
+/// keeping only IDs of open Unstitches that are currently suppressed or behind the history marker.
+pub(super) fn clear_active_unsettled_unstitches(doc: &mut Document) {
+    let deferred: BTreeSet<u64> =
+        doc.features.iter().enumerate().filter(|(at, f)| !feature_active(doc, *at, f) && is_open_unstitch(f)).map(|(_, f)| f.id).collect();
+    doc.unstitch_names_unsettled.retain(|id| deferred.contains(id));
 }
 
 /// Whether `f` is a join that may split a body into pieces and stores no name for them.
@@ -181,18 +226,19 @@ pub(crate) fn evaluate_first_splits(s: &mut Session, was: &ModelState) {
 }
 
 /// Evaluate the design with no result taken from a saved model. Cancelled part way, it keeps the
-/// model it has, which is whole.
-fn evaluate_afresh(s: &mut Session) {
+/// model it has, which is whole, and returns `false`.
+fn evaluate_afresh(s: &mut Session) -> bool {
     let mut model = solidcraft_doc::Model::new();
     model.set_validation(s.validation());
     // A linked file that can't be read now keeps the shape it has.
     model.take_last_imports(&s.model);
     model.evaluate_shared(&s.doc);
     if solidcraft_doc::progress::cancelled() {
-        return;
+        return false;
     }
     s.model = model;
     s.refresh();
+    true
 }
 
 /// The record that keeps the names the pieces of join `f` of `doc` have in `after`, the state just
@@ -204,25 +250,49 @@ pub(crate) fn first_record(doc: &Document, f: &solidcraft_doc::Feature, after: &
     after.name_kept_by(f.id).filter(|record| !record.is_empty()).map(<[_]>::to_vec)
 }
 
-/// What to say of the joins without a record that a command brought back: they were suppressed or
-/// after the history marker in `was`, the design before it, and split a body now. An older version
-/// may have named the pieces otherwise, and nothing saved says how. Asked before the names are
-/// stored ([`Session::pin_body_names`]), so it is said once.
-pub(crate) fn brought_back(s: &Session, was: &Document) -> Vec<String> {
-    if s.doc.pieces_named_before {
-        return Vec::new();
-    }
+/// What to say of the joins without a record — and older Unstitches deferred by suppression or the
+/// history marker — that a command brought back: they were suppressed or after the history marker
+/// in `was`, the design before it, and produce pieces now. An older version may have named the
+/// pieces otherwise, and nothing saved says how. Asked before the names are stored
+/// ([`Session::pin_body_names`]), so it is said once.
+pub(crate) fn brought_back(s: &mut Session, was: &Document) -> Vec<String> {
     let was_off =
         |id: u64| was.features.iter().position(|f| f.id == id).is_some_and(|at| was.features[at].suppressed || was.marker.is_some_and(|m| at >= m));
-    let mut splits: Vec<(u64, SplitBody)> = Vec::new();
-    for f in s.doc.features.iter().filter(|f| nameless(f) && was_off(f.id)) {
-        let Some(after) = state_after(s, f.id).filter(|after| !after.split_off(f.id).is_empty()) else { continue };
-        let named = |pieces: Vec<String>| SplitBody { source: 0, pieces: pieces.into_iter().map(|name| (name, None)).collect() };
-        splits.extend(after.pieces_kept_apart(f.id).into_iter().map(|pieces| (f.id, named(pieces))));
+    let mut notes = Vec::new();
+    if !s.doc.pieces_named_before {
+        let mut splits: Vec<(u64, SplitBody)> = Vec::new();
+        for f in s.doc.features.iter().filter(|f| nameless(f) && was_off(f.id)) {
+            let Some(after) = state_after(s, f.id).filter(|after| !after.split_off(f.id).is_empty()) else { continue };
+            let named = |pieces: Vec<String>| SplitBody { source: 0, pieces: pieces.into_iter().map(|name| (name, None)).collect() };
+            splits.extend(after.pieces_kept_apart(f.id).into_iter().map(|pieces| (f.id, named(pieces))));
+        }
+        let bodies: BTreeSet<&str> = splits.iter().map(|(_, split)| whole(split)).collect();
+        let of = |body: &str| splits.iter().filter(|(_, split)| whole(split) == body).collect::<Vec<_>>();
+        notes.extend(bodies.iter().filter_map(|body| to_check(s, &of(body), "An older version of SolidCraft")));
     }
-    let bodies: BTreeSet<&str> = splits.iter().map(|(_, split)| whole(split)).collect();
-    let of = |body: &str| splits.iter().filter(|(_, split)| whole(split) == body).collect::<Vec<_>>();
-    bodies.iter().filter_map(|body| to_check(s, &of(body), "An older version of SolidCraft")).collect()
+    if !s.doc.unstitch_names_unsettled.is_empty() {
+        let returned: Vec<u64> = s
+            .doc
+            .features
+            .iter()
+            .enumerate()
+            .filter(|(at, f)| {
+                feature_active(&s.doc, *at, f) && is_open_unstitch(f) && was_off(f.id) && s.doc.unstitch_names_unsettled.contains(&f.id)
+            })
+            .map(|(_, f)| f.id)
+            .collect();
+        for &id in &returned {
+            if let Some(note) = unstitch_to_check(s, id, "An older version of SolidCraft") {
+                notes.push(note);
+            }
+        }
+        if !returned.is_empty() {
+            let doc = s.doc_mut();
+            doc.unstitch_names_unsettled.retain(|id| !returned.contains(id));
+            clear_active_unsettled_unstitches(doc);
+        }
+    }
+    notes
 }
 
 /// Add `notes` to the warnings of a command's reply.
@@ -477,6 +547,14 @@ pub(crate) fn take(doc: &mut Document, from: &Document) -> bool {
     let mut taken = super::round_names::take(doc, from);
     taken |= super::cap_names::take(doc, from);
     for f in &from.features {
+        // Dropped as they are not those of the saved names ([`drop_unfit_pieces`]).
+        if matches!(&f.kind, solidcraft_doc::FeatureKind::Unstitch { .. })
+            && f.pieces_by_face.is_empty()
+            && let Some(mine) = doc.feature_mut(f.id).filter(|mine| !mine.pieces_by_face.is_empty())
+        {
+            mine.pieces_by_face.clear();
+            taken = true;
+        }
         if is_one_as_saved(from, f)
             && let Some(mine) = doc.feature_mut(f.id).filter(|mine| mine.name_kept_by.is_none() && mine.touching == Touching::Separate)
         {
@@ -491,6 +569,304 @@ pub(crate) fn take(doc: &mut Document, from: &Document) -> bool {
             mine.name_kept_by.clone_from(&f.name_kept_by);
             taken = true;
         }
+        if matches!(&f.kind, solidcraft_doc::FeatureKind::Unstitch { faces, .. } if faces.is_empty())
+            && let Some(mine) = doc.feature_mut(f.id)
+            && matches!(&mine.kind, solidcraft_doc::FeatureKind::Unstitch { faces, .. } if faces.is_empty())
+        {
+            if mine.body_names != f.body_names && same_name_set(&mine.body_names, &f.body_names) {
+                mine.body_names.clone_from(&f.body_names);
+                taken = true;
+            }
+            if f.name_kept_by.is_some() && mine.name_kept_by.is_none() {
+                mine.name_kept_by.clone_from(&f.name_kept_by);
+                taken = true;
+            }
+        }
     }
     taken
+}
+
+/// Whether `a` is empty (unpinned) or holds the same multiset of body names as `b`.
+fn same_name_set(a: &[String], b: &[String]) -> bool {
+    if a.is_empty() {
+        return !b.is_empty();
+    }
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut sa: Vec<&str> = a.iter().map(String::as_str).collect();
+    let mut sb: Vec<&str> = b.iter().map(String::as_str).collect();
+    sa.sort_unstable();
+    sb.sort_unstable();
+    sa == sb
+}
+
+/// Settle the piece names of Unstitch features saved before deterministic Unstitch piece ordering
+/// (#42831): compare each still-unsettled active Unstitch's freshly evaluated pieces against the
+/// saved model and store the saved names in the feature's `body_names` (and `name_kept_by` for an
+/// edge-unstitch whose kept shell moved), so later steps stay on the pieces they were made on
+/// through open and future edits. Each Unstitch is settled once and removed from
+/// `unstitch_names_unsettled`; suppressed or post-marker ones remain listed until brought back.
+fn settle_unstitch(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String> {
+    if !s.doc.has_active_unsettled_unstitch() {
+        return Vec::new();
+    }
+    let clean = !s.document_differs();
+    let unstitch_ids: Vec<(usize, u64)> = s
+        .doc
+        .features
+        .iter()
+        .enumerate()
+        .filter(|(at, f)| feature_active(&s.doc, *at, f) && is_open_unstitch(f) && s.doc.unstitch_names_unsettled.contains(&f.id))
+        .map(|(at, f)| (at, f.id))
+        .collect();
+    let mut notes = Vec::new();
+    if !unstitch_ids.is_empty() {
+        let states = saved.and_then(|m| m.states_after().ok()).unwrap_or_default();
+        let final_saved = saved.and_then(|m| m.final_state().ok());
+        let mut fresh = false;
+        for &(at, id) in &unstitch_ids {
+            if !fresh && state_after(s, id).is_some_and(|after| !after.has_face_history()) {
+                // Results taken from a saved model don't say what their faces came from, and what
+                // was made from them may have its pieces in the old order. If cancelled, keep the
+                // pending IDs so a later open settles the names.
+                if !evaluate_afresh(s) {
+                    return Vec::new();
+                }
+                fresh = true;
+            }
+            let exact_was = states.get(at).and_then(Option::as_deref);
+            let ok = if exact_was.is_some() {
+                reconcile_unstitch(s, id, exact_was)
+            } else if let Some(final_was) = final_saved.as_deref() {
+                // Saved state right after this Unstitch was thinned out: only accept a match
+                // against `final_saved` when the whole resulting final model matches `final_saved`,
+                // so a later Move/edit cannot fool matching into pinning swapped names.
+                let before = (s.doc.clone(), s.model.clone());
+                if reconcile_unstitch(s, id, Some(final_was)) {
+                    let shown = s.model.state();
+                    let matches_final =
+                        final_was.bodies.len() == shown.bodies.len() && final_was.bodies.iter().all(|b| difference(b, shown.body(&b.name)).is_none());
+                    if matches_final {
+                        true
+                    } else {
+                        (s.doc, s.model) = before;
+                        s.refresh();
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !ok && let Some(note) = unstitch_to_check(s, id, "The version of SolidCraft that saved this design") {
+                notes.push(note);
+            }
+        }
+    }
+    // Drop the active Unstitches just settled while keeping any suppressed or post-marker ones so
+    // `brought_back` warns only when those are unsuppressed or rolled forward later.
+    clear_active_unsettled_unstitches(s.doc_mut());
+    s.pin_body_names();
+    if clean {
+        s.saved = s.doc.clone();
+        s.forget_dirty_answer();
+    }
+    if !notes.is_empty()
+        && let Some(m) = saved
+        && m.final_state().is_ok_and(|was| {
+            let shown = s.model.state();
+            was.bodies.len() == shown.bodies.len() && was.bodies.iter().all(|b| difference(b, shown.body(&b.name)).is_none())
+        })
+    {
+        notes.clear();
+    }
+    notes
+}
+
+/// Match the freshly built pieces of Unstitch feature `id` against `was`, storing the saved names
+/// on the feature if they differ. Returns `true` when every piece is accounted for (or fewer than
+/// two pieces were made).
+fn reconcile_unstitch(s: &mut Session, id: u64, was: Option<&ModelState>) -> bool {
+    let Some((source_body, by_edges)) = s.doc.feature(id).and_then(|f| match &f.kind {
+        solidcraft_doc::FeatureKind::Unstitch { body, faces, edges } if faces.is_empty() => Some((body.0.clone(), !edges.is_empty())),
+        _ => None,
+    }) else {
+        return true;
+    };
+    let Some(now) = state_after(s, id) else { return true };
+    if !by_edges {
+        let rebuilt: Vec<&solidcraft_doc::ModelBody> = now.bodies.iter().filter(|b| b.feature == id).collect();
+        if rebuilt.len() < 2 {
+            return true;
+        }
+        let Some(was) = was else { return false };
+        let current_names: Vec<String> = rebuilt.iter().map(|b| b.name.clone()).collect();
+        let Some(matched) = match_unstitch_pieces(&rebuilt, &current_names, was) else {
+            return false;
+        };
+        let needs_update = s.doc.feature(id).is_some_and(|f| f.body_names != matched);
+        if needs_update {
+            let mut doc = (*s.doc).clone();
+            if let Some(f) = doc.feature_mut(id) {
+                f.body_names = matched;
+            }
+            s.set_doc(doc);
+            s.refresh();
+        }
+        return true;
+    }
+    let Some(rest_body) = now.body(&source_body) else { return true };
+    let cut_pieces: Vec<&solidcraft_doc::ModelBody> = now.bodies.iter().filter(|b| b.feature == id).collect();
+    if cut_pieces.is_empty() {
+        return true;
+    }
+    let Some(was) = was else { return false };
+    let mut rebuilt = Vec::with_capacity(cut_pieces.len() + 1);
+    rebuilt.push(rest_body);
+    rebuilt.extend(cut_pieces);
+    let current_names: Vec<String> = rebuilt.iter().map(|b| b.name.clone()).collect();
+    let Some(matched) = match_unstitch_pieces(&rebuilt, &current_names, was) else {
+        return false;
+    };
+    let Some(kept_slot) = matched.iter().position(|n| n == &source_body) else {
+        return false;
+    };
+    let cut_names: Vec<String> = matched.iter().enumerate().filter(|(k, _)| *k != kept_slot).map(|(_, n)| n.clone()).collect();
+    let kept_record = (kept_slot > 0).then(|| vec![(rest_body.feature, format!("piece:{kept_slot}"))]);
+    let needs_update = s.doc.feature(id).is_some_and(|f| f.body_names != cut_names || (kept_record.is_some() && f.name_kept_by != kept_record));
+    if needs_update {
+        let mut doc = (*s.doc).clone();
+        if let Some(f) = doc.feature_mut(id) {
+            f.body_names = cut_names;
+            if let Some(record) = kept_record {
+                f.name_kept_by = Some(record);
+            }
+        }
+        s.set_doc(doc);
+        s.refresh();
+    }
+    true
+}
+
+/// Find the unique permutation of `names` assigning each rebuilt piece in `rebuilt` the name it
+/// carried in `was`: exact shape equality first, then unambiguous exact bounding-box proximity for
+/// pieces whose geometry shifted slightly across versions.
+fn match_unstitch_pieces(rebuilt: &[&solidcraft_doc::ModelBody], names: &[String], was: &ModelState) -> Option<Vec<String>> {
+    let m = rebuilt.len();
+    if m != names.len() || m < 2 {
+        return None;
+    }
+    let mut assigned: Vec<Option<String>> = vec![None; m];
+    let mut missing: Vec<&str> = Vec::new();
+    let mut exact_ok = true;
+    for (idx, name) in names.iter().enumerate() {
+        let Some(saved_body) = was.body(name) else {
+            missing.push(name.as_str());
+            continue;
+        };
+        let is_match = |slot: usize| rebuilt.get(slot).is_some_and(|piece| difference(saved_body, Some(piece)).is_none());
+        let found = if is_match(idx) && assigned.get(idx).is_some_and(Option::is_none) {
+            Some(idx)
+        } else {
+            let mut hits = (0..m).filter(|&slot| assigned.get(slot).is_some_and(Option::is_none) && is_match(slot));
+            hits.next().filter(|_| hits.next().is_none())
+        };
+        match found {
+            Some(slot) => {
+                if let Some(entry) = assigned.get_mut(slot) {
+                    *entry = Some(name.clone());
+                }
+            }
+            None => {
+                exact_ok = false;
+                break;
+            }
+        }
+    }
+    if exact_ok {
+        if missing.len() == 1
+            && let Some(empty) = assigned.iter_mut().find(|slot| slot.is_none())
+            && let Some(&only) = missing.first()
+        {
+            *empty = Some(only.to_string());
+            missing.clear();
+        }
+        if missing.is_empty() {
+            return assigned.into_iter().collect();
+        }
+    }
+    // Fallback when an upstream kernel change altered piece geometry slightly: require every name
+    // to be present in `was` and each saved body to be unambiguously closest to a distinct rebuilt
+    // piece by exact bounding-box centre.
+    let saved_bounds: Option<Vec<_>> = names
+        .iter()
+        .map(|n| was.body(n).and_then(|b| b.body.exact_bounds().ok()).filter(|b| !b.is_empty() && b.min.is_finite() && b.max.is_finite()))
+        .collect();
+    let rebuilt_bounds: Option<Vec<_>> =
+        rebuilt.iter().map(|b| b.body.exact_bounds().ok().filter(|b| !b.is_empty() && b.min.is_finite() && b.max.is_finite())).collect();
+    let (Some(sb), Some(rb)) = (saved_bounds, rebuilt_bounds) else {
+        return None;
+    };
+    let mut approx: Vec<Option<String>> = vec![None; m];
+    for (s_idx, name) in names.iter().enumerate() {
+        let a = sb.get(s_idx)?;
+        let ca = a.center();
+        let diag = a.diagonal().max(1.0);
+        let mut dists: Vec<(f64, usize)> = rb.iter().enumerate().map(|(r_idx, b)| ((ca - b.center()).length(), r_idx)).collect();
+        dists.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let &(best_d, best_slot) = dists.first()?;
+        let second_d = dists.get(1).map_or(f64::INFINITY, |x| x.0);
+        if best_d > 0.1 * diag || !(2.0 * best_d < second_d) {
+            return None;
+        }
+        if approx.get(best_slot).is_none_or(Option::is_some) {
+            return None;
+        }
+        if let Some(entry) = approx.get_mut(best_slot) {
+            *entry = Some(name.clone());
+        }
+    }
+    approx.into_iter().collect()
+}
+
+/// Warning naming later steps that depend on an Unstitch whose saved order could not be verified.
+fn unstitch_to_check(s: &Session, id: u64, who: &str) -> Option<String> {
+    let f = s.doc.feature(id)?;
+    let now = state_after(s, id)?;
+    let mut piece_names: Vec<&str> = Vec::new();
+    if let solidcraft_doc::FeatureKind::Unstitch { body, faces, edges } = &f.kind
+        && faces.is_empty()
+        && !edges.is_empty()
+        && let Some(kept) = now.body(&body.0)
+    {
+        piece_names.push(kept.name.as_str());
+    }
+    piece_names.extend(now.bodies.iter().filter(|b| b.feature == id).map(|b| b.name.as_str()));
+    if piece_names.len() < 2 {
+        return None;
+    }
+    let names: BTreeSet<&str> = piece_names.iter().copied().collect();
+    let later: Vec<String> = s
+        .doc
+        .features
+        .iter()
+        .skip_while(|feat| feat.id != id)
+        .filter(|feat| feat.id != id && on_a_piece(s, feat, &names))
+        .map(|feat| feat.name.clone())
+        .collect();
+    if later.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} unstitches into {}. {who} {STEPS_TO_CHECK} {}",
+        f.name,
+        listed(&piece_names),
+        match later.as_slice() {
+            [one] => format!("{one}, made on one of them, is still on the piece you meant"),
+            several =>
+                format!("{}, made on them, are still on the pieces you meant", listed(&several.iter().map(String::as_str).collect::<Vec<_>>())),
+        },
+    ))
 }

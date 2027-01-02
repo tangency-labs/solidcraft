@@ -72,6 +72,17 @@ const SURFACE: [&str; 8] = ["repeat", "delete", "surface.extrude", "surface.loft
 const SHEET_METAL: [&str; 8] = ["repeat", "delete", "sheet.flange", "sheet.hem", "sketch.create", "sheet.fold", "undo", "sheet.flat_pattern"];
 const PLASTIC: [&str; 8] = ["repeat", "delete", "plastic.boss", "plastic.lip", "sketch.create", "plastic.snap_fit", "undo", "plastic.rest"];
 const MESH: [&str; 8] = ["repeat", "delete", "file.save_mesh", "inspect.measure", "inspect.section", "solid.move", "undo", "inspect.interference"];
+const SOLIDWORKS_VIEW: [&str; 8] = ["view.top", "view.isometric", "view.right", "ui.lookAt", "view.bottom", "ui.fit", "view.left", "view.front"];
+const SOLIDWORKS_SKETCH: [&str; 8] = [
+    "sketch.dimension",
+    "sketch.arc.three_point",
+    "sketch.circle.center",
+    "sketch.trim",
+    "sketch.rectangle.two_point",
+    "sketch.construction_line",
+    "sketch.line",
+    "ui.finishSketch",
+];
 const RENDER: [&str; 8] = [
     "render.start",
     "appearance.assign",
@@ -229,7 +240,7 @@ pub(crate) fn item(app: &SolveApp, id: &str) -> Option<Item> {
             None => act("ui.repeat", "Repeat", "redo").on(false),
         }),
         "delete" => Some(act("ui.delete", "Delete", "delete").key("Del").on(!crate::delete::nothing_to_delete(app))),
-        "undo" => Some(cmd(app, "edit.undo", "Undo").on(!app.session.undo.is_empty())),
+        "undo" => Some(cmd(app, "edit.undo", "Undo").on(crate::toolbar::undo_redo_available(app).0)),
         _ if crate::render_workspace::active(app)
             && matches!(id, "appearance.assign" | "render.settings.set" | "render.camera.fit" | "render.compare") =>
         {
@@ -304,6 +315,16 @@ impl GestureWheels for Config {
     fn reset(&mut self, studio: Studio) {
         self.wheels.remove(studio.key());
     }
+}
+
+/// Applies the 8-way SolidWorks-style ring preset to `studio` while leaving other studios and Render untouched.
+fn apply_solidworks_preset(config: &mut Config, studio: Studio) {
+    let preset: &[&str] = match studio {
+        Studio::Sketch => &SOLIDWORKS_SKETCH,
+        Studio::Part | Studio::Surface | Studio::SheetMetal | Studio::Plastic | Studio::Mesh => &SOLIDWORKS_VIEW,
+        Studio::Render => return,
+    };
+    config.set_tools(studio, preset.iter().map(|id| (*id).to_string()).collect());
 }
 
 /// Gestures are on and the mouse mode allows them.
@@ -684,6 +705,46 @@ pub(crate) fn nav_rows(app: &mut SolveApp, nav: &mut NavigationSettings, ui: &mu
     });
 }
 
+/// Format tag for standalone mouse gesture files.
+const GESTURES_FILE_FORMAT: &str = "solidcraft-mouse-gestures/1";
+
+/// Serialise `config` as a standalone mouse gestures JSON document.
+fn export_json(config: &Config) -> Result<String, String> {
+    let payload = serde_json::json!({
+        "format": GESTURES_FILE_FORMAT,
+        "mouse_gestures": config,
+    });
+    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
+}
+
+/// Parse a standalone mouse gestures JSON document, requiring the format tag and valid
+/// `mouse_gestures` payload, deduplicating each ring and capping it at [`MAX_TOOLS`] while
+/// preserving unknown tool ids for forward compatibility.
+fn import_json(bytes: &[u8]) -> Result<Config, String> {
+    let clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let val: serde_json::Value = serde_json::from_slice(clean).map_err(|e| e.to_string())?;
+    let obj = val.as_object().ok_or_else(|| "expected JSON object".to_string())?;
+    if obj.get("format").and_then(serde_json::Value::as_str) != Some(GESTURES_FILE_FORMAT) {
+        return Err("missing or unsupported format".to_string());
+    }
+    let mg = obj.get("mouse_gestures").and_then(serde_json::Value::as_object).ok_or_else(|| "missing mouse_gestures object".to_string())?;
+    let enabled = mg.get("enabled").and_then(serde_json::Value::as_bool).ok_or_else(|| "mouse_gestures.enabled must be a boolean".to_string())?;
+    let raw_wheels = mg.get("wheels").and_then(serde_json::Value::as_object).ok_or_else(|| "mouse_gestures.wheels must be an object".to_string())?;
+    let mut wheels = BTreeMap::new();
+    for (studio, list) in raw_wheels {
+        let arr = list.as_array().ok_or_else(|| "wheel must be an array".to_string())?;
+        let mut deduped = Vec::with_capacity(arr.len().min(MAX_TOOLS));
+        for entry in arr {
+            let id = entry.as_str().ok_or_else(|| "tool id must be a string".to_string())?;
+            if deduped.len() < MAX_TOOLS && !deduped.iter().any(|s| s == id) {
+                deduped.push(id.to_string());
+            }
+        }
+        wheels.insert(studio.clone(), deduped);
+    }
+    Ok(Config { enabled, wheels })
+}
+
 /// The customization window: pick a studio, then how many tools its ring holds, which, and in
 /// which place (clockwise from the top), with a preview of the ring.
 fn editor(app: &mut SolveApp, ctx: &egui::Context) {
@@ -695,6 +756,8 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
     let mut config = app.preferences.navigation.mouse_gestures.clone();
     let prev_enabled = config.enabled;
     let prev_wheels = config.wheels.clone();
+    let mut export_clicked = false;
+    let mut import_clicked = false;
     let closed = crate::ui_kit::Window::new(egui::Id::unique("sc_gesture_editor"), "settings", solidcraft_ui_text::tr_label("Mouse gestures"))
         .cards(3.0)
         .show_body(ctx, |ui| {
@@ -725,6 +788,21 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
                 .clicked()
                 {
                     config.reset(studio);
+                }
+                if crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Export…"), crate::ui_kit::Button::Normal).clicked() {
+                    export_clicked = true;
+                }
+                if crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Import…"), crate::ui_kit::Button::Normal).clicked() {
+                    import_clicked = true;
+                }
+                if crate::ui_kit::button(
+                    ui,
+                    tr!(app, "ui.mouse_gestures_solidworks_preset"),
+                    crate::ui_kit::Button::Enabled(studio != Studio::Render),
+                )
+                .clicked()
+                {
+                    apply_solidworks_preset(&mut config, studio);
                 }
             });
             ui.separator();
@@ -845,12 +923,37 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
         });
     app.gesture.editor.studio = studio;
     if config.wheels != prev_wheels {
-        let wheels = config.wheels;
+        let wheels = config.wheels.clone();
         crate::prefs::remember_send_choice(app, |p| p.navigation.mouse_gestures.wheels.clone_from(&wheels));
     }
     if config.enabled != prev_enabled {
         let enabled = config.enabled;
         crate::prefs::remember_send_choice(app, |p| p.navigation.mouse_gestures.enabled = enabled);
+    }
+    if export_clicked && let Ok(text) = export_json(&config) {
+        app.pick_save("mouse-gestures.json", &["json"], move |app, path| {
+            if let Some(path) = path {
+                match solidcraft_engine::io::vfs::write(&path, text.as_bytes()) {
+                    Ok(()) => app.set_status(tr!(app, "ui.mouse_gestures_exported"), false),
+                    Err(e) => app.set_status(format!("{}: {e}", tr!(app, "ui.mouse_gestures_export_failed")), true),
+                }
+            }
+        });
+    }
+    if import_clicked {
+        app.pick_open_for(&["json"], |app, path| {
+            let Some(path) = path else { return };
+            match solidcraft_engine::io::vfs::read(&path, 1024 * 1024) {
+                Ok(bytes) => match import_json(&bytes) {
+                    Ok(imported) => {
+                        crate::prefs::remember_send_choice(app, |p| p.navigation.mouse_gestures.clone_from(&imported));
+                        app.set_status(tr!(app, "ui.mouse_gestures_imported"), false);
+                    }
+                    Err(_) => app.set_status(tr!(app, "ui.mouse_gestures_invalid_file"), true),
+                },
+                Err(_) => app.set_status(tr!(app, "ui.mouse_gestures_invalid_file"), true),
+            }
+        });
     }
     app.gesture.editor.open = !closed;
 }
@@ -1613,6 +1716,43 @@ mod tests {
     }
 
     #[test]
+    fn export_and_import_roundtrip_and_sanitizes() {
+        let mut cfg = Config { enabled: true, wheels: BTreeMap::new() };
+        cfg.set_tools(Studio::Part, vec!["view.top".into(), "view.right".into()]);
+        let text = export_json(&cfg).expect("export succeeds");
+        let back = import_json(text.as_bytes()).expect("import succeeds");
+        assert_eq!(back, cfg);
+
+        // BOM prefix, duplicate removal, MAX_TOOLS cap, and keeping unknown future ids.
+        let mut many: Vec<String> = (0..15).map(|i| format!("future.tool.{i}")).collect();
+        many.insert(1, "future.tool.0".into());
+        let raw = serde_json::json!({
+            "format": GESTURES_FILE_FORMAT,
+            "mouse_gestures": { "enabled": true, "wheels": { "part": many } }
+        });
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(raw.to_string().as_bytes());
+        let parsed = import_json(&with_bom).expect("sanitized import succeeds");
+        let part = parsed.wheels.get("part").expect("part wheel present");
+        assert_eq!(part.len(), MAX_TOOLS);
+        assert_eq!(part[0], "future.tool.0");
+        assert_eq!(part[1], "future.tool.1");
+    }
+
+    #[test]
+    fn import_rejects_empty_and_wrong_format() {
+        for bad in [
+            "{}",
+            r#"{"format":"other/1","mouse_gestures":{"enabled":true,"wheels":{}}}"#,
+            r#"{"enabled":true,"wheels":{"part":["undo"]}}"#,
+            r#"{"format":"solidcraft-mouse-gestures/1","mouse_gestures":{"enabled":"bad","wheels":{}}}"#,
+            r#"{"format":"solidcraft-mouse-gestures/1"}"#,
+        ] {
+            assert!(import_json(bad.as_bytes()).is_err(), "must reject {bad}");
+        }
+    }
+
+    #[test]
     fn editor_edits_survive_preferences_cancel_while_prefs_toggle_reverts() {
         use crate::scenario::Harness;
         use crate::test_support::{click, pointer};
@@ -1660,5 +1800,30 @@ mod tests {
             ["solid.box", "solid.extrude"],
             "ring edits committed in the editor survive Cancel in Preferences"
         );
+    }
+
+    #[test]
+    fn solidworks_preset_sets_eight_tools_for_cad_studios() {
+        solidcraft_engine_app::install();
+        let mut config = Config::default();
+        let custom_part = vec!["undo".to_string(), "solid.extrude".to_string()];
+        config.set_tools(Studio::Part, custom_part.clone());
+        apply_solidworks_preset(&mut config, Studio::Sketch);
+        let sketch = config.tools(Studio::Sketch);
+        assert_eq!(sketch, SOLIDWORKS_SKETCH.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        for id in &sketch {
+            assert!(label_of(id).is_some(), "Sketch: `{id}` is not a tool");
+        }
+        assert_eq!(config.tools(Studio::Part), custom_part, "other studios stay unchanged");
+        for studio in [Studio::Part, Studio::Surface, Studio::SheetMetal, Studio::Plastic, Studio::Mesh] {
+            apply_solidworks_preset(&mut config, studio);
+            let tools = config.tools(studio);
+            assert_eq!(tools, SOLIDWORKS_VIEW.iter().map(|s| s.to_string()).collect::<Vec<_>>(), "{studio:?}");
+            for id in &tools {
+                assert!(label_of(id).is_some(), "{studio:?}: `{id}` is not a tool");
+            }
+        }
+        apply_solidworks_preset(&mut config, Studio::Render);
+        assert!(!config.is_custom(Studio::Render), "Render ring stays unchanged");
     }
 }
