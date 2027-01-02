@@ -110,6 +110,7 @@ pub mod label;
 pub mod level_step;
 pub mod like_features;
 pub mod line_split;
+pub mod line_trims;
 pub mod lines;
 pub mod loft_relimit;
 pub mod lump;

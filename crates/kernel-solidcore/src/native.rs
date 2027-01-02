@@ -346,7 +346,9 @@ pub(crate) fn decode_record_body(bytes: &[u8], make: fn(solidcore_record::brep::
 }
 
 /// An SMLib body as a kernel body: SMLib's export mapped by `solidcraft_smlib` (canonical order,
-/// radians, pcurves) is the body's record ([`Body::from_smlib_record`]).
+/// radians, pcurves) is the body's record ([`Body::from_smlib_record`]), a straight edge's trim
+/// that ends past the edge's end, or short of it where the loose edge it ends on bows inwards, drawn
+/// from its edge again ([`solidcore_ops::line_trims`]).
 pub fn body_from_smlib(brep: &solidcraft_smlib::Brep) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "body_from_smlib");
     body_from_smlib_ordered(brep).map(|(body, _)| body)
@@ -356,8 +358,9 @@ pub fn body_from_smlib(brep: &solidcraft_smlib::Brep) -> Result<Body> {
 /// edge order ([`crate::history`]).
 pub(crate) fn body_from_smlib_ordered(brep: &solidcraft_smlib::Brep) -> Result<(Body, Option<solidcraft_smlib::history::Order>)> {
     let _span = solidcraft_profile::span("kernel", "body_from_smlib_ordered");
-    let (record, order) = solidcraft_profile::scope("kernel", "smlib_to_native_ordered", || brep.to_native_ordered())
+    let (mut record, order) = solidcraft_profile::scope("kernel", "smlib_to_native_ordered", || brep.to_native_ordered())
         .map_err(|e| KernelError::Failed(e.to_string()))?;
+    solidcore_ops::line_trims::lay(&mut record);
     // The faces built fast, or carried from an operand built fast, as the kernel reports them.
     let fast =
         if crate::rigor::results_may_be_unchecked() { brep.unchecked_faces(&order).map_err(|e| crate::smlib_error("SMLib", e))? } else { Vec::new() };
