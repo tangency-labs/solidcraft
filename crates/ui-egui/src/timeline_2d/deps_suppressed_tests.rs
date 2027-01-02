@@ -1,6 +1,7 @@
 //! Parity and cost tests for the suppressed-feature lookup of the 2D timeline: pure logic, no rendering.
 
 use super::*;
+use solidcraft_engine::doc::Feature;
 use std::cell::Cell;
 
 thread_local! {

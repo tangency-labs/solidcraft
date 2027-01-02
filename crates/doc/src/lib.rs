@@ -158,6 +158,7 @@ mod points;
 mod profile_refs;
 pub mod progress;
 mod refused_faces;
+pub mod relations;
 mod reserved_names;
 pub mod round_names;
 pub use round_names::RenamedFaces;

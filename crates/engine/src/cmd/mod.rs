@@ -623,6 +623,7 @@ mod sweep_clearance;
 mod tab_layouts;
 mod tab_views;
 pub(crate) mod threads;
+mod timeline_relations;
 mod tolerance_simulation;
 mod tolerance_stack;
 mod tolerance_study;
@@ -1246,6 +1247,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(measurements::COMMANDS.iter());
     v.extend(delete::COMMANDS.iter());
     v.extend(edit::COMMANDS.iter());
+    v.extend(timeline_relations::COMMANDS.iter());
     v.extend(kept_body::COMMANDS.iter());
     v.extend(selection::COMMANDS.iter());
     v.extend(named_selection::COMMANDS.iter());
