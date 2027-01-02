@@ -696,6 +696,19 @@ const SPEEDS: [(f64, &str); 5] = [(0.25, "0.25×"), (0.5, "0.5×"), (1.0, "1×")
 /// Steps played per second at 1×.
 const STEPS_PER_S: f64 = 24.0;
 
+/// Keeps a study playhead finite and within the displayed `[0, total]` step range while preserving
+/// fractional playback progress that [`advance`] needs to finish or wrap on the final step.
+fn clamp_playhead(step: f64, total: u32) -> f64 {
+    let last = f64::from(total);
+    if !step.is_finite() {
+        0.0
+    } else if step.round() > last {
+        last
+    } else {
+        step.max(0.0)
+    }
+}
+
 /// The next playback step: `by` steps on; at the end it starts over (looping) or stops there.
 /// Returns the step and whether it still plays. The dialog shows the nearest whole step, so the
 /// end is passed once that would be after the last step.
@@ -1621,7 +1634,7 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
         ],
     )]);
     let last = f64::from(total);
-    *step = if step.is_finite() { step.clamp(0.0, last) } else { 0.0 };
+    *step = clamp_playhead(*step, total);
     if let Some(action) = action {
         *step = match action {
             Transport::Start => 0.0,
@@ -3510,5 +3523,40 @@ mod tests {
         let err_hi = study_params(&s, "S", None, "100001", &[], &cfg, &[]).unwrap_err();
         assert!(err_hi.contains("1…100000"), "{err_hi}");
         assert!(study_params(&s, "S", None, "100000", &[], &cfg, &[]).is_ok());
+    }
+
+    #[test]
+    fn clamp_playhead_preserves_end_of_playback_advance_and_clamps_shortened_studies() {
+        assert_eq!(clamp_playhead(f64::NAN, 10), 0.0);
+        assert_eq!(clamp_playhead(-2.0, 10), 0.0);
+        assert_eq!(clamp_playhead(500.0, 10), 10.0);
+        assert_eq!(clamp_playhead(10.5, 10), 10.0);
+
+        // At 1× and 60 Hz (0.4 steps/frame), non-looping playback must finish and stop.
+        let by = STEPS_PER_S / 60.0;
+        let (mut step, mut playing) = (9.8, true);
+        for _ in 0..10 {
+            step = clamp_playhead(step, 10);
+            if !playing {
+                break;
+            }
+            (step, playing) = advance(step, by, 10, false);
+        }
+        assert!(!playing, "non-looping playback should stop at the end (step={step})");
+        assert_eq!(step, 10.0);
+
+        // Looping playback must wrap back near step 0 instead of stalling at 10.0.
+        let (mut step, mut playing) = (9.8, true);
+        let mut wrapped = false;
+        for _ in 0..10 {
+            step = clamp_playhead(step, 10);
+            let (next, still) = advance(step, by, 10, true);
+            if next < step {
+                wrapped = true;
+            }
+            step = next;
+            playing = still;
+        }
+        assert!(playing && wrapped, "looping playback should wrap at the end (step={step})");
     }
 }
