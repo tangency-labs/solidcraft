@@ -3350,6 +3350,121 @@ fn pointer_at(p: [f64; 2]) -> egui::Event {
     egui::Event::PointerMoved(egui::pos2(p[0] as f32, p[1] as f32))
 }
 
+/// A drag cut short, by the picks that have the handles going or by the dialog closing, ends there:
+/// the handles that come back leave the values alone until they are pressed again.
+#[test]
+fn a_drag_cut_short_leaves_later_values_alone() {
+    let pick = |h: &mut crate::scenario::Harness, x_mm: &str| {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+        let Kind::Move { x, .. } = &mut d.kind else { panic!("not a move") };
+        *x = x_mm.into();
+    };
+    let value = |h: &crate::scenario::Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Move { x, .. } => x.clone(),
+        other => panic!("not a move: {other:?}"),
+    };
+    for closes in [false, true] {
+        let mut h = move_triad_fixture();
+        let grip = h.at(&json!({"gizmo": "x"})).unwrap();
+        let [to, later] = [20.0, 30.0].map(|by| h.at(&json!({"gizmo": "x", "by": [by, 0.0, 0.0]})).unwrap());
+        h.frame_with(vec![pointer_at(grip)]);
+        h.frame_with(vec![pointer_button(grip, true)]);
+        h.frame_with(vec![pointer_at(to)]);
+        assert_eq!(value(&h), "20 mm", "the drag is under way");
+        if closes {
+            h.app.dialog = None;
+        } else {
+            h.app.dialog.as_mut().unwrap().inputs[0].items.clear();
+        }
+        h.frame_with(vec![]);
+        h.frame_with(vec![pointer_button(to, false)]);
+        if closes {
+            h.app.start("solid.move");
+        }
+        pick(&mut h, "3 mm");
+        h.frame_with(vec![pointer_at(later)]);
+        h.frames(3);
+        assert_eq!(value(&h), "3 mm", "closes: {closes}");
+        // Pressed again, they drag from there.
+        let grip = h.at(&json!({"gizmo": "x"})).unwrap();
+        let to = h.at(&json!({"gizmo": "x", "by": [20.0, 0.0, 0.0]})).unwrap();
+        h.frame_with(vec![pointer_at(grip)]);
+        h.frame_with(vec![pointer_button(grip, true)]);
+        h.frame_with(vec![pointer_at(to)]);
+        h.frame_with(vec![pointer_button(to, false)]);
+        assert_eq!(value(&h), "23 mm", "closes: {closes}");
+    }
+}
+
+/// OK pressed during a drag takes the handles away while it computes. When it fails, the dialog comes
+/// back with the values it had, and the handles leave them alone until they are pressed again.
+#[test]
+fn a_drag_cut_short_by_ok_leaves_the_values_alone() {
+    let value = |h: &crate::scenario::Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Move { x, .. } => x.clone(),
+        other => panic!("not a move: {other:?}"),
+    };
+    let mut h = move_triad_fixture();
+    let grip = h.at(&json!({"gizmo": "x"})).unwrap();
+    let [to, later] = [20.0, 30.0].map(|by| h.at(&json!({"gizmo": "x", "by": [by, 0.0, 0.0]})).unwrap());
+    h.frame_with(vec![pointer_at(grip)]);
+    h.frame_with(vec![pointer_button(grip, true)]);
+    h.frame_with(vec![pointer_at(to)]);
+    assert_eq!(value(&h), "20 mm", "the drag is under way");
+    let computing = crate::apply_off_thread_tests::hold_result(&mut h, false);
+    h.frame_with(vec![]);
+    h.frame_with(vec![pointer_button(to, false)]);
+    drop(computing);
+    h.frame_with(vec![pointer_at(later)]);
+    h.frames(3);
+    assert!(h.app.applying.is_none(), "OK failed");
+    assert_eq!(value(&h), "20 mm", "the handles moved it with no press");
+}
+
+/// The same with the position shown in a chosen frame: handles that go while a frame is picked end
+/// their drag.
+#[test]
+fn a_coordinate_drag_cut_short_leaves_later_values_alone() {
+    let frame = |h: &mut crate::scenario::Harness, mode| {
+        let mut d = h.app.dialog.take().unwrap();
+        coordinates::set(&mut h.app, &mut d, mode, coordinates::ORIGIN_PIVOT);
+        h.app.dialog = Some(d);
+        h.frames(2);
+    };
+    let value = |h: &crate::scenario::Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Move { x, .. } => x.clone(),
+        other => panic!("not a move: {other:?}"),
+    };
+    let mut h = move_triad_fixture();
+    frame(&mut h, coordinates::WORLD);
+    let before = value(&h);
+    let grip = h.at(&json!({"gizmo": "x"})).unwrap();
+    let [to, later] = [20.0, 30.0].map(|by| h.at(&json!({"gizmo": "x", "by": [by, 0.0, 0.0]})).unwrap());
+    h.frame_with(vec![pointer_at(grip)]);
+    h.frame_with(vec![pointer_button(grip, true)]);
+    h.frame_with(vec![pointer_at(to)]);
+    let dragged = value(&h);
+    assert_ne!(dragged, before, "the drag is under way");
+    frame(&mut h, coordinates::REFERENCE);
+    assert!(coordinates::waiting(h.app.dialog.as_ref().unwrap()), "no frame is picked yet");
+    assert!(!dragging(&h.app), "the drag ended with the handles");
+    h.frame_with(vec![pointer_button(to, false)]);
+    frame(&mut h, coordinates::WORLD);
+    assert_eq!(value(&h), dragged);
+    h.frame_with(vec![pointer_at(later)]);
+    h.frames(3);
+    assert_eq!(value(&h), dragged, "the handles moved it with no press");
+    // Pressed again, they drag from there.
+    let grip = h.at(&json!({"gizmo": "x"})).unwrap();
+    let to = h.at(&json!({"gizmo": "x", "by": [20.0, 0.0, 0.0]})).unwrap();
+    h.frame_with(vec![pointer_at(grip)]);
+    h.frame_with(vec![pointer_button(grip, true)]);
+    h.frame_with(vec![pointer_at(to)]);
+    h.frame_with(vec![pointer_button(to, false)]);
+    assert_ne!(value(&h), dragged);
+}
+
 fn box_label(h: &mut crate::scenario::Harness) -> Option<&'static str> {
     h.app.dialog.as_mut().and_then(|d| d.primary()).map(|p| p.0)
 }
@@ -6294,6 +6409,7 @@ fn changing_the_direction_or_type_keeps_the_move_along_a_picked_edge() {
         let mut d = h.app.dialog.clone().unwrap();
         d.inputs[1].items = vec![edge];
         type_distance(&mut d, "20 mm");
+        let expected = picked_direction(&h.app, &d).unwrap() * 20.0;
         if free {
             switch_type(&h.app, &mut d, FREE);
         } else {
@@ -6303,7 +6419,7 @@ fn changing_the_direction_or_type_keeps_the_move_along_a_picked_edge() {
         let Kind::Move { x, .. } = &d.kind else { panic!("not a move") };
         assert_eq!(x, "0 mm");
         apply_rotate(&mut h, &d);
-        assert!((world_bounds(&h, "Slide").0.len() - 20.0).abs() < 1e-5, "free: {free}");
+        near(world_bounds(&h, "Slide").0, expected);
     }
 }
 
@@ -6977,6 +7093,94 @@ fn zero_fields_keeps_a_parameter_from_a_change_of_direction() {
         let Kind::Move { x, .. } = &d.kind else { panic!("not a move") };
         assert_eq!(x == typed, !changes, "{x}");
     }
+}
+
+/// Turns the picked bodies or component a quarter turn about the world Z axis, then sets Translate
+/// to a picked direction.
+fn turned_then_along(h: &crate::scenario::Harness) -> Dialog {
+    let mut d = h.app.dialog.clone().unwrap();
+    switch_type(&h.app, &mut d, ROTATE);
+    d.inputs[1].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
+    let Kind::Move { angle, .. } = &mut d.kind else { panic!("not a move") };
+    *angle = "90 deg".into();
+    switch_direction(&h.app, &mut d, true);
+    d
+}
+
+/// After a turn in the same Move, a parameter typed as the distance still drives the translation,
+/// also when the Direction or the Move Type changes once more. The turn stays.
+#[test]
+fn a_parameter_still_drives_a_picked_direction_after_a_turn_or_a_change_of_type() {
+    let world_y = || Sel::Axis { name: "Y".into(), feature: None };
+    for turned in [false, true] {
+        for change in ["none", "world", "free"] {
+            let (mut h, _) = along_a_rail();
+            h.app.run("parameters.add", json!({"name": "travel", "expression": "20 mm"})).unwrap();
+            let mut d = if turned { turned_then_along(&h) } else { h.app.dialog.clone().unwrap() };
+            d.inputs[1].items = vec![world_y()];
+            type_distance(&mut d, "travel");
+            match change {
+                "world" => switch_direction(&h.app, &mut d, false),
+                "free" => switch_type(&h.app, &mut d, FREE),
+                _ => {}
+            }
+            apply_rotate(&mut h, &d);
+            let x = if turned { -10.0 } else { 0.0 };
+            near(world_bounds(&h, "Slide").0, Vec3::new(x, 20.0, 0.0));
+            h.app.run("parameters.change", json!({"name": "travel", "expression": "50 mm"})).unwrap();
+            h.settle();
+            let (min, max) = world_bounds(&h, "Slide");
+            near(min, Vec3::new(x, 50.0, 0.0));
+            near(max - min, Vec3::new(10.0, 10.0, 10.0));
+        }
+    }
+}
+
+/// A distance with no direction picked is refused by OK, also after an earlier turn, which OK would
+/// otherwise make alone. The preview keeps showing the turn. With no distance, OK makes the turn.
+#[test]
+fn a_distance_without_a_direction_is_refused_after_an_earlier_turn() {
+    let (mut h, _) = along_a_rail();
+    let mut d = turned_then_along(&h);
+    type_distance(&mut d, "20 mm");
+    let refused = crate::dialogs::apply_commands(&h.app, &d).unwrap_err();
+    assert_eq!(refused, solidcraft_ui_text::tr_by_id("move.translate_direction_needed"));
+    let preview = crate::dialogs::preview_commands(&h.app, &d).unwrap();
+    let [(id, params)] = preview.as_slice() else { panic!("expected one move: {preview:?}") };
+    assert_eq!(id, "solid.move");
+    let turn = transform(&h.app, params).unwrap();
+    near(apply_point(&turn, Vec3::ZERO), Vec3::ZERO);
+    near(apply_point(&turn, Vec3::X), Vec3::Y);
+    type_distance(&mut d, "0 mm");
+    apply_rotate(&mut h, &d);
+    near(world_bounds(&h, "Slide").0, Vec3::new(-10.0, 0.0, 0.0));
+}
+
+/// A component's own origin axis turns with the component: after a quarter turn about Z its X axis
+/// points along the world's Y. A parameter as the distance drives the component too.
+#[test]
+fn a_moved_components_origin_axis_points_where_the_turn_put_it() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("parameters.add", json!({"name": "travel", "expression": "12 mm"})).unwrap();
+    h.app.run("component.create", json!({"name": "A", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Part"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let id = h.app.session.doc.occurrences.iter().map(|o| o.id).next().unwrap();
+    h.app.start("solid.move");
+    let mut d = h.app.dialog.clone().unwrap();
+    d.kind = kind(TRANSLATE, &h.app.session.doc);
+    d.inputs = inputs(TRANSLATE);
+    d.inputs[0].items = vec![Sel::Occurrence { path: vec![id] }];
+    h.app.dialog = Some(d);
+    let mut d = turned_then_along(&h);
+    d.inputs[1].items = vec![Sel::Axis { name: solidcraft_engine::origins::key(&[id], "X"), feature: None }];
+    type_distance(&mut d, "travel");
+    near(triad(&h.app, &d).unwrap().frame[0], Vec3::Y);
+    apply_rotate(&mut h, &d);
+    near(world_bounds(&h, "Part").0, Vec3::new(-5.0, 12.0, 0.0));
+    h.app.run("parameters.change", json!({"name": "travel", "expression": "30 mm"})).unwrap();
+    h.settle();
+    near(world_bounds(&h, "Part").0, Vec3::new(-5.0, 30.0, 0.0));
 }
 
 /// An arrow drag adds its steps to a typed distance and keeps the digits of that distance, though

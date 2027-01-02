@@ -215,7 +215,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .output(output_schema_for::<EditResult>)
         .params(concat!(
             "view: a saved view's id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); ",
-            "set: {align?: {bend: number, to: horizontal|vertical} or longest_edge (flat views only, resolve once to ordinary rotation, cannot accompany rotation); scale?, visual_style?, reference_style?, reference_hides_model?, tangent_edges?, line_group?: an ISO 128 line group by its wide line (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), source?: {occurrences: [[ids…]]}, hide?: [[ids…]], hide_bodies?: [{path, body}], shows?: all|design (design is refused on a view of a linked design or a flat pattern view) as drawing.view.snapshot's, exploded?, pose?, overlays?, configuration?, thread_symbols?: as drawing.view.base's: each a value, or null to follow the parent (a base or flat pattern view's scale follows its sheet's, and it keeps a scale when its sheet has none; a base view's line group follows its sheet's, then its drawing's); reference_shown_percent?; view?: a base view's direction, as drawing.view.snapshot's; line?: a section view's cutting line, as drawing.view.section takes it and checked for kind and shape by the same rules, but a line that misses the part is kept, so a drag can cross empty paper (the cut moves; the view stays where it is placed, keeps its letter and looks the new line's arrows' way); line_align?: horizontal|vertical (a full section's line turned about its middle to lie so on the sheet, its length and sense kept) or parent_centre (moved across itself through its parent's centre), resolved once into line (give one); place?: {at: [x, y]} or {aligned: n}; linked?: a projected view's display settings all following its parent (true) or all its own, as they are now (false); axonometry?: a pictorial view's, as drawing.view.projected takes it; boundary? or boundary_mm?: a detail view's region, as drawing.view.detail takes it; border?: whether a detail view draws its region's outline round itself; name?: what the view is called wherever the app names it, one line of at most 256 bytes, printed as the view's label's name line when the label has none of its own (\"\" for the name the app gives it); body?: the sheet metal body whose flat a flat pattern view shows, by name (refused while a dimension or a hardware callout on the view reads the flat it shows now)} → {view, changed: [fields], followers: [the views projected from it whose settings changed with it], outside?: [it and the views lined up with it, when it moved or changed size and their boundary leaves the sheet's drawing space or lies over its title block, none moved back in]}. One undo step; ",
+            "set: {align?: {bend: number, to: horizontal|vertical} or longest_edge (flat views only, resolve once to ordinary rotation, cannot accompany rotation); scale?, visual_style?, reference_style?, reference_hides_model?, tangent_edges?, line_group?: an ISO 128 line group by its wide line (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), source?: {occurrences: [[ids…]]}, hide?: [[ids…]], hide_bodies?: [{path, body}], shows?: all|design (design is refused on a view of a linked design or a flat pattern view) as drawing.view.snapshot's, follow_edge_lines?: true leaves out the lines of the bodies whose edge lines the design hides (body.edge_lines; refused on the same views), exploded?, pose?, overlays?, configuration?, thread_symbols?: as drawing.view.base's: each a value, or null to follow the parent (a base or flat pattern view's scale follows its sheet's, and it keeps a scale when its sheet has none; a base view's line group follows its sheet's, then its drawing's); reference_shown_percent?; view?: a base view's direction, as drawing.view.snapshot's; line?: a section view's cutting line, as drawing.view.section takes it and checked for kind and shape by the same rules, but a line that misses the part is kept, so a drag can cross empty paper (the cut moves; the view stays where it is placed, keeps its letter and looks the new line's arrows' way); line_align?: horizontal|vertical (a full section's line turned about its middle to lie so on the sheet, its length and sense kept) or parent_centre (moved across itself through its parent's centre), resolved once into line (give one); place?: {at: [x, y]} or {aligned: n}; linked?: a projected view's display settings all following its parent (true) or all its own, as they are now (false); axonometry?: a pictorial view's, as drawing.view.projected takes it; boundary? or boundary_mm?: a detail view's region, as drawing.view.detail takes it; border?: whether a detail view draws its region's outline round itself; name?: what the view is called wherever the app names it, one line of at most 256 bytes, printed as the view's label's name line when the label has none of its own (\"\" for the name the app gives it); body?: the sheet metal body whose flat a flat pattern view shows, by name (refused while a dimension or a hardware callout on the view reads the flat it shows now)} → {view, changed: [fields], followers: [the views projected from it whose settings changed with it], outside?: [it and the views lined up with it, when it moved or changed size and their boundary leaves the sheet's drawing space or lies over its title block, none moved back in]}. One undo step; ",
             "no model is evaluated, but to check a new source, hide or hide_bodies, a view of another configuration or with thread symbols evaluates a copy of the design; ",
             "the design is unchanged. ",
             "Use set.hatch_thin_faces (boolean, default false) to hatch thin faces of a section view. Offset sections keep solid fill.",
@@ -268,7 +268,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "view?: as drawing.view.snapshot's (front by default); ",
             "scale?: \"paper:model\" (default: the sheet's scale when it has one, which the view then follows, else the largest preset scale at which it keeps the room two rows of dimensions take to the sheet's drawing border and title block, centred where it goes, or 1:1 with nothing to measure, and saved); ",
             "position_mm?: [x, y] for its centre (default the sheet's centre; with its scale fitted, the middle of the room above, below or beside the title block when that holds it at a larger preset); ",
-            "visual_style?, reference_style?, reference_hides_model?, reference_shown_percent?, tangent_edges?, source?: {occurrences: [[ids…]]}, hide?: [[ids…]], hide_bodies?: [{path, body}], shows?: all|design (as drawing.view.snapshot's), exploded?: \"assembled\" (default) or an exploded view of the design by its name or id, pose?: \"designed\" (default), [{joint: id or name, values: [as joint.drive takes them]}] or {study: id or name, step: a whole step of its timeline}, overlays?: up to 8 other positions, each as pose takes one, drawn over its own in narrow phantom lines (the parts each moves, visible lines only), configuration?: \"active\" (default) or a row of the design's configuration table by its name or id, thread_symbols?: true draws the design's modeled threads as thread symbols, from a copy of the design with them uncut (default false; not in a shaded or flat pattern view): settings it sets itself (each left out follows the default) → {view, sheet, scale: {text, factor, fitted}, boundary_mm, outside?: [it, when its boundary leaves the sheet's drawing space or lies over its title block]}. A view of the drawing's design. One undo step; ",
+            "visual_style?, reference_style?, reference_hides_model?, reference_shown_percent?, tangent_edges?, source?: {occurrences: [[ids…]]}, hide?: [[ids…]], hide_bodies?: [{path, body}], shows?: all|design (as drawing.view.snapshot's), follow_edge_lines?: true leaves out the lines of the bodies whose edge lines the design hides (body.edge_lines; default false), exploded?: \"assembled\" (default) or an exploded view of the design by its name or id, pose?: \"designed\" (default), [{joint: id or name, values: [as joint.drive takes them]}] or {study: id or name, step: a whole step of its timeline}, overlays?: up to 8 other positions, each as pose takes one, drawn over its own in narrow phantom lines (the parts each moves, visible lines only), configuration?: \"active\" (default) or a row of the design's configuration table by its name or id, thread_symbols?: true draws the design's modeled threads as thread symbols, from a copy of the design with them uncut (default false; not in a shaded or flat pattern view): settings it sets itself (each left out follows the default) → {view, sheet, scale: {text, factor, fitted}, boundary_mm, outside?: [it, when its boundary leaves the sheet's drawing space or lies over its title block]}. A view of the drawing's design. One undo step; ",
             "a view of another configuration or with thread symbols evaluates a copy of the design; ",
             "the design is unchanged.",
         )),
@@ -666,11 +666,12 @@ pub(super) fn centre_warning<'a>(s: &Session, record: &Drawing, view: u64, refer
 }
 
 /// Refused when view `id` of `d` draws a linked design (#22107): `shows: "design"` follows the eyes of
-/// the design the drawing is in, and a linked design's can't be read yet (#3890).
-fn check_follows_design(s: &Session, d: &Drawing, id: u64, cmd: &str) -> Result<()> {
+/// the design the drawing is in, `follow_edge_lines` its hidden edge lines, and a linked design's
+/// (`what`) can't be read yet (#3890).
+fn check_follows_design(s: &Session, d: &Drawing, id: u64, what: &str, cmd: &str) -> Result<()> {
     let view = d.resolve_view(id).map_err(|e| bad(cmd, e.to_string()))?;
     match s.drawn(d, view.source) {
-        Err(crate::Undrawn::Linked) => Err(bad(cmd, "not supported yet: following the eyes of a linked design")),
+        Err(crate::Undrawn::Linked) => Err(bad(cmd, format!("not supported yet: following {what} of a linked design"))),
         _ => Ok(()),
     }
 }
@@ -841,6 +842,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             hide: setting(resolved.hide, own.hide.clone().map(Some), path_lists),
             hide_bodies: setting(resolved.hide_bodies.clone(), own.hide_bodies.clone().map(Some), body_lists),
             shows: setting(resolved.shows, own.shows, snake_name),
+            follow_edge_lines: setting(resolved.follow_edge_lines, own.follow_edge_lines, |b| b),
             exploded: setting(resolved.exploded, own.exploded, exploded_value),
             pose,
             overlays,
@@ -922,7 +924,15 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(Some(shows)) = request.set.shows
         && shows.0 == Shows::Design
     {
-        check_follows_design(s, s.drawing(EDIT)?, id, EDIT)?;
+        check_follows_design(s, s.drawing(EDIT)?, id, "the eyes", EDIT)?;
+    }
+    // `null` can take it from the parent or the drawing's default.
+    if matches!(request.set.follow_edge_lines, Some(None | Some(true))) {
+        let mut staged = Drawing::clone(s.drawing(EDIT)?);
+        change(&mut staged, id, &ViewSet { follow_edge_lines: request.set.follow_edge_lines, ..ViewSet::default() }, &Found::default())?;
+        if staged.resolve_view(id).map_err(|e| bad(EDIT, e.to_string()))?.follow_edge_lines.value {
+            check_follows_design(s, &staged, id, "the hidden edge lines", EDIT)?;
+        }
     }
     if request.set.source.is_some() || request.set.hide.is_some() || request.set.hide_bodies.is_some() {
         let source = request.set.source.as_ref().and_then(Option::as_ref).map(|chosen| chosen.occurrences.as_slice());
@@ -982,6 +992,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         || set.linked.is_some()
         || set.shows.is_some()
         || set.thread_symbols.is_some()
+        || set.follow_edge_lines.is_some()
     {
         let mut staged = Drawing::clone(s.drawing(EDIT)?);
         change(&mut staged, id, set, &found)?;
@@ -1183,6 +1194,9 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
     if let Some(symbols) = set.thread_symbols {
         own.thread_symbols = symbols;
     }
+    if let Some(follow) = set.follow_edge_lines {
+        own.follow_edge_lines = follow;
+    }
     if let Some(exploded) = found.exploded {
         own.exploded = exploded;
     }
@@ -1357,6 +1371,7 @@ fn changed_fields(a: &View, b: &View) -> Vec<String> {
         ("hide", x.hide != y.hide),
         ("hide_bodies", x.hide_bodies != y.hide_bodies),
         ("shows", x.shows != y.shows),
+        ("follow_edge_lines", x.follow_edge_lines != y.follow_edge_lines),
         ("exploded", x.exploded != y.exploded),
         ("pose", x.pose != y.pose),
         ("overlays", x.overlays != y.overlays),
@@ -1793,6 +1808,7 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
                         hide: resolved.hide.value.clone(),
                         hide_bodies: resolved.hide_bodies.value.clone(),
                         shows: Some(resolved.shows.value).filter(|shows| *shows != Shows::All),
+                        follow_edge_lines: Some(resolved.follow_edge_lines.value).filter(|follow| *follow),
                         line_group: matches!(resolved.line_group.set_by, SetBy::This | SetBy::Parent(_)).then_some(resolved.line_group.value),
                         exploded: Some(resolved.exploded.value).filter(|exploded| *exploded != Exploded::Assembled),
                         pose: Some(resolved.pose.value.clone()).filter(|pose| *pose != Pose::Designed),
@@ -2022,6 +2038,7 @@ fn base(s: &mut Session, p: &Value) -> Result<Value> {
         hide: request.hide.as_deref().map(occurrence_paths),
         hide_bodies: request.hide_bodies.as_deref().map(hidden_bodies),
         shows: request.shows.map(|shows| shows.0),
+        follow_edge_lines: request.follow_edge_lines,
         line_group: None,
         exploded: request.exploded.as_ref().map(|chosen| exploded_of(s, chosen, BASE)).transpose()?,
         pose: request.pose.as_ref().map(|chosen| pose_of(s, chosen, BASE)).transpose()?,

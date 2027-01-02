@@ -5605,7 +5605,7 @@ pub fn delete_saved_section(app: &mut SolveApp, name: &str) {
 /// Keep one plane of the section as a saved section, named "Section N" (the first number free),
 /// and give back the name to rename it.
 pub fn save_section_plane(app: &mut SolveApp, plane: u64) -> Option<String> {
-    let name = crate::dialogs::next_section_name(&app.session);
+    let name = crate::dialogs::next_section_name(app, Some(plane));
     if let Err(why) = app.run("inspect.section.save", json!({ "name": name, "plane": plane })) {
         app.set_status(why, true);
         return None;

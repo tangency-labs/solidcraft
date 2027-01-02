@@ -1038,6 +1038,9 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   the ribs cross on that face. This construction also serves equal-distance chamfers.
   Mixed-convexity selections and selections in which other joint corners reconnect both
   sides of a step retain their existing joint construction or refusal.
+  Two rounded edges in one line that share no face at the vertex, one convex and the other
+  concave, have no joint corner. `blend/run_on.rs` puts them in turns, each blend ending at the
+  vertex as it does alone.
   Rounded edges that leave the vertex along one tangent, within the blend's tangency tolerance
   (the shared face closes to a point there), have rails that run side by side or coincide at
   every size, and are refused saying so. Where the face that closes is flat and what closes it
@@ -1864,6 +1867,11 @@ given.
   rails cross on the plane, and the smaller round runs on along it to that point, by its
   definition where the two rim rounds share one profile (§2.3; where their nets do not, it is
   skinned as before). That corner needs no setback. A swept turn asked for keeps the Setback.
+- **The rounds of a ball stay in one pass.** Where a round overflows, it normally goes first and the
+  others follow. A round that ends in a ball at its other end does not go alone: every round of that
+  ball goes with it, and every asked round further along the same chain. Where they do not build
+  together, the overflowing round goes first as before. A corner of unequal radii, or of convex and
+  concave edges, has no ball and keeps the usual order.
 - **Default setback: max(1.5 r, contact-line minimum + 0.25 r)**, grown automatically to the
   smallest scale that certifies; an explicit setback that does not fit is refused, naming the size.
   Common practice has the user enter it.

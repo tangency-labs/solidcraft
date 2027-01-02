@@ -256,6 +256,8 @@ pub struct Built {
     pub casts: Option<Vec<Aabb3>>,
     /// The members of a previewed Frame Member (`dialogs_frame::centrelines`).
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
+    /// Display points of the adapted Surface Loft guide, in each shown placement.
+    pub loft_guides: Vec<Vec<Vec3>>,
     /// The cable routes of the solved pose; `None` leaves the model's own lines in view.
     pub routes: Option<Vec<(String, Vec<Vec3>)>>,
     /// The model the preview evaluated, with the commands it ran and the design's revision: OK
@@ -563,6 +565,8 @@ pub struct PreviewState {
     pub mirror_ok_set: Option<(u64, bool)>,
     /// The members of the previewed Frame Member, for Remove Tube in its dialog.
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
+    /// Display points of the adapted Surface Loft guide, in each shown placement.
+    pub loft_guides: Vec<Vec<Vec3>>,
     /// The sampled lines of a joint preview (including an empty set if none resolve).
     pub routes: Option<Vec<(String, Vec<Vec3>)>>,
     /// Flange corners from the successful preview of the current inputs only.
@@ -860,6 +864,7 @@ impl PreviewState {
         self.directions.clear();
         self.axes.clear();
         self.centrelines.clear();
+        self.loft_guides.clear();
         self.flange_corners.clear();
         self.joint_plate_checks = None;
         self.sketches.clear();
@@ -1042,6 +1047,7 @@ impl PreviewState {
                 self.axes = b.axes;
                 self.set_pose(b.joints);
                 self.centrelines = b.centrelines;
+                self.loft_guides = b.loft_guides;
                 self.flange_corners = if self.error.is_none() { b.flange_corners } else { Vec::new() };
                 self.flange_faces = if self.error.is_none() { b.flange_faces } else { Vec::new() };
                 self.hovered_corner = None;
@@ -1105,6 +1111,7 @@ impl PreviewState {
                 self.axes.clear();
                 self.pose = None;
                 self.centrelines.clear();
+                self.loft_guides.clear();
                 self.joint_plate_checks = None;
             }
         }
@@ -2266,6 +2273,13 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
         b.grown = Some(grown.clone());
     }
     b.centrelines = crate::dialogs_frame::centrelines(&p);
+    for id in features() {
+        let Some(f) = p.doc.feature(id) else { continue };
+        let Ok(Some(points)) = solidcraft_engine::doc::adapted_loft_guide(&p.doc, &p.model.state_before(id), f) else { continue };
+        for body in p.after.bodies.iter().filter(|body| body.feature == id) {
+            b.loft_guides.push(points.iter().map(|&point| solidcraft_engine::doc::apply_point(&body.source_transform, point)).collect());
+        }
+    }
     b.placed = combine_freedom(cmds, &p);
     b.align_motion = crate::dialogs_align::world_motion(s, &p, cmds);
     b.align_moves = crate::dialogs_align::shown_moves(s, &p, cmds, &b.replaced);
@@ -2677,6 +2691,7 @@ fn preview_scene(sc: GpuScene) -> Built {
         align_moves: Vec::new(),
         casts: None,
         centrelines: Vec::new(),
+        loft_guides: Vec::new(),
         routes: None,
         evaluated: None,
         joint_plate_checks: None,
@@ -3183,14 +3198,21 @@ fn build_scene(
         // A part a joint poses is drawn in the view's display style, as the view draws it before
         // and after (#32861); a feature's preview keeps its faces and edges.
         let style = PosedStyle::of(motion, c, &am);
+        // The new faces' tint, which a section's cut does not take: it is the body's colour
+        // wherever the view ray leaves the body.
+        let new_col = if cut {
+            Some(cut_face)
+        } else if tint_new {
+            Some(added_color)
+        } else {
+            None
+        };
+        let new_col = new_col.filter(|_| new_face.contains(&true)).map(|col| sc.color_cut_as(col, kept));
         for (t, f) in am.triangles.iter().zip(&am.tri_face).filter(|_| style.faces) {
             let new = new_face.get(*f as usize).copied().unwrap_or(false);
-            let col = if new && cut {
-                cut_face
-            } else if new && tint_new {
-                added_color
-            } else {
-                kept
+            let col = match new_col {
+                Some(tinted) if new => tinted,
+                Some(_) | None => kept,
             };
             for k in t {
                 let i = *k as usize;
@@ -3349,6 +3371,7 @@ fn build_scene(
         align_moves: Vec::new(),
         casts: Some(casts),
         centrelines: Vec::new(),
+        loft_guides: Vec::new(),
         routes: None,
         evaluated: None,
         joint_plate_checks: None,
@@ -4209,6 +4232,7 @@ mod tests {
             align_moves: Vec::new(),
             casts: None,
             centrelines: Vec::new(),
+            loft_guides: Vec::new(),
             routes: None,
             evaluated: None,
             joint_plate_checks: None,

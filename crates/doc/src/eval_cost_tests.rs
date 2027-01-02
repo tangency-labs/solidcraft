@@ -6535,6 +6535,7 @@ fn a_flange_lays_its_sheet_out_once() {
         k_factor: None,
         bend_allowance: None,
         open_picks: vec![true],
+        setback_from: Vec::new(),
     };
     for p in [Vec3::new(75.0, 0.0, 2.5), Vec3::new(75.0, 100.0, 2.5), Vec3::new(0.0, 50.0, 2.5), Vec3::new(150.0, 50.0, 2.5)] {
         // The pick is named as the engine names it, on the model as it is.
@@ -6583,6 +6584,7 @@ fn flanged_sheets_and_boxes(sheets: usize, boxes: usize) -> (Document, Model) {
             k_factor: None,
             bend_allowance: None,
             open_picks: Vec::new(),
+            setback_from: Vec::new(),
         };
         let id = doc.add_feature(flange, None).unwrap();
         doc.feature_mut(id).unwrap().edge_names = names;
@@ -15336,6 +15338,93 @@ fn planar_surface_sweep_rail_in_moved_component_recomputes_and_matches_fresh() {
     assert_body_matches_fresh(&model, &fresh, "RailedSurfaceSweep");
 }
 
+/// The support is drawn at y=0. The loft, its edge pick and the guide are in the
+/// root component at y=20. Sliding the support along X keeps the pick and guide on its edge.
+#[test]
+fn guided_surface_loft_reads_a_moved_support() {
+    use kernel::Continuity::{G0, G1};
+    let mut doc = Document::new("Loft from a moved sheet");
+    let part = doc.add_component(Some("Support part"), 0).unwrap();
+    let xy = PlaneRef::Origin { name: "XY".into() };
+    let base = add_line_sketch(&mut doc, part, xy.clone(), Vec2::ZERO, Vec2::new(10.0, 0.0), "base");
+    let sheet = doc
+        .add_feature(
+            FeatureKind::SurfaceExtrude {
+                sketch: SketchId(base),
+                profiles: None,
+                curves: vec!["base".into()],
+                extent: serde_json::from_value(serde_json::json!({"distance":"10"})).unwrap(),
+                to_next: false,
+                whole_curves: true,
+                omit_construction: true,
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(sheet).unwrap().component = part;
+    doc.feature_mut(sheet).unwrap().body_names = vec!["Support".into()];
+    let high = PlaneRef::Offset { base: Box::new(xy), distance: "40 mm".into() };
+    let top = add_line_sketch(&mut doc, 0, high, Vec2::new(0.0, 20.0), Vec2::new(10.0, 20.0), "top");
+    let plane = Plane { origin: Vec3::new(0.0, 20.0, 0.0), x: Vec3::X, y: Vec3::Z };
+    let rail = add_line_sketch(&mut doc, 0, PlaneRef::Custom { plane }, Vec2::new(8.0, 10.0), Vec2::new(8.0, 40.0), "rail");
+    for (name, order) in [("Plain", G0), ("Tangent", G1)] {
+        let loft = doc
+            .add_feature(
+                FeatureKind::SurfaceLoft {
+                    sections: vec![
+                        SheetSection {
+                            sketch: SketchId(0),
+                            profiles: None,
+                            curves: vec![],
+                            body: Some("Support".into()),
+                            edges: vec![Position(Vec3::new(5.0, 20.0, 10.0))],
+                        },
+                        SheetSection { sketch: SketchId(top), profiles: None, curves: vec!["top".into()], body: None, edges: vec![] },
+                    ],
+                    continuity: [order, G0],
+                    crown: [0.0; 2],
+                    rails: vec![SweepRail { sketch: SketchId(rail), curves: vec!["rail".into()] }],
+                    rail_fit: RailFit::Scale,
+                    adapt_guide: false,
+                    guide_alignment: None,
+                    centerline: None,
+                    merge_tangent: false,
+                    faced: true,
+                    stays_surface: true,
+                    connectors: vec![],
+                    leave: [None, None],
+                    sampled_ends: false,
+                    sampled_sections: false,
+                    keep_between: None,
+                    rails_leaning: false,
+                    measured_spacing: true,
+                    omit_construction: true,
+                    measured_ends: true,
+                    steady_halves: true,
+                },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(loft).unwrap().body_names = vec![name.into()];
+    }
+    let mut model = Model::new();
+    for x in [0.0, 1.0] {
+        place(&mut doc, part, rigid(Vec3::new(x, 20.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        model.evaluate(&doc);
+        for r in &model.results {
+            assert!(r.error.is_none(), "{} at x={x}: {:?}", r.name, r.error);
+        }
+        assert!(model.last_recomputed > 0);
+        let fresh = eval_fresh_no_cache(&doc);
+        for name in ["Plain", "Tangent"] {
+            let bbox = kernel::measure(&model.state().body(name).unwrap().body).unwrap().bbox;
+            assert!((bbox.min.y - 20.0).abs() < 1e-3 && (bbox.max.y - 20.0).abs() < 1e-3, "{name}: {bbox:?}");
+            assert!((bbox.max.x - (10.0 + x)).abs() < 1e-3, "{name}: {bbox:?}");
+            assert_body_matches_fresh(&model, &fresh, name);
+        }
+    }
+}
+
 #[test]
 fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
     let mut doc = Document::new("surface loft rail in C2");
@@ -15362,7 +15451,10 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 crown: [0.0, 0.0],
                 rails: vec![SweepRail { sketch: SketchId(rail), curves: vec!["arc".into()] }],
                 rail_fit: RailFit::Stretch,
+                adapt_guide: false,
+                guide_alignment: None,
                 centerline: None,
+                merge_tangent: false,
                 faced: true,
                 stays_surface: true,
                 connectors: Vec::new(),
@@ -17097,6 +17189,43 @@ fn an_untouched_loft_saves_as_before_and_shape_control_reads_back() {
         FeatureKind::Loft { connectors: read, leave: read_leave, .. } => assert_eq!((read, read_leave), (&connectors, &leave)),
         other => panic!("not a loft: {other:?}"),
     }
+}
+
+/// A short version of SELENE's single-body transfers, deliberately out of body order.
+#[test]
+fn identity_transfers_preserve_body_order_and_the_names_of_every_previous_step() {
+    let mut doc = boxes("Identity transfers", 8, 10.0);
+    let to = doc.add_component(Some("Destination"), 0).unwrap();
+    let order = [6usize, 0, 7, 3, 5, 1, 4, 2];
+    let mut expected = Vec::new();
+    for (i, f) in doc.features.iter_mut().enumerate() {
+        let name = format!("Block {i}");
+        f.body_names = vec![name.clone()];
+        expected.push((name, f.id));
+    }
+    for i in order {
+        let bodies = vec![crate::BodyName(expected[i].0.clone())];
+        doc.add_feature_in(FeatureKind::BodyTransfer { bodies, from: 0, to, transform: crate::IDENTITY }, None, to).unwrap();
+    }
+    let mut model = Model::new();
+    let searches = &crate::body_transfer::TRANSFER_SEARCHES;
+    searches.set(0);
+    model.evaluate(&doc);
+    assert_eq!(searches.get(), 0, "a resolved transfer should never scan the bodies again");
+    assert_eq!(model.results.len(), doc.features.len());
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    for (step, result) in model.results.iter().skip(order.len()).enumerate() {
+        assert_eq!(result.state.bodies.len(), expected.len());
+        for (i, b) in result.state.bodies.iter().enumerate() {
+            let moved = order[..=step].contains(&i);
+            assert_eq!((&b.name, b.feature), (&expected[i].0, expected[i].1));
+            assert_eq!((b.transferred, b.component), (moved, if moved { to } else { 0 }));
+        }
+    }
+    searches.set(0);
+    let cold = eval_fresh_no_cache(&doc);
+    assert_eq!(searches.get(), order.len(), "without read slots, each transfer needs one search");
+    assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold));
 }
 
 /// #33250: a Body Transfer reads only the bodies it moves and the two components it moves them
@@ -23764,6 +23893,7 @@ fn sheet_flange(p: Vec3) -> FeatureKind {
         k_factor: None,
         bend_allowance: None,
         open_picks: Vec::new(),
+        setback_from: Vec::new(),
     }
 }
 

@@ -1976,6 +1976,7 @@ impl ConstantDistanceFs {
                 &off_surface2,
                 surface2.surface.is_periodic(),
                 &domain2,
+                pnt,
                 &sols,
             )?
             else {
