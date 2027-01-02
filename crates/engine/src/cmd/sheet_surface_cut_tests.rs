@@ -2153,6 +2153,75 @@ fn a_cut_across_a_bend_from_the_flats_edge_at_a_slant_or_short_of_through_is_ref
     assert!((exact_volume(&s) - v).abs() < 1e-9 * v, "combine: the sheet changed");
 }
 
+/// A cut takes the sheet's whole thickness wherever its tool is in the metal, also between the two
+/// faces: open at the edge, from side to side or at neither, it is a cut-out of the body and of the
+/// flat. The flat had two pockets over each other there, one from each face, and no cut-out (#40801).
+#[test]
+fn a_cut_between_a_sheets_two_faces_is_a_cut_out_of_the_body_and_the_flat() {
+    let slot =
+        |corner: [f64; 3], size: [f64; 3]| json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "cut"});
+    let flat_area = |s: &Session| s.model.state().surface_sheets.iter().flat_map(|sk| sk.regions.iter()).map(|r| r.area()).sum::<f64>();
+    let cases = [
+        ("into the edge", slot([0.0, 20.0, 0.5], [20.0, 10.0, 1.0]), 200.0, 0),
+        ("from side to side", slot([40.0, 0.0, 0.5], [20.0, 60.0, 1.0]), 1200.0, 0),
+        ("closed", slot([40.0, 20.0, 0.5], [20.0, 20.0, 1.0]), 400.0, 1),
+    ];
+    // Checked at the end only, as the app does, and at each step, where the sheet is weighed too.
+    for each_step in [false, true] {
+        for bent in [false, true] {
+            for (what, cut, area, holes) in &cases {
+                let what = format!("{what}, bent {bent}, each step {each_step}");
+                let mut s = plate();
+                if !each_step {
+                    s.set_validation(Session::default().validation());
+                }
+                if bent {
+                    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, T]], "height": 20}));
+                }
+                let (v, a) = (exact_volume(&s), flat_area(&s));
+                let reply = run(&mut s, "solid.box", cut.clone());
+                assert_eq!(warning(&reply), "", "{what}");
+                assert!((exact_volume(&s) - (v - area * T)).abs() < 1e-9 * v, "{what}: {} of {v} left", exact_volume(&s));
+                assert!((flat_area(&s) - (a - area)).abs() < 1e-9 * a, "{what}: {} of {a} left in the flat", flat_area(&s));
+                assert!(pockets(&mut s).is_empty(), "{what}");
+                let f = flat(&mut s);
+                assert_eq!(f["cutouts"].as_array().map(Vec::len), Some(*holes), "{what}: {f}");
+            }
+        }
+    }
+}
+
+/// A cut that runs on between the faces from the floor of a recess goes through where there is metal
+/// on both sides of it, and leaves the recess where there is none above it.
+#[test]
+fn a_cut_that_runs_on_under_a_face_from_a_recess_goes_through_past_the_recess() {
+    let mut s = plate();
+    engrave(&mut s, "Mouth", T, [30.0, 20.0], [60.0, 40.0], 1.5, true);
+    let v = exact_volume(&s);
+    run(&mut s, "solid.box", json!({"corner": [20, 20, 0.5], "length": 50, "width": 20, "height": 0.5, "operation": "cut"}));
+    assert!((exact_volume(&s) - (v - 2.0 * 200.0 * T)).abs() < 1e-9 * v, "{} of {v}", exact_volume(&s));
+    let f = flat(&mut s);
+    assert_eq!(f["cutouts"].as_array().map(Vec::len), Some(2), "{f}");
+    let p = pockets(&mut s);
+    assert!(p.len() == 1 && (p[0]["depth_mm"].as_f64().unwrap_or(0.0) - 1.5).abs() < 1e-9, "{p:?}");
+    // The sheet takes the next cut.
+    engrave(&mut s, "Next", T, [75.0, 20.0], [85.0, 40.0], 1.0, true);
+    assert_eq!(pockets(&mut s).len(), 2);
+}
+
+/// Recesses from both faces over the same place leave a web between them, however thin: both
+/// are kept, with their depths.
+#[test]
+fn recesses_from_both_faces_over_one_place_are_kept() {
+    let mut s = plate();
+    engrave(&mut s, "Top", T, [30.0, 20.0], [60.0, 40.0], 1.2, true);
+    engrave(&mut s, "Bottom", 0.0, [40.0, 10.0], [70.0, 30.0], 0.7, false);
+    assert_eq!(pockets(&mut s).len(), 2);
+    let want = 100.0 * 60.0 * T - 30.0 * 20.0 * (1.2 + 0.7);
+    let v = exact_volume(&s);
+    assert!((v - want).abs() < 1e-6 * want, "{v} vs {want}");
+}
+
 /// What a cut takes from a sheet doesn't depend on the cuts before it, their order, or whether
 /// the sheet was folded or laid out flat when each was made. On the R 10 bend: two slots through
 /// the bend from the plate into the flange (their ends on the same planes), a drill through the

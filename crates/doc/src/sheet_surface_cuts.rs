@@ -877,6 +877,32 @@ fn apart(regions: &[Region2], tol: f64) -> bool {
         .all(|(i, (a, ah))| boxes.iter().skip(i + 1).all(|(b, bh)| clear(a, b) || bh.iter().any(|h| within(a, h)) || ah.iter().any(|h| within(b, h))))
 }
 
+/// Where a panel `t` thick has a gap inside its thickness, with material on both sides of it. The
+/// floors, each with its depth from the face it is seen from, say so exactly: a recess from each
+/// face over the same place leaves material between them, so their depths together are less than
+/// `t`. Where they are more, by over `level`, the two floors are the two sides of one gap (#40801).
+fn gaps_between(near: &[(f64, Region2)], far: &[(f64, Region2)], t: f64, level: f64, tol: f64) -> std::result::Result<Vec<Region2>, String> {
+    let mut gaps = Vec::new();
+    for (from_near, a) in near {
+        let box_a = loop_box(&a.outer);
+        for (from_far, b) in far {
+            let box_b = loop_box(&b.outer);
+            let apart = box_a.max.x < box_b.min.x || box_b.max.x < box_a.min.x || box_a.max.y < box_b.min.y || box_b.max.y < box_a.min.y;
+            if apart || from_near + from_far <= t + level {
+                continue;
+            }
+            let shared =
+                planar_regions_boolean(std::slice::from_ref(a), std::slice::from_ref(b), BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
+            // A zero test on a computed area (a sliver along a shared edge), not a tolerance.
+            gaps.extend(shared.into_iter().filter(|r| r.area() > tol * 10.0 * perimeter(std::slice::from_ref(r)).max(1.0)));
+        }
+    }
+    if gaps.len() < 2 {
+        return Ok(gaps);
+    }
+    union(gaps, tol).map_err(|e| e.to_string())
+}
+
 fn area(regions: &[Region2]) -> f64 {
     regions.iter().map(Region2::area).sum()
 }
@@ -3535,7 +3561,7 @@ fn onto_panels(
         };
         let near_raw = within(seen(&after.near, &after.near_floors).map_err(|e| e.to_string())?)?;
         let far_raw = within(seen(&after.far, &after.far_floors).map_err(|e| e.to_string())?)?;
-        let (near, far) = fill_countersinks(near_raw, far_raw, &after.countersinks, &footprint, t, tol)?;
+        let (mut near, mut far) = fill_countersinks(near_raw, far_raw, &after.countersinks, &footprint, t, tol)?;
         // Square walls: each face sees material wherever the other does.
         let apart = |a: &[Region2], b: &[Region2]| planar_regions_boolean(a, b, BoolOp::Cut, tol).map(|r| area(&r)).map_err(|e| e.to_string());
         let slack = tol * 10.0 * perimeter(&footprint).max(1.0);
@@ -3599,7 +3625,7 @@ fn onto_panels(
             }
             Ok(kept)
         };
-        let (near_floors, far_floors) = (floors(after.near_floors)?, floors(after.far_floors)?);
+        let (mut near_floors, mut far_floors) = (floors(after.near_floors)?, floors(after.far_floors)?);
         // Unfolded, a recess this cut made across a bend's edge is cut square to the panel when the
         // sheet is folded, where the bend turns away from it (#39913).
         if sk.unfolded && strict {
@@ -3624,6 +3650,21 @@ fn onto_panels(
                         taken.noted.lost.push((lost * whole, whole));
                     }
                 }
+            }
+        }
+        // A cut takes a sheet's whole thickness wherever its tool is in the metal, also where it
+        // leaves material on both sides of it (#40801): there neither face sees any.
+        let gaps = gaps_between(&near_floors, &far_floors, t, level, tol)?;
+        if !gaps.is_empty() {
+            taken.shadowed = true;
+            let rest = |r: &[Region2]| planar_regions_boolean(r, &gaps, BoolOp::Cut, tol).map_err(|e| e.to_string());
+            (near, far) = (rest(&near)?, rest(&far)?);
+            for list in [&mut near_floors, &mut far_floors] {
+                let mut left = Vec::with_capacity(list.len());
+                for (depth, r) in list.iter() {
+                    left.extend(rest(std::slice::from_ref(r))?.into_iter().map(|r| (*depth, r)));
+                }
+                *list = left;
             }
         }
         // Faces with the same loops see material at the same places: square walls, unless one

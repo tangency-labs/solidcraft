@@ -17010,7 +17010,6 @@ impl Model {
                     track_altered_sheets(&state, &mut next, f, &mut warning);
                     settle_saved_sheet(&mut next, f);
                     note_join_apart(doc, &state, &next, f, &mut warning);
-                    note_cut_cavity(doc, &state, &next, f, &mut warning);
                     note_history_lost(&state, &next, &mut warning);
                 }
                 // What it cut from a sheet made from surfaces goes into the sheet's records (see
@@ -17022,6 +17021,8 @@ impl Model {
                     });
                     // Only once the cut is kept: a refused sheet cut leaves the bodies in the model.
                     if r.is_ok() {
+                        // After the sheets: a cavity goes through a sheet's whole thickness.
+                        note_cut_cavity(doc, &state, &next, f, &mut warning);
                         note_cut_removed(doc, &state, &next, f, &mut warning);
                     }
                 }
