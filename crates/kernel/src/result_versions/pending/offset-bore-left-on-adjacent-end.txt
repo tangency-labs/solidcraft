@@ -1,1 +1,0 @@
-offset: close a bore's rim on the adjacent end when a moved plane leaves its side, including contact at the rim (#42121)

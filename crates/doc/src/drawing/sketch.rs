@@ -138,10 +138,13 @@ impl SheetSketch {
 }
 
 impl SheetSketch {
-    /// The design parameters its dimensions and point coordinates name. A sketch that was let into
-    /// a drawing keeps the limits [`parameter_names`] checks.
+    /// The design parameters its dimensions and point coordinates name. Unlike an edit
+    /// ([`parameter_names`]) this refuses nothing: a file may hold what an edit would not make, and
+    /// one odd constraint must not hide the parameters the others use.
     pub(crate) fn parameters(&self) -> BTreeSet<String> {
-        parameter_names(&self.sketch).unwrap_or_default()
+        let points = self.sketch.points.iter().filter_map(|p| p.exprs.as_ref()).flat_map(|e| [&e.x, &e.y]).flatten();
+        let dimensions = self.sketch.constraints.iter().filter_map(|c| c.param.as_ref());
+        points.chain(dimensions).flat_map(|expression| crate::expr::references(expression)).collect()
     }
 }
 

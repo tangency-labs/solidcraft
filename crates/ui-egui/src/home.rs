@@ -50,9 +50,21 @@ const SAMPLE_PICTURES: [&[u8]; 6] = [
 /// built design (opened at once when picked).
 type Made = (String, Option<PreviewImage>, Option<Session>);
 
+/// The web app's design link after the page ended while it opened it (#45882): it is not opened
+/// again by itself. The Start page says so with a Try again button; an embed says it over its view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HeldLink {
+    #[default]
+    None,
+    Held,
+    /// Try again was pressed: the web app opens the link.
+    TryAgain,
+}
+
 #[derive(Default)]
 pub struct HomeState {
     section: Section,
+    pub held_link: HeldLink,
     pub open: bool,
     /// Recent design paths, newest first (kept in the preferences).
     pub recent: Vec<String>,
@@ -1445,6 +1457,8 @@ enum FileAction {
     Properties,
     Settings,
     ImportSettings,
+    /// Open the web app's held design link ([`HeldLink`]).
+    TryLinkAgain,
     Shortcuts,
     Crashes,
     About,
@@ -1567,16 +1581,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 Section::Export => "home.export_hint",
             })
             .into(),
-        error: app.status.as_ref().filter(|(_, _, error)| *error).map(|(message, _, _)| {
-            if let Some(text) = crate::prefs::import_limit_notice(app) {
-                start_page::PageError {
-                    message: text.into(),
-                    action: Some((tr!(app, "prefs.open_import_settings").into(), FileAction::ImportSettings)),
-                }
-            } else {
-                start_page::PageError { message: message.as_str().into(), action: None }
-            }
-        }),
+        error: page_error(app),
         body: match app.home.section {
             Section::Start => start_page::Body::Start(Box::new(start_body(app))),
             Section::Recovery => start_page::Body::Reviews(recovery_body(app)),
@@ -1592,6 +1597,29 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         let t = solidcraft_theme::Tokens::get();
         let _ = crate::usage_stats::notice_toast(app, ui, ui.max_rect().shrink(t.space_16));
     }
+}
+
+/// What the page says under its hint: a design link waiting for Try again, with any error after it,
+/// else the error alone.
+fn page_error(app: &SolveApp) -> Option<start_page::PageError<'_, FileAction>> {
+    let error = app.status.as_ref().filter(|(_, _, error)| *error).map(|(message, _, _)| message.as_str());
+    if app.home.held_link == HeldLink::Held {
+        let mut message = tr!(app, "web.link_ended_page").to_owned();
+        if let Some(error) = error {
+            message.push('\n');
+            message.push_str(error);
+        }
+        return Some(start_page::PageError {
+            message: message.into(),
+            action: Some((tr!(app, "web.link_try_again").into(), FileAction::TryLinkAgain)),
+        });
+    }
+    let message = error?;
+    Some(if let Some(text) = crate::prefs::import_limit_notice(app) {
+        start_page::PageError { message: text.into(), action: Some((tr!(app, "prefs.open_import_settings").into(), FileAction::ImportSettings)) }
+    } else {
+        start_page::PageError { message: message.into(), action: None }
+    })
 }
 
 /// SolidCraft's rail: Start, New, Open, Recover; the design's own entries; the app's.
@@ -1983,6 +2011,10 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
         }
         FileAction::Settings => crate::prefs::open_at(app, 0),
         FileAction::ImportSettings => crate::prefs::open_import_limit(app),
+        FileAction::TryLinkAgain => {
+            app.home.held_link = HeldLink::TryAgain;
+            app.home.open = false;
+        }
         FileAction::Shortcuts => {
             app.keymap.open = true;
         }
@@ -3938,6 +3970,21 @@ mod tests {
         assert_eq!(h.app.recoverable.len(), 1);
         assert!(h.app.status.as_ref().is_some_and(|(message, _, error)| *error && message.contains("save or discard")));
         assert!(crate::scenario::rect_of("dialog:report:home_status").is_some(), "the refusal is visible on File");
+    }
+
+    /// A design link that ended the web app's page waits on the Start page for Try again (#45882).
+    #[test]
+    fn a_design_link_that_ended_the_page_waits_for_try_again() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.show(0);
+        h.frames(3);
+        assert!(crate::scenario::handle_at("home:error_action").is_none(), "without a held link nothing is said");
+        h.app.home.held_link = HeldLink::Held;
+        h.frames(3);
+        assert!(crate::scenario::rect_of("dialog:report:home_status").is_some(), "the page says what happened");
+        click_file(&mut h, "home:error_action");
+        assert_eq!(h.app.home.held_link, HeldLink::TryAgain);
+        assert!(!h.app.home.open, "the design opens in the view, as from its link");
     }
 
     /// Several recovered designs: the banner offers Discard all (asking first) and a close (×)

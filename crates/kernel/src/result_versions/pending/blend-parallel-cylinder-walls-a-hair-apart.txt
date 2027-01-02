@@ -1,1 +1,0 @@
-blend: two cylinder walls of about one radius on parallel axes a hair apart are two walls (tangency-labs/solidcore#3745)

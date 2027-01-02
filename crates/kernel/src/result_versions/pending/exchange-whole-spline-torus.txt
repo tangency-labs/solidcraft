@@ -1,1 +1,0 @@
-exchange: a STEP solid of one face on a B-spline surface closed both ways (a ring torus) is imported, where it was left out (#45099)

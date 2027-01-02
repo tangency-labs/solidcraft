@@ -1,1 +1,0 @@
-sketch: Spun Profile takes the outer radius from exact body sections and their end contacts (#42335)

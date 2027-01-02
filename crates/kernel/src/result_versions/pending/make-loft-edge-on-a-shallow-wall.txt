@@ -1,1 +1,0 @@
-make: the edge/surface gap of an edge on its wall's boundary is measured there too, so a loft through four irregular sections close together builds where it was refused (#36268), and one that fell back to another blend can take its first

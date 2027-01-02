@@ -1,1 +1,0 @@
-boolean: a body with a closed spline face that lost its seam edge gets the seam before it is cut, joined or intersected, or is refused where none can be added; the common part could be a valid body of the wrong volume

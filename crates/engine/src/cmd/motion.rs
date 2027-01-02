@@ -10,15 +10,15 @@ use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::joints::{self, JointKind};
 use solidcraft_doc::motion::{ContactSet, ExplodedView, MotionStudy, StudyKey};
-use solidcraft_doc::{Mat, ModelState};
+use solidcraft_doc::{Document, Mat, ModelState};
 use solidcraft_geom::Aabb3;
 use solidcraft_kernel::api::body_values::Penetration;
 use solidcraft_kernel::{Body, KernelError};
 
 use super::CommandSpec;
 use super::joints::{
-    apply_solution, apply_solution_in_place, cam_rounds, cam_seats, cams_left_behind, cannot_move, drive_solution, drive_solution_on,
-    effective_values, joint_id, link_sets, occurrence_id, set_recoupled, value,
+    apply_solution_in_place, cam_rounds, cam_seats, cams_left_behind, cannot_move, drive_solution, drive_solution_on, effective_values, joint_id,
+    link_sets, occurrence_id, set_recoupled, value,
 };
 use super::optional_flag;
 use crate::params::{bad, bool_, move3, str_, unique_reference, vec3};
@@ -806,11 +806,8 @@ fn drive_with_contact_within(
         // A drive moves nothing in a joined group nothing fixed reaches (#26373): the solve places
         // the group's parts, but the trial keeps them where the design has them.
         let on_layout = cams.is_empty() && prepared.borrow().is_some();
-        if on_layout {
-            apply_solution_in_place(s, &sol);
-        } else {
-            apply_solution(s, &sol, false);
-        }
+        // The design is the drive's own once a value is stored in it: it is not copied again.
+        apply_solution_in_place(s, &sol);
         // A part kept at the mirror image of a moved one follows it, as a refresh places it.
         super::component::mirror::follow_in_drive(s);
         if on_layout {
@@ -1714,7 +1711,7 @@ pub(crate) fn drive_can_move_anything(s: &Session, id: u64, index: usize, from: 
 }
 
 /// Where each occurrence is ([`positions`]): names and world transforms, side by side. The names are held in one
-/// text, as a drive makes two of these at each step and reads the names only where it lists what moved.
+/// text, as only the names of what moved are read.
 #[derive(Default)]
 pub(super) struct Positions {
     names: String,
@@ -1746,28 +1743,78 @@ impl Positions {
 
 /// Where each occurrence is: (name, world transform).
 pub(super) fn positions(s: &Session) -> Positions {
-    let mut all = Positions { worlds: joints::occurrence_worlds(&s.doc), ..Positions::default() };
-    s.doc.occurrences.iter().for_each(|o| all.name(&o.name));
+    positions_of(&s.doc)
+}
+
+/// [`positions`] of one design.
+fn positions_of(doc: &Document) -> Positions {
+    let mut all = Positions { worlds: joints::occurrence_worlds(doc), ..Positions::default() };
+    doc.occurrences.iter().for_each(|o| all.name(&o.name));
     // And the copies that flexible occurrences of linked subassemblies have of the occurrences
     // inside them, each named with its occurrence in front (`hinge:2/arm:1`), and the flexible
     // occurrences inside that one which it is under between them (`unit:2/hinge:1/arm:1`).
-    let posed = s.doc.posed_worlds();
-    if !posed.is_empty() {
-        let names: std::collections::HashMap<u64, &str> = s.doc.occurrences.iter().map(|o| (o.id, o.name.as_str())).collect();
-        let name = |id: u64| names.get(&id).copied().unwrap_or_default();
-        for copy in posed {
-            let way: Vec<&str> = std::iter::once(copy.occurrence).chain(copy.through.iter().copied()).chain([copy.inner]).map(name).collect();
-            all.push(&way.join("/"), copy.world);
-        }
+    let posed = doc.posed_worlds();
+    for (name, copy) in copy_names(doc, &posed).iter().zip(&posed) {
+        all.push(name, copy.world);
     }
+    #[cfg(test)]
+    LISTED.with(|listed| listed.set(listed.get() + all.len()));
     all
 }
+
+/// What [`positions`] calls each of `copies` of `doc`.
+fn copy_names(doc: &Document, copies: &[joints::PlacedCopy]) -> Vec<String> {
+    if copies.is_empty() {
+        return Vec::new();
+    }
+    let names: HashMap<u64, &str> = doc.occurrences.iter().map(|o| (o.id, o.name.as_str())).collect();
+    let name = |id: u64| names.get(&id).copied().unwrap_or_default();
+    let way = |copy: &joints::PlacedCopy| -> Vec<&str> {
+        std::iter::once(copy.occurrence).chain(copy.through.iter().copied()).chain([copy.inner]).map(name).collect()
+    };
+    copies.iter().map(|copy| way(copy).join("/")).collect()
+}
+
+/// Whether two world transforms place a part differently.
+fn differs(a: &Mat, b: &Mat) -> bool {
+    a.iter().flatten().zip(b.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9)
+}
+
+/// What a step that took the design from `before` to `after` moved: what [`moved`] finds in the
+/// [`positions`] of the two, without listing where the other parts are. A step of a drag moves a few
+/// parts: of the others only their places in their parents are compared.
+pub(super) fn moved_between(before: &Document, after: &Document) -> Vec<(String, Mat)> {
+    let found = match joints::worlds_apart(before, after) {
+        Some(apart) => {
+            let names = after.occurrences.as_slice();
+            let parts = apart.occurrences.iter().filter(|(_, was, now)| differs(now, was));
+            let mut found: Vec<(String, Mat)> = parts.filter_map(|(at, _, now)| Some((names.get(*at)?.name.clone(), *now))).collect();
+            let copies: Vec<joints::PlacedCopy> =
+                apart.copies.into_iter().filter(|(was, now)| differs(&now.world, &was.world)).map(|(_, now)| now).collect();
+            found.extend(copy_names(after, &copies).into_iter().zip(copies.iter().map(|copy| copy.world)));
+            found
+        }
+        // Parts or copies were made or given up in between.
+        None => moved(&positions_of(before), &positions_of(after)).map(|(name, world)| (name.to_string(), *world)).collect(),
+    };
+    // Every test checks it is what the lists of every part say; those are not counted.
+    #[cfg(test)]
+    {
+        let counted = LISTED.with(Cell::get);
+        let (was, now) = (positions_of(before), positions_of(after));
+        assert!(moved(&was, &now).eq(found.iter().map(|(name, world)| (name.as_str(), world))), "what moved is not what the lists say");
+        LISTED.with(|listed| listed.set(counted));
+    }
+    found
+}
+
+#[cfg(test)]
+thread_local!(static LISTED: Cell<usize> = const { Cell::new(0) });
 
 /// The occurrences placed differently `after` than `before` ([`positions`] of one design, so in
 /// the same order even where two share a name), and the copies of flexible occurrences that
 /// are: one of those that `before` has not got was made since, so it moved.
 pub(super) fn moved<'a>(before: &'a Positions, after: &'a Positions) -> impl Iterator<Item = (&'a str, &'a Mat)> {
-    let differs = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9);
     // The same lists: side by side. A copy was made or given up between them: by name.
     let aligned = before.ends == after.ends && before.names == after.names;
     let mut was: std::collections::HashMap<&str, Vec<&Mat>> = std::collections::HashMap::new();
@@ -1900,7 +1947,7 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Applying a step ends a preview: the design it was shown over is the one this play changes.
     end_play_preview(s);
-    let before = positions(s);
+    let before = s.doc.clone();
     let model_keyed = raw.has_model_keys();
     let prev_state = if model_keyed {
         let prev = (s.doc.clone(), s.model.clone());
@@ -2010,11 +2057,13 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
             Some(crate::StudyModelBaseline { study_id: raw.id, base_doc, base_model, carries_generated, after_doc: s.doc.clone() });
     }
     let drive = drive_report(cmd, out)?;
-    let after = positions(s);
-    let moved: Vec<(&str, &Mat)> = moved(&before, &after).collect();
+    let moved = moved_between(&before, &s.doc);
     let any_moved = !moved.is_empty();
-    let shown: Vec<(&str, &Mat)> = if bool_(p, "quiet").unwrap_or(false) { moved } else { after.iter().collect() };
-    let positions = shown.iter().map(|(n, t)| part_pose(n, t)).collect();
+    let positions = if bool_(p, "quiet").unwrap_or(false) {
+        moved.iter().map(|(n, t)| part_pose(n, t)).collect()
+    } else {
+        positions(s).iter().map(|(n, t)| part_pose(n, t)).collect()
+    };
     let unmoved = unmoved_joints(s, &sol, &keyed(&m));
     typed_reply(cmd, StudyPlayed { drive, moved: any_moved, positions, unmoved, param_warnings: Vec::new() })
 }

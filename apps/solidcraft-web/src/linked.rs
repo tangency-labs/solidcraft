@@ -3,10 +3,12 @@ use std::{cell::RefCell, rc::Rc};
 
 use js_sys::{Reflect, Uint8Array};
 use solidcraft_engine::io::vfs;
+use solidcraft_ui_egui::home::HeldLink;
 use solidcraft_ui_egui::{SolveApp, ui_kit};
 use wasm_bindgen::{JsCast as _, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
+use crate::reopen::{Notes, Shown};
 use crate::{check_download_size, design_url};
 
 type Reply = Result<(String, String, Vec<u8>), String>;
@@ -19,26 +21,124 @@ pub struct Download {
     /// The downloaded design being opened (a few features a frame, #10198): the answer to come,
     /// and the temporary file to release when it arrives.
     opening: Option<(std::sync::mpsc::Receiver<serde_json::Value>, String)>,
+    /// The link of this page, until its design has stayed shown or could not be opened: while it is
+    /// being opened, the tab's storage has a note of it (`reopen`).
+    link: Option<String>,
+    /// The link's design, once it is open.
+    shown: Option<Shown>,
+}
+
+/// This tab's own storage, which outlives a reload. `None` when the browser blocks it: links then
+/// open without a note.
+fn tab_storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.session_storage().ok().flatten()
+}
+
+fn notes_key() -> String {
+    crate::channel::key("solidcraft.opening-links")
+}
+
+fn notes(storage: &web_sys::Storage) -> Notes {
+    Notes::parse(storage.get_item(&notes_key()).ok().flatten().as_deref())
+}
+
+fn change_notes<T>(change: impl FnOnce(&mut Notes) -> T) -> Option<T> {
+    let storage = tab_storage()?;
+    let mut notes = notes(&storage);
+    let answer = change(&mut notes);
+    // A full or blocked storage keeps no note: the link opens as it would without one.
+    let _ = match notes.text() {
+        Some(text) => storage.set_item(&notes_key(), &text),
+        None => storage.remove_item(&notes_key()),
+    };
+    Some(answer)
+}
+
+/// The page before this one, in this tab, ended while it opened `link`.
+pub fn unfinished(link: &str) -> bool {
+    tab_storage().is_some_and(|storage| notes(&storage).unfinished(link))
 }
 
 impl Download {
-    pub fn start(url: Option<&str>, ctx: &egui::Context) -> Self {
-        let download = Self::default();
-        if let Some(url) = url {
-            let url = url.to_owned();
-            let slot = download.reply.clone();
-            let ctx = ctx.clone();
-            let progress = download.progress.clone();
-            spawn_local(async move {
-                *slot.borrow_mut() = Some(fetch(&url, &progress, &ctx).await);
-                *progress.borrow_mut() = None;
-                ctx.request_repaint();
-            });
+    /// `held`: the link waits for Try again (`HomeState::held_link`) instead of opening by itself.
+    pub fn start(url: Option<&str>, held: bool, ctx: &egui::Context) -> Self {
+        let download = Self { link: url.map(str::to_owned), ..Self::default() };
+        if !held {
+            download.fetch_link(ctx);
         }
         download
     }
 
+    fn fetch_link(&self, ctx: &egui::Context) {
+        let Some(url) = self.link.clone() else { return };
+        // Noted first: a page that ends from here on leaves the note behind.
+        if let Some(attempt) = change_notes(|notes| notes.begin(&url)) {
+            log::info!("opening the design link, attempt {attempt}");
+        }
+        let slot = self.reply.clone();
+        let ctx = ctx.clone();
+        let progress = self.progress.clone();
+        spawn_local(async move {
+            *slot.borrow_mut() = Some(fetch(&url, &progress, &ctx).await);
+            *progress.borrow_mut() = None;
+            ctx.request_repaint();
+        });
+    }
+
+    /// The link is dealt with: a reload may open it by itself again.
+    fn finish_link(&mut self) {
+        if let Some(link) = self.link.take() {
+            change_notes(|notes| notes.end(&link));
+        }
+        self.shown = None;
+    }
+
+    /// Take the note back once the design has stayed shown with all its parts: a large one is shown
+    /// early and needs more and more memory while its parts are meshed. Or once it is closed.
+    fn watch_shown(&mut self, app: &SolveApp, ctx: &egui::Context) {
+        let Some(shown) = &mut self.shown else { return };
+        let open: Vec<u64> = solidcraft_ui_egui::documents::open_sessions(app).iter().map(|session| session.uid).collect();
+        let now = ctx.input(|i| i.time);
+        if shown.over(&open, app.session.uid, solidcraft_ui_egui::design_still_meshing(app), now) {
+            self.finish_link();
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+    }
+
+    /// A link that ended the page before: open it when asked, and in an embed, which has no Start
+    /// page to say it on, say so over the empty view.
+    fn held_link(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
+        if app.home.held_link == HeldLink::Held && !solidcraft_ui_egui::documents::active_is_blank(app) {
+            // Something else is open by now. The note stays, so a reload asks again.
+            app.home.held_link = HeldLink::None;
+        }
+        if app.home.held_link == HeldLink::Held && (app.embedded || app.embed_editor) {
+            let width = (ctx.content_rect().width() - 48.0).clamp(120.0, 420.0);
+            ui_kit::Container::new(ctx, ui_kit::Surface::Toast)
+                .area(egui::Id::unique("held_link"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_TOP, [0., 90.])
+                .show(ctx, |ui| {
+                    let frame = ui_kit::Container::popup_frame(ui.style());
+                    ui_kit::Container::show_backing(ui, frame, |ui| {
+                        ui.set_max_width(width);
+                        ui.label(solidcraft_ui_egui::tr!("web.link_ended_page"));
+                        if ui_kit::button(ui, solidcraft_ui_egui::tr!("web.link_try_again"), ui_kit::Button::Normal).clicked() {
+                            app.home.held_link = HeldLink::TryAgain;
+                        }
+                    });
+                });
+        }
+        if app.home.held_link == HeldLink::TryAgain {
+            app.home.held_link = HeldLink::None;
+            self.fetch_link(ctx);
+        }
+    }
+
     pub fn tick(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
+        self.held_link(app, ctx);
+        self.watch_shown(app, ctx);
         if let Some((name, count)) = self.progress.borrow().as_ref() {
             let mb = format!("{:.1}", *count as f64 / 1_000_000.);
             let label = solidcraft_ui_egui::tr!("web.mesh_download", name = name, mb = &mb);
@@ -58,11 +158,14 @@ impl Download {
                 });
         }
         self.opened(app);
-        if let Some(reply) = self.reply.borrow_mut().take() {
-            match reply {
-                Ok(file) => self.pending = Some(file),
-                Err(error) => app.set_status(format!("Could not open design link: {error}"), true),
+        let reply = self.reply.borrow_mut().take();
+        match reply {
+            Some(Ok(file)) => self.pending = Some(file),
+            Some(Err(error)) => {
+                self.finish_link();
+                app.set_status(format!("Could not open design link: {error}"), true);
             }
+            None => {}
         }
         if self.pending.is_none() || self.opening.is_some() || app.file_picker_busy() {
             return;
@@ -86,10 +189,12 @@ impl Download {
                 Some(true) => {}
                 Some(false) => {
                     self.pending = None;
+                    self.finish_link();
                     return;
                 }
                 None if closed => {
                     self.pending = None;
+                    self.finish_link();
                     return;
                 }
                 None => return,
@@ -114,6 +219,11 @@ impl Download {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => serde_json::Value::Null,
         };
         let Some((_, path)) = self.opening.take() else { return };
+        if reply["ok"].as_bool() == Some(true) {
+            self.shown = Some(Shown::new(app.session.uid));
+        } else {
+            self.finish_link();
+        }
         if let Some(message) = crate::linked_open_error(&reply, &path) {
             app.set_status(message, true);
         }

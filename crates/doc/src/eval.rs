@@ -1262,6 +1262,12 @@ impl ModelBody {
         }
     }
 
+    /// Whether the display plan at `q` is made already (tried, at least), so asking for it does not
+    /// plan now: a placed copy's moved plan is its own.
+    pub fn display_plan_made(&self, q: crate::display_quality::DisplayQuality) -> bool {
+        self.plan.get(q.index()).is_some_and(|cell| cell.get().is_some())
+    }
+
     /// Make the display plan at `q` this body is drawn from where it is defined: its own, or a
     /// placed copy's definition's, unmoved. Asked for before [`ModelBody::mesh`] or
     /// [`ModelBody::mesh_in_place`], it has the body planned once: at Normal quality the reference
@@ -5222,36 +5228,55 @@ impl CacheCopies {
     }
 }
 
-/// Returns a cache-safe copy of `state` whose bodies detach `NamingOrigin` / `copy_of` chains
-/// whenever exact face names can be materialized without meshing. What the bodies that could not
-/// be detached still pin of earlier `ModelState`s is [`ancestry::Ancestry::pinned`]. A body copied
-/// for the state cached before this one keeps that copy (`copies`), unless its names could not be
-/// detached then: they may have been worked out since.
-fn detach_state_for_cache(state: &Arc<ModelState>, copies: &mut CacheCopies) -> Arc<ModelState> {
+/// A decision for each visible body, made once in body order. Keep a strong reference
+/// to any reusable copy until the budget check and the copy agree on its names.
+#[derive(Default)]
+struct CacheDetachments {
+    detach: Vec<bool>,
+    reuse: Vec<Option<Arc<ModelBody>>>,
+}
+
+fn cache_detachments(state: &ModelState, copies: &CacheCopies) -> CacheDetachments {
     let held = |b: &ModelBody| b.cuts.try_lock().is_ok_and(|c| !c.is_empty()) || b.sections.try_lock().is_ok_and(|s| !s.is_empty());
     if !state.bodies.iter().any(|b| b.names.retains_ancestors() || held(b)) {
+        return CacheDetachments::default();
+    }
+    let choice = |(i, b): (usize, &ModelBody)| {
+        let known = copies.of(&state.bodies, i);
+        if known.as_ref().is_some_and(|copy| !copy.names.retains_ancestors()) {
+            (true, known)
+        } else if crate::naming::resolve_for_cache(b) {
+            // A copy that kept its ancestors may have learnt its exact names since.
+            (true, None)
+        } else {
+            (false, known)
+        }
+    };
+    let (detach, reuse) = state.bodies.iter().enumerate().map(choice).unzip();
+    CacheDetachments { detach, reuse }
+}
+
+/// Apply the same decisions used for the byte charge, only once the state fits.
+fn detach_state_for_cache(state: &Arc<ModelState>, copies: &mut CacheCopies, plan: CacheDetachments) -> Arc<ModelState> {
+    if plan.detach.is_empty() {
         return state.clone();
     }
-    let copy_of = |(i, b): (usize, &ModelBody)| {
-        let known = copies.of(&state.bodies, i);
-        if let Some(copy) = known.as_ref().filter(|copy| !copy.names.retains_ancestors()) {
-            return copy.clone();
+    let copy_of = |((b, known), release): ((&ModelBody, Option<Arc<ModelBody>>), bool)| {
+        if let Some(copy) = known {
+            return copy;
         }
         let mut copy = b.clone();
         copy.cuts = Arc::default();
         copy.sections = Arc::default();
-        let keep_made = b.names.origin.as_ref().is_some_and(|o| o.feature.shell_piece_order);
-        match (crate::naming::try_detach_for_cache(&mut copy), known) {
-            (None, Some(known)) => known,
-            (detached, _) => {
-                if detached.is_some() && !keep_made {
-                    copy.made = crate::lineage::Made::Before;
-                }
-                Arc::new(copy)
+        if release {
+            crate::naming::detach_resolved(&mut copy);
+            if !b.names.origin.as_ref().is_some_and(|o| o.feature.shell_piece_order) {
+                copy.made = crate::lineage::Made::Before;
             }
         }
+        Arc::new(copy)
     };
-    let bodies: BodyList = state.bodies.iter().enumerate().map(copy_of).collect();
+    let bodies: BodyList = state.bodies.iter().zip(plan.reuse).zip(plan.detach).map(copy_of).collect();
     copies.0 = state.bodies.as_slice().iter().zip(bodies.as_slice()).map(|(live, copy)| (Arc::downgrade(live), Arc::downgrade(copy))).collect();
     let mut detached = (**state).clone();
     detached.bodies = bodies;
@@ -5259,7 +5284,7 @@ fn detach_state_for_cache(state: &Arc<ModelState>, copies: &mut CacheCopies) -> 
 }
 
 /// Retained body bytes of earlier `ModelState`s still reachable through un-detached `NameCell`
-/// origins or `copy_of` chains on `state`, by walking them all: what [`ancestry::Ancestry::pinned`]
+/// origins or `copy_of` chains on `state`, by walking them all: what [`ancestry::Ancestry::pinned_after`]
 /// gives without walking them again for every state (the tests check they agree).
 #[cfg(test)]
 fn pinned_ancestor_bytes(state: &ModelState) -> usize {
@@ -5350,12 +5375,25 @@ impl CacheEntry {
         // that restores an earlier model takes it back instead of building the feature again.
         // The whole result holds every body of its state, those earlier features made too: it
         // pays for one's display once no other kept result that holds it does.
-        let whole = self.cache_whole.then(|| {
+        let whole = if self.cache_whole {
             let mut copies = cache.lock().map(|mut m| std::mem::take(&mut m.copies)).unwrap_or_default();
-            let whole = self.whole.with(detach_state_for_cache(&self.whole.state, &mut copies));
-            let display = whole.state.display_units();
-            (whole, display, copies)
-        });
+            let plan = cache_detachments(&self.whole.state, &copies);
+            let (pinned, fits) = {
+                let Ok(mut m) = cache.lock() else { return };
+                let pinned = m.ancestry.pinned_after(&self.whole.state, &plan.detach);
+                // Only look up the debt. Take it when committing the result under the lock.
+                let owed = m.owed.iter().find(|(w, _)| w.ptr_eq(&self.charged_from) && w.strong_count() > 0).map_or(0, |(_, bytes)| *bytes);
+                (pinned, whole_charge(self.bytes, owed, pinned, m.states.budget).0.is_some())
+            };
+            let prepared = fits.then(|| {
+                let whole = self.whole.with(detach_state_for_cache(&self.whole.state, &mut copies, plan));
+                let display = whole.state.display_units();
+                (whole, display)
+            });
+            Some((copies, pinned, prepared))
+        } else {
+            None
+        };
         if let Ok(mut m) = cache.lock() {
             let ms = self.whole.ms;
             if let Some((k, change)) = self.change {
@@ -5367,19 +5405,17 @@ impl CacheEntry {
                     m.changes.put_with_display(k, change, bytes, ms, &display);
                 }
             }
-            let Some((whole, display, copies)) = whole else {
-                return;
-            };
+            let Some((copies, pinned, prepared)) = whole else { return };
             m.copies = copies;
-            let pinned_bytes = m.ancestry.pinned(&whole.state);
+            // Another user of the cache can change the budget or pay the debt while
+            // the copy is prepared. A skipped state still owes its own bytes.
             let owed = take_owed(&mut m.owed, &self.charged_from);
             let charge = self.bytes.saturating_add(owed);
-            let (stored, owed) = whole_charge(self.bytes, owed, pinned_bytes, m.states.budget);
-            if owed > 0 {
-                m.owed.push((Arc::downgrade(&self.whole.state), owed));
-            }
-            if let Some(total_bytes) = stored {
-                m.store_whole(self.key, (whole, &display), total_bytes, charge, &self.whole.state, ms);
+            let (stored, _) = whole_charge(self.bytes, owed, pinned, m.states.budget);
+            if let (Some((whole, display)), Some(total)) = (prepared, stored) {
+                m.store_whole(self.key, (whole, &display), total, charge, &self.whole.state, ms);
+            } else if charge > 0 {
+                m.owed.push((Arc::downgrade(&self.whole.state), charge));
             }
         }
     }
@@ -6920,6 +6956,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
         "emboss-newell-local".hash(&mut h);
+        // Saved embosses predating the warning that a profile runs past the picked side (#34357)
+        // rebuild once, so that a design that holds one says so.
+        "emboss-past-picked-side-34357".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SheetFlange { .. } | FeatureKind::SheetPath { .. }) {
         // Saved flanges on an edge that ends at a rounded inside corner ran on under the panel
@@ -13545,7 +13584,11 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         // These find their picks on the source where it is shown from this feature's component.
         FeatureKind::SurfaceOffset { body, shown_pick: true, .. } => reads.placed_body(st, body.as_ref().map_or("", |b| b)),
         FeatureKind::SurfaceRuled { body, shown_pick: true, .. } => reads.placed_body(st, body),
-        FeatureKind::SurfaceUntrim { face, shown_pick: true, .. } => reads.placed_body(st, &face.body),
+        FeatureKind::SurfaceUntrim { .. } => {
+            for face in f.kind.untrim_faces().iter().filter(|face| face.shown_pick) {
+                reads.placed_body(st, &face.body);
+            }
+        }
         FeatureKind::Patch { body, shown_pick: true, .. } => {
             reads.placed_body(st, body.as_ref().map_or("", |b| b));
             // The loop may also lie on other surfaces.
@@ -36370,12 +36413,60 @@ const TOOL_FACES_ASKED: usize = 8;
 /// tolerance): the boundary of the material is now where it was not, so `new` is not the same
 /// material. `false` proves nothing: the faces asked about lie on `old`'s own faces, or the
 /// kernel places no point.
+///
+/// The faces' edges are asked first ([`a_tool_edge_lies_off`]): a point inside a face takes a
+/// second kernel form of the whole new body, made from its record for this question alone (#33108).
 fn a_tool_face_lies_off(old: &Body, new: &ModelBody) -> bool {
     use kernel::PointClass as P;
-    faces_from_tools(new).is_some_and(|faces| {
-        faces
-            .take(TOOL_FACES_ASKED)
-            .any(|fi| new.body.point_inside_face(fi).and_then(|p| old.classify_point(p)).is_ok_and(|class| matches!(class, P::Inside | P::Outside)))
+    let Some(faces) = faces_from_tools(new) else { return false };
+    let faces: Vec<usize> = faces.take(TOOL_FACES_ASKED).collect();
+    a_tool_edge_lies_off(old, &new.body, &faces)
+        || faces.iter().any(|&fi| {
+            #[cfg(test)]
+            cost_tests::count(|c| c.tool_face_points += 1);
+            new.body.point_inside_face(fi).and_then(|p| old.classify_point(p)).is_ok_and(|class| matches!(class, P::Inside | P::Outside))
+        })
+}
+
+/// The most edges [`a_tool_edge_lies_off`] asks about.
+const TOOL_EDGES_ASKED: usize = 8;
+
+/// How far round an edge's middle [`a_tool_edge_lies_off`] looks, in tolerances.
+const TOOL_EDGE_REACH: f64 = 10.0;
+
+/// Whether an edge of one of `faces` of `new` runs clear of the boundary of `old`, well inside its
+/// material or well outside it. The edge lies on the boundary of `new`, so that boundary is now
+/// where it was not ([`a_tool_face_lies_off`]).
+///
+/// An edge may lie off its faces by its tolerance, so its middle alone does not prove it: on a wall
+/// of `old` it could be read to one side of the wall. The points [`TOOL_EDGE_REACH`] tolerances
+/// from it along each axis must be on the same side too. A wall that passes within a tolerance of
+/// the middle has points of both sides among them. `false` proves nothing.
+fn a_tool_edge_lies_off(old: &Body, new: &Body, faces: &[usize]) -> bool {
+    use kernel::PointClass as P;
+    if old.is_mesh() || new.is_mesh() || old.held_body().is_some() || new.held_body().is_some() {
+        return false;
+    }
+    let topology = new.topology();
+    let mut edges: Vec<usize> = Vec::new();
+    for lp in faces.iter().filter_map(|&fi| topology.face_loops(fi)).flatten() {
+        let kernel::topology::TopoLoop::Edges(of_loop) = lp else { continue };
+        for (e, _) in of_loop {
+            if !edges.contains(&(e as usize)) {
+                edges.push(e as usize);
+            }
+        }
+    }
+    let mut points = old.queries();
+    edges.into_iter().take(TOOL_EDGES_ASKED).any(|e| {
+        let (Some(tolerance), Ok(Some(middle))) = (new.edge_tolerance(e), kernel::edge_middle(new, e)) else { return false };
+        let reach = TOOL_EDGE_REACH * tolerance.max(new.tolerance()).max(old.tolerance());
+        let Ok(side) = points.classify_point(middle) else { return false };
+        matches!(side, P::Inside | P::Outside)
+            && [Vec3::X, Vec3::Y, Vec3::Z]
+                .into_iter()
+                .flat_map(|axis| [middle + axis * reach, middle - axis * reach])
+                .all(|p| points.classify_point(p).is_ok_and(|class| class == side))
     })
 }
 
@@ -42915,7 +43006,7 @@ mod more;
 pub use cable_body::{cable_centreline_now, cable_part_frame_salt, installation_now, part_frame, solved_shape, swept_cable_body};
 pub use model_cache::{PendingChecks, SavedModel};
 pub(crate) use more::edge_sheet;
-pub use more::{align_motion, edge_flange_cut_salt, emboss_apart, new_setback_from, refold_cut_salt};
+pub use more::{align_motion, edge_flange_cut_salt, emboss_apart, emboss_past_picked_side, new_setback_from, refold_cut_salt};
 #[path = "eval_along.rs"]
 mod along;
 #[path = "eval_ancestry.rs"]
@@ -50900,6 +50991,24 @@ pub fn state_in_frame<'a>(doc: &Document, st: &'a ModelState, comp: u64) -> Resu
     state_in_frame_at(doc, st, comp, doc.component_transform(comp))
 }
 
+/// How `body`, as it is modelled, is placed to be shown from component `comp`'s frame: what
+/// [`state_in_frame`] moves it by.
+pub fn shown_in_frame(doc: &Document, comp: u64, body: &ModelBody) -> Result<Mat> {
+    let frame = doc.component_transform(comp);
+    let inv = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {comp}'s frame cannot be inverted")))?;
+    Ok(body_frame_in(doc, comp, &frame, &inv, &[], body))
+}
+
+/// The faces of the Untrim `f` ([`FeatureKind::untrim_faces`]), each with the point its evaluation
+/// finds it by in `st`, the model before `f`: where its saved name finds the face now, in the same
+/// frame, or its saved point, where it has no name or a name no longer finds its face.
+pub fn untrim_faces_now(doc: &Document, st: &ModelState, f: &Feature) -> Vec<(crate::UntrimFace, Vec3)> {
+    let saved = f.kind.untrim_faces();
+    let named = with_named_face_points(doc, &BTreeMap::new(), st, f).ok().flatten();
+    let now = named.map_or_else(|| saved.clone(), |(g, _)| g.kind.untrim_faces());
+    saved.into_iter().zip(now).map(|(face, now)| (face, now.point.0)).collect()
+}
+
 /// The extent whose To / From picks are found as an extrude's: a solid extrude's, and a surface
 /// extrude's that starts From Object. A surface extrude without one keeps the lookup it had, so a
 /// design saved before surface extrudes could start From Object builds as before (#36979).
@@ -51144,6 +51253,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
         kind,
         FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. } | FeatureKind::SurfaceTrim { .. } | FeatureKind::SurfaceExtend { .. }
     ) || matches!(kind, FeatureKind::SplitFace { face_bodies, .. } if !face_bodies.is_empty())
+        || matches!(kind, FeatureKind::SurfaceUntrim { additional_faces, .. } if !additional_faces.is_empty())
         || kind.sweep_faces().is_some()
         || thread_target_bodies(doc, st, kind)?.is_some()
     {

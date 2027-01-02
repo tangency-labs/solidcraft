@@ -30,6 +30,7 @@ pub(crate) mod attachment;
 mod auto;
 #[path = "dialogs_dense.rs"]
 mod dense;
+pub(crate) mod field_takes;
 mod pick_list;
 pub(crate) mod section;
 pub(crate) mod section_box;
@@ -267,6 +268,8 @@ pub(crate) const SPLIT_TOOL_FACES: &str = "ui.split_body.tool_faces";
 /// Split Body's input for more bodies that cut with the tool's, shown when the whole body cuts
 /// (#13303).
 pub(crate) const SPLIT_TOOL_BODIES: &str = "ui.split_body.tool_bodies";
+/// Where an edited Split Body keeps a saved plane that no pick stands for.
+pub(crate) const SPLIT_SAVED_PLANE: &str = "tool_plane_value";
 /// What an extrude's first input picks: profiles or planar faces, or curves too when thin.
 const EXTRUDE_ACCEPT: Accept = PROFILES | PLANAR_FACES;
 const THIN_ACCEPT: Accept = PROFILES | CURVES;
@@ -2692,27 +2695,18 @@ impl Dialog {
                 .flatten();
             let curves_only = matches!(selected, Sel::ExternalSketchCurve { .. }) && d.inputs.iter().any(|i| i.accept & CURVES != 0);
             let sel = as_clicked.as_ref().unwrap_or(selected);
-            // Planar-only inputs take planar faces only.
-            let planar_ok = match sel {
-                Sel::Face { body, index, .. } if matches!(d.kind, Kind::Sketch) => sketch_plane_face(s, body, *index).is_some(),
-                Sel::Face { body, index, .. } => planar_face(s, body, *index).is_some(),
-                _ => true,
-            };
             let feature_body_ok = match sel {
                 Sel::Feature { id } => s.doc.feature(*id).is_some_and(|f| f.kind.can_supply_bodies()),
                 _ => true,
             };
             let takes = |i: &SelInput| {
-                fits(i.accept, sel)
+                field_takes::takes(s, &d.kind, i, sel, field_takes::Way::Selected)
                     && (as_clicked.is_none() || (finished_sketch_pick(s, i.accept, selected).is_some() && (!curves_only || i.accept & CURVES != 0)))
                     && (!i.is_axis() || id != "solid.coil")
                     && (i.multi || i.items.is_empty() || split_trim::adds_plane(&d.kind, i, sel))
-                    && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
-                    && (!i.is_axis() || axis_input_takes(s, i, sel))
                     && takes_as_plane_or_cylinder(s, i, sel)
                     && construct_axis_takes(s, &d.kind, sel)
                     && (feature_body_ok || i.accept & BODIES == 0 || i.accept & selection::FEATURES == 0)
-                    && !i.rejects(sel)
             };
             if let Some(inp) = d.inputs.iter_mut().find(|i| takes(i)) {
                 if matches!(d.kind, Kind::Split { trim: false, .. }) && inp.label == split_trim::SPLITTING_TOOL {
@@ -3781,16 +3775,10 @@ impl Dialog {
             return Some(Sel::Vertex { body: body.clone(), point: *point });
         }
         // The snap looked the face under the cursor up already, planar or not.
-        let sketch = matches!(self.kind, Kind::Sketch);
         let sel = inp.accepts(h, s.active_sketch, |body, face| {
-            snap.and_then(|f| f.planar(body, face))
-                .unwrap_or_else(|| if sketch { sketch_plane_face(s, body, face) } else { planar_face(s, body, face) }.is_some())
+            snap.and_then(|f| f.planar(body, face)).unwrap_or_else(|| field_takes::flat_face(s, &self.kind, body, face))
         })?;
-        if inp.rejects(&sel) || !construct_axis_takes(s, &self.kind, &sel) {
-            return None;
-        }
-        let coil = matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. });
-        if !takes_as_plane_or_cylinder(s, inp, &sel) {
+        if !construct_axis_takes(s, &self.kind, &sel) || !takes_as_plane_or_cylinder(s, inp, &sel) {
             return None;
         }
         // The cylinder a Tangent Plane is made on is not a second one beside it.
@@ -3800,7 +3788,7 @@ impl Dialog {
         {
             return None;
         }
-        (!inp.is_axis() || if coil { coil_takes_as_axis(s, &sel) } else { axis_input_takes(s, inp, &sel) })
+        field_takes::takes(s, &self.kind, inp, &sel, field_takes::Way::Pointer)
             .then_some(sel)
             .filter(|sel| !matches!(self.kind, Kind::InertiaAbout) || crate::inertia_about_row::takes(s, sel))
             .filter(|sel| crate::dialogs_assembly::alignment_accepts(s, self, sel))
@@ -4535,7 +4523,7 @@ impl Dialog {
         split_trim::prepare_body_box(self, &sels, add);
         if self.active == 1 && matches!(self.kind, Kind::Split { trim: false, .. }) {
             sels.retain(|sel| {
-                self.active_input().is_some_and(|input| fits(input.accept, sel) && !input.rejects(sel))
+                self.active_input().is_some_and(|input| field_takes::takes(s, &self.kind, input, sel, field_takes::Way::Boxed))
                     && !matches!(sel, Sel::Body { name } if split_tool_body_refusal(&self.inputs, name).is_some())
             });
             let Some(tool) = sels.first() else { return };
@@ -4601,9 +4589,6 @@ impl Dialog {
         }
         let mut accepted = false;
         for x in sels {
-            if inp.rejects(&x) {
-                continue;
-            }
             if takes_components {
                 let occ = match x {
                     Sel::Occurrence { path } if !path.is_empty() => Some(Sel::Occurrence { path }),
@@ -4619,7 +4604,7 @@ impl Dialog {
                 continue;
             }
             let x = if measure { crate::viewport::measurement_selection(s, &x) } else { x };
-            if !fits(inp.accept, &x) {
+            if !field_takes::takes(s, &self.kind, inp, &x, field_takes::Way::Boxed) {
                 continue;
             }
             retain_profile_list_sketch(&self.kind, inp, &x);
@@ -15118,10 +15103,14 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::Split { trim: false, .. } if split_trim::uses_partition(d) => ("solid.split_body", split_trim::setup(s, d)?),
         Kind::Split { sheet, trim: false } => {
             need(0, "the body to split")?;
-            need(1, "the splitting plane")?;
+            let saved = d.extra.get(SPLIT_SAVED_PLANE).filter(|_| sels(d, 1).is_empty());
+            if saved.is_none() {
+                need(1, "the splitting plane")?;
+            }
             let body = sels(d, 0).body_names().into_iter().next().unwrap_or_default();
             // A plane, a planar face's plane, or any other face (its surface extended).
             let mut p = match sels(d, 1).first() {
+                None => json!({"body": body, "plane": saved.ok_or("pick a plane, a face or a sketch curve")?}),
                 Some(Sel::Plane { name, feature }) => json!({"body": body, "plane": Sel::pick_key(name, *feature)}),
                 // A face tool with the picked faces or the whole surface body, as they are (#9305).
                 Some(Sel::Face { body: b, point, .. }) if matches!(*sheet, 1 | 2) => {
@@ -16047,7 +16036,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 continue;
             }
             // Saved selection mode is editor state, not a command parameter.
-            if matches!(d.kind, Kind::Split { .. }) && k == "split_tool_mode"
+            if matches!(d.kind, Kind::Split { .. }) && matches!(k.as_str(), "split_tool_mode" | SPLIT_SAVED_PLANE)
                 || m.contains_key("trim_planes") && matches!(k.as_str(), "tool_sketch" | "tool_curves")
             {
                 continue;
@@ -16940,6 +16929,13 @@ pub(crate) fn face_sel_shown(s: &Session, p0: Vec3) -> Option<Sel> {
 pub(crate) fn face_sel_shown_on(s: &Session, body: &str, p0: Vec3) -> Option<Sel> {
     let _world = WorldRefill::start();
     face_sel_on(s, Some(body), p0)
+}
+
+/// [`edge_sel_on`], on the body called `body` only, of a point already where the model shows it: the
+/// nearest edge, however far off, as an Untrim's holes are found.
+pub(crate) fn nearest_edge_shown_on(s: &Session, body: &str, p0: Vec3) -> Option<Sel> {
+    let _world = WorldRefill::start();
+    edge_sel_on(s, Some(body), p0)
 }
 
 /// [`edge_sel_on`] of a point already where the model shows it, on the body called `body` only, as
@@ -17890,6 +17886,22 @@ pub(crate) fn fixed_plane_value(frame: &solidcraft_engine::doc::Mat, plane: &cad
         "x_dir": pt(solidcraft_engine::doc::apply_vector(frame, plane.x)),
         "y_dir": pt(solidcraft_engine::doc::apply_vector(frame, plane.y))
     })
+}
+
+/// A saved plane given by its origin and directions, as a command takes it: numbers, or the
+/// expressions it was written with, so it goes on following its parameters. `frame` places it
+/// where the design shows it.
+fn explicit_plane_value(frame: &solidcraft_engine::doc::Mat, plane: &PlaneRef) -> Option<Value> {
+    if let PlaneRef::Custom { plane } = plane {
+        return Some(fixed_plane_value(frame, plane));
+    }
+    let mut placed = plane.clone();
+    if !solidcraft_engine::doc::is_identity(frame) {
+        solidcraft_engine::doc::map_plane_ref(frame, &mut placed);
+    }
+    let PlaneRef::Placed { origin, x_dir, y_dir } = placed else { return None };
+    let origin: Vec<&str> = origin.iter().map(|e| &**e).collect();
+    Some(json!({"origin": origin, "x_dir": pt(x_dir), "y_dir": pt(y_dir)}))
 }
 
 /// The origin plane `name` of `component` as a pick. Saved names are local. Showing the owning
@@ -20128,8 +20140,19 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         }
                         pick.into_iter().collect()
                     }
-                    None => plane_sel(s, plane).into_iter().collect(),
+                    None => match plane {
+                        PlaneRef::Datum { datum } => vec![Sel::Plane { name: datum.key(), feature: None }],
+                        _ => plane_sel(s, plane).into_iter().collect(),
+                    },
                 };
+                // A plane of numbers or parameters can lie on no face, so there is nothing to
+                // pick: it is kept as saved until a tool is picked.
+                if tool.is_none()
+                    && inp.items.is_empty()
+                    && let Some(plane) = explicit_plane_value(&frame, plane)
+                {
+                    d.extra.insert(SPLIT_SAVED_PLANE.into(), plane);
+                }
                 if tool.is_none()
                     && let PlaneRef::Custom { plane } = plane
                     && let Some(Sel::Face { body, index, .. }) = inp.items.first()
@@ -20422,6 +20445,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 .or_else(|| crate::dialogs_gusset::for_feature(app, other, f.component, &feature_frame(s, f.component)))
                 .or_else(|| crate::dialogs_joint_plate::for_feature(app, id, other, f.component, &feature_frame(s, f.component)))
                 .or_else(|| crate::dialogs_frame_plate::for_feature(app, other, f.component, &feature_frame(s, f.component)))
+                .or_else(|| crate::dialogs_surface::untrim_for_feature(app, &f, &feature_frame(s, f.component)))
                 .or_else(|| {
                     let kind = crate::dialogs_surface::with_picks_now(s, other, &f.edge_names);
                     crate::dialogs_surface::for_feature(app, &kind, f.component, &feature_frame(s, f.component), &f.face_names)

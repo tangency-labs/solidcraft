@@ -1,1 +1,0 @@
-split: a body with a closed spline face that lost its seam edge gets the seam before it is split, or is refused where none can be added; it could come back whole with the wrong volume

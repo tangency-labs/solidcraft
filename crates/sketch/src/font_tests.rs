@@ -1081,6 +1081,41 @@ fn a_family_without_bold_is_checked_in_the_face_it_gives_once_bold_is_off() {
     }
 }
 
+/// #45607: a Chinese sentence was set in two fonts, a Japanese one for the characters it has and
+/// another for the rest, when no font of the language's list was installed.
+#[test]
+fn a_chinese_sentence_takes_one_chinese_font_over_a_japanese_and_a_pixel_font() {
+    use crate::fonts::fallback::{Han, Query, answers};
+    let (folder, without) = (Folder::new("one-chinese-font"), Folder::new("no-chinese-font"));
+    let write = |folder: &Folder, name: &str, chars: &str| {
+        let glyphs: Vec<Glyph> = chars.chars().map(|ch| Glyph { ch, advance: 700, contours: vec![block(100, 0, 600, 700)] }).collect();
+        std::fs::write(folder.0.join(name), build_font(name, &glyphs)).unwrap();
+    };
+    // Sorted before the Chinese font: a pixel font with everything, and a Japanese font.
+    let all = "明性线说这边說啟。：〔〕";
+    write(&folder, "a-unifont.ttf", all);
+    write(&folder, "b-japanese.ttf", "明性。：〔〕");
+    write(&folder, "c-chinese.ttf", all);
+    write(&without, "a-unifont.ttf", all);
+    write(&without, "b-japanese.ttf", "明性");
+    let fonts = |folder: &Folder, language: &str, text: &str| -> Vec<String> {
+        let dirs = std::slice::from_ref(&folder.0);
+        let queries: Vec<Query> = text.chars().map(|ch| Query::new(dirs, Han::of(language, text), false, false, ch)).collect();
+        let found = answers(&queries, true).expect("waited for");
+        found.into_iter().map(|answer| answer.expect("a font").0.file_name().unwrap().to_string_lossy().into_owned()).collect()
+    };
+    assert_eq!(fonts(&folder, "zh-CN", "明性线说"), ["c-chinese.ttf"; 4]);
+    assert_eq!(fonts(&folder, "zh-TW", "明性說"), ["c-chinese.ttf"; 3]);
+    // So does the punctuation of the sentence.
+    assert_eq!(fonts(&folder, "zh-CN", "。：〔〕"), ["c-chinese.ttf"; 4]);
+    // Characters the Japanese font has too, asked for on their own.
+    assert_eq!(fonts(&folder, "zh-CN", "性"), ["c-chinese.ttf"]);
+    // Other languages take the first font in order, as before.
+    assert_eq!(fonts(&folder, "ja", "明性"), ["a-unifont.ttf"; 2]);
+    // With no Chinese font, the Japanese one still goes before the pixel font.
+    assert_eq!(fonts(&without, "zh-CN", "明性线"), ["b-japanese.ttf", "b-japanese.ttf", "a-unifont.ttf"]);
+}
+
 #[test]
 fn shaping_controls_hidden_by_harfrust_are_not_reported_as_missing_while_plain_layout_still_warns() {
     let folder = Folder::new("shaping-controls");

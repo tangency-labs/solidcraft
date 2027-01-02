@@ -324,9 +324,15 @@ fn snap_enabled(app: &SolveApp) -> bool {
         && app.session.active_sketch.and_then(|id| st.sketch(id)).is_some_and(|ss| !ss.sketch.view.no_snap)
 }
 
-/// The lines on screen, the same step the other triads snap to, or 0 when sketch snap is off.
+/// The step a moved sketch entity snaps to, or 0 when sketch snap is off.
 pub(crate) fn grid_step(app: &SolveApp, ctx: solidcraft_engine::view::GridDrawContext) -> f64 {
-    if snap_enabled(app) { crate::canvas::snap_step(app.cam.half_height(), ctx) } else { 0.0 }
+    if snap_enabled(app) { arrow_step(app, ctx) } else { 0.0 }
+}
+
+/// The step the Move/Copy arrows of a sketch's entities take: the user's own (#2604), else the
+/// lines on screen, the same step the other triads snap to.
+pub(crate) fn arrow_step(app: &SolveApp, ctx: solidcraft_engine::view::GridDrawContext) -> f64 {
+    crate::prefs::sketch_snap_step(&app.preferences).unwrap_or_else(|| crate::canvas::snap_step(app.cam.half_height(), ctx))
 }
 
 /// Find the exact line shown under the cursor. For a move the selected line is at the

@@ -1222,7 +1222,9 @@ impl DropPt {
                 let _ = unowned.set_owner(None);
 
                 // drop sCrvSpanEndPt to surface with GlobalPointSolve
-                let solutions: SolutionArray<NoObject> = unowned.global_point_solve(
+                // Not upstream (#42820): from the net's own minima, without the tree solve
+                let was = k.caches.net_minima_only.replace(true);
+                let solutions: Result<SolutionArray<NoObject>> = unowned.global_point_solve(
                     k,
                     Some(NoObject),
                     uv_domain,
@@ -1231,7 +1233,9 @@ impl DropPt {
                     EFF_ZERO,
                     None,
                     SolutionRequested::All,
-                )?;
+                );
+                k.caches.net_minima_only.set(was);
+                let solutions = solutions?;
 
                 // save best solution (closest to orig parameterSpace estimate)
                 let mut small_diff = 0.0;

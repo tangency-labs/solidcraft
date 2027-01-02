@@ -127,6 +127,21 @@ pub(super) fn after_edit(s: &mut Session, old: &Feature, new: &mut Feature) {
     }
 }
 
+/// What the record of Split Body `old` is once it is edited to `kind` ([`after_edit`]), for the split that stands in
+/// for it while the edit is tried. An edit sends the saved point again, and after a change of size that point can be
+/// in no piece at all. `None` without a point or without a record.
+pub(super) fn of_edited(s: &mut Session, old: &Feature, kind: &FeatureKind) -> Option<Vec<(u64, String)>> {
+    let FeatureKind::Split { keep_name_at, plane_trim, .. } = kind else { return None };
+    let by_point = keep_name_at.is_some() || plane_trim.as_ref().and_then(|trim| trim.keep_piece.as_ref()).is_some_and(|piece| piece.at.is_some());
+    if !by_point || old.name_kept_by.is_none() {
+        return None;
+    }
+    let mut new = old.clone();
+    new.kind = kind.clone();
+    after_edit(s, old, &mut new);
+    new.name_kept_by
+}
+
 /// Whether the tool of `new` cuts as that of `old` does, each side still on its side: the same tool, or planes
 /// that look the same way. Which piece is picked is not asked.
 fn keeps_sides(s: &mut Session, old: &Feature, new: &FeatureKind) -> bool {

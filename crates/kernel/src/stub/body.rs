@@ -2780,6 +2780,14 @@ pub fn point_closest(_p: Vec3, _b: &Body, _to: Members) -> Result<Option<BodyDis
     refused("closest point")
 }
 
+/// The point of `b`'s faces `faces` closest to each of `points`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn points_closest(_points: &[Vec3], _b: &Body, _faces: &[usize]) -> Result<Option<Vec<BodyDistance>>> {
+    refused("closest points")
+}
+
 /// The point of `b` farthest from `p`.
 ///
 /// # Errors

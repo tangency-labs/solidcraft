@@ -71,7 +71,7 @@ fn typed(s: &WeldSettings) -> Option<f64> {
 
 /// Whether `s` asks for a weld this lays, `up` the seam too or in the corner alone.
 pub(super) fn takes(s: &WeldSettings, up: bool) -> bool {
-    in_one(s) && !in_lengths(s) && (!shaped(s) || (up && s.weld_type != "butt"))
+    in_one(s) && !in_lengths(s) && (!shaped(s) || !up || s.weld_type != "butt")
 }
 
 /// How the walls' ends stand off the seam.
@@ -466,7 +466,7 @@ impl Lean<'_> {
         let pieces = solidcraft_kernel::split_body_by_sheet_where_it_cuts(&stock, &sheet_face, 0).ok()??;
         let (off, mut kept): (Vec<Body>, Vec<Body>) = pieces.into_iter().partition(|piece| piece.contains(off_it.into()));
         let whole = if off.len() == 1 && kept.len() == 1 { sound(kept.pop()?)? } else { return None };
-        let whole = if shaped(s) { self.ended(s, parts, (&seam, gap.top), [feet, rims], whole, &mut told) } else { whole };
+        let whole = if shaped(s) && self.up { self.ended(s, parts, (&seam, gap.top), [feet, rims], whole, &mut told) } else { whole };
 
         if self.up {
             told.extend(Seam::gap_over(s, inside * plan.sin, sheet + self.under));

@@ -1563,6 +1563,64 @@ fn an_inconclusive_run_out_probe_leaves_the_session_its_turn_unless_stopped() {
     ));
 }
 
+/// #11848: a round along an edge that runs into a tight bend is proved without cutting every span
+/// beside the bend into 64 pieces, round after round.
+///
+/// A pocket whose side is one cubic, from (5, 0) to (70.9, -44.5), its last control point 0.1 mm
+/// from the one before. The cubic turns back in curvature halfway, where it is stored as two edges.
+/// The round runs along the second, 23.9 mm long, up to the tight end. A piece of the edge of length
+/// `l` loses `(1 - pi / 4) r^2 l` to a round, 5.14 mm³ in all; what the bend and the round's two ends
+/// add is under a hundredth of that. The proof takes 1,149 pieces; it took 3,814, most on halves of
+/// spans that no 64 pieces had proved.
+#[test]
+fn a_round_into_a_tight_bend_is_proved_on_few_pieces() {
+    use solidcore::kernel::WorkCounters;
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    let at = |x: f64, y: f64| Vec2::new(x, y);
+    let [from, low_from, low_to, to] = [
+        at(5.0, 0.0),
+        at(5.0, -54.0),
+        at(70.9, -54.0),
+        at(70.9, -44.5),
+    ];
+    let side = Seg2::Cubic {
+        p0: to,
+        p1: at(70.82, -44.44),
+        p2: at(39.7, -24.3),
+        p3: from,
+    };
+    let line = |a, b| Seg2::Line { a, b };
+    let pocket = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                side,
+                line(from, low_from),
+                line(low_from, low_to),
+                line(low_to, to),
+            ],
+        },
+        holes: vec![],
+    };
+    let pocket = crate::prism::extrude_planar_regions(&Plane::XY, &[pocket], 0.0, 12.0).unwrap();
+    let plate = crate::make_box([-80.0, -80.0, 0.0], [160.0, 160.0, 12.0]).unwrap();
+    let part = crate::boolean::boolean(plate, pocket, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let sharp = part.volume(1e-8).unwrap();
+    // a point of that edge: the cubic a quarter of the way from its tight end
+    let edge = crate::ball_corner_tests::edge_at(&part, [65.4490625, -40.93875, 12.0]);
+    let (rounded, pieces) = crate::session::certifying(true, || {
+        crate::session::counted(WorkCounters::blend_certificate_pieces, || {
+            blend(&part, Blend::Round, &[edge], &[1.0], &[], Corners::Filled)
+        })
+    });
+    rounded.unwrap();
+    assert!(part.check(crate::CheckLevel::All).unwrap().is_valid());
+    let lost = sharp - part.volume(1e-8).unwrap();
+    assert!((lost - 5.14).abs() < 0.05, "{lost}");
+    assert!(pieces < 2_000, "{pieces}");
+}
+
 /// #42324: a curvature round is not tried a second time with the vertices of smooth touching
 /// edges set apart, as chamfers are not. The second try is only for rounds.
 ///

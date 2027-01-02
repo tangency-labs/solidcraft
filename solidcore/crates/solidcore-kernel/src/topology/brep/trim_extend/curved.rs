@@ -2727,6 +2727,25 @@ mod tests {
         assert_eq!(room.builds, None);
     }
 
+    /// The face that is all of the half cylinder, its two sides moved out together: alone each
+    /// keeps the surface's own limit (above), but that limit, asked of one side at a time, gives
+    /// each all of the half turn the face leaves open. Together they share it, 5 pi each, where
+    /// the face closes on itself; the distance named leaves the 21 tolerances (1e-6) the two
+    /// edges need and nine more, halved: 5 pi - 1.5e-5.
+    #[test]
+    fn two_sides_of_a_face_that_is_all_of_its_surface_share_its_turn() {
+        let mut k = Kernel::default();
+        let whole = [(0.0, 0.0), (10.0 * PI, 0.0), (10.0 * PI, 20.0), (0.0, 20.0)];
+        let (b, f) = unrolled_face(&mut k, 20.0, &whole);
+        let (far, near) = ([-10.0, 0.0, 10.0], [10.0, 0.0, 10.0]);
+        assert_eq!(turn_room(&k, &b, f, &[far]), None);
+        assert_eq!(turn_room(&k, &b, f, &[near]), None);
+        let both = turn_room(&k, &b, f, &[far, near]).unwrap();
+        assert!((both.limit - 5.0 * PI).abs() < 1e-9, "{both:?}");
+        let builds = both.builds.unwrap();
+        assert!((builds - (5.0 * PI - 1.5e-5)).abs() < 1e-9, "{both:?}");
+    }
+
     /// A step cut into the half tube's far side: 10 high it ends at s = 10 pi, above that at
     /// s = 5 pi. The lower side meets s = 0 half a turn on, 10 pi, the step beside it off its
     /// heights. The upper one's lower corner turns back over the face, so its heights change as

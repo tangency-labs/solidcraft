@@ -259,6 +259,11 @@ fn setting_row(ui: &mut Ui, field: &DetailSetting, label: &str, focus: bool) -> 
     changed.then(|| DetailEvent::Change(field.id.clone(), value))
 }
 
+/// A label of a narrow cell with its `whole` text under the pointer, once: a label cut short would show that by itself as well.
+fn whole_on_hover(ui: &mut Ui, text: RichText, whole: &str) {
+    ui.add(egui::Label::new(text).show_tooltip_when_elided(false)).backing_on_hover_text(whole);
+}
+
 /// Fixed caption and actions surround one bounded scrolling body. The six-row findings
 /// preview expands inside that body; it never creates another popup or steals CAD input.
 pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, focus: Option<&str>) -> Vec<DetailEvent> {
@@ -326,11 +331,11 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
                                             let (rect, _) = ui.allocate_exact_size(egui::vec2(t.space_16, t.space_16), egui::Sense::hover());
                                             crate::icons::paint_icon(ui.painter(), rect, "warning", 1.0);
                                         }
-                                        ui.label(&row.label).backing_on_hover_text(&row.label);
+                                        whole_on_hover(ui, RichText::new(&row.label), &row.label);
                                     });
                                 });
                                 cells.cell(|ui| {
-                                    ui.label(RichText::new(&row.value).monospace().size(t.font_small)).backing_on_hover_text(&row.value);
+                                    whole_on_hover(ui, RichText::new(&row.value).monospace().size(t.font_small), &row.value);
                                 });
                                 cells.cell(|ui| {
                                     if row.target {

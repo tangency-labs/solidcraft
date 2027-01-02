@@ -504,6 +504,7 @@ pub use distance::penetration_at;
 pub use distance::pieces_overlap;
 pub use distance::point_closest;
 pub use distance::point_farthest;
+pub use distance::points_closest;
 pub use distance::segment_closest;
 pub use distance::solid_gap_at;
 pub use distance::whole_body_overlap_contradicted;
