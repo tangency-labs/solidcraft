@@ -84,6 +84,7 @@ use crate::nurbs::srf_tool::p1::insert_knots;
 
 mod onto;
 pub use onto::{kept_behind, side_onto};
+pub mod sides;
 
 const OP: &str = "nurbs::srf_match::match_boundary";
 
