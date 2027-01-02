@@ -24132,6 +24132,14 @@ mod tests {
         if saved { format!("pictures in {}", dir.display()) } else { format!("the pictures could not be saved in {}", dir.display()) }
     }
 
+    /// Whether two pictures of one size (RGBA) show the same: no channel of a pixel is more than one
+    /// level apart. An integrated Intel GPU draws the very same scene a level apart in a few pixels
+    /// from one time to the next (#25939).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn same_picture(a: &[u8], b: &[u8]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 1)
+    }
+
     /// The highlight scene as the viewport hands it over keeps its feedback (a hovered face, a
     /// body copied on the CPU) in a block of its own, kept while the highlight is unchanged. That
     /// block is drawn: the picture is the same as with the feedback merged into the scene's own
@@ -24176,8 +24184,8 @@ mod tests {
             let highlight = build_highlight(&app);
             assert!(highlight.blocks.iter().any(|b| !b.bytes.vertices.is_empty()), "the face's feedback is in the highlight's block");
             let (Some(as_handed), Some(merged)) = (render(highlight.clone()), render(highlight.merged())) else { return };
-            assert!(as_handed == merged, "face {index}: the highlight's block is not drawn as its merged triangles are");
-            lit += usize::from(as_handed != plain);
+            assert!(same_picture(&as_handed, &merged), "face {index}: the highlight's block is not drawn as its merged triangles are");
+            lit += usize::from(!same_picture(&as_handed, &plain));
         }
         assert!(lit >= 3, "{lit} faces light up");
     }
@@ -29487,8 +29495,8 @@ mod tests {
     }
 
     /// A whole faded or see-through body lit from the model's own vertices, recoloured in the
-    /// highlight's palette, looks exactly as the copy of its triangles it replaces did: hovered,
-    /// and selected. Skipped without a GPU adapter.
+    /// highlight's palette, looks as the copy of its triangles it replaces did: hovered, and
+    /// selected. Skipped without a GPU adapter.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn faded_and_see_through_bodies_light_as_their_copies_did() {
@@ -29549,7 +29557,7 @@ mod tests {
                     eprintln!("skipping: no GPU adapter");
                     return;
                 };
-                assert!(lit == copied, "{case}, selected {selected}: the recoloured body does not look as its copy did");
+                assert!(same_picture(&lit, &copied), "{case}, selected {selected}: the recoloured body does not look as its copy did");
             }
             app.session.selection.clear();
         }
