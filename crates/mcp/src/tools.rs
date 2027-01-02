@@ -3840,6 +3840,9 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
     if canonical == "edit.restore_checkpoint" {
         return Some("`edit.restore_checkpoint` cannot run inside a `dry_run` batch".into());
     }
+    if canonical == "select.click_adds" {
+        return Some("`select.click_adds` changes a setting of the window outside document checkpoints and cannot run in a `dry_run` batch".into());
+    }
     let has_param = |k: &str| params.and_then(|p| p.get(k)).is_some_and(|v| !v.is_null());
     let always_side_effect = matches!(
         canonical,

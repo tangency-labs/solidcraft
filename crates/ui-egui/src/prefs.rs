@@ -1857,6 +1857,10 @@ impl Snapshot {
             profile: app.settings_profiles.active.clone(),
         }
     }
+    /// Add mode (#24826) as the selection menu or its command just set it, outside the dialog.
+    pub(crate) fn set_click_adds(&mut self, on: bool) {
+        self.prefs.selection_click_adds = on;
+    }
     /// Restore ordinary preferences after the panel transaction has succeeded.
     fn restore_other_preferences(self, app: &mut SolveApp) -> Result<(), String> {
         if self.prefs.graphics_backend != app.preferences.graphics_backend && app.services.graphics_path.is_some() {
@@ -7692,6 +7696,41 @@ mod tests {
         assert!(app.preferences.navigation.zoom_to_cursor, "Navigation defaults still anchor the wheel");
         control(&mut app, &json!({"button": "cancel"})).unwrap();
         assert!(app.preferences.navigation.zoom_stop_at_model && app.preferences.space_mouse_model_pivot, "Cancel restores the last Apply");
+    }
+
+    /// Add mode (#24826) is switched from the selection menu, which works while Preferences is
+    /// open. The dialog has no control for it, so neither its snapshot nor a page owns it: Cancel
+    /// keeps the menu's value, the dialog does not count it as an unapplied change, the settings
+    /// file written while the dialog is open saves the live value, and the Sketch page's Defaults
+    /// leave it as it is.
+    #[test]
+    fn add_mode_switched_from_the_menu_survives_the_dialogs_cancel() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        assert!(!app.preferences.selection_click_adds);
+        control(&mut app, &json!({"open": "Sketch"})).unwrap();
+        // What the selection menu's Add mode entry does (`selection_filter`, `Choice::ClickAdds`).
+        app.run("select.click_adds", json!({"on": true})).unwrap();
+        let snapshot = app.prefs_window.shell.snapshot().expect("the dialog holds a snapshot");
+        assert!(snapshot.matches(&app), "Add mode from the menu is no unapplied change of the dialog");
+        let saved = held_overlay(&app).expect("the dialog is open");
+        assert_eq!(
+            saved.get("preferences").and_then(|p| p.get("selection_click_adds")),
+            Some(&json!(true)),
+            "the settings file saves the menu's value"
+        );
+        control(&mut app, &json!({"button": "cancel"})).unwrap();
+        assert!(app.preferences.selection_click_adds, "Cancel keeps Add mode switched from the menu");
+        // A profile applied in the dialog writes the setting itself: Cancel takes that back.
+        control(&mut app, &json!({"open": "Sketch"})).unwrap();
+        app.preferences.selection_click_adds = false;
+        let snapshot = app.prefs_window.shell.snapshot().expect("the dialog holds a snapshot");
+        assert!(!snapshot.matches(&app), "Add mode from a profile is a change of the dialog");
+        control(&mut app, &json!({"button": "cancel"})).unwrap();
+        assert!(app.preferences.selection_click_adds, "Cancel takes back the Add mode of a profile applied in the dialog");
+        // The page that shows the selection settings has no row for it, so its Defaults keep it.
+        control(&mut app, &json!({"open": "Sketch", "button": "defaults"})).unwrap();
+        assert!(app.preferences.selection_click_adds, "the Sketch page's Defaults keep Add mode");
+        control(&mut app, &json!({"button": "ok"})).unwrap();
     }
 
     /// Opens Preferences on the 3D mouse page with its section open and these settings

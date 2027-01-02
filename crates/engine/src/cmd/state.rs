@@ -89,7 +89,7 @@ pub fn command_choice_checked(session: &Session, id: &str, params: &Value, curre
         "view.tool" => "tool",
         "body.visual_style" | "view.visual_style" => "style",
         // The row toggles the setting, so its argument is the next value.
-        "view.body_styles" | "view.ribbon_tabs_only" | "select.dimensions_on_click" => return current.as_bool(),
+        "view.body_styles" | "view.ribbon_tabs_only" | "select.dimensions_on_click" | "select.click_adds" => return current.as_bool(),
         _ => return None,
     };
     let choice = params.get(key)?;

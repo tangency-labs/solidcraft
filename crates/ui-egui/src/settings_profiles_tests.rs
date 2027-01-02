@@ -936,6 +936,7 @@ fn expected_profile_keys() -> &'static [&'static str] {
         "right_drag_orbits",
         "roll_key",
         "select_other_hidden",
+        "selection_click_adds",
         "selection_shift_add_only",
         "shortcut_again_ends_tool",
         "shortcut_cycles_modes",
@@ -1012,6 +1013,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: two more portable keys, browser_indent_guides and browser_color_tabs (#27671).
     // Test change: one more portable key, navigator_position (which corner of the viewport shows the view navigator, #28233).
     // Test change: one more portable key, level_key.
+    // Test change: one more portable key, selection_click_adds (a plain click adds to the selection, #24826).
     // Test change: one more portable key, radial_tools.
     // Test change: one more portable key, axis_orbit_keys.
     // Test change: one more portable key, weld_presets (the personal weld presets, #24180).
