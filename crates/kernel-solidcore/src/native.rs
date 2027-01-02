@@ -138,11 +138,7 @@ pub fn encoded_identity(body: &Body) -> EncodedIdentity {
         ops: _,
         outline: _,
         volume: _,
-        mass: _,
-        bounds: _,
         ray_kept: _,
-        ray_faces: _,
-        faces_measured: _,
         import_note: _,
         material: _,
         display_of: _,
@@ -150,7 +146,7 @@ pub fn encoded_identity(body: &Body) -> EncodedIdentity {
         unchecked: _,
         rounds: _,
         rounds_extended: _,
-        known: _,
+        caches: _,
     } = body;
     EncodedIdentity {
         body: body.weak_identity(),

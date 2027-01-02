@@ -180,7 +180,7 @@ fn as_made(out: &Body, face: usize, sheet: &Body, operands: &[&Body]) -> Result<
     }
     let faces = out.history().map(|h| h.faces.clone()).ok_or_else(|| changed("its history is lost"))?;
     let again = sheet_unsewn(&[(r, faces)], &[out.unchecked_faces()], operands)?;
-    if out.known.lock().is_ok_and(|k| k.stitch_passed) {
+    if out.caches.known.lock().is_ok_and(|k| k.stitch_passed) {
         crate::validation::know(&again, |k| k.stitch_passed = true);
     }
     Ok(Some(again))

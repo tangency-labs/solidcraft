@@ -3,6 +3,31 @@ use crate::services::tess::EvaluateMesh as _;
 use crate::{BoolOp, boolean, box_solid, cylinder, measure, sphere, torus};
 use cad_geom::det::DetMath;
 
+#[test]
+fn record_caches_share_only_the_source_bounds_and_face_areas_with_a_lazy_move() {
+    use std::sync::Arc;
+    fn thread_safe<T: Send + Sync>() {}
+    thread_safe::<Body>();
+    let original = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let source = Arc::downgrade(&original.caches);
+    let bounds = Arc::downgrade(&original.caches.bounds);
+    let count = bounds.strong_count();
+    let copy = original.clone();
+    assert!(Arc::ptr_eq(&original.caches, &copy.caches));
+    assert_eq!(bounds.strong_count(), count);
+    assert_eq!(original.retained_bytes(), copy.retained_bytes());
+
+    let moved = crate::transform(&original, Vec3::new(20.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_8).unwrap();
+    assert!(moved.has_pending_lazy_record());
+    assert!(!Arc::ptr_eq(&original.caches, &moved.caches));
+    assert!(!Arc::ptr_eq(&original.caches.bounds, &moved.caches.bounds));
+    assert!(Arc::ptr_eq(&original.caches.faces_measured.areas, &moved.caches.faces_measured.areas));
+    drop((original, copy));
+    assert!(source.upgrade().is_none());
+    assert!(bounds.upgrade().is_some());
+    assert!(moved.has_pending_lazy_record());
+}
+
 /// A plate with a row of holes and a rounded rim along one edge (so that it is no prism the 2D
 /// route would take), as a large body many small regions are cut from.
 fn plate() -> Body {
