@@ -10,7 +10,8 @@
 //!
 //! What a crossing could not keep is data beside the body ([`NotKept`]), never silent: a surface
 //! held by its definition that crossed as its net, a curve that crossed as a fit. The giver names
-//! what the model has no form for, the reader what it could not make again. The kernel that holds
+//! what the model has no form for, the reader what it could not make again. What it made again a little
+//! off, within the model's tolerance, is data too ([`Moved`]). The kernel that holds
 //! the original keeps it, so nothing is lost by a crossing that says so.
 
 use std::collections::BTreeMap;
@@ -64,6 +65,9 @@ pub struct HandedOver<B = Arc<dyn HeldBody>> {
     /// giver named no original for, by its id in `body`. What the giver already said
     /// ([`NeutralBody::not_kept`]) is not repeated.
     pub not_kept: Vec<NotKept>,
+    /// What the reader read a little off where the model has it, within the tolerance the model
+    /// states. Nothing was lost, so none of it is in `not_kept`.
+    pub moved: Vec<Moved>,
 }
 
 impl<B> HandedOver<B> {
@@ -86,6 +90,7 @@ impl<B> HandedOver<B> {
             made_faces: self.made_faces,
             made_edges: self.made_edges,
             not_kept: self.not_kept,
+            moved: self.moved,
         }
     }
 }
@@ -117,6 +122,50 @@ pub struct NotKept {
 impl fmt::Display for NotKept {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {} {}", self.item, self.kind, self.reason)
+    }
+}
+
+/// A face or edge that was read a little off where the model has it, by no more than the tolerance
+/// the model states there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Moved {
+    /// The face or edge, by its id in the original body where it has one.
+    pub item: Item,
+    /// What is off.
+    pub what: MovedWhat,
+    /// The most it is off, mm.
+    pub distance: f64,
+}
+
+impl fmt::Display for Moved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}, at most {:e} mm off", self.item, self.what, self.distance)
+    }
+}
+
+/// What of a face or edge was read a little off ([`Moved`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MovedWhat {
+    /// A face's surface, read as a simpler one: a net as the plane or the cylinder it is.
+    Surface,
+    /// A face's net, still a net: it was closed or joined, or had a side made a point or a fold
+    /// taken out.
+    Net,
+    /// The trim line of an edge on a face, fitted there. The edge's own curve is as it was given.
+    TrimFitted,
+    /// The trim line of an edge on a face, laid there by projecting the edge onto it. The edge's own
+    /// curve is as it was given.
+    TrimProjected,
+}
+
+impl fmt::Display for MovedWhat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            MovedWhat::Surface => "its surface is read as a simpler one",
+            MovedWhat::Net => "its net was closed or joined, or a side or a fold of it taken out",
+            MovedWhat::TrimFitted => "its trim line on a face was fitted",
+            MovedWhat::TrimProjected => "its trim line on a face was laid by projection",
+        })
     }
 }
 
@@ -174,6 +223,9 @@ pub enum DefinitionKind {
     Polyline,
     /// A plane, cylinder, cone, sphere or torus held on a net with parameters of its own.
     Form,
+    /// A surface given by another construction (a profile that changes size along its path, a
+    /// drafted wall, a face bent with its body).
+    Construction,
     /// An edge of no length.
     Point,
     /// The face or edge itself: the body read has none that is known to be it.
@@ -196,6 +248,7 @@ impl fmt::Display for DefinitionKind {
             DefinitionKind::Line => "a line",
             DefinitionKind::Polyline => "a polyline",
             DefinitionKind::Form => "an analytic surface held on a net",
+            DefinitionKind::Construction => "a surface given by its construction",
             DefinitionKind::Point => "an edge of no length",
             DefinitionKind::Whole => "the whole of it",
         })
@@ -237,10 +290,18 @@ mod tests {
             made_faces: vec![],
             made_edges: vec![1],
             not_kept: vec![],
+            moved: vec![Moved { item: Item::Face(3), what: MovedWhat::Net, distance: 2e-6 }],
         };
         assert_eq!(crossed.split_faces(), [7]);
         assert!(crossed.split_edges().is_empty());
-        assert_eq!(crossed.map(|()| 5).body, 5);
+        let held = crossed.map(|()| 5);
+        assert_eq!((held.body, held.moved.len()), (5, 1));
+    }
+
+    #[test]
+    fn what_was_read_a_little_off_is_said_in_words() {
+        let moved = Moved { item: Item::Edge(2), what: MovedWhat::TrimFitted, distance: 2.5e-6 };
+        assert_eq!(moved.to_string(), "edge 2: its trim line on a face was fitted, at most 2.5e-6 mm off");
     }
 
     #[test]
