@@ -222,6 +222,9 @@ pub(crate) fn decode_with_fcstd_depth(
         return Err(ExchangeError::WrongFormat(format!("{name}: {id} files are not supported here")));
     }
 
+    let without_empty_lists =
+        (id == "fcstd").then(|| crate::fcstd_lists::without_empty_lists(bytes, policy.limits.max_decompressed_bytes_per_expand)).flatten();
+    let bytes = without_empty_lists.as_deref().unwrap_or(bytes);
     let depth = if id == "fcstd" { fcstd_depth } else { DecodeDepth::Design };
     let options = DecodeOptions { demand: depth.into(), policy, strictness: Default::default() };
     let decoded = codec.decode(bytes, &options).map_err(|error| match error {

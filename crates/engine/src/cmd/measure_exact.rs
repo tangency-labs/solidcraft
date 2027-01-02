@@ -41,9 +41,10 @@ pub(crate) fn patch_area(body: &Body, mesh: &Mesh, patch: &[usize]) -> Option<f6
 }
 
 /// The exact area of one face, from its surface and trim by the kernel
-/// ([`Body::face_area`]), with no display mesh (#22556). `None` where the kernel gives none.
+/// ([`Body::face_area_until_stopped`]), with no display mesh (#22556). `None` where the kernel
+/// gives none, and for work told to stop, whose answer is thrown away.
 pub(crate) fn face_area(body: &Body, face: usize) -> Option<f64> {
-    body.face_area(face).ok().flatten().filter(|a| a.is_finite())
+    body.face_area_until_stopped(face).ok().flatten().filter(|a| a.is_finite())
 }
 
 /// Two orthonormal directions in a plane and a point on it: the plane's own 2D coordinates.

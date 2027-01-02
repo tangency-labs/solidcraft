@@ -1,1 +1,0 @@
-blend: Two rounds that meet at a corner, one of them as long as the other's edge, no longer come out with one of them missing: both are built, or the fillet is refused.

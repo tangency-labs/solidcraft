@@ -1,7 +1,0 @@
-{
-  "en": {
-    "ui.weld.several.fit": "Use the sizes that fit",
-    "ui.weld.several.fit_line": "{weld}: {fits} fits, not {asked}",
-    "ui.weld.several.fit_which": "Too large for their joints:"
-  }
-}
