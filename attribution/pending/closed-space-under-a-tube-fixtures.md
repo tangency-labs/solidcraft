@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/fillet-closed-space-under-a-tube-0.72.0.sc`, `crates/engine/src/tests/fixtures/chamfer-closed-space-under-a-tube-0.72.0.sc` | SolidCraft | made for the test, not from anyone's model: a step with a tube and a hole beside its rounded or chamfered foot, saved with SolidCraft 0.72.0 | MIT OR Apache-2.0 |

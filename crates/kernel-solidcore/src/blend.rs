@@ -1931,8 +1931,11 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
 
     fn raised(&self, c: &solidcore_ops::CarriedFace) -> Result<solidcore_ops::Raised> {
         let (_, picked) = self.faces.ok_or_else(|| KernelError::Invalid("no faces to take a sheet of".into()))?;
+        // Nothing else keeps a tube's hole open that ends on the floor or just below it under a chamfer.
+        // A round's finished body is read for it (`keeps_features`), which decides where the round ends too.
+        let chamfer = self.beside.is_none();
         let raised = match self.body.ops_body() {
-            Some(form) => solidcore_ops::raised_ordered(&form.0, &form.1, c, picked),
+            Some(form) => solidcore_ops::raised_ordered(&form.0, &form.1, c, picked, chamfer),
             None => Ok(solidcore_ops::Raised::default()),
         };
         match raised {
@@ -5253,7 +5256,7 @@ mod tests {
             let found = solidcore_ops::carried_faces_ordered(&form.0, &form.1, *edge, radius).unwrap();
             let mut crossing = Vec::new();
             for c in &found {
-                crossing.push(solidcore_ops::raised_ordered(&form.0, &form.1, c, *edge).unwrap().crosses_smooth_boundary);
+                crossing.push(solidcore_ops::raised_ordered(&form.0, &form.1, c, *edge, false).unwrap().crosses_smooth_boundary);
             }
             assert_eq!(crossing.iter().filter(|&&c| c).count(), 1, "only the wall changes support: {crossing:?}");
             if level {
@@ -5278,7 +5281,7 @@ mod tests {
             // The neighbor that already builds: the contact never leaves either plane.
             let found = solidcore_ops::carried_faces_ordered(&form.0, &form.1, *edge, small).unwrap();
             for c in &found {
-                assert!(!solidcore_ops::raised_ordered(&form.0, &form.1, c, *edge).unwrap().crosses_smooth_boundary);
+                assert!(!solidcore_ops::raised_ordered(&form.0, &form.1, c, *edge, false).unwrap().crosses_smooth_boundary);
             }
             let (neighbor, _) = fillet_removing(&part, &foot, small, FilletTurn::Auto).unwrap();
             assert!(neighbor.validity().is_empty(), "{:?}", neighbor.validity());
