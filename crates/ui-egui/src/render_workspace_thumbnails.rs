@@ -119,10 +119,17 @@ pub(super) fn image_task(
     made.ok()
 }
 
-pub(super) fn refresh(app: &mut SolveApp, ctx: &egui::Context) {
+/// The pictures wanted, the shot in front first: each for the design's revision, its welds' beads and what hides a body
+/// in it ([`solidcraft_engine::Session::body_visible`]). Picking something or filtering the annotations, which no picture
+/// shows, keeps them.
+pub(super) fn wanted(app: &SolveApp) -> Vec<Key> {
     let mut scene = std::collections::hash_map::DefaultHasher::new();
     app.session.visibility.hidden_bodies.hash(&mut scene);
     app.session.visibility.hidden_occurrences.hash(&mut scene);
+    for key in app.session.visibility.hidden_folders.iter().filter(|key| !crate::model_annotations::is_annotations_key(key)) {
+        key.hash(&mut scene);
+    }
+    app.session.active_sketch.hash(&mut scene);
     app.render_workspace.beads.hash(&mut scene);
     (std::sync::Arc::as_ptr(&crate::open_meshing::session_world(&app.session)) as usize).hash(&mut scene);
     let scene = scene.finish();
@@ -138,9 +145,14 @@ pub(super) fn refresh(app: &mut SolveApp, ctx: &egui::Context) {
             continue;
         }
         if let Some(setup) = app.session.doc.render.setups.get(name) {
-            keys.push(Key::new(name.clone(), app.session.revision, scene, setup.camera));
+            keys.push(Key::new(name.clone(), app.session.model_revision(), scene, setup.camera));
         }
     }
+    keys
+}
+
+pub(super) fn refresh(app: &mut SolveApp, ctx: &egui::Context) {
+    let keys = wanted(app);
     let cache = &mut app.render_workspace.thumbnails;
     cache.retain(&keys);
     cache.poll(ctx, &keys);

@@ -83,7 +83,7 @@ pub struct PaletteIndex(pub u32);
 /// How many palette entries fit on one texel row: the shader reads `x = i & 2047`,
 /// `y = i >> 11`. A power of two keeps the lookup a shift and a mask.
 pub const PALETTE_WIDTH: u32 = 2048;
-/// Most palette entries a scene may carry (2048 × 512): the palette is an `Rg32Uint` texture
+/// Most palette entries a scene may carry (2048 × 512): the palette is an `Rgba32Uint` texture
 /// (`downlevel_defaults`/WebGL2 have no storage buffers in the vertex stage).
 pub const MAX_PALETTE: usize = 1 << 20;
 /// Set in a placement's palette index word (never a real index: [`MAX_PALETTE`] is far below
@@ -100,6 +100,8 @@ pub const HOVER_FLAG: u32 = 1 << 31;
 ///
 /// A stable entry also carries the section hatch of the body it colours
 /// (`solidcraft_viewport::hatch`): none, the cap's own hatch, unless the scene hatches by part.
+/// An entry that colours part of a body apart from it (a painted face) carries the body's colour
+/// too, so a section cuts the whole body in one colour ([`Palette::set_cut`]).
 #[derive(Clone, Debug, Default)]
 pub struct Palette {
     entries: Vec<[u8; 4]>,
@@ -108,6 +110,9 @@ pub struct Palette {
     stable_len: usize,
     /// Per entry, 1 + its body's hatch, or 0 for the cap's own (empty: 0 for every entry).
     hatches: Vec<u8>,
+    /// Per entry, the colour a section cuts its body in, alpha 255; `[0; 4]` or past the end:
+    /// the entry's own.
+    cuts: Vec<[u8; 4]>,
     /// Per entry, the slot of the motion its body is drawn moved by ([`Motions`]); entries past
     /// its end have none ([`UNMOVED_SLOT`]).
     motions: Vec<u32>,
@@ -196,6 +201,7 @@ impl Palette {
             entries,
             lookup: Default::default(),
             hatches: Vec::new(),
+            cuts: Vec::new(),
             motions: Vec::new(),
             materials: Vec::new(),
             solid: Vec::new(),
@@ -379,6 +385,22 @@ impl Palette {
         self.hatches.get(i.0 as usize).and_then(|h| h.checked_sub(1)).map(solidcraft_viewport::hatch::Hatch)
     }
 
+    /// Cut what entry `i` colours in the colour `body` where a section cuts it open; `false` when
+    /// the palette has no such entry.
+    pub fn set_cut(&mut self, i: PaletteIndex, body: [u8; 4]) -> bool {
+        let at = i.0 as usize;
+        if at >= self.entries.len() {
+            return false;
+        }
+        if self.cuts.len() <= at {
+            self.cuts.resize(at + 1, [0; 4]);
+        }
+        let Some(held) = self.cuts.get_mut(at) else { return false };
+        let [r, g, b, _] = body;
+        *held = [r, g, b, 255];
+        true
+    }
+
     /// Say whether entry `i` draws the edges of a closed body whose faces are all drawn and opaque:
     /// the shader then leaves out the edges the body itself hides ([`sided_width`]). Entry 0 stays
     /// as it is: every body shares it once the palette is full, so it speaks for none of them.
@@ -400,13 +422,16 @@ impl Palette {
         self.solid.get(i.0 as usize).copied().unwrap_or(false)
     }
 
-    /// Entry `i` as the shader's `Rg32Uint` texel: the rgba bytes packed little-endian, then
-    /// 1 + its hatch (0: the cap's own) in the low byte with its motion slot above it.
-    fn texel(&self, i: usize) -> [u32; 2] {
+    /// Entry `i` as the shader's `Rgba32Uint` texel: the rgba bytes packed little-endian, then
+    /// 1 + its hatch (0: the cap's own) in the low byte with its motion slot above it and
+    /// the top bit for a solid body's edges ([`Palette::set_solid`]), then its
+    /// cut colour's bytes (0: its own), then 0.
+    fn texel(&self, i: usize) -> [u32; 4] {
         let colour = self.entries.get(i).map_or(0, |[r, g, b, a]| u32::from_le_bytes([*r, *g, *b, *a]));
         let motion = self.motions.get(i).copied().unwrap_or(UNMOVED_SLOT);
         let solid = u32::from(self.solid.get(i).copied().unwrap_or(false)) << 31;
-        [colour, u32::from(self.hatches.get(i).copied().unwrap_or(0)) | (motion << 8) | solid]
+        let cut = self.cuts.get(i).copied().map_or(0, u32::from_le_bytes);
+        [colour, u32::from(self.hatches.get(i).copied().unwrap_or(0)) | (motion << 8) | solid, cut, 0]
     }
 }
 
@@ -1146,6 +1171,16 @@ impl GpuScene {
     /// Intern an ephemeral colour (grid, highlight, sketch, preview) into this scene's palette.
     pub fn color(&mut self, rgba: [u8; 4]) -> PaletteIndex {
         Arc::make_mut(&mut self.palette).intern(rgba)
+    }
+
+    /// Another entry in `colour`'s colour, cut by a section in `body`'s: for geometry tinted
+    /// apart from the body it belongs to. `colour` itself where no entry can be made.
+    pub fn color_cut_as(&mut self, colour: PaletteIndex, body: PaletteIndex) -> PaletteIndex {
+        let palette = Arc::make_mut(&mut self.palette);
+        let (Some(rgba), Some(cut)) = (palette.get(colour), palette.get(body)) else { return colour };
+        let Some(i) = palette.own_entry(rgba) else { return colour };
+        palette.set_cut(i, cut);
+        i
     }
 
     /// The blocks' geometry moved into the scene's own lists, in drawing order (for tests that
@@ -2655,8 +2690,8 @@ fn joined<'a>(blocks: impl Iterator<Item = &'a Option<Batch>>, own: Option<Batch
     (!parts.is_empty()).then_some(Batch { parts, chunk })
 }
 
-/// A scene's palette on the GPU: an `Rg32Uint` texture (colour, hatch), [`PALETTE_WIDTH`]
-/// entries to a row.
+/// A scene's palette on the GPU: an `Rgba32Uint` texture (colour, hatch, cut colour),
+/// [`PALETTE_WIDTH`] entries to a row.
 #[derive(Clone)]
 struct PaletteGpu {
     palette: Arc<Palette>,
@@ -2670,7 +2705,7 @@ struct PaletteGpu {
 }
 
 /// Bytes of one palette texel.
-const PALETTE_TEXEL: u32 = 8;
+const PALETTE_TEXEL: u32 = 16;
 
 /// The material texture for `rows` palette rows of materials (`MATERIAL_TEXEL_ROWS` texel rows each).
 fn material_texture(device: &wgpu::Device, rows: u32) -> wgpu::Texture {
@@ -2737,7 +2772,7 @@ fn palette_texture(device: &wgpu::Device, rows: u32) -> wgpu::Texture {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rg32Uint,
+        format: wgpu::TextureFormat::Rgba32Uint,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     })
@@ -8620,6 +8655,10 @@ mod tests {
         assert!(p.set_hatch(PaletteIndex(1), solidcraft_viewport::hatch::Hatch(2)));
         assert_eq!(p.texel(1)[1], 3 | (9 << 8), "the hatch byte, the slot above it");
         assert_eq!(p.texel(0)[1], 0);
+        // A painted face's entry carries its body's colour for the section's cut; others none.
+        assert!(p.set_cut(PaletteIndex(1), [1, 2, 3, 255]));
+        assert_eq!((p.texel(1)[2], p.texel(0)[2]), (u32::from_le_bytes([1, 2, 3, 255]), 0));
+        assert!(!p.set_cut(PaletteIndex(2), [1, 2, 3, 255]), "no such entry");
         p.set_solid(PaletteIndex(1), true);
         assert_eq!(p.texel(1)[1], 3 | (9 << 8) | (1 << 31), "a solid body's edges, above the slot");
         p.set_solid(PaletteIndex(1), false);

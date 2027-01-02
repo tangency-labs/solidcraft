@@ -30,9 +30,12 @@ solidcraft-profile = { workspace = true }
 # CADIR read into B-rep records and records written into CADIR: this crate is solidcore-cadir's one
 # caller (RFC 0021 §3.2), and `cargo xtask layers` lets that use through.
 solidcore-cadir = { workspace = true, optional = true }
+# A FreeCAD file's `GuiDocument.xml`, mended before cadmpeg reads it (#45392).
+zip = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-# A FreeCAD object's label, read from its element of Document.xml.
+# A FreeCAD object's label, read from its element of Document.xml, and `GuiDocument.xml`, mended
+# before cadmpeg reads it (#45392).
 quick-xml = { workspace = true }
 # cadmpeg (Apache-2.0, pure Rust; native and browser builds): the concrete codecs decode and encode
 # the files, and the model is read into records through solidcore-cadir.

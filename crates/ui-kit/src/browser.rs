@@ -42,7 +42,8 @@ const SLOW_RENAME_WINDOW: f64 = 3.0;
 /// How long (seconds) a key's event waits for its row to be drawn: the scroll to a row laid out out
 /// of view takes a few frames.
 const HELD_FOR: f64 = 1.0;
-/// The top part of a row that takes a drop before it, when it also takes one inside it.
+/// The top part of a row that takes a drop before it, when it also takes one inside it, and the
+/// bottom part that takes one after it.
 const BEFORE_ZONE: f32 = 0.3;
 
 /// Whether a row is an item the selection holds, and its kind: a Shift range and a dragged set
@@ -67,12 +68,15 @@ pub enum Rename {
     Host,
 }
 
-/// The drops a row takes: before it (a line over it), inside it (a box round it). A row taking
-/// both takes a drop before it in its top part.
+/// The drops a row takes: before it (a line over it), inside it (a box round it), after it (a line
+/// under it, for the last row of its level: any other row's place after it is the next row's before).
+/// A row taking a drop inside it takes one before it in its top part and one after it in its bottom
+/// part.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Drops {
     pub before: bool,
     pub into: bool,
+    pub after: bool,
 }
 
 /// A row's context menu.
@@ -148,6 +152,9 @@ pub enum How {
 pub enum Zone {
     Before,
     Into,
+    /// After the row and every row under it ([`Drops::after`]). Under an open row the host draws the
+    /// line itself, with [`Rows::drop_line`] once it has drawn the rows it holds.
+    After,
 }
 
 /// The ends of one drag over the eyes: the host makes the eyes it set one undo step.
@@ -907,6 +914,20 @@ impl Rows<'_> {
         &mut *self.ui
     }
 
+    /// The line of a drop after an open row ([`Zone::After`]), under the rows drawn so far.
+    pub fn drop_line(&mut self) {
+        let below = self.ui.cursor().top();
+        self.line_under(self.ui.max_rect().x_range(), below);
+    }
+
+    /// The line of a drop after a row, at `below`, its bottom. Under the last row of the list it moves up into it: the
+    /// list ends there, and would cut the line off.
+    fn line_under(&self, x: egui::Rangef, below: f32) {
+        const WIDTH: f32 = 2.0;
+        let y = below.min(self.ui.clip_rect().bottom() - WIDTH / 2.0);
+        self.ui.painter().hline(x, y, Stroke::new(WIDTH, Tokens::get().accent));
+    }
+
     /// Draw one row.
     pub fn row(&mut self, node: Node<'_>) -> RowOut {
         let Node { id, key, row, name, select, rename, drag, drops, menu, click_folds, accept } = node;
@@ -1039,8 +1060,8 @@ impl Rows<'_> {
                 self.done.drag_start = Some((id, class, selected));
                 drag_started = true;
             }
-            if drops.before || drops.into {
-                drop_zone = self.drop_target(id, &response, drops, accept);
+            if drops.before || drops.into || drops.after {
+                drop_zone = self.drop_target(id, &response, drops, open == Some(true), accept);
             }
         }
         if editing {
@@ -1197,19 +1218,32 @@ impl Rows<'_> {
 
     /// While rows of this scope are dragged over the row, mark where they would land; on release,
     /// report the move. Drags of other kinds of payload are left alone.
-    fn drop_target(&mut self, id: NodeId, response: &egui::Response, drops: Drops, own: Option<&dyn Fn(&Dragged, Zone) -> bool>) -> Option<Zone> {
+    fn drop_target(
+        &mut self,
+        id: NodeId,
+        response: &egui::Response,
+        drops: Drops,
+        open: bool,
+        own: Option<&dyn Fn(&Dragged, Zone) -> bool>,
+    ) -> Option<Zone> {
         let dragged = egui::DragAndDrop::payload::<Dragged>(self.ui.ctx())?;
         if dragged.ids.contains(&id) || !response.contains_pointer() {
             return None;
         }
         let r = response.rect;
         let at = self.ui.input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()));
-        let pointer = if at.is_some_and(|p| p.y < r.top() + r.height() * BEFORE_ZONE) { Zone::Before } else { Zone::Into };
+        let pointer = match at {
+            Some(p) if p.y < r.top() + r.height() * BEFORE_ZONE => Zone::Before,
+            Some(p) if drops.after && p.y > r.bottom() - r.height() * BEFORE_ZONE => Zone::After,
+            _ => Zone::Into,
+        };
         // The zones the drop may take, first choice first: a row taking one takes it anywhere; a
         // row taking both takes a drop before it in its top part, or inside it there when the
         // rules refuse before, and inside it below that. A drop over the row's middle never lands
-        // before it.
+        // before it. The bottom part of a row that takes a drop after it works as its top part does.
         let zones: &[Zone] = match (drops.before, drops.into, pointer) {
+            (_, true, Zone::After) => &[Zone::After, Zone::Into],
+            (_, false, Zone::After) => &[Zone::After],
             (true, true, Zone::Before) => &[Zone::Before, Zone::Into],
             (true, true, Zone::Into) | (false, true, _) => &[Zone::Into],
             (true, false, _) => &[Zone::Before],
@@ -1225,6 +1259,10 @@ impl Rows<'_> {
         match zone {
             Zone::Before => {
                 self.ui.painter().hline(r.x_range(), r.top(), Stroke::new(2.0, t.accent));
+            }
+            Zone::After if open => {}
+            Zone::After => {
+                self.line_under(r.x_range(), r.bottom());
             }
             Zone::Into => {
                 self.ui.painter().rect_stroke(r.shrink(0.5), t.radius_sm.saturating_sub(1), Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
