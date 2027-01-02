@@ -1203,7 +1203,7 @@ fn a_round_saved_beside_a_whole_chamfer_is_not_one_of_two_beside_its_pieces() {
     .unwrap();
     let kept = |bodies: [&ModelBody; 2]| {
         let mut state = ModelState::default();
-        state.bodies = bodies.map(ModelBody::clone).into();
+        state.bodies = bodies.map(ModelBody::clone).into_iter().collect();
         crate::lost_blend_picks(&Document::default(), &state, &fillet).is_ok_and(|lost| lost.is_empty())
     };
     let other = body(true, &[left]);
