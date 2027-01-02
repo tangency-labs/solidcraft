@@ -367,9 +367,9 @@ impl crate::walk::Walk for ProfileSpec {
 }
 
 pub use crate::eval::frame_member::{
-    LaterPieces, SectionView, copy_line_ids, corner_at_point, corner_point, default_order, default_orders, group_member_names, is_crossing,
-    is_member_line, is_member_wire, is_straight_curve, located_point, member_line_ids, member_moves, member_names, member_of_body, member_parts,
-    member_segments, member_turns, members_cross, members_of_bodies, overlap_parent, section_view,
+    CutFrames, Followed, LaterPieces, SectionView, copy_body_columns, copy_line_ids, corner_at_point, corner_point, default_order, default_orders,
+    group_member_names, is_crossing, is_member_line, is_member_wire, is_straight_curve, located_point, member_line_ids, member_moves, member_names,
+    member_of_body, member_parts, member_segments, member_turns, members_cross, members_of_bodies, overlap_parent, section_view,
 };
 pub use crate::frame_corners::{CornerOverride, CornerType, MAX_GAP, MemberRef, checked_gap, read_coped};
 pub use crate::frame_plate::{PlateHoles, PlateMember, PlateShape, plate_member, plate_region};
@@ -737,7 +737,7 @@ fn at_most(what: &str, r: f64, room: f64, why: &str) -> Result<()> {
 }
 
 /// A number for a name: up to four decimals, without trailing zeros.
-pub(crate) fn short(x: f64) -> String {
+pub fn short(x: f64) -> String {
     let t = format!("{x:.4}");
     let t = if t.contains('.') { t.trim_end_matches('0').trim_end_matches('.') } else { &t };
     if t == "-0" { "0".into() } else { t.to_string() }

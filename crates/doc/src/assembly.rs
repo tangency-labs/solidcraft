@@ -722,6 +722,7 @@ pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
         | PlaneRef::TwoEdges { .. }
         | PlaneRef::AxisPoint { .. }
         | PlaneRef::ThreePoints { .. }
+        | PlaneRef::BestFit { .. }
         | PlaneRef::AlongPath { .. }
         | PlaneRef::Perpendicular { .. }
         | PlaneRef::SquareToLine { .. } => {
@@ -1088,11 +1089,15 @@ impl FeatureKind {
                     }
                 }
             }
-            FeatureKind::SurfaceExtend { body, edges, up_to, picks_on_bodies: true, .. } => {
+            FeatureKind::SurfaceExtend { body, edges, face, up_to, picks_on_bodies: true, .. } => {
                 let sheet = moved(body);
                 if let Some(d) = sheet {
                     for e in edges.iter_mut() {
                         e.0 = apply_point(&d, e.0);
+                    }
+                    // A law strip's reference face is kept with its edges (#35407).
+                    if let Some(p) = face {
+                        p.0 = apply_point(&d, p.0);
                     }
                 }
                 match up_to {
@@ -1110,11 +1115,22 @@ impl FeatureKind {
                     Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Bounds | crate::ExtendTo::EachOther) | None => {}
                 }
             }
-            FeatureKind::SurfaceMatch { body, faces, target, edges, .. } => {
-                if let Some(d) = moved(body) {
+            FeatureKind::SurfaceMatch { body, faces, target, edges, mirror, .. } => {
+                let sheet = moved(body);
+                if let Some(d) = &sheet {
                     for p in faces.iter_mut() {
-                        p.0 = apply_point(&d, p.0);
+                        p.0 = apply_point(d, p.0);
                     }
+                }
+                match mirror.as_mut().and_then(|side| side.plane.as_mut()) {
+                    // A mirror plane given by its place lies on the sheet with the faces.
+                    Some(p @ (PlaneRef::Custom { .. } | PlaneRef::Placed { .. })) => {
+                        if let Some(d) = &sheet {
+                            map_plane_ref(d, p);
+                        }
+                    }
+                    Some(p) => map_plane_ref(m, p),
+                    None => {}
                 }
                 if let Some(d) = moved(target) {
                     for e in edges.iter_mut() {
@@ -1566,16 +1582,19 @@ impl Document {
         if self.occurrences.is_empty() {
             return std::collections::BTreeMap::new();
         }
+        // Asked first: every solve comes here, and most designs have no such copy.
+        let owners = self.pattern_copy_owners();
+        if owners.is_empty() {
+            return std::collections::BTreeMap::new();
+        }
         let marker = self.marker.unwrap_or(self.features.len());
         let mut by_id = std::collections::HashMap::with_capacity(self.occurrences.len());
         let mut first_of = std::collections::HashMap::new();
         for o in &self.occurrences {
+            #[cfg(test)]
+            VISITED.with(|v| v.set(v.get() + 1));
             by_id.insert(o.id, o.component);
             first_of.entry(o.component).or_insert(o.id);
-        }
-        let owners = self.pattern_copy_owners();
-        if owners.is_empty() {
-            return std::collections::BTreeMap::new();
         }
         // The patterns that lost a seed, and the ones that copy them.
         let mut stopped = std::collections::HashSet::new();
@@ -2624,6 +2643,102 @@ impl Document {
         Ok(())
     }
 
+    /// Note that `occurrence` was put somewhere directly, without a timeline entry ([`Self::placed_after`]).
+    pub fn note_placed(&mut self, occurrence: u64) {
+        let marker = self.marker.unwrap_or(usize::MAX);
+        let last = self.features.iter().take(marker).rfind(|f| !f.suppressed && captures(f, occurrence)).map(|f| f.id);
+        match last {
+            Some(entry) => self.placed_after.insert(occurrence, entry),
+            None => self.placed_after.remove(&occurrence),
+        };
+    }
+
+    /// After the features `gone` were deleted from `before`: the placements that were put somewhere after one of
+    /// those entries stand where they stood (#42112). An entry holds a move and not a place, so without this the part
+    /// would jump back by that move although it was placed again since. An entry made after the placing goes with its
+    /// own move. The whole timeline counts, also past the marker, or the part would jump once it is rolled forward.
+    /// Where an entry left can't be worked out (its parameter is gone), the parts are left to it, and it says so.
+    pub fn keep_placed(&mut self, before: &Self, gone: &std::collections::BTreeSet<u64>) {
+        let whole = |doc: &Self| {
+            let mut doc = doc.clone();
+            doc.marker = None;
+            doc
+        };
+        let rolled = before.marker.is_some_and(|marker| marker < before.features.len());
+        // By the place of the last entry before the placing: the parts, with the entry left to them.
+        let mut held: std::collections::BTreeMap<usize, Vec<u64>> = Default::default();
+        for (&occurrence, &last) in &before.placed_after {
+            let Some(at) = before.features.iter().position(|f| f.id == last) else { continue };
+            let moves = || before.features.iter().take(at + 1).filter(|f| !f.suppressed && captures(f, occurrence));
+            if moves().any(|f| gone.contains(&f.id)) {
+                match moves().rfind(|f| !gone.contains(&f.id)) {
+                    Some(left) => self.placed_after.insert(occurrence, left.id),
+                    None => self.placed_after.remove(&occurrence),
+                };
+                held.entry(at).or_default().push(occurrence);
+            }
+        }
+        // Where each stands: as before, without what the entries deleted after its placing moved it by. Parents first,
+        // as a move in the world is worked out in the parent's place.
+        let mut stay: std::collections::BTreeMap<usize, Vec<(u64, Mat)>> = Default::default();
+        for (at, occurrences) in held {
+            let later = || before.features.iter().skip(at + 1).filter(|f| !f.suppressed && gone.contains(&f.id));
+            let moved_later = rolled || later().any(|f| matches!(f.kind, FeatureKind::CapturePosition { .. }));
+            let places = if moved_later {
+                let mut shown = whole(before);
+                for f in shown.features.iter_mut().skip(at + 1).filter(|f| gone.contains(&f.id)) {
+                    f.suppressed = true;
+                }
+                let Ok((places, _)) = shown.replay_occurrence_transforms() else { continue };
+                places
+            } else {
+                before.occurrences.iter().map(|o| (o.id, o.transform)).collect()
+            };
+            for occurrence in occurrences {
+                let Some(o) = self.occurrences.iter().find(|o| o.id == occurrence) else { continue };
+                if let Some(place) = places.get(&occurrence) {
+                    stay.entry(self.levels_above(o.parent)).or_default().push((occurrence, *place));
+                }
+            }
+        }
+        for parts in stay.values() {
+            // The moves left, from the origin: from the old base a part could pass the range placements have.
+            let mut from_origin = whole(self);
+            for o in &mut from_origin.occurrences {
+                if o.base_transform.is_some() && parts.iter().any(|(id, _)| *id == o.id) {
+                    o.base_transform = Some(IDENTITY);
+                }
+            }
+            let Ok((moved, _)) = from_origin.replay_occurrence_transforms() else { return };
+            for (occurrence, place) in parts {
+                let Some(o) = self.occurrences.iter_mut().find(|o| o.id == *occurrence) else { continue };
+                if let (Some(_), Some(moved)) = (o.base_transform, moved.get(occurrence)) {
+                    o.base_transform = Some(IDENTITY);
+                    o.adjust_base_for_direct_move(moved, place);
+                }
+                o.transform = *place;
+            }
+        }
+        if rolled && let Ok((shown, _)) = self.replay_occurrence_transforms() {
+            for (occurrence, _) in stay.values().flatten() {
+                if let (Some(o), Some(now)) = (self.occurrences.iter_mut().find(|o| o.id == *occurrence), shown.get(occurrence)) {
+                    o.transform = *now;
+                }
+            }
+        }
+    }
+
+    /// How many components `component` lies in, by the first placement of each.
+    fn levels_above(&self, mut component: u64) -> usize {
+        for level in 0..MAX_PLACEMENT_DEPTH {
+            match self.occurrences.iter().find(|o| o.component == component) {
+                Some(o) if component != 0 => component = o.parent,
+                _ => return level,
+            }
+        }
+        MAX_PLACEMENT_DEPTH
+    }
+
     /// Replay `base_transform` plus active (`!suppressed && i < marker`) `CapturePosition` steps in
     /// timeline order and return `(resolved_occurrence_transforms, resolved_joints)`.
     pub fn replay_occurrence_transforms(
@@ -2653,6 +2768,11 @@ impl Document {
         let occs = working.occurrences.into_iter().map(|o| (o.id, o.transform)).collect();
         Ok((occs, joints))
     }
+}
+
+/// Whether `f` is a Capture Position entry that moves `occurrence`.
+fn captures(f: &crate::Feature, occurrence: u64) -> bool {
+    matches!(&f.kind, FeatureKind::CapturePosition { moves, .. } if moves.iter().any(|m| m.occurrence == occurrence))
 }
 
 fn transform_through_slice(component: u64, occurrences: &[Occurrence], transforms: &[Mat], first_of: &std::collections::HashMap<u64, usize>) -> Mat {
