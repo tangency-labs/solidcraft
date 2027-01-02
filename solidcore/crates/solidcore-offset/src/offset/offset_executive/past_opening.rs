@@ -400,6 +400,9 @@ pub(super) fn side_cavity(k: &mut Kernel, side: Side, options: ShellOptions) -> 
     privately(k, |k| {
         seams_clear_of_loops(k, &mut part, &open, Clearance::Features)
     })?;
+    if k.joins_carried_rounds() {
+        super::carried_rounds::join(k, &mut part, &open)?;
+    }
     as_it_came(k, |k| {
         isolated::private_cavity(k, &mut part, options, &open, false, LoopGaps::default())
     })

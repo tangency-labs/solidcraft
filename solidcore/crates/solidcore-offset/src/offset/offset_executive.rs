@@ -15,6 +15,7 @@ mod brick;
 pub mod by_shell;
 pub(in crate::offset) mod cancel;
 mod cap_trims;
+pub mod carried_rounds;
 pub(in crate::offset) mod cavity;
 pub(in crate::offset) mod clip;
 mod closed_short;

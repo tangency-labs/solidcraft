@@ -951,8 +951,20 @@ pub(crate) fn delete_topological_vertex_joining(
     require_editing(editing_enabled)?;
     crate::error::ignore_status(notify_pre_edit(k, b, Some(env)))?;
     let vertex = vertex.ok_or_else(|| named(TopologyFailure::NoVertexGiven))?;
-    let join = prepare_vertex_join(k, b, vertex, edge, false)?;
+    let join = prepare_vertex_join(k, b, vertex, edge, Through::Parameter)?;
     apply_vertex_join(k, b, vertex, join, env)
+}
+
+/// Not upstream: how two edges other than lines run on through a vertex where they are joined.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Through {
+    /// They meet at one parameter of their curves, as upstream asks.
+    Parameter,
+    /// At any parameters, as one curve (#30988, [`remove_topological_joins_between_curves`]).
+    Curve,
+    /// At any parameters, tangent: their curvature may differ
+    /// (#45988, [`remove_topological_joins_between_tangent_curves`]).
+    Tangent,
 }
 
 /// The surviving edge either extends its own curve or takes the joined curve.
@@ -964,7 +976,8 @@ struct VertexJoin {
 }
 
 ///
-/// `between_curves` (#30988): the two edges may meet at different parameters of their curves
+/// Unless `through` is [`Through::Parameter`] (#30988), the two edges may meet at different
+/// parameters of their curves
 /// ([`vertex::is_topological_vertex_between_curves`]). Where they do and either is not
 /// straight, the deleted edge's far parameter is not one of the surviving curve's, so the
 /// surviving curve is not extended to it: the two curves' copies are joined as plain
@@ -978,7 +991,7 @@ fn prepare_vertex_join(
     b: &Brep,
     vertex: VertexId,
     edge: Option<EdgeId>,
-    between_curves: bool,
+    through: Through,
 ) -> Result<VertexJoin> {
     let edges = vertex::edges(b, vertex, None)?;
     let [first, last] = edges.as_slice() else {
@@ -1026,7 +1039,8 @@ fn prepare_vertex_join(
     // Not upstream (#30988): between curves, two edges not both straight must be one curve
     // through the vertex ([`junction_speeds`]) at any parameters, unless the survivor's own
     // curve runs on over the deleted edge (`same_geometry` below).
-    let curved = between_curves && !(is_straight(k, b, deleted)? && is_straight(k, b, survivor)?);
+    let curved = through != Through::Parameter
+        && !(is_straight(k, b, deleted)? && is_straight(k, b, survivor)?);
     // Not upstream (#30988): the surviving curve is read at the deleted edge's parameters,
     // which are its own only where both edges meet at one parameter (or both are straight,
     // as upstream reads them).
@@ -1135,6 +1149,7 @@ fn prepare_vertex_join(
                 join_deleted,
                 edge_length(k, b, deleted, deleted_interval)?,
                 max_gap,
+                through,
             )?;
             match_speed(&mut deleted_copy, speeds)?;
         } else if curved {
@@ -1151,6 +1166,7 @@ fn prepare_vertex_join(
                 join_deleted,
                 edge_length(k, b, deleted, deleted_interval)?,
                 max_gap,
+                through,
             )?;
         }
         let mut join_failure = None;
@@ -1272,11 +1288,10 @@ fn join_vertex_without_growth(
     k: &mut Kernel,
     b: &mut Brep,
     vertex: VertexId,
-    between_curves: bool,
+    through: Through,
     env: &mut EditNotifyEnv<'_>,
 ) -> Result<bool> {
-    let Some(join) =
-        crate::error::ignored(prepare_vertex_join(k, b, vertex, None, between_curves))?
+    let Some(join) = crate::error::ignored(prepare_vertex_join(k, b, vertex, None, through))?
     else {
         return Ok(true);
     };
@@ -1291,7 +1306,7 @@ fn join_vertex_without_growth(
     let refit = k
         .caches
         .refit_raising_trims
-        .replace(between_curves || k.caches.refit_raising_trims.get());
+        .replace(through != Through::Parameter || k.caches.refit_raising_trims.get());
     let joined = apply_vertex_join(k, b, vertex, join, env);
     k.caches.refit_raising_trims.set(refit);
     let e = joined?;
@@ -1608,7 +1623,7 @@ fn edge_length(k: &Kernel, b: &Brep, edge: EdgeId, interval: Extent1d) -> Result
 /// turn the joined edge's tolerance covers, not a C1 junction. A line running tangent into an
 /// arc, or a kink within the vertex test's angle, is not one curve:
 /// [`TopologyFailure::CurvesNotOneCurve`]. Two curves alike to second order there pass; their
-/// join is exact all the same.
+/// join is exact all the same. With [`Through::Tangent`] only the turn is held to `gap`.
 fn junction_speeds(
     survivor: &Curve,
     survivor_end: bool,
@@ -1616,6 +1631,7 @@ fn junction_speeds(
     deleted_end: bool,
     length: f64,
     gap: f64,
+    through: Through,
 ) -> Result<(f64, f64)> {
     let (s1, s2) = junction_derivatives(survivor, survivor_end)?;
     let (d1, d2) = junction_derivatives(deleted, deleted_end)?;
@@ -1634,8 +1650,11 @@ fn junction_speeds(
     let s_out = if survivor_end { s_unit } else { -s_unit };
     let d_in = if deleted_end { -d_unit } else { d_unit };
     let turn = s_out.distance(d_in) * length;
-    let bend =
-        curvature(s1, s2, s_speed).distance(curvature(d1, d2, d_speed)) * length * length / 2.0;
+    let bend = if through == Through::Tangent {
+        0.0
+    } else {
+        curvature(s1, s2, s_speed).distance(curvature(d1, d2, d_speed)) * length * length / 2.0
+    };
     if !bound_within_tolerance(turn + bend, gap) {
         return Err(not_one());
     }
@@ -3141,7 +3160,16 @@ pub fn remove_topological_with_notifications(
             remove_topological_with_notifications(k, b, keep_edges, keep_vertices, Some(env))
         });
     };
-    remove_topological_in(k, b, keep_edges, keep_vertices, None, false, env).map(drop)
+    remove_topological_in(
+        k,
+        b,
+        keep_edges,
+        keep_vertices,
+        None,
+        Through::Parameter,
+        env,
+    )
+    .map(drop)
 }
 
 /// Removes only the named redundant joins and their vertices. A local extension
@@ -3152,7 +3180,7 @@ pub fn remove_topological_joins(
     edges: &[EdgeId],
     vertices: &[VertexId],
 ) -> Result<()> {
-    remove_named_joins(k, b, edges, vertices, false)
+    remove_named_joins(k, b, edges, vertices, Through::Parameter)
 }
 
 /// Not upstream (#30988): [`remove_topological_joins`] of the named `vertices` alone, where
@@ -3170,16 +3198,33 @@ pub fn remove_topological_joins_between_curves(
     b: &mut Brep,
     vertices: &[VertexId],
 ) -> Result<()> {
-    remove_named_joins(k, b, &[], vertices, true)
+    remove_named_joins(k, b, &[], vertices, Through::Curve)
 }
 
-/// [`remove_topological_joins`], the vertices tested as `between_curves` says.
+/// Not upstream (#45988): [`remove_topological_joins_between_curves`], where the two edges need
+/// only be tangent at the vertex: their curvature may differ there. For a caller that has made
+/// one smooth face of the two that met in a third edge at the vertex, so that nothing is left
+/// there to part the edge: one along a cylinder and the surface its round goes on in once the
+/// ball rolls on a curved face. The joined curve is the two curves, with a knot between them.
+///
+/// # Errors
+///
+/// As [`remove_topological_joins`].
+pub fn remove_topological_joins_between_tangent_curves(
+    k: &mut Kernel,
+    b: &mut Brep,
+    vertices: &[VertexId],
+) -> Result<()> {
+    remove_named_joins(k, b, &[], vertices, Through::Tangent)
+}
+
+/// [`remove_topological_joins`], the vertices tested as `through` says.
 fn remove_named_joins(
     k: &mut Kernel,
     b: &mut Brep,
     edges: &[EdgeId],
     vertices: &[VertexId],
-    between_curves: bool,
+    through: Through,
 ) -> Result<()> {
     if edges.is_empty() && vertices.is_empty() {
         return Ok(());
@@ -3192,15 +3237,7 @@ fn remove_named_joins(
     b.with_rollback_untouched(
         |b| {
             let fits = plain_edit(k, b, |k, b, env| {
-                remove_topological_in(
-                    k,
-                    b,
-                    None,
-                    None,
-                    Some((edges, vertices)),
-                    between_curves,
-                    env,
-                )
+                remove_topological_in(k, b, None, None, Some((edges, vertices)), through, env)
             })?;
             Ok(fits
                 && edge_budgets
@@ -3221,7 +3258,7 @@ fn remove_topological_in(
     keep_edges: Option<&[EdgeId]>,
     keep_vertices: Option<&[VertexId]>,
     joins: Option<(&[EdgeId], &[VertexId])>,
-    between_curves: bool,
+    through: Through,
     env: &mut EditNotifyEnv<'_>,
 ) -> Result<bool> {
     let previous = set_editing_enabled(b, true);
@@ -3343,14 +3380,14 @@ fn remove_topological_in(
             if keep_vertices.is_some_and(|keep| keep.contains(&vertex)) {
                 continue;
             }
-            let topological = if between_curves {
-                vertex::is_topological_vertex_between_curves(k, b, vertex)
-            } else {
+            let topological = if through == Through::Parameter {
                 vertex::is_topological_vertex(k, b, vertex)
+            } else {
+                vertex::is_topological_vertex_between_curves(k, b, vertex)
             };
             if crate::error::ignored(topological)?.unwrap_or(false) {
                 if joins.is_some() {
-                    if !join_vertex_without_growth(k, b, vertex, between_curves, env)? {
+                    if !join_vertex_without_growth(k, b, vertex, through, env)? {
                         return Ok(false);
                     }
                 } else if let Some(survivor) = crate::error::ignored(
@@ -6325,6 +6362,55 @@ mod tests {
         let end = edge::end_vertex(&b, kept).unwrap().unwrap();
         assert_eq!(b.vertex(start).unwrap().point, Point3::new(-3.0, 0.0, 0.0));
         assert_eq!(b.vertex(end).unwrap().point, Point3::new(1.0, 0.0, 0.0));
+    }
+
+    /// #45988: between tangent curves the line and the quarter circle of
+    /// [`between_curves_a_line_into_an_arc_is_not_joined_and_two_lines_are`] are joined, the
+    /// joined curve the line up to the origin and the circle about (0, 1) of radius 1 past it, no
+    /// tolerance grown. A line that turns by 0.01 there is not.
+    #[test]
+    fn between_tangent_curves_a_line_into_an_arc_is_joined() {
+        let line = |a: Point3, z: Point3| {
+            let mut line = crate::curve::line::Line::from_points(a, z, 3);
+            line.ensure_nurb(None).unwrap();
+            Curve::from(line)
+        };
+        for turn in [0.0, 0.01] {
+            let mut k = Kernel::default();
+            let arc = bezier(
+                &[
+                    Point3::ZERO,
+                    Point3::new(1.0, 0.0, 0.0),
+                    Point3::new(1.0, 1.0, 0.0),
+                ],
+                5.0,
+                6.0,
+                Some(&[1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0]),
+            );
+            let start = Point3::new(-3.0, 3.0 * turn, 0.0);
+            let (mut b, joint, kept, other) =
+                two_wire_edges(&mut k, line(start, Point3::ZERO), arc, true);
+            let tolerance = b.edge(kept).unwrap().tolerance;
+            remove_topological_joins_between_tangent_curves(&mut k, &mut b, &[joint]).unwrap();
+            if turn > 0.0 {
+                assert!(b.vertex(joint).is_ok());
+                continue;
+            }
+            assert!(b.vertex(joint).is_err() && b.edge(other).is_err());
+            let edge = b.edge(kept).unwrap();
+            assert!(edge.tolerance <= tolerance);
+            let curve = edge_curve(&b, kept).unwrap();
+            for i in 0..=40 {
+                let t = edge.interval.evaluate(f64::from(i) / 40.0);
+                let q = curve.evaluate_point(&k, t).unwrap();
+                let off = if q.x < 0.0 {
+                    q.y.abs()
+                } else {
+                    (q.distance(Point3::new(0.0, 1.0, 0.0)) - 1.0).abs()
+                };
+                assert!(off < 1e-9 && q.z == 0.0, "{q:?} off the line and the arc");
+            }
+        }
     }
 
     /// #30988: the line and quarter circle of
