@@ -12,9 +12,7 @@ use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandl
 use solidcore::EntityRef;
 use solidcore_record::brep as rec;
 
-use super::{
-    blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn, SplitEnds,
-};
+use super::{blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn};
 use crate::body::attribute_copies;
 use crate::session::with_body;
 use crate::{Body, BooleanOp, Error, Result};
@@ -416,7 +414,6 @@ pub(super) fn blend_past_voids(
         Corners::Filled,
         inner,
         InTurn::Yes,
-        SplitEnds::No,
     ) {
         Ok(made) => made.made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
