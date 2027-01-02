@@ -79,7 +79,15 @@ pub mod exact {
 }
 // The geometry-making operations the line above would re-export unmarked: each marks its family.
 #[cfg(feature = "solidcore")]
+mod step_import;
+#[cfg(feature = "solidcore")]
 mod unrouted;
+#[cfg(feature = "solidcore")]
+pub use step_import::{
+    StepReading, forget_recent_step_imports, noted_again, step_import, step_import_of_design, step_import_selection_shared,
+    step_import_selection_shared_mode, step_import_shared, step_import_shared_with_workers, step_import_shared_with_workers_mode,
+    step_import_unchecked,
+};
 /// The stub build's paths of the STEP files the tests share, as the solidcore build names them:
 /// the same files (this crate sits beside crates/kernel-solidcore). Their texts, which the
 /// solidcore build stages as package inputs, are left to it: the stub reads no STEP.
@@ -123,7 +131,7 @@ pub use stub::hlr;
 #[cfg(not(feature = "solidcore"))]
 pub use stub::import::{
     HealedBody, ImportChecks, ImportHeals, NativeRecordBody, NoTrims, StepReading, finish_kept_imports, forget_recent_step_imports,
-    iges_native_system, iges_native_system_bytes, import_trims, record_note, records_digest, records_from_bodies, records_import,
+    iges_native_system, iges_native_system_bytes, import_trims, noted_again, record_note, records_digest, records_from_bodies, records_import,
     records_import_shared, records_import_shared_with_workers, records_noted, records_stating_their_gaps, records_text, set_iges_max_bytes,
     set_import_store, set_step_max_bytes, step_check_memory, step_check_uncertainty, step_import, step_import_of_design,
     step_import_selection_shared, step_import_selection_shared_mode, step_import_shared, step_import_shared_with_workers,

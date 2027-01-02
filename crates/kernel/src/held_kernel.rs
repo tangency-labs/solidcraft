@@ -123,7 +123,11 @@ pub fn install_with(compiled: Vec<Arc<dyn HeldKernel>>, kernel: Option<&str>, ro
     #[cfg_attr(not(feature = "backend-loopback"), expect(unused_mut))]
     let mut offered = compiled.clone();
     #[cfg(feature = "backend-loopback")]
-    offered.push(Arc::new(solidcraft_kernel_solidcore::loopback::LoopbackKernel));
+    {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
+        offered.push(Arc::new(LoopbackKernel));
+        solidcraft_kernel_api::register_step_importer(solidcraft_kernel_api::BackendId(NAME), Arc::new(LoopbackKernel));
+    }
     solidcraft_kernel_api::asked::offer(offered);
     if let Some(text) = fallback.map(str::to_owned).or_else(|| std::env::var(FALLBACK_ENV).ok()) {
         match fallback_of(&text) {

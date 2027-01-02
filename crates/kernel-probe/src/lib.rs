@@ -18,6 +18,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+mod step;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use solidcraft_kernel_api::record::brep::history::{Change, EdgeOrigin, FaceOrigin, FaceProv, Side};

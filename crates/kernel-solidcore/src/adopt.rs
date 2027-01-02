@@ -25,6 +25,52 @@ fn taken(made: Arc<dyn HeldBody>) -> Body {
     Body::held(made)
 }
 
+/// What a registered kernel's own reader read of a STEP file ([`solidcraft_kernel_api::StepImporter`]):
+/// each body as [`made_from_nothing`], in the file's colours, with its faces' places in the file in the
+/// order this crate numbers the faces. A part of triangles is a mesh body.
+///
+/// # Errors
+/// A body's history does not check, or its faces are not each named once: also where its kernel gives
+/// no topology to name them by.
+pub fn imported(read: solidcraft_kernel_api::HeldImport) -> Result<crate::StepImport> {
+    use solidcraft_kernel_api::ReadForm;
+    let paints: Vec<Option<crate::Paint>> = read.bodies.iter().map(|b| b.body.paint.clone()).collect();
+    let mut import = read.with_bodies(crate::ImportChecks::default(), |body| match body.form {
+        ReadForm::Held(held) => made_from_nothing(held),
+        ReadForm::Mesh { points, triangles } => crate::mesh_body(&points, &triangles),
+    })?;
+    for (b, mut paint) in import.bodies.iter_mut().zip(paints) {
+        if b.body.is_mesh() {
+            b.body = crate::step_in::looking(b.body.clone(), b.color, paint, b.source_item, &b.face_origin);
+            continue;
+        }
+        let unnamed = |kernel: solidcraft_kernel_api::BackendId| {
+            crate::KernelError::Internal(format!("{kernel} doesn't say of each face of {} where it is in the file", b.name))
+        };
+        let Some(held) = b.body.held_body() else { return Err(unnamed(solidcraft_kernel_api::BackendId("a kernel"))) };
+        let topology = held.topology().transpose()?.ok_or_else(|| unnamed(held.backend()))?;
+        let listed: std::collections::HashMap<u64, usize> = topology.faces.iter().enumerate().map(|(at, face)| (face.id, at)).collect();
+        let all: Vec<usize> = (0..topology.faces.len()).collect();
+        let order = b.body.held_face_ids(held.backend().0, &all).map(|ids| ids.iter().filter_map(|id| listed.get(id).copied()).collect::<Vec<_>>());
+        let named = b.face_origin.len() == all.len() && b.face_numbers.as_ref().is_none_or(|n| n.len() == all.len());
+        let order = order.filter(|order| named && order.len() == all.len()).ok_or_else(|| unnamed(held.backend()))?;
+        b.face_origin = order.iter().filter_map(|&at| b.face_origin.get(at).copied()).collect();
+        b.face_numbers = b.face_numbers.as_ref().map(|numbers| order.iter().filter_map(|&at| numbers.get(at).copied()).collect());
+        let place: std::collections::HashMap<usize, usize> = order.iter().enumerate().map(|(here, &there)| (there, here)).collect();
+        for face in paint.iter_mut().flat_map(|paint| &mut paint.faces) {
+            face.face = *place.get(&face.face).ok_or_else(|| unnamed(held.backend()))?;
+        }
+        b.body = crate::step_in::looking(b.body.clone(), b.color, paint, b.source_item, &b.face_origin);
+    }
+    Ok(import)
+}
+
+/// What the kernels say of the bodies of `import`, given to the work under way again: a reading that is
+/// kept and taken a second time says it to that work too.
+pub fn noted_again(import: &crate::StepImport) {
+    solidcraft_kernel_api::asked::noted(import.bodies.iter().filter_map(|b| b.body.held_body()).flat_map(|held| held.notes()).collect());
+}
+
 /// A body the registered kernel made from no operands, held, with its history renumbered and
 /// checked over none.
 pub fn made_from_nothing(made: Arc<dyn HeldBody>) -> Result<Body> {

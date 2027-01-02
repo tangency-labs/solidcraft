@@ -121,7 +121,7 @@ pub type StepImport = solidcraft_kernel_api::import::StepImport<Body, ImportChec
 /// The import once SMLib's check of its parts has ended (waiting for it): what it found is in
 /// `warnings` and `report.issues`, after the read's own, and no check is left running. A token
 /// that stopped a check stops the import ("STEP import cancelled").
-fn settled(mut imp: StepImport) -> Result<StepImport> {
+pub(crate) fn settled(mut imp: StepImport) -> Result<StepImport> {
     let report = imp.report.settled().ok_or_else(|| crate::watch::cancelled_error("STEP import"))?;
     if let Some(heals) = imp.report.checks.wait_heals() {
         heals.apply(&mut imp.bodies);
@@ -326,10 +326,14 @@ fn dress_with(
         name: color.and_then(|_| color_names.get(&item).cloned()),
         layer: None,
     };
-    let body = body.with_color(color).with_paint(Some(paint));
-    let identities =
-        face_origin.iter().map(|face| Some(crate::FaceSource::Imported { item, face: *face, payload_sha256: None, producer: None })).collect();
-    body.with_face_sources(Some(std::sync::Arc::new(identities)))
+    looking(body, color, Some(paint), item, face_origin)
+}
+
+/// `body` in these colours, each face knowing the file face of the item `item` it is (0: none of them).
+pub(crate) fn looking(body: Body, color: Option<[f32; 3]>, paint: Option<crate::Paint>, item: u64, face_origin: &[u64]) -> Body {
+    let imported = |face: u64| crate::FaceSource::Imported { item, face, payload_sha256: None, producer: None };
+    let identities = face_origin.iter().map(|&face| (face != 0).then(|| imported(face))).collect();
+    body.with_color(color).with_paint(paint).with_face_sources(Some(std::sync::Arc::new(identities)))
 }
 
 /// [`dress_with`] the file's colours `paints`.

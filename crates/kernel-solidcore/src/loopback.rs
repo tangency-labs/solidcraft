@@ -193,6 +193,31 @@ impl LoopbackKernel {
     }
 }
 
+/// solidcore's reader, its bodies held by the loopback once their checks have ended.
+impl solidcraft_kernel_api::StepImporter for LoopbackKernel {
+    fn read(
+        &self,
+        source: &dyn solidcraft_kernel_api::StepSource,
+        how: &solidcraft_kernel_api::StepRead<'_>,
+    ) -> Result<solidcraft_kernel_api::HeldImport, BackendError> {
+        use solidcraft_kernel_api::{ReadBody, ReadForm};
+        let text = solidcraft_kernel_api::step_import::whole_text(source)?;
+        let import = match how.kept {
+            Some(saved) => crate::step_import_of_design(&text, Some(how.workers), how.body_index, how.mode, saved),
+            None => crate::step_import_selection_shared_mode(&text, how.body_index, how.mode),
+        };
+        let import = import.and_then(|import| crate::step_in::settled(Arc::unwrap_or_clone(import)))?;
+        import.with_bodies(solidcraft_kernel_api::CheckedInRead, |body| {
+            let paint = body.paint().cloned();
+            let form = match body.triangle_mesh() {
+                Some((points, triangles)) => ReadForm::Mesh { points: points.to_vec(), triangles: triangles.to_vec() },
+                None => ReadForm::Held(Self::hold_made(body)),
+            };
+            Ok(ReadBody { form, paint })
+        })
+    }
+}
+
 impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
     /// The loopback is solidcore behind the held interface: it builds what solidcore builds.
     fn continuity_levels(&self, by: solidcraft_kernel_api::Construction) -> solidcraft_kernel_api::ContinuityLevels {
