@@ -150,6 +150,12 @@ pub struct SheetSetParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub filing_margin: Option<bool>,
+    /// Whether typed title-block and frame entries in `title_block_overrides` also reach every other
+    /// GOST sheet that shows the entry: `true` for all compatible sheets, `false` for this sheet
+    /// alone. Omitted: share with the sheets of the same documented component while their cell is
+    /// empty or holds the same text before the edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_sheets: Option<bool>,
     #[serde(flatten, deserialize_with = "super::flattened")]
     pub settings: SheetSettings,
 }

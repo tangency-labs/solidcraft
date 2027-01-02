@@ -743,6 +743,47 @@ fn gost_sheets_of_one_part_keep_different_dates_until_they_agree() {
     assert_eq!((date(&s, 0), date(&s, 1)), (Some(PaperText::typed("2026-04-04")), Some(PaperText::typed("2026-04-04"))));
 }
 
+/// `sync_sheets` chooses how far typed entries travel: true reaches every other GOST sheet that
+/// shows the cell (even another document or a different existing text), false keeps the entry on
+/// the edited sheet, and cells absent from the later Form 2a sheet stay where they are shown.
+#[test]
+fn title_block_override_sync_sheets_choice() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+    let part_a = run(&mut s, "component.create", json!({"name": "Part A"}))["component"].as_u64().unwrap();
+    let part_b = run(&mut s, "component.create", json!({"name": "Part B"}))["component"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "drawing.create", json!({"template": "gost-a3-part"}));
+    let source = ids::encode(s.drawing("test").unwrap().sources[0].id);
+    let docs_a = json!({"source": source, "component": part_a});
+    let docs_b = json!({"source": source, "component": part_b});
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "documents": docs_a, "title_block": "gost-form-1"}));
+    run(&mut s, "drawing.sheet.add", json!({"title_block": "gost-form-1", "documents": docs_b}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": {"identification_number": "A"}, "sync_sheets": true}));
+    let ids = |s: &Session| -> Vec<Option<PaperText>> {
+        sheets(s).iter().map(|sheet| sheet.title_block_overrides.get("identification_number").cloned()).collect()
+    };
+    assert_eq!(ids(&s), [Some(PaperText::typed("A")), Some(PaperText::typed("A"))], "all sheets takes another component too");
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 2", "title_block_overrides": {"identification_number": "B"}, "sync_sheets": false}));
+    assert_eq!(ids(&s), [Some(PaperText::typed("A")), Some(PaperText::typed("B"))], "this sheet alone leaves the other one");
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": {"identification_number": "C"}, "sync_sheets": true}));
+    assert_eq!(ids(&s), [Some(PaperText::typed("C")), Some(PaperText::typed("C"))], "all sheets replaces different text");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+    run(&mut s, "drawing.create", json!({"template": "gost-a3-part"}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "border": "gost", "title_block": "gost-form-2"}));
+    run(&mut s, "drawing.sheet.add", json!({}));
+    run(
+        &mut s,
+        "drawing.sheet.set",
+        json!({"sheet": "Sheet 1", "title_block_overrides": {"identification_number": "DOC", "title": "Note", "developed_date": "2026-01-01"}, "sync_sheets": true}),
+    );
+    let all = sheets(&s);
+    assert_eq!(all[1].title_block_overrides.get("identification_number"), Some(&PaperText::typed("DOC")), "Form 2a shows the designation");
+    assert_eq!(all[1].title_block_overrides.get("title"), None, "Form 2a has no title cell");
+    assert_eq!(all[1].title_block_overrides.get("developed_date"), None, "Form 2a has no developer date");
+}
+
 /// Frame overrides follow the final block and border, not the settings halfway through an edit:
 /// narrowing GOST's columns drops only the frame value and reports it; a custom block's own text
 /// cell with a frame field's name keeps its override through unrelated sheet edits.

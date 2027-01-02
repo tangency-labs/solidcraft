@@ -1,0 +1,47 @@
+{
+  "ar": {
+    "ui.drawing_sheet.sync_all_question": "مزامنة كل الأوراق؟",
+    "ui.no": "لا",
+    "ui.yes": "نعم"
+  },
+  "de": {
+    "ui.drawing_sheet.sync_all_question": "Alle Blätter synchronisieren?",
+    "ui.no": "Nein",
+    "ui.yes": "Ja"
+  },
+  "en": {
+    "ui.drawing_sheet.sync_all_question": "Synchronize all sheets?",
+    "ui.no": "No",
+    "ui.yes": "Yes"
+  },
+  "he": {
+    "ui.drawing_sheet.sync_all_question": "לסנכרן את כל הגיליונות?",
+    "ui.no": "לא",
+    "ui.yes": "כן"
+  },
+  "ja": {
+    "ui.drawing_sheet.sync_all_question": "すべてのシートを同期しますか？",
+    "ui.no": "いいえ",
+    "ui.yes": "はい"
+  },
+  "ko": {
+    "ui.drawing_sheet.sync_all_question": "모든 시트를 동기화하시겠습니까?",
+    "ui.no": "아니요",
+    "ui.yes": "예"
+  },
+  "ru": {
+    "ui.drawing_sheet.sync_all_question": "Синхронизировать все листы?",
+    "ui.no": "Нет",
+    "ui.yes": "Да"
+  },
+  "vi": {
+    "ui.drawing_sheet.sync_all_question": "Đồng bộ tất cả các tờ?",
+    "ui.no": "Không",
+    "ui.yes": "Có"
+  },
+  "zh": {
+    "ui.drawing_sheet.sync_all_question": "同步所有图纸页？",
+    "ui.no": "否",
+    "ui.yes": "是"
+  }
+}

@@ -61,7 +61,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              merged into its own (a layer it doesn't set follows the drawing's), or null to drop them all; terminator?: how its dimension lines, leaders and \
              balloons' leaders end, filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for filled_arrow, what every drawing had before; \
              documents?: {source: id, component: id (0 the design)} or null; excluded?: {count?, print?}; title_block_overrides?: {cell: text, shown in place of \
-             its value, or null to drop it} or null to drop them all; a shared entry also reaches the other GOST sheets whose title block has that cell, except the per-sheet \"sheet\" cell → the drawing's sheets, and after a change of paper, border margins, title block or scale `outside`: the sheet's views, and those the scale redraws on other sheets, whose \
+             its value, or null to drop it} or null to drop them all; sync_sheets?: true to copy the entries to every other GOST sheet that shows that cell, false to keep them on this sheet alone, or omitted to share them with sheets of the same documented component while their cell is empty or had the same text before, except the per-sheet \"sheet\" cell → the drawing's sheets, and after a change of paper, border margins, title block or scale `outside`: the sheet's views, and those the scale redraws on other sheets, whose \
              boundary leaves its drawing space or lies over its title block (none is moved), and after a new title block `lost`: the cells whose typed text \
              it drops. One undo step, none when nothing changes.",
         ),
@@ -347,6 +347,11 @@ fn set_border(cmd: &str, sheet: &mut Sheet, p: &Value) -> Result<()> {
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "drawing.sheet.set";
     check_documents(s, cmd, p)?;
+    let sync_sheets = match p.get("sync_sheets") {
+        None => None,
+        Some(Value::Bool(all)) => Some(*all),
+        Some(_) => return Err(bad(cmd, "`sync_sheets` is true or false")),
+    };
     let before = s.drawing(cmd)?.clone();
     let (id, room, lost) = s.edit_drawing(cmd, |d| {
         let at = sheet_at(cmd, d, p, "sheet")?;
@@ -385,7 +390,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         if let (Some(scale), None) = (was_scale, sheet.scale) {
             d.keep_scale(changed.0, scale);
         }
-        sync_gost_overrides(d, at, &synced);
+        sync_gost_overrides(d, at, &synced, sync_sheets);
         if p.get("title_block").is_some() && p.get("title_block_overrides").is_none() {
             fill_gost_overrides(d, at);
         }
@@ -423,32 +428,35 @@ fn sheet_only_cell(sheet: &Sheet, cell: &str) -> bool {
 
 /// Whether `cell` typed on `source` can be shown by `target` and mean the same thing there:
 /// compatible GOST title-block forms or a GOST frame field both borders lay out, never a
-/// sheet-only cell such as its scale or sheet count, and not between sheets that name different
-/// documented components. A sheet that documents nothing shares with the others.
-fn shares_override(source: &Sheet, target: &Sheet, cell: &str) -> bool {
-    if cell == "sheet" || source.documents.zip(target.documents).is_some_and(|(source, target)| source != target) {
+/// sheet-only cell such as its scale or sheet count.
+fn can_show_override(source: &Sheet, target: &Sheet, cell: &str) -> bool {
+    if cell == "sheet" {
         return false;
     }
     let frame = solidcraft_geom::drawing_sheet::is_gost_frame_field(cell);
     let same_forms = gost::is_gost_block(source.title_block.as_ref()) && gost::is_gost_block(target.title_block.as_ref());
     let shared_frame = frame && source.gost_frame() && target.gost_frame();
-    if (!same_forms && !shared_frame)
-        || !fields::overridable(source.title_block.as_ref(), source.gost_frame(), cell)
-        || !fields::overridable(target.title_block.as_ref(), target.gost_frame(), cell)
-        || sheet_only_cell(source, cell)
-        || sheet_only_cell(target, cell)
-    {
-        return false;
-    }
-    true
+    (same_forms || shared_frame)
+        && fields::overridable(source.title_block.as_ref(), source.gost_frame(), cell)
+        && fields::overridable(target.title_block.as_ref(), target.gost_frame(), cell)
+        && !sheet_only_cell(source, cell)
+        && !sheet_only_cell(target, cell)
+}
+
+/// Whether `cell` typed on `source` can be shown by `target` and mean the same thing there:
+/// [`can_show_override`], and not between sheets that name different documented components. A
+/// sheet that documents nothing shares with the others.
+fn shares_override(source: &Sheet, target: &Sheet, cell: &str) -> bool {
+    can_show_override(source, target, cell) && !source.documents.zip(target.documents).is_some_and(|(source, target)| source != target)
 }
 
 /// Copies each entry of `edits` to the other GOST sheets that can share its meaning: compatible
-/// forms or a laid-out frame field, never sheet-only cells, and only between sheets documenting the
-/// same component. An edit or a clear reaches a sheet only when that sheet has no text in the cell
-/// or has the same text the edited sheet had before.
-fn sync_gost_overrides(d: &mut Drawing, from: usize, edits: &[(String, Option<PaperText>, Option<PaperText>)]) {
-    if edits.is_empty() {
+/// forms or a laid-out frame field, never sheet-only cells. `sync_sheets` chooses the reach:
+/// `Some(true)` every other sheet that can show the cell, `Some(false)` this sheet alone, and
+/// `None` sheets documenting the same component where the target cell is empty or has the same
+/// text the edited sheet had before.
+fn sync_gost_overrides(d: &mut Drawing, from: usize, edits: &[(String, Option<PaperText>, Option<PaperText>)], sync_sheets: Option<bool>) {
+    if edits.is_empty() || sync_sheets == Some(false) {
         return;
     }
     let Some(source) = d.sheets.get(from).cloned() else { return };
@@ -472,12 +480,18 @@ fn sync_gost_overrides(d: &mut Drawing, from: usize, edits: &[(String, Option<Pa
         }
         let sheet = Arc::make_mut(&mut d.sheets[at]);
         for (cell, now, before) in edits {
-            if !shares_override(&source, sheet, cell) {
+            let shares = match sync_sheets {
+                Some(true) => can_show_override(&source, sheet, cell),
+                _ => shares_override(&source, sheet, cell),
+            };
+            if !shares {
                 continue;
             }
-            let target_now = sheet.title_block_overrides.get(cell);
-            if target_now.is_some() && target_now != before.as_ref() {
-                continue;
+            if sync_sheets.is_none() {
+                let target_now = sheet.title_block_overrides.get(cell);
+                if target_now.is_some() && target_now != before.as_ref() {
+                    continue;
+                }
             }
             match now {
                 Some(text) => {
