@@ -69,25 +69,47 @@ impl<'a> OccurrenceTree<'a> {
     /// [`OccurrenceTree::placements_from`], and whether the walk reached every placement: false
     /// when it stopped at [`MAX_PLACEMENTS`] or left a branch past [`MAX_PLACEMENT_DEPTH`].
     pub(crate) fn walk_from(&self, root: u64, transform: impl Fn(&[u64], &Occurrence) -> Mat) -> (Vec<(u64, Vec<u64>, Mat)>, bool) {
-        let mut out = vec![(root, Vec::new(), IDENTITY)];
-        let mut stack: Vec<(u64, Vec<u64>, Mat)> = vec![(root, Vec::new(), IDENTITY)];
+        // Plan the sibling groups before allocating the output. Each group points to the
+        // parent placement and to its children in the tree. Walking siblings from the back
+        // keeps the same expansion order as a stack of whole placements.
+        let top = self.children(root);
+        let mut count = 1 + top.len();
+        let mut groups = vec![(0, top)];
+        let mut pending = vec![(1, top.iter().enumerate())];
         let mut complete = true;
-        while let Some((comp, path, m)) = stack.pop() {
-            if out.len() > MAX_PLACEMENTS {
+        while let Some((first, siblings)) = pending.last_mut() {
+            let Some((offset, o)) = siblings.next_back() else {
+                pending.pop();
+                continue;
+            };
+            if count > MAX_PLACEMENTS {
                 complete = false;
                 break;
             }
-            // Only this branch stops past the depth limit; the others are still walked.
-            if path.len() > MAX_PLACEMENT_DEPTH {
-                complete &= self.children(comp).is_empty();
+            let parent = *first + offset;
+            let children = self.children(o.component);
+            if children.is_empty() {
                 continue;
             }
-            for o in self.children(comp) {
-                let mut p = path.clone();
-                p.push(o.id);
-                let w = mat_mul(&m, &transform(&p, o));
-                out.push((o.component, p.clone(), w));
-                stack.push((o.component, p, w));
+            if pending.len() > MAX_PLACEMENT_DEPTH {
+                complete = false;
+                continue;
+            }
+            groups.push((parent, children));
+            pending.push((count, children.iter().enumerate()));
+            count += children.len();
+        }
+
+        let mut out = Vec::with_capacity(count);
+        out.push((root, Vec::new(), IDENTITY));
+        for (parent, children) in groups {
+            for o in children {
+                let Some((_, prefix, m)) = out.get(parent) else { return (out, false) };
+                let mut path = Vec::with_capacity(prefix.len() + 1);
+                path.extend_from_slice(prefix);
+                path.push(o.id);
+                let w = mat_mul(m, &transform(&path, o));
+                out.push((o.component, path, w));
             }
         }
         (out, complete)

@@ -21,8 +21,8 @@ use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::{
     has_sunk_cylinder as kernel_has_sunk_cylinder, matched_tolerances,
-    matched_tolerances_or_without_gap, sized_tolerances, CarriedEdges, CoarserTolerance,
-    WithoutGap,
+    matched_tolerances_or_without_gap, resolve_cylinder_walls, sized_tolerances, CarriedEdges,
+    CoarserTolerance, WithoutGap,
 };
 use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
@@ -32,7 +32,7 @@ use solidcore::geom::tol::{
     brep_zone_tol_3d, skin_reach_3d, well_off_tol3d, zone_tol3d, SmallTopoType, ZONE_TOL_3D,
 };
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
-use solidcore::kernel::{GlueCorners, Kernel};
+use solidcore::kernel::{ContactReadings, GlueCorners, Kernel};
 use solidcore::mass::integrator::properties::brep_volume_default;
 use solidcore::math::Point3;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
@@ -71,7 +71,7 @@ use crate::session::{
 use crate::{Error, OpenLoop, Order, PointLocation, Result};
 
 mod sliver;
-mod touching;
+pub(crate) mod touching;
 
 pub use touching::kept_so_far;
 
@@ -630,6 +630,16 @@ fn boolean_as_one(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result
             read_balls(&mut cb, balls)?;
         }
         sized_tolerances(k, &mut ca, &mut cb)?;
+        // (tangency-labs/solidcore#3745) Two cylinder walls a hair apart: first at the tolerance
+        // that tells them apart. Only a sound body with every piece is taken; else the operands and
+        // the contacts' record go on as they came. Not inside a [`later_try`] either.
+        if expect.solid() && balls == BallReading::USUAL && !later_try() {
+            match with_walls_apart(k, &mut ca, &mut cb, op, expect) {
+                Ok(Some(body)) => return Ok(body),
+                Err(stop) if stop.is_cancelled() => return Err(stop),
+                Ok(None) | Err(_) => {}
+            }
+        }
         let (came, mut without_gap) = matched_tolerances_or_without_gap(k, &mut ca, &mut cb)?;
         let done = pair_past_leaning_walls(k, ca, cb, |k, ca, cb| {
             // (#39711) The operands for a second try, where the user combines a ball or a ring. Not
@@ -772,6 +782,58 @@ fn without_the_gap(
     expect: Expect,
 ) -> KernelResult<Option<Done>> {
     let (a, b, came) = operands.matched(k)?;
+    sound_with_every_piece(k, a, b, op, expect, came)
+}
+
+/// The boolean of [`boolean_with`] on its operands at a tolerance that tells two cylinder walls a
+/// hair apart from one ([`resolve_cylinder_walls`]), where there are such walls and it gives a
+/// body [`without_the_gap`] would take; else `None`, or the error, and both operands as they came.
+/// An empty result is not taken: the operands' own tolerance says it too.
+///
+/// It reads contacts the usual way and notes what was in doubt in a record of its own, so a later
+/// try goes by what the boolean after it noted alone.
+///
+/// # Errors
+/// The kernel's, from the matching, the boolean and the checks.
+fn with_walls_apart(
+    k: &mut Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+    op: BooleanOp,
+    expect: Expect,
+) -> KernelResult<Option<Done>> {
+    let Some(given) = resolve_cylinder_walls(k, a, b)? else {
+        return Ok(None);
+    };
+    let (first, second) = (
+        std::mem::replace(a, Brep::new()),
+        std::mem::replace(b, Brep::new()),
+    );
+    let own = k.contact_readings().clone();
+    k.set_contact_readings(ContactReadings::default());
+    let made = sound_with_every_piece(k, first, second, op, expect, None);
+    k.set_contact_readings(own);
+    if !matches!(made, Ok(Some(_))) {
+        given.put_back(a, b);
+    }
+    made
+}
+
+/// `a` op `b` of operands whose tolerances are matched, where it gives a body that is proved,
+/// passes the check of [`refused_or_unsound`] and has every piece of the operands
+/// ([`has_every_piece`]); else `None`.
+/// `came` is the zone [`matched_pair`] gives the result back at.
+///
+/// # Errors
+/// The kernel's, from the boolean and the checks.
+fn sound_with_every_piece(
+    k: &mut Kernel,
+    a: Brep,
+    b: Brep,
+    op: BooleanOp,
+    expect: Expect,
+    came: Option<f64>,
+) -> KernelResult<Option<Done>> {
     let (first, second) = (brep_copy(k, &a)?, brep_copy(k, &b)?);
     let mut done = matched_pair(k, a, b, op, expect, Contract::Proved, came);
     if refused_or_unsound(k, &mut done)? {
@@ -2469,7 +2531,7 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
                             // the certified cusp heal refits such a curve within half its edge's
                             // tolerance, raising none, and the result is kept only if it then passes
                             if !cusps_healed(k, &mut r)? || validity_failure(k, &mut r)?.is_some() {
-                                return Ok(Done::Refused(Error::NotSolidBecause(test)));
+                                return Ok(Done::Refused(Error::NotSolidBecause(test, None)));
                             }
                         }
                     }

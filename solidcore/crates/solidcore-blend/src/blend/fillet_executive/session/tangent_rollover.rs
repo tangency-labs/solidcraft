@@ -1477,7 +1477,8 @@ pub(super) fn contact_at(
 /// tolerance ([`face_within`]). At an end of its edge the round ends on the
 /// end face, which trims the rolled rail there; a face beyond turned from the face the round
 /// rolls off by up to that angle puts the end contact that far past its own end (a leg's
-/// strip and the loft beside it, a quarter of a degree apart, meeting the floor). The rail as
+/// strip and the loft beside it, a quarter of a degree apart, meeting the floor). So does an end
+/// face that does not stand across a curved edge (#17221). The rail as
 /// trimmed is proved on the face after the trace ([`rail_within_face`]).
 ///
 /// # Errors
@@ -3826,6 +3827,10 @@ fn carried_rolled(
         inputs.tangency
     };
     let last = rolled.len().saturating_sub(1);
+    // an end's contact may stand just past the face beyond where the round's edge bends (#17221):
+    // the section stands across the edge there, and the end face that trims the rail need not (a
+    // slot cut through a round post beside its middle)
+    let beside_at_ends = inputs.seam_split || edge_is_curved(k, target, inputs.edge)?;
     let mut jumps_sharp_all = [true; 2];
     let mut checked_jump = [false; 2];
     for (index, section) in rolled.iter().enumerate() {
@@ -3968,7 +3973,7 @@ fn carried_rolled(
                 continue;
             }
             if off(classify(k, target, rollover.face, uv, tolerance)?)
-                && !(inputs.seam_split && (index == 0 || index == last))
+                && !(beside_at_ends && (index == 0 || index == last))
                     .then(|| end_contact_beside(k, target, solver, inputs, rail, rollover.face, uv))
                     .transpose()?
                     .unwrap_or(false)
@@ -5439,7 +5444,8 @@ fn stub_on_inward_side(stub: &[RailPiece], ends: [Point3; 2], inward: Vec3, gap:
 /// explicitly terminate on `other` (an End face, Join seam neighbour, or Turn side face).
 /// A rail can touch the face it rolled off at a shared section of a split edge
 /// ([`seam_section_end`]) or at the seam of a transferred contact. For the latter
-/// the trimmed seam bounds the departure and the interior of the rail.
+/// the trimmed seam bounds the departure and the interior of the rail. A rail with neither end on
+/// `other` has to be clear of it over its whole length.
 ///
 /// # Errors
 /// Those of the topology lookups, evaluations, distance bounds and curve decomposition.
@@ -5516,7 +5522,9 @@ fn rail_clear_with_end_touches(
         Some(v) => touches(target, v, p_hi)?,
         None => false,
     };
-    if !touch_lo && !touch_hi {
+    // With no end near `other` the whole rail is bounded below: the caller's bound, over the box of
+    // `other`'s trims, can be too coarse for a rail that is clear of it.
+    if !touch_lo && !touch_hi && own {
         return Ok(false);
     }
     let lo_in = if touch_lo {

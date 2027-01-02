@@ -1,0 +1,1 @@
+offset: a round put back after a face move, whose end lies where two faces meet in a mitre, ends on both, divided along the line they meet in, instead of on one of them run on across the whole end (#43468)

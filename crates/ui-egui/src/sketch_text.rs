@@ -19,17 +19,19 @@ use crate::dialogs::{Dialog, Kind};
 use crate::selection::SelInput;
 use crate::tool_form::{Accessory, Control, Field};
 
-/// Field rows after the text: position, height (lengths), angle, letter spacing (a length) and
-/// line spacing (a factor).
-const LABELS: [&str; FIELDS] = ["X", "Y", "Height", "Angle", "Letter Spacing", "Line Spacing"];
+/// Field rows after the text: position, height (lengths), angle, letter spacing (a length),
+/// line spacing (a factor) and the width of its box (a length).
+const LABELS: [&str; FIELDS] = ["X", "Y", "Height", "Angle", "Letter Spacing", "Line Spacing", "Width"];
 const KINDS: [ValueKind; FIELDS] =
-    [ValueKind::Length, ValueKind::Length, ValueKind::Length, ValueKind::Angle, ValueKind::Length, ValueKind::Unitless];
-const FIELDS: usize = 6;
+    [ValueKind::Length, ValueKind::Length, ValueKind::Length, ValueKind::Angle, ValueKind::Length, ValueKind::Unitless, ValueKind::Length];
+const FIELDS: usize = 7;
 /// The first field after the position: these carry over to the next text.
 const HEIGHT: usize = 2;
 /// The field shown in degrees, and the one without a unit.
 const ANGLE: usize = 3;
 const LINE_SPACING: usize = 5;
+/// The field for the width of the text's box (0: none).
+const WIDTH: usize = 6;
 
 /// Starts the words' expression in the Text field (`='W' + number(Width)`, #9281).
 const FORMULA: char = '=';
@@ -56,7 +58,7 @@ pub struct Tx {
     values: [String; FIELDS],
     /// The fields as first shown; an untouched field keeps its exact saved value.
     initial: [String; FIELDS],
-    /// The saved source: x, y, height (mm), angle (rad), letter spacing (mm) and line spacing.
+    /// The saved source: x, y, height (mm), angle (rad), letter spacing (mm), line spacing and width (mm).
     original: [f64; FIELDS],
     /// The expressions saved behind x, y, height and angle (a field shows its expression, and
     /// keeps it while untouched).
@@ -102,8 +104,9 @@ impl Tx {
 
     /// Start a text just placed with what the dialog showed: everything but where it stands
     /// (its position, and the curve the last text followed). A font that was just `refused` stays
-    /// out: the text keeps the one it was placed in.
-    fn carry(&mut self, last: &Tx, refused: Option<&str>) {
+    /// out: the text keeps the one it was placed in. An expression kept by Apply that no longer
+    /// works (its parameter was undone since) carries over as the number it gave.
+    fn carry(&mut self, last: &Tx, refused: Option<&str>, doc: &Document) {
         self.text.clone_from(&last.text);
         if refused != Some(last.font.as_str()) {
             self.font.clone_from(&last.font);
@@ -113,10 +116,25 @@ impl Tx {
         self.style.italic = last.style.italic;
         self.style.align = last.style.align;
         self.style.vertical_align = last.style.vertical_align;
-        for (value, last) in self.values.iter_mut().zip(&last.values).skip(HEIGHT) {
-            value.clone_from(last);
+        let numbers = fields(&last.original, &Default::default(), self.unit, crate::prefs::unit_scale(&doc.units).0);
+        for (i, (value, number)) in self.values.iter_mut().zip(numbers).enumerate().skip(HEIGHT) {
+            let (Some(shown), Some(kept), Some(kind)) = (last.values.get(i), last.initial.get(i), KINDS.get(i)) else { continue };
+            // What was typed since Apply stays as typed, with its own error.
+            *value = if shown == kept && !works(doc, i, shown, *kind) { number } else { shown.clone() };
         }
     }
+}
+
+/// Whether the text commands take `text` in field `i`: read as they read it (a bare number beside a
+/// parameter is in the design's unit), and within their limits.
+fn works(doc: &Document, i: usize, text: &str, kind: ValueKind) -> bool {
+    let text = doc.with_design_unit(text.trim(), kind);
+    Document::eval_as_features(&doc.evaluation_values(), &text, kind).is_ok_and(|v| match i {
+        HEIGHT => v > 1e-6 && v < 1e5,
+        LINE_SPACING => (0.05..=100.0).contains(&v),
+        WIDTH => (0.0..=1e6).contains(&v),
+        _ => v.abs() <= 1e5,
+    })
 }
 
 /// The font and height of the text placed last (this session): the next one starts with them.
@@ -131,15 +149,24 @@ pub(crate) struct LastText {
 }
 
 impl LastText {
-    /// The fonts and heights to try in turn: another design may not know the parameter behind the
-    /// height, or read it as no height at all, and the font can be gone (uninstalled, its file
-    /// moved). The last one, the built-in font at the size in mm, always works.
-    fn choices(&self) -> Vec<(&str, Value)> {
+    /// The text Apply kept, for the next one its waiting dialog places: a text placed in another
+    /// tab meanwhile doesn't count.
+    fn applied(k: &Tx) -> Self {
+        let ([_, _, height, ..], [_, _, height_expr, ..]) = (&k.original, &k.exprs);
+        LastText { font: k.font.clone(), height: *height, height_expr: height_expr.clone() }
+    }
+
+    /// The fonts and heights to try in turn. The height's expression is left out where the design
+    /// can't use it (its parameter was undone, or is another design's): the size in mm takes its
+    /// place with nothing to report. The font can be gone (uninstalled, its file moved). The last
+    /// one, the built-in font at the size in mm, always works.
+    fn choices(&self, doc: &Document) -> Vec<(&str, Value)> {
         let mut fonts = vec![self.font.as_str()];
         if !self.font.is_empty() {
             fonts.push("");
         }
-        let heights: Vec<Value> = self.height_expr.iter().map(|e| json!(e)).chain([json!(self.height)]).collect();
+        let heights: Vec<Value> =
+            self.height_expr.iter().filter(|e| works(doc, HEIGHT, e, ValueKind::Length)).map(|e| json!(e)).chain([json!(self.height)]).collect();
         fonts.into_iter().flat_map(|font| heights.iter().map(move |height| (font, height.clone()))).collect()
     }
 }
@@ -346,11 +373,10 @@ fn source(app: &SolveApp, sketch: u64, link: &str) -> Option<Source> {
     let sk = app.session.doc.sketch(sketch).ok()?;
     let source = sk.link(link).filter(|source| source.kind == LinkKind::Text)?;
     let LinkSource::Text { text, at, height, angle, font, color, style, exprs } = &source.source else { return None };
-    let values = [at.x, at.y, *height, *angle, style.letter_spacing, style.line_spacing];
+    let values = [at.x, at.y, *height, *angle, style.letter_spacing, style.line_spacing, style.width];
     let text = exprs.text.as_ref().map_or_else(|| text.clone(), |e| format!("{FORMULA}{e}"));
     let font = exprs.font.as_ref().map_or_else(|| font.clone().unwrap_or_default(), |name| format!("{FORMULA}{name}"));
-    let exprs =
-        [exprs.x.clone(), exprs.y.clone(), exprs.height.clone(), exprs.angle.clone(), exprs.letter_spacing.clone(), exprs.line_spacing.clone()];
+    let exprs = [&exprs.x, &exprs.y, &exprs.height, &exprs.angle, &exprs.letter_spacing, &exprs.line_spacing, &exprs.width].map(Option::clone);
     Some((text, font, *color, values, style.clone(), exprs))
 }
 
@@ -479,17 +505,43 @@ pub(crate) fn open(app: &mut SolveApp, entity: &str) {
 /// the first one is `height` high in the built-in font. After Apply the open dialog goes on with
 /// the new text and keeps all its settings.
 pub(crate) fn place(app: &mut SolveApp, at: cad_values::Vec2, height: f64) {
+    place_in(app, at, None, height);
+}
+
+/// The Text tool dragged a box out, from one corner to the opposite one: [`place`] with the text
+/// in it, its first line at the top and its lines breaking at the box's width. The box's height
+/// is not kept: the text takes the lines it needs. False: the drag has no width, so no box.
+pub(crate) fn place_box(app: &mut SolveApp, a: cad_values::Vec2, b: cad_values::Vec2, height: f64) -> bool {
+    let dragged: solidcraft_engine::geom::Aabb2 = [a, b].into_iter().collect();
+    let width = dragged.size().x;
+    // NaN is no box either.
+    if width.is_nan() || width <= 1e-6 {
+        return false;
+    }
+    place_in(app, cad_values::Vec2::new(dragged.min.x, dragged.max.y), Some(width), height);
+    true
+}
+
+fn place_in(app: &mut SolveApp, at: cad_values::Vec2, width: Option<f64>, height: f64) {
     let before = newest_step(app);
     let Some(checkpoint) = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64()) else { return };
     let open = if waiting(app) { app.dialog.take() } else { None };
-    let last = app.last_text.clone();
-    let choices = last.as_ref().map_or_else(|| vec![("", json!(height))], LastText::choices);
+    let last = match open.as_ref().map(|d| &d.kind) {
+        Some(Kind::Text(k)) => Some(LastText::applied(k)),
+        _ => app.last_text.clone(),
+    };
+    let choices = last.as_ref().map_or_else(|| vec![("", json!(height))], |last| last.choices(&app.session.doc));
     let mut placed = Err(String::new());
     let mut font = "";
-    // A refusal on the way stays in the status line: it says why the font or height is another.
+    // A refusal on the way stays in the status line: it says why the font is another.
     for (name, height) in choices {
         font = name;
-        placed = app.run("sketch.text", json!({"text": PLACEHOLDER, "at": [at.x, at.y], "height": height, "font": name}));
+        let mut params = json!({"text": PLACEHOLDER, "at": [at.x, at.y], "height": height, "font": name});
+        if let Some(width) = width {
+            params["width"] = json!(width);
+            params["vertical_align"] = json!("top");
+        }
+        placed = app.run("sketch.text", params);
         if placed.is_ok() {
             break;
         }
@@ -505,7 +557,13 @@ pub(crate) fn place(app: &mut SolveApp, at: cad_values::Vec2, height: f64) {
             app.dialog = Some(match open {
                 Some(mut d) => {
                     if let Kind::Text(last) = &d.kind {
-                        tx.carry(last, refused);
+                        let own = width.and(tx.values.last().cloned());
+                        tx.carry(last, refused, &app.session.doc);
+                        // The box just dragged out, not the last text's.
+                        if let (Some(own), Some(value)) = (own, tx.values.last_mut()) {
+                            *value = own;
+                            tx.style.vertical_align = TextVerticalAlign::Top;
+                        }
                     }
                     d.inputs = inputs_for(&tx);
                     d.kind = Kind::Text(tx);
@@ -534,6 +592,8 @@ pub(crate) fn place_next(app: &mut SolveApp, k: &mut Tx) {
     if let Some((text, font, color, original, _, exprs)) = source(app, k.sketch, &k.link) {
         let (scale, unit) = crate::prefs::unit_scale(&app.session.doc.units);
         k.values = fields(&original, &exprs, unit, scale);
+        k.initial.clone_from(&k.values);
+        (k.original, k.exprs) = (original, exprs);
         (k.text, k.font, k.color) = (text, font, color);
     }
     k.link.clear();
@@ -592,7 +652,7 @@ pub(crate) fn preview(app: &mut SolveApp, k: &mut Tx) -> Option<Result<(), Strin
     for v in at {
         value_of_definition(v);
     }
-    for key in ["height", "angle"] {
+    for key in ["height", "angle", "width"] {
         if let Some(v) = live.get_mut(key) {
             value_of_definition(v);
         }
@@ -661,6 +721,14 @@ fn edited_since(app: &SolveApp, before: Option<StepId>) -> bool {
 /// Is the Edit Text dialog open?
 pub(crate) fn editing(app: &SolveApp) -> bool {
     matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Text(_)))
+}
+
+/// The text Edit Text is open on.
+pub(crate) fn open_link(app: &SolveApp) -> Option<String> {
+    match app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Text(k)) if !k.waiting => Some(k.link.clone()),
+        _ => None,
+    }
 }
 
 /// Is it open after Apply, waiting for the click that places the next text?
@@ -899,9 +967,15 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs:
         let field = Field::control("position", Control::Pair { label: "Position", values: [x, y], axes: ["X", "Y"], names: None });
         fields.push(if on_path { field.enabled(false).with_help(tr!("sketch_text.on_path")) } else { field });
     }
-    for (index, ((id, label), value)) in ["height", "angle", "letter_spacing", "line_spacing"].into_iter().zip(&LABELS[2..]).zip(rest).enumerate() {
+    for (index, ((id, label), value)) in
+        ["height", "angle", "letter_spacing", "line_spacing", "width"].into_iter().zip(&LABELS[2..]).zip(rest).enumerate()
+    {
         let field = Field::expr(id, label, value, "");
-        fields.push(if on_path && index + 2 == ANGLE { field.enabled(false).with_help(tr!("sketch_text.on_path")) } else { field });
+        fields.push(match index + 2 {
+            ANGLE | WIDTH if on_path => field.enabled(false).with_help(tr!("sketch_text.on_path")),
+            WIDTH => field.with_help(tr!("sketch_text.width_hint")),
+            _ => field,
+        });
     }
     let picked_text = if on_path { tr!("dialog.selected_count", count = "1") } else { tr!("dialog.select").into() };
     let (mut pick, mut clear) = (false, false);
@@ -1049,7 +1123,7 @@ fn edit_params(app: &SolveApp, k: &Tx) -> Result<Value, String> {
             None => json!(if i == ANGLE { number.to_degrees() } else { number }),
         };
     }
-    let [sent_x, sent_y, sent_height, sent_angle, letter_spacing, line_spacing] = sent;
+    let [sent_x, sent_y, sent_height, sent_angle, letter_spacing, line_spacing, width] = sent;
     let align = match k.style.align {
         TextAlign::Left => "left",
         TextAlign::Center => "center",
@@ -1065,7 +1139,7 @@ fn edit_params(app: &SolveApp, k: &Tx) -> Result<Value, String> {
         "link": k.link, "at": [sent_x, sent_y], "height": sent_height,
         "bold": k.style.bold, "italic": k.style.italic, "align": align,
         "vertical_align": vertical_align,
-        "letter_spacing": letter_spacing, "line_spacing": line_spacing,
+        "letter_spacing": letter_spacing, "line_spacing": line_spacing, "width": width,
         "path": k.style.path.clone().unwrap_or_default(), "reverse": k.style.reverse,
     });
     match words_expression(k) {
@@ -1898,10 +1972,12 @@ mod tests {
         h.app.run("parameters.add", json!({"name":"Width","expression":"12.7 mm"})).unwrap();
         h.app.run("document.units", json!({"units":"in"})).unwrap();
         h.app.last_text = Some(LastText { font: SECOND_FONT.into(), height: 11.7, height_expr: Some("Width - 1".into()) });
+        h.app.status = None;
         h.step(&json!({"start":"sketch.text"})).unwrap();
         h.step(&json!({"click":{"sketch":[-5,5]}})).unwrap();
         h.frames(2);
         assert_eq!(looks(&h)[2], (PLACEHOLDER.to_string(), Some(SECOND_FONT.to_string()), 11.7));
+        assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "the size is as it was, so no error is shown: {:?}", h.app.status);
 
         // A font that goes away after Apply does not come back with the dialog's other settings.
         h.step(&json!({"text":"B"})).unwrap();
@@ -1955,6 +2031,93 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), undo + 2);
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(looks(&h), [("12".to_string(), font, 3.0)]);
+    }
+
+    /// Parameters undone after Apply: the next text is placed with the numbers they gave, shown in
+    /// its fields, so it follows the typing and Done keeps it. A name typed since Apply stays.
+    #[test]
+    fn a_parameter_undone_after_apply_leaves_its_number_to_the_next_text() {
+        let (mut h, _) = text_tool();
+        h.app.run("parameters.add", json!({"name":"Gap","expression":"1 mm"})).unwrap();
+        h.app.run("parameters.add", json!({"name":"Lines","expression":"1.5","unit":""})).unwrap();
+        h.step(&json!({"click":{"sketch":[5,5]}})).unwrap();
+        h.step(&json!({"text":"12"})).unwrap();
+        replace(&mut h, "dialog:Height", "H = 4 mm");
+        replace(&mut h, "dialog:Angle", "Turn = 30");
+        replace(&mut h, "dialog:Letter Spacing", "Gap");
+        replace(&mut h, "dialog:Line Spacing", "Lines");
+        h.step(&json!({"click":{"handle":"dialog:apply"}})).unwrap();
+        h.frames(2);
+        assert!(waiting(&h.app));
+        assert_eq!(tx(&h.app).values[HEIGHT..=LINE_SPACING], ["H", "Turn", "Gap", "Lines"]);
+        // The text with `H` and `Turn`, then `Lines`, then `Gap`.
+        for _ in 0..3 {
+            h.app.run("edit.undo", json!({})).unwrap();
+        }
+        h.frames(2);
+        assert!(texts(&h).is_empty() && h.app.session.doc.params.is_empty() && waiting(&h.app));
+
+        h.step(&json!({"click":{"sketch":[-5,-5]}})).unwrap();
+        h.frames(2);
+        assert_eq!(tx(&h.app).values[HEIGHT..=LINE_SPACING], ["4 mm", "30 deg", "1 mm", "1.5"]);
+        assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "no error is shown: {:?}", h.app.status);
+        h.step(&json!({"text":"3"})).unwrap();
+        h.frames(2);
+        let check = |h: &Harness| match texts(h).as_slice() {
+            [LinkSource::Text { text, height, angle, style, exprs, .. }] => {
+                assert_eq!((text.as_str(), *height, style.letter_spacing, style.line_spacing), ("3", 4.0, 1.0, 1.5));
+                assert!((angle.to_degrees() - 30.0).abs() < 1e-9, "{angle}");
+                assert_eq!(**exprs, solidcraft_engine::sketch::TextExprs::default());
+            }
+            other => panic!("{other:?}"),
+        };
+        check(&h);
+        assert_eq!(h.app.dialog.as_ref().unwrap().error, None);
+
+        // Applied and placed again, now with a name typed while the dialog waits: it is not replaced.
+        h.step(&json!({"click":{"handle":"dialog:apply"}})).unwrap();
+        h.frames(2);
+        check(&h);
+        replace(&mut h, "dialog:Height", "Nope");
+        h.step(&json!({"click":{"sketch":[-5,5]}})).unwrap();
+        h.frames(2);
+        assert_eq!(tx(&h.app).values[HEIGHT], "Nope");
+        replace(&mut h, "dialog:Height", "5");
+        h.frames(2);
+        ok(&mut h);
+        assert!(!editing(&h.app), "Done keeps it");
+        assert_eq!(looks(&h), [("3".to_string(), None, 4.0), ("3".to_string(), None, 5.0)]);
+    }
+
+    /// With nothing undone the next text's height follows the parameter too, read as the text
+    /// commands read it: `1 - W` in an inch design is in inches. A text placed in another tab while
+    /// the dialog waits changes nothing.
+    #[test]
+    fn a_height_that_still_works_after_apply_is_kept_in_an_inch_design() {
+        let (mut h, _) = text_tool();
+        h.app.run("document.units", json!({"units":"in"})).unwrap();
+        h.app.run("parameters.add", json!({"name":"W","expression":"0.9 in"})).unwrap();
+        h.step(&json!({"click":{"sketch":[5,5]}})).unwrap();
+        h.step(&json!({"text":"12"})).unwrap();
+        replace(&mut h, "dialog:Height", "1 - W");
+        h.step(&json!({"click":{"handle":"dialog:apply"}})).unwrap();
+        h.frames(2);
+        assert!(waiting(&h.app));
+        h.app.last_text = Some(LastText { font: "No Such Font 36875".into(), height: 9.0, height_expr: None });
+        h.step(&json!({"click":{"sketch":[-5,-5]}})).unwrap();
+        h.frames(2);
+        assert_eq!(tx(&h.app).values[HEIGHT], "1 - W");
+        assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "no error is shown: {:?}", h.app.status);
+        h.step(&json!({"text":"3"})).unwrap();
+        h.frames(2);
+        ok(&mut h);
+        assert!(!editing(&h.app));
+        let made = texts(&h);
+        assert!(
+            matches!(&made[1], LinkSource::Text { text, height, exprs, .. }
+                if text == "3" && (height - 2.54).abs() < 1e-9 && exprs.height.as_deref() == Some("1 - W")),
+            "{made:?}"
+        );
     }
 
     /// #36875: after Apply, Esc, Cancel or another tool ends the run: the dialog and the Text tool
@@ -2414,6 +2577,66 @@ mod tests {
         assert_eq!(tx(&h.app).style, live);
         assert_eq!(tx(&h.app).values[4], "1.5 mm");
         assert_eq!(tx(&h.app).values[5], "1.25");
+    }
+
+    /// #16738: a press and drag with the Text tool draws the box the text goes in; the text breaks
+    /// its lines at the box's width while it is typed, and 0 in Width takes the box away.
+    #[test]
+    fn dragging_with_the_text_tool_lays_the_text_out_in_a_box() {
+        let (mut h, undo) = text_tool();
+        h.step(&json!({"drag": [{"sketch": [-20, -8]}, {"sketch": [20, 12]}], "steps": 8})).unwrap();
+        h.frames(2);
+        assert!(editing(&h.app));
+        let source = |h: &Harness| match texts(h).as_slice() {
+            [LinkSource::Text { text, at, style, .. }] => (text.clone(), *at, style.clone()),
+            other => panic!("{other:?}"),
+        };
+        let (text, at, style) = source(&h);
+        assert_eq!(text, PLACEHOLDER);
+        // Whatever corner the drag starts at, the text starts at the box's top left one.
+        assert!(at.dist(cad_values::Vec2::new(-20.0, 12.0)) < 0.5, "{at:?}");
+        assert!((style.width - 40.0).abs() < 0.5 && style.vertical_align == TextVerticalAlign::Top, "{style:?}");
+        let extent = |h: &Harness| {
+            let sk = &h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+            let points = (0..sk.curves.len()).flat_map(|c| sk.polyline(c));
+            points.fold((f64::MAX, f64::MIN, f64::MAX), |(l, r, b), p| (l.min(p.x), r.max(p.x), b.min(p.y)))
+        };
+        replace(&mut h, "dialog:Height", "5");
+        h.step(&json!({"click":{"handle":"dialog:Align right"}})).unwrap();
+        match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            Some(Kind::Text(k)) => k.text = "HHH HHH HHH".into(),
+            _ => panic!("Edit Text is not open"),
+        }
+        h.frames(3);
+        let (left, right, bottom) = extent(&h);
+        assert!(left >= at.x && right <= at.x + style.width && at.x + style.width - right < 1.0, "{left} {right}");
+        assert!(bottom < at.y - 10.0, "two lines: {bottom}");
+        replace(&mut h, "dialog:Width", "0");
+        h.frames(2);
+        assert!((extent(&h).2 - (at.y - 5.0)).abs() < 0.1, "one line: {:?}", extent(&h));
+        ok(&mut h);
+        assert_eq!(source(&h).2.width, 0.0);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+    }
+
+    /// The box of a text placed after Apply is the one dragged out for it; a click takes the last
+    /// one's width along with the other settings.
+    #[test]
+    fn after_apply_a_dragged_box_is_the_new_one() {
+        let (mut h, _) = text_tool();
+        h.step(&json!({"drag": [{"sketch": [-20, -8]}, {"sketch": [20, 12]}], "steps": 8})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"dialog:apply"}})).unwrap();
+        h.frames(2);
+        assert!(waiting(&h.app));
+        h.step(&json!({"drag": [{"sketch": [0, -2]}, {"sketch": [-20, -14]}], "steps": 8})).unwrap();
+        h.frames(2);
+        let widths = |h: &Harness| {
+            let width = |s: &LinkSource| if let LinkSource::Text { style, .. } = s { style.width } else { 0.0 };
+            texts(h).iter().map(width).collect::<Vec<_>>()
+        };
+        let made = widths(&h);
+        assert!(matches!(made.as_slice(), [a, b] if (a - 40.0).abs() < 0.5 && (b - 20.0).abs() < 0.5), "{made:?}");
     }
 
     /// #5004: the built-in font has no bold face, and Bold makes its letters heavier.

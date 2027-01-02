@@ -125,6 +125,42 @@ pub struct MeshRepair {
     pub report: MeshRepairReport,
 }
 
+/// Maximum number of input rows, before removing duplicate measurements.
+pub const MAX_HEIGHT_SAMPLES: usize = 2_000_000;
+
+/// One patch connected along triangle edges. Indices refer to the supplied samples.
+pub struct HeightPatch {
+    /// Number of consecutive faces in this patch.
+    pub faces: usize,
+    /// Oriented boundary walks. The last sample connects to the first.
+    pub boundaries: Vec<Vec<u32>>,
+    /// Surface area in square millimetres.
+    pub area: f64,
+}
+
+/// Open patches of a single-height scan, or the two rows that contradict that assumption.
+pub enum HeightMesh {
+    /// Distinct heights at one projected point.
+    Conflict([u32; 2]),
+    /// Faces retained after checking all three edge lengths.
+    Patches {
+        /// Measured patches, in face order.
+        patches: Vec<HeightPatch>,
+        /// Candidate faces exceeding the edge limit.
+        discarded: usize,
+        /// Input rows unused by any triangle.
+        unused: Vec<u32>,
+        /// Repeated rows, included in the unused count.
+        duplicates: Vec<u32>,
+        /// Input row at each vertex.
+        vertex_rows: Vec<u32>,
+        /// Three compact vertex indices per triangle.
+        indices: Vec<u32>,
+        /// Upper median of shortest incident edges, in mm.
+        spacing: Option<f64>,
+    },
+}
+
 /// Why a kernel gave no fitted or repaired mesh ([`MeshFit`]), in the kernel's own words.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum MeshFitError {
@@ -138,6 +174,12 @@ pub enum MeshFitError {
 
 /// A kernel's mesh fitting and repair ([`crate::OpKind::MeshFit`]).
 pub trait MeshFit: Backend {
+    /// Choose neighbours in projection and limit triangle edges in 3D, in millimetres.
+    ///
+    /// # Errors
+    /// Invalid or oversized input, cancellation or triangulation failure.
+    fn mesh_heights(&self, points: &[Vec3], direction: Vec3, max_edge: f64) -> Result<HeightMesh, MeshFitError>;
+
     /// The closed source mesh `triangles` over `positions` fitted within the length `tolerance`,
     /// keeping its facets where no analytic fit is certified, and its parts that run through each
     /// other as `overlaps` says. Source normals and display settings are unused.
