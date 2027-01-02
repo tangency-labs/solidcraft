@@ -8986,6 +8986,9 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         entry: params.get("entry").and_then(Value::as_str).filter(|_| s.doc.feature(id).is_some_and(|f| f.material.is_some())).map(str::to_string),
     };
     let mut result = reply(cmd, out)?;
+    if !rolled_back && spec.id == "solid.hole" {
+        super::features::append_hole_advice(s, &params, &mut result);
+    }
     // Behind the marker the constructor's warning is already in the reply.
     if !rolled_back && spec.id == "solid.extrude" {
         super::features::append_extrude_advice(s, &params, &mut result);
