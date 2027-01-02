@@ -154,6 +154,15 @@ fn offered(s: &Session, inputs: &[SelInput]) -> bool {
         })
 }
 
+/// Whether the input at `index` is Thicken's Surfaces or Faces with the other of the two filled,
+/// while the thickness varies: nothing more is needed there, so the next click is for the points.
+pub(crate) fn other_surfaces(kind: &Kind, inputs: &[SelInput], index: usize) -> bool {
+    let of_surfaces = |(at, input): (usize, &SelInput)| at == 0 || input.label == THICKEN_FACES;
+    matches!(kind, Kind::Surface(Surf::Thicken { varies: true, .. }))
+        && inputs.get(index).is_some_and(|input| of_surfaces((index, input)))
+        && inputs.iter().enumerate().any(|(at, input)| of_surfaces((at, input)) && !input.items.is_empty())
+}
+
 /// The rows, the last of their window so that none in use moves. The switch shows where the
 /// thickness can vary, and while it is on. True when Enter was pressed in the thickness at the end.
 pub(crate) fn rows(

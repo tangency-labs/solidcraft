@@ -168,6 +168,45 @@ fn a_thickness_varies_and_is_turned_off_again() {
     }
 }
 
+/// Clicked in the view, the first point is the start and the next the end, whether a surface or a
+/// solid's face is thickened: the click between them does not go to the pick box left empty above.
+/// One more click moves the end.
+#[test]
+fn two_clicks_in_the_view_are_the_start_and_the_end() {
+    let sheet = [
+        ("sketch.create", json!({"plane":"XY","name":"F"})),
+        ("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,20]})),
+        ("sketch.finish", json!({})),
+        ("surface.patch", json!({"sketch":"F","body_name":"Sheet"})),
+    ];
+    let block = [("solid.box", json!({"corner":[0,0,0],"length":20,"width":20,"height":10,"body_name":"Block"}))];
+    for (commands, solid, z) in [(&sheet[..], false, 0.0), (&block[..], true, 10.0)] {
+        let mut h = harness(commands);
+        h.step(&json!({"call":"ui.view","params":{"view":"iso"}})).unwrap();
+        let top = || crate::dialogs::face_sel(&h.app.session, Vec3::new(10.0, 10.0, z)).expect("the block's top");
+        let pick = if solid { top() } else { body("Sheet") };
+        open_on(&mut h, vec![pick]);
+        let surfaces = |h: &Harness| h.app.dialog.as_ref().unwrap().inputs[..2].iter().map(|i| i.items.clone()).collect::<Vec<_>>();
+        let was = surfaces(&h);
+        click_switch(&mut h);
+        let corners = [Vec3::new(0.0, 0.0, z), Vec3::new(20.0, 0.0, z), Vec3::new(20.0, 20.0, z)];
+        for (clicks, corner) in corners.into_iter().enumerate() {
+            h.step(&json!({"click": {"world": [corner.x, corner.y, corner.z]}})).unwrap();
+            h.frames(2);
+            let inputs = &h.app.dialog.as_ref().unwrap().inputs;
+            assert_eq!(surfaces(&h), was, "click {clicks} changes no surface: {inputs:?}");
+            if clicks == 0 {
+                continue;
+            }
+            let at = places(&h.app.session, inputs).unwrap_or_else(|| panic!("a start and an end after click {clicks}: {inputs:?}"));
+            assert!(at[0].dist(corners[0]) < 1e-6 && at[1].dist(corner) < 1e-6, "click {clicks}: {at:?}");
+            for tag in ["start", "end"] {
+                assert!(rect_of(&format!("viewport:thickness:{tag}")).is_some(), "{tag} is marked in the view");
+            }
+        }
+    }
+}
+
 /// The switch shows for flat surfaces and flat faces of solids, not with nothing picked or on a bent
 /// surface; while it is on it stays, so that it can be turned off. A missing place is asked for.
 #[test]
