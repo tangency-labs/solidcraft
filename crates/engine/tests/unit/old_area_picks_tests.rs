@@ -353,19 +353,39 @@ fn the_last_area_of_several_picked_by_number_stays_picked_where_more_are_found()
     assert_eq!(one_of_two, json!([9, 5]), "the same beside another: {opened}");
 }
 
-/// A build of the format after 0.80.0's that finds the area already, but doesn't know this change, saves
-/// today's numbers: they stay.
+/// 0.81.0 went out without #44941 and saves the older numbers in the next format, which lists no changes:
+/// its areas stay too. The sketch and steps are 0.80.0's, which 0.81.0 numbers alike.
 #[test]
-fn numbers_saved_since_the_area_is_found_stay_without_the_change_that_moves_older_ones() {
+fn an_area_picked_by_number_in_0_81_0_beside_a_doubled_arc_stays_that_area() {
     let mut design: Value = serde_json::from_str(&std::fs::read_to_string(fixture("doubled-arc-0.80.0.sc")).unwrap()).unwrap();
-    assert_eq!(design["format"], "solidcraft/110");
     design["format"] = json!("solidcraft/111");
-    design["format_pending"] = json!(["weld-symbol-groove-depth"]);
+    assert!(design.get("format_pending").is_none());
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("between.sc");
+    let path = dir.path().join("0.81.0.sc");
     std::fs::write(&path, design.to_string()).unwrap();
     let (s, _, opened) = open(&path);
-    assert_eq!(numbers(&s.doc.to_json_checked().unwrap()), numbers(&design.to_string()), "{opened}");
+    assert_eq!((s.model.state().bodies.len(), off_their_places(&s)), (7, Vec::new()), "{opened}");
+    // Once: saved again, it is one of today's.
+    let (_dir, again) = saved_again(&s);
+    let (s, _, opened) = open(&again);
+    assert_eq!((s.model.state().bodies.len(), off_their_places(&s)), (7, Vec::new()), "saved again: {opened}");
+}
+
+/// A build of main that saved 0.81.0's format while it was pending, or the one after it, finds the area
+/// already and lists the changes it knew: today's numbers, which stay.
+#[test]
+fn numbers_saved_since_the_area_is_found_stay_without_the_change_that_moves_older_ones() {
+    for (format, changes) in [("solidcraft/111", json!(["weld-symbol-groove-depth"])), ("solidcraft/112", json!([]))] {
+        let mut design: Value = serde_json::from_str(&std::fs::read_to_string(fixture("doubled-arc-0.80.0.sc")).unwrap()).unwrap();
+        assert_eq!(design["format"], "solidcraft/110");
+        design["format"] = json!(format);
+        design["format_pending"] = changes;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("between.sc");
+        std::fs::write(&path, design.to_string()).unwrap();
+        let (s, _, opened) = open(&path);
+        assert_eq!(numbers(&s.doc.to_json_checked().unwrap()), numbers(&design.to_string()), "{format}: {opened}");
+    }
 }
 
 /// Where the list is the same as ever no number changes, not even one past the areas of the sketch as it is

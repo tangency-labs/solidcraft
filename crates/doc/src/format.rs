@@ -1375,10 +1375,11 @@ const PROFILES_LISTED_AS_NOW: &str = "extrude-to-sketch-point";
 /// line as a profile (#45523 took it out of the list and has no change of its own here).
 const LAST_WITH_HAIRLINE_CAPS: u32 = 109;
 
-/// The format 0.80.0 saved, the last release that missed a profile beside another where a side of it is
-/// drawn twice. #44941 finds it and has no change of its own: a build that has it without the change
-/// below saves today's numbers in the format after this one.
-const LAST_MISSING_BESIDE_A_DOUBLED_SIDE: u32 = 110;
+/// The format 0.81.0 saved, the last release that missed a profile beside another where a side of it is
+/// drawn twice. #44941 finds it and has no change of its own. It was on main while this format was
+/// pending and was taken out of that release alone: a design with this number and a list of its changes is
+/// from a build of main and has today's numbers, one without a list is the release's.
+const LAST_MISSING_BESIDE_A_DOUBLED_SIDE: u32 = 111;
 
 /// The change that puts the numbers saved up to then right.
 const FOUND_BESIDE_A_DOUBLED_SIDE: &str = "areas-beside-a-doubled-side";
@@ -1389,17 +1390,18 @@ const FOUND_BESIDE_A_DOUBLED_SIDE: &str = "areas-beside-a-doubled-side";
 ///   ([`solidcraft_sketch::profile_numbers_up_to_0_61`], #16276).
 /// - Up to 0.79 a hairline cap was a profile too, and moved those after it up by one
 ///   ([`solidcraft_sketch::profile_numbers_up_to_0_79`], #46902).
-/// - Up to 0.80 a profile beside another was missing where a side of it is drawn twice, and those after
+/// - Up to 0.81 a profile beside another was missing where a side of it is drawn twice, and those after
 ///   it stood one lower ([`solidcraft_sketch::profile_numbers_up_to_0_80`]).
 ///
 /// What changes the list again needs a line here, or saved designs take other areas.
 fn renumber_profiles(d: &mut Document, version: u32, applied: Option<&[String]>) {
     let other_order = DESIGN.predates_change(version, applied, PROFILES_LISTED_AS_NOW);
+    let missing_beside = version < LAST_MISSING_BESIDE_A_DOUBLED_SIDE || version == LAST_MISSING_BESIDE_A_DOUBLED_SIDE && applied.is_none();
     let numbers_now = if other_order {
         solidcraft_sketch::profile_numbers_up_to_0_61
     } else if (1..=LAST_WITH_HAIRLINE_CAPS).contains(&version) {
         solidcraft_sketch::profile_numbers_up_to_0_79
-    } else if version <= LAST_MISSING_BESIDE_A_DOUBLED_SIDE && DESIGN.predates_change(version, applied, FOUND_BESIDE_A_DOUBLED_SIDE) {
+    } else if missing_beside && DESIGN.predates_change(version, applied, FOUND_BESIDE_A_DOUBLED_SIDE) {
         solidcraft_sketch::profile_numbers_up_to_0_80
     } else {
         return;

@@ -2367,7 +2367,7 @@ pub fn profile_numbers_up_to_0_79(sk: &Sketch) -> ProfileNumbers {
     numbers_now(sk, Listing { area: shown_area, caps: HairlineCaps::Listed, beside_doubled: false })
 }
 
-/// For each number a profile had in the list of 0.80, its number in the list of [`find_profiles`]. A
+/// For each number a profile had in the list of 0.80 and 0.81, its number in the list of [`find_profiles`]. A
 /// profile beside another was not found there where one of its sides is a line or an arc drawn twice
 /// (#44824), and those after it had a lower number (#44941).
 pub fn profile_numbers_up_to_0_80(sk: &Sketch) -> ProfileNumbers {
@@ -2569,7 +2569,7 @@ struct Listing {
     area: fn(&Profile) -> f64,
     caps: HairlineCaps,
     /// Whether one beside another is found where a side in lines and arcs is drawn twice, as since
-    /// #44941, after 0.80.
+    /// #44941, after 0.81.
     beside_doubled: bool,
 }
 
