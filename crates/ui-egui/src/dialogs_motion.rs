@@ -26,7 +26,7 @@ mod configurations_ui;
 use configurations_ui::configurations_rows;
 
 #[path = "configuration_rules_ui.rs"]
-mod configuration_rules_ui;
+pub(crate) mod configuration_rules_ui;
 #[path = "dialogs_motion_plot.rs"]
 pub mod plot;
 
@@ -1880,6 +1880,7 @@ pub fn commands(app: &SolveApp, k: &Mo, inputs: &[SelInput]) -> Result<Vec<(Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history_off_thread_tests::{hold_work, until_settled};
 
     #[test]
     fn contact_set_rows_edit_the_selected_id_when_names_repeat() {
@@ -2495,6 +2496,248 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    fn editing_rule() -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width":1400,"height":1000}));
+        h.app.home.open = false;
+        h.app.run("parameters.change", json!({"name":"length","expression":"40 mm"})).unwrap();
+        h.app.run("config.configure", json!({"params":["length"]})).unwrap();
+        configuration_steps(&mut h, &json!([{"start":"config.table"},{"widget":"Add or edit rule"},{"widget":"Choose…"}])).unwrap();
+        select_rule_parameter(&mut h, "length");
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h
+    }
+
+    #[test]
+    fn configuration_rule_is_checked_once_off_the_window_thread_and_keeps_its_id() {
+        let mut h = editing_rule();
+        let before = h.app.session.undo.len();
+        let (record, calls) = std::sync::mpsc::channel();
+        h.app.session.set_command_check(Some(Arc::new(move |id, _, _| {
+            if id == "config.rule" {
+                record.send(std::thread::current().id()).unwrap();
+            }
+            Ok(())
+        })));
+        let release = hold_work(&mut h);
+        click_config_handle(&mut h, "config:save_rule");
+        h.frames(2);
+        assert!(h.app.computing_since().is_some() && h.app.session.doc.configs.rules.is_empty());
+        click_config_handle(&mut h, "config:save_rule");
+        assert!(h.app.deferred_queue.is_empty(), "a second click cannot add another rule");
+        drop(release);
+        until_settled(&mut h);
+        assert_ne!(calls.try_recv().unwrap(), std::thread::current().id());
+        assert!(calls.try_recv().is_err(), "adopting the result must not check every row again");
+        assert_eq!(h.app.session.undo.len(), before + 1);
+        let saved = &h.app.session.doc.configs.rules[0];
+        assert_eq!(saved.id, "Rule1");
+        assert_eq!(saved.length_unit.as_deref(), Some("mm"));
+
+        configuration_steps(&mut h, &json!([{"click":{"handle":"dialog:Value"}},{"key":"A","cmd":true},{"text":"20 mm"}])).unwrap();
+        let release = hold_work(&mut h);
+        click_config_handle(&mut h, "config:save_rule");
+        click_config_handle(&mut h, "config:activate:Default");
+        assert!(h.app.deferred_queue.is_empty(), "Apply waits for the checked rule");
+        drop(release);
+        until_settled(&mut h);
+        assert_eq!(h.app.session.doc.configs.rules.len(), 1, "an edit updates the new ID");
+        click_config_handle(&mut h, "config:activate:Default");
+        until_settled(&mut h);
+        assert_eq!(h.app.session.doc.param("length").unwrap().expr, "20 mm", "Apply used the edited rule");
+    }
+
+    #[test]
+    fn configuration_rule_stop_stays_reachable_in_a_narrow_window() {
+        // Beside a tall editor, then above one that takes the whole width.
+        for (width, height, browser) in [(1050, 700, false), (920, 640, true)] {
+            let mut h = editing_rule();
+            h.app.ui.show_browser = browser;
+            h.call("ui.resize", json!({"width":width,"height":height}));
+            h.frames(4);
+            let before = h.app.session.doc.clone();
+            let release = hold_work(&mut h);
+            click_config_handle(&mut h, "config:save_rule");
+            h.frames(4);
+            let job = h.app.deferred.as_ref().unwrap();
+            let stop = format!("operations:cancel:history:{}", job.serial);
+            let progress = job.progress.clone();
+            let panel = crate::scenario::rect_of("operations:panel").unwrap();
+            let card = crate::scenario::rect_of("dialog:card").unwrap();
+            assert!(!card.intersects(panel), "the rule editor {card:?} covers the Stop button on {panel:?}");
+            crate::test_support::click(&mut h, &stop);
+            assert!(progress.is_cancelled());
+            drop(release);
+            until_settled(&mut h);
+            assert!(h.app.changing_rule.is_none());
+            assert_eq!(h.app.session.doc, before);
+        }
+    }
+
+    #[test]
+    fn configuration_rule_cancelled_in_operations_does_not_undo_the_previous_edit() {
+        for change_visibility in [false, true] {
+            let mut h = editing_rule();
+            let before = h.app.session.doc.clone();
+            let steps = h.app.session.undo.len();
+            let hidden = h.app.session.visibility.hidden_origin.clone();
+            let release = hold_work(&mut h);
+            click_config_handle(&mut h, "config:save_rule");
+            let serial = h.app.changing_rule.as_ref().unwrap().serial;
+            if change_visibility {
+                // This edit has its own Undo step even though it keeps the same document.
+                let show = hidden.iter().any(|name| name == "XY");
+                h.app.run("browser.visibility", json!({"items":["XY"],"visible":show})).unwrap();
+                assert_ne!(h.app.session.visibility.hidden_origin, hidden);
+            }
+            h.app.undo_or_redo("edit.undo");
+            assert!(h.app.deferred_queue.first().is_some_and(|(id, _, _)| id == "edit.undo"));
+            crate::operations::cancel(&mut h.app, &format!("history:{serial}")).unwrap();
+            drop(release);
+            until_settled(&mut h);
+            assert!(h.app.changing_rule.is_none());
+            assert_eq!(h.app.session.doc, before);
+            assert_eq!(h.app.session.visibility.hidden_origin, hidden);
+            assert_eq!(h.app.session.undo.len(), steps);
+        }
+    }
+
+    #[test]
+    fn cancelling_a_queued_rule_keeps_the_edit_that_ran_before_it() {
+        let mut h = editing_rule();
+        let parameter = hold_work(&mut h);
+        h.app.run_heavy("parameters.change", json!({"name":"length","expression":"45 mm"})).unwrap();
+        click_config_handle(&mut h, "config:save_rule");
+        let serial = h.app.changing_rule.as_ref().unwrap().serial;
+        assert!(h.app.deferred_queue.first().is_some_and(|(_, _, asked)| *asked == serial));
+
+        // Let the parameter land and the rule start, keeping its answer back until Stop.
+        let rule = hold_work(&mut h);
+        drop(parameter);
+        h.app.land_changes();
+        h.frames(1);
+        assert!(h.app.deferred.as_ref().is_some_and(|job| job.serial == serial));
+        assert_eq!(h.app.session.doc.param("length").unwrap().expr, "45 mm");
+        let applied = h.app.session.doc.clone();
+        let step = h.app.session.undo.last().unwrap().id;
+
+        h.app.undo_or_redo("edit.undo");
+        assert!(h.app.deferred_queue.first().is_some_and(|(id, _, _)| id == "edit.undo"));
+        crate::operations::cancel(&mut h.app, &format!("history:{serial}")).unwrap();
+        drop(rule);
+        until_settled(&mut h);
+        assert_eq!(h.app.session.doc, applied);
+        assert_eq!(h.app.session.undo.last().unwrap().id, step);
+        h.app.undo_or_redo("edit.undo");
+        until_settled(&mut h);
+        assert_eq!(h.app.session.doc.param("length").unwrap().expr, "40 mm");
+    }
+
+    #[test]
+    fn configuration_rule_refused_after_a_queued_undo_keeps_the_table() {
+        let mut h = editing_rule();
+        let configured = h.app.session.doc.clone();
+        let step = h.app.session.undo.last().unwrap().id;
+        let effect = json!({"type":"drive_parameter","parameter":"length","expression":"30 mm"});
+        h.app.run_now("config.rule", json!({"rule":{"id":"Rule1","name":"Other","condition":{"type":"always"},"effect":effect}})).unwrap();
+        h.frames(2);
+
+        // Removing Rule1 changes the list Save saw. Undo behind the refused Save
+        // must not take back the creation of the table as well.
+        let release = hold_work(&mut h);
+        h.app.run_heavy("edit.undo", json!({})).unwrap();
+        click_config_handle(&mut h, "config:save_rule");
+        h.app.undo_or_redo("edit.undo");
+        assert!(matches!(h.app.deferred_queue.as_slice(), [(save, ..), (undo, ..)] if save == "config.rule" && undo == "edit.undo"));
+        drop(release);
+        until_settled(&mut h);
+        assert_eq!(h.app.session.doc, configured);
+        assert_eq!(h.app.session.undo.last().unwrap().id, step);
+        let Some(Kind::Motion(Mo::Configurations { error, .. })) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("configurations closed") };
+        assert!(error.is_some(), "the rule list changed while Save waited");
+    }
+
+    #[test]
+    fn configuration_rule_stop_and_refusal_keep_the_draft_for_retry() {
+        let mut h = editing_rule();
+        let before = h.app.session.doc.clone();
+        let release = hold_work(&mut h);
+        click_config_handle(&mut h, "config:save_rule");
+        h.app.cancel_computing();
+        drop(release);
+        h.frames(2);
+        assert_eq!(h.app.session.doc, before);
+        configuration_steps(
+            &mut h,
+            &json!([
+                {"widget":"Drive parameter"},{"widget":"Range"},
+                {"click":{"handle":"dialog:Minimum"}},{"key":"A","cmd":true},{"text":"100 mm"}
+            ]),
+        )
+        .unwrap();
+        let release = hold_work(&mut h);
+        click_config_handle(&mut h, "config:save_rule");
+        h.app.undo_or_redo("edit.undo");
+        drop(release);
+        until_settled(&mut h);
+        assert_eq!(h.app.session.doc, before);
+        let Some(Kind::Motion(Mo::Configurations { error, .. })) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("configurations closed") };
+        assert!(error.as_deref().is_some_and(|e| e.contains("restricts the final value")), "{error:?}");
+        configuration_steps(&mut h, &json!([{"click":{"handle":"dialog:Minimum"}},{"key":"A","cmd":true},{"text":"1 mm"}])).unwrap();
+        click_config_handle(&mut h, "config:save_rule");
+        until_settled(&mut h);
+        assert_eq!(h.app.session.doc.configs.rules[0].id, "Rule1");
+    }
+
+    #[test]
+    fn configuration_rule_redone_while_waiting_for_a_weld_keeps_the_editor() {
+        let mut h = editing_rule();
+        let beads = crate::weld_wait::hold();
+        click_config_handle(&mut h, "config:save_rule");
+        assert!(crate::weld_wait::waiting(&h.app));
+        h.app.undo_or_redo("edit.undo");
+        h.frames(2);
+        assert!(h.app.changing_rule.is_none() && h.app.session.doc.configs.rules.is_empty());
+        let release = hold_work(&mut h);
+        h.app.undo_or_redo("edit.redo");
+        assert!(crate::weld_wait::waiting(&h.app));
+        drop(beads);
+        h.frames(2);
+        assert!(h.app.deferred.is_some() && h.app.session.doc.configs.rules.is_empty());
+        drop(release);
+        until_settled(&mut h);
+        let Some(Kind::Motion(Mo::Configurations { rule_editor, .. })) = h.app.dialog.as_ref().map(|d| &d.kind) else {
+            panic!("configurations closed")
+        };
+        assert_eq!(rule_editor.rule.id, "Rule1");
+    }
+
+    #[test]
+    fn configuration_rule_does_not_replace_an_intervening_edit_or_a_reopened_dialogs_draft() {
+        let mut h = editing_rule();
+        let release = hold_work(&mut h);
+        click_config_handle(&mut h, "config:save_rule");
+        let effect = json!({"type":"drive_parameter","parameter":"length","expression":"30 mm"});
+        h.app.run_now("config.rule", json!({"rule":{"id":"Rule1","name":"Other","condition":{"type":"always"},"effect":effect}})).unwrap();
+        drop(release);
+        until_settled(&mut h);
+        assert_eq!(h.app.session.doc.configs.rules[0].name, "Other");
+        let release = hold_work(&mut h);
+        click_config_handle(&mut h, "config:save_rule");
+        crate::dialogs::cancel(&mut h.app);
+        h.app.start("config.table");
+        h.frames(2);
+        drop(release);
+        until_settled(&mut h);
+        let rules = &h.app.session.doc.configs.rules;
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[1].id, "Rule2");
+        let Some(Kind::Motion(Mo::Configurations { rule_editor, .. })) = h.app.dialog.as_ref().map(|d| &d.kind) else {
+            panic!("configurations closed")
+        };
+        assert!(rule_editor.rule.id.is_empty(), "the new editor did not adopt the first editor's ID");
     }
 
     #[test]

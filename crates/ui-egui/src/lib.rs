@@ -1349,6 +1349,8 @@ pub struct SolveApp {
     pub(crate) save_typed: Option<save_typed::SaveTyped>,
     /// Links being broken off the window thread, or waiting their turn ([`break_links`], #37964).
     pub(crate) breaking_links: Vec<break_links::BreakLinks>,
+    /// The rule being checked against every configuration of the active design.
+    pub(crate) changing_rule: Option<dialogs_motion::configuration_rules_ui::Change>,
     /// Pastes whose copies compute off the window thread, or wait their turn ([`paste_job`], #35940).
     pub(crate) pastes: Vec<paste_job::Paste>,
     /// A part drag's release computing off the window thread ([`joint_drag::Released`]).
@@ -1957,6 +1959,7 @@ impl SolveApp {
             dim_waiting: Vec::new(),
             save_typed: None,
             breaking_links: Vec::new(),
+            changing_rule: None,
             pastes: Vec::new(),
             released: None,
             rebuild_queue: Vec::new(),

@@ -6,9 +6,142 @@ use egui::Ui;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::config::{Column, ConfigRule, RuleCondition, RuleEffect, RuleOperator};
 
+/// One manual rule change, kept with its design even if the dialog closes.
+pub(crate) struct Change {
+    pub(crate) serial: u64,
+    /// The original dialog submission. Redo gets a fresh operation number.
+    submitted: u64,
+    session: u64,
+    before: std::sync::Arc<solidcraft_engine::doc::Document>,
+    previous_step: Option<solidcraft_engine::StepId>,
+    started: bool,
+    /// Only Save Rule adopts the stored rule in the editor.
+    save_as: Option<String>,
+}
+
+impl Change {
+    /// Redo of a rule that was waiting for a weld when Undo took it back.
+    pub(crate) fn redo(mut self, app: &mut SolveApp, params: Value) -> Result<Value, String> {
+        let serial = crate::operations::serial();
+        self.serial = serial;
+        self.started = false;
+        app.changing_rule = Some(self);
+        let result = run(app, params, serial);
+        if !app.heavy_waiting(serial) {
+            finished(app, serial, &result);
+        }
+        result
+    }
+
+    /// A later edit normally makes a worker start again. A new RuleN may now belong to
+    /// someone else, and a move's destination depends on the order at the click.
+    pub(crate) fn start(&mut self, session: &solidcraft_engine::Session) -> bool {
+        if self.session != session.uid {
+            return false;
+        }
+        let current = self.before.configs.rules == session.doc.configs.rules && self.before.units == session.doc.units;
+        // Even when an earlier job invalidated the rule, keep the step it left on
+        // top of Undo. A restart must still notice edits made after the first start.
+        if !self.started {
+            self.before = session.doc.clone();
+            self.previous_step = session.undo.last().map(|step| step.id);
+            self.started = true;
+        }
+        current
+    }
+
+    /// Undo immediately behind a refused or cancelled rule was meant to undo that rule.
+    /// If the design is still the same, leave the step before it alone.
+    fn skip_undo(&self, app: &mut SolveApp) {
+        if self.session == app.session.uid
+            && app.session.model_focus
+            && self.previous_step == app.session.undo.last().map(|step| step.id)
+            && std::sync::Arc::ptr_eq(&self.before, &app.session.doc)
+            && app.deferred_queue.first().is_some_and(|(id, _, asked)| id == "edit.undo" && *asked > self.serial)
+        {
+            let (_, _, undo) = app.deferred_queue.remove(0);
+            crate::operations::ended(app, &format!("history:{undo}"), crate::operations::Outcome::Cancelled);
+        }
+    }
+
+    fn finish(self, rules: &[ConfigRule], editor: &mut Editor, error: &mut Option<String>, result: &Result<Value, String>) {
+        if let Err(why) = result {
+            *error = Some(why.clone());
+        } else if let Some(id) = self.save_as
+            && let Some(saved) = rules.iter().find(|r| r.id == id)
+        {
+            // Only these two fields can be supplied by Save. Keep the person's own inputs.
+            editor.rule.id = id;
+            if editor.rule.length_unit.is_none() {
+                editor.rule.length_unit.clone_from(&saved.length_unit);
+            }
+        }
+    }
+}
+
+/// Cancelling the rule from the operations panel leaves other queued commands in place.
+pub(crate) fn forget_dropped(app: &mut SolveApp) {
+    if app.changing_rule.as_ref().is_some_and(|change| !app.heavy_waiting(change.serial))
+        && let Some(change) = app.changing_rule.take()
+    {
+        change.skip_undo(app);
+    }
+}
+
+/// A reopened dialog has its own draft and must not receive the previous dialog's answer.
+pub(crate) fn finished(app: &mut SolveApp, serial: u64, result: &Result<Value, String>) {
+    let Some(change) = app.changing_rule.take_if(|change| change.serial == serial) else { return };
+    if result.is_err() {
+        change.skip_undo(app);
+    }
+    if let Some(super::Kind::Motion(super::Mo::Configurations { rule_editor, error, .. })) = app.dialog.as_mut().map(|d| &mut d.kind)
+        && rule_editor.submitted == Some(change.submitted)
+    {
+        change.finish(&app.session.doc.configs.rules, rule_editor, error, result);
+    }
+}
+
+fn run(app: &mut SolveApp, params: Value, serial: u64) -> Result<Value, String> {
+    if app.session.active_sketch.is_none() && app.session.active_sheet_sketch.is_none() {
+        return app.run_heavy_as("config.rule", params, serial);
+    }
+    // A worker would wait for the sketch to close. As before, edit a rule in a sketch
+    // directly, unless it would first have to wait for a weld in that same queue.
+    if crate::weld_wait::may_wait(app) && (crate::weld_wait::waiting(app) || crate::weld_wait::needs_beads(app, "config.rule")) {
+        return Err(crate::weld_wait::too_early(app, "config.rule"));
+    }
+    app.run("config.rule", params)
+}
+
+fn change(app: &mut SolveApp, editor: &mut Editor, error: &mut Option<String>, params: Value, save_as: Option<String>) {
+    if app.changing_rule.is_some() {
+        return;
+    }
+    *error = None;
+    let serial = crate::operations::serial();
+    let mut change = Change {
+        serial,
+        submitted: serial,
+        session: app.session.uid,
+        before: app.session.doc.clone(),
+        previous_step: app.session.undo.last().map(|step| step.id),
+        started: false,
+        save_as,
+    };
+    let result = run(app, params, serial);
+    if app.heavy_waiting(serial) {
+        change.started = app.deferred.as_ref().is_some_and(|job| job.serial == serial);
+        editor.submitted = Some(serial);
+        app.changing_rule = Some(change);
+    } else {
+        change.finish(&app.session.doc.configs.rules, editor, error, &result);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Editor {
-    rule: ConfigRule,
+    pub(super) rule: ConfigRule,
+    submitted: Option<u64>,
     row: String,
     preview: Option<Value>,
 
@@ -42,6 +175,7 @@ impl Default for Editor {
                 condition: RuleCondition::Always,
                 effect: RuleEffect::DriveParameter { parameter: String::new(), expression: "10".into() },
             },
+            submitted: None,
             row: String::new(),
             preview: None,
 
@@ -88,6 +222,13 @@ fn expression(ui: &mut Ui, label: &str, value: &mut String) {
 }
 
 pub(super) fn show(ui: &mut Ui, app: &mut SolveApp, error: &mut Option<String>, editor: &mut Editor) {
+    // Keep the draft until the check succeeds, including on Stop or refusal. A second
+    // click in this or a reopened dialog cannot submit the same free ID twice.
+    let ready = app.changing_rule.is_none() && !app.session.provisional && !crate::file_load::rebuild_pending(app);
+    ui.add_enabled_ui(ready, |ui| controls(ui, app, error, editor));
+}
+
+fn controls(ui: &mut Ui, app: &mut SolveApp, error: &mut Option<String>, editor: &mut Editor) {
     if editor.preview_revision != app.session.revision {
         editor.preview = None;
     }
@@ -132,6 +273,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut SolveApp, error: &mut Option<String>, 
                 row.cell(|ui| ui_kit::text(ui, &effect_summary(&rule.effect, &features), ui_kit::Text::Cell));
                 row.cell(|ui| {
                     if ui_kit::button(ui, solidcraft_ui_text::tr_label("Edit"), ui_kit::Button::Normal).clicked() {
+                        editor.submitted = None;
                         editor.rule = rule.clone();
                     }
                     for (glyph, tip, side, target) in [
@@ -143,18 +285,18 @@ pub(super) fn show(ui: &mut Ui, app: &mut SolveApp, error: &mut Option<String>, 
                         if response.clicked()
                             && let Some(target) = target
                         {
-                            *error = app.run("config.rule", json!({"id":rule.id,"index":target})).err();
+                            change(app, editor, error, json!({"id":rule.id,"index":target}), None);
                         }
                     }
                     if ui_kit::bin_button(ui, "Delete").clicked() {
-                        *error = app.run("config.rule", json!({"id":rule.id,"delete":true})).err();
+                        change(app, editor, error, json!({"id":rule.id,"delete":true}), None);
                     }
                 });
             });
             if enabled != rule.enabled {
                 let mut updated = rule.clone();
                 updated.enabled = enabled;
-                *error = app.run("config.rule", json!({"rule":updated})).err();
+                change(app, editor, error, json!({"rule":updated}), None);
             }
         }
     });
@@ -163,6 +305,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut SolveApp, error: &mut Option<String>, 
             expression(ui, "Rule name", &mut editor.rule.name);
             ui_kit::checkbox(ui, solidcraft_ui_text::tr_label("Enabled"), &mut editor.rule.enabled);
             if ui_kit::button(ui, solidcraft_ui_text::tr_label("New"), ui_kit::Button::Small).clicked() {
+                editor.submitted = None;
                 editor.rule = Editor::default().rule;
             }
         });
@@ -237,16 +380,11 @@ pub(super) fn show(ui: &mut Ui, app: &mut SolveApp, error: &mut Option<String>, 
         let save = ui_kit::button(ui, "Save Rule", ui_kit::Button::Enabled(!app.session.doc.configs.rows.is_empty()));
         crate::scenario::publish_handle("config:save_rule", save.rect.center());
         if save.clicked() {
-            let result = (|| -> Result<(), String> {
-                let mut rule = editor.rule.clone();
-                if rule.id.is_empty() {
-                    rule.id = (1..).map(|n| format!("Rule{n}")).find(|id| !rules.iter().any(|r| r.id == *id)).unwrap_or_default();
-                }
-                app.run("config.rule", json!({"rule":rule.clone()}))?;
-                editor.rule = app.session.doc.configs.rules.iter().find(|existing| existing.id == rule.id).cloned().unwrap_or(rule);
-                Ok(())
-            })();
-            *error = result.err();
+            let mut rule = editor.rule.clone();
+            if rule.id.is_empty() {
+                rule.id = (1..).map(|n| format!("Rule{n}")).find(|id| !rules.iter().any(|r| r.id == *id)).unwrap_or_default();
+            }
+            change(app, editor, error, json!({"rule":rule}), Some(rule.id));
         }
     });
     ui_kit::section(ui, "preview", "Preview", true, |ui| {

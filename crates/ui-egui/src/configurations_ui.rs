@@ -280,7 +280,7 @@ pub(super) fn configurations_rows(
                                 }
                             },
                         );
-                        status_controls(app, ui, name, active, matches, error, rule_editor);
+                        ui.add_enabled_ui(app.changing_rule.is_none(), |ui| status_controls(app, ui, name, active, matches, error, rule_editor));
                     });
                     for (column_index, (column, value)) in tb.columns.iter().zip(values).enumerate() {
                         row.cell(|ui| {
@@ -951,8 +951,8 @@ fn rebuild_all_button(app: &mut SolveApp, ui: &mut egui::Ui, error: &mut Option<
     // A regular action button with an icon, so it doesn't read as one of the rows' Activate
     // buttons, with a gap that keeps it apart from the column's heading (#28994 review).
     ui.add_space(solidcraft_theme::Tokens::get().space_16);
-    let rebuild =
-        ui_kit::icon_label_button(ui, tr!("config.rebuild_all"), "refresh", true, false).backing_on_hover_text(tr!("config.rebuild_all_tip"));
+    let rebuild = ui_kit::icon_label_button(ui, tr!("config.rebuild_all"), "refresh", app.changing_rule.is_none(), false)
+        .backing_on_hover_text(tr!("config.rebuild_all_tip"));
     crate::scenario::publish_handle("config:rebuild_all", rebuild.rect.center());
     if rebuild.clicked() {
         *error = app.run_heavy("config.rebuild_all", json!({})).err();
@@ -1263,7 +1263,7 @@ fn swapped_table(
             for name in &names {
                 row.cell(|ui| {
                     let active = tb.active.as_deref() == Some(*name);
-                    status_controls(app, ui, name, active, matches, error, rule_editor);
+                    ui.add_enabled_ui(app.changing_rule.is_none(), |ui| status_controls(app, ui, name, active, matches, error, rule_editor));
                     if ui_kit::bin_button(ui, tr!("config.delete_configuration")).clicked() {
                         // Its cells are drawn after this one: an edit in one of them goes with it,
                         // rather than making the configuration again as the cell is left.

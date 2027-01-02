@@ -34,6 +34,8 @@ pub(crate) struct Undone {
     doc: Arc<Document>,
     /// A drag's: where the parts were shown.
     dropped: Option<crate::weld_drag::Dropped>,
+    /// A rule's: which draft is waiting for its ID.
+    rule: Option<crate::dialogs_motion::configuration_rules_ui::Change>,
 }
 
 /// Other commands that come out of turn while a move waits, though they add no undo step: they open or close an edit,
@@ -347,7 +349,8 @@ pub(crate) fn behind(app: &mut SolveApp, id: &str, params: &Value, serial: u64) 
     if id == "edit.undo" && may_wait(app) && crate::weld_drag::give_up(app) {
         return true;
     }
-    let behind = may_wait(app) && waiting(app) && !drawing_takes(app, id, params);
+    // Saving a rule asks directly for a worker. It still waits for the beads it reads, as in `before`.
+    let behind = may_wait(app) && ((waiting(app) && !drawing_takes(app, id, params)) || (id == "config.rule" && needs_beads(app, id)));
     if behind {
         wait(app, id, params, serial);
     }
@@ -451,7 +454,8 @@ fn take_back(app: &mut SolveApp) -> bool {
     let (id, params, serial) = app.deferred_queue.remove(last);
     let (steps, doc) = (steps(app), app.session.doc.clone());
     let dropped = crate::weld_drag::dropped(app, serial);
-    app.weld_undone.push(Undone { id, params, steps, doc, dropped });
+    let rule = app.changing_rule.take_if(|change| change.serial == serial);
+    app.weld_undone.push(Undone { id, params, steps, doc, dropped, rule });
     crate::operations::ended(app, &format!("history:{serial}"), crate::operations::Outcome::Cancelled);
     // (nothing left that waits for a bead: what was asked for before goes on as ever)
     if last == first && app.deferred.as_ref().is_none_or(|job| !waits(&job.command.0)) {
@@ -488,7 +492,13 @@ pub(crate) fn redo(app: &mut SolveApp) -> Option<Result<Value, String>> {
     }
     let mut undone = take_undone(app);
     let (again, _) = undone.pop()?;
-    let answer = if waits(&again.id) { app.run(&again.id, again.params) } else { app.run_heavy(&again.id, again.params) };
+    let answer = if let Some(rule) = again.rule {
+        rule.redo(app, again.params)
+    } else if waits(&again.id) {
+        app.run(&again.id, again.params)
+    } else {
+        app.run_heavy(&again.id, again.params)
+    };
     if let Some(dropped) = again.dropped {
         crate::weld_drag::show_again(app, &answer, dropped);
     }
