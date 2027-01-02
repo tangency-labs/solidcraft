@@ -36222,6 +36222,648 @@ fn two_cylinders_side_by_side_shell_with_a_wall_past_half_their_overlap() {
     assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
+/// solidcore#3307: a wall the shell made, moved. A 20 mm extrusion of the closed spline through
+/// six points, shelled 3 mm open at its top, has an inner wall that is a certified sheet: the
+/// outer wall's offset by 3, its definition, and a net in patches near it. Moved by `d`, along its
+/// normal into the cavity, the wall is the outer one's offset by `3 + d`, built from the
+/// definition. Offset from the net instead, whose patches meet at a small angle, it could open
+/// along their joints, and every move was refused (`ReachUncertified`). Moved a second time it is
+/// again an offset of the outer wall, and so is the wall of the cup's mirror image.
+///
+/// The outline is one smooth loop, so its inward offset by `s`, below its least radius of
+/// curvature, encloses Steiner's `A(s) = A0 - L s + pi s^2`, with `A0` (Green's theorem) and `L`
+/// by quadrature over its Bezier pieces. The cavity is 17 deep over the 3 mm floor, so the solid
+/// is `20 A0 - 17 A(s)`. The wall lies within the body's tolerance of its offset, over an area of
+/// at most `17 L`. It has the shell's faces, edges and vertices at every step.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_shelled_spline_wall_moves_onto_the_offset_of_the_outer_wall() {
+    all_fixes();
+    let profile = closed_spline_through(&[
+        [30.0, 0.0],
+        [15.0, 22.0],
+        [-20.0, 18.0],
+        [-28.0, -5.0],
+        [-5.0, -24.0],
+        [20.0, -18.0],
+    ]);
+    let crate::sweep::Curve::Nurbs { points, .. } = &profile[0] else {
+        panic!("a spline");
+    };
+    let (mut area, mut length) = (0.0, 0.0);
+    for piece in 0..6 {
+        let p = &points[3 * piece..3 * piece + 4];
+        let at = |t: f64| {
+            let s = 1.0 - t;
+            let on = |c: usize| {
+                s * s * s * p[0][c]
+                    + 3.0 * s * s * t * p[1][c]
+                    + 3.0 * s * t * t * p[2][c]
+                    + t * t * t * p[3][c]
+            };
+            let along = |c: usize| {
+                3.0 * (s * s * (p[1][c] - p[0][c])
+                    + 2.0 * s * t * (p[2][c] - p[1][c])
+                    + t * t * (p[3][c] - p[2][c]))
+            };
+            ([on(0), on(1)], [along(0), along(1)])
+        };
+        area += integral(0.0, 1.0, |t| {
+            let (q, v) = at(t);
+            0.5 * (q[0] * v[1] - q[1] * v[0])
+        });
+        length += integral(0.0, 1.0, |t| {
+            let (_, v) = at(t);
+            (v[0] * v[0] + v[1] * v[1]).sqrt()
+        });
+    }
+    // the wall's point `s` in from the outline's start, half way up
+    let (start, next) = (points[0], points[1]);
+    let v = [next[0] - start[0], next[1] - start[1]];
+    let size = (v[0] * v[0] + v[1] * v[1]).sqrt();
+    let on_wall = |s: f64| [start[0] - s * v[1] / size, start[1] + s * v[0] / size, 10.0];
+    let solid = |s: f64| 20.0 * area - 17.0 * (area - length * s + PI * s * s);
+    let holds = |b: &Body, s: f64, counts: Option<[usize; 3]>| {
+        let slack = b.tolerance().unwrap() * 17.0 * length;
+        let (got, want) = (volume(b), solid(s));
+        assert!(
+            (got - want).abs() <= slack + 1e-9 * want,
+            "wall {s}: {got} vs {want} within {slack}"
+        );
+        if let Some(counts) = counts {
+            assert_eq!(b.counts().unwrap(), counts, "wall {s}");
+        }
+        assert!(b.is_manifold_solid().unwrap(), "wall {s}");
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "wall {s}: {}", report.text);
+    };
+    let inner = |b: &Body, o: &Order, p: [f64; 3]| {
+        let tolerance = b.tolerance().unwrap();
+        let near: Vec<usize> = (0..o.faces.len())
+            .filter(|&i| b.face_distances(o, i, &[p]).unwrap()[0].is_some_and(|d| d <= tolerance))
+            .collect();
+        assert_eq!(near.len(), 1, "faces at {p:?}: {near:?}");
+        near[0]
+    };
+    let cup = || {
+        let b = crate::sweep::extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            20.0,
+            0.0,
+            crate::sweep::DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let o = order(&b);
+        let top = face(&b, &o, |bx| bx.min().z > 19.0);
+        shell(&b, &o, &[top], -3.0).unwrap();
+        holds(&b, 3.0, None);
+        b
+    };
+    // with "Certify geometry" off, the app's default: the walls are sampled, not proved, and a
+    // moved one still counts as moved
+    let counts = session::certifying(false, || {
+        let b = cup();
+        let counts = b.counts().unwrap();
+        let o = order(&b);
+        let wall = inner(&b, &o, on_wall(3.0));
+        offset_faces(&b, &o, &[wall], -1.0).unwrap_or_else(|e| panic!("sampled: {e:?}"));
+        holds(&b, 2.0, Some(counts));
+        counts
+    });
+    let b = cup();
+    let mut s = 3.0;
+    for d in [1.0, -1.5] {
+        let o = order(&b);
+        let wall = inner(&b, &o, on_wall(s));
+        offset_faces(&b, &o, &[wall], d).unwrap_or_else(|e| panic!("wall {s} by {d}: {e:?}"));
+        s += d;
+        holds(&b, s, Some(counts));
+    }
+    // the cup's mirror image, in a tilted plane off the origin
+    let (at, n) = ([5.0, -7.0, 11.0], [0.48, -0.36, 0.8]);
+    let b = cup();
+    b.transform(&crate::affine::reflection(at, n).unwrap())
+        .unwrap();
+    let o = order(&b);
+    let p = on_wall(3.0);
+    let far = 2.0 * (0..3).map(|i| (p[i] - at[i]) * n[i]).sum::<f64>();
+    let wall = inner(
+        &b,
+        &o,
+        [p[0] - far * n[0], p[1] - far * n[1], p[2] - far * n[2]],
+    );
+    offset_faces(&b, &o, &[wall], 1.0).unwrap_or_else(|e| panic!("mirrored: {e:?}"));
+    holds(&b, 4.0, Some(counts));
+}
+
+/// Two smooth walls of a shell, moved together. The outline is one smooth loop drawn as two
+/// splines, so the 20 mm extrusion has two curved walls that run on into each other along two
+/// edges, tangent there. Shelled 3 mm open at its top, each inner wall is known as its own outer
+/// wall's offset, 3 mm away from the edge the two share. Both moved by `d`, they stay tangent
+/// along that edge moved with them, down to the floor: no crossing marks it, and no end row of
+/// an outer wall runs along it, so the move was refused (`ReachUncertified`).
+///
+/// The closed forms are those of the outline in one piece
+/// ([`a_shelled_spline_wall_moves_onto_the_offset_of_the_outer_wall`]): the solid is
+/// `20 A0 - 17 A(s)`, `A(s) = A0 - L s + pi s^2`. Two walls outside and two inside, the floor's
+/// two sides and the rim: seven faces.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn two_smooth_walls_of_a_shell_move_together_along_their_tangent_edge() {
+    all_fixes();
+    let whole = closed_spline_through(&[
+        [30.0, 0.0],
+        [15.0, 22.0],
+        [-20.0, 18.0],
+        [-28.0, -5.0],
+        [-5.0, -24.0],
+        [20.0, -18.0],
+    ]);
+    let crate::sweep::Curve::Nurbs { points, .. } = &whole[0] else {
+        panic!("a spline");
+    };
+    // the loop's six Bezier pieces, three to a wall
+    let half = |from: usize| crate::sweep::Curve::Nurbs {
+        degree: 3,
+        points: points[from..from + 10].to_vec(),
+        knots: [0.0, 1.0, 2.0, 3.0]
+            .iter()
+            .zip([4, 3, 3, 4])
+            .flat_map(|(&t, times)| std::iter::repeat_n(t, times))
+            .collect(),
+    };
+    let profile = [half(0), half(9)];
+    let (mut area, mut length) = (0.0, 0.0);
+    for p in (0..6).map(|i| &points[3 * i..3 * i + 4]) {
+        let at = |t: f64, c: usize| {
+            let s = 1.0 - t;
+            s * s * s * p[0][c] + 3.0 * s * t * (s * p[1][c] + t * p[2][c]) + t * t * t * p[3][c]
+        };
+        let rate = |t: f64, c: usize| {
+            let (s, d) = (1.0 - t, |i: usize| p[i + 1][c] - p[i][c]);
+            3.0 * (s * s * d(0) + 2.0 * s * t * d(1) + t * t * d(2))
+        };
+        area += integral(0.0, 1.0, |t| {
+            0.5 * (at(t, 0) * rate(t, 1) - at(t, 1) * rate(t, 0))
+        });
+        length += integral(0.0, 1.0, |t| rate(t, 0).hypot(rate(t, 1)));
+    }
+    // the point `s` in from the outline at the middle knot of a half, half way up
+    let on_wall = |from: usize, s: f64| {
+        let (p, q) = (points[from + 3], points[from + 4]);
+        let (x, y) = (q[0] - p[0], q[1] - p[1]);
+        let size = x.hypot(y);
+        [p[0] - s * y / size, p[1] + s * x / size, 10.0]
+    };
+    for d in [1.0, -1.0, 0.2, -0.2] {
+        let b = crate::sweep::extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            20.0,
+            0.0,
+            crate::sweep::DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let o = order(&b);
+        let top = face(&b, &o, |bx| bx.min().z > 19.0);
+        shell(&b, &o, &[top], -3.0).unwrap();
+        let tolerance = b.tolerance().unwrap();
+        let o = order(&b);
+        let walls: Vec<usize> = [0, 9]
+            .iter()
+            .flat_map(|&from| {
+                let p = on_wall(from, 3.0);
+                let near = |&i: &usize| {
+                    b.face_distances(&o, i, &[p]).unwrap()[0].is_some_and(|d| d <= tolerance)
+                };
+                (0..o.faces.len()).filter(near).collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(walls.len(), 2, "{walls:?}");
+        let counts = b.counts().unwrap();
+        assert_eq!(counts[0], 7);
+        offset_faces(&b, &o, &walls, d).unwrap_or_else(|e| panic!("{d}: {e:?}"));
+        let s = 3.0 + d;
+        let slack = b.tolerance().unwrap() * 17.0 * length;
+        let want = 20.0 * area - 17.0 * (area - length * s + PI * s * s);
+        let got = volume(&b);
+        assert!(
+            (got - want).abs() <= slack + 1e-9 * want,
+            "{d}: {got} vs {want} within {slack}"
+        );
+        assert_eq!(b.counts().unwrap(), counts, "{d}");
+        assert!(b.is_manifold_solid().unwrap(), "{d}");
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{d}: {}", report.text);
+    }
+}
+
+/// Two smooth walls of a shell that lean, moved together. The outline of
+/// [`two_smooth_walls_of_a_shell_move_together_along_their_tangent_edge`] is lofted through three
+/// sizes of it, so the walls bulge: each inner wall reaches the floor at another height of the
+/// outer wall it is the offset of. Moved into the cavity they grow down past where the shell cut
+/// them, and must follow the outer walls' own surface there: run on straight, each from its own
+/// cut, they part, and the move was refused (`ReachUncertified`).
+///
+/// A shell of thickness `3 + d` has its walls and its floor `3 + d` in from the outside. So the
+/// walls moved by `d` give the solid that shell gives, but for the floor: at 3, not at `3 + d`.
+/// Above both floors, over the plane z = 5, the two are one solid, to each body's tolerance over
+/// the inside's area, under `2 (60 + 48) 20 + 60 * 48`.
+#[test]
+fn two_smooth_leaning_walls_of_a_shell_move_together_to_the_thicker_shell() {
+    all_fixes();
+    let whole = closed_spline_through(&[
+        [30.0, 0.0],
+        [15.0, 22.0],
+        [-20.0, 18.0],
+        [-28.0, -5.0],
+        [-5.0, -24.0],
+        [20.0, -18.0],
+    ]);
+    let crate::sweep::Curve::Nurbs { points, .. } = &whole[0] else {
+        panic!("a spline");
+    };
+    // the second half's end handles a tenth shorter: tangent to the first there still, but not of
+    // one curvature with it, or the loft would make one wall of the two
+    let mut points = points.clone();
+    for (end, handle) in [(9, 10), (18, 17)] {
+        points[handle] =
+            [0, 1, 2, 3].map(|c| points[end][c] + 0.9 * (points[handle][c] - points[end][c]));
+    }
+    let section = |size: f64, z: f64| {
+        [0, 9]
+            .map(|from| crate::sweep::Curve::Nurbs {
+                degree: 3,
+                points: points[from..from + 10]
+                    .iter()
+                    .map(|p| [size * p[0], size * p[1], z, 1.0])
+                    .collect(),
+                knots: [0.0, 1.0, 2.0, 3.0]
+                    .iter()
+                    .zip([4, 3, 3, 4])
+                    .flat_map(|(&t, times)| std::iter::repeat_n(t, times))
+                    .collect(),
+            })
+            .to_vec()
+    };
+    moves_to_the_thicker_shell(2, &[1.0, -1.0, 0.2, -0.2], || {
+        let sections = [section(0.8, 0.0), section(1.0, 10.0), section(0.95, 20.0)];
+        crate::sweep::loft(&sections, 2, true).unwrap()
+    });
+}
+
+/// The `count` inner walls of the cup `b`: they keep off both sides of it, where each outer one
+/// reaches a side; the floors and the rim are flat.
+fn inner_walls(b: &Body, o: &Order, count: usize) -> Vec<usize> {
+    let boxes: Vec<Extent3d> = {
+        let (k, brep) = (Kernel::default(), b.lock());
+        o.faces
+            .iter()
+            .map(|&f| face_bounding_box(&k, &brep, f, true).unwrap())
+            .collect()
+    };
+    let left = boxes.iter().map(|bx| bx.min().x).fold(f64::MAX, f64::min);
+    let right = boxes.iter().map(|bx| bx.max().x).fold(f64::MIN, f64::max);
+    let is_wall = |bx: &Extent3d| {
+        bx.max().z - bx.min().z > 5.0 && bx.min().x > left + 1.0 && bx.max().x < right - 1.0
+    };
+    let walls: Vec<usize> = (0..boxes.len()).filter(|&i| is_wall(&boxes[i])).collect();
+    assert_eq!(walls.len(), count, "{walls:?}");
+    walls
+}
+
+/// Moves the inner walls of `solid` (20 high on z = 0, `walls` faces round it), shelled 3 mm open
+/// at its top, by each of `distances`, and holds each to the shell of thickness `3 + d`
+/// ([`two_smooth_leaning_walls_of_a_shell_move_together_to_the_thicker_shell`]).
+fn moves_to_the_thicker_shell(count: usize, distances: &[f64], solid: impl Fn() -> Body) {
+    let cup = |thickness: f64| {
+        let b = solid();
+        let o = order(&b);
+        let top = face(&b, &o, |bx| bx.min().z > 19.0);
+        shell(&b, &o, &[top], -thickness).unwrap_or_else(|e| panic!("{thickness}: {e:?}"));
+        b
+    };
+    let sound = |b: &Body, d: f64, what: &str| {
+        assert!(b.is_manifold_solid().unwrap(), "{d}, {what}");
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{d}, {what}: {}", report.text);
+    };
+    for &d in distances {
+        let b = cup(3.0);
+        let o = order(&b);
+        let walls = inner_walls(&b, &o, count);
+        let counts = b.counts().unwrap();
+        offset_faces(&b, &o, &walls, d).unwrap_or_else(|e| panic!("{d}: {e:?}"));
+        sound(&b, d, "walls");
+        assert_eq!(b.counts().unwrap(), counts, "{d}");
+        // above every floor, 2 to 4 up, the two bodies are one solid
+        let above = |body: Body| {
+            let base = make_box([-50.0, -50.0, -5.0], [100.0, 100.0, 10.0]).unwrap();
+            crate::boolean::boolean(body, base, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        let (moved, thicker) = (above(b), above(cup(3.0 + d)));
+        let slack = (moved.tolerance().unwrap() + thicker.tolerance().unwrap()) * 7200.0;
+        let (got, want) = (volume(&moved), volume(&thicker));
+        assert!(
+            (got - want).abs() <= slack + 1e-9 * want,
+            "{d}: {got} vs {want} within {slack}"
+        );
+    }
+}
+
+/// The walls of [`two_smooth_leaning_walls_of_a_shell_move_together_to_the_thicker_shell`], each
+/// one Bezier span round, drawn out straight at a draft and lofted. Where such a wall meets the
+/// flat floor or rim, its extension past its end is far steeper along the edge than across it, and
+/// the meeting there was not proved however short the piece of the edge (`ReachUncertified`).
+#[test]
+fn smooth_drafted_and_bulging_walls_of_a_shell_move_together_to_the_thicker_shell() {
+    all_fixes();
+    let section = |size: f64, z: f64| {
+        [
+            [[30., 0.], [30., 25.], [0., 30.], [-30., 25.], [-30., 0.]],
+            [[-30., 0.], [-30., -18.], [0., -20.], [30., -18.], [30., 0.]],
+        ]
+        .map(|points| crate::sweep::Curve::Nurbs {
+            degree: 4,
+            points: points
+                .iter()
+                .map(|p| [size * p[0], size * p[1], z, 1.0])
+                .collect(),
+            knots: [[0.0; 5], [1.0; 5]].concat(),
+        })
+        .to_vec()
+    };
+    // (into the cavity by a little, the walls grow at the floor or the rim; out of it they are cut)
+    for (draft, distances) in [
+        (15.0_f64, [0.2, -1.0]),
+        (-15.0, [1.0, -0.2]),
+        (2.0, [1.0, 0.2]),
+    ] {
+        moves_to_the_thicker_shell(2, &distances, || {
+            crate::sweep::extrude(
+                &section(1.0, 0.0),
+                [0.0, 0.0, 1.0],
+                20.0,
+                draft * (PI / 180.0),
+                crate::sweep::DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        });
+    }
+    moves_to_the_thicker_shell(2, &[1.0, 0.2], || {
+        let sections = [section(0.7, 0.0), section(0.95, 10.0), section(1.0, 20.0)];
+        crate::sweep::loft(&sections, 2, true).unwrap()
+    });
+}
+
+/// The two halves of an oval outline and of one with a point and a cleft on the line between its
+/// halves, at `size` and height `z`.
+fn oval_and_pointed_halves(pointed: bool, size: f64, z: f64) -> Vec<crate::sweep::Curve> {
+    let halves = if pointed {
+        [
+            [[0., 20.], [-25., 35.], [-45., 0.], [-25., -30.], [0., -30.]],
+            [[0., -30.], [25., -30.], [45., 0.], [25., 35.], [0., 20.]],
+        ]
+    } else {
+        [
+            [[30., 0.], [30., 25.], [0., 30.], [-30., 25.], [-30., 0.]],
+            [[-30., 0.], [-30., -18.], [0., -20.], [30., -18.], [30., 0.]],
+        ]
+    };
+    halves
+        .map(|points| crate::sweep::Curve::Nurbs {
+            degree: 4,
+            points: points
+                .iter()
+                .map(|p| [size * p[0], size * p[1], z, 1.0])
+                .collect(),
+            knots: [[0.0; 5], [1.0; 5]].concat(),
+        })
+        .to_vec()
+}
+
+/// A cup whose walls lean out to half its height and back in above it: a lower and an upper wall
+/// on each side meet at a shallow crease, so four curved walls meet at each corner of it and no
+/// flat face is there. All four move together to the thicker shell, also where the two sides meet
+/// at a sharp point. (No corner of three curved walls was proved: `ReachUncertified`.)
+#[test]
+fn walls_that_meet_at_a_crease_round_a_shell_move_together_to_the_thicker_shell() {
+    all_fixes();
+    for (pointed, distances) in [(false, [1.0, -0.2]), (true, [0.2, -1.0])] {
+        moves_to_the_thicker_shell(4, &distances, || {
+            let half = |from: (f64, f64), to: (f64, f64)| {
+                let sections = [from, to].map(|(s, z)| oval_and_pointed_halves(pointed, s, z));
+                crate::sweep::loft(&sections, 1, true).unwrap()
+            };
+            crate::boolean::boolean(
+                half((0.98, 0.0), (1.0, 10.0)),
+                half((1.0, 10.0), (0.98, 20.0)),
+                crate::BooleanOp::Union,
+            )
+            .unwrap()
+            .unwrap()
+        });
+    }
+}
+
+/// A dome lofted through an outline at `cap` (12 below z = 0), 0.85 (4 up) and full size (20 up),
+/// what is above z = 0 of it ([`oval_and_pointed_halves`]).
+fn top_of_a_dome(pointed: bool, cap: f64) -> Body {
+    above_the_floor(dome_through(
+        pointed,
+        [(cap, -12.0), (0.85, 4.0), (1.0, 20.0)],
+    ))
+}
+
+/// The solid lofted through an outline at three sizes and heights ([`oval_and_pointed_halves`]).
+fn dome_through(pointed: bool, sections: [(f64, f64); 3]) -> Body {
+    let sections = sections.map(|(s, z)| oval_and_pointed_halves(pointed, s, z));
+    crate::sweep::loft(&sections, 2, true).unwrap()
+}
+
+/// What is above z = 0 of `body`.
+fn above_the_floor(body: Body) -> Body {
+    let above = make_box([-80.0, -80.0, 0.0], [160.0, 160.0, 90.0]).unwrap();
+    crate::boolean::boolean(body, above, crate::BooleanOp::Intersect)
+        .unwrap()
+        .unwrap()
+}
+
+/// A cup cut from a dome that runs on well below its floor and closes there to a cap smaller than
+/// the walls are moved. The walls' own surface folds over itself down there, and their edges were
+/// carried on to it: the new faces were said to have parted along a smooth edge
+/// (`LooseTangentEdge`), though they meet everywhere on the cup.
+#[test]
+fn walls_of_a_dome_that_runs_on_below_a_shell_move_together_to_the_thicker_shell() {
+    all_fixes();
+    moves_to_the_thicker_shell(2, &[0.2, 1.0], || top_of_a_dome(false, 0.12));
+}
+
+/// The dome of
+/// [`walls_of_a_dome_that_runs_on_below_a_shell_move_together_to_the_thicker_shell`] with a sharp
+/// point and a cleft: the two walls' crossing there was traced down to where they fold, failed,
+/// and left the old edge behind (`LoopGapUncertified`). A shell as thick as the moved walls fails
+/// so itself, so the moved walls are held to what an offset is: `3 + d` from the outer walls,
+/// which stay.
+#[test]
+fn walls_of_a_pointed_dome_move_together_to_their_distance_from_the_outer_walls() {
+    pointed_dome_walls_move_by(2.5);
+}
+
+/// Wider pointed domes, their walls moved nearly three and four times as far as they were thick.
+/// The two walls' crossing at the cleft was looked for again over nearly the whole of both walls,
+/// where they fold, and left the old edge behind (`LoopGapUncertified`); farther still, the smooth
+/// edge at the point was followed to where they fold (`LooseTangentEdge`).
+#[test]
+fn walls_of_a_pointed_dome_move_together_far_into_the_cavity() {
+    all_fixes();
+    let dome = || {
+        above_the_floor(dome_through(
+            true,
+            [(0.75, -20.0), (1.35, 4.0), (1.5, 24.0)],
+        ))
+    };
+    for d in [8.0, 12.0] {
+        walls_move_to_their_distance(&dome(), 23.0, 2, d, [14.0, 16.0, 18.0]);
+    }
+}
+
+/// A pointed cup of two rows of walls, leaning out below and in above, smooth at the point and
+/// creased between the rows. Where the smooth edge meets the crease, the two walls beside it touch:
+/// their corner is where the edge they touch along crosses the third wall, 2 from the old one, and
+/// not the crossing of all three 41 away (`LooseTangentEdge`).
+#[test]
+fn two_rows_of_walls_round_a_pointed_cup_move_together_to_their_distance() {
+    all_fixes();
+    let cup = || {
+        let below = dome_through(true, [(0.5, -14.0), (0.9, 2.0), (1.0, 14.0)]);
+        let above = dome_through(true, [(1.0, 14.0), (0.97, 22.0), (0.9, 30.0)]);
+        let both = crate::boolean::boolean(below, above, crate::BooleanOp::Union);
+        above_the_floor(both.unwrap().unwrap())
+    };
+    for d in [2.0, 3.0] {
+        walls_move_to_their_distance(&cup(), 29.0, 4, d, [10.0, 19.0, 22.0]);
+    }
+}
+
+/// A revolved spline wall that dips 0.016 below the end beside it and rises again to a crest, moved
+/// in by 0.9, meets that end's plane twice: at the edge and past the crest. It keeps its crest or is
+/// refused; built past the edge's meeting the volume is off by over 100. The right one is half the
+/// turn times the integral of the radius squared along the spline's normal offset, from the crossing
+/// at the edge (the engine's `a_spline_wall_the_end_meets_twice_keeps_its_lip`).
+#[test]
+#[allow(clippy::disallowed_methods)] // the face's pick, not ops geometry
+fn a_dipping_wall_is_not_built_to_the_far_meeting_with_its_end() {
+    use crate::sweep::{revolve, Curve};
+    all_fixes();
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], 0.0, a[1]],
+        end: [b[0], 0.0, b[1]],
+    };
+    let points = [[10.0, 0.0], [13.0, -0.4], [13.5, 7.0], [18.0, -10.0]];
+    let profile = [
+        Curve::Nurbs {
+            degree: 3,
+            points: points.map(|[r, z]| [r, 0.0, z, 1.0]).to_vec(),
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        },
+        line([18.0, -10.0], [0.0, -10.0]),
+        line([0.0, -10.0], [0.0, 0.0]),
+        line([0.0, 0.0], [10.0, 0.0]),
+    ];
+    let turn = 219.17 * PI / 180.0;
+    let made = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], turn, true).unwrap();
+    // the spline's middle, half way round
+    let (r, z, half) = (13.4375, 1.225, 0.5 * turn);
+    // as built, and read back from its record, where the wall is a net
+    let read = through_its_record(&made);
+    for b in [made, read] {
+        let o = order(&b);
+        let wall = through(&b, &o, [r * det::cos(half), r * det::sin(half), z]);
+        let moved = offset_faces(&b, &o, &[wall], -0.9);
+        if moved.is_ok() {
+            let measured = volume(&b);
+            assert!((measured - 4495.140).abs() < 1e-2, "{measured}");
+        }
+    }
+}
+
+/// Moves the inner walls of the pointed dome's shell by `d` and holds them to `3 + d` from the
+/// outer ones.
+fn pointed_dome_walls_move_by(d: f64) {
+    all_fixes();
+    walls_move_to_their_distance(&top_of_a_dome(true, 0.5), 19.0, 2, d, [6.0, 9.0, 12.0]);
+}
+
+/// Shells `b` 3 mm open at its top (the face above `open`), moves its `count` inner walls by `d` and
+/// holds them, at each of `heights`, to `3 + d` from the outer ones.
+fn walls_move_to_their_distance(b: &Body, open: f64, count: usize, d: f64, heights: [f64; 3]) {
+    let o = order(b);
+    let top = face(b, &o, |bx| bx.min().z > open);
+    shell(b, &o, &[top], -3.0).unwrap();
+    let o = order(b);
+    let walls = inner_walls(b, &o, count);
+    let counts = b.counts().unwrap();
+    offset_faces(b, &o, &walls, d).unwrap_or_else(|e| panic!("{d}: {e:?}"));
+    assert!(b.is_manifold_solid().unwrap());
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "{}", report.text);
+    assert_eq!(b.counts().unwrap(), counts);
+    let o = order(b);
+    let walls = inner_walls(b, &o, count);
+    let outer: Vec<usize> = {
+        let (k, brep) = (Kernel::default(), b.lock());
+        (0..o.faces.len())
+            .filter(|i| !walls.contains(i))
+            .filter(|&i| {
+                let bx = face_bounding_box(&k, &brep, o.faces[i], true).unwrap();
+                bx.max().z - bx.min().z > 5.0
+            })
+            .collect()
+    };
+    assert_eq!(outer.len(), count, "{outer:?}");
+    let nearest = |faces: &[usize], p: [f64; 3]| {
+        faces
+            .iter()
+            .filter_map(|&f| b.face_distances(&o, f, &[p]).unwrap()[0])
+            .fold(f64::INFINITY, f64::min)
+    };
+    let tol = b.tolerance().unwrap();
+    // from the middle of the cavity out to the moved wall, round the cup and up it, off the rim,
+    // the cleft and the point, where the nearest outer point can lie past an edge
+    for z in heights {
+        // (a direction by the tangent of half its angle: about -60, -35, -10, 15, 40, 140, 165,
+        // 190, 215 and 240 degrees)
+        for t in [
+            -0.58_f64, -0.32, -0.09, 0.13, 0.36, 2.75, 7.6, -11.4, -3.2, -1.73,
+        ] {
+            let (x, y) = ((1.0 - t * t) / (1.0 + t * t), 2.0 * t / (1.0 + t * t));
+            let mut r = 0.0;
+            let mut p = [0.0, 0.0, z];
+            for _ in 0..2000 {
+                let gap = nearest(&walls, p);
+                if gap < 1e-7 {
+                    break;
+                }
+                r += gap;
+                p = [r * x, r * y, z];
+            }
+            assert!(nearest(&walls, p) < 1e-6, "{x}, {y} at {z}: not on a wall");
+            let off = nearest(&outer, p);
+            assert!(
+                (off - (3.0 + d)).abs() <= 2.0 * tol,
+                "{x}, {y} at {z}: {off}"
+            );
+        }
+    }
+}
+
 /// The turned section `r = a + √(b² - z²)` from height `z0` to `z1`, as a volume.
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn turned_arc(a: f64, b: f64, z0: f64, z1: f64) -> f64 {

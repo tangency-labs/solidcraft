@@ -293,7 +293,7 @@ use thread_corner::ThreadCornerEnd;
 mod thread_separator;
 mod whole_conics;
 
-use crate::blend::fillet_section::interval::Ivl;
+use crate::blend::fillet_section::interval::{round_down, round_up, Ivl};
 use crate::blend::fillet_standard_solver::p1::CircularCrossSectionFsg;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::p2::{Curve, CurveKind};
@@ -310,6 +310,7 @@ use crate::geom::context::MarkType;
 use crate::geom::expansion as exact;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::point_project_to_plane;
 use crate::geom::geom_utility::p2::{circle_plane_intersect, ContinuityType, CurveIntersection};
 use crate::geom::global_solver::{ObjectZoneTol, SolutionRequested, SolverOperation};
@@ -335,6 +336,7 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::{gamma, NOW, NOZ};
 use crate::nurbs::nurbs_crv::is_clamped;
 use crate::query::brep::BrepFaceServices;
+use crate::query::curve_surface_gap::OffsetBoxes;
 use crate::query::distance_bound::bspline_curve_distance_lower_bound;
 use crate::query::edge::ClosestPoint;
 use crate::query::seam_bound::{curve_b_spline, seam_angle_enclosure};
@@ -358,6 +360,7 @@ use crate::topology::face::p3::create_uv_trim_curves;
 use crate::topology::proto_topology::ProtoGeometry;
 use crate::topology::{Brep, EdgeId, FaceId, VertexId};
 use solidcore_kernel::Beside;
+use std::collections::BTreeSet;
 
 #[cfg(test)]
 use crate::curve::joint_copies::joint_knot_tolerance;
@@ -1051,6 +1054,19 @@ pub trait OffsetExecutive<O> {
     /// local operation (`SmBrep::LocalOperation`); `false` unless the adapter says so.
     fn is_local_operation(&self) -> bool {
         false
+    }
+    /// Not upstream: in a local operation, the farthest from the edges and corners of offset
+    /// face `face` that its new surface meets a neighbour's (`reach::local_extension_reach`);
+    /// `None` (no bound known) unless the adapter says so.
+    fn meeting_reach(&self, face: O) -> Result<Option<f64>> {
+        let _ = face;
+        Ok(None)
+    }
+    /// Not upstream: in a local operation, the farthest from original edge `edge` that its new
+    /// curve runs and ends; `None` (no bound known) unless the adapter says so.
+    fn edge_meeting_reach(&self, edge: O) -> Result<Option<f64>> {
+        let _ = edge;
+        Ok(None)
     }
     /// Not upstream (solidcraft#39008): whether this is a local operation in which a direction
     /// before the move and the one that corresponds to it after are never opposite, so that
@@ -11462,6 +11478,16 @@ impl OffsetGeometryCreation {
     /// interval; the three curves are trimmed to it and become the offset edge uses'
     /// geometry (`ReplaceEdgeCurves`).
     ///
+    /// Not upstream: in a local operation the lifted edge may drop too far from the other
+    /// surface ([`OffsetFailure::LooseTangentEdge`]), or not at all, the copy of the original UV
+    /// curve in its place ending short of the new edge. It is then extended once more, only as
+    /// far as its faces' new surfaces are proved to meet their neighbours'
+    /// ([`OffsetExecutive::meeting_reach`]), which is where it can end, and held to the same
+    /// checks. The whole surface may run on far past that, to where it bends tighter than it was
+    /// moved and folds over itself (a dome's wall far below the floor the face ends on): the drop
+    /// lands on the wrong sheet there, or its trace stalls. Where that fails too, the first
+    /// failure stands. (Nothing of the edge is replaced before either.)
+    ///
     /// # Errors
     ///
     /// `SM_ERR` when no trim interval is found or the second UV curve is missing;
@@ -11483,7 +11509,59 @@ impl OffsetGeometryCreation {
         other_offset_edgeuse: Option<O>,
         mark: MarkType,
     ) -> Result<()> {
+        let extend = |brep: &mut _, executive: &mut _, reach, undropped: &mut bool| {
+            self.extend_trim_edges_within(
+                k,
+                brep,
+                executive,
+                [Some(edgeuse), other_edgeuse],
+                [offset_edgeuse, other_offset_edgeuse],
+                mark,
+                reach,
+                undropped,
+            )
+        };
+        let mut undropped = false;
+        match extend(brep, executive, None, &mut undropped) {
+            Err(first) if undropped || is_loose_tangent_edge(&first) => {
+                // (the edge's new ends are on both new faces, so within the reach of either)
+                let mut reach: Option<f64> = None;
+                for off in [offset_edgeuse, other_offset_edgeuse].into_iter().flatten() {
+                    if let Some(face) = brep.edgeuse_face(off)? {
+                        if let Some(margin) = executive.meeting_reach(face)? {
+                            reach = Some(reach.map_or(margin, |r| r.min(margin)));
+                        }
+                    }
+                }
+                match reach {
+                    Some(reach) => {
+                        ignore_soft(extend(brep, executive, Some(reach), &mut false))?.ok_or(first)
+                    }
+                    None => Err(first),
+                }
+            }
+            extended => extended,
+        }
+    }
+
+    /// [`Self::extend_trim_edges`] of the edge uses `[edgeuse, other_edgeuse]` and their offset
+    /// ones, the edge extended over its whole new surface or, with a `reach`, only
+    /// [`within_reach`] of its old ends. `undropped`: set where it fails for the lifted edge's
+    /// drop onto the other surface: it gave no curve, and the copy in its place ends short.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn extend_trim_edges_within<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        [edgeuse, other_edgeuse]: [Option<O>; 2],
+        [offset_edgeuse, other_offset_edgeuse]: [Option<O>; 2],
+        mark: MarkType,
+        reach: Option<f64>,
+        undropped: &mut bool,
+    ) -> Result<()> {
         // locals
+        let edgeuse = edgeuse.ok_or(dangling("null edge use"))?;
         let mut uv_curve = brep
             .edgeuse_uv_trim_curve(edgeuse)?
             .ok_or(dangling("edge use without UV trim curve"))?;
@@ -11645,6 +11723,30 @@ impl OffsetGeometryCreation {
             ivl.evaluate(0.5),
             &ext_domain,
         )?;
+        let trim_extended = match reach {
+            Some(reach) => {
+                let used = if use_rad_uv {
+                    brep.edgeuse_radial(edgeuse)?
+                } else {
+                    Some(edgeuse)
+                };
+                let face = brep
+                    .edgeuse_face(used.ok_or(dangling("edge use without radial"))?)?
+                    .ok_or(dangling("edge use without face"))?;
+                let old = brep
+                    .face_surface(face)?
+                    .ok_or(dangling("face without surface"))?;
+                within_reach(
+                    k,
+                    &ext_curve,
+                    [surface_of(brep, ext_surf_h)?, surface_of(brep, old)?],
+                    &ivl,
+                    &trim_extended,
+                    reach,
+                )?
+            }
+            None => trim_extended,
+        };
         // Not upstream (#21743): the piece holds the original curve's midpoint and runs
         // between two crossings of the domain's boundary (or to the curve's ends), so it lies
         // wholly inside the domain or wholly outside it, as that midpoint does (a piece just
@@ -11958,6 +12060,8 @@ impl OffsetGeometryCreation {
         if let Some(other) = other_uv_h {
             curves_to_trim.push(curve_of(brep, other)?);
         }
+        // (until the three are cut)
+        *undropped = extended == Some(true);
         let ti = crate::surface::surface::exact_pieces::common_trim_interval(
             k,
             &curves_to_trim,
@@ -11974,6 +12078,7 @@ impl OffsetGeometryCreation {
                 .ok_or(dangling("curve handle cannot be resolved"))?;
             crate::surface::surface::exact_pieces::trim_unsnapped(k, c, ti, OP_EXTEND)?;
         }
+        *undropped = false;
 
         let lifted_copy = curve_of(brep, lifted_h)?.copy(k)?;
         let lifted_copy_h = store_curve(brep, lifted_copy)?;
@@ -12292,8 +12397,8 @@ impl OffsetGeometryCreation {
             _ => None,
         };
 
-        let (ext_surface1, domain1) = executive.get_create_extended_surface(k, brep, surf1)?;
-        let (ext_surface2, domain2) = executive.get_create_extended_surface(k, brep, surf2)?;
+        let (ext_surface1, mut domain1) = executive.get_create_extended_surface(k, brep, surf1)?;
+        let (ext_surface2, mut domain2) = executive.get_create_extended_surface(k, brep, surf2)?;
 
         // locals for surf/surf intersection
         let ssi_tol = brep.brep_tolerance(edge)? / 4.0;
@@ -12376,9 +12481,10 @@ impl OffsetGeometryCreation {
             _ => None,
         };
         let from_ahead = made.is_some();
-        let mut ssi = match made {
-            Some(ssi) => ssi,
-            None => mate_intersection(
+        let mut ssi = if let Some(ssi) = made {
+            ssi
+        } else {
+            let whole = mate_intersection(
                 k,
                 &mut OffsetSurfaceSolveContext(brep),
                 [Some(ext_surface1), Some(ext_surface2)],
@@ -12386,7 +12492,45 @@ impl OffsetGeometryCreation {
                 [&domain1, &domain2],
                 [march_tol, ssi_tol],
                 section,
-            )?,
+            );
+            // Not upstream: the trace runs over the whole of both surfaces, and in a local
+            // operation it can fail far from the edge, where one of them folds over itself
+            // (see `extend_trim_edges`). The new edge is within the faces' reach of the old
+            // one: there, it is looked for once more.
+            let near = match &whole {
+                Err(e) if is_failed_trace(e) => [
+                    near_edge(
+                        k,
+                        brep,
+                        executive,
+                        [offset_edgeuse, edgeuse],
+                        (&s1, &domain1),
+                    )?,
+                    near_edge(
+                        k,
+                        brep,
+                        executive,
+                        [other_offset_edgeuse, other_edgeuse],
+                        (other, &domain2),
+                    )?,
+                ],
+                _ => [None, None],
+            };
+            if near.iter().any(Option::is_some) {
+                let [near1, near2] = near;
+                (domain1, domain2) = (near1.unwrap_or(domain1), near2.unwrap_or(domain2));
+                mate_intersection(
+                    k,
+                    &mut OffsetSurfaceSolveContext(brep),
+                    [Some(ext_surface1), Some(ext_surface2)],
+                    [&s1, other],
+                    [&domain1, &domain2],
+                    [march_tol, ssi_tol],
+                    None,
+                )?
+            } else {
+                whole?
+            }
         };
 
         // Not upstream (WR-495; tangency-labs/smlib@fddc366 and @98ab1b0, #1453/#1130):
@@ -15232,6 +15376,259 @@ enum PieceInDomain {
     Undecided,
 }
 
+/// The steps, to the length of the edge itself, in which [`within_reach`] follows its extension.
+const REACH_STEPS: f64 = 64.0;
+/// The halvings of one of those steps in which it finds where the surface folds: to a millionth of it.
+const FOLD_HALVINGS: u32 = 20;
+/// The part of the last step's normal up to which a normal counts as none, as at a fold: the
+/// evaluation steps off a point without one by some 5e-12 of the parameter and gives the normal there.
+/// Less than what the halvings leave before a fold (2^-20 of a step's).
+const NO_NORMAL: f64 = 1e-7;
+
+/// The part of `whole`, the interval of an edge's extended UV curve `curve` in the domain of
+/// `surface`, that may hold the edge's new ends. A new end is within `reach` of the old corner, an
+/// end of `own` on the face's `old` surface. The extension is followed from there until it is farther
+/// than that, and is never cut inside `own`. It is not followed past where `surface` folds over
+/// itself either: no face runs on over a fold of its surface, and beyond one the extension turns back
+/// towards the corner. It ends just before a fold met there, and where the fold is at the corner itself
+/// there is no extension: one within the knot tolerance of the old end would be a span too short to
+/// keep. It only says where the ends are looked for: nothing is proved of it or needs to be. Folds
+/// nearer each other than the steps can stay in it, and the search then meets them as it does on the
+/// whole extension.
+///
+/// # Errors
+///
+/// The evaluations', and a cancel.
+fn within_reach(
+    k: &Kernel,
+    curve: &Curve,
+    [surface, old]: [&Surface; 2],
+    own: &Extent1d,
+    whole: &Extent1d,
+    reach: f64,
+) -> Result<Extent1d> {
+    let (surface, old) = (surface.clone_for_evaluation()?, old.clone_for_evaluation()?);
+    // the point, and the normal its partials give, which turns over where the surface folds
+    let at = |t: f64| -> Result<(Point3, Vec3)> {
+        let uv = curve.evaluate_point(k, t)?;
+        let d = surface.evaluate(k, Point2::new(uv.x, uv.y), 1, 1, EvaluateFlags::default())?;
+        let part = |i: usize, j: usize| {
+            let found = d.get(i).and_then(|row| row.get(j)).copied();
+            found.ok_or(dangling("a surface without partials"))
+        };
+        Ok((part(0, 0)?, part(1, 0)?.cross(part(0, 1)?)))
+    };
+    let step = own.length() / REACH_STEPS;
+    let tiny = EFF_ZERO_PARAM * (1.0 + own.max_dimension());
+    let follow = |from: f64, to: f64| -> Result<f64> {
+        let ((start, mut normal), count) = (at(from)?, ((to - from) / step).abs());
+        let uv = curve.evaluate_point(k, from)?;
+        let corner = old.evaluate_point(k, Point2::new(uv.x, uv.y))?;
+        // (the old end as moved is itself no farther than what moved it)
+        let reach = reach.max(start.distance(corner));
+        let step = step.copysign(to - from);
+        let (mut steps, mut before) = (1.0, from);
+        // (the extension is ten lengths at most, and a NaN count is that many)
+        while steps < count.min(10.0 * REACH_STEPS) {
+            k.check_cancelled(OP_EXTEND)?;
+            let t = from + steps * step;
+            let (point, next) = at(t)?;
+            if next.dot(normal) < 0.0 {
+                // it folds between the two: halved down to there, on the side it came from
+                let mut past = t;
+                for _ in 0..FOLD_HALVINGS {
+                    k.check_cancelled(OP_EXTEND)?;
+                    let middle = 0.5 * (before + past);
+                    if at(middle)?.1.dot(normal) > NO_NORMAL * normal.dot(normal) {
+                        before = middle;
+                    } else {
+                        past = middle;
+                    }
+                }
+                return Ok(if (before - from).abs() > tiny {
+                    before
+                } else {
+                    from
+                });
+            }
+            if point.distance(corner) > reach {
+                return Ok(t);
+            }
+            // (at the fold itself there is no normal: the next one is held against the last)
+            if next.length() > NO_NORMAL * normal.length() {
+                (normal, before) = (next, t);
+            }
+            steps += 1.0;
+        }
+        Ok(to)
+    };
+    let min = follow(own.min(), whole.min().min(own.min()))?;
+    let max = follow(own.max(), whole.max().max(own.max()))?;
+    Ok(Extent1d::from_min_max(
+        min.max(whole.min()),
+        max.min(whole.max()),
+    ))
+}
+
+/// Whether `e` is a surface intersection's failure to trace a curve (not a refusal of the
+/// curves it found, an unported callee or a cancelled run).
+fn is_failed_trace(e: &SolidError) -> bool {
+    matches!(e.failure().map(|f| &f.reason), Some(Reason::Intersect(_))) && !e.is_defect()
+}
+
+/// The pieces of an edge and of its trim, and the cells of the domain each way, with which
+/// [`near_box`] proves where the new edge is.
+const NEAR_PIECES: u32 = 32;
+const NEAR_CELLS: u32 = 64;
+
+/// The part of `domain`, that of a face's new surface `surface` as extended, that holds the new
+/// curve of an edge ([`near_box`]), whose own reach ([`OffsetExecutive::edge_meeting_reach`]) says
+/// how far from the edge that curve and its ends are at most. `uses` are the edge's use of the new
+/// face and of the original one, whose trim is in the same parameters. `None` where the edge has no
+/// reach, no trim or no certified box, and where no smaller part is proved to hold the curve: the
+/// domain is then searched whole.
+///
+/// # Errors
+///
+/// Those of the boxes and of the trim's lookup.
+fn near_edge<O: ClassObject + SolutionObject>(
+    k: &Kernel,
+    brep: &impl OffsetBrep<O>,
+    executive: &impl OffsetExecutive<O>,
+    uses: [O; 2],
+    (surface, domain): (&Surface, &Extent2d),
+) -> Result<Option<Extent2d>> {
+    let [_, original] = uses;
+    let Some(edge) = brep.edgeuse_edge(original)? else {
+        return Ok(None);
+    };
+    let Some(reach) = executive.edge_meeting_reach(edge)? else {
+        return Ok(None);
+    };
+    let mut trim = None;
+    for u in uses {
+        if trim.is_none() {
+            trim = brep.edgeuse_uv_trim_curve(u)?;
+        }
+    }
+    let (Some(trim), Some(curve)) = (trim, brep.edge_curve(edge)?) else {
+        return Ok(None);
+    };
+    near_box(
+        k,
+        (surface, domain),
+        curve_of(brep, trim)?,
+        (curve_of(brep, curve)?, &brep.edge_interval(edge)?),
+        reach,
+    )
+}
+
+/// The part of `domain` that the meeting on `surface` of an edge being moved cannot leave, where
+/// it stays within `reach` of `edge` all the way: the box of the cells of `domain` it can get to
+/// from those the old `trim` runs through, over cells not proved farther than `reach` from every
+/// point of the edge. Each point of the edge moves on from the trim without a jump, so none gets
+/// past cells that are all proved that far, also where the surface beyond them turns back to
+/// the edge. `None` without a certified box of the trim or the edge, and where that part is the whole
+/// domain.
+///
+/// # Errors
+///
+/// Those of the boxes.
+fn near_box(
+    k: &Kernel,
+    (surface, domain): (&Surface, &Extent2d),
+    trim: &Curve,
+    (edge, interval): (&Curve, &Extent1d),
+    reach: f64,
+) -> Result<Option<Extent2d>> {
+    let boxes = |curve: &Curve, over: &Extent1d| -> Result<Option<Vec<Extent3d>>> {
+        let at = |i: u32| over.evaluate(f64::from(i) / f64::from(NEAR_PIECES));
+        let held = (0..NEAR_PIECES)
+            .map(|i| curve.certified_bounding_box(k, &Extent1d::from_min_max(at(i), at(i + 1))))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(held.into_iter().collect())
+    };
+    let (Some(trim), Some(edge)) = (
+        boxes(trim, &trim.natural_interval())?,
+        boxes(edge, interval)?,
+    ) else {
+        return Ok(None);
+    };
+    let (lo, hi) = (domain.min(), domain.max());
+    let line = |i: u32, lo: f64, hi: f64| {
+        if i == NEAR_CELLS {
+            hi
+        } else {
+            lo + (hi - lo) * (f64::from(i) / f64::from(NEAR_CELLS))
+        }
+    };
+    let cells = |[i0, i1, j0, j1]: [u32; 4]| {
+        Extent2d::from_bounds(
+            line(i0, lo.x, hi.x),
+            line(j0, lo.y, hi.y),
+            line(i1, lo.x, hi.x),
+            line(j1, lo.y, hi.y),
+        )
+    };
+    let on_trim = |cell: &Extent2d| {
+        trim.iter().any(|b| {
+            b.min().x <= cell.u_max()
+                && b.max().x >= cell.u_min()
+                && b.min().y <= cell.v_max()
+                && b.max().y >= cell.v_min()
+        })
+    };
+    let mut work: Vec<(u32, u32)> = (0..NEAR_CELLS)
+        .flat_map(|i| (0..NEAR_CELLS).map(move |j| (i, j)))
+        .filter(|&(i, j)| on_trim(&cells([i, i + 1, j, j + 1])))
+        .collect();
+    let offset = OffsetBoxes::of(k, surface)?;
+    let mut seen: BTreeSet<(u32, u32)> = work.iter().copied().collect();
+    let mut kept: Option<[u32; 4]> = None;
+    while let Some((i, j)) = work.pop() {
+        k.check_cancelled(OP_MATE)?;
+        let cell = cells([i, i + 1, j, j + 1]);
+        let held = match &offset {
+            Some(boxes) => boxes.over(k, &cell)?,
+            None => surface.certified_bounding_box(k, &cell)?,
+        };
+        let far = held.is_some_and(|b| edge.iter().all(|e| proved_farther(&b, e, reach)));
+        if far && !on_trim(&cell) {
+            continue;
+        }
+        let [i0, i1, j0, j1] = kept.unwrap_or([i, i + 1, j, j + 1]);
+        kept = Some([i0.min(i), i1.max(i + 1), j0.min(j), j1.max(j + 1)]);
+        // (the cells at its corners too: a curve can run through one)
+        for i in i.saturating_sub(1)..=(i + 1).min(NEAR_CELLS - 1) {
+            for j in j.saturating_sub(1)..=(j + 1).min(NEAR_CELLS - 1) {
+                if seen.insert((i, j)) {
+                    work.push((i, j));
+                }
+            }
+        }
+    }
+    Ok(kept
+        .filter(|&kept| kept != [0, NEAR_CELLS, 0, NEAR_CELLS])
+        .map(cells))
+}
+
+/// Whether every point of `a` is proved farther than `reach` from every point of `b`: the distance
+/// between the boxes is rounded down at each step. [`Extent3d::min_distance`] rounds to nearest, so
+/// it can be above a reach the exact distance is within. `false` where a side is unbounded.
+fn proved_farther(a: &Extent3d, b: &Extent3d, reach: f64) -> bool {
+    let (gap, other) = (a.min() - b.max(), b.min() - a.max());
+    let squared = |gap: f64, other: f64| {
+        let gap = round_down(gap.max(other)).max(0.0);
+        round_down(gap * gap)
+    };
+    let [x, y, z] = [
+        squared(gap.x, other.x),
+        squared(gap.y, other.y),
+        squared(gap.z, other.z),
+    ];
+    round_down(round_down(x + y) + z) > round_up(reach * reach)
+}
+
 /// The deepest halving of one Bezier segment by [`uv_piece_in_domain`].
 const PIECE_SPLIT_DEPTH: u32 = 40;
 /// The most Bezier segments [`uv_piece_in_domain`] looks at.
@@ -15447,6 +15844,182 @@ mod tests {
     use super::*;
     use crate::kernel::ContactReadings;
     use crate::nurbs::math::CPoint;
+
+    /// [`within_reach`] ends an edge's extension before the surface folds over itself: on
+    /// `(u, v^2, 0)` along `u = 0`, from `v` = 129/128 down, the normal turns over at `v = 0`,
+    /// which the steps of 1/64 pass between two of them, or (from 1) land on. From 2e-8, a fold at
+    /// the corner within the knot tolerance, there is no extension. A cancel stops the search.
+    #[test]
+    fn an_extension_ends_before_its_surface_folds() {
+        let mut k = Kernel::default();
+        let (a, b) = (-1.0, 257.0 / 128.0);
+        // v^2 over [a, b] as one quadratic patch
+        let net = [-1.0, 1.0].map(|x| {
+            [a * a, a * b, b * b]
+                .map(|y| CPoint::new(x, y, 0.0, NOW))
+                .to_vec()
+        });
+        let surface = Surface::from(
+            BSplineSurface::from_data(
+                1,
+                2,
+                1,
+                2,
+                3,
+                5,
+                &net,
+                &[-1.0, -1.0, 1.0, 1.0],
+                &[a, a, a, b, b, b],
+            )
+            .unwrap(),
+        );
+        let whole = Extent1d::from_min_max(a, b);
+        let mut along =
+            BSplineCurve::create_line_segment(2, Vec3::new(0.0, a, 0.0), Vec3::new(0.0, b, 0.0))
+                .unwrap();
+        along.edit_parameterization(&whole).unwrap();
+        let along = Curve::from(along);
+        for own in [
+            Extent1d::from_min_max(129.0 / 128.0, 257.0 / 128.0),
+            Extent1d::from_min_max(1.0, 2.0),
+        ] {
+            let kept = within_reach(&k, &along, [&surface, &surface], &own, &whole, 2.0).unwrap();
+            assert!(kept.min() > 0.0 && kept.min() < 1e-6, "{kept:?}");
+            assert_eq!(kept.max(), whole.max());
+        }
+        let own = Extent1d::from_min_max(2e-8, 1.0);
+        let kept = within_reach(&k, &along, [&surface, &surface], &own, &whole, 2.0).unwrap();
+        assert_eq!(kept.min(), own.min());
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        k.set_cancel_token(token);
+        let stopped = within_reach(&k, &along, [&surface, &surface], &own, &whole, 2.0);
+        assert!(matches!(stopped, Err(SolidError::Cancelled { .. })));
+    }
+
+    /// Two points 0.772 and 0.367 apart in two directions are, exactly, no farther apart than the
+    /// reach here, though their distance rounded to nearest is above it: they are not proved
+    /// farther, whichever directions they are and either way round. A reach shorter by 1e-14 is
+    /// proved too short, and boxes that overlap are never apart.
+    #[test]
+    fn a_box_just_within_reach_is_not_proved_farther() {
+        let reach = 0.854_794_127_261_061_6;
+        let at = |x, y, z| Extent3d::from_points(Point3::new(x, y, z), Point3::new(x, y, z));
+        let origin = at(0.0, 0.0, 0.0);
+        for other in [
+            at(0.772, 0.367, 0.0),
+            at(0.0, -0.772, 0.367),
+            at(-0.367, 0.0, -0.772),
+        ] {
+            assert!(other.min_distance(&origin) > reach);
+            for (a, b) in [(&origin, &other), (&other, &origin)] {
+                assert!(!proved_farther(a, b, reach));
+                assert!(proved_farther(a, b, reach - 1.0e-14));
+            }
+        }
+        let wide = Extent3d::from_points(Point3::new(-1.0, -1.0, -1.0), Point3::new(1.0, 1.0, 1.0));
+        assert!(!proved_farther(&wide, &origin, 0.0));
+    }
+
+    /// [`near_box`] keeps the whole of a trim, also a lobe that points of it 1/16 apart miss, and
+    /// no curve beside the edge leaves the box: the surface along each side of it is farther than
+    /// the reach from every point of the edge. On a plane so is every point left out; a net that
+    /// turns back over the edge far past it has that part left out, which no such curve gets to.
+    /// The same for the offsets of both, which have no certified box of their own.
+    #[test]
+    fn a_box_near_an_edge_holds_its_whole_trim() {
+        let k = Kernel::default();
+        let nurb = |points: &[Point3], knots: &[f64]| {
+            let points = points
+                .iter()
+                .map(|p| CPoint::new(p.x, p.y, p.z, NOW))
+                .collect();
+            crate::nurbs::crv_basic::Curve::new(points, 1, knots.to_vec()).unwrap()
+        };
+        let curve = |dim, points: &[Point3], knots: &[f64]| {
+            Curve::from(BSplineCurve::from_nurb(nurb(points, knots), dim, false))
+        };
+        // along v = 0 but for a lobe up to v = 1 between the sixteenths
+        let p = |x: f64, y: f64| Point3::new(x, y, 0.0);
+        let (lobe, t) = (1.0 / 32.0, [1.0 / 64.0, 3.0 / 64.0]);
+        let points = [
+            p(0.0, 0.0),
+            p(t[0], 0.0),
+            p(lobe, 1.0),
+            p(t[1], 0.0),
+            p(1.0, 0.0),
+        ];
+        let knots = [0.0, 0.0, t[0], lobe, t[1], 1.0, 1.0];
+        let straight = [p(0.0, 0.0), p(1.0, 0.0)];
+        let line = [0.0, 0.0, 1.0, 1.0];
+        let domain = Extent2d::from_bounds(-4.0, -4.0, 4.0, 4.0);
+        // x = u and y = v up to v = 2, then y back to `back` at v = 4
+        let net = |back: f64| {
+            let rows = [-4.0, 4.0].map(|x| {
+                [-4.0, 2.0, back]
+                    .map(|y| CPoint::new(x, y, 0.0, NOW))
+                    .to_vec()
+            });
+            let made = BSplineSurface::from_data(
+                1,
+                2,
+                1,
+                1,
+                3,
+                4,
+                &rows,
+                &[-4.0, -4.0, 4.0, 4.0],
+                &[-4.0, -4.0, 2.0, 4.0, 4.0],
+            );
+            Surface::from(made.unwrap())
+        };
+        let reach = 0.1;
+        let lifted = |s| {
+            let made = OffsetSurface::new(&k, 0.05, s, true, 0);
+            Surface::from(made.unwrap())
+        };
+        for (points, knots, top) in [(&points[..], &knots[..], 1.0), (&straight, &line, 0.0)] {
+            let (trim, edge) = (curve(2, points, knots), curve(3, points, knots));
+            let interval = edge.natural_interval();
+            for (surface, folded) in [
+                (net(4.0), false),
+                (net(-2.0), true),
+                (lifted(net(4.0)), false),
+                (lifted(net(-2.0)), true),
+            ] {
+                let near = near_box(&k, (&surface, &domain), &trim, (&edge, &interval), reach)
+                    .unwrap()
+                    .expect("a part of the domain is far from the edge");
+                assert!(near.u_min() < 0.0 && near.u_max() > 1.0, "{near:?}");
+                assert!(near.v_min() < 0.0 && near.v_max() > top, "{near:?}");
+                assert!(near.v_min() > -1.0 && near.v_max() < 2.0, "{near:?}");
+                let away = |q: Point2| {
+                    let at = surface.evaluate_point(&k, q).unwrap();
+                    (0..=640)
+                        .map(|n| {
+                            let e = edge.evaluate_point(&k, f64::from(n) / 640.0).unwrap();
+                            (e - at).length()
+                        })
+                        .fold(f64::INFINITY, f64::min)
+                };
+                for i in 0..=40 {
+                    let s = f64::from(i) / 40.0;
+                    for (a, b) in [(s, 0.0), (s, 1.0), (0.0, s), (1.0, s)] {
+                        let q = near.evaluate(a, b);
+                        assert!(away(q) > reach, "a side at {q:?}: {}", away(q));
+                    }
+                    for j in 0..=40 {
+                        let q = domain.evaluate(s, f64::from(j) / 40.0);
+                        assert!(
+                            folded || near.contains_point(q, 0.0) || away(q) > reach,
+                            "{q:?} is left out, {} from the edge",
+                            away(q)
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     /// The quadratic `UV(t) = (t, -d - (t - 1/2)^2)` on `[0, 1]`, as a Bezier curve.
     fn dipping_uv_piece(d: f64) -> BSplineCurve {

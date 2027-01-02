@@ -2747,6 +2747,13 @@ const COMPACT_SPAN_SHARE: f64 = 1e-3;
 /// The refit is certified in 3D through the surface's partials, on the edge's own parameter,
 /// so the trim's distance from the edge curve is at most `d` plus its bound.
 ///
+/// Where the edge ends a rounding past a crease of the surface's net, the refit keeps the spans
+/// across it as they are (no bound through the partials crosses a crease), and the check may
+/// still refuse the hook the last of them makes there. The run at that end is then drawn as one
+/// span ([`crate::intersect::trace_refit::smooth_short_ends`]) and kept where the check passes
+/// it and its proved distance from the edge curve ([`trim_deviation_bound`]) is at most
+/// `tol / 2`, which raises no tolerance either.
+///
 /// Only a drop with a span under the floor is checked here, on that trim alone (never the
 /// body). `created` is kept as it is where it has no such span, where the check passes it
 /// (every other trim is unchanged to the bit), where the drop leaves no room under the
@@ -2759,12 +2766,14 @@ const COMPACT_SPAN_SHARE: f64 = 1e-3;
 /// check and the refit.
 fn compact_refused_trim(
     k: &Kernel,
-    b: &Brep,
+    b: &mut Brep,
     eu: EdgeuseId,
     created: CreatedUvTrimCurve,
 ) -> Result<CreatedUvTrimCurve> {
     use crate::geom::assert_array::ObjectKey;
-    use crate::intersect::trace_refit::{collapse_trace, refit_trace, TraceMember};
+    use crate::intersect::trace_refit::{
+        collapse_trace, refit_trace, smooth_short_ends, TraceMember,
+    };
     let CurveKind::BSpline(dense) = created.curve.kind() else {
         return Ok(created);
     };
@@ -2824,23 +2833,45 @@ fn compact_refused_trim(
             }
         }
     }
-    let Some(fit) = ignored(refit_trace(k, &members, room, floor))?.flatten() else {
+    let fit = ignored(refit_trace(k, &members, room, floor))?.flatten();
+    let refit = fit.and_then(|fit| {
+        let bound = fit.bounds.first().copied()?;
+        let curve = fit.curves.into_iter().next()?;
+        (bound.is_finite() && bound <= room).then_some((curve, bound))
+    });
+    if let Some((curve, bound)) = &refit {
+        if let CurveKind::BSpline(compact) = curve.kind() {
+            if passes(compact)? {
+                return Ok(CreatedUvTrimCurve {
+                    curve: curve.clone(),
+                    max_dist_to_surf: created.max_dist_to_surf + bound,
+                    max_deviation: created.max_deviation,
+                });
+            }
+        }
+    }
+    // a run left at an end, across a crease of the surface's net that the edge ends a rounding
+    // past: drawn as one span, its distance from the edge curve proved on the two themselves
+    let source = refit.map_or_else(|| created.curve.clone(), |(curve, _)| curve);
+    let Some(smooth) = smooth_short_ends(&source, floor) else {
         return Ok(created);
     };
-    let (Some(curve), Some(&bound)) = (fit.curves.into_iter().next(), fit.bounds.first()) else {
+    let CurveKind::BSpline(ends) = smooth.kind() else {
         return Ok(created);
     };
-    let CurveKind::BSpline(compact) = curve.kind() else {
-        return Ok(created);
-    };
-    if !bound.is_finite() || bound > room || !passes(compact)? {
+    if !passes(ends)? {
         return Ok(created);
     }
-    Ok(CreatedUvTrimCurve {
-        curve,
-        max_dist_to_surf: created.max_dist_to_surf + bound,
-        max_deviation: created.max_deviation,
-    })
+    let within = 0.5 * b.edge(e)?.tolerance;
+    let fit_tol = fit_tolerance(k, b, e)?;
+    match trim_deviation_bound(k, b, eu, &smooth, fit_tol, [within; 2], None)? {
+        Some(bound) if bound <= within => Ok(CreatedUvTrimCurve {
+            curve: smooth,
+            max_dist_to_surf: created.max_dist_to_surf.max(bound),
+            max_deviation: created.max_deviation,
+        }),
+        _ => Ok(created),
+    }
 }
 
 /// Not upstream (tangency-labs/solidcore#3399): `created`, the new trim of `eu`, or the same
@@ -9226,7 +9257,7 @@ mod tests {
         use crate::geom::assert_array::ObjectKey;
         use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
         let mut k = Kernel::default();
-        let b = crate::primitive::api_primitives::create_box(
+        let mut b = crate::primitive::api_primitives::create_box(
             &mut k,
             Point3::new(0.0, 0.0, 0.0),
             10.0,
@@ -9287,7 +9318,7 @@ mod tests {
         assert!(!passes(&dense), "the dense trim is refused");
         let made = compact_refused_trim(
             &k,
-            &b,
+            &mut b,
             eu,
             CreatedUvTrimCurve {
                 curve: Curve::from(dense),
@@ -9320,7 +9351,7 @@ mod tests {
         // the box's own trim passes the check and is kept to the bit
         let kept = compact_refused_trim(
             &k,
-            &b,
+            &mut b,
             eu,
             CreatedUvTrimCurve {
                 curve: trim.clone(),

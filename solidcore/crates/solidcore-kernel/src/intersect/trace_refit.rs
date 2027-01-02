@@ -14,6 +14,7 @@
 //! | [`refit_trace_or_skip`] | none |
 //! | [`collapse_short_runs`] | none |
 //! | [`collapse_trace`] | none |
+//! | [`smooth_short_ends`] | none |
 //!
 //! **What for.** The intersector's trace writes one cubic Hermite piece per trace step
 //! (`SurfaceIntersector::flush_curve`): knots at the trace parameters, each inner knot held
@@ -253,6 +254,85 @@ pub fn collapse_trace(
     };
     let out = collapse_short_runs(k, members, source, budget, min_span);
     Ok((out.after < before).then_some(out))
+}
+
+/// The cubic `curve` with the run of spans under `min_span` at each of its ends drawn as one
+/// span: from the run's inner joint, in the direction and at the speed the curve arrives there
+/// from its long span, to the curve's own end point (the parabola those three give). The rest of
+/// the curve, its parameters and its ends are the source's. `None` where neither end has such a
+/// run, or for any curve but a polynomial cubic B-spline.
+///
+/// For a trace that ends a rounding past a crease of an offset's net: in (u, v) it turns at the
+/// crease, and the last span, fitted across it, hooks round there, though its image runs
+/// straight on. No bound through the surface's partials crosses the crease, so none is given:
+/// the caller proves the curve's distance from what it is drawn for.
+#[must_use]
+pub fn smooth_short_ends(curve: &Curve, min_span: f64) -> Option<Curve> {
+    const P: usize = 3;
+    let (mut c, dim) = polynomial_form(curve)?;
+    let mut changed = false;
+    for start in [true, false] {
+        let (&lo, &hi) = (c.knots().first()?, c.knots().last()?);
+        let mut breaks = c.knots().to_vec();
+        breaks.dedup();
+        if !start {
+            breaks.reverse();
+        }
+        // the run's inner joint: where the first span that is not under the floor starts
+        let long = breaks
+            .windows(2)
+            .find(|w| matches!(w, [a, b] if (b - a).abs() >= min_span))?;
+        let &joint = long.first()?;
+        if c.degree() != P || joint == lo || joint == hi {
+            continue;
+        }
+        let held = c.knots().iter().filter(|&&q| q == joint).count();
+        let whole = c
+            .refine(&vec![joint; P.saturating_sub(held)])
+            .ok()
+            .filter(|_| held < P)
+            .unwrap_or_else(|| c.clone());
+        let rest = if start {
+            slice(&whole, joint, hi)?
+        } else {
+            slice(&whole, lo, joint)?
+        };
+        // the curve's end point, and the joint's point and derivative on the long span
+        let (from, end, side) = if start {
+            (rest.cpts().first()?, c.cpts().first()?, Side::Right)
+        } else {
+            (rest.cpts().last()?, c.cpts().last()?, Side::Left)
+        };
+        let to = if start { lo } else { hi };
+        let lifted = |q: &CPoint| [q.x, q.y, if dim == 2 { 0.0 } else { q.z }];
+        let d = *rest.derivs(joint, side, 1).ok()?.get(1)?;
+        let (p0, p2, d) = (lifted(from), lifted(end), [d.x, d.y, d.z]);
+        let point = |f: &dyn Fn(f64, f64, f64) -> f64| {
+            let [x, y, z] = [0, 1, 2].map(|i| {
+                let at = |v: &[f64; 3]| v.get(i).copied().unwrap_or(f64::NAN);
+                f(at(&p0), at(&d), at(&p2))
+            });
+            CPoint::new(x, y, if dim == 2 { NOZ } else { z }, NOW)
+        };
+        // the parabola's middle point `m = p0 + (to - joint) d / 2`, raised to a cubic
+        let h = to - joint;
+        let near = point(&|a, d, _| a + h * d / 3.0);
+        let far = point(&|a, d, b| (2.0 * (a + h * d / 2.0) + b) / 3.0);
+        let mut pts = vec![*from, near, far, *end];
+        let mut knots = [[joint; P + 1], [to; P + 1]].concat();
+        if start {
+            pts.reverse();
+            knots.reverse();
+        }
+        let span = NlCurve::new(pts, P, knots).ok()?;
+        c = if start {
+            join(&span, &rest)?
+        } else {
+            join(&rest, &span)?
+        };
+        changed = true;
+    }
+    changed.then(|| Curve::from(BSplineCurve::from_nurb(c, dim, false)))
 }
 
 /// Why [`refit_trace_or_skip`] left a family as it is (`member` the index in `members`).

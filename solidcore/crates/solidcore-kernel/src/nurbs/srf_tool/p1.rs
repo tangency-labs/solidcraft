@@ -1325,6 +1325,59 @@ pub(crate) fn snap(x: &mut f64, knots: &[f64], k: isize) -> bool {
     false
 }
 
+/// [`extract_patch`] cut exactly at the corners of `rect`: no corner is taken to a knot near it,
+/// so no other knot moves. A corner beside a knot leaves a narrow patch there, or none.
+///
+/// The cut is made at parameters 2^80 times as large, or by the largest power of two under that
+/// which leaves every difference of two knots finite (a half for the largest), each direction by its
+/// own, so that large parameters in one leave narrow spans of the other apart. The span search
+/// ([`KnotVector::find_span`]) takes two knots within 1e-12 of each other at an end for one:
+/// at 2^80 that reaches 1e-36 of the surface's own parameters. A power of two changes no digit of a
+/// knot or of a ratio of knots' differences, so where no corner lies beside a knot this is
+/// [`extract_patch`] bit for bit.
+///
+/// # Errors
+///
+/// Those of [`extract_patch`]; [`NurbsFailure::Input`] for a knot or a corner that is not finite.
+pub fn extract_patch_unsnapped(sur: &Surface, rect: Rectangle) -> Result<Surface> {
+    const OP: &str = "nurbs::srf_tool::p1::extract_patch_unsnapped";
+    const SCALE: f64 = 1_208_925_819_614_629_174_706_176.0; // 2^80
+    let scale = |s: &mut Surface, by_u: f64, by_v: f64| {
+        for knot in s.u_knots_mut() {
+            *knot *= by_u;
+        }
+        for knot in s.v_knots_mut() {
+            *knot *= by_v;
+        }
+    };
+    let factor = |knots: &[f64], corners: [f64; 2]| {
+        let parameters = || knots.iter().chain(&corners);
+        if parameters().any(|knot| !knot.is_finite()) {
+            return Err(SolidError::nurbs(OP, NurbsFailure::Input));
+        }
+        let largest = parameters().fold(0.0_f64, |most, knot| most.max(knot.abs()));
+        // (a half is enough for any finite knot, so this ends)
+        let mut by = SCALE;
+        while !(2.0 * (largest * by)).is_finite() {
+            by *= 0.5;
+        }
+        Ok(by)
+    };
+    let by_u = factor(sur.u_knots(), [rect.ul, rect.ur])?;
+    let by_v = factor(sur.v_knots(), [rect.vb, rect.vt])?;
+    let mut large = sur.clone();
+    scale(&mut large, by_u, by_v);
+    let rect = Rectangle {
+        ul: rect.ul * by_u,
+        ur: rect.ur * by_u,
+        vb: rect.vb * by_v,
+        vt: rect.vt * by_v,
+    };
+    let mut patch = patch_over(&large, rect, false)?;
+    scale(&mut patch, 1.0 / by_u, 1.0 / by_v);
+    Ok(patch)
+}
+
 /// Extracts the patch `rect` (`[ul, ur] x [vb, vt]`) of `sur` by knot insertion
 /// (`N_SrfExtractPatch`, whose four corner parameters are the fields of `rect`). Corner parameters within `1e-8` of an existing knot are
 /// first snapped to it; the result is then reparametrised back to the requested
@@ -1333,6 +1386,11 @@ pub(crate) fn snap(x: &mut f64, knots: &[f64], k: isize) -> bool {
 /// Errors with [`NurbsFailure::Input`] for an empty (or, after snapping, inverted)
 /// rectangle.
 pub fn extract_patch(sur: &Surface, rect: Rectangle) -> Result<Surface> {
+    patch_over(sur, rect, true)
+}
+
+/// [`extract_patch`], its corners taken to the knots beside them only if `snaps`.
+fn patch_over(sur: &Surface, rect: Rectangle, snaps: bool) -> Result<Surface> {
     const OP: &str = "nurbs::srf_tool::p1::extract_patch";
     let Local {
         m,
@@ -1351,10 +1409,12 @@ pub fn extract_patch(sur: &Surface, rect: Rectangle) -> Result<Surface> {
 
     // Snap to existing knots if within tolerance.
     let mut snapped = false;
-    snapped |= snap(&mut ul, up, r);
-    snapped |= snap(&mut ur, up, r);
-    snapped |= snap(&mut vl, vp, s);
-    snapped |= snap(&mut vr, vp, s);
+    if snaps {
+        snapped |= snap(&mut ul, up, r);
+        snapped |= snap(&mut ur, up, r);
+        snapped |= snap(&mut vl, vp, s);
+        snapped |= snap(&mut vr, vp, s);
+    }
 
     // Check for degenerate parameters.
     if ur <= ul || vr <= vl {
@@ -1647,6 +1707,106 @@ mod tests {
             insert_knots(&s, &[], Direction::U),
             Err(ref e) if matches!(e.nurbs_failure(), Some(NurbsFailure::Input))
         ));
+    }
+
+    /// Cut just inside its first knot, a patch keeps its inner knots and is the surface still;
+    /// where no corner is beside a knot, the two cuts are one.
+    #[test]
+    fn a_patch_cut_beside_a_knot_keeps_the_other_knots() {
+        let s = sample();
+        let near = Rectangle::new(5e-10, 1.0, 0.0, 1.0);
+        let inner = |s: &Surface| s.u_knots()[4];
+        assert_ne!(inner(&extract_patch(&s, near).unwrap()), 0.4);
+        let part = extract_patch_unsnapped(&s, near).unwrap();
+        assert_eq!(
+            part.u_knots(),
+            [&[5e-10; 4][..], &[0.4], &[1.0; 4]].concat()
+        );
+        // the net's first point is the surface's at the cut: to first order, 5e-10 along S_u,
+        // 3 / 0.4 of the first leg
+        let (a, b) = (s.cpt(0, 0).unwrap(), s.cpt(1, 0).unwrap());
+        let at = part.cpt(0, 0).unwrap();
+        assert!((at.x - (a.x + 5e-10 * 7.5 * (b.x - a.x))).abs() < 1e-15);
+        assert!((at.z - (a.z + 5e-10 * 7.5 * (b.z - a.z))).abs() < 1e-15);
+
+        // beside a knot by the last digit only, where the cut that snaps moves the others too
+        let mut small = sample();
+        for knot in small.u_knots_mut().iter_mut().take(4) {
+            *knot = -1e-5;
+        }
+        let next = f64::from_bits((-1e-5_f64).to_bits() - 1);
+        let last = Rectangle::new(next, 1.0, 0.0, 1.0);
+        let part = extract_patch_unsnapped(&small, last).unwrap();
+        assert_eq!(part.u_knots()[3], next);
+        assert_eq!(inner(&part), 0.4);
+
+        let away = Rectangle::new(0.2, 0.8, 0.1, 0.9);
+        let (one, two) = (extract_patch(&s, away), extract_patch_unsnapped(&s, away));
+        let (one, two) = (one.unwrap(), two.unwrap());
+        assert_eq!(
+            (one.u_knots(), one.v_knots()),
+            (two.u_knots(), two.v_knots())
+        );
+        assert_eq!(one.cpts(), two.cpts());
+
+        // at any scale, far below the snap's reach or so large that 2^80 times it is no number, the
+        // patch asked for: the square of side 1 over the domain, cut to 0.2 to 0.8 each way
+        let square = |a: f64, b: f64| {
+            let net = (0..2)
+                .map(|i| {
+                    (0..2)
+                        .map(|j| CPoint::new(f64::from(i), f64::from(j), 0.0, NOW))
+                        .collect()
+                })
+                .collect();
+            let knots = vec![a, a, b, b];
+            Surface::new(net, 1, 1, knots.clone(), knots).unwrap()
+        };
+        for size in [1e-39, 1e-30, 1e-10, 1.0, 1e285, 1e307] {
+            let flat = square(0.0, size);
+            let (lo, hi) = (0.2 * size, 0.8 * size);
+            let part = extract_patch_unsnapped(&flat, Rectangle::new(lo, hi, lo, hi)).unwrap();
+            assert_eq!(part.u_knots(), [lo, lo, hi, hi], "{size:e}");
+            let (a, b) = (part.cpt(0, 0).unwrap(), part.cpt(1, 1).unwrap());
+            assert!(
+                (a.x - 0.2).abs() < 1e-14 && (a.y - 0.2).abs() < 1e-14,
+                "{size:e}"
+            );
+            assert!(
+                (b.x - 0.8).abs() < 1e-14 && (b.y - 0.8).abs() < 1e-14,
+                "{size:e}"
+            );
+        }
+
+        // knots whose own difference is no number: from the middle of them on, the half from 0.5
+        for most in [1e308, f64::MAX] {
+            let part =
+                extract_patch_unsnapped(&square(-most, most), Rectangle::new(0.0, most, 0.0, most));
+            let part = part.unwrap();
+            assert_eq!(part.u_knots(), [0.0, 0.0, most, most]);
+            let (a, b) = (part.cpt(0, 0).unwrap(), part.cpt(1, 1).unwrap());
+            assert_eq!((a.x, a.y, b.x, b.y), (0.5, 0.5, 1.0, 1.0));
+        }
+        // and beside such knots in one direction, a narrow span of the other is kept
+        let (most, narrow) = (f64::MAX, 1.5e-12);
+        let net = (0..2)
+            .map(|i| {
+                [0.0, 100.0, 101.0]
+                    .map(|y| CPoint::new(f64::from(i), y, 0.0, NOW))
+                    .to_vec()
+            })
+            .collect();
+        let (u, v) = (
+            vec![-most, -most, most, most],
+            vec![0.0, 0.0, narrow, 1.0, 1.0],
+        );
+        let long = Surface::new(net, 1, 1, u, v.clone()).unwrap();
+        let part = extract_patch_unsnapped(&long, Rectangle::new(-most, most, 0.0, 1.0)).unwrap();
+        assert_eq!(part.v_knots(), v);
+        assert_eq!(part.cpts(), long.cpts());
+
+        let endless = Rectangle::new(0.0, f64::INFINITY, 0.0, 1.0);
+        assert!(extract_patch_unsnapped(&square(0.0, 1.0), endless).is_err());
     }
 
     #[test]
