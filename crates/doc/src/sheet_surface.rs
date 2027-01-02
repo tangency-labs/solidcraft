@@ -1311,6 +1311,7 @@ pub(crate) fn planar_boolean(
         |rs: &[Region2]| rs.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).fold(0usize, |n, l| n.saturating_add(l.segs.len()));
     let n = edges(a).saturating_add(edges(b));
     work.charge(n.saturating_mul(n).saturating_mul(16))?;
+    crate::progress::not_stopped("sheet metal")?;
     #[cfg(test)]
     crate::eval::cost_tests::count_flat_boolean();
     Ok(compose_regions(solidcraft_kernel::planar_regions_boolean_with_history(a, b, op, CLOSE)?, a_origins, b_origins, work))
@@ -1384,9 +1385,12 @@ fn on_grid(r: &Region2) -> Region2 {
     Region2 { outer: lp(&r.outer), holes: r.holes.iter().map(lp).collect() }
 }
 
-/// Names the step of making the flat an error came from.
+/// Names the step of making the flat an error came from. A stop stays a stop.
 fn stage<T>(what: &str, r: Result<T>) -> Result<T> {
-    r.map_err(|e| DocError::Invalid(format!("{what}: {e}")))
+    r.map_err(|e| match e {
+        DocError::Kernel(solidcraft_kernel::KernelError::Stopped(_)) => e,
+        e => DocError::Invalid(format!("{what}: {e}")),
+    })
 }
 
 #[cfg(test)]

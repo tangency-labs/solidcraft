@@ -214,12 +214,76 @@ pub struct SurfaceConversion {
     /// Where Recognize cut flanges back, each as `at` shows it: the corners whose flanges stand
     /// closer than the rule's gap lets them.
     pub cut_corners: Vec<String>,
+    /// The bend ends Recognize keeps where the body has them, set back from the corner they would
+    /// close (see [`set_back_ends`]): the joint and the end, as [`SurfaceSheet::kept_ends`] has them.
+    pub kept_ends: Vec<(usize, bool)>,
+    /// Where the sheet leaves the body on purpose, beside those ends.
+    pub(crate) departures: Departures,
+    /// Whether walls round an opening were cut on its corners' diagonals, as a note says with the
+    /// volume they gave up.
+    pub diagonals: bool,
     /// The flat's pieces, cut once for both the flat and the folded solid.
     pieces: std::sync::OnceLock<Pieces>,
     origins: Vec<RegionOrigins>,
     seam_drills: Vec<SeamDrill>,
     /// Its bends end as near a corner as their neighbouring panels allow (see `settle`).
     pub(crate) panel_clearance: bool,
+}
+
+/// Where a recognized sheet leaves its body on purpose: at the body's sharp edges, which the sheet
+/// bends at the rule's radius or cuts open. And where its kept bend ends stand (see
+/// [`set_back_ends`]), where two flanges can meet though set back.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Departures {
+    /// Each sharp edge, by points along it, whether it is an edge of a flange whose bend's end is
+    /// kept, and how far from it its own bend or gap reaches. Their reliefs start within that.
+    pub sharp: Vec<(Vec<Vec3>, bool, f64)>,
+    /// Each kept end, on the bend's sharp, and how far from it that bend and its relief reach.
+    pub kept: Vec<(Vec3, f64)>,
+}
+
+impl Departures {
+    /// Of the sheet `model` with the bend ends `kept_ends`, its `sharp` edges by their joints. The
+    /// `body` is so thick and has these inside radii modelled, by their joints: a bend reaches as
+    /// far as the larger of the two takes it.
+    fn of(
+        model: &Sheet,
+        places: &[Rigid3],
+        kept_ends: &[(usize, bool)],
+        sharp: Vec<(usize, Vec<Vec3>)>,
+        reliefs: &Reliefs,
+        body: (f64, &[(usize, f64)]),
+    ) -> Departures {
+        let t = model.thickness.max(body.0);
+        let sides = |j: usize| model.joints.get(j).map(|x| [x.a.panel, x.b.panel]);
+        let joints: BTreeSet<usize> = kept_ends.iter().map(|(j, _)| *j).collect();
+        // The panel two such bends stand on is the plate between their flanges, no flange.
+        let mut stands: BTreeMap<usize, usize> = BTreeMap::new();
+        for panel in joints.iter().filter_map(|j| sides(*j)).flatten() {
+            *stands.entry(panel).or_insert(0) += 1;
+        }
+        let flange = |panel: usize| stands.get(&panel) == Some(&1);
+        let relief = [reliefs.width, reliefs.depth, reliefs.corner_size].into_iter().fold(0.0, f64::max);
+        let own = |j: usize| {
+            let bend = model.joints.get(j).map_or(0.0, |x| {
+                let JointKind::Bend(b) = &x.kind else { return 0.0 };
+                let radius = body.1.iter().filter(|(k, _)| *k == j).map(|(_, r)| *r).fold(b.radius, f64::max);
+                Bend { radius, ..b.clone() }.setback(t)
+            });
+            bend + reliefs.gap.max(0.0) + t
+        };
+        let sharp = sharp.into_iter().map(|(j, points)| (points, sides(j).is_some_and(|s| s.into_iter().any(flange)), own(j))).collect();
+        let kept = kept_ends
+            .iter()
+            .filter_map(|&(j, at_end)| {
+                let joint = model.joints.get(j)?;
+                let JointKind::Bend(bend) = &joint.kind else { return None };
+                let along = if at_end { bend.length } else { 0.0 };
+                Some((places.get(joint.a.panel)?.point((joint.a.origin + joint.a.dir * along).extend(0.0)), own(j) + relief))
+            })
+            .collect();
+        Departures { sharp, kept }
+    }
 }
 
 fn err<T>(msg: impl Into<String>) -> Result<T> {
@@ -1478,7 +1542,7 @@ pub fn measure_sheet_to_recognize(mb: &ModelBody, face: Option<Vec3>, skip: &[Ve
 
 fn measure_sheet(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_world: &crate::Mat, require_all: bool) -> Result<SheetMeasure> {
     let plain = crate::sheet_plain_threads::plain_threads(mb);
-    match read_surfaces(
+    let read = read_surfaces(
         plain.as_ref().map_or(mb, |(p, _)| p),
         None,
         &[],
@@ -1489,7 +1553,9 @@ fn measure_sheet(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_world: &c
         require_all,
         false,
         false,
-    )? {
+    );
+    crate::progress::not_stopped("sheet metal")?;
+    match read? {
         Reading::Measured(m) => Ok(m),
         Reading::Converted(_) => err("the body was converted, not measured"),
     }
@@ -1565,7 +1631,10 @@ pub(crate) fn convert_surfaces_checked(
     require_all: bool,
     panel_clearance: bool,
 ) -> Result<SurfaceConversion> {
-    match read_surfaces(mb, Some(rule), bends, faces, engrave, outward, to_world, require_all, panel_clearance, true)? {
+    let read = read_surfaces(mb, Some(rule), bends, faces, engrave, outward, to_world, require_all, panel_clearance, true);
+    // Read or refused, what the kernel answered after a stop says nothing of the body.
+    crate::progress::not_stopped("sheet metal")?;
+    match read? {
         Reading::Converted(c) => Ok(*c),
         Reading::Measured(_) => err("the body was measured, not converted"),
     }
@@ -1581,7 +1650,10 @@ pub(crate) fn recognize_without_countersinks(
     to_world: &crate::Mat,
     require_all: bool,
 ) -> Result<SurfaceConversion> {
-    match read_surfaces(mb, Some(rule), bends, faces, &[], false, to_world, require_all, false, false)? {
+    let read = read_surfaces(mb, Some(rule), bends, faces, &[], false, to_world, require_all, false, false);
+    // Read or refused, what the kernel answered after a stop says nothing of the body.
+    crate::progress::not_stopped("sheet metal")?;
+    match read? {
         Reading::Converted(c) => Ok(*c),
         Reading::Measured(_) => err("the body was measured, not converted"),
     }
@@ -1605,6 +1677,9 @@ fn read_surfaces(
     countersinks: bool,
 ) -> Result<Reading> {
     let at = |p: Vec3| at(crate::apply_point(to_world, p));
+    // Asked in each loop over the body's faces or edges: what they ask of the kernel is too short
+    // to stop by itself.
+    let not_stopped = || crate::progress::not_stopped("sheet metal");
     let b = &mb.body;
     if b.is_mesh() {
         return err("a mesh body has no faces to convert: make it a solid first");
@@ -1631,7 +1706,11 @@ fn read_surfaces(
     // A bend picked off every edge is one modelled with its radius, picked on its roll.
     let is_roll = |g: usize| matches!(face_surface(b, g), Some(FaceSurface::Cylinder { .. } | FaceSurface::Cone { .. }));
     let mut rolled = BTreeSet::new();
-    for p in bends.iter().filter(|p| !(0..edge_count).any(|e| on_edge(**p, e))) {
+    for p in bends {
+        not_stopped()?;
+        if (0..edge_count).any(|e| on_edge(*p, e)) {
+            continue;
+        }
         match q.faces_at(*p, near).first() {
             Some(&(_, g)) if is_roll(g) => {
                 rolled.insert(g);
@@ -1676,7 +1755,7 @@ fn read_surfaces(
     // Each face as modelled, in its chart: a point inside it with its outward normal there, and
     // how far it spans. Only needed when recognizing a solid sheet or reading picked engravings.
     let surface = mb.is_surface();
-    let modelled: Vec<Option<Shape>> = (0..count).map(|f| Shape::of(b, &q, f, false, tol).ok()).collect();
+    let modelled: Vec<Option<Shape>> = (0..count).map(|f| not_stopped().map(|()| Shape::of(b, &q, f, false, tol).ok())).collect::<Result<_>>()?;
     let probe = |f: usize| modelled.get(f).copied().flatten();
     let faces_of = |e: usize| match q.edge_faces(e).as_slice() {
         [x, y] => Some((*x, *y)),
@@ -1713,12 +1792,14 @@ fn read_surfaces(
         };
         let mut risers = BTreeSet::new();
         for (r, meets) in around.iter().enumerate() {
+            not_stopped()?;
             if !matches!(probe(r), Some(Shape::Plane { .. })) {
                 continue;
             }
             let points: Vec<Vec3> = meets.iter().filter_map(|(e, _)| q.edge_points(*e, sag)).flatten().map(|(_, p)| p).collect();
             let mut found = Vec::new();
             for (i, &(e1, g1)) in meets.iter().enumerate() {
+                not_stopped()?;
                 for &(e2, g2) in meets.iter().skip(i + 1) {
                     let (Some((p1, n1)), Some(_)) = (level(r, g1), level(r, g2)) else { continue };
                     let low = points.iter().all(|p| (*p - p1.origin).dot(n1).abs() <= tol * 10.0);
@@ -1741,11 +1822,15 @@ fn read_surfaces(
         let on = |e: usize, ps: &[Vec3]| ps.iter().all(|p| q.edge_distance(e, *p, sag).is_some_and(|d| d <= tol * 10.0));
         let low = |(plane, out): &(Plane, Vec3), p: &Vec3| (*p - plane.origin).dot(*out).abs() <= tol * 10.0;
         for (r, meets) in around.iter().enumerate() {
+            not_stopped()?;
             if risers.contains(&r) || !matches!(probe(r), Some(Shape::Plane { .. })) {
                 continue;
             }
             let joined = |gx: usize, gy: usize| stepped.values().any(|&(a, b, _)| (a, b) == (gx, gy) || (a, b) == (gy, gx));
-            let found = strip_steps(meets, |g| level(r, g), joined, beside, along, low, on);
+            // Every two of a face's edges: once cancelled, no pair is looked at, and the next
+            // question stops the reading.
+            let level = |g: usize| if crate::progress::cancelled() { None } else { level(r, g) };
+            let found = strip_steps(meets, level, joined, beside, along, low, on);
             let [(e1, g1, e2, g2)] = found.as_slice() else { continue };
             if meets.iter().filter(|(_, g)| g == g1 || g == g2).count() != 2 {
                 continue;
@@ -1758,6 +1843,7 @@ fn read_surfaces(
     let mut one_face: Vec<usize> = (0..count).collect();
     let mut joining = true;
     while joining {
+        not_stopped()?;
         joining = false;
         for &(g1, g2, _) in stepped.values() {
             if let (Some(&x), Some(&y)) = (one_face.get(g1), one_face.get(g2))
@@ -1810,7 +1896,8 @@ fn read_surfaces(
     let touches = |g: usize, h: usize| meeting.contains(&(g, h));
 
     let charts: Vec<Option<(Region2, Vec<UseChart>)>> = if (recognizing && !surface) || !engraved.is_empty() {
-        (0..count).map(|f| probe(f).and_then(|s| face_chart(b, &q, &s, f, sag, tol).ok())).collect()
+        let chart = |f: usize| not_stopped().map(|()| probe(f).and_then(|s| face_chart(b, &q, &s, f, sag, tol).ok()));
+        (0..count).map(chart).collect::<Result<_>>()?
     } else {
         (0..count).map(|_| None).collect()
     };
@@ -1888,6 +1975,7 @@ fn read_surfaces(
     // farther behind would go unread, and the nearer side could be taken for none.
     let behinds: Vec<Option<(f64, usize)>> = (0..count)
         .map(|f| -> Result<Option<(f64, usize)>> {
+            not_stopped()?;
             let Some(sf) = probe(f).filter(|_| recognizing && !surface) else { return Ok(None) };
             let mut found: Vec<(f64, usize)> = (0..count)
                 .filter(|g| *g != f)
@@ -1906,6 +1994,7 @@ fn read_surfaces(
                 if best.is_some_and(|(best_area, ..)| open_area <= best_area) {
                     break;
                 }
+                not_stopped()?;
                 if let Some(sg) = probe(g)
                     && !may_overlap(&sf, &sg, g, &open_box)
                 {
@@ -2031,7 +2120,8 @@ fn read_surfaces(
     };
     // The body as modelled: its own thickness where Recognize read one, else the rule's.
     let modelled_t = own.unwrap_or(t);
-    let shapes: Vec<std::result::Result<Shape, &'static str>> = (0..count).map(|f| Shape::of(b, &q, f, outward && sheet.is_none(), tol)).collect();
+    let shapes: Vec<std::result::Result<Shape, &'static str>> =
+        (0..count).map(|f| not_stopped().map(|()| Shape::of(b, &q, f, outward && sheet.is_none(), tol))).collect::<Result<_>>()?;
     let shape = |f: usize| shapes.get(f).copied().unwrap_or(Err("a face the body does not have"));
     // The angle between two unit normals, and whether they point the same way.
     let between = |a: Vec3, b: Vec3| a.dot(b).clamp(-1.0, 1.0).det_acos();
@@ -2166,8 +2256,9 @@ fn read_surfaces(
     // Each face's inner loops (their edges: its holes, and the openings of recesses and bosses)
     // and what they open onto, for a shell's or a plate's faces. Its outer loop is the panel's
     // outline: the faces round it are the sheet's rims or its other panels.
-    let loops_of = |f: usize| -> Vec<(Vec<usize>, Opening)> {
-        let (Some(loops), Some(Some((region, uses)))) = (q.face_loops(f), charts.get(f)) else { return Vec::new() };
+    let loops_of = |f: usize| -> Result<Vec<(Vec<usize>, Opening)>> {
+        not_stopped()?;
+        let (Some(loops), Some(Some((region, uses)))) = (q.face_loops(f), charts.get(f)) else { return Ok(Vec::new()) };
         let outer = |edges: &[usize]| {
             let first = edges.first().and_then(|e| uses.iter().find(|u| u.edge == *e)).and_then(|u| u.chart.first().copied());
             first.is_some_and(|c| region.outer.segs.iter().any(|s| s.point_at(s.closest_param(c).clamp(0.0, 1.0)).dist(c) <= tol * 100.0))
@@ -2179,13 +2270,14 @@ fn read_surfaces(
                 TopoLoop::Vertex(_) => None,
             })
             .filter(|edges| !outer(edges))
-            .map(|edges| {
+            .map(|edges| -> Result<(Vec<usize>, Opening)> {
+                not_stopped()?;
                 let what = opening(f, &edges);
-                (edges, what)
+                Ok((edges, what))
             })
             .collect()
     };
-    let openings: Vec<Vec<(Vec<usize>, Opening)>> = if sheet.is_some() { (0..count).map(loops_of).collect() } else { Vec::new() };
+    let openings: Vec<Vec<(Vec<usize>, Opening)>> = if sheet.is_some() { (0..count).map(loops_of).collect::<Result<_>>()? } else { Vec::new() };
     // A face of a recess in face `f` (its wall or its floor): no panel; the recess is read onto
     // `f`'s panel once the sheet is built (see `sheet_surface_cuts`). A face of material standing
     // on `f` (a boss) is none either: the walk does not cross onto it, and `f`'s panel refuses it
@@ -2197,10 +2289,11 @@ fn read_surfaces(
             .is_some_and(|ls| ls.iter().any(|(_, what)| matches!(what, Opening::Recess(faces) | Opening::Raised(_, faces) if faces.contains(&g))))
     };
     // The side a walk from face `from` reaches, crossing onto none of the faces in `rims`.
-    let reach = |from: usize, rims: &BTreeSet<usize>| -> BTreeSet<usize> {
+    let reach = |from: usize, rims: &BTreeSet<usize>| -> Result<BTreeSet<usize>> {
         let mut side = BTreeSet::from([from]);
         let mut queue = VecDeque::from([from]);
         while let Some(f) = queue.pop_front() {
+            not_stopped()?;
             for &(e, g) in edges_of(f) {
                 if g == f || side.contains(&g) {
                     continue;
@@ -2224,7 +2317,7 @@ fn read_surfaces(
                 }
             }
         }
-        side
+        Ok(side)
     };
     // The side a walk from face `from` reaches. A face that a face of the side, one with the
     // sheet's thickness behind it, has for a rim is no face of the side, whichever face the walk
@@ -2232,22 +2325,22 @@ fn read_surfaces(
     // that runs on in one plane with the plate's edge (as a bracket's does), which takes it for
     // none, its own face behind lying elsewhere. So the walk is taken again with such faces left
     // out, until the side holds none.
-    let walk = |from: usize| -> BTreeSet<usize> {
+    let walk = |from: usize| -> Result<BTreeSet<usize>> {
         let mut rims: BTreeSet<usize> = BTreeSet::new();
         loop {
-            let side = reach(from, &rims);
+            let side = reach(from, &rims)?;
             if sheet.is_none() {
-                return side;
+                return Ok(side);
             }
             let more: Vec<usize> =
                 side.iter().copied().filter(|g| *g != from && side.iter().any(|k| k != g && thick(*k) && touches(*k, *g) && rim(*k, *g))).collect();
             if more.is_empty() {
-                return side;
+                return Ok(side);
             }
             rims.extend(more);
         }
     };
-    let mut side = walk(start);
+    let mut side = walk(start)?;
     // Recognizing with no face given, a shell's or a plate's surface is the larger of its two
     // sides, the outside of its bends (by `face_area`, a cone's left out); of two as large (a
     // plate's), the side of its largest face, where the walk started.
@@ -2255,7 +2348,7 @@ fn read_surfaces(
     let given = matches!(faces, SheetFaces::Sheet { face: Some(_), .. });
     if let (false, Some(_), Some((_, h, true))) = (given, sheet, behind(start)) {
         let size = |s: &BTreeSet<usize>| -> f64 { s.iter().map(|f| face_area(*f)).sum() };
-        let other = walk(h);
+        let other = walk(h)?;
         if size(&other) > size(&side) * (1.0 + 1e-9) {
             (start, side) = (h, other);
         }
@@ -2286,7 +2379,7 @@ fn read_surfaces(
             if let Some((_, back, true)) = behind(f)
                 && !skins.contains(&back)
             {
-                skins.extend(walk(back));
+                skins.extend(walk(back)?);
             }
         }
         let opened: BTreeSet<usize> = skins
@@ -2339,6 +2432,7 @@ fn read_surfaces(
         let mut missing = BTreeSet::new();
         for &f in skins.difference(&omitted) {
             for &(e, g) in edges_of(f) {
+                not_stopped()?;
                 if shape(g).is_ok() || omitted.contains(&g) || opened.contains(&g) || missing.contains(&g) {
                     continue;
                 }
@@ -2447,8 +2541,9 @@ fn read_surfaces(
     // roll: that is a pick of the roll.
     let mut bent: BTreeSet<usize> = BTreeSet::new();
     let mut rolled: BTreeSet<usize> = rolled.iter().filter_map(|g| on_side(*g)).collect();
-    for e in (0..edge_count).filter(|e| picked(bends, *e)) {
-        let Some((x, y)) = pair(e) else { continue };
+    for e in 0..edge_count {
+        not_stopped()?;
+        let Some((x, y)) = pair(e).filter(|_| picked(bends, e)) else { continue };
         match (shape(x), shape(y)) {
             (Ok(sx), Ok(sy)) if x != y && tangent(e, &sx, &sy) => rolled.extend([x, y].into_iter().filter(|g| is_roll(*g)).filter_map(on_side)),
             _ => bent.extend(on_side_edge(e)),
@@ -2506,6 +2601,7 @@ fn read_surfaces(
         let mut reached: BTreeSet<usize> = set.iter().filter_map(|g| on_side(*g)).collect();
         loop {
             loop {
+                not_stopped()?;
                 let before = reached.len();
                 for &g in &rolled {
                     let on = joined(g);
@@ -2539,7 +2635,13 @@ fn read_surfaces(
     }
     let as_picked = |g: usize| twins.get(&g).copied().unwrap_or(g);
     // A pick on one piece of a bend that cut-outs across it split bends every piece.
-    let more: Vec<usize> = side.iter().copied().filter(|h| is_roll(*h) && !rolled.contains(h) && rolled.iter().any(|g| one_bend(*g, *h))).collect();
+    let mut more = Vec::new();
+    for h in side.iter().copied().filter(|h| is_roll(*h) && !rolled.contains(h)) {
+        not_stopped()?;
+        if rolled.iter().any(|g| one_bend(*g, h)) {
+            more.push(h);
+        }
+    }
     rolled.extend(more);
     let (bent, rolled) = (bent, rolled);
 
@@ -2610,6 +2712,7 @@ fn read_surfaces(
     let mut engravings: BTreeMap<usize, Vec<Engraving>> = BTreeMap::new();
     let mut reached: BTreeSet<usize> = BTreeSet::new();
     for (&f, sf) in shaped.iter().filter(|_| !engraved.is_empty()) {
+        not_stopped()?;
         let (Some(loops), Some(Some((region, uses)))) = (q.face_loops(f), charts.get(f)) else { continue };
         let point = at(face_point(&q, f).unwrap_or_default());
         for l in loops {
@@ -2694,6 +2797,7 @@ fn read_surfaces(
     // planes of the sheet that cross. Their cylinders leave the sheet's faces.
     let mut modelled: Vec<Modelled> = Vec::new();
     for (&f, sf) in &shaped {
+        not_stopped()?;
         let Shape::Cylinder { origin, axis, radius, inward, .. } = *sf else { continue };
         let inside = if inward { radius - modelled_t } else { radius };
         if !(inside >= 0.0 && inside < ROLL_FROM * t) {
@@ -2794,6 +2898,7 @@ fn read_surfaces(
     // the user picked it, and cut open everywhere else, as a roll's own seam is.
     let mut roles: Vec<(usize, usize, usize, Role)> = Vec::new();
     for e in 0..edge_count {
+        not_stopped()?;
         let Some((x, y)) = pair(e) else { continue };
         let (Some(sx), Some(sy)) = (shaped.get(&x), shaped.get(&y)) else { continue };
         let role = if x == y {
@@ -2820,7 +2925,15 @@ fn read_surfaces(
             .any(|(x, y)| modelled.iter().any(|m| m.rolls.contains(&as_picked(x)) || m.rolls.contains(&as_picked(y))));
         edge || modelled_at || q.faces_at(*p, near).first().and_then(|(_, g)| on_side(*g)).is_some_and(|g| rolled.contains(&as_picked(g)))
     };
-    if let Some(p) = bends.iter().find(|p| !between(p)) {
+    let mut off = None;
+    for p in bends {
+        not_stopped()?;
+        if !between(p) {
+            off = Some(p);
+            break;
+        }
+    }
+    if let Some(p) = off {
         // A shell's or a plate's bend onto a wall of another thickness: no sheet of one thickness.
         let other = sheet.and_then(|d| {
             (0..edge_count).filter(|e| on_edge(*p, *e)).filter_map(pair).find_map(|(x, y)| {
@@ -2855,6 +2968,7 @@ fn read_surfaces(
         order.push(root);
         let mut queue = VecDeque::from([root]);
         loop {
+            not_stopped()?;
             let Some(f) = queue.pop_front() else {
                 let on = |f: usize, g: usize| order.contains(&f) && left.contains(&g);
                 let next = roles
@@ -2912,6 +3026,7 @@ fn read_surfaces(
         let mut part: BTreeMap<usize, usize> = order.iter().map(|f| (*f, *f)).collect();
         let mut joining = true;
         while joining {
+            not_stopped()?;
             joining = false;
             let joints = edge_pair.iter().enumerate().filter(|(e, _)| !stepped.contains_key(e)).filter_map(|(_, p)| *p);
             for (x, y) in joints.chain(modelled.iter().map(|m| (m.sides[0].0, m.sides[1].0))) {
@@ -2931,6 +3046,7 @@ fn read_surfaces(
         let mut moved: BTreeMap<usize, Vec3> = root.map(|k| (k, Vec3::ZERO)).into_iter().collect();
         let mut moving = true;
         while moving {
+            not_stopped()?;
             moving = false;
             for &(g1, g2, _) in stepped.values() {
                 let (Some(&k1), Some(&k2), Some(Shape::Plane { plane: p1, out }), Some(Shape::Plane { plane: p2, .. })) =
@@ -2961,6 +3077,7 @@ fn read_surfaces(
     // Each opening with slanted or rounded walls the sheet does not keep (see `CountersunkFace`).
     let mut unkept: Vec<(Vec3, Vec3)> = Vec::new();
     for &f in &order {
+        not_stopped()?;
         let Some(shape) = shaped.get(&f) else { continue };
         let point = face_point(&q, f).unwrap_or_default();
         let mut place = shape.frame().ok_or_else(|| DocError::Invalid(format!("the face at {} has no frame", at(point))))?;
@@ -3127,7 +3244,9 @@ fn read_surfaces(
     // rip's plane is kept, by its ends and toward its `a` panel, and each bend's edge, for the
     // bends' ends below.
     let (mut joints, mut edges) = (Vec::new(), Vec::new());
+    let mut sharp: Vec<(usize, Vec<Vec3>)> = Vec::new();
     for &(e, x, y, role) in &roles {
+        not_stopped()?;
         // A ring of smooth seams (a tube) can't lie flat: it opens where the walk closed it, at a
         // seam the walk did not cross. (A ring of bends is the user's to open: where its seam
         // goes is the design's.) A step's other edges join two faces that lie flat together
@@ -3284,6 +3403,9 @@ fn read_surfaces(
                 source: source_edge(e),
             })
         };
+        if role != Role::Seam {
+            sharp.push((joints.len(), points));
+        }
         joints.push(Joint { a: anchor_a, b: anchor_b, kind });
         edges.push(mid);
     }
@@ -3295,6 +3417,7 @@ fn read_surfaces(
     // Each modelled bend's joint.
     let mut bend_of: Vec<(usize, usize)> = Vec::new();
     for (mi, m) in modelled.iter().enumerate() {
+        not_stopped()?;
         let (x, y) = (m.sides[0].0, m.sides[1].0);
         let (a, b) = if parent.get(&x) != Some(&y) { (x, y) } else { (y, x) };
         let (Some(&ia), Some(&ib), Some(Shape::Plane { plane: pa, out: na }), Some(Shape::Plane { plane: pb, out: nb })) =
@@ -3407,7 +3530,23 @@ fn read_surfaces(
     // runs, and across from that panel's tangent line by the angle turned at the rule's neutral
     // radius. Each piece left is kept with the ends of the strip it reaches.
     let mut uncovered: Vec<(usize, Region2, bool, bool)> = Vec::new();
+    // Recognizing, each modelled bend as the body has it (see `set_back_ends`).
+    let mut own_bends: Vec<OwnBend> = Vec::new();
+    for &(mi, j) in bend_of.iter().filter(|_| recognizing) {
+        let (Some(m), Some(Joint { a, b, kind: JointKind::Bend(bend), .. })) = (modelled.get(mi), joints.get(j)) else { continue };
+        let Some(place) = drawn.get(a.panel) else { continue };
+        let (o, d) = (place.point(a.origin.extend(0.0)), place.vector(a.dir.extend(0.0)));
+        let run = |panel: usize| {
+            let on = m.sides.iter().find(|(g, ..)| order.get(panel) == Some(g)).map(|(_, es, _)| es);
+            let points = on.into_iter().flatten().filter_map(|e| q.edge_points(*e, sag)).flatten().map(|(_, p)| p);
+            cad_geom::sheet_corner::run_along(points, o, d)
+        };
+        let setback = Bend { radius: m.inside, ..bend.clone() }.setback(modelled_t);
+        let reach = (bend.radius + t) * (bend.angle / 2.0).det_tan();
+        own_bends.push(OwnBend { joint: j, a: *a, b: *b, runs: [run(a.panel), run(b.panel)], setback, reach });
+    }
     for &(mi, j) in &bend_of {
+        not_stopped()?;
         let (Some(m), Some(Joint { a: an, kind: JointKind::Bend(bend), .. })) = (modelled.get(mi), joints.get(j)) else { continue };
         let (Some(place), Some(&face_a)) = (drawn.get(an.panel), order.get(an.panel)) else { continue };
         let (Some((_, on_a, _)), Some((_, on_b, _))) = (m.sides.iter().find(|(g, ..)| *g == face_a), m.sides.iter().find(|(g, ..)| *g != face_a))
@@ -3533,6 +3672,8 @@ fn read_surfaces(
         edges = edges.into_iter().enumerate().filter(|(j, _)| kept(*j)).map(|(_, e)| e).collect();
         modelled_radii = modelled_radii.into_iter().filter(|(j, _)| kept(*j)).map(|(j, r)| (moved(j), r)).collect();
         uncovered = uncovered.into_iter().filter(|(j, ..)| kept(*j)).map(|(j, r, s0, s1)| (moved(j), r, s0, s1)).collect();
+        own_bends = own_bends.into_iter().filter(|b| kept(b.joint)).map(|b| OwnBend { joint: moved(b.joint), ..b }).collect();
+        sharp = sharp.into_iter().filter(|(j, _)| kept(*j)).map(|(j, points)| (moved(j), points)).collect();
     }
     // Each corner where two bends standing on one panel meet, closed as a flanged sheet's is (see
     // `close_corners_on`): both bends run to the corner, the panels beyond them meet on the line
@@ -3540,7 +3681,8 @@ fn read_surfaces(
     // then takes the rule's relief. Only a corner the body left open closes: panels that meet
     // already (a shell's walls), or are joined to others there (five faces round a corner), stay
     // as they are, and so does a corner whose panels' sides at it are no straight edges from
-    // their bends.
+    // their bends, and, recognizing, one where the body's bends are set back from where closing
+    // would end them (see `set_back_ends`).
     let framed: Vec<Option<Rigid3>> = places.iter().copied().map(Some).collect();
     let made = model.joints.len();
     let ends_of = |joint: &Joint| match &joint.kind {
@@ -3550,9 +3692,15 @@ fn read_surfaces(
     let before: Vec<Option<(Vec2, Vec2)>> = model.joints.iter().map(ends_of).collect();
     let body_joints = model.joints.clone();
     let (mut own_gap, mut cut_corners) = (None::<f64>, Vec::new());
+    // A body cut on its opening's diagonals is not the body any more, nothing to hold the ends kept
+    // against, and a saved recognition keeps its result.
+    let keeps = require_all && own.is_some() && opening_corners.is_empty();
+    let kept_ends = if keeps { set_back_ends(&own_bends, t, tol * 10.0) } else { Vec::new() };
+    let kept = |joint: usize, at_end: bool| kept_ends.contains(&(joint, at_end));
     for j in 0..made {
+        not_stopped()?;
         if before.get(j).copied().flatten().is_some() {
-            let closed = close_body_corners(&mut model, &panel_origins, &framed, rule.gap, j, &body_joints, tol)?;
+            let closed = close_body_corners(&mut model, &panel_origins, &framed, rule.gap, j, &body_joints, &kept, tol)?;
             panel_origins = closed.origins;
             own_gap = match (own_gap, closed.limit) {
                 (Some(a), Some(b)) => Some(a.min(b)),
@@ -3646,6 +3794,7 @@ fn read_surfaces(
                 if !band_box.meets(&crate::sheet_surface_cuts::loop_box(h)) {
                     continue;
                 }
+                not_stopped()?;
                 let hole = Region2 { outer: h.ccw(), holes: Vec::new() };
                 let met = solidcraft_kernel::planar_regions_boolean(
                     std::slice::from_ref(&hole),
@@ -3739,6 +3888,7 @@ fn read_surfaces(
             "{list}: the rips round each leave it no material, the rule's {t:.3} mm mitred in from its edges past each other. {advice}"
         ));
     }
+    let departures = Departures::of(&model, &places, &kept_ends, sharp, &reliefs, (own.unwrap_or(t), &modelled_radii));
     let mut conversion = SurfaceConversion {
         sheet: model,
         development,
@@ -3754,6 +3904,9 @@ fn read_surfaces(
         modelled_radii,
         own_gap,
         cut_corners,
+        kept_ends,
+        departures,
+        diagonals: !opening_corners.is_empty(),
         pieces: std::sync::OnceLock::new(),
         origins: panel_origins,
         seam_drills,
@@ -4003,6 +4156,55 @@ fn ring_tol(dev: &Development) -> f64 {
     (size * 1e-6).max(1e-6)
 }
 
+/// A bend modelled with its radius, as the body has it (see [`set_back_ends`]): its joint and that
+/// joint's anchors, how far its tangent line lies from each, how far along them its cylinder's edge
+/// on the `a` panel and on the `b` panel runs, and how far the rule's bend reaches from its sharp.
+struct OwnBend {
+    joint: usize,
+    a: Anchor,
+    b: Anchor,
+    runs: [(f64, f64); 2],
+    setback: f64,
+    reach: f64,
+}
+
+/// The ends of the body's bends that stand back from every corner they could close: the bend's
+/// joint, and whether the end is at its anchors' length. Two bends standing on one panel and
+/// closed at a corner of it end where their tangent lines on the panel cross, whatever relief is
+/// cut there and however far apart their flanges stand (see [`settle`]). A bend whose cylinder ends
+/// elsewhere, with its edge on that panel and with the longer of its two edges, was made to end
+/// there: a flange set back from the edge's end, or cut short. Closed, the bend would run on to the
+/// corner or stop short of its own end, a sheet of another volume than the body's, so such an end
+/// is kept as [`SurfaceSheet::kept_ends`] keeps a flange's set-back. Corners are looked for as far
+/// off as [`close_corners_on`](crate::sheet_surface_features::close_corners_on) closes them, on a
+/// sheet `t` thick; `near` is how near two points are one.
+fn set_back_ends(bends: &[OwnBend], t: f64, near: f64) -> Vec<(usize, bool)> {
+    use cad_geom::sheet_corner::{StandingBend, end_at_corner};
+    // Each bend's end that has a corner to close: whether it ends where one of them would end it.
+    let mut ends: BTreeMap<(usize, bool), bool> = BTreeMap::new();
+    // The bend on each of its panels, with that panel and the one across it.
+    let sides = |b: &OwnBend| {
+        let [on_a, on_b] = b.runs;
+        let longest = (on_a.0.min(on_b.0), on_a.1.max(on_b.1));
+        let on = |an: &Anchor, side: f64, beside| StandingBend { origin: an.origin, dir: an.dir, side, setback: b.setback, beside, longest };
+        [(on(&b.a, 1.0, on_a), b.a.panel, b.b.panel), (on(&b.b, -1.0, on_b), b.b.panel, b.a.panel)]
+    };
+    for x in bends {
+        for y in bends.iter().filter(|y| y.joint != x.joint) {
+            for (on_x, panel_x, wall_x) in sides(x) {
+                for (on_y, panel_y, wall_y) in sides(y) {
+                    if panel_x != panel_y || wall_x == wall_y {
+                        continue;
+                    }
+                    let Some(end) = end_at_corner(&on_x, &on_y, x.reach + y.reach + t, near) else { continue };
+                    *ends.entry((x.joint, end.at_end)).or_insert(false) |= end.meets;
+                }
+            }
+        }
+    }
+    ends.into_iter().filter(|(_, there)| !there).map(|(end, _)| end).collect()
+}
+
 /// What closing the corners of one bend left (see [`close_body_corners`]).
 struct ClosedCorners {
     origins: Vec<RegionOrigins>,
@@ -4018,10 +4220,11 @@ struct ClosedCorners {
 /// back from the corner's mitre line by a length that grows with the gap (see
 /// [`solidcraft_feature_sheet_metal::Lap::cuts`]), so a gap wider than the body's own cuts the body's
 /// flanges back, and a gap the body's own to within `tol` would leave a step of that size where the
-/// cut meets the flange's end, a sliver no face is built from. The gap is the body's own where it
-/// lies within `tol` of it (the cut moves a flange's end by less than `tol`: the geometry's own
-/// tolerance, a millionth of the body's size). Wider, the rule's gap stands and the corner is said
-/// to be cut back.
+/// cut meets the flange's end, a sliver no face is built from. No corner closes at a bend's end
+/// that is `kept` (the bend's joint, and whether the end is at its anchors' length). The gap is the
+/// body's own where it lies within `tol` of it (the cut moves a flange's end by less than `tol`: the
+/// geometry's own tolerance, a millionth of the body's size). Wider, the rule's gap stands and the
+/// corner is said to be cut back.
 #[allow(clippy::too_many_arguments)]
 fn close_body_corners(
     model: &mut Sheet,
@@ -4030,11 +4233,12 @@ fn close_body_corners(
     gap: f64,
     j: usize,
     body_joints: &[Joint],
+    kept: &dyn Fn(usize, bool) -> bool,
     tol: f64,
 ) -> Result<ClosedCorners> {
     let t = model.thickness;
     let before = model.clone();
-    let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, gap, j, Some(body_joints), &|_, _| false)?;
+    let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, gap, j, Some(body_joints), kept)?;
     let limits: Vec<(f64, f64, usize, Vec2)> = model
         .joints
         .iter()
@@ -4047,7 +4251,7 @@ fn close_body_corners(
     // A flange end moves by `slope` for each mm of gap.
     if gap != limit && (gap - limit).abs() * slope <= tol {
         *model = before;
-        let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, limit, j, Some(body_joints), &|_, _| false)?;
+        let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, limit, j, Some(body_joints), kept)?;
         return Ok(ClosedCorners { origins: next, limit: Some(limit), cut: Vec::new() });
     }
     let cut = limits.iter().filter(|(l, s, ..)| gap > *l && (gap - *l) * *s > tol).map(|(_, _, panel, c)| (*panel, *c)).collect();
@@ -5178,6 +5382,7 @@ impl SurfaceConversion {
         let folded = fold_onto(&self.sheet, &self.development, &placed)?;
         let mut solids = Vec::with_capacity(parts.len());
         for (part, pieces) in parts {
+            crate::progress::not_stopped("sheet metal")?;
             let made = crate::sheet_surface_fold::solid(
                 &self.development,
                 &folded,
@@ -5202,6 +5407,7 @@ impl SurfaceConversion {
                 if own_bend(*a, *b) {
                     continue;
                 }
+                crate::progress::not_stopped("sheet metal")?;
                 let shared = match solidcraft_kernel::boolean(sa, sb, solidcraft_kernel::BoolOp::Intersect) {
                     Ok(Some(o)) => o,
                     Ok(None) => continue,
@@ -6264,7 +6470,7 @@ impl SurfaceSheet {
             bend_reliefs: Vec::new(),
             torn: Vec::new(),
             junctions: Vec::new(),
-            kept_ends: Vec::new(),
+            kept_ends: c.kept_ends.clone(),
             leaning: Vec::new(),
             slits: Vec::new(),
             junction_tears: Vec::new(),
@@ -9335,6 +9541,117 @@ mod tests {
             }
             let speedup = if after == 0 { "no edge read".to_string() } else { format!("{:.1}x", before as f64 / after as f64) };
             println!("| {name}: edge readings | {before} | {after} | {speedup} |");
+        }
+    }
+
+    /// A plate 100 x 80 x 2 with `nx` by `ny` square holes, 2 + 4 + 4 `nx` `ny` faces.
+    fn holed_plate(nx: usize, ny: usize) -> crate::ModelBody {
+        use solidcraft_geom::Loop2Geom;
+        let rectangle = |x: f64, y: f64, w: f64, h: f64| {
+            let corners = [Vec2::new(x, y), Vec2::new(x + w, y), Vec2::new(x + w, y + h), Vec2::new(x, y + h)];
+            Loop2::polygon(&corners)
+        };
+        let (px, py) = (90.0 / nx as f64, 70.0 / ny as f64);
+        let side = px.min(py) / 2.0;
+        let mut holes = Vec::new();
+        for i in 0..nx {
+            for j in 0..ny {
+                holes.push(rectangle(5.0 + px * i as f64 + side / 2.0, 5.0 + py * j as f64 + side / 2.0, side, side).reversed());
+            }
+        }
+        let region = Region2 { outer: rectangle(0.0, 0.0, 100.0, 80.0), holes };
+        let body = solidcraft_kernel::extrude(&cad_values::Plane::XY, &[region], 0.0, 2.0).unwrap().remove(0);
+        crate::ModelBody::new("Plate".into(), body, 1)
+    }
+
+    /// `body` recognized and made the sheet of a rule of its own thickness, and what it has cut in
+    /// it read onto that, as Recognize Sheet Metal does.
+    fn sheet_of(body: &crate::ModelBody) -> crate::Result<crate::SurfaceSheet> {
+        let rule = super::ConvertRule {
+            thickness: 2.0,
+            k_factor: 0.44,
+            bend_radius: 2.0,
+            gap: 0.5,
+            corner_relief: super::ReliefShape::Notch,
+            corner_relief_size: 1.0,
+            relief_width: 1.0,
+            relief_depth: 1.0,
+            bend_relief: crate::sheet::BendReliefShape::Rectangular,
+        };
+        let faces = super::SheetFaces::Sheet { face: None, skip: &[], keep_radii: false };
+        let read = super::convert_surfaces(body, &|_| Ok(rule), &[], faces, &[], false, &crate::IDENTITY)?;
+        let (sheet, solid) = crate::SurfaceSheet::converted("Plate", "T1", &read, 1, &crate::naming::face_names(body))?;
+        Ok(crate::sheet_surface_cuts::engraved(&sheet, &solid, &body.body, read.drawn_places.as_deref())?.0)
+    }
+
+    /// Counts the questions whether to stop, answers yes from question `from` on, and keeps where the
+    /// work was at each that came more than `slow` after the one before.
+    struct Asked {
+        from: usize,
+        slow: std::time::Duration,
+        asked: std::sync::atomic::AtomicUsize,
+        last: std::sync::Mutex<(std::time::Instant, Vec<(std::time::Duration, String)>)>,
+    }
+
+    impl Asked {
+        fn new(from: usize, slow: std::time::Duration) -> std::sync::Arc<Asked> {
+            let last = std::sync::Mutex::new((std::time::Instant::now(), Vec::new()));
+            std::sync::Arc::new(Asked { from, slow, asked: Default::default(), last })
+        }
+        fn count(&self) -> usize {
+            self.asked.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl solidcraft_kernel::watch::Watch for Asked {
+        fn cancelled(&self) -> bool {
+            let mut last = self.last.lock().unwrap();
+            let waited = last.0.elapsed();
+            if waited > self.slow {
+                last.1.push((waited, std::backtrace::Backtrace::force_capture().to_string()));
+            }
+            last.0 = std::time::Instant::now();
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= self.from
+        }
+        fn progress(&self, _stage: &'static str, _done: usize, _total: usize) {}
+    }
+
+    /// Review of #40299: a Cancel during Recognize was seen only once the whole body was read. The plate
+    /// has 2 + 4 + 4 * 12 = 54 faces, and the reading asks at least once for each. Told to stop at any
+    /// question, it ends with the cancel, having asked fewer times more than there are faces, and never
+    /// reads as a refusal of the body.
+    #[test]
+    fn a_conversion_asks_at_every_face_whether_to_stop() {
+        let body = holed_plate(4, 3);
+        let never = std::time::Duration::MAX;
+        let all = Asked::new(usize::MAX, never);
+        let sheet = solidcraft_kernel::watch::watching(all.clone(), || sheet_of(&body)).unwrap();
+        assert_eq!((sheet.sheet.panels.len(), sheet.regions[0].holes.len()), (1, 12));
+        let asked = all.count();
+        assert!(asked > 216, "{asked} questions");
+        for from in [0, 1, 54, 108, 216, asked / 2, asked * 3 / 4] {
+            let stop = Asked::new(from, never);
+            let error = solidcraft_kernel::watch::watching(stop.clone(), || sheet_of(&body)).unwrap_err().to_string();
+            assert!(error.contains("cancel"), "stopped at {from} of {asked}: {error}");
+            assert!(stop.count() < from + 54, "stopped at {from} of {asked}, but asked {} times", stop.count());
+        }
+    }
+
+    /// The longest times a conversion of a plate with 300 holes goes without asking whether to stop,
+    /// and where it was at the question after each.
+    #[test]
+    #[ignore = "bench: prints the longest waits between two questions"]
+    fn conversion_waits_bench() {
+        let body = holed_plate(20, 15);
+        let watch = Asked::new(usize::MAX, std::time::Duration::from_millis(50));
+        let start = std::time::Instant::now();
+        solidcraft_kernel::watch::watching(watch.clone(), || sheet_of(&body)).unwrap();
+        println!("{:?} in all, {} questions", start.elapsed(), watch.count());
+        let mut waits = watch.last.lock().unwrap().1.clone();
+        waits.sort_by_key(|w| std::cmp::Reverse(w.0));
+        for (waited, at) in waits.iter().take(12) {
+            println!("{waited:?}");
+            at.lines().filter(|l| l.contains("sheet_surface")).take(6).for_each(|l| println!("    {}", l.trim()));
         }
     }
 }
