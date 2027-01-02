@@ -1610,6 +1610,22 @@ impl FlangeEdge {
     }
 }
 
+/// Where an edge flange's set-back is measured from on an edge part of which an earlier flange
+/// stands on. With either of the last two, the flange takes the free part of the edge it was
+/// picked on and never starts inside the other flange.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(rename_all = "snake_case")]
+pub enum SetbackFrom {
+    /// As the edge was read before this was saved (#46502): from the end of the whole edge where
+    /// the earlier flange leaves it one line, from that of the free part where it parts it.
+    #[default]
+    AsSaved,
+    /// The end of the whole edge, past the earlier flange.
+    WholeEdge,
+    /// The end of the free part the flange is on.
+    FreePart,
+}
+
 /// One segment of an edge flange's edge: a stretch of the edge as fractions of the stretch the
 /// sheet still has (`from`, `to`, 0…1), with its own angle, height and side where given (the
 /// edge's, then the feature's, where left out). See `eval_more::segment_runs`.
@@ -4097,6 +4113,11 @@ pub enum FeatureKind {
         /// designs saved before had it, some with the flange built on that other wall.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         open_picks: Vec<bool>,
+        /// For each of `edges`, by place, where its start's and its end's set-back are measured
+        /// from when an earlier flange stands on part of the same edge (#46502). Empty, or twice
+        /// `as_saved`: the edge is read as designs saved before had it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        setback_from: Vec<[SetbackFrom; 2]>,
     },
     /// A corner shared by two bends, saved by their source-edge identities.
     SheetCornerJoin {
