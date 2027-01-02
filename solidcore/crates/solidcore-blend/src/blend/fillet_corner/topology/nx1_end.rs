@@ -1771,17 +1771,17 @@ const STRAIGHT: f64 = 1e-3;
 /// end faces run on under the material it adds. Where N leaves away from the edge, its End keeps
 /// its one face (#3330).
 ///
-/// With `run_on` the section may also stand past the edge's end at the vertex, for a concave round
-/// of constant radius whose N leaves square to the edge or nearly so, as where a loft's twisted
-/// bottom meets the flat bottom of the part it joins (#42457). It is then solved on the faces and
-/// the straight edge run on past their ends, as the trace runs them on, and only where neither end
-/// face alone ends both rails ([`ridge::ends_on_both`]).
+/// A concave circular round of constant radius where neither end face alone ends both rails
+/// ([`ridge::ends_on_both`]) is solved on the faces and the straight edge run on past their ends,
+/// as the trace runs them on. Its section may also stand past the edge's end at the vertex, as
+/// where N leaves square to the edge: a loft's twisted bottom meets the flat bottom of the part it
+/// joins (#42457). A solve that fails past the faces' ends finds no section.
 ///
-/// The last value is how far past the vertex the end faces are needed, 0 without `run_on`.
+/// The last value is how far past the vertex the end faces are needed there, 0 elsewhere.
 ///
 /// # Errors
 /// Those of the topology walks, the evaluations and the section solves.
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)] // one solve: topology, then a two-unknown Newton step
+#[allow(clippy::too_many_lines)] // one solve: topology, then a two-unknown Newton step
 fn notch_split(
     k: &Kernel,
     target: &mut Brep,
@@ -1789,12 +1789,14 @@ fn notch_split(
     filleted: EdgeuseId,
     vertex: VertexId,
     sides: [EdgeuseId; 2],
-    run_on: bool,
     tol: f64,
 ) -> Result<Option<(SeamEnd, FaceId, EdgeId, f64)>> {
-    let linear = solver.base().fillet_surface_generator().map(
+    let generator = solver.base().fillet_surface_generator().map(
         crate::blend::fillet_solver::p1::FilletSurfaceGenerator::fillet_surface_generator_type,
-    ) == Some(crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType::Linear);
+    );
+    let of = |kind| generator == Some(kind);
+    let linear = of(crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType::Linear);
+    let circular = of(crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType::Circular);
     let variable = matches!(solver, SolverObject::VariableRadius(_));
     let (a, b) = match &*solver {
         SolverObject::ConstantRadius(cr) => (cr.fillet_radius(0)?, cr.fillet_radius(1)?),
@@ -1845,7 +1847,7 @@ fn notch_split(
     };
     // (a loft's rail is a spline, straight where the loft is ruled)
     let straight = match edge::curve(target, notch)? {
-        Some(curve) if concave => is_straight(curve, STRAIGHT * tol)?,
+        Some(curve) if concave && (linear || circular) => is_straight(curve, STRAIGHT * tol)?,
         curve => matches!(curve.map(Curve::kind), Some(CurveKind::Line(_))),
     };
     let far = if edge::start_vertex(target, notch)? == Some(vertex) {
@@ -1875,36 +1877,29 @@ fn notch_split(
     let out = line.out;
     // whether N continued crosses the round past the edge's end at the vertex, not along it
     let beyond = tangent_leaving(k, target, ef, vertex)?.is_some_and(|into| out.dot(into) < 0.0);
-    // A concave blend's End, a round's or a chamfer's (#41791), keeps its cap on one face,
+    // where neither end face alone ends both rails: how far the two are needed past the vertex
+    let needed = if concave && circular && !variable {
+        ridge::ends_on_both(k, target, filleted, sides, vertex, -out, r, tol)?
+    } else {
+        None
+    };
+    let run_on = needed.is_some();
+    // Any other concave blend's End, a round's or a chamfer's (#41791), keeps its cap on one face,
     // extended, unless N continued advances into the filleted edge's run: under an overhang it
     // does not (#3330)
-    let into = if concave {
+    let into = if concave && !run_on {
         // (of length 1: the crossing's station is measured along it below)
         let Some(into) = tangent_leaving(k, target, ef, vertex)?.and_then(|t| t.unitize().ok())
         else {
             return Ok(None);
         };
-        if run_on {
-            None
-        } else if out.dot(into) <= 0.0 {
+        if out.dot(into) <= 0.0 {
             return Ok(None);
-        } else {
-            Some(into)
         }
+        Some(into)
     } else {
         None
     };
-    let mut needed = 0.0;
-    if run_on {
-        if !concave || linear || variable {
-            return Ok(None);
-        }
-        let Some(reach) = ridge::ends_on_both(k, target, filleted, sides, vertex, -out, r, tol)?
-        else {
-            return Ok(None);
-        };
-        needed = reach;
-    }
     // the filleted edge's parameter at the vertex
     let mut interval = edge::interval(target, ef)?;
     let mut t_v = if edge::start_vertex(target, ef)? == Some(vertex) {
@@ -1971,7 +1966,7 @@ fn notch_split(
         }
     };
     // the ball's section at the edge's parameter t: its centre and its two contacts
-    let mut section_at = |t: f64| -> Result<Option<[Point3; 3]>> {
+    let mut solve_at = |t: f64| -> Result<Option<[Point3; 3]>> {
         let Some(section) = edge_section(&mut *ops, k, target, &curve, t, &domains)? else {
             return Ok(None);
         };
@@ -1992,6 +1987,10 @@ fn notch_split(
             (c.distance(p0) - a).abs() <= tol && (c.distance(p1) - b).abs() <= tol
         };
         Ok(ball.then_some([c, p0, p1]))
+    };
+    let mut section_at = |t: f64| match solve_at(t) {
+        Err(e) if run_on && !e.is_cancelled() => Ok(None),
+        section => section,
     };
     // the start: u where N's line meets the cross-section (ball or chord) at the vertex
     let Some([c, p0, p1]) = section_at(t_v)? else {
@@ -2160,14 +2159,15 @@ fn notch_split(
         return Ok(None);
     }
     if run_on {
-        // the crossing's section stands near the vertex and does not pass the edge's other end
-        let station = curve.evaluate_point(k, t)?;
-        let past_the_other_end = if t_v <= interval.min() {
-            t >= interval.max()
+        // the crossing's section stands within the edge's run, or near the vertex past its end
+        let at_min = t_v <= interval.min();
+        let (before, past_the_other_end) = if at_min {
+            (t < t_v, t >= interval.max())
         } else {
-            t <= interval.min()
+            (t > t_v, t <= interval.min())
         };
-        if station.distance(at) > reach || past_the_other_end {
+        let far = curve.evaluate_point(k, t)?.distance(at) > reach;
+        if past_the_other_end || (before && far) {
             return Ok(None);
         }
     }
@@ -2187,7 +2187,7 @@ fn notch_split(
         },
         f0,
         e0,
-        needed,
+        needed.unwrap_or(0.0),
     )))
 }
 
@@ -2886,18 +2886,15 @@ impl FilletCorner {
         let seam = match seam {
             Some(se) => Some(se),
             None if split_end => {
-                let tol = self.approx_tol_3d;
-                let mut found =
-                    notch_split(k, target, solver, filleted, vertex, sides, false, tol)?;
-                if found.is_none() {
-                    // (past the faces' ends a solve that fails is one that finds nothing)
-                    found = match notch_split(k, target, solver, filleted, vertex, sides, true, tol)
-                    {
-                        Err(e) if !e.is_cancelled() => None,
-                        found => found?,
-                    };
-                }
-                match found {
+                match notch_split(
+                    k,
+                    target,
+                    solver,
+                    filleted,
+                    vertex,
+                    sides,
+                    self.approx_tol_3d,
+                )? {
                     Some((se, face, edge, needed)) => {
                         ext_dist = ext_dist.max(2.0 * needed);
                         end_face = Some(face);

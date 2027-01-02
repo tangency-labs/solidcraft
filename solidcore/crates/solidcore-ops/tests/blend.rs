@@ -16380,6 +16380,10 @@ fn a_round_beside_a_twisted_loft_side_ends_on_both_end_faces() {
             "lean {lean} {at:?} r {r}: added {added:.6}, {want:.6}"
         );
     }
+    // the split is the circle's: a curvature-continuous round has another section, and stays refused
+    let b = bars_with_a_twisted_arm();
+    let edge = edge_at(&b, turned);
+    assert!(blend(&b, Blend::Curvature, &[edge], &[2.0], &[], Corners::Filled).is_err());
 }
 
 /// A bar of 20 x 34 along x that kinks at x = 20: from there to x = 35 its bottom z = 0 rises by
