@@ -728,3 +728,87 @@ fn joined_forty_mm_extrude_cap_takes_a_following_sketch_in_a_part() {
     assert!((plane.origin.z - 40.).abs() < 1e-7);
     assert!(plane.normal().dot(Vec3::new(0., 0., 1.)) > 1. - 1e-9);
 }
+
+/// Parts A, B and C side by side. B's boss runs from z 0 to the point `to`, and a part D follows it.
+/// Returns the occurrences of A, B and C.
+fn boss_to_object(session: &mut Session, to: [f64; 3]) -> [u64; 3] {
+    let mut occurrences = [0; 3];
+    for (i, name) in ["A", "B", "C"].into_iter().enumerate() {
+        run(session, "component.activate", json!({"component":"root"}));
+        occurrences[i] = run(session, "component.create", json!({"name":name,"grounded":false}))["occurrence"].as_u64().unwrap();
+        run(session, "solid.box", json!({"corner":[40.0 * i as f64,0,20],"length":20,"width":20,"height":10,"body_name":format!("Block{name}")}));
+    }
+    run(session, "component.activate", json!({"component":"B"}));
+    let sketch = run(session, "sketch.create", json!({"plane":"XY"}))["sketch"].as_u64().unwrap();
+    run(session, "sketch.rectangle.two_point", json!({"p0":[45,5],"p1":[55,15]}));
+    run(session, "sketch.finish", json!({}));
+    run(session, "solid.extrude", json!({"sketch":sketch,"to":to,"operation":"new","body_name":"Boss","name":"Boss"}));
+    run(session, "component.activate", json!({"component":"root"}));
+    run(session, "component.create", json!({"name":"D","grounded":false}));
+    run(session, "solid.box", json!({"corner":[120,0,0],"length":5,"width":5,"height":5}));
+    run(session, "component.activate", json!({"component":"root"}));
+    occurrences
+}
+
+/// Moves `occurrence` by `by`; the number of features computed again. The result is what a fresh
+/// evaluation gives.
+fn recomputed_by_move(session: &mut Session, occurrence: u64, by: [f64; 3]) -> usize {
+    run(session, "occurrence.move", json!({"occurrence":occurrence,"translate":by}));
+    assert_fresh_world(session);
+    session.model.last_recomputed
+}
+
+fn boss_height(session: &Session) -> f64 {
+    session.model.state().body("Boss").unwrap().measure().unwrap().volume / 100.0
+}
+
+#[test]
+fn moving_a_part_keeps_a_to_object_extrude_that_ends_elsewhere() {
+    // The boss ends on its own part's block, then on C's.
+    for (to, also_unread) in [([50., 10., 20.], 2), ([90., 10., 20.], 0)] {
+        let mut session = Session::default();
+        let parts = boss_to_object(&mut session, to);
+        assert!((boss_height(&session) - 20.0).abs() < 1e-9);
+        assert_eq!(recomputed_by_move(&mut session, parts[0], [0., -50., 3.]), 0, "to {to:?}: A moved");
+        assert!((boss_height(&session) - 20.0).abs() < 1e-9);
+        // A comes to lie at the picked point: the boss still ends on the face it names.
+        let onto = [to[0] - 10., 50., -5.];
+        assert_eq!(recomputed_by_move(&mut session, parts[0], onto), 0, "to {to:?}: A moved onto the pick");
+        assert!((boss_height(&session) - 20.0).abs() < 1e-9);
+        assert_eq!(recomputed_by_move(&mut session, parts[also_unread], [0., 200., 0.]), 0, "to {to:?}: another part moved");
+    }
+}
+
+#[test]
+fn moving_the_target_or_the_part_of_a_to_object_extrude_rebuilds_it() {
+    let mut session = Session::default();
+    let [_, own, target] = boss_to_object(&mut session, [90., 10., 20.]);
+    assert!(recomputed_by_move(&mut session, target, [0., 0., 5.]) > 0);
+    assert!((boss_height(&session) - 25.0).abs() < 1e-9);
+    assert!(recomputed_by_move(&mut session, own, [0., 0., 10.]) > 0);
+    assert!((boss_height(&session) - 15.0).abs() < 1e-9);
+}
+
+#[test]
+fn a_to_object_pick_found_by_its_point_follows_a_part_moved_there() {
+    let mut session = Session::default();
+    let [a, _, target] = boss_to_object(&mut session, [90., 10., 20.]);
+    session.doc_mut().features.iter_mut().find(|f| f.name == "Boss").unwrap().face_names.clear();
+    // The target leaves the picked point and A's underside comes to it, a little lower.
+    recomputed_by_move(&mut session, target, [0., 100., 0.]);
+    assert!(recomputed_by_move(&mut session, a, [80., 0., -0.25]) > 0);
+    assert!(recomputed_by_move(&mut session, a, [0., 0., 0.25]) > 0, "a point pick reads every part");
+}
+
+#[test]
+fn a_pattern_of_a_to_object_extrude_is_right_after_an_unrelated_move() {
+    let mut session = Session::default();
+    let [a, _, target] = boss_to_object(&mut session, [90., 10., 20.]);
+    run(&mut session, "component.activate", json!({"component":"B"}));
+    run(&mut session, "solid.pattern.rectangular", json!({"features":["Boss"],"dir1":[0,1,0],"count1":2,"spacing1":30}));
+    run(&mut session, "component.activate", json!({"component":"root"}));
+    assert!(session.model.results.iter().all(|r| r.error.is_none()), "{:?}", session.model.results);
+    recomputed_by_move(&mut session, a, [80., 30., -5.]);
+    recomputed_by_move(&mut session, target, [0., 0., 5.]);
+    assert!((boss_height(&session) - 25.0).abs() < 1e-9);
+}
