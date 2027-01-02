@@ -450,6 +450,22 @@ mod tests {
         assert_eq!((saved.size.as_str(), saved.length), ("M10", Some(40.0)));
     }
 
+    /// Choose `option` in the Length list as a person would: the last entry is below the list's view
+    /// until the mouse wheel has turned it to its end.
+    fn choose_length(h: &mut crate::scenario::Harness, option: &str) {
+        let at = |name: &str| crate::scenario::handle_at(name).unwrap_or_else(|| panic!("{name}"));
+        h.step(&json!({"click": {"handle": "dialog:Length"}})).unwrap();
+        h.frames(2);
+        if option == tr!("parts.length_other") {
+            let first = editor(&h.app).lengths().unwrap()[0];
+            let over = at(&format!("dialog:Length:{}", crate::dialogs_parts::length_label(&h.app, "socket_head_cap_screw", first)));
+            h.call("ui.scroll", json!({"x": over.x, "y": over.y, "delta": -10000.0}));
+            h.frames(60);
+        }
+        h.step(&json!({"click": {"handle": format!("dialog:Length:{option}")}})).unwrap();
+        h.frames(3);
+    }
+
     /// #46591: the Length list ends with an entry for a typed length, as in Insert Part. Nothing is applied
     /// while the text is no length, and a listed length picked afterwards puts the typed one aside.
     #[test]
@@ -470,8 +486,7 @@ mod tests {
             h.frames(3);
         };
         assert_eq!(length(&h), Ok(None), "nothing changed yet");
-        crate::dialogs_thread::tests::choose_listed(&mut h, "Length", tr!("parts.length_other"));
-        h.frames(3);
+        choose_length(&mut h, tr!("parts.length_other"));
         for text in ["", "long", "0 mm", "2001 mm"] {
             write(&mut h, text);
             assert_eq!(length(&h), Err(tr!("parts.length_unread").to_string()), "{text:?}");
@@ -483,12 +498,10 @@ mod tests {
         let listed = editor(&h.app).lengths().unwrap();
         assert!(listed.contains(&20.0) && !listed.contains(&33.5), "the part's own length stays listed: {listed:?}");
         let label = crate::dialogs_parts::length_label(&h.app, "socket_head_cap_screw", 25.0);
-        crate::dialogs_thread::tests::choose_listed(&mut h, "Length", &label);
-        h.frames(3);
+        choose_length(&mut h, &label);
         assert_eq!(length(&h), Ok(Some(json!(25.0))));
         assert!(editor(&h.app).typed_length.is_none());
-        crate::dialogs_thread::tests::choose_listed(&mut h, "Length", tr!("parts.length_other"));
-        h.frames(3);
+        choose_length(&mut h, tr!("parts.length_other"));
         write(&mut h, "33.5");
         apply(&mut h.app);
         assert_eq!(configuration(&h.app, id).as_deref(), Some("M6×33.5"));
