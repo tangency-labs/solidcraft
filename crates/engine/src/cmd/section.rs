@@ -99,7 +99,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          section and cuts nothing until shown); or folder: false (hide the Analysis folder: the planes on show stop cutting and \
          come back with folder: true; while it is hidden, hide and show change only which planes come back, and a plane added or \
          moved shows it again, with them, and so does adding a plane it would bring back, which adds none); or clear: true (all planes); save?: a name, to keep the plane made or moved as a saved \
-         section of that name too (one plane, or a box's three; replaces a saved section of that name; saved with the design). Each change is one \
+         section of that name too (one plane, or a box's three; replaces a saved section of that name; saved with the design); save_plane?: with \
+         save, the id of the plane of that saved section which this plane takes the place of, its other planes staying. Each change is one \
          undo step; the design is untouched unless `save` is given. \
          follow?: true for a unique named construction plane, {feature,path} for a placed plane or axis, {body,face} or {body,edge} \
          for an exact indexed pick, or {saved,plane} to reuse a support. Requires save. An explicit world plane, x_direction and pivot \
@@ -289,6 +290,12 @@ fn apply(s: &mut Session, p: &Value) -> Result<(Value, Option<Vec<String>>)> {
         }
         None
     };
+    // The saved section's other planes, when `save_plane` says which one this plane takes over.
+    // Resolved before the change, which forgets where the moved plane came from.
+    let over = match p.get("save_plane").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(saved_plane_over(s, save.as_deref(), v)?),
+    };
     let made = if around.is_some() { Value::Null } else { change(s, &params)? };
     prune_slices(s);
     if let Some(name) = save {
@@ -310,7 +317,10 @@ fn apply(s: &mut Session, p: &Value) -> Result<(Value, Option<Vec<String>>)> {
         if planes.is_empty() {
             return Err(bad(cmd, "no plane to save"));
         }
-        keep(s, name, planes)?;
+        match over.zip(planes.first().cloned()) {
+            None => keep(s, name, planes)?,
+            Some((over, kept)) => keep_over(s, name, over, kept)?,
+        }
     }
     // A plane on show shows the folder again, with the planes it hid.
     if !s.section.is_empty()
@@ -340,7 +350,8 @@ fn cut_to_box(s: &mut Session, p: &Value, b: &Value) -> Result<Vec<String>> {
         flag(p, key, cmd)?;
     }
     let given = |v: &Value, key: &str| v.get(key).is_some_and(|v| !v.is_null());
-    let others = ["plane", "offset", "at", "flip", "slice", "replace", "remove", "hide", "show", "folder", "follow", "x_direction", "pivot"];
+    let others =
+        ["plane", "offset", "at", "flip", "slice", "replace", "remove", "hide", "show", "folder", "follow", "x_direction", "pivot", "save_plane"];
     if let Some(key) = others.iter().find(|k| given(p, k)) {
         return Err(bad(cmd, format!("`box` makes the whole section: give it without `{key}`")));
     }
@@ -407,6 +418,46 @@ pub fn saved_section_box(planes: &[SavedSectionPlane]) -> Option<Aabb3> {
     let cuts: Vec<SectionPlane> = planes.iter().map(|c| SectionPlane { id: c.id, origin: c.origin, normal: c.normal }).collect();
     let slices = planes.iter().filter_map(|c| Some((c.id, c.slice?))).collect();
     crate::section_box(&cuts, &slices)
+}
+
+/// The saved section `save` names and its plane `save_plane` names, with where its planes are
+/// on show (section slot, saved plane id).
+struct SavedOver {
+    id: u64,
+    plane: u64,
+    planes: Vec<SavedSectionPlane>,
+    on_show: Vec<(u64, u64)>,
+}
+
+fn saved_plane_over(s: &Session, save: Option<&str>, plane: &Value) -> Result<SavedOver> {
+    let cmd = "inspect.section";
+    let name = save.ok_or_else(|| bad(cmd, "`save_plane` needs `save`"))?;
+    let plane = plane.as_u64().ok_or_else(|| bad(cmd, "`save_plane` must be the id of one of the saved section's planes"))?;
+    let saved = s
+        .doc
+        .saved_sections
+        .iter()
+        .find(|x| x.name == name && x.planes.iter().any(|q| q.id == plane))
+        .ok_or_else(|| bad(cmd, format!("no saved section `{name}` with a plane {plane}")))?;
+    let on_show = s.section_sources.iter().filter(|(_, (id, q))| *id == saved.id && *q != plane).map(|(&slot, &(_, q))| (slot, q)).collect();
+    Ok(SavedOver { id: saved.id, plane, planes: saved.planes.clone(), on_show })
+}
+
+/// Keep `made` in place of one plane of a saved section, the others staying as saved.
+fn keep_over(s: &mut Session, name: String, over: SavedOver, made: SavedSectionPlane) -> Result<()> {
+    let slot = made.id;
+    let made = SavedSectionPlane { id: over.plane, ..made };
+    let planes = over.planes.into_iter().map(|q| if q.id == over.plane { made.clone() } else { q }).collect();
+    keep(s, name, planes)?;
+    // The section on show may number its planes otherwise than the saved one does.
+    s.section_sources.retain(|_, (id, _)| *id != over.id);
+    for (slot, plane) in over.on_show.into_iter().chain([(slot, over.plane)]) {
+        if s.saved_section_plane(over.id, plane).is_some_and(|q| q.attachment.is_some()) {
+            s.section_sources.insert(slot, (over.id, plane));
+        }
+    }
+    s.sync_section_sources();
+    Ok(())
 }
 
 /// Move the planes `ids` names between those on show and the hidden ones.
@@ -659,6 +710,22 @@ fn reply(s: &Session, made: Value) -> Value {
     answer
 }
 
+/// A construction plane (name or id) as it stands in the world, with its own x and y axes.
+pub(super) fn construction_plane(s: &Session, v: &Value, cmd: &str) -> Result<Plane> {
+    let r = super::features::plane_param(s, Some(v), cmd)?;
+    let solidcraft_doc::PlaneRef::Construction { feature, .. } = &r else { return Err(bad(cmd, "`plane` must be a plane")) };
+    let st = s.world_state()?;
+    let c = st
+        .construct
+        .iter()
+        .find(|c| c.feature == feature.0)
+        .ok_or_else(|| bad(cmd, format!("construction plane `{feature}` is not built (rolled back, suppressed or failed)")))?;
+    let solidcraft_doc::construct::ConstructGeom::Plane(pl) = &c.geom else {
+        return Err(bad(cmd, format!("construction plane `{}` is not built (rolled back, suppressed or failed)", c.name)));
+    };
+    Ok(*pl)
+}
+
 /// What an `{origin, normal}` plane's `origin` and `normal` may be: three numbers, each below 1e9
 /// in size, as every other place and direction (`params::vec3`).
 const PLANE_ORIGIN: &str = "the plane's `origin` must be a point [x, y, z] of numbers (each below 1e9 in size)";
@@ -666,7 +733,7 @@ const PLANE_NORMAL: &str = "the plane's `normal` must be a direction [x, y, z] o
 
 /// The `plane` parameter: a point on it, its unit normal and, for a named plane, the world axis
 /// along its normal.
-fn plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>)> {
+pub(super) fn plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>)> {
     Ok(match p.get("plane") {
         Some(Value::String(n)) if Plane::named(n.trim()).is_some() => {
             // Apply the same ambiguity check as modelling commands before treating a name as an origin alias.
@@ -679,17 +746,7 @@ fn plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>
         // A construction plane (name or id): where it stands in the world, its component placed,
         // as the viewport draws it. The cut and the reply are in the world.
         Some(v @ (Value::String(_) | Value::Number(_))) => {
-            let r = super::features::plane_param(s, Some(v), cmd)?;
-            let solidcraft_doc::PlaneRef::Construction { feature, .. } = &r else { return Err(bad(cmd, "`plane` must be a plane")) };
-            let st = s.world_state()?;
-            let c = st
-                .construct
-                .iter()
-                .find(|c| c.feature == feature.0)
-                .ok_or_else(|| bad(cmd, format!("construction plane `{feature}` is not built (rolled back, suppressed or failed)")))?;
-            let solidcraft_doc::construct::ConstructGeom::Plane(pl) = &c.geom else {
-                return Err(bad(cmd, format!("construction plane `{}` is not built (rolled back, suppressed or failed)", c.name)));
-            };
+            let pl = construction_plane(s, v, cmd)?;
             (pl.origin, pl.normal(), None)
         }
         Some(o @ Value::Object(_)) => {
@@ -708,7 +765,7 @@ fn plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>
 
 /// The length `key` gives. A bare number is in the design's length unit, as the Section Analysis
 /// dialog shows it.
-fn length(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
+pub(super) fn length(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
     // Left out or null is no distance; a value no distance can take is refused, not read as left
     // out (the plane would be made at the origin).
     let Some(e) = expr(p, key) else {
@@ -723,7 +780,7 @@ fn length(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
 }
 
 /// The `plane` parameter ([`plane`]) moved by `offset` or to `at`.
-fn moved_plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>)> {
+pub(super) fn moved_plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>)> {
     let (origin, normal, axis) = plane(s, p, cmd)?;
     let (offset, at) = (length(s, p, "offset", cmd)?, length(s, p, "at", cmd)?);
     let offset = match (offset, at, axis) {
@@ -734,6 +791,11 @@ fn moved_plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<
         (offset, None, _) => offset.unwrap_or(0.0),
     };
     Ok((origin - normal * offset, normal, axis))
+}
+
+/// Whether the command was cancelled: a reading of many cuts asks before each.
+pub(super) fn cancelled() -> bool {
+    solidcraft_kernel::stop_token().is_some_and(|t| t.is_cancelled()) || solidcraft_kernel::watch::cancelled()
 }
 
 /// `inspect.section.measure`: the area, perimeter and centroid of each region where a plane cuts
@@ -753,7 +815,6 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|c| c.origin.is_finite() && c.x.is_finite() && c.y.is_finite())
         .ok_or_else(|| bad(cmd, "the plane must be finite"))?;
     let named = string_list(cmd, p, "bodies")?;
-    let cancelled = || solidcraft_kernel::stop_token().is_some_and(|t| t.is_cancelled()) || solidcraft_kernel::watch::cancelled();
     let state = s.world_state()?;
     if let Some(name) = named.iter().find(|n| !state.bodies.iter().any(|b| b.name == **n)) {
         return Err(bad(cmd, format!("unknown body name `{name}`")));

@@ -1232,7 +1232,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     // Views a deferred drawing holds stay out of date without being worked on: their words say so.
     let waiting = view.stale.len() + view.stale_dimensions.len();
     if working {
-        let text = tr!("ui.sheet_page.working", count = &waiting.max(1).to_string());
+        let count = waiting.max(1).to_string();
+        let text = match crate::drawing_jobs::percent(app) {
+            Some(percent) => tr!("ui.sheet_page.working_percent", count = &count, percent = &percent.to_string()),
+            None => tr!("ui.sheet_page.working", count = &count),
+        };
         hint(&painter, free_area(app, canvas), &text);
     }
     let area = free_area(app, canvas);
@@ -1368,7 +1372,12 @@ fn view_states(
     let mut said = Vec::new();
     for state in views {
         let out_of_date = stale.contains(&state.view);
-        let words = words(&state.status, state.left_out.as_ref(), out_of_date);
+        let mut words = words(&state.status, state.left_out.as_ref(), out_of_date);
+        if let Status::Drawn = &state.status
+            && let Some(parts) = &state.uncut_bodies
+        {
+            words.push(tr!("ui.sheet_page.uncut_warning", count = &parts.count.to_string(), names = &parts.names));
+        }
         let colour = match &state.status {
             Status::Drawn => t.warning,
             Status::Placeholder(_) => t.text_dim,
@@ -1385,6 +1394,18 @@ fn view_states(
             continue;
         }
         let r = at.rect(&object.boundary_mm.unwrap_or(object.bounds_mm));
+        if matches!(state.status, Status::Drawn) && state.left_out.is_none() && !out_of_date {
+            // The section is current and whole. Keep the warning above its title, without D26's
+            // dashed Needs update outline. A cutting-line label has a boundary of its own.
+            if r.intersects(painter.clip_rect()) {
+                let mut visible = r.intersect(painter.clip_rect());
+                for label in objects.iter().filter(|o| o.kind == ObjectKind::ViewLabel && o.object == state.view && o.boundary_mm.is_none()) {
+                    visible.min.y = visible.min.y.min(at.rect(&label.bounds_mm).top() - t.space_4);
+                }
+                said.push((visible, words.join(" · "), colour, state.view));
+            }
+            continue;
+        }
         let stroke = Stroke::new(t.space_2 * 0.75, colour);
         let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
         match &state.status {
@@ -1419,6 +1440,8 @@ fn say(painter: &egui::Painter, r: Rect, text: String, colour: Color32, view: u6
         if at.y < clip.top() && r.bottom() + t.space_8 + galley.size().y <= clip.bottom() {
             at.y = r.bottom() + t.space_8;
         }
+        // Even zoomed into the view, keep the words within the visible sheet area.
+        at.y = at.y.max(clip.top());
     }
     let chip = Rect::from_min_size(at, galley.size()).expand2(vec2(t.space_4, t.space_2));
     painter.rect_filled(chip, chip.height() / 2.0, t.panel);
@@ -1869,9 +1892,18 @@ struct Only<'a> {
     labels: &'a [u64],
 }
 
-impl Only<'_> {
-    fn keeps(&self, group: &GroupMarks) -> bool {
-        self.owners.contains(&group.owner) || (group.kind == ObjectKind::ViewLabel && self.labels.contains(&group.owner))
+/// Highlight IDs arrive in order. Dragged groups can arrive in sheet order instead.
+/// Decide once per pass, without sorting or copying either list.
+fn owner_lookup(ids: &[u64]) -> impl Fn(u64) -> bool + '_ {
+    let ordered = ids.len() > 1 && ids.is_sorted();
+    move |id| if ordered { ids.binary_search(&id).is_ok() } else { ids.contains(&id) }
+}
+
+impl<'a> Only<'a> {
+    fn group_filter(self) -> impl Fn(&GroupMarks) -> bool + 'a {
+        let owners = owner_lookup(self.owners);
+        let labels = owner_lookup(self.labels);
+        move |group| owners(group.owner) || (group.kind == ObjectKind::ViewLabel && labels(group.owner))
     }
 }
 
@@ -2526,13 +2558,15 @@ impl Marks {
     /// The groups whose marks kept ink holds: those `only` picks (every group without it), less
     /// those of `except`, a detail view's callout left out with `skip_callouts`.
     fn ink_groups<'a>(&'a self, only: Option<Only<'a>>, except: &'a [u64], skip_callouts: bool) -> impl Iterator<Item = (usize, &'a GroupMarks)> {
-        self.picked(only, skip_callouts).filter(move |(_, group)| !except.contains(&group.owner))
+        let excluded = owner_lookup(except);
+        self.picked(only, skip_callouts).filter(move |(_, group)| !excluded(group.owner))
     }
 
     /// The groups `only` picks (every group without it), by index, a detail view's callout left out
     /// with `skip_callouts`.
     fn picked<'a>(&'a self, only: Option<Only<'a>>, skip_callouts: bool) -> impl Iterator<Item = (usize, &'a GroupMarks)> {
-        let keeps = move |group: &GroupMarks| !(skip_callouts && group.callout) && only.is_none_or(|only| only.keeps(group));
+        let selected = only.map(Only::group_filter);
+        let keeps = move |group: &GroupMarks| !(skip_callouts && group.callout) && selected.as_ref().is_none_or(|accept| accept(group));
         self.groups.iter().enumerate().filter(move |(_, group)| keeps(group))
     }
 
@@ -2736,10 +2770,7 @@ impl Marks {
         let mut shapes = Vec::new();
         let mut mesh = egui::Mesh::default();
         let mut dash_budget = MAX_POINTS;
-        let visible_groups = self
-            .groups
-            .iter()
-            .filter(|group| !(skip_callouts && group.callout) && only.is_none_or(|only| only.keeps(group)) && !except.contains(&group.owner));
+        let visible_groups = self.ink_groups(only, except, skip_callouts).map(|(_, group)| group);
         for (mark, ink) in visible_groups.flat_map(|group| group.inked(colours)) {
             match mark {
                 Mark::Line { .. } | Mark::Dashed { .. } | Mark::Fill { .. } => {
