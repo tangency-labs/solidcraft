@@ -93,8 +93,9 @@ fn freecad_and_rhino_files_come_in_as_a_component_named_after_the_file() {
         assert_eq!(s.doc.feature(feature).unwrap().kind.type_name(), "BaseFeature", "{name}");
         assert_eq!(s.doc.feature(feature).unwrap().component, r["component"].as_u64().unwrap(), "{name}");
         assert!((volume(&mut s) - (6000.0 + 125.0)).abs() < 1e-6, "{name}");
-        // Rhino keeps the object's name; cadmpeg leaves FreeCAD's label out, so it is the file's.
+        // Rhino keeps the object's name, FreeCAD its label.
         assert!(body_names(&s).iter().any(|n| n == "Block" || n == "block"), "{name}: {:?}", body_names(&s));
+        assert!(body_names(&s).iter().any(|n| n == "Block"), "{name}: {:?}", body_names(&s));
         assert_eq!(s.active_component, 0, "{name}: the active component is unchanged");
 
         // As written the block spans 10 × 20 × 30; up: y stands it up, (x, y, z) → (x, -z, y).
@@ -208,6 +209,38 @@ fn a_freecad_history_comes_in_as_editable_features() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #42482: a FreeCAD file inserted again after its body was removed: the body made by the rebuilt
+/// history starts clean, as one of the file's solids does.
+#[test]
+fn a_freecad_file_inserted_again_does_not_start_in_the_material_of_its_removed_body() {
+    let (dir, path) = file("again", "bracket.FCStd", BRACKET_FCSTD);
+    let insert = |s: &mut Session| run(s, "file.insert_step", json!({"path": path}))["created_bodies"].clone();
+    let settings = |s: &mut Session, name: &str| {
+        let r = run(s, "inspect.measure", json!({}));
+        let body = r["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap_or_else(|| panic!("no {name}: {r}"));
+        (body["material"].as_str().unwrap().to_string(), body["mass_g"].as_f64().unwrap() > 0.0)
+    };
+    for stuck in [false, true] {
+        let mut s = Session::default();
+        assert_eq!(insert(&mut s), json!(["Bracket"]));
+        run(&mut s, "material.assign", json!({"bodies": ["Bracket"], "material": "Steel"}));
+        run(&mut s, "body.mass", json!({"body": "Bracket", "include": false}));
+        let taker = run(&mut s, "solid.remove", json!({"bodies": ["Bracket"]}))["feature"].clone();
+        if stuck {
+            // With a feature suppressed the first body can't move aside: the new one is numbered.
+            let other = run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0]}))["feature"].clone();
+            run(&mut s, "timeline.suppress", json!({"features": [other], "suppressed": true}));
+        }
+        let (new, old) = if stuck { ("Bracket (2)", "Bracket") } else { ("Bracket", "Bracket (old)") };
+        assert_eq!(insert(&mut s), json!([new]), "stuck {stuck}");
+        assert_eq!(settings(&mut s, new), ("Default".to_string(), true), "stuck {stuck}");
+        run(&mut s, "timeline.delete", json!({"feature": taker}));
+        assert_eq!(settings(&mut s, old), ("Steel".to_string(), false), "stuck {stuck}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "stuck {stuck}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #37556: a FreeCAD file that also holds drawings opens with its history, and says once that the
 /// drawings did not come in, as it does when only its solids are asked for.
 #[test]
@@ -289,6 +322,46 @@ fn an_unrebuilt_freecad_history_brings_its_sketches_beside_the_solids() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #45394: a sketch that is hidden in FreeCAD comes in hidden beside the solids, opened or inserted,
+/// and one that is shown comes in shown. The hidden ones are in the design and can be shown.
+#[test]
+fn sketches_hidden_in_freecad_come_in_hidden() {
+    let shown = |s: &Session| -> Vec<(String, bool)> {
+        let sketches = s.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. }));
+        sketches.map(|f| (f.name.clone(), crate::view::sketch_shown(s, f.id))).collect()
+    };
+    for reference in [false, true] {
+        let views = [("BaseSketch", false), ("HoleSketch", false), ("Reference", reference)];
+        let (dir, path) =
+            file(&format!("hidden-sketches-{reference}"), "shelled.FCStd", &solidcraft_io::with_visibility(SHELLED_FCSTD, &views, &views));
+        for cmd in ["doc.open", "file.insert_step"] {
+            let mut s = Session::default();
+            let r = run(&mut s, cmd, json!({"path": path}));
+            assert_eq!(r["history"], "sketches", "{cmd}: {r}");
+            assert_eq!(shown(&s), views.map(|(name, shown)| (name.to_string(), shown)), "{cmd}");
+            let body = body_names(&s);
+            assert!(body.len() == 1 && s.body_visible(&body[0]), "{cmd}: the solid is shown");
+            run(&mut s, "browser.visibility", json!({"items": ["BaseSketch"], "visible": true}));
+            assert_eq!(shown(&s)[0], ("BaseSketch".to_string(), true), "{cmd}: it can be shown");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    // A sketch that a rebuilt feature uses is not drawn because of that, with no hidden mark of its own.
+    let (dir, path) = file("used-sketches", "bracket.FCStd", BRACKET_FCSTD);
+    let mut s = Session::default();
+    assert_eq!(run(&mut s, "doc.open", json!({"path": path}))["history"], "features");
+    assert!(shown(&s).iter().all(|(_, shown)| !shown) && s.visibility.hidden_sketches.is_empty(), "{:?}", s.visibility.hidden_sketches);
+    let _ = std::fs::remove_dir_all(&dir);
+    // A file with nothing but a hidden sketch says why there is nothing to see.
+    let hidden = [("Outline", false)];
+    let (dir, path) = file("hidden-alone", "sketch_only.FCStd", &solidcraft_io::with_visibility(SKETCH_ONLY_FCSTD, &hidden, &hidden));
+    let mut s = Session::default();
+    let r = run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(shown(&s), [("Outline".to_string(), false)]);
+    assert!(r["warnings"][0].as_str().is_some_and(|w| w.contains("no solids") && w.contains("hidden as they are in the file")), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #44767: a FreeCAD history whose sketch was changed after the last recompute builds its two holes
 /// at (0, ±12) where the saved solid has them at (±12, 0), with the same volume, extent and
 /// centroid. The saved solid comes in, holes where FreeCAD shows them, and the reply says why.
@@ -364,6 +437,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
     let dummy = |id: u64| solidcraft_doc::Feature {
         id,
         name: format!("Dummy{id}"),
+        material: None,
         suppressed: true,
         body_names: Vec::new(),
         requested_body_names: Vec::new(),
@@ -400,6 +474,8 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         complex_unit_factors: false,
         pattern_names_in_order: false,
         pattern_names_by_place: false,
+        names_by_pick: false,
+        pieces_by_face: Vec::new(),
         copy_places: Vec::new(),
         inactive_pattern_pieces: None,
         made_component: None,
@@ -413,6 +489,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         split_names: Vec::new(),
         profile_frame: None,
         added_by_open: None,
+        scan_mesh_source: None,
         kind: solidcraft_doc::FeatureKind::Sketch {
             plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
             sketch: solidcraft_doc::sketch::Sketch::new(),
@@ -483,6 +560,37 @@ fn two_boxes_iges() -> Vec<u8> {
         crate::kernel::ExportBody { name: "B".into(), body: &b, color: None },
     ];
     crate::kernel::iges_export_bodies(&bodies, &Default::default()).unwrap().into_bytes()
+}
+
+/// An IGES surface that uses only a part of its B-spline comes in as that part (#39396): half of
+/// a 20 × 20 mm patch is 200 mm², by inserting and by opening the file, and reopening the design
+/// keeps it.
+#[test]
+fn an_iges_surface_that_uses_half_its_spline_is_half_as_large() {
+    let text = [
+        format!("{:<72}S{:>7}", "Test", 1),
+        format!("{:<72}G{:>7}", "1H,,1H;,,,,,,,,,,,1.,2,2HMM,,,,1.E-6;", 1),
+        format!("{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}D{:>7}", 128, 1, 0, 0, 0, 0, 0, 0, "00000000", 1),
+        format!("{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}D{:>7}", 128, 0, 0, 3, 0, "", "", "", 0, 2),
+        format!("{:<64}{:>8}P{:>7}", "128,1,1,1,1,0,0,1,0,0,0.,0.,1.,1.,0.,0.,1.,1.,1.,1.,1.,1.,", 1, 1),
+        format!("{:<64}{:>8}P{:>7}", "0.,0.,0.,20.,0.,0.,0.,20.,0.,20.,20.,0.,", 1, 2),
+        format!("{:<64}{:>8}P{:>7}", "0.,0.5,0.,1.;", 1, 3),
+        format!("S{:>7}G{:>7}D{:>7}P{:>7}{:>40}T{:>7}", 1, 1, 2, 3, "", 1),
+    ]
+    .join("\n");
+    let (dir, path) = file("ighf", "half.igs", text.as_bytes());
+    let area = |s: &Session| -> f64 { s.model.state().bodies.iter().map(|b| crate::kernel::measure(&b.body).unwrap().area).sum() };
+    for cmd in ["file.insert_step", "doc.open"] {
+        let mut s = Session::default();
+        run(&mut s, cmd, json!({"path": path}));
+        assert!((area(&s) - 200.0).abs() < 1e-6, "{cmd}: {} mm²", area(&s));
+        let saved = dir.join(format!("{}.sc", cmd.replace('.', "_")));
+        run(&mut s, "file.save_as", json!({"path": saved}));
+        let mut again = Session::default();
+        run(&mut again, "doc.open", json!({"path": saved}));
+        assert!((area(&again) - 200.0).abs() < 1e-6, "{cmd}, reopened: {} mm²", area(&again));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `reader` chooses how an IGES file is read, as for a STEP file: by default (`solidcraft`)

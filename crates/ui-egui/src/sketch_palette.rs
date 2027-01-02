@@ -17,7 +17,8 @@
 
 use crate::i18n::LocaleNames as _;
 use crate::ui_kit::BackingTooltipExt as _;
-use std::cell::Cell;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -55,8 +56,13 @@ impl SketchOpenView {
 }
 
 thread_local! {
-    /// The drawing line type (0 normal, 1 construction, 2 centerline) and the sketch it is for.
-    static MODE: Cell<(u8, Option<u64>)> = const { Cell::new((0, None)) };
+    /// The drawing line type (0 normal, 1 construction, 2 centerline) and the sketch it is for,
+    /// by design ([`solidcraft_engine::Session::uid`]): sketch ids repeat across designs.
+    static MODE: RefCell<BTreeMap<u64, (u8, Option<u64>)>> = const { RefCell::new(BTreeMap::new()) };
+    /// The line new curves are mirrored about, as `sketch.mirror` names it, with the design
+    /// ([`solidcraft_engine::Session::uid`]) and the sketch it is in; `None` while Mirror while
+    /// drawing is off.
+    static MIRROR: RefCell<Option<(u64, u64, String)>> = const { RefCell::new(None) };
 }
 
 /// Option keys and existing localized labels. The primary design rows are selected below;
@@ -112,13 +118,13 @@ pub fn dof_text(dof: usize, ok: bool, has_geometry: bool) -> String {
 /// The line type new curves get in the sketch being edited (0 normal, 1 construction,
 /// 2 centerline, 3 infinite); a new sketch starts normal.
 pub fn mode(app: &SolveApp) -> u8 {
-    let (m, sk) = MODE.with(Cell::get);
+    let (m, sk) = MODE.with(|c| c.borrow().get(&app.session.uid).copied()).unwrap_or_default();
     if sk.is_some() && sk == app.session.active_sketch { m } else { 0 }
 }
 
 /// Switch the drawing line type (with a status hint).
 pub fn set_mode(app: &mut SolveApp, m: u8) {
-    MODE.with(|c| c.set((m, app.session.active_sketch)));
+    MODE.with(|c| c.borrow_mut().insert(app.session.uid, (m, app.session.active_sketch)));
     if let Some(d) = app.dialog.as_mut()
         && let crate::dialogs::Kind::SketchProject { construction, .. } | crate::dialogs::Kind::SketchIntersect { construction, .. } = &mut d.kind
     {
@@ -238,6 +244,92 @@ pub fn apply_mode(app: &mut SolveApp, id: &str, result: &Value) {
     }
     if !rest.is_empty() {
         let _ = app.session.execute("sketch.construction", &json!({ "curves": rest, "value": true }));
+    }
+    start.join(&mut app.session.undo);
+}
+
+/// Is `id` still a line of the sketch being edited, or one of its axes (`x`, `y`)?
+fn is_straight(app: &SolveApp, id: &str) -> bool {
+    let st = crate::open_meshing::session_world(&app.session);
+    let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return false };
+    match ss.sketch.curve_index(id).and_then(|i| ss.sketch.curves.get(i)) {
+        Some(curve) => matches!(curve.kind, solidcraft_engine::sketch::CurveKind::Line { .. }),
+        None => matches!(id, "x" | "y"),
+    }
+}
+
+/// The line new curves are mirrored about in the sketch being edited (#15341), while Mirror while
+/// drawing is on.
+pub fn drawing_mirror(app: &SolveApp) -> Option<String> {
+    let (design, sketch, line) = MIRROR.with(|c| c.borrow().clone())?;
+    (app.session.uid == design && app.session.active_sketch == Some(sketch) && is_straight(app, &line)).then_some(line)
+}
+
+/// Mirror while drawing ends when its sketch is left, its line is deleted or another design comes to
+/// the front, and stays off when they come back. Asked after each command and in each frame.
+pub fn end_left_mirror(app: &SolveApp) {
+    if MIRROR.with(|c| c.borrow().is_some()) && drawing_mirror(app).is_none() {
+        MIRROR.with(|c| c.replace(None));
+    }
+}
+
+/// Does a command given `sketch` (none: the sketch being edited) draw in the sketch being edited?
+fn draws_here(app: &SolveApp, sketch: Option<&Value>) -> bool {
+    let Some(active) = app.session.active_sketch else { return false };
+    match sketch {
+        None | Some(Value::Null) => true,
+        Some(Value::String(name)) => *name == active.to_string() || app.session.doc.feature(active).is_some_and(|f| f.name == *name),
+        Some(id) => id.as_u64() == Some(active),
+    }
+}
+
+/// Switch Mirror while drawing on, about the one line or sketch axis selected, or off.
+pub fn toggle_drawing_mirror(app: &mut SolveApp) {
+    if drawing_mirror(app).is_some() {
+        MIRROR.with(|c| c.replace(None));
+        app.set_status(tr!(app, "sketch.mirror_drawing_off"), false);
+        return;
+    }
+    let lines: Vec<String> = app
+        .session
+        .selection
+        .iter()
+        .filter_map(|s| match s {
+            Sel::SketchCurve { id, .. } if is_straight(app, id) => Some(id.clone()),
+            Sel::Axis { name, feature: None } => crate::tools::sketch_axis_of(app, name).map(str::to_string),
+            _ => None,
+        })
+        .collect();
+    let (Some(sketch), [line]) = (app.session.active_sketch, lines.as_slice()) else {
+        app.set_status(tr!(app, "sketch.mirror_drawing_needs_line"), false);
+        return;
+    };
+    MIRROR.with(|c| c.replace(Some((app.session.uid, sketch, line.clone()))));
+    app.set_status(tr!(app, "sketch.mirror_drawing_on"), false);
+}
+
+/// Curves and points a drawing command just made are mirrored about the chosen line, in the
+/// drawing's own undo step. Text and geometry that follows a source, such as a projected edge,
+/// are left out, and so is what a script draws in another sketch, which it names as `sketch`.
+pub fn apply_mirror(app: &mut SolveApp, id: &str, sketch: Option<&Value>, result: &Value) {
+    if id == "sketch.text" || !solidcraft_engine::find_command(id).is_some_and(|c| c.tab == "SKETCH" && c.panel == "CREATE") {
+        return;
+    }
+    let Some(line) = drawing_mirror(app).filter(|_| draws_here(app, sketch)) else { return };
+    let made = |key: &str| result["created"][key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+    let entities: Vec<String> = {
+        let st = crate::open_meshing::session_world(&app.session);
+        let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return };
+        let own = |id: &String| ss.sketch.curve_index(id).and_then(|i| ss.sketch.curves.get(i)).is_some_and(|c| c.link.is_none());
+        let curves: Vec<String> = made("curves").into_iter().filter(own).collect();
+        if id == "sketch.point" { made("points") } else { curves }
+    };
+    if entities.is_empty() {
+        return;
+    }
+    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
+    if let Err(error) = app.session.execute("sketch.mirror", &json!({"entities": entities, "line": line, "join": true})) {
+        app.set_status(tr!(app, "sketch.mirror_drawing_failed", error = &error.to_string()), true);
     }
     start.join(&mut app.session.undo);
 }
@@ -687,6 +779,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut cloud_snap_clicked = false;
     let selected_only = app.ui.constraint_glyphs_selected_only;
     let mut toggle_selected_only = false;
+    let grid_on_faces = app.ui.sketch_grid_on_faces;
+    let mut toggle_grid_on_faces = false;
     // Pick only this sketch (#29459): kept for the next sketch, like the snap modes above.
     let picks_inside = app.preferences.sketch_picks_inside_only;
     let mut picks_inside_clicked = false;
@@ -734,8 +828,12 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let (driven_names, driven_prefix) = (app.preferences.driven_dimension_auto_names, app.preferences.driven_dimension_name_prefix);
     let (mut driven_names_clicked, mut driven_prefix_clicked) = (false, false);
     let mut naming_rows = None;
+    let mirroring = drawing_mirror(app).is_some();
+    let mut mirror_clicked = false;
     // Project to Surface's direction (#6994): along this sketch's normal or along that of the
     // sketch each curve is drawn in. A mode of the tool, kept for the next time it runs.
+    // In a 3D sketch nobody chose a plane for, there is only the curves' own sketch to follow.
+    let no_plane = opts.three_d && opts.no_plane_chosen;
     let surface_along = app.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface").map(|_| crate::sketch_tools::surface_along_curves());
     let mut chosen_surface_along = None;
     // Project to Surface's Past Edge (#34823): continue a curve that runs past the face's edge
@@ -838,7 +936,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
             ui.ctx().data_mut(|d| d.insert_temp(draft_id, draft));
         }
-        if let Some(feature) = app.session.active_sketch.and_then(|id| app.session.doc.feature(id))
+        // A 3D sketch nobody chose a plane for only rests on XY: that plane isn't named here.
+        if !no_plane
+            && let Some(feature) = app.session.active_sketch.and_then(|id| app.session.doc.feature(id))
             && let solidcraft_engine::doc::FeatureKind::Sketch { plane, .. } = &feature.kind
         {
             let value = crate::sketch_attachment_ui::plane_description(&app.session.doc, plane);
@@ -967,17 +1067,20 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::ui_kit::section(ui, "feature", "Feature Options", true, |ui| {
                 let options = [tr!(app, "ui.project_surface_along_sketch").to_string(), tr!(app, "ui.project_surface_along_curves").to_string()];
                 let options: Vec<&str> = options.iter().map(String::as_str).collect();
-                let mut selected = usize::from(along_curves);
+                let mut selected = usize::from(along_curves || no_plane);
                 crate::ui_kit::with_row_label_tooltip(ui, tr!(app, "ui.project_surface_direction_tip"), |ui| {
                     crate::ui_kit::row(ui, "ui.direction", |ui| {
                         let segments = crate::ui_kit::Segments {
                             targets: &["sketch_palette:project_surface:along_sketch", "sketch_palette:project_surface:along_curves"],
+                            // (only then: a list here keeps a narrow panel from showing the choice as a dropdown)
+                            enabled: if no_plane { &[false, true] } else { &[] },
                             small: true,
                             // Each label as wide as its text, so neither is cut short.
                             proportional: true,
                             ..Default::default()
                         };
-                        if crate::ui_kit::segmented(ui, &mut selected, &options, segments) {
+                        // A click where there is no choice leaves the one kept for other sketches.
+                        if crate::ui_kit::segmented(ui, &mut selected, &options, segments) && !no_plane {
                             chosen_surface_along = Some(selected == 1);
                         }
                     });
@@ -1089,6 +1192,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             // only its visible part: the palette scrolls, and a row scrolled out of view must not
             // take canvas clicks below a short palette (#29994 review)
             auto_row = Some(egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom()).intersect(ui.clip_rect()));
+            mirror_clicked = crate::ui_kit::checkbox_row_with_help(
+                ui,
+                "mirror_while_drawing",
+                tr!("ui.palette_mirror_drawing"),
+                mirroring,
+                tr!("ui.palette_mirror_drawing_tip"),
+            );
             toggle_selected_only =
                 crate::ui_kit::checkbox_row(ui, "constraint_glyphs_selected_only", tr!("ui.palette_constraint_glyphs_selected_only"), selected_only);
             picks_inside_clicked = crate::ui_kit::checkbox_row_with_help(
@@ -1110,6 +1220,16 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                     && crate::ui_kit::checkbox_row(ui, key, option_label(label), shown(key))
                 {
                     set = Some((key.to_string(), !shown(key)));
+                }
+                // Under Sketch Grid, and only while that grid is shown.
+                if key == "grid" && shown(key) {
+                    toggle_grid_on_faces = crate::ui_kit::checkbox_row_with_help(
+                        ui,
+                        "sketch_grid_on_faces",
+                        tr!("ui.palette_sketch_grid_on_faces"),
+                        grid_on_faces,
+                        tr!("ui.palette_sketch_grid_on_faces_tip"),
+                    );
                 }
             }
             // A tool option, not a Preferences row. Face preserves the existing
@@ -1213,6 +1333,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         // A view-only palette choice; never modify the sketch or its undo history.
         app.ui.dimension_hide_design_unit = !hide_design_unit;
     }
+    if toggle_grid_on_faces {
+        app.ui.sketch_grid_on_faces = !grid_on_faces;
+    }
     if toggle_selected_only {
         app.ui.constraint_glyphs_selected_only = !selected_only;
     }
@@ -1291,6 +1414,10 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         if let Err(error) = app.run("sketch.line.segment_kind", json!({"kind": kind})) {
             app.set_status(error, true);
         }
+        crate::sketch_dims::restore_box_focus(app, &ctx);
+    }
+    if mirror_clicked {
+        toggle_drawing_mirror(app);
         crate::sketch_dims::restore_box_focus(app, &ctx);
     }
     if picks_inside_clicked {
@@ -1573,6 +1700,30 @@ mod tests {
         }
     }
 
+    /// #6799: the grid on the face sketched on is a choice under Sketch Grid, there while the grid is, and
+    /// changes nothing in the design.
+    #[test]
+    fn the_sketch_grid_on_faces_is_a_palette_option() {
+        const ROW: &str = "sketch_palette:toggle:sketch_grid_on_faces";
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.settle();
+        assert!(!h.app.ui.sketch_grid_on_faces);
+        let more = crate::scenario::handle_at("sketch_palette:options_fold").expect("more sketch options");
+        h.call("ui.click", json!({"x":more.x,"y":more.y}));
+        let undo = h.app.session.undo.len();
+        for on in [true, false] {
+            // Further down than the palette's visible part shows: scrolled to, as a person would.
+            let at = scroll_into_options(&mut h, ROW);
+            h.call("ui.click", json!({"x":at.x,"y":at.y}));
+            assert_eq!(h.app.ui.sketch_grid_on_faces, on);
+            assert_eq!(h.app.session.undo.len(), undo);
+        }
+        let grid = scroll_into_options(&mut h, "sketch_palette:toggle:grid");
+        h.call("ui.click", json!({"x":grid.x,"y":grid.y}));
+        assert!(crate::scenario::handle_at(ROW).is_none(), "no row for a grid that isn't shown");
+    }
+
     /// Whether a placed image follows a frame in the sketch is the Canvas and Decal tools' own
     /// mode (#18405): it shows in the palette while either runs, not with other tools, and the
     /// choice is kept for the next image.
@@ -1779,6 +1930,88 @@ mod tests {
             assert!(std::sync::Arc::ptr_eq(under, &last), "mode {m}: the step under the line is the one made before it");
             set_mode(&mut h.app, 0);
         }
+    }
+
+    /// #15341: with Mirror while drawing on, what is drawn appears on the other side of the
+    /// selected line too, in the drawing's own undo step. It is off by default, needs a line, and
+    /// ends with that line.
+    #[test]
+    fn mirror_while_drawing_repeats_each_new_curve_across_the_selected_line() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let sketch = h.app.session.active_sketch.unwrap();
+        let curves = |h: &crate::scenario::Harness| h.app.session.doc.sketch(sketch).unwrap().curves.len();
+        h.app.run("sketch.line", json!({"points":[[0,-20],[0,40]],"ids":["ax"],"construction":true,"infer":false})).unwrap();
+        toggle_drawing_mirror(&mut h.app);
+        assert_eq!(drawing_mirror(&h.app), None, "no line is selected");
+        h.app.session.selection = vec![Sel::SketchCurve { sketch: Some(sketch), id: "ax".into() }];
+        toggle_drawing_mirror(&mut h.app);
+        h.app.session.selection.clear();
+        assert_eq!(drawing_mirror(&h.app).as_deref(), Some("ax"));
+        h.fill_undo_history();
+        h.app.run("sketch.line", json!({"points":[[5,0],[20,0]],"infer":false})).unwrap();
+        assert_eq!(curves(&h), 3);
+        h.app.run("sketch.line", json!({"points":[[20,0],[20,10]],"infer":false})).unwrap();
+        assert_eq!(curves(&h), 5);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(curves(&h), 3, "one undo takes the line and its copy away");
+        toggle_drawing_mirror(&mut h.app);
+        h.app.run("sketch.line", json!({"points":[[5,20],[20,20]],"infer":false})).unwrap();
+        assert_eq!(curves(&h), 4, "switched off");
+        h.app.session.selection = vec![Sel::SketchCurve { sketch: Some(sketch), id: "ax".into() }];
+        toggle_drawing_mirror(&mut h.app);
+        h.app.run("sketch.delete", json!({"entities":["ax"]})).unwrap();
+        assert_eq!(drawing_mirror(&h.app), None, "it ends with its line");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(drawing_mirror(&h.app), None, "and stays off when the line comes back");
+    }
+
+    /// #15341: Mirror while drawing is off in every sketch until someone turns it on: finishing the
+    /// sketch ends it, and another design's sketch of the same number never has it.
+    #[test]
+    fn mirror_while_drawing_ends_with_its_sketch_and_stays_in_its_design() {
+        let mut h = crate::scenario::Harness::new();
+        let start = |h: &mut crate::scenario::Harness| {
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            h.app.session.active_sketch.unwrap()
+        };
+        let turn_on = |h: &mut crate::scenario::Harness| {
+            h.app.session.selection = vec![Sel::Axis { name: "Y".into(), feature: None }];
+            toggle_drawing_mirror(&mut h.app);
+            h.app.session.selection.clear();
+            assert_eq!(drawing_mirror(&h.app).as_deref(), Some("y"));
+        };
+        let line = json!({"points":[[5,0],[20,0]],"infer":false});
+        // Not the axis, which the sketch keeps as a construction line once it is mirrored about.
+        let curves =
+            |h: &crate::scenario::Harness, sketch| h.app.session.doc.sketch(sketch).unwrap().curves.iter().filter(|c| !c.construction).count();
+        let first = start(&mut h);
+        turn_on(&mut h);
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.edit", json!({"sketch":first})).unwrap();
+        assert_eq!(drawing_mirror(&h.app), None, "off when the sketch is edited again");
+        h.app.run("sketch.line", line.clone()).unwrap();
+        assert_eq!(curves(&h, first), 1);
+        // What a script draws in another sketch leaves this one as it is.
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let second = start(&mut h);
+        turn_on(&mut h);
+        h.app.run("sketch.line", json!({"points":[[5,0],[20,0]],"infer":false,"sketch":first})).unwrap();
+        assert_eq!((curves(&h, first), curves(&h, second)), (2, 0));
+        h.app.run("sketch.line", json!({"points":[[5,0],[20,0]],"infer":false,"sketch":second})).unwrap();
+        assert_eq!(curves(&h, second), 2, "named, the sketch being edited is mirrored as before");
+        // Another design, with a sketch of the same number.
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.edit", json!({"sketch":first})).unwrap();
+        turn_on(&mut h);
+        crate::documents::new_tab(&mut h.app);
+        assert_eq!(start(&mut h), first, "sketch numbers start again in each design");
+        assert_eq!(drawing_mirror(&h.app), None, "it stays in its own design");
+        h.app.run("sketch.line", line).unwrap();
+        assert_eq!(curves(&h, first), 1);
+        crate::documents::switch(&mut h.app, 0);
+        assert_eq!(h.app.session.active_sketch, Some(first));
+        assert_eq!(drawing_mirror(&h.app), None, "and has ended there too");
     }
 
     #[test]
@@ -2609,6 +2842,31 @@ mod tests {
         let idx = sk.curve_index(&circle).unwrap();
         assert!(!sk.curves[idx].construction, "the previously selected circle stays a normal curve");
         set_mode(&mut h.app, 0);
+    }
+
+    /// Construction mode belongs to one design's sketch: another design's sketch with the same id
+    /// draws normal lines, and the first design's sketch is as it was left.
+    #[test]
+    fn construction_mode_does_not_reach_another_design() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.settle();
+        let tab = h.app.docs.active_tab();
+        let first = h.app.session.active_sketch;
+        h.step(&json!({"key": "X"})).unwrap();
+        assert_eq!(mode(&h.app), 1, "X with nothing selected switches construction mode on");
+        h.app.start("file.new");
+        h.settle();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.active_sketch, first, "both designs give their first sketch the same id");
+        assert_eq!(mode(&h.app), 0, "the new design's sketch draws normal lines");
+        h.step(&json!({"key": "X"})).unwrap();
+        h.step(&json!({"key": "X"})).unwrap();
+        assert_eq!(mode(&h.app), 0, "switched on and off again here");
+        assert!(crate::documents::select_tab(&mut h.app, tab));
+        h.settle();
+        assert_eq!(mode(&h.app), 1, "the first design's sketch is still in construction mode");
     }
 
     #[test]

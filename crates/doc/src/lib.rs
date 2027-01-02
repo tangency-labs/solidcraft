@@ -11,6 +11,8 @@ pub mod appearance_pack;
 mod assembly;
 pub mod bend_notes;
 pub mod blob;
+mod body_origin;
+pub use body_origin::BodyOrigin;
 mod body_transfer;
 mod body_transfer_sheet;
 pub mod bom;
@@ -67,7 +69,6 @@ pub mod face_anchor;
 pub mod face_numbers;
 mod feature_geometry;
 mod feature_refs;
-pub use feature_refs::LeftOn;
 mod features;
 mod flush_join;
 pub use face_anchor::After;
@@ -75,6 +76,7 @@ pub use face_anchor::FaceAnchor;
 pub use face_anchor::FaceAttachmentStatus;
 pub use face_anchor::feature_face_anchor_bodies;
 pub use face_anchor::feature_face_anchor_targets;
+mod fill_cells;
 pub mod format;
 mod format_offsets;
 pub mod forms;
@@ -94,6 +96,7 @@ pub mod hole_reference;
 pub mod ids;
 pub mod import_defects;
 mod inline_params;
+pub use fill_cells::{FillCell, fill_cells};
 pub use format_offsets::linked_faces_selection_from_value;
 pub use format_offsets::sided_curves_selection_from_value;
 pub use format_offsets::text_regions_selection_from_value;
@@ -102,6 +105,8 @@ pub use frame_source::FrameSource;
 pub use frame_source::{fill_frame_after_edit, fill_frame_after_move, fill_tools, frame_source};
 pub use inline_params::Defined;
 pub mod joint_plate;
+pub mod joint_rule_file;
+pub mod joint_rules;
 pub mod joints;
 pub mod json_budget;
 pub mod json_layout;
@@ -133,11 +138,15 @@ pub mod old_profile_places;
 mod params;
 pub mod parting_draft;
 mod pattern_pieces;
+mod pick_slots;
 pub use pattern_pieces::{PatternPieces, names_follow_copies, pattern_pieces, pattern_with_names_followed};
+pub use pick_slots::each_pick_makes_a_body;
+pub use piece_faces::{PieceOfFace, fits_stored_names, pieces_by_face};
 pub mod persistent_name;
 pub mod physical_material;
 mod pick_distances;
 mod piece_axes;
+mod piece_faces;
 mod piece_names;
 pub use piece_axes::{NumberedPieces, PieceAxis, counted_along, has_numbered_pieces, numbered_pieces_of};
 pub mod plugin_data;
@@ -149,6 +158,7 @@ mod points;
 mod profile_refs;
 pub mod progress;
 mod refused_faces;
+mod reserved_names;
 pub mod round_names;
 pub use round_names::RenamedFaces;
 pub mod routes;
@@ -186,8 +196,12 @@ pub mod render_surface;
 pub mod render_texture_resources;
 pub mod saved_radii;
 pub mod saved_sections;
+pub mod scan_mesh;
+mod scan_points;
 pub use saved_sections::{SavedSection, SavedSectionPlane};
 pub mod shaft_spline;
+pub mod shared_list;
+pub mod shared_map;
 pub mod sheet;
 mod sheet_bend_hold;
 mod sheet_hardware;
@@ -214,8 +228,10 @@ mod size_places;
 pub mod sketch_equation;
 pub mod sketch_pmi;
 mod sketch_point_users;
+mod split_since;
 pub use sheet_bend_hold::BendHold;
 pub use sheet_plain_threads::plain_threaded_holes;
+pub use sheet_surface::LIES_OVER_ITSELF;
 pub use sheet_surface_bead::MAX_BEADS;
 pub use sheet_surface_bead::SurfaceBead;
 pub use sheet_surface_convert::ConvertRule;
@@ -228,6 +244,7 @@ pub use sheet_surface_convert::SurfaceBendLine;
 pub use sheet_surface_convert::SurfaceConversion;
 pub use sheet_surface_convert::SurfaceSheet;
 pub use sheet_surface_convert::convert_surfaces;
+pub use sheet_surface_convert::flat_and_thick;
 pub use sheet_surface_convert::measure_sheet_body;
 pub use sheet_surface_convert::measure_sheet_to_recognize;
 pub use sheet_surface_convert::recognized_gap;
@@ -238,8 +255,12 @@ pub use sheet_surface_features::{CornerJoinKind, CornerJoinParams, SheetEdgeName
 pub use sheet_surface_features::{HEM_STOPS_AT_BEND, OUTSIDE_BEND_OPEN};
 pub use sheet_surface_profile::PROFILE_OFF_PLANE;
 pub use sheet_surface_through::RUNS_THROUGH;
+pub use split_since::blend_edge_split_since;
 pub use surface_sheets::SurfaceSheets;
+mod step_material;
 pub mod stitch_text;
+pub use step_material::FeatureMaterial;
+pub use step_material::MaterialSource;
 mod surface_sheets;
 mod symmetric_thicken_skin_names;
 mod tangent_draft;
@@ -251,13 +272,16 @@ pub mod weld_beads;
 pub mod weld_copy;
 pub mod weld_follow;
 // The weld builders live in solidcraft-feature-weld; doc keeps the paths they always had.
+pub use solidcraft_feature_weld::weld_limits;
 pub use solidcraft_feature_weld::{
-    weld, weld_build, weld_contact, weld_edge, weld_fillet, weld_fillet_apart, weld_flare, weld_float, weld_fusion, weld_groove, weld_groove_bent,
-    weld_groove_revolved, weld_joints, weld_passes, weld_plug, weld_process, weld_projection, weld_seam, weld_spot, weld_stake, weld_stud,
-    weld_surfacing, weld_symbol_place, weld_tab_slot, weld_tack, weld_tolerance, weld_touch,
+    weld, weld_build, weld_contact, weld_cover, weld_edge, weld_fillet, weld_fillet_apart, weld_flare, weld_float, weld_fusion, weld_groove,
+    weld_groove_bent, weld_groove_revolved, weld_joints, weld_passes, weld_plug, weld_procedure, weld_process, weld_projected, weld_projection,
+    weld_seam, weld_spot, weld_stake, weld_standard_unknown, weld_stud, weld_surfacing, weld_symbol_place, weld_tab_slot, weld_tack, weld_tolerance,
+    weld_touch,
 };
 pub mod weld_import;
 pub mod weld_import_place;
+pub mod weld_on;
 pub mod weld_path;
 
 pub use assembly::BomType;
@@ -314,7 +338,6 @@ pub use eval::MAX_PATTERN_INSTANCES;
 pub use eval::MissingBody;
 pub use eval::MissingReference;
 pub use eval::Model;
-pub use eval::ModelBody;
 pub use eval::ModelState;
 pub use eval::ObjectEnd;
 pub use eval::PatternBodyLayout;
@@ -383,6 +406,7 @@ pub use eval::map_wire;
 pub use eval::mesh_content_digest;
 pub use eval::missing_copied_bodies;
 pub use eval::move_turn_point;
+pub use eval::new_setback_from;
 pub use eval::object_height;
 pub use eval::offset_face_names_one_piece;
 pub use eval::on_a_face_exactly;
@@ -391,6 +415,7 @@ pub use eval::pattern_instance_markers;
 pub use eval::pattern_matrices;
 pub use eval::pattern_row;
 pub use eval::pattern_row_shown;
+pub use eval::plane_in_component;
 pub use eval::reconcile_component_patterns;
 pub use eval::resent_edge_path_names;
 pub use eval::resolve_sketch_pattern_rows;
@@ -400,6 +425,7 @@ pub use eval::revolve_extent_for_handle;
 pub use eval::revolve_extent_with_convention;
 pub use eval::revolve_to_plane_point;
 pub use eval::same_extrude_from_face;
+pub use eval::same_loft_sections;
 pub use eval::saved_edge_path_names;
 pub use eval::second_side;
 pub use eval::select_profiles;
@@ -425,6 +451,7 @@ pub use eval::to_end_is_flat;
 pub use eval::to_object_body;
 pub use eval::trusted_edge_name;
 pub use eval::turned_axis_line;
+pub use eval::turned_corners_note;
 pub use eval::turned_profile_frame;
 pub use eval::with_placed_copies;
 pub use eval::world_axis_in_plane;
@@ -435,17 +462,19 @@ pub use eval::world_state_moved_reusing;
 pub use eval::world_state_moved_reusing_keeping_forms;
 pub use eval::world_state_reusing;
 pub use eval::{BlendPick, blend_picks};
+pub use eval::{BodyList, BodySlice, ModelBody};
 pub use eval::{HOLE_ALLOWANCE_MODELLED, HoleDrilled, hole_bolt_follows, hole_recess_text};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
 pub use eval::{LooseLettersText, loose_letters_parts};
+pub use eval::{ObjectPick, object_point_bodies};
 pub use eval::{PatternArc, PatternGuide, PatternRun, PatternTurn, pattern_guide_within};
 #[doc(hidden)]
 pub use eval::{SpoiledImports, with_spoiled_imports};
 pub use eval::{ThreadStartAsk, thread_start_in};
+pub use eval::{cable_centreline_now, installation_now, part_frame, solved_shape};
 #[doc(hidden)]
 pub use eval::{cable_part_frame_salt, edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, records_kept_piece};
-pub use eval::{installation_now, part_frame, solved_shape};
 pub use eval::{patch_picks_kept, picks_to_keep, surface_edge_picks};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
 pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};
@@ -454,7 +483,7 @@ pub use eval::{sheet_walls, sheet_walls_in_use};
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
 pub use features::Features;
-pub use lineage::SplitBody;
+pub use lineage::{SplitBody, forget_split_pick, forget_split_sides, split_side_unrecorded};
 pub use name_lookup::pick_reach;
 pub use names::BodyName;
 pub use names::FeatureId;
@@ -478,6 +507,7 @@ pub use points::Dir;
 pub use points::FacePick;
 pub use points::Position;
 pub use points::plain;
+pub use reserved_names::ReservedBodyNames;
 pub use shaft_spline::SplineCorner;
 pub use shaft_spline::SplineForm;
 pub use shaft_spline::SplineMade;
@@ -787,6 +817,26 @@ pub fn reselect_parts(text: &str) -> Option<(&str, &str)> {
 /// The description of what is gone in a [`DocError::Reselect`] message, where it has one.
 pub fn reselect_lost(text: &str) -> Option<&str> {
     read_reselect(text)?.2
+}
+
+const MAKER: &str = ": it uses a face or edge made by `";
+const MAKER_FAILED: &str = "`, which failed; fix `";
+const MAKER_FIRST: &str = "` first, the pick is kept";
+
+/// What a feature says whose pick is on a face of the feature `maker`, where that one failed itself:
+/// said in place of a [`DocError::Reselect`], as picking again can't help until `maker` builds.
+pub fn maker_failed_message(feature: &str, maker: &str) -> String {
+    format!("{feature}{MAKER}{maker}{MAKER_FAILED}{maker}{MAKER_FIRST}")
+}
+
+/// The feature and the failed one of a [`maker_failed_message`], read back from its text: `None` for
+/// any other message.
+pub fn maker_failed_parts(text: &str) -> Option<(&str, &str)> {
+    let (feature, rest) = text.split_once(MAKER)?;
+    // The maker's name stands there twice, and may hold any words.
+    let names = rest.strip_suffix(MAKER_FIRST)?;
+    let maker = names.get(..names.len().checked_sub(MAKER_FAILED.len())? / 2)?;
+    (names.strip_prefix(maker)?.strip_prefix(MAKER_FAILED)? == maker).then_some((feature, maker))
 }
 
 const LOST_ONE: &str = " is lost; delete the projection or project it again";

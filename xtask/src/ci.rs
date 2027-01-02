@@ -56,6 +56,7 @@ pub const PATH_GATES: &[Gate] = &[
             "crates/doc/src/drawing/format/**",
             "crates/doc/build.rs",
             "scripts/fold-format-pending.sh",
+            "scripts/format-names-in-tests.py",
             "scripts/test-format-pending.sh",
         ],
         what: "design-format change files",
@@ -253,6 +254,12 @@ impl Progress {
         }
     }
 
+    /// Passes on what was found out before the first step. A failure goes to the status file as step 0,
+    /// so that a file left by an earlier run does not still say that run's `ok`.
+    fn before_steps<T>(&self, name: &str, found: Result<T, String>) -> Result<T, String> {
+        found.inspect_err(|_| self.status(name, "failed", 0))
+    }
+
     /// Rewrites the status file. A file that cannot be written never fails the run.
     fn status(&self, name: &str, state: &str, secs: u64) {
         if let Some(path) = &self.status_file {
@@ -288,6 +295,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         if on(name) { p.step(name, || runner(name).map_or_else(|| Err(format!("no check named `{name}`")), |f| f(root))) } else { Ok(()) }
     };
 
+    // The wasm check comes near the end: say now, not then, that its compiler is missing.
+    p.before_steps("the wasm check's compiler", crate::wasm_compiler::find())?;
     p.step("fmt --check", || crate::rustfmt::run(root, true))?;
     p.step("assets", || crate::assets::run(root))?;
     p.step("icons", || crate::icons::run(root))?;
@@ -403,6 +412,20 @@ mod tests {
         // `ALWAYS_STEPS` is the number of steps `run` makes outside the path gates.
         let source = include_str!("ci.rs").split("#[cfg(test)]").next().unwrap_or_default();
         assert_eq!(source.matches("    p.step(\"").count(), ALWAYS_STEPS, "ALWAYS_STEPS must count the p.step calls in run");
+    }
+
+    /// A failure before the first step replaces what an earlier run left in the status file.
+    #[test]
+    fn a_failure_before_the_steps_reaches_the_status_file() {
+        let file = std::env::temp_dir().join(format!("solidcraft-ci-status-before-{}.json", std::process::id()));
+        let left = status_line(3, 3, "last", "ok", 9);
+        std::fs::write(&file, &left).unwrap();
+        let p = Progress { total: 3, done: 0, status_file: Some(file.clone()) };
+        assert_eq!(p.before_steps("compiler", Ok::<_, String>(7)), Ok(7));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), left, "nothing to say yet");
+        assert_eq!(p.before_steps("compiler", Err::<(), _>("missing".to_string())), Err("missing".to_string()));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), status_line(0, 3, "compiler", "failed", 0));
+        std::fs::remove_file(&file).ok();
     }
 
     /// A step takes the next number, passes its value on, and a failure names the step.

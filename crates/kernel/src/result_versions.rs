@@ -15,6 +15,7 @@
 //! before the first one whose tag differs.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use solidcraft_kernel_api::OpKind;
 
@@ -117,13 +118,13 @@ impl Family {
 /// `result_versions/pending/` (its `README.md`), and the release folds those files into this table
 /// (`scripts/fold-result-versions-pending.sh`, run by `scripts/fold-format-pending.sh`).
 const BASE: [(Family, u32); Family::ALL.len()] = [
-    (Family::Make, 406),
-    (Family::Boolean, 400),
-    (Family::Blend, 878),
-    (Family::Offset, 956),
-    (Family::Split, 329),
-    (Family::Exchange, 270),
-    (Family::Sketch, 76),
+    (Family::Make, 429),
+    (Family::Boolean, 414),
+    (Family::Blend, 918),
+    (Family::Offset, 998),
+    (Family::Split, 337),
+    (Family::Exchange, 279),
+    (Family::Sketch, 85),
 ];
 
 /// The result changes no release has folded yet, one per file in `result_versions/pending/`:
@@ -225,9 +226,35 @@ pub fn mark_family(family: Family) {
 }
 
 /// Marks `used` on this thread: the families work on a helper thread used, taken there with
-/// [`take_used`], so the evaluation that handed it the work names them too.
-pub fn mark_used(used: Used) {
+/// [`take_used`] ([`Shared`]).
+fn mark_used(used: Used) {
     USED.with(|u| u.set(u.get() | used.0));
+}
+
+/// The families that work shared out over several threads used, for the thread that shared it out
+/// ([`crate::map_on_threads`]).
+#[derive(Default)]
+pub(crate) struct Shared(AtomicU8);
+
+impl Shared {
+    /// Runs `work` on this thread and keeps the families it used here, also where it panics. The
+    /// families this thread had marked before stay marked on it.
+    pub(crate) fn keep<R>(&self, work: impl FnOnce() -> R) -> R {
+        struct Keep<'a>(&'a Shared, Used);
+        impl Drop for Keep<'_> {
+            fn drop(&mut self) {
+                self.0.0.fetch_or(take_used().0, Ordering::Relaxed);
+                mark_used(self.1);
+            }
+        }
+        let _keep = Keep(self, take_used());
+        work()
+    }
+
+    /// Marks what was kept on this thread, once the work is done.
+    pub(crate) fn land(self) {
+        mark_used(Used(self.0.into_inner()));
+    }
 }
 
 /// The families used on this thread since the last call, and starts over.
@@ -311,7 +338,13 @@ mod tests {
         use solidcraft_kernel_api::record::Vec3;
         let sheet = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
         let _ = take_used();
-        let opts = crate::ExtendOptions { mode: crate::ExtendMode::Natural, limit: crate::ExtendLimit::Distance(1.0), neighbours: false, angle: 0.0 };
+        let opts = crate::ExtendOptions {
+            mode: crate::ExtendMode::Natural,
+            limit: crate::ExtendLimit::Distance(1.0),
+            neighbours: false,
+            angle: 0.0,
+            face: None,
+        };
         let _ = crate::extend_surface(&sheet, &[], &opts);
         assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
     }
@@ -338,8 +371,13 @@ mod tests {
         let sheet = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
         let target = crate::box_solid(Vec3::new(3.0, 0.0, 0.0), Vec3::new(4.0, 1.0, 1.0)).unwrap();
         let _ = take_used();
-        let opts =
-            crate::ExtendOptions { mode: crate::ExtendMode::Natural, limit: crate::ExtendLimit::UpToBody(&target), neighbours: false, angle: 0.0 };
+        let opts = crate::ExtendOptions {
+            mode: crate::ExtendMode::Natural,
+            limit: crate::ExtendLimit::UpToBody(&target),
+            neighbours: false,
+            angle: 0.0,
+            face: None,
+        };
         let _ = crate::extend_surface_growing_target(&sheet, &[], &opts);
         assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
     }

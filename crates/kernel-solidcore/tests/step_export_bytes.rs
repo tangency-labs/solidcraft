@@ -16,7 +16,8 @@
 //! volume within 1e-6 (relative) of the first read.
 //!
 //! The merge queue runs this test, and so does a pull request that touches STEP code or one of
-//! these files (`step_export_paths` in `.github/workflows/ci.yml`).
+//! these files, or the kernel's curve and surface evaluation together with a crate the job tests
+//! (`step_export_paths` in `.github/workflows/ci.yml`).
 //!
 //! `STEP_EXPORT_BYTES_PRINT=1` prints the table instead of checking it.
 
@@ -182,6 +183,21 @@ const NO_READ_BACK: &[&str] = &[];
 /// 0.21407085951831023 -> 0.2140708595187045 (3.9e-13 mm, 1.8e-12 relative). It is the widest edge
 /// tolerance, three times a measured gap, so the change is rounding in that measurement. Every
 /// point, curve, surface and face is the same text.
+///
+/// `dome.step` and `tiny_rounds_coarse_tolerance.step` each have one arc along a sphere's meridian,
+/// whose circle is now measured from the sphere's equator (solidcore#3780). That writes one more
+/// DIRECTION, the circle's reference direction, and numbers the lines after it one higher. The
+/// circle's centre, axis and radius, and every point and surface, are the same text.
+/// In `ball_through_hole_and_flat_axes_turned.step` and `ball_through_hole_beside_flat_axes_turned.step`
+/// (2 lines each), `ball_through_hole_seams_in_two_and_three_edges.step` and
+/// `ball_two_flats_seam_runs_on_to_a_pole.step` (1 line each) such an arc was measured from the
+/// equator already, and its axis and reference direction are now worked out from the sphere's frame:
+/// `DIRECTION` lines alone, by at most 1.1e-16 a number, on top of the change below (#29354).
+/// `ball_two_holes_one_touching_the_seam.step` has one too. Its reference direction, worked out from
+/// the sphere's frame, is (1, 0, 0) where it was (1, 0, -0). That is a direction the file already
+/// has, so the export has one DIRECTION less and the lines after it are numbered one lower. Every
+/// other line is the same text.
+///
 /// A circle or ellipse edge now keeps the Y axis the body holds when it is read and written, where
 /// it was made again from the axis and X (#29354). Measured as the exports' text just before and
 /// just after, twelve rows move, in `DIRECTION` lines alone and by at most 3.4e-16 a number:
@@ -194,8 +210,19 @@ const NO_READ_BACK: &[&str] = &[];
 /// (0.9999999999999999, 0, 0) where it was exactly (1, 0, 0), a direction the writer had shared, so
 /// the text has one `DIRECTION` more and later entities move up by one. Every other line is the
 /// same text after that renumbering.
+///
 /// On this branch, `ring_arc_spline_10_digits.step` moves the same way with that change: 3
 /// `DIRECTION` lines, by at most 3.4e-16 a number.
+///
+/// Two balls with holes across their sphere's seam, `ball_through_hole_seams_in_two_and_three_edges.step`
+/// and `ball_two_holes_one_touching_the_seam.step`, move with #38427: the ball's face is written with
+/// a point at a pole and one boundary for each hole, where one boundary ran along the seam. The first
+/// moves with the `DIRECTION` lines above as well.
+///
+/// `tiny_rounds_stepped_bar.step` differs only on line #8, the uncertainty (#40245):
+/// 0.0015307337294608824 -> 0.0015307337294600618, by hand r sqrt(2 - sqrt(2)) / 4 =
+/// 0.00153073372946036. It is the finer tolerance the file is read at, a quarter of its shortest
+/// edge, now measured on the whole body where it was measured on the face that enclosed no area.
 /// Four `tests/step-regressions` exports move with #36256, which proves an imported edge's gap from
 /// its trim by the composed bound where it was bisected. Measured as the exports' text with and
 /// without it, only line #8, the uncertainty (the widest tolerance, set from that gap), differs:
@@ -225,8 +252,15 @@ const NO_READ_BACK: &[&str] = &[];
 /// face and rounds less. Measured as the exports' text of the two builds, only line #8 differs:
 /// `thin_plate_spline_round.step` by -6.2e-13, `thread_crest_band.step` by -1.7e-13 and
 /// `torus_ring_flat_one_loop.step` by -2.3e-14.
+///
+/// Both `rod_doubled_edge.step` exports and `issue_38224.step` move with #45773, whose gap proof sums
+/// a spline's derivatives one direction at a time and so rounds differently. Measured as the exports'
+/// text with and without it, only line #8 differs: 0.214283057298345 -> 0.2142830572983462 and
+/// 0.0726708984398965 -> 0.07267089843979703. The second has a closed form: its edges bow 0.0363 mm
+/// off a face, and 2 x 0.0363 x (1 + 1/1024) = 0.0726708984375, which both cover.
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
+    ("solidcore/crates/solidcore-step/tests/fixtures/ball-seam-in-two-arcs.step", "cd62af0b1f0f6132"),
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "5d02991369dbe395"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-side-edge-bulging-into-its-gap.step", "a163efa94dec6023"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-starting-at-a-vertex-coarse-tolerance.step", "d24337364b1c676a"),
@@ -234,7 +268,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "f5811bd6d80e9a6b"),
     ("solidcore/crates/solidcore-step/tests/fixtures/lens-loft-rims-the-kernel-trims-hold.step", "cd70e3c221083ef9"),
     ("solidcore/crates/solidcore-step/tests/fixtures/lofted-bend-arc-on-a-loft-row.step", "f57f0918bda6f4d4"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "415c6e6b30885a31"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "1888321fe30c9f7c"),
     // #431: remeasuring the 24 over-wide edges and their vertices changes only #8, the
     // exported uncertainty, from 0.00010310795324751082 mm to 9.994469179163577E-5 mm.
     // Then only that line again, to 4.263145094738702E-5 mm: it is twice the widest edge's proved
@@ -245,7 +279,12 @@ const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "bf4bf6835be3e886"),
     ("solidcore/crates/solidcore-step/tests/fixtures/ruled-spline-patch-reparametrised.step", "2ab4b20e67da1d6a"),
     ("solidcore/crates/solidcore-step/tests/fixtures/stepped_tapered_hole.step", "dfba907fbd37efb2"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/u-section-loft-half-circle-rims.step", "ce59dba4e23d0950"),
+    // #43086: restoring the unflattened start tangent before subdividing a boundary drop span
+    // removes a 2.97e-17 drift in u on three control points (#200-#202) of pcurve #301 along the
+    // u = 0 boundary of loft surface #197 (2.96555327875108e-17 -> 0.0). Every other line of the
+    // export (all 3D geometry, topology, and #8 uncertainty 2.000000000391887e-5) is unchanged,
+    // and the body keeps volume 11974.981073565323 mm^3 and area 3161.642035583259 mm^2.
+    ("solidcore/crates/solidcore-step/tests/fixtures/u-section-loft-half-circle-rims.step", "2103b90ed225832f"),
     ("tests/kernel-cases/import/1721-closed-bspline-tube-face/input.step", "f55e475a97e6fc98"),
     ("tests/kernel-cases/import/2043-outer-bound-opposing-surface-sense/input.step", "a4b0fec26512f855"),
     ("tests/kernel-cases/import/258-cone-point-vertex/input.step", "cffc334cd839f926"),
@@ -268,7 +307,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-conformance/cylinder_placed.step", "898478a133dce315"),
     ("tests/step-conformance/cylinder_seam.step", "b60a283129af5519"),
     ("tests/step-conformance/cylinder_twice.step", "ab4a283074f75fd2"),
-    ("tests/step-conformance/dome.step", "29849c064c61dc14"),
+    ("tests/step-conformance/dome.step", "f14c4bac32009f2d"),
     ("tests/step-conformance/dome_nurbs.step", "df9b43d1a59d00af"),
     ("tests/step-conformance/far_cylinder.step", "c7182d0fc34571b0"),
     ("tests/step-conformance/grooved_shaft.step", "75ca9b64939ad7e6"),
@@ -278,11 +317,11 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-conformance/torus_ring_nurbs.step", "07abc558d865feb7"),
     ("tests/step-conformance/washer.step", "3c03e85536ca0fb7"),
     ("tests/step-regressions/ball_screw_flank.step", "15ea1277b7339f02"),
-    ("tests/step-regressions/ball_through_hole_and_flat_axes_turned.step", "4e6b84db7b3a8dc4"),
-    ("tests/step-regressions/ball_through_hole_beside_flat_axes_turned.step", "181beb71c36cec65"),
-    ("tests/step-regressions/ball_through_hole_seams_in_two_and_three_edges.step", "59b990ca76b7ea8a"),
-    ("tests/step-regressions/ball_two_flats_seam_runs_on_to_a_pole.step", "ac641b8da17808d7"),
-    ("tests/step-regressions/ball_two_holes_one_touching_the_seam.step", "5b50e1879221c959"),
+    ("tests/step-regressions/ball_through_hole_and_flat_axes_turned.step", "8fa9511808789055"),
+    ("tests/step-regressions/ball_through_hole_beside_flat_axes_turned.step", "70d1d86a6bbc4119"),
+    ("tests/step-regressions/ball_through_hole_seams_in_two_and_three_edges.step", "1f95500ef085d9de"),
+    ("tests/step-regressions/ball_two_flats_seam_runs_on_to_a_pole.step", "18c3e31df9171ff2"),
+    ("tests/step-regressions/ball_two_holes_one_touching_the_seam.step", "dd0b51919e32acc0"),
     ("tests/step-regressions/bar_side_hole_swept_walls.step", "95f94f77dd41b72f"),
     ("tests/step-regressions/bar_stepped_end_sloped.step", "9321edb557e6fba3"),
     ("tests/step-regressions/bent_strip_micrometre_cuts.step", "8874302889a04b64"),
@@ -309,22 +348,25 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/grooved_shaft_one_cylinder_face.step", "747677f61238e15d"),
     ("tests/step-regressions/grooved_shaft_without_outer_bound.step", "e8b52b3c314cf40f"),
     ("tests/step-regressions/hole_round_revolved.step", "700c86e3dec6272c"),
+    ("tests/step-regressions/issue_38224.step", "fae6bc3373c3072e"),
     ("tests/step-regressions/net_steps_back_within_tolerance.step", "a73ddd646251abb1"),
+    ("tests/step-regressions/pipe_spline_bore_without_a_seam.step", "9cbda4a6cce50aa8"),
     ("tests/step-regressions/ring_arc_spline_10_digits.step", "90da08ba4d63da76"),
     ("tests/step-regressions/ring_spline_ends_apart.step", "5c4eccd4de4442fe"),
     ("tests/step-regressions/ring_spline_ends_apart_two_faces.step", "dcb475e42b54428e"),
     ("tests/step-regressions/rod_cross_hole_rim_off_curve_start.step", "be6493ef95ec5150"),
-    ("tests/step-regressions/rod_doubled_edge.step", "415c6e6b30885a31"),
+    ("tests/step-regressions/rod_doubled_edge.step", "1888321fe30c9f7c"),
     ("tests/step-regressions/rounded_cylinder_spline_8_digits.step", "d14adf8ecd40cb93"),
     ("tests/step-regressions/rounded_disc_cut_vertices_off.step", "7a43b7a79cff260e"),
     ("tests/step-regressions/stepped_block_lens.step", "08aa62c922b171d2"),
     ("tests/step-regressions/stepped_block_plain.step", "444a346a276a2a3d"),
     ("tests/step-regressions/stepped_block_wide_lens.step", "f9629621b8dd20cc"),
+    ("tests/step-regressions/strip_past_its_patch.step", "beac7ed3905fb62f"),
     ("tests/step-regressions/swept_tube_last_wall.step", "859cd35314121f80"),
     ("tests/step-regressions/thin_plate_spline_round.step", "3ef3d510dd105771"),
     ("tests/step-regressions/thread_crest_band.step", "2e476b36b89a477d"),
-    ("tests/step-regressions/tiny_rounds_coarse_tolerance.step", "e5d0198ee2d623fa"),
-    ("tests/step-regressions/tiny_rounds_stepped_bar.step", "24875908e23e31b1"),
+    ("tests/step-regressions/tiny_rounds_coarse_tolerance.step", "9bcf972684b247cc"),
+    ("tests/step-regressions/tiny_rounds_stepped_bar.step", "561ea49a9b32b5aa"),
     ("tests/step-regressions/torus_patch_and_rest.step", "5e60327182b61bc7"),
     ("tests/step-regressions/torus_patch_and_rest_revolved.step", "6193a62e16430f82"),
     ("tests/step-regressions/torus_ring_flat_one_loop.step", "0edcf9f6c0c414bd"),
@@ -550,4 +592,74 @@ fn the_tiny_knot_span_block_exports_its_knots_scaled_exactly_and_reads_back_as_t
     for (got, want) in [(lo.x, 0.0), (lo.y, 0.0), (lo.z, 0.0), (hi.x, 30.0), (hi.y, 20.0), (hi.z, 10.0)] {
         assert!((got - want).abs() <= 1e-8 * 30.0, "box {lo:?} .. {hi:?}");
     }
+}
+
+/// #44571: a quarter ring, its outer bottom edge rounded and the ring shelled open at one flat end,
+/// written and read back. The rectangle 25 <= r <= 200, -150 <= z <= 0 turns a quarter turn about
+/// Z; its outer bottom edge is rounded with radius 20, and Shell leaves walls of 10, open at the
+/// end in the plane y = 0. Shell's inner round is its torus (major radius 180, minor 10) run on by
+/// a straight strip a few ten-thousandths of a millimetre long past each tangent edge, and the face
+/// reaches into the strips, so the file holds it as a rational spline. Read back, it was given the
+/// torus SMLib's test works out of that spline, about 2e-9 mm off the round's, though nothing
+/// proved it on the spline: at the check's midpoint (`SmSurfOfRevolution` test 3) it lay 7.9e-10
+/// off its spline, where 1.9e-10 is allowed, and the import said the part needed repair. The spline
+/// now stays the face's surface, and the part reads back with nothing to repair.
+///
+/// The volume is the closed form. The profile's first moment about the axis is that of the
+/// rectangle, (200² − 25²)/2 · 150, less that of its corner outside the round: the square
+/// [180, 200] × [−150, −130], (200² − 180²)/2 · 20, less the quarter disc of radius 20 about
+/// (180, −130), 100π at 180 + 80/(3π) from the axis. Turned a quarter turn, the solid is π/2 times
+/// that (Pappus). The hollow is the profile moved 10 inward, 35 <= r <= 190, −140 <= z <= −10, its
+/// corner at (190, −140) rounded with radius 10, from the open end to the far end's wall moved 10
+/// inward, the plane x = 10: at radius r it turns acos(10/r), so it is the integral of
+/// r acos(10/r) h(r) dr, h the height at r. For 35 <= r <= 180, h = 130, and
+/// ∫ r acos(a/r) dr = r²/2 acos(a/r) − (a/2) √(r² − a²); past 180 the round takes
+/// 10 − √(100 − (r − 180)²) off h, which with r = 180 + 10 sin φ is a smooth integral over
+/// [0, π/2], here by Simpson's rule (its error under 1e-10 mm³).
+#[test]
+fn a_shelled_ring_with_a_rounded_edge_reads_back_with_nothing_to_repair() {
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    use solidcraft_kernel::{fillet, revolve, shell};
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
+
+    let corners = [Vec2::new(25.0, 0.0), Vec2::new(200.0, 0.0), Vec2::new(200.0, 150.0), Vec2::new(25.0, 150.0)];
+    let profile = Region2 { outer: Loop2::polygon(&corners), holes: vec![] };
+    // On the XZ plane sketch y is −Z: the axis is Z.
+    let ring = revolve(&Plane::XZ, &[profile], Vec2::ZERO, Vec2::Y, FRAC_PI_2).unwrap().pop().unwrap();
+    // The quarter it turned through, on +Y or on −Y.
+    let side = if measure(&ring).unwrap().bbox.max.y > 1.0 { 1.0 } else { -1.0 };
+    let at = 200.0 * FRAC_1_SQRT_2;
+    let rounded = fillet(&ring, &[Vec3::new(at, side * at, -150.0)], 20.0).unwrap();
+    let shelled = shell(&rounded, &[Vec3::new(100.0, 0.0, -75.0)], 10.0).unwrap();
+
+    let corner_outside = (200.0 * 200.0 - 180.0 * 180.0) / 2.0 * 20.0 - 100.0 * PI * (180.0 + 80.0 / (3.0 * PI));
+    let moment = (200.0 * 200.0 - 25.0 * 25.0) / 2.0 * 150.0 - corner_outside;
+    let turned = |r: f64| r * r / 2.0 * (10.0 / r).det_acos() - 5.0 * (r * r - 100.0).sqrt();
+    let corner = |phi: f64| {
+        let r = 180.0 + 10.0 * phi.det_sin();
+        r * (10.0 / r).det_acos() * 10.0 * (1.0 - phi.det_cos()) * 10.0 * phi.det_cos()
+    };
+    let n = 2000;
+    let step = FRAC_PI_2 / f64::from(n);
+    let mut sum = corner(0.0) + corner(FRAC_PI_2);
+    for i in 1..n {
+        sum += if i % 2 == 1 { 4.0 } else { 2.0 } * corner(f64::from(i) * step);
+    }
+    let hollow = 130.0 * (turned(190.0) - turned(35.0)) - sum * step / 3.0;
+    let volume = FRAC_PI_2 * moment - hollow;
+
+    let made = measure(&shelled).unwrap();
+    let rel = |a: f64| (a - volume).abs() / volume;
+    assert!(rel(made.volume) <= 1e-8, "the shelled ring: {} against {volume}", made.volume);
+    let ring = [ExportBody { name: "ring".into(), body: &shelled, color: None }];
+    let text = step_export_bodies(&ring, &StepHeader { file_name: "ring.step".into(), ..Default::default() }).unwrap();
+    // The case: the inner round goes as a spline (the other round is a torus).
+    assert!(text.contains("B_SPLINE_SURFACE("), "no spline surface in the file");
+
+    let read = step_import(&text).unwrap();
+    assert!(!read.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", read.warnings);
+    assert_eq!(read.bodies.len(), 1);
+    let back = measure(&read.bodies[0].body).unwrap();
+    assert_eq!(back.faces, made.faces);
+    assert!(rel(back.volume) <= 1e-8, "read back: {} against {volume}", back.volume);
 }

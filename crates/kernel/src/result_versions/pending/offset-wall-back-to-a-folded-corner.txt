@@ -1,0 +1,1 @@
+offset: a wall moved back to a corner where the top and the bottom both change slope closes the short edge at each end, instead of being refused; and the search for room behind a wall moved in also starts from the middles of its outline, so a wall that is a small piece of its plane, or stands beside holes, is no longer refused for want of room (#39955)

@@ -4,6 +4,7 @@
 
 use super::edge_picks::{Doubts, Held, Redefined, followed, kept_at};
 use super::*;
+use crate::persistent_name::by_number;
 use crate::{FaceAt, FilletTrim, RuledCorners, RuledMode, SheetSection};
 use cad_values::Seg2;
 
@@ -253,7 +254,7 @@ pub(super) fn eval_refined_weld(
         return Err(invalid("refined Weld could not retain both source body lineages"));
     }
     let result = a.remade(traced);
-    let slot = state.bodies.iter_mut().find(|body| body.name == name).ok_or_else(|| invalid("missing first refined Weld body"))?;
+    let slot = state.bodies.find_mut(|body| body.name == name).ok_or_else(|| invalid("missing first refined Weld body"))?;
     *slot = result;
     state.bodies.retain(|body| body.name != second_name.0);
     Ok(())
@@ -305,6 +306,12 @@ pub(super) fn eval(
                 for g in std::iter::once(continuity.all).chain(continuity.edges.iter().map(|e| e.g)) {
                     kernel::built_by(g, kernel::Construction::Patch).map_err(kernel::KernelError::from)?;
                 }
+                // In the feature's component whatever frame the loop is found in below: a picked face
+                // is read from the model as it is kept.
+                let mut planes = Vec::new();
+                for side in continuity.edges.iter().filter_map(|e| e.mirror.as_ref()) {
+                    planes.push(mirror_plane(doc, vals, st, f, side).map_err(|e| DocError::Invalid(format!("an edge's mirror plane: {e}")))?);
+                }
                 let patches = from_shown(doc, st, f, *shown_pick, |st| {
                     let i = body_at(st, body, &crate::plain(edges))?;
                     let b = st.bodies.get(i).ok_or_else(|| DocError::Invalid("body".into()))?;
@@ -316,9 +323,12 @@ pub(super) fn eval(
                     let (held, own_held) = (Held::of(f, 0, edges.len()), Held::of(f, edges.len(), own.len()));
                     let (edges, own) = (followed(&on, held, edges, &mut doubts)?, followed(&on, own_held, &own, &mut doubts)?);
                     doubts.say(warning);
+                    let mirrored = continuity.edges.iter().zip(&own).filter(|(e, _)| e.mirror.is_some()).map(|(_, at)| *at);
+                    let mirrors = mirrored.zip(planes).collect();
                     let spec = kernel::PatchSpec {
                         continuity: continuity.all,
-                        edges: continuity.edges.iter().zip(own).map(|(e, at)| (at, e.g)).collect(),
+                        edges: continuity.edges.iter().zip(own).filter(|(e, _)| e.mirror.is_none()).map(|(e, at)| (at, e.g)).collect(),
+                        mirrors,
                         points: crate::plain(points),
                         crown: *crown,
                     };
@@ -340,10 +350,20 @@ pub(super) fn eval(
             if made.is_empty() {
                 return Err(DocError::Invalid("a patch needs a sketch region, a 3D sketch loop, or a loop of edges".into()));
             }
-            for (k, (b, rim_anchor)) in made.into_iter().enumerate() {
-                let name = new_name(st, f, k);
-                let tangent_corners = tangent_corners.get(k).copied().unwrap_or(0);
+            // Each fill has the name slot of its pick (#42077), and takes its tangent corners along.
+            tangent_corners.resize(made.len(), 0);
+            let made: Vec<_> = made.into_iter().zip(tangent_corners).collect();
+            let picked = crate::pick_slots::of_profiles(st, f, made.len());
+            let (made, slots) = match &picked {
+                Some(picked) => picked.sorted(made),
+                None => (made, Vec::new()),
+            };
+            for (k, ((b, rim_anchor), tangent_corners)) in made.into_iter().enumerate() {
+                let name = new_name(st, f, slots.get(k).copied().unwrap_or(k));
                 st.bodies.push(ModelBody { rim_anchor, tangent_corners, ..ModelBody::traced_new(name, numbered(b), f.id) });
+            }
+            if let Some(picked) = picked {
+                picked.note(f, st);
             }
             Ok(())
         }
@@ -842,7 +862,18 @@ pub(super) fn eval(
             Ok(())
         }
         FeatureKind::SurfaceExtend {
-            body, edges, distance, mode, angle, up_to, neighbours, stays_surface, extend_target, picks_on_bodies, ..
+            body,
+            edges,
+            distance,
+            mode,
+            angle,
+            face,
+            up_to,
+            neighbours,
+            stays_surface,
+            extend_target,
+            picks_on_bodies,
+            ..
         } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
@@ -857,7 +888,6 @@ pub(super) fn eval(
                 Some(a) => val(vals, a, Kind::Angle)?,
                 None => 0.0,
             };
-            let at = |limit| kernel::ExtendOptions { mode, limit, neighbours: *neighbours, angle };
             if *extend_target && !matches!(up_to, Some(crate::ExtendTo::Body(_))) {
                 return Err(DocError::Invalid("only an extension up to a whole body grows the body it extends up to".into()));
             }
@@ -889,10 +919,16 @@ pub(super) fn eval(
             let mut doubts = Doubts::default();
             let edges: Vec<Vec3> = match into_sheet {
                 Some(m) => edges.iter().map(|p| crate::apply_point(&m, p.0)).collect(),
-                None => followed(&[&mb], Held::of(f, 0, edges.len()), edges, &mut doubts)?,
+                None => followed(&[&mb], Held::of(f, 0, edges.len()).of_free_edges(), edges, &mut doubts)?,
             };
             doubts.refuse_gone(&mb)?;
             doubts.say(warning);
+            // A law strip's reference face is kept with its edges, in the sheet's frame.
+            let reference = face.map(|p| match into_sheet {
+                Some(m) => crate::apply_point(&m, p.0),
+                None => p.0,
+            });
+            let at = |limit| kernel::ExtendOptions { mode, limit, neighbours: *neighbours, angle, face: reference };
             let target = |name: &str| -> Result<(ModelBody, ModelBody, Option<crate::Mat>)> {
                 let own = st.body(name).cloned().ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
                 let placed = shown_from(doc, &mb, &own, false)?;
@@ -911,7 +947,14 @@ pub(super) fn eval(
                     say_distance_notes(&notes, d, &f.name, warning);
                     (out, notes)
                 }
-                Some(crate::ExtendTo::Bounds) => (kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::Bounds))?, Vec::new()),
+                Some(crate::ExtendTo::Bounds) => {
+                    let (out, notes) = kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::Bounds))?;
+                    // Never silent: a face that could not be sewn back to the faces beside it.
+                    for said in notes.iter().filter_map(left_apart) {
+                        super::append_warning(warning, said);
+                    }
+                    (out, notes)
+                }
                 Some(crate::ExtendTo::EachOther) => (kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::EachOther))?, Vec::new()),
                 Some(crate::ExtendTo::Plane(plane)) => {
                     // A plane given by its place is kept in the sheet's frame; one the design
@@ -994,6 +1037,32 @@ pub(super) fn eval(
             for said in notes.iter().filter_map(tangent_bends) {
                 append_warning(warning, said);
             }
+            // A law strip off edges between two faces is a new body; the body it leaves is not
+            // changed (#35407). It is built in the sheet's frame, where the new body is kept only
+            // when that is the feature's own.
+            if notes.contains(&kernel::ExtendNote::StandsAlone) {
+                // Placed apart as the evaluation cache sees it: a move too small to change the
+                // cache key keeps the strip as a rebuild from scratch would.
+                // The placement itself, multiplied out and rounded as the key does it.
+                let frame = doc.component_transform(f.component);
+                let inverse =
+                    crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
+                let component = doc.component_transform(doc.model_body_component(&mb));
+                if !crate::eval::placement_reads_as_identity(&crate::eval::keyed_placement(doc, &inverse, &component, &mb)) {
+                    return Err(DocError::Invalid(
+                        "not supported yet: an Angle strip off edges between two faces of a body placed apart from this feature's component".into(),
+                    ));
+                }
+                // Never silent: which face the strip leaves, where the picks don't settle it.
+                for said in notes.iter().filter_map(|n| face_taken(n, body, f.component != 0)) {
+                    append_warning(warning, said);
+                }
+                let made = Traced::step(out, &[&mb.traced()]);
+                let name = new_name(st, f, 0);
+                st.bodies.push(ModelBody::traced_new(name, made, f.id));
+                stays_a_surface(st, true);
+                return Ok(());
+            }
             // Nor a sheet that a side of this one lay on and no longer does (#37159).
             for beside in sheets_beside(doc, st, &mb, &FeatureComponents::new(doc)) {
                 if let Some(part) = kernel::side_parted(sheet, &edges, &out, &beside.body)? {
@@ -1005,8 +1074,10 @@ pub(super) fn eval(
             if let Some(said) = runs_through_the_sheet(&kernel::extension_crossings(sheet, &out)?) {
                 append_warning(warning, said);
             }
+            // A further extension finds its side by its place around the rim, as this one did.
+            let rim_anchor = crate::naming::kept_rim_anchor(&mb, &out);
             if let Some(slot) = st.bodies.get_mut(i) {
-                *slot = ModelBody { sheet: mb.sheet || *stays_surface, ..ModelBody::new(mb.name, out, mb.feature) };
+                *slot = ModelBody { sheet: mb.sheet || *stays_surface, rim_anchor, ..ModelBody::new(mb.name, out, mb.feature) };
             }
             Ok(())
         }
@@ -1034,7 +1105,7 @@ pub(super) fn eval(
                 BLEND_STATIONS,
                 *stitch,
             )?;
-            if gap > 1e-9 {
+            if gap > kernel::api::modelling::BLEND_FIT {
                 *warning = Some(format!("the blend's boundary lies up to {gap:.4} mm from the edges it was built on"));
             }
             let name = new_name(st, f, 0);
@@ -1176,7 +1247,7 @@ pub(super) fn eval(
             }
             Ok(())
         }
-        FeatureKind::SurfaceMatch { body, faces, target, edges, order, turned_side, keep_other_faces } => {
+        FeatureKind::SurfaceMatch { body, faces, target, edges, order, mirror, turned_side, keep_other_faces } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let own = st.body(target).cloned().ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
@@ -1208,7 +1279,13 @@ pub(super) fn eval(
             // A trim at the kept side the match could not keep is named in the warning: the face
             // is rebuilt without it, as before such trims were carried (#34302). So is a face of
             // the sheet no longer joined to the rebuilt one, or crossed by it (#36287).
-            let (made, lost) = kernel::match_surface(&mb.body, &picked, &tb, &edge_points, *order, *turned_side, *keep_other_faces)?;
+            let seam = match mirror {
+                Some(side) => kernel::MatchSeam::Mirror(
+                    mirror_plane(doc, vals, st, f, side).map_err(|e| DocError::Invalid(format!("the match's mirror plane: {e}")))?,
+                ),
+                None => kernel::MatchSeam::Continue(*order),
+            };
+            let (made, lost) = kernel::match_surface(&mb.body, &picked, &tb, &edge_points, seam, *turned_side, *keep_other_faces)?;
             if let Some(lost) = lost {
                 append_warning(warning, lost);
             }
@@ -1263,6 +1340,9 @@ pub(super) fn eval(
                 report.steps,
                 report.movement
             ));
+            if report.held_faces > 0 {
+                append_warning(warning, "Some faces stayed as they were: their edges hold every control point.".into());
+            }
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = ModelBody { sheet: mb.sheet, ..ModelBody::new(mb.name, faired, mb.feature) };
             }
@@ -1524,11 +1604,21 @@ pub(super) fn eval(
         FeatureKind::Unstitch { body, faces, edges } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let (pieces, rest) = match (faces.is_empty(), edges.is_empty()) {
+            let (mut pieces, mut rest) = match (faces.is_empty(), edges.is_empty()) {
                 (_, true) => kernel::unstitch(&mb.body, &crate::plain(faces))?,
                 (true, false) => kernel::unstitch_edges(&mb.body, &crate::plain(edges))?,
                 (false, false) => return Err(DocError::Invalid(crate::UNSTITCH_FACES_OR_EDGES.into())),
             };
+            if faces.is_empty() {
+                order_unstitch_pieces(&mb, f, &mut pieces, &mut rest);
+            }
+            // Each piece of a whole body has the name of the face it is made from (#46046).
+            let by_face = (!f.pieces_by_face.is_empty())
+                .then(|| {
+                    let from: Vec<Option<usize>> = pieces.iter().map(only_source_face).collect();
+                    crate::piece_faces::piece_names(doc, st, f, &crate::naming::names(&mb), &from)
+                })
+                .flatten();
             let source = mb.traced();
             // The faces left keep the body's name; each face taken out is a new surface body.
             let insert_at = match rest {
@@ -1544,8 +1634,17 @@ pub(super) fn eval(
                 }
             };
             let count = pieces.len();
+            // Each face has the name slot of its pick (#42077).
+            let picked = crate::pick_slots::of_faces(&mb.body, f, count);
+            let (pieces, slots) = match &picked {
+                Some(picked) => picked.sorted(pieces),
+                None => (pieces, Vec::new()),
+            };
             for (k, piece) in pieces.into_iter().enumerate() {
-                let name = new_name(st, f, k);
+                let name = match by_face.as_ref().and_then(|names| names.get(k)) {
+                    Some(name) => name.clone(),
+                    None => new_name(st, f, slots.get(k).copied().unwrap_or(k)),
+                };
                 // Keep each unstitched face in the source body's component and frame so
                 // unstitching (and re-stitching) doesn't pull a subcomponent body to root.
                 let mut out = ModelBody::traced_new(name, source.then(piece), f.id);
@@ -1553,6 +1652,9 @@ pub(super) fn eval(
                 out.transferred = mb.transferred || mb.component != f.component;
                 out.source_transform = mb.source_transform.clone();
                 st.bodies.push(out);
+            }
+            if let Some(picked) = picked {
+                picked.note(f, st);
             }
             // Keep the unstitched pieces at the source body's slot so re-stitching them
             // preserves the body's rank in `st.bodies`.
@@ -1569,8 +1671,9 @@ pub(super) fn eval(
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             // A closed surface made in the design has a record that holds material (#40402).
             let turned = mb.traced().then(kernel::reverse_faces(mb.exchange_body()?.as_ref(), &crate::plain(faces))?);
+            let rim_anchor = crate::naming::kept_rim_anchor(&mb, &turned.body);
             if let Some(slot) = st.bodies.get_mut(i) {
-                *slot = mb.remade(turned);
+                *slot = ModelBody { rim_anchor, ..mb.remade(turned) };
             }
             Ok(())
         }
@@ -2662,6 +2765,8 @@ enum NetSource {
     Path(kernel::PointPath),
     Edges(kernel::Body, Vec<Vec3>),
     Point(Vec3),
+    /// A curve in a mirror plane, with the plane where one is picked.
+    Mirrored(Box<NetSource>, Option<cad_values::Plane>),
 }
 
 /// The bodies a patch's picked edges are looked for on: the body named or picked (`first`), then
@@ -2910,9 +3015,49 @@ fn network_sources(
             Some(e) => val(vals, e, Kind::Unitless).map_err(|err| DocError::Invalid(format!("{label}: tangent strength: {err}")))?,
             None => 1.0,
         };
+        let source = match &c.mirror {
+            Some(side) => {
+                let plane = mirror_plane(doc, vals, st, f, side).map_err(|e| DocError::Invalid(format!("{label}: its mirror plane: {e}")))?;
+                NetSource::Mirrored(Box::new(source), plane)
+            }
+            None => source,
+        };
         out.push((label, source, c.continuity, strength));
     }
     Ok(out)
+}
+
+/// The plane of a mirror side in the frame of the feature's component, where its curves are; `None`
+/// for the plane the edge lies in itself.
+fn mirror_plane(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &Feature,
+    side: &crate::MirrorSide,
+) -> Result<Option<cad_values::Plane>> {
+    side.plane.as_ref().map(|plane| plane_in_component(doc, vals, st, f.component, plane)).transpose()
+}
+
+/// Where `plane` is in the frame of `component`, whose feature names it: a construction plane of
+/// another component where that one puts it, and a picked face where its body has it in `st`, the
+/// model as it is kept.
+///
+/// # Errors
+/// A plane that is gone, or a face that cannot be found on its body.
+pub fn plane_in_component(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    component: u64,
+    plane: &PlaneRef,
+) -> Result<cad_values::Plane> {
+    if let Some(anchor) = crate::face_anchor::plane_face_anchor(plane) {
+        let framed = crate::anchor_frame::state_for_face_anchor_only(doc, st, anchor, component)?;
+        return doc.resolve_attached_plane(vals, plane, component, st, &framed);
+    }
+    let named = crate::eval::construction_planes_in_frame(doc, st, component, plane)?;
+    doc.resolve_plane_in(vals, &named, 0, component, Some(st))
 }
 
 /// What Boundary Surface says of a side whose tangent, at its full length, turns the surface back
@@ -2927,6 +3072,17 @@ pub fn boundary_notice(note: &kernel::BoundaryNote) -> String {
             "Boundary Surface: the surface turns back over itself near {label}, so Stitch refuses it: \
              try another tangent strength or continuity there"
         ),
+    }
+}
+
+/// The kernel's source of a resolved one (borrowing its body).
+fn curve_source(source: &NetSource) -> kernel::CurveSource<'_> {
+    match source {
+        NetSource::Sketch(plane, segs) => kernel::CurveSource::Sketch { plane: *plane, segs: segs.clone() },
+        NetSource::Path(path) => kernel::CurveSource::Path(path),
+        NetSource::Edges(body, at) => kernel::CurveSource::Edges { body, at: at.clone() },
+        NetSource::Point(p) => kernel::CurveSource::Point(*p),
+        NetSource::Mirrored(curve, plane) => kernel::CurveSource::Mirrored { curve: Box::new(curve_source(curve)), plane: *plane },
     }
 }
 
@@ -2993,12 +3149,7 @@ fn network_curves(sources: &[Resolved]) -> Vec<kernel::BoundaryCurve<'_>> {
         .iter()
         .map(|(label, src, g, strength)| kernel::BoundaryCurve {
             label: label.clone(),
-            source: match src {
-                NetSource::Sketch(plane, segs) => kernel::CurveSource::Sketch { plane: *plane, segs: segs.clone() },
-                NetSource::Path(path) => kernel::CurveSource::Path(path),
-                NetSource::Edges(body, at) => kernel::CurveSource::Edges { body, at: at.clone() },
-                NetSource::Point(p) => kernel::CurveSource::Point(*p),
-            },
+            source: curve_source(src),
             continuity: *g,
             strength: *strength,
         })
@@ -3084,6 +3235,9 @@ pub(super) struct SeamSides {
     /// What is said of the ends that a trim of several surfaces kept and could not extend
     /// ([`meet_with_kept_ends`]).
     kept_short: std::cell::RefCell<Vec<String>>,
+    /// Whether a refusal of the seams of every side is followed by a try with the nearest alone
+    /// ([`Self::then_the_nearest`]).
+    nearest_follows: bool,
 }
 
 /// An extended side of a surface that ends on nothing of the other ([`extension_gap`]).
@@ -3118,7 +3272,19 @@ impl SeamSides {
             let_go: std::cell::Cell::default(),
             gap: std::cell::RefCell::default(),
             kept_short: std::cell::RefCell::default(),
+            nearest_follows: false,
         }
+    }
+
+    /// Every side, for a caller that tries the nearest alone where their seams are refused.
+    pub(super) fn then_the_nearest() -> Self {
+        Self { nearest_follows: true, ..Self::new(kernel::ShortSides::Every) }
+    }
+
+    /// Whether a refusal of the seams of the sides trimmed is followed by a try with the nearest
+    /// side alone: a note then quotes it at most ([`Self::left_short_for`]).
+    fn nearest_is_next(&self) -> bool {
+        self.nearest_follows && !self.let_go.get() && !self.further.borrow().is_empty()
     }
 
     /// Forgets the sides a step of a trim of several surfaces left short that are not in what it
@@ -3290,7 +3456,13 @@ fn round_seam(
     // The second body is gone now, so the sewn one may have moved down: find it again by its name.
     let sewn_at = st.bodies.iter().position(|x| x.name == a.body.0).ok_or_else(|| DocError::Invalid("the sewn body is missing".into()))?;
     let Some(sewn) = st.bodies.get(sewn_at).cloned() else { return Err(DocError::Invalid("body".into())) };
-    let rounded = round_the_seam(&sewn.traced(), round)?;
+    let rounded = {
+        // What only words a refusal takes many more blends (a size that fits, each seam alone):
+        // it is left out where the refusal isn't the feature's (#44307), but for a failure that
+        // only a size that fits tells from one that is too large.
+        let _unread = sides.nearest_is_next().then(super::RefusalUnread::quoted);
+        round_the_seam(&sewn.traced(), round)?
+    };
     let Some(before) = before else {
         // Every trim refuses a point nearer the round than its own surface (`first` and `none`
         // through `rounded_parts` below), before anything is written.
@@ -3434,7 +3606,9 @@ fn round_the_seam(sewn: &Traced, round: SeamBlend<'_>) -> Result<Traced> {
                 },
             };
             return Err(match e {
-                together if picks.len() > 1 && does_not_fit(&together) => seam_that_does_not_fit(&sewn.body, round, &picks, together),
+                together if picks.len() > 1 && does_not_fit(&together) && super::REFUSAL_READ.get() == super::RefusalRead::Told => {
+                    seam_that_does_not_fit(&sewn.body, round, &picks, together)
+                }
                 e => e,
             });
         }
@@ -3449,12 +3623,16 @@ fn round_the_seam(sewn: &Traced, round: SeamBlend<'_>) -> Result<Traced> {
 /// faces that run on past the seam's ends split there and set aside, the rest blended, and the
 /// pieces sewn back and joined again ([`kernel::seam_ends_set_apart`]). `None` where no face runs
 /// on past a seam's end, or a split would cross a seam. Tried only once the blend of `sewn` as it is has failed, so a seam that
-/// blends as it is keeps its result.
+/// blends as it is keeps its result. Its own refusal is never told (the first one stands), so no
+/// size that fits is searched for it.
 fn with_seam_ends_apart(sewn: &kernel::Body, round: SeamBlend<'_>, picks: &[Vec<Vec3>]) -> Result<Option<kernel::Body>> {
     #[cfg(test)]
     forced_to_fail(SeamStep::EndsApart)?;
     let Some(apart) = kernel::seam_ends_set_apart(sewn)? else { return Ok(None) };
-    let blended = round(&apart.kept, picks, false)?;
+    let blended = {
+        let _unread = super::RefusalUnread::new();
+        round(&apart.kept, picks, false)?
+    };
     Ok(Some(kernel::seam_ends_rejoined(&apart, &blended)?))
 }
 
@@ -3481,7 +3659,7 @@ fn reworded(e: DocError, say: impl FnOnce(&str) -> String) -> DocError {
 /// The refusal when the blends of several seams (`seams`, each its edges' middles) don't build
 /// together (`together`, which [`does_not_fit`]): the first seam whose blend does not build
 /// alone, named by its first edge's middle, with `together`'s reason after it (its largest fit, if it names
-/// one, is for all the seams; the seam's own is left out); or else that each builds alone but
+/// one, is for all the seams; the seam's own is left out, and not searched for then); or else that each builds alone but
 /// not all together. Either keeps `together`'s failure code, read before the seams are tried
 /// alone (their failures replace the kernel's last one), so the feature's failure keeps the code
 /// of the blend it made; where `together` had none, it has none (not a seam's tried alone). A
@@ -3493,11 +3671,23 @@ fn seam_that_does_not_fit(sewn: &kernel::Body, round: SeamBlend<'_>, seams: &[Ve
         DocError::Kernel(e) => kernel::failure::code_for(e),
         _ => None,
     };
+    let fit_told = matches!(&together, DocError::Kernel(kernel::KernelError::TooLarge(why)) if kernel::names_largest_fit(why));
+    let blended_alone = |seam: &Vec<Vec3>| {
+        if fit_told {
+            let _unread = super::RefusalUnread::new();
+            match round(sewn, std::slice::from_ref(seam), true) {
+                // Another failure's words may come from the search: it is made again with it.
+                Err(DocError::Kernel(kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })) => {}
+                blended => return blended,
+            }
+        }
+        round(sewn, std::slice::from_ref(seam), true)
+    };
     let n = seams.len();
     let mut misfit = None;
     for seam in seams {
         let Some(p) = seam.first() else { continue };
-        match round(sewn, std::slice::from_ref(seam), true) {
+        match blended_alone(seam) {
             Ok(_) => {}
             Err(alone) if does_not_fit(&alone) => {
                 let alone = match alone {
@@ -4927,6 +5117,43 @@ pub(super) fn planar_loft_section_in(
     Ok((ss, chain))
 }
 
+/// Whether sections `a` and `b` of a surface loft in `component` are one: picked in the same
+/// words, or picks of one sketch that come to the same chain there, as the loft reads them. Each
+/// comes with its own loft's `omit_construction`: the same words are another chain where one loft
+/// leaves a construction curve out and the other builds it.
+pub(super) fn same_sheet_section(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    (a, omit_a): (&SheetSection, bool),
+    (b, omit_b): (&SheetSection, bool),
+) -> bool {
+    // (a body's edges are never construction)
+    if a == b && (omit_a == omit_b || a.body.is_some()) {
+        return true;
+    }
+    if a.sketch != b.sketch || a.body.is_some() || b.body.is_some() {
+        return false;
+    }
+    match (section_in_space(st, a), section_in_space(st, b)) {
+        (true, true) => {
+            let path = |sec: &SheetSection, omit| {
+                let curves = section_curve_ids(loft_section_sketch(doc, st, sec).ok()?, &sec.curves, omit).ok()?;
+                let built = SheetSection { curves, ..sec.clone() };
+                space_section_path(doc, st, component, &built).ok().map(|(path, _)| path)
+            };
+            path(a, omit_a).is_some_and(|p| path(b, omit_b) == Some(p))
+        }
+        (false, false) => {
+            let chain = |sec: &SheetSection, omit| {
+                planar_loft_section_in(doc, loft_section_sketch(doc, st, sec).ok()?, component, sec, omit).ok().map(|(_, chain)| chain)
+            };
+            chain(a, omit_a).is_some_and(|c| chain(b, omit_b) == Some(c))
+        }
+        _ => false,
+    }
+}
+
 /// The error of a Surface Loft with connectors through 3D sketch sections in the user's words. A
 /// loft the kernel fails on is blended when it has no connectors ([`space_loft_blend_note`]), but
 /// the blend takes none, so what failed and what to do is said here. Its refusals, which say so
@@ -5508,6 +5735,26 @@ fn tangent_bends(n: &kernel::ExtendNote) -> Option<String> {
     }
 }
 
+/// What a Surface Extend says of a law strip off an edge between two faces of `body` with no
+/// reference face given ([`kernel::ExtendNote::ReferenceFaceTaken`]): the face it leaves and how
+/// to use the other, each by a point on it, in the body's own frame: the design's, but for a body
+/// `in_part` (a component other than the root), of which it says so. Nothing of another note.
+fn face_taken(n: &kernel::ExtendNote, body: &str, in_part: bool) -> Option<String> {
+    let kernel::ExtendNote::ReferenceFaceTaken { points } = n else { return None };
+    let lies = format!("Surface Extend: a picked edge lies between two faces of `{body}`, and no `face` says which the strip leaves");
+    let Some((taken, other)) = points else {
+        return Some(format!(
+            "{lies}. It leaves one of them, its angle measured from that face; to choose, set `face` to a point on the one you want."
+        ));
+    };
+    // Not taken into the design's frame here: moving the part doesn't evaluate the feature again,
+    // so points in that frame would go stale.
+    let frame = if in_part { " Both points are in the part's own coordinates; `face` takes the design's." } else { "" };
+    Some(format!(
+        "{lies}. It leaves the one at {taken}, its angle measured from that face. To use the other, set `face` to a point on it, such as {other}.{frame}"
+    ))
+}
+
 /// What a Surface Extend up to the whole body `target` says where it ends past that body
 /// ([`kernel::ExtendNote::EndsPastBody`]): a point of the end that stays free and how far from the
 /// body it runs at the least, since only places along it are measured: in whole thousandths of a mm,
@@ -5617,6 +5864,25 @@ fn self_crossing_unchecked(n: &kernel::ExtendNote) -> Option<String> {
     }
 }
 
+/// What Surface Extend says of a face back on its bounds that is left apart from the faces it
+/// was sewn to ([`kernel::ExtendNote::BoundsLeftApart`], #34039), and why, in the user's terms: a
+/// failure in the kernel's words is for the log. Nothing for another note.
+fn left_apart(n: &kernel::ExtendNote) -> Option<String> {
+    let kernel::ExtendNote::BoundsLeftApart { why } = n else { return None };
+    let why = match why {
+        kernel::BoundsApart::Parted => "no longer meets the faces beside it along the edges they shared",
+        kernel::BoundsApart::LiesAlong => "would lie along an edge of a face it was not sewn to there",
+        kernel::BoundsApart::HeldByACorner => {
+            "could not be sewn back to the faces beside it without letting go of a face held to the others by a corner alone"
+        }
+        kernel::BoundsApart::NotSewn { why } => {
+            log::debug!("Surface Extend: the face was not sewn back: {why}");
+            "could not be sewn back to the faces beside it"
+        }
+    };
+    Some(format!("the face is back on its bounds but {why}, so it is left apart from the other faces, its edges open"))
+}
+
 /// Adds to `warning` what the notes of the Surface Extend `feature`, extended a distance `d`,
 /// say: each edge met at its side's middle only ([`middle_only`]), and once, however many faces
 /// it was missed on, that the self-crossing check could not be made ([`self_crossing_unchecked`]).
@@ -5638,6 +5904,181 @@ fn say_distance_notes(notes: &[kernel::ExtendNote], d: f64, feature: &str, warni
     }
 }
 
+/// Exact geometric tie-breaker for [`order_unstitch_pieces`]: quantized bounding-box centre and
+/// extents relative to the group's shared minimum corner (1e-4 mm, so whole-model translations
+/// never cross grid lines and symmetric faces differing only by floating-point noise tie cleanly
+/// on their shared coordinate), followed by exact bit-ordered relative extents.
+#[derive(Clone, Copy)]
+struct UnstitchGeomKey {
+    has_bounds: bool,
+    center_q: [i64; 3],
+    min_q: [i64; 3],
+    max_q: [i64; 3],
+    exact: [f64; 6],
+}
+
+impl UnstitchGeomKey {
+    fn of(bounds: Option<solidcraft_geom::Aabb3>, origin: Vec3) -> Self {
+        let q = |v: f64| -> i64 {
+            if !v.is_finite() {
+                return 0;
+            }
+            let scaled = (v * 1e4).round();
+            if scaled >= i64::MAX as f64 {
+                i64::MAX
+            } else if scaled <= i64::MIN as f64 {
+                i64::MIN
+            } else {
+                scaled as i64
+            }
+        };
+        match bounds {
+            Some(b) => {
+                let c = b.center() - origin;
+                let lo = b.min - origin;
+                let hi = b.max - origin;
+                Self {
+                    has_bounds: true,
+                    center_q: [q(c.x), q(c.y), q(c.z)],
+                    min_q: [q(lo.x), q(lo.y), q(lo.z)],
+                    max_q: [q(hi.x), q(hi.y), q(hi.z)],
+                    exact: [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z],
+                }
+            }
+            None => Self { has_bounds: false, center_q: [0; 3], min_q: [0; 3], max_q: [0; 3], exact: [0.0; 6] },
+        }
+    }
+}
+
+impl PartialEq for UnstitchGeomKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for UnstitchGeomKey {}
+
+impl PartialOrd for UnstitchGeomKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for UnstitchGeomKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (!self.has_bounds)
+            .cmp(&!other.has_bounds)
+            .then_with(|| self.center_q.cmp(&other.center_q))
+            .then_with(|| self.min_q.cmp(&other.min_q))
+            .then_with(|| self.max_q.cmp(&other.max_q))
+            .then_with(|| self.exact.iter().zip(&other.exact).fold(std::cmp::Ordering::Equal, |acc, (a, b)| acc.then_with(|| a.total_cmp(b))))
+    }
+}
+
+/// Finite exact bounding box of `piece`, or `None` if unavailable or non-finite.
+fn unstitch_piece_bounds(piece: &kernel::Body) -> Option<solidcraft_geom::Aabb3> {
+    piece.exact_bounds().ok().filter(|b| !b.is_empty() && b.min.is_finite() && b.max.is_finite())
+}
+
+/// The face of its source body that `piece`, one face taken out of it, was.
+fn only_source_face(piece: &kernel::Body) -> Option<usize> {
+    let history = piece.history()?;
+    let mut from = history.faces.iter().flat_map(|prov| &prov.origins).filter_map(|origin| match *origin {
+        kernel::history::FaceOrigin::Face { operand: 0, face } => Some(face),
+        _ => None,
+    });
+    from.next().filter(|_| from.next().is_none())
+}
+
+/// First non-fallback face name carried by `piece` from its source body `source_names`, in the order
+/// the names were made in (`persistent_name::by_number`).
+fn unstitch_real_face_name(piece: &kernel::Body, source_names: &[String]) -> Option<String> {
+    piece
+        .history()?
+        .faces
+        .iter()
+        .flat_map(|prov| &prov.origins)
+        .filter_map(|origin| match *origin {
+            kernel::history::FaceOrigin::Face { operand: 0, face } => source_names.get(face),
+            _ => None,
+        })
+        .filter(|name| !name.contains(":face:"))
+        .min_by(|a, b| by_number(a).cmp(&by_number(b)))
+        .cloned()
+}
+
+/// Order the pieces of an Unstitch that took no explicit face picks by each piece's own face name
+/// (or exact bounds when faces carry only fallback index names), independent of how earlier steps
+/// stored the body's faces (#42831).
+fn order_unstitch_pieces(mb: &ModelBody, f: &Feature, pieces: &mut Vec<kernel::Body>, rest: &mut Option<kernel::Body>) {
+    if pieces.len() <= 1 && rest.is_none() {
+        return;
+    }
+    let source_names = crate::naming::face_names(mb);
+    let sort_group = |bodies: Vec<kernel::Body>| -> Vec<kernel::Body> {
+        let bounds: Vec<Option<solidcraft_geom::Aabb3>> = bodies.iter().map(unstitch_piece_bounds).collect();
+        let group_box = bounds.iter().flatten().copied().fold(solidcraft_geom::Aabb3::EMPTY, |acc, b| acc.union(&b));
+        let origin = if group_box.is_empty() { Vec3::ZERO } else { group_box.min };
+        let mut keyed: Vec<_> = bodies
+            .into_iter()
+            .zip(bounds)
+            .map(|(p, b)| {
+                let name = unstitch_real_face_name(&p, &source_names);
+                ((name.is_none(), name, UnstitchGeomKey::of(b, origin)), p)
+            })
+            .collect();
+        keyed.sort_by(|((a_none, a_name, a_place), _), ((b_none, b_name, b_place), _)| {
+            let by_name = || a_name.as_deref().map(by_number).cmp(&b_name.as_deref().map(by_number));
+            a_none.cmp(b_none).then_with(by_name).then_with(|| a_place.cmp(b_place))
+        });
+        keyed.into_iter().map(|(_, p)| p).collect()
+    };
+    match rest.take() {
+        None => {
+            *pieces = sort_group(std::mem::take(pieces));
+        }
+        Some(rest_body) if pieces.is_empty() => {
+            *rest = Some(rest_body);
+        }
+        Some(rest_body) if mb.body.shell_count() == 1 => {
+            let mut all = Vec::with_capacity(pieces.len() + 1);
+            all.push(rest_body);
+            all.extend(std::mem::take(pieces));
+            let mut all = sort_group(all);
+            if let Some((_, kept_key)) = f.name_kept_by.as_deref().and_then(|r| r.first()) {
+                let slot = kept_key.strip_prefix("piece:").and_then(|s| s.parse::<usize>().ok()).filter(|&k| k < all.len()).or_else(|| {
+                    let mut matches = all.iter().enumerate().filter_map(|(idx, p)| {
+                        let has = p.history().is_some_and(|h| {
+                            h.faces
+                                .iter()
+                                .flat_map(|prov| &prov.origins)
+                                .filter_map(|origin| match *origin {
+                                    kernel::history::FaceOrigin::Face { operand: 0, face } => source_names.get(face),
+                                    _ => None,
+                                })
+                                .any(|n| n == kept_key)
+                        });
+                        has.then_some(idx)
+                    });
+                    matches.next().filter(|_| matches.next().is_none())
+                });
+                if let Some(slot) = slot
+                    && let Some(prefix) = all.get_mut(..=slot)
+                {
+                    prefix.rotate_right(1);
+                }
+            }
+            let mut iter = all.into_iter();
+            *rest = iter.next();
+            *pieces = iter.collect();
+        }
+        Some(rest_body) => {
+            *rest = Some(rest_body);
+            *pieces = sort_group(std::mem::take(pieces));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5647,40 +6088,178 @@ mod tests {
     /// blend failing with `fails` where given: what it came to, its warning, and how many times its
     /// seams were blended.
     fn shelf_in_a_vee(r: &str, fails: Option<fn(String) -> kernel::KernelError>) -> (Result<()>, String, usize) {
-        let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
-        let sheet = |points: &[(f64, f64)]| {
-            let at: Vec<Vec2> = points.iter().map(|(x, z)| Vec2::new(*x, *z)).collect();
-            let chain = at.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect();
-            kernel::extrude_sheet(&xz, &[chain], -8.0, -2.0).unwrap()
+        let round = |a, b| FeatureKind::SurfaceFillet {
+            a,
+            b,
+            radius: r.into(),
+            trim: FilletTrim::Both,
+            extend: true,
+            hold: None,
+            section: crate::SurfaceFilletType::Constant,
+            picks_on_bodies: true,
         };
+        let (made, warning, blends) = blended_shelf_in_a_vee([-1.0, 8.0], [2.0, 8.0], round, fails);
+        (made.map(|_| ()), warning, blends)
+    }
+
+    /// [`shelf_in_a_vee`] with the shelf from x = `from` to `to` and y = `front` to `back`, and the
+    /// feature `blend` of the two picks; the area (mm²) of what it built.
+    fn blended_shelf_in_a_vee(
+        ends: [f64; 2],
+        across: [f64; 2],
+        blend: impl FnOnce(FaceAt, FaceAt) -> FeatureKind,
+        fails: Option<fn(String) -> kernel::KernelError>,
+    ) -> (Result<f64>, String, usize) {
+        blended_shelf(lines(&[(-3.0, 3.0), (0.0, -5.0), (20.0, 3.0)]), flat_shelf(ends, across), [(4.0, -1.0), (0.2, -4.92)], blend, fails)
+    }
+
+    /// The lines through `points`, one after the other.
+    fn lines(points: &[(f64, f64)]) -> Vec<Seg2> {
+        let at: Vec<Vec2> = points.iter().map(|(x, z)| Vec2::new(*x, *z)).collect();
+        at.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect()
+    }
+
+    /// The sheet z = −1 from x = `from` to `to` and y = `front` to `back`.
+    fn flat_shelf([from, to]: [f64; 2], [front, back]: [f64; 2]) -> kernel::Body {
+        let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        kernel::extrude_sheet(&xz, &[lines(&[(from, -1.0), (to, -1.0)])], -back, -front).unwrap()
+    }
+
+    /// [`blended_shelf_in_a_vee`] of a `shelf` in the channel `walls` (x, z along y = 2…8), each
+    /// picked at y = 5 (x, z).
+    fn blended_shelf(
+        walls: Vec<Seg2>,
+        shelf: kernel::Body,
+        picks: [(f64, f64); 2],
+        blend: impl FnOnce(FaceAt, FaceAt) -> FeatureKind,
+        fails: Option<fn(String) -> kernel::KernelError>,
+    ) -> (Result<f64>, String, usize) {
+        let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
         let mut st = ModelState::default();
-        st.bodies.push(ModelBody::new("Shelf".into(), sheet(&[(-1.0, -1.0), (8.0, -1.0)]), 0));
-        st.bodies.push(ModelBody::new("Vee".into(), sheet(&[(-3.0, 3.0), (0.0, -5.0), (20.0, 3.0)]), 0));
-        let at = |body: &str, x: f64, z: f64| FaceAt { body: body.into(), point: crate::Position(Vec3::new(x, 5.0, z)) };
-        let (a, b) = (at("Shelf", 4.0, -1.0), at("Vee", 0.2, -4.92));
+        st.bodies.push(ModelBody::new("Shelf".into(), shelf, 0));
+        st.bodies.push(ModelBody::new("Vee".into(), kernel::extrude_sheet(&xz, &[walls], -8.0, -2.0).unwrap(), 0));
+        let at = |body: &str, (x, z): (f64, f64)| FaceAt { body: body.into(), point: crate::Position(Vec3::new(x, 5.0, z)) };
+        let (a, b) = (at("Shelf", picks[0]), at("Vee", picks[1]));
         let mut doc = Document::default();
-        let id = doc
-            .add_feature(
-                FeatureKind::SurfaceFillet {
-                    a,
-                    b,
-                    radius: r.into(),
-                    trim: FilletTrim::Both,
-                    extend: true,
-                    hold: None,
-                    section: crate::SurfaceFilletType::Constant,
-                    picks_on_bodies: true,
-                },
-                None,
-            )
-            .unwrap();
+        let id = doc.add_feature(blend(a, b), None).unwrap();
         let f = doc.feature(id).unwrap().clone();
         let (mut warning, empty) = (None, ModelState::default());
-        let history = ReplayHistory { doc: &doc, results: &[], empty: &empty };
+        let history = ReplayHistory { doc: &doc, results: &[], empty: &empty, read_slots: &[] };
         SEAM_BLENDS.with(|b| b.set((0, fails)));
         let made = eval_feature(&doc, &BTreeMap::new(), &f, &mut st, &mut warning, &mut None, &mut None, false, None, None, None, &history, None);
         let blends = SEAM_BLENDS.with(|b| b.replace((0, None))).0;
-        (made, warning.unwrap_or_default(), blends)
+        let area = |()| st.bodies.iter().map(|b| kernel::measure(&b.body).unwrap().area).sum();
+        (made.map(area), warning.unwrap_or_default(), blends)
+    }
+
+    /// A Surface Chamfer with Extend, equal or by its second distance (mm).
+    fn bevel(distance: &str, distance2: Option<&str>) -> impl FnOnce(FaceAt, FaceAt) -> FeatureKind {
+        let (distance, distance2) = (distance.into(), distance2.map(crate::Expr::from));
+        |a, b| FeatureKind::SurfaceChamfer {
+            a,
+            b,
+            distance,
+            distance2,
+            angle: None,
+            reference: crate::ChamferReference::default(),
+            flip: false,
+            trim: FilletTrim::Both,
+            extend: true,
+            picks_on_bodies: true,
+            up: None,
+        }
+    }
+
+    /// [`blended_shelf_in_a_vee`] with a chamfer of 5 mm along both ends of the shelf, too large for
+    /// the wall below its end x = −1.5, from (−1.5, −1) to (0, −5): 4.272 long. The searches made
+    /// for the largest chamfer that fits, in place of the blends.
+    fn chamfered_shelf_in_a_vee(ends: [f64; 2], across: [f64; 2]) -> (Result<f64>, String, usize) {
+        let wall = cad_geom::det::hypot(1.5, 4.0);
+        assert!((wall - 4.272).abs() < 1e-5, "{wall}");
+        super::super::CHAMFER_FIT_SEARCHES.set(0);
+        let (made, warning, _) = blended_shelf_in_a_vee(ends, across, bevel("5", None), None);
+        (made, warning, super::super::CHAMFER_FIT_SEARCHES.get())
+    }
+
+    /// Where the ends of the shelf are too short, both are extended, and the nearer end alone where
+    /// their seams don't blend: the refusal of both is not worded further, so no size that fits is
+    /// searched for it (#44307), which builds up to 22 more chamfers.
+    /// - The end x = 10 is nearer, and builds alone: its note quotes the refusal as it came.
+    /// - The end x = −1.5 is nearer: refused alone too, and that refusal names the size.
+    #[test]
+    fn a_refusal_the_nearer_end_follows_looks_for_no_size() {
+        let (made, warning, searches) = chamfered_shelf_in_a_vee([1.0, 9.9], [2.0, 8.0]);
+        let note = "the seams can't be blended (the chamfer is larger than the faces beside its edges allow, at the edge at (-1.500, 5.000, -1.000)";
+        assert!(made.is_ok() && warning.contains("its side at (1.000, 5.000, -1.000)") && warning.contains(note), "{made:?} {warning}");
+        assert_eq!(searches, 0, "{warning}");
+
+        let (made, warning, searches) = chamfered_shelf_in_a_vee([-1.0, 8.0], [2.0, 8.0]);
+        let refused = made.unwrap_err().to_string();
+        assert!(refused.contains("the largest distance that fits is 4.272 mm") && !refused.contains("seams together"), "{refused}");
+        assert!(warning.is_empty() && searches == 1, "{warning} {searches}");
+    }
+
+    /// The refusal of a shelf that runs on past both walls is told, for there is no nearer end: it
+    /// names the seam that doesn't fit and the size that does, searched for once: the seam's own is
+    /// left out of the words, so none is looked for (#44307). Where the shelf is narrower than the
+    /// walls, its seams end partway along them and no size builds: one search for the two ends
+    /// together, and one for the first that doesn't build alone, for its words; none for the two
+    /// with the walls beside them set apart, whose refusal is never told.
+    #[test]
+    fn a_refusal_that_is_told_names_its_seam_and_the_size_that_fits() {
+        let (made, _, searches) = chamfered_shelf_in_a_vee([-2.5, 12.0], [2.0, 8.0]);
+        let refused = made.unwrap_err().to_string();
+        assert!(refused.contains("the blend of the seam through [-1.5, 5, -1] mm does not fit ("), "{refused}");
+        assert!(refused.contains("all 2 seams together: ") && refused.contains("the largest distance that fits is 4.272 mm"), "{refused}");
+        assert_eq!(searches, 1, "for the two ends together");
+
+        let (made, _, searches) = chamfered_shelf_in_a_vee([-2.5, 12.0], [3.0, 7.0]);
+        assert!(made.is_err() && searches == 2, "{made:?} {searches}");
+    }
+
+    /// #44307: in a channel with an upright wall x = −4 and a round one, radius 5 about (0, 0), the
+    /// blend of 5 mm at both ends of a shelf fails inside the kernel (status 1001), and at the
+    /// upright wall alone, its nearer end, it is refused as too large. Neither is the last word of a
+    /// fast run: the certified run after it may build both ends, so it is to follow.
+    #[test]
+    fn a_first_try_that_fails_inside_the_blend_is_left_to_the_certified_run() {
+        let floor = -4.330127018922192;
+        let mut walls = lines(&[(-4.0, 1.0), (-4.0, floor), (-2.5, floor)]);
+        walls.push(Seg2::Arc { center: Vec2::ZERO, radius: 5.0, start: 240_f64.to_radians(), sweep: 130_f64.to_radians() });
+        for distance2 in [None, Some("5")] {
+            let retry = kernel::rigor::CertifiedRetry::follows(true);
+            let (made, ..) = kernel::with_rigor(kernel::rigor::Rigor::Fast, || {
+                let shelf = flat_shelf([-3.9, 4.3], [2.0, 8.0]);
+                blended_shelf(walls.clone(), shelf, [(1.0, -1.0), (-2.2, -4.49)], bevel("5", distance2), None)
+            });
+            assert!(matches!(&made, Err(DocError::Kernel(kernel::KernelError::TooLarge(_)))), "{distance2:?}: {made:?}");
+            assert!(retry.worded_by_rigor(), "{distance2:?}: {made:?}");
+        }
+    }
+
+    /// With "Certify geometry" on, a chamfer too large for both ends can fail inside the kernel
+    /// (status 1001), and only the search tells that it is too large. Where the nearer end builds,
+    /// the note quotes that refusal, and one search is made (#44307).
+    /// - 3.2 mm in a half pipe of radius 5 about (0, 0), on a sheet that slopes from z = −1 to −3.
+    /// - 3 by 5 mm on the shelf in a V.
+    #[test]
+    fn a_first_try_that_fails_inside_the_blend_is_quoted_as_too_large() {
+        use std::f64::consts::PI;
+        let yz = Plane::new(Vec3::ZERO, Vec3::Y, Vec3::Z).unwrap();
+        let slope = kernel::extrude_sheet(&yz, &[lines(&[(2.0, -1.0), (8.0, -3.0)])], -3.5, 3.4).unwrap();
+        let pipe = vec![Seg2::Arc { center: Vec2::ZERO, radius: 5.0, start: PI, sweep: PI }];
+        let certified = |made: &dyn Fn() -> (Result<f64>, String, usize)| {
+            super::super::CHAMFER_FIT_SEARCHES.set(0);
+            let (made, warning, _) = kernel::with_rigor(kernel::rigor::Rigor::Certified, made);
+            assert!(made.is_ok(), "{made:?}");
+            (warning, super::super::CHAMFER_FIT_SEARCHES.get())
+        };
+        let says = |fits: &str| format!("the seams can't be blended (the chamfer is larger than the faces beside its edges allow; {fits})");
+
+        let (warning, searches) = certified(&|| blended_shelf(pipe.clone(), slope.clone(), [(-1.5, -2.0), (0.0, -5.0)], bevel("3.2", None), None));
+        assert!(warning.contains(&says("the largest distance that fits is 1.362 mm")) && searches == 1, "{warning} {searches}");
+        let (warning, searches) = certified(&|| blended_shelf_in_a_vee([1.0, 9.9], [2.0, 8.0], bevel("3", Some("5")), None));
+        assert!(warning.contains(&says("it builds at 0.854 times the distances given")) && searches == 1, "{warning} {searches}");
     }
 
     /// Only a blend that is refused is made again at the nearest side alone (#36215): not one that
@@ -5739,7 +6318,7 @@ mod tests {
             .unwrap();
         let f = doc.feature(id).unwrap().clone();
         let empty = ModelState::default();
-        let history = ReplayHistory { doc: &doc, results: &[], empty: &empty };
+        let history = ReplayHistory { doc: &doc, results: &[], empty: &empty, read_slots: &[] };
         eval_feature(&doc, &BTreeMap::new(), &f, &mut st, &mut None, &mut None, &mut None, false, None, None, None, &history, None)
     }
 
@@ -5897,6 +6476,26 @@ mod tests {
             offsets_cross(&c, "P"),
             "the offsets of faces 1, 3 (indices 0, 2) of `P` cross each other at [0, 40.311, 5] and are not trimmed there: a shorter distance keeps them apart"
         );
+    }
+
+    /// #34039: a face back on its bounds and left apart is said to be, with why; a failure in the
+    /// kernel's words is not shown. Another note is not taken for it.
+    #[test]
+    fn a_face_left_apart_on_its_bounds_says_why() {
+        let said = |why| left_apart(&kernel::ExtendNote::BoundsLeftApart { why });
+        for (why, words) in [
+            (kernel::BoundsApart::Parted, "no longer meets the faces beside it along the edges they shared"),
+            (kernel::BoundsApart::LiesAlong, "would lie along an edge of a face it was not sewn to there"),
+            (
+                kernel::BoundsApart::HeldByACorner,
+                "could not be sewn back to the faces beside it without letting go of a face held to the others by a corner alone",
+            ),
+            (kernel::BoundsApart::NotSewn { why: "SMLib stitch: status 7".into() }, "could not be sewn back to the faces beside it"),
+        ] {
+            let want = format!("the face is back on its bounds but {words}, so it is left apart from the other faces, its edges open");
+            assert_eq!(said(why), Some(want));
+        }
+        assert_eq!(left_apart(&kernel::ExtendNote::TangentFollowsSurface), None);
     }
 
     /// #39926: the places are named to a thousandth of a mm, three at the most.

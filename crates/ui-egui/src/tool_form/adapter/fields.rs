@@ -119,17 +119,22 @@ impl Binding<'_> {
     }
 
     fn choice<'a>(&mut self, label: &str, v: &mut usize, labels: impl Iterator<Item = &'a str>) -> NodeKind {
-        let options: Vec<_> = labels
-            .enumerate()
-            .map(|(i, s)| ChoiceOption { id: i.to_string(), label: text(s), icon: None, availability: Availability::Enabled })
-            .collect();
+        self.choice_but(label, v, labels, &[])
+    }
+
+    /// [`Self::choice`] with the options `off` greyed, which cannot be chosen now.
+    fn choice_but<'a>(&mut self, label: &str, v: &mut usize, labels: impl Iterator<Item = &'a str>, off: &[usize]) -> NodeKind {
+        let why = self.help.unwrap_or(label);
+        let availability = |i: usize| if off.contains(&i) { Availability::Disabled(text(why)) } else { Availability::Enabled };
+        let options: Vec<_> =
+            labels.enumerate().map(|(i, s)| ChoiceOption { id: i.to_string(), label: text(s), icon: None, availability: availability(i) }).collect();
         let current = options.get(*v).map(|o| o.id.clone()).into_iter().collect();
         let count = options.len();
         self.value(label, Ty::Choice { options, cardinality: Cardinality::One }, Data::Choice(current), |next| {
             let Data::Choice(ids) = next else { return false };
             let [id] = ids.as_slice() else { return false };
             let Ok(i) = id.parse::<usize>() else { return false };
-            if i >= count || i.to_string() != *id {
+            if i >= count || i.to_string() != *id || (off.contains(&i) && i != *v) {
                 return false;
             }
             *v = i;
@@ -234,7 +239,7 @@ impl Panel {
             | E::Control(K::TextAlignment { label, selected, names: options, .. }) => b.choice(label, selected, options.iter().copied()),
             E::Control(K::Icons { label, selected, labels, .. }) => b.choice(label, selected, labels.iter().copied()),
             E::Control(K::SymbolChoices { label, selected, choices }) => b.choice(label, selected, choices.iter().map(|o| o.label.as_str())),
-            E::Accessory(A::SpotLooks { labels, selected }) => b.choice(field.id, selected, labels.iter().copied()),
+            E::Accessory(A::SpotLooks { labels, selected, off }) => b.choice_but(field.id, selected, labels.iter().copied(), off),
             E::Control(K::FullWidthSegments { selected, options, .. }) => b.choice(field.id, selected, options.iter().copied()),
             E::Accessory(A::IconChoice { label, selected, options }) => b.choice(label, selected, options.iter().map(|o| o.0)),
             E::Accessory(A::PickList { label, selected, choices }) => b.choice(label, selected, choices.iter().map(|o| o.0)),
@@ -339,9 +344,11 @@ impl Panel {
                 | K::Emphasis { label, .. }
                 | K::Toggles { label, .. },
             ) => deferred(label),
-            E::Accessory(A::Readouts { .. } | A::List { .. } | A::Swatches { .. } | A::ColourGrid { .. })
+            E::Accessory(
+                A::Readouts { .. } | A::List { .. } | A::Swatches { .. } | A::ColourGrid { .. } | A::Drawing(_) | A::Tiles { .. } | A::Buttons { .. },
+            )
             | E::Content(C::Report(_))
-            | E::Control(K::Playback { .. } | K::Plot { .. } | K::Results { .. }) => deferred(field.id),
+            | E::Control(K::Playback { .. } | K::Plot { .. } | K::Results { .. } | K::PickedResults { .. }) => deferred(field.id),
         };
         if before != self.phase
             && matches!(field.element, E::Content(C::Multiline { .. }) | E::Control(K::TimeSlider { .. } | K::Slider { .. } | K::Scrub { .. }))

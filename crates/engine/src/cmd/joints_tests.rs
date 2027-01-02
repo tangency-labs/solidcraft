@@ -894,6 +894,105 @@ fn a_joint_value_out_of_range_says_so() {
     assert!(e.contains("a joint value must be a number or an expression") && !e.contains("between"), "{e}");
 }
 
+/// `values` is a list, or a lone number or text read as a list of one; a `value` beside a `values`
+/// that is no list wins; what cannot be read as a value (`""`, a boolean, an object) is refused
+/// when there is no `value`.
+#[test]
+fn values_that_are_not_a_list_are_read_or_refused() {
+    let mut s = Session::default();
+    leaf(&mut s, "LeafA");
+    leaf(&mut s, "LeafB");
+    let o = occ(&s, "LeafA");
+    run(&mut s, "occurrence.ground", json!({"occurrence": o, "grounded": true}));
+    let hinge = json!({"type": "revolute", "a": {"occurrence": "LeafA", "circle": [1, 37, 4]}, "b": {"occurrence": "LeafB", "circle": [1, 37, 4]}, "flip": true, "name": "Hinge"});
+    run(&mut s, "joint.create", hinge.clone());
+    let p = Vec3::new(20.0, 0.0, 0.0);
+    // Where the joint puts LeafB at a given angle, as `place` measures it.
+    let at = |s: &Session| place(s, "LeafB", p);
+    // A lone number or text moves the joint there (as 0.72.0 took it), not to 0, matching a list.
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "values": [45]}));
+    let at45 = at(&s);
+    for values in [json!(45), json!("45")] {
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "values": values}));
+        assert!(near(at(&s), at45), "{values}: expected the joint at 45, got {}", at(&s));
+    }
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "values": [0]}));
+    let at0 = at(&s);
+    for values in [json!(0), json!(0.0), json!("0")] {
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "values": values}));
+        assert!(near(at(&s), at0), "{values}: expected the joint at 0, got {}", at(&s));
+    }
+    // A `value` beside a `values` that is no list wins, matching the joint at 45.
+    for values in [json!(3), json!(0), json!(""), json!({})] {
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "values": values, "value": 45}));
+        assert!(near(at(&s), at45), "{values}: expected `value` to win, got {}", at(&s));
+    }
+    // What cannot be read as a value is refused when there is no `value`, and the joint stays.
+    let turned = at(&s);
+    for values in [json!(true), json!({"angle": 45}), json!("")] {
+        let e = s.execute("joint.drive", &json!({"joint": "Hinge", "values": values})).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("`values`") && e.contains("`value`"), "{values}: {e}");
+        assert!(near(at(&s), turned), "{values}: the joint moved");
+    }
+    // The same on joint.create: a lone number is made, a `value` beside it wins, and a `values`
+    // that is not a value is refused.
+    let make = |values: Value, value: Option<f64>| {
+        let mut t = Session::default();
+        leaf(&mut t, "LeafA");
+        leaf(&mut t, "LeafB");
+        let o = occ(&t, "LeafA");
+        run(&mut t, "occurrence.ground", json!({"occurrence": o, "grounded": true}));
+        let mut p = hinge.clone();
+        p["values"] = values;
+        if let Some(v) = value {
+            p["value"] = json!(v);
+        }
+        (t, p)
+    };
+    let (mut t, p) = make(json!(30), None);
+    t.execute("joint.create", &p).unwrap();
+    let made = t.doc.assembly.joints.last().unwrap().values.clone();
+    assert_eq!(made.len(), 1, "one value for a revolute: {made:?}");
+    // A revolute stores its angle in radians; 30 degrees is pi/6.
+    assert!((made[0] - std::f64::consts::FRAC_PI_6).abs() < 1e-9, "{made:?}");
+    let (mut t, p) = make(json!(true), Some(10.0));
+    t.execute("joint.create", &p).unwrap();
+    let made = t.doc.assembly.joints.last().unwrap().values.clone();
+    assert!((made[0] - 10.0_f64.to_radians()).abs() < 1e-9, "{made:?}");
+    let (mut t, p) = make(json!(true), None);
+    let e = t.execute("joint.create", &p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("`values`"), "{e}");
+    assert!(t.doc.assembly.joints.is_empty(), "a refused joint.create left a joint");
+}
+
+/// `"values": null` says what leaving `values` out says: a joint that closes a loop starts where
+/// its parts are, and a drive with neither `value` nor `values` is refused.
+#[test]
+fn null_values_are_the_same_as_left_out() {
+    let start = |extra: Option<Value>| {
+        let mut s = two_cubes();
+        let b = occ(&s, "B");
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 17], "operation": "join"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.ground", json!({"occurrence": b, "grounded": true}));
+        let mut p =
+            json!({"type": "slider", "name": "Rail", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [45, 5, 17]}});
+        if let Some(v) = extra {
+            p["values"] = v;
+        }
+        run(&mut s, "joint.create", p);
+        let values = s.doc.assembly.joints.last().map(|j| j.values.clone()).unwrap_or_default();
+        (s, values)
+    };
+    let (_, omitted) = start(None);
+    assert!(omitted.first().is_some_and(|v| v.abs() > 1.0), "starts where the parts are: {omitted:?}");
+    let (s, null) = start(Some(Value::Null));
+    assert_eq!(null, omitted);
+    let mut s = s;
+    let e = s.execute("joint.drive", &json!({"joint": "Rail", "values": null})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("give `value` or `values`"), "{e}");
+}
+
 /// Two 10 mm cubes in components A (grounded) and B.
 fn two_cubes() -> Session {
     let mut s = Session::default();
@@ -5711,6 +5810,7 @@ fn a_weld_between_two_copies_of_a_sub_assembly_ties_them() {
     settings.picks.insert("line".into(), pins.iter().map(|p| pick(p)).collect());
     s.doc_mut().welds.push(solidcraft_doc::weld::WeldRecord {
         id: 900,
+        tests: Vec::new(),
         number: 1,
         label: None,
         settings,
@@ -5718,6 +5818,7 @@ fn a_weld_between_two_copies_of_a_sub_assembly_ties_them() {
         symbol_place: None,
         suppressed: false,
         symbol_deleted: false,
+        review: None,
     });
     let joints = s.doc.weld_joints(&s.model.state(), &[]);
     let [joint] = joints.as_slice() else { panic!("one joint: {joints:?}") };
@@ -9594,6 +9695,70 @@ fn deleting_a_capturing_joint_keeps_the_part_and_capture_false_keeps_the_old_bui
     let made = run(&mut s, "joint.create", hinge);
     assert!(made.get("marker").is_none(), "a script captures only when it asks: {made}");
     assert_eq!(capture_markers(&s), 0);
+}
+
+/// A joint that captures its move of a part an earlier Capture Position placed: the marker records
+/// the move once. Before the marker the part stands where the earlier capture left it, also opened
+/// rolled back, and it stays where the joint put it when the joint goes.
+#[test]
+fn a_joint_capturing_a_move_of_a_captured_part_counts_it_once() {
+    for own_marker in [true, false] {
+        let mut s = slotted_pair();
+        run(&mut s, "occurrence.move", json!({"occurrence": "B:1", "translate": [0, 50, 0], "capture": false}));
+        run(&mut s, "component.capture_position", json!({}));
+        if own_marker {
+            // A feature after the first marker, so the joint's move gets a marker of its own.
+            run(&mut s, "component.activate", json!({"component": "A"}));
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 0, 30], "body_name": "Between"}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+        }
+        let start = s.doc.occurrences.iter().find(|o| o.name == "B:1").unwrap().base_transform;
+        let stood = place(&s, "B", Vec3::ZERO);
+        assert!(near(stood, Vec3::new(0.0, 50.0, 0.0)), "{stood:?}");
+
+        let made = run(&mut s, "joint.create", serde_json::from_str(PULLING_HINGE).unwrap());
+        let marker = made["marker"].as_u64().unwrap();
+        assert_eq!(capture_markers(&s), if own_marker { 2 } else { 1 });
+        assert_eq!(s.doc.occurrences.iter().find(|o| o.name == "B:1").unwrap().base_transform, start, "own marker {own_marker}");
+        let pulled = place(&s, "B", Vec3::ZERO);
+        assert!(!near(pulled, stood), "the joint moves B: {pulled:?}");
+
+        // Before the marker: where the earlier capture left it, or where it started.
+        let before = if own_marker { stood } else { Vec3::ZERO };
+        let at = s.doc.features.iter().position(|f| f.id == marker).unwrap();
+        run(&mut s, "timeline.rollback", json!({"position": at}));
+        assert!(near(place(&s, "B", Vec3::ZERO), before), "own marker {own_marker}, rolled back: {:?}", place(&s, "B", Vec3::ZERO));
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        s.refresh();
+        assert!(near(place(&s, "B", Vec3::ZERO), before), "own marker {own_marker}, opened: {:?}", place(&s, "B", Vec3::ZERO));
+
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        assert!(near(place(&s, "B", Vec3::ZERO), pulled), "own marker {own_marker}, at the end: {:?}", place(&s, "B", Vec3::ZERO));
+        run(&mut s, "joint.delete", json!({"joint": "Hinge"}));
+        s.refresh();
+        assert!(near(place(&s, "B", Vec3::ZERO), pulled), "own marker {own_marker}, joint deleted: {:?}", place(&s, "B", Vec3::ZERO));
+    }
+}
+
+/// A joint that captures a move too long for a marker to record (over 1e9 mm), of a part an earlier
+/// Capture Position placed: the part keeps the move, and stays where it is when the joint goes.
+#[test]
+fn a_joint_capturing_a_move_no_marker_can_record_keeps_it() {
+    let mut s = slotted_pair();
+    // B starts far out, so that its start stays within reach when the joint moves it.
+    run(&mut s, "occurrence.move", json!({"occurrence": "B:1", "translate": [-6e8, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "B:1", "translate": [0, 50, 0], "capture": false}));
+    run(&mut s, "component.capture_position", json!({}));
+    let hinge = json!({"type": "revolute", "name": "Hinge", "flip": true, "capture": true,
+        "a": {"occurrence": "A:1", "point": [6e8, 10, 0], "z": [0, 0, 1]},
+        "b": {"occurrence": "B:1", "point": [35.0 - 6e8, 10, 0], "z": [0, 0, 1]}});
+    run(&mut s, "joint.create", hinge);
+    // A thousandth of a millimetre: places this far out are no finer than that.
+    let there = |s: &Session| (place(s, "B", Vec3::ZERO).x - (6e8 - 35.0)).abs() < 1e-3;
+    assert!(there(&s), "the joint moves B: {:?}", place(&s, "B", Vec3::ZERO));
+    run(&mut s, "joint.delete", json!({"joint": "Hinge"}));
+    s.refresh();
+    assert!(there(&s), "joint deleted: {:?}", place(&s, "B", Vec3::ZERO));
 }
 
 /// Two joints in a row add to one marker; a joint that moves nothing records none (#26617).

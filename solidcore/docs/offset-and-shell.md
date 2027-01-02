@@ -253,7 +253,7 @@ job (§5.1).
 | `OffsetFailure::WallsMeetAcross` | an inset's two opposite planar walls meet: their faces are exactly twice the distance apart across material, capped by a protrusion (a square boss inset by half its width), while the body keeps a cavity; or, in an unmerged inset (the merge alone changes topology, keeping the cavity's regions), a point of an offset face is closer than the distance to an opposite planar face, so the two insets crossed (a floor under a blind hole thinner than two walls); the points tested, both ways round, are each face's interior point, its vertices and the middles of its edges cut where, seen along the normal, they meet the other face's boundary, classified on the exact trims, within a budget past which nothing is refused | the face, the distance and `largest`, half the narrowest such gap | in the extended inset but the local operation: the meeting before the faces are offset, the crossing on the built faces before the stitch | `offset_executive/p2.rs`, `refuse_meeting_planar_insets`, `refuse_crossing_planar_insets` |
 | `OffsetFailure::WallsTouch`, `LoopsCross` | an offset face's loops touch or cross | the face | per their flags | `error/offset.rs` |
 | `OffsetFailure::EdgeVanishes` | a vertex moves to or past its edge's end and the edge cannot be squeezed out | the original edge, or the face when available | during loop-gap closure | `offset_executive/step_gaps.rs` |
-| `OffsetFailure::FacesApart` | a sharp outward offset loses its closed boundary, and a plane and shrinking cylinder beside an unmated edge are proved disjoint around the whole edge, including the offset distance and extension margin; or, in a local operation, the new surfaces of an edge's faces meet only along curves they cross the other way in than the faces did, or the curve left to choose lies farther from the old edge than such a curve while the intersection gave a piece without length nearer the old edge than the curve left to choose (the wall of a turned part moved out by less than the groove beside its flat end is deep: the next meeting lies past the crest, which would be cut away); the two curves are measured by one rule, from the middle of the old edge to the middle of the curve's trimmed interval, or, for a closed edge that shares its vertex with no other edge and a closed trim, to the trimmed curve's nearest point, and the piece without length by its point's distance from the nearest point of the old edge | the original planar face, or the edge's face | the disjoint plane and cylinder: after the manifold check refuses the result; the local-operation cases: while the edges are mated or trimmed, before the merge and the manifold check | `offset_executive/p2.rs`, `separated_mitre_face`; `offset_geometry_creation.rs`, `mate_edges`, `meets_elsewhere` |
+| `OffsetFailure::FacesApart` | a sharp outward offset loses its closed boundary, and a plane and shrinking cylinder beside an unmated edge are proved disjoint around the whole edge, including the offset distance and extension margin; or, in a local operation, the new surfaces of an edge's faces meet only along curves they cross the other way in than the faces did, or such a curve lies between the old edge and the curve left to choose (nearer the old edge than the curve left to choose is, and nearer that curve than the old edge is) while the intersection gave a piece without length nearer the old edge than the curve left to choose (the wall of a turned part moved out by less than the groove beside its flat end is deep: the next meeting lies past the crest, which would be cut away); the curves are measured by one rule, from the middle of the old edge to the middle of the curve's trimmed interval, or, for a closed edge that shares its vertex with no other edge and a closed trim, to the trimmed curve's nearest point, and the piece without length by its point's distance from the nearest point of the old edge | the original planar face, or the edge's face | the disjoint plane and cylinder: after the manifold check refuses the result; the local-operation cases: while the edges are mated or trimmed, before the merge and the manifold check | `offset_executive/p2.rs`, `separated_mitre_face`; `offset_geometry_creation.rs`, `mate_edges`, `meets_elsewhere` |
 | `OffsetFailure::FaceCloses` | in a local operation, a band bounded by two faces (a ring, or a cone between a ring and a hole) whose surface and its two neighbours' are planes, cylinders and cones about one axis would close: its two sides, where the meridians of the new surfaces cross, pass over each other; a band that does not move is left out instead (§5.1), so this is a moved face that closes itself, a band whose sides do not split into matching arcs, or a second event once a band is gone | the face, its two neighbours and the largest move, the fraction of the move at which the edges meet times the move | before the executive, decided in closed form | `topology/brep/local_operation.rs`, `closing_band` |
 | `OffsetFailure::LoopGapUncertified` | the loop-gap solve could not establish a boundary within tolerance: neither the straight segment across the gap nor the face's section by a plane offset face (or a planar cap of an edge at the vertex) holding both ends was proved to lie on the face (the section is not sought where the gap's input vertex is not known; a failed intersection is kept as the cause) | the original input face, when available | always | `offset_executive/step_gaps.rs` |
 | `OffsetFailure::Unsound` (`FaceWithoutArea`, `EdgeWithoutInterval`) | a shell's result, after its difference and the edge clean-up, has a face whose parameter domain has no area (a point, or no width in u or v) or an edge whose parameter interval is empty: closed and manifold, yet no record of it validates (solidcraft#35746: a quarter ring rounded r 3 on its open end, wall 0.5, whose difference left the outer round a domain of a point until the cavity's merge splits were joined away, #35926) | the face's surface kind; nothing for an edge | at the shell's final gate, one pass over the faces' domains and the edges' intervals, no geometry evaluated | `offset_executive/p2.rs`; `topology/brep/validation/soundness.rs`, `empty_parameters` |
@@ -369,9 +369,13 @@ closed sheet thickened inward; a body with room that no sample finds is refused.
 no proof that there is none. Whether a feature is one the wall fills (`thin_features`, taken off
 before the shell) keeps the old margin, `feature_wall_room`.
 
-For one planar face moved inward, if the grid finds no interior sample, the kernel classifies
-isoparameter lines across the certified trim box on a copy. A split can leave a small cap on
-a plane with a much larger UV domain. Line intervals can also reach the narrow arms of a cap.
+For one planar face moved inward, if the climbs from the grid show no room, the kernel searches
+again from the middles of the intervals in which isoparameter lines across the certified trim box
+cross the face, classified on a copy. A split can leave a small cap on a plane with a much larger
+UV domain, of which the grid finds no point, or one beside an edge from which no climb gets away.
+Line intervals can also reach the narrow arms of a cap. The second search is skipped where no
+sampled edge point lies deeper behind the plane than the move and its margin (`reaches_past`):
+a body that ends before the move does has no room, and refusing it stays as fast.
 The first ball of the climb can also be halved down to the room test's resolution. A plate
 can be too thin for the usual ball across its thickness and still have room along its length.
 In a curved wall, such as a cut across an annulus, the inward normal can lead out through
@@ -448,6 +452,15 @@ construction. The source body remains intact for the shell difference. Curved br
 branches that are not columns along one direction, multiple attachments, cavity-shell
 branches, and infeasibility without an opposite plane pair still require the general arrangement and cavity rule. This event does not complete
 S3–S5 or change the existing refusal for exactly meeting planes.
+
+A protrusion whose foot is no inner loop, because it is level with a side of the body, is not such
+a component: the body's bottom and the bottom of a tab level with it are one face, and the tab's
+foot breaks the outer loop of the side it stands on. A shell takes it off the inset's source before
+the offset is made (`offset_executive/consumed.rs`), as it does a rib that runs from side to side:
+two opposing planar walls at most twice the wall apart, every face between them, and a cut at the
+shoulder certified by control hulls (`offset_executive/clip.rs`). An end of the rib may be its own
+face or one of the body's that is square to the walls and the shoulder and runs on past the root,
+open or not (solidcraft#38443). A post with both ends its own is left to the certificate above.
 
 A modelled thread that the wall uses up is another such event, taken before any face is offset
 (`screw_reach/thread_core.rs`, #29672). As a rod is inset, a thread's two flanks move towards each
@@ -597,6 +610,29 @@ the meridian lines (`closed_section`) and it is mated and its ends squeezed out 
 (`a_shell_thicker_than_a_chamfer_round_rounded_corners_drops_it_from_its_cavity`). From a wall of
 the corner's radius on the cylinder has no inset either: the sector is left out with it, the two
 sides meet in a sharp corner and the bottom's arc is squeezed into it.
+
+A chamfer beside curved faces that are not turned about one axis (round a slanted corner, along a
+curved top) closes by the same event, but not everywhere at one distance. It is decided along its
+edge (`curved_strip::closes`): across the chamfer the depth below N1 grows from one rail to the
+other and the depth below N2 falls, so at the inset P' the lesser of the two is greatest where
+they are equal, and no point of P' is left there where that depth is d or less. Each station's
+place of equal depth is found on the faces' own surfaces. Stations from end to end are asked, some
+in every span of the rails and of the three faces, and from each one nearer to staying open than
+the two beside it the widest place is searched for between them: a bulge in a wall leaves the
+chamfer wider there (`a_chamfer_wider_at_a_bulge_stays_in_the_hollow_there`, the engine's tests).
+That is a sampled check, not a certificate. All must have closed. Then the strip is
+mated as above and the cavity is the unchamfered body's
+(`a_wall_that_uses_up_a_chamfer_on_a_curved_rim_leaves_the_plain_hollow`, the engine's tests).
+Of a chain of chamfers one can have closed and the next not yet. The two do not close up then, so a
+strip is taken out only where all it runs on into have closed too (`closes_on_both_ways`). Only a
+shell asks for this shape (`Kernel::curved_strips`): an inward solid offset leaves these strips in. A
+shell refused with strips taken out, or that then fails the validity check or whose wall is thinner
+than asked somewhere, is made again with them left in, as it was made before. The wall is measured
+at places a sixteenth of it apart along the hollow's edges (`wall_kept_closely`). That matters where a
+neighbour of the strip is the wall of a hole: it grows in the inset while every other face moves in,
+and can swallow the inset of the strip's other neighbour too. The two then share no edge, and the
+hollow ran on into the wall round the hole, in one plate by 0.05 mm between two quarters of an edge
+(solidcraft#46038).
 
 The last shape is a convex face of a ball between four planes, such as what a ball about a
 block's middle leaves of its upright edges (`eliminated_strip::spherical_strip_rails`). Two
@@ -772,18 +808,6 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   when the offset edges are matched to the input's). The far corner can lie on the curve too,
   where the face between them is a lens whose offset is empty. Where no end stands for the
   shared corner (the offset is a piece of the edge's), it is one that stands for no corner.
-- **Ends that pass one another, or meet.** The two ends of an inset's edge can pass one another
-  (`TrimmedEdge`, `inverted`): its curve is then set the other way round. In a shell with faces
-  opened that is so where neighbours' surfaces cut both ends (a rib thinner than two walls), and
-  the faces that turned inside out are resolved before the merge. In any inset it is so where one
-  of the ends is the own end of a tangent edge already mated, at the shared corner. A wall thicker
-  than the round under an overhang lowers the hollow's ceiling past the round's lower line, which
-  stays where it was: the upright edge between the two runs the other way, and its faces stay.
-  Where such ends are no farther apart than the gap a loop is left with for the merge to close
-  (`close_loop_gaps`; a wall as thick as the round), and the neighbours end the edge nowhere else,
-  it is not mated but squeezed out of both its faces
-  (`squeeze_closed_inset_edges`), and four faces meet in that corner. An edge of an open face is
-  left out of this: where its ends meet, the opening closes.
 - **A collapsed round's end at a tangent edge.** Where a chain of rounds thinner than the wall
   collapses, a curve mated across one round ends past the round's end, across the next
   collapsed round, on the face D beyond it. Where D is tangent to one of the curve's two faces,
@@ -810,9 +834,10 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   `solidcore-ops/src/offset/tests.rs`). The open face must hold the strip up to the crossing
   (`holds`): its other edges stay farther from the tangent edge than the crossing does, an
   edge that starts on the tangent edge counting as a side of the strip by its other end.
-  A dome cut off below the crossing is bridged, and one split below it is made one face first
-  (§7, an open face split into pieces of one surface). The case is decided before any
-  edge is built.
+  A dome split below the crossing is made one face first (§7, an open face split into pieces of
+  one surface), and one cut off below it by a hole or a cut is bridged, and then made again
+  without that cut (`broken_pocket.rs`, §7, a cut beside an open dome). The case is decided before
+  any edge is built.
 - **The cancellation** (`offset_executive/cancel.rs`, `coincident_opposites`) comes just before
   the merge: where two insets lie on one plane and face opposite ways, they enclose no cavity,
   and their common part is taken off both. The copy of an open face takes no part. It keeps its
@@ -966,7 +991,11 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   `a_thin_shell_of_an_off_centre_reducer_builds`.
 
 Without `extend_convex_edges` the rounded offset closes convex edges with cylinders and vertices
-with spheres (`edgeuse_offset`, `vertex_offset`, `offset_geometry_creation.rs`).
+with spheres (`edgeuse_offset`, `vertex_offset`, `offset_geometry_creation.rs`). A vertex bounded
+by three arcs gets the largest of them revolved about that arc's own centre
+(`BSplineSurface::create_sphere_from_arcs`), so its form is a sphere to its rounding even where the
+arcs' centres are apart by theirs (an edge's round on a slanted side can end a few 1e-12 off the
+corner), and the sphere read off the form agrees with it.
 
 ## 6. Local operations: moved faces and drafts
 
@@ -1238,8 +1267,11 @@ ground, carried on under it, meets that round's cylinder further down. That cyli
 round its axis to the edge, as the same cylinder, and the round taken off exactly
 (`FilletRemoval::set_continue_cylinders`). Ground that passes the cylinder without meeting it leaves no
 such edge, and the move is refused. So is one after which the round, put back, touches that cylinder past
-where it ended before (`refuse_past_carried_ends`): the two rounds no longer meet there, and the wall
-between them would have to come back. A named
+where it ended before (`refuse_past_carried_ends`), whether the cylinder was carried on by
+`set_continue_cylinders`, by `FeatureExecutive` defeature on a pocket, or past a partial cylinder's
+equator during the move (`CylinderEnd::at_equator`, tested in
+`a_pocket_wall_moved_past_touching_rounds_is_refused_without_undercut`): the two rounds no longer
+meet there, and the wall between them would have to come back. A named
 face that is itself a clean round (a fillet of circular section and constant radius between two
 faces that meet at an angle, as `IdentifyFillet` finds it, that can be taken off and put back) is not
 moved: it is taken off and put back at a new radius, `r − d` where its outward normals point away
@@ -1561,10 +1593,18 @@ tangent edge. Proved in rounded interval arithmetic: some of C lies inside the i
 ends; followed from there past each end, over the pieces a seam splits the edge into and on round its
 circle, C leaves that end's inset first; the open face's seam does not run across C there, and its
 pole lies inside; and every other wall beside the open face is clear of both insets. An open face's
-tangent edges are all mated or all bridged. A dome cut off below C, one only nicked at its foot, and
-one whose flat's inset has passed the pole keep the bridge
-(`a_capsule_with_a_flat_side_keeps_the_dome_up_to_the_inner_wall`,
-`a_cut_capsule_that_does_not_hold_the_inner_walls_meeting_is_still_bridged`,
+tangent edges are all mated or all bridged
+(`a_capsule_with_a_flat_side_keeps_the_dome_up_to_the_inner_wall`, `solidcore-ops/src/offset/tests.rs`).
+Where a cut keeps the proof from holding (a dome cut off below C, one only nicked at its foot, one
+whose flat's inset has passed the pole, a hole down through the dome beside C), the bridge is noted
+(`FlatRims`) and the shell made again without the cut (`broken_pocket.rs`,
+`shell_keeping_the_dome`): the cut is filled, the filled body shelled, and the cut, grown by the
+wall, taken out of that hollow. It stands where the body less the cut is the body again, by
+volume, the wall is kept everywhere, and more is left than with the bridge. Where the grown cut
+takes all of the hollow, the shell is refused and says that (`ShellCutsTakeHollow`). Anything that
+can't be made so stays bridged
+(`a_cut_capsule_that_does_not_hold_the_inner_walls_meeting_keeps_its_rim`,
+`a_dome_beside_a_hole_keeps_its_rim`, `a_hole_whose_wall_takes_the_whole_hollow_is_told_so`,
 `solidcore-ops/src/offset/tests.rs`).
 
 **An opening the body passes through** (`offset_executive/past_opening.rs`). The open faces
@@ -1712,12 +1752,28 @@ keeps its split, and so does the result. The pieces of a sphere are first given 
 joined sphere is placed about the wall's axis, so that no pole lies beside its rim. The joined
 copy stands only where no wall loses a crossing it had and, where some lacked theirs, one gains
 it; where each edge keeps to ten times the body's tolerance (or its own, if larger); and where the
-joined face passes the trimming check. Otherwise the faces stay as they were. A shell refused with
-the pieces joined, and with the seams turned clear, is made again with the pieces apart
+joined face passes the trimming check. Otherwise the faces stay as they were. A shell
+refused with the pieces joined, and with the seams turned clear, is made again with the pieces
+joined before the seams are turned: turned on the pieces these stand elsewhere than on a dome never
+split, and the joined face could be refused
+(`a_pin_with_a_hole_across_and_its_dome_split_beside_the_middle_is_shelled`,
+`crates/engine/tests/shell_opening_regressions.rs`). Refused so too, it is made with the pieces
+apart
 (`shell_brep_simple_reporting`): a block open at a round along one edge builds with the round in
 two pieces and is refused with it in one, as the two walls' insets meet before either reaches the
 opening (`a_block_open_at_a_split_round_shells_with_its_walls_cut_square`)
 (`a_capsule_open_at_a_split_dome_keeps_the_dome_up_to_the_inner_wall`,
+`solidcore-ops/src/offset/tests.rs`).
+
+A sphere read back from a record can end a rounding short of its poles, and two pieces of a dome
+split near a pole are not merged on it. Where a wall still lacks its crossing, they are joined on
+that sphere made exact. And where seams and splits cut a dome's rim in four pieces or more, a piece
+across from the one looked at, which it does not touch, is part of that rim and no edge in its way
+(`rim_pieces`, `reach/opening.rs`). Both are asked for by a shell alone (`Kernel::whole_rims`). One
+that is refused where either changed something is made again without them, and what comes of that is
+the answer, its refusal too: the ways tried next in `thin_features.rs` hang on the reason
+(`a_dome_split_upright_at_any_angle_keeps_its_rim`,
+`a_bore_on_the_split_of_a_dome_is_shelled_as_with_its_halves_apart`,
 `solidcore-ops/src/offset/tests.rs`).
 
 `shell_brep_simple` (`offset_executive/p2.rs`), the entry every caller's shell goes through, first
@@ -1805,6 +1861,78 @@ piece that lies wholly on its rival is taken out first. And where a neighbour's 
 more than once near a corner, the rim ends where the mated edge at that corner ends, not at the cut
 nearest the old vertex. SolidCraft's shell is made this way first (`settling_node_ends`). Where that
 made a difference and the shell is refused, it is made without, as before, so no shell is lost.
+
+**A thread whose teeth the wall consumes** (`offset_executive/consumed_thread.rs`, solidcore#3361).
+A modelled internal thread is a screw sweep of its groove: two straight flanks and a root on a
+cylinder of radius R about the screw axis, each flank a face per piece of each turn with its own
+copy of the source line. The copies are read as two flanks when they are one line a whole number of
+turns apart (`turns_apart`). Inset by the wall t, the root moves to the cylinder R + t, and each
+flank's exact inset (`ScrewOffsetSection`, which leaves the axial plane) meets that cylinder beyond
+the root's corner, at a height enclosed by `section_order::Flank::inverse`. Where the upper flank's
+corner lies more than a pitch above the lower flank's, proved in intervals, the insets of
+neighbouring grooves meet on the cylinder and no tooth holds cavity; an M6 × 1 groove (root P/8
+wide, 60° flanks) does from a wall of 0.875 cos 30° = 0.758. The cavity is then made from a private
+copy with the teeth filled to the root cylinder, except the lowest turn: the copy is the body less a
+hole of radius R from 1.2 pitches past the end cap's groove to a tenth of a pitch past the thread's
+far end, and less a screw sweep with the thread's own motion, a turn and a half from the cap, of a
+section from the groove's middle line 1.3 pitches on. Only the lowest turn's lower flank and the end
+cap keep insets of their own. A thread with no end cap is filled by a hole of radius R from a tenth
+of a pitch before its lowest face to a tenth past its highest. A thread a slot crosses is in
+stretches, the heights its faces cover (`stretches`), and each stretch is filled by itself; that of
+the end cap as above. The holes run along the thread only: past it, material within R of the axis is
+not a tooth (a shoulder, or a narrower plain hole on from the thread, such as a bracket's clearance
+hole under its tapped arm), and so is a narrower plain ring left between two stretches; a hole run
+on through it left the wall round it R − r too thick. So each open end of a stretch must open into a
+space at least as wide as the root: a cylinder of radius R from a hundredth to a tenth of a pitch
+past it, clear of the faces the teeth end on, meets no material (`opens`). This is done only there,
+and where no material lies inside the flanks' inner end all along the filled lengths (a boolean
+intersection with a slimmer coaxial cylinder is empty): there the bore's inset covers what the
+grooves' insets leave inside, and the filling takes off teeth only, not a core the groove winds
+round. An end cap's stretch is checked from the cap's plane on, where the filling starts: a floor
+before it, a blind hole's within a pitch of the thread's end, is nearer the bore's room over it than
+anything the filling takes off. And the grooves must be empty all along each stretch
+(`groove_empty`): a screw sweep with the thread's motion of the groove's section, drawn in by a
+hundredth of a pitch from the flanks and the root, reaching in to the slimmer cylinder and cut to
+the stretch's heights less a hundredth of a pitch at each end, meets no material; with an end cap it
+starts a hundredth of a pitch round from the cap. Material in a groove is no tooth: a plate in a
+slot beside the thread, a pin poking into it or a key in the bore, which the core check misses
+outside the flanks' inner end, was taken off with the teeth and the wall left too thick there. The
+teeth are consumed only where the grooves beside them are empty. The copy is used only where it is a
+manifold solid whose remaining screw walls are copies of that lower flank; otherwise the shell
+offsets the body as it is. The shell's outer operand keeps the thread. Where the flanks are one face
+each, as the Thread feature makes them (flush with the bore), the lowest turn's lower flank is left
+one face round a whole turn, and its inset was lost from the cavity; it is cut along its own lines
+into pieces of half a turn at most, each piece's surface shrunk to it (`half_turns`), as a sweep
+made per half turn leaves them. The copy's seams are then turned clear of features and its seam
+splits joined (`shell_seams::Clearance::Features`), as the shell's retry would: a notch whose wall
+the boolean split at its seam is not offset without that, and the retry turns the thread's roots
+each to its own seam, which the filling's hole then meets in pieces. The thread's own cylinders,
+coaxial with it (the filled root and the bore), keep their seams
+(`features_clear_of_loops_keeping`): the filled root's seam lies where its merge leaves it, and
+where it ran through a vertex of the lowest turn's flank the clearance turned it, and the root's
+offset left the corner of the end cap, that flank and the root open (a blind M10 × 1.5 under a wall
+of 2.196 was refused after minutes with a thread 19.06 to 19.5 long, and built at 18.9 and 21). With
+an end cap, the bore's seam, where it runs through a vertex of the thread's screw walls, is then
+turned into the middle of the widest gap between those on it (`seam_clear_of`): the Thread feature
+leaves the bore's seam at a fixed angle while the cap's angle goes with the thread's length, and a
+seam through the lowest flank's corner with the bore split it; within a wall of a blind hole's floor
+that corner's offset meets the floor's rim, and its pieces did not meet there (with the thread 19.06
+long, 0.3 over the floor, refused after minutes; 19.5 built). The copy makes the cavity only, so its
+turns are not put back. An 80 × 60 × 30 block tapped M6 × 1 shells with a wall of 1.2 in about 2 s,
+with its flanks flush or not and with acid-3's notch at a corner; it was refused after minutes
+(`a_tapped_blocks_closed_shell_fills_the_consumed_teeth`, `solidcore-ops/src/offset/tests.rs`;
+`a_thread_is_filled_only_where_the_bore_is_open_inside_it` and
+`a_thread_is_filled_only_along_its_length_and_where_its_ends_open_out`, `consumed_thread.rs`; an M8
+× 1.25 bracket with a clearance hole under its tapped arm,
+`a_closed_shell_of_a_tapped_bracket_stops_at_the_clearance_hole`; a thread a slot leaves in two
+stretches with a plate bored narrower than R between them,
+`a_closed_shell_of_a_thread_in_two_stretches_keeps_the_ring_between` and `consumed_thread.rs`'s
+`each_stretch_of_a_thread_is_filled_by_itself`; a plate in a slot beside the thread, a pin and a
+key, `a_thread_with_material_in_its_groove_is_not_filled`; the blind M10,
+`a_closed_shell_of_a_blind_m10_tap_builds_at_each_thread_length`, and ending 0.3 and 1.0 over its
+floor, `a_closed_shell_of_a_blind_m10_tap_ending_near_its_floor_builds`; with the notch,
+`a_closed_shell_of_a_tapped_block_with_a_notch_at_a_corner_builds`, SolidCraft's
+`crates/engine/tests/shell_regressions.rs`).
 
 **The rules for a touching wall** (`Kernel::with_touching_wall_rules`, solidcore#3776). Three of
 the rules of §5.2 are for a curved wall that touches its neighbours at a corner of four faces: an
