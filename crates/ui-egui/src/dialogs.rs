@@ -1260,6 +1260,12 @@ pub struct Dialog {
     /// Press Pull opened this window in place of another and kept that one's distance, which is then
     /// no start value, whatever it reads.
     pub(crate) distance_kept: bool,
+    /// Press Pull's window went on as a cut (#45744): how far in, in mm, its flat face was refused
+    /// to move. Pushed in less than that, or pulled out, the window moves the face again.
+    pub(crate) cut_past: Option<f64>,
+    /// The distance Press Pull's moving window had when it was last looked at: a refusal counts
+    /// for the distance only once the preview has had a frame to start on it.
+    pub(crate) distance_seen: Option<String>,
     /// The operation the window chooses by itself (#6901).
     pub op_auto: crate::op_auto::OpAuto,
     /// Plane, Axis or Point standing in for the method its picks call for: this dialog is that
@@ -1845,6 +1851,8 @@ impl Dialog {
             pick_listing: Default::default(),
             press_pull: false,
             distance_kept: false,
+            cut_past: None,
+            distance_seen: None,
             op_auto: Default::default(),
             anchor_hint: None,
             started_from_sketch: None,

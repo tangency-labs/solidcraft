@@ -2115,6 +2115,110 @@ fn press_pull_moves_the_visible_face_beside_one_on_a_hidden_body() {
     }
 }
 
+/// A 40 × 40 × 10 plate with a round boss of diameter 10 and height 5 on it, and Press Pull open on
+/// the boss's top.
+fn press_pull_on_a_boss() -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [-20, -20, 0]})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [0, 0, 10], "diameter": 10, "height": 5, "operation": "join"})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "home"}})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+    h.settle();
+    h.step(&json!({"start": "solid.press_pull"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"world": [0, 0, 15]}})).unwrap();
+    h.frames(3);
+    assert_eq!(press_pull_form(&h), (true, "2 mm".into(), 1));
+    h
+}
+
+/// Waits for the preview of the distance just typed, for the frame after it in which the window
+/// changes its kind on a refusal, and for the preview of the window it then is.
+fn swapped(h: &mut crate::scenario::Harness) {
+    h.settle();
+    h.frames(2);
+    h.settle();
+}
+
+/// #45744: a flat face pushed in further than it can move (a boss's top past the plate the boss
+/// stands on) was refused. The window goes on as a cut, as Extrude makes it from the face's outline:
+/// the boss goes and the hole is as deep as the rest of the distance, or through the plate.
+#[test]
+fn press_pull_pushed_in_past_what_the_face_stands_on_cuts() {
+    let plate = 16000.0;
+    let disc = 25.0 * std::f64::consts::PI;
+    let volume = |h: &mut crate::scenario::Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    for (by, moves, want) in
+        [("-3 mm", true, plate + disc * 2.0), ("-5 mm", true, plate), ("-8 mm", false, plate - disc * 3.0), ("-20 mm", false, plate - disc * 10.0)]
+    {
+        let mut h = press_pull_on_a_boss();
+        type_distance(&mut h, by);
+        swapped(&mut h);
+        assert_eq!(press_pull_form(&h), (moves, by.into(), 1), "{by}");
+        assert!(h.app.preview.error.is_none(), "{by}: {:?}", h.app.preview.error);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{by}");
+        assert!((volume(&mut h) - want).abs() < 1e-6 * want, "{by}: {} against {want}", volume(&mut h));
+        let made: Vec<String> = h
+            .app
+            .session
+            .doc
+            .features
+            .iter()
+            .skip(2)
+            .map(|f| format!("{:?}", f.kind).split([' ', '{', '(']).next().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(made, if moves { vec!["OffsetFace"] } else { vec!["Sketch", "Extrude"] }, "{by}: a cut is an extrude of the face's outline");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!((volume(&mut h) - plate - disc * 5.0).abs() < 1e-6 * plate, "{by}: one step undoes it");
+    }
+}
+
+/// The window that went on as a cut moves the face again once the distance is one the face can
+/// move by, and a pull outward always moves it.
+#[test]
+fn press_pull_that_cut_moves_the_face_again_within_its_reach() {
+    for back in ["-3 mm", "4 mm"] {
+        let mut h = press_pull_on_a_boss();
+        type_distance(&mut h, "-8 mm");
+        swapped(&mut h);
+        assert_eq!(press_pull_form(&h), (false, "-8 mm".into(), 1));
+        type_distance(&mut h, back);
+        swapped(&mut h);
+        assert_eq!(press_pull_form(&h), (true, back.into(), 1), "{back}");
+        assert!(h.app.preview.error.is_none(), "{back}: {:?}", h.app.preview.error);
+    }
+}
+
+/// The face of #45744's report: a ring, the top of a boss with a hole down its middle. Past the
+/// boss the ring is cut into the plate, and the plate under the hole stays.
+#[test]
+fn press_pull_cuts_on_with_a_ring_face() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [-20, -20, 0]})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [0, 0, 10], "diameter": 10, "height": 5, "operation": "join"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [0, 0, 10], "diameter": 4, "height": 5, "operation": "cut"})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "home"}})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+    h.settle();
+    h.step(&json!({"start": "solid.press_pull"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"world": [3.5, 0, 15]}})).unwrap();
+    h.frames(3);
+    assert_eq!(press_pull_form(&h), (true, "2 mm".into(), 1));
+    type_distance(&mut h, "-8 mm");
+    swapped(&mut h);
+    assert_eq!(press_pull_form(&h), (false, "-8 mm".into(), 1));
+    assert!(h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    let volume = h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let want = 16000.0 - 21.0 * std::f64::consts::PI * 3.0;
+    assert!((volume - want).abs() < 1e-6 * want, "{volume} against {want}");
+}
+
 /// Whether the Press Pull window moves its faces, its distance and how many picks it has.
 fn press_pull_form(h: &crate::scenario::Harness) -> (bool, String, usize) {
     let d = h.app.dialog.as_ref().expect("the window is open");
