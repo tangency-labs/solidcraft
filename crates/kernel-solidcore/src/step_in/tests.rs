@@ -4530,6 +4530,127 @@ fn a_surface_model_of_open_shells_one_closed_beside_a_turned_sheet_imports() {
     assert!(rel(m.area, 8.0) < 1e-9, "area {}", m.area);
 }
 
+/// A unit square used against its plane, a strip 0.05 wide touching it in one corner, and a round
+/// written as a rational spline whose tube (radius 1) reaches past its ring's axis (radius 1/2), in
+/// a file accurate to 0.01. The turned square makes SMLib's export number the edges otherwise than
+/// the reader, so each face is compared with the record's: the reader keeps the round as a circle
+/// revolved, its spline as its form, and the export gives the spline alone. The model once came in
+/// as nothing ("SMLib renumbered the solid's faces"): the strip is too narrow for its faces to be
+/// stitched instead. Beside a ring torus (ring 2, tube 1/2) it was read.
+#[test]
+fn a_surface_model_with_a_spindle_torus_round_beside_a_turned_face_imports() {
+    use solidcore_record::brep::Loop;
+    for (ring, tube) in [(0.5, 1.0), (2.0, 0.5)] {
+        let (text, faces) = round_beside_square_and_strip(ring, tube);
+        let imp = step_import(&text).unwrap_or_else(|e| panic!("ring {ring}, tube {tube}: {e}"));
+        assert!(imp.warnings.is_empty(), "ring {ring}, tube {tube}: {:?}", imp.warnings);
+        assert_eq!(imp.bodies.len(), 1, "ring {ring}, tube {tube}");
+        let b = &imp.bodies[0];
+        assert!(b.refused.is_none(), "{:?}", b.refused);
+        assert_eq!((b.file_faces, b.body.face_count()), (3, 3));
+        // Each face is the file's face it was: the round first, then the two flat faces.
+        assert_eq!(b.face_origin, faces);
+        // And it is where that face is: the highest y of its corners tells the three apart.
+        let r = b.body.record();
+        for (face, top) in r.faces.iter().zip([ring + tube, 1.0, 1.05]) {
+            let Loop::Edges { edges } = &face.loops[0] else { panic!("a loop without edges") };
+            let corners = edges.iter().flat_map(|e| r.edges[e.edge as usize].vertices);
+            let y = corners.map(|v| r.vertices[v as usize].point[1]).fold(f64::MIN, f64::max);
+            assert!((y - top).abs() < 1e-9, "ring {ring}, tube {tube}: a face reaches y = {y}, not {top}");
+        }
+        // A quarter turn of a quarter tube, from its outer equator up (Pappus), and the flat faces.
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let expected = 1.05 + quarter * tube * (ring * quarter + tube);
+        let m = measure(&b.body).unwrap();
+        assert!(rel(m.area, expected) < 1e-9, "ring {ring}, tube {tube}: area {}, expected {expected}", m.area);
+    }
+}
+
+/// The file of [`a_surface_model_with_a_spindle_torus_round_beside_a_turned_face_imports`], and the
+/// ids of its faces: the round about the z axis through (-10, 0, 0), then the square and the strip.
+fn round_beside_square_and_strip(ring: f64, tube: f64) -> (String, [u64; 3]) {
+    let mut t = String::from(HEAD);
+    let mut id = 1000;
+    let mut add = |entity: String| -> u64 {
+        id += 1;
+        t += &format!("#{id}={entity};\n");
+        id
+    };
+    let list = |ids: &[u64]| ids.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(",");
+    let xyz = |[x, y, z]: [f64; 3]| format!("({x:?},{y:?},{z:?})");
+
+    // The round: u round the ring, v round the tube, each a quarter circle of weights 1, w, 1.
+    let (x0, w) = (-10.0, std::f64::consts::FRAC_1_SQRT_2);
+    let column = |r: f64, z: f64| [[x0 + r, 0.0, z], [x0 + r, r, z], [x0, r, z]];
+    let net = [column(ring + tube, 0.0), column(ring + tube, tube), column(ring, tube)];
+    let points: Vec<String> = (0..3).map(|u| format!("({})", list(&net.map(|v| add(format!("CARTESIAN_POINT('',{})", xyz(v[u]))))))).collect();
+    let surface = add(format!(
+        "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((3,3),(3,3),(0.,1.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(((1.,{w:?},1.),({w:?},{:?},{w:?}),(1.,{w:?},1.)))REPRESENTATION_ITEM('')SURFACE())",
+        points.join(","),
+        w * w
+    ));
+    let corners = [net[0][0], net[0][2], net[2][2], net[2][0]].map(|p| {
+        let point = add(format!("CARTESIAN_POINT('',{})", xyz(p)));
+        add(format!("VERTEX_POINT('',#{point})"))
+    });
+    // Each edge: its corners, its circle's centre, axis, reference direction and radius, and
+    // whether the loop walks it forwards.
+    let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let rims = [
+        (0, 1, [x0, 0.0, 0.0], z, x, ring + tube, "T"),
+        (1, 2, [x0, ring, 0.0], x, y, tube, "T"),
+        (3, 2, [x0, 0.0, tube], z, x, ring, "F"),
+        (0, 3, [x0 + ring, 0.0, 0.0], [0.0, -1.0, 0.0], x, tube, "F"),
+    ];
+    let uses = rims.map(|(a, b, centre, axis, from, radius, forward)| {
+        let centre = add(format!("CARTESIAN_POINT('',{})", xyz(centre)));
+        let axis = add(format!("DIRECTION('',{})", xyz(axis)));
+        let from = add(format!("DIRECTION('',{})", xyz(from)));
+        let frame = add(format!("AXIS2_PLACEMENT_3D('',#{centre},#{axis},#{from})"));
+        let circle = add(format!("CIRCLE('',#{frame},{radius:?})"));
+        let edge = add(format!("EDGE_CURVE('',#{},#{},#{circle},.T.)", corners[a], corners[b]));
+        add(format!("ORIENTED_EDGE('',*,*,#{edge},.{forward}.)"))
+    });
+    let face = |add: &mut dyn FnMut(String) -> u64, uses: &[u64], surface: u64, sense: &str| {
+        let edges = add(format!("EDGE_LOOP('',({}))", list(uses)));
+        let bound = add(format!("FACE_OUTER_BOUND('',#{edges},.T.)"));
+        add(format!("ADVANCED_FACE('',(#{bound}),#{surface},.{sense}.)"))
+    };
+    let round = face(&mut add, &uses, surface, "T");
+
+    // The flat faces, both facing +z: (0,0) to (1,1) on a plane facing -z, and (1,1) to (2,1.05).
+    let corner = |add: &mut dyn FnMut(String) -> u64, [x, y]: [f64; 2]| {
+        let point = add(format!("CARTESIAN_POINT('',{})", xyz([x, y, 0.0])));
+        (point, add(format!("VERTEX_POINT('',#{point})")))
+    };
+    let shared = corner(&mut add, [1.0, 1.0]);
+    let flat = [(0.0, 1.0, 2, -1.0, "F"), (1.0, 0.05, 0, 1.0, "T")].map(|(at, width, touching, normal, sense)| {
+        let mut ends = Vec::new();
+        for (k, [x, y]) in [[0.0, 0.0], [1.0, 0.0], [1.0, width], [0.0, width]].into_iter().enumerate() {
+            ends.push(if k == touching { shared } else { corner(&mut add, [at + x, at + y]) });
+        }
+        let mut uses = Vec::new();
+        for (k, direction) in [x, y, [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]].into_iter().enumerate() {
+            let ((point, a), (_, b)) = (ends[k], ends[(k + 1) % 4]);
+            let direction = add(format!("DIRECTION('',{})", xyz(direction)));
+            let vector = add(format!("VECTOR('',#{direction},1.)"));
+            let line = add(format!("LINE('',#{point},#{vector})"));
+            let edge = add(format!("EDGE_CURVE('',#{a},#{b},#{line},.T.)"));
+            uses.push(add(format!("ORIENTED_EDGE('',*,*,#{edge},.T.)")));
+        }
+        let axis = add(format!("DIRECTION('',{})", xyz([0.0, 0.0, normal])));
+        let frame = add(format!("AXIS2_PLACEMENT_3D('',#{},#{axis},$)", ends[0].0));
+        let plane = add(format!("PLANE('',#{frame})"));
+        face(&mut add, &uses, plane, sense)
+    });
+    let faces = [round, flat[0], flat[1]];
+    t += &format!("#130=OPEN_SHELL('',({}));\n#110=SHELL_BASED_SURFACE_MODEL('Sheets',(#130));\n", list(&faces));
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))").replace("1.E-6", "1.E-2");
+    t += "#60=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#110),#20);\n";
+    t += TAIL;
+    (t, faces)
+}
+
 #[test]
 fn hand_written_part_in_inches_with_colour() {
     let mut t = String::from(HEAD);
