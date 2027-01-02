@@ -1707,6 +1707,9 @@ unsafe fn public_window_callback_inner(
                 let ime_context = unsafe { ImeContext::current(window) };
 
                 if lparam == 0 {
+                    // SolidCraft: the composition was cancelled, so its end commits nothing.
+                    userdata.window_state_lock().ime_state = ImeState::Enabled;
+
                     userdata.send_event(Event::WindowEvent {
                         window_id: RootWindowId(WindowId(window)),
                         event: WindowEvent::Ime(Ime::Preedit(String::new(), None)),
@@ -1735,7 +1738,10 @@ unsafe fn public_window_callback_inner(
                     if let Some((text, first, last)) =
                         unsafe { ime_context.get_composing_text_and_cursor() }
                     {
-                        userdata.window_state_lock().ime_state = ImeState::Preedit;
+                        // SolidCraft: an input method can empty its composition string after the
+                        // result was committed above. Taken for a preedit, that made
+                        // `WM_IME_ENDCOMPOSITION` commit the same result again (#33841).
+                        userdata.window_state_lock().ime_state = ImeState::composing(&text);
                         let cursor_range = first.map(|f| (f, last.unwrap_or(f)));
 
                         userdata.send_event(Event::WindowEvent {
@@ -3093,6 +3099,14 @@ mod tests {
     fn a_maximized_or_fullscreen_window_keeps_its_path() {
         assert!(!takes_suggested_rect(Some(26300), false));
         assert!(!takes_suggested_rect(None, false));
+    }
+
+    /// `WM_IME_ENDCOMPOSITION` commits the result string only from `ImeState::Preedit`.
+    #[test]
+    fn only_text_still_being_composed_is_committed_when_the_composition_ends() {
+        assert_eq!(ImeState::composing("biao"), ImeState::Preedit);
+        assert_eq!(ImeState::composing("表"), ImeState::Preedit);
+        assert_eq!(ImeState::composing(""), ImeState::Enabled, "emptied after its commit");
     }
 
     #[test]
