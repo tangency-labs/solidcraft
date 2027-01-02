@@ -1865,13 +1865,14 @@ fn cut_by_face_inside(x: &Body, rim: &Boundary, sheet: &Body, gaps: &[(f64, Vec3
 
 /// Whether `tool` (the surface of one of the faces `faces` of `sheet`) crosses `x` along every line
 /// it cut it along (`split`; edges that share a vertex are one line), a piece on either side of the
-/// tool at each edge, and those faces come to each of the lines.
+/// tool at each edge, and those faces come to each of the lines. A boundary edge of `x` that lies on
+/// the tool is no such line: nothing is cut there.
 fn crosses_where_met(x: &Body, split: &Body, tool: &SplitTool, sheet: &Body, faces: &[usize]) -> Result<bool> {
     let touch = touch_of(x);
     let sides = face_sides(split, &ToolSide::of(tool, x)?)?;
     let on_cut = on_the_cut(x, split, tool)?;
     let mut lines: Vec<(Vec<usize>, Vec<u32>)> = Vec::new();
-    for (k, e) in split.record().edges.iter().enumerate().filter(|(k, _)| on_cut.get(*k) == Some(&true)) {
+    for (k, e) in split.record().edges.iter().enumerate().filter(|(k, e)| on_cut.get(*k) == Some(&true) && e.uses.len() > 1) {
         let beside = |beyond: fn(f64, f64) -> bool| e.uses.iter().any(|u| sides.get(u.face as usize).is_some_and(|s| beyond(*s, touch)));
         if !(beside(|s, t| s > t) && beside(|s, t| s < -t)) {
             return Ok(false);
@@ -5290,6 +5291,13 @@ mod tests {
             }
         }
         let pocketed = stitch(&[&square, &walls, &floor], 0.0).unwrap();
+        // the same wall less its corner y -8…-4, z -12…0: the edge that leaves, y -8…-4 at z = 0, lies
+        // in the square's plane, and the top half is the 672 it was
+        let yz = Plane::new(Vec3::new(25.0, 0.0, 0.0), Vec3::Y, Vec3::Z).unwrap();
+        let notched = [[-8.0, 0.0], [-4.0, 0.0], [-4.0, -12.0], [48.0, -12.0], [48.0, 12.0], [-8.0, 12.0]];
+        let notched = patch_region(&yz, &Region2 { outer: ring(&notched), holes: vec![] }).unwrap();
+        let (ts, tw) = mutual_trim(&pocketed, &notched, ks, kw, false).unwrap();
+        assert!(rel(area(&ts), 1160.0) < 1e-9 && rel(area(&tw), 672.0) < 1e-9, "{} {}", area(&ts), area(&tw));
         let through = wall_at(10.0, -8.0, 48.0, -12.0, 12.0);
         let e = mutual_trim(&pocketed, &through, ks, TrimKeep::Side(Vec3::new(10.0, 30.0, 6.0)), false).unwrap_err().to_string();
         assert!(e.contains("meets the second surface only inside it and does not cut it through"), "{e}");
