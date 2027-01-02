@@ -91,6 +91,7 @@ impl FeatureKind {
     pub fn face_point_fields(&self) -> &'static [&'static str] {
         match self {
             FeatureKind::Fillet { .. }
+            | FeatureKind::Chamfer { .. }
             | FeatureKind::Shell { .. }
             | FeatureKind::Draft { .. }
             | FeatureKind::OffsetFace { .. }
@@ -142,6 +143,7 @@ impl FeatureKind {
     pub fn face_body(&self) -> Option<&str> {
         match self {
             FeatureKind::Fillet { body, .. }
+            | FeatureKind::Chamfer { body, .. }
             | FeatureKind::Shell { body, .. }
             | FeatureKind::Dome { body, .. }
             | FeatureKind::Draft { body, .. }

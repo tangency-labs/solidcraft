@@ -68,8 +68,9 @@ pub fn bump_note(words: &str) -> Option<&str> {
 /// every face of the body for a Shell, whose walls run along all of them.
 fn bump_beside(f: &Feature, st: &ModelState) -> Option<[f64; 3]> {
     let (picks, body): (Vec<Vec3>, _) = match &f.kind {
-        FeatureKind::Fillet { edges, faces, body, .. } => ([crate::plain::<Vec3, _>(edges), crate::plain::<Vec3, _>(faces)].concat(), body),
-        FeatureKind::Chamfer { edges, body, .. } => (crate::plain(edges), body),
+        FeatureKind::Fillet { edges, faces, body, .. } | FeatureKind::Chamfer { edges, faces, body, .. } => {
+            ([crate::plain::<Vec3, _>(edges), crate::plain::<Vec3, _>(faces)].concat(), body)
+        }
         FeatureKind::OffsetFace { faces, body, .. } => (crate::plain(faces), body),
         FeatureKind::Shell { body, .. } => (Vec::new(), body),
         _ => return None,
