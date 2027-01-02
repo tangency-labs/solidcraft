@@ -695,9 +695,10 @@ fn point_inside(b: &solidcraft_doc::ModelBody, face: u32) -> Option<Vec3> {
     b.body.point_inside_face(face as usize).ok().filter(|p| p.is_finite())
 }
 
-/// Most edges a face used as a profile may have. Each one goes into the sketch, and with
-/// thousands the result body's check alone takes minutes (#18061, #11574).
-const MAX_PROFILE_EDGES: usize = 5000;
+/// Most edges a face used as a profile may have (#18061): an extrusion takes at most 16,384 curves
+/// (`solidcore_ops::sweep::MAX_CURVES`), and an edge that runs over a seam gives two. A sketch's own
+/// limit, 20,000 points, lies above.
+const MAX_PROFILE_EDGES: usize = 16_000;
 
 /// Whether a face with `edges` edges (seams left out) can be a profile. A face with too many is
 /// refused with its count and the limit, so the user knows what is wrong (#18061).
@@ -709,6 +710,19 @@ fn profile_edge_count(cmd: &str, edges: usize) -> Result<()> {
         return Err(bad(cmd, format!("the face has {edges} edges; a face used as a profile can have at most {MAX_PROFILE_EDGES}")));
     }
     Ok(())
+}
+
+/// The refusal `e` of a face's own sketch: one that the outline's points, an arc's centre among them,
+/// do not fit in says that it is the face. It stays [`EngineError::Other`](crate::EngineError), which
+/// the engine tries once more where the body was saved by another build.
+fn outline_refused(cmd: &str, edges: usize, e: crate::EngineError) -> crate::EngineError {
+    let full = solidcraft_sketch::SketchError::TooLarge.to_string();
+    // (the number in the message follows the preferences, so only its start is compared)
+    if e.to_string().split(" (").next() == full.split(" (").next() {
+        crate::EngineError::Other(format!("{cmd}: the outline of the face, with {edges} edges, does not fit: {full}"))
+    } else {
+        e
+    }
 }
 
 /// Start a sketch on the planar face at `point` holding a copy of the face boundary. Returns
@@ -806,7 +820,7 @@ pub(super) fn sketch_of_face(s: &mut Session, point: Vec3, cmd: &str, face_body:
         point,
     );
     s.project_construction = construction;
-    let r = r?;
+    let r = r.map_err(|e| outline_refused(cmd, edges.len(), e))?;
     let sid = r.get("sketch").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "could not start a sketch on the face"))?;
     s.refresh();
     let plane = s.model.state().sketch(sid).map(|ss| ss.plane).ok_or_else(|| bad(cmd, "could not start a sketch on the face"))?;

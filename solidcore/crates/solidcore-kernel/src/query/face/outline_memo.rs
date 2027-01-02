@@ -23,7 +23,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
 
 use super::p2::{face_vertices, FaceClassifyIndex, FaceVertexIndex};
-use crate::topology::{Brep, EdgeId, FaceId, FaceTopologyStamps, FaceuseId};
+use crate::topology::{edge, Brep, EdgeId, FaceId, FaceTopologyStamps, FaceuseId, VertexId};
 use crate::Kernel;
 
 /// The fewest edges of a face whose outline is kept: a shorter one is walked as fast.
@@ -39,6 +39,8 @@ pub(crate) struct FaceOutline {
     vertices: FaceVertexIndex,
     /// The face's edges, in its order.
     edges: Vec<EdgeId>,
+    /// Where in `edges` the edges that start or end at each vertex are ([`Self::edges_at`]).
+    by_end: OnceLock<Option<HashMap<VertexId, Vec<usize>>>>,
     /// Whether every vertex and edge box was read and is within the coordinate bound
     /// ([`super::p3::check_face_coordinates`]).
     within_bound: bool,
@@ -57,6 +59,7 @@ impl FaceOutline {
                 == Some(true),
             vertices: FaceVertexIndex::new(b, f)?,
             edges,
+            by_end: OnceLock::new(),
             by_loops: [OnceLock::new(), OnceLock::new()],
         })
     }
@@ -70,6 +73,46 @@ impl FaceOutline {
     /// The face's edges, in its order.
     pub(crate) fn edges(&self) -> &[EdgeId] {
         &self.edges
+    }
+
+    /// The edges of the face that are `own` or start or end at one of `vertices`, in its order,
+    /// told from a table made at the first question; `b` is the B-rep the outline was asked of.
+    /// `None` when the ends of an edge cannot be read.
+    pub(crate) fn edges_at(
+        &self,
+        b: &Brep,
+        own: EdgeId,
+        vertices: &[VertexId],
+    ) -> Option<Vec<EdgeId>> {
+        let by_end = self.by_end.get_or_init(|| {
+            let mut by_end: HashMap<VertexId, Vec<usize>> = HashMap::new();
+            for (at, &e) in self.edges.iter().enumerate() {
+                let (start, end) = edge::start_end_vertices(b, e).ok()?;
+                for v in start.into_iter().chain(end) {
+                    by_end.entry(v).or_default().push(at);
+                }
+            }
+            Some(by_end)
+        });
+        let by_end = by_end.as_ref()?;
+        let mut at: Vec<usize> = vertices
+            .iter()
+            .filter_map(|v| by_end.get(v))
+            .flatten()
+            .copied()
+            .collect();
+        // (an edge of the face has its ends among its own; one that has not is looked for)
+        if !at.iter().any(|&i| self.edges.get(i) == Some(&own)) {
+            at.extend(self.edges.iter().position(|&e| e == own));
+        }
+        at.sort_unstable();
+        at.dedup();
+        Some(
+            at.iter()
+                .filter_map(|&i| self.edges.get(i))
+                .copied()
+                .collect(),
+        )
     }
 
     /// The search over the face's vertices.

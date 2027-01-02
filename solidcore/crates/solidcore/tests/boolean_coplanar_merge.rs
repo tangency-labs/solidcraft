@@ -10,6 +10,7 @@
     clippy::indexing_slicing
 )] // test helpers
 use solidcore::boolean::api_brep::boolean_union;
+use solidcore::boolean::operand_tolerances::matched_tolerances;
 use solidcore::mass::integrator::properties::brep_volume_default;
 use solidcore::primitive::api_primitives::create_box;
 use solidcore::query::api_queries::get_faces;
@@ -390,5 +391,85 @@ fn pins_square_to_a_plate_are_not_compared_with_it_for_strips() {
         let (_, compared) = holed_plate_work(n, true);
         let pieces = u64::from(2 * n * n);
         assert!(compared >= pieces, "{n} x {n}: {compared} pairs compared");
+    }
+}
+
+/// The prism over z from `low` to `high` of a star of `n` corners about the z axis, 20 out and 18
+/// in by turns, turned by `turn` of a corner's step.
+fn star(k: &mut Kernel, n: u32, turn: f64, low: f64, high: f64) -> solidcore::Brep {
+    use solidcore::curve::curve::Curve;
+    use solidcore::math::det;
+    use solidcore::primitive::api_curves::create_line_segment;
+    use solidcore::sweep::api_brep::create_linear_sweep;
+
+    let corner = |i: u32| {
+        let r = if i % 2 == 0 { 20.0 } else { 18.0 };
+        let t = 2.0 * std::f64::consts::PI * (f64::from(i % n) + turn) / f64::from(n);
+        Point3::new(r * det::cos(t), r * det::sin(t), low)
+    };
+    let sides: Vec<Curve> = (0..n)
+        .map(|i| Curve::from(create_line_segment(corner(i), corner(i + 1)).unwrap()))
+        .collect();
+    let sides: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+    create_linear_sweep(k, &sides, Point3::new(0.0, 0.0, 1.0), high - low, true).unwrap()
+}
+
+/// A star of `n` corners raised by another on its face: the pairs of flat faces whose distance
+/// was measured ([`solidcore::kernel::WorkCounters::flat_face_pairs`]) and those compared for
+/// hairline strips ([`solidcore::kernel::WorkCounters::strip_face_pairs`]). With `turned` the
+/// upper one is turned by half a tooth, so no wall runs on into another and every tooth of the
+/// one crosses two of the other's.
+fn stacked_stars_work(n: u32, turned: bool) -> (u64, u64) {
+    let mut k = Kernel::default();
+    let mut lower = star(&mut k, n, 0.0, 0.0, 5.0);
+    let mut upper = star(&mut k, n, if turned { 1.0 } else { 0.0 }, 5.0, 8.0);
+    k.work_counters.reset();
+    // as every boolean of the app prepares its operands: this is what measures the planes
+    matched_tolerances(&mut k, &mut lower, &mut upper).unwrap();
+    let mut whole = boolean_union(&mut k, lower, upper).unwrap();
+    let measured = k.work_counters.flat_face_pairs();
+    let compared = k.work_counters.strip_face_pairs();
+    let lines = check_brep(&mut k, &mut whole, CheckLevel::Level2)
+        .unwrap()
+        .lines();
+    assert!(lines.is_empty(), "{n} {turned}: {lines:?}");
+    // the walls of one run on into the other's; or they cross once in each of the `n` steps, and
+    // between two crossings one of the two stands out past the other, in a flat face
+    let faces = if turned { 3 * n + 2 } else { n + 2 };
+    assert_eq!(
+        get_faces(&whole).unwrap().len(),
+        faces as usize,
+        "{n} {turned}"
+    );
+    let volume = brep_volume_default(&k, &mut whole, 1e-9).unwrap();
+    // `n` triangles between two corners and the axis
+    let step = 2.0 * std::f64::consts::PI / f64::from(n);
+    let exact = f64::from(n) * 0.5 * 20.0 * 18.0 * solidcore::math::det::sin(step) * 8.0;
+    assert!(
+        (volume - exact).abs() <= 1e-9 * exact,
+        "{n} {turned}: volume {volume}, exact {exact}"
+    );
+    println!(
+        "{n} corners, turned {turned}: {measured} distances measured, {compared} pairs compared"
+    );
+    (measured, compared)
+}
+
+/// tangency-labs/solidcraft#18061: of the planes of two bodies nearly all meet among the
+/// vertices, or stand no closer than two seen before; those are told apart without their distance
+/// being measured, and no face with a corner off a plane is a hairline strip beside it. Extruding
+/// a face of a converted mesh measured every pair of both bodies' faces, the square of its edges.
+#[test]
+fn a_prism_on_a_face_of_many_edges_measures_a_few_planes_for_each_of_its_walls() {
+    for turned in [false, true] {
+        for n in [64, 128, 256] {
+            let (measured, compared) = stacked_stars_work(n, turned);
+            let most = 4 * u64::from(n);
+            assert!(
+                (1..=most).contains(&measured),
+                "{n} {turned}: {measured} distances measured"
+            );
+            assert!(compared <= most, "{n} {turned}: {compared} pairs compared");
+        }
     }
 }
