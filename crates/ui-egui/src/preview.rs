@@ -259,7 +259,7 @@ pub struct Built {
     /// The cable routes of the solved pose; `None` leaves the model's own lines in view.
     pub routes: Option<Vec<(String, Vec<Vec3>)>>,
     /// The model the preview evaluated, with the commands it ran and the design's revision: OK
-    /// takes its build of a round or chamfer and only checks it (#27101).
+    /// takes its build of a round, chamfer, face offset or shell and only checks it (#27101).
     pub evaluated: Option<Evaluation>,
     /// The checks of a previewed Joint Plate (`dialogs_frame::joint_plate_checks`).
     pub joint_plate_checks: Option<Vec<solidcraft_engine::doc::joint_plate::Check>>,

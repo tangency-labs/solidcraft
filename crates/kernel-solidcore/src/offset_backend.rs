@@ -634,6 +634,10 @@ fn shell_noted_as_read(b: &Body, open: &[Vec3], thickness: f64, thinner: Thinner
                     }
                     // Two round bars whose open ends part inside the wall (#41434).
                     if let Some((made, history)) = crate::bar_ends::shell(b, &open_faces, thickness)? {
+                        // (a live preview's: OK's fast run can leave them to the certified run after it)
+                        if crate::rigor::rigor() == crate::rigor::Rigor::Fast && !crate::rigor::certified_retry_follows() {
+                            crate::validation::not_recordable();
+                        }
                         let history = with_offsets(&made, b, history, thickness);
                         return Ok((made.with_checked_history(history, &record::counts(&[b])), solidcraft_kernel_api::ShellNotes::default()));
                     }

@@ -923,11 +923,9 @@ fn a_shell_outward_stops_wherever_it_is_cancelled() {
     assert!(under_way >= 7, "only {under_way} of 15 tries stopped the Shell under way, of {enough} checks");
 }
 
-/// The long side of a sweep, opened by a Shell to both sides: the fast work refuses to push it out of
-/// the way of the cut, the proofs do it. Cut out with the side where it was, two long curved faces lay
-/// on each other, and the Shell took twice as long.
-#[test]
-fn the_long_side_of_a_sweep_is_pushed_out_of_the_way_of_a_shell() {
+/// A bent sweep whose long side a Shell to both sides opens, with "Certify geometry" off, and the
+/// Shell's id.
+fn opened_sweep() -> (Document, u64) {
     let mut doc = Document::new("opened sweep");
     let profile = add_circle_sketch(&mut doc, 0, PlaneRef::Origin { name: "XY".into() }, Vec2::ZERO, 7.0, "c");
     let mut bend = Sketch::new();
@@ -943,6 +941,15 @@ fn the_long_side_of_a_sweep_is_pushed_out_of_the_way_of_a_shell() {
     let shell = serde_json::json!({"type": "shell", "faces": [[2, 7, 14]], "thickness": "1.2", "direction": "both", "body": "P"});
     let shell = doc.add_feature(serde_json::from_value(shell).unwrap(), Some("Shell")).unwrap();
     doc.certify_geometry = false;
+    (doc, shell)
+}
+
+/// The long side of a sweep, opened by a Shell to both sides: the fast work refuses to push it out of
+/// the way of the cut, the proofs do it. Cut out with the side where it was, two long curved faces lay
+/// on each other, and the Shell took twice as long.
+#[test]
+fn the_long_side_of_a_sweep_is_pushed_out_of_the_way_of_a_shell() {
+    let (doc, shell) = opened_sweep();
     let mut model = Model::new();
     let work = kernel::rigor::following_designs(|| counted(|| model.evaluate(&doc)));
     assert!(model.result(shell).unwrap().error.is_none(), "{:?}", model.results);
@@ -20184,6 +20191,180 @@ fn ok_checks_its_previewed_face_offset_without_building_it_again() {
     assert!((volume - 20.0 * 20.0 * 25.0).abs() < 1e-6);
 }
 
+/// `doc` with a Shell `thickness` mm thick of its body `body`, opened at `face`.
+fn shelled(doc: &Document, body: &str, face: [f64; 3], thickness: &str, direction: &str) -> (Document, u64) {
+    let kind = serde_json::json!({"type": "shell", "faces": [face], "thickness": thickness, "direction": direction, "body": body});
+    with_feature(doc, "Shell", kind)
+}
+
+/// A copy of `m` with an evaluation cache of its own.
+fn with_own_cache(m: &Model) -> Model {
+    let mut own = m.clone();
+    own.cache = Arc::new(std::sync::Mutex::new(super::EvalCache::default()));
+    own
+}
+
+/// Evaluates `doc` again until the checks running beside `m` have all ended.
+fn settled(m: &mut Model, doc: &Document) {
+    for _ in 0..4 {
+        let refused = m.settle_feature_checks(true);
+        while m.checking_imports() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if !m.settle_import_checks() && !refused {
+            return;
+        }
+        m.evaluate(doc);
+    }
+}
+
+/// #46184: OK after a live preview takes the preview's Shell, and the model is the one building it
+/// gives: its bodies keyed the same, its faces named the same, with the same warning. The kernel
+/// checks a wall grown inward as it makes it, in the preview too, so nothing is left to check;
+/// walls outward or to both sides are cut afterwards, and that is checked beside the evaluation,
+/// as where OK builds them. A preview of another thickness is never taken.
+#[test]
+fn ok_takes_its_previews_shell_and_checks_what_its_build_left() {
+    if one_core("ok_takes_its_previews_shell_and_checks_what_its_build_left") {
+        return;
+    }
+    let mut block_alone = Document::new("shelled block");
+    block(&mut block_alone, "Block", Vec3::ZERO, [40.0, 30.0, 20.0]);
+    // (rounds a hair larger than a wall of 2: the inside corners stay sharp, and the Shell says so)
+    let (rounded, _) = with_feature(
+        &block_alone,
+        "Round",
+        serde_json::json!({"type": "fillet", "edges": [[0.0, 0.0, 10.0], [40.0, 30.0, 10.0]], "radius": "2.00001"}),
+    );
+    let mut warned = 0;
+    for (direction, checks) in [("inside", 0), ("outside", 1), ("both", 1)] {
+        let (doc, shell) = shelled(&rounded, "Block", [20.0, 15.0, 20.0], "2", direction);
+        let mut before = Model::new();
+        before.evaluate(&rounded);
+        let preview = previewed(&before, &doc);
+        let built = preview.result(shell).unwrap();
+        assert!(built.error.is_none(), "{direction}: {:?}", built.error);
+        assert_eq!(built.unchecked.as_ref().map(|b| b.deferred), Some(checks > 0), "{direction}");
+
+        let mut fresh = with_own_cache(&before);
+        let building = counted(|| fresh.evaluate(&doc));
+        assert_eq!((building.unchecked_builds_taken, building.detached_checks, fresh.last_recomputed), (0, checks, 1), "{direction}");
+
+        let mut ok = with_own_cache(&before);
+        ok.prime_also(&preview);
+        let work = counted(|| ok.evaluate(&doc));
+        ok.unprime();
+        assert_eq!((work.unchecked_builds_taken, work.detached_checks, ok.last_recomputed), (1, checks, 0), "{direction}: OK built it again");
+        let (took, made) = (ok.result(shell).unwrap(), fresh.result(shell).unwrap());
+        assert_eq!((&took.error, &took.warning, &took.results), (&made.error, &made.warning, &made.results), "{direction}");
+        assert!(took.unchecked.is_none(), "{direction}: checked now");
+        warned += usize::from(took.warning.is_some());
+        assert_eq!(ok.state().digest(), fresh.state().digest(), "{direction}: the bodies keyed as building the Shell keys them");
+        let names = |m: &Model| m.state().bodies.iter().map(crate::naming::face_names).collect::<Vec<_>>();
+        assert_eq!(names(&ok), names(&fresh), "{direction}");
+
+        let (thicker, shell) = shelled(&rounded, "Block", [20.0, 15.0, 20.0], "3", direction);
+        let mut other = with_own_cache(&before);
+        other.prime_also(&preview);
+        let work = counted(|| other.evaluate(&thicker));
+        assert_eq!((work.unchecked_builds_taken, other.last_recomputed), (0, 1), "{direction}: a wall of 2 taken for one of 3");
+        assert!(other.result(shell).unwrap().error.is_none(), "{direction}");
+    }
+    assert!(warned > 0, "a Shell with something to say is among them");
+}
+
+/// #46184: where the check refuses the walls a Shell's preview built, OK ends as it does when it
+/// builds them: the same error, code and warning, and the body as it was. With "Certify geometry"
+/// off the refused walls are built once more with the proofs, and those stand. Walls grown inward
+/// are checked as they are made, so a preview of those the check refuses already says so, in the
+/// words of OK, and leaves OK nothing to take.
+#[test]
+fn ok_refuses_its_previews_shell_with_the_words_building_it_gives() {
+    use kernel::rigor::Rigor;
+    if one_core("ok_refuses_its_previews_shell_with_the_words_building_it_gives") {
+        return;
+    }
+    // (an imported block with an edge off its face, which the check refuses already)
+    let mut imported = Document::new("refused shell");
+    let step: Arc<str> = std::fs::read_to_string(kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH).unwrap().into();
+    let kind = FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
+    let id = imported.add_feature(kind, Some("Block")).unwrap();
+    imported.feature_mut(id).unwrap().body_names = vec!["Block".into()];
+    let mut clean = Document::new("block");
+    block(&mut clean, "Block", Vec3::ZERO, [40.0, 30.0, 20.0]);
+    let mut fast = clean.clone();
+    fast.certify_geometry = false;
+    let refusals: &[&'static [Rigor]] = &[&[], &[Rigor::Fast, Rigor::Certified], &[Rigor::Fast]];
+    for (plain, direction, refused, taken, error) in [
+        (&imported, "inside", refusals[0], 0, true),
+        (&clean, "outside", refusals[1], 1, true),
+        (&clean, "both", refusals[1], 1, true),
+        (&fast, "outside", refusals[1], 1, true),
+        (&fast, "outside", refusals[2], 1, false),
+    ] {
+        let when = format!("{} {direction}, certify {}, refused {refused:?}", plain.name, plain.certify_geometry);
+        kernel::rigor::following_designs(|| {
+            let mut before = Model::new();
+            before.evaluate(plain);
+            settled(&mut before, plain);
+            let bounds = before.state().bodies[0].body.exact_bounds().unwrap();
+            let top = [(bounds.min.x + bounds.max.x) / 2.0, (bounds.min.y + bounds.max.y) / 2.0, bounds.max.z];
+            let (doc, shell) = shelled(plain, "Block", top, "1", direction);
+            let preview = previewed(&before, &doc);
+            let (mut fresh, mut ok) = (with_own_cache(&before), with_own_cache(&before));
+            let work = super::overlap::with_checks_refused(4, refused, || {
+                fresh.evaluate(&doc);
+                settled(&mut fresh, &doc);
+                ok.prime_also(&preview);
+                counted(|| {
+                    ok.evaluate(&doc);
+                    settled(&mut ok, &doc);
+                })
+            });
+            let (shown, took, made) = (preview.result(shell).unwrap(), ok.result(shell).unwrap(), fresh.result(shell).unwrap());
+            assert_eq!(work.unchecked_builds_taken, taken, "{when}");
+            assert_eq!(made.error.is_some(), error, "{when}: {:?}", made.error);
+            assert_eq!((&took.error, &took.warning, &took.error_code), (&made.error, &made.warning, &made.error_code), "{when}");
+            assert_eq!(ok.state().digest(), fresh.state().digest(), "{when}");
+            if taken == 0 {
+                assert_eq!((&shown.error, &shown.warning), (&made.error, &made.warning), "{when}");
+            } else {
+                assert!(shown.error.is_none(), "{when}: the preview shows it: {:?}", shown.error);
+            }
+        });
+    }
+}
+
+/// #46184: what a live preview builds otherwise than OK is not taken. With "Certify geometry" off,
+/// the fast work refuses to push the long side of a sweep out of the way of a Shell's cut. OK does
+/// it with the proofs; the preview, which has no certified run, cuts the cavity as it is.
+#[test]
+fn ok_builds_a_shell_itself_where_its_preview_went_another_way() {
+    if one_core("ok_builds_a_shell_itself_where_its_preview_went_another_way") {
+        return;
+    }
+    let (doc, shell) = opened_sweep();
+    let mut plain = doc.clone();
+    plain.features.retain(|f| f.id != shell);
+    kernel::rigor::following_designs(|| {
+        let mut before = Model::new();
+        before.evaluate(&plain);
+        let mut fresh = Model::new();
+        fresh.evaluate(&doc);
+        let mut preview = Model::new();
+        let went = counted(|| preview = previewed(&before, &doc));
+        let built = preview.result(shell).unwrap();
+        assert_eq!((built.error.as_deref(), went.level_shell_cuts), (None, 1), "the preview shows the cavity cut as it is");
+        assert!(built.unchecked.is_none(), "not what OK builds");
+        let mut ok = with_own_cache(&before);
+        ok.prime_also(&preview);
+        let work = counted(|| ok.evaluate(&doc));
+        assert_eq!((work.unchecked_builds_taken, work.level_shell_cuts), (0, 0));
+        assert!(ok.result(shell).unwrap().error.is_none());
+        assert_eq!(ok.state().digest(), fresh.state().digest());
+    });
+}
+
 /// #27101: a round on a part SMLib's check already refuses (an imported block with an edge off
 /// its face) builds unchecked in the preview; OK takes that build, its check refuses it, and the
 /// round fails with exactly the error and warning it fails with when OK builds it.
@@ -20199,18 +20380,6 @@ fn ok_refuses_its_previews_round_with_the_words_building_it_gives() {
     imported.feature_mut(block).unwrap().body_names = vec!["Block".into()];
     let (rounded, round) =
         with_feature(&imported, "Round", serde_json::json!({"type": "fillet", "edges": [[10.0, 30.0, 10.0]], "radius": "1", "body": "Block"}));
-    let settled = |m: &mut Model, doc: &Document| {
-        for _ in 0..4 {
-            let refused = m.settle_feature_checks(true);
-            while m.checking_imports() {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            if !m.settle_import_checks() && !refused {
-                return;
-            }
-            m.evaluate(doc);
-        }
-    };
     let mut fresh = Model::new();
     fresh.evaluate(&rounded);
     settled(&mut fresh, &rounded);

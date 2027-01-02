@@ -10874,7 +10874,7 @@ impl Session {
     }
 
     /// [`Session::preview`], with the model it evaluated: OK offers it to its own evaluation
-    /// ([`Session::prime_also`]), which takes its builds of rounds and chamfers and only checks
+    /// ([`Session::prime_also`]), which takes its builds of rounds, chamfers, face offsets and shells and only checks
     /// them (#27101).
     pub fn preview_evaluated(&self, commands: &[(String, Value)]) -> Result<(Preview, Evaluated)> {
         self.preview_scratch().preview_in_place(commands, None).map(|(after, replies)| {
@@ -10928,7 +10928,7 @@ impl Session {
     ///   results apart by check mode, so OK never takes an unchecked preview as checked.
     /// - A feature that fails with "Certify geometry" off shows the fast run's refusal instead of
     ///   being run again certified ([`solidcraft_doc::Model::set_preview`]); OK runs it certified.
-    /// - A round or chamfer keeps what its steps combined, unchecked
+    /// - A round, chamfer, face offset or shell keeps what its steps combined, unchecked
     ///   ([`solidcraft_doc::Model::set_records_unchecked`]): OK offered the preview's model
     ///   ([`Session::preview_evaluated`]) takes that build and runs only the check, which refuses
     ///   what it refuses as before (#27101).
