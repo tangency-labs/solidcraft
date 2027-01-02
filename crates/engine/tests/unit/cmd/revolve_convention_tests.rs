@@ -381,7 +381,7 @@ fn construction_axis_revolve_follows_the_axis() {
     run(&mut s, "solid.revolve", json!({"sketch":"Profile","axis":"Axis1","angle":"180 deg","operation":"new","profiles":[0],"name":"Turn"}));
     let turn = s.doc.find_feature("Turn").unwrap();
     assert!(
-        matches!(&turn.kind, FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::Construction { feature }, .. } if *feature == s.doc.find_feature("Axis1").unwrap().id)
+        matches!(&turn.kind, FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::Construction { feature, .. }, .. } if *feature == s.doc.find_feature("Axis1").unwrap().id)
     );
     let reopened = Document::from_json(&s.doc.to_json()).unwrap();
     assert_eq!(reopened.find_feature("Turn").unwrap().kind, turn.kind);
@@ -507,7 +507,7 @@ fn renaming_one_components_axis_leaves_the_other_components_revolve_on_its_own()
     let turn_b = turn_about_own_axis(&mut s, 50.0);
     run(&mut s, "timeline.rename", json!({"feature":axis_a,"name":"AxisA"}));
     let axis_of = |s: &Session, id: u64| match &s.doc.feature(id).unwrap().kind {
-        FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::Construction { feature }, .. } => s.doc.feature_label(feature.0),
+        FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::Construction { feature, .. }, .. } => s.doc.feature_label(feature.0),
         other => panic!("{other:?}"),
     };
     assert_eq!(axis_of(&s, turn_a), "AxisA");

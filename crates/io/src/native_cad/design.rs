@@ -885,6 +885,7 @@ impl Builder {
                         reversed: false,
                         axis_ref: None,
                         axis_feature: None,
+                        author_path: Vec::new(),
                         skip: Vec::new(),
                         skip_members: Vec::new(),
                     },

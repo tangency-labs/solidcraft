@@ -1890,7 +1890,7 @@ fn role_name(f: &Feature, before: &ModelState, ps: &[Vec3], ns: &[Vec3], fi: usi
                 ss,
                 axis,
                 before,
-                &|name| crate::eval::construction_axis_in(None, before, name, 0),
+                &|name, _| crate::eval::construction_axis_in(None, before, name, 0),
                 &|owner, curve| {
                     before
                         .sketch(owner)

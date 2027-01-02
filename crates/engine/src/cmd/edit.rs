@@ -3877,6 +3877,18 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         nf.profile_frame = solidcraft_doc::fill_frame_after_edit(&s.placed_document(), &st, &f, &nf.kind)
             .unwrap_or_else(|| super::features::cross_component_profile_frame_for(s, nf.component, &nf.kind, &st));
     }
+    if nf.kind.placed_axis().is_some() {
+        use super::features::{ReadIn, captured_path, place_axis, read_in};
+        let (doc, st, comp) = (&s.doc, s.model.state_before(id), nf.component);
+        let (was, shown) = (read_in(doc, &st, comp, &f.kind), captured_path(s, comp));
+        let path_of = |kind: &FeatureKind| kind.placed_axis().map_or_else(Vec::new, |(_, path)| path.to_vec());
+        place_axis(doc, &st, comp, &mut nf.kind, |kind, axis, read| match read {
+            // The axis goes with the frame of the profile: kept, or captured anew.
+            ReadIn::Captured if kind.same_frame_inputs(&f.kind) => doc.axis_author_path(axis, comp, &path_of(&f.kind)),
+            ReadIn::Any if was != ReadIn::First => path_of(kind),
+            _ => doc.axis_author_path(axis, comp, &shown),
+        });
+    }
     super::split_picks::after_edit(s, &f, &mut nf);
     if matches!(nf.kind, FeatureKind::BoundaryFill { .. }) {
         s.flush_deferred_edits_checked()?;
@@ -8594,7 +8606,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
             slot.body_names.clone_from(names);
             slot.requested_body_names.clone_from(requests);
         }
-        if !old.kind.same_frame_inputs(&new.kind) {
+        if !old.kind.same_frame_inputs(&new.kind) || super::features::reads_anew(&s.doc, &s.model.state(), &old, &new.kind) {
             slot.profile_frame =
                 solidcraft_doc::fill_frame_after_edit(&s.placed_document(), &s.model.state_before(id), &old, &new.kind).unwrap_or(new.profile_frame);
         }

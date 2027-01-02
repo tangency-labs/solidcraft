@@ -683,10 +683,44 @@ fn editing_a_coil_preserves_its_axis_reference_and_reverse_option() {
     match &h.app.session.doc.feature(id).unwrap().kind {
         solidcraft_engine::doc::FeatureKind::Coil { base, axis_ref, reversed, .. } => {
             assert_eq!(base[0].as_str(), "offset");
-            assert!(matches!(axis_ref, Some(solidcraft_engine::doc::AxisRef::Construction { feature }) if *feature == spin));
+            assert!(matches!(axis_ref, Some(solidcraft_engine::doc::AxisRef::Construction { feature, .. }) if *feature == spin));
             assert!(*reversed);
         }
         other => panic!("expected coil: {other:?}"),
+    }
+}
+
+/// The dialog of a coil made in the second placement about an axis of the design shows that axis,
+/// and OK keeps the placement it was picked in (#43496): the coil stays 10 mm from the axis.
+#[test]
+fn editing_a_coil_of_a_second_placement_keeps_the_placement_of_its_axis() {
+    let mut h = design("mm");
+    let axis = json!({"a":{"point":[100,0,0]},"b":{"point":[100,0,10]},"name":"Spin"});
+    let spin = h.app.run("construct.axis.two_points", axis).unwrap()["feature"].as_u64().unwrap();
+    let part = h.app.run("component.create", json!({"name":"Part","activate":false})).unwrap();
+    let second = h.app.run("occurrence.copy", json!({"occurrence":part["occurrence"]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":second,"translate":[100,0,0],"move_grounded":true})).unwrap();
+    h.app.run("component.activate", json!({"component":part["component"],"occurrence":second})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XZ","name":"Profile"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[10,0],[20,0],[20,10],[10,10],[10,0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let coil = json!({"sketch":"Profile","axis":"Spin","pitch":15,"revolutions":2,"operation":"new"});
+    let id = h.app.run("solid.coil", coil).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.edit_feature(id);
+    h.frames(3);
+    let picked = solidcraft_engine::Sel::Axis { name: "Spin".into(), feature: Some(spin) };
+    assert!(h.app.dialog.as_ref().unwrap().inputs.iter().any(|input| input.items.contains(&picked)));
+    type_into(&mut h, "pitch", "12");
+    ok(&mut h);
+    let kept = h.app.session.doc.feature(id).unwrap().kind.placed_axis().unwrap().1.to_vec();
+    assert_eq!(kept, [second]);
+    let measured = h.app.run("inspect.measure", json!({})).unwrap();
+    let bodies = measured["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 2);
+    for body in bodies {
+        let width = body["bbox"]["max"][0].as_f64().unwrap() - body["bbox"]["min"][0].as_f64().unwrap();
+        assert!((width - 40.0).abs() < 0.01, "{width} mm wide, not 40");
     }
 }
 

@@ -1317,6 +1317,9 @@ impl crate::Feature {
             }
             _ => {}
         }
+        if let Some((_, path)) = self.kind.placed_axis_mut().filter(|(_, path)| !path.is_empty()) {
+            placements.remap(path, false)?;
+        }
         Ok(())
     }
 }

@@ -757,6 +757,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     // design as it was then.
     let (now, then) = (s.doc.clone(), s.clipboard_doc.clone());
     let mut looks: Vec<(std::sync::Arc<solidcraft_doc::Document>, Vec<(String, String)>)> = Vec::new();
+    let captured = super::features::captured_path(s, comp);
     for f in feats {
         // A Form that follows its source: whether this paste copies everything it is rebuilt
         // from too (its source, and what a revolve's axis is on), the Form's placement, and its
@@ -1017,6 +1018,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let held = held_planes(s, &f, (frame, &m), translate, (&sketches, &bodies), &renames);
         let mut dropped = Vec::new();
         let body_moved = |name: &str| picked_on.get(name).copied();
+        let before = s.model.state_before(f.id);
         let doc = s.doc_mut();
         if let FeatureKind::Sketch { sketch, .. } = &mut kind {
             // Each dimension of the copy gets its own parameter, with the same expression.
@@ -1108,6 +1110,15 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 definition.placement = placement.moved_after_rebuild(&m, &rebuilt)?;
             }
         }
+        // An axis is turned about as the copy's placement has it. A copy within the component, of
+        // geometry of its own, keeps the original's, and so its shape.
+        let keeps =
+            comp == f.component && super::features::read_in(then.as_deref().unwrap_or(doc), &before, comp, &f.kind) == super::features::ReadIn::Any;
+        super::features::place_axis(doc, &before, comp, &mut kind, |kind, axis, read| match kind.placed_axis() {
+            _ if read == super::features::ReadIn::Captured => doc.axis_author_path(axis, comp, &captured),
+            Some((_, path)) if keeps => path.to_vec(),
+            _ => doc.axis_author_path(axis, comp, &author_path),
+        });
         // A copy keeps its original's name, numbered: `Sketch1` → `Sketch1 (2)`, past a name that
         // would clash (a sketch's in any letter case).
         let name = solidcraft_doc::copy_name(&f.name, |n| doc.features.iter().any(|x| x.name == n) || doc.name_clash(&kind, n, comp));
@@ -3113,7 +3124,7 @@ mod tests {
         use solidcraft_doc::AxisRef;
         match s.doc.feature(feature)?.kind.turning_axis()? {
             AxisRef::SketchLine { sketch, .. } => *sketch,
-            AxisRef::Construction { feature } | AxisRef::Model { geo: super::GeoRef::Axis { feature } } => Some(feature.0),
+            AxisRef::Construction { feature, .. } | AxisRef::Model { geo: super::GeoRef::Axis { feature } } => Some(feature.0),
             // `F7:+x|F7:+y`
             AxisRef::Model { geo: super::GeoRef::Edge { name: Some(name), .. } | super::GeoRef::PlacedEdge { name, .. } } => {
                 name.trim_start_matches('F').split(':').next()?.parse().ok()

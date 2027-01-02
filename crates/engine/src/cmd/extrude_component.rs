@@ -136,6 +136,8 @@ pub(super) fn apply(trial: &mut Session, id: u64, change: &Change, left_frame: O
                 let kind = &trial.doc.feature(id).ok_or_else(|| bad(cmd, "feature"))?.kind;
                 super::features::cross_component_profile_frame_for(trial, component, kind, &trial.model.state_before(id))
             };
+            let from = trial.doc.feature(id).map_or(active, |f| f.component);
+            carry_axis_path(trial, id, from, component);
             if let Some(feature) = trial.doc_mut().feature_mut(id) {
                 feature.component = component;
                 feature.started_component = component;
@@ -152,7 +154,10 @@ pub(super) fn apply(trial: &mut Session, id: u64, change: &Change, left_frame: O
                     "can't move the feature out of its component: the component has been moved or turned (now or by a step in the history), or has a joint. To keep the feature in its component, choose New Component as the Operation. To take it out, move the component back, delete those steps and remove the joint first",
                 ));
             }
+            // An edited feature is made in the parent already.
+            carry_axis_path(trial, id, *to, *from);
             let before = trial.doc.clone();
+            carry_axis_path(trial, id, *from, *to);
             if let Some(feature) = trial.doc_mut().feature_mut(id) {
                 feature.component = *to;
                 feature.started_component = 0;
@@ -162,6 +167,18 @@ pub(super) fn apply(trial: &mut Session, id: u64, change: &Change, left_frame: O
             // Join, Cut and Intersect change the model on purpose; New Body must not.
             if new_body { same_model(trial, before, id, cmd, "out of its component") } else { Ok(()) }
         }
+    }
+}
+
+/// Leads the path the feature `id` keeps with its axis to `to` instead of `from`, in the same
+/// placement of the component that holds both.
+fn carry_axis_path(trial: &mut Session, id: u64, from: u64, to: u64) {
+    let doc = trial.doc.clone();
+    let Some(feature) = trial.doc_mut().feature_mut(id) else { return };
+    if let Some((_, path)) = feature.kind.placed_axis_mut().filter(|(_, path)| !path.is_empty())
+        && let Some(carried) = super::component::move_features::carried_path(&doc, path, from, to)
+    {
+        *path = carried;
     }
 }
 
