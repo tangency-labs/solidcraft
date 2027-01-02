@@ -525,8 +525,6 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
         // At contact keep the distance reached, not the distance typed.
         _ if coordinates::active(d) || contact::active(app, d) => None,
         (TRANSLATE | FREE, _) if along_picked(&d.kind, &d.inputs) => picked_translation(app, d),
-        (TRANSLATE, _) => unturned_free_translation(app, d),
-        (FREE, Kind::Move { mode: TRANSLATE, x, y, z, .. }) => Some([x.clone(), y.clone(), z.clone()]),
         // An edited move between two points shows its distance, to type another.
         (TRANSLATE | FREE, Kind::Move { mode: POINT_TO_POINT, .. }) if d.editing.is_some() && chain(d).is_none() && travel_mode(d) == 0 => {
             match (sel_point(app, d, items(d, 1).first()), sel_point(app, d, items(d, 2).first())) {
@@ -534,6 +532,8 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
                 _ => None,
             }
         }
+        (TRANSLATE, _) => unturned_free_translation(app, d),
+        (FREE, Kind::Move { mode: TRANSLATE, x, y, z, .. }) => Some([x.clone(), y.clone(), z.clone()]),
         _ => None,
     };
     // An edited move switched to Point to Point or Point to Position starts again from the
