@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/rod-in-ring-hair-off-axis-0.75.0.sc` | SolidCraft | made for the test, not from anyone's model: a ring joined to a rod of its bore's radius, their axes 0.000015 mm apart, saved with SolidCraft 0.75.0 | MIT OR Apache-2.0 |
