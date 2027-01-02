@@ -807,6 +807,30 @@ fn measured_area(body: &ModelBody, tol: f64) -> f64 {
     body.faces_at(tol).unwrap().iter().map(|f| f.area).sum()
 }
 
+#[test]
+fn detached_snapshots_share_measurements_but_isolate_section_results() {
+    let mut doc = Document::new("cached bodies");
+    block(&mut doc, "A", Vec3::ZERO, [1.0, 2.0, 3.0]);
+    block(&mut doc, "B", Vec3::new(10.0, 0.0, 0.0), [2.0, 3.0, 4.0]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    state.bodies[0].cuts_and_sections.sections.lock().unwrap().push((42, None));
+    let detached = super::detach_state_for_cache(&state, &mut super::CacheCopies::default());
+    assert_eq!(state.bodies.len(), 2);
+    assert_eq!(detached.bodies.len(), state.bodies.len());
+    for (a, b) in state.bodies.iter().zip(&detached.bodies) {
+        assert_eq!(a.name, b.name);
+        assert!(a.body.same_shape(&b.body));
+        assert_eq!(crate::naming::face_names(a), crate::naming::face_names(b));
+        assert!(Arc::ptr_eq(&a.derived, &b.derived));
+        assert!(Arc::ptr_eq(&a.picks, &b.picks));
+        assert!(!Arc::ptr_eq(&a.cuts_and_sections, &b.cuts_and_sections));
+        assert!(b.cuts_and_sections.sections.lock().unwrap().is_empty());
+    }
+    assert_eq!(state.bodies[0].cuts_and_sections.sections.lock().unwrap().len(), 1);
+}
+
 /// The viewport asks which faces a feature changed at every rebuild of its highlight: a body's
 /// faces are measured once per geometry and tolerance, snapshots share the measurement, and a
 /// replaced body never answers with the old one.
@@ -815,6 +839,8 @@ fn face_measurements_are_made_once_per_body_and_tolerance() {
     let mut state = ModelState::default();
     state.bodies.push(ModelBody::new("Block".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap(), 0));
     let snapshot = state.clone();
+    let lookup = counted(|| assert!(snapshot.bodies[0].faces_at_ready(0.01).is_none()));
+    assert_eq!(lookup.faces_at, 0);
     let work = counted(|| {
         for _ in 0..8 {
             assert_eq!(state.bodies[0].faces_at(0.01).unwrap().len(), 6);
@@ -823,6 +849,10 @@ fn face_measurements_are_made_once_per_body_and_tolerance() {
         }
     });
     assert_eq!(work.faces_at, 1, "every rebuild and every snapshot shares one measurement: {work:?}");
+
+    let ready = snapshot.bodies[0].faces_at_ready(0.01).unwrap().unwrap();
+    assert!(Arc::ptr_eq(&ready, &state.bodies[0].faces_at(0.01).unwrap()));
+    assert!(snapshot.bodies[0].faces_at_ready(0.02).is_none());
 
     // Another tolerance is another measurement, kept beside the first.
     let work = counted(|| {
@@ -834,6 +864,8 @@ fn face_measurements_are_made_once_per_body_and_tolerance() {
 
     // Body is public; a clone's old measurement must never mask a direct replacement.
     state.bodies[0].body = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    assert!(state.bodies[0].faces_at_ready(0.01).is_none());
+    assert!(Arc::ptr_eq(&ready, &snapshot.bodies[0].faces_at_ready(0.01).unwrap().unwrap()));
     let work = counted(|| {
         for _ in 0..3 {
             assert!((measured_area(&state.bodies[0], 0.01) - 600.0).abs() < 1e-6);
@@ -969,7 +1001,7 @@ fn face_measurements_are_bounded_and_take_any_tolerance() {
     for k in 1..=3 * super::FACES_KEPT {
         assert_eq!(body.faces_at(k as f64 * 1e-3).unwrap().len(), 6);
     }
-    assert_eq!(body.faces.lock().unwrap().len(), super::FACES_KEPT, "the measurements kept are bounded");
+    assert_eq!(body.picks.faces.lock().unwrap().len(), super::FACES_KEPT, "the measurements kept are bounded");
     let work = counted(|| {
         assert!((measured_area(&body, 1e-3) - 2200.0).abs() < 1e-6);
         assert!((measured_area(&body, 1e-3) - 2200.0).abs() < 1e-6);
@@ -1056,7 +1088,7 @@ mod edge_measures {
                     assert_eq!(listed(&model_body, tol), direct, "tolerance {tol}");
                 }
             }
-            assert_eq!(model_body.edge_measures.lock().unwrap().len(), super::super::EDGES_KEPT, "the measurements kept are bounded");
+            assert_eq!(model_body.picks.edge_measures.lock().unwrap().len(), super::super::EDGES_KEPT, "the measurements kept are bounded");
         }
     }
 }
@@ -22641,7 +22673,7 @@ pub(in crate::eval) mod plan_mesh_once_tests {
         assert_eq!(taken, 1, "the definition is planned and meshed once");
         for ((mesh, old), copy) in meshes.iter().zip(&old).zip(&new) {
             assert_eq!(bits(mesh), bits(old));
-            assert!(copy.plan[DisplayQuality::Normal.index()].get().is_none(), "the plan is not moved to the copy");
+            assert!(copy.plans.plan[DisplayQuality::Normal.index()].get().is_none(), "the plan is not moved to the copy");
         }
     }
 
