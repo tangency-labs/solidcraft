@@ -58341,6 +58341,189 @@ fn ordinary_unequal_three_edge_corner_keeps_setback_fill_beside_distant_overflow
     assert!(volume(&with_far) < 20.0 * 40.0 * 40.0 - corner_removed);
 }
 
+/// The second wall of [`flared_walls_between`] leaves the edge at (20, 0) this far below the
+/// first one's direction.
+const FLARE: f64 = 12.0 / 20.0;
+
+/// The axis of that wall where it is a cylinder of radius `|bend|`, from the edge: on the air's
+/// side for a positive `bend`, where the wall bends further away, and in the part for a negative
+/// one.
+fn flare_axis(bend: f64) -> [f64; 2] {
+    let (sin, cos) = (FLARE.atan().sin(), FLARE.atan().cos());
+    [-bend * sin, -bend * cos]
+}
+
+/// Where that wall is, `x` past the edge: flat for a `bend` of 0.
+fn flare_at(bend: f64, x: f64) -> f64 {
+    if bend == 0.0 {
+        return -FLARE * x;
+    }
+    let [ax, ay] = flare_axis(bend);
+    ay + bend.signum() * (bend * bend - (x - ax) * (x - ax)).sqrt()
+}
+
+/// Two walls that meet at an inside edge along z at (20, 0): a flat one along x, the other turning
+/// away by atan(12 / 20), flat or a cylinder about an axis along z (`flare_at`). The part is cut
+/// below and above to outlines that pass the edge 60 apart, each with its own slope left and right
+/// of it (`low`, `high`): a sloping face on either side.
+fn flared_walls_between(bend: f64, low: [f64; 2], high: [f64; 2]) -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let outline = |points: &[[f64; 3]]| -> Vec<Curve> {
+        let next = points.iter().cycle().skip(1);
+        let sides = points.iter().zip(next);
+        sides
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect()
+    };
+    let plan = [
+        [20.0, 0.0, -100.0],
+        [40.0, flare_at(bend, 20.0), -100.0],
+        [40.0, 30.0, -100.0],
+        [0.0, 30.0, -100.0],
+        [0.0, 0.0, -100.0],
+    ];
+    let mut walls = outline(&plan);
+    if bend != 0.0 {
+        let [ax, ay] = flare_axis(bend);
+        let out = [-ax / bend.abs(), -ay / bend.abs(), 0.0];
+        let chord = (20.0_f64 * 20.0 + flare_at(bend, 20.0) * flare_at(bend, 20.0)).sqrt();
+        walls[0] = Curve::Arc {
+            center: [20.0 + ax, ay, -100.0],
+            axis: [0.0, 0.0, -bend.signum()],
+            reference: out,
+            radius: bend.abs(),
+            start: 0.0,
+            end: 2.0 * (chord / 2.0 / bend.abs()).asin(),
+        };
+    }
+    // a face that runs on across the edge is one face
+    let end = |slope: [f64; 2], z: f64| {
+        let mut points = vec![[0.0, -100.0, z - 20.0 * slope[0]]];
+        if slope[0].to_bits() != slope[1].to_bits() {
+            points.push([20.0, -100.0, z]);
+        }
+        points.push([40.0, -100.0, z + 20.0 * slope[1]]);
+        points
+    };
+    let mut side = end(high, 60.0);
+    side.extend(end(low, 0.0).into_iter().rev());
+    let solid = |curves: &[Curve], along: [f64; 3], by: f64| {
+        extrude(curves, along, by, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let walls = solid(&walls, [0.0, 0.0, 1.0], 300.0);
+    let between = solid(&outline(&side), [0.0, 1.0, 0.0], 200.0);
+    boolean(walls, between, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap()
+}
+
+/// What a round of radius `r` adds on the edge of [`flared_walls_between`], each of its ends on
+/// the two faces there, continued: over its section at x from the edge, the depth between the
+/// wall and the ball times the height there, 60 + (high - low) x with the slopes of that side.
+/// By Simpson's rule, on either side of the edge. The ball's centre is at (-t, -r): with two flat
+/// walls the contacts lie t = r tan(turn / 2) from the edge, and with a cylinder the centre is
+/// |bend| - r from its axis, or |bend| + r with the axis in the part.
+fn added_between(bend: f64, low: [f64; 2], high: [f64; 2], r: f64) -> f64 {
+    let (t, contact) = if bend == 0.0 {
+        let turn = FLARE.atan();
+        let t = r * (turn / 2.0).tan();
+        (t, t * turn.cos())
+    } else {
+        let [ax, ay] = flare_axis(bend);
+        let apart = bend.abs() - bend.signum() * r;
+        let root = (apart * apart - (r + ay) * (r + ay)).sqrt();
+        let t = bend.signum() * (ax.abs() - root);
+        (t, ax - (t + ax) * bend.abs() / apart)
+    };
+    let mut added = 0.0;
+    for (from, to, side) in [(-t, 0.0, 0), (0.0, contact, 1)] {
+        let steps = 20_000_u32;
+        let step = (to - from) / f64::from(steps);
+        for i in 0..=steps {
+            let x = from + f64::from(i) * step;
+            let wall = if side == 0 { 0.0 } else { flare_at(bend, x) };
+            let ball = (r * r - (x + t) * (x + t)).max(0.0).sqrt() - r;
+            let height = 60.0 + (high[side] - low[side]) * x;
+            let weight = if i == 0 || i == steps {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            added += weight * step / 3.0 * (wall - ball) * height;
+        }
+    }
+    added
+}
+
+/// Rounds the edge of [`flared_walls_between`]: a valid solid, with what `added_between` works out
+/// by hand added to it. What is wrong, if anything.
+fn flared_round(bend: f64, low: [f64; 2], high: [f64; 2], r: f64) -> Option<String> {
+    let case = format!("bend {bend}, below {low:?}, above {high:?}, radius {r}");
+    let b = flared_walls_between(bend, low, high);
+    let before = volume(&b);
+    let e = nearest_edge(&b, [20.0, 0.0, 30.0]);
+    if let Err(e) = blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled) {
+        return Some(format!("{case}: {e:?}"));
+    }
+    let check = b.check(CheckLevel::All).unwrap();
+    if !check.is_valid() {
+        return Some(format!("{case}: {}", check.text));
+    }
+    let (got, want) = (volume(&b) - before, added_between(bend, low, high, r));
+    ((got - want).abs() > 1e-6).then(|| format!("{case}: {got}, not {want}"))
+}
+
+/// The slopes an end of [`flared_walls_between`] has left and right of the edge: flat, and on
+/// either side steeper, both ways up.
+const FLARED_ENDS: [[f64; 2]; 7] = [
+    [0.0, 0.0],
+    [1.0, 0.5],
+    [0.5, 1.0],
+    [0.0, 0.5],
+    [0.5, 0.0],
+    [-0.5, 0.5],
+    [0.5, -0.5],
+];
+
+/// solidcraft#39124: a round of 2 on one straight inside edge between two flat walls, where the
+/// face that closes the part changes slope exactly at the edge's end. Each end lies on both faces,
+/// continued to the line they meet in: where the part falls away on both sides of it, and where it
+/// rises on both.
+#[test]
+fn a_round_on_an_inside_edge_ends_where_its_end_face_changes_slope() {
+    all_fixes();
+    // by hand, both ends flat: 60 times the section, r t - r^2 turn / 2
+    assert!((added_between(0.0, [0.0; 2], [0.0; 2], 2.0) - 1.625_812).abs() < 1e-6);
+    let mut wrong = Vec::new();
+    for low in FLARED_ENDS {
+        for high in FLARED_ENDS {
+            wrong.extend(flared_round(0.0, low, high, 2.0));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same with a cylinder for the second wall, bending away from the first or back: an end that
+/// falls away on both sides was refused, and one that rises lay on one face continued, up to
+/// 0.0021 off.
+#[test]
+fn a_round_beside_a_cylinder_wall_ends_where_its_end_face_changes_slope() {
+    all_fixes();
+    let flat = [0.0; 2];
+    let mut wrong = Vec::new();
+    for bend in [60.0, -30.0] {
+        for r in [2.0, 0.5] {
+            for slopes in FLARED_ENDS {
+                wrong.extend(flared_round(bend, slopes, flat, r));
+                wrong.extend(flared_round(bend, flat, slopes, r));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// #39736's part: a curved blade that leans, joined to a cone. `lean` is the way it leans, 1
 /// or -1.
 fn leaning_curved_blade(scale: f64, lean: f64) -> Body {

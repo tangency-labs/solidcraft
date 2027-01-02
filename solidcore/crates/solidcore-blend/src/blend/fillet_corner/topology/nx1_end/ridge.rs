@@ -24,16 +24,25 @@
 //! The height is measured along the edge and the argument never says on which side the material
 //! is, so it is the same for a blend that adds material and for one that takes it away.
 //!
-//! Not upstream: there the cap of such an End is put on one of the two end faces. Built between
-//! planes, where every quantity above is a closed form, for a round of one radius and a chamfer.
+//! One side face of a round may be a cylinder that runs parallel to the edge: the section is the
+//! same all along it, `b_i` is the cylinder's tangent there, and the rail's foot `f_i` is where
+//! the ball touches it, off that ray. So `h_0 - h_1` is taken at the feet. The line it vanishes on
+//! meets the cylinder's circle at `V` and at most once more. Where that lies between `V` and the
+//! foot, the section ends on more than two pieces, and this rule stays out: `b_i` and `f_i` are
+//! then on different sides of the line.
+//!
+//! Not upstream: there the cap of such an End is put on one of the two end faces. Every quantity
+//! above is a closed form, for a round of one radius, and for a chamfer between planes.
 //! No recursion.
 
 use super::need;
+use crate::blend::fill_past_rim::exact_implicit_of;
 use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_solver::p1::FilletSurfaceGenerator;
 use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO};
+use crate::surface::implicit::Implicit;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edge;
 use crate::topology::edgeuse::{p1 as eu1, p3 as eu3};
@@ -64,15 +73,64 @@ enum Section {
     Segment,
 }
 
-/// The section of a blend between two planes: the unit rays `b` its side faces leave the edge
-/// along, square to the unit direction `u`, and each end plane's height along `u` over the two
-/// rays.
+/// The section of a blend between two side faces: the unit rays `b` they leave the edge along,
+/// square to the unit direction `u`, and each end plane's height along `u`.
 #[derive(Debug, Clone, Copy)]
 struct Wedge {
     b: [Vec3; 2],
     u: Vec3,
-    /// `heights[i][j]`: end plane `i` over ray `j`.
-    heights: [[f64; 2]; 2],
+    /// End plane `i` stands at `tilts[i] . w` over the section's point `w`.
+    tilts: [Vec3; 2],
+    /// From V square to the axis of a side face that is a cylinder parallel to `u`; `None` for a
+    /// plane.
+    axes: [Option<Vec3>; 2],
+}
+
+/// Where the blend meets its two side faces, in the section, from V.
+#[derive(Debug, Clone, Copy)]
+struct Contacts {
+    feet: [Vec3; 2],
+    /// The ball's centre, and the square of the tangent's length from V to the ball; `None` for
+    /// a chamfer.
+    ball: Option<(Vec3, f64)>,
+}
+
+/// The ball of radius `r` that touches a plane leaving V along the unit ray `flat`, and a cylinder
+/// leaving it along `round` with its axis at `axis`, in the sector between the rays. The first
+/// foot is on the plane. `None` where no ball touches both ahead of V.
+///
+/// With `m` the plane's normal into the sector the centre is `c = r m + t flat`. Its distance
+/// from the axis is `R + r`, or `R - r` with the ball inside the cylinder, so
+/// `t^2 - 2 (flat . axis) t + 2 r (s R - m . axis) = 0` with `s` = -1, or 1 inside. Rolled out
+/// from V the ball first touches both at the smaller positive root.
+fn beside_cylinder(flat: Vec3, round: Vec3, axis: Vec3, r: f64) -> Option<Contacts> {
+    let inward = |ray: Vec3, other: Vec3| (other - ray * ray.dot(other)).unitize().ok();
+    let (m, into) = (inward(flat, round)?, inward(round, flat)?);
+    let radius = axis.length();
+    let side = if into.dot(axis) > 0.0 { 1.0 } else { -1.0 };
+    let apart = radius - side * r;
+    if apart <= EFF_ZERO {
+        return None;
+    }
+    let (along, rest) = (flat.dot(axis), 2.0 * r * (side * radius - m.dot(axis)));
+    let under = along * along - rest;
+    if under < 0.0 || (rest > 0.0 && along <= 0.0) {
+        return None;
+    }
+    let root = under.sqrt();
+    let t = if rest > 0.0 {
+        rest / (along + root)
+    } else if along > 0.0 {
+        along + root
+    } else {
+        rest / (along - root)
+    };
+    let centre = m * r + flat * t;
+    let foot = axis + (centre - axis) * (radius / apart);
+    (t.is_finite() && foot.dot(round) > 0.0).then_some(Contacts {
+        feet: [flat * t, foot],
+        ball: Some((centre, t * t)),
+    })
 }
 
 /// S and the two rails' ends, from V.
@@ -83,64 +141,100 @@ struct Split {
 }
 
 impl Wedge {
-    /// `None` unless both end planes cross the edge's direction and the two rays span a sector.
+    /// The section between two planes; `None` unless both end planes cross the edge's direction
+    /// and the two rays span a sector.
     fn new(b: [Vec3; 2], u: Vec3, normals: [Vec3; 2]) -> Option<Self> {
         let [b0, b1] = b;
         if b0.cross(b1).length() <= EFF_ZERO {
             return None;
         }
-        let height = |n: Vec3| {
+        let tilt = |n: Vec3| {
             let along = n.dot(u);
-            (along.abs() > EFF_ZERO).then(|| [-n.dot(b0) / along, -n.dot(b1) / along])
+            (along.abs() > EFF_ZERO).then(|| n * (-1.0 / along))
         };
         let [n0, n1] = normals;
         Some(Self {
             b,
             u,
-            heights: [height(n0)?, height(n1)?],
+            tilts: [tilt(n0)?, tilt(n1)?],
+            axes: [None, None],
         })
     }
 
-    /// S for the offsets `r` of the blend's centre from the two side planes, or `None` where one
-    /// end plane holds the end: within `tol` of both rails' ends on it, or on the same side of
-    /// the other plane over both rays.
-    fn split(&self, r: [f64; 2], section: Section, tol: f64) -> Option<Split> {
+    /// The same between side faces of which one may be a cylinder (`axes`).
+    fn beside(self, axes: [Option<Vec3>; 2]) -> Self {
+        Self { axes, ..self }
+    }
+
+    /// The blend's feet for the offsets `r` of its centre from the two side faces. `None` for two
+    /// cylinders, and for a chamfer beside one.
+    fn contacts(&self, r: [f64; 2], section: Section) -> Option<Contacts> {
         let ([b0, b1], [r0, r1]) = (self.b, r);
-        let [[h00, h01], [h10, h11]] = self.heights;
-        let (cos, sin) = (b0.dot(b1), b0.cross(b1).length());
-        // the rails' feet along the rays: the centre is `r_i` off ray `i`
-        let feet = [(r1 + r0 * cos) / sin, (r0 + r1 * cos) / sin];
-        let [f0, f1] = feet;
-        let roomy = f0 > tol && f1 > tol;
+        match (self.axes, section) {
+            ([None, None], _) => {
+                let (cos, sin) = (b0.dot(b1), b0.cross(b1).length());
+                // the centre is `r_i` off ray `i`
+                let (f0, f1) = ((r1 + r0 * cos) / sin, (r0 + r1 * cos) / sin);
+                let ahead = f0 > 0.0 && f1 > 0.0;
+                ahead.then(|| Contacts {
+                    feet: [b0 * f0, b1 * f1],
+                    ball: (section == Section::Arc)
+                        .then(|| ((b0 + b1) * (f0 / (1.0 + cos)), f0 * f0)),
+                })
+            }
+            ([None, Some(axis)], Section::Arc) => beside_cylinder(b0, b1, axis, r0),
+            ([Some(axis), None], Section::Arc) => {
+                let found = beside_cylinder(b1, b0, axis, r0)?;
+                let [on_plane, on_cylinder] = found.feet;
+                Some(Contacts {
+                    feet: [on_cylinder, on_plane],
+                    ..found
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// S for the offsets `r` of the blend's centre from the two side faces, or `None` where one
+    /// end plane holds the end: within `tol` of both rails' ends on it, or on the same side of
+    /// the other plane over both feet.
+    fn split(&self, r: [f64; 2], section: Section, tol: f64) -> Option<Split> {
+        let ([b0, b1], [tilt0, tilt1]) = (self.b, self.tilts);
+        let Contacts {
+            feet: [f0, f1],
+            ball,
+        } = self.contacts(r, section)?;
+        let roomy = f0.length() > tol && f1.length() > tol;
         // how far the first end plane stands over the second at the two rails
-        let (g0, g1) = (h00 - h10, h01 - h11);
-        let (d0, d1) = (g0 * f0, g1 * f1);
+        let over = tilt0 - tilt1;
+        let (d0, d1) = (over.dot(f0), over.dot(f1));
         let ridge = d0 < -tol && d1 > tol;
         let valley = d0 > tol && d1 < -tol;
-        if !roomy || !(ridge || valley) {
+        // a curved wall that crosses the line the planes share before the blend meets it
+        let crossed = over.dot(b0) * d0 <= 0.0 || over.dot(b1) * d1 <= 0.0;
+        if !roomy || !(ridge || valley) || crossed {
             return None;
         }
         // the crossing's ray in the section
-        let (a0, a1) = (g1.abs(), g0.abs());
+        let (a0, a1) = (over.dot(b1).abs(), over.dot(b0).abs());
         let ray = b0 * a0 + b1 * a1;
         let length = ray.length();
-        let s = match section {
-            Section::Arc => {
-                // |s w - c| = r with |c|^2 - r^2 = f^2 (the tangent's length), the nearer root
-                let centre = (b0 + b1) * (f0 / (1.0 + cos));
+        let s = match ball {
+            // |s w - c| = r with |c|^2 - r^2 the tangent's length squared, the nearer root
+            Some((centre, tangent)) => {
                 let along = ray.dot(centre) / length;
-                let under = along * along - f0 * f0;
-                if under < 0.0 {
+                let under = along * along - tangent;
+                if under < 0.0 || along <= 0.0 {
                     return None;
                 }
-                f0 * f0 / (along + under.sqrt())
+                tangent / (along + under.sqrt())
             }
-            // s w = x b_0 + y b_1 with x / f_0 + y / f_1 = 1
-            Section::Segment => length / (a0 / f0 + a1 / f1),
+            // s w = x b_0 + y b_1 with x / |f_0| + y / |f_1| = 1
+            None => length / (a0 / f0.length() + a1 / f1.length()),
         };
-        let (x, y) = (a0 * s / length, a1 * s / length);
-        let split = b0 * x + b1 * y + self.u * (h00 * x + h01 * y);
-        let rails = [(b0 + self.u * h00) * f0, (b1 + self.u * h11) * f1];
+        let crossing = ray * (s / length);
+        let split = crossing + self.u * tilt0.dot(crossing);
+        let rails = [f0 + self.u * tilt0.dot(f0), f1 + self.u * tilt1.dot(f1)];
         let clear = split.length().is_finite() && rails.iter().all(|&e| (split - e).length() > tol);
         clear.then_some(Split { split, rails })
     }
@@ -152,6 +246,33 @@ fn plane_normal(b: &Brep, f: FaceId) -> Result<Option<Vec3>> {
         Some(SurfaceKind::Plane(p)) => p.is_planar().1.unitize().ok(),
         _ => None,
     })
+}
+
+/// From `at` square to the axis of face `f`'s surface where that is a cylinder through `at` whose
+/// axis runs along the unit direction `u`: no further off than `tol` over its radius and the
+/// blend's `r`. `None` otherwise.
+fn cylinder_axis(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    (at, u): (Point3, Vec3),
+    r: f64,
+    tol: f64,
+) -> Result<Option<Vec3>> {
+    let Some(Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    }) = exact_implicit_of(k, b, f)?
+    else {
+        return Ok(None);
+    };
+    let from = origin - at;
+    let square = from - u * from.dot(u);
+    let parallel = tan_angle.abs() <= EFF_ZERO && axis.cross(u).length() * (radius + r) <= tol;
+    let through = (square.length() - radius).abs() <= tol;
+    Ok((parallel && through).then_some(square))
 }
 
 /// The unit direction in the face of `eu`, square to its edge, into the face, at `vertex`.
@@ -217,6 +338,7 @@ pub(super) fn ridge_end(
     let mut normals = Vec::new();
     let mut rays = Vec::new();
     let mut radii = Vec::new();
+    let mut walls = Vec::new();
     for side in sides {
         let across = super::super::radial(target, side)?;
         let (Some(end), Some(near)) = (eu1::face(target, side)?, eu1::face(target, across)?) else {
@@ -232,8 +354,7 @@ pub(super) fn ridge_end(
         let Some(near_use) = near_use else {
             return Ok(None);
         };
-        let (Some(normal), Some(_)) = (plane_normal(target, end)?, plane_normal(target, near)?)
-        else {
+        let Some(normal) = plane_normal(target, end)? else {
             return Ok(None);
         };
         // the offset from that face is that of the solver's rail on it
@@ -247,6 +368,7 @@ pub(super) fn ridge_end(
         normals.push(normal);
         rays.push(into_face(k, target, near_use, vertex)?);
         radii.push(offset);
+        walls.push(near);
     }
     let (&[f0, f1], &[n0, n1], &[b0, b1], &[r0, r1]) = (
         faces.as_slice(),
@@ -262,14 +384,24 @@ pub(super) fn ridge_end(
     let Some(leaving) = super::tangent_leaving(k, target, blended, vertex)? else {
         return Ok(None);
     };
-    let Some(wedge) = Wedge::new([b0, b1], -leaving.unitize()?, [n0, n1]) else {
+    let u = -leaving.unitize()?;
+    let at = target.vertex(vertex)?.point;
+    let mut axes = [None, None];
+    for (axis, &wall) in axes.iter_mut().zip(&walls) {
+        if plane_normal(target, wall)?.is_none() {
+            *axis = cylinder_axis(k, target, wall, (at, u), r0, tol)?;
+            if axis.is_none() {
+                return Ok(None);
+            }
+        }
+    }
+    let Some(wedge) = Wedge::new([b0, b1], u, [n0, n1]) else {
         return Ok(None);
     };
-    let Some(found) = wedge.split([r0, r1], section, tol) else {
+    let Some(found) = wedge.beside(axes).split([r0, r1], section, tol) else {
         return Ok(None);
     };
     let [first, _] = sides;
-    let at = target.vertex(vertex)?.point;
     let reach = found
         .rails
         .iter()
@@ -364,6 +496,95 @@ mod tests {
             assert!((found.rails[0] - Vec3::new(r, 0.0, r)).length() < 1e-14);
             assert!((found.rails[1] - Vec3::new(0.0, r, r)).length() < 1e-14);
         }
+    }
+
+    /// Beside a cylinder, on either side of its wall and with the walls in either order: the feet
+    /// are on the two walls, S is on the ball and on both planes, and the three points turn one way
+    /// about the ball's centre.
+    #[test]
+    fn beside_a_cylinder_the_split_is_on_the_ball_and_on_both_planes() {
+        let r = 0.6;
+        for degrees in [70.0_f64, 110.0, 150.0] {
+            let (sin, cos) = det::sin_cos(degrees.to_radians());
+            let b1 = Vec3::new(cos, sin, 0.0);
+            // square to b1, into the sector
+            let into = Vec3::new(sin, -cos, 0.0);
+            // the planes cross along the sector's bisector
+            let (n0, n1) = (X - b1 + Z, b1 - X + Z);
+            for (radius, side) in [(5.0, 1.0), (5.0, -1.0), (1.7, -1.0)] {
+                let axis = into * (radius * side);
+                let wedge = Wedge::new([X, b1], Z, [n0, n1]).unwrap();
+                let wedge = wedge.beside([None, Some(axis)]);
+                let case = format!("{degrees} degrees, {radius}, {side}");
+                let found = wedge.contacts([r, r], Section::Arc).unwrap();
+                let (centre, _) = found.ball.unwrap();
+                let [f0, f1] = found.feet;
+                assert!(f0.cross(X).length() < 1e-13 && f0.x > 0.0, "{case}");
+                assert!(((f1 - axis).length() - radius).abs() < 1e-13, "{case}");
+                for foot in [f0, f1] {
+                    assert!(((foot - centre).length() - r).abs() < 1e-13, "{case}");
+                }
+                let split = wedge.split([r, r], Section::Arc, 1e-6).unwrap();
+                let s = split.split;
+                let flat = Vec3::new(s.x, s.y, 0.0);
+                assert!(((flat - centre).length() - r).abs() < 1e-13, "{case}");
+                assert!(s.dot(n0).abs() < 1e-13 && s.dot(n1).abs() < 1e-13, "{case}");
+                let turn = |a: Vec3, b: Vec3| (a - centre).cross(b - centre).z;
+                assert!(turn(f0, flat) < 0.0 && turn(flat, f1) < 0.0, "{case}");
+                // the walls the other way round
+                let back = Wedge::new([b1, X], Z, [n1, n0]).unwrap();
+                let back = back.beside([Some(axis), None]);
+                let back = back.split([r, r], Section::Arc, 1e-6).unwrap();
+                assert!((back.split - s).length() < 1e-13, "{case}");
+            }
+        }
+    }
+
+    /// Inside a narrow cylinder the wall turns back over the line the end planes cross on before the
+    /// ball touches it: both feet lie on one side of the line, and the end is not split. A ball
+    /// that touches the wall before that is.
+    #[test]
+    fn a_wall_that_crosses_the_ridge_before_the_foot_is_not_split() {
+        // the wall leaves along y and turns over to x about (2, 0); the planes cross along x = y / 8
+        let (n0, n1) = (Z + X - Y * 0.125, Z - X + Y * 0.125);
+        let wedge = Wedge::new([X, Y], Z, [n0, n1]).unwrap();
+        let wedge = wedge.beside([None, Some(X * 2.0)]);
+        let split = |r: f64| wedge.split([r, r], Section::Arc, 1e-6);
+        let over = |r: f64| {
+            let [_, foot] = wedge.contacts([r, r], Section::Arc).unwrap().feet;
+            foot.x - foot.y * 0.125
+        };
+        assert!(over(0.02) < 0.0 && split(0.02).is_some());
+        assert!(over(0.5) > 0.0 && split(0.5).is_none());
+    }
+
+    /// The other way: the line lies behind the wall where both leave V, and the wall turns away
+    /// over it. The feet are on two sides of it then, and the end is not split either.
+    #[test]
+    fn a_wall_that_turns_away_over_the_ridge_is_not_split() {
+        // the wall leaves along y about (-2, 0); the planes cross along x = -y / 8
+        let (n0, n1) = (Z + X + Y * 0.125, Z - X - Y * 0.125);
+        let wedge = Wedge::new([X, Y], Z, [n0, n1]).unwrap();
+        let wedge = wedge.beside([None, Some(X * -2.0)]);
+        for (r, crosses) in [(0.5, false), (2.0, true)] {
+            let [_, foot] = wedge.contacts([r, r], Section::Arc).unwrap().feet;
+            assert_eq!(foot.x + foot.y * 0.125 < 0.0, crosses, "{r}: {foot:?}");
+            assert!(wedge.split([r, r], Section::Arc, 1e-6).is_none(), "{r}");
+        }
+    }
+
+    /// Two cylinders, a chamfer beside one, and a ball too large for the cylinder it is in have no
+    /// closed form here.
+    #[test]
+    fn what_has_no_section_here_is_not_split() {
+        let wedge = square_ridge();
+        let round = Some(X * 3.0);
+        let arc = |w: Wedge, r: f64| w.contacts([r, r], Section::Arc).is_some();
+        assert!(arc(wedge.beside([None, round]), 0.5));
+        assert!(!arc(wedge.beside([Some(Y * 3.0), round]), 0.5));
+        assert!(!arc(wedge.beside([None, round]), 3.5));
+        let chamfer = wedge.beside([None, round]);
+        assert!(chamfer.contacts([0.5, 0.5], Section::Segment).is_none());
     }
 
     /// One end plane over both rays is neither, nor are two that agree within the tolerance.

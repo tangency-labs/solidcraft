@@ -780,6 +780,12 @@ chamfer; the same construction serves a blend that adds material and one that ta
 one of the planes does end both rails (a side edge in the other end face's plane), the End stays on
 that face.
 
+One side face of such a round may also be a cylinder that runs parallel to the edge. The section is
+the same all along the edge, so the ball's centre, at r from the plane and at R + r or R − r from
+the cylinder's axis, gives both rails' feet in closed form, and g_i is h_0 − h_1 at foot i. The line
+on which the two end planes cross meets the cylinder's circle at the vertex and at most once more.
+Where that is before the rail's foot, the end has more than two pieces and is not split here.
+
 **An End past a smooth edge.** Where a rail of the round crosses a smooth edge onto another
 surface before the End, the end is planned before the round is traced: every crossing and both
 rail ends are roots of scalar equations on the edges' curves, and the points where the end face

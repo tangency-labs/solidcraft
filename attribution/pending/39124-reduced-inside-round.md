@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/reduced-inside-round-0.73.0.sc` | SolidCraft | made for the test, not from anyone's model: two extruded sketches crossed, with a fillet that may be reduced on the inside edge between two of the flat walls, saved with SolidCraft 0.73.0 | MIT OR Apache-2.0 |
