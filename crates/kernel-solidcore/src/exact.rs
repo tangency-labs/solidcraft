@@ -37,7 +37,9 @@ pub fn exact_body(body: &Body) -> Result<ExactBody> {
     if body.is_mesh() {
         return Err(refused("a mesh body has no B-rep record"));
     }
-    exact_of(body.record())
+    let record = body.record();
+    body.record_failed("exact body")?;
+    exact_of(record)
 }
 
 /// A record as an exact body, each face and edge's id its record index.
