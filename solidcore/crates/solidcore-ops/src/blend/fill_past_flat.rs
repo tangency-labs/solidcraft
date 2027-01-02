@@ -3,21 +3,23 @@
 //! chamfers and measures what the concave chamfer's fill lacks past the earlier flat
 //! ([`solidcore::blend::fill_past_flat`]), and [`join`] adds it to the chamfered body. The fill
 //! of a round or chamfer that lacks a piece under a face rising beside its end
-//! ([`solidcore::blend::fill_up_rise`], tangency-labs/solidcraft#41953) is completed the same way.
+//! ([`solidcore::blend::fill_up_rise`], tangency-labs/solidcraft#41953) is completed the same way,
+//! and a convex one's piece there, left on the part, is cut off (#46616).
 //! This module holds the order of the steps; it computes no geometry of its own.
 
 use solidcore::blend::fill_past_flat::{self as past_flat, FillPastFlat};
-use solidcore::blend::fill_up_rise::{self as up_rise, FillUpRise};
+use solidcore::blend::fill_up_rise::{self as up_rise, Across, FillUpRise, SectionCurve};
+use solidcore::blend::wall_carried_down::edge_between;
 use solidcore::{EdgeId, SolidError, Vec3};
 
 use super::{blend_expect, done, tag_step_end_faces, take_step_end_faces, BlendOptions, Blended};
 use crate::body::make_tetrahedron;
 use crate::boolean::boolean_with;
-use crate::session::with_body;
+use crate::session::{read_body, with_body};
 use crate::sweep::{extrude, Curve, DraftCorner};
 use crate::{Body, BooleanOp, Error, PointClass, Result};
 
-/// What a blend's fill lacks.
+/// What a blend lacks.
 #[derive(Debug, Clone)]
 pub(super) enum Lack {
     /// Past an earlier flat.
@@ -29,8 +31,8 @@ pub(super) enum Lack {
 /// Which pieces [`plan`] looks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Sought {
-    /// Those of rounds: under a rising face.
-    Rounds,
+    /// Those of rounds so sized: under a rising face.
+    Rounds(Across),
     /// Those of equal chamfers: under a rising face and, where they meet in mitres, past an
     /// earlier flat.
     Chamfers {
@@ -40,7 +42,13 @@ pub(super) enum Sought {
 }
 
 impl Lack {
-    /// The points the blended body has on its boundary, and the one it has in open air.
+    /// Whether the piece is cut off the blended body, not joined on.
+    fn cut_off(&self) -> bool {
+        matches!(self, Self::UpRise(f) if f.cut_off)
+    }
+
+    /// The points the blended body has on its boundary, and the one it has in open air, or in its
+    /// material where the piece is cut off.
     fn probes(&self) -> (Vec<Vec3>, Vec3) {
         match self {
             Self::PastFlat(f) => (vec![f.on_floor, f.on_flat], f.inside),
@@ -52,7 +60,7 @@ impl Lack {
     fn piece(&self) -> Result<Option<Body>> {
         match self {
             Self::PastFlat(f) => make_tetrahedron(f.corners.map(a3)).map(Some),
-            Self::UpRise(f) => under_rise(f),
+            Self::UpRise(f) => under_rise(f, f.wedge),
         }
     }
 }
@@ -61,9 +69,9 @@ fn a3(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
 }
 
-/// The piece `f` measures: the blend's section along its edge, within the wedge between the
-/// end face's plane and the rising one's.
-fn under_rise(f: &FillUpRise) -> Result<Option<Body>> {
+/// The piece `f` measures: the blend's section along its edge, within `wedge`: the one between the
+/// end face's plane and the rising one's, or what lies below one of them.
+fn under_rise(f: &FillUpRise, wedge: [Vec3; 3]) -> Result<Option<Body>> {
     let prism = |sides: &[Curve], along: Vec3, length: f64| {
         extrude(sides, a3(along), length, 0.0, DraftCorner::Curvature, true)
     };
@@ -72,20 +80,51 @@ fn under_rise(f: &FillUpRise) -> Result<Option<Body>> {
         end: a3(q),
     };
     let [corner, one, two] = f.section;
-    let across = match f.arc {
-        Some(arc) => Curve::Arc {
+    let section = |across: Curve| {
+        let sides = [line(corner, one), across, line(two, corner)];
+        prism(&sides, f.along, f.length)
+    };
+    let blend = match f.curve {
+        SectionCurve::Smooth(size) => {
+            // what the round takes off a block wider than its contacts are far
+            let sides = f.block();
+            let next = sides.iter().cycle().skip(1);
+            let sides: Vec<Curve> = sides.iter().zip(next).map(|(&p, &q)| line(p, q)).collect();
+            let block = prism(&sides, f.along, f.length)?;
+            let rounded = block.copy()?;
+            let edge = read_body("blend_fill_past_flat", &rounded, |_, b| {
+                let (ends, near) = f.block_edge();
+                let edge = edge_between(b, ends, near)?;
+                Ok(edge.and_then(|e| b.edge_list().iter().position(|&o| o == e)))
+            })?;
+            let Some(edge) = edge else {
+                return Ok(None);
+            };
+            super::blend(
+                &rounded,
+                super::Blend::Curvature,
+                &[edge],
+                &[size],
+                &[],
+                super::Corners::Filled,
+            )?;
+            let taken = crate::boolean::boolean(block, rounded, BooleanOp::Subtract)?;
+            let Some(taken) = taken else {
+                return Ok(None);
+            };
+            taken
+        }
+        SectionCurve::Arc(arc) => section(Curve::Arc {
             center: a3(arc.centre),
             axis: a3(arc.axis),
             reference: a3(arc.reference),
             radius: arc.radius,
             start: 0.0,
             end: arc.end,
-        },
-        None => line(one, two),
+        })?,
+        SectionCurve::Chord => section(line(one, two))?,
     };
-    let section = [line(corner, one), across, line(two, corner)];
-    let blend = prism(&section, f.along, f.length)?;
-    let [p, q, r] = f.wedge;
+    let [p, q, r] = wedge;
     let wedge = prism(&[line(p, q), line(q, r), line(r, p)], f.crease, f.width)?;
     crate::boolean::boolean(blend, wedge, BooleanOp::Intersect)
 }
@@ -185,8 +224,11 @@ fn plan_on_copy(
         let picked: Option<Vec<EdgeId>> = edges.iter().map(|&i| all.get(i).copied()).collect();
         match picked {
             Some(picked) => {
-                let round = sought == Sought::Rounds;
-                let rises = match up_rise::plan(k, b, &picked, each, round) {
+                let across = match sought {
+                    Sought::Rounds(across) => across,
+                    Sought::Chamfers { .. } => Across::Chamfer,
+                };
+                let rises = match up_rise::plan(k, b, &picked, each, across) {
                     Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
                         return Err(e);
                     }
@@ -222,8 +264,9 @@ fn plan_on_copy(
     }))
 }
 
-/// The blended `body` with each of `fills` joined on that lies as planned (against the body
-/// where its probes are, open air between them) and whose join neither makes nor loses a solid,
+/// The blended `body` with each of `fills` joined on, or cut off, that lies as planned (against the
+/// body where its probes are, open air between them, or material) and that neither makes nor loses
+/// a solid,
 /// and `blended` with its faces' indices on
 /// the result, with those of a fill's own faces that carry a blend on and are not one with it
 /// after the join. `None`, `body` untouched, where that is none of them.
@@ -275,24 +318,91 @@ pub(super) fn join(
     }))
 }
 
-/// A copy of `body` with `fill` joined on; `None` where it does not lie as planned or its join
-/// makes or loses a solid.
+/// A copy of `body` with `fill` joined on or cut off; `None` where it does not lie as planned or
+/// that makes or loses a solid.
 ///
 /// # Errors
 /// The kernel's from the piece and the join.
 fn with_fill(body: &Body, fill: &Lack, options: BlendOptions) -> Result<Option<Body>> {
     let (on_boundary, inside) = fill.probes();
+    let mut flush = true;
     for p in on_boundary {
-        if body.classify_point(a3(p))? != PointClass::OnBoundary {
-            return Ok(None);
+        flush = flush && body.classify_point(a3(p))? == PointClass::OnBoundary;
+    }
+    let (there, op) = if fill.cut_off() {
+        (PointClass::Inside, BooleanOp::Subtract)
+    } else {
+        (PointClass::Outside, BooleanOp::Union)
+    };
+    if body.classify_point(a3(inside))? != there {
+        return Ok(None);
+    }
+    let failed = crate::session::failed_so_far();
+    for deep in [false, true] {
+        let changed = match fill {
+            _ if !deep && flush => match fill.piece() {
+                Ok(Some(piece)) => with_piece(body, fill, piece, op, options),
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            },
+            // a convex blend's end that stands level at the bend leaves no flush piece
+            Lack::UpRise(f) if deep => cut_below(body, fill, f, options),
+            _ => continue,
+        };
+        match changed {
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e);
+            }
+            Ok(Some(changed)) => return Ok(Some(changed)),
+            Ok(None) | Err(_) => crate::session::failure_back(failed.clone()),
         }
     }
-    if body.classify_point(a3(inside))? != PointClass::Outside {
-        return Ok(None);
-    }
-    let Some(piece) = fill.piece()? else {
+    Ok(None)
+}
+
+/// A copy of `body` with all of `f`'s section cut off below the rising face's plane, and below the
+/// end face's where anything is left of it there; `None` where `f` has no such cut, or it makes or
+/// loses a solid.
+///
+/// # Errors
+/// The kernel's from the pieces and the cuts.
+fn cut_below(
+    body: &Body,
+    fill: &Lack,
+    f: &FillUpRise,
+    options: BlendOptions,
+) -> Result<Option<Body>> {
+    let Some([rising, end]) = f.below else {
         return Ok(None);
     };
+    let (Some(under_rising), Some(under_end)) = (under_rise(f, rising)?, under_rise(f, end)?)
+    else {
+        return Ok(None);
+    };
+    let Some(cut) = with_piece(body, fill, under_rising, BooleanOp::Subtract, options)? else {
+        return Ok(None);
+    };
+    let left = crate::boolean::boolean(cut.copy()?, under_end.copy()?, BooleanOp::Intersect)?;
+    match left {
+        Some(left) if up_rise::anything_left(left.volume(1e-6)?, under_end.volume(1e-6)?) => {
+            with_piece(&cut, fill, under_end, BooleanOp::Subtract, options)
+        }
+        _ => Ok(Some(cut)),
+    }
+}
+
+/// A copy of `body` with `piece`, `fill`'s, joined on or cut off (`op`); `None` where that makes or
+/// loses a solid.
+///
+/// # Errors
+/// The kernel's from the join.
+fn with_piece(
+    body: &Body,
+    fill: &Lack,
+    piece: Body,
+    op: BooleanOp,
+    options: BlendOptions,
+) -> Result<Option<Body>> {
     let carried_on = with_body("blend_fill_past_flat", &piece, |k, b| {
         let on = match fill {
             Lack::PastFlat(f) => past_flat::on_chamfers(b, f)?,
@@ -307,7 +417,7 @@ fn with_fill(body: &Body, fill: &Lack, options: BlendOptions) -> Result<Option<B
         ))
     })??;
     tag_step_end_faces(&piece, &carried_on)?;
-    let joined = boolean_with(body.copy()?, piece, BooleanOp::Union, options.contract)?;
+    let joined = boolean_with(body.copy()?, piece, op, options.contract)?;
     Ok(match joined {
         Some(joined) if joined.solid_count()? == body.solid_count()? => Some(joined),
         _ => None,

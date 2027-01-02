@@ -1,0 +1,1 @@
+offset: a moved face beside a fillet or chamfer, of an outside edge or inside corner, that ends on two flat faces, one rising from the other within the blend's width, rebuilds that blend's end up to both of them (#46616)

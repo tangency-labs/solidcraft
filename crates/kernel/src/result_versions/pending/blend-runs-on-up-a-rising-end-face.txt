@@ -1,0 +1,1 @@
+blend: a fillet or chamfer of an outside edge or inside corner that ends on a flat face, with another flat face rising from it nearer than the blend is wide, is cut off or filled on up to that one too. It stopped on the first face carried on (#46616)

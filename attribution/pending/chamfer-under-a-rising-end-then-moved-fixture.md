@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/chamfer-under-a-rising-end-then-moved-0.80.0.sc` | SolidCraft | made for the test, not from anyone's model: a generated box cut by two sloped planes, one chamfer and an Offset Face, saved with SolidCraft 0.80.0 | MIT OR Apache-2.0 |

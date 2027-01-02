@@ -1237,16 +1237,19 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   the concave chamfer's rails and nothing else of the part comes near (`blend/fill_past_flat.rs`,
   #38112). An earlier flat too wide for that keeps both Ends as they are. Equal distances and the
   Mitre only.
-- **A concave blend whose end face stops at a rising one.** The End of a round or chamfer lies on
-  the end face E carried on as far as the rails need. Where E stops at an inside edge short of a
-  rail and a flat face Q rises from there (an arm's top, level beside the corner and then sloping
-  up), the fill ended on E's plane beside Q, an open ledge between them. What is missing is the
-  blend's own section, along the edge, between E's plane and Q's: the section's prism within the
-  wedge the two planes make. It is planned before the blends and joined on after them
-  (`blend/fill_up_rise.rs`, #41953), only between flat faces, where three edges meet at both ends
-  of E's edge with the wall, Q's own edge with the wall runs on past the rail, Q stands over E at
-  that contact and not at the other, and nothing else of the part comes near. A top that falls
-  away instead trims the fill without this. Constant radius or equal distances only.
+- **A blend whose end face stops at a rising one.** The End of a round or chamfer lies on the end
+  face E carried on as far as the rails need. Where E stops at an inside edge short of a rail and a
+  flat face Q rises from there (an arm's top, level beside the corner and then sloping up), a
+  concave blend's fill ended on E's plane beside Q, an open ledge between them, and a convex blend's
+  cut ended on E's plane inside the part, which kept what hung over it under Q. What is missing is
+  the blend's own section, along the edge, between E's plane and Q's:
+  the section's prism within the wedge the two planes make. It is planned before the blends and
+  joined on, or cut off, after them (`blend/fill_up_rise.rs`), only between flat faces, where three
+  edges meet at the edge's end and at the inside edge's, Q's own edge with the wall runs on past the
+  rail, and nothing else of the part comes near. Q stands over E at that contact alone, or at both,
+  where the inside edge runs from one wall to the other within the blend. A top that falls away
+  instead trims the blend without this. Constant rounds (by radius, by chord, curvature-continuous)
+  and equal distances only.
 - **A concave round's End on two flats.** An inside corner's edge whose walls' feet were chamfered
   ends on the two chamfers' flats, and its round leaves one wall onto one flat and the other wall
   onto the other. The End caps the round with one flat, extended, which rises towards the other

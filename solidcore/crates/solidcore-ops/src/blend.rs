@@ -79,6 +79,7 @@ use solidcore::blend::contact_crossings::{
 };
 use solidcore::blend::cut_apart::{only_cut_apart, strip_by_angle, takes_too_much};
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
+use solidcore::blend::fill_up_rise::Across;
 use solidcore::blend::fillet_exact::{BlendQuadric, QuadricKind};
 use solidcore::blend::fillet_executive::api::fillet_edges;
 use solidcore::blend::fillet_executive::p3::{
@@ -5721,20 +5722,21 @@ fn blend_impl_tried(
     // (not upstream, #38112) mitred equal chamfers of a corner whose third edge was chamfered
     // before: what the concave one's fill lacks past that earlier flat, planned on the body as
     // it is now and joined on once they are made ([`fill_past_flat`]); and (#41953) what the fill
-    // of a round or chamfer lacks under a face that rises beside its end. With such a fill both are
-    // made on a copy, installed at the end: a stop between them leaves `body` as it came in
+    // of a round or chamfer lacks under a face that rises beside its end, or a convex one leaves
+    // there (#46616). With such a piece both are made on a copy, installed at the end: a stop
+    // between them leaves `body` as it came in
     let sought = match kind {
-        Blend::Round => Some(fill_past_flat::Sought::Rounds),
-        Blend::Chamfer => Some(fill_past_flat::Sought::Chamfers {
+        Blend::Round => fill_past_flat::Sought::Rounds(Across::Round),
+        Blend::Chord => fill_past_flat::Sought::Rounds(Across::Chord),
+        Blend::Curvature => fill_past_flat::Sought::Rounds(Across::Curvature),
+        Blend::Chamfer => fill_past_flat::Sought::Chamfers {
             mitred: options.chamfer_corner == ChamferCorner::Mitre,
-        }),
-        _ => None,
+        },
     };
-    let past_flats = match sought {
-        Some(sought) if corners == Corners::Filled && setbacks.is_empty() => {
-            fill_past_flat::plan(body, order, edges, sizes, sought)?
-        }
-        _ => None,
+    let past_flats = if corners == Corners::Filled && setbacks.is_empty() {
+        fill_past_flat::plan(body, order, edges, sizes, sought)?
+    } else {
+        None
     };
     // (not upstream, #41764) constant rounds of an inside corner's edge that ends on two flats,
     // one at each wall's foot: what each round lacks between the flat it is made to end on and
