@@ -202,7 +202,7 @@ fn in_sketch_3d(s: &Session) -> std::result::Result<(), String> {
 /// picks the point of the curve that lies over it (the nearest, seen along the plane's normal),
 /// and [`solidcraft_sketch::Sketch::break_drawn_wire_over`] splits the curve there. The pieces are
 /// joined end to end, as curves drawn that way are. Returns the pieces' ids in order, the solve, and
-/// what to say of the features left on one piece (`cut_notes::notes`).
+/// what to say of the features left on one piece (`cut_notes::Watch::follow`).
 pub(super) fn break_drawn(s: &mut Session, p: &Value, cmd: &str, wire: &str, at: &[Vec2]) -> Result<(Vec<String>, Value, Vec<String>)> {
     let id = sketch_store::target(s, p, cmd)?;
     let world = s.world_state()?.sketch(id).map(|ss| ss.plane).ok_or_else(|| bad(cmd, "the sketch has no plane"))?;
@@ -212,15 +212,16 @@ pub(super) fn break_drawn(s: &mut Session, p: &Value, cmd: &str, wire: &str, at:
         x: solidcraft_doc::apply_vector(&inverse, world.x),
         y: solidcraft_doc::apply_vector(&inverse, world.y),
     };
+    let watch = cut_notes::Watch::of(s, Some(id));
     let ((pieces, notes), info) = edit(s, p, cmd, false, |sk, doc| {
         off_traces(doc, id, std::iter::once(wire), cmd)?;
-        let watch = cut_notes::watch(sk, doc, Some(id));
+        let before = watch.sketch(sk, doc);
         let w = sk.wire_index(wire).and_then(|i| sk.wires.get(i)).ok_or_else(|| bad(cmd, format!("unknown curve `{wire}`")))?;
         let plane = if w.space == WireSpace::Component { component } else { world };
         let pieces = sk.break_drawn_wire_over(wire, &plane, at).map_err(|e| bad(cmd, e.to_string()))?;
         join_in(sk, doc, id, &pieces)?;
         doc.follow_split_curve(id, wire, &pieces);
-        let notes = cut_notes::notes(doc, watch.as_ref(), sk, &[(wire.to_string(), pieces.clone())]);
+        let notes = watch.follow(doc, before.as_ref(), sk, &[(wire.to_string(), pieces.clone())]);
         Ok((pieces, notes))
     })?;
     Ok((pieces, info, notes))
@@ -244,9 +245,10 @@ fn wire_frame_for(s: &Session, id: u64, cmd: &str) -> Result<WireFrame> {
 pub(super) fn trim_drawn(s: &mut Session, p: &Value, cmd: &str, wire: &str, pick: WirePick) -> Result<(TrimOutcome, Value, Vec<String>)> {
     let id = sketch_store::target(s, p, cmd)?;
     let frame = wire_frame_for(s, id, cmd)?;
+    let watch = cut_notes::Watch::of(s, Some(id));
     let ((out, notes), info) = edit(s, p, cmd, false, |sk, doc| {
         off_traces(doc, id, std::iter::once(wire), cmd)?;
-        let watch = cut_notes::watch(sk, doc, Some(id));
+        let before = watch.sketch(sk, doc);
         let mut notes = Vec::new();
         let outcome = sk.trim_drawn_wire(wire, &frame, pick).map_err(|e| bad(cmd, e.to_string()))?;
         let out = match outcome {
@@ -259,13 +261,13 @@ pub(super) fn trim_drawn(s: &mut Session, p: &Value, cmd: &str, wire: &str, pick
                 let pieces = [kept.clone(), created];
                 join_in(sk, doc, id, &pieces)?;
                 doc.follow_split_curve(id, wire, &pieces);
-                notes = cut_notes::notes(doc, watch.as_ref(), sk, &[(wire.to_string(), pieces.to_vec())]);
+                notes = watch.follow(doc, before.as_ref(), sk, &[(wire.to_string(), pieces.to_vec())]);
                 TrimOutcome::Trimmed { trimmed: kept, offset_released: Vec::new(), follows: None }
             }
         };
-        doc.prune_model_params();
         Ok((out, notes))
     })?;
+    s.doc_mut().prune_model_params_without_users();
     Ok((out, info, notes))
 }
 
