@@ -2658,6 +2658,10 @@ pub enum FeatureKind {
         /// changes: only a loft made anew has it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         measured_ends: bool,
+        /// Connect consecutive sections with straight (degree-1, piecewise-linear) walls instead of
+        /// a smooth spline across 3 or more sections (`format/pending/loft-ruled.rs`). Off by default.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ruled: bool,
     },
     /// Sweep profiles along a chain of sketch curves, or along a chain of a body's edges.
     Sweep {

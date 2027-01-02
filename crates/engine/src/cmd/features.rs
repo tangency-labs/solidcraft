@@ -12225,6 +12225,18 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
         None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`keep_circle_starts` must be true or false"))?,
     };
+    let ruled = match p.get("ruled") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`ruled` must be true or false"))?,
+    };
+    if ruled {
+        if !rails.is_empty() || centerline.is_some() {
+            return Err(bad(cmd, "`ruled: true` cannot be used with `rails` or `centerline`"));
+        }
+        if continuity != [solidcraft_kernel::Continuity::G0; 2] || solidcraft_doc::LoftEndLeave::any_set(&leave) {
+            return Err(bad(cmd, "`ruled: true` requires g0 `continuity` and default `leave` ends"));
+        }
+    }
     Ok(FeatureKind::Loft {
         sections,
         operation,
@@ -12240,6 +12252,7 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
         rails_leaning: false,
         measured_spacing: true,
         measured_ends: true,
+        ruled,
     })
 }
 

@@ -18399,3 +18399,38 @@ fn a_face_given_by_name_among_picks_on_other_parts_keeps_its_place() {
     let id = made["feature"].as_u64().unwrap();
     assert_eq!(s.doc.feature(id).unwrap().face_names, want);
 }
+
+#[test]
+fn solid_loft_ruled_three_sections_has_exact_frustum_volume() {
+    let mut s = Session::default();
+    let mut square = |z: f64, half: f64, name: &str| -> u64 {
+        let plane = if z == 0.0 {
+            "XY"
+        } else {
+            run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": z, "name": name}));
+            name
+        };
+        let sk = run(&mut s, "sketch.create", json!({"plane": plane}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-half, -half], "p1": [half, half]}));
+        run(&mut s, "sketch.finish", json!({}));
+        sk
+    };
+    // Three uneven stations: 20x20 at z=0, 20x20 at z=10, 10x10 at z=50.
+    // Piecewise-linear (ruled) volume = 20*20*10 + 40/3 * (400 + 200 + 100) = 4000 + 9333.333... = 13333.333...
+    let s0 = square(0.0, 10.0, "Z0");
+    let s1 = square(10.0, 10.0, "Z10");
+    let s2 = square(50.0, 5.0, "Z50");
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": s0}, {"sketch": s1}, {"sketch": s2}], "ruled": true, "body_name": "Ruled"}));
+    let m = run(&mut s, "inspect.measure", json!({"body": "Ruled"}));
+    let vol = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    let expected = 4000.0 + (40.0 / 3.0) * (400.0 + 200.0 + 100.0);
+    assert!((vol - expected).abs() < 1e-2, "ruled volume {vol} != expected {expected}");
+    // Ruled with g1 continuity is refused cleanly.
+    let err = s
+        .execute(
+            "solid.loft",
+            &json!({"sections": [{"sketch": s0}, {"sketch": s1}, {"sketch": s2}], "ruled": true, "continuity": ["g1", "g0"], "operation": "new"}),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("ruled"), "{err}");
+}

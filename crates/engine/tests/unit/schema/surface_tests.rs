@@ -736,6 +736,7 @@ fn solid_loft_contract_describes_sections_guides_and_operations() {
             "participants",
             "rail_fit",
             "rails",
+            "ruled",
             "sections",
             "targets",
             "touching",

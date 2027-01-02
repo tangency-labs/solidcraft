@@ -83,7 +83,7 @@ pub(crate) use imp::{drop_path_onto_face, project_path_onto_face};
 
 pub(crate) use imp::{
     body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrude_loops, extrusion_sources,
-    face_section, loft, loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point,
+    face_section, loft, loft_centerline, loft_curves, loft_joined_end_frames, loft_joined_with, loft_many_rails, loft_sections_to_point,
     loft_sections_to_point_with_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve, path_runs,
     placed_at_path_start, project_onto_face, project_onto_face_with_turns, project_past_face, rail_curves, railed_skin, revolve, screw,
     screw_holds_axis, screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
@@ -92,7 +92,7 @@ pub(crate) use imp::{
 pub(crate) use imp::extrude_box;
 
 #[cfg(test)]
-pub(crate) use imp::{at_path_start, loft_joined_turns_back, loft_piece_by_piece};
+pub(crate) use imp::{at_path_start, loft_joined, loft_joined_turns_back, loft_piece_by_piece};
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
     cylinder_circle, extrusion_curves, loft_curves_of, name_extrusion, name_loft, name_loft_to_point, name_revolution, revolution_curves,
@@ -3931,6 +3931,7 @@ mod imp {
     /// (#16528); both at their default, it is the loft without them. `connected` says the
     /// sections' starts are a connector's points: the skin keeps them ([`loft_through`]).
     /// `options` as [`loft_through`] takes them.
+    #[cfg(test)]
     pub(crate) fn loft_joined(
         sections: &[(Plane, Vec<Piece>)],
         first: usize,
@@ -3939,7 +3940,22 @@ mod imp {
         connected: bool,
         options: solidcore_ops::sweep::LoftOptions,
     ) -> Result<Body> {
+        loft_joined_with(sections, first, leaves, ends, connected, options, false)
+    }
+
+    /// [`loft_joined`] with optional `ruled: true` (degree 1, piecewise-linear walls between
+    /// consecutive sections even when there are 3 or more sections).
+    pub(crate) fn loft_joined_with(
+        sections: &[(Plane, Vec<Piece>)],
+        first: usize,
+        leaves: [solidcore_ops::sweep::LoftLeave; 2],
+        ends: [solidcore_ops::sweep::LoftEnd; 2],
+        connected: bool,
+        options: solidcore_ops::sweep::LoftOptions,
+        ruled: bool,
+    ) -> Result<Body> {
         let (curves, degree) = joined_skin(sections)?;
+        let degree = if ruled { 1 } else { degree };
         loft_through(sections, first, &curves, degree, (leaves, ends), connected, matched_turns(options))
     }
 
