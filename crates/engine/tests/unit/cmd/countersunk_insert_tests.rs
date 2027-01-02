@@ -93,3 +93,81 @@ fn a_cap_screw_picked_on_a_countersink_keeps_its_seat() {
     assert!(((lo[0] + hi[0]) / 2.0 - 50.0).abs() < 0.05 && ((lo[1] + hi[1]) / 2.0 - 20.0).abs() < 0.05, "{lo:?} {hi:?}");
     assert!((lo[2] + 20.0).abs() < 0.02 && (hi[2] - 18.0).abs() < 0.02, "{lo:?} {hi:?}");
 }
+
+/// A 60 x 30 x 20 plate with a through hole of Ø6.6 at (20, 15) that opens out at both ends, by a
+/// 3 mm Chamfer or by a Ø12.6 x 90° countersink on top and on the far side. Either way each end has
+/// a 45° cone from the bore's r = 3.3 to r = 3.3 + 3 = 6.3: from z = 17 up to the face at z = 20 on
+/// top, from z = 3 down to the face at z = 0 underneath.
+fn opened_plate(chamfer: bool) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 20, "body_name": "Plate"}));
+    if chamfer {
+        run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 6.6}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[23.3, 15, 20], [23.3, 15, 0]], "distance": 3}));
+    } else {
+        let far = json!({"type": "countersink", "cs_diameter": 12.6, "cs_angle": 90});
+        run(
+            &mut s,
+            "solid.hole",
+            json!({"position": [20, 15, 20], "diameter": 6.6, "type": "countersink", "cs_diameter": 12.6, "cs_angle": 90, "far": far}),
+        );
+    }
+    s
+}
+
+/// An M6 cap screw (head Ø10 x 6, 16 long) or nut (5.2 thick, its flat face r = 10/√3 - 1.2 = 4.57)
+/// is narrower than the cone's outer rim (r = 6.3), so it cannot rest on the face around it. A point
+/// anywhere up the cone, at either end of the hole, seats it on that rim's centre, facing out of the
+/// hole: on top a head from z = 20 to 26 with its shank down to 20 - 16 = 4, a nut from 20 to 25.2.
+/// A point nearer the bore turned it over into the hole, and a point on the rim itself stood it on
+/// the face beside the hole. The bore's own rim (0) is a pick on the bore's wall, as before: the
+/// part stands on the cone's foot, z = 17 on top or z = 3 underneath.
+#[test]
+fn a_cap_screw_or_nut_picked_anywhere_on_a_cone_sits_on_its_outer_rim_facing_out() {
+    // From the narrow rim (0) to the outer one (1), off the cone's seam: (0.6, 0.8) is a unit radial.
+    let point = |top: bool, t: f64| {
+        let r = 3.3 + 3.0 * t;
+        [20.0 + 0.6 * r, 15.0 + 0.8 * r, if top { 17.0 + 3.0 * t } else { 3.0 - 3.0 * t }]
+    };
+    for chamfer in [true, false] {
+        let base = opened_plate(chamfer);
+        // How far each part reaches out of its seat, and into the hole.
+        for (family, out, into) in [("socket_head_cap_screw", 6.0, 16.0), ("hex_nut", 5.2, 0.0)] {
+            for (top, way, face, foot) in [(true, 1.0, 20.0, 17.0), (false, -1.0, 0.0, 3.0)] {
+                for t in [0.0, 0.1, 0.3, 0.499, 0.5, 0.501, 0.7, 0.9, 1.0] {
+                    let mut s = base.scratch();
+                    let at = point(top, t);
+                    let r = run(&mut s, "parts.insert", json!({"family": family, "size": "M6", "at": at, "name": "Part"}));
+                    let (lo, hi) = bounds(&s, "Part");
+                    let what = format!("{family} at {t} of the cone, top {top}, chamfer {chamfer}: {r} {lo:?} {hi:?}");
+                    let z = r["directions"][0][2].as_f64().unwrap();
+                    assert!((z - way).abs() < 1e-9, "faces out of the hole: {what}");
+                    let seat = if t == 0.0 { foot } else { face };
+                    let (low, high) = if top { (seat - into, seat + out) } else { (seat - out, seat + into) };
+                    assert!(((lo[0] + hi[0]) / 2.0 - 20.0).abs() < 0.05 && ((lo[1] + hi[1]) / 2.0 - 15.0).abs() < 0.05, "on the axis: {what}");
+                    assert!((lo[2] - low).abs() < 0.02 && (hi[2] - high).abs() < 0.02, "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// One hole named twice in one `at` list, on a cone and on the bore's wall at that end, takes one
+/// part either way round: the seat on the cone's outer rim holds the cone's own stretch of the
+/// axis, which meets the bore's. The cones at the two ends of the hole, with the bore between them,
+/// take one part each.
+#[test]
+fn a_hole_named_on_its_cone_and_on_its_bore_takes_one_part_and_each_end_its_own() {
+    // Halfway up each cone (r = 4.8), and on the bore (r = 3.3) at z = 12 and z = 5, off the seams.
+    let (top, bottom) = ([22.88, 18.84, 18.5], [22.88, 18.84, 1.5]);
+    let (bore_high, bore_low) = ([21.98, 17.64, 12.0], [21.98, 17.64, 5.0]);
+    for chamfer in [true, false] {
+        let base = opened_plate(chamfer);
+        for (at, parts) in [(vec![top, bore_high], 1), (vec![bore_high, top], 1), (vec![bottom, bore_low], 1), (vec![top, bottom], 2)] {
+            let mut s = base.scratch();
+            let r = run(&mut s, "parts.insert", json!({"family": "hex_nut", "size": "M6", "at": at, "name": "Nut"}));
+            let placed = r["occurrences"].as_array().map_or(0, Vec::len);
+            assert_eq!(placed, parts, "{at:?}, chamfer {chamfer}: {r}");
+        }
+    }
+}

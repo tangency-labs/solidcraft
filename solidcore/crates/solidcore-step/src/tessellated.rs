@@ -20,6 +20,9 @@ use crate::topology;
 // Bound allocations and mesh repair work independently of the exchange parser's text limit.
 const MAX_VERTICES: usize = 1_000_000;
 const MAX_TRIANGLES: usize = 2_000_000;
+/// The triangles a file's solids and shells may take from faces that another one before them lists
+/// too: each keeps a mesh of its own, so these come on top of what the file holds.
+const MAX_SHARED_TRIANGLES: usize = 20_000_000;
 
 /// The triangles of one tessellated item.
 #[derive(Clone, Debug, Default)]
@@ -31,6 +34,15 @@ pub struct Tessellation {
     pub triangles: Vec<[u32; 3]>,
     /// The faces left out of a solid or a shell, each with its entity id and the reason.
     pub left_out: Vec<String>,
+}
+
+/// The tessellated solids and shells that only show an exact body ([`shown_exactly`]).
+#[derive(Clone, Debug, Default)]
+pub struct ShownExactly {
+    /// Each such item, with the bodies it shows.
+    pub items: HashMap<u64, Vec<u64>>,
+    /// Each body with its solid and shells, any of which may be the item it is read as.
+    pub bodies: HashMap<u64, Vec<u64>>,
 }
 
 /// Whether an entity name is a tessellated item (not its representation).
@@ -56,11 +68,11 @@ pub fn is_faced(e: &Entity) -> bool {
 
 /// Those of `tessellated` (solids and shells) that only show an exact body the file gives too:
 /// they, or every one of their faces, are linked to B-rep of the `listed` representation items.
-/// Each with those bodies and their shells, any of which may be the item a body is read as: where
-/// none of them gives a body, the triangles are all there is of the part.
-pub fn shown_exactly(ex: &Exchange, tessellated: &[u64], listed: impl Iterator<Item = u64>) -> Vec<(u64, Vec<u64>)> {
+/// Each with those bodies: where none of them gives a body, the triangles are all there is of the
+/// part.
+pub fn shown_exactly(ex: &Exchange, tessellated: &[u64], listed: impl Iterator<Item = u64>) -> ShownExactly {
     if tessellated.is_empty() {
-        return Vec::new();
+        return ShownExactly::default();
     }
     // The listed body each solid, shell and face is of, and each body's solid and shells.
     let mut body_of: HashMap<u64, u64> = HashMap::new();
@@ -86,16 +98,56 @@ pub fn shown_exactly(ex: &Exchange, tessellated: &[u64], listed: impl Iterator<I
     let linked = |e: &Entity, at: usize| e.params().get(at).and_then(Param::as_ref_id).and_then(|id| body_of.get(&id).copied());
     let shows = |e: &Entity| -> Option<Vec<u64>> {
         if let Some(body) = linked(e, 2) {
-            return bodies.get(&body).cloned();
+            return Some(vec![body]);
         }
         // A face without a link is shown by nothing else, so the whole item comes in for it.
         let pieces = e.params().get(1).and_then(Param::as_list).unwrap_or_default().iter().map(|p| p.as_ref_id().and_then(|id| ex.get(id)));
         let faces = pieces.filter(|f| f.is_none_or(|f| !(f.name().ends_with("_EDGE") || f.name().ends_with("_VERTEX"))));
         let of: Option<HashSet<u64>> = faces.map(|f| linked(f?, 4)).collect();
-        let shown: Vec<u64> = of?.iter().filter_map(|body| bodies.get(body)).flatten().copied().collect();
-        (!shown.is_empty()).then_some(shown)
+        of.filter(|of| !of.is_empty()).map(|of| of.into_iter().collect())
     };
-    tessellated.iter().filter_map(|id| Some((*id, shows(ex.get(*id)?)?))).collect()
+    let items = tessellated.iter().filter_map(|id| Some((*id, shows(ex.get(*id)?)?))).collect();
+    ShownExactly { items, bodies }
+}
+
+/// Those of `tessellated` (solids and shells, in this order) left out because the faces they share
+/// with one before them come to more than [`MAX_SHARED_TRIANGLES`] in the file.
+pub fn shared_too_often(ex: &Exchange, tessellated: &[u64]) -> Vec<u64> {
+    shared_beyond(ex, tessellated, MAX_SHARED_TRIANGLES)
+}
+
+fn shared_beyond(ex: &Exchange, tessellated: &[u64], limit: usize) -> Vec<u64> {
+    let mut triangles: HashMap<u64, usize> = HashMap::new();
+    let (mut total, mut out) = (0usize, Vec::new());
+    for &id in tessellated {
+        let faces = ex.get(id).and_then(|e| e.params().get(1)).and_then(Param::as_list).unwrap_or_default();
+        let faces: HashSet<u64> = faces.iter().filter_map(Param::as_ref_id).collect();
+        let again = faces.iter().filter_map(|face| triangles.get(face)).fold(0, |n: usize, face| n.saturating_add(*face));
+        if again > 0 && total.saturating_add(again) > limit {
+            out.push(id);
+            continue;
+        }
+        total = total.saturating_add(again);
+        for face in faces {
+            triangles.entry(face).or_insert_with(|| ex.get(face).map_or(0, triangles_of));
+        }
+    }
+    out
+}
+
+/// How many triangles tessellated face `e` lists.
+fn triangles_of(e: &Entity) -> usize {
+    let listed = |at: usize| e.params().get(at).and_then(Param::as_list).unwrap_or_default();
+    match e.name() {
+        "TRIANGULATED_FACE" => listed(6).len(),
+        "COMPLEX_TRIANGULATED_FACE" => run_triangles(listed(6), listed(7)),
+        _ => 0,
+    }
+}
+
+/// How many triangles strips and fans hold: one for each point after the first two.
+fn run_triangles(strips: &[Param], fans: &[Param]) -> usize {
+    strips.iter().chain(fans).map(|run| run.as_list().map_or(0, |r| r.len().saturating_sub(2))).fold(0, usize::saturating_add)
 }
 
 /// The triangles of tessellated item `id`, its coordinates in file units scaled by `len`
@@ -239,8 +291,7 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         let fans = list(p.get(at.saturating_add(2)))?;
-        let triangles = first.iter().chain(fans).map(|run| run.as_list().map_or(0, |r| r.len().saturating_sub(2)));
-        self.room_for(triangles.fold(0, usize::saturating_add))?;
+        self.room_for(run_triangles(first, fans))?;
         for strip in first {
             self.run(&corners, strip, false)?;
         }
