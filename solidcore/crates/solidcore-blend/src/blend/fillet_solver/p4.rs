@@ -5648,6 +5648,19 @@ fn seated_foot(
 }
 
 impl<'b> IntersectorSolver<'b> {
+    /// Whether the round's skin is the exact touch circles of its balls.
+    fn skins_touch_circles(&self) -> bool {
+        let exact_circles = matches!(
+            self.ops.solver().fillet_surface_generator(),
+            Some(crate::blend::fillet_solver::p1::FilletSurfaceGenerator::Circular(g))
+                if !g.approximate_arcs && !g.mirror
+        );
+        // (a round square to its edge is the circles in the stations' planes: no ball's
+        // touch circle to hold the skin to)
+        exact_circles
+            && self.ops.round_section() == crate::blend::fillet_law::RoundSection::RollingBall
+    }
+
     /// The solver `ops` as an `SmFilletIntersector` over the trace surfaces `trace`
     /// (copies of the solver's offset surfaces) uses it; the trace surfaces take the
     /// solver's current offset distances first. Used by the other solvers that run a
@@ -6006,16 +6019,13 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
     }
 
     fn skins_varying_balls(&self) -> Result<bool> {
-        let exact_circles = matches!(
-            self.ops.solver().fillet_surface_generator(),
-            Some(crate::blend::fillet_solver::p1::FilletSurfaceGenerator::Circular(g))
-                if !g.approximate_arcs && !g.mirror
-        );
-        // (a round square to its edge is the circles in the stations' planes: no ball's
-        // touch circle to hold the skin to)
-        Ok(exact_circles
-            && self.ops.solver_type()?.ball_radius_varies()
-            && self.ops.round_section() == crate::blend::fillet_law::RoundSection::RollingBall)
+        Ok(self.skins_touch_circles() && self.ops.solver_type()?.ball_radius_varies())
+    }
+
+    fn refines_ride(&self) -> Result<bool> {
+        Ok(self.skins_touch_circles()
+            && !self.ops.solver_type()?.ball_radius_varies()
+            && crate::blend::ride_to_point::riding_side(self.ops.solver()).is_some())
     }
 
     fn set_fillet_surface(

@@ -1,0 +1,1 @@
+blend: A round that ends where a steep slope beside its edge narrows to a point builds at sizes that were refused. The piece of such a round next to the point follows its ball more closely, so its volume can move by a few millionths (#45191).
