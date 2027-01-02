@@ -1,0 +1,1 @@
+offset: a chamfer held at every station and put back after a face move or offset is no longer refused, or built with one offset instead, for want of room where the two faces beside its edge meet again in another corner further on (blend-chamfer-room-in-its-own-corner); the offset put-back shares the crate (#38782)

@@ -9,12 +9,23 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::blend::fillet_executive::session::chains_sized_by_an_edge;
 use crate::math::det;
 
 /// The most candidates [`largest_that_fits`] builds by default: enough to bisect the grid of up
 /// to 10,000 sizes (14), with room for the estimates and the exploration below a failed first
 /// midpoint.
 pub const FIT_CANDIDATES: usize = 22;
+
+/// (not upstream, solidcraft#38782) The most candidates [`largest_that_fits`] builds, a size built
+/// among them, where one was a chamfer beside a curved face made by the size of its own edges
+/// ([`chains_sized_by_an_edge`]). The last hundredth below the largest that fits, and the sizes just
+/// past it, take up to sixty times as long there as the first candidate, so the search ends well
+/// before it and names a rougher size.
+pub const HELD_CANDIDATES: usize = 3;
+
+/// The most it then builds where none of them does: those further down are the cheap ones.
+pub const HELD_CANDIDATES_REFUSED: usize = 6;
 
 /// How many sizes [`largest_that_fits_beside`] tries past one that failed as an operation before
 /// it settles under it: those of [`past_a_failure`], then the widest one there is to try.
@@ -164,7 +175,9 @@ fn past_a_failure(failed: u64, refused: &BTreeMap<u64, bool>, end: u64) -> Optio
 /// The other way round, a narrow band can fail between sizes that build:
 /// [`largest_that_fits_beside`] looks past one.
 ///
-/// The budget is `budget` candidates and nothing else. It reads no clock: a time limit would
+/// The budget is `budget` candidates, or fewer for a chamfer made by the size of its own edges
+/// ([`HELD_CANDIDATES`]: the size found is then one that builds, not the largest on the grid), and
+/// nothing else. It reads no clock: a time limit would
 /// make the size depend on how fast the computer is and how busy it is, and a model that keeps
 /// the reduced size would change with it.
 ///
@@ -302,7 +315,16 @@ pub fn largest_that_serves_beside<B, E>(
     let (mut led, mut tried) = (0, 0);
     let mut failed_hint = false;
     let last = u32::try_from(budget.saturating_sub(1)).unwrap_or(u32::MAX);
+    let by_an_edge = chains_sized_by_an_edge();
     while tried < budget {
+        let few = if best.is_some() {
+            HELD_CANDIDATES
+        } else {
+            HELD_CANDIDATES_REFUSED
+        };
+        if tried >= few && chains_sized_by_an_edge() != by_an_edge {
+            break;
+        }
         let past = if hi - lo > 1 {
             None
         } else {

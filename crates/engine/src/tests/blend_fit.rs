@@ -3496,6 +3496,47 @@ fn a_chamfer_into_a_slanted_rounded_end_saved_too_big_by_0_69_0_is_said_and_rebu
     assert!((got - want).abs() < 1e-5, "{got}, not {want}");
 }
 
+/// `chamfer-beside-an-arc-top-0.70.0.sc` was saved by SolidCraft 0.70.0 (#37207): a bar 60 long and
+/// 16 wide, 8 high at its sides, its top an arc across it that rises 1.5 to the middle, its square
+/// end's top edge rounded 2, and the straight top edge beside the arc chamfered 0.2, running on
+/// round the end. 0.70.0 took the offset the end's upright edge needs all along it, 53 % too little
+/// along the top, and cut 0.670 mm3 in all. Opened now, the bar is said to have come out differently
+/// and is kept as saved; Undo shows the rebuilt one.
+///
+/// Its chamfer takes about 1.263, each part worked out from the arc's radius of 22.083: 0.018704 by
+/// the mm of the top (the triangle between the edge, 111.2 degrees, and the feet, and the sliver of
+/// the arc over its chord) for 58, 0.02 by the mm of the upright for 5.838, and between those for
+/// the 3.272 round the end, less a thirtieth for its bend. Beside the arc it may be 0.7 % off
+/// (`a_chamfer_beside_an_arc_top_has_its_size_round_a_square_end_or_is_refused` in the kernel).
+#[test]
+fn a_chamfer_beside_an_arc_top_saved_too_small_by_0_70_0_is_said_and_rebuilds_to_size() {
+    let mut plain = Session::default();
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "YZ", "name": "Section"})),
+        ("sketch.line", json!({"points": [[-8, 8], [-8, 0], [8, 0], [8, 8]]})),
+        ("sketch.arc.three_point", json!({"start": [8, 8], "end": [-8, 8], "through": [0, 9.5]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "Section", "distance": 60, "operation": "new", "body_name": "Bar"})),
+        ("solid.fillet", json!({"edges": [[60, 0, 9.5]], "radius": 2, "body": "Bar"})),
+    ] {
+        run(&mut plain, command, params);
+    }
+    let unchamfered = volume(&mut plain);
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-beside-an-arc-top-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 8631.977303133104;
+    assert!((unchamfered - saved - 0.670).abs() < 1e-3, "0.70.0 cut {}", unchamfered - saved);
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as 0.70.0 saved it");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Bar came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as 0.70.0 saved it");
+    run(&mut s, "edit.undo", json!({}));
+    let taken = unchamfered - volume(&mut s);
+    assert!((taken - 1.263).abs() < 0.013, "the rebuilt chamfer takes {taken}");
+}
+
 /// The bar of #36730 with its end leaning `degrees`, rounded 2 along the top, and its straight top
 /// edge chamfered 0.4 on round the end, its top drawn as one spline or as a line and a spline.
 fn slanted_rounded_bar(degrees: f64, two_curves: bool) -> Session {

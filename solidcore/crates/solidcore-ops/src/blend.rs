@@ -18940,6 +18940,11 @@ fn chamfer_sides_impl_in(
     }
 }
 
+/// What [`held_or_one_offset`] says of a chamfer that failed held to its size.
+const HELD_TO_ITS_SIZE: &str =
+    "beside a curved face its size is held on into the next edge, where \
+     one offset for both edges would make it another size";
+
 /// A try of a chamfer whose bands held at every station by an angle are sampled, not proved
 /// (`Kernel::trying_size`): one with such a band builds to its end and is not kept.
 #[derive(Default)]
@@ -18977,7 +18982,9 @@ fn tried_first(body: &Body, once: impl Fn(Option<&Trial>) -> Result<()>) -> Resu
 /// or a closed rim whose walls meet in creases, where its bands do not close up (the foot of a
 /// loft from a circle to a polygon, solidcraft#38005).
 /// There the chamfer keeps main's offset, its setback varying with the wedge, rather than being
-/// refused. A cancellation, a fuel limit or a body changed meanwhile ends it at once.
+/// refused. Not where one offset would take a straight edge beside a curved face to another size
+/// than its two distances (#37207, #38782): that refusal stands. A cancellation, a fuel limit or a body
+/// changed meanwhile ends it at once.
 ///
 /// Before that, `attempt` runs once more with the seams cleared ([`with_seams_cleared`]): a
 /// cylinder's seam is only its parameterisation, and one that splits the chain or lies under its
@@ -19040,9 +19047,9 @@ fn held_or_one_offset_as_placed<T>(
     round_the_rim: impl Fn() -> Result<Option<T>>,
 ) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
-        chains_by_own_sections, noting_narrow_rims, open_chains_held_stationwise,
-        watching_traces_past_the_edge, with_corner_stations, with_open_chains_one_offset,
-        with_traces_ending_at_the_edge, without_own_sections,
+        chains_by_own_sections, chains_held_to_their_size, noting_narrow_rims,
+        open_chains_held_stationwise, watching_traces_past_the_edge, with_corner_stations,
+        with_open_chains_one_offset, with_traces_ending_at_the_edge, without_own_sections,
     };
     // a refused attempt's narrow widths are not the result's: each attempt keeps its own only
     // where it builds
@@ -19073,6 +19080,7 @@ fn held_or_one_offset_as_placed<T>(
         }
     };
     let before = open_chains_held_stationwise();
+    let to_size = chains_held_to_their_size();
     let again =
         || crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(attempt));
     let rim_chamfers = rim_chamfers();
@@ -19147,15 +19155,28 @@ fn held_or_one_offset_as_placed<T>(
     };
     let ((first, seam_to_clear), mut past_the_edge) =
         watching_traces_past_the_edge(|| watching_seams_to_clear(|| own_ends_first(&attempt)));
+    let stationwise = open_chains_held_stationwise() != before;
+    // (#38782) the chain keeps its size: one offset would build, at another size
+    let to_its_size = !stationwise && chains_held_to_their_size() != to_size;
     let refused = match first {
         Ok(built) => return Ok(built),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e);
         }
-        Err(e) if open_chains_held_stationwise() == before => return Err(e),
+        // a failed step's words alone do not say why one offset is no answer
+        Err(Error::BlendFailed {
+            class,
+            status,
+            phrase,
+        }) if to_its_size => Error::BlendFailed {
+            class,
+            status,
+            phrase: format!("{phrase}; {HELD_TO_ITS_SIZE}"),
+        },
+        Err(e) if !stationwise && !to_its_size => return Err(e),
         Err(e) => e,
     };
-    if seam_to_clear {
+    if seam_to_clear && !to_its_size {
         let (cleared, past) = watching_traces_past_the_edge(|| {
             crate::body::expecting_unchanged(body, edits, || own_ends_first(&cleared))
         });
@@ -19171,7 +19192,7 @@ fn held_or_one_offset_as_placed<T>(
     let note = crate::session::note();
     let code = crate::session::code_now();
     match crate::attempts::run_opt("ops.blend.chamfer_round_the_rim", || {
-        if rim_chamfers == RimChamfers::Never {
+        if to_its_size || rim_chamfers == RimChamfers::Never {
             return Ok(None);
         }
         crate::body::expecting_unchanged(body, edits, || noting_narrow_rims(&round_the_rim))
@@ -19185,11 +19206,15 @@ fn held_or_one_offset_as_placed<T>(
             crate::session::code_back(code);
         }
     }
-    // (solidcraft#41907) ended at the edge's end
+    // (solidcraft#41907) ended at the edge's end. That keeps the size, so it is also tried for a
+    // chain that keeps its own
     if past_the_edge && first_asked && !estimated_sizes() {
         if let Some(built) = ended(seam_to_clear)? {
             return Ok(built);
         }
+    }
+    if to_its_size {
+        return Err(refused);
     }
     // (solidcraft#39098) the setback held, with the corners solved from their own stations. One that
     // ends on another edge the same two faces meet along is refused: `again` is asked as before
@@ -19212,9 +19237,9 @@ fn held_or_one_offset_as_placed<T>(
     match refused {
         // a refusal as too large for its faces (the room checks of a chamfer held at every
         // station: its band's room, its ends' side edges) stands only where main's one offset
-        // is refused too: a size main builds is never refused here. Then the held chamfer's
-        // refusal, naming its own fit, is the answer. So for an angle past the other face
-        // somewhere along a round
+        // is refused too: a size main builds is never refused here, but where one offset
+        // makes it another size (above). Then the held chamfer's refusal, naming its own fit, is
+        // the answer. So for an angle past the other face somewhere along a round
         Error::TooLarge { .. } | Error::ChamferAngleTooLarge { .. } => match again() {
             Ok(built) => Ok(built),
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {

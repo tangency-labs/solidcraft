@@ -220,6 +220,7 @@ fn generator_round(
                 ang_tol_rad: 0.1,
                 law: None,
                 keeps_own_offset: false,
+                proof_work: None,
             }),
         )
         .unwrap()
@@ -522,6 +523,7 @@ fn a_revolved_torus_stays_the_torus() {
                 ang_tol_rad: 0.1,
                 law: None,
                 keeps_own_offset: false,
+                proof_work: None,
             }),
         )
         .unwrap()

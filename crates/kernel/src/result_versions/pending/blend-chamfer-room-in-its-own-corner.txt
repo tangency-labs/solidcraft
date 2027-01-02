@@ -1,0 +1,1 @@
+blend: a chamfer held at every station is no longer refused, or built with one offset instead, for want of room where the two faces beside its edge meet again in another corner further on (a round notch whose two upright edges end at different heights) (#38782)
