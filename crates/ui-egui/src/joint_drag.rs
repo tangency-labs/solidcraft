@@ -1,5 +1,7 @@
 //! Dragging a part that joints place moves it as far as its joints allow: the point grabbed goes
-//! toward the pointer in the plane through it that faces the view. Each frame solves the reach on
+//! as near the pointer on the screen as they let it, also where they move it at an angle to the
+//! view (#31869, `joint.reach`'s `along`); what they leave free along the view stays in the plane
+//! through the point that faces the view. Each frame solves the reach on
 //! the drag's own copy of the design and only shows it (`Session::drag_preview`); the release
 //! applies the last frame as one `joint.reach`, the drag's one undo step, and Escape leaves the
 //! design as it was (#6325). Where the parts' new places make slow features compute again (a cut
@@ -33,6 +35,7 @@
 //! the pivot and the point, and a grab near the pivot would turn it far for a small move.
 
 use cad_geom::det::DetMath;
+use cad_geom::sight_line::Sight;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -167,6 +170,10 @@ impl std::fmt::Debug for Checked {
 struct Aim {
     to: Vec3,
     z: Option<Vec3>,
+    /// The way the view looks through the pointer (world): the part follows the pointer on the
+    /// screen, however far it goes along this (#31869). `None` for a part turning about a pivot,
+    /// and for the release, which asks for the very point the last frame showed.
+    along: Option<Sight>,
 }
 
 /// The point a part turns about, in the world, and the least radius a pointer's move turns it
@@ -290,7 +297,7 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
         // The joints of a linked subassembly's copies are not the design's, so the active
         // component is kept by the scope: the part's own subassembly is inside it.
         let scope = if bound.is_some() { joints::ReachScope::Subassembly } else { crate::drag_scope::reach_scope(app) };
-        let probe = joints::Reach { occurrence, path: path.clone(), point: local, to: at, axis: None, joints: None, scope };
+        let probe = joints::Reach { occurrence, path: path.clone(), point: local, to: at, axis: None, joints: None, scope, along: None };
         if bound.is_some() && !can_reach(app, &probe) {
             return false;
         }
@@ -377,7 +384,7 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let bound = bound.map(|b| b.joints);
     // Where no joint inside the active component moves the part, no drag begins: the status line
     // says what holds it (`occurrence_drag::refuse`).
-    let probe = joints::Reach { occurrence, path: Vec::new(), point: local, to: pointer, axis: None, joints: bound.clone(), scope };
+    let probe = joints::Reach { occurrence, path: Vec::new(), point: local, to: pointer, axis: None, joints: bound.clone(), scope, along: None };
     if bound.is_some() && !can_reach(app, &probe) {
         return false;
     }
@@ -491,10 +498,10 @@ fn moves(design: &Document, pose: &Document) -> BTreeMap<u64, Mat> {
 /// pointer's move across the line from the pivot as a turn on a sphere about it, on from the turn
 /// the last frame stopped short of ([`Drag::ahead`]) if it did. `None` when the pointer's move
 /// turns nothing and no turn is left to reach.
-fn aim(d: &Drag, world: &Mat, target: Vec3) -> Option<Aim> {
-    let Some(pv) = d.pivot else { return Some(Aim { to: target, z: None }) };
+fn aim(d: &Drag, world: &Mat, target: Vec3, along: Option<Sight>) -> Option<Aim> {
+    let Some(pv) = d.pivot else { return Some(Aim { to: target, z: None, along }) };
     let (grabbed, axis) = match d.ahead {
-        Some(Aim { to, z: Some(z) }) => (to, z),
+        Some(Aim { to, z: Some(z), .. }) => (to, z),
         _ => (apply_point(world, d.local), apply_vector(world, Vec3::Z)),
     };
     let turn = || {
@@ -505,7 +512,7 @@ fn aim(d: &Drag, world: &Mat, target: Vec3) -> Option<Aim> {
         let angle = across.len() / arm.len().max(pv.radius);
         let k = out.cross(across).normalized().filter(|_| angle.is_finite() && angle > 0.0)?;
         let z = turned(axis, k, angle).normalized()?;
-        Some(Aim { to: pv.at + turned(arm, k, angle), z: Some(z) })
+        Some(Aim { to: pv.at + turned(arm, k, angle), z: Some(z), along: None })
     };
     turn().or(d.ahead)
 }
@@ -548,6 +555,13 @@ fn reach_params(occurrence: u64, path: &[u64], at: Vec3, aim: Aim, (scope, only)
     }
     if let Some(z) = aim.z {
         params["z"] = json!([z.x, z.y, z.z]);
+    }
+    if let Some(v) = aim.along {
+        params["along"] = json!([v.dir.x, v.dir.y, v.dir.z]);
+        if let Some(eye) = v.eye {
+            params["eye_distance"] = json!(eye);
+            params["view_axis"] = json!([v.axis.x, v.axis.y, v.axis.z]);
+        }
     }
     params
 }
@@ -609,7 +623,7 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         // for the pointer's point less the shift between the design's placement and the shown one
         // (#25873). A part that only turns about a pivot aims in the design's own space already,
         // its pointer's move a difference the shift leaves alone.
-        let mut reach = target;
+        let (mut reach, mut along) = (target, Sight::from_eye(o, dir, -proj.cam.back(), target, proj.cam.fov > 0.0));
         if d.pivot.is_none() && matches!(d.frames, Frames::Applied { .. }) && !app.session.pending_moves.is_empty() {
             let shown = world_of(&app.session.placed_document(), d.occurrence, &d.shown_path);
             let design_shown = world_of(frame_doc, d.occurrence, &d.shown_path);
@@ -617,8 +631,9 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         }
         if let Some(to_solve) = shown_to_solve(frame_doc, d.occurrence, &d.path, &d.shown_path) {
             reach = apply_point(&to_solve, reach);
+            along = along.and_then(|v| v.turned(|u| apply_vector(&to_solve, u)));
         }
-        let aimed = aim(&d, &world, reach);
+        let aimed = aim(&d, &world, reach, along);
         if d.pivot.is_some() {
             d.pointer = reach;
         }
@@ -725,8 +740,16 @@ fn show(
     aim: Aim,
 ) -> Vec<ExpressionStop> {
     let start = values(&sh.pose);
-    let axis = aim.z.map(|z| (Vec3::Z, z));
-    let reach = joints::Reach { occurrence, path: path.to_vec(), point: local, to: aim.to, axis, joints: only.cloned(), scope };
+    let reach = joints::Reach {
+        occurrence,
+        path: path.to_vec(),
+        point: local,
+        to: aim.to,
+        axis: aim.z.map(|z| (Vec3::Z, z)),
+        joints: only.cloned(),
+        scope,
+        along: aim.along,
+    };
     // A reach that can't move (a limit, a loop) leaves the pose where it was.
     let reached = solidcraft_engine::cmd::reach_preview(&mut sh.pose, &app.session.model.state(), &reach, &mut sh.carry);
     let kept = reached.as_ref().map(|r| solidcraft_engine::cmd::kept_by_expressions(&sh.pose, r)).unwrap_or_default();
@@ -825,7 +848,7 @@ pub fn end(app: &mut SolveApp) {
     };
     let Some((_, aim)) = sh.last else { return };
     let shown = world_of(&sh.pose, d.occurrence, &d.path);
-    let there = Aim { to: apply_point(&shown, d.local), z: aim.z.and_then(|_| apply_vector(&shown, Vec3::Z).normalized()) };
+    let there = Aim { to: apply_point(&shown, d.local), z: aim.z.and_then(|_| apply_vector(&shown, Vec3::Z).normalized()), along: None };
     let mut params = reach_params(d.occurrence, &d.path, at, there, (d.scope, d.joints.as_ref()));
     let from = solidcraft_engine::cmd::reach_from(&sh.design, &values(&sh.pose));
     if from.as_array().is_some_and(|f| !f.is_empty()) {
@@ -1410,6 +1433,151 @@ mod tests {
         assert!(arm_at(&h, end).dist(end) < 1e-9, "{:?}", arm_at(&h, end));
     }
 
+    /// #31869: in perspective a part goes where its rail shows nearest to the pointer. This rail rises
+    /// toward the eye and shows as a level line from the top, so a pointer that moves straight up from
+    /// the part leaves it where it is. By the distance from the pointer's line in space, which shrinks
+    /// toward the eye, the part slid 12 mm up its rail.
+    #[test]
+    fn a_part_in_perspective_goes_where_its_rail_shows_nearest_the_pointer() {
+        let grabbed = Vec3::new(0.0, 0.0, 15.0);
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        for (name, corner, size) in [("Base", [-60, -60, 0], [120, 120, 5]), ("Arm", [-5, -5, 5], [10, 10, 10])] {
+            run(&mut h, "component.activate", json!({"component": "root"}));
+            run(&mut h, "component.create", json!({"name": name}));
+            run(&mut h, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner}));
+        }
+        run(&mut h, "component.activate", json!({"component": "root"}));
+        run(&mut h, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+        let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 5], "z": [1, 0, 1]});
+        run(&mut h, "joint.create", json!({"type": "slider", "a": at("Base"), "b": at("Arm"), "flip": true, "name": "Rail"}));
+        run(&mut h, "assemble.begin", json!({}));
+        h.call("ui.view", json!({"view": "top"}));
+        h.app.cam.distance = 300.0;
+        h.app.cam.target = Vec3::ZERO;
+        (h.app.ui.auto_ortho_faces, h.app.ui.perspective) = (false, true);
+        h.frames(3);
+        assert!(h.app.view_fov() > 0.0, "the view is in perspective");
+        let (from, up) = (screen(&mut h, grabbed), screen(&mut h, Vec3::new(0.0, 60.0, 15.0)));
+        press_and_move(&mut h, from, up);
+        assert!(h.app.viewport.joint_drag.is_some(), "a joint drag");
+        release(&mut h, up);
+        assert!(arm_at(&h, grabbed).dist(grabbed) < 0.5, "straight up: {:?}", arm_at(&h, grabbed));
+        // Along the rail it follows, larger as it comes nearer.
+        let there = grabbed + Vec3::new(20.0, 0.0, 20.0);
+        let (from, to) = (screen(&mut h, grabbed), screen(&mut h, there));
+        press_and_move(&mut h, from, to);
+        release(&mut h, to);
+        assert!(arm_at(&h, grabbed).dist(there) < 0.5, "along the rail: {:?}", arm_at(&h, grabbed));
+    }
+
+    /// Away from the middle of a wide view a part goes where its rail shows nearest to the pointer as well. The
+    /// view looks straight down, so a rail along X shows as a level line, and the nearest place on it is the one
+    /// right above or below the pointer. Measured square to the pointer's own line, the part stopped over 10 mm
+    /// short of that (#45464 review).
+    #[test]
+    fn a_part_away_from_the_middle_of_the_view_goes_where_it_shows_nearest_the_pointer() {
+        let grabbed = Vec3::new(0.0, 0.0, 15.0);
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        for (name, corner, size) in [("Base", [-60, -60, 0], [120, 120, 5]), ("Arm", [-5, -5, 5], [10, 10, 10])] {
+            run(&mut h, "component.activate", json!({"component": "root"}));
+            run(&mut h, "component.create", json!({"name": name}));
+            run(&mut h, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner}));
+        }
+        run(&mut h, "component.activate", json!({"component": "root"}));
+        run(&mut h, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+        let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 5], "z": [1, 0, 0]});
+        run(&mut h, "joint.create", json!({"type": "slider", "a": at("Base"), "b": at("Arm"), "flip": true, "name": "Rail"}));
+        run(&mut h, "assemble.begin", json!({}));
+        h.app.preferences.perspective_fov = 85_f64.to_radians();
+        h.call("ui.view", json!({"view": "top"}));
+        h.app.cam.distance = 150.0;
+        h.app.cam.target = Vec3::new(80.0, 60.0, 0.0);
+        (h.app.ui.auto_ortho_faces, h.app.ui.perspective) = (false, true);
+        h.frames(3);
+        assert!(h.app.view_fov() > 1.4, "a wide perspective view");
+        let (from, to) = (screen(&mut h, grabbed), screen(&mut h, Vec3::new(-20.0, -45.0, 15.0)));
+        press_and_move(&mut h, from, to);
+        assert!(h.app.viewport.joint_drag.is_some(), "a joint drag");
+        release(&mut h, to);
+        let there = Vec3::new(-20.0, 0.0, 15.0);
+        assert!(arm_at(&h, grabbed).dist(there) < 0.5, "{:?}", arm_at(&h, grabbed));
+    }
+
+    /// #31869: seen at an angle, a part dragged along its joint stays under the pointer wherever the
+    /// joint lets it go, with contact sets on too. A block on a plate slides in the plate's plane: the
+    /// point grabbed is where the pointer is, at each stop. On a rail it is where the rail comes
+    /// nearest the pointer on the screen; it stops at the rail's end, and is under the pointer again
+    /// as soon as that comes back. Going toward the pointer in the plane that faces the view instead,
+    /// the block was left behind by a third of the pointer's way and more.
+    #[test]
+    fn a_part_seen_at_an_angle_stays_under_the_pointer_as_far_as_its_joint_goes() {
+        let grabbed = Vec3::new(0.0, 0.0, 15.0);
+        for (kind, z) in [("planar", [0, 0, 1]), ("slider", [1, 0, 0])] {
+            for contact in [false, true] {
+                let mut h = Harness::new();
+                h.app.home.open = false;
+                for (name, corner, size) in [("Base", [-60, -60, 0], [120, 120, 5]), ("Arm", [-5, -5, 5], [10, 10, 10])] {
+                    run(&mut h, "component.activate", json!({"component": "root"}));
+                    run(&mut h, "component.create", json!({"name": name}));
+                    run(&mut h, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner}));
+                }
+                run(&mut h, "component.activate", json!({"component": "root"}));
+                run(&mut h, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+                let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 5], "z": z});
+                run(&mut h, "joint.create", json!({"type": kind, "a": at("Base"), "b": at("Arm"), "flip": true, "name": "Rail"}));
+                if kind == "slider" {
+                    run(&mut h, "joint.limits", json!({"joint": "Rail", "index": 0, "min": -40, "max": 40}));
+                }
+                run(&mut h, "contact.enable_sets", json!({"enabled": contact}));
+                run(&mut h, "assemble.begin", json!({}));
+                h.call("ui.view", json!({"view": "iso"}));
+                h.app.cam.distance = 300.0;
+                h.frames(3);
+                let from = screen(&mut h, grabbed);
+                // The pointer's stops, as places on the plate's plane, and where the part then is.
+                let stops: &[(Vec3, Vec3)] = if kind == "planar" {
+                    &[
+                        (Vec3::new(30.0, 0.0, 15.0), Vec3::new(30.0, 0.0, 15.0)),
+                        (Vec3::new(30.0, 35.0, 15.0), Vec3::new(30.0, 35.0, 15.0)),
+                        (Vec3::new(-35.0, -20.0, 15.0), Vec3::new(-35.0, -20.0, 15.0)),
+                    ]
+                } else {
+                    &[
+                        (Vec3::new(25.0, 0.0, 15.0), Vec3::new(25.0, 0.0, 15.0)),
+                        (Vec3::new(58.0, 0.0, 15.0), Vec3::new(40.0, 0.0, 15.0)),
+                        (Vec3::new(38.0, 0.0, 15.0), Vec3::new(38.0, 0.0, 15.0)),
+                        (Vec3::new(-20.0, 0.0, 15.0), Vec3::new(-20.0, 0.0, 15.0)),
+                    ]
+                };
+                let mut p = from;
+                for (i, (over, want)) in stops.iter().enumerate() {
+                    let to = screen(&mut h, *over);
+                    if i == 0 {
+                        press_and_move(&mut h, p, to);
+                    } else {
+                        h.app.synthetic.extend((1..=8).map(|k| egui::Event::PointerMoved(p + (to - p) * (k as f32 / 8.0))));
+                        play(&mut h);
+                    }
+                    p = to;
+                    assert!(h.app.viewport.joint_drag.is_some(), "{kind}: a joint drag");
+                    let now = match shown(&h) {
+                        Some(sh) => {
+                            let o = sh.pose.find_component("Arm").and_then(|c| sh.pose.occurrence_of(c)).map(|o| o.id).unwrap_or(0);
+                            apply_point(&joints::occurrence_world(&sh.pose, o), grabbed)
+                        }
+                        None => posed_at(&h, "Arm", grabbed),
+                    };
+                    assert!(now.dist(*want) < 0.3, "{kind}, contact {contact}, stop {i}: {now:?}, want {want:?}");
+                }
+                release(&mut h, p);
+                let last = stops[stops.len() - 1].1;
+                assert!(arm_at(&h, grabbed).dist(last) < 0.3, "{kind}, contact {contact}, let go: {:?}", arm_at(&h, grabbed));
+            }
+        }
+    }
+
     /// A study step previewed through the control channel (`motion.play` with `preview`) is shown
     /// as a drag's frame and changes nothing in the design. An exploded view shown afterwards
     /// changes the moves the preview was shown over, without changing the design: the preview
@@ -1769,7 +1937,7 @@ mod tests {
         let mut drag = h.app.viewport.joint_drag.take().unwrap();
         let local = drag.local;
         let super::Frames::Shown(sh) = &mut drag.frames else { panic!("a scratch drag") };
-        super::show(&mut h.app, 0, &[], local, (joints::ReachScope::Chain, None), sh, super::Aim { to: Vec3::ZERO, z: None });
+        super::show(&mut h.app, 0, &[], local, (joints::ReachScope::Chain, None), sh, super::Aim { to: Vec3::ZERO, z: None, along: None });
         h.app.viewport.joint_drag = Some(drag);
         let failed = read_pose(&mut h);
         assert!(failed["pose"].is_null(), "{failed}");
@@ -1779,7 +1947,7 @@ mod tests {
         let (occurrence, local) = (drag.occurrence, drag.local);
         let super::Frames::Shown(sh) = &mut drag.frames else { panic!("a scratch drag") };
         let there = apply_point(&joints::occurrence_world(&sh.pose, occurrence), local);
-        super::show(&mut h.app, occurrence, &[], local, (joints::ReachScope::Chain, None), sh, super::Aim { to: there, z: None });
+        super::show(&mut h.app, occurrence, &[], local, (joints::ReachScope::Chain, None), sh, super::Aim { to: there, z: None, along: None });
         h.app.viewport.joint_drag = Some(drag);
         let recovered = read_pose(&mut h);
         assert!(recovered["error"].is_null(), "{recovered}");

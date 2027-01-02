@@ -142,6 +142,7 @@ fn drag_frames_settle_where_the_reach_does_and_leave_out_the_report() {
         joints: None,
         path: Vec::new(),
         scope: Default::default(),
+        along: None,
     };
     let told = full(&s.doc, &st, &r).unwrap();
     assert!(!told.limits.is_empty(), "{told:?}");
@@ -197,6 +198,7 @@ fn a_hinge_follows_a_pointer_far_from_its_axis_frame_by_frame() {
         joints: None,
         path: Vec::new(),
         scope: Default::default(),
+        along: None,
     };
     let angle = |doc: &solidcraft_doc::Document| doc.assembly.joints.iter().find(|j| j.name == "Shoulder").map_or(0.0, |j| j.values[0]).to_degrees();
     let mut pose = (*s.doc).clone();
@@ -246,6 +248,7 @@ fn a_frame_cut_at_a_limit_ends_on_it_and_the_other_values_go_on() {
         joints: None,
         path: Vec::new(),
         scope: Default::default(),
+        along: None,
     };
     let rose = solidcraft_doc::joints::reach(&s.doc, &st, &probe).is_ok_and(|told| told.values.values().any(|q| q.first().is_some_and(|v| *v > 5.0)));
     let toward_zero = if rose { -1.0 } else { 1.0 };
@@ -262,7 +265,16 @@ fn a_frame_cut_at_a_limit_ends_on_it_and_the_other_values_go_on() {
         for frame in 0..24 {
             let y = if frame < 12 { 40.0 } else { 80.0 };
             let to = Vec3::new(toward_zero * (25.0 + 0.01 * f64::from(k)), y, 0.0);
-            let r = Reach { occurrence: table, point: Vec3::ZERO, to, axis: None, joints: None, path: Vec::new(), scope: Default::default() };
+            let r = Reach {
+                occurrence: table,
+                point: Vec3::ZERO,
+                to,
+                axis: None,
+                joints: None,
+                path: Vec::new(),
+                scope: Default::default(),
+                along: None,
+            };
             super::reach_preview(&mut pose, &st, &r, &mut carry).unwrap();
         }
         if value(&pose, "X") != 0.0 {
@@ -325,8 +337,16 @@ fn a_reach_held_at_a_limit_settles_quickly() {
     let at = Vec3::new(-36.672, -2.706, 14.855);
     for k in [1.0, 2.0] {
         let to = Vec3::new(at.x, at.y + 2.0 * k, at.z + 1.5 * k);
-        let ask =
-            solidcraft_doc::joints::Reach { occurrence: plate, point: at, to, axis: None, joints: None, path: Vec::new(), scope: Default::default() };
+        let ask = solidcraft_doc::joints::Reach {
+            occurrence: plate,
+            point: at,
+            to,
+            axis: None,
+            joints: None,
+            path: Vec::new(),
+            scope: Default::default(),
+            along: None,
+        };
         let st = s.model.state();
         let first = solidcraft_doc::joints::reach(&s.doc, &st, &ask).unwrap_or_default();
         // A tenth of the 200 000 placements one solve may spend; the crawl spent all of them.
@@ -424,6 +444,37 @@ fn a_planar_joint_far_from_the_point_turns_and_slides() {
     assert!((r["values"][0]["values"][2]["value"].as_f64().unwrap_or(f64::NAN) - 90.0).abs() < 1e-6, "{r}");
 }
 
+/// A slider at its limit whose point is on the line of sight is where the pointer asks for it, and no
+/// limit is named: the target stands 20 mm up the line, the slider stops at 10 (#42172 review).
+#[test]
+fn a_part_on_the_line_of_sight_is_not_stopped_by_a_limit() {
+    let mut s = Session::default();
+    part(&mut s, "Base", [-1.0, -1.0, -1.0]);
+    part(&mut s, "Ram", [-1.0, -1.0, 2.0]);
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    pin(&mut s, "slider", "Rail", "Base", "Ram", Vec3::ZERO, Vec3::Z);
+    run(&mut s, "joint.limits", json!({"joint": "Rail", "min": -10, "max": 10}));
+    let seen = reach(&mut s, "Ram", Vec3::ZERO, json!({"point": [0, 0, 20], "along": [0, 0, 1]}));
+    assert_eq!((&seen["reached"], &seen["stopped_by_limit"]), (&json!(true), &Value::Null), "{seen}");
+    let asked = reach(&mut s, "Ram", Vec3::ZERO, json!({"point": [0, 0, 20]}));
+    assert_eq!(asked["stopped_by_limit"], json!([{"joint": "Rail", "value": "distance", "limit": "max"}]), "{asked}");
+    // Near the eye the part shows large: held at its limit 0.00005 mm off the line, 1 mm from an eye that stands
+    // 100 mm from the target, it is on the line, and the limit did not keep it away (#45464 review).
+    for (off, there) in [(0.00005, true), (0.0002, false)] {
+        let mut s = Session::default();
+        part(&mut s, "Base", [-1.0, -1.0, -1.0]);
+        part(&mut s, "Ram", [-1.0, -1.0, 2.0]);
+        let base = occ(&s, "Base");
+        run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+        pin(&mut s, "slider", "Rail", "Base", "Ram", Vec3::ZERO, Vec3::X);
+        run(&mut s, "joint.limits", json!({"joint": "Rail", "min": -10, "max": 0}));
+        let r = reach(&mut s, "Ram", Vec3::ZERO, json!({"point": [off, 0, 99], "along": [0, 0, 1], "eye_distance": 100}));
+        let named = if there { Value::Null } else { json!([{"joint": "Rail", "value": "distance", "limit": "max"}]) };
+        assert_eq!((&r["reached"], &r["stopped_by_limit"]), (&json!(there), &named), "{off}: {r}");
+    }
+}
+
 /// A slider on its own (a chain with no size) still travels the whole way.
 #[test]
 fn a_lone_slider_travels_all_the_way() {
@@ -514,6 +565,7 @@ fn a_ball_held_on_its_cone_follows_the_pointer_and_stops_with_it() {
         joints: None,
         path: Vec::new(),
         scope: Default::default(),
+        along: None,
     };
     let held = |doc: &solidcraft_doc::Document| solidcraft_doc::apply_point(&solidcraft_doc::joints::occurrence_world(doc, stick), grab);
     let pitch = |doc: &solidcraft_doc::Document| doc.assembly.joints.iter().find(|j| j.name == "Ball").map_or(f64::NAN, |j| j.values[1].to_degrees());
@@ -713,6 +765,7 @@ fn a_drag_frame_past_a_limit_on_a_closed_loop_ends_on_the_limit() {
             joints: None,
             path: Vec::new(),
             scope: Default::default(),
+            along: None,
         };
         assert!(super::reach_preview(&mut pose, &st, &r, &mut carry).is_ok());
     }
@@ -746,6 +799,7 @@ fn a_reach_from_the_last_frames_start_ends_where_the_frames_showed() {
             joints: None,
             path: Vec::new(),
             scope: Default::default(),
+            along: None,
         };
         assert!(super::reach_preview(&mut pose, &s.model.state(), &r, &mut carry).is_ok());
         last = Some((before, to));
@@ -794,6 +848,7 @@ fn a_mirror_image_follows_its_part_in_a_joint_drags_frames() {
         joints: None,
         path: Vec::new(),
         scope: Default::default(),
+        along: None,
     };
     for _ in 0..60 {
         super::reach_preview(&mut pose, &st, &r, &mut carry).unwrap();
@@ -845,6 +900,7 @@ fn a_patterned_copy_and_a_part_jointed_to_it_follow_in_a_joint_drags_frames() {
             joints: None,
             path: Vec::new(),
             scope: Default::default(),
+            along: None,
         };
         let mut pose = (*s.doc).clone();
         let mut carry = solidcraft_doc::joints::FrameCarry::default();
@@ -1014,6 +1070,43 @@ fn a_reach_a_contact_stops_goes_on_with_the_joints_that_move_neither_part() {
     let x = place(&s, "B", near_face).x;
     assert!((10.0 - 1e-6..10.0 + 1e-3).contains(&x), "B's face at x = {x}");
     assert!((place(&s, "C", centre).y - 25.0).abs() < 1e-6, "and C rides along with B, no further along the cross slide");
+}
+
+/// #31869: in a perspective view the joints a contact leaves free go on as long as the part shows nearer to
+/// the pointer, also where its distance from the line of sight grows. A stops B 15 mm short of the point. The
+/// eye, 100 mm from the point, looks along the cross slide and a twentieth to the side, so each mm C goes on
+/// leaves it 0.05 mm farther off the line, and showing smaller. Measured in millimetres from the line that
+/// went back to where the contact was, 12 mm along the cross slide of the 30 asked for, on every frame.
+#[test]
+fn a_reach_seen_in_perspective_goes_on_past_a_contact_while_it_shows_nearer() {
+    let centre = Vec3::new(25.0, 25.0, 5.0);
+    let mut s = blocks_on_a_rail_with_a_cross_slide();
+    run(&mut s, "joint.limits", json!({"joint": "Cross", "index": 0, "min": 0, "max": 60}));
+    let to = place(&s, "C", centre) + Vec3::new(-25.0, 30.0, 0.0);
+    let sight = cad_geom::sight_line::Sight::new(Vec3::new(-1.0, 20.0, 0.0), Some(100.0)).unwrap();
+    let ask = json!({"point": pt(to), "along": [-1, 20, 0], "eye_distance": 100});
+    let r = reach(&mut s, "C", centre, ask);
+    assert!(r["stopped_by_contact"].is_object(), "{r}");
+    let c = place(&s, "C", centre);
+    assert!((c.x - 15.0).abs() < 1e-3, "A stopped B 10 mm along the rail: {c:?}");
+    assert!(c.y > to.y - 0.01, "C went on along the cross slide: {c:?}");
+    // Where the contact stopped both joints: 10 of the rail's 25 mm, and as much of the cross slide's.
+    let stopped = Vec3::new(15.0, to.y - 18.0, to.z) - to;
+    let shows = |d: Vec3| sight.weighed(d, 0.0).len();
+    assert!(sight.off(c - to) > sight.off(stopped) + 0.5 && shows(c - to) < shows(stopped) - 0.5, "{c:?}");
+}
+
+/// The eye of a camera may stand as far as the camera's own limit, 1e15 mm, from what it looks at.
+#[test]
+fn a_reach_takes_an_eye_as_far_as_a_camera_may_stand() {
+    for eye in [2e9, 1e15] {
+        let mut s = blocks_on_a_rail(true);
+        let centre = Vec3::new(25.0, 5.0, 5.0);
+        let to = place(&s, "B", centre) - Vec3::new(5.0, 0.0, 0.0);
+        let r = reach(&mut s, "B", centre, json!({"point": pt(to), "along": [0, 0, -1], "eye_distance": eye}));
+        assert_eq!(r["reached"], true, "{eye}: {r}");
+        assert!((place(&s, "B", centre).x - to.x).abs() < 1e-3, "{eye}");
+    }
 }
 
 /// A quiet frame of a drag that a contact stops, with no joint free to go on (the rail moves B):
@@ -1573,4 +1666,81 @@ fn a_scope_the_joints_given_leave_out_says_so() {
     let r = reach(&mut s, "Hand", Vec3::new(120.0, 0.0, 0.0), json!({"point": [70, 60, 0], "scope": "joint", "joints": ["Shoulder"]}));
     assert_eq!(r["moved"], false, "{r}");
     assert_eq!(r["reason"], "none of the joints given is in the scope asked for", "{r}");
+}
+
+/// #31869: a drag in a perspective view names how far the eye is, and the point goes where it shows nearest
+/// to the pointer. The rail rises at 45 degrees toward an eye 100 mm above it, and the pointer moves across it:
+/// on the screen the part is nearest where it stands. Seen in parallel lines the same pointer brings it 7.6 mm
+/// up the rail, nearer to its line.
+#[test]
+fn a_reach_seen_in_perspective_goes_where_it_shows_nearest() {
+    let made = || {
+        let mut s = Session::default();
+        for (name, z) in [("Base", -20), ("Arm", 0)] {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "component.create", json!({"name": name}));
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, z]}));
+        }
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+        let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [1, 0, 1]});
+        run(&mut s, "joint.create", json!({"type": "slider", "a": at("Base"), "b": at("Arm"), "flip": true, "name": "Rail"}));
+        s
+    };
+    let ask = json!({"occurrence": "Arm", "at": [0, 0, 0], "point": [0, 30, 0], "along": [0, 30, -100]});
+    let up_the_rail = |eye: Option<f64>| {
+        let (mut s, mut p) = (made(), ask.clone());
+        if let Some(eye) = eye {
+            p["eye_distance"] = json!(eye);
+        }
+        run(&mut s, "joint.reach", p);
+        solidcraft_doc::joints::occurrence_world(&s.doc, occ(&s, "Arm"))[3][0]
+    };
+    let (seen, parallel) = (up_the_rail(Some(104.4)), up_the_rail(None));
+    assert!(seen.abs() < 0.05, "{seen}");
+    assert!((parallel - 7.6).abs() < 0.2, "{parallel}");
+    let mut s = made();
+    // The way the view faces goes with an eye in front of the line.
+    let refused = [
+        ("eye_distance", json!(0)),
+        ("eye_distance", json!("far")),
+        ("eye_distance", Value::Null),
+        ("along", Value::Null),
+        ("view_axis", json!([0, 0, 0])),
+        ("view_axis", json!([0, -30, 100])),
+    ];
+    for (key, wrong) in refused {
+        let mut p = ask.clone();
+        p["eye_distance"] = json!(104.4);
+        p["view_axis"] = json!([0, 0, -1]);
+        p[key] = wrong;
+        if p["along"].is_null() {
+            p.as_object_mut().unwrap().remove("along");
+        }
+        assert!(s.execute("joint.reach", &p).is_err(), "{p}");
+    }
+}
+
+/// Away from the middle of a perspective view the screen has the last word too: an eye 100 mm over the origin
+/// looks straight down at a part on a rail along X through y = 40, and the pointer is over (100, 0, 0). On the
+/// screen the rail is nearest at x = 100. Without the way the view faces the pointer counts as in the middle of
+/// the view, where x = 116 would show nearest (#45464 review).
+#[test]
+fn a_reach_seen_away_from_the_middle_of_the_view_goes_where_it_shows_nearest() {
+    for (faces, x) in [(Some(json!([0, 0, -1])), 100.0), (None, 116.0)] {
+        let mut s = Session::default();
+        part(&mut s, "Base", [-1.0, -1.0, -1.0]);
+        part(&mut s, "Ram", [-1.0, 39.0, -1.0]);
+        let base = occ(&s, "Base");
+        run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+        pin(&mut s, "slider", "Rail", "Base", "Ram", Vec3::new(0.0, 40.0, 0.0), Vec3::X);
+        let mut ask = json!({"point": [100, 0, 0], "along": [100, 0, -100], "eye_distance": 100.0 * std::f64::consts::SQRT_2});
+        if let Some(faces) = faces {
+            ask["view_axis"] = faces;
+        }
+        let at = Vec3::new(0.0, 40.0, 0.0);
+        let r = reach(&mut s, "Ram", at, ask);
+        let there = place(&s, "Ram", at);
+        assert!((there.x - x).abs() < 0.05 && (there.y - 40.0).abs() < 1e-9, "{there:?}, not at x = {x}: {r}");
+    }
 }
