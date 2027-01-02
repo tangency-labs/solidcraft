@@ -6881,11 +6881,29 @@ mod tests {
         worst
     }
 
+    /// How far the derivatives of order `order` at the two ends of a closed direction, one of them
+    /// `x`, may lie apart by rounding: 1e-9 of their size, and for the second at least 16 ulps of
+    /// the point `at` times `6 / h²`, with `h` the shorter of the knot spans at the ends. That is
+    /// the factor by which a cubic's second derivative takes up a change of a control point. Spans
+    /// of 8e-4, where a curve starts near a crossing, make 6 ulps of the points 1.1e-9 of it.
+    fn seam_rounding(order: usize, x: Vec3, at: Vec3, knots: &[f64]) -> f64 {
+        let near = 1e-9 * (1.0 + x.length());
+        if order < 2 {
+            return near;
+        }
+        let spans = || {
+            knots
+                .windows(2)
+                .map(|w| w[1] - w[0])
+                .filter(|span| *span > 0.0)
+        };
+        let h = spans().next().unwrap().min(spans().last().unwrap());
+        near.max(16.0 * f64::EPSILON * at.length() * 6.0 / (h * h))
+    }
+
     /// The surface closes on itself across its seam in u: its first and last columns are one
     /// curve, and its first and second u-derivatives agree there (a periodic C2 cubic), at
-    /// eleven heights. The seam rows equal the end values to rounding: an LU solve of a system
-    /// of a few hundred unknowns, its entries the basis values (at most 1), off by a few
-    /// hundred ulps of the derivative's size, far below 1e-9 of it.
+    /// eleven heights, to rounding ([`seam_rounding`]).
     fn closes_round_in_u(s: &Surface) {
         let (du, dv) = domain(s);
         for k in 0..=10 {
@@ -6895,9 +6913,8 @@ mod tests {
             let (a, b) = (at(du[0], false), at(du[1], true));
             for order in 0..=2 {
                 let (x, y) = (a[order][0], b[order][0]);
-                let scale = 1.0 + x.length();
                 assert!(
-                    x.distance(y) <= 1e-9 * scale,
+                    x.distance(y) <= seam_rounding(order, x, a[0][0], s.u_knots()),
                     "order {order} at v = {w}: {x:?} against {y:?}"
                 );
             }
@@ -7392,7 +7409,7 @@ mod tests {
             for order in 0..=2 {
                 let (x, y) = (a[0][order], b[0][order]);
                 assert!(
-                    x.distance(y) <= 1e-9 * (1.0 + x.length()),
+                    x.distance(y) <= seam_rounding(order, x, a[0][0], s.v_knots()),
                     "order {order} at u = {u}: {x:?} against {y:?}"
                 );
             }
@@ -7718,8 +7735,8 @@ mod tests {
     /// and `g` the cubic through 1 and -1 at the two sections (`1 - 6τ² + 4τ³` from one to the
     /// other), the slice at the height `5 sin b` is `(ρ (cos u - g) + h g, ρ sin u)`. Its area is
     /// `π ρ² + κ ρ (h - ρ)` with `κ = 2π ∫ g cos = 96/π³`, and the volume the integral of that over
-    /// the height, once round: 6406.741 for the radii 20 and 15. The fit's 1e-5 over some
-    /// 3900 mm² is 0.04, and the midpoint rule is within 0.01.
+    /// the height, once round: 6406.741 for the radii 20 and 15. The fits of the two
+    /// directions, 1e-5 each, over some 3900 mm² are 0.08.
     #[test]
     fn two_sections_and_two_long_curves_are_one_ring_however_they_are_given() {
         type Long<'l> = &'l dyn Fn(f64) -> NetworkCurve<'static>;
