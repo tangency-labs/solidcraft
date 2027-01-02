@@ -13,11 +13,13 @@ annotation.begin                  model annotations: no geometry, tested in crat
 annotation.cancel                 model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.check                  model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.check.audit            model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.check.compare          model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.choices                model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.datum.add              model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.datum.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.datum.edit             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.datum.inspect          model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.datum_system.list      model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.finish                 model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.frame.add              model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.frame.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
@@ -29,6 +31,8 @@ annotation.plane.add              model annotations: no geometry, tested in crat
 annotation.plane.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.plane.edit             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.plane.list             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.query                  model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.rebind                 model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.standard               model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.zone                   model annotations: builds no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.zone.check             model annotations: builds no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
@@ -79,9 +83,11 @@ browser.find                      the browser tree: search by name; crates/engin
 browser.group                     the browser tree: order, groups and folding
 browser.isolate                   visibility only: crates/engine/src/cmd/browser.rs tests
 browser.move                      the browser tree: order, groups and folding
+browser.name_order                display order only, tested in crates/ui-egui/src/occurrence_ui_tests.rs
 browser.opacity                   display only: crates/engine/src/cmd/browser.rs tests
 browser.order                     the browser tree: order, groups and folding
 browser.rename_group              the browser tree: order, groups and folding
+browser.see_through               display only: crates/engine/src/cmd/browser.rs tests
 browser.show_all                  visibility only: crates/engine/src/cmd/browser.rs tests
 browser.show_hidden_at            visibility only: crates/engine/src/cmd/browser.rs tests
 browser.swap_visibility           visibility only: crates/engine/src/cmd/browser.rs tests (swap_visibility_*)
@@ -130,6 +136,7 @@ config.rebuild_all                configuration rebuild bookkeeping; tested in c
 config.update_from_design         configuration table bookkeeping; tested in crates/engine/src/cmd/config.rs
 construct.axis                    builds with the first construct.axis.* method that takes the references; that method's own feature (crates/engine/tests/unit/construct_tests.rs)
 construct.plane                   builds with the first construct.plane.* method that takes the references; that method's own feature (crates/engine/tests/unit/construct_tests.rs)
+construct.plane.best_fit          the plane nearest points: tested in solidcore/crates/solidcore-kernel/src/geom/datum/tests.rs and crates/engine/tests/unit/construct_tests.rs
 construct.plane.square_to_line    a plane through a point, square to a line: plane_through_point_square_to_line_* (crates/engine/tests/unit/construct_tests.rs)
 construct.point                   builds with the first construct.point.* method that takes the references; that method's own feature (crates/engine/tests/unit/construct_tests.rs)
 construct.point.average           the point at the average of two or more points: tested in crates/engine/tests/unit/construct_tests.rs
@@ -194,6 +201,7 @@ drawing.create                    a drawing: its tests in crates/engine/src/cmd/
 drawing.delete                    a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.add             a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.attach          a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.dimension.compare         read-only comparison of native dimensions tested in crates/engine/src/cmd/drawing_dimension_tests.rs
 drawing.dimension.edit            a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.from_model      a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.inspect         a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
@@ -317,6 +325,7 @@ file.gpg_keys                     GnuPG key listing: tested in crates/engine/src
 file.import                       opens a file through an importer plugin: tested in crates/engine/src/plugin/tests.rs
 file.import_cache_clear           clears a cache of imported files
 file.insert_gerber                board import, tested in crates/engine/src/cmd/board_import_tests.rs
+file.list                        lists a folder's entries inside allowed paths: tested in crates/engine/src/cmd/file_library.rs and crates/engine/src/plugin/tests.rs
 file.locks                        lists a folder's design lock files and deletes the stale ones: tested in crates/engine/tests/unit/schema/file_locks_tests.rs
 file.move                        file operations: tested in crates/engine/src/cmd/file_library.rs tests
 file.open_in_easyprint            hands the file to another program
@@ -358,6 +367,7 @@ form.prototype.isolate           Forms independent surface: independent_form_kee
 form.prototype.make_circular     Forms symmetry: make_circular_repeats_a_pulled_sector_and_turned_copies_follow_edits_scale_undo_and_reopen in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.make_symmetric    Forms symmetry: make_symmetric_about_a_tilted_plane_holds_through_edits_scale_undo_and_reopen in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.match             Forms matching: associative_match_preview_cancel_history_and_upstream_recompute in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.merge_edge        Forms topology: a_saved_form_joins_at_its_nearest_rim_and_the_merge_survives_finish_save_and_reopen in crates/engine/src/cmd/forms_prototype/merge_edge.rs
 form.prototype.parameters        Forms primitives: changing_a_primitive_preserves_the_previous_sculpt_in_undo in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.project           Forms shaping: projection_targets_the_surface_and_undoes_atomically in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.pull              Forms shaping: an_offset_holds_over_the_whole_evaluated_form in crates/engine/src/cmd/forms_prototype/pull.rs
@@ -366,6 +376,7 @@ form.prototype.redo              Forms history: history_availability_tracks_real
 form.prototype.refine            Forms topology: local_refinement_insertion_detail_and_drag_extrusion_are_atomic in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.set_surface_vertices  Forms pulling: surface_pulling_uses_authored_work_budget_independently_of_cached_preview_density in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.set_vertices      Forms editing and history in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.slide_edge        Forms shaping: slide_moves_a_row_along_the_cage_edges_by_a_share_or_a_length_in_one_undo_step in crates/engine/src/cmd/forms_prototype/slide_tests.rs
 form.prototype.smooth            Forms shaping: smooth_steps_points_toward_their_neighbours_in_one_undo_step in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.symmetry          Forms symmetry: mirrored_local_refinement_pulls_deletion_and_base_creases_preserve_symmetry in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.tool.apply        Forms tool lifecycle in crates/engine/src/cmd/forms_prototype.rs
@@ -392,6 +403,7 @@ frame.export_cope_dxf             a cope's 1:1 DXF wrap template: crates/engine/
 frame.gusset                      support contact, placement and editing in engine frame_tests.rs and UI dialogs_frame_tests.rs
 frame.joint_plate                 plates, packers and refusals tested in crates/engine/src/cmd/frame_tests.rs
 frame.joint_plate.check           a joint plate's checks; tested in crates/engine/src/cmd/frame_tests.rs
+frame.joint_plate.joints          the joints in a face's plane; tested in crates/engine/src/cmd/frame_tests.rs
 frame.multi_trim                  sets one corner of a Frame Member; tested in crates/engine/src/cmd/frame_tests.rs
 frame.plate                       tested in crates/engine/src/cmd/frame_tests.rs and crates/ui-egui/src/dialogs_frame_tests.rs
 frame.profile.list                a listing of the profile library
@@ -428,6 +440,7 @@ inspect.machinability             read-only query: tested in crates/engine/tests
 inspect.overhang                  display analysis: tested in crates/engine/tests/unit/schema/surface_analysis_tests.rs
 inspect.overhang.report           read-only query: tested in crates/engine/tests/unit/schema/surface_analysis_tests.rs
 inspect.parameter_variants        inspect: independent rebuilds and regressions in crates/engine/tests/unit/cmd/parameter_sweep_tests.rs
+inspect.section.curves            exact read query: crates/engine/src/cmd/section_curves_tests.rs closed-form areas, frames, sampling and bad inputs
 inspect.section.measure           exact read query: solidcore-kernel prism::section_measure, solidcore-ops prism tests and crates/engine/src/tests.rs section measure
 inspect.silhouette                display analysis: outline
 inspect.socket_reach              read-only clearance query: tested in crates/engine/src/cmd/clearance_tests.rs
@@ -438,6 +451,7 @@ inspect.thickness                 display analysis: shading, and a read-only que
 inspect.tolerance_stack           read-only 1D statistical tolerance stackup: tested in crates/engine/tests/unit/cmd/tolerance_stack_tests.rs
 inspect.undercuts                 read-only query: tested in crates/engine/tests/unit/cmd/undercuts_tests.rs, crates/engine/tests/unit/schema/undercuts_tests.rs and crates/feature-fabrication/tests/undercut.rs
 inspect.value_at                  exact read query: tested in crates/engine/src/schema/inspect_tests.rs
+inspect.weld_check                display: weld beads coloured by how they stand: crates/ui-egui/src/weld_check_view_tests.rs and crates/engine/src/cmd/weld_check.rs
 inspect.where_used                reads the link information of designs on disk, no geometry: crates/engine/src/cmd/where_used_tests.rs
 inspect.zebra                     display analysis: shading
 joint.dynamics                    URDF joint dynamics: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
@@ -486,6 +500,7 @@ measurement.add                   kept measurements: crates/engine/src/cmd/marku
 measurement.delete                kept measurements: crates/engine/src/cmd/markups_tests.rs
 measurement.edit                  kept measurements: crates/engine/src/cmd/markups_tests.rs
 measurement.list                  kept measurements: crates/engine/src/cmd/markups_tests.rs
+mesh.check                        what Repair mesh first would do to a mesh, which stays as it is; tested in crates/engine/src/tests/mesh_convert.rs
 mesh.reduce                       reduces a mesh without changing the source; tested in crates/engine/src/tests/mesh_convert.rs::reduction_persists_a_separate_mesh_for_conversion_and_undo
 mesh.section_stack                sketches on a row of planes through a mesh body, and slabs between them; crates/engine/src/cmd/mesh_tests.rs
 model.body_features               a listing of the model's timeline per body; crates/engine/src/schema/inspect_tests.rs
@@ -500,6 +515,7 @@ motion.export                     writes a study's results to a file
 motion.export_animation           writes an animation
 motion.list                       a listing of motion studies
 motion.load_case                  read-only part loads over a simulated motion; hand-checked cases in crates/engine/src/cmd/motion_load_case_tests.rs
+motion.motor_check                read-only motors and their supply over a simulated motion; hand-worked cases in crates/engine/src/cmd/motion_motor_check_tests.rs
 motion.simulate                   read-only sampled rigid-body motion; six analytical, unchanged-design and refusal cases in crates/engine/src/cmd/motion_simulate_tests.rs
 named_selection.apply             selection only: crates/engine/tests/unit/cmd/named_selection_tests.rs
 named_selection.delete            selection only: crates/engine/tests/unit/cmd/named_selection_tests.rs
@@ -565,6 +581,7 @@ plugin.inspect                    plugins: a package's manifest and entries, no 
 plugin.install                    plugins: unpacks a plugin .zip into the plugins folder, no geometry; crates/engine/src/plugin/tests.rs
 plugin.last_failure               plugins: the calling plugin's last failed run, no geometry; crates/engine/src/plugin/tests.rs
 plugin.list                       plugins: the installed plugins and their declared inputs; crates/engine/src/plugin/tests.rs
+plugin.own_grants                 plugins: the calling plugin's own approvals, folder names only, no geometry; crates/engine/src/plugin/tests.rs
 plugin.precompile                 plugins: compiles an installed plugin into the compile cache, no geometry; crates/craft-plugin-wasm/src/native/tests.rs
 plugin.preview                    plugins: whether the plugin run under way is a dialog's live preview, no geometry; crates/engine/src/plugin/tests.rs
 plugin.remove                     plugins: removes an installed plugin and its grants, no geometry; crates/engine/src/plugin/tests.rs
@@ -574,6 +591,7 @@ plugin.screen                     plugins: marks the face a live screen is drawn
 plugin.screen_run                 plugins: starts, pauses or stops a live screen in the app, no geometry; crates/ui-egui/src/plugin_screens.rs tests
 plugin.screens                    plugins: lists live screens and whether their faces are still there, no geometry; crates/engine/src/plugin/tests.rs
 plugin.tools                      plugins: lists installed plugin entries as tools for agents, no geometry; crates/engine/src/plugin/tests.rs
+plugin.undo_own                   plugins: undoes the calling plugin's own newest step, no geometry; crates/engine/src/plugin/tests.rs
 pointcloud.delete                 point clouds: points drawn, never a body
 pointcloud.deviation              point clouds: reads distances, changes nothing; tested in crates/engine/src/cmd/point_cloud_deviation.rs
 pointcloud.edit                   point clouds: points drawn, never a body
@@ -655,18 +673,24 @@ route.edit                        saved assembly route lifecycle: crates/engine/
 route.guide                       reads a saved support from a placed edge: crates/engine/src/cmd/motion_tests.rs: a_guide_is_read_off_a_rounded_corner
 route.list                        saved assembly route and anchor diagnostics: crates/engine/src/cmd/motion_tests.rs
 scan.align                        rigid 3-2-1 scan placement; tested in crates/feature-mesh-fit/src/scan_frame.rs, crates/feature-mesh-fit/src/ops/scan_align.rs, crates/engine/src/cmd/scan_align.rs and crates/ui-egui/src/dialogs_scan_align.rs
+scan.mesh                         open patches, gaps and rejected height samples tested in crates/engine/tests/scan_mesh.rs
+scan.mesh_source                  saved sample rows and stale or missing scans tested in crates/engine/tests/scan_mesh.rs
 select.all                        the selection
 select.boundary                   the selection; crates/engine/src/cmd/edit_tests.rs::select_boundary_takes_the_rim_of_a_face_set_and_leaves_its_holes
 select.clear                      the selection
+select.components                 the selection; crates/engine/src/cmd/occurrence_tests.rs
 select.dimensions_on_click        a view setting, no geometry; crates/engine/src/schema/edit.rs::dimensions_on_click_echoes_the_request_without_editing_the_design
 select.edge_loop                  the selection; crates/engine/src/cmd/edit_tests.rs::select_edge_loop_takes_the_rim_of_a_pocket_from_one_edge
 select.filter                     the selection
 select.invert                     the selection
 select.mode                       the selection: engine cmd/edit_tests.rs, ui-egui selection_mode_tests.rs
 select.parallel_edges             the selection; crates/engine/src/cmd/edit_tests.rs
+select.region                     the selection; crates/engine/src/cmd/edit_tests.rs::select_region_takes_the_inside_or_the_outside_of_a_shell
 select.same_look                  the selection
+select.same_surface               the selection; crates/engine/src/cmd/edit_tests.rs
 select.set                        the selection
 select.sharp_edges                the selection; crates/engine/src/cmd/edit_tests.rs
+select.tangent_faces              the selection; crates/engine/src/cmd/edit_tests.rs::select_tangent_faces_runs_round_rounded_walls_and_stops_at_sharp_edges
 selection.delete                  deletes what is selected through the commands that own each kind
 selection.get                     reads the selection, read only; crates/engine/src/cmd/edit_tests.rs
 settings.profile.apply            settings profiles: preferences saved, applied and shared
@@ -752,6 +776,7 @@ sketch.export_dxf                 2D sketch only (the sketch solver and engine t
 sketch.export_svg                 writes a 2D sketch as SVG (the export_svg tests in crates/engine); no kernel operation
 sketch.extend                     2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.fillet                     2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.fillet.edit                2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.finish_auto_constrain      2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.freeze_link                projection links: engine tests in crates/engine/src/cmd/sketch_link_manage_tests.rs
 sketch.glyphs                     2D sketch only (the sketch solver and engine tests); no kernel operation
@@ -799,6 +824,7 @@ sketch.slot.arc_center            2D sketch only (the sketch solver and engine t
 sketch.slot.arc_three_point       2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.slot.center_point          2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.snap                       2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.snap.hold                  2D sketch only (the window's drawing snap); no kernel operation
 sketch.snap.next                  2D sketch only (the window's drawing snap); no kernel operation
 sketch.snap.previous              2D sketch only (the window's drawing snap); no kernel operation
 sketch.solve                      2D sketch only (the sketch solver and engine tests); no kernel operation
@@ -807,6 +833,7 @@ sketch.spline.control_polygon     2D sketch only (crates/engine/src/cmd/sketch_c
 sketch.spline.fit_tolerance       2D sketch only (crates/engine/tests/unit/cmd/sketch_fit_tolerance_tests.rs: the 800-point contour fits within the tolerance and a closed contour extrudes to its body); no new kernel operation
 sketch.spline.handles             2D sketch only (crates/engine/src/cmd/sketch_create.rs: fit_spline_handles_are_visible_lines_and_accept_existing_constraints); no kernel operation
 sketch.spline.insert_point        2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.spline.rebuild             2D sketch only (crates/engine/tests/unit/cmd/sketch_rebuild_tests.rs: the 201-point spline is rebuilt within 0.01 mm; solidcore-ops tests/rebuild_within.rs certifies the bound); kernel refit through curve_fit::rebuild_spline
 sketch.spline.remove_point        2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.spline.reset_handles       2D sketch only (crates/engine/src/cmd/sketch_create.rs: blend_tests::reset_tangent_handles_gives_back_the_spline_through_its_fit_points); no kernel operation
 sketch.spline.reverse             2D sketch only (the sketch solver and engine tests); no kernel operation
@@ -899,6 +926,7 @@ tab.window.set_options            changes pop-out presentation settings; no geom
 timeline.dependents               a listing of dependents
 timeline.export_script            writes the history as a script
 timeline.inspect                  a listing of the timeline
+timeline.inspect_pick             where a pick lay at a checkpoint: no new geometry; crates/engine/src/cmd/edit_tests.rs
 timeline.play                     plays the history back in the view: no new geometry
 timeline.rename                   a feature name
 timeline.rename_group             a group name
@@ -907,9 +935,12 @@ timeline.roll_to_start            a marker move; tested in crates/engine/src/cmd
 timeline.step_back                a marker move; tested in crates/engine/src/cmd/edit_tests.rs
 timeline.step_forward             a marker move; tested in crates/engine/src/cmd/edit_tests.rs
 timeline.use_rebuilt              shows the body the history builds: no new geometry; tested in crates/engine/src/cmd/open_kept_tests.rs
+tolerance.study.evaluate          read-only sums and limits of given dimensions, no geometry: tested in crates/engine/tests/unit/cmd/tolerance_study_tests.rs
+tolerance.study.simulate          read-only random draws and counts of given dimensions, no geometry: tested in crates/engine/tests/unit/cmd/tolerance_simulation_tests.rs
 ui.appBarCustomize                the view: opens the app bar tray (validation only when called programmatically); tested in crates/engine/src/cmd/edit_tests.rs
 ui.appBarReset                    the view: restores the app bar's default layout; tested in crates/engine/src/cmd/edit_tests.rs
 ui.assistant                      the view: camera, layout, display
+ui.dialog_apply                   the view: runs Apply of the open feature dialog; tested in crates/engine/src/cmd/edit_tests.rs and crates/ui-egui/src/dialogs.rs
 ui.dialog_ok                      the view: runs OK of the open feature dialog; tested in crates/engine/src/cmd/edit_tests.rs and crates/ui-egui/src/dialogs.rs
 ui.palette                        the view: the command search; tested in crates/ui-egui/src/keymap.rs
 ui.toggle_visibility              the view: hides what the app has selected; tested in crates/ui-egui/src/keymap.rs
@@ -920,6 +951,7 @@ view.back                         the view: camera, layout, display
 view.body_styles                  display only: view_body_styles_requires_a_boolean_and_leaves_saved_styles_alone (crates/engine/tests/unit/schema/view_navigation_tests.rs)
 view.bottom                       the view: camera, layout, display
 view.browser                      the view: camera, layout, display
+view.camera                       the view: camera, layout, display
 view.delete                       the view: camera, layout, display
 view.fit                          the view: camera, layout, display
 view.frame                        the view: the design's own FRONT and TOP, no geometry (crates/engine/src/cmd/browser.rs tests)
@@ -962,6 +994,8 @@ view.reset_home                   the view: crates/engine/src/cmd/browser.rs and
 view.review                       the view: crates/ui-egui/src/review_pins_tests.rs
 view.ribbon_tabs_only             the view: camera, layout, display
 view.right                        the view: camera, layout, display
+view.roll_left                    the view: camera only: crates/engine/src/cmd/view_navigation.rs and crates/ui-egui/src/navigation.rs
+view.roll_right                   the view: camera only: crates/engine/src/cmd/view_navigation.rs and crates/ui-egui/src/navigation.rs
 view.save                         the view: camera, layout, display
 view.scale_bar                    display-only preference: crates/engine/src/cmd/view_navigation.rs and crates/ui-egui/src/scale_bar.rs
 view.set_compass                  per-view UI visibility, no geometry
@@ -978,13 +1012,36 @@ view.top                          the view: camera, layout, display
 view.visual_style                 the view: camera, layout, display
 view.wireframe                    display only: crates/ui-egui/src/keymap.rs::tests::wireframe_shortcut_restores_the_shaded_style
 view.zoom_mode                    the view: camera only: crates/ui-egui/src/nav_mode_tests.rs
+weld.along                        copied parts' welds made again by the weld builders: crates/engine/src/cmd/weld_along_tests.rs
 weld.copy                         a weld record moved or mirrored onto other parts, built by the weld builders: crates/engine/src/schema/weld.rs::tests::weld_copy_mirrors_or_moves_a_weld_onto_other_parts
 weld.create                       a weld record; its beads are built by the weld builders, graded in crates/feature-weld/src/weld_*_tests.rs, and shown apart from the model's bodies in crates/engine/src/tests.rs
 weld.delete                       removes a weld graphic record: crates/engine/src/tests.rs
 weld.edit                         sets the manufacturing data of weld records, no geometry: crates/engine/src/schema/weld.rs::tests::weld_edit_sets_the_data_of_several_welds_at_once
 weld.execution_class              the design's EN 1090-2 class, a record, no geometry: crates/engine/src/schema/weld.rs::tests::weld_execution_class_is_set_read_undone_cleared_and_saved
-weld.export                       reads the saved weld records into a JSON or CSV list, nothing built: crates/engine/src/cmd/weld_export_tests.rs
+weld.export                       reads the saved weld records and their beads' lengths and mass into a JSON or CSV list, nothing changed: crates/engine/src/cmd/weld_export_tests.rs
 weld.import_points                places a CSV file's spot-weld points and builds each with the weld builders before saving: crates/doc/src/weld_import_place_tests.rs and crates/engine/src/cmd/weld_import_tests.rs
+weld.inspection                   a weld's test results, a record, no geometry: crates/engine/src/schema/weld.rs::tests::a_weld_keeps_its_test_results_w71
+weld.library.apply                gives welds the manufacturing data of a library procedure, no geometry: crates/engine/src/cmd/weld_library_tests.rs
+weld.library.check                compares welds with the library's procedures, nothing changed: crates/engine/src/cmd/weld_library_tests.rs
+weld.library.delete               removes a record from the user's weld library, no design changed: crates/engine/src/cmd/weld_library_tests.rs
+weld.library.export               writes the user's weld library as JSON, nothing changed: crates/engine/src/cmd/weld_library_tests.rs
+weld.library.import               takes a JSON file into the user's weld library, no design changed: crates/engine/src/cmd/weld_library_tests.rs
+weld.library.list                 reads the user's weld library, nothing changed: crates/engine/src/cmd/weld_library_tests.rs
+weld.library.set                  saves a record in the user's weld library, no design changed: crates/engine/src/cmd/weld_library_tests.rs
+weld.like                         weld.create on another joint with a weld's settings: crates/engine/src/schema/weld.rs::tests::weld_like_takes_the_settings_and_not_the_place
+weld.next                         steps to another weld's record, nothing changed: crates/engine/src/schema/weld.rs::tests::weld_next_and_previous_go_round_the_designs_welds
+weld.part.edit                    a weld-on part and its weld, built by the part and weld builders: crates/engine/src/cmd/weld_on_tests.rs
+weld.part.library                 reads the list of weld-on parts, nothing changed: crates/engine/src/cmd/weld_on_tests.rs
+weld.part.place                   a weld-on part and its weld, built by the part and weld builders: crates/engine/src/cmd/weld_on_tests.rs
+weld.previous                     steps to another weld's record, nothing changed: crates/engine/src/schema/weld.rs::tests::weld_next_and_previous_go_round_the_designs_welds
+weld.procedure.apply              gives welds the manufacturing data of a procedure, no geometry: crates/engine/src/cmd/weld_procedure_tests.rs
+weld.procedure.check              compares welds with the design's procedures, nothing changed: crates/engine/src/cmd/weld_cover_tests.rs
+weld.procedure.delete             removes a procedure's record, no geometry: crates/engine/src/cmd/weld_procedure_tests.rs
+weld.procedure.list               reads the design's procedures, nothing changed: crates/engine/src/cmd/weld_procedure_tests.rs
+weld.procedure.set                saves a procedure's record, no geometry: crates/engine/src/cmd/weld_procedure_tests.rs
+weld.rename                       a weld record's number or label, no geometry: crates/engine/src/schema/weld.rs::tests::weld_rename_and_renumber
+weld.renumber                     the weld records' numbers, no geometry: crates/engine/src/schema/weld.rs::tests::weld_rename_and_renumber
+weld.review                       a weld's review mark, a record, no geometry: crates/engine/src/schema/weld.rs::tests::a_weld_keeps_its_review_mark_t283
 weld.sequence                     the design's weld sequence, a list of weld ids, no geometry: crates/engine/src/schema/weld.rs::tests::weld_sequence_is_set_read_undone_and_left_by_a_deleted_weld
 weld.size_up_to                   a fillet's size up to a picked edge, face or vertex, measured on the parts: crates/feature-weld/src/weld_build_tests.rs and crates/engine/src/schema/weld.rs
 weld.standard                     the design's weld symbol standard, a record, no geometry: crates/engine/src/schema/weld.rs::tests::weld_standard_is_the_design_s_and_new_welds_take_it

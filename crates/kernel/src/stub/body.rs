@@ -51,6 +51,9 @@ use super::{NO_KERNEL, unanswered};
 use crate::{KernelError, Result};
 use solidcraft_kernel_api::continuity::{ContinuityReport, ContinuityTolerances, EdgePick};
 
+/// Each edge's faces and polyline.
+type EdgeSamples = Vec<(Vec<u32>, Vec<Vec3>)>;
+
 /// The stub's refusal of `what`: the operation's failure, in the stub's words.
 pub(crate) fn refused<T>(what: &str) -> Result<T> {
     Err(KernelError::Failed(format!("{what}: {NO_KERNEL}")))
@@ -370,6 +373,14 @@ impl Body {
         }
     }
 
+    /// The box of what a file of triangles holds of the body: its exact box, as the stub build makes no mesh body.
+    ///
+    /// # Errors
+    /// As [`Body::exact_bounds`].
+    pub fn written_bounds(&self) -> Result<cad_geom::Aabb3> {
+        self.exact_bounds()
+    }
+
     /// Bounds guaranteed to contain every point of `self`, paired with whether they are exact.
     ///
     /// # Errors
@@ -522,6 +533,12 @@ impl Body {
         unanswered("Body::edge_faces_and_points", Vec::new())
     }
 
+    /// As [`Body::edge_faces_and_points`], within a limit of points; none (counted) in the stub build.
+    #[must_use]
+    pub fn bounded_edge_faces_and_points(&self, _left: usize, _cancelled: impl Fn() -> bool) -> Option<Arc<EdgeSamples>> {
+        unanswered("Body::bounded_edge_faces_and_points", None)
+    }
+
     /// The edge nearest `p` and how far it is.
     ///
     /// # Errors
@@ -605,6 +622,14 @@ impl Body {
     /// Always, in the stub build: it measures no face.
     pub fn faces_within(&self, _p: Vec3, _reach: f64) -> Result<Vec<(usize, f64)>> {
         refused("the faces within reach of a point")
+    }
+
+    /// For each point, the faces of `among` within `reach` of it.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn faces_within_each(&self, _points: &[Vec3], _among: &[usize], _reach: f64) -> Result<Vec<Vec<usize>>> {
+        refused("the faces within reach of points")
     }
 
     /// Every edge within `reach` of `p`, by its exact distance to the edge's own curve.
@@ -712,6 +737,20 @@ impl Body {
         true
     }
 
+    /// Whether a circular edge of the body, or the centre of one, may lie within `reach` of `p`:
+    /// always `true`, as [`Body::edges_may_reach`].
+    #[must_use]
+    pub fn circle_edges_may_reach(&self, _p: Vec3, _reach: f64) -> bool {
+        true
+    }
+
+    /// Whether a cylindrical wall of the body may lie within `reach` of `p`: always `true`, as
+    /// [`Body::edges_may_reach`].
+    #[must_use]
+    pub fn cylinder_walls_may_reach(&self, _p: Vec3, _reach: f64) -> bool {
+        true
+    }
+
     /// Whether this body is `source` where the rigid motion `m` puts it. The stub reads no record
     /// to compare, so `false` (counted), the answer for a shape that was changed.
     #[must_use]
@@ -810,6 +849,14 @@ impl Body {
         self.held.vertex_point(id)?.ok().map(Vec3::from)
     }
 
+    /// How many corners face `face` has where face `other_face` of `other` has the same ones within
+    /// `tol`. `None` always, in the stub build: it numbers no body's record ([`Body::try_record`]),
+    /// so it knows no face's own edges.
+    #[must_use]
+    pub fn face_corners_match(&self, _face: usize, _other: &Body, _other_face: usize, _tol: f64) -> Option<usize> {
+        None
+    }
+
     /// Its pieces.
     ///
     /// # Errors
@@ -863,6 +910,14 @@ impl Body {
         _face: Option<solidcraft_kernel_api::points::PointNormalFace>,
     ) -> Result<Vec<ClassifiedPoint>> {
         refused("classifying points with their normals")
+    }
+
+    /// Where each of `points` lies against the body, with no face and no normal.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn locate_points(&self, _points: &[Vec3]) -> Result<Vec<solidcraft_kernel_api::points::PointLocation>> {
+        refused("locating points")
     }
 
     /// The boxes of the body's edges' points, proved: none in the stub build, as for a body
@@ -1651,6 +1706,10 @@ impl Body {
         refused("whether two bodies meet")
     }
 
+    pub fn apart_by(&self, _other: &Body, _reach: f64) -> Result<bool> {
+        refused("whether two bodies meet")
+    }
+
     /// Whether it meets each of `others`.
     ///
     /// # Errors
@@ -2052,6 +2111,14 @@ pub fn faces_closest(_a: &Body, _faces: &[usize], _b: &Body, _to: &[usize]) -> R
     refused("the closest points between faces")
 }
 
+/// Whether faces `faces` of `a` and faces `to` of `b` come within `reach` of each other.
+///
+/// # Errors
+/// Always, in the stub build: it measures no face.
+pub fn faces_within(_a: &Body, _faces: &[usize], _b: &Body, _to: &[usize], _reach: f64) -> Result<Option<bool>> {
+    refused("whether faces come within a distance of each other")
+}
+
 /// A body made ready for distance queries. The stub build keeps the body's mesh, where it is
 /// placed and its chord tolerance, which give the box around the body, and answers no exact query
 /// ([`body_distance`], [`overlap_witness`]).
@@ -2220,6 +2287,14 @@ pub fn tangent_face_chain_of_faces(_body: &Body, _faces: &[usize], _angle: f64) 
     refused("a face chain")
 }
 
+/// The faces that run on tangentially from `faces` within `angle`, and the edges left undecided.
+///
+/// # Errors
+/// Always, in the stub build: it reads no face.
+pub fn tangent_face_chain_and_undecided(_body: &Body, _faces: &[usize], _angle: f64) -> Result<(Vec<usize>, Vec<usize>)> {
+    refused("a face chain")
+}
+
 /// Whether two prisms are proved the same shape: undecided (`None`), as for a body the comparison
 /// can't take.
 ///
@@ -2312,12 +2387,22 @@ pub fn body_distance(_a: &DistanceShape, _b: &DistanceShape, _limit: f64) -> Res
     refused("the distance between bodies")
 }
 
+/// Stub of a solid whose gaps are measured at many placements.
+pub struct GapSolid;
+
+impl GapSolid {
+    pub fn new(_body: &Body) -> Self {
+        Self
+    }
+}
+
 /// Stub of the bounded gap query between placed B-rep bodies.
 pub fn solid_gap_at(
-    _a: (&Body, &[[f64; 4]; 4]),
-    _b: (&Body, &[[f64; 4]; 4]),
+    _a: (&GapSolid, &[[f64; 4]; 4]),
+    _b: (&GapSolid, &[[f64; 4]; 4]),
     _precision: f64,
     _cutoff: f64,
+    _settle: (f64, usize),
     _remaining: &mut usize,
 ) -> Result<solidcraft_kernel_api::body_values::BodyGap> {
     refused("the gap between solids")
@@ -2870,6 +2955,12 @@ pub fn face_kinds(b: &Body) -> Vec<FaceKind> {
     unanswered("face_kinds", vec![FaceKind::Other; b.face_count()])
 }
 
+/// The cones faces of `b` lie on: counted, since the stub reads no face's surface.
+#[must_use]
+pub fn face_cones(_b: &Body) -> Vec<(usize, cad_geom::UnitVec3, f64)> {
+    unanswered("face_cones", Vec::new())
+}
+
 /// What the kernel keeps about face `face` of `b`: counted, since the stub reads no face.
 #[must_use]
 pub fn face_debug(_b: &Body, _face: usize) -> Option<FaceDebug> {
@@ -3273,6 +3364,7 @@ mod tests {
             limit: crate::ExtendLimit::UpToBody(&body),
             neighbours: false,
             angle: 0.0,
+            face: None,
         };
         assert!(crate::extend_surface_growing_target(&body, &[], &opts).is_err());
         assert!(crate::query::FaceSurface::of_body(&body, 0).is_err());

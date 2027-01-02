@@ -147,7 +147,9 @@ impl Lettering {
     }
 }
 
-fn place(anchor: [i32; 2], text: &Lettering, size: [i32; 2], occupied: &Occupied) -> Option<BoxPixels> {
+/// The first free place near `anchor` for `text`: clear of what is in `occupied`, and of every other body's point in
+/// `others`.
+fn place(anchor: [i32; 2], text: &Lettering, size: [i32; 2], occupied: &Occupied, others: &Occupied) -> Option<BoxPixels> {
     let [width, height] = size;
     let (w, h) = (text.w, text.h);
     // Layers visible through each other may choose the same pixel. Give their leaders the
@@ -169,7 +171,8 @@ fn place(anchor: [i32; 2], text: &Lettering, size: [i32; 2], occupied: &Occupied
             let y = (y + offset(dy, h)).clamp(2, height - 2 - h);
             let box_px = BoxPixels { x, y, w, h };
             let padded = BoxPixels { x: x - 2, y: y - 2, w: w + 4, h: h + 4 };
-            if !box_px.overlaps(dot) && occupied.intersecting(padded).next().is_none() {
+            let covers = others.intersecting(padded).any(|other| other.anchor != Some(anchor));
+            if !box_px.overlaps(dot) && !covers && occupied.intersecting(padded).next().is_none() {
                 return Some(box_px);
             }
         }
@@ -189,19 +192,26 @@ pub(super) fn overlay(rgba: &mut [u8], width: u32, height: u32, bodies: Vec<Body
     for &i in &order {
         *names.entry(bodies[i].name()).or_insert(0usize) += 1;
     }
+    let point = |i: usize| visibility[i].anchor.filter(|&[x, y]| x < width && y < height);
+    // Where the bodies' leaders end: a label drawn over one leaves that body without a label (#44560).
+    let mut points = Occupied::default();
+    for anchor in order.iter().filter_map(|&i| point(i)).map(|pixel| pixel.map(|p| p as i32)) {
+        points.keep(BoxPixels::around(anchor, 3), Some(anchor));
+    }
+    let anywhere = Occupied::default();
     let (mut occupied, mut number) = (Occupied::default(), 1usize);
     let mut drawn = vec![None; bodies.len()];
     for i in order {
-        let Some(pixel) = visibility[i].anchor.filter(|&[x, y]| x < width && y < height) else { continue };
+        let Some(pixel) = point(i) else { continue };
         let anchor = pixel.map(|p| p as i32);
         let size = [width as i32, height as i32];
         let name = bodies[i].name();
-        let plan = |label: &str| {
+        let plan = |label: &str, others: &Occupied| {
             let text = Lettering::new(label)?;
             if text.w > MAX_NAME_WIDTH {
                 return None;
             }
-            let box_px = place(anchor, &text, size, &occupied)?;
+            let box_px = place(anchor, &text, size, &occupied, others)?;
             Some((text, box_px))
         };
         let name_fits = name.len() <= 96
@@ -209,17 +219,19 @@ pub(super) fn overlay(rgba: &mut [u8], width: u32, height: u32, bodies: Vec<Body
             && !name.chars().any(char::is_control)
             && !name.chars().all(|c| c.is_ascii_digit())
             && names.get(name) == Some(&1);
-        let mut placement = name_fits.then(|| plan(name)).flatten().map(|(text, area)| (name.to_owned(), text, area));
-        if placement.is_none() {
-            let fallback = number.to_string();
-            placement = plan(&fallback).map(|(text, area)| (fallback, text, area));
-            number += usize::from(placement.is_some());
-        }
+        let fallback = number.to_string();
+        // Clear of every other body's point first, by name or else by number. Where the points lie too close together
+        // for that, over them.
+        let placement = [&points, &anywhere].into_iter().find_map(|others| {
+            let named = name_fits.then(|| plan(name, others)).flatten().map(|(text, area)| (name, text, area));
+            named.or_else(|| plan(&fallback, others).map(|(text, area)| (fallback.as_str(), text, area)))
+        });
         let Some((label, text, area)) = placement else { continue };
+        number += usize::from(label == fallback);
         draw(rgba, width, height, anchor, area, &text)?;
         occupied.keep(area, None);
         occupied.keep(BoxPixels::around(anchor, 3), Some(anchor));
-        drawn[i] = Some((label, pixel));
+        drawn[i] = Some((label.to_owned(), pixel));
     }
 
     let mut labels = BodyLabels::default();
@@ -344,6 +356,37 @@ mod tests {
         let labels = overlay(&mut rgba, 200, 120, vec![body("Shell"), body("Motor")], &visibility).unwrap();
         assert_eq!(labels.labelled.iter().map(|b| (b.label.as_str(), b.pixel)).collect::<Vec<_>>(), [("Shell", [96, 58]), ("Motor", [96, 58])]);
         assert!(labels.unlabelled.is_empty());
+    }
+
+    /// #44560: three cubes side by side at 320 x 200, the points as the snapshot has them. The second label took the place
+    /// up and to the left, over the third cube's point, and that cube had none.
+    #[test]
+    fn a_label_keeps_clear_of_the_bodies_still_to_be_labelled() {
+        let points = [[200, 104], [160, 88], [120, 73]];
+        let visibility =
+            [1900, 1700, 1600].into_iter().zip(points).map(|(pixels, at)| MeshVisibility { pixels, anchor: Some(at) }).collect::<Vec<_>>();
+        let mut rgba = vec![255; 320 * 200 * 4];
+        let labels = overlay(&mut rgba, 320, 200, vec![body("B2:1"), body("B1:1"), body("B0:1")], &visibility).unwrap();
+        assert_eq!(
+            labels.labelled.iter().map(|b| (b.label.as_str(), b.pixel)).collect::<Vec<_>>(),
+            [("B2:1", points[0]), ("B1:1", points[1]), ("B0:1", points[2])]
+        );
+        assert!(labels.unlabelled.is_empty());
+    }
+
+    /// Nine bodies close together: a long name with no place clear of the others is numbered, so all nine keep a label.
+    #[test]
+    fn a_name_without_a_clear_place_is_numbered() {
+        let visibility: Vec<_> = (0..9u32).map(|k| MeshVisibility { pixels: 50, anchor: Some([20 + 50 * (k % 3), 20 + 30 * (k / 3)]) }).collect();
+        let bodies: Vec<_> = (0..9).map(|k| body(&format!("Long bracket {k}"))).collect();
+        let mut rgba = vec![255; 200 * 120 * 4];
+        let labels = overlay(&mut rgba, 200, 120, bodies, &visibility).unwrap();
+        assert!(labels.unlabelled.is_empty(), "{labels:?}");
+        let mut names: Vec<_> = labels.labelled.iter().map(|b| b.label.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 9, "{names:?}");
+        assert!(names.contains(&"1"), "{names:?}");
     }
 
     #[test]
