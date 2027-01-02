@@ -69,7 +69,8 @@
 //!   overhanging the round, comes off first (the defeature, its footprint capped with the
 //!   plane on both sides), the faces move with their blends as without it, and it is joined
 //!   back on, its underside moved with the plane: the body as modelled with the round before
-//!   the feature ([`OffsetFacesExecutive::offset_faces`]). A move onto given surfaces
+//!   the feature ([`OffsetFacesExecutive::offset_faces`]). A feature with a hole that reaches
+//!   down to the plane is refused: the body would fill it. A move onto given surfaces
 //!   ([`OffsetFacesExecutive::move_onto`], #24990) takes off the same way a boss or pad
 //!   standing on a plane that stays, across the contact line of a round between it and a
 //!   moved face (a boss on a block's rounded top edge, the sides drafted), and joins it back
@@ -173,6 +174,7 @@ use crate::geom::attribute::{
 use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::kernel::Kernel;
+use crate::mass::integrator::properties::{brep_area, brep_volume_default};
 use crate::math::det;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -6940,6 +6942,10 @@ impl OffsetFacesExecutive {
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Err(_) => Vec::new(),
         };
+        // (#43428) a reached feature whose hole the body would fill: that refusal stands if
+        // the move as without them is refused too (its blend then no longer fits, which says
+        // nothing of the hole)
+        let mut filled = None;
         if !reached.is_empty() {
             let mut all = features.clone();
             all.extend(reached);
@@ -6950,15 +6956,49 @@ impl OffsetFacesExecutive {
             match tried {
                 Ok(()) => return Ok(()),
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => {
+                Err(e) => {
+                    if self.refusal == OffsetFacesRefusal::Unsupported && self.reason == FILLED_HOLE
+                    {
+                        filled = Some((e, self.followed));
+                    }
                     self.refusal = OffsetFacesRefusal::None;
                     self.reason.clear();
                     self.followed = 0;
                 }
             }
         }
+        match (
+            self.move_onto_standing(k, b, faces, surfaces, &features, tol),
+            filled,
+        ) {
+            (Err(e), Some((first, followed))) if !e.is_unported_or_cancelled() => self.stand_by(
+                first,
+                OffsetFacesRefusal::Unsupported,
+                REACHED_FILLED_HOLE.to_owned(),
+                followed,
+            ),
+            (made, _) => made,
+        }
+    }
+
+    /// [`Self::move_onto`] from where the features the move passes or its blends reach are
+    /// dealt with: `features`, standing on a plane that stays across a blend that follows,
+    /// off first and back on after, and the blends that follow taken off and put back.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::move_onto`].
+    fn move_onto_standing(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        surfaces: Vec<Surface>,
+        features: &[(Vec<FaceId>, Standing)],
+        tol: f64,
+    ) -> Result<()> {
         if !features.is_empty() {
-            return self.move_onto_without(k, b, faces, &surfaces, &features, tol);
+            return self.move_onto_without(k, b, faces, &surfaces, features, tol);
         }
         // 1. The blends that follow.
         let blends = self.collect(k, b, faces, tol)?;
@@ -8226,6 +8266,18 @@ impl OffsetFacesExecutive {
 
 // ---- features standing on a followed blend ----------------------------------------------
 
+/// The accuracy of the volumes and the area compared where a feature is joined back on.
+const VOLUME_ACCURACY: f64 = 1e-10;
+
+/// Why a feature with a hole that the body would fill is not joined back on
+/// ([`OffsetFacesExecutive::move_without_features`]).
+const FILLED_HOLE: &str = "a feature standing on a blend on a moved face has a hole that reaches down to the face it stands on: joined back on, the hole would be filled";
+
+/// [`FILLED_HOLE`] for a feature that only the blend put back beside the moved face reaches
+/// ([`OffsetFacesExecutive::move_onto`]): it comes off for that blend alone, so a face moved
+/// less leaves it standing, and so does a hole made after the move.
+const REACHED_FILLED_HOLE: &str = "the round beside the moved face would reach a boss whose hole goes on into the body, and the hole would be filled; move the face less (a smaller draft angle), or make the hole after the move";
+
 /// (not in the fork, #22810) What a feature standing on a followed blend needs to come off
 /// and go back on: the plane of the face it stands on (with its outward normal).
 #[derive(Clone, Copy)]
@@ -8492,8 +8544,8 @@ impl OffsetFacesExecutive {
     ///
     /// `SM_ERR` with [`OffsetFacesRefusal::Unsupported`] for a feature that does not come
     /// off, whose cap does not run into the face it stands on, whose underside does not move
-    /// or that does not join back on, or for picked rounds no longer found rounds with the
-    /// features off; the refusals and errors of the move.
+    /// or that does not join back on, or whose hole the body would fill, or for picked rounds
+    /// no longer found rounds with the features off; the refusals and errors of the move.
     fn move_without_features(
         &mut self,
         k: &mut Kernel,
@@ -8610,6 +8662,10 @@ impl OffsetFacesExecutive {
                     ));
                 }
             }
+            // what the two hold together: the feature stands on the body, so they share nothing
+            let apart = brep_volume_default(k, b, VOLUME_ACCURACY)?
+                + brep_volume_default(k, &mut made, VOLUME_ACCURACY)?;
+            let film = tol * brep_area(k, &mut made, VOLUME_ACCURACY)?;
             let body = std::mem::take(b);
             *b = match boolean_union(k, body, made) {
                 Ok(joined) => joined,
@@ -8630,6 +8686,12 @@ impl OffsetFacesExecutive {
                     "a feature standing on a blend on a moved face, joined back on, left no closed solid",
                     None,
                 ));
+            }
+            // A hole in the feature down to the plane or past it is a hollow of the feature
+            // alone: the body, capped right across the footprint, fills it when they are joined.
+            let joined = brep_volume_default(k, b, VOLUME_ACCURACY)?;
+            if joined - apart > film + 1e-9 * apart.abs() {
+                return Err(self.refuse(OffsetFacesRefusal::Unsupported, FILLED_HOLE, None));
             }
         }
         Ok(())
