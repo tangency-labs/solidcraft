@@ -3222,30 +3222,32 @@ fn saved_section_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBo
         });
     }
     if let Some((cmd, params)) = act {
-        let deleted = (cmd == "inspect.section.delete").then(|| params.get("section").and_then(Value::as_str).map(str::to_string)).flatten();
+        let deleted = cmd == "inspect.section.delete";
+        // A section of an older design has no id to find it by under its new name.
+        let no_id = d.extra.get("saved_id").and_then(Value::as_u64) == Some(0);
+        let opened = no_id
+            && cmd == "inspect.section.rename"
+            && crate::dialogs::section::saved_now(&app.session, d)
+                .is_some_and(|x| params.get("section").and_then(Value::as_str) == Some(x.name.as_str()));
+        let renamed = params.get("name").filter(|_| opened).and_then(Value::as_str).map(|name| name.trim().to_string());
+        let picked = params.get("section").filter(|_| cmd == "inspect.section.show").and_then(Value::as_str).map(str::to_string);
         match app.run(cmd, params) {
             Ok(_) => {
                 draft.error.clear();
                 if cmd == "inspect.section.show" {
                     // The dialog's preview and OK now stand for the section just shown.
-                    crate::dialogs::load_shown_section(app, d);
+                    if let Some(name) = &picked {
+                        crate::dialogs::load_shown_section(app, d, name);
+                    }
                 } else {
                     draft.name.clear();
                     draft.renaming = None;
                 }
-                // The deleted section's planes left the section with it (#32599). A dialog that
-                // was editing one of them, or the section itself, goes on as a new plane: Done
-                // would otherwise replace a plane that is gone, and save the deleted name back.
-                if let Some(name) = deleted {
-                    if d.extra.get("saved").and_then(Value::as_str) == Some(name.as_str()) {
-                        d.extra.remove("saved");
-                    }
-                    let here = |id: u64| app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == id);
-                    if let crate::dialogs::Kind::Section { edit, .. } = &mut d.kind
-                        && edit.is_some_and(|id| !here(id))
-                    {
-                        *edit = None;
-                    }
+                if let Some(name) = renamed {
+                    crate::dialogs::section::renamed_without_id(&app.session, d, &name);
+                }
+                if deleted {
+                    crate::dialogs::section::saved_deleted(app, d);
                 }
             }
             Err(e) => draft.error = e,
@@ -5679,6 +5681,44 @@ mod tests {
         }
         let st = crate::open_meshing::session_world(&h.app.session);
         assert!(st.bodies.iter().all(|b| b.body.validity().is_empty()), "applying the offered fit size builds a valid body");
+    }
+
+    /// #36093 review: a size at which the round stays on its faces that the kernel worked out and did
+    /// not build, as for edges of different radii, is not offered: the dialog says only that the
+    /// round is too large. It offered it as a size that builds.
+    #[test]
+    fn a_size_on_its_faces_that_was_not_built_is_not_offered() {
+        crate::i18n::install();
+        let unbuilt = "not supported yet: the fillet is larger than the faces beside its edges allow; \
+                       the largest radius that fits is 0.475 mm, where it stays on its faces; a larger one may build too";
+        let plain = crate::dialogs::FilletRefusal::Plain(tr!("ui.fillet_error_too_large").to_string());
+        assert_eq!(crate::dialogs::fillet_plain_error(unbuilt, false), Some(plain));
+    }
+
+    /// #36093: a size at which the round only stays on its faces is offered as one that builds, not
+    /// as the largest that fits: beside a drum 0.475 mm is named so while 5.1 mm and more build.
+    #[test]
+    fn a_size_that_only_stays_on_its_faces_is_not_called_the_largest() {
+        crate::i18n::install();
+        let refused = "not supported yet: the fillet is larger than the faces beside its edges allow; it builds at a radius of 0.475 mm";
+        let on_faces = format!("{refused}, where it stays on its faces; a larger one may build too");
+        let read = |why: &str| crate::dialogs::fillet_plain_error(why, false);
+        assert_eq!(read(refused), Some(crate::dialogs::FilletRefusal::FitSize { size_mm: 0.475 }));
+        assert_eq!(read(&on_faces), Some(crate::dialogs::FilletRefusal::BuildsAt { size_mm: 0.475 }));
+
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 14, "width": 6, "height": 10, "corner": [14, 0, 0], "body_name": "Bar"})).unwrap();
+        h.app.session.selection = vec![edge_sel(&h.app.session, Vec3::new(14.0, 0.0, 5.0)).unwrap()];
+        h.step(&json!({"start": "solid.fillet"})).unwrap();
+        h.frames(3);
+        let mut dialog = h.app.dialog.take().unwrap();
+        dialog.refuse(&h.app, on_faces);
+        h.app.dialog = Some(dialog);
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "dialog:use_fit_size"}})).unwrap();
+        h.frames(3);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(matches!(&d.kind, Kind::Fillet { radius, .. } if radius == "0.475 mm"), "{:?}", d.kind);
     }
 
     #[test]

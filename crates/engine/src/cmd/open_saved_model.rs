@@ -2699,69 +2699,6 @@ fn pieces_beside(saved: &ModelState, rebuilt: &ModelState, removed: &BTreeSet<St
     new().filter(|body| body.split_from.is_some() && !go.contains(&body.name) && held(body) == Held::Nothing).map(|body| body.name.clone()).collect()
 }
 
-/// Whether a body a step makes is one more than it made when the design was saved.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OneMore {
-    /// It is: no saved body of the step is where this one is.
-    Yes,
-    /// It can be: more bodies than the step makes more now could be the new ones.
-    Perhaps,
-    /// It is a saved one that came out differently.
-    No,
-}
-
-/// A body and the box around it, where that can be had.
-type Placed<'a> = (&'a ModelBody, Option<solidcraft_geom::Aabb3>);
-
-/// The bodies of `state` that `step` made, without those `apart`.
-fn placed_of<'a>(state: &'a ModelState, step: u64, apart: &BTreeSet<String>) -> Vec<Placed<'a>> {
-    state.bodies.iter().filter(|b| b.feature == step && !apart.contains(&b.name)).map(|b| (b, b.body.exact_bounds().ok())).collect()
-}
-
-/// Which bodies of the steps that make more now than they had made are the new ones, whatever they are
-/// called: a step names the bodies after a new one it finds one on, so the new one can have the
-/// name of a saved one (#44718). Only steps of the bodies `differing` are looked at, and of their
-/// bodies only those that are no saved one as it was. One that lies partly in a saved body that no
-/// rebuilt one equals is taken for that body, changed, as long as enough others are left to be the
-/// new ones. The bodies `apart` don't count.
-fn one_more_than_saved<'a>(
-    saved: &ModelState,
-    rebuilt: &ModelState,
-    differing: impl Iterator<Item = &'a ModelBody>,
-    apart: &BTreeSet<String>,
-) -> BTreeMap<String, OneMore> {
-    let mut found = BTreeMap::new();
-    let steps: BTreeSet<u64> =
-        differing.filter(|body| rebuilt.body(&body.name).is_some_and(|now| now.feature == body.feature)).map(|b| b.feature).collect();
-    for step in steps {
-        let (was, is) = (placed_of(saved, step, apart), placed_of(rebuilt, step, apart));
-        if is.len() <= was.len() {
-            continue;
-        }
-        // One whose box can't be had could be anywhere.
-        let near = |a: &Placed, b: &Placed| a.1.zip(b.1).is_none_or(|(a, b)| a.distance_to_box(&b) <= SNUG);
-        let same = |was: &Placed, now: &Placed| near(was, now) && difference(was.0, Some(now.0)).is_none();
-        let changed: Vec<&Placed> = was.iter().filter(|was| !is.iter().any(|now| same(was, now))).collect();
-        let unknown: Vec<&Placed> = is.iter().filter(|now| !was.iter().any(|was| same(was, now))).collect();
-        let more = unknown.len().saturating_sub(changed.len());
-        if more == 0 {
-            continue;
-        }
-        let solid = |b: &ModelBody| !b.sheet && !b.body.is_mesh() && !b.body.is_surface();
-        let shares = |now: &Placed| {
-            changed.iter().any(|was| near(was, now) && share_held(&now.0.body, &was.0.body, solid(now.0) && solid(was.0)) != Held::Nothing)
-        };
-        let (there, alone): (Vec<&Placed>, Vec<&Placed>) = unknown.iter().copied().partition(|now| shares(now));
-        let is_alone = if alone.len() > more { OneMore::Perhaps } else { OneMore::Yes };
-        // Those with a new name are said already.
-        let renamed = there.iter().filter(|(b, _)| saved.body(&b.name).is_none()).count();
-        let is_there = if alone.len() + renamed < more { OneMore::Perhaps } else { OneMore::No };
-        found.extend(alone.iter().map(|(b, _)| (b.name.clone(), is_alone)));
-        found.extend(there.iter().map(|(b, _)| (b.name.clone(), is_there)));
-    }
-    found
-}
-
 /// Whether the step that made the rebuilt body `body` made one of the bodies of `saved` too.
 fn one_more_of_its_step(saved: &ModelState, body: &ModelBody) -> bool {
     saved.bodies.iter().any(|b| b.feature == body.feature)
@@ -3077,10 +3014,6 @@ fn keep_bodies(
             renamed.entry(body.name.as_str()).or_default().push(extra.name.clone());
         }
     }
-    // One new under a saved body's name goes when that one is put in its place (#44718).
-    let one_more = one_more_than_saved(saved_state, &rebuilt, candidates.iter().map(|(body, ..)| *body), &apart);
-    // A copy of a piece only this version makes, by a step that had nothing to work on then (#44718).
-    let is_copy = |new: &ModelBody| new.split_from.is_none() && !built.contains(&new.feature) && opened.feature(new.feature).is_some();
     // A step edited since the design opened makes what the edit asks for, not what was saved.
     let steps: BTreeSet<u64> = model.built_features().into_iter().filter(|id| opened.feature(*id) == before.doc.feature(*id)).collect();
     let to_keep: Vec<&ModelBody> = candidates.iter().map(|(body, ..)| *body).collect();
@@ -3129,10 +3062,7 @@ fn keep_bodies(
                     .iter()
                     .filter(|name| saved_state.body(name).is_none() && !is_renamed(name))
                     .filter_map(|name| rebuilt.body(name))
-                    .filter(|new| {
-                        new.split_from.is_some() || is_copy(new) || one_more_of_its_step(saved_state, new) && !of_saved.contains_key(&new.name)
-                    })
-                    .chain(rebuilt.body(&body.name).filter(|new| *still_built && one_more.get(&new.name).is_some_and(|is| *is != OneMore::No)))
+                    .filter(|new| new.split_from.is_some() || one_more_of_its_step(saved_state, new) && !of_saved.contains_key(&new.name))
                     .filter(|new| held(new) != Held::Whole)
                     .map(|new| new.name.clone())
                     .collect();
@@ -3314,19 +3244,8 @@ fn keep_bodies(
         .flat_map(|k| k.left_out.iter().map(move |name| (name, k)))
         .filter_map(|(name, k)| Some((rebuilt.body(name)?, k)))
         .map(|(new, k)| {
-            // Said only of one that is new for certain.
-            let is_new = if one_more.get(&new.name).is_none_or(|is| *is == OneMore::Yes) { ", which the saved design didn't have" } else { "" };
-            if new.name == k.body {
-                return format!(
-                    "This version also builds another {}{}{}{is_new}. It is left out, as the {} of the saved design is kept; Undo shows it",
-                    new.name,
-                    said_size(&new.name, &rebuilt),
-                    before_doc.feature(new.feature).map_or_else(String::new, |f| format!(" (from {})", f.name)),
-                    k.body
-                );
-            }
             format!(
-                "This version also builds {}{}{is_new}. It is left out with {}, which is kept as it was saved; Undo shows it",
+                "This version also builds {}{}, which the saved design didn't have. It is left out with {}, which is kept as it was saved; Undo shows it",
                 new.name,
                 before_doc.feature(new.feature).map_or_else(String::new, |f| format!(" (from {})", f.name)),
                 k.body
@@ -4533,6 +4452,7 @@ impl Session {
         }
         let background = std::mem::replace(&mut self.background_checks, false);
         self.refresh();
+        self.note_body_origins();
         self.note_copied_bodies();
         let clean = !self.document_differs();
         super::old_sections::keep_faces(&mut self.doc, &mut self.model);
@@ -5379,41 +5299,6 @@ mod tests {
         let opened = s.doc.clone();
         let said = super::keep_bodies(&mut s, (&model, &opened), &saved, &built, None, &super::NowBuilt::default()).0.join(" ");
         assert!(!said.contains("A came out differently") && !said.contains("This version also builds"), "{said}");
-    }
-
-    /// #44718: a board of 700 x 60 x 7 mm that 0.70.0 saved whole, its split refused, and a mirror of two
-    /// of the pieces to the other side of z = 0. The board is kept as saved here, as it is where
-    /// another step fails. Both copies lie below it, so none of their material is in the design: each
-    /// is said, once. The two slivers and what is between them are in the board, and are not.
-    ///
-    /// A sliver has 700 times the integral of `250 - sqrt(250² - y²)` from 0 to 30, whose series is
-    /// `30³/(6·250) + 30⁵/(40·250³) + 30⁷/(112·250⁵) + …`: 12600 + 27.216 + 0.139968 + 0.000980 + … = 12627.356956 mm³.
-    #[test]
-    fn copies_of_pieces_left_out_with_a_kept_body_are_said() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/split-refused-then-mirrored-0.70.0.sc");
-        let file = solidcraft_io::read_design_file_once(&path.to_string_lossy(), None::<fn(solidcraft_io::DesignPreview)>, false).unwrap();
-        let model = file.model.or(file.stale).expect("the model it was saved with");
-        let saved = model.final_state().unwrap();
-        assert_eq!(saved.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["B"]);
-        let mut s = Session::with_model(std::sync::Arc::new(file.doc), solidcraft_doc::Visibility::default(), solidcraft_doc::Model::default());
-        s.refresh();
-        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-        let whole = 700.0 * 60.0 * 7.0;
-        let sliver = 12627.356956;
-        for (name, volume) in [("B (1) (2)", sliver), ("B (2) (2)", whole - 2.0 * sliver)] {
-            let got = solidcraft_kernel::measure(&s.model.state().body(name).unwrap_or_else(|| panic!("no {name}")).body).unwrap();
-            assert!((got.volume - volume).abs() < 1e-7 * volume && got.bbox.max.z < 1e-6, "{name}: {got:?}, not {volume}");
-        }
-
-        let (opened, built) = (s.doc.clone(), model.built_features());
-        let (said, _, _) = super::keep_bodies(&mut s, (&model, &opened), &saved, &built, None, &super::NowBuilt::default());
-        assert_eq!(shown(&s), ["B"]);
-        let new: Vec<&String> = said.iter().filter(|line| line.starts_with("This version also builds")).collect();
-        assert_eq!(new.len(), 2, "{said:?}");
-        for name in ["B (1) (2)", "B (2) (2)"] {
-            let says = |line: &&&String| line.contains(&format!("also builds {name} (from ")) && line.contains("left out with B, which is kept");
-            assert_eq!(new.iter().filter(says).count(), 1, "{name}: {said:?}");
-        }
     }
 
     /// A 10 mm three-sided prism, equal sides bowed out by `bow`, its top a crowned patch whose edges were picked from the
