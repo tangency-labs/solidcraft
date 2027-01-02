@@ -6704,6 +6704,7 @@ pub fn local_extension_reach(
         &Rounds::ALL,
         false,
         false,
+        false,
         &BTreeSet::new(),
     )
 }
@@ -6714,6 +6715,8 @@ pub fn local_extension_reach(
 /// directly once the band is gone (solidcraft#19904). `round`: the tori and other revolved arcs
 /// the operation carries on round their tubes ([`carries_round`]). `tori`: whether a face held as
 /// a net that is a torus, or another revolved arc, is read as that ([`exact_class_reading`]).
+/// `from_foot`: whether a corner's line is looked for on a net from its foot there
+/// ([`net::Net::search_from_foot`]).
 /// `turned_over`: whether a face is turned by a right angle or more, so that how the faces crossed
 /// before tells nothing.
 /// `not_followed`: the edges where a wall may not be built to the meeting found on its net
@@ -6734,6 +6737,7 @@ pub fn local_extension_reach_across(
     bounds: &mut EdgeBounds,
     round: &Rounds,
     tori: bool,
+    from_foot: bool,
     turned_over: bool,
     not_followed: &BTreeSet<crate::topology::EdgeId>,
 ) -> Result<Option<LocalReach>> {
@@ -6769,7 +6773,7 @@ pub fn local_extension_reach_across(
             Some(s) => Some(s),
             None => crate::topology::face::p2::surface(b, face)?,
         };
-        let c = match surface {
+        let mut c = match surface {
             Some(s) => match exact_class_reading(k, s, tolerance, tori)? {
                 // (solidcraft#11377) a swept wall the move keeps, a spring's flank beside
                 // a moved wall, and (solidcraft#39536) a round it keeps, beside a moved end:
@@ -6785,6 +6789,12 @@ pub fn local_extension_reach_across(
             },
             None => None,
         };
+        if let (true, Some(Exact::Net(net))) = (from_foot, c.as_mut()) {
+            // just made: nothing else holds it yet
+            if let Some(net) = std::rc::Rc::get_mut(net) {
+                net.search_from_foot();
+            }
+        }
         classes.push((face, c.clone()));
         c.ok_or_else(uncertified)
     };

@@ -1,0 +1,1 @@
+blend: a round finished by moving a face beside a spline crossing uses the nearby transverse meeting instead of a remote tangent contact (#40415)

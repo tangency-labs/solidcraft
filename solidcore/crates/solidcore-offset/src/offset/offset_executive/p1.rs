@@ -350,6 +350,9 @@ pub struct OffsetExecutive {
     /// Not upstream (#38089): whether a local operation's reach reads a face held as a net that is
     /// a torus, or another revolved arc, as that ([`Self::read_tori`]).
     reads_tori: bool,
+    /// Not upstream (#40415): whether a local operation's reach looks for a corner's line on a net
+    /// from its foot there ([`Self::search_from_feet`]).
+    from_feet: bool,
     /// Not upstream (#36371): in a local operation, the edges where a wall may not be built to the
     /// meeting found on its net ([`super::reach::walls_not_followed`]).
     not_followed: BTreeSet<EdgeId>,
@@ -683,6 +686,7 @@ impl OffsetExecutive {
             turned_over: false,
             moved_whole: false,
             reads_tori: false,
+            from_feet: false,
             not_followed: BTreeSet::new(),
             kept_edges: BTreeSet::new(),
             kept_edgeuses: BTreeSet::new(),
@@ -913,6 +917,13 @@ impl OffsetExecutive {
     /// to its rounding as that torus, not as the net.
     pub fn read_tori(&mut self) {
         self.reads_tori = true;
+    }
+
+    /// Not upstream (#40415): a local operation's reach looks for a corner's line on a net from the
+    /// line's foot there, not from the net's grid point nearest the whole line, which can be a
+    /// remote touch.
+    pub fn search_from_feet(&mut self) {
+        self.from_feet = true;
     }
 
     /// Not upstream (#37284): the revolved arcs that stay and are not proved tori run on straight
@@ -1445,6 +1456,7 @@ impl OffsetExecutive {
                 &mut self.edge_bounds,
                 &self.carries_round,
                 self.reads_tori,
+                self.from_feet,
                 self.turned_over,
                 &self.not_followed,
             )?;
