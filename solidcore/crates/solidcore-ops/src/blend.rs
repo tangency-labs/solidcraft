@@ -977,7 +977,8 @@ impl SessionRefusal {
 ///   too large is [`Error::NoRoomBecause`] where the kernel gives its reason (with a round's note of it in
 ///   the kernel's words, unless the size the session noted is not a number, and the edge the
 ///   session noted the refusal on, a point on the limiting face, else the point it noted, where
-///   it notes them), else [`Error::NoRoom`] (solidcraft#32866).
+///   it notes them), else [`Error::NoRoom`] (solidcraft#32866). So is a chamfer past the middle
+///   that finds no way ([`FilletSession::chamfer_past_the_middle`]).
 ///
 /// # Errors
 /// `e` back, for a failure that is no refusal of the blend's size or corners: a kernel failure
@@ -1075,11 +1076,12 @@ fn session_refusal_in(
     }
     let uncertified = uncertified_corner(names, &e);
     let at = info.location.map(|p| [p.x, p.y, p.z]);
-    match (
-        blend_failure_unsized(info, e, call.corner)?,
-        uncertified,
-        reason.and_then(room_reason),
-    ) {
+    let unsized_refusal = match blend_failure_unsized(info, e, call.corner) {
+        // (#38856) past the middle of a thin lens a build often finds no way: the size is too large
+        Err(e) if !e.is_cancelled() && s.chamfer_past_the_middle() => Refusal::NoRoom,
+        read => read?,
+    };
+    match (unsized_refusal, uncertified, reason.and_then(room_reason)) {
         // the corner and the cause, which the kernel types
         (Refusal::NoRoom, Some((vertex, why)), _) => Ok(SessionRefusal {
             refusal: Refusal::SetbackUncertified { vertex, at, why },

@@ -124,6 +124,49 @@ fn a_chamfer_between_a_cone_and_a_flat_saved_by_0_69_0_says_it_came_out_differen
     assert!((volume(&mut opened) - rebuilt).abs() < 1e-3, "rebuilt: {} vs {rebuilt}", volume(&mut opened));
 }
 
+/// #38856: `chamfer-two-rings-0.70.0.sc`, saved by SolidCraft 0.70.0, is a ring of 20 / 5 at z = 0
+/// made with Torus, one of 22 / 4 at z = 5 made with Revolve and joined, and a chamfer of 0.3 on
+/// the inner circle where they meet. 0.70.0 read the rings as straight faces, so the chamfer added
+/// 3.7227 and left 14421.45362946802 mm3.
+///
+/// By hand, every area in the section through the axis turned about it (its area times `2 pi` times
+/// its centroid's distance from the axis). The rings are two whole tori less the lens their circles
+/// share: a segment of each circle beyond the line through their crossings, which is `a` from the
+/// first centre and `b` from the second. The chamfer adds the triangle of the crossing (18.020899,
+/// 4.591640) and its two feet, each the straight distance 0.3 from it on its own circle, (17.749087,
+/// 4.464683) and (18.001485, 4.891011), area 0.041918732 at 17.923824, less the segments the
+/// circles bulge into it: 0.000450122 at 17.884612 and 0.000562737 at 18.010069.
+#[test]
+fn a_chamfer_where_two_rings_meet_saved_by_0_70_0_says_it_came_out_differently() {
+    use std::f64::consts::PI;
+    let apart = 29f64.sqrt();
+    let a = (25.0 - 16.0 + 29.0) / (2.0 * apart);
+    let b = apart - a;
+    // the first moment about the axis of the segment of a circle of radius `r` centred `rho` from
+    // the axis, beyond a line `h` from its centre whose normal leans `out` away from the axis
+    let segment = |rho: f64, r: f64, h: f64, out: f64| {
+        let half = (r * r - h * h).sqrt();
+        (r * r * cad_geom::det::acos(h / r) - h * half) * rho + out * 2.0 / 3.0 * half * half * half
+    };
+    let lens = 2.0 * PI * (segment(20.0, 5.0, a, 2.0 / apart) + segment(22.0, 4.0, b, -2.0 / apart));
+    let rings = 2.0 * PI * PI * (20.0 * 25.0 + 22.0 * 16.0) - lens;
+    let chamfer = 2.0 * PI * (0.041918732 * 17.923824 - 0.000450122 * 17.884612 - 0.000562737 * 18.010069);
+    let rebuilt = rings + chamfer;
+    let saved = 14421.45362946802;
+    assert!((saved - rings - 3.7227).abs() < 1e-4, "0.70.0 added {}", saved - rings);
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-two-rings-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.70.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    assert!((volume(&mut opened) - rebuilt).abs() < 1e-4, "rebuilt: {} vs {rebuilt}", volume(&mut opened));
+}
+
 /// The design of `variable-round-on-an-arc-0.67.1.sc`: a cylinder of radius 5 and height 6 cut
 /// by a box to the part with x >= 2.5, whose top rim is then an arc of 120 degrees (a rational
 /// curve, whose parameter does not run with its angle), rounded with a variable radius from 0.5

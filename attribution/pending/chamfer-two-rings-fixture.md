@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/chamfer-two-rings-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: two generated round rings, joined and chamfered (#38856), saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |

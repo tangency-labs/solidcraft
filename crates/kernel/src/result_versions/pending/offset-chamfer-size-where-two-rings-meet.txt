@@ -1,0 +1,1 @@
+offset: an equal chamfer of a circle split at both faces' seams, put back by Move or Offset Faces, is measured on the faces' curves, and one past the middle of a thin lens is refused, not put back smaller (blend-chamfer-size-where-two-rings-meet); the offset put-back shares the crate (#38856)
