@@ -5910,6 +5910,89 @@ fn a_hole_whose_wall_takes_the_whole_hollow_is_told_so() {
     }
 }
 
+/// A pin of radius `r` from z = 0 up to `h` with a half ball on top.
+fn domed_pin(r: f64, h: f64) -> Body {
+    let side = make_cylinder([0.0; 3], r, h).unwrap();
+    let ball = make_sphere([0.0, 0.0, h], r).unwrap();
+    crate::boolean::boolean(side, ball, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// An upright cylinder of radius `radius` from `floor` up past the top of a domed pin of radius
+/// `r`, its axis `off` from the pin's at `turn` degrees round from +X.
+#[allow(clippy::disallowed_methods)] // the test's own input, not ops geometry
+fn upright_bore(r: f64, [radius, off, turn]: [f64; 3], floor: f64) -> Body {
+    let (s, c) = det::sin_cos(turn * PI / 180.0);
+    make_cylinder([off * c, off * s, floor], radius, 4.0 * r).unwrap()
+}
+
+/// A domed pin open at its whole dome, with a bore down beside the dome's top so near that the
+/// bore's wall, `hole + t` about its axis, covers that point, a pole of the ball's sphere
+/// (#46126). The bore's rim does not run round the pole, and the rim its wall leaves on the ball
+/// does: the offset keeps each face's loops, so the shell was refused ("an offset edge could not
+/// be split where a loop gap or a step corner needs it"), and the sphere placed again along the
+/// face's area vector, a tenth of a degree off, kept the pole there. Just past the limit
+/// (`off > hole + t`) the shell built with the bore at -90 degrees, and it still does; at the
+/// other two angles it is refused there for another cause, as it was.
+///
+/// The cavity is the pin within the radius r - t above z = t, less the column of radius
+/// hole + t about the bore's axis from a wall below the bore's floor up; the walls end on the
+/// ball. The wall about the bore stands free in the cup where it keeps clear of the side's
+/// (`off + hole + t < r - t`): two bodies, otherwise one. Each volume is measured on that
+/// cavity made by cuts alone, and beside it stands the same worked out without the kernel:
+/// the pin, pi r^2 h + 2 pi r^3 / 3, less the bore and the cavity. The cavity is
+/// pi (r - t)^2 (h - t) + 2 pi (r^3 - (r^2 - (r - t)^2)^1.5) / 3 less the column; the bore and
+/// the column are integrals of the height up to the ball over their discs (the column's cut by
+/// the circle r - t), in polar coordinates about the bore's axis, Gauss-Legendre with 40 points
+/// on 8 pieces each way, split where that circle takes over (60 points change none of the
+/// nine decimals).
+#[test]
+fn a_bore_whose_wall_covers_the_top_of_an_open_dome_is_shelled() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    let (round, across): (&[f64], &[f64]) = (&[-90.0, -45.0, 30.0], &[-90.0]);
+    for ([r, h], [hole, off], floor, t, by_hand, turns) in [
+        ([5.0, 10.0], [0.5, 1.5], 9.0, 1.2, 515.334_948_007, round),
+        ([5.0, 10.0], [0.5, 1.65], 9.0, 1.2, 514.886_590_063, round),
+        ([5.0, 10.0], [1.0, 1.7], 9.0, 1.2, 540.157_362_448, round),
+        ([5.0, 10.0], [1.0, 2.1], 9.0, 1.2, 531.605_562_570, round),
+        ([6.0, 8.0], [0.6, 1.6], 7.0, 1.3, 630.603_583_958, round),
+        // past the limit
+        ([5.0, 10.0], [0.5, 1.75], 9.0, 1.2, 514.559_982_231, across),
+        ([5.0, 10.0], [1.0, 2.3], 9.0, 1.2, 526.432_609_062, across),
+    ] {
+        let pieces = if off + hole + t < r - t { 2 } else { 1 };
+        for &turn in turns {
+            let what = format!("r {r}, bore {hole} at {off} and {turn} degrees, wall {t}");
+            let part = less(domed_pin(r, h), upright_bore(r, [hole, off, turn], floor));
+            let within = make_cylinder([0.0, 0.0, t], r - t, h + r).unwrap();
+            let inside =
+                crate::boolean::boolean(within, domed_pin(r, h), crate::BooleanOp::Intersect);
+            let column = upright_bore(r, [hole + t, off, turn], floor - t);
+            let cavity = less(inside.unwrap().unwrap(), column);
+            let want = volume(&part) - volume(&cavity);
+            assert!(rel(want, by_hand) < 1e-8, "{what}: {want}");
+            for b in [read_back(&part), part] {
+                let o = order(&b);
+                let open = on_the_dome(&b, &o);
+                if let Err(e) = shell(&b, &o, &open, -t) {
+                    wrong.push(format!("{what}: {e:?}"));
+                    continue;
+                }
+                let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+                let (got, solids) = (volume(&b), b.solid_count().unwrap());
+                if failures > 0 || solids != pieces || rel(got, want) >= 1e-9 {
+                    wrong.push(format!(
+                        "{what}: {got}, not {want}, {solids} bodies, {failures} failures"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// `body` with every face that reaches past z = 10 and lies on no plane split by the plane
 /// through `origin` along `u` and `v`, where that plane meets it.
 fn dome_split(body: Body, plane: ([f64; 3], [f64; 3], [f64; 3])) -> Body {

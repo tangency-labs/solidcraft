@@ -7014,10 +7014,13 @@ fn shell_with_rim_clearance(
     for clearance in [
         Clearance::Features,
         tori,
-        Clearance::SpherePoles,
+        Clearance::SpherePoles(options.offset.distance),
         Clearance::SlantedRims,
     ] {
-        let fresh = matches!(clearance, Clearance::SpherePoles | Clearance::SlantedRims);
+        let fresh = matches!(
+            clearance,
+            Clearance::SpherePoles(_) | Clearance::SlantedRims
+        );
         // a shell already made, its pole on a rim, stands
         if clearance == Clearance::SlantedRims && pole_on_rim.is_some() {
             break;
@@ -7244,7 +7247,7 @@ pub(crate) fn inset_face_collapses(
 /// # Errors
 ///
 /// Those of the face use's selection and of `FaceuseOffset`.
-pub(super) fn inset_surface(
+pub(in crate::offset) fn inset_surface(
     kernel: &Kernel,
     original: &Brep,
     face: FaceId,

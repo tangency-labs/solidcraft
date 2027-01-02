@@ -1799,7 +1799,14 @@ one of them can be a sliver whose offset is empty. A joined face the shell keeps
 seam again. Last, a sphere whose rims do not run round its axis (a ball halved by a block's side
 that its axis runs along, both poles on the rim) is placed about the axis through its centre along
 the face's area vector, which puts a plane rim on a parallel: the offset's rim no longer meets a
-pole. This is done on a fresh copy, because a turn can run the sphere's seam across its face, pole to
+pole. On an open face a pole can also lie within the wall beside a rim, between the wall's surface
+and its inset, as a dome's top does where a bore beside it is nearer than its radius and the wall:
+the offset carries the rim over the pole, and the rim it leaves runs round the pole where the rim it
+comes from does not. Where the face's rims beside that wall close on themselves, as a round hole's
+rim does (in one piece, or cut by the face's seam), and the wall is a cone or a cylinder, the poles go
+onto its axis instead, inside both rims, where neither lies within any wall beside a rim or on a rim
+(`Walls::onto_an_axis`, `a_bore_whose_wall_covers_the_top_of_an_open_dome_is_shelled`,
+`solidcore-ops/src/offset/tests.rs`). This is done on a fresh copy, because a turn can run the sphere's seam across its face, pole to
 pole, and split it in two. That sphere is not put back, and that shell is kept only where it passes
 the full check. A shell made with the seam turned so keeps the poles on its rim, and stands only
 where the one with the sphere placed is refused. After that, again on a fresh copy and kept only

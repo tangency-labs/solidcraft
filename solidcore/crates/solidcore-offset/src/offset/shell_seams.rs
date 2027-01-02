@@ -101,7 +101,10 @@
 //! through its centre along the face's area vector ([`poles_clear_of_rims`]): a plane rim
 //! becomes a parallel, as on the block's top, and stays one in the offset. It moves the poles,
 //! which no turn about the axis does. The face keeps that sphere after the shell: put back, it
-//! would have its poles on the rim again.
+//! would have its poles on the rim again. An open face's rim can also be carried over a pole by the
+//! wall beside it (a bore beside a dome's top, whose wall covers that point, #46126): the rim the
+//! wall leaves then runs round the pole and the bore's own rim does not. There the poles go onto the
+//! wall's axis, inside both rims ([`Walls::onto_an_axis`]).
 //!
 //! The shell tries [`Clearance::Features`] after [`Clearance::Holes`] and, if still
 //! refused, [`Clearance::TorusRims`] on the same working copy, then [`Clearance::SpherePoles`]
@@ -134,7 +137,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::error::{Result, SolidError};
+use crate::error::{ignored, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -144,7 +147,9 @@ use crate::math::det;
 use crate::math::{Point3, Vec3, PI};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::offset::offset_executive::p2::inset_surface;
 use crate::query::edge::closest_point;
+use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::torus::Torus;
 use crate::topology::brep::p1 as bp1;
@@ -253,11 +258,12 @@ pub(crate) enum Clearance {
     /// Ring-torus rim features at this shell distance. The turn must stay distinguishable
     /// from the other toroidal supports in the result, including their offsets.
     TorusRims(f64),
-    /// A sphere's poles, from its face's rims: the sphere is placed about the axis the rims
-    /// run round ([`poles_clear_of_rims`]), and is not put back. Where one is, the other
-    /// faces' seams are turned as with [`Clearance::Features`], and [`SeamsCleared::features`]
-    /// counts the spheres only.
-    SpherePoles,
+    /// A sphere's poles, from its face's rims and, for an open face, the walls beside them at
+    /// this shell distance: the sphere is placed about the axis the rims run round
+    /// ([`poles_clear_of_rims`]), and is not put back. Where one is, the other faces' seams are
+    /// turned as with [`Clearance::Features`], and [`SeamsCleared::features`] counts the spheres
+    /// only.
+    SpherePoles(f64),
     /// The short side of a cone's or cylinder's band between a rim square to its axis and one
     /// a plane cuts at a slant: the seam goes where the band is longest ([`slanted_band`]).
     /// Where one is, the other faces' seams are turned as with [`Clearance::Features`], and
@@ -286,20 +292,20 @@ pub(crate) fn seams_clear_of_loops(
     }
     if clearance == Clearance::SlantedRims {
         let mut placed = join_slanted_rims(k, b, &mut out)?;
-        placed.extend(turn_faces(k, b, clearance, &[], &mut out)?);
+        placed.extend(turn_faces(k, b, clearance, &[], open, &mut out)?);
         placed.sort_unstable();
         placed.dedup();
         if !placed.is_empty() {
             join_seam_splits(k, b, open, &mut out)?;
-            turn_faces(k, b, Clearance::Features, &placed, &mut out)?;
+            turn_faces(k, b, Clearance::Features, &placed, open, &mut out)?;
         }
         out.features = placed.len();
         return Ok(out);
     }
-    let placed = turn_faces(k, b, clearance, &[], &mut out)?;
-    if clearance == Clearance::SpherePoles && !placed.is_empty() {
+    let placed = turn_faces(k, b, clearance, &[], open, &mut out)?;
+    if matches!(clearance, Clearance::SpherePoles(_)) && !placed.is_empty() {
         join_seam_splits(k, b, open, &mut out)?;
-        turn_faces(k, b, Clearance::Features, &placed, &mut out)?;
+        turn_faces(k, b, Clearance::Features, &placed, open, &mut out)?;
         out.features = placed.len();
     }
     Ok(out)
@@ -324,12 +330,12 @@ pub(crate) fn features_clear_of_loops_keeping(
             kept.push(f);
         }
     }
-    turn_faces(k, b, Clearance::Features, &kept, &mut out)?;
+    turn_faces(k, b, Clearance::Features, &kept, &[], &mut out)?;
     Ok(out)
 }
 
-/// Each face of `b` but `skip` given the surface [`placement_with`] finds it, the turns and
-/// the failures added to `out`: the faces turned.
+/// Each face of `b` but `skip` given the surface [`placement_with`] finds it (`open` the faces a
+/// shell leaves open), the turns and the failures added to `out`: the faces turned.
 ///
 /// # Errors
 ///
@@ -339,6 +345,7 @@ fn turn_faces(
     b: &mut Brep,
     clearance: Clearance,
     skip: &[FaceId],
+    open: &[FaceId],
     out: &mut SeamsCleared,
 ) -> Result<Vec<FaceId>> {
     let mut faces = Vec::new();
@@ -346,7 +353,7 @@ fn turn_faces(
         if skip.contains(&f) {
             continue;
         }
-        let (was, placed, rim) = match placement_with(k, b, f, clearance) {
+        let (was, placed, rim) = match placement_with(k, b, f, clearance, open) {
             Ok((Placement::Turn(placed), rim)) => match b.face(f)?.surface.clone() {
                 Some(was) => (was, *placed, rim),
                 // `placement` turns only a face with a surface
@@ -364,7 +371,7 @@ fn turn_faces(
                 faces.push(f);
                 out.features += usize::from(rim != Rim::Whole);
                 out.pole_on_rim |= rim == Rim::ThroughPole;
-                if clearance != Clearance::SpherePoles {
+                if !matches!(clearance, Clearance::SpherePoles(_)) {
                     out.turned.push(TurnedSeam {
                         was,
                         turned: placed,
@@ -540,7 +547,7 @@ pub fn placement(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Placement> {
         Some(SurfaceKind::Torus(_)) => Clearance::TorusRims(0.0),
         _ => Clearance::Features,
     };
-    placement_with(k, b, f, clearance).map(|(placed, _)| placed)
+    placement_with(k, b, f, clearance, &[]).map(|(placed, _)| placed)
 }
 
 /// What of a face's rims gave a turn its windows.
@@ -554,10 +561,11 @@ enum Rim {
     ThroughPole,
 }
 
-/// [`placement`] with the clearance `clearance`, and whether a rim's feature (not an inner
-/// loop) gave the turn a window: with [`Clearance::Holes`] a seam's loop with an edge that
-/// is neither a seam nor closed leaves the face ([`Leave::NotABand`]), unless those edges are
-/// a hole touching the seam ([`touching_holes`]).
+/// [`placement`] with the clearance `clearance` (`open` the faces a shell leaves open), and
+/// whether a rim's feature (not an inner loop) gave the turn a window: with
+/// [`Clearance::Holes`] a seam's loop with an edge that is neither a seam nor closed leaves the
+/// face ([`Leave::NotABand`]), unless those edges are a hole touching the seam
+/// ([`touching_holes`]).
 ///
 /// # Errors
 ///
@@ -567,9 +575,10 @@ fn placement_with(
     b: &mut Brep,
     f: FaceId,
     clearance: Clearance,
+    open: &[FaceId],
 ) -> Result<(Placement, Rim)> {
-    if clearance == Clearance::SpherePoles {
-        return poles_clear_of_rims(k, b, f).map(|placed| (placed, Rim::Broken));
+    if let Clearance::SpherePoles(distance) = clearance {
+        return poles_clear_of_rims(k, b, f, distance, open).map(|placed| (placed, Rim::Broken));
     }
     if clearance == Clearance::SlantedRims {
         return seam_on_the_long_side(k, b, f).map(|placed| (placed, Rim::Broken));
@@ -847,11 +856,22 @@ fn placement_with(
 /// that does not help leaves the face. The sphere's poles are not a feature of the body: placed again it is
 /// the same point set ([`turn_seam`]). A sphere with a procedural definition keeps it.
 ///
+/// The offset keeps each face's loops, so an open face's rim and the rim an inward wall of
+/// `distance` (< 0) leaves on its sphere must run round the same side of the poles. Where a pole
+/// lies within a wall beside a rim, the wall carries the rim over it, and the poles go onto that
+/// wall's axis instead where it can ([`Walls::onto_an_axis`]): a bore beside a dome's top.
+///
 /// # Errors
 ///
 /// Those of the queries of `f`'s loops and edges, of the edges' trimmed B-splines and closest
-/// points, and of the sphere's construction.
-fn poles_clear_of_rims(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Placement> {
+/// points, of the walls' insets, and of the sphere's construction.
+fn poles_clear_of_rims(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    distance: f64,
+    open: &[FaceId],
+) -> Result<Placement> {
     let leave = |why| Ok(Placement::Leave(why));
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return leave(Leave::NotAClosedCone);
@@ -898,6 +918,18 @@ fn poles_clear_of_rims(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Placement>
     let Ok([axis, x, y]) = area.make_unit_ortho_vectors(None) else {
         return leave(Leave::NoGap);
     };
+    // (solidcraft#46126) an open face's rim that a wall's inset carries over a pole
+    let walls = Walls {
+        sphere: (centre, radius),
+        rims: &rims,
+        wall: -distance,
+    };
+    let moved = if open.contains(&f) {
+        walls.onto_an_axis(k, b, f, open, axis)?
+    } else {
+        None
+    };
+    let [axis, x, y] = moved.unwrap_or([axis, x, y]);
     // a feature on a rim tilts the area vector a little: that axis is as good
     let sine = det::sin(k.tolerances.ang_tol_deg.to_radians());
     if axis.cross(position.z_axis()).length() <= sine {
@@ -912,6 +944,221 @@ fn poles_clear_of_rims(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Placement>
         }
     }
     Ok(Placement::Turn(Box::new(sphere_placed(k, &sphere, x, y)?)))
+}
+
+/// An open face on a sphere, its rims and the inward wall of a shell, for the walls beside the
+/// rims ([`poles_clear_of_rims`]).
+struct Walls<'a> {
+    /// The sphere's centre and radius.
+    sphere: (Point3, f64),
+    /// The face's rims: each of its edges but a seam.
+    rims: &'a [EdgeId],
+    /// The wall, positive inward.
+    wall: f64,
+}
+
+impl Walls<'_> {
+    /// The axis through the sphere's centre and the point where the axis of a cone or cylinder
+    /// beside a rim of face `f` meets the sphere nearest that rim, with two unit vectors square to
+    /// it, where the rims beside that wall close on themselves on `f` ([`Self::closed_beside`]:
+    /// a round hole's rim, in one piece or cut by the face's seam) and a pole of `axis` lies within
+    /// the wall ([`Self::within`]). That rim's offset is then the one closed curve where the
+    /// wall's inset meets the sphere, and the offset carries the rim over the pole: the rim it
+    /// leaves runs round the other side of the pole from the rim it comes from. On the wall's axis the new pole lies inside both, as the inset of a round
+    /// hole's wall runs round the hole. Only where neither new pole lies within a wall beside any
+    /// rim or within a rim's tolerance of it; `None` otherwise, and for an outward wall.
+    ///
+    /// # Errors
+    ///
+    /// Those of the queries of the rims and their faces, and of the walls' insets.
+    fn onto_an_axis(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        f: FaceId,
+        open: &[FaceId],
+        axis: Vec3,
+    ) -> Result<Option<[Vec3; 3]>> {
+        if self.wall.is_nan() || self.wall <= 0.0 {
+            return Ok(None);
+        }
+        let (centre, radius) = self.sphere;
+        let poles = |axis: Vec3| [centre + axis * radius, centre - axis * radius];
+        for &e in self.rims {
+            let Some(n) = beside(b, f, e, open)? else {
+                continue;
+            };
+            if !self.closed_beside(b, f, open, n)? {
+                continue;
+            }
+            let Some(Implicit::Cone {
+                origin,
+                axis: along,
+                ..
+            }) = wall_surface(b, n)?
+            else {
+                continue;
+            };
+            let mut carried = false;
+            for pole in poles(axis) {
+                carried |= self.within(k, b, n, e, pole)? == Some(true);
+            }
+            if !carried {
+                continue;
+            }
+            // the points of the cone's axis on the sphere: origin + s along, |. - centre| = radius
+            let w = origin - centre;
+            let half = along.dot(w);
+            let disc = half * half - (w.dot(w) - radius * radius);
+            if disc.is_nan() || disc <= 0.0 {
+                continue;
+            }
+            let mut nearest: Option<(f64, Point3)> = None;
+            for s in [-half - disc.sqrt(), -half + disc.sqrt()] {
+                let at = origin + along * s;
+                let Some(found) = closest_point(k, b, e, at)? else {
+                    continue;
+                };
+                if nearest.is_none_or(|(d, _)| found.distance < d) {
+                    nearest = Some((found.distance, at));
+                }
+            }
+            let Some((_, at)) = nearest else {
+                continue;
+            };
+            let Ok([towards, x, y]) = (at - centre).make_unit_ortho_vectors(None) else {
+                continue;
+            };
+            if self.clear(k, b, f, open, poles(towards))? {
+                return Ok(Some([towards, x, y]));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the rims of face `f` beside the wall `n` close on themselves: each end of one is
+    /// the end of an even number of them, a closed edge's one vertex counting twice. A rim that
+    /// goes on onto another face, or along another wall, does not.
+    ///
+    /// # Errors
+    ///
+    /// Those of the rims' faces and vertices.
+    fn closed_beside(&self, b: &Brep, f: FaceId, open: &[FaceId], n: FaceId) -> Result<bool> {
+        let mut ends: BTreeMap<VertexId, usize> = BTreeMap::new();
+        for &g in self.rims {
+            if beside(b, f, g, open)? != Some(n) {
+                continue;
+            }
+            let (Some(start), Some(end)) = edge::start_end_vertices(b, g)? else {
+                return Ok(false);
+            };
+            for v in [start, end] {
+                *ends.entry(v).or_insert(0) += 1;
+            }
+        }
+        // each count even
+        Ok(!ends.is_empty() && ends.values().all(|count| count & 1 == 0))
+    }
+
+    /// Whether each of `poles` lies farther than a rim's tolerance from every rim of face `f` and
+    /// within no wall beside one ([`Self::within`]), each wall a plane, cone, cylinder, sphere
+    /// or torus.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::within`] and of the rims' closest points.
+    fn clear(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        f: FaceId,
+        open: &[FaceId],
+        poles: [Point3; 2],
+    ) -> Result<bool> {
+        for pole in poles {
+            for &e in self.rims {
+                let near = b.edge(e)?.tolerance.max(b.tolerance());
+                if !closest_point(k, b, e, pole)?.is_some_and(|c| c.distance > near) {
+                    return Ok(false);
+                }
+                let Some(n) = beside(b, f, e, open)? else {
+                    continue;
+                };
+                if self.within(k, b, n, e, pole)? != Some(false) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether `point` lies within the wall of face `n` beside the rim `e`: between `n`'s
+    /// surface and that surface inset by the wall, or within the rim's tolerance of either,
+    /// by their equations ([`Implicit::signed_distance`]); `None` where either is not a plane,
+    /// cone, cylinder, sphere or torus, or they are not of one kind.
+    ///
+    /// # Errors
+    ///
+    /// Those of the rim's and the faces' queries; a cancellation, or an unported step, of the
+    /// inset.
+    fn within(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        n: FaceId,
+        e: EdgeId,
+        point: Point3,
+    ) -> Result<Option<bool>> {
+        let Some(own) = wall_surface(b, n)? else {
+            return Ok(None);
+        };
+        let inset = ignored(inset_surface(k, b, n, self.wall, b.tolerance()))?.flatten();
+        let Some(inset) = inset.as_ref().and_then(AnalyticSupport::of) else {
+            return Ok(None);
+        };
+        let inset = inset.implicit();
+        let mut from_inset = inset.signed_distance(point);
+        match (own, inset) {
+            // a plane's inset may face the other way
+            (Implicit::Plane { normal, .. }, Implicit::Plane { normal: other, .. }) => {
+                if normal.dot(other) < 0.0 {
+                    from_inset = -from_inset;
+                }
+            }
+            (Implicit::Cone { .. }, Implicit::Cone { .. })
+            | (Implicit::Sphere { .. }, Implicit::Sphere { .. })
+            | (Implicit::Torus { .. }, Implicit::Torus { .. }) => {}
+            _ => return Ok(None),
+        }
+        let from_own = own.signed_distance(point);
+        let near = b.edge(e)?.tolerance.max(b.tolerance());
+        let on_either = from_own.abs() <= near || from_inset.abs() <= near;
+        Ok(Some(on_either || (from_own < 0.0) != (from_inset < 0.0)))
+    }
+}
+
+/// The face across the rim `e` from face `f`, where it is one face and not open.
+///
+/// # Errors
+///
+/// Those of the edge's faces.
+fn beside(b: &Brep, f: FaceId, e: EdgeId, open: &[FaceId]) -> Result<Option<FaceId>> {
+    let faces = edge::faces(b, e, None)?;
+    let mut others = faces.iter().copied().filter(|&g| g != f);
+    Ok(match (others.next(), others.next()) {
+        (Some(n), None) if !open.contains(&n) => Some(n),
+        _ => None,
+    })
+}
+
+/// The equation of face `n`'s surface, where it is a plane, cone, cylinder, sphere or torus.
+///
+/// # Errors
+///
+/// Those of the face.
+fn wall_surface(b: &Brep, n: FaceId) -> Result<Option<Implicit>> {
+    let surface = b.face(n)?.surface.as_ref();
+    Ok(surface.and_then(AnalyticSupport::of).map(|s| s.implicit()))
 }
 
 /// A band of a cone or cylinder closed round its axis, between a rim on one of its parallels
@@ -1711,7 +1958,7 @@ mod tests {
                 });
                 axes.next().unwrap()
             };
-            let poles = Clearance::SpherePoles;
+            let poles = Clearance::SpherePoles(0.0);
             let cleared = seams_clear_of_loops(&mut k, &mut part, &[], poles).unwrap();
             assert!(cleared.not_cleared.is_empty(), "{:?}", cleared.not_cleared);
             assert_eq!(cleared.features, placed, "{centre:?}");
