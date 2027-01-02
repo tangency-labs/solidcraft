@@ -160,6 +160,8 @@ struct Batch {
     /// The product definition whose shape the walk was reading ([`Reader::walk_owner`]): the
     /// part whose material its bodies get.
     owner: Option<u64>,
+    /// The shape representation whose items formed this batch.
+    rep: u64,
 }
 
 /// The units of a representation context (GLOBAL_UNIT_ASSIGNED_CONTEXT) and its distance
@@ -1123,6 +1125,21 @@ impl Reader {
         Ok(frame_matrix(&reader.frame(item)?))
     }
 
+    /// Map every shape representation to the product definitions that own it, independently of
+    /// whether the file declares any materials.
+    fn index_rep_owners(&mut self) {
+        let mut owned: Vec<(u64, Vec<u64>)> = self.pd_reps.iter().map(|(pd, reps)| (*pd, reps.clone())).collect();
+        owned.sort();
+        for (pd, reps) in owned {
+            for r in self.rep_closure(&reps) {
+                let owners = self.rep_owner.entry(r).or_default();
+                if !owners.contains(&pd) {
+                    owners.push(pd);
+                }
+            }
+        }
+    }
+
     /// The physical materials the file states ([`solidcore_step::material::read`]): each part's,
     /// by its product definition, and each shape aspect's, by its part and item. A body takes its
     /// part's material where the walk reads it ([`Batch::owner`]), so a solid two parts share
@@ -1146,16 +1163,6 @@ impl Reader {
                     }
                 }
                 Target::Items { definition: None, .. } => {}
-            }
-        }
-        let mut owned: Vec<(u64, Vec<u64>)> = self.pd_reps.iter().map(|(pd, reps)| (*pd, reps.clone())).collect();
-        owned.sort();
-        for (pd, reps) in owned {
-            for r in self.rep_closure(&reps) {
-                let owners = self.rep_owner.entry(r).or_default();
-                if !owners.contains(&pd) {
-                    owners.push(pd);
-                }
             }
         }
     }
@@ -1363,6 +1370,7 @@ impl Reader {
                         product: product.to_string(),
                         instance: instance.map(str::to_string),
                         owner: self.walk_owner,
+                        rep,
                     });
                     let comes_in = self.comes_in(&self.within);
                     for item in batch {
@@ -3240,6 +3248,7 @@ impl LiveReading {
         if body_index.is_none() {
             rd.stated = solidcore_step::validation::read(&ex);
         }
+        rd.index_rep_owners();
         rd.read_materials();
         // Roots: product definitions that are nobody's component.
         let child_pds: HashSet<u64> =
@@ -3439,7 +3448,13 @@ impl LiveReading {
             rd.warn(format!("{} entity ids are defined twice (first #{first}); the first definitions were used", ex.duplicates.len()));
         }
         let declared = solidcore_record::step::protocol::declared(&ex.schemas);
-        if let Some(mut warning) = declared.warning {
+        let definitions = rd.plan.iter().flat_map(|item| {
+            let Some(batch) = rd.batches.get(item.batch) else {
+                return Vec::new();
+            };
+            if let Some(owner) = batch.owner { vec![owner] } else { rd.rep_owner.get(&batch.rep).cloned().unwrap_or_default() }
+        });
+        if let Some(mut warning) = solidcore_step::protocol::import_warning(&ex, definitions) {
             if matches!(declared.protocol, solidcore_record::step::protocol::Protocol::Ap242(None)) {
                 warning.push_str(". No edition for consistent_uncertainty WR1, so it was not checked");
             }

@@ -14,7 +14,10 @@
 //!
 //! Deviations: none.
 
+use std::collections::BTreeSet;
 use std::fmt;
+
+use super::p21::Exchange;
 
 /// Most `FILE_SCHEMA` names looked at for a protocol.
 pub const MAX_SCHEMAS: usize = 16;
@@ -68,6 +71,14 @@ impl Ap242Edition {
             Ap242Edition::Third => 2022,
             Ap242Edition::Fourth => 2025,
         }
+    }
+
+    /// Exporters also write draft years or zero. Only a publication year identifies an edition, and
+    /// not the first one's: programs that write a newer edition often leave 2014 there.
+    fn from_year(year: i64) -> Option<Self> {
+        [Self::Second, Self::Third, Self::Fourth]
+            .into_iter()
+            .find(|edition| edition.year() == year)
     }
 
     /// The `FILE_SCHEMA` name a written file declares the edition with. Edition 4 is written as
@@ -170,6 +181,65 @@ pub fn declared(schemas: &[String]) -> Declared {
         };
         warned(Protocol::Unknown, warning)
     })
+}
+
+/// The import warning for the selected schema. Only a known AP242 edition can disagree
+/// with the protocol year, and only in the context of the products being imported.
+pub fn import_warning(ex: &Exchange, definitions: impl Iterator<Item = u64>) -> Option<String> {
+    let declaration = declared(&ex.schemas);
+    let Protocol::Ap242(Some(edition)) = declaration.protocol else {
+        return declaration.warning;
+    };
+    let year = protocol_year(ex, definitions)?;
+    let other = Ap242Edition::from_year(year)?;
+    (other != edition).then(|| {
+        format!(
+            "FILE_SCHEMA declares AP242 edition {} ({}), but APPLICATION_PROTOCOL_DEFINITION gives the year {year}",
+            edition.number(),
+            edition.year()
+        )
+    })
+}
+
+/// Follow each body's product definition to its application context. Separate parts
+/// may have separate contexts. Use the year only if their AP242 declarations agree.
+fn protocol_year(ex: &Exchange, definitions: impl Iterator<Item = u64>) -> Option<i64> {
+    let contexts: BTreeSet<_> = definitions
+        .filter_map(|id| {
+            let pd = ex.get(id)?.records.iter().find(|r| {
+                matches!(
+                    r.name.as_str(),
+                    "PRODUCT_DEFINITION" | "PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS"
+                )
+            })?;
+            let context = ex.get(pd.params.get(3)?.as_ref_id()?)?;
+            let record = context.records.iter().find(|r| {
+                matches!(
+                    r.name.as_str(),
+                    "APPLICATION_CONTEXT_ELEMENT" | "PRODUCT_DEFINITION_CONTEXT" | "DESIGN_CONTEXT"
+                )
+            })?;
+            let app = record.params.get(1)?.as_ref_id()?;
+            ex.get(app)?.has("APPLICATION_CONTEXT").then_some(app)
+        })
+        .collect();
+    if contexts.is_empty() {
+        return None;
+    }
+    let mut years = ex.entities.values().filter_map(|entity| {
+        let p = entity.record("APPLICATION_PROTOCOL_DEFINITION")?;
+        let name = p.get(1)?.as_str()?.trim();
+        let app = p.get(3)?.as_ref_id()?;
+        if !contexts.contains(&app)
+            || !(name.eq_ignore_ascii_case("ap242_managed_model_based_3d_engineering")
+                || name.eq_ignore_ascii_case(AP242))
+        {
+            return None;
+        }
+        Some(p.get(2).and_then(super::p21::Param::as_i64))
+    });
+    let first = years.next()??;
+    years.all(|year| year == Some(first)).then_some(first)
 }
 
 fn known(protocol: Protocol) -> Declared {
@@ -311,6 +381,94 @@ mod tests {
         let d = of(&["AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF"]);
         assert_eq!(d.protocol, Protocol::Ap242(None));
         assert!(d.warning.is_some_and(|w| w.contains("without its edition")));
+    }
+
+    #[test]
+    fn only_another_published_ap242_year_contradicts_the_edition() {
+        use Ap242Edition::{First, Fourth, Second, Third};
+
+        for (edition, year, warns) in [
+            (First, 2011, false),
+            (First, 2013, false),
+            (Fourth, 0, false),
+            (Fourth, 2025, false),
+            (Second, 2014, false),
+            (Third, 2014, false),
+            (Fourth, 2014, false),
+            (First, 2020, true),
+            (Second, 2022, true),
+            (Third, 2020, true),
+            (Fourth, 2022, true),
+        ] {
+            let ex = super::super::p21::parse(&format!(
+                "ISO-10303-21;HEADER;FILE_SCHEMA(('{}'));ENDSEC;
+                 DATA;
+                 #1=APPLICATION_CONTEXT('');
+                 #2=APPLICATION_PROTOCOL_DEFINITION('','ap242_managed_model_based_3d_engineering',{year},#1);
+                 #3=PRODUCT_DEFINITION_CONTEXT('',#1,'design');
+                 #4=PRODUCT_DEFINITION('','',$,#3);
+                 ENDSEC;END-ISO-10303-21;",
+                edition.schema()
+            ))
+            .unwrap();
+            let warning = import_warning(&ex, [4].into_iter());
+            assert_eq!(
+                warning.is_some(),
+                warns,
+                "{edition:?} + {year}: {warning:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_imported_products_ap242_context_can_contradict_the_edition() {
+        use super::super::p21::parse;
+
+        let input = "ISO-10303-21;HEADER;FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 7 1 4 }'));ENDSEC;
+             DATA;
+             #1=APPLICATION_CONTEXT('managed model based 3d engineering');
+             #2=APPLICATION_CONTEXT('managed model based 3d engineering');
+             #3=PRODUCT_DEFINITION_CONTEXT('',#1,'design');
+             #4=PRODUCT_DEFINITION_CONTEXT('',#2,'design');
+             #5=PRODUCT_DEFINITION('','',$,#3);
+             #6=PRODUCT_DEFINITION('','',$,#4);
+             #7=APPLICATION_PROTOCOL_DEFINITION('','ap242_managed_model_based_3d_engineering',2020,#1);
+             #8=APPLICATION_PROTOCOL_DEFINITION('','AP242_MANAGED_MODEL_BASED_3D_ENGINEERING',2025,#2);
+             #9=APPLICATION_PROTOCOL_DEFINITION('','automotive_design',2000,#2);
+             ENDSEC;END-ISO-10303-21;";
+        let mut ex = parse(input).unwrap();
+        let warning = |ex: &Exchange, ids: &[u64]| import_warning(ex, ids.iter().copied());
+        assert_eq!(warning(&ex, &[6]), None);
+        assert_eq!(warning(&ex, &[5, 6]), None);
+        assert_eq!(warning(&ex, &[]), None);
+        let mismatch = warning(&ex, &[5]).unwrap();
+        assert!(mismatch.contains("APPLICATION_PROTOCOL_DEFINITION"));
+        assert!(mismatch.contains("2020") && mismatch.contains("2025"));
+        let unanimous = parse(&input.replace(",2025,", ",2020,")).unwrap();
+        assert_eq!(warning(&unanimous, &[5, 6]), Some(mismatch.clone()));
+        // One context at 2020 and another with an unset year do not unanimously agree on 2020.
+        let unset_other = parse(&input.replace(",2025,", ",$,")).unwrap();
+        assert_eq!(warning(&unset_other, &[5, 6]), None);
+        // Complex PRODUCT_DEFINITION_CONTEXT stores frame_of_reference in APPLICATION_CONTEXT_ELEMENT.
+        let complex = parse(&input.replace(
+            "#4=PRODUCT_DEFINITION_CONTEXT('',#2,'design');",
+            "#4=(APPLICATION_CONTEXT_ELEMENT('',#2)PRODUCT_DEFINITION_CONTEXT('design'));",
+        ))
+        .unwrap();
+        assert_eq!(warning(&complex, &[5, 6]), None);
+        let subtypes = input
+            .replace("PRODUCT_DEFINITION_CONTEXT", "DESIGN_CONTEXT")
+            .replace(
+                "PRODUCT_DEFINITION('','',$,#3)",
+                "PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS('','',$,#3,())",
+            );
+        assert_eq!(warning(&parse(&subtypes).unwrap(), &[5]), Some(mismatch));
+        ex.schemas = vec![Ap242Edition::Second.schema()];
+        assert_eq!(warning(&ex, &[5]), None);
+        ex.schemas = vec![Ap242Edition::First.schema()];
+        assert!(warning(&ex, &[6]).unwrap().contains("2014"));
+        ex.schemas = vec![ap242("1 0 10303 442 9 1 4")];
+        assert!(warning(&ex, &[6]).unwrap().contains("names no edition"));
     }
 
     #[test]
