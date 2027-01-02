@@ -321,6 +321,25 @@ fn a_prong_picked_for_the_name_stays_picked() {
     }
 }
 
+/// An edit sends the saved point again, as the window does. With W = 20 that point, at x = 32, is in no piece any more,
+/// and with W = 80 it is in the left prong. The right one stays the picked one, also where the edit moves the plane.
+#[test]
+fn an_edit_that_sends_the_saved_point_again_keeps_the_picked_prong() {
+    for (pick, count) in [(json!({"trim_piece": {"sides": [false], "at": [32, 5, 5]}}), 1), (json!({"keep_name_at": [32, 5, 5]}), 3)] {
+        let mut s = fork_split(pick.clone());
+        for (w, y) in [(20.0, 10.0), (20.0, 8.0), (80.0, 8.0), (80.0, 10.0)] {
+            set(&mut s, "W", w);
+            let mut params = json!({"body": "Fork", "trim_planes": [{"origin": [0, y, 0], "normal": [0, 1, 0]}]});
+            params.as_object_mut().unwrap().append(&mut pick.as_object().unwrap().clone());
+            run(&mut s, "timeline.redefine", json!({"feature": "Split", "command": "solid.split_body", "params": params}));
+            let all = bodies(&s);
+            let want = [10.0 * y * (w / 2.0 - 2.0), w / 2.0 + 2.0, 0.0];
+            assert_eq!(all.len(), count, "{pick}, W = {w}, y = {y}: {all:?}");
+            assert!(all[0].0 == "Fork" && all[0].1.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6), "{pick}, W = {w}, y = {y}: {all:?}");
+        }
+    }
+}
+
 /// The one piece a trim keeps stays the picked one when the plane moves. With the plane turned over its side is the
 /// other half of the fork, and the point, which decides again, lies outside that: the edit is refused and
 /// nothing changes. The rest of the fork has the picked prong's outer face too.
