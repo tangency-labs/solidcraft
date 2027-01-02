@@ -214,6 +214,180 @@ fn full_length_rollover_builds_at_every_size() {
     }
 }
 
+/// The step of [`step`] with its wall turned: the foot runs from (0, 0, 0) to (s, 0, [`LENGTH`]),
+/// so the strip is `w` wide at one end and `w - s` at the other.
+fn turned_step(w: f64, s: f64) -> Body {
+    let corners = [[-10.0, 0.0], [0.0, 0.0], [s, LENGTH], [-10.0, LENGTH]];
+    let sides: Vec<Curve> = (0..4)
+        .map(|i| {
+            let [start, end] = [corners[i], corners[(i + 1) % 4]].map(|[x, z]| [x, 0.0, z]);
+            Curve::Line { start, end }
+        })
+        .collect();
+    let up = [0.0, 1.0, 0.0];
+    let wall = extrude(&sides, up, 10.0, 0.0, DraftCorner::default(), true).unwrap();
+    let base = make_box([-10.0, -5.0, 0.0], [10.0 + w, 5.0, LENGTH]).unwrap();
+    boolean(base, wall, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// The volume of [`turned_step`] with its rim rounded `r1` and its foot `r`.
+///
+/// The wall is x = m z, m = s / [`LENGTH`], and the strip is flat up to x = a = w - r1, where the
+/// rim's round about the axis (a, -r1) begins. The foot's ball touches the wall, so its centre is at
+/// x = m q + r sqrt(1 + m^2) for the station q. Where that is past a, the ball touches the rim's
+/// round: its centre is r + r1 from that round's axis, and so c(q) high with
+/// (c + r1)^2 = (r + r1)^2 - (x - a)^2; otherwise it is r high, on the flat. The round fills what no
+/// ball reaches: over (x, z), from the strip or the rim's round up to the least, over q, of
+/// c(q) - sqrt(r^2 - (x - x(q))^2 - (z - q)^2). At the height z the ball centred there touches the
+/// strip's side at r1 / (r + r1) of the way from a to its centre, which ends the fill. The stations
+/// past the ends count too: the round runs on there and the end faces cut it.
+fn turned_expected(w: f64, s: f64, r1: f64, r: f64) -> f64 {
+    let (m, a) = (s / LENGTH, w - r1);
+    let slant = (1.0 + m * m).sqrt();
+    let centre = |q: f64| m * q + r * slant;
+    let height = |q: f64| {
+        let past = (centre(q) - a).max(0.0);
+        if past > 0.0 {
+            ((r + r1) * (r + r1) - past * past).sqrt() - r1
+        } else {
+            r
+        }
+    };
+    let under = |x: f64, z: f64| {
+        // the stations whose ball stands over (x, z)
+        let (half, rest) = (
+            z + m * (x - r * slant),
+            z * z + (x - r * slant) * (x - r * slant) - r * r,
+        );
+        let reach = (half * half - slant * slant * rest).max(0.0).sqrt();
+        let (mut lo, mut hi) = (
+            (half - reach) / (slant * slant),
+            (half + reach) / (slant * slant),
+        );
+        let at = |q: f64| {
+            let (dx, dz) = (x - centre(q), z - q);
+            height(q) - (r * r - dx * dx - dz * dz).max(0.0).sqrt()
+        };
+        for _ in 0..80 {
+            let (p, q) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+            if at(p) < at(q) {
+                hi = q;
+            } else {
+                lo = p;
+            }
+        }
+        at(0.5 * (lo + hi))
+    };
+    let strip = |x: f64| {
+        let past = (x - a).max(0.0);
+        (r1 * r1 - past * past).sqrt() - r1
+    };
+    let (rows, columns) = (50, 200);
+    let mut added = 0.0;
+    for row in 0..rows {
+        let z = LENGTH * (f64::from(row) + 0.5) / f64::from(rows);
+        let end = if centre(z) > a {
+            a + (centre(z) - a) * r1 / (r + r1)
+        } else {
+            centre(z)
+        };
+        // from the wall, where the ball's side stands upright: x = wall + (to - wall) v^2
+        let wall = m * z;
+        let middle = a.min(end).max(wall);
+        for i in 0..columns {
+            let v = (f64::from(i) + 0.5) / f64::from(columns);
+            let (near, far) = (wall + (middle - wall) * v * v, middle + (end - middle) * v);
+            added += (under(near, z) - strip(near)) * 2.0 * v * (middle - wall);
+            added += (under(far, z) - strip(far)) * (end - middle);
+        }
+    }
+    added *= LENGTH / f64::from(rows) / f64::from(columns);
+    let wall = 10.0 * (10.0 + 0.5 * s) * LENGTH;
+    (10.0 + w) * 5.0 * LENGTH + wall - r1 * r1 * (1.0 - PI / 4.0) * LENGTH + added
+}
+
+/// The same rollover where the foot and the rim are not parallel (SolidCraft #45784): the strip is
+/// wider at one end, and the ball touches the rim's round all along the foot. It was refused, and
+/// the application built the round on the flat carried on, which left a step along the rim's
+/// round. The round has as many faces as between parallel edges. In one call two rounds that meet
+/// like this build at one radius only, as between parallel edges.
+#[test]
+fn a_foot_s_round_rolls_onto_a_rim_s_round_that_runs_at_an_angle_to_it() {
+    fixes();
+    let faces = |b: &Body| b.to_record().unwrap().0.faces.len();
+    // a strip wide enough for both rounds at both ends, which was right before, checks the oracle
+    for (w, s, r1, r) in [
+        (8.0, 0.3, 3.0, 4.0),
+        (5.0, 0.3, 3.0, 4.0),
+        (5.0, -0.3, 3.0, 4.0),
+        (5.0, 0.01, 3.0, 4.0),
+        (6.0, 0.3, 4.0, 4.0),
+        (4.5, -1.0, 4.0, 3.0),
+    ] {
+        let rim = [w, 0.0, 0.5 * LENGTH];
+        let foot = |s: f64| [0.5 * s, 0.0, 0.5 * LENGTH];
+        let in_turn = |s: f64| {
+            let b = turned_step(w, s);
+            for (at, size) in [(rim, r1), (foot(s), r)] {
+                let e = edge_at(&b, at);
+                blend(&b, Blend::Round, &[e], &[size], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{w} {s} {r1} {r}: {e}"));
+            }
+            b
+        };
+        let mut built = vec![in_turn(s)];
+        if (r1 - r).abs() < 1e-12 {
+            let b = turned_step(w, s);
+            let both = [edge_at(&b, rim), edge_at(&b, foot(s))];
+            blend(&b, Blend::Round, &both, &[r1, r], &[], Corners::Filled).unwrap();
+            built.push(b);
+        }
+        let want = turned_expected(w, s, r1, r);
+        for b in built {
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{w} {s} {r1} {r}: {report}");
+            let got = b.volume(1e-9).unwrap();
+            assert!(
+                (got - want).abs() < 2e-3,
+                "{w} {s} {r1} {r}: {got} against {want}"
+            );
+            assert_eq!(faces(&b), faces(&in_turn(0.0)), "{w} {s} {r1} {r}");
+        }
+    }
+}
+
+/// No such rollover past a cut through the strip alone: the strip is cut off at a slant from the
+/// wall's corner, so nothing closes a round that runs on past the cut. The foot's round is refused
+/// for its size, beside a rim that runs at an angle to it as beside a parallel one.
+#[test]
+fn a_foot_s_round_is_not_rolled_past_a_strip_cut_off_at_a_slant() {
+    fixes();
+    for s in [0.0, 0.3, -0.3] {
+        let corners = [
+            [-10.0, 0.0],
+            [0.0, 0.0],
+            [5.0, 0.5],
+            [5.0 + s, LENGTH],
+            [-10.0, LENGTH],
+        ];
+        let sides: Vec<Curve> = (0..5)
+            .map(|i| {
+                let [start, end] = [corners[i], corners[(i + 1) % 5]].map(|[x, z]| [x, -5.0, z]);
+                Curve::Line { start, end }
+            })
+            .collect();
+        let up = [0.0, 1.0, 0.0];
+        let base = extrude(&sides, up, 5.0, 0.0, DraftCorner::default(), true).unwrap();
+        let wall = make_box([-10.0, 0.0, 0.0], [10.0, 10.0, LENGTH]).unwrap();
+        let b = boolean(base, wall, BooleanOp::Union).unwrap().unwrap();
+        let rim = edge_at(&b, [5.0 + 0.5 * s, 0.0, 0.5 * (LENGTH + 0.5)]);
+        blend(&b, Blend::Round, &[rim], &[3.0], &[], Corners::Filled).unwrap();
+        let foot = edge_at(&b, [0.0, 0.0, 0.5 * LENGTH]);
+        let got = blend(&b, Blend::Round, &[foot], &[4.0], &[], Corners::Filled);
+        assert!(matches!(got, Err(Error::TooLarge { .. })), "{s}: {got:?}");
+    }
+}
+
 /// The plate from `x0` to `x1` and from `y0` to `y1` whose two ends lean: they lie at
 /// `z = lean[0] x` and `z = LENGTH + lean[1] x`.
 fn leaning_plate([x0, x1]: [f64; 2], [y0, y1]: [f64; 2], lean: [f64; 2]) -> Body {

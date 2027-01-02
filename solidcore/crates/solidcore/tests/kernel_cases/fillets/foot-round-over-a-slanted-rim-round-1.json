@@ -1,0 +1,108 @@
+{
+ "area": "fillets",
+ "bodies": {
+  "b12": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [
+    "b12"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b14"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b14"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b17"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [],
+       "index": 3
+      }
+     ]
+    },
+    "kind": "round",
+    "sizes": [
+     4.0
+    ],
+    "turn": "mitre_first"
+   }
+  }
+ ],
+ "case": "foot-round-over-a-slanted-rim-round-1",
+ "expected": {
+  "body_count": 1,
+  "method": "The base, a trapezium of 24 x (30 + 29.7) / 2 = 716.4, 30 high = 21492; the block 56 x 24 x 20 = 26880; the rim's round takes 4^2 (1 - pi/4) 24 = 82.407107. With m = 0.3 / 24 the second ball's centre at the station q is 4 sqrt(1 + m^2) before the wall x = m q, where it is past x = -2 by d(q), and it touches the rim's round about the axis (-2, 34), so its centre is at z = 34 - sqrt(8^2 - d(q)^2). The round fills what no such ball, at any station, reaches, up to the underside or the rim's round, as far as the ball touches it. Integrated over x and y with 40 and with 90 Gauss points each way, alike to 1e-8: 66.393838. V = 21492 + 26880 - 82.407107 + 66.393838 = 48355.986731 mm3.",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#45784"
+  ],
+  "tolerance": {
+   "rel": 2e-08
+  },
+  "volume_mm3": 48355.986731,
+  "what": "a block that overhangs a wall by 6 mm at one end and 6.3 at the other, its lower rim rounded 4 mm and then the edge where the wall meets its underside 4 mm: too narrow for both on the flat, so the second round rolls onto the first all along, which runs at an angle to it"
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "outcome": {
+  "ran": true,
+  "raw_counts": {
+   "edges": 27,
+   "faces": 11,
+   "vertices": 18
+  }
+ },
+ "records": "foot-round-over-a-slanted-rim-round-1.bodies.json.gz",
+ "result": [
+  {
+   "body": "Body1",
+   "made": "b17"
+  }
+ ],
+ "rig": {
+  "error": null,
+  "known_failing": null,
+  "measured": {
+   "area_mm2": 9040.115917758383,
+   "body_count": 1,
+   "edges": 27,
+   "faces": 11,
+   "vertices": 18,
+   "volume_mm3": 48355.98673100676
+  },
+  "refused_with": null,
+  "status": "pass"
+ },
+ "sources": [
+  "tangency-labs/solidcraft#45784"
+ ],
+ "traced_ops": [
+  "extrude",
+  "extrude",
+  "boolean_tagged",
+  "tagged",
+  "blend_dropping",
+  "tagged",
+  "blend_dropping"
+ ],
+ "ungraded": [],
+ "what": "a block that overhangs a wall by 6 mm at one end and 6.3 at the other, its lower rim rounded 4 mm and then the edge where the wall meets its underside 4 mm: too narrow for both on the flat, so the second round rolls onto the first all along, which runs at an angle to it",
+ "why_not": []
+}
