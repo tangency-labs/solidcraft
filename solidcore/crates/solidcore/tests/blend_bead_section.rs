@@ -5537,7 +5537,7 @@ fn a_rib_or_a_boss_under_a_bead_is_told_as_run_into() {
                     panic!("{what}: {notice:?}");
                 };
                 assert!(
-                    (x - 1e-6..=35.0 + 1e-6).contains(&at.x)
+                    (x - 1e-6..=(x + long).min(35.0) + 1e-6).contains(&at.x)
                         && at.y.abs() < 1e-6
                         && (z - 1e-6..=z + 1.0 + 1e-6).contains(&at.z),
                     "{what}: {at:?}"
@@ -5546,6 +5546,33 @@ fn a_rib_or_a_boss_under_a_bead_is_told_as_run_into() {
         }
         assert!(smb(&k, &b) == before, "the part changed");
     }
+}
+
+/// The sides of a notch 1 wide between the stations leave the face in rounds of 0.2: nothing rises
+/// there, so the toe over it is told as not proved on its face, not as running into the part.
+#[test]
+fn a_notch_with_rounded_sides_is_not_told_as_run_into() {
+    use solidcore::blend::fillet_executive::api::fillet_edges;
+    use solidcore::boolean::api_brep::boolean_difference;
+    let mut k = kernel();
+    let (b, at) = corner(&mut k, FRAC_PI_2);
+    let notch = create_box(&mut k, Point3::new(30.0, -12.0, 20.5), 15.0, 13.0, 1.0).unwrap();
+    let mut b = boolean_difference(&mut k, b, notch).unwrap();
+    let sides = [20.5, 21.5].map(|z| pick(&k, &b, [35.0, 0.0, z]));
+    fillet_edges(&mut k, &mut b, &sides, 0.2, 1, 1, 1.0).unwrap();
+    let edge = pick(&k, &b, at);
+    let size = ChamferSize::Distances([35.0; 2]);
+    let (joints, sizes, wrap) = ([edge], [size], OutsideCorner::Wrap);
+    let (mut body, notices) =
+        bead_body_with_notices(&mut k, &mut b, &joints, &sizes, 0.0, &[], &[], SQUARE, wrap)
+            .unwrap();
+    let got = volume(&k, &mut body);
+    assert!((got - 61_250.0).abs() <= 1e-5 * 61_250.0, "{got}");
+    let unproved = |n: &BeadNotice| matches!(n, BeadNotice::ToeNotProved { joint: 0, .. });
+    assert!(
+        !notices.is_empty() && notices.iter().all(unproved),
+        "{notices:?}"
+    );
 }
 
 /// A toe in a notch of its face narrower than the stations' step (3.125 mm: 32 pieces of the

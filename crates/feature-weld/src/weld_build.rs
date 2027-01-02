@@ -1021,7 +1021,7 @@ impl WeldNotice {
             )),
             Self::Fillet(crate::weld_fillet::FilletNotice::RunsIntoPart { joint, at: [x, y, z] }) => Some(format!(
                 "Near x {x:.1} mm, y {y:.1} mm, z {z:.1} mm the weld on joint {joint} runs into a rib or a boss of its part. The \
-                 weld keeps its size and is cut there."
+                 weld keeps its size."
             )),
             Self::InTheWay { at: [x, y, z] } => Some(format!(
                 "Near x {x:.1} mm, y {y:.1} mm, z {z:.1} mm something stands in the weld's way. The weld keeps its size and is cut there."
@@ -1250,7 +1250,7 @@ impl std::fmt::Display for WeldNotice {
                 FilletNotice::RunsIntoPart { joint, at: [x, y, z] } => write!(
                     f,
                     "joint {joint}'s bead runs into a rib or a boss of its part near x {x:.1} mm, y {y:.1} mm, z {z:.1} mm: \
-                     it keeps its size and is cut there"
+                     it keeps its size"
                 ),
                 FilletNotice::ToeNotProved { joint, at: None } => write!(
                     f,
@@ -2042,17 +2042,13 @@ fn build_as_set(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&
         if !settings.size.contains_key("s") {
             let (bodies, cut, met) = kept_out(built.bodies, parts);
             built.bodies = bodies;
-            in_the_way_told(met, &mut built.notices);
+            in_the_way_told(&met, &mut built.notices);
             if cut && settings.spans.is_some() {
                 built.notices.push(WeldNotice::LengthsCut);
             }
         } else {
-            // (not cut there: the place is told as one to look at)
-            for told in &mut built.notices {
-                if let WeldNotice::Fillet(FilletNotice::RunsIntoPart { joint, at }) = *told {
-                    *told = WeldNotice::Fillet(FilletNotice::ToeNotProved { joint, at: Some(at) });
-                }
-            }
+            // (not cut there)
+            in_the_way_told(&[], &mut built.notices);
         }
         if settings.merge_crossing {
             built.bodies = crossings_joined(built.bodies);
@@ -2156,17 +2152,23 @@ fn out_of_parts(beads: Vec<Body>, parts: &[(&str, &Body)]) -> (Vec<Body>, bool) 
     (left, cut)
 }
 
-/// Tells of what stood in the beads' way ([`WeldNotice::InTheWay`]), each place once: not where the
-/// kernel told the bead to run into its part there already.
-fn in_the_way_told(met: Vec<solidcraft_geom::Aabb3>, notices: &mut Vec<WeldNotice>) {
-    for b in met {
+/// Tells of what stood in the beads' way ([`WeldNotice::InTheWay`]), each place once: `met`, the boxes of what
+/// was cut out of them off their roots. Where the kernel tells of a bead that runs into its part and nothing was
+/// cut (too little of it, or deep penetration), the place is told as one to look at.
+fn in_the_way_told(met: &[solidcraft_geom::Aabb3], notices: &mut Vec<WeldNotice>) {
+    use crate::weld_fillet::FilletNotice;
+    let within = |b: &solidcraft_geom::Aabb3, p: &[f64; 3]| {
         let (lo, hi) = (arr(b.min), arr(b.max));
-        let within = |p: &[f64; 3]| (0..3).all(|k| p[k] >= lo[k] - TOUCH && p[k] <= hi[k] + TOUCH);
-        let known = notices.iter().any(|n| match n {
-            WeldNotice::Fillet(crate::weld_fillet::FilletNotice::RunsIntoPart { at, .. }) | WeldNotice::InTheWay { at } => within(at),
-            _ => false,
-        });
-        if !known {
+        (0..3).all(|k| p[k] >= lo[k] - TOUCH && p[k] <= hi[k] + TOUCH)
+    };
+    for told in notices.iter_mut() {
+        if let WeldNotice::Fillet(FilletNotice::RunsIntoPart { joint, at }) = *told {
+            let cut = met.iter().any(|b| within(b, &at));
+            *told = if cut { WeldNotice::InTheWay { at } } else { WeldNotice::Fillet(FilletNotice::ToeNotProved { joint, at: Some(at) }) };
+        }
+    }
+    for b in met {
+        if !notices.iter().any(|n| matches!(n, WeldNotice::InTheWay { at } if within(b, at))) {
             notices.push(WeldNotice::InTheWay { at: b.center().into() });
         }
     }

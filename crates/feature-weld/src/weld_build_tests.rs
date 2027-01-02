@@ -24604,6 +24604,22 @@ fn tacks_lie_along_a_spline_foot_freecurve() {
     assert!((middles[2] - middles[0]).abs() > 30.0, "{middles:?}");
 }
 
+/// W27: a bead the kernel tells to run into its part is told as cut where something was cut out of it there, once, and
+/// else as a place to look at: a hair of a rib under the toe is left in.
+#[test]
+fn a_bead_is_told_as_cut_only_where_it_was() {
+    use crate::weld_fillet::FilletNotice;
+    let at = [10.5, 1.0, 0.0];
+    let told = |met: &[Body]| {
+        let met: Vec<_> = met.iter().map(|b| b.exact_bounds().unwrap()).collect();
+        let mut notices = vec![WeldNotice::Fillet(FilletNotice::RunsIntoPart { joint: 1, at })];
+        super::in_the_way_told(&met, &mut notices);
+        notices
+    };
+    assert_eq!(told(&[block([10.0, 1.0, 0.0], [11.0, 4.0, 3.0])]), [WeldNotice::InTheWay { at }]);
+    assert_eq!(told(&[]), [WeldNotice::Fillet(FilletNotice::ToeNotProved { joint: 1, at: Some(at) })]);
+}
+
 /// W27: a fillet a3 along a web on a plate with a rib of that plate, 1 wide and 5 high from 1 off the
 /// web out, standing in its way keeps its size and is cut at the rib, which the weld tells: the bead without the rib less what
 /// the rib takes, wherever along the joint the rib stands.
