@@ -259,7 +259,9 @@ impl FilletLaw {
     /// This law reading the radius at a joint of its fitted pieces from each side of it, as every
     /// fitted law did before solidcraft#44624. The two readings differ by rounding, and a round
     /// divided at rounding ([`Self::divides_at_rounding`]) is then divided at such a joint, where a
-    /// law read once there has none. Some rounds build only so.
+    /// law read once there has none. Some rounds build only so. Such a law tells of a joint let by
+    /// ([`RoundingLetBy`]) only where its slope jumps, so a round refused without one is not made
+    /// again in strips, which took over a minute of some refusals.
     #[must_use]
     pub const fn with_joints_read_apart(mut self, apart: bool) -> Self {
         self.joints_read_apart = apart;
@@ -475,7 +477,11 @@ impl FilletLaw {
             // A requested strip build still uses the original classifier below.
             let omitted = self.joins_smoothly && !divides;
             if omitted {
-                self.rounding_let_by.note_smooth();
+                // (a law with its joints read apart is the one from before smooth fits were told:
+                // its round was made in strips only where a slope jumped)
+                if !self.joints_read_apart {
+                    self.rounding_let_by.note_smooth();
+                }
                 if self.rounding_let_by.jump() {
                     continue;
                 }
@@ -1046,6 +1052,13 @@ mod tests {
             assert!(law.corner_parameters(&edge, false).unwrap().is_empty());
             assert!(let_by.any(), "to {last}");
             assert_eq!(let_by.jump(), jumps, "to {last}");
+        }
+        // read apart, a law whose slope does not jump tells of nothing
+        for (last, jumps) in [(3.0, false), (3.0 + 1.0e-11, true)] {
+            let let_by = RoundingLetBy::default();
+            let law = law(last, &let_by).with_joints_read_apart(true);
+            assert!(law.corner_parameters(&edge, false).unwrap().is_empty());
+            assert_eq!(let_by.any(), jumps, "read apart, to {last}");
         }
     }
 }
