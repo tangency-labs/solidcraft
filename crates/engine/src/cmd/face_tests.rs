@@ -999,6 +999,52 @@ fn offset_face_inside_a_round_groove_moves_only_the_faces_picked() {
     assert!((total - 2.0 * (whole - inside(0.5))).abs() < 2e-3, "the cap and its mirrored copy: {total}");
 }
 
+/// #46300: a trapezoid in the top of a block, turned about its line there, cuts a groove with a cone
+/// at each end that runs to its own tip. Offset Face moves either cone as the sketch with that line
+/// moved along its normal does: made, edited, with the other one after it, and opened again.
+#[test]
+fn offset_face_moves_a_cone_that_runs_to_its_tip() {
+    // the groove with its ends drawn further along the axis
+    let groove = |left: f64, right: f64| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-15, -15, 0], "length": 30, "width": 30, "height": 12, "body_name": "Block"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 12], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Sketch1"}));
+        let [a, b, c, d] = [[left - 8.0, 0.0], [left - 5.0, 4.0], [right + 5.0, 4.0], [right + 8.0, 0.0]];
+        for line in [[a, b], [b, c], [c, d], [d, a]] {
+            run(&mut s, "sketch.line", json!({"points": line}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "Sketch1", "axis": "x", "angle": 360, "operation": "cut", "targets": ["Block"]}));
+        s
+    };
+    let check = |s: &mut Session, left: f64, right: f64, what: &str| {
+        let got = body_volume(s, "Block");
+        assert_eq!(failures(s), Vec::<String>::new(), "{what}");
+        let want = body_volume(&mut groove(left, right), "Block");
+        assert!((got - want).abs() < 1e-5, "{what}: {got} mm³, drawn so {want}");
+    };
+    let mut s = groove(0.0, 0.0);
+    run(&mut s, "solid.offset_face", json!({"body": "Block", "faces": ["F3:side:l1"], "distance": -0.5, "name": "Left"}));
+    assert!((body_volume(&mut s, "Block") - 10_482.699_142).abs() < 1e-5);
+    // (the cone leans 4 to 3, so along the axis it goes 5/4 of the distance)
+    check(&mut s, -0.625, 0.0, "the left cone moved in");
+    run(&mut s, "timeline.edit", json!({"feature": "Left", "set": {"distance": "1"}}));
+    check(&mut s, 1.25, 0.0, "moved out");
+    run(&mut s, "solid.offset_face", json!({"body": "Block", "faces": ["F3:side:l3"], "distance": -0.5, "name": "Right"}));
+    check(&mut s, 1.25, 0.625, "the right cone after it");
+    let mut opened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    check(&mut opened, 1.25, 0.625, "opened again");
+    let mut both = groove(0.0, 0.0);
+    run(&mut both, "solid.offset_face", json!({"body": "Block", "faces": ["F3:side:l1", "F3:side:l3"], "distance": 0.5}));
+    check(&mut both, 0.625, -0.625, "both in one move");
+    // 8 mm is where the left cone reaches the right one
+    let mut s = groove(0.0, 0.0);
+    let whole = body_volume(&mut s, "Block");
+    let refused = s.execute("solid.offset_face", &json!({"body": "Block", "faces": ["F3:side:l1"], "distance": 8.1})).unwrap_err().to_string();
+    assert!(refused.contains("closes to nothing"), "{refused}");
+    assert!((body_volume(&mut s, "Block") - whole).abs() < 1e-9);
+}
+
 /// A 3.5 mm boss on a plate with a coaxial 1.75 mm through bore. The plate makes the display
 /// chord tolerance large compared with a pick 0.05 mm from either circular rim of its end.
 fn annular_boss(s: &mut Session) {

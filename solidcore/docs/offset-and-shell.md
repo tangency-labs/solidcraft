@@ -1097,6 +1097,25 @@ operation (`a_half_ball_on_a_pin_moves_along_the_pin`,
 `a_half_round_slot_bottom_moves_along_the_slots_sides` and
 `a_half_ball_does_not_move_through_another_face`, `solidcore-ops/src/offset/tests.rs`).
 
+A cone that runs to its own tip slides so too where `offset_faces` moves it along its normals and
+the general move refuses it. Each point moved along its own normal leaves the tip, so the offset is
+cut off short of it or opens round it, and the faces beside the cone no longer meet it there. The
+same cone moved `d / sin(a)` along its axis, `a` its half angle, holds that offset and its tip
+(`slide_cone`). The planes and cylinders beside it run on along their nets and get their labels back
+(`name_walls`), so that a groove's floor is still a cylinder after the move and the faces beside the
+cone can be moved after it. The slide of a smooth face above leaves them without, so a wall is read
+by its form here. A distance that uses up a wall's straight edge is refused as that
+(`EdgeVanishes`). A cone beside a face across its axis, as a countersink in a flat face, has an edge
+that changes its size and does not slide (`a_cone_to_its_tip_moves_along_the_walls_beside_it` and
+`a_cone_to_its_tip_keeps_its_place_where_it_cannot_slide`, `solidcore-ops/src/offset/tests.rs`).
+The plane that the tip lies on closes over the place the cone leaves, so the walls that got
+shorter are asked too whether a face comes through them or lies on them (`faces_run_into`). A
+hole that ends under the cone, or a pin in the groove, is refused there. The slide of a smooth
+face above does not ask that (`a_cone_to_its_tip_is_not_moved_past_a_hole_or_a_pin`).
+A taper between two cylinders about its own axis slides by the same code where all of its offset
+lies past the axis, which the general move refuses
+(`a_taper_between_two_cylinders_slides_where_its_offset_passes_the_axis`).
+
 **A plane crossing a kept rail.** At a three-face corner, a kept spline and a kept
 quadric can meet tangentially along an edge. The spline's UV trim identifies the
 isoparametric boundary row and its interval on the kept surface. A Bernstein identity

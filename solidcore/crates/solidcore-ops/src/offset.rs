@@ -79,7 +79,7 @@ use solidcore::topology::brep::local_operation::{
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::p3::edit_brep;
 use solidcore::topology::brep::sheet::turn_over_sheet;
-use solidcore::topology::brep::slid_face::slide_face;
+use solidcore::topology::brep::slid_face::{slide_cone, slide_face};
 use solidcore::{Brep, EdgeId, EntityRef, FaceId, Kernel, SolidError, Vec3};
 
 use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Proof};
@@ -1332,7 +1332,29 @@ pub fn offset_faces_with(
                     }
                     None => false,
                 };
-                if !rings && !past_holes && !grown {
+                // (not upstream) a cone that runs to its own tip, which the general move cuts off
+                // or opens: between walls along its axis it slides along them, tip and all
+                // (solidcraft#46300)
+                let slid = !(cancelled || rings || past_holes || grown)
+                    && match slide_cones(k, b, &picked, distance) {
+                        Ok(Some(rounds)) => {
+                            rounds_kept.extend(rounds);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(e) => match status(e, &in_order(order)) {
+                            // a wall between the cones is used up, which says more than `refused`
+                            e @ Error::OffsetRefused {
+                                why: OffsetRefusal::EdgeVanishes { .. },
+                                ..
+                            } => return Ok(Err(e)),
+                            e => match ring_failed(e) {
+                                Some(stop) => return Ok(Err(stop)),
+                                None => false,
+                            },
+                        },
+                    };
+                if !rings && !past_holes && !grown && !slid {
                     // (not upstream) an end of a uniform prism is built again from the prism's
                     // section, with no surfaces intersected: walls that meet at a few degrees
                     // cross too poorly for the general move's check
@@ -1360,6 +1382,42 @@ pub fn offset_faces_with(
         }
     })??;
     Ok(rounds_kept)
+}
+
+/// The faces `picked` of `b` moved `distance` along their own normals, each cone among them along
+/// its axis where that is a slide along the faces beside it ([`slide_cone`]), and then the others
+/// by the general move. Returns the axes of the rounds that extended, as [`offset_faces_with`];
+/// `None`, with `b` as it came in, where no face slides.
+///
+/// # Errors
+/// Those of [`slide_cone`] and of the general move; `b` is then as it came in.
+fn slide_cones(
+    k: &mut Kernel,
+    b: &mut Brep,
+    picked: &[FaceId],
+    distance: f64,
+) -> solidcore::Result<Option<Vec<RoundAxis>>> {
+    b.with_rollback(
+        |b| {
+            let (mut rounds, mut rest) = (Vec::new(), Vec::new());
+            for &f in picked {
+                match slide_cone(k, b, f, distance)? {
+                    Some(kept) => rounds.extend(kept.iter().map(round_axis)),
+                    None => rest.push(f),
+                }
+            }
+            if rest.len() == picked.len() {
+                return Ok(None);
+            }
+            if !rest.is_empty() {
+                let mut exec = OffsetFacesExecutive::new();
+                exec.offset_faces(k, b, &rest, distance)?;
+                rounds.extend(round_axes(&exec));
+            }
+            Ok(Some(rounds))
+        },
+        |r| matches!(r, Ok(Some(_))),
+    )
 }
 
 /// The faces `picked` of the surface body `b`, whose shape is `sheet`, moved `distance` along their
@@ -1420,10 +1478,12 @@ const SHEET_EDGE_TURNED: &str = "a free edge of the surface body comes out runni
 
 /// The axes of the rounds `exec`'s move extended ([`OffsetFacesExecutive::rounds_kept`]).
 fn round_axes(exec: &OffsetFacesExecutive) -> Vec<RoundAxis> {
-    exec.rounds_kept()
-        .iter()
-        .map(|(at, dir)| ([at.x, at.y, at.z], [dir.x, dir.y, dir.z]))
-        .collect()
+    exec.rounds_kept().iter().map(round_axis).collect()
+}
+
+/// The axis through `at` along `dir`.
+fn round_axis((at, dir): &(Vec3, Vec3)) -> RoundAxis {
+    ([at.x, at.y, at.z], [dir.x, dir.y, dir.z])
 }
 
 /// Gives every face of `made` the attributes face `f` of `b` carries: `made` is built in `f`'s

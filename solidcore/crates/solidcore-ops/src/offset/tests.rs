@@ -9606,6 +9606,350 @@ fn a_half_ball_does_not_move_through_another_face() {
     }
 }
 
+/// The closed outline `corners` of the plane z = 0, turned by `turn` about the x axis.
+fn outline_turned(corners: &[[f64; 2]], turn: f64) -> Body {
+    use crate::sweep::{revolve, Curve};
+    let at = |[x, r]: [f64; 2]| [x, r, 0.0];
+    let profile: Vec<Curve> = corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .map(|(&start, &end)| Curve::Line {
+            start: at(start),
+            end: at(end),
+        })
+        .collect();
+    revolve(&profile, [0.0; 3], [1.0, 0.0, 0.0], turn, true).unwrap()
+}
+
+/// The 30 x 30 x 12 block whose top is at `top`, and the closed outline `corners` of the plane z = 0
+/// turned once about the x axis, taken from it or added to it.
+fn block_with_turned(corners: &[[f64; 2]], top: f64, op: crate::BooleanOp) -> Body {
+    let tool = outline_turned(corners, 2.0 * PI);
+    let block = make_box([-15.0, -15.0, top - 12.0], [30.0, 30.0, 12.0]).unwrap();
+    crate::boolean::boolean(block, tool, op).unwrap().unwrap()
+}
+
+/// The outline of a groove of radius 4, its floor from x = -5 to 5, and at each end a cone that
+/// runs to its own tip, at x = -8 and 8.
+const POINTED_GROOVE: [[f64; 2]; 4] = [[-8.0, 0.0], [-5.0, 4.0], [5.0, 4.0], [8.0, 0.0]];
+
+/// A point of each face that [`POINTED_GROOVE`] makes, off the top of the block: the left cone, the
+/// right one and the floor between them.
+const LEFT_CONE: [f64; 3] = [-6.5, 0.0, -2.0];
+const RIGHT_CONE: [f64; 3] = [6.5, 0.0, -2.0];
+const GROOVE_FLOOR: [f64; 3] = [0.0, 0.0, -4.0];
+
+/// The faces of `b` through `at` moved `d` along their normals: a solid that passes the check, with
+/// the faces, edges and vertices it had and the volume `expected`.
+fn offsets(b: &Body, at: &[[f64; 3]], d: f64, expected: f64) {
+    let o = order(b);
+    let counts = b.counts().unwrap();
+    let picked: Vec<usize> = at.iter().map(|&p| through(b, &o, p)).collect();
+    let moved = offset_faces(b, &o, &picked, d);
+    assert!(moved.is_ok(), "{at:?} moved {d}: {moved:?}");
+    b.check_solid().unwrap();
+    assert!(b.is_manifold_solid().unwrap(), "{at:?} moved {d}");
+    assert_eq!(b.counts().unwrap(), counts, "{at:?} moved {d}");
+    assert!(
+        rel(volume(b), expected) < 1e-8,
+        "{at:?} moved {d}: {} {expected}",
+        volume(b)
+    );
+}
+
+/// solidcraft#46300: a groove turned about a line in the top of a block, with a cone at each end
+/// that runs to its own tip, which lies on the top. Each cone was refused at every distance. Moved
+/// `d` along its normals it is the same cone 1.25 d further along the axis (its half angle has the
+/// sine 4/5), so the groove gets shorter by that times its section, a half disc of radius 4.
+#[test]
+fn a_cone_to_its_tip_moves_along_the_walls_beside_it() {
+    all_fixes();
+    let groove = || block_with_turned(&POINTED_GROOVE, 0.0, crate::BooleanOp::Subtract);
+    let moved = |cones: usize, d: f64| 10800.0 - 8.0 * PI * (12.0 - 1.25 * d * cones as f64);
+    // the planes, cylinders and cones
+    let kinds = |b: &Body| {
+        use solidcore_record::brep::Surface;
+        let faces = b.to_record().unwrap().0.faces;
+        let count = |kind: fn(&Surface) -> bool| faces.iter().filter(|f| kind(&f.surface)).count();
+        [
+            count(|s| matches!(s, Surface::Plane { .. } | Surface::PlaneThrough { .. })),
+            count(|s| matches!(s, Surface::Cylinder { .. })),
+            count(|s| matches!(s, Surface::Cone { .. })),
+        ]
+    };
+    assert_eq!(kinds(&groove()), [6, 1, 2]);
+    for (cones, d) in [
+        (&[LEFT_CONE][..], -1.0),
+        (&[LEFT_CONE], -0.5),
+        (&[LEFT_CONE], -0.01),
+        (&[LEFT_CONE], 0.5),
+        (&[LEFT_CONE], 1.0),
+        // all but 0.625 of the floor
+        (&[LEFT_CONE], 7.5),
+        (&[RIGHT_CONE], -0.5),
+        (&[RIGHT_CONE], 0.5),
+        (&[LEFT_CONE, RIGHT_CONE], -0.5),
+        (&[LEFT_CONE, RIGHT_CONE], 0.5),
+        (&[LEFT_CONE, RIGHT_CONE], 3.5),
+    ] {
+        let b = groove();
+        offsets(&b, cones, d, moved(cones.len(), d));
+        // the floor and the top ran on or got shorter, and are a cylinder and a plane as before
+        assert_eq!(kinds(&b), [6, 1, 2], "{cones:?} moved {d}");
+    }
+    // turned about the axis, near the origin and far from it
+    for base in [[0.0; 3], [2.0e3, -5.0e2, 7.0e2]] {
+        for d in [-1.0, 0.5] {
+            let b = groove();
+            let ([ux, uy, uz], [x, y, z]) = turned_to(&b, base, [1.0, 0.0, 0.0], LEFT_CONE);
+            // the right cone's point is 13 further along the axis
+            let right = [x + 13.0 * ux, y + 13.0 * uy, z + 13.0 * uz];
+            offsets(&b, &[[x, y, z], right], d, moved(2, d));
+            assert_eq!(kinds(&b), [6, 1, 2], "{base:?} moved {d}");
+        }
+    }
+    // the same outline as a boss on the block: moved out, a cone makes it longer
+    for d in [-0.5, 0.5] {
+        let b = block_with_turned(&POINTED_GROOVE, 0.0, crate::BooleanOp::Union);
+        let up = |[x, y, z]: [f64; 3]| [x, y, -z];
+        offsets(
+            &b,
+            &[up(LEFT_CONE)],
+            d,
+            10800.0 + 8.0 * PI * (12.0 + 1.25 * d),
+        );
+    }
+}
+
+/// solidcraft#46300: the cones one after the other, then the floor between them, and all three in
+/// one move. The floor is a cylinder that the first move ran on, and the top a plane. Between tips
+/// `long` apart the groove of radius `r` takes half of pi r^2 (long - r) from the block.
+#[test]
+fn cones_to_their_tips_move_one_after_the_other_and_with_their_floor() {
+    all_fixes();
+    let left = |long: f64, r: f64| 10800.0 - 0.5 * PI * r * r * (long - r);
+    for d in [-0.5, 0.5] {
+        let b = block_with_turned(&POINTED_GROOVE, 0.0, crate::BooleanOp::Subtract);
+        let (one, both) = (16.0 - 1.25 * d, 16.0 - 2.5 * d);
+        offsets(&b, &[LEFT_CONE], d, left(one, 4.0));
+        offsets(&b, &[RIGHT_CONE], d, left(both, 4.0));
+        offsets(&b, &[GROOVE_FLOOR], d, left(both, 4.0 - d));
+
+        let b = block_with_turned(&POINTED_GROOVE, 0.0, crate::BooleanOp::Subtract);
+        offsets(
+            &b,
+            &[LEFT_CONE, GROOVE_FLOOR, RIGHT_CONE],
+            d,
+            left(both, 4.0 - d),
+        );
+    }
+}
+
+/// solidcraft#46300: the groove turned about a line 1 under the top, so that the tips lie in the
+/// block and each cone ends on the top along a hyperbola, and the pointed end of a drilled hole.
+/// The groove's section is its disc less what stands above the top.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_cone_to_a_tip_inside_the_block_moves_along_its_wall() {
+    all_fixes();
+    let section = 16.0 * (PI - 0.25_f64.acos()) + 15.0_f64.sqrt();
+    for (cones, d) in [
+        (&[LEFT_CONE][..], -0.5),
+        (&[LEFT_CONE], 0.5),
+        (&[LEFT_CONE, RIGHT_CONE], -0.5),
+        (&[LEFT_CONE, RIGHT_CONE], 0.5),
+    ] {
+        let b = block_with_turned(&POINTED_GROOVE, 1.0, crate::BooleanOp::Subtract);
+        let shorter = 1.25 * d * cones.len() as f64;
+        offsets(&b, cones, d, volume(&b) + section * shorter);
+    }
+    // a hole of radius 3 in along x from the side x = 15, its point 2 deep with the tip at x = 0
+    let drilled = [[0.0, 0.0], [2.0, 3.0], [20.0, 3.0], [20.0, 0.0]];
+    for d in [-0.5, 0.5, 2.0] {
+        let b = block_with_turned(&drilled, 6.0, crate::BooleanOp::Subtract);
+        let taken = 9.0 * PI * (13.0 - d * 13.0_f64.sqrt() / 3.0) + 6.0 * PI;
+        offsets(&b, &[[1.0, 0.0, -1.5]], d, 10800.0 - taken);
+    }
+}
+
+/// Why the faces of `b` through `at` cannot be moved `d` along their normals; the body is then as
+/// it was.
+fn move_refused(b: &Body, at: &[[f64; 3]], d: f64) -> Error {
+    let (o, before) = (order(b), volume(b));
+    let picked: Vec<usize> = at.iter().map(|&p| through(b, &o, p)).collect();
+    let moved = offset_faces(b, &o, &picked, d);
+    assert!(rel(volume(b), before) < 1e-12, "{at:?} moved {d}");
+    let Err(why) = moved else {
+        panic!("{at:?} moved {d}")
+    };
+    why
+}
+
+/// solidcraft#46300: a part of a whole turn about the cones' axis, standing alone. For a quarter
+/// and for three quarters the axis is an edge of it between its two flat sides, and both tips are
+/// ends of that edge. Half a turn has one flat side. A whole turn has none, and each tip is a point
+/// of its cone alone. The section is that part of a disc of radius 4.
+#[test]
+#[allow(clippy::disallowed_methods)] // placement, not ops geometry
+fn part_turns_with_cones_to_their_tips_move_them() {
+    all_fixes();
+    for quarters in [1.0, 2.0, 3.0, 4.0] {
+        let turn = 0.5 * PI * quarters;
+        // in the middle of the turn, where no side and no seam is
+        let (s, c) = (0.5 * turn + 0.1).sin_cos();
+        let on = |x: f64| [x, 2.0 * c, 2.0 * s];
+        for (cones, d) in [
+            (&[on(-6.5)][..], -0.5),
+            (&[on(-6.5)], 0.5),
+            (&[on(-6.5), on(6.5)], -0.5),
+            (&[on(-6.5), on(6.5)], 0.5),
+        ] {
+            let b = outline_turned(&POINTED_GROOVE, turn);
+            let long = 12.0 + 1.25 * d * cones.len() as f64;
+            offsets(&b, cones, d, 4.0 * PI * quarters * long);
+        }
+    }
+}
+
+/// A taper between two cylinders about its own axis slides along them too. Moved in by more than
+/// 5.6 all of its offset lies past the axis, which the general move refuses. It loses 1 in radius
+/// over 2 in length, so moved `d` along its normals it is the same taper `sqrt(5) d` further along
+/// the axis.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed forms the test checks against
+fn a_taper_between_two_cylinders_slides_where_its_offset_passes_the_axis() {
+    all_fixes();
+    let shaft = [
+        [0.0, 0.0],
+        [0.0, 5.0],
+        [30.0, 5.0],
+        [34.0, 3.0],
+        [44.0, 3.0],
+        [44.0, 0.0],
+    ];
+    for d in [-6.0, -8.0] {
+        let b = outline_turned(&shaft, 2.0 * PI);
+        let on = d * 5.0_f64.sqrt();
+        let want = PI * (25.0 * (30.0 + on) + 4.0 / 3.0 * 49.0 + 9.0 * (10.0 - on));
+        offsets(&b, &[[32.0, 0.0, -4.0]], d, want);
+    }
+}
+
+/// solidcraft#46300: the flat top that the tips lie on goes down 0.5 in the same move, with one
+/// cone or with both and the floor. The tips then lie above the top, and each cone ends on it along
+/// a hyperbola. By hand, a round section of radius `r` holds `a(r) = r^2 acos(0.5 / r) - 0.5
+/// sqrt(r^2 - 0.25)` below the new top. Along a cone, which gains 4 in radius over 3 in length,
+/// `3/4` of its integral up to the floor's radius is taken.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_cone_to_its_tip_moves_with_the_flat_top_beside_it() {
+    all_fixes();
+    let top = [0.0, 12.0, 0.0];
+    let down = 0.5_f64;
+    let section = |r: f64| r * r * (down / r).acos() - down * (r * r - down * down).sqrt();
+    let cone = |r: f64| {
+        let across = (r * r - down * down).sqrt();
+        0.75 * (r.powi(3) / 3.0 * (down / r).acos() - 2.0 / 3.0 * down * r * across
+            + down.powi(3) / 3.0 * ((r + across) / down).ln())
+    };
+    for (picks, r, floor) in [
+        // the left cone 0.625 further out, so the floor is that much longer
+        (&[LEFT_CONE, top][..], 4.0, 10.625),
+        // both, and the floor 0.5 deeper, so each cone is 0.375 longer
+        (&[LEFT_CONE, RIGHT_CONE, GROOVE_FLOOR, top], 4.5, 10.5),
+    ] {
+        let b = block_with_turned(&POINTED_GROOVE, 0.0, crate::BooleanOp::Subtract);
+        let (o, faces) = (order(&b), b.counts().unwrap()[0]);
+        let picked: Vec<usize> = picks.iter().map(|&p| through(&b, &o, p)).collect();
+        offset_faces(&b, &o, &picked, -down).unwrap();
+        b.check_solid().unwrap();
+        assert!(b.is_manifold_solid().unwrap(), "{picks:?}");
+        assert_eq!(b.counts().unwrap()[0], faces, "{picks:?}");
+        let want = 900.0 * (12.0 - down) - 2.0 * cone(r) - floor * section(r);
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-8, "{picks:?}: {got} {want}");
+    }
+}
+
+/// solidcraft#46300: the top closes over the place a cone leaves. A hole from below that ends under
+/// the cone of a boss, or a pin from above that reaches into the groove, would come through the top
+/// there, or its end would lie on it: such a move is refused. Short of the hole, or where the hole
+/// and the pin end on their own side of the top, the cone moves.
+#[test]
+fn a_cone_to_its_tip_is_not_moved_past_a_hole_or_a_pin() {
+    all_fixes();
+    let boss_over_hole = |top: f64| {
+        let b = block_with_turned(&POINTED_GROOVE, 0.0, crate::BooleanOp::Union);
+        let hole = make_cylinder([-6.5, 0.0, -13.0], 0.3, 13.0 + top).unwrap();
+        crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let up = [-6.5, 0.0, 2.0];
+    for (top, d) in [(0.5, -0.25), (-1.0, -3.0)] {
+        let b = boss_over_hole(top);
+        offsets(&b, &[up], d, volume(&b) + 10.0 * PI * d);
+    }
+    for (top, d) in [(0.5, -1.0), (0.5, -3.0), (0.0, -3.0)] {
+        move_refused(&boss_over_hole(top), &[up], d);
+    }
+    // the pin hangs from a bridge on two feet, clear of the groove
+    let groove_under_pin = |end: f64| {
+        let groove = block_with_turned(&POINTED_GROOVE, 0.0, crate::BooleanOp::Subtract);
+        [
+            make_box([-7.8, -9.0, 0.0], [2.0, 2.0, 5.0]),
+            make_box([-7.8, 7.0, 0.0], [2.0, 2.0, 5.0]),
+            make_box([-7.8, -9.0, 5.0], [2.0, 18.0, 2.0]),
+            make_cylinder([-6.8, 0.0, end], 0.3, 5.5 - end),
+        ]
+        .into_iter()
+        .fold(groove, |b, part| {
+            crate::boolean::boolean(b, part.unwrap(), crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap()
+        })
+    };
+    let b = groove_under_pin(0.5);
+    offsets(&b, &[LEFT_CONE], 3.0, volume(&b) + 30.0 * PI);
+    move_refused(&groove_under_pin(-0.5), &[LEFT_CONE], 3.0);
+}
+
+/// solidcraft#46300: a cone that would use up the floor between the two is refused as that, and one
+/// that would leave the block by its side, or run into or past a hole in the floor, is refused too.
+/// The body is then as it was.
+#[test]
+fn a_cone_to_its_tip_keeps_its_place_where_it_cannot_slide() {
+    all_fixes();
+    let groove = || block_with_turned(&POINTED_GROOVE, 0.0, crate::BooleanOp::Subtract);
+    for (at, d) in [
+        (&[LEFT_CONE][..], 8.0),
+        (&[LEFT_CONE], 8.1),
+        (&[LEFT_CONE], 12.0),
+        (&[RIGHT_CONE, LEFT_CONE], 4.1),
+    ] {
+        let why = move_refused(&groove(), at, d);
+        let gone = matches!(
+            why,
+            Error::OffsetRefused {
+                why: crate::OffsetRefusal::EdgeVanishes { .. },
+                ..
+            }
+        );
+        assert!(gone, "{at:?} moved {d}: {why:?}");
+    }
+    move_refused(&groove(), &[LEFT_CONE], -6.0);
+    let holed = || {
+        let hole = make_cylinder([0.0, 0.0, -13.0], 1.0, 14.0).unwrap();
+        crate::boolean::boolean(groove(), hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    move_refused(&holed(), &[LEFT_CONE], 4.0);
+    move_refused(&holed(), &[LEFT_CONE], 7.0);
+    let b = holed();
+    offsets(&b, &[LEFT_CONE], 2.0, volume(&b) + 20.0 * PI);
+}
+
 #[test]
 #[allow(clippy::disallowed_methods)] // placement and closed-form oracle, not ops geometry
 fn transform_face_retrims_two_tangent_step_rounds() {

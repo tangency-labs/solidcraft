@@ -1,0 +1,1 @@
+offset: a cone that runs to its own tip is offset along the walls beside it, so a shell outward or to both sides with such a cone open takes its first way, where it took its second (#46300)
