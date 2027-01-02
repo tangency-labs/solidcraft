@@ -2176,6 +2176,7 @@ surface.edit_face .moves<EditMoves>[].by<PointExpr3>.z LengthExpr
 surface.edit_face .moves<EditMoves>[].by<PointExpr3>[] LengthExpr
 surface.extend .distance LengthExpr
 surface.extend .edges[] Point3
+surface.extend .face Point3
 surface.extend .up_to.point Point3
 surface.extend .up_to<Plane>.origin PointExpr3
 surface.extend .up_to<Plane>.origin<PointExpr3>.x LengthExpr
@@ -2268,6 +2269,8 @@ surface.sweep .orientation<SweepOrientation>.faces[] Point3
 surface.sweep .path_edges<PathEdgePoints>[] Point3
 surface.sweep .profile_edges<PathEdgePoints>[] Point3
 surface.sweep .profiles<Profiles>[].point Point2
+surface.thicken .faces[] Point3
+surface.thicken .faces[].face Point3
 surface.thicken .thickness LengthExpr
 surface.thicken .thickness.sizes[].at Point3
 surface.thicken .thickness.sizes[].size LengthExpr

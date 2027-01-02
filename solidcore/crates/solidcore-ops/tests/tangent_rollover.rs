@@ -176,6 +176,44 @@ fn full_length_rollover_builds() {
     }
 }
 
+/// SolidCraft #39429: sizes at which the round that rolled over was not found from its end
+/// section's old guess, and the floor carried on past the rim's round instead, so the foot ended
+/// in a ledge: 6709.5868 for the first (as SolidCraft builds it), where the ball leaves 6697.1370.
+#[test]
+fn full_length_rollover_builds_at_every_size() {
+    fixes();
+    for &(w, r1, r) in &[
+        (6.0, 4.0, 4.0),
+        (6.0, 3.0, 5.0),
+        (6.54, 5.66, 2.92),
+        (5.89, 4.56, 2.8),
+        (5.86, 5.5, 4.2),
+        (8.53, 7.21, 5.24),
+        (7.55, 2.74, 7.27),
+        (6.46, 2.51, 6.4),
+        (7.34, 4.14, 5.83),
+        (6.56, 3.61, 4.21),
+    ] {
+        // the rim's round is taller than `step`'s cliff at some of these
+        let base = make_box([-10.0, -8.0, 0.0], [10.0 + w, 8.0, LENGTH]).unwrap();
+        let wall = make_box([-10.0, 0.0, 0.0], [10.0, 14.0, LENGTH]).unwrap();
+        let b = boolean(base, wall, BooleanOp::Union).unwrap().unwrap();
+        for (x, radius) in [(w, r1), (0.0, r)] {
+            let e = edge_at(&b, [x, 0.0, LENGTH / 2.0]);
+            blend(&b, Blend::Round, &[e], &[radius], &[], Corners::Filled).unwrap();
+        }
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "w {w} r1 {r1} r {r}: {report}");
+        let v = b.volume(1e-9).unwrap();
+        let sharp = (10.0 + w) * 8.0 + 10.0 * 14.0;
+        let e = LENGTH * (sharp - r1 * r1 * (1.0 - PI / 4.0) + added_area(w - r1, r1, r));
+        assert!(
+            (v - e).abs() < 1e-6,
+            "w {w} r1 {r1} r {r}: {v}, expected {e}"
+        );
+    }
+}
+
 /// The plate from `x0` to `x1` and from `y0` to `y1` whose two ends lean: they lie at
 /// `z = lean[0] x` and `z = LENGTH + lean[1] x`.
 fn leaning_plate([x0, x1]: [f64; 2], [y0, y1]: [f64; 2], lean: [f64; 2]) -> Body {
@@ -11801,6 +11839,151 @@ fn a_top_round_rolling_onto_an_earlier_foot_round_before_its_end_builds() {
                 (removed - 16.0 * section).abs() < 1e-6,
                 "r {r}: removed {removed}, 16 sections {}",
                 16.0 * section
+            );
+        }
+    }
+}
+
+/// SolidCraft #44157: a round whose edge ends where an earlier round of the block's lower edge
+/// ends too, at one point with the end face. The ball rolls off the earlier round onto the
+/// bottom just before that point, and the end face cuts it past it.
+///
+/// A block of 30 x 30 x 20 has its lower front edge rounded R = 4 and is cut by the plane
+/// (x - 30) + (y - 4) = k z, through the point (30, 4, 0) where that round ends on the face
+/// x = 30. The edge of that face along the front and the round is then rounded r: the two faces
+/// at it are square to each other all along, so its section is the corner of a square less a
+/// quarter disc, of area a = r^2 (1 - pi / 4) and first moment m = r^3 (5/6 - pi / 4) about
+/// either side. The round takes 16 a along the front, pi / 2 (R a - m) round the earlier round's
+/// axis (Pappus), and (1 + k) m past it, where the section at depth z under the corner's sides
+/// runs on for (30 - x) + k z to the end face.
+///
+/// At k = 1 the rails end on the end face at one ball. The end was refused there, and is built
+/// at the other slopes as before.
+#[test]
+fn a_round_ending_at_one_point_with_an_earlier_round_and_the_end_face_builds() {
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4};
+    fixes();
+    for (k, off) in [
+        (0.3, 0.0),
+        (1.0, 0.0),
+        (1.0, 1e-7),
+        (1.0, -1e-7),
+        (2.0, 0.0),
+    ] {
+        for r in [0.5, 1.0, 3.0] {
+            let b = make_box([0.0; 3], [30.0, 30.0, 20.0]).unwrap();
+            let front = edge_at(&b, [15.0, 0.0, 0.0]);
+            blend(&b, Blend::Round, &[front], &[4.0], &[], Corners::Filled).unwrap();
+            // the tool: a slab over the plane, swept along the plane's line (0, k, 1)
+            let (l, n) = (det::sqrt(1.0 + k * k), det::sqrt(2.0 + k * k));
+            let along = [0.0, k / l, 1.0 / l];
+            let up = [1.0 / n, 1.0 / n, -k / n];
+            let side = [
+                up[1] * along[2] - up[2] * along[1],
+                up[2] * along[0] - up[0] * along[2],
+                up[0] * along[1] - up[1] * along[0],
+            ];
+            let start = [30.0, 4.0 + off, 0.0];
+            let at = |s: f64, u: f64| -> [f64; 3] {
+                [0, 1, 2].map(|i| start[i] - 40.0 * along[i] + s * side[i] + u * up[i])
+            };
+            let c = [
+                at(-90.0, 0.0),
+                at(90.0, 0.0),
+                at(90.0, 90.0),
+                at(-90.0, 90.0),
+            ];
+            let outline: Vec<Curve> = (0..4)
+                .map(|i| Curve::Line {
+                    start: c[i],
+                    end: c[(i + 1) % 4],
+                })
+                .collect();
+            let tool = extrude(&outline, along, 120.0, 0.0, DraftCorner::Curvature, true).unwrap();
+            let b = boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap();
+            let before = b.volume(1e-10).unwrap();
+            let middle = 4.0 * (1.0 - FRAC_1_SQRT_2);
+            let edges = [
+                edge_at(&b, [30.0, 0.0, 12.0]),
+                edge_at(&b, [30.0, middle, middle]),
+            ];
+            blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("k {k} off {off} r {r}: {err:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "k {k} off {off} r {r}: {report}");
+            let a = r * r * (1.0 - FRAC_PI_4);
+            let m = r * r * r * (5.0 / 6.0 - FRAC_PI_4);
+            let want = 16.0 * a + FRAC_PI_2 * (4.0 * a - m) + (1.0 + k) * m;
+            let removed = before - b.volume(1e-10).unwrap();
+            assert!(
+                (removed - want).abs() < 1e-6,
+                "k {k} off {off} r {r}: removed {removed}, closed form {want}"
+            );
+        }
+    }
+}
+
+/// SolidCraft #44157, the reported block: 60 x 40 x 24, its end leaning over by 45 degrees up to
+/// z = 16, a bevel 3 wide between that end and the front, and the lower front edge rounded as
+/// large as the bevel. The bevel's edge along the front and the round is a line and a quarter of
+/// an ellipse, which ends where the round, the bevel, the bottom and the slanted end meet. The
+/// ellipse turns so far that the straight line from its middle to that end points back at its
+/// other end, and the end was looked for the wrong way along it.
+///
+/// The volumes come from an integral made apart from the kernel, over the planes square to the
+/// ball centre's path c(s): of (1 - K . q) dA ds over the part of each plane between the ball
+/// and the two faces, before the end planes x = 60 and x - z = 44, with q from the centre and K
+/// the path's curvature vector. c lies r inside the bevel and r inside the front, the round's
+/// cylinder and the bottom in turn: a line, an ellipse and a line. Gauss-Legendre in s, in the
+/// angle about c and exact in the radius, with 60, 150 and 400 steps along each part of the
+/// path: 0.161209, 0.658827 and 2.74724, to a unit of the last digit given. The volumes beside
+/// the larger rounds are the same integral's, with up to 2003 steps, to within 5e-6.
+#[test]
+fn a_bevel_s_edge_rounds_past_a_round_as_large_as_the_bevel() {
+    fixes();
+    let bevel = 3.0;
+    let same = [(0.5, 0.161_209), (1.0, 0.658_827), (2.0, 2.747_24)];
+    // a little larger than the bevel its rails end at two balls
+    let larger = [(0.5, 0.161_143), (1.0, 0.658_563), (2.5, 4.378_332)];
+    let largest = [(2.0, 2.439_96), (2.5, 3.894_275)];
+    for (round, cases) in [
+        (bevel, &same[..]),
+        (bevel + 1e-6, &same),
+        (bevel - 1e-6, &same),
+        (1.001 * bevel, &larger),
+        (1.3 * bevel, &largest),
+    ] {
+        for &(r, want) in cases {
+            let b = make_box([0.0; 3], [60.0, 40.0, 24.0]).unwrap();
+            let step = |kind: Blend, at: [f64; 3], size: f64| {
+                let e = common::nearest_edge(&b, at);
+                blend(&b, kind, &[e], &[size], &[], Corners::Filled).unwrap();
+            };
+            step(Blend::Chamfer, [60.0, 20.0, 0.0], 16.0);
+            step(Blend::Chamfer, [52.0, 0.0, 8.0], bevel);
+            step(Blend::Round, [18.0, 0.0, 0.0], round);
+            let before = b.volume(1e-10).unwrap();
+            // on the bevel's line on the front, and on the ellipse at 45 degrees
+            let low = round * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+            let edges = [
+                common::nearest_edge(&b, [50.0, 0.0, 6.0 + bevel * std::f64::consts::SQRT_2]),
+                common::nearest_edge(
+                    &b,
+                    [
+                        44.0 + low - (bevel - low) * std::f64::consts::SQRT_2,
+                        low,
+                        low,
+                    ],
+                ),
+            ];
+            blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("round {round} r {r}: {err:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "round {round} r {r}: {report}");
+            let removed = before - b.volume(1e-10).unwrap();
+            assert!(
+                (removed - want).abs() < 2e-5,
+                "round {round} r {r}: removed {removed}, integral {want}"
             );
         }
     }

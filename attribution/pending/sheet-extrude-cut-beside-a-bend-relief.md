@@ -1,1 +1,0 @@
-| crates/engine/src/tests/fixtures/extrude-cut-beside-a-bend-relief-0.76.0.sc | SolidCraft contributors | Original synthetic sheet with one flange and an extrude cut beside its bend relief, made from its numbers in the test and saved by the SolidCraft 0.76.0 release CLI; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |

@@ -1608,7 +1608,27 @@ impl Rev {
             if fp <= 1e-300 {
                 break;
             }
-            let next = super::vec::clamp_to(s - f / fp, self.dom[0], self.dom[1]);
+            // A closed profile's two ends are one point: a step past one goes on from the other.
+            // Held there instead, the points just short of the end are never reached from it. But
+            // where the profile has a corner there, that point can be the nearest: the step is
+            // held where going on leads no nearer.
+            let step = s - f / fp;
+            let held = super::vec::clamp_to(step, self.dom[0], self.dom[1]);
+            let span = self.dom[1] - self.dom[0];
+            let next = if self.closed && held != step && step.is_finite() && span > 0. {
+                let on = self.dom[0] + (step - self.dom[0]).rem_euclid(span);
+                let far = |s: f64| {
+                    let p = self.rh(s);
+                    det::powi(p[0] - q[0], 2) + det::powi(p[1] - q[1], 2)
+                };
+                if far(on) < far(held) {
+                    on
+                } else {
+                    held
+                }
+            } else {
+                held
+            };
             if (next - s).abs() <= 1e-15 * (1. + s.abs()) {
                 s = next;
                 break;

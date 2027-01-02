@@ -1,1 +1,0 @@
-| `crates/engine/src/tests/fixtures/thin_wall_fillet_0_78_0.sc` | SolidCraft | made for the test, not from anyone's model: A leaning wall that ends in a wedge of 8 degrees, with a fillet at its foot larger than the wall, saved by SolidCraft 0.78.0 | MIT OR Apache-2.0 |

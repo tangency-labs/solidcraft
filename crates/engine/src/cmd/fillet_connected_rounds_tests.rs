@@ -1116,6 +1116,42 @@ fn a_pick_on_a_sliver_edge_of_a_tangent_rim_stands_for_that_rim() {
     }
 }
 
+/// #33718: a hole through a ball whose rim has an arc 0.0007 long (radius 0.5) between two straight
+/// sides, as a profile of many short steps has once its corners are rounded. The wall's upright
+/// edges at the arc's ends join its faces tangentially, but the arc's face is too narrow for the
+/// display mesh to tell, so they counted and the arc's middle was refused as a point where 4 edges
+/// meet. It stands for the rim, as on a flat body; without propagation it is still ambiguous.
+#[test]
+fn a_pick_on_a_sliver_edge_of_a_rim_on_a_ball_stands_for_that_rim() {
+    let (r, length) = (0.5_f64, 0.0007);
+    let turn = length / r;
+    let on_arc = |a: f64| [r * a.det_sin(), 10.0 + r - r * a.det_cos()];
+    let end = on_arc(turn);
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"diameter": 60, "body_name": "Ball"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+    run(&mut s, "sketch.line", json!({"points": [[-8, 10], [0, 10]], "infer": false}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [0, 10], "through": on_arc(turn / 2.0), "end": end}));
+    let far = [end[0] + 8.0 * turn.det_cos(), end[1] + 8.0 * turn.det_sin()];
+    run(&mut s, "sketch.line", json!({"points": [end, far, [0, 18], [-8, 10]], "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Hole", "distance": 80, "direction": "symmetric", "operation": "cut", "targets": ["Ball"]}));
+    let [x, y] = on_arc(turn / 2.0);
+    let sliver = json!([x, y, (900.0 - x * x - y * y).sqrt()]);
+    for (cmd, size) in [("solid.fillet", "radius"), ("solid.chamfer", "distance")] {
+        let picks = super::edge_points(&s, &json!({"edges": [sliver], size: 0.3}), cmd).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        assert_eq!(picks.points.len(), 1, "{cmd}");
+        let Err(e) = super::edge_points(&s, &json!({"edges": [sliver], size: 0.3, "tangent_chain": false}), cmd) else {
+            panic!("{cmd} without propagation: the pick is taken")
+        };
+        assert!(e.to_string().contains("edges meet"), "{cmd}: {e}");
+    }
+    let before = valid_volume(&mut s, "Ball");
+    run(&mut s, "solid.fillet", json!({"body": "Ball", "edges": [sliver], "radius": 0.3}));
+    let after = valid_volume(&mut s, "Ball");
+    assert!(after < before, "expected material removal: {after} < {before}");
+}
+
 /// A cylinder (radius 100, height 100) with a slanted flat, the plane y + 0.4 z = 60. The flat
 /// meets the cylinder along two edges that are mirror images in the plane x = 0, and the part is
 /// its own mirror image there, so a round takes the same volume off either edge. The cylinder's
