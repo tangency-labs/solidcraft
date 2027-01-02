@@ -17,6 +17,9 @@
 //!
 //! And a ball and a cone cut flat and opened there, with a wall so thick that the hollow closes
 //! before it reaches the opening (tangency-labs/solidcraft#13704).
+//!
+//! And a plate with a round along its curved side that runs out on the straight sides beside it,
+//! ended there by flats narrower than the wall (tangency-labs/solidcraft#25734).
 
 #![allow(clippy::disallowed_methods)] // volumes in closed form, not ops geometry
 #![allow(
@@ -32,10 +35,10 @@ mod solidcraft_fixes;
 use solidcore::math::det;
 use solidcore_ops::affine::rotation;
 use solidcore_ops::boolean::boolean;
-use solidcore_ops::sweep::{loft, revolve, Curve};
+use solidcore_ops::sweep::{extrude, loft, revolve, Curve, DraftCorner};
 use solidcore_ops::{
-    make_box, make_cone, make_cylinder, make_sphere, session, shell, Body, BooleanOp, CheckLevel,
-    Contract, Error, OffsetRefusal, Order, PointClass,
+    blend, make_box, make_cone, make_cylinder, make_sphere, session, shell, Blend, Body, BooleanOp,
+    CheckLevel, Contract, Corners, Error, OffsetRefusal, Order, PointClass,
 };
 use solidcore_record::brep::Brep as Record;
 use std::f64::consts::{PI, TAU};
@@ -620,5 +623,94 @@ fn a_cone_with_a_hole_across_it_keeps_its_hollow_below_the_opening() {
             (got - want).abs() < 1e-8 * want,
             "wall {wall}: {got} for {want}"
         );
+    }
+}
+
+/// tangency-labs/solidcraft#25734: a plate 32.5 square and 20 tall, its side at x = 0 an arc that
+/// bulges 10 past it, that side's bottom edge rounded `r`. The round runs past the plate's corners
+/// onto the straight sides and ends on each in a flat with three edges, as wide as the round's
+/// foot is far from the side: `r` less 1.953125.
+fn plate_with_a_round_that_runs_out(r: f64) -> Body {
+    let (cx, big) = (ARC[0], ARC[2]);
+    let to = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    let half = det::atan2(16.25, -cx);
+    let section = [
+        to([0.0, 0.0, 0.0], [32.5, 0.0, 0.0]),
+        to([32.5, 0.0, 0.0], [32.5, 32.5, 0.0]),
+        to([32.5, 32.5, 0.0], [0.0, 32.5, 0.0]),
+        Curve::Arc {
+            center: [cx, ARC[1], 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: big,
+            start: half,
+            end: TAU - half,
+        },
+    ];
+    let plate = extrude(
+        &section,
+        [0.0, 0.0, 1.0],
+        20.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let edges = solidcore_ops::pick::edges(&plate, &[[-10.0, 16.25, 0.0]], 1e-6);
+    let edges = edges.unwrap().unwrap();
+    blend(&plate, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+    plate
+}
+
+/// The arc's centre in x and y and its radius.
+const ARC: [f64; 3] = [8.203125, 16.25, 18.203125];
+
+/// The hollow of that plate, open at the top, for a wall `t` that uses the round's ends up: at
+/// each height the straight sides moved in by `t` and between them a piece of a circle about the
+/// arc's centre, whose radius follows the round moved in.
+fn hollow_past_the_ends(r: f64, t: f64) -> f64 {
+    let [cx, half, big] = ARC;
+    let h = half - t;
+    let level = |rho: f64| {
+        2.0 * h * (32.5 - t - cx) + h * (rho * rho - h * h).sqrt() + rho * rho * det::asin(h / rho)
+    };
+    // the round's part by its angle, by Simpson's rule
+    let n = 2000;
+    let small = r - t;
+    let step = 0.5 * PI / f64::from(n);
+    let part: f64 = (0..=n)
+        .map(|i| {
+            let a = step * f64::from(i);
+            let weight = match i {
+                0 => 1.0,
+                i if i == n => 1.0,
+                i if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            weight * level(big - r + small * det::sin(a)) * small * det::sin(a)
+        })
+        .sum();
+    part * step / 3.0 + level(big - t) * (20.0 - r)
+}
+
+/// The issue's 1.5 mm wall at rounds of 2, 2.5 and 3, and walls from just past the width of the
+/// round's ends to just short of the round. Refused before at each of these.
+#[test]
+fn a_wall_that_uses_up_the_ends_of_a_round_that_runs_out_builds() {
+    all_fixes();
+    for (r, t) in [
+        (2.0, 0.05),
+        (2.0, 1.5),
+        (2.5, 0.6),
+        (2.5, 1.5),
+        (3.0, 1.1),
+        (3.0, 1.5),
+        (3.0, 2.9),
+        (3.5, 1.7),
+        (5.0, 4.0),
+    ] {
+        let body = plate_with_a_round_that_runs_out(r);
+        let want = body.volume(1e-10).unwrap() - hollow_past_the_ends(r, t);
+        shells_open_at(&body, &[[16.0, 16.25, 20.0]], t, want);
     }
 }
