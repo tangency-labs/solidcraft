@@ -817,7 +817,10 @@ fn report_save_all(
     }
     for (name, reply) in saved {
         for warning in save_warnings(reply) {
-            app.set_localized_status(format!("{name}: {}", crate::i18n::tr_diagnostic(warning)), true);
+            match cache_notice(app, reply, warning) {
+                Some(notice) => app.set_localized_status(format!("{name}: {notice}"), false),
+                None => app.set_localized_status(format!("{name}: {}", crate::i18n::tr_diagnostic(warning)), true),
+            }
         }
     }
     if !errors.is_empty() {
@@ -1291,7 +1294,8 @@ fn finish_result(app: &mut SolveApp, command: &str, result: &Result<Value, Strin
     show_warning(app, result);
 }
 
-/// Show the save's first warning as an error. An incomplete link check is not one: the save
+/// Show the save's first warning as an error, or a model cache left out as a notice that the
+/// design was saved ([`cache_notice`]). An incomplete link check is not one: the save
 /// already said it as a Design links notice. Nor are display meshes left out
 /// ([`save_warnings`]). Print faces the file left out (#30189) are said
 /// first, and on the status line only in place of the plain "Saved" status: a signed or
@@ -1310,8 +1314,18 @@ pub(crate) fn show_warning(app: &mut SolveApp, result: &Result<Value, String>) {
     }
     let links = v.get("link_warning").and_then(Value::as_str);
     if let Some(first) = save_warnings(v).find(|w| Some(*w) != links) {
-        app.set_status(first, true);
+        match cache_notice(app, v, first) {
+            Some(notice) => app.set_localized_status(notice, false),
+            None => app.set_status(first, true),
+        }
     }
+}
+
+/// A save's `warning` that only its built model was left out, said as a notice that the design
+/// was saved: nothing is lost, the next open only rebuilds the model (#46823).
+fn cache_notice(app: &SolveApp, reply: &Value, warning: &str) -> Option<String> {
+    (reply.get("cache_not_saved").and_then(Value::as_str) == Some(warning))
+        .then(|| tr!(app, "ui.design_saved_without_cache", detail = &crate::i18n::tr_diagnostic(warning)))
 }
 
 #[cfg(test)]
@@ -2436,12 +2450,14 @@ mod tests {
             let log: Vec<(&str, bool)> = h.app.messages.iter().map(|m| (m.text.as_str(), m.error)).collect();
             assert!(log.iter().any(|(m, error)| m.starts_with("block: ") && m.contains("print faces of Block") && !error), "{window}: {log:?}");
             assert!(
-                log.iter().any(|(m, error)| m.starts_with("stopped: ") && m.contains("there are no evaluated bodies to cache") && *error),
+                log.iter()
+                    .any(|(m, error)| m.starts_with("stopped: Design saved. ") && m.contains("there are no evaluated bodies to cache") && !error),
                 "{window}: {log:?}"
             );
             assert!(!log.iter().any(|(m, _)| m.starts_with("plain: ")), "{window}: {log:?}");
+            // A model cache left out is a notice that the design was saved (#46823).
             let (text, _, error) = h.app.status.clone().unwrap_or_default();
-            assert!(text.starts_with("stopped: ") && error, "{window}: {text}");
+            assert!(text.starts_with("stopped: Design saved. ") && !error, "{window}: {text}");
         }
     }
 
@@ -2547,6 +2563,23 @@ mod tests {
         assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.contains("cache")), "{:?}", h.app.status);
         super::show_warning(&mut h.app, &Ok(json!({"warnings": ["Model cache not saved.", links], "link_warning": links})));
         assert_eq!(h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some(("Model cache not saved.", true)));
+    }
+
+    /// A model cache left out of a save is a notice that says the design was saved, in a single
+    /// Save and in Save All, not an error (#46823).
+    #[cfg(unix)]
+    #[test]
+    fn a_model_cache_left_out_says_the_design_was_saved() {
+        let mut h = crate::scenario::Harness::new();
+        let cache = "Model cache not saved: a component was moved and its position not captured yet; opening this design will rebuild its model.";
+        h.app.status = None;
+        super::show_warning(&mut h.app, &Ok(json!({"warnings": [cache], "cache_not_saved": cache})));
+        let (text, _, error) = h.app.status.clone().unwrap_or_default();
+        assert!(!error && text.starts_with("Design saved. ") && text.ends_with(cache), "{text}");
+        let saved = [("Plain".to_string(), json!({"warnings": [cache], "cache_not_saved": cache}))];
+        super::report_save_all(&mut h.app, &saved, &["Plain.sc".into()], &[], &[], 0);
+        let (text, _, error) = h.app.status.clone().unwrap_or_default();
+        assert!(!error && text.starts_with("Plain: Design saved. "), "{text}");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
