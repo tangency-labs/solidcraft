@@ -80,6 +80,12 @@ The repository is signed with the key `351D F6E7 4FC0 7720 4207 6E3C FD26 3F95 F
 
 ## Linux Flatpak
 
+The repository is signed with the SolidCraft repository key (`351D F6E7 4FC0 7720 4207 6E3C FD26 3F95 FCB8 C01A`,
+the same key as the apt repository), published at
+https://docs.solidcraft.io/flatpak/solidcraft.gpg and included in `solidcraft.flatpakrepo`. A
+remote added from an older unsigned copy keeps verification off; re-add it or enable verification
+with `flatpak remote-modify --user --gpg-verify --gpg-import=/path/to/solidcraft.gpg solidcraft`.
+
 A SolidCraft remote added before the project moved to `docs.solidcraft.io` (from
 `bherbruck.github.io`) no longer finds updates. Point it at the new address, then update:
 `flatpak remote-modify --user --url=https://docs.solidcraft.io/flatpak/repo/ solidcraft` and

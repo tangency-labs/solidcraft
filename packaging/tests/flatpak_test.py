@@ -1,4 +1,5 @@
 """Flatpak bundle permissions and failure paths for desktop package probes."""
+import base64
 import importlib.util
 import itertools
 import json
@@ -77,16 +78,24 @@ class Control:
 
 
 class FlatpakSite(unittest.TestCase):
-    def test_pages_requires_both_summaries_before_advertising_the_feed(self):
+    def test_pages_requires_summaries_and_signatures_before_advertising_the_feed(self):
         # Exercise the publication script with no earlier feed and no bundles in this
         # release. Simulate a successful build-update-repo that left one file empty.
         driver = r"""
 gh() { if [[ $* == *published_at* ]]; then echo "$RELEASE_TAG"; fi; }
 curl() { return 1; }
-ostree() { [[ $2 == init ]]; }
+gpg() { if [[ $* == *--dearmor* ]]; then cat; else return 1; fi; }
+ostree() {
+    case "$2" in
+        init) return 0 ;;
+        refs) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 flatpak() {
     [[ $1 == build-update-repo ]] || return 1
-    for name in summary summary.idx; do
+    printf '%s\n' "$@" >>"$FLATPAK_ARGS"
+    for name in summary summary.idx summary.sig summary.idx.sig; do
         if [[ $name == "$EMPTY" ]]; then
             : > "${!#}/$name"
         else
@@ -96,22 +105,34 @@ flatpak() {
 }
 source "$0" "$1"
 """
-        for empty in ("summary", "summary.idx", ""):
+        for empty in ("summary", "summary.idx", "summary.sig", "summary.idx.sig", ""):
             with self.subTest(empty=empty), tempfile.TemporaryDirectory() as tmp:
                 site = Path(tmp) / "site"
                 (site / "app").mkdir(parents=True)
                 for page in ("index.html", "app/index.html"):
                     (site / page).write_text("ok")
+                args = Path(tmp) / "flatpak-args"
                 result = subprocess.run(
                     ["bash", "-c", driver, ROOT / "packaging/flatpak-site.sh", site],
                     env=dict(os.environ, TMPDIR=tmp, RELEASE_TAG="v1.0.0", EMPTY=empty,
-                             GITHUB_REPOSITORY="test/repo", PAGES_BASE_URL="https://example.org"),
+                             GITHUB_REPOSITORY="test/repo", PAGES_BASE_URL="https://example.org",
+                             FLATPAK_SIGNING_FPR="TESTKEY", FLATPAK_ARGS=str(args)),
                     capture_output=True, text=True,
                 )
                 self.assertEqual(result.returncode == 0, not empty, result.stderr)
-                self.assertEqual((site / "flatpak/solidcraft.flatpakrepo").exists(), not empty)
+                meta = site / "flatpak/solidcraft.flatpakrepo"
+                self.assertEqual(meta.exists(), not empty)
                 if empty:
                     self.assertIn(empty, result.stderr)
+                    continue
+                self.assertIn("--gpg-sign=TESTKEY", args.read_text())
+                self.assertIn("Url=https://example.org/flatpak/repo/", meta.read_text())
+                gpg_key = next(line.split("=", 1)[1]
+                               for line in meta.read_text().splitlines()
+                               if line.startswith("GPGKey="))
+                key = (site / "flatpak/solidcraft.gpg").read_bytes()
+                self.assertTrue(key)
+                self.assertEqual(base64.b64decode(gpg_key), key)
 
 
 class BundlePermissions(unittest.TestCase):
