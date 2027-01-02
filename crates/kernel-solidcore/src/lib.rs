@@ -419,6 +419,7 @@ pub use boundary_network::boundary_join_with;
 pub use boundary_network::boundary_side_seams;
 pub use boundary_network::boundary_surface;
 pub use boundary_network::boundary_surface_noted;
+pub use boundary_network::{adapt_boundary_guide, align_boundary_guide};
 pub use bridge::Frame;
 pub use bridge::blend_between;
 pub use bridge::bridge;
@@ -1015,6 +1016,7 @@ pub use surfaces::{
     check_round_picks, faces_crossed_from, rounded_parts, rounded_parts_land_on_faces, sewn_along_whole_edges, sewn_beside_shared_edge, sewn_seams,
     stitch_distance,
 };
+pub use surfaces::{loft_edge_section, loft_sheet_merge_tangent};
 pub use surfaces::{loft_space_paired, loft_space_shown};
 pub use sweep_faces::{PATH_ON_FACES, sweep_over_faces, sweep_over_faces_point_path};
 pub use sweep_path::RailFit;

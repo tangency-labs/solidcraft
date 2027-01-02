@@ -42766,6 +42766,7 @@ pub use surface::BoundarySide;
 mod sweep_faces;
 #[path = "eval_sweep_tools.rs"]
 mod sweep_tools;
+pub use surface::adapted_loft_guide;
 pub(crate) use surface::blended_loft_wall_turned;
 pub use surface::{boundary_notice, keep_ruled_chain_side, plane_in_component};
 pub use surface::{patch_picks_kept, surface_edge_picks};
