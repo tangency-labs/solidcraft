@@ -48327,13 +48327,9 @@ mod round_into_wall {
     /// SolidCraft #42122: a six-sided recess whose side at x = 0 lies `GAP` = 0.2 from the foot of
     /// a concave round of radius `R` = 3. The rims on both sides of that side's are rounded by 1
     /// first, then its own. The last round changes the part only between the recess's two walls
-    /// carried on, `y = +-(3 - 0.6 x)`: main also cut a groove along the whole concave round.
-    ///
-    /// The ball of radius 1 touches the side and, past the flat strip of 0.2, the concave round
-    /// from below: its centre is at x = 1, `R + 1` from the round's axis (x = 0.2, `R` above the
-    /// top), and it touches at `x = 0.2 + 0.8 R / (R + 1) = 0.8`. What is taken is the height
-    /// between the faces and the ball times the width between the walls; with `x = 0.8 t^2` the
-    /// integrand is smooth at the side, where the ball's height has a square root.
+    /// carried on, `y = +-(3 - 0.6 x)`, with their rounds: main also cut a groove along the whole
+    /// concave round. Of the same radius as the two beside it, it ends on them, as it does on a
+    /// plate without the concave round ([`rim_round_takes`]).
     #[test]
     fn the_last_rim_of_a_recess_beside_a_concave_round_keeps_that_round() {
         const GAP: f64 = 0.2;
@@ -48374,19 +48370,9 @@ mod round_into_wall {
         blend(&b, Blend::Round, &[last], &[1.0], &[], Corners::Filled).unwrap();
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
 
-        let n = 200_000_u32;
-        let mut want = 0.0;
-        for i in 0..n {
-            let t = (f64::from(i) + 0.5) / f64::from(n);
-            let x = 0.8 * t * t;
-            let past = (x - GAP).max(0.0);
-            let top = R - (R * R - past * past).sqrt();
-            let centre = R - ((R + 1.0).powi(2) - (1.0 - GAP).powi(2)).sqrt();
-            let ball = centre + (1.0 - (1.0 - x).powi(2)).sqrt();
-            want += (top - ball) * 2.0 * (3.0 - 0.6 * x) * 1.6 * t / f64::from(n);
-        }
+        let want = rim_round_takes([GAP, R, 1.0, 3.0], [0.6_f64.atan(); 2], 1.0);
         let got = before - volume(&b);
-        assert!(rel(got, want) < 1e-5, "took {got}, want {want}");
+        assert!(rel(got, want) < 1e-4, "took {got}, want {want}");
     }
 
     /// SolidCraft #42122: a rib with leaning sides below the picked edge, one side of its top
@@ -61232,6 +61218,506 @@ fn a_concave_chamfer_keeps_the_protruding_part_of_a_post() {
             (added - want).abs() < 1e-4,
             "mixed enclosed post: added {added:.6}, want {want:.6}"
         );
+    }
+}
+
+/// A plate whose top, z = 0, turns up into a wall by a concave round of radius `big` from
+/// x = `gap` on, with a recess cut into it at x < 0: its rim on the top is x = 0 for |y| < `q`,
+/// and its two side walls run off the rim's ends at the angles `turn` to the x axis (radians,
+/// positive where the recess widens), their top edges rounded at `first` (sharp where that is 0).
+fn recess_beside_a_concave_round(gap: f64, big: f64, first: f64, q: f64, turn: [f64; 2]) -> Body {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let foot = gap + big;
+    let plate = make_box([-30.0, -20.0, -10.0], [30.0 + foot, 40.0, 10.0]).unwrap();
+    let wall = make_box([foot, -20.0, -10.0], [8.0, 40.0, 25.0 + big]).unwrap();
+    let b = boolean(plate, wall, BooleanOp::Union).unwrap().unwrap();
+    let e = edge_at(&b, [foot, 1.0, 0.0]);
+    blend(&b, Blend::Round, &[e], &[big], &[], Corners::Filled).unwrap();
+    let long = 6.0;
+    let [up, down] = turn.map(|t| q + long * t.tan());
+    let corners = [[0.0, -q], [0.0, q], [-long, up], [-long, -down]];
+    let sides: Vec<Curve> = (0..4)
+        .map(|i| {
+            let at = |i: usize| [corners[i % 4][0], corners[i % 4][1], -5.0];
+            Curve::Line {
+                start: at(i),
+                end: at(i + 1),
+            }
+        })
+        .collect();
+    let up_z = [0.0, 0.0, 1.0];
+    let tool = extrude(&sides, up_z, 6.0, 0.0, DraftCorner::default(), true).unwrap();
+    let b = boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap();
+    if first == 0.0 {
+        return b;
+    }
+    let rounded = [
+        edge_at(&b, [-0.5 * long, 0.5 * (q + up), 0.0]),
+        edge_at(&b, [-0.5 * long, -0.5 * (q + down), 0.0]),
+    ];
+    let sizes = [first; 2];
+    blend(&b, Blend::Round, &rounded, &sizes, &[], Corners::Filled).unwrap();
+    b
+}
+
+/// What a round of radius `r` on the rim of [`recess_beside_a_concave_round`] takes off, `r` over
+/// `gap`: the ball touches the recess's end wall x = 0 and the concave round, so its centre is at
+/// x = r and z = big - sqrt((big + r)^2 - (r - gap)^2). The area between its section and the
+/// plate's top is integrated along y from side to side. It ends on the first rounds, carried on over
+/// the top as it bends up, and below them on the side walls carried on. A side's first round is swept by a ball touching its
+/// wall and the top: over the wall's line at `along` from the rim its centre is `first` above the
+/// top's section, taken at the centre's own x. The depth from the wall to that ball's envelope is
+/// found by bisection, at the centre nearest the point. Where that ball reaches the concave round
+/// before the end wall, it rises in front of the wall as well, and leaves there a part of what the
+/// straight first rounds took: that part is subtracted.
+fn rim_round_takes([gap, big, first, q]: [f64; 4], turn: [f64; 2], r: f64) -> f64 {
+    // the height of a ball's centre, of radius `s` under the top, at x
+    let under = |s: f64, x: f64| {
+        if x <= gap {
+            -s
+        } else {
+            big - ((big + s).powi(2) - (x - gap).powi(2)).max(0.0).sqrt()
+        }
+    };
+    let flat = |s: f64, _: f64| -s;
+    let depth = |turn: f64, x: f64, z: f64, under: &dyn Fn(f64, f64) -> f64| {
+        let (sin, cos) = turn.sin_cos();
+        let cut = |d: f64| {
+            let along = (x - d * sin) / cos;
+            let centre = |s: f64| under(first, s * cos + first * sin);
+            let off = |s: f64| (along - s).powi(2) + (z - centre(s)).powi(2);
+            let (mut lo, mut hi) = (along - first, along + first);
+            for _ in 0..28 {
+                let (a, b) = (lo + 0.382 * (hi - lo), lo + 0.618 * (hi - lo));
+                if off(a) < off(b) {
+                    hi = b;
+                } else {
+                    lo = a;
+                }
+            }
+            let s = 0.5 * (lo + hi);
+            z >= centre(s) && d < first - (first * first - off(s)).max(0.0).sqrt()
+        };
+        if !cut(1e-9) {
+            return 0.0;
+        }
+        let (mut lo, mut hi) = (0.0, first);
+        for _ in 0..22 {
+            let d = 0.5 * (lo + hi);
+            if cut(d) {
+                lo = d;
+            } else {
+                hi = d;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    let centre = under(r, r);
+    let end = gap + (r - gap) * big / (big + r);
+    let (across, high) = (80, 40);
+    let mut taken = 0.0;
+    for i in 0..across {
+        // finer towards the rim, where the section starts upright
+        let u = (f64::from(i) + 0.5) / f64::from(across);
+        let (x, dx) = (end * u * u, 2.0 * u * end / f64::from(across));
+        let top = under(0.0, x);
+        let low = centre + (r * r - (x - r).powi(2)).sqrt();
+        let dz = (top - low) / f64::from(high);
+        for j in 0..high {
+            let z = low + (f64::from(j) + 0.5) * dz;
+            for t in turn {
+                let past = depth(t, x, z, &under) / t.cos();
+                taken += (q - x * t.tan() + past) * dx * dz;
+            }
+        }
+    }
+    // in front of the end wall, what the straight first rounds took and the turning ones leave
+    let steps = 60;
+    let (dx, dz) = (2.0 * first / f64::from(steps), first / f64::from(steps));
+    for i in 0..steps {
+        for j in 0..steps {
+            let (x, z) = (-(f64::from(i) + 0.5) * dx, -(f64::from(j) + 0.5) * dz);
+            for t in turn {
+                let left = depth(t, x, z, &flat) - depth(t, x, z, &under);
+                taken -= left / t.cos() * dx * dz;
+            }
+        }
+    }
+    taken
+}
+
+/// The rim of a recess that runs up to a concave round, its two neighbours rounded before: a
+/// round wider than the strip in front of the concave one was refused up to the radius of those
+/// neighbours. It ends on them, and on the recess's walls below them where it is larger, as on a
+/// plate without the concave round. At twice the steps each way the integral moves by less than
+/// 5e-5 of itself, and an end on the walls alone differs from it by 5% or more.
+#[test]
+fn a_recess_rim_beside_a_concave_round_ends_on_the_rounds_beside_it() {
+    let deg = |a: f64, b: f64| [a.to_radians(), b.to_radians()];
+    for ([gap, big, first, q], turn, sizes) in [
+        (
+            [0.2, 3.0, 0.3, 3.0],
+            deg(30.0, 30.0),
+            [0.21, 0.29, 0.3, 0.31],
+        ),
+        (
+            [0.9, 3.0, 1.0, 4.0],
+            deg(25.0, 10.0),
+            [0.91, 0.99, 1.0, 1.01],
+        ),
+        ([0.1, 4.0, 1.0, 4.0], deg(20.0, 20.0), [0.3, 0.6, 1.0, 1.05]),
+        (
+            [0.35, 5.0, 0.7, 3.5],
+            deg(-6.0, 15.0),
+            [0.5, 0.6, 0.7, 0.75],
+        ),
+    ] {
+        for r in sizes {
+            let b = recess_beside_a_concave_round(gap, big, first, q, turn);
+            let before = b.volume(1e-10).unwrap();
+            let rim = edge_at(&b, [0.0; 3]);
+            let case = format!("strip {gap}, first {first}, radius {r}");
+            blend(&b, Blend::Round, &[rim], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            let taken = before - b.volume(1e-10).unwrap();
+            let want = rim_round_takes([gap, big, first, q], turn, r);
+            assert!(
+                (taken - want).abs() < 5e-4 * want,
+                "{case}: {taken}, want {want}"
+            );
+        }
+    }
+}
+
+/// A strip of 0.2 before the concave round: the ball that carries a side's round on touches that
+/// round 0.3 before the recess's end wall and turns there, where the round on the part ran on
+/// straight to the wall. Rounded last or with the two sides, the rim makes the same corner: the
+/// volumes agree, no vertex takes up a gap, and both hollow out at every wall to the same volume.
+#[test]
+fn a_recess_rim_rounded_last_makes_the_corner_of_all_three_and_hollows_out_alike() {
+    let ([gap, big, q], turn) = ([0.2, 5.0, 3.0], [30.0_f64.to_radians(); 2]);
+    for r in [1.0, 0.6] {
+        let last = recess_beside_a_concave_round(gap, big, 1.0, q, turn);
+        let rim = edge_at(&last, [0.0; 3]);
+        blend(&last, Blend::Round, &[rim], &[r], &[], Corners::Filled).unwrap();
+        let (record, _) = last.to_record().unwrap();
+        for v in &record.vertices {
+            assert!(v.tolerance < 2e-4, "radius {r}: {v:?}");
+        }
+        let at_once = (r == 1.0).then(|| {
+            let b = recess_beside_a_concave_round(gap, big, 0.0, q, turn);
+            let y = q + 3.0 * turn[0].tan();
+            let edges = [[-3.0, y, 0.0], [-3.0, -y, 0.0], [0.0; 3]].map(|at| edge_at(&b, at));
+            blend(&b, Blend::Round, &edges, &[1.0; 3], &[], Corners::Filled).unwrap();
+            b
+        });
+        if let Some(b) = &at_once {
+            let (one, other) = (last.volume(1e-10).unwrap(), b.volume(1e-10).unwrap());
+            assert!((one - other).abs() < 1e-5, "{one}, all at once {other}");
+        }
+        let hollow = |b: &Body, wall: f64| {
+            let (b, order) = b.copy_with_order(&b.own_order()).unwrap();
+            let open = solidcore_ops::pick::faces(&b, &[[-25.0, 0.0, -10.0]], 1e-3)
+                .unwrap()
+                .unwrap();
+            solidcore_ops::shell(&b, &order, &open, -wall)
+                .unwrap_or_else(|e| panic!("radius {r}, wall {wall}: {e}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "wall {wall}");
+            b.volume(1e-10).unwrap()
+        };
+        for wall in [0.1, 0.5] {
+            let got = hollow(&last, wall);
+            if let Some(b) = &at_once {
+                let want = hollow(b, wall);
+                assert!((got - want).abs() < 1e-5, "wall {wall}: {got}, {want}");
+            }
+        }
+    }
+}
+
+/// The corner of the test above in a plate only just thicker than the rounds, which touch the
+/// recess's walls 1 below its top. The rim adds nothing below the plate: thinned before the rim is
+/// rounded or after it, the part is the same.
+#[test]
+fn a_recess_rim_rounded_last_adds_nothing_below_a_thin_plate() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let ([gap, big, q], turn) = ([0.2, 5.0, 3.0], [30.0_f64.to_radians(); 2]);
+    for thick in [1.05, 1.2, 1.4] {
+        let thinned = |b: Body| {
+            let below = make_box([-100.0, -100.0, -50.0], [200.0, 200.0, 50.0 - thick]).unwrap();
+            boolean(b, below, BooleanOp::Subtract).unwrap().unwrap()
+        };
+        let rounded = |b: Body| {
+            let rim = edge_at(&b, [0.0; 3]);
+            blend(&b, Blend::Round, &[rim], &[1.0], &[], Corners::Filled).unwrap();
+            b
+        };
+        let part = || recess_beside_a_concave_round(gap, big, 1.0, q, turn);
+        let (first, last) = (rounded(thinned(part())), thinned(rounded(part())));
+        assert!(first.check(CheckLevel::All).unwrap().is_valid(), "{thick}");
+        let (got, want) = (first.volume(1e-10).unwrap(), last.volume(1e-10).unwrap());
+        assert!((got - want).abs() < 1e-5, "{thick}: {got}, want {want}");
+    }
+}
+
+/// A 40 by 30 by 12 block with a recess 6 deep in its top, 10 < x < 30, whose front wall runs from
+/// y = `front[0]` to `front[1]`, so the wall before it gets thinner; the top edges of its two side
+/// walls are rounded at `first`. Its faces, edges and vertices hold to `tolerance`, where one is
+/// given.
+fn recess_behind_a_tapering_wall(front: [f64; 2], first: f64, tolerance: Option<f64>) -> Body {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let corners = [
+        [10.0, front[0], 12.0],
+        [30.0, front[1], 12.0],
+        [30.0, 11.0, 12.0],
+        [10.0, 11.0, 12.0],
+    ];
+    let sides: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: corners[i],
+            end: corners[(i + 1) % 4],
+        })
+        .collect();
+    let down = [0.0, 0.0, -1.0];
+    let tool = extrude(&sides, down, 6.0, 0.0, DraftCorner::default(), true).unwrap();
+    let block = make_box([0.0; 3], [40.0, 30.0, 12.0]).unwrap();
+    let b = boolean(block, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let beside =
+        [(10.0, front[0]), (30.0, front[1])].map(|(x, y)| edge_at(&b, [x, 0.5 * (y + 11.0), 12.0]));
+    blend(&b, Blend::Round, &beside, &[first; 2], &[], Corners::Filled).unwrap();
+    let Some(tolerance) = tolerance else {
+        return b;
+    };
+    let mut record = b.to_record().unwrap().0;
+    record.tolerance = tolerance;
+    record
+        .edges
+        .iter_mut()
+        .for_each(|e| e.tolerance = tolerance);
+    record
+        .vertices
+        .iter_mut()
+        .for_each(|v| v.tolerance = tolerance);
+    Body::from_record(&record, true).unwrap().0
+}
+
+/// What a round of `r` on the front rim of [`recess_behind_a_tapering_wall`] takes away, `r` larger
+/// than `first`.
+///
+/// At the distance u from the rim, square to it, the round is r - sqrt(r^2 - (r - u)^2) deep. It
+/// ends at u = r or at the block's front face y = 0, whichever comes first. Past the recess's side
+/// walls it takes no more than the first rounds carried on do: at the distance v past the wall they
+/// are s - sqrt(s^2 - (s - v)^2) deep, s = `first`. The area of the section at x is in closed form,
+/// from the primitive of sqrt(r^2 - w^2). It is summed over x, past the walls over the angle t in
+/// v = s (1 - cos t).
+fn round_behind_a_tapering_wall_takes(front: [f64; 2], first: f64, r: f64) -> f64 {
+    let slope = (front[1] - front[0]) / 20.0;
+    let cos = 1.0 / slope.hypot(1.0);
+    let primitive = |w: f64| {
+        let share = (w / r).clamp(-1.0, 1.0);
+        0.5 * (w * (r * r - w * w).max(0.0).sqrt() + r * r * share.asin())
+    };
+    let section = |x: f64, cap: f64| {
+        let end = r.min((front[0] + slope * (x - 10.0)) * cos);
+        // the round is deeper than `cap` up to `from`
+        let from = if cap < r {
+            (r - (r * r - (r - cap).powi(2)).sqrt()).min(end)
+        } else {
+            0.0
+        };
+        let capped = if cap < r { cap * from } else { 0.0 };
+        (capped + r * (end - from) - primitive(r - from) + primitive(r - end)) / cos
+    };
+    let n = 4000;
+    let middles = || (0..n).map(|i| (f64::from(i) + 0.5) / f64::from(n));
+    let between: f64 = middles()
+        .map(|m| 20.0 * section(10.0 + 20.0 * m, f64::INFINITY))
+        .sum();
+    let past: f64 = middles()
+        .map(|m| {
+            let (sin, cos) = (0.5 * PI * m).sin_cos();
+            let (v, cap) = (first * (1.0 - cos), first * (1.0 - sin));
+            0.5 * PI * first * sin * (section(10.0 - v, cap) + section(30.0 + v, cap))
+        })
+        .sum();
+    (between + past) / f64::from(n)
+}
+
+/// The front rim of a recess whose front wall gets thinner, its two neighbours rounded before, at
+/// sizes about the wall's least thickness: the round just runs out over the block's front face at
+/// one end. There its edge crosses that of the first round carried on, a few tolerances below the
+/// block's top, and the sizes with the crossing 2.4 to 3.8 tolerances down were refused. The sizes
+/// beside that band built before; the band moves with the part's tolerance.
+#[test]
+fn a_recess_rim_rounded_out_over_a_thinning_wall_builds_at_every_size() {
+    for (front, first, tolerance, sizes) in [
+        ([2.8, 1.9], 0.8, None, [1.87, 1.8766, 1.879, 1.883]),
+        ([1.9, 2.8], 0.8, None, [1.87, 1.8766, 1.879, 1.883]),
+        ([2.8, 1.9], 0.8, Some(2e-4), [1.89, 1.908, 1.915, 1.93]),
+    ] {
+        let part = recess_behind_a_tapering_wall(front, first, tolerance);
+        let before = part.volume(1e-10).unwrap();
+        for r in sizes {
+            let b = part.copy().unwrap();
+            let rim = edge_at(&b, [20.0, 0.5 * (front[0] + front[1]), 12.0]);
+            let case = format!("wall {front:?}, first {first}, {tolerance:?}, radius {r}");
+            blend(&b, Blend::Round, &[rim], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            let taken = before - b.volume(1e-10).unwrap();
+            let want = round_behind_a_tapering_wall_takes(front, first, r);
+            assert!(
+                (taken - want).abs() < 2e-6 * want,
+                "{case}: {taken}, want {want}"
+            );
+            // and the part made is good for more: the rim across, behind 19 of material, where the
+            // round takes what one behind an even wall does
+            let before = b.volume(1e-10).unwrap();
+            let across = edge_at(&b, [20.0, 11.0, 12.0]);
+            blend(&b, Blend::Round, &[across], &[1.5], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}, the rim across: {e}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            let taken = before - b.volume(1e-10).unwrap();
+            let want = round_behind_a_tapering_wall_takes([19.0; 2], first, 1.5);
+            assert!(
+                (taken - want).abs() < 2e-6 * want,
+                "{case}, the rim across: {taken}, want {want}"
+            );
+        }
+    }
+}
+
+/// A plate with its top at z = 0 and a recess in it at x < 0, whose end wall leans: at the depth
+/// u it stands at x = u tan(`lean`), so the material's angle at the rim, x = 0 for |y| < `q`, is
+/// 90 degrees less `lean`. Its side walls stand upright and run off the rim's ends at the angles
+/// `turn` to the x axis, their top edges rounded at `first`.
+fn recess_with_a_leaning_end(lean: f64, first: f64, q: f64, turn: [f64; 2]) -> Body {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let cut = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let prism = |corners: [[f64; 3]; 4], dir: [f64; 3], by: f64| {
+        let sides: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        extrude(&sides, dir, by, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let (long, past) = (6.0, 4.0);
+    let at = |x: f64, side: usize| q - x * turn[side].tan();
+    let tool = prism(
+        [
+            [past, -at(past, 1), -4.0],
+            [past, at(past, 0), -4.0],
+            [-long, at(-long, 0), -4.0],
+            [-long, -at(-long, 1), -4.0],
+        ],
+        [0.0, 0.0, 1.0],
+        5.0,
+    );
+    // the material in front of the end wall, from 5 below the top to 2 above it
+    let kept = prism(
+        [
+            [5.0 * lean.tan(), -20.0, -5.0],
+            [20.0, -20.0, -5.0],
+            [20.0, -20.0, 2.0],
+            [-2.0 * lean.tan(), -20.0, 2.0],
+        ],
+        [0.0, 1.0, 0.0],
+        40.0,
+    );
+    let plate = make_box([-30.0, -20.0, -10.0], [60.0, 40.0, 10.0]).unwrap();
+    let b = cut(plate, cut(tool, kept));
+    let rounded = [
+        edge_at(&b, [-0.5 * long, at(-0.5 * long, 0), 0.0]),
+        edge_at(&b, [-0.5 * long, -at(-0.5 * long, 1), 0.0]),
+    ];
+    let sizes = [first; 2];
+    blend(&b, Blend::Round, &rounded, &sizes, &[], Corners::Filled).unwrap();
+    b
+}
+
+/// What a blend of `size` takes off the rim of [`recess_with_a_leaning_end`]. At the depth u it
+/// reaches from the end wall to the round, whose ball touches the top and the end wall (its
+/// centre at the depth r and x = r tan(lean) + r / cos(lean), down to the depth r (1 +
+/// sin(lean))), or to the chamfer's line from (size, 0) on the top to the point `size` down the
+/// end wall. Along y the section ends on the side walls, and down to the depth `first` on their
+/// rounds: `first` - sqrt(`first`^2 - (`first` - u)^2) behind the wall, square to it. A chamfer
+/// that goes deeper than `first` ends on the walls alone.
+fn blend_on_a_leaning_end(
+    kind: Blend,
+    size: f64,
+    lean: f64,
+    first: f64,
+    q: f64,
+    turn: [f64; 2],
+) -> f64 {
+    let (sin, cos) = lean.sin_cos();
+    let deep = match kind {
+        Blend::Chamfer => size * cos,
+        _ => size * (1.0 + sin),
+    };
+    let n = 4000;
+    (0..n)
+        .map(|i| {
+            // finer at both ends, where the round's section starts and ends steeply
+            let t = PI * (f64::from(i) + 0.5) / f64::from(n);
+            let u = 0.5 * deep * (1.0 - t.cos());
+            let du = 0.5 * deep * t.sin() * PI / f64::from(n);
+            let from = u * sin / cos;
+            let to = match kind {
+                Blend::Chamfer => size - size * (1.0 - sin) * u / deep,
+                _ => size * (sin + 1.0) / cos - (size * size - (u - size).powi(2)).max(0.0).sqrt(),
+            };
+            let on_first = matches!(kind, Blend::Round) || deep <= first + 1e-9;
+            let behind = if on_first && u < first {
+                first - (first * first - (first - u).powi(2)).sqrt()
+            } else {
+                0.0
+            };
+            let along: f64 = turn
+                .iter()
+                .map(|t| q - 0.5 * (from + to) * t.tan() + behind / t.cos())
+                .sum();
+            along * (to - from) * du
+        })
+        .sum()
+}
+
+/// A round on a recess's rim ends on the rounds made before on the recess's side walls and on the
+/// walls below them; a chamfer ends on those rounds as long as its line on the end wall meets
+/// them, and past that on the walls alone. That holds too where the end wall leans and the rim is sharper or blunter than 90 degrees.
+#[test]
+fn a_recess_rim_ends_on_the_rounds_beside_it_at_any_angle() {
+    let turn = [30.0_f64.to_radians(), 15.0_f64.to_radians()];
+    let (first, q) = (1.0, 4.0);
+    for lean in [-20.0_f64, 0.0, 20.0] {
+        for kind in [Blend::Round, Blend::Chamfer] {
+            // on the end wall 1 below the top is reached at 1.52, 1 and 0.745 by a round and at
+            // 1.064, 1 and 1.064 by a chamfer
+            for size in [0.4, 0.74, 0.76, 1.0, 1.05, 1.08, 1.5, 1.6] {
+                let b = recess_with_a_leaning_end(lean.to_radians(), first, q, turn);
+                let before = b.volume(1e-10).unwrap();
+                let rim = edge_at(&b, [0.0; 3]);
+                let case = format!("{kind:?} {size}, end wall leaning {lean}");
+                blend(&b, kind, &[rim], &[size], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{case}: {e}"));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+                let taken = before - b.volume(1e-10).unwrap();
+                let want = blend_on_a_leaning_end(kind, size, lean.to_radians(), first, q, turn);
+                assert!(
+                    (taken - want).abs() < 1e-5 * want,
+                    "{case}: {taken}, want {want}"
+                );
+            }
+        }
     }
 }
 

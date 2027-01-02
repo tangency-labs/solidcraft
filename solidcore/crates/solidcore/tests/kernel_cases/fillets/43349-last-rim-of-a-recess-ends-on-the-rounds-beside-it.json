@@ -1,0 +1,470 @@
+{
+ "area": "fillets",
+ "bodies": {
+  "b12": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b15": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b17": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b2": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b23": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b4": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b6": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 10.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        40.0,
+        -20.0,
+        -10.0
+       ],
+       "start": [
+        -20.0,
+        -20.0,
+        -10.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        40.0,
+        20.0,
+        -10.0
+       ],
+       "start": [
+        40.0,
+        -20.0,
+        -10.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -20.0,
+        20.0,
+        -10.0
+       ],
+       "start": [
+        40.0,
+        20.0,
+        -10.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -20.0,
+        -20.0,
+        -10.0
+       ],
+       "start": [
+        -20.0,
+        20.0,
+        -10.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 29.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        48.0,
+        -20.0,
+        -10.0
+       ],
+       "start": [
+        40.0,
+        -20.0,
+        -10.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        48.0,
+        20.0,
+        -10.0
+       ],
+       "start": [
+        48.0,
+        -20.0,
+        -10.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        40.0,
+        20.0,
+        -10.0
+       ],
+       "start": [
+        48.0,
+        20.0,
+        -10.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        40.0,
+        -20.0,
+        -10.0
+       ],
+       "start": [
+        40.0,
+        20.0,
+        -10.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b2",
+    "b4"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b5"
+   ],
+   "params": {
+    "op": "union"
+   }
+  },
+  {
+   "inputs": [
+    "b6"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b8"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b8"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b11"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [],
+       "index": 2
+      }
+     ]
+    },
+    "kind": "round",
+    "sizes": [
+     4.0
+    ],
+    "turn": "mitre_first"
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b14"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 5.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        35.5,
+        4.0,
+        -5.0
+       ],
+       "start": [
+        35.5,
+        -4.0,
+        -5.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        29.5,
+        7.4641016151377535,
+        -5.0
+       ],
+       "start": [
+        35.5,
+        4.0,
+        -5.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        29.5,
+        -7.4641016151377535,
+        -5.0
+       ],
+       "start": [
+        29.5,
+        7.4641016151377535,
+        -5.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        35.5,
+        -4.0,
+        -5.0
+       ],
+       "start": [
+        29.5,
+        -7.4641016151377535,
+        -5.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b12",
+    "b15"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b16"
+   ],
+   "params": {
+    "op": "subtract"
+   }
+  },
+  {
+   "inputs": [
+    "b17"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b19"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b19"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b22"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [],
+       "index": 5
+      },
+      {
+       "at": [],
+       "index": 7
+      }
+     ]
+    },
+    "kind": "round",
+    "sizes": [
+     1.0,
+     1.0
+    ],
+    "turn": "mitre_first"
+   }
+  },
+  {
+   "inputs": [
+    "b23"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b25"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b25"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b28"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [],
+       "index": 5
+      }
+     ]
+    },
+    "kind": "round",
+    "sizes": [
+     0.8
+    ],
+    "turn": "mitre_first"
+   }
+  }
+ ],
+ "case": "43349-last-rim-of-a-recess-ends-on-the-rounds-beside-it",
+ "expected": {
+  "body_count": 1,
+  "faces": 19,
+  "method": "plate 60x40x10 and wall 8x40x29 (33280), concave round r4 between them (1-pi/4) r^2 40; recess 5 deep on a trapezoid 8 and 8+12 tan30 wide, 6 long; two r1 rounds (1-pi/4) 6/cos30 each, whose ends in the planes x=35.5 and x=29.5 take off and add the same; the last round takes off 1.1714929: the ball r0.8 touches the end wall and the concave round, and the area between it and the top is integrated along the rim up to the r1 rounds. Faces: plate and wall 8, concave round 1, recess 5, rounds 3, and 2 where the r1 rounds run on over the concave round, on another surface than the cylinder beside the flat",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#43349"
+  ],
+  "tolerance": {
+   "rel": 1e-08
+  },
+  "volume_mm3": 33069.277024,
+  "what": "a 0.8 mm round on the last rim of a recess, 0.5 mm from the foot of a concave round, is built and ends on the 1 mm rounds made before on the two rims beside it"
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "outcome": {
+  "ran": true,
+  "raw_counts": {
+   "edges": 49,
+   "faces": 19,
+   "vertices": 32
+  }
+ },
+ "records": "43349-last-rim-of-a-recess-ends-on-the-rounds-beside-it.bodies.json.gz",
+ "result": [
+  {
+   "body": "P",
+   "made": "b28"
+  }
+ ],
+ "rig": {
+  "error": null,
+  "known_failing": null,
+  "measured": {
+   "area_mm2": 9538.22270922221,
+   "body_count": 1,
+   "edges": 49,
+   "faces": 19,
+   "vertices": 32,
+   "volume_mm3": 33069.277020256726
+  },
+  "refused_with": null,
+  "status": "pass"
+ },
+ "sources": [
+  "tangency-labs/solidcraft#43349"
+ ],
+ "traced_ops": [
+  "extrude",
+  "extrude",
+  "boolean_tagged",
+  "tagged",
+  "blend_dropping",
+  "extrude",
+  "boolean_tagged",
+  "tagged",
+  "blend_dropping",
+  "tagged",
+  "blend_dropping"
+ ],
+ "ungraded": [],
+ "what": "a 0.8 mm round on the last rim of a recess, 0.5 mm from the foot of a concave round, is built and ends on the 1 mm rounds made before on the two rims beside it",
+ "why_not": []
+}

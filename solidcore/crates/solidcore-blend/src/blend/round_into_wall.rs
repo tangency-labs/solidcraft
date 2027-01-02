@@ -111,13 +111,16 @@
 //! | [`WallColumn`] | the loop's pieces and the column's reach either side of the face    |
 //! | [`WallPiece`] | one piece of a loop: a line, a circular arc, or an edge's own NURBS  |
 //! | [`HalfSpace`] | one wall of an open run, carried on along its slope or its axis      |
+//! | [`EarlierRound`], [`carried_round_edges`] | an earlier round beside such a wall, and the edges it is carried on along |
 //! | [`plan_on_spheres`] | each wall loop on a sphere a picked edge's round can run into  |
 //! | [`SphereWall`] | the box round the loop and how far the wall is carried on           |
 //! | [`sphere_faces`] | the faces of the wall's solid on the sphere, and their outline    |
 //! | [`on_feet`]   | whether points of that outline lie on the loop                       |
 
+use crate::blend::blend_refusal::tangent_chain;
 use crate::blend::carried_face::face_normal_at;
 use crate::blend::fill_past_rim::{exact_implicit_of, exact_ruling, Ruling, SQUARE};
+use crate::blend::fillet_executive::session::BAND_CHAIN_TANGENCY;
 use crate::blend::fillet_overflow::outward_plane;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::blend::past_opening::join_run_on;
@@ -250,6 +253,156 @@ pub struct WallColumn {
     /// round carrying one wall on ([`smooth_feet`]) and comes from in front of that wall, with
     /// the wall's place in [`Self::half_spaces`].
     pub into_walls: Vec<(EdgeId, usize)>,
+    /// Not the fork's: the rounds made earlier along the walls of [`Self::half_spaces`], each
+    /// where it ends beside a picked edge. A round, and a chamfer that stays within them, ends on them
+    /// ([`EarlierRound::ends_blend`]), so the walls' material carried on is given the same rounds.
+    pub rounds: Vec<EarlierRound>,
+}
+
+/// Not the fork's: a round made earlier on the edge between a wall and the face across a picked
+/// edge ([`WallColumn::rounds`]). It ends on the face the walls stand on, at that picked edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EarlierRound {
+    /// Where the wall's foot carried on meets the picked edge carried on: the sharp edge the
+    /// round took off ran through here.
+    pub at: Point3,
+    /// The direction of that sharp edge into the material of the face the walls stand on (unit).
+    pub along: Vec3,
+    /// Along the face across the picked edge into the wall's material, and down the wall into the
+    /// material (unit, both square to [`Self::along`]).
+    pub sides: [Vec3; 2],
+    /// The round's radius.
+    pub radius: f64,
+    /// How far from the picked edge, on the face the walls stand on, the round took the wall's
+    /// foot off.
+    pub off: f64,
+    /// The tangent of half the angle between the outward normals of the two faces at the picked
+    /// edge: a ball of radius 1 on both touches them this far from the edge (1 where the edge is
+    /// square, more where it is sharper).
+    pub spread: f64,
+}
+
+/// A rectangle's corners and how far it is swept ([`EarlierRound::stock`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stock {
+    /// The corners, in order.
+    pub corners: [Point3; 4],
+    /// The length of the sweep.
+    pub length: f64,
+}
+
+/// How far back an earlier round starts before the face its wall stands on, and how far to the
+/// sides the block it starts on reaches, in its radii ([`EarlierRound::stock`]).
+const ROUND_ROOM: f64 = 4.0;
+
+/// How near to square to the round, and how bowed, an edge must be to be its section
+/// ([`turns_before_face`]), in its radii.
+const SECTION: f64 = 1e-3;
+
+/// How far past the chord of the round's section the corner of [`EarlierRound::parted`] reaches, in
+/// the round's radii: past the round, and no further into the material than that.
+const PAST_CHORD: f64 = 0.05;
+
+impl EarlierRound {
+    /// Whether a blend of `size` at the picked edge ends on this round. A round always does, and
+    /// on the wall as well where its line on the face the walls stand on is further from that edge
+    /// than the round took the foot off: the end of such a round away from the walls is parted
+    /// between the two (`nx1_end/run_on.rs`). A chamfer by one distance past that ends on the wall
+    /// alone.
+    pub fn ends_blend(&self, size: f64, round: bool, tolerance: f64) -> bool {
+        round || self.set_back(size, round) <= self.off + tolerance
+    }
+
+    /// Whether such a blend's line stays clear of the round's end, by more than `tolerance`: the
+    /// blend then ends on the round alone, and not where the round and the wall meet.
+    pub fn holds_blend(&self, size: f64, round: bool, tolerance: f64) -> bool {
+        self.set_back(size, round) <= self.off - tolerance
+    }
+
+    /// The two blocks the round is carried on with, for such a blend on the face with the outward
+    /// normal `up`, both swept along [`Self::along`]. The first is put against the walls'
+    /// material, and the round starts back on it: its edge is the round's sharp edge, and it ends
+    /// past the face at every corner. The second holds the material twice as far in as the blend
+    /// takes any, and ends square to the round.
+    pub fn stock(&self, up: Vec3, size: f64, round: bool) -> [Stock; 2] {
+        let reach = self.radius * ROUND_ROOM;
+        let [across, down] = self.sides;
+        let into = -self.along.dot(up);
+        // how far the face lies past the round's edge, a unit along either side, where it crosses
+        // that edge at a slant
+        let rise = [across, down].map(|side| side.dot(up));
+        let past = rise.iter().map(|r| r.max(0.0)).sum::<f64>();
+        let slant = rise.iter().map(|r| r.abs()).sum::<f64>();
+        let square = |from: Point3, side: f64| {
+            [
+                from,
+                from + across * side,
+                from + (across + down) * side,
+                from + down * side,
+            ]
+        };
+        let back = self.at - self.along * (2.0 * reach);
+        let far = (2.0 * self.set_back(size, round) + self.radius * slant) / into;
+        let corner = self.at - across * self.radius - down * reach - self.along * reach;
+        [
+            Stock {
+                corners: square(back, reach),
+                length: 2.0 * reach + reach * past / into,
+            },
+            Stock {
+                corners: square(corner, 2.0 * reach),
+                length: reach + far,
+            },
+        ]
+    }
+
+    /// Two blocks that meet in the section square to the round at `start` along its sharp edge
+    /// ([`turns_before_face`]), the second swept against [`Self::along`]. The first is the corner
+    /// the round took off, from there to past the face with the outward normal `up`: it lies between
+    /// the sharp edge and the lines the round touches its two faces along, and holds nothing else
+    /// but material just under the round. The second holds all of the round behind that section
+    /// that [`Self::stock`] makes.
+    pub fn parted(&self, up: Vec3, start: f64) -> [Stock; 2] {
+        let [across, down] = self.sides;
+        let section = self.at + self.along * start;
+        // the ball touches a face this far from the sharp edge: more than its radius where the
+        // edge is sharper than square
+        let touch = self.radius * (1.0 + across.dot(down)) / across.cross(down).length();
+        let bisector = across + down;
+        let inner = touch * 0.5 + self.radius * PAST_CHORD / bisector.length();
+        let slant = across.dot(up).abs() + down.dot(up).abs();
+        let side = 2.0 * self.radius + touch;
+        let from = section - bisector * self.radius;
+        [
+            Stock {
+                corners: [
+                    section,
+                    section + across * touch,
+                    section + bisector * inner,
+                    section + down * touch,
+                ],
+                length: self.radius - start + touch * slant / -self.along.dot(up),
+            },
+            Stock {
+                corners: [
+                    from,
+                    from + across * side,
+                    from + bisector * side,
+                    from + down * side,
+                ],
+                length: self.radius * (2.0 * ROUND_ROOM + 1.0) + start,
+            },
+        ]
+    }
+
+    /// How far from the picked edge such a blend touches its two faces.
+    pub fn set_back(&self, size: f64, round: bool) -> f64 {
+        if round {
+            size * self.spread
+        } else {
+            size
+        }
+    }
 }
 
 /// How far from square to the face a wall's slope must be to lean over it (one minus the
@@ -1197,6 +1350,172 @@ fn trace_to_picked(
     Ok(false)
 }
 
+/// Not the fork's: what lies between the end of a wall's foot and a picked edge
+/// ([`earlier_blend`]).
+enum Between {
+    /// No edge of the face leads from the one to the other.
+    Nothing,
+    /// A round made earlier along the wall.
+    Round(EarlierRound),
+    /// Any other face: a chamfer, or a round that is no cylinder between two planes.
+    Other,
+}
+
+/// Not the fork's: the round made earlier along the wall `w` that took the end `v` of its foot
+/// `g` on the face `f` (outward normal `up`) off, and ends at the picked edge `q`: the face
+/// across the edge of `f` from `v` to an end of `q`, where it is a cylinder about an axis in the
+/// material, square to the normals of `w` and of the face across `q` and its radius from both.
+/// `at` is where the foot carried on meets the picked edge, and `off` is how far from that edge
+/// `v` lies.
+#[allow(clippy::too_many_arguments)] // the foot, the wall and the edge it is found from
+fn earlier_blend(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    up: Vec3,
+    (g, w): Foot,
+    v: VertexId,
+    q: EdgeId,
+    at: Point3,
+    off: f64,
+    tolerance: f64,
+) -> Result<Between> {
+    let Some(q_ends) = ends(b, q)? else {
+        return Ok(Between::Nothing);
+    };
+    let mut across = None;
+    for e in vertex::edges(b, v, None)? {
+        let faces = edge::faces(b, e, None)?;
+        if e == g || !faces.contains(&f) {
+            continue;
+        }
+        if ends(b, e)?.is_some_and(|two| two.iter().any(|x| *x != v && q_ends.contains(x))) {
+            across = faces.into_iter().find(|&x| x != f);
+        }
+    }
+    let top = edge::faces(b, q, None)?.into_iter().find(|&x| x != f);
+    let Some(round) = across else {
+        return Ok(Between::Nothing);
+    };
+    let Some(top) = top else {
+        return Ok(Between::Other);
+    };
+    let Some(Ruling::Axis {
+        origin,
+        axis,
+        radius,
+    }) = exact_ruling(k, b, round)?
+    else {
+        return Ok(Between::Other);
+    };
+    let mut outs = [Vec3::ZERO; 2];
+    for (side, slot) in [w, top].into_iter().zip(&mut outs) {
+        let Ok((o, out)) = outward_plane(k, b, side) else {
+            return Ok(Between::Other);
+        };
+        if axis.dot(out).abs() > SQUARE || ((o - origin).dot(out) - radius).abs() > tolerance {
+            return Ok(Between::Other);
+        }
+        *slot = out;
+    }
+    let Ok(along) = (axis * -axis.dot(up)).unitize() else {
+        return Ok(Between::Other);
+    };
+    // a round along the face itself does not run into its material
+    if along.dot(up) > -SQUARE {
+        return Ok(Between::Other);
+    }
+    // square to `along` in each of the two faces, away from the other's outward side
+    let [wall_out, top_out] = outs;
+    let within = |out: Vec3, other: Vec3| {
+        let d = along.cross(out);
+        (if d.dot(other) > 0.0 { -d } else { d }).unitize()
+    };
+    let (Ok(across), Ok(down)) = (within(top_out, wall_out), within(wall_out, top_out)) else {
+        return Ok(Between::Other);
+    };
+    Ok(Between::Round(EarlierRound {
+        at,
+        along,
+        sides: [across, down],
+        radius,
+        off,
+        spread: ((1.0 - up.dot(top_out)) / (1.0 + up.dot(top_out)).max(f64::MIN_POSITIVE)).sqrt(),
+    }))
+}
+
+/// Not the fork's: the edges of `b`, the walls' material carried on ([`WallColumn`]), that the
+/// round `earlier` is carried on along: those on the line through [`EarlierRound::at`] along
+/// [`EarlierRound::along`] (within `tolerance`) and those they run on into tangentially. Empty
+/// where no edge lies on that line.
+///
+/// # Errors
+/// The kernel's errors reading the edges and walking the chain.
+pub fn carried_round_edges(
+    k: &Kernel,
+    b: &mut Brep,
+    earlier: &EarlierRound,
+    tolerance: f64,
+) -> Result<Vec<EdgeId>> {
+    let mut on_line = Vec::new();
+    for e in b.edge_list().to_vec() {
+        let mut on = true;
+        for s in [0.0, 0.5, 1.0] {
+            let d = edge_point(k, b, e, s)? - earlier.at;
+            on &= (d - earlier.along * d.dot(earlier.along)).length() <= tolerance;
+        }
+        if on {
+            on_line.push(e);
+        }
+    }
+    if on_line.is_empty() {
+        return Ok(on_line);
+    }
+    tangent_chain(k, b, &on_line, BAND_CHAIN_TANGENCY)
+}
+
+/// Not the fork's: where along its sharp edge ([`EarlierRound::along`], from
+/// [`EarlierRound::at`]) the round `earlier`, carried on in `b`, turns before it reaches the face
+/// with the outward normal `up`. The ball touches the next face there while part of its section
+/// is still in front of the wall. The round on the part runs on straight to the wall, so the two
+/// differ from there on. The section is told by its shape: an arc square to the round, past the
+/// block it starts on ([`EarlierRound::stock`]). A round the kernel makes in steps has a fitted
+/// arc there, so it is told to [`SECTION`]. `None` where the round turns behind the face, or
+/// not at all.
+///
+/// # Errors
+/// The kernel's errors reading the edges.
+pub fn turns_before_face(
+    k: &Kernel,
+    b: &Brep,
+    earlier: &EarlierRound,
+    up: Vec3,
+    tolerance: f64,
+) -> Result<Option<f64>> {
+    let block = -2.0 * ROUND_ROOM * earlier.radius;
+    let mut first: Option<f64> = None;
+    for &e in b.edge_list() {
+        if edge::curve(b, e)?.is_none() {
+            continue;
+        }
+        let [s, m, t] = [
+            edge_point(k, b, e, 0.0)? - earlier.at,
+            edge_point(k, b, e, 0.5)? - earlier.at,
+            edge_point(k, b, e, 1.0)? - earlier.at,
+        ];
+        let at = s.dot(earlier.along);
+        let square = [m, t]
+            .iter()
+            .all(|d| (d.dot(earlier.along) - at).abs() <= SECTION * earlier.radius);
+        let bowed = (m - (s + t) * 0.5).length() > SECTION * earlier.radius;
+        let in_front = [s, m, t].iter().any(|d| d.dot(up) > tolerance);
+        if square && bowed && in_front && at > block + tolerance {
+            first = Some(first.map_or(at, |f| f.min(at)));
+        }
+    }
+    Ok(first)
+}
+
 /// Whether edge `q` is straight: every control point of its curve over its interval on the
 /// chord between its ends, to 1e-9 of the chord. The curve lies in the hull of its control
 /// points, so none between them is further off; an edge that waves about its chord and crosses
@@ -1484,14 +1803,15 @@ fn half_space_column(
     size: f64,
     below: f64,
 ) -> Result<Option<WallColumn>> {
-    let width = 2.0 * (REACH + ABOVE) * size;
+    let mut width = 2.0 * (REACH + ABOVE) * size;
     // each foot: its ends, direction, the slope and the wall's material side
     let mut walls = Vec::new();
     let tolerance = vertex::corner::xsect_tol_3d_of_brep(k, b).max(1e-6 * size.max(1.0));
     let mut straight = Vec::new();
+    let mut rounds = Vec::new();
     for &q in picked {
         if edge::faces(b, q, None)?.contains(&f) && picked_edges_straight(k, b, f, &[q])? {
-            straight.push([edge_point(k, b, q, 0.0)?, edge_point(k, b, q, 1.0)?]);
+            straight.push((q, [edge_point(k, b, q, 0.0)?, edge_point(k, b, q, 1.0)?]));
         }
     }
     for &(g, w) in run {
@@ -1530,28 +1850,61 @@ fn half_space_column(
             return Ok(None);
         };
         // (SolidCraft #42122) an earlier blend beside a straight picked edge takes the foot's end
-        // off, by that blend's size: within REACH the foot is carried on along its line to the
-        // picked edge, as it ran before
-        // (a cylinder's foot stays as it is)
-        let [cut_start, cut_end] = match ends(b, g)? {
-            Some([s, t]) if round.is_none() => [
-                trace_to_picked(k, b, f, g, s, picked)?,
-                trace_to_picked(k, b, f, g, t, picked)?,
-            ],
-            _ => [false; 2],
-        };
-        let (mut a, mut z) = (a, z);
-        for &ends in &straight {
-            let Some(along) = meets_along(a, d, ends, up, tolerance) else {
-                continue;
-            };
-            let past = along - (z - a).length();
-            if cut_start && along < 0.0 && -along <= REACH * size {
-                a += d * along;
-            } else if cut_end && past > 0.0 && past <= REACH * size {
-                z += d * past;
+        // off, by that blend's size: within REACH, or past it along a round it can be told by, the
+        // foot is carried on along its line to the picked edge, as it ran before. Every edge is measured from the foot as it is, so the
+        // order they are picked in changes nothing. An end on another foot of the run is the
+        // walls' own corner, which no blend took off. A cylinder's foot stays as it is
+        let foot = if round.is_none() { ends(b, g)? } else { None };
+        let mut free = [foot.is_some(); 2];
+        for &(other, _) in run {
+            if other != g {
+                let theirs = ends(b, other)?;
+                for (end, free) in foot.into_iter().flatten().zip(&mut free) {
+                    *free &= !theirs.is_some_and(|vs| vs.contains(&end));
+                }
             }
         }
+        let (mut before, mut past) = (0.0_f64, 0.0_f64);
+        for &(q, two) in &straight {
+            let Some(along) = meets_along(a, d, two, up, tolerance) else {
+                continue;
+            };
+            let beyond = along - chord;
+            let (end, short) = if free[0] && along < 0.0 {
+                (foot.map(|[start, _]| start), -along)
+            } else if free[1] && beyond > 0.0 {
+                (foot.map(|[_, end]| end), beyond)
+            } else {
+                continue;
+            };
+            let Some(v) = end else {
+                continue;
+            };
+            let at = a + d * along;
+            // square to the picked edge
+            let [from, to] = two;
+            let along_edge = (to - from).unitize()?;
+            let cut = vertex::point(b, v)? - at;
+            let off = (cut - along_edge * cut.dot(along_edge)).length();
+            match earlier_blend(k, b, f, up, (g, w), v, q, at, off, tolerance)? {
+                Between::Round(round) => {
+                    near = 0.0;
+                    // the round's own width in the wall, which the blend ends within
+                    width = width.max(2.0 * (round.radius + size));
+                    rounds.push(round);
+                }
+                Between::Other | Between::Nothing if short > REACH * size => continue,
+                // a foot that ends elsewhere, at the top of a rib below the picked edge, never ran to it
+                Between::Nothing if !trace_to_picked(k, b, f, g, v, picked)? => continue,
+                // a blend within what that face took off the foot may end on it, and the wall
+                // behind it is not where it ends
+                Between::Other if size <= off + tolerance => return Ok(None),
+                Between::Other | Between::Nothing => {}
+            }
+            before = before.min(along);
+            past = past.max(beyond);
+        }
+        let (a, z) = (a + d * before, z + d * past);
         // the slope: in the wall's plane, square to the foot, down through the face
         let Ok(mut s) = out.cross(d).unitize() else {
             return Ok(None);
@@ -1564,7 +1917,8 @@ fn half_space_column(
             return Ok(None);
         }
         // the wall's material lies against its outward normal
-        walls.push((a, z, d, s, through, -out, round, near));
+        // its middle as it is, which the wall's side is read off
+        walls.push((a, z, d, s, through, -out, round, near, mid));
     }
     if !walls.iter().any(|w| w.7 <= REACH * size) {
         return Ok(None);
@@ -1574,11 +1928,11 @@ fn half_space_column(
     // that does both is not planned. Beside a cylinder, a wall that the blend does not reach and
     // every other foot lies outside of (the floor a hub stands on) only adds to it: left out
     let side = |i: usize, j: usize| -> i8 {
-        let (Some(&(a, z, .., into, round, _)), Some(&(b0, b1, ..))) = (walls.get(i), walls.get(j))
+        let (Some(&(a, z, _, _, _, into, round, ..)), Some(&(b0, b1, .., mid))) =
+            (walls.get(i), walls.get(j))
         else {
             return 0;
         };
-        let mid = b0 + (b1 - b0) * 0.5;
         let side = if let Some((origin, axis, radius)) = round {
             radius - (mid - origin).cross(axis).length()
         } else {
@@ -1600,7 +1954,7 @@ fn half_space_column(
         // how near the picked edges come to each foot, from points on the edges too: the foot's
         // own points can lie far apart
         let mut reached = Vec::new();
-        for &(a, z, d, .., near) in &walls {
+        for &(a, z, d, _, _, _, _, near, _) in &walls {
             let mut near = near;
             for &q in picked {
                 if !edge::faces(b, q, None)?.contains(&f) {
@@ -1632,7 +1986,7 @@ fn half_space_column(
     let walls: Vec<_> = kept.iter().filter_map(|&i| walls.get(i).copied()).collect();
     let mut outline = Vec::new();
     let mut feet = Vec::new();
-    for &(a, z, _, _, _, into, round, _) in &walls {
+    for &(a, z, _, _, _, into, round, ..) in &walls {
         outline.push(WallPiece::Line { a, b: z });
         feet.push(WallPiece::Line { a, b: z });
         let mut beside = |v: Vec3| outline.push(WallPiece::Line { a: a + v, b: z + v });
@@ -1655,7 +2009,7 @@ fn half_space_column(
     };
     let square = walls
         .iter()
-        .all(|&(.., through, _, round, _)| round.is_none() && through >= 1.0 - LEANS);
+        .all(|&(_, _, _, _, through, _, round, ..)| round.is_none() && through >= 1.0 - LEANS);
     // the feet that carry each wall on, `None` where a face or edge beside the walls cannot be
     // read there
     let smooth: Result<Vec<Vec<Foot>>> = kept
@@ -1695,7 +2049,7 @@ fn half_space_column(
         .fold(0.0_f64, f64::max);
     let wide = 4.0 * reach + width;
     let mut half_spaces = Vec::new();
-    for (a, z, d, s, through, into, round, _) in walls {
+    for (a, z, d, s, through, into, round, ..) in walls {
         if let Some((origin, axis, radius)) = round {
             let center = origin + axis * ((at - origin).dot(axis) - wide);
             let from = a - center;
@@ -1780,6 +2134,7 @@ fn half_space_column(
         convex,
         bore: None,
         into_walls,
+        rounds,
     }))
 }
 
@@ -1898,6 +2253,7 @@ fn bore_columns(
             convex: true,
             bore: Some(wide),
             into_walls: Vec::new(),
+            rounds: Vec::new(),
         });
     }
     Ok(columns)
@@ -2434,6 +2790,7 @@ pub fn plan(
                     open_ends: None,
                     half_spaces: Vec::new(),
                     round_walls: Vec::new(),
+                    rounds: Vec::new(),
                     convex: true,
                     bore: None,
                     into_walls: Vec::new(),
@@ -2469,6 +2826,7 @@ pub fn plan(
                     open_ends: Some(open_ends),
                     half_spaces: Vec::new(),
                     round_walls: Vec::new(),
+                    rounds: Vec::new(),
                     convex: true,
                     bore: None,
                     into_walls: Vec::new(),
