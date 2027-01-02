@@ -5336,6 +5336,109 @@ fn a_round_over_a_floor_with_a_blind_boss_hole_keeps_both_outer_rims() {
     }
 }
 
+/// The part of `a_round_past_a_short_wall_saved_by_0_76_0_is_said_and_made_again` with a round of `radius`:
+/// what the fillet command answers, and the volume after it.
+#[cfg(feature = "solidcore")]
+fn round_past_a_short_wall(radius: f64) -> (Result<serde_json::Value, String>, f64) {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[4, 0], [0, 0], [0, 4], [-20, 4], [-20, -10], [4, -10]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "operation": "new", "body_name": "P"}));
+    run(&mut s, "solid.box", json!({"corner": [-30, 0, 28], "length": 60, "width": 30, "height": 30, "operation": "cut", "targets": ["P"]}));
+    let made = s.execute("solid.fillet", &json!({"edges": [[0, 0, 14]], "radius": radius})).map_err(|e| e.to_string());
+    if made.is_ok() {
+        let state = s.model.state();
+        let body = &state.body("P").unwrap().body;
+        assert!(body.shell_count() == 1 && body.validity().is_empty(), "R{radius}: {:?}", body.validity());
+    }
+    (made, volume(&mut s))
+}
+
+/// A wall 4 high stops at 28 along a floor 4 wide and 40 long: `40·24·10 + 28·20·4 = 11840`. Up to a
+/// radius of 4 the round is tangent to both faces and adds `28 r² (1 - π/4)`. From 5 on it rests on both
+/// outer edges and adds 28 times their triangle of 8 less the circle's segment over the chord √32,
+/// `r² (θ - sin θ) / 2`, `θ = 2 asin(√32 / 2r)`.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_round_past_both_rims_stops_at_a_short_walls_end_through_commands() {
+    for (radius, added) in [(3.0, 54.079_663), (5.0, 129.648_354), (6.0, 148.255_888), (8.0, 169.078_408), (12.0, 188.197_045), (20.0, 202.752_988)] {
+        let (made, got) = round_past_a_short_wall(radius);
+        let reply = made.unwrap_or_else(|e| panic!("R{radius}: {e}"));
+        assert!(reply["warning"].is_null(), "R{radius}: {reply}");
+        assert!((got - 11_840.0 - added).abs() < 1e-5, "R{radius}: {got}");
+    }
+}
+
+/// A rib 4 thick, 3 high and 30 long on a floor 40 long that reaches 5 out on each side and goes on
+/// behind it: `40·14·10 + 30·4·3 = 5960`. A round at one foot that rests on both outer edges adds 30
+/// times their triangle of 7.5 less the circle's segment over the chord √34, `r² (θ - sin θ) / 2`,
+/// `θ = 2 asin(√34 / 2r)`. At 6, 7 and 8 it isn't built so, and is refused: it came out too large, by
+/// up to 90 mm³, without a message.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_round_past_a_rib_on_a_floor_that_goes_on_is_right_or_refused() {
+    for (radius, added, built) in
+        [(6.0, 135.666_891, false), (7.0, 150.124_429, false), (8.0, 160.385_312, false), (10.0, 174.112_122, true), (12.0, 182.941_972, true)]
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, -7, -10], "length": 40, "width": 14, "height": 10, "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"corner": [0, -2, -2], "length": 30, "width": 4, "height": 5, "operation": "join", "targets": ["P"]}));
+        match s.execute("solid.fillet", &json!({"edges": [[15, 2, 0]], "radius": radius})).map_err(|e| e.to_string()) {
+            Ok(reply) => {
+                assert!(reply["warning"].is_null(), "R{radius}: {reply}");
+                let got = volume(&mut s);
+                assert!((got - 5960.0 - added).abs() < 1e-5, "R{radius}: {got}");
+            }
+            Err(e) => assert!(!built && e.contains("larger than the faces"), "R{radius}: {e}"),
+        }
+    }
+}
+
+/// `round-past-a-rib-0.77.0.sc` was saved by SolidCraft 0.77.0 (`solidcraft-cli run --save`): the part
+/// above with the radius-8 round, which the release built 8.9906 mm³ too large, without a message. The
+/// round is refused now. The design opens with the body as saved and says why, and Undo shows the
+/// part without the round.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_round_past_a_rib_saved_by_0_77_0_is_kept_with_the_reason() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/round-past-a-rib-0.77.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    assert!((saved - 6_129.375_940_275_7).abs() < 1e-6, "shown as 0.77.0 saved it: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Fillet1 can't be rebuilt in this version") && said.contains("larger than the faces"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-9, "kept as 0.77.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    let errors: Vec<_> = opened.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.len() == 1 && errors[0].contains("larger than the faces"), "{errors:?}");
+    let without = volume(&mut opened);
+    assert!((without - 5960.0).abs() < 1e-6, "{without}");
+}
+
+/// `round-past-a-short-wall-0.76.0.sc` was saved by SolidCraft 0.76.0 (`solidcraft-cli run --save`):
+/// a floor 4 wide and 40 long, a wall 4 high on its first 28, and a radius-8 round at the wall's foot.
+/// The round rests on the floor's outer edge and the wall's top edge, 4√2 apart, so its section is the
+/// triangle of 8 less the circle's segment over that chord: `8 - 32 (θ - sin θ)`, `θ = 2 asin(√2 / 4)`.
+/// It ends with the wall, which leaves `11840 + 28 (8 - 32 (θ - sin θ)) = 12009.0784`. The release made
+/// 12050.6937 without a message. It opens as saved, says that it came out differently, and Undo shows
+/// the round that ends with the wall.
+#[test]
+fn a_round_past_a_short_wall_saved_by_0_76_0_is_said_and_made_again() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/round-past-a-short-wall-0.76.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    assert!((saved - 12_050.693_682_2).abs() < 1e-4, "shown as 0.76.0 saved it: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-9, "kept as 0.76.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = volume(&mut opened);
+    assert!((rebuilt - 12_009.078_407_6).abs() < 1e-4, "{rebuilt}");
+}
+
 /// `round-past-both-rims-ledge-0.75.0.sc` was saved by SolidCraft 0.75.0 (`solidcraft-cli run --save`)
 /// from the part above with the radius-8 round. The release kept the round on the floor's plane and cut
 /// it off at the floor's edge: its centre is (3.6, 8) in x,z, tangent to z = 0 and through (-1.2, 1.6),

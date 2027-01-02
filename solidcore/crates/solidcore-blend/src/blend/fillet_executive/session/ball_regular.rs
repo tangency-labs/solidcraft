@@ -1053,7 +1053,7 @@ fn ball_section_solved(
                 &mut *ops,
                 &bases,
                 &domains,
-                point,
+                (point, normal),
                 &mut guesses,
                 &mut dropped,
             )?;
@@ -1135,7 +1135,7 @@ fn seed_guesses(
     ops: &mut dyn FilletSolverOps,
     bases: &[Surface; 2],
     domains: &[Extent2d; 2],
-    point: Point3,
+    (point, normal): (Point3, Vec3),
     guesses: &mut [Point2; 2],
     dropped: &mut bool,
 ) -> Result<()> {
@@ -1178,6 +1178,18 @@ fn seed_guesses(
         )?;
         *dropped = drop.success;
         *g = drop.result_uv;
+    }
+    // on an edge on both sides: the contacts of the ball touching both edges
+    if *dropped && ops.solver().rolled_edges.iter().all(Option::is_some) {
+        let [b0, b1] = bases;
+        if let Some(contacts) = crate::blend::fillet_standard_solver::p2::edge_pair_guesses(
+            k,
+            [b0, b1],
+            (point, normal),
+            *guesses,
+        )? {
+            *guesses = contacts;
+        }
     }
     Ok(())
 }

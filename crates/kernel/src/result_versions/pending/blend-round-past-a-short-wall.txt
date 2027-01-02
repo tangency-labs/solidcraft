@@ -1,0 +1,1 @@
+blend: a round past both outer edges stops at a short wall's end

@@ -1,0 +1,2 @@
+| `crates/engine/src/tests/fixtures/round-past-a-short-wall-0.76.0.sc` | SolidCraft contributors | original test design (a round at the foot of a wall shorter than its floor), made with SolidCraft 0.76.0; no third-party geometry | MIT OR Apache-2.0 |
+| `crates/engine/src/tests/fixtures/round-past-a-rib-0.77.0.sc` | SolidCraft contributors | original test design (a round at the foot of a rib on a floor that goes on behind it), made with SolidCraft 0.77.0; no third-party geometry | MIT OR Apache-2.0 |

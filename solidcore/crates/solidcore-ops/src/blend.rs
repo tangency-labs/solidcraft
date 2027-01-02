@@ -15930,6 +15930,37 @@ pub fn plane_face_survives(
     })
 }
 
+/// Whether any `(face, edge)` candidate in `body` (indexed by `order`) has an edge whose tangent
+/// at its middle aligns with `along` (the kernel's
+/// [`solidcore::blend::carried_face::rolled_edge_samples`]).
+///
+/// # Errors
+/// [`Error::Argument`] for an out-of-range face or edge index or a non-finite `along`; the
+/// kernel's refusals.
+pub fn any_edge_along(
+    body: &Body,
+    order: &crate::Order,
+    candidates: &[(usize, usize)],
+    along: [f64; 3],
+) -> Result<bool> {
+    let [x, y, z] = along;
+    if ![x, y, z].iter().all(|c| c.is_finite()) {
+        return Err(Error::Argument);
+    }
+    let mapped = candidates
+        .iter()
+        .map(|&(f, e)| Ok((crate::order::face(order, f)?, crate::order::edge(order, e)?)))
+        .collect::<Result<Vec<_>>>()?;
+    if mapped.is_empty() {
+        return Ok(false);
+    }
+    read_body("any_edge_along", body, |k, b| {
+        let along = Vec3::new(x, y, z);
+        let found = solidcore::blend::carried_face::rolled_edge_samples(k, b, &mapped, along)?;
+        Ok(!found.is_empty())
+    })
+}
+
 /// Whether any `(face, edge)` candidate in `rounded` (indexed by `rounded_order`) whose edge
 /// tangent at its middle aligns with `along` meets `other_face` on `body` (indexed by
 /// `body_order`) at an angle past `0.25°` (the kernel's

@@ -8,6 +8,7 @@
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use super::p1::FilletSolverOps;
+use crate::blend::fillet_standard_solver::p2::edge_pair_guesses;
 use crate::blend::fillet_tangent_rollover::section_seeds;
 use crate::curve::curve::Curve;
 use crate::error::Result;
@@ -84,6 +85,15 @@ pub(crate) fn edge_section(
             return Ok(None);
         }
         *g = drop.result_uv;
+    }
+    // on an edge on both sides: the contacts of the ball touching both edges
+    if ops.solver().rolled_edges.iter().all(Option::is_some) {
+        if let (Some(s0), Some(s1)) = (ops.solver().surface(0)?, ops.solver().surface(1)?) {
+            let bases = [s0.surface.base_surface(), s1.surface.base_surface()];
+            if let Some(contacts) = edge_pair_guesses(k, bases, (point, normal), guess)? {
+                guess = contacts;
+            }
+        }
     }
     let [g0, g1] = guess;
     let mut section = TsectPnt::new();
