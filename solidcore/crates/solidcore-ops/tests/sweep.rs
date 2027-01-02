@@ -4118,7 +4118,7 @@ fn a_matched_loft_is_refused_when_its_wall_passes_through_its_cap() {
         ];
         loft_matched_with_ends(&sections, true, [square_end(1.0), LoftEnd::Free], false)
     };
-    let h = 8.3;
+    let h = 8.3_f64;
     let want = 100.0 * PI * (2.0 * h / 3.0 + (200.0 + h * h).sqrt() / 15.0);
     assert!(rel(make(h).unwrap().volume(1e-8).unwrap(), want) < 1e-6);
     for h in [8.0, 7.0, 5.0, 2.0] {
