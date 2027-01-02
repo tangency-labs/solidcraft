@@ -91,7 +91,7 @@ pub struct Rollover {
     /// Whether the face beyond is a plane or a circular cylinder parallel to the filleted
     /// straight edge, so that the closed form's one section ([`tangent_rollover_supports`])
     /// is the round's section all along the edge on it too (#18411). `false` for a rollover
-    /// proposed from the ball's sections.
+    /// proposed from the ball's sections, and for one the closed form makes onto any other face.
     pub prismatic_beyond: bool,
     /// The ball rolls on `edge` itself, a sharp far edge: `face` is the face beyond it that
     /// keeps the edge, and the rolled support is the edge's pipe ([`crate::blend::edge_support`]).
@@ -1503,10 +1503,12 @@ fn cylinder_section(
 /// straight edge parallel to it whose span covers it) and lie on its profile, the one nearest
 /// the filleted edge along the profile in the sense the contact lies in ([`Profile::travel`])
 /// is tangent to the face beyond (`sm_TestManifoldTangentRollover` within `tangency_tol_rad`),
-/// the contact lies past it by more than the body's tolerance, and the face beyond is a plane
-/// or a circular cylinder parallel to the edge too whose offset by the ball (signed by the
-/// normals across the edge) does not fold across the edge there, which then holds all along
-/// it. Where the offset profiles do not meet, no ball touches both faces, and a side rolls over
+/// the contact lies past it by more than the body's tolerance, and the face beyond's offset by
+/// the ball (signed by the normals across the edge) does not fold across the edge there. On a
+/// face beyond that is a plane or a circular cylinder parallel to the edge too, that holds all
+/// along it; any other face beyond (a spline swept along the edge) is rolled onto as between two
+/// planes, the rollover saying it is not prismatic ([`Rollover::prismatic_beyond`]). Where the
+/// offset profiles do not meet, no ball touches both faces, and a side rolls over
 /// when the ball touching the other face and the face beyond its far edge does
 /// ([`supports_past_unmet_strip`]). A round with no such side gives `[None, None]`; a round
 /// outside the section ([`cylinder_section`]), `None`.
@@ -1636,20 +1638,18 @@ fn cylinder_rollover_supports(
                 break;
             }
             let new_parity = parity != opposite_normals;
-            // the face beyond carries the ball all along the edge: a plane or a circular cylinder
-            // parallel to it (the same in every section), whose offset by the ball's offset (signed
-            // by the normals across the edge) does not fold across the edge
+            // the face beyond carries the ball: its offset by the ball's offset (signed by the
+            // normals across the edge) does not fold across the edge. On a plane or a circular
+            // cylinder parallel to the edge (the same in every section) that holds all along it;
+            // any other face is rolled onto as between two planes, marked not prismatic
             let far_point = m + x * t.0 + y * t.1;
-            let Some(beyond_profile) =
-                prismatic_profile(k, target, beyond, far_point, m, [d, x, y], tol)?
-            else {
-                break;
-            };
             let offset_beyond = if new_parity { -offset } else { offset };
             if offset_folds(k, target, beyond, far_point, d, offset_beyond)? {
                 break;
             }
-            if same_profile(profile, beyond_profile, tol) {
+            let beyond_profile =
+                prismatic_profile(k, target, beyond, far_point, m, [d, x, y], tol)?;
+            if beyond_profile.is_some_and(|bp| same_profile(profile, bp, tol)) {
                 cur = beyond;
                 cur_along = along;
                 parity = new_parity;
@@ -1661,7 +1661,7 @@ fn cylinder_rollover_supports(
                 edge: e,
                 face: beyond,
                 opposite_normals: new_parity,
-                prismatic_beyond: true,
+                prismatic_beyond: beyond_profile.is_some(),
                 onto_edge: false,
             });
             break;

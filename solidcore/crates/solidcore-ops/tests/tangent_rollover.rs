@@ -5360,6 +5360,350 @@ fn four_rounds_on_a_seamed_disc_build_across_its_seam() {
     );
 }
 
+/// The height of the tooth on a disc ([`tooth_on_disc`]).
+const TOOTH_HEIGHT: f64 = 6.0;
+
+/// Gauss-Legendre's eight nodes on [-1, 1], each with its weight, by pairs: x and -x.
+const GAUSS_LEGENDRE_8: [(f64, f64); 4] = [
+    (0.183_434_642_495_649_8, 0.362_683_783_378_362),
+    (0.525_532_409_916_329, 0.313_706_645_877_887_3),
+    (0.796_666_477_413_626_7, 0.222_381_034_453_374_5),
+    (0.960_289_856_497_536_3, 0.101_228_536_290_376_26),
+];
+
+/// The knots of the clamped uniform B-spline of `degree` over `n` control points, on [0, 1]:
+/// SolidCraft's control point spline.
+fn clamped_uniform_knots(n: usize, degree: usize) -> Vec<f64> {
+    let spans = n - degree;
+    let mut knots = vec![0.0; degree + 1];
+    knots.extend((1..spans).map(|i| i as f64 / spans as f64));
+    knots.extend(std::iter::repeat_n(1.0, degree + 1));
+    knots
+}
+
+/// A tooth standing on a disc of radius `disc` about the z axis, both `TOOTH_HEIGHT` tall on
+/// z = 0 and joined: each side of the tooth a straight piece along y = +-w from inside the disc to
+/// the first of `points`, then the control point spline of `degree` over `points` out to the
+/// tip (the side at y = -w its mirror image), and the tip an arc about the disc's axis.
+fn tooth_on_disc(disc: f64, degree: usize, points: &[[f64; 2]]) -> Body {
+    let [x0, w] = points[0];
+    let [xt, yt] = points[points.len() - 1];
+    let start = (disc * disc - w * w).sqrt() - 0.05;
+    let knots = clamped_uniform_knots(points.len(), degree);
+    let spline = |side: f64, reversed: bool| {
+        let mut p: Vec<[f64; 4]> = points
+            .iter()
+            .map(|&[x, y]| [x, side * y, 0.0, 1.0])
+            .collect();
+        if reversed {
+            p.reverse();
+        }
+        // the clamped uniform knots read the same backwards
+        Curve::Nurbs {
+            degree,
+            points: p,
+            knots: knots.clone(),
+        }
+    };
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    };
+    let tip = det::atan2(yt, xt);
+    let profile = vec![
+        line([start, -w], [x0, -w]),
+        spline(-1.0, false),
+        Curve::Arc {
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: det::hypot(xt, yt),
+            start: -tip,
+            end: tip,
+        },
+        spline(1.0, true),
+        line([x0, w], [start, w]),
+        line([start, w], [start, -w]),
+    ];
+    let tooth = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        TOOTH_HEIGHT,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let disc = make_cylinder([0.0, 0.0, 0.0], disc, TOOTH_HEIGHT).unwrap();
+    boolean(disc, tooth, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// The point and the first derivative of the clamped B-spline of `degree` with `knots` over
+/// `points` at `t`, by de Boor's algorithm on the curve and on its derivative's control points.
+fn spline_at(degree: usize, knots: &[f64], points: &[[f64; 2]], t: f64) -> ([f64; 2], [f64; 2]) {
+    let de_boor = |p: usize, u: &[f64], c: &[[f64; 2]]| {
+        let n = c.len();
+        let mut s = p;
+        while s + 1 < n && u[s + 1] <= t {
+            s += 1;
+        }
+        let mut d: Vec<[f64; 2]> = (0..=p).map(|j| c[j + s - p]).collect();
+        for r in 1..=p {
+            for j in (r..=p).rev() {
+                let i = j + s - p;
+                let a = (t - u[i]) / (u[i + p + 1 - r] - u[i]);
+                d[j] = [
+                    (1.0 - a) * d[j - 1][0] + a * d[j][0],
+                    (1.0 - a) * d[j - 1][1] + a * d[j][1],
+                ];
+            }
+        }
+        d[p]
+    };
+    let derivative: Vec<[f64; 2]> = (0..points.len() - 1)
+        .map(|i| {
+            let f = degree as f64 / (knots[i + degree + 1] - knots[i + 1]);
+            [
+                f * (points[i + 1][0] - points[i][0]),
+                f * (points[i + 1][1] - points[i][1]),
+            ]
+        })
+        .collect();
+    (
+        de_boor(degree, knots, points),
+        de_boor(degree - 1, &knots[1..knots.len() - 1], &derivative),
+    )
+}
+
+/// The section a round `r` adds at the root of the tooth's side y = w ([`tooth_on_disc`]), the
+/// ball rolled past the straight piece onto the spline: the region bounded by the straight piece
+/// from the root's corner on the disc, the spline out to the ball's contact, the ball to its
+/// contact on the disc and the disc back to the corner, by Green's theorem over its pieces (the
+/// spline's by Gauss-Legendre's eight points on each knot span it covers, exact for its
+/// polynomials). The ball's centre lies `r` off the spline along its normal away from the tooth
+/// and `disc + r` from the axis, solved by bisection on the spline's parameter.
+fn tooth_root_section(disc: f64, r: f64, degree: usize, points: &[[f64; 2]]) -> f64 {
+    let [x0, w] = points[0];
+    let corner = ((disc * disc - w * w).sqrt(), w);
+    let knots = clamped_uniform_knots(points.len(), degree);
+    let centre = |t: f64| {
+        let ([x, y], [dx, dy]) = spline_at(degree, &knots, points, t);
+        let l = det::hypot(dx, dy);
+        (x - r * dy / l, y + r * dx / l)
+    };
+    let reach = |t: f64| {
+        let c = centre(t);
+        det::hypot(c.0, c.1) - (disc + r)
+    };
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    assert!(
+        reach(lo) < 0.0 && reach(hi) > 0.0,
+        "the ball touches the spline"
+    );
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if reach(mid) < 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let t = 0.5 * (lo + hi);
+    let c = centre(t);
+    let (touch, _) = spline_at(degree, &knots, points, t);
+    // the ball stays clear of the straight piece's end
+    assert!(det::hypot(c.0 - x0, c.1 - w) > r, "r {r}");
+    let on_disc = (c.0 * disc / (disc + r), c.1 * disc / (disc + r));
+    let mut spline = 0.0;
+    for span in knots.windows(2) {
+        let (a, b) = (span[0], span[1].min(t));
+        if b <= a {
+            continue;
+        }
+        for &(x, weight) in &GAUSS_LEGENDRE_8 {
+            for u in [-x, x] {
+                let s = 0.5 * (a + b) + 0.5 * (b - a) * u;
+                let ([px, py], [dx, dy]) = spline_at(degree, &knots, points, s);
+                spline += 0.5 * (b - a) * weight * 0.5 * (px * dy - py * dx);
+            }
+        }
+    }
+    let angle = |cx: f64, cy: f64, q: (f64, f64)| det::atan2(q.1 - cy, q.0 - cx);
+    let short = |from: f64, to: f64| {
+        let mut d = to - from;
+        while d > PI {
+            d -= 2.0 * PI;
+        }
+        while d < -PI {
+            d += 2.0 * PI;
+        }
+        from + d
+    };
+    let arc = |cx: f64, cy: f64, rad: f64, from: f64, to: f64| {
+        0.5 * (rad * rad * (to - from) + cx * rad * (det::sin(to) - det::sin(from))
+            - cy * rad * (det::cos(to) - det::cos(from)))
+    };
+    let (b0, b1) = (
+        angle(c.0, c.1, (touch[0], touch[1])),
+        angle(c.0, c.1, on_disc),
+    );
+    let (d0, d1) = (angle(0.0, 0.0, on_disc), angle(0.0, 0.0, corner));
+    let total = 0.5 * (corner.0 * w - x0 * w)
+        + spline
+        + arc(c.0, c.1, r, b0, short(b0, b1))
+        + arc(0.0, 0.0, disc, d0, short(d0, d1));
+    total.abs()
+}
+
+/// A gear tooth's root (tangency-labs/solidcraft#45603): the tooth's side is a straight piece 0.25 long past the
+/// disc's rim, then a control point spline tangent to it within 0.2 degrees. A round wider than
+/// the straight piece rolls past it onto the spline, all along the root edge: the ball touches the
+/// disc and the spline, and the straight piece lies wholly under it. The disc's face is a cylinder
+/// parallel to the edge, and the face beyond is a spline: the rollover was decided for planes and
+/// such cylinders beyond only, and the fillet was refused ("a contact line leaves the face it
+/// rolls on"). The volume is the body's plus the height times the section the round adds on
+/// each side ([`tooth_root_section`]). A parabola tangent to the straight piece, one quadratic
+/// span, rolls the same way.
+#[test]
+fn a_tooth_root_round_past_its_straight_piece_rolls_onto_the_spline() {
+    fixes();
+    let disc = 20.05;
+    // the reported side: 41 points of a degree 5 spline, the first at the straight piece's end
+    let reported: Vec<[f64; 2]> = [
+        (20.243670675179132, 1.5),
+        (20.289023, 1.499846),
+        (20.343367, 1.499255),
+        (20.401716, 1.498127),
+        (20.462829, 1.496398),
+        (20.526082, 1.494018),
+        (20.591096, 1.490947),
+        (20.657611, 1.487149),
+        (20.725438, 1.482593),
+        (20.794434, 1.477249),
+        (20.864486, 1.471094),
+        (20.935501, 1.464103),
+        (21.007402, 1.456254),
+        (21.080127, 1.447526),
+        (21.153619, 1.4379),
+        (21.227831, 1.427357),
+        (21.302721, 1.415881),
+        (21.378253, 1.403454),
+        (21.454393, 1.390061),
+        (21.531113, 1.375687),
+        (21.608385, 1.360317),
+        (21.686186, 1.343936),
+        (21.764494, 1.326532),
+        (21.84329, 1.308091),
+        (21.922554, 1.288601),
+        (22.002269, 1.26805),
+        (22.082421, 1.246425),
+        (22.162995, 1.223715),
+        (22.243976, 1.199908),
+        (22.325353, 1.174995),
+        (22.407113, 1.148964),
+        (22.489247, 1.121804),
+        (22.571742, 1.093506),
+        (22.654589, 1.06406),
+        (22.73778, 1.033456),
+        (22.821305, 1.001685),
+        (22.905156, 0.968737),
+        (22.989326, 0.934603),
+        (23.073806, 0.899275),
+        (23.15859, 0.862744),
+        (23.243671, 0.825),
+    ]
+    .iter()
+    .map(|&(x, y)| [x, y])
+    .collect();
+    // y = 1.5 - 0.075 (x - 20.25)^2 from x = 20.25 to 23.25
+    let parabola = [[20.25, 1.5], [21.75, 1.5], [23.25, 0.825]];
+
+    // the section oracle against a fine polygon of the same boundary (the reported side, r 0.4)
+    {
+        let (r, knots) = (0.4, clamped_uniform_knots(reported.len(), 5));
+        let area = tooth_root_section(disc, r, 5, &reported);
+        // the contact, found again by bisection, and the polygon through the boundary's pieces
+        let centre = |t: f64| {
+            let ([x, y], [dx, dy]) = spline_at(5, &knots, &reported, t);
+            let l = det::hypot(dx, dy);
+            (x - r * dy / l, y + r * dx / l)
+        };
+        let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            let c = centre(mid);
+            if det::hypot(c.0, c.1) < disc + r {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let (t, c) = (lo, centre(lo));
+        let q = (c.0 * disc / (disc + r), c.1 * disc / (disc + r));
+        let n = 20000;
+        let mut pts = vec![((disc * disc - 2.25_f64).sqrt(), 1.5)];
+        for i in 0..=n {
+            let ([x, y], _) = spline_at(5, &knots, &reported, t * f64::from(i) / f64::from(n));
+            pts.push((x, y));
+        }
+        let last = pts[pts.len() - 1];
+        let (a0, a1) = (
+            det::atan2(last.1 - c.1, last.0 - c.0),
+            det::atan2(q.1 - c.1, q.0 - c.0),
+        );
+        for i in 1..=n {
+            let a = a0 + (a1 - a0) * f64::from(i) / f64::from(n);
+            pts.push((c.0 + r * det::cos(a), c.1 + r * det::sin(a)));
+        }
+        let (b0, b1) = (det::atan2(q.1, q.0), det::atan2(1.5, pts[0].0));
+        for i in 1..n {
+            let b = b0 + (b1 - b0) * f64::from(i) / f64::from(n);
+            pts.push((disc * det::cos(b), disc * det::sin(b)));
+        }
+        let mut twice = 0.0;
+        for (i, p) in pts.iter().enumerate() {
+            let w = pts[(i + 1) % pts.len()];
+            twice += p.0 * w.1 - w.0 * p.1;
+        }
+        let polygon = twice.abs() / 2.0;
+        assert!((area - polygon).abs() < 1e-7 * area, "{area} vs {polygon}");
+    }
+
+    let root = ((disc * disc - 2.25_f64).sqrt(), 1.5);
+    for (side, degree, r, sides) in [
+        (&reported[..], 5, 0.4, [-1.0, 1.0].as_slice()),
+        (&reported[..], 5, 0.4, [1.0].as_slice()),
+        (&reported[..], 5, 0.7, [-1.0, 1.0].as_slice()),
+        (&parabola[..], 2, 0.4, [-1.0, 1.0].as_slice()),
+    ] {
+        let case = format!("degree {degree}, r {r}, {} edges", sides.len());
+        let b = tooth_on_disc(disc, degree, side);
+        let before = b.volume(1e-10).unwrap();
+        let edges: Vec<usize> = sides
+            .iter()
+            .map(|&s| edge_at(&b, [root.0, s * root.1, TOOTH_HEIGHT / 2.0]))
+            .collect();
+        blend(
+            &b,
+            Blend::Round,
+            &edges,
+            &vec![r; edges.len()],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        let added = TOOTH_HEIGHT * tooth_root_section(disc, r, degree, side) * sides.len() as f64;
+        let volume = b.volume(1e-10).unwrap();
+        assert!(
+            (volume - before - added).abs() < 1e-6,
+            "{case}: volume {volume}, expected {}",
+            before + added
+        );
+    }
+}
+
 /// SolidCraft #18411's part: a block 56.5 x 10 x 27.5 with a pocket 28.2 by 11.8 and 4 deep cut
 /// into its top y = 10, the pocket's two floor edges along z (x = 12.8 and x = 41, y = 6, 11.8
 /// long) rounded R3. Each of those walls keeps a 1 wide flat (y = 9 to 10) above its floor
