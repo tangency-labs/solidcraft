@@ -10839,14 +10839,50 @@ fn failed_weld_bounds(app: &SolveApp, id: u64) -> Option<solidcraft_engine::geom
 
 /// The box around the geometry a feature made (its bodies, or its faces on bodies later features
 /// changed), also where a dialog's preview stands in for it: a pattern of the feature previews
-/// the body the feature is on. None when the feature made nothing.
+/// the body the feature is on. None when the feature made nothing. Kept for the frames that ask for
+/// the same feature again ([`KeptFeatureBox`]): a command window asks at every one.
 pub(crate) fn feature_bounds(app: &SolveApp, id: u64) -> Option<solidcraft_engine::geom::Aabb3> {
-    bounds_of(app, feature_parts(app, id, false).into_iter())
+    let model = &app.session.model;
+    let made = model.result(id).filter(|r| !r.skipped && r.error.is_none())?;
+    let states = [crate::open_meshing::shown_world(app), model.state(), model.state_before(id), made.state.clone()];
+    let known = FEATURE_BOX.with(|kept| {
+        let kept = kept.borrow();
+        let same = |k: &&KeptFeatureBox| {
+            k.feature == id && k.states.iter().zip(&states).all(|(k, now)| k.upgrade().is_some_and(|k| std::sync::Arc::ptr_eq(&k, now)))
+        };
+        kept.as_ref().filter(same).map(|k| k.bounds)
+    });
+    if let Some(bounds) = known {
+        return bounds;
+    }
+    let bounds = bounds_of(app, feature_parts(app, id, false).into_iter());
+    let states = states.each_ref().map(std::sync::Arc::downgrade);
+    FEATURE_BOX.with(|kept| *kept.borrow_mut() = Some(KeptFeatureBox { feature: id, states, bounds }));
+    bounds
+}
+
+/// The last box [`feature_bounds`] worked out, with the states it was read from: the model as the
+/// viewport draws it, the design's own at its end, and the ones before and after the feature. An
+/// edit puts others in their place. They are held weakly, so none that is gone since is kept alive
+/// or taken for a new one.
+struct KeptFeatureBox {
+    feature: u64,
+    states: [std::sync::Weak<solidcraft_engine::doc::ModelState>; 4],
+    bounds: Option<solidcraft_engine::geom::Aabb3>,
+}
+
+thread_local! {
+    static FEATURE_BOX: std::cell::RefCell<Option<KeptFeatureBox>> = const { std::cell::RefCell::new(None) };
+    /// The times [`bounds_of`] went through a body's triangles on this thread (a test's).
+    #[cfg(test)]
+    static FACE_BOX_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn bounds_of(app: &SolveApp, items: impl Iterator<Item = Sel>) -> Option<solidcraft_engine::geom::Aabb3> {
     let st = crate::open_meshing::shown_world(app);
     let mut b = solidcraft_engine::geom::Aabb3::EMPTY;
+    // The faces of each body, boxed together at the end.
+    let mut faces: std::collections::HashMap<String, std::collections::HashSet<usize>> = std::collections::HashMap::new();
     for s in items {
         match &s {
             Sel::Body { name } => {
@@ -10854,18 +10890,14 @@ fn bounds_of(app: &SolveApp, items: impl Iterator<Item = Sel>) -> Option<solidcr
                     b = b.union(&x.mesh().bounds());
                 }
             }
-            Sel::Face { body, index, .. } => {
-                if let Some(x) = st.body(body) {
-                    let m = x.mesh();
-                    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-                        if *f as usize == *index {
-                            for p in m.tri(t).into_iter().flatten() {
-                                b.add(p);
-                            }
-                        }
-                    }
+            Sel::Face { body, index, .. } => match faces.get_mut(body) {
+                Some(wanted) => {
+                    wanted.insert(*index);
                 }
-            }
+                None => {
+                    faces.insert(body.clone(), std::collections::HashSet::from([*index]));
+                }
+            },
             Sel::Edge { body, index, .. } => {
                 if let Some(e) = st.body(body).and_then(|x| x.mesh().edges.get(*index).cloned()) {
                     for p in e {
@@ -10915,6 +10947,25 @@ fn bounds_of(app: &SolveApp, items: impl Iterator<Item = Sel>) -> Option<solidcr
                 }
             }
             _ => {}
+        }
+    }
+    // One pass over a body's triangles, however many faces of it are asked for. A face's triangles
+    // mostly follow each other, so it is looked up once for each run of them.
+    for (body, wanted) in &faces {
+        let Some(x) = st.body(body) else { continue };
+        #[cfg(test)]
+        FACE_BOX_PASSES.with(|n| n.set(n.get() + 1));
+        let m = x.mesh();
+        let mut run = (None, false);
+        for (t, f) in m.triangles.iter().zip(&m.tri_face) {
+            if run.0 != Some(*f) {
+                run = (Some(*f), wanted.contains(&(*f as usize)));
+            }
+            if run.1 {
+                for p in m.tri(t).into_iter().flatten() {
+                    b.add(p);
+                }
+            }
         }
     }
     (!b.is_empty()).then_some(b)
@@ -35736,6 +35787,148 @@ mod feature_highlight_tests {
         let app = SolveApp::new(s, crate::Services::default());
         let parts = feature_parts(&app, first, true);
         assert!(parts.iter().any(|p| matches!(p, Sel::Face { .. })), "{parts:?}");
+    }
+
+    /// The box of feature `id`, gone through the triangles for each of its faces, and nothing kept:
+    /// what [`feature_bounds`] has to give.
+    fn box_face_by_face(app: &SolveApp, id: u64) -> Option<solidcraft_engine::geom::Aabb3> {
+        let st = crate::open_meshing::shown_world(app);
+        let mut b = solidcraft_engine::geom::Aabb3::EMPTY;
+        for part in feature_parts(app, id, false) {
+            match part {
+                Sel::Body { name } => b = b.union(&st.body(&name).unwrap().mesh().bounds()),
+                Sel::Face { body, index, .. } => {
+                    let m = st.body(&body).unwrap().mesh();
+                    let on_face = m.triangles.iter().zip(&m.tri_face).filter(|(_, f)| **f as usize == index);
+                    on_face.filter_map(|(t, _)| m.tri(t)).flatten().for_each(|p| b.add(p));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        (!b.is_empty()).then_some(b)
+    }
+
+    fn ends(b: Option<solidcraft_engine::geom::Aabb3>) -> Option<(Vec3, Vec3)> {
+        b.map(|b| (b.min, b.max))
+    }
+
+    /// A plate in a part of its own, with a hole of the parameter `r` and a row of three of it.
+    fn plate_with_a_row() -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let steps = [
+            ("parameters.add", json!({"name": "r", "expression": "2 mm"})),
+            ("component.create", json!({"name": "Part"})),
+            ("solid.box", json!({"length": 60, "width": 20, "height": 5, "body_name": "Plate"})),
+            ("solid.cylinder", json!({"base": [10, 10, -1], "radius": "r", "height": 10, "operation": "cut", "name": "Hole"})),
+            ("solid.pattern.rectangular", json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 15, "name": "Row"})),
+            ("component.activate", json!({"component": "root"})),
+            ("occurrence.ground", json!({"occurrence": "Part:1", "grounded": false})),
+            ("select.clear", json!({})),
+        ];
+        for (command, params) in steps {
+            h.app.run(command, params).unwrap();
+        }
+        h
+    }
+
+    /// #46774: with a step picked in the Pattern window, the value box stands at the middle of what
+    /// the step made. Its box is worked out once, in one pass over the triangles for all its faces,
+    /// and the frames after it go through none. It is worked out again as soon as the model is
+    /// another one: a parameter, Undo, Redo, the part moved or dragged, the step suppressed, or
+    /// another design in the window with a step of the same id. It is then the box gone through
+    /// face by face.
+    #[test]
+    fn a_picked_steps_box_is_kept_until_the_model_changes() {
+        let mut h = plate_with_a_row();
+        let id = h.app.session.doc.find_feature("Row").unwrap().id;
+        h.app.start("solid.pattern.rectangular");
+        h.frames(4);
+        h.step(&json!({"click": {"handle": "dialog:Object Type"}})).unwrap();
+        h.step(&json!({"click": {"handle": "dialog:Object Type:Features"}})).unwrap();
+        let passes = || FACE_BOX_PASSES.with(std::cell::Cell::get);
+        let before = passes();
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Feature { id }];
+        h.frames(20);
+        assert_eq!(passes() - before, 1, "one pass over the plate for 20 frames");
+        assert!(feature_parts(&h.app, id, false).len() > 1, "the step made several faces");
+        crate::dialogs::cancel(&mut h.app);
+
+        // The hole's wall: what the row changed reaches over the whole plate, whatever its holes do.
+        let id = h.app.session.doc.find_feature("Hole").unwrap().id;
+        let mut last = ends(feature_bounds(&h.app, id));
+        assert!(last.is_some());
+        let mut changed = |h: &crate::scenario::Harness, what: &str| {
+            let now = ends(feature_bounds(&h.app, id));
+            assert_eq!(now, ends(box_face_by_face(&h.app, id)), "{what}");
+            assert_ne!(now, last, "{what}: another box");
+            last = now;
+        };
+        let part = h.app.session.doc.occurrences[0].clone();
+        for (what, command, params) in [
+            ("a parameter", "parameters.change", json!({"name": "r", "expression": "3 mm"})),
+            ("Undo", "edit.undo", json!({})),
+            ("Redo", "edit.redo", json!({})),
+            ("the part moved", "occurrence.move", json!({"occurrence": part.id, "translate": [0, 0, 7], "capture": true})),
+            (
+                "a frame of a drag",
+                "occurrence.move",
+                json!({"occurrence": part.id, "base_transform": part.transform, "translate": [9, 0, 0], "capture": false}),
+            ),
+            ("the step suppressed", "timeline.suppress", json!({"feature": "Hole", "suppressed": true})),
+            ("the step back", "timeline.suppress", json!({"feature": "Hole", "suppressed": false})),
+        ] {
+            h.app.run(command, params).unwrap();
+            changed(&h, what);
+        }
+        let mut other = plate_with_a_row();
+        std::mem::swap(&mut h.app.session, &mut other.app.session);
+        changed(&h, "another design");
+        std::mem::swap(&mut h.app.session, &mut other.app.session);
+        changed(&h, "the first design again");
+    }
+
+    /// #46774: one pass for all faces of a step finds the box the passes for each face found: for a
+    /// hole, a row of it, a round, a face moved twice (found by what it changed), a body of its own,
+    /// an imported mesh, and a sketch, which made nothing.
+    #[test]
+    fn a_steps_box_in_one_pass_is_the_one_face_by_face() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-step-box-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stl = dir.join("corner.stl").to_string_lossy().into_owned();
+        let mut source = solidcraft_engine_app::session();
+        source.execute("solid.box", &json!({"corner": [200, 0, 0], "length": 10, "width": 20, "height": 30})).unwrap();
+        source.execute("file.export", &json!({"path": stl})).unwrap();
+
+        let mut h = plate_with_a_row();
+        for (command, params) in [
+            ("solid.box", json!({"corner": [100, 0, 0], "length": 40, "width": 30, "height": 20, "body_name": "Base", "name": "Base"})),
+            ("solid.offset_face", json!({"faces": [[120, 15, 20]], "distance": 5, "name": "Raise"})),
+            ("solid.offset_face", json!({"faces": [[120, 15, 25]], "distance": 2, "name": "RaiseAgain"})),
+            ("solid.fillet", json!({"edges": [[100, 0, 10], [140, 30, 10]], "radius": 3, "name": "Round"})),
+            ("sketch.create", json!({"plane": "XY", "name": "Sketch"})),
+            ("sketch.line", json!({"points": [[0, 50], [10, 50]]})),
+            ("sketch.finish", json!({})),
+            ("file.insert_mesh", json!({"path": stl})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        let steps: Vec<(u64, String)> = h.app.session.doc.features.iter().map(|f| (f.id, f.name.clone())).collect();
+        let (mut boxed, mut many) = (0, 0);
+        for (id, name) in steps {
+            let parts = feature_parts(&h.app, id, false);
+            let bodies: std::collections::HashSet<&str> =
+                parts.iter().filter_map(|p| if let Sel::Face { body, .. } = p { Some(body.as_str()) } else { None }).collect();
+            let before = FACE_BOX_PASSES.with(std::cell::Cell::get);
+            let kept = feature_bounds(&h.app, id);
+            assert_eq!(FACE_BOX_PASSES.with(std::cell::Cell::get) - before, bodies.len(), "{name}: one pass for each body");
+            assert_eq!(ends(kept), ends(box_face_by_face(&h.app, id)), "{name}");
+            assert_eq!(kept.is_none(), parts.is_empty(), "{name}");
+            boxed += usize::from(kept.is_some());
+            many += usize::from(parts.len() > 1);
+        }
+        assert!(boxed >= 7 && many >= 3, "{boxed} steps with a box, {many} of several faces");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A joined tab that made the body bigger lights its own faces, not round walls of the plate
