@@ -317,16 +317,20 @@ fn pick(
 fn font_row(ui: &mut egui::Ui, drawing: &Drawing, filter: &mut String, note: Option<&str>) -> Option<String> {
     let label = tr!("ui.drawing_settings.font");
     let builtin = tr!("sketch_text.builtin_font", family = solidcraft_engine::sketch::DEFAULT_FONT_FAMILY);
-    let current = if drawing.font.trim().is_empty() { builtin.clone() } else { drawing.font.clone() };
+    let current = if drawing.font.trim().is_empty() { builtin.as_str() } else { crate::sketch_text::shown_family(&drawing.font) };
     let families = crate::sketch_text::families(ui.ctx());
     let mut options = vec![ui_kit::SearchOption { value: "", label: &builtin, handle: Some(FONT_BUILT_IN) }];
     if let Some(list) = &families {
-        options.extend(list.iter().map(|family| ui_kit::SearchOption { value: family, label: family, handle: None }));
+        options.extend(list.iter().map(|family| ui_kit::SearchOption {
+            value: family,
+            label: crate::sketch_text::shown_family(family),
+            handle: None,
+        }));
     }
     let loading = families.is_none().then(|| tr!("sketch_text.loading_fonts"));
     let chosen = ui_kit::row(ui, label, |ui| {
-        let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), crate::font_preview::BuiltinFont::Sketch);
-        ui_kit::searchable_dropdown_with_painter(ui, "drawing_settings_font", &current, filter, &options, None, loading, &mut preview)
+        let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), crate::font_preview::BuiltinFont::Sketch, drawing.font.trim());
+        ui_kit::searchable_dropdown_with_painter(ui, "drawing_settings_font", current, filter, &options, None, loading, &mut preview)
     });
     if let Some(note) = note {
         let note = crate::i18n::tr_diagnostic(note);

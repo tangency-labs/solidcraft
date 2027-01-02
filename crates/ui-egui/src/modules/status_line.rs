@@ -92,10 +92,14 @@ impl Module<SolveApp> for StatusLine {
                 hints: Hints::default(),
             });
         }
-        for (id, label, value) in [
-            (&self.selection, "ui.selection", status_bar::selection_summary(app).map(Text::User)),
-            (&self.component, "ui.active_component", status_bar::active_component(app)),
-        ] {
+        // What is selected in the view by kind; with nothing there, how many rows are picked in the Browser or the History.
+        let selection = status_bar::selection_summary(app).map(Text::User).or_else(|| {
+            let args = [("count".into(), Arg::Text(contents.selected.to_string()))].into();
+            (contents.selected > 0).then(|| Text::Msg { id: MessageId("status.selected".into()), args })
+        });
+        for (id, label, value) in
+            [(&self.selection, "ui.selection", selection), (&self.component, "ui.active_component", status_bar::active_component(app))]
+        {
             if let Some(value) = value {
                 children.push(Node {
                     id: id.clone(),

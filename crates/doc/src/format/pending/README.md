@@ -50,3 +50,6 @@ folded one + 1, which no release reads), and lists the changes a file has in its
 time `scripts/fold-format-pending.sh` moves these files into `../v<N>/`, which fixes that number
 for good. The release goes on listing them, so a build from before it, which writes the same number,
 says that a design of the release is a newer one's. See `crates/doc/src/format.rs` and CONTRIBUTING.md.
+
+A test that needs a file from before your change sets an older `format` in it as well (the last
+folded number). Leaving your change's name off `format_pending` alone stops working at the release.

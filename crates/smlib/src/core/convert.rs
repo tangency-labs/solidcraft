@@ -45,6 +45,7 @@ use solidcore::nurbs::math::{CPoint, NOW, NOZ};
 use solidcore::nurbs::srf_basic::Surface as NurbSurface;
 use solidcore::offset::offset_executive::written_net;
 use solidcore::query::brep::{BoundingBoxOptions, calculate_bounding_box};
+use solidcore::query::face::p1::calculate_shell_bounding_box;
 use solidcore::surface::ball_patch::BallPatch;
 use solidcore::surface::cone::Cone;
 use solidcore::surface::plane::Plane;
@@ -2177,6 +2178,38 @@ fn surface_of_arrays(k: &Kernel, f: &In<'_>, ty: i64, j: usize, nurbs: &BSplineS
     solidcore_ops::face_surface::label_unless_found_stands(k, &label, nurbs, found).map_err(sc("AnalyticSupport::build_unless_found_stands"))
 }
 
+/// The sphere or torus of a face with a NURBS form: `found` where the form proves it, else the
+/// arrays' own where the kernel proves the form on them ([`surface_of_arrays`]), else `found` where
+/// it passes the kernel's own check of a surface (`passes_its_own_check`), which the body's check
+/// makes again. `None` otherwise, and the face is its NURBS form, which is the face exactly, as a
+/// cylinder that neither reading proves and that the check refuses is
+/// ([`checked_cylinder_on_written_form`]).
+///
+/// Nothing proves `found` where the form is no sphere or torus to rounding. Shell's inner round is
+/// its torus run on past each tangent edge by a straight strip a few ten-thousandths of a
+/// millimetre long (the offset face's extension), and the face reaches into the strips: read back
+/// from a STEP file, it was given the torus SMLib's test worked out of that form, about 2e-9 mm off
+/// the round's, whose point at the check's midpoint (`SmSurfOfRevolution` test 3) lay 7.9e-10 off
+/// the form's, where 1.9e-10 is allowed, and the import said the part needed repair (#44571).
+fn sphere_or_torus(k: &Kernel, f: &In<'_>, ty: i64, j: usize, nurbs: &BSplineSurface, found: Option<Surface>) -> Result<Option<Surface>> {
+    if let Some(s) = &found {
+        match AnalyticSupport::proved_on(k, s, nurbs) {
+            Ok(true) => return Ok(found),
+            Err(e) if e.is_unported_or_cancelled() => return Err(sc("AnalyticSupport::proved_on")(e)),
+            Ok(false) | Err(_) => {}
+        }
+    }
+    if let Some(own) = surface_of_arrays(k, f, ty, j, nurbs, found.as_ref())? {
+        return Ok(Some(own));
+    }
+    let Some(found) = found else { return Ok(None) };
+    match solidcore_ops::face_surface::passes_its_own_check(k, &found) {
+        Ok(passes) => Ok(passes.then_some(found)),
+        Err(e) if e.is_unported_or_cancelled() => Err(sc("SmSurface::AssertValid")(e)),
+        Err(_) => Ok(None),
+    }
+}
+
 fn cylinder_parameters(f: &In<'_>, j: usize) -> Result<(Axis2Placement, f64)> {
     let placement = placement(get3(f.r(FACE_CYLINDER_ORIGIN), j)?, get3(f.r(FACE_CYLINDER_AXIS), j)?, get3(f.r(FACE_CYLINDER_REF_DIRECTION), j)?)?;
     Ok((placement, get(f.r(FACE_CYLINDER_RADIUS), j)?))
@@ -2206,13 +2239,14 @@ fn cylinder_on_written_form(k: &Kernel, f: &In<'_>, j: usize, form: &BSplineSurf
 /// arrays wrote (surface `j`: its frame and radius) where the two part by more than the kernel's
 /// zero over the form's height (`Cone::is_cylinder_over`) and the kernel proves the written
 /// one on the form ([`cylinder_on_written_form`]); else `found`. The test works the cylinder back
-/// out of three points of each iso curve, so far from the origin it comes back tilted by the
-/// coordinates' rounding: a hole's cylinder 100 m out, written with the axis (0, -0, 1), came back
-/// with (-9.8e-16, -6.9e-16, 1), and a rim vertex 0.00002 from it then sat 1.9e-10 farther off it
-/// than written, past its tolerance, so the body's own check refused the hole (#29904's "Bad Gap",
-/// 2e-11 over). A cone, a sphere or a torus keeps the found surface wherever the form proves that
-/// ([`cone_on_its_form`], [`surface_of_arrays`]); here the found cylinder lies on the form too, and
-/// it is the rim's vertex, made for the written cylinder, that it misses.
+/// out of three points of each iso curve, so far from the origin it comes back off the written one
+/// by the coordinates' rounding: tilted, or its radius or position 1e-11 to 5e-11 off. A hole's
+/// cylinder 100 m out, written with the axis (0, -0, 1), came back with (-9.8e-16, -6.9e-16, 1), and
+/// a rim vertex 0.00002 from it then sat 1.9e-10 farther off it than written, past its tolerance,
+/// so the body's own check refused the hole (#29904's "Bad Gap", 2e-11 over). A cone, a sphere or
+/// a torus keeps the found surface wherever the form proves that ([`cone_on_its_form`],
+/// [`surface_of_arrays`]); here the found cylinder lies on the form too, and it is the rim's vertex,
+/// made for the written cylinder, that it misses.
 ///
 /// The written one must also pass the kernel's own check of a surface (`passes_its_own_check`),
 /// which the body's check makes again. That check holds the knots of the sweep's circle to the
@@ -2220,25 +2254,33 @@ fn cylinder_on_written_form(k: &Kernel, f: &In<'_>, j: usize, form: &BSplineSurf
 /// out, their rounding moves its knots by 1e-11 and its spans no longer count as exact arcs, so they
 /// are not set to the form's, and a plain hole would be refused. Such a cylinder stays as found.
 ///
-/// Where the written one is the answer, `found` comes second: [`brep_from_flat`] takes it back for a
-/// face that fails its seam tests on the written one and not on the found one (a half disc 0.00002
-/// from its axis at x = 25000, "Face crosses Seam", #32254).
+/// Where the written one is the answer, `found` comes second. [`brep_from_flat`] takes it back for
+/// a face that fails its seam tests on the written one and not on the found one (a half disc 0.00002
+/// from its axis at x = 25000, "Face crosses Seam", #32254), and for a face whose edges or vertices
+/// miss the written one by more than the check allows and lie on the found one: they were made on
+/// the found one, as in rounds 100 m out whose vertices came out 2e-11 over their tolerance on the
+/// written one (#38997).
+///
+/// Where this thread reads cylinders as found (`session::cylinders_as_found`), in an operation
+/// tried again because it failed on the written ones, the found one comes first and the written
+/// one second, as before #29904. The third value says the written one is first.
 fn written_cylinder_unless_found_is_it(
     k: &Kernel,
     f: &In<'_>,
     j: usize,
     form: &BSplineSurface,
     found: Surface,
-) -> Result<(Surface, Option<Surface>)> {
-    let Ok((placement, radius)) = cylinder_parameters(f, j) else { return Ok((found, None)) };
+) -> Result<(Surface, Option<Surface>, bool)> {
+    let Ok((placement, radius)) = cylinder_parameters(f, j) else { return Ok((found, None, false)) };
     if matches!(found.kind(), SurfaceKind::Cone(c) if c.is_cylinder_over(&placement, radius, form)) {
-        return Ok((found, None));
+        return Ok((found, None, false));
     }
-    let Some(written) = cylinder_on_written_form(k, f, j, form)? else { return Ok((found, None)) };
+    let Some(written) = cylinder_on_written_form(k, f, j, form)? else { return Ok((found, None, false)) };
     match solidcore_ops::face_surface::passes_its_own_check(k, &written) {
-        Ok(true) => Ok((written, Some(found))),
+        Ok(true) if solidcore_ops::session::cylinders_as_found() => Ok((found, Some(written), false)),
+        Ok(true) => Ok((written, Some(found), true)),
         Err(e) if e.is_unported_or_cancelled() => Err(sc("SmSurface::AssertValid")(e)),
-        Ok(false) | Err(_) => Ok((found, None)),
+        Ok(false) | Err(_) => Ok((found, None, false)),
     }
 }
 
@@ -2436,8 +2478,8 @@ fn ieee_remainder(x: f64, y: f64) -> f64 {
 /// A cylinder face with two readings is on its second where `second` names the face, and else on
 /// its first: its NURBS form, then the cylinder [`checked_cylinder_on_written_form`] gives; or the
 /// written cylinder, then the found one ([`written_cylinder_unless_found_is_it`]). The second value
-/// names the faces that have two.
-fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape, second: &[usize]) -> Result<(BrepData, Vec<usize>)> {
+/// names the faces that have two, each with whether its first reading is the written cylinder.
+fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape, second: &[usize]) -> Result<(BrepData, Vec<(usize, bool)>)> {
     let mut offered = Vec::new();
     let xsect = get(f.r(TOLERANCE), 0)?;
     let zone = xsect / 2.0;
@@ -2587,7 +2629,7 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape, second: &[usize]) -> Res
             // faces pass as their NURBS form and fail as the cylinder, so the form comes first.
             let found = if ty == SURFACE_SPHERE_I || ty == SURFACE_TORUS_I {
                 let j = if ty == SURFACE_SPHERE_I { j_sphere } else { j_torus };
-                surface_of_arrays(k, f, ty, j, &nurbs, found.as_ref())?.or(found)
+                sphere_or_torus(k, f, ty, j, &nurbs, found)?
             } else if ty == SURFACE_CONE_I {
                 match found.map(|cone| cone_on_its_form(k, &nurbs, cone)).transpose()? {
                     Some((cone, false)) => Some(surface_of_arrays(k, f, ty, j_cone, &nurbs, None)?.unwrap_or(cone)),
@@ -2595,17 +2637,17 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape, second: &[usize]) -> Res
                 }
             } else if ty == SURFACE_CYLINDER_I {
                 // no first reading is the NURBS form
-                let (first, other) = match found {
-                    None => (None, checked_cylinder_on_written_form(k, f, j_cyl, &nurbs)?),
+                let (first, other, written_first) = match found {
+                    None => (None, checked_cylinder_on_written_form(k, f, j_cyl, &nurbs)?, false),
                     // a cylinder the test found off its written one by rounding: the written one (#29904)
                     Some(cylinder) if !f.0.preserve_thread_cylinders => {
-                        let (first, other) = written_cylinder_unless_found_is_it(k, f, j_cyl, &nurbs, cylinder)?;
-                        (Some(first), other)
+                        let (first, other, written_first) = written_cylinder_unless_found_is_it(k, f, j_cyl, &nurbs, cylinder)?;
+                        (Some(first), other, written_first)
                     }
-                    found => (found, None),
+                    found => (found, None, false),
                 };
                 if other.is_some() {
-                    offered.push(i);
+                    offered.push((i, written_first));
                 }
                 if second.contains(&i) { other.or(first) } else { first }
             } else {
@@ -2882,44 +2924,61 @@ fn extent2d(u0: f64, v0: f64, u1: f64, v1: f64) -> Result<Extent2d> {
 /// trims or analytic conversion made; it heals unless `SOURCE` says SMLib wrote the arrays.
 #[cfg(test)]
 pub(crate) fn from_arrays(a: &Arrays) -> Result<Body> {
-    from_arrays_with_shell_order(a, false).map(|(body, _)| body)
+    from_arrays_with_shell_order(a, false).map(|(body, _, _)| body)
 }
 
-/// Reuse an enclosing shell order only for trusted arrays exported from a checked body.
-pub(crate) fn from_arrays_with_shell_order(a: &Arrays, shell_order_proven: bool) -> Result<(Body, bool)> {
+/// Reuse an enclosing shell order only for trusted arrays exported from a checked body. The
+/// second value says the order was proven, the third that a face stayed on its written cylinder
+/// where the one found in its NURBS form differs ([`written_cylinder_unless_found_is_it`]).
+pub(crate) fn from_arrays_with_shell_order(a: &Arrays, shell_order_proven: bool) -> Result<(Body, bool, bool)> {
     let f = In(a);
     let s = validate(&f).ok_or(Error::Record(crate::import::Unsupported::Invalid("flat arrays")))?;
-    let (b, proven) = run("BrepFromFlat", |k| Ok(brep_from_flat(k, &f, &s, shell_order_proven)))??;
-    Ok((Body::from_kernel(b), proven))
+    let (b, proven, written) = run("BrepFromFlat", |k| Ok(brep_from_flat(k, &f, &s, shell_order_proven)))??;
+    if written {
+        solidcore_ops::session::note_written_cylinder();
+    }
+    Ok((Body::from_kernel(b), proven, written))
 }
 
-fn brep_from_flat(k: &mut Kernel, f: &In<'_>, s: &Shape, shell_order_proven: bool) -> Result<(Brep, bool)> {
+fn brep_from_flat(k: &mut Kernel, f: &In<'_>, s: &Shape, shell_order_proven: bool) -> Result<(Brep, bool, bool)> {
     let (mut data, offered) = flat_to_brep_data(k, f, s, &[])?;
     let mut b = brep_from_data(k, f, &mut data)?;
     // The tests leave UV curves, caches, and raised tolerances on the B-rep they run on, so they
     // run on a copy: where no face fails them, the B-rep returned is the one built from the first
     // readings, untouched. With the tests run on that B-rep itself, the check refused very thin
     // holes far from the origin that build without them (#32254).
+    // A face first on the written cylinder whose edges or vertices miss it is tried on the found
+    // one (#38997), measured on a copy of its own: the seam tests raise tolerances.
+    let written_first: Vec<usize> = offered.iter().filter(|o| o.1).map(|o| o.0).collect();
     let failing = if offered.is_empty() {
         Vec::new()
     } else {
         let mut probe = b.clone_for_trial().map_err(sc("SmBrep::Copy"))?;
-        faces_failing_seam_tests(k, &mut probe, &offered)?
+        let mut failing = faces_off_their_edges(k, &mut probe, &written_first)?;
+        let mut probe = b.clone_for_trial().map_err(sc("SmBrep::Copy"))?;
+        let faces: Vec<usize> = offered.iter().map(|o| o.0).collect();
+        failing.extend(faces_failing_seam_tests(k, &mut probe, &faces)?);
+        failing.sort_unstable();
+        failing.dedup();
+        failing
     };
-    if !failing.is_empty() {
-        let (mut data, _) = flat_to_brep_data(k, f, s, &failing)?;
+    let mut second = failing;
+    if !second.is_empty() {
+        let (mut data, _) = flat_to_brep_data(k, f, s, &second)?;
         b = brep_from_data(k, f, &mut data)?;
-        let sound = faces_sound(k, &mut b, &failing)?;
-        if sound.len() < failing.len() {
+        let sound = faces_sound(k, &mut b, &second, &written_first)?;
+        if sound.len() < second.len() {
             let (mut data, _) = flat_to_brep_data(k, f, s, &sound)?;
             b = brep_from_data(k, f, &mut data)?;
         }
+        second = sound;
     }
+    let written = written_first.iter().any(|i| !second.contains(i));
     // Trusted data keeps its region shell lists verbatim (build_regions appends them in
     // order). Other data can go through the healer before the order is checked.
     let trusted = f.i(SOURCE).first() == Some(&1);
-    let proven = (trusted && shell_order_proven) || put_enclosing_shells_first(k, &mut b)?;
-    Ok((b, proven))
+    let proven = (trusted && shell_order_proven) || put_enclosing_shells_first(k, &mut b, trusted)?;
+    Ok((b, proven, written))
 }
 
 /// Which of the `faces` (by their place in the arrays, which is their id in the new B-rep) the
@@ -2936,16 +2995,39 @@ fn faces_failing_seam_tests(k: &Kernel, b: &mut Brep, faces: &[usize]) -> Result
     Ok(failing)
 }
 
+/// Which of the `faces`, first on the written cylinder ([`written_cylinder_unless_found_is_it`]),
+/// have an edge or a vertex off it by more than the body's check allows
+/// (`face_surface::its_edges_and_vertices_lie_on_it`). A face the healer removed is not one of them.
+fn faces_off_their_edges(k: &Kernel, b: &mut Brep, faces: &[usize]) -> Result<Vec<usize>> {
+    let mut off = Vec::new();
+    for &i in faces {
+        let face = FaceId::from_index(u32::try_from(i).map_err(|_| bad("face index"))?);
+        if b.face(face).is_ok()
+            && !solidcore_ops::face_surface::its_edges_and_vertices_lie_on_it(k, b, face).map_err(sc("SmVertexuse::CalcVertexFaceGap"))?
+        {
+            off.push(i);
+        }
+    }
+    Ok(off)
+}
+
 /// Which of the `faces`, now on their second reading, can stay on it: those that pass the seam
 /// tests and whose edges lie on the surface within their tolerances, as the body's check measures
-/// both. The others go back to the first.
-fn faces_sound(k: &Kernel, b: &mut Brep, faces: &[usize]) -> Result<Vec<usize>> {
+/// both, and for a face of `written_first`, now on the found cylinder, whose vertices do too. The
+/// others go back to the first.
+fn faces_sound(k: &Kernel, b: &mut Brep, faces: &[usize], written_first: &[usize]) -> Result<Vec<usize>> {
     let mut sound = Vec::new();
     for &i in faces {
         let face = FaceId::from_index(u32::try_from(i).map_err(|_| bad("face index"))?);
+        let on_it = |k: &Kernel, b: &mut Brep| -> Result<bool> {
+            if written_first.contains(&i) {
+                solidcore_ops::face_surface::its_edges_and_vertices_lie_on_it(k, b, face).map_err(sc("SmVertexuse::CalcVertexFaceGap"))
+            } else {
+                solidcore_ops::face_surface::its_edges_lie_on_it(k, b, face).map_err(sc("SmEdgeuse::CalcMaxEdgeFaceGap"))
+            }
+        };
         let stays = b.face(face).is_err()
-            || (solidcore_ops::face_surface::passes_its_seam_tests(k, b, face).map_err(sc("SmFace::HasSeamProblem"))?
-                && solidcore_ops::face_surface::its_edges_lie_on_it(k, b, face).map_err(sc("SmEdgeuse::CalcMaxEdgeFaceGap"))?);
+            || (solidcore_ops::face_surface::passes_its_seam_tests(k, b, face).map_err(sc("SmFace::HasSeamProblem"))? && on_it(k, b)?);
         if stays {
             sound.push(i);
         }
@@ -2995,8 +3077,16 @@ thread_local! {
 /// `== TRUE`, and a region where no candidate is shown to enclose the others keeps its order.
 /// solidcore errors the C++ has no counterpart for (a call without a port, a dangling id) refuse
 /// the conversion, as does a body needing more than [`MAX_CONTAINMENT_TESTS`] containment tests.
-fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
-    use solidcore::query::face::p1::calculate_shell_bounding_box;
+///
+/// Each test casts a ray through every face of the body, which takes seconds on a part of a few
+/// thousand. In data SMLib wrote (`trusted`), where every other shell's box leaves at least one
+/// corner point (vertex) of the first shell strictly outside it
+/// ([`each_other_box_leaves_out_a_first_corner`]), no other shell can enclose the first (a shell
+/// that encloses the first holds all of the first inside its box), so no test could change the
+/// order: none is made, the order stays as it is, and the region is not proven (the boxes do not
+/// show that the first shell encloses the others). Shells without vertices (such as a whole sphere
+/// or torus) have no corner point to rule the others out, so their containment tests still run.
+fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep, trusted: bool) -> Result<bool> {
     let infinite = b.infinite_region();
     let mut tests = 0usize;
     let mut proven = true;
@@ -3011,6 +3101,7 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
             continue;
         }
         let mut candidates: Vec<(f64, ShellId)> = Vec::new();
+        let mut boxes: Vec<(Point3, Point3)> = Vec::new();
         for &s in &shells {
             let rec = b.shell(s).map_err(sc("GetShells"))?;
             if !rec.is_faceuse_shell() || !rec.is_closed(b, s).map_err(sc("SmShell::IsClosed"))? {
@@ -3020,11 +3111,17 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
                 Ok(bx) => {
                     let size = bx.size();
                     candidates.push((size.x * size.y * size.z, s));
+                    boxes.push((bx.min(), bx.max()));
                 }
                 Err(e) if e.is_unported() => return Err(sc("SmShell::CalculateBoundingBox")(e)),
                 // != SM_SUCCESS: not a candidate
                 Err(_) => {}
             }
+        }
+        // Every shell a candidate, so `boxes` in the region's own order.
+        if trusted && boxes.len() == shells.len() && each_other_box_leaves_out_a_first_corner(k, b, &shells, &boxes)? {
+            proven = false;
+            continue;
         }
         // stable: equal boxes keep the arrays' order
         candidates.sort_by(|a, c| c.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -3062,6 +3159,112 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
     Ok(proven)
 }
 
+/// The faces of `s`, each with the vertices of its loops (one shared by two loops is listed twice).
+fn shell_face_vertices(b: &Brep, s: ShellId) -> Result<Vec<(FaceId, Vec<VertexId>)>> {
+    let mut faces = Vec::new();
+    for fu in b.shell(s).map_err(sc("GetShells"))?.get_faceuses().map_err(sc("GetFaceuses"))? {
+        let faceuse = b.faceuse(fu).map_err(sc("GetFaceuses"))?;
+        let Some(f) = faceuse.face else { continue };
+        let mut vertices = Vec::new();
+        for &lu in &faceuse.loopuses {
+            for v in vertex::loopuse_vertices(b, lu).map_err(sc("GetVertices"))? {
+                let missing = || sc("GetVertices")(SolidError::invalid_input("GetVertices", "a vertex use without vertex"));
+                vertices.push(v.ok_or_else(missing)?);
+            }
+        }
+        faces.push((f, vertices));
+    }
+    Ok(faces)
+}
+
+/// All distinct vertices of `s`, each with its 3D point and vertex zone tolerance.
+fn shell_corner_points(b: &Brep, s: ShellId) -> Result<Vec<(Point3, f64)>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut corners = Vec::new();
+    for (_, vertices) in shell_face_vertices(b, s)? {
+        for v in vertices {
+            if seen.insert(v) {
+                let p = vertex::point(b, v).map_err(sc("SmVertex::GetPoint"))?;
+                let tol = vertex::tolerance(b, v).map_err(sc("SmVertex::GetTolerance"))?;
+                corners.push((p, tol));
+            }
+        }
+    }
+    Ok(corners)
+}
+
+/// Largest entity zone tolerance among the faces, edges and vertices of `s` (at least the
+/// B-rep's own tolerance), used to pad a tight box that holds no tolerance margin itself.
+fn shell_max_tolerance(b: &Brep, s: ShellId) -> Result<f64> {
+    let mut max = b.tolerance();
+    let mut take = |t: f64| {
+        if t.is_finite() && t >= 0.0 && t > max {
+            max = t;
+        }
+    };
+    for (f, vertices) in shell_face_vertices(b, s)? {
+        take(face_tolerance(b, f)?);
+        for v in vertices {
+            take(vertex::tolerance(b, v).map_err(sc("SmVertex::GetTolerance"))?);
+            // Every edge of the face starts at one of its loops' vertices.
+            for e in vertex::edges(b, v, Some(f)).map_err(sc("GetEdges"))? {
+                take(edge::tolerance(b, e).map_err(sc("SmEdge::GetTolerance"))?);
+            }
+        }
+    }
+    Ok(max)
+}
+
+/// Whether `p` (with vertex tolerance `corner_tol`) lies strictly outside `[lo, hi]` beyond
+/// `box_tol` and coordinate-scaled numeric rounding: a corner on the box (or within tolerances
+/// of it) proves nothing.
+fn corner_outside_box(p: Point3, corner_tol: f64, lo: Point3, hi: Point3, box_tol: f64) -> bool {
+    let finite = |q: Point3| q.x.is_finite() && q.y.is_finite() && q.z.is_finite();
+    if !finite(p) || !finite(lo) || !finite(hi) {
+        return false;
+    }
+    let scale = [p, lo, hi].iter().fold(1.0_f64, |m, q| m.max(q.x.abs()).max(q.y.abs()).max(q.z.abs()));
+    let tol = corner_tol.max(0.0) + box_tol.max(0.0) + EFF_ZERO * scale;
+    if !tol.is_finite() {
+        return false;
+    }
+    p.x < lo.x - tol || p.x > hi.x + tol || p.y < lo.y - tol || p.y > hi.y + tol || p.z < lo.z - tol || p.z > hi.z + tol
+}
+
+/// Whether every other shell's box leaves at least one corner point (vertex) of the first shell
+/// strictly outside it: any shell that enclosed the first would hold all of the first inside its
+/// box, so such a corner proves the other shell cannot enclose the first.
+///
+/// Each other shell is checked against its cheap loose box first (which already includes entity
+/// tolerances); only when a shell's control-point box extends past every corner of the first does
+/// it fall back to that shell's tight box (padded by the shell's max tolerance). A first shell
+/// without vertices (such as a whole sphere or torus) has no corner to prove anything, so this
+/// returns `false`.
+fn each_other_box_leaves_out_a_first_corner(k: &mut Kernel, b: &Brep, shells: &[ShellId], boxes: &[(Point3, Point3)]) -> Result<bool> {
+    let Some((&first_shell, other_shells)) = shells.split_first() else { return Ok(false) };
+    let corners = shell_corner_points(b, first_shell)?;
+    if corners.is_empty() {
+        return Ok(false);
+    }
+    for (&other_shell, &(lo, hi)) in other_shells.iter().zip(&boxes[1..]) {
+        if corners.iter().any(|&(p, vt)| corner_outside_box(p, vt, lo, hi, 0.0)) {
+            continue;
+        }
+        match calculate_shell_bounding_box(k, b, other_shell, true) {
+            Ok(tight) => {
+                let other_tol = shell_max_tolerance(b, other_shell)?;
+                if corners.iter().any(|&(p, vt)| corner_outside_box(p, vt, tight.min(), tight.max(), other_tol)) {
+                    continue;
+                }
+                return Ok(false);
+            }
+            Err(e) if e.is_cancelled() => return Err(sc("SmShell::CalculateBoundingBox")(e)),
+            Err(_) => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3090,5 +3293,47 @@ mod tests {
         let rat = bspline_curve_from_arrays(&arc, &[1.0, w, 1.0], &clamped, 2, 3).unwrap();
         let got: Vec<[f64; 4]> = rat.gw_nurb().unwrap().cpts().iter().map(|p| [p.x, p.y, p.z, p.w]).collect();
         assert_eq!(got, vec![[1.0, 0.0, 0.0, 1.0], [w, w, 0.0, w], [0.0, 1.0, 0.0, 1.0]]);
+    }
+
+    #[test]
+    fn corner_outside_box_requires_strict_margin_past_tolerances() {
+        let lo = Point3::new(-5.0, -5.0, -5.0);
+        let hi = Point3::new(5.0, 5.0, 5.0);
+        // On the box boundary or within tolerances + scaled rounding: proves nothing.
+        assert!(!corner_outside_box(Point3::new(5.0, 0.0, 0.0), 0.0, lo, hi, 0.0));
+        assert!(!corner_outside_box(Point3::new(5.0 + 1e-6, 0.0, 0.0), 1e-5, lo, hi, 0.0));
+        assert!(!corner_outside_box(Point3::new(5.0 + 1e-6, 0.0, 0.0), 0.0, lo, hi, 1e-5));
+        assert!(!corner_outside_box(Point3::new(5.0 + 1e-12, 0.0, 0.0), 0.0, lo, hi, 0.0));
+        assert!(!corner_outside_box(Point3::new(f64::NAN, 0.0, 0.0), 0.0, lo, hi, 0.0));
+        // Strictly outside beyond tolerances and scaled rounding: proves non-enclosure.
+        assert!(corner_outside_box(Point3::new(5.0 + 1e-4, 0.0, 0.0), 1e-5, lo, hi, 1e-5));
+        assert!(corner_outside_box(Point3::new(-5.0 - 1e-4, 0.0, 0.0), 1e-5, lo, hi, 1e-5));
+    }
+
+    #[test]
+    fn vertexless_first_shell_does_not_skip_containment_tests() {
+        let outer = super::super::make_sphere([0.0; 3], 20.0).unwrap();
+        let inner = super::super::make_box([-5.0; 3], [10.0; 3]).unwrap();
+        let hollow = super::super::boolean::boolean(&outer, &inner, crate::BooleanOp::Subtract).unwrap().unwrap();
+        with_own_body("vertexless", &hollow, |k, b| {
+            let inf = b.infinite_region();
+            let reg = bl::regions(b, None)?.into_iter().find(|&r| Some(r) != inf && b.region(r).is_ok_and(|x| x.shells.len() == 2)).unwrap();
+            let shells = b.region(reg)?.shells.clone();
+            // Clear loop uses on the sphere shell so it has zero corner points.
+            for fu in b.shell(shells[0])?.get_faceuses()? {
+                b.faceuse_mut(fu)?.loopuses.clear();
+            }
+            assert!(shell_corner_points(b, shells[0]).unwrap().is_empty());
+            let boxes: Vec<_> = shells
+                .iter()
+                .map(|&s| {
+                    let bx = calculate_shell_bounding_box(k, b, s, false).unwrap();
+                    (bx.min(), bx.max())
+                })
+                .collect();
+            assert!(!each_other_box_leaves_out_a_first_corner(k, b, &shells, &boxes).unwrap());
+            Ok(true)
+        })
+        .unwrap();
     }
 }

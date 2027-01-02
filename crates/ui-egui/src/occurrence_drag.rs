@@ -49,6 +49,8 @@ pub struct Drag {
     /// The bodies that move with the drag, drawn see-through while it lasts so the faces behind
     /// them show (`viewport::assemble_ghosted`).
     pub(crate) ghost: Arc<Vec<String>>,
+    /// Its frames are only shown: a weld's bead its command needs is being built ([`crate::weld_drag`]).
+    held: bool,
 }
 
 /// Why a press in Assemble mode on a body moves nothing.
@@ -239,6 +241,7 @@ pub(crate) fn ghosted(app: &SolveApp) -> Option<&[String]> {
         .as_ref()
         .map(|d| d.ghost.as_slice())
         .or_else(|| app.viewport.occurrence_turn.as_ref().and_then(crate::occurrence_rotate::ghost))
+        .or_else(|| crate::weld_drag::marked(app))
 }
 
 /// Begin a drag on the part under `p` when nothing holds it in place. True when the press is on
@@ -255,15 +258,29 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     }
     // A part that can't move is left to `joint_drag` (held by joints) and then to `refuse`.
     let Ok((path, group)) = scoped_placement_of(app, &body) else { return false };
-    let Some(local) = app.session.occurrence_placement(&path).ok().and_then(|x| mat_inverse(&x.world)).map(|inv| apply_point(&inv, at)) else {
+    let Some(local) = app.session.shown_occurrence_placement(&path).ok().and_then(|x| mat_inverse(&x.world)).map(|inv| apply_point(&inv, at)) else {
         return false;
     };
+    // In Joint, move only the grabbed placement (the first member of the group).
+    // A picked point must stay put even in another copy that shares this placement.
+    if let Some(d) = &app.dialog {
+        let Some(id) = path.last() else { return false };
+        let mut picked = d.inputs.iter().flat_map(|i| &i.items).filter_map(|sel| crate::dialogs_assembly::joint_pick_path(&app.session, sel));
+        if group.len() != 1 || picked.any(|path| path.contains(id)) {
+            return false;
+        }
+    }
+    let begin = crate::weld_drag::begin(app, "occurrence.drag", true);
+    if begin == crate::weld_drag::Begin::Refused {
+        return true;
+    }
+    let held = begin == crate::weld_drag::Begin::Shown;
     // In Assemble mode the grabbed face's points snap to the other parts' (`assemble_snap`).
     let snap = Some(Arc::new(crate::assemble_snap::gather(app, &path, &group, &body, face, at)));
     let ghost = Arc::new(moving_bodies(app, &path, &group));
     let checkpoint = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64());
     app.viewport.occurrence_drag =
-        Some(Drag { path, local, origin: at, normal: proj.ray(p).1, checkpoint, step: None, snap, snapped: None, flush: None, ghost });
+        Some(Drag { path, local, origin: at, normal: proj.ray(p).1, checkpoint, step: None, snap, snapped: None, flush: None, ghost, held });
     true
 }
 
@@ -311,7 +328,7 @@ pub(crate) fn owns_design(app: &SolveApp) -> bool {
 
 /// Bring the grabbed point to the pointer at `p`.
 pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
-    let Some(d) = app.viewport.occurrence_drag.clone() else { return };
+    let Some(mut d) = app.viewport.occurrence_drag.clone() else { return };
     // Something else took the drag's undo step (undo pressed mid-drag): the drag ends there.
     if let Some(doc) = &d.step
         && !app.session.undo.last().is_some_and(|step| Arc::ptr_eq(&step.doc, doc))
@@ -325,7 +342,14 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         return;
     }
     let mut target = o + dir * ((d.origin - o).dot(d.normal) / facing);
-    let Ok(placement) = app.session.occurrence_placement(&d.path) else {
+    // The part came near a weld, whose bead is built again now: from here on the frames are only shown.
+    if !d.held && crate::weld_drag::begin(app, "occurrence.drag", true) == crate::weld_drag::Begin::Shown {
+        d.held = true;
+        if let Some(drag) = app.viewport.occurrence_drag.as_mut() {
+            drag.held = true;
+        }
+    }
+    let Ok(placement) = crate::weld_drag::placement(app, &d.path) else {
         end(app);
         return;
     };
@@ -345,10 +369,14 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         d.snapped = snapped;
         d.flush = flush;
     }
-    if !target.is_finite() || !at.is_finite() || target.dist(at) < 1e-9 {
+    if !target.is_finite() || !at.is_finite() || (!d.held && target.dist(at) < 1e-9) {
         return;
     }
     let params = json!({"path": d.path, "at": [at.x, at.y, at.z], "point": [target.x, target.y, target.z], "continuous": true});
+    if d.held {
+        crate::weld_drag::frame(app, params);
+        return;
+    }
     let step = run_frame(app, params, d.step);
     // The bodies' boxes of this step come from the drag's motion. Asked for first by the picking
     // or the camera, they would be worked out from every moved mesh again.
@@ -364,7 +392,7 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
 pub(crate) fn run_frame(app: &mut SolveApp, params: serde_json::Value, step: Option<Arc<Document>>) -> Option<Arc<Document>> {
     let own = if step.is_some() { app.session.undo.pop() } else { None };
     let before = app.session.doc.clone();
-    let pushed = app.run("occurrence.drag", params).is_ok() && !Arc::ptr_eq(&before, &app.session.doc);
+    let pushed = app.run_now("occurrence.drag", params).is_ok() && !Arc::ptr_eq(&before, &app.session.doc);
     match own {
         Some(own) => {
             if pushed {
@@ -380,7 +408,11 @@ pub(crate) fn run_frame(app: &mut SolveApp, params: serde_json::Value, step: Opt
 
 /// Let go: the part stays where it was dragged.
 pub fn end(app: &mut SolveApp) {
-    if let Some(Drag { checkpoint: Some(checkpoint), .. }) = app.viewport.occurrence_drag.take() {
+    let Some(d) = app.viewport.occurrence_drag.take() else { return };
+    if d.held {
+        crate::weld_drag::let_go(app, "occurrence.drag");
+    }
+    if let Some(checkpoint) = d.checkpoint {
         let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": checkpoint, "forget": true}));
     }
 }
@@ -388,6 +420,9 @@ pub fn end(app: &mut SolveApp) {
 /// Escape: the part goes back, and the drag leaves no undo step. True when a drag was cancelled.
 pub fn cancel(app: &mut SolveApp) -> bool {
     let Some(d) = app.viewport.occurrence_drag.take() else { return false };
+    if d.held {
+        crate::weld_drag::cancel(app);
+    }
     match d.checkpoint {
         Some(checkpoint) => drop(app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": checkpoint}))),
         // Without a checkpoint the drag's own step takes it back.
