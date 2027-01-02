@@ -3460,21 +3460,20 @@ fn ring_as_turned<'a>(
 fn meeting(k: &Kernel, ts: &mut [Track], tol: f64) -> Step<Option<(CurveId, CurveId, Vec3)>> {
     let mut rest = ts;
     while let Some((a, others)) = rest.split_first_mut() {
-        let pa = a.polyline();
         for b in others.iter_mut() {
             k.check_cancelled(OP_RING)?;
-            // the nearest samples, then the nearest points about them
-            let mut nearest = (f64::INFINITY, 0, 0);
-            for (j, q) in b.polyline().iter().enumerate() {
-                for (i, p) in pa.iter().enumerate() {
+            // the nearest samples, by their places as the curves were given, then the nearest
+            // points about them, from the seams
+            let mut nearest = (f64::INFINITY, 0.0, 0.0);
+            for (q, r) in b.pts.iter().zip(&b.s) {
+                for (p, s) in a.pts.iter().zip(&a.s) {
                     let d = p.distance(*q);
                     if d < nearest.0 {
-                        nearest = (d, i, j);
+                        nearest = (d, *s, *r);
                     }
                 }
             }
-            let (_, i, j) = nearest;
-            let (s, r) = (a.sample_s(i), b.sample_s(j));
+            let (s, r) = (a.s_of_raw(nearest.1), b.s_of_raw(nearest.2));
             let c = refine(a, b, s, r)?;
             let c = round_the_end(a, b, c)?;
             if a.point(c.s)?.distance(b.point(c.r)?) <= tol {
