@@ -284,7 +284,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&LIST_CONTRACT)
         .output(crate::schema::output_schema_for::<AppearanceListResult>)
         .params(
-            "body?: name (or a placed copy's, `KB (K:2)`: the body it shows); active_only?: bool (default false; true omits overrides whose body or component is not in the active model) → assigned appearances (inactive_bodies lists body overrides absent from the active model); in_design: every look the design shows, with sources (assigned|material|imported), the bodies, faces and components it is given to, material_bodies, imported_bodies and imported_faces [{body, face}]; with body, its resolved look and its faces' (face index, look)",
+            "body?: name (or a placed copy's, `KB (K:2)`: the body it shows); active_only?: bool (default false; true omits overrides whose body or component is not in the active model) → assigned appearances (inactive_bodies lists body overrides absent from the active model); in_design: every look the design shows, with sources (assigned|material|imported), the bodies, faces and components it is given to, material_bodies, imported_bodies and imported_faces [{body, face}]; with body, its resolved look, its faces' (face index, look) and lost_faces: the face looks stored on it whose face is gone (point, look); to remove them give their points to appearance.assign with no look",
         ),
     CommandSpec::new("material.list", "List Materials", crate::checked!("material.list", material_list))
         .icon("list")
@@ -1778,7 +1778,7 @@ use crate::schema::appearance::{
     AppearanceAssignParams, AppearanceAssignResult, AppearanceChainParams, AppearanceChainResult, AppearanceCopyParams, AppearanceCopyResult,
     AppearanceFavoriteParams, AppearanceFavoriteResult, AppearanceLibraryParams, AppearanceLibraryResult, AppearanceListParams, AppearanceListResult,
     AppearancePasteParams, AppearanceReplaceParams, AppearanceReplaceResult, BodyLooks, ComponentLookReply, FaceIndexLook, FaceLookReply, FaceSpot,
-    ImportedFace, LibraryAppearance, LookInDesign, LookReply, LookSourceReply, PbrReply, PlainAppearance, StarterAppearance,
+    ImportedFace, LibraryAppearance, LookInDesign, LookReply, LookSourceReply, LostFaceLook, PbrReply, PlainAppearance, StarterAppearance,
 };
 
 const ASSIGN_CONTRACT: TypedContract<AppearanceAssignParams> = TypedContract::new();
@@ -1868,13 +1868,63 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
     if bodies.is_empty() && faces.is_empty() && comps.is_empty() {
         return Err(bad(cmd, "give `bodies`, `faces` or `components`"));
     }
+    // A clear also needs the faces each stored look is on now, which its point need not be near: by
+    // body, for the looks of that body only, by their places in the stored list.
+    let mut look_faces: std::collections::HashMap<&str, std::collections::HashMap<usize, Vec<usize>>> = std::collections::HashMap::new();
+    if look.is_none() {
+        for (body, _) in &faces {
+            if let Some(mb) = st.body(body) {
+                look_faces
+                    .entry(body.as_str())
+                    .or_insert_with(|| s.doc.face_look_faces(mb).into_iter().enumerate().filter_map(|(k, on)| Some((k, on?))).collect());
+            }
+        }
+    }
+    // The face each pick is on. A clear at the point of a look whose face is gone is on none: it
+    // takes that look alone, not the looks of the face nearest that point (#29206).
+    let picked: Vec<Option<usize>> = faces
+        .iter()
+        .map(|(body, pt)| {
+            let mb = st.body(body)?;
+            let nearest = solidcraft_doc::appearance::face_index_at(mb, *pt);
+            let lost = look_faces.get(body.as_str()).is_some_and(|on| {
+                s.doc.appearances.faces.iter().enumerate().any(|(k, f)| f.point.dist(*pt) < 1e-9 && on.get(&k).is_some_and(Vec::is_empty))
+            });
+            if !lost {
+                return nearest;
+            }
+            // The face the point lies on: the nearest one by the display mesh, as for any pick, else
+            // the first that holds it.
+            let tolerance = mb.body.tolerance();
+            let holds = |face: &usize| mb.body.point_lies_on_face(*face, *pt, tolerance).is_ok_and(|at| at.is_some());
+            nearest.filter(holds).or_else(|| {
+                let near = mb.body.faces_near(*pt, tolerance)?;
+                near.iter().enumerate().filter(|(_, near)| **near).map(|(face, _)| face).find(holds)
+            })
+        })
+        .collect();
     // Persistent names of the picked faces: of a side made from several sketch lines, the line's
     // under the pick (#35622).
-    let mut st_names: Vec<(String, cad_values::Vec3, Option<String>)> = Vec::with_capacity(faces.len());
-    for (b, pt) in &faces {
-        let face = st.body(b).and_then(|mb| solidcraft_doc::appearance::face_index_at(mb, *pt).map(|i| (mb, i)));
-        st_names.push((b.clone(), *pt, face.and_then(|(mb, i)| mb.picked_face_name(i, *pt))));
-    }
+    let st_names: Vec<(String, cad_values::Vec3, Option<String>)> = faces
+        .iter()
+        .zip(&picked)
+        .map(|((b, pt), face)| {
+            let n = st.body(b).zip(*face).and_then(|(mb, i)| mb.picked_face_name(i, *pt));
+            (b.clone(), *pt, n)
+        })
+        .collect();
+    // Clearing a face drops every look on that face, not just the one at the same point. A look on
+    // another face stays, on another piece of the same face too, and so does one that waits for its
+    // face to come back, however near its point lies to the cleared face.
+    let cleared: Vec<bool> = (s.doc.appearances.faces.iter().enumerate())
+        .map(|(k, f)| {
+            look.is_none()
+                && faces.iter().zip(&picked).any(|((body, _), face)| {
+                    let on = look_faces.get(body.as_str()).and_then(|looks| looks.get(&k));
+                    *body == f.body && face.zip(on).is_some_and(|(face, on)| on.contains(&face))
+                })
+        })
+        .collect();
     // Faces that already show the look, by an entry of their own at that spot: left as they are,
     // so a repeat changes nothing. Any other assignment goes to the end, where it wins over an
     // earlier one on the same face.
@@ -1894,6 +1944,10 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
     let previous_body_looks: Vec<(String, Option<solidcraft_doc::appearance::Look>)> =
         bodies.iter().map(|b| (b.clone(), s.doc.appearances.bodies.get(b).cloned())).collect();
     let doc = s.doc_mut();
+    if cleared.contains(&true) {
+        let mut cleared = cleared.into_iter();
+        doc.appearances.faces.retain(|_| !cleared.next().unwrap_or(false));
+    }
     for b in &bodies {
         match &look {
             Some(l) => doc.appearances.bodies.insert(b.clone(), l.clone()),
@@ -1934,33 +1988,6 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
             Some(l) => a.components.insert(*c, l.clone()),
             None => a.components.remove(c),
         };
-    }
-    // Clearing a face: drop every entry on that face, not just at the same point.
-    if look.is_none() && !faces.is_empty() {
-        let st = s.model.state();
-        let doc = s.doc_mut();
-        let picked: Vec<(String, Option<usize>, Option<String>)> = faces
-            .iter()
-            .map(|(b, pt)| {
-                (
-                    b.clone(),
-                    st.body(b).and_then(|mb| solidcraft_doc::appearance::face_index_at(mb, *pt)),
-                    st_names.iter().find(|(name, p, _)| name == b && p.dist(*pt) < 1e-12).and_then(|(_, _, name)| name.clone()),
-                )
-            })
-            .collect();
-        doc.appearances.faces.retain(|f| {
-            let idx = st.body(&f.body).and_then(|mb| solidcraft_doc::appearance::face_index_at(mb, f.point));
-            !picked.iter().any(|(b, i, name)| {
-                *b == f.body
-                    && (f
-                        .name
-                        .as_ref()
-                        .zip(name.as_ref())
-                        .is_some_and(|(a, b)| solidcraft_doc::naming::strip_piece(a) == solidcraft_doc::naming::strip_piece(b))
-                        || (!f.strict_name && i.is_some() && *i == idx))
-            })
-        });
     }
     let faces = faces.iter().map(|(body, p)| FaceSpot { body: body.clone(), point: [p.x, p.y, p.z] }).collect();
     let appearance = look.as_ref().map(LookReply::from);
@@ -2359,6 +2386,10 @@ fn appearance_list(s: &mut Session, p: &Value) -> Result<Value> {
             appearance: s.doc.model_body_look(b).as_ref().map(LookReply::from),
             color: s.doc.body_color(b),
             faces: s.doc.face_colors(b).iter().map(|(i, l)| FaceIndexLook { face: *i, appearance: LookReply::from(l) }).collect(),
+            lost_faces: (s.doc.appearances.faces.iter().zip(s.doc.face_look_faces(b)))
+                .filter(|(_, on)| on.as_ref().is_some_and(Vec::is_empty))
+                .map(|(f, _)| LostFaceLook { point: [f.point.x, f.point.y, f.point.z], appearance: LookReply::from(&f.look) })
+                .collect(),
         });
     }
     appearance_reply("appearance.list", out)

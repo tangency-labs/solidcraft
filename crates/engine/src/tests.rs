@@ -17483,6 +17483,123 @@ fn a_face_look_waits_unattached_while_the_feature_that_made_its_face_is_gone() {
     }
 }
 
+/// Clearing a face takes the looks on that face only (#29206): not one that waits for a suppressed
+/// feature, and not one whose face has moved away, though both were given at points within pick
+/// distance of the cleared face. A look whose face is gone is listed, and goes by its own point.
+#[test]
+fn clearing_a_face_keeps_the_looks_of_other_faces_near_it() {
+    let looks = |s: &mut Session| {
+        let body = run(s, "appearance.list", json!({"body": "Bloc"}))["body"].clone();
+        let colours = |key: &str| body[key].as_array().unwrap().iter().map(|f| f["appearance"]["color"].clone()).collect::<Vec<_>>();
+        (colours("faces"), colours("lost_faces"), body["lost_faces"].clone())
+    };
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "Bloc", "body_name": "Bloc"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 15, 10], "diameter": 10, "depth": 1, "name": "Lamage"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[20, 15, 9]], "color": "#ff0000"}));
+    assert_eq!(looks(&mut s), (vec![json!("#ff0000")], vec![], json!([])), "red on the counterbore's floor");
+
+    // With the counterbore suppressed its floor's look is on no face, and is listed as such.
+    run(&mut s, "timeline.suppress", json!({"feature": "Lamage", "suppressed": true}));
+    run(&mut s, "appearance.assign", json!({"faces": [[5, 5, 10]], "color": "#00ff00"}));
+    let (shown, lost, list) = looks(&mut s);
+    assert_eq!((shown, lost), (vec![json!("#00ff00")], vec![json!("#ff0000")]));
+    assert_eq!(list[0]["point"], json!([20.0, 15.0, 9.0]), "{list}");
+    run(&mut s, "appearance.assign", json!({"faces": [[5, 5, 10]]}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Lamage", "suppressed": false}));
+    assert_eq!(looks(&mut s), (vec![json!("#ff0000")], vec![], json!([])), "the floor is back, and red");
+
+    // Cleared at its own point, the lost look goes and the top 1 mm above it keeps its own.
+    run(&mut s, "timeline.suppress", json!({"feature": "Lamage", "suppressed": true}));
+    run(&mut s, "appearance.assign", json!({"faces": [[5, 5, 10]], "color": "#00ff00"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[20, 15, 9]], "body": "Bloc"}));
+    assert_eq!(looks(&mut s), (vec![json!("#00ff00")], vec![], json!([])), "only the lost look is gone");
+    run(&mut s, "timeline.suppress", json!({"feature": "Lamage", "suppressed": false}));
+    assert_eq!(looks(&mut s), (vec![json!("#00ff00")], vec![], json!([])), "and it does not come back");
+
+    // A painted pad on a block moves 20 mm along it. The point its look was given at is then 1.5 mm
+    // above the block's top, on the side the pad left.
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "x", "expression": "4"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Bloc"}));
+    run(&mut s, "solid.box", json!({"corner": ["x", 6, 10], "length": 12, "width": 18, "height": 1.5, "operation": "join"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[10, 15, 11.5]], "color": "#ff0000"}));
+    run(&mut s, "parameters.change", json!({"name": "x", "expression": "24"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[2, 2, 10]], "color": "#00ff00"}));
+    assert_eq!(looks(&mut s).0.len(), 2, "red pad, green top");
+    run(&mut s, "appearance.assign", json!({"faces": [[2, 2, 10]]}));
+    assert_eq!(looks(&mut s), (vec![json!("#ff0000")], vec![], json!([])), "the top is cleared, the pad stays red");
+    run(&mut s, "appearance.assign", json!({"faces": [[30, 15, 11.5]]}));
+    assert_eq!(looks(&mut s), (vec![], vec![], json!([])), "a clear on the pad takes its look, given 20 mm away");
+}
+
+/// A block's top cut in two by a groove right across it is two faces of one name, each with a look
+/// of its own: clearing one half leaves the other half's (#29206).
+#[test]
+fn clearing_one_half_of_a_cut_face_keeps_the_look_of_the_other() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Bloc"}));
+    run(&mut s, "solid.box", json!({"corner": [15, 0, 6], "length": 10, "width": 30, "height": 4, "operation": "cut"}));
+    let shown = |s: &mut Session| {
+        let body = run(s, "appearance.list", json!({"body": "Bloc"}))["body"].clone();
+        body["faces"].as_array().unwrap().iter().map(|f| f["appearance"]["color"].clone()).collect::<Vec<_>>()
+    };
+    for (cleared, kept, colour) in [([5, 15, 10], [35, 15, 10], "#ff0000"), ([35, 15, 10], [5, 15, 10], "#0000ff")] {
+        run(&mut s, "appearance.assign", json!({"faces": [kept], "color": colour}));
+        assert_eq!(shown(&mut s), [json!(colour)], "one half only");
+        run(&mut s, "appearance.assign", json!({"faces": [cleared]}));
+        assert_eq!(shown(&mut s), [json!(colour)], "the other half keeps its look");
+        run(&mut s, "appearance.assign", json!({"faces": [kept]}));
+        assert!(shown(&mut s).is_empty(), "and loses it when it is picked itself");
+    }
+}
+
+/// A clear at the point of a look whose face is gone also takes the look of the face that holds the
+/// point, where the point picks another face (#29206): the wall of a bore 0.002 mm inside a round
+/// bar, at a point where a flat display piece of the bar's outside, which a click there lands on,
+/// runs through it.
+#[test]
+fn a_clear_at_a_lost_point_finds_the_face_it_lies_on() {
+    use solidcraft_doc::appearance::{FaceLook, face_index_at, faces_within};
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 40.004, "height": 10, "body_name": "Tube"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 40, "height": 10, "operation": "cut"}));
+    let at = {
+        let state = s.model.state();
+        let tube = state.body("Tube").unwrap();
+        // Where an edge of a display piece leaves the outside, r = 20.002, and comes to r = 20.
+        let m = tube.mesh();
+        let crossing = |a: cad_values::Vec3, b: cad_values::Vec3| {
+            let along = b - a;
+            let (aa, ab, bb) = (a.x * a.x + a.y * a.y, a.x * along.x + a.y * along.y, along.x * along.x + along.y * along.y);
+            let root = (ab * ab - bb * (aa - 400.)).max(0.).sqrt();
+            let t = (-ab - root) / bb;
+            (aa > 400.01 && bb > 0. && t > 0. && t < 1.).then(|| a + along * t)
+        };
+        let hidden = |p: &cad_values::Vec3| {
+            let on = faces_within(tube, *p, tube.body.tolerance());
+            on.len() == 1 && face_index_at(tube, *p).is_some_and(|picked| picked != on[0])
+        };
+        let edges = m.triangles.iter().filter_map(|t| m.tri(t)).flat_map(|[a, b, c]| [(a, b), (b, c), (c, a)]);
+        edges.filter_map(|(a, b)| crossing(a, b)).find(hidden).expect("a point of the bore on a display piece of the outside")
+    };
+    run(&mut s, "appearance.assign", json!({"faces": [{"point": [-20, 0, 5], "body": "Tube"}], "color": "#00ff00"}));
+    let bore = faces_within(s.model.state().body("Tube").unwrap(), at, 1e-6);
+    let painted = |s: &mut Session, k: usize| s.doc_mut().appearances.faces[k].clone();
+    // The bore's own look, by its name, and one at `at` for a face of a feature that is gone.
+    let name = solidcraft_doc::naming::face_names(s.model.state().body("Tube").unwrap())[bore[0]].clone();
+    let green = painted(&mut s, 0);
+    let looks = |name: &str, point, strict_name| FaceLook { name: Some(name.into()), point, strict_name, ..green.clone() };
+    s.doc_mut().appearances.faces = vec![looks(&name, cad_values::Vec3::new(-20., 0., 5.), false), looks("F99:top", at, true)];
+    let listed = |s: &mut Session| {
+        let body = run(s, "appearance.list", json!({"body": "Tube"}))["body"].clone();
+        ["faces", "lost_faces"].map(|key| body[key].as_array().unwrap().len())
+    };
+    assert_eq!(listed(&mut s), [1, 1]);
+    run(&mut s, "appearance.assign", json!({"faces": [{"point": [at.x, at.y, at.z], "body": "Tube"}]}));
+    assert_eq!(listed(&mut s), [0, 0], "the lost look and the bore's");
+}
+
 /// The evaluation cache gives exactly what evaluating from scratch gives, through edits,
 /// suppression, roll-back, undo and redo.
 #[test]
