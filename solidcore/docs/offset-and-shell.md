@@ -1534,6 +1534,23 @@ offset, `delete_fillet_faces` removes adjoining sections together on a private c
 for the cavity. Every selected opening must survive. The ordinary offset collapse
 test still handles individual rounds at r ≤ t.
 
+Where a face around the rounds does not extend exactly (a curved top over an upright round), all
+of them stay on the cavity's source. So does a round that turns further than that bound (at an
+acute corner) or lies between a plane and a cylinder along it. A closed shell takes none off, nor
+do the cavities made another way (a neck cut out, an opening passed). The offset then makes the
+inside round, or drops it where its ends merge. So the finished body decides what is said
+(`InsideCorners`): such a round is named where the two faces beside it, moved in by t, meet in an
+edge that runs t away from the round's own. The same two can meet elsewhere too: a plane and a
+cylinder in a second line, two planes past a notch. An inside round that was built lies between
+them, and where the wall fills the corner neither is there. This changes no body and refuses none:
+a corner whose faces cannot be read is not named
+(`a_shell_names_a_round_the_offset_drops_under_a_curved_top`,
+`a_shell_outside_a_cavity_names_a_round_the_offset_drops`,
+`a_shell_names_a_round_dropped_beside_a_cylinder_or_past_a_neck`,
+`a_shell_names_a_round_dropped_from_a_cavity_cut_at_the_open_plane`,
+`a_shell_does_not_name_a_round_kept_above_a_sharp_corner_of_the_same_walls`,
+`solidcore-ops/src/offset/tests.rs`).
+
 **An edge that ends at a seam, beside a collapsed round.** Where the opening's rim has a notch,
 an edge of the notch can end where the side's seam meets the rim, and the inset can move the two
 apart. `periodic_boundary_end` decides whether the seam still ends the edge there. It cuts the

@@ -26950,6 +26950,251 @@ fn a_shell_of_a_body_with_a_cavity_names_the_sharp_corner_of_its_outer_shell() {
     assert!(rel(got, want) < 1e-12, "{got:.13} want {want:.13}");
 }
 
+/// A bar 20 long along z: its section runs from x = -8 to 8 and up from y = 0, its top flat at
+/// y = 8 as far as x = 0.7925 and bent up from there to (8, 11) by a parabola. `turned`, it is
+/// turned about z by the angle of cosine 0.6. With the points `at` of it, turned with it.
+fn bar_under_a_curved_top(turned: bool, at: &[[f64; 3]]) -> (Body, Vec<[f64; 3]>) {
+    let place = |[x, y, z]: [f64; 3]| {
+        if turned {
+            [0.6 * x - 0.8 * y, 0.8 * x + 0.6 * y, z]
+        } else {
+            [x, y, z]
+        }
+    };
+    let line = |a: [f64; 2], b: [f64; 2]| crate::sweep::Curve::Line {
+        start: place([a[0], a[1], 0.0]),
+        end: place([b[0], b[1], 0.0]),
+    };
+    let profile = [
+        line([-8.0, 8.0], [-8.0, 0.0]),
+        line([-8.0, 0.0], [8.0, 0.0]),
+        line([8.0, 0.0], [8.0, 11.0]),
+        crate::sweep::Curve::Nurbs {
+            degree: 2,
+            points: [[8.0, 11.0, 0.0], [5.271, 8.0, 0.0], [0.7925, 8.0, 0.0]]
+                .map(|p| {
+                    let [x, y, z] = place(p);
+                    [x, y, z, 1.0]
+                })
+                .to_vec(),
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        },
+        line([0.7925, 8.0], [-8.0, 8.0]),
+    ];
+    let bar = crate::sweep::extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        20.0,
+        0.0,
+        crate::sweep::DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    (bar, at.iter().copied().map(place).collect())
+}
+
+/// solidcraft#37994: a round that ends at a curved top cannot be taken off the cavity's source, as
+/// that top has no exact extension. The offset drops its inside round where that is a hair wide and
+/// keeps it where it is wider, and the shell names it in the first case only. The bar open at its
+/// bottom, one or both of its upright edges at x = 8 rounded `wall + d`.
+///
+/// Sharp inside, the bar with one round has 14 faces (4 sides, the top's 2 and the round outside,
+/// the rim, and 6 inside) with 33 edges and 22 vertices. An inside round adds 1, 3 and 2, and a
+/// second outer round as much.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_shell_names_a_round_the_offset_drops_under_a_curved_top() {
+    crate::test_corpus::rig_fixes();
+    let near = [8.0, 5.0, 0.0];
+    let far = [8.0, 5.0, 20.0];
+    for (turned, edges, wall, d, left, kept) in [
+        (false, &[near][..], 0.25, 0.0, false, false),
+        (false, &[near][..], 0.1, 1e-5, true, false),
+        (false, &[near][..], 0.1, 2e-5, true, false),
+        (false, &[near][..], 0.1, 1e-4, false, true),
+        (false, &[near][..], 0.25, 2e-5, true, false),
+        (false, &[near][..], 0.25, 5e-5, false, true),
+        (true, &[near][..], 0.25, 2e-5, true, false),
+        (true, &[near][..], 0.25, 5e-5, false, true),
+        (false, &[near, far][..], 0.25, 2e-5, true, false),
+        (false, &[near, far][..], 0.25, 5e-5, false, true),
+    ] {
+        let case = format!("turned {turned}, {edges:?}, wall {wall}, round {d} over it");
+        let (bar, at) = bar_under_a_curved_top(turned, edges);
+        let (open, axis) = {
+            let (_, p) = bar_under_a_curved_top(turned, &[[0.0, 0.0, 10.0], [8.0, 0.0, 0.0]]);
+            (p[0], p[1])
+        };
+        let r = wall + d;
+        let uprights: Vec<_> = at.iter().map(|&p| edge_at(&bar, p)).collect();
+        blend(&bar, Blend::Round, &uprights, &[r], &[], Corners::Filled).unwrap();
+        let (shelled, notes) = noted_shell(&bar, open, wall, &case);
+        let rounds = if kept { 2 } else { 1 } * edges.len();
+        let want = [13 + rounds, 30 + 3 * rounds, 20 + 2 * rounds];
+        assert_eq!(shelled.counts().unwrap(), want, "{case}");
+        let named = if left { edges.len() } else { 0 };
+        assert_eq!(notes.sharp_inside.len(), named, "{case}: {notes:?}");
+        let mut ends = [0; 2];
+        for c in &notes.sharp_inside {
+            assert!((c.radius - d).abs() < 1e-14, "{case}: {c:?}");
+            assert!((c.least - 8e-5).abs() < 1e-15, "{case}: {c:?}");
+            // the round's own axis is r in from the side x = 8 and from the end
+            let [x, y, z] = c.at.unwrap();
+            let across = if turned { [0.6, 0.8] } else { [1.0, 0.0] };
+            let out = (x - axis[0]) * across[0] + (y - axis[1]) * across[1] + r;
+            let along = r - z.min(20.0 - z);
+            assert!(out > 0.0 && along > 0.0, "{case}: {c:?}");
+            assert!((det::hypot(out, along) - r).abs() < 1e-9, "{case}: {c:?}");
+            ends[usize::from(z > 10.0)] += 1;
+        }
+        let each = [usize::from(left), usize::from(left && edges.len() > 1)];
+        assert_eq!(ends, each, "{case}: {notes:?}");
+    }
+}
+
+/// solidcraft#37994: a closed shell takes no round off its cavity's source either, and names the one
+/// the offset drops. The 60 x 40 x 25 block with one upright rounded `3 + d` as a cavity in one of
+/// 80 x 60 x 45, shelled 3 to the outside and open at its top: the skin round the cavity is the
+/// closed shell of the block, 3 in, beside the outer block's own wall.
+///
+/// Sharp inside, the skin has 13 faces, 27 edges and 18 vertices, and an inside round adds 1, 3 and
+/// 2. It is 60 x 40 x 25 less 54 x 34 x 19 and the two rounds' corners; the outer wall,
+/// 86 x 66 x 48 less 80 x 60 x 45, has 11, 24 and 16.
+#[test]
+fn a_shell_outside_a_cavity_names_a_round_the_offset_drops() {
+    crate::test_corpus::rig_fixes();
+    let corner = |r: f64| (1.0 - PI / 4.0) * r * r;
+    for (d, left, kept) in [(0.0, 0, 0), (1e-5, 1, 0), (5e-5, 0, 1), (1e-4, 0, 1)] {
+        let case = format!("{d} over the wall");
+        let block = make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap();
+        let upright = edge_at(&block, [60.0, 40.0, 12.5]);
+        let r = 3.0 + d;
+        blend(&block, Blend::Round, &[upright], &[r], &[], Corners::Filled).unwrap();
+        let outer = make_box([-10.0; 3], [80.0, 60.0, 45.0]).unwrap();
+        let hollow = crate::boolean::boolean(outer, block, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let (shelled, notes) = noted_shell(&hollow, [30.0, 20.0, 35.0], -3.0, &case);
+        let want = [24 + kept, 51 + 3 * kept, 34 + 2 * kept];
+        assert_eq!(shelled.counts().unwrap(), want, "{case}");
+        let inner = if kept == 1 { d } else { 0.0 };
+        let skin = 60_000.0 - 25.0 * corner(r) - (54.0 * 34.0 - corner(inner)) * 19.0;
+        let (got, want) = (volume(&shelled), skin + 86.0 * 66.0 * 48.0 - 216_000.0);
+        assert!(rel(got, want) < 1e-12, "{case}: {got:.13} want {want:.13}");
+        assert_eq!(notes.sharp_inside.len(), left, "{case}: {notes:?}");
+        for c in &notes.sharp_inside {
+            assert!((c.radius - d).abs() < 1e-14, "{case}: {c:?}");
+            let [x, y, _] = c.at.unwrap();
+            assert!(x > 57.0 && y > 37.0, "{case}: {c:?}");
+        }
+    }
+}
+
+/// solidcraft#37994: two more ways a round stays on the cavity's source. One between a plane and a
+/// cylinder along it is never taken off: half a cylinder of radius 10, 20 high, one upright rounded
+/// `1 + d`, shelled 1, open at its top or closed. And the cavity of a plate with a neck thinner than
+/// two walls is made anew with the neck cut out: [`dumbbell_plate`], the corner of a head rounded
+/// `1.5 + d`, shelled 1.5, open at its top.
+///
+/// Sharp inside, the half cylinder has 8 faces (2 sides, the round, the bottom, the rim, 2 sides and
+/// a bottom inside), 15 edges and 10 vertices, and closed it has a lid outside and in where the open
+/// one has its rim. The plate has 15 outside with its rim, and 5 in each head's pocket; it weighs 6
+/// high over its 208 less the round's corner, less two pockets of 7 x 7 x 4.5.
+#[test]
+fn a_shell_names_a_round_dropped_beside_a_cylinder_or_past_a_neck() {
+    crate::test_corpus::rig_fixes();
+    let d = 1e-5;
+    let named = |notes: &super::ShellNotes, near: [f64; 2], r: f64, case: &str| {
+        let [c] = notes.sharp_inside[..] else {
+            panic!("{case}: {notes:?}");
+        };
+        assert!((c.radius - d).abs() < 1e-14, "{case}: {c:?}");
+        let [x, y, _] = c.at.unwrap();
+        let off = [(x - near[0]).abs(), (y - near[1]).abs()];
+        assert!(off[0] < r && off[1] < r, "{case}: {c:?}");
+    };
+
+    let half = |r: f64| {
+        let rod = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+        let below = make_box([-20.0, -20.0, -10.0], [40.0, 20.0, 40.0]).unwrap();
+        let half = crate::boolean::boolean(rod, below, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let upright = edge_at(&half, [10.0, 0.0, 10.0]);
+        blend(&half, Blend::Round, &[upright], &[r], &[], Corners::Filled).unwrap();
+        half
+    };
+    let (shelled, notes) = noted_shell(&half(1.0 + d), [0.0, 5.0, 20.0], 1.0, "half, open");
+    assert_eq!(shelled.counts().unwrap(), [8, 15, 10], "half, open");
+    named(&notes, [10.0, 0.0], 1.1, "half, open");
+    // the plane and the cylinder meet in a second corner, 4 from the first inside a wall of 4.8:
+    // that one is sharp, and this one keeps its round, a face, 3 edges and 2 vertices more
+    let (shelled, notes) = noted_shell(&half(4.80004), [0.0, 8.0, 20.0], 4.8, "half, kept");
+    assert_eq!(shelled.counts().unwrap(), [9, 18, 12], "half, kept");
+    assert!(notes.sharp_inside.is_empty(), "half, kept: {notes:?}");
+    let half = half(1.0 + d);
+    let (shelled, o) = half.copy_with_order(&order(&half)).unwrap();
+    let notes =
+        super::shell_noted(&shelled, &o, &[], -1.0, Contract::Closed, ShellRules::Usual).unwrap();
+    assert!(shelled.check(crate::CheckLevel::All).unwrap().is_valid());
+    assert_eq!(shelled.counts().unwrap(), [9, 15, 10], "half, closed");
+    named(&notes, [10.0, 0.0], 1.1, "half, closed");
+
+    for (d, kept) in [(1e-5, 0), (5e-5, 1)] {
+        let case = format!("neck, {d} over the wall");
+        let (plate, r) = (dumbbell_plate(), 1.5 + d);
+        let corner = edge_at(&plate, [0.0, 0.0, 3.0]);
+        blend(&plate, Blend::Round, &[corner], &[r], &[], Corners::Filled).unwrap();
+        let (shelled, notes) = noted_shell(&plate, [5.0, 5.0, 6.0], 1.5, &case);
+        let want = [25 + kept, 63 + 3 * kept, 42 + 2 * kept];
+        assert_eq!(shelled.counts().unwrap(), want, "{case}");
+        let cut = |r: f64| (1.0 - PI / 4.0) * r * r;
+        let inner = if kept == 1 { d } else { 0.0 };
+        let want = 6.0 * (208.0 - cut(r)) - 4.5 * (2.0 * 49.0 - cut(inner));
+        assert!(rel(volume(&shelled), want) < 1e-12, "{case}");
+        if kept == 1 {
+            assert!(notes.sharp_inside.is_empty(), "{case}: {notes:?}");
+        } else {
+            named(&notes, [0.0, 0.0], r, &case);
+        }
+    }
+}
+
+/// solidcraft#37994: a corner is named where its own two walls meet, not where the same walls do
+/// elsewhere. The 60 x 40 x 40 block with a notch 15 x 15 and 6 high in one upright, the part of that
+/// upright over the notch rounded `3 + d`, as a closed shell of 3: the round inside is kept, and
+/// under the notch the same two walls meet in a sharp edge.
+///
+/// The notched block has 10 faces, 24 edges and 16 vertices, a round adds 1, 3 and 2, and the hollow
+/// has as many as the outside. In the hollow the notch is 15 x 15 and 12 high, 11 under its top.
+#[test]
+fn a_shell_does_not_name_a_round_kept_above_a_sharp_corner_of_the_same_walls() {
+    crate::test_corpus::rig_fixes();
+    let corner = |r: f64| (1.0 - PI / 4.0) * r * r;
+    for d in [5e-5, 1e-4] {
+        let case = format!("{d} over the wall");
+        let block = make_box([0.0; 3], [60.0, 40.0, 40.0]).unwrap();
+        let notch = make_box([45.0, 25.0, 17.0], [20.0, 20.0, 6.0]).unwrap();
+        let block = crate::boolean::boolean(block, notch, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let upright = edge_at(&block, [60.0, 40.0, 32.0]);
+        let r = 3.0 + d;
+        blend(&block, Blend::Round, &[upright], &[r], &[], Corners::Filled).unwrap();
+        let (shelled, o) = block.copy_with_order(&order(&block)).unwrap();
+        let notes =
+            super::shell_noted(&shelled, &o, &[], -3.0, Contract::Closed, ShellRules::Usual)
+                .unwrap();
+        assert!(shelled.check(crate::CheckLevel::All).unwrap().is_valid());
+        assert_eq!(shelled.counts().unwrap(), [22, 54, 36], "{case}");
+        let outside = 96_000.0 - 1350.0 - 17.0 * corner(r);
+        let hollow = 54.0 * 34.0 * 34.0 - 2700.0 - 11.0 * corner(d);
+        let (got, want) = (volume(&shelled), outside - hollow);
+        assert!(rel(got, want) < 1e-12, "{case}: {got:.13} want {want:.13}");
+        assert!(notes.sharp_inside.is_empty(), "{case}: {notes:?}");
+    }
+}
+
 /// A boss of [`footed_boss`]: its outline, counter-clockwise, and which of its corners are
 /// rounded.
 struct Boss {
@@ -28661,6 +28906,38 @@ fn crossed_cylinders_shell_past_the_wall_where_their_edge_dips_below_the_open_fa
         );
         // one shell: the outer wall and the cavity's meet at the opening
         assert_eq!(body.to_record().unwrap().0.shells.len(), 1, "wall {t}");
+    }
+}
+
+/// solidcraft#37994: nor does a cavity made on each side of the open plane take a round off.
+/// [`crossed_cut_and_join_cylinders`], its upright at (27.5, 57.5) rounded `0.3 + d`, shelled 0.3:
+/// the round inside is dropped up to 0.00002 and named, and kept at 0.00005. The round is 10 high,
+/// its inside 0.3 less, and each adds a face, 3 edges and 2 vertices to the shell of
+/// [`crossed_cylinders_shell_past_the_wall_where_their_edge_dips_below_the_open_face`].
+#[test]
+fn a_shell_names_a_round_dropped_from_a_cavity_cut_at_the_open_plane() {
+    all_fixes();
+    let corner = |r: f64| (1.0 - PI / 4.0) * r * r;
+    let t = 0.3;
+    for (d, rounds) in [(1e-5, 1), (2e-5, 1), (5e-5, 2)] {
+        let case = format!("{d} over the wall");
+        let (body, ..) = crossed_cut_and_join_cylinders();
+        let upright = edge_at(&body, [27.5, 57.5, 5.0]);
+        let r = t + d;
+        blend(&body, Blend::Round, &[upright], &[r], &[], Corners::Filled).unwrap();
+        let inner = if rounds == 2 { corner(d) } else { 0.0 };
+        let want = volume(&body) - volume(&crossed_cylinders_cavity(t)) + (10.0 - t) * inner;
+        let (shelled, notes) = noted_shell(&body, [5.0, 50.0, 0.0], t, &case);
+        let counts = [34 + rounds, 87 + 3 * rounds, 57 + 2 * rounds];
+        assert_eq!(shelled.counts().unwrap(), counts, "{case}");
+        let got = volume(&shelled);
+        assert!(rel(got, want) < 1e-9, "{case}: {got} against {want}");
+        assert_eq!(notes.sharp_inside.len(), 2 - rounds, "{case}: {notes:?}");
+        for c in &notes.sharp_inside {
+            assert!((c.radius - d).abs() < 1e-14, "{case}: {c:?}");
+            let [x, y, _] = c.at.unwrap();
+            assert!(x > 27.5 - r && y > 57.5 - r, "{case}: {c:?}");
+        }
     }
 }
 
