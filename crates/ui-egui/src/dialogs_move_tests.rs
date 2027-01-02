@@ -3495,6 +3495,112 @@ fn editing_a_placed_body_move_preserves_its_world_transform() {
     assert!(before.min.dist(after.min) < 1e-6 && before.max.dist(after.max) < 1e-6, "{before:?} -> {after:?}");
 }
 
+/// A part of a round and a flat body placed four times, one placement turned, with a parameter for
+/// its width. Nothing has asked for a body's mesh or box yet.
+fn placed_four_times() -> SolveApp {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("parameters.add", &json!({"name": "width", "expression": "20 mm"})).unwrap();
+    let part = s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap()["occurrence"].clone();
+    s.execute("solid.box", &json!({"length": "width", "width": 10, "height": 8, "corner": [3, 0, 0], "body_name": "Flat"})).unwrap();
+    s.execute("solid.cylinder", &json!({"radius": 4, "height": 30, "base": [50, 5, 2], "operation": "new", "body_name": "Round"})).unwrap();
+    s.execute("component.activate", &json!({"component": 0})).unwrap();
+    for i in 1..4 {
+        let copy = json!({"occurrence": part, "translate": [0, 40 * i, 0], "axis": [1, 2, 3], "angle": format!("{} deg", 35 * (i / 3))});
+        s.execute("occurrence.copy", &copy).unwrap();
+    }
+    SolveApp::new(s, Services::default())
+}
+
+/// The Move window with every body of the design picked.
+fn all_picked(app: &SolveApp, editing: Option<u64>) -> Dialog {
+    let mut d = match editing {
+        Some(id) => crate::dialogs::for_feature(app, id, None).unwrap(),
+        None => move_dialog(0),
+    };
+    d.inputs[0].items = crate::open_meshing::session_world(&app.session).bodies.iter().map(|b| body(&b.name)).collect();
+    d
+}
+
+/// #46641: the window's handle stands at the middle of the picked bodies, asked at every frame. A
+/// body's points are gone through once, its box is kept, and a placed copy gets no mesh of its own.
+#[test]
+fn the_points_of_a_picked_body_are_gone_through_once() {
+    let app = placed_four_times();
+    let d = all_picked(&app, None);
+    let world = crate::open_meshing::session_world(&app.session);
+    let kept = || world.bodies.iter().filter(|b| b.mesh_bounds_made()).count();
+    let copies = || world.bodies.iter().filter(|b| b.placed_definition().is_some() && b.cached_mesh().is_some()).count();
+    assert_eq!((world.bodies.len(), kept(), copies()), (8, 0, 0));
+    let centre = bodies_center(&app, &d).unwrap();
+    assert_eq!((kept(), copies()), (8, 0), "each box is kept, and no placed mesh is made for it");
+    assert_eq!(bodies_center(&app, &d), Some(centre));
+    assert!(std::sync::Arc::ptr_eq(&world, &crate::open_meshing::session_world(&app.session)), "the next frame reads the same bodies");
+
+    // An edited move reads the bodies as they were before it.
+    let mut app = placed_four_times();
+    app.run("solid.move", json!({"bodies": ["Flat"], "translate": [0, 0, 7]})).unwrap();
+    let moved = app.session.doc.features.last().unwrap().id;
+    let d = all_picked(&app, Some(moved));
+    let before = app.session.model.state_before(moved);
+    let kept = || before.bodies.iter().filter(|b| b.mesh_bounds_made()).count();
+    assert_eq!((before.bodies.len(), kept()), (2, 0));
+    assert!(bodies_center(&app, &d).is_some());
+    assert_eq!(kept(), 2);
+
+    // Keep Axes With Body looks for the poles through the picked bodies.
+    let app = placed_four_times();
+    let world = crate::open_meshing::session_world(&app.session);
+    let names: Vec<String> = world.bodies.iter().map(|b| b.name.clone()).collect();
+    assert!(world.bodies.iter().all(|b| !b.mesh_bounds_made()));
+    assert!(axes_through(&app, None, &names).is_empty());
+    assert!(world.bodies.iter().all(|b| b.mesh_bounds_made()));
+}
+
+/// #46641: the handle stands at the middle of the bodies' meshes as they are now, after everything
+/// that moves, resizes or replaces them.
+#[test]
+fn the_handle_follows_the_picked_bodies_after_every_change() {
+    let mut app = placed_four_times();
+    let mut seen = Vec::new();
+    let mut check = |app: &SolveApp, step: &str| {
+        // First from the kept boxes, then from the meshes.
+        let centre = bodies_center(app, &all_picked(app, None)).unwrap();
+        let world = crate::open_meshing::session_world(&app.session);
+        let meshes = world.bodies.iter().fold(Aabb3::EMPTY, |all, b| all.union(&b.mesh().bounds()));
+        assert_eq!(centre, meshes.center(), "{step}");
+        seen.push((step.to_owned(), centre));
+    };
+    check(&app, "placed");
+    let second = app.session.doc.occurrences[1].id;
+    app.run("occurrence.move", json!({"occurrence": second, "translate": [0, 0, 90], "capture": false})).unwrap();
+    check(&app, "a part dragged, its place not captured");
+    app.run("parameters.change", json!({"name": "width", "expression": "150 mm"})).unwrap();
+    check(&app, "a parameter changed");
+    app.run("solid.move", json!({"bodies": ["Round"], "translate": [0, 0, -60]})).unwrap();
+    check(&app, "a body moved");
+    let moved = app.session.doc.features.last().unwrap().id;
+    let d = all_picked(&app, Some(moved));
+    let source = app.session.model.state_before(moved);
+    let mut corners = Aabb3::EMPTY;
+    for (_, name, _, _, m) in app.session.doc.body_frames_with_source(&source) {
+        let b = source.body(&name).unwrap().mesh().bounds();
+        for (x, y, z) in [0, 1, 2, 3, 4, 5, 6, 7].map(|i| (i & 1, i >> 1 & 1, i >> 2)) {
+            let pick = |bit: i32, lo: f64, hi: f64| if bit == 0 { lo } else { hi };
+            corners.add(apply_point(&m, Vec3::new(pick(x, b.min.x, b.max.x), pick(y, b.min.y, b.max.y), pick(z, b.min.z, b.max.z))));
+        }
+    }
+    assert_eq!(bodies_center(&app, &d), Some(corners.center()), "the move edited: as before it");
+    app.run("edit.undo", json!({})).unwrap();
+    check(&app, "the move undone");
+    app.run("edit.undo", json!({})).unwrap();
+    check(&app, "the parameter as it was");
+    app.run("edit.redo", json!({})).unwrap();
+    check(&app, "and changed again");
+    for pair in seen.windows(2) {
+        assert_ne!(pair[0].1, pair[1].1, "{} and {}: the change moves the middle", pair[0].0, pair[1].0);
+    }
+}
+
 #[test]
 fn editing_a_copy_of_a_turned_instance_keeps_its_captured_frame() {
     let mut s = solidcraft_engine_app::session();
