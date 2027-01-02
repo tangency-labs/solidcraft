@@ -140,18 +140,21 @@ impl BodyEdges {
 
 /// The point that stands on `b` for the edge `hit`, found by its name for a pick at `near`: the hit's
 /// own, but never a corner of that edge. A change can leave the old point where two edges meet, and
-/// there it picks either (#38231), so the edge's middle stands for it.
-pub(crate) fn off_corners(b: &ModelBody, hit: &EdgeHit, near: Vec3) -> Vec3 {
+/// there it picks either (#38231), so the edge's middle stands for it. An edge between two faces gets
+/// its middle only with `between_faces` (#45351).
+pub(crate) fn off_corners(b: &ModelBody, hit: &EdgeHit, near: Vec3, between_faces: bool) -> Vec3 {
     let topology = b.body.topology();
-    // Only a free edge: at a seam's end the point stands for the free edge it meets there.
+    // Not a seam, whose uses are all on one face: at its end the point stands for the free edge it
+    // meets there.
     let free = topology.edge_uses(hit.edge).into_iter().flatten().count() == 1;
+    let own = free || (between_faces && topology.edge_faces(hit.edge).len() > 1);
     // A closed edge's ends are its seam, which no other edge of it meets.
     let open = || {
         let ends = topology.edge_vertices(hit.edge);
         ends.and_then(|[first, last]| Some(b.body.vertex_point(first as usize)?.dist(b.body.vertex_point(last as usize)?)))
             .is_some_and(|apart| apart > pick_reach(b))
     };
-    if hit.on_point && free && open() && !clear_of_ends(b, hit.edge, near) {
+    if hit.on_point && own && open() && !clear_of_ends(b, hit.edge, near) {
         return LookupEdges::of(b).middle(hit.edge).unwrap_or(hit.point);
     }
     hit.point
@@ -3098,7 +3101,8 @@ fn locate_face_with(st: &ModelState, name: &str, p: Vec3, round: bool) -> Option
             .or_else(|| numbered_rib_face(st, name, p, false))
             .or_else(|| only_face_of_numbered_feature(st, name, p))
             .or_else(|| recover_positional_face(st, name, p))
-            .or_else(|| face_of_combine(st, name, p)),
+            .or_else(|| face_of_combine(st, name, p))
+            .or_else(|| crate::split_since::face(st, name, p)),
         Err(Miss::Several) => None,
     }
 }
@@ -4466,6 +4470,8 @@ fn split_face_piece(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
 /// split into two or more pieces on `body`) that `p` lies on, else the nearest of them when they
 /// are flat and on one plane; the face and the point on it. A joint on a linked part's face that a
 /// cut in that part splits stands on the piece holding its origin, or on the face's plane (#32313).
+/// On a round wall cut along its axis, where the cut took the point, it stands on the nearest piece
+/// ([`one_round_wall`]).
 pub(crate) fn split_face_piece_on(body: &ModelBody, name: &str, p: Vec3) -> Option<(usize, Vec3)> {
     if !p.is_finite() {
         return None;
@@ -4474,7 +4480,31 @@ pub(crate) fn split_face_piece_on(body: &ModelBody, name: &str, p: Vec3) -> Opti
     if pieces.is_empty() {
         return None;
     }
-    piece_for_point(body, pieces, p).map(|(face, point, _)| (face, point))
+    if let Some((face, point, _)) = piece_for_point(body, pieces.clone(), p) {
+        return Some((face, point));
+    }
+    if !one_round_wall(body, &pieces) {
+        return None;
+    }
+    let face = nearest_piece(body, &pieces, p)?;
+    let point = body.body.closest_to_point(&[face], &[], p.into()).ok().flatten()?.to.into();
+    Some((face, point))
+}
+
+/// Whether `pieces` (faces of `b`) are one cylinder cut along its axis (a keyway, a slot): of one
+/// radius, all between the same two ends. Any of them then gives the same axis and the same ends.
+/// Pieces of a wall a groove runs round end at other heights, so none of them stands for the others.
+fn one_round_wall(b: &ModelBody, pieces: &[usize]) -> bool {
+    let tolerance = (b.body.size() * 1e-9).max(1e-6);
+    let wall = |&face: &usize| {
+        let c = solidcraft_kernel::cylinder_between_rims(&b.body, face)?;
+        Some((c.axis_point + c.axis * c.start, c.axis_point + c.axis * c.end, c.radius))
+    };
+    let Some((start, end, radius)) = pieces.first().and_then(wall) else { return false };
+    let near = |p: Vec3, q: Vec3| p.dist(q) <= tolerance;
+    pieces.iter().all(|face| {
+        wall(face).is_some_and(|(s, e, r)| (r - radius).abs() <= tolerance && ((near(s, start) && near(e, end)) || (near(s, end) && near(e, start))))
+    })
 }
 
 /// The faces of `body` that are pieces of the face named `name` (the whole face's name), when
@@ -6778,7 +6808,7 @@ mod tests {
         ] {
             let body = on.map(|on: &str| crate::BodyName(on.into()));
             let pick = GeoRef::Face { at: Vec3::new(at, 0.0, 10.0), name: Some(format!("F1:face:{wall}")), body };
-            let (origin, _) = measured_axis(&doc, st, &pick).unwrap();
+            let (origin, _) = measured_axis(&doc, st, &pick, false).unwrap();
             assert!((origin.x - x).abs() < 1e-9, "{on:?} at {at}: {origin}");
         }
         assert!(one.bodies.iter().chain(&two.bodies).all(|b| b.cached_mesh().is_none()), "a body was meshed");
@@ -6812,7 +6842,7 @@ mod tests {
         let doc = crate::Document::new("Pins");
         let axis = |st: &ModelState, name: &str, x: f64, on: Option<&str>| {
             let body = on.map(|on| crate::BodyName(on.into()));
-            measured_axis(&doc, st, &GeoRef::Face { at: Vec3::new(x, 0.0, 10.0), name: Some(name.into()), body })
+            measured_axis(&doc, st, &GeoRef::Face { at: Vec3::new(x, 0.0, 10.0), name: Some(name.into()), body }, false)
         };
         let saved = "F1:side#[F5:side:l1,F5:side:l2]";
         for (st, x, on, want) in [
@@ -6864,7 +6894,7 @@ mod tests {
         let axis = |second: f64, x: f64, on: Option<&str>| {
             let st = ModelState::default().with_bodies(vec![pin("Pin", 0.0), pin("Pin (Pin:2)", second)]);
             let body = on.map(|on| crate::BodyName(on.into()));
-            measured_axis(&doc, &st, &GeoRef::Face { at: Vec3::new(x, 0.0, 10.0), name: Some("F1:side#1".into()), body })
+            measured_axis(&doc, &st, &GeoRef::Face { at: Vec3::new(x, 0.0, 10.0), name: Some("F1:side#1".into()), body }, false)
         };
         for (second, x, on, want) in [
             (10.005, 5.0, None, 0.0),
@@ -6891,9 +6921,9 @@ mod tests {
         let bodies = [ModelBody::new("Block".into(), block, 1), ModelBody::new("Pin".into(), pin, 2)];
         let doc = crate::Document::new("Block and pin");
         for order in [[0, 1], [1, 0]] {
-            let st = ModelState::default().with_bodies(order.map(|i| bodies[i].clone()).into());
+            let st = ModelState::default().with_bodies(Vec::from(order.map(|i| bodies[i].clone())));
             let pick = GeoRef::Face { at: Vec3::new(40.01, 20.0, 5.0), name: None, body: None };
-            let (origin, _) = measured_axis(&doc, &st, &pick).unwrap();
+            let (origin, _) = measured_axis(&doc, &st, &pick, false).unwrap();
             assert!((origin.x - 45.01).abs() < 1e-9 && (origin.y - 20.0).abs() < 1e-9, "{order:?}: {origin}");
         }
     }

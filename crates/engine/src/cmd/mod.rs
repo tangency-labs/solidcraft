@@ -62,6 +62,7 @@ pub(crate) mod annotation_check;
 pub(crate) mod annotation_coverage;
 pub(crate) mod annotation_mode;
 pub(crate) mod annotation_query;
+pub(crate) mod annotation_rebind;
 mod annotation_review;
 pub(crate) mod annotation_rules;
 mod annotation_sketch;
@@ -91,7 +92,7 @@ pub(crate) use clipboard_foreign::length_with_unit;
 pub(crate) use component::inertia_about::{AboutForm, about_form};
 pub use component::matrix::axis_angle as placement_axis_angle;
 pub(crate) use component::mirror::{MirrorAs, follow as follow_mirrors, mirror_as_form, mirror_symmetry_form};
-pub(crate) use selection::{edge_picks, follow_edge_picks};
+pub(crate) use selection::{follow_picks, shape_picks};
 pub(crate) mod component_clone;
 mod component_clone_assembly;
 mod component_select;
@@ -160,6 +161,8 @@ mod living_hinge;
 mod loft_handles;
 mod tab_slot;
 mod terminals;
+mod thicken_faces;
+pub(crate) use thicken_faces::{MAX_FACES, face_picks};
 mod thread_engagement;
 pub use annotation::PlaneNow;
 pub use annotation::plane_now as annotation_plane_now;
@@ -269,6 +272,7 @@ pub(crate) use features::sketch_key;
 pub(crate) use features::sketch_profiles as feature_sketch_profiles;
 #[doc(hidden)]
 pub use features::sweep_orientation;
+pub(crate) use features::take_plastic_rule;
 pub(crate) use features::transform_face_motion;
 pub(crate) use features::{rail_curves_form, rail_fit_form};
 pub(crate) use features_more::MAX_SKETCH_ID;
@@ -495,7 +499,7 @@ pub(crate) use render::render_cancel_params;
 pub(crate) use render::render_form_refusal;
 pub(crate) use render::render_saved_job_refusal;
 pub(crate) use render::render_started;
-pub(crate) use render_ui::{saved_batch_rows, shared_batch_request};
+pub(crate) use render_ui::{BatchTarget, batch_count, batch_inputs, saved_batch_rows};
 mod render_ui;
 #[cfg(test)]
 mod save_refresh_tests;
@@ -538,6 +542,7 @@ mod sketch;
 pub(crate) use sketch::CORNER_MUST;
 pub(crate) use sketch::PLANE_REF_FORMS;
 pub use sketch::SNAP_PREFIXES;
+pub use sketch::TANGENT_TWO_LINES;
 pub(crate) use sketch::author_path_for_rebind;
 pub(crate) use sketch::conflict_probe;
 pub(crate) use sketch::created as sketch_created;
@@ -595,6 +600,7 @@ mod solid_sweep;
 mod split_files;
 pub(crate) mod split_picks;
 pub mod state;
+pub(crate) mod step_material;
 mod surface;
 mod surface_analysis;
 pub use surface_analysis::ThicknessJob;
@@ -1230,6 +1236,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(annotation_check::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
     v.extend(annotation_query::COMMANDS.iter());
+    v.extend(annotation_rebind::COMMANDS.iter());
     v.extend(annotation_review::COMMANDS.iter());
     v.extend(annotation_zone::COMMANDS.iter());
     v.extend(annotation_zone_check::COMMANDS.iter());
@@ -1438,6 +1445,16 @@ pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
         }
     }
     row[b.len()]
+}
+
+/// An optional true/false under `key`: `default` when absent or null; any other value (such as
+/// the string "false") is refused rather than read as absent, so it cannot flip to the default.
+pub(crate) fn optional_flag(p: &Value, key: &str, default: bool, cmd: &str) -> Result<bool> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(crate::params::bad(cmd, format!("`{key}` must be true or false"))),
+    }
 }
 
 pub(super) fn alignment_param(p: &Value, key: &str, cmd: &str) -> Result<solidcraft_sketch::PatternAlignment> {

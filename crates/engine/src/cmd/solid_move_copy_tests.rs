@@ -2205,3 +2205,26 @@ fn a_copy_turned_about_an_edge_stays_when_the_edge_goes_to_another_component() {
         assert_copy_at(&s, &copy, [x.map(|x| x + 10.0), y, z], "then the post moved");
     }
 }
+
+/// A Move that gives no `translate`, `angle` or `matrix` (`from` and `to` are not parameters) was
+/// accepted and moved nothing without a word. It is still accepted, and says so.
+#[test]
+fn a_move_that_gives_no_movement_says_nothing_moved() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "B"}));
+    for p in [json!({"bodies": ["B"], "from": [0, 0, 0], "to": [50, 0, 0]}), json!({"bodies": ["B"], "axis": [0, 0, 1]})] {
+        let reply = run(&mut s, "solid.move", p.clone());
+        let warning = reply["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("nothing moved: the call gives no `translate`, `angle` or `matrix`"), "{p}: {reply}");
+    }
+    for p in [
+        json!({"bodies": ["B"], "translate": [5, 0, 0]}),
+        json!({"bodies": ["B"], "translate": [0, 0, 0]}),
+        json!({"bodies": ["B"], "angle": "90 deg"}),
+        json!({"bodies": ["B"], "matrix": [[1, 0, 0, 2], [0, 1, 0, 0], [0, 0, 1, 0]]}),
+        json!({"bodies": ["B"], "copy": true}),
+    ] {
+        let reply = run(&mut s, "solid.move", p.clone());
+        assert!(!reply["warning"].as_str().unwrap_or_default().contains("nothing moved"), "{p}: {reply}");
+    }
+}
