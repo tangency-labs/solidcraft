@@ -87,6 +87,7 @@ fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &V
     } else {
         craft_plugin::prepare_input(&declared.input_schema, options)?
     };
+    let prepared = super::run_options(&prepared);
     let options = &prepared;
     let mut warnings = Vec::new();
     if exporter.needs_plugin_data {
