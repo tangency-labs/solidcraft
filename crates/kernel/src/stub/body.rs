@@ -673,6 +673,14 @@ impl Body {
         refused("the area of a face")
     }
 
+    /// The area of face `face_index`, for work that may be told to stop.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn face_area_until_stopped(&self, _face_index: usize) -> Result<Option<f64>> {
+        refused("the area of a face")
+    }
+
     /// The area of face `face_index` and its centroid.
     ///
     /// # Errors
@@ -3364,6 +3372,7 @@ mod tests {
             limit: crate::ExtendLimit::UpToBody(&body),
             neighbours: false,
             angle: 0.0,
+            face: None,
         };
         assert!(crate::extend_surface_growing_target(&body, &[], &opts).is_err());
         assert!(crate::query::FaceSurface::of_body(&body, 0).is_err());

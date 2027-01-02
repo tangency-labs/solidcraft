@@ -739,6 +739,17 @@ fn follow_drawings(
 /// name (`Feature::name_kept_by`) names the body's feature and its faces as the history that now builds
 /// the body does. `s` is the design before. One at a time: a later one may be on a piece of an earlier.
 fn rename_kept_pieces(next: &mut Session, s: &Session, ids: &BTreeSet<u64>) {
+    // An Unstitch names its pieces by the faces' names of before: it counts them, as they are all there
+    // under the names stored in their order, until the edit ends and stores today's (#46046).
+    let unstitched: Vec<u64> = next.doc.features.iter().filter(|f| !ids.contains(&f.id) && !f.pieces_by_face.is_empty()).map(|f| f.id).collect();
+    for id in &unstitched {
+        if let Some(f) = next.doc_mut().feature_mut(*id) {
+            f.pieces_by_face.clear();
+        }
+    }
+    if !unstitched.is_empty() {
+        next.refresh();
+    }
     let recorded = |f: &&solidcraft_doc::Feature| !ids.contains(&f.id) && f.name_kept_by.as_ref().is_some_and(|record| !record.is_empty());
     let features: Vec<u64> = next.doc.features.iter().filter(recorded).map(|f| f.id).collect();
     for id in features {
@@ -6787,7 +6798,7 @@ mod tests {
         let names = ["A", "B", "C"];
         let (one, two) = (boxes(&names), boxes(&names));
         let (was, now) = (one.model.state(), two.model.state());
-        let (was, mut now): (Vec<ModelBody>, Vec<ModelBody>) = (was.bodies.clone(), now.bodies.clone());
+        let (was, mut now): (Vec<ModelBody>, Vec<ModelBody>) = (was.bodies.to_vec(), now.bodies.to_vec());
         assert!(!was[0].body.same(&now[0].body) && same_record(&was[0].body, &now[0].body));
         fn refs(v: &[ModelBody]) -> Vec<&ModelBody> {
             v.iter().collect()
@@ -6819,7 +6830,7 @@ mod tests {
         };
         let (one, two, more) = (row(70), row(70), row(72));
         let (was, now, more) = (one.model.state(), two.model.state(), more.model.state());
-        let (was, mut now): (Vec<ModelBody>, Vec<ModelBody>) = (was.bodies.clone(), now.bodies.clone());
+        let (was, mut now): (Vec<ModelBody>, Vec<ModelBody>) = (was.bodies.to_vec(), now.bodies.to_vec());
         fn refs(v: &[ModelBody]) -> Vec<&ModelBody> {
             v.iter().collect()
         }
