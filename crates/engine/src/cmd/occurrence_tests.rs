@@ -839,6 +839,355 @@ fn a_welded_part_still_goes_with_the_one_a_joint_lets_move() {
     assert_at(&s, "Rib:1", [7.0, 5.0, 30.0], "dragged");
 }
 
+/// What later work on a design must leave where it is: two parameters, undo and redo, a new part, and the design
+/// saved, opened and given another parameter. The last session.
+fn worked_on(mut s: Session, why: &str) -> Session {
+    let before = placements(&s);
+    let same = |s: &Session, step: &str| {
+        for (name, to) in &before {
+            let at = s.doc.occurrences.iter().find(|o| &o.name == name).unwrap().transform;
+            same_place(at, *to, &format!("{why}, {step}: {name}"));
+        }
+    };
+    for name in ["later", "later_still"] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": "1 mm"}));
+        same(&s, name);
+    }
+    for _ in 0..2 {
+        run(&mut s, "edit.undo", json!({}));
+        same(&s, "undone");
+        run(&mut s, "edit.redo", json!({}));
+        same(&s, "redone");
+    }
+    created(&mut s, "New");
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [900, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    same(&s, "a new part");
+    for time in ["opened", "opened again"] {
+        s = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+        same(&s, time);
+        run(&mut s, "parameters.add", json!({"name": time.replace(' ', "_"), "expression": "1 mm"}));
+        same(&s, &format!("{time}, a parameter"));
+    }
+    s
+}
+
+/// A driven joint whose value is captured holds the part welded to the driven one with it, through everything
+/// done afterwards (#45977): each time the timeline was worked out again the welded part went the captured
+/// amount further. As with a rigid joint in place of the weld, and with nothing captured.
+#[test]
+fn a_captured_drive_keeps_a_welded_part_with_the_driven_one() {
+    let turn = |deg: f64| {
+        let (sin, cos) = cad_geom::det::sin_cos(deg.to_radians());
+        [[cos, sin, 0.0, 0.0], [-sin, cos, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+    };
+    let lift = |z: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, z, 1.0]];
+    let drives =
+        [("slider", [json!(20), json!(35)], [lift(20.0), lift(35.0)]), ("revolute", [json!("30 deg"), json!("-50 deg")], [turn(30.0), turn(-50.0)])];
+    for (joint, values, places) in drives {
+        for (bar_in, rib_in) in [(None, None), (None, Some("Frame")), (Some("Frame"), None)] {
+            for (hold, capture) in [("weld", true), ("weld", false), ("rigid", true)] {
+                let why = format!("{joint}, bar in {bar_in:?}, rib in {rib_in:?}, {hold}, captured {capture}");
+                let mut s = a_part_welded_to_a_jointed_one(joint, bar_in, rib_in);
+                if hold == "rigid" {
+                    run(&mut s, "edit.undo", json!({}));
+                    assert!(s.doc.welds.is_empty());
+                    let at = json!({"occurrence": "Bar:1", "point": [35, -3, 8], "z": [0, 0, 1]});
+                    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "Bar:1", "b": "Rib:1", "at": at, "name": "Held"}));
+                }
+                // Captured a second time, the drive starts from the first one.
+                for (value, place) in values.iter().zip(places) {
+                    run(&mut s, "joint.drive", json!({"joint": "Joint", "value": value}));
+                    if capture {
+                        run(&mut s, "component.capture_position", json!({}));
+                    }
+                    s = worked_on(s, &why);
+                    for part in ["Bar:1", "Rib:1"] {
+                        same_place(
+                            solidcraft_doc::joints::occurrence_world(&s.doc, occurrence_id(&s, part)),
+                            place,
+                            &format!("{why}: {part} at {value}"),
+                        );
+                    }
+                    run(&mut s, "component.delete", json!({"component": "New"}));
+                    for name in ["later", "later_still", "opened", "opened_again"] {
+                        run(&mut s, "parameters.delete", json!({"name": name}));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The welded part's own captured move stays its own: made before or after the captured drive, the weld holds
+/// the part that much off and the joint takes both (#45977). A move of the jointed part that the joint refuses
+/// changes neither.
+#[test]
+fn a_welded_part_moved_by_itself_keeps_its_move_beside_a_captured_drive() {
+    let step = |s: &mut Session, step: &str| match step {
+        "rib moved" => drop(run(s, "occurrence.move", json!({"occurrence": "Rib:1", "translate": [0, 0, 7]}))),
+        "driven" => drop(run(s, "joint.drive", json!({"joint": "Joint", "value": 20}))),
+        "captured" => drop(run(s, "component.capture_position", json!({}))),
+        "refused" => {
+            let reply = run(s, "occurrence.move", json!({"occurrence": "Bar:1", "translate": [9, 0, 0]}));
+            assert_eq!(reply["reverted"], true, "{reply}");
+        }
+        other => panic!("{other}"),
+    };
+    for (steps, rib) in [
+        (&["rib moved", "driven", "captured"][..], 27.0),
+        (&["driven", "captured", "rib moved"], 27.0),
+        (&["driven", "captured", "rib moved", "refused"], 27.0),
+        (&["driven", "captured", "refused"], 20.0),
+    ] {
+        let mut s = a_part_welded_to_a_jointed_one("slider", None, None);
+        for what in steps {
+            step(&mut s, what);
+        }
+        let why = format!("{steps:?}");
+        assert_at(&s, "Bar:1", [0.0, 0.0, 20.0], &why);
+        assert_at(&s, "Rib:1", [0.0, 0.0, rib], &why);
+        s = worked_on(s, &why);
+        // Driven on with nothing captured, both go alike.
+        run(&mut s, "joint.drive", json!({"joint": "Joint", "value": 5}));
+        assert_at(&s, "Bar:1", [0.0, 0.0, 5.0], &why);
+        assert_at(&s, "Rib:1", [0.0, 0.0, rib - 15.0], &why);
+        run(&mut s, "parameters.add", json!({"name": "after", "expression": "1 mm"}));
+        assert_at(&s, "Bar:1", [0.0, 0.0, 5.0], &why);
+        assert_at(&s, "Rib:1", [0.0, 0.0, rib - 15.0], &why);
+    }
+}
+
+/// A capture whose move of the jointed part the joint refuses leaves the welded part where it is, or where the same
+/// capture moved it, and a captured drive then takes both alike.
+#[test]
+fn a_refused_capture_before_a_captured_drive_leaves_the_welded_part_with_it() {
+    for rib in [0.0, 10.0] {
+        let mut s = a_part_welded_to_a_jointed_one("slider", None, None);
+        let mut moves = vec![json!({"occurrence": occurrence_id(&s, "Bar:1"), "translate": ["0 mm", "0 mm", "20 mm"]})];
+        if rib != 0.0 {
+            moves.push(json!({"occurrence": occurrence_id(&s, "Rib:1"), "translate": ["0 mm", "0 mm", rib]}));
+        }
+        run(&mut s, "component.capture_position", json!({"moves": moves}));
+        let why = format!("rib moved {rib}");
+        assert_at(&s, "Bar:1", [0.0; 3], &why);
+        assert_at(&s, "Rib:1", [0.0, 0.0, rib], &why);
+        run(&mut s, "joint.drive", json!({"joint": "Joint", "value": 20}));
+        run(&mut s, "component.capture_position", json!({}));
+        let s = worked_on(s, &why);
+        assert_at(&s, "Bar:1", [0.0, 0.0, 20.0], &why);
+        assert_at(&s, "Rib:1", [0.0, 0.0, 20.0 + rib], &why);
+    }
+}
+
+/// A move nothing refuses is kept and takes the hold of the weld along, and the slider made then drives both parts
+/// from there, captured too (#45977).
+#[test]
+fn a_kept_move_takes_the_hold_of_the_weld_along_under_a_captured_drive() {
+    let mut s = a_part_welded_to_a_jointed_one("slider", None, None);
+    run(&mut s, "joint.delete", json!({"joint": "Joint"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Bar:1", "translate": [0, 0, 20]}));
+    assert_at(&s, "Bar:1", [0.0, 0.0, 20.0], "moved");
+    assert_at(&s, "Rib:1", [0.0; 3], "moved");
+    let at = json!({"occurrence": "Base:1", "point": [0, 0, 0], "z": [0, 0, 1]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": "Base:1", "b": "Bar:1", "at": at, "name": "Joint"}));
+    run(&mut s, "joint.drive", json!({"joint": "Joint", "value": 4}));
+    run(&mut s, "component.capture_position", json!({}));
+    let s = worked_on(s, "a kept move");
+    assert_at(&s, "Bar:1", [0.0, 0.0, 24.0], "driven");
+    assert_at(&s, "Rib:1", [0.0, 0.0, 4.0], "driven");
+}
+
+/// A drive in a design without welds does not go through its parts for the starts that welds carry: a step of a
+/// drag would cost more with each part that does not move. With a weld it does, which shows the count works.
+#[test]
+fn a_drive_without_welds_looks_for_no_welded_starts() {
+    use crate::cmd::joints::solve_counts;
+    let mut s = a_part_welded_to_a_jointed_one("slider", None, None);
+    for welded in [true, false] {
+        if !welded {
+            let weld = s.doc.welds[0].id;
+            run(&mut s, "weld.delete", json!({"id": weld}));
+        }
+        assert_eq!(s.doc.welds.is_empty(), !welded);
+        solve_counts::take_welded();
+        for (value, quiet) in [(5, false), (9, true)] {
+            run(&mut s, "joint.drive", json!({"joint": "Joint", "value": value, "quiet": quiet}));
+            assert_at(&s, "Bar:1", [0.0, 0.0, f64::from(value)], "driven");
+        }
+        assert_eq!(solve_counts::take_welded() > 0, welded, "welded {welded}");
+    }
+}
+
+/// A design saved with the welded part already taken too far (#45977) opens with it where the file has it, and it
+/// stays there; moved back by hand it stays too.
+#[test]
+fn a_design_saved_with_a_welded_part_too_far_off_keeps_it_where_it_is() {
+    let mut s = a_part_welded_to_a_jointed_one("slider", None, None);
+    run(&mut s, "joint.drive", json!({"joint": "Joint", "value": 20}));
+    run(&mut s, "component.capture_position", json!({}));
+    let mut file = (*s.doc).clone();
+    file.occurrences.iter_mut().find(|o| o.name == "Rib:1").unwrap().transform[3][2] = 120.0;
+    let opened = Session::new(solidcraft_doc::format::read(&file.to_json()).unwrap());
+    assert_at(&opened, "Rib:1", [0.0, 0.0, 120.0], "opened");
+    let mut s = worked_on(opened, "saved too far off");
+    assert_at(&s, "Bar:1", [0.0, 0.0, 20.0], "worked on");
+    run(&mut s, "occurrence.move", json!({"occurrence": "Rib:1", "translate": [0, 0, -100]}));
+    assert_at(&s, "Rib:1", [0.0, 0.0, 20.0], "moved back");
+    run(&mut s, "parameters.add", json!({"name": "after", "expression": "1 mm"}));
+    assert_at(&s, "Bar:1", [0.0, 0.0, 20.0], "after");
+    assert_at(&s, "Rib:1", [0.0, 0.0, 20.0], "after");
+}
+
+/// A grounded part of a weldment stays where it is beside a captured drive of a part welded to it, and that
+/// part stays with it (#45977): the joint's value before the capture took the weldment, the grounded part too,
+/// back to where the joint began. As with a rigid joint in place of the weld.
+#[test]
+fn a_grounded_part_of_a_weldment_holds_it_beside_a_captured_drive() {
+    for (bar_in, rib_in) in [(None, None), (None, Some("Frame")), (Some("Frame"), None)] {
+        for part in ["Rib:1", "Bar:1"] {
+            for captured_first in [true, false] {
+                for hold in ["weld", "rigid"] {
+                    let why = format!("bar in {bar_in:?}, rib in {rib_in:?}, {part} grounded, captured first {captured_first}, {hold}");
+                    let mut s = a_part_welded_to_a_jointed_one("slider", bar_in, rib_in);
+                    if hold == "rigid" {
+                        run(&mut s, "edit.undo", json!({}));
+                        let at = json!({"occurrence": "Bar:1", "point": [35, -3, 8], "z": [0, 0, 1]});
+                        run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "Bar:1", "b": "Rib:1", "at": at, "name": "Held"}));
+                    }
+                    let both_at = |s: &Session, z: f64, step: &str| {
+                        for name in ["Bar:1", "Rib:1"] {
+                            assert_at(s, name, [0.0, 0.0, z], &format!("{why}, {step}"));
+                        }
+                    };
+                    let ground = |s: &mut Session, on: bool| run(s, "occurrence.ground", json!({"occurrence": part, "grounded": on}));
+                    run(&mut s, "joint.drive", json!({"joint": "Joint", "value": 20}));
+                    if captured_first {
+                        run(&mut s, "component.capture_position", json!({}));
+                    }
+                    let reply = ground(&mut s, true);
+                    assert_eq!(reply["moved"], json!([]), "{why}");
+                    if !captured_first {
+                        run(&mut s, "component.capture_position", json!({}));
+                    }
+                    both_at(&s, 20.0, "grounded");
+                    s = worked_on(s, &why);
+                    ground(&mut s, false);
+                    both_at(&s, 20.0, "no longer grounded");
+                    run(&mut s, "joint.drive", json!({"joint": "Joint", "value": 30}));
+                    run(&mut s, "component.capture_position", json!({}));
+                    run(&mut s, "parameters.add", json!({"name": "after", "expression": "1 mm"}));
+                    both_at(&s, 30.0, "driven on");
+                }
+            }
+        }
+    }
+}
+
+/// A part whose joint cannot be solved starts from the start recorded for it, and its captured move takes it
+/// from there, in a design with a weld as in one without: whether the weld is on that part or not.
+#[test]
+fn a_captured_move_of_a_part_whose_joint_cannot_be_solved_is_made_once() {
+    for weld in ["on the part", "elsewhere", "none"] {
+        let mut s = a_part_welded_to_a_jointed_one("slider", None, None);
+        if weld != "on the part" {
+            let id = s.doc.welds[0].id;
+            run(&mut s, "weld.delete", json!({"id": id}));
+        }
+        run(&mut s, "joint.delete", json!({"joint": "Joint"}));
+        if weld == "elsewhere" {
+            for (name, z) in [("Foot", 0), ("Post", 5)] {
+                created(&mut s, name);
+                let size = if z == 0 { 40 } else { 10 };
+                let corner = [500 - size / 2, -size / 2, z];
+                run(&mut s, "solid.box", json!({"length": size, "width": size, "height": 5, "corner": corner, "body_name": name}));
+                run(&mut s, "component.activate", json!({"component": 0}));
+            }
+            let world = s.world_state().unwrap();
+            let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+                let body = &world.body(name).unwrap().body;
+                let on = |&f: &usize| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9);
+                json!({"face": p, "body": name, "index": (0..body.face_count()).find(on).unwrap()})
+            };
+            let line = [face("Foot", [0.0, 0.0, 1.0], [500.0, -10.0, 5.0]), face("Post", [0.0, -1.0, 0.0], [500.0, -5.0, 8.0])];
+            run(&mut s, "weld.create", json!({"weld_type": "fillet", "size": {"a": 1}, "picks": {"line": line}}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Spot"}));
+        run(&mut s, "sketch.point", json!({"point": [0, 0], "id": "pt"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let b = json!({"occurrence": "Bar:1", "point": [0, 0, 0], "z": [0, 0, 1], "x": [1, 0, 0]});
+        let a = json!({"occurrence": 0, "sketch": "Spot", "point": "pt"});
+        run(&mut s, "joint.create", json!({"type": "slider", "name": "Slide", "a": a, "b": b, "flip": true}));
+        let bar = occurrence_id(&s, "Bar:1");
+        run(&mut s, "component.capture_position", json!({"moves": [{"occurrence": bar, "translate": ["0 mm", "0 mm", "20 mm"]}]}));
+        run(&mut s, "timeline.suppress", json!({"feature": "Spot", "suppressed": true}));
+        let mut s = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+        assert_at(&s, "Bar:1", [0.0, 0.0, 20.0], &format!("weld {weld}, opened"));
+        for name in ["first", "second"] {
+            run(&mut s, "parameters.add", json!({"name": name, "expression": "1 mm"}));
+            assert_at(&s, "Bar:1", [0.0, 0.0, 20.0], &format!("weld {weld}, {name}"));
+            assert_at(&s, "Rib:1", [0.0; 3], &format!("weld {weld}, {name}"));
+        }
+    }
+}
+
+/// A configuration whose row turns a conflicting joint on is refused when asked to be, with a part welded to
+/// the driven one and the drive captured too: the joints are then solved before the timeline is worked out.
+#[test]
+fn a_row_that_turns_a_conflicting_joint_on_is_refused_beside_a_weld_and_a_captured_drive() {
+    for weld in [true, false] {
+        let mut s = a_part_welded_to_a_jointed_one("slider", None, None);
+        if !weld {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        let at = json!({"occurrence": "Base:1", "point": [0, 0, 0], "z": [0, 0, 1]});
+        run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "Base:1", "b": "Bar:1", "at": at, "name": "Stop"}));
+        run(&mut s, "joint.edit", json!({"joint": "Stop", "suppressed": true}));
+        run(&mut s, "joint.edit", json!({"joint": "Stop", "angle": "30 deg"}));
+        run(&mut s, "joint.drive", json!({"joint": "Joint", "value": 20}));
+        run(&mut s, "component.capture_position", json!({}));
+        run(&mut s, "timeline.group", json!({"name": "Stops", "joints": ["Stop"]}));
+        run(&mut s, "config.configure", json!({"folders": ["Stops"]}));
+        run(&mut s, "config.row", json!({"name": "Stopped", "values": {"Stops": false}}));
+        let before = placements(&s);
+        let err = s.execute("config.activate", &json!({"row": "Stopped", "refuse_failures": true})).map(drop).unwrap_err().to_string();
+        assert!(err.contains("would break assembly joints") && err.contains("Stop"), "weld {weld}: {err}");
+        assert_eq!(s.doc.configs.active.as_deref(), Some("Default"), "weld {weld}");
+        assert_eq!(placements(&s), before, "weld {weld}");
+    }
+}
+
+/// A design an earlier build saved, with the recorded start of a welded part where the joint began, is shown from
+/// its saved model without evaluating anything (#45977). Opened, that start goes with the joint, and the parts
+/// stay where the file has them either way.
+#[test]
+fn a_saved_model_with_the_old_start_of_a_welded_part_is_shown_without_evaluating() {
+    let mut s = a_part_welded_to_a_jointed_one("slider", None, None);
+    let rib = occurrence_id(&s, "Rib:1");
+    run(&mut s, "component.capture_position", json!({"moves": [{"occurrence": rib, "translate": ["0 mm", "0 mm", "7 mm"]}]}));
+    run(&mut s, "joint.drive", json!({"joint": "Joint", "value": 20}));
+    run(&mut s, "component.capture_position", json!({}));
+    let mut file = (*s.doc).clone();
+    let start = file.occurrences.iter_mut().find(|o| o.id == rib).unwrap().base_transform.as_mut().unwrap();
+    assert_eq!(start[3][2], 20.0);
+    start[3][2] = 0.0;
+    let mut model = solidcraft_doc::Model::default();
+    model.evaluate(&file);
+    let saved = model.saved(&file).expect("the model is saved");
+    let shown = [
+        ("provisional_from", Session::provisional_from(file.clone(), &saved).expect("shown")),
+        ("provisional_showing", Session::provisional_showing(file.clone(), &saved).expect("shown")),
+        ("opened", Session::new(file)),
+    ];
+    for (how, shown) in shown {
+        if shown.provisional {
+            assert_eq!(shown.model.last_recomputed, 0, "{how}: nothing is evaluated to show the saved model");
+        }
+        assert_at(&shown, "Rib:1", [0.0, 0.0, 27.0], how);
+        assert_at(&shown, "Bar:1", [0.0, 0.0, 20.0], how);
+    }
+}
+
 /// A copy of a placement is marked as its source is: a body hidden, locked or drawn see-through
 /// under the source is so under the copy (#25107 did the hide only).
 #[test]

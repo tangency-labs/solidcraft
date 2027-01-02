@@ -3668,8 +3668,7 @@ impl Session {
         if doc.with_settled_sheet_picks(&model).is_some() || doc.with_sheet_bodies(&model).is_some_and(|(_, names)| names) {
             return None;
         }
-        let mut session = Session { linked_bodies, ..Self::with_model(doc, visibility, model) };
-        session.provisional = true;
+        let mut session = Session { linked_bodies, ..Self::showing_model(doc, visibility, model, true) };
         session.read_only = true;
         Some(session)
     }
@@ -3728,6 +3727,11 @@ impl Session {
     /// by its pick, has those settled first ([`Self::with_sheet_choices`]), and one from before
     /// patterns kept their copies' places stores them, before a count changes ([`Self::keep_copy_places`]).
     pub(crate) fn with_model(doc: Arc<Document>, visibility: Visibility, model: Model) -> Self {
+        Self::showing_model(doc, visibility, model, false)
+    }
+
+    /// [`Self::with_model`], of a [`Session::provisional`] design if `provisional`.
+    fn showing_model(doc: Arc<Document>, visibility: Visibility, model: Model, provisional: bool) -> Self {
         let (mut doc, mut model) = Self::with_sheet_choices(doc, model);
         let places = pattern_names::places_to_keep(&doc, &model);
         if !places.is_empty() {
@@ -3809,7 +3813,7 @@ impl Session {
             recheck: None,
             rebuilds_taken: Vec::new(),
             kept_watch: Default::default(),
-            provisional: false,
+            provisional,
             log: Vec::new(),
             revision: 1,
             visibility_revision: 0,
@@ -3955,12 +3959,19 @@ impl Session {
             #[cfg(feature = "usage-stats")]
             count_usage: false,
         };
+        // The replay started from where the design has them. One from another start puts the parts
+        // elsewhere: a picture of the saved model keeps them where the file has them instead.
+        let other_start = session.keep_starts_of_welded();
+        let as_in_file = other_start && provisional;
+        if other_start && !provisional {
+            session.model.evaluate_shared(&session.doc);
+        }
         session.keep_uncaptured_drives_on_open();
         session.stood = session.placed_by_welds_and_joints();
         // A design saved with a joint driven away from its captured value opens with its parts
         // there. Put back, they are where the timeline starts from: evaluated again, the model is
         // the design's, and its cache can be saved (#32931).
-        if session.sync_capture_position_state() {
+        if !as_in_file && session.sync_capture_position_state() {
             session.model.evaluate_shared(&session.doc);
             session.sync_capture_position_state();
         }
@@ -5760,7 +5771,27 @@ impl Session {
             self.pending_joint_bases = pending_bases;
         }
         self.last_capture_state = Some((resolved_occs, resolved_joints));
-        start_moved
+        self.keep_starts_of_welded() || start_moved
+    }
+
+    /// The captured start of a part that welds carry along with a jointed one goes with the joints:
+    /// a joint may have moved it without, here or in the build that saved the design (#45977).
+    /// Whether one changed.
+    fn keep_starts_of_welded(&mut self) -> bool {
+        if self.doc.welds.is_empty() {
+            return false;
+        }
+        let starts = self.doc.starts_of_welded(&self.model.state());
+        if starts.is_empty() {
+            return false;
+        }
+        let doc = self.doc_mut();
+        for (id, start) in starts {
+            if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == id) {
+                o.base_transform = Some(start);
+            }
+        }
+        true
     }
 
     /// A removed occurrence can take its named origins with it. Their names may be reused.
@@ -5771,6 +5802,21 @@ impl Session {
         let names: std::collections::HashSet<&str> = self.doc.assembly.origins.iter().map(|origin| origin.name.as_str()).collect();
         self.visibility.hidden_joint_origins.retain(|name| names.contains(name.as_str()));
         self.selection.retain(|item| !matches!(item, Sel::JointOrigin { name } if !names.contains(name.as_str())));
+    }
+
+    /// In a design with welds, places the parts a command moved or whose joint it changed before the
+    /// timeline is replayed: the replay holds welded parts as the design has them, and so as their
+    /// joints last left them, not where a move the joints refuse put one of them (#45977). Returns
+    /// what the solve found: a later one of the same design and model is skipped.
+    fn settle_moved_weldments(&mut self) -> Option<solidcraft_doc::joints::Solution> {
+        let changed = |stood: &Document| !same_placements(stood, &self.doc) || stood.assembly != self.doc.assembly;
+        if !self.doc.welds.is_empty() && self.doc.has_capture_position_timeline() && self.stood.as_deref().is_some_and(changed) {
+            let solved = self.solve_joints();
+            // A command that moved a joint by a solve of its own leaves nothing to solve here.
+            self.stood = Some(self.doc.clone());
+            return solved;
+        }
+        None
     }
 
     /// Refresh normally, retaining the last joint solve for commands that report its outcome.
@@ -5794,6 +5840,7 @@ impl Session {
         // Welds sized by expressions take the parameters' values before their beads are laid.
         self.follow_weld_expressions();
         self.model.set_background_checks(self.background_checks && !self.is_copy);
+        let mut settled = self.settle_moved_weldments();
         let evaluated = self.evaluate_with_drag();
         self.model.set_background_checks(false);
         if evaluated {
@@ -5827,6 +5874,7 @@ impl Session {
         // Occurrences moved by expressions follow the parameters they name (#8192); features that
         // read where a part is placed are evaluated again for where it now is.
         if cmd::follow_expressed_moves(self) {
+            settled = self.settle_moved_weldments().or(settled);
             self.evaluate_after_occurrence_move(patterns_components, &no_keep);
         }
         self.prune_sheet_sketch_edit();
@@ -5842,6 +5890,10 @@ impl Session {
             // model is evaluated again for the placements the design now holds, and the joints
             // solved for that model, a few times at most.
             let mut evaluated_after_solve = false;
+            if let Some(solution) = settled {
+                jointed_copies = solution.jointed_copies.clone();
+                solved = Some(solution);
+            }
             for _ in 0..3 {
                 let before = self.doc.clone();
                 if let Some(solution) = self.solve_joints() {

@@ -6723,6 +6723,7 @@ mod carried;
 mod rigid_pairs;
 #[path = "joints_welded.rs"]
 mod welded;
+pub(crate) use welded::Replayed;
 pub use welded::{WeldTouches, solve_after_moves, weld_joint_name, worlds_by_id};
 
 #[cfg(test)]

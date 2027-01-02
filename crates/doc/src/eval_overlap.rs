@@ -52,7 +52,7 @@ pub(super) struct Saved {
     pub failed: HashMap<u64, (String, String)>,
     pub rolled_results: HashMap<u64, (u64, Option<u64>, FeatureResult)>,
     pub occurrence_transforms: Option<Vec<crate::Mat>>,
-    pub stood: Option<std::collections::BTreeMap<u64, crate::Mat>>,
+    pub stood: Option<crate::joints::Replayed>,
     pub joint_states: Option<Vec<(Vec<f64>, Vec<Option<String>>)>>,
     pub joints_dirty: bool,
     pub all_joints_resolved: bool,
