@@ -24,6 +24,12 @@
 # solidcraft-cli), so MCP clients and shells find it by name. It is rewritten when the AppImage
 # runs from a new place; while the AppImage it names is gone it prints one line saying so (exit 127).
 # A file there that this script did not write is never touched. The same opt-outs apply.
+#
+# It also tells the desktop what a design is (the MIME definition) and how to get its preview picture
+# (a thumbnailer that starts this AppImage in command-line mode), so file managers show the picture
+# saved in a design (#31975). GNOME runs thumbnailers in a sandbox that can't reach an AppImage, so
+# previews there need the .deb or .rpm package. Both files carry DESK_MARKER, and one without it is
+# the user's.
 
 set -u
 
@@ -96,6 +102,61 @@ write_entry() {
   return 0
 }
 
+# Move the finished file $1 to $2 unless a file there is the user's (it has no DESK_MARKER) or
+# already the same. 0: $2 was written.
+put_marked() {
+  if { [ -e "$2" ] || [ -L "$2" ]; } && ! grep -qF "$DESK_MARKER" "$2" 2>/dev/null; then
+    rm -f "$1"
+    return 1
+  fi
+  if cmp -s "$1" "$2" 2>/dev/null || ! mv -f "$1" "$2" 2>/dev/null; then
+    rm -f "$1"
+    return 1
+  fi
+  return 0
+}
+
+# Previews of designs in file managers: the MIME definition and the thumbnailer, with Exec= this
+# AppImage in command-line mode. Uses $data and $appimage from integrate.
+install_previews() {
+  mime="$data/mime/packages"
+  src="$APPDIR/usr/share/mime/packages/$DESK_ID.xml"
+  if [ -f "$src" ] && mkdir -p "$mime" 2>/dev/null; then
+    tmp="$mime/.$DESK_ID.tmp.$$"
+    if { cat "$src" && printf '<!-- %s -->\n' "$DESK_MARKER"; } >"$tmp" 2>/dev/null; then
+      if put_marked "$tmp" "$mime/$DESK_ID.xml"; then
+        command -v update-mime-database >/dev/null 2>&1 && update-mime-database "$data/mime" >/dev/null 2>&1
+      fi
+    else
+      rm -f "$tmp"
+    fi
+  fi
+  src="$APPDIR/usr/share/thumbnailers/$DESK_ID.thumbnailer"
+  if [ -f "$src" ] && mkdir -p "$data/thumbnailers" 2>/dev/null; then
+    tmp="$data/thumbnailers/.$DESK_ID.tmp.$$"
+    esc="$(printf '%s' "$appimage" | sed 's/[\\&|]/\\&/g')"
+    if { sed -e "s|^TryExec=.*|TryExec=$esc|" -e "s|^Exec=solidcraft-cli |Exec=env SOLIDCRAFT_APPIMAGE_CLI=1 \"$esc\" |" "$src" && printf '%s\n' "$DESK_MARKER"; } >"$tmp" 2>/dev/null; then
+      put_marked "$tmp" "$data/thumbnailers/$DESK_ID.thumbnailer"
+    else
+      rm -f "$tmp"
+    fi
+  fi
+  return 0
+}
+
+# Remove what install_previews wrote: a launcher that manages this AppImage owns the integration.
+remove_previews() {
+  for mine in "$data/mime/packages/$DESK_ID.xml" "$data/thumbnailers/$DESK_ID.thumbnailer"; do
+    if [ -f "$mine" ] && grep -qF "$DESK_MARKER" "$mine" 2>/dev/null; then
+      rm -f "$mine"
+      case "$mine" in
+        *.xml) command -v update-mime-database >/dev/null 2>&1 && update-mime-database "$data/mime" >/dev/null 2>&1 ;;
+      esac
+    fi
+  done
+  return 0
+}
+
 integrate() {
   case "${SOLIDCRAFT_NO_DESKTOP_INTEGRATION:-}" in
     1 | true | yes) return 0 ;;
@@ -125,6 +186,7 @@ integrate() {
   # DESKTOPINTEGRATION set; treat that like appimaged: no entry from here, and drop the one
   # this script wrote earlier (it would otherwise come back after the launcher's is removed).
   if [ -n "${DESKTOPINTEGRATION:-}" ]; then
+    remove_previews
     for mine in "$apps/$DESK_ID.desktop" "$apps/$HANDLER_ID.desktop"; do
       if [ -f "$mine" ] && grep -q '^Exec="' "$mine"; then
         rm -f "$mine"
@@ -140,6 +202,7 @@ integrate() {
     if ! { [ -f "$other" ] && grep -qF "$appimage" "$other" 2>/dev/null; }; then
       continue
     fi
+    remove_previews
     for mine in "$apps/$DESK_ID.desktop" "$apps/$HANDLER_ID.desktop"; do
       if [ -f "$mine" ] && grep -q '^Exec="' "$mine"; then
         rm -f "$mine"
@@ -181,6 +244,8 @@ integrate() {
   if [ -f "$src_handler" ]; then
     write_entry "$HANDLER_ID" "$src_handler" '--open-url %u' || return 0
   fi
+
+  install_previews
 
   # An entry and icons that an earlier AppImage installed under an old id would show a second
   # menu entry; remove them (only an entry this script wrote: it points Exec at a path).

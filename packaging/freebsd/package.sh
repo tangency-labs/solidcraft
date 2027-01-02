@@ -50,7 +50,7 @@ BIN="$CARGO_TARGET_DIR/release"
 rm -rf "$WORK"
 
 # FreeBSD's install(1) has no -D: create the directories first.
-mkdir -p "$STAGE/bin" "$STAGE/share/applications" "$STAGE/share/mime/packages" \
+mkdir -p "$STAGE/bin" "$STAGE/share/applications" "$STAGE/share/mime/packages" "$STAGE/share/thumbnailers" \
   "$STAGE/share/metainfo" "$STAGE/share/icons" "$STAGE/share/doc/solidcraft" "$STAGE/share/solidcraft"
 install -m 755 "$BIN/solidcraft" "$STAGE/bin/solidcraft"
 # One engine binary per package: solidcraft-cli is the launcher that starts bin/solidcraft as the
@@ -65,6 +65,7 @@ install -m 644 "$WORK/index/SolidCraft.sym.gz" "$STAGE/share/solidcraft/SolidCra
 install -m 644 "$LINUX/$APP_ID.desktop" "$STAGE/share/applications/$APP_ID.desktop"
 install -m 644 "$LINUX/$APP_ID.workshop-links.desktop" "$STAGE/share/applications/$APP_ID.workshop-links.desktop"
 install -m 644 "$LINUX/$APP_ID.mime.xml" "$STAGE/share/mime/packages/$APP_ID.xml"
+install -m 644 "$LINUX/$APP_ID.thumbnailer" "$STAGE/share/thumbnailers/$APP_ID.thumbnailer"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@DATE@/$SOLIDCRAFT_BUILD_DATE/g" \
   "$LINUX/$APP_ID.metainfo.xml.in" >"$STAGE/share/metainfo/$APP_ID.metainfo.xml"
 make_icons "$BIN/solidcraft-cli" "$WORK/icons"
@@ -81,7 +82,7 @@ tar -C "$WORK/cli" -czf "$DIST/solidcraft-cli-$VERSION-freebsd-$ARCH.tar.gz" "so
 echo "wrote $DIST/solidcraft-cli-$VERSION-freebsd-$ARCH.tar.gz"
 
 for f in bin/solidcraft bin/solidcraft-cli share/solidcraft/SolidCraft.sym.gz "share/applications/$APP_ID.desktop" "share/applications/$APP_ID.workshop-links.desktop" \
-  "share/icons/hicolor/256x256/apps/$APP_ID.png" "share/icons/hicolor/256x256/mimetypes/$APP_ID.part.png" share/doc/solidcraft/LICENSE-MIT \
+  "share/thumbnailers/$APP_ID.thumbnailer" "share/icons/hicolor/256x256/apps/$APP_ID.png" "share/icons/hicolor/256x256/mimetypes/$APP_ID.part.png" share/doc/solidcraft/LICENSE-MIT \
   share/doc/solidcraft/LICENSE-APACHE share/doc/solidcraft/THIRD-PARTY-LICENSES.txt; do
   if [ ! -e "$STAGE/$f" ]; then echo "error: $f is missing from the package" >&2; exit 1; fi
 done

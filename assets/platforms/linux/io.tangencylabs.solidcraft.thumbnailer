@@ -1,0 +1,6 @@
+# Tells file managers (GNOME, KDE Plasma, Xfce and others) how to get a design's preview picture:
+# the one a save keeps in the design. Installed to /usr/share/thumbnailers/.
+[Thumbnailer Entry]
+TryExec=solidcraft-cli
+Exec=solidcraft-cli thumbnail %i --out %o
+MimeType=application/x-solidcraft;application/x-solidcraft-part;application/x-solidcraft-assembly;

@@ -1,11 +1,13 @@
 """AppRun puts a `solidcraft-cli` wrapper on PATH (~/.local/bin), the wrapper runs the bundled
 CLI, and the desktop entry it writes is marked so a user-edited entry is never overwritten."""
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -149,6 +151,62 @@ class AppRunCli(unittest.TestCase):
         self.run_apprun(DESKTOPINTEGRATION="1")
         self.assertFalse((installed / "io.tangencylabs.solidcraft.desktop").exists())
         self.assertFalse((installed / "io.tangencylabs.solidcraft.workshop-links.desktop").exists())
+
+    def install_preview_sources(self):
+        # The files as package.sh ships them.
+        linux = ROOT / "assets/platforms/linux"
+        for folder, name, source in (
+            ("mime/packages", "io.tangencylabs.solidcraft.xml", "io.tangencylabs.solidcraft.mime.xml"),
+            ("thumbnailers", "io.tangencylabs.solidcraft.thumbnailer", "io.tangencylabs.solidcraft.thumbnailer"),
+        ):
+            shipped = self.appdir / "usr/share" / folder
+            shipped.mkdir(parents=True)
+            shutil.copy(linux / source, shipped / name)
+        data = self.home / ".local/share"
+        return data / "mime/packages/io.tangencylabs.solidcraft.xml", data / "thumbnailers/io.tangencylabs.solidcraft.thumbnailer"
+
+    def preview_command(self, thumbnailer):
+        exec_line = next(line for line in thumbnailer.read_text().splitlines() if line.startswith("Exec="))
+        names = {"%i": "/home/you/one plate.sc", "%o": "/tmp/picture.png"}
+        return [names.get(word, word) for word in shlex.split(exec_line.removeprefix("Exec="))]
+
+    def test_file_managers_get_a_designs_picture_from_this_appimage(self):
+        # The thumbnailer starts the AppImage's own CLI, wherever the AppImage is (#31975).
+        mime, thumbnailer = self.install_preview_sources()
+        self.run_apprun()
+        types = {t.get("type") for t in ElementTree.parse(mime).getroot()}
+        wanted = next(line for line in thumbnailer.read_text().splitlines() if line.startswith("MimeType="))
+        for name in wanted.removeprefix("MimeType=").strip(";").split(";"):
+            self.assertIn(name, types)
+        moved = self.tmp / "moved & kept" / "SolidCraft.AppImage"
+        moved.parent.mkdir()
+        for image in (self.image, moved):
+            if image is moved:
+                shutil.move(self.image, moved)
+                self.env["APPIMAGE"] = str(moved)
+                self.run_apprun()
+            self.assertIn(f"TryExec={image}\n", thumbnailer.read_text())
+            out = subprocess.run(self.preview_command(thumbnailer), env=self.env, capture_output=True, text=True, check=True).stdout.strip()
+            self.assertEqual(out, "solidcraft-cli thumbnail /home/you/one plate.sc --out /tmp/picture.png")
+        # A second start changes neither file.
+        before = [(p.stat().st_ino, p.stat().st_mtime_ns) for p in (mime, thumbnailer)]
+        self.run_apprun()
+        self.assertEqual([(p.stat().st_ino, p.stat().st_mtime_ns) for p in (mime, thumbnailer)], before)
+        self.assertEqual([p.name for p in thumbnailer.parent.iterdir()] + [p.name for p in mime.parent.iterdir()], [thumbnailer.name, mime.name])
+        # A launcher that manages AppImages owns the integration: both files go.
+        self.run_apprun(DESKTOPINTEGRATION="1")
+        self.assertFalse(mime.exists() or thumbnailer.exists())
+
+    def test_preview_files_of_the_user_and_the_opt_out_are_respected(self):
+        mime, thumbnailer = self.install_preview_sources()
+        self.run_apprun(SOLIDCRAFT_NO_DESKTOP_INTEGRATION="1")
+        self.assertFalse(mime.exists() or thumbnailer.exists())
+        for path in (mime, thumbnailer):
+            path.parent.mkdir(parents=True)
+            path.write_text("mine\n")
+        for extra in ({}, {"DESKTOPINTEGRATION": "1"}):
+            self.run_apprun(**extra)
+            self.assertEqual([mime.read_text(), thumbnailer.read_text()], ["mine\n"] * 2)
 
     def test_unmarked_entry_is_never_rewritten(self):
         # A user-edited entry (no marker) survives untouched, even when the AppImage
