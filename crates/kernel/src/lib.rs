@@ -286,8 +286,8 @@ pub use solidcraft_kernel_api::continuity::{
 pub use solidcraft_kernel_api::face_sources::{CapSignature, FaceSource};
 /// The largest-size-that-fits words a refusal carries, read and written the same in every build.
 pub use solidcraft_kernel_api::fit::{
-    BlendFit, blend_too_large, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note,
-    without_fit_note,
+    BlendFit, blend_too_large, builds_on_its_faces_at, built_fit_note, largest_blend_fit, largest_fit_note, leading_fit, named_blend_fit, named_fit,
+    names_largest_fit, scale_fit_note, stays_on_its_faces_at, with_fit_note, without_fit_note,
 };
 /// Whether imports and Repair heal a part's tolerance-scale defects: the app's preference, kept the
 /// same in every build.
@@ -302,11 +302,11 @@ pub use solidcraft_kernel_api::op_values::{
     Boundary, BoundaryNote, BridgedWalls, ChannelFill, ClosedLoftSection, Contact, ContactKind, Contour, CornerFill, CornerOption, CornerRefusal,
     CornerReport, CurveCuspHeal, EdgeSpec, ExtendMode, ExtendNote, FaceOffset, FaceSpec, FairOptions, FairReport, FillFailure, FillNote, FillOptions,
     FillRefusal, FillSide, Frame, GapRepair, Growth, Hole, IsoLine, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown,
-    LoopHeal, MAX_CHAIN_DEGREE, MAX_CHAIN_POINTS, MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MatchSeam, MeetingEdge,
-    MorphMapMode, MorphOptions, MorphProjection, OffsetFrom, OpenStretch, PLANAR_FIT_TOL, PastHeights, PatchReport, PatchSpec, PrismSection,
-    RadiusSpline, RebuiltFace, RefusedFace, RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RuledNote, RunArc, SeamHeal, SectionNearest,
-    SewnGap, SidePart, SpaceLoftPoint, SpaceLoftSection, Straight, StraightBy, SurfSpec, SurfaceKind, TANGENT_FOLLOWS_THE_SURFACE, Taper,
-    ToleranceHeal, UntrimHoles, UntrimOuter,
+    LoopHeal, LooseFaces, MAX_CHAIN_DEGREE, MAX_CHAIN_POINTS, MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MatchSeam,
+    MeetingEdge, MorphMapMode, MorphOptions, MorphProjection, OffsetFrom, OpenStretch, PLANAR_FIT_TOL, PastHeights, PatchReport, PatchSpec,
+    PrismSection, RadiusSpline, RebuiltFace, RefusedFace, RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RuledNote, RunArc, SeamHeal,
+    SectionNearest, SewnGap, SidePart, SpaceLoftPoint, SpaceLoftSection, Straight, StraightBy, SurfSpec, SurfaceKind, TANGENT_FOLLOWS_THE_SURFACE,
+    Taper, ToleranceHeal, UntrimHoles, UntrimOuter,
 };
 /// Which side of a curve an offset on a face goes to.
 pub use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};

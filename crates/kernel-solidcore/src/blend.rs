@@ -29,8 +29,8 @@ const _: () = assert!(MAX_BLEND_EDGES == solidcraft_smlib::MAX_POINTS);
 
 pub(crate) use solidcraft_kernel_api::fit::trimmed_mm;
 pub use solidcraft_kernel_api::fit::{
-    BlendFit, blend_too_large, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note,
-    without_fit_note,
+    BlendFit, blend_too_large, built_fit_note, largest_fit_note, leading_fit, named_blend_fit, named_fit, names_largest_fit, on_its_faces,
+    scale_fit_note, stays_on_its_faces_at, with_fit_note, without_fit_note,
 };
 
 pub(crate) fn unsupported(msg: &str) -> KernelError {
@@ -194,7 +194,7 @@ pub(crate) fn fillet_g2_removing(body: &Body, edges: &[Vec3], radius: f64) -> Re
     let checked = || crate::checks::fillet_g2(edges, radius);
     body.require_brep("G2 fillet")?;
     checked()?;
-    or_hole_named(body, edges, ("fillet", radius), |body| {
+    let tried = |body: &Body, radius: f64| {
         then_at_end_rims(|| {
             let mut gone = Vec::new();
             let plain = crate::blend_smlib::fillet_g2_removing(body, edges, radius)
@@ -209,7 +209,10 @@ pub(crate) fn fillet_g2_removing(body: &Body, edges: &[Vec3], radius: f64) -> Re
             let b = or_carried_on(plain, body, edges, radius, |carried| straight(carried, one(carried)?))?;
             Ok((b, gone))
         })
-    })
+    };
+    let sized = |radius: f64| crate::blend_smlib::fillet_g2_removing(body, edges, radius).map(drop);
+    let named = |e| naming_a_size(e, ("radius", radius), sized, |radius| tried(body, radius).map(drop));
+    or_hole_named(body, edges, ("fillet", radius), |b| tried(b, radius), named)
 }
 
 /// A sheet's rounds, refused where they leave it with more openings than `input` had: rounding a
@@ -396,10 +399,13 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     op.note("picks", &edges.len());
     op.note("radius", &radius);
     op.note("turn", &format_args!("{turn:?}"));
-    let out = or_hole_named(body, edges, ("fillet", radius), |b| {
+    let tried = |b: &Body, radius: f64| {
         let out = then_at_end_rims(|| fillet_or_in_turn(b, edges, radius, turn));
         or_corners_used_up(out, b, edges, &vec![radius; edges.len()], turn)
-    });
+    };
+    let sized = |radius: f64| crate::blend_smlib::fillet_removing(body, edges, radius, turn).map(drop);
+    let named = |e| naming_a_size(e, ("radius", radius), sized, |radius| tried(body, radius).map(drop));
+    let out = or_hole_named(body, edges, ("fillet", radius), |b| tried(b, radius), named);
     op.end(&out);
     out
 }
@@ -1050,7 +1056,7 @@ pub(crate) fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Opt
     match instead() {
         Ok(Some(built)) => Ok(built),
         _ if cancelled() => Err(crate::watch::cancelled_error("blend")),
-        Err(KernelError::Failed(_)) if matches!(&e, KernelError::TooLarge(_)) && e.largest_fit().is_some() => {
+        Err(KernelError::Failed(_)) if matches!(&e, KernelError::TooLarge(why) if named_fit(why).is_some()) => {
             // The size is not the last word where the fallback failed without the proofs: with
             // them it can build, so the evaluation must still run the blend again (#39163).
             if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
@@ -1483,7 +1489,15 @@ thread_local! {
 /// doesn't, a refusal as too large keeps its words but for the size, which may be the one under the hole,
 /// and any other says that the blend doesn't build at this size. Not asked in a search for a size, which
 /// reads a refusal only for where to look next. `reach`: the blend's radius or larger distance.
-pub(crate) fn or_hole_named<T>(body: &Body, edges: &[Vec3], (what, reach): (&str, f64), blend: impl Fn(&Body) -> Result<T>) -> Result<T> {
+///
+/// A refusal that names no hole is given to `sized`, which may say a size after its words ([`naming_a_size`]).
+pub(crate) fn or_hole_named<T>(
+    body: &Body,
+    edges: &[Vec3],
+    (what, reach): (&str, f64),
+    blend: impl Fn(&Body) -> Result<T>,
+    sized: impl FnOnce(KernelError) -> KernelError,
+) -> Result<T> {
     let stopped = || STOPPED_PAST_TURNS.with(std::cell::Cell::get);
     let counted = stopped();
     let e = match blend(body) {
@@ -1491,7 +1505,7 @@ pub(crate) fn or_hole_named<T>(body: &Body, edges: &[Vec3], (what, reach): (&str
         out => return out,
     };
     if stopped() == counted || solidcore_ops::estimated_sizes() || solidcore_ops::session::tries_sizes() || cancelled() {
-        return Err(e);
+        return Err(sized(e));
     }
     // the proofs may build the blend, or the one without the holes, where the fast run does not
     if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
@@ -1504,7 +1518,7 @@ pub(crate) fn or_hole_named<T>(body: &Body, edges: &[Vec3], (what, reach): (&str
     // Deliberate: where the holes can't be read, the refusal is the one it was.
     let holes = holes_near(body, edges, reach).unwrap_or_default();
     let Some([x, y, z]) = holes.first().map(|hole| hole.at) else {
-        return Err(crate::failure::remember(e, code));
+        return Err(sized(crate::failure::remember(e, code)));
     };
     let builds = builds_without(body, &holes, blend).is_ok();
     if cancelled() {
@@ -1525,6 +1539,75 @@ pub(crate) fn or_hole_named<T>(body: &Body, edges: &[Vec3], (what, reach): (&str
         },
     };
     Err(crate::failure::remember(KernelError::Failed(why), code))
+}
+
+/// `e`, the refusal of a round of `asked` mm that names no size, with a smaller one that builds said
+/// after its words (#10843). The refusal is `main`'s, in its words and after every way the round has:
+/// only once it stands is `sized`, the plain round of a size, asked where it stays on its faces, its
+/// failures given that size ([`solidcore_ops::with_failures_sized`]), and the size is said only where
+/// `build`, the round as it is made for a caller, builds there and at none of a few sizes above it. A
+/// size far under one that builds misleads (#36093 review: 0.066 mm was named for a blend that builds
+/// at 0.99). `size`: what the size is, in words.
+///
+/// Not asked in a search for a size, which reads a refusal only for where to look next, nor for a round
+/// reduced to fit, which is searched for its size.
+pub(crate) fn naming_a_size(
+    e: KernelError,
+    (size, asked): (&str, f64),
+    sized: impl Fn(f64) -> Result<()>,
+    build: impl Fn(f64) -> Result<()>,
+) -> KernelError {
+    use crate::rigor::{Rigor, certified_retry_follows, rigor, worded_by_rigor};
+    let words = match &e {
+        KernelError::TooLarge(why) => Some(why.clone()).filter(|why| named_fit(why).is_none() && !why.contains("; the geometry limits the ")),
+        KernelError::Failed(_) | KernelError::Wrapper { .. } => e.failed_words(),
+        _ => None,
+    };
+    let Some(words) = words else { return e };
+    let searching = solidcore_ops::estimated_sizes() || solidcore_ops::searched_sizes() || solidcore_ops::session::tries_sizes();
+    let code = crate::failure::code_for(&e);
+    if searching || cancelled() || code.as_ref().is_some_and(crate::failure::round_loses_a_feature) {
+        return e;
+    }
+    // a failure of the fast run is not the last word: the proofs may build the round
+    if !matches!(e, KernelError::TooLarge(_)) && rigor() == Rigor::Fast {
+        worded_by_rigor();
+        if certified_retry_follows() {
+            return e;
+        }
+    }
+    // Not traced: a problem report's kernel case is the round that was refused, the last call of the
+    // trace that failed.
+    let found = solidcraft_smlib::trace::scoped(None, || size_that_builds(asked, sized, build));
+    if cancelled() {
+        return crate::watch::cancelled_error("fillet");
+    }
+    let Some((at, on_faces)) = found else { return crate::failure::remember(e, code) };
+    let note = built_fit_note(size, at);
+    let note = if on_faces { on_its_faces(note) } else { note };
+    crate::failure::remember(KernelError::TooLarge(format!("{words}; {note}")), code)
+}
+
+/// The size [`naming_a_size`] says, and whether the blend only stays on its faces there: the one
+/// `sized` names for the refusal of `asked`, or the next of a search's sizes over it where that builds
+/// too. `None` where it names none, or one that does not build, or where one of three sizes between it
+/// and `asked` builds: it is then not the largest that does.
+fn size_that_builds(asked: f64, sized: impl Fn(f64) -> Result<()>, build: impl Fn(f64) -> Result<()>) -> Option<(f64, bool)> {
+    let Err(KernelError::TooLarge(why)) = solidcore_ops::with_estimated_sizes(|| solidcore_ops::with_failures_sized(|| sized(asked))) else {
+        return None;
+    };
+    // as the note says it, to six decimals, and never more than was named
+    let six = |at: f64| (at * 1e6).floor() / 1e6;
+    let named = named_fit(&why).map(six).filter(|at| *at > 0.0 && *at < asked)?;
+    let builds = |at: f64| !cancelled() && crate::validation::validating(crate::Validation::EachStep, || build(at)).0.is_ok();
+    if !builds(named) {
+        return None;
+    }
+    let next = six(named + solidcore_ops::fit_step(asked));
+    let at = if next < asked && builds(next) { next } else { named };
+    let half = (at * asked).sqrt();
+    let larger_builds = [(at * half).sqrt(), half, (half * asked).sqrt()].into_iter().any(builds);
+    (!larger_builds).then(|| (at, stays_on_its_faces_at(&why).is_some()))
 }
 
 /// The holes that come out near `edges` ([`solidcore_ops::open_holes_ordered`]).
@@ -2423,6 +2506,13 @@ impl<'a> Tried<'a> {
     fn budget(&self) -> usize {
         self.left.as_ref().map_or(FIT_CANDIDATES, |left| left.get().min(FIT_CANDIDATES))
     }
+
+    /// [`Self::budget`], and how many of those candidates it may blend again for a size
+    /// ([`FIT_ASKS`]): none where the rounds are counted. They are another kernel's then, which
+    /// gives its failures no size for being asked, and each would be one more than allowed.
+    fn tries(&self) -> (usize, usize) {
+        (self.budget(), if self.left.is_some() { 0 } else { FIT_ASKS })
+    }
 }
 
 /// [`fillet_max_why`], with the picks whose edges a larger, overflowing round removed whole at the
@@ -2436,6 +2526,7 @@ fn fillet_max_why_removing(body: &Body, edges: &[Vec3], radius: f64, hint: Optio
     }
     // What each size that built removed, where it did: the search keeps the body alone.
     let removed = std::cell::RefCell::new(Vec::new());
+    let widths = || widths_beside(body, edges, solidcore_ops::Blend::Round);
     let blend = |r: f64| -> Result<Body> {
         let (rounded, gone) = rounds.round(edges, r)?;
         if !gone.is_empty() {
@@ -2444,7 +2535,7 @@ fn fillet_max_why_removing(body: &Body, edges: &[Vec3], radius: f64, hint: Optio
         Ok(rounded)
     };
     let search = attempts::run("app.fit.fillet_max", || -> Result<FitSearch> {
-        let widest = largest_that_measures_within(body, radius, hint, blend, rounds.budget())?;
+        let widest = largest_that_measures_beside(body, radius, hint, widths, rounds.tries(), blend)?;
         // With no rounds left to try it is not known whether these only cut across: the second search
         // below then tries none, and this body, with its radius, is kept.
         let off = match &widest.found {
@@ -2464,7 +2555,7 @@ fn fillet_max_why_removing(body: &Body, edges: &[Vec3], radius: f64, hint: Optio
                 _ => Err(too_large("the round runs off the faces beside its edge")),
             }
         };
-        let beside = largest_that_measures_within(body, radius, hint, on_both_sides, rounds.budget())?;
+        let beside = largest_that_measures_beside(body, radius, hint, Vec::new, rounds.tries(), on_both_sides)?;
         let tried = widest.tried + beside.tried;
         let kept = if beside.found.is_some() { beside } else { widest };
         Ok(FitSearch { tried, ..kept })
@@ -2614,13 +2705,14 @@ pub fn chamfer_max(body: &Body, edges: &[Vec3], distance: f64) -> Result<Option<
 pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<f64>) -> Result<FitSearch> {
     let _span = solidcraft_profile::span("kernel", "chamfer_max");
     let blend = |d| chamfer(body, edges, d);
+    let widths = || widths_beside(body, edges, solidcore_ops::Blend::Chamfer);
     let search = || {
         let blend = |d| solidcore_ops::with_rim_chamfers(solidcore_ops::RimChamfers::Never, || blend(d));
         // no size named: where the faces say about where the largest lies, the search starts there (#38239)
         let near = if hint.is_none() { chamfer_estimate(body, edges) } else { None };
         attempts::run("app.fit.chamfer_max", || match near {
             Some(near) => largest_that_measures_near(body, distance, near, blend),
-            None => largest_that_measures(body, distance, hint, blend),
+            None => largest_that_measures_beside(body, distance, hint, widths, (FIT_CANDIDATES, FIT_ASKS), blend),
         })
     };
     // On a post's rim the largest size is known from the rim: it is built at once, without a search
@@ -2650,8 +2742,11 @@ pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<
 /// walls' rims builds ([`filled_past_rim`]), with its result. The walls are carried on once, far
 /// enough for `reach`, how far the chamfer of `size` reaches, and `blend` is searched on that body:
 /// what a size adds there and what is kept of it do not depend on how far past the rims the walls go
-/// on. `None` where the chamfer is not carried on so, or no size builds. With it how many sizes were
-/// tried, whether or not one built.
+/// on. A size whose result takes away a face the chamfer does not meet ([`keeps_faces_not_met`])
+/// does not fit: it fills a hole or covers a pin beside the edges. Where the largest that builds is
+/// such a size, the sizes under it are each built whole and the largest whose result keeps those
+/// faces is the answer. `None` where the chamfer is not carried on so, or no size builds. With it
+/// how many sizes were tried, whether or not one built.
 fn largest_past_rim(
     body: &Body,
     edges: &[Vec3],
@@ -2678,7 +2773,57 @@ fn largest_past_rim(
         // Deliberate: a step that fails after the chamfer built names no size.
         Err(_) => None,
     };
-    Ok((found, tried.get()))
+    let Some((at, made)) = found else { return Ok((None, tried.get())) };
+    let met = faces_met(body, edges)?;
+    if keeps_faces_not_met(body, &met, &made) {
+        return Ok((Some((at, made)), tried.get()));
+    }
+    let lost = || KernelError::TooLarge("the chamfer takes away a face it does not meet: it fills a hole or covers a pin beside its edges".into());
+    let search = attempts::run("app.fit.filled_past_rim_keeping_faces", || {
+        largest_that_fits(size, None, |d| {
+            // `at` takes a face away, and the search above refused the size after it
+            if d >= at {
+                return Err(lost());
+            }
+            let made = filled_past_rim(body, edges, reach, |carried| blend(carried, d))?.ok_or_else(lost)?;
+            if keeps_faces_not_met(body, &met, &made) { Ok(made) } else { Err(lost()) }
+        })
+    });
+    if cancelled() {
+        return Err(search_cancelled());
+    }
+    // Deliberate: where the search itself fails, no size is named past the rims.
+    let search = search.ok();
+    let more = search.as_ref().map_or(0, |s| s.tried);
+    Ok((search.and_then(|s| s.found), tried.get() + more))
+}
+
+/// The faces a chamfer of the edges `picks` select on `body` meets: those of the edges, and those
+/// at their ends.
+fn faces_met(body: &Body, picks: &[Vec3]) -> Result<BTreeSet<usize>> {
+    let (picked, _) = crate::blend_smlib::picked_edges(body, picks)?;
+    let rec = crate::native::shared_brep_record(body)?;
+    let ends: BTreeSet<u32> = picked.iter().filter_map(|&e| rec.edges.get(e)).flat_map(|e| e.vertices).collect();
+    Ok(rec.edges.iter().filter(|e| e.vertices.iter().any(|v| ends.contains(v))).flat_map(crate::history::faces_of).collect())
+}
+
+/// Whether `made`, a chamfer of `body`, keeps by its history every face of `body` but those in
+/// `met`, the faces the chamfer meets ([`faces_met`]). A chamfer that takes another face away
+/// whole has filled a hole or covered a pin beside its edges. Without a history nothing says a
+/// face was taken away.
+fn keeps_faces_not_met(body: &Body, met: &BTreeSet<usize>, made: &Body) -> bool {
+    use crate::history::FaceOrigin;
+    let Some(history) = made.history() else { return true };
+    let kept: BTreeSet<usize> = history
+        .faces
+        .iter()
+        .flat_map(|f| &f.origins)
+        .filter_map(|o| match *o {
+            FaceOrigin::Face { operand: 0, face } => Some(face),
+            _ => None,
+        })
+        .collect();
+    (0..body.face_count()).all(|f| met.contains(&f) || kept.contains(&f))
 }
 
 /// The largest size below `size` of `blend`, a chamfer of pieces of a post's rim, and what trying
@@ -2701,7 +2846,7 @@ fn largest_on_a_rim(size: f64, blend: impl Fn(f64) -> Result<Body>) -> Result<Op
 /// `size` alone tried, as the search's candidates are.
 fn only_size(size: f64, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
     solidcore_ops::with_estimated_sizes(|| {
-        searched(blend, |candidate, refusal| {
+        searched(blend, 1, |candidate, refusal| {
             let (found, smallest_refused) = match candidate(size) {
                 Ok(made) => (Some((size, made)), None),
                 Err(e) if refusal(&e) == solidcore_ops::FitRefusal::Stop => return Err(e),
@@ -2721,7 +2866,19 @@ fn chamfer_estimate(body: &Body, edges: &[Vec3]) -> Option<f64> {
     picked.dedup();
     let form = body.ops_body()?;
     let (ops, order) = &*form;
-    solidcore_ops::chamfer_size_estimate(ops, order, &picked).ok().flatten()
+    crate::watch::under_stop(|| solidcore_ops::chamfer_size_estimate(ops, order, &picked)).ok().flatten()
+}
+
+/// How wide the faces beside the picked edges are, as sizes of `kind`
+/// ([`solidcore_ops::face_widths_ordered`]), for a search that looks past a size that failed.
+/// None where an edge is not straight between two planes, or where they cannot be measured: the
+/// search then settles where it is, which is no error. A cancel met here is met again once the
+/// search ends ([`searched`]).
+fn widths_beside(body: &Body, edges: &[Vec3], kind: solidcore_ops::Blend) -> Vec<[f64; 2]> {
+    let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, edges) else { return Vec::new() };
+    let Some(form) = body.ops_body_unkept() else { return Vec::new() };
+    let (ops, order) = &*form;
+    crate::watch::under_stop(|| solidcore_ops::face_widths_ordered(ops, order, &picked, kind)).ok().flatten().unwrap_or_default()
 }
 
 /// The largest scale below 1 (to three significant digits) of both of a two-sided chamfer's
@@ -2859,7 +3016,8 @@ fn fit_candidate(at: f64, blend: impl Fn(f64) -> Result<Body>) -> Result<Body> {
 /// search built ([`fillet_max_why`]), so that one is not built again another way.
 fn confirmed_fit(mut search: FitSearch, size: f64, build: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
     let Some((mut at, _)) = search.found.take() else { return Ok(search) };
-    searched(build, |candidate, refusal| {
+    // Four candidates, none blended again for the size at which it stays on its faces: nothing here reads it.
+    searched_asking(build, 4, 0, |candidate, refusal| {
         for _ in 0..4 {
             // The refusal shows six decimals: confirm the number the user will read back.
             let shown = shown_fit_size(at)?;
@@ -2910,12 +3068,25 @@ pub type FitSearch = solidcraft_kernel_api::op_values::FitSearch<Body, KernelErr
 /// Where no smaller size measures either, or `body` itself can't be measured, so that no blend of
 /// it says anything of its size, the largest that builds is the one found.
 fn largest_that_measures(body: &Body, size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
-    largest_that_measures_within(body, size, hint, blend, FIT_CANDIDATES)
+    largest_that_measures_beside(body, size, hint, Vec::new, (FIT_CANDIDATES, FIT_ASKS), blend)
 }
 
-/// [`largest_that_measures`] with a budget of `budget` candidates.
-fn largest_that_measures_within(body: &Body, size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>, budget: usize) -> Result<FitSearch> {
-    solidcore_ops::with_estimated_sizes(|| largest_that_serves_within(size, hint, blend, budget, |made| measures(body, made)))
+/// [`largest_that_measures`], which looks past a size that failed as far as `widths`, those of the
+/// faces beside the edges, let it ([`solidcore_ops::largest_that_serves_beside`]), with at most
+/// `budget` candidates, `asks` of them blended again for a size ([`searched_asking`]).
+fn largest_that_measures_beside(
+    body: &Body,
+    size: f64,
+    hint: Option<f64>,
+    widths: impl FnOnce() -> Vec<[f64; 2]>,
+    (budget, asks): (usize, usize),
+    blend: impl Fn(f64) -> Result<Body>,
+) -> Result<FitSearch> {
+    solidcore_ops::with_estimated_sizes(|| {
+        searched_asking(blend, budget, asks, |candidate, refusal| {
+            solidcore_ops::largest_that_serves_beside(size, hint, budget, widths, candidate, refusal, |made| measures(body, made))
+        })
+    })
 }
 
 /// Whether `made`, a blend of `body`, can be measured, or `body` itself can't be, so that the
@@ -2928,7 +3099,22 @@ fn measures(body: &Body, made: &Body) -> Result<bool> {
 
 /// [`largest_that_measures`] without the measuring: the largest size that builds.
 fn largest_that_fits(size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
-    solidcore_ops::with_estimated_sizes(|| largest_that_fits_within(size, hint, blend, FIT_CANDIDATES))
+    largest_that_fits_beside(size, hint, Vec::new, blend)
+}
+
+/// [`largest_that_fits`], which looks past a size that failed as far as `widths`, those of the
+/// faces beside the edges, let it ([`solidcore_ops::largest_that_fits_beside`]).
+fn largest_that_fits_beside(
+    size: f64,
+    hint: Option<f64>,
+    widths: impl FnOnce() -> Vec<[f64; 2]>,
+    blend: impl Fn(f64) -> Result<Body>,
+) -> Result<FitSearch> {
+    solidcore_ops::with_estimated_sizes(|| {
+        searched(blend, FIT_CANDIDATES, |candidate, refusal| {
+            solidcore_ops::largest_that_fits_beside(size, hint, FIT_CANDIDATES, widths, candidate, refusal)
+        })
+    })
 }
 
 /// [`largest_that_measures`] started at `near`, where the faces say the largest size lies about:
@@ -2949,28 +3135,23 @@ fn largest_that_measures_near(body: &Body, size: f64, near: f64, blend: impl Fn(
 /// ([`solidcore_ops::largest_that_fits_near`]).
 fn largest_that_fits_near(size: f64, near: f64, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
     solidcore_ops::with_estimated_sizes(|| {
-        searched(blend, |candidate, refusal| solidcore_ops::largest_that_fits_near(size, Some(near), FIT_CANDIDATES, candidate, refusal))
+        searched(blend, FIT_CANDIDATES, |candidate, refusal| {
+            solidcore_ops::largest_that_fits_near(size, Some(near), FIT_CANDIDATES, candidate, refusal)
+        })
     })
 }
 
 /// The most candidates [`largest_that_measures`] builds ([`solidcore_ops::FIT_CANDIDATES`]).
 const FIT_CANDIDATES: usize = solidcore_ops::FIT_CANDIDATES;
 
-/// [`largest_that_fits`] with a budget of `budget` candidates (blends built or refused).
-fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>, budget: usize) -> Result<FitSearch> {
-    largest_that_serves_within(size, hint, blend, budget, |_| Ok(true))
-}
+/// The most candidates a search blends again to be told where the blend stays on its faces
+/// ([`searched_asking`]).
+const FIT_ASKS: usize = 3;
 
-/// The search of [`largest_that_measures`] with a budget of `budget` candidates, for a body that
-/// `serves`.
-fn largest_that_serves_within(
-    size: f64,
-    hint: Option<f64>,
-    blend: impl Fn(f64) -> Result<Body>,
-    budget: usize,
-    serves: impl Fn(&Body) -> Result<bool>,
-) -> Result<FitSearch> {
-    searched(blend, |candidate, refusal| solidcore_ops::largest_that_serves(size, hint, budget, candidate, refusal, serves))
+/// [`largest_that_fits`] with a budget of `budget` candidates (blends built or refused).
+#[cfg(test)]
+fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>, budget: usize) -> Result<FitSearch> {
+    searched(blend, budget, |candidate, refusal| solidcore_ops::largest_that_fits(size, hint, budget, candidate, refusal))
 }
 
 /// One size built and checked, as [`searched`] gives it to the kernel's search.
@@ -2979,14 +3160,29 @@ type Candidate<'a> = &'a dyn Fn(f64) -> Result<Body>;
 /// What a candidate's failure says of its size, as [`searched`] gives it to the kernel's search.
 type Refusal<'a> = &'a dyn Fn(&KernelError) -> solidcore_ops::FitRefusal;
 
-/// What `search` finds with `blend` as its candidates, each checked as it is built, and with what
-/// their failures say of the size.
+/// What `search` finds with `blend` as its candidates, at most `budget` of them, each checked as it
+/// is built, and with what their failures say of the size.
 fn searched(
     blend: impl Fn(f64) -> Result<Body>,
+    budget: usize,
+    search: impl FnOnce(Candidate<'_>, Refusal<'_>) -> Result<solidcore_ops::FitSearch<Body, KernelError>>,
+) -> Result<FitSearch> {
+    searched_asking(blend, budget, FIT_ASKS, search)
+}
+
+/// [`searched`], with at most `most_asks` of its candidates blended again for a size.
+fn searched_asking(
+    blend: impl Fn(f64) -> Result<Body>,
+    budget: usize,
+    most_asks: usize,
     search: impl FnOnce(Candidate<'_>, Refusal<'_>) -> Result<solidcore_ops::FitSearch<Body, KernelError>>,
 ) -> Result<FitSearch> {
     // Set when a candidate returns the cancel: that stops the search, whatever its words.
     let stopped = std::cell::Cell::new(false);
+    // Set when a candidate builds: the body and its edges are good input.
+    let built = std::cell::Cell::new(false);
+    // The size of the candidate built last, whose refusal is read next, and how many there were.
+    let (last, candidates) = (std::cell::Cell::new(0.0), std::cell::Cell::new(0));
     let cancelled = || {
         stopped.set(true);
         search_cancelled()
@@ -2997,21 +3193,59 @@ fn searched(
         if crate::watch::cancelled() {
             return Err(cancelled());
         }
+        last.set(at);
+        candidates.set(candidates.get() + 1);
         let outcome = fit_candidate(at, &blend);
         // Cancelled while the candidate ran: its failure says nothing of its size.
         if crate::watch::cancelled() {
             return Err(cancelled());
         }
+        if outcome.is_ok() {
+            built.set(true);
+        }
         outcome
+    };
+    // Where the blend stays on its faces, once a candidate refused with no size has told it: the
+    // candidate is blended again with its failures given that size (#10843), at most `most_asks` times in a
+    // search, and not after its last candidate, which that size could lead nowhere. The candidates
+    // themselves are the blends they are without it, after every way they have.
+    let (stays, asks) = (std::cell::Cell::new(None::<f64>), std::cell::Cell::new(0));
+    let past_its_faces = |e: &KernelError| {
+        if stays.get().is_none() && asks.get() < most_asks && candidates.get() < budget {
+            asks.set(asks.get() + 1);
+            let code = crate::failure::code_for(e);
+            let sized = || solidcore_ops::with_failures_sized(|| fit_candidate(last.get(), &blend));
+            // not traced: a problem report's kernel case is a blend that was refused without it
+            if let Err(KernelError::TooLarge(why)) = solidcraft_smlib::trace::scoped(None, sized) {
+                stays.set(stays_on_its_faces_at(&why));
+            }
+            crate::failure::remember(e.clone(), code);
+        }
+        let stays_at = stays.get().filter(|at| *at < last.get())?;
+        Some(solidcore_ops::FitRefusal::PastItsFaces { stays_at })
     };
     let refusal = |e: &KernelError| match e {
         _ if stopped.get() => solidcore_ops::FitRefusal::Stop,
-        KernelError::TooLarge(why) => solidcore_ops::FitRefusal::TooLarge { named: named_fit(why) },
-        KernelError::Failed(_) | KernelError::Wrapper { .. } => solidcore_ops::FitRefusal::Failed,
+        KernelError::TooLarge(why) => match (stays_on_its_faces_at(why), named_fit(why)) {
+            (Some(stays_at), _) => solidcore_ops::FitRefusal::PastItsFaces { stays_at },
+            (None, Some(named)) => solidcore_ops::FitRefusal::TooLarge { named: Some(named) },
+            (None, None) => past_its_faces(e).unwrap_or(solidcore_ops::FitRefusal::TooLarge { named: None }),
+        },
+        KernelError::Failed(_) | KernelError::Wrapper { .. } => past_its_faces(e).unwrap_or(solidcore_ops::FitRefusal::Failed),
+        // Refused as bad input after the same edges took another size: it failed at this size
+        // alone. A strip's round at 3.605 mm "narrows to a point, so no fillet of any size fits",
+        // while 3.604 and 3.606 build (#38284).
+        KernelError::Invalid(_) if built.get() => solidcore_ops::FitRefusal::Failed,
         // Not a size the blend could not take: bad input, or the kernel's own fault.
         _ => solidcore_ops::FitRefusal::Stop,
     };
     let s = search(&candidate, &refusal)?;
+    // Cancelled between candidates, as while the widths of the faces were measured, which then came
+    // back as none: the search ended early, so its size is not the answer (#36093 review). Pinned by
+    // `a_search_cancelled_while_the_widths_are_measured_is_an_error`.
+    if crate::watch::cancelled() {
+        return Err(cancelled());
+    }
     Ok(FitSearch { found: s.found, smallest_refused: s.smallest_refused, tried: s.tried })
 }
 
@@ -3104,7 +3338,7 @@ fn fillet_max_each_estimated(
             }
             Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) if searches < MAX_SEARCHES => {
                 searches += 1;
-                let named = if let KernelError::TooLarge(why) = &e { named_fit(why) } else { None };
+                let named = if let KernelError::TooLarge(why) = &e { leading_fit(why) } else { None };
                 let (search, gone) = fillet_max_why_removing(body, &pts, radius, named, rounds)?;
                 removed.extend(gone);
                 match search.found {
@@ -3526,7 +3760,7 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
     let mut op = attempts::begin("app.chamfer");
     op.note("picks", &edges.len());
     op.note("distance", &distance);
-    let out = or_hole_named(body, edges, ("chamfer", distance), |b| chamfer_carrying_face_tried(b, edges, distance));
+    let out = or_hole_named(body, edges, ("chamfer", distance), |b| chamfer_carrying_face_tried(b, edges, distance), |e| e);
     op.end(&out);
     out
 }
@@ -3646,7 +3880,7 @@ fn chamfer_sides_in_full(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide
     op.note("d1", &d1);
     op.note("side", &format_args!("{side:?}"));
     let reach = chamfer_reach(d1, side);
-    let out = or_hole_named(body, edges, ("chamfer", reach), |b| chamfer_sides_carrying_face_tried(b, edges, d1, side, first));
+    let out = or_hole_named(body, edges, ("chamfer", reach), |b| chamfer_sides_carrying_face_tried(b, edges, d1, side, first), |e| e);
     op.end(&out);
     out
 }
@@ -8257,6 +8491,64 @@ mod tests {
         assert!(e.to_string().contains("the search for the largest size that fits cancelled"), "{e}");
     }
 
+    /// #36093 review: a cancel while the widths of the faces are measured ends the search with an
+    /// error too. Sizes up to 0.1 build and larger ones fail, so the search asks for the widths to
+    /// look past the failure; they end at 0.1, and it built nothing more. It returned 0.1 as the
+    /// largest size that fits.
+    #[test]
+    fn a_search_cancelled_while_the_widths_are_measured_is_an_error() {
+        struct Flag(std::sync::atomic::AtomicBool);
+        impl crate::watch::Watch for Flag {
+            fn cancelled(&self) -> bool {
+                self.0.load(std::sync::atomic::Ordering::Relaxed)
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        for cancel in [false, true] {
+            let flag = std::sync::Arc::new(Flag(std::sync::atomic::AtomicBool::new(false)));
+            let asked = std::cell::Cell::new(false);
+            let found = crate::watch::watching(flag.clone(), || {
+                let widths = || {
+                    asked.set(true);
+                    flag.0.store(cancel, std::sync::atomic::Ordering::Relaxed);
+                    vec![[0.1, 0.1]]
+                };
+                largest_that_fits_beside(0.3, None, widths, |at| {
+                    if at <= 0.1 + 1e-9 { Ok(body.clone()) } else { Err(KernelError::Failed("blend".into())) }
+                })
+            });
+            assert!(asked.get(), "the search looked past the failure");
+            match found {
+                Ok(s) => assert!(!cancel && s.found.is_some_and(|(at, _)| (at - 0.1).abs() < 1e-3), "not cancelled: 0.1 fits"),
+                Err(e) => assert!(cancel && e.to_string().contains("the search for the largest size that fits cancelled"), "{e}"),
+            }
+        }
+    }
+
+    /// #36093 review: a Stop pressed while the faces beside the edges are measured, for their
+    /// widths or for a chamfer's estimate, ends the measuring at the kernel's next check. The limit
+    /// is the least the steps before the measuring need, so only the measuring can meet it. Both
+    /// calls ran on without the stop token before and gave their answer.
+    #[test]
+    fn a_stop_ends_the_measuring_of_the_faces_beside_the_edges() {
+        let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let edges = [Vec3::new(5.0, 0.0, 10.0)];
+        let widths = || widths_beside(&body, &edges, solidcore_ops::Blend::Chamfer);
+        assert!(!widths().is_empty(), "a box's edge is straight between two planes");
+        let picks = || crate::blend_smlib::picked_edges(&body, &edges).is_ok();
+        let unkept = || picks() && body.ops_body_unkept().is_some();
+        let kept = || picks() && body.ops_body().is_some();
+        let least = |ready: &dyn Fn() -> bool| {
+            let enough = |polls: &u64| solidcraft_smlib::stop::within_polls(*polls, ready) == (true, false);
+            (1..10_000).find(enough).expect("the steps before the measuring end")
+        };
+        let (measured, stopped) = solidcraft_smlib::stop::within_polls(least(&unkept), widths);
+        assert!(stopped && measured.is_empty(), "the widths: {measured:?}");
+        let (_, stopped) = solidcraft_smlib::stop::within_polls(least(&kept), || chamfer_estimate(&body, &edges));
+        assert!(stopped, "the chamfer's estimate");
+    }
+
     /// Replay seed 242's selected edges, including tangent propagation as the command does.
     /// This asserts search behaviour, not a geometry golden: its returned body must be one of
     /// the validated blends it actually built, regardless of where the kernel's limit moves.
@@ -8289,6 +8581,204 @@ mod tests {
         assert!(radius > 0.0 && radius < 2.5, "{radius}");
         assert!(rounded.validity().is_empty(), "{:?}", rounded.validity());
         assert!(search.tried <= 22, "{} blends", search.tried);
+    }
+
+    /// The two scripts of #38284, step by step as the CLI runs them: a strip that ends in a taller
+    /// round boss as wide as it, one long top edge rounded with `fit: reduce`. As reported, a few
+    /// sizes failed by themselves between sizes that build: 5.20 mm on the first strip (its check
+    /// refused the solid), where the search settled at 5.19 mm, and 3.605 mm on the second (refused
+    /// as bad input), which refused that strip whole. The steps past such a size have their own
+    /// tests beside the search (`sizes_that_fail_between_sizes_that_build_do_not_end_the_search`).
+    /// The sizes are those that build next under the strip's width, as 0.70.0 found them.
+    ///
+    /// The volume is worked out by hand: at `y` in from the side the round goes down to
+    /// `r - sqrt(r^2 - (r - y)^2)`, at most the strip's height, over the strip's length up to the
+    /// boss's circle there (midpoint rule in `y = r u^2`).
+    #[test]
+    fn a_strip_ending_in_a_taller_boss_is_rounded_as_large_as_its_width_lets_it() {
+        for ([length, width, height], at, asked, largest) in
+            [([19.233, 6.548, 5.18], 2.885023234342813, 16.8737, 6.51), ([36.248, 3.621, 8.035], 16.311440933229996, 4.3456, 3.608)]
+        {
+            let boss = width / 2.0;
+            let strip = crate::build::box_solid(Vec3::ZERO, Vec3::new(length, width, height)).unwrap();
+            let drum = crate::build::cylinder(Vec3::new(length, boss, 0.0), Vec3::Z, boss, height + 5.0).unwrap();
+            let body = crate::boolean(&strip, &drum, crate::BoolOp::Union).unwrap().unwrap();
+            let edge = [Vec3::new(at, 0.0, height)];
+            let refused = fillet(&body, &edge, asked).unwrap_err();
+            assert!(matches!(refused, KernelError::TooLarge(_)), "{asked}: {refused}");
+            let hint = named_fit(&refused.to_string());
+            let (radii, rounded) = fillet_max_each(&body, &edge, asked, FilletTurn::Mitre, hint).unwrap().expect("a size that builds");
+            assert!(matches!(radii[..], [r] if (r - largest).abs() < 1e-9), "{asked}: {radii:?}, not {largest}");
+            assert!(rounded.validity().is_empty(), "{asked}: {:?}", rounded.validity());
+            let (n, r) = (20_000, largest);
+            let removed: f64 = (0..n)
+                .map(|i| {
+                    let u = (f64::from(i) + 0.5) / f64::from(n);
+                    let y = r * u * u;
+                    let depth = (r - (r * r - (r - y).det_powi(2)).max(0.0).sqrt()).min(height);
+                    let end = length - (boss * boss - (y - boss).det_powi(2)).max(0.0).sqrt();
+                    depth * end * 2.0 * r * u / f64::from(n)
+                })
+                .sum();
+            let whole = length * width * height + PI * boss * boss * (height + 5.0) - PI * boss * boss / 2.0 * height;
+            let left = crate::measure(&rounded).unwrap().volume;
+            assert!((left - (whole - removed)).abs() < 1e-8 * whole, "{asked}: {left}, by hand {}", whole - removed);
+        }
+    }
+
+    /// Fillets `picks` as `fit: reduce` does, asked at `asked`: the radius, the same for every
+    /// edge, and the volume left.
+    fn reduced_round(body: &Body, picks: &[Vec3], asked: f64) -> (f64, f64) {
+        let refused = fillet(body, picks, asked).unwrap_err();
+        let hint = leading_fit(&refused.to_string());
+        let (radii, rounded) = fillet_max_each(body, picks, asked, FilletTurn::Mitre, hint).unwrap().expect("a size that builds");
+        assert!(rounded.validity().is_empty(), "{asked}: {:?}", rounded.validity());
+        let r = radii.first().copied().unwrap();
+        assert!(radii.iter().all(|x| (x - r).abs() < 1e-12), "{asked}: {radii:?}");
+        (r, crate::measure(&rounded).unwrap().volume)
+    }
+
+    /// Two parts of the #36093 review, as `fit: reduce` rounds them. A block with a pocket
+    /// beside the edge, asked at 45.1394 mm: 3.53 fails where the round meets the pocket, and the
+    /// search went on past it to 44.95 mm, which leaves 0.000045 mm^3 of the block. It ends at the
+    /// face the round rolls on, 9.946 wide. A strip 17.7 wide with a drum at its end, both long top
+    /// edges asked at 52.045 mm: it settled at 5.89 mm, where 8.85, a full round over the top,
+    /// builds.
+    ///
+    /// The volumes are worked out by hand. The block: over `y` in from the side the round goes down
+    /// to `h - r + sqrt(r^2 - (r - y)^2)`, over the whole length, or beside the pocket no lower than
+    /// its floor (midpoint rule). The strip: its section less two quarter-round corners, and the
+    /// half drum past its end.
+    #[test]
+    fn a_reduced_round_neither_uses_up_the_part_nor_misses_a_full_round() {
+        let (length, width, height) = (39.149, 9.946, 16.752);
+        let (at, long) = (Vec3::new(11.7447, 3.523, 8.376), 15.6596);
+        let block = crate::build::box_solid(Vec3::ZERO, Vec3::new(length, width, height)).unwrap();
+        let tool = crate::build::box_solid(at, at + Vec3::new(long, width, height)).unwrap();
+        let block = crate::boolean(&block, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+        let (r, left) = reduced_round(&block, &[Vec3::new(11.533, 0.0, height)], 45.1394);
+        assert!(r > 3.52 && r <= width, "{r}");
+        let n = 200_000;
+        let by_hand: f64 = (0..n)
+            .map(|i| {
+                let y = (f64::from(i) + 0.5) / f64::from(n) * width;
+                let top = height - (r - (r * r - (r - y).max(0.0).det_powi(2)).sqrt());
+                let pocket = if y > at.y { long * (top - at.z).max(0.0) } else { 0.0 };
+                (length * top - pocket) * width / f64::from(n)
+            })
+            .sum();
+        assert!((left - by_hand).abs() < 1e-5 * by_hand, "{r}: {left}, by hand {by_hand}");
+
+        let (length, width, height, drum) = (26.104, 17.7, 19.634, 13.7438);
+        let boss = width / 2.0;
+        let strip = crate::build::box_solid(Vec3::ZERO, Vec3::new(length, width, height)).unwrap();
+        let end = crate::build::cylinder(Vec3::new(length, boss, 0.0), Vec3::Z, boss, drum).unwrap();
+        let strip = crate::boolean(&strip, &end, crate::BoolOp::Union).unwrap().unwrap();
+        let (r, left) = reduced_round(&strip, &[Vec3::new(9.267, 0.0, height), Vec3::new(9.267, width, height)], 52.045);
+        assert!((r - 8.85).abs() < 1e-9, "{r}");
+        let by_hand = length * (width * height - (2.0 - PI / 2.0) * r * r) + PI * boss * boss / 2.0 * drum;
+        assert!((left - by_hand).abs() < 1e-8 * by_hand, "{left}, by hand {by_hand}");
+    }
+
+    /// The third part of the #36093 review: a strip 6.81 wide and 5.34 high with a ball cut out of
+    /// its end, its top edge asked at 61.56 mm. 5.34 builds and 5.35 fails where the round meets the
+    /// ball, and the search goes on past it to 20.67 mm, which leaves 0.0004 mm^3 of the strip. So
+    /// the round is the largest that stays on the faces on both sides of its edge (#38866): 5.33,
+    /// one step under the strip's height, at which it would run out on the bottom edge and off the
+    /// side. The volume left is worked out by hand: over the width, the strip under the round less
+    /// the ball's slice there, both by the midpoint rule.
+    #[test]
+    fn a_reduced_round_of_a_strip_with_a_ball_cut_out_of_its_end_stays_on_the_strip() {
+        let (length, width, height) = (32.1, 6.81, 5.34);
+        let (centre, ball) = (Vec3::new(length, 2.07, 4.59), 6.6);
+        let strip = crate::build::box_solid(Vec3::ZERO, Vec3::new(length, width, height)).unwrap();
+        let tool = crate::build::sphere(centre, ball).unwrap();
+        let strip = crate::boolean(&strip, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+        let (r, left) = reduced_round(&strip, &[Vec3::new(7.98, 0.0, height)], 61.56);
+        assert!((r - 5.33).abs() < 1e-9, "{r}");
+        let (slices, rows) = (1500, 400);
+        let by_hand: f64 = (0..slices)
+            .map(|i| {
+                let y = (f64::from(i) + 0.5) / f64::from(slices) * width;
+                let top = height - r + (r * r - (r - y).max(0.0).det_powi(2)).sqrt();
+                let slice = ball * ball - (y - centre.y).det_powi(2);
+                let cut: f64 = (0..rows)
+                    .map(|j| (f64::from(j) + 0.5) / f64::from(rows) * top - centre.z)
+                    .map(|z| (slice - z * z).max(0.0).sqrt() * top / f64::from(rows))
+                    .sum();
+                (length * top - cut) * width / f64::from(slices)
+            })
+            .sum();
+        assert!((left - by_hand).abs() < 1e-5 * by_hand, "{r}: {left}, by hand {by_hand}");
+    }
+
+    /// #36093 review: a refusal that names the size at which the round stays on its faces does not
+    /// lead `fit: reduce` to it from larger ones that build. The end of a block 28 x 7.5 x 23.5 is cut
+    /// by a leaning cylinder whose own flat end lies in the block, 22 degrees off its top, so the top
+    /// edge ends on that flat. Up to 0.475 mm the round's front line stays on the front face; from
+    /// about 1.5 to 5.13 mm it runs past it, down the flat carried on, and builds; between and past
+    /// those it is refused naming 0.475. (At 5.13 mm the front line reaches the block's other end.)
+    /// Asked at 7 mm the request's own refusal named that size, at 14 the first one of the search, and
+    /// at 40 the request fails as an operation: each time 0.475 was kept, or no round at all. The
+    /// volume taken off is worked out by hand: over the round's section, the edge's length up to the
+    /// flat carried on (midpoint rule).
+    #[test]
+    fn a_reduced_round_is_not_led_to_the_size_that_stays_on_its_faces() {
+        let (length, width, height) = (28.0, 7.5, 23.5);
+        let (base, axis, tall) = (Vec3::new(29.0, 1.5, -1.5), Vec3::new(-0.4, -0.2, 1.0).normalized().unwrap(), 29.0);
+        let block = crate::build::box_solid(Vec3::ZERO, Vec3::new(length, width, height)).unwrap();
+        let tool = crate::build::cylinder(base, axis, 8.0, tall).unwrap();
+        let block = crate::boolean(&block, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+        let whole = crate::measure(&block).unwrap().volume;
+        for asked in [7.0, 14.0, 40.0] {
+            let (r, left) = reduced_round(&block, &[Vec3::new(8.0, 0.0, height)], asked);
+            assert!(r > 5.1 && r < 5.14, "{asked}: {r}");
+            let (rows, layers) = (2000, 200);
+            let removed: f64 = (0..rows)
+                .map(|i| {
+                    let y = (f64::from(i) + 0.5) / f64::from(rows) * r;
+                    let deep = r - (r * r - (r - y).det_powi(2)).sqrt();
+                    let along: f64 = (0..layers)
+                        .map(|j| {
+                            let z = height - (f64::from(j) + 0.5) / f64::from(layers) * deep;
+                            // where the flat carried on is at this height
+                            base.x + (tall - (y - base.y) * axis.y - (z - base.z) * axis.z) / axis.x
+                        })
+                        .map(|x| x.max(0.0) * deep / f64::from(layers))
+                        .sum();
+                    along * r / f64::from(rows)
+                })
+                .sum();
+            assert!((left - (whole - removed)).abs() < 1e-5 * whole, "{asked}: {r}: {left}, by hand {}", whole - removed);
+        }
+    }
+
+    /// A candidate refused as bad input ends the search as an error only while nothing has built
+    /// of the same edges: after that it is a size that fails by itself, and the search goes on past
+    /// it. Up to 3.608 builds, 3.605 is refused so (#38284's second strip).
+    #[test]
+    fn a_size_refused_as_bad_input_between_sizes_that_build_does_not_end_the_search() {
+        let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let bad = || KernelError::Invalid("a face beside its edge narrows to a point".into());
+        let search = largest_that_fits_beside(
+            4.3456,
+            None,
+            || vec![[3.621, 8.035]],
+            |r| match r {
+                r if (r - 3.605).abs() < 1e-9 => Err(bad()),
+                r if r < 3.6085 => Ok(body.clone()),
+                _ => Err(KernelError::TooLarge(format!("too large; {}", largest_fit_note("radius", 3.611)))),
+            },
+        )
+        .unwrap();
+        assert_eq!(search.found.map(|f| f.0), Some(3608.0 * 0.001));
+        let calls = std::cell::Cell::new(0);
+        let refused = largest_that_fits(4.3456, None, |_| {
+            calls.set(calls.get() + 1);
+            Err(bad())
+        });
+        assert!(matches!(refused, Err(KernelError::Invalid(_))));
+        assert_eq!(calls.get(), 1, "bad input for the first size is bad input for all");
     }
 
     /// A search that builds a candidate reports it and no refusal.
@@ -8453,6 +8943,48 @@ mod tests {
             let refused = refused.to_string();
             assert!(refused.ends_with(&format!("the largest that fits is {scale} times the distances given")), "{refused}");
         }
+    }
+
+    /// #45198: the 32 x 22 pocket above with a blind hole in its floor, of radius 1 and 3 deep, its
+    /// middle 19 from the chamfered wall. A chamfer of d past the rim meets the floor d from the
+    /// wall. Under 20, the hole's far rim, the hole stays open and runs on up through the chamfer;
+    /// from 20 on the chamfer covers its mouth whole and fills it, as 22, the largest without the
+    /// hole, does. So asked 22.5 the largest named is 19.99, the last of the search's steps of 0.01
+    /// under 20. It adds the triangle of 19.99 cut off 16 above the floor, less the hole's column
+    /// under the chamfer: the chamfer stands d - u over the floor u from the wall, so with u = 19 + t
+    /// and a = d - 19 the column is the integral of (a - t) 2 sqrt(1 - t^2) from -1 to a,
+    /// a (a sqrt(1 - a^2) + asin a + pi / 2) + 2/3 (1 - a^2)^(3/2). By two distances, 24 along the
+    /// floor and 30 up the wall, the largest scale is 0.833 (19.992 along the floor), not the 0.916
+    /// that reaches 21.984 of the floor's 22.
+    #[test]
+    fn the_largest_chamfer_past_a_pocket_s_rim_keeps_a_hole_in_its_floor() {
+        let block = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        let pocket = crate::box_solid(Vec3::new(4.0, 4.0, 4.0), Vec3::new(36.0, 26.0, 21.0)).unwrap();
+        let hole = crate::cylinder(Vec3::new(20.0, 23.0, 1.0), Vec3::Z, 1.0, 4.0).unwrap();
+        let body = crate::boolean(&block, &pocket, crate::BoolOp::Cut).unwrap().unwrap();
+        let body = crate::boolean(&body, &hole, crate::BoolOp::Cut).unwrap().unwrap();
+        let edge = [Vec3::new(20.0, 4.0, 4.0)];
+        let before = crate::measure(&body).unwrap().volume;
+        assert!((before - (40.0 * 30.0 * 20.0 - 32.0 * 22.0 * 16.0 - 3.0 * PI)).abs() < 1e-6, "{before}");
+        assert!(matches!(chamfer_carrying_face(&body, &edge, 22.5), Err(KernelError::TooLarge(_))));
+        let added = |size: f64| {
+            let a = size - 19.0;
+            let column = a * (a * (1.0 - a * a).sqrt() + a.det_asin() + PI / 2.0) + 2.0 / 3.0 * (1.0 - a * a) * (1.0 - a * a).sqrt();
+            32.0 * (size * size - (size - 16.0) * (size - 16.0)) / 2.0 - column
+        };
+        for hint in [None, Some(16.0)] {
+            let (size, made) = chamfer_max_why(&body, &edge, 22.5, hint).unwrap().found.unwrap();
+            assert!((size - 19.99).abs() < 1e-9, "{hint:?}: {size}");
+            crate::validation::check_kept(&made).unwrap();
+            let got = crate::measure(&made).unwrap().volume - before;
+            assert!((got - added(size)).abs() < 1e-6, "{hint:?}: added {got}, not {}", added(size));
+        }
+        let made = chamfer_carrying_face(&body, &edge, 19.99).unwrap();
+        let got = crate::measure(&made).unwrap().volume - before;
+        assert!((got - added(19.99)).abs() < 1e-6, "added {got}, not {}", added(19.99));
+        let first = FirstFace { along: Some(Vec3::Z), flip: false, sewn_from: None };
+        let refused = chamfer_sides_carrying_face(&body, &edge, 24.0, ChamferSide::Distance(30.0), first).unwrap_err().to_string();
+        assert!(refused.ends_with("the largest that fits is 0.833 times the distances given"), "{refused}");
     }
 
     /// #38749: a post of radius 2.06 whose top slants 45 degrees, a flat top cutting the slant's rim

@@ -26,6 +26,7 @@ mod drawn_twice;
 mod ellipse_axes;
 mod ends;
 mod equation;
+pub mod fit;
 mod fonts;
 mod freeform_offset;
 mod group;

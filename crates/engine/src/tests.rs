@@ -2020,7 +2020,7 @@ mod weld_tests {
     fn one_bead(s: &Session) -> ([f64; 3], [f64; 3]) {
         let world = s.world_state().unwrap();
         let shown = s.with_weld_beads(world.clone());
-        let [bead] = &shown.bodies[world.bodies.len()..] else { panic!("{} beads", shown.bodies.len() - world.bodies.len()) };
+        let [bead] = &shown.bodies.as_slice()[world.bodies.len()..] else { panic!("{} beads", shown.bodies.len() - world.bodies.len()) };
         let b = bead.body.exact_bounds().unwrap();
         ([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z])
     }
@@ -4814,7 +4814,7 @@ mod weld_tests {
             // the bodies of the design and the live beads over them
             let metal = |s: &Session, count: usize, mm3: f64| -> Told {
                 let world = s.world_state().map_err(text)?;
-                let shown: Vec<solidcraft_doc::ModelBody> = s.with_weld_beads(world).bodies.clone();
+                let shown: Vec<solidcraft_doc::ModelBody> = s.with_weld_beads(world).bodies.to_vec();
                 let v = volume(&shown)?;
                 if shown.len() == count && (v - mm3).abs() < 1.0 { Ok(()) } else { Err(format!("{} bodies, {v} mm3", shown.len())) }
             };
@@ -5238,7 +5238,7 @@ mod weld_tests {
             s.execute("weld.create", &weld).unwrap();
         }
         // on webs 40 long: a² x 40 and five faces each, in the order of the design's welds
-        let check = |beads: &[solidcraft_doc::ModelBody]| {
+        let check = |beads: &solidcraft_doc::BodySlice| {
             assert_eq!(beads.len(), throats.len());
             for (n, (bead, a)) in (1..).zip(beads.iter().zip(throats)) {
                 assert_eq!(bead.name, format!("W{n} fillet 1"));
@@ -5246,9 +5246,9 @@ mod weld_tests {
                 assert!((volume - a * a * 40.0).abs() < 1e-3 && bead.body.face_count() == 5 && !bead.body.is_mesh(), "a{a}: {volume}");
             }
         };
-        check(&s.weld_beads());
+        check(&solidcraft_doc::BodyList::from(s.weld_beads()));
         *s.weld_beads.lock().unwrap() = Default::default();
-        check(&s.weld_beads());
+        check(&solidcraft_doc::BodyList::from(s.weld_beads()));
         // and in the background, as an opened design's: the window thread has nothing left to mesh
         *s.weld_beads.lock().unwrap() = Default::default();
         let world = s.world_state().unwrap();
@@ -7958,6 +7958,7 @@ mod native_cad_import;
 mod near_crossings_saved;
 mod needle_top_taper_saved;
 mod notch_rounds_ball_saved;
+mod notched_bar_import_saved;
 mod nudge_slivers;
 mod nut_chamfer_saved;
 mod offset_after_curvature_corner_saved;
@@ -7997,6 +7998,7 @@ mod primitive_points;
 mod reduced_rim_round_saved;
 mod renamed_join_pieces;
 mod repair_flat_face_with_a_hole_saved;
+mod repair_loose_faces_saved;
 mod rib_roots_saved;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
@@ -8068,6 +8070,7 @@ mod square_bar_ball_corners_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
 mod step_loose_edge_saved;
+mod step_materials;
 mod steps_fixed_since_saved;
 mod stitch_face_history_saved;
 mod stitch_mirrored_nose_saved;
@@ -28612,18 +28615,20 @@ fn step_evaluation_byte_budget_bounds_unshared_states_and_keeps_undo_exact() {
 
     // Renaming the first body rebuilds every downstream `Arc<ModelState>` while preserving
     // `NamingOrigin::before` links to the original states. A second rename replaces the first
-    // renamed states (which nothing in the live model points to any more), so all 8 of them
-    // (36 body slots) are charged as unshared containers.
+    // renamed states from the second on (which nothing in the live model points to any more). The
+    // states share the bodies a rename leaves alone (#27041), so beside the model those 7 hold
+    // themselves, their lists of bodies (35 slots) and two records of the second body: as its
+    // feature made it, and as the features after it see it.
     run(&mut s, "body.rename", json!({"body": "Box0", "name": "Box0Renamed"}));
     run(&mut s, "body.rename", json!({"body": "Box1", "name": "Box1Renamed"}));
     assert_eq!(s.undo.iter().filter(|step| step.evaluated.is_some()).count(), 2);
 
     let newest = s.undo.last().and_then(|step| step.evaluated.as_ref()).expect("second rename kept evaluation");
     let newest_bytes = s.model.step_evaluation_ledger().try_charge(newest, usize::MAX).expect("unbounded charge succeeds");
-    assert!(
-        newest_bytes >= 36 * std::mem::size_of::<solidcraft_doc::ModelBody>(),
-        "expected unshared container bytes for 8 rebuilt states (36 body slots), got {newest_bytes}"
-    );
+    let body = std::mem::size_of::<solidcraft_doc::ModelBody>();
+    let own = 7 * std::mem::size_of::<solidcraft_doc::ModelState>() + 35 * std::mem::size_of::<usize>() + 2 * body;
+    assert!(newest_bytes >= own, "expected the bytes of 7 rebuilt states, their 35 slots and 2 bodies ({own}), got {newest_bytes}");
+    assert!(newest_bytes < 35 * body, "Speed #27041 (S3): the step holds a body for each of its 35 slots again: {newest_bytes} bytes");
 
     // A budget sized for only the newest step keeps it and drops the older one, and a zero
     // budget drops both.
