@@ -376,7 +376,8 @@ fn pole_and_cone_off(exact: bool, off: f64) -> (Kernel, Brep, f64, Vec<(Surface,
         ((m.x * m.x + m.y * m.y).sqrt() - R).abs() < 1e-3 && m.z > -10.0 && m.z < 4.0
     });
     assert_eq!(rim.len(), 2, "the conic's two halves");
-    fillet_edges(&mut k, &mut b, &rim, FILLET, 1, 1, 1.0).unwrap();
+    fillet_edges(&mut k, &mut b, &rim, FILLET, 1, 1, 1.0)
+        .unwrap_or_else(|e| panic!("{off:e}: {e:?}"));
     let rounds = round_faces(&b);
     (k, b, before, rounds)
 }

@@ -2667,7 +2667,8 @@ pub enum ClassSurface {
         /// spine the offsets give, the class's tolerance for a conic pair (#44203). Two
         /// quadrics have a pair of plane conics in common only where they touch a common ball
         /// exactly. Supports read from a body do so within its tolerance, so the spine is the
-        /// one offset's own conic, near the other offset and not on it.
+        /// one offset's own conic, near the other offset and not on it. The net may be as far
+        /// from the canal surface about that spine.
         within: f64,
         /// The ball's radius.
         radius: f64,
@@ -2734,7 +2735,7 @@ pub fn check_exact_net(k: &Kernel, net: &Surface, check: &ExactNetCheck) -> Resu
                     "the spine is off the faces' offsets",
                 ));
             }
-            lies_on_canal(&form, spine, map, *radius)?
+            lies_on_canal(&form, spine, map, *radius, *within)?
         }
     };
     if !on {
@@ -3271,6 +3272,11 @@ fn spine_piece(
 /// the net, both about the spine's first point) is within the rounding of computing it,
 /// `gamma_K` times the size of its terms in the absolute points, as [`lies_on`]. A patch
 /// whose span runs over a joint of the spine's segments, or off the spine, is not on it.
+/// With `within` above 0 the net may also be that far from the canal surface: the round of a
+/// conic pair runs between its supports, and a support is that far from the ball about a spine
+/// that is the other offset's own conic (#44203). `||X V - W Y|^2 - r^2 W^2 V^2|` is then at most
+/// `2 r within W^2 V^2`, which for positive weights its coefficients prove against the least of
+/// them.
 ///
 /// # Errors
 ///
@@ -3280,6 +3286,7 @@ fn lies_on_canal(
     spine: &BSplineCurve,
     map: &LeaderMap,
     radius: f64,
+    within: f64,
 ) -> Result<bool> {
     let nurb = form.gw_nurb().ok_or_else(|| {
         Failure::new(OP_EXACT, SurfaceFailure::NoNurb)
@@ -3353,7 +3360,16 @@ fn lies_on_canal(
             let ya = y.iter().map(BPoly::max_abs).fold(0.0_f64, f64::max) + om * vm;
             let size = xa * vm + wm * ya + radius * wm * vm;
             let spine_degree = v.p.max(v.q);
-            let tol = gamma(8 * (p + spine_degree + 1) * (q + spine_degree + 1) + 16) * size * size;
+            let mut tol =
+                gamma(8 * (p + spine_degree + 1) * (q + spine_degree + 1) + 16) * size * size;
+            if within > 0.0 {
+                let least = |p: &BPoly| p.c.iter().copied().fold(f64::INFINITY, f64::min).max(0.0);
+                let weights = least(&ws) * least(&v);
+                let room = 2.0 * radius.abs() * within * weights * weights;
+                if room.is_finite() {
+                    tol += room;
+                }
+            }
             if !f.c.iter().all(|c| c.abs() <= tol) {
                 return Ok(false);
             }
