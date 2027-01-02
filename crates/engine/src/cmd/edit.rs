@@ -1960,6 +1960,15 @@ fn dropped_sheet_changes(results: &[solidcraft_doc::FeatureResult]) -> Vec<(u64,
     dropped
 }
 
+/// Whether the feature `made` is a Remove step whose body a later Import brings again, as one kept
+/// as it was saved does: the step changed nothing that the sheet's features could lose (#45511).
+fn import_replaces_removed(doc: &Document, made: u64) -> bool {
+    let Some(at) = doc.features.iter().position(|f| f.id == made) else { return false };
+    let Some((f, later)) = doc.features.split_at_checked(at).and_then(|(_, rest)| rest.split_first()) else { return false };
+    let FeatureKind::Remove { bodies, .. } = &f.kind else { return false };
+    later.iter().any(|l| !l.suppressed && matches!(l.kind, FeatureKind::Import { .. }) && bodies.iter().any(|b| l.body_names.contains(&b.0)))
+}
+
 /// Whether a feature that is coming back (`back`) has a change a later sheet metal feature would
 /// drop (#34081): its name and the dropping feature's. The whole history is built without the
 /// timeline marker, so a marker rolled back before the later feature does not hide it. A sheet
@@ -1975,7 +1984,8 @@ fn unsuppressed_but_lost(s: &Session, back: &[u64]) -> Option<(String, String)> 
     model.keep(s.model.kept());
     for _ in 0..=doc.features.len() {
         model.evaluate(&doc);
-        let dropped = dropped_sheet_changes(&model.results);
+        let mut dropped = dropped_sheet_changes(&model.results);
+        dropped.retain(|(made, _)| !import_replaces_removed(&doc, *made));
         if let Some((made, later)) = dropped.iter().find(|(made, _)| back.contains(made)) {
             let name = doc.feature(*made).map(|f| f.name.clone()).unwrap_or_default();
             return Some((name, later.clone()));

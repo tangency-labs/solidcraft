@@ -5154,3 +5154,61 @@ fn a_cuts_note_names_a_renamed_piece_now_opened_and_rebuilt() {
     opened.execute("timeline.compute_all", &json!({})).unwrap();
     assert_eq!(said_by_features(&mut opened), renamed);
 }
+
+/// Switching the Remove step of a kept body off shows the saved body beside the rebuilt one, under
+/// a numbered name; switching it on again gives the saved body its own name back, also in the file
+/// saved in between (#45511). The sheet design keeps Plate twice, and came out with a second body,
+/// `Plate (2)`.
+#[test]
+fn a_kept_body_has_its_name_again_when_its_remove_step_is_back() {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, bytes) in [
+        ("shell.sc", &include_bytes!("../tests/fixtures/shell-cavity-0.64.0.sc")[..]),
+        ("sheet.sc", &include_bytes!("../tests/fixtures/sheet-kept-cut-0.73.0.sc")[..]),
+        ("same.sc", &include_bytes!("../tests/fixtures/sheet-kept-same-0.73.0.sc")[..]),
+        ("lip.sc", &include_bytes!("../tests/fixtures/sheet-kept-lip-0.73.0.sc")[..]),
+    ] {
+        let path = dir.path().join(file);
+        std::fs::write(&path, bytes).unwrap();
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        let before = volumes(&s);
+        let steps: Vec<String> = s.kept_as_saved().iter().map(|k| s.doc.feature(k.remove.unwrap()).unwrap().name.clone()).collect();
+        assert!(!steps.is_empty(), "{file}");
+        for step in steps {
+            s.execute("timeline.suppress", &json!({"feature": step, "suppressed": true})).unwrap();
+            assert!(volumes(&s).len() > before.len(), "{file}: both bodies show while {step} is off");
+            let saved = dir.path().join(format!("off-{file}"));
+            s.execute("file.save_as", &json!({"path": saved})).unwrap();
+            let mut again = Session::default();
+            again.execute("doc.open", &json!({"path": saved})).unwrap();
+            for s in [&mut s, &mut again] {
+                s.execute("timeline.suppress", &json!({"feature": step, "suppressed": false})).unwrap();
+                let now = volumes(s);
+                assert_eq!(now.len(), before.len(), "{file}, {step}: {now:?}");
+                for ((name, volume), (was, want)) in now.iter().zip(&before) {
+                    assert!(name == was && (volume - want).abs() < 1e-3, "{file}, {step}: {now:?}, before {before:?}");
+                }
+            }
+        }
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// A feature made on the numbered body while the Remove step is off keeps finding it once the step
+/// is back.
+#[test]
+fn a_numbered_kept_body_a_later_feature_names_keeps_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shell.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/shell-cavity-0.64.0.sc")).unwrap();
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    let step = s.doc.feature(s.kept_as_saved()[0].remove.unwrap()).unwrap().name.clone();
+    s.execute("timeline.suppress", &json!({"feature": step, "suppressed": true})).unwrap();
+    s.execute("solid.move", &json!({"bodies": ["Part (2)"], "translate": [100, 0, 0]})).unwrap();
+    s.execute("timeline.suppress", &json!({"feature": step, "suppressed": false})).unwrap();
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    assert!(volumes(&s).iter().any(|(name, _)| name == "Part (2)"), "{:?}", volumes(&s));
+    crate::wait_for_kept_designs();
+}
