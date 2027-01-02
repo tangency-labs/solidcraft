@@ -1933,6 +1933,53 @@ fn a_blend_past_a_line_across_the_wall_alone_or_ending_in_a_nick_is_as_before() 
     }
 }
 
+/// What a round of 8 on that plate's corner takes, seen from above, between x = `from` and x = `to`, of
+/// a strip along the wall `wide` wide: the lesser of `8 - √(64 - (8 - x)²)` and `wide`, summed.
+fn rounded_off_beside_the_wall(from: f64, to: f64, wide: f64) -> f64 {
+    let within = |u: f64| 8.0 * u - (u * (64.0 - u * u).sqrt() + 64.0 * (u / 8.0).det_asin()) / 2.0;
+    // (up to there the round takes the strip's whole width)
+    let whole_to = (8.0 - (64.0 - (8.0 - wide) * (8.0 - wide)).sqrt()).clamp(from, to);
+    wide * (whole_to - from) + within(8.0 - whole_to) - within(8.0 - to)
+}
+
+/// With a line across the top alone, a round on that plate's corner takes what stands on the top
+/// flush with the wall as it takes the wall, and as it did before rounds were built past lines
+/// across both: a rib, the same with its upright edges chamfered, one over a hole through it, a post
+/// less deep than the round, and a lip along the wall.
+#[test]
+fn a_round_past_a_line_on_the_top_alone_takes_what_is_flush_with_the_wall_as_before() {
+    let block = |operation: &str, [x, y, z]: [f64; 3], [length, width, height]: [f64; 3]| {
+        let at = json!([x, y, z]);
+        ("solid.box", json!({"corner": at, "length": length, "width": width, "height": height, "operation": operation, "targets": ["Plate"]}))
+    };
+    let chamfered = ("solid.chamfer", json!({"edges": [[4, 0, 5.5], [5, 0, 5.5]], "distance": 0.3}));
+    let rib = || block("join", [4.0, 0.0, 5.0], [1.0, 12.0, 1.0]);
+    let over_rib = rounded_off_beside_the_wall(4.0, 5.0, 8.0);
+    let cases = [
+        ("rib", vec![rib()], 12.0, over_rib),
+        ("chamfered rib", vec![rib(), chamfered], 12.0 - 0.09, over_rib - 0.09),
+        (
+            "rib over a hole",
+            vec![block("join", [4.0, 0.0, 5.0], [1.0, 12.0, 2.0]), block("cut", [3.0, 0.3, 5.0], [3.0, 0.25, 0.5])],
+            24.0 - 0.125,
+            2.0 * over_rib - 0.125,
+        ),
+        ("post", vec![block("join", [4.0, 0.0, 5.0], [1.0, 0.7, 1.0])], 0.7, rounded_off_beside_the_wall(4.0, 5.0, 0.7)),
+        ("lip", vec![block("join", [3.5, 0.0, 5.0], [3.5, 1.0, 1.0])], 3.5, rounded_off_beside_the_wall(3.5, 7.0, 1.0)),
+    ];
+    for (name, steps, stands, taken) in cases {
+        let mut s = plate_split_near_its_corner(&[]);
+        for (command, params) in steps {
+            run(&mut s, command, params);
+        }
+        let line = json!({"origin": [3, 0, 0], "normal": [1, 0, 0]});
+        run(&mut s, "solid.split_face", json!({"faces": [[39, 29, 5]], "plane": line}));
+        has_volume(&mut s, 6000.0 + stands, name);
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 2.5]], "radius": 8}));
+        has_volume(&mut s, PLATE_ROUNDED + stands - taken, &format!("{name}, rounded"));
+    }
+}
+
 /// `boss-foot-round-reduce-turned-0.70.0.sc`, saved by SolidCraft 0.70.0: the body of
 /// `boss-foot-round-reduce-0.69.0.sc` with the small boss at 45 degrees and the foot picked opposite
 /// it, asked for 1.5 and rounded 0.999. The foot is then one edge whose round meets itself behind
