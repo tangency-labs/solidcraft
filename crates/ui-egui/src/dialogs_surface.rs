@@ -67,8 +67,10 @@ crate::dialog_descriptor::dialog_descriptors! {
         // neither row changes the other's: Each Other shows and sends it, and Continue takes it back.
         // `extend_target`: up to a whole surface body, that body grows to meet the extension too
         // (Extend the target too, [`extend_options`]); sent with a whole body only (`commands`).
+        // `shrink_surface`: as in Trim and Split Face ([`shrink_row`]); always sent, as an edit that
+        // leaves it out keeps the feature's own.
         Extend("surface.extend", "EXTEND", [("Edges", EDGES, true)],
-            FeatureKind::SurfaceExtend { distance, up_to, mode, angle, extend_target, .. }) {
+            FeatureKind::SurfaceExtend { distance, up_to, mode, angle, extend_target, shrink_surface, .. }) {
             distance: String = "10 mm".into() => distance.to_string(),
             to_object: bool = false => matches!(up_to, Some(ExtendTo::Plane(_) | ExtendTo::Face(_) | ExtendTo::Body(_))),
             each_other: bool = false => matches!(up_to, Some(ExtendTo::EachOther)),
@@ -78,6 +80,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             angle: String = EXTEND_ANGLE.into() => angle.as_ref().map_or_else(|| EXTEND_ANGLE.to_string(), ToString::to_string),
             flip: bool = false => angle.as_ref().is_some_and(|a| a.to_string().trim() == EXTEND_RIGHT_ANGLES[1]),
             extend_target: bool = false => *extend_target,
+            shrink_surface: bool = false => *shrink_surface,
         } => {
             let mut p = if *to_object || *each_other || *bounds { json!({}) } else { json!({"distance": distance}) };
             let mode = extend_sent_mode(*mode, *level, *each_other, *bounds);
@@ -90,6 +93,7 @@ crate::dialog_descriptor::dialog_descriptors! {
                 p["mode"] = json!("law");
                 p["angle"] = json!(EXTEND_RIGHT_ANGLES[usize::from(*flip)]);
             }
+            p["shrink_surface"] = json!(shrink_surface);
             p
         };
         Fair("surface.fair", "ui.fair_surface_title", [("Surface or faces", BODIES | FACES, true)],
@@ -259,11 +263,14 @@ crate::dialog_descriptor::dialog_descriptors! {
             },
             /// `direction`: the stored sweep direction of trimming curves (none: the sketch's normal).
             /// `face_normal`: the stored choice to project them along the surface's normal instead.
+            /// `shrink_surface`: each face cut along its surface's own lines gets a surface of its
+            /// own ([`shrink_row`]).
             Trim {
                 extend: bool,
                 stitch: bool,
                 direction: Option<Vec3>,
                 face_normal: bool,
+                shrink_surface: bool,
             },
             /// `holes`: an index into [`UNTRIM_HOLES`].
             /// `full`: the feature's full outer boundary (`outer: "full"`), kept through an edit and
@@ -277,9 +284,11 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// `direction`: the stored sweep direction of the sketch's curves, one no pick stands
             /// for (Edit Feature); `keep_direction`: it is used while no direction is picked
             /// (unticked: the default, the sketch's normal or the faces' normal at each 3D curve).
+            /// `shrink_surface`: as Trim's.
             SplitFace {
                 direction: Option<Vec3>,
                 keep_direction: bool,
+                shrink_surface: bool,
             },
         }
     }
@@ -739,16 +748,62 @@ fn extend_sent_mode(mode: usize, level: usize, each_other: bool, bounds: bool) -
 
 /// Extend's Options, the last of its rows. Extend the target too shows with a whole surface body in
 /// To Object: a solid's faces can't grow, and a plane or one face has nothing to. Turned on, it
-/// stays shown while a body is picked, so it can be turned off.
+/// stays shown while a body is picked, so it can be turned off. Back to Bounds cuts nothing, so it
+/// offers no surface of the face's own ([`shrink_row`]).
 pub(crate) fn extend_options(app: &SolveApp, host: &mut impl ToolBody, k: &mut Surf, inputs: &[SelInput]) {
-    let Surf::Extend { to_object: true, extend_target, .. } = k else { return };
-    let Some(Sel::Body { name }) = inputs.iter().find(|i| i.label == EXTEND_TO).and_then(|i| i.items.first()) else { return };
-    let solid = crate::open_meshing::session_world(&app.session).body(name).is_some_and(|b| !b.is_surface());
-    if solid && !*extend_target {
-        return;
+    let cuts = matches!(k, Surf::Extend { bounds: false, .. }) && cuts_a_spline(app, k, inputs);
+    let Surf::Extend { to_object, extend_target, shrink_surface, .. } = k else { return };
+    let target = inputs.iter().find(|i| i.label == EXTEND_TO).and_then(|i| i.items.first());
+    let grows = match target {
+        Some(Sel::Body { name }) if *to_object => {
+            *extend_target || crate::open_meshing::session_world(&app.session).body(name).is_none_or(|b| b.is_surface())
+        }
+        _ => false,
+    };
+    let mut options = Vec::new();
+    if grows {
+        options.push(Field::toggle("extend_target", "ui.extend_target_too", extend_target).with_help(tr!("ui.extend_target_too_tip")));
     }
-    let target = Field::toggle("extend_target", "ui.extend_target_too", extend_target).with_help(tr!("ui.extend_target_too_tip"));
-    render(host, [Field::options("extend_options", vec![target])]);
+    options.extend(shrink_row(shrink_surface, cuts));
+    if !options.is_empty() {
+        render(host, [Field::options("extend_options", options)]);
+    }
+}
+
+/// The switch of Trim, Extend and Split Face that gives each face cut along its surface's own lines
+/// a surface over the face alone (#36722). It shows where a spline face is cut (`cuts`,
+/// [`cuts_a_spline`]): a plane, a cylinder and the like are left as they are. Turned on, it stays
+/// shown, so it can be turned off.
+fn shrink_row(shrink_surface: &mut bool, cuts: bool) -> Option<Field<'_>> {
+    if !cuts && !*shrink_surface {
+        return None;
+    }
+    Some(Field::toggle("shrink_surface", "ui.shrink_surface", shrink_surface).with_help(tr!("ui.shrink_surface_tip")))
+}
+
+/// Whether what a Trim, an Extend or a Split Face cuts has a spline face: a face picked to split, or
+/// any face of the sheet trimmed, of the other sheet of a mutual trim, of the body extended or of
+/// the one that grows to meet it.
+pub(crate) fn cuts_a_spline(app: &SolveApp, k: &Surf, inputs: &[SelInput]) -> bool {
+    use solidcraft_engine::kernel::{FaceLabel, face_label};
+    let target = || inputs.iter().find(|i| i.label == EXTEND_TO).and_then(|i| i.items.first());
+    let picks: Vec<&Sel> = match k {
+        Surf::Trim { .. } => items(inputs, 0).iter().chain(items(inputs, 3)).collect(),
+        // Its edges are all on one body.
+        Surf::Extend { to_object, extend_target, .. } => {
+            items(inputs, 0).first().into_iter().chain(target().filter(|_| *to_object && *extend_target)).collect()
+        }
+        Surf::SplitFace { .. } => items(inputs, 0).iter().collect(),
+        _ => return false,
+    };
+    let st = crate::open_meshing::session_world(&app.session);
+    picks.into_iter().any(|pick| match pick {
+        Sel::Face { body, index, .. } => st.body(body).is_some_and(|b| face_label(&b.body, *index) == FaceLabel::Spline),
+        Sel::Body { name: body } | Sel::Edge { body, .. } => {
+            st.body(body).is_some_and(|b| !b.body.is_mesh() && (0..b.body.face_count()).any(|face| face_label(&b.body, face) == FaceLabel::Spline))
+        }
+        _ => false,
+    })
 }
 
 /// Extend's `mode` words by the dialog's index: natural, then tangent (G1) and curvature (G2), the
@@ -922,9 +977,9 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "surface.ruled" => {
             Surf::Ruled { distance: crate::dialogs::length_default(&app.session, "10"), mode: 0, angle: "5 deg".into(), flip: false, round: false }
         }
-        "surface.trim" => Surf::Trim { extend: false, stitch: false, direction: None, face_normal: false },
+        "surface.trim" => Surf::Trim { extend: false, stitch: false, direction: None, face_normal: false, shrink_surface: false },
         "surface.untrim" => Surf::Untrim { holes: 0, outer: false, in_place: false, full: false },
-        "solid.split_face" => Surf::SplitFace { direction: None, keep_direction: false },
+        "solid.split_face" => Surf::SplitFace { direction: None, keep_direction: false, shrink_surface: false },
         _ => Surf::simple_start(id)?.0,
     };
     let i = inputs(&k);
@@ -949,7 +1004,8 @@ pub(crate) fn offset_advanced(host: &mut impl ToolBody, k: &mut Surf, inputs: &[
 
 /// The rows after the inputs; true when Enter was pressed in a field. A choice that adds or
 /// removes a pick input (To Object of Extend and Surface Extrude) changes `inputs` and `active`.
-/// `opening_offset` is the offset Surface Extrude's Start takes when Offset is first chosen.
+/// `opening_offset` is the offset Surface Extrude's Start takes when Offset is first chosen;
+/// `cuts` says whether a Trim or a Split Face cuts a spline face ([`cuts_a_spline`]).
 pub(crate) fn rows(
     host: &mut impl ToolBody,
     k: &mut Surf,
@@ -957,6 +1013,7 @@ pub(crate) fn rows(
     active: &mut usize,
     drafts: &mut crate::dialogs::ModeDrafts,
     opening_offset: String,
+    cuts: bool,
 ) -> bool {
     let mut enter = false;
     match k {
@@ -1260,7 +1317,7 @@ pub(crate) fn rows(
                 enter |= fullness_row(host, "bo_fullness", "ui.fullness", crown, tr!("ui.fullness_boundary_tip"));
             }
         }
-        Surf::Trim { extend, stitch, face_normal, .. } => {
+        Surf::Trim { extend, stitch, face_normal, shrink_surface, .. } => {
             let mut options = vec![Field::toggle("extend", "Extend to meet", extend), Field::toggle("stitch", "Stitch the kept pieces", stitch)];
             // Only sketch curves are projected; the row shows while some are picked as the
             // tool, or while a saved trim already projects along the normal (Edit Feature).
@@ -1271,6 +1328,7 @@ pub(crate) fn rows(
                         .with_help(solidcraft_ui_text::tr_by_id("ui.trim_face_normal_tip")),
                 );
             }
+            options.extend(shrink_row(shrink_surface, cuts));
             render(host, [Field::section("trim_options", "Options", true, options)]);
         }
         Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, crate::dialogs_sweep::Picks { inputs, active, drafts }, "ss"),
@@ -1289,30 +1347,27 @@ pub(crate) fn rows(
                 enter |= loft_keep_rows(host, keep_between, picks);
             }
         }
-        Surf::SplitFace { direction, keep_direction } => {
+        Surf::SplitFace { direction, keep_direction, shrink_surface } => {
             if let Some(tool) = inputs.get_mut(SPLIT_TOOL) {
                 tidy_split_tool(&mut tool.items);
             }
             // A saved direction no pick stands for (Edit Feature): used while it is ticked and no
             // direction is picked. Shown whatever the Direction pick holds, so a pick changes only
             // its own value and never the rows around it.
+            let mut options = Vec::new();
             if let Some(d) = direction {
                 let shown = format!("{}, {}, {}", d.x, d.y, d.z);
                 render(host, [Field::value("split_face_saved_direction", "ui.split_face_saved_direction", &shown)]);
-                render(
-                    host,
-                    [Field::section(
-                        "split_face_options",
-                        "Options",
-                        true,
-                        // Its own value only: a direction picked is used instead while it is
-                        // picked and leaves the tick as it is (the tip says so).
-                        vec![
-                            Field::toggle("keep_direction", "ui.split_face_keep_direction", keep_direction)
-                                .with_help(solidcraft_ui_text::tr_by_id("ui.split_face_keep_direction_tip")),
-                        ],
-                    )],
+                // Its own value only: a direction picked is used instead while it is picked and
+                // leaves the tick as it is (the tip says so).
+                options.push(
+                    Field::toggle("keep_direction", "ui.split_face_keep_direction", keep_direction)
+                        .with_help(solidcraft_ui_text::tr_by_id("ui.split_face_keep_direction_tip")),
                 );
+            }
+            options.extend(shrink_row(shrink_surface, cuts));
+            if !options.is_empty() {
+                render(host, [Field::section("split_face_options", "Options", true, options)]);
             }
         }
         Surf::RefinedWeld | Surf::Unstitch | Surf::ReverseNormal => {}
@@ -2353,7 +2408,7 @@ pub(crate) fn commands_in(
             }
             ("surface.extend", p)
         }
-        Surf::Trim { extend, stitch, direction, face_normal } => {
+        Surf::Trim { extend, stitch, direction, face_normal, shrink_surface } => {
             let need_trim = |i: usize, message: solidcraft_ui_text::Msg| {
                 if items(inputs, i).is_empty() { Err(app.tr(message).to_string()) } else { Ok(()) }
             };
@@ -2372,6 +2427,8 @@ pub(crate) fn commands_in(
             let mut p = Map::from_iter([
                 ("body".into(), json!(body)),
                 ("keep".into(), points(2, saved_keep).ok_or_else(|| tr!(app, "ui.trim_select_keep").to_string())?),
+                // Said when it is off too: an edit that leaves it out keeps the feature's own.
+                ("shrink_surface".into(), json!(shrink_surface)),
             ]);
             if let Some(other) = items(inputs, 3).body_names().into_iter().next() {
                 let keep_with = points(4, saved_keep_with).ok_or_else(|| tr!(app, "ui.trim_select_other_keep").to_string())?;
@@ -2463,13 +2520,14 @@ pub(crate) fn commands_in(
         Surf::OffsetCurve(o) => crate::dialogs_offset_curve::command(app, o, inputs)?,
         Surf::Helix(o) => crate::dialogs_helix::command(app, o, inputs)?,
         Surf::Midsurface(o) => crate::dialogs_midsurface::command(o, inputs)?,
-        Surf::SplitFace { direction, keep_direction } => {
+        Surf::SplitFace { direction, keep_direction, shrink_surface } => {
             if extra.contains_key(SPLIT_MISSING_TARGET) {
                 return Err(tr!(app, "ui.split_face_missing_target").to_string());
             }
             need(0, "the faces to split")?;
-            // The faces and their bodies are filled in below, after the kept values.
-            let mut p = json!({});
+            // The faces and their bodies are filled in below, after the kept values. The surface of
+            // the faces' own is said when it is off too, as Trim's.
+            let mut p = json!({"shrink_surface": shrink_surface});
             let picks = items(inputs, SPLIT_TOOL);
             // A fixed plane Edit Feature kept stands until something else is picked.
             let saved = extra.get("plane").filter(|_| picks.is_empty());
@@ -3330,8 +3388,7 @@ pub fn for_feature(
             keep_with_more,
             stitch,
             extend,
-            // no row for it: an edit that names none keeps it
-            shrink_surface: _,
+            shrink_surface,
         } => {
             // The frame the trimmed sheet is shown in, with the moves not captured yet: Surface
             // Trim saves its fixed plane and its points to keep in the sheet's own frame (#32940),
@@ -3413,6 +3470,7 @@ pub fn for_feature(
                     stitch: *stitch,
                     direction: curves.as_ref().and_then(|c| c.direction.map(|d| d.0)),
                     face_normal: curves.as_ref().is_some_and(|c| c.face_normal),
+                    shrink_surface: *shrink_surface,
                 },
                 vec![
                     vec![Sel::Body { name: body.to_string() }],
@@ -3434,7 +3492,7 @@ pub fn for_feature(
                 vec![crate::dialogs::saved_face_sel(s, Some(face.body.as_ref()), face.point.0).into_iter().collect(), picked],
             )
         }
-        FeatureKind::SplitFace { faces, body, face_bodies, plane, tool, sketch, loops, wires, direction, .. } => {
+        FeatureKind::SplitFace { faces, body, face_bodies, plane, tool, sketch, loops, wires, direction, shrink_surface, .. } => {
             // The splitting tool: a plane, a face, the sketch whose curves divide the face
             // (#17555), or the sketch's 3D curves that do, each picked (#22414). A sketch that is
             // gone keeps its place in the kept values, as before.
@@ -3496,7 +3554,7 @@ pub fn for_feature(
             let world = direction.map(|d| solidcraft_engine::doc::apply_vector(frame, d.0));
             let axis = world.and_then(|d| [("X", Vec3::X), ("Y", Vec3::Y), ("Z", Vec3::Z)].into_iter().find(|(_, a)| *a == d));
             let saved = world.filter(|_| axis.is_none());
-            let k = Surf::SplitFace { direction: saved, keep_direction: saved.is_some() };
+            let k = Surf::SplitFace { direction: saved, keep_direction: saved.is_some(), shrink_surface: *shrink_surface };
             let along: Vec<Sel> = axis.map(|(name, _)| Sel::Axis { name: name.into(), feature: None }).into_iter().collect();
             let face_items = if face_bodies.is_empty() {
                 let on = body.as_ref().map(|b| b.as_ref());
