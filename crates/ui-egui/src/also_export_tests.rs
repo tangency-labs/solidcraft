@@ -130,6 +130,26 @@ fn a_failed_export_says_why_and_the_save_stands() {
     assert!(h.app.dialog.is_none());
 }
 
+/// Exports whose thread does not start are each said to have failed, and the file from the save
+/// before is left; the next save writes them again (#44490).
+#[test]
+fn exports_that_cannot_start_are_said_to_have_failed() {
+    let mut h = harness();
+    choose(&mut h, &["stl", "step"]);
+    let design = save_as(&mut h, "Plate.sc");
+    let first = std::fs::read(beside(&design, "stl")).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 40, "corner": [50, 0, 0], "operation": "new"})).unwrap();
+    crate::worker::refused(|| save_as(&mut h, "Plate.sc"));
+    assert!(!h.app.session.is_dirty(), "the save is done");
+    assert_eq!(std::fs::read(beside(&design, "stl")).unwrap(), first, "still the last save's");
+    let (said, _, error) = h.app.status.clone().unwrap();
+    assert!(error && said.contains("STEP") && said.contains("Plate.step") && said.contains("could not start"), "{said}");
+    let messages = h.app.messages.as_text(0.0);
+    assert!(messages.lines().any(|m| m.contains("STL") && m.contains("Plate.stl")), "{messages}");
+    save_as(&mut h, "Plate.sc");
+    assert_ne!(std::fs::read(beside(&design, "stl")).unwrap(), first, "both boxes now");
+}
+
 /// Nothing is exported for a design with no file, nor for an agent's save that names its own
 /// `also_export` (the command writes those itself).
 #[test]
