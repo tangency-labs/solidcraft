@@ -232,6 +232,7 @@ pub mod tangent_draft;
 pub mod taper;
 #[cfg(test)]
 mod test_rng;
+pub mod texture_frame;
 pub mod thickness_ramp;
 pub mod tolerance_stack;
 pub mod torus_view;

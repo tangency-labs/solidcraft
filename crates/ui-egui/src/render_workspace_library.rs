@@ -1028,6 +1028,9 @@ fn surface_controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id: 
     if save.clicked() {
         requested = Some(2);
     }
+    if let Some(target) = view.target.as_ref().and_then(|target| target.stable_target.clone()) {
+        place_button(app, ui, &target);
+    }
     if !raytrace {
         ui_kit::text(ui, tr!(app, "render.surface_import.raytrace_required"), ui_kit::Text::Note("surface:gpu:reason"));
     } else if cpu {
@@ -1657,6 +1660,19 @@ fn resource_controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id:
     }
 }
 
+/// Opens Place Surface on Part for the surface saved on `target`, when the shot has one there.
+fn place_button(app: &mut SolveApp, ui: &mut egui::Ui, target: &solidcraft_engine::doc::render_surface::RenderBodyTarget) {
+    let ready = app.dialog.is_none() && crate::dialogs_surface_place::saved(app, target);
+    let response = ui_kit::button(ui, tr!(app, "render.surface_place.button"), ui_kit::Button::Enabled(ready));
+    crate::scenario::publish_target("render:surface:place", response.rect);
+    if response.clicked() {
+        match crate::dialogs_surface_place::start(app, Some(target), &app.session.selection) {
+            Ok(d) => app.dialog = Some(d),
+            Err(error) => app.set_status(error, true),
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) fn saved_surface_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     let title = tr!(app, "render.saved_surfaces").to_string();
@@ -1692,6 +1708,7 @@ fn saved_surface_content(app: &mut SolveApp, ui: &mut egui::Ui, target: Option<&
             if ui_kit::button(ui, tr!(app, "render.inspector_replace"), ui_kit::Button::Normal).clicked() {
                 open_category(app, "surfaces");
             }
+            place_button(app, ui, &binding.target);
             let response = ui_kit::button(ui, tr!(app, "render.saved_surface_remove"), ui_kit::Button::Normal);
             crate::scenario::publish_handle(&format!("render:saved-surface-remove:{index}"), response.rect.center());
             if response.clicked() {

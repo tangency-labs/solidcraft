@@ -474,7 +474,7 @@ mod tests {
                 SavedSurface {
                     target: RenderBodyTarget { definition: "Wood test panel".into(), feature: 7, component: 0, occurrence_path: vec![] },
                     source: SurfaceSource::Embedded(embedded),
-                    local_frame: solidcraft_render::job::textures::PlanarFrame { origin: [0.; 3], u: [240., 0., 0.], v: [0., 480., 0.] },
+                    local_frame: solidcraft_render::job::textures::PlanarFrame { origin: [0.; 3], u: [240., 0., 0.], v: [0., 480., 0.] }.into(),
                     normal_strength: 0.5,
                 },
                 false,
@@ -601,7 +601,7 @@ mod tests {
                 metallic: None,
                 flip_v: false,
             }),
-            local_frame: solidcraft_render::job::textures::PlanarFrame { origin: [0.; 3], u: [1., 0., 0.], v: [0., 1., 0.] },
+            local_frame: solidcraft_render::job::textures::PlanarFrame { origin: [0.; 3], u: [1., 0., 0.], v: [0., 1., 0.] }.into(),
             normal_strength: 1.,
         };
         setup.surfaces.set(binding.clone(), false).unwrap();

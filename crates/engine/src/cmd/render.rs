@@ -37,6 +37,7 @@ mod shots;
 mod staging;
 mod studio_presets;
 pub(super) mod surface_bindings;
+pub(crate) mod surface_place;
 mod surface_resources;
 mod textures;
 mod transmission;
@@ -195,6 +196,10 @@ CommandSpec::new("render.library.surface.bind", "Save Surface Binding", crate::c
     .contract(&surface_bindings::BIND_CONTRACT)
     .output(crate::schema::output_schema_for::<crate::schema::render_bindings::SurfaceBindingSaved>)
     .params("name: CPU or GPU setup; set?: setup patch; surface: same input as render.library.surface.prepare; replace?: false. Pins exact source hashes and definition/feature/occurrence identity with local-mm mapping in one undo. No paths, mesh ordinals or physical material changes."),
+CommandSpec::new("render.surface.place", "Place Surface on Part", crate::checked!("render.surface.place", surface_place::place)).icon("appearance")
+    .contract(&surface_place::CONTRACT)
+    .output(crate::schema::output_schema_for::<crate::schema::render_bindings::SurfacePlaced>)
+    .params("name: setup with saved surface maps; target: the body's identity in the setup's surfaces; origin?: [x,y,z] | {vertex|edge|face: [x,y,z]} (a round edge or a hole's wall gives its centre); plane?: xy/yz/zx | {face: [x,y,z]}; direction?: {edge: [x,y,z]} | {from, to} | {vector} | X/Y/Z or a construction axis, laid into the plane; turn_rad?: 0, anticlockwise from that direction, or from where the pattern's U lies now; repeat_mm?: [u, v]; mirrored?: bool; space?: part (follows the part) or design (stays); preview?: false. Moves the saved pattern of one body in one undo step. What is left out stays as it is. Maps, geometry, material and mass are unchanged."),
 CommandSpec::new("render.library.surface.unbind", "Remove Surface Binding", crate::checked!("render.library.surface.unbind", surface_bindings::unbind)).icon("appearance").doc_only()
     .contract(&surface_bindings::UNBIND_CONTRACT)
     .output(crate::schema::output_schema_for::<crate::schema::render_bindings::SurfaceBindingRemoved>)

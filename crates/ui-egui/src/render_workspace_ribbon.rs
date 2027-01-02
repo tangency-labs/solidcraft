@@ -33,6 +33,7 @@ pub(super) fn handled(id: &str) -> bool {
                 | "render.optics.unbind"
                 | "render.library.surface.bind"
                 | "render.surface.import"
+                | "render.surface.place"
                 | "render.library.surface.unbind"
                 | "render.library.surface.prepare"
                 | "render.library.physical.prepare"
@@ -384,6 +385,8 @@ pub(super) fn start(app: &mut SolveApp, id: &str) -> bool {
     if !handled(id) {
         return false;
     }
+    // (entering puts its own selection in place of the one made in Design)
+    let selected = app.session.selection.clone();
     if !super::active(app) {
         if let Err(error) = super::enter(app, true) {
             app.set_status(error, true);
@@ -395,14 +398,14 @@ pub(super) fn start(app: &mut SolveApp, id: &str) -> bool {
             return true;
         }
     }
-    let result = if is_job_action(id) { perform_job(app, id) } else { navigate(app, id) };
+    let result = if is_job_action(id) { perform_job(app, id) } else { navigate(app, id, &selected) };
     if let Err(error) = result {
         app.set_status(error, true);
     }
     true
 }
 
-fn navigate(app: &mut SolveApp, id: &str) -> Result<(), String> {
+fn navigate(app: &mut SolveApp, id: &str, selected: &[solidcraft_engine::Sel]) -> Result<(), String> {
     action_ready(app, id)?;
     use super::RenderSelection;
     let object = super::object_selection(app);
@@ -433,6 +436,9 @@ fn navigate(app: &mut SolveApp, id: &str) -> Result<(), String> {
         "render.surface.import" => {
             focus(app, object, Some("surfaces"));
             library::reveal_import(app);
+        }
+        "render.surface.place" => {
+            app.dialog = Some(crate::dialogs_surface_place::start(app, None, selected)?);
         }
         "render.library.physical.prepare" => focus(app, object, Some("physical_profiles")),
         "render.library.studio.prepare" => focus(app, RenderSelection::Lighting, Some("rigs")),

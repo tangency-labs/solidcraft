@@ -117,6 +117,7 @@ pub(crate) fn text_mut<'a>(d: &'a mut Dialog, key: &str) -> Option<&'a mut Strin
     }
     match &mut d.kind {
         Kind::Primitive { fields, .. } => fields.iter_mut().find(|f| f.0 == key).map(|f| &mut f.1),
+        kind @ Kind::SurfacePlace(_) => crate::dialogs_surface_place::repeat_mut(kind, key),
         kind => crate::place_gizmo::hole::sizes::text_mut(kind, key),
     }
 }
@@ -136,6 +137,9 @@ type At = Option<(Vec3, Option<Vec3>)>;
 /// The sizes of the open base shape's dialog, for their arrows; none for any other dialog, or
 /// while its place is not known.
 pub(crate) fn sizes(app: &SolveApp, d: &Dialog, side: Side<'_>) -> Vec<Size> {
+    if let Some(form) = crate::dialogs_surface_place::form(d) {
+        return repeats(app, d, form);
+    }
     let Kind::Primitive { cmd, at, .. } = &d.kind else { return Vec::new() };
     let mut shape = Shape::new(app, d, *at, side);
     let done = match *cmd {
@@ -149,6 +153,22 @@ pub(crate) fn sizes(app: &SolveApp, d: &Dialog, side: Side<'_>) -> Vec<Size> {
         _ => None,
     };
     if done.is_some() { shape.sizes } else { Vec::new() }
+}
+
+/// The two repeats of a surface being placed: an arrow at the end of its U and one at the end of its
+/// V, whose origin stays (#45633).
+fn repeats(app: &SolveApp, d: &Dialog, form: &crate::dialogs_surface_place::SurfacePlaceForm) -> Vec<Size> {
+    let Some(walls) = crate::dialogs_surface_place::repeat_walls(d) else { return Vec::new() };
+    let low = *cad_geom::texture_frame::REPEAT_RANGE.start();
+    crate::dialogs_surface_place::repeat_texts(form)
+        .into_iter()
+        .zip(walls)
+        .map(|((key, text), wall)| {
+            let mm = crate::length_input::eval(&app.session.doc, text, ValueKind::Length).ok().filter(|mm| mm.is_finite());
+            let plain = mm.is_some() && solidcraft_engine::doc::expr::is_literal(text);
+            Size { key, wall, range: Range::ABOVE_ZERO.from(low, true), mm, plain }
+        })
+        .collect()
 }
 
 /// The fields of a box, or of the box a wedge is made in.

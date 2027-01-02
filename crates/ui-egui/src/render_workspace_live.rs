@@ -308,6 +308,15 @@ pub(crate) fn projection_rect(app: &SolveApp, rect: Rect) -> Rect {
     super::shot::frame_rect(f64::from(width) / f64::from(height), rect).unwrap_or(rect)
 }
 
+/// The shot's surfaces with the one being placed where it would go; what is saved stays until OK.
+pub(super) fn surfaces_drawn(app: &SolveApp) -> Option<solidcraft_engine::doc::render_surface::SurfaceBindings> {
+    let (_, surface) = crate::dialogs_surface_place::form(app.dialog.as_ref()?)?.solved()?;
+    let mut surfaces = app.render_workspace.view.draft.surfaces.clone();
+    // (one that the shot cannot hold is left out: the window says why)
+    surfaces.set(surface.clone(), true).ok()?;
+    Some(surfaces)
+}
+
 /// Build a separate, labelled live-size request. Final size, AA and saved intent are restored
 /// before returning, including on refusal. Effects are never removed to obtain a preview.
 fn request(app: &mut SolveApp) -> Result<Value, String> {
@@ -344,7 +353,11 @@ fn request(app: &mut SolveApp) -> Result<Value, String> {
             reflections.samples = 1;
         }
     }
+    let old_surfaces = surfaces_drawn(app).map(|now| std::mem::replace(&mut app.render_workspace.view.draft.surfaces, now));
     let result = super::image_request(app);
+    if let Some(old) = old_surfaces {
+        app.render_workspace.view.draft.surfaces = old;
+    }
     app.render_workspace.view.draft.width = old_size[0];
     app.render_workspace.view.draft.height = old_size[1];
     app.render_workspace.view.raytrace.progressive = old_sampling;
@@ -354,6 +367,7 @@ fn request(app: &mut SolveApp) -> Result<Value, String> {
     }
     result
 }
+
 fn target(request: &Value) -> u32 {
     let samples = request
         .pointer("/settings/job/options/progressive/samples_per_pixel")
@@ -467,7 +481,7 @@ fn tick_at(app: &mut SolveApp, ctx: &Context, now: f64) {
         || app.file_picker.is_some()
         || app.saving.is_some()
         || app.tool.is_some()
-        || app.dialog.is_some();
+        || (app.dialog.is_some() && !crate::dialogs_surface_place::open(app));
     if suspended {
         state.cancel_work();
         state.attempted = false;
@@ -591,6 +605,12 @@ fn picture_current(app: &SolveApp) -> bool {
 pub(crate) fn picking_current(app: &SolveApp) -> bool {
     let state = &app.render_workspace.live;
     !enabled(app) || state.picture.is_none() || picture_current(app)
+}
+/// Whether the picture on screen, if there is one, shows the model from where the camera stands.
+/// While a surface is placed the model stays as it is, so it can be picked on a picture that still
+/// has the pattern's last place.
+pub(crate) fn shows_this_view(app: &SolveApp) -> bool {
+    !has_picture(app) || app.render_workspace.live.picture.as_ref().is_some_and(|picture| picture.camera == app.cam)
 }
 /// Terminal status precedes native cleanup. Live admission waits for that final work too.
 pub(super) fn drain_final(app: &mut SolveApp, handle: JobHandle) {

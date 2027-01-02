@@ -408,6 +408,10 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
         })
     },
     || {
+        let (boundary, modes) = crate::dialogs_surface_place::definition()?;
+        Ok(solidcraft_ui_intent::form::registration::Registration::Interactive { command: "render.surface.place", boundary, modes, inventory: None })
+    },
+    || {
         let (boundary, modes) = crate::dialogs_weld_library::definition()?;
         Ok(solidcraft_ui_intent::form::registration::Registration::Interactive { command: "weld.library.set", boundary, modes, inventory: None })
     },

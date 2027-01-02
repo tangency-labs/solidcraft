@@ -245,6 +245,7 @@ pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::BoundaryFill { .. }
         | Kind::Align { .. }
         | Kind::ScanAlign { .. }
+        | Kind::SurfacePlace { .. }
         | Kind::PathPattern { .. }
         | Kind::PartingDraft { .. }
         | Kind::Material { .. }

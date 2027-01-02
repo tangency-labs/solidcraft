@@ -172,6 +172,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         // Components align through `occurrence.align`, which Assemble mode allows.
         Kind::Align { components, .. } => Some(if *components { "occurrence.align" } else { "solid.align" }),
         Kind::ScanAlign(_) => Some("scan.align"),
+        Kind::SurfacePlace(_) => Some(crate::dialogs_surface_place::COMMAND),
         Kind::Remove => Some("solid.remove"),
         Kind::PathPattern { .. } => Some("solid.pattern.path"),
         Kind::Combine { .. } => Some("solid.combine"),
@@ -2060,6 +2061,8 @@ pub(crate) fn primitive_label(key: &str) -> &str {
         "revolutions" => "ui.revolutions",
         "pitch" => "ui.pitch",
         "section_size" => "ui.section_size",
+        crate::dialogs_surface_place::REPEAT_U => "render.surface_place.repeat_u",
+        crate::dialogs_surface_place::REPEAT_V => "render.surface_place.repeat_v",
         _ => key,
     }
 }
@@ -2402,6 +2405,10 @@ fn reverse_row(d: &mut Dialog, host: &mut impl ToolBody) {
 fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     if matches!(d.kind, Kind::ScanAlign(_)) {
         crate::dialogs_scan_align::fields(host, app, d);
+        return false;
+    }
+    if matches!(d.kind, Kind::SurfacePlace(_)) {
+        crate::dialogs_surface_place::fields(host, app, d);
         return false;
     }
     let mut enter = false;
