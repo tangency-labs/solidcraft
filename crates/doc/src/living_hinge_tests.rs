@@ -119,14 +119,20 @@ fn evaluate(doc: &crate::Document, id: u64) -> (crate::FeatureResult, f64) {
 #[test]
 fn a_living_hinge_cuts_its_slots_through_the_plate() {
     use cad_values::Vec2;
-    for (a, c, angle) in [(Vec2::new(30.0, 20.0), Vec2::new(70.0, 40.0), "0"), (Vec2::new(40.0, 10.0), Vec2::new(60.0, 50.0), "90")] {
+    let cases = [(Vec2::new(30.0, 20.0), Vec2::new(70.0, 40.0), "0"), (Vec2::new(40.0, 10.0), Vec2::new(60.0, 50.0), "90")];
+    let run_case = |(a, c, angle): (Vec2, Vec2, &str)| {
         let (doc, id) = plate_and_hinge(a, c, json!({"angle": angle}));
         let (r, volume) = evaluate(&doc, id);
         assert!(r.error.is_none(), "{angle}: {:?}", r.error);
         // The slots take at most their width out of each row spacing: a tenth of the area.
         let removed = 100.0 * 60.0 * 3.0 - volume;
         assert!(removed > 20.0 && removed < 40.0 * 20.0 * 3.0 * 0.1 + 1e-6, "{angle}: {removed}");
-    }
+    };
+    std::thread::scope(|s| {
+        let h = s.spawn(|| run_case(cases[0]));
+        run_case(cases[1]);
+        h.join().unwrap();
+    });
 }
 
 #[test]
@@ -216,9 +222,13 @@ fn a_living_hinge_over_two_stacked_plates_cuts_their_shared_footprint() {
         assert_eq!(model.state().bodies.len(), if stacked { 2 } else { 1 });
         r.state.living_hinge_report(id).expect("the hinge's report").slots
     };
-    let one = slots(false);
+    let (one, two) = std::thread::scope(|s| {
+        let h = s.spawn(|| slots(false));
+        let two = slots(true);
+        (h.join().unwrap(), two)
+    });
     assert!(one > 0);
-    assert_eq!(slots(true), one);
+    assert_eq!(two, one);
 }
 
 /// Two plates apart (the second 200 mm along X, clear of the area) are both in scope: the union
@@ -249,7 +259,11 @@ fn a_living_hinge_with_a_second_plate_apart_cuts_the_plate_under_the_area() {
         assert_eq!(model.state().bodies.len(), if apart { 2 } else { 1 });
         r.state.living_hinge_report(id).expect("the hinge's report").slots
     };
-    let one = slots(false);
+    let (one, two) = std::thread::scope(|s| {
+        let h = s.spawn(|| slots(false));
+        let two = slots(true);
+        (h.join().unwrap(), two)
+    });
     assert!(one > 0);
-    assert_eq!(slots(true), one);
+    assert_eq!(two, one);
 }

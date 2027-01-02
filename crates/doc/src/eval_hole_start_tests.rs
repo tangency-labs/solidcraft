@@ -260,11 +260,39 @@ pub(super) mod spots_once {
     fn the_tools_are_drilled_at_the_spots_found_once() {
         let (model, doc, holes) = plate_and_holes();
         let st = model.state();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let total = holes.len() * 2;
+        let old_res: Vec<std::sync::Mutex<Option<(std::result::Result<Drilled, String>, usize)>>> =
+            (0..holes.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        let new_res: Vec<std::sync::Mutex<Option<(std::result::Result<Drilled, String>, usize)>>> =
+            (0..holes.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        let workers = std::thread::available_parallelism().map_or(2, |w| w.get()).min(8).min(total).max(1);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    loop {
+                        let task = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if task >= total {
+                            break;
+                        }
+                        let idx = task / 2;
+                        let reuse = (task & 1) == 1;
+                        let f = doc.feature(holes[idx]).unwrap();
+                        let res = drill(&doc, &st, f, reuse);
+                        if reuse {
+                            *new_res[idx].lock().unwrap() = Some(res);
+                        } else {
+                            *old_res[idx].lock().unwrap() = Some(res);
+                        }
+                    }
+                });
+            }
+        });
         let (mut cut, mut refused) = (0, 0);
-        for id in holes {
-            let f = doc.feature(id).unwrap();
-            let (old, old_calls) = drill(&doc, &st, f, false);
-            let (new, new_calls) = drill(&doc, &st, f, true);
+        for idx in 0..holes.len() {
+            let f = doc.feature(holes[idx]).unwrap();
+            let (old, old_calls) = old_res[idx].lock().unwrap().take().unwrap();
+            let (new, new_calls) = new_res[idx].lock().unwrap().take().unwrap();
             assert_eq!(old, new, "{}", f.name);
             assert_eq!(new_calls, 1, "{}", f.name);
             assert!(old_calls == 2 || old.is_err(), "{}: {old_calls}", f.name);

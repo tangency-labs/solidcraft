@@ -361,36 +361,63 @@ fn the_body_stays_as_it_was() {
 fn merge_faces_keeping_edges_keeps_named_edges_and_exceeds_max_points() {
     use super::merge::merge_faces_keeping_edges;
 
-    // On a split cube, keeping the seam edge by its index keeps all 7 faces; empty merges to 6.
-    let split = split_cube();
-    let edge_count = counts(&split).unwrap()[1];
-    assert_eq!(counts(&merge_faces_keeping_edges(&split, &[]).unwrap()).unwrap()[0], 6);
-
-    let seam = (0..edge_count)
-        .find(|&idx| counts(&merge_faces_keeping_edges(&split, &[idx]).unwrap()).unwrap()[0] == 7)
-        .expect("split cube must have a topological seam edge");
-    // Duplicates (even exceeding MAX_POINTS entries) deduplicate and keep the seam.
-    let dupes = vec![seam; crate::MAX_POINTS + 17];
-    assert_eq!(counts(&merge_faces_keeping_edges(&split, &dupes).unwrap()).unwrap()[0], 7);
-    // Out-of-range indices are refused without modifying or panicking.
-    assert_eq!(merge_faces_keeping_edges(&split, &[edge_count]).err(), Some(Error::Argument));
-    assert_eq!(merge_faces_keeping_edges(&split, &[usize::MAX]).err(), Some(Error::Argument));
-
     // A compound body of 350 disjoint boxes has 4,200 distinct edges (> MAX_POINTS = 4,096):
     // keeping every distinct edge index succeeds, whereas point-based `merge_faces` caps at 4,096.
-    let many_boxes = run("350 boxes", |k| {
-        let mut combined = create_box(k, Vec3::new(0.0, 0.0, 0.0), 1.0, 1.0, 1.0)?;
-        for i in 1..350usize {
-            let next = create_box(k, Vec3::new((i as f64) * 2.0, 0.0, 0.0), 1.0, 1.0, 1.0)?;
-            let mut state = ArenaNotifyState::new(&combined);
-            let mut env = state.env(None);
-            merge_brep(k, &mut env, &mut combined, &next, &copy_source_ref, None, None, true)?;
-        }
-        combined.refresh_cached_topology();
-        Ok(combined)
-    })
-    .map(Body::from_kernel)
-    .unwrap();
+    let build_chunk = |range: std::ops::Range<usize>| -> Brep {
+        run("box chunk", |k| {
+            let mut layer: Vec<Brep> =
+                range.map(|i| create_box(k, Vec3::new((i as f64) * 2.0, 0.0, 0.0), 1.0, 1.0, 1.0)).collect::<Result<Vec<_>, _>>()?;
+            while layer.len() > 1 {
+                let mut next_layer = Vec::with_capacity(layer.len().div_ceil(2));
+                let mut it = layer.into_iter();
+                while let Some(mut left) = it.next() {
+                    if let Some(right) = it.next() {
+                        let mut state = ArenaNotifyState::new(&left);
+                        let mut env = state.env(None);
+                        merge_brep(k, &mut env, &mut left, &right, &copy_source_ref, None, None, true)?;
+                    }
+                    next_layer.push(left);
+                }
+                layer = next_layer;
+            }
+            Ok(layer.pop().unwrap())
+        })
+        .unwrap()
+    };
+    let ((), many_boxes) = std::thread::scope(|sc| {
+        let h_split = sc.spawn(|| {
+            // On a split cube, keeping the seam edge by its index keeps all 7 faces; empty merges to 6.
+            let split = split_cube();
+            let edge_count = counts(&split).unwrap()[1];
+            assert_eq!(counts(&merge_faces_keeping_edges(&split, &[]).unwrap()).unwrap()[0], 6);
+
+            let seam = (0..edge_count)
+                .find(|&idx| counts(&merge_faces_keeping_edges(&split, &[idx]).unwrap()).unwrap()[0] == 7)
+                .expect("split cube must have a topological seam edge");
+            // Duplicates (even exceeding MAX_POINTS entries) deduplicate and keep the seam.
+            let dupes = vec![seam; crate::MAX_POINTS + 17];
+            assert_eq!(counts(&merge_faces_keeping_edges(&split, &dupes).unwrap()).unwrap()[0], 7);
+            // Out-of-range indices are refused without modifying or panicking.
+            assert_eq!(merge_faces_keeping_edges(&split, &[edge_count]).err(), Some(Error::Argument));
+            assert_eq!(merge_faces_keeping_edges(&split, &[usize::MAX]).err(), Some(Error::Argument));
+        });
+        let ranges = [0..88, 88..176, 176..263, 263..350];
+        let h_chunks: Vec<_> = ranges.into_iter().map(|r| sc.spawn(move || build_chunk(r))).collect();
+        let mut chunks = h_chunks.into_iter().map(|h| h.join().unwrap());
+        let mut combined = chunks.next().unwrap();
+        let many_boxes = run("merge 4 chunks", |k| {
+            for c in chunks {
+                let mut state = ArenaNotifyState::new(&combined);
+                let mut env = state.env(None);
+                merge_brep(k, &mut env, &mut combined, &c, &copy_source_ref, None, None, true)?;
+            }
+            combined.refresh_cached_topology();
+            Ok(combined)
+        })
+        .map(Body::from_kernel)
+        .unwrap();
+        (h_split.join().unwrap(), many_boxes)
+    });
     let n_edges = counts(&many_boxes).unwrap()[1];
     assert_eq!(n_edges, 350 * 12);
     assert!(n_edges > crate::MAX_POINTS);

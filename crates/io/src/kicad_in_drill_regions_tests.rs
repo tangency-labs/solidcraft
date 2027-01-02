@@ -203,13 +203,34 @@ fn random_drills(n: usize, extent: f64, rng: &mut Rng) -> Vec<KicadDrill> {
 #[test]
 fn random_panels_give_the_same_regions() {
     let mut rng = Rng(7);
+    let mut cases = Vec::with_capacity(16);
     for n in [1, 2, 4, 6] {
         for _ in 0..4 {
             let loops = panel(n, &mut rng);
             let drills = random_drills(150, n as f64 * 30.0, &mut rng);
-            same(loops, &drills);
+            cases.push((loops, drills));
         }
     }
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(cases.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let cases = &cases;
+                let next = &next;
+                scope.spawn(move || {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((loops, drills)) = cases.get(i) else { break };
+                        same(loops.clone(), drills);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 #[test]

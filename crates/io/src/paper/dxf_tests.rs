@@ -264,21 +264,25 @@ fn a_sheet_of_dense_ellipses_within_the_scene_budget_is_written() {
     let items = (0..COUNT).map(|i| Item::Stroke { path: vec![quarter(i)], closed: false, width_mm: 0.5, pattern: None }).collect();
     let scene = Scene::new(p(431.8, 279.4), vec![Group { object: 1, kind: ObjectKind::View, items }]);
     assert_eq!(scene.groups.iter().map(Group::records).sum::<usize>(), 16_001);
-    let (text, _) = paper_dxf(&scene.prepare().unwrap(), &|_| 0.5).unwrap();
-    let (written, _) = read(&text);
-    assert_eq!(written.len(), COUNT as usize);
-    assert!(written.iter().all(|(kind, layer, _)| kind == "ELLIPSE" && layer == "VISIBLE"));
-
-    let mut file: DxfFile<DxfShape> = DxfFile::new().unwrap();
-    let layer = file.declare_layer("VISIBLE", 7, DxfLinetype::Continuous, None).unwrap();
-    for i in 0..COUNT {
-        for shape in path_shapes(DxfPath::Open(&[quarter(i)]), DxfPathStyle::Polyline).unwrap() {
-            file.push(layer, shape, None).unwrap();
+    std::thread::scope(|scope| {
+        let h_scene = scope.spawn(|| {
+            let (text, _) = paper_dxf(&scene.prepare().unwrap(), &|_| 0.5).unwrap();
+            let (written, _) = read(&text);
+            assert_eq!(written.len(), COUNT as usize);
+            assert!(written.iter().all(|(kind, layer, _)| kind == "ELLIPSE" && layer == "VISIBLE"));
+        });
+        let mut file: DxfFile<DxfShape> = DxfFile::new().unwrap();
+        let layer = file.declare_layer("VISIBLE", 7, DxfLinetype::Continuous, None).unwrap();
+        for i in 0..COUNT {
+            for shape in path_shapes(DxfPath::Open(&[quarter(i)]), DxfPathStyle::Polyline).unwrap() {
+                file.push(layer, shape, None).unwrap();
+            }
         }
-    }
-    let refused = crate::write_dxf_file(&file).unwrap_err().to_string();
-    assert!(refused.contains("geometry payload exceeds the supported limit"), "{refused}");
-    assert!(write_scene_dxf_file(&file, COUNT as usize).is_ok());
+        let refused = crate::write_dxf_file(&file).unwrap_err().to_string();
+        assert!(refused.contains("geometry payload exceeds the supported limit"), "{refused}");
+        assert!(write_scene_dxf_file(&file, COUNT as usize).is_ok());
+        h_scene.join().unwrap();
+    });
 }
 
 /// Text is where a drawing meets this first: a placed glyph is two records of the scene (glyph and

@@ -259,30 +259,38 @@ fn an_outline_with_its_ends_piled_in_one_place_is_given_up_not_searched_forever(
     // every end left: about 144 million looks. The join stops at its limit and says so. A closed
     // square drawn before the pile is not kept either: the board gets no outline, not part of one.
     let given_up = "the Edge.Cuts outline has too many ends in one place to join";
-    let mut source = String::from("(kicad_pcb (general (thickness 1.6))\n(gr_rect (start 10 10) (end 20 20) (layer \"Edge.Cuts\"))\n");
-    let point = |i: usize| (0.002 + 0.002 * (i % 2) as f64, 0.0005 + 5e-7 * i as f64);
-    for i in 0..12_000 {
-        let ((x0, y0), (x1, y1)) = (point(i), point(i + 1));
-        source.push_str(&format!("(gr_line (start {x0:.7} {y0:.7}) (end {x1:.7} {y1:.7}) (layer \"Edge.Cuts\"))\n"));
-    }
-    source.push(')');
-    let board = parse_kicad_board(source.as_bytes(), "pile.kicad_pcb").unwrap();
-    assert!(board.outlines.is_empty(), "{} outlines", board.outlines.len());
-    assert!(board.warnings.iter().any(|w| w == given_up), "{:?}", board.warnings);
-
-    // Pieces of no length skip the search for a next piece, but taking each one out of the grid
-    // still looks through every end in its cell: 100,000 of them in one spot is 2 × 10¹⁰ looks
-    // unless that counts toward the limit too.
-    let mut source = String::from("(kicad_pcb (general (thickness 1.6))\n");
-    for _ in 0..100_000 {
-        source.push_str("(gr_line (start 0.005 0.005) (end 0.005 0.005) (layer \"Edge.Cuts\"))\n");
-    }
-    source.push(')');
-    let started = std::time::Instant::now();
-    let board = parse_kicad_board(source.as_bytes(), "points.kicad_pcb").unwrap();
-    assert!(board.outlines.is_empty(), "{} outlines", board.outlines.len());
-    assert!(board.warnings.iter().any(|w| w == given_up), "{:?}", board.warnings.iter().take(3).collect::<Vec<_>>());
-    assert!(started.elapsed() < std::time::Duration::from_secs(30), "{:?}", started.elapsed());
+    std::thread::scope(|scope| {
+        let h_pile = scope.spawn(|| {
+            use std::fmt::Write as _;
+            let mut source = String::with_capacity(12_000 * 72 + 128);
+            source.push_str("(kicad_pcb (general (thickness 1.6))\n(gr_rect (start 10 10) (end 20 20) (layer \"Edge.Cuts\"))\n");
+            let point = |i: usize| (0.002 + 0.002 * (i % 2) as f64, 0.0005 + 5e-7 * i as f64);
+            for i in 0..12_000 {
+                let ((x0, y0), (x1, y1)) = (point(i), point(i + 1));
+                let _ = writeln!(source, "(gr_line (start {x0:.7} {y0:.7}) (end {x1:.7} {y1:.7}) (layer \"Edge.Cuts\"))");
+            }
+            source.push(')');
+            let board = parse_kicad_board(source.as_bytes(), "pile.kicad_pcb").unwrap();
+            assert!(board.outlines.is_empty(), "{} outlines", board.outlines.len());
+            assert!(board.warnings.iter().any(|w| w == given_up), "{:?}", board.warnings);
+        });
+        // Pieces of no length skip the search for a next piece, but taking each one out of the grid
+        // still looks through every end in its cell: 100,000 of them in one spot is 2 × 10¹⁰ looks
+        // unless that counts toward the limit too.
+        let line = "(gr_line (start 0.005 0.005) (end 0.005 0.005) (layer \"Edge.Cuts\"))\n";
+        let mut source = String::with_capacity(64 + line.len() * 100_000);
+        source.push_str("(kicad_pcb (general (thickness 1.6))\n");
+        for _ in 0..100_000 {
+            source.push_str(line);
+        }
+        source.push(')');
+        let started = std::time::Instant::now();
+        let board = parse_kicad_board(source.as_bytes(), "points.kicad_pcb").unwrap();
+        assert!(board.outlines.is_empty(), "{} outlines", board.outlines.len());
+        assert!(board.warnings.iter().any(|w| w == given_up), "{:?}", board.warnings.iter().take(3).collect::<Vec<_>>());
+        assert!(started.elapsed() < std::time::Duration::from_secs(30), "{:?}", started.elapsed());
+        h_pile.join().unwrap();
+    });
 }
 
 #[test]
@@ -4894,25 +4902,43 @@ fn solder_mask_shapes_match_the_cc0_k10_opening_measurements() {
 fn solder_mask_pad_margin_has_round_corners_and_preserves_precedence() {
     // Expansion of a 1×2 rectangle by r: A = 2 + perimeter*r + pi*r².
     // Erosion by 0.1 leaves a 0.8×1.8 rectangle. Explicit zero overrides inheritance.
-    for (footprint, pad, margin) in [
-        ("", "", 0.3),
+    let cases = [
+        ("", "", 0.3_f64),
         ("(solder_mask_margin 0.2)", "", 0.2),
         ("(solder_mask_margin 0.2)", "(solder_mask_margin 0.1)", 0.1),
         ("(solder_mask_margin 0.2)", "(solder_mask_margin 0)", 0.0),
         ("(solder_mask_margin 0.2)", "(solder_mask_margin -0.1)", -0.1),
-    ] {
-        let items = format!(
-            r#"(setup (pad_to_mask_clearance 0.3))
+    ];
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(cases.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let cases = &cases;
+                let next = &next;
+                scope.spawn(move || {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&(footprint, pad, margin)) = cases.get(i) else { break };
+                        let items = format!(
+                            r#"(setup (pad_to_mask_clearance 0.3))
           (footprint "test:Pad" (layer "F.Cu") (at 10 10) {footprint}
             (pad "1" smd rect (at 0 0) (size 1 2) (layers "F.Cu" "*.Mask") {pad}))"#
-        );
-        let imported = solder_mask_import(&items, KicadHoles::None);
-        let exact = if margin < 0.0 { 0.8 * 1.8 } else { 2.0 + 6.0 * margin + std::f64::consts::PI * margin * margin };
-        for side in ["F.Mask", "B.Mask"] {
-            let opening = solder_mask_analytic_opening(&items, KicadHoles::None, side, &imported);
-            assert!((opening - exact).abs() < 0.001, "{side}, margin {margin}: {opening} vs {exact}");
+                        );
+                        let imported = solder_mask_import(&items, KicadHoles::None);
+                        let exact = if margin < 0.0 { 0.8 * 1.8 } else { 2.0 + 6.0 * margin + std::f64::consts::PI * margin * margin };
+                        for side in ["F.Mask", "B.Mask"] {
+                            let opening = solder_mask_analytic_opening(&items, KicadHoles::None, side, &imported);
+                            assert!((opening - exact).abs() < 0.001, "{side}, margin {margin}: {opening} vs {exact}");
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
 }
 
 #[test]

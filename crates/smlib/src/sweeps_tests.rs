@@ -587,22 +587,43 @@ fn d_through_stations(twist: f64, grow: f64, hole: bool) -> (f64, usize) {
 fn a_twisted_arc_about_the_axis_sweeps_its_cylinder() {
     let (a0, a1) = ((-60f64).to_radians(), 240f64.to_radians());
     let area = 32.0 * (a1 - a0) + 32.0 * (TAU - (a1 - a0)).det_sin();
-    for twist in [PI / 4.0, -PI / 4.0, 0.0] {
-        let (volume, cylinders) = d_through_stations(twist, 1.0, false);
-        assert_eq!(cylinders, 1, "twist {twist}");
-        assert_close(volume, 20.0 * area, 1e-7, &format!("twist {twist}"));
-        let (volume, cylinders) = d_through_stations(twist, 1.0, true);
-        assert_eq!(cylinders, 1, "hole, twist {twist}");
-        assert_close(volume, 20.0 * (1600.0 - area), 1e-7, &format!("hole, twist {twist}"));
-    }
-    // 300 degrees of arc turned 70 more: past a whole turn.
-    let (volume, cylinders) = d_through_stations(70f64.to_radians(), 1.0, false);
-    assert_eq!(cylinders, 0, "past a turn");
-    assert_close(volume, 20.0 * area, 1e-6, "past a turn");
-    // Grown to 1.2 times: the sections' arcs leave the first one's cylinder.
-    let (volume, cylinders) = d_through_stations(PI / 4.0, 1.2, false);
-    assert_eq!(cylinders, 0, "grown");
-    assert_close(volume, 20.0 * area * (1.0 + 0.2 + 0.04 / 3.0), 1e-6, "grown");
+    let cases: [(f64, f64, bool, usize, f64, f64, String); 8] = [
+        (PI / 4.0, 1.0, false, 1, 20.0 * area, 1e-7, format!("twist {}", PI / 4.0)),
+        (PI / 4.0, 1.0, true, 1, 20.0 * (1600.0 - area), 1e-7, format!("hole, twist {}", PI / 4.0)),
+        (-PI / 4.0, 1.0, false, 1, 20.0 * area, 1e-7, format!("twist {}", -PI / 4.0)),
+        (-PI / 4.0, 1.0, true, 1, 20.0 * (1600.0 - area), 1e-7, format!("hole, twist {}", -PI / 4.0)),
+        (0.0, 1.0, false, 1, 20.0 * area, 1e-7, format!("twist {}", 0.0)),
+        (0.0, 1.0, true, 1, 20.0 * (1600.0 - area), 1e-7, format!("hole, twist {}", 0.0)),
+        // 300 degrees of arc turned 70 more: past a whole turn.
+        (70f64.to_radians(), 1.0, false, 0, 20.0 * area, 1e-6, "past a turn".into()),
+        // Grown to 1.2 times: the sections' arcs leave the first one's cylinder.
+        (PI / 4.0, 1.2, false, 0, 20.0 * area * (1.0 + 0.2 + 0.04 / 3.0), 1e-6, "grown".into()),
+    ];
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(cases.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let cases = &cases;
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((twist, scale, hole, expect_cyl, expect_vol, tol, label)) = cases.get(idx) else { break };
+                            let (volume, cylinders) = d_through_stations(*twist, *scale, *hole);
+                            assert_eq!(cylinders, *expect_cyl, "{label}");
+                            assert_close(volume, *expect_vol, *tol, label);
+                        }
+                    })
+                    .expect("spawn twisted arc worker")
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 #[test]

@@ -384,12 +384,20 @@ fn a_refused_round_names_a_size_that_builds() {
     let rounded = blend(&block, Blend::Round, &bottom, &[2.0], TOL, &[], &[], Corners::Filled).unwrap();
     let edge = [[25.0, 0.0, 6.0]];
     let refuse = |r: f64| blend(&rounded, Blend::Round, &edge, &[r], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err();
-    let start = std::time::Instant::now();
-    let estimated = solidcore_ops::with_estimated_sizes(|| refuse(85.355339));
-    let alone = start.elapsed();
-    let start = std::time::Instant::now();
-    let e = refuse(85.355339);
-    let sized = start.elapsed();
+    let ((estimated, alone), (e, sized)) = std::thread::scope(|scope| {
+        let h_est = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                let start = std::time::Instant::now();
+                let estimated = solidcore_ops::with_estimated_sizes(|| refuse(85.355339));
+                (estimated, start.elapsed())
+            })
+            .expect("spawn estimated refusal worker");
+        let start = std::time::Instant::now();
+        let e = refuse(85.355339);
+        let sized = start.elapsed();
+        (h_est.join().unwrap(), (e, sized))
+    });
     eprintln!("issue1557 refusal: estimate alone {alone:?} ({estimated}); sizes tried {sized:?} ({e})");
     let Error::TooLarge { size: estimate, builds: false, .. } = estimated else { panic!("{estimated:?}") };
     let Error::TooLarge { size, kind: crate::FitKind::Radius, builds: true, .. } = e else { panic!("{e:?}") };
@@ -966,38 +974,71 @@ fn a_curvature_round_takes_each_wedges_equal_area_in_one_call() {
     let v0 = volume(&chamfered, 1e-8).unwrap();
     assert!(rel(v0, 23500.0) < 1e-9, "{v0}");
     let (a, b) = ([20.0, 25.0, 20.0], [20.0, 0.0, 0.0]);
-    for (at, alpha) in [(a, 0.75 * PI), (b, 0.5 * PI)] {
-        let round = blend(&chamfered, Blend::Curvature, &[at], &[r], TOL, &[], &[], Corners::Filled).unwrap();
-        let (rec, _) = native(&to_arrays(&round).unwrap()).unwrap();
-        solidcore_ops::record_check::validate(&rec).unwrap();
-        let removed = v0 - volume(&round, 1e-8).unwrap();
-        assert!(rel(removed, 40.0 * cut(alpha)) < 1e-6, "{removed} vs {}", 40.0 * cut(alpha));
-    }
     let want = 40.0 * cut(0.75 * PI) + 40.0 * cut(0.5 * PI);
-    for both in [[a, b], [b, a]] {
-        let round = blend(&chamfered, Blend::Curvature, &both, &[r], TOL, &[], &[], Corners::Filled).unwrap();
-        let (rec, _) = native(&to_arrays(&round).unwrap()).unwrap();
-        solidcore_ops::record_check::validate(&rec).unwrap();
-        let removed = v0 - volume(&round, 1e-8).unwrap();
-        assert!(rel(removed, want) < 1e-6, "{both:?}: {removed} vs {want}");
-        let (_, order) = round.to_record().unwrap();
-        let tol = solidcore_ops::continuity::ContinuityTolerances {
-            gap_mm: 1e-3,
-            angle_rad: PI / 180.0,
-            curvature_per_mm: 1e-2,
-            curvature_change_per_mm2: 1e-3,
-            curvature_change_rate_per_mm3: 1e-4,
-        };
-        let report = round.continuity_report(&order, &[], 9, tol).unwrap();
-        let rails: Vec<_> = report.seams.iter().filter(|s| s.order_at_stations >= Some(1)).map(|s| s.order_at_stations).collect();
-        assert_eq!(rails.len(), 4, "{both:?}: {rails:?}");
-        assert!(rails.iter().all(|o| *o >= Some(2)), "{both:?}: every rail G2: {rails:?}");
-    }
     let corner = [a, [40.0, 27.5, 17.5]];
-    assert!(blend(&chamfered, Blend::Curvature, &corner, &[r], TOL, &[], &[], Corners::Filled).is_err());
-    // Edges of one wedge go together.
-    let two = blend(&chamfered, Blend::Curvature, &[b, [20.0, 0.0, 20.0]], &[r], TOL, &[], &[], Corners::Filled).unwrap();
-    assert!(rel(v0 - volume(&two, 1e-8).unwrap(), 80.0 * cut(0.5 * PI)) < 1e-6);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(6);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let chamfered = &chamfered;
+                let cut = &cut;
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let task = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            match task {
+                                0 | 1 => {
+                                    let (at, alpha) = if task == 0 { (a, 0.75 * PI) } else { (b, 0.5 * PI) };
+                                    let round = blend(chamfered, Blend::Curvature, &[at], &[r], TOL, &[], &[], Corners::Filled).unwrap();
+                                    let (rec, _) = native(&to_arrays(&round).unwrap()).unwrap();
+                                    solidcore_ops::record_check::validate(&rec).unwrap();
+                                    let removed = v0 - volume(&round, 1e-8).unwrap();
+                                    assert!(rel(removed, 40.0 * cut(alpha)) < 1e-6, "{removed} vs {}", 40.0 * cut(alpha));
+                                }
+                                2 | 3 => {
+                                    let both = if task == 2 { [a, b] } else { [b, a] };
+                                    let round = blend(chamfered, Blend::Curvature, &both, &[r], TOL, &[], &[], Corners::Filled).unwrap();
+                                    let (rec, _) = native(&to_arrays(&round).unwrap()).unwrap();
+                                    solidcore_ops::record_check::validate(&rec).unwrap();
+                                    let removed = v0 - volume(&round, 1e-8).unwrap();
+                                    assert!(rel(removed, want) < 1e-6, "{both:?}: {removed} vs {want}");
+                                    let (_, order) = round.to_record().unwrap();
+                                    let tol = solidcore_ops::continuity::ContinuityTolerances {
+                                        gap_mm: 1e-3,
+                                        angle_rad: PI / 180.0,
+                                        curvature_per_mm: 1e-2,
+                                        curvature_change_per_mm2: 1e-3,
+                                        curvature_change_rate_per_mm3: 1e-4,
+                                    };
+                                    let report = round.continuity_report(&order, &[], 9, tol).unwrap();
+                                    let rails: Vec<_> =
+                                        report.seams.iter().filter(|s| s.order_at_stations >= Some(1)).map(|s| s.order_at_stations).collect();
+                                    assert_eq!(rails.len(), 4, "{both:?}: {rails:?}");
+                                    assert!(rails.iter().all(|o| *o >= Some(2)), "{both:?}: every rail G2: {rails:?}");
+                                }
+                                4 => {
+                                    assert!(blend(chamfered, Blend::Curvature, &corner, &[r], TOL, &[], &[], Corners::Filled).is_err());
+                                }
+                                5 => {
+                                    // Edges of one wedge go together.
+                                    let two =
+                                        blend(chamfered, Blend::Curvature, &[b, [20.0, 0.0, 20.0]], &[r], TOL, &[], &[], Corners::Filled).unwrap();
+                                    assert!(rel(v0 - volume(&two, 1e-8).unwrap(), 80.0 * cut(0.5 * PI)) < 1e-6);
+                                }
+                                _ => break,
+                            }
+                        }
+                    })
+                    .expect("spawn curvature round worker")
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
     // A pick that misses is still named first.
     assert_eq!(blend(&chamfered, Blend::Curvature, &[[90.0; 3]], &[r], TOL, &[], &[], Corners::Filled).err(), Some(Error::NoMatch { point: 0 }));
 }
@@ -1550,57 +1591,91 @@ fn issue_36057_drafted_trays_keep_main_builds_through_native_record() {
     use crate::sweeps::{Curve, DraftCorner};
     use cad_geom::det::DetMath;
 
-    solidcore_ops::session::certifying(false, || {
-        let rt = |b: Body| -> Body {
-            let made = crate::Brep::made_core(b);
-            let (rec, order) = made.to_native_ordered().unwrap();
-            let uncertified = made.unchecked_faces(&order).unwrap();
-            crate::Brep::from_record_unchecked(&rec, true, &uncertified).unwrap().body
-        };
-        for (hx, hy, h, draft_deg, upright_r, chamfer_d, round_r, expected_vol) in [
-            // #36057 original case:
-            (50.0f64, 35.0f64, 10.0f64, 2.0f64, 5.0f64, 2.0f64, 0.2f64, 69_727.277_860),
-            // PR #37330 review regressions (all three from set 1 + box from set 2):
-            (30.0, 30.0, 8.0, 2.0, 4.0, 1.5, 0.2, 28_700.832_358),
-            (50.0, 35.0, 10.0, 2.0, 8.0, 1.19, 0.4, 69_817.180_787),
-            (30.0, 30.0, 8.0, 0.8, 5.0, 1.5, 0.4, 28_478.344_198),
-            (20.0, 15.0, 15.0, 2.0, 4.0, 0.8, 0.36, 18_307.532_863),
-        ] {
-            let profile = [
-                Curve::Line { start: [-hx, -hy, 0.0], end: [hx, -hy, 0.0] },
-                Curve::Line { start: [hx, -hy, 0.0], end: [hx, hy, 0.0] },
-                Curve::Line { start: [hx, hy, 0.0], end: [-hx, hy, 0.0] },
-                Curve::Line { start: [-hx, hy, 0.0], end: [-hx, -hy, 0.0] },
-            ];
-            let draft = draft_deg.to_radians();
-            let tray = rt(extrude(&profile, [0.0, 0.0, 1.0], h, -draft, DraftCorner::Curvature, true).unwrap());
-            let dz_mid = (h * 0.5) * draft.det_tan();
-            let uprights = [
-                [hx + dz_mid, hy + dz_mid, h * 0.5],
-                [hx + dz_mid, -(hy + dz_mid), h * 0.5],
-                [-(hx + dz_mid), hy + dz_mid, h * 0.5],
-                [-(hx + dz_mid), -(hy + dz_mid), h * 0.5],
-            ];
-            let rounded = rt(blend(&tray, Blend::Round, &uprights, &[upright_r], TOL, &[], &[], Corners::Filled).unwrap());
-            let bottom_seed = solidcore_ops::pick::edges(&rounded, &[[0.0, -hy, 0.0]], TOL).unwrap().unwrap()[0];
-            let bottom_chain = solidcore_ops::tangent_chain(&rounded, None, &[bottom_seed], &[], 5.0_f64.to_radians()).unwrap().members;
-            let chamfered =
-                rt(super::blend::blend_dropping_edges(&rounded, Blend::Chamfer, Turn::Mitre, &bottom_chain, &vec![chamfer_d; bottom_chain.len()])
-                    .unwrap()
-                    .0);
-            let top_y = -(hy + chamfer_d * draft.det_sin());
-            let top_z = chamfer_d * draft.det_cos();
-            let top_seed = solidcore_ops::pick::edges(&chamfered, &[[0.0, top_y, top_z]], TOL).unwrap().unwrap()[0];
-            let top_chain = solidcore_ops::tangent_chain(&chamfered, None, &[top_seed], &[], 5.0_f64.to_radians()).unwrap().members;
-            let done = super::blend::blend_dropping_edges(&chamfered, Blend::Round, Turn::Mitre, &top_chain, &vec![round_r; top_chain.len()])
-                .unwrap_or_else(|e| panic!("{hx}x{hy} h={h} d={draft_deg} R={upright_r} C={chamfer_d} r={round_r} failed: {e:?}"))
-                .0;
-            let v = volume(&done, 1e-8).unwrap();
-            assert!(
-                (v - expected_vol).abs() < 1e-4,
-                "{hx}x{hy} h={h} d={draft_deg} R={upright_r} C={chamfer_d} r={round_r}: {v:.6} vs {expected_vol:.6}"
-            );
-            native(&to_arrays(&done).unwrap()).unwrap();
+    let cases = [
+        // #36057 original case:
+        (50.0f64, 35.0f64, 10.0f64, 2.0f64, 5.0f64, 2.0f64, 0.2f64, 69_727.277_860),
+        // PR #37330 review regressions (all three from set 1 + box from set 2):
+        (30.0, 30.0, 8.0, 2.0, 4.0, 1.5, 0.2, 28_700.832_358),
+        (50.0, 35.0, 10.0, 2.0, 8.0, 1.19, 0.4, 69_817.180_787),
+        (30.0, 30.0, 8.0, 0.8, 5.0, 1.5, 0.4, 28_478.344_198),
+        (20.0, 15.0, 15.0, 2.0, 4.0, 0.8, 0.36, 18_307.532_863),
+    ];
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(cases.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let cases = &cases;
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        solidcore_ops::session::certifying(false, || {
+                            let rt = |b: Body| -> Body {
+                                let made = crate::Brep::made_core(b);
+                                let (rec, order) = made.to_native_ordered().unwrap();
+                                let uncertified = made.unchecked_faces(&order).unwrap();
+                                crate::Brep::from_record_unchecked(&rec, true, &uncertified).unwrap().body
+                            };
+                            loop {
+                                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(&(hx, hy, h, draft_deg, upright_r, chamfer_d, round_r, expected_vol)) = cases.get(idx) else { break };
+                                let profile = [
+                                    Curve::Line { start: [-hx, -hy, 0.0], end: [hx, -hy, 0.0] },
+                                    Curve::Line { start: [hx, -hy, 0.0], end: [hx, hy, 0.0] },
+                                    Curve::Line { start: [hx, hy, 0.0], end: [-hx, hy, 0.0] },
+                                    Curve::Line { start: [-hx, hy, 0.0], end: [-hx, -hy, 0.0] },
+                                ];
+                                let draft = draft_deg.to_radians();
+                                let tray = rt(extrude(&profile, [0.0, 0.0, 1.0], h, -draft, DraftCorner::Curvature, true).unwrap());
+                                let dz_mid = (h * 0.5) * draft.det_tan();
+                                let uprights = [
+                                    [hx + dz_mid, hy + dz_mid, h * 0.5],
+                                    [hx + dz_mid, -(hy + dz_mid), h * 0.5],
+                                    [-(hx + dz_mid), hy + dz_mid, h * 0.5],
+                                    [-(hx + dz_mid), -(hy + dz_mid), h * 0.5],
+                                ];
+                                let rounded = rt(blend(&tray, Blend::Round, &uprights, &[upright_r], TOL, &[], &[], Corners::Filled).unwrap());
+                                let bottom_seed = solidcore_ops::pick::edges(&rounded, &[[0.0, -hy, 0.0]], TOL).unwrap().unwrap()[0];
+                                let bottom_chain =
+                                    solidcore_ops::tangent_chain(&rounded, None, &[bottom_seed], &[], 5.0_f64.to_radians()).unwrap().members;
+                                let chamfered = rt(super::blend::blend_dropping_edges(
+                                    &rounded,
+                                    Blend::Chamfer,
+                                    Turn::Mitre,
+                                    &bottom_chain,
+                                    &vec![chamfer_d; bottom_chain.len()],
+                                )
+                                .unwrap()
+                                .0);
+                                let top_y = -(hy + chamfer_d * draft.det_sin());
+                                let top_z = chamfer_d * draft.det_cos();
+                                let top_seed = solidcore_ops::pick::edges(&chamfered, &[[0.0, top_y, top_z]], TOL).unwrap().unwrap()[0];
+                                let top_chain =
+                                    solidcore_ops::tangent_chain(&chamfered, None, &[top_seed], &[], 5.0_f64.to_radians()).unwrap().members;
+                                let done = super::blend::blend_dropping_edges(
+                                    &chamfered,
+                                    Blend::Round,
+                                    Turn::Mitre,
+                                    &top_chain,
+                                    &vec![round_r; top_chain.len()],
+                                )
+                                .unwrap_or_else(|e| panic!("{hx}x{hy} h={h} d={draft_deg} R={upright_r} C={chamfer_d} r={round_r} failed: {e:?}"))
+                                .0;
+                                let v = volume(&done, 1e-8).unwrap();
+                                assert!(
+                                    (v - expected_vol).abs() < 1e-4,
+                                    "{hx}x{hy} h={h} d={draft_deg} R={upright_r} C={chamfer_d} r={round_r}: {v:.6} vs {expected_vol:.6}"
+                                );
+                                native(&to_arrays(&done).unwrap()).unwrap();
+                            }
+                        });
+                    })
+                    .expect("spawn drafted tray worker")
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
     });
 }

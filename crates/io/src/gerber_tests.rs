@@ -322,36 +322,65 @@ fn step_and_repeat_places_its_block_at_every_position() {
     // The limit holds for the whole layer, not per block. A region of 1001 segments repeated so
     // often that it makes three quarters of the limit is within it alone; a second such block
     // passes the limit and is refused before its copies are made (read without the area build).
-    let mut region = String::from("%ADD10C,1*%D10*G01*G36*X0Y0D02*");
+    use std::fmt::Write as _;
+    let mut region_str = String::with_capacity(64 + 1000 * 24);
+    region_str.push_str("%ADD10C,1*%D10*G01*G36*X0Y0D02*");
     for k in 1..=1000 {
-        region.push_str(&format!("X{}Y{}D01*", k * 1000, (k % 2) * 1000));
+        let _ = write!(region_str, "X{}Y{}D01*", k * 1000, (k % 2) * 1000);
     }
-    region.push_str("X0Y0D01*G37*");
-    let block = format!("%SRX{}Y1I10J0*%{region}%SR*%", MAX_ENTITIES * 3 / 4 / 1001);
-    assert!(super::read(&format!("{LAYER_HEAD}{block}M02*"), true).is_ok());
-    match super::read(&format!("{LAYER_HEAD}{block}{block}M02*"), true) {
-        Ok(r) => panic!("expected a refusal, got {} objects", r.items.len()),
-        Err(e) => assert!(e.to_string().contains("step and repeat"), "{e}"),
-    }
+    region_str.push_str("X0Y0D01*G37*");
+    let block = format!("%SRX{}Y1I10J0*%{region_str}%SR*%", MAX_ENTITIES * 3 / 4 / 1001);
     // A region drawn once is one object, as on main, so a layer with no `%SR%` is never refused
     // for the segments of its regions; a block's copies still count every segment. A region of
     // 6/10 of the limit drawn once and one of 1/4 repeated twice are one object plus half the
     // limit: within it, like the large region and the block alone, or the large region with 1/5
     // repeated twice.
-    let region = |n: usize| {
-        let mut r = String::from("G36*X0Y0D02*");
+    let make_region = |n: usize| {
+        let mut r = String::with_capacity(32 + n * 24);
+        r.push_str("G36*X0Y0D02*");
         for k in 1..n {
-            r.push_str(&format!("X{}Y{}D01*", k * 1000, (k % 2) * 1000));
+            let _ = write!(r, "X{}Y{}D01*", k * 1000, (k % 2) * 1000);
         }
         r.push_str("X0Y0D01*G37*");
         r
     };
-    let (big, half, less) = (region(MAX_ENTITIES * 6 / 10), region(MAX_ENTITIES / 4), region(MAX_ENTITIES / 5));
+    let (big, half, less) = (make_region(MAX_ENTITIES * 6 / 10), make_region(MAX_ENTITIES / 4), make_region(MAX_ENTITIES / 5));
     let head = format!("{LAYER_HEAD}%ADD10C,1*%D10*G01*");
-    assert!(super::read(&format!("{head}{big}M02*"), true).is_ok());
-    assert!(super::read(&format!("{head}%SRX2Y1I10J0*%{half}%SR*%M02*"), true).is_ok());
-    assert!(super::read(&format!("{head}{big}%SRX2Y1I10J0*%{less}%SR*%M02*"), true).is_ok());
-    assert!(super::read(&format!("{head}{big}%SRX2Y1I10J0*%{half}%SR*%M02*"), true).is_ok());
+    let cases = [
+        (format!("{LAYER_HEAD}{block}M02*"), false),
+        (format!("{LAYER_HEAD}{block}{block}M02*"), true),
+        (format!("{head}{big}M02*"), false),
+        (format!("{head}%SRX2Y1I10J0*%{half}%SR*%M02*"), false),
+        (format!("{head}{big}%SRX2Y1I10J0*%{less}%SR*%M02*"), false),
+        (format!("{head}{big}%SRX2Y1I10J0*%{half}%SR*%M02*"), false),
+    ];
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(cases.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let cases = &cases;
+                let next = &next;
+                scope.spawn(move || {
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((input, expect_refusal)) = cases.get(idx) else { break };
+                        if *expect_refusal {
+                            match super::read(input, true) {
+                                Ok(r) => panic!("expected a refusal, got {} objects", r.items.len()),
+                                Err(e) => assert!(e.to_string().contains("step and repeat"), "{e}"),
+                            }
+                        } else {
+                            assert!(super::read(input, true).is_ok());
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 #[test]
@@ -791,9 +820,14 @@ fn aperture_shapes_that_keep_too_many_corners_together_are_refused() {
     let defs = |count: usize| (0..count).map(|k| format!("%ADD{}POLY*%", 10 + k)).collect::<String>();
     // Redefining the same number replaces its shape, so the corners it kept are not counted twice.
     let same = "%ADD10POLY*%".repeat(fit + 1);
-    let l = layer(&format!("{mac}{same}{}D10*X0Y0D03*", defs(fit)));
+    let ok_src = format!("{mac}{same}{}D10*X0Y0D03*", defs(fit));
+    let err_src = format!("{mac}{}D10*X0Y0D03*", defs(fit + 1));
+    let (l, e) = std::thread::scope(|scope| {
+        let h = scope.spawn(|| layer(&ok_src));
+        let e = layer_refusal(&err_src);
+        (h.join().unwrap(), e)
+    });
     assert_eq!(l.loops.len(), 1, "{:?}", l.warnings);
-    let e = layer_refusal(&format!("{mac}{}D10*X0Y0D03*", defs(fit + 1)));
     assert!(e.contains(&format!("more than {MAX_APERTURE_VERTICES} corners")), "{e}");
 }
 

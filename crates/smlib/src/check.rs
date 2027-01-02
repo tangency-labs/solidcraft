@@ -169,12 +169,22 @@ mod tests {
             ("cone", Brep::make_cone(o, 10.0, 0.0, 20.0).unwrap()),
             ("torus", Brep::make_torus(o, 22.0, 4.0).unwrap()),
         ];
-        for (name, b) in &bodies {
-            for level in [CheckLevel::Basic, CheckLevel::Geometry, CheckLevel::All] {
-                let r = b.check(level).unwrap();
-                assert!(r.is_valid(), "{name}, {level:?}: {r}");
+        std::thread::scope(|sc| {
+            let handles: Vec<_> = bodies
+                .iter()
+                .map(|(name, b)| {
+                    sc.spawn(move || {
+                        for level in [CheckLevel::Basic, CheckLevel::Geometry, CheckLevel::All] {
+                            let r = b.check(level).unwrap();
+                            assert!(r.is_valid(), "{name}, {level:?}: {r}");
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
             }
-        }
+        });
     }
 
     #[test]

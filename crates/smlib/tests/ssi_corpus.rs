@@ -24,7 +24,7 @@ use ssi_score::{Case, Coverage, EngineCurve, EngineResult, Outcome, Score, Toler
 fn all_cases() -> Vec<Case> {
     let ids = case_ids();
     assert_eq!(ids.len(), 119, "corpus case count");
-    ids.iter().map(|id| load_case(id).unwrap_or_else(|e| panic!("{id}: {e}"))).collect()
+    par_map(&ids, |id| load_case(id).unwrap_or_else(|e| panic!("{id}: {e}")))
 }
 
 /// `f` over `items` on a few threads, results in order.
@@ -82,8 +82,9 @@ fn every_case_parses_and_cites_its_source() {
 /// checks the NURBS evaluation and the distance functions against each other.
 #[test]
 fn nurbs_surfaces_lie_on_their_truths() {
-    let mut checked = 0;
-    for case in all_cases() {
+    let cases = all_cases();
+    let checked: usize = par_map(&cases, |case| {
+        let mut local = 0usize;
         for (k, spec) in case.surfaces.iter().enumerate() {
             if spec.get("type").and_then(Value::as_str) != Some("nurbs") {
                 continue;
@@ -97,9 +98,12 @@ fn nurbs_surfaces_lie_on_their_truths() {
                 .collect();
             let err = np_max(&case.truth[k].distance(&pts));
             assert!(err < 1e-9, "{} surface {k}: {err:e} off its truth", case.id);
-            checked += 1;
+            local += 1;
         }
-    }
+        local
+    })
+    .into_iter()
+    .sum();
     assert!(checked >= 99, "{checked} NURBS surfaces checked");
 }
 

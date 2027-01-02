@@ -63,7 +63,16 @@ fn shell_of_a_drilled_frustum_builds_with_or_without_its_web() {
         })
     };
 
-    let body = shelled(8.79998).expect("the positive-width web survives shelling");
+    let (body_web, body_touch) = std::thread::scope(|scope| {
+        let h_touch = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn_scoped(scope, || shelled(8.8).expect("the hole touching the top's outline shells"))
+            .expect("spawn drilled frustum worker");
+        let body_web = shelled(8.79998).expect("the positive-width web survives shelling");
+        (body_web, h_touch.join().unwrap())
+    });
+
+    let body = body_web;
     let check = super::check(&body, crate::check::CheckLevel::All).unwrap();
     assert!(check.is_valid(), "{check}");
     assert_eq!(super::solid_count(&body).unwrap(), 1);
@@ -93,7 +102,7 @@ fn shell_of_a_drilled_frustum_builds_with_or_without_its_web() {
     // 8.8 from the axis the eccentric hole touches the top's rim (r 10) at (10, 0, 50), so the
     // top's outline touches itself there (#22791). It shells to the same sections with the
     // hole's centre at 8.8: 9243.77979518797.
-    let body = shelled(8.8).expect("the hole touching the top's outline shells");
+    let body = body_touch;
     let check = super::check(&body, crate::check::CheckLevel::All).unwrap();
     assert!(check.is_valid(), "{check}");
     assert_eq!(super::solid_count(&body).unwrap(), 1);
