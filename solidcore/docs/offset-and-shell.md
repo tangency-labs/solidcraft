@@ -1104,8 +1104,10 @@ line, it is run again with such corners left on their lines, as at any other kep
 (`SLIGHTLY_OPENED`, `topology/brep/local_operation.rs`). Where the walls turn by 14 degrees and both
 halves are flat, the strip above is less than 0.0004 mm high then. Corners that open wider open in
 that run too
-(`a_wall_moved_by_less_than_a_micron_on_a_slight_fold_is_still_moved`,
-`a_wall_moved_by_little_at_a_slight_fold_is_still_moved_over_a_folded_floor`).
+(`a_wall_moved_by_less_than_a_micron_on_a_slight_fold_is_still_moved`). Over a floor that is folded
+too, some of these moves pass the checks only with Certify Geometry off, as they did before
+(`a_wall_moved_by_little_at_a_slight_fold_is_still_moved_over_a_folded_floor`, among the
+application's tests).
 
 **A face that slides along its walls.** A half ball that ends a pin, or the half-round bottom of a
 slot, touches its walls along their common edges, so those edges cannot be found again as
