@@ -6655,6 +6655,10 @@ fn copy_turn_line(
     {
         return *turn_line;
     }
+    // Bodies copied from different placements turn about one line, which can't be right for each.
+    if copy_frames.windows(2).any(|pair| pair.first() != pair.last()) {
+        return None;
+    }
     let active = s.active_component_frame();
     let copied_at = solidcraft_doc::mat_mul(&active, copy_frames.first()?);
     solidcraft_doc::copy_turn_line(&s.doc, &s.model.state(), (s.active_component, &active), bodies, &copied_at, about, line)

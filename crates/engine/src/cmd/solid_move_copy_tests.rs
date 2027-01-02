@@ -2129,6 +2129,19 @@ fn a_copy_turned_about_an_edge_edited_after_a_move_stays_when_the_edge_is_gone()
     assert_copy_at(&s, &copy, at, "the pole suppressed");
 }
 
+/// Copied together with a block of a second placement, the post itself turns about its edge as it is:
+/// x 100 - (50 to 54), y 0 to -4.
+#[test]
+fn a_copy_turned_about_an_edge_with_a_body_of_another_placement_goes_as_before() {
+    let (mut s, _, [_, name]) = block_twice_beside_a_post();
+    let about = json!({"edge": [50, 0, 2], "body": "Post"});
+    let p = json!({"bodies": [name, "Post"], "origin": [50, 0, 0], "axis": [0, 0, 1], "angle": "180 deg", "about": about, "copy": true});
+    run(&mut s, "solid.move", p);
+    let at = (Vec3::new(46.0, -4.0, 0.0), Vec3::new(50.0, 0.0, 10.0));
+    let there = |b: &solidcraft_doc::ModelBody| b.body.exact_bounds().is_ok_and(|b| same_box((b.min, b.max), at));
+    assert!(s.world_state().unwrap().bodies.iter().any(there), "no copy of the post at {at:?}");
+}
+
 /// Edit Feature in a component that stands as far off as two posts are apart: the other post picked is
 /// the one the copy turns about.
 #[test]

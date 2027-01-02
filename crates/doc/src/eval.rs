@@ -48779,7 +48779,7 @@ pub fn turn_edge_body(doc: &Document, st: &ModelState, f: &Feature) -> Option<cr
     if let crate::construct::GeoRef::PlacedEdge { body, .. } = about {
         return Some(body.clone());
     }
-    crate::construct::model_axis_body(&cs, about).map(|body| body.name.clone())
+    crate::construct::model_axis_body(&cs, about).map(|body| body.name.as_str().into())
 }
 
 /// The line `about` gives a Move's turn in the model `st`, in the frame of the bodies it moves, as
