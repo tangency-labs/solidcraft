@@ -830,7 +830,7 @@ impl crate::Brep {
             return Err(crate::Error::Record(Unsupported::Invalid("the body built has another number of faces than its record")));
         }
         if !faces.is_empty() {
-            crate::core::definition::adopt(self.core(), &faces)?;
+            crate::core::definition::adopt(self.core(), record, &faces)?;
         }
         if !marked.is_empty() {
             crate::core::definition::adopt_unchecked(self.core(), &marked)?;
