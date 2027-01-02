@@ -349,20 +349,7 @@ pub(crate) fn selection_items(app: &SolveApp, feature_menu: bool) -> Vec<crate::
         let mut remove = Item::action("ui.history.deleteFolders", "Delete Selected Folders", "delete").with(json!({"groups":selected_groups}));
         remove.tip = Some(tr!("timeline.delete_folders_tip").to_string());
         items.push(remove);
-        let joints = folder_joints(app, &selected_groups);
-        let has_contents = !contents.is_empty() || !joints.is_empty();
-        let all_suppressed = has_contents
-            && contents.iter().all(|id| app.session.doc.feature(*id).is_some_and(|f| f.suppressed))
-            && joints.iter().all(|id| app.session.doc.assembly.joints.iter().any(|joint| joint.id == *id && joint.suppressed));
-        let mut suppress = Item::action(
-            "ui.history.suppressFolders",
-            if all_suppressed { "Unsuppress Selected Folders" } else { "Suppress Selected Folders" },
-            "suppress",
-        )
-        .on_if(has_contents)
-        .with(json!({"groups":selected_groups,"suppressed":!all_suppressed}));
-        suppress.tip = Some(tr!("timeline.suppress_folders_tip").to_string());
-        items.push(suppress);
+        items.push(suppress_folders_item(app, &selected_groups, true));
         let mut delete = Item::action("ui.history.deleteFoldersWithFeatures", "Delete Folders and Features…", "delete")
             .with(json!({"groups":selected_groups,"features":contents}));
         delete.tip = Some(tr!("timeline.delete_folders_with_features_tip").to_string());
@@ -373,6 +360,33 @@ pub(crate) fn selection_items(app: &SolveApp, feature_menu: bool) -> Vec<crate::
         items.push(Item::action("ui.history.deleteSelectedFeatures", "Delete Selected Features…", "delete").with(json!({"features":features})));
     }
     items
+}
+
+/// Suppress everything in `folders` and the folders nested in them, or unsuppress it when all of
+/// it is suppressed. `selected`: the entry says it acts on the selected folders; else it stands in
+/// the menu of one folder (#45179).
+fn suppress_folders_item(app: &SolveApp, folders: &[ObjectId], selected: bool) -> crate::ui_kit::Item {
+    let (features, joints) = (folder_features(app, folders), folder_joints(app, folders));
+    let has_contents = !features.is_empty() || !joints.is_empty();
+    let all_suppressed = has_contents
+        && features.iter().all(|id| app.session.doc.feature(*id).is_some_and(|f| f.suppressed))
+        && joints.iter().all(|id| app.session.doc.assembly.joints.iter().any(|joint| joint.id == *id && joint.suppressed));
+    let label = match (selected, all_suppressed) {
+        (true, true) => "Unsuppress Selected Folders",
+        (true, false) => "Suppress Selected Folders",
+        (false, true) => tr!("timeline.unsuppress_features"),
+        (false, false) => tr!("timeline.suppress_features"),
+    };
+    let mut item = crate::ui_kit::Item::action("ui.history.suppressFolders", label, "suppress")
+        .on_if(has_contents)
+        .with(json!({"groups": folders, "suppressed": !all_suppressed}));
+    item.tip = Some(tr!("timeline.suppress_folders_tip").to_string());
+    item
+}
+
+/// [`suppress_folders_item`] one level down, under Modify: the first list of a folder's menu stays short.
+pub(crate) fn suppress_folders_submenu(app: &SolveApp, folders: &[ObjectId], selected: bool) -> crate::ui_kit::Item {
+    crate::ui_kit::Item::submenu("ui.menu.modify", tr!("ui.menu.modify"), "edit", vec![suppress_folders_item(app, folders, selected)])
 }
 
 pub(crate) fn run_selection_item(app: &mut SolveApp, item: &crate::ui_kit::Item) -> bool {

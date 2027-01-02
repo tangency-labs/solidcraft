@@ -423,12 +423,18 @@ fn folder_menu(app: &mut SolveApp, response: &egui::Response, folder: &Folder, v
     } else {
         menu_items(app, &[], &[folder.id])
     });
+    let modify = if picked.len() > 1 && picked.contains(&folder.id) {
+        crate::timeline_left::suppress_folders_submenu(app, picked, true)
+    } else {
+        crate::timeline_left::suppress_folders_submenu(app, &[folder.id], false)
+    };
     let mut ungroup = Item::action("ungroup", "Ungroup", "feature_group");
     ungroup.tip = Some(tr!(app, "timeline.ungroup_tip").into());
     items.extend([
         ungroup,
         Item::sep(),
         Item::action("select", "Select Features", "select"),
+        modify,
         Item::action("roll", "Roll History Marker Here", "rollback"),
     ]);
     if let Some(picked) = crate::ui_kit::Menu::context_items(response, &items) {
@@ -455,6 +461,9 @@ fn folder_menu(app: &mut SolveApp, response: &egui::Response, folder: &Folder, v
                 let end = view.index(folder.end);
                 let position = if end >= app.session.doc.features.len() { json!({}) } else { json!({"position":end}) };
                 let _ = app.run_heavy("timeline.roll_to", position);
+            }
+            "ui.history.suppressFolders" => {
+                crate::timeline_left::run_selection_item(app, &picked);
             }
             "ui.groupFeatures" | "timeline.move_to_group" => crate::context_menu::run_item(app, &picked, at),
             _ => {
