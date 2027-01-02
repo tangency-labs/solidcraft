@@ -23409,6 +23409,80 @@ fn a_replaced_body_keeps_its_own_edge_table() {
 }
 
 /// #33132: when a body's curved-face crease query hits a deterministic conversion refusal,
+/// What an [`crate::ExactPutOff`] round `look` still asks for, and whether it guessed.
+fn went_without(look: impl FnOnce()) -> (usize, bool) {
+    let put_off = crate::ExactPutOff::begin();
+    look();
+    let without = put_off.end();
+    (without.reads.len(), without.guessed)
+}
+
+/// A look the kernel broke off, or could not say, is settled for a window that does not wait: it
+/// would start the same look at every frame (#33132). It stays a guess, and everyone else asks the
+/// kernel again.
+#[test]
+fn an_exact_read_that_failed_is_not_asked_for_again() {
+    use crate::ExactRead;
+    let b = ModelBody::new("Box".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap(), 0);
+    let edges = || drop(b.running_on());
+    assert_eq!(went_without(edges), (1, true));
+    ExactRead::WholeEdges(b.clone()).work_out_by(|_| panic!("the kernel broke off"), |_, _| None);
+    assert_eq!(went_without(edges), (0, true), "the broken table is not asked for again");
+    assert!(b.running_on().complete() && b.running_on_ready(), "a click reads the body itself");
+    assert_eq!(went_without(edges), (0, false));
+
+    // The same box with a flat side recorded as a B-spline patch, as imports have them (#14346).
+    let mut record = b.body.try_record().unwrap().clone();
+    let side = 0;
+    let face = &mut record.faces[side];
+    let kernel::api::record::brep::Surface::Plane { origin: o, u_axis: u, v_axis: v } = face.surface else { panic!("a box's side") };
+    let [[u0, u1], [v0, v1]] = face.domain;
+    let at = |a: f64, b: f64| [0, 1, 2].map(|i| o[i] + a * u[i] + b * v[i]);
+    face.surface = kernel::api::record::brep::Surface::Spline {
+        u_knots: vec![u0, u0, u1, u1],
+        v_knots: vec![v0, v0, v1, v1],
+        points: vec![vec![at(u0, v0), at(u0, v1)], vec![at(u1, v0), at(u1, v1)]],
+    };
+    let patched = || ModelBody::new("Patched".into(), kernel::Body::from_record(record.clone()).unwrap(), 0);
+    for broke_off in [false, true] {
+        let b = patched();
+        let plane = || {
+            let _ = b.planar_face(side);
+        };
+        assert_eq!(went_without(plane), (1, true));
+        ExactRead::FacePlane(b.clone(), side).work_out_by(ModelBody::running_on, |_, _| {
+            assert!(!broke_off, "the kernel broke off");
+            None
+        });
+        assert_eq!(went_without(plane), (0, true), "broke off {broke_off}: not asked for again");
+        assert!(b.planar_face(side).is_some(), "a click learns that it is flat");
+    }
+    // A form the body holds already may be at work for another thread: its answer is not waited for.
+    let b = patched();
+    assert!(b.body.takes_exact_queries());
+    let read = ExactRead::FacePlane(b.clone(), side);
+    assert!(!read.is_known());
+    read.work_out();
+    let put_off = crate::ExactPutOff::begin();
+    let plane = b.planar_face(side);
+    assert!(!put_off.end().guessed);
+    assert!(plane.is_some() && plane == b.planar_face(side), "the same plane as asked at once");
+}
+
+/// One begun inside another gives back only its own, and the outer one goes on.
+#[test]
+fn an_exact_put_off_inside_another_leaves_it_going() {
+    let body = |x: f64| ModelBody::new("Box".into(), kernel::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 5.0, 5.0, 5.0)).unwrap(), 0);
+    let (a, b, c) = (body(0.0), body(10.0), body(20.0));
+    let outer = went_without(|| {
+        let _ = a.running_on();
+        assert_eq!(went_without(|| drop(b.running_on())), (1, true));
+        let _ = c.running_on();
+    });
+    assert_eq!(outer, (2, true), "the outer one still puts off");
+    assert!(b.running_on().complete(), "and none is left after it");
+}
+
 /// [`ModelBody::running_on`] caches the table so repeated hovers never rebuild the ops form from
 /// scratch; a transiently cancelled query (`kernel::Stop`) stays uncached and succeeds on retry.
 #[test]
@@ -23434,8 +23508,14 @@ fn running_on_caches_deterministic_refusal_and_retries_cancellation() {
     let cancelled = stop.within(|| valid.running_on());
     assert!(!cancelled.complete(), "a cancelled crease query stays incomplete");
     assert!(!valid.running_on_ready(), "a cancelled table is not cached");
+    // For a window that does not wait it is an answer all the same, or it would ask for ever.
+    let read = crate::ExactRead::WholeEdges(valid.clone());
+    stop.within(|| read.work_out());
+    assert!(read.is_known() && !valid.running_on_ready(), "the unfinished table is known, not cached");
     let settled = valid.running_on();
     assert!(settled.complete() && valid.running_on_ready(), "uncancelled retry succeeds and caches");
+    valid.keep_running_on(cancelled);
+    assert!(valid.running_on_ready(), "an unfinished table that comes late does not take its place");
     assert!(Arc::ptr_eq(&settled, &valid.running_on()));
 }
 

@@ -7,7 +7,7 @@ use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
 use serde_json::json;
-use solidcraft_engine::doc::Mat;
+use solidcraft_engine::doc::{ExactPutOff, ExactRead, Mat};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::CurveKind;
 use solidcraft_engine::view::{
@@ -125,6 +125,7 @@ pub(crate) struct ViewScenes {
     hl_blocks: std::sync::Mutex<std::collections::HashSet<u64>>,
     hl_made: u64,
     hl_follows_view: bool,
+    hl_waits: Vec<ExactRead>,
     hover_body: Option<String>,
     scene_target: Option<u64>,
     drag: Option<drag_layer::DragLayer>,
@@ -206,6 +207,7 @@ impl ViewScenes {
         std::mem::swap(&mut self.hl_made, &mut vp.hl_made);
         std::mem::swap(&mut self.hl_key, &mut vp.hl_key);
         std::mem::swap(&mut self.hl_follows_view, &mut vp.hl_follows_view);
+        std::mem::swap(&mut self.hl_waits, &mut vp.hl_waits);
         std::mem::swap(&mut self.hover_body, &mut vp.hover_body);
         std::mem::swap(&mut self.scene_target, &mut vp.scene_target);
         std::mem::swap(&mut self.drag, &mut vp.drag);
@@ -518,6 +520,13 @@ pub struct ViewportState {
     /// The highlight last built drew dashed axes cut to its view ([`axis_dashes`]), so it is
     /// built again when the view moves.
     hl_follows_view: bool,
+    /// Reads the exact faces of bodies beside the window, for the pick under the pointer and the
+    /// highlight. What each was made without this frame:
+    pub(crate) exact_reads: crate::pick_index::ExactReads,
+    pick_waits: Vec<ExactRead>,
+    hl_waits: Vec<ExactRead>,
+    /// How many times a highlight was built again with what it waited for.
+    hl_read: u64,
     /// Browser/timeline body feedback, independent of the camera and reference widget scale.
     hover_block: std::sync::Mutex<Option<HoverBlock>>,
     /// A component's Move triad drag drawn as a layer of its own (`viewport_drag_layer.rs`),
@@ -930,6 +939,10 @@ pub enum Hit {
 }
 
 impl ViewportState {
+    /// Whether the pick under the pointer or the highlight waits for a body's exact faces.
+    pub(crate) fn reads_wait(&self) -> bool {
+        !(self.pick_waits.is_empty() && self.hl_waits.is_empty())
+    }
     pub fn pixels_per_point(&self) -> f32 {
         if self.physical_scale > 0.0 { self.physical_scale } else { 1.0 }
     }
@@ -1239,7 +1252,7 @@ pub(crate) fn pick_slack(size: f64) -> f64 {
 /// The plane of face `face` of `b`, when it is exactly flat. A mesh body's face answers none:
 /// finding its flat faces reads the whole mesh, too much for a hover over a scan.
 pub(crate) fn cover_plane(b: &solidcraft_engine::doc::ModelBody, face: usize) -> Option<Plane> {
-    if b.body.is_mesh() { None } else { b.body.planar_face(face) }
+    if b.body.is_mesh() { None } else { b.planar_face(face) }
 }
 
 /// The slack for the whole scene, for picks that belong to no one body (a sketch profile or a
@@ -8342,6 +8355,34 @@ fn edge_pickable(app: &SolveApp, mesh: &solidcraft_engine::geom::Mesh, index: us
     mesh.edge_pickable(index) || (measuring_mesh_edges(app) && mesh.display_only_edges && mesh.edge_visible(index))
 }
 
+/// The hover's pick and the window's highlight are made inside one of these, and nothing else is: a
+/// click waits for the exact faces. `None` where the window waits too: headless use, tests and the
+/// web build.
+fn put_off_reads(app: &SolveApp) -> Option<ExactPutOff> {
+    (app.apply_off_thread.is_some() && !cfg!(target_arch = "wasm32")).then(ExactPutOff::begin)
+}
+
+/// The view that asks for exact reads.
+fn reading_view(app: &SolveApp) -> u64 {
+    app.viewport.scene_target.unwrap_or_default()
+}
+
+/// Before the highlight: one built without some bodies' exact faces is built again once these are
+/// read, and the whole edge under the pointer is asked for, as a small part's is known at once.
+fn follow_exact_reads(app: &mut SolveApp) {
+    let vp = &mut app.viewport;
+    if !vp.hl_waits.is_empty() && vp.hl_waits.iter().all(ExactRead::is_known) {
+        vp.hl_waits.clear();
+        vp.hl_read += 1;
+    }
+    if app.apply_off_thread.is_some()
+        && let Some(Hit::Edge { body, .. }) = &app.viewport.hover
+        && let Some(b) = crate::open_meshing::shown_world(app).body(body)
+    {
+        app.viewport.exact_reads.want(reading_view(app), &[ExactRead::WholeEdges(b.clone())]);
+    }
+}
+
 /// What is under `pos`, reusing the last answer while the cursor, the camera and the model are
 /// unchanged.
 pub(crate) fn pick_cached(app: &mut SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
@@ -8467,11 +8508,25 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
         return hits.clone();
     }
     // Hover feedback mirrors what a 3D bridge click will snap to; clicks still go through `pick`.
-    let options = PickOptions { other_sketch_points: crate::sketch3d::drawing(app), cut_faces: true, feedback, ..PickOptions::default() };
-    let Some(hits) = picks_with(app, proj, pos, options) else {
+    let pick = || {
+        let put_off = feedback.and_then(|_| put_off_reads(app));
+        let options = PickOptions { other_sketch_points: crate::sketch3d::drawing(app), cut_faces: true, feedback, ..PickOptions::default() };
+        let hits = picks_with(app, proj, pos, options);
+        (hits, put_off.map(ExactPutOff::end).unwrap_or_default())
+    };
+    let (mut hits, mut without) = pick();
+    if !without.reads.is_empty() && app.viewport.exact_reads.want(reading_view(app), &without.reads) {
+        (hits, without) = pick();
+    }
+    app.viewport.pick_waits = without.reads;
+    let Some(hits) = hits else {
         // No partial answer or cached miss: retry when the index is ready.
         return Vec::new();
     };
+    if without.guessed {
+        // A seam's end may stand for a vertex here: a click must not take it from the cache.
+        return hits;
+    }
     app.viewport.last_pick = Some((key, hits.clone()));
     hits
 }
@@ -9863,7 +9918,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         && let Some(cover) = st.body(body)
     {
         let t = (point - o).dot(d);
-        let front_depth = cover.body.planar_face(*index).and_then(|p| p.intersect_ray(o, d)).map_or(*depth, |p| (p - o).dot(d));
+        let front_depth = cover.planar_face(*index).and_then(|p| p.intersect_ray(o, d)).map_or(*depth, |p| (p - o).dot(d));
         if t > front_depth + cover.body.tolerance() && kept(point) && cap.is_none_or(|c| t <= c) {
             let contains = |bb: &solidcraft_engine::geom::Aabb3| bb.inflated(bb.diagonal() * 1e-6 + 1e-9).contains(point);
             for i in body_tree(app, &bounds).candidates(&bounds, contains) {
@@ -9878,7 +9933,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                     continue;
                 }
                 if let Ok(Some(index)) = b.body.face_at_point(point)
-                    && b.body.planar_face(index).is_some_and(|face| solidcraft_kernel::planar::same_plane(&plane, &face))
+                    && b.planar_face(index).is_some_and(|face| solidcraft_kernel::planar::same_plane(&plane, &face))
                 {
                     surf.push((t, Hit::Face { body: b.name.clone(), index, point }));
                     break;
@@ -12402,6 +12457,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
         }
     }
     lights_hovered_edge(app).hash(&mut h);
+    app.viewport.hl_read.hash(&mut h);
     app.preferences.hover_feature_outline.hash(&mut h);
     followed_names_known(app).hash(&mut h);
     // Which mesh lights a face follows how the model draws its body (see `shown_mesh`), and at
@@ -14705,6 +14761,8 @@ impl ViewportState {
         self.shadow = Default::default();
         self.display = Default::default();
         self.hover_block = Default::default();
+        self.pick_waits = Default::default();
+        self.exact_reads.forget();
         self.joint_handles = None;
         // Keyed by the document's address, which another's may have once this one is freed.
         self.appearance = Default::default();
@@ -14949,6 +15007,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::snap_wake::update(app, &[], false, None);
     }
     crate::dialogs::section::offer_next(app, crate::tool_modifiers::Held::from_modifiers(ui.input(|i| i.modifiers)));
+    app.viewport.pick_waits.clear();
     // Where the pick under the pointer runs: nowhere while something else owns the pointer. An
     // empty `hits` means empty space only where it ran (`picked`).
     let picked = hover.filter(|_| {
@@ -15183,11 +15242,22 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         refresh_sketch_scene_with_key(app, &proj, key, Some(ui.ctx()));
         refresh_grid_scene(app, &proj, &Picture { vp: paint_vp, size_px });
+        follow_exact_reads(app);
+        let (put_off, lit) = (put_off_reads(app), app.viewport.hl_key);
         if app.viewport.wireframe.busy() {
             ui.ctx().request_repaint();
         }
         refresh_highlight(app, key, proj);
         crate::frame_watch::step(app, "highlight scene");
+        let without = put_off.map(ExactPutOff::end).unwrap_or_default();
+        if app.viewport.hl_key != lit {
+            app.viewport.hl_waits = without.reads;
+        }
+        let waits = [app.viewport.pick_waits.as_slice(), &app.viewport.hl_waits].concat();
+        app.viewport.exact_reads.want(reading_view(app), &waits);
+        if !waits.is_empty() {
+            app.viewport.exact_reads.draw_after(ui.ctx());
+        }
         let ssaa = supersampling(app, ui.ctx(), paint_vp.to_f32(), size_px);
         let ao_samples = ao_samples(app, ui.ctx(), paint_vp.to_f32(), size_px);
         let dragged = layered || joint_motions::world(app).is_some();
@@ -30130,6 +30200,165 @@ mod tests {
             assert_eq!(boxed(&mut app, vec![mid, mid], true), plus, "a crossing box touching half {half}");
         }
         assert_eq!(boxed(&mut app, plus.iter().flat_map(|&h| m.edges[h].clone()).collect(), false), plus);
+    }
+
+    /// Waits for the worker that reads exact faces for `app`.
+    fn finish_reads(app: &SolveApp) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while app.viewport.exact_reads.at_work() {
+            assert!(std::time::Instant::now() < end, "the worker never ends");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// `app`'s design in a window like the desktop app's, its worker held back, looking at `target`.
+    fn window_on(mut app: SolveApp, target: Vec3, from: Vec3) -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        std::mem::swap(&mut h.app.session, &mut app.session);
+        h.app.set_origin_shown(false);
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.viewport.gpu =
+            Some(GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false });
+        h.app.cam = h.app.cam.looking_from(from);
+        h.app.cam.target = target;
+        h.app.viewport.exact_reads.gate().set_closed(true);
+        h.frames(2);
+        h
+    }
+
+    fn ball(app: &SolveApp) -> solidcraft_engine::doc::ModelBody {
+        app.session.world_state().unwrap().body("Ball").unwrap().clone()
+    }
+
+    fn edges_known(b: &solidcraft_engine::doc::ModelBody) -> bool {
+        ExactRead::WholeEdges(b.clone()).is_known()
+    }
+
+    fn lit_lines(app: &SolveApp) -> Vec<u8> {
+        app.viewport.hl_slot.lock().unwrap().clone().unwrap().merged().lines
+    }
+
+    /// #33132: whole frames with the pointer on an edge and on its end never read a body's exact
+    /// faces on the window's thread. A worker does, and then the whole edge lights and the join is
+    /// no vertex, the same as when the window waits.
+    #[test]
+    fn hovering_an_edge_or_its_end_reads_no_exact_faces_in_the_windows_frames() {
+        let app = slotted_ball_app();
+        let m = ball(&app).mesh();
+        let plus = mesh_edges_where(&m, |p| p.len() > 2 && p.iter().all(|q| (q.x - 5.0).abs() < 1e-6));
+        let ends = |i: usize| [m.edges[i][0], *m.edges[i].last().unwrap()];
+        let join = ends(plus[0]).into_iter().find(|p| ends(plus[1]).iter().any(|q| q.dist(*p) < 1e-9)).expect("the halves meet");
+        let mut h = window_on(app, join, Vec3::new(1.0, 0.2, 0.6));
+        let proj = display_proj(&h.app);
+        let middle = polyline_mid(&ball(&h.app).mesh().edges[plus[0]]);
+        let to = |p: Vec3| vec![egui::Event::PointerMoved(proj.to_screen(p).unwrap())];
+        let vertex = |app: &SolveApp| matches!(&app.viewport.hover, Some(Hit::Vertex { point, .. }) if point.dist(join) < 1e-6);
+        h.frame_with(to(join));
+        h.frame();
+        assert!(vertex(&h.app), "until it is known the join is taken for a vertex: {:?}", h.app.viewport.hover);
+        h.frame_with(to(middle));
+        h.frame();
+        assert!(matches!(&h.app.viewport.hover, Some(Hit::Edge { index, .. }) if plus.contains(index)), "{:?}", h.app.viewport.hover);
+        let (piece, key) = (lit_lines(&h.app), h.app.viewport.hl_key);
+        h.frames(3);
+        assert_eq!(h.app.viewport.hl_key, key, "nothing is built again while the worker is at work");
+        assert!(!edges_known(&ball(&h.app)), "a frame read the exact faces");
+        assert!(h.app.viewport.reads_wait(), "the view draws again");
+        h.app.viewport.exact_reads.gate().set_closed(false);
+        finish_reads(&h.app);
+        assert!(ball(&h.app).running_on_ready());
+        h.frames(2);
+        assert!(!h.app.viewport.reads_wait(), "then the view rests");
+        let whole = lit_lines(&h.app);
+        assert!(whole.len() > piece.len(), "the whole edge lights, without the pointer moving");
+        *h.app.viewport.hover_block.lock().unwrap() = None;
+        assert!(whole == build_highlight(&h.app).merged().lines, "the same light as when the window waits");
+        h.frame_with(to(join));
+        h.frame();
+        assert!(!vertex(&h.app), "{:?}", h.app.viewport.hover);
+    }
+
+    /// Where a seam ends on an edge there is no vertex (#18508). A click there waits to learn that,
+    /// also right after a hover that did not, and after one the kernel could give no answer.
+    #[test]
+    fn a_click_never_takes_what_a_hover_guessed() {
+        // A ball drilled through: whether the pieces of the hole's rim are one edge takes a question
+        // to the kernel, which a stopped look leaves open.
+        let drilled = || {
+            let mut s = solidcraft_engine_app::session();
+            s.execute("solid.sphere", &json!({"center": [0, 0, 0], "radius": 12, "body_name": "Ball"})).unwrap();
+            s.execute("solid.cylinder", &json!({"radius": 5, "height": 40, "base": [0, 0, -20], "operation": "cut"})).unwrap();
+            SolveApp::new(s, crate::Services::default())
+        };
+        let (m, table) = (ball(&drilled()).mesh(), ball(&drilled()).running_on());
+        let ends = |i: usize| [m.edges[i][0], *m.edges[i].last().unwrap()];
+        let join = (0..m.edges.len())
+            .flat_map(|i| [0, 1].map(|end| (i, end)))
+            .find(|(i, end)| table.at(*i, *end) && ends(*i)[*end].z > 0.0)
+            .map(|(i, end)| ends(i)[end])
+            .expect("the ball's seam ends on the upper rim");
+        for broke_off in [false, true] {
+            let mut h = window_on(drilled(), join, Vec3::new(0.3, 0.1, 1.0));
+            if broke_off {
+                let stop = solidcraft_engine::kernel::Stop::new();
+                stop.stop();
+                stop.within(|| ExactRead::WholeEdges(ball(&h.app)).work_out());
+            }
+            let proj = display_proj(&h.app);
+            let at = proj.to_screen(join).unwrap();
+            let vertex = |hits: &[Hit]| hits.iter().any(|x| matches!(x, Hit::Vertex { point, .. } if point.dist(join) < 1e-6));
+            let hits = pick_hover(&mut h.app, &proj, at, &egui::Context::default());
+            assert!(vertex(&hits) && !ball(&h.app).running_on_ready(), "broke off {broke_off}: {hits:?}");
+            assert_eq!(h.app.viewport.pick_waits.is_empty(), broke_off, "a failed look is not asked for again");
+            let clicked = pick_cached(&mut h.app, &proj, at);
+            assert!(!vertex(&clicked) && clicked.iter().any(|x| matches!(x, Hit::Edge { .. })), "broke off {broke_off}: {clicked:?}");
+            h.app.viewport.exact_reads.gate().set_closed(false);
+        }
+    }
+
+    /// The worker does what each view waits for now, nothing the pointer has left or of a closed
+    /// design, and then ends.
+    #[test]
+    fn the_worker_skips_the_bodies_the_pointer_has_left() {
+        let mut s = solidcraft_engine_app::session();
+        for (i, name) in ["A", "B", "C", "D"].into_iter().enumerate() {
+            s.execute(
+                "solid.box",
+                &json!({"length": 10, "width": 10, "height": 10, "center": [30 * i, 0, 0], "operation": "new", "body_name": name}),
+            )
+            .unwrap();
+        }
+        let mut app = SolveApp::new(s, crate::Services::default());
+        let st = app.session.world_state().unwrap();
+        let body = |name: &str| st.body(name).unwrap().clone();
+        let read = |name: &str| ExactRead::WholeEdges(body(name));
+        let _ = body("D").running_on();
+        let reads = &app.viewport.exact_reads;
+        reads.gate().set_closed(true);
+        assert!(!reads.want(1, &[read("A")]) && !reads.want(1, &[read("B")]), "onto another body");
+        assert!(!reads.want(2, &[read("A")]) && reads.want(2, &[read("D")]), "onto one that is known");
+        assert!(!reads.want(3, &[read("A")]) && reads.want(3, &[]), "onto nothing");
+        assert!(!reads.want(4, &[read("C")]));
+        // The worker asks for the next frame itself.
+        let (ctx, drawn) = (egui::Context::default(), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let asks = drawn.clone();
+        ctx.set_request_repaint_callback(move |_| {
+            asks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        reads.draw_after(&ctx);
+        assert_eq!(drawn.load(std::sync::atomic::Ordering::Relaxed), 0, "no frame while nothing is done");
+        reads.gate().set_closed(false);
+        finish_reads(&app);
+        assert!(drawn.load(std::sync::atomic::Ordering::Relaxed) > 0);
+        assert!(!edges_known(&body("A")), "the pointer left it");
+        assert!(edges_known(&body("B")) && edges_known(&body("C")), "each view's");
+        let reads = &app.viewport.exact_reads;
+        reads.gate().set_closed(true);
+        assert!(!reads.want(1, &[read("A")]));
+        app.viewport.forget_design();
+        app.viewport.exact_reads.gate().set_closed(false);
+        finish_reads(&app);
+        assert!(!edges_known(&body("A")), "the design is closed");
     }
 
     /// Measure keeps measuring the piece picked of an open edge a seam splits: a pick in its

@@ -324,6 +324,8 @@ pub use eval::BoundarySide;
 pub use eval::EdgeMeasure;
 pub use eval::EdgeRef;
 pub use eval::EvalCache;
+pub use eval::ExactPutOff;
+pub use eval::ExactRead;
 pub use eval::ExtrudeEnds;
 pub use eval::FeatureChecksProgress;
 pub use eval::FeatureResult;

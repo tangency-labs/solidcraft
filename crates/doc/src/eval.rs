@@ -175,7 +175,7 @@ pub struct ModelBody {
     /// out once. Shared by snapshots of this geometry; the body's shape and split lines, all it
     /// is worked out from, guard direct replacement, and the table of a replacing body takes
     /// the old one's place.
-    running_on: Arc<std::sync::Mutex<Option<(Body, Arc<kernel::RunningOn>)>>>,
+    running_on: placed_mesh::RunningOnCell,
     /// The body's exact box ([`ModelBody::exact_box`]), measured once. Shared by snapshots of this
     /// geometry; the body guards direct replacement. It holds a handle on the body (no geometry is
     /// copied) and a box: about 0.2 KB for each body. A body replaced in place keeps its old handle
@@ -468,6 +468,105 @@ struct Cut {
 /// Cuts a body remembers.
 const CUTS_KEPT: usize = 2;
 
+/// A look at a body's exact faces that an [`ExactPutOff`] went without.
+#[derive(Clone, Debug)]
+pub enum ExactRead {
+    /// [`ModelBody::running_on`].
+    WholeEdges(ModelBody),
+    /// The plane of a B-spline face, which may be flat ([`ModelBody::planar_face`]).
+    FacePlane(ModelBody, usize),
+}
+
+impl ExactRead {
+    /// Does it, on a thread that may take long.
+    pub fn work_out(&self) {
+        self.work_out_by(ModelBody::running_on, |b, face| {
+            let plane = b.body.planar_face(face);
+            // No plane says that the face is not flat only where the kernel has a form to ask.
+            (plane.is_some() || b.body.takes_exact_queries()).then_some(plane)
+        });
+    }
+
+    /// Afterwards it is known, also where the kernel broke off or could not say: a window asking
+    /// again at every frame would never come to an end. Everyone else asks the kernel anew.
+    fn work_out_by(&self, edges: impl FnOnce(&ModelBody) -> Arc<kernel::RunningOn>, plane: impl FnOnce(&ModelBody, usize) -> Option<Option<Plane>>) {
+        if self.is_known() {
+            return;
+        }
+        match self {
+            Self::WholeEdges(b) => b.keep_running_on(kernel::guard("whole edges", || Ok(edges(b))).unwrap_or_default()),
+            Self::FacePlane(b, face) => b.keep_plane(*face, kernel::guard("the plane of a face", || Ok(plane(b, *face))).unwrap_or_default()),
+        }
+    }
+
+    /// Whether an [`ExactPutOff`] no longer asks for it.
+    pub fn is_known(&self) -> bool {
+        match self {
+            Self::WholeEdges(b) => b.found_running_on().is_some(),
+            Self::FacePlane(b, face) => b.found_plane(*face).is_some(),
+        }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::WholeEdges(a), Self::WholeEdges(b)) => std::ptr::eq(a.running_on_cell().1, b.running_on_cell().1),
+            (Self::FacePlane(a, i), Self::FacePlane(b, j)) => i == j && a.body.same(&b.body),
+            _ => false,
+        }
+    }
+}
+
+/// What an [`ExactPutOff`] went without.
+#[derive(Debug, Default)]
+pub struct WentWithout {
+    /// The looks still to be done, each once.
+    pub reads: Vec<ExactRead>,
+    /// Whether an answer was a guess: for one of `reads`, or for one the kernel could not give.
+    pub guessed: bool,
+}
+
+thread_local! {
+    static PUT_OFF: std::cell::RefCell<Option<WentWithout>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While it lives, this thread does not read a body's exact faces for what a pick or a highlight
+/// asks. A [`ModelBody::running_on`] nobody has found yet is empty, each piece an edge of its own,
+/// and a B-spline face is not known to be flat. For a window drawing a frame, which must not wait
+/// the minutes some imports take (#33132).
+pub struct ExactPutOff {
+    /// What the one this began in went without so far: it goes on after this.
+    outer: Option<WentWithout>,
+}
+
+impl ExactPutOff {
+    pub fn begin() -> Self {
+        Self { outer: PUT_OFF.replace(Some(WentWithout::default())) }
+    }
+
+    pub fn end(self) -> WentWithout {
+        PUT_OFF.take().unwrap_or_default()
+    }
+
+    fn under_way() -> bool {
+        PUT_OFF.with_borrow(Option::is_some)
+    }
+
+    /// Notes a guess, and the look that would settle it.
+    fn goes_without(read: Option<ExactRead>) {
+        PUT_OFF.with_borrow_mut(|without| {
+            let Some(without) = without else { return };
+            without.guessed = true;
+            without.reads.extend(read.filter(|read| !without.reads.iter().any(|known| known.same(read))));
+        });
+    }
+}
+
+impl Drop for ExactPutOff {
+    fn drop(&mut self) {
+        PUT_OFF.set(self.outer.take());
+    }
+}
+
 /// Sections a body remembers: a drawing's section views and the one being moved.
 const SECTIONS_KEPT: usize = 2;
 
@@ -664,7 +763,7 @@ impl ModelBody {
             measure_placement: None,
             cam_curves: Arc::new(OnceLock::new()),
             edge_lines: Arc::new(OnceLock::new()),
-            running_on: Arc::new(std::sync::Mutex::new(None)),
+            running_on: Arc::default(),
             exact: Arc::new(OnceLock::new()),
             mirrored_mesh: None,
             opposite_hand: Arc::new(OnceLock::new()),
@@ -1076,18 +1175,68 @@ impl ModelBody {
         if let Some(points) = self.kept_running_on() {
             return points;
         }
+        if ExactPutOff::under_way() {
+            // One that could not be read whole will do here.
+            let found = self.found_running_on();
+            ExactPutOff::goes_without(found.is_none().then(|| ExactRead::WholeEdges(self.clone())));
+            return found.unwrap_or_default();
+        }
         let (body, cell) = self.running_on_cell();
+        // One thread reads the record: a click while the window's worker does waits for that one.
+        let _making = cell.making.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(points) = self.kept_running_on() {
+            return points;
+        }
         let points = Arc::new(kernel::RunningOn::of(body));
         if points.complete() {
-            let mut kept = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            *kept = Some((body.clone(), points.clone()));
+            self.keep_running_on(points.clone());
         }
         points
     }
 
+    /// Keeps `points` as the table found, but not one that could not be read whole in the place of
+    /// this geometry's whole one.
+    fn keep_running_on(&self, points: Arc<kernel::RunningOn>) {
+        let (body, cell) = self.running_on_cell();
+        let mut found = cell.found.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let whole = |(of, kept): &(Body, Arc<kernel::RunningOn>)| kept.complete() && placed_mesh::same_triangles(of, body);
+        if points.complete() || !found.as_ref().is_some_and(whole) {
+            *found = Some((body.clone(), points));
+        }
+    }
+
+    /// The plane of face `index` ([`Body::planar_face`]). An [`ExactPutOff`] goes without that of a
+    /// B-spline face until it is found: `None`, as for a curved face.
+    pub fn planar_face(&self, index: usize) -> Option<Plane> {
+        if !(ExactPutOff::under_way() && self.body.planar_face_asks_form(index)) {
+            return self.body.planar_face(index);
+        }
+        let found = self.found_plane(index);
+        if let Some(Some(plane)) = found {
+            return plane;
+        }
+        ExactPutOff::goes_without(found.is_none().then(|| ExactRead::FacePlane(self.clone(), index)));
+        None
+    }
+
+    /// What [`ExactRead::FacePlane`] found for face `index`: `Some(None)` where the kernel could
+    /// not say.
+    fn found_plane(&self, index: usize) -> Option<Option<Option<Plane>>> {
+        let planes = self.running_on.planes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        planes.as_ref().filter(|(body, _)| body.same(&self.body)).and_then(|(_, found)| found.get(&index).copied())
+    }
+
+    fn keep_plane(&self, index: usize, plane: Option<Option<Plane>>) {
+        let mut planes = self.running_on.planes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !planes.as_ref().is_some_and(|(body, _)| body.same(&self.body)) {
+            *planes = None;
+        }
+        planes.get_or_insert_with(|| (self.body.clone(), BTreeMap::new())).1.insert(index, plane);
+    }
+
     /// The body and cache cell [`ModelBody::running_on`] reads from: a proper rigid placement's
     /// definition, or this body's own.
-    fn running_on_cell(&self) -> (&Body, &std::sync::Mutex<Option<(Body, Arc<kernel::RunningOn>)>>) {
+    fn running_on_cell(&self) -> (&Body, &placed_mesh::RunningOnTable) {
         match self.mesh_placement.as_deref() {
             Some(placed) => placed.running_on_cell(),
             None => (&self.body, &self.running_on),
@@ -1096,8 +1245,13 @@ impl ModelBody {
 
     /// The kept [`ModelBody::running_on`] table, when it is this geometry's.
     fn kept_running_on(&self) -> Option<Arc<kernel::RunningOn>> {
+        self.found_running_on().filter(|points| points.complete())
+    }
+
+    /// The table last found for this geometry, also one that could not be read whole.
+    fn found_running_on(&self) -> Option<Arc<kernel::RunningOn>> {
         let (body, cell) = self.running_on_cell();
-        let kept = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kept = cell.found.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         kept.as_ref().filter(|(kept_body, _)| placed_mesh::same_triangles(kept_body, body)).map(|(_, points)| points.clone())
     }
 

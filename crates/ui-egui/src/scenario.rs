@@ -454,6 +454,8 @@ impl Harness {
             || crate::pattern_skip::busy(&self.app)
             // The face names the pointer's or a pick's light waits for.
             || crate::timeline::naming_at_work()
+            // The exact faces the pointer and its light wait for.
+            || self.app.viewport.reads_wait()
             || !crate::drawing_jobs::idle(&self.app)
             || self.app.step_pmi_preview.busy()
             || crate::drawing_workspace::drawing_settings::looking(&self.app)

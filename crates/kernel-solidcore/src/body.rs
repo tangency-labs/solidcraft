@@ -2837,6 +2837,14 @@ impl Body {
         solidcore_record::Plane::new(o, u, v)
     }
 
+    /// Whether [`Body::planar_face`] asks the kernel's form of the whole body, as it does for a
+    /// B-spline face: making that form takes long for a large body, and another thread's question
+    /// to it is waited for.
+    pub fn planar_face_asks_form(&self, index: usize) -> bool {
+        self.held_body().is_none()
+            && self.record.faces.get(index).is_some_and(|face| matches!(face.surface, Surface::Spline { .. } | Surface::RationalSpline { .. }))
+    }
+
     /// The plane of B-spline face `index` when the kernel finds it flat: SMLib's `IsPlanar` at
     /// the face's own tolerance, with the normal facing out of the material as the face is used
     /// ([`solidcore_ops::Body::face_plane_normal`]), through the face's first vertex. A loft's

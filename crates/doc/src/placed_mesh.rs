@@ -175,7 +175,18 @@ impl ModelBody {
     }
 }
 
-pub(super) type RunningOnCell = Arc<std::sync::Mutex<Option<(Body, Arc<kernel::RunningOn>)>>>;
+pub(super) type RunningOnCell = Arc<RunningOnTable>;
+
+/// What was read of a geometry's exact faces for picks and highlights.
+#[derive(Debug, Default)]
+pub(super) struct RunningOnTable {
+    /// The whole-edge table last found ([`ModelBody::running_on`]), with the body it was read from.
+    pub(super) found: std::sync::Mutex<Option<(Body, Arc<kernel::RunningOn>)>>,
+    /// Held while a thread works that out, so a second one waits instead of doing the same.
+    pub(super) making: std::sync::Mutex<()>,
+    /// The planes of B-spline faces, for an [`crate::ExactPutOff`] ([`ModelBody::planar_face`]).
+    pub(super) planes: std::sync::Mutex<Option<(Body, std::collections::BTreeMap<usize, Option<Option<cad_values::Plane>>>)>>,
+}
 
 #[derive(Debug)]
 pub(super) struct PlacedMesh {
@@ -279,7 +290,7 @@ impl PlacedMesh {
     }
 
     /// The definition's body and whole-edge continuation cache ([`ModelBody::running_on`]).
-    pub(super) fn running_on_cell(&self) -> (&Body, &std::sync::Mutex<Option<(Body, Arc<kernel::RunningOn>)>>) {
+    pub(super) fn running_on_cell(&self) -> (&Body, &RunningOnTable) {
         (&self.body, &self.running_on)
     }
 

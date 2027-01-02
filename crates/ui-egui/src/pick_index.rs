@@ -9,10 +9,11 @@
 
 use solidcraft_engine::geom::prelude::*;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use cad_values::Vec3;
 use egui::{Pos2, vec2};
+use solidcraft_engine::doc::ExactRead;
 use solidcraft_engine::geom::{Mesh, MeshIndex, PointCloudIndex};
 
 use crate::viewport::Proj;
@@ -42,6 +43,100 @@ impl TestGate {
     pub(crate) fn set_closed(&self, value: bool) {
         *self.closed.lock().unwrap() = value;
         self.changed.notify_all();
+    }
+}
+
+/// Has done what the hover and its light went without ([`solidcraft_engine::doc::ExactPutOff`]): each
+/// is a look at a body's exact faces, tens of milliseconds after every change of a large part and
+/// minutes on some imports (#33132). One worker, one look at a time.
+#[derive(Default)]
+pub(crate) struct ExactReads(Arc<(Mutex<AskedReads>, std::sync::Condvar)>, #[cfg(test)] Arc<TestGate>);
+
+#[derive(Default)]
+struct AskedReads {
+    /// What each view waits for, the most urgent first.
+    wanted: std::collections::BTreeMap<u64, Vec<ExactRead>>,
+    at_work: bool,
+    /// The windows to draw again after the next look.
+    wake: Vec<(egui::Context, egui::ViewportId)>,
+}
+
+/// How long a frame waits for the worker it starts: a small part's edges are known at once.
+const READS_AT_ONCE: std::time::Duration = std::time::Duration::from_millis(4);
+
+impl ExactReads {
+    fn asked(&self) -> std::sync::MutexGuard<'_, AskedReads> {
+        self.0.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `reads` are all that `view` waits for now: what it asked for before and nobody has begun is
+    /// dropped, so the worker never goes through bodies the pointer has left. Whether all are known.
+    pub(crate) fn want(&self, view: u64, reads: &[ExactRead]) -> bool {
+        let known = || reads.iter().all(ExactRead::is_known);
+        let mut list = self.asked();
+        if known() {
+            list.wanted.remove(&view);
+            return true;
+        }
+        list.wanted.insert(view, reads.to_vec());
+        if !list.at_work {
+            let shared = self.0.clone();
+            #[cfg(test)]
+            let gate = self.1.clone();
+            let work = solidcraft_engine::kernel::held_kernel::carrying(move || {
+                #[cfg(test)]
+                gate.wait_open();
+                Self::work(&shared);
+            });
+            // Without a thread the next frame tries again.
+            list.at_work = solidcraft_engine::kernel::kernel_thread("exact-reads").spawn(work).is_ok();
+            drop(self.0.1.wait_timeout_while(list, READS_AT_ONCE, |list| list.at_work && !known()));
+        }
+        known()
+    }
+
+    fn work((asked, done): &(Mutex<AskedReads>, std::sync::Condvar)) {
+        loop {
+            let (wake, read) = {
+                let mut list = asked.lock().unwrap_or_else(PoisonError::into_inner);
+                let read = list.wanted.values_mut().find(|reads| !reads.is_empty()).map(|reads| reads.remove(0));
+                list.at_work = read.is_some();
+                (std::mem::take(&mut list.wake), read)
+            };
+            done.notify_all();
+            for (ctx, window) in wake {
+                ctx.request_repaint_of(window);
+            }
+            let Some(read) = read else { return };
+            read.work_out();
+        }
+    }
+
+    /// Has the window drawn again after the worker's next look, or soon where none is at work.
+    pub(crate) fn draw_after(&self, ctx: &egui::Context) {
+        let mut list = self.asked();
+        if !list.at_work {
+            ctx.request_repaint_after(std::time::Duration::from_millis(32));
+        } else if !list.wake.iter().any(|(_, window)| *window == ctx.viewport_id()) {
+            list.wake.push((ctx.clone(), ctx.viewport_id()));
+        }
+    }
+
+    /// Lets go of a closed design's bodies; a look under way ends first.
+    pub(crate) fn forget(&self) {
+        let mut list = self.asked();
+        list.wanted.clear();
+        list.wake.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn at_work(&self) -> bool {
+        self.asked().at_work
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gate(&self) -> Arc<TestGate> {
+        self.1.clone()
     }
 }
 
