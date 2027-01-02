@@ -497,7 +497,7 @@ pub fn check_brep_local(
         )
     });
     let mut standing = if lacking {
-        Some(b.clone_standing_for_self_keeping_definitions()?)
+        Some(b.clone_for_trial_keeping_definitions()?)
     } else {
         None
     };
@@ -713,7 +713,9 @@ fn check_with_keys_counted(
     // the next. On the copy, `b` keeps nothing of any check, as it keeps nothing of one that
     // builds missing trims (above).
     if standing.is_none() && salt.is_some() {
-        standing = Some(b.clone_standing_for_self_keeping_definitions()?);
+        // Start with private copies of the body's face caches. Rebuilding a missing
+        // cache can widen a vertex tolerance before the pointer pass checks its edges.
+        standing = Some(b.clone_for_trial_keeping_definitions()?);
     }
     let stars = |b: &Brep, salt| {
         check_memo::Stars::of(b, salt, level.code(), |f| {
@@ -767,7 +769,7 @@ fn check_once(
     let mut pointer_reports = AssertArray::new();
     let before = b.write_stamps();
     let mut faces_whole = true;
-    let (pointers, exclusion_failed) = validate_pointers_traced(
+    let (pointers, checks_failed) = validate_pointers_traced(
         k,
         b,
         Some(&mut pointer_reports),
@@ -780,7 +782,7 @@ fn check_once(
     )?;
     let pointers_repeat = !(k.memoize_curve_caches
         && pointers.is_passed()
-        && !exclusion_failed
+        && !checks_failed
         && faces_whole
         && !pointer_reports.reports().iter().any(is_failure)
         && b.write_stamps() == before);
@@ -876,9 +878,9 @@ pub fn assert_valid_scoped(
     assert_valid_with(k, b, reports, level, walk, keys, scope, true, &given)
 }
 
-/// (not upstream, #21105) The B-rep a check runs on in place of `b`: a copy standing for it,
-/// its faces' definitions kept ([`Brep::clone_standing_for_self_keeping_definitions`]), where
-/// one of its faces lacks UV trim curves
+/// (not upstream, #21105) The B-rep a check runs on in place of `b`: a trial copy standing
+/// for it, keeping its faces' definitions and private copies of their existing face caches
+/// ([`Brep::clone_for_trial_keeping_definitions`]), where one of its faces lacks UV trim curves
 /// ([`face_uv_curves_present`](crate::topology::trimming_tools::face_uv_curves_present)),
 /// else `None`, and the check runs on `b`. The walk builds a face's missing trims (`CheckFace`,
 /// a vertex use's UV point), and attaching a trim raises the tolerances of its edge and
@@ -897,7 +899,7 @@ pub fn assert_valid_scoped(
 fn standing_where_trims_lack(b: &Brep) -> Result<Option<Brep>> {
     for &f in b.face_list() {
         if !trims_present(b, f) {
-            return Ok(Some(b.clone_standing_for_self_keeping_definitions()?));
+            return Ok(Some(b.clone_for_trial_keeping_definitions()?));
         }
     }
     Ok(None)
@@ -2663,5 +2665,57 @@ mod tests {
         assert_eq!(fast.is_valid(), full.is_valid());
         assert_eq!(fast.lines(), full.lines());
         assert_eq!(fast.reports.len(), full.reports.len());
+    }
+
+    #[test]
+    fn moved_vertex_with_missing_trims_keeps_face_caches_and_stays_invalid() {
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+        use crate::query::face::p2::{face_cache_tree, face_surface_cache};
+        use crate::topology::trimming_tools::clear_uv_trim_curves;
+        use crate::topology::{edge, topology_traverser};
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let faces = b.face_list().to_vec();
+        let edges = b.edge_list().to_vec();
+        for &f in &faces {
+            let mut lease = face_surface_cache(&k, &mut b, f).unwrap();
+            let built = face_cache_tree(&k, &mut b, f, &mut lease.cache);
+            lease.release();
+            built.unwrap();
+        }
+        let v = b.vertex_list()[0];
+        let tol = b.vertex(v).unwrap().tolerance;
+        b.vertex_mut(v).unwrap().point.x += 0.002;
+        let far = faces
+            .iter()
+            .copied()
+            .find(|&f| {
+                !topology_traverser::face_edges(&b, f)
+                    .unwrap()
+                    .into_iter()
+                    .any(|e| {
+                        edge::vertices(&b, e, None)
+                            .unwrap()
+                            .into_iter()
+                            .flatten()
+                            .any(|w| w == v)
+                    })
+            })
+            .expect("box has a face away from vertex 0");
+        clear_uv_trim_curves(&mut b, far).unwrap();
+        b.vertex_mut(v).unwrap().tolerance = tol;
+        let before = b.write_stamps();
+
+        let whole = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        assert!(!whole.is_valid(), "lines: {:?}", whole.lines());
+        assert_eq!(b.write_stamps(), before);
+        assert_eq!(b.vertex(v).unwrap().tolerance, tol);
+
+        let local = check_brep_local(&mut k, &mut b, CheckLevel::Level2, &faces, &edges).unwrap();
+        assert!(!local.is_valid(), "lines: {:?}", local.lines());
+        assert_eq!(b.write_stamps(), before);
+        assert_eq!(b.vertex(v).unwrap().tolerance, tol);
     }
 }
