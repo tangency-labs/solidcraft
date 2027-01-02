@@ -23946,6 +23946,19 @@ fn curved_beads_that_share_a_whole_end_are_sewn_w807ends() {
     let sewn = super::shared_ends::joined(&crossed).unwrap();
     assert_eq!(sewn.len(), 1, "the crossing one with them");
     assert!(sewn[0].open_edge_count().unwrap() == 0 && (volume(&sewn) - 100.0).abs() < 1e-6, "{}", volume(&sewn));
+    // two beads and one from the end of the second round three sides of a square to the start of the first (W209): that one goes
+    // past the planes of its own ends, but clear of the others. Along one side 8 x 2 x 2 and 2 x 4 x 2 x 2 to the corners; the
+    // other three sides 4 high: 2 x 20 x 2 x 4 and 16 x 2 x 4; 32 + 32 + 448 in all
+    let round = one(&[
+        block([14.0, 0.0, 0.0], [20.0, 2.0, 2.0]),
+        block([18.0, 0.0, -1.0], [20.0, 20.0, 3.0]),
+        block([0.0, 18.0, -1.0], [20.0, 20.0, 3.0]),
+        block([0.0, 0.0, -1.0], [2.0, 20.0, 3.0]),
+        block([0.0, 0.0, 0.0], [6.0, 2.0, 2.0]),
+    ]);
+    let sewn = super::shared_ends::joined(&[bead(6.0, 10.0), bead(10.0, 14.0), round]).unwrap();
+    assert_eq!(sewn.len(), 1, "most of the way round");
+    assert!(sewn[0].open_edge_count().unwrap() == 0 && (volume(&sewn) - 512.0).abs() < 1e-6, "{}", volume(&sewn));
     // on from the first one's end, up, and back down into it, 2 x 2 x 1
     let back = one(&[
         block([10.0, 0.0, 0.0], [14.0, 2.0, 2.0]),
@@ -40568,6 +40581,27 @@ fn weld_timing_probe() {
         let p = [0.0, 0.0, 0.0];
         let s = saved("surfacing", &[("t", 2.0)], vec![("area", vec![face("plate", face_at(&plate, UP, p), p)])], |_| ());
         cases.push(("surfacing, 40 x 40, t2", s, vec![("plate", plate)]));
+    }
+    for (name, r, square, lengths) in [
+        ("W209 fillet, a tube d30 coped to a tube d60, a square bar beside it", 15.0, Some(22.0), false),
+        ("W209 fillet, a tube d30 coped to a tube d60, a square bar in its way", 15.0, Some(17.0), false),
+        ("W209 fillet, the same in four lengths", 15.0, Some(17.0), true),
+        ("W209 fillet, a tube d54 coped to a tube d60", 27.0, None, false),
+    ] {
+        cases.extend(risky(name, &|| {
+            let tube = |at: [f64; 3], way: [f64; 3], r: f64, long: f64| without(&bar_of(at, way, r, long), &bar_of(at, way, r - 3.0, long));
+            let run = tube([-100.0, 0.0, 0.0], x, 30.0, 200.0);
+            let branch = without(&tube([0.0; 3], UP, r, 120.0), &bar_of([-100.0, 0.0, 0.0], x, 30.0, 200.0));
+            let line = vec![face_pick_at(&branch, "branch", [r, 0.0, 80.0]), face_pick_at(&run, "run", [60.0, 0.0, 30.0])];
+            let s = saved("fillet", &[("a", 3.0)], vec![("line", line)], |s| {
+                s.spans = lengths.then_some(WeldSpans { count: 4, length_mm: 10.0, pitch_mm: 20.0 });
+            });
+            let mut parts = vec![("branch", branch), ("run", run)];
+            if let Some(from) = square {
+                parts.push(("bar", without(&block([from, -8.0, 0.0], [from + 16.0, 8.0, 100.0]), &bar_of([-100.0, 0.0, 0.0], x, 30.0, 200.0))));
+            }
+            (s, parts)
+        }));
     }
     {
         let (plate, stud) =

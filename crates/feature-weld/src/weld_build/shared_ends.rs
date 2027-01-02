@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use cad_geom::about_line::lean;
-use solidcraft_geom::{PlaneGeom as _, Vec3Geom as _};
+use solidcraft_geom::{Aabb3, PlaneGeom as _, Vec3Geom as _};
 use solidcraft_kernel::api::{Plane, Vec3};
 use solidcraft_kernel::{Body, FaceSurface, face_surface, map_on_threads, profiles};
 
@@ -62,9 +62,11 @@ fn linked(count: usize, links: impl Iterator<Item = [usize; 2]>) -> Vec<usize> {
 }
 
 /// `pieces`, beads whose boxes meet, as whole bodies by the ends they share. Two beads that share an end are told to have
-/// nothing else in common where each lies on its own side of it, any two others where such an end lies between them and
-/// one of them is clear of it; those not told so are united by the kernel first. `None` where no bead shares an end with
-/// one it is told apart from, and where what is sewn does not close: the pieces are then united as they are.
+/// nothing else in common where each lies on its own side of it, or the one does and the faces the other has near it do
+/// too (a bead most of the way round a branch goes past the plane of its own end, far from it: W209), any two
+/// others where such an end lies between them and one of them is clear of it; those not told so are united by the kernel
+/// first. `None` where no bead shares an end with one it is told apart from, and where what is sewn does not close: the
+/// pieces are then united as they are.
 pub(super) fn joined(pieces: &[Body]) -> Option<Vec<Body>> {
     let tol = profiles::zone_tolerance().ok()?;
     let ends: Vec<Vec<Flat>> = pieces.iter().map(flats).collect();
@@ -88,10 +90,31 @@ pub(super) fn joined(pieces: &[Body]) -> Option<Vec<Body>> {
         let taken = |k: usize| shared.iter().any(|s| (0..2).any(|side| (s.beads[side], s.flats[side]) == (bead, k)));
         !ends[bead].iter().enumerate().any(|(k, flat)| !taken(k) && flat.points.iter().all(|p| plane.height(*p).abs() <= TOUCH))
     };
+    // (no face of `bead` comes into `other`, which lies on the far side of `plane`: each is clear of its box or on its own
+    // side; and at their end `other` lies outside it)
+    let clear = |bead: usize, plane: &Plane, other: usize| {
+        let (Some(boxes), Ok(own)) = (pieces[bead].face_boxes(), pieces[other].exact_bounds()) else { return false };
+        let room = Vec3::new(tol, tol, tol);
+        let off = |b: &Aabb3| Aabb3 { min: b.min.max(own.min) - room, max: b.max.min(own.max) + room }.is_empty();
+        let far: Vec<usize> = (0..boxes.len()).filter(|&f| off(&boxes[f])).collect();
+        !far.is_empty()
+            && solidcraft_kernel::remove_faces(&pieces[bead], &far)
+                .and_then(|near| solidcraft_kernel::reaches_past_plane(&near, plane, tol))
+                .is_ok_and(|past| !past)
+    };
     let apart = |&[i, j]: &[usize; 2]| {
         let mut own = shared.iter().filter(|s| s.beads == [i, j]).peekable();
         if own.peek().is_some() {
-            return own.any(|s| (bare(i, &s.planes[0]) || bare(j, &s.planes[0])) && behind(i, &s.planes[0], tol) && behind(j, &s.planes[1], tol));
+            return own.any(|s| {
+                let [out_of_i, out_of_j] = &s.planes;
+                let sides = || match (behind(i, out_of_i, tol), behind(j, out_of_j, tol)) {
+                    (true, true) => true,
+                    (true, false) => clear(j, out_of_j, i),
+                    (false, true) => clear(i, out_of_i, j),
+                    (false, false) => false,
+                };
+                (bare(i, out_of_i) || bare(j, out_of_i)) && sides()
+            });
         }
         let between = |a: &Plane, b: &Plane| (behind(i, a, -TOUCH) && behind(j, b, tol)) || (behind(j, b, -TOUCH) && behind(i, a, tol));
         shared.iter().any(|s| between(&s.planes[0], &s.planes[1]) || between(&s.planes[1], &s.planes[0]))
