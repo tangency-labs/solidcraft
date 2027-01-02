@@ -723,11 +723,13 @@ fn lines_across(mesh: &solidcraft_geom::Mesh, smooth: &[bool]) -> Vec<bool> {
             [.., b, a] => (*a, *b),
             _ => return None,
         };
-        (to - from).normalized()
+        cad_geom::vector::direction_between(from.into(), to.into())
     };
     // (an arched face's strips turn less than this from one to the next, and a line along the bead goes off square)
     let straight = 30.0_f64.to_radians().det_cos();
-    let runs_on = |i: usize, j: usize, p: Vec3| way(i, p).zip(way(j, p)).is_some_and(|(a, b)| a.dot(b) < -straight);
+    let runs_on = |i: usize, j: usize, p: Vec3| {
+        way(i, p).zip(way(j, p)).and_then(|(a, b)| cad_geom::affine::direction_cosine(a, b)).is_some_and(|turn| turn < -straight)
+    };
     // the line that starts with edge `i` at the corner `from`, as far as another toe
     let followed = |mut i: usize, mut from: usize| -> Option<Vec<usize>> {
         let mut line = vec![i];
