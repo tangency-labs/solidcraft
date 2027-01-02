@@ -2016,9 +2016,10 @@ fn an_export_and_a_print_list_the_numbers_of_another_configuration_as_the_check_
     assert_eq!(print["other_configuration"], json!(found), "{print}");
 }
 
-/// A copy of the design is made only for a sheet whose every view shows another configuration, one for
-/// each configuration, however many views show it: an export of a sheet of the active configuration, as the
-/// design is or by its name, evaluates nothing more for what it says of its numbers (#43638).
+/// [`other_configuration`] makes a copy of the design only for a sheet whose every view shows another
+/// configuration, one for each configuration, however many views show it, and none for a sheet with a view
+/// of the active configuration, as the design is or by its name (#43638). Only its own copies are counted
+/// here: no sheet is drawn or exported.
 #[test]
 fn a_sheet_of_the_active_configuration_makes_no_copy_of_the_design() {
     let (mut s, view, _, sheet) = bolted("One bolt");
