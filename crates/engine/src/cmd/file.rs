@@ -6688,6 +6688,9 @@ fn preset_param<'a>(p: &'a Value, cmd: &str, format: Format) -> Result<Option<&'
 /// [`slicer_files`]: crate::slicer_files
 fn slicer_project(preset: Option<&str>, cmd: &str, dest: Option<&str>) -> Result<Option<solidcraft_io::SlicerProject>> {
     let Some(path) = preset else { return Ok(None) };
+    // A project remembered from an earlier run: the Mac App Store build starts access to it through
+    // the bookmark kept when it was picked; a no-op in every other build.
+    solidcraft_bookmarks::restore(std::path::Path::new(path));
     let bytes = solidcraft_io::vfs::read(path, solidcraft_io::MAX_3MF_BYTES)
         .map_err(|e| bad(cmd, format!("preset {}", solidcraft_io::vfs::named(path, &e))))?;
     // (once it could be read: a file outside the folders an agent may use is refused as that)
