@@ -1405,17 +1405,19 @@ fn renumber_profiles(d: &mut Document, version: u32, applied: Option<&[String]>)
             _ => false,
         }
     }
-    fn renumber(pick: &mut crate::ProfileSel, now: &[usize]) {
+    fn renumber(pick: &mut crate::ProfileSel, numbers: &solidcraft_sketch::ProfileNumbers) {
         match pick {
             crate::ProfileSel::Indices { indices } => {
-                indices.iter_mut().for_each(|n| *n = now.get(*n).copied().unwrap_or(*n));
-                // A hairline cap picked with others is left out: it holds nothing. Alone it goes on
-                // failing, as it did, with a number no profile has.
-                if indices.iter().any(|n| *n < now.len()) {
-                    indices.retain(|n| *n != now.len());
+                let gone = numbers.gone;
+                // A number the older list did not have picked nothing, and is not to pick one found since.
+                indices.iter_mut().for_each(|n| *n = numbers.now.get(*n).copied().unwrap_or((*n).max(gone + 1)));
+                // A hairline cap picked with others is left out: it holds nothing. Alone it keeps a number
+                // no profile has, and its step fails.
+                if indices.iter().any(|n| *n < gone) {
+                    indices.retain(|n| *n != gone);
                 }
             }
-            crate::ProfileSel::Mixed { picks } => picks.iter_mut().for_each(|pick| renumber(pick, now)),
+            crate::ProfileSel::Mixed { picks } => picks.iter_mut().for_each(|pick| renumber(pick, numbers)),
             _ => {}
         }
     }
@@ -1430,7 +1432,7 @@ fn renumber_profiles(d: &mut Document, version: u32, applied: Option<&[String]>)
     for f in &mut d.features {
         picked.extend(picks(&mut f.kind).into_iter().filter(|(_, pick)| by_number(pick)).map(|(sketch, _)| sketch));
     }
-    let numbers: std::collections::BTreeMap<u64, Vec<usize>> = d
+    let numbers: std::collections::BTreeMap<u64, solidcraft_sketch::ProfileNumbers> = d
         .features
         .iter()
         .filter(|f| picked.contains(&f.id))

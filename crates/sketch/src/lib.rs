@@ -274,6 +274,7 @@ pub use profiles::find_profiles_checked;
 pub use profiles::find_profiles_without_closing_lines;
 pub use profiles::profile_at_point;
 pub use profiles::profile_by_curves;
+pub use profiles::ProfileNumbers;
 pub use profiles::profile_numbers_up_to_0_61;
 pub use profiles::profile_numbers_up_to_0_79;
 pub use profiles::profile_numbers_up_to_0_80;

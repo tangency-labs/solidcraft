@@ -134,8 +134,8 @@ fn an_area_picked_by_number_after_a_hairline_cap_stays_that_area() {
     }
 }
 
-/// The cap itself, which 0.79.0 could not extrude either, is no area now: picked with others it is left
-/// out, and alone its step goes on failing and does not take the area that has its number now.
+/// The cap itself is no area now: picked with others it is left out, and alone its step fails (up to
+/// 0.79.0 it made a body of next to no thickness) and does not take the area that has its number now.
 #[test]
 fn a_hairline_cap_picked_by_number_takes_no_other_area() {
     let saved = std::fs::read_to_string(fixture("hairline-area-0.79.0.sc")).unwrap();
@@ -329,11 +329,36 @@ fn an_area_picked_by_number_after_one_beside_a_doubled_arc_stays_that_area() {
     }
 }
 
+/// Of several areas that one step picks, none is lost where today's list is longer than the one they were
+/// picked from: its last area has the number that the older list had no area for. A number the older list
+/// did not have goes on picking nothing.
+#[test]
+fn the_last_area_of_several_picked_by_number_stays_picked_where_more_are_found() {
+    let mut design: Value = serde_json::from_str(&std::fs::read_to_string(fixture("doubled-arc-0.80.0.sc")).unwrap()).unwrap();
+    let steps = [("Pick 6", json!([5, 6])), ("Pick 5", json!([7])), ("Pick 4", json!([8, 4]))].map(|(step, picks)| {
+        let f = design["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == step).unwrap();
+        f["profiles"]["indices"] = picks;
+        f["id"].as_u64().unwrap()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("several.sc");
+    std::fs::write(&path, design.to_string()).unwrap();
+    // Not by `open`: two of the steps pick an area that is none.
+    let mut s = crate::session();
+    let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    let now: std::collections::BTreeMap<_, _> = numbers(&s.doc.to_json_checked().unwrap()).into_iter().collect();
+    let [several, none, one_of_two] = steps.map(|id| now[&id].clone());
+    assert_eq!(several, json!([6, 7]), "{opened}");
+    assert_eq!(none, json!([9]), "no area, as 0.80.0 had none for it: {opened}");
+    assert_eq!(one_of_two, json!([9, 5]), "the same beside another: {opened}");
+}
+
 /// The areas of a few sketches, in the order they are listed: size and centre of each. A design can pick an
 /// area by its place in this list, so a change that lists them otherwise takes other areas in every design
 /// saved before (#16276, #46902, #44941). The table is what 0.80.0 listed, and the plate's left part, which
 /// it did not find.
 #[test]
+#[allow(clippy::approx_constant)] // the size of half a circle of radius 2, as it is listed
 fn areas_are_listed_in_the_order_saved_designs_count_them() {
     type Listed = (&'static str, Vec<(&'static str, Value)>, &'static [[f64; 3]]);
     let sketches: [Listed; 6] = [

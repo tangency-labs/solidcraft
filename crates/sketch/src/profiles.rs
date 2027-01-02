@@ -2353,30 +2353,37 @@ pub fn runs_of_one_size(sk: &Sketch, profiles: &[Profile]) -> Vec<std::ops::Rang
 /// listed largest first, and of equal ones, as a circle's halves on a line through its centre, only
 /// the rounding of their areas said which came first: the areas were summed about the sketch's
 /// origin then, and [`Profile::area`] is summed about the loop's own start (#16276). A profile that
-/// is none any more has the number [`profile_numbers_up_to_0_79`] gives it.
-pub fn profile_numbers_up_to_0_61(sk: &Sketch) -> Vec<usize> {
+/// is none any more has the number [`ProfileNumbers::gone`].
+pub fn profile_numbers_up_to_0_61(sk: &Sketch) -> ProfileNumbers {
     numbers_now(sk, Listing { area: area_about_origin, caps: HairlineCaps::Listed, beside_doubled: false })
 }
 
 /// For each number a profile had in the list up to 0.79, its number in the list of
 /// [`find_profiles`]. The cap where a circle rises a hair over a line was a profile then
 /// (`HairlineCaps`), and those after it had a higher number (#46902). A profile that is none any
-/// more, such as that cap, gets the length of the list returned, a number no profile has. What #44935
-/// finds since 0.80 is in both lists.
-pub fn profile_numbers_up_to_0_79(sk: &Sketch) -> Vec<usize> {
+/// more, such as that cap, has the number [`ProfileNumbers::gone`]. What #44935 finds since 0.80 is in
+/// both lists.
+pub fn profile_numbers_up_to_0_79(sk: &Sketch) -> ProfileNumbers {
     numbers_now(sk, Listing { area: shown_area, caps: HairlineCaps::Listed, beside_doubled: false })
 }
 
 /// For each number a profile had in the list of 0.80, its number in the list of [`find_profiles`]. A
 /// profile beside another was not found there where one of its sides is a line or an arc drawn twice
 /// (#44824), and those after it had a lower number (#44941).
-pub fn profile_numbers_up_to_0_80(sk: &Sketch) -> Vec<usize> {
+pub fn profile_numbers_up_to_0_80(sk: &Sketch) -> ProfileNumbers {
     numbers_now(sk, Listing { area: shown_area, caps: HairlineCaps::LeftOut, beside_doubled: false })
 }
 
-/// The number each profile of the older list `listing` has in the list of [`find_profiles`]; the length
-/// of that older list for one that is not there.
-fn numbers_now(sk: &Sketch, listing: Listing) -> Vec<usize> {
+/// Where the profiles of an older list are in the list of [`find_profiles`].
+pub struct ProfileNumbers {
+    /// For each number in the older list, the number today, or [`Self::gone`].
+    pub now: Vec<usize>,
+    /// The number of a profile that is none any more: no profile has it, in the older list or today's.
+    pub gone: usize,
+}
+
+/// The number each profile of the older list `listing` has in the list of [`find_profiles`].
+fn numbers_now(sk: &Sketch, listing: Listing) -> ProfileNumbers {
     let now = find_profiles(sk);
     // Not cached: the cache holds the islands as they are found now.
     let then = search_listed_by(sk, MAX_EDGES, true, false, listing).profiles;
@@ -2387,8 +2394,9 @@ fn numbers_now(sk: &Sketch, listing: Listing) -> Vec<usize> {
         .map(|(n, old)| if now.get(n).is_some_and(|p| same(p, old)) { Some(n) } else { now.iter().position(|p| same(p, old)) })
         .collect();
     let taken: HashSet<usize> = as_it_was.iter().flatten().copied().collect();
-    let gone = then.len();
-    then.iter()
+    let gone = then.len().max(now.len());
+    let numbers = then
+        .iter()
         .zip(&as_it_was)
         .map(|(old, found)| {
             // The circle beside a cap took its area in: the same region but for a hair.
@@ -2396,6 +2404,13 @@ fn numbers_now(sk: &Sketch, listing: Listing) -> Vec<usize> {
                 let apart = |p: &Profile| p.centroid.dist(old.centroid);
                 let close = now.iter().enumerate().filter(|(i, p)| !taken.contains(i) && same_but_for_a_hair(old, p));
                 close.min_by(|(_, p), (_, q)| apart(p).total_cmp(&apart(q))).map(|(i, _)| i)
+            };
+            // Round one that was not found, it was the larger by that one: the same outline today.
+            let round_it = || {
+                now.iter()
+                    .enumerate()
+                    .find(|(i, p)| !taken.contains(i) && p.outer_curves == old.outer_curves && p.region.outer == old.region.outer)
+                    .map(|(i, _)| i)
             };
             // Found without a second drawing of a side, it goes by the first one there: the region that has
             // a point of it, and no more than the strip between the two besides ([`keeps_areas`]).
@@ -2406,9 +2421,10 @@ fn numbers_now(sk: &Sketch, listing: Listing) -> Vec<usize> {
                 let kept = holding.filter(|(_, p)| old.area > strip(old) && p.area <= old.area + strip(p));
                 kept.min_by(|(_, p), (_, q)| p.area.total_cmp(&q.area)).map(|(i, _)| i)
             };
-            found.or_else(beside_a_cap).or_else(once_drawn).unwrap_or(gone)
+            found.or_else(beside_a_cap).or_else(round_it).or_else(once_drawn).unwrap_or(gone)
         })
-        .collect()
+        .collect();
+    ProfileNumbers { now: numbers, gone }
 }
 
 /// How long the outline of a region and its holes is.
@@ -7579,7 +7595,7 @@ mod tests {
         let up = 4.0 * 1.25 / (3.0 * PI);
         assert!((profiles[1].centroid.y - (2.0 - up)).abs() < 1e-3, "{:?}", profiles[1].centroid);
         assert!((profiles[2].centroid.y - (2.0 + up)).abs() < 1e-3, "{:?}", profiles[2].centroid);
-        assert_eq!(profile_numbers_up_to_0_61(&sk), [0, 2, 1]);
+        assert_eq!(profile_numbers_up_to_0_61(&sk).now, [0, 2, 1]);
     }
 
     /// #46902: a circle that rises less than the merge tolerance over a line had a cap of its own in
@@ -7611,8 +7627,68 @@ mod tests {
                     (true, false) => &[0, 1, 2, 3, 5],
                     (false, _) => &[0, 1, 2, 3, 4],
                 };
-                assert_eq!(profile_numbers_up_to_0_79(&sk), want, "{case}");
-                assert_eq!(profile_numbers_up_to_0_61(&sk), want, "{case}: up to 0.61");
+                assert_eq!(profile_numbers_up_to_0_79(&sk).now, want, "{case}");
+                assert_eq!(profile_numbers_up_to_0_61(&sk).now, want, "{case}: up to 0.61");
+            }
+        }
+    }
+
+    /// A plate whose corner arc is drawn a second time if `twice`, cut in two at x = `split`.
+    fn plate_with_a_corner_arc(sk: &mut Sketch, twice: bool, split: f64) {
+        let on = |degrees: f64, off: f64| Vec2::new(7.0, 27.0 + off) + Vec2::from_angle(degrees.to_radians()) * 7.0;
+        let mut arcs = vec![[on(90.0, 0.0), on(135.0, 0.0), on(180.0, 0.0)]];
+        if twice {
+            arcs.push([on(90.0, 0.0), on(98.0, 1e-4), on(106.0, 0.0)]);
+        }
+        for [a, m, b] in arcs {
+            let (p, q) = (m - a, b - a);
+            let across = 2.0 * (p.x * q.y - p.y * q.x);
+            let c = a + Vec2::new(q.y * p.dot(p) - p.y * q.dot(q), p.x * q.dot(q) - q.x * p.dot(p)) * (1.0 / across);
+            let [c, a, b] = [c, a, b].map(|p| sk.add_point(p, None).unwrap());
+            sk.add_curve(CurveKind::Arc { c, a, b }, None).unwrap();
+        }
+        for [a, b] in [
+            [[72.0, 34.0], [7.0, 34.0]],
+            [[5.2, 36.0], [5.2, 0.0]],
+            [[5.2, 0.0], [72.0, 0.0]],
+            [[72.0, 0.0], [72.0, 34.0]],
+            [[split, 36.0], [split, -2.0]],
+        ] {
+            sk.add_line(Vec2::new(a[0], a[1]), Vec2::new(b[0], b[1]), None, None, None).unwrap();
+        }
+    }
+
+    /// The area round that plate had the missing left part in it up to 0.80, and its middle can lie there. It
+    /// is found again as the area round the plate, not as the left part.
+    #[test]
+    fn the_number_of_an_area_round_one_that_was_missing_stays_with_it() {
+        for split in [27.0, 36.0, 45.0, 55.0] {
+            for first in [true, false] {
+                let mut sk = Sketch::new();
+                let outline = |sk: &mut Sketch| {
+                    let corners = [[-5.0, -10.0], [82.0, -10.0], [82.0, 44.0], [-5.0, 44.0]].map(|[x, y]| Vec2::new(x, y));
+                    for (i, a) in corners.iter().enumerate() {
+                        sk.add_line(*a, corners[(i + 1) % 4], None, None, None).unwrap();
+                    }
+                };
+                if first {
+                    outline(&mut sk);
+                }
+                plate_with_a_corner_arc(&mut sk, true, split);
+                if !first {
+                    outline(&mut sk);
+                }
+                let listing = Listing { area: shown_area, caps: HairlineCaps::LeftOut, beside_doubled: false };
+                let (then, now) = (search_listed_by(&sk, MAX_EDGES, true, false, listing).profiles, find_profiles(&sk));
+                let case = format!("split at {split}, outline first {first}");
+                assert_eq!((then.len(), now.len()), (2, 3), "{case}");
+                let round = |p: &Profile| p.region.bounds().max.x > 80.0;
+                let numbers = profile_numbers_up_to_0_80(&sk).now;
+                let was = then.iter().position(round).unwrap();
+                assert_eq!(Some(numbers[was]), now.iter().position(round), "{case}");
+                // And the right part, the only other one, keeps to the right part.
+                let right = &now[numbers[1 - was]];
+                assert!(right.region.bounds().min.x > split - 1.0 && !round(right), "{case}: {numbers:?}");
             }
         }
     }
@@ -7632,27 +7708,7 @@ mod tests {
             if circles_first {
                 circles(&mut sk);
             }
-            let on = |degrees: f64, off: f64| Vec2::new(7.0, 27.0 + off) + Vec2::from_angle(degrees.to_radians()) * 7.0;
-            let mut arcs = vec![[on(90.0, 0.0), on(135.0, 0.0), on(180.0, 0.0)]];
-            if twice {
-                arcs.push([on(90.0, 0.0), on(98.0, 1e-4), on(106.0, 0.0)]);
-            }
-            for [a, m, b] in arcs {
-                let (p, q) = (m - a, b - a);
-                let across = 2.0 * (p.x * q.y - p.y * q.x);
-                let c = a + Vec2::new(q.y * p.dot(p) - p.y * q.dot(q), p.x * q.dot(q) - q.x * p.dot(p)) * (1.0 / across);
-                let [c, a, b] = [c, a, b].map(|p| sk.add_point(p, None).unwrap());
-                sk.add_curve(CurveKind::Arc { c, a, b }, None).unwrap();
-            }
-            for [a, b] in [
-                [[72.0, 34.0], [7.0, 34.0]],
-                [[5.2, 36.0], [5.2, 0.0]],
-                [[5.2, 0.0], [72.0, 0.0]],
-                [[72.0, 0.0], [72.0, 34.0]],
-                [[27.0, 36.0], [27.0, -2.0]],
-            ] {
-                sk.add_line(Vec2::new(a[0], a[1]), Vec2::new(b[0], b[1]), None, None, None).unwrap();
-            }
+            plate_with_a_corner_arc(&mut sk, twice, 27.0);
             if !circles_first {
                 circles(&mut sk);
             }
@@ -7663,8 +7719,8 @@ mod tests {
                 (true, false) => &[1, 2, 3, 4],
                 (false, _) => &[0, 1, 2, 3, 4],
             };
-            assert_eq!(profile_numbers_up_to_0_80(&sk), want, "{case}");
-            assert_eq!(profile_numbers_up_to_0_79(&sk), want, "{case}: up to 0.79");
+            assert_eq!(profile_numbers_up_to_0_80(&sk).now, want, "{case}");
+            assert_eq!(profile_numbers_up_to_0_79(&sk).now, want, "{case}: up to 0.79");
         }
     }
 
@@ -7684,7 +7740,7 @@ mod tests {
         // The halves on one side of the line first, then those on the other.
         let drawn = [centres, centres].concat();
         assert_eq!(row(&now), drawn);
-        let old = profile_numbers_up_to_0_61(&sk);
+        let old = profile_numbers_up_to_0_61(&sk).now;
         let mut every = old.clone();
         every.sort_unstable();
         assert_eq!(every, (0..10).collect::<Vec<usize>>());
