@@ -179,8 +179,9 @@ the drills it accepts under the drill. A modelled thread is made at the middle o
 A modelled thread first sets the cylindrical face it is cut on to the thread's own size, with the
 kernel's face move (Offset Face's), which takes the whole face and carries the faces next to it,
 so what opens in it (a cross hole, a slot) stays open: a shaft's face to the thread's major
-diameter, a hole's to its minor. With a tolerance class that is the middle of the class's limits,
-and the groove the service's at the middle of the class (its pitch diameter at the middle of the
+diameter, a hole's to its minor. A thread shorter than its face changes the part without thread too,
+and says so where that is more than a quarter of the thread's depth. With a tolerance class the size
+is the middle of the class's limits, and the groove the service's at the middle of the class (its pitch diameter at the middle of the
 class's limits, with the basic flanks); with no class the basic size and groove. A 6.2 mm shaft
 threaded M6 becomes an M6 shaft, 6 mm over its crests (5.884 mm in 6g), and a G 1 hole is
 30.291 mm across its crests (30.611 mm in `internal`, the middle of its one tolerance). A taper thread's crests
