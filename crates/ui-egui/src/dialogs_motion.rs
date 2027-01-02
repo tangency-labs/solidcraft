@@ -302,7 +302,7 @@ enum Next {
 
 impl StepPoses {
     fn new(total: u32, ahead: u32, shown: u32) -> Self {
-        let listed = ListedSteps { shown, playing: false, filling: false, poses: BTreeMap::new(), warm: None };
+        let listed = ListedSteps { shown: shown.min(total), playing: false, filling: false, poses: BTreeMap::new(), warm: None };
         Self { listed: std::sync::Mutex::new(listed), shown_moved: std::sync::Condvar::new(), steps: total.saturating_add(1), ahead }
     }
 
@@ -312,8 +312,9 @@ impl StepPoses {
 
     /// Whether `step` is in the window that starts at `shown`.
     fn in_window(&self, shown: u32, step: u32) -> bool {
-        let n = u64::from(self.steps);
-        (u64::from(step) + n - u64::from(shown)) % n < u64::from(self.ahead)
+        let n = u64::from(self.steps).max(1);
+        let (step, shown) = (u64::from(step).min(n - 1), u64::from(shown).min(n - 1));
+        (step + n - shown) % n < u64::from(self.ahead)
     }
 
     #[cfg(test)]
@@ -691,6 +692,19 @@ const SPEEDS: [(f64, &str); 5] = [(0.25, "0.25×"), (0.5, "0.5×"), (1.0, "1×")
 /// Steps played per second at 1×.
 const STEPS_PER_S: f64 = 24.0;
 
+/// Keeps a study playhead finite and within the displayed `[0, total]` step range while preserving
+/// fractional playback progress that [`advance`] needs to finish or wrap on the final step.
+fn clamp_playhead(step: f64, total: u32) -> f64 {
+    let last = f64::from(total);
+    if !step.is_finite() {
+        0.0
+    } else if step.round() > last {
+        last
+    } else {
+        step.max(0.0)
+    }
+}
+
 /// The next playback step: `by` steps on; at the end it starts over (looping) or stops there.
 /// Returns the step and whether it still plays. The dialog shows the nearest whole step, so the
 /// end is passed once that would be after the last step.
@@ -875,6 +889,9 @@ pub fn study_params(
     model_params: &[solidcraft_engine::doc::motion::StudyParamKey],
 ) -> Result<Value, String> {
     let steps: u32 = steps.trim().parse().map_err(|_| "steps must be a whole number".to_string())?;
+    if !(1..=100_000).contains(&steps) {
+        return Err("steps must be 1…100000".to_string());
+    }
     let keys: Vec<Value> = tracks
         .iter()
         .filter(|t| !t.points.is_empty())
@@ -1612,6 +1629,7 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
         ],
     )]);
     let last = f64::from(total);
+    *step = clamp_playhead(*step, total);
     if let Some(action) = action {
         *step = match action {
             Transport::Start => 0.0,
@@ -3481,5 +3499,59 @@ mod tests {
         let (restored_count, restored_max_x) = world_bounds(&h.app);
         assert_eq!(restored_count, 3);
         assert!((restored_max_x - 50.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn step_poses_in_window_does_not_underflow_when_shown_exceeds_steps() {
+        let poses = StepPoses::new(10, 4, 5000);
+        assert!(poses.in_window(5000, 0));
+        assert!(poses.in_window(10, 0));
+        assert!(!poses.in_window(0, 8));
+    }
+
+    #[test]
+    fn study_params_rejects_steps_outside_engine_bounds() {
+        let s = Session::default();
+        let cfg = [solidcraft_engine::doc::motion::StudyConfigKey { step: 0, config: "Default".into() }];
+        let err0 = study_params(&s, "S", None, "0", &[], &cfg, &[]).unwrap_err();
+        assert!(err0.contains("1…100000"), "{err0}");
+        let err_hi = study_params(&s, "S", None, "100001", &[], &cfg, &[]).unwrap_err();
+        assert!(err_hi.contains("1…100000"), "{err_hi}");
+        assert!(study_params(&s, "S", None, "100000", &[], &cfg, &[]).is_ok());
+    }
+
+    #[test]
+    fn clamp_playhead_preserves_end_of_playback_advance_and_clamps_shortened_studies() {
+        assert_eq!(clamp_playhead(f64::NAN, 10), 0.0);
+        assert_eq!(clamp_playhead(-2.0, 10), 0.0);
+        assert_eq!(clamp_playhead(500.0, 10), 10.0);
+        assert_eq!(clamp_playhead(10.5, 10), 10.0);
+
+        // At 1× and 60 Hz (0.4 steps/frame), non-looping playback must finish and stop.
+        let by = STEPS_PER_S / 60.0;
+        let (mut step, mut playing) = (9.8, true);
+        for _ in 0..10 {
+            step = clamp_playhead(step, 10);
+            if !playing {
+                break;
+            }
+            (step, playing) = advance(step, by, 10, false);
+        }
+        assert!(!playing, "non-looping playback should stop at the end (step={step})");
+        assert_eq!(step, 10.0);
+
+        // Looping playback must wrap back near step 0 instead of stalling at 10.0.
+        let (mut step, mut playing) = (9.8, true);
+        let mut wrapped = false;
+        for _ in 0..10 {
+            step = clamp_playhead(step, 10);
+            let (next, still) = advance(step, by, 10, true);
+            if next < step {
+                wrapped = true;
+            }
+            step = next;
+            playing = still;
+        }
+        assert!(playing && wrapped, "looping playback should wrap at the end (step={step})");
     }
 }
