@@ -1,0 +1,1 @@
+split: a mutual trim with a stitched sheet that ends inside a wider surface cuts it by the one surface of the sheet that comes to it, where it was refused and a trim of several surfaces left a side short (#46226)
