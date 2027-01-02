@@ -558,34 +558,36 @@ fn wr_614_union_below_the_collapse_offsets_is_two_touching_solids() {
 }
 
 /// The narrow strip at d = 1e-6, on the collapse boundary (B's corner P0 and A's corner C
-/// 20.02 d = 2.002e-5 apart, just past the intersection tolerance 2e-5, so two points). An
-/// earlier imprint at this offset makes an edge 4 mm long with tolerance 8 (its curve dropped
-/// 4 mm off its face), a separate defect. The topology intersector cannot evaluate a point
-/// class of the face intersection on its face (no single nearest point on the face's
-/// surface), and `SetPointClassParameters` fails. C++ SMLib ignores that status and goes on
-/// with the point unevaluated; the fork passes it on (WR-658, tangency-labs/smlib e7ebc8d),
-/// so each Boolean is refused there, before any vertex tolerance is sized from the
-/// unevaluated point. No valid body is returned either way.
+/// 20.02 d = 2.002e-5 apart, just past the intersection tolerance 2e-5, so two points). The
+/// imprint makes one vertex of the two. The union is one valid solid: by hand its volume is
+/// 64 + 64 less the wedge the cubes share, 20.2 d^2 = 2e-11, and P0 with C, above and below, leave
+/// 14 of the cubes' 16 vertices. The intersection and the difference would each keep a face
+/// between two edges that coincide, so they are refused. Before #37969 all three were refused: an
+/// edge 4 mm long had been imprinted on a face it runs up to 4 mm outside of, read as inside from
+/// one end alone. That crossing is no longer drawn on the face.
 #[test]
-fn wr_614_strip_at_its_collapse_boundary_is_refused() {
-    use solidcore::SolidError;
-    for op in ["union", "intersection", "difference"] {
+fn wr_614_strip_at_its_collapse_boundary_unites_and_the_rest_is_refused() {
+    let mut k = Kernel::default();
+    let (a, b) = strip_cubes(&mut k, 1e-6);
+    let mut u = boolean_union(&mut k, a, b).unwrap();
+    assert_eq!(shape(&u), (12, 24, 14, 1, true));
+    assert_valid(&mut k, &mut u, "union");
+    let v = volume(&k, &mut u);
+    assert!((v - 128.0).abs() <= ACCURACY * 128.0, "union volume {v}");
+    for op in ["intersection", "difference"] {
         let mut k = Kernel::default();
         let (a, b) = strip_cubes(&mut k, 1e-6);
-        let r = match op {
-            "union" => boolean_union(&mut k, a, b),
-            "intersection" => boolean_intersection(&mut k, a, b),
-            _ => boolean_difference(&mut k, a, b),
+        let r = if op == "intersection" {
+            boolean_intersection(&mut k, a, b)
+        } else {
+            boolean_difference(&mut k, a, b)
         };
-        let Err(e @ SolidError::Failed(_)) = &r else {
+        let Err(e) = &r else {
             panic!("{op}: a refusal, got {:?}", r.map(|b| shape(&b)));
         };
         assert!(
-            e.operation()
-                == "intersect::point_class::PointClassification::compute_point_parameters"
-                && e.sm_status() == Some(1001)
-                && e.to_string().contains("no single nearest point"),
-            "{op}: {e:?}"
+            e.to_string().contains("two edges that coincide"),
+            "{op}: {e}"
         );
     }
 }

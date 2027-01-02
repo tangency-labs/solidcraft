@@ -67,12 +67,25 @@ pub fn grouped_selection_in(st: &crate::doc::ModelState, sel: &Sel) -> Vec<Sel> 
 pub struct Grouping {
     running_on: std::collections::HashMap<String, std::sync::Arc<solidcraft_kernel::RunningOn>>,
     patches: std::collections::HashMap<String, crate::geom::SurfacePatches>,
+    /// The edge pieces given so far, by body ([`Grouping::gave`]).
+    given: std::collections::HashMap<String, std::collections::HashSet<usize>>,
 }
 
 impl Grouping {
     /// [`grouped_selection_in`], with this pass's tables.
     pub fn group(&mut self, st: &crate::doc::ModelState, sel: &Sel) -> Vec<Sel> {
         grouped_with(st, sel, self)
+    }
+
+    /// Whether this pass gave every piece of the edge `sel` before, so that a caller which keeps
+    /// each piece once can go past it. A selected thread edge in 295 pieces is 295 picks, and each
+    /// was grouped into the same 295 pieces (#7961). Never true of anything but an edge.
+    pub fn gave(&mut self, st: &crate::doc::ModelState, sel: &Sel) -> bool {
+        let Sel::Edge { body, index, .. } = sel else { return false };
+        let Some(given) = self.given.get(body).filter(|given| given.contains(index)) else { return false };
+        let Some(b) = st.body(body) else { return false };
+        let table = self.running_on.entry(body.clone()).or_insert_with(|| b.running_on());
+        edge_pieces_from(table, &b.mesh(), *index).iter().all(|i| given.contains(i))
     }
 }
 
@@ -87,6 +100,7 @@ fn grouped_with(st: &crate::doc::ModelState, sel: &Sel, pass: &mut Grouping) -> 
                 // own: Measure takes the first piece of an edge a click selected.
                 let mut pieces = edge_pieces_from(table, &m, *index);
                 pieces.sort_by_key(|i| usize::from(i != index));
+                pass.given.entry(body.clone()).or_default().extend(&pieces);
                 return pieces
                     .into_iter()
                     .filter_map(|i| m.edges.get(i).map(|e| Sel::Edge { body: body.clone(), index: i, point: polyline_mid(e) }))

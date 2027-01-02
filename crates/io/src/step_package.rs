@@ -173,14 +173,14 @@ pub fn unpacked_name(path: &str) -> &str {
     path.get(..path.len().saturating_sub(packing)).unwrap_or(path)
 }
 
-/// Why SolidCraft does not read the STEP package or STEP XML file named `path`, by its extension;
-/// `None` for any other file.
+/// Why SolidCraft does not read the STEP package or packed STEP XML file named `path`, by its
+/// extension; `None` for any other file.
 pub fn unread_kind(path: &str) -> Option<&'static str> {
     match crate::cad_extension(path)?.as_str() {
         "stpa" => Some(
             "a .stpA archive holds several STEP files that belong together, and SolidCraft does not read it yet; unpack it and open the STEP file you need",
         ),
-        "stpx" | "stpxz" => Some("a .stpx or .stpxZ file holds STEP data as XML, and SolidCraft does not read it yet; ask for a .step or .stp file"),
+        "stpxz" => Some("a .stpxZ file holds STEP data as XML, packed, and SolidCraft does not read it yet; unpack it and open the .stpx file in it"),
         _ => None,
     }
 }
@@ -288,6 +288,34 @@ mod tests {
     }
 
     #[test]
+    fn the_size_limit_counts_all_gzip_members_together() {
+        let (start, end) = STEP.split_at(STEP.len() / 2);
+        let packed = [gz(start), gz(end)].concat();
+        let size = STEP.len() as u64;
+        assert_eq!(unpack(&packed, size).unwrap(), STEP);
+        assert_eq!(unpack(&packed, size - 1).unwrap_err(), Error::TooLarge { limit: size - 1 });
+    }
+
+    #[test]
+    fn the_size_limit_includes_the_files_beside_the_step_file() {
+        let notes = b"part notes";
+        let preview = b"preview";
+        let archive = zipped(&[("readme.txt", notes), ("part.stp", STEP), ("preview.bin", preview)]);
+        let size = (notes.len() + STEP.len() + preview.len()) as u64;
+        assert_eq!(unpack(&archive, size).unwrap(), STEP);
+        assert_eq!(unpack(&archive, size - 1).unwrap_err(), Error::TooLarge { limit: size - 1 });
+    }
+
+    #[test]
+    fn a_zip_can_hold_256_entries_including_the_step_file() {
+        let names: Vec<_> = (1..=256).map(|i| format!("note{i}.txt")).collect();
+        let mut files = vec![("part.stp", STEP)];
+        files.extend(names.iter().map(|name| (name.as_str(), b"".as_slice())));
+        assert_eq!(unpack(&zipped(&files[..256]), LIMIT).unwrap(), STEP);
+        assert_eq!(unpack(&zipped(&files), LIMIT).unwrap_err(), Error::Zip(safe_zip::Error::TooManyEntries(256)));
+    }
+
+    #[test]
     fn a_packed_file_states_the_size_it_unpacks_to() {
         assert_eq!(stated_size(&gz(STEP)), Some(STEP.len() as u64));
         assert_eq!(stated_size(&zipped(&[("part.stp", STEP), ("readme.txt", b"four")])), Some(STEP.len() as u64 + 4));
@@ -310,6 +338,6 @@ mod tests {
             assert_eq!(unpacked_name(path), name);
         }
         assert!(unread_kind("a.stpA").is_some_and(|why| why.contains(".stpA")));
-        assert!(unread_kind("a.stpx").is_some() && unread_kind("a.STPXZ").is_some() && unread_kind("a.stpZ").is_none());
+        assert!(unread_kind("a.STPXZ").is_some() && unread_kind("a.stpx").is_none() && unread_kind("a.stpZ").is_none());
     }
 }

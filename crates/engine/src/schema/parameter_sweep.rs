@@ -5,7 +5,7 @@ use std::{borrow::Cow, collections::BTreeMap};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::check::whole;
 use super::types::{not_blank_pattern, present};
@@ -14,25 +14,63 @@ use super::types::{not_blank_pattern, present};
 pub const MAX_VALUES: usize = 200;
 pub const MAX_VARIANTS: usize = 12;
 pub const MAX_VARIANT_PARAMETERS: usize = 16;
+pub const MAX_VARIANT_FEATURES: usize = 16;
 
-/// Compare independent sets of parameter values without editing the design.
+/// Compare independent sets of parameter values, and of features switched on or off, without editing
+/// the design.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ParameterVariantsParams {
     /// Candidates to evaluate, in order, each starting from the open design.
     #[schemars(length(min = 1, max = 12))]
     pub variants: Vec<ParameterVariant>,
+    /// Export a selected variant from its rebuilt copy.
+    #[serde(default)]
+    pub export: Option<VariantExportParams>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct VariantExportParams {
+    /// The name of one of the variants in this request.
+    pub variant: String,
+    /// One .stl path, one .3mf path, or one of each.
+    #[schemars(length(min = 1, max = 2))]
+    pub paths: Vec<String>,
+}
+
+/// Give `set`, `suppress` or both.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = variant_changes_something)]
 pub struct ParameterVariant {
     /// A unique nonblank label, at most 80 bytes.
     #[schemars(length(min = 1, max = 80))]
     pub name: String,
     /// One to 16 existing parameters. Expressions are evaluated together.
+    #[serde(default, deserialize_with = "present")]
     #[schemars(schema_with = "variant_set_schema")]
-    pub set: BTreeMap<String, VariantValue>,
+    pub set: Option<BTreeMap<String, VariantValue>>,
+    /// One to 16 existing features, each by name or by its id as text: true switches the feature
+    /// off, false switches it on. Applied after `set`, so it wins over a configuration rule that
+    /// a changed parameter switches.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(schema_with = "variant_suppress_schema")]
+    pub suppress: Option<BTreeMap<String, bool>>,
+}
+
+/// The handler refuses a variant that changes nothing, with its own message.
+fn variant_changes_something(schema: &mut Schema) {
+    schema.insert("anyOf".into(), json!([{"required": ["set"]}, {"required": ["suppress"]}]));
+}
+
+fn variant_suppress_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "type": "object",
+        "minProperties": 1,
+        "maxProperties": MAX_VARIANT_FEATURES,
+        "additionalProperties": {"type": "boolean"},
+    })
 }
 
 fn variant_set_schema(generator: &mut SchemaGenerator) -> Schema {
@@ -82,6 +120,34 @@ pub struct VariantResult {
     pub diagnostics: Option<SweepChanges>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics: Option<VariantMetrics>,
+    /// Present only for the variant selected for export.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub export: Option<VariantMeshExports>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct VariantMeshExports {
+    pub files: Vec<VariantMeshFile>,
+    /// Why no export was attempted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum VariantMeshFile {
+    Written {
+        path: String,
+        bytes: u64,
+        /// What the export left out or changed, as `file.export` reports it: for example a body
+        /// that collapses at the mesh's 32-bit precision and is missing from the file.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<String>,
+    },
+    Failed {
+        path: String,
+        error: String,
+    },
 }
 
 /// Rebuild the design in a copy at each value of a parameter and report what fails, turns over

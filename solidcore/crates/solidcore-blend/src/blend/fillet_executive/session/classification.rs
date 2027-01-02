@@ -8,7 +8,8 @@ use crate::intersect::curve_class::p5::ClassGeometryMut;
 use crate::intersect::point_class::ClassGeometry;
 use crate::math::Point3;
 use crate::query::face::p2::{
-    curve_on_classify_mut, CurveOnClassifyBrep, CurveOnClassifyObjects, FaceBrep,
+    curve_on_classify_mut, curve_on_classify_mut_keeping, CurveOnClassifyBrep,
+    CurveOnClassifyObjects, FaceBrep, FaceClassifyCaches,
 };
 use crate::surface::surface::Surface;
 use crate::surface::volume::Volume;
@@ -344,6 +345,10 @@ impl CurveOnClassifyObjects<FilletClassObject> for ObjectsMut<'_> {
             _ => None,
         }
     }
+    /// The target's vertices, edges and faces are read from the target itself.
+    fn direct_brep_boundary(&self) -> bool {
+        true
+    }
 }
 
 impl CurveOnClassifyBrep<FilletClassObject> for ObjectsMut<'_> {
@@ -421,6 +426,26 @@ impl crate::blend::fillet_solver::p5::RailClassificationContext for Context<'_> 
     fn corners(&self) -> crate::blend::fillet_geom::p1::CornerLookup<'_> {
         crate::blend::fillet_geom::p1::CornerLookup::table(self.corners)
     }
+}
+
+/// Classifies an attached rail against `face` of `target`, keeping in `faces` what it reads of
+/// the whole face for the next rail (#36542). Pinned by
+/// `rails_on_one_face_meet_only_the_vertices_near_them`: without it each rail is classified
+/// against every vertex and edge of the face.
+///
+/// # Errors
+/// Those of [`curve_on_classify_mut`].
+pub(super) fn classify_rail(
+    k: &crate::kernel::Kernel,
+    target: &mut Brep,
+    pseudo: &Brep,
+    face: FaceId,
+    cc: &mut crate::intersect::curve_class::p1::CurveClassification<FilletClassObject>,
+    faces: &mut FaceClassifyCaches,
+) -> crate::error::Result<()> {
+    let mut objects = ObjectsMut::new(target, pseudo);
+    curve_on_classify_mut_keeping(k, face, &mut objects, true, cc, true, false, true, faces)
+        .map(|_| ())
 }
 
 /// Classifies a free 3D curve (and optional face UV curve) against `face` of `target`.

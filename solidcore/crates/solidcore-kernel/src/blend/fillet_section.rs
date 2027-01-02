@@ -136,6 +136,7 @@ pub mod shared_profile;
 pub mod smooth_interior;
 pub mod smooth_interior_plan;
 pub mod station;
+pub(crate) mod station_memo;
 pub mod tay;
 pub mod taylor_model;
 pub mod wall_plane;

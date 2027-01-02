@@ -1,0 +1,1 @@
+make: an extrusion, straight or tapered, puts the ends of its profile's curves together where they miss each other by a hair, so two such arcs build where they were refused, and a line beside such a gap moves by its width (#23836)

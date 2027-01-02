@@ -99,6 +99,192 @@
         ],
         "depth": "2 mm",
         "direction": "normal",
+        "end_mode": "distance",
+        "end_offset": "$V",
+        "flip": true,
+        "sketch": "Front",
+        "thickness": "2 mm"
+      }
+    },
+    "field": ".end_offset",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 43.65,
+        "text": 43.65,
+        "unit": 43.65
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "10 mm",
+          "length": "20 mm",
+          "width": "20 mm"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Front",
+          "plane": {
+            "origin": [
+              0,
+              -10,
+              0
+            ],
+            "x_dir": [
+              1,
+              0,
+              0
+            ],
+            "y_dir": [
+              0,
+              0,
+              1
+            ]
+          }
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "l1"
+          ],
+          "points": [
+            [
+              -30,
+              5
+            ],
+            [
+              50,
+              5
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.rib",
+      "params": {
+        "curves": [
+          "l1"
+        ],
+        "depth": "2 mm",
+        "direction": "normal",
+        "flip": true,
+        "sketch": "Front",
+        "start_mode": "distance",
+        "start_offset": "$V",
+        "thickness": "2 mm"
+      }
+    },
+    "field": ".start_offset",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": -23.65,
+        "text": -23.65,
+        "unit": -23.65
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "10 mm",
+          "length": "20 mm",
+          "width": "20 mm"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Front",
+          "plane": {
+            "origin": [
+              0,
+              -10,
+              0
+            ],
+            "x_dir": [
+              1,
+              0,
+              0
+            ],
+            "y_dir": [
+              0,
+              0,
+              1
+            ]
+          }
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "l1"
+          ],
+          "points": [
+            [
+              -30,
+              5
+            ],
+            [
+              50,
+              5
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.rib",
+      "params": {
+        "curves": [
+          "l1"
+        ],
+        "depth": "2 mm",
+        "direction": "normal",
         "flip": true,
         "sketch": "Front",
         "thickness": "$V"

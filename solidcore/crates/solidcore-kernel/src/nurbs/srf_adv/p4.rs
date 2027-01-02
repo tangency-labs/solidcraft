@@ -761,7 +761,8 @@ pub fn sweep_cross_tangent_crv(
                 i_smp += 1;
                 if i_smp < sample_count {
                     let prev = at(&params, i_smp - 1, OP)?;
-                    put(&mut params, i_smp, prev + du, OP)?;
+                    // Not upstream: a step rounded past the span's end is that end.
+                    put(&mut params, i_smp, (prev + du).min(k1), OP)?;
                 }
             }
             i_seg += 1;
@@ -1634,6 +1635,34 @@ mod tests {
                 &bad,
             );
             assert!(r.is_err());
+        }
+    }
+
+    /// Stepped by thirds, the last span's end comes out a rounding past the knot; the section
+    /// still ends there with its own derivative, on a closed section the one it starts with.
+    #[test]
+    fn a_cross_tangent_curve_ends_with_the_sections_last_point() {
+        let corners = [Vec3::ZERO, Vec3::X * 7.0, Vec3::Y * 6.0, Vec3::ZERO];
+        let mut points = vec![CPoint::from_point(Vec3::ZERO)];
+        for side in corners.windows(2) {
+            let along = side[1] - side[0];
+            points.extend([1.0, 2.0, 3.0].map(|k| CPoint::from_point(side[0] + along * (k / 3.0))));
+        }
+        let mut knots = vec![0.0; 4];
+        knots.extend([1.0; 3]);
+        knots.extend([2.0; 3]);
+        knots.extend([3.0; 4]);
+        let section = Curve::new(points, 3, knots).unwrap();
+        let still = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let turning = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.2, 0.3, 0.0]];
+        let one = Vec3::new(1.0, 1.0, 1.0);
+        let rates =
+            sweep_cross_tangent_crv(Vec3::Z, one, Vec3::ZERO, &still, &turning, &section).unwrap();
+        for u in [0.0, 1.0, 2.0, 2.5, 3.0] {
+            let at = section.eval(u, Side::Left).unwrap();
+            let expected = Vec3::Z * (1.0 + 0.2 * at.x + 0.3 * at.y);
+            let rate = rates.eval(u, Side::Left).unwrap();
+            assert!((rate - expected).length() < 1e-12, "{u}: {rate:?}");
         }
     }
 

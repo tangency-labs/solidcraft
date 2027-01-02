@@ -28,8 +28,8 @@ fn holds(s: &mut Session, when: &str, want: &[(&str, f64, u64)]) {
 /// checks that the topology is the same at 0.6, 0.8 and 1 mm: once every 0.5 round is gone the
 /// cavity no longer changes shape with the wall.
 ///
-/// The design opens as saved, the note says Centre came out differently, and Undo shows the shelled
-/// part.
+/// The design opens as saved, then shows the shelled part, the note naming the step that builds now,
+/// and Undo shows it as saved.
 #[test]
 fn a_shell_0_69_0_refused_past_thin_rounds_at_a_tangent_edge_builds() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-thin-rounds-tangent-corner-0.69.0.sc");
@@ -38,9 +38,9 @@ fn a_shell_0_69_0_refused_past_thin_rounds_at_a_tangent_edge_builds() {
     let saved = [("Centre", 2855.624420115141, 32)];
     holds(&mut s, "shown as saved", &saved);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Centre came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Centre");
     holds(&mut s, "kept as saved", &saved);
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt", &[("Centre", 901.855, 50)]);
 }
