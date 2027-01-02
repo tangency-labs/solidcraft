@@ -33,6 +33,7 @@ use crate::math::{det, Point3, Vec3};
 use crate::nurbs::math::gamma;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::query::face::p1::calculate_bounding_box as face_box;
+use crate::query::face::p2::face_vertices as outline_vertices;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1::edges as brep_edges;
 use crate::topology::brep::p2::{
@@ -254,6 +255,127 @@ fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
             }
             if separation > coincidence {
                 smallest = smallest.min(separation);
+            }
+        }
+    }
+    Ok(smallest)
+}
+
+/// A cylindrical face: its axis, as a point and a unit direction, its radius and its tolerance.
+struct CylinderWall {
+    face: FaceId,
+    origin: Point3,
+    axis: Point3,
+    radius: f64,
+    tolerance: f64,
+}
+
+/// The least and the largest height of `face`'s vertices along `wall`'s axis, from its origin.
+fn heights(body: &Brep, face: FaceId, wall: &CylinderWall) -> Result<(f64, f64)> {
+    let mut range = (f64::INFINITY, f64::NEG_INFINITY);
+    for v in outline_vertices(body, face, false, None)? {
+        let height = (body.vertex(v)?.point - wall.origin).dot(wall.axis);
+        range = (range.0.min(height), range.1.max(height));
+    }
+    Ok(range)
+}
+
+fn cylinder_walls(k: &Kernel, body: &Brep) -> Result<Vec<CylinderWall>> {
+    let mut walls = Vec::new();
+    for face in body.faces().ids() {
+        k.check_cancelled(OP_DISTINCT_CYLINDERS)?;
+        let f = body.face(face)?;
+        let Some(SurfaceKind::Cone(cylinder)) = f.surface.as_ref().map(Surface::kind) else {
+            continue;
+        };
+        if !cylinder.is_cylinder_class() {
+            continue;
+        }
+        let position = cylinder.rev().position();
+        let axis = position.z_axis();
+        let len = axis.length();
+        if !(len.is_finite() && len > 0.0) {
+            continue;
+        }
+        walls.push(CylinderWall {
+            face,
+            origin: position.origin(),
+            axis: axis * (1.0 / len),
+            radius: cylinder.base_radius(),
+            tolerance: f.tolerance,
+        });
+    }
+    Ok(walls)
+}
+
+const OP_DISTINCT_CYLINDERS: &str = "boolean::operand_tolerances::distinct_parallel_cylinders";
+
+/// Two cylinder walls of about one radius on parallel axes a hair apart, as a rod's through a
+/// bore of its own radius: the walls cross in two lines, and between those either one stands
+/// inside the other by a crescent, as thick at its middle as the axes are apart, less the
+/// difference of the radii on one side. Past the coincidence reach that crescent is a feature,
+/// as the slab between two parallel planes is ([`distinct_parallel_planes`]): at the operands'
+/// own tolerances one step of the boolean reads the walls as two and the next, at the sum of
+/// both tolerances, as one (tangency-labs/solidcore#3745).
+///
+/// The thinner crescent's thickness, bounded from below: the distance of the axes across them,
+/// less the radii's difference, the rounding of the stored coordinates and what a lean of the
+/// axes can take off it within `a`'s box. Walls that lie one inside the other all round bound
+/// none, and nor do walls that stand too far apart anywhere to ask for a finer zone there: the
+/// thicker crescent, the distance and the radii's difference together. Nor do faces whose corners
+/// share no height along the axis, as two rods end to end: only their rims lie side by side, and
+/// the operands' own tolerances build those. The crescent is that of the whole walls; the faces
+/// may bound less of it.
+fn distinct_parallel_cylinders(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
+    let mut smallest = f64::INFINITY;
+    let theirs = cylinder_walls(k, b)?;
+    if theirs.is_empty() {
+        return Ok(smallest);
+    }
+    let coarsest = a.tolerance().max(b.tolerance());
+    let asks_for_finer = |apart: f64| zone_tolerance(FEATURE_MARGIN * apart) < coarsest;
+    let mut a_box = None;
+    for wall in cylinder_walls(k, a)? {
+        k.check_cancelled(OP_DISTINCT_CYLINDERS)?;
+        for other in &theirs {
+            let delta = other.origin - wall.origin;
+            let across = (delta - delta.dot(wall.axis) * wall.axis).length();
+            let radii = (wall.radius.abs() - other.radius.abs()).abs();
+            if !asks_for_finer(across + radii) {
+                continue;
+            }
+            let size = wall.origin.length().max(other.origin.length())
+                + wall.radius.abs().max(other.radius.abs());
+            // The differences, the product along the axis and its subtraction, the length and
+            // the radii each round relative to `size`; the unit axis is held to gamma(12).
+            let round = gamma(32) * 2.0 * size + UNDERFLOW_ROOT;
+            let reach = coincidence_reach_3d(k, wall.tolerance, other.tolerance, size);
+            let mut thickness = across - radii - round;
+            // (one that is no thinner than the smallest changes nothing)
+            let counts = |thickness: f64| thickness > reach && thickness < smallest;
+            if !counts(thickness) {
+                continue;
+            }
+            if wall.axis.cross(other.axis).length() != 0.0 {
+                let a_box = match a_box {
+                    Some(a_box) => a_box,
+                    None => {
+                        *a_box.insert(calculate_bounding_box(k, a, BoundingBoxOptions::default())?)
+                    }
+                };
+                let lean = (other.axis - wall.axis)
+                    .length()
+                    .min((other.axis + wall.axis).length())
+                    + gamma(12);
+                thickness -= lean * a_box.max_distance_to_point(other.origin);
+                if !counts(thickness) {
+                    continue;
+                }
+            }
+            let (low, high) = heights(a, wall.face, &wall)?;
+            let (other_low, other_high) = heights(b, other.face, &wall)?;
+            if high.min(other_high) - low.max(other_low) > reach {
+                smallest = thickness;
             }
         }
     }
@@ -1188,6 +1310,71 @@ pub fn matched_tolerances_or_without_gap(
     Ok((came, without_planes.or(without_rims)))
 }
 
+/// The operands of a boolean as they came to [`resolve_cylinder_walls`].
+pub struct AsGiven {
+    a: Snapshot,
+    b: Snapshot,
+}
+
+impl AsGiven {
+    /// Puts both back in their places.
+    pub fn put_back(self, a: &mut Brep, b: &mut Brep) {
+        a.restore(self.a);
+        b.restore(self.b);
+    }
+}
+
+/// Tightens `a` and `b`, the operands of a boolean, to resolve the gap between two parallel
+/// cylinder walls ([`distinct_parallel_cylinders`]) and matches them as [`matched_tolerances`]
+/// does, for a first run of the boolean on them; what it returns puts them back for the run after
+/// it. `None`, and both as they came, where no such gap asks for a finer tolerance than the other
+/// clearances do, or an operand fails its check there.
+///
+/// A first run and no rule of [`matched_tolerances`]: the lines such walls cross in run nearly
+/// along both, so where a wall's seam lies beside one of them, the finer tolerance can part what
+/// the operands' own takes for one line, and the boolean may build at their own alone.
+///
+/// # Errors
+/// As [`matched_tolerances`]; both operands are then as they came.
+pub fn resolve_cylinder_walls(
+    k: &mut Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+) -> Result<Option<AsGiven>> {
+    let gap = distinct_parallel_cylinders(k, a, b)?;
+    if gap == f64::INFINITY {
+        return Ok(None);
+    }
+    let given = AsGiven {
+        a: a.snapshot()?,
+        b: b.snapshot()?,
+    };
+    match tightened_to_gap(k, a, b, gap) {
+        Ok(true) => Ok(Some(given)),
+        other => {
+            given.put_back(a, b);
+            other.map(|_| None)
+        }
+    }
+}
+
+/// `a` and `b` matched as [`matched_tolerances`] does, but to a clearance of `gap` where that is
+/// smaller than the feet's and the planes'; false where it is not, or tightens neither.
+fn tightened_to_gap(k: &mut Kernel, a: &mut Brep, b: &mut Brep, gap: f64) -> Result<bool> {
+    tightened_to_finer(k, a, b)?;
+    let (feet, planes) = distinct_clearances(k, a, b)?;
+    if gap >= feet.min(planes) {
+        return Ok(false);
+    }
+    let before = (a.tolerance(), b.tolerance());
+    tighten_for_clearance(k, a, b, gap)?;
+    if (a.tolerance(), b.tolerance()) == before {
+        return Ok(false);
+    }
+    matched_after_clearance(k, a, b)?;
+    Ok(true)
+}
+
 /// The rules of [`matched_tolerances`] after the feet's and the planes', and the zone it gives. With it
 /// the operands as they were before the rims' rule, where it tightened them.
 fn matched_after_clearance(
@@ -1988,6 +2175,90 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// tangency-labs/solidcore#3745: the walls of two cylinders of one radius on axes `d` apart
+    /// bound a crescent `d` thick, turned and far out too. Radii that differ take that off one of
+    /// the two crescents. No gap: axes within the contact tolerance, a crescent too thick to ask
+    /// for a finer zone, a wall inside the other all round, a thin rod against the bore's wall,
+    /// walls end to end, and axes whose lean lets the walls meet inside the first one.
+    #[test]
+    fn two_cylinder_walls_a_hair_apart_bound_a_crescent() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::primitive::api_primitives::create_cylinder;
+        use crate::topology::brep::p5::transform;
+
+        let mut k = Kernel::default();
+        let turned = Point3::new(0.64, 0.48, 0.6);
+        for at in [Point3::ZERO, Point3::new(1000.0, -2000.0, 500.0)] {
+            for (x, y) in [
+                (Point3::X, Point3::Y),
+                (turned, Point3::new(-0.6, 0.8, 0.0)),
+            ] {
+                let turn = Axis2Placement::new(at, x, y);
+                let mut gap = |offset: Point3, radius: f64, lean: f64| {
+                    let mut a = create_cylinder(&mut k, Point3::ZERO, 12.7, 30.0).unwrap();
+                    let mut b = create_cylinder(&mut k, Point3::ZERO, radius, 30.0).unwrap();
+                    let leaning =
+                        Axis2Placement::new(offset, Point3::new(1.0, 0.0, lean), Point3::Y);
+                    transform(&mut k, &mut b, &leaning, None, false).unwrap();
+                    transform(&mut k, &mut a, &turn, None, false).unwrap();
+                    transform(&mut k, &mut b, &turn, None, false).unwrap();
+                    distinct_parallel_cylinders(&k, &a, &b).unwrap()
+                };
+                for (offset, radius, want) in [
+                    (Point3::new(1.5e-5, 0.0, 10.0), 12.7, 1.5e-5),
+                    (Point3::new(-1.2e-5, 1.6e-5, 0.0), 12.7, 2e-5),
+                    (Point3::new(3e-5, 0.0, 0.0), 12.7 - 1e-5, 2e-5),
+                ] {
+                    let found = gap(offset, radius, 0.0);
+                    assert!(
+                        found <= want + 1e-11 && found > want - 1e-9,
+                        "{offset:?}, radius {radius} at {at:?}: {found:e} for {want:e}"
+                    );
+                }
+                for (offset, radius, lean) in [
+                    (Point3::new(9e-6, 0.0, 0.0), 12.7, 0.0),
+                    (Point3::new(1e-3, 0.0, 0.0), 12.7, 0.0),
+                    (Point3::new(1.5e-5, 0.0, 0.0), 12.6, 0.0),
+                    (Point3::new(7.700_015, 0.0, 0.0), 5.0, 0.0),
+                    (Point3::new(1.5e-5, 0.0, 30.0), 12.7, 0.0),
+                    (Point3::new(1.5e-5, 0.0, 0.0), 12.7, 1e-6),
+                ] {
+                    let found = gap(offset, radius, lean);
+                    assert!(
+                        found.is_infinite(),
+                        "{offset:?}, radius {radius}, lean {lean} at {at:?}: {found:e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The search for a crescent stops at a cancel among the pairs of walls too, not only among the
+    /// faces it reads first.
+    #[test]
+    fn the_search_for_a_crescent_stops_at_a_cancel_among_the_walls() {
+        use crate::error::SolidError;
+        use crate::kernel::CancelToken;
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let mut k = Kernel::default();
+        let a = create_cylinder(&mut k, Point3::ZERO, 2.0, 3.0).unwrap();
+        let b = create_cylinder(&mut k, Point3::new(1.0, 0.0, 0.0), 2.0, 3.0).unwrap();
+        let faces = u64::try_from(a.faces().ids().count() + b.faces().ids().count()).unwrap();
+        for polls in [1, faces + 1] {
+            k.set_cancel_token(CancelToken::after_polls(polls));
+            let found = distinct_parallel_cylinders(&k, &a, &b);
+            assert!(
+                matches!(found, Err(SolidError::Cancelled { .. })),
+                "{polls}: {found:?}"
+            );
+        }
+        k.set_cancel_token(CancelToken::after_polls(u64::MAX));
+        assert!(distinct_parallel_cylinders(&k, &a, &b)
+            .unwrap()
+            .is_infinite());
     }
 
     /// A block whose side is the plane x = `at.x`, and an r 5 cylinder standing along it, `d`
