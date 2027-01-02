@@ -4284,7 +4284,8 @@ fn a_radius_given_up_at_a_sheets_corner_leaves_no_word_of_a_mitre() {
 
 /// #46634: the boss of [`rounds_on_a_sheet_sweep_the_corners_a_ball_passes_and_name_the_one_it_does_not`],
 /// 6 high. A swept round of 12 is reduced to 6, and its inside corner is mitred. The design built
-/// again from the radii it saved says both, as the first build did.
+/// again from the radii it saved says both, as the first build did. The size named for the inside
+/// edge is that of the rounds built, 6, not one tried on the way.
 #[test]
 fn a_mitred_corner_is_named_again_when_the_saved_radii_are_built() {
     let mut s = Session::default();
@@ -4298,12 +4299,13 @@ fn a_mitred_corner_is_named_again_when_the_saved_radii_are_built() {
     let round = json!({"body": "A", "edges": foot, "radius": 12, "turn": "swept", "fit": "reduce", "name": "Round"});
     run(&mut s, "solid.fillet", round);
     let first = (warning(&s, "Round"), sheet_area(&mut s, "A"));
-    for words in ["reduced to 6 mm", "one that is not is mitred", "(10.000, 10.000, 0.000)"] {
+    let said = ["reduced to 6 mm", "one that is not is mitred", "(10.000, 10.000, 0.000)", "at a radius of at least 6 first"];
+    for words in said {
         assert!(first.0.contains(words), "{}", first.0);
     }
     let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     let second = (warning(&again, "Round"), sheet_area(&mut again, "A"));
-    for words in ["reduced to 6 mm", "one that is not is mitred", "(10.000, 10.000, 0.000)"] {
+    for words in said {
         assert!(second.0.contains(words), "built again: {}", second.0);
     }
     assert!(rel(second.1.0, first.1.0) < 1e-9 && second.1.1 == first.1.1, "{first:?}, then {second:?}");
