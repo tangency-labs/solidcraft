@@ -2664,6 +2664,79 @@ pub(crate) fn shown_frame(s: &solidcraft_engine::Session, name: &str, frame: &Ma
     found.map_or(*frame, |(.., m)| *m)
 }
 
+/// The frame body `name` (its shown or its own name) is shown in, if there is such a body.
+fn found_frame(s: &solidcraft_engine::Session, name: &str) -> Option<Mat> {
+    let frames = s.placed_document().body_frames_with_source(&s.model.state());
+    let found = frames.iter().find(|(world, ..)| world == name).or_else(|| frames.iter().find(|(_, source, ..)| source == name));
+    found.map(|(.., m)| *m)
+}
+
+/// Whether `a` and `b` turn a direction the same way, wherever they move it.
+fn turned_alike(a: &Mat, b: &Mat) -> bool {
+    let turned = |m: &Mat| m.map(|row| [row[0], row[1], row[2]]).into_iter().take(3).flatten();
+    turned(a).zip(turned(b)).all(|(x, y)| (x - y).abs() <= 1e-9)
+}
+
+/// Where [`keep_shown`] keeps what it knows, in a dialog's `extra`. Never sent to a command.
+pub(crate) const SHOWN_ON: &str = "shown_on";
+
+/// Notes that the directions in `extra` are shown as `frame` turns them, and what the feature has
+/// `saved` for each of them. The frame itself is kept: the feature's body may be gone.
+pub(crate) fn keep_shown(extra: &mut Map<String, Value>, frame: &Mat, saved: &[(&str, Vec3)]) {
+    let values: Map<String, Value> =
+        saved.iter().map(|(key, v)| ((*key).to_string(), json!([extra.get(*key), crate::selection::point_value(*v)]))).collect();
+    extra.insert(SHOWN_ON.into(), json!({"frame": frame, "values": values}));
+}
+
+/// `extra` as the command takes it for a feature on `body`. A direction shown on a body that is turned
+/// otherwise says nothing about this one: it goes as the feature has it saved, unless the user has
+/// changed it since.
+pub(crate) fn extra_on_body(s: &solidcraft_engine::Session, extra: &Map<String, Value>, body: Option<&str>) -> Map<String, Value> {
+    let mut out = extra.clone();
+    let Some(shown) = out.remove(SHOWN_ON) else { return out };
+    if let (Some(on), Some(now)) = (kept_frame(&shown), body.and_then(|body| found_frame(s, body)))
+        && !turned_alike(&on, &now)
+    {
+        for (key, v) in shown.get("values").and_then(Value::as_object).into_iter().flatten() {
+            if let (Some(shown), Some(saved)) = (v.get(0), v.get(1))
+                && out.get(key) == Some(shown)
+            {
+                out.insert(key.clone(), saved.clone());
+            }
+        }
+    }
+    out
+}
+
+/// The frame [`keep_shown`] has kept in `shown`.
+fn kept_frame(shown: &Value) -> Option<Mat> {
+    shown.get("frame").and_then(|frame| serde_json::from_value(frame.clone()).ok())
+}
+
+/// Puts `value`, chosen now where the design shows it, in place of the direction `key` in `extra`: it
+/// goes as it is, whatever body it is for.
+pub(crate) fn put_chosen(extra: &mut Map<String, Value>, key: &str, value: Value) {
+    if let Some(values) = extra.get_mut(SHOWN_ON).and_then(|shown| shown.get_mut("values")).and_then(Value::as_object_mut) {
+        values.remove(key);
+    }
+    extra.insert(key.into(), value);
+}
+
+/// The frame the directions in `extra` are shown in, unless `body` is turned otherwise.
+pub(crate) fn shown_on_frame(s: &solidcraft_engine::Session, extra: &Map<String, Value>, body: &str) -> Option<Mat> {
+    let on = kept_frame(extra.get(SHOWN_ON)?)?;
+    found_frame(s, body).is_none_or(|now| turned_alike(&on, &now)).then_some(on)
+}
+
+/// [`extra_on_body`] for the body picked first in `d`, as a marker in the view shows it.
+pub(crate) fn extra_on_pick(s: &solidcraft_engine::Session, d: &crate::dialogs::Dialog) -> Map<String, Value> {
+    let body = match d.inputs.first().and_then(|input| input.items.first()) {
+        Some(Sel::Face { body, .. } | Sel::Edge { body, .. }) => Some(body.as_str()),
+        _ => None,
+    };
+    extra_on_body(s, &d.extra, body)
+}
+
 /// The frame body `name`'s own points are kept in, to where it is shown (with moves not captured
 /// yet, as `frame` has them); `frame` (the feature's component's) when no body has that name.
 fn body_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {

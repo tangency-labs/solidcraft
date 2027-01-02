@@ -364,3 +364,201 @@ fn optional_field_hints_have_messages() {
         assert_ne!(ja.label(hint), hint, "`{hint}` has a Japanese message");
     }
 }
+
+/// #46137: Boss, Snap Fit, Rest and Dogbone keep their directions in the frame of their body. Edit
+/// Feature shows them where the design shows that body, in a part turned in the assembly, on a body
+/// turned inside its part, and with no body named and a second, turned placement active. OK without
+/// a change leaves the part as it was. By hand the plate
+/// with its boss is 40 x 30 x 4 + 25 pi x 8 mm3, with its rest 4800 + 20 x 12 x 5 mm3. The Dogbone is
+/// on an L of 840 mm2, 4 mm high: a 2 mm bit through its inside corner takes pi / 2 - 1 mm2 there.
+#[test]
+fn an_unchanged_edit_keeps_the_directions_in_a_turned_part() {
+    let snap = |hook: Value| json!({"position": [20, 15, 4], "hook": hook, "length": "12 mm", "thickness": "2 mm", "width": "6 mm", "catch_depth": "1 mm", "catch_length": "3 mm"});
+    let cases = [
+        ("plastic.boss", json!({"position": [20, 15, 4], "diameter": "10 mm", "height": "8 mm"}), Some(4800.0 + 200.0 * std::f64::consts::PI)),
+        ("plastic.snap_fit", snap(json!([0, 1, 0])), None),
+        ("plastic.snap_fit", snap(json!([0.6, 0.8, 0])), None),
+        ("plastic.rest", json!({"position": [20, 15, 4], "width": "12 mm", "length": "20 mm", "height": "5 mm", "along": [0, 1, 0]}), Some(6000.0)),
+        ("solid.dogbone", json!({"faces": [[10, 10, 4]], "diameter": "2 mm", "along": [0, 0, 1]}), Some(3364.0 - 2.0 * std::f64::consts::PI)),
+    ];
+    let mut failed = Vec::new();
+    for (command, mut params, by_hand) in cases {
+        for placing in ["part turned", "body turned in its part", "second placement turned and active, no body named"] {
+            let second = placing.starts_with("second");
+            params["body"] = json!("Block");
+            if second {
+                params.as_object_mut().unwrap().remove("body");
+            }
+            let case = format!("{command} {params}, {placing}");
+            let mut app = app_with(&[("component.create", json!({"name": "Part", "grounded": false}))]);
+            // In one feature, as a cut's tool stays in the part when the body is turned inside it below.
+            if command == "solid.dogbone" {
+                let outline = json!({"points": [[0, 0], [40, 0], [40, 12], [20, 12], [20, 30], [0, 30], [0, 0]], "infer": false});
+                app.run("sketch.create", json!({"plane": "XY", "name": "Outline"})).unwrap();
+                app.run("sketch.line", outline).unwrap();
+                app.run("sketch.finish", json!({})).unwrap();
+                app.run("solid.extrude", json!({"sketch": "Outline", "distance": 4, "operation": "new", "body_name": "Block"})).unwrap();
+            } else {
+                app.run("solid.box", json!({"length": 40, "width": 30, "height": 4, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+            }
+            let id = app.run(command, params.clone()).unwrap()["feature"].as_u64().unwrap();
+            app.run("component.activate", json!({"component": "root"})).unwrap();
+            if second {
+                let part = app.session.doc.occurrences.last().unwrap().component;
+                let copy = app.run("occurrence.copy", json!({"component": part, "translate": [100, 0, 0]})).unwrap()["occurrence"].clone();
+                app.run("occurrence.move", json!({"occurrence": copy, "axis": [1, 0, 0], "angle": "90 deg"})).unwrap();
+                app.run("component.activate", json!({"component": part, "occurrence": copy, "path": [copy]})).unwrap();
+            } else if placing == "part turned" {
+                app.run("occurrence.move", json!({"occurrence": "Part:1", "axis": [1, 0, 0], "angle": "90 deg"})).unwrap();
+            } else {
+                // A quarter turn about X: y goes to z, z goes to -y.
+                let turn = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+                std::sync::Arc::make_mut(&mut app.session.doc).body_offsets.insert("Block".into(), turn);
+                app.session.refresh();
+            }
+            // The feature's directions, and the volume of the part.
+            let state = |app: &mut SolveApp| -> (Vec<[f64; 3]>, f64) {
+                let kind = serde_json::to_value(&app.session.doc.feature(id).unwrap().kind).unwrap();
+                let list = ["direction", "hook", "along"].iter().filter_map(|k| kind.get(*k).filter(|v| !v.is_null()));
+                let directions = list.map(|v| [0, 1, 2].map(|i| v[i].as_f64().unwrap())).collect();
+                let measured = app.run("inspect.measure", json!({})).unwrap();
+                (directions, measured["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).sum())
+            };
+            let (directions, volume) = state(&mut app);
+            assert!(!directions.is_empty(), "{case}");
+            if let Some(by_hand) = by_hand {
+                let by_hand = if second { 2.0 * by_hand } else { by_hand };
+                assert!((volume - by_hand).abs() < 0.01, "{case}: {volume}");
+            }
+            app.edit_feature(id);
+            let d = app.dialog.take().unwrap_or_else(|| panic!("{case}: no dialog"));
+            if let Err(e) = crate::dialogs::run_dialog(&mut app, &d) {
+                failed.push(format!("{case}: {e}"));
+                continue;
+            }
+            let (after, now) = state(&mut app);
+            let moved = directions.iter().flatten().zip(after.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-9);
+            if after.len() != directions.len() || moved || (now - volume).abs() > 0.01 {
+                failed.push(format!("{case}: {directions:?}, {volume} mm3 became {after:?}, {now} mm3"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// #46137: the directions of an edited feature are shown as its body is turned. A face picked on a
+/// body turned otherwise gets them as saved, and one on a body turned alike as shown.
+#[test]
+fn a_face_picked_on_a_body_turned_otherwise_gets_the_saved_directions() {
+    let snap = |hook: Value| json!({"position": [20, 15, 4], "hook": hook, "length": "12 mm", "thickness": "2 mm", "width": "6 mm", "catch_depth": "1 mm", "catch_length": "3 mm"});
+    // What each sends: saved, and turned about X with the part (y goes to z, z to -y).
+    let up = ("direction", [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]);
+    let cases = [
+        ("plastic.boss", json!({"position": [20, 15, 4], "diameter": "10 mm", "height": "8 mm"}), vec![up]),
+        ("plastic.snap_fit", snap(json!([0, 1, 0])), vec![up, ("hook", [0.0, 1.0, 0.0], [0.0, 0.0, 1.0])]),
+        ("plastic.snap_fit", snap(json!([0.6, 0.8, 0])), vec![up, ("hook", [0.6, 0.8, 0.0], [0.6, 0.0, 0.8])]),
+        (
+            "plastic.rest",
+            json!({"position": [20, 15, 4], "width": "12 mm", "length": "20 mm", "height": "5 mm", "along": [1, 0, 0]}),
+            vec![up, ("along", [1.0, 0.0, 0.0], [1.0, 0.0, 0.0])],
+        ),
+        (
+            "plastic.rest",
+            json!({"position": [20, 15, 4], "width": "12 mm", "length": "20 mm", "height": "5 mm", "along": [0, 1, 0]}),
+            vec![up, ("along", [0.0, 1.0, 0.0], [0.0, 0.0, 1.0])],
+        ),
+        ("solid.dogbone", json!({"faces": [[15, 10, 2]], "diameter": "2 mm", "along": [0, 0, 1]}), vec![("along", up.1, up.2)]),
+    ];
+    for (command, mut params, directions) in cases {
+        let plate = |x: f64, name: &str| json!({"length": 40, "width": 30, "height": 4, "corner": [x, 0, 0], "body_name": name});
+        let mut app = app_with(&[
+            ("component.create", json!({"name": "Part", "grounded": false})),
+            ("solid.box", plate(0.0, "Block")),
+            ("solid.box", plate(50.0, "Beside")),
+        ]);
+        if command == "solid.dogbone" {
+            let pocket = json!({"length": 10, "width": 8, "height": 2, "corner": [10, 6, 2], "operation": "cut", "targets": ["Block"]});
+            app.run("solid.box", pocket).unwrap();
+        }
+        params["body"] = json!("Block");
+        let id = app.run(command, params).unwrap()["feature"].as_u64().unwrap();
+        app.run("component.activate", json!({"component": "root"})).unwrap();
+        app.run("occurrence.move", json!({"occurrence": "Part:1", "axis": [1, 0, 0], "angle": "90 deg"})).unwrap();
+        app.run("solid.box", plate(100.0, "Level")).unwrap();
+        let d = edit_dialog(&app, id, None).unwrap();
+        let sent = |d: &crate::dialogs::Dialog, body: &str, at: Vec3| {
+            let mut d = d.clone();
+            d.inputs[0].items = vec![face_sel_on(&app.session, Some(body), at).unwrap()];
+            let sent = apply_commands(&app, &d).unwrap().remove(0).1["params"].clone();
+            assert!(sent["body"] == body && sent.get("shown_on").is_none(), "{command}: {sent}");
+            sent
+        };
+        let same = |sent: &Value, want: [f64; 3]| (0..3).all(|i| sent[i].as_f64().is_some_and(|v| (v - want[i]).abs() < 1e-9));
+        // The part is turned about X: its tops face -y.
+        let beside = sent(&d, "Beside", Vec3::new(70.0, -4.0, 15.0));
+        let level = sent(&d, "Level", Vec3::new(120.0, 15.0, 4.0));
+        for (key, saved, shown) in &directions {
+            assert!(same(&beside[*key], *shown), "{command} {key}, a body turned alike: {beside}");
+            assert!(same(&level[*key], *saved), "{command} {key}, a body turned otherwise: {level}");
+        }
+        // One the user has changed since goes as it is, though it is what was shown, and the others as
+        // saved: Rest's ring sets `along`, and a marker dragged over the part sets `direction`.
+        for (i, (key, ..)) in directions.iter().enumerate() {
+            let mut d = d.clone();
+            // A listed catch is not kept by its direction, but by its place in the list.
+            let Some(set) = d.extra.get(*key).cloned() else { continue };
+            crate::dialogs_surface::put_chosen(&mut d.extra, key, set);
+            let level = sent(&d, "Level", Vec3::new(120.0, 15.0, 4.0));
+            for (j, (other, saved, shown)) in directions.iter().enumerate() {
+                // The list goes with the direction.
+                if *other == "hook" && !d.extra.contains_key("hook") {
+                    continue;
+                }
+                assert!(same(&level[*other], if i == j { *shown } else { *saved }), "{command} {other}, {key} set: {level}");
+            }
+        }
+        // So it is where the feature's own body is gone by now.
+        if command != "solid.dogbone" {
+            app.run("solid.remove", json!({"bodies": ["Block"]})).unwrap();
+            let mut d = edit_dialog(&app, id, None).unwrap();
+            d.inputs[0].items = vec![face_sel_on(&app.session, Some("Level"), Vec3::new(120.0, 15.0, 4.0)).unwrap()];
+            let level = apply_commands(&app, &d).unwrap().remove(0).1["params"].clone();
+            for (key, saved, _) in &directions {
+                assert!(same(&level[*key], *saved), "{command} {key}, its body gone: {level}");
+            }
+        }
+    }
+}
+
+/// #46137: a catch chosen from the list keeps its way in a part turned about any axis: as shown on its
+/// own body, and as saved on one that is not turned. The list shows what is sent.
+#[test]
+fn a_listed_catch_keeps_its_way_in_a_part_turned_about_any_axis() {
+    for axis in [[1, 0, 0], [0, 1, 0], [0, 0, 1]] {
+        for hook in [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0]] {
+            let case = format!("turned about {axis:?}, catch {hook:?}");
+            let plate = |x: f64, name: &str| json!({"length": 40, "width": 30, "height": 4, "corner": [x, 0, 0], "body_name": name});
+            let mut app = app_with(&[("component.create", json!({"name": "Part", "grounded": false})), ("solid.box", plate(0.0, "Block"))]);
+            let snap = json!({"position": [20, 15, 4], "body": "Block", "hook": hook, "length": "12 mm", "thickness": "2 mm", "width": "6 mm", "catch_depth": "1 mm", "catch_length": "3 mm"});
+            let id = app.run("plastic.snap_fit", snap).unwrap()["feature"].as_u64().unwrap();
+            app.run("component.activate", json!({"component": "root"})).unwrap();
+            app.run("occurrence.move", json!({"occurrence": "Part:1", "axis": axis, "angle": "90 deg"})).unwrap();
+            app.run("solid.box", plate(100.0, "Level")).unwrap();
+            let mut d = edit_dialog(&app, id, None).unwrap();
+            let want = Vec3::new(hook[0], hook[1], hook[2]);
+            let part = app.session.doc.occurrences.last().unwrap().component;
+            let placed = app.session.placed_document().component_transform(part);
+            // The plates' tops, clear of the snap fit.
+            let block = (apply_point(&placed, Vec3::new(5.0, 5.0, 4.0)), apply_vector(&placed, want));
+            for (body, (at, catch)) in [("Block", block), ("Level", (Vec3::new(120.0, 15.0, 4.0), want))] {
+                d.inputs[0].items = vec![face_sel_on(&app.session, Some(body), at).unwrap()];
+                let sent = apply_commands(&app, &d).unwrap().remove(0).1["params"]["hook"].clone();
+                let sent = Vec3::new(sent[0].as_f64().unwrap(), sent[1].as_f64().unwrap(), sent[2].as_f64().unwrap());
+                assert!(sent.dist(catch) < 1e-9, "{case}, on {body}: {sent:?}, not {catch:?}");
+                let Kind::Plastic(Pl::SnapFit { hook: place, .. }) = &d.kind else { panic!("no snap fit") };
+                let listed = hook_dirs_on(&app, &d.extra, &d.inputs, face_normal(&app, &d.inputs).unwrap());
+                assert!(listed[*place].1.dist(sent) < 1e-9, "{case}, on {body}: the list shows {:?}", listed[*place]);
+            }
+        }
+    }
+}

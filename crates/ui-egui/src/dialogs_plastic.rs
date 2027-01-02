@@ -7,9 +7,9 @@ use crate::tool_form::Field;
 use cad_values::Vec3;
 use serde_json::{Map, Value, json};
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::plastic::PlasticRule;
+use solidcraft_engine::doc::{FeatureKind, Mat, apply_point, apply_vector};
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
@@ -147,11 +147,27 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
 pub fn hook_dirs(n: Vec3) -> Vec<(String, Vec3)> {
     let u = [Vec3::X, Vec3::Y, Vec3::Z].into_iter().filter_map(|a| (a - n * a.dot(n)).normalized()).next().unwrap_or_else(|| n.any_perp());
     let v = n.cross(u);
-    let name = |d: Vec3| -> String {
-        let (axis, c) = [("X", d.x), ("Y", d.y), ("Z", d.z)].into_iter().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap_or(("X", 0.0));
-        format!("{}{axis}", if c < 0.0 { "−" } else { "+" })
+    [u, -u, v, -v].into_iter().map(|d| (axis_name(d), d)).collect()
+}
+
+/// The world axis `d` runs along most, with its sign.
+fn axis_name(d: Vec3) -> String {
+    let (axis, c) = [("X", d.x), ("Y", d.y), ("Z", d.z)].into_iter().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap_or(("X", 0.0));
+    format!("{}{axis}", if c < 0.0 { "−" } else { "+" })
+}
+
+/// [`hook_dirs`] for the face picked in `inputs`, in the order an edited feature's catch is counted in:
+/// that of its body's own frame, turned to where the design shows the body (#46137). On a body turned
+/// otherwise, and for a new feature, it is the order of [`hook_dirs`] itself.
+pub(crate) fn hook_dirs_on(app: &SolveApp, extra: &Map<String, Value>, inputs: &[SelInput], n: Vec3) -> Vec<(String, Vec3)> {
+    let frame = match inputs.first().and_then(|i| i.items.first()) {
+        Some(Sel::Face { body, .. }) => crate::dialogs_surface::shown_on_frame(&app.session, extra, body),
+        _ => None,
     };
-    [u, -u, v, -v].into_iter().map(|d| (name(d), d)).collect()
+    match frame.and_then(|m| Some((m, solidcraft_engine::doc::mat_inverse(&m)?))) {
+        Some((m, back)) => hook_dirs(apply_vector(&back, n)).into_iter().map(|(_, d)| apply_vector(&m, d)).map(|d| (axis_name(d), d)).collect(),
+        None => hook_dirs(n),
+    }
 }
 
 fn face_normal(app: &SolveApp, inputs: &[SelInput]) -> Option<Vec3> {
@@ -162,7 +178,7 @@ fn face_normal(app: &SolveApp, inputs: &[SelInput]) -> Option<Vec3> {
 }
 
 /// The dialog's own rows (after the selection inputs); true when Enter was pressed in a value.
-pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Pl, inputs: &[SelInput]) -> bool {
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Pl, inputs: &[SelInput], extra: &Map<String, Value>) -> bool {
     let mut enter = false;
     let unit = crate::length_input::unit(&app.session.doc);
     let inherited = |unit: &str, fallback: &str| format!("{unit}, {}", solidcraft_ui_text::tr_label(fallback));
@@ -222,7 +238,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Pl, inputs: &[
             }
         }
         Pl::SnapFit { hook, length, thickness, width, catch_depth, catch_length, base_height, new_body } => {
-            let dirs = face_normal(app, inputs).map(hook_dirs).unwrap_or_default();
+            let dirs = face_normal(app, inputs).map(|n| hook_dirs_on(app, extra, inputs, n)).unwrap_or_default();
             let names: Vec<_> = dirs.iter().map(|(name, _)| name.as_str()).collect();
             let mut fields = Vec::new();
             if !names.is_empty() {
@@ -351,6 +367,8 @@ pub fn commands(app: &SolveApp, k: &Pl, inputs: &[SelInput], extra: &Map<String,
         .first()
         .and_then(|i| i.items.first())
         .and_then(|x| if let Sel::Face { body, point, .. } = x { Some((body.clone(), *point)) } else { None });
+    let kept = extra;
+    let extra = &crate::dialogs_surface::extra_on_body(&app.session, extra, face.as_ref().map(|(body, _)| body.as_str()));
     let placed = |what: &str| -> Result<Value, String> {
         let (body, at) = face.clone().ok_or_else(|| format!("select {what} first"))?;
         Ok(json!({"position": pt(at), "body": body}))
@@ -378,7 +396,7 @@ pub fn commands(app: &SolveApp, k: &Pl, inputs: &[SelInput], extra: &Map<String,
                 .get("direction")
                 .and_then(|v| Some(Vec3::new(v.get(0)?.as_f64()?, v.get(1)?.as_f64()?, v.get(2)?.as_f64()?)))
                 .or(face_normal(app, inputs));
-            match n.map(hook_dirs).and_then(|d| d.get(*hook).map(|x| x.1)) {
+            match n.map(|n| hook_dirs_on(app, kept, inputs, n)).and_then(|d| d.get(*hook).map(|x| x.1)) {
                 Some(dir) => p["hook"] = pt(dir),
                 // Edit Feature on a catch pointing none of the four ways listed: it keeps its own.
                 None if extra.contains_key("hook") => {}
@@ -459,35 +477,53 @@ fn s(o: &Option<solidcraft_engine::doc::Expr>) -> String {
     o.as_deref().map(str::to_string).unwrap_or_default()
 }
 
-/// The dialog editing a plastic feature, filled from it.
-pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
+/// The dialog editing a plastic feature, filled from it; `frame` is that of the feature's component.
+pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
     let ss = &app.session;
     let mut extra = Map::new();
-    let (pl, id, at): (Pl, &str, Vec3) = match kind {
-        FeatureKind::Boss { position, direction, body, .. } => {
-            extra.insert("direction".into(), pt(direction.0));
+    let (id, at) = match kind {
+        FeatureKind::Boss { position, .. } => ("plastic.boss", position.0),
+        FeatureKind::Lip { face, .. } => ("plastic.lip", face.0),
+        FeatureKind::SnapFit { position, .. } => ("plastic.snap_fit", position.0),
+        FeatureKind::Rest { position, .. } => ("plastic.rest", position.0),
+        _ => return None,
+    };
+    // On the feature's own body: OK saves the body of this pick.
+    let pick = saved_face_sel(ss, kind.face_body(), at);
+    // The feature keeps its point and its directions in the frame of its body. The dialog and the
+    // command take them where the design shows the body picked (#46137).
+    let on = match &pick {
+        Some(Sel::Face { body, .. }) => Some(body.as_str()),
+        _ => kind.face_body(),
+    };
+    let frame = on.map_or(*frame, |body| crate::dialogs_surface::shown_frame(ss, body, frame));
+    let shown = |d: Vec3| apply_vector(&frame, d);
+    let pl = match kind {
+        FeatureKind::Boss { direction, body, .. } => {
+            extra.insert("direction".into(), pt(shown(direction.0)));
             if let Some(b) = body {
                 extra.insert("body".into(), json!(b));
             }
-            (Pl::simple_restore(kind)?, "plastic.boss", position.0)
+            Pl::simple_restore(kind)?
         }
-        FeatureKind::Lip { face, body, .. } => {
+        FeatureKind::Lip { body, .. } => {
             if let Some(b) = body {
                 extra.insert("body".into(), json!(b));
             }
-            (Pl::simple_restore(kind)?, "plastic.lip", face.0)
+            Pl::simple_restore(kind)?
         }
-        FeatureKind::SnapFit { position, direction, hook, length, thickness, width, catch_depth, catch_length, base_height, new_body, body } => {
-            extra.insert("direction".into(), pt(direction.0));
+        FeatureKind::SnapFit { direction, hook, length, thickness, width, catch_depth, catch_length, base_height, new_body, body, .. } => {
+            extra.insert("direction".into(), pt(shown(direction.0)));
             if let Some(b) = body {
                 extra.insert("body".into(), json!(b));
             }
+            // Its place in the list is that in the body's own frame ([`hook_dirs_on`]).
             let dirs = hook_dirs(direction.0);
             let h = dirs.iter().position(|(_, d)| d.dist(hook.0) < 1e-6);
             if h.is_none() {
-                extra.insert("hook".into(), pt(hook.0));
+                extra.insert("hook".into(), pt(shown(hook.0)));
             }
-            let f = Pl::SnapFit {
+            Pl::SnapFit {
                 // None of the four listed (past their end): OK keeps the feature's own catch.
                 hook: h.unwrap_or(dirs.len()),
                 length: shown_expr(length, ValueKind::Length),
@@ -497,30 +533,42 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
                 catch_length: shown_expr(catch_length, ValueKind::Length),
                 base_height: base_height.as_deref().map(|v| shown_expr(v, ValueKind::Length)).unwrap_or_default(),
                 new_body: *new_body,
-            };
-            (f, "plastic.snap_fit", position.0)
+            }
         }
-        FeatureKind::Rest { position, direction, along, body, .. } => {
-            extra.insert("direction".into(), pt(direction.0));
+        FeatureKind::Rest { direction, along, body, .. } => {
+            extra.insert("direction".into(), pt(shown(direction.0)));
             if let Some(a) = along {
-                extra.insert("along".into(), pt(a.0));
+                extra.insert("along".into(), pt(shown(a.0)));
             }
             if let Some(b) = body {
                 extra.insert("body".into(), json!(b));
             }
-            let r = Pl::simple_restore(kind)?;
-            (r, "plastic.rest", position.0)
+            Pl::simple_restore(kind)?
         }
         _ => return None,
     };
+    let saved = match kind {
+        FeatureKind::Boss { direction, .. } => vec![("direction", direction.0)],
+        FeatureKind::SnapFit { direction, hook, .. } => vec![("direction", direction.0), ("hook", hook.0)],
+        FeatureKind::Rest { direction, along, .. } => {
+            std::iter::once(("direction", direction.0)).chain(along.as_ref().map(|a| ("along", a.0))).collect()
+        }
+        _ => Vec::new(),
+    };
+    if !saved.is_empty() {
+        crate::dialogs_surface::keep_shown(&mut extra, &frame, &saved);
+    }
     let (_, mut inputs) = start(app, id)?;
     if let Some(i) = inputs.first_mut() {
-        // On the feature's own body: OK saves the body of this pick.
-        i.items = saved_face_sel(ss, extra.get("body").and_then(Value::as_str), at).into_iter().collect();
+        i.items = pick.into_iter().collect();
     }
     // A pick that no longer finds its face keeps the stored point.
     if let Some(i) = inputs.first_mut().filter(|i| i.items.is_empty()) {
-        i.items = vec![Sel::Face { body: extra.get("body").and_then(Value::as_str).unwrap_or_default().to_string(), index: 0, point: at }];
+        i.items = vec![Sel::Face {
+            body: extra.get("body").and_then(Value::as_str).unwrap_or_default().to_string(),
+            index: 0,
+            point: apply_point(&frame, at),
+        }];
     }
     Some((Kind::Plastic(pl), inputs, extra))
 }
