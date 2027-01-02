@@ -567,7 +567,10 @@ mod tests {
     #[test]
     fn faces_fold_back_within_a_degree_of_opposite_or_where_a_normal_is_no_number() {
         let up = Vec3::Z;
-        let off_opposite = |degrees: f64| Vec3::new(degrees.to_radians().sin(), 0.0, -degrees.to_radians().cos());
+        let off_opposite = |degrees: f64| {
+            let (sin, cos) = cad_geom::det::sin_cos(degrees.to_radians());
+            Vec3::new(sin, 0.0, -cos)
+        };
         for (degrees, folded) in [(0.0, true), (0.9, true), (1.1, false), (90.0, false), (180.0, false)] {
             assert_eq!(super::fold_back(up, off_opposite(degrees)), folded, "{degrees}");
             assert_eq!(super::fold_back(off_opposite(degrees), up), folded, "{degrees}");
@@ -587,14 +590,14 @@ mod tests {
         use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, hold};
         let rod = |from: Vec3, axis: Vec3| crate::cylinder(from, axis, 10.0, 40.0).unwrap();
         let coped = crate::boolean(&rod(Vec3::ZERO, Vec3::Y), &rod(Vec3::new(-20.0, 0.0, 0.0), Vec3::X), BoolOp::Cut).unwrap().unwrap();
-        let half = 10.0 * 0.65_f64.to_radians().cos();
+        let half = 10.0 * cad_geom::det::cos(0.65_f64.to_radians());
         let slab = crate::box_solid(Vec3::new(-20.0, -20.0, -half), Vec3::new(20.0, 50.0, half)).unwrap();
         let part = crate::boolean(&coped, &slab, BoolOp::Intersect).unwrap().unwrap();
         let held = hold(part.clone());
         let middle = Vec3::new(10.0, 10.0, 0.0);
         // At an end the two cylinders' normals, one of them turned into the other rod, are nearly opposite.
         let across = (100.0 - half * half).sqrt();
-        assert!((half / 10.0).powi(2) > FOLDED_BACK && across > 0.1, "{half} {across}");
+        assert!(half * half > 100.0 * FOLDED_BACK && across > 0.1, "{half} {across}");
         let volume = |part: &Body, older: bool| {
             let _measure = crate::chamfers_as_before_scope(older);
             let made = crate::chamfer(part, &[middle], 0.05).unwrap();

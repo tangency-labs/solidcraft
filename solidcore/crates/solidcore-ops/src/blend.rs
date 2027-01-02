@@ -8417,7 +8417,7 @@ fn blend_routes(
             && corners == Corners::Filled
             && setbacks.is_empty()
             && edge_turns.is_empty()
-            && !past_voids::voids_kept() =>
+            && !voids_kept() =>
         {
             let note = crate::session::note();
             match past_voids::blend_past_voids(body, order, kind, edges, &each, options) {
@@ -18111,7 +18111,7 @@ fn cut_where_refused(
             why: Some(RoomReason::BreaksThrough),
             ..
         }
-    ) && !past_voids::voids_kept();
+    ) && !voids_kept();
     // no part whose chamfer breaks through a wall is convex round it, as the plane's cut asks
     let mut ways = if through_a_wall {
         vec![(
