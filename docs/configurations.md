@@ -256,6 +256,11 @@ in their order, so a switch parameter alone turns its features on and off; the r
 `switched`. A restriction marked `enforce_on_edit` refuses an edit that breaks it. The edit does not
 drive parameters or enforce other restrictions: those, and a matching configuration, wait for an
 edit of the configuration or an activation.
+
+A range or allowed-values rule opts in with `"enforce_on_edit": true`. Then a `parameters.change` that
+leaves a matching rule's restriction broken is refused and the message names the rule; an edit inside
+the limit is accepted. Without the flag the limit is only checked at **Apply**, **Activate** and
+**Preview Row**. To try it, add `"enforce_on_edit":true` to the `width-range` rule in the example below.
 Cross-unit drives store effective numeric lengths; their saved source expressions reevaluate
 on the next Apply or Preview rather than following later ordinary parameter edits live.
 Saved source cells are preserved: disabling a drive restores the row's original choice.
