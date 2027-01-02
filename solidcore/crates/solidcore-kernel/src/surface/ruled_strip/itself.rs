@@ -63,7 +63,7 @@ impl Shape {
             let p = Vec3::new(x / w, y / w, z / w);
             shape.low = lower(shape.low, p);
             shape.high = upper(shape.high, p);
-            let step = before.map_or(Vec3::new(0.0, 0.0, 0.0), |q| p - q);
+            let step = p - before.unwrap_or(p);
             if step.x != 0.0 || step.y != 0.0 {
                 for (bit, way) in WAYS.iter().enumerate() {
                     if step.x * way.0 + step.y * way.1 <= 0.0 {
