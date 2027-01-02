@@ -774,7 +774,9 @@ fn native_part_of(r: &RecordBody, bytes: u64) -> std::result::Result<Part, Strin
 /// read the body back.
 fn write_own_form(body: &Body) -> Result<Option<KernelForm>> {
     let Some(held) = body.held_body().filter(|_| body.its_kernels_alone()) else { return Ok(None) };
-    crate::guard("keep a body", || Ok(solidcraft_kernel_api::asked::bypassed(|| held.write_form()).transpose()?))
+    crate::guard("keep a body", || {
+        solidcraft_kernel_api::asked::bypassed(|| held.write_form()).transpose().map_err(|e| crate::failure::of_held("keep a body", e))
+    })
 }
 
 /// The body another kernel wrote as `form`, held by that kernel again. Only the kernel this thread

@@ -32,6 +32,8 @@ struct Made {
     record: Arc<Brep>,
     /// Why the body did not give one, when it did not.
     failure: Option<String>,
+    /// What its kernel doesn't support of it, in that kernel's words, where that is why.
+    unsupported: Option<String>,
     /// What the record does not hold of the body, by its own indices, where solidcore read it from
     /// the neutral model.
     not_kept: Vec<solidcraft_kernel_api::NotKept>,
@@ -120,7 +122,7 @@ impl HeldCell {
     /// reads the body from the neutral model ([`crate::crossing::record_of`]), and what that did
     /// not keep is named ([`HeldCell::not_kept`]). A body that does not export (or panics
     /// exporting), or exports a record that fails the record check, reads as an empty record, and
-    /// every operation on it is refused with why ([`HeldCell::failure`],
+    /// every operation on it is refused with why ([`HeldCell::refused`],
     /// [`crate::Body::require_brep`]): never taken as a body with nothing in it.
     pub(crate) fn record(&self, at: &'static Location<'static>) -> &Arc<Brep> {
         self.reads.fetch_add(1, Ordering::Relaxed);
@@ -140,9 +142,9 @@ impl HeldCell {
                         // Read once for all who ask, so not under the token of the one asking first.
                         Err(none) if matches!(none.kind(), solidcraft_kernel_api::BackendError::Unsupported(_)) => {
                             unstopped("the record of a held body", || solidcraft_kernel_api::asked::bypassed(|| crate::crossing::record_of(self)))?
-                                .ok_or_else(|| crate::KernelError::from(none))?
+                                .ok_or_else(|| crate::failure::of_held("export", none))?
                         }
-                        Err(e) => return Err(e.into()),
+                        Err(e) => return Err(crate::failure::of_held("export", e)),
                     };
                     Ok((crate::body::solid_record(record)?, not_kept))
                 });
@@ -151,12 +153,14 @@ impl HeldCell {
                         for lost in &not_kept {
                             log::info!("a body {backend} holds did not cross whole to solidcore: {lost}");
                         }
-                        Made { record: Arc::new(record), failure: None, not_kept }
+                        Made { record: Arc::new(record), failure: None, unsupported: None, not_kept }
                     }
                     Err(e) => {
                         let why = format!("the body {backend} holds gives no record ({e})");
                         log::error!("{why}");
-                        Made { record: Arc::new(crate::body::empty_record()), failure: Some(why), not_kept: Vec::new() }
+                        let unsupported =
+                            crate::failure::code_for(&e).filter(|c| c.class == solidcraft_kernel_api::runtime::UNSUPPORTED).map(|c| c.operation);
+                        Made { record: Arc::new(crate::body::empty_record()), failure: Some(why), unsupported, not_kept: Vec::new() }
                     }
                 }
             })
@@ -168,9 +172,14 @@ impl HeldCell {
         self.made.get().map_or(&[], |made| &made.not_kept)
     }
 
-    /// Why the body gave no record, once its record was read and it did not.
-    pub(crate) fn failure(&self) -> Option<&str> {
-        self.made.get().and_then(|made| made.failure.as_deref())
+    /// The refusal of operation `what`, which needs the body's record, once that was read and the
+    /// body gave none: why, with the code of the class `unsupported` where its kernel says it
+    /// doesn't support that. The record is asked for once, so the code is kept for each refusal.
+    pub(crate) fn refused(&self, what: &str) -> Option<crate::KernelError> {
+        let made = self.made.get()?;
+        let refused = crate::KernelError::Failed(format!("{what}: {}", made.failure.as_ref()?));
+        let code = made.unsupported.as_ref().map(|this| crate::failure::ErrorCode::unsupported(what, this));
+        Some(if code.is_some() { crate::failure::with_code(refused, code) } else { refused })
     }
 
     /// Whether the record was made.
@@ -864,6 +873,65 @@ mod tests {
         assert!(crate::measure_mass(&held).is_err());
         let refused = crate::boolean(&held, &held_box().0, crate::BoolOp::Union);
         assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("gives no record")), "{refused:?}");
+    }
+
+    /// What the kernel holding a body says it doesn't support carries a code of the class
+    /// `unsupported` with its words, from whichever of its answers that comes; another failure of it
+    /// carries none. A body that gives no record for that reason says so each time it is asked for.
+    #[test]
+    fn what_a_held_bodys_kernel_does_not_support_is_classed_from_every_answer() {
+        use crate::failure::{ErrorCode, clear, code_for};
+        #[derive(Debug)]
+        struct Says(BackendError);
+        impl HeldBody for Says {
+            fn backend(&self) -> BackendId {
+                BackendId("says")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Err(self.0.clone())
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn bounds(&self) -> Option<[[f64; 3]; 2]> {
+                Some([[0.0; 3], [1.0; 3]])
+            }
+            fn transformed(&self, _matrix: [[f64; 4]; 4]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+                Some(Err(self.0.clone()))
+            }
+            fn mass(&self) -> Option<Result<solidcraft_kernel_api::HeldMass, BackendError>> {
+                Some(Err(self.0.clone()))
+            }
+            fn meets(&self, _other: &dyn HeldBody, _tol: f64) -> Option<Result<bool, BackendError>> {
+                Some(Err(self.0.clone()))
+            }
+        }
+        // A mirror image, which no rigid motion gives.
+        let mirror = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let codes = |says: BackendError| {
+            // Each asked of a body of its own: one that has given no record is refused for that first.
+            let held = || Body::held(Arc::new(Says(says.clone())));
+            let code = |failed: Option<crate::KernelError>| {
+                let code = code_for(&failed.expect("the kernel fails"));
+                clear();
+                code
+            };
+            clear();
+            let asked = held();
+            [
+                ("transform", code(crate::transform_matrix(&held(), mirror).err())),
+                ("mass", code(crate::measure_mass(&held()).err())),
+                ("contact test", code(held().meets(&held()).err())),
+                ("shell", code(asked.require_brep("shell").err())),
+                ("shell", code(asked.require_brep("shell").err())),
+            ]
+        };
+        for (op, code) in codes(BackendError::Unsupported("a slanted rim".into())) {
+            assert_eq!(code, Some(ErrorCode::unsupported(op, "a slanted rim")), "{op}");
+        }
+        for (op, code) in codes(BackendError::Fault("no section".into())) {
+            assert_eq!(code, None, "{op}");
+        }
     }
 
     /// A kernel need not give its triangles ([`HeldBody::tessellate`]): the body's record is meshed

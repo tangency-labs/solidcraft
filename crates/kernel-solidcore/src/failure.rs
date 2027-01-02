@@ -84,6 +84,26 @@ pub(crate) fn remember(error: crate::KernelError, code: Option<ErrorCode>) -> cr
     error
 }
 
+/// The refusal of operation `op` in work held to the kernel `kernel`, which doesn't take it, with
+/// the code of the class `unsupported` ([`ErrorCode::unsupported`]).
+pub(crate) fn not_taken(op: &str, kernel: &str) -> crate::KernelError {
+    let refused = crate::KernelError::Refused { op: op.to_owned(), kernel: kernel.to_owned(), why: "does not take it".into() };
+    remember(refused, Some(ErrorCode::unsupported(op, op)))
+}
+
+/// The failure `e` of a call into the kernel that holds a body, made for operation `op`: what that
+/// kernel says it doesn't support keeps the code of the class `unsupported`, as an operation it
+/// doesn't take does ([`not_taken`]). Every such failure that is given on, not answered from the
+/// body's record instead, comes through here.
+pub(crate) fn of_held(op: &str, e: solidcraft_kernel_api::BackendError) -> crate::KernelError {
+    let unsupported = match e.kind() {
+        solidcraft_kernel_api::BackendError::Unsupported(what) => Some(ErrorCode::unsupported(op, what)),
+        _ => None,
+    };
+    let error = crate::KernelError::from(e);
+    if unsupported.is_some() { remember(error, unsupported) } else { error }
+}
+
 /// `error` kept with `code` ([`code_for`] then gives `code` for `error`): a code read before the
 /// application reworded the error and before more kernel calls failed after it, so the reworded
 /// error keeps the code of the failure it tells of. With no code, no error keeps one by

@@ -10,7 +10,7 @@ fn volumes(s: &Session) -> Vec<(String, f64)> {
 }
 
 /// The bytes of `doc` saved with `saved` as its model cache, stamped as another day's build's.
-pub(super) fn with_stale_model(
+pub(crate) fn with_stale_model(
     dir: &std::path::Path,
     name: &str,
     doc: &solidcraft_doc::Document,
