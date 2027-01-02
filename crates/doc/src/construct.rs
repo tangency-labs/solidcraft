@@ -2628,9 +2628,11 @@ pub(crate) fn source_bodies(ctx: &Ctx, refs: &[&GeoRef]) -> Vec<String> {
                 })
                 .map(|b| vec![b.definition_name().to_string()])
                 .unwrap_or_default(),
-            GeoRef::Vertex { .. } => {
-                point(ctx, g).ok().and_then(|p| vertex_body(ctx.st, p)).map(|b| vec![b.definition_name().to_string()]).unwrap_or_default()
-            }
+            GeoRef::Vertex { at, edges } => point(ctx, g)
+                .ok()
+                .and_then(|p| vertex_body(ctx.st, p, *at, edges.as_deref()))
+                .map(|b| vec![b.definition_name().to_string()])
+                .unwrap_or_default(),
             GeoRef::Snap { of, .. } => source_bodies(ctx, &[of]),
             GeoRef::Axis { feature } | GeoRef::ConstructPoint { feature } => {
                 ctx.st.construct.iter().find(|c| c.feature == feature.0).map(|c| c.bodies.clone()).unwrap_or_default()
@@ -2649,14 +2651,18 @@ pub(crate) fn source_bodies(ctx: &Ctx, refs: &[&GeoRef]) -> Vec<String> {
     out
 }
 
-/// The body with a vertex (an end of one of its edges) at `p`.
-fn vertex_body(st: &ModelState, p: Vec3) -> Option<&ModelBody> {
-    bodies(st).find(|b| {
+/// The body with a vertex (an end of one of its edges) at `p`. Where several bodies touch there, it
+/// is the one with the edges `names`, which the vertex picked at `at` was named by.
+fn vertex_body<'a>(st: &'a ModelState, p: Vec3, at: Vec3, names: Option<&[String]>) -> Option<&'a ModelBody> {
+    let mut here = bodies(st).filter(|b| {
         let tol = (b.body.size() * 1e-3).max(1e-3);
         b.body
             .edge_polylines(tol)
             .is_ok_and(|edges| edges.iter().flat_map(|e| [e.first(), e.last()]).flatten().any(|v| v.dist(p) <= 1e-6 * (1.0 + p.len())))
-    })
+    });
+    let first = here.next()?;
+    let named = |b: &ModelBody| names.is_some_and(|names| named_vertex_of(std::iter::once(b), at, names, point_tolerance).is_some());
+    if named(first) { Some(first) } else { here.find(|b| named(b)).or(Some(first)) }
 }
 
 pub(crate) fn resolve_axis(ctx: &Ctx, d: &AxisDef) -> Result<(Vec3, Vec3)> {
@@ -3060,7 +3066,8 @@ impl GeoRef {
     /// that body when it has one within the pick reach, and a face keeps the body where several
     /// bodies have a face of the name (#31340, #33219; an edge stores only its persistent name). A
     /// body with no face or edge at the point names none, so the pick is named as with no body
-    /// given (for edges, on the body with the nearest edge).
+    /// given (for edges, on the body with the nearest edge). A vertex is named by the edges that meet
+    /// there on that body, where it has a corner at the point.
     pub fn name_picks_on(&mut self, st: &ModelState, picked: Option<&str>) {
         match self {
             GeoRef::Face { at, name: name @ None, body } => {
@@ -3100,7 +3107,9 @@ impl GeoRef {
                 });
             }
             GeoRef::Vertex { at, edges: edges @ None } => {
-                for b in bodies(st) {
+                // The body picked on first: where bodies touch, others have a corner there too.
+                let on = picked.and_then(|p| bodies(st).find(|b| b.name == p));
+                for b in on.into_iter().chain(bodies(st)) {
                     let meet = edges_ending_at(b, *at, (b.body.size() * 1e-3).max(1e-3));
                     if meet.is_empty() {
                         continue;
