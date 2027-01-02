@@ -409,6 +409,7 @@ pub(crate) mod interference;
 pub(crate) mod joint_settings;
 pub(crate) mod joints;
 pub mod kept_body;
+mod keyway;
 mod libraries;
 mod library_copy;
 mod limit_warnings;
@@ -1251,6 +1252,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(parts::COMMANDS.iter());
     v.extend(pulleys::COMMANDS.iter());
     v.extend(shaft_spline::COMMANDS.iter());
+    v.extend(keyway::COMMANDS.iter());
     v.extend(bom::COMMANDS.iter());
     v.extend(assembly_stability::COMMANDS.iter());
     v.extend(mass_properties::COMMANDS.iter());

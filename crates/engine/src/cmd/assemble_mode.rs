@@ -58,6 +58,7 @@ const GEOMETRY: &[&str] = &[
     "gear",
     "pulley",
     "shaft_spline",
+    "keyway",
 ];
 
 /// The timeline commands that change what the features build: refused while Assemble mode is

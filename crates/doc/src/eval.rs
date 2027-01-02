@@ -37775,10 +37775,13 @@ fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &Mod
                     _ => *p = hit.pick_point(input, *p),
                 }
             }
-            // The face a Shaft Spline's teeth start from only says which end of the round face they start at:
-            // where it is gone (a chamfer picked as the start, then removed), the place saved for it still says.
+            // The face a Shaft Spline's teeth (a Keyway's keyseat) start from only says which end of the round face
+            // they start at: where it is gone (a chamfer picked as the start, then removed), the place saved for it
+            // still says.
             None if f.kind.spline_start_slot(k) => {
-                notes.push(format!("the face the teeth start from, `{n}`, was not found again: they start at the end nearest where it was"))
+                let keyway = matches!(f.kind, FeatureKind::Keyway { .. });
+                let (what, then) = if keyway { ("the keyseat starts", "it starts") } else { ("the teeth start", "they start") };
+                notes.push(format!("the face {what} from, `{n}`, was not found again: {then} at the end nearest where it was"))
             }
             // A deleted face is picked by its point as well. Where that finds no face either, nothing
             // is deleted: the feature asks for the face to be picked again (#14206).
@@ -43019,6 +43022,8 @@ mod edit_face;
 mod form_offset;
 #[path = "eval_frame.rs"]
 pub(crate) mod frame_member;
+#[path = "eval_keyway.rs"]
+mod keyway;
 #[path = "eval_living_hinge.rs"]
 pub mod living_hinge;
 #[path = "eval_loft_shape.rs"]
@@ -43031,6 +43036,7 @@ mod release;
 mod shaft_spline;
 #[path = "eval_solid_sweep.rs"]
 pub(crate) mod solid_sweep;
+pub use keyway::keyway_face_at;
 pub use shaft_spline::{shaft_radius_at, spline_start_at};
 #[path = "eval_edge_picks.rs"]
 mod edge_picks;
@@ -47172,6 +47178,7 @@ fn eval_feature_kind(
         }
         FeatureKind::Thread { .. } => thread::eval(doc, vals, f, st, warning),
         FeatureKind::ShaftSpline { .. } => shaft_spline::eval(vals, f, st, warning),
+        FeatureKind::Keyway { .. } => keyway::eval(vals, f, st, warning),
         FeatureKind::Shell { faces, thickness, body, direction, tangent_chain } => {
             let t = val(vals, thickness, Kind::Length)?;
             // No face opened (a closed hollow body) picks no body: the one there is, or the named one.
@@ -51229,13 +51236,21 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
             .collect());
     }
 
-    if let FeatureKind::ShaftSpline { shaft, shaft_start, bore, bore_start, .. } = kind {
-        // In the order the geometry walk gives the points: each round face, then the face its teeth start from.
+    // A Keyway picks its round faces as a Shaft Spline does; its bore has no start face.
+    let round_picks = match kind {
+        FeatureKind::ShaftSpline { shaft, shaft_start, bore, bore_start, .. } => {
+            Some([(shaft.as_ref(), shaft_start.as_ref(), false), (bore.as_ref(), bore_start.as_ref(), true)])
+        }
+        FeatureKind::Keyway { shaft, shaft_start, bore, .. } => Some([(shaft.as_ref(), shaft_start.as_ref(), false), (bore.as_ref(), None, true)]),
+        _ => None,
+    };
+    if let Some(picks) = round_picks {
+        // In the order the geometry walk gives the points: each round face, then the face its teeth (or keyseat)
+        // start from.
         let mut names = Vec::with_capacity(pts.len());
         let at = |st: &ModelState, p: &Vec3| crate::naming::face_names_at(st, std::slice::from_ref(p)).pop().unwrap_or_default();
-        for (pick, start, inside) in [(shaft, shaft_start, false), (bore, bore_start, true)] {
+        for (pick, start, inside) in picks {
             let scoped = pick
-                .as_ref()
                 .and_then(|pick| shaft_spline::seat_body(st, comp, pick.0, inside))
                 .map(|name| ModelState { bodies: st.bodies.only(|b| b.name == name), ..ModelState::default() });
             if let Some(pick) = pick {

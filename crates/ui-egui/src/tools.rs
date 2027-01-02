@@ -204,6 +204,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "keyway.insert",
+            reason: "it has no window yet: it is called with its parameters, from a script or an agent",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "scan.mesh",
             reason: "a script supplies the cloud, direction and edge limit to preview or create the mesh",
         })
