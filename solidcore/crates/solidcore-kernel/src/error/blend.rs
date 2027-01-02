@@ -5406,6 +5406,7 @@ mod tests {
             (KeepStop::RoundNotClosed, ErrorKind::NotFound),
             (KeepStop::RoundNotSewn, ErrorKind::Failed),
             (KeepStop::SheetOpeningInBand, ErrorKind::Unsupported),
+            (KeepStop::TaperNotContinued, ErrorKind::Unsupported),
         ] {
             rows.push((BlendFailure::KeptFeatureNotBuilt(stop), class));
         }

@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/tapered-pin-chamfer-0.79.0.sc` | SolidCraft | made for the test, not from anyone's model: a plate with a tapered pin near a chamfered edge, saved by SolidCraft 0.79.0 | MIT OR Apache-2.0 |

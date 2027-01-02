@@ -9,7 +9,7 @@
 //! then trims it in place:
 //!   1. the feature's walls are carried to the round: a cut's own wall faces, a boss's side
 //!      faces continued down from its footprint into the body (its footprint swept along the
-//!      face's normal; the walls must be upright to a planar face);
+//!      face's normal for upright walls, or with their exact common draft on a planar face);
 //!   2. each sheet face is sectioned by each wall (exactly by a planar wall, by a surface
 //!      intersection otherwise), the crease kept where it lies on both;
 //!   3. the sheet face is split along the creases and the pieces bounded by one feature's
@@ -156,7 +156,7 @@ use crate::intersect::curve_class::p1::CurveClassification;
 use crate::intersect::curve_class::p2::ResetOptions;
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO_SQRT};
+use crate::math::{Point3, Vec3, BIG_DOUBLE};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::knots::Side;
 use crate::primitive::primitive_creation::p1::PrimitiveCreation;
@@ -439,6 +439,216 @@ fn lean(k: &Kernel, b: &Brep, f: FaceId, up: Vec3) -> Result<f64> {
     Ok(most)
 }
 
+/// The common signed draft in radians, positive inward as the boss rises along `up`.
+/// This is an exact-wall test: planes have a constant normal, and cones and cylinders
+/// parallel to `up` have a constant semi-angle. No fit to sampled wall normals is used.
+/// The outward normal at one rim point only chooses the sign of that analytic angle.
+/// The walls' angles, and a cone's axis and `up`, may be `slack` radians apart: over the depth the
+/// walls are continued that is less than the length tolerance, as a read-in file's rounded numbers are.
+/// A planar control net is accepted by `plane_of`; an oblique cone, a free-form wall,
+/// mixed drafts, or a rim other than exact lines and circles is not a tapered extrusion.
+fn boss_taper(
+    k: &Kernel,
+    b: &mut Brep,
+    rim: &[EdgeId],
+    walls: &[FaceId],
+    curves: &[Curve],
+    up: Vec3,
+    slack: f64,
+) -> Result<Option<f64>> {
+    use crate::curve::curve::p2::CIRCLE_TYPE;
+    use crate::curve::curve::CurveKind;
+    use crate::surface::implicit::AnalyticSupport;
+
+    for curve in curves {
+        let exact = match curve.kind() {
+            CurveKind::Line(_) => true,
+            CurveKind::Ellipse(_) => curve.is_kind_of(CIRCLE_TYPE),
+            CurveKind::BSpline(net) => net.degree()? == 1 && net.number_control_points()? == 2,
+            _ => false,
+        };
+        if !exact {
+            return Ok(None);
+        }
+    }
+    let mut common: Option<f64> = None;
+    for (&e, &wall) in rim.iter().zip(walls) {
+        let surface =
+            face::p2::surface(b, wall)?.ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
+        let angle = match AnalyticSupport::of(surface) {
+            Some(AnalyticSupport::Cone {
+                placement,
+                semi_angle_deg,
+                ..
+            }) => {
+                if placement.z_axis().cross(up).length() > slack {
+                    return Ok(None);
+                }
+                semi_angle_deg.to_radians().abs()
+            }
+            Some(AnalyticSupport::Cylinder { placement, .. }) => {
+                if placement.z_axis().cross(up).length() > slack {
+                    return Ok(None);
+                }
+                0.0
+            }
+            _ => {
+                let Some(plane) = plane_of(k, surface)? else {
+                    return Ok(None);
+                };
+                let sine = plane.z.dot(up).abs();
+                if sine.is_nan() || sine >= 1.0 {
+                    return Ok(None);
+                }
+                crate::math::det::asin(sine)
+            }
+        };
+        let Some(eu) = edge::edgeuses(b, e, None, Some(EntityRef::Face(wall)))?
+            .into_iter()
+            .next()
+        else {
+            return Ok(None);
+        };
+        let t = edge::interval(b, e)?.mid();
+        let (_, outward) = chamfer_side::outward(k, b, eu, t)?;
+        let signed = if outward.dot(up) < 0.0 { -angle } else { angle };
+        // every wall against the one draft returned, so that differences do not add up
+        let draft = *common.get_or_insert(signed);
+        if !signed.is_finite() || (draft - signed).abs() > slack {
+            return Ok(None);
+        }
+    }
+    Ok(common)
+}
+
+/// How far `sheet` reaches from `at` along the unit `onward`, measured on a copy of it in a frame
+/// whose third axis is `onward`: a box along the world's axes would reach further for a body that
+/// is turned, and the walls of a boss would be continued past their apex.
+fn sheet_reach(k: &mut Kernel, sheet: &Brep, at: Point3, onward: Vec3) -> Result<f64> {
+    use crate::geom::axis2_placement::Axis2Placement;
+    use crate::topology::brep::{p2::ArenaNotifyState, p3::copy_brep, p5::transform};
+
+    let spare = if onward.x.abs() < 0.5 {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
+    let Some([_, x, y]) = crate::geom::affine_fit::frame(onward, spare) else {
+        return Err(invalid("a boss's walls are continued along no direction"));
+    };
+    let mut state = ArenaNotifyState::new(sheet);
+    let mut env = state.env(None);
+    let mut turned = copy_brep(
+        k,
+        &mut env,
+        sheet,
+        &loopuse::notify_ref,
+        None,
+        None,
+        true,
+        true,
+    )?;
+    let frame = Axis2Placement::new(at, x, y);
+    transform(k, &mut turned, &frame.invert(), None, false)?;
+    let reach = crate::query::brep::calculate_bounding_box(
+        k,
+        &turned,
+        crate::query::brep::BoundingBoxOptions::default(),
+    )?;
+    Ok(reach.max().z.max(0.0))
+}
+
+/// A shrinking section must retain every wall before any sweep is built. The same trimmed
+/// offsets as the tapered sweep supply the far section and its map back to the footprint.
+/// The radius of an arc that shrinks is checked first: offsets past its centre can otherwise be
+/// another circle, although the continued wall has already passed its apex. An arc that bends
+/// into the section grows instead, and has no apex there. A missing or reversed
+/// line in the far section likewise means a wall has closed inside the required depth.
+fn taper_section_survives(
+    k: &Kernel,
+    curves: &[Curve],
+    direction: Vec3,
+    depth: f64,
+    angle: f64,
+    tol: f64,
+) -> Result<bool> {
+    use crate::curve::composite_curve::{
+        CompositeCurve, OffsetCornerType, OffsetDirection, OffsetParams,
+    };
+    use crate::curve::curve::CurveKind;
+
+    if angle <= 0.0 {
+        return Ok(true);
+    }
+    let offset = depth * crate::math::det::tan(angle);
+    let owned = curves
+        .iter()
+        .map(|c| c.copy(k).map(Some))
+        .collect::<Result<Vec<_>>>()?;
+    let chained = crate::curve::curve::p4::fix_chain_curves_list(k, owned, tol, true)?.curves;
+    let normal = crate::curve::curve::p3::compute_crvs_normal(k, &chained)?;
+    let side = if normal.dot(direction) > 0.0 {
+        OffsetDirection::LeftHandSide
+    } else {
+        OffsetDirection::RightHandSide
+    };
+    let composite = CompositeCurve::with_curves(3, chained, true, None, None)?;
+    for segment in composite.segments() {
+        let CurveKind::Ellipse(circle) = segment.curve.kind() else {
+            continue;
+        };
+        if circle.radius() > offset + tol {
+            continue;
+        }
+        let ivl = segment.curve.natural_interval();
+        let v = segment.curve.evaluate(k, ivl.min(), 1, true, true)?;
+        let (Some(&start), Some(&along)) = (v.first(), v.get(1)) else {
+            return Ok(false);
+        };
+        let along = if segment.same_sense { along } else { -along };
+        // the arc turns with the section (and shrinks with it) where its centre is on the
+        // section's side of it
+        let inward = normal.cross(along);
+        if (circle.position().origin() - start).dot(inward) > 0.0 {
+            return Ok(false);
+        }
+    }
+    let far = composite.create_trimmed_offsets(
+        k,
+        side,
+        &OffsetParams {
+            xsect_tol_3d: tol,
+            approx_tol_3d: 0.001 * tol,
+            plane_normal: direction,
+            corner: OffsetCornerType::LinearExtension,
+            trim_results: true,
+            offset_distance: offset,
+            match_parameterization: false,
+        },
+    )?;
+    for (i, segment) in composite.segments().iter().enumerate() {
+        let pieces: Vec<_> = far
+            .iter()
+            .filter(|piece| {
+                piece
+                    .attribute
+                    .is_some_and(|map| !map.corner_offset && usize::try_from(map.curve) == Ok(i))
+            })
+            .collect();
+        let [piece] = pieces.as_slice() else {
+            return Ok(false);
+        };
+        if !matches!(segment.curve.kind(), CurveKind::Ellipse(_)) {
+            let a = segment.curve.ends(k)?;
+            let z = piece.curve.ends(k)?;
+            if (z.end - z.start).dot(a.end - a.start) <= tol * tol {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// For a prismatic hole (`fills == true`), the common unit direction along which all of `walls`
 /// run, oriented outward from the planar support face (`dir.dot(up) > 0`).
 ///
@@ -561,12 +771,8 @@ struct Feature {
     /// A boss whose walls are not upright: its own walls in the target, which the band
     /// reaches only where the round crosses one of them (nothing is continued from it).
     tilted_walls: Vec<FaceId>,
-    /// A boss whose walls lean past the length tolerance over the depth they are continued but
-    /// within the solvers' angular tolerance, the fork's test: where the band would refuse it as
-    /// leaning, its walls are continued straight down as the fork continues them (`depth` times
-    /// the lean off the walls' own continuation) rather than refused, until leaning walls are
-    /// continued along their own lean.
-    upright_by_angle: bool,
+    /// Its continuation follows an exact common draft, rather than the support's normal.
+    tapered: bool,
     /// A hole a concave round fills over: a point of the plane it opens in, that plane's
     /// normal out of the body, and the unit direction along which its walls continue out of that
     /// plane. For a tube and its bore's mouth, the plane the tube stands on (with its normal).
@@ -1553,6 +1759,44 @@ fn sweep_walls(
     Ok(made)
 }
 
+/// The exact draft continuation, built apart from the sheet just as `sweep_walls` is.
+fn sweep_tapered_walls(
+    k: &mut Kernel,
+    sheet: &mut Brep,
+    profile: &[Curve],
+    direction: Vec3,
+    distance: f64,
+    angle: f64,
+) -> Result<Vec<FaceId>> {
+    use crate::curve::composite_curve::OffsetCornerType;
+    use crate::sweep::api_brep::{create_taper_extrude_matching, EdgeMatching, TaperExtrude};
+
+    let refs: Vec<_> = profile.iter().map(Some).collect();
+    let mut walls = match create_taper_extrude_matching(
+        k,
+        &refs,
+        direction,
+        distance,
+        angle.to_degrees(),
+        0,
+        OffsetCornerType::CurveExtension,
+        EdgeMatching::Exact,
+    )? {
+        TaperExtrude::Solid(walls) => walls,
+        TaperExtrude::Refused(_) => return Err(not_built(KeepStop::TaperNotContinued)),
+    };
+    let faces = crate::topology::brep::p1::faces(&walls, None)?;
+    let editing = sheet.editing_enabled();
+    let copied =
+        crate::blend::feature_executive::copy_faces_carrying(k, &mut walls, &faces, sheet, true);
+    sheet.set_editing_enabled(editing);
+    let (made, all) = copied?;
+    if !all || made.len() != faces.len() {
+        return Err(not_built(KeepStop::WallsNotAllCopied));
+    }
+    Ok(made)
+}
+
 /// `DeleteFace(face, TRUE)`.
 fn delete(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<()> {
     with_kernel_callbacks(k, b, |k, b, env| {
@@ -1725,7 +1969,6 @@ impl FilletSession<'_> {
         let solvers = self.executive.solvers.clone();
 
         let mut tol = sheet_tol;
-        let mut ang_tol = EFF_ZERO_SQRT;
         // the faces the rounds roll on, and the blended edges: a loop holding one is the round's
         // own edge (a branch's saddle on a pipe), not a feature's footprint
         let mut supports: Vec<FaceId> = Vec::new();
@@ -1757,7 +2000,6 @@ impl FilletSession<'_> {
             };
             let base = self.objects.solver(id)?.base();
             tol = smos_max(tol, base.approx_tol_3d);
-            ang_tol = smos_max(ang_tol, base.ang_tol_rad);
             let eu = base.edgeuse(0)?.ok_or_else(|| null_defect(SOLVER_EDGE))?;
             blended_edges
                 .push(eu1::edge(self.objects.target, eu)?.ok_or_else(|| null_defect(SOLVER_EDGE))?);
@@ -1872,7 +2114,6 @@ impl FilletSession<'_> {
                 &blends,
                 &blended_edges,
                 tol,
-                ang_tol,
                 on_tol,
                 crease_tol,
             )
@@ -1900,7 +2141,6 @@ impl FilletSession<'_> {
         blends: &BTreeMap<FaceId, EdgeId>,
         blended_edges: &[EdgeId],
         tol: f64,
-        ang_tol: f64,
         on_tol: f64,
         crease_tol: f64,
     ) -> Result<bool> {
@@ -2147,7 +2387,7 @@ impl FilletSession<'_> {
                     walls,
                     creases: Vec::new(),
                     tilted_walls: Vec::new(),
-                    upright_by_angle: false,
+                    tapered: false,
                     opens,
                     mouth: false,
                 });
@@ -2177,7 +2417,7 @@ impl FilletSession<'_> {
                     walls: Vec::new(),
                     creases: Vec::new(),
                     tilted_walls: walls,
-                    upright_by_angle: false,
+                    tapered: false,
                     opens: None,
                     mouth: false,
                 });
@@ -2223,7 +2463,35 @@ impl FilletSession<'_> {
             let is_upright = fills || leans_within(most, depth, tol);
             // leaning walls: the footprint is swept all the same, to find whether the band
             // takes the ground under it; the walls themselves are judged after
-            let leaning = if is_upright { Vec::new() } else { walls };
+            let taper = if is_upright {
+                None
+            } else {
+                boss_taper(
+                    k,
+                    self.objects.target,
+                    &rim,
+                    &rim_walls,
+                    &rim_curves,
+                    up,
+                    tol / depth,
+                )?
+            };
+            // The straight path keeps its original extent. A drafted continuation needs only
+            // to pass the sheet: adding its whole diagonal can consume a shrinking footprint
+            // even though the band lies well before its apex.
+            let taper = match taper {
+                Some(angle) => {
+                    let reach = sheet_reach(k, sheet, at, onward)? + 10.0 * tol;
+                    taper_section_survives(k, &rim_curves, onward, reach, -angle, tol)?
+                        .then_some((angle, reach))
+                }
+                None => None,
+            };
+            let leaning = if is_upright || taper.is_some() {
+                Vec::new()
+            } else {
+                walls
+            };
             // Each rim curve swept in two halves: every continued wall a patch whose crease
             // with the round runs from one of its sides to the other (a closed rim swept
             // whole is a tube, which its crease would go round).
@@ -2244,7 +2512,12 @@ impl FilletSession<'_> {
             }
             // Not the fork's (#2404): the walls are swept in a body of their own and
             // copied into the sheet with their own topology (`sweep_walls`).
-            let swept = sweep_walls(k, sheet, profile, onward, depth)?;
+            let swept = match taper {
+                None => sweep_walls(k, sheet, profile, onward, depth)?,
+                Some((angle, reach)) => {
+                    sweep_tapered_walls(k, sheet, &profile, onward, reach, -angle)?
+                }
+            };
             features.push(Feature {
                 support,
                 ground,
@@ -2256,7 +2529,7 @@ impl FilletSession<'_> {
                 walls: swept,
                 creases: Vec::new(),
                 tilted_walls: leaning,
-                upright_by_angle: most <= ang_tol,
+                tapered: taper.is_some(),
                 opens: fills.then_some(stands_on.unwrap_or((at, up, onward))),
                 mouth: stands_on.is_some(),
             });
@@ -2451,7 +2724,7 @@ impl FilletSession<'_> {
             // ground under its footprint (the walls continued straight down meet the round) it
             // is refused; clear of the band it is refused only if the round crosses one of its
             // own walls, a crease piece lying in both faces.
-            if !feature.tilted_walls.is_empty() && !feature.upright_by_angle {
+            if !feature.tilted_walls.is_empty() {
                 let on_curved_face = feature.on_curved_face;
                 let refuse = |this: &mut Self| {
                     if on_curved_face {
@@ -2499,6 +2772,25 @@ impl FilletSession<'_> {
             }
         }
         drop((sheet_copy, target_copy, sheet_copy_cache, target_copy_cache));
+        // A widening continuation can run out through a rail or another sheet face. An open
+        // crease cannot bound the patch removed from the round. Do not accept a partial pin.
+        for feature in features.iter().filter(|f| f.tapered) {
+            if feature.creases.is_empty() {
+                continue;
+            }
+            let owned = feature
+                .creases
+                .iter()
+                .map(|curve| curve.copy(k).map(Some))
+                .collect::<Result<Vec<_>>>()?;
+            let chains = crate::curve::curve::p4::fix_chain_curves_list(k, owned, on_tol, true)?;
+            if chains.chain_starts.len() != 1
+                || ends_in_the_open(k, sheet, &[], &feature.creases, on_tol)?
+            {
+                self.note_keep_refusal(FilletErrorType::BadMerge, NOT_CLOSED);
+                return Err(not_built(KeepStop::RoundNotClosed));
+            }
+        }
         // not the fork's: a tube that runs into the other wall, cut by its outside alone, can stand
         // under a round that goes on over its top. Its creases end there, at the rim of the top,
         // and part nothing. A caller that opens the bores itself has the round without the tube.
@@ -2837,6 +3129,98 @@ mod lean_tests {
             .collect();
         let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
         create_taper_extrude(k, &refs, h, deg, 3, false).unwrap()
+    }
+
+    #[test]
+    fn uniform_draft_is_read_from_all_four_walls_without_an_angular_cutoff() {
+        let mut k = Kernel::new(&KernelOptions::default());
+        for degrees in [-45.0_f64, -4.0, 4.0, 19.0, 30.0, 45.0] {
+            let mut body = drafted_block(&mut k, 5.0, degrees);
+            let mut footprint = None;
+            for support in body.faces().ids() {
+                let rim = face::p4::edges(&body, support, None, false, None).unwrap();
+                let on_base = !rim.is_empty()
+                    && rim.iter().all(|&e| {
+                        let curve = edge_curve(&k, &body, e).unwrap();
+                        let ends = curve.ends(&k).unwrap();
+                        ends.start.z.abs() < 1e-9 && ends.end.z.abs() < 1e-9
+                    });
+                if on_base {
+                    footprint = Some((support, rim));
+                    break;
+                }
+            }
+            let (support, rim) = footprint.unwrap();
+            let mut walls = Vec::new();
+            let mut curves = Vec::new();
+            for &e in &rim {
+                walls.push(
+                    edge::faces(&body, e, None)
+                        .unwrap()
+                        .into_iter()
+                        .find(|&f| f != support)
+                        .unwrap(),
+                );
+                curves.push(edge_curve(&k, &body, e).unwrap());
+            }
+            let draft = boss_taper(&k, &mut body, &rim, &walls, &curves, Vec3::Z, 1e-12)
+                .unwrap()
+                .unwrap();
+            assert!((draft - degrees.to_radians()).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn a_shrinking_footprint_is_checked_before_it_can_lose_an_arc_or_a_side() {
+        let k = Kernel::new(&KernelOptions::default());
+        let circle = Curve::from(
+            crate::primitive::api_curves::create_analytic_circle(&k, Point3::ZERO, 0.5).unwrap(),
+        );
+        let profile = [circle];
+        let angle = 4.0_f64.to_radians();
+        assert!(taper_section_survives(&k, &profile, -Vec3::Z, 2.0, angle, 1e-5).unwrap());
+        // The apex is 0.5 / tan(4°) = 7.1503 below the rim. An 8-long sweep
+        // must not quietly become a cone that ends short of the blend sheet.
+        assert!(!taper_section_survives(&k, &profile, -Vec3::Z, 8.0, angle, 1e-5).unwrap());
+        let points = [
+            Point3::new(-0.5, -0.5, 0.0),
+            Point3::new(0.5, -0.5, 0.0),
+            Point3::new(0.5, 0.5, 0.0),
+            Point3::new(-0.5, 0.5, 0.0),
+        ];
+        let square: Vec<_> = points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .take(4)
+            .map(|(&a, &b)| Curve::from(create_line_segment(a, b).unwrap()))
+            .collect();
+        assert!(taper_section_survives(&k, &square, -Vec3::Z, 2.0, angle, 1e-5).unwrap());
+        assert!(!taper_section_survives(&k, &square, -Vec3::Z, 8.0, angle, 1e-5).unwrap());
+        // The same square with a half circle of radius 0.05 cut into its bottom side. At an
+        // inset of 2 tan(4°) = 0.14 that arc has grown to 0.19: it has no apex.
+        let mut notch = Curve::from(
+            crate::primitive::api_curves::create_analytic_circle(
+                &k,
+                Point3::new(0.0, -0.5, 0.0),
+                0.05,
+            )
+            .unwrap(),
+        );
+        let whole = notch.natural_interval();
+        let mut upper =
+            crate::geom::extent1d::Extent1d::from_min_max(whole.min(), whole.evaluate(0.5));
+        notch.trim(&k, &mut upper, TrimMode::Notify).unwrap();
+        let line = |a: Point3, b: Point3| Curve::from(create_line_segment(a, b).unwrap());
+        let [p, q, r, s] = points;
+        let notched = [
+            line(p, Point3::new(-0.05, -0.5, 0.0)),
+            notch,
+            line(Point3::new(0.05, -0.5, 0.0), q),
+            line(q, r),
+            line(r, s),
+            line(s, p),
+        ];
+        assert!(taper_section_survives(&k, &notched, -Vec3::Z, 2.0, angle, 1e-5).unwrap());
     }
 
     #[test]
