@@ -1231,6 +1231,8 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
         && !t.dims.is_empty()
         && source.is_none()
         && ui.ctx().memory(|m| m.focused().is_none())
+        // A save hands the keyboard back to the box it took it from.
+        && !crate::ui_kit::typed_left(ui.ctx())
         && !egui::Popup::is_any_open(ui.ctx())
         && !crate::ui_kit::Menu::any_open(ui.ctx())
         && app.viewport.context_menu.is_none()
@@ -1302,6 +1304,7 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
                             t.square = true;
                         }
                     }
+                    crate::ui_kit::note_typed_expression(&r, &b.value);
                     // Leaving a cleared box returns it to following the cursor, except for a
                     // construction Length where empty means infinite (#17052, #28157).
                     if r.lost_focus() && b.locked && b.value.trim().is_empty() && !(construction && b.label == "Length") {

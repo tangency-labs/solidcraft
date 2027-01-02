@@ -89,10 +89,62 @@ fn imports_the_block(bytes: &[u8], file: &str) {
         }
         let v = solidcraft_kernel::measure(&sf.import.bodies[0].body).unwrap().volume;
         assert!((v - 6000.0).abs() < 1e-6, "{file} ({reader:?}): volume {v}");
-        // A Rhino object keeps its name; FreeCAD's object label does not come through cadmpeg, so
-        // the body is named after the file.
+        // A Rhino object keeps its name, a FreeCAD object its label.
         let stem = file.rsplit_once('.').unwrap().0;
         assert!(["Block", stem].contains(&sf.body_names[0].as_str()), "{file} ({reader:?}): {:?}", sf.body_names);
+        assert_eq!(sf.body_names, ["Block"], "{file} ({reader:?})");
+    }
+}
+
+/// The bodies of a FreeCAD file are named after their objects' labels by both readers, with names
+/// chosen automatically or by the solid: "Bracket" is a PartDesign Body whose internal name is
+/// "Body" (#16160). Named by product they take the file's name, as the file is one product.
+#[test]
+fn freecad_bodies_take_their_labels_not_the_files_name() {
+    use crate::StepNames::{Auto, Product, Solid};
+    for reader in READERS {
+        let named = |names| {
+            let mut got = crate::step_import_feature_read(BASED_FCSTD, "dir/two parts.FCStd", names, reader).unwrap().body_names;
+            got.sort();
+            got
+        };
+        for names in [Auto, Solid] {
+            assert_eq!(named(names), ["Bar", "Blank", "Bracket", "Stock"], "{reader:?} {names:?}");
+        }
+        assert_eq!(named(Product), ["two parts"; 4], "{reader:?}");
+    }
+}
+
+/// A label's accents and escaped characters come through both readers; a body whose object has a
+/// blank label is named after the file, as before.
+#[test]
+fn a_freecad_label_keeps_its_letters_and_a_blank_one_gives_the_files_name() {
+    use std::io::{Cursor, Read, Write};
+    // The box again, its object's label (the last in the file, after the document's own) `label`.
+    let relabelled = |label: &str| {
+        let mut files = zip::ZipArchive::new(Cursor::new(BLOCK_FCSTD)).unwrap();
+        let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for i in 0..files.len() {
+            let mut f = files.by_index(i).unwrap();
+            let (name, mut bytes) = (f.name().unwrap().to_string(), Vec::new());
+            f.read_to_end(&mut bytes).unwrap();
+            if name == "Document.xml" {
+                let xml = String::from_utf8(bytes).unwrap();
+                let at = xml.rfind("name=\"Label\"").unwrap();
+                let (before, after) = xml.split_at(at);
+                assert!(after.contains("<String value=\"Block\"/>"));
+                bytes = format!("{before}{}", after.replacen("value=\"Block\"", &format!("value=\"{label}\""), 1)).into_bytes();
+            }
+            out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            out.write_all(&bytes).unwrap();
+        }
+        out.finish().unwrap().into_inner()
+    };
+    for reader in READERS {
+        assert_eq!(read(&relabelled("H\u{fc}lse &amp; \u{d8}8's"), "dir/part.FCStd", reader).body_names, ["H\u{fc}lse & \u{d8}8's"], "{reader:?}");
+        // FreeCAD's stock label, which its tree shows for the part, is a label like any other.
+        assert_eq!(read(&relabelled("Body"), "dir/part.FCStd", reader).body_names, ["Body"], "{reader:?}");
+        assert_eq!(read(&relabelled(" "), "dir/part.FCStd", reader).body_names, ["part"], "{reader:?}");
     }
 }
 
@@ -723,13 +775,17 @@ fn freecad_features_rebuild_on_a_base_feature() {
 
 /// A history that cannot be rebuilt says every feature type that stops it, each with its
 /// features, not only the first: here two types that are not rebuilt, and then a pad with no
-/// profile before one of them, which stops the rebuild first.
+/// profile before one of them, which stops the rebuild first. The types are those the file gives
+/// its objects (#45577).
 #[test]
 fn every_feature_type_that_is_not_rebuilt_is_named() {
     let feature = |name: &str, kind: &str| {
         let id = format!("fcstd:design:feature#{name}");
         serde_json::json!({"id": id, "name": name, "definition": {"operation": {"kind": kind, "value": {}}}})
     };
+    let shelled = convert::history("shelled.FCStd", SHELLED_FCSTD).unwrap();
+    let e = design::rebuild(&shelled, "shelled.FCStd").err().unwrap();
+    assert_eq!(e, "Shell: FreeCAD PartDesign::Thickness (shell) is not rebuilt yet");
     let bracket = convert::history("bracket.FCStd", BRACKET_FCSTD).unwrap();
     let mut history = bracket.clone();
     for (name, kind, tag) in [
@@ -802,7 +858,7 @@ fn a_base_feature_that_cannot_start_a_body_is_refused_with_why() {
     let d = design::rebuild(&retyped("Blank"), "based.FCStd").unwrap();
     assert_eq!(d.warnings, ["Blank: hidden in FreeCAD, where a body starts from a copy of it; left out"]);
     let e = design::rebuild(&retyped("Bar"), "based.FCStd").err().unwrap();
-    assert_eq!(e, "Bar: FreeCAD feature (stored) is not rebuilt yet");
+    assert_eq!(e, "Bar: FreeCAD Part::Box (stored) is not rebuilt yet");
     // A copy that starts another body, for which the file stores no shape.
     let mut history = based;
     history.features.push(copy("Lone"));
@@ -2248,6 +2304,56 @@ fn a_face_only_the_step_route_can_hold_is_left_out_with_a_warning() {
 fn a_freecad_parts_colours_come_in_without_step() {
     for listed in [&PAINTED_BOX, &COLOURED_PARTS] {
         assert_eq!(read_differences(listed, crate::StepReader::Cadmpeg), Vec::<String>::new());
+    }
+}
+
+/// `fcstd` with one more property on `object`'s view provider: an empty list `name`, as FreeCAD
+/// writes one (`file=""`).
+fn with_empty_list(fcstd: &[u8], object: &str, name: &str, kind: &str) -> Vec<u8> {
+    use std::io::{Read as _, Write as _};
+    let mut source = zip::ZipArchive::new(std::io::Cursor::new(fcstd)).unwrap();
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for i in 0..source.len() {
+        let mut entry = source.by_index(i).unwrap();
+        if entry.name().unwrap() != "GuiDocument.xml" {
+            out.raw_copy_file(entry).unwrap();
+            continue;
+        }
+        let mut xml = String::new();
+        entry.read_to_string(&mut xml).unwrap();
+        let provider = xml.find(&format!("<ViewProvider name=\"{object}\"")).unwrap();
+        let open = provider + xml[provider..].find("<Properties Count=\"").unwrap() + "<Properties Count=\"".len();
+        let quote = open + xml[open..].find('"').unwrap();
+        let end = quote + xml[quote..].find('>').unwrap() + 1;
+        let count: usize = xml[open..quote].parse().unwrap();
+        let property = format!("<Property name=\"{name}\" type=\"App::Property{kind}\"><{kind} file=\"\"/></Property>");
+        xml.insert_str(end, &property);
+        xml.replace_range(open..quote, &(count + 1).to_string());
+        out.start_file("GuiDocument.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(xml.as_bytes()).unwrap();
+    }
+    out.finish().unwrap().into_inner()
+}
+
+/// #45392: an empty colour or material list says an object has no colours of its own. It costs no
+/// other object its colours, and shows nothing FreeCAD hides.
+#[test]
+fn an_empty_colour_list_changes_nothing() {
+    // Each on an object that has no list of that name: a view provider has one of each.
+    for (file, bytes, object, name, kind) in [
+        ("painted_box.FCStd", PAINTED_BOX.bytes, "Moved", "DiffuseColor", "ColorList"),
+        ("painted_box.FCStd", PAINTED_BOX.bytes, "Moved", "LineColorArray", "ColorList"),
+        ("painted_box.FCStd", PAINTED_BOX.bytes, "Moved", "PointColorArray", "ColorList"),
+        ("based.FCStd", BASED_FCSTD, "Bar", "DiffuseColor", "ColorList"),
+        ("based.FCStd", BASED_FCSTD, "Origin", "ShapeAppearance", "MaterialList"),
+    ] {
+        let empty = with_empty_list(bytes, object, name, kind);
+        let records = |b: &[u8]| {
+            let read = native_cad_records(b, file).unwrap();
+            format!("{:?} {:?}", read.records, read.warnings)
+        };
+        assert_eq!(records(&empty), records(bytes), "{file}: {name}");
+        assert_eq!(native_cad_to_step(&empty, file).unwrap(), native_cad_to_step(bytes, file).unwrap(), "{file}: {name}");
     }
 }
 

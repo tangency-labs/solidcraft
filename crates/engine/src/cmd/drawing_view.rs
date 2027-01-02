@@ -346,6 +346,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "scale?: \"paper:model\" (default twice the parent's); ",
             "place?: {at: [x, y]} (default right of the parent, a gap past its boundary) → {view, sheet, scale: {text, factor, fitted}, boundary_mm, letter, outside?}. A detail view: the parent's region drawn again at its own scale, its lines cut to the region, labelled DETAIL and its letter; ",
             "the parent shows the region's outline, thin, and the letter beside it. Its parent's settings except its scale; ",
+            "of a flat pattern view it shows that region of the flat, its bend lines too, and the bend notes that lie wholly inside; ",
             "a view made from it, and a shaded one, are not supported yet. One undo step; ",
             "no model is evaluated.",
         )),
@@ -605,7 +606,7 @@ pub(super) fn check_drawn<'a>(
 ) -> Result<()> {
     let mut references = references.into_iter().peekable();
     if references.peek().is_some()
-        && let Some(why) = record.view(view).and_then(crate::drawing_view::no_model_edges)
+        && let Some(why) = crate::drawing_view::no_model_edges(record, view)
     {
         return Err(bad(cmd, why));
     }
@@ -616,11 +617,12 @@ pub(super) fn check_drawn<'a>(
 }
 
 /// Why view `view` of `record` doesn't draw the first body of `references` it leaves out, in words
-/// ([`left_out_named`]); nothing when it draws them all, or for a view that can't be resolved, which its own
+/// ([`NamedBodies`]); nothing when it draws them all, or for a view that can't be resolved, which its own
 /// reply reports. The view is resolved once, however many references there are.
 fn not_drawn<'a>(s: &Session, record: &Drawing, view: u64, references: impl IntoIterator<Item = Reference<'a>>) -> Option<String> {
     let resolved = crate::drawing_view::drawn_view(s, record, view).ok()?;
-    let left = references.into_iter().find_map(|r| crate::drawing_view::left_out_named(s, &resolved, r.path(), r.body()))?;
+    let bodies = crate::drawing_view::NamedBodies::new(s, &resolved);
+    let left = references.into_iter().find_map(|r| bodies.left_out(r.path(), r.body()))?;
     Some(match left {
         LeftOut::Hidden { by, set_by } => format!("its hide leaves out occurrence path {by:?}{}", set_on(set_by)),
         LeftOut::NotChosen { set_by } => format!("its source draws only the occurrences it chose{}", set_on(set_by)),

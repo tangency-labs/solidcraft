@@ -5238,6 +5238,50 @@ fn cylinder_emboss_accepts_a_pick_on_either_half_of_the_wall() {
     }
 }
 
+/// A sketch on a plane tangent to a cylinder's outside wall that faces into the cylinder is
+/// refused with what is wrong and what to do, and leaves the design as it was. The cure the
+/// refusal names builds: the same sketch redefined onto the same plane with `flip: "y"` (Redefine
+/// Sketch Plane's Flip set to Horizontal) wraps. A wall of radius 20, a rectangle 8 round it and
+/// 10 along it, 1 deep: 8 × 10 × (21² - 20²) / 40 = 82 raised, 8 × 10 × (20² - 19²) / 40 = 78 sunk.
+/// A sketch that faces inwards because it is flipped already, on the plane on the other side, is
+/// refused again with the same flip, and builds with `flip: false` (Flip set to None).
+#[test]
+fn cylinder_emboss_of_a_sketch_facing_into_the_cylinder_says_how_to_flip_it() {
+    // Offset from XZ by -20 the plane touches the wall and faces the axis; by +20 it faces outwards,
+    // and a sketch flipped on it faces the axis.
+    let cases = [("-20", None, 20, json!("y")), ("20", Some("y"), -20, json!(false))];
+    for ((offset, flipped, y, cure), (mode, change)) in cases.iter().flat_map(|c| [(c, ("emboss", 82.0)), (c, ("deboss", -78.0))]) {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius":20,"height":40,"base":[0,0,-40],"body_name":"Wall"}));
+        run(&mut s, "construct.plane.offset", json!({"base":"XZ","offset":offset,"name":"P"}));
+        let mut sketch = json!({"plane":"P","name":"Label"});
+        if let Some(flip) = flipped {
+            sketch["flip"] = json!(flip);
+        }
+        run(&mut s, "sketch.create", sketch);
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-4,15],"p1":[4,25]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let emboss = json!({"sketch":"Label","depth":"1 mm","mode":mode,"targets":["Wall"],"face":[0,y,-20]});
+        let before = body_volume(&s, "Wall");
+        let saved = s.doc.to_json();
+        let error = s.execute("solid.emboss", &emboss).unwrap_err().to_string();
+        let want = "cylinder emboss: the sketch faces into the cylinder: its plane is tangent to the outside wall and is seen from inside it; flip the sketch so that it faces outwards (Redefine Sketch Plane onto the same plane, with Flip set to Horizontal or Vertical, or to None if the sketch is already flipped)";
+        assert!(error.contains(want), "{offset} {mode}: {error}");
+        assert_eq!(s.doc.to_json(), saved, "{offset} {mode}");
+        assert_eq!(body_volume(&s, "Wall"), before, "{offset} {mode}");
+        if let Some(flip) = flipped {
+            run(&mut s, "sketch.redefine", json!({"sketch":"Label","plane":"P","flip":flip}));
+            let again = s.execute("solid.emboss", &emboss).unwrap_err().to_string();
+            assert!(again.contains(want), "{mode}, flipped the same way again: {again}");
+        }
+        run(&mut s, "sketch.redefine", json!({"sketch":"Label","plane":"P","flip":cure}));
+        run(&mut s, "solid.emboss", emboss);
+        let got = body_volume(&s, "Wall") - before;
+        assert!((got - change).abs() < 1e-6, "{offset} {mode}: {got} vs {change}");
+        assert_eq!(s.model.state().body("Wall").unwrap().body.shell_count(), 1, "{offset} {mode}");
+    }
+}
+
 /// #20386: on a wrap the offset along the sketch's x slides the profile round the wall by that
 /// arc length, and the one along its y slides it along the axis.
 #[test]
@@ -10473,6 +10517,87 @@ fn an_emboss_enclosed_by_a_cylinder_warns_without_refusing() {
     assert!(reply["warning"].as_str().is_some_and(|w| w.contains("emboss changed nothing")), "{reply}");
     let expected = std::f64::consts::PI * 100.0 * 100.0 * 300.0;
     assert!(rel(volume(&mut s), expected) < 1e-9);
+}
+
+/// A Deboss with no Target Face is sunk from its sketch's plane. Where the sketch lies inside the
+/// material the cut reaches no face: it is a closed cavity that nothing shows, and it used to be
+/// made with no warning. It now says so, as a Cut does, with what it took. A 10 x 10 profile sunk
+/// 2 mm from z = 10 in a 40 x 40 x 20 block takes 200 mm³ and leaves 32000 - 200, in two shells.
+/// With the top face as the Target Face the same sketch sinks a recess from that face, and so
+/// does a sketch on the top face with no face picked: each takes the same 200 mm³, is open, and
+/// is not warned of.
+#[test]
+fn a_deboss_closed_inside_the_body_says_so() {
+    let sunk = |offset: i32, face: Option<[i32; 3]>| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 20, "body_name": "Block"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": offset, "name": "Mark"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [20, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut deboss = json!({"sketch": "Mark", "depth": 2, "mode": "deboss", "targets": ["Block"]});
+        if let Some(face) = face {
+            deboss["face"] = json!(face);
+        }
+        let reply = run(&mut s, "solid.emboss", deboss);
+        assert!(rel(volume(&mut s), 32000.0 - 200.0) < 1e-9, "offset {offset}, face {face:?}: {}", volume(&mut s));
+        (reply["warning"].clone(), s.model.state().body("Block").unwrap().body.shell_count())
+    };
+    let (warning, shells) = sunk(10, None);
+    assert_eq!(shells, 2, "the cut is closed inside the block");
+    assert_eq!(
+        warning,
+        "the deboss leaves a closed cavity inside `Block` that opens on no face, taking 200 mm³: its sketch lies inside the material \
+         (draw the sketch on the face, or pick a Target Face to sink it from)"
+    );
+    for (offset, face) in [(10, Some([15, 15, 20])), (20, None)] {
+        let (warning, shells) = sunk(offset, face);
+        assert!(warning.is_null() && shells == 1, "offset {offset}, face {face:?}: {warning}, {shells} shells");
+    }
+}
+
+/// The warning of a Deboss closed inside the body ends when a later cut opens the cavity, as a
+/// Cut's does, and is back when that cut is suppressed. A bore of radius 2 from the top of the
+/// block down to z = 9 reaches the cavity between z = 8 and z = 10.
+#[test]
+fn a_deboss_closed_cavity_warning_ends_when_a_later_cut_opens_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 20, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "Mark"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [20, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.emboss", json!({"sketch": "Mark", "depth": 2, "mode": "deboss", "targets": ["Block"], "name": "Sunk"}));
+    let id = s.doc.features.iter().find(|f| f.name == "Sunk").unwrap().id;
+    let warning = |s: &Session| s.model.result(id).unwrap().warning.clone();
+    let sealed = warning(&s);
+    assert!(sealed.as_deref().is_some_and(|w| w.starts_with("the deboss leaves a closed cavity inside `Block`")), "{sealed:?}");
+    let bore = json!({"base": [15, 15, 9], "axis": [0, 0, 1], "radius": 2, "height": 20, "operation": "cut", "targets": ["Block"], "name": "Bore"});
+    run(&mut s, "solid.cylinder", bore);
+    assert_eq!(s.model.state().body("Block").unwrap().body.shell_count(), 1, "the bore opens the cavity");
+    assert_eq!(warning(&s), None);
+    run(&mut s, "timeline.suppress", json!({"feature": "Bore", "suppressed": true}));
+    assert_eq!(warning(&s), sealed, "the bore is suppressed");
+}
+
+/// A Deboss that leaves closed cavities and cuts the body in two gives no figure of what it took:
+/// the piece that keeps the body's name is not all that is left of it. Two 10 x 10 x 20 blocks
+/// stand 10 apart, joined by a 2 x 2 bridge; one profile cuts the bridge, one lies in each block.
+#[test]
+fn a_deboss_closed_inside_a_body_it_cuts_in_two_gives_no_volume() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 20, "body_name": "Pair"}));
+    for (corner, size) in [([20, 0, 0], [10, 10, 20]), ([10, 4, 8], [10, 2, 2])] {
+        let part = json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "join", "targets": ["Pair"]});
+        run(&mut s, "solid.box", part);
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 11, "name": "Mark"}));
+    for (p0, p1) in [([14, 3], [16, 7]), ([3, 3], [7, 7]), ([23, 3], [27, 7])] {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let reply = run(&mut s, "solid.emboss", json!({"sketch": "Mark", "depth": 4, "mode": "deboss", "targets": ["Pair"]}));
+    assert_eq!(s.model.state().bodies.len(), 2, "the bridge is cut");
+    let warning = reply["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("closed cavity inside `Pair` that opens on no face: its sketch lies inside the material"), "{reply}");
 }
 
 #[test]
