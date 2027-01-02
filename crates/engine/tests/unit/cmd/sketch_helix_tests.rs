@@ -195,10 +195,9 @@ fn a_plane_along_a_helix_of_many_turns_is_placed_halfway_along_it() {
     assert!(n.x.abs() < 1e-3 && (n.z.abs() - rise).abs() < 1e-3, "{p:?}");
 }
 
-/// The same at other points of 10 turns, its ends included, and on 124 turns, the most the command
-/// takes (one point: the length's proof takes seconds there). The helix climbs evenly, so a
-/// fraction `t` of its length is `t` of its turns and of its rise; clockwise looking along its
-/// climb is right-handed about it.
+/// The same at other points of 10 turns, its ends included, and on 124 turns (one point: the
+/// length's proof takes seconds there). The helix climbs evenly, so a fraction `t` of its length
+/// is `t` of its turns and of its rise; clockwise looking along its climb is right-handed about it.
 #[test]
 fn a_plane_anywhere_along_a_long_helix_stands_square_to_it() {
     let tau = 2.0 * std::f64::consts::PI;
@@ -221,6 +220,27 @@ fn a_plane_anywhere_along_a_long_helix_stands_square_to_it() {
             let square = p.normal().dot(along).abs() / along.len();
             assert!((square - 1.0).abs() < 1e-6, "{turns} turns, t {t}: {p:?}");
         }
+    }
+}
+
+/// A lead screw (#46230): 700 mm at a 5 mm pitch is 140 turns, by the pitch or by the turns.
+#[test]
+fn a_long_lead_screw_winds_its_whole_length() {
+    for p in [json!({"face": [8, 0, 350], "input": "pitch", "pitch": 5}), json!({"face": [8, 0, 350], "turns": 140})] {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 700, "name": "Screw"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        let r = run(&mut s, "sketch.helix", p);
+        for (key, want) in [("turns", 140.0), ("pitch", 5.0), ("height", 700.0)] {
+            assert!((r[key].as_f64().unwrap() - want).abs() < 1e-9, "{key}: {r}");
+        }
+        // Within a millionth of the helix's largest size, 700 mm.
+        for (k, p) in helix_points(&s, &r, 3001).iter().enumerate() {
+            assert!((p.x.det_hypot(p.y) - 8.0).abs() < 7e-4, "{k}: {p:?}");
+        }
+        let past = json!({"face": [8, 0, 350], "turns": 251});
+        let e = s.execute("sketch.helix", &past).unwrap_err().to_string();
+        assert!(e.contains("at most 250"), "{e}");
     }
 }
 

@@ -254,6 +254,12 @@ pub fn create_arc(
     )
 }
 
+/// The most turns [`create_helix`] takes. Upstream's 124.25 was the turns its fitter's 994 spans
+/// could start with, at 8 spans a turn. [`BSplineCurve::create_helix_segment`] refines past that
+/// cap (#30906), so this bounds the size of the curve instead: about 14,000 spans at a tolerance
+/// of a millionth of the radius.
+pub const HELIX_MAX_TURNS: f64 = 250.0;
+
 /// The inputs of [`create_helix`] (`SmApiCreateHelix`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HelixParams {
@@ -266,7 +272,7 @@ pub struct HelixParams {
     pub radius_start: f64,
     /// Radius at `height`, in `[1e-7, 1e18]`.
     pub radius_end: f64,
-    /// Number of 360-degree turns, in `[1e-7, 124.25]`.
+    /// Number of 360-degree turns, in `[1e-7, `[`HELIX_MAX_TURNS`]`]`.
     pub num_turns: f64,
     /// Right-handed (`TRUE`) or left-handed winding.
     pub right_handed: bool,
@@ -302,8 +308,6 @@ pub fn create_helix(params: &HelixParams) -> Result<BSplineCurve> {
     let min_turns = 1.0e-7; // fitter requires NumTurns >= NL_MTOL
     let min_tolerance = 1.0e-6; // effective floor of the fit tolerance
     let max_magnitude = BIG_DOUBLE / 100.0; // matches SM_IS_VALID_DOUBLE's finite cap (1e18)
-    let max_spiral_spans = 994.0; // NL_CCPLIM (1000) - 6, the fitter's control-point cap
-    let max_turns = max_spiral_spans / 8.0; // seed spans = 8*turns must stay <= cap (~124.25)
 
     // origin.is_undef() rejects NaN / +/-Inf / undef in any component.
     if origin.is_undef() {
@@ -313,7 +317,7 @@ pub fn create_helix(params: &HelixParams) -> Result<BSplineCurve> {
     if !in_range(min_height, height, max_magnitude)
         || !in_range(min_radius, radius_start, max_magnitude)
         || !in_range(min_radius, radius_end, max_magnitude)
-        || !in_range(min_turns, num_turns, max_turns)
+        || !in_range(min_turns, num_turns, HELIX_MAX_TURNS)
         || !in_range(min_tolerance, tolerance, max_magnitude)
     {
         return Err(bad());
@@ -863,7 +867,7 @@ mod tests {
                 ..base
             },
             HelixParams {
-                num_turns: 125.0,
+                num_turns: 251.0,
                 ..base
             },
             HelixParams {
@@ -888,7 +892,9 @@ mod tests {
         // 15 turns, and the deviation (radius times the fourth power of the angle per
         // span) passed 1e-6 from 15 turns on.
         for tolerance in [1.0e-6, 1.0e-5, 1.0e-4] {
-            for num_turns in [1.0, 10.0, 15.0, 20.0, 30.0, 60.0, 124.0, 124.25] {
+            for num_turns in [
+                1.0, 10.0, 15.0, 20.0, 30.0, 60.0, 124.0, 124.25, 140.0, 250.0,
+            ] {
                 let helix = HelixParams {
                     origin: p(0.0, 0.0, 0.0),
                     height: num_turns,

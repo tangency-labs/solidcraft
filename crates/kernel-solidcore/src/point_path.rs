@@ -261,8 +261,8 @@ const MAX_EDGE_SEGS: usize = 1000;
 /// Most spans one B-spline may give a path. The kernel refines a helix past 1000 spans to hold
 /// its tolerance: 10,451 spans for 1e-6 at radius 5 over 124.25 turns (`HELIX_SPAN_LIMIT` in
 /// solidcore's `b_spline_curve_n_lib.rs`). [`crate::helix_curve`] asks for a millionth of the
-/// size, 5 times looser there, and the count goes with the tolerance's fourth root: about 7,000
-/// at its most turns. This is twice that.
+/// size, 5 times looser there, and the count goes with the tolerance's fourth root and with the
+/// turns: about 14,000 at its most turns, 250.
 const MAX_SPLINE_SPANS: usize = 1 << 14;
 
 /// Edge `edge` of `body` (its index in the body's edge order) as the path segments that are its
