@@ -1254,7 +1254,7 @@ pub(super) fn eval(
             }
             Ok(())
         }
-        FeatureKind::SurfaceMatch { body, faces, target, edges, order, mirror, turned_side, keep_other_faces } => {
+        FeatureKind::SurfaceMatch { body, faces, target, edges, order, mirror, turned_side, keep_other_faces, steady_crowns } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let own = st.body(target).cloned().ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
@@ -1292,7 +1292,7 @@ pub(super) fn eval(
                 ),
                 None => kernel::MatchSeam::Continue(*order),
             };
-            let (made, lost) = kernel::match_surface(&mb.body, &picked, &tb, &edge_points, seam, *turned_side, *keep_other_faces)?;
+            let (made, lost) = kernel::match_surface(&mb.body, &picked, &tb, &edge_points, seam, *turned_side, *keep_other_faces, *steady_crowns)?;
             if let Some(lost) = lost {
                 append_warning(warning, lost);
             }

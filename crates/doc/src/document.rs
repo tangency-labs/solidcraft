@@ -5235,6 +5235,13 @@ pub enum FeatureKind {
         /// (`format/pending/match-keeps-other-faces.rs`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep_other_faces: bool,
+        /// Of the shapes equally near the face as it was, always the plainest (#45142), as in every
+        /// match made since, so a flat face matched elsewhere gets the same shape. Off in a match saved
+        /// before, also once it is edited, unless the edit asks for it by name: the rounding of the
+        /// distances says which, as it did then, so its shape stays as it was
+        /// (`format/pending/match-steady-crowns.rs`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        steady_crowns: bool,
     },
     /// The B-spline faces at `faces` of `body` faired (`surface.fair`): each face's interior
     /// control vertices move to flatten the thin-plate (curvature-variation) energy of the face,

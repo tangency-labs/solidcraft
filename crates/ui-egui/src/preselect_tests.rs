@@ -4384,6 +4384,7 @@ fn match_surface_dialog_defaults_picks_and_edit_values() {
         turned_side: true,
         keep_other_faces: true,
         mirror: None,
+        steady_crowns: true,
     };
     let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, 0, &IDENTITY, &[]).unwrap();
     let cmds = if let Kind::Surface(k) = kind {
@@ -4421,6 +4422,7 @@ fn match_surface_takes_a_mirror_plane_in_place_of_a_target() {
         turned_side: true,
         keep_other_faces: true,
         mirror: Some(MirrorSide { plane: Some(PlaneRef::Origin { name: "XZ".into() }) }),
+        steady_crowns: true,
     };
     let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, 0, &IDENTITY, &[]).unwrap();
     assert_eq!(inputs[3].items, [Sel::Plane { name: "XZ".into(), feature: None }], "{}", inputs[3].label);
@@ -4670,6 +4672,7 @@ fn fair_and_match_picks_reopen_on_their_saved_bodies() {
         turned_side: true,
         keep_other_faces: true,
         mirror: None,
+        steady_crowns: true,
     };
     let (_, inputs, _) = crate::dialogs_surface::for_feature(&app, &matched, 0, &IDENTITY, &[]).unwrap();
     assert!(matches!(inputs[0].items.as_slice(), [Sel::Face { body, .. }] if body == "Target"), "{:?}", inputs[0].items);
