@@ -50,9 +50,10 @@ const MAX_COMPARED: usize = 500_000_000;
 /// Most checks of curved parts on their faces one joint drive makes (each bounded in its own steps);
 /// pairs past it are intersected as the others are.
 const MAX_CURVED: usize = 16_384;
-/// Most steps one search for a gap between solids takes that closing in goes by
-/// ([`ContactGeometry::solid_gap`]).
-const MAX_SOLID_GAP_POLLS: usize = 65_536;
+/// Most steps one search takes for the gap between two solids that are closed in on
+/// ([`ContactGeometry::solid_gap`]). Two curved faces that run side by side take more the nearer they
+/// are: an ellipsoid of half axes 13, 10 and 8 mm in a pocket 0.3 larger comes within 0.0015 mm of its contact.
+const MAX_SOLID_GAP_POLLS: usize = 32_768;
 /// Most searches of one pair on its curved faces that may run out of steps in one drive, the one to tell
 /// whether it overlaps included; closing in then leaves the pair to rest where it is.
 const MAX_CUT_SHORT: usize = 4;
@@ -1705,9 +1706,9 @@ impl ContactGeometry {
     /// largest body, where they are further apart), and never more than the gap. The kernel encloses it
     /// ([`solidcraft_kernel::solid_gap_at`]) ever more closely, each time to a quarter of what it was found
     /// to be, until the enclosure's lower end is half its upper one: closing in goes by a part of the gap,
-    /// so it needs no more digits. The first enclosure is to a quarter of the pair's last gap in `spent`,
-    /// which closing in has brought down by less than that much. A pair found no further apart than
-    /// closing in goes on for has no gap, and one whose search runs out of steps
+    /// so it needs no more digits. Where the pair was measured before in the drive (`spent`), the first
+    /// enclosure is to a quarter of what it had then, else to a quarter of the largest body. A pair found
+    /// no further apart than closing in goes on for has no gap, and one whose search runs out of steps
     /// ([`MAX_SOLID_GAP_POLLS`]) has the best lower end found.
     fn solid_gap(&self, (a, b): (usize, usize), frames: &[Mat], spent: &mut Spent) -> Result<f64> {
         let (Some(ca), Some(cb), Some(fa), Some(fb)) = (self.bodies.get(a), self.bodies.get(b), frames.get(a), frames.get(b)) else {
