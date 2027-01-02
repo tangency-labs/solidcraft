@@ -37,6 +37,27 @@ pub fn run_selected(side: Vec<(String, Command)>) -> Result<(), String> {
     }
 }
 
+/// Why `ci --affected` can't run here, if it can't: it needs nextest, to run single tests, and the two
+/// settings that ask for the libtest runner can't be followed by it. They are refused rather than
+/// ignored: someone who bounds the run wants to go on using the machine.
+pub fn affected_refused() -> Option<String> {
+    let set = |name: &str| std::env::var(name).ok();
+    refused(installed(), set("SOLIDCRAFT_TEST_RUNNER").as_deref(), set("SOLIDCRAFT_TEST_JOBS").as_deref())
+}
+
+fn refused(installed: bool, runner: Option<&str>, jobs: Option<&str>) -> Option<String> {
+    if runner.is_some_and(|r| r != "nextest") {
+        return Some("--affected runs single tests, which needs nextest: unset SOLIDCRAFT_TEST_RUNNER".into());
+    }
+    if let Some(jobs) = jobs {
+        return Some(format!(
+            "--affected runs the tests with nextest, which SOLIDCRAFT_TEST_JOBS does not bound: unset it, and set \
+             NEXTEST_TEST_THREADS={jobs} to run that many tests at once"
+        ));
+    }
+    (!installed).then(|| "--affected needs cargo-nextest (https://nexte.st/docs/installation/pre-built-binaries/)".into())
+}
+
 /// Whether `cargo nextest` runs here.
 pub fn installed() -> bool {
     let mut c = cargo();
@@ -67,11 +88,18 @@ pub fn junit_overlay(profile: &str) -> Result<(OsString, PathBuf), String> {
 }
 
 fn junit_overlay_in(dir: &std::path::Path, profile: &str) -> Result<(OsString, PathBuf), String> {
+    overlay_in(dir, profile, None)
+}
+
+/// [`junit_overlay_in`], which also gives the profile `filter` as its default filter. The choice of
+/// `ci --affected` names thousands of tests, too many for a command line.
+fn overlay_in(dir: &std::path::Path, profile: &str, filter: Option<&str>) -> Result<(OsString, PathBuf), String> {
     let report = dir.join("junit.xml");
     let config = dir.join("junit.toml");
     let report_path = report.to_str().ok_or("nextest JUnit path is not UTF-8")?;
     let path = toml::Value::String(report_path.into());
-    std::fs::write(&config, format!("[profile.{profile}.junit]\npath = {path}\n")).map_err(|e| format!("write {}: {e}", config.display()))?;
+    let filter = filter.map(|f| format!("[profile.{profile}]\ndefault-filter = {}\n", toml::Value::String(f.into()))).unwrap_or_default();
+    std::fs::write(&config, format!("{filter}[profile.{profile}.junit]\npath = {path}\n")).map_err(|e| format!("write {}: {e}", config.display()))?;
     let mut overlay = OsString::from("solidcraft:");
     overlay.push(config);
     Ok((overlay, report))
@@ -83,12 +111,12 @@ pub struct Prepared {
 }
 
 impl Prepared {
-    pub fn command(&self) -> Command {
+    pub fn command(&self, heavy: bool) -> Command {
         self.command_with_options(
             std::env::var_os("NEXTEST_TEST_THREADS"),
             std::env::var_os("ACTION_MATRIX_JOBS"),
             std::thread::available_parallelism().map_or(1, |n| n.get()),
-            heavy(),
+            heavy,
         )
     }
 
@@ -127,8 +155,34 @@ impl Prepared {
     }
 }
 
+/// The `ci` profile's default filter in `.config/nextest.toml`: every test but the heavy ones.
+fn ci_filter(root: &std::path::Path) -> Result<String, String> {
+    let path = root.join(".config/nextest.toml");
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let config: toml::Table = text.parse().map_err(|e| format!("{}: {e}", path.display()))?;
+    let filter = config.get("profile").and_then(|p| p.get("ci")).and_then(|p| p.get("default-filter")).and_then(|f| f.as_str());
+    filter.map(str::to_string).ok_or_else(|| format!("{}: [profile.ci] has no default-filter", path.display()))
+}
+
+/// The tests of `cargo xtask ci --affected`, with the `side` jobs alongside, graded as [`run`]'s are.
+pub fn run_affected(choice: &crate::affected::Choice, times: &crate::affected::Times, side: Vec<(String, Command)>) -> Result<(), String> {
+    if !choice.has_tests() {
+        // Asked for no test, nextest fails, as it should when a filter misses the ones there are.
+        let failed: Vec<String> =
+            side.into_iter().map(|job| run_job(job, check_status)).filter_map(|(label, r, _)| r.err().map(|e| format!("{label}: {e}"))).collect();
+        return if failed.is_empty() { Ok(()) } else { Err(format!("failed: {}", failed.join(", "))) };
+    }
+    let prepared = prepare(choice.build_flags())?;
+    let dir = prepared.cargo_metadata.parent().ok_or("nextest metadata has no folder")?;
+    let filter = choice.filter(&ci_filter(&crate::root())?, times);
+    let (overlay, report) = overlay_in(dir, "local-ci", Some(&filter))?;
+    let mut native = prepared.command(false);
+    native.arg("--tool-config-file").arg(overlay);
+    execute(("nextest, affected tests".into(), native), side, |status| crate::known_failing::grade_report(&crate::root(), &report, status.code()))
+}
+
 pub fn run(side: Vec<(String, Command)>) -> Result<(), String> {
-    let prepared = prepare()?;
+    let prepared = prepare(&["--workspace"])?;
     // Keep each JUnit report with its run's metadata so stale or concurrent runs cannot supply it.
     let dir = prepared.cargo_metadata.parent().ok_or("nextest metadata has no folder")?;
     let (overlay, report) = junit_overlay_in(dir, "local-ci")?;
@@ -139,7 +193,7 @@ pub fn run(side: Vec<(String, Command)>) -> Result<(), String> {
             "ci: the heavy tests and the action matrix sample are left to the merge queue, as for a pull request; SOLIDCRAFT_TEST_HEAVY=1 runs them"
         );
     }
-    let mut native = prepared.command();
+    let mut native = prepared.command(heavy());
     native.arg("--tool-config-file").arg(overlay);
     execute(("nextest full workspace".into(), native), side, |status| {
         // Nextest reserves exit code 100 for test failures. The report is graded only when it is a
@@ -148,7 +202,8 @@ pub fn run(side: Vec<(String, Command)>) -> Result<(), String> {
     })
 }
 
-pub fn prepare() -> Result<Prepared, String> {
+/// Builds the tests of `packages`, given as cargo's package and target flags.
+pub fn prepare(packages: &[&str]) -> Result<Prepared, String> {
     let mut version = cargo();
     version.args(["nextest", "--version"]);
     capture(version, "cargo nextest --version")
@@ -166,8 +221,9 @@ pub fn prepare() -> Result<Prepared, String> {
     let cargo_metadata = dir.join("cargo-metadata.json");
     std::fs::write(&cargo_metadata, cargo_json).map_err(|e| format!("write {}: {e}", cargo_metadata.display()))?;
     let mut build = cargo();
-    build.args(["nextest", "list", "--workspace", "--cargo-profile", "ci", "--locked", "--list-type", "binaries-only", "--message-format", "json"]);
-    let binaries_json = capture(build, "cargo nextest list (build all workspace tests)")?;
+    build.args(["nextest", "list"]).args(packages);
+    build.args(["--cargo-profile", "ci", "--locked", "--list-type", "binaries-only", "--message-format", "json"]);
+    let binaries_json = capture(build, &format!("cargo nextest list {} (build the tests)", packages.join(" ")))?;
     let binaries_metadata = dir.join("binaries-metadata.json");
     // Retain both metadata files under target for diagnostics and reproducible listing.
     std::fs::write(&binaries_metadata, binaries_json).map_err(|e| format!("write {}: {e}", binaries_metadata.display()))?;
@@ -225,6 +281,17 @@ fn check_status(status: ExitStatus) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A setting that `--affected` can't follow stops it, and says what to set instead.
+    #[test]
+    fn affected_refuses_the_settings_it_cannot_follow() {
+        assert_eq!(refused(true, None, None), None);
+        assert_eq!(refused(true, Some("nextest"), None), None);
+        assert!(refused(false, None, None).unwrap().contains("needs cargo-nextest"));
+        assert!(refused(true, Some("libtest"), None).unwrap().contains("unset SOLIDCRAFT_TEST_RUNNER"));
+        let jobs = refused(true, None, Some("2")).unwrap();
+        assert!(jobs.contains("SOLIDCRAFT_TEST_JOBS") && jobs.contains("NEXTEST_TEST_THREADS=2"), "{jobs}");
+    }
 
     /// The JUnit overlay names the report for `local-ci`, which `cargo xtask ci` and `cargo xtask
     /// fast` run: nextest prefers the repository's settings to a tool's, so the overlay's path wins
