@@ -48,7 +48,9 @@ impl Taken {
         let mut own = weld.treatment.take().unwrap_or_default();
         let part = |of: &WeldSettings| of.treatment.clone().unwrap_or_default();
         let (was, gave) = (part(before), part(given));
-        for (own, before, given) in [(&mut own.preheat, was.preheat, gave.preheat), (&mut own.pwht, was.pwht, gave.pwht)] {
+        for (own, before, given) in
+            [(&mut own.preheat, was.preheat, gave.preheat), (&mut own.interpass, was.interpass, gave.interpass), (&mut own.pwht, was.pwht, gave.pwht)]
+        {
             if *own == given {
                 *own = before;
             }
@@ -164,6 +166,7 @@ fn procedures(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, papers: &We
     let treatment = papers.settings.treatment.as_ref();
     for (id, name, text) in [
         ("papers_preheat", tr!("ui.weld.papers.preheat"), treatment.and_then(|t| t.preheat.as_deref())),
+        ("papers_interpass", tr!("ui.weld.library.interpass"), treatment.and_then(|t| t.interpass.as_deref())),
         ("papers_pwht", tr!("ui.weld.papers.pwht"), treatment.and_then(|t| t.pwht.as_deref())),
     ] {
         if let Some(text) = text {
@@ -240,6 +243,12 @@ impl WeldPanelState {
         if let Some(taken) = self.papers.in_force(&self.wps) {
             taken.take_back(&mut before);
         }
+        KeptProcedure::split_legacy_preheat_from(
+            &papers.design_procedures,
+            papers.procedures.iter().map(|offer| &offer.own),
+            &offer.own,
+            &mut before,
+        );
         let given = offer.own.applied(&before);
         if let Some(process) = &given.process {
             self.process.clone_from(process);

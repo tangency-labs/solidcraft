@@ -52,7 +52,7 @@ const BEAD_AND_SYMBOL_COLUMNS: &[&str] = &[
 ];
 
 /// The weld's treatment, given its columns after all others; the weld's own values, repeated on the row of each side.
-const TREATMENT_COLUMNS: [&str; 3] = ["preheat", "pwht", "low_hydrogen"];
+const TREATMENT_COLUMNS: [&str; 4] = ["preheat", "pwht", "low_hydrogen", "interpass"];
 
 /// The NDT methods with a CSV column, in column order. The list is the export's own, not
 /// `solidcraft_doc::weld::NDT_METHODS`: the columns of version 1 never move, so a method added to
@@ -171,7 +171,7 @@ struct Entry {
     three_sides: bool,
     /// The user's review mark (T283): draft, checked or approved.
     review: Option<&'static str>,
-    /// Pre-heat, post-weld heat treatment and low hydrogen, as the user gave them.
+    /// Pre-heat, interpass temperature, post-weld heat treatment and low hydrogen, as the user gave them.
     treatment: Option<Treatment>,
 }
 
@@ -180,6 +180,7 @@ struct Treatment {
     preheat: Option<String>,
     pwht: Option<String>,
     low_hydrogen: bool,
+    interpass: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -349,7 +350,12 @@ fn entry(
         all_around: is.all_around,
         symbol_look: s.symbol_look.clone(),
         bead_colour: s.bead_colour,
-        treatment: s.treatment.as_ref().map(|t| Treatment { preheat: t.preheat.clone(), pwht: t.pwht.clone(), low_hydrogen: t.low_hydrogen }),
+        treatment: s.treatment.as_ref().map(|t| Treatment {
+            preheat: t.preheat.clone(),
+            pwht: t.pwht.clone(),
+            low_hydrogen: t.low_hydrogen,
+            interpass: t.interpass.clone(),
+        }),
         finishing: s.finishing.clone(),
         symbol_text: None,
         three_sides: s.three_sides,
@@ -481,6 +487,7 @@ fn csv(entries: &[Entry]) -> (String, usize) {
                 treatment.and_then(|t| t.preheat.clone()).unwrap_or_default(),
                 treatment.and_then(|t| t.pwht.clone()).unwrap_or_default(),
                 treatment.map(|t| t.low_hydrogen.to_string()).unwrap_or_default(),
+                treatment.and_then(|t| t.interpass.clone()).unwrap_or_default(),
             ]);
             out.push_str(&row.iter().map(|field| quote(field)).collect::<Vec<_>>().join(","));
             out.push('\n');

@@ -328,3 +328,34 @@ fn a_plugin_needs_leave_for_the_library() {
     assert_eq!(ids.len(), 7);
     assert!(ids.iter().all(|id| crate::plugin::command_group(id) == Some("app")), "{ids:?}");
 }
+
+#[test]
+fn library_keeps_and_applies_independent_64_byte_preheat_and_interpass() {
+    let (mine, theirs) = (Profile::new("interpass-mine"), Profile::new("interpass-theirs"));
+    let (mut a, mut b) = (mine.session(), theirs.session());
+    let (preheat, interpass) = ("p".repeat(64), "i".repeat(64));
+    let procedure = json!({"number": "WPS-LONG", "preheat": preheat, "interpass": interpass});
+    run(&mut a, "weld.library.set", json!({"procedure": procedure}), output_schema_for::<WeldLibraryChanged>());
+    let text = run(&mut a, "weld.library.export", json!({}), output_schema_for::<WeldLibraryExported>())["text"].clone();
+    run(&mut b, "weld.library.import", json!({"text": text}), output_schema_for::<WeldLibraryImported>());
+
+    let p = crate::tests::tee_weld(&mut b, 0, json!({}));
+    let id = b.execute("weld.create", &p).unwrap()["id"].clone();
+    run(&mut b, "weld.library.apply", json!({"number": "WPS-LONG", "ids": [id]}), output_schema_for::<WeldProcedureApplied>());
+    let t = b.doc.welds[0].settings.treatment.as_ref().unwrap();
+    assert_eq!((t.preheat.as_deref(), t.interpass.as_deref()), (Some(preheat.as_str()), Some(interpass.as_str())));
+
+    // an invalid 65-byte interpass in an import rejects the whole file without partial import
+    let kept = std::fs::read(theirs.file()).unwrap();
+    let bad = json!({
+        "format": "solidcraft-weld-library",
+        "version": 1,
+        "procedures": [
+            {"number": "WPS-GOOD", "interpass": "max 200 °C"},
+            {"number": "WPS-BAD", "interpass": "i".repeat(65)}
+        ]
+    })
+    .to_string();
+    assert!(b.execute("weld.library.import", &json!({"text": bad})).is_err());
+    assert_eq!(std::fs::read(theirs.file()).unwrap(), kept);
+}

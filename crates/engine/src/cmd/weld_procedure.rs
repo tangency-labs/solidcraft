@@ -178,7 +178,9 @@ pub(super) fn apply_to(s: &mut Session, cmd: &str, procedure: &WeldProcedure, or
     let ids = named_welds(s, cmd, ids)?;
     let mut changed = Vec::new();
     for (at, weld) in s.doc.welds.iter().enumerate().filter(|(_, w)| ids.contains(&w.id)) {
-        let settings = own.applied(&weld.settings);
+        let mut before = weld.settings.clone();
+        KeptProcedure::split_legacy_preheat_from(&s.doc.weld_procedures, std::iter::empty(), &own, &mut before);
+        let settings = own.applied(&before);
         settings.as_known().validate().map_err(|why| bad(cmd, format!("{}: {why}", weld.name())))?;
         if settings != weld.settings {
             let symbol = symbol_after(weld, &settings);

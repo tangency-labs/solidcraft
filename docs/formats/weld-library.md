@@ -43,7 +43,9 @@ The procedure below is made up.
   `designation`; each is in the file once. All other fields are optional:
   `engine.describe` on `weld.library.set` lists them with their lengths.
 - `thickness_mm`, `outside_diameter_mm` and `diameter_mm` are millimetres, `density` kg/m³. Every
-  other value is one plain line, in your own words: SolidCraft derives nothing from it.
+  other value is one plain line, in your own words: SolidCraft derives nothing from it. `preheat`
+  and `interpass` each take up to 64 UTF-8 bytes independently; older builds (v0.80.0 and earlier)
+  checked them combined within 64 bytes and can refuse a library file with longer values.
 - `processes` are ISO 4063 numbers, `positions` ISO 6947 names, `weld_kinds` SolidCraft's weld types.
 
 ### Welders' certificates

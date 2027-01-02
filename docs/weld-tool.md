@@ -241,10 +241,10 @@ main position `PA`–`PK`), `quality` (`ISO 5817`, `ISO 10042`, `ISO 13919-1` or
 `ISO 13919-2` with level `B`, `C` or `D`, e.g. `"ISO 5817-C"`), `wps`, `ndt`
 (`methods`: `VT`, `PT`, `MT`, `UT`, `RT` to an extent in per cent above 0 and at
 most 100, plus a `note`), `tail_text`, `filler` (designation) and `treatment`
-(`preheat`, `pwht` for post-weld heat treatment, both in your own words, and
+(`preheat`, `interpass`, `pwht` for post-weld heat treatment, all in your own words, and
 `low_hydrogen: true`; at least one of them), `joint_standard` and `weld_code` (what a symbol to `gost_2_312_72` starts
-with, 64 bytes each). Texts are one plain line (WPS and
-pre-heat 64, filler and post-weld heat treatment 128, tail text and NDT note 256
+with, 64 bytes each). Texts are one plain line (WPS, pre-heat and
+interpass 64, filler and post-weld heat treatment 128, tail text and NDT note 256
 bytes).
 
 `tolerances` holds a weld's own values in place of its standard's, up to which
@@ -462,8 +462,10 @@ carry the same `id`, and `side_count` says how many rows the weld has.
   screen points, font, and in JSON alone `tail_lines` and `jogged`), in CSV `symbol_colour`, `symbol_line_width_pt`, `symbol_font` and
   `symbol_font_size_pt`; `bead_colour` is the weld's own bead colour, and `review` the mark set by hand (`weld.review`, or Review Mark in the weld's menu): draft, checked or approved. A colour is `[r, g, b]` in
   JSON and `#RRGGBB` in CSV; what is not set on the weld is `null` / empty.
-- `treatment` is the weld's `preheat`, `pwht` and `low_hydrogen`, in CSV the last three columns; `null`
-  / empty for a weld with none.
+- `treatment` is the weld's `preheat`, `pwht`, `low_hydrogen` and `interpass`, in CSV the last four
+  columns (`preheat`, `pwht`, `low_hydrogen`, `interpass`); `null` / empty for a weld with none.
+  Procedures applied in this build write `preheat` and `interpass` separately rather than joining
+  them into `preheat`.
 - `finishing` is how its face is finished after welding (`chipping`, `grinding`, `machining`, `polishing`).
 - `three_sides` says the weld is marked as one on three sides of a part, which `gb_t_324_2008` alone has a sign for.
 

@@ -224,6 +224,8 @@ fn a_weld_changed_after_its_test_is_told_h65() {
     enter(&mut s, None, "2026-12-20");
     s.execute("weld.edit", &json!({"ids": [id], "set": {"tail_text": "site"}})).unwrap();
     assert_eq!(told(&s), None);
+    s.execute("weld.edit", &json!({"ids": [id], "set": {"treatment": {"interpass": "max 250 °C"}}})).unwrap();
+    assert_eq!(told(&s), None);
     s.execute("weld.edit", &json!({"ids": [id], "set": {"size": {"a": 6}}})).unwrap();
     let words = told(&s).unwrap();
     assert!(words.contains("MT of 2026-12-20 was of \"fillet a ") && words.contains("the weld is \"fillet a 6 "), "{words}");

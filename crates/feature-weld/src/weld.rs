@@ -439,9 +439,12 @@ impl WeldPick {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WeldTreatment {
-    /// Pre-heat, e.g. `min 100 °C, interpass max 250 °C`.
+    /// Pre-heat, e.g. `min 100 °C`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preheat: Option<String>,
+    /// Interpass temperature, e.g. `max 250 °C`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interpass: Option<String>,
     /// Post-weld heat treatment, e.g. `stress relief 580 °C 2 h`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pwht: Option<String>,
@@ -704,8 +707,8 @@ pub struct WeldSettings {
     /// Filler metal designation, e.g. `ISO 14341-A G 3Si1`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filler: Option<String>,
-    /// Heat treatment and hydrogen control (#24180 W39): pre-heat, post-weld heat treatment, low
-    /// hydrogen.
+    /// Heat treatment and hydrogen control (#24180 W39): pre-heat, interpass, post-weld heat
+    /// treatment, low hydrogen.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub treatment: Option<WeldTreatment>,
     /// This weld's process texture switched off (Q266); otherwise its process's look shows
@@ -1826,9 +1829,10 @@ impl WeldSettings {
         }
         if let Some(t) = &self.treatment {
             plain("pre-heat", t.preheat.as_deref(), 64)?;
+            plain("interpass", t.interpass.as_deref(), 64)?;
             plain("post-weld heat treatment", t.pwht.as_deref(), 128)?;
-            if t.preheat.is_none() && t.pwht.is_none() && !t.low_hydrogen {
-                return Err("treatment needs a pre-heat, a post-weld heat treatment or low hydrogen".into());
+            if *t == WeldTreatment::default() {
+                return Err("treatment needs a pre-heat, an interpass temperature, a post-weld heat treatment or low hydrogen".into());
             }
         }
         if let Some(ndt) = &self.ndt {

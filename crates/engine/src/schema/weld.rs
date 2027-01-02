@@ -804,14 +804,44 @@ mod tests {
     /// edited, is refused when it says nothing, and is cleared.
     #[test]
     fn weld_edit_sets_and_clears_the_treatment() {
-        let mut s = Session::default();
-        let p = crate::tests::tee_weld(&mut s, 0, json!({}));
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        let p = crate::tests::tee_weld(&mut s, 0, json!({"treatment": {"interpass": "max 250 °C"}}));
         let id = s.execute("weld.create", &p).unwrap()["id"].as_u64().unwrap();
-        s.execute("weld.edit", &json!({"ids": [id], "set": {"treatment": {"preheat": "min 100 °C", "low_hydrogen": true}}})).unwrap();
+        assert_eq!(
+            s.doc.welds[0].settings.treatment,
+            Some(solidcraft_doc::weld::WeldTreatment { preheat: None, interpass: Some("max 250 °C".into()), pwht: None, low_hydrogen: false })
+        );
+        // replace with treatment omitted keeps it; replace with null clears it
+        let mut keep = p.clone();
+        keep.as_object_mut().unwrap().remove("treatment");
+        keep["replace"] = json!(id);
+        s.execute("weld.create", &keep).unwrap();
+        assert_eq!(s.doc.welds[0].settings.treatment.as_ref().and_then(|t| t.interpass.as_deref()), Some("max 250 °C"));
+        keep["treatment"] = json!(null);
+        s.execute("weld.create", &keep).unwrap();
+        assert_eq!(s.doc.welds[0].settings.treatment, None);
+
+        s.execute(
+            "weld.edit",
+            &json!({"ids": [id], "set": {"treatment": {"preheat": "min 100 °C", "interpass": "max 250 °C", "low_hydrogen": true}}}),
+        )
+        .unwrap();
         s.execute("weld.edit", &json!({"ids": [id], "set": {"process": "135"}})).unwrap();
-        let set = solidcraft_doc::weld::WeldTreatment { preheat: Some("min 100 °C".into()), pwht: None, low_hydrogen: true };
+        let set = solidcraft_doc::weld::WeldTreatment {
+            preheat: Some("min 100 °C".into()),
+            interpass: Some("max 250 °C".into()),
+            pwht: None,
+            low_hydrogen: true,
+        };
         assert_eq!(s.doc.welds[0].settings.treatment, Some(set.clone()));
-        for wrong in [json!({}), json!({"preheat": " "}), json!({"soak": "1 h"}), json!("min 100 °C")] {
+        for wrong in [
+            json!({}),
+            json!({"preheat": " "}),
+            json!({"interpass": " "}),
+            json!({"interpass": "x".repeat(65)}),
+            json!({"soak": "1 h"}),
+            json!("min 100 °C"),
+        ] {
             assert!(s.execute("weld.edit", &json!({"ids": [id], "set": {"treatment": wrong}})).is_err(), "{wrong}");
         }
         assert_eq!(s.doc.welds[0].settings.treatment, Some(set));
@@ -3210,7 +3240,7 @@ pub struct WeldCreateParams {
     /// Filler metal designation, one line of at most 128 bytes.
     #[serde(default)]
     pub filler: Option<String>,
-    /// Pre-heat, post-weld heat treatment and low hydrogen, as the WPS or drawing gives them.
+    /// Pre-heat, interpass temperature, post-weld heat treatment and low hydrogen, as the WPS or drawing gives them.
     #[serde(default)]
     pub treatment: Option<WeldTreatmentParams>,
     /// Spot appearance: marks, ball, marks_ball, marks_pin, pin or dent.
@@ -3538,6 +3568,9 @@ pub struct WeldTreatmentParams {
     /// Pre-heat, one plain line of at most 64 bytes, e.g. "min 100 °C".
     #[serde(default)]
     pub preheat: Option<String>,
+    /// Interpass temperature, one plain line of at most 64 bytes, e.g. "max 250 °C".
+    #[serde(default)]
+    pub interpass: Option<String>,
     /// Post-weld heat treatment, one plain line of at most 128 bytes.
     #[serde(default)]
     pub pwht: Option<String>,

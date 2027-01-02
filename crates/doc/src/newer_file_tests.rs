@@ -106,6 +106,25 @@ fn a_weld_in_a_newer_symbol_standard_opens_and_loses_nothing() {
     assert_eq!(saved(&opened)["welds"], file["welds"]);
 }
 
+/// An unknown nested field inside `treatment` from a newer build sets aside the weld list, reports it,
+/// and writes the welds back whole when saving.
+#[test]
+fn a_newer_treatment_field_keeps_the_weld_list_for_saving() {
+    let mut file = saved(&design());
+    file["format"] = json!(newer());
+    file["welds"] = json!([
+        {"id": 42, "number": 1, "settings": {
+            "weld_type": "fillet", "size": {"a": 3.0}, "treatment": {"preheat": "min 100 °C", "future_soak": "2 h"}
+        }},
+        {"id": 43, "number": 2, "settings": {"weld_type": "fillet", "size": {"a": 4.0}}}
+    ]);
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    assert!(opened.welds.is_empty());
+    let report = opened.newer_file.as_ref().unwrap();
+    assert!(!report.not_understood.is_empty(), "{report:?}");
+    assert_eq!(saved(&opened)["welds"], file["welds"]);
+}
+
 /// A weld in a newer build's symbol standard, put in one we have and saved: what the old standard asked does not go back
 /// into the file, where it would keep every weld out at the next opening, and the save names it. A weld left in the
 /// newer standard keeps its own.

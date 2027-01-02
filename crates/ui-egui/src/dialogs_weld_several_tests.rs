@@ -142,17 +142,47 @@ fn one_part_of_the_treatment_is_changed_and_the_others_stay_f038m() {
     crate::i18n::install();
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
     let ids = three(&mut app);
-    for (id, treatment) in [(ids[0], json!({"preheat": "min 100 °C", "pwht": "580 °C 2 h"})), (ids[1], json!({"low_hydrogen": true}))] {
+    for (id, treatment) in
+        [(ids[0], json!({"preheat": "min 100 °C", "interpass": "max 250 °C", "pwht": "580 °C 2 h"})), (ids[1], json!({"low_hydrogen": true}))]
+    {
         app.run(EDIT, json!({"ids": [id], "set": {"treatment": treatment}})).unwrap();
     }
     let before = saved(&app);
     edit(&mut app, ids.to_vec());
     drawn(&mut app, Hand { types: &[("preheat", "min 150 °C")], ..Hand::default() });
     done(&mut app).unwrap();
-    let parts = |weld: &WeldSettings| weld.treatment.clone().map(|t| (t.preheat, t.pwht, t.low_hydrogen));
+    let parts = |weld: &WeldSettings| weld.treatment.clone().map(|t| (t.preheat, t.interpass, t.pwht, t.low_hydrogen));
     let preheat = || Some("min 150 °C".to_owned());
-    let want = [Some((preheat(), Some("580 °C 2 h".to_owned()), false)), Some((preheat(), None, true)), Some((preheat(), None, false))];
+    let want = [
+        Some((preheat(), Some("max 250 °C".to_owned()), Some("580 °C 2 h".to_owned()), false)),
+        Some((preheat(), None, None, true)),
+        Some((preheat(), None, None, false)),
+    ];
     assert_eq!(saved(&app).iter().map(parts).collect::<Vec<_>>(), want);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(saved(&app), before);
+
+    // interpass edited independently on all welds: preheat, PWHT and low hydrogen stay each weld's own
+    edit(&mut app, ids.to_vec());
+    let seen = drawn(&mut app, Hand { types: &[("interpass", "max 200 °C")], ..Hand::default() });
+    assert!(seen.contains(&("interpass".to_owned(), String::new(), tr!("ui.weld.several.differs").to_owned())), "{seen:?}");
+    done(&mut app).unwrap();
+    let interpass = || Some("max 200 °C".to_owned());
+    let want_interpass = [
+        Some((Some("min 100 °C".to_owned()), interpass(), Some("580 °C 2 h".to_owned()), false)),
+        Some((None, interpass(), None, true)),
+        Some((None, interpass(), None, false)),
+    ];
+    assert_eq!(saved(&app).iter().map(parts).collect::<Vec<_>>(), want_interpass);
+    // clearing interpass removes the third weld's empty treatment while keeping the first two's other fields
+    edit(&mut app, ids.to_vec());
+    drawn(&mut app, Hand { types: &[("interpass", "")], ..Hand::default() });
+    done(&mut app).unwrap();
+    assert_eq!(
+        saved(&app).iter().map(parts).collect::<Vec<_>>(),
+        [Some((Some("min 100 °C".to_owned()), None, Some("580 °C 2 h".to_owned()), false)), Some((None, None, None, true)), None,]
+    );
+    app.run("edit.undo", json!({})).unwrap();
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(saved(&app), before);
 
