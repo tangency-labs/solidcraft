@@ -98,8 +98,10 @@ fn the_json_list_holds_each_weld_with_its_sides_and_null_for_what_no_record_hold
     let welds = list["welds"].as_array().unwrap();
     assert_eq!(welds.iter().map(|w| &w["number"]).collect::<Vec<_>>(), [&json!(1), &json!(3)]);
     // (no picks: nothing is laid, so what it deposits is not known)
-    let side =
-        json!({"weld_type": "fillet", "size": {"a": 4.0}, "spans": {"count": 5, "length_mm": 40.0, "pitch_mm": 100.0}, "deposited_length_mm": null});
+    let side = json!({
+        "weld_type": "fillet", "groove": null, "penetration": null, "size": {"a": 4.0},
+        "spans": {"count": 5, "length_mm": 40.0, "pitch_mm": 100.0}, "deposited_length_mm": null
+    });
     let with = |name: &str| {
         let mut side = side.clone();
         side["side"] = json!(name);
@@ -112,6 +114,7 @@ fn the_json_list_holds_each_weld_with_its_sides_and_null_for_what_no_record_hold
         "passes": [1, 2, 3], "layer_count": 3, "pass_total": 6, "sides": [with("arrow"), with("other")],
         "status": null, "status_reason": null, "density_kg_m3": null, "mass_kg": null, "spots_or_studs": null, "symbol_standard": "iso2553_2019_a",
         "field_weld": false, "all_around": false, "symbol_look": null, "bead_colour": null, "finishing": null, "symbol_text": null, "three_sides": false, "review": null, "treatment": null,
+        "root": null, "back_run_after": null, "root_gap_mm": null, "root_height_mm": null,
     });
     assert_eq!(welds[1], expected);
     // A continuous weld on one side with nothing else entered: every key is there, and null.
@@ -120,10 +123,13 @@ fn the_json_list_holds_each_weld_with_its_sides_and_null_for_what_no_record_hold
     for key in ["label", "position", "wps", "execution_class", "quality", "ndt", "filler", "tail_text", "joint_length_mm", "deposited_length_mm"] {
         assert!(spot[key].is_null(), "{key}: {spot}");
     }
-    for key in ["passes", "layer_count", "pass_total", "status", "status_reason"] {
+    for key in ["passes", "layer_count", "pass_total", "status", "status_reason", "root", "back_run_after", "root_gap_mm", "root_height_mm"] {
         assert!(spot[key].is_null(), "{key}: {spot}");
     }
-    assert_eq!(spot["sides"], json!([{"side": "arrow", "weld_type": "spot", "size": {"d": 5.0}, "spans": null, "deposited_length_mm": null}]));
+    assert_eq!(
+        spot["sides"],
+        json!([{"side": "arrow", "weld_type": "spot", "groove": null, "penetration": null, "size": {"d": 5.0}, "spans": null, "deposited_length_mm": null}])
+    );
     assert_eq!((&spot["weld_type"], &spot["process"]), (&json!("spot"), &json!("21")));
     // Nothing was built or changed.
     assert!((s.is_dirty(), s.undo.len(), s.doc.welds.clone()) == before);
@@ -143,12 +149,15 @@ fn the_csv_list_has_one_row_a_side_in_fixed_columns() {
                   density_kg_m3,mass_kg,symbol_standard,field_weld,all_around,symbol_colour,symbol_line_width_pt,symbol_font,\
                   symbol_font_size_pt,bead_colour,finishing,three_sides";
     let rows = records(text);
-    // (the treatment's columns stand after all others)
-    let others = rows[0].len() - 3;
-    assert_eq!(rows[0][others..], ["preheat", "pwht", "low_hydrogen"]);
+    // (the groove and root columns stand after all others, keeping every earlier column's position)
+    let others = rows[0].len() - 6;
+    assert_eq!(rows[0][others..], ["groove", "penetration", "root", "back_run_after", "root_gap_mm", "root_height_mm"]);
     assert_eq!(
         rows[0][..others],
-        header.split(',').chain(["spots_or_studs", "symbol_text", "run_sizes_mm", "review"]).chain(["root_insert"]).collect::<Vec<_>>()
+        header
+            .split(',')
+            .chain(["spots_or_studs", "symbol_text", "run_sizes_mm", "review", "root_insert", "preheat", "pwht", "low_hydrogen"])
+            .collect::<Vec<_>>()
     );
     assert!(text.starts_with("\"id\",\"number\"") && text.ends_with("\"\"\n") && !text.contains('\r'), "{text}");
     assert_eq!(rows.len(), 4);
@@ -237,9 +246,12 @@ fn the_treatment_is_listed() {
     assert_eq!(list["welds"][0]["treatment"], json!({"preheat": "min 100 °C", "pwht": null, "low_hydrogen": true}));
     assert!(list["welds"][1]["treatment"].is_null());
     let rows = records(run(&mut s, json!({"format": "csv"}))["text"].as_str().unwrap());
-    // the row's last three columns
-    let last = |row: &[String]| row[row.len() - 3..].to_vec();
-    assert_eq!([last(&rows[0]), last(&rows[1]), last(&rows[2])], [["preheat", "pwht", "low_hydrogen"], ["min 100 °C", "", "true"], ["", "", ""]]);
+    let at = |name: &str| rows[0].iter().position(|heading| heading == name).unwrap();
+    let treatment = |row: &[String]| [row[at("preheat")].clone(), row[at("pwht")].clone(), row[at("low_hydrogen")].clone()];
+    assert_eq!(
+        [treatment(&rows[0]), treatment(&rows[1]), treatment(&rows[2])],
+        [["preheat", "pwht", "low_hydrogen"], ["min 100 °C", "", "true"], ["", "", ""]]
+    );
 }
 
 /// Text goes out as entered: other scripts, separators and quotes stay in their field,
@@ -405,6 +417,8 @@ fn the_inspection_sheet_gives_each_size_of_a_side_w57() {
     let side = Side {
         side: "arrow",
         weld_type: "fillet".to_owned(),
+        groove: None,
+        penetration: None,
         size: size(1.4),
         spans: None,
         deposited_length_mm: Some(204.0),
@@ -614,6 +628,8 @@ fn a_groove_welded_from_both_sides_is_one_length_to_test_w71() {
     let side = |weld_type: &str, length| Side {
         side: "arrow",
         weld_type: weld_type.to_owned(),
+        groove: None,
+        penetration: None,
         size: BTreeMap::new(),
         spans: None,
         deposited_length_mm: length,
@@ -1182,7 +1198,10 @@ fn a_continuous_fillet_that_does_not_build_has_no_lengths() {
     let list: Value = serde_json::from_str(run(&mut s, json!({}))["text"].as_str().unwrap()).unwrap();
     let weld = &list["welds"][0];
     assert_eq!((&weld["weld_type"], &weld["joint_length_mm"], &weld["deposited_length_mm"]), (&json!("fillet"), &Value::Null, &Value::Null));
-    assert_eq!(weld["sides"], json!([{"side": "arrow", "weld_type": "fillet", "size": {"a": 3.0}, "spans": null, "deposited_length_mm": null}]));
+    assert_eq!(
+        weld["sides"],
+        json!([{"side": "arrow", "weld_type": "fillet", "groove": null, "penetration": null, "size": {"a": 3.0}, "spans": null, "deposited_length_mm": null}])
+    );
     let rows = records(run(&mut s, json!({"format": "csv"}))["text"].as_str().unwrap());
     assert_eq!(rows.len(), 2);
     let row: BTreeMap<&str, &str> = rows[0].iter().map(String::as_str).zip(rows[1].iter().map(String::as_str)).collect();
@@ -1823,6 +1842,12 @@ fn the_symbol_and_the_list_give_every_type_the_same_numbers_w575() {
             ("spans_count".to_owned(), text(&side["spans"]["count"])),
             ("spans_length_mm".to_owned(), text(&side["spans"]["length_mm"])),
             ("spans_pitch_mm".to_owned(), text(&side["spans"]["pitch_mm"])),
+            ("groove".to_owned(), text(&side["groove"])),
+            ("penetration".to_owned(), text(&side["penetration"])),
+            ("root".to_owned(), text(&weld["root"])),
+            ("back_run_after".to_owned(), text(&weld["back_run_after"])),
+            ("root_gap_mm".to_owned(), text(&weld["root_gap_mm"])),
+            ("root_height_mm".to_owned(), text(&weld["root_height_mm"])),
         ];
         for key in SIZE_COLUMNS.iter().chain(&LATER_SIZE_COLUMNS) {
             pairs.push((if *key == "n" { "size_n".to_owned() } else { format!("size_{key}_mm") }, text(&side["size"][*key])));
@@ -1999,4 +2024,340 @@ fn the_status_is_filled_when_asked_for_and_filters_the_list() {
 
 fn run_command(s: &mut Session, cmd: &str, p: Value) -> Value {
     s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"))
+}
+
+/// Non-groove weld types store internal defaults (`groove: "v"`, `penetration: "full"`, `root: "as_welded"`):
+/// all six groove/root fields must be `null` in JSON and empty in the six trailing CSV cells.
+#[test]
+fn non_groove_welds_leave_groove_and_root_fields_empty() {
+    let mut s = Session::default();
+    let cases = [
+        WeldSettings::default(),
+        // Stale groove/root values stored on non-butt records must still be suppressed by the butt gate.
+        WeldSettings { root: "backing_run".into(), back_run_after: true, root_gap: Some(2.0), root_height: Some(1.0), ..WeldSettings::default() },
+        WeldSettings { root: "melt_through".into(), root_height: Some(1.0), ..WeldSettings::default() },
+        WeldSettings { weld_type: "edge".into(), size: BTreeMap::new(), ..WeldSettings::default() },
+        WeldSettings { weld_type: "plug".into(), penetration: "partial".into(), size: [("s".into(), 5.0)].into(), ..WeldSettings::default() },
+        spot(),
+        WeldSettings { weld_type: "seam".into(), size: [("w".into(), 4.0)].into(), ..WeldSettings::default() },
+        WeldSettings { weld_type: "stud".into(), size: [("d".into(), 8.0)].into(), ..WeldSettings::default() },
+        WeldSettings { weld_type: "surfacing".into(), size: [("t".into(), 3.0)].into(), ..WeldSettings::default() },
+        WeldSettings { weld_type: "tack".into(), size: [("l".into(), 5.0), ("e".into(), 40.0)].into(), ..WeldSettings::default() },
+        WeldSettings { weld_type: "interface".into(), size: BTreeMap::new(), ..WeldSettings::default() },
+    ];
+    let count = cases.len();
+    for (i, settings) in cases.into_iter().enumerate() {
+        let n = u32::try_from(i + 1).unwrap();
+        weld(&mut s, u64::from(n), n, settings);
+    }
+    let list: Value = serde_json::from_str(run(&mut s, json!({}))["text"].as_str().unwrap()).unwrap();
+    for entry in list["welds"].as_array().unwrap() {
+        for key in ["root", "back_run_after", "root_gap_mm", "root_height_mm"] {
+            assert!(entry[key].is_null(), "{} {key}: {entry}", entry["weld_type"]);
+        }
+        for side in entry["sides"].as_array().unwrap() {
+            for key in ["groove", "penetration"] {
+                assert!(side[key].is_null(), "{} side {key}: {side}", entry["weld_type"]);
+            }
+        }
+    }
+    let rows = records(run(&mut s, json!({"format": "csv"}))["text"].as_str().unwrap());
+    let tail = rows[0].len() - 6;
+    assert_eq!(rows[0][tail..], GROOVE_AND_ROOT_COLUMNS);
+    assert_eq!(rows.len(), count + 1);
+    for row in &rows[1..] {
+        assert_eq!(row[tail..], ["", "", "", "", "", ""], "{row:?}");
+    }
+}
+
+/// Butt welds export groove preparation and root settings in both JSON and CSV, with `back_run_after`
+/// gated on `backing_run`, `root_height_mm` gated on `melt_through`, and explicit zero `root_gap_mm` preserved.
+#[test]
+fn butt_groove_penetration_and_root_fields_are_exported_in_json_and_csv() {
+    let mut s = Session::default();
+    let butt = || WeldSettings { weld_type: "butt".into(), size: [("h".into(), 1.0)].into(), ..WeldSettings::default() };
+    // W1: partial V-groove, as_welded root, 2 mm root gap.
+    weld(
+        &mut s,
+        1,
+        1,
+        WeldSettings {
+            groove: "v".into(),
+            penetration: "partial".into(),
+            size: [("h".into(), 1.0), ("s".into(), 4.0)].into(),
+            root: "as_welded".into(),
+            root_gap: Some(2.0),
+            ..butt()
+        },
+    );
+    // W2: full bevel, backing_run with back_run_after: true, explicit 0 mm root gap.
+    weld(&mut s, 2, 2, WeldSettings { groove: "bevel".into(), root: "backing_run".into(), back_run_after: true, root_gap: Some(0.0), ..butt() });
+    // W3: full V-groove, backing_run with back_run_after: false, no root gap.
+    weld(&mut s, 3, 3, WeldSettings { root: "backing_run".into(), back_run_after: false, ..butt() });
+    // W4: full V-groove, melt_through with root_height 1.5 mm.
+    weld(&mut s, 4, 4, WeldSettings { root: "melt_through".into(), root_height: Some(1.5), ..butt() });
+    // W5: full V-groove, melt_through with no root_height given.
+    weld(&mut s, 5, 5, WeldSettings { root: "melt_through".into(), root_height: None, ..butt() });
+
+    let list: Value = serde_json::from_str(run(&mut s, json!({}))["text"].as_str().unwrap()).unwrap();
+    let welds = list["welds"].as_array().unwrap();
+    let expected_json = [
+        (json!("v"), json!("partial"), json!("as_welded"), Value::Null, json!(2.0), Value::Null),
+        (json!("bevel"), json!("full"), json!("backing_run"), json!(true), json!(0.0), Value::Null),
+        (json!("v"), json!("full"), json!("backing_run"), json!(false), Value::Null, Value::Null),
+        (json!("v"), json!("full"), json!("melt_through"), Value::Null, Value::Null, json!(1.5)),
+        (json!("v"), json!("full"), json!("melt_through"), Value::Null, Value::Null, Value::Null),
+    ];
+    for (i, (groove, pen, root, after, gap, height)) in expected_json.into_iter().enumerate() {
+        let w = &welds[i];
+        let side = &w["sides"][0];
+        assert_eq!(
+            (&side["groove"], &side["penetration"], &w["root"], &w["back_run_after"], &w["root_gap_mm"], &w["root_height_mm"]),
+            (&groove, &pen, &root, &after, &gap, &height),
+            "W{}: {w}",
+            i + 1
+        );
+    }
+
+    let rows = records(run(&mut s, json!({"format": "csv"}))["text"].as_str().unwrap());
+    let tail = rows[0].len() - 6;
+    assert_eq!(rows[0][tail..], GROOVE_AND_ROOT_COLUMNS);
+    let expected_csv = [
+        ["v", "partial", "as_welded", "", "2.0", ""],
+        ["bevel", "full", "backing_run", "true", "0.0", ""],
+        ["v", "full", "backing_run", "false", "", ""],
+        ["v", "full", "melt_through", "", "", "1.5"],
+        ["v", "full", "melt_through", "", "", ""],
+    ];
+    for (i, want) in expected_csv.into_iter().enumerate() {
+        assert_eq!(rows[i + 1][tail..], want, "CSV W{}", i + 1);
+    }
+}
+
+/// Values are read from `as_built`: a sized flare groove exports `partial` penetration even when `full` is saved,
+/// and a root stripped by the builder exports `as_welded` with `back_run_after` and `root_height_mm` cleared.
+#[test]
+fn as_built_groove_and_root_overrides_are_reflected_in_export() {
+    let mut s = Session::default();
+    let butt = || WeldSettings { weld_type: "butt".into(), size: [("h".into(), 1.0)].into(), ..WeldSettings::default() };
+    weld(&mut s, 1, 1, WeldSettings { groove: "flare_v".into(), penetration: "full".into(), ..butt() });
+    weld(&mut s, 2, 2, WeldSettings { root: "backing_run".into(), back_run_after: true, ..butt() });
+    weld(&mut s, 3, 3, WeldSettings { root: "melt_through".into(), root_height: Some(1.5), ..butt() });
+
+    let flare = entry(
+        &s.doc.welds[0],
+        Some(&BuiltWeld { bodies: Vec::new(), notices: vec![WeldNotice::FlareDepth { asked: None, built: 3.0 }] }),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(flare.sides[0].groove.as_deref(), Some("flare_v"));
+    assert_eq!(flare.sides[0].penetration.as_deref(), Some("partial"));
+
+    let no_mitre_back =
+        "No root bead is laid: the back of this seam lies inside the section, where it cannot be welded from. The weld is laid from outside only.";
+    let no_back = entry(
+        &s.doc.welds[1],
+        Some(&BuiltWeld { bodies: Vec::new(), notices: vec![WeldNotice::Curved(no_mitre_back.to_owned())] }),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(no_back.root.as_deref(), Some("as_welded"));
+    assert_eq!(no_back.back_run_after, None);
+
+    let no_bore_root = "No root bead is laid: the back of this seam lies in the bore between the walls, where it cannot be welded from. The weld is laid from outside only.";
+    let no_bore =
+        entry(&s.doc.welds[2], Some(&BuiltWeld { bodies: Vec::new(), notices: vec![WeldNotice::Curved(no_bore_root.to_owned())] }), None, None, None);
+    assert_eq!(no_bore.root.as_deref(), Some("as_welded"));
+    assert_eq!(no_bore.root_height_mm, None);
+
+    // A double groove (`x`) on a sketch path is welded from both faces: backing_run becomes as_welded.
+    weld(
+        &mut s,
+        4,
+        4,
+        WeldSettings {
+            groove: "x".into(),
+            root: "backing_run".into(),
+            back_run_after: true,
+            path: Some(solidcraft_doc::weld::WeldPath { sketch: 1, curves: vec!["c1".into()], contours: Vec::new() }),
+            size: [("t".into(), 10.0)].into(),
+            ..butt()
+        },
+    );
+    let double_path = entry(&s.doc.welds[3], None, None, None, None);
+    assert_eq!(double_path.root.as_deref(), Some("as_welded"));
+    assert_eq!(double_path.back_run_after, None);
+
+    // A two-sided butt whose other side could not build (as_built clears both_sides) still resets backing_run.
+    weld(&mut s, 5, 5, WeldSettings { both_sides: true, root: "backing_run".into(), back_run_after: true, ..butt() });
+    let dropped_other = entry(
+        &s.doc.welds[4],
+        Some(&BuiltWeld { bodies: Vec::new(), notices: vec![WeldNotice::OtherSideNotBuilt { why: "no room".into() }] }),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(dropped_other.sides.len(), 1);
+    assert_eq!(dropped_other.root.as_deref(), Some("as_welded"));
+    assert_eq!(dropped_other.back_run_after, None);
+}
+
+/// Double-sided welds export each side's own groove and penetration in JSON and CSV, while weld-level
+/// root fields repeat on both CSV rows and stay null/empty when the arrow side is not a butt weld.
+#[test]
+fn double_sided_welds_export_each_sides_groove_and_penetration() {
+    let mut s = Session::default();
+    let butt = || WeldSettings { weld_type: "butt".into(), size: [("h".into(), 1.0)].into(), ..WeldSettings::default() };
+    // W1: double-sided X-groove, partial penetration, 2 mm root gap (same on both sides).
+    weld(
+        &mut s,
+        1,
+        1,
+        WeldSettings {
+            groove: "x".into(),
+            penetration: "partial".into(),
+            size: [("h".into(), 1.0), ("s".into(), 4.0)].into(),
+            both_sides: true,
+            root_gap: Some(2.0),
+            ..butt()
+        },
+    );
+    // W2: butt bevel on arrow side, fillet on other side.
+    weld(
+        &mut s,
+        2,
+        2,
+        WeldSettings {
+            groove: "bevel".into(),
+            both_sides: true,
+            root_gap: Some(1.0),
+            other_side: Some(WeldOtherSide { weld_type: "fillet".into(), size: [("a".into(), 3.0)].into(), ..WeldOtherSide::default() }),
+            ..butt()
+        },
+    );
+    // W3: fillet on arrow side, partial bevel butt on other side.
+    weld(
+        &mut s,
+        3,
+        3,
+        WeldSettings {
+            both_sides: true,
+            other_side: Some(WeldOtherSide {
+                weld_type: "butt".into(),
+                groove: "bevel".into(),
+                penetration: "partial".into(),
+                size: [("h".into(), 1.0), ("s".into(), 2.0)].into(),
+                ..WeldOtherSide::default()
+            }),
+            ..WeldSettings::default()
+        },
+    );
+    // W4: asymmetric double-sided butt (partial V on arrow side, full bevel on other side).
+    weld(
+        &mut s,
+        4,
+        4,
+        WeldSettings {
+            groove: "v".into(),
+            penetration: "partial".into(),
+            size: [("h".into(), 1.0), ("s".into(), 3.0)].into(),
+            both_sides: true,
+            other_side: Some(WeldOtherSide {
+                weld_type: "butt".into(),
+                groove: "bevel".into(),
+                penetration: "full".into(),
+                size: [("h".into(), 1.0)].into(),
+                ..WeldOtherSide::default()
+            }),
+            ..butt()
+        },
+    );
+    // W5: both_sides butt with backing_run + back_run_after: other side replaces root bead -> as_welded, back_run_after null.
+    weld(&mut s, 5, 5, WeldSettings { both_sides: true, root: "backing_run".into(), back_run_after: true, ..butt() });
+    // W6: both_sides butt with melt_through + root_height: other side replaces root bead -> as_welded, root_height_mm null.
+    weld(&mut s, 6, 6, WeldSettings { both_sides: true, root: "melt_through".into(), root_height: Some(1.5), ..butt() });
+    // W7: both_sides butt with backing_permanent: backing-strip roots stay unchanged.
+    weld(&mut s, 7, 7, WeldSettings { both_sides: true, root: "backing_permanent".into(), ..butt() });
+
+    let list: Value = serde_json::from_str(run(&mut s, json!({}))["text"].as_str().unwrap()).unwrap();
+    let welds = list["welds"].as_array().unwrap();
+    // W1
+    assert_eq!((&welds[0]["root"], &welds[0]["root_gap_mm"]), (&json!("as_welded"), &json!(2.0)));
+    assert_eq!((&welds[0]["sides"][0]["groove"], &welds[0]["sides"][0]["penetration"]), (&json!("x"), &json!("partial")));
+    assert_eq!((&welds[0]["sides"][1]["groove"], &welds[0]["sides"][1]["penetration"]), (&json!("x"), &json!("partial")));
+    // W2
+    assert_eq!((&welds[1]["root"], &welds[1]["root_gap_mm"]), (&json!("as_welded"), &json!(1.0)));
+    assert_eq!((&welds[1]["sides"][0]["groove"], &welds[1]["sides"][0]["penetration"]), (&json!("bevel"), &json!("full")));
+    assert_eq!((&welds[1]["sides"][1]["groove"], &welds[1]["sides"][1]["penetration"]), (&Value::Null, &Value::Null));
+    // W3
+    assert_eq!((&welds[2]["root"], &welds[2]["root_gap_mm"]), (&Value::Null, &Value::Null));
+    assert_eq!((&welds[2]["sides"][0]["groove"], &welds[2]["sides"][0]["penetration"]), (&Value::Null, &Value::Null));
+    assert_eq!((&welds[2]["sides"][1]["groove"], &welds[2]["sides"][1]["penetration"]), (&json!("bevel"), &json!("partial")));
+    // W4
+    assert_eq!((&welds[3]["root"], &welds[3]["root_gap_mm"]), (&json!("as_welded"), &Value::Null));
+    assert_eq!((&welds[3]["sides"][0]["groove"], &welds[3]["sides"][0]["penetration"]), (&json!("v"), &json!("partial")));
+    assert_eq!((&welds[3]["sides"][1]["groove"], &welds[3]["sides"][1]["penetration"]), (&json!("bevel"), &json!("full")));
+    // W5 & W6
+    for w in [&welds[4], &welds[5]] {
+        assert_eq!((&w["root"], &w["back_run_after"], &w["root_height_mm"]), (&json!("as_welded"), &Value::Null, &Value::Null), "{w}");
+    }
+    // W7
+    assert_eq!(
+        (&welds[6]["root"], &welds[6]["back_run_after"], &welds[6]["root_height_mm"]),
+        (&json!("backing_permanent"), &Value::Null, &Value::Null)
+    );
+
+    let rows = records(run(&mut s, json!({"format": "csv"}))["text"].as_str().unwrap());
+    let tail = rows[0].len() - 6;
+    assert_eq!(rows[0][tail..], GROOVE_AND_ROOT_COLUMNS);
+    let expected_csv = [
+        ["x", "partial", "as_welded", "", "2.0", ""],
+        ["x", "partial", "as_welded", "", "2.0", ""],
+        ["bevel", "full", "as_welded", "", "1.0", ""],
+        ["", "", "as_welded", "", "1.0", ""],
+        ["", "", "", "", "", ""],
+        ["bevel", "partial", "", "", "", ""],
+        ["v", "partial", "as_welded", "", "", ""],
+        ["bevel", "full", "as_welded", "", "", ""],
+        ["v", "full", "as_welded", "", "", ""],
+        ["v", "full", "as_welded", "", "", ""],
+        ["v", "full", "as_welded", "", "", ""],
+        ["v", "full", "as_welded", "", "", ""],
+        ["v", "full", "backing_permanent", "", "", ""],
+        ["v", "full", "backing_permanent", "", "", ""],
+    ];
+    assert_eq!(rows.len(), expected_csv.len() + 1);
+    for (i, want) in expected_csv.into_iter().enumerate() {
+        assert_eq!(rows[i + 1][tail..], want, "row {}", i + 1);
+    }
+}
+
+/// The inspection JSON embeds `Side`, so butt sides carry `groove` and `penetration` while non-butt
+/// sides leave them `null`, matching QA JSON; inspection CSV columns remain unchanged.
+#[test]
+fn inspection_json_carries_side_groove_and_penetration() {
+    let mut s = Session::default();
+    weld(&mut s, 1, 1, WeldSettings::default());
+    weld(
+        &mut s,
+        2,
+        2,
+        WeldSettings {
+            weld_type: "butt".into(),
+            groove: "bevel".into(),
+            penetration: "partial".into(),
+            size: [("h".into(), 1.0), ("s".into(), 4.0)].into(),
+            ..WeldSettings::default()
+        },
+    );
+    let sheet: Value = serde_json::from_str(run(&mut s, json!({"report": "inspection"}))["text"].as_str().unwrap()).unwrap();
+    let qa: Value = serde_json::from_str(run(&mut s, json!({}))["text"].as_str().unwrap()).unwrap();
+    assert_eq!(sheet["welds"][0]["sides"], qa["welds"][0]["sides"]);
+    assert_eq!(sheet["welds"][1]["sides"], qa["welds"][1]["sides"]);
+    assert_eq!((&sheet["welds"][0]["sides"][0]["groove"], &sheet["welds"][0]["sides"][0]["penetration"]), (&Value::Null, &Value::Null));
+    assert_eq!((&sheet["welds"][1]["sides"][0]["groove"], &sheet["welds"][1]["sides"][0]["penetration"]), (&json!("bevel"), &json!("partial")));
+    let csv = records(run(&mut s, json!({"report": "inspection", "format": "csv"}))["text"].as_str().unwrap());
+    assert_eq!(csv[0].last().map(String::as_str), Some("test_date"));
 }

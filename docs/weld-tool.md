@@ -446,8 +446,10 @@ carry the same `id`, and `side_count` says how many rows the weld has.
   `no_longer_fits`, `lost`, `ambiguous`, `failed`, `suppressed`, `converted`) and `status_reason` its `why`.
   `statuses: ["built"]` lists only the welds that build. Nothing is saved.
 - `execution_class` is the design's (`weld.execution_class`), `null` / empty where it has none.
-- Each side has its own type, sizes and spans: `weld_type`, `size` and `spans` of each of the JSON's `sides`, the
-  size columns and the column `side_weld_type` of its CSV row. The weld's own `weld_type` is the arrow side's.
+- Each side has its own type, sizes, spans, and (for butt sides) groove preparation: `weld_type`, `groove`,
+  `penetration`, `size` and `spans` of each of the JSON's `sides` (also carried on `inspection` JSON's `sides`),
+  the size columns and `side_weld_type`, `groove` and `penetration` of its CSV row. The weld's own `weld_type` is
+  the arrow side's.
 - `density_kg_m3` is the density saved with the weld, and `mass_kg` that density times the volume of
   its beads as they are built, both sides together: count it once per `id`. The penetration (`s`)
   of a fillet or an edge weld is left out: it is melted base metal, not deposited. Without a density, or
@@ -462,8 +464,20 @@ carry the same `id`, and `side_count` says how many rows the weld has.
   screen points, font, and in JSON alone `tail_lines` and `jogged`), in CSV `symbol_colour`, `symbol_line_width_pt`, `symbol_font` and
   `symbol_font_size_pt`; `bead_colour` is the weld's own bead colour, and `review` the mark set by hand (`weld.review`, or Review Mark in the weld's menu): draft, checked or approved. A colour is `[r, g, b]` in
   JSON and `#RRGGBB` in CSV; what is not set on the weld is `null` / empty.
-- `treatment` is the weld's `preheat`, `pwht` and `low_hydrogen`, in CSV the last three columns; `null`
-  / empty for a weld with none.
+- `treatment` is the weld's `preheat`, `pwht` and `low_hydrogen`; `null` / empty for a weld with none.
+- `groove`, `penetration`, `root`, `back_run_after`, `root_gap_mm` and `root_height_mm` give a butt weld's
+  groove preparation and root settings (appended as the last six columns of the CSV in that order). In JSON,
+  `groove` and `penetration` are on each side (adjusted where the builder changes them, as on a sized flare
+  groove) and the four root fields are on the weld, following the arrow side (so a weld whose arrow side is a
+  fillet and whose other side is a butt has `null` / empty root fields); in CSV the root fields repeat on each
+  side's row. All six are `null` / empty for non-groove weld types (internal defaults are never exported).
+  `penetration` (`full` or `partial`) is how the weld is specified and built, not proof of fusion. On a butt
+  weld laid from both sides, `backing_run` and `melt_through` export as `as_welded` (the other side's weld
+  takes the place of a root bead, as on the symbol). `back_run_after` (`true` or `false`) is set only when
+  `root` is `backing_run`, `root_height_mm` is the asked-for root reinforcement height in mm only when `root`
+  is `melt_through` and a height was given, and `root_gap_mm` is the asked-for root gap in mm (`0` is
+  preserved; `null` / empty means no explicit gap was set — the plates' own modelled gap, or the default gap
+  on a sketch path).
 - `finishing` is how its face is finished after welding (`chipping`, `grinding`, `machining`, `polishing`).
 - `three_sides` says the weld is marked as one on three sides of a part, which `gb_t_324_2008` alone has a sign for.
 
