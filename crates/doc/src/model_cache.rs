@@ -2597,6 +2597,7 @@ impl Model {
                 state: state.clone(),
                 unchecked: None,
                 unretried: false,
+                size_unsearched: false,
                 charged: false,
             })
             .collect();
@@ -2940,6 +2941,7 @@ impl Model {
                 state: state.unwrap_or_else(|| before.clone()),
                 unchecked: None,
                 unretried: false,
+                size_unsearched: false,
                 charged: false,
             };
             skipped_matches_doc &= result.skipped == (f.suppressed || i >= marker);

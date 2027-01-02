@@ -1,5 +1,6 @@
 //! The session's guards: each test fails without the guard it names.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use solidcore::SolidError;
@@ -1512,6 +1513,44 @@ fn an_answer_that_joins_nothing_is_tried_with_the_short_line_crossing() {
     assert_eq!(run([false, true], [false, false]), 2);
 }
 
+/// An operation refused after planes of far faces were counted runs once more with them left out.
+/// The second answer is taken only where it stands, and nothing runs twice where the first stands,
+/// where no such planes were met, or inside an operation that leaves them out already.
+#[test]
+fn a_refusal_with_far_planes_counted_is_tried_again_leaving_them_out() {
+    let run = |meets: bool, answers: [i32; 2]| {
+        let mut left_out = Vec::new();
+        let answer = settling_far_planes(
+            || {
+                // (readings made anew for an attempt keep what is left out)
+                settling_contacts(
+                    || {
+                        CONTACTS.with(|c| {
+                            let c = c.borrow();
+                            let planes = c.far_planes();
+                            if meets {
+                                planes.note_met();
+                            }
+                            left_out.push(planes.left_out());
+                            answers[usize::from(planes.left_out())]
+                        })
+                    },
+                    |_| true,
+                )
+            },
+            |r| *r > 0,
+        );
+        (answer, left_out)
+    };
+    assert_eq!(run(true, [-1, 2]), (2, vec![false, true]));
+    assert_eq!(run(true, [-1, -2]), (-1, vec![false, true]));
+    assert_eq!(run(true, [1, 2]), (1, vec![false]));
+    assert_eq!(run(false, [-1, 2]), (-1, vec![false]));
+    let leaving_out = ContactReadings::default().with_far_planes(&FarPlanes::leaving_out());
+    let inside = with_readings(leaving_out, || run(true, [-1, -2]));
+    assert_eq!(inside, (-2, vec![true]));
+}
+
 /// #27209 with #36862: a cut whose edge is split at a vertex the tolerance off it, in an operation
 /// that also added a crossing and whose answer is wrong at a dip beside it. Made again without the
 /// crossing it is as wrong, for the split is still there, and that refusal is to lead to the cut
@@ -2135,4 +2174,85 @@ fn a_sunk_cylinder_is_told_apart_once_and_starts_no_other_try() {
     assert_eq!(run(0, 2), (0, 1));
     assert_eq!(trying_again(|| run(0, 1)), (0, 0));
     assert!(!apart() && !later_try());
+}
+
+/// What the call of the judge in the test below holds: a judge is a plain function, which can only
+/// leave it here.
+static JUDGE_HOLDS: AtomicUsize = AtomicUsize::new(0);
+
+/// Work on memos of its own ([`with_memos_of_its_own`]) has them on the kernel of each call, on
+/// its workers', on the threads it shares its items with and on the thread that judges a blend
+/// ([`crate::body::FinishJudge`]), where the application named memos for every kernel. After it,
+/// also after an error and a panic, this thread's calls are on the application's again, and no
+/// kernel waiting for a call holds any other.
+#[test]
+fn work_on_memos_of_its_own_leaves_the_applications_to_every_other_call() {
+    in_own_process(
+        "session::tests::work_on_memos_of_its_own_leaves_the_applications_to_every_other_call",
+        || {
+            all_fixes();
+            let named = SharedMemos::default();
+            set_shared_memos(named.clone());
+            let held = |k: &Kernel| Arc::as_ptr(&k.certificates) as usize;
+            let mut app = Kernel::new(&KernelOptions::default());
+            app.share_memos(&named);
+            let app = held(&app);
+            let call = || run("holds", |k| Ok(held(k))).unwrap();
+            let workers = || {
+                run("workers", |k| {
+                    run_parallel(k, (0..64).collect(), |wk, _: i32| Ok(held(wk)))
+                })
+                .unwrap()
+            };
+            let threads = || map_parallel((0..64).collect(), |_: i32| Ok(call())).unwrap();
+            let judge = || {
+                let judged = |_: Body| {
+                    let held = run("judge", |k| Ok(Arc::as_ptr(&k.certificates) as usize)).ok()?;
+                    JUDGE_HOLDS.store(held, Ordering::SeqCst);
+                    Some(true)
+                };
+                let body = make_box([0.0; 3], [1.0; 3]).unwrap();
+                let judge = crate::body::FinishJudge(judged);
+                let verdict = crate::body::judged_between_calls(body, judge);
+                assert_eq!(verdict, Ok(Some(true)));
+                JUDGE_HOLDS.load(Ordering::SeqCst)
+            };
+            let only_the_apps = |when: &str| {
+                assert_eq!(call(), app, "{when}");
+                assert!(workers().iter().all(|&m| m == app), "{when}: workers");
+                assert!(threads().iter().all(|&m| m == app), "{when}: threads");
+                assert_eq!(judge(), app, "{when}: judge");
+                let idle = IDLE.lock().unwrap();
+                assert!(idle.iter().all(|k| held(k) == app), "{when}: idle kernels");
+            };
+            only_the_apps("before");
+
+            let own = with_memos_of_its_own(|| {
+                let own = call();
+                assert_ne!(own, app);
+                assert_eq!(call(), own, "one set for all of the work");
+                assert!(workers().iter().all(|&m| m == own), "workers");
+                assert!(threads().iter().all(|&m| m == own), "threads");
+                assert_eq!(judge(), own, "judge");
+                let nested = with_memos_of_its_own(call);
+                assert!(nested != own && nested != app);
+                assert_eq!(call(), own, "after work inside it on others");
+                own
+            });
+            assert_ne!(own, app);
+            only_the_apps("after");
+
+            let failed: Result<()> = with_memos_of_its_own(|| {
+                run("fails", |_| {
+                    Err(SolidError::invalid_input("fails", "on purpose"))
+                })
+            });
+            assert!(failed.is_err());
+            only_the_apps("after an error");
+
+            let panicked = catch_unwind(|| with_memos_of_its_own(|| panic!("on purpose")));
+            assert!(panicked.is_err());
+            only_the_apps("after a panic");
+        },
+    );
 }

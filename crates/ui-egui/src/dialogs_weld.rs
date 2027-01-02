@@ -1743,6 +1743,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             // the corners that turn either way get a ghost of the shape a click gives (pg2 W2):
             // built once more after the beads are shown, so the preview never waits for it
             let flare = state.panel.weld_type == WeldType::Fillet && built.from.0.weld_type == "butt";
+            let between_bars = built.from.0.groove == "flare_v";
             let turned: Vec<([f64; 3], &'static str)> = built.beads.as_ref().map_or(Vec::new(), |preview| {
                 preview.corners.iter().filter(|c| c.2).map(|&(at, now, _, rounds)| (at, state.panel.corner_next(now, rounds))).collect()
             });
@@ -1836,7 +1837,11 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             if flare {
                 state.panel.pick_type(WeldType::Butt);
                 state.told_type = Some(WeldType::Butt);
-                app.set_status("Two round bars side by side: switched to a butt weld with a flare-V groove.", false);
+                if between_bars {
+                    app.set_status("Two round bars side by side: switched to a butt weld with a flare-V groove.", false);
+                } else {
+                    app.set_status(tr!(app, "ui.weld.switched_through_gap").to_string(), false);
+                }
             }
             let read = built.groove;
             state.panel.groove_read = read.is_some();
@@ -2540,9 +2545,12 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         object.insert("face2".into(), json!(halves.then(|| face_name(p.face2))));
         object.insert("density".into(), json!((!p.density.trim().is_empty()).then_some(&p.density)));
         object.insert("overlap".into(), json!((overlapped && !p.overlap.trim().is_empty() && !no_overlap).then_some(&p.overlap)));
-        // (what is set on the symbol alone, else the weld's own)
+        // (what is set on the symbol alone, else the weld's own — unless an edited weld's symbol
+        // carries a groove depth, which `weld.create` keeps on the rebuilt symbol or refuses to lose)
         let set = crate::weld_panel::symbol::by_hand_sent(p);
-        let symbol = if set.is_empty() { json!(crate::weld_panel::symbol::record(p).ok()) } else { json!({"by_hand": set}) };
+        let given_depth = p.groove_depths.iter().any(Option::is_some);
+        let symbol =
+            if !set.is_empty() { json!({"by_hand": set}) } else { json!(crate::weld_panel::symbol::record(p).ok().filter(|_| !given_depth)) };
         object.insert("symbol".into(), symbol);
     }
     // a text of the symbol's tail: one trimmed line, left out when empty
@@ -3158,6 +3166,7 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     let mut d = opened_with(app, &w.settings)?;
     if let Kind::Weld(state) = &mut d.kind {
         (state.panel.number, state.editing) = (w.name(), Some(id));
+        state.panel.groove_depths = w.symbol.as_ref().map(|symbol| symbol.groove_depths()).unwrap_or_default();
         state.saved = Some(Box::new(w.settings.clone()));
     }
     Some(d)
@@ -4550,6 +4559,15 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
     builder_notices(app, id).into_iter().chain(unknown).chain(symbol).chain(level_notice(app, id)).chain(length_notices(app, id)).collect()
 }
 
+/// The text of a fillet angle outside its band (the window's `angle_outside_standard`): under the band, one more sentence says how
+/// the two editions of EN 1993-1-8 differ (W230). At the band's edges and over it, the sentence is not added.
+fn angle_outside_text(app: &SolveApp, degrees: f64, least: f64, most: f64, source: &str) -> String {
+    let under = degrees < least;
+    let [degrees, least, most] = [degrees, least, most].map(|v| format!("{v:.0}"));
+    let text = tr!(app, "ui.weld.notice.angle_outside_standard", degrees = &degrees, least = &least, most = &most, source = source);
+    if under { format!("{text} {}", tr!(app, "ui.weld.notice.angle_under_editions")) } else { text }
+}
+
 /// What the weld check says of the lengths weld `id` is laid in: gaps too wide, lengths too short (T253), none at an end (T332).
 fn length_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> {
     let told = id.map_or_else(Vec::new, |id| app.session.weld_lengths_told(id));
@@ -4679,8 +4697,7 @@ fn builder_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> {
                 }
                 "angle_outside_standard" => {
                     let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
-                    let [degrees, least, most] = [value("degrees")?, value("least")?, value("most")?].map(|v| format!("{v:.0}"));
-                    let text = tr!(app, "ui.weld.notice.angle_outside_standard", degrees = &degrees, least = &least, most = &most, source = source);
+                    let text = angle_outside_text(app, value("degrees")?, value("least")?, value("most")?, source);
                     Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.angle_outside_standard", text: Some(text), action: None })
                 }
                 "angle_outside_preparation" => {
@@ -4746,6 +4763,7 @@ pub(crate) fn applied_again(app: &SolveApp, state: &mut WeldDialog) {
         state.panel.add_fillet &= state.panel.takes_fillet.is_some();
     }
     (state.editing, state.saved, state.start) = (None, None, None);
+    state.panel.groove_depths = [None; 2];
     state.panel.spot_row = None;
     // the next bead is a weld of its own: it replaces none and takes none in
     (state.editing, state.start, state.fuse, state.offered) = (None, None, None, Value::Null);

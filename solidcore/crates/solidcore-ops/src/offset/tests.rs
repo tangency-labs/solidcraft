@@ -7878,6 +7878,77 @@ fn two_holes_grown_until_they_merge_are_cut_by_their_rings_together() {
     }
 }
 
+/// The plate of [`two_holes_grown_until_they_merge_are_cut_by_their_rings_together`] with its
+/// upright edge at the origin rounded or chamfered by 4 first, which stores the plate's cylinders
+/// with u and v swapped. The rings did not take such a wall, so the two holes grown by 3 were
+/// refused though the edge is nowhere near them. The volume and the area are the plain plate's
+/// less what the edge loses: a corner of area `c` (`16 - 4 pi` rounded, 8 chamfered) from the
+/// height 8, the top and the bottom, and `8 - 2 pi` or `8 - 4 sqrt 2` from the outline. One hole,
+/// and a boss of radius 3 and height 5 on the top, move by one ring each, both ways.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form's angle and roots, not ops geometry
+fn holes_and_bosses_move_by_their_rings_after_an_edge_is_rounded() {
+    use solidcore::kernel::WorkCounters;
+    all_fixes();
+    let a = det::acos(5.0 / 6.0);
+    let union = 72.0 * (PI - a) + 10.0 * 11f64.sqrt();
+    for (kind, corner, outline) in [
+        (Blend::Round, 16.0 - 4.0 * PI, 8.0 - 2.0 * PI),
+        (Blend::Chamfer, 8.0, 8.0 - 4.0 * 2f64.sqrt()),
+    ] {
+        let part = |boss: bool| {
+            let mut b = make_box([0.0; 3], [40.0, 30.0, 8.0]).unwrap();
+            for x in [15.0, 25.0] {
+                let hole = make_cylinder([x, 15.0, -1.0], 3.0, 10.0).unwrap();
+                b = crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+            }
+            if boss {
+                let post = make_cylinder([34.0, 24.0, 8.0], 3.0, 5.0).unwrap();
+                b = crate::boolean::boolean(b, post, crate::BooleanOp::Union)
+                    .unwrap()
+                    .unwrap();
+            }
+            let e = edge_at(&b, [0.0, 0.0, 4.0]);
+            blend(&b, kind, &[e], &[4.0], &[], Corners::Filled).unwrap();
+            b
+        };
+        let moved = |at: &[[f64; 3]], boss: bool, d: f64, want_rings, want_v: f64| {
+            let what = format!("{kind:?}, {at:?} moved {d}");
+            let b = part(boss);
+            let o = order(&b);
+            let walls: Vec<_> = at.iter().map(|&p| through(&b, &o, p)).collect();
+            let (moved, rings) = session::counted(WorkCounters::cylinder_rings, || {
+                offset_faces(&b, &o, &walls, d)
+            });
+            moved.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_eq!(rings, want_rings, "{what}: rings");
+            let v = volume(&b);
+            assert!(rel(v, want_v) < 1e-9, "{what}: V {v} vs {want_v}");
+            assert_eq!(b.solid_count().unwrap(), 1, "{what}");
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}: {}", report.text);
+            b
+        };
+        let (one, two, post) = ([15.0, 18.0, 4.0], [25.0, 18.0, 4.0], [34.0, 27.0, 10.5]);
+        let plate = 1200.0 - corner;
+
+        let b = moved(&[one, two], false, -3.0, 2, 8.0 * (plate - union));
+        let want_a = 2.0 * (plate - union) + 8.0 * (140.0 - outline + 24.0 * (PI - a));
+        let area = b.area(1e-10).unwrap();
+        assert!(rel(area, want_a) < 1e-9, "{kind:?}: A {area} vs {want_a}");
+
+        for (d, hole, boss) in [(-1.0, 4.0_f64, 2.0_f64), (1.0, 2.0, 4.0)] {
+            let less = PI * (9.0 + hole * hole);
+            moved(&[one], false, d, 1, 8.0 * (plate - less));
+            let holes = 18.0 * PI;
+            let post_v = 5.0 * PI * boss * boss;
+            moved(&[post], true, d, 1, 8.0 * (plate - holes) + post_v);
+        }
+    }
+}
+
 /// A bore of radius 8 through a 40 x 40 x 7 plate, and a boss of radius 8 and height 7 on it,
 /// with holes of radius 1.75 centred on the rim, so the wall is left in arcs. All arcs moved
 /// together by less than 1.75 still cross the holes. Moved further they pass them: the holes
@@ -36168,22 +36239,68 @@ fn turned_arc(a: f64, b: f64, z0: f64, z1: f64) -> f64 {
 /// them: the hollow was 4 high, with no word, since the opening counted as an outside of the wall
 /// and lies nearer to that floor than 8. Such a shell is refused, or right.
 ///
+/// So is a cone that widens upwards, of radius 14 at the bottom and 19.83 at z = 20, its top edge
+/// rounded 12.5 (solidcraft#43457): the round's arc is about r = 3.166, z = 7.5 and meets the cone
+/// at z = 4.002. By 9 the floor's inset cuts the round's, an arc of radius 3.5, 1.5 above its
+/// middle, and the hollow builds. By 10 it only touches that arc and by more it passes it, and the
+/// hollow is the opening's circle straight down to the floor's wall. The false floor, 10 above the
+/// side's end, is within the wall of the round's rim, 6.8 from it on the axis, but the first place
+/// past the wall is not: at height 10.02 it is 10.47 from the rim.
+///
 /// A plate with a thin pin under it, its open top nearer to the pin's foot than the wall is
 /// thick on the way to it, still builds with the pin solid.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_shell_leaves_no_straight_side_solid_under_an_opening_near_by() {
     all_fixes();
-    let b = make_cylinder([0.0; 3], 30.0, 15.0).unwrap();
-    let rim = edge_at(&b, [0.0, 30.0, 15.0]);
-    blend(&b, Blend::Round, &[rim], &[12.0], &[], Corners::Filled).unwrap();
     let whole = 2700.0 * PI + turned_arc(18.0, 12.0, 0.0, 12.0);
-    assert!(rel(volume(&b), whole) < 1e-9, "{} {whole}", volume(&b));
-    let o = order(&b);
-    let open = through(&b, &o, [3.0, 4.0, 15.0]);
-    if shell(&b, &o, &[open], -8.0).is_ok() {
-        let want = whole - 324.0 * 7.0 * PI;
-        assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+    let lean = 5.83 / 20.0;
+    let long = 1.0_f64.hypot(lean);
+    // the opening's radius, and where the cone runs into the round
+    let mouth = 14.0 + 7.5 * lean - 12.5 * long;
+    let joint = 7.5 - 12.5 * lean / long;
+    let there = 14.0 + lean * joint;
+    let wide_whole = PI * joint / 3.0 * (196.0 + 14.0 * there + there * there)
+        + turned_arc(mouth, 12.5, joint - 7.5, 12.5);
+    let straight = |r: f64, high: f64| PI * r * r * high;
+    let cut = turned_arc(mouth, 3.5, 1.5, 3.5) + straight(mouth, 9.0);
+    // (wall, hollow, whether it has to build)
+    let of_tank = [(8.0, straight(18.0, 7.0), false)];
+    let of_wide = [
+        (9.0, cut, true),
+        (10.0, straight(mouth, 10.0), false),
+        (10.1, straight(mouth, 9.9), false),
+    ];
+    for (foot, r, height, round, whole, walls) in [
+        (30.0, 30.0, 15.0, 12.0, whole, &of_tank[..]),
+        (14.0, 19.83, 20.0, 12.5, wide_whole, &of_wide[..]),
+    ] {
+        for &(wall, hollow, builds) in walls {
+            let what = format!("height {height}, wall {wall}");
+            let b = if foot < r {
+                crate::make_cone([0.0; 3], foot, r, height).unwrap()
+            } else {
+                make_cylinder([0.0; 3], r, height).unwrap()
+            };
+            let rim = edge_at(&b, [0.0, r, height]);
+            blend(&b, Blend::Round, &[rim], &[round], &[], Corners::Filled).unwrap();
+            let is = |want: f64| {
+                let v = volume(&b);
+                assert!(rel(v, want) < 1e-9, "{what}: {v} {want}");
+            };
+            is(whole);
+            let o = order(&b);
+            let open = through(&b, &o, [1.0, 2.0, height]);
+            match shell(&b, &o, &[open], -wall) {
+                Ok(()) => is(whole - hollow),
+                // the shell's own refusal, the side and the floor not taken off
+                Err(Error::OffsetRefused {
+                    why: crate::OffsetRefusal::EdgeVanishes { .. },
+                    ..
+                }) if !builds => is(whole),
+                Err(other) => panic!("{what}: {other:?}"),
+            }
+        }
     }
 
     for (height, wall) in [(6.0, 3.5), (20.0, 3.5)] {

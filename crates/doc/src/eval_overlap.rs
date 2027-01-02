@@ -644,7 +644,7 @@ impl Pending {
             Arc::new(Pending { state: Mutex::new(PendingState::Settling), settled: std::sync::Condvar::new(), retry: true, cancel: cancel.clone() });
         let ended = pending.clone();
         kernel::kernel_thread("feature-retry")
-            .spawn(kernel::held_kernel::carrying(move || {
+            .spawn(kernel::held_kernel::carrying(crate::worker_scope::carrying(move || {
                 let made = kernel::guard("the second try", || Ok(cancel.stop.within(made)));
                 cancel.finished();
                 let outcome = match made {
@@ -653,7 +653,7 @@ impl Pending {
                 };
                 *ended.state.lock().unwrap_or_else(|e| e.into_inner()) = PendingState::Ended(outcome);
                 ended.settled.notify_all();
-            }))
+            })))
             .ok()?;
         Some(pending)
     }

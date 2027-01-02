@@ -146,11 +146,13 @@ fn arr(v: [f64; 3]) -> Vec3 {
     Vec3::new(v[0], v[1], v[2])
 }
 
-/// The design a run simulates: its active assembly with the pending moves applied.
+/// The design a run simulates: its active assembly with the pending moves applied, and not the
+/// placements an exploded view only shows ([`Session::uncaptured_moves`]).
 fn run_document(s: &Session) -> solidcraft_doc::Document {
     let mut doc = s.doc.active_assembly().into_owned();
+    let moves = s.uncaptured_moves();
     for occurrence in &mut doc.occurrences {
-        if let Some(transform) = s.pending_moves.get(&occurrence.id) {
+        if let Some(transform) = moves.get(&occurrence.id) {
             occurrence.transform = *transform;
         }
     }
