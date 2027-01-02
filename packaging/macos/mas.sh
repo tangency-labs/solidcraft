@@ -49,6 +49,8 @@ while [ $# -gt 0 ]; do
 done
 # Keep in sync with LSMinimumSystemVersion in Info.plist.in.
 export MACOSX_DEPLOYMENT_TARGET=11.0
+# The package ships stripped, so leave out line tables (matching packaging/macos/package.sh).
+export CARGO_PROFILE_RELEASE_DEBUG="${CARGO_PROFILE_RELEASE_DEBUG:-false}"
 # build <target>...: the store flavour of the app, the CLI and the Quick Look extensions.
 build() {
   local args=()

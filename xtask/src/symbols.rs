@@ -115,14 +115,13 @@ fn index_from_object(bytes: &[u8], require_anchor: bool) -> Result<Index, String
         }
     }
     symbols.sort_by_key(|symbol| symbol.address);
+    // Find `crash_symbols::slide_anchor` before deduping addresses: under size optimization,
+    // function merging can give an empty anchor the same address as another empty function.
+    let anchor = symbols.iter().find(|symbol| symbol.name.contains("12slide_anchor")).map(|symbol| symbol.address);
     symbols.dedup_by_key(|symbol| symbol.address);
     if symbols.is_empty() {
         return Err("the binary has no text symbols to index".into());
     }
-    // The crash reporter needs one symbol it can find at run time by address: the engine's
-    // `crash_symbols::slide_anchor` (crates/engine/src/crash_symbols.rs). Without it a report could
-    // name no frame, so a package without it is an error, not a smaller index.
-    let anchor = symbols.iter().find(|symbol| symbol.name.contains("12slide_anchor")).map(|symbol| symbol.address);
     match (anchor, require_anchor) {
         (Some(anchor), _) => Ok(Index { arch, anchor, text_end, symbols }),
         (None, false) => Ok(Index { arch, anchor: 0, text_end, symbols }),

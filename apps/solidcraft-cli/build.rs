@@ -6,14 +6,31 @@
 mod build_stamp;
 mod evaluation_source;
 
+/// True only for Cargo's `release` profile (not `profiling`, which also sets `PROFILE=release`).
+fn is_release_profile() -> bool {
+    let Some(out_dir) = std::env::var_os("OUT_DIR") else { return false };
+    let components: Vec<_> = std::path::Path::new(&out_dir).components().collect();
+    components
+        .iter()
+        .rposition(|c| c.as_os_str() == "build")
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| components.get(i))
+        .is_some_and(|c| c.as_os_str() == "release")
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_stamp.rs");
     println!("cargo:rerun-if-changed=evaluation_source.rs");
     build_stamp::stamp();
     evaluation_source::stamp();
-    let windows = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows");
-    if windows && std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|env| env == "msvc") {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "macos" && is_release_profile() {
+        // Restrict Mach-O exports of the standalone CLI executable to `_main` so `LC_DYLD_INFO_ONLY`
+        // does not retain unstrippable export trie entries.
+        println!("cargo:rustc-link-arg-bin=solidcraft-cli=-Wl,-exported_symbol,_main");
+    }
+    if target_os == "windows" && std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|env| env == "msvc") {
         println!("cargo:rustc-link-arg-bins=/STACK:8388608");
         // As the app does (apps/solidcraft/build.rs): opengl32.dll loads only if something calls
         // OpenGL, which the CLI never does (its headless devices use D3D12 or Vulkan), so it starts on
