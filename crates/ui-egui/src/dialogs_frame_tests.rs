@@ -1728,6 +1728,21 @@ fn a_centreline_is_hovered_within_8_px_and_clicked_to_select() {
     assert!(!super::open_menu(&mut app, middle));
 }
 
+/// #42042: the centreline is found from farther or nearer as the Selection distance says.
+#[test]
+fn a_centreline_follows_the_selection_distance() {
+    let mut app = box_app();
+    let (a, b) = diagonal(&mut app);
+    let proj = model_proj(&app);
+    let across = (b - a).normalized().rot90();
+    for distance in [1.0, 6.0, 12.0, 20.0_f32] {
+        app.preferences.selection_distance = distance;
+        let reach = distance * 8.0 / 6.0;
+        let near = |px: f32| super::tube_hover(&app, &crate::viewport::pick(&app, &proj, a + (b - a) * 0.5 + across * px)).is_some();
+        assert_eq!([reach - 0.3, reach + 0.3].map(near), [true, false], "at {distance} pixels");
+    }
+}
+
 /// A click on a line member's sketch line picks the line as before (it comes out of the path):
 /// the centreline over it takes a click only where nothing else would be picked.
 #[test]

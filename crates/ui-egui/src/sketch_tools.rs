@@ -2246,11 +2246,12 @@ pub(crate) fn corner_point(app: &SolveApp, proj: &Proj, pos: Pos2, curves_ok: bo
     let st = crate::open_meshing::session_world(&app.session);
     let ss = st.sketch(active_sketch(app)?)?;
     let sk = &ss.sketch;
+    let scale = crate::viewport::pick_scale(app);
     sk.points
         .iter()
         .enumerate()
         .filter_map(|(pi, point)| {
-            let distance = proj.to_screen(ss.plane.to_world(point.pos))?.distance(pos);
+            let distance = proj.to_screen(ss.plane.to_world(point.pos))?.distance(pos) / scale;
             if distance >= 8.0 {
                 return None;
             }
