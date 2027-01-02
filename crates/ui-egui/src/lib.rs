@@ -7282,6 +7282,8 @@ impl SolveApp {
             // Files dropped on the tab bar open in tabs of their own there.
             #[cfg(not(target_arch = "wasm32"))]
             documents::take_file_drops(self, ctx);
+            #[cfg(not(target_arch = "wasm32"))]
+            render_workspace::library::take_drops(self, ctx);
             let dropped: Vec<String> =
                 ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files)).iter().map(|f| f.path().to_string_lossy().to_string()).collect();
             self.drop_paths(&dropped);

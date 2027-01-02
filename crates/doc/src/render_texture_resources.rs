@@ -46,6 +46,10 @@ impl TextureResource {
     /// Import runs on the caller's existing worker. Full decode rejects corrupt streams;
     /// the temporary source and pixels are released before immutable publication.
     pub fn new(bytes: Vec<u8>, provenance: TextureProvenance) -> Result<Self> {
+        Self::with_pixels(bytes, provenance).map(|(resource, _)| resource)
+    }
+    /// Importers can extract multiple linear maps from the same validated decode.
+    pub fn with_pixels(bytes: Vec<u8>, provenance: TextureProvenance) -> Result<(Self, solidcraft_render::texture_input::DecodedTexture)> {
         provenance.validate()?;
         if bytes.is_empty() || bytes.len() > MAX_TEXTURE_BYTES || bytes.capacity() > MAX_TEXTURE_BYTES {
             return Err(invalid("encoded texture capacity must contain at most 16 MiB"));
@@ -60,8 +64,8 @@ impl TextureResource {
             return Err(invalid("embedded texture dimensions exceed 1024x1024"));
         }
         source.validate_static_source().map_err(|e| invalid(e.to_string()))?;
-        source.decode(|| false).map_err(|e| invalid(e.to_string()))?;
-        Ok(Self { id: HdrId::of(&bytes), bytes: Arc::new(bytes), dimensions, provenance })
+        let pixels = source.decode(|| false).map_err(|e| invalid(e.to_string()))?;
+        Ok((Self { id: HdrId::of(&bytes), bytes: Arc::new(bytes), dimensions, provenance }, pixels))
     }
     pub fn id(&self) -> HdrId {
         self.id
@@ -458,6 +462,8 @@ mod tests {
         let id = resource.id();
         let embedded = EmbeddedSurfaceSource {
             kind: EmbeddedSurfaceKind::Embedded,
+            occlusion: None,
+            recipes: Vec::new(),
             base_color: Some(id),
             normal_open_gl: None,
             roughness: Some(id),
@@ -595,6 +601,8 @@ mod tests {
             target: RenderBodyTarget { definition: "Wood".into(), feature: 7, component: 0, occurrence_path: vec![] },
             source: SurfaceSource::Embedded(EmbeddedSurfaceSource {
                 kind: EmbeddedSurfaceKind::Embedded,
+                occlusion: None,
+                recipes: Vec::new(),
                 base_color: Some(id),
                 normal_open_gl: None,
                 roughness: None,

@@ -8677,6 +8677,8 @@ mod tests {
                 SavedSurface {
                     target: RenderBodyTarget { definition: "Wood".into(), feature: 7, component: 0, occurrence_path: vec![] },
                     source: SurfaceSource::Embedded(EmbeddedSurfaceSource {
+                        occlusion: None,
+                        recipes: Vec::new(),
                         kind: EmbeddedSurfaceKind::Embedded,
                         base_color: Some(id),
                         normal_open_gl: None,

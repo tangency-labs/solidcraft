@@ -17,6 +17,16 @@ pub struct TextureFile {
     pub path: String,
     /// Optional lowercase SHA-256 from an earlier selection or inspection.
     pub expected_sha256: Option<String>,
+    /// Linear scalar component (r, g, b or a). No implicit alpha or luminance conversion.
+    pub channel: Option<char>,
+    #[serde(default)]
+    pub invert: bool,
+    /// Flip tangent Y once, independently of the placement frame.
+    #[serde(default)]
+    pub directx: bool,
+    /// Keep a PNG working copy when the native CPU reader cannot use this encoding.
+    #[serde(default)]
+    pub portable_png: bool,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -28,6 +38,9 @@ pub struct TextureFiles {
     pub normal_opengl: Option<TextureFile>,
     pub roughness_linear: Option<TextureFile>,
     pub metallic_linear: Option<TextureFile>,
+    pub occlusion_linear: Option<TextureFile>,
+    /// R occlusion, G roughness, B metallic. Mutually exclusive with separate scalar assignments.
+    pub orm: Option<TextureFile>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -84,6 +97,9 @@ pub struct ImportResult {
     pub setup: Value,
     pub resources: Vec<String>,
     pub self_contained: bool,
+    pub warnings: Vec<String>,
+    /// Original source metadata keyed by map role. Never includes paths.
+    pub inputs: std::collections::BTreeMap<String, ImageInfo>,
     pub mapping_space: String,
 }
 
@@ -106,4 +122,12 @@ pub struct ListResult {
 pub struct RemoveResult {
     pub sha256: String,
     pub removed: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ImageInfo {
+    pub sha256: String,
+    pub width: u32,
+    pub height: u32,
+    pub channels: String,
 }

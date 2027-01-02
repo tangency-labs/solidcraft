@@ -67,7 +67,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("appearance")
         .contract(&surface_resources::IMPORT_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::render_surface_resources::ImportResult>)
-        .params("name; set?: typed CPU raytrace or GPU path setup patch; body_index and body_name from render.scene; frame: world-mm origin/u/v physical repeat vectors; maps: explicit base_color_srgb/normal_opengl/roughness_linear/metallic_linear {path,expected_sha256?}; provenance:{author,source,license}; normal_strength?:1; flip_v?:false; replace?:false. Captures exact PNG/JPEG bytes and saves definition-local binding in one undo. CPU maps require noninterlaced 8-bit PNG. Saved designs reopen without the source files."),
+        .params("name; set?: typed CPU raytrace or GPU path setup patch; body_index and body_name from render.scene; frame: world-mm origin/u/v physical repeat vectors; maps: explicit base_color_srgb/normal_opengl/roughness_linear/metallic_linear/occlusion_linear or packed orm (RGB), each {path,expected_sha256?,channel?:r/g/b/a,invert?,directx?,portable_png?}; provenance:{author,source,license}; normal_strength?:1; flip_v?:false; replace?:false. Captures exact PNG/JPEG bytes and saves definition-local binding in one undo. CPU maps require noninterlaced 8-bit PNG. Saved designs reopen without the source files."),
     CommandSpec::new("render.texture.list", "List Embedded Surface Images", crate::checked!("render.texture.list", surface_resources::list))
         .icon("list").noundo().doc_only()
         .contract(&surface_resources::LIST_CONTRACT)

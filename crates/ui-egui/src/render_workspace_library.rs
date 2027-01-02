@@ -6,6 +6,8 @@ use cad_geom::det::DetMath;
 pub(super) mod review;
 #[path = "render_workspace_surface_import.rs"]
 mod surface_import;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use surface_import::take_drops;
 
 use super::{ImageMethod, materials, setups};
 use crate::ui_kit::BackingTooltipExt as _;
@@ -857,15 +859,16 @@ fn surface_panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     ) {
         switch_kind(&mut view, if scope == 0 { "surfaces" } else { "physical_profiles" });
     }
+    let mut image_field = None;
     if scope == 0 && !shared {
-        surface_import::controls(app, ui, &mut view);
+        image_field = surface_import::controls(app, ui, &mut view);
     }
     catalog_search(app, ui, &mut view, "render.stage_panels.search_surfaces");
     let layout = ui_kit::CatalogLayout::new(ui, "render:surface:catalog", 3);
     let body_top = ui.cursor().top();
     let body_height = layout.body(ui, |ui| {
         if scope == 0 && shared {
-            surface_import::controls(app, ui, &mut view);
+            image_field = surface_import::controls(app, ui, &mut view);
         }
         for entry in view.entries.clone() {
             let id = entry["id"].as_str().unwrap_or("");
@@ -914,6 +917,10 @@ fn surface_panel(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
     });
     restore_view(app, view);
+    // The host can answer the picker immediately. Restore the draft first.
+    if let Some(field) = image_field {
+        surface_import::pick(app, field);
+    }
 }
 fn light_reason(app: &SolveApp, _kind: &str) -> Option<String> {
     if app.render_workspace.view.method == ImageMethod::Raster {
@@ -1689,6 +1696,9 @@ fn saved_surface_content(app: &mut SolveApp, ui: &mut egui::Ui, target: Option<&
                 solidcraft_engine::doc::render_surface::SurfaceSource::Embedded(_) => tr!(app, "render.surface_import.embedded"),
             };
             ui.label(format!("{} - {} ({}): {:?}", source, binding.target.definition, binding.target.feature, binding.target.occurrence_path));
+            if let solidcraft_engine::doc::render_surface::SurfaceSource::Embedded(images) = &binding.source {
+                surface_import::saved_maps(app, ui, images);
+            }
             if ui_kit::button(ui, tr!(app, "render.inspector_replace"), ui_kit::Button::Normal).clicked() {
                 open_category(app, "surfaces");
             }
@@ -1868,7 +1878,7 @@ mod studio_browser_tests {
         view.target = view.targets.first().cloned();
         view.mapping_plane = 1;
         view.mapping_angle_deg = 90.0;
-        view.imported.path = path.to_string_lossy().into_owned();
+        view.imported.paths.insert("base_color_srgb", path.to_string_lossy().into_owned());
         view.imported.author = "Original test author".into();
         view.imported.source = "Original synthetic fixture".into();
         view.imported.license = "CC0-1.0".into();
@@ -1889,6 +1899,9 @@ mod studio_browser_tests {
             shot: h.app.render_workspace.view.name.clone(),
             method: h.app.render_workspace.view.method,
             snapshot: patch(&h.app).unwrap(),
+            check: false,
+            paths: h.app.render_workspace.view.library.imported.paths.clone(),
+            options: h.app.render_workspace.view.library.imported.options.clone(),
         }
     }
 
@@ -1927,8 +1940,98 @@ mod studio_browser_tests {
     }
 
     #[test]
+    fn image_import_keeps_four_distinct_roles_in_one_offline_undoable_binding() {
+        use solidcraft_engine::doc::render_surface::SurfaceSource;
+        let (mut h, mut view) = image_import_fixture();
+        for (field, rgb) in [("normal_opengl", [128, 128, 255]), ("roughness_linear", [128, 128, 128]), ("metallic_linear", [255, 255, 255])] {
+            let path = h.dir.join(format!("{field}.png"));
+            image::RgbImage::from_pixel(4, 4, image::Rgb(rgb)).save(&path).unwrap();
+            view.imported.paths.insert(field, path.to_string_lossy().into_owned());
+        }
+        let paths = view.imported.paths.clone();
+        let originals = paths.iter().map(|(&key, path)| (key, std::fs::read(path).unwrap())).collect::<BTreeMap<_, _>>();
+        let before = h.app.session.doc.to_json();
+        let undo = h.app.session.undo.len();
+        let pending = prepared_image_import(&mut h, view);
+        for path in paths.values() {
+            std::fs::remove_file(path).unwrap();
+        }
+        h.app.render_workspace.view.library.imported.pending = Some(pending);
+        poll_import(&mut h.app, &crate::fonts::test_context());
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        let native = solidcraft_engine::io::write_design_container(&h.app.session.doc).unwrap();
+        let reopened = solidcraft_engine::io::read_design(&native).unwrap();
+        let surfaces = &reopened.render.setups["Imported wood"].surfaces;
+        assert_eq!(surfaces.len(), 1);
+        assert_eq!(surfaces, &h.app.render_workspace.view.draft.surfaces);
+        let SurfaceSource::Embedded(images) = &surfaces.iter().next().unwrap().source else { panic!("expected embedded maps") };
+        assert_eq!(reopened.render.texture_resources.len(), 4);
+        for (key, id) in [
+            ("base_color_srgb", images.base_color),
+            ("normal_opengl", images.normal_open_gl),
+            ("roughness_linear", images.roughness),
+            ("metallic_linear", images.metallic),
+        ] {
+            assert_eq!(reopened.render.texture_resources.required(&id.unwrap()).unwrap().bytes(), originals[key].as_slice(), "{key}");
+        }
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), before);
+    }
+
+    #[test]
+    fn image_import_suggests_orm_and_requires_a_choice_for_collisions() {
+        let (mut h, mut view) = image_import_fixture();
+        view.imported.suggest(vec!["lid_ORM.png".into(), "lid_NormalDX.jpg".into(), "lid_metal.png".into(), "unknown.png".into()]);
+        assert_eq!(view.imported.unresolved, ["lid_metal.png", "unknown.png"]);
+        assert!(surface_import::request(&mut h.app, &view).is_err());
+        view.imported.unresolved.clear();
+        let request = surface_import::request(&mut h.app, &view).unwrap();
+        for (role, channel) in [("occlusion_linear", "r"), ("roughness_linear", "g"), ("metallic_linear", "b")] {
+            assert_eq!(request["maps"][role]["channel"], channel);
+            assert_eq!(request["maps"][role]["path"], "lid_ORM.png");
+        }
+        assert_eq!(request["maps"]["normal_opengl"]["directx"], true);
+        assert_eq!(request["maps"]["normal_opengl"]["portable_png"], true);
+    }
+
+    #[test]
+    fn image_import_check_pins_the_original_and_never_commits() {
+        let (mut h, view) = image_import_fixture();
+        let before = h.app.session.doc.to_json();
+        let mut pending = prepared_image_import(&mut h, view);
+        pending.check = true;
+        h.app.render_workspace.view.library.imported.pending = Some(pending);
+        poll_import(&mut h.app, &crate::fonts::test_context());
+        assert_eq!(h.app.session.doc.to_json(), before);
+        let view = std::mem::take(&mut h.app.render_workspace.view.library);
+        let request = surface_import::request(&mut h.app, &view).unwrap();
+        assert_eq!(request["maps"]["base_color_srgb"]["expected_sha256"].as_str().unwrap().len(), 64);
+        image::RgbImage::from_pixel(4, 4, image::Rgb([7, 9, 11])).save(h.dir.join("original-wood.png")).unwrap();
+        assert!(h.app.session.execute("render.surface.import", &request).is_err());
+        assert_eq!(h.app.session.doc.to_json(), before);
+    }
+
+    #[test]
+    fn image_import_accepts_a_scalar_alone_and_rejects_an_empty_set_or_a_missing_last_image() {
+        let (mut h, mut view) = image_import_fixture();
+        let color = view.imported.paths.remove("base_color_srgb").unwrap();
+        assert!(surface_import::request(&mut h.app, &view).is_err());
+        view.imported.paths.insert("roughness_linear", color.clone());
+        let request = surface_import::request(&mut h.app, &view).unwrap();
+        assert_eq!(request["maps"], json!({"roughness_linear":{"path":color}}));
+        assert!(h.app.session.scratch().compute_commands(&[("render.surface.import".into(), request)], None).is_ok());
+        view.imported.paths.insert("metallic_linear", h.dir.join("missing.png").to_string_lossy().into_owned());
+        let request = surface_import::request(&mut h.app, &view).unwrap();
+        let before = h.app.session.doc.to_json();
+        let undo = h.app.session.undo.len();
+        assert!(h.app.session.execute("render.surface.import", &request).is_err());
+        assert_eq!(h.app.session.doc.to_json(), before);
+        assert_eq!(h.app.session.undo.len(), undo);
+    }
+
+    #[test]
     fn image_import_completion_cannot_replace_a_changed_document_shot_method_or_draft() {
-        for change in ["document", "shot", "method", "draft"] {
+        for change in ["document", "shot", "method", "maps", "draft"] {
             let (mut h, view) = image_import_fixture();
             let pending = prepared_image_import(&mut h, view);
             h.app.render_workspace.view.library.imported.pending = Some(pending);
@@ -1938,6 +2041,7 @@ mod studio_browser_tests {
                 }
                 "shot" => h.app.render_workspace.view.name = "Other shot".into(),
                 "method" => h.app.render_workspace.view.method = ImageMethod::Raster,
+                "maps" => h.app.render_workspace.view.library.imported.paths.clear(),
                 _ => h.app.render_workspace.view.draft.width = 96,
             }
             let before = h.app.session.doc.clone();
@@ -1953,26 +2057,48 @@ mod studio_browser_tests {
         use crate::picker_test_support::{Slot, open};
         for change in ["cancel", "document", "shot", "method", "input"] {
             let mut h = Harness::new();
-            h.app.render_workspace.view.library.imported.path = "original.png".into();
+            h.app.render_workspace.view.library.imported.paths.insert("normal_opengl", "original.png".into());
             let slot: Slot = Default::default();
             open(&mut h.app, &slot);
-            surface_import::pick(&mut h.app, "original.png".into());
+            surface_import::pick(&mut h.app, "normal_opengl");
             match change {
                 "document" => {
                     h.app.session.execute("file.new", &json!({})).unwrap();
                 }
                 "shot" => h.app.render_workspace.view.name = "Other shot".into(),
                 "method" => h.app.render_workspace.view.method = ImageMethod::CpuRaytrace,
-                "input" => h.app.render_workspace.view.library.imported.path = "newer.png".into(),
+                "input" => {
+                    h.app.render_workspace.view.library.imported.paths.insert("normal_opengl", "newer.png".into());
+                }
                 _ => {}
             }
-            let before = h.app.render_workspace.view.library.imported.path.clone();
+            let before = h.app.render_workspace.view.library.imported.paths.clone();
             let document = h.app.session.doc.clone();
             *slot.borrow_mut() = Some(if change == "cancel" { None } else { Some("never-opened-late.png".into()) });
             crate::file_picker::tick(&mut h.app, &crate::fonts::test_context());
-            assert_eq!(h.app.render_workspace.view.library.imported.path, before, "{change}");
+            assert_eq!(h.app.render_workspace.view.library.imported.paths, before, "{change}");
             assert!(Arc::ptr_eq(&document, &h.app.session.doc));
         }
+    }
+
+    #[test]
+    fn image_import_picking_replacing_and_clearing_a_map_keeps_the_other_files() {
+        let (mut h, view) = image_import_fixture();
+        let color = view.imported.paths.clone();
+        h.app.render_workspace.view.library = view;
+        h.call("ui.resize", json!({"width":1440,"height":1800}));
+        let before = h.app.session.doc.to_json();
+        h.app.start("render.surface.import");
+        h.frames(3);
+        for name in ["first.png", "replacement.png"] {
+            h.app.dropped_pick = Some(name.into());
+            h.step(&json!({"click":{"handle":"render:surface-import:roughness"}})).unwrap();
+            h.frames(3);
+            assert_eq!(h.app.render_workspace.view.library.imported.paths["roughness_linear"], name);
+        }
+        h.step(&json!({"click":{"handle":"render:surface-import:roughness:clear"}})).unwrap();
+        assert_eq!(h.app.render_workspace.view.library.imported.paths, color);
+        assert_eq!(h.app.session.doc.to_json(), before);
     }
 
     #[test]
@@ -1984,6 +2110,9 @@ mod studio_browser_tests {
         h.app.start("render.surface.import");
         h.frames(3);
         assert!(crate::scenario::rect_of("render:surface-import:choose").is_some());
+        for role in ["normal", "roughness", "metallic"] {
+            assert!(crate::scenario::rect_of(&format!("render:surface-import:{role}")).is_some());
+        }
         assert!(crate::scenario::rect_of("render:surface-import:save").is_some());
         assert_eq!(h.app.session.doc.to_json(), before);
         assert!(!h.app.file_picker_busy());

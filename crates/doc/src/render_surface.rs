@@ -105,7 +105,33 @@ pub enum EmbeddedSurfaceKind {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct MapRecipe {
+    pub role: solidcraft_render::texture_input::MapRole,
+    pub original: HdrId,
+    pub channel: Option<char>,
+    pub invert: bool,
+    pub directx: bool,
+}
+impl MapRecipe {
+    pub fn validate(&self) -> Result<()> {
+        use solidcraft_render::texture_input::MapRole;
+        let scalar = matches!(self.role, MapRole::Roughness | MapRole::Metallic | MapRole::AmbientOcclusion);
+        if self.channel.is_some_and(|c| !scalar || !"rgba".contains(c))
+            || (self.invert && self.channel.is_none())
+            || (self.directx && self.role != MapRole::NormalOpenGl)
+        {
+            return Err(invalid("select r, g, b or a for scalar inversion or extraction, and DirectX only for normals"));
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EmbeddedSurfaceSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occlusion: Option<HdrId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "bounded_sequence::<_, MapRecipe, 5>")]
+    pub recipes: Vec<MapRecipe>,
     pub kind: EmbeddedSurfaceKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_color: Option<HdrId>,
@@ -126,15 +152,22 @@ impl EmbeddedSurfaceSource {
             (MapRole::NormalOpenGl, self.normal_open_gl),
             (MapRole::Roughness, self.roughness),
             (MapRole::Metallic, self.metallic),
+            (MapRole::AmbientOcclusion, self.occlusion),
         ]
         .into_iter()
         .filter_map(|(role, id)| id.map(|id| (role, id)))
     }
     pub fn resources(&self) -> impl Iterator<Item = HdrId> + '_ {
-        [self.base_color, self.normal_open_gl, self.roughness, self.metallic].into_iter().flatten()
+        self.role_resources().map(|(_, id)| id).chain(self.recipes.iter().map(|r| r.original))
     }
     pub fn validate(&self) -> Result<()> {
-        if self.resources().next().is_none() {
+        for (i, recipe) in self.recipes.iter().enumerate() {
+            recipe.validate()?;
+            if !self.role_resources().any(|(role, _)| role == recipe.role) || self.recipes[..i].iter().any(|r| r.role == recipe.role) {
+                return Err(invalid("texture recipe requires one distinct bound map"));
+            }
+        }
+        if self.role_resources().next().is_none() {
             return Err(invalid("an embedded surface requires at least one explicit map role"));
         }
         Ok(())

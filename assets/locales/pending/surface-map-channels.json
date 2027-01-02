@@ -1,0 +1,74 @@
+{
+  "en": {
+    "render.surface_import.assign": "Assign or exclude",
+    "render.surface_import.directx": "DirectX normal (flip green)",
+    "render.surface_import.drop": "Drop PNG or JPEG files here. Check the suggested roles before saving.",
+    "render.surface_import.invert": "Invert channel",
+    "render.surface_import.limit": "Drop up to five local images at a time.",
+    "render.surface_import.orm": "Choose packed ORM image",
+    "render.surface_import.support": "CPU and GPU ray tracing use color, normals, roughness and metallic. Occlusion is saved only. The viewport and raster renderer ignore these maps."
+  },
+  "ar": {
+    "render.surface_import.assign": "تعيين أو استبعاد",
+    "render.surface_import.directx": "خريطة DirectX (عكس الأخضر)",
+    "render.surface_import.drop": "أفلت ملفات PNG أو JPEG هنا. تحقق من الأدوار قبل الحفظ.",
+    "render.surface_import.invert": "عكس القناة",
+    "render.surface_import.limit": "أفلت خمس صور محلية كحد أقصى في كل مرة.",
+    "render.surface_import.orm": "اختيار صورة ORM مجمعة",
+    "render.surface_import.support": "يستخدم تتبع الأشعة على CPU وGPU اللون والعموديات والخشونة والمعدنية. يحفظ الانسداد فقط. يتجاهل منفذ العرض والعرض النقطي هذه الخرائط."
+  },
+  "he": {
+    "render.surface_import.assign": "שיוך או החרגה",
+    "render.surface_import.directx": "נורמל DirectX (היפוך ירוק)",
+    "render.surface_import.drop": "יש לגרור לכאן קובצי PNG או JPEG ולבדוק את התפקידים לפני השמירה.",
+    "render.surface_import.invert": "היפוך ערוץ",
+    "render.surface_import.limit": "ניתן לגרור עד חמש תמונות מקומיות בכל פעם.",
+    "render.surface_import.orm": "בחירת תמונת ORM משולבת",
+    "render.surface_import.support": "מעקב קרניים ב־CPU וב־GPU משתמש בצבע, בנורמלים, בחספוס ובמתכתיות. החסימה נשמרת בלבד. התצוגה והרינדור הרסטרי מתעלמים מהמפות."
+  },
+  "ja": {
+    "render.surface_import.assign": "割り当てまたは除外",
+    "render.surface_import.directx": "DirectX 法線（緑を反転）",
+    "render.surface_import.drop": "PNG または JPEG をここにドロップし、保存前に用途を確認してください。",
+    "render.surface_import.invert": "チャンネルを反転",
+    "render.surface_import.limit": "ローカル画像を一度に 5 個までドロップできます。",
+    "render.surface_import.orm": "ORM 統合画像を選択",
+    "render.surface_import.support": "CPU・GPU レイトレーシングは色、法線、粗さ、金属度を使用します。遮蔽は保存のみです。ビューポートとラスタ表示ではこれらのマップを使用しません。"
+  },
+  "vi": {
+    "render.surface_import.assign": "Gán hoặc loại bỏ",
+    "render.surface_import.directx": "Pháp tuyến DirectX (đảo kênh lục)",
+    "render.surface_import.drop": "Thả tệp PNG hoặc JPEG vào đây. Kiểm tra vai trò trước khi lưu.",
+    "render.surface_import.invert": "Đảo kênh",
+    "render.surface_import.limit": "Thả tối đa năm ảnh cục bộ mỗi lần.",
+    "render.surface_import.orm": "Chọn ảnh ORM đóng gói",
+    "render.surface_import.support": "Dò tia CPU và GPU dùng màu, pháp tuyến, độ nhám và độ kim loại. Chỉ lưu độ che khuất. Khung nhìn và kết xuất raster bỏ qua các bản đồ này."
+  },
+  "zh": {
+    "render.surface_import.assign": "指定或排除",
+    "render.surface_import.directx": "DirectX 法线（反转绿色）",
+    "render.surface_import.drop": "将 PNG 或 JPEG 拖放到此处。保存前请检查建议的用途。",
+    "render.surface_import.invert": "反转通道",
+    "render.surface_import.limit": "每次最多拖放五张本地图像。",
+    "render.surface_import.orm": "选择打包的 ORM 图像",
+    "render.surface_import.support": "CPU 和 GPU 光线追踪使用颜色、法线、粗糙度和金属度。遮蔽仅保存。视口和光栅渲染忽略这些贴图。"
+  },
+  "de": {
+    "render.surface_import.assign": "Zuordnen oder ausschließen",
+    "render.surface_import.directx": "DirectX-Normale (Grün umkehren)",
+    "render.surface_import.drop": "PNG oder JPEG hier ablegen. Vor dem Speichern die Zuordnung prüfen.",
+    "render.surface_import.invert": "Kanal umkehren",
+    "render.surface_import.limit": "Bis zu fünf lokale Bilder gleichzeitig ablegen.",
+    "render.surface_import.orm": "Kombiniertes ORM-Bild wählen",
+    "render.surface_import.support": "CPU- und GPU-Raytracing verwenden Farbe, Normalen, Rauheit und Metallanteil. Verdeckung wird nur gespeichert. Ansichtsfenster und Rasterdarstellung ignorieren die Bilder."
+  },
+  "ko": {
+    "render.surface_import.assign": "할당 또는 제외",
+    "render.surface_import.directx": "DirectX 노멀 (녹색 반전)",
+    "render.surface_import.drop": "PNG 또는 JPEG 파일을 여기에 놓고 저장 전에 용도를 확인하세요.",
+    "render.surface_import.invert": "채널 반전",
+    "render.surface_import.limit": "로컬 이미지를 한 번에 최대 다섯 개까지 놓으세요.",
+    "render.surface_import.orm": "통합 ORM 이미지 선택",
+    "render.surface_import.support": "CPU 및 GPU 광선 추적은 색상, 노멀, 거칠기 및 금속성을 사용합니다. 차폐는 저장만 합니다. 뷰포트와 래스터 렌더러는 이 맵을 무시합니다."
+  }
+}

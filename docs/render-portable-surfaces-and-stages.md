@@ -32,8 +32,12 @@ The existing Render library adds Save maps to this setup and saved-binding inspe
 
 ## Imported wood and other opaque surface images
 
-The Surfaces panel can import a local color image, choose its physical U/V repeat
-and grain angle, and save it with the selected shot. Import records the supplied
+In the Surfaces panel choose separate files or a packed ORM image. On desktop
+drop up to five images on the import hint. Review the suggested roles, assign
+or exclude unresolved files and select scalar channels. Check shows source
+dimensions and channels without changing the model. Saving checks each inspected
+digest again. Saving replaces the whole set on that occurrence, including omitted roles.
+Choose the physical U/V repeats, plane and grain angle for the selected shot. Import records the supplied
 author, source and license as inert declared provenance. It does not fetch a URL
 or approve licensing. The full frame is saved in definition-local millimetres;
 rotating or moving an occurrence carries its grain with it. Physical materials,
@@ -53,7 +57,20 @@ image in one undo step. Example after inspecting `render.scene`:
 }
 ```
 
-Map inputs also accept `normal_opengl`, `roughness_linear` and `metallic_linear`.
+Additional map inputs include `normal_opengl`, `roughness_linear`, `metallic_linear`
+and `occlusion_linear`. Use `"orm": {"path":"cover.png"}` in place of the three scalars
+for R occlusion, G roughness and B metallic. For a different packing, specify
+the same path in each scalar with `channel` set to `r`, `g`, `b` or `a` and
+optional `invert`. Alpha extraction supplies scalar data only. It never sets
+coverage, transmission or emission. On the normal input `directx: true` flips
+green once, independently of `flip_v`. A missing component fails the whole import.
+With `portable_png: true` JPEG and interlaced inputs get a CPU-compatible working copy.
+
+Saved maps use planar coordinates in the definition frame and repeat in U and V.
+There is no mesh UV index or per-tile substitution. Tile patterns are unsupported.
+Original bytes and source digests survive alongside any extracted PNGs. CPU ray
+tracing and GPU path tracing use color, normals, roughness and metallic. They
+retain occlusion without shading it. Viewport and raster do not sample these maps.
 Each map takes `path` and optional `expected_sha256`; a changed selection refuses.
 The role is explicit: color normalizes from sRGB before filtering, while normals
 and scalar maps remain linear data. Portable base-color PNG declarations must

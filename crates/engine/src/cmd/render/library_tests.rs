@@ -87,8 +87,8 @@ fn custom_surface_fixture() -> (Session, std::path::PathBuf, Vec<u8>, Value) {
     image::codecs::png::PngEncoder::new(&mut bytes)
         .write_image(&[128, 64, 32, 255, 192, 96, 48, 255, 64, 32, 16, 255, 224, 160, 96, 255], 2, 2, image::ExtendedColorType::Rgba8)
         .unwrap();
-    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let path = std::env::temp_dir().join(format!("solidcraft-wood-owned-{}-{nonce}.png", std::process::id()));
+    // Parallel imports can start on the same clock tick and overwrite each other's PNG or JPEG.
+    let (_, path) = tempfile::Builder::new().suffix(".png").tempfile().unwrap().keep().unwrap();
     std::fs::write(&path, &bytes).unwrap();
     let input = json!({"name":"Wood","set":{"width":64,"height":64,"job":{"method":"gpu_path","options":{}}},
         "body_index":0,"body_name":"Board","frame":{"origin":[0,0,0],"u":[20,0,0],"v":[0,40,0]},
@@ -975,4 +975,118 @@ fn removing_a_surface_binding_or_a_stage_from_a_setup_that_does_not_exist_is_ref
     // A setup that exists still unbinds and clears, with or without a binding to remove.
     s.execute("render.library.surface.unbind", &json!({"name":"Real","target":target})).unwrap();
     s.execute("render.stage.clear", &json!({"name":"Real"})).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn imported_orm_channels_survive_offline_reopen_and_swapping_is_one_undo() {
+    use solidcraft_doc::render_surface::SurfaceSource;
+    let (mut s, path, _, mut input) = custom_surface_fixture();
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes).write_image(&[64, 128, 255, 42], 1, 1, image::ExtendedColorType::Rgba8).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    input["maps"] = json!({"orm":{"path":path},"normal_opengl":{"path":path,"directx":true}});
+    let physical = (s.doc.materials.clone(), s.doc.features.clone());
+    let reply = s.execute("render.surface.import", &input).unwrap();
+    assert_eq!(reply["inputs"]["occlusion_linear"]["channels"], "rgba");
+    assert!(reply["warnings"][0].as_str().unwrap().contains("Occlusion"));
+    let saved = s.doc.to_json();
+    let check = |s: &Session, expected: [u8; 3]| {
+        let bank = &s.doc.render.texture_resources;
+        let binding = s.doc.render.setups["Wood"].surfaces.iter().next().unwrap();
+        let SurfaceSource::Embedded(maps) = &binding.source else { panic!("missing imported maps") };
+        assert_eq!(maps.base_color, None);
+        assert!(maps.recipes.iter().all(|r| r.original == HdrId::of(&bytes)));
+        let pixel = |id: Option<HdrId>| image::load_from_memory(bank.required(&id.unwrap()).unwrap().bytes()).unwrap().to_rgba8().get_pixel(0, 0).0;
+        assert_eq!(pixel(maps.normal_open_gl), [64, 127, 255, 42]);
+        for (id, value) in [maps.occlusion, maps.roughness, maps.metallic].into_iter().zip(expected) {
+            assert_eq!(pixel(id), [value, value, value, 255]);
+        }
+    };
+    check(&s, [64, 128, 255]);
+    assert!(s.execute("render.texture.remove", &json!({"sha256":HdrId::of(&bytes)})).is_err());
+    input["replace"] = json!(true);
+    input["maps"] = json!({"occlusion_linear":{"path":path,"channel":"a","invert":true},
+        "roughness_linear":{"path":path,"channel":"b"},"metallic_linear":{"path":path,"channel":"g"},
+        "normal_opengl":{"path":path,"directx":true}});
+    s.execute("render.surface.import", &input).unwrap();
+    check(&s, [213, 255, 128]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.to_json(), saved);
+    assert_eq!((s.doc.materials.clone(), s.doc.features.clone()), physical);
+    std::fs::remove_file(&path).unwrap();
+    let reopened = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap());
+    assert_eq!(reopened.doc.render.texture_resources.required(&HdrId::of(&bytes)).unwrap().bytes(), bytes);
+    check(&reopened, [64, 128, 255]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn imported_channels_reject_conflicts_and_missing_components_atomically() {
+    let (mut s, path, _, mut input) = custom_surface_fixture();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg).write_image(&[128; 12], 2, 2, image::ExtendedColorType::Rgb8).unwrap();
+    std::fs::write(&path, &jpeg).unwrap();
+    let before = s.doc.to_json();
+    let history = (s.revision, s.undo.len());
+    for maps in [
+        json!({"orm":{"path":path},"roughness_linear":{"path":path}}),
+        json!({"normal_opengl":{"path":path,"channel":"b"}}),
+        json!({"roughness_linear":{"path":path,"invert":true}}),
+        json!({"metallic_linear":{"path":path,"channel":"a"}}),
+        json!({"occlusion_linear":{"path":path,"channel":"x"}}),
+        json!({"base_color_srgb":{"path":path,"directx":true}}),
+        json!({"orm":{"path":"missing-<UDIM>.png"}}),
+        json!({"roughness_linear":{"path":path,"channel":"r"},"metallic_linear":{"path":path,"expected_sha256":"0".repeat(64)}}),
+    ] {
+        input["maps"] = maps;
+        assert!(s.execute("render.surface.import", &input).is_err(), "{input}");
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!((s.revision, s.undo.len()), history);
+    }
+    input["maps"] = json!({"base_color_srgb":{"path":path,"portable_png":true}});
+    input["set"]["job"]["method"] = json!("cpu_raytrace");
+    s.execute("render.surface.import", &input).unwrap();
+    assert_eq!(s.doc.render.texture_resources.required(&HdrId::of(&jpeg)).unwrap().bytes(), jpeg);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn packed_map_reopens_on_one_occurrence_without_changing_assembly_mass() {
+    let (_, path, _, mut input) = custom_surface_fixture();
+    let mut s = Session::default();
+    let component = s.execute("component.create", &json!({"name":"Cover"})).unwrap();
+    s.execute("solid.box", &json!({"length":100,"width":40,"height":10,"body_name":"Board"})).unwrap();
+    s.execute("component.activate", &json!({"component":0})).unwrap();
+    s.execute("occurrence.copy", &json!({"component":component["component"],"translate":[150,0,0]})).unwrap();
+    let mass = |session: &mut Session| session.execute("assembly.mass_properties", &json!({"every_placement":true})).unwrap();
+    let before = mass(&mut s);
+    let occurrences = before["occurrences"].as_array().unwrap();
+    assert_eq!(occurrences.iter().filter(|o| o["mass"]["mass_kg"].as_f64().is_some_and(|m| m > 0.0)).count(), 2);
+    let scene = crate::product_scene::extract(&s).unwrap();
+    assert_eq!(scene.meshes.len(), 2);
+    let target = &scene.meshes[1].name;
+    assert_ne!(&scene.meshes[0].name, target);
+    input["body_index"] = json!(1);
+    input["body_name"] = json!(target);
+    input["maps"] = json!({"orm":{"path":path}});
+    s.execute("render.surface.import", &input).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(mass(&mut s), before);
+
+    let data = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let mut reopened = Session::new(solidcraft_io::read_design(&data).unwrap());
+    assert_eq!(mass(&mut reopened), before);
+    let scene = crate::product_scene::extract(&reopened).unwrap();
+    let bindings = &reopened.doc.render.setups["Wood"].surfaces;
+    let lowered = super::super::surface_bindings::resolve(&reopened, &scene, bindings, "test").unwrap();
+    let captured =
+        super::super::textures::capture_with_resources(&scene, &lowered, Some(&reopened.doc.render.texture_resources), "test").unwrap().unwrap();
+    assert_eq!(captured.bindings().len(), 1);
+    let bound = &captured.bindings()[0];
+    assert_eq!(&bound.body_name, target);
+    assert_eq!(&scene.meshes[bound.body_index].name, target);
+    assert!(bound.roughness.is_some() && bound.metallic.is_some());
+    assert!(bound.base_color.is_none());
 }
