@@ -487,6 +487,8 @@ pub struct ViewportState {
     tessellation_failures: std::collections::BTreeSet<String>,
     /// Model scenes built since the viewport started (a scene with levels filled in is not one).
     pub(crate) scenes_built: u64,
+    /// What was made for the scenes and what was kept from the one before.
+    pub(crate) work: crate::view_work::ViewWork,
     /// Sketch scenes built since the viewport started: one per change of what that scene shows.
     pub(crate) sketch_scenes_built: u64,
     /// The GPU target that last received this view's scene uploads.
@@ -1751,7 +1753,10 @@ fn view_keys(
     app.session.visibility.hidden_sketches.hash(&mut h);
     app.session.visibility.hidden_sketch_copies.hash(&mut h);
     app.session.visibility.shown_sketches.hash(&mut h);
-    app.session.visibility.hidden_folders.hash(&mut h);
+    // Not the annotation filter: annotations are drawn over the scene, not in it.
+    for key in app.session.visibility.hidden_folders.iter().filter(|key| !crate::model_annotations::is_annotations_key(key)) {
+        key.hash(&mut h);
+    }
     app.session.visibility.hidden_profiles.hash(&mut h);
     display_opacity_key(app).hash(&mut h);
     app.session.active_component.hash(&mut h);
@@ -4154,6 +4159,7 @@ pub(crate) fn vertex_ends<'a>(e: &'a [Vec3], ei: usize, running_on: &solidcraft_
 /// Add a block of bodies to the scene: the bytes built for the same bodies last time when
 /// there were any, else built now.
 fn push_block(
+    work: &crate::view_work::ViewWork,
     sc: &mut GpuScene,
     kept: &mut std::collections::HashMap<u64, CachedBlock>,
     made: &mut std::collections::HashMap<u64, CachedBlock>,
@@ -4167,11 +4173,16 @@ fn push_block(
         c.ranges.len() == draws.len()
             && c.ranges.iter().zip(draws).all(|(r, d)| std::sync::Arc::ptr_eq(&r.face_classes, &d.face_classes) || r.face_classes == d.face_classes)
     };
+    let mut built = false;
     let mut block = match kept.remove(&key).or_else(|| made.remove(&key)).filter(same) {
         Some(c) if classes_same(&c) => c,
         Some(c) => reindex_block(c, draws),
-        None => build_block(draws, shaded, &build),
+        None => {
+            built = true;
+            build_block(draws, shaded, &build)
+        }
     };
+    crate::view_work::add(if built { &work.bodies_built } else { &work.bodies_kept }, draws.len());
     // The body names are not part of a block's key (its bytes are the same whatever a body is
     // called): keep the ranges' names those of the bodies drawn from them this time.
     if block.ranges.len() == draws.len() {
@@ -4320,6 +4331,8 @@ struct Instances {
     shaded_edges: ShadedEdges,
     /// The parts the design being opened made ahead ([`WarmedParts`]).
     warmed: Option<WarmedParts>,
+    /// Parts whose triangles were packed for this scene, and those whose were at hand.
+    packed: (usize, usize),
 }
 
 impl Instances {
@@ -4370,6 +4383,7 @@ impl Instances {
             edges,
             shaded_edges,
             warmed: crate::open_meshing::warmed_parts(app),
+            packed: (0, 0),
         }
     }
 
@@ -4514,8 +4528,20 @@ impl Instances {
                     Some(made) => made,
                     None => (
                         match (self.kept.get(&key).filter(|(k, _)| std::sync::Arc::ptr_eq(k, &mesh)), &warmed) {
-                            (Some((_, t)), _) | (None, Some((_, t, _))) => t.clone(),
-                            (None, None) => taken_shared_tris(&mesh).unwrap_or_else(|| build_shared_tris(&mesh, body)),
+                            (Some((_, t)), _) | (None, Some((_, t, _))) => {
+                                self.packed.1 += 1;
+                                t.clone()
+                            }
+                            (None, None) => {
+                                // Made ahead as the file was opened, or packed now.
+                                if let Some(ahead) = taken_shared_tris(&mesh) {
+                                    self.packed.1 += 1;
+                                    ahead
+                                } else {
+                                    self.packed.0 += 1;
+                                    build_shared_tris(&mesh, body)
+                                }
+                            }
                         },
                         if levels { self.lods.levels(&mesh, body).map(|l| l.as_ref().clone()).unwrap_or_default() } else { Vec::new() },
                     ),
@@ -4560,6 +4586,8 @@ impl Instances {
         // Where each body's placement is, for a whole-body hover to name: the scene carries its
         // own (the renderer finds the hover in the scene it draws), and a whole scene's is kept
         // for the highlight to ask whether the model draws a body so.
+        crate::view_work::add(&app.viewport.work.parts_built, self.packed.0);
+        crate::view_work::add(&app.viewport.work.parts_kept, self.packed.1);
         let placed = std::sync::Arc::new(std::mem::take(&mut self.placed));
         if whole && let Ok(mut at) = app.viewport.instanced_at.lock() {
             *at = placed.clone();
@@ -4843,6 +4871,49 @@ fn follow_body_rename(app: &mut SolveApp) -> Option<()> {
     app.viewport.key_base = base;
     app.viewport.key = scene_key_with_lod(base, lod, thin);
     app.viewport.hl_key = 0;
+    drag_layer::whole_scene_built(app);
+    Some(())
+}
+
+/// An edit of only what is written on the model (a note, a plane of annotations hidden, a frame
+/// changed) keeps the published scene, which draws none of it, under the edited design's key.
+fn follow_callout_edit(app: &mut SolveApp) -> Option<()> {
+    let from = app.viewport.scene_world.as_ref()?;
+    let (before, before_world) = (from.doc.clone(), from.world.clone());
+    if std::sync::Arc::ptr_eq(&before, &app.session.doc)
+        || !app.session.only_callouts_changed_since(&std::sync::Arc::downgrade(&before))
+        || crate::dialogs_motion::preview_doc(app).is_some()
+    {
+        return None;
+    }
+    let world = crate::open_meshing::shown_world(app);
+    let (view, thin) = view_keys(app, &world, None);
+    let key_of = |doc: &std::sync::Arc<solidcraft_engine::doc::Document>| {
+        scene_key_for(app, std::sync::Arc::as_ptr(doc) as usize, std::sync::Arc::as_ptr(&world) as usize, view)
+    };
+    // Something else changed too: the scene is built, or patched, as for any change.
+    if !std::sync::Arc::ptr_eq(&world, &before_world) || app.viewport.key_base != key_of(&before) {
+        return None;
+    }
+    let lod = lod_generation(app);
+    let at_published = app.viewport.key == scene_key_with_lod(app.viewport.key_base, lod, thin);
+    let base = key_of(&app.session.doc);
+    app.viewport.key_base = base;
+    // Blocks a camera move left to rebuild are still to rebuild, for the scene under its new key.
+    app.viewport.key = if at_published { scene_key_with_lod(base, lod, thin) } else { 0 };
+    if let Ok(mut published) = app.viewport.published.lock()
+        && let Some(published) = published.as_mut().filter(|p| !p.pending.is_empty())
+    {
+        published.target = scene_key_with_lod(base, published.lod, published.thin);
+    }
+    // The looks are read from the design: the edited one has the same.
+    if let Ok(mut looks) = app.viewport.appearance.lock()
+        && let Some((doc, _)) = &mut looks.doc
+        && *doc == std::sync::Arc::as_ptr(&before) as usize
+    {
+        *doc = std::sync::Arc::as_ptr(&app.session.doc) as usize;
+    }
+    crate::view_work::add(&app.viewport.work.scenes_kept, 1);
     drag_layer::whole_scene_built(app);
     Some(())
 }
@@ -5622,6 +5693,10 @@ fn body_scene(
         };
         let col = if faded { at_display(faded_colour(c4(base)), display) } else { c4(base) };
         set_palette_color(&mut arena, &mut sc.palette, slots.body, col);
+        // A section cuts the body in this colour, whatever colours its faces have.
+        let palette = std::sync::Arc::make_mut(&mut sc.palette);
+        palette.set_cut(slots.body, col);
+        palette.set_cut(slots.instance, col);
         // Appearances: the body's opacity, and faces with looks of their own.
         let opacity = if ghosted { FRAME_GHOST_OPACITY } else { resolved.opacity };
         // PBR finishes (metallic, roughness) for opaque bodies and faces in their own colours
@@ -5695,6 +5770,7 @@ fn body_scene(
                     };
                     let slot = slots.face(f);
                     set_palette_color(&mut arena, &mut sc.palette, slot, rgba);
+                    std::sync::Arc::make_mut(&mut sc.palette).set_cut(slot, col);
                     let pbr = look.map_or(body_pbr, |l| l.pbr.filter(|_| finishes && opacity * display >= 0.999));
                     let mut material = finish(color, pbr);
                     if brushed(&material) {
@@ -5899,14 +5975,18 @@ fn body_scene(
         if key.is_multiple_of(16) || run.len() >= 64 {
             let draws = std::mem::take(&mut run);
             let block_key = std::mem::replace(&mut run_key, std::collections::hash_map::DefaultHasher::new()).finish();
-            push_block(&mut sc, kept, &mut made, block_key, &draws, shaded, |d, out| d.build(out, shaded, edges, hidden_edges, markers));
+            push_block(&app.viewport.work, &mut sc, kept, &mut made, block_key, &draws, shaded, |d, out| {
+                d.build(out, shaded, edges, hidden_edges, markers)
+            });
             if whole {
                 published.push(draws);
             }
         }
     }
     if !run.is_empty() {
-        push_block(&mut sc, kept, &mut made, run_key.finish(), &run, shaded, |d, out| d.build(out, shaded, edges, hidden_edges, markers));
+        push_block(&app.viewport.work, &mut sc, kept, &mut made, run_key.finish(), &run, shaded, |d, out| {
+            d.build(out, shaded, edges, hidden_edges, markers)
+        });
         if whole {
             published.push(run);
         }
@@ -8844,6 +8924,11 @@ thread_local! {
     static EDGE_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// No sketch curve farther from the pointer than this is picked at the usual selection distance: a
+/// pick takes one within 6, or 8 in the sketch being edited, and one more allows for rounding. Like
+/// the other reaches, it grows and shrinks with the distance that is set ([`pick_scale`]).
+const CURVE_PICK_REACH: f32 = 9.0;
+
 #[derive(Default)]
 struct PickOptions<'a> {
     other_sketch_points: bool,
@@ -8860,6 +8945,9 @@ struct PickOptions<'a> {
     tool: Option<&'a crate::tools::Tool>,
     #[cfg(test)]
     linear_bodies: bool,
+    /// Measure every sketch curve, however far from the pointer.
+    #[cfg(test)]
+    linear_curves: bool,
 }
 
 impl PickOptions<'_> {
@@ -8867,6 +8955,17 @@ impl PickOptions<'_> {
         #[cfg(test)]
         {
             !self.linear_bodies
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
+    }
+
+    fn skip_far_curves(&self) -> bool {
+        #[cfg(test)]
+        {
+            !self.linear_curves
         }
         #[cfg(not(test))]
         {
@@ -8907,6 +9006,7 @@ pub(crate) fn pick_scale(app: &SolveApp) -> f32 {
 
 fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -> Option<Vec<Hit>> {
     let use_tree = options.use_body_tree();
+    let skip_far = options.skip_far_curves();
     let other_sketch_points = options.other_sketch_points;
     let all = options.all;
     let include_midpoints = options.include_midpoints;
@@ -9220,9 +9320,14 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let (selected_splines, _) =
             if active { shown_spline_handles(active_tool, &ss.sketch, &s.selection) } else { selected_spline_handles(&ss.sketch, &s.selection) };
         let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
+        let boxes = crate::sketch_display::curve_boxes(app, sid, &shown, &ss.plane, proj);
         for (i, c) in ss.sketch.curves.iter().enumerate() {
             let selected_handle = c.spline_handle_of.as_ref().is_some_and(|parent| selected_splines.contains(parent));
             if !shown.get(i).copied().unwrap_or(false) && !selected_handle {
+                continue;
+            }
+            // A selected handle is drawn longer than its curve, so its box is not that of its curve.
+            if skip_far && !selected_handle && boxes.get(i).is_some_and(|b| !b.expand(CURVE_PICK_REACH * scale).contains(pos)) {
                 continue;
             }
             let straight = matches!(c.kind, CurveKind::Line { .. });
@@ -14859,6 +14964,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.viewport.invalidate_view_uploads();
         app.viewport.scene_target = scene_slot;
     }
+    // Here for a view alone in its window too: another window has drawn its own since.
+    crate::per_view::turn_to((ui.ctx().viewport_id(), app.viewport.tile));
     crate::dim_view::read_model_view(ui.ctx().viewport_id(), app.viewport.tile);
     crate::joint_handles::sync(app);
     crate::selection_mode::prepare(app);
@@ -15227,6 +15334,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A drag drawn as a layer keeps the refinements it began with.
     if !layered {
         let _ = follow_body_rename(app);
+        let _ = follow_callout_edit(app);
         update_refinement(app, ui.ctx(), &proj, paint.union(rect));
     } else {
         // All but the plans of a part, which are for the view and the place the drag began in.
@@ -15386,7 +15494,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // The picture goes under the other views. What follows lies over them, so what this view draws on
     // its model stops at them; only the window's own notes run across.
     let window_painter = painter;
-    let own = app.viewport.over_picture.take().unwrap_or(paint);
+    let over_picture = app.viewport.over_picture.take();
+    let own = over_picture.unwrap_or(paint);
     let painter = window_painter.with_clip_rect(window_painter.clip_rect().intersect(own));
     // The notices and legends belong to the window, not to a view: a card leaves them to the focused one.
     let card = app.viewport.card;
@@ -16843,13 +16952,14 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if crate::sketch_text_handles::dragging(app) && !crate::ui_kit::input_blocked() && !ui.input(|i| i.pointer.primary_down()) {
         crate::sketch_text_handles::drag_end(app);
     }
+    let picking_joint = app.applying.is_none() && !hold_box && app.dialog.as_ref().is_some_and(|d| crate::dialogs_assembly::can_drag_part(app, d));
     // Dragging a part moves its free chain (outside sketches), or reaches within its joints
     // when the chain is anchored. Shift, Ctrl/Cmd or Alt held as the drag starts
     // draws a selection box instead, as a drag from empty space does.
     if app.viewport.pen_sketch_stroke.is_none()
         && app.tool.is_none()
         && !ink_drag
-        && app.dialog.is_none()
+        && (app.dialog.is_none() || picking_joint)
         && primary_nav.is_none()
         && mode.is_none()
         && crate::sketch_view::active_sketch(app).is_none()
@@ -16860,6 +16970,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // step (#6642), not a selection box: the key that drags geometry without snapping.
         // Assemble keeps Alt to turn a part.
         if resp.drag_started_by(egui::PointerButton::Primary)
+            && !picking_joint
             && (mods.command || mods.ctrl)
             && !(mods.shift || mods.alt)
             && !crate::dim_view::dragging()
@@ -16875,6 +16986,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // that starts on a part draws no selection box. With Drag set to Nothing no part turns:
         // the drag is a selection box, as from empty space.
         if resp.drag_started_by(egui::PointerButton::Primary)
+            && !picking_joint
             && app.session.assembling()
             && crate::drag_scope::moves_parts(app)
             && let Some(about_face) = crate::occurrence_rotate::keys(mods)
@@ -16899,19 +17011,26 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && rect.contains(a)
             && !crate::shell::covered(app, a)
             && !axes.contains(a)
-            && !crate::joint_drag::refuse(app, &proj, a)
-            && !crate::joint_handles::start_drag(app, &proj, a)
-            && !crate::feature_dims::drag_start(app, &proj, a)
-            && !crate::plane_resize::drag_start(app, &proj, a)
-            && !crate::occurrence_drag::start(app, &proj, a)
-            && !crate::joint_drag::start(app, &proj, a)
-            && !crate::occurrence_drag::refuse(app, &proj, a)
-            // Assemble mode drags parts; a face is not pulled.
-            && !app.session.assembling()
-            // Drag set to Nothing: a drag on a part is a selection box, not a face pull.
-            && !crate::occurrence_drag::left_to_the_box(app, &proj, a)
         {
-            crate::drag_extrude::press(app, &proj, a);
+            if picking_joint {
+                // Keep the press out of box selection even if Escape ends the drag early.
+                if crate::occurrence_drag::start(app, &proj, a) {
+                    app.viewport.refused_press = true;
+                }
+            } else if !crate::joint_drag::refuse(app, &proj, a)
+                && !crate::joint_handles::start_drag(app, &proj, a)
+                && !crate::feature_dims::drag_start(app, &proj, a)
+                && !crate::plane_resize::drag_start(app, &proj, a)
+                && !crate::occurrence_drag::start(app, &proj, a)
+                && !crate::joint_drag::start(app, &proj, a)
+                && !crate::occurrence_drag::refuse(app, &proj, a)
+                // Assemble mode drags parts; a face is not pulled.
+                && !app.session.assembling()
+                // Drag set to Nothing: a drag on a part is a selection box, not a face pull.
+                && !crate::occurrence_drag::left_to_the_box(app, &proj, a)
+            {
+                crate::drag_extrude::press(app, &proj, a);
+            }
         }
         if crate::plane_resize::dragging()
             && resp.dragged_by(egui::PointerButton::Primary)
@@ -17075,6 +17194,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.viewport.boxsel_origin = None;
     }
     crate::select_other::show_area_chips(app, ui.ctx());
+    // The handles on the model take presses only where they are painted, not under another view.
+    // The value boxes and menus they open are areas of their own, which this clip does not cut.
+    let window_clip = ui.clip_rect();
+    if let Some(own) = over_picture {
+        ui.set_clip_rect(window_clip.intersect(own));
+    }
     crate::preview::paint_sketches(app, &painter, &proj);
     crate::ref_images::show(app, ui, &painter, &proj);
     crate::ref_images::report_decode_errors(app);
@@ -17155,6 +17280,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if let Some(tl) = app.tool.as_ref() {
         crate::tools::number_picks(app, tl, &painter, &proj);
     }
+    ui.set_clip_rect(window_clip);
     if !card {
         crate::select_other::show(app, ui.ctx());
         app.record_viewport_module(ui.ctx(), "viewport_overlay");
@@ -22373,6 +22499,153 @@ mod tests {
         assert!(saw_face && saw_edge && saw_vertex, "probes must exercise faces ({saw_face}), edges ({saw_edge}), and vertices ({saw_vertex})");
     }
 
+    /// A sketch of every kind of curve in a part that is moved, and one standing on XZ across it.
+    fn mixed_sketches() -> (SolveApp, u64) {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "Flat"})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[-30, -20], [0, -20], [0, -5]]})).unwrap();
+        s.execute("sketch.arc.three_point", &json!({"start": [-30, 0], "end": [-10, 0], "through": [-20, 9]})).unwrap();
+        s.execute("sketch.circle.center", &json!({"center": [20, 0], "radius": 8})).unwrap();
+        s.execute("sketch.ellipse", &json!({"center": [20, 0], "major": [32, 0], "minor": [20, 5]})).unwrap();
+        s.execute("sketch.spline.fit_point", &json!({"points": [[-30, 20], [-15, 28], [0, 17], [15, 26]]})).unwrap();
+        s.execute("sketch.spline.control_point", &json!({"points": [[-5, 10], [5, 20], [15, 5], [25, 18]], "degree": 3})).unwrap();
+        s.execute("sketch.point", &json!({"point": [8, -12]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        let part = s.doc.occurrences[0].id;
+        s.execute("occurrence.move", &json!({"occurrence": part, "translate": [7, -3, 5]})).unwrap();
+        s.execute("sketch.create", &json!({"plane": "XZ", "name": "Standing"})).unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0": [-25, -10], "p1": [25, 15]})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[-25, -10], [25, 15]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        (SolveApp::new(s, crate::Services::default()), part)
+    }
+
+    /// Picks at many places, near every sketch curve and point and between them, with the far ones
+    /// skipped and with each one measured: the same hits in the same order. Returns the kinds met.
+    fn same_sketch_picks(app: &SolveApp, rect: Rect, step: &str) -> std::collections::BTreeSet<&'static str> {
+        let proj = projection(app, rect);
+        let st = interaction_state(app);
+        // The reach of a pick, as its distance is set: 6 and 8 at the default.
+        let scale = pick_scale(app);
+        let mut probes: Vec<Pos2> =
+            (0..12).flat_map(|x| (0..9).map(move |y| rect.min + vec2(rect.width() * x as f32 / 11.0, rect.height() * y as f32 / 8.0))).collect();
+        for ss in &st.sketches {
+            for i in 0..ss.sketch.curves.len() {
+                let path = crate::sketch_display::curve_sample(app, ss.feature, i, &ss.plane, &proj);
+                let drawn: Vec<Pos2> = path.parts.iter().flatten().filter_map(|at| proj.to_screen(*at)).collect();
+                // Along it, and straight out from its outermost places, each side of the reach of a pick.
+                probes.extend(drawn.iter().step_by(drawn.len().div_ceil(4).max(1)));
+                let by_x = |a: &&Pos2, b: &&Pos2| a.x.total_cmp(&b.x);
+                let by_y = |a: &&Pos2, b: &&Pos2| a.y.total_cmp(&b.y);
+                for (edge, out) in [
+                    (drawn.iter().rev().min_by(by_x), vec2(-1.0, 0.0)),
+                    (drawn.iter().max_by(by_x), vec2(1.0, 0.0)),
+                    (drawn.iter().rev().min_by(by_y), vec2(0.0, -1.0)),
+                    (drawn.iter().max_by(by_y), vec2(0.0, 1.0)),
+                ] {
+                    if let Some(edge) = edge {
+                        probes.extend([5.9, 6.1, 7.9, 8.1].map(|away| *edge + out * away * scale));
+                    }
+                }
+            }
+            probes.extend(ss.sketch.points.iter().filter_map(|p| proj.to_screen(ss.plane.to_world(p.pos))));
+        }
+        probes.retain(|at| rect.expand(20.0).contains(*at));
+        let mut met = std::collections::BTreeSet::new();
+        for all in [false, true] {
+            for &pos in &probes {
+                let picked =
+                    |linear_curves| pick_hits(app, &proj, pos, PickOptions { all, include_midpoints: true, linear_curves, ..PickOptions::default() });
+                let hits = picked(false);
+                assert_eq!(hits, picked(true), "{step}, all={all}, at {pos:?}");
+                met.extend(hits.iter().flatten().filter_map(|hit| match hit {
+                    Hit::SketchCurve { straight: true, .. } => Some("line"),
+                    Hit::SketchCurve { .. } => Some("curve"),
+                    Hit::SketchPoint { .. } => Some("point"),
+                    _ => None,
+                }));
+            }
+        }
+        met
+    }
+
+    /// #45914: skipping the sketch curves far from the pointer changes no pick, in any view, and
+    /// where they lie is found again after each thing that moves them on the screen.
+    #[test]
+    fn skipping_far_sketch_curves_changes_no_pick() {
+        let (mut app, part) = mixed_sketches();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
+        let all_kinds = std::collections::BTreeSet::from(["curve", "line", "point"]);
+        for perspective in [true, false] {
+            app.ui.perspective = perspective;
+            app.preferences.perspective_fov = 60_f64.to_radians();
+            app.fit_view();
+            assert_eq!(projection(&app, rect).cam.fov > 0.0, perspective);
+            let view = format!("perspective={perspective}");
+            assert_eq!(same_sketch_picks(&app, rect, &view), all_kinds, "{view}");
+            app.cam.yaw += 0.7;
+            app.cam.pitch = 0.2;
+            assert_eq!(same_sketch_picks(&app, rect, &format!("{view}, turned")), all_kinds);
+            for distance in [1.0, 20.0] {
+                app.preferences.selection_distance = distance;
+                assert_eq!(same_sketch_picks(&app, rect, &format!("{view}, selection distance {distance}")), all_kinds);
+            }
+            app.preferences.selection_distance = crate::prefs::SELECTION_DISTANCE_DEFAULT;
+            assert_eq!(same_sketch_picks(&app, Rect::from_min_size(pos2(40., 30.), vec2(500., 700.)), &format!("{view}, resized")), all_kinds);
+            app.viewport.physical_scale = 2.0;
+            same_sketch_picks(&app, rect, &format!("{view}, scaled"));
+            app.viewport.physical_scale = 1.0;
+        }
+        // The eye among the curves: some lie behind it, some cross its plane.
+        app.ui.perspective = true;
+        (app.cam.target, app.cam.distance, app.cam.yaw, app.cam.pitch) = (Vec3::new(5.0, 0.0, 4.0), 12.0, 0.4, 0.15);
+        let proj = projection(&app, rect);
+        let st = interaction_state(&app);
+        assert!(st.sketches.iter().any(|ss| ss.sketch.points.iter().any(|p| proj.to_screen(ss.plane.to_world(p.pos)).is_none())), "some lie behind");
+        same_sketch_picks(&app, rect, "close up");
+
+        app.fit_view();
+        same_sketch_picks(&app, rect, "before the design changes");
+        app.run("occurrence.move", json!({"occurrence": part, "translate": [0, 15, 0]})).unwrap();
+        assert_eq!(same_sketch_picks(&app, rect, "part moved"), all_kinds);
+        app.run("sketch.edit", json!({"sketch": "Standing"})).unwrap();
+        app.run("sketch.circle.center", json!({"center": [0, 20], "radius": 6})).unwrap();
+        for distance in [crate::prefs::SELECTION_DISTANCE_DEFAULT, 1.0, 20.0] {
+            app.preferences.selection_distance = distance;
+            assert!(same_sketch_picks(&app, rect, &format!("sketch edited, selection distance {distance}")).contains("curve"));
+        }
+        app.preferences.selection_distance = crate::prefs::SELECTION_DISTANCE_DEFAULT;
+        app.run("sketch.finish", json!({})).unwrap();
+        app.run("edit.undo", json!({})).unwrap();
+        same_sketch_picks(&app, rect, "undone");
+    }
+
+    /// #45914: in a still view, moving the pointer looks up only the curves near it.
+    #[test]
+    fn a_moving_pointer_looks_up_only_the_sketch_curves_near_it() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        for i in 0..12 {
+            s.execute("sketch.line", &json!({"points": [[0, 20 * i], [200, 20 * i]]})).unwrap();
+        }
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        app.cam = Camera { target: Vec3::new(100.0, 100.0, 0.0), yaw: 0.0, pitch: std::f64::consts::FRAC_PI_2, ..app.cam };
+        app.ui.perspective = false;
+        app.fit_view();
+        let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, vec2(1600., 1600.)));
+        let line = |i: usize| proj.to_screen(Vec3::new(90.0, 20.0 * i as f64, 0.0)).unwrap();
+        assert!(line(1).y + 2.0 * CURVE_PICK_REACH < line(0).y, "the lines are well apart");
+        for i in [1, 5, 10] {
+            let before = crate::sketch_display::CURVES_LOOKED_UP.with(std::cell::Cell::get);
+            let hits = pick_hits(&app, &proj, line(i), PickOptions::default()).unwrap();
+            assert!(hits.iter().any(|hit| matches!(hit, Hit::SketchCurve { .. })), "line {i}: {hits:?}");
+            assert_eq!(crate::sketch_display::CURVES_LOOKED_UP.with(std::cell::Cell::get) - before, 1, "line {i}");
+        }
+    }
+
     /// The model under a wheel notch: a small core and a block beside it, between a huge roof and
     /// a huge floor, seen from above. `scenario` hides the roof or cuts the model across its middle.
     fn zoom_scene(scenario: &str) -> (SolveApp, Rect) {
@@ -26152,6 +26425,8 @@ mod tests {
         assert_eq!(warmed.vertices.len() / crate::gpu::SHARED_SIZE, 161 * 161, "the grid's corners shared");
         assert_eq!(warmed.indices.as_slice(), body.flat_mesh_in_place().unwrap().1.as_flattened());
         let scene = build_scene(&app);
+        let parts = &crate::view_work::inspect(&app);
+        assert_eq!((&parts["parts_built"], &parts["parts_kept"]), (&serde_json::json!(0), &serde_json::json!(1)), "at hand, not packed");
         assert_eq!(scene.instanced.len(), 1, "a large mesh alone is drawn from shared vertices");
         assert!(std::sync::Arc::ptr_eq(&scene.instanced[0].tris, &warmed), "the ones made ahead");
         assert!(!WARMED.lock().unwrap().iter().any(|(m, _)| std::sync::Arc::ptr_eq(m, &mesh)), "taken");
