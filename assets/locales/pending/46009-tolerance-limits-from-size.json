@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.drawing_panel.tolerance_from_size": "The limits are {upper} and {lower} from the size."
+  },
+  "ar": {
+    "ui.drawing_panel.tolerance_from_size": "الحدّان هما {upper} و{lower} من المقاس."
+  },
+  "de": {
+    "ui.drawing_panel.tolerance_from_size": "Die Grenzen liegen bei {upper} und {lower} zum Maß."
+  },
+  "he": {
+    "ui.drawing_panel.tolerance_from_size": "הגבולות הם {upper} ו-{lower} מהמידה."
+  },
+  "ja": {
+    "ui.drawing_panel.tolerance_from_size": "限界は寸法から {upper} と {lower} です。"
+  },
+  "ko": {
+    "ui.drawing_panel.tolerance_from_size": "한계는 치수에서 {upper} 및 {lower}입니다."
+  },
+  "vi": {
+    "ui.drawing_panel.tolerance_from_size": "Các giới hạn cách kích thước {upper} và {lower}."
+  },
+  "zh": {
+    "ui.drawing_panel.tolerance_from_size": "极限偏差为 {upper} 和 {lower}（相对于尺寸）。"
+  }
+}

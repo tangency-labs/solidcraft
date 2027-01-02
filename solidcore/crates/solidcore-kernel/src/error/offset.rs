@@ -54,7 +54,7 @@
 //! | [`OffsetFailure::OffsetBaseKindUnsupported`], [`OffsetFailure::GapCornerBlendNotMade`] | `SM_ERR` (`offset_executive::p1`) |
 //! | [`OffsetFailure::EdgeOffsetsUnpaired`], [`OffsetFailure::GapEndWithoutEdge`], [`OffsetFailure::FaceuseNotGiven`], [`OffsetFailure::SelfIntersectionWithoutUvCurve`], [`OffsetFailure::FaceuseHasNoFace`] | `SM_ERR_NULL_POINTER` (`offset_executive::p1`) |
 //! | [`OffsetFailure::BrepNotGiven`] | `SM_ERR_NULL_POINTER`, or the site's through `with_status` (`offset_executive::p2`) |
-//! | [`OffsetFailure::ShellLeavesNoCavity`], [`OffsetFailure::ShellWallUnresolved`], [`OffsetFailure::ShellFaceNotOfBody`], [`OffsetFailure::ShellFeatureOverhangsRound`], [`OffsetFailure::ShellVoidsTouch`] | `SM_ERR_INVALID_INPUT` (`offset_executive::p2`) |
+//! | [`OffsetFailure::ShellLeavesNoCavity`], [`OffsetFailure::ShellCutsTakeHollow`], [`OffsetFailure::ShellWallUnresolved`], [`OffsetFailure::ShellFaceNotOfBody`], [`OffsetFailure::ShellFeatureOverhangsRound`], [`OffsetFailure::ShellVoidsTouch`] | `SM_ERR_INVALID_INPUT` (`offset_executive::p2`) |
 //! | [`OffsetFailure::ExtendedFaceCollapses`], [`OffsetFailure::TrimPastExtension`], [`OffsetFailure::ShellHollowNotKept`] | `SM_ERR` (`offset_executive::p2`) |
 //! | [`OffsetFailure::FaceHasNoFaceuse`], [`OffsetFailure::FaceuseHasNoShell`], [`OffsetFailure::ShellHasNoRegion`], [`OffsetFailure::FaceuseHasNoMate`], [`OffsetFailure::EdgeuseHasNoEdge`], [`OffsetFailure::EdgeuseHasNoMate`], [`OffsetFailure::EdgeuseHasNoRadial`], [`OffsetFailure::EdgeuseHasNoFaceuse`] | `SM_ERR_NULL_POINTER` (`offset_executive::p1`, `offset_executive::p2`) |
 //!
@@ -706,6 +706,13 @@ pub enum OffsetFailure {
         /// The offset distance asked for (signed, as the shell takes it).
         distance: f64,
     },
+    /// An inward shell by `distance` of a solid that has a hollow without its holes and cuts, and
+    /// none with them: the walls around them take all of it (tangency-labs/solidcraft#46115). A
+    /// thinner wall passes.
+    ShellCutsTakeHollow {
+        /// The offset distance asked for (signed, as the shell takes it).
+        distance: f64,
+    },
     /// An inward shell beside a side that closes to nothing and is left out: the hollow is
     /// lost behind an open face, or is not proved to keep the wall asked for everywhere
     /// (solidcraft#37233, solidcraft#38534). A shape this shell cannot make, not invalid input.
@@ -944,6 +951,8 @@ pub enum Unsoundness {
     /// The body's pointer check failed, so its geometry was not checked (`AssertValid`
     /// is skipped then).
     GeometryUnchecked,
+    /// Two non-neighbouring trims of one face loop cross.
+    LoopCrossesItself,
     /// A gap in a loop of the body cannot be closed within the tolerances its certificates
     /// allow. No check returns it yet; it is named so a caller's match covers it when one
     /// does.
@@ -995,6 +1004,7 @@ impl Unsoundness {
             Self::ToleranceBeyondBound { entity, .. } => entity,
             Self::Check { .. }
             | Self::GeometryUnchecked
+            | Self::LoopCrossesItself
             | Self::NotManifoldSolid
             | Self::VolumeNotPositive
             | Self::VolumeUndecided
@@ -1157,6 +1167,7 @@ impl OffsetFailure {
             | Self::BrepNotGiven
             | Self::SheetOffsetEmpty { .. }
             | Self::ShellLeavesNoCavity { .. }
+            | Self::ShellCutsTakeHollow { .. }
             | Self::ShellHollowNotKept { .. }
             | Self::ShellFeatureOverhangsRound { .. }
             | Self::ShellVoidsTouch { .. }
@@ -1198,6 +1209,7 @@ impl OffsetFailure {
                 | Self::FaceuseHasNoFace { .. }
                 | Self::BrepNotGiven
                 | Self::ShellLeavesNoCavity { .. }
+                | Self::ShellCutsTakeHollow { .. }
                 | Self::ShellHollowNotKept { .. }
                 | Self::ShellFeatureOverhangsRound { .. }
                 | Self::ShellVoidsTouch { .. }
@@ -1330,6 +1342,7 @@ impl OffsetFailure {
             | Self::ShellVoidsTouch { .. }
             | Self::ShellHasNoRegion { .. }
             | Self::ShellLeavesNoCavity { .. }
+            | Self::ShellCutsTakeHollow { .. }
             | Self::ShellHollowNotKept { .. }
             | Self::ShellTangentCurveUncertified
             | Self::ShellTangentUvUnmatched
@@ -1442,6 +1455,7 @@ impl OffsetFailure {
             | Self::ShellVoidsTouch { .. }
             | Self::ShellHasNoRegion { .. }
             | Self::ShellLeavesNoCavity { .. }
+            | Self::ShellCutsTakeHollow { .. }
             | Self::ShellHollowNotKept { .. }
             | Self::ShellTangentCurveUncertified
             | Self::ShellTangentUvUnmatched
@@ -1577,6 +1591,7 @@ impl OffsetFailure {
             | Self::ShellFeatureOverhangsRound { .. }
             | Self::ShellVoidsTouch { .. }
             | Self::ShellLeavesNoCavity { .. }
+            | Self::ShellCutsTakeHollow { .. }
             | Self::ShellWallUnresolved { .. } => SM_ERR_INVALID_INPUT,
             Self::Inconsistent(_) => SM_ERR_ASSERT_FAILURE,
             Self::LoopsCross { .. } => SM_ERR_BAD_INTERSECTIONS,
@@ -1638,6 +1653,7 @@ impl OffsetFailure {
             | Self::ExtendedFaceCollapses { .. }
             | Self::MoveCollapses { .. }
             | Self::ShellLeavesNoCavity { .. }
+            | Self::ShellCutsTakeHollow { .. }
             | Self::WallsMeetAcross { .. }
             | Self::SheetFaceVanishes { .. }
             | Self::SheetOffsetEmpty { .. }
@@ -1779,6 +1795,9 @@ impl core::fmt::Display for Unsoundness {
                 "the local operation's body fails its pointer check, so its geometry cannot \
                  be checked",
             ),
+            Unsoundness::LoopCrossesItself => {
+                f.write_str("a boundary loop of a face crosses itself")
+            }
             Unsoundness::NotManifoldSolid => {
                 f.write_str("the body built is not a manifold solid, as its input was")
             }
@@ -2350,6 +2369,11 @@ impl core::fmt::Display for OffsetFailure {
                 f,
                 "an inward shell by {distance} leaves no offset of the solid: the wall is as \
                  thick as the solid or thicker, so there is no cavity"
+            ),
+            Self::ShellCutsTakeHollow { distance } => write!(
+                f,
+                "an inward shell by {distance}: the walls around the part's holes and cuts leave \
+                 no room for a hollow"
             ),
             Self::ShellHollowNotKept { .. } => f.write_str(
                 "beside a short side that is left out, the hollow is lost behind an open face, or \
@@ -3252,6 +3276,13 @@ mod tests {
                 false,
             ),
             (
+                O::ShellCutsTakeHollow { distance: -5.0 },
+                ErrorKind::OffsetCollapses,
+                false,
+                false,
+                true,
+            ),
+            (
                 O::ShellFaceNotOfBody { index: 1 },
                 ErrorKind::InvalidInput,
                 false,
@@ -3567,6 +3598,7 @@ mod tests {
                 O::ShellHasNoRegion { .. } => "ShellHasNoRegion",
                 O::ShellHollowNotKept { .. } => "ShellHollowNotKept",
                 O::ShellLeavesNoCavity { .. } => "ShellLeavesNoCavity",
+                O::ShellCutsTakeHollow { .. } => "ShellCutsTakeHollow",
                 O::ShellTangentCurveUncertified => "ShellTangentCurveUncertified",
                 O::ShellTangentUvUnmatched => "ShellTangentUvUnmatched",
                 O::ShellTangentVertexMoveTooFar { .. } => "ShellTangentVertexMoveTooFar",
@@ -3780,6 +3812,11 @@ mod tests {
             (OffsetFailure::BrepNotGiven, SM_ERR_NULL_POINTER, None),
             (
                 OffsetFailure::ShellLeavesNoCavity { distance: -5.0 },
+                SM_ERR_INVALID_INPUT,
+                None,
+            ),
+            (
+                OffsetFailure::ShellCutsTakeHollow { distance: -5.0 },
                 SM_ERR_INVALID_INPUT,
                 None,
             ),

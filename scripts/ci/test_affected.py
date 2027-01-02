@@ -5,7 +5,9 @@ Uses a small synthetic workspace, then the real one (`cargo metadata --no-deps`)
 """
 import copy
 import os
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -355,15 +357,113 @@ class RealWorkspace(unittest.TestCase):
             self.assertFalse(full)
             self.assertLessEqual(set(affected.changed(self.meta, paths)[0]), set(batch), paths)
 
-    def test_the_engine_tests_of_a_kernel_change_are_off(self):
-        self.assertEqual(affected.extra_tests(["solidcraft-kernel"], ["solidcore-ops"]), "")
+    def test_a_kernel_change_runs_the_engine_tests_of_its_kind(self):
+        note = affected.RESULT_NOTES
+        blend = affected.KERNEL_KINDS["blend"][1][affected.ENGINE]
+        boolean = affected.KERNEL_KINDS["boolean"][1]
+        # By the note of a changed result, and by the path alone.
+        for paths in ([note + "blend-across-a-slot.txt"], ["solidcore/crates/solidcore-blend/src/blend/run_out.rs"],
+                      ["solidcore/crates/solidcore-ops/src/blend/carry_on.rs"], ["crates/kernel-solidcore/src/blend.rs"]):
+            self.assertEqual(affected.extra_tests(paths, ["solidcraft-kernel"]), f"(package(=solidcraft-engine) & ({blend}))", paths)
+        got = affected.extra_tests([note + "boolean-rib-to-tangent-boss.txt", note + "split-seam.txt"], ["solidcraft-kernel"])
+        self.assertEqual(got, f"(package(=solidcraft-engine) & ({boolean[affected.ENGINE]})) | "
+                              f"(package(=solidcraft-kernel-solidcore) & ({boolean[affected.ADAPTER]}))")
+        # Two packages are joined with `|`, and `&` binds tighter: ci.yml puts the whole into brackets.
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../.github/workflows/ci.yml"), encoding="utf-8") as f:
+            self.assertIn("(default() & ($EXTRA))", f.read())
+        # Two kinds of one package: batch 6646 went red on a patch test that a change of these two files had not run.
+        got = affected.extra_tests(["crates/kernel-solidcore/src/surfaces.rs", "crates/kernel-solidcore/src/splitface.rs"], ["solidcraft-kernel-solidcore"])
+        self.assertEqual(got, f"(package(=solidcraft-engine) & ({boolean[affected.ENGINE]} | {affected.KERNEL_KINDS['surface'][1][affected.ENGINE]}))")
+        # A package the pull request tests anyway is left out.
+        got = affected.extra_tests([note + "boolean-a.txt"], ["solidcraft-kernel-solidcore"])
+        self.assertEqual(got, f"(package(=solidcraft-engine) & ({boolean[affected.ENGINE]}))")
+        self.assertEqual(affected.extra_tests([note + "blend-a.txt"], ["solidcraft-engine"]), "")
+        # solidcore/ alone: the workspace's tests don't run at all.
+        self.assertEqual(affected.extra_tests(["solidcore/crates/solidcore-blend/src/blend.rs"], []), "")
 
-    def test_the_engine_tests_of_a_kernel_change_when_on(self):
-        want = "package(=solidcraft-engine) & test(/^tests::/)"
-        self.assertEqual(affected.extra_tests([], ["solidcore-ops"], on=True), want)
-        self.assertEqual(affected.extra_tests(["solidcraft-kernel-solidcore"], [], on=True), want)
-        self.assertEqual(affected.extra_tests(["solidcraft-engine"], ["solidcore-ops"], on=True), "")
-        self.assertEqual(affected.extra_tests(["solidcraft-ui-egui"], [], on=True), "")
+    def test_other_changes_run_no_further_tests(self):
+        for path in ("crates/ui-egui/src/blend_arrow_tests.rs", "crates/ui-egui/src/offset.rs", affected.RESULT_NOTES + "README.md",
+                     "solidcore/crates/solidcore-ops/tests/boolean.rs", "crates/kernel-solidcore/src/boolean_history_tests.rs",
+                     "solidcore/docs/booleans.md", "solidcore/crates/solidcore-tess/src/mesher/edges.rs"):
+            self.assertEqual(affected.extra_tests([path], ["solidcraft-kernel"]), "", path)
+
+    def test_a_file_another_package_s_test_depends_on_runs_that_test(self):
+        for path, package, tests_of in (("crates/engine/src/sample.rs", "solidcraft-ui-egui", "shipped_sample_pictures"), ("crates/engine/src/schema/a.rs", "solidcraft-mcp", "find::tests"),
+                                        ("crates/cadmpeg/src/a/b.rs", "solidcraft-io", "native_cad"), ("crates/sketch/src/regions.rs", "solidcraft-engine", "saved_by"),
+                                        ("solidcore/crates/solidcore-ops/src/trim.rs", "solidcraft-kernel-solidcore", "surface_trim")):
+            got = affected.extra_tests([path], ["solidcraft-doc"])
+            self.assertRegex(got, rf"(^|\| )\(package\(={package}\) & \(.*{tests_of}", path)
+            self.assertNotIn(f"package(={package})", affected.extra_tests([path], ["solidcraft-doc", package]), path)
+            self.assertEqual(affected.extra_tests([path], []), "", path)
+        for path in ("crates/engine/src/sample_data.rs", "crates/engine/src/schema/insert_step_tests.rs", "crates/sketch/src/tests/a.rs", "crates/sketch/Cargo.toml", "x/crates/sketch/src/a.rs"):
+            self.assertEqual(affected.extra_tests([path], ["solidcraft-doc"]), "", path)
+
+    def test_solidcore_s_own_tests_by_name(self):
+        path = "solidcore/crates/solidcore-kernel/src/nurbs/fit.rs"
+        self.assertEqual(affected.solidcore_extra([path], ["solidcore-kernel"]), "(package(=solidcore-ops) & (test(/^net_sheet::/)))")
+        self.assertEqual(affected.solidcore_extra([path], ["solidcore-kernel", "solidcore-ops"]), "")
+        self.assertEqual(affected.solidcore_extra(["solidcore/crates/solidcore-kernel/src/math.rs"], ["solidcore-kernel"]), "")
+
+    def test_every_named_test_and_its_file_still_exist(self):
+        """A renamed file or test must not leave a line of NAMED_TESTS without effect."""
+        repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        root, pkgs = affected.package_dirs(self.meta)
+        files = [os.path.relpath(os.path.join(d, f), repo).replace(os.sep, "/") for top in ("crates", "solidcore/crates") for d, subdirs, fs in os.walk(os.path.join(repo, top)) for f in fs if f.endswith(".rs")]
+        pkgs = {**pkgs, **{n: f"solidcore/crates/{d}" for d, n in affected.solidcore_crates(root)[0].items()}}
+        for pattern, package, tests_of in affected.NAMED_TESTS + affected.SOLIDCORE_NAMED_TESTS:
+            self.assertTrue(any(re.fullmatch(pattern, f) for f in files), pattern)
+            names = []
+            for f in files:
+                if f.startswith(pkgs[package] + "src/"):
+                    module = re.sub(r"(/mod)?\.rs$", "", f[len(pkgs[package] + "src/"):]).replace("/", "::")
+                    with open(os.path.join(repo, f), encoding="utf-8") as fh:
+                        text = fh.read()
+                    # A `mod tests` in the file itself, or in `<file>_tests.rs`.
+                    for m in (module, f"{module}::tests", re.sub("_tests$", "::tests", module)):
+                        names += [f"{m}::{n}" for n in re.findall(r"#\[test\][^{]*?\bfn (\w+)", text)]
+            for how, what in re.findall(r"test\((=|/)(.*?)/?\)", tests_of):
+                self.assertTrue(any(n == what if how == "=" else re.search(what, n) for n in names), f"{package} has no test for {what}")
+
+    def test_the_dependency_check_s_own_file_is_read_by_no_test(self):
+        self.assertEqual(affected.changed(self.meta, ["deny.toml"]), ([], [], []))
+        self.assertEqual(affected.owners(self.meta, ["deny.toml"]), (False, set()))
+
+    def test_a_batch_of_deny_toml_and_docs_runs_the_dependency_check_alone(self):
+        """The two parts of ci.yml's Select checks that decide it, run on such a batch."""
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../.github/workflows/ci.yml"), encoding="utf-8") as f:
+            text = f.read()
+        find = re.search(r"^ +deps_wasm_paths\(\) \{\n.*?^ +done < \"\$1\"\n +\}\n", text, re.M | re.S)[0]
+        nothing = re.search(r'^ +if \[ "\$full" != true \] && \[ -z "\$packages" \]; then\n +echo "No code changed.*?(?=^ +elif )', text, re.M | re.S)[0]
+        for paths, deps in ((["deny.toml", "docs/releasing.md"], "true"), (["docs/releasing.md"], "false")):
+            full, packages = affected.select(self.meta, paths)
+            self.assertEqual((full, packages), (False, []), paths)
+            with tempfile.NamedTemporaryFile() as f:
+                f.write(b"".join(p.encode() + b"\0" for p in paths))
+                f.flush()
+                script = f'native=true deps=false wasm=false full=false packages=\n{find}\ndeps_wasm_paths "$1"\n{nothing}\nfi\necho "native=$native deps=$deps wasm=$wasm"'
+                out = subprocess.run(["bash", "-euo", "pipefail", "-c", script, "bash", f.name], capture_output=True, text=True, check=True).stdout
+            self.assertEqual(out.splitlines()[-1], f"native=false deps={deps} wasm=false", paths)
+
+    def test_every_word_of_the_kernel_kinds_still_finds_a_test(self):
+        """A renamed module or test must not empty a kind without a word."""
+        repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        names = {affected.ENGINE: [], affected.ADAPTER: []}
+        for package, folder in ((affected.ENGINE, "crates/engine"), (affected.ADAPTER, "crates/kernel-solidcore")):
+            for d, _, files in os.walk(os.path.join(repo, folder)):
+                for f in files:
+                    if f.endswith(".rs"):
+                        module = os.path.relpath(os.path.join(d, f), os.path.join(repo, folder))[:-3].replace(os.sep, "::")
+                        with open(os.path.join(d, f), encoding="utf-8") as fh:
+                            names[package] += [f"{module}::{n}" for n in re.findall(r"#\[test\][^{]*?\bfn (\w+)", fh.read())]
+        for kind, (_, filters) in affected.KERNEL_KINDS.items():
+            for package, tests_of in filters.items():
+                for pattern in re.findall(r"/\^(.*?)/\)", tests_of):
+                    head, words = re.fullmatch(r"([\w:?()]*?)(?:\.\*\(?([\w|]+)\)?)?", pattern).groups()
+                    for word in (words or "").split("|"):
+                        # A file's `mod tests` is `<file>::tests::`, or `<file>_tests.rs`.
+                        parts = [x for x in head.split("::") if x and x != "tests"] or ["tests"]
+                        found = [n for n in names[package] if all(re.search(x, n) for x in parts) and word in n]
+                        self.assertTrue(found, f"{kind}: {package} has no test for {pattern!r}, word {word!r}")
 
     def test_a_changed_package_whose_tests_are_not_found_is_named(self):
         with tempfile.TemporaryDirectory() as root:
