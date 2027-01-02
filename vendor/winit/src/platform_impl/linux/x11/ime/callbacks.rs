@@ -139,6 +139,10 @@ unsafe fn replace_im(inner: *mut ImeInner) -> Result<(), ReplaceImError> {
             }
             result.map_err(ReplaceImError::ContextCreationFailed)?
         };
+        // SolidCraft: the window already has the keyboard, so no focus event follows.
+        if unsafe { (*inner).focused } == Some(*window) {
+            let _ = new_context.focus(xconn);
+        }
         new_contexts.insert(*window, Some(new_context));
     }
 

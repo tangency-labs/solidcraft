@@ -30,6 +30,8 @@ pub(crate) struct ImeInner {
     // (i.e. if ibus/fcitx/etc. was terminated/restarted)
     pub is_destroyed: bool,
     pub is_fallback: bool,
+    // SolidCraft: the window with the keyboard, so that a context made for it gets the focus.
+    pub focused: Option<ffi::Window>,
 }
 
 impl ImeInner {
@@ -47,6 +49,7 @@ impl ImeInner {
             event_sender,
             is_destroyed: false,
             is_fallback: false,
+            focused: None,
         }
     }
 

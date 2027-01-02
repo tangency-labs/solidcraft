@@ -1,10 +1,12 @@
 use std::ffi::CStr;
 use std::os::raw::c_short;
 use std::sync::Arc;
+use std::time::Instant;
 use std::{mem, ptr};
 
 use x11_dl::xlib::{XIMCallback, XIMPreeditCaretCallbackStruct, XIMPreeditDrawCallbackStruct};
 
+use super::sent_keys::{Key, SentKeys};
 use super::{ffi, util, XConnection, XError};
 use crate::platform_impl::platform::x11::ime::input_method::{InputMethod, Style, XIMStyle};
 use crate::platform_impl::platform::x11::ime::{ImeEvent, ImeEventSender};
@@ -184,6 +186,13 @@ pub struct ImeContext {
     pub(crate) ic: ffi::XIC,
     pub(crate) ic_spot: ffi::XPoint,
     pub(crate) allowed: bool,
+    // SolidCraft: made in the input method's own style, so it can be turned off and on in place.
+    can_compose: bool,
+    // SolidCraft: the keys that the input method has.
+    pub(crate) keys: SentKeys,
+    // SolidCraft: a composition was ended, and no key was sent since. Text that still comes
+    // belongs to it and is left out.
+    drops_text: bool,
     // Since the data is passed shared between X11 XIM callbacks, but couldn't be directly free
     // from there we keep the pointer to automatically deallocate it.
     _client_data: Box<ImeContextClientData>,
@@ -232,6 +241,9 @@ impl ImeContext {
             ic,
             ic_spot: ffi::XPoint { x: 0, y: 0 },
             allowed,
+            can_compose: style == im.preedit_style,
+            keys: SentKeys::default(),
+            drops_text: false,
             _client_data: unsafe { Box::from_raw(client_data) },
         };
 
@@ -339,6 +351,38 @@ impl ImeContext {
 
     pub fn is_allowed(&self) -> bool {
         self.allowed
+    }
+
+    /// SolidCraft: whether this context can be turned on and off without making it again.
+    pub(crate) fn can_compose(&self) -> bool {
+        self.can_compose
+    }
+
+    /// SolidCraft: drop what is being composed, if anything can be. This waits for the input
+    /// method.
+    pub(crate) fn end_composition(&mut self, xconn: &Arc<XConnection>) {
+        if !self.keys.may_compose() {
+            return;
+        }
+        let text = unsafe { (xconn.xlib.Xutf8ResetIC)(self.ic) };
+        if !text.is_null() {
+            unsafe { (xconn.xlib.XFree)(text.cast()) };
+        }
+        self.keys.end(Instant::now());
+        self.drops_text = true;
+    }
+
+    /// SolidCraft: whether text from the input method belongs to a composition that has ended.
+    pub(crate) fn drops_text(&self) -> bool {
+        self.drops_text
+    }
+
+    /// SolidCraft: the input method took a key, so text that comes from now on is new.
+    pub(crate) fn key_sent(&mut self, key: Key) {
+        self.keys.sent(key, Instant::now());
+        if key.1 == ffi::KeyPress {
+            self.drops_text = false;
+        }
     }
 
     // Set the spot for preedit text. Setting spot isn't working with libX11 when preedit callbacks
