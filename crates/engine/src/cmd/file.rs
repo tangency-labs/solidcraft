@@ -14890,6 +14890,17 @@ Shape { geometry Box { size 2 2 2 } }",
             limited(&s)
         };
 
+        for by in [None, agent()] {
+            assert_eq!(opened(by.clone()).changed_within, by, "the folders of whoever opened it");
+            // Also for a design that its open changes nothing in, in a blank window.
+            let mut made = Session::default();
+            made.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1})).unwrap();
+            let plain = root.join("plain.sc");
+            made.execute("file.save_as", &json!({"path": plain})).unwrap();
+            let mut blank = Session::default();
+            scoped(by.clone(), || blank.execute("doc.open", &json!({"path": plain}))).unwrap();
+            assert_eq!(blank.changed_within, by, "the folders of whoever opened it");
+        }
         assert!(!refused(opened(None)), "a person's open reads the font");
         assert!(refused(opened(agent())), "an agent's does not");
         let mut s = opened(None);

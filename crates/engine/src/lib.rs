@@ -7725,11 +7725,13 @@ impl Session {
     /// It runs on the design's own kernel ([`solidcraft_doc::kernel_stamp::RunsOn`]).
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let runs_on = self.doc.runs_on.clone();
-        let (generation, revision) = (self.doc_generation, self.design_revision.clone());
+        let (generation, revision, replacements) = (self.doc_generation, self.design_revision.clone(), self.replacements);
         let (within, around) = (self.changed_within.clone(), self.limited_inside.take());
         let out = runs_on.run(|| self.execute_on_its_kernel(id, params));
         let inside = self.limited_inside.take();
-        let changed = self.doc_generation != generation && (self.design_revision != revision || !self.design_token_is_current());
+        // Another design in its place counts its own changes, from 0.
+        let changed = self.replacements != replacements
+            || (self.doc_generation != generation && (self.design_revision != revision || !self.design_token_is_current()));
         if out.is_ok() && changed {
             // What a plugin put in stays within its folders, whoever runs it.
             self.changed_within = solidcraft_io::vfs::current_scope().or(inside);
