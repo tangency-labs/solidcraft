@@ -1304,9 +1304,10 @@ pub fn blend_rail_gap(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Result<Option<Blen
 
 /// The largest-gap sample (edge parameter, face parameters) of `curve` over `interval` on
 /// `surface`: the longest of an `SmCrvSrfGapFunction` with 20 samples, as
-/// [`calc_max_edge_face_gap`] takes it. Not upstream: on a B-spline surface, a sample out of
-/// tolerance is measured to the surface's boundary too ([`nearer_on_boundary`]), so an edge on
-/// a shallow wall's boundary has no gap to it where the drop stopped at a neighbouring stretch.
+/// [`calc_max_edge_face_gap`] takes it. Not upstream: on a B-spline surface or a surface of
+/// extrusion (a wall swept along a line), a sample out of tolerance is measured to the surface's
+/// boundary too ([`nearer_on_boundary`]), so an edge on a shallow wall's boundary has no gap to
+/// it where the drop stopped at a neighbouring stretch.
 fn max_gap_sample_at(
     k: &Kernel,
     xsect_tol: f64,
@@ -1319,13 +1320,20 @@ fn max_gap_sample_at(
     // get max gap sample - forces lazy evaluation
     let sample = *gf.max_gap_sample(k, false)?;
     let longest = (sample.this_param().x, sample.other_param());
-    let crate::surface::surface::SurfaceKind::BSpline(net) = surface.kind() else {
-        return Ok(longest);
-    };
     // (a swept wall's exact surface is its definition, which its net only stands for)
     if sample.length() <= xsect_tol || surface.procedural_sweep().is_some() {
         return Ok(longest);
     }
+    let extruded;
+    let net = match surface.kind() {
+        crate::surface::surface::SurfaceKind::BSpline(net) => net,
+        // (the net is the exact surface, and the one its points are evaluated on)
+        crate::surface::surface::SurfaceKind::SurfOfExtrusion(wall) => {
+            extruded = wall.base_with_nurb(k)?;
+            &*extruded
+        }
+        _ => return Ok(longest),
+    };
     // (not upstream: the samples out of tolerance are measured to the net's boundary as well,
     // where the edges of its faces lie, and the longest is taken of what is left)
     let sides = boundary_curves(k, net)?;

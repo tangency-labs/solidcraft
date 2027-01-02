@@ -10257,6 +10257,202 @@ fn a_narrow_bump_in_a_straight_spline_side_is_extruded() {
     }
 }
 
+/// tangency-labs/solidcraft#38626's spline: the natural cubic spline through (-3, 0.763),
+/// (-1.5, -0.044), (0, -2.476), (1.5, 2.031) and (3, -0.849) with chord-length knots, as the
+/// Bezier points of its four spans in the plane y = 0 (x and z of each).
+const WAVE: [[[f64; 2]; 4]; 4] = [
+    [
+        [-3.0, 0.763],
+        [-2.4656015108142206, 0.5918173052456057],
+        [-1.9312030216284413, 0.4206346104912111],
+        [-1.5, -0.044],
+    ],
+    [
+        [-1.5, -0.044],
+        [-0.7766351721915709, -0.8234480051241899],
+        [-0.3436805060445027, -2.4287212165890932],
+        [0.0, -2.476],
+    ],
+    [
+        [0.0, -2.476],
+        [0.571328248688512, -2.554595393253928],
+        [0.895946146866329, 1.672347915814418],
+        [1.5, 2.031],
+    ],
+    [
+        [1.5, 2.031],
+        [1.9129407116494905, 2.2761802039004526],
+        [2.456470355824745, 0.7135901019502262],
+        [3.0, -0.849],
+    ],
+];
+
+/// The ends of [`WAVE`]'s spans on its parameter: the lengths of its chords, added up.
+const WAVE_KNOTS: [f64; 5] = [
+    0.0,
+    1.703305316142705,
+    4.560685934821287,
+    9.310743723943435,
+    12.55795791459979,
+];
+
+/// The sheet of [`WAVE`] moved 21.382 along the line at `degrees` to its plane.
+fn moved_wave(degrees: f64, frame: SweepFrame) -> solidcore_ops::Result<Body> {
+    let mut points: Vec<[f64; 4]> = Vec::new();
+    for (i, span) in WAVE.iter().enumerate() {
+        points.extend(
+            span.iter()
+                .skip(usize::from(i > 0))
+                .map(|p| [p[0], 0.0, p[1], 1.0]),
+        );
+    }
+    let mut knots = vec![WAVE_KNOTS[0]];
+    knots.extend(WAVE_KNOTS.iter().flat_map(|&t| [t; 3]));
+    knots.push(WAVE_KNOTS[4]);
+    let profile = [Curve::Nurbs {
+        degree: 3,
+        points,
+        knots,
+    }];
+    let (s, c) = det::sin_cos(degrees.to_radians());
+    let path = [line([0.0; 3], [-21.382 * c, 21.382 * s, 0.0])];
+    sweep_placed(&profile, &path, frame, false).map(|(b, _, route)| {
+        assert_eq!(route, SweepRoute::Line, "{degrees}");
+        b
+    })
+}
+
+/// The area [`moved_wave`] has: the length of the line times the integral of
+/// `|C' x d| = sqrt((x' sin a)^2 + z'^2)` over the spline, by the midpoint rule on 20000 pieces
+/// of each span.
+fn moved_wave_area(degrees: f64) -> f64 {
+    let s = det::sin(degrees.to_radians());
+    let n = 20000;
+    let mut sum = 0.0;
+    for p in &WAVE {
+        for j in 0..n {
+            let t = (f64::from(j) + 0.5) / f64::from(n);
+            let u = 1.0 - t;
+            let d = |k: usize| {
+                3.0 * (u * u * (p[1][k] - p[0][k])
+                    + 2.0 * u * t * (p[2][k] - p[1][k])
+                    + t * t * (p[3][k] - p[2][k]))
+            };
+            sum += ((d(0) * s).powi(2) + d(1).powi(2)).sqrt() / f64::from(n);
+        }
+    }
+    21.382 * sum
+}
+
+/// tangency-labs/solidcraft#38626: a wavy spline moved along a line close to its own plane. Seen
+/// along the line the wall's folds lie beside each other, `sin a` times as far apart as in the
+/// plane, and the check's drop of a point of the wall's far edge stopped on the next fold: it
+/// refused the exact wall for a gap of 0.0047 mm at 0.5 degrees, 0.0212 at 5 and 0.0490 at 12.
+/// Measured to the wall's boundary too, the edge has no gap there.
+#[test]
+fn a_wavy_spline_moved_along_a_shallow_line_is_valid() {
+    rig_fixes();
+    for degrees in [0.5, 0.55, 1.0, 2.0, 3.0, 5.0, 8.0, 12.0, 25.0, 45.0, 90.0] {
+        for frame in [SweepFrame::Translate, SweepFrame::Follow] {
+            let b = moved_wave(degrees, frame).unwrap();
+            assert_eq!(b.counts().unwrap(), [1, 4, 4], "{degrees}");
+            let (got, want) = (b.area(1e-8).unwrap(), moved_wave_area(degrees));
+            assert!(rel(got, want) < 1e-7, "{degrees}: area {got}, not {want}");
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{degrees} {frame:?}: {report}");
+        }
+    }
+}
+
+/// The wall at `degrees` with one edge along the spline, where the line starts or at its `far`
+/// end, bulged up by up to `lift`: all but the first and last of its control points moved up, so it
+/// still ends at its vertices. The face and the trims on it stay where they were.
+fn wall_with_a_bulged_edge(degrees: f64, far: bool, lift: f64) -> Body {
+    use solidcore::curve::curve::Curve as KCurve;
+    use solidcore::nurbs::b_spline_curve::BSplineCurve;
+    use solidcore::nurbs::crv_basic::Curve as NurbCurve;
+    use solidcore::nurbs::math::CPoint;
+    let k = solidcore::Kernel::default();
+    let (s, c) = det::sin_cos(degrees.to_radians());
+    let along = if far { 21.382 } else { 0.0 };
+    let mut points: Vec<[f64; 2]> = Vec::new();
+    for (i, span) in WAVE.iter().enumerate() {
+        points.extend(&span[usize::from(i > 0)..]);
+    }
+    let last = points.len() - 1;
+    let at: Vec<CPoint> = points
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let up = if i == 0 || i == last { 0.0 } else { lift };
+            CPoint::new(p[0] - along * c, along * s, p[1] + up, 1.0)
+        })
+        .collect();
+    let mut knots = vec![WAVE_KNOTS[0]];
+    knots.extend(WAVE_KNOTS.iter().flat_map(|&t| [t; 3]));
+    knots.push(WAVE_KNOTS[4]);
+    let bulged = NurbCurve::new(at.clone(), 3, knots).unwrap();
+    let body = moved_wave(degrees, SweepFrame::Translate).unwrap();
+    {
+        let mut b = body.lock();
+        // the edge that starts and ends where the bulged one does
+        let ends = [at[0].to_euclid(), at[last].to_euclid()];
+        let e = b
+            .edges()
+            .ids()
+            .find(|&e| {
+                let rec = b.edge(e).unwrap();
+                let curve = rec.curve.as_ref().unwrap();
+                [rec.interval.min(), rec.interval.max()]
+                    .into_iter()
+                    .zip(ends)
+                    .all(|(t, p)| (curve.evaluate_point(&k, t).unwrap() - p).length() < 1e-9)
+            })
+            .unwrap();
+        b.edge_mut(e).unwrap().curve =
+            Some(KCurve::from(BSplineCurve::from_nurb(bulged, 3, false)));
+    }
+    body
+}
+
+/// Whether every line of the check's report is of an edge's gap to its face, and there is one.
+fn only_gaps(report: &solidcore_ops::CheckReport) -> bool {
+    report.failures > 0
+        && report
+            .text
+            .lines()
+            .all(|l| l.contains("Edge/Surface gap") || l.contains("Bad Edge loc"))
+}
+
+/// tangency-labs/solidcraft#38626: measured to the wall's boundary too, an edge really off its
+/// wall by more than its tolerance (1e-5) is still refused, where the wall's folds are 0.0212 mm
+/// apart to the check's drops: just over the tolerance, about as far off as the folds are apart,
+/// and further. The gaps are all the check finds.
+#[test]
+fn an_edge_off_a_wavy_wall_with_close_folds_is_refused_for_its_gap() {
+    rig_fixes();
+    for far in [false, true] {
+        for lift in [3e-5, 1e-3, 0.01, 0.02, 0.0212, 0.03, 0.1] {
+            let body = wall_with_a_bulged_edge(5.0, far, lift);
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(only_gaps(&report), "far {far}, lift {lift}: {report}");
+        }
+    }
+}
+
+/// The same where the folds are well apart and the drops are right.
+#[test]
+fn an_edge_off_a_wavy_wall_is_refused_for_its_gap() {
+    rig_fixes();
+    for far in [false, true] {
+        for lift in [3e-5, 1e-3, 0.01, 0.02, 0.1] {
+            let body = wall_with_a_bulged_edge(25.0, far, lift);
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(only_gaps(&report), "far {far}, lift {lift}: {report}");
+        }
+    }
+}
+
 /// #32256: drafts whose far cap is about as narrow as the tolerance. The square's, 0.00002
 /// across, is kept only with the walls' edges matched within the tolerance itself; the general
 /// outline's, narrower still, closes only as any faces' edges are matched. Each is a valid solid
