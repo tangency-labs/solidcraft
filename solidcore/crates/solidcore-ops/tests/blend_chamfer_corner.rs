@@ -27,6 +27,111 @@ use solidcore_ops::{
     Order, RimBound,
 };
 
+/// A plate 10 high with straight sides 30 long, at y = 10 and y = -10, and half-round ends of
+/// radius 10: its top rim is four edges, each running on into the next smoothly.
+fn plate_with_round_ends() -> Body {
+    use std::f64::consts::FRAC_PI_2;
+    let end = |x: f64, start: f64| Curve::Arc {
+        center: [x, 0.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 10.0,
+        start,
+        end: start + 2.0 * FRAC_PI_2,
+    };
+    let side = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+    extrude(
+        &[
+            side([-15.0, -10.0, 0.0], [15.0, -10.0, 0.0]),
+            end(15.0, -FRAC_PI_2),
+            side([15.0, 10.0, 0.0], [-15.0, 10.0, 0.0]),
+            end(-15.0, FRAC_PI_2),
+        ],
+        [0.0, 0.0, 1.0],
+        10.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap()
+}
+
+/// `kind` of size 1 round the top rim of [`plate_with_round_ends`].
+fn plate_rim_blended(body: &Body, kind: Blend) -> Result<(), Error> {
+    let rim = [
+        [0.0, 10.0, 10.0],
+        [0.0, -10.0, 10.0],
+        [25.0, 0.0, 10.0],
+        [-25.0, 0.0, 10.0],
+    ]
+    .map(|at| edge_at(body, at));
+    blend(body, kind, &rim, &[1.0], &[], Corners::Filled).map(|_| ())
+}
+
+/// A hole or a pin inside the band of a blend, across the edge where the band's faces along a
+/// straight side and round the end meet, is kept as anywhere else in the band. A hole in a chamfer
+/// there was filled without a word, and a hole right through and a pin were refused.
+///
+/// By hand, for the 1 mm chamfer. It takes 1/2 a millimetre of the straight sides, 60 long, and
+/// `2 pi (1/2) (10 - 1/3)` round the two ends (Pappus), which leaves
+/// `6000 + 1000 pi - 30 - pi (10 - 1/3)`. In the band its face is at `z = 19 - rho`, with `rho` the
+/// distance from the plate's middle line: `y` over the straight side, `sqrt(x^2 + y^2)` past it,
+/// with `x` from the joint. Over the disc of radius r = 0.2 round (0, 9.4), half on each side,
+/// the integral of `rho` is `9.4 pi r^2 + pi r^4 / (16 * 9.4)`, the next term below 1e-8. So the hole
+/// from z = a takes `(19 - a) pi r^2` less that integral, and the pin up to 13 adds the integral
+/// less `6 pi r^2`.
+#[test]
+fn a_hole_or_pin_across_two_faces_of_a_blend_s_band_is_kept() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp::{Subtract, Union};
+    use std::f64::consts::PI;
+
+    let bar = |from: f64, to: f64| {
+        let base = Point3::new(15.0, 9.4, from);
+        built(|k| create_cylinder(k, base, 0.2, to - from))
+    };
+    let plate = 6000.0 + 1000.0 * PI - 30.0 - PI * (10.0 - 1.0 / 3.0);
+    let disc = PI * 0.04;
+    let rho = 9.4 * disc + PI * 0.0016 / (16.0 * 9.4);
+    let mut wrong = Vec::new();
+    for (from, to, op, want) in [
+        (5.0, 14.0, Subtract, plate - (14.0 * disc - rho)),
+        (-1.0, 14.0, Subtract, plate - (19.0 * disc - rho)),
+        (9.0, 13.0, Union, plate + rho - 6.0 * disc),
+    ] {
+        let part = || {
+            boolean(plate_with_round_ends(), bar(from, to), op)
+                .unwrap()
+                .unwrap()
+        };
+        let chamfered = part();
+        let made = plate_rim_blended(&chamfered, Blend::Chamfer);
+        let got = chamfered.volume(1e-10).unwrap();
+        if made.is_err() || (got - want).abs() > 1e-6 {
+            wrong.push(format!(
+                "chamfer, {op:?} from {from}: {got}, not {want}, {made:?}"
+            ));
+        }
+        // the round against the same round made first
+        let rounded = part();
+        let made = plate_rim_blended(&rounded, Blend::Round);
+        let first = plate_with_round_ends();
+        plate_rim_blended(&first, Blend::Round).unwrap();
+        let want = boolean(first, bar(from, to), op)
+            .unwrap()
+            .unwrap()
+            .volume(1e-10)
+            .unwrap();
+        let got = rounded.volume(1e-10).unwrap();
+        if made.is_err() || (got - want).abs() > 1e-6 {
+            wrong.push(format!(
+                "round, {op:?} from {from}: {got}, not {want}, {made:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The record's edge indices (the order `blend_ordered` reads) of the edges from `a` to `b`, each
 /// pair either way round.
 fn edges(body: &Body, pairs: &[([f64; 3], [f64; 3])]) -> (Order, Vec<usize>) {

@@ -1,0 +1,1 @@
+blend: a hole or pin in the band of a chamfer or fillet, across the edge where two of the band's faces meet, is kept, where a chamfer filled the hole and the others were refused (#45201)
