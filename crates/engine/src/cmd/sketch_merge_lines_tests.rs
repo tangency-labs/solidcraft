@@ -255,3 +255,22 @@ fn a_rotate_step_on_a_merged_away_line_turns_the_merged_member() {
     let tall = bs[0]["bbox"]["max"][2].as_f64().unwrap() - bs[0]["bbox"]["min"][2].as_f64().unwrap();
     assert!(tall > 41.0, "the 600 mm member is turned: {m}");
 }
+
+/// The lengths of the pieces go with their parameters, so a name one of them had is free for the
+/// merged line's length.
+#[test]
+fn the_parameters_of_the_piece_lengths_go() {
+    let mut s = new_sketch();
+    let run_ids = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [25, 0]], "infer": false}))["curves"]);
+    run(&mut s, "sketch.dimension", json!({"entities": [run_ids[0]], "value": "10"}));
+    run(&mut s, "sketch.dimension", json!({"entities": [run_ids[1]], "value": "15"}));
+    run(&mut s, "parameters.rename", json!({"name": "d1", "new_name": "span"}));
+    assert_eq!(s.doc.params.len(), 2);
+
+    run(&mut s, "sketch.merge_lines", json!({"curves": run_ids}));
+    assert!(s.doc.params.is_empty(), "{:?}", s.doc.params);
+    run(&mut s, "sketch.dimension", json!({"entities": [run_ids[0]], "value": "span = 30"}));
+    let sk = sketch(&s);
+    let (a, b) = ends(&sk, &run_ids[0]);
+    assert!((a.dist(b) - 30.0).abs() < 1e-9, "{a:?} {b:?}");
+}

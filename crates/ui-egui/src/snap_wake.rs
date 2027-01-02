@@ -447,7 +447,7 @@ pub(crate) fn lit_face(app: &SolveApp) -> Option<Hit> {
 /// hole's opening), the points where they show (see [`shown`]).
 fn in_reach(app: &SolveApp, proj: &Proj, pos: Pos2) -> bool {
     let shown = shown(app);
-    if shown.iter().filter_map(|(at, _)| proj.to_screen(*at)).any(|p| p.distance(pos) <= REACH) {
+    if shown.iter().filter_map(|(at, _)| proj.to_screen(*at)).any(|p| p.distance(pos) <= reach(app)) {
         return true;
     }
     let inside = |c: Vec3, rim: Vec3| match (proj.to_screen(c), proj.to_screen(rim)) {
@@ -542,6 +542,13 @@ fn shown_rims(app: &SolveApp) -> Vec<(Vec3, Vec3)> {
     }
 }
 
+/// How near the pointer must be to a woken point: [`REACH`] at the usual selection distance, and in proportion to the
+/// one that is set (#42042). The points a pivot face shows are handles to click, not things to pick out of others:
+/// they keep [`REACH`].
+fn reach(app: &SolveApp) -> f32 {
+    if pivot_face(app).is_some() { REACH } else { REACH * crate::viewport::pick_scale(app) }
+}
+
 /// How many woken points a dialog remembers besides the picked ones (the oldest are forgotten
 /// first).
 const REMEMBERED: usize = 256;
@@ -587,11 +594,12 @@ pub fn hits(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<(f32, Hit, SnapKind)>
     if !usable(app) {
         return Vec::new();
     }
+    let reach = reach(app);
     let mut v: Vec<(f32, Hit, SnapKind)> = shown(app)
         .into_iter()
         .filter_map(|(at, p)| {
             let d = proj.to_screen(at)?.distance(pos);
-            (d < REACH).then(|| (d, Hit::Vertex { body: p.body.clone(), point: at }, p.kind))
+            (d < reach).then(|| (d, Hit::Vertex { body: p.body.clone(), point: at }, p.kind))
         })
         .collect();
     v.sort_by(|a, b| a.0.total_cmp(&b.0));

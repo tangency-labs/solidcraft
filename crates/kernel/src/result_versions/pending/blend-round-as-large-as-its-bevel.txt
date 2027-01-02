@@ -1,0 +1,1 @@
+blend: a round builds where its edge ends at one point with an earlier round and the end face, as beside a bevel exactly as large as that round, where it was refused (#44157)

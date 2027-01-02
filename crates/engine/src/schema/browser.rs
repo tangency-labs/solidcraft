@@ -31,7 +31,8 @@ pub struct RepairParams {
     pub gap: Option<LengthExpr>,
     /// Patch each loop of free edges no pair explains (a missing face) and sew the patch in: the
     /// plane of the faces around it where they are all that plane, else a patch tangent to them
-    /// (G1). Default: false (the reply offers the patches).
+    /// (G1). A loose sheet of faces that encloses no volume with its patches is left out of the part
+    /// and named in `loose_faces`. Default: false (the reply offers the patches).
     #[serde(default)]
     pub patch_holes: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
@@ -76,6 +77,18 @@ pub struct RepairHole {
     pub patch: Value,
 }
 
+/// Faces left out of the part: a loose sheet of them, joined to nothing else, that no patch closes
+/// round a volume. Undo brings them back.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RepairLoose {
+    /// The faces, by index before the repair.
+    pub faces: Vec<usize>,
+    /// A point on the first of them, [x, y, z].
+    pub at: [f64; 3],
+    /// How far they are from the rest of the part, mm.
+    pub nearest_gap: f64,
+}
+
 /// What the repair did, face by face.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RepairDone {
@@ -84,6 +97,19 @@ pub struct RepairDone {
     pub refused: Vec<RepairFace>,
     pub sewn: Vec<RepairSewn>,
     pub holes: Vec<RepairHole>,
+    /// Loose faces `patch_holes` left out of the part, one entry for each sheet of them; the
+    /// `warning` names them too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loose_faces: Vec<RepairLoose>,
+    /// Closed shells inside the part for which it could not be told whether they are voids, each by
+    /// its faces after the repair. They are kept as solids, so the volume may be wrong; the `warning`
+    /// says so too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub maybe_voids: Vec<Vec<usize>>,
+    /// Solids inside the part (closed shells whose faces pointed outwards) that were made voids of
+    /// it, each by its faces after the repair; the `warning` says so too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub solids_made_voids: Vec<Vec<usize>>,
     /// Faces before and after.
     pub faces: [usize; 2],
     /// The largest edge tolerance before and after, mm.
@@ -138,7 +164,7 @@ pub struct RepairResult {
     pub changed_bodies: Vec<String>,
     /// Bodies that are gone.
     pub removed_bodies: Vec<String>,
-    /// A warning from the evaluation (a hole left open, refused faces, or remaining SMLib check failures), or `null`.
+    /// A warning from the evaluation (loose faces left out, a void that could not be told from a solid, a hole left open, refused faces, or remaining SMLib check failures), or `null`.
     pub warning: Option<String>,
     /// How long the feature took to evaluate, in milliseconds.
     pub ms: Option<f64>,
@@ -268,6 +294,11 @@ pub struct DocumentUnitsResult {
     /// The unit-less parameters now written with the old unit, so the lengths that read them
     /// stay where they were. Empty when nothing needed it, or the units didn't change.
     pub kept: Vec<String>,
+    /// Model feature control frames that need attention now: the design's units give their
+    /// component another standard (ASME in inches and feet, ISO in any other), which refuses them.
+    /// They are kept. A component that has chosen its standard (`annotation.standard`) keeps it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub needs_attention: Vec<u64>,
     /// The lengths of features, each with its feature's name, that read otherwise in the new unit and that the old one
     /// could not be written into (`round(w)`), so their size may have changed; and the sketches with an equation curve
     /// whose plain numbers follow the unit. Absent when there is none.
@@ -1077,7 +1108,7 @@ impl JsonSchema for PlacementPaths {
     }
 }
 
-/// A browser folder or group key, as `tree_folder_key` reads one.
+/// A browser folder or group key, as `tree_folder_key` reads one, or one weld's symbol by its key up to 0.77.0.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TreeFolderKeys(pub Vec<String>);
 
@@ -1089,7 +1120,7 @@ impl<'de> Deserialize<'de> for TreeFolderKeys {
         };
         list.into_iter()
             .map(|k| match k {
-                Value::String(k) if crate::cmd::browser::tree_folder_key(&k) => Some(k),
+                Value::String(k) if crate::cmd::browser::tree_folder_key(&k) || solidcraft_doc::weld_symbol_key(&k).is_some() => Some(k),
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()
@@ -1106,7 +1137,7 @@ impl JsonSchema for TreeFolderKeys {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "Browser folder or group keys: `c0` (the design) or `o:` and the placement's occurrence ids joined by `/`, then `/bodies`, `/sketches`, `/construction`, `/joints`, `/routes`, `/canvases`, `/point_clouds` or `/g` and a group id.",
+            "description": "Browser folder or group keys: `c0` (the design) or `o:` and the placement's occurrence ids joined by `/`, then `/bodies`, `/sketches`, `/construction`, `/joints`, `/routes`, `/canvases`, `/point_clouds` or `/g` and a group id; or `c0/welds`, every weld's beads, or `c0/welds/` and a weld id, that weld's.",
             "type": "array",
             "items": {"type": "string", "maxLength": 2048},
             "minItems": 1,
@@ -1246,12 +1277,14 @@ pub struct BrowserVisibilityParams {
     /// With `visible: true`. With `paths`, or `items` of bodies: show only those and hide
     /// everything else, other placements as placements. With `items` that are all sketches or all
     /// construction items: hide the others in that Browser folder of their component, and nothing
-    /// else. Default: false.
+    /// else. With `tree_folders` of welds' beads: hide the other welds' beads and no part.
+    /// Default: false.
     #[serde(default)]
     pub isolate: Option<bool>,
     /// With `visible: true` and no target: put back what the Isolates since the last Unisolate
     /// hid, leaving changes made since alone; with none in effect, show every body and placement
-    /// (as `folder: bodies`), leaving sketches, construction items and joints as they are.
+    /// (as `folder: bodies`) and every weld's beads, leaving sketches, construction items and joints
+    /// as they are.
     /// Default: false.
     #[serde(default)]
     pub unisolate: Option<bool>,
@@ -1492,6 +1525,8 @@ pub enum Isolated {
     Sketches(Vec<u64>),
     /// The placements kept, by occurrence path (`paths`).
     Paths(Vec<Vec<u64>>),
+    /// The welds whose beads were kept, by tree key (`tree_folders`).
+    Welds(Vec<String>),
 }
 
 /// `browser.show_hidden_at` (#24208): a ray in world space, as the view casts it under the
@@ -1710,7 +1745,9 @@ pub struct BodyRenameParams {
     #[schemars(with = "BodyNames")]
     pub bodies: Option<BodyNames>,
     /// The new name, 1 to 128 characters once surrounding spaces are cut, without control
-    /// characters; no other body may have it.
+    /// characters; no other body may have it, nor one whose feature is suppressed, after the history
+    /// marker or failing now, where a feature would take one of the two for the other once it is back.
+    /// With `bodies`, each takes the next free number.
     #[serde(default, deserialize_with = "some_new_name", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "NewName")]
     pub name: Option<NewName>,
@@ -2487,7 +2524,7 @@ impl JsonSchema for FindKinds {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         let ids: Vec<&str> = Kind::ALL.iter().map(|k| k.id()).collect();
         json_schema!({
-            "description": "A list of kinds: a placement of a component, a body, a sketch, a construction plane, axis or point, a joint, a canvas, a feature, or a group. An empty list means every kind.",
+            "description": "A list of kinds: a placement of a component, a body, a sketch, a construction plane, axis or point, a joint, a canvas, a feature, a group, a weld, or a weld's symbol. An empty list means every kind.",
             "type": "array",
             "items": {"enum": ids},
             "maxItems": Kind::ALL.len()
