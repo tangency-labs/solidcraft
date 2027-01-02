@@ -89,7 +89,7 @@ use crate::nurbs::b_spline_surface::p1::{BSplineSurface, SurfParamType};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW};
 use crate::offset::offset_executive::p1::{EliminatedBand, OffsetExecutive, OffsetOperation};
-use crate::offset::offset_executive::p2::OffsetNotifications;
+use crate::offset::offset_executive::p2::{CrossedCrease, OffsetNotifications};
 use crate::offset::offset_executive::reach::{
     edges_pass, lengthens_a_net, moved_edge_points, reach_uncertified,
 };
@@ -2316,6 +2316,49 @@ pub(crate) fn local_operation_for_thread(
             },
         ));
     }
+    // Preserve every result that builds without parting a corner. Only a refusal may
+    // use the corner join, and a failed join keeps the original refusal and its reason.
+    let plain = surfaces.clone();
+    let choices = Choices {
+        moves,
+        join_parted_corners: None,
+    };
+    let refused = match laddered(k, b, faces, plain, notifications, choices) {
+        Ok(done) => return Ok(done),
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(e) => e,
+    };
+    let found = Cell::new(false);
+    let choices = Choices {
+        join_parted_corners: Some(&found),
+        ..choices
+    };
+    match laddered(k, b, faces, surfaces, notifications, choices) {
+        Ok(done) => Ok(done),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Err(refused),
+    }
+}
+
+/// What every [`Attempt`] of one try of [`local_operation`] shares.
+#[derive(Debug, Clone, Copy)]
+struct Choices<'a> {
+    /// What the caller knows of its new surfaces.
+    moves: Moves,
+    /// Join the faces parted at a moved corner, the cell telling whether any were found
+    /// ([`OffsetExecutive::set_join_parted_corners`]).
+    join_parted_corners: Option<&'a Cell<bool>>,
+}
+
+/// [`local_operation`]'s attempts one after another, with one `choices`.
+fn laddered(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    surfaces: Vec<Surface>,
+    notifications: &mut OffsetNotifications<'_>,
+    choices: Choices<'_>,
+) -> Result<bool> {
     // Try the input's own cone/cylinder/torus seam parameterisations first, as `shell_brep_simple_reporting`
     // tries `Clearance::Features` only after the unturned attempt is refused: a seam turned clear
     // of a feature can meet another of the offset's limits where the input's seam did not, so
@@ -2339,7 +2382,7 @@ pub(crate) fn local_operation_for_thread(
     let closed_a_recess = Cell::new(false);
     let how = How {
         attempt: Attempt::BluntEndsExact(&blunt_end),
-        moves,
+        choices,
         closed_a_recess: &closed_a_recess,
     };
     let before = surfaces.clone();
@@ -2458,8 +2501,7 @@ enum Attempt<'a> {
 #[derive(Debug, Clone, Copy)]
 struct How<'a> {
     attempt: Attempt<'a>,
-    /// What the caller knows of its new surfaces.
-    moves: Moves,
+    choices: Choices<'a>,
     /// Set by an attempt as given: whether it closed a recess the move leaves behind, and so may
     /// have failed for that.
     closed_a_recess: &'a Cell<bool>,
@@ -2695,12 +2737,15 @@ fn local_operation_on(
                 ),
                 _ => (None, None),
             };
-            let opposed = if how.moves.rigid && !how.moves.turned_over && is_ball_or_cylinder(old) {
+            let opposed = if how.choices.moves.rigid
+                && !how.choices.moves.turned_over
+                && is_ball_or_cylinder(old)
+            {
                 // (not upstream, solidcraft#39008) moved as a whole, a ball's or a cylinder's
                 // outside stays its outside. Turned by a right angle, its normals at the same
                 // parameters are square to each other, and rounding would choose
                 false
-            } else if how.moves.rigid && !how.moves.turned_over {
+            } else if how.choices.moves.rigid && !how.choices.moves.turned_over {
                 // (not upstream, solidcraft#39008) the face's own surface moved as a whole and
                 // tilted by less than a right angle faces the way it did, as its normals at the
                 // same parameters tell. Nearest the old middle does not: a ball or a ring moved
@@ -2867,7 +2912,7 @@ fn local_operation_on(
                 "the screw offset's adjacent supports do not have a certified reach",
             )
         })?;
-        executive.set_thread_reach(reach, how.moves.rounded_seam_joined);
+        executive.set_thread_reach(reach, how.choices.moves.rounded_seam_joined);
     }
     if drop_swallowed {
         executive.set_drop_swallowed();
@@ -2896,10 +2941,10 @@ fn local_operation_on(
         }
         meets = points;
     }
-    if how.moves.turned_over {
+    if how.choices.moves.turned_over {
         executive.set_turned_over();
     }
-    if how.moves.rigid {
+    if how.choices.moves.rigid {
         executive.set_moved_whole();
     }
     executive.set_local_surfaces(&all_faces, new_list, &moved);
@@ -2916,6 +2961,9 @@ fn local_operation_on(
     executive.set_eliminated_bands(&bands);
     if matches!(how.attempt, Attempt::BluntEndsExact(_)) {
         executive.set_exact_blunt_ends();
+    }
+    if how.choices.join_parted_corners.is_some() {
+        executive.set_join_parted_corners();
     }
     // the shell faces get copied without being offset: none
     executive.set_shell_faces(&[]);
@@ -2937,6 +2985,17 @@ fn local_operation_on(
         notifications.original_key_of,
     )?;
 
+    // (not upstream, #43007) creases of kept faces that a moved face has to run into; not those
+    // that only the wall beside it runs over, which leave the corner right as it is
+    let mut creases = Vec::new();
+    for &face in &moved {
+        for crossed in executive.kept_creases_crossed(k, b, face)? {
+            if crossed.needs_edge {
+                creases.push((face, crossed));
+            }
+        }
+    }
+
     // Build a new Brep by merging in all the faces with their new surfaces; (not upstream,
     // whose status is then `SM_ERR`) the offset's error is the operation's, with its own
     // status and reason, as the reach's and the final gate's refusals are
@@ -2945,6 +3004,13 @@ fn local_operation_on(
         .map_err(|e| closed_band_refusal(e, &bands, &closes_at));
     if let Attempt::BluntEndsExact(made) = how.attempt {
         made.set(executive.blunt_end_made());
+    }
+    if let Some(found) = how
+        .choices
+        .join_parted_corners
+        .filter(|_| executive.parted_corner_found())
+    {
+        found.set(true);
     }
     if matches!(how.attempt, Attempt::BluntEndsExact(_) | Attempt::AsGiven) {
         how.closed_a_recess.set(executive.closed_a_recess());
@@ -3013,6 +3079,14 @@ fn local_operation_on(
     // material: its void flag is read from the faces again (`p5::set_alternating_void_flags`)
     p5::set_alternating_void_flags(b)?;
     refuse_unsound(k, b, &mut input)?;
+    for &(face, crossed) in &creases {
+        if crease_run_past(b, &crossed)? {
+            return Err(
+                Failure::new(OP, OffsetFailure::LoopGapUncertified { face: Some(face) })
+                    .into_error(),
+            );
+        }
+    }
     // (a run that is made again without the swallowed skins is judged then)
     if swallowed && !drop_swallowed {
         return Ok(Some(Run::SkinsNested));
@@ -3022,6 +3096,57 @@ fn local_operation_on(
         return Ok(None);
     }
     Ok(Some(Run::Built { swallowed }))
+}
+
+/// (not upstream, #43007) Whether a face of the finished body `b` was carried on past a crease it
+/// has with a kept plane. `crossed` is one the moved wall has to get an edge on
+/// ([`CrossedCrease::needs_edge`]), so it meets both of the crease's planes.
+/// Where a vertex stands instead in the corner that the wall's old neighbours make past the crease,
+/// further from the kept plane than the body's tolerance, and the wall has no edge on that plane, one
+/// of them covers what belongs to it: a closed, sound body of the wrong shape.
+fn crease_run_past(b: &Brep, crossed: &CrossedCrease) -> Result<bool> {
+    use crate::topology::{edge, vertex};
+
+    let tolerance = b.tolerance();
+    let (at, across) = crossed.kept;
+    if (crossed.corner - at).dot(across).abs() <= tolerance {
+        return Ok(false);
+    }
+    let on = |f: FaceId, (point, normal): (Vec3, Vec3)| -> Result<bool> {
+        let Some(SurfaceKind::Plane(plane)) = face_ops::surface(b, f)?.map(Surface::kind) else {
+            return Ok(false);
+        };
+        let frame = plane.position();
+        Ok(frame.z_axis().cross(normal).length() <= EFF_ZERO
+            && (frame.origin() - point).dot(normal).abs() <= tolerance)
+    };
+    let any_on = |faces: &[FaceId], plane: (Vec3, Vec3)| -> Result<bool> {
+        for &f in faces {
+            if on(f, plane)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let mut in_the_corner = false;
+    for v in bp1::vertices(b, None)? {
+        if (vertex::point(b, v)? - crossed.corner).length() <= tolerance
+            && any_on(&vertex::faces(b, v)?, crossed.moved)?
+        {
+            in_the_corner = true;
+            break;
+        }
+    }
+    if !in_the_corner {
+        return Ok(false);
+    }
+    for e in bp1::edges(b, None)? {
+        let faces = edge::faces(b, e, None)?;
+        if any_on(&faces, crossed.moved)? && any_on(&faces, crossed.kept)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// (not upstream, solidcraft#40942) The offset's error `e`, or, where it says that a band of
@@ -7552,6 +7677,90 @@ mod tests {
         assert!(moved_surface_on_own_frame(&k, &own_net, &given)
             .unwrap()
             .is_none());
+    }
+
+    /// A hexagon boss 1 high, its corners on the rim of the disc of radius 50, 1 thick, that
+    /// it stands on, one side moved in 4 (solidcraft#23150): the disc's top pieces beside that
+    /// side are joined, and the body built from them passes its check. The attempt is made
+    /// without rollback, so a refused body is still in `b` for the message: its check's lines,
+    /// the limit Test #82 holds a vertex tolerance to and every vertex with its tolerance.
+    #[test]
+    fn a_hexagons_side_moved_in_from_the_rim_passes_its_check_with_the_top_joined() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::primitive::api_curves::create_regular_polygon;
+        use crate::primitive::api_primitives::create_cylinder;
+        let mut k = Kernel {
+            fixes: UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let disc = create_cylinder(&mut k, Point3::ZERO, 50.0, 1.0).unwrap();
+        let curves: Vec<crate::curve::curve::Curve> =
+            create_regular_polygon(Point3::new(0.0, 0.0, 1.0), 6, 50.0)
+                .unwrap()
+                .into_iter()
+                .map(crate::curve::curve::Curve::from)
+                .collect();
+        let refs: Vec<Option<&crate::curve::curve::Curve>> = curves.iter().map(Some).collect();
+        let boss =
+            crate::sweep::api_brep::create_linear_sweep(&mut k, &refs, Vec3::Z, 1.0, true).unwrap();
+        let mut b = boolean_union(&mut k, disc, boss).unwrap();
+        // the side between the corners at 0 and 60 degrees faces 30 degrees
+        let out = Vec3::new(0.75_f64.sqrt(), 0.5, 0.0);
+        let apothem = 50.0 * 0.75_f64.sqrt();
+        let side = bp1::faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                let s = face_ops::surface(&b, f).unwrap().unwrap();
+                let uv = b.face(f).unwrap().uv_domain.evaluate(0.5, 0.5);
+                let p = s.evaluate_point(&k, uv).unwrap();
+                p.z > 1.2 && (p.x * out.x + p.y * out.y - apothem).abs() < 1e-6
+            })
+            .unwrap();
+        let moved = Surface::from(Plane::from_normal(out * (apothem - 4.0), out));
+        let found = Cell::new(false);
+        let built = with_notifications(&mut b, |b, notes| {
+            let choices = Choices {
+                moves: Moves::default(),
+                join_parted_corners: Some(&found),
+            };
+            local_operation_on(
+                &mut k,
+                b,
+                &[side],
+                vec![moved],
+                notes,
+                How {
+                    attempt: Attempt::AsGiven,
+                    choices,
+                    closed_a_recess: &Cell::new(false),
+                },
+                false,
+            )
+        });
+        if let Err(e) = built {
+            let limit = crate::geom::tol::LARGE_SMALL_SIZE_RATIO * b.tolerance();
+            let vertices: Vec<String> = b
+                .vertices()
+                .iter()
+                .map(|(v, d)| {
+                    let p = d.point;
+                    format!("{v:?} ({}, {}, {}) {:e}", p.x, p.y, p.z, d.tolerance)
+                })
+                .collect();
+            let report = b.use_arena_naming().and_then(|()| {
+                validation::check_brep(&mut k, &mut b, validation::CheckLevel::Level2)
+            });
+            let lines = report.map_or_else(|e| vec![format!("{e:?}")], |r| r.lines());
+            panic!(
+                "{e:?}\nfaces found to join: {}\nbody tolerance {:e}, Test #82 limit {limit:e}\n{}\n{}",
+                found.get(),
+                b.tolerance(),
+                vertices.join("\n"),
+                lines.join("\n")
+            );
+        }
+        assert!(found.get());
     }
 
     /// Runs `f` with throwaway notification stores keyed by entity id, as callers with no

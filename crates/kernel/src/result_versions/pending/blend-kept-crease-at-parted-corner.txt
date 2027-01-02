@@ -1,0 +1,1 @@
+blend: a fillet or chamfer larger than its wall is refused where moving that wall would carry a kept floor or roof past its crease, as Offset Face is (#43007)
