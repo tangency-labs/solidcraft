@@ -5272,10 +5272,10 @@ fn blend_impl(
                     body,
                     DifferencedSpans::None,
                     |_, sliver| sliver,
-                    || then_at_end_rims(&tried, ends_the_work),
+                    || then_at_end_rims(tried, ends_the_work),
                 )
             } else {
-                then_at_end_rims(&tried, ends_the_work)
+                then_at_end_rims(tried, ends_the_work)
             }
         },
         ends_the_work,
@@ -18494,7 +18494,7 @@ pub fn fillet_two_distances(
             })?
         })
     };
-    then_past_split_faces(|| or_with_trace_ends_closed(&tried), ends_the_work)
+    then_past_split_faces(|| or_with_trace_ends_closed(tried), ends_the_work)
 }
 
 /// Record edges `edges` of `body`, taken through `order`, rounded by `radius` with sections that
