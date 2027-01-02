@@ -4554,6 +4554,15 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
     builder_notices(app, id).into_iter().chain(unknown).chain(symbol).chain(level_notice(app, id)).chain(length_notices(app, id)).collect()
 }
 
+/// The text of a fillet angle outside its band (the window's `angle_outside_standard`): under the band, one more sentence says how
+/// the two editions of EN 1993-1-8 differ (W230). At the band's edges and over it, the sentence is not added.
+fn angle_outside_text(app: &SolveApp, degrees: f64, least: f64, most: f64, source: &str) -> String {
+    let under = degrees < least;
+    let [degrees, least, most] = [degrees, least, most].map(|v| format!("{v:.0}"));
+    let text = tr!(app, "ui.weld.notice.angle_outside_standard", degrees = &degrees, least = &least, most = &most, source = source);
+    if under { format!("{text} {}", tr!(app, "ui.weld.notice.angle_under_editions")) } else { text }
+}
+
 /// What the weld check says of the lengths weld `id` is laid in: gaps too wide, lengths too short (T253), none at an end (T332).
 fn length_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> {
     let told = id.map_or_else(Vec::new, |id| app.session.weld_lengths_told(id));
@@ -4683,8 +4692,7 @@ fn builder_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> {
                 }
                 "angle_outside_standard" => {
                     let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
-                    let [degrees, least, most] = [value("degrees")?, value("least")?, value("most")?].map(|v| format!("{v:.0}"));
-                    let text = tr!(app, "ui.weld.notice.angle_outside_standard", degrees = &degrees, least = &least, most = &most, source = source);
+                    let text = angle_outside_text(app, value("degrees")?, value("least")?, value("most")?, source);
                     Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.angle_outside_standard", text: Some(text), action: None })
                 }
                 "angle_outside_preparation" => {
