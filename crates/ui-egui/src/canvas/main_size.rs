@@ -99,7 +99,7 @@ pub(super) fn pulled(ctx: &egui::Context, doc: &solidcraft_engine::doc::Document
 fn picked_point(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
     match d.inputs.first()?.items.first()? {
         Sel::Face { point, .. } => Some(*point),
-        Sel::Body { name } => Some(crate::open_meshing::session_world(&app.session).body(name)?.mesh().bounds().center()),
+        Sel::Body { name } => Some(crate::open_meshing::session_world(&app.session).body(name)?.mesh_bounds().center()),
         Sel::Feature { id } => Some(crate::viewport::feature_bounds(app, *id)?.center()),
         _ => None,
     }
@@ -130,7 +130,9 @@ fn bounding_solid(app: &SolveApp, d: &Dialog) -> Option<Stand> {
     }
     let model = s.model.state();
     let bodies = model.bodies.iter().filter(|b| picks.is_empty() || names.contains(&b.name.as_str()));
-    let bounds = bodies.fold(solidcraft_engine::geom::Aabb3::EMPTY, |all, b| all.union(&b.mesh().bounds()));
+    // A body whose mesh cannot be made keeps no box, and the feature leaves it out.
+    let boxes = bodies.map(|b| (b.mesh_bounds(), b)).filter(|(_, b)| b.mesh_bounds_made());
+    let bounds = boxes.fold(solidcraft_engine::geom::Aabb3::EMPTY, |all, (bounds, _)| all.union(&bounds));
     if bounds.is_empty() {
         return None;
     }
