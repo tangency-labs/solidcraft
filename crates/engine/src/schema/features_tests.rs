@@ -1158,6 +1158,8 @@ fn feature_result_serializes_like_the_old_reply() {
             sides: vec![],
             broken: None,
             error: None,
+            material: None,
+            entry: None,
         };
         assert_eq!(serde_json::to_value(&new).ok(), Some(old));
     }

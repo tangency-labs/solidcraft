@@ -641,7 +641,7 @@ root of a scalar or a small system along the trace, solved where it is well cond
 |---|---|---|
 | an end face's offset: the ball touches the end face E | End | the blend ends on E; its end curve is S ∩ E |
 | an end face tangent to F along a seam T | tangent end | the end curve built outward from P (§3.1) |
-| a smooth edge of its face, before the blend's end: the ball reaches the face beyond | transfer | the round continues on the face it reaches, as a piece of its own between two ball sections, and the End beyond the edge holds the two rail ends, known before the trace (`fillet_executive/session/support_plan.rs`). Built for a constant-radius round of one chain whose fixed face and end face are planes, whose side passes onto another surface exactly once before the end, that surface a plane (smooth edges between two faces of one surface, before or after it, are passed as they come; a second passage onto another surface is not planned, whatever the last face is), and whose end face meets the ball section at each smooth edge once or not at all (§3.2). A hop onto a curved face is made after the trace by the rail recovery where it can express it; other cases are open work (§6) |
+| a smooth edge of its face, before the blend's end: the ball reaches the face beyond | transfer | the round continues on the face it reaches, as a piece of its own between two ball sections, and the End beyond the edge holds the two rail ends, known before the trace (`fillet_executive/session/support_plan.rs`). Built for a constant-radius round of one chain whose fixed face and end face are planes, whose reached face is a plane, and whose end face is clear of the ball sections at the smooth edges. Both rails may end at one ball where the blend's edge ends on the smooth edge crossed. Both rails may end at one ball where the blend's edge ends on the smooth edge crossed. A hop onto a curved face is made after the trace by the rail recovery where it can express it; other cases are open work (§6) |
 | another spine | corner | Turn, Join, Ball, Roll-over or Setback (§3.2) |
 | a smooth edge that only touches its edge, at a vertex both have (a pipe's foot on a dome touching the circle where the dome meets the tank's wall) | none | no corner, though more edges meet there than any corner kind takes: where the blend is refused with the vertex shared, the edge and the smooth edge get a vertex each at that point, and the round rolls over the smooth edge and back as beside it (`blend/chain_touches.rs`) |
 | its face's boundary: the rail reaches a rim | overflow | the blend kept and trimmed at its crease (§3.4) |
@@ -1074,7 +1074,13 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   nothing, the round is built with the columns of the faces whose feet all close into loops,
   alone, as before either kind was planned (not for a round refused as having no room, which
   was not built then); only where those give nothing too does a refusal stand, the kernel's
-  beside a run of planes, too large beside a cylinder's foot. A column can hold a
+  beside a run of planes, too large beside a cylinder's foot. Beside a foot that closes into a
+  loop (a post's), the part given back reaches three sizes into the face's material, through a
+  thinner plate, so it would take back the round of an edge on the plate's far side under the
+  post. Such edges, with those they meet in corners, are rounded after the wall is given back;
+  where they meet the closing face's own rounded edges in corners, all are one round, and the
+  part given back ends midway between the two rounds (`round_into_wall::end_short`).
+  A column can hold a
   picked edge within it too (the next edge along, past a low step that leans), and the
   part given back there would undo its round. Where a sharp edge of the body built still runs
   along a picked edge, nothing is built: the round is refused as too large at that edge.
@@ -1640,6 +1646,11 @@ adjoining wall; it is not retraced as a tangent rollover. At a fixed-offset rail
 requires the Join section-gap bound `2 o tan(a/2)` to be below the body's intersection tolerance,
 where `o` is the solver's largest absolute support offset and `a` the tangent-plane angle. The
 angular budget is also capped by the solver's angle tolerance.
+
+Such a wall that goes right round its axis is continued past every corner of the blend, not only those at
+the notch: where the axis leans along the edge, those can all lie higher on it than the blend's foot. Of a
+wall that is part of a turn only the corners at that end count, since the far ones can make it grow round
+its axis. Test: `blend_room.rs` `a_blend_ends_at_the_wall_of_a_shallow_notch_that_leans_along_its_edge`.
 
 For concave overflow the added material ends flush with the continued cliff face, keeping the
 original cliff edge, the default of T-FLEX on Parasolid [52]. A concave chamfer can touch a sharp

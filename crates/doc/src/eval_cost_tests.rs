@@ -19057,6 +19057,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         tab_slot: None,
         living_hinge: None,
         mating: None,
+        joint_plate_checks: None,
         plane_trim_pieces: None,
         name_kept_by: None,
         pattern_left_out: None,

@@ -3092,6 +3092,16 @@ fn a_moved_bodys_woken_points_show_where_it_is_drawn() {
     let hits = crate::snap_wake::hits(&h.app, &proj, screen(drawn));
     assert!(matches!(hits.first(), Some((_, crate::viewport::Hit::Vertex { point, .. }, _)) if point.dist(drawn) < 1e-6), "{hits:?}");
     assert!(crate::snap_wake::hits(&h.app, &proj, screen(model)).is_empty(), "nothing where the model has the plate");
+    // The selection distance that is set decides how near the pointer must be (#42042).
+    for (distance, reach) in [(3.0, 8.0), (6.0, 16.0), (12.0, 32.0_f32)] {
+        h.app.preferences.selection_distance = distance;
+        let near = |pixels: f32| {
+            let hits = crate::snap_wake::hits(&h.app, &proj, screen(drawn) + egui::vec2(pixels, 0.0));
+            hits.iter().any(|(_, hit, _)| matches!(hit, crate::viewport::Hit::Vertex { point, .. } if point.dist(drawn) < 1e-6))
+        };
+        assert_eq!((near(reach - 0.5), near(reach + 0.5)), (true, false), "a woken point at {distance} pixels");
+    }
+    h.app.preferences.selection_distance = 6.0;
     h.step(&json!({ "click": { "world": [75, 20, 10] } })).unwrap();
     let from = &h.app.dialog.as_ref().unwrap().inputs[1].items;
     assert!(matches!(from.as_slice(), [Sel::Vertex { body, point }] if body == "Body1" && point.dist(drawn) < 1e-6), "{from:?}");
@@ -5392,7 +5402,8 @@ fn right_click_move(selected: &[Sel], at: [f64; 3], ring: bool) -> SolveApp {
     crate::context_menu::open(&mut app, egui::pos2(400.0, 300.0), Default::default());
     assert!(app.menu.face.is_some(), "the menu knows the face under the pointer");
     let rows = if ring { crate::context_menu::radial_items(&app) } else { crate::context_menu::items(&app, &crate::context_menu::Target::Viewport) };
-    let row = rows.iter().find(|i| i.label == "Move/Copy").expect("Move/Copy is offered");
+    let label = if !ring && selected.is_empty() { "Move/Copy Face" } else { "Move/Copy" };
+    let row = rows.iter().find(|i| i.label == label).unwrap_or_else(|| panic!("{label} is offered"));
     crate::context_menu::run_item(&mut app, row, egui::pos2(400.0, 300.0));
     app
 }

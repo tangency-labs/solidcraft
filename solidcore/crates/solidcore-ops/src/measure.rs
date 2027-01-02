@@ -1646,6 +1646,28 @@ impl Body {
         Ok([lo, hi])
     }
 
+    /// Outer radii of exact sections normal to the axis, in runs of `[height, radius]`.
+    /// `None` if a tilted body exceeds the exact section budget.
+    ///
+    /// # Errors
+    /// An invalid axis or a failed section or distance query.
+    pub fn radial_profile(
+        &self,
+        origin: [f64; 3],
+        direction: [f64; 3],
+        intervals: u16,
+        tolerance: f64,
+    ) -> Result<Option<Vec<Vec<[f64; 2]>>>> {
+        let origin = point(origin)?;
+        let direction = point(direction)?;
+        measure_body("radial_profile", self, |k, b| {
+            let axis = solidcore::geom::datum::Line::new(origin, direction)?;
+            solidcore::topology::brep::planar_section::radial_profile(
+                k, b, axis, intervals, tolerance,
+            )
+        })
+    }
+
     /// The samples of the kernel's edge/face gap for record edge `edge` and record face `face`
     /// (`order`): the edge's curve over its interval against the face's surface over that
     /// surface's own domain. Each sample gives its points, their distance and, where the kernel
@@ -2349,6 +2371,53 @@ impl Body {
         other_order: &Order,
         other_faces: &[usize],
     ) -> Result<MembersClosest> {
+        let (selected, others) = ((order, faces), (other_order, other_faces));
+        self.with_faces_merged("closest_faces", selected, other, others, |k, b, x, y| {
+            let c = q::closest_between_faces(k, b, BrepId::from_index(0), x, y)?;
+            Ok(MembersClosest {
+                distance: c.distance,
+                from: array(c.on_probe),
+                to: array(c.on_members),
+                unproved: c.unproved,
+            })
+        })
+    }
+
+    /// Whether selected trimmed faces of two bodies come within `reach` (mm) of each other:
+    /// whether [`closest_faces`](Self::closest_faces) is at most `reach`, on the same exact
+    /// geometry. The kernel looks for any two points that near rather than for the nearest two,
+    /// so it answers where the nearest distance takes long to find, such as between faces that
+    /// run beside each other at an almost even gap.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an empty selection or an index past the faces; the kernel's
+    /// error for a `reach` that is negative or not finite, and when copying or solving fails.
+    pub fn faces_within(
+        &self,
+        order: &Order,
+        faces: &[usize],
+        other: &Body,
+        other_order: &Order,
+        other_faces: &[usize],
+        reach: f64,
+    ) -> Result<bool> {
+        let (selected, others) = ((order, faces), (other_order, other_faces));
+        self.with_faces_merged("faces_within", selected, other, others, |k, b, x, y| {
+            q::faces_within(k, b, BrepId::from_index(0), x, y, reach)
+        })
+    }
+
+    /// Runs `solve` on one measurement-only B-rep holding copies of this body and `other`, with
+    /// the copies of the selected faces of each. The bodies and their record orders are left
+    /// unchanged.
+    fn with_faces_merged<T: Answer>(
+        &self,
+        op: &'static str,
+        (order, faces): (&Order, &[usize]),
+        other: &Body,
+        (other_order, other_faces): (&Order, &[usize]),
+        solve: impl FnOnce(&mut Kernel, &mut Brep, &[FaceId], &[FaceId]) -> solidcore::Result<T>,
+    ) -> Result<T> {
         if faces.is_empty() || other_faces.is_empty() {
             return Err(Error::Argument);
         }
@@ -2361,71 +2430,52 @@ impl Body {
             .map(|f| order::face(other_order, *f))
             .collect::<Result<Vec<_>>>()?;
         if self.is_poisoned() || other.is_poisoned() {
-            return Err(Error::Internal(
-                "closest_faces: a body was left unfinished by an earlier panic".into(),
-            ));
+            return Err(Error::Internal(format!(
+                "{op}: a body was left unfinished by an earlier panic"
+            )));
         }
-        run_on(
-            "closest_faces",
-            &[("first", self), ("second", other)],
-            |k| {
-                // A single measurement-only B-rep lets the existing live face services handle
-                // both selections, even when the original bodies overlap. Each copy has its own
-                // topology identities; compose the maps rather than assuming matching indices.
-                let (mut combined, first_map) = {
-                    let b = self.lock();
-                    brep_copy_mapped(k, &b)?
-                };
-                let (mut second_body, second_map) = {
-                    let b = other.lock();
-                    brep_copy_mapped(k, &b)?
-                };
-                let mapped = |map: &CopyBrepMap<EntityRef>, faces: &[FaceId]| {
-                    copies_of(map, faces, EntityRef::Face, |e| match e {
-                        EntityRef::Face(f) => Some(f),
-                        _ => None,
-                    })
-                    .ok_or_else(|| {
-                        solidcore::SolidError::invalid_input(
-                            "closest_faces",
-                            "a selected face has no copy",
-                        )
-                    })
-                };
-                let first = mapped(&first_map, &first)?;
-                let second = mapped(&second_map, &second)?;
-                let serial = notify_serial(&mut k.context, &mut second_body)?;
-                let source_key = move |e| topology_ref(serial, e);
-                let mut merged_map = CopyBrepMap::default();
-                with_kernel_callbacks(k, &mut combined, |k, b, env| {
-                    merge_brep(
-                        k,
-                        env,
-                        b,
-                        &second_body,
-                        &source_key,
-                        None,
-                        Some(&mut merged_map),
-                        false,
-                    )
-                })?;
-                let second = mapped(&merged_map, &second)?;
-                combined.refresh_cached_topology();
-                let c = q::closest_between_faces(
-                    k,
-                    &mut combined,
-                    BrepId::from_index(0),
-                    &first,
-                    &second,
-                )?;
-                Ok(MembersClosest {
-                    distance: c.distance,
-                    from: array(c.on_probe),
-                    to: array(c.on_members),
-                    unproved: c.unproved,
+        run_on(op, &[("first", self), ("second", other)], |k| {
+            // A single measurement-only B-rep lets the existing live face services handle
+            // both selections, even when the original bodies overlap. Each copy has its own
+            // topology identities; compose the maps rather than assuming matching indices.
+            let (mut combined, first_map) = {
+                let b = self.lock();
+                brep_copy_mapped(k, &b)?
+            };
+            let (mut second_body, second_map) = {
+                let b = other.lock();
+                brep_copy_mapped(k, &b)?
+            };
+            let mapped = |map: &CopyBrepMap<EntityRef>, faces: &[FaceId]| {
+                copies_of(map, faces, EntityRef::Face, |e| match e {
+                    EntityRef::Face(f) => Some(f),
+                    _ => None,
                 })
-            },
-        )
+                .ok_or_else(|| {
+                    solidcore::SolidError::invalid_input(op, "a selected face has no copy")
+                })
+            };
+            let first = mapped(&first_map, &first)?;
+            let second = mapped(&second_map, &second)?;
+            let serial = notify_serial(&mut k.context, &mut second_body)?;
+            let source_key = move |e| topology_ref(serial, e);
+            let mut merged_map = CopyBrepMap::default();
+            with_kernel_callbacks(k, &mut combined, |k, b, env| {
+                merge_brep(
+                    k,
+                    env,
+                    b,
+                    &second_body,
+                    &source_key,
+                    None,
+                    Some(&mut merged_map),
+                    false,
+                )
+            })?;
+            let second = mapped(&merged_map, &second)?;
+            combined.refresh_cached_topology();
+            solve(k, &mut combined, &first, &second)
+        })
     }
 
     fn closest_to(
@@ -6093,6 +6143,138 @@ pub(crate) mod tests {
         assert_eq!(c.to, [3.0, 4.0, 4.0]);
         let c = a.closest_faces(&ao, &af, &a, &ao, &af).unwrap();
         assert!(c.distance <= 1e-9, "{c:?}");
+    }
+
+    /// Whether faces come within a reach is whether their nearest distance is at most it: on
+    /// interior minima (spheres 7 apart), on trimmed boundaries (box faces sqrt(22) apart, whose
+    /// planes are 3 apart), and on faces that touch.
+    #[test]
+    fn faces_are_within_a_reach_from_their_nearest_distance_on() {
+        all_fixes();
+        let ball = crate::make_sphere([0.0, 0.0, 0.0], 5.0).unwrap();
+        let far = crate::make_sphere([12.0, 16.0, 0.0], 8.0).unwrap();
+        let low = make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+        let high = make_box([3.0, 4.0, 4.0], [1.0, 1.0, 1.0]).unwrap();
+        let sphere =
+            |b: &Body| faces_on(b, &kernel_order(b), |s| matches!(s, SurfaceKind::Sphere(_)));
+        let at = |b: &Body, z: f64| faces_at(b, &kernel_order(b), |p| (p[2] - z).abs() < 1e-9);
+        let within = |a: &Body, af: &[usize], b: &Body, bf: &[usize], reach: f64| {
+            let there = a.faces_within(&kernel_order(a), af, b, &kernel_order(b), bf, reach);
+            let back = b.faces_within(&kernel_order(b), bf, a, &kernel_order(a), af, reach);
+            assert_eq!(there, back);
+            there
+        };
+        let cases = [
+            (&ball, sphere(&ball), &far, sphere(&far), 7.0),
+            (
+                &low,
+                at(&low, 1.0),
+                &high,
+                at(&high, 4.0),
+                4.690_415_759_823_43,
+            ),
+        ];
+        for (a, af, b, bf, apart) in &cases {
+            for (reach, near) in [
+                (0.0, false),
+                (0.7 * apart, false),
+                (apart - 1e-6, false),
+                (apart + 1e-6, true),
+                (3.0 * apart, true),
+            ] {
+                assert_eq!(
+                    within(a, af, b, bf, reach),
+                    Ok(near),
+                    "{apart} apart, within {reach}"
+                );
+            }
+        }
+        let top = at(&low, 1.0);
+        assert_eq!(within(&low, &top, &low, &top, 1e-9), Ok(true));
+        assert!(within(&low, &top, &high, &at(&high, 4.0), f64::NAN).is_err());
+        assert!(within(&low, &top, &high, &at(&high, 4.0), -1.0).is_err());
+        assert_eq!(within(&low, &[], &high, &[0], 1.0), Err(Error::Argument));
+    }
+
+    /// Faces nearest each other on their rims come within every reach from their nearest distance
+    /// on, just past it too: ends of the rims' pieces that lie nearer than the reach, but not
+    /// nearest, answer the question and do not hide the nearest points.
+    #[test]
+    fn faces_nearest_on_their_rims_are_within_every_reach_past_their_distance() {
+        type Pick = fn(&SurfaceKind) -> bool;
+        all_fixes();
+        let moved = |b: Body, by: [f64; 3]| {
+            b.transform(&[
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [by[0], by[1], by[2], 1.0],
+            ])
+            .unwrap();
+            b
+        };
+        let o = [0.0, 0.0, 0.0];
+        let cylinders = (
+            crate::make_cylinder(o, 2.0, 5.0).unwrap(),
+            moved(crate::make_cylinder(o, 4.0, 5.0).unwrap(), [0.0, 8.0, 11.0]),
+            6.324_555_320_336_759, // sqrt(2^2 + 6^2)
+        );
+        let cones = (
+            crate::make_cone(o, 2.0, 4.0, 9.0).unwrap(),
+            moved(
+                crate::make_cone(o, 7.0, 0.0, 3.0).unwrap(),
+                [0.0, 12.0, -10.0],
+            ),
+            10.440_306_508_910_55, // sqrt(3^2 + 10^2)
+        );
+        let all: Pick = |_| true;
+        let cone: Pick = |s| matches!(s, SurfaceKind::Cone(_));
+        let plane: Pick = |s| matches!(s, SurfaceKind::Plane(_));
+        for ((a, b, apart), of_a, of_b) in [(cylinders, all, all), (cones, cone, plane)] {
+            let (ao, bo) = (kernel_order(&a), kernel_order(&b));
+            let (af, bf) = (faces_on(&a, &ao, of_a), faces_on(&b, &bo, of_b));
+            let nearest = a.closest_faces(&ao, &af, &b, &bo, &bf).unwrap().distance;
+            assert!((nearest - apart).abs() <= 1e-6, "{nearest} for {apart}");
+            for (reach, near) in [
+                (0.5 * apart, false),
+                (apart - 1e-6, false),
+                (apart + 1e-6, true),
+                (1.001 * apart, true),
+                (1.03 * apart, true),
+                (1.07 * apart, true),
+                (2.0 * apart, true),
+            ] {
+                let there = a.faces_within(&ao, &af, &b, &bo, &bf, reach);
+                let back = b.faces_within(&bo, &bf, &a, &ao, &af, reach);
+                assert_eq!(
+                    (there, back),
+                    (Ok(near), Ok(near)),
+                    "{apart} apart, within {reach}"
+                );
+            }
+        }
+    }
+
+    /// Two rings on one circle, 1 mm apart all along it: that they come within 2 mm is found in
+    /// a small share of the work their nearest distance takes, as any place along them shows it.
+    #[test]
+    fn faces_beside_each_other_are_within_a_reach_in_little_work() {
+        all_fixes();
+        let a = crate::make_torus([0.0, 0.0, 0.0], 20.0, 3.0).unwrap();
+        let b = crate::make_torus([0.0, 0.0, 0.0], 20.0, 2.0).unwrap();
+        let (ao, bo) = (kernel_order(&a), kernel_order(&b));
+        let ring = |b: &Body, o: &Order| faces_on(b, o, |s| matches!(s, SurfaceKind::Torus(_)));
+        let (af, bf) = (ring(&a, &ao), ring(&b, &bo));
+        let (near, asked) =
+            crate::fuel::counting(|| a.faces_within(&ao, &af, &b, &bo, &bf, 2.0).unwrap());
+        let (nearest, measured) =
+            crate::fuel::counting(|| a.closest_faces(&ao, &af, &b, &bo, &bf).unwrap());
+        assert!(
+            near && (nearest.distance - 1.0).abs() <= 1e-6,
+            "{nearest:?}"
+        );
+        assert!(20 * asked < measured, "{asked} against {measured}");
+        assert!(!a.faces_within(&ao, &af, &b, &bo, &bf, 0.99).unwrap());
     }
 
     /// The order of a body made in the kernel with no record between: the kernel's own lists.

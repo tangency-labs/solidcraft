@@ -5591,7 +5591,10 @@ pub(crate) fn normal_arrows(app: &SolveApp, d: &Dialog) -> Vec<(Vec3, Vec3)> {
     };
     let st = crate::open_meshing::session_world(&app.session);
     let mut out = Vec::new();
-    for item in d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default() {
+    // Thicken's surfaces, and the faces of solids beside them.
+    let faces =
+        d.inputs.iter().skip(1).filter(|i| matches!(d.kind, Kind::Surface(Surf::Thicken { .. })) && i.label == crate::dialogs_surface::THICKEN_FACES);
+    for item in d.inputs.first().into_iter().chain(faces).flat_map(|i| i.items.iter()) {
         let (name, picks) = match item {
             Sel::Face { body, index, point } => (body, vec![(*index, *point)]),
             Sel::Body { name } => (name, st.body(name).map(|b| face_spots(&b.body)).unwrap_or_default()),

@@ -1,1 +1,0 @@
-| crates/look/icons/design/svg/model/overhang_analysis.svg | SolidCraft contributors | Two-tone analysis icon master (64 grid), original SolidCraft artwork | SolidCraft Brand Licence (LICENSE-BRAND) |
