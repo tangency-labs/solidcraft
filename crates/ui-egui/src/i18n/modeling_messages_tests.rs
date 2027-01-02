@@ -6,7 +6,7 @@ use solidcraft_engine::Session;
 use solidcraft_engine::doc::Document;
 use solidcraft_ui_text::{Locale, bidi, locales, scope};
 
-use super::{BLEND_PLACES, FITS, MESSAGES, REASONS, TANGENT_CHAIN, TOO_LARGE};
+use super::{BLEND_PLACES, FITS, LEAD_INS, MESSAGES, REASONS, TANGENT_CHAIN, TOO_LARGE};
 use crate::i18n::mesh_messages::tests::{assert_german, refused};
 use crate::i18n::{LocaleNames, install};
 
@@ -262,6 +262,29 @@ fn a_text_with_an_unknown_part_stays_as_it_is() {
         "the countersink angle must be more than 0.115° and less than 180°, not inf°",
     ] {
         assert_german(text, text);
+    }
+}
+
+/// A name may begin with the words the engine puts before other messages. They stay part of the
+/// name, so no other sketch or body is blamed.
+#[test]
+fn a_name_that_begins_like_an_error_is_not_cut_short() {
+    let mut s = design();
+    lines(&mut s, "XY", &[&[[0., 0.], [20., 0.], [20., 10.]]]);
+    run(&mut s, "timeline.rename", json!({"feature": "Sketch1", "name": "fillet: Outline"}));
+    let said = refused(&mut s, "solid.extrude", json!({"distance": 5}));
+    assert!(said.contains("fillet: Outline has no closed profiles"), "{said}");
+    let _scope = scope("de");
+    let shown = crate::i18n::tr_engine_error(&said);
+    assert!(shown.contains("fillet: Outline"), "{shown}");
+
+    for lead_in in LEAD_INS {
+        for message in ["Outline has no closed profiles", "Outline is a surface body: Stitch it into a solid first."] {
+            let text = format!("{lead_in}{message}");
+            assert!(super::translate(Locale::for_language("de"), &text).is_none(), "{text}");
+        }
+        let text = format!("{lead_in}the distance must not be zero");
+        assert_eq!(super::translate(Locale::for_language("de"), &text), Some(german("distance_zero", &[])), "{text}");
     }
 }
 

@@ -92,17 +92,19 @@ const FITS: &[&str] =
 /// Its last part, the edges Tangent Chain added to the picked ones.
 const TANGENT_CHAIN: &str = "diagnostic.model_tangent_chain";
 
-/// The engine's words before some of these messages. The translations read without them.
+/// The engine's words before some of these messages. The translations read without them. None stands
+/// before a message that begins with a name, so there such words are part of the name.
 const LEAD_INS: &[&str] =
     &["invalid input: ", "the operation failed: ", "not supported yet: ", "fillet: ", "chamfer: ", "shell: ", "offset faces: ", "draft: "];
 
 /// `text` in the interface language, where it is one of these messages and this language has it.
 pub(super) fn translate(locale: Locale, text: &str) -> Option<String> {
-    let mut text = text;
-    while let Some(rest) = LEAD_INS.iter().find_map(|words| text.strip_prefix(words)) {
-        text = rest;
+    let mut message = text;
+    while let Some(rest) = LEAD_INS.iter().find_map(|words| message.strip_prefix(words)) {
+        message = rest;
     }
-    any_of(locale, MESSAGES, text).or_else(|| too_large(locale, text))
+    let begins_with_name = |id: &'static str| own_words(locale, id).is_some_and(|words| words.starts_with('{'));
+    MESSAGES.iter().find_map(|&id| any_of(locale, &[id], if begins_with_name(id) { text } else { message })).or_else(|| too_large(locale, message))
 }
 
 /// A fillet or chamfer larger than the faces beside its edges allow. The engine writes one sentence
