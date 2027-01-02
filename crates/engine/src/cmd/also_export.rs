@@ -105,6 +105,19 @@ pub fn export_beside(s: &mut Session, design: &str, formats: &[&str], writer: Op
         .collect()
 }
 
+/// What [`export_beside`] returns when its worker could not start: none of `formats` was written,
+/// each because of `error`.
+pub fn not_started(s: &Session, design: &str, formats: &[&str], error: &std::io::Error) -> Vec<AlsoExported> {
+    if s.world_state().is_ok_and(|state| state.bodies.is_empty()) {
+        return Vec::new();
+    }
+    let why = format!("the export could not start: {error}");
+    formats
+        .iter()
+        .map(|format| AlsoExported { format: (*format).to_string(), path: sibling_path(design, format), error: Some(why.clone()) })
+        .collect()
+}
+
 /// One export beside the design: written in a private folder beside `path`, then moved over
 /// `path` in one atomic write. `option` is a `file.export` parameter and its value, left out when
 /// `None`. The error leaves out `path`, which the caller reports with it.

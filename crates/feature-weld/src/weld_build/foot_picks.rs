@@ -2,11 +2,14 @@
 //! faces, with the edges it runs on into, picked in their place. An edge pick brings those itself
 //! (`solidcraft_doc::weld_path::chain_edge_picks`), so both ways of picking weld the same path.
 
-use super::{DEFAULT_REACH_MM, OFF_JOINT, box_beyond, boxes_beyond, distance_within, dot, on_face, vadd, vscale, vsub};
 use solidcraft_kernel::{Body, curve_chain_of_edges, edge_middle};
 use solidcraft_weld_curved::Cover;
 
-use super::{Picked, TOUCH, arr, fillet_joints, joint_faces, picked};
+use super::heels::face_picks;
+use super::{
+    DEFAULT_REACH_MM, OFF_JOINT, Picked, TOUCH, arr, boxes_beyond, distance_within, dot, far_pick, fillet_joints, holds, joint_faces, on_face,
+    picked, vadd, vscale, vsub,
+};
 use crate::weld::{WeldPick, WeldSettings};
 
 /// The face picks of the fillet `s`, Tangent Chain on, swapped for the edges their joints run along,
@@ -23,7 +26,8 @@ pub fn chain_face_picks(s: &mut WeldSettings, parts: &[(&str, &Body)]) {
         return;
     }
     let (mut foot, mut led, mut kept) = (Vec::new(), Vec::new(), Vec::new());
-    for joint in fillet_joints(&faces, parts).0 {
+    let (joints, unread) = fillet_joints(&faces, parts);
+    for joint in joints {
         // (a joint not read here: every pick stays as clicked)
         let Some((_, on)) = joint_faces(&joint, parts) else { return };
         let on = on.map(|(part, face, _)| (part, face));
@@ -40,8 +44,13 @@ pub fn chain_face_picks(s: &mut WeldSettings, parts: &[(&str, &Body)]) {
     let edges: Option<Vec<WeldPick>> = foot.into_iter().map(|(part, edge)| edge_pick(parts[part], edge)).collect();
     let Some(edges) = edges.filter(|edges| !edges.is_empty()) else { return };
     let Some(group) = s.picks.get_mut("line") else { return };
+    // (every face has its edges: one that only led to its joint, a pad's top, names nothing beside them, W473)
+    let all = kept.is_empty() && unread == 0;
     // (a face that names another joint too, one with no chain, stays for that one)
     group.retain(|p| {
+        if all {
+            return p.face.is_none();
+        }
         let at = parts.iter().position(|(name, _)| p.body.as_deref() == Some(*name)).zip(p.index);
         p.face.is_none() || at.is_none_or(|at| !led.contains(&at) || kept.contains(&at))
     });
@@ -50,6 +59,31 @@ pub fn chain_face_picks(s: &mut WeldSettings, parts: &[(&str, &Body)]) {
             group.push(edge);
         }
     }
+}
+
+/// The fillets `welds`, their picks where the parts are now, as one weld with the first one's settings along the joints of
+/// all. Where they do not lie on one side alike it is one on the arrow side, a joint behind a standing part picked by its
+/// two faces: so its bead turns every corner two of them meet at (one weld on both sides lays two beads, each along the
+/// joints of its own side alone). A joint with nothing behind it is left out there.
+pub fn on_one_side(welds: &[WeldSettings], parts: &[(&str, &Body)]) -> Option<WeldSettings> {
+    let first = welds.first()?;
+    let alike = welds.iter().all(|s| !s.both_sides && s.side == first.side);
+    let mut line: Vec<WeldPick> = Vec::new();
+    for s in welds {
+        if alike || s.both_sides || s.side != "other" {
+            line.extend(s.picks.get("line").into_iter().flatten().cloned());
+        }
+        if !alike && (s.both_sides || s.side == "other") {
+            let behind: Vec<_> = fillet_joints(&picked(s, "line", parts).ok()?, parts).0.iter().filter_map(|joint| far_pick(joint, parts)).collect();
+            line.extend(face_picks(&behind, parts)?);
+        }
+    }
+    let mut one = first.clone();
+    if !alike {
+        (one.both_sides, one.side) = (false, WeldSettings::default().side);
+    }
+    one.picks.insert("line".to_owned(), line);
+    Some(one)
 }
 
 /// Of `chain`, the edge clicked on part `own` and the ones it runs on into, those a fillet can be laid along, each with a
@@ -69,11 +103,6 @@ pub fn open_edges(chain: Vec<usize>, own: usize, parts: &[(&str, &Body)]) -> Vec
     read
 }
 
-/// Whether `q` lies in the metal of `body`, not on its skin.
-fn in_metal(body: &Body, q: [f64; 3]) -> bool {
-    !box_beyond(body, q, 0.0) && matches!(body.classify_point(q.into()), Ok(solidcraft_kernel::PointClass::Inside))
-}
-
 /// The place nearest the middle of `edge` of `body` where it is a joint with one of the other parts `covers` and none of them
 /// fills the room for a bead, or its middle where it is an inside corner of `body` itself.
 /// shortcut: read at 15 places, so an opening shorter than a sixteenth of the edge can be missed; ask for the open stretches
@@ -88,7 +117,7 @@ fn open_place(body: &Body, edge: usize, covers: &[Cover]) -> Option<[f64; 3]> {
     if body.edge_inward(edge, f).is_ok_and(|inward| normals(middle).is_some_and(|[_, n]| dot(inward, n) > 0.1)) {
         return Some(middle);
     }
-    let covered = |q: [f64; 3]| covers.iter().any(|cover| in_metal(&cover.body, q) || cover.holds(q.into()));
+    let covered = |q: [f64; 3]| covers.iter().any(|cover| holds(&cover.body, q) || cover.holds(q.into()));
     let open = |p: &[f64; 3]| {
         let Some([m, n]) = normals(*p) else { return false };
         // off the wall and up from the seat, whichever of the two faces is the wall: the other way lies in the seat

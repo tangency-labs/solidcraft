@@ -357,7 +357,36 @@ pub fn nearest_point<K>(points: impl IntoIterator<Item = (K, Vec3)>, to: Vec3) -
 /// length, or when no piece's distance from `to` is finite. Of pieces equally near, the first.
 #[must_use]
 pub fn nearest_on_polylines(lines: &[Vec<Vec2>], to: Vec2) -> Option<Vec2> {
-    let mut best: Option<(f64, Vec2)> = None;
+    nearest_piece(lines, to).map(|(foot, _)| foot)
+}
+
+/// Where a mark for `to` stands square on the runs of points `lines`: the point of them nearest
+/// `to` ([`nearest_on_polylines`]), and the unit normal there of the piece it is on, on `to`'s
+/// side. A `to` no more than `level` off the straight line through that piece, as one past the end
+/// of a run can be, is on neither side of it: the normal is then the one that points along `or`.
+#[must_use]
+pub fn seat_on_polylines(
+    lines: &[Vec<Vec2>],
+    to: Vec2,
+    level: f64,
+    or: Vec2,
+) -> Option<(Vec2, Vec2)> {
+    let (foot, run) = nearest_piece(lines, to)?;
+    let normal = run.unit_above(0.0)?.perp();
+    let off = (to - foot).dot(normal);
+    let side = if off.abs() > level {
+        off
+    } else {
+        or.dot(normal)
+    };
+    let normal = if side < 0.0 { normal * -1.0 } else { normal };
+    Some((foot, normal))
+}
+
+/// The point of `lines` nearest `to`, as [`nearest_on_polylines`] finds it, and the piece it is
+/// on, from its start to its end.
+fn nearest_piece(lines: &[Vec<Vec2>], to: Vec2) -> Option<(Vec2, Vec2)> {
+    let mut best: Option<(f64, Vec2, Vec2)> = None;
     for line in lines {
         for (a, b) in line.iter().zip(line.iter().skip(1)) {
             let run = *b - *a;
@@ -367,12 +396,12 @@ pub fn nearest_on_polylines(lines: &[Vec<Vec2>], to: Vec2) -> Option<Vec2> {
             }
             let foot = *a + run * ((to - *a).dot(run) / along).clamp(0.0, 1.0);
             let away = foot.dist(to);
-            if away.is_finite() && best.is_none_or(|(least, _)| away < least) {
-                best = Some((away, foot));
+            if away.is_finite() && best.is_none_or(|(least, ..)| away < least) {
+                best = Some((away, foot, run));
             }
         }
     }
-    best.map(|(_, foot)| foot)
+    best.map(|(_, foot, run)| (foot, run))
 }
 
 /// Runs of a polyline outside a rectangle given by its corners in order, with
@@ -437,6 +466,21 @@ pub fn polyline_outside_rect(
         }
     }
     runs
+}
+
+/// The point `t` along the ray from `origin` along `dir`: `origin + dir * t` (`t` is the distance
+/// for a unit `dir`; [`crate::vector::distance_along`] gives it back). Numbers that are not finite
+/// give a point that is not finite.
+#[must_use]
+pub fn ray_point(origin: Vec3, dir: Vec3, t: f64) -> Vec3 {
+    origin + dir * t
+}
+
+/// Whether the unit directions `a` and `b` point the same way: `a · b > 1 - cos_tol`. `false`
+/// when either has a NaN.
+#[must_use]
+pub fn same_way(a: Vec3, b: Vec3, cos_tol: f64) -> bool {
+    a.dot(b) > 1.0 - cos_tol
 }
 
 /// How far the box `min`..`max` reaches along `direction` from `origin`, as `[low, high]`: on each
@@ -621,6 +665,17 @@ pub fn run_along(start: Vec3, end: Vec3, points: &[Vec3]) -> Option<f64> {
     Some(high.min(length) - low.max(0.0))
 }
 
+/// How many times as fast as `before` a curve goes on at `after`, its velocities either side of a
+/// joint. `None` where it stands still on a side, or turns there by more than the angle whose
+/// cosine is `least_cos`.
+pub fn speed_ratio(before: Vec3, after: Vec3, least_cos: f64) -> Option<f64> {
+    let (slow, fast) = (Vec3Geom::len(before), Vec3Geom::len(after));
+    if !(slow > 0.0 && fast > 0.0) {
+        return None;
+    }
+    (Vec3Geom::dot(before, after) / (slow * fast) >= least_cos).then_some(fast / slow)
+}
+
 /// The middle of a label set out from `anchor` along the unit `out`, each axis of `out` scaled by
 /// the label's half size on that axis (`half`: half its width, half its height). Along an axis,
 /// the middle of its nearest side sits on `anchor`: a detail or section letter past its mark.
@@ -632,6 +687,16 @@ pub fn label_beyond(anchor: Vec2, out: Vec2, half: Vec2) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_joint_has_a_speed_ratio_where_the_curve_runs_straight_on() {
+        let v = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        assert_eq!(speed_ratio(v(2.0, 0.0), v(6.0, 0.0), 0.99), Some(3.0));
+        // A quarter turn, a turn back, and a side that stands still.
+        for after in [v(0.0, 6.0), v(-6.0, 0.0), v(0.0, 0.0)] {
+            assert_eq!(speed_ratio(v(2.0, 0.0), after, 0.99), None);
+        }
+    }
 
     /// A handle dragged about a centre gives the stretch and the turn that take it there:
     /// anticlockwise positive, clockwise negative, half a turn at most; a point on the centre gives
@@ -825,6 +890,27 @@ mod tests {
         assert!(line_point_distance(Vec3::ZERO, Vec3::Z, Vec3::new(f64::NAN, 0.0, 0.0)).is_nan());
     }
 
+    /// 5 along the x axis is (5, 0, 0), and back again; unit directions within the tolerance
+    /// point the same way, opposite or NaN ones don't.
+    #[test]
+    fn a_point_along_a_ray_and_directions_the_same_way() {
+        let p = ray_point(Vec3::ZERO, Vec3::X, 5.0);
+        assert_eq!(p, Vec3::new(5.0, 0.0, 0.0));
+        assert_eq!(
+            crate::vector::distance_along(p.into(), [0.0; 3], [1.0, 0.0, 0.0]),
+            5.0
+        );
+        assert!(
+            ray_point(Vec3::ZERO, Vec3::new(f64::NAN, 0.0, 0.0), 1.0)
+                .x
+                .is_nan()
+        );
+        assert!(same_way(Vec3::Z, Vec3::Z, 1e-9));
+        assert!(!same_way(Vec3::Z, -Vec3::Z, 1e-9));
+        assert!(!same_way(Vec3::Z, Vec3::X, 1e-4));
+        assert!(!same_way(Vec3::Z, Vec3::new(0.0, 0.0, f64::NAN), 1e-4));
+    }
+
     /// The box 1..3 by -1..1 by 0..2 reaches from 0 to 6 along (1, 1, 1) from the origin
     /// (x: 1..3, y: -1..1, z: 0..2), and along (-1, 0, 0) from -3 to -1.
     #[test]
@@ -950,6 +1036,30 @@ mod tests {
         let no_length = [vec![point, point], vec![point], Vec::new()];
         assert_eq!(nearest_on_polylines(&no_length, Vec2::new(4.0, 7.0)), None);
         assert_eq!(nearest_on_polylines(&[], Vec2::new(4.0, 7.0)), None);
+    }
+
+    /// A mark on a slanted line points square to it, to the side of what it is for. The line runs
+    /// (8, 6), ten long, so its normals are (-0.6, 0.8) and (0.6, -0.8), and five along either from
+    /// its middle (4, 3) lie (1, 7) and (7, -1).
+    #[test]
+    fn a_mark_stands_square_on_the_nearest_piece() {
+        let point = Vec2::new(0.0, 0.0);
+        // A piece of no length first: it has no direction and is passed over.
+        let lines = [vec![point, point, Vec2::new(8.0, 6.0)]];
+        let (up, down) = (Vec2::new(0.0, 1.0), Vec2::new(0.0, -1.0));
+        let (left, right) = (Vec2::new(-0.6, 0.8), Vec2::new(0.6, -0.8));
+        let seat = |x: f64, y: f64, or: Vec2| seat_on_polylines(&lines, Vec2::new(x, y), 0.5, or);
+        let (middle, end) = (Vec2::new(4.0, 3.0), Vec2::new(8.0, 6.0));
+        assert_eq!(seat(1.0, 7.0, down), Some((middle, left)));
+        assert_eq!(seat(7.0, -1.0, up), Some((middle, right)));
+        // Past the end, still square to the line: (12, 10) is 0.8 off it to the left.
+        assert_eq!(seat(12.0, 10.0, down), Some((end, left)));
+        // On its extension, on neither side: the side asked for.
+        assert_eq!(seat(16.0, 12.0, up), Some((end, left)));
+        assert_eq!(seat(16.0, 12.0, down), Some((end, right)));
+        assert_eq!(seat(f64::NAN, 7.0, up), None);
+        assert_eq!(seat_on_polylines(&[vec![point, point]], up, 0.5, up), None);
+        assert_eq!(seat_on_polylines(&[], up, 0.5, up), None);
     }
 
     /// `toward` keeps a direction that points from one point to the other, reverses one that points

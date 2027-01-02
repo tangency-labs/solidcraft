@@ -919,6 +919,23 @@ impl Torus {
         self.minor_radius
     }
 
+    /// Not upstream: [`torus_line_crossings`] of this torus, whatever its domain.
+    #[must_use]
+    pub(crate) fn line_crossings(
+        &self,
+        origin: Point3,
+        direction: Vec3,
+        reach: f64,
+    ) -> Option<Vec<f64>> {
+        let position = self.base.position();
+        torus_line_crossings(
+            (position.origin(), position.z_axis()),
+            (self.major_radius, self.minor_radius),
+            (origin, direction),
+            reach,
+        )
+    }
+
     /// Whether the generator's NURB runs against the minor angle (`GetInsideOut`).
     #[must_use]
     pub const fn inside_out(&self) -> bool {
@@ -1976,6 +1993,125 @@ impl Revolved for Torus {
     }
 }
 
+/// Not upstream: where the line through `origin` along unit `direction` crosses the torus of ring
+/// radius `major` and tube radius `minor` about `axis` (unit) through `centre`, as distances
+/// along it, nearest first, on the whole torus: `Some(vec![])` when the line passes farther than
+/// `reach` from it, otherwise its two or four crossings. `None` (decide by a solve) for a line
+/// that comes within about `reach` of touching it without crossing it clearly, a torus whose hole
+/// is closed or nearly so, and anything not finite. As [`Sphere::line_crossings`](crate::surface::sphere::Sphere::line_crossings).
+///
+/// The distance from the tube, `|(ρ - R, h)| - r` at height `h` along the axis and distance
+/// `ρ` from it, changes along the line by no more than the way gone, so a step of that
+/// distance less `reach` passes no point within `reach` of the tube. Its second derivative
+/// along the line is at most the larger of `1/ρ` and `1/|(ρ - R, h)|`. So with `m` the
+/// smaller of those two lengths and `s` the slope at a point, over the next `0.4 |s| m` the
+/// slope keeps its sign and the distance changes by `s² m / 4` at least: a tube nearer than
+/// that, ahead, is crossed there exactly once.
+#[must_use]
+pub(crate) fn torus_line_crossings(
+    (centre, axis): (Point3, Vec3),
+    (major, minor): (f64, f64),
+    (origin, direction): (Point3, Vec3),
+    reach: f64,
+) -> Option<Vec<f64>> {
+    /// Far above what a line that is not nearly touching needs.
+    const STEPS: usize = 200;
+    // distances from the line's point nearest the centre, so that a far origin costs no digits
+    let away = origin - centre;
+    let middle = -away.dot(direction);
+    let from = away + direction * middle;
+    let known = [major, minor, reach, from.length(), direction.length()];
+    if !known.iter().all(|x| x.is_finite())
+        || minor <= 2.0 * reach
+        || major - minor <= 2.0 * reach
+        || (axis.length() - 1.0).abs() > 1.0e-9
+    {
+        return None;
+    }
+    // at `t` along the line: the distance from the tube (negative inside it), its slope, and
+    // the length `m`
+    let tube = |t: f64| {
+        let p = from + direction * t;
+        let height = p.dot(axis);
+        let out = p - axis * height;
+        let rho = out.length();
+        let q = det::hypot(rho - major, height);
+        let slope = if rho > 0.0 && q > 0.0 {
+            let outward = out.dot(direction) / rho;
+            ((rho - major) * outward + height * axis.dot(direction)) / q
+        } else {
+            0.0
+        };
+        (q - minor, slope, rho.min(q))
+    };
+    // the stretch of the line inside the ball that holds every point within `reach`
+    let ball = major + minor + reach;
+    let nearest = from.length();
+    if nearest > ball {
+        return Some(Vec::new());
+    }
+    let end = det::sqrt(ball * ball - nearest * nearest);
+    let mut t = -end;
+    let mut crossings = Vec::new();
+    for _ in 0..STEPS {
+        if t >= end {
+            return Some(crossings);
+        }
+        let (distance, slope, m) = tube(t);
+        let clear = distance.abs() - reach;
+        let steady = 0.4 * slope.abs() * m;
+        let change = 0.25 * slope * slope * m;
+        if distance * slope > 0.0 {
+            // going away from the tube
+            t += clear.max(steady);
+        } else if distance.abs() + reach < change {
+            // crossed once in the steady stretch, and left by more than `reach` at its end
+            let at = crossing_within(t, t + steady, |t| {
+                let (distance, slope, _) = tube(t);
+                (distance, slope)
+            });
+            crossings.push(middle + at);
+            t += steady;
+        } else if clear > 0.0 {
+            t += clear;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+/// The one zero between `from` and `to` of a function that keeps the sign of its slope there,
+/// `value` giving it and its slope: by Newton's steps, halving where one leaves the bracket.
+fn crossing_within(from: f64, to: f64, value: impl Fn(f64) -> (f64, f64)) -> f64 {
+    let (mut before, mut after) = (from, to);
+    let (first, _) = value(from);
+    let mut t = from;
+    for _ in 0..60 {
+        let (distance, slope) = value(t);
+        if distance == 0.0 {
+            break;
+        }
+        if distance * first > 0.0 {
+            before = t;
+        } else {
+            after = t;
+        }
+        let newton = t - distance / slope;
+        let next = if newton > before && newton < after {
+            newton
+        } else {
+            0.5 * (before + after)
+        };
+        let moved = (next - t).abs();
+        t = next;
+        if moved <= 1.0e-14 * (1.0 + t.abs()) {
+            break;
+        }
+    }
+    t
+}
+
 /// `SmTorus::CreateIsoParametricCurve` of the surface of revolution `rev` of a torus
 /// of `shape` (also called from the base class's rebuilds, where it is virtual).
 /// The control points, Euclidean, of the form's first and last meridians: the columns of its
@@ -2489,6 +2625,113 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A torus of radii 10 and 3 about `centre`, its axis along z.
+    fn ring(k: &Kernel, centre: Point3) -> Torus {
+        crate::primitive::api_primitives::create_torus_surface(k, centre, 10.0, 3.0).unwrap()
+    }
+
+    /// Lines square to the axis through it cross the tube at `10 ± √(9 - z²)` on both sides,
+    /// lines along the axis at `±√(9 - (x - 10)²)`: the circle of the tube's section.
+    #[test]
+    fn a_line_crosses_a_torus_where_its_section_circle_says() {
+        let k = Kernel::default();
+        let centre = Vec3::new(4.0, -7.0, 2.5);
+        let torus = ring(&k, centre);
+        let near = |got: Vec<f64>, want: &[f64]| {
+            assert_eq!(got.len(), want.len(), "{got:?} {want:?}");
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 1e-10, "{got:?} {want:?}");
+            }
+        };
+        for i in -14..=14 {
+            let z = 0.2 * f64::from(i);
+            let half = (9.0 - z * z).sqrt();
+            let across = torus.line_crossings(
+                centre + Vec3::new(-30.0, 0.0, z),
+                Vec3::new(1.0, 0.0, 0.0),
+                1e-3,
+            );
+            near(
+                across.unwrap(),
+                &[20.0 - half, 20.0 + half, 40.0 - half, 40.0 + half],
+            );
+            let along = torus.line_crossings(
+                centre + Vec3::new(0.0, 10.0 + z, 20.0),
+                Vec3::new(0.0, 0.0, -1.0),
+                1e-3,
+            );
+            near(along.unwrap(), &[20.0 - half, 20.0 + half]);
+        }
+        // through the hole, beside the ring, and over it: no crossing
+        for (o, d) in [
+            (Vec3::new(1.0, 2.0, 30.0), Vec3::new(0.0, 0.0, -1.0)),
+            (Vec3::new(-30.0, 13.1, 0.0), Vec3::new(1.0, 0.0, 0.0)),
+            (Vec3::new(-30.0, 0.0, 3.1), Vec3::new(1.0, 0.0, 0.0)),
+        ] {
+            near(torus.line_crossings(centre + o, d, 1e-3).unwrap(), &[]);
+        }
+        // touching it, from outside, on top, and in the hole: a solve decides
+        for (o, d) in [
+            (Vec3::new(-30.0, 13.0, 0.0), Vec3::new(1.0, 0.0, 0.0)),
+            (Vec3::new(-30.0, 0.0, 3.0), Vec3::new(1.0, 0.0, 0.0)),
+            (Vec3::new(7.0, 0.0, 30.0), Vec3::new(0.0, 0.0, -1.0)),
+        ] {
+            assert_eq!(torus.line_crossings(centre + o, d, 1e-3), None);
+        }
+        // from 1e10 away, where a distance's last digit is 2e-6
+        let far = Vec3::new(-1.0e10, 1.5, 0.0);
+        let at = torus
+            .line_crossings(centre + far, Vec3::new(1.0, 0.0, 0.0), 1e-3)
+            .unwrap();
+        let (outer, inner) = (166.75_f64.sqrt(), 46.75_f64.sqrt());
+        assert_eq!(at.len(), 4);
+        for (t, x) in at.iter().zip([-outer, -inner, inner, outer]) {
+            assert!((t - (1.0e10 + x)).abs() < 1e-5, "{at:?}");
+        }
+    }
+
+    /// Slanted lines cross a torus wherever the sign of its equation
+    /// `(x² + y² + z² + R² - r²)² - 4 R² (x² + y²)` changes along them, and nowhere else.
+    #[test]
+    fn a_slanted_line_crosses_a_torus_where_its_equation_changes_sign() {
+        let k = Kernel::default();
+        let torus = ring(&k, Vec3::ZERO);
+        let equation = |p: Point3| {
+            let round = p.x * p.x + p.y * p.y;
+            let sum = round + p.z * p.z + 91.0;
+            sum * sum - 400.0 * round
+        };
+        let mut counts = [0; 5];
+        for i in -9..=9 {
+            for j in -6..=6 {
+                let to = Vec3::new(f64::from(i) * 1.37, f64::from(j) * 1.9, f64::from(j) * 0.41);
+                let o = Vec3::new(-21.0, 6.5, 11.0 + f64::from(i));
+                let d = (to - o) * (1.0 / (to - o).length());
+                let Some(crossings) = torus.line_crossings(o, d, 1e-3) else {
+                    continue;
+                };
+                let inside = |t: f64| equation(o + d * t) < 0.0;
+                let mut last = 0.0;
+                for (n, &t) in crossings.iter().enumerate() {
+                    assert!(t > last, "{o:?} {d:?}: {crossings:?}");
+                    assert_eq!(inside(t - 1e-7), n % 2 == 1, "{o:?} {d:?}: {crossings:?}");
+                    assert_eq!(inside(t + 1e-7), n % 2 == 0, "{o:?} {d:?}: {crossings:?}");
+                    last = t;
+                }
+                let changes = (0..12_000)
+                    .map(|n| 0.005 * f64::from(n))
+                    .filter(|&t| inside(t) != inside(t + 0.005))
+                    .count();
+                assert_eq!(changes, crossings.len(), "{o:?} {d:?}: {crossings:?}");
+                counts[crossings.len()] += 1;
+            }
+        }
+        assert!(
+            counts[0] > 5 && counts[2] > 20 && counts[4] > 3,
+            "{counts:?}"
+        );
     }
 
     #[test]
