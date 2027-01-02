@@ -432,13 +432,12 @@ impl Surface {
             // the turn the source leaves open there, as an analytic's round its axis, and said
             // so; a source proved a full turn there already is closed (solidcore#3481). A
             // circle's arc whose rows do not reach the turn is held to it only where the sides
-            // asked at its ends would close the turn between them, or where the whole distance
-            // is refused: both were refused until then (#19788, pinned by
-            // `a_revolved_arc_asked_past_its_open_turn_at_both_ends_takes_a_quarter_at_each` and
-            // `a_revolved_arc_carried_on_before_takes_a_quarter_of_what_is_left`), so nothing
-            // built before changes
+            // asked at its ends would close the turn between them, or where the distance is
+            // past what the rows reach: neither can be built whole (#19788, pinned by
+            // `a_revolved_arc_asked_past_its_open_turn_at_both_ends_takes_a_quarter_at_each`,
+            // `a_revolved_arc_carried_on_before_takes_a_quarter_of_what_is_left` and
+            // `a_tapered_arc_is_held_to_its_turn_where_the_distance_is_measured`)
             let mut ask = distance;
-            let mut quarter = None;
             if how == Continuity::Natural {
                 match own.natural_turn_across(k, &face, &face, source_side)? {
                     Some(Turn::Closed) => {
@@ -446,15 +445,14 @@ impl Surface {
                         continue;
                     }
                     Some(Turn::Across(lower, _)) => ask = ask.min(0.25 * lower),
-                    Some(Turn::Open(open)) => {
+                    Some(Turn::Open { open, reach }) => {
                         let ends = BoxSide::ALL
                             .iter()
                             .filter(|s| s.is_u() == source_side.is_u() && asked.contains(s))
                             .count();
-                        if ends as f64 * distance >= open {
+                        if ends as f64 * distance >= open || distance >= reach {
                             ask = ask.min(0.25 * open);
                         }
-                        quarter = Some(0.25 * open);
                     }
                     None => {}
                 }
@@ -464,16 +462,9 @@ impl Surface {
             }
             let from = run.as_ref().and_then(|r| r.1.as_ref()).unwrap_or(self);
             let by = own.continuity_at(k, source_side, how)?;
-            let grow =
-                |ask| surface.extended_by_distance_from(k, &dom, &at, side, by, ask, Some(from));
-            let grown = match (grow(ask), quarter) {
-                (Err(SolidError::ExtendRefused { .. }), Some(less)) if less < ask => {
-                    ask = less;
-                    grow(ask)?
-                }
-                (grown, _) => grown?,
-            };
-            let Some(grown) = grown else {
+            let Some(grown) =
+                surface.extended_by_distance_from(k, &dom, &at, side, by, ask, Some(from))?
+            else {
                 *done = SideExtension::Unchanged;
                 continue;
             };

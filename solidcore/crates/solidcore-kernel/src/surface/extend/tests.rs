@@ -2911,7 +2911,8 @@ fn a_revolved_arc_asked_past_its_open_turn_at_both_ends_takes_a_quarter_at_each(
 /// end, with 9 pi / 2 of its circle left open. Its rows do not reach round the rest, and a second
 /// round beside the first (#19788) asks it to be carried on again: 100 at both ends, or 8 at one,
 /// which is short of closing the turn and still past the reach, gives a quarter of what is left,
-/// 9 pi / 8, where both were refused. A distance within the reach is still met in full.
+/// 9 pi / 8, where both were refused. A distance within the reach, which ends opposite the first
+/// arc's middle, 9 pi / 4 further on, is met in full.
 #[test]
 fn a_revolved_arc_carried_on_before_takes_a_quarter_of_what_is_left() {
     let kk = k();
@@ -2931,6 +2932,7 @@ fn a_revolved_arc_carried_on_before_takes_a_quarter_of_what_is_left() {
     for (asked, distance, want, held) in [
         (&ends[..], 100.0, 1.125 * PI, true),
         (&[first][..], 8.0, 1.125 * PI, true),
+        (&[first][..], 6.9, 6.9, false),
         (&ends[..], 1.0, 1.0, false),
     ] {
         let e = once
@@ -2962,6 +2964,56 @@ fn a_revolved_arc_carried_on_before_takes_a_quarter_of_what_is_left() {
                     .into_iter()
                     .fold(f64::INFINITY, f64::min);
                 assert!(off <= 1e-8, "asked {distance}: {off}");
+            }
+        }
+    }
+}
+
+/// A quarter circle of radius 1 ruled to one of 10 about a parallel axis, no cone of revolution:
+/// 5.5 at the side's middle, where a distance is measured. 5 there is 5 / 5.5 of a radian, met in
+/// full though it is longer than the three quarters of the small circle left open, 3 pi / 2; the
+/// arc goes on to the point opposite its middle, 3 pi / 4 of a turn past its end, so 12.9 is met
+/// and 13 (past 5.5 * 3 pi / 4 = 12.96) gives a quarter of the middle's open turn, as 13 at each
+/// end does.
+#[test]
+fn a_tapered_arc_is_held_to_its_turn_where_the_distance_is_measured() {
+    let h = FRAC_1_SQRT_2;
+    let row = |x: f64, y: f64, w: f64| {
+        let at = |r: f64, cx: f64, z: f64| [w * (cx + r * x), w * r * y, w * z, w];
+        vec![at(1.0, 0.0, 0.0), at(10.0, 2.0, 9.0)]
+    };
+    let rows = [row(1.0, 0.0, 1.0), row(1.0, 1.0, h), row(0.0, 1.0, 1.0)];
+    let ends = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let along = spline(&rows, 2, 1, &ends, &[0.0, 0.0, 1.0, 1.0], true);
+    let turned: Vec<Vec<[f64; 4]>> = (0..2)
+        .map(|j| rows.iter().map(|r| r[j]).collect())
+        .collect();
+    let across = spline(&turned, 1, 2, &[0.0, 0.0, 1.0, 1.0], &ends, true);
+    let quarter = 0.25 * 1.5 * PI * 5.5;
+    for (s, sides) in [
+        (&along, [BoxSide::UMin, BoxSide::UMax]),
+        (&across, [BoxSide::VMin, BoxSide::VMax]),
+    ] {
+        for (asked, distance, want) in [
+            (&sides[..1], 5.0, 5.0),
+            (&sides[1..], 5.0, 5.0),
+            (&sides[1..], 12.9, 12.9),
+            (&sides[1..], 13.0, quarter),
+            (&sides[..], 13.0, quarter),
+        ] {
+            let e = s
+                .extended_sides(&k(), asked, Continuity::Natural, distance)
+                .unwrap();
+            for side in asked {
+                let across = match e.sides[BoxSide::ALL.iter().position(|b| b == side).unwrap()] {
+                    SideExtension::Extended(a) if want == distance => a,
+                    SideExtension::UpToLimit(a) if want < distance => a,
+                    other => panic!("{side:?} asked {distance}: {other:?}"),
+                };
+                assert!(
+                    (across.enclosure.mid() - want).abs() <= 1e-6 * want,
+                    "{side:?} asked {distance}: {across:?}, by hand {want}"
+                );
             }
         }
     }
