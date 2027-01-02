@@ -106,3 +106,28 @@ fn a_ring_imported_by_0_70_0_with_its_flat_a_hair_off_its_edge_says_it_came_out_
     let got = ball(&mut opened);
     assert!((got - (2.0 * PI * PI * 20.0 * 25.0 - piece)).abs() < 0.06, "the whole ring: {got}");
 }
+
+/// `import-nearly-tangent-pipe-0.72.0.sc`, saved by SolidCraft 0.72.0, is an imported STEP file it
+/// wrote itself (#33469): a 1.2 mm pipe along a line of 5.750003 mm and an arc of 3.141595 mm that
+/// meet a microradian off tangent, so that both its faces are splines. 0.72.0 read the straight one
+/// as turned about an axis 1.9e8 mm away, saved the part as needing repair and could not measure it.
+///
+/// An import is read again when the exchange family's number rises
+/// (`exchange-straight-sweep-is-not-turned.txt`), so the design opened here gets the spline back. A
+/// saved body that cannot be measured is not said to differ, but where its shape is said to, it is
+/// kept and Undo shows the rebuilt one. Either way the pipe then holds its section times its
+/// path's length: `pi 0.6^2 8.891597292`.
+#[test]
+fn a_nearly_tangent_pipe_imported_by_0_72_0_can_be_measured_when_rebuilt() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/import-nearly-tangent-pipe-0.72.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    if !said.is_empty() {
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+        run(&mut opened, "edit.undo", json!({}));
+    }
+    let got = ball(&mut opened);
+    assert!(rel(got, PI * 0.36 * 8.891_597_292) < 1e-6, "the whole pipe: {got}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", opened.model.results);
+}

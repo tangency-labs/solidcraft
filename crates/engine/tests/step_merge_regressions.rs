@@ -49,6 +49,39 @@ fn shelled_thin_three_quarter_tube_keeps_its_volume() {
     round_trips(&s);
 }
 
+/// A 1.2 mm pipe whose path is rounded to 5 decimals, so its lines and arcs meet a microradian off
+/// and its faces are splines (#33469). Its own STEP file read back with a straight length turned
+/// about an axis 1e8 mm away: "needs repair" (Face Near missing Seam), and slow or impossible to
+/// measure. The whole path, and its second line and arc alone. A pipe holds its section times
+/// its path's length (Pappus), and the paths are 27.274781 and 8.891597 mm long.
+#[test]
+fn a_pipe_with_nearly_tangent_joints_reads_back_as_it_was_written() {
+    let line = |a: [f64; 3], b: [f64; 3]| json!({"command": "sketch.line3d", "params": {"points": [a, b]}});
+    let arc = |a: [f64; 3], m: [f64; 3], b: [f64; 3]| json!({"command": "sketch.arc3d", "params": {"start": a, "through": m, "end": b}});
+    let (b, c) = ([19.3, -20.0, 40.0], [23.3, -18.01695, 36.52617]);
+    let (d, e) = ([23.3, -15.16632, 31.53253], [23.3, -12.74663, 29.65698]);
+    let path = [
+        line([10.0, -20.0, 40.0], b),
+        arc(b, [22.12842712474619, -19.41917886648559, 38.98253756192501], c),
+        line(c, d),
+        arc(d, [23.3, -14.143012729031701, 30.35410124499375], e),
+        line(e, [23.3, -10.04561, 28.91908]),
+    ];
+    for (part, length) in [(&path[..], 27.274_781_344), (&path[2..4], 8.891_597_292)] {
+        let mut s = crate::session();
+        let mut script = vec![json!({"command": "sketch.create3d", "params": {"name": "Path"}})];
+        script.extend(part.iter().cloned());
+        script.push(json!({"command": "sketch.finish", "params": {}}));
+        let wires: Vec<String> = (1..=part.len()).map(|i| format!("w{i}")).collect();
+        script.push(json!({"command": "solid.pipe", "params": {"path_sketch": "Path", "path": wires, "diameter": "1.2 mm", "body_name": "Wire"}}));
+        run(&mut s, Value::Array(script));
+        let volume = measure(&s.model.state().bodies[0].body).unwrap().volume;
+        let exact = std::f64::consts::PI * 0.36 * length;
+        assert!((volume - exact).abs() < 1e-6 * exact, "{volume} vs {exact}");
+        round_trips(&s);
+    }
+}
+
 /// The same tube turned further: the merged wall leaves a gap of 60°, 30° or 10°. Its two straight
 /// end edges lie either side of the gap, so the mean direction of the face's points no longer
 /// points into the face, and a seam put opposite it falls inside the face. The seam belongs in the
