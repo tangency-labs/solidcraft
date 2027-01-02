@@ -1,1 +1,0 @@
-offset: a thickened sheet whose floor runs on past the end of a fold keeps every face (#41938)

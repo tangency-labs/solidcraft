@@ -1,1 +1,0 @@
-offset: target extensions accept planar rational cylinder rims and straight spline seams geometrically, keeping the seam shared instead of searching for a boundary neighbour (#42095)

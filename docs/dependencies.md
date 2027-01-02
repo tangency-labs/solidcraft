@@ -15,6 +15,8 @@ checked mechanically; the rest is for whoever writes or reviews a dependency cha
   read the diff between the locked and the new version.
 - **cadmpeg is exempt from the 14 days** when its usual publisher made the release. Someone still
   reads the diff between the locked and the new version.
+- **scx's crates that tangency-labs owns are exempt from the 14 days** (`scx-cadir-model` is the first).
+  They come from tangency-labs/scx. Someone still reads the diff between the locked and the new version.
 - If the newest compatible version is too new, take the newest one that is old enough.
 
 ## Lockfile updates

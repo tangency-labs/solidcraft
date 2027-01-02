@@ -59,6 +59,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Simulate Motion",
          damping? (N·m·s/rad or N·s/mm), rest? (deg or mm)} | {type: spring, a: {occurrence, point?}, b: {occurrence, point?}, stiffness (N/mm), damping? (N·s/mm), \
          free_length (mm), preload? (N)} | {type: load, occurrence, point?, force? [N], torque? [N·m]}] (points are world mm at the start, default the centre of \
          mass, or the world origin on the ground: occurrence 0 or a grounded one); \
+         require_closure?: bool (reject separated joints even between samples; default true for drives starting at the assembly pose, false for diagnostic replays. Use require_closure: false to inspect the poses with a warning instead of rejecting a separated mechanism); \
          use_joint_dynamics?: bool (default false: apply the damping of joint.dynamics; its friction is not simulated); \
          end_stops?: {stiffness? (N/mm or N·m/rad: compliant end-stops), damping? (N·s/mm or N·m·s/rad), \
          limits?: [{joint, index?, bound?: min|max, stiffness?, damping?}]} (a joint value's saved limits are rigid stops by default; with a \
@@ -84,7 +85,12 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Simulate Motion",
          RMS values are over the output samples), impacts? (each arrival on a limit's stop, a compliant end-stop or a damper, by time: [{time, joint, index, \
          bound: min|max, element: end_stop|compliant_stop|damper, arrival_speed (deg/s or mm/s), peak_force? (N or N·m, dampers and compliant stops), impulse? \
          (N·s or N·m·s, rigid stops), absorbed_energy_j (a rigid stop takes the kinetic energy of what it stops, also counted as dissipated), stroke_used? (deg or \
-         mm), bottomed_out? (dampers)}]), output_path?, steps, max_constraint_error (the maximum absolute equation residual at output samples, \
+         mm), bottomed_out? (dampers)}]), joint_settings: {of: run, collision, joints: [{joint, name, type, state: simulated|left_out, reason?, \
+         parent and child: {occurrence, path, fixed, merged_with?, merged_count, collision_shapes}, values: [{index, name, value, unit, \
+         positive?: {moves: child|parent|child_against_parent, sense, axis, origin} (what a growing value moves in the world), inputs?: \
+         [imposed_motion|motor|joint_spring|motion_link], settings: [{setting, saved?, unit, effective?, source, role: \
+         applied|warning_only|export_only|not_used|unsupported, note?}], not_saved?}]}]} (what the run made of each saved number of \
+         joint.dynamics and joint.limits; export_only: only an OpenUSD physics export writes it), output_path?, steps, max_constraint_error (the maximum absolute equation residual at output samples, \
          in mm for translations, radians for angular links and dimensionless for axis alignment), redundant_equations, warnings. \
          Starts where the assembly is, at rest, \
          every body at its material's density; revolute, slider, cylindrical, planar, ball and rigid joints between rigid groups, \
@@ -140,14 +146,20 @@ fn arr(v: [f64; 3]) -> Vec3 {
     Vec3::new(v[0], v[1], v[2])
 }
 
-/// The design (pending moves applied) as a dynamics model with the given gravity (mm/s²).
-pub(crate) fn model_of(s: &Session, gravity: Vec3) -> Result<(Model, Mapping)> {
+/// The design a run simulates: its active assembly with the pending moves applied.
+fn run_document(s: &Session) -> solidcraft_doc::Document {
     let mut doc = s.doc.active_assembly().into_owned();
     for occurrence in &mut doc.occurrences {
         if let Some(transform) = s.pending_moves.get(&occurrence.id) {
             occurrence.transform = *transform;
         }
     }
+    doc
+}
+
+/// The design (pending moves applied) as a dynamics model with the given gravity (mm/s²).
+pub(crate) fn model_of(s: &Session, gravity: Vec3) -> Result<(Model, Mapping)> {
+    let doc = run_document(s);
     let state = s.model.state();
     let mass = assembly(&doc, &state, false)?;
     let group_of: BTreeMap<u64, usize> = mass.occurrences.iter().map(|o| (o.occurrence, o.group)).collect();
@@ -363,18 +375,14 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     if keep && !(samples * per_sample as f64 <= MAX_OUTPUT as f64) {
         return Err(bad(CMD, format!("the run would return more than {MAX_OUTPUT} numbers: take a longer output_interval")));
     }
-    let traj = dyn_::simulate(&model, &settings).map_err(|e| {
-        let unsolvable =
-            matches!(e, dyn_::DynamicsError::Diverged { .. } | dyn_::DynamicsError::StepTooSmall { .. } | dyn_::DynamicsError::Singular { .. });
-        bad(CMD, if unsolvable { format!("{e}{}", inputs::drive_hint(&map, &inputs)) } else { e.to_string() })
-    })?;
+    let (traj, torn) = inputs::solve(&model, &settings, &map, &inputs, params.require_closure)?;
     let first = traj.samples.first().ok_or_else(|| bad(CMD, "the simulation returned no samples"))?;
     let mut ball_near = BTreeMap::new();
     let samples = if keep {
         traj.samples
             .iter()
             .map(|smp| {
-                let mut out = sample(&map, smp, first, &mut ball_near)?;
+                let mut out = sample(&map, smp, first, &model.drives, &mut ball_near)?;
                 inputs::extend(&mut out, &map, &inputs, smp, reactions);
                 Ok(out)
             })
@@ -386,7 +394,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let mut warnings = map.warnings.clone();
     warnings.extend(inputs.warnings.iter().cloned());
     warnings.extend(inputs::limit_warnings(&map, &inputs, &traj.samples));
-    warnings.extend(inputs::torn_warning(&map, &inputs, &traj.samples));
+    warnings.extend(torn);
     warnings.extend(stop_warnings(&map, &traj.samples));
     warnings.extend(stops.warnings.iter().cloned());
     let (impacts, impact_warnings) = limits::report(&stops, &model, &map, &traj.impacts, &traj.stop_energy, duration);
@@ -408,6 +416,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         param_warnings: Vec::new(),
         summary,
         impacts,
+        joint_settings: Some(settings::of_run(s, &model, &map, &inputs)),
         output_path: None,
     };
     if let Some(path) = output_path {
@@ -421,7 +430,13 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(out).map_err(|e| EngineError::Other(e.to_string()))
 }
 
-fn sample(map: &Mapping, s: &dyn_::Sample, first: &dyn_::Sample, ball_near: &mut BTreeMap<u64, [f64; 3]>) -> Result<SimulationSample> {
+fn sample(
+    map: &Mapping,
+    s: &dyn_::Sample,
+    first: &dyn_::Sample,
+    drives: &[dyn_::Drive],
+    ball_near: &mut BTreeMap<u64, [f64; 3]>,
+) -> Result<SimulationSample> {
     let v = |v: Vec3| [v.x, v.y, v.z];
     let groups = map
         .bodies
@@ -468,14 +483,18 @@ fn sample(map: &Mapping, s: &dyn_::Sample, first: &dyn_::Sample, ball_near: &mut
                     .iter()
                     .enumerate()
                     .map(|(i, value)| {
-                        let reported = if kind.is_angle(i) {
+                        let reported = if !kind.is_angle(i) {
+                            *value
+                        } else if drives.iter().any(|d| d.at == Coord::new(at, i)) {
+                            // A driven angle already counts turns from its first key. Mapping
+                            // it back to the design's branch can lose whole revolutions.
+                            value.to_degrees()
+                        } else {
                             let start = initial.get(i).ok_or_else(invalid)?;
                             let first = first.joints.get(at).and_then(|j| j.values.get(i)).ok_or_else(invalid)?;
                             // The solver counts turns at integration steps. Restore only the
                             // document's initial whole-turn branch, using a constant offset.
                             (value + TAU * ((start - first) / TAU).round()).to_degrees()
-                        } else {
-                            *value
                         };
                         if reported.is_finite() { Ok(reported) } else { Err(invalid()) }
                     })
@@ -507,6 +526,9 @@ mod inputs;
 #[path = "motion_limits.rs"]
 mod limits;
 
+#[path = "motion_simulate_settings.rs"]
+mod settings;
+
 #[cfg(test)]
 #[path = "motion_limits_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -515,6 +537,10 @@ mod limits_tests;
 // `motion.load_case`: the loads of one part over a run of this simulation.
 #[path = "motion_load_case.rs"]
 pub(crate) mod load_case;
+
+// `motion.motor_check`: motors and their supply over a run of this simulation.
+#[path = "motion_motor_check.rs"]
+pub(crate) mod motor_check;
 
 #[cfg(test)]
 #[path = "motion_simulate_tests.rs"]

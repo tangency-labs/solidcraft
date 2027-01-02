@@ -11,7 +11,12 @@ use crate::topology::{edge, face::p2 as face, Brep, EdgeId, FaceId};
 
 /// Gives `new` of `to` a copy of each attribute of `old` of `from` that a copy carries, but
 /// its offset role.
-pub(super) fn inherit(from: &Brep, old: EntityRef, to: &mut Brep, new: EntityRef) -> Result<()> {
+pub(in crate::offset) fn inherit(
+    from: &Brep,
+    old: EntityRef,
+    to: &mut Brep,
+    new: EntityRef,
+) -> Result<()> {
     for (_, a) in from.entity_attributes(old) {
         if a.attribute_id() != ids::OFFSET_ROLE && a.behavior().is_copy() {
             to.add_attribute(new, a.make_copy())?;
@@ -181,7 +186,6 @@ mod tests {
     #[test]
     fn tagged_corners_survive_on_both_sides() -> Result<()> {
         let mut k = Kernel::default();
-        k.fixes.keep_exact_pcurves = true;
         let mut sheet = Brep::new_with_infinite_region()?;
         sheet.set_tolerance(1e-5);
         let rows = [0.0, 120.0].map(|z| {

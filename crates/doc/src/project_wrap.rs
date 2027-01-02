@@ -19,13 +19,14 @@ use crate::eval::{CurveChain, ModelState, SolvedSketch};
 use crate::kernel::FaceSurface;
 use crate::kernel::developables::{DevelopRefused, FlatPlace, StraightLine, WrapRefused, Wrapped, ruling_at, wrap_curves};
 use crate::kernel::query::Query;
+use crate::lost_wrap::{LostWrap, WrapLoss};
 use crate::{DocError, ModelBody, Result, name_lookup, naming};
 use cad_geom::flat_place::{EdgeGives, FlatPose, SideBy, along_up, height_of, looks_inward, on_side, upward};
 use cad_geom::helix::RoundSurface;
 use cad_values::{Plane, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::Surface;
-use solidcraft_sketch::{CurveKind, Link, LinkKind, LinkSource, WireCurve, WrapSide};
+use solidcraft_sketch::{CurveKind, Link, LinkKind, LinkSource, WireCurve, WrapRun, WrapSide, kept_wires};
 
 /// Most sketch curves one wrap takes: a long text's outlines.
 const MAX_WRAPPED_CURVES: usize = 5000;
@@ -93,12 +94,11 @@ impl WrapNames {
 pub(super) enum WrapFailed {
     /// A pick finds nothing any more, or does not say where the sketch lies: only a new pick helps.
     Asks {
-        /// What is wrong, naming the pick: `the edge the sketch wrapped round `Bar` is placed by is gone`.
-        wrong: String,
+        loss: WrapLoss,
+        /// The body of the wrap's face, as the wrap names it.
+        body: String,
         /// The name that finds nothing; empty where it is no name that fails.
         name: String,
-        /// What to do.
-        then: &'static str,
         /// The sentence for one who is just making the wrap, where that can meet this: there is none
         /// to edit yet, and a point given found the pick.
         making: Option<String>,
@@ -111,8 +111,7 @@ impl WrapFailed {
     /// The whole sentence, the lost pick made by the features `from`.
     pub(super) fn sentence(&self, from: &[String]) -> String {
         match self {
-            WrapFailed::Asks { wrong, then, .. } if from.is_empty() => format!("{wrong}: {then}"),
-            WrapFailed::Asks { wrong, then, .. } => format!("{wrong} (made by {}): {then}", from.join(", ")),
+            WrapFailed::Asks { loss, body, .. } => LostWrap { loss: *loss, body, from: &from.join(", ") }.sentence(),
             WrapFailed::Refused(e) => e.to_string(),
         }
     }
@@ -135,17 +134,13 @@ impl From<WrapFailed> for DocError {
     }
 }
 
-const PICK_FACE: &str = "edit the wrap and pick the face again, or undo what removed it";
-const PICK_ANCHOR: &str = "edit the wrap and pick another corner, edge or sketch point, or undo what removed it";
-const PLACE_IT: &str = "edit the wrap and pick a corner, an edge or a sketch point to place it by";
-
-fn asks(wrong: String, name: &str, then: &'static str) -> WrapFailed {
-    WrapFailed::Asks { wrong, name: name.into(), then, making: None }
+fn asks(loss: WrapLoss, body: &str, name: &str) -> WrapFailed {
+    WrapFailed::Asks { loss, body: body.into(), name: name.into(), making: None }
 }
 
 /// The place itself does not lie on the face.
-fn misplaced(wrong: String, making: String) -> WrapFailed {
-    WrapFailed::Asks { wrong, name: String::new(), then: PLACE_IT, making: Some(making) }
+fn misplaced(loss: WrapLoss, body: &str, making: String) -> WrapFailed {
+    WrapFailed::Asks { loss, body: body.into(), name: String::new(), making: Some(making) }
 }
 
 /// What a sketch is wrapped round.
@@ -163,6 +158,17 @@ struct RoundFace<'a> {
     surface: Lies,
     /// A point of it, and its outward direction there.
     outward: (Vec3, Vec3),
+}
+
+impl RoundFace<'_> {
+    /// Whether it looks toward its axis, as a hole's wall does; on a spline surface, which has none, whether
+    /// it looks against the surface's own normal, which a pin's side and the wall of the hole it cut differ in too.
+    fn inward(&self) -> bool {
+        match &self.surface {
+            Lies::Round(surface) => looks_inward(surface, self.outward.0.into(), self.outward.1.into()),
+            Lies::Wall(_) => self.faces.first().and_then(|face| self.target.body.face_sense(*face)) == Some(false),
+        }
+    }
 }
 
 /// The spline surface of face `face` of `b`, where it is held as one.
@@ -230,20 +236,24 @@ fn on_body<'a, T>(st: &'a ModelState, body: &str, read: impl Fn(&'a ModelBody) -
     others.next().is_none().then_some(found)
 }
 
-/// The face `name` names now.
-fn named_face<'a>(st: &'a ModelState, body: &str, name: Option<&str>) -> std::result::Result<RoundFace<'a>, WrapFailed> {
-    let round = format!("the sketch wrapped round `{body}`");
+/// The face `name` names now. On another body than `body` only one that looks toward its axis as the
+/// face picked does (`inward`): a pin's side is not the wall of the hole it cut, which has its name.
+fn named_face<'a>(st: &'a ModelState, body: &str, name: Option<&str>, inward: bool) -> std::result::Result<RoundFace<'a>, WrapFailed> {
     let Some(name) = name else {
-        return Err(asks(format!("the face of {round} was not saved by name"), "", PICK_FACE));
+        return Err(asks(WrapLoss::FaceUnnamed, body, ""));
     };
-    let called = |b: &'a ModelBody| Some((b, name_lookup::faces_called(b, name))).filter(|(_, faces)| !faces.is_empty());
-    let (target, faces) = on_body(st, body, called).ok_or_else(|| asks(format!("the face {round} lies on is gone"), name, PICK_FACE))?;
+    let other_way = |b: &'a ModelBody, faces: &[usize]| as_round(b, faces.to_vec()).ok().flatten().is_some_and(|round| round.inward() != inward);
+    let called = |b: &'a ModelBody| {
+        let faces = name_lookup::faces_called(b, name);
+        (!faces.is_empty() && (b.name == body || !other_way(b, &faces))).then_some((b, faces))
+    };
+    let (target, faces) = on_body(st, body, called).ok_or_else(|| asks(WrapLoss::FaceGone, body, name))?;
     if faces.iter().all(|face| !matches!(surface_kind(target, *face), Round::Yes)) {
         let flat = faces.iter().all(|face| matches!(surface_kind(target, *face), Round::Flat));
         let why = if flat { flat_face() } else { not_round() };
         return Err(why.into());
     }
-    as_round(target, faces)?.ok_or_else(|| asks(format!("the face {round} lies on is several round faces now"), name, PICK_FACE))
+    as_round(target, faces)?.ok_or_else(|| asks(WrapLoss::FaceSeveral, body, name))
 }
 
 enum Round {
@@ -306,6 +316,16 @@ fn edges_place(b: &ModelBody, edges: &[usize], surface: &Lies) -> Option<Placed>
     }
 }
 
+/// What a wrap's anchor finds.
+enum Anchor<'a> {
+    /// A sketch point.
+    Point(Vec3),
+    /// A corner of a body.
+    Corner(&'a ModelBody, Vec3),
+    /// An edge of a body, in the pieces it is in.
+    Edge(&'a ModelBody, Vec<usize>),
+}
+
 /// Where a wrap's anchor says the sketch lies.
 enum Placed {
     /// At a point.
@@ -316,6 +336,32 @@ enum Placed {
     By(Option<EdgeGives>),
 }
 
+/// What the anchor of the wrap round `body` finds, whatever became of the face.
+fn find_anchor<'a>(st: &'a ModelState, body: &str, anchor: &LinkSource, names: &WrapNames) -> std::result::Result<Anchor<'a>, WrapFailed> {
+    let gone = |loss: WrapLoss, name: &str| asks(loss, body, name);
+    match anchor {
+        LinkSource::SketchPoint { sketch, point } => {
+            Ok(Anchor::Point(sketch_point(st, *sketch, point).ok_or_else(|| gone(WrapLoss::PointGone, ""))?))
+        }
+        LinkSource::Vertex { body: of, .. } => {
+            let name = names.vertex.as_deref().unwrap_or_default();
+            let called = |b| Some((b, name_lookup::vertices_called(b, name))).filter(|(_, found)| !found.is_empty());
+            let (b, found): (&ModelBody, _) = on_body(st, of, called).ok_or_else(|| gone(WrapLoss::CornerGone, name))?;
+            let [vertex] = found[..] else {
+                return Err(asks(WrapLoss::CornerSeveral, body, name));
+            };
+            Ok(Anchor::Corner(b, b.body.vertex_point(vertex).ok_or_else(|| gone(WrapLoss::CornerGone, name))?))
+        }
+        LinkSource::Edge { body: of, .. } => {
+            let name = names.edge.as_deref().unwrap_or_default();
+            let called = |b| Some((b, name_lookup::edges_called(b, name))).filter(|(_, found)| !found.is_empty());
+            let (b, found) = on_body(st, of, called).ok_or_else(|| gone(WrapLoss::EdgeGone, name))?;
+            Ok(Anchor::Edge(b, found))
+        }
+        _ => Err(not_an_anchor().into()),
+    }
+}
+
 /// Where the anchor of the wrap round `body` is now, and the body it was found on.
 fn anchor_place(
     st: &ModelState,
@@ -324,35 +370,28 @@ fn anchor_place(
     names: &WrapNames,
     surface: &Lies,
 ) -> std::result::Result<(Placed, Option<String>), WrapFailed> {
-    let by = |what: &str| format!("the {what} the sketch wrapped round `{body}` is placed by");
-    let gone = |what: &str, name: &str| asks(format!("{} is gone", by(what)), name, PICK_ANCHOR);
-    match anchor {
-        None => Ok((Placed::By(None), None)),
-        Some(LinkSource::SketchPoint { sketch, point }) => {
-            let at = sketch_point(st, *sketch, point).ok_or_else(|| gone("sketch point", ""))?;
-            Ok((Placed::At(at), None))
+    let Some(anchor) = anchor else { return Ok((Placed::By(None), None)) };
+    Ok(match find_anchor(st, body, anchor, names)? {
+        Anchor::Point(at) => (Placed::At(at), None),
+        Anchor::Corner(b, at) => (Placed::At(at), Some(b.name.clone())),
+        Anchor::Edge(b, edges) => {
+            let placed = edges_place(b, &edges, surface).ok_or_else(|| asks(WrapLoss::EdgeOff, body, names.edge.as_deref().unwrap_or_default()))?;
+            (placed, Some(b.name.clone()))
         }
-        Some(LinkSource::Vertex { body: of, .. }) => {
-            let name = names.vertex.as_deref().unwrap_or_default();
-            let called = |b| Some((b, name_lookup::vertices_called(b, name))).filter(|(_, found)| !found.is_empty());
-            let (b, found): (&ModelBody, _) = on_body(st, of, called).ok_or_else(|| gone("corner", name))?;
-            let [vertex] = found[..] else {
-                return Err(asks(format!("{} is several corners now", by("corner")), name, PICK_ANCHOR));
-            };
-            let at = b.body.vertex_point(vertex).ok_or_else(|| gone("corner", name))?;
-            Ok((Placed::At(at), Some(b.name.clone())))
+    })
+}
+
+/// The anchor `anchor` of the wrap round `body` with the point and the body it has now; none where its
+/// name finds nothing.
+fn anchor_now(st: &ModelState, body: &str, anchor: &LinkSource, names: &WrapNames) -> Option<LinkSource> {
+    match (find_anchor(st, body, anchor, names).ok()?, anchor) {
+        (Anchor::Corner(b, at), _) => Some(LinkSource::Vertex { body: b.name.clone(), at }),
+        (Anchor::Edge(b, edges), LinkSource::Edge { at, .. }) => {
+            let near = edges.into_iter().filter_map(|edge| crate::kernel::edge_closest_point(&b.body, edge, *at).ok().flatten());
+            let at = near.min_by(|p, q| p.dist(*at).total_cmp(&q.dist(*at)))?;
+            Some(LinkSource::Edge { body: b.name.clone(), at })
         }
-        Some(LinkSource::Edge { body: of, .. }) => {
-            let name = names.edge.as_deref().unwrap_or_default();
-            let called = |b| Some((b, name_lookup::edges_called(b, name))).filter(|(_, found)| !found.is_empty());
-            let (b, found): (&ModelBody, _) = on_body(st, of, called).ok_or_else(|| gone("edge", name))?;
-            let placed = edges_place(b, &found, surface).ok_or_else(|| {
-                let runs = if matches!(surface, Lies::Round(_)) { "round the face or along it at one place" } else { "along the face at one place" };
-                asks(format!("{} no longer runs {runs}", by("edge")), name, PICK_ANCHOR)
-            })?;
-            Ok((placed, Some(b.name.clone())))
-        }
-        Some(_) => Err(not_an_anchor().into()),
+        _ => Some(anchor.clone()),
     }
 }
 
@@ -392,23 +431,21 @@ fn on_wall(
         Placed::Along(line) => line.nearest(flat.origin),
         Placed::By(_) => {
             return Err(misplaced(
-                format!("the face the sketch wrapped round `{body}` lies on is a spline's now, which has no axis to lay the sketch by"),
+                WrapLoss::NoAxis,
+                body,
                 "a spline face has no axis to lay the sketch by: pick a corner, a sketch point or an edge along the face to place it by".into(),
             ));
         }
     };
     ruling_at(wall, near).map_err(|why| {
-        let there = match why {
-            DevelopRefused::Apex => "is where the face narrows to a point, or past that",
-            DevelopRefused::NoDirection => "is as near to two places of the face",
-            DevelopRefused::PastEnd => "lies past the end of the face",
+        let (loss, there) = match why {
+            DevelopRefused::Apex => (WrapLoss::PlaceNarrow, "is where the face narrows to a point, or past that"),
+            DevelopRefused::NoDirection => (WrapLoss::PlaceTwice, "is as near to two places of the face"),
+            DevelopRefused::PastEnd => (WrapLoss::PlacePastEnd, "lies past the end of the face"),
             _ => return DocError::Invalid(refusal(WrapRefused { curve: None, why }, |_| String::new(), "")).into(),
         };
         let word = anchor_word(anchor);
-        misplaced(
-            format!("the {word} the sketch wrapped round `{body}` is placed by {there}"),
-            format!("the {word} to place the sketch by {there}: pick another corner, edge or sketch point"),
-        )
+        misplaced(loss, body, format!("the {word} to place the sketch by {there}: pick another corner, edge or sketch point"))
     })
 }
 
@@ -420,7 +457,7 @@ fn place_round(
     up: [f64; 3],
     flat: &FlatPose,
     side: WrapSide,
-    outward: &(Vec3, Vec3),
+    inside: bool,
     body: &str,
 ) -> std::result::Result<[f64; 3], WrapFailed> {
     let gives = match placed {
@@ -432,21 +469,20 @@ fn place_round(
         Some(EdgeGives::Height(height)) => *height,
         _ => height_of(surface, flat.origin),
     };
-    let inside = looks_inward(surface, outward.0.into(), outward.1.into());
     let way = match gives {
         Some(EdgeGives::Way(way)) => *way,
         _ => flat.way(up, side_by(side), inside).ok_or_else(|| {
             let along = match side {
-                WrapSide::Front => "faces",
-                WrapSide::Right => "has its x axis",
+                WrapSide::Front => WrapLoss::FacesAlong,
+                WrapSide::Right => WrapLoss::RightAlong,
             };
-            let wrong = format!("the sketch wrapped round `{body}` now {along} along the face's axis, which gives no side to lay it on");
-            asks(wrong, "", PLACE_IT)
+            asks(along, body, "")
         })?,
     };
     on_side(surface, height, way).ok_or_else(|| {
         misplaced(
-            format!("the sketch wrapped round `{body}` would lie level with the cone's tip or past it"),
+            WrapLoss::PastTip,
+            body,
             "the sketch would lie level with the cone's tip or past it: pick a corner, an edge or a sketch point below the tip to place it by".into(),
         )
     })
@@ -464,12 +500,12 @@ pub fn wrap_on_face(st: &ModelState, src: &LinkSource, names: &WrapNames) -> Res
 
 /// [`wrap_on_face`], telling a pick that must be made again from the other refusals.
 pub(super) fn wrap_by_name(st: &ModelState, src: &LinkSource, names: &WrapNames) -> std::result::Result<FaceWrap, WrapFailed> {
-    let LinkSource::WrappedOnFace { sketch, curves, body, place, .. } = src else {
+    let LinkSource::WrappedOnFace { sketch, curves, body, place, made: was, runs: ran, .. } = src else {
         return Err(DocError::Invalid("not a wrapped sketch".into()).into());
     };
     let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
     let (ids, left_out) = wrapped_ids(ss, curves)?;
-    let round = named_face(st, body, names.face.as_deref())?;
+    let round = named_face(st, body, names.face.as_deref(), place.sense.inward)?;
     let (target, face) = (round.target, round.faces.first().copied().unwrap_or_default());
     let query = Query::of(&target.body);
     let surface: &Surface = match (&round.surface, query.record().faces.get(face).map(|f| &f.surface)) {
@@ -484,12 +520,7 @@ pub(super) fn wrap_by_name(st: &ModelState, src: &LinkSource, names: &WrapNames)
     // Never so tight that ends the sketch counts as one point can't meet within it: they may be a
     // tolerance apart, and each fold may take a third of this.
     let accept = (target.body.size() * 1e-6).max(4.0 * crate::eval::CHAIN_ENDS_MEET);
-    let up_along = |axis: [f64; 3]| {
-        along_up(axis, place.sense.up.into()).ok_or_else(|| {
-            let wrong = format!("the face the sketch wrapped round `{body}` lies on has turned square to the way that was up for the sketch");
-            asks(wrong, "", "edit the wrap to choose the way up again")
-        })
-    };
+    let up_along = |axis: [f64; 3]| along_up(axis, place.sense.up.into()).ok_or_else(|| asks(WrapLoss::UpLost, body, ""));
     let (placed, anchor_body) = anchor_place(st, body, place.anchor.as_deref(), names, &round.surface)?;
     let by_point = matches!((&placed, &round.surface), (Placed::At(_), Lies::Round(_)));
     let (at, up): ([f64; 3], [f64; 3]) = match &round.surface {
@@ -499,7 +530,7 @@ pub(super) fn wrap_by_name(st: &ModelState, src: &LinkSource, names: &WrapNames)
         }
         Lies::Round(on) => {
             let up = up_along(on.axis)?;
-            (place_round(on, &placed, up, &pose(ss), place.sense.side, &round.outward, body)?, up)
+            (place_round(on, &placed, up, &pose(ss), place.sense.side, round.inward(), body)?, up)
         }
     };
     let flat = FlatPlace {
@@ -520,19 +551,19 @@ pub(super) fn wrap_by_name(st: &ModelState, src: &LinkSource, names: &WrapNames)
         notes: Vec::new(),
         faces: round.faces,
     };
-    let mut made = Vec::new();
+    let (mut made, mut runs) = (Vec::new(), Vec::new());
     let texts = text_outlines(ss);
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     // One open curve can wind any number of turns, as a helix does, and never meet itself.
     let mut can_overlap = false;
-    let chains = crate::eval::named_curve_chains(ss, &ids, MAX_WRAPPED_CURVES)?;
+    let chains = chains_as_before(ss, &ids, &texts, was, ran)?;
     // The sketch curve that a piece of a chain is of.
     let which = |[chain, piece]: [usize; 2]| {
-        let curve = chains.get(chain).and_then(|c| c.ids.get(*c.of.get(piece)?));
+        let curve = chains.get(chain).and_then(|(.., c)| c.ids.get(*c.of.get(piece)?));
         curve.cloned().unwrap_or_default()
     };
     let mut drawn = Vec::new();
-    for (c, chain) in chains.iter().enumerate() {
+    for (c, (.., chain)) in chains.iter().enumerate() {
         let pieces = chain.segs.iter().enumerate().map(|(i, seg)| {
             let piece = crate::kernel::sketch_record_curve(&Plane::XY, seg);
             piece.ok_or_else(|| DocError::Invalid(format!("curve `{}` has no exact form to wrap", which([c, i]))))
@@ -543,7 +574,7 @@ pub(super) fn wrap_by_name(st: &ModelState, src: &LinkSource, names: &WrapNames)
     let tip = if matches!(round.surface, Lies::Round(_)) { "the cone's tip" } else { "where the face narrows to a point" };
     let anchor = by_point.then(|| anchor_word(place.anchor.as_deref()));
     let wrapped = wrap_curves(surface, &flat, &drawn, accept).map_err(|e| refused(e, which, tip, body, anchor))?;
-    for (CurveChain { ids, closed, .. }, Wrapped { curves, bound, u }) in chains.into_iter().zip(wrapped) {
+    for ((names, run, CurveChain { closed, .. }), Wrapped { curves, bound, u }) in chains.into_iter().zip(wrapped) {
         // Drawn with no length, so there is nothing to wrap.
         if curves.is_empty() {
             continue;
@@ -563,7 +594,8 @@ pub(super) fn wrap_by_name(st: &ModelState, src: &LinkSource, names: &WrapNames)
         }
         wrap.wires.push(points);
         wrap.exact.push(exact);
-        made.push(outline_name(&texts, &ids).map_or(ids, |name| vec![name]));
+        made.push(names);
+        runs.push(run);
     }
     if made.is_empty() {
         return Err(DocError::Invalid(format!("sketch {sketch} has no curves to wrap")).into());
@@ -575,14 +607,64 @@ pub(super) fn wrap_by_name(st: &ModelState, src: &LinkSource, names: &WrapNames)
     {
         wrap.notes.push(format!("the curves reach {turns:.2} turns round the face: from a whole turn on they can lie over each other"));
     }
-    if let LinkSource::WrappedOnFace { body, place, made: kept, .. } = &mut wrap.source {
+    if let LinkSource::WrappedOnFace { body, place, made: kept, runs: kept_runs, .. } = &mut wrap.source {
         body.clone_from(&target.name);
         if let (Some(LinkSource::Vertex { body, .. } | LinkSource::Edge { body, .. }), Some(now)) = (place.anchor.as_deref_mut(), anchor_body) {
             *body = now;
         }
         *kept = made;
+        *kept_runs = runs;
     }
     Ok(wrap)
+}
+
+/// The chains of the curves `ids`, each with what it is made of, by which its 3D curve keeps its id, and
+/// how it runs. One that is a 3D curve of before (`was`, which ran as `ran` says) runs the way that did,
+/// and a closed one starts where that did, whichever of its curves it was found from: what is held to that
+/// curve's start is still at its start.
+fn chains_as_before(
+    ss: &SolvedSketch,
+    ids: &[String],
+    texts: &[(String, Vec<String>)],
+    was: &[Vec<String>],
+    ran: &[WrapRun],
+) -> Result<Vec<(Vec<String>, WrapRun, CurveChain)>> {
+    let chains = crate::eval::named_curve_chains(ss, ids, MAX_WRAPPED_CURVES)?;
+    let (names, mut runs): (Vec<Vec<String>>, Vec<WrapRun>) = chains
+        .iter()
+        .map(|chain| match outline_name(texts, &chain.ids) {
+            Some(name) => (vec![name], WrapRun::default()),
+            None => (chain.ids.clone(), run_of(chain)),
+        })
+        .unzip();
+    let before = kept_wires(was, ran, &names, &runs);
+    let mut out = Vec::with_capacity(chains.len());
+    for (((names, mut chain), run), before) in names.into_iter().zip(chains).zip(&mut runs).zip(before) {
+        if let Some(before) = before.and_then(|i| ran.get(i)) {
+            if before.runs_against(run) {
+                *run = run.reversed();
+                chain.segs = chain.segs.iter().rev().map(|seg| seg.reversed()).collect();
+                chain.of.reverse();
+            }
+            let first = before.starts_in(run);
+            let first_of = run.along.get(first).and_then(|curve| chain.ids.iter().position(|id| id == curve));
+            if let Some(at) = first_of.and_then(|k| chain.of.iter().position(|of| *of == k)) {
+                run.along.rotate_left(first);
+                chain.segs.rotate_left(at);
+                chain.of.rotate_left(at);
+            }
+        }
+        out.push((names, std::mem::take(run), chain));
+    }
+    Ok(out)
+}
+
+/// How `chain` runs along its curves.
+fn run_of(chain: &CurveChain) -> WrapRun {
+    let mut order = chain.of.clone();
+    order.dedup();
+    let back = chain.ids.iter().zip(&chain.back).filter(|(_, back)| **back).map(|(id, _)| id.clone()).collect();
+    WrapRun { along: order.into_iter().filter_map(|k| chain.ids.get(k).cloned()).collect(), back, closed: chain.closed }
 }
 
 /// The curves of each outline of the sketch's texts, in the order of its curves, by the name the
@@ -633,7 +715,7 @@ fn outline_name(texts: &[(String, Vec<String>)], ids: &[String]) -> Option<Strin
 /// [`DocError::Invalid`] where a point finds nothing, or what it finds has no name of its own.
 pub fn pick_wrap(st: &ModelState, src: &LinkSource, old: Option<&Link>) -> Result<(LinkSource, WrapNames)> {
     let mut picked = src.clone();
-    let LinkSource::WrappedOnFace { sketch, body, at, place, .. } = &mut picked else {
+    let LinkSource::WrappedOnFace { sketch, body, at, place, made, runs, .. } = &mut picked else {
         return Err(DocError::Invalid("not a wrapped sketch".into()));
     };
     let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
@@ -644,8 +726,9 @@ pub fn pick_wrap(st: &ModelState, src: &LinkSource, old: Option<&Link>) -> Resul
     let mut names = WrapNames::default();
 
     // The face.
-    let same_pick = before.filter(|(_, _, of, was, _)| same_spot(*was, *at) && (body.is_empty() || body == *of));
-    let kept_face = same_pick.and_then(|(link, _, of, ..)| Some((link, named_face(st, of, link.face_name.as_deref()).ok()?)));
+    let same_pick = before.filter(|(_, _, of, was, _)| same_spot(*was, *at) && same_body(st, body, of));
+    let kept_face = same_pick.and_then(|(link, _, of, _, was)| Some((link, named_face(st, of, link.face_name.as_deref(), was.sense.inward).ok()?)));
+    let face_kept = kept_face.is_some();
     let round = if let Some((link, round)) = kept_face {
         names.face.clone_from(&link.face_name);
         round
@@ -665,17 +748,23 @@ pub fn pick_wrap(st: &ModelState, src: &LinkSource, old: Option<&Link>) -> Resul
     if let Lies::Wall(wall) = &round.surface {
         ruling_at(wall, round.outward.0.into()).map_err(|why| DocError::Invalid(refusal(WrapRefused { curve: None, why }, |_| String::new(), "")))?;
     }
-    let same_face = before.is_some_and(|(link, _, of, ..)| link.face_name == names.face && *of == *body);
+    let same_face = face_kept || before.is_some_and(|(link, _, of, ..)| link.face_name == names.face && *of == *body);
+    place.sense.inward = round.inward();
 
     // What its place follows.
-    let same_anchor = before.filter(|(link, .., was)| {
-        same_pick_of(place.anchor.as_deref(), was.anchor.as_deref())
-            && anchor_place(st, body, was.anchor.as_deref(), &WrapNames::of(link), &round.surface).is_ok()
-    });
+    let same_anchor_pick = before.filter(|(.., was)| same_pick_of(st, place.anchor.as_deref(), was.anchor.as_deref()));
+    let same_anchor =
+        same_anchor_pick.filter(|(link, .., was)| anchor_place(st, body, was.anchor.as_deref(), &WrapNames::of(link), &round.surface).is_ok());
     if let Some((link, .., was)) = same_anchor {
         place.anchor.clone_from(&was.anchor);
         (names.edge, names.vertex) = (link.edge_name.clone(), link.vertex_name.clone());
     } else if let Some(anchor) = place.anchor.as_deref_mut() {
+        // The edge it had, which gives no place on this face as a whole, is tried where it is now, not
+        // where it was picked.
+        let now = same_anchor_pick.and_then(|(link, .., was)| anchor_now(st, body, was.anchor.as_deref()?, &WrapNames::of(link)));
+        if let Some(now) = now {
+            *anchor = now;
+        }
         pick_anchor(st, body, anchor, &round.surface, &mut names)?;
     }
 
@@ -690,14 +779,19 @@ pub fn pick_wrap(st: &ModelState, src: &LinkSource, old: Option<&Link>) -> Resul
     };
     let kept_up = before.filter(|_| same_face).and_then(|(.., was)| along_up(axis, was.sense.up.into()).map(|_| was.sense.up));
     place.sense.up = kept_up.unwrap_or_else(|| upward(axis).into());
+    let same_sketch = before.is_some_and(|(_, was, ..)| was == *sketch);
+    // Its 3D curves run on the way they do.
+    if same_sketch && let Some(LinkSource::WrappedOnFace { made: was, runs: ran, .. }) = old.map(|link| &link.source) {
+        made.clone_from(was);
+        runs.clone_from(ran);
+    }
     if matches!(round.surface, Lies::Wall(_)) {
         // What it is placed by says all of it.
         place.sense.side = WrapSide::Front;
         return Ok((picked, names));
     }
     let up = along_up(axis, place.sense.up.into()).unwrap_or(axis);
-    let same_sketch = before.is_some_and(|(_, was, ..)| was == *sketch);
-    let kept_side = same_anchor.filter(|_| same_sketch).map(|(.., was)| was.sense.side);
+    let kept_side = same_anchor.filter(|_| same_sketch && same_face).map(|(.., was)| was.sense.side);
     place.sense.side =
         kept_side.filter(|side| flat.way(up, side_by(*side), false).is_some()).unwrap_or_else(|| match SideBy::first(axis, flat.normal()) {
             SideBy::Front => WrapSide::Front,
@@ -710,7 +804,7 @@ pub fn pick_wrap(st: &ModelState, src: &LinkSource, old: Option<&Link>) -> Resul
 /// sends a saved one back.
 #[must_use]
 pub fn same_spot(a: Vec3, b: Vec3) -> bool {
-    a.dist(b) <= 1e-9 * (1.0 + a.len())
+    cad_geom::loop_flatten::within(a, b, 1e-9 * (1.0 + a.len()))
 }
 
 /// Where the picks a wrap keeps are now, for a window that shows them.
@@ -720,7 +814,7 @@ pub struct WrapShown {
     pub face: Option<(String, Vec3)>,
     /// What it is placed by, its point where it is now. None where it has no anchor, or lost it.
     pub anchor: Option<LinkSource>,
-    /// It has an anchor whose name finds nothing.
+    /// It has an anchor whose name finds nothing, or an edge that gives no place on the face.
     pub anchor_lost: bool,
 }
 
@@ -729,7 +823,7 @@ pub struct WrapShown {
 pub fn wrap_shown(st: &ModelState, link: &Link) -> Option<WrapShown> {
     let LinkSource::WrappedOnFace { body, at, place, .. } = &link.source else { return None };
     let names = WrapNames::of(link);
-    let round = named_face(st, body, names.face.as_deref()).ok();
+    let round = named_face(st, body, names.face.as_deref(), place.sense.inward).ok();
     let face = round.as_ref().map(|round| {
         // Where it was picked while the face is still there, else inside the face.
         let query = Query::of(&round.target.body);
@@ -739,31 +833,23 @@ pub fn wrap_shown(st: &ModelState, link: &Link) -> Option<WrapShown> {
         (round.target.name.clone(), kept.unwrap_or(round.outward.0))
     });
     let anchor = place.anchor.as_deref();
-    let found = round.and_then(|round| {
-        let (placed, on) = anchor_place(st, body, anchor, &names, &round.surface).ok()?;
-        let of = on.unwrap_or_default();
-        match (anchor?, placed) {
-            (LinkSource::Vertex { .. }, Placed::At(at)) => Some(LinkSource::Vertex { body: of, at }),
-            (LinkSource::Edge { at, .. }, _) => {
-                let b = st.body(&of)?;
-                let edges = name_lookup::edges_called(b, names.edge.as_deref()?);
-                let near = edges.into_iter().filter_map(|edge| crate::kernel::edge_closest_point(&b.body, edge, *at).ok().flatten());
-                let at = near.min_by(|p, q| p.dist(*at).total_cmp(&q.dist(*at)))?;
-                Some(LinkSource::Edge { body: of, at })
-            }
-            (point, _) => Some(point.clone()),
-        }
-    });
+    // Without the face it is still there to keep, for the face picked next.
+    let fits = round.is_none_or(|round| anchor_place(st, body, anchor, &names, &round.surface).is_ok());
+    let found = anchor.filter(|_| fits).and_then(|anchor| anchor_now(st, body, anchor, &names));
     Some(WrapShown { face, anchor_lost: anchor.is_some() && found.is_none(), anchor: found })
 }
 
-/// Whether `now` is the pick `was`, made at the same point; it need not say the body.
-fn same_pick_of(now: Option<&LinkSource>, was: Option<&LinkSource>) -> bool {
+/// Whether a pick that says it is on `said` can be one on `is`: it need not say a body, and one that is
+/// not in the model any more, as it was joined to another since, says nothing.
+fn same_body(st: &ModelState, said: &str, is: &str) -> bool {
+    said.is_empty() || said == is || st.body(said).is_none()
+}
+
+/// Whether `now` is the pick `was`, made at the same point.
+fn same_pick_of(st: &ModelState, now: Option<&LinkSource>, was: Option<&LinkSource>) -> bool {
     match (now, was) {
         (Some(LinkSource::Vertex { body, at }), Some(LinkSource::Vertex { body: of, at: was }))
-        | (Some(LinkSource::Edge { body, at }), Some(LinkSource::Edge { body: of, at: was })) => {
-            same_spot(*at, *was) && (body.is_empty() || body == of)
-        }
+        | (Some(LinkSource::Edge { body, at }), Some(LinkSource::Edge { body: of, at: was })) => same_spot(*at, *was) && same_body(st, body, of),
         _ => now == was,
     }
 }
@@ -788,7 +874,8 @@ fn face_name(target: &ModelBody, face: usize) -> Result<(String, RoundFace<'_>)>
     )))
 }
 
-/// Finds the vertex or edge `anchor` by its point, and its name.
+/// Finds the vertex or edge `anchor` by its point, and its name: on a side made from several sketch lines
+/// by the line under the point, as every pick there is kept, where that name finds it.
 fn pick_anchor(st: &ModelState, body: &str, anchor: &mut LinkSource, surface: &Lies, names: &mut WrapNames) -> Result<()> {
     match anchor {
         LinkSource::SketchPoint { sketch, point } => {
@@ -798,9 +885,11 @@ fn pick_anchor(st: &ModelState, body: &str, anchor: &mut LinkSource, surface: &L
             let (b, vertex) = nearest(st, of, body, |b| naming::vertex_near(b, *at)).ok_or_else(|| nothing_at("corner", *at))?;
             let index = naming::vertex_name_index(b);
             let own = index.names.get(vertex).cloned().unwrap_or_default();
+            let picked = crate::merged_side_names::named_by_line_at(b, &own, *at);
             let faces: std::collections::BTreeSet<_> = index.incident.get(vertex).into_iter().flatten().collect();
             let finds = |name: &String| name_lookup::vertices_called(b, name) == [vertex];
-            let name = [crate::piece_names::strip_qualifiers(&own), own].into_iter().find(finds).filter(|_| faces.len() >= 3);
+            let mut written = [picked, own].into_iter().flat_map(|name| [crate::piece_names::strip_qualifiers(&name), name]);
+            let name = written.find(finds).filter(|_| faces.len() >= 3);
             names.vertex = Some(name.ok_or_else(|| {
                 DocError::Invalid(format!("this corner of `{}` can't be told from another one by its name: pick an edge or a sketch point", b.name))
             })?);
@@ -823,11 +912,13 @@ fn pick_anchor(st: &ModelState, body: &str, anchor: &mut LinkSource, surface: &L
                 )));
             }
             let own = naming::edge_name_index(b).names.get(edge).cloned().unwrap_or_default();
+            let picked = b.picked_edge_name(edge, *at).unwrap_or_default();
             let finds = |name: &String| {
                 let found = name_lookup::edges_called(b, name);
                 found.contains(&edge) && edges_place(b, &found, surface).is_some()
             };
-            let name = [crate::piece_names::strip_edge_piece(&own), crate::piece_names::strip_edge_number(&own).to_string()].into_iter().find(finds);
+            let written = |name: String| [crate::piece_names::strip_edge_piece(&name), crate::piece_names::strip_edge_number(&name).to_string()];
+            let name = [picked, own].into_iter().flat_map(written).find(finds);
             names.edge = Some(name.ok_or_else(|| {
                 DocError::Invalid(format!("this edge of `{}` can't be told from another one by its name: pick a corner or a sketch point", b.name))
             })?);
@@ -872,6 +963,14 @@ pub fn wrap_anchor_at(st: &ModelState, body: &str, at: Vec3, sketches: &[u64]) -
                 best = Some((d, LinkSource::SketchPoint { sketch: ss.feature, point: p.id.clone() }));
             }
         }
+        // A 3D point of it, as `sketch_point` reads one.
+        for w in &ss.sketch.wires {
+            let [spot] = w.pts[..] else { continue };
+            let d = spot.dist(at);
+            if d <= reach && best.as_ref().is_none_or(|(least, _)| d < *least) {
+                best = Some((d, LinkSource::SketchPoint { sketch: ss.feature, point: w.id.clone() }));
+            }
+        }
     }
     if let Some((_, point)) = best {
         return Ok(point);
@@ -909,10 +1008,12 @@ fn not_round() -> DocError {
     DocError::Invalid("a sketch wraps round a cylindrical or conical face, or a spline face with straight lines along it: those unroll without stretching, so pick one".into())
 }
 
+const CORNER: &str = "corner";
+
 /// What a wrap's place follows, in words.
 fn anchor_word(anchor: Option<&LinkSource>) -> &'static str {
     match anchor {
-        Some(LinkSource::Vertex { .. }) => "corner",
+        Some(LinkSource::Vertex { .. }) => CORNER,
         Some(LinkSource::Edge { .. }) => "edge",
         _ => "sketch point",
     }
@@ -921,9 +1022,14 @@ fn anchor_word(anchor: Option<&LinkSource>) -> &'static str {
 /// [`refusal`]; one of the place itself, given by a point (`anchor`), asks for another.
 fn refused(e: WrapRefused, which: impl Fn([usize; 2]) -> String, tip: &str, body: &str, anchor: Option<&str>) -> WrapFailed {
     if let (None, Some(anchor), DevelopRefused::Apex | DevelopRefused::NoDirection) = (e.curve, anchor, &e.why) {
-        let there = if matches!(e.why, DevelopRefused::Apex) { "at the cone's tip or past it" } else { "on the face's axis" };
+        let (there, corner, point) = if matches!(e.why, DevelopRefused::Apex) {
+            ("at the cone's tip or past it", WrapLoss::CornerPastTip, WrapLoss::PointPastTip)
+        } else {
+            ("on the face's axis", WrapLoss::CornerOnAxis, WrapLoss::PointOnAxis)
+        };
         return misplaced(
-            format!("the {anchor} the sketch wrapped round `{body}` is placed by is {there}"),
+            if anchor == CORNER { corner } else { point },
+            body,
             format!("the {anchor} to place the sketch by is {there}: pick another corner, edge or sketch point"),
         );
     }

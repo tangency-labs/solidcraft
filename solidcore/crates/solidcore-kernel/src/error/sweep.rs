@@ -729,6 +729,8 @@ impl core::fmt::Display for ProfileCurveStep {
 }
 
 impl core::fmt::Display for SweepFailure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match *self {
             Self::NullTarget => f.write_str("the sweep's targets name a null entity"),
@@ -1004,6 +1006,8 @@ impl core::fmt::Display for SweepFailure {
 impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for a sweep routine that fails with `failure`.
     #[must_use]
+    #[cold]
+    #[inline(never)]
     pub fn sweep(operation: &'static str, failure: SweepFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
@@ -1011,6 +1015,8 @@ impl crate::SolidError {
     /// A sweep failure that answers with `status` in place of its cause's default (rule 1:
     /// the site's status is kept).
     #[must_use]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn sweep_with_status(
         operation: &'static str,
         failure: SweepFailure,
@@ -1023,6 +1029,8 @@ impl crate::SolidError {
 
     /// A reviewed sweep defect ([`SweepFailure::Defect`]) with status [`SM_ERR`].
     #[must_use]
+    #[cold]
+    #[inline(never)]
     pub fn sweep_defect(operation: &'static str, why: &'static str) -> Self {
         Self::sweep(operation, SweepFailure::Defect { why })
     }
@@ -1031,6 +1039,8 @@ impl crate::SolidError {
     /// [`SM_ERR_NULL_POINTER`]: a link or result the kernel keeps is missing where upstream
     /// dereferences a `NULL` pointer.
     #[must_use]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn sweep_null_defect(operation: &'static str, why: &'static str) -> Self {
         Self::sweep_with_status(operation, SweepFailure::Defect { why }, SM_ERR_NULL_POINTER)
     }

@@ -33,7 +33,7 @@ pub(crate) fn isolating(app: &SolveApp) -> bool {
 }
 
 /// Something is selected that Isolate keeps: a placement, or a body or one of its faces, edges
-/// or vertices.
+/// or vertices; or welds, which the engine's selection does not hold (W64).
 pub(crate) fn can_isolate(app: &SolveApp) -> bool {
     use solidcraft_engine::Sel;
     // Select All's whole-body scope counts too.
@@ -43,6 +43,7 @@ pub(crate) fn can_isolate(app: &SolveApp) -> bool {
             Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => !body.is_empty(),
             _ => false,
         })
+        || crate::browser::can_isolate_picked_welds(app)
 }
 
 /// The page picks by a rule of its own, not the selection mode: an open sketch picks its own
@@ -178,6 +179,7 @@ struct ViewState {
     pick_mode: solidcraft_engine::PickMode,
     drag_scope: solidcraft_engine::schema::drag_scope::DragScope,
     visual_style: u8,
+    use_body_styles: bool,
     projection_locked: bool,
     perspective: bool,
     perspective_setting: bool,
@@ -232,6 +234,7 @@ impl ViewState {
             pick_mode: app.ui.pick_mode,
             drag_scope: app.ui.drag_scope,
             visual_style: app.ui.visual_style,
+            use_body_styles: app.ui.use_body_styles,
             projection_locked: projection_locked(app),
             perspective: app.perspective_view(),
             perspective_setting: app.ui.perspective,
@@ -343,6 +346,9 @@ fn find<'a>(node: &'a Node, id: &NodeId) -> Option<&'a Node> {
 fn run(app: &mut SolveApp, target: &ActionRef) {
     match target {
         ActionRef::Command { id, params } => {
+            if id.as_str() == "browser.isolate" && crate::browser::isolate_picked_welds(app) {
+                return;
+            }
             if let Err(error) = app.run(id, params.clone().unwrap_or_else(|| json!({})))
                 && matches!(id.as_str(), "browser.isolate" | "browser.unisolate" | "view.isolate_others")
             {
@@ -437,6 +443,9 @@ impl Module<SolveApp> for ViewNavigation {
         match (&target.kind, intent.act) {
             (NodeKind::Action(a), Act::Activate) if a.availability == Availability::Enabled => run(app, &a.action),
             (NodeKind::Value(ValueNode { ty: ValueType::Bool, .. }), Act::Set(ValueData::Bool(on))) => match target.id.as_str() {
+                "navigation/visual_style/body_styles" => {
+                    let _ = app.run("view.body_styles", json!({"enabled": on}));
+                }
                 "navigation/display/auto_ortho_faces" => app.ui.auto_ortho_faces = on,
                 "navigation/display/tool_cursor" => app.ui.tool_cursor = on,
                 "navigation/display/agent_cursor" => app.ui.agent_cursor.show = on,

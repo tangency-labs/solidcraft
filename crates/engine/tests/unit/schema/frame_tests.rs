@@ -641,7 +641,7 @@ fn profile_library_replies_match_the_output_schema() {
     matches(output_schema_for::<ProfileListResult>(), "frame.profile.list", &listed);
     assert_eq!(listed["kinds"], json!(frame::profile_kinds()));
     let families: Vec<&str> = listed["sizes"].as_array().into_iter().flatten().filter_map(|f| f["family"].as_str()).collect();
-    assert_eq!(families, ["RSC", "PFC", "RSA", "SHS", "RHS", "CHS"]);
+    assert_eq!(families, ["RSC", "PFC", "RSA", "UA", "SHS", "RHS", "CHS", "IPE", "HEA", "HEB", "HEM", "UPE", "UPN"]);
     let only = run("frame.profile.list", json!({"family": "CHS"}));
     matches(output_schema_for::<ProfileListResult>(), "frame.profile.list", &only);
     assert_eq!(only["sizes"].as_array().map(Vec::len), Some(1), "{only}");

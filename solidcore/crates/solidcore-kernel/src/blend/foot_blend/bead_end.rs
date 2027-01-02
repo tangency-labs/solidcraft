@@ -157,6 +157,32 @@ pub fn hole_loops(k: &Kernel, b: &mut Brep, face: FaceId) -> Result<Vec<LoopId>>
     )
 }
 
+/// Which of the edge uses `rims` of faces of `b` are convex all along, the material falling away
+/// from the face there ([`rim_falls_away`]): a toe past one hangs over a notch or past the part's
+/// end. Not one the material rises from somewhere (a wall, a boss: a bead would run into it), nor
+/// one not proved either way or not read. Read on an exact copy of `b`, which is left as it came
+/// in.
+///
+/// # Errors
+///
+/// Those of the copy; a cancelled reading.
+pub fn rims_fall_away(k: &Kernel, b: &mut Brep, rims: &[EdgeuseId]) -> Result<Vec<bool>> {
+    b.with_rollback_untouched(
+        |copy| {
+            let mut falls = Vec::with_capacity(rims.len());
+            for &eu in rims {
+                falls.push(match rim_falls_away(k, copy, eu) {
+                    Ok(falls) => falls == Some(true),
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(_) => false,
+                });
+            }
+            Ok(falls)
+        },
+        |_| false,
+    )
+}
+
 /// Whether rim edge use `eu` of a face is convex all along its interval, the material of its
 /// radial partner's face (the wall) falling away from the face: proved, not sampled, where one
 /// of the two faces is planar. Then [`side_along`](crate::query::tangent_edge::side_along) bounds
@@ -628,14 +654,14 @@ pub fn bead_pair(
             return Err(SolidError::invalid_input(
                 OP,
                 "a bead's two faces are two different faces of its edge",
-            ))
+            ));
         }
         (None, [(a, _), (b, _)]) => [*a, *b],
         (None, [_, _, _, ..]) => {
             return Err(SolidError::invalid_input(
                 OP,
                 "a bead on an edge between more than two faces names its two faces",
-            ))
+            ));
         }
         (None, _) => return Err(SolidError::invalid_input(OP, "an edge between two faces")),
     };

@@ -174,6 +174,15 @@ pub fn pitch_circle(centre_mm: Vec2, radius_mm: f64, holes: &[(Vec2, f64)], over
     Ok((halves, lines))
 }
 
+/// Starts [`pitch_circle`]'s radial `lines` at the circle's centre, their outer ends as they are.
+pub fn start_at(centre_mm: Vec2, lines: &mut [Seg2]) {
+    for line in lines {
+        if let Seg2::Line { a, .. } = line {
+            *a = centre_mm;
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "drawing_centre_mark_tests.rs"]
 mod tests;

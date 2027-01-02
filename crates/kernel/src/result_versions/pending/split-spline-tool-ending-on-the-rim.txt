@@ -1,1 +1,0 @@
-split: a spline tool face that ends exactly on the rim of what it cuts is not continued into another part of it (#42540)

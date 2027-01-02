@@ -120,7 +120,15 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
         let evaluated = if on_sheet {
             crate::cmd::features::typed_value(&s.doc, rhs, kind)?
         } else {
-            crate::cmd::features::typed_value(&s.doc, &s.doc.with_design_unit(rhs, kind), kind)?
+            let rhs = s.doc.with_design_unit(rhs, kind);
+            match kind {
+                // As its dimension will read it: `5/2` in an inch design is 2.5 in.
+                Kind::Length => {
+                    crate::cmd::features::typed(&rhs)?;
+                    solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), &rhs, kind)?
+                }
+                _ => crate::cmd::features::typed_value(&s.doc, &rhs, kind)?,
+            }
         };
         if role == "length" {
             overall_length = Some(evaluated);
@@ -332,7 +340,7 @@ fn solved_now(scratch: &Session, params: &Value) -> Option<crate::sketch::Sketch
     }
     let id = super::sketch_store::target(scratch, params, cmd).ok()?;
     let mut sketch = super::sketch_store::read(&scratch.doc, id).ok()?.clone();
-    super::solve_current(&mut sketch, &scratch.doc).ok()?;
+    super::solve_current(&mut sketch, &scratch.doc, super::measured_now(scratch).as_ref()).ok()?;
     Some(sketch)
 }
 
@@ -349,7 +357,7 @@ fn drawn_reversed(scratch: &Session, params: &Value, entities: &[Value]) -> bool
 fn solve_now(scratch: &Session, params: &Value) -> Option<SketchSolve> {
     let id = super::sketch_store::target(scratch, params, "sketch.draw.dimensioned").ok()?;
     let mut sketch = super::sketch_store::read(&scratch.doc, id).ok()?.clone();
-    let report = super::solve_current(&mut sketch, &scratch.doc).ok()?;
+    let report = super::solve_current(&mut sketch, &scratch.doc, super::measured_now(scratch).as_ref()).ok()?;
     Some(super::solve_info(&report))
 }
 

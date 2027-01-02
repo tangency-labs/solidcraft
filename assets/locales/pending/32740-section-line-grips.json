@@ -1,0 +1,92 @@
+{
+  "en": {
+    "diagnostic.cutting_line_half_turn": "a half section's cutting line must turn away from its arrows",
+    "diagnostic.cutting_line_legs": "every leg of an offset section must run the same way as its first one",
+    "diagnostic.cutting_line_no_other_view": "`show_cutting_line` is a section view's: no other view has a cutting line",
+    "diagnostic.cutting_line_none_to_line_up": "only a section view has a cutting line to line up",
+    "diagnostic.cutting_line_only_full_lines_up": "only a full section's straight cutting line can be lined up so far",
+    "ui.drawing_section.out_of_date": "The section is out of date. Its cutting line can be moved once the view is updated.",
+    "ui.drawing_section.refused": "Not kept: {why}",
+    "ui.drawing_section.too_short": "each part of the cutting line must be at least 0.5 mm long on the sheet"
+  },
+  "ar": {
+    "diagnostic.cutting_line_half_turn": "يجب أن ينعطف خط القطع في المقطع النصفي بعيدًا عن أسهمه",
+    "diagnostic.cutting_line_legs": "يجب أن تمتد كل أجزاء المقطع المتدرج في اتجاه جزئه الأول نفسه",
+    "diagnostic.cutting_line_no_other_view": "`show_cutting_line` خاص بمسقط المقطع: لا يوجد خط قطع في أي مسقط آخر",
+    "diagnostic.cutting_line_none_to_line_up": "مسقط المقطع وحده له خط قطع يمكن محاذاته",
+    "diagnostic.cutting_line_only_full_lines_up": "لا يمكن حتى الآن إلا محاذاة خط القطع المستقيم في المقطع الكامل",
+    "ui.drawing_section.out_of_date": "المقطع غير محدّث. يمكن تحريك خط القطع بعد تحديث المسقط.",
+    "ui.drawing_section.refused": "لن يُحفظ: {why}",
+    "ui.drawing_section.too_short": "يجب ألا يقل طول كل جزء من خط القطع عن 0.5 مم على الورقة"
+  },
+  "de": {
+    "diagnostic.cutting_line_half_turn": "die Schnittlinie eines Halbschnitts muss von ihren Pfeilen weg abknicken",
+    "diagnostic.cutting_line_legs": "alle Abschnitte eines Stufenschnitts müssen in dieselbe Richtung wie der erste verlaufen",
+    "diagnostic.cutting_line_no_other_view": "`show_cutting_line` gehört zu einer Schnittansicht: Keine andere Ansicht hat eine Schnittlinie",
+    "diagnostic.cutting_line_none_to_line_up": "nur eine Schnittansicht hat eine Schnittlinie zum Ausrichten",
+    "diagnostic.cutting_line_only_full_lines_up": "bisher lässt sich nur die gerade Schnittlinie eines Vollschnitts ausrichten",
+    "ui.drawing_section.out_of_date": "Der Schnitt ist nicht aktuell. Seine Schnittlinie lässt sich verschieben, sobald die Ansicht aktualisiert ist.",
+    "ui.drawing_section.refused": "Nicht übernommen: {why}",
+    "ui.drawing_section.too_short": "jeder Teil der Schnittlinie muss auf dem Blatt mindestens 0,5 mm lang sein"
+  },
+  "he": {
+    "diagnostic.cutting_line_half_turn": "קו החתך של חצי חתך חייב לפנות הרחק מהחצים שלו",
+    "diagnostic.cutting_line_legs": "כל הקטעים של חתך מדורג חייבים להימשך באותו כיוון כמו הקטע הראשון",
+    "diagnostic.cutting_line_no_other_view": "`show_cutting_line` שייך למבט חתך: לאף מבט אחר אין קו חיתוך",
+    "diagnostic.cutting_line_none_to_line_up": "רק למבט חתך יש קו חיתוך שאפשר ליישר",
+    "diagnostic.cutting_line_only_full_lines_up": "בינתיים אפשר ליישר רק את קו החיתוך הישר של חתך מלא",
+    "ui.drawing_section.out_of_date": "החתך אינו מעודכן. אפשר להזיז את קו החיתוך שלו לאחר עדכון המבט.",
+    "ui.drawing_section.refused": "לא יישמר: {why}",
+    "ui.drawing_section.too_short": "אורך כל חלק של קו החיתוך חייב להיות לפחות 0.5 מ״מ על הגיליון"
+  },
+  "ja": {
+    "diagnostic.cutting_line_half_turn": "半断面の切断線は、矢印と反対の側に曲がる必要があります",
+    "diagnostic.cutting_line_legs": "階段断面の各区間は、すべて最初の区間と同じ向きに進む必要があります",
+    "diagnostic.cutting_line_no_other_view": "`show_cutting_line` は断面図用です。他のビューには切断線がありません",
+    "diagnostic.cutting_line_none_to_line_up": "位置合わせできる切断線があるのは断面図だけです",
+    "diagnostic.cutting_line_only_full_lines_up": "現在、位置合わせできるのは全断面の直線の切断線だけです",
+    "ui.drawing_section.out_of_date": "断面図が最新ではありません。ビューが更新されると切断線を移動できます。",
+    "ui.drawing_section.refused": "保持されません: {why}",
+    "ui.drawing_section.too_short": "切断線の各部分は、シート上で 0.5 mm 以上の長さが必要です"
+  },
+  "ko": {
+    "diagnostic.cutting_line_half_turn": "반단면의 절단선은 화살표 반대쪽으로 꺾여야 합니다",
+    "diagnostic.cutting_line_legs": "계단 단면의 모든 구간은 첫 구간과 같은 방향으로 이어져야 합니다",
+    "diagnostic.cutting_line_no_other_view": "`show_cutting_line`은 단면도용입니다. 다른 뷰에는 절단선이 없습니다",
+    "diagnostic.cutting_line_none_to_line_up": "정렬할 절단선은 단면도에만 있습니다",
+    "diagnostic.cutting_line_only_full_lines_up": "지금은 온단면의 직선 절단선만 정렬할 수 있습니다",
+    "ui.drawing_section.out_of_date": "단면도가 최신 상태가 아닙니다. 뷰가 업데이트되면 절단선을 옮길 수 있습니다.",
+    "ui.drawing_section.refused": "유지되지 않음: {why}",
+    "ui.drawing_section.too_short": "절단선의 각 부분은 시트에서 0.5 mm 이상이어야 합니다"
+  },
+  "vi": {
+    "diagnostic.cutting_line_half_turn": "đường cắt của mặt cắt một nửa phải rẽ ra xa các mũi tên của nó",
+    "diagnostic.cutting_line_legs": "mọi đoạn của mặt cắt bậc phải chạy cùng chiều với đoạn đầu tiên",
+    "diagnostic.cutting_line_no_other_view": "`show_cutting_line` là của hình cắt: không hình chiếu nào khác có đường cắt",
+    "diagnostic.cutting_line_none_to_line_up": "chỉ hình cắt mới có đường cắt để căn chỉnh",
+    "diagnostic.cutting_line_only_full_lines_up": "hiện chỉ căn chỉnh được đường cắt thẳng của hình cắt toàn phần",
+    "ui.drawing_section.out_of_date": "Mặt cắt chưa được cập nhật. Có thể di chuyển đường cắt sau khi hình chiếu được cập nhật.",
+    "ui.drawing_section.refused": "Không được giữ: {why}",
+    "ui.drawing_section.too_short": "mỗi đoạn của đường cắt phải dài ít nhất 0,5 mm trên tờ"
+  },
+  "zh": {
+    "diagnostic.cutting_line_half_turn": "半剖的剖切线必须朝箭头的反方向转折",
+    "diagnostic.cutting_line_legs": "阶梯剖的各段都必须与第一段方向相同",
+    "diagnostic.cutting_line_no_other_view": "`show_cutting_line` 属于剖视图：其他视图没有剖切线",
+    "diagnostic.cutting_line_none_to_line_up": "只有剖视图才有可对齐的剖切线",
+    "diagnostic.cutting_line_only_full_lines_up": "目前只能对齐全剖视图的直线剖切线",
+    "ui.drawing_section.out_of_date": "剖视图不是最新的。视图更新后即可移动其剖切线。",
+    "ui.drawing_section.refused": "不会保留：{why}",
+    "ui.drawing_section.too_short": "剖切线的每一段在图纸上必须至少长 0.5 mm"
+  },
+  "hi": {
+    "diagnostic.cutting_line_half_turn": "अर्ध अनुभाग की कटान रेखा को अपने तीरों से दूर की ओर मुड़ना चाहिए",
+    "diagnostic.cutting_line_legs": "ऑफ़सेट अनुभाग के सभी खंडों को उसके पहले खंड की दिशा में ही चलना चाहिए",
+    "diagnostic.cutting_line_no_other_view": "`show_cutting_line` अनुभाग दृश्य का है: किसी अन्य दृश्य में कटान रेखा नहीं होती",
+    "diagnostic.cutting_line_none_to_line_up": "संरेखित करने योग्य कटान रेखा केवल अनुभाग दृश्य में होती है",
+    "diagnostic.cutting_line_only_full_lines_up": "अभी केवल पूर्ण अनुभाग की सीधी कटान रेखा संरेखित की जा सकती है",
+    "ui.drawing_section.out_of_date": "अनुभाग अद्यतन नहीं है। दृश्य अपडेट होने के बाद इसकी कटान रेखा खिसकाई जा सकती है।",
+    "ui.drawing_section.refused": "लागू नहीं होगा: {why}",
+    "ui.drawing_section.too_short": "शीट पर कटान रेखा का प्रत्येक भाग कम से कम 0.5 mm लंबा होना चाहिए"
+  }
+}

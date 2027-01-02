@@ -163,7 +163,7 @@ pub(crate) fn follows_moves(sk: &SurfaceSheet) -> bool {
 
 /// What `r` holds, none where it failed: the sheet is left as it was then. Only a stopped
 /// evaluation fails.
-fn unless_stopped<T>(r: Result<T>) -> Result<Option<T>> {
+pub(crate) fn unless_stopped<T>(r: Result<T>) -> Result<Option<T>> {
     let stopped =
         || solidcraft_kernel::stop_token().is_some_and(|t| t.is_cancelled()) || solidcraft_kernel::watch::cancelled() || crate::progress::cancelled();
     match r {

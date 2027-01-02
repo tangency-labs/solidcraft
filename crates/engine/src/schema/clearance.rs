@@ -231,8 +231,10 @@ pub struct Clearance {
     pub near: Vec<Reviewed<NearPair>>,
     /// The pairs that overlap or are closer than `clearance` but were declared intended, for the
     /// session (`inspect.interference`'s `exclude_pairs` with a reason) or saved in the design
-    /// (`assembly.intended_contact.add`): left out of `overlaps` and `near`. Absent when there are
-    /// none.
+    /// (`assembly.intended_contact.add`): left out of `overlaps` and `near`. Two cable bodies that
+    /// meet at the split their routes share are listed here as well, and in `near` or `unchecked`
+    /// too where they come near each other again away from it, or that cannot be told. Absent when
+    /// there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub intended: Vec<Reviewed<IntendedPair>>,
     /// The pairs of `overlaps` and `near` that are a threaded part in a tapped hole of its own
@@ -457,7 +459,8 @@ pub struct NearPair {
     /// For a contact: the volume they share, below `min_volume` (mm³).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overlap_mm3: Option<f64>,
-    /// `false` when measured on the meshes; absent when measured on the exact faces and edges.
+    /// `false` when measured on the meshes, or where the search for the nearest points ended while
+    /// the gap was still closing; absent when measured on the exact faces and edges.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exact: Option<bool>,
 }
@@ -481,8 +484,9 @@ pub struct Unchecked {
     /// could not be computed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub distance_mm: Option<f64>,
-    /// `false` when `distance_mm` was measured on the meshes; absent when measured on the exact
-    /// faces and edges or when `distance_mm` is absent.
+    /// `false` when `distance_mm` was measured on the meshes, or where the search for the nearest
+    /// points ended while the gap was still closing; absent when measured on the exact faces and
+    /// edges or when `distance_mm` is absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exact: Option<bool>,
 }

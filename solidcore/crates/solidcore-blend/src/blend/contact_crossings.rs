@@ -63,8 +63,7 @@ use crate::geom::object::ObjectRef;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
-use crate::query::api_queries::{face_normal_at_uv, face_reach_box};
-use crate::query::face::p1::linear_face_surface_box;
+use crate::query::api_queries::{face_normal_at_uv, whole_face_box};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::topology::{edge, Brep, EdgeId, FaceId, FaceuseId};
@@ -202,22 +201,6 @@ impl Side {
         }
         Ok(())
     }
-}
-
-/// A box no point of face `f` is outside: its reach box ([`face_reach_box`]), with the surface's
-/// own box where the surface is linear in one direction ([`linear_face_surface_box`]).
-///
-/// # Errors
-/// Those of the two boxes.
-fn whole_face_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Extent3d> {
-    let reach = face_reach_box(k, b, f)?;
-    Ok(match linear_face_surface_box(k, b, f)? {
-        Some(mut surface) => {
-            surface.expand_absolute(crate::geom::tol::ZONE_TOL_3D);
-            reach.union(&surface)
-        }
-        None => reach,
-    })
 }
 
 /// Takes from each side the faces the other reaches across fewer edges ([`Side::steps`]; its own
@@ -375,48 +358,52 @@ fn crossings_and_roll(
                 .zip(before.iter().zip(contacts.iter()))
                 .enumerate()
             {
-                if was.face == now.face {
-                    continue;
-                }
-                if !side
-                    .seams
-                    .iter()
-                    .any(|(_, fs)| fs.contains(&was.face) && fs.contains(&now.face))
-                {
-                    return Ok((None, rolled));
-                }
-                // the crossing: the last parameter whose contact is still on the earlier face
-                let (mut lo, mut hi) = (tp, t);
-                for _ in 0..BISECTIONS {
-                    let mid = 0.5 * (lo + hi);
-                    let Some(at) = ball(b, mid)? else {
-                        return Ok((None, rolled));
-                    };
-                    let on = at.get(rail).map(|c| c.face);
-                    if on == Some(was.face) {
-                        lo = mid;
-                    } else {
-                        hi = mid;
+                // the contact may cross more than one face between two stations, each at a seam
+                let (mut from, mut start) = (was.face, tp);
+                for _ in 0..side.faces.len() {
+                    if from == now.face {
+                        break;
                     }
+                    // the crossing: the last parameter whose contact is still on that face, and
+                    // the face it is on next
+                    let (mut lo, mut hi, mut next) = (start, t, now.face);
+                    for _ in 0..BISECTIONS {
+                        let mid = 0.5 * (lo + hi);
+                        let Some(at) = ball(b, mid)? else {
+                            return Ok((None, rolled));
+                        };
+                        match at.get(rail).map(|c| c.face) {
+                            Some(on) if on != from => (hi, next) = (mid, on),
+                            _ => lo = mid,
+                        }
+                    }
+                    // a face holds a contact up to the tolerance past its edge: the crossing is
+                    // where the contact is on the seam
+                    let shared: Vec<EdgeId> = side
+                        .seams
+                        .iter()
+                        .filter(|(_, fs)| fs.contains(&from) && fs.contains(&next))
+                        .map(|&(g, _)| g)
+                        .collect();
+                    if shared.is_empty() {
+                        return Ok((None, rolled));
+                    }
+                    let left = hi;
+                    if let Some(on) = crossing_on_seam(k, b, &ball, rail, &shared, (start, t))? {
+                        (lo, hi) = (on, on);
+                    }
+                    // the seam's turn where the contact crosses it, not only where the tangency
+                    // test samples it: the two faces' normals at the last contact on the earlier
+                    // face, within the Join's budget
+                    if !seam_within_budget_at(k, b, &ball, lo, rail, from, next, *budget_deg)? {
+                        return Ok((None, rolled));
+                    }
+                    out.push((0.5 * (lo + hi), from, next));
+                    (from, start) = (next, left);
                 }
-                // a face holds a contact up to the tolerance past its edge: the crossing is where
-                // the contact is on the seam
-                let shared: Vec<EdgeId> = side
-                    .seams
-                    .iter()
-                    .filter(|(_, fs)| fs.contains(&was.face) && fs.contains(&now.face))
-                    .map(|&(g, _)| g)
-                    .collect();
-                if let Some(on) = crossing_on_seam(k, b, &ball, rail, &shared, (tp, t))? {
-                    (lo, hi) = (on, on);
-                }
-                // the seam's turn where the contact crosses it, not only where the tangency
-                // test samples it: the two faces' normals at the last contact on the earlier
-                // face, within the Join's budget
-                if !seam_within_budget_at(k, b, &ball, lo, rail, was.face, now.face, *budget_deg)? {
+                if from != now.face {
                     return Ok((None, rolled));
                 }
-                out.push((0.5 * (lo + hi), was.face, now.face));
             }
         }
         previous = Some((t, contacts));
@@ -917,49 +904,65 @@ fn split_at_crossings(
     // whether the editor made any split: a crossing it took as the end vertex's own makes none
     let mut any_split = false;
     for (&e, ts) in edges.iter().zip(&found) {
-        let mut pieces = vec![e];
-        // split the last piece at each crossing in turn: it is the one holding the rest
-        for &t in ts {
-            let Some(&last) = pieces.last() else {
-                break;
-            };
-            let ivl = edge::interval(b, last)?;
-            if !(ivl.min() < t && t < ivl.max()) {
-                continue;
-            }
-            // the split edits the body: its editing state on for it, put back after
-            let editing = b.editing_enabled();
-            b.set_editing_enabled(true);
-            let split = crate::topology::brep::p3::with_kernel_callbacks(k, b, |k, b, env| {
-                let key_of = env.key_of;
-                let curve_ref = |e: EdgeId, kind: i64| ObjectRef {
-                    key: key_of(EntityRef::Edge(e)).key,
-                    type_code: kind,
-                };
-                crate::topology::brep::p9::make_vertex_split_edge(k, b, last, t, env, &curve_ref)
-            });
-            b.set_editing_enabled(editing);
-            let split = split?;
-            let (true, Some([a, c])) = (split.split, split.edges) else {
-                continue;
-            };
-            // the piece holding the lower parameters first
-            let (low, high) = if edge::interval(b, a)?.min() <= edge::interval(b, c)?.min() {
-                (a, c)
-            } else {
-                (c, a)
-            };
-            pieces.pop();
-            pieces.push(low);
-            pieces.push(high);
-            any_split = true;
-        }
+        let pieces = split_edge_at(k, b, e, ts)?;
+        any_split |= pieces.len() > 1;
         out.push(pieces);
     }
     Ok(any_split.then_some(SeamSplit {
         pieces: out,
         rolled_creases,
     }))
+}
+
+/// Edge `e` split at each of `ts` (ascending parameters of it), a vertex there and no geometry
+/// changed: its pieces in the order of its parameter. A parameter outside `e`'s interval, or one
+/// the editor takes as an end vertex's own, makes no split.
+///
+/// # Errors
+/// Those of the split.
+pub(crate) fn split_edge_at(
+    k: &mut Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    ts: &[f64],
+) -> Result<Vec<EdgeId>> {
+    let mut pieces = vec![e];
+    // split the last piece at each parameter in turn: it is the one holding the rest
+    for &t in ts {
+        let Some(&last) = pieces.last() else {
+            break;
+        };
+        let ivl = edge::interval(b, last)?;
+        if !(ivl.min() < t && t < ivl.max()) {
+            continue;
+        }
+        // the split edits the body: its editing state on for it, put back after
+        let editing = b.editing_enabled();
+        b.set_editing_enabled(true);
+        let split = crate::topology::brep::p3::with_kernel_callbacks(k, b, |k, b, env| {
+            let key_of = env.key_of;
+            let curve_ref = |e: EdgeId, kind: i64| ObjectRef {
+                key: key_of(EntityRef::Edge(e)).key,
+                type_code: kind,
+            };
+            crate::topology::brep::p9::make_vertex_split_edge(k, b, last, t, env, &curve_ref)
+        });
+        b.set_editing_enabled(editing);
+        let split = split?;
+        let (true, Some([a, c])) = (split.split, split.edges) else {
+            continue;
+        };
+        // the piece holding the lower parameters first
+        let (low, high) = if edge::interval(b, a)?.min() <= edge::interval(b, c)?.min() {
+            (a, c)
+        } else {
+            (c, a)
+        };
+        pieces.pop();
+        pieces.push(low);
+        pieces.push(high);
+    }
+    Ok(pieces)
 }
 
 /// The faces of `face`'s side of the round along `e`: `face`, the faces across its other edges
@@ -1349,7 +1352,7 @@ fn holds(k: &Kernel, b: &mut Brep, face: FaceId, foot: (Point3, Point2)) -> Resu
 
 /// The foot of `point` on `face`'s surface (its point and parameters) and the face's outward
 /// normal there; `None` where the drop fails.
-fn foot_on(
+pub(crate) fn foot_on(
     k: &Kernel,
     b: &Brep,
     face: FaceId,

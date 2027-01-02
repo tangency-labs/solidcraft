@@ -777,7 +777,7 @@ pub struct ChainRefusal {
 /// there are left with their own rounding). Each lies within
 /// `target` of its fold, what it was moved to meet its neighbours included. A curve with no length is
 /// left out, and its neighbours meet over it; no curve comes back where none has a length. Drawn ends
-/// less than a third of `target` apart always meet within it.
+/// less than a quarter of `target` apart always meet within it.
 ///
 /// # Errors
 /// [`ChainRefusal`]: the first curve that [`fold_curve`] refuses, or `NotCertified` for the first one
@@ -825,8 +825,7 @@ pub fn fold_chain(
     }
     for ((folded, by), (i, _)) in made.iter_mut().zip(moved).zip(&drawn) {
         folded.bound = (folded.bound + by) * (1.0 + ROUNDING);
-        // The drawn ends can be apart, and so can two ways to one point of a wall that unrolls only
-        // within its rounding.
+        // The drawn ends can be too far apart to meet within the target.
         if !(folded.bound <= target) {
             let (bound, t) = (folded.bound, folded.span);
             let why = DevelopFailure::NotCertified { t, bound, target };
@@ -1328,6 +1327,15 @@ impl Follow<'_> {
         let bound = (remainder + points + ends + self.rounding) * (1.0 + ROUNDING);
         if !(bound <= self.target) {
             return Err(Halve::Over(bound));
+        }
+        // A curve of more smooth pieces than the budget needs no halving to pass it.
+        if self.made.len() >= MAX_PIECES {
+            // `piece` is out of pieces too, so it refuses with this.
+            return Err(Halve::Unclear(DevelopFailure::NotCertified {
+                t: [t0, t1],
+                bound,
+                target: self.target,
+            }));
         }
         self.bound = self.bound.max(bound);
         let ([lo, hi], [a, b]) = (self.u, reached(&start, &end, h));

@@ -5,7 +5,7 @@ description: "Use when changing geometry, the kernel or solidcore, or any test o
 
 # Kernel rules
 
-The kernel is `solidcore/`. Where code goes is in `.agents/skills/solidcraft-layers/SKILL.md`; these are the rules for changing it.
+The kernel is `solidcore/`. Big new kernel features go in scx (CONTRIBUTING.md). Where code goes is in `.agents/skills/solidcraft-layers/SKILL.md`; these are the rules for changing it.
 
 ## One implementation
 - Every kernel job (an intersection, a fit, a mesh, a STEP reader, a blend) has exactly one implementation, in solidcore. Two implementations of one job is a bug. One feature's math (a cam profile, a flat pattern, shaft spline teeth) is not a kernel job: it goes in a SolidCraft feature crate and calls the kernel through `kernel-api` (`.agents/skills/solidcraft-layers/SKILL.md`).
