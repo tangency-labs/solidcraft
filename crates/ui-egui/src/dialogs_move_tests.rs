@@ -992,25 +992,32 @@ fn a_body_moves_after_a_turn_by_a_number_beside_a_parameter_as_shown() {
 
 /// An edited turn's saved point is read as the model reads it: in an inch design with `w` at 1/8 in,
 /// one through `w + 1/8` turns about 6.35 mm in the window too, and one through `w - 1/8` is about the
-/// origin, which Rotate leaves blank.
+/// origin. Rotate, where a turn about a tilted axis opens, leaves that one blank. Free Move, where one
+/// about Z opens, shows it.
 #[test]
 fn an_edited_turns_saved_point_is_in_the_designs_unit() {
     for (x, mm) in [("w + 1/8", 6.35), ("w - 1/8", 0.0)] {
-        let mut s = solidcraft_engine_app::session();
-        s.execute("solid.box", &json!({"length":20,"width":20,"height":20})).unwrap();
-        s.execute("document.units", &json!({"units":"in"})).unwrap();
-        s.execute("parameters.add", &json!({"name":"w","expression":"1/8"})).unwrap();
-        let turn = json!({"bodies": ["Body1"], "origin": [x, 0, 0], "axis": [0, 0.6, 0.8], "angle": "90 deg"});
-        let id = s.execute("solid.move", &turn).unwrap()["feature"].as_u64().unwrap();
-        let mut app = SolveApp::new(s, Services::default());
-        let d = crate::dialogs::for_feature(&app, id, None).unwrap();
-        let pivot: [f64; 3] = serde_json::from_value(d.extra["pivot"].clone()).unwrap();
-        near(pivot.into(), Vec3::X * mm);
-        assert_eq!(d.extra.contains_key("pivot_x"), mm != 0.0, "{x}: a turn about the origin shows no pivot");
-        if mm != 0.0 {
-            near(rotate_pivot(&app, &d).unwrap().unwrap().0, Vec3::X * mm);
+        for (axis, free) in [([0.0, 0.6, 0.8], false), ([0.0, 0.0, 1.0], true)] {
+            let mut s = solidcraft_engine_app::session();
+            s.execute("solid.box", &json!({"length":20,"width":20,"height":20})).unwrap();
+            s.execute("document.units", &json!({"units":"in"})).unwrap();
+            s.execute("parameters.add", &json!({"name":"w","expression":"1/8"})).unwrap();
+            let turn = json!({"bodies": ["Body1"], "origin": [x, 0, 0], "axis": axis, "angle": "90 deg"});
+            let id = s.execute("solid.move", &turn).unwrap()["feature"].as_u64().unwrap();
+            let mut app = SolveApp::new(s, Services::default());
+            let d = crate::dialogs::for_feature(&app, id, None).unwrap();
+            assert_eq!(matches!(d.kind, Kind::Move { mode: FREE, .. }), free, "{x} about {axis:?}");
+            if free {
+                let pivot: [f64; 3] = serde_json::from_value(d.extra["pivot"].clone()).unwrap();
+                near(pivot.into(), Vec3::X * mm);
+            }
+            let shown = free || mm != 0.0;
+            assert_eq!(d.extra.contains_key("pivot_x"), shown, "{x} about {axis:?}");
+            if shown {
+                near(rotate_pivot(&app, &d).unwrap().unwrap().0, Vec3::X * mm);
+            }
+            assert_shown_where_ok_puts_it(&mut app, &d);
         }
-        assert_shown_where_ok_puts_it(&mut app, &d);
     }
 }
 
