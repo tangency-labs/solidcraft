@@ -900,6 +900,7 @@ fn a_patterned_copy_and_a_part_jointed_to_it_follow_in_a_joint_drags_frames() {
             joints: None,
             path: Vec::new(),
             scope: Default::default(),
+            along: None,
         };
         let mut pose = (*s.doc).clone();
         let mut carry = solidcraft_doc::joints::FrameCarry::default();
