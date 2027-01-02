@@ -18,7 +18,7 @@
 //! `Assembled::reads`), never per frame.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use solidcore_record::Vec2;
 use solidcraft_doc::bom::{self, Tree};
@@ -46,6 +46,7 @@ pub(crate) struct Placed {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct OnPaper {
     pub group: Group,
+    /// One entry per face, carrying the glyphs from all the cells that used it.
     pub fonts: Vec<Font>,
     pub why: Option<String>,
 }
@@ -114,8 +115,22 @@ impl Placed {
     /// word (a line is a word or words it measured) and refuses a table while any is.
     pub(crate) fn paper(&self, object: u64, kind: ObjectKind, cap_mm: f64, lettering: &PaperFonts) -> OnPaper {
         let mut out = OnPaper { group: self.layout.paper(object, kind), fonts: Vec::new(), why: None };
-        let mut unset: Vec<String> = Vec::new();
-        for cell in std::iter::once(&self.layout.heading).chain(&self.layout.rows).flat_map(|row| &row.cells) {
+        let mut first = None;
+        let mut more = 0usize;
+        let cells = std::iter::once(&self.layout.heading).chain(&self.layout.rows).flat_map(|row| &row.cells);
+        // Complete the cache before borrowing the face records. This also supports a caller
+        // setting the layout at another cap height. Do not reserve for blank or refused lines.
+        let mut count = 0;
+        for line in cells.clone().flat_map(|cell| &cell.lines) {
+            self.words.read(lettering, &line.text, cap_mm, |word| {
+                count += usize::from(matches!(word, Outcome::Set(_)));
+            });
+        }
+        out.group.items.reserve_exact(count);
+        let measured = self.words.measured.borrow();
+        let at_size = measured.get(&cap_mm.to_bits());
+        let mut faces = BTreeMap::new();
+        for cell in cells {
             // The anchor is the line's left, middle or right as its column aligns; a word is measured
             // from its left, with the width the layout used, so it is shaped once for both.
             let along = match cell.align {
@@ -124,39 +139,55 @@ impl Placed {
                 HAlign::Right => 1.0,
             };
             for line in &cell.lines {
-                let set = self.words.read(lettering, &line.text, cap_mm, |measured| match measured {
-                    Outcome::Set(lines) => match lines.set(line.at - Vec2::new(widest(lines) * along, 0.0), 0.0) {
-                        Ok(set) => Outcome::Set(set),
-                        Err(e) => Outcome::Refused(e.to_string()),
-                    },
-                    Outcome::Pending => Outcome::Pending,
-                    Outcome::Refused(why) => Outcome::Refused(why.clone()),
-                });
-                match set {
-                    Outcome::Set(Some((runs, fonts))) => {
-                        out.group.items.extend(runs.into_iter().map(Item::Text));
-                        out.fonts.extend(fonts);
+                let mut refused = |why: &str| {
+                    if first.is_none() {
+                        first = Some(format!("`{}`: {why}", line.text));
+                    } else {
+                        more += 1;
                     }
-                    // Never pending here ([`place`]): nothing to set.
-                    Outcome::Set(None) | Outcome::Pending => {}
-                    Outcome::Refused(why) => unset.push(format!("`{}`: {why}", line.text)),
+                };
+                let Some(measured) = at_size.and_then(|words| words.get(&line.text)) else { continue };
+                match measured {
+                    Outcome::Set(lines) => {
+                        let origin = line.at - Vec2::new(widest(lines) * along, 0.0);
+                        match lines.set_borrowing_fonts(origin, 0.0) {
+                            Ok(Some((runs, fonts))) => {
+                                out.group.items.extend(runs.into_iter().map(Item::Text));
+                                for font in fonts {
+                                    // Match Scene::add_fonts exactly: first face, last value per glyph.
+                                    let (_, glyphs) = faces.entry(font.id).or_insert_with(|| (font, BTreeMap::new()));
+                                    glyphs.extend(font.glyphs.iter());
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => refused(&e.to_string()),
+                        }
+                    }
+                    Outcome::Pending => {}
+                    Outcome::Refused(why) => refused(why),
                 }
             }
         }
-        if let Some(first) = unset.first() {
-            let more = if unset.len() > 1 { format!(" (and {} more)", unset.len() - 1) } else { String::new() };
+        out.fonts = faces
+            .into_values()
+            .map(|(first, glyphs)| Font { glyphs: glyphs.into_iter().map(|(&id, glyph)| (id, glyph.clone())).collect(), ..first.clone() })
+            .collect();
+        if let Some(first) = first {
+            let more = if more > 0 { format!(" (and {more} more)") } else { String::new() };
             out.why = Some(format!("the drawing's fonts can't set {first}{more}"));
         }
         out
     }
 }
 
+type Measurements = HashMap<String, Outcome<PaperLines>>;
+
 /// A table's words, each measured once in the drawing's lettering, left-aligned: a table repeats its
 /// words, and a word costs a font lookup. One whose font is still being looked for makes the table
 /// pending.
 #[derive(Default)]
 struct Words {
-    measured: RefCell<HashMap<(String, u64), Outcome<PaperLines>>>,
+    measured: RefCell<HashMap<u64, Measurements>>,
     pending: std::cell::Cell<bool>,
 }
 
@@ -164,9 +195,12 @@ impl Words {
     /// What `read` makes of `text` measured at `cap_mm` in `lettering`, measured on its first read.
     fn read<T>(&self, lettering: &PaperFonts, text: &str, cap_mm: f64, read: impl FnOnce(&Outcome<PaperLines>) -> T) -> T {
         let mut measured = self.measured.borrow_mut();
-        let outcome = measured
-            .entry((text.to_string(), cap_mm.to_bits()))
-            .or_insert_with(|| Outcome::from(lettering.lines(text, cap_mm, None, &TextStyle::default())));
+        let at_size = measured.entry(cap_mm.to_bits()).or_default();
+        // A hit, including a line being placed, needs only the borrowed text.
+        if let Some(outcome) = at_size.get(text) {
+            return read(outcome);
+        }
+        let outcome = at_size.entry(text.to_owned()).or_insert_with(|| Outcome::from(lettering.lines(text, cap_mm, None, &TextStyle::default())));
         if matches!(outcome, Outcome::Pending) {
             self.pending.set(true);
         }

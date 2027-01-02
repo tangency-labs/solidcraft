@@ -483,6 +483,12 @@ impl PaperLines {
     /// (each once, in order of id, holding the glyphs its runs place); None when they set no glyph
     /// (empty lines only).
     pub fn set(&self, at: Vec2, angle: f64) -> Result<Option<(Vec<TextRun>, Vec<Font>)>> {
+        Ok(self.set_borrowing_fonts(at, angle)?.map(|(runs, fonts)| (runs, fonts.to_vec())))
+    }
+
+    /// Like [Self::set], borrowing the fonts so a caller placing many words can
+    /// collect their glyphs before copying any outlines.
+    pub fn set_borrowing_fonts(&self, at: Vec2, angle: f64) -> Result<Option<(Vec<TextRun>, &[Font])>> {
         if !(angle.is_finite() && at.is_finite()) {
             return Err(SketchError::Invalid("the text's place and angle must be finite".into()));
         }
@@ -495,7 +501,7 @@ impl PaperLines {
             angle,
             ..run.clone()
         };
-        Ok(Some((self.runs.iter().map(place).collect(), self.fonts.clone())))
+        Ok(Some((self.runs.iter().map(place).collect(), &self.fonts)))
     }
 }
 
