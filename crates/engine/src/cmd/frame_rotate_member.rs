@@ -94,7 +94,7 @@ pub fn lines_to_touch(s: &Session, member: &end_cap::Member, lines: &[Value]) ->
     lines
         .iter()
         .map(|line| {
-            let geo = super::construct::geo(s, Some(line), cmd, "line_1").map_err(|_| line_err())?;
+            let geo = super::construct::pick_ref(s, Some(line), cmd, "line_1").map_err(|_| line_err())?;
             let (p, d) = solidcraft_doc::construct::straight_line(&placed, &vals, &world, &geo).map_err(|_| line_err())?;
             Ok((solidcraft_doc::apply_point(&home, p), solidcraft_doc::apply_vector(&home, d)))
         })

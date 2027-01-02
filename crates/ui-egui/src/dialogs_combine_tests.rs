@@ -1,6 +1,7 @@
 use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::Sel;
+use solidcraft_engine::geom::prelude::*;
 
 use super::*;
 use crate::Services;
@@ -25,7 +26,7 @@ fn face(app: &SolveApp, p: Vec3) -> Sel {
         let m = b.mesh();
         for (t, f) in m.triangles.iter().zip(&m.tri_face) {
             let Some([a, bb, c]) = m.tri(t) else { continue };
-            let d = crate::preview::point_triangle_dist(p, a, bb, c);
+            let d = cad_geom::simplify::closest_on_triangle(p, a, bb, c).dist(p);
             if best.as_ref().is_none_or(|(bd, _)| d < *bd) {
                 best = Some((d, Sel::Face { body: b.name.clone(), index: *f as usize, point: p }));
             }
@@ -233,6 +234,52 @@ fn undo_takes_back_the_last_body_picked_before_the_design() {
     key(&mut h, "Z");
     assert_eq!(h.app.session.undo.len(), depth);
     key(&mut h, "Z");
+    assert_eq!(h.app.session.undo.len(), depth - 1, "no pick left: the design's Undo, as before");
+}
+
+/// The toolbar's Undo and Redo, and a menu's, undid the design under the open window and left the
+/// picks, where Ctrl+Z takes back the last pick first.
+#[test]
+fn the_undo_button_takes_back_the_last_body_picked_before_the_design() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    for (name, corner, size) in [("Plate", [0, 0, 0], [40, 40, 10]), ("PegA", [5, 5, 10], [10, 10, 10]), ("PegB", [25, 25, 10], [10, 10, 10])] {
+        let box_ = json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "body_name": name});
+        h.app.run("solid.box", box_).unwrap();
+    }
+    h.call("ui.view", json!({"view": "iso"}));
+    h.app.fit_view();
+    h.settle();
+    let depth = h.app.session.undo.len();
+    h.step(&json!({"start": "solid.combine"})).unwrap();
+    for at in [[20, 20, 10], [10, 5, 15], [30, 25, 15]] {
+        h.step(&json!({"click": {"world": at}})).unwrap();
+        h.frames(2);
+    }
+    let picks = |h: &crate::scenario::Harness| h.app.dialog.as_ref().map(|d| d.inputs.iter().map(|i| i.items.len()).collect::<Vec<_>>());
+    let click = |h: &mut crate::scenario::Harness, handle: &str| {
+        h.step(&json!({"click": {"handle": handle}})).unwrap();
+        h.frames(4);
+    };
+    assert_eq!(picks(&h), Some(vec![1, 2]));
+    click(&mut h, "titlebar:undo");
+    assert_eq!(picks(&h), Some(vec![1, 1]), "the last pick goes");
+    assert_eq!(h.app.session.undo.len(), depth, "the design is left as it was");
+    click(&mut h, "titlebar:redo");
+    assert_eq!(picks(&h), Some(vec![1, 2]), "Redo picks it again");
+    // A menu's Undo, as the marking menu starts it.
+    h.app.start("edit.undo");
+    assert_eq!(picks(&h), Some(vec![1, 1]));
+    h.app.start("edit.redo");
+    assert_eq!(picks(&h), Some(vec![1, 2]));
+    assert_eq!(h.app.session.undo.len(), depth);
+    for _ in 0..3 {
+        click(&mut h, "titlebar:undo");
+    }
+    assert_eq!(picks(&h), Some(vec![0, 0]));
+    assert_eq!(h.app.session.undo.len(), depth);
+    click(&mut h, "titlebar:undo");
     assert_eq!(h.app.session.undo.len(), depth - 1, "no pick left: the design's Undo, as before");
 }
 

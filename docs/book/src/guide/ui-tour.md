@@ -12,7 +12,9 @@ need it. It takes about five minutes.
 1. **Title bar**: the File menu, undo and redo, and a tab for each open design.
 2. **Toolbar**: the commands, grouped into tabs such as Model and Sketch.
 3. **Browser**: everything in your design as a tree; the eye on a row shows or hides it.
-4. **Viewport**: the model. Click to select; right-click for a menu.
+4. **Viewport**: the model. Click to select; right-click for a menu. On a face, an edge or a
+   body the everyday commands come first, and the others are under **Select**, **Modify**,
+   **Inspect**, **Find in** and **Export**.
 5. **Axis view**: which way the model faces; click an axis tip to look along it.
 6. **Navigation bar**: buttons for the view, among them Home and the View menu.
 7. **Timeline** (History): every step of the design, in order.

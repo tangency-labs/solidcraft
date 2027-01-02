@@ -1,1 +1,0 @@
-split: a plane section of a cone gets its exact curve on the cone instead of a fitted one where the body check takes that curve, and starts on the seam where it starts within the tolerances of it (#34987)

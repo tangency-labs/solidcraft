@@ -1,1 +1,0 @@
-offset: Transform Face on a flat face moved straight out takes the fillets in its inside corners along, where they stayed in a pit as deep as the move (#37981)

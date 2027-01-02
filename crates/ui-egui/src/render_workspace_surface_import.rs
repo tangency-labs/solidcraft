@@ -143,8 +143,7 @@ fn begin(app: &mut SolveApp, view: &mut super::View, ctx: &egui::Context) -> Res
             snapshot: patch(app)?,
         };
         let repaint = ctx.clone();
-        std::thread::Builder::new()
-            .name("surface import".into())
+        solidcraft_engine::kernel::kernel_thread("surface import")
             .spawn(move || {
                 let _permit = permit;
                 let result = session.compute_commands(&commands, None).map_err(|e| e.to_string());

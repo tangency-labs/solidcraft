@@ -40,7 +40,12 @@ pub struct Progress {
     partial: std::sync::Mutex<(Option<Partial>, Option<web_time::Instant>)>,
     /// Over the kernel work of the watched evaluation ([`watch`]): stopped on Cancel.
     stop: solidcraft_kernel::Stop,
+    /// What the kernels at work asked to be told of a Cancel by (`Watch::on_cancel`).
+    on_cancel: std::sync::Mutex<Vec<std::sync::Weak<CancelHook>>>,
 }
+
+/// What a kernel runs when the work is cancelled.
+type CancelHook = dyn Fn() + Send + Sync;
 
 /// The model as far as an evaluation has built it, placed in the world as the design places it.
 #[derive(Clone, Debug)]
@@ -69,6 +74,7 @@ impl Default for Progress {
             partial_wanted: AtomicBool::new(false),
             partial: std::sync::Mutex::new((None, None)),
             stop: solidcraft_kernel::Stop::new(),
+            on_cancel: std::sync::Mutex::new(Vec::new()),
         }
     }
 }
@@ -80,6 +86,11 @@ impl Progress {
     pub fn cancel(&self) {
         if self.state.compare_exchange(RUNNING, CANCELLED, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
             self.stop.stop();
+            // Run outside the lock: a hook may end work that sets another.
+            let hooks = self.on_cancel.lock().map(|mut hooks| std::mem::take(&mut *hooks)).unwrap_or_default();
+            for hook in hooks.iter().filter_map(std::sync::Weak::upgrade) {
+                hook();
+            }
         }
     }
     pub fn is_cancelled(&self) -> bool {
@@ -167,6 +178,21 @@ struct KernelWatch(Arc<Progress>);
 impl solidcraft_kernel::watch::Watch for KernelWatch {
     fn cancelled(&self) -> bool {
         self.0.is_cancelled()
+    }
+    fn on_cancel(&self, hook: &Arc<CancelHook>) {
+        // Asked under the lock `cancel` takes the hooks under, after it marked the work cancelled:
+        // the hook is either taken there or run here, never both and never neither.
+        let cancelled = self.0.on_cancel.lock().map_or(true, |mut hooks| {
+            let cancelled = self.0.is_cancelled();
+            if !cancelled {
+                hooks.retain(|hook| hook.strong_count() > 0);
+                hooks.push(Arc::downgrade(hook));
+            }
+            cancelled
+        });
+        if cancelled && self.0.is_cancelled() {
+            hook();
+        }
     }
     fn begin_commit(&self) -> bool {
         matches!(self.0.state.compare_exchange(RUNNING, COMMITTING, Ordering::Relaxed, Ordering::Relaxed), Ok(_) | Err(COMMITTING))
@@ -379,6 +405,30 @@ mod tests {
         progress.next_save();
         assert!(progress.is_cancelled());
         assert!(!watcher.begin_commit());
+    }
+
+    /// A kernel that asked to be told of a Cancel is told once, also when it asks after it. One
+    /// whose call has ended is not.
+    #[test]
+    fn a_cancel_runs_each_kernels_hook_once() {
+        let progress = Arc::new(Progress::default());
+        let hook = |told: &Arc<AtomicUsize>| -> Arc<CancelHook> {
+            let told = told.clone();
+            Arc::new(move || _ = told.fetch_add(1, Ordering::Relaxed))
+        };
+        let told: [Arc<AtomicUsize>; 3] = Default::default();
+        let [during, ended, after] = [&told[0], &told[1], &told[2]].map(hook);
+        let watcher = KernelWatch(progress.clone());
+        watcher.on_cancel(&during);
+        watcher.on_cancel(&ended);
+        drop(ended);
+        let counts = || told.each_ref().map(|t| t.load(Ordering::Relaxed));
+        assert_eq!(counts(), [0, 0, 0]);
+        progress.cancel();
+        assert_eq!(counts(), [1, 0, 0]);
+        watcher.on_cancel(&after);
+        progress.cancel();
+        assert_eq!(counts(), [1, 0, 1]);
     }
 
     #[test]

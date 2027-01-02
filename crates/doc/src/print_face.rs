@@ -20,8 +20,8 @@ pub struct PrintFace {
 }
 
 impl Document {
-    /// The target that marks flat face `index` of `body` as its print face.
-    pub fn print_face_target(&self, body: &ModelBody, index: usize) -> Result<ConfigFaceTarget> {
+    /// The target that marks flat face `index` of `body`, a body of `state`, as its print face.
+    pub fn print_face_target(&self, state: &ModelState, body: &ModelBody, index: usize) -> Result<ConfigFaceTarget> {
         if body.body.is_mesh() {
             return Err(DocError::Invalid("not supported yet: a print face on a mesh body".into()));
         }
@@ -29,7 +29,7 @@ impl Document {
             return Err(DocError::Invalid("only a flat face can be the print face".into()));
         }
         // The sketch-on-a-face wording ("choose a fixed plane") offers what a print face has not.
-        self.flat_face_target(body, index).map_err(|_| {
+        crate::merged_side_names::target_on_a_line(self, state, body, index).map_err(|_| {
             DocError::Invalid(
                 "this face can't be the print face: the body's history no longer tells it apart from its other faces (as after a shell of a shell body); pick a face of another body, or edit the feature that reshaped it".into(),
             )
@@ -59,7 +59,7 @@ impl Document {
                 .iter()
                 .position(|n| crate::naming::strip_piece(without_last_instance(n)) == name)
                 .ok_or_else(|| DocError::Unknown(format!("the copy has no face `{name}`")))?;
-            self.print_face_target(copy, index)
+            self.print_face_target(state, copy, index)
         };
         Some(found())
     }

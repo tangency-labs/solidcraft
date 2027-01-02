@@ -76,12 +76,12 @@ solidcraft-feature-contact = { workspace = true }
 solidcraft-feature-fabrication = { workspace = true }
 solidcraft-feature-frames = { workspace = true }
 solidcraft-feature-holes = { workspace = true }
-solidcraft-feature-shaft-spline = { workspace = true }
 solidcraft-feature-weld = { workspace = true }
 solidcraft-feature-mesh-fit = { workspace = true }
 solidcraft-feature-plastic = { workspace = true }
 solidcraft-feature-drawing = { workspace = true }
 solidcraft-feature-route = { workspace = true }
+solidcraft-feature-tolerance = { workspace = true }
 craft-plugin = { workspace = true }
 solidcraft-viewport = { workspace = true }
 # The printed look of an inserted circuit board (src/cmd/board_layers.rs): its layers drawn
@@ -125,7 +125,6 @@ toml = { workspace = true }
 craft-script = { workspace = true }
 schemars = { workspace = true }
 semver = { workspace = true }
-serde_path_to_error = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
 web-time = { workspace = true }
@@ -133,9 +132,12 @@ web-time = { workspace = true }
 [build-dependencies]
 # Packs those texts (package_inputs.rs), as ui-egui's build script packs the message catalogs.
 flate2 = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 solidcraft-weld-curved = { workspace = true }
+# A kernel that is not solidcore, for tests of a design that runs on one of its own.
+solidcraft-kernel-probe = { workspace = true }
 # CpuClock: a test that bounds how long work takes counts the thread's CPU time, which a busy
 # machine doesn't stretch.
 solidcraft-testkit = { workspace = true }
@@ -162,6 +164,8 @@ quick-xml = { workspace = true }
 zip = { workspace = true }
 # A temporary folder per test, removed when the test ends, a failure included.
 tempfile = { workspace = true }
+# Test-only parity reference for `schema::path_de` and `tests/unit/schema/save_tests.rs`.
+serde_path_to_error = { workspace = true }
 
 [[example]]
 name = "render_resource_workflow"

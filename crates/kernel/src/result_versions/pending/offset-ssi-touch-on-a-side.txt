@@ -1,1 +1,0 @@
-offset: an intersection's trace ends where the curve touches the side of a surface, not at the crossing a hair beside it (#38770)

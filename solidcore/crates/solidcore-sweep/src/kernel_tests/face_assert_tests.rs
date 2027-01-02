@@ -1,6 +1,7 @@
 //! The tests of `topology::face::assert_tests` that build sweeps: they run above it, in `solidcore-sweep`.
 
 use crate::curve::curve::Curve;
+use crate::error::ignored;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::solution_array::SolutionType;
 use crate::geom::tol::xsect_tol_3d_from_zones;
@@ -16,7 +17,6 @@ use crate::topology::face::assert_tests::assert_test_face38_counted;
 use crate::topology::face::assert_tests::find_coincident_verts;
 use crate::topology::face::assert_tests::has_coincident_edges;
 use crate::topology::face::assert_tests::has_coincident_vertices;
-use crate::topology::face::assert_tests::ignored_assert_result;
 use crate::topology::face::assert_tests::uv_curve;
 use crate::topology::face::assert_tests::CoincidentEdges;
 use crate::topology::face::assert_tests::CoincidentVertices;
@@ -286,7 +286,7 @@ fn all_pairs_face38(k: &Kernel, b: &mut Brep, f: FaceId) -> (bool, usize) {
                     };
                     let i2 = c2.natural_interval();
                     count += 1;
-                    let found = ignored_assert_result(c1.global_curve_intersect::<CurveHandle>(
+                    let found = ignored(c1.global_curve_intersect::<CurveHandle>(
                         k,
                         &i1,
                         &c2,

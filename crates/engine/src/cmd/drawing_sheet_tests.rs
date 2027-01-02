@@ -444,7 +444,10 @@ fn a_sheets_title_block_by_command() {
     // The built-in block comes back by name.
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 2", "title_block": "built-in"}));
     assert_eq!(sheets(&s)[1].title_block, Some(solidcraft_geom::title_block::default_block()));
-    // So does the older, compact one (#20126).
+    // So do the ISO 7200 one (#22084) and the older, compact one (#20126).
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 2", "title_block": "iso-7200"}));
+    assert_eq!(sheets(&s)[1].title_block, Some(solidcraft_geom::title_block::iso_7200_block()));
+    unchanged(&mut s, json!({"sheet": "Sheet 2", "title_block": "iso-7201"}), "title_block");
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 2", "title_block": "compact"}));
     assert_eq!(sheets(&s)[1].title_block, Some(solidcraft_geom::title_block::compact_block()));
 }
@@ -483,19 +486,20 @@ fn cells(s: &mut Session) -> BTreeMap<String, (String, Option<String>)> {
     cells.iter().map(|c| (text(&c["name"]).unwrap(), (text(&c["text"]).unwrap(), text(&c["value"])))).collect()
 }
 
-/// The built-in block has ISO 7200's cells (#20121). The scale follows the sheet's base view, the language
+/// The ISO 7200 block has its cells (#20121). The scale follows the sheet's base view, the language
 /// the drawing's and the revision the newest revision row; the document type is the kind of drawing,
 /// and the status and the department start empty. Each takes typed text like any cell, and typing the
 /// value it has back follows it again.
 #[test]
 fn the_title_block_has_the_iso_7200_cells() {
     let (mut s, _) = three_views();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "iso-7200"}));
     let shown = cells(&mut s);
     let own = |name: &str| shown.get(name).unwrap_or_else(|| panic!("no cell {name}")).clone();
     assert_eq!(own("scale"), ("1:2".into(), None));
     assert_eq!(own("language"), ("EN".into(), None));
-    assert_eq!(own("document_type").0, solidcraft_doc::drawing::template::PART_TYPE);
-    assert_eq!((own("document_status").0.as_str(), own("department").0.as_str(), own("revision").0.as_str()), ("", "", ""));
+    assert_eq!(own("document_type").0, crate::paper_words::english(solidcraft_doc::drawing::template::PART_TYPE).unwrap());
+    assert_eq!(["document_status", "department", "revision"].map(|name| own(name).0), [""; 3]);
     run(&mut s, "drawing.revision.add", json!({"set": {"revision": "B"}}));
     assert_eq!(cells(&mut s)["revision"].0, "B");
     for (cell, text) in [
@@ -521,20 +525,21 @@ fn the_title_block_has_the_iso_7200_cells() {
 }
 
 /// A new drawing's sheet documents the design, so its title block shows the Design Properties at
-/// once: the part number as the drawing's number, and the design's material, with no
-/// `drawing.sheet.set` first.
+/// once: the design's material, and in the ISO 7200 block its part number as the drawing's number.
 #[test]
 fn a_new_drawings_title_block_shows_the_design_properties() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 10, "body_name": "Plate"}));
     run(&mut s, "document.metadata.set", json!({"values": {"part_number": "1766-02-0011", "material": "AS/NZS 3678 Gr 250"}}));
     run(&mut s, "drawing.create", json!({}));
+    assert_eq!(cells(&mut s)["material"].0, "AS/NZS 3678 Gr 250");
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "iso-7200"}));
     let shown = cells(&mut s);
     assert_eq!(shown["identification_number"].0, "1766-02-0011", "{shown:?}");
     assert_eq!(shown["material"].0, "AS/NZS 3678 Gr 250", "{shown:?}");
 }
 
-/// The built-in block's cells read the model: the sheet's component, a steel block 100 x 50 x 10
+/// The ISO 7200 block's cells read the model: the sheet's component, a steel block 100 x 50 x 10
 /// (50,000 mm³ at 7.85 g/cm³: 392.5 g), holding a steel gauge of 10 mm (7.85 g) that counts until
 /// it is a reference. A property taken away shows nothing. An override shows its text and the value
 /// it hides, which follows the model; a new block keeps only the overrides of its text cells, and
@@ -554,7 +559,7 @@ fn a_title_blocks_cells_read_the_model() {
     run(&mut s, "component.metadata.set", properties);
     run(&mut s, "drawing.create", json!({}));
     let source = ids::encode(s.drawing("test").unwrap().sources[0].id);
-    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "documents": {"source": source, "component": component}}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "documents": {"source": source, "component": component}, "title_block": "iso-7200"}));
     let shown = |s: &mut Session, names: &[&str]| {
         let cells = cells(s);
         names.iter().map(|name| cells[*name].0.clone()).collect::<Vec<_>>()
@@ -562,7 +567,8 @@ fn a_title_blocks_cells_read_the_model() {
     let read = ["title", "identification_number", "material", "finish", "mass", "sheet", "general_tolerances", "legal_owner"];
     // The design places components, so its general tolerances are the assembly's note; with no number
     // of its own, the drawing is numbered by the component's part number.
-    let expected = ["Block", "BLK-1", "Steel", "Zinc plated", "0.40 kg", "1/1", solidcraft_doc::drawing::template::ASSEMBLY_NOTE, ""];
+    let note = crate::paper_words::english(solidcraft_doc::drawing::template::ASSEMBLY_NOTE).unwrap();
+    let expected = ["Block", "BLK-1", "Steel", "Zinc plated", "0.40 kg", "1/1", note, ""];
     assert_eq!(shown(&mut s, &read), expected);
     in_the_model(&mut s, "component.metadata.set", json!({"component": "Gauge", "bom_type": "reference"}));
     in_the_model(&mut s, "component.metadata.set", json!({"component": "Block", "properties": {"finish": null}}));
@@ -576,13 +582,15 @@ fn a_title_blocks_cells_read_the_model() {
     for (overrides, why) in [
         (json!({"projection": "x"}), "no text cell `projection` to override"),
         (json!({"material": 3}), "`title_block_overrides.material` is text or null"),
+        (json!({"material": {"message": "drawing.paper.no_such_word"}}), "SolidCraft has no built-in message `drawing.paper.no_such_word`"),
+        (json!({"material": {"text": "Steel"}}), "`title_block_overrides.material` is text or null"),
         (json!("See note 3"), "`title_block_overrides` is {cell: text or null} or null"),
     ] {
         let refusal = refused(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": overrides}));
         assert!(refusal.contains(why), "{refusal}");
     }
     let mut weight = serde_json::to_value(solidcraft_geom::title_block::default_block()).unwrap();
-    weight["cells"][8]["kind"]["text"]["content"] = json!([{"field": {"source": "component", "key": "weight"}}]);
+    weight["cells"][10]["kind"]["text"]["content"] = json!([{"field": {"source": "component", "key": "weight"}}]);
     let refusal = refused(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": weight}));
     assert!(refusal.contains("cell `mass`: the component has no field `weight`"), "{refusal}");
     assert_eq!(s.undo.len(), steps, "nothing refused changed the drawing");
@@ -592,7 +600,7 @@ fn a_title_blocks_cells_read_the_model() {
     let title = json!({"sheet": "Sheet 1", "title_block_overrides": {"title": "Bracket, left"}});
     run(&mut s, "drawing.sheet.set", title.clone());
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block()}));
-    assert_eq!(overrides(&s), BTreeMap::from([("title".to_string(), "Bracket, left".to_string())]));
+    assert_eq!(overrides(&s), BTreeMap::from([("title".to_string(), solidcraft_geom::cell::PaperText::typed("Bracket, left"))]));
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": {"title": null}}));
     assert!(overrides(&s).is_empty());
     run(&mut s, "drawing.sheet.set", title.clone());
@@ -609,6 +617,20 @@ fn a_title_blocks_cells_read_the_model() {
     assert!(overrides(&s).is_empty());
     let reply = run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block()}));
     assert!(reply.get("lost").is_none(), "nothing typed, nothing lost: {reply}");
+}
+
+/// What `drawing.inspect` gives as a sheet's overrides `drawing.sheet.set` takes back (#22084): a built-in
+/// template's note stays the message that follows the drawing's language, and a typed text stays typed.
+#[test]
+fn overrides_can_be_set_as_they_are_inspected() {
+    let mut s = drawing_session();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": {"material": "See note 3"}}));
+    let read = run(&mut s, "drawing.inspect", json!({}))["sheets"][0]["title_block_overrides"].clone();
+    assert_eq!(read["general_tolerances"], json!({"message": "drawing.paper.template.part_note"}), "{read}");
+    let before = s.drawing("test").unwrap().sheets[0].title_block_overrides.clone();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": null}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": read}));
+    assert_eq!(s.drawing("test").unwrap().sheets[0].title_block_overrides, before);
 }
 
 /// A drawing takes ISO or ASME from its first sheet's paper until it has a dimension: from then a

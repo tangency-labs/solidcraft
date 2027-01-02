@@ -2,6 +2,8 @@
 //! desktop, the browser build's worker pool, else the calling thread). Each item runs under [`crate::guard`], so a panic in
 //! one item is that item's error and never reaches the pool.
 
+use solidcraft_kernel_api::asked::thread_kernels;
+
 use crate::{Result, guard};
 
 /// The stack of a thread that runs kernel work: solidcore's algorithms recurse (subdivision,
@@ -47,6 +49,7 @@ pub fn map_with_local_pools<T: Sync, R: Send>(items: &[T], max_threads: usize, f
                 let _ = cell.set(pool);
             }
             let pool = cell.get().ok_or_else(|| crate::KernelError::Failed("missing mesh worker".into()))?;
+            let kernels = thread_kernels();
             let scope = crate::validation::current();
             let stop = solidcraft_smlib::stop::current();
             let traced = solidcraft_smlib::trace::current();
@@ -54,11 +57,13 @@ pub fn map_with_local_pools<T: Sync, R: Send>(items: &[T], max_threads: usize, f
             let held_heal = crate::tolerance_heal::held_current();
             let rigor = crate::rigor::rigor();
             pool.install(|| {
-                crate::rigor::with_rigor(rigor, || {
-                    crate::tolerance_heal::within_held(held_heal, || {
-                        crate::watch::scoped(watch, || {
-                            solidcraft_smlib::trace::scoped(traced, || {
-                                solidcraft_smlib::stop::scoped(stop, || crate::validation::within(scope, || guard("mesh worker", || f(item))))
+                kernels.within(|| {
+                    crate::rigor::with_rigor(rigor, || {
+                        crate::tolerance_heal::within_held(held_heal, || {
+                            crate::watch::scoped(watch, || {
+                                solidcraft_smlib::trace::scoped(traced, || {
+                                    solidcraft_smlib::stop::scoped(stop, || crate::validation::within(scope, || guard("mesh worker", || f(item))))
+                                })
                             })
                         })
                     })
@@ -77,12 +82,17 @@ pub fn map_with_local_pools<T: Sync, R: Send>(items: &[T], max_threads: usize, f
 /// `f` over `items` as [`for_each_on_threads`] runs it, results in item order (`None` where an
 /// item panicked).
 pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<Option<R>> {
-    // The threads run under the caller's validation mode (`crate::validation`), rigor
+    // The threads ask the kernels the caller asks (`asked::ThreadKernels`), and run under the
+    // caller's validation mode (`crate::validation`), rigor
     // (`crate::rigor`), stop token, watch (`crate::watch`), test heal preference and
     // traced run (`solidcraft_smlib::trace`), as a second try where it is one
     // (`crate::rigor::second_try`), and inside its certified-retry scope
     // (`crate::rigor::within_retry`): a refusal an item words by its rigor is noted on the
-    // caller's thread once all items are done.
+    // caller's thread once all items are done. So is one that leaves the search for a size to a later
+    // run, where the caller does (`crate::rigor::SizesLeft`).
+    // The memos of a counted search (`solidcore_ops::session::with_memos_of_its_own`) are not handed
+    // over: the work such a search makes stays on its thread (`first_beside`).
+    let kernels = thread_kernels();
     let scope = crate::validation::current();
     let stop = solidcraft_smlib::stop::current();
     let traced = solidcraft_smlib::trace::current();
@@ -92,15 +102,20 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
     let retried = crate::rigor::retry_follows();
     let second = crate::rigor::is_second_try();
     let worded = std::sync::atomic::AtomicBool::new(false);
+    let leaves = crate::rigor::leaves_sizes();
+    let left = std::sync::atomic::AtomicBool::new(false);
     let one = |item: &T| {
-        let (r, w) = crate::rigor::within_retry(retried, || {
-            crate::rigor::with_rigor(rigor, || {
-                crate::tolerance_heal::within_held(held_heal, || {
-                    crate::watch::scoped(watch.clone(), || {
-                        solidcraft_smlib::trace::scoped(traced.clone(), || {
-                            solidcraft_smlib::stop::scoped(stop.clone(), || {
-                                crate::validation::within(scope.clone(), || {
-                                    crate::rigor::second_try(second, || guard("parallel item", || Ok(f(item))).ok())
+        let sizes = crate::rigor::SizesLeft::to_a_later_run(leaves);
+        let (r, w) = kernels.within(|| {
+            crate::rigor::within_retry(retried, || {
+                crate::rigor::with_rigor(rigor, || {
+                    crate::tolerance_heal::within_held(held_heal, || {
+                        crate::watch::scoped(watch.clone(), || {
+                            solidcraft_smlib::trace::scoped(traced.clone(), || {
+                                solidcraft_smlib::stop::scoped(stop.clone(), || {
+                                    crate::validation::within(scope.clone(), || {
+                                        crate::rigor::second_try(second, || guard("parallel item", || Ok(f(item))).ok())
+                                    })
                                 })
                             })
                         })
@@ -111,6 +126,9 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
         if w {
             worded.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        if sizes.left_out() {
+            left.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         r
     };
     // Std threads on the desktop, the browser build's worker pool, or this thread
@@ -119,7 +137,70 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
     if worded.load(std::sync::atomic::Ordering::Relaxed) {
         crate::rigor::worded_by_rigor();
     }
+    if left.load(std::sync::atomic::Ordering::Relaxed) {
+        // (asked for its note in the caller's scope)
+        let _ = crate::rigor::sizes_left_to_a_later_run();
+    }
     out
+}
+
+/// `here` on this thread and `there` on a kernel thread of its own ([`kernel_thread`]) under
+/// the caller's kernels, validation mode, rigor, heal preference, watch, traced run and stop (as
+/// [`map_on_threads`]' items), so the caller's Stop stops both; returns once both are done.
+/// Where the thread cannot start (and in the browser build, which starts none), `there` runs
+/// after `here` on this thread. A panic in `there` is caught wherever it runs (`crate::guard`).
+pub fn join_beside(here: impl FnOnce(), there: impl FnOnce() + Send) {
+    let there = || {
+        let _ = guard("beside", || {
+            there();
+            Ok(())
+        });
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let kernels = thread_kernels();
+        let scope = crate::validation::current();
+        let stop = solidcraft_smlib::stop::current();
+        let traced = solidcraft_smlib::trace::current();
+        let watch = crate::watch::current();
+        let held_heal = crate::tolerance_heal::held_current();
+        let rigor = crate::rigor::rigor();
+        let there = std::sync::Mutex::new(Some(there));
+        std::thread::scope(|threads| {
+            let run = || {
+                let Some(there) = there.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else { return };
+                kernels.within(|| {
+                    crate::rigor::with_rigor(rigor, || {
+                        crate::tolerance_heal::within_held(held_heal, || {
+                            crate::watch::scoped(watch, || {
+                                solidcraft_smlib::trace::scoped(traced, || {
+                                    solidcraft_smlib::stop::scoped(stop, || crate::validation::within(scope, there))
+                                })
+                            })
+                        })
+                    })
+                });
+            };
+            let started = kernel_thread("solidcraft-beside").spawn_scoped(threads, run);
+            here();
+            match started {
+                Ok(handle) => {
+                    let _ = handle.join();
+                }
+                // (the closure was not run: take it back and run it here)
+                Err(_) => {
+                    if let Some(there) = there.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+                        there();
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        here();
+        there();
+    }
 }
 
 /// What `f` makes of the first of `items` it makes anything of, as `items.iter().find_map(f)`
@@ -243,6 +324,46 @@ mod tests {
         assert!(cancelled.iter().all(|r| *r == Some(true)));
     }
 
+    /// Work on one kernel hands it to the threads each helper starts, so two pieces of work side by
+    /// side stay on their own kernels; a kernel's own work is not asked for again there either.
+    #[test]
+    fn worker_threads_ask_the_kernels_the_caller_asks() {
+        use solidcraft_kernel_api::asked::{WorkKernel, active, bypassed};
+        use solidcraft_kernel_api::{BackendId, HeldKernel};
+        #[derive(Debug)]
+        struct Named(&'static str);
+        impl HeldKernel for Named {
+            fn backend(&self) -> BackendId {
+                BackendId(self.0)
+            }
+        }
+        let asked = || {
+            // Long enough that the caller does not run every item itself.
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            active().map(|k| k.backend().0)
+        };
+        let items = [0u8; 32];
+        let through_each_helper = || {
+            let mut seen: Vec<Option<&str>> = map_on_threads(&items, 4, |_| asked()).into_iter().map(|r| r.expect("no item panics")).collect();
+            seen.extend(map_with_local_pools(&items, 4, |_| Ok(asked())).into_iter().map(|r| r.expect("no item fails")));
+            let mut beside = Some("not run");
+            join_beside(|| (), || beside = asked());
+            seen.push(beside);
+            seen
+        };
+        std::thread::scope(|threads| {
+            for name in ["alt", "probe"] {
+                threads.spawn(move || {
+                    WorkKernel::only(std::sync::Arc::new(Named(name))).run(|| {
+                        assert!(through_each_helper().iter().all(|k| *k == Some(name)), "{name}");
+                        assert!(bypassed(through_each_helper).iter().all(Option::is_none), "{name}'s own work");
+                    });
+                });
+            }
+        });
+        assert!(through_each_helper().iter().all(Option::is_none), "and nothing of it stays");
+    }
+
     /// Work tried again because the check refused its first result hands that to its worker threads,
     /// and a worker thread keeps nothing of it (#35484).
     #[test]
@@ -280,5 +401,44 @@ mod tests {
             // Outside the scope its items are not run again, and the caller's own setting is back.
             assert!(map_on_threads(&items, 4, |_| crate::rigor::certified_retry_follows()).iter().all(|r| *r == Some(false)));
         });
+    }
+
+    /// The first pass of a live preview leaves the search for a size a refusal can name to a later
+    /// run. Its worker threads leave it too, and one that did is noted in the feature's scope: a
+    /// fillet over two bodies rounds each on its own thread.
+    #[test]
+    fn map_on_threads_carries_the_sizes_left_to_a_later_run_and_their_note() {
+        use crate::rigor::{SizesLeft, leaves_sizes, sizes_left_to_a_later_run};
+        let caller = std::thread::current().id();
+        let items: Vec<u32> = (0..64).collect();
+        let sizes = SizesLeft::to_a_later_run(true);
+        assert!(map_on_threads(&items, 4, |_| leaves_sizes()).iter().all(|r| *r == Some(true)));
+        assert!(!sizes.left_out(), "no refusal was worded");
+        let out = map_on_threads(&items, 4, |_| {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let helper = std::thread::current().id() != caller;
+            (!helper || sizes_left_to_a_later_run(), helper)
+        });
+        assert!(out.iter().all(|r| matches!(r, Some((true, _)))), "{out:?}");
+        let helped = out.iter().any(|r| matches!(r, Some((_, true))));
+        assert_eq!(sizes.left_out(), helped);
+        drop(sizes);
+        // Outside the scope a refusal is searched for its size, and none is noted as left.
+        let sizes = SizesLeft::to_a_later_run(false);
+        assert!(map_on_threads(&items, 4, |_| sizes_left_to_a_later_run()).iter().all(|r| *r == Some(false)));
+        assert!(!sizes.left_out());
+    }
+
+    #[test]
+    fn a_panic_beside_is_caught_and_the_callers_work_is_done() {
+        let (mut here, mut there) = (false, false);
+        join_beside(
+            || here = true,
+            || {
+                there = true;
+                panic!("beside");
+            },
+        );
+        assert!(here && there);
     }
 }

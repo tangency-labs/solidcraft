@@ -42,7 +42,7 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::global_solver::SolverOperation;
 use solidcore::kernel::UpstreamFixes;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
-use solidcore::math::{Point2, Point3, BIG_DOUBLE};
+use solidcore::math::{det, Point2, Point3, BIG_DOUBLE};
 use solidcore::nurbs::knots::Side;
 use solidcore::primitive::api_primitives::{create_box, create_cylinder};
 use solidcore::query::api_queries::{get_edges, get_faces};
@@ -481,6 +481,52 @@ fn convex_edges_on_z_plane(k: &Kernel, b: &mut Brep, z_plane: f64) -> Vec<EdgeId
     out
 }
 
+/// The volume a round of radius `big_r` adds to (or takes off) a corner of turn `theta` rounded
+/// `r < big_r`, over the kite between the sharp corner and the two flanks' feet: the piece under
+/// the ball's own surface (#42251), and the two slanted ends of the flanking rounds,
+/// `R^2 (R - r) tan(theta / 2) / 3`.
+///
+/// The ball of radius `r` has its centre at the height `R - (R - r) sin p`; with
+/// `sin a = cos p sin(theta / 2)`, its contacts at the station `p` are the arc `|x| <= a` about the
+/// middle, of height `R - (R - r) sin p - r cos x sin p / cos a` over the base. The surface's
+/// area element there is `r (A + B cos x) dx dp`, `A = (R - r) cos a / cos(theta / 2)` and
+/// `B = r cos(theta / 2) / cos^2 a`, and its slope to the base `cos x sin p / cos a`, so the sum
+/// over `x` is in closed form and the one over `p` is Simpson's rule (4000 panels and 8000 agree to
+/// 1e-13 of it). At `r = big_r` it is the ball's own corner.
+fn ball_corner(theta: f64, r: f64, big_r: f64) -> f64 {
+    let (sh, ch) = det::sin_cos(0.5 * theta);
+    let q = big_r - r;
+    let at = |p: f64| {
+        let (s, c) = det::sin_cos(p);
+        let sin_a = c * sh;
+        let (a, cos_a) = (det::asin(sin_a), (1.0 - sin_a * sin_a).sqrt());
+        let slope = s / cos_a;
+        let height = big_r - q * s;
+        let (along, turned) = (q * cos_a / ch, r * ch / (cos_a * cos_a));
+        // the integrals of cos x, cos^2 x and cos^3 x over the arc
+        let cos1 = 2.0 * sin_a;
+        let cos2 = a + sin_a * cos_a;
+        let cos3 = 2.0 * sin_a - 2.0 / 3.0 * sin_a * sin_a * sin_a;
+        r * slope
+            * (height * along * cos1 + (height * turned - r * slope * along) * cos2
+                - r * slope * turned * cos3)
+    };
+    let panels = 4000;
+    let step = 0.5 * PI / f64::from(panels);
+    let sum: f64 = (0..=panels)
+        .map(|i| {
+            let weight = match i {
+                0 => 1.0,
+                _ if i == panels => 1.0,
+                _ if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            weight * at(f64::from(i) * step)
+        })
+        .sum();
+    sum * step / 3.0 + big_r * big_r * q * sh / ch / 3.0
+}
+
 /// Checks every `TightCorner` face on `b`: exact kind (`is_exact() == true`, `bound() == 0.0`),
 /// exposes all four support surfaces (`base`, `cylinder`, `walls[0..2]`), recertifies to `0.0`,
 /// round-trips through JSON `CornerRecord`, and meets every adjacent face with G1 normal
@@ -633,10 +679,10 @@ fn issue_17346_open_pocket_floor_fillet_larger_than_corner_fillet() {
         // Exact closed-form volume check:
         // Base with r=2 vertical corners + straight cylinders outside the two R x R corner
         // squares (total straight length = (10 - R) + (20 - 2R) + (10 - R) = 40 - 4R)
-        // + 2 * (R / 3) * (R^2 - (1 - pi/4) r^2).
+        // + the two corners' pieces under the ball's surface.
         let base_r2 = 14_000.0 + 2.0 * 10.0 * (1.0 - 0.25 * PI) * r * r;
         let straight = (40.0 - 4.0 * big_r) * (1.0 - 0.25 * PI) * big_r * big_r;
-        let corners = 2.0 * (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI) * r * r);
+        let corners = 2.0 * ball_corner(0.5 * PI, r, big_r);
         let want = base_r2 + straight + corners;
         let got = volume(&k, &mut b);
         eprintln!("#17346 R={big_r}: got={got:.12} want={want:.12}");
@@ -692,7 +738,7 @@ fn issue_15487_closed_pocket_four_tight_corners() {
 
         let straight_len = 2.0 * (60.0 - 2.0 * big_r) + 2.0 * (40.0 - 2.0 * big_r);
         let straight = straight_len * (1.0 - 0.25 * PI) * big_r * big_r;
-        let corners = 4.0 * (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI) * r * r);
+        let corners = 4.0 * ball_corner(0.5 * PI, r, big_r);
         let added_want = straight + corners;
         let added_got = volume(&k, &mut b) - vol_before;
         eprintln!("#15487 R={big_r}: added got={added_got:.12} want={added_want:.12}");
@@ -704,7 +750,7 @@ fn issue_15487_closed_pocket_four_tight_corners() {
 }
 
 /// Non-90-degree pocket corners (60 deg acute and 120 deg obtuse wall angles): verifies the
-/// general wedge-angle formula `(R / 3) ((R^2 - r^2) tan(theta_0 / 2) + (1 / 2) r^2 theta_0)`.
+/// corner's volume under the ball's surface ([`ball_corner`]) at any wedge angle.
 #[test]
 fn non_right_angle_pocket_acute_and_obtuse_tight_corners() {
     use solidcore::blend::definition_check::{bare_blend_faces, BlendFaceLog};
@@ -782,12 +828,7 @@ fn non_right_angle_pocket_acute_and_obtuse_tight_corners() {
         .sum();
     let straight_len = perimeter - setback_sum;
     let straight = straight_len * (1.0 - 0.25 * PI) * big_r * big_r;
-    let corners: f64 = thetas
-        .iter()
-        .map(|&th| {
-            (big_r / 3.0) * ((big_r * big_r - r * r) * det::tan(0.5 * th) + 0.5 * r * r * th)
-        })
-        .sum();
+    let corners: f64 = thetas.iter().map(|&th| ball_corner(th, r, big_r)).sum();
     let added_want = straight + corners;
     let added_got = volume(&k, &mut b) - vol_before;
     eprintln!("trapezoid R={big_r}: added got={added_got:.12} want={added_want:.12}");
@@ -944,8 +985,8 @@ fn tight_concave_mixed_radii_and_rotated_frame() {
     assert_tight_corner_faces(&k, &b, 2);
 
     let straight = (40.0 - 4.0 * big_r) * (1.0 - 0.25 * PI) * big_r * big_r;
-    let c_left = (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI) * r_left * r_left);
-    let c_right = (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI) * r_right * r_right);
+    let c_left = ball_corner(0.5 * PI, r_left, big_r);
+    let c_right = ball_corner(0.5 * PI, r_right, big_r);
     let added_want = straight + c_left + c_right;
     let added_got = volume(&k, &mut b) - vol_before;
     eprintln!("rotated mixed radii: added got={added_got:.12} want={added_want:.12}");
@@ -998,7 +1039,7 @@ fn convex_box_top_fillet_larger_than_vertical_corner_fillet() {
         assert_tight_corner_faces(&k, &b, 4);
 
         let straight = (120.0 - 8.0 * big_r) * (1.0 - 0.25 * PI) * big_r * big_r;
-        let corners = 4.0 * (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI) * r * r);
+        let corners = 4.0 * ball_corner(0.5 * PI, r, big_r);
         let removed_want = straight + corners;
         let removed_got = vol_before - volume(&k, &mut b);
         eprintln!("convex box R={big_r}: removed got={removed_got:.12} want={removed_want:.12}");
@@ -1064,7 +1105,7 @@ fn convex_box_top_fillet_larger_than_vertical_corner_fillet() {
         assert_eq!(get_faces(&b).unwrap().len(), 18);
         assert_tight_corner_faces(&k, &b, 4);
         let want = 4.0 * (10.0 - 2.0 * big_r) * (1.0 - 0.25 * PI) * big_r * big_r
-            + 4.0 * (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI));
+            + 4.0 * ball_corner(0.5 * PI, 1.0, big_r);
         let got = vol_before - volume(&k, &mut b);
         assert!(
             (got - want).abs() <= 1e-9 * want,
@@ -1088,8 +1129,8 @@ fn convex_box_top_fillet_larger_than_vertical_corner_fillet() {
 }
 
 /// Convex non-90-degree trapezoidal prism (60 deg acute, 120 deg obtuse, and two 90 deg outer
-/// corners, `r = 2`, top round `R = 4.5`): verifies the exact general wedge-angle formula on
-/// convex outer corners.
+/// corners, `r = 2`, top round `R = 4.5`): verifies the corners' volume ([`ball_corner`]) at
+/// any wedge angle on convex outer corners.
 #[test]
 fn convex_trapezoid_acute_and_obtuse_tight_corners() {
     use solidcore::blend::definition_check::{bare_blend_faces, BlendFaceLog};
@@ -1146,12 +1187,7 @@ fn convex_trapezoid_acute_and_obtuse_tight_corners() {
         .map(|&th| 2.0 * big_r * det::tan(0.5 * th))
         .sum();
     let straight = (perimeter - setback_sum) * (1.0 - 0.25 * PI) * big_r * big_r;
-    let corners: f64 = thetas
-        .iter()
-        .map(|&th| {
-            (big_r / 3.0) * ((big_r * big_r - r * r) * det::tan(0.5 * th) + 0.5 * r * r * th)
-        })
-        .sum();
+    let corners: f64 = thetas.iter().map(|&th| ball_corner(th, r, big_r)).sum();
     let removed_want = straight + corners;
     let removed_got = vol_before - volume(&k, &mut prism);
     eprintln!("convex trapezoid R={big_r}: removed got={removed_got:.12} want={removed_want:.12}");
@@ -1365,7 +1401,7 @@ fn convex_mixed_radii_and_rotated_frame() {
     let straight = (120.0 - 8.0 * big_r) * (1.0 - 0.25 * PI) * big_r * big_r;
     let corners: f64 = corners_spec
         .iter()
-        .map(|&(_, rad)| (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI) * rad * rad))
+        .map(|&(_, rad)| ball_corner(0.5 * PI, rad, big_r))
         .sum();
     let removed_want = straight + corners;
     let removed_got = vol_before - volume(&k, &mut b);
@@ -1378,8 +1414,8 @@ fn convex_mixed_radii_and_rotated_frame() {
 
 /// Near misses and axis-crossing cases (#17346 review points 1, 2, 5):
 /// 1. Drafted (tilted) top/base plane (`5 deg` off perpendicular to the vertical `r = 2` corner
-///    cylinder and walls) keeps today's `BallDoesNotFit` refusal naming `2`.
-/// 2. Drafted wall (`5 deg` off vertical in a pocket) keeps today's `BallDoesNotFit` refusal.
+///    cylinder and walls) builds with its volume by hand (#42253); cases 3 to 5 are refused.
+/// 2. Drafted wall (`5 deg` off vertical in a pocket) builds with its volume by hand as well.
 /// 3. Curved (cylindrical `R_wall = 25`) flanking wall beside a vertical `r = 2` corner cylinder
 ///    keeps today's `BallDoesNotFit` refusal naming `2`.
 /// 4. Standalone convex cylinder top (`r = 2`, `R = 5 > r`) where the ball reaches the cylinder's
@@ -1434,11 +1470,35 @@ fn tight_corner_near_misses_and_axis_crossing_keep_today_refusal() {
             })
             .collect();
         assert_eq!(top_edges.len(), 8, "expected 8 tilted top loop edges");
-        let (code, comment) = round_radius(&mut k, &mut b, &top_edges, 5.0).unwrap_err();
-        assert_eq!(code, FilletErrorType::NoRoom as i32, "{comment}");
+        round_radius(&mut k, &mut b, &top_edges, 5.0)
+            .unwrap_or_else(|e| panic!("top tilted by 5 deg: {e:?}"));
+        let lines = check_brep(&mut k, &mut b, CheckLevel::Level2)
+            .unwrap()
+            .lines();
+        assert!(lines.is_empty(), "top tilted by 5 deg: {lines:?}");
+        assert!(is_manifold_solid(&b).unwrap());
+        assert_tight_corner_faces(&k, &b, 4);
+        // By hand, with a = 5 deg, R = 5, r = 2, in plan, z the drop below the tilted top.
+        // Before: (800 - (4 - pi) r^2) (20 + 10 tan a) = 16628.232684.
+        // A round in an edge of interior angle p takes R^2 (cot(p/2) - (pi - p)/2) per mm:
+        // 95 deg at the front, 85 at the back, 90 at the two sloping sides. In plan it reaches
+        // m = R (1 - sin a), R (1 + sin a) and R in from its wall. Its ends run straight from
+        // the upright round's tangent point V to the corner of those three lines, P.
+        // Between them the corner drops along each line from V(u) on the upright round's circle
+        // to P as the conic [V, z = h; V, z = 0; P, z = 0] of weights 1, w, 1. At a wall
+        // h = m / cos a and w = sqrt(1 - m / (2R)); between the walls both go over as 3u^2 - 2u^3.
+        // It takes the integral over u of |(V - P) x V'| times that of (1 - s) z ds, s running
+        // from V to P.
+        // The ball clears the corner: C is R from both walls, so R - r further in than the
+        // upright round's axis along n0 and n1, and at least that along every
+        // (x n0 + y n1) / |x n0 + y n1| with x, y >= 0.
+        // All rounds and corners together take 597.848971. The same sum with a = 0 is the
+        // closed form of `convex_box_top_fillet_larger_than_vertical_corner_fillet`, 590.147624.
+        let got = volume(&k, &mut b);
+        let want = 16_030.383_713_114;
         assert!(
-            comment.contains("curves tighter than the rolling ball") && comment.contains('2'),
-            "drafted base near miss changed refusal: {comment}"
+            (got - want).abs() <= 1e-9 * want,
+            "top tilted by 5 deg: got {got:.12} want {want:.12}"
         );
     }
 
@@ -1476,11 +1536,24 @@ fn tight_corner_near_misses_and_axis_crossing_keep_today_refusal() {
             5,
             "expected 5 drafted pocket floor edges"
         );
-        let (code, comment) = round_radius(&mut k, &mut b, &floor_edges, 5.0).unwrap_err();
-        assert_eq!(code, FilletErrorType::NoRoom as i32, "{comment}");
+        round_radius(&mut k, &mut b, &floor_edges, 5.0)
+            .unwrap_or_else(|e| panic!("back wall leaning by 5 deg: {e:?}"));
+        let lines = check_brep(&mut k, &mut b, CheckLevel::Level2)
+            .unwrap()
+            .lines();
+        assert!(lines.is_empty(), "back wall leaning by 5 deg: {lines:?}");
+        assert!(is_manifold_solid(&b).unwrap());
+        assert_tight_corner_faces(&k, &b, 2);
+        // The air of the pocket is the block of case 1 with its tilted top down: the floor is
+        // square to the side walls and leans by a = 5 deg against the axes of the r = 2 rounds,
+        // and meets the back wall at 85 deg in the air. The same sum as there gives the fill.
+        // Before: 20000 - 20 (100 - 50 tan a) + 2 (4 - pi) 10 / cos a = 18104.722390.
+        // The two sides, the back and the two corners add 206.363638.
+        let got = volume(&k, &mut b);
+        let want = 18_311.086_028_064;
         assert!(
-            comment.contains("curves tighter than the rolling ball"),
-            "drafted wall near miss changed refusal: {comment}"
+            (got - want).abs() <= 1e-9 * want,
+            "back wall leaning by 5 deg: got {got:.12} want {want:.12}"
         );
     }
 

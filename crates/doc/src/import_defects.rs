@@ -66,6 +66,19 @@ pub fn body_kind(kind: IssueKind) -> bool {
     !lost_kind(kind) && !matches!(kind, IssueKind::File | IssueKind::UnitAssumed | IssueKind::PositionUnitAssumed)
 }
 
+/// What the note of a body that stayed as it was says: its file, read again, gave nothing usable.
+pub(crate) const KEPT_SHAPE: &str = "keeps the shape it had";
+
+/// What the STEP reader's note of loops it could not join says: features on the body are refused,
+/// which its note says before the kernel's check has run, and also when that check is cancelled.
+const LEFT_AS_WRITTEN: &str = "are left as written";
+
+/// Whether a note leaves something to do: every kind but [`IssueKind::Repaired`], and of those a
+/// body that keeps an older shape than its file gives and loops no feature can use.
+pub fn needs_attention(issue: &ImportIssue) -> bool {
+    issue.kind != IssueKind::Repaired || [KEPT_SHAPE, LEFT_AS_WRITTEN].iter().any(|said| issue.detail.contains(said))
+}
+
 /// A note about a part that is not in the design.
 pub fn lost_kind(kind: IssueKind) -> bool {
     matches!(kind, IssueKind::NotImported | IssueKind::Refused)
@@ -378,5 +391,24 @@ mod tests {
         assert!(per_lump[0].is_empty());
         assert_eq!(per_lump[1].len(), 1);
         assert_eq!(per_lump[1][0].item, Some(2));
+    }
+
+    /// A note filed as a repair still asks for attention where it says something is left to do.
+    #[test]
+    fn a_note_of_a_repair_needs_attention_only_where_something_is_left_to_do() {
+        let note = |kind, detail: &str| ImportIssue {
+            kind,
+            item: Some(1),
+            part: String::new(),
+            paths: Vec::new(),
+            faces: 0,
+            times: 1,
+            detail: detail.into(),
+        };
+        assert!(!needs_attention(&note(IssueKind::Repaired, "solid 'T': 1 seam edges added to faces that wind around their surface")));
+        // The STEP reader's words, which its own test holds too.
+        assert!(needs_attention(&note(IssueKind::Repaired, "solid 'T': face #9: its loops touch at (10, 5, 0) mm and are left as written: ")));
+        assert!(needs_attention(&note(IssueKind::Repaired, "`T` keeps the shape it had: read again, the file gave nothing")));
+        assert!(needs_attention(&note(IssueKind::NeedsRepair, "")));
     }
 }

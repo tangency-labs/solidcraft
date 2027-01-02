@@ -66,18 +66,24 @@ pub(crate) fn idle_point(app: &SolveApp, proj: &Proj, pointer: Pos2) -> Option<V
     plane_point(&ss.plane, origin, direction)
 }
 
+/// Draws coordinates in quiet text from `start` (their top left), on a backing of their own, so they read
+/// over a body of any colour (#36534). The rect of the text.
+pub(crate) fn paint(painter: &egui::Painter, start: Pos2, text: String) -> egui::Rect {
+    let (tokens, view) = (solidcraft_theme::Tokens::get(), solidcraft_theme::Tokens::view());
+    let (fill, ink) = view.text_on_view();
+    let galley = painter.layout_no_wrap(text, egui::FontId::proportional(tokens.font_small), ink);
+    let rect = egui::Rect::from_min_size(start, galley.size());
+    painter.rect_filled(rect.expand(3.0), tokens.radius_sm.saturating_sub(1), fill);
+    painter.galley(start, galley, ink);
+    rect
+}
+
 /// Draw the readout for a pointer at `at` (None: the pointer is not over the model), where a
 /// tool's readout starts: down and right of the pointer, clear of the arrow and the tool badge.
 pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, at: Option<Pos2>) {
     let Some(at) = at else { return };
     let Some(p) = idle_point(app, proj, at) else { return };
-    let rect = painter.text(
-        at + crate::tool_cursor::READOUT,
-        egui::Align2::LEFT_TOP,
-        text(app, p),
-        egui::FontId::proportional(solidcraft_theme::Tokens::get().font_small),
-        solidcraft_theme::Tokens::view().text_dim,
-    );
+    let rect = paint(painter, at + crate::tool_cursor::READOUT, text(app, p));
     crate::scenario::publish_rect("viewport:cursor_readout", rect);
 }
 
@@ -116,6 +122,27 @@ mod tests {
             assert!(plane_point(&xy, Vec3::new(bad, 0.0, 5.0), Vec3::new(0.0, 0.0, -1.0)).is_none_or(|p| p.is_finite()));
             assert!(plane_point(&xy, Vec3::new(0.0, 0.0, 5.0), Vec3::new(bad, 1.0, -1.0)).is_none_or(|p| p.is_finite()));
             assert!(plane_point(&xy, Vec3::new(0.0, 0.0, bad), Vec3::new(0.0, 0.0, -1.0)).is_none_or(|p| p.is_finite()));
+        }
+    }
+
+    /// #36534: the text stands on a backing that lets nothing of a body through, and reads on it, in
+    /// the light and the dark view.
+    #[test]
+    fn the_readout_reads_over_a_body_of_any_colour() {
+        let mut h = Harness::new();
+        for theme in ["light", "dark"] {
+            h.call("ui.prefs", json!({"theme": theme}));
+            h.frames(2);
+            let (fill, ink) = solidcraft_theme::Tokens::view().text_on_view();
+            let ctx = crate::fonts::test_context();
+            let mut text = egui::Rect::NOTHING;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| text = paint(ui.painter(), egui::pos2(40.0, 40.0), "12.5, -7.0".to_owned()));
+            out.textures_delta.clear();
+            let at = |wanted: &dyn Fn(&egui::Shape) -> bool| out.shapes.iter().position(|s| wanted(&s.shape)).expect("drawn");
+            let back = at(&|s| matches!(s, egui::Shape::Rect(r) if r.fill == fill && r.rect.contains_rect(text)));
+            assert!(back < at(&|s| matches!(s, egui::Shape::Text(_))), "{theme}: the backing is under the text");
+            let ratio = solidcraft_theme::contrast_ratio(ink, fill);
+            assert!(fill.is_opaque() && ratio >= 4.5, "{theme}: {ink:?} on {fill:?}, {ratio}");
         }
     }
 

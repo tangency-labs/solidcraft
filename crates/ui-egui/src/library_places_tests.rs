@@ -408,6 +408,100 @@ fn a_background_tab_stars_from_the_libraries_as_they_are_now() {
     assert_eq!(starred["look"]["color"], json!("#0a1496"), "the look as it is now");
 }
 
+/// The library places are the user's, not a design's: added, changed, refreshed and removed through
+/// a design in a background tab, they change as through the shown one, and every tab sees it.
+#[test]
+fn places_changed_through_a_background_tab_change_for_every_tab() {
+    let (shop, other) = (Shop::new("places-behind"), Shop::new("places-behind-too"));
+    let mut h = Harness::new();
+    let background = send_behind(&mut h);
+    let shown = h.app.session.document_id.clone();
+    let behind = |h: &mut Harness, id: &str, params: Value| -> Value {
+        let out = h.call_queued("engine.execute", json!({"document": background, "command": id, "params": params})).0;
+        assert_eq!(out["ok"], json!(true), "{id}: {out}");
+        out["result"].clone()
+    };
+    let rows = |h: &Harness| -> Vec<(Option<String>, bool)> {
+        h.app.preferences.library_places.iter().map(|row| (row.place.path().map(str::to_string), row.read_only)).collect()
+    };
+
+    behind(&mut h, "library.places.add", json!({"path": shop.path(), "kind": "library"}));
+    assert_eq!(rows(&h), [(Some(shop.path()), false)], "added");
+    h.frame();
+    finish(&mut h);
+    assert_eq!(places(&mut h)[0]["libraries"][0]["name"], json!("Shop"), "the shown tab lists its library");
+
+    behind(&mut h, "library.places.set", json!({"path": shop.path(), "read_only": true}));
+    assert_eq!(rows(&h), [(Some(shop.path()), true)], "set");
+
+    shop.named("user.places-behind", "Renamed shop");
+    behind(&mut h, "library.places.refresh", json!({"path": shop.path()}));
+    h.frame();
+    finish(&mut h);
+    assert_eq!(places(&mut h)[0]["libraries"][0]["name"], json!("Renamed shop"), "refreshed");
+    let listed = behind(&mut h, "library.places.list", json!({}));
+    assert_eq!(listed["places"][1]["libraries"][0]["name"], json!("Renamed shop"), "the background tab lists it too: {listed}");
+
+    behind(&mut h, "library.places.remove", json!({"path": shop.path()}));
+    assert!(rows(&h).is_empty() && places(&mut h).is_empty(), "removed: {:?}", rows(&h));
+    let listed = behind(&mut h, "library.places.list", json!({}));
+    assert_eq!(listed["places"].as_array().map(Vec::len), Some(1), "only the built-in library is left there: {listed}");
+
+    // A batch's next step sees the step before it.
+    let steps = json!([
+        {"command": "library.places.add", "params": {"path": other.path(), "kind": "library"}},
+        {"command": "library.places.set", "params": {"path": other.path(), "read_only": true}},
+    ]);
+    let out = h.call_queued("engine.batch", json!({"document": background, "commands": steps})).0;
+    assert_eq!(out["result"]["completed"], json!(2), "{out}");
+    assert_eq!(rows(&h), [(Some(other.path()), true)], "a batch");
+    assert_eq!(h.app.session.document_id, shown, "the shown tab stayed");
+}
+
+/// A dry run's batch (`discard`), and a step its client sends on its own (`dry_run`), leave the
+/// library places as they were, in the shown tab and in a background one, and so do the libraries
+/// the next command reads.
+#[test]
+fn a_dry_run_leaves_the_places_as_they_were() {
+    let (shop, other) = (Shop::new("dry-places"), Shop::new("dry-places-too"));
+    let mut h = Harness::new();
+    run(&mut h, "library.places.add", json!({"path": shop.path(), "kind": "library"}));
+    let before = h.app.preferences.library_places.clone();
+    let dry = json!({"discard": true, "commands": [
+        {"command": "library.places.add", "params": {"path": other.path(), "kind": "library"}},
+        {"command": "library.places.remove", "params": {"path": shop.path()}},
+        {"command": "library.places.list", "params": {}},
+    ]});
+    let out = h.call("engine.batch", dry.clone());
+    assert_eq!(out["result"]["completed"], json!(3), "{out}");
+    assert_eq!(out["result"]["results"][2]["places"][1]["path"], json!(other.path()), "its own steps see them: {out}");
+    assert_eq!(h.app.preferences.library_places, before, "in the shown tab");
+    assert_eq!(h.app.session.libraries.rows(), before.as_slice());
+    let mut step = dry["commands"][0].clone();
+    step["dry_run"] = json!(true);
+    let out = h.call("engine.execute", step.clone());
+    assert_eq!(out["ok"], json!(true), "{out}");
+    assert_eq!(h.app.preferences.library_places, before, "a step on its own in the shown tab");
+    assert_eq!(h.app.session.libraries.rows(), before.as_slice());
+
+    let background = send_behind(&mut h);
+    let mut behind = dry;
+    behind["document"] = json!(background);
+    let out = h.call_queued("engine.batch", behind).0;
+    assert_eq!(out["result"]["completed"], json!(3), "{out}");
+    assert_eq!(h.app.preferences.library_places, before, "in a background tab");
+    assert_eq!(h.app.session.libraries.rows(), before.as_slice());
+    // Looked at before the next frame, which reads the places from the preferences again.
+    let (req, reply) = crate::ControlRequest::new("engine.execute", step);
+    let slot = h.app.docs.background_mut().find(|slot| slot.session.document_id == background).expect("the tab behind");
+    slot.jobs.chat_jobs.held.push_back(req);
+    h.app.drain_background_chat_jobs(&h.ctx);
+    let out = reply.try_recv().expect("answered at once");
+    assert_eq!(out["ok"], json!(true), "{out}");
+    assert_eq!(h.app.preferences.library_places, before, "a step on its own in a background tab");
+    assert_eq!(h.app.session.libraries.rows(), before.as_slice());
+}
+
 /// A dry run's batch (`discard`) leaves the user's picks as they were, in the shown tab and in a
 /// background one: its client puts only the design back.
 #[test]
@@ -437,4 +531,44 @@ fn a_dry_run_leaves_the_picks_as_they_were() {
     let out = h.call_queued("engine.batch", behind).0;
     assert_eq!(out["result"]["completed"], json!(4), "{out}");
     assert_eq!(picks(&h), before, "in a background tab");
+}
+
+/// #45157: a dry run that puts the design back itself, because it reads it first (`dry_run` on a
+/// batch) or sends its steps one by one (`dry_run` on each), leaves the recent entries as they
+/// were too, in the shown tab and in a background one. The same step on its own is kept.
+#[test]
+fn a_dry_run_put_back_by_its_client_leaves_the_recent_entries_as_they_were() {
+    let mut h = Harness::new();
+    run(&mut h, "solid.box", json!({"body_name": "Specimen", "length": 10, "width": 10, "height": 10}));
+    let materials = built_in(&mut h, "material");
+    let step = |entry: &Value| json!({"command": "material.assign", "params": {"bodies": ["Specimen"], "entry": entry}});
+    run(&mut h, "material.assign", step(&json!(materials[0]))["params"].clone());
+    let before = h.app.preferences.library_recent.clone();
+    assert_eq!(before.front(), Some(&materials[0]));
+
+    let mut execute = step(&json!(materials[1]));
+    execute["dry_run"] = json!(true);
+    let batch = json!({"dry_run": true, "commands": [step(&json!(materials[1]))]});
+    let kept = step(&json!(materials[1]));
+    for (method, params) in [("engine.execute", &execute), ("engine.batch", &batch)] {
+        let out = h.call(method, params.clone());
+        assert_eq!(out["ok"], json!(true), "{out}");
+        assert!(out["result"].get("discarded").is_none(), "it ran on the design, which its client reads next: {out}");
+        assert_eq!(h.app.preferences.library_recent, before, "{method} in the shown tab");
+        assert_eq!(h.app.session.library_picks.recent, before, "{method}: the next command reads them so");
+    }
+
+    let behind = json!(send_behind(&mut h));
+    for (method, params) in [("engine.execute", execute), ("engine.batch", batch)] {
+        let mut params = params;
+        params["document"] = behind.clone();
+        let out = h.call_queued(method, params).0;
+        assert_eq!(out["ok"], json!(true), "{out}");
+        assert_eq!(h.app.preferences.library_recent, before, "{method} in a background tab");
+    }
+    let mut params = kept;
+    params["document"] = behind;
+    let out = h.call_queued("engine.execute", params).0;
+    assert_eq!(out["ok"], json!(true), "{out}");
+    assert_eq!(h.app.preferences.library_recent.front(), Some(&materials[1]), "a real assignment is kept");
 }

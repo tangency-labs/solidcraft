@@ -121,7 +121,7 @@ pub fn claim(s: &mut Session, params: &mut Option<Value>, scope: &mut Option<Pat
         return Err(bad("render session identity exhausted"));
     }
     let ticket = Ticket { uid: s.uid, owner, epoch };
-    let total = s.doc.render.setups.len();
+    let total = crate::cmd::batch_count(s, input)?;
     let source = s.scratch();
     let params = params.take().ok_or_else(|| bad("batch request vanished before claim"))?;
     s.render_jobs.native_epoch = epoch;
@@ -194,35 +194,54 @@ fn shot_params(mut value: Value, camera: Camera) -> Result<Value> {
         .insert("camera".into(), json!(camera));
     Ok(value)
 }
-fn plan_bytes(source: &Session, payload: batch_payload::Counts, scope: Option<&PathScope>) -> Result<u64> {
-    let rows = source.doc.render.setups.len();
+fn plan_bytes(targets: &[crate::cmd::BatchTarget], payload: batch_payload::Counts, scope: Option<&PathScope>) -> Result<u64> {
+    let rows = targets.len();
     let mut bytes = (size_of::<Plan>() as u64).checked_add(payload.bytes()?).ok_or_else(|| bad("batch plan byte overflow"))?;
     bytes = bytes
         .checked_add(rows.checked_mul(size_of::<Row>()).ok_or_else(|| bad("batch row byte overflow"))? as u64)
         .ok_or_else(|| bad("batch plan byte overflow"))?;
-    for name in source.doc.render.setups.keys() {
-        bytes = bytes.checked_add(name.len() as u64).ok_or_else(|| bad("batch name byte overflow"))?;
+    for target in targets {
+        bytes = bytes.checked_add(target.name.len() as u64).ok_or_else(|| bad("batch name byte overflow"))?;
     }
     bytes
         .checked_add(scope.map_or(Ok(0), PathScope::retained_heap_bytes).map_err(|e| bad(&e.to_string()))?)
         .ok_or_else(|| bad("batch scope byte overflow"))
 }
 fn first(claim: Claim, out: &mut Prepared) -> Result<()> {
+    enum Requests {
+        Shared(Value),
+        Saved(batch_payload::Counts),
+    }
     out.first_params = claim.params;
     let input = out.first_params.as_ref().ok_or_else(|| bad("initial batch input missing"))?;
     let empty = Value::Object(Default::default());
     let input = if input.is_null() { &empty } else { input };
     // Both the original Batch and every nested Start retain their exact guard
     // inputs for current-owner validation before the first real enqueue.
-    let common = crate::cmd::batch_request(&claim.source, input)?;
-    let (name, camera) = claim.source.doc.render.setups.iter().next().map(|(n, s)| (n.clone(), s.camera)).ok_or_else(|| bad("no saved shots"))?;
-    let params = shot_params(common.clone(), camera)?;
+    let (shared, targets) = crate::cmd::batch_inputs(&claim.source, input)?;
+    if targets.len() != claim.total {
+        return Err(bad("batch output count changed after claim"));
+    }
+    let first_target = targets.first().ok_or_else(|| bad("no saved shots"))?;
+    // Validate every saved setup before preparing A. Only A remains in
+    // command metadata while we reserve the entire plan on its real host.
+    let (first, requests) = match shared {
+        Some(request) => (request.clone(), Requests::Shared(request)),
+        None => {
+            let (first, counts) = batch_payload::count_rows(crate::cmd::saved_batch_rows(&claim.source, &targets, &claim.cancel), &claim.cancel)?;
+            (first, Requests::Saved(counts))
+        }
+    };
+    let params = shot_params(first, first_target.camera)?;
     let mut inner = super::prepare(claim.source, Kind::Start, params, claim.cancel.clone())?;
-    inner.shot = Some(name);
+    inner.shot = Some(first_target.name.clone());
     out.inner = Some(inner);
-    let counts = batch_payload::count(&common, &claim.cancel)?;
+    let counts = match &requests {
+        Requests::Shared(request) => batch_payload::count(request, &claim.cancel)?,
+        Requests::Saved(counts) => *counts,
+    };
     let source = &out.inner.as_ref().ok_or_else(|| bad("missing first prepared owner"))?.source;
-    let bytes = plan_bytes(source, counts, claim.scope.as_ref())?;
+    let bytes = plan_bytes(&targets, counts, claim.scope.as_ref())?;
     let lease = super::submission(&out.inner.as_ref().ok_or_else(|| bad("missing first preparation"))?.capture)?
         .reserve_retained_metadata(bytes)
         .map_err(crate::render_jobs::job_error)?;
@@ -231,7 +250,8 @@ fn first(claim: Claim, out: &mut Prepared) -> Result<()> {
     if rows.capacity() != claim.total {
         return Err(bad("batch row capacity exceeds reservation"));
     }
-    for (name, setup) in &source.doc.render.setups {
+    for target in &targets {
+        let name = &target.name;
         check(&claim.cancel)?;
         let mut copied = String::new();
         copied.try_reserve_exact(name.len()).map_err(|_| bad("could not retain batch name"))?;
@@ -239,9 +259,12 @@ fn first(claim: Claim, out: &mut Prepared) -> Result<()> {
             return Err(bad("batch name capacity exceeds reservation"));
         }
         copied.push_str(name);
-        rows.push(Row { name: copied, camera: setup.camera });
+        rows.push(Row { name: copied, camera: target.camera });
     }
-    let payload = Payload::new(common, counts, &claim.cancel)?;
+    let payload = match requests {
+        Requests::Shared(request) => Payload::new(request, counts, &claim.cancel)?,
+        Requests::Saved(_) => Payload::from_rows(crate::cmd::saved_batch_rows(source, &targets, &claim.cancel), counts, &claim.cancel)?,
+    };
     // No normalized Arc<Value> remains alongside this arena. The exact original
     // Batch input belongs only to this first Prepared command metadata owner,
     // never to the persistent Plan, and retires on the same worker after finish.
@@ -257,7 +280,7 @@ fn next(mut claim: Claim, out: &mut Prepared) -> Result<()> {
     out.plan = claim.plan.take();
     let plan = out.plan.as_ref().ok_or_else(|| bad("missing next-shot plan"))?;
     let row = plan.rows.get(claim.front).ok_or_else(|| bad("batch camera row missing"))?;
-    let params = shot_params(plan.payload.value(&claim.cancel)?, row.camera)?;
+    let params = shot_params(plan.payload.shot(claim.front, &claim.cancel)?, row.camera)?;
     let mut inner = super::prepare_with_metadata(claim.source, Kind::Start, params, claim.cancel.clone(), Some(&plan.lease))?;
     inner.shot = Some(row.name.clone());
     out.inner = Some(inner);

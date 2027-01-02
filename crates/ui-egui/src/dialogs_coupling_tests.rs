@@ -1,6 +1,7 @@
 use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::Session;
+use solidcraft_engine::geom::prelude::*;
 
 use super::*;
 use crate::Services;
@@ -83,7 +84,7 @@ fn wall(app: &SolveApp, p: Vec3) -> Sel {
         let m = b.mesh();
         for (t, f) in m.triangles.iter().zip(&m.tri_face) {
             let Some([a, bb, c]) = m.tri(t) else { continue };
-            let d = crate::preview::point_triangle_dist(p, a, bb, c);
+            let d = cad_geom::simplify::closest_on_triangle(p, a, bb, c).dist(p);
             if best.as_ref().is_none_or(|(bd, _)| d < *bd) {
                 best = Some((d, Sel::Face { body: b.name.clone(), index: *f as usize, point: p }));
             }
@@ -140,6 +141,31 @@ fn picked_gear_faces_choose_their_joints_and_radii() {
     }
     let l = app.session.doc.assembly.links.first().cloned().unwrap();
     assert!((l.ratio + 2.0).abs() < 1e-9, "{l:?}");
+}
+
+/// In an inch design a picked face's radius reads in inches.
+#[test]
+fn a_picked_radius_reads_in_the_designs_unit() {
+    let mut app = discs();
+    app.run("document.units", json!({"units": "in"})).unwrap();
+    app.start("joint.gear");
+    let mut d = app.dialog.take().unwrap();
+    let pick = wall(&app, Vec3::new(50.0, 0.0, 2.5));
+    d.pick(&app.session, pick);
+    app.dialog = Some(d);
+    let ctx = crate::fonts::test_context();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+    let frame = |app: &mut SolveApp| {
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        crate::test_support::frame(&ctx, input, |ui| crate::dialogs::show(app, ui.ctx()))
+    };
+    frame(&mut app);
+    let out = frame(&mut app);
+    let shown: Vec<_> = crate::test_support::text_shapes(&out).map(|t| t.galley.text().to_string()).collect();
+    assert!(shown.iter().any(|t| t.starts_with("0.787402 in")), "{shown:?}");
+    // Rounded once, in the design's unit: a radius of 0.1251 in does not read 0.125098 in.
+    let row = crate::dialogs_coupling::picked_text(&app.session, 0.1251 * 25.4);
+    assert!(row.starts_with("0.1251 in"), "{row}");
 }
 
 /// Two instances of one gear (a copied component) are two occurrences, each on its own joint:

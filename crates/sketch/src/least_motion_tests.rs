@@ -98,3 +98,72 @@ fn the_far_corner_stays_when_the_side_a_point_is_held_on_turns() {
     let off_side = ((b - a).cross(end - a) / a.dist(b)).abs();
     assert!(off_side < 1e-6 && (end.x - 20.0).abs() < 1.0, "the divider's end is at {end:?}");
 }
+
+/// A rectangle and the outline a released offset left round it: every side parallel to its source
+/// at 5 mm, all on the parameter `param`, or each side on a parameter of its own.
+fn released_rectangle(param: impl Fn(usize) -> String) -> (Sketch, Vec<usize>, Vec<usize>) {
+    let mut sk = Sketch::new();
+    let mut ring = |lo: Vec2, hi: Vec2| -> Vec<usize> {
+        let corners: Vec<usize> =
+            [v(lo.x, lo.y), v(hi.x, lo.y), v(hi.x, hi.y), v(lo.x, hi.y)].into_iter().map(|p| sk.add_point(p, None).unwrap()).collect();
+        (0..4).map(|i| sk.add_line_pts(corners[i], corners[(i + 1) % 4], None).unwrap()).collect()
+    };
+    let sources = ring(v(0.0, 0.0), v(40.0, 30.0));
+    let copies = ring(v(-5.0, -5.0), v(45.0, 35.0));
+    for (i, l) in sources.iter().enumerate() {
+        sk.add_constraint(if i % 2 == 0 { ConstraintKind::Horizontal { l: *l } } else { ConstraintKind::Vertical { l: *l } }, None).unwrap();
+    }
+    for (i, (source, copy)) in sources.iter().zip(&copies).enumerate() {
+        sk.add_constraint(ConstraintKind::Parallel { a: *source, b: *copy }, None).unwrap();
+        let p = sk.curves[*copy].kind.ends().unwrap().0;
+        sk.add_constraint(ConstraintKind::PointLineDistance { p, l: *source, value: 5.0 }, Some(param(i))).unwrap();
+    }
+    assert!(crate::solve(&mut sk).ok());
+    (sk, sources, copies)
+}
+
+/// #10658: the one distance of a released offset changes, and only the copies move. The report
+/// still counts the rectangle's own freedoms (its place, width and height), which the solve did
+/// not use. Where the copies have no room to move, the rectangle does.
+#[test]
+fn a_released_offset_s_distance_moves_its_copies_not_their_sources() {
+    let ends = |sk: &Sketch, l: usize| {
+        let (a, b) = sk.curves[l].kind.ends().unwrap();
+        (sk.points[a].pos, sk.points[b].pos)
+    };
+    let set = |sk: &mut Sketch, to: f64| {
+        let old = sk.driving_values();
+        for c in &mut sk.constraints {
+            if let ConstraintKind::PointLineDistance { value, .. } = &mut c.kind {
+                *value = to;
+            }
+        }
+        crate::solve_after_value_edit(sk, &old)
+    };
+    let (mut sk, sources, copies) = released_rectangle(|_| "gap".into());
+    let drawn: Vec<_> = sources.iter().map(|l| ends(&sk, *l)).collect();
+    for d in [8.0, 1.0] {
+        let report = set(&mut sk, d);
+        assert!(report.ok() && report.dof == 4, "{d}: {report:?}");
+        assert_eq!(sources.iter().map(|l| ends(&sk, *l)).collect::<Vec<_>>(), drawn, "{d}");
+        let (a, b) = ends(&sk, copies[0]);
+        assert!(a.dist(v(-d, -d)) < 1e-6 && b.dist(v(40.0 + d, -d)) < 1e-6, "{d}: {a:?} {b:?}");
+    }
+
+    // Dimensions placed by hand have a parameter each, and share the change as before.
+    let (mut sk, sources, _) = released_rectangle(|i| format!("d{i}"));
+    assert!(set(&mut sk, 8.0).ok());
+    let moved = ends(&sk, sources[0]).0.dist(drawn[0].0);
+    assert!(moved > 0.1, "{moved}");
+
+    let (mut sk, sources, copies) = released_rectangle(|_| "gap".into());
+    for l in &copies {
+        let (a, b) = sk.curves[*l].kind.ends().unwrap();
+        sk.points[a].fixed = true;
+        sk.points[b].fixed = true;
+    }
+    let report = set(&mut sk, 8.0);
+    assert!(report.ok(), "{report:?}");
+    let (a, b) = ends(&sk, sources[0]);
+    assert!(a.dist(v(3.0, 3.0)) < 1e-6 && b.dist(v(37.0, 3.0)) < 1e-6, "{a:?} {b:?}");
+}

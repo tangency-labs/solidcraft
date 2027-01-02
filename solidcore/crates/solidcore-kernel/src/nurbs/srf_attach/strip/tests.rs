@@ -712,3 +712,54 @@ fn tensor_and_nurbs_copies_are_exact() {
     assert_eq!(n.homogeneous(), &ctrl[..]);
     assert_eq!(surface_from_nurbs(&n).unwrap(), s);
 }
+
+/// A target of degree 2 with a knot a rounding below and one a rounding above its knot at 0.5, a
+/// knot of the face: one of them moves onto it, and the other stays, as three copies would let the
+/// target jump there. Two copies a rounding above move together or not at all, and where they stay,
+/// so does a knot farther out, which would pass them. Then every set of one to five knots within 4ε
+/// of 0.5 the degree allows, for degrees 1 to 3: in order after, and no knot held more than its degree.
+#[test]
+fn knots_moved_onto_a_face_knot_never_pass_the_degree() {
+    let e = f64::EPSILON;
+    let moved = |p: usize, inner: &[f64]| {
+        let knots = [&vec![0.0; p + 1][..], inner, &vec![1.0; p + 1][..]].concat();
+        let cps: Vec<[f64; 4]> = (0..=inner.len() + p)
+            .map(|i| [i as f64, 0.0, 0.0, 1.0])
+            .collect();
+        let mut c = curve(&cps, p, &knots);
+        onto_knots(&mut c, &[0.0, 0.5, 1.0], KNOT_REACH);
+        c.knots()[p + 1..p + 1 + inner.len()].to_vec()
+    };
+    assert_eq!(moved(2, &[0.5 - e, 0.5, 0.5 + e]), [0.5, 0.5, 0.5 + e]);
+    assert_eq!(moved(2, &[0.5 + e, 0.5 + e]), [0.5, 0.5]);
+    assert_eq!(moved(2, &[0.5, 0.5 + e, 0.5 + e]), [0.5, 0.5 + e, 0.5 + e]);
+    let out = 0.5 - 2.0 * e;
+    assert_eq!(moved(2, &[out, 0.5 - e, 0.5 - e]), [out, 0.5, 0.5]);
+    assert_eq!(moved(1, &[out, 0.5 - e]), [out, 0.5]);
+    let held = |k: &[f64]| {
+        let count = |v: f64| k.iter().filter(|&&x| x == v).count();
+        k.iter().map(|&v| count(v)).max().unwrap_or(0)
+    };
+    for p in 1..=3 {
+        let mut sets: Vec<Vec<f64>> = vec![Vec::new()];
+        for _ in 0..5 {
+            let longer = |set: &Vec<f64>| {
+                let from = set.last().copied().unwrap_or(0.0);
+                (-4..=4)
+                    .map(|k| 0.5 + f64::from(k) * e)
+                    .filter(|&x| x >= from)
+                    .map(|x| [&set[..], &[x]].concat())
+                    .filter(|set| held(set) <= p)
+                    .collect::<Vec<_>>()
+            };
+            sets = sets.iter().flat_map(longer).collect();
+            for set in &sets {
+                let after = moved(p, set);
+                assert!(
+                    after.windows(2).all(|w| w[0] <= w[1]) && held(&after) <= p,
+                    "degree {p}: {set:?} gives {after:?}"
+                );
+            }
+        }
+    }
+}

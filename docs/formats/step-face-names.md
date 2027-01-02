@@ -11,11 +11,13 @@ for each export. Checking it uses SolidCraft's writer and flattens assemblies,
 keeping each body at its placed position. Mixed selections and groups of other items are ignored.
 Update a selection with missing faces or resolve conflicting names before exporting.
 
-For the same operation in a script, pass `"named_selections": true` to `file.export_step`.
-With `bodies`, only faces on those bodies participate. An explicit `face_names` entry for the
-same face must agree with the selection name. Face names require a flat export. Combining
-`"named_selections": true` with `"structure": "products"` or `"component"` fails before writing
-the file.
+For the same operation in a script, pass `"named_selections": true` — or a list of chosen face-only
+selection names such as `"named_selections": ["outer", "inlet"]` when the design also keeps other
+overlapping face selections (for example, separate CFD and FEA boundary sets) — to
+`file.export_step`. With `bodies`, only faces on those bodies participate. An explicit `face_names`
+entry for the same face must agree with the selection name. Face names require a flat export.
+Combining `named_selections` (`true` or a list) with `"structure": "products"` or `"component"`
+fails before writing the file.
 
 ## Name individual faces
 

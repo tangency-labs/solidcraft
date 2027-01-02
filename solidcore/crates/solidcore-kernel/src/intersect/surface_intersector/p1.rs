@@ -714,6 +714,10 @@ pub struct SurfaceIntersector<'s> {
     /// [`Self::last_through_parameter`] is not that point: upstream records it only while
     /// clipping an extension of an arc ([`Self::doing_extension_clipping`]).
     pub traced_end_parameter: Option<f64>,
+    /// Not upstream (tangency-labs/solidcraft#41804): the last `DoPointIntersection`'s trace came
+    /// to where it could not go on, off the domains' sides: no step however small gave a good
+    /// point, it stalled or it failed.
+    pub trace_broke_off: bool,
     /// Not upstream (#30537): the trace is running the extension back from its start (the
     /// second pass of `DoPointIntersection`), for [`Self::on_extension`].
     pub extending_back: bool,
@@ -761,10 +765,6 @@ pub struct SurfaceIntersector<'s> {
     pub curve_points: Vec<TsectId>,
     /// `m_vStartPoints`.
     pub(crate) start_points: Vec<TsectId>,
-    /// The pairs of start points [`SurfaceIntersector::add_start_point`] kept apart that upstream
-    /// takes for one: a touch on a side and the crossing of the side beside it (not upstream,
-    /// tangency-labs/solidcraft#38770).
-    pub(crate) kept_touches: Vec<[TsectId; 2]>,
     /// `m_vThroughPoints`.
     pub(crate) through_points: Vec<TsectId>,
     /// Touching points [`SurfaceIntersector::find_boundary_start_points`] left out
@@ -980,6 +980,7 @@ impl<'s> SurfaceIntersector<'s> {
             extension_closes_at: None,
             extension_left_closure: false,
             extension_closed: false,
+            trace_broke_off: false,
             traced_end_parameter: None,
             extending_back: false,
             curve_is_closed: false,
@@ -997,7 +998,6 @@ impl<'s> SurfaceIntersector<'s> {
             end_point: None,
             curve_points: Vec::new(),
             start_points: Vec::new(),
-            kept_touches: Vec::new(),
             through_points: Vec::new(),
             deferred_touching: Vec::new(),
             advanced: false,
@@ -1766,7 +1766,6 @@ impl<'s> SurfaceIntersector<'s> {
         }
 
         // check every StartPoint for a match to input point
-        let mut kept_touches = Vec::new();
         for &tid in &self.start_points {
             let tsp = self.point(tid)?;
             let bounded_target = tsp.is_bounded_start(scaled_zero);
@@ -1845,20 +1844,10 @@ impl<'s> SurfaceIntersector<'s> {
                     // startPoint pair: keep the exact one. (Upstream "replaces" the
                     // bounded target by assigning a local pointer only, so either way
                     // the candidate is not added.)
-                    // Not upstream (tangency-labs/solidcraft#38770): a touch on a side and the
-                    // crossing of the side beside it are two points of the curve.
-                    let gap = start.crv_pos().distance(tsp.crv_pos());
-                    let touch = gap > self.this_approx_tol_3d
-                        && super::p3::touch_beside(self, &start, tsp)
-                            .or_else(|| super::p3::touch_beside(self, tsp, &start))
-                            .is_some();
                     let ang = start.crv_deriv().angle_between(tsp.crv_deriv());
                     if ang.is_ok_and(|ang_between_rad| ang_between_rad < ang_tol_rad) {
-                        if !touch {
-                            found_match = true;
-                            break;
-                        }
-                        kept_touches.push([tid, id]);
+                        found_match = true;
+                        break;
                     }
                 }
             }
@@ -1879,7 +1868,6 @@ impl<'s> SurfaceIntersector<'s> {
 
         // add Point to m_vStartPoints list
         if !found_match {
-            self.kept_touches.append(&mut kept_touches);
             // put crossing points in front of tangent, coincident, and singular points
             if start.point_type == IntersectionPointType::Crossing {
                 self.start_points.push(id);
@@ -2534,6 +2522,22 @@ pub fn is_point_on_tsect_curve(
     next: &TsectPnt,
     approx_tol_3d: f64,
 ) -> Result<bool> {
+    Ok(foot_on_tsect_curve(k, point_to_test, prev, next, approx_tol_3d)?.is_some())
+}
+
+/// The foot of `point_to_test` on the traced curve span from `prev` to `next` and its distance
+/// from it, where [`is_point_on_tsect_curve`] holds; `None` where it does not.
+///
+/// # Errors
+///
+/// As [`is_point_on_tsect_curve`].
+pub(super) fn foot_on_tsect_curve(
+    k: &Kernel,
+    point_to_test: &TsectPnt,
+    prev: &TsectPnt,
+    next: &TsectPnt,
+    approx_tol_3d: f64,
+) -> Result<Option<(Point3, f64)>> {
     let mut tol = approx_tol_3d;
 
     // get max surfNorm/surfNorm angle at XSectCurve Segment endPoints
@@ -2576,7 +2580,7 @@ pub fn is_point_on_tsect_curve(
 
     // Not on curve if the bounding box tests fails.
     if box_3d.are_disjoint(&pnt_box, 0.0) {
-        return Ok(false);
+        return Ok(None);
     }
 
     // Do bounding-box checks in the uv-space of both surfaces.
@@ -2615,7 +2619,7 @@ pub fn is_point_on_tsect_curve(
         // If point is not contained by the expanded UVBounding Box - return FALSE.
         let uv = Vec3::from(point_to_test.uv_pos(srf));
         if !uv_box.contains_point(uv, 0.0) {
-            return Ok(false);
+            return Ok(None);
         }
     }
 
@@ -2642,19 +2646,19 @@ pub fn is_point_on_tsect_curve(
             let pv = herm_3d.evaluate(t, 1, true)?;
             let tangent = pv.get(1).copied().unwrap_or(Vec3::ZERO);
             if point_to_test.crv_deriv().dot(tangent) < 0.0 {
-                return Ok(true);
+                return Ok(Some((herm_3d.evaluate_point(t), dist)));
             }
         }
 
         // Check value on interior.  (Pass negative tol: just excludes end points.)
         if hermite_domain.contains_value(t, -EFF_ZERO) {
             let cbi_dist_limit = length / 2.0;
-            return Ok(dist <= cbi_dist_limit);
+            return Ok((dist <= cbi_dist_limit).then(|| (herm_3d.evaluate_point(t), dist)));
         }
     }
 
     // The point is not on the curve.
-    Ok(false)
+    Ok(None)
 }
 
 /// Not upstream (#2500): whether `point` lies on the traced span from `prev` to `next`

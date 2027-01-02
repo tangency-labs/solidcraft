@@ -9,6 +9,7 @@
 //! section in the piece, followed by both cones' nappe checks. A tangent, separated or
 //! otherwise unproved meeting is refused. No recursion; the shared solvers have fixed caps.
 
+use super::crossing::{crossing_near, Sense};
 use super::{mean_value, round_up, Di, Dv, Implicit, Ivl, Kernel, Result, Vec3, LOCAL_OP};
 use crate::geom::expansion as exact;
 use crate::geom::krawczyk::{inverse_of_columns3, krawczyk, newton};
@@ -139,6 +140,13 @@ pub(super) fn gradient(q: &Implicit, x: Dv) -> Option<Dv> {
     evaluate(q, x).map(|(_, g, _)| g)
 }
 
+/// The value and the gradient (a plane's stored normal) of `q`'s implicit function at `p`, in
+/// plain arithmetic: they choose a meeting, never prove one.
+pub(super) fn value_and_normal(q: &Implicit, p: Vec3) -> Option<(f64, Vec3)> {
+    let (f, g, _) = evaluate_or_plane(q, Dv::constant(p))?;
+    Some((f.v.mid(), Vec3::new(g.x.v.mid(), g.y.v.mid(), g.z.v.mid())))
+}
+
 /// Whether every point of `x` is on the quadric's own nappe where it is on its implicit
 /// equation: a cone's radius `r + t z` there proved non-negative (the equation holds the
 /// other nappe too), as [`meet`] asks of its roots; a sphere's always.
@@ -221,15 +229,15 @@ struct Skew {
 }
 
 /// `b` in the sense of `a` (`b` or `−b`, negated exactly) where the two stored axes agree
-/// within the rounding of a unit vector: every component within `8 ε` (`ε` the machine
+/// within the rounding of a unit vector: every component within `64 ε` (`ε` the machine
 /// epsilon) of `a`'s. A unit axis computed in a few rounded operations is off by a few ulps
-/// in each component, so two axes of one direction computed apart (a face's and its
-/// offset's, or two faces' about one axis) differ by that much and no more. `8 ε` is that
-/// rounding of the stored vectors, not a geometric tolerance: an axis tilted by 1e-13 or 1e-9
-/// is never taken, and the difference that is taken is carried into the plane as a certified
-/// bound ([`Radical::allowance`]).
+/// in each component (a face's and its offset's, or two faces' about one axis), one read off
+/// a face's points by more: the rounded walls of a groove cut with a joined body were 15 `ε`
+/// apart. `64 ε` (1.4e-14) is that rounding of the stored vectors, not a geometric tolerance:
+/// an axis tilted by 1e-13 or 1e-9 is never taken, and the difference that is taken is carried
+/// into the plane as a certified bound ([`Radical::allowance`]).
 fn within_rounding(a: Vec3, b: Vec3) -> Option<Vec3> {
-    const ROUNDING: f64 = 8.0 * f64::EPSILON;
+    const ROUNDING: f64 = 64.0 * f64::EPSILON;
     let close = |c: Vec3| {
         (a.x - c.x).abs() <= ROUNDING
             && (a.y - c.y).abs() <= ROUNDING
@@ -463,6 +471,12 @@ impl Radical {
     /// ([`Radical::touching`]).
     pub fn crosses(&self) -> bool {
         self.crossing
+    }
+
+    /// The plane's normal, in plain arithmetic.
+    pub fn normal(&self) -> Vec3 {
+        let n = self.normal;
+        Vec3::new(n.x.v.mid(), n.y.v.mid(), n.z.v.mid())
     }
 
     /// The plane's normal and its height `n·(x − p)` over `p`.
@@ -858,8 +872,10 @@ pub(super) struct Rise {
 /// For `v = x − origin` write `v = t a + w` with `w` square to the axis `a`. The wall holds
 /// `x` where `n·(origin − wall) + t n·a + n·w = 0`, so with `n·a` not zero `t` is a function
 /// of `w`, and the height is affine in `w`:
-/// `out·(x − point) = A + u·w`, `λ = out·a / n·a`, `u = out − λ n`,
-/// `A = out·(origin − point) − λ n·(origin − wall)`.
+/// `out·(x − point) = A + u·w`, `u = a × (out × n) / (n·a)`,
+/// `A = out·(wall − point) + u·(origin − wall)`. These are
+/// `u = out − n (out·a)/(n·a)` and the section centre's height with the
+/// axial cancellation performed algebraically, before interval rounding.
 /// On the cylinder `|w| = ρ`, so the heights are `A ± ρ |u|`: the curve (an ellipse) has one
 /// lowest and one highest point, `2 ρ |u|` apart in height. `ρ` is the radius, for a stored
 /// axis `a·a = 1 − δ` off unit length `ρ² = r² − t² (1 − δ) δ` ([`evaluate`]'s equation),
@@ -889,20 +905,25 @@ pub(super) fn plane_cylinder_rise(
     let of = |x: Vec3| [i(x.x), i(x.y), i(x.z)];
     let dot = |v: I3, w: I3| v[0] * w[0] + v[1] * w[1] + v[2] * w[2];
     let less = |v: I3, w: I3| [v[0] - w[0], v[1] - w[1], v[2] - w[2]];
+    let cross = |v: I3, w: I3| {
+        [
+            v[1] * w[2] - v[2] * w[1],
+            v[2] * w[0] - v[0] * w[2],
+            v[0] * w[1] - v[1] * w[0],
+        ]
+    };
     let (m, n, a, o) = (of(out), of(normal), of(axis), of(origin));
     let along = dot(n, a);
     let (out_length, normal_length) = (dot(m, m).sqrt(), dot(n, n).sqrt());
     if !(along.mig() > 0.0 && out_length.lo > 0.0 && normal_length.is_finite()) {
         return None;
     }
-    let lambda = dot(m, a) / along;
-    let u = [
-        m[0] - lambda * n[0],
-        m[1] - lambda * n[1],
-        m[2] - lambda * n[2],
-    ];
+    // The origin may be far down the cylinder's axis. Subtracting its two
+    // axial heights after rounding can swamp a tangent section's zero height.
+    // The triple product removes that dependency before enclosing the result.
+    let u = cross(a, cross(m, n)).map(|v| v / along);
     let wall_height = dot(n, less(o, of(wall)));
-    let base = dot(m, less(o, of(point))) - lambda * wall_height;
+    let base = dot(m, less(of(wall), of(point))) + dot(u, less(o, of(wall)));
     // every `t` at which the wall holds a point within twice the radius of the axis
     let r = i(radius);
     let across = (i(2.0) * r * normal_length).mag();
@@ -938,6 +959,9 @@ pub(super) struct Section {
     pub normal: Dv,
     pub height: Di,
     third: Option<Implicit>,
+    /// The sign of `(∇a × ∇b)·normal` at the meeting before the move, where it is told
+    /// ([`super::crossing`]): the meeting looked for has it too.
+    turn: Option<Sense>,
 }
 
 impl Section {
@@ -948,6 +972,7 @@ impl Section {
             normal,
             height: Di::constant(0.0),
             third: None,
+            turn: None,
         }
     }
 
@@ -960,6 +985,7 @@ impl Section {
             normal,
             height: Dv::constant(origin).sub(point).dot(normal),
             third: None,
+            turn: None,
         }
     }
 
@@ -970,7 +996,13 @@ impl Section {
             normal: Dv::constant(Vec3::new(0.0, 0.0, 0.0)),
             height: Di::constant(0.0),
             third: Some(third),
+            turn: None,
         }
+    }
+
+    /// The same section, its meeting looked for where the two surfaces cross as `turn` says.
+    pub fn turning(self, turn: Option<Sense>) -> Self {
+        Self { turn, ..self }
     }
 
     fn equations(self, a: &Implicit, b: &Implicit, d: Dv) -> Option<([Di; 3], [Dv; 3])> {
@@ -1023,7 +1055,38 @@ pub(super) fn meet(
                 )
             }))
     };
-    let Some(root) = newton([0.0; 3], &at, &inverse_of_columns3)? else {
+    // (solidcraft#39008) Newton from the old point ends at the nearer crossing, or at none
+    // beside a tangency between two: where that is not the one that crosses as the surfaces did,
+    // it starts from that one
+    let mut nearest = newton([0.0; 3], &at, &inverse_of_columns3)?;
+    if let (Some(turn), None) = (mid.turn, mid.third) {
+        let crosses = |root: Option<[f64; 3]>| -> Result<bool> {
+            let Some(root) = root else {
+                return Ok(false);
+            };
+            Ok(at(root)?.is_some_and(|(_, [x, y, z])| {
+                let [a, b, n] = [0, 1, 2].map(|i| {
+                    let of = |row: [f64; 3]| row.get(i).copied().unwrap_or(f64::NAN);
+                    Vec3::new(of(x), of(y), of(z))
+                });
+                (a.cross(b).dot(n) > 0.0) == turn.turn
+            }))
+        };
+        if !crosses(nearest)? {
+            let of = |v: Dv| Vec3::new(v.x.v.mid(), v.y.v.mid(), v.z.v.mid());
+            let plane = (of(mid.normal), mid.height.v.mid());
+            // (not found is not gone: `crossing_near` follows a tangent, and from a wall that leans
+            // over the moved face it misses the one looked for. The other is kept then: it only
+            // says how far to extend, and the edge is chosen by the crossing's sense again)
+            if let Some(start) = crossing_near(of(mid.point), plane, [a, b], turn) {
+                let found = newton(start, &at, &inverse_of_columns3)?;
+                if crosses(found)? {
+                    nearest = found;
+                }
+            }
+        }
+    }
+    let Some(root) = nearest else {
         return Ok(None);
     };
     let Some((_, j)) = at(root)? else {

@@ -1,1 +1,0 @@
-make: affine lofts use one span along the run while retaining the original spline parameterization across the profiles
