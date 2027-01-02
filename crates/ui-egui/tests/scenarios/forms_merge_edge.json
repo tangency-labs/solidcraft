@@ -1,6 +1,6 @@
 [
   {"note": "Merge Edge zips a notch. A sheet of 2 by 2 quads of 10 mm has the faces 0 1 2 3, 1 4 5 2, 3 2 6 7 and 2 5 8 6, with point 2 at the origin, 5 at (10, 0), 6 at (0, 10) and 8 at (10, 10). It loses the last face, and point 8 goes with it. The two open edges 5-2 and 2-6 follow one another along the rim, so the selection is one run of two edges, and point 2 between them has the three faces that are left around it: the tip of a notch. With no other Form the list under Merge with starts on Not chosen and nothing is previewed. With the run's other half chosen its two halves merge: points 5 and 6, 200^0.5 = 14.142 mm apart, meet midway at (5, 5) as point 5, point 7 at (-10, 10) moves up to 6, and 7 points are left. Apply is one Undo step after the delete."},
-  {"call": "ui.resize", "params": {"width": 1280, "height": 1500}},
+  {"call": "ui.resize", "params": {"width": 1280, "height": 2000}},
   {"call": "engine.execute", "params": {"command": "form.prototype.create", "params": {"primitive": "plane", "dimensions": [20, 20, 1], "segments": [2, 2, 1], "levels": 1}}},
   {"call": "engine.execute", "params": {"command": "form.prototype.topology", "params": {"tool": "delete_faces", "faces": [3]}}},
   {"camera": {"yaw": 0, "pitch": 1.5707963267948966}},

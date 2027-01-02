@@ -1,1 +1,0 @@
-| crates/engine/src/tests/fixtures/contour-short-line-0.77.0.sc | SolidCraft contributors | our own Z-shaped contour flange, 1.5 mm thick, whose middle line is too short for its two bends (issue #44468), saved by the SolidCraft 0.77.0 release CLI; saved-design test fixture | MIT OR Apache-2.0 |

@@ -2380,7 +2380,8 @@ pub(crate) fn cache_entity(object: CacheObject) -> Result<EntityRef> {
 /// the start point: the infinite region (or the first region when there is none) when
 /// nothing is hit, else the region [`local_curve_sector`] finds stepping back from the
 /// closest, lowest dimensional hit along the ray. A hit on a face within the B-rep's tolerance
-/// of its boundary is one on the boundary (not upstream). `answer_limit` bounds the distance
+/// of its boundary (or whose clamped surface point lies on its boundary) is one on the boundary
+/// (not upstream). `answer_limit` bounds the distance
 /// searched (`pOptAnswerLimit`).
 ///
 /// # Errors
@@ -2734,37 +2735,51 @@ fn ray_fire_split_vote<'e>(
         }
     }
 
-    // Not upstream: the same boundary where only one of the faces ending there reports the ray.
-    // A ray level with the lowest edge of a leaning wall passes it 1e-10 off: beyond the ray's own
-    // tolerance (1e-12 from a boolean), so the edge is no hit, and off both of its faces, one of
-    // which the solve still takes for met. That face alone says the start is on its material side,
-    // where the edge's sectors say it is beside the wall.
+    // Not upstream: the same boundary where only one of the faces ending there reports the ray,
+    // or where `Plane::line_crossing` clamped a grazing hit onto the face's domain boundary
+    // within `ray_zone_tol_3d + face_tol` so the surface point (`uv_param`) sits on a boundary edge
+    // or vertex while `line_pnt` itself lies past `b.tolerance()`.
     let mut hit_tol = ray_zone_tol_3d;
-    if intersection.point_class() == PointClassType::Face {
+    if let (PointClassType::Face, Some(EntityRef::Face(face))) =
+        (intersection.point_class(), intersection.object())
+    {
         let tolerance_3d = ray_zone_tol_3d.max(b.tolerance());
-        let boundary = solve(
-            b.reborrow(),
-            start + best.start.solution_value * ray,
-            TopologySolveOptions {
-                operation: SolverOperation::Intersect,
-                requested: SolutionRequested::Single,
-                tolerance_3d,
-                best_answer_so_far_sq: 0.0,
-                opt_vectors: &[],
-            },
-        )?;
-        if let Some(on) = boundary.get(0) {
-            let object = cache_entity(on.objects[0].ok_or(null_deref("null solution object"))?)?;
-            if matches!(object, EntityRef::Edge(_) | EntityRef::Vertex(_)) {
-                intersection.load_from_intersection(
-                    ray_zone_tol_3d,
-                    object,
-                    &on.start,
-                    0,
-                    best.start.solution_value,
-                )?;
-                intersection.set_gap_3d(best.start.solution_value);
-                hit_tol = tolerance_3d;
+        let line_pnt = start + best.start.solution_value * ray;
+        let srf_pnt = match face2::surface(&b, face)? {
+            Some(surface) => native_failure(surface.evaluate_point(k, intersection.uv_param()))?,
+            None => None,
+        };
+        let probes = [
+            Some(line_pnt),
+            srf_pnt.filter(|p| p.distance(line_pnt) > EFF_ZERO * (1.0 + line_pnt.max_dimension())),
+        ];
+        for probe in probes.into_iter().flatten() {
+            let boundary = solve(
+                b.reborrow(),
+                probe,
+                TopologySolveOptions {
+                    operation: SolverOperation::Intersect,
+                    requested: SolutionRequested::Single,
+                    tolerance_3d,
+                    best_answer_so_far_sq: 0.0,
+                    opt_vectors: &[],
+                },
+            )?;
+            if let Some(on) = boundary.get(0) {
+                let object =
+                    cache_entity(on.objects[0].ok_or(null_deref("null solution object"))?)?;
+                if matches!(object, EntityRef::Edge(_) | EntityRef::Vertex(_)) {
+                    intersection.load_from_intersection(
+                        ray_zone_tol_3d,
+                        object,
+                        &on.start,
+                        0,
+                        best.start.solution_value,
+                    )?;
+                    intersection.set_gap_3d(best.start.solution_value);
+                    hit_tol = tolerance_3d;
+                    break;
+                }
             }
         }
     }
@@ -5278,5 +5293,38 @@ mod tests {
                 "topology::brep::p2::seed_brep_attributes"
             ))
         );
+    }
+
+    /// A grazing ray that crosses a planar face's plane just outside its domain (within
+    /// `ray_tol + face_tol`, so `Plane::line_crossing` clamps its UV onto the boundary edge)
+    /// must classify by that boundary edge's sectors rather than the single face's material side
+    /// (tangency-labs/solidcraft#43478).
+    #[test]
+    fn a_grazing_ray_clamped_onto_a_face_boundary_classifies_by_that_edge() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)
+                .unwrap();
+        let outside = b.infinite_region();
+        assert!(outside.is_some());
+        b.set_tolerance(5e-3);
+        let tol = b.tolerance();
+        for f in b.face_list().to_vec() {
+            face3::set_tolerance(&mut b, f, 5e-3, true, true).unwrap();
+        }
+        let query = qbrep::BrepQuery::of_brep(&b);
+        let start = Point3::new(9.95, 5.0, 12.0);
+        let ray = (Point3::new(10.0, 5.0, 10.008) - start).unitize().unwrap();
+        let hit = query
+            .ray_fire_live(&k, &mut b, start, ray, tol, None)
+            .unwrap();
+        assert_eq!(hit.region, outside);
+        assert_eq!(hit.intersection.point_class(), PointClassType::Edge);
+
+        let control = query
+            .ray_fire_live(&k, &mut b, Point3::new(5.0, 5.0, 15.0), -Vec3::Z, tol, None)
+            .unwrap();
+        assert_eq!(control.region, outside);
+        assert_eq!(control.intersection.point_class(), PointClassType::Face);
     }
 }

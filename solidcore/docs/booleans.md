@@ -486,6 +486,27 @@ every smooth piece that holds the point (`match_is_one_point`,
 definitions (two quadrics by their coefficients, a definition against its own copy by identity, a
 B-spline pair from the composed implicit field as `ssi/src/coincide.rs` does) is open work. Only the merge gate decides from definitions: `faces_coincide` (`merge/p1.rs`) decides cone (a cylinder is a cone of semi-angle 0), sphere and torus pairs by `Surface::same_analytic_surface`. Two cones or two spheres that are not one surface (axes or centres apart) still count as one over the two faces' boxes when an enclosed bound keeps them within the tolerance there: the box is halved across the axes until a Lipschitz bound on their separation decides each part that can hold either surface (`revolved_within`, `surface/surface/p8.rs`; two arcs through the same corners about centres 8.4e-5 apart stay within 1e-10 over the sliver they share). The intersector's coincidence check is still the sampled one. It compares whole surfaces, so for two round walls the intersector also decides from the definitions where both faces reach (`Surface::is_one_wall_inside`, #36787): a pocket wall that leans by 1e-5 rad and the straight wall raised from the pocket's floor part by 1e-3 at 100 mm, but over the pocket's 1 mm they are one wall, and the crossing the two surfaces have in that band is no edge. The two axes must lie within the faces' intersection tolerance of each other over the box both faces share, and the same enclosed bound must keep the walls within it there; two walls that touch from outside have their axes apart and stay a tangent contact. Two walls standing end to end share only a rim, whose box is as thick along the axis as the two tolerances it was grown by, and are no pair (`Surface::axis_runs_farther_than`). Taking two such walls as one can also leave their rims farther apart than the merge closes (a pocket of radius 1.94 filled by a cylinder of radius 1.940015). A boolean refused on two operands with such a pair therefore runs once more with those walls apart (`Kernel::with_leaning_walls_apart`), and the second answer stands, whether built or refused; so does one whose result the operation layer's own tests refuse (`past_leaning_walls`, `solidcore-ops/src/boolean.rs`); a cancellation or a spent work limit ends the first try as ever. The merge gate, the sector test (`faces_share_one_wall`, `query/face/p1.rs`) and the run along a copied edge (`coincident_copy_run.rs`) accept the same pairs. The sector test also tells two planes apart from their faces (`faces_on_other_surfaces`, `query/face/p1.rs`): two planes closer than 0.001° at a common edge are not coincident when a point of either face is proved to lie farther than the two faces' coincidence tolerance (the coincidence rule below) from the other's plane (walls through a common edge at a tiny angle, within tolerance near it and apart beyond); two planes whose gap cannot change by that tolerance over the faces (the sine of their angle times the diagonal of the faces' box) stand at an offset and part only past the two zone tolerances' sum, the intersection tolerance at which `edge_solutions` placed their common edge on both. The gap is read on each edge curve dropped onto its face's own plane, since the exact edge lies on the plane within the edge's tolerance τ_e of the curve while the curve may stand τ_e + τ_f off it; the band grows by τ_e times the sine of the planes' angle for that. The proof is an enclosure, never samples: a line's ends, and on a B-spline or conic edge the ends of its Bézier pieces, halved by de Casteljau while their hull leaves the band. Two planes, two different kinds (tangent, they can stay within the tolerance over a patch) and any pair with an offset, B-spline, extrusion or revolution keep the sector's answer.
 
+**Walls a hair apart.** Two parallel planes, or the walls of two cylinders of about one radius on
+parallel axes, that stand farther apart than the coincidence tolerance are two places, but some steps
+still take what lies within the sum of both operands' tolerances for one. For the planes, both
+operands are read at an eighth of that distance before the faces are paired, where each passes its
+check there (`distinct_parallel_planes`, `boolean/operand_tolerances.rs`). Two such cylinders, as a
+rod through a bore of its own radius, cross in two lines and leave a crescent on either side, whose
+thickness is the distance (`distinct_parallel_cylinders`; two rods end to end meet in their rims alone
+and have none). The lines run nearly along both walls, so where a seam lies beside one of them the
+finer tolerance parts what the operands' own took for one line, and the boolean can be refused.
+`boolean_with` of two solids therefore runs first with the operands tightened to resolve the crescent
+(`with_walls_apart`, `solidcore-ops/src/boolean.rs`), takes a sound body that has every piece of the
+operands, and otherwise puts both operands back and does what it does for any others (tests
+`a_rod_through_a_ring_of_its_own_radius_a_hair_off_its_axis` and
+`a_rod_whose_seam_lies_where_its_wall_crosses_the_bores_joins`). The other entry points (the copying
+union and intersection, unions of a list, imprints, trims) do not make that run.
+
+![A ring seen along its axis with a rod of the bore's radius in it, the rod's axis d to the right of the bore's, drawn far too large. The two circles cross at the top and the bottom. On the right the rod reaches into the ring by a crescent d thick, on the left the same crescent is a gap. Beside it, two bars over the distance d. Before: up to 0.00001 mm one wall, from there to 0.00002 mm some steps take the two for one wall and others for two, past that two walls. Now: up to 0.00001 mm one wall, past it two.](booleans/walls-a-hair-apart.svg)
+
+*Look at the band between 0.00001 and 0.00002 mm: the steps of the boolean disagreed there on whether
+the crescent is there, and both operands are now read finely enough to see it.*
+
 **Near-coincident strips.** Two planar faces crossing at a small angle θ meet in a line fixed only
 to tol / sin θ. The crossing is no event when, on each side of it, one of the two faces lies over its
 whole boundary within the intersection tolerance of the other face's plane. Then the two faces lie
@@ -960,6 +981,15 @@ where to look. Upstream merges everything within it, and points 1.4e-4 to 1.7e-4
 crossing a 0.3 mm sphere twice, each crossing fixed to 5e-6) became one vertex: the arc between them
 a loop, the boolean the sphere alone or "no radial sector of the edge takes the new edge use".
 
+Where the piece of a curve that closes an intersection loop runs through a vertex of each operand,
+as a circle does past a pocket's corner where the seam of the circle's cone ends, no one edge of
+either operand closes the loop. The two vertices are then one point when they lie within their
+intersection tolerance of each other, and the two short edges beside them on the one operand lie
+along those on the other, proved over their whole lengths (`relate_across_a_corner`). A loop's end
+within reach of the joined vertex is no vertex of its own, and such a cut is still refused
+(`solidcore-ops` `boolean.rs`,
+`a_cone_cut_meets_a_pocket_whose_corner_is_a_hair_off_the_end_of_its_seam`).
+
 On curved edges upstream makes two points one up to five times their summed tolerances apart, and it
 takes a point farther off a face than its tolerance for one outside the face. Both fail beside a
 cylinder's seam (tangency-labs/solidcraft#42578): two walls that cross midway between their seams,
@@ -1033,7 +1063,13 @@ nothing proves two places: once every face pair's proto vertices are made, each 
 combined (`combine_proto_vertices_not_proved_apart`), and a proto edge between them becomes a
 self-loop that is dropped within its ends' reach or refused (WR-214), or kept where it is a ring
 whose ends both lie on the vertex, within its tolerance and the proto edge's: that is a closed edge on
-one vertex, and only the scraps beside it in the same proto edge are dropped (#39719). A scrap and a
+one vertex, and only the scraps beside it in the same proto edge are dropped (#39719). A ring whose
+ends pass that tolerance by grazing the vertex is one too, where nothing proves them apart from it, and
+the vertex grows to hold them (`ends_graze_one_vertex`): a ring's rounded end and the round cutter
+that touches it along the arc of its seam lie 2e-10 apart, a coordinate's ninth decimal, so the curve
+that the cutter leaves on the ring's outside, radius 4.5, starts and ends √(2 · 4.5 · 2e-10) = 4.3e-5
+to either side of the seam's corner (#20533;
+`a_round_cutter_touching_a_rings_end_along_an_arc_cuts_it`, `solidcore-ops/tests/boolean.rs`). A scrap and a
 ring at one vertex are two proto edges to begin with, where the ring's midpoint is proved farther from
 the vertex than the scrap's hull reaches, by more than the capture distance: the scrap's midpoint lies
 on the ring, but the ring's does not lie on the scrap (`midpoint_leaves_definition`). A box corner 1.58e-5 inside a
@@ -1055,7 +1091,14 @@ splits a self-loop longer than twice its tolerance into two definitions, one at 
 the same two edges, and the merge refused the vertex for both ends (`MergedVertexReaches`). The
 piece's ends are one place along the round's edge, and it is absorbed into the corner's definition,
 as a piece grazing a face is (`grazing_self_loop_absorbable`, `proto_topology/p2.rs`;
-`a_chamfered_bar_flush_with_a_slabs_rounded_edge_joins`, `solidcore-ops/tests/boolean.rs`). A
+`a_chamfered_bar_flush_with_a_slabs_rounded_edge_joins`, `solidcore-ops/tests/boolean.rs`). Where one
+of the two edges is a seam, the piece must also lie along the other one, proved on its own curve or,
+where a spline was fitted to it, only if it is a stretch of that edge itself: a groove's end face that
+touches a turned cone along its seam, its lower edge 1e-10 inside, meets the cone twice, 4.6e-5 to
+either side of the seam (#20533; `a_groove_ending_along_a_cones_seam_is_cut`). A stretch of the edge
+itself counts only where no other curve runs from this corner to another of the seam's
+(`curve_runs_beside_seam`): a line along which two faces touch, turned 7e-6 off the seam, would bound
+a sliver with it, and the corner stays split. A
 straight piece crosses an edge once, so its two ends are two crossings and it still splits: two boxes'
 edges that cross askew, 1.09e-5 deep, are refused with one corner there
 (`edges_that_cross_askew_or_near_an_end_still_join`). A stretch whose ends lie apart along both edges

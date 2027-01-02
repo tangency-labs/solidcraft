@@ -3693,6 +3693,243 @@ fn a_value_that_works_out_to_negative_zero_is_reported_as_zero() {
     assert_eq!(run(&mut s, "expr.evaluate", json!({"expression": "-0.1 - 0.2"}))["value"], json!(-0.3));
 }
 
+/// A turned part's profile in the XY plane: a wall of radius 12.5 up from the axis, a top line of
+/// length 100, a 0.5 chamfer at its end and an end face of length 12 down to the axis. Returns the
+/// session, the sketch feature, the references of the profile's five corners and the name of the
+/// end face's parameter.
+fn chamfered_profile() -> (Session, u64, Vec<String>, String) {
+    let (r, c, l) = (12.5, 0.5, 100.0);
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    let drawn = run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, r], [l, r], [l + c, r - c], [l + c, 0]], "closed": true}));
+    // The lines, in the order drawn: wall, top, chamfer, end face, bottom.
+    let lines: Vec<String> = drawn["created"]["curves"].as_array().into_iter().flatten().filter_map(|id| id.as_str().map(str::to_string)).collect();
+    assert_eq!(lines.len(), 5, "{drawn}");
+    let mut corners = vec![format!("{}.start", lines[0])];
+    corners.extend(lines.iter().take(4).map(|line| format!("{line}.end")));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": corners[0].as_str(), "b": "origin"}));
+    for (line, mode) in [(0, "vertical"), (1, "horizontal"), (3, "vertical"), (4, "horizontal")] {
+        run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": lines[line].as_str(), "mode": mode}));
+    }
+    run(&mut s, "sketch.dimension", json!({"entities": [lines[0].as_str()], "value": r}));
+    run(&mut s, "sketch.dimension", json!({"entities": [lines[1].as_str()], "value": l}));
+    run(&mut s, "sketch.dimension", json!({"entities": [lines[2].as_str()], "value": c * 2f64.sqrt()}));
+    let face = run(&mut s, "sketch.dimension", json!({"entities": [lines[3].as_str()], "value": r - c}));
+    let face = face["param"].as_str().expect("the end face's dimension").to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let feature = s.doc.find_feature("Profile").expect("Profile").id;
+    (s, feature, corners, face)
+}
+
+/// The profile's corners as the evaluated sketch has them now.
+fn profile_points(s: &Session, feature: u64, corners: &[String]) -> Vec<[f64; 2]> {
+    let state = s.model.state();
+    let Some(solved) = state.sketch(feature) else { return Vec::new() };
+    let sk = &solved.sketch;
+    corners.iter().filter_map(|c| sk.resolve_point(c).and_then(|p| sk.point(p))).map(|p| [p.x, p.y]).collect()
+}
+
+/// A turned part's profile with a bevel of size `c` at the end of its top line, whose length `L` and
+/// height `r` are user parameters, extruded 5 mm. Changing both in one go keeps the bevel on its
+/// side, in either order of the names, and so does typing the old values back one by one. The
+/// volumes are those of the rectangle `L + c` by `r` less the bevel's triangle, 5 mm thick.
+#[test]
+fn two_values_changed_together_keep_a_bevel_on_its_side_there_and_back() {
+    let c = 1.683;
+    let expected = |l: f64, r: f64| 5.0 * ((l + c) * r - c * c / 2.0);
+    for ((l0, r0), (l1, r1)) in [((20.902, 9.677), (45.984, 14.515)), ((45.984, 14.515), (20.902, 9.677))] {
+        let mut s = Session::default();
+        for (name, value) in [("r", r0), ("L", l0), ("c", c)] {
+            run(&mut s, "parameters.add", json!({"name": name, "expression": format!("{value} mm")}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+        let corners = [[0.0, 0.0], [0.0, r0], [l0, r0], [l0 + c, r0 - c], [l0 + c, 0.0]];
+        run(&mut s, "sketch.line", json!({"points": corners, "closed": true, "infer": false}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "origin"}));
+        for (line, mode) in [("l1", "vertical"), ("l2", "horizontal"), ("l4", "vertical"), ("l5", "horizontal")] {
+            run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": line, "mode": mode}));
+        }
+        for (line, value) in [("l1", "r"), ("l2", "L"), ("l3", "c*sqrt(2)"), ("l4", "r-c")] {
+            run(&mut s, "sketch.dimension", json!({"entities": [line], "value": value}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "P", "distance": 5, "operation": "new", "body_name": "Q"}));
+        let mm = |v: f64| format!("{v} mm");
+        let is = |s: &mut Session, l: f64, r: f64, when: &str| {
+            let (now, want) = (volume(s), expected(l, r));
+            assert!((now - want).abs() < 1e-6 * want, "L {l0} r {r0} to L {l1} r {r1}, {when}: {now}, not {want}");
+        };
+        is(&mut s, l0, r0, "as drawn");
+        let both = run(&mut s, "parameters.change", json!({"changes": {"L": mm(l1), "r": mm(r1)}}));
+        is(&mut s, l1, r1, "both changed");
+        assert!(both.get("sketch_notes").is_none(), "no corner turned: {both}");
+        run(&mut s, "parameters.change", json!({"name": "L", "expression": mm(l0)}));
+        run(&mut s, "parameters.change", json!({"name": "r", "expression": mm(r0)}));
+        is(&mut s, l0, r0, "typed back");
+    }
+}
+
+/// An end face made longer than the wall's top turns the chamfer's corner over on purpose (the
+/// bevel becomes a bump): the solve keeps the only solution there is, and says so in `sketch_notes`,
+/// naming the sketch, the dimension and where, and asking to check it, without warning on the
+/// sketch feature or saying it is wrong. (The face's first point cannot be held there: the wall
+/// and the axis place the other end.)
+#[test]
+fn a_corner_a_value_turns_over_on_purpose_is_told_neutrally() {
+    let (mut s, feature, corners, face) = chamfered_profile();
+    let reply = run(&mut s, "parameters.change", json!({"name": face.as_str(), "expression": "13 mm"}));
+    let warning = s.model.result(feature).and_then(|r| r.warning.clone());
+    assert_eq!(warning, None, "a turned corner is no sketch warning: {reply}");
+    assert!(reply.get("warnings").is_none(), "{reply}");
+    let notes: Vec<String> = reply["sketch_notes"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("Profile") && n.contains("turned") && n.contains(&format!("`{face}`")) && n.contains("check that this is intended")),
+        "{reply}"
+    );
+    assert!(!notes.iter().any(|n| n.contains("allow both sides")), "{notes:?}");
+    // The chamfer's end is above the top line now, as the new value gives it.
+    let points = profile_points(&s, feature, &corners);
+    assert!(points.get(3).is_some_and(|p| (p[1] - 13.0).abs() < 1e-6), "{points:?}");
+}
+
+/// When a sketch also rebuilds a text whose expression gives it different words in the same
+/// evaluation that turns a corner of two lines over, `parameters.change` pairs the stored sketch
+/// with the rebuilt text entities so `sketch_notes` still names the sketch, dimension and corner,
+/// without warning on the sketch feature.
+#[test]
+fn a_turned_corner_is_still_told_when_a_text_rebuilds_in_the_same_change() {
+    let (r, l, c) = (12.5, 100.0, 0.5);
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "face_len", "expression": format!("{} mm", r - c)}));
+    run(&mut s, "parameters.add", json!({"name": "Label", "expression": "I", "unit": "text"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    let drawn = run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, r], [l, r], [l + c, r - c], [l + c, 0]], "closed": true}));
+    let lines: Vec<String> = drawn["created"]["curves"].as_array().into_iter().flatten().filter_map(|id| id.as_str().map(str::to_string)).collect();
+    assert_eq!(lines.len(), 5, "{drawn}");
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{}.start", lines[0]), "b": "origin"}));
+    for (line, mode) in [(0, "vertical"), (1, "horizontal"), (3, "vertical"), (4, "horizontal")] {
+        run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": lines[line].as_str(), "mode": mode}));
+    }
+    run(&mut s, "sketch.dimension", json!({"entities": [lines[0].as_str()], "value": r}));
+    run(&mut s, "sketch.dimension", json!({"entities": [lines[1].as_str()], "value": l}));
+    run(&mut s, "sketch.dimension", json!({"entities": [lines[2].as_str()], "value": c * 2f64.sqrt()}));
+    let face = run(&mut s, "sketch.dimension", json!({"entities": [lines[3].as_str()], "value": "face_len"}));
+    let face_param = face["param"].as_str().expect("the end face's dimension parameter").to_string();
+    run(&mut s, "sketch.text", json!({"text_expression": "Label", "at": [20, 20], "height": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    let feature = s.doc.find_feature("Profile").expect("Profile").id;
+    let reply = run(&mut s, "parameters.change", json!({"changes": {"Label": "WWM", "face_len": "13 mm"}}));
+    assert_eq!(s.model.result(feature).and_then(|res| res.warning.as_deref()), None, "a turned corner is no sketch warning: {reply}");
+    let notes = reply["sketch_notes"].as_array().cloned().unwrap_or_default();
+    assert!(
+        notes.iter().filter_map(|n| n.as_str()).any(|n| n.contains("Profile")
+            && n.contains("turned")
+            && n.contains(&format!("`{face_param}`"))
+            && n.contains("check that this is intended")),
+        "reply {reply}"
+    );
+}
+
+/// The notched block from #29849: a 40 × 30 block with a 20 × 20 notch whose wall `l4` is driven
+/// by user parameter `D` (20 mm), extruded 10 mm with every profile.
+fn notched_block_for_notes() -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "D", "expression": "20 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30], [20, 30], [20, 10], [0, 10]], "closed": true, "infer": true}));
+    for (line, value) in [("l1", "40 mm"), ("l2", "30 mm"), ("l3", "20 mm"), ("l4", "D")] {
+        run(&mut s, "sketch.dimension", json!({"entities": [line], "value": value}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "name": "Block"}));
+    let profile = s.doc.find_feature("Profile").expect("Profile").id;
+    (s, profile)
+}
+
+/// Setting `D` on the notched block (#29849) from 35 mm back to 20 mm repairs the outline:
+/// `warnings` lists only `Block` ending its self-crossing warning (`null`) with no turned-corner
+/// warning on `Profile`, while `sketch_notes` reports the 2 corners of `Profile` that turned back.
+#[test]
+fn notched_block_d_from_35_to_20_tells_turned_corners_only_in_sketch_notes() {
+    for many in [false, true] {
+        let (mut s, profile) = notched_block_for_notes();
+        let change = |s: &mut Session, expr: &str| {
+            let p = if many { json!({"changes": {"D": expr}}) } else { json!({"name": "D", "expression": expr}) };
+            run(s, "parameters.change", p)
+        };
+        let to_35 = change(&mut s, "35 mm");
+        assert_eq!(s.model.result(profile).and_then(|r| r.warning.as_deref()), None, "{to_35}");
+        assert!(to_35["sketch_notes"].as_array().is_some_and(|n| n.len() == 1), "{to_35}");
+
+        let back = change(&mut s, "20 mm");
+        assert_eq!(s.model.result(profile).and_then(|r| r.warning.as_deref()), None, "{back}");
+        let warnings = back["warnings"].as_array().cloned().unwrap_or_default();
+        assert_eq!(warnings, vec![json!({"feature": "Block", "warning": null})], "{back}");
+        let notes = back["sketch_notes"].as_array().cloned().unwrap_or_default();
+        assert_eq!(notes.len(), 1, "{back}");
+        let note = notes[0].as_str().unwrap_or_default();
+        assert!(note.contains("`Profile`") && note.contains("turned 2 corner(s)") && note.contains("check that this is intended"), "{back}");
+    }
+}
+
+/// A run of edits left to its last step: the height of a box, which the notched block's wall reads,
+/// goes from 20 to 35 mm and turns the block's corners, and a `parameters.change` of another
+/// parameter evaluates it. Its reply has the note, once, whether it renames, comments or changes a
+/// value, and where a driven dimension has the run evaluated before the change is made.
+#[test]
+fn the_change_that_evaluates_a_run_tells_the_corners_the_run_turned() {
+    let last = [json!({"name": "Other", "new_name": "Else"}), json!({"name": "Other", "comment": "c"}), json!({"changes": {"Other": "6 mm"}})];
+    for driven in [false, true] {
+        for p in &last {
+            let (mut s, _) = notched_block_for_notes();
+            run(&mut s, "parameters.add", json!({"name": "Other", "expression": "5 mm"}));
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 10, "width": 10, "height": 20, "corner": [100, 0, 0], "operation": "new_body", "body_name": "Gauge"}),
+            );
+            let gauge = s.doc.features.last().expect("the box").id;
+            let height = s.doc.feature(gauge).and_then(|f| f.param_names.last().cloned()).expect("the height's name");
+            run(&mut s, "parameters.change", json!({"name": "D", "expression": height}));
+            if driven {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Measured"}));
+                run(&mut s, "sketch.line", json!({"points": [[0, 50], [10, 50]], "ids": ["measured"], "connect": false}));
+                run(&mut s, "sketch.dimension", json!({"entities": ["measured"], "driven": true, "name": "gauge"}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            s.set_defer_edit_refreshes(true);
+            let left = run(&mut s, "timeline.edit", json!({"feature": gauge, "set": {"height": "35"}}));
+            assert_eq!(left["recomputed"], 0, "left for the change: {left}");
+            s.set_defer_edit_refreshes(false);
+            let told = run(&mut s, "parameters.change", p.clone());
+            let notes = told["sketch_notes"].as_array().cloned().unwrap_or_default();
+            assert!(notes.len() == 1 && notes[0].as_str().is_some_and(|n| n.contains("`Profile`")), "driven {driven}, {p}: {told}");
+            let after = run(&mut s, "parameters.change", json!({"name": "D", "comment": "the wall"}));
+            assert!(after.get("sketch_notes").is_none(), "driven {driven}, {p}: told once: {after}");
+        }
+    }
+}
+
+/// Setting `D` on the notched block (#29849) from 35 mm to 40 mm turns no corner and changes no
+/// warning: neither `warnings` nor `sketch_notes` reports anything.
+#[test]
+fn notched_block_d_from_35_to_40_leaves_warnings_and_sketch_notes_empty() {
+    for many in [false, true] {
+        let (mut s, profile) = notched_block_for_notes();
+        let change = |s: &mut Session, expr: &str| {
+            let p = if many { json!({"changes": {"D": expr}}) } else { json!({"name": "D", "expression": expr}) };
+            run(s, "parameters.change", p)
+        };
+        change(&mut s, "35 mm");
+        let to_40 = change(&mut s, "40 mm");
+        assert_eq!(s.model.result(profile).and_then(|r| r.warning.as_deref()), None, "{to_40}");
+        assert!(to_40.get("warnings").is_none(), "{to_40}");
+        assert!(to_40.get("sketch_notes").is_none(), "{to_40}");
+    }
+}
+
 /// #23248: a 10 x `E` rectangle with its two top corners rounded r 1. `E` from 3 to 2 would turn
 /// the rounds' corners over, and from 2 to 2.2 the sketch conflicts. Either change, one value or
 /// in `changes`, is refused with the values as they were, so the solid still matches `E`: the

@@ -24,10 +24,10 @@ use crate::schema::browser::{
     BrowserUngroupParams, BrowserUngrouped, BrowserVisibilityParams, BrowserVisibilityResult, DocumentCertifyGeometryParams,
     DocumentCertifyGeometryResult, DocumentUnitsParams, DocumentUnitsResult, FindParams, FindResult, FlipAxis, FrameFaceParam, HiddenByFolder,
     Isolated, MAX_FOLD_KEY_BYTES, MAX_FOLD_KEYS, OccurrenceEnableParams, OccurrenceEnableResult, OpacityState, PlaneFrame, PlaneSizeParams,
-    PlaneSized, RedefineAttachment, RedefineSketchParams, RedefineSketchResult, RenamedBody, RepairDone, RepairFace, RepairHole, RepairParams,
-    RepairResult, RepairSewn, ShowHiddenAtParams, ShownHiddenBody, ViewApplyParams, ViewDeleteParams, ViewDeleted, ViewFrameParams, ViewFrameResult,
-    ViewHome, ViewListParams, ViewListResult, ViewRenameParams, ViewRenamed, ViewResetHomeParams, ViewSaveParams, ViewSaved, ViewSetHomeParams,
-    VisibilityState,
+    PlaneSized, RedefineAttachment, RedefineSketchParams, RedefineSketchResult, RenamedBody, RepairDone, RepairFace, RepairHole, RepairLoose,
+    RepairParams, RepairResult, RepairSewn, ShowHiddenAtParams, ShownHiddenBody, ViewApplyParams, ViewDeleteParams, ViewDeleted, ViewFrameParams,
+    ViewFrameResult, ViewHome, ViewListParams, ViewListResult, ViewRenameParams, ViewRenamed, ViewResetHomeParams, ViewSaveParams, ViewSaved,
+    ViewSetHomeParams, VisibilityState,
 };
 use crate::schema::view_navigation::CameraReply;
 use crate::schema::{TypedContract, output_schema_for};
@@ -83,7 +83,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&REPAIR_CONTRACT)
         .output(output_schema_for::<RepairResult>)
         .params(
-            "body: its name (a part the modelling kernel refuses, or an open part that should be a solid); gap?: expr (default 0.2 mm, at most 1 mm: free edges that pair up within it are sewn, each sewn edge carrying its own gap as its tolerance); patch_holes?: bool (default false: loops of free edges left are patched, in the plane of the faces around them where those are that plane, else tangent to them, and sewn in; otherwise the reply offers the patches); name? → the feature, and repair: what changed face by face (rebuilt and refused faces, sewn gaps, holes with their surface.patch), faces and largest edge tolerance before and after, closed, modelling, volume. Refused with why when nothing applies",
+            "body: its name (a part the modelling kernel refuses, or an open part that should be a solid); gap?: expr (default 0.2 mm, at most 1 mm: free edges that pair up within it are sewn, each sewn edge carrying its own gap as its tolerance); patch_holes?: bool (default false: loops of free edges left are patched, in the plane of the faces around them where those are that plane, else tangent to them, and sewn in; a loose sheet of faces that encloses no volume with its patches is left out and named; otherwise the reply offers the patches); name? → the feature, and repair: what changed face by face (rebuilt and refused faces, sewn gaps, holes with their surface.patch, loose_faces left out with a point and the nearest gap, maybe_voids: the faces of closed shells inside the part kept as solids because it could not be told whether they are voids, solids_made_voids: the faces of solids inside the part that were made voids), faces and largest edge tolerance before and after, closed, modelling, volume. Refused with why when nothing applies",
         ),
     CommandSpec::new("sketch.redefine", "Redefine Sketch Plane", crate::checked!("sketch.redefine", redefine_sketch))
         .icon("plane")
@@ -3850,6 +3850,13 @@ fn repair_body(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             })
             .collect(),
+        loose_faces: report
+            .loose_faces
+            .iter()
+            .map(|l| RepairLoose { faces: l.faces.clone(), at: [l.at.x, l.at.y, l.at.z], nearest_gap: l.nearest_gap })
+            .collect(),
+        maybe_voids: report.maybe_voids.clone(),
+        solids_made_voids: report.solids_made_voids.clone(),
         faces: report.faces,
         largest_edge_tolerance: report.largest_edge_tolerance,
         closed: report.closed,
@@ -3988,8 +3995,8 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
 /// `name (2)`, `name (3)`… that is its own name now, or that no body has (the listed ones
 /// included, as they are renamed one after another), no Remove feature and no settings of a body
 /// that is gone keep, no used-up body had beside them ([`used_up_names`]), no body that isn't in the
-/// model has where a feature uses it together with this one ([`used_together`]), and no earlier body
-/// of the list took.
+/// model has where a feature uses it together with this one ([`used_together`]) or would take one for the
+/// other ([`mistaken_once_back`]), and no earlier body of the list took.
 fn numbered_names(s: &Session, olds: &[String], name: &str) -> Vec<String> {
     let st = s.model.state();
     // Sets, not lists: with up to MAX_RENAMED_BODIES bodies, each trying many candidates, a
@@ -4004,7 +4011,9 @@ fn numbered_names(s: &Session, olds: &[String], name: &str) -> Vec<String> {
     taken.extend(kept.iter().map(String::as_str));
     taken.extend(used_up_names(s, olds, |n| n.starts_with(name)).into_keys());
     let together = used_together(s, olds, |n| n.starts_with(name));
-    let apart: HashSet<(&str, &str)> = together.iter().map(|t| (t.source.as_str(), t.name.as_str())).collect();
+    let back = mistaken_once_back(s, olds, |n| n.starts_with(name));
+    let back = back.iter().map(|(both, _)| both);
+    let apart: HashSet<(&str, &str)> = together.iter().chain(back).map(|t| (t.source.as_str(), t.name.as_str())).collect();
     let mut given: HashSet<String> = HashSet::with_capacity(olds.len());
     let mut out: Vec<String> = Vec::with_capacity(olds.len());
     for old in olds {
@@ -4141,6 +4150,58 @@ fn used_together(s: &Session, sources: &[String], wanted: impl Fn(&str) -> bool)
     found
 }
 
+/// The names `wanted` accepts of bodies whose feature is suppressed, fails or lies past the history
+/// marker, where a feature that uses only that body, or only one of the `sources`, by its name would take
+/// one for the other once both are there, each with the feature that makes the body (#40709). Of two
+/// bodies of one name the one made first keeps it: what uses the one made later finds the first. Two
+/// bodies that no row of the configuration table has together can share a name.
+///
+/// Read from the names the features store: nothing is built for it. A name counts as used up where a
+/// Combine between the two features takes the earlier body as a tool.
+fn mistaken_once_back(s: &Session, sources: &[String], wanted: impl Fn(&str) -> bool) -> Vec<(UsedTogether, String)> {
+    let st = s.model.state();
+    let unbuilt = |id: u64| s.model.result(id).is_none_or(|r| r.skipped || r.error.is_some());
+    let gone: Vec<(usize, &solidcraft_doc::Feature, BTreeSet<&str>)> = (s.doc.features.iter().enumerate())
+        .filter(|(_, f)| unbuilt(f.id))
+        .map(|(made, f)| (made, f, names_it_makes(f).filter(|name| wanted(name) && st.body(name).is_none()).collect::<BTreeSet<_>>()))
+        .filter(|(_, _, names)| !names.is_empty())
+        .collect();
+    if gone.is_empty() {
+        return Vec::new();
+    }
+    let used: Vec<HashSet<String>> = s.doc.features.iter().map(|f| bodies_used(f).into_iter().collect()).collect();
+    // The first feature from `from` on that uses the body `name` by its name.
+    let user =
+        |name: &str, from: usize| s.doc.features.iter().zip(&used).skip(from).find(|(_, used)| used.contains(name)).map(|(f, _)| f.name.clone());
+    // Whether a Combine after the feature at `from` and before the one at `to` takes the body `name`.
+    let used_up = |name: &str, from: usize, to: usize| {
+        let maker = s.doc.features.get(from).map(|f| f.id);
+        s.doc.features.iter().take(to).skip(from + 1).any(|f| match &f.kind {
+            FeatureKind::Combine { tools, tool_features, keep_tools: false, .. } if !f.suppressed => {
+                tools.iter().any(|tool| tool.0 == name) || tool_features.iter().any(|id| Some(id.0) == maker)
+            }
+            _ => false,
+        })
+    };
+    let mut found = Vec::new();
+    for source in sources {
+        let Some(maker) = st.body(source).map(|b| b.feature) else { continue };
+        let holder = join_piece_owner(s, &st, source).unwrap_or(maker);
+        let Some(at) = s.doc.features.iter().position(|f| f.id == holder) else { continue };
+        let of_source = user(source, first_reference(s, Some(at), source, &split_pieces(s, holder)).max(at + 1));
+        for (made, f, names) in gone.iter().filter(|(_, f, _)| f.id != holder && !s.configuration_alternatives(holder, f.id)) {
+            for name in names.iter().filter(|name| ***name != **source) {
+                let (feature, used_up) =
+                    if *made < at { (of_source.clone(), used_up(name, *made, at)) } else { (user(name, made + 1), used_up(source, at, *made)) };
+                if let Some(feature) = feature.filter(|_| !used_up) {
+                    found.push((UsedTogether { source: source.clone(), name: name.to_string(), feature }, f.name.clone()));
+                }
+            }
+        }
+    }
+    found
+}
+
 /// Whether a feature that uses two bodies would take one for the other if both were called `name`: the
 /// body to rename, held by the feature at `at` and used by its name or not (`by_name`), and the body that
 /// has the name now (`gone_by_name`). The one made first keeps the name, and what uses the other by its
@@ -4168,6 +4229,17 @@ fn stored_names(f: &solidcraft_doc::Feature) -> impl Iterator<Item = &str> {
         _ => None,
     };
     f.stored_body_names().chain(members.into_iter().flatten()).map(String::as_str).filter(|name| !name.is_empty())
+}
+
+/// Those of [`stored_names`] that `f` has for bodies it makes as it is now: a join stores names of its own
+/// from before it was turned into one, and a cut those of what it kept before.
+fn names_it_makes(f: &solidcraft_doc::Feature) -> impl Iterator<Item = &str> {
+    let joins = solidcraft_doc::feature_operation(f) == Some(solidcraft_doc::Operation::Join);
+    let unused = move |name: &str| {
+        let has = |names: &[String]| names.iter().any(|n| n == name);
+        !has(&f.split_names) && (joins && has(&f.body_names) || !f.keep_removed && has(&f.kept_names) && !has(&f.body_names))
+    };
+    stored_names(f).filter(move |name| !unused(name))
 }
 
 /// The features `f` picks for their bodies, those that these pick, and so on.
@@ -4948,7 +5020,8 @@ fn apply_feature_body_renames(
 /// Rename the body `given` (or the body a placed copy's name shows) to `name`. With
 /// `move_removed`, a body a Remove feature removed, or another feature used up, under `name` moves
 /// aside first ([`move_removed_body_aside`]), and the name is refused when it can't. So is the name of a
-/// body that isn't in the model and that a feature uses together with this one ([`used_together`]).
+/// body that isn't in the model and that a feature uses together with this one ([`used_together`]) or
+/// would take for it ([`mistaken_once_back`]).
 /// Without `move_removed`, the name of a removed body is refused, and that of a used-up body or one that
 /// isn't in the model is not looked at.
 pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, move_removed: bool) -> Result<BodyRenamed> {
@@ -4994,6 +5067,14 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
             cmd,
             format!(
                 "`{feature}` uses both `{old}` and a body called `{name}` that isn't in the model now (it is used up, or its feature is suppressed, fails or lies past the history marker), so they can't share that name; choose a different body name"
+            ),
+        ));
+    }
+    if move_removed && let Some((UsedTogether { feature, .. }, maker)) = mistaken_once_back(s, std::slice::from_ref(&old), |n| n == name).first() {
+        return Err(bad(
+            cmd,
+            format!(
+                "`{name}` is the name of a body of feature `{maker}`, which is suppressed, after the history marker or failing now, and `{feature}` would use the wrong one of the two once it is back; choose a different body name"
             ),
         ));
     }
@@ -5813,6 +5894,78 @@ mod tests {
         assert!(s.model.state().body("KB").is_some_and(|b| !b.body.is_surface()), "the body both placements show is closed");
         let err = s.execute("body.repair", &json!({"body": "KB (K:9)"})).unwrap_err().to_string();
         assert!(err.contains("no body `KB (K:9)`"), "{err}");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #39294: a box whose lid floats 0.5 mm over it, more than the gap. Patch Holes closes the box,
+    /// leaves the loose lid out and names it, instead of a second lid under it (2400 mm²). By hand:
+    /// 20 x 20 x 10 mm³ and 2 (400 + 200 + 200) mm². One undo brings the lid back, and a redo, or a
+    /// design opened again, gives the repaired box with what was said of it.
+    #[test]
+    fn repair_part_leaves_a_loose_lid_out_and_names_it() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "P"}));
+        run(&mut s, "surface.unstitch", json!({"body": "P", "faces": [[10, 10, 10]]}));
+        run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [0, 0, 0.5]}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["P", "Body1"], "tolerance": 0.001, "allow_open": true}));
+        let measured = |s: &mut Session| {
+            let m = run(s, "inspect.measure", json!({"bodies": ["P"]}))["bodies"][0].clone();
+            (m["volume_mm3"].as_f64().unwrap_or(0.0), m["area_mm2"].as_f64().unwrap())
+        };
+        let part = |s: &Session| s.model.state().body("P").unwrap().body.clone();
+        let faces = |b: &solidcraft_kernel::Body| b.face_count();
+        let before = serde_json::to_string(&*s.doc).unwrap();
+        assert_eq!(faces(&part(&s)), 6);
+
+        let reply = run(&mut s, "body.repair", json!({"body": "P", "patch_holes": true}));
+        let done = &reply["repair"];
+        let [loose] = done["loose_faces"].as_array().unwrap().as_slice() else { panic!("{reply}") };
+        let lid = loose["faces"][0].as_u64().unwrap();
+        assert!(loose["faces"].as_array().unwrap().len() == 1 && lid < 6, "{loose}");
+        let near = |v: &Value, want: f64| (v.as_f64().unwrap() - want).abs() < 1e-6;
+        assert!(near(&loose["at"][0], 10.0) && near(&loose["at"][1], 10.0) && near(&loose["at"][2], 10.5), "{loose}");
+        assert!(near(&loose["nearest_gap"], 0.5), "{loose}");
+        let said = "1 loose face was left out. It is 0.5 mm away from the part, more than the gap of 0.2 mm.";
+        assert_eq!(reply["warning"], said);
+        assert_eq!((&done["closed"], &done["modelling"], &done["faces"]), (&json!(true), &json!(true), &json!([6, 6])));
+        assert_eq!(done["holes"].as_array().unwrap().len(), 1, "the box's own: {done}");
+        let is_the_box = |s: &mut Session| {
+            let (volume, area) = measured(s);
+            assert!((volume - 4000.0).abs() < 1e-6 && (area - 1600.0).abs() < 1e-6, "{volume} mm³, {area} mm²");
+            let b = part(s);
+            assert_eq!((faces(&b), b.shell_count(), b.is_surface()), (6, 1, false));
+        };
+        is_the_box(&mut s);
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(serde_json::to_string(&*s.doc).unwrap(), before);
+        let back = part(&s);
+        assert!(faces(&back) == 6 && back.is_surface() && (back.exact_bounds().unwrap().max.z - 10.5).abs() < 1e-6, "the lid is there again");
+        run(&mut s, "edit.redo", json!({}));
+        is_the_box(&mut s);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Lid.scraft").to_string_lossy().to_string();
+        run(&mut s, "file.save_as", json!({"path": path}));
+        let mut again = Session::default();
+        run(&mut again, "doc.open", json!({"path": path}));
+        is_the_box(&mut again);
+        let feature = reply["feature"].as_u64().unwrap();
+        assert_eq!(again.model.result(feature).unwrap().warning.as_deref(), Some(said));
+
+        // The same part from a STEP file is repaired the same.
+        run(&mut s, "edit.undo", json!({}));
+        let step = dir.path().join("lid.step").to_string_lossy().to_string();
+        run(&mut s, "file.export", json!({"path": step}));
+        let mut imported = Session::default();
+        run(&mut imported, "file.insert_step", json!({"path": step}));
+        let name = imported.model.state().bodies[0].name.clone();
+        let reply = run(&mut imported, "body.repair", json!({"body": name, "patch_holes": true}));
+        let [loose] = reply["repair"]["loose_faces"].as_array().unwrap().as_slice() else { panic!("{reply}") };
+        assert!(near(&loose["nearest_gap"], 0.5) && near(&loose["at"][2], 10.5), "{loose}");
+        assert_eq!(reply["warning"], said);
+        let m = run(&mut imported, "inspect.measure", json!({"bodies": [name]}))["bodies"][0].clone();
+        assert!((m["volume_mm3"].as_f64().unwrap() - 4000.0).abs() < 1e-6 && (m["area_mm2"].as_f64().unwrap() - 1600.0).abs() < 1e-6, "{m}");
     }
 
     #[cfg(feature = "solidcore")]
@@ -8266,6 +8419,239 @@ mod tests {
                 assert_eq!(names(&s), ["Plate"]);
             }
             assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        }
+    }
+
+    /// The name of a body that is not built now is not given to another one where a feature would take
+    /// one for the other (#40709): when that body came back, a Combine cut it in place of the renamed one. `body` refuses the name and says
+    /// which feature has it, `bodies` takes the next free one, with a name stored in the feature,
+    /// a counted one (`Body1`) and a pattern copy's, whose `P (2)` is no free number either,
+    /// or one from a names template, and whether its feature is suppressed, after the history
+    /// marker or failing. Every body has its own volume afterwards.
+    #[test]
+    fn renaming_a_body_to_the_name_of_one_that_is_not_built_is_refused() {
+        let volumes = |s: &mut Session| -> std::collections::BTreeMap<String, f64> {
+            let measured = run(s, "inspect.measure", json!({}));
+            measured["bodies"].as_array().unwrap().iter().map(|b| (b["name"].as_str().unwrap().into(), b["volume_mm3"].as_f64().unwrap())).collect()
+        };
+        for (case, taken, next) in [
+            ("stored", "P", "P (2)"),
+            ("counted", "Body1", "Body1 (2)"),
+            ("copy", "P (2)", "P (2) (2)"),
+            ("numbered", "P", "P (3)"),
+            ("template", "Wall 7", "Wall 7 (2)"),
+            ("marker", "P", "P (2)"),
+            ("failing", "P", "P (2)"),
+        ] {
+            let mut s = Session::default();
+            let block = |feature: &str, at: [i32; 3], size: [i32; 3]| json!({"length": size[0], "width": size[1], "height": size[2], "corner": at, "operation": "new", "name": feature});
+            // P is 3600 mm³ and stands apart; Q is 6000 mm³, and T cuts 2000 mm³ off it.
+            let mut p = block("BoxP", [0, 0, 0], [18, 20, 10]);
+            let mut q = block("BoxQ", [100, 0, 0], [30, 20, 10]);
+            q["body_name"] = json!("Q");
+            if case != "counted" {
+                p["body_name"] = json!("P");
+            }
+            if case == "failing" {
+                run(&mut s, "parameters.add", json!({"name": "long", "expression": "18 mm"}));
+                p["length"] = json!("long");
+            }
+            if case != "marker" {
+                run(&mut s, "solid.box", p.clone());
+            }
+            if ["copy", "numbered", "template"].contains(&case) {
+                let mut pattern = json!({"bodies": ["P"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 50});
+                if case == "template" {
+                    pattern["body_name_template"] = json!("Wall {i}");
+                    pattern["body_name_start"] = json!(7);
+                }
+                run(&mut s, "solid.pattern.rectangular", pattern);
+            }
+            run(&mut s, "solid.box", q);
+            let mut t = block("BoxT", [120, 0, 0], [30, 20, 10]);
+            t["body_name"] = json!("T");
+            run(&mut s, "solid.box", t);
+            run(&mut s, "solid.combine", json!({"target": "Q", "tools": ["T"], "operation": "cut"}));
+            let at = s.doc.features.len();
+            if case == "marker" {
+                // Made after Q, it is the one a later feature would mistake.
+                run(&mut s, "solid.box", p);
+                run(&mut s, "solid.move", json!({"bodies": ["P"], "translate": [0, 0, 0]}));
+            }
+            let whole = volumes(&mut s);
+            assert!((whole["Q"] - 4000.0).abs() < 1e-6 && (whole[taken] - 3600.0).abs() < 1e-6, "{case}: {whole:?}");
+            let show = |s: &mut Session, shown: bool| match (case, shown) {
+                ("marker", true) => run(s, "timeline.rollback", json!({"position": "end"})),
+                ("marker", false) => run(s, "timeline.rollback", json!({"position": at})),
+                // A box of no length fails.
+                ("failing", _) => run(s, "parameters.change", json!({"name": "long", "expression": if shown { "18 mm" } else { "0 mm" }})),
+                _ => run(s, "timeline.suppress", json!({"features": ["BoxP"], "suppressed": !shown})),
+            };
+
+            show(&mut s, false);
+            assert!(!names(&s).contains(&taken.to_string()), "{case}: {:?}", names(&s));
+            let before = serde_json::to_value(&*s.doc).unwrap();
+            let error = s.execute("body.rename", &json!({"body": "Q", "name": taken})).unwrap_err().to_string();
+            assert!(error.contains(taken) && error.contains("suppressed, after the history marker"), "{case}: {error}");
+            assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before, "{case}: a refused rename changes nothing");
+            let renamed = run(&mut s, "body.rename", json!({"bodies": ["Q"], "name": taken}));
+            assert_eq!(renamed["name"], next, "{case}");
+            show(&mut s, true);
+            let mut want = whole;
+            let q = want.remove("Q").unwrap();
+            want.insert(next.into(), q);
+            let got = volumes(&mut s);
+            assert!(got.keys().eq(want.keys()) && got.iter().all(|(n, v)| (v - want[n]).abs() < 1e-6), "{case}: {got:?}, want {want:?}");
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{case}");
+
+            // Another name is free as before.
+            show(&mut s, false);
+            run(&mut s, "body.rename", json!({"body": next, "name": "Lid"}));
+        }
+    }
+
+    /// Which of the two bodies a feature uses by its name, and which was made first, decides (#40709):
+    /// the one made first keeps the name. P is 20 x 20 x 10 = 4000 mm³, Q 30 x 20 x 10 = 6000 mm³, and the
+    /// cut takes 10 x 20 x 10 = 2000 mm³ off one of them. Where Q can have the name, P comes back beside it.
+    #[test]
+    fn the_name_of_a_suppressed_body_is_free_where_no_feature_takes_one_for_the_other() {
+        for (made, cut, free) in [(["P", "Q"], "Q", false), (["P", "Q"], "P", true), (["Q", "P"], "Q", true), (["Q", "P"], "P", false)] {
+            for list in [false, true] {
+                let mut s = Session::default();
+                let block = |x: i32, length: i32, name: &str| json!({"length": length, "width": 20, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": name, "name": format!("Box{name}")});
+                for name in made {
+                    run(&mut s, "solid.box", if name == "P" { block(0, 20, "P") } else { block(100, 30, "Q") });
+                }
+                let x = if cut == "P" { 10 } else { 120 };
+                let tool = json!({"length": 10, "width": 20, "height": 10, "corner": [x, 0, 0], "operation": "cut", "targets": [cut], "name": "Cut"});
+                run(&mut s, "solid.box", tool);
+                let expected = if cut == "P" { [2000.0, 6000.0] } else { [4000.0, 4000.0] };
+                run(&mut s, "timeline.suppress", json!({"features": ["BoxP"], "suppressed": true}));
+                let case = format!("{made:?} {cut} {list}");
+                if list || free {
+                    let params = if list { json!({"bodies": ["Q"], "name": "P"}) } else { json!({"body": "Q", "name": "P"}) };
+                    assert_eq!(run(&mut s, "body.rename", params)["name"], if free { "P" } else { "P (2)" }, "{case}");
+                } else {
+                    let error = s.execute("body.rename", &json!({"body": "Q", "name": "P"})).unwrap_err().to_string();
+                    assert!(error.contains("`BoxP`") && error.contains("`Cut`"), "{case}: {error}");
+                }
+                run(&mut s, "timeline.suppress", json!({"features": ["BoxP"], "suppressed": false}));
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{case}");
+                let volumes = sorted_volumes(&mut s);
+                assert!(volumes.len() == 2 && volumes.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "{case}: {volumes:?}");
+            }
+        }
+    }
+
+    /// A Combine used up P before D was made, and a Move uses D by its name. With P suppressed the Combine
+    /// fails, but the two are never there together: D can have the name (#40709).
+    #[test]
+    fn a_suppressed_body_used_up_before_the_renamed_one_was_made_leaves_its_name_free() {
+        for tools in [json!({"tools": ["peg"]}), json!({"tool_features": ["Boxpeg"]})] {
+            for rename in [json!({"body": "D", "name": "peg"}), json!({"bodies": ["D"], "name": "peg"})] {
+                let mut s = overlapping_a_and_peg(["A", "peg"]);
+                let mut combine = json!({"target": "A", "operation": "join", "name": "Joined"});
+                combine.as_object_mut().unwrap().extend(tools.as_object().unwrap().clone());
+                run(&mut s, "solid.combine", combine);
+                let d = json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "operation": "new", "body_name": "D"});
+                run(&mut s, "solid.box", d);
+                run(&mut s, "solid.move", json!({"bodies": ["D"], "translate": [0, 0, 0]}));
+                suppress_peg(&mut s, true);
+                assert_eq!(run(&mut s, "body.rename", rename)["name"], "peg", "{tools}");
+                suppress_peg(&mut s, false);
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{tools}");
+                assert_eq!(names(&s), ["A", "peg"], "{tools}");
+                assert!((volume_of(&mut s, "peg") - 1000.0).abs() < 1e-6, "{tools}");
+            }
+        }
+    }
+
+    /// Bodies that no row of the configuration table has together share a name on purpose: the Bore then
+    /// cuts the one each row has (#40709). First is 10 x 10 x 10, Second 10 x 10 x 20, the Bore has a radius of 1.
+    #[test]
+    fn alternatives_of_a_configuration_table_can_be_renamed_to_one_name() {
+        for list in [false, true] {
+            let mut s = Session::default();
+            for (name, body, height) in [("First", "Nut", 10), ("Second", "Tall", 20)] {
+                run(&mut s, "solid.box", json!({"name": name, "body_name": body, "length": 10, "width": 10, "height": height, "operation": "new"}));
+                if name == "First" {
+                    run(&mut s, "timeline.suppress", json!({"feature": "First", "suppressed": true}));
+                }
+            }
+            let bore = json!({"name": "Bore", "diameter": 2, "height": 30, "base": [5, 5, -1], "axis": "Z", "operation": "cut", "targets": ["Tall"]});
+            run(&mut s, "solid.cylinder", bore);
+            run(&mut s, "config.configure", json!({"params": [], "features": ["First", "Second"]}));
+            run(&mut s, "config.row", json!({"name": "Low", "values": {"suppress:First": false, "suppress:Second": true}}));
+            run(&mut s, "config.row", json!({"name": "High", "values": {"suppress:First": true, "suppress:Second": false}}));
+            run(&mut s, "config.activate", json!({"row": "High"}));
+            let params = if list { json!({"bodies": ["Tall"], "name": "Nut"}) } else { json!({"body": "Tall", "name": "Nut"}) };
+            assert_eq!(run(&mut s, "body.rename", params)["name"], "Nut");
+            for (row, height) in [("Low", 10.0), ("High", 20.0)] {
+                run(&mut s, "config.activate", json!({"row": row}));
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{row}");
+                assert_eq!(names(&s), ["Nut"], "{row}");
+                let volume = volume_of(&mut s, "Nut");
+                assert!((volume - (100.0 - std::f64::consts::PI) * height).abs() < 1e-5, "{row}: {volume}");
+            }
+        }
+    }
+
+    /// The same for the renamed piece a suppressed join split off, whose name the join keeps in a
+    /// list of its own (#30840, #40709).
+    #[test]
+    fn renaming_a_body_to_the_name_of_a_suppressed_joins_piece_is_refused() {
+        let mut s = Session::default();
+        let block = |at: [i32; 3], operation: &str| json!({"length": 10, "width": 10, "height": 10, "corner": at, "operation": operation});
+        let mut a = block([0, 0, 0], "new");
+        a["body_name"] = json!("A");
+        run(&mut s, "solid.box", a);
+        // It touches A along one edge alone, so it stays a piece of its own.
+        let mut join = block([10, 10, 0], "join");
+        join["targets"] = json!(["A"]);
+        join["name"] = json!("Join");
+        run(&mut s, "solid.box", join);
+        run(&mut s, "body.rename", json!({"body": "A (1)", "name": "Lid"}));
+        let mut q = block([50, 0, 0], "new");
+        q["body_name"] = json!("Q");
+        run(&mut s, "solid.box", q);
+        run(&mut s, "solid.move", json!({"bodies": ["Q"], "translate": [0, 0, 0]}));
+        run(&mut s, "timeline.suppress", json!({"features": ["Join"], "suppressed": true}));
+        assert_eq!(names(&s), ["A", "Q"]);
+        let error = s.execute("body.rename", &json!({"body": "Q", "name": "Lid"})).unwrap_err().to_string();
+        assert!(error.contains("`Lid`") && error.contains("`Join`"), "{error}");
+        run(&mut s, "body.rename", json!({"bodies": ["Q"], "name": "Lid"}));
+        run(&mut s, "timeline.suppress", json!({"features": ["Join"], "suppressed": false}));
+        assert_eq!(names(&s), ["A", "Lid", "Lid (2)"]);
+    }
+
+    /// A join may store a name for a body of its own that it does not make: while the join is
+    /// suppressed, that name is free (#40709).
+    #[test]
+    fn renaming_a_body_to_a_name_a_suppressed_join_stores_but_does_not_use_works() {
+        for list in [false, true] {
+            let mut s = Session::default();
+            let block = |x: i32, operation: &str| json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": operation});
+            let mut a = block(0, "new");
+            a["body_name"] = json!("A");
+            run(&mut s, "solid.box", a);
+            let mut join = block(5, "join");
+            join["targets"] = json!(["A"]);
+            join["name"] = json!("Join");
+            run(&mut s, "solid.box", join);
+            let mut q = block(50, "new");
+            q["body_name"] = json!("Q");
+            run(&mut s, "solid.box", q);
+            run(&mut s, "solid.move", json!({"bodies": ["Q"], "translate": [0, 0, 0]}));
+            let mut doc = (*s.doc).clone();
+            doc.features[1].body_names = vec!["Tool".to_string()];
+            let mut s = Session::new(doc);
+            s.refresh();
+            assert_eq!(names(&s), ["A", "Q"]);
+            run(&mut s, "timeline.suppress", json!({"features": ["Join"], "suppressed": true}));
+            let params = if list { json!({"bodies": ["Q"], "name": "Tool"}) } else { json!({"body": "Q", "name": "Tool"}) };
+            assert_eq!(run(&mut s, "body.rename", params)["name"], "Tool", "list {list}");
+            run(&mut s, "timeline.suppress", json!({"features": ["Join"], "suppressed": false}));
+            assert_eq!(names(&s), ["A", "Tool"], "list {list}");
         }
     }
 
