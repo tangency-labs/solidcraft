@@ -1374,18 +1374,30 @@ const PROFILES_LISTED_AS_NOW: &str = "extrude-to-sketch-point";
 /// line as a profile (#45523 took it out of the list and has no change of its own here).
 const LAST_WITH_HAIRLINE_CAPS: u32 = 109;
 
+/// The change since which a profile beside another is found where a side of it is drawn twice (#44941).
+const FOUND_BESIDE_A_DOUBLED_SIDE: &str = "areas-beside-a-doubled-side";
+
 /// Give each profile that a feature of `d` picks by its number the number it has today, for a design
 /// just read from before the list was as it is now, or the feature takes another one:
 /// - Up to 0.61 profiles of equal size could stand in another order
 ///   ([`solidcraft_sketch::profile_numbers_up_to_0_61`], #16276).
 /// - Up to 0.79 a hairline cap was a profile too, and moved those after it up by one
 ///   ([`solidcraft_sketch::profile_numbers_up_to_0_79`], #46902).
+/// - Up to 0.80 a profile beside another was missing where a side of it is drawn twice, and those after
+///   it stood one lower ([`solidcraft_sketch::profile_numbers_up_to_0_80`]).
+///
+/// What changes the list again needs a line here, or saved designs take other areas.
 fn renumber_profiles(d: &mut Document, version: u32, applied: Option<&[String]>) {
     let other_order = DESIGN.predates_change(version, applied, PROFILES_LISTED_AS_NOW);
-    if !other_order && !(1..=LAST_WITH_HAIRLINE_CAPS).contains(&version) {
+    let numbers_now = if other_order {
+        solidcraft_sketch::profile_numbers_up_to_0_61
+    } else if (1..=LAST_WITH_HAIRLINE_CAPS).contains(&version) {
+        solidcraft_sketch::profile_numbers_up_to_0_79
+    } else if DESIGN.predates_change(version, applied, FOUND_BESIDE_A_DOUBLED_SIDE) {
+        solidcraft_sketch::profile_numbers_up_to_0_80
+    } else {
         return;
-    }
-    let numbers_now = if other_order { solidcraft_sketch::profile_numbers_up_to_0_61 } else { solidcraft_sketch::profile_numbers_up_to_0_79 };
+    };
     fn by_number(pick: &crate::ProfileSel) -> bool {
         match pick {
             crate::ProfileSel::Indices { indices } => !indices.is_empty(),

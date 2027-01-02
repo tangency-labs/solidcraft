@@ -304,3 +304,194 @@ fn an_area_with_no_other_of_its_size_opens_quietly_from_an_old_design() {
     let bounds = solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().bbox;
     assert!((bounds.min.x - 4.0).abs() < 1e-6 && (bounds.max.x - 10.0).abs() < 1e-6, "{bounds:?}");
 }
+
+/// 0.80.0 and before missed an area beside another where a side of it is drawn twice, here a plate's rounded
+/// corner (#44824). Since it is found (#44941), each area after it has a number one higher. A design saved
+/// then, by either release, still builds each area it picks by number, also saved again. The steps are
+/// named as in [`off_their_places`]. The plate's right part is picked by its curves, and the six pieces
+/// of a spline that weaves over a line by their numbers.
+#[test]
+fn an_area_picked_by_number_after_one_beside_a_doubled_arc_stays_that_area() {
+    for release in ["0.79.0", "0.80.0"] {
+        let path = fixture(&format!("doubled-arc-{release}.sc"));
+        let picked = |design: &str| numbers(design).into_iter().map(|(_, n)| n).collect::<Vec<_>>();
+        let each = |places: std::ops::Range<usize>| places.map(|n| json!([n])).collect::<Vec<_>>();
+        assert_eq!(picked(&std::fs::read_to_string(&path).unwrap()), each(1..7), "{release}: as saved");
+        let (s, check, opened) = open(&path);
+        assert_eq!((s.model.state().bodies.len(), off_their_places(&s)), (7, Vec::new()), "{release}: {opened}");
+        assert_eq!(check, [""; 0], "{release}: nothing to check");
+        assert_eq!(picked(&s.doc.to_json_checked().unwrap()), each(2..8), "{release}");
+        // Once: saved again, it is one of today's.
+        let (_dir, again) = saved_again(&s);
+        let (s, _, opened) = open(&again);
+        assert_eq!((s.model.state().bodies.len(), off_their_places(&s)), (7, Vec::new()), "{release}, saved again: {opened}");
+        assert_eq!(picked(&s.doc.to_json_checked().unwrap()), each(2..8), "{release}, saved again");
+    }
+}
+
+/// The areas of a few sketches, in the order they are listed: size and centre of each. A design can pick an
+/// area by its place in this list, so a change that lists them otherwise takes other areas in every design
+/// saved before (#16276, #46902, #44941). The table is what 0.80.0 listed, and the plate's left part, which
+/// it did not find.
+#[test]
+fn areas_are_listed_in_the_order_saved_designs_count_them() {
+    type Listed = (&'static str, Vec<(&'static str, Value)>, &'static [[f64; 3]]);
+    let sketches: [Listed; 6] = [
+        (
+            "a corner arc drawn twice, and a wave",
+            vec![
+                ("sketch.arc.center_point", json!({"center": [7, 27], "start": [7, 34], "end": [0, 27], "clockwise": false})),
+                (
+                    "sketch.arc.center_point",
+                    json!({"center": [6.99858589606213, 27.01006187234354], "start": [7, 34], "end": [5.070538509281007, 33.72883187156823], "clockwise": false}),
+                ),
+                ("sketch.line", json!({"points": [[72, 34], [7, 34]]})),
+                ("sketch.line", json!({"points": [[5.2, 36], [5.2, 0]]})),
+                ("sketch.line", json!({"points": [[5.2, 0], [72, 0]]})),
+                ("sketch.line", json!({"points": [[72, 0], [72, 34]]})),
+                ("sketch.line", json!({"points": [[27, 36], [27, -2]]})),
+                ("sketch.line", json!({"points": [[-4, -40], [64, -40]]})),
+                (
+                    "sketch.spline.fit_point",
+                    json!({"points": [[0, -45], [8, -35], [16, -45], [24, -35], [32, -45], [40, -35], [48, -45], [56, -35]]}),
+                ),
+            ],
+            &[
+                [741.06, 16.1, 17.0],
+                [1530.0, 49.5, 17.0],
+                [30.79, 7.0, -37.94],
+                [30.79, 49.0, -42.06],
+                [26.07, 40.23, -38.05],
+                [26.07, 15.77, -41.95],
+                [25.31, 32.05, -41.94],
+                [25.31, 23.95, -38.06],
+            ],
+        ),
+        (
+            "circles on a line",
+            vec![
+                ("sketch.line", json!({"points": [[-10, 0], [70, 0]]})),
+                ("sketch.circle.center", json!({"center": [0, 0], "radius": 4})),
+                ("sketch.circle.center", json!({"center": [15, 0], "radius": 4})),
+                ("sketch.circle.center", json!({"center": [30, 0], "radius": 4})),
+                ("sketch.circle.center", json!({"center": [45, 0], "radius": 4})),
+                ("sketch.circle.center", json!({"center": [60, 0], "radius": 4})),
+            ],
+            &[
+                [25.13, 0.0, 1.7],
+                [25.13, 0.0, -1.7],
+                [25.13, 15.0, 1.7],
+                [25.13, 15.0, -1.7],
+                [25.13, 30.0, 1.7],
+                [25.13, 30.0, -1.7],
+                [25.13, 45.0, 1.7],
+                [25.13, 45.0, -1.7],
+                [25.13, 60.0, 1.7],
+                [25.13, 60.0, -1.7],
+            ],
+        ),
+        (
+            "a grid",
+            vec![
+                ("sketch.line", json!({"points": [[0, -2], [0, 32]]})),
+                ("sketch.line", json!({"points": [[10, -2], [10, 32]]})),
+                ("sketch.line", json!({"points": [[20, -2], [20, 32]]})),
+                ("sketch.line", json!({"points": [[30, -2], [30, 32]]})),
+                ("sketch.line", json!({"points": [[-2, 0], [32, 0]]})),
+                ("sketch.line", json!({"points": [[-2, 10], [32, 10]]})),
+                ("sketch.line", json!({"points": [[-2, 20], [32, 20]]})),
+                ("sketch.line", json!({"points": [[-2, 30], [32, 30]]})),
+            ],
+            &[
+                [100.0, 5.0, 5.0],
+                [100.0, 5.0, 15.0],
+                [100.0, 5.0, 25.0],
+                [100.0, 15.0, 5.0],
+                [100.0, 15.0, 15.0],
+                [100.0, 15.0, 25.0],
+                [100.0, 25.0, 5.0],
+                [100.0, 25.0, 15.0],
+                [100.0, 25.0, 25.0],
+            ],
+        ),
+        (
+            "a hairline cap, and a wave",
+            vec![
+                ("sketch.circle.center", json!({"center": [90, 30], "radius": 7})),
+                ("sketch.line", json!({"points": [[75, 36.9999995], [105, 36.9999995]]})),
+                ("sketch.line", json!({"points": [[-4, -40], [64, -40]]})),
+                (
+                    "sketch.spline.fit_point",
+                    json!({"points": [[0, -45], [8, -35], [16, -45], [24, -35], [32, -45], [40, -35], [48, -45], [56, -35]]}),
+                ),
+            ],
+            &[
+                [153.94, 90.0, 30.0],
+                [30.79, 7.0, -37.94],
+                [30.79, 49.0, -42.06],
+                [26.07, 40.23, -38.05],
+                [26.07, 15.77, -41.95],
+                [25.31, 32.05, -41.94],
+                [25.31, 23.95, -38.06],
+            ],
+        ),
+        (
+            "circles in a circle",
+            vec![
+                ("sketch.circle.center", json!({"center": [0, 0], "radius": 20})),
+                ("sketch.circle.center", json!({"center": [-8, 0], "radius": 5})),
+                ("sketch.circle.center", json!({"center": [8, 0], "radius": 5})),
+                ("sketch.circle.center", json!({"center": [8, 0], "radius": 2})),
+                ("sketch.line", json!({"points": [[-25, 0], [25, 0]]})),
+            ],
+            &[
+                [549.78, 0.0, 9.4],
+                [549.78, 0.0, -9.4],
+                [39.27, -8.0, 2.12],
+                [39.27, -8.0, -2.12],
+                [32.99, 8.0, 2.36],
+                [32.99, 8.0, -2.36],
+                [6.28, 8.0, 0.85],
+                [6.28, 8.0, -0.85],
+            ],
+        ),
+        (
+            "circles that cross",
+            vec![
+                ("sketch.circle.center", json!({"center": [0, 0], "radius": 10})),
+                ("sketch.circle.center", json!({"center": [12, 0], "radius": 10})),
+                ("sketch.circle.center", json!({"center": [6, 10], "radius": 10})),
+            ],
+            &[
+                [172.35, -3.28, -1.95],
+                [172.35, 15.28, -1.95],
+                [166.9, 6.0, 13.96],
+                [52.35, 11.44, 6.43],
+                [52.35, 0.56, 6.43],
+                [46.9, 6.0, -2.94],
+                [42.56, 6.0, 3.25],
+            ],
+        ),
+    ];
+    for (name, draw, want) in sketches {
+        let mut s = crate::session();
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "S", "project_edges": false})).unwrap();
+        for (command, params) in &draw {
+            s.execute(command, params).unwrap();
+        }
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let listed = s.execute("sketch.inspect", &json!({"sketch": "S"})).unwrap();
+        let areas: Vec<[f64; 3]> = listed["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| [&p["area_mm2"], &p["centroid_sketch"][0], &p["centroid_sketch"][1]].map(|n| n.as_f64().unwrap()))
+            .collect();
+        let same = areas.len() == want.len() && areas.iter().zip(want).all(|(a, w)| a.iter().zip(w).all(|(a, w)| (a - w).abs() < 0.02));
+        assert!(
+            same,
+            "{name}: the areas are listed as {areas:?}, not {want:?}. Saved designs pick areas by these places: \
+             have `renumber_profiles` in crates/doc/src/format.rs put the older numbers right, then bring this table up to date"
+        );
+    }
+}
