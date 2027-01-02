@@ -16003,6 +16003,28 @@ fn a_pasted_end_plate_cap_and_mounting_plate_go_on_the_pasted_member() {
     paste_all_beside(&mut s);
 }
 
+/// Pasted with its member into a component that stands turned, a mounting plate lies on the copied end as
+/// the original does: it is not turned on it (#46523).
+#[test]
+fn a_mounting_plate_pasted_into_a_turned_component_is_not_turned_on_its_member() {
+    let mut s = plate_post();
+    let p = rectangular_plate(&s, true);
+    run(&mut s, "frame.plate", p);
+    let before = bodies(&mut s);
+    let features: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+    let made = run(&mut s, "component.create", json!({"name": "Turned", "activate": false}));
+    let stand = json!({"occurrence": made["occurrence"], "translate": [60, 20, 5], "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true});
+    run(&mut s, "occurrence.move", stand);
+    run(&mut s, "timeline.copy", json!({"features": features}));
+    let pasted = run(&mut s, "timeline.paste", json!({"component": made["component"]}));
+    assert!(pasted["errors"].as_array().unwrap().is_empty(), "{pasted}");
+    let after = bodies(&mut s);
+    assert_eq!(after.len(), 2 * before.len(), "{after:?}");
+    for b in &before {
+        assert!(after.iter().any(|c| c.0 != b.0 && near3(c.2, b.2) && near3(c.3, b.3)), "no copy of {b:?} in {after:?}");
+    }
+}
+
 #[test]
 fn a_pasted_gusset_goes_between_the_pasted_supports() {
     let mut s = gusset_joint();

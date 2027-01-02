@@ -36,7 +36,8 @@ plane is its current exact plane, measured in a frame that depends on the plane 
 origin where the definition origin projects onto it, its x axis the first of the definition's
 X, Y and Z axes not steep to it (`|cos| < 0.6`), projected. The definition frame is where a
 placement, a component frame or a transfer puts the body; a Move of the body in place leaves it,
-so a sketch on a moved body's face stays where it was drawn. 0.52 and 0.53 put the Moves into
+so a sketch on a moved body's face stays where it was drawn. Pasted features are measured anew on
+the pasted body's face where the paste puts that body elsewhere (#46523). 0.52 and 0.53 put the Moves into
 it: an attachment those releases saved (`moved_frame`) takes the frame with the Moves only when
 that is nearer the plane the design saved for it, since they also re-saved sketches drawn
 before (T-2073, T-3665). The construction certificates

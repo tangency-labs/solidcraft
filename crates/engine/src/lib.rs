@@ -2505,6 +2505,9 @@ pub struct Session {
     /// For each copied revolve and coil, how it saw its profile sketch and where its component
     /// stood when it was copied: a paste moves its axis as it moves that profile.
     pub(crate) copied_profiles: std::collections::BTreeMap<u64, cmd::CopiedProfile>,
+    /// For each feature in [`Self::clipboard`] that is attached to a face, where that face had it when
+    /// it was copied: a paste puts its copy at the same place on the copied face (#46523).
+    pub(crate) copied_faces: std::collections::BTreeMap<u64, cmd::CopiedFace>,
     /// For each Surface Chamfer in [`Self::clipboard`], the feature that made the surface whose frame
     /// its `up` is in, and the way from that frame to the one the surface was made in (#38421).
     pub(crate) clipboard_ups: std::collections::BTreeMap<u64, (u64, solidcraft_doc::Mat)>,
@@ -3921,6 +3924,7 @@ impl Session {
             history_traversals: 0,
             clipboard: Vec::new(),
             copied_profiles: Default::default(),
+            copied_faces: Default::default(),
             clipboard_ups: Default::default(),
             clipboard_picks: Default::default(),
             clipboard_splits: Default::default(),
@@ -9405,6 +9409,7 @@ impl Session {
             history_traversals: self.history_traversals,
             clipboard: self.clipboard.clone(),
             copied_profiles: self.copied_profiles.clone(),
+            copied_faces: self.copied_faces.clone(),
             clipboard_ups: self.clipboard_ups.clone(),
             clipboard_picks: self.clipboard_picks.clone(),
             clipboard_splits: self.clipboard_splits.clone(),
@@ -9734,6 +9739,7 @@ impl Session {
             history_traversals: self.history_traversals,
             clipboard: Vec::new(),
             copied_profiles: Default::default(),
+            copied_faces: Default::default(),
             clipboard_ups: Default::default(),
             clipboard_picks: Default::default(),
             clipboard_splits: Default::default(),
