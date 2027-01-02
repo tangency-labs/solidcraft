@@ -7513,6 +7513,612 @@ fn a_blend_beside_a_notch_narrower_than_itself_does_not_run_on_past_it() {
         }
     }
 }
+
+/// What a blend of size `s` of an upright right-angled edge takes off for each unit of slope of
+/// the end past a fold square to one of the walls, `c` from the blend's foot on that wall: beyond
+/// the fold (towards the edge) and before it. The depth it takes at `u` from the foot is `u` for a
+/// chamfer and `s - sqrt(s^2 - u^2)` for a round; the first is the integral of the depth times
+/// `u - c` from `c` to `s`, the second that of the depth times `c - u` from 0 to `c`.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn taken_past_fold(s: f64, c: f64, chamfer: bool) -> [f64; 2] {
+    use std::f64::consts::PI;
+    // the depth's integral and that of the depth times u, over the whole width
+    let (area, moment) = if chamfer {
+        (s * s / 2.0, s * s * s / 3.0)
+    } else {
+        (s * s * (1.0 - PI / 4.0), s * s * s / 6.0)
+    };
+    let beyond = if chamfer {
+        s * s * s / 3.0 - c * s * s / 2.0 + c * c * c / 6.0
+    } else {
+        let at_fold = det::sqrt(s * s - c * c);
+        s * (s - c) * (s - c) / 2.0 - at_fold * at_fold * at_fold / 3.0
+            + c * (PI * s * s / 4.0 - c * at_fold / 2.0 - s * s / 2.0 * det::asin(c / s))
+    };
+    [beyond, beyond + c * area - moment]
+}
+
+/// An upright edge's blend whose end folds under it, square to one wall
+/// (tangency-labs/solidcraft#39951): past a valley the end face continued lies in the body, and the
+/// blend stopped there left the material between it and the face beyond. It ends on both faces, as
+/// it does past a ridge: at one end or at both, on an edge shorter than the face beyond rises under
+/// the blend, and however steep that face is.
+#[test]
+fn an_upright_edge_s_blend_ends_on_both_faces_of_a_fold_under_it() {
+    use std::f64::consts::PI;
+    all_fixes();
+    // the slopes away from the fold: towards the wall's far end, and towards the edge
+    let slopes = [
+        (0.0, 0.5),
+        (1.0, 0.0),
+        (1.0, 0.5),
+        (0.5, -0.2),
+        (3.0, -0.2),
+        (6.0, 0.0),
+        (20.0, 0.0),
+        (0.5, 0.0),
+        (-0.5, 0.0),
+        (0.3, -0.5),
+    ];
+    for (kind, s) in [
+        (Blend::Round, 5.0),
+        (Blend::Round, 10.0),
+        (Blend::Chamfer, 5.0),
+    ] {
+        for (left, right) in slopes {
+            for (half, both) in [(30.0, false), (30.0, true), (1.5, false), (1.5, true)] {
+                if left < 0.0 && half < 30.0 {
+                    continue; // no wall is left at its far end
+                }
+                let what =
+                    format!("{kind:?} {s}, slopes {left} and {right}, half {half}, both {both}");
+                let fold = 38.0;
+                let (far, near) = (left * fold, right * (40.0 - fold));
+                let mut side = vec![(40.0, half + near), (fold, half), (0.0, half + far)];
+                if both {
+                    side.extend([(0.0, -half - far), (fold, -half), (40.0, -half - near)]);
+                } else {
+                    side.extend([(0.0, -half), (40.0, -half)]);
+                }
+                let xz = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+                let b = prism_in(xz, &side, -40.0, 40.0);
+                let ends = if both { 2.0 } else { 1.0 };
+                let whole = 40.0 * (80.0 * half + ends * (far * fold + near * (40.0 - fold)) / 2.0);
+                let within = 1e-5_f64.max(1e-9 * whole);
+                let near_enough = |got: f64, want: f64| (got - want).abs() < within;
+                assert!(near_enough(volume(&b), whole), "{what}: the part");
+                let edge = edge_at(&b, [40.0, 0.0, 0.0]);
+                blend(&b, kind, &[edge], &[s], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+                let chamfer = kind == Blend::Chamfer;
+                let [beyond, before] = taken_past_fold(s, fold - 40.0 + s, chamfer);
+                let area = if chamfer { 0.5 } else { 1.0 - PI / 4.0 } * s * s;
+                let want = whole - 2.0 * half * area - ends * (right * beyond + left * before);
+                let got = volume(&b);
+                assert!(near_enough(got, want), "{what}: {got} vs {want}");
+            }
+        }
+    }
+}
+
+/// The fold across the corner, so that both contact lines pass it and the face at the corner goes
+/// whole with the chamfer. With `t` the distances from the two walls added up, the chamfer of 5
+/// takes `t dt` between `t` and `t + dt`, up to `t = 5`, and the top is flat up to `t = m` and rises
+/// by `slope` for each unit of `t` past it.
+#[test]
+fn an_upright_edge_s_chamfer_takes_a_corner_face_smaller_than_itself() {
+    all_fixes();
+    for (slope, m) in [(0.4, 2.0), (-0.3, 2.0), (0.4, 4.0)] {
+        // across the corner of the block at (40, 0), `t` = u sqrt(2)
+        let h = det::sqrt(0.5);
+        let across = [[40.0, 0.0, 0.0], [-h, h, 0.0], [0.0, 0.0, 1.0]];
+        let far = 60.0;
+        let top = 30.0 + slope * (far / h - m);
+        let roof = [
+            (-1.0, -1.0),
+            (far, -1.0),
+            (far, top),
+            (m * h, 30.0),
+            (-1.0, 30.0),
+        ];
+        let block = make_box([0.0; 3], [40.0, 40.0, 100.0]).unwrap();
+        let tool = prism_in(across, &roof, -60.0, 120.0);
+        let b = with_tool(block, tool, BooleanOp::Intersect);
+        let whole = volume(&b);
+        let edge = edge_at(&b, [40.0, 0.0, 15.0]);
+        blend(&b, Blend::Chamfer, &[edge], &[5.0], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("slope {slope} from {m}: {e:?}"));
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "slope {slope} from {m}"
+        );
+        let want = 12.5 * 30.0 + slope * (125.0 / 3.0 - m * 12.5 + m * m * m / 6.0);
+        let got = whole - volume(&b);
+        assert!(
+            (got - want).abs() < 1e-5,
+            "slope {slope} from {m}: {got} vs {want}"
+        );
+    }
+}
+
+/// A step in the top 2 from the corner. Upright, it is a wall that stands on the blended edge's
+/// end: the round stops at the top it stands on, under it. With a draft, here of 3 degrees, the
+/// edge's direction leaves the body through it, and it is a steep part of the end as any other:
+/// the round runs up it, to the flat on its top 1.5 further in.
+#[test]
+fn an_upright_edge_s_round_stops_under_an_upright_step_and_runs_up_a_drafted_one() {
+    use std::f64::consts::PI;
+    all_fixes();
+    for lean in [0.0, 1.5] {
+        let side = [
+            (0.0, 0.0),
+            (40.0, 0.0),
+            (40.0, 30.0),
+            (38.0, 30.0),
+            (38.0 - lean, 60.0),
+            (0.0, 60.0),
+        ];
+        let xz = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let b = prism_in(xz, &side, -40.0, 40.0);
+        let whole = volume(&b);
+        let edge = edge_at(&b, [40.0, 0.0, 15.0]);
+        blend(&b, Blend::Round, &[edge], &[5.0], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("lean {lean}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "lean {lean}");
+        // the slope of 20 up from the fold at 38, less the same from 36.5, where it ends
+        let step = if lean > 0.0 {
+            20.0 * (taken_past_fold(5.0, 3.0, false)[1] - taken_past_fold(5.0, 1.5, false)[1])
+        } else {
+            0.0
+        };
+        let want = whole - 25.0 * (1.0 - PI / 4.0) * 30.0 - step;
+        let got = volume(&b);
+        assert!((got - want).abs() < 1e-5, "lean {lean}: {got} vs {want}");
+    }
+}
+
+/// The top flat for 2 from the corner and then rising on a round of 20 that runs on smoothly from
+/// it: the chamfer of 5 ends on both. At `t` past the flat it takes `3 - t` for each unit of width,
+/// and the top there is `20 - sqrt(400 - t^2)` higher.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn an_upright_edge_s_chamfer_runs_up_a_round_rise_beside_the_corner() {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let h = det::sqrt(0.5);
+    let end = [38.0 - 20.0 * h, 0.0, 50.0 - 20.0 * h];
+    let points = [
+        end,
+        [0.0, 0.0, end[2]],
+        [0.0, 0.0, 0.0],
+        [40.0, 0.0, 0.0],
+        [40.0, 0.0, 30.0],
+        [38.0, 0.0, 30.0],
+    ];
+    let mut side = vec![Curve::Arc {
+        center: [38.0, 0.0, 50.0],
+        axis: [0.0, 1.0, 0.0],
+        reference: [0.0, 0.0, -1.0],
+        radius: 20.0,
+        start: 0.0,
+        end: std::f64::consts::FRAC_PI_4,
+    }];
+    side.extend(points.windows(2).map(|p| Curve::Line {
+        start: p[0],
+        end: p[1],
+    }));
+    let y = [0.0, 1.0, 0.0];
+    let b = extrude(&side, y, 40.0, 0.0, DraftCorner::Curvature, true).unwrap();
+    let whole = volume(&b);
+    let edge = edge_at(&b, [40.0, 0.0, 15.0]);
+    blend(&b, Blend::Chamfer, &[edge], &[5.0], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    // the integrals of sqrt(400 - t^2) and of t times it, from 0 to 3
+    let root = det::sqrt(391.0);
+    let arc = (3.0 * root + 400.0 * det::asin(0.15)) / 2.0;
+    let moment = (8000.0 - 391.0 * root) / 3.0;
+    let want = 12.5 * 30.0 + (20.0 * 4.5 - 3.0 * arc + moment);
+    let got = whole - volume(&b);
+    assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+}
+
+/// The corner face of the last test rising from the edge to a ridge across the corner, inside the
+/// chamfer: the ridge goes with the chamfer, and it is higher than the edge and than the chamfer's
+/// sides. With `t` as there, the top rises by `up` for each unit up to `t = m` and by `past` after.
+/// The edge upright, and the whole turned, where the way out along the edge is no axis.
+#[test]
+fn a_corner_face_s_ridge_higher_than_the_edge_goes_with_the_chamfer() {
+    all_fixes();
+    let h = det::sqrt(0.5);
+    // across the corner at the z axis, 60 before it
+    let across = [[-60.0 * h, 60.0 * h, 0.0], [h, h, 0.0], [0.0, 0.0, 1.0]];
+    for (up, past, m) in [(0.4, -0.3, 2.0), (1.5, -1.5, 3.0)] {
+        let far = 80.0;
+        let roof = [
+            (-2.0, 30.0 - 2.0 * up / h),
+            (m * h, 30.0 + up * m),
+            (far * h, 30.0 + up * m + past * (far - m)),
+            (far * h, 200.0),
+            (-2.0, 200.0),
+        ];
+        let block = make_box([0.0; 3], [40.0, 40.0, 100.0]).unwrap();
+        let b = with_tool(
+            block,
+            prism_in(across, &roof, 0.0, 130.0),
+            BooleanOp::Subtract,
+        );
+        for axis in [[0.0, 0.0, 1.0], [0.48, 0.6, 0.64]] {
+            let what = format!("{up} up to {m}, the edge along {axis:?}");
+            let b = placed(b.copy().unwrap(), [0.0; 3], axis);
+            let whole = volume(&b);
+            let edge = edge_at(&b, axis.map(|a| 15.0 * a));
+            blend(&b, Blend::Chamfer, &[edge], &[5.0], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let want = 12.5 * 30.0 + up * 125.0 / 3.0
+                - (up - past) * (125.0 / 3.0 - m * 12.5 + m * m * m / 6.0);
+            let got = whole - volume(&b);
+            assert!((got - want).abs() < 1e-5, "{what}: {got} vs {want}");
+        }
+    }
+}
+
+/// The chamfer of 5 on one of the two straight edges a leaning cut leaves on a cylinder
+/// (tangency-labs/solidcraft#42168). On the edge beside the cylinder's seam the retry with one
+/// offset traced a band whose side on the flat turns back to the foot below the top: the trim took
+/// off all of the body over it, 1366 of 1782 mm3, without a word. That band is refused; the same
+/// chamfer on the other edge builds.
+#[test]
+fn a_chamfer_whose_band_never_comes_to_its_end_does_not_take_the_end_off() {
+    all_fixes();
+    let yz = [[0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    // the radius, the height, how far the flat leans in at the top, the chamfer, and what is left
+    // with either edge chamfered
+    for (r, height, lean, size, want) in [
+        (10.0, 14.0, 3.0, 5.0, 1_657.675_096),
+        (20.0, 30.0, 6.0, 10.0, 14_213.693_316),
+    ] {
+        // the flat from the axis at the foot, a height more at each end
+        let cut = [
+            (-lean, -height),
+            (2.0 * lean, 2.0 * height),
+            (-2.0 * r, 2.0 * height),
+            (-2.0 * r, -height),
+        ];
+        let part = with_tool(
+            seamed_cylinder(r, 0.0, 1.0, height, 0.6131),
+            prism_in(yz, &cut, -2.0 * r, 4.0 * r),
+            BooleanOp::Subtract,
+        );
+        let x = det::sqrt(r * r - lean * lean / 4.0);
+        for (x, by_seam) in [(x, true), (-x, false)] {
+            let what = format!("radius {r}, the edge at x = {x}");
+            let b = part.copy().unwrap();
+            let whole = volume(&b);
+            let edge = edge_at(&b, [x, lean / 2.0, height / 2.0]);
+            let made = blend(&b, Blend::Chamfer, &[edge], &[size], &[], Corners::Filled);
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            // refused, or built as on the other edge: never the piece under the band alone
+            let want = match made {
+                Ok(_) => want,
+                Err(Error::TooLarge { .. }) if by_seam => whole,
+                Err(e) if by_seam && format!("{e:?}").contains("beyond its sheet") => whole,
+                Err(e) => panic!("{what}: {e:?}"),
+            };
+            let got = volume(&b);
+            assert!((got / want - 1.0).abs() < 1e-7, "{what}: {got} vs {want}");
+        }
+    }
+}
+
+/// The same where the band goes round so much of the cylinder that its box holds the end it never
+/// comes to (tangency-labs/solidcraft#39951). On the edge at +x, at the cylinder's seam, the retry
+/// with one offset traced a band from the top round to the top again: the trim took the foot off
+/// with most of the part, 158,908 of 263,448 mm3 for the chamfer. That band is refused, with the
+/// kernel's own choices and with every fix on (which refuse the chamfer sooner).
+///
+/// What may come off, by sections square to the edge. The chamfer takes the triangle of its two
+/// sides s at the angle there, 7,670 summed over the edge's 73.08, and the cylinder's bulge past
+/// the side on it, s^3 / (12 r) or 8.5 a section, 620 in all: together less than the s^2 / 2 of
+/// each section, 9,076, that is allowed. For the rounds the cylinder's section is taken as the circle of
+/// its curvature there, of the radius rho = r / (1 - d^2) for an edge that leans d along the axis
+/// across itself: the four-sided figure of the edge, the ball's foot on the flat, its centre and
+/// its foot on the circle, with the circle's segment and without the ball's sector. Its sum over
+/// 2,000 slices is 2,496 for 13.73 and 3,686 for 15.26, near but not exact; a tenth more is
+/// allowed. The round of 8.57 fits nowhere at the foot (no ball inside the cylinder touches it
+/// and the flat beside the edge there).
+#[test]
+fn a_blend_whose_band_goes_round_the_part_does_not_take_the_end_off_it_never_comes_to() {
+    // the radius, the height, the flat's y at the foot and at the top, the size, the most it takes
+    for (r, height, foot, top, kind, size, most) in [
+        (
+            38.4270,
+            69.6298,
+            -11.1720,
+            -29.3432,
+            Blend::Chamfer,
+            15.7600,
+            9_076.0,
+        ),
+        (
+            25.6883,
+            17.5253,
+            9.3395,
+            -4.7532,
+            Blend::Round,
+            13.7343,
+            2_746.0,
+        ),
+        (
+            25.6883,
+            17.5253,
+            9.3395,
+            -4.7532,
+            Blend::Round,
+            15.2603,
+            4_055.0,
+        ),
+        (15.8819, 14.3993, 7.0674, -0.5755, Blend::Round, 8.5742, 0.0),
+    ] {
+        // the flat a height more at each end; what lies before it goes
+        let cut = [
+            [2.0 * foot - top, -height],
+            [2.0 * top - foot, 2.0 * height],
+            [-9.0 * (r + height), 2.0 * height],
+            [-9.0 * (r + height), -height],
+        ];
+        let sides: Vec<sweep::Curve> = (0..4)
+            .map(|i| {
+                let [start, end] = [cut[i], cut[(i + 1) % 4]].map(|[y, z]| [-2.0 * r, y, z]);
+                sweep::Curve::Line { start, end }
+            })
+            .collect();
+        let middle = f64::midpoint(foot, top);
+        let x = det::sqrt(r * r - middle * middle);
+        for (x, fixed) in [(x, false), (-x, false), (x, true), (-x, true)] {
+            if fixed {
+                all_fixes();
+            } else {
+                session::set_thread_fixes([]).unwrap();
+            }
+            let what = format!("radius {r}, {kind:?} {size}, the edge at x = {x}, fixed {fixed}");
+            let corner = sweep::DraftCorner::default();
+            let tool = sweep::extrude(&sides, [1.0, 0.0, 0.0], 4.0 * r, 0.0, corner, true);
+            let b = with_tool(
+                make_cylinder([0.0; 3], r, height).unwrap(),
+                tool.unwrap(),
+                BooleanOp::Subtract,
+            );
+            let whole = volume(&b);
+            let edge = edge_at(&b, [x, middle, height / 2.0]);
+            let made = blend(&b, kind, &[edge], &[size], &[], Corners::Filled);
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let off = whole - volume(&b);
+            if let Err(e) = &made {
+                assert!(off.abs() < 1e-9 * whole, "{what}: refused, {off} off");
+                let known = matches!(e, Error::TooLarge { .. } | Error::ContinuesInto { .. })
+                    || format!("{e:?}").contains("beyond its sheet");
+                assert!(known, "{what}: {e:?}");
+                // the chamfer on the edge away from the seam builds
+                let builds = x < 0.0 && !fixed && kind == Blend::Chamfer;
+                assert!(!builds, "{what}: {e:?}");
+            } else {
+                assert!(off > 0.0 && off <= most, "{what}: {off} came off");
+            }
+        }
+    }
+}
+
+/// An end face that folds to a ridge inside the blend, across the corner between the blended
+/// edge's faces, beside a varying round and beside a curved edge. Past the ridge the end's faces
+/// lie deeper in the body, where the round is wider and the edge has moved sideways: the blend's
+/// section at the edge's end does not hold them, and they are its own.
+///
+/// The parts, `w` the depth from the edge square to the fold: a half disc of the radius r, 20 high,
+/// the end at y = 0 up to `w0` and rising to `y1` at `w1`, its rim chamfered by s (what is left of
+/// a level is the disc of the radius r - s - z there); and a block's upright edge, the top falling
+/// from 0 at `w0` to -16 at `w1`, rounded by 2 at the end and 10 more over its length of 50 (the
+/// ball's hull is the cone round the line of its centres). The volumes are those bodies'
+/// integrals, evaluated apart from the kernel.
+#[test]
+#[allow(clippy::disallowed_methods)] // places the test's own picks, not ops geometry
+fn a_varying_round_and_a_curved_edge_s_chamfer_end_past_a_ridge_inside_them() {
+    let h = det::sqrt(0.5);
+    for (r, s, w0, w1, y1, want) in [
+        (20.0, 3.0, 1.0, 3.4, 5.0, 8_385.369_496),
+        (20.0, 2.0, 0.8, 2.55, 5.0, 8_507.192_374),
+        (12.0, 2.0, 0.8, 2.4, 4.0, 2_585.211_516),
+    ] {
+        for fixed in [false, true] {
+            if fixed {
+                all_fixes();
+            } else {
+                session::set_thread_fixes([]).unwrap();
+            }
+            let what = format!("radius {r}, chamfer {s}, fixed {fixed}");
+            // what goes: y < 0 to w0 h, then under the slope to y1 at w1 h
+            let across = [[r, 0.0, 0.0], [-h, 0.0, -h], [0.0, 1.0, 0.0]];
+            let cut = [
+                (-90.0, -90.0),
+                (90.0, -90.0),
+                (90.0, y1),
+                (w1 * h, y1),
+                (w0 * h, 0.0),
+                (-90.0, 0.0),
+            ];
+            let b = with_tool(
+                make_cylinder([0.0, 0.0, -20.0], r, 20.0).unwrap(),
+                prism_in(across, &cut, -200.0, 400.0),
+                BooleanOp::Subtract,
+            );
+            let rim = edge_at(&b, [r * det::cos(1.2), r * det::sin(1.2), 0.0]);
+            blend(&b, Blend::Chamfer, &[rim], &[s], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let got = volume(&b);
+            assert!((got - want).abs() < 1e-3, "{what}: {got} vs {want}");
+        }
+    }
+    let block = prism(&[(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)], 50.0);
+    // what goes: over 0 to w0 h, then over the slope to -16 at w1 h; the block's top at 50
+    let across = [[0.0, 0.0, 50.0], [h, h, 0.0], [0.0, 0.0, 1.0]];
+    let cut = [
+        (-90.0, 0.0),
+        (0.5 * h, 0.0),
+        (2.34 * h, -16.0),
+        (90.0, -16.0),
+        (90.0, 5.0),
+        (-90.0, 5.0),
+    ];
+    let b = with_tool(
+        block,
+        prism_in(across, &cut, -200.0, 400.0),
+        BooleanOp::Subtract,
+    );
+    all_fixes();
+    let edge = edge_at(&b, [0.0, 0.0, 25.0]);
+    let end = vertex_at(&b, [0.0, 0.0, 50.0]);
+    fillet_variable(&b, edge, end, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 12.0]).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let (got, want) = (volume(&b), 53_839.579_278);
+    assert!((got - want).abs() < 1e-3, "varying: {got} vs {want}");
+}
+
+/// Blends whose section grows on past their end, up to the far side of a fold there: varying rounds,
+/// the first three gaining more than they climb, so that their lines on the faces lean over 45
+/// degrees, and a chamfer on a small disc's rim beside a slope of 45 degrees. Each part is made in both orders, the fold cut
+/// before the blend and after it, where the blend has no fold to come to. Some of these were
+/// refused, and the others left a ledge under the fold.
+#[test]
+#[allow(clippy::disallowed_methods)] // places the test's own picks, not ops geometry
+fn a_blend_that_grows_past_its_end_takes_as_much_as_before_the_fold_is_cut() {
+    all_fixes();
+    let h = det::sqrt(0.5);
+    let both_orders = |what: &str,
+                       whole: &dyn Fn() -> Body,
+                       tool: &dyn Fn() -> Body,
+                       blended: &dyn Fn(&Body, bool)| {
+        let fold = |b| with_tool(b, tool(), BooleanOp::Subtract);
+        let first = fold(whole());
+        blended(&first, true);
+        let last = whole();
+        blended(&last, false);
+        let last = fold(last);
+        for b in [&first, &last] {
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        }
+        let (got, want) = (volume(&first), volume(&last));
+        assert!((got - want).abs() < 1e-5, "{what}: {got} vs {want}");
+    };
+    // the round's radii at the foot and at z = 10, where the edge ends; the fold's distance from
+    // the edge and the slope past it, up to the top at 14
+    for (r0, r1, w, slope) in [
+        (2.0, 14.0, 1.0, 0.5),
+        (2.0, 14.0, 6.0, 1.0),
+        (2.0, 14.0, 6.0, 3.0),
+        (2.0, 9.0, 3.0, 1.0),
+        (2.0, 6.0, 1.0, 1.0),
+    ] {
+        let what = format!("round {r0} to {r1}, fold {w}, slope {slope}");
+        let across = [[0.0, 0.0, 10.0], [h, h, 0.0], [0.0, 0.0, 1.0]];
+        let cut = [
+            (-90.0, 0.0),
+            (w, 0.0),
+            (w + 4.0 / slope, 4.0),
+            (90.0, 4.0),
+            (90.0, 9.0),
+            (-90.0, 9.0),
+        ];
+        both_orders(
+            &what,
+            &|| prism(&[(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)], 14.0),
+            &|| prism_in(across, &cut, -200.0, 400.0),
+            &|b, folded| {
+                let top = if folded { 10.0 } else { 14.0 };
+                let edge = edge_at(b, [0.0, 0.0, 5.0]);
+                let foot = vertex_at(b, [0.0, 0.0, 0.0]);
+                let radii = [r0, r0 + (r1 - r0) / 10.0 * top];
+                fillet_variable(b, edge, foot, 1, &[0.0, 0.0, 1.0, 1.0], &radii)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            },
+        );
+    }
+    // the chamfer on the disc of the radius 5; the fold's distance and what rises past it
+    let r = 5.0;
+    for (s, w, y) in [
+        (2.0, 0.5, 4.0),
+        (2.0, 0.5, 3.0),
+        (1.0, 0.3, 3.0),
+        (2.5, 0.8, 3.5),
+    ] {
+        let what = format!("chamfer {s}, fold {w}, rise {y}");
+        let across = [[r, 0.0, 0.0], [-h, 0.0, -h], [0.0, 1.0, 0.0]];
+        let cut = [
+            (-90.0, -90.0),
+            (90.0, -90.0),
+            (90.0, y),
+            (w + y, y),
+            (w, 0.0),
+            (-90.0, 0.0),
+        ];
+        both_orders(
+            &what,
+            &|| make_cylinder([0.0, 0.0, -20.0], r, 20.0).unwrap(),
+            &|| prism_in(across, &cut, -200.0, 400.0),
+            &|b, _| {
+                let rim = edge_at(b, [r * det::cos(1.2), r * det::sin(1.2), 0.0]);
+                blend(b, Blend::Chamfer, &[rim], &[s], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            },
+        );
+    }
+}
+
+/// A separate ring round the part is no hollow in it: a blend that ends under a fold takes as much
+/// off with it as without. (What it takes without is worked out in
+/// [`an_upright_edge_s_blend_ends_on_both_faces_of_a_fold_under_it`].)
+#[test]
+fn a_ring_round_the_part_does_not_stop_a_blend_under_a_fold() {
+    all_fixes();
+    let side = [
+        (40.0, 31.0),
+        (38.0, 30.0),
+        (0.0, 68.0),
+        (0.0, -30.0),
+        (40.0, -30.0),
+    ];
+    let xz = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+    for kind in [Blend::Round, Blend::Chamfer] {
+        let taken = |ring: bool| {
+            let mut b = prism_in(xz, &side, -40.0, 40.0);
+            if ring {
+                let hole = make_cylinder([0.0, 0.0, -90.0], 70.0, 200.0).unwrap();
+                let disc = make_cylinder([0.0, 0.0, -80.0], 80.0, 180.0).unwrap();
+                b = with_tool(
+                    with_tool(disc, hole, BooleanOp::Subtract),
+                    b,
+                    BooleanOp::Union,
+                );
+            }
+            let whole = volume(&b);
+            let edge = edge_at(&b, [40.0, 0.0, 0.0]);
+            blend(&b, kind, &[edge], &[5.0], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{kind:?}, ring {ring}: {e:?}"));
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "{kind:?}, ring {ring}"
+            );
+            whole - volume(&b)
+        };
+        let (with, without) = (taken(true), taken(false));
+        assert!(
+            (with - without).abs() < 1e-5,
+            "{kind:?}: {with} vs {without}"
+        );
+    }
+}
+
 /// `b` turned by `turn` about the unit axis (2, 3, 6) / 7 through the origin.
 #[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
 fn turned(b: &Body, turn: f64) {
@@ -8209,4 +8815,181 @@ fn a_spoke_s_round_ends_square_at_a_rim_s_or_hub_s_kink_that_would_take_its_edge
             }
         }
     }
+}
+
+/// A block 10 high whose front steps back by `step` at x = 20 and then leans back by 1 in 5.
+fn block_with_a_low_step(step: f64) -> Body {
+    let side = [
+        (0.0, 0.0),
+        (20.0, 0.0),
+        (20.0, step),
+        (40.0, step + 4.0),
+        (40.0, 20.0),
+        (0.0, 20.0),
+    ];
+    prism(&side, 10.0)
+}
+
+/// The top edges in front of and behind a step lower than the blend, blended together
+/// (tangency-labs/solidcraft#42221). The step and the leaning wall behind it meet in a valley at
+/// the end of the front edge. Its blend does not run on past it there, where the wall's own edge is
+/// blended: both end on the step's plane x = 20. The other ends lie on planes x = constant too, so
+/// each takes off its section times the length of its edge, whatever its size. So it is in two
+/// steps, the leaning edge first. (The straight edge first, alone, its blend does run on onto the
+/// wall, and takes the near end of the other edge along.)
+#[test]
+fn blends_of_both_edges_beside_a_low_step_end_at_the_step() {
+    use std::f64::consts::PI;
+    all_fixes();
+    let leaning = det::sqrt(416.0);
+    let section = |kind: Blend, s: f64| {
+        s * s
+            * if kind == Blend::Chamfer {
+                0.5
+            } else {
+                1.0 - PI / 4.0
+            }
+    };
+    // the blend, the step, the sizes of the straight and of the leaning edge, and the orders:
+    // together, or the leaning one first
+    for (kind, step, front, behind, in_steps) in [
+        (Blend::Round, 1.0, 2.0, 2.0, &[false, true][..]),
+        (Blend::Chamfer, 1.0, 2.0, 2.0, &[false, true][..]),
+        (Blend::Chamfer, 0.1, 0.5, 0.5, &[false, true][..]),
+        (Blend::Round, 1.0, 2.0, 3.0, &[false][..]),
+        (Blend::Chamfer, 1.0, 2.0, 3.0, &[false][..]),
+        (Blend::Round, 1.0, 2.0, 1.0, &[false][..]),
+    ] {
+        let whole = 10.0 * (20.0 * 20.0 + 20.0 * (18.0 - step));
+        let want = whole - 20.0 * section(kind, front) - leaning * section(kind, behind);
+        let edges = [
+            ([10.0, 0.0, 10.0], front),
+            ([30.0, step + 2.0, 10.0], behind),
+        ];
+        for &stepped in in_steps {
+            let what = format!("{kind:?} {front} and {behind}, step {step}, in steps: {stepped}");
+            let b = block_with_a_low_step(step);
+            let passes: &[&[usize]] = if stepped { &[&[1], &[0]] } else { &[&[0, 1]] };
+            for pass in passes {
+                let picks: Vec<usize> = pass.iter().map(|&i| edge_at(&b, edges[i].0)).collect();
+                let sizes: Vec<f64> = pass.iter().map(|&i| edges[i].1).collect();
+                blend(&b, kind, &picks, &sizes, &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            }
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let got = volume(&b);
+            assert!((got - want).abs() < 1e-5, "{what}: {got} vs {want}");
+        }
+    }
+}
+
+/// The edge picked with the front one ends on the leaning wall instead of bounding it: the right
+/// end's, at x = 35, where the wall (a step of 0.5, leaning back by 1 in 10) is as far back as the
+/// front round is wide. The front round ends at the step. The right one ends on the wall, which
+/// comes forward by 0.1 for each unit from x = 35, so it takes off 0.1 times its section's moment
+/// about that side more: the integral of u (r - sqrt(r^2 - (r - u)^2)) from 0 to r,
+/// r^3 (5 / 6 - pi / 4).
+#[test]
+fn a_round_ends_at_a_low_step_beside_the_round_of_an_edge_that_ends_on_the_wall_past_it() {
+    use std::f64::consts::PI;
+    all_fixes();
+    let side = [
+        (0.0, 0.0),
+        (20.0, 0.0),
+        (20.0, 0.5),
+        (35.0, 2.0),
+        (35.0, 20.0),
+        (0.0, 20.0),
+    ];
+    let b = prism(&side, 10.0);
+    let picks = [[10.0, 0.0, 10.0], [35.0, 11.0, 10.0]].map(|p| edge_at(&b, p));
+    blend(&b, Blend::Round, &picks, &[2.0; 2], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let whole = 10.0 * (20.0 * 20.0 + 15.0 * (20.0 - 1.25));
+    let sections = (20.0 + 18.0) * 4.0 * (1.0 - PI / 4.0);
+    let want = whole - sections - 0.1 * 8.0 * (5.0 / 6.0 - PI / 4.0);
+    let got = volume(&b);
+    assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+}
+
+/// The same with the block's left and back edges picked too: four rounds of r = 2. At the two
+/// square corners on the left the rounds meet in a mitre, where both take off the lesser of their
+/// depths: with f(t) the depth at t from the wall, the integral of 2 t f(t) from 0 to r, which is
+/// r^3 (5 / 3 - pi / 2), counts twice in the sum of the lengths.
+#[test]
+fn rounds_of_four_top_edges_beside_a_low_step_end_at_the_step() {
+    use std::f64::consts::PI;
+    all_fixes();
+    let b = block_with_a_low_step(1.0);
+    let edges = [
+        [10.0, 0.0, 10.0],
+        [30.0, 3.0, 10.0],
+        [20.0, 20.0, 10.0],
+        [0.0, 10.0, 10.0],
+    ]
+    .map(|p| edge_at(&b, p));
+    blend(&b, Blend::Round, &edges, &[2.0; 4], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let lengths = 20.0 + det::sqrt(416.0) + 40.0 + 20.0;
+    let want = 7400.0 - (4.0 - PI) * lengths + 2.0 * 8.0 * (5.0 / 3.0 - PI / 2.0);
+    let got = volume(&b);
+    assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+}
+
+/// The block 40 x 40 under a folded top, 30 high at the fold x = 38: away from it the top rises by
+/// `left` for each unit towards x = 0 and by `right` towards the upright edge at (40, 0).
+fn block_under_a_fold(left: f64, right: f64) -> Body {
+    let side = [
+        (40.0, 30.0 + 2.0 * right),
+        (38.0, 30.0),
+        (0.0, 30.0 + 38.0 * left),
+        (0.0, 0.0),
+        (40.0, 0.0),
+    ];
+    let xz = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+    prism_in(xz, &side, -40.0, 40.0)
+}
+
+/// The upright edge under a folded top and the top's own edge past the fold, both picked
+/// (tangency-labs/solidcraft#42221). The top is flat up to the fold and rises by 1 in 2 from there
+/// to the upright edge. With `u` the distance from the edge's wall x = 40 and `y` that from y = 0:
+/// - the upright chamfer of 3 takes 4.5 of each unit of the 30 under the fold, and above it
+///   (2 - u) / 2 high and 3 - u wide for u up to 2, which is 7 / 3;
+/// - the top edge's chamfer of `t` is t - y deep and ends under the rising face carried on, which is
+///   (38 - x) / 2 down: 38 g - g^2 for each depth g, from 0 to t, which is 19 t^2 - t^3 / 3;
+/// - both take the corner past the fold, u from 2 to 3, (u - 2) / 2 deep and 3 - u wide: 1 / 12.
+#[test]
+fn an_upright_edge_and_the_top_s_edge_past_a_fold_are_chamfered_together() {
+    all_fixes();
+    for t in [3.0, 1.5] {
+        let b = block_under_a_fold(0.0, 0.5);
+        let edges = [[40.0, 0.0, 15.0], [19.0, 0.0, 30.0]].map(|p| edge_at(&b, p));
+        blend(&b, Blend::Chamfer, &edges, &[3.0, t], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{t}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{t}");
+        let (upright, both) = (4.5 * 30.0 + 7.0 / 3.0, 1.0 / 12.0);
+        let want = 48_040.0 - upright - (19.0 * t * t - t * t * t / 3.0) + both;
+        let got = volume(&b);
+        assert!((got - want).abs() < 1e-5, "{t}: {got} vs {want}");
+    }
+}
+
+/// The top's edge past the fold rounded first, r = 2.5, and then the upright edge, r = 5: the
+/// first round lies past the valley at the upright edge's end and goes on smoothly from the wall
+/// y = 0, so the second does not run on over it. The volume is integrated apart from the kernel,
+/// over the sections x = constant: the upright round to the top of the part, and beside it the
+/// first round, its depth across the slope of 3 times sqrt(10), no lower than the face beside the
+/// edge (which falls by 0.2) carried on.
+#[test]
+fn an_upright_edge_s_round_ends_beside_a_round_past_the_fold() {
+    all_fixes();
+    let b = block_under_a_fold(3.0, -0.2);
+    for (at, r) in [([19.0, 0.0, 87.0], 2.5), ([40.0, 0.0, 15.0], 5.0)] {
+        let edge = edge_at(&b, at);
+        blend(&b, Blend::Round, &[edge], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{r}: {e:?}"));
+    }
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let got = volume(&b);
+    assert!((got - 134_305.495_9).abs() < 3e-4, "{got}");
 }

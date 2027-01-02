@@ -994,7 +994,7 @@ impl<O: Copy + PartialEq> FilletExecutive<O> {
 
 /// `SmFilletExecutive::SmFilletOpenEnd` (the fork's, WR-631): an end of a fillet the Nx1
 /// corner there left uncut, its rails missing its side edges, in a cliff overflow.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenEnd<O> {
     /// `m_pSolver`: the solver of the filleted edge.
     pub solver: O,
@@ -1006,6 +1006,13 @@ pub struct OpenEnd<O> {
     /// fillet is cut off by its section through the vertex, the plane normal to the
     /// filleted edge there, not by `end_face` (then one of the filleted edge's faces).
     pub section: bool,
+    /// Not the fork's (tangency-labs/solidcraft#39951): the faces the fillet ends
+    /// on, `end_face` first; empty where they were not looked for or not found.
+    pub ends_on: Vec<crate::topology::FaceId>,
+    /// Not the fork's (tangency-labs/solidcraft#39951): whether the fillet's sheet has an edge on
+    /// the surface that cuts it off there; without one it never comes to this end. `None` where
+    /// that is not known.
+    pub comes_to_cut: Option<bool>,
 }
 
 /// Error-only corner metadata, requested only after a corner operation fails.

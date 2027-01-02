@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/corner-chamfer-under-a-fold-0.73.0.sc` | SolidCraft | made for the test, not from anyone's model: a generated block with a folded top and a chamfered corner (#39951), saved with SolidCraft 0.73.0 | MIT OR Apache-2.0 |
