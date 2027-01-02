@@ -739,6 +739,17 @@ fn follow_drawings(
 /// name (`Feature::name_kept_by`) names the body's feature and its faces as the history that now builds
 /// the body does. `s` is the design before. One at a time: a later one may be on a piece of an earlier.
 fn rename_kept_pieces(next: &mut Session, s: &Session, ids: &BTreeSet<u64>) {
+    // An Unstitch names its pieces by the faces' names of before: it counts them, as they are all there
+    // under the names stored in their order, until the edit ends and stores today's (#46046).
+    let unstitched: Vec<u64> = next.doc.features.iter().filter(|f| !ids.contains(&f.id) && !f.pieces_by_face.is_empty()).map(|f| f.id).collect();
+    for id in &unstitched {
+        if let Some(f) = next.doc_mut().feature_mut(*id) {
+            f.pieces_by_face.clear();
+        }
+    }
+    if !unstitched.is_empty() {
+        next.refresh();
+    }
     let recorded = |f: &&solidcraft_doc::Feature| !ids.contains(&f.id) && f.name_kept_by.as_ref().is_some_and(|record| !record.is_empty());
     let features: Vec<u64> = next.doc.features.iter().filter(recorded).map(|f| f.id).collect();
     for id in features {
@@ -1007,11 +1018,11 @@ struct Scope {
     own: BTreeSet<u64>,
     /// The placements of its subcomponents.
     inner: BTreeSet<u64>,
-    /// Its features and its subcomponents', and the features outside that built its bodies: they
-    /// all leave this design.
+    /// Its features and its subcomponents', and the features outside that built its bodies, with the
+    /// sketches drawn on those bodies: they all leave this design.
     inside: BTreeSet<u64>,
-    /// Sketches outside that those features use, and the Import features of the linked parts that
-    /// go along ([`Scope::along`]): copied to the new design, kept here.
+    /// The other sketches outside that those features use, and the Import features of the linked
+    /// parts that go along ([`Scope::along`]): copied to the new design, kept here.
     carried: BTreeSet<u64>,
     /// The features outside that built its bodies.
     pulled: BTreeSet<u64>,
@@ -1116,6 +1127,53 @@ fn history_from_outside(
         wanted.extend(t.iter().cloned());
     }
     Ok(pulled)
+}
+
+/// Of `sketches`, the sketches outside that the features `leaving` use, those that read a body they
+/// built: drawn on a face, or projecting from a body that `leaves`, or from another such sketch. One
+/// that a feature staying here uses too, or a picture that is not in `subtree` follows, is not among
+/// them.
+fn sketches_on_bodies(
+    doc: &Document,
+    subtree: &BTreeSet<u64>,
+    leaving: &BTreeSet<u64>,
+    sketches: &BTreeSet<u64>,
+    leaves: &dyn Fn(&str) -> bool,
+) -> BTreeSet<u64> {
+    use solidcraft_sketch::LinkSource;
+    let projected = |f: &solidcraft_doc::Feature| -> Vec<LinkSource> {
+        match &f.kind {
+            FeatureKind::Sketch { sketch, .. } => sketch.links.iter().filter(|link| !link.frozen).map(|link| link.source.clone()).collect(),
+            _ => Vec::new(),
+        }
+    };
+    // The sketches a feature uses, or projects from
+    let used_by = |f: &solidcraft_doc::Feature| -> BTreeSet<u64> {
+        let from = projected(f).iter().filter_map(|source| solidcraft_doc::project::source_sketches(source).ok()).flatten().collect::<Vec<_>>();
+        f.kind.input_sketches().into_iter().chain(from).collect()
+    };
+    let reads_body = |source: &LinkSource| {
+        source.bodies().into_iter().any(leaves) || matches!(source, LinkSource::FeatureBodies { feature } if leaving.contains(feature))
+    };
+    let mut found: BTreeSet<u64> = BTreeSet::new();
+    // In timeline order, so a sketch comes after the ones it projects from
+    for f in doc.features.iter().filter(|f| sketches.contains(&f.id)) {
+        if !face_anchors(f).is_empty() || projected(f).iter().any(reads_body) || !used_by(f).is_disjoint(&found) {
+            found.insert(f.id);
+        }
+    }
+    let pictures = doc.canvases.iter().filter(|c| !subtree.contains(&c.component));
+    let followed: BTreeSet<u64> = pictures.filter_map(|c| c.anchor.as_ref()).map(|anchor| anchor.sketch).collect();
+    found.retain(|id| !followed.contains(id));
+    while !found.is_empty() {
+        let staying = doc.features.iter().filter(|f| !leaving.contains(&f.id) && !found.contains(&f.id));
+        let used: BTreeSet<u64> = staying.flat_map(used_by).filter(|id| found.contains(id)).collect();
+        if used.is_empty() {
+            break;
+        }
+        found.retain(|id| !used.contains(id));
+    }
+    found
 }
 
 /// The last feature that put body `body` in another component.
@@ -1299,6 +1357,12 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
             todo.extend(source.feature(id).map(|f| f.kind.input_sketches()).unwrap_or_default());
         }
     }
+    // A sketch drawn on a body that was moved in, or projecting from it, leaves with that body's
+    // history, unless something that stays uses it.
+    for id in sketches_on_bodies(source, &subtree, &inside, &carried, &|b| !owners.contains_key(b) || owned(b)) {
+        carried.remove(&id);
+        inside.insert(id);
+    }
     // The Import features of the linked parts that go along are copied too, and kept here
     carried.extend(along_features.iter().copied());
     if let Some(f) = source.features.iter().find(|f| inside.contains(&f.id) && s.model.result(f.id).is_some_and(|r| r.error.is_some())) {
@@ -1413,12 +1477,21 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     // parts placed inside it and elsewhere come along as they are
     let goes = |c: &u64| sc.subtree.contains(c) || sc.along.contains(c);
     let to_root = |c: u64| if c == comp || !goes(&c) { 0 } else { c };
+    // A placement in the new design. What was built in a component that stays here, for a body moved
+    // in from it, is at the new design's root, which has no placement.
+    let outside: BTreeSet<u64> = source.occurrences.iter().filter(|o| !goes(&o.component)).map(|o| o.id).collect();
+    let rebase_path = |path: &mut Vec<u64>| {
+        local_path(path, &sc.own);
+        if path.last().is_some_and(|o| outside.contains(o)) {
+            path.clear();
+        }
+    };
     // A plane on a face of the component is on that face in the new design.
     let rebase = |plane: &mut PlaneRef| {
         if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(plane) {
             anchor.component = to_root(anchor.component);
-            local_path(&mut anchor.path, &sc.own);
-            local_path(&mut anchor.author_path, &sc.own);
+            rebase_path(&mut anchor.path);
+            rebase_path(&mut anchor.author_path);
         }
     };
     let mut part = (**source).clone();
@@ -1467,14 +1540,10 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
                 *to = to_root(*to);
             }
             FeatureKind::Mirror { placements, .. } => {
-                for path in placements {
-                    local_path(path, &sc.own);
-                }
+                placements.iter_mut().for_each(rebase_path);
             }
             FeatureKind::Pattern { pattern, placements, .. } => {
-                for path in placements {
-                    local_path(path, &sc.own);
-                }
+                placements.iter_mut().for_each(rebase_path);
                 let members = match pattern {
                     solidcraft_doc::PatternKind::Rectangular { skip_members, .. }
                     | solidcraft_doc::PatternKind::Circular { skip_members, .. }
@@ -1484,13 +1553,13 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
                 // Rebase dormant identities too, so they can match when the copy returns.
                 for member in members {
                     if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { path, .. }) = &mut member.2 {
-                        local_path(path, &sc.own);
+                        rebase_path(path);
                     }
                 }
             }
             FeatureKind::Emboss { face: Some(face), .. } => {
-                local_path(&mut face.path, &sc.own);
-                local_path(&mut face.author_path, &sc.own);
+                rebase_path(&mut face.path);
+                rebase_path(&mut face.author_path);
             }
             _ => {}
         }
@@ -5770,8 +5839,9 @@ mod tests {
         run(s, "frame.member", json!({"sketch": sketch, "profile": {"size": "SHS 100x100x5"}, "body_name": name}));
     }
 
-    /// Extract `Part` of `s`: its bodies are the same in the design it was in and in its own.
-    fn extracts_unchanged(mut s: Session, what: &str, bodies: usize) {
+    /// Extract `Part` of `s`: its bodies are the same in the design it was in, which is returned, and
+    /// in its own.
+    fn extracts_unchanged(mut s: Session, what: &str, bodies: usize) -> Session {
         let dir = folder(&format!("frame-part-{}", what.replace(' ', "-")));
         run(&mut s, "component.activate", json!({"component": 0}));
         let before = (volumes(&s), shapes(&s));
@@ -5784,6 +5854,7 @@ mod tests {
         assert!(part.model.results.iter().all(|r| r.error.is_none()), "{what}");
         assert_eq!((volumes(&part), shapes(&part)), before, "{what}: extracted");
         let _ = std::fs::remove_dir_all(&dir);
+        s
     }
 
     /// An end plate or cap on a tube of the extracted component goes with it (#43330).
@@ -5824,6 +5895,152 @@ mod tests {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.revolve", json!({"sketch": "Ring", "axis": "Z", "operation": "new", "to": {"face": [0, 11, 0]}, "body_name": "Bend"}));
         extracts_unchanged(s, "revolve to a face", 2);
+    }
+
+    /// A body built in one component and moved into another takes the features on its own faces
+    /// along when that one is extracted (#45154).
+    #[test]
+    fn a_body_moved_in_goes_with_the_features_on_its_own_faces() {
+        let circle = |s: &mut Session, plane: Value| {
+            run(s, "sketch.create", json!({"plane": plane, "name": "Circle"}));
+            run(s, "sketch.circle.center", json!({"center": [10, 10], "radius": 5}));
+            run(s, "sketch.finish", json!({}));
+        };
+        let boss = |s: &mut Session| {
+            circle(s, json!({"face": [20, 15, 10]}));
+            run(s, "solid.extrude", json!({"sketch": "Circle", "distance": 4, "operation": "join"}));
+        };
+        let mirror = |s: &mut Session| drop(run(s, "solid.mirror", json!({"bodies": ["Plate"], "plane": {"face": [40, 15, 5]}})));
+        let emboss = |s: &mut Session| {
+            circle(s, json!("XY"));
+            run(s, "solid.emboss", json!({"sketch": "Circle", "face": [20, 15, 10], "depth": 1}));
+        };
+        // A ring's quarter, turned about z from the xz plane to the plate's near end.
+        let turn = |s: &mut Session| {
+            run(s, "sketch.create", json!({"plane": "XZ", "name": "Ring"}));
+            run(s, "sketch.rectangle.two_point", json!({"p0": [50, 0], "p1": [55, 4]}));
+            run(s, "sketch.finish", json!({}));
+            let to = json!({"face": [0, 15, 5]});
+            run(s, "solid.revolve", json!({"sketch": "Ring", "axis": "Z", "operation": "new", "to": to, "body_name": "Bend"}));
+        };
+        // Drawn below the plate, from the outline of its top.
+        let outline = |s: &mut Session| {
+            run(s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+            run(s, "sketch.project", json!({"refs": [{"face": [20, 15, 10]}]}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "solid.extrude", json!({"sketch": "Outline", "distance": -3, "operation": "join"}));
+        };
+        let mirror_from_the_top = |s: &mut Session| {
+            run(s, "component.activate", json!({"component": 0}));
+            mirror(s);
+        };
+        // Each with its bodies, and the sketches that stay: the ones that read no body.
+        type Kind<'a> = (&'a str, &'a dyn Fn(&mut Session), usize, &'a [&'a str]);
+        let kinds: [Kind; 6] = [
+            ("boss", &boss, 1, &[]),
+            ("mirror", &mirror, 2, &[]),
+            ("mirror from the top", &mirror_from_the_top, 2, &[]),
+            ("emboss", &emboss, 1, &["Circle"]),
+            ("turn", &turn, 2, &["Ring"]),
+            ("outline", &outline, 1, &[]),
+        ];
+        for (kind, build, bodies, stays) in kinds {
+            for nested in [false, true] {
+                let mut s = Session::default();
+                if nested {
+                    run(&mut s, "component.create", json!({"name": "Bench"}));
+                }
+                run(&mut s, "component.create", json!({"name": "Maker"}));
+                run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+                build(&mut s);
+                run(&mut s, "component.activate", json!({"component": 0}));
+                run(&mut s, "component.create", json!({"name": "Part", "activate": false}));
+                let names: Vec<String> = volumes(&s).into_keys().collect();
+                run(&mut s, "component.move_bodies", json!({"bodies": names, "component": "Part"}));
+                let s = extracts_unchanged(s, &format!("moved in {kind} {nested}"), bodies);
+                let sketches = s.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Sketch { .. }));
+                assert_eq!(sketches.map(|f| f.name.as_str()).collect::<Vec<_>>(), stays, "{kind} {nested}");
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{kind} {nested}");
+            }
+        }
+    }
+
+    /// A sketch on the moved body's face that also shapes a body staying behind can't leave, so the
+    /// extraction is refused by its name and the design stays as it was.
+    #[test]
+    fn a_moved_bodys_sketch_that_a_staying_body_uses_is_refused_by_name() {
+        let dir = folder("shared-face-sketch");
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Maker"}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": {"face": [20, 15, 10]}, "name": "Circle"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [10, 10], "radius": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Circle", "distance": 4, "operation": "join"}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Circle", "distance": 20, "operation": "new", "body_name": "Peg"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.create", json!({"name": "Part", "activate": false}));
+        run(&mut s, "component.move_bodies", json!({"bodies": ["Plate"], "component": "Part"}));
+        let before = s.doc.clone();
+        let file = dir.join("part.sc");
+        let err = s.execute("component.extract", &json!({"component": "Part", "path": file})).unwrap_err().to_string();
+        assert!(err.contains("Circle") && err.contains("on the history of Part"), "{err}");
+        assert!(s.doc == before && !file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A picture that stays and follows a sketch of the moved body keeps that sketch here. One that
+    /// projects the body's outline keeps its last shape, so the picture stays in its place. One on a
+    /// face can't stand without the body, so the extraction is refused by the sketch's name.
+    #[test]
+    fn a_picture_that_follows_a_moved_bodys_sketch_keeps_its_place_or_is_refused() {
+        for on_face in [false, true] {
+            let dir = folder(&format!("picture-follows-sketch-{on_face}"));
+            let picture = dir.join("dot.png");
+            image::RgbImage::from_pixel(4, 4, image::Rgb([200, 0, 0])).save(&picture).unwrap();
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Maker"}));
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+            let plane = if on_face { json!({"face": [20, 15, 10]}) } else { json!("XY") };
+            let sketch = run(&mut s, "sketch.create", json!({"plane": plane, "name": "Pad"}))["sketch"].clone();
+            let (left, right) = if on_face {
+                let corners = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [15, 15]}))["corners"].clone();
+                (corners["bottom_left"].clone(), corners["bottom_right"].clone())
+            } else {
+                let points = run(&mut s, "sketch.project", json!({"refs": [{"body": "Plate"}]}))["links"][0]["points"].clone();
+                (points[0].clone(), points[1].clone())
+            };
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Pad", "distance": if on_face { 4 } else { -3 }, "operation": "join"}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "canvas.insert", json!({"path": picture, "plane": "XZ", "width": 3, "name": "Label"}));
+            let anchor = json!({"sketch": sketch, "bottom_left": left, "bottom_right": right});
+            run(&mut s, "canvas.edit", json!({"canvas": "Label", "anchor": anchor}));
+            run(&mut s, "component.create", json!({"name": "Part", "activate": false}));
+            run(&mut s, "component.move_bodies", json!({"bodies": ["Plate"], "component": "Part"}));
+            // By the sketch itself: its own place would answer for a sketch that is gone.
+            let place = |s: &Session| {
+                let label = &s.doc.canvases[0];
+                s.doc.canvas_anchor_corners(label, label.anchor.as_ref().unwrap(), &s.model.state()).unwrap()
+            };
+            let (doc, before) = (s.doc.clone(), place(&s));
+            let file = dir.join("part.sc");
+            let extract = json!({"component": "Part", "path": file});
+            if on_face {
+                let err = s.execute("component.extract", &extract).unwrap_err().to_string();
+                assert!(err.contains("Pad depends on the history of Part"), "{err}");
+                assert!(s.doc == doc && !file.exists());
+                // Placed by itself, it is no hindrance.
+                run(&mut s, "canvas.edit", json!({"canvas": "Label", "anchor": null}));
+                run(&mut s, "component.extract", extract);
+            } else {
+                run(&mut s, "component.extract", extract);
+                let after = place(&s);
+                assert!(before.iter().zip(&after).all(|(a, b)| (*a - *b).length() < 1e-9), "{before:?} {after:?}");
+            }
+            assert!(file.exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A picture on a face of the component is on that face in the new design.
@@ -6787,7 +7004,7 @@ mod tests {
         let names = ["A", "B", "C"];
         let (one, two) = (boxes(&names), boxes(&names));
         let (was, now) = (one.model.state(), two.model.state());
-        let (was, mut now): (Vec<ModelBody>, Vec<ModelBody>) = (was.bodies.clone(), now.bodies.clone());
+        let (was, mut now): (Vec<ModelBody>, Vec<ModelBody>) = (was.bodies.to_vec(), now.bodies.to_vec());
         assert!(!was[0].body.same(&now[0].body) && same_record(&was[0].body, &now[0].body));
         fn refs(v: &[ModelBody]) -> Vec<&ModelBody> {
             v.iter().collect()
@@ -6819,7 +7036,7 @@ mod tests {
         };
         let (one, two, more) = (row(70), row(70), row(72));
         let (was, now, more) = (one.model.state(), two.model.state(), more.model.state());
-        let (was, mut now): (Vec<ModelBody>, Vec<ModelBody>) = (was.bodies.clone(), now.bodies.clone());
+        let (was, mut now): (Vec<ModelBody>, Vec<ModelBody>) = (was.bodies.to_vec(), now.bodies.to_vec());
         fn refs(v: &[ModelBody]) -> Vec<&ModelBody> {
             v.iter().collect()
         }

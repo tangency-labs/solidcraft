@@ -2025,6 +2025,9 @@ pub enum MoveResult {
         placements: Vec<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         bodies: Option<FeatureResult>,
+        /// That the call gave no movement, so nothing moved.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
     },
 }
 

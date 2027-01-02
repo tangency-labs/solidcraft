@@ -454,12 +454,23 @@ pub(crate) fn shell_noted(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Bo
 
 /// [`shell_noted`], a refusal of it with or without the thinner walls it tries for its message.
 /// With [`ThinnerWalls::Left`] bars whose open ends part ([`crate::bar_ends`], which shells longer ones
-/// so) are refused as they are too.
+/// so) are refused as they are too. Where it fails on a body read on a written cylinder off the one
+/// its face's form gives, it is tried once more on the found ones (`smlib_boolean::cylinders_found`,
+/// #38997).
 pub(crate) fn shell_and_thinner(b: &Body, open: &[Vec3], thickness: f64, thinner: ThinnerWalls) -> Result<(Body, solidcraft_kernel_api::ShellNotes)> {
     if !(thickness.is_finite() && thickness > 1e-6) {
         return Err(KernelError::Invalid("shell thickness must be positive".into()));
     }
     b.require_brep("shell")?;
+    crate::smlib_boolean::cylinders_found(
+        &[b],
+        || shell_noted_as_read(b, open, thickness, thinner),
+        |r| r.as_ref().err().is_none_or(crate::smlib_boolean::stopped),
+    )
+}
+
+/// [`shell_and_thinner`] with the body's cylinders read as this thread reads them.
+fn shell_noted_as_read(b: &Body, open: &[Vec3], thickness: f64, thinner: ThinnerWalls) -> Result<(Body, solidcraft_kernel_api::ShellNotes)> {
     let (sb, order) = smlib_operand_ordered(b)?;
     let PickedFaces { input: open_faces, smlib: opened } = picked_faces("shell", b, &sb, order.as_ref(), open, true)?;
     let tagged = sb.tagged(0).map_err(|e| failed("shell", "tag", e))?;

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use crate::eval::{ModelBody, ModelState};
+use crate::eval::{BodySlice, ModelBody, ModelState};
 use crate::lineage::{Lineage, Operand};
 use crate::{Document, Feature, FeatureKind};
 
@@ -27,7 +27,7 @@ pub(crate) fn gives_origins(kind: &FeatureKind) -> bool {
 }
 
 /// The bodies with an origin by name, the first of a name, with the feature that made each.
-fn known(bodies: &[ModelBody]) -> HashMap<String, (u64, BodyOrigin)> {
+fn known(bodies: &BodySlice) -> HashMap<String, (u64, BodyOrigin)> {
     let mut known = HashMap::new();
     for b in bodies {
         if let Some(origin) = b.origin {
@@ -63,13 +63,17 @@ pub(crate) fn note(after: &mut ModelState, before: &ModelState, doc: &Document, 
         after.origins_unknown = false;
     }
     let old = known(&before.bodies);
-    for b in after.bodies.iter_mut().filter(|b| b.origin.is_none()) {
-        b.origin = if b.feature == f.id {
+    let kept = |b: &ModelBody| {
+        if b.feature == f.id {
             matches!(f.kind, FeatureKind::FrameMember { .. }).then_some(BodyOrigin { step: f.id, end: None })
         } else {
             // Changed in place: under its name, from the feature that made it.
             old.get(&b.name).filter(|(feature, _)| *feature == b.feature).map(|(_, origin)| *origin)
-        };
+        }
+    };
+    // Only a body that gets an origin is copied: the others stay shared with the states before.
+    for b in after.bodies.filter_mut(|b| b.origin.is_none() && kept(b).is_some()) {
+        b.origin = kept(b);
     }
     let joins = matches!(f.kind, FeatureKind::Pattern { join: true, .. } | FeatureKind::Mirror { combine: true, .. });
     let copies = joins
@@ -83,7 +87,7 @@ pub(crate) fn note(after: &mut ModelState, before: &ModelState, doc: &Document, 
     }
     let now = known(&after.bodies);
     let named = |name: &str| old.get(name).or_else(|| now.get(name)).map(|(_, origin)| *origin);
-    for b in after.bodies.iter_mut().filter(|b| b.origin.is_none() && b.feature == f.id && !b.kept_removed) {
+    for b in after.bodies.filter_mut(|b| b.origin.is_none() && b.feature == f.id && !b.kept_removed) {
         if let Some(from) = &b.split_from {
             b.origin = named(from);
             continue;

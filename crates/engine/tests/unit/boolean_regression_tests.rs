@@ -201,6 +201,74 @@ fn ordinary_round_features_far_from_the_origin_still_build() {
     }
 }
 
+/// #38997: parts at (100000, -200000, 50000) whose cylinder faces the reader finds in their NURBS
+/// forms a few 1e-11 off the cylinders written (radius or position, by the coordinates' rounding)
+/// build as they did before #29904, which reads such a face on the cylinder written. The rounds'
+/// vertices lie on the found cylinders and miss the written ones by 2e-11 over their tolerance, so
+/// those faces are read on the found ones ("Bad Gap" before). The check refused the cut, the
+/// intersection and the hole of the others on the written cylinders ("Face missing PoleVertex", a
+/// zero-length edge), and they build tried again with their operands read on the found ones. The
+/// first row is also made at the origin, where it always built.
+///
+/// The volumes by hand (two rows give a range: the corpus's bounds for a body whose exact volume
+/// needs an elliptic integral or a thin wedge of the round):
+/// - four upright edges of a 60 x 40 x 25 block rounded to r = 20 - 2e-5: 60000 - (4 - pi) r^2 25,
+///   and the same block 1000 times larger;
+/// - Viviani's window, a ball of radius 10 and a cylinder of radius 5 whose axis is 5.00001 out;
+/// - a round of 0.08 on a 0.6 x 0.4 x 0.25 block, then a hole of radius 0.05 whose rim runs 0.0001
+///   onto it;
+/// - a plate with a tapered boss, its foot and top rims rounded, then a bore 0.00002 inside the top
+///   round.
+#[test]
+fn far_parts_refused_on_the_written_cylinders_build() {
+    use std::f64::consts::PI;
+    let [x, y, z] = [100000.0, -200000.0, 50000.0];
+    let block = |at: [f64; 3], s: f64| json!({"command": "solid.box", "params": {"length": 60.0 * s, "width": 40.0 * s, "height": 25.0 * s, "corner": at, "operation": "new", "name": "A", "body_name": "A"}});
+    let uprights = |[x, y, z]: [f64; 3], s: f64, radius: f64| json!({"command": "solid.fillet", "params": {"edges": [[x + 60.0 * s, y + 40.0 * s, z + 12.5 * s], [x, y + 40.0 * s, z + 12.5 * s], [x, y, z + 12.5 * s], [x + 60.0 * s, y, z + 12.5 * s]], "radius": radius, "body": "A"}});
+    let rounded = |at: [f64; 3], s: f64| {
+        (vec![block(at, s), uprights(at, s, 19.99998 * s)], 60000.0 * s * s * s - (4.0 - PI) * (19.99998 * s) * (19.99998 * s) * 25.0 * s)
+    };
+    let (small, small_v) = rounded([x, y, z], 1.0);
+    let (origin, origin_v) = rounded([0.0; 3], 1.0);
+    let (large, large_v) = rounded([x, y, z], 1000.0);
+    let viviani = vec![
+        json!({"command": "solid.sphere", "params": {"center": [x, y, z], "radius": 10.0, "operation": "new", "name": "A", "body_name": "A"}}),
+        json!({"command": "solid.cylinder", "params": {"radius": 5.0, "height": 30.0, "base": [x + 5.00001, y, z - 15.0], "axis": [0, 0, 1], "operation": "intersect", "name": "B", "targets": ["A"]}}),
+    ];
+    let round_then_hole = vec![
+        json!({"command": "solid.box", "params": {"length": 0.6, "width": 0.4, "height": 0.25, "corner": [x, y, z], "operation": "new", "name": "A", "body_name": "A"}}),
+        json!({"command": "solid.fillet", "params": {"edges": [[x + 0.6, y, z + 0.125]], "radius": 0.08, "body": "A"}}),
+        json!({"command": "solid.cylinder", "params": {"radius": 0.05, "height": 0.4, "base": [x + 0.4701, y, z + 0.125], "axis": [0, 1, 0], "operation": "cut", "name": "H", "targets": ["A"]}}),
+    ];
+    let boss = vec![
+        json!({"command": "solid.cylinder", "params": {"radius": 0.4, "height": 0.08, "base": [x, y, z], "axis": [0, 0, 1], "operation": "new", "name": "A", "body_name": "A"}}),
+        json!({"command": "solid.cone", "params": {"radius": 0.2, "top_radius": 0.146, "height": 0.24, "base": [x, y, z + 0.08], "axis": [0, 0, 1], "operation": "join", "name": "B", "targets": ["A"]}}),
+        json!({"command": "solid.fillet", "params": {"edges": [[x + 0.12, y + 0.16, z + 0.08]], "radius": 0.04, "body": "A"}}),
+        json!({"command": "solid.fillet", "params": {"edges": [[x + 0.0876, y + 0.1168, z + 0.32]], "radius": 0.03, "body": "A"}}),
+        json!({"command": "solid.hole", "params": {"position": [x, y, z + 0.32], "direction": [0.0, 0.0, -1.0], "diameter": 0.24396, "targets": ["A"], "type": "simple"}}),
+    ];
+    for (what, commands, low, high) in [
+        ("rounds of 19.99998", small, small_v, small_v),
+        ("rounds of 19.99998 at the origin", origin, origin_v, origin_v),
+        ("rounds of 19999.99998", large, large_v, large_v),
+        ("Viviani's window", viviani, 1205.504877342545, 1205.5048801738303),
+        ("hole onto a round", round_then_hole, 0.056515044407846125, 0.05651504440787247),
+        ("bore inside a boss's top round", boss, 0.04816154226713268, 0.04816154226713268),
+    ] {
+        let script = json!({ "commands": commands });
+        let mut s = crate::session();
+        if let Err(e) = s.run_script(&script) {
+            panic!("{what}: {e}");
+        }
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{what}");
+        let body = &state.body("A").unwrap().body;
+        assert!(body.validity().is_empty(), "{what}: {:?}", body.validity());
+        let got = solidcraft_kernel::measure(body).unwrap().volume;
+        assert!(got >= low - 1e-9 * low && got <= high + 1e-9 * high, "{what}: volume {got}, by hand {low} to {high}");
+    }
+}
+
 /// #32254: half a disc of radius r = 15, its straight side `gap` from an axis, turned a full turn
 /// about it. The half disc's area is pi r^2 / 2 and its centroid lies gap + 4 r / (3 pi) from the
 /// axis, so by Pappus its volume is 4 pi r^3 / 3 + pi^2 r^2 gap, wherever it is made. At
@@ -483,7 +551,8 @@ fn a_block_joined_across_a_shelled_circle_to_rectangle_loft_builds() {
         {"command": "solid.shell", "params": {"faces": [[-24.454, 4.6108, 100], [-27.0554, -15.1362, 0]], "thickness": 2}}
     ]);
     s.run_script(&steps).unwrap();
-    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    let state = s.model.state();
+    let [only] = state.bodies.as_slice() else { panic!("one body") };
     let (name, shell) = (only.name.clone(), solidcraft_kernel::measure(&only.body).unwrap().volume);
     let block = json!([
         {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 0], "x_dir": [0, -1, 0], "y_dir": [0, 0, 1]}}},
@@ -492,7 +561,8 @@ fn a_block_joined_across_a_shelled_circle_to_rectangle_loft_builds() {
         {"command": "solid.extrude", "params": {"distance": 70, "operation": "join"}}
     ]);
     s.run_script(&block).unwrap();
-    let [joined] = &s.model.state().bodies[..] else { panic!("one body") };
+    let state = s.model.state();
+    let [joined] = state.bodies.as_slice() else { panic!("one body") };
     assert!(joined.body.validity().is_empty(), "{:?}", joined.body.validity());
     let v = volume(&s, &name);
     assert!(v > shell && v < shell + 70.0 * 25.0 * 29.5, "{v} against the shell's {shell}");
@@ -664,7 +734,8 @@ fn a_revolved_ring_segment_joins_its_face_revolved_the_other_way() {
         .unwrap();
     let nine = volume(&s, "Body1");
     s.run_script(&json!([{"command": "solid.revolve", "params": {"angle": "9 deg", "axis": "Z", "face": [234.7708341243822, 0, 33.90317822940949], "face_body": "Body1", "operation": "join"}}])).unwrap();
-    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    let state = s.model.state();
+    let [only] = state.bodies.as_slice() else { panic!("one body") };
     assert!(only.body.validity().is_empty(), "{:?}", only.body.validity());
     let joined = volume(&s, "Body1");
     assert!((joined - 2.0 * nine).abs() < 1e-6 * joined, "{joined} vs 2 × {nine}");
@@ -698,7 +769,8 @@ fn a_cut_from_a_side_face_across_a_slot_cut_in_five_regions_builds() {
         {"command": "solid.extrude", "params": {"sketch": "Side", "distance": "80 mm", "direction": "negative", "operation": "cut"}}
     ]);
     s.run_script(&steps).unwrap();
-    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    let state = s.model.state();
+    let [only] = state.bodies.as_slice() else { panic!("one body") };
     assert!(only.body.validity().is_empty(), "{:?}", only.body.validity());
     let slot = std::f64::consts::PI * 256.0 + 38.0 * 32.0;
     let want = 80.0 * 75.0 * 48.0 - slot * 75.0 - (80.0 * 65.0 * 36.0 - slot * 65.0);
