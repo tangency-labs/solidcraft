@@ -29588,3 +29588,20 @@ fn a_flag_that_is_neither_true_nor_false_is_refused_not_read_as_on() {
     assert_eq!(run(&mut s, "contact.enable_sets", json!({"enabled": null}))["enabled"], true);
     assert_eq!(run(&mut s, "contact.enable_sets", json!({"enabled": false}))["enabled"], false);
 }
+
+/// `edges` that is not a list was read as no edges, so Patch filled the sketch instead.
+#[test]
+fn patch_edges_that_are_not_a_list_are_refused_not_read_as_none() {
+    let mut s = Session::default();
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = (*s.doc).clone();
+    for edges in [json!("all"), json!({"point": [20, 0, 0]}), json!(1)] {
+        let error = s.execute("surface.patch", &json!({"edges": edges})).expect_err("refused").to_string();
+        assert!(error.contains("`edges` must list points"), "{edges}: {error}");
+        assert!(*s.doc == before, "{edges} changed the design");
+    }
+    run(&mut s, "surface.patch", json!({"edges": null}));
+}
