@@ -22884,6 +22884,157 @@ fn combine_tube_and_overlapping_quarter_sector() {
     assert!(rel(volume, want) < 1e-9, "{volume} vs {want}");
 }
 
+/// #23706: a cut with a clearance by a tool with a modeled thread clear of the part. A 20 × 20 × 8
+/// block, with an M4 thread in a blind hole that ends 1 mm under the part, goes through a
+/// 30 × 30 × 2 plate: the plate loses (20 + 2 d)² × 2 of its 1800 mm³, so 983.92 are left at 0.1 mm
+/// (816.08 less) and 991.98 at 0.05 mm (808.02 less). The offset of the whole block was
+/// refused for the thread's end, though no part of the thread comes near the plate.
+#[test]
+fn combine_cut_offset_of_a_tool_whose_thread_is_clear_of_the_part() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-10, -10, 0], "length": 20, "width": 20, "height": 8, "body_name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -0.01], "diameter": 3.4, "height": 4, "operation": "cut", "targets": ["Block"]}));
+    run(&mut s, "solid.thread", json!({"face": [1.7, 0, 2], "modeled": true}));
+    let before = solidcraft_kernel::measure(&s.model.state().body("Block").unwrap().body).unwrap().volume;
+    run(&mut s, "solid.box", json!({"corner": [-15, -15, 5], "length": 30, "width": 30, "height": 2, "body_name": "Plate"}));
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "0.1 mm"}));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Block"], "operation": "cut", "keep_tools": true, "offset": "gap"}));
+    for (d, want) in [(0.1, 983.92), (0.05, 991.98)] {
+        run(&mut s, "parameters.change", json!({"name": "gap", "expression": format!("{d} mm")}));
+        let vol = |name: &str| solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().volume;
+        assert!(rel(vol("Plate"), want) < 1e-9, "offset {d}: {} vs {want}", vol("Plate"));
+        assert!(rel(vol("Block"), before) < 1e-12, "the tool is not changed: {}", vol("Block"));
+    }
+}
+
+/// #23706: an M10 rod threaded over its whole length, through a 2 mm plate, with 0.05 mm of
+/// clearance. At 15.15 mm the offset of the whole rod was refused, as an edge of the thread's run-out
+/// would vanish; the end is 8 mm from the plate, so the plate is cut as by the 15 mm rod, whose
+/// whole offset builds: 1665.0193 mm³ are left of its 1800.
+#[test]
+fn combine_cut_offset_of_a_threaded_rod_does_not_depend_on_where_the_rod_ends() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-15, -15, 5], "length": 30, "width": 30, "height": 2, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 15.15, "body_name": "Rod"}));
+    run(&mut s, "solid.thread", json!({"face": [5, 0, 7], "modeled": true}));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Rod"], "operation": "cut", "keep_tools": true, "offset": 0.05}));
+    let left = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+    assert!((left - 1665.01928).abs() < 1e-4, "{left}");
+}
+
+/// The clearance's own rounding reaches no part from the ends of the piece that is grown (#42436
+/// review, bherbruck's block): a 40 x 40 x 100 tool with a spline boss at its foot goes through a plate from
+/// 49 to 51 with 0.1 mm of clearance. By hand 12800 - 2 (40.2^2 - (4 - pi) r^2) is left of the plate.
+/// With a piece that ends 1 mm past the plate, r = 2 left 9594.4846 and r = 3 was refused.
+#[test]
+fn combine_cut_offset_rounded_wider_than_itself_leaves_the_plate_right() {
+    for r in [1.0, 2.0, 3.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 100, "body_name": "Tool"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[20, -8], [26, -4], [26, 4], [20, 8]], "connect": false}));
+        run(&mut s, "sketch.line", json!({"points": [[20, 8], [20, -8]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 20, "operation": "join", "targets": ["Tool"]}));
+        run(&mut s, "solid.box", json!({"corner": [-40, -40, 49], "length": 80, "width": 80, "height": 2, "body_name": "Plate"}));
+        run(
+            &mut s,
+            "solid.combine",
+            json!({"target": "Plate", "tools": ["Tool"], "operation": "cut", "offset": 0.1, "offset_edges": "round", "offset_radius": r}),
+        );
+        let left = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+        let want = 12800.0 - 2.0 * (40.2 * 40.2 - (4.0 - PI) * r * r);
+        assert!(rel(left, want) < 1e-9, "radius {r}: {left} vs {want}");
+    }
+}
+
+/// A tube of `height` round a closed spline, with a round hole of 24 mm, cut through the middle of a 60 x 60 x 2
+/// plate `P` across it with a clearance of the parameter `gap` and round edges: the plate and the plug that
+/// was inside the tube are left.
+fn plate_cut_by_a_tube_with_clearance(s: &mut Session, height: f64, gap: &str) {
+    run(s, "parameters.add", json!({"name": "gap", "expression": gap}));
+    run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let points = [[20, 0], [11, 18], [-9, 17], [-21, 1], [-10, -18], [9, -16]];
+    run(s, "sketch.spline.fit_point", json!({"points": points, "periodic": true}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "S", "distance": height, "operation": "new_body", "body_name": "T"}));
+    run(s, "solid.cylinder", json!({"base": [0, 0, -1], "diameter": 24, "height": height + 2.0, "operation": "cut", "targets": ["T"]}));
+    run(s, "solid.box", json!({"corner": [-30, -30, height / 2.0], "length": 60, "width": 60, "height": 2, "body_name": "P"}));
+    run(
+        s,
+        "solid.combine",
+        json!({"target": "P", "tools": ["T"], "operation": "cut", "keep_tools": true, "offset": "gap", "offset_edges": "round", "offset_radius": "gap*1.25"}),
+    );
+}
+
+/// #42436: a plate cut by a tube with a clearance and round edges keeps its name, and the plug is `P (1)`,
+/// whether the whole tube is grown (10 mm long, it lies within the margin round the plate) or only the
+/// piece near the plate (100 mm long). The volumes are the same, as both tubes have one cross-section, and so is
+/// what the cut records. The plug by hand: a disc of 12 mm less the gap, 2 thick. Before, the long tube's
+/// piece lost its history over the rounds of its own ends, and the plug took the name `P`.
+#[test]
+fn combine_cut_offset_names_the_pieces_as_the_whole_tool_does() {
+    for gap in [1.0, 0.5] {
+        let pieces = |height: f64| {
+            let mut s = Session::default();
+            plate_cut_by_a_tube_with_clearance(&mut s, height, &format!("{gap} mm"));
+            (named_body_volume(&mut s, "P"), named_body_volume(&mut s, "P (1)"), kept_record(&s, "Combine1"))
+        };
+        let (whole, piece) = (pieces(10.0), pieces(100.0));
+        let plug = 2.0 * PI * (12.0 - gap) * (12.0 - gap);
+        assert!(rel(whole.1, plug) < 1e-9 && whole.0 > 4000.0, "the whole tube, {gap}: {whole:?}, the plug {plug}");
+        assert!(rel(piece.0, whole.0) < 1e-7 && rel(piece.1, plug) < 1e-9, "{gap}: {piece:?} against {whole:?}");
+        assert!(whole.2.as_ref().is_some_and(|kept| !kept.is_empty()) && piece.2 == whole.2, "{gap}: {piece:?} against {whole:?}");
+    }
+}
+
+/// #42436: SolidCraft 0.73.0 saved `combine-clearance-pieces-0.73.0.sc` from the cut above by the 100 mm tube at
+/// 1 mm, with the plate as `P`. It opens without a word of a body that came out differently, and a later change of the
+/// clearance reaches both pieces under their names. Before, each piece was rebuilt as the other one.
+#[test]
+fn pieces_of_a_cut_with_clearance_saved_by_0_73_0_follow_a_new_clearance() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/combine-clearance-pieces-0.73.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    let mut plates = Vec::new();
+    for gap in [1.0, 0.5] {
+        run(&mut opened, "parameters.change", json!({"name": "gap", "expression": format!("{gap} mm")}));
+        let (plate, plug) = (named_body_volume(&mut opened, "P"), named_body_volume(&mut opened, "P (1)"));
+        assert!(rel(plug, 2.0 * PI * (12.0 - gap) * (12.0 - gap)) < 1e-6, "{gap}: the plug has {plug}");
+        plates.push(plate);
+    }
+    assert!((plates[0] - 4425.931).abs() < 1e-2 && (plates[1] - 4556.704).abs() < 1e-2, "{plates:?}");
+}
+
+/// Of a tool grown for a cut only the piece near the part is grown (#23706), but not where its
+/// grown corner reaches the part from farther away. The knife's tip lies 6 mm from the part, more
+/// than ten offsets of 0.5 mm, and its two sides meet there at a slope of 0.15: grown, they meet
+/// at x = 80 + (0.5 + 0.5 √1.0225) / 0.15 = 86.704, and take a wedge of 0.704² × 0.15 / 2 × 11 =
+/// 0.4088 mm³ out of the part beside the 10 × 10.5 × 11 mm³ the arm takes: 3844.5912 of its
+/// 5000 mm³ are left.
+#[test]
+fn combine_cut_offset_keeps_a_knife_tip_that_reaches_the_part_only_when_grown() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [40, 6], [80, 0]], "connect": false}));
+    run(&mut s, "sketch.line", json!({"points": [[80, 0], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "operation": "new_body", "body_name": "Tool"}));
+    for (length, width) in [(10, 30), (100, 20)] {
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [0, -30, 0], "length": length, "width": width, "height": 10, "operation": "join", "targets": ["Tool"]}),
+        );
+    }
+    run(&mut s, "solid.box", json!({"corner": [86, -20, -5], "length": 10, "width": 25, "height": 20, "body_name": "Part"}));
+    run(&mut s, "solid.combine", json!({"target": "Part", "tools": ["Tool"], "operation": "cut", "keep_tools": true, "offset": 0.5}));
+    let left = solidcraft_kernel::measure(&s.model.state().body("Part").unwrap().body).unwrap().volume;
+    assert!((left - 3844.59117).abs() < 1e-3, "{left}");
+}
+
 /// Combine keeps its tools on request and can put its result in a new component.
 #[test]
 fn combine_keep_tools_and_new_component() {
