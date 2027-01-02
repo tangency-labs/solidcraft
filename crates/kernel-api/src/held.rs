@@ -1133,13 +1133,17 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
 
     /// Constant-radius rounds of the edges of `body` (a body this kernel holds) nearest `edges`,
     /// turning at side edges as `turn` says, held by this kernel, with its history over `[body]`.
-    /// `None`: the router runs solidcore's.
+    /// `choices` is what the user chose besides, here and in every method below that
+    /// rounds or chamfers edges: a kernel that builds one of them otherwise answers `None` or
+    /// [`BackendError::Unsupported`], never the other shape ([`crate::BlendChoices`]). `None`: the
+    /// router runs solidcore's.
     fn fillet(
         &self,
         _body: &dyn HeldBody,
         _edges: &[crate::Vec3],
         _radius: f64,
         _turn: crate::FilletTurn,
+        _choices: &crate::BlendChoices,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
@@ -1153,6 +1157,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _edges: &[crate::Vec3],
         _radius: f64,
         _turn: crate::FilletTurn,
+        _choices: &crate::BlendChoices,
     ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, Vec<crate::Vec3>), BackendError>> {
         None
     }
@@ -1165,6 +1170,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _edges: &[crate::Vec3],
         _radii: &[f64],
         _turn: crate::FilletTurn,
+        _choices: &crate::BlendChoices,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
@@ -1179,6 +1185,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _d1: f64,
         _side: crate::ChamferSide,
         _flip: bool,
+        _choices: &crate::BlendChoices,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
@@ -1198,6 +1205,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _edge_at: crate::Vec3,
         _start: crate::Vec3,
         _law: &crate::op_values::RadiusSpline,
+        _choices: &crate::BlendChoices,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
@@ -1211,6 +1219,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _edges: &[crate::Vec3],
         _start: crate::Vec3,
         _law: &crate::op_values::RadiusSpline,
+        _choices: &crate::BlendChoices,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
@@ -1223,6 +1232,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _chains: &[Vec<crate::Vec3>],
         _start: crate::Vec3,
         _law: &crate::op_values::RadiusSpline,
+        _choices: &crate::BlendChoices,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
@@ -1237,6 +1247,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _body: &dyn HeldBody,
         _edges: &[crate::Vec3],
         _radius: f64,
+        _choices: &crate::BlendChoices,
     ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, Vec<Option<crate::op_values::Taper>>), BackendError>> {
         None
     }
@@ -1251,13 +1262,20 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _body: &dyn HeldBody,
         _edges: &[crate::Vec3],
         _chord: f64,
+        _choices: &crate::BlendChoices,
     ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, Vec<crate::Vec3>), BackendError>> {
         None
     }
 
     /// Curvature-continuous (G2) rounds of the edges of `body` nearest `edges` at `radius`, held
     /// by this kernel, with its history over `[body]`. `None`: the router runs solidcore's.
-    fn fillet_g2(&self, _body: &dyn HeldBody, _edges: &[crate::Vec3], _radius: f64) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+    fn fillet_g2(
+        &self,
+        _body: &dyn HeldBody,
+        _edges: &[crate::Vec3],
+        _radius: f64,
+        _choices: &crate::BlendChoices,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
 
@@ -1275,6 +1293,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _radius: f64,
         _setbacks: &[(crate::Vec3, f64)],
         _curvature: bool,
+        _choices: &crate::BlendChoices,
     ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, Vec<crate::Vec3>), BackendError>> {
         None
     }
@@ -1288,6 +1307,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _edges: &[crate::Vec3],
         _distances: [f64; 2],
         _flip: bool,
+        _choices: &crate::BlendChoices,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
@@ -1295,7 +1315,12 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// Rounds of the edges of `body` nearest each point of `edges`, each at its own radius, in
     /// one blend with mitred corners; held by this kernel, with its history over `[body]`. `None`:
     /// the router runs solidcore's.
-    fn fillet_radii(&self, _body: &dyn HeldBody, _edges: &[(crate::Vec3, f64)]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+    fn fillet_radii(
+        &self,
+        _body: &dyn HeldBody,
+        _edges: &[(crate::Vec3, f64)],
+        _choices: &crate::BlendChoices,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
 
@@ -1474,6 +1499,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _edges: &[crate::Vec3],
         _radius: f64,
         _setbacks: &[(crate::Vec3, f64)],
+        _choices: &crate::BlendChoices,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
@@ -1485,6 +1511,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _body: &dyn HeldBody,
         _edges: &[crate::Vec3],
         _distance: f64,
+        _choices: &crate::BlendChoices,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
@@ -1498,13 +1525,20 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _d1: f64,
         _side: crate::ChamferSide,
         _first: crate::FirstFace,
+        _choices: &crate::BlendChoices,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
 
     /// An equal chamfer of the edges of `body` (a body this kernel holds) nearest `edges`, held by
     /// this kernel, with its history over `[body]`. `None`: the router runs solidcore's.
-    fn chamfer(&self, _body: &dyn HeldBody, _edges: &[crate::Vec3], _distance: f64) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+    fn chamfer(
+        &self,
+        _body: &dyn HeldBody,
+        _edges: &[crate::Vec3],
+        _distance: f64,
+        _choices: &crate::BlendChoices,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
 

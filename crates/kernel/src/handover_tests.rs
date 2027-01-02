@@ -10,8 +10,8 @@ use solidcraft_kernel_api::nets::ConvertRefused;
 use solidcraft_kernel_api::record::Vec3;
 use solidcraft_kernel_api::record::brep::Surface;
 use solidcraft_kernel_api::{
-    BackendError, BackendId, DefinitionKind, Exported, FilletTurn, HandedOver, HeldBody, HeldHistory, HeldKernel, HeldMesh, HeldTopology, Imported,
-    Item, NeutralBody, NotKept, NotKeptReason, neutral as model,
+    BackendError, BackendId, BlendChoices, DefinitionKind, Exported, FilletTurn, HandedOver, HeldBody, HeldHistory, HeldKernel, HeldMesh,
+    HeldTopology, Imported, Item, NeutralBody, NotKept, NotKeptReason, neutral as model,
 };
 use solidcraft_kernel_solidcore::adopt;
 use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
@@ -40,8 +40,15 @@ impl HeldKernel for Reader {
         Some(LoopbackKernel.from_neutral(given)?.and_then(|read| (self.change)(nth, read)))
     }
 
-    fn fillet(&self, body: &dyn HeldBody, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        LoopbackKernel.fillet(body, edges, radius, turn)
+    fn fillet(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[Vec3],
+        radius: f64,
+        turn: FilletTurn,
+        choices: &BlendChoices,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        LoopbackKernel.fillet(body, edges, radius, turn, choices)
     }
 }
 
@@ -216,8 +223,15 @@ impl HeldKernel for Recordless {
         LoopbackKernel.from_neutral(given)
     }
 
-    fn fillet(&self, body: &dyn HeldBody, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        let made = LoopbackKernel.fillet(body, edges, radius, turn)?;
+    fn fillet(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[Vec3],
+        radius: f64,
+        turn: FilletTurn,
+        choices: &BlendChoices,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let made = LoopbackKernel.fillet(body, edges, radius, turn, choices)?;
         let (export, change, written) = (self.export.clone(), self.change, self.written.clone());
         Some(made.map(|body| Arc::new(NoRecord { body, export, change, written }) as Arc<dyn HeldBody>))
     }

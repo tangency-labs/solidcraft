@@ -176,7 +176,7 @@ mod issue_871_tests;
 mod join_between_caps_tests;
 pub use solidcore_ops::joint_offset;
 pub use solidcore_ops::with_searched_sizes;
-pub use solidcore_ops::with_voids_kept;
+pub use solidcore_ops::{chamfers_are_as_before, voids_kept, with_voids_kept};
 pub mod loft_blend;
 mod loft_centerline;
 #[cfg(test)]
@@ -355,7 +355,7 @@ pub use blend::tangent_chain_edges;
 pub use blend::tangent_chains;
 pub use blend::with_fit_note;
 pub use blend::without_fit_note;
-pub use blend::{ChamferCorner, FilletOverflow, chamfer_corner_scope, chamfers_as_before_scope, fillet_overflow_scope};
+pub use blend::{ChamferCorner, FilletOverflow, blend_choices, chamfer_corner_scope, chamfers_as_before_scope, fillet_overflow_scope};
 pub use blend_corner::fillet_radii;
 pub use blend_variable::RadiusSpline;
 pub use blend_variable::Taper;

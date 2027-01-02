@@ -181,7 +181,7 @@ pub use carry_on::{
     CarryOnOps, Lids, OverHoles, PastTurn, StepCause, StepFailure,
 };
 pub use flared_mouths::{chamfer_reaches, flares_run_on, may_have_cones};
-pub use past_voids::with_voids_kept;
+pub use past_voids::{voids_kept, with_voids_kept};
 pub use resize::{
     remove_blends, resize_blend, NotABlendWhy, RemovedBlends, ResizeRefusal, Resized,
 };
@@ -7137,6 +7137,12 @@ pub fn chamfers_as_before(as_before: bool) -> ChamfersAsBeforeScope {
     }
 }
 
+/// Whether this thread's chamfers are made as [`chamfers_as_before`] says now.
+#[must_use]
+pub fn chamfers_are_as_before() -> bool {
+    CHAMFERS_AS_BEFORE.with(std::cell::Cell::get)
+}
+
 thread_local! {
     /// This thread's variable rounds have no other run-ons ([`no_other_run_ons`]).
     static NO_OTHER_RUN_ONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -8612,7 +8618,7 @@ fn blend_routes(
             && corners == Corners::Filled
             && setbacks.is_empty()
             && edge_turns.is_empty()
-            && !past_voids::voids_kept() =>
+            && !voids_kept() =>
         {
             let note = crate::session::note();
             match past_voids::blend_past_voids(body, order, kind, edges, &each, options) {
@@ -18825,7 +18831,7 @@ fn cut_where_refused(
             why: Some(RoomReason::BreaksThrough),
             ..
         }
-    ) && !past_voids::voids_kept();
+    ) && !voids_kept();
     // no part whose chamfer breaks through a wall is convex round it, as the plane's cut asks
     let mut ways = if through_a_wall {
         vec![(
