@@ -132,6 +132,7 @@ for action in out.actions { if let ui_kit::ribbon::Action::Run { id, .. } = acti
             open: false,
             running: None,
             more: Vec::new(),
+            spare: false,
         };
         let row = ribbon::Row {
             groups: vec![
