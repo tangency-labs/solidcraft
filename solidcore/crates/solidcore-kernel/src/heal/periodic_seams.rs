@@ -34,11 +34,11 @@ use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::heal::face_props::LoopObject;
 use crate::kernel::Kernel;
-use crate::math::{det, EFF_ZERO};
+use crate::math::{det, max2, EFF_ZERO};
 use crate::nurbs::b_spline_curve::p3::assert_no_periodic_jump_of;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface::BSplineSurface;
-use crate::nurbs::math::{gamma, NOW};
+use crate::nurbs::math::{gamma, CPoint, NOW};
 use crate::query::face::p2::CurveOnClassifyCache;
 use crate::surface::cone::Cone;
 use crate::surface::face_surface::face_surface;
@@ -1418,10 +1418,47 @@ fn can_reframe_in_dir(surface: &Surface, dir: SurfParamType) -> Result<bool> {
             Ok(dir == angle_dir)
         }
         SurfaceKind::Torus(_) => Ok(true),
-        SurfaceKind::BSpline(bs) => bs.closes_within(dir, 0.0),
-        SurfaceKind::SurfOfRevolution(rev) => rev.base().closes_within(dir, 0.0),
+        SurfaceKind::BSpline(bs) => Ok(closing_rounding(bs, dir)?.is_some()),
+        SurfaceKind::SurfOfRevolution(rev) => Ok(closing_rounding(rev.base(), dir)?.is_some()),
         _ => Ok(false),
     }
+}
+
+/// How many roundings at the size of its coordinates a spline's last line may lie off its first
+/// and still be the same line ([`closing_rounding`]). A profile circle given as arcs comes back
+/// to its start through the sines and cosines of two angles a turn apart: a few roundings.
+const CLOSING_ROUNDINGS: f64 = 16.0;
+
+/// The tolerance `bs` closes within in `dir` when its first and last line are one line: 0 where
+/// they are equal bit for bit, else [`CLOSING_ROUNDINGS`] roundings of the largest coordinate on
+/// them; `None` for a gap past that. A groove swept from a circle drawn as two arcs has a wall
+/// whose lines are 3.6e-15 mm apart: its seam ran along the groove's edge and was not moved off
+/// it (tangency-labs/solidcraft#15636). Joining the two lines within this moves the surface by
+/// less than its coordinates are known to.
+///
+/// # Errors
+/// Those of [`BSplineSurface::closes_within`].
+fn closing_rounding(bs: &BSplineSurface, dir: SurfParamType) -> Result<Option<f64>> {
+    if bs.closes_within(dir, 0.0)? {
+        return Ok(Some(0.0));
+    }
+    let Some(net) = bs.gw_nurb() else {
+        return Ok(None);
+    };
+    let mut size = 0.0_f64;
+    let mut reach = |p: &CPoint| {
+        let w = if p.w == NOW { 1.0 } else { p.w };
+        for c in [p.x, p.y, p.z] {
+            size = max2(size, (c / w).abs());
+        }
+    };
+    match dir {
+        SurfParamType::U => net.row(0)?.iter().for_each(&mut reach),
+        SurfParamType::V => net.rows().filter_map(|r| r.first()).for_each(&mut reach),
+        _ => return Ok(None),
+    }
+    let rounding = CLOSING_ROUNDINGS * f64::EPSILON * size;
+    Ok(bs.closes_within(dir, rounding)?.then_some(rounding))
 }
 
 /// Returns the single UV trim curve of non-seam edge `e` on face `f`, if available.
@@ -1852,16 +1889,16 @@ fn reframe_surface_to(
                 return Ok(None);
             }
             let bs = rev.base();
-            if !bs.closes_within(dir, 0.0)? {
+            let Some(rounding) = closing_rounding(bs, dir)? else {
                 return Ok(None);
-            }
+            };
             let (left, right) = surface.split_at(k, at, dir)?;
             let (SurfaceKind::BSpline(mut left), SurfaceKind::BSpline(mut right)) =
                 (left.into_kind(), right.into_kind())
             else {
                 return Ok(None);
             };
-            let joined = right.join_surface(&mut left, dir, 0.0)?;
+            let joined = right.join_surface(&mut left, dir, rounding)?;
             Some(Surface::from(joined))
         }
         _ => None,
@@ -1880,7 +1917,7 @@ fn rotate_axes(x: Vec3, _y: Vec3, z: Vec3, angle: f64) -> (Vec3, Vec3) {
 }
 
 /// Reseams a closed B-spline surface at interior parameter `at` in `dir` when the seam rows
-/// are bit-for-bit identical (`closes_within(dir, 0.0)`), refusing nonzero seam gaps.
+/// are one line up to rounding ([`closing_rounding`]), refusing any larger seam gap.
 fn reseam_bspline(
     k: &Kernel,
     bs: &BSplineSurface,
@@ -1897,11 +1934,11 @@ fn reseam_bspline(
     if !(at > p_min + 1e-9 * period && at < p_max - 1e-9 * period) {
         return Ok(None);
     }
-    if !bs.closes_within(dir, 0.0)? {
+    let Some(rounding) = closing_rounding(bs, dir)? else {
         return Ok(None);
-    }
+    };
     let (mut left, mut right) = bs.split_at(at, dir)?;
-    let joined = right.join_surface(&mut left, dir, 0.0)?;
+    let joined = right.join_surface(&mut left, dir, rounding)?;
     let out = Surface::from(joined);
     let _ = k;
     Ok(Some(out))
@@ -2435,6 +2472,46 @@ mod tests {
         assert!(reseam_bspline(&k, &bs, SurfParamType::U, 2.0)
             .unwrap()
             .is_none());
+    }
+
+    /// A spline cylinder whose last line is one rounding off its first, as a circle drawn as two
+    /// arcs leaves it, is reseamed like a closed one, and stays the cylinder. One that is a
+    /// hundred roundings off is refused.
+    #[test]
+    fn a_last_line_a_rounding_off_the_first_is_the_same_seam() {
+        let k = Kernel::default();
+        let tube = |roundings: f64| {
+            let mut cyl = Cone::new_cylinder_bounded(
+                Point3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                5.0,
+                0.0,
+                360.0,
+                10.0,
+                false,
+                false,
+                false,
+            );
+            cyl.make_nurb(&k).unwrap();
+            let mut bs = cyl.rev.base().clone();
+            bs.make_nurb().unwrap();
+            let nurb = bs.get_or_create_gw_nurb().unwrap();
+            let n = nurb.n();
+            for j in 0..=nurb.m() {
+                nurb.cpt_mut(n, j).unwrap().x += roundings * 5.0 * f64::EPSILON;
+            }
+            assert!(!bs.closes_within(SurfParamType::U, 0.0).unwrap());
+            reseam_bspline(&k, &bs, SurfParamType::U, 2.0).unwrap()
+        };
+        let reseamed = tube(1.0).expect("the same line up to rounding");
+        let dom = reseamed.natural_uv_domain_with_nurb(&k).unwrap();
+        for i in 0..=40 {
+            let at = dom.evaluate(f64::from(i) / 40.0, 0.5);
+            let pt = reseamed.evaluate_point(&k, at).unwrap();
+            assert!((det::hypot(pt.x, pt.y) - 5.0).abs() < 1e-13, "{pt:?}");
+        }
+        assert!(tube(100.0).is_none());
     }
 
     #[test]

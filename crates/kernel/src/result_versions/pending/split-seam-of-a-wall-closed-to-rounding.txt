@@ -1,0 +1,1 @@
+split: a cut whose new edge runs along the seam of a wall that closes up to rounding moves the seam off the edge instead of being refused or built a second way (#15636)
