@@ -108,6 +108,30 @@ impl Aabb2 {
             max: Vec2::new(right, top),
         }
     }
+    /// The box reflected across the x-axis (`y -> -y`); an empty box stays empty.
+    #[must_use]
+    pub fn flip_y(&self) -> Aabb2 {
+        if self.is_empty() {
+            return *self;
+        }
+        Aabb2 {
+            min: Vec2::new(self.min.x, -self.max.y),
+            max: Vec2::new(self.max.x, -self.min.y),
+        }
+    }
+    /// Whether two non-empty boxes (each end within `tol`) are strictly separated by at least
+    /// `min_land + 3 * tol` along either axis, guaranteeing disjointness and Euclidean distance
+    /// above `min_land`.
+    #[must_use]
+    pub fn separated_by(&self, o: &Aabb2, min_land: f64, tol: f64) -> bool {
+        if self.is_empty() || o.is_empty() {
+            return false;
+        }
+        let threshold = min_land + 3.0 * tol;
+        let dx = (self.min.x - o.max.x).max(o.min.x - self.max.x);
+        let dy = (self.min.y - o.max.y).max(o.min.y - self.max.y);
+        dx >= threshold || dy >= threshold
+    }
     /// Whether `p` lies in the box, its sides included (never in an empty box, never for NaN).
     pub fn contains(&self, p: Vec2) -> bool {
         p.x >= self.min.x && p.y >= self.min.y && p.x <= self.max.x && p.y <= self.max.y
@@ -750,5 +774,29 @@ mod tests {
                 "case {case}: a way that isn't a number"
             );
         }
+    }
+
+    #[test]
+    fn flip_y_and_separated_by() {
+        let a = Aabb2 {
+            min: Vec2::new(1.0, 2.0),
+            max: Vec2::new(3.0, 5.0),
+        };
+        assert_eq!(
+            a.flip_y(),
+            Aabb2 {
+                min: Vec2::new(1.0, -5.0),
+                max: Vec2::new(3.0, -2.0),
+            }
+        );
+        assert!(Aabb2::EMPTY.flip_y().is_empty());
+
+        let far = Aabb2 {
+            min: Vec2::new(6.0, 2.0),
+            max: Vec2::new(8.0, 5.0),
+        };
+        assert!(a.separated_by(&far, 2.0, 0.1));
+        assert!(!a.separated_by(&far, 3.0, 0.1));
+        assert!(!a.separated_by(&Aabb2::EMPTY, 1.0, 0.1));
     }
 }

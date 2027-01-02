@@ -24,8 +24,9 @@
 
 use crate::dogbone;
 use crate::{Refused, Result};
+use cad_geom::Aabb2;
 use cad_geom::det::DetMath;
-use solidcraft_kernel::affine::{LoopPlacement, loop_distance, loop_holds, loop_placement};
+use solidcraft_kernel::affine::{LoopPlacement, loop_distance, loop_holds, loop_placement, region_extent_along};
 use solidcraft_math::prelude::*;
 use solidcraft_math::{Loop2, Region2, Seg2, Vec2, Vec3};
 
@@ -878,6 +879,41 @@ pub fn check_slot(slot: &Region2, face: &Region2, min_land: f64, tol: f64) -> Re
     Ok(None)
 }
 
+/// Enclosing 2D AABB computed by the kernel via [`region_extent_along`], or `None` for any
+/// malformed region.
+pub(crate) fn region_aabb(region: &Region2, tol: f64) -> Option<Aabb2> {
+    let (min_x, max_x) = region_extent_along(region, Vec2::new(1.0, 0.0), tol)?;
+    let (min_y, max_y) = region_extent_along(region, Vec2::new(0.0, 1.0), tol)?;
+    (min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite())
+        .then_some(Aabb2 { min: Vec2::new(min_x, min_y), max: Vec2::new(max_x, max_y) })
+}
+
+/// Validate `min_land` and `tol` for [`apart`] and [`pair_meets`].
+pub(crate) fn check_apart_args(min_land: f64, tol: f64) -> Result<()> {
+    if !(tol.is_finite() && tol > 0.0) {
+        return Err(invalid("the tolerance must be finite and positive"));
+    }
+    if !(min_land.is_finite() && min_land > tol) {
+        return Err(invalid("the least land must be finite and more than the tolerance"));
+    }
+    Ok(())
+}
+
+/// Whether two cut outlines `a` and `b` are not apart (without cloning either region).
+pub(crate) fn pair_meets(a: &Region2, a_box: Option<Aabb2>, b: &Region2, b_box: Option<Aabb2>, min_land: f64, tol: f64) -> Result<bool> {
+    check_apart_args(min_land, tol)?;
+    if let (Some(ab), Some(bb)) = (a_box, b_box)
+        && ab.separated_by(&bb, min_land, tol)
+    {
+        return Ok(false);
+    }
+    let undecided = || invalid("the cut outlines' places cannot be decided");
+    let (a, b) = (&a.outer, &b.outer);
+    let outside = loop_placement(a, b, tol).ok_or_else(undecided)? == LoopPlacement::Outside
+        && loop_placement(b, a, tol).ok_or_else(undecided)? == LoopPlacement::Outside;
+    Ok(!outside || loop_nearest(a, b, tol).ok_or_else(undecided)? < min_land - tol)
+}
+
 /// The first pair `(i, j)`, `i < j`, of `outlines` (one plate's cut outlines, all in one frame)
 /// that are not apart: their outer loops cross, touch, hold one another, or come nearer than
 /// `min_land` (design 5.7, v2 5.7 [M16]); `None` when every pair is apart, what makes one
@@ -887,19 +923,13 @@ pub fn check_slot(slot: &Region2, face: &Region2, min_land: f64, tol: f64) -> Re
 /// invalid input for a `tol` not finite and positive, a `min_land` not finite or
 /// not more than `tol`, or a placement the loops do not decide.
 pub fn apart(outlines: &[Region2], min_land: f64, tol: f64) -> Result<Option<(usize, usize)>> {
-    if !(tol.is_finite() && tol > 0.0) {
-        return Err(invalid("the tolerance must be finite and positive"));
-    }
-    if !(min_land.is_finite() && min_land > tol) {
-        return Err(invalid("the least land must be finite and more than the tolerance"));
-    }
-    let undecided = || invalid("the cut outlines' places cannot be decided");
+    check_apart_args(min_land, tol)?;
+    let boxes: Vec<Option<Aabb2>> = outlines.iter().map(|r| region_aabb(r, tol)).collect();
     for (j, b) in outlines.iter().enumerate() {
+        let b_box = boxes.get(j).copied().flatten();
         for (i, a) in outlines.iter().enumerate().take(j) {
-            let (a, b) = (&a.outer, &b.outer);
-            let outside = loop_placement(a, b, tol).ok_or_else(undecided)? == LoopPlacement::Outside
-                && loop_placement(b, a, tol).ok_or_else(undecided)? == LoopPlacement::Outside;
-            if !outside || loop_nearest(a, b, tol).ok_or_else(undecided)? < min_land - tol {
+            let a_box = boxes.get(i).copied().flatten();
+            if pair_meets(a, a_box, b, b_box, min_land, tol)? {
                 return Ok(Some((i, j)));
             }
         }

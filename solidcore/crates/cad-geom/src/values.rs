@@ -213,6 +213,19 @@ impl Aabb3 {
             max: max(self.max, o.max),
         }
     }
+    /// The squared Euclidean gap between two boxes (0 when they meet; `f64::INFINITY` if either
+    /// is empty).
+    #[must_use]
+    pub fn gap_sq(&self, o: &Aabb3) -> f64 {
+        if self.is_empty() || o.is_empty() {
+            return f64::INFINITY;
+        }
+        let axis = |lo1: f64, hi1: f64, lo2: f64, hi2: f64| (lo2 - hi1).max(lo1 - hi2).max(0.0);
+        let dx = axis(self.min.x, self.max.x, o.min.x, o.max.x);
+        let dy = axis(self.min.y, self.max.y, o.min.y, o.max.y);
+        let dz = axis(self.min.z, self.max.z, o.min.z, o.max.z);
+        dx * dx + dy * dy + dz * dz
+    }
     /// Its centre; the origin for an empty box.
     pub fn center(&self) -> Vec3 {
         if self.is_empty() {
@@ -564,5 +577,24 @@ mod image_bounds_tests {
         assert_eq!(turned.min, Vec3::new(9.0, 0.0, 0.0));
         assert_eq!(turned.max, Vec3::new(10.0, 1.0, 1.0));
         assert!(Aabb3::EMPTY.image_bounds(|p| p).is_empty());
+    }
+
+    #[test]
+    fn aabb3_gap_sq_measures_axis_separation() {
+        let a = Aabb3 {
+            min: Vec3::new(0.0, 0.0, 0.0),
+            max: Vec3::new(1.0, 2.0, 3.0),
+        };
+        let overlapping = Aabb3 {
+            min: Vec3::new(0.5, 1.0, 2.0),
+            max: Vec3::new(2.0, 3.0, 4.0),
+        };
+        let apart = Aabb3 {
+            min: Vec3::new(4.0, 6.0, 3.0),
+            max: Vec3::new(5.0, 7.0, 4.0),
+        };
+        assert_eq!(a.gap_sq(&overlapping), 0.0);
+        assert_eq!(a.gap_sq(&apart), 25.0);
+        assert!(a.gap_sq(&Aabb3::EMPTY).is_infinite());
     }
 }

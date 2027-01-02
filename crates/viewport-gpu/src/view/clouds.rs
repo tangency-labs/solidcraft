@@ -4,7 +4,7 @@
 //! few numbers the shaders read, so a new colour range or filter range draws again at once
 //! without uploading anything.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::{Batch, Tally, upload};
 
@@ -148,10 +148,19 @@ fn style_bytes(s: &CloudStyle) -> [u8; STYLE_SIZE as usize] {
     out
 }
 
-/// The pipelines that draw clouds: dots, segments and triangles.
+struct BuiltCloudPipes {
+    pipes: [wgpu::RenderPipeline; 3],
+}
+
+/// The pipelines that draw clouds: dots, segments and triangles, compiled lazily on first cloud.
 pub(super) struct CloudPipes {
     layout: wgpu::BindGroupLayout,
-    pipes: [wgpu::RenderPipeline; 3],
+    device: wgpu::Device,
+    module: wgpu::ShaderModule,
+    viewport: wgpu::BindGroupLayout,
+    target: super::GpuTarget,
+    depth: Option<wgpu::DepthStencilState>,
+    built: OnceLock<BuiltCloudPipes>,
 }
 
 impl CloudPipes {
@@ -171,30 +180,51 @@ impl CloudPipes {
                 count: None,
             }],
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("sc_cloud"),
-            bind_group_layouts: &[Some(viewport), Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipe = |vs: &str, cull: Option<wgpu::Face>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(vs),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState { module, entry_point: Some(vs), buffers: &[Some(cell_layout())], compilation_options: Default::default() },
-                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: cull, ..Default::default() },
-                depth_stencil: depth.clone(),
-                multisample: wgpu::MultisampleState { count: target.samples.max(1), mask: !0, alpha_to_coverage_enabled: false },
-                fragment: Some(wgpu::FragmentState {
-                    module,
-                    entry_point: Some("fs_cloud"),
-                    targets: &[Some(wgpu::ColorTargetState { format: target.format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-                    compilation_options: Default::default(),
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        CloudPipes { pipes: [pipe("vs_cloud_dot", None), pipe("vs_cloud_segment", Some(wgpu::Face::Back)), pipe("vs_cloud_triangle", None)], layout }
+        CloudPipes { layout, device: device.clone(), module: module.clone(), viewport: viewport.clone(), target, depth, built: OnceLock::new() }
+    }
+
+    fn built(&self) -> &BuiltCloudPipes {
+        self.built.get_or_init(|| {
+            let device = &self.device;
+            let module = &self.module;
+            let target = self.target;
+            let depth = &self.depth;
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("sc_cloud"),
+                bind_group_layouts: &[Some(&self.viewport), Some(&self.layout)],
+                immediate_size: 0,
+            });
+            let pipe = |vs: &str, cull: Option<wgpu::Face>| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(vs),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module,
+                        entry_point: Some(vs),
+                        buffers: &[Some(cell_layout())],
+                        compilation_options: Default::default(),
+                    },
+                    primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: cull, ..Default::default() },
+                    depth_stencil: depth.clone(),
+                    multisample: wgpu::MultisampleState { count: target.samples.max(1), mask: !0, alpha_to_coverage_enabled: false },
+                    fragment: Some(wgpu::FragmentState {
+                        module,
+                        entry_point: Some("fs_cloud"),
+                        targets: &[Some(wgpu::ColorTargetState { format: target.format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                        compilation_options: Default::default(),
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+            let pipes = crate::concurrent::scope(device, |jobs| {
+                let dot = jobs.spawn(|| pipe("vs_cloud_dot", None));
+                let seg = jobs.spawn(|| pipe("vs_cloud_segment", Some(wgpu::Face::Back)));
+                let tri = jobs.spawn(|| pipe("vs_cloud_triangle", None));
+                [dot.join(), seg.join(), tri.join()]
+            });
+            BuiltCloudPipes { pipes }
+        })
     }
 }
 
@@ -251,9 +281,13 @@ impl CloudDraws {
     }
 
     pub(super) fn paint(&self, pass: &mut wgpu::RenderPass<'_>, pipes: &CloudPipes, tally: &Tally) {
+        if self.clouds.is_empty() {
+            return;
+        }
+        let built = pipes.built();
         for u in self.clouds.values() {
             pass.set_bind_group(1, &u.bind, &[]);
-            for (pipe, (kind, vertices)) in pipes.pipes.iter().zip(DRAWS) {
+            for (pipe, (kind, vertices)) in built.pipes.iter().zip(DRAWS) {
                 let Some(Some(batch)) = u.kinds.get(kind) else { continue };
                 let bead = self.bead.as_ref();
                 if kind == 1 && bead.is_none() {

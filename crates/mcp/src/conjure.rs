@@ -1050,7 +1050,7 @@ pub(crate) fn conjure_mode_tool(b: &mut dyn Backend, a: &Map<String, Value>, opt
     } else if effective.core_tools {
         crate::CORE_TOOLS.iter().map(|s| (*s).to_owned()).collect()
     } else {
-        crate::tools::tool_definitions_with(effective).into_iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect()
+        crate::tools::cached_tool_definitions(effective).iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect()
     };
     let payload = json!({
         "ok": true,

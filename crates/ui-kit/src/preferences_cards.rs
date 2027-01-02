@@ -125,64 +125,71 @@ fn paint_card(ui: &mut Ui, card: &Card, width: f32, tile: bool) -> Response {
         super::settings_search::remember(ui, card.label, rect);
         super::settings_search::follow(ui, card.label, rect);
     }
-    let look = card_look(card.selected, enabled, response.hovered(), response.has_focus());
-    let p = ui.painter();
-    let dim = |c: Color32| c.gamma_multiply(look.alpha);
-    let fill = match look.fill {
-        CardFill::Selected => t.selected_bg,
-        CardFill::Hover => t.hover,
-        CardFill::Face => t.control_fill,
-    };
-    let border = if card.selected { t.form_primary } else { t.dialog_border };
-    let radius = f32::from(t.radius_lg);
-    p.rect(rect, radius, dim(fill), Stroke::new(look.border, dim(border)), StrokeKind::Inside);
-    if look.focus_ring {
-        p.rect_stroke(rect.expand(t.space_2), radius + t.space_2, Stroke::new(t.space_2, t.form_primary), StrokeKind::Outside);
-    }
-    let inset = t.space_4;
-    let figure = Rect::from_min_size(
-        rect.min + vec2(inset, inset),
-        vec2((rect.width() - 2.0 * inset).max(0.0), ((rect.width() - 2.0 * inset).max(0.0) / card.aspect.max(0.01)).min(rect.height())),
-    );
-    if figure.is_positive() {
-        let figure_painter = p.with_clip_rect(figure.intersect(p.clip_rect()));
-        (card.figure)(&figure_painter, figure);
-        if !enabled {
-            p.rect_filled(figure, (radius - inset).max(0.0), t.control_fill.gamma_multiply(0.5));
+    if ui.is_rect_visible(rect.expand(t.space_4)) {
+        let look = card_look(card.selected, enabled, response.hovered(), response.has_focus());
+        let p = ui.painter();
+        let dim = |c: Color32| c.gamma_multiply(look.alpha);
+        let fill = match look.fill {
+            CardFill::Selected => t.selected_bg,
+            CardFill::Hover => t.hover,
+            CardFill::Face => t.control_fill,
+        };
+        let border = if card.selected { t.form_primary } else { t.dialog_border };
+        let radius = f32::from(t.radius_lg);
+        p.rect(rect, radius, dim(fill), Stroke::new(look.border, dim(border)), StrokeKind::Inside);
+        if look.focus_ring {
+            p.rect_stroke(rect.expand(t.space_2), radius + t.space_2, Stroke::new(t.space_2, t.form_primary), StrokeKind::Outside);
         }
-    }
-    let ink = match look.ink {
-        CardInk::Accent => t.selected_ink,
-        CardInk::Text => t.form_ink,
-    };
-    let font = if look.bold { crate::type_face::semibold(t.font_label) } else { FontId::proportional(t.font_label) };
-    let label_rect =
-        Rect::from_min_size(pos2(rect.left() + t.space_2, figure.bottom() + gap(&t)), vec2((rect.width() - 2.0 * t.space_2).max(0.0), t.space_16));
-    centred_text(p, label_rect, card.label, font, dim(ink));
-    if let Some(sub) = card.sub {
-        let sub_rect = Rect::from_min_size(pos2(label_rect.left(), label_rect.bottom()), vec2(label_rect.width(), t.space_14));
-        centred_text(p, sub_rect, sub, FontId::proportional(t.font_small), dim(t.form_dim));
-    }
-    let corner = pos2(rect.right() - t.space_6, rect.top() + t.space_6);
-    if tile {
-        // The checkbox in the corner: 15 points, radius 4, accent with a tick when on.
-        let size = t.space_14 + 1.0;
-        let box_rect = Rect::from_min_size(corner - vec2(size, 0.0), vec2(size, size));
-        if card.selected {
-            p.rect_filled(box_rect, t.space_4, dim(t.form_primary));
-            tick(p, box_rect, dim(t.on_accent));
-        } else {
-            p.rect(box_rect, t.space_4, dim(t.control_fill), Stroke::new(1.0, dim(t.control_border)), StrokeKind::Inside);
+        let inset = t.space_4;
+        let figure = Rect::from_min_size(
+            rect.min + vec2(inset, inset),
+            vec2((rect.width() - 2.0 * inset).max(0.0), ((rect.width() - 2.0 * inset).max(0.0) / card.aspect.max(0.01)).min(rect.height())),
+        );
+        if figure.is_positive() {
+            let figure_clip = figure.intersect(p.clip_rect());
+            if figure_clip.is_positive() {
+                let figure_painter = p.with_clip_rect(figure_clip);
+                (card.figure)(&figure_painter, figure);
+                if !enabled {
+                    p.rect_filled(figure, (radius - inset).max(0.0), t.control_fill.gamma_multiply(0.5));
+                }
+            }
         }
-    } else if card.options.is_some() || card.check {
-        let size = t.space_16;
-        let centre = pos2(rect.right() - t.space_6 + 1.0 - size * 0.5, rect.top() + t.space_6 - 1.0 + size * 0.5);
-        p.circle_filled(centre, size * 0.5, dim(t.form_primary));
-        if card.check {
-            tick(p, Rect::from_center_size(centre, vec2(size, size) * 0.75), dim(t.on_accent));
-        } else {
-            let dot = Rect::from_center_size(centre, vec2(size, size) * 0.6);
-            crate::icons::paint_ink(p, dot, "settings", dim(t.on_accent));
+        let ink = match look.ink {
+            CardInk::Accent => t.selected_ink,
+            CardInk::Text => t.form_ink,
+        };
+        let font = if look.bold { crate::type_face::semibold(t.font_label) } else { FontId::proportional(t.font_label) };
+        let label_rect = Rect::from_min_size(
+            pos2(rect.left() + t.space_2, figure.bottom() + gap(&t)),
+            vec2((rect.width() - 2.0 * t.space_2).max(0.0), t.space_16),
+        );
+        centred_text(p, label_rect, card.label, font, dim(ink));
+        if let Some(sub) = card.sub {
+            let sub_rect = Rect::from_min_size(pos2(label_rect.left(), label_rect.bottom()), vec2(label_rect.width(), t.space_14));
+            centred_text(p, sub_rect, sub, FontId::proportional(t.font_small), dim(t.form_dim));
+        }
+        let corner = pos2(rect.right() - t.space_6, rect.top() + t.space_6);
+        if tile {
+            // The checkbox in the corner: 15 points, radius 4, accent with a tick when on.
+            let size = t.space_14 + 1.0;
+            let box_rect = Rect::from_min_size(corner - vec2(size, 0.0), vec2(size, size));
+            if card.selected {
+                p.rect_filled(box_rect, t.space_4, dim(t.form_primary));
+                tick(p, box_rect, dim(t.on_accent));
+            } else {
+                p.rect(box_rect, t.space_4, dim(t.control_fill), Stroke::new(1.0, dim(t.control_border)), StrokeKind::Inside);
+            }
+        } else if card.options.is_some() || card.check {
+            let size = t.space_16;
+            let centre = pos2(rect.right() - t.space_6 + 1.0 - size * 0.5, rect.top() + t.space_6 - 1.0 + size * 0.5);
+            p.circle_filled(centre, size * 0.5, dim(t.form_primary));
+            if card.check {
+                tick(p, Rect::from_center_size(centre, vec2(size, size) * 0.75), dim(t.on_accent));
+            } else {
+                let dot = Rect::from_center_size(centre, vec2(size, size) * 0.6);
+                crate::icons::paint_ink(p, dot, "settings", dim(t.on_accent));
+            }
         }
     }
     let kind = if tile { egui::Role::CheckBox } else { egui::Role::RadioButton };
@@ -332,38 +339,40 @@ pub fn preset_card(
         super::settings_search::remember(ui, name, rect);
         super::settings_search::follow(ui, name, rect);
     }
-    let look = card_look(selected, enabled, response.hovered(), response.has_focus());
-    let dim = |c: Color32| c.gamma_multiply(look.alpha);
-    let p = ui.painter();
-    let fill = match look.fill {
-        CardFill::Selected => t.selected_bg,
-        CardFill::Hover => t.hover,
-        CardFill::Face => t.control_fill,
-    };
-    let radius = f32::from(t.radius_lg) + t.space_2;
-    p.rect(rect, radius, dim(fill), Stroke::new(look.border, dim(if selected { t.form_primary } else { t.dialog_border })), StrokeKind::Inside);
-    if look.focus_ring {
-        p.rect_stroke(rect.expand(t.space_2), radius + t.space_2, Stroke::new(t.space_2, t.form_primary), StrokeKind::Outside);
-    }
-    let box_size = t.space_24 + t.space_14;
-    let box_rect = Rect::from_min_size(pos2(rect.left() + t.space_14, rect.center().y - box_size * 0.5), vec2(box_size, box_size));
-    let box_fill = if selected { t.form_primary } else { t.pref_well };
-    let box_ink = if selected { t.on_accent } else { t.form_dim };
-    p.rect_filled(box_rect, f32::from(t.radius_lg) + t.space_2, dim(box_fill));
-    icon(p, Rect::from_center_size(box_rect.center(), box_rect.size() * 0.55), dim(box_ink));
-    let text_left = box_rect.right() + t.space_12;
-    let text_width = (rect.right() - t.space_14 - t.space_24 - text_left).max(0.0);
-    let name_font = crate::type_face::semibold(t.font_heading.min(t.font_subtitle));
-    let name_ink = if selected { t.selected_ink } else { t.form_ink };
-    let name_rect = Rect::from_min_size(pos2(text_left, rect.center().y - t.space_16), vec2(text_width, t.space_16));
-    super::text::paint_text(ui, name_rect, name, name_font, dim(name_ink), false);
-    let word_rect = Rect::from_min_size(pos2(text_left, name_rect.bottom()), vec2(text_width, t.space_16));
-    super::text::paint_text(ui, word_rect, word, FontId::proportional(t.font_small), dim(t.form_dim), false);
-    let p = ui.painter();
-    if selected {
-        let centre = pos2(rect.right() - t.space_14 - t.space_8 + 1.0, rect.center().y);
-        p.circle_filled(centre, t.space_8 + 1.0, dim(t.form_primary));
-        tick(p, Rect::from_center_size(centre, vec2(t.space_12, t.space_12)), dim(t.on_accent));
+    if ui.is_rect_visible(rect.expand(t.space_4)) {
+        let look = card_look(selected, enabled, response.hovered(), response.has_focus());
+        let dim = |c: Color32| c.gamma_multiply(look.alpha);
+        let p = ui.painter();
+        let fill = match look.fill {
+            CardFill::Selected => t.selected_bg,
+            CardFill::Hover => t.hover,
+            CardFill::Face => t.control_fill,
+        };
+        let radius = f32::from(t.radius_lg) + t.space_2;
+        p.rect(rect, radius, dim(fill), Stroke::new(look.border, dim(if selected { t.form_primary } else { t.dialog_border })), StrokeKind::Inside);
+        if look.focus_ring {
+            p.rect_stroke(rect.expand(t.space_2), radius + t.space_2, Stroke::new(t.space_2, t.form_primary), StrokeKind::Outside);
+        }
+        let box_size = t.space_24 + t.space_14;
+        let box_rect = Rect::from_min_size(pos2(rect.left() + t.space_14, rect.center().y - box_size * 0.5), vec2(box_size, box_size));
+        let box_fill = if selected { t.form_primary } else { t.pref_well };
+        let box_ink = if selected { t.on_accent } else { t.form_dim };
+        p.rect_filled(box_rect, f32::from(t.radius_lg) + t.space_2, dim(box_fill));
+        icon(p, Rect::from_center_size(box_rect.center(), box_rect.size() * 0.55), dim(box_ink));
+        let text_left = box_rect.right() + t.space_12;
+        let text_width = (rect.right() - t.space_14 - t.space_24 - text_left).max(0.0);
+        let name_font = crate::type_face::semibold(t.font_heading.min(t.font_subtitle));
+        let name_ink = if selected { t.selected_ink } else { t.form_ink };
+        let name_rect = Rect::from_min_size(pos2(text_left, rect.center().y - t.space_16), vec2(text_width, t.space_16));
+        super::text::paint_text(ui, name_rect, name, name_font, dim(name_ink), false);
+        let word_rect = Rect::from_min_size(pos2(text_left, name_rect.bottom()), vec2(text_width, t.space_16));
+        super::text::paint_text(ui, word_rect, word, FontId::proportional(t.font_small), dim(t.form_dim), false);
+        let p = ui.painter();
+        if selected {
+            let centre = pos2(rect.right() - t.space_14 - t.space_8 + 1.0, rect.center().y);
+            p.circle_filled(centre, t.space_8 + 1.0, dim(t.form_primary));
+            tick(p, Rect::from_center_size(centre, vec2(t.space_12, t.space_12)), dim(t.on_accent));
+        }
     }
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, selected, name));
     solidcraft_ui_registry::publish_target(&format!("prefs:preset:{name}"), rect);

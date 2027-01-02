@@ -343,14 +343,24 @@ impl Laid {
     fn oval(&self, c: f64, frame: &affine::Matrix, only: Option<SpotSide>) -> Result<Vec<SpotPiece>> {
         // the end boxes reach past the marks on both faces
         let heights = [-(self.t_l + self.d), self.t_u + self.d];
+        let tasks: Vec<(SpotSide, f64, f64, Top, usize, SpotZone)> = self
+            .faces()?
+            .into_iter()
+            .filter(|x| only.is_none_or(|only| x.0 == only))
+            .flat_map(|(side, face, sense, top)| self.zones().map(move |(k, zone)| (side, face, sense, top, k, zone)))
+            .collect();
+        let workers = tasks.len().clamp(1, 6);
         let mut pieces = Vec::new();
-        for (side, face, sense, top) in self.faces()?.into_iter().filter(|x| only.is_none_or(|only| x.0 == only)) {
-            for (k, zone) in self.zones() {
-                for body in self.oval_zone(c, k, heights, &|plane, a, b| self.profile(plane, a, b, face, sense, top))? {
-                    let body = transform_matrix(&body, *frame)?;
-                    pieces.push(SpotPiece { body, zone, side });
-                }
+        for res in solidcraft_kernel::map_on_threads(&tasks, workers, |&(side, face, sense, top, k, zone)| {
+            let mut local = Vec::new();
+            for body in self.oval_zone(c, k, heights, &|plane, a, b| self.profile(plane, a, b, face, sense, top))? {
+                let body = transform_matrix(&body, *frame)?;
+                local.push(SpotPiece { body, zone, side });
             }
+            Ok::<_, ProjectionRefusal>(local)
+        }) {
+            let local = res.ok_or(ProjectionRefusal::Invalid("oval zone worker panicked"))??;
+            pieces.extend(local);
         }
         Ok(pieces)
     }
@@ -384,12 +394,19 @@ impl Laid {
     /// A ring round the centre circle of radius `rc` about Z: each zone its profiles across the
     /// circle turned a whole turn. `only`: on that outer face alone.
     fn ring(&self, rc: f64, frame: &affine::Matrix, only: Option<SpotSide>) -> Result<Vec<SpotPiece>> {
+        let tasks: Vec<(SpotSide, f64, f64, Top, usize, SpotZone)> = self
+            .faces()?
+            .into_iter()
+            .filter(|x| only.is_none_or(|only| x.0 == only))
+            .flat_map(|(side, face, sense, top)| self.zones().map(move |(k, zone)| (side, face, sense, top, k, zone)))
+            .collect();
+        let workers = tasks.len().clamp(1, 6);
         let mut pieces = Vec::new();
-        for (side, face, sense, top) in self.faces()?.into_iter().filter(|x| only.is_none_or(|only| x.0 == only)) {
-            for (k, zone) in self.zones() {
-                let bodies = self.ring_zone(rc, k, &|plane, a, b| self.profile(plane, a, b, face, sense, top))?;
-                pieces.push(self.placed(bodies, frame, zone, side)?);
-            }
+        for res in solidcraft_kernel::map_on_threads(&tasks, workers, |&(side, face, sense, top, k, zone)| {
+            let bodies = self.ring_zone(rc, k, &|plane, a, b| self.profile(plane, a, b, face, sense, top))?;
+            self.placed(bodies, frame, zone, side)
+        }) {
+            pieces.push(res.ok_or(ProjectionRefusal::Invalid("ring zone worker panicked"))??);
         }
         Ok(pieces)
     }
