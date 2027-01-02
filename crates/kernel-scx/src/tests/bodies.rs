@@ -1,63 +1,6 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+//! The primitives, bodies stored and moved.
 
-use std::f64::consts::FRAC_1_SQRT_2;
-use std::sync::Arc;
-
-use cad_geom::det::DetMath as _;
-use solidcraft_kernel_api::history::{Change, FaceOrigin};
-use solidcraft_kernel_api::neutral::{EdgeCarrier, Model, SurfaceCarrier};
-use solidcraft_kernel_api::op_values::SEAM_ANGLE;
-use solidcraft_kernel_api::{BackendError, HeldBody, HeldKernel, HeldLoop, HeldShell, Primitive, StoredBody, Vec3, watch};
-
-use crate::{NAME, RELEASE, ScxBody, ScxKernel, store};
-
-/// How far a coordinate of these bodies, tens of millimetres across, may be out by rounding.
-const ROUNDING: f64 = 1e-12;
-
-fn v(x: f64, y: f64, z: f64) -> Vec3 {
-    Vec3::new(x, y, z)
-}
-
-/// The box from (1, 2, 3) to (11, 22, 33), its corners given the other way about.
-const BOX: Primitive = Primitive::Box { a: Vec3::new(11.0, 2.0, 33.0), b: Vec3::new(1.0, 22.0, 3.0) };
-const CYLINDER: Primitive = Primitive::Cylinder { base: Vec3::new(1.0, 2.0, 3.0), axis: Vec3::new(0.0, 0.0, 2.0), radius: 4.0, height: 5.0 };
-const SPHERE: Primitive = Primitive::Sphere { center: Vec3::new(1.0, 2.0, 3.0), radius: 4.0 };
-const TORUS: Primitive = Primitive::Torus { center: Vec3::new(1.0, 2.0, 3.0), major: 5.0, minor: 2.0 };
-
-fn made(p: Primitive) -> Arc<dyn HeldBody> {
-    ScxKernel.primitive(&p).expect("scx takes it").unwrap_or_else(|e| panic!("{p:?}: {e}"))
-}
-
-fn refused(p: Primitive) -> BackendError {
-    ScxKernel.primitive(&p).expect("scx takes it").expect_err("scx refuses it")
-}
-
-fn ours(b: &dyn HeldBody) -> &ScxBody {
-    b.as_any().downcast_ref().expect("scx holds it")
-}
-
-fn near(what: &str, got: [f64; 3], want: [f64; 3]) {
-    let off = got.iter().zip(want).map(|(g, w)| (g - w).abs()).fold(0.0, f64::max);
-    assert!(off <= ROUNDING, "{what}: {got:?}, not {want:?}");
-}
-
-/// The body's vertices, sorted by x, then y, then z, each coordinate to a thousandth.
-fn corners(b: &dyn HeldBody) -> Vec<[f64; 3]> {
-    let mut all: Vec<[f64; 3]> = model(b).vertices.iter().map(|v| v.point).collect();
-    all.sort_by_key(|p| p.map(|c| (c * 1e3).round() as i64));
-    all
-}
-
-fn model(b: &dyn HeldBody) -> Model {
-    b.to_neutral().unwrap().unwrap().model
-}
-
-/// The one surface of `m` that `pick` takes.
-fn one<T>(m: &Model, pick: impl Fn(&SurfaceCarrier) -> Option<T>) -> T {
-    let mut found: Vec<T> = m.surfaces.iter().filter_map(|s| pick(&s.carrier)).collect();
-    assert_eq!(found.len(), 1);
-    found.pop().unwrap()
-}
+use super::*;
 
 /// Faces, edges and vertices, and one solid whose shell every face bounds, its normal outwards.
 #[test]
@@ -317,23 +260,41 @@ fn sizes_without_a_solid_are_refused() {
     assert!(ScxKernel.primitive(&wedge).is_none());
 }
 
+/// A closed sheet knows its inside at every face; an open sheet and a solid have none to
+/// tell.
 #[test]
-fn cancelled_work_makes_nothing() {
-    struct Stopped;
-    impl watch::Watch for Stopped {
-        fn cancelled(&self) -> bool {
-            true
-        }
-        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+fn a_closed_sheet_tells_its_inside() {
+    let solid = made(BOX);
+    let mut draft = ours(&*solid).brep().edit();
+    for region in ours(&*solid).brep().regions().filter(|r| r.is_solid()).map(|r| r.id()) {
+        draft.region_mut(region).unwrap().solid = false;
     }
-    watch::watching(Arc::new(Stopped), || assert!(matches!(refused(SPHERE), BackendError::Cancelled(_))));
+    let closed = ScxBody::hold(draft.finish(&Document::default()).unwrap().0);
+    let inside = |body: &ScxBody| body.ids().faces.iter().map(|&f| body.encloses(f)).collect::<Vec<_>>();
+    let told = inside(&closed);
+    assert_eq!(told.len(), 6);
+    assert!(told.iter().all(|t| t.is_some() && t.map(|(_, looks_in)| looks_in) == Some(false) && *t == told[0]), "{told:?}");
+    assert!(inside(ours(&*solid)).iter().all(Option::is_none));
+    let open = read(&open_box()).unwrap().body;
+    assert!(inside(ours(&*open)).iter().all(Option::is_none));
 }
 
-/// One scx release for all of it, the one a stored body is marked with.
+/// Two parts that touch along a line share an edge of four faces there, which an operation along an edge
+/// refuses, with the place; every other edge of theirs is between two.
 #[test]
-fn the_release_named_is_the_one_pinned() {
-    let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml")).unwrap();
-    let pins: Vec<&str> = manifest.lines().filter(|l| l.starts_with("scx-")).filter_map(|l| l.split_once(" = ")).map(|(_, pin)| pin).collect();
-    assert!(!pins.is_empty());
-    assert!(pins.iter().all(|pin| *pin == format!("\"={RELEASE}\"")), "{pins:?}, and this crate says {RELEASE}");
+fn an_edge_of_four_faces_is_refused_by_its_place() {
+    let block = Primitive::Box { a: Vec3::ZERO, b: v(10.0, 10.0, 10.0) };
+    let (near_corner, far_corner) =
+        (Primitive::Box { a: v(-1.0, -1.0, -1.0), b: v(5.0, 5.0, 11.0) }, Primitive::Box { a: v(5.0, 5.0, -1.0), b: v(11.0, 11.0, 11.0) });
+    let once = combined(block, near_corner, BoolOp::Cut).unwrap().unwrap();
+    let twice = ScxKernel.boolean(&*once, &*made(far_corner), BoolOp::Cut).unwrap().unwrap().unwrap();
+    let body = ours(&*twice);
+    let refused: Vec<BackendError> = body.ids().edges.iter().filter_map(|&e| refusal::two_faces_at_most("round", 0, body, e).err()).collect();
+    let [error] = refused.as_slice() else { panic!("{refused:?}") };
+    assert!(
+        matches!(error.kind(), BackendError::Invalid(why) if why.starts_with("scx round: 4 faces meet along the edge at (5.000, 5.000, 5.000)")),
+        "{error}"
+    );
+    let [place] = error.places() else { panic!("{:?}", error.places()) };
+    assert_eq!((place.on, place.edge.is_some()), (PlaceOn::Operand(0), true));
 }
