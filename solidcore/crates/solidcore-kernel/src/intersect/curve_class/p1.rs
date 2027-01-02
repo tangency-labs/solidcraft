@@ -502,6 +502,16 @@ impl<O: ClassObject> CurveInterval<O> {
         }
     }
 
+    /// Not upstream (tangency-labs/solidcore#3700): whether the interval runs inside a face from
+    /// one edge of it to another. However short it is, it parts that face, and the faces beyond the
+    /// two edges meet the curve at its two ends: left out, the crossing has a gap there.
+    pub(crate) fn crosses_a_face(&self) -> bool {
+        self.mid.point_class() == PointClassType::Face
+            && self.start.point_class() == PointClassType::Edge
+            && self.end.point_class() == PointClassType::Edge
+            && self.start.object() != self.end.object()
+    }
+
     /// Resets the extent and the three point classifications (`ReSet`).
     pub fn reset(&mut self, k: &Kernel) {
         self.interval.init(); // m_cpContext value left alone by design

@@ -166,7 +166,9 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
-use crate::geom::tol::{coincidence_reach_3d, contact_tol_3d, xsect_tol_3d_from_zones, zone_tol3d};
+use crate::geom::tol::{
+    coincidence_reach_3d, coincidence_tol_3d, contact_tol_3d, xsect_tol_3d_from_zones, zone_tol3d,
+};
 use crate::intersect::curve_class::p3::curve_runs_along_strictly;
 use crate::intersect::curve_class::p5::ExtractOptions;
 use crate::intersect::curve_class::{ClassificationInit, CurveClassification, CurveInterval};
@@ -182,7 +184,9 @@ use crate::nurbs::knots::Side;
 use crate::query::face::p2 as face_p2;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::p6::COINCIDENT_TANGENT_SINE;
-use crate::topology::VertexId;
+use crate::surface::surface::SurfaceKind;
+use crate::topology::topology_traverser::face_edges;
+use crate::topology::{edge as topo_edge, vertex as topo_vertex, VertexId};
 
 use super::p1::proto::{are_connected, can_imprint, find_position_from_pcs, topo_dimension};
 use super::p1::DeclaredContact;
@@ -304,7 +308,9 @@ fn curve_conservative_box(k: &Kernel, curve: &Curve, dom: &Extent1d) -> Result<O
 /// vertex in either (the source faces meet at a single vertex), or the interval is
 /// degenerate within `tol` ([B488]). Not upstream (#29866): or the whole interval lies on a
 /// pole of either face ([`CurveClassification::lies_on_pole`]), so the faces meet at that
-/// one vertex too. Such an interval makes no proto edge.
+/// one vertex too. Such an interval makes no proto edge. Not upstream
+/// (tangency-labs/solidcore#3700): one that crosses a face from one edge to another makes its proto
+/// edge however short it is ([`CurveInterval::crosses_a_face`]).
 fn interval_makes_no_edge<O: ClassObject>(
     k: &Kernel,
     geometry: &impl ClassGeometry<O>,
@@ -321,8 +327,10 @@ fn interval_makes_no_edge<O: ClassObject>(
     {
         return Ok(true);
     }
+    let crosses = ci1.crosses_a_face() || ci2.crosses_a_face();
+    let curve = curve_of(geometry, classification1.curve())?;
     Ok(
-        curve_of(geometry, classification1.curve())?.is_degenerate(k, tol, Some(&ci1.interval))?
+        !crosses && curve.is_degenerate(k, tol, Some(&ci1.interval))?
             || classification1.lies_on_pole(k, geometry, ci1)?
             || classification2.lies_on_pole(k, geometry, ci2)?,
     )
@@ -4158,6 +4166,314 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         Ok(inside)
     }
 
+    /// Not upstream (tangency-labs/solidcore#3700): deletes every crossing of two flat faces that
+    /// says once more what edges of one of them say already, and ends loose beside them
+    /// ([`Self::is_crossing_beside_own_edges`]). Returns the curves deleted.
+    ///
+    /// A flat face can have edges that lie on the other face's plane within the tolerance and turn
+    /// by a hair from one to the next: a mesh converted facet for facet makes one face of facets
+    /// that are flat to 1e-7, and its foot keeps their corners. The two planes cross in one
+    /// straight line. It follows the first of those edges, and at the corner it goes on straight,
+    /// into the face, and ends on the edge beyond, a hair from where the turned edge ends. The
+    /// strip of the face between them is nowhere farther from the other plane than the edges are,
+    /// so within the tolerance the line and the edges are one crossing. The edges are imprinted
+    /// whole; the line, imprinted too, ends where nothing else does, and the merge finds no sector
+    /// for the second use of its edge (a tower on a slab, the foot turning by 0.06° at a corner:
+    /// the line ended 0.0037 beside the next corner, 2.6e-8 from the plane, at a tolerance of
+    /// 5e-7).
+    ///
+    /// Where no corner of the one face is proved farther from the other plane than twice the
+    /// tolerance, as far as a radial sector steps to read a side, the face may lie in that plane all
+    /// over. The line then parts it where it goes from one side of the plane to the other, and
+    /// without the line the whole face gets one class (a tower on a slab whose corner is 1.5e-5 up,
+    /// cut at half that height: the half under the plane was refused). So the line stays there, and
+    /// that there was one is noted: a boolean that fails is done again without it
+    /// ([`crate::kernel::ContactReadings::without_lines_beside`]), as some of them build only so.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a deleted object; [`SolidError::Cancelled`]; those of the
+    /// topology walks and the evaluations.
+    pub(crate) fn drop_crossings_beside_own_edges(
+        &mut self,
+        k: &Kernel,
+        geometry: &impl ProtoBrep<O>,
+    ) -> Result<Vec<O>> {
+        let mut beside = Vec::new();
+        for &pe in self.proto_edges() {
+            k.check_cancelled("topology::proto_topology::p3::drop_crossings_beside_own_edges")?;
+            match self.crossing_beside_own_edges(k, geometry, pe)? {
+                Some(OwnFace::Leaves) => beside.push(pe),
+                Some(OwnFace::MayLieIn) => {
+                    if k.contact_readings().drops_lines_beside() {
+                        beside.push(pe);
+                    } else {
+                        k.contact_readings().note_line_beside();
+                    }
+                }
+                None => {}
+            }
+        }
+        let mut deleted_curves = Vec::new();
+        if !beside.is_empty() {
+            self.take_out_proto_edges(&beside, &mut deleted_curves)?;
+        }
+        Ok(deleted_curves)
+    }
+
+    /// How the one face lies to the other plane, if `pe` is a crossing of two flat faces beside edges
+    /// of the one ([`Self::drop_crossings_beside_own_edges`]), and `None` if it is not. It is one
+    /// where every definition of it is in the same face of each B-rep; an end of it is loose; proto edges on edges of the one face and in the other
+    /// lead from its one end to its other ([`Self::own_edge_corners`] for a loose end); all are
+    /// lines, and every end of theirs and of `pe` is proved within the coincidence tolerance of
+    /// the other face's plane ([`FlatFace::within`]).
+    ///
+    /// The line, those edges and the piece of the edge the loose end is on close a polygon in the
+    /// one face's plane. It lies in the hull of its corners, and the distance to the other plane
+    /// is affine, so all of the polygon lies within the tolerance too: what the two faces have
+    /// there, a hole of either included, is one place, and the line parts nothing that the edges
+    /// do not. A loose end is no end of the intersection either: it is inside the other face and
+    /// inside an edge with another face beyond it, and no other crossing reaches it.
+    fn crossing_beside_own_edges(
+        &self,
+        k: &Kernel,
+        geometry: &impl ProtoBrep<O>,
+        pe: ProtoEdgeId,
+    ) -> Result<Option<OwnFace>> {
+        let e = self
+            .proto_edge(pe)
+            .ok_or(dangling("proto edge is deleted"))?;
+        let (Some(start), Some(end)) = (e.start_proto_vertex(), e.end_proto_vertex()) else {
+            return Ok(None);
+        };
+        let loose = |pv: ProtoVertexId| -> Result<bool> {
+            let v = self
+                .proto_vertex(pv)
+                .ok_or(dangling("proto vertex is deleted"))?;
+            Ok(v.num_proto_edges() == 1)
+        };
+        if start == end || !(loose(start)? || loose(end)?) {
+            return Ok(None);
+        }
+        let mut faces = None;
+        for &ed in e.edge_definitions() {
+            let d = self
+                .edge_def(ed)
+                .ok_or(dangling("edge definition is deleted"))?;
+            let of = as_kind(d.src_topo(1), ClassObjectKind::Face)
+                .zip(as_kind(d.src_topo(2), ClassObjectKind::Face));
+            if of.is_none() || faces.is_some() && faces != of {
+                return Ok(None);
+            }
+            faces = of;
+        }
+        let Some((first, second)) = faces else {
+            return Ok(None);
+        };
+        let (Some(first_plane), Some(second_plane)) =
+            (flat_face(geometry, first), flat_face(geometry, second))
+        else {
+            return Ok(None);
+        };
+        let reach = coincidence_tol_3d(k, first_plane.tolerance, second_plane.tolerance);
+        for (which, own, other, plane) in [
+            (1, first, second, second_plane),
+            (2, second, first, first_plane),
+        ] {
+            // whether a definition is a line with both ends in the band about the other plane
+            let in_band = |ed: EdgeDefId| -> Result<bool> {
+                let d = self
+                    .edge_def(ed)
+                    .ok_or(dangling("edge definition is deleted"))?;
+                let CurveKind::Line(line) = curve_of(geometry, d.xsect_curve_3d())?.kind() else {
+                    return Ok(false);
+                };
+                let from = line.line_point().length();
+                Ok(
+                    plane.within(d.end_position(k, geometry, true)?, from, reach)
+                        && plane.within(d.end_position(k, geometry, false)?, from, reach),
+                )
+            };
+            if !self.all_definitions(pe, in_band)? {
+                continue;
+            }
+            // the edge a loose end is on, before the edges of the face are gone through
+            let mut on = [None, None];
+            let mut beside = true;
+            for (edge, pv) in on.iter_mut().zip([start, end]) {
+                if loose(pv)? {
+                    *edge = self.loose_end_edge(geometry, pv, (which, own, other))?;
+                    beside = beside && edge.is_some();
+                }
+            }
+            if !beside {
+                continue;
+            }
+            let along =
+                self.along_own_edges(k, geometry, (which, own, other), (&plane, reach), in_band)?;
+            let corners = |pv: ProtoVertexId, edge: Option<O>| match edge {
+                Some(edge) => {
+                    self.own_edge_corners(k, geometry, (pv, edge), which, (&plane, reach), &along)
+                }
+                None => Ok(vec![pv]),
+            };
+            let [on_start, on_end] = on;
+            let to = corners(end, on_end)?;
+            for from in corners(start, on_start)? {
+                if leads_to_another(k, &along, from, &to)? {
+                    let leaves = has_corner_past(k, geometry, own, &plane, 2.0 * reach)?;
+                    return Ok(Some(if leaves {
+                        OwnFace::Leaves
+                    } else {
+                        OwnFace::MayLieIn
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether every definition of `pe` is `held`; `false` for a proto edge with none.
+    fn all_definitions(
+        &self,
+        pe: ProtoEdgeId,
+        held: impl Fn(EdgeDefId) -> Result<bool>,
+    ) -> Result<bool> {
+        let e = self
+            .proto_edge(pe)
+            .ok_or(dangling("proto edge is deleted"))?;
+        for &ed in e.edge_definitions() {
+            if !held(ed)? {
+                return Ok(false);
+            }
+        }
+        Ok(!e.edge_definitions().is_empty())
+    }
+
+    /// The proto edges that have a definition on an edge of the face `own` of B-rep `which` and in
+    /// the face `other` of the other B-rep, or on an edge of it, where that edge of `own` is a line
+    /// and the stretch of it the definition covers is within `reach` of `plane`, and all whose
+    /// definitions are `in_band`: for each proto vertex at an end of one, the far ends of those
+    /// there. The stretch is read on the edge itself, which can stand off the definition's curve by
+    /// its own tolerance.
+    fn along_own_edges(
+        &self,
+        k: &Kernel,
+        geometry: &impl ProtoBrep<O>,
+        (which, own, other): (i32, O, O),
+        (plane, reach): (&FlatFace, f64),
+        in_band: impl Fn(EdgeDefId) -> Result<bool>,
+    ) -> Result<BTreeMap<ProtoVertexId, Vec<ProtoVertexId>>> {
+        let mut along: BTreeMap<ProtoVertexId, Vec<ProtoVertexId>> = BTreeMap::new();
+        for &pe in self.proto_edges() {
+            k.check_cancelled("topology::proto_topology::p3::along_own_edges")?;
+            let e = self
+                .proto_edge(pe)
+                .ok_or(dangling("proto edge is deleted"))?;
+            let mut on_own = false;
+            for &ed in e.edge_definitions() {
+                let d = self
+                    .edge_def(ed)
+                    .ok_or(dangling("edge definition is deleted"))?;
+                let Some(edge) = as_kind(d.src_topo(which), ClassObjectKind::Edge) else {
+                    continue;
+                };
+                let in_other = is_in_face(geometry, as_topology(d.src_topo(3 - which)), other)?;
+                if on_own || !in_other || !geometry.edge_faces(edge)?.contains(&own) {
+                    continue;
+                }
+                let ends = [
+                    d.end_position(k, geometry, true)?,
+                    d.end_position(k, geometry, false)?,
+                ];
+                on_own = edge_stretch_within(k, geometry, edge, ends, (plane, reach))?;
+            }
+            if let (true, Some(start), Some(end)) =
+                (on_own, e.start_proto_vertex(), e.end_proto_vertex())
+            {
+                if self.all_definitions(pe, &in_band)? {
+                    along.entry(start).or_default().push(end);
+                    along.entry(end).or_default().push(start);
+                }
+            }
+        }
+        Ok(along)
+    }
+
+    /// The edge a loose end `pv` of a crossing is on: every definition of `pv` is on one edge of
+    /// the face `own` of B-rep `which` and in the face `other`. `None` where one is anywhere else,
+    /// or the edge has no other face beyond it: a crossing can end on an open boundary.
+    fn loose_end_edge(
+        &self,
+        geometry: &impl ProtoBrep<O>,
+        pv: ProtoVertexId,
+        (which, own, other): (i32, O, O),
+    ) -> Result<Option<O>> {
+        let v = self
+            .proto_vertex(pv)
+            .ok_or(dangling("proto vertex is deleted"))?;
+        let mut on = None;
+        for &vd in v.vertex_definitions() {
+            let d = self
+                .vertex_def(vd)
+                .ok_or(dangling("vertex definition is deleted"))?;
+            let edge = as_kind(d.src_topo(which), ClassObjectKind::Edge);
+            if edge.is_none()
+                || as_topology(d.src_topo(3 - which)) != Some(other)
+                || on.is_some() && on != edge
+            {
+                return Ok(None);
+            }
+            on = edge;
+        }
+        let Some(edge) = on else {
+            return Ok(None);
+        };
+        let faces = geometry.edge_faces(edge)?;
+        let beyond = faces.contains(&own) && faces.iter().any(|&f| f != own);
+        Ok(beyond.then_some(edge))
+    }
+
+    /// The proto vertices of `along` at the corners the loose end `pv` of a crossing, on the edge
+    /// `edge` of B-rep `which`, stands beside: a corner is an end of `edge`, and `edge` is a line
+    /// that from `pv` to that corner is within `reach` of `plane`.
+    fn own_edge_corners(
+        &self,
+        k: &Kernel,
+        geometry: &impl ProtoBrep<O>,
+        (pv, edge): (ProtoVertexId, O),
+        which: i32,
+        band: (&FlatFace, f64),
+        along: &BTreeMap<ProtoVertexId, Vec<ProtoVertexId>>,
+    ) -> Result<Vec<ProtoVertexId>> {
+        let at = self
+            .proto_vertex(pv)
+            .ok_or(dangling("proto vertex is deleted"))?
+            .position();
+        let start = geometry.edge_start_vertex(edge)?;
+        let ends = [start, geometry.edge_other_vertex(edge, start)?];
+        let mut corners = Vec::new();
+        for &corner in along.keys() {
+            k.check_cancelled("topology::proto_topology::p3::own_edge_corners")?;
+            let c = self
+                .proto_vertex(corner)
+                .ok_or(dangling("proto vertex is deleted"))?;
+            for &vd in c.vertex_definitions() {
+                let d = self
+                    .vertex_def(vd)
+                    .ok_or(dangling("vertex definition is deleted"))?;
+                let vertex = as_kind(d.src_topo(which), ClassObjectKind::Vertex);
+                if vertex.is_some() && ends.contains(&vertex) {
+                    if edge_stretch_within(k, geometry, edge, [at, c.position()], band)? {
+                        corners.push(corner);
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(corners)
+    }
+
     /// Not upstream (tangency-labs/solidcraft#41733): deletes every proto edge that says once
     /// more, as a curve of the faces beside them, what two edges that coincide say already
     /// ([`Self::is_beside_coincident_edges`]). Returns the curves deleted. Where the kernel's
@@ -4372,6 +4688,171 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
         }
         Ok(false)
+    }
+}
+
+/// How a flat face with a crossing beside its own edges lies to the plane it crosses
+/// ([`ProtoTopologyManager::drop_crossings_beside_own_edges`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnFace {
+    /// A corner of it is proved farther from the plane than twice the tolerance.
+    Leaves,
+    /// None is.
+    MayLieIn,
+}
+
+/// Whether a corner of `face` is proved farther from `plane` than `reach`.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a handle that names no face; [`SolidError::Cancelled`]; those of
+/// the topology walk.
+fn has_corner_past<O: ClassObject>(
+    k: &Kernel,
+    geometry: &impl ProtoBrep<O>,
+    face: O,
+    plane: &FlatFace,
+    reach: f64,
+) -> Result<bool> {
+    let Some((b, EntityRef::Face(id))) = geometry.topology_entity(face) else {
+        return Err(dangling("no face"));
+    };
+    for e in face_edges(b, id)? {
+        k.check_cancelled("topology::proto_topology::p3::has_corner_past")?;
+        for v in topo_edge::vertices(b, e, None)?.into_iter().flatten() {
+            if plane.past(topo_vertex::point(b, v)?, reach) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `at` is the face `face` or an edge of it.
+fn is_in_face<O: ClassObject>(
+    geometry: &impl ProtoBrep<O>,
+    at: Option<O>,
+    face: O,
+) -> Result<bool> {
+    Ok(at == Some(face)
+        || match as_kind(at, ClassObjectKind::Edge) {
+            Some(rim) => geometry.edge_faces(rim)?.contains(&face),
+            None => false,
+        })
+}
+
+/// Whether pieces lead from `from` to one of `to` that is not `from`; `along` gives the far ends of
+/// the pieces at each proto vertex.
+///
+/// # Errors
+///
+/// [`SolidError::Cancelled`].
+fn leads_to_another(
+    k: &Kernel,
+    along: &BTreeMap<ProtoVertexId, Vec<ProtoVertexId>>,
+    from: ProtoVertexId,
+    to: &[ProtoVertexId],
+) -> Result<bool> {
+    let mut reached = BTreeSet::from([from]);
+    let mut pending = vec![from];
+    while let Some(at) = pending.pop() {
+        k.check_cancelled("topology::proto_topology::p3::leads_to_another")?;
+        if at != from && to.contains(&at) {
+            return Ok(true);
+        }
+        let far = along.get(&at).into_iter().flatten();
+        pending.extend(far.copied().filter(|&far| reached.insert(far)));
+    }
+    Ok(false)
+}
+
+/// Whether the stretch of the edge `edge` between its points nearest to `points` is proved within
+/// `reach` of `plane`: `false` for an edge that is no line.
+///
+/// # Errors
+///
+/// Those of the curve's evaluation.
+fn edge_stretch_within<O: ClassObject>(
+    k: &Kernel,
+    geometry: &impl ProtoBrep<O>,
+    edge: O,
+    points: [Point3; 2],
+    (plane, reach): (&FlatFace, f64),
+) -> Result<bool> {
+    let (Some(curve), Some(interval)) = (
+        geometry
+            .edge_curve(edge)
+            .flatten()
+            .and_then(|c| geometry.curve(c)),
+        geometry.edge_interval(edge),
+    ) else {
+        return Ok(false);
+    };
+    let CurveKind::Line(line) = curve.kind() else {
+        return Ok(false);
+    };
+    let start = curve.evaluate_point(k, interval.min())?;
+    let along = curve.evaluate_point(k, interval.max())? - start;
+    let square = along.dot(along);
+    if !(square.is_finite() && square > 0.0) {
+        return Ok(false);
+    }
+    let from = line.line_point().length() + start.length() + along.length();
+    // (a NaN share stays one, and is within nothing)
+    Ok(points.into_iter().all(|p| {
+        let share = (p - start).dot(along) / square;
+        plane.within(start + along * share.clamp(0.0, 1.0), from, reach)
+    }))
+}
+
+/// The plane of a face whose surface is one, with the face's zone tolerance.
+struct FlatFace {
+    origin: Point3,
+    unit_normal: Vec3,
+    tolerance: f64,
+}
+
+/// `face` as a [`FlatFace`]; `None` for a face on any other surface, one that is flat only within
+/// a tolerance included, and for a handle that names no face.
+fn flat_face<O: ClassObject>(geometry: &impl ProtoBrep<O>, face: O) -> Option<FlatFace> {
+    let (b, EntityRef::Face(id)) = geometry.topology_entity(face)? else {
+        return None;
+    };
+    let SurfaceKind::Plane(plane) = b.face(id).ok()?.surface.as_ref()?.kind() else {
+        return None;
+    };
+    let position = plane.position();
+    let (normal, tolerance) = (position.z_axis(), geometry.topology_tolerance(face)?);
+    let length = normal.length();
+    (length.is_finite() && length > 0.0).then(|| FlatFace {
+        origin: position.origin(),
+        unit_normal: normal * (1.0 / length),
+        tolerance,
+    })
+}
+
+impl FlatFace {
+    /// Whether the point evaluated as `p` is proved within `reach` of the plane. `p` was reached
+    /// in steps from points no farther than `from` from the origin, along a line or by a share of
+    /// an edge's chord: it is off by at most `γ_16` of them and of the steps, which are no longer
+    /// than `|p|` and `from` together. The difference rounds by `γ_1` and the dot product by `γ_3`
+    /// of its length per component, and the normal is unit within `γ_8`: all are added to the
+    /// distance. A value that is not finite is not within.
+    fn within(&self, p: Point3, from: f64, reach: f64) -> bool {
+        use crate::nurbs::math::gamma;
+        let w = p - self.origin;
+        let rounding = gamma(16) * (p.length() + 2.0 * from + self.origin.length() + w.length());
+        w.dot(self.unit_normal).abs() * (1.0 + gamma(8)) + 2.0 * rounding <= reach
+    }
+
+    /// Whether the stored point `p` is proved farther than `reach` from the plane: the same rounding
+    /// as in [`Self::within`], taken from the distance. A value that is not finite is not past it.
+    fn past(&self, p: Point3, reach: f64) -> bool {
+        use crate::nurbs::math::gamma;
+        let w = p - self.origin;
+        let rounding = gamma(16) * (p.length() + self.origin.length() + w.length());
+        let least = w.dot(self.unit_normal).abs() * (1.0 - gamma(8)) - 2.0 * rounding;
+        least.is_finite() && least > reach
     }
 }
 
@@ -6223,6 +6704,99 @@ mod tests {
         assert_eq!(e.upstream_status(), Some(SM_ERR));
         assert_eq!(e.topology_failure(), Some(&TopologyFailure::NotAMatedPair));
         assert_eq!(e.kind(), crate::error::ErrorKind::Failed, "{e}");
+    }
+
+    /// The band about a plane holds a point proved in it, rounding counted: near its edge from
+    /// inside, and not at it or past it, nor where the coordinates' own rounding is wider than the
+    /// band, nor for a value that is not finite.
+    #[test]
+    fn a_point_is_in_a_flat_faces_band_only_where_that_is_proved() {
+        let face = |origin: Point3| FlatFace {
+            origin,
+            unit_normal: Vec3::new(0.0, 0.0, 1.0),
+            tolerance: 5e-7,
+        };
+        let near = face(Point3::new(1.0, 2.0, 3.0));
+        for side in [1.0, -1.0] {
+            let at = |h: f64| Point3::new(4.0, -5.0, 3.0 + side * h);
+            assert!(near.within(at(0.0), 10.0, 5e-7));
+            assert!(near.within(at(4.999e-7), 10.0, 5e-7));
+            assert!(!near.within(at(5e-7), 10.0, 5e-7));
+            assert!(!near.within(at(5.001e-7), 10.0, 5e-7));
+        }
+        // 1e9 from the origin a coordinate is rounded by 1e-7, and so is one computed from there
+        let far = face(Point3::new(1e9, 0.0, 0.0));
+        assert!(!far.within(Point3::new(1e9, 0.0, 0.0), 0.0, 5e-7));
+        let origin = Point3::new(1.0, 2.0, 3.0);
+        assert!(near.within(origin, 0.0, 5e-7));
+        assert!(!near.within(origin, 1e9, 5e-7));
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!near.within(Point3::new(bad, 0.0, 3.0), 0.0, 5e-7));
+            assert!(!near.within(Point3::new(0.0, 0.0, bad), 0.0, 5e-7));
+        }
+        assert!(!near.within(origin, f64::INFINITY, 5e-7));
+        assert!(!near.within(origin, 0.0, f64::NAN));
+    }
+
+    /// A point is past a flat face's band only where that is proved: not at its edge, nor where the
+    /// coordinates' own rounding is wider than the distance past it, nor for a value that is not
+    /// finite. Between the two readings a point is neither within the band nor past it.
+    #[test]
+    fn a_point_is_past_a_flat_faces_band_only_where_that_is_proved() {
+        let face = |origin: Point3| FlatFace {
+            origin,
+            unit_normal: Vec3::new(0.0, 0.0, 1.0),
+            tolerance: 5e-7,
+        };
+        let near = face(Point3::new(1.0, 2.0, 3.0));
+        for side in [1.0, -1.0] {
+            let at = |h: f64| Point3::new(4.0, -5.0, 3.0 + side * h);
+            assert!(near.past(at(2.001e-5), 2e-5));
+            assert!(!near.past(at(2e-5), 2e-5));
+            assert!(!near.past(at(1.999e-5), 2e-5));
+            assert!(!near.past(at(0.0), 2e-5));
+        }
+        // 1e9 from the origin a coordinate is rounded by 1e-7
+        let far = face(Point3::new(1e9, 0.0, 0.0));
+        let at = Point3::new(1e9, 0.0, 2.001e-5);
+        assert!(!far.past(at, 2e-5) && !far.within(at, 0.0, 2e-5));
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!near.past(Point3::new(bad, 0.0, 3.0), 2e-5));
+            assert!(!near.past(Point3::new(0.0, 0.0, bad), 2e-5));
+        }
+        assert!(!near.past(Point3::new(1.0, 2.0, 4.0), f64::NAN));
+    }
+
+    /// Pieces lead on over any number of corners, to a corner that is not where they start, and a
+    /// search stops when it is asked to.
+    #[test]
+    fn pieces_lead_to_another_corner_or_not() {
+        let k = Kernel::default();
+        let pv = ProtoVertexId::from_index;
+        let mut along: BTreeMap<ProtoVertexId, Vec<ProtoVertexId>> = BTreeMap::new();
+        // a chain 0-1-2-3, a ring 3-4-5, and a piece 7-8 apart
+        for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 3), (7, 8)] {
+            along.entry(pv(a)).or_default().push(pv(b));
+            along.entry(pv(b)).or_default().push(pv(a));
+        }
+        let leads = |from, to: &[u32]| {
+            let to: Vec<_> = to.iter().copied().map(pv).collect();
+            leads_to_another(&k, &along, pv(from), &to).unwrap()
+        };
+        assert!(leads(0, &[5]));
+        assert!(leads(5, &[0]));
+        // the second of two corners is the one it leads to
+        assert!(leads(0, &[8, 3]));
+        assert!(!leads(0, &[7]));
+        assert!(!leads(0, &[0]));
+        assert!(!leads(0, &[]));
+        assert!(!leads(9, &[0]));
+        let mut stopped = Kernel::default();
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        stopped.set_cancel_token(token);
+        let end = leads_to_another(&stopped, &along, pv(0), &[pv(5)]);
+        assert!(end.unwrap_err().is_cancelled());
     }
 
     #[derive(Debug, Clone, Copy, PartialEq)]

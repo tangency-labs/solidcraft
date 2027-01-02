@@ -1264,6 +1264,416 @@ fn a_faceted_body_cut_on_its_flat_top_splits() {
     assert_eq!(above.counts().unwrap(), [10, 20, 12]);
 }
 
+/// The faceted body of `a_faceted_body_splits_beside_a_foot_that_turns_by_a_hair`: the slab
+/// [-10, 10]^2 x [-10, 0] with a five-sided tower to z = 5 on it, as a triangle mesh. The slab's
+/// top is flat at z = 0 but for its corner (10, 10), which stands `up` above it.
+fn slab_and_turned_foot(up: f64) -> (Vec<solidcore_record::Vec3>, Vec<[u32; 3]>) {
+    let slab = [[10.0, 10.0], [-10.0, 10.0], [-10.0, -10.0], [10.0, -10.0]];
+    let foot = [
+        [4.0, 0.0],
+        [1.0, 4.99],
+        [-4.0, 3.0],
+        [-4.0, -3.0],
+        [1.0, -5.0],
+    ];
+    let at = |[x, y]: [f64; 2], z: f64| solidcore_record::Vec3::new(x, y, z);
+    // 0-3: the slab's bottom; 4-7: its top; 8-12: the tower's foot; 13-17: its top
+    let mut points: Vec<_> = slab.iter().map(|&c| at(c, -10.0)).collect();
+    points.push(at(slab[0], up));
+    points.extend(slab[1..].iter().chain(&foot).map(|&c| at(c, 0.0)));
+    points.extend(foot.iter().map(|&c| at(c, 5.0)));
+    let mut triangles = vec![[0, 2, 1], [0, 3, 2]];
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        triangles.extend([[i, j, 4 + j], [i, 4 + j, 4 + i]]);
+    }
+    for i in 0..5 {
+        let j = (i + 1) % 5;
+        triangles.extend([[8 + i, 8 + j, 13 + j], [8 + i, 13 + j, 13 + i]]);
+    }
+    triangles.extend([[13, 14, 15], [13, 15, 16], [13, 16, 17]]);
+    // the slab's top round the tower's foot
+    triangles.extend([
+        [7, 4, 8],
+        [4, 9, 8],
+        [4, 5, 9],
+        [5, 10, 9],
+        [5, 6, 10],
+        [6, 11, 10],
+        [6, 12, 11],
+        [6, 7, 12],
+        [7, 8, 12],
+    ]);
+    (points, triangles)
+}
+
+/// The two parts of `slab_and_turned_foot(up)` below and above z = 0, against the values worked out
+/// at `a_faceted_body_splits_beside_a_foot_that_turns_by_a_hair`.
+fn check_turned_foot_parts([below, above]: &[(&str, Body); 2], up: f64, case: &str) {
+    let wedge = 140.07 * up.abs() / 3.0;
+    // Up: the foot's edge from (4, 0) to (1, 4.99) lies in the plane, so it parts the cut's cap in
+    // two, under the tower and under the raised facets. Below are the bottom, four sides, the flat
+    // top and the two caps; the slab's 8 corners and the foot's 5; the slab's 12 edges, the foot's
+    // 5 and the 2 from the slab's corners to the foot where the flat top meets the raised facets.
+    // Above are the two caps, the slivers of two sides, the two facets, the tower's five sides and
+    // its top; the foot's and the top's 5 corners each, the raised one, and the slab's 3 the caps
+    // reach; the 8 edges round the caps, the one between them, 4 at the raised corner, and the
+    // tower's 5 upright and 5 top ones. The wedge has no thickness at the edge between the caps, so
+    // it touches the tower along that edge alone: 14 - 23 + 12 = 3 for two solids with a shared
+    // edge.
+    //
+    // Down: below are the bottom, four sides, the two facets, the flat top and the cap; the same
+    // 13 corners; the slab's 12 edges, the foot's 5, and 3 from the slab's corners to the foot.
+    // Above is the tower, a five-sided prism.
+    //
+    // A split keeps the caps apart from the flat top. A cut makes one face of what lies in one
+    // plane: up, that leaves a plain block; down, the bottom, four sides, the two facets and one
+    // top, with the slab's 8 corners and the 2 where the facets meet the foot, the slab's 12 edges,
+    // the foot's edge between those 2, and the 3 from the slab's corners.
+    let below_counts = match (up > 0.0, below.0 == "cut below") {
+        (true, false) => [8, 19, 13],
+        (true, true) => [6, 12, 8],
+        (false, false) => [9, 20, 13],
+        (false, true) => [8, 16, 10],
+    };
+    let want = if up > 0.0 {
+        [(4000.0, 1, below_counts), (274.8 + wedge, 2, [12, 23, 14])]
+    } else {
+        [(4000.0 - wedge, 1, below_counts), (274.8, 1, [7, 15, 10])]
+    };
+    // The face made of two facets lies within 1e-7 of them (Convert Mesh's own bound), over their
+    // area 60 + 29.97. The integration adds a rounding of the volume.
+    let off = 1e-7 * (60.0 + 29.97);
+    for ((name, part), (holds, solids, counts)) in [below, above].into_iter().zip(want) {
+        valid(name, part);
+        let got = volume(part);
+        assert!(
+            (got - holds).abs() < off + 1e-12 * holds,
+            "{case}, {name}: {got} for {holds}"
+        );
+        assert_eq!(part.solid_count().unwrap(), solids, "{case}, {name}");
+        assert_eq!(part.counts().unwrap(), counts, "{case}, {name}");
+    }
+}
+
+/// A faceted body split on the plane of its flat top, z = 0, which one corner of the slab leaves
+/// by a hair (tangency-labs/solidcore#3700, the rest). The two facets from that corner to the
+/// tower's foot corner (4, 0) are flat to 1e-7 and one face of the body. Its foot runs from
+/// (10, -10) to (4, 0) and turns there by 0.06 degrees to (1, 4.99), 0.005 short of the straight
+/// line's (1, 5). The face's plane crosses z = 0 in that straight line, which goes on past (4, 0)
+/// beside the foot and ends in nothing on the edge to the raised corner. It was imprinted beside
+/// the foot, and the split was refused: "no radial sector of the edge takes the new edge use".
+/// (1, 4.99) is `up` / 2000 off the plane of the other facet, so the two are one face for an `up`
+/// under 2e-4.
+///
+/// The part below is the slab, 20 x 20 x 10. The part above is the tower and the wedge under the
+/// three facets at the raised corner. The tower's foot has the area 54.96 (shoelace), so it holds
+/// 274.8; the facets' areas are 60, 29.97 and 50.1, so the wedge holds 140.07 up / 3. With the
+/// corner below the plane the wedge is missing from the slab instead; that split was built, with a
+/// sliver face between the straight line and the foot. A block over the plane cuts the body in
+/// the same two parts.
+#[test]
+fn a_faceted_body_splits_beside_a_foot_that_turns_by_a_hair() {
+    use crate::boolean::{boolean, BooleanOp};
+    rig_fixes();
+    let third = 1.0 / 3.0;
+    // each place's origin and its x, y and z directions
+    let places = [
+        ("upright", [0.0; 3], [X, Y, Z]),
+        (
+            "tilted",
+            [11.0, -7.0, 3.0],
+            [
+                [2.0 * third, third, 2.0 * third],
+                [-2.0 * third, 2.0 * third, third],
+                [-third, -2.0 * third, 2.0 * third],
+            ],
+        ),
+        (
+            "turned",
+            [600.0, -450.0, 0.0],
+            [[0.8, 0.6, 0.0], [-0.6, 0.8, 0.0], Z],
+        ),
+    ];
+    for up in [3e-5, 5e-5, 1e-4, 1.5e-4, -5e-5, -1.5e-4] {
+        for (place, origin, axes) in places {
+            let case = format!("{up:e} up, {place}");
+            let (points, triangles) = slab_and_turned_foot(up);
+            let points: Vec<_> = points
+                .iter()
+                .map(|p| {
+                    let [x, y, z] = [0, 1, 2].map(|i| {
+                        origin[i] + p.x * axes[0][i] + p.y * axes[1][i] + p.z * axes[2][i]
+                    });
+                    solidcore_record::Vec3::new(x, y, z)
+                })
+                .collect();
+            let made = crate::mesh_fit::reconstruct_mesh(&points, &triangles, 0.05).unwrap();
+            assert_eq!(made.kind, crate::mesh_fit::ReconstructionKind::Faceted);
+            let (body, _) = Body::from_record(&made.body, true).unwrap();
+            let tool = plane(origin, axes[0], axes[1], [-50.0, 50.0], [-50.0, 50.0]);
+            let (below, above) = split_body(&body, &tool)
+                .unwrap_or_else(|e| panic!("{case}: {e}"))
+                .expect("the plane cuts the tower off the slab");
+            let parts = [("split below", below), ("split above", above)];
+            check_turned_foot_parts(&parts, up, &case);
+            // the same body cut by a block over the plane, and what the block takes
+            if place == "upright" {
+                let block = || make_box([-50.0, -50.0, 0.0], [100.0, 100.0, 50.0]).unwrap();
+                let made = |op| {
+                    boolean(body.copy().unwrap(), block(), op)
+                        .unwrap_or_else(|e| panic!("{case}, {op:?}: {e}"))
+                        .expect("the block takes the tower alone")
+                };
+                let parts = [
+                    ("cut below", made(BooleanOp::Subtract)),
+                    ("cut above", made(BooleanOp::Intersect)),
+                ];
+                check_turned_foot_parts(&parts, up, &case);
+                // and with the block as the first operand
+                let swapped = boolean(block(), body.copy().unwrap(), BooleanOp::Intersect)
+                    .unwrap_or_else(|e| panic!("{case}, swapped: {e}"))
+                    .expect("the tower is in the block");
+                let [below, _] = parts;
+                check_turned_foot_parts(&[below, ("swapped above", swapped)], up, &case);
+            }
+        }
+    }
+}
+
+/// The body of `slab_and_turned_foot` cut between its flat top, z = 0, and the slab's raised corner,
+/// `up` above it, by the blocks under and over the plane z = `cut`, as the app's Split Body does
+/// (tangency-labs/solidcraft#45203, a converted mesh with a tower). The flat top and the raised
+/// corner both lie in the plane within the tolerance. The plane crosses the two raised faces in two
+/// lines from side to side of the slab, which meet on the edge between the faces.
+///
+/// The tower's foot has the area 54.96, so 54.96 (5 - `cut`) of it is over the plane. Each raised
+/// facet falls from `up` at the corner to 0 on its far edge, so the wedge under the facets, which
+/// holds 140.07 `up` / 3, has (1 - `cut` / `up`)^3 of that over the plane. What lies between the plane
+/// and the faces within the tolerance of it can go to either part: no more than the slab's top,
+/// 400, times the height of the corner. The part below is the slab: the bottom, four sides, the flat
+/// top, the two raised faces and the cap, with the slab's 8 corners and the foot's 5, and the slab's
+/// 12 edges, the foot's 5 and the 3 from the slab's corners to the foot. The part above is the
+/// tower, a five-sided prism.
+#[test]
+fn a_faceted_body_splits_between_its_flat_top_and_a_raised_corner() {
+    use crate::boolean::{boolean, BooleanOp};
+    rig_fixes();
+    for (up, share) in [(1e-5, 0.4), (1.48e-5, 0.4), (2e-5, 0.25), (2e-5, 0.4)] {
+        let case = format!("{up:e} up, cut at {share} of it");
+        let (points, triangles) = slab_and_turned_foot(up);
+        let made = crate::mesh_fit::reconstruct_mesh(&points, &triangles, 0.05).unwrap();
+        assert_eq!(made.kind, crate::mesh_fit::ReconstructionKind::Faceted);
+        let (body, _) = Body::from_record(&made.body, true).unwrap();
+        let cut = share * up;
+        let left = 1.0 - share;
+        let over = 54.96 * (5.0 - cut) + 140.07 * up / 3.0 * left * left * left;
+        let whole = 4000.0 + 274.8 + 140.07 * up / 3.0;
+        for (side, from, holds, counts) in [
+            ("below", cut - 50.0, whole - over, [9, 20, 13]),
+            ("above", cut, over, [7, 15, 10]),
+        ] {
+            let block = make_box([-50.0, -50.0, from], [100.0, 100.0, 50.0]).unwrap();
+            let part = boolean(body.copy().unwrap(), block, BooleanOp::Intersect)
+                .unwrap_or_else(|e| panic!("{case}, {side}: {e}"))
+                .unwrap_or_else(|| panic!("{case}, {side}: nothing left"));
+            valid(side, &part);
+            let got = volume(&part);
+            assert!(
+                (got - holds).abs() < 400.0 * up,
+                "{case}, {side}: {got} for {holds}"
+            );
+            assert_eq!(part.solid_count().unwrap(), 1, "{case}, {side}");
+            assert_eq!(part.counts().unwrap(), counts, "{case}, {side}");
+        }
+    }
+}
+
+/// The body of `a_faceted_body_splits_between_its_flat_top_and_a_raised_corner` joined with the
+/// block over the plane, as the app joins them, with its second try: the join is refused with the
+/// two lines across the raised faces, and builds without them. The join holds the block, 500000, and
+/// the part under the plane, by the closed form there. Its tower is in the block, and the two meet
+/// along the slab's top alone, so it is one solid. How the wedge in the joint, thinner than the
+/// tolerance, is parted into faces is not asserted.
+#[test]
+fn a_faceted_body_joins_a_block_between_its_flat_top_and_a_raised_corner() {
+    use crate::boolean::{boolean, BooleanOp};
+    rig_fixes();
+    for (up, share) in [(1e-5, 0.4), (1.48e-5, 0.4), (1.48e-5, 0.5), (1.48e-5, 0.6)] {
+        let case = format!("{up:e} up, joined at {share} of it");
+        let (points, triangles) = slab_and_turned_foot(up);
+        let made = crate::mesh_fit::reconstruct_mesh(&points, &triangles, 0.05).unwrap();
+        let (body, _) = Body::from_record(&made.body, true).unwrap();
+        let cut = share * up;
+        let left = 1.0 - share;
+        let block = make_box([-50.0, -50.0, cut], [100.0, 100.0, 50.0]).unwrap();
+        let joined = crate::session::settling_splits(
+            || boolean(body.copy()?, block.copy()?, BooleanOp::Union),
+            Result::is_ok,
+            |_| true,
+        )
+        .unwrap_or_else(|e| panic!("{case}: {e}"))
+        .expect("a join holds both");
+        valid(&case, &joined);
+        let under = 4000.0 + 54.96 * cut + 140.07 * up / 3.0 * (1.0 - left * left * left);
+        let got = volume(&joined);
+        assert!(
+            (got - 500_000.0 - under).abs() < 400.0 * up + 1e-12 * got,
+            "{case}: {got} for {under} under the block"
+        );
+        assert_eq!(joined.solid_count().unwrap(), 1, "{case}");
+    }
+}
+
+/// A square frustum as a triangle mesh: its top, 10 x 10, at z = `up`, its bottom, 12 x 12, at
+/// z = -`down`, with the bottom's corner (6, 6) cut off along the points `cut`. The wall facets to
+/// the edges between those points fan out from the top's corner (5, 5).
+fn frustum_with_a_fan(
+    cut: &[[f64; 2]],
+    up: f64,
+    down: f64,
+) -> (Vec<solidcore_record::Vec3>, Vec<[u32; 3]>) {
+    let top = [[5.0, 5.0], [-5.0, 5.0], [-5.0, -5.0], [5.0, -5.0]];
+    let mut bottom = vec![[6.0, -6.0]];
+    bottom.extend_from_slice(cut);
+    bottom.extend([[-6.0, 6.0], [-6.0, -6.0]]);
+    let at = |&[x, y]: &[f64; 2], z: f64| solidcore_record::Vec3::new(x, y, z);
+    // 0-3: the top; from 4: the bottom, (6, -6) first, then `cut`, (-6, 6) and (-6, -6)
+    let mut points: Vec<_> = top.iter().map(|c| at(c, up)).collect();
+    points.extend(bottom.iter().map(|c| at(c, -down)));
+    let last = 4 + cut.len() as u32;
+    let mut triangles = vec![[0, 1, 2], [0, 2, 3]];
+    triangles.extend((5..last + 2).map(|i| [4, i + 1, i]));
+    triangles.extend([[4, 5, 0], [4, 0, 3]]);
+    triangles.extend((5..last).map(|i| [i, i + 1, 0]));
+    triangles.extend([[last, last + 1, 1], [last, 1, 0]]);
+    triangles.extend([[last + 1, last + 2, 2], [last + 1, 2, 1]]);
+    triangles.extend([[last + 2, 4, 3], [last + 2, 3, 2]]);
+    (points, triangles)
+}
+
+/// A faceted body split a hair under its flat top, where facets of its wall are narrower than the
+/// tolerance (tangency-labs/solidcore#3700, the reported mesh). The facets fan out from the top's
+/// corner (5, 5) to edges of the bottom a quarter to 0.6 long, 10 to 24 below, so the plane, 1.3e-5
+/// to 3e-5 under that corner, crosses each of them over 1.4e-7 to 5.1e-7. The crossing of such a
+/// facet was dropped as a point, the loop on the plane stayed open there, and nothing was split;
+/// Split Body said "a separate piece of one body was put on the wrong side of the other".
+///
+/// The part above is the top, 10 x 10, `up` thick; its walls lean out by 1 in `down`, which adds
+/// 20 `up`² / `down`, under 1e-9. The part below is the rest of the mesh.
+#[test]
+fn a_faceted_body_splits_where_wall_facets_are_narrower_than_the_tolerance() {
+    rig_fixes();
+    let quarter: &[[f64; 2]] = &[[6.0, 5.7], [5.85, 5.9]];
+    let wider: &[[f64; 2]] = &[[6.0, 5.5], [5.6, 5.95]];
+    let two: &[[f64; 2]] = &[[6.0, 5.3], [5.8, 5.834], [5.4, 6.061]];
+    let three: &[[f64; 2]] = &[[6.0, 5.2], [5.9, 5.7], [5.6, 6.0], [5.2, 6.1]];
+    for (cut, up, down) in [
+        (quarter, 1.3e-5, 10.0),
+        (quarter, 2e-5, 10.0),
+        (quarter, 1.3e-5, 24.0),
+        (quarter, 3e-5, 24.0),
+        (wider, 1.3e-5, 20.0),
+        (wider, 2e-5, 24.0),
+        (two, 1.3e-5, 20.0),
+        (two, 1.3e-5, 24.0),
+        (two, 2e-5, 24.0),
+        (three, 2e-5, 20.0),
+    ] {
+        let case = format!("{} narrow facets, {up:e} up, {down} down", cut.len() - 1);
+        let (points, triangles) = frustum_with_a_fan(cut, up, down);
+        let made = crate::mesh_fit::reconstruct_mesh(&points, &triangles, 0.05).unwrap();
+        assert_eq!(made.kind, crate::mesh_fit::ReconstructionKind::Faceted);
+        let (body, _) = Body::from_record(&made.body, true).unwrap();
+        let tool = plane([0.0; 3], X, Y, [-50.0, 50.0], [-50.0, 50.0]);
+        let (below, above) = split_body(&body, &tool)
+            .unwrap_or_else(|e| panic!("{case}: {e}"))
+            .unwrap_or_else(|| panic!("{case}: nothing split"));
+        valid("below", &below);
+        valid("above", &above);
+        let holds = 100.0 * up + 20.0 * up * up / down;
+        let whole = mesh_volume_beside(&points, &triangles, 1.0, false);
+        let (got_below, got_above) = (volume(&below), volume(&above));
+        assert!(
+            (got_above - holds).abs() < 1e-8,
+            "{case}: {got_above} for {holds}"
+        );
+        assert!(rel(got_below, whole - holds) < 1e-9, "{case}: {got_below}");
+        // The wall over y = 6 is two triangles, the others one face each: five faces, and one for
+        // each narrow facet. So the plane cuts five edges down from the top and one more at the
+        // corner (5, 5) for each narrow facet, and the cap has five corners there, the ones beside
+        // (5, 5) glued into one. Below, the bottom has a corner for each point of `cut` and three
+        // more. Above, each narrow facet would be left between two edges from (5, 5) to that one
+        // corner that are one edge, so it goes: the top, the cap and five walls, five edges between
+        // the walls, four round the top and five round the cap.
+        let n = cut.len();
+        assert_eq!(
+            below.counts().unwrap(),
+            [n + 6, 2 * n + 12, n + 8],
+            "{case}"
+        );
+        assert_eq!(above.counts().unwrap(), [7, 14, 9], "{case}");
+        assert_eq!(below.solid_count().unwrap(), 1, "{case}");
+        assert_eq!(above.solid_count().unwrap(), 1, "{case}");
+    }
+}
+
+/// A faceted body cut by a block whose face lies a hair under its flat top, as `split_body` of an
+/// application cuts with a plane (tangency-labs/solidcore#3700). Of the two narrow facets that fan
+/// out from the top's corner (5, 5), the one down to (6, 5.4) and (5.8, 5.85) has a plane that
+/// meets the block's bottom in a line over the facet's box and ends with it, `up` / `down` * 0.4
+/// and less past the two edges of the facet. Both edges are crossed there; one of the crossings
+/// was lost, the loop on the block's face stayed open, and all three operations were refused.
+///
+/// The part above z = 0 is the top, 10 x 10, `up` thick, its walls leaning out by 1 in `down`.
+#[test]
+fn a_block_cuts_a_faceted_body_where_a_facets_line_ends_beside_two_of_its_edges() {
+    use crate::boolean::{boolean, BooleanOp};
+    rig_fixes();
+    let cut = &[[6.0, 5.4], [5.8, 5.85], [5.4, 6.0]];
+    for (up, down) in [
+        (1.3e-5, 20.0),
+        (2e-5, 10.0),
+        (3e-5, 24.0),
+        (5e-5, 20.0),
+        (1e-4, 10.0),
+        (1e-4, 24.0),
+    ] {
+        let (points, triangles) = frustum_with_a_fan(cut, up, down);
+        let made = crate::mesh_fit::reconstruct_mesh(&points, &triangles, 0.05).unwrap();
+        assert_eq!(made.kind, crate::mesh_fit::ReconstructionKind::Faceted);
+        let (body, _) = Body::from_record(&made.body, true).unwrap();
+        let above = 100.0 * up + 20.0 * up * up / down;
+        let below = mesh_volume_beside(&points, &triangles, 1.0, false) - above;
+        // The body has a bottom with six corners, a top with four and six walls, two of them the
+        // narrow facets, and an edge down to each corner of the bottom. Below z = 0 the walls
+        // stay and the cut takes the top's place. Its corners beside (5, 5) are nearer one
+        // another than the tolerance and are one, so it has four: 8 faces, 6 + 4 + 6 edges and 10
+        // corners. Above, the narrow facets go, as they do where a plane splits the body: a box's
+        // 6 faces, 12 edges and 8 corners. In the union the block adds its 6 faces, 12 edges and
+        // 8 corners, and the cut is a hole in its bottom.
+        for (op, holds, counts) in [
+            (BooleanOp::Subtract, below, [8, 16, 10]),
+            (BooleanOp::Intersect, above, [6, 12, 8]),
+            (BooleanOp::Union, below + 500_000.0, [13, 28, 18]),
+        ] {
+            let case = format!("{op:?}, {up:e} up, {down} down");
+            let block = make_box([-50.0, -50.0, 0.0], [100.0, 100.0, 50.0]).unwrap();
+            let made = boolean(body.copy().unwrap(), block, op)
+                .unwrap_or_else(|e| panic!("{case}: {e}"))
+                .unwrap_or_else(|| panic!("{case}: nothing left"));
+            valid(&case, &made);
+            let got = volume(&made);
+            assert!(
+                (got - holds).abs() < 1e-8 + 1e-11 * holds,
+                "{case}: {got} for {holds}"
+            );
+            assert_eq!(made.counts().unwrap(), counts, "{case}");
+            assert_eq!(made.solid_count().unwrap(), 1, "{case}");
+        }
+    }
+}
+
 /// tangency-labs/solidcraft#35235: a cylinder exactly tangent to a box's top face cuts the box
 /// all the way through into one closed solid below and two closed wedges above that kiss along
 /// the tangent line (y = 0, z = 7). `split_body` and `split_body_by_sheet` must keep the cut

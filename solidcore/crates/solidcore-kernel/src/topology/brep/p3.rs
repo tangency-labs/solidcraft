@@ -5267,6 +5267,9 @@ pub(crate) fn collapse_certified_two_edge_faces_among(
 pub fn collapse_proved_coincident_two_edge_faces(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
     let faces = p1::faces(b, None)?;
     let mut collapsed = false;
+    // what the check says of `b` as it stands, once it was asked: the check after one collapse is
+    // the one before the next (tangency-labs/solidcore#3700: seven such faces in one part)
+    let mut known = None;
     for f in faces {
         k.check_cancelled(OP)?;
         if b.face(f).is_err() {
@@ -5343,10 +5346,15 @@ pub fn collapse_proved_coincident_two_edge_faces(k: &mut Kernel, b: &mut Brep) -
             continue;
         }
         let was_closed = p2::is_manifold_solid(b)?;
-        let before = sliver_check_state(k, b)?;
+        let before = match known.take() {
+            Some(state) => state,
+            None => sliver_check_state(k, b)?,
+        };
         let Ok(saved) = b.snapshot() else {
+            known = Some(before);
             continue;
         };
+        let mut after = None;
         let attempt = (|| -> Result<bool> {
             let edited = edit_brep(k, b, |k, b, scope| {
                 if reversed {
@@ -5382,9 +5390,10 @@ pub fn collapse_proved_coincident_two_edge_faces(k: &mut Kernel, b: &mut Brep) -
             if tol::gap_past_bound(b.edge(keep)?.tolerance / 2.0, bound) {
                 return Ok(false);
             }
-            if let Some((before_ptrs, ref before_counts)) = before {
-                if let Some((after_ptrs, after_counts)) = sliver_check_state(k, b)? {
-                    if (before_ptrs && !after_ptrs)
+            if let Some((before_ptrs, before_counts)) = &before {
+                let state = sliver_check_state(k, b)?;
+                if let Some((after_ptrs, after_counts)) = &state {
+                    if (*before_ptrs && !after_ptrs)
                         || after_counts
                             .iter()
                             .any(|(key, &n)| n > before_counts.get(key).copied().unwrap_or(0))
@@ -5392,16 +5401,23 @@ pub fn collapse_proved_coincident_two_edge_faces(k: &mut Kernel, b: &mut Brep) -
                         return Ok(false);
                     }
                 }
+                after = Some(state);
             }
             Ok(true)
         })();
         match attempt {
-            Ok(true) => collapsed = true,
+            Ok(true) => {
+                collapsed = true;
+                known = after;
+            }
             Err(e) if e.is_unported_or_cancelled() => {
                 b.restore(saved);
                 return Err(e);
             }
-            Ok(false) | Err(_) => b.restore(saved),
+            Ok(false) | Err(_) => {
+                b.restore(saved);
+                known = Some(before);
+            }
         }
     }
     Ok(collapsed)

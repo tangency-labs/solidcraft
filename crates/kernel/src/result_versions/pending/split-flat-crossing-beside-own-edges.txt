@@ -1,0 +1,1 @@
+split: a split of a body with a flat face whose edges on the plane turn by a hair, as a converted mesh has is built without a second line beside them: some were refused, some had a sliver face there (solidcore#3700)
