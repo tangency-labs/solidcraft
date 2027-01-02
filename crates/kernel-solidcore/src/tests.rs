@@ -562,8 +562,8 @@ fn fillet_max_finds_the_largest_radius_that_works() {
 
 /// Two upright edges of a 40 x 30 x 20 block that share no face (#33882). R25 rounds each on its
 /// own: 24000 less (1 − π/4)·25² along 20, twice, 18634.95 mm³. R50 overflows both faces of each
-/// edge, and the two rounds meet past them: SMLib's result encloses no positive volume (turned
-/// inside out), which is refused as too large, never returned as a body.
+/// edge. Their cylinders intersect inside the block, so a constant-radius fillet must refuse
+/// them even though trimming the cylinders against each other would leave a solid lens.
 #[test]
 fn rounds_of_two_edges_that_would_turn_the_block_inside_out_are_refused() {
     let b = extrude(&Plane::XY, &[rect(40.0, 30.0)], 0.0, 20.0).unwrap().pop().unwrap();
@@ -574,6 +574,8 @@ fn rounds_of_two_edges_that_would_turn_the_block_inside_out_are_refused() {
     assert!((want - 18634.95).abs() < 0.005, "{want}");
     assert!(rel(measure(&fits).unwrap().volume, want) < 1e-6, "{}", measure(&fits).unwrap().volume);
     let e = fillet_removing(&b, &edges, 50.0, FilletTurn::Mitre).unwrap_err();
+    assert!(matches!(e, KernelError::TooLarge(_)), "{e}");
+    let e = crate::blend_smlib::fillet(&b, &edges, 50.0, FilletTurn::Mitre).unwrap_err();
     assert!(matches!(e, KernelError::TooLarge(_)), "{e}");
 }
 
@@ -608,6 +610,26 @@ fn rounds_of_opposite_edges_that_run_into_each_other_are_refused_with_the_larges
     assert!(largest <= limit + 1e-3 && largest > limit - 0.01, "{largest} vs {limit}");
 }
 
+/// The two edges of [`rounds_of_opposite_edges_that_run_into_each_other_are_refused_with_the_largest_that_fits`],
+/// with the two top edges at one of them picked too, on a block as high as the radius: those two
+/// rounds use up the upright edge exactly, so the fillet is tried in two steps, the opposite
+/// rounds one in each. From R = 38.956 they run into each other whatever step they are in.
+#[test]
+fn opposite_rounds_that_run_into_each_other_are_refused_beside_an_edge_used_up() {
+    for r in [39.0, 45.0] {
+        let b = extrude(&Plane::XY, &[rect(40.0, 30.0)], 0.0, r).unwrap().pop().unwrap();
+        let edges = [Vec3::new(40.0, 0.0, r / 2.0), Vec3::new(0.0, 30.0, r / 2.0), Vec3::new(20.0, 0.0, r), Vec3::new(40.0, 15.0, r)];
+        let whole = fillet_removing(&b, &edges, r, FilletTurn::Mitre);
+        let each = crate::blend::fillet_each_removing(&b, &edges, &[r; 4], FilletTurn::Mitre);
+        for (way, made) in [("one radius", whole), ("each its own", each)] {
+            match made {
+                Err(e) => assert!(e.to_string().contains("run into each other"), "R{r}, {way}: {e}"),
+                Ok((made, _)) => panic!("R{r}, {way}: built with {}", measure(&made).unwrap().volume),
+            }
+        }
+    }
+}
+
 /// [`rounds_of_opposite_edges_that_run_into_each_other_are_refused_with_the_largest_that_fits`]
 /// on a 60 x 20 x 20 block, whose limit is where 4R² − 280R + 4000 = 0, R = 50: there the two
 /// rounds just meet on the faces y = 0 and y = 20, and they still build. On a 30 x 30 block the
@@ -634,7 +656,8 @@ fn rounds_of_opposite_edges_that_just_meet_are_built() {
 
 /// Whether a blend is turned inside out is decided by a cheap volume where that is clear, and by a
 /// measure only where it isn't. #33882's block again: with R25 the cheap test passes, so the
-/// result comes back unmeasured; SMLib's own result with R50 (volume below zero) never passes it.
+/// result comes back unmeasured. Turning every face of that same fillet over negates the
+/// signed volume, so it must fail the cheap test and be refused as inside out.
 /// Nor does a box of 100 with walls of 0.1, 0.6 % of its box, though it does enclose volume: its
 /// fillet is measured and accepted.
 #[test]
@@ -645,8 +668,11 @@ fn only_a_blend_that_does_not_clearly_enclose_volume_is_measured() {
     let fits = fillet(&block, &edges, 25.0).unwrap();
     assert!(crate::blend::clearly_encloses_volume(&fits));
     assert!(!measured(&fits));
-    let inverted = crate::blend_smlib::fillet(&block, &edges, 50.0, FilletTurn::Mitre).unwrap();
+    let flipped = (0..fits.face_count()).map(|f| (f, true)).collect::<Vec<_>>();
+    let inverted = crate::surfaces::taken(&fits, fits.record(), &flipped).unwrap();
     assert!(!crate::blend::clearly_encloses_volume(&inverted));
+    let e = crate::blend::closed(&block, inverted).unwrap_err();
+    assert!(matches!(e, KernelError::TooLarge(ref why) if why.contains("turn it inside out")), "{e}");
 
     let outer = box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 100.0)).unwrap();
     let inner = box_solid(Vec3::new(0.1, 0.1, 0.1), Vec3::new(99.9, 99.9, 99.9)).unwrap();
@@ -857,6 +883,20 @@ fn a_reduced_fillet_with_another_kernels_rounds_keeps_to_its_tries_and_its_cance
     assert!(rounds <= 44, "{rounds}");
     let own = fillet_max_each(&body, &edges, 3.5, FilletTurn::Mitre, None).unwrap().unwrap().1;
     assert!(rel(measure(&made).unwrap().volume, measure(&own).unwrap().volume) < 1e-9);
+    // Stopped while the last round of all is refused, with no try left after it and with one.
+    for left in [1, 2] {
+        let stop = Arc::new(After(rounds, built.clone()));
+        let (found, stopped_at) = crate::watch::watching(stop, || search(&body, &edges, 3.5, rounds + left, false));
+        assert!(matches!(&found, Err(e) if e.to_string().contains("cancelled")), "a stop, not a radius that isn't there");
+        assert_eq!(stopped_at, rounds);
+    }
+    // The same while the first group's own round is refused, the last one allowed (one more is kept
+    // for the round of all) and not the last.
+    for most in [2, 3] {
+        let (found, stopped_at) = crate::watch::watching(Arc::new(After(1, built.clone())), || search(&body, &edges, 3.5, most, true));
+        assert!(matches!(&found, Err(e) if e.to_string().contains("cancelled")), "a stop, with {most} allowed");
+        assert_eq!(stopped_at, 1);
+    }
     let (found, rounds) = search(&body, &edges, 3.5, 44, false);
     assert_eq!(radii(found), Some(vec![3.0; 5]));
     assert!(rounds <= 44, "{rounds}");
@@ -1122,6 +1162,49 @@ fn tapered_extrude_of_lines_and_arcs() {
     let m = measure(&b).unwrap();
     assert!(rel(m.volume, v) < 1e-6, "quarter disc: {} vs {v}", m.volume);
     assert_eq!(m.merged.faces, 5, "quarter disc: bottom, top, two flat walls and the cone");
+}
+
+/// #23836: a slot whose round end is two quarter circles that miss each other by a hair, as the
+/// sketch takes them for one corner, extruded straight and tapered, as the outline and as a hole
+/// in a plate: the solid of the slot without the gap. The taper was refused from a gap of 1e-6 mm
+/// ("invalid argument for SMLib"), the straight extrusion from 1e-5 mm ("not a closed solid").
+#[test]
+fn extrudes_of_arcs_that_miss_each_other_by_a_hair() {
+    let (r, l, h) = (5.0, 20.0, 3.0);
+    // The second quarter starts `gap` from the first one's end; the line after it meets its end.
+    let slot = |gap: f64| {
+        let c = Vec2::new(l, 0.0) + Vec2::new(0.6, 0.8) * gap;
+        Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(0.0, -r), b: Vec2::new(l, -r) },
+                Seg2::Arc { center: Vec2::new(l, 0.0), radius: r, start: -PI / 2.0, sweep: PI / 2.0 },
+                Seg2::Arc { center: c, radius: r, start: 0.0, sweep: PI / 2.0 },
+                Seg2::Line { a: c + Vec2::new(0.0, r), b: Vec2::new(0.0, r) },
+                Seg2::Line { a: Vec2::new(0.0, r), b: Vec2::new(0.0, -r) },
+            ],
+        }
+    };
+    let plate = Loop2::polygon(&[Vec2::new(-10.0, -15.0), Vec2::new(35.0, -15.0), Vec2::new(35.0, 15.0), Vec2::new(-10.0, 15.0)]);
+    let volume = |region: &Region2, taper: f64| {
+        let made = if taper == 0.0 {
+            extrude(&Plane::XY, std::slice::from_ref(region), 0.0, h).map(|v| v.into_iter().next().unwrap())
+        } else {
+            extrude_tapered(&Plane::XY, region, h, 1.0, taper, crate::DraftCorner::default())
+        };
+        made.map(|b| measure(&b).unwrap().volume).unwrap_or_else(|e| panic!("taper {taper}: {e}"))
+    };
+    for taper in [0.0, -0.1, 0.1] {
+        for hole in [false, true] {
+            let region = |gap: f64| {
+                if hole { Region2 { outer: plate.clone(), holes: vec![slot(gap).reversed()] } } else { Region2 { outer: slot(gap), holes: vec![] } }
+            };
+            let exact = volume(&region(0.0), taper);
+            for gap in [5e-7, 2.5e-6, 1.1e-5, 9e-5, 2.4e-4] {
+                let v = volume(&region(gap), taper);
+                assert!((v - exact).abs() < 40.0 * h * gap, "taper {taper}, hole {hole}, gap {gap}: {v} vs {exact}");
+            }
+        }
+    }
 }
 
 /// A circle with a lobe on each side (four arcs of three circles, meeting at corners: the outline of
@@ -3892,6 +3975,104 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
     }
 }
 
+/// Issue #38044: the disc of #23570 along the top wall of a groove a hair narrower than it, 2e-6
+/// on each side, so within the tolerance of it. The disc's wall was lost against the groove's
+/// walls, the top face inside the disc was kept, and the sector came back unchanged as success.
+///
+/// By hand: the sector from radius 8 to 12 and 2 high is `(144 - 64) π / 6 * 2`, the groove takes
+/// its section 2 x 1 at radius 10 through `π / 3`, which leaves `20 π`. The disc's section square
+/// to the axis, `π` in area, rises `lead / 6` over the sector, and the half of it above the top
+/// wall takes `π lead / 12`; what it takes of the side walls, 2e-6 deep, is below the bound here.
+/// The other disc, radius 0.75 along the middle of the groove, lies wholly in the groove and takes
+/// nothing.
+#[test]
+fn a_screwed_disc_a_hair_wider_than_its_groove_cuts_its_end_or_is_refused() {
+    let (a0, turns, off) = ((-140f64).to_radians(), 280.0 / 360.0, 2e-6);
+    let turned = |v: Vec3| Vec3::new(a0.det_cos() * v.x - a0.det_sin() * v.y, a0.det_sin() * v.x + a0.det_cos() * v.y, v.z);
+    let rect = |x0: f64, x1: f64, y0: f64, y1: f64| Region2 {
+        outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
+        holes: Vec::new(),
+    };
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let sector = revolve(&xz, &[rect(8.0, 12.0, -1.0, 1.0)], Vec2::ZERO, Vec2::new(0.0, 1.0), PI / 3.0).unwrap().pop().unwrap();
+    for lead in [0.75, 0.9] {
+        let lift = lead * a0 / (2.0 * PI);
+        let section = Plane { origin: Vec3::new(0.0, 0.0, lift), x: turned(Vec3::X), y: Vec3::Z };
+        let groove = sweep_helix(&section, &rect(9.0 + off, 11.0 - off, -0.5, 0.5), Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
+        let grooved = boolean(&sector, &groove, BoolOp::Cut).unwrap().unwrap();
+        assert!(rel(measure(&grooved).unwrap().volume, 20.0 * PI) < 5e-5, "lead {lead}");
+        let disc_at = |height: f64, radius: f64| {
+            let at = Plane { origin: Vec3::new(0.0, 0.0, height + lift), x: turned(Vec3::X), y: turned(Vec3::Y) };
+            let disc = Region2 { outer: Loop2::circle(Vec2::new(10.0, 0.0), radius), holes: Vec::new() };
+            sweep_helix(&at, &disc, Vec3::ZERO, Vec3::Z, lead, turns).unwrap()
+        };
+        // a refusal is an answer here; a body must have the disc's half taken out of it
+        if let Ok(cut) = boolean(&grooved, &disc_at(0.5, 1.0), BoolOp::Cut) {
+            let got = cut.map(|b| measure(&b).unwrap().volume);
+            let want = 20.0 * PI - PI * lead / 12.0;
+            assert!(got.is_some_and(|v| rel(v, want) < 1e-4), "lead {lead}: {got:?}, want {want}");
+        }
+        let missed = boolean(&grooved, &disc_at(0.0, 0.75), BoolOp::Cut).unwrap().unwrap();
+        assert!(rel(measure(&missed).unwrap().volume, 20.0 * PI) < 5e-5, "lead {lead}");
+    }
+}
+
+/// Issue #38044: right cuts of the same family stay built. A screwed disc along the top wall of a
+/// screwed groove, narrower than the groove by 1e-5 and by 1e-7 on each side, so its wall runs
+/// along the groove's walls.
+///
+/// By hand: a 60° sector of radius `ri` to `ro` and half height `hh`, less a groove of radius
+/// `gi` to `go` and half height `h` that runs through it, holds
+/// `π / 6 ((ro² - ri²) 2 hh - (go² - gi²) 2 h)`. In the screw's own coordinates the disc is
+/// centred on the groove's top wall, so its half above that wall is taken. At radius `r` it rises
+/// `pitch / 2π` times its angle there, and the integral of that angle times `r` over the radius
+/// is half the disc's area, so the sector loses `π/3 · pitch / 2π · π rho² / 2`, which is
+/// `π pitch rho² / 12`.
+#[test]
+fn a_screwed_disc_along_a_groove_wall_cuts_its_half_above_the_groove() {
+    let rect = |x0: f64, x1: f64, y0: f64, y1: f64| Region2 {
+        outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
+        holes: Vec::new(),
+    };
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    // sector [ri, ro, hh], start direction [x, y], groove [gi, go, h, height], disc
+    // [centre radius, rho, height], pitch, turns
+    for ([ri, ro, hh], [x, y], [gi, go, h, zg], [c, rho, zd], pitch, turns) in [
+        (
+            [2.997313881534504, 7.36876770906642, 1.298635443023604],
+            [-0.758878968916432, -0.6512316872944167],
+            [3.775987319836456, 5.476012680163544, 0.33090370668406166, -0.8071583452782691],
+            [4.626, 0.8500026801635442, -0.47625463859420747],
+            2.085,
+            0.768,
+        ),
+        (
+            [11.462671258159865, 16.60492834615828, 1.650370028179826],
+            [0.6325688521722475, -0.7745041299189342],
+            [12.59250221928192, 14.71349778071808, 0.4956520749500177, -0.45825087471270926],
+            [13.653, 1.0604976807180808, 0.037401100237308416],
+            3.25,
+            0.406,
+        ),
+    ] {
+        let sector = revolve(&xz, &[rect(ri, ro, -hh, hh)], Vec2::ZERO, Vec2::new(0.0, 1.0), PI / 3.0).unwrap().pop().unwrap();
+        let sector = crate::transform(&sector, Vec3::ZERO, Vec3::ZERO, Vec3::Z, PI / 6.0).unwrap();
+        let section = Plane { origin: Vec3::new(0.0, 0.0, zg), x: Vec3::new(x, y, 0.0), y: Vec3::Z };
+        let groove = sweep_helix(&section, &rect(gi, go, -h, h), Vec3::ZERO, Vec3::Z, pitch, turns).unwrap();
+        let grooved = boolean(&sector, &groove, BoolOp::Cut).unwrap().unwrap();
+        let before = PI / 6.0 * ((ro * ro - ri * ri) * 2.0 * hh - (go * go - gi * gi) * 2.0 * h);
+        assert!(rel(measure(&grooved).unwrap().volume, before) < 5e-5, "pitch {pitch}");
+
+        let at = Plane { origin: Vec3::new(0.0, 0.0, zd), x: Vec3::new(x, y, 0.0), y: Vec3::new(-y, x, 0.0) };
+        let disc = Region2 { outer: Loop2::circle(Vec2::new(c, 0.0), rho), holes: Vec::new() };
+        let tool = sweep_helix(&at, &disc, Vec3::ZERO, Vec3::Z, pitch, turns).unwrap();
+        let cut = boolean(&grooved, &tool, BoolOp::Cut).unwrap().unwrap();
+        let want = before - PI * pitch * rho * rho / 12.0;
+        let got = measure(&cut).unwrap().volume;
+        assert!(rel(got, want) < 1e-4, "pitch {pitch}: {got}, want {want}");
+    }
+}
+
 /// Issue #38141: a disc ramped along the floor or roof of a screwed groove, 1e-5 wider than the
 /// groove, takes the half of its sweep that lies in the sector's material: `pi r^2` times half its
 /// rise over the sector's angle. The part came back uncut, with no error. The disc's width past
@@ -5368,6 +5549,68 @@ fn released_kernel_forms_are_made_again_from_the_record() {
     drop(drilled);
     assert!(forms.gone());
     forms.release();
+}
+
+/// #38997: a boolean is looked at for another try on the found cylinders only where a body was read
+/// on a written cylinder off the found one, as 100 m out. A look is a full check and makes the
+/// result's form, so an ordinary cut near the origin is to have none, with its bodies' forms kept
+/// or not. The cut takes 5 x 10 x 5 out of a drilled block, clear of the hole.
+#[test]
+fn only_a_boolean_on_a_far_written_cylinder_is_looked_at_for_another_try() {
+    use crate::smlib_boolean::{boolean_as_read, cylinders_found};
+    for (at, looks) in [(Vec3::ZERO, 0), (Vec3::new(100_009.999_98, -200_000.0, 50_000.0), 1)] {
+        let block = box_solid(at, at + Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let hole = cylinder(at + Vec3::new(20.0, 15.0, -5.0), Vec3::Z, 5.0, 30.0).unwrap();
+        let drilled = boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap();
+        let slot = box_solid(at + Vec3::new(5.0, 10.0, 5.0), at + Vec3::new(10.0, 20.0, 15.0)).unwrap();
+        for kept in [false, true] {
+            drilled.release_kernel_form();
+            if kept {
+                drilled.smlib().unwrap();
+            }
+            let asked = std::cell::Cell::new(0);
+            let made = cylinders_found(
+                &[&drilled, &slot],
+                || boolean_as_read(&drilled, &slot, BoolOp::Cut, None),
+                |r| {
+                    asked.set(asked.get() + 1);
+                    r.is_ok()
+                },
+            );
+            assert_eq!(asked.get(), looks, "at {at:?}, form kept: {kept}");
+            assert_eq!(drilled.holds_kernel_form(), kept, "at {at:?}: the question makes no form");
+            let (volume, exact) = (made.unwrap().unwrap().measured_volume().unwrap(), 12_000.0 - 250.0 * std::f64::consts::PI - 250.0);
+            assert!((volume - exact).abs() < 1e-6 * exact, "at {at:?}: {volume} against {exact}");
+        }
+    }
+}
+
+/// #38997: a first try made before the search for another on the found cylinders still starts it where
+/// that try read a body on a written cylinder, though the search reads none itself and no form is kept.
+#[test]
+fn a_try_made_before_says_that_it_read_a_written_cylinder() {
+    use crate::smlib_boolean::{boolean_as_read, cylinders_found, tried_before};
+    for (at, looks) in [(Vec3::ZERO, 0), (Vec3::new(100_009.999_98, -200_000.0, 50_000.0), 1)] {
+        let block = box_solid(at, at + Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let hole = cylinder(at + Vec3::new(20.0, 15.0, -5.0), Vec3::Z, 5.0, 30.0).unwrap();
+        let drilled = boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap();
+        let slot = box_solid(at + Vec3::new(5.0, 10.0, 5.0), at + Vec3::new(10.0, 20.0, 15.0)).unwrap();
+        drilled.release_kernel_form();
+        let cut = || boolean_as_read(&drilled, &slot, BoolOp::Cut, None);
+        let mut before = Some(solidcore_ops::session::noting_written_cylinders(cut));
+        assert!(!drilled.holds_kernel_form(), "at {at:?}: no form is kept to be asked instead");
+        let asked = std::cell::Cell::new(0);
+        let made = cylinders_found(
+            &[&drilled, &slot],
+            || tried_before(&mut before).unwrap_or_else(cut),
+            |r| {
+                asked.set(asked.get() + 1);
+                r.is_ok()
+            },
+        );
+        assert!(made.is_ok() && before.is_none(), "at {at:?}");
+        assert_eq!(asked.get(), looks, "at {at:?}");
+    }
 }
 
 /// #881: a pleated band lofted to a nearly flat one, both 18 vertices from (-26, 3), counter-

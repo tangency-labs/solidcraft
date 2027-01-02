@@ -10,7 +10,8 @@ struct U {
     acc_u: vec4<f32>,  // accessibility map axes (xyz, offset)
     acc_v: vec4<f32>,
     eye: vec4<f32>,    // eye position, w = 1 for perspective (0: orthographic, looking along -back)
-    ao: vec4<f32>,     // x: radius in world units (zero: disabled), y: samples per pixel
+    ao: vec4<f32>,     // x: radius in world units (zero: disabled), y: samples per pixel, z: viewport
+                       // pixels per drawn pixel (`screen_px`)
     // analysis colours (`theme::AnalysisColors`): draft positive, between, negative; reachable,
     // blocked; curvature flat, middle, tight; thickness clip below-min (black), above-max (white)
     ana_c: array<vec4<f32>, 10>,
@@ -88,13 +89,21 @@ fn sectioned() -> bool {
     return length(u.clip[0].xyz) > 0.5;
 }
 @group(0) @binding(0) var<uniform> u: U;
-// The scene's colours, 2048 entries to a row: an Rg32Uint texture rather than a storage buffer,
+// The scene's colours, 2048 entries to a row: an Rgba32Uint texture rather than a storage buffer,
 // so the viewport draws on WebGL2 (which has no storage buffers) as well. Each entry is the
-// colour's bytes, then 1 + the section hatch of the body it colours (0: the cap's own).
+// colour's bytes, then 1 + the section hatch of the body it colours (0: the cap's own), then
+// the bytes of the colour a section cuts that body in (0: the entry's own).
 @group(0) @binding(1) var pal: texture_2d<u32>;
 
 fn palette_entry(i: u32) -> vec2<u32> {
     return textureLoad(pal, vec2<i32>(i32(i & 2047u), i32(i >> 11u)), 0).xy;
+}
+
+/// The colour a section cuts what entry `i` (`e`) colours in, as `cap_color` reads it: the
+/// colour's three bytes, the top byte clear.
+fn cut_word(i: u32, e: vec2<u32>) -> u32 {
+    let cut = textureLoad(pal, vec2<i32>(i32(i & 2047u), i32(i >> 11u)), 0).z;
+    return select(cut, e.x, cut == 0u) & 0x00ffffffu;
 }
 
 // The rigid motions bodies are drawn moved by (`motions.rs`): three texels a slot, the rows of
@@ -148,7 +157,8 @@ fn turned_by(m: u32, n: vec3<f32>) -> vec3<f32> {
 
 // The palette's PBR materials (`Material` in view.rs): for palette row r, texel row 4r holds each
 // entry's linear base colour and a PBR flag, row 4r + 1 its metallic fraction, roughness and IOR,
-// row 4r + 2 a point on its turn axis (w 1 when it has one) and row 4r + 3 the axis's direction.
+// row 4r + 2 a point on its turn axis (w 1 when it has one) and row 4r + 3 the axis's direction
+// (w a cone's half-angle about it, 0 for none).
 @group(0) @binding(2) var pbr_materials: texture_2d<f32>;
 
 /// Where palette entry `i`'s first material texel is.
@@ -157,7 +167,8 @@ fn material_at(i: u32) -> vec2<u32> {
 }
 
 /// Palette entry `i`'s hatch word (`hatch`, under 256) with the entry's PBR finish packed above
-/// it: metallic in bits 8-15, roughness in 16-23, bit 24 set when the entry has one. An entry
+/// it: metallic in bits 8-15, roughness in 16-23, bit 24 set when the entry has one (bit 25 is
+/// `OUTLINE_FREE`). An entry
 /// past the material texture has none (a load out of range is not defined).
 fn finish_h(i: u32, hatch: u32) -> u32 {
     let at = material_at(i);
@@ -178,6 +189,25 @@ fn turn_of(i: u32) -> Turn {
     let at = material_at(i);
     if (at.y + 3u >= textureDimensions(pbr_materials).y) { return Turn(vec4<f32>(0.0), vec3<f32>(0.0)); }
     return Turn(textureLoad(pbr_materials, at + vec2<u32>(0u, 2u), 0), textureLoad(pbr_materials, at + vec2<u32>(0u, 3u), 0).xyz);
+}
+
+/// In a vertex's finish word (`TOut.h`): its face lies on a cone that nowhere turns away from the
+/// eye, so no outline is drawn on it.
+const OUTLINE_FREE: u32 = 0x2000000u;
+
+/// `OUTLINE_FREE` for palette entry `i` (moved by `m`) when it lies on a cone seen from nearer its
+/// axis than its side is, from either end: all of the cone's side then faces the eye, or all of it
+/// faces away. The outline's guess from one pixel (`solid_shaded`) can't know that: behind a blunt
+/// tip the lean changes fast, then levels out before the side turns away.
+fn outline_free(i: u32, m: u32) -> u32 {
+    let at = material_at(i);
+    if (at.y + 3u >= textureDimensions(pbr_materials).y) { return 0u; }
+    let cone = textureLoad(pbr_materials, at + vec2<u32>(0u, 3u), 0);
+    let a = turned_by(m, cone.xyz);
+    let len2 = dot(a, a);
+    if (cone.w <= 0.0 || len2 < 1e-12) { return 0u; }
+    let along = abs(dot(a, normalize(u.back.xyz))) / sqrt(len2);
+    return select(0u, OUTLINE_FREE, along > cos(cone.w));
 }
 
 /// A palette entry's colour bytes as byte/255 (the old Unorm8x4 conversion, bit for bit).
@@ -215,6 +245,9 @@ struct TOut {
     // sphere about it; 0 for every vertex shader that gives none), and its direction.
     @location(6) @interpolate(flat) turn_at: vec4<f32>,
     @location(7) @interpolate(flat) turn_along: vec3<f32>,
+    // The colour a section cuts the body in (`cut_word`), with `HOVER_FLAG` over it for a
+    // placement of a hovered body.
+    @location(8) @interpolate(flat) cut: u32,
 };
 
 /// A built triangle's vertex: its value word is an f32's bits, or all ones for none
@@ -243,11 +276,12 @@ fn tri_vertex(local: vec3<f32>, n: vec3<f32>, c: u32) -> TOut {
     o.pos = face_pushed(u.vp * vec4<f32>(p, 1.0));
     o.n = turned_by(m, n);
     o.c = unpack_color(e.x);
-    o.h = finish_h(c, e.y & 255u);
+    o.h = finish_h(c, e.y & 255u) | outline_free(c, m);
     o.wp = p;
     let t = turn_of(c);
     o.turn_at = vec4<f32>(placed_by(m, t.at.xyz), t.at.w);
     o.turn_along = turned_by(m, t.along);
+    o.cut = cut_word(c, e);
     return o;
 }
 
@@ -288,6 +322,7 @@ fn vs_tri_inst(
     o.n = turned_by(m, pn);
     o.c = placement_color(word, e);
     o.h = finish_h(c, e.y & 255u);
+    o.cut = cut_word(c, e) | (word & HOVER_FLAG);
     o.wp = wp;
     // shortcut: no turn axis (a copy's brushing picks a world axis), since the palette's axis is
     // in the first copy's frame; move it from the definition's frame if copies of turned metal
@@ -306,6 +341,7 @@ struct FOut {
     @location(0) rp: vec3<f32>,
     @location(1) c: vec4<f32>,
     @location(2) @interpolate(flat) h: u32,
+    @location(3) @interpolate(flat) cut: u32,
 };
 
 @vertex
@@ -326,6 +362,7 @@ fn vs_tri_inst_flat(
     o.rp = wp - u.eye.xyz;
     o.c = placement_color(word, e);
     o.h = finish_h(c, e.y & 255u);
+    o.cut = cut_word(c, e) | (word & HOVER_FLAG);
     return o;
 }
 
@@ -342,6 +379,7 @@ fn flat_fragment(i: FOut, front: bool) -> TOut {
     o.n = n;
     o.c = i.c;
     o.h = i.h;
+    o.cut = i.cut;
     o.wp = i.rp + u.eye.xyz;
     return o;
 }
@@ -541,12 +579,21 @@ fn cap_depth(wp: vec3<f32>, z: f32) -> f32 {
     return clamp(c.z / c.w, 0.0, z);
 }
 
+/// The fragment at `pos` in the viewport's own pixels, for patterns spaced on the screen: a frame
+/// drawn larger (Supersampling) or smaller and then scaled keeps their spacing.
+fn screen_px(pos: vec4<f32>) -> vec2<f32> {
+    return pos.xy * u.ao.z;
+}
+
 /// The cut face in its body's colour ("from component" colouring), tinted toward the cap colour
 /// so it reads as a cut, hatched at the angle of the plane it lies on; by part, toward the body's
 /// own hatch colour, a turned part's stripes a quarter turn round. With the hatch off (`u.cap.a`
-/// 0), plain in the body's own colour.
+/// 0), plain in the body's own colour. The body's, whatever colour the face drawn here has: which
+/// far face that is changes with the view.
 fn cap_color(i: TOut) -> vec4<f32> {
-    if (u.cap.a < 0.5) { return out_color(vec4<f32>(i.c.rgb, 1.0)); }
+    var body_rgb = unpack_color(i.cut).rgb;
+    if ((i.cut & HOVER_FLAG) != 0u) { body_rgb += u.tint.rgb; }
+    if (u.cap.a < 0.5) { return out_color(vec4<f32>(body_rgb, 1.0)); }
     var tint = u.cap.rgb;
     var s = u.plane_hatch[min(kept_span(i.wp).k, 5u)].xy;
     if ((i.h & 255u) > 0u) {
@@ -554,8 +601,8 @@ fn cap_color(i: TOut) -> vec4<f32> {
         tint = u.hatch[min(k >> 1u, 2u)].rgb;
         if ((k & 1u) == 1u) { s = vec2<f32>(-s.y, s.x); }
     }
-    let base = mix(i.c.rgb, tint, 0.35);
-    let h = fract(dot(i.pos.xy, s));
+    let base = mix(body_rgb, tint, 0.35);
+    let h = fract(dot(screen_px(i.pos), s));
     return out_color(vec4<f32>(select(base, base * 0.6, h < 0.22), 1.0));
 }
 
@@ -656,7 +703,7 @@ fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
     }
     // Silhouettes (styles with edges): where a curved surface turns away from the eye, a line
     // about 1.5 px wide, on the visible surface only (depth-correct).
-    if (u.screen.w > 0.5 && length(i.n) > 0.5 && fw > 1e-6) {
+    if (u.screen.w > 0.5 && length(i.n) > 0.5 && fw > 1e-6 && (i.h & OUTLINE_FREE) == 0u) {
         let a = 1.0 - smoothstep(fw * 0.8, fw * 2.0, abs(ndv));
         return vec4<f32>(mix(c.rgb, out_color(vec4<f32>(0.07, 0.08, 0.10, 1.0)).rgb, a * select(1.0, STUDIO_SILHOUETTE, in_studio())), c.a);
     }
@@ -990,7 +1037,8 @@ fn ramp(t: f32) -> vec3<f32> {
 /// section cap's 45 degree hatch over it, so colour is not the only cue.
 fn stripe(i: TOut, c: vec3<f32>) -> vec3<f32> {
     if (u.ana_f.x < 0.5) { return c; }
-    let h = fract((i.pos.x + i.pos.y) / 9.0);
+    let p = screen_px(i.pos);
+    let h = fract((p.x + p.y) / 9.0);
     return select(c, c * 0.6, h < 0.22);
 }
 
@@ -998,7 +1046,8 @@ fn stripe(i: TOut, c: vec3<f32>) -> vec3<f32> {
 /// light lines on black) for below `min`, and `dir = -1` (-45 deg, dark lines on white) for above
 /// `max`. Mixing toward `contrast` keeps lines visible on pure black and pure white alike.
 fn clip_hatch(i: TOut, base: vec3<f32>, contrast: vec3<f32>, dir: f32) -> vec3<f32> {
-    let h = fract((i.pos.x + dir * i.pos.y) / 9.0);
+    let p = screen_px(i.pos);
+    let h = fract((p.x + dir * p.y) / 9.0);
     return select(base, mix(base, contrast, 0.55), h < 0.22);
 }
 
@@ -1162,6 +1211,26 @@ const STUDIO_MIPS: f32 = 6.0;
 /// Where the direction `d` (in the studio's frame, y up) lands on its equirectangular maps.
 fn studio_uv(d: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(0.5 + atan2(d.x, -d.z) / 6.283185307179586, acos(clamp(d.y, -1.0, 1.0)) / 3.141592653589793);
+}
+
+/// The light a studio map holds along `d`. Its first and last rows lie half a texel from the poles,
+/// and nearer than that the sampler holds them, so the light would depend on the longitude alone and
+/// fan out from the pole (#40301). There it goes on across the pole, into the same row at the
+/// opposite longitude: half of each at the pole, none of it from half a texel on. The classic look
+/// keeps its light as it was.
+fn studio_light(map: texture_2d<f32>, d: vec3<f32>, lod: f32) -> vec3<f32> {
+    let at = studio_uv(d);
+    // The two mips the sampler mixes have texels of their own size, so each has a blend of its own:
+    // how far the nearer pole is in half texels of each, and what each takes from across it.
+    let mip = floor(lod);
+    let share = vec2<f32>(1.0 - (lod - mip), lod - mip);
+    let off = min(at.y, 1.0 - at.y) * 2.0 * f32(textureDimensions(map).y) * exp2(-mip) * vec2<f32>(1.0, 0.5);
+    let far = share * 0.5 * max(1.0 - off, vec2<f32>(0.0));
+    let across = far.x + far.y;
+    if (across <= 0.0 || classic()) { return textureSampleLevel(map, studio_s, at, lod).rgb; }
+    let here = textureSampleLevel(map, studio_s, at, mip + (share.y - far.y) / (1.0 - across)).rgb;
+    let opposite = textureSampleLevel(map, studio_s, at + vec2<f32>(0.5, 0.0), mip + far.y / across).rgb;
+    return mix(here, opposite, across);
 }
 
 /// Khronos PBR Neutral tone mapping (KhronosGroup/ToneMapping, PBR_Neutral): base colours come
@@ -1343,7 +1412,7 @@ fn brushing(p: vec3<f32>, n: vec3<f32>, metallic: f32, roughness: f32, turn_at: 
 /// light and, by Lagarde's approximation, the specular (Filament). Khronos PBR Neutral, then
 /// encoded as `lit_color` does.
 fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32> {
-    let pbr = (i.h >> 24u) != 0u;
+    let pbr = (i.h & 0x1000000u) != 0u;
     // Metal reflects by its colour and scatters nothing, so a dark one would lose what little light
     // it has: the darker the colour, the more it is paint.
     let own = srgb_decode(base.rgb);
@@ -1389,9 +1458,9 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
     let lod = roughness * (STUDIO_MIPS - 1.0);
     // Filament SpecularAO_Lagarde, whose roughness is a.
     let specular_ao = clamp(pow(nv + visibility, exp2(-16.0 * a - 1.0)) - 1.0 + visibility, 0.0, 1.0);
-    let specular = textureSampleLevel(studio_specular, studio_s, studio_uv(rl), lod).rgb * specular_ao;
+    let specular = studio_light(studio_specular, rl, lod) * specular_ao;
     let albedo = own * (1.0 + BRUSH_SHADE * brush.grain);
-    let diffuse = textureSampleLevel(studio_diffuse, studio_s, studio_uv(nl), 0.0).rgb * albedo * visibility;
+    let diffuse = studio_light(studio_diffuse, nl, 0.0) * albedo * visibility;
     // Khronos pbr.frag: a dielectric (F0 0.04, glTF's IOR 1.5) and a metal, mixed by metallic.
     let dielectric = mix(diffuse, specular, ibl_ggx_fresnel(nv, roughness, vec3<f32>(select(SATIN_F0, 0.04, pbr || old))));
     let metal = specular * ibl_ggx_fresnel(nv, roughness, albedo);
@@ -1430,7 +1499,7 @@ fn lit_color(i: TOut, visibility: f32, base: vec4<f32>, finish: bool) -> vec4<f3
     if (finish && finishes()) {
         // A face with a finish is shaded with it; a face without one keeps the plain shading
         // where only the faces with a finish are finished (a headless picture).
-        if (!only_finished() || (i.h >> 24u) != 0u) {
+        if (!only_finished() || (i.h & 0x1000000u) != 0u) {
             return finished(i, n, visibility, base);
         }
     }
@@ -1711,9 +1780,10 @@ struct IOut {
 fn vs_img(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) a: f32, @location(3) s: u32) -> IOut {
     var o: IOut;
     // On a face it shows over it: the face is pushed back (`FACE_BIAS`). Moved with its body and
-    // placed like its scene, as the face is (`placed_by`).
+    // placed like its scene, as the face is (`placed_by`). The projected ground shadow is pushed
+    // back further than the faces (`GROUND_BIAS`).
     let w = placed_by(placement_motion(s, vec2<u32>(0u)), p);
-    o.pos = u.vp * vec4<f32>(w, 1.0);
+    o.pos = face_pushed(u.vp * vec4<f32>(w, 1.0));
     o.uv = uv;
     o.a = a;
     o.wp = w;

@@ -119,7 +119,7 @@ fn pipes(exact: bool) -> (Kernel, Brep, Result<()>, Vec<FaceId>) {
         .filter(|&f| {
             matches!(
                 face::surface(&b, f).unwrap().map(Surface::kind),
-                Some(SurfaceKind::BSpline(_))
+                Some(SurfaceKind::BSpline(_) | SurfaceKind::ProceduralBlend(_))
             )
         })
         .collect();

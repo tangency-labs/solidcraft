@@ -285,9 +285,21 @@ pub fn base_evaluate_normal<S: SurfaceEvaluate + ?Sized>(
             return Ok(normal);
         }
 
-        // Check for sSu and sSv both being small
+        // Compare each slow tangent with the length limit over its own interval,
+        // keeping ordinary tangents unscaled so their unit vectors stay bit-exact.
         let mut l_u = su.length();
         let mut l_v = sv.length();
+        if l_u <= deriv_lim || l_v <= deriv_lim {
+            let span = surface.natural_uv_domain_with_nurb(k)?.size();
+            if l_u <= deriv_lim && span.x > 1.0 {
+                su *= span.x;
+                l_u = su.length();
+            }
+            if l_v <= deriv_lim && span.y > 1.0 {
+                sv *= span.y;
+                l_v = sv.length();
+            }
+        }
         if l_u > deriv_lim {
             su /= l_u;
             l_u = 1.0;

@@ -124,8 +124,13 @@ const BOX_EDIT: &str = "solid.box (edit)";
 
 /// The construction planes made of picks alone (`cmd::picked_plane`): their references are
 /// parsed and mapped as a whole, saved forms included, rather than key by key (#12022).
-const PICKED_PLANES: [&str; 4] =
-    ["construct.plane.axis_point", "construct.plane.two_edges", "construct.plane.three_points", "construct.plane.perpendicular"];
+const PICKED_PLANES: [&str; 5] = [
+    "construct.plane.axis_point",
+    "construct.plane.two_edges",
+    "construct.plane.three_points",
+    "construct.plane.best_fit",
+    "construct.plane.perpendicular",
+];
 
 /// The construction axes (`cmd::picked_axis`), every one of them made of picks alone: an Edit
 /// Feature of an axis maps its references as a whole, as the picked planes do (#28024).
@@ -165,6 +170,7 @@ pub(crate) const BODY_NAME_KEYS: &[&str] = &[
     "face_body",
     "ignore",
     "keep_body",
+    "more_bodies",
     "part",
     "participants",
     "path_body",
@@ -274,8 +280,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // Each of the two faces is kept on its own body, so it stays on it when a part moves (#37978).
         "surface.fillet" | "surface.chamfer" => &[("a", Picks), ("b", Picks)],
         // An extension grows its sheet in the sheet's own frame, as a trim cuts it (#32918): the
-        // edges go there, and what it runs up to is read from there (`K::UpTo`).
-        "surface.extend" => &[("edges", Picks), ("body", Body), ("up_to", UpTo)],
+        // edges go there, and what it runs up to is read from there (`K::UpTo`). A law strip's
+        // reference face goes with its edges.
+        "surface.extend" => &[("edges", Picks), ("face", Pick), ("body", Body), ("up_to", UpTo)],
         // A mirror keeps the placement its bodies were picked at (`cmd::features::placed_bodies`);
         // its plane is in the active component, where the copies go.
         "solid.mirror" => &[("plane", HerePlane)],
@@ -288,6 +295,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
             ("tool_faces", ToolPicks),
             ("bodies", Body),
             ("body", Body),
+            ("more_bodies", Body),
             ("keep_name_at", BodyPoint),
         ],
         "plastic.boss" | "plastic.snap_fit" | "plastic.rest" => {
@@ -355,6 +363,7 @@ pub(crate) fn picks_stay_world(id: &str) -> bool {
         id,
         "surface.offset"
             | "surface.sweep"
+            | "surface.thicken"
             | "surface.ruled"
             | "surface.match"
             | "surface.fair"
@@ -670,11 +679,15 @@ fn body_distance(b: &solidcraft_doc::ModelBody, p: Vec3) -> Option<f64> {
 struct Mapper<'a> {
     /// The session the body frames are read from (only when a pick needs them).
     s: &'a Session,
+    /// For an edit, the model its feature is made on: a later feature may have removed the body.
+    input: Option<&'a solidcraft_doc::ModelState>,
     /// The placed model the picks are on.
     world: &'a solidcraft_doc::ModelState,
     f: Frames,
     /// The frame of the command's first pick (its directions turn with it).
     first: Option<Mat>,
+    /// Whether `first` is the frame of the body the command names, with nothing picked before.
+    by_name: bool,
     changed: bool,
     /// Picks go into the sketch's frame (`Here`), not the frame of the body under them.
     here: bool,
@@ -1083,13 +1096,32 @@ impl Mapper<'_> {
     }
 
     /// The frame a limit point or plane goes into: that of the command's first pick, else of the
-    /// body the command names.
+    /// body the command names. The body shown by exactly that name comes first: in a part placed
+    /// twice, `Block` is the placement shown as `Block`, although another one can be listed before it.
     fn limit_frame(&mut self, body: Option<&str>) -> Option<Mat> {
         if self.first.is_none() {
-            let m = body.and_then(|b| self.f.bodies(self.s).iter().find(|(w, own, _)| w == b || own == b).map(|(.., m)| *m));
-            self.first = m;
+            let frames = self.f.bodies(self.s);
+            let named = |b: &str| frames.iter().find(|(w, ..)| w == b).or_else(|| frames.iter().find(|(_, own, _)| own == b));
+            self.first = body.and_then(named).map(|(.., m)| *m);
+            self.by_name = self.first.is_some();
         }
         self.first
+    }
+
+    /// The frame of body `body` (by its own name) in the placement being edited, its own or that of a
+    /// part inside it, where the command gives the body by name alone. A plane given by name is read in
+    /// that placement, so the body is taken there too: in a part placed twice, `Block` and `XY` belong
+    /// together whichever placement is active, although `Block` is also the name the first one is shown by.
+    fn active_body_frame(&self, body: Option<&str>) -> Option<Mat> {
+        if !self.by_name {
+            return None;
+        }
+        let body = body?;
+        let live = self.s.model.state();
+        let inside = self.s.active_path();
+        let mut frames = self.s.placed_document().body_frames_with_source(self.input.unwrap_or(&live));
+        frames.retain(|(_, own, _, path, _)| own == body && path.starts_with(&inside));
+        frames.iter().find(|(shown, ..)| shown == body).or_else(|| frames.first()).map(|(.., m)| *m)
     }
 
     /// A direction in `frame`'s local axes.
@@ -1127,7 +1159,8 @@ impl Mapper<'_> {
     /// A plane given by name, in the frame it is read in: a construction plane in its own
     /// component's frame, an origin plane in the active component's. Where that is not the
     /// frame of the command's bodies, the plane goes in as an explicit plane in that frame.
-    fn named_plane(&mut self, v: &Value, frame: Option<Mat>) -> Option<Value> {
+    /// `here` is that frame for a plane of the active component ([`Self::active_body_frame`]).
+    fn named_plane(&mut self, v: &Value, frame: Option<Mat>, here: Option<Mat>) -> Option<Value> {
         let name = match v {
             Value::String(n) => n.trim().to_string(),
             Value::Number(n) => n.to_string(),
@@ -1144,10 +1177,14 @@ impl Mapper<'_> {
             Ok(None) => self.s.doc.find_feature(&name),
             Err(_) => return None,
         };
-        let (source, plane) = match named {
+        let here = here.unwrap_or(target);
+        let (source, plane, target) = match named {
             Some(f) if is_plane(f) => {
-                let source =
-                    if f.component == self.s.active_component { self.f.active } else { self.s.placed_document().component_transform(f.component) };
+                let (source, target) = if f.component == self.s.active_component {
+                    (self.f.active, here)
+                } else {
+                    (self.s.placed_document().component_transform(f.component), target)
+                };
                 if alike(&source, &target) {
                     return None;
                 }
@@ -1157,7 +1194,7 @@ impl Mapper<'_> {
                     _ => None,
                 });
                 match found {
-                    Some(p) => (source, p),
+                    Some(p) => (source, p, target),
                     None => {
                         refuse(format!(
                             "plane `{name}` is not built yet, so it cannot be mapped into the frame of a placed part; use an explicit {{origin, normal}} plane"
@@ -1170,10 +1207,10 @@ impl Mapper<'_> {
             Some(_) => return None,
             None => match cad_values::Plane::named(&name) {
                 Some(p) => {
-                    if alike(&self.f.active, &target) {
+                    if alike(&self.f.active, &here) {
                         return None;
                     }
-                    (self.f.active, p)
+                    (self.f.active, p, here)
                 }
                 None => {
                     // A component origin plane key (`o:N/origin/XY`) names a plane of that
@@ -1184,7 +1221,7 @@ impl Mapper<'_> {
                     let datum = solidcraft_doc::construct::DatumRef::parse_key(&name);
                     // A name of no plane at all is the command's to refuse, as on any part.
                     match solidcraft_doc::construct::resolve_datum(&doc, &datum?) {
-                        Ok(solidcraft_doc::construct::ConstructGeom::Plane(p)) => (solidcraft_doc::IDENTITY, p),
+                        Ok(solidcraft_doc::construct::ConstructGeom::Plane(p)) => (solidcraft_doc::IDENTITY, p, target),
                         Ok(_) => return None,
                         Err(_) => {
                             refuse(format!(
@@ -1216,7 +1253,8 @@ impl Mapper<'_> {
             return None;
         }
         if matches!(v, Value::String(_) | Value::Number(_)) {
-            return self.named_plane(v, frame);
+            let here = self.active_body_frame(body);
+            return self.named_plane(v, frame, here);
         }
         let is_plane = v.as_object().is_some_and(|o| ["face", "origin", "normal", "x_dir", "y_dir"].iter().any(|k| o.contains_key(*k)));
         if !is_plane {
@@ -2030,6 +2068,11 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     // where nothing is placed (`map_local`).
     let axis_edit = id == "timeline.redefine"
         && matches!(params.get("command").and_then(Value::as_str), Some("solid.revolve" | "surface.revolve" | "solid.coil"));
+    // A split of several bodies maps each body's own call (`split_body`): their parts may be
+    // placed apart, and the tool goes into the frame of the body it splits.
+    if id == "solid.split_body" && params.get("more_bodies").and_then(Value::as_array).is_some_and(|more| !more.is_empty()) {
+        return Ok(None);
+    }
     let grouped_thread = grouped_thread_faces(id, params);
     let copying = id == "solid.move" && params.get("copy").and_then(Value::as_bool) == Some(true);
     let copy_edit = id == "timeline.redefine" && edited_copy_frames(s, params).is_some();
@@ -2463,6 +2506,17 @@ fn map_local_with_input(
         kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
         let solidcraft_doc::FeatureKind::ConstructionPlane { plane } = &kind else { return None };
         let mut out = params.clone();
+        // The one parameter that is a list. A scan point given back as saved is in the feature's
+        // frame already, unlike one picked now.
+        if let solidcraft_doc::PlaneRef::BestFit { points } = plane {
+            let given = params.get("points").and_then(Value::as_array)?;
+            let mapped = points.iter().zip(given).map(|(point, given)| {
+                let saved = given.get("type").is_some_and(|t| t == "cloud_point");
+                if saved { Some(given.clone()) } else { serde_json::to_value(point).ok() }
+            });
+            out["points"] = Value::Array(mapped.collect::<Option<_>>()?);
+            return Some(out);
+        }
         for (key, reference) in crate::cmd::picked_plane_refs(plane)?.1 {
             out[key] = serde_json::to_value(reference).ok()?;
         }
@@ -2562,8 +2616,18 @@ fn map_local_with_input(
     } else {
         None
     };
-    let mut m =
-        Mapper { s, world, f: command_frames, first, changed: id == TRANSFORM_FACE, here: false, design, face_captured_bodies: face_captures };
+    let mut m = Mapper {
+        s,
+        input,
+        world,
+        f: command_frames,
+        first,
+        by_name: false,
+        changed: id == TRANSFORM_FACE,
+        here: false,
+        design,
+        face_captured_bodies: face_captures,
+    };
     let body = obj.get("body").or_else(|| obj.get("face_body")).and_then(Value::as_str).map(str::to_string);
     // Parting Draft with no `body` drafts the only body there is, so its plane goes into that
     // body's frame too.
@@ -2704,6 +2768,17 @@ fn map_local_with_input(
     for pass in [true, false] {
         for (k, kind) in keys {
             let Some(v) = obj.get(*k) else { continue };
+            // A plane given without an origin passes through the world's (#45065). The mapping
+            // moves only what is given, so it is written out first.
+            let whole;
+            let v = if *kind == HerePlane && lacks_origin(v) {
+                let mut plane = v.clone();
+                plane["origin"] = pt(Vec3::ZERO);
+                whole = plane;
+                &whole
+            } else {
+                v
+            };
             // Exact face capture retains world coordinates and occurrence identity (#27739).
             if id == "canvas.insert" && *k == "plane" && v.get("face").is_some() {
                 continue;
@@ -2946,6 +3021,13 @@ fn map_local_with_input(
         }
     }
     m.changed.then_some(Value::Object(out))
+}
+
+/// Whether `v` is an explicit plane (`{x_dir, y_dir}` or `{normal}`) that leaves its origin out.
+fn lacks_origin(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| {
+        o.get("origin").is_none_or(Value::is_null) && !o.contains_key("face") && ["x_dir", "y_dir", "normal"].iter().any(|k| o.contains_key(*k))
+    })
 }
 
 /// The key under which `timeline.redefine`'s mapped params name the saved values to keep (`at`)

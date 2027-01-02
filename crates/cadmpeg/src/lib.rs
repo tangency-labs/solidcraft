@@ -32,7 +32,9 @@ mod export_physics;
 mod export_tests;
 mod export_textures;
 mod export_write;
+mod fcstd_lists;
 mod freecad_history;
+mod freecad_storeys;
 mod records;
 #[cfg(test)]
 mod tests;
@@ -84,6 +86,12 @@ pub struct DesignHistory {
     pub faces: usize,
     /// The note that the file's drawings do not come in, when it holds any.
     pub drawings_note: Option<String>,
+    /// The sketches FreeCAD does not show, by feature id. A file saved with a window says it with
+    /// its views: a sketch switched off itself, or in a body, part or assembly that is. A file saved
+    /// without one has only each object's own `Visibility`, which does not tell a sketch that was
+    /// switched off from one that was never shown: there, only a hidden sketch that another object
+    /// was built from is among them.
+    pub hidden_sketches: std::collections::HashSet<String>,
     /// The shapes the file stores for the states of its design, read when asked for.
     pub stored: StoredShapes,
 }
@@ -431,9 +439,9 @@ fn read_bodies(
     }
     let y_up = format == Format::Usd && decode::says_y_up(&ir);
     // A Rhino object's colour is often its layer's default (black), which is not how Rhino
-    // shades it; IGES's, OpenUSD's and Creo's colours are how the part looks. Where OpenUSD gives a
-    // B-rep a mesh to show it with, a B-rep that cannot be read comes in as that mesh.
-    let (colours, shown) = (matches!(format, Format::Iges | Format::Usd | Format::Creo), format == Format::Usd);
+    // shades it; the other formats' colours are how the part looks, black too. Where OpenUSD gives
+    // a B-rep a mesh to show it with, a B-rep that cannot be read comes in as that mesh.
+    let (colours, shown) = (format != Format::Rhino, format == Format::Usd);
     // The program that wrote the file, named as SolidCraft's own readers name it.
     let (records, warnings, refused) = records::records_of(
         name,

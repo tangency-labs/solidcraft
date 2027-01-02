@@ -1211,7 +1211,9 @@ fn roll_solver_surface(
 /// (each solved from the one before as its fallback guess), or `None` where one is not found
 /// or is not the ball of radii `offsets` there ([`is_ball_at`], each rail's contact read past
 /// its base's domain where `past_domain` says). With `walk` (a piece of an edge split at a
-/// tangent seam), each section is walked from the one before ([`section_walked`]).
+/// tangent seam), each section is walked from the one before ([`section_walked`]). With
+/// `wrap_fallback`, a station where [`SeamDomain::Extended`] finds no valid ball is retried with
+/// [`SeamDomain::Wrapped`].
 #[allow(clippy::too_many_arguments)]
 fn sections(
     k: &Kernel,
@@ -1222,46 +1224,55 @@ fn sections(
     curve: &Curve,
     ts: &[f64],
     walk: bool,
+    wrap_fallback: bool,
 ) -> Result<Option<Vec<TsectPnt>>> {
     let mut out: Vec<TsectPnt> = Vec::new();
     let mut previous_t: Option<f64> = None;
     for &t in ts {
         k.check_cancelled(OP)?;
-        // on the trace's domain, extended past a closed surface's seam, as on main: a proposal
-        // that fires and is not accepted after the trace is refused (`RailLeavesFace`), not
-        // left to the rollover recovery after the trace, and the acceptance
-        // ([`rail_within_face`]) refuses a rolled rail that comes within the gap of a face
-        // across its face's edges, as one does that ends on such a face; wrapped, the sections
-        // would propose rails rolled across a seam onto the rest of their surface, which the
-        // recovery builds on main. A piece of an edge split at a tangent seam walks from the
-        // section before ([`section_walked`]); every other round takes the solve as main does
-        let solved = if walk {
-            section_walked(
-                k,
-                target,
-                solver,
-                offsets,
-                curve,
-                t,
-                previous_t.zip(out.last()),
-            )?
-        } else {
-            ball_section_at(
-                k,
-                target,
-                solver,
-                curve,
-                t,
-                out.last(),
-                SeamDomain::Extended,
-            )?
-        };
-        let Some(section) = solved else {
-            return Ok(None);
-        };
-        if !is_ball_at(k, target, solver, offsets, past_domain, curve, t, &section)? {
-            return Ok(None);
+        // On the trace's domain, extended past a closed surface's seam first, as on main: a
+        // proposal that fires and is not accepted after the trace is refused (`RailLeavesFace`),
+        // not left to the rollover recovery after the trace, and the acceptance
+        // ([`rail_within_face`]) refuses a rolled rail that comes within the gap of a face across
+        // its face's edges; solving extended first also keeps Newton-Raphson from wrapping a trial
+        // step onto the far side of a closed cylinder when the true contact already lies inside the
+        // extended domain. Where only sharp-edge rollovers are probed (`wrap_fallback`), falling
+        // back to `SeamDomain::Wrapped` only when the extended solve finds no valid ball still
+        // finds contacts more than a tenth of a turn past a seam near the foot. A piece of an edge
+        // split at a tangent seam walks from the section before ([`section_walked`]); every other
+        // round takes the solve as main does.
+        let mut accepted = None;
+        for seam in [
+            Some(SeamDomain::Extended),
+            wrap_fallback.then_some(SeamDomain::Wrapped),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let solved = if walk {
+                section_walked(
+                    k,
+                    target,
+                    solver,
+                    offsets,
+                    curve,
+                    t,
+                    previous_t.zip(out.last()),
+                    seam,
+                )?
+            } else {
+                ball_section_at(k, target, solver, curve, t, out.last(), seam)?
+            };
+            if let Some(section) = solved {
+                if is_ball_at(k, target, solver, offsets, past_domain, curve, t, &section)? {
+                    accepted = Some(section);
+                    break;
+                }
+            }
         }
+        let Some(section) = accepted else {
+            return Ok(None);
+        };
         out.push(section);
         previous_t = Some(t);
     }
@@ -1285,6 +1296,7 @@ const WALK_HALVINGS: u32 = 4;
 ///
 /// # Errors
 /// Those of the solves and evaluations.
+#[allow(clippy::too_many_arguments)]
 fn section_walked(
     k: &Kernel,
     target: &mut Brep,
@@ -1293,16 +1305,9 @@ fn section_walked(
     curve: &Curve,
     t: f64,
     previous: Option<(f64, &TsectPnt)>,
+    seam: SeamDomain,
 ) -> Result<Option<TsectPnt>> {
-    let first = ball_section_at(
-        k,
-        target,
-        solver,
-        curve,
-        t,
-        previous.map(|(_, s)| s),
-        SeamDomain::Extended,
-    )?;
+    let first = ball_section_at(k, target, solver, curve, t, previous.map(|(_, s)| s), seam)?;
     let Some((t0, start)) = previous else {
         return Ok(first);
     };
@@ -1337,9 +1342,7 @@ fn section_walked(
     }
     // solved from the previous section's contacts alone: the solve from the edge's point
     // dropped on each face can converge on another ball in the same plane
-    if let Some(section) =
-        ball_section_from(k, target, solver, curve, t, start, SeamDomain::Extended)?
-    {
+    if let Some(section) = ball_section_from(k, target, solver, curve, t, start, seam)? {
         if near(k, solver, start, t0, &section, t)? {
             return Ok(Some(section));
         }
@@ -1351,9 +1354,7 @@ fn section_walked(
         let mut walked = true;
         for step in 1..=steps {
             let next_t = t0 + (t - t0) * f64::from(step) / f64::from(steps);
-            let Some(next) =
-                ball_section_from(k, target, solver, curve, next_t, &at, SeamDomain::Extended)?
-            else {
+            let Some(next) = ball_section_from(k, target, solver, curve, next_t, &at, seam)? else {
                 walked = false;
                 break;
             };
@@ -1477,7 +1478,8 @@ pub(super) fn contact_at(
 /// tolerance ([`face_within`]). At an end of its edge the round ends on the
 /// end face, which trims the rolled rail there; a face beyond turned from the face the round
 /// rolls off by up to that angle puts the end contact that far past its own end (a leg's
-/// strip and the loft beside it, a quarter of a degree apart, meeting the floor). The rail as
+/// strip and the loft beside it, a quarter of a degree apart, meeting the floor). So does an end
+/// face that does not stand across a curved edge (#17221). The rail as
 /// trimmed is proved on the face after the trace ([`rail_within_face`]).
 ///
 /// # Errors
@@ -2345,6 +2347,17 @@ enum LookFor {
     EdgeBesideRolled(usize),
 }
 
+impl LookFor {
+    /// Whether section solves may fall back to [`SeamDomain::Wrapped`] when [`SeamDomain::Extended`]
+    /// finds no valid ball: enabled when this probe only proposes sharp-edge rollovers (alone or
+    /// beside an already-decided closed-form seam rollover), so contacts more than a tenth of a turn
+    /// past a seam near the foot are still found without changing solves that succeed on the
+    /// extended domain.
+    fn allows_wrapped_seam_fallback(self) -> bool {
+        matches!(self, Self::EdgeOnly | Self::EdgeBesideRolled(_))
+    }
+}
+
 /// The sides of a round whose ball's contact lies off its face at every section, with each
 /// side's candidate edges to roll over.
 struct Sides {
@@ -2892,7 +2905,9 @@ fn sides_wholly_off(
         .each_ref()
         .map(|found| found.iter().any(|r| r.onto_edge));
     let over_smooth = candidates.iter().flatten().any(|r| !r.onto_edge);
-    if look == LookFor::EdgeOnly && k.fixes.fillet_trace_reaches_rails {
+    if matches!(look, LookFor::EdgeOnly | LookFor::EdgeBesideRolled(_))
+        && k.fixes.fillet_trace_reaches_rails
+    {
         let on: &mut Brep = if over_smooth {
             &mut *target
         } else {
@@ -2942,33 +2957,40 @@ fn sides_wholly_off(
                 }
             }
         }
-        // on the trace's domain, as in [`sections`]
+        // on the trace's domain, as in [`sections`]: solve on the extended domain first, and fall
+        // back to wrapping across a closed periodic seam only when extended finds no valid ball.
+        let wrap_fallback = look.allows_wrapped_seam_fallback();
         let section = loop {
-            let found = ball_section_at(
-                k,
-                on,
-                solver,
-                &curve,
-                t,
-                previous.as_ref(),
-                SeamDomain::Extended,
-            )?;
-            if let Some(found) = found {
-                if is_ball_at(k, on, solver, &inputs.offsets, past, &curve, t, &found)? {
-                    past_a_wall = past_a_wall
-                        || (past != boxed
-                            && !is_ball_at(
-                                k,
-                                on,
-                                solver,
-                                &inputs.offsets,
-                                boxed,
-                                &curve,
-                                t,
-                                &found,
-                            )?);
-                    break found;
+            let mut accepted = None;
+            for seam in [
+                Some(SeamDomain::Extended),
+                wrap_fallback.then_some(SeamDomain::Wrapped),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let found = ball_section_at(k, on, solver, &curve, t, previous.as_ref(), seam)?;
+                if let Some(found) = found {
+                    if is_ball_at(k, on, solver, &inputs.offsets, past, &curve, t, &found)? {
+                        past_a_wall = past_a_wall
+                            || (past != boxed
+                                && !is_ball_at(
+                                    k,
+                                    on,
+                                    solver,
+                                    &inputs.offsets,
+                                    boxed,
+                                    &curve,
+                                    t,
+                                    &found,
+                                )?);
+                        accepted = Some(found);
+                        break;
+                    }
                 }
+            }
+            if let Some(found) = accepted {
+                break found;
             }
             if !may_reach {
                 if inputs.seam_split && over_smooth {
@@ -3005,7 +3027,23 @@ fn sides_wholly_off(
                         candidates.get(rail).map_or(&[][..], Vec::as_slice),
                         uv,
                     )?;
-                let mut is_off = off(cl) || on_far_edge;
+                // (#41919) at an end, a contact on another sharp edge of the face that every section
+                // between the ends has off the face: a rib as high as the slot beside it ends level
+                // with the slot, where the contact lies on the slot's end edge. The ball rests on
+                // the rim there as it does all along
+                let on_sharp_edge = at_end
+                    && onto.get(rail) == Some(&true)
+                    && matches!(cl, PointClassType::Edge | PointClassType::Vertex)
+                    && end_on_sharp_edge(
+                        k,
+                        on,
+                        solver,
+                        inputs,
+                        rail,
+                        candidates.get(rail).map_or(&[][..], Vec::as_slice),
+                        section.uv_pos(side_of(rail)),
+                    )?;
+                let mut is_off = off(cl) || on_far_edge || on_sharp_edge;
                 // A contact that lands back on the same face on the far side of a slot still
                 // crosses the slot's sharp convex rim strictly before the contact (#41569).
                 if !is_off && onto.get(rail) == Some(&true) {
@@ -3234,6 +3272,40 @@ fn end_on_far_edge(
     Ok(false)
 }
 
+/// Whether the contact `uv` of the ball on rail `rail`, on its face's boundary at an end of the
+/// round's edge, lies on one of the sharp far edges of `candidates` that does not start at the
+/// round's own edge: on the face beyond it too, within the body's tolerance. A slot's end edge is
+/// one. A boss's own seam is none, and nor is the side edge the round itself ends at, so a plain
+/// foot asks for no further section (#41919).
+///
+/// # Errors
+/// Those of the topology queries, the evaluation and the distance bound.
+fn end_on_sharp_edge(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &SolverObject,
+    inputs: &Inputs,
+    rail: usize,
+    candidates: &[Rollover],
+    uv: Point2,
+) -> Result<bool> {
+    let Some(slot) = solver.base().surface(rail)? else {
+        return Ok(false);
+    };
+    let contact = slot.surface.surface.base_point_extending_for_call(k, uv)?;
+    let own = edge::vertices(target, inputs.edge, None)?;
+    for r in candidates.iter().filter(|r| r.onto_edge) {
+        let at_own_end = edge::vertices(target, r.edge, None)?
+            .iter()
+            .flatten()
+            .any(|v| own.iter().flatten().any(|o| o == v));
+        if !at_own_end && face_within(k, target, r.face, contact, target.tolerance())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether the faces beyond carry the ball rolled on them on the sides `rollovers` names, at
 /// every one of `sides`'s sections: solved with each such side's offset surface on its face
 /// beyond's surface (its sign following the normals across the edge), each such side's contact
@@ -3341,6 +3413,7 @@ fn back_on_face(
                 &sides.curve,
                 &sides.ts,
                 inputs.seam_split,
+                sides.look.allows_wrapped_seam_fallback(),
             )?,
         ) else {
             return Ok(BackOn::No);
@@ -3458,6 +3531,7 @@ fn reaches_over_an_edge(
             &sides.curve,
             &sides.ts,
             inputs.seam_split,
+            sides.look.allows_wrapped_seam_fallback(),
         )?
         else {
             return Ok(false);
@@ -3721,6 +3795,7 @@ fn carried_rolled(
         &sides.curve,
         &sides.ts,
         inputs.seam_split,
+        sides.look.allows_wrapped_seam_fallback(),
     )?
     else {
         return Ok(false);
@@ -3763,7 +3838,7 @@ fn carried_rolled(
     let edge_only = sides.look == LookFor::EdgeOnly;
     let ledge =
         one_edge && !edge_only && slight && rolls_off_coaxial_ledge(target, inputs, &rollovers)?;
-    let off_its_face = onto_one_edge && (edge_only || ledge);
+    let off_its_face = past_its_face || (onto_one_edge && ledge);
     let slight = slight
         && one_edge
         && !edge_only
@@ -3776,6 +3851,10 @@ fn carried_rolled(
         inputs.tangency
     };
     let last = rolled.len().saturating_sub(1);
+    // an end's contact may stand just past the face beyond where the round's edge bends (#17221):
+    // the section stands across the edge there, and the end face that trims the rail need not (a
+    // slot cut through a round post beside its middle)
+    let beside_at_ends = inputs.seam_split || edge_is_curved(k, target, inputs.edge)?;
     let mut jumps_sharp_all = [true; 2];
     let mut checked_jump = [false; 2];
     for (index, section) in rolled.iter().enumerate() {
@@ -3918,7 +3997,7 @@ fn carried_rolled(
                 continue;
             }
             if off(classify(k, target, rollover.face, uv, tolerance)?)
-                && !(inputs.seam_split && (index == 0 || index == last))
+                && !(beside_at_ends && (index == 0 || index == last))
                     .then(|| end_contact_beside(k, target, solver, inputs, rail, rollover.face, uv))
                     .transpose()?
                     .unwrap_or(false)
@@ -5389,7 +5468,8 @@ fn stub_on_inward_side(stub: &[RailPiece], ends: [Point3; 2], inward: Vec3, gap:
 /// explicitly terminate on `other` (an End face, Join seam neighbour, or Turn side face).
 /// A rail can touch the face it rolled off at a shared section of a split edge
 /// ([`seam_section_end`]) or at the seam of a transferred contact. For the latter
-/// the trimmed seam bounds the departure and the interior of the rail.
+/// the trimmed seam bounds the departure and the interior of the rail. A rail with neither end on
+/// `other` has to be clear of it over its whole length.
 ///
 /// # Errors
 /// Those of the topology lookups, evaluations, distance bounds and curve decomposition.
@@ -5466,7 +5546,9 @@ fn rail_clear_with_end_touches(
         Some(v) => touches(target, v, p_hi)?,
         None => false,
     };
-    if !touch_lo && !touch_hi {
+    // With no end near `other` the whole rail is bounded below: the caller's bound, over the box of
+    // `other`'s trims, can be too coarse for a rail that is clear of it.
+    if !touch_lo && !touch_hi && own {
         return Ok(false);
     }
     let lo_in = if touch_lo {

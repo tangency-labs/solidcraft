@@ -61,6 +61,8 @@ mod annotation_audit;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_coverage;
 pub(crate) mod annotation_mode;
+pub(crate) mod annotation_query;
+pub(crate) mod annotation_rebind;
 mod annotation_review;
 pub(crate) mod annotation_rules;
 mod annotation_sketch;
@@ -90,8 +92,10 @@ pub(crate) use clipboard_foreign::length_with_unit;
 pub(crate) use component::inertia_about::{AboutForm, about_form};
 pub use component::matrix::axis_angle as placement_axis_angle;
 pub(crate) use component::mirror::{MirrorAs, follow as follow_mirrors, mirror_as_form, mirror_symmetry_form};
+pub(crate) use selection::{follow_picks, shape_picks};
 pub(crate) mod component_clone;
 mod component_clone_assembly;
+mod component_select;
 mod construct;
 mod construct_auto;
 mod control_net;
@@ -131,6 +135,7 @@ mod drawing_template_import;
 mod drawing_ui;
 mod drawing_view;
 mod edge_profile;
+mod edge_rail;
 mod edit;
 pub use edit::convert_blend_refusal;
 pub use mesh::SECTION_STACK_END;
@@ -145,6 +150,7 @@ mod face;
 mod face_dxf;
 mod fastener_rationalize;
 mod features;
+pub(crate) use edge_rail::{centerline_of_edges, edges_as_curves};
 pub(crate) use features::with_welded;
 mod features_more;
 mod help_text;
@@ -155,6 +161,8 @@ mod living_hinge;
 mod loft_handles;
 mod tab_slot;
 mod terminals;
+mod thicken_faces;
+pub(crate) use thicken_faces::{MAX_FACES, face_picks};
 mod thread_engagement;
 pub use annotation::PlaneNow;
 pub use annotation::plane_now as annotation_plane_now;
@@ -187,6 +195,7 @@ pub use construct::picked_plane_refs;
 pub(crate) use construct::picked_point_in;
 pub use construct::picked_point_refs;
 pub use construct::point_has_other_side;
+pub(crate) use construct::scan_point_form;
 pub(crate) use construct::stored_axis_key;
 pub use construct_auto::construct_method;
 pub use construct_auto::construct_methods;
@@ -220,6 +229,7 @@ pub use features::MirrorContact;
 pub(crate) use features::PLANE_FORMS;
 pub(crate) use features::active_ancestor_frame;
 pub(crate) use features::and_list;
+pub(crate) use features::append_reply_warning;
 pub use features::auto_operation;
 #[cfg(test)]
 pub(crate) use features::auto_operation_point_tests;
@@ -262,6 +272,7 @@ pub(crate) use features::sketch_key;
 pub(crate) use features::sketch_profiles as feature_sketch_profiles;
 #[doc(hidden)]
 pub use features::sweep_orientation;
+pub(crate) use features::take_plastic_rule;
 pub(crate) use features::transform_face_motion;
 pub(crate) use features::{rail_curves_form, rail_fit_form};
 pub(crate) use features_more::MAX_SKETCH_ID;
@@ -411,7 +422,7 @@ pub(crate) mod measure_sel;
 pub(crate) mod measure_shape;
 mod measured_body;
 pub(crate) mod measurements;
-mod mesh;
+pub(crate) mod mesh;
 pub(crate) use mesh::nearest_facet;
 pub(crate) mod cap_names;
 mod metadata;
@@ -450,6 +461,7 @@ mod pulleys;
 mod pulleys_tests;
 pub mod scale_size;
 pub(crate) mod scan_align;
+mod scan_mesh;
 mod script;
 mod section;
 mod section_curves;
@@ -487,7 +499,7 @@ pub(crate) use render::render_cancel_params;
 pub(crate) use render::render_form_refusal;
 pub(crate) use render::render_saved_job_refusal;
 pub(crate) use render::render_started;
-pub(crate) use render_ui::{saved_batch_rows, shared_batch_request};
+pub(crate) use render_ui::{BatchTarget, batch_count, batch_inputs, saved_batch_rows};
 mod render_ui;
 #[cfg(test)]
 mod save_refresh_tests;
@@ -530,6 +542,7 @@ mod sketch;
 pub(crate) use sketch::CORNER_MUST;
 pub(crate) use sketch::PLANE_REF_FORMS;
 pub use sketch::SNAP_PREFIXES;
+pub use sketch::TANGENT_TWO_LINES;
 pub(crate) use sketch::author_path_for_rebind;
 pub(crate) use sketch::conflict_probe;
 pub(crate) use sketch::created as sketch_created;
@@ -551,9 +564,9 @@ mod sketch_create;
 mod sketch_cut_notes;
 mod sketch_group;
 mod sketch_helix;
-#[doc(hidden)]
-pub use sketch_create::AT_MUST;
 pub(crate) use sketch_create::MAX_TEXT_EDITS;
+#[doc(hidden)]
+pub use sketch_create::{AT_MUST, WIDTH_MUST};
 mod sketch_divide;
 mod sketch_ends;
 mod sketch_equation;
@@ -585,7 +598,9 @@ pub mod family_support {
 mod socket_reach;
 mod solid_sweep;
 mod split_files;
+pub(crate) mod split_picks;
 pub mod state;
+pub(crate) mod step_material;
 mod surface;
 mod surface_analysis;
 pub use surface_analysis::ThicknessJob;
@@ -593,8 +608,14 @@ pub use surface_tspline::{
     feature_after as tspline_feature_after, made_after as tspline_made_after, net as tspline_net, weight_range as tspline_weight_range,
     whole as tspline_whole,
 };
+pub use weld_on::outline::{
+    WeldPartAsked, WeldPartDim, WeldPartGhost, WeldPartGhosts, WeldPartInk, WeldPartOutline, WeldPartTop, weld_part_ghosts, weld_part_outline,
+};
+pub use weld_on::place_sketch::weld_part_step;
+pub use weld_on::weld_part_dimension_keys;
 mod surface_boundary;
 mod surface_match;
+mod surface_mirror;
 mod surface_morph;
 mod surface_offset_curve;
 mod surface_tspline;
@@ -612,8 +633,16 @@ mod view_dxf;
 mod view_navigation;
 mod view_pick;
 pub(crate) mod weld;
+pub(crate) mod weld_along;
+mod weld_check;
+mod weld_cover;
 mod weld_export;
 mod weld_import;
+mod weld_library;
+mod weld_limits;
+pub(crate) mod weld_on;
+pub mod weld_papers;
+mod weld_procedure;
 mod where_used;
 
 use serde::Serialize;
@@ -1112,6 +1141,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(point_cloud::COMMANDS.iter());
     v.extend(point_cloud_deviation::COMMANDS.iter());
     v.extend(scan_align::COMMANDS.iter());
+    v.extend(scan_mesh::COMMANDS.iter());
     v.extend(sketch_3d::COMMANDS.iter());
     v.extend(sketch_3d::ink::COMMANDS.iter());
     v.extend(surface_analysis::COMMANDS.iter());
@@ -1153,8 +1183,13 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(frame_joint_plate::COMMANDS.iter());
     v.extend(frame_rotate_member::COMMANDS.iter());
     v.extend(weld::COMMANDS.iter());
+    v.extend(weld_along::COMMANDS.iter());
+    v.extend(weld_check::COMMANDS.iter());
     v.extend(weld_export::COMMANDS.iter());
     v.extend(weld_import::COMMANDS.iter());
+    v.extend(weld_library::COMMANDS.iter());
+    v.extend(weld_procedure::COMMANDS.iter());
+    v.extend(weld_on::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());
     v.extend(component_link::COMMANDS.iter());
     v.extend(section_curves::COMMANDS.iter());
@@ -1200,6 +1235,8 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(annotation_audit::COMMANDS.iter());
     v.extend(annotation_check::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
+    v.extend(annotation_query::COMMANDS.iter());
+    v.extend(annotation_rebind::COMMANDS.iter());
     v.extend(annotation_review::COMMANDS.iter());
     v.extend(annotation_zone::COMMANDS.iter());
     v.extend(annotation_zone_check::COMMANDS.iter());
@@ -1225,6 +1262,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(metadata::COMMANDS.iter());
     v.extend(inspect::COMMANDS.iter());
     v.extend(model_select::COMMANDS.iter());
+    v.extend(component_select::COMMANDS.iter());
     v.extend(hole_callout::COMMANDS.iter());
     v.extend(compare::COMMANDS.iter());
     v.extend(compare_picture::COMMANDS.iter());
@@ -1407,6 +1445,16 @@ pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
         }
     }
     row[b.len()]
+}
+
+/// An optional true/false under `key`: `default` when absent or null; any other value (such as
+/// the string "false") is refused rather than read as absent, so it cannot flip to the default.
+pub(crate) fn optional_flag(p: &Value, key: &str, default: bool, cmd: &str) -> Result<bool> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(crate::params::bad(cmd, format!("`{key}` must be true or false"))),
+    }
 }
 
 pub(super) fn alignment_param(p: &Value, key: &str, cmd: &str) -> Result<solidcraft_sketch::PatternAlignment> {

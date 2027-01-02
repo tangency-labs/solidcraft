@@ -7,9 +7,9 @@
 //! (`crate::native::smlib_shared_operand_ordered`); where that fails, the operation is done again
 //! with the operands as the record keeps them, as before.
 
-pub(crate) use smlib::{boolean as smlib_boolean, cut_in_turn, stopped, union_all as smlib_union_all};
+pub(crate) use smlib::{boolean as smlib_boolean, cut_in_turn, cylinders_found, stopped, union_all as smlib_union_all};
 #[cfg(test)]
-pub(crate) use smlib::{boolean_as_read, refuse_ahead, tries};
+pub(crate) use smlib::{boolean_as_read, refuse_ahead, tried_before, tries};
 
 mod smlib {
     use solidcore_ops::session::BallTurn;
@@ -169,8 +169,11 @@ mod smlib {
     /// answer is held against points of the two bodies ([`disproved`]): where all that fails or a
     /// point proves it wrong, it is tried again with one vertex for both
     /// ([`solidcore_ops::session::settling_grazes`], #37299), and that answer is to pass the same
-    /// ([`agrees`]). Last, a boolean refused in all these ways, with a cylinder sunk a hair into a
-    /// flat face, is tried once with the two told apart ([`past_sunk_cylinders`], #21194).
+    /// ([`agrees`]). Where all that fails and an operand was read on a written cylinder off the
+    /// one its face's form gives, it is all tried once more on the found ones ([`cylinders_found`]),
+    /// and that answer is held against points of the two bodies too.
+    /// Last, a boolean refused in all these ways, with a cylinder sunk a hair into a flat face, is tried
+    /// once with the two told apart ([`past_sunk_cylinders`], #21194).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = [a, b].into_iter().any(has_ball_face);
         let wrong = |made: &Body| if op == BoolOp::Union { lost_a_piece(made, &[a, b]) } else { gained_material(made, a, b, op) };
@@ -194,7 +197,9 @@ mod smlib {
             // judged later, beside the cuts after it ([`cut_in_turn`]); a cut that fails is tried
             // the other ways now, and so is one that may be wrong however it is judged, for two
             // crossings kept apart
-            let (made, apart) = solidcore_ops::session::noting_grazes(|| attempt(None));
+            let (((made, apart), written), far) = solidcore_ops::session::noting_far_planes(|| {
+                solidcore_ops::session::noting_written_cylinders(|| solidcore_ops::session::noting_grazes(|| attempt(None)))
+            });
             match &made {
                 Ok(_) if apart => {}
                 Ok(Some(body)) => {
@@ -209,17 +214,25 @@ mod smlib {
                 Ok(None) => return made,
                 Err(e) if stopped(e) => return made,
                 // the first of the ways below, already made; made again where two crossings were
-                // kept apart, which only the run below notes
-                Err(_) if apart => {}
-                Err(_) => refused = Some(made),
+                // kept apart or planes of far faces met, which only the run below notes
+                Err(_) if apart || far => {}
+                Err(_) => refused = Some((made, written)),
             }
         }
-        let made = solidcore_ops::session::settling_grazes(
-            || settled(&[a, b], |turn| refused.take().unwrap_or_else(|| attempt(turn)), passes),
-            |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || passes(r)),
-            |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || disproved(a, b, op, r.as_ref().map(Option::as_ref)).map(Err)),
-            |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || agrees(a, b, op, r.as_ref().map(Option::as_ref))),
-        );
+        // (another try starts no search for grazes of its own, so its answer is held against points here)
+        let held = |r: &Result<Option<Body>>| {
+            passes(r) && (!solidcore_ops::session::cylinders_as_found() || agrees(a, b, op, r.as_ref().map(Option::as_ref)))
+        };
+        let mut first = |turn| tried_before(&mut refused).unwrap_or_else(|| attempt(turn));
+        let grazing = || {
+            solidcore_ops::session::settling_grazes(
+                || settled(&[a, b], &mut first, passes),
+                |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || passes(r)),
+                |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || disproved(a, b, op, r.as_ref().map(Option::as_ref)).map(Err)),
+                |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || agrees(a, b, op, r.as_ref().map(Option::as_ref))),
+            )
+        };
+        let made = cylinders_found(&[a, b], grazing, |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || held(r)));
         let made = past_sunk_cylinders(
             &[a, b],
             made,
@@ -234,6 +247,30 @@ mod smlib {
             return Err(if op == BoolOp::Union { lost_material() } else { added_material(op) });
         }
         made.map_err(|e| naming_a_fold(e, &[a, b]))
+    }
+
+    /// The answer of a first try made before [`cylinders_found`], once, telling it there whether a body
+    /// was read on a written cylinder in that try ([`solidcore_ops::session::noting_written_cylinders`]).
+    pub(crate) fn tried_before<T>(before: &mut Option<(T, bool)>) -> Option<T> {
+        let (made, written) = before.take()?;
+        if written {
+            solidcore_ops::session::note_written_cylinder();
+        }
+        Some(made)
+    }
+
+    /// `attempt`, tried again with every face of `operands` that was read on its written cylinder,
+    /// off the one SMLib's test finds in its NURBS form, read on the found one, where the first
+    /// answer fails `passes` ([`solidcore_ops::session::settling_cylinders`], #38997).
+    pub(crate) fn cylinders_found<T>(operands: &[&Body], attempt: impl FnMut() -> T, passes: impl Fn(&T) -> bool) -> T {
+        solidcore_ops::session::settling_cylinders(attempt, passes, || operands.iter().any(|b| reads_written_cylinders(b)))
+    }
+
+    /// Whether the SMLib form `body` keeps has a face on a written cylinder off the found one
+    /// ([`solidcraft_smlib::Brep::reads_written_cylinders`]). None is made for the question: a form
+    /// made for the operation says so itself ([`solidcore_ops::session::note_written_cylinder`]).
+    fn reads_written_cylinders(body: &Body) -> bool {
+        body.kept_smlib().is_some_and(|s| s.reads_written_cylinders())
     }
 
     /// Whether `body` is a B-rep with a spherical face.
@@ -251,8 +288,10 @@ mod smlib {
     const CLEAR: f64 = 10.0 * crate::body::ROUGH;
 
     /// Whether `body`, the union of `pieces`, holds less than the largest of them, which no union
-    /// can: its faces were put together wrongly, however valid each is (#38360). A piece or a
-    /// union that cannot be measured says nothing here, nor do sheets, which have no volume.
+    /// can: its faces were put together wrongly, however valid each is (#38360). A union that
+    /// cannot be measured, though a piece of it can, encloses no volume and holds none of them
+    /// (solidcore#3780); a measurement that was stopped says nothing. A piece that cannot be
+    /// measured says nothing either, nor do sheets, which have no volume.
     ///
     /// Most unions stand well clear, and a rough volume shows it: a piece holds at most its box,
     /// so only the pieces whose box is larger than the union are measured, roughly too. Where
@@ -261,9 +300,12 @@ mod smlib {
         if clear_of(body, pieces) {
             return false;
         }
-        let Ok(volume) = body.measured_volume() else { return false };
         let largest = pieces.iter().filter_map(|p| p.measured_volume().ok()).fold(0.0, f64::max);
-        volume < largest * (1.0 - LOST)
+        match body.measured_volume() {
+            Ok(volume) => volume < largest * (1.0 - LOST),
+            Err(KernelError::Stopped(_)) => false,
+            Err(_) => largest > 0.0,
+        }
     }
 
     /// Whether rough volumes already show that `body` holds more than each of `pieces`.
@@ -472,19 +514,22 @@ mod smlib {
     /// to the axis (#37283), then faces grown over each other up to a pole too, with either latitude (#35230)
     /// ([`solidcore_ops::session::settling_latitudes`]). Where one of them is one whole ball and none
     /// of those passes, it is tried last with the ball turned about its centre, its poles and seam
-    /// elsewhere ([`solidcore_ops::session::settling_turned_balls`], #32271).
+    /// elsewhere ([`solidcore_ops::session::settling_turned_balls`], #32271). All of that is done once
+    /// more at the bodies' own tolerances where it still fails and parallel planes of far faces gave a
+    /// finer one ([`solidcore_ops::session::settling_far_planes`], #39015). Where that fails too, the
+    /// first answer is the one returned.
     ///
     /// `attempt` makes the operation, with its whole balls turned as it is told ([`turned`]).
     fn settled<T>(operands: &[&Body], mut attempt: impl FnMut(Option<BallTurn>) -> T, passes: impl Fn(&T) -> bool) -> T {
-        if !operands.iter().any(|b| has_ball_face(b)) {
-            return attempt(None);
-        }
-        let made = solidcore_ops::session::settling_latitudes(|| attempt(None), &passes);
-        if operands.iter().any(|b| is_whole_ball(b)) {
-            solidcore_ops::session::settling_turned_balls(made, |turn| attempt(Some(turn)), passes)
-        } else {
-            made
-        }
+        let (ball, whole_ball) = (operands.iter().any(|b| has_ball_face(b)), operands.iter().any(|b| is_whole_ball(b)));
+        let once = || {
+            if !ball {
+                return attempt(None);
+            }
+            let made = solidcore_ops::session::settling_latitudes(|| attempt(None), &passes);
+            if whole_ball { solidcore_ops::session::settling_turned_balls(made, |turn| attempt(Some(turn)), &passes) } else { made }
+        };
+        solidcore_ops::session::settling_far_planes(once, &passes)
     }
 
     /// `operand`, turned about its centre by `turn` where it is one whole ball. A turned copy keeps
@@ -684,7 +729,7 @@ mod smlib {
                 Err(ref err)
                     if op == BoolOp::Union
                         && (ka.is_none() || kb.is_none())
-                        && (matches!(err, solidcraft_smlib::Error::NotSolid)
+                        && (err.is_no_solid()
                             || matches!(
                                 err,
                                 solidcraft_smlib::Error::Solidcore(msg)
@@ -702,7 +747,7 @@ mod smlib {
                     match (retry_a, retry_b) {
                         (Ok(ra), Ok(rb)) => match ra.boolean_tagged(&rb, kind) {
                             ok @ Ok(Some(_)) => ok,
-                            Err(e @ solidcraft_smlib::Error::Cancelled(_)) => Err(e),
+                            Err(e) if crate::smlib_stopped(&e) => Err(e),
                             _ => first,
                         },
                         _ => first,
@@ -749,25 +794,31 @@ mod smlib {
         let once = |turn| solidcore_ops::session::settling_poles(|| contacts(turn), integrates);
         let attempt = || settled(bodies, once, passes);
         // (only the union of two can be held against points of its pieces)
-        let made = match bodies {
-            [a, b] => {
-                let agrees = |r: &Result<Body>| agrees(a, b, BoolOp::Union, r.as_ref().map(Some));
-                let made = solidcore_ops::session::settling_grazes(
-                    attempt,
-                    |r| leaving_no_form(r.as_ref().ok(), || passes(r)),
-                    |r| leaving_no_form(r.as_ref().ok(), || disproved(a, b, BoolOp::Union, r.as_ref().map(Some)).map(Err)),
-                    |r| leaving_no_form(r.as_ref().ok(), || agrees(r)),
-                );
-                past_sunk_cylinders(
-                    bodies,
-                    made,
-                    || once(None),
-                    |r| r.as_ref().map_or(true, |made| joined(Some(made), bodies)) && leaving_no_form(r.as_ref().ok(), || passes(r) && agrees(r)),
-                )
-            }
+        let agrees = |r: &Result<Body>| match bodies {
+            [a, b] => agrees(a, b, BoolOp::Union, r.as_ref().map(Some)),
+            _ => true,
+        };
+        let grazing = || match bodies {
+            [a, b] => solidcore_ops::session::settling_grazes(
+                attempt,
+                |r| leaving_no_form(r.as_ref().ok(), || passes(r)),
+                |r| leaving_no_form(r.as_ref().ok(), || disproved(a, b, BoolOp::Union, r.as_ref().map(Some)).map(Err)),
+                |r| leaving_no_form(r.as_ref().ok(), || agrees(r)),
+            ),
             // More than two that are refused go back as they are: a join then takes its tools one at
-            // a time (`join_union_batch` in solidcraft-doc), and each pair gets the try above.
+            // a time (`join_union_batch` in solidcraft-doc), and each pair gets the try below.
             _ => attempt(),
+        };
+        let held = |r: &Result<Body>| passes(r) && (!solidcore_ops::session::cylinders_as_found() || agrees(r));
+        let made = cylinders_found(bodies, grazing, |r| leaving_no_form(r.as_ref().ok(), || held(r)));
+        let made = match bodies {
+            [_, _] => past_sunk_cylinders(
+                bodies,
+                made,
+                || once(None),
+                |r| r.as_ref().map_or(true, |made| joined(Some(made), bodies)) && leaving_no_form(r.as_ref().ok(), || passes(r) && agrees(r)),
+            ),
+            _ => made,
         };
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
     }

@@ -354,6 +354,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             .filter(|v| !v.trim().is_empty())
             .collect(),
         D::Move { x, y, z, .. } => vec![x, y, z],
+        D::CheckBody(c) => vec![&mut c.tiny],
         D::CapturePosition(c) => {
             let mut values = Vec::new();
             for m in &mut c.moves {
@@ -379,6 +380,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
                 cb_depth,
                 cs_diameter,
                 &mut opts.head_clearance,
+                &mut opts.min_wall,
                 &mut opts.bridge,
                 &mut opts.far_diameter,
                 &mut opts.far_depth,
@@ -492,6 +494,113 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             }
         }
         _ => vec![],
+    }
+}
+
+/// Lengths of dialogs whose own command reads a bare number, so [`fields`] leaves them alone, but
+/// that a remembered value must still carry to a design with another unit.
+pub(crate) fn remembered_only(kind: &mut crate::dialogs::Kind) -> Vec<&mut String> {
+    use crate::dialogs::Kind as D;
+    use crate::dialogs_sheet::Sm;
+    use crate::dialogs_surface::Surf;
+    match kind {
+        D::Dome { height, .. } => vec![height],
+        D::Sheet(Sm::Perforate { diameter, pitch, margin, .. }) => vec![diameter, pitch, margin],
+        D::EndCap(c) => vec![&mut c.thickness, &mut c.offset, &mut c.chamfer],
+        D::Section { thickness, .. } => vec![thickness],
+        D::Sheet(Sm::Path { radius }) => vec![radius],
+        D::Sheet(Sm::Flange { then, .. }) => then.iter_mut().map(|bend| &mut bend.1).collect(),
+        D::CellGrid(c) => vec![&mut c.corner_radius],
+        D::TabSlot(t) => vec![&mut t.thickness_clearance, &mut t.width_jitter],
+        D::Surface(Surf::Helix(o)) => vec![&mut o.pitch],
+        D::Surface(Surf::OffsetCurve(o)) => vec![&mut o.distance, &mut o.tolerance],
+        D::Frame(m) => {
+            let kinds = solidcraft_engine::doc::frame::profile_kinds();
+            let mut lengths: Vec<&mut String> = m.offset.iter_mut().collect();
+            lengths.push(&mut m.gap);
+            // Every profile's sizes: switching Profile shows the ones typed before.
+            for (values, profile) in m.dims.iter_mut().zip(kinds) {
+                let names = profile.required.iter().chain(profile.optional);
+                lengths.extend(
+                    values
+                        .iter_mut()
+                        .zip(names)
+                        .filter(|(_, name)| solidcraft_engine::doc::frame::dimension_kind(name) == Kind::Length)
+                        .map(|(value, _)| value),
+                );
+            }
+            lengths
+        }
+        _ => vec![],
+    }
+}
+
+/// The counts, angles and ratios of a dialog: the value fields that are not lengths. With
+/// [`fields`] (and the other lengths a dialog holds), every text a remembered value may carry a
+/// parameter's name in.
+pub(crate) fn numbers(kind: &mut crate::dialogs::Kind) -> Vec<&mut String> {
+    use crate::dialogs::Kind as D;
+    use crate::dialogs_plastic::Pl;
+    use crate::dialogs_sheet::Sm;
+    use crate::dialogs_surface::Surf;
+    match kind {
+        D::Extrude { taper, taper2, .. } => vec![taper, taper2],
+        D::Revolve { angle, .. } | D::Fillet { angle, .. } | D::Draft { angle, .. } => vec![angle],
+        D::AnglePlane { angle, .. } | D::Align { angle, .. } => vec![angle],
+        D::PatternRect { count, count2, .. } => vec![count, count2],
+        D::PatternCirc { count, angle } => vec![count, angle],
+        D::PathPattern { count, start, start_fraction, fraction: true, .. } => vec![count, start, start_fraction],
+        D::PathPattern { count, start_fraction, .. } => vec![count, start_fraction],
+        D::Scale { factor, factor_x, factor_y, factor_z, .. } => vec![factor, factor_x, factor_y, factor_z],
+        D::Emboss { angle, .. } => vec![angle],
+        D::Rib { draft, .. } => vec![draft],
+        D::TransformFace { angle, custom_axis, .. } => std::iter::once(angle).chain(custom_axis).collect(),
+        D::Move { rx, ry, rz, angle, .. } => vec![rx, ry, rz, angle],
+        D::Hole { cs_angle, opts, .. } => vec![cs_angle, &mut opts.tip_angle],
+        D::Primitive { fields, .. } => fields.iter_mut().filter(|(key, _)| *key == "revolutions").map(|(_, value)| value).collect(),
+        D::Section { rx, ry, .. } => vec![rx, ry],
+        D::Sweep { opts, .. } => vec![&mut opts.twist, &mut opts.scale, &mut opts.angle_to_faces],
+        D::Surface(k) => match k {
+            Surf::Extrude { taper, .. } => vec![taper],
+            Surf::Revolve { angle, .. } | Surf::Extend { angle, .. } | Surf::Chamfer { angle, .. } | Surf::Ruled { angle, .. } => vec![angle],
+            Surf::Morph { scale, .. } => vec![scale],
+            Surf::Helix(o) => vec![&mut o.turns, &mut o.start_angle, &mut o.end_angle],
+            Surf::Sweep(opts) => vec![&mut opts.twist, &mut opts.scale, &mut opts.angle_to_faces],
+            _ => vec![],
+        },
+        D::Sheet(Sm::Fold { angle, .. } | Sm::Jog { angle, .. }) => vec![angle],
+        D::Sheet(Sm::Flange { angle, then, .. }) => std::iter::once(angle).chain(then.iter_mut().map(|bend| &mut bend.0)).collect(),
+        D::Plastic(Pl::Boss { draft, ribs, .. }) => vec![draft, ribs],
+        D::Plastic(Pl::Rest { draft, .. }) => vec![draft],
+        D::Frame(m) => vec![&mut m.angle],
+        D::CellGrid(c) => vec![&mut c.sides, &mut c.seed, &mut c.irregularity],
+        D::TabSlot(t) => vec![&mut t.count, &mut t.seed],
+        D::Dogbone(k) => vec![&mut k.max_angle],
+        D::LivingHinge(h) => vec![&mut h.angle],
+        _ => vec![],
+    }
+}
+
+/// What a remembered `text` that names parameters comes to in `doc`, for a design that lacks one
+/// of them: a length with its unit, an angle in degrees or a plain number. `None` where it names
+/// none, defines one itself, or doesn't evaluate.
+pub(crate) fn solved(doc: &Document, params: &std::collections::BTreeMap<String, solidcraft_engine::doc::expr::Value>, text: &str) -> Option<String> {
+    use solidcraft_engine::doc::expr;
+    if expr::references(text).is_empty() || expr::definition(text).is_some() {
+        return None;
+    }
+    let lookup = |name: &str| params.get(name).copied().ok_or_else(|| solidcraft_engine::doc::DocError::Expr(format!("unknown parameter `{name}`")));
+    // As a feature reads it: a bare number beside a length is in the design's units.
+    let len = unit_info(unit(doc)).map(|(_, scale)| scale).unwrap_or(1.0);
+    let value = expr::eval_with_defaults(text, &lookup, expr::Defaults { len, ..expr::Defaults::default() }).ok()?;
+    // Fifteen significant digits: no binary noise from a degree conversion, and a tiny factor
+    // stays what it was.
+    let plain = |v: f64| format!("{}", format!("{v:.14e}").parse().unwrap_or(v));
+    match value.kind()? {
+        Kind::Length => Some(model(doc, value.v)),
+        Kind::Angle => Some(format!("{} deg", plain(value.v.to_degrees()))),
+        Kind::Unitless => Some(plain(value.v)),
+        _ => None,
     }
 }
 

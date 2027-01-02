@@ -864,15 +864,16 @@ impl crate::Brep {
     }
 
     fn from_arrays_with_shell_order(a: &Arrays, shell_order_proven: bool) -> crate::Result<crate::Brep> {
-        let (body, proven) = crate::core::from_arrays_with_shell_order(a, shell_order_proven)?;
-        Ok(Self { enclosing_shell_order_proven: proven, ..Self::made_core(body) })
+        let (body, proven, written_cylinders) = crate::core::from_arrays_with_shell_order(a, shell_order_proven)?;
+        Ok(Self { enclosing_shell_order_proven: proven, written_cylinders, ..Self::made_core(body) })
     }
 
     /// Rebuild only the canonical record of a body whose enclosing shells were checked.
     pub(crate) fn from_proven_shell_order(record: &b::Brep) -> crate::Result<Self> {
         let arrays = arrays(record, true).map_err(crate::Error::Record)?;
-        let (body, proven) = crate::core::from_arrays_with_shell_order(&arrays, true)?;
-        let rebuilt = Self { enclosing_shell_order_proven: proven, ..Self::made_core(body) }.adopt(record).and_then(|b| b.sided(&arrays));
+        let (body, proven, written_cylinders) = crate::core::from_arrays_with_shell_order(&arrays, true)?;
+        let rebuilt =
+            Self { enclosing_shell_order_proven: proven, written_cylinders, ..Self::made_core(body) }.adopt(record).and_then(|b| b.sided(&arrays));
         crate::trace::imported(&rebuilt, record, true, false);
         rebuilt
     }
@@ -924,6 +925,14 @@ impl crate::Brep {
     /// or [`crate::Brep::from_record_enclosing_first`]).
     pub fn enclosing_shell_order_proven(&self) -> bool {
         self.enclosing_shell_order_proven
+    }
+
+    /// Whether a face of this body, imported from a record, was read on the cylinder its record
+    /// writes where the one SMLib's test finds in its NURBS form differs by rounding (far from the
+    /// origin, #29904): an operation that fails on it may build with the body read again on the
+    /// found ones (`solidcore_ops::session::settling_cylinders`, #38997).
+    pub fn reads_written_cylinders(&self) -> bool {
+        self.written_cylinders
     }
 
     /// [`crate::Brep::from_record`] for a boolean's operand, through [`arrays_touching`]: solids
