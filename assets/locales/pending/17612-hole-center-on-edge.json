@@ -1,0 +1,34 @@
+{
+  "en": {
+    "dialog.center_on_edge": "Center on Edge",
+    "dialog.center_on_edge_tip": "Places the center opposite the middle of the reference edge, at the distance above. It stays there when the edge changes. Moving it along the edge turns this off."
+  },
+  "ar": {
+    "dialog.center_on_edge": "توسيط على الحافة",
+    "dialog.center_on_edge_tip": "يضع المركز مقابل منتصف الحافة المرجعية، على المسافة المحددة أعلاه. ويبقى هناك عند تغيّر الحافة. تحريكه على طول الحافة يوقف هذا الخيار."
+  },
+  "de": {
+    "dialog.center_on_edge": "Mittig zur Kante",
+    "dialog.center_on_edge_tip": "Setzt den Mittelpunkt gegenüber der Mitte der Referenzkante, im Abstand darüber. Er bleibt dort, wenn sich die Kante ändert. Wird er entlang der Kante verschoben, schaltet sich das aus."
+  },
+  "he": {
+    "dialog.center_on_edge": "מרכוז על המקצוע",
+    "dialog.center_on_edge_tip": "ממקם את המרכז מול אמצע מקצוע הייחוס, במרחק שלמעלה. הוא נשאר שם כשהמקצוע משתנה. הזזה לאורך המקצוע מכבה אפשרות זו."
+  },
+  "ja": {
+    "dialog.center_on_edge": "エッジの中央に合わせる",
+    "dialog.center_on_edge_tip": "上の距離で、参照エッジの中点の正面に中心を置きます。エッジが変わっても位置は保たれます。エッジに沿って動かすとオフになります。"
+  },
+  "ko": {
+    "dialog.center_on_edge": "모서리 가운데에 맞춤",
+    "dialog.center_on_edge_tip": "위의 거리에서 참조 모서리의 중점 맞은편에 중심을 놓습니다. 모서리가 바뀌어도 그 위치를 유지합니다. 모서리를 따라 옮기면 꺼집니다."
+  },
+  "vi": {
+    "dialog.center_on_edge": "Căn giữa theo cạnh",
+    "dialog.center_on_edge_tip": "Đặt tâm đối diện điểm giữa của cạnh tham chiếu, ở khoảng cách phía trên. Tâm giữ nguyên vị trí đó khi cạnh thay đổi. Di chuyển dọc theo cạnh sẽ tắt tùy chọn này."
+  },
+  "zh": {
+    "dialog.center_on_edge": "在边上居中",
+    "dialog.center_on_edge_tip": "将中心放在参考边中点的正对面，距离为上方的值。边改变时，中心保持在该位置。沿边移动会关闭此选项。"
+  }
+}

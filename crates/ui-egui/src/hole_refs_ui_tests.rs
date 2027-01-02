@@ -126,6 +126,50 @@ fn a_hole_is_placed_by_its_distances_from_two_edges() {
     assert!(!solid_at(&h, Vec3::new(20.0, 30.0, 8.0)) && solid_at(&h, Vec3::new(10.0, 12.0, 8.0)), "the edit moved the hole to (20, 30)");
 }
 
+/// #17612: Center on Edge, offered while one edge is picked, puts the hole opposite the edge's
+/// middle; OK sends it, Edit Feature shows it ticked, and moving the hole along the edge ends it.
+#[test]
+fn a_hole_is_centred_on_its_only_edge() {
+    let mut h = plate();
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    let at = screen(&mut h, Vec3::new(30.0, 27.0, 10.0));
+    h.step(&json!({"click": at})).unwrap();
+    let toggle = json!({"handle": "dialog:Center on Edge"});
+    assert!(h.at(&toggle).is_err(), "no edge, nothing to centre on");
+    h.step(&json!({"click": {"handle": "dialog:Reference 1"}})).unwrap();
+    let left = screen(&mut h, Vec3::new(0.0, 32.0, 10.0));
+    h.step(&json!({"click": left})).unwrap();
+    h.frames(2);
+    type_into(&mut h, "dialog:Distance 1", "10 mm");
+    assert!((place(&h).y - 27.0).abs() < 0.5, "{:?}", place(&h));
+    h.step(&json!({"click": toggle})).unwrap();
+    h.frames(2);
+    assert!(place(&h).dist(Vec3::new(10.0, 20.0, 10.0)) < 1e-6, "opposite the edge's middle: {:?}", place(&h));
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    let centred = |k: &FeatureKind| match k {
+        FeatureKind::Hole { references, .. } => references.iter().map(|r| r.centred).collect::<Vec<_>>(),
+        other => panic!("the last feature is a hole: {}", other.type_name()),
+    };
+    assert_eq!(centred(&f.kind), [true]);
+    assert!(!solid_at(&h, Vec3::new(10.0, 20.0, 8.0)));
+
+    // Edit Feature: still centred.
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
+    h.frames(4);
+    assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Hole { opts, .. }) if opts.refs.centred));
+    assert!(h.at(&toggle).is_ok());
+    // Moved along the edge: no longer centred.
+    let crate::SolveApp { session, dialog, .. } = &mut *h.app;
+    crate::hole_refs::drag_to(session, dialog.as_mut().unwrap(), 0, Vec3::new(10.0, 31.0, 10.0)).ok().unwrap();
+    h.frames(2);
+    assert!(place(&h).dist(Vec3::new(10.0, 31.0, 10.0)) < 1e-6, "{:?}", place(&h));
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert_eq!(centred(&h.app.session.doc.feature(f.id).unwrap().kind), [false]);
+    assert!(!solid_at(&h, Vec3::new(10.0, 31.0, 8.0)) && solid_at(&h, Vec3::new(10.0, 20.0, 8.0)));
+}
+
 /// #10693: a measured distance reads at the document's precision, while OK still sends the
 /// measured value, not the rounded one.
 #[test]

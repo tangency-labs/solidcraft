@@ -63,6 +63,19 @@ impl ReferenceFrame {
         self.lines.iter().map(|l| l.distance(p)).collect()
     }
 
+    /// Where [`Self::place`] starts from for a hole drawn at `at`: the middle of its only reference
+    /// edge when it is `centred` on that edge (#17612), else `at` itself.
+    ///
+    /// # Errors
+    /// Centred with another number of edges than one: two edges place the hole on their own.
+    pub fn start(&self, at: Vec3, centred: bool) -> Result<Vec3> {
+        match self.lines.as_slice() {
+            _ if !centred => Ok(at),
+            [line] => Ok(line.point),
+            _ => Err(DocError::Invalid("a hole is centred on one reference edge: remove the other edge, or place it by both distances".into())),
+        }
+    }
+
     /// The hole's centre at `distances` (one per line) from the lines, in the face's plane. With
     /// one line, `near` moves square to it (it keeps its place along the edge); with two, the
     /// centre is where both distances hold.

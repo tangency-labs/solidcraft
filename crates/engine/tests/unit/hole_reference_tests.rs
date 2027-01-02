@@ -152,6 +152,49 @@ fn a_hole_follows_its_edges_when_the_box_grows() {
     assert_eq!(hole(&t).1, hole(&s).1);
 }
 
+/// #17612: `centred` on its only edge puts a hole, a cylinder or a cone opposite the edge's middle,
+/// where it stays when the edge gets longer, moves or is read back from a saved design.
+#[test]
+fn a_hole_centred_on_an_edge_stays_opposite_its_middle() {
+    // The left edge runs along y (`wid` = 40), so its middle is at y = 20, not at the pick's 30.
+    let left = json!([{"edge": [0, 30, 10], "distance": 12, "centred": true}]);
+    let mut s = plate();
+    run(&mut s, "solid.hole", referenced(left.clone()));
+    bore_at(&s, 12.0, 20.0, 10.0);
+    run(&mut s, "parameters.change", json!({"name": "wid", "expression": "64 mm"}));
+    bore_at(&s, 12.0, 32.0, 10.0);
+    let mut t = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    t.refresh();
+    bore_at(&t, 12.0, 32.0, 10.0);
+    run(&mut t, "parameters.change", json!({"name": "wid", "expression": "30 mm"}));
+    bore_at(&t, 12.0, 15.0, 10.0);
+    // The far edge, x = `len`: the hole follows it both ways.
+    let mut s = plate();
+    run(&mut s, "solid.hole", referenced(json!([{"edge": [50, 10, 10], "distance": 12, "centred": true}])));
+    bore_at(&s, 38.0, 20.0, 10.0);
+    run(&mut s, "parameters.change", json!({"name": "len", "expression": "80 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "wid", "expression": "50 mm"}));
+    bore_at(&s, 68.0, 25.0, 10.0);
+
+    let mut s = plate();
+    run(&mut s, "solid.cylinder", standing(left.clone()));
+    pin_at(&s, 12.0, 20.0);
+    run(&mut s, "parameters.change", json!({"name": "wid", "expression": "64 mm"}));
+    pin_at(&s, 12.0, 32.0);
+    let mut s = plate();
+    run(&mut s, "solid.cone", standing_cone(left));
+    cone_at(&s, 12.0, 20.0);
+    run(&mut s, "parameters.change", json!({"name": "wid", "expression": "64 mm"}));
+    cone_at(&s, 12.0, 32.0);
+
+    // Without `centred` nothing new is saved, and the hole keeps its place along the edge.
+    let mut s = plate();
+    run(&mut s, "solid.hole", referenced(json!([{"edge": [0, 30, 10], "distance": 12, "centred": false}])));
+    bore_at(&s, 12.0, 25.0, 10.0);
+    let saved = serde_json::to_string(&hole(&s).1).unwrap();
+    assert!(!saved.contains("centred"), "a hole that is not centred is saved as before: {saved}");
+}
+
 #[test]
 fn a_referenced_hole_can_be_patterned_and_mirrored() {
     // #8055, #6754: a pattern or mirror places its copies from the hole's own spot, found again
@@ -241,6 +284,8 @@ fn a_bad_reference_is_refused() {
         (json!([edge([0.0, 20.0, 10.0], json!("nope"))]), "references"),
         (json!([{"edge": [0, 20], "distance": 5}]), "edge"),
         (json!([{"edge": [0, 20, 10]}]), "distance"),
+        (json!([{"edge": [0, 20, 10], "distance": 5, "centred": 1}]), "true or false"),
+        (json!([{"edge": [0, 20, 10], "distance": 5, "centred": true}, edge([25.0, 0.0, 10.0], json!(5))]), "one reference edge"),
         (json!({"edge": [0, 20, 10], "distance": 5}), "list"),
     ] {
         let p = referenced(refs.clone());
@@ -271,6 +316,7 @@ fn hostile_references_never_panic() {
             json!([v, v]),
             json!([{"edge": v, "distance": 5}]),
             json!([{"edge": [0, 20, 10], "distance": v}]),
+            json!([{"edge": [0, 20, 10], "distance": 5, "centred": v}]),
             json!([{"edge": [0, 20, 10], "distance": 5}, {"edge": v, "distance": v}]),
             json!([{"circle": v}]),
             json!([{"circle": [30, 20, 10], "offset": v}]),
