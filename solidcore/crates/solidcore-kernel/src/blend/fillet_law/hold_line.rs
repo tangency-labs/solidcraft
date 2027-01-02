@@ -235,12 +235,12 @@ impl FilletLaw {
             (Side3 { surface: &sb }, Side3 { surface: &sa }, fa)
         };
         // the chain's edges with their part of the law, in the chain's order
-        let total: f64 = shares.iter().sum();
+        let total: f64 = shares.iter().map(|share| share.parameter).sum();
         let mut parts = Vec::new();
         let mut run = 0.0;
         for (n, (&(i, reversed), &share)) in path.iter().zip(&shares).enumerate() {
             let from = run / total;
-            run += share;
+            run += share.parameter;
             let to = if n + 1 == path.len() {
                 1.0
             } else {

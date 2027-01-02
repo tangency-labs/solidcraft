@@ -392,6 +392,13 @@ pub fn chamfers_as_before_scope(as_before: bool) -> ChamfersAsBeforeScope {
     }
 }
 
+/// Runs `f` with each variable round this thread makes sharing its law out by its edges' parameters
+/// at once (the stub build makes no round).
+#[cfg(not(feature = "solidcore"))]
+pub fn with_law_by_parameter<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
 /// What [`no_other_run_ons`] holds, until it is dropped.
 #[cfg(feature = "solidcore")]
 pub type NoOtherRunOnsScope = solidcraft_kernel_solidcore::NoOtherRunOnsScope;

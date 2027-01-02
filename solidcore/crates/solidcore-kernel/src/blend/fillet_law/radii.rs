@@ -186,15 +186,34 @@ impl FilletLaw {
         Ok((turned, from))
     }
 
+    /// Whether the law of [`FilletLaw::of_radii`] is shared out along a chain by its edges' lengths
+    /// ([`FilletLaw::chain_of_radii`]), where it is not read off the chain: a law without a corner
+    /// inside it.
+    ///
+    /// # Errors
+    /// Those of [`FilletLaw::of_radii`] and [`FilletLaw::corner_parameters`].
+    pub fn shared_by_length(degree: usize, knots: &[f64], radii: &[f64]) -> Result<bool> {
+        let whole = Extent1d::from_min_max(0.0, 1.0);
+        let law = Self::of_radii(degree, knots, radii, false)?;
+        Ok(law.corner_parameters(&whole, false)?.is_empty())
+    }
+
     /// One radius law along a tangent chain: the law of [`FilletLaw::of_radii`] running from
     /// the chain's end nearest `start` (0) to its other end (1), each edge of `edges` (of
     /// `b`, in any order) taking the part of it that its share of the chain gives, as its edge
-    /// map. An edge's share is its parameter interval as the smooth sequence joins the chain's
-    /// curves (each stretched so the joined curve's speed agrees where two edges meet), so the
-    /// radius is one smooth function of the joined curve's parameter. An edge whose curve runs back along the chain takes the reversed law over
-    /// the mirrored part, so the radius is one function of the position along the chain and
-    /// agrees where two edges meet. Within an edge the position runs with its curve's
-    /// parameter, as it does for a law along one edge. The laws come in the order of `edges`.
+    /// map. An edge whose curve runs back along the chain takes the reversed law over the
+    /// mirrored part, so the radius is one function of the position along the chain and agrees
+    /// where two edges meet. The laws come in the order of `edges`.
+    ///
+    /// An edge's share is its length, as the round reads each edge's part along the edge's length
+    /// ([`FilletLaw::along_arc_length`]): the radius then changes at one rate on both sides of a
+    /// joint. At two rates the two rounds end on different arcs of the joint's ball, micrometres
+    /// apart on a rim of 40 mm (solidcraft#44624). Two kinds of law are read at the edges' own
+    /// parameter instead, a law with a corner inside it and one read off the chain (`measured`,
+    /// [`FilletLaw::measured_along_its_edge`]). There the share is the edge's parameter interval as
+    /// the smooth sequence joins the chain's curves (each stretched so the joined curve's speed
+    /// agrees where two edges meet), and the radius is one smooth function of the joined curve's
+    /// parameter.
     ///
     /// `None` when `edges` are not one open chain (each edge's two vertices distinct, the
     /// edges joined end to end, no vertex on more than two of them, two ends) or an edge is
@@ -203,6 +222,7 @@ impl FilletLaw {
     /// # Errors
     /// Those of [`FilletLaw::of_radii`], of the edges' vertices and curves, and of the
     /// curves' lengths and derivatives.
+    #[allow(clippy::too_many_arguments)] // the chain and the law's own numbers
     pub fn chain_of_radii(
         k: &Kernel,
         b: &Brep,
@@ -211,18 +231,22 @@ impl FilletLaw {
         degree: usize,
         knots: &[f64],
         radii: &[f64],
+        measured: bool,
     ) -> Result<Option<Vec<Self>>> {
         let Some(path) = chain_path(b, edges, start)? else {
             return Ok(None);
         };
-        let Some((lengths, short_proof)) = chain_shares(k, b, edges, &path)? else {
+        let Some((shares, short_proof)) = chain_shares(k, b, edges, &path)? else {
             return Ok(None);
         };
+        let by_length = !measured && Self::shared_by_length(degree, knots, radii)?;
+        let share = |s: &ChainShare| if by_length { s.length } else { s.parameter };
+        let lengths: Vec<f64> = shares.iter().map(share).collect();
         let total: f64 = lengths.iter().sum();
         if !(total.is_finite() && total > 0.0) {
             return Err(SolidError::invalid_input(
                 OP_CHAIN,
-                "chain parameter total is not finite and positive",
+                "chain length is not finite and positive",
             ));
         }
         let mut laws: Vec<Option<Self>> = vec![None; edges.len()];
@@ -258,9 +282,18 @@ impl FilletLaw {
     }
 }
 
+/// What an edge of a chain has of it ([`FilletLaw::chain_of_radii`]).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ChainShare {
+    /// Its parameter interval as the smooth sequence joins it, stretched so the joined curve's
+    /// speed agrees where two edges meet.
+    pub(super) parameter: f64,
+    /// Its length.
+    pub(super) length: f64,
+}
+
 /// Each edge's share of the chain `path` (of `edges`, as [`chain_path`] gives it), in the
-/// chain's order: its parameter interval as the smooth sequence joins it, stretched so the
-/// joined curve's speed agrees where two edges meet ([`FilletLaw::chain_of_radii`]); and whether
+/// chain's order; and whether
 /// an edge's own curve cannot be measured without its edge's tolerance, so that the chain was
 /// refused before #32976 (`FilletLaw::short_proof`). `None` for an edge no longer than the zone
 /// tolerance or one that stops at an end.
@@ -269,12 +302,12 @@ pub(super) fn chain_shares(
     b: &Brep,
     edges: &[EdgeId],
     path: &[(usize, bool)],
-) -> Result<Option<(Vec<f64>, bool)>> {
+) -> Result<Option<(Vec<ChainShare>, bool)>> {
     // each edge's share of the chain, in the chain's order: its parameter interval as the
     // smooth sequence joins it (`CreateSmoothEdgeSequence`), stretched so the joined
     // curve's speed agrees where two edges meet, so the law is one function of the
     // joined curve's parameter and as smooth along it as its own curve
-    let mut lengths = Vec::new();
+    let mut shares = Vec::new();
     let (mut stretch, mut exit_speed) = (1.0, None);
     let mut short_proof = false;
     for &(i, reversed) in path {
@@ -313,9 +346,12 @@ pub(super) fn chain_shares(
         if !(share.is_finite() && share > 0.0) {
             return Ok(None);
         }
-        lengths.push(share);
+        shares.push(ChainShare {
+            parameter: share,
+            length,
+        });
     }
-    Ok(Some((lengths, short_proof)))
+    Ok(Some((shares, short_proof)))
 }
 
 /// Normalization and mirroring must both preserve a positive parameter width.

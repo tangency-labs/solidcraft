@@ -260,6 +260,7 @@ pub use blend::tangent_chains_with;
 pub use blend::then_at_end_rims;
 pub use blend::with_bores_unread;
 pub use blend::with_failures_sized;
+pub use blend::with_law_by_parameter;
 pub use blend::with_searched_sizes;
 pub use blend::with_voids_kept;
 pub use blend::BandFeatureKind;
