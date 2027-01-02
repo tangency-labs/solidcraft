@@ -12231,6 +12231,20 @@ fn a_ring_fillet_stops_at_a_slot_under_it_w301() {
     }
 }
 
+/// An a3 with a flat face all around the foot of `bar` on `plate`, picked in the middle of the first round edge of it.
+fn all_around_w247(bar: &Body, plate: &Body) -> BuiltWeld {
+    let middle = |e: usize| {
+        let curve = bar.edge_curve(e)?;
+        let [a, b] = curve.interval();
+        let on = |t: f64| curve.point(a + (b - a) * t).is_some_and(|p| plate.face_within(p, 1e-6).unwrap().is_some());
+        let round = matches!(curve.kind(), solidcraft_kernel::EdgeCurveKind::Circle { .. }) && on(0.0) && on(0.5);
+        round.then(|| curve.point(0.5 * (a + b))).flatten()
+    };
+    let (foot, at) = (0..bar.edge_count()).find_map(|e| Some((e, super::arr(middle(e)?)))).unwrap();
+    let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![edge_pick("bar", foot, at)])], |s| (s.face, s.all_around) = ("flat".into(), true));
+    build_weld(&s, &[("plate", plate), ("bar", bar)]).unwrap()
+}
+
 /// W247: a bar of radius 15 with one flat or two along it stands on a plate, a3 all around, its foot picked on the round: the flat has its
 /// bead whichever way it points. Eight places were asked whether the foot is a ring, and a flat between two of them was not seen:
 /// turned by 22.5 degrees about the bar's axis one of 8 stayed bare, 848.45 mm3, and one of 4 without a word. By hand, with legs of
@@ -12260,26 +12274,48 @@ fn a_fillet_round_a_bar_goes_along_its_flat_whichever_way_it_points_w247() {
         for (degrees, tilt) in [(0.0_f64, false), (10.0, false), (22.5, false), (22.5, true), (37.0, true)] {
             let turned = solidcraft_kernel::transform(&bar, [0.0; 3].into(), [0.0; 3].into(), UP.into(), degrees.to_radians()).unwrap();
             let (bar, plate) = (tilted(&turned, tilt), tilted(&plate, tilt));
-            // (on the round, square to the flats)
-            let foot = (0..bar.edge_count()).find(|&e| {
-                bar.edge_curve(e).is_some_and(|c| {
-                    let [a, b] = c.interval();
-                    let on = |t: f64| plate.face_within(c.point(a + (b - a) * t).unwrap(), 1e-6).unwrap().is_some();
-                    matches!(c.kind(), solidcraft_kernel::EdgeCurveKind::Circle { .. }) && on(0.0) && on(0.5)
-                })
-            });
-            let foot = foot.unwrap();
-            let curve = bar.edge_curve(foot).unwrap();
-            let [a, b] = curve.interval();
-            let at = curve.point(0.5 * (a + b)).unwrap();
-            let at = [at.x, at.y, at.z];
-            let s =
-                saved("fillet", &[("a", 3.0)], vec![("line", vec![edge_pick("bar", foot, at)])], |s| (s.face, s.all_around) = ("flat".into(), true));
-            let got = build_weld(&s, &[("plate", &plate), ("bar", &bar)]).unwrap();
+            let got = all_around_w247(&bar, &plate);
             let what = format!("{flats} flats of {wide}, {degrees}, tilted {tilt}");
             let v = volume_of(&got.bodies);
             assert!(got.bodies.len() == 1 && (v - want).abs() < 1.5e-5 * want, "{what}: {} bodies, {v} for {want}", got.bodies.len());
             assert!(!got.notices.iter().any(|n| n.text().is_some_and(|t| t.contains("stops"))), "{what}: {:?}", got.notices);
+        }
+    }
+}
+
+/// W247 (AlexanderMech, 2 Jan 2027): the bar above with a rib or a key out of it in the flat's place, and with a hole or a notch in the middle of
+/// its flat, at the foot. Round a rib between two of the eight places the bead went round the bar alone and into the rib, 817.87 mm3. By
+/// hand a flat bead fills what is lower than L less the way to the foot, so it is the sum over t from 0 to L of the area within t of the
+/// foot less the foot's own: the disc 15 + t, and past it the rib's strip with its rounded end. A flat with a hole has the same bead at
+/// every angle: that beside the hole, as where the bar is not turned.
+#[test]
+fn a_fillet_round_a_bar_goes_round_its_rib_and_past_a_hole_in_its_flat_w247() {
+    let plate = block([-60.0, -60.0, -8.0], [60.0, 60.0, 0.0]);
+    let bar = solidcraft_kernel::cylinder([0.0; 3].into(), UP.into(), 15.0, 40.0).unwrap();
+    let turned =
+        |body: &Body, degrees: f64| solidcraft_kernel::transform(body, [0.0; 3].into(), [0.0; 3].into(), UP.into(), degrees.to_radians()).unwrap();
+    let with = |body: &Body, tool: &Body, op: BoolOp| solidcraft_kernel::boolean(body, tool, op).unwrap().unwrap();
+    for (wide, out, want) in [(1.0, 18.0, 973.593), (4.0, 18.0, 977.569), (8.0, 18.0, 986.143), (4.0, 16.0, 942.458)] {
+        let ribbed = with(&bar, &block([10.0, -0.5 * wide, 0.0], [out, 0.5 * wide, 40.0]), BoolOp::Union);
+        for degrees in [0.0, 22.5, 37.0] {
+            let got = all_around_w247(&turned(&ribbed, degrees), &plate);
+            let v = volume_of(&got.bodies);
+            assert!(got.bodies.len() == 1 && (v - want).abs() < 1.5e-5 * want, "a rib {wide} wide out to {out} at {degrees}: {v} for {want}");
+        }
+    }
+    let hole = solidcraft_kernel::cylinder([5.0, 0.0, 0.0].into(), [1.0, 0.0, 0.0].into(), 1.0, 20.0).unwrap();
+    let notch = block([5.0, -1.0, -1.0], [20.0, 1.0, 2.0]);
+    for wide in [4.0_f64, 8.0, 11.7] {
+        let flat = with(&bar, &block([(225.0 - 0.25 * wide * wide).sqrt(), -20.0, -1.0], [40.0, 20.0, 41.0]), BoolOp::Cut);
+        for (what, tool) in [("hole", &hole), ("notch", &notch)] {
+            let holed = with(&flat, tool, BoolOp::Cut);
+            let built = [0.0, 22.5, 37.0].map(|degrees| all_around_w247(&turned(&holed, degrees), &plate));
+            let [one, ..] = built.each_ref().map(|got| (got.bodies.len(), volume_of(&got.bodies)));
+            assert!(one.0 == 2 && one.1 > 880.0, "a {what} in a flat {wide} wide: {one:?}");
+            for got in &built {
+                let v = volume_of(&got.bodies);
+                assert!(got.bodies.len() == one.0 && (v - one.1).abs() < 1e-5 * one.1, "a {what} in a flat {wide} wide: {v} for {one:?}");
+            }
         }
     }
 }

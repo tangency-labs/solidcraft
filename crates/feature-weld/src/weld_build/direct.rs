@@ -76,10 +76,15 @@ pub(super) fn ring_runs_off(bodies: [&Body; 2], ring: &Ring, gap: f64) -> Option
     Some(bridged(runs, |open| bodies.iter().any(|body| is_slit(body, ring, open))))
 }
 
-/// Whether the round part `body` of `ring` is cut flat somewhere: its wall stands back from the circle between two edges up it, by more than
-/// [`TOUCH`], and its foot goes on there, with the part's own metal right behind the line from the one edge to the other. Behind that
-/// line a keyway, a notch and a slit are open. [`ring_runs`] does not tell a narrow flat: one 4 wide on a bar of radius 15 stands back 0.13 and
-/// turns by 7.7 degrees at its edges, as a wall does that bends away. `None` where an edge cannot be read.
+/// The shares of a piece of a round wall between two edges that [`cut_flat`] asks at: a hole or a notch in the middle of a flat is none of
+/// the flat's ends.
+const ASKED_AT: [f64; 5] = [0.5, 0.125, 0.875, 0.25, 0.75];
+
+/// Whether the foot of the round part `body` of `ring` leaves the circle somewhere and goes on there: between two edges up the wall no
+/// face is within [`TOUCH`] of the circle, but the part's own metal is right behind the line from the one edge to the other. So it is along
+/// a flat, where the wall stands back, and round a rib or a key that stands out. Behind that line a keyway, a notch and a slit are open; one
+/// of them in the middle of a flat leaves the flat beside it ([`ASKED_AT`]). [`ring_runs`] does not tell a narrow flat: one 4 wide on a bar of
+/// radius 15 stands back 0.13 and turns by 7.7 degrees at its edges, as a wall does that bends away. `None` where an edge cannot be read.
 pub(super) fn cut_flat(body: &Body, ring: &Ring) -> Option<bool> {
     let Ring { n, centre, radius, out, y, z, .. } = *ring;
     let wall = Track::OnWall { centre, n, y, radius, up: BESIDE };
@@ -88,14 +93,16 @@ pub(super) fn cut_flat(body: &Body, ring: &Ring) -> Option<bool> {
     if pieces.len() < 2 {
         return Some(false);
     }
-    let middles: Vec<Vec3> = pieces.iter().map(|&[a, b]| Vec3::from(wall.at(0.5 * (a + b)))).collect();
-    let held = body.points_within_faces(&middles, TOUCH).ok().filter(|held| held.len() == pieces.len())?;
+    let asked: Vec<([f64; 2], f64)> = pieces.iter().flat_map(|&piece| ASKED_AT.map(|share| (piece, share))).collect();
+    let angle = |([a, b], share): ([f64; 2], f64)| a + (b - a) * share;
+    let on_wall: Vec<Vec3> = asked.iter().map(|&at| Vec3::from(wall.at(angle(at)))).collect();
+    let held = body.points_within_faces(&on_wall, TOUCH).ok().filter(|held| held.len() == asked.len())?;
     // (in from the line for a bar, out from it for a hole's wall)
-    let behind = |&[a, b]: &[f64; 2]| {
-        let radial = ring_foot(centre, radius, y, z, 0.5 * (a + b)).1;
-        vadd(openings::between([wall.at(a), wall.at(b)], 0.5), vscale(radial, -out * TOUCH))
+    let behind = |at: ([f64; 2], f64)| {
+        let radial = ring_foot(centre, radius, y, z, angle(at)).1;
+        vadd(openings::between(at.0.map(|end| wall.at(end)), at.1), vscale(radial, -out * TOUCH))
     };
-    let mut off = pieces.iter().zip(&held).filter(|(_, held)| !**held).map(|(piece, _)| behind(piece));
+    let mut off = asked.iter().zip(&held).filter(|(_, held)| !**held).map(|(&at, _)| behind(at));
     Some(off.any(|p| matches!(body.classify_point(p.into()), Ok(PointClass::Inside))))
 }
 
