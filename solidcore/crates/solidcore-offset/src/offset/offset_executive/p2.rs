@@ -7485,6 +7485,13 @@ fn run_shell_offset_closing(
                 return Ok((cavity, corners));
             }
         }
+        // (not upstream, solidcraft#41079) a thread whose teeth the wall thins: the plain body's
+        // cavity less the grooves' dilation
+        if let Some(cavity) =
+            super::thin_thread::cavity(kernel, &attributed, faces, options, notifications)?
+        {
+            return Ok((cavity, corners));
+        }
         // (not upstream, solidcraft#29672) a rod whose modelled thread the wall consumes: its
         // cavity is its core's
         let core = screw_reach::thread_core::rod_core(kernel, &attributed, faces, t)?;
