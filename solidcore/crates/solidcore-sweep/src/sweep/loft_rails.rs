@@ -597,11 +597,13 @@ fn common_denominators(curves: &mut [NurbCurve], stands_for: &[usize]) -> Result
 /// Bring the weights of each compatible spline close to 1, each curve still over a denominator
 /// of its own, where the product of them all would be of too high a degree. On each Bezier span
 /// the factor is the cubic with the value and the slope of one over the weight at both ends, so
-/// the weight is 1 there and has no slope. Blended point by point with the others, curves that
-/// meet then still meet, and a curve that is smooth where its spans meet stays smooth there.
-/// (Beside an end the weight rises steeply from, the cubic falls by at most three quarters, so
-/// it stays positive; the weight then keeps some of its slope there.) The degree grows by
-/// three, whatever the number of denominators.
+/// the weight is 1 there and has no slope. Blended point by point with the others, a curve that
+/// is smooth where its spans meet then stays smooth there. The skin runs through the control
+/// points times their weights. So where two curves of a section meet, their walls share an edge
+/// between the stations too only if each curve's weight there is the same in every section, as
+/// it is here and over a common denominator. (Beside an end the weight rises steeply from, the
+/// cubic falls by at most three quarters, so it stays positive; the weight then keeps some of
+/// its slope there.) The degree grows by three, whatever the number of denominators.
 fn own_denominators(curves: &mut [NurbCurve]) -> Result<()> {
     multiply_spans(curves, |pieces, own, span| {
         let piece = pieces
@@ -3711,9 +3713,10 @@ mod tests {
     /// same parameters.
     ///
     /// The arcs are of one, two and three spans, so the stations between nine have joints that are
-    /// inside some of the sections' arcs and between two spans of others. Every station keeps its
-    /// ends on the straight lines through the sections' (it would leave its neighbour if the
-    /// weights there differed) and is tangent to itself at the joints, as every arc is.
+    /// inside some of the sections' arcs and between two spans of others. Every station is tangent
+    /// to itself at the joints, as every arc is (with the arcs' drawn weights it would bend there
+    /// by up to 0.004 radians), and ends on the straight lines through the sections' ends, with
+    /// the weight 1.
     #[test]
     fn nine_arcs_keep_their_own_weights_and_their_stations_stay_smooth() {
         let arcs: Vec<Curve> = (0..9)
@@ -3768,7 +3771,8 @@ mod tests {
     }
 
     /// Two curves of degree 9 and of different weights have a product of degree 18 too. Between
-    /// them the loft goes straight, from the first curve as it was drawn to the second.
+    /// them the loft goes straight, from the first curve as it was drawn to the second. They were
+    /// drawn with weights of 1.5 and 3 at one end; both get 1 there, as at the other.
     #[test]
     fn two_curves_of_their_own_weights_are_blended_from_one_to_the_other() {
         let curve = |rise: f64, z: f64| {
@@ -3787,6 +3791,12 @@ mod tests {
         let ends = [curve(0.5, 0.0), curve(2.0, 10.0)];
         let given: [&[&Curve]; 2] = [&[&ends[0]], &[&ends[1]]];
         let sections = paired_sections(&given, "unpaired", Ok(())).unwrap();
+        for section in &sections {
+            let weights = section[0].0.weights.as_ref().unwrap();
+            for w in [weights.first(), weights.last()] {
+                assert!((w.unwrap() - 1.0).abs() < 1e-14, "{w:?}");
+            }
+        }
         for (v, end) in [(0.0, &ends[0]), (1.0, &ends[1])] {
             let station = blend(&sections, &[], v).unwrap();
             let drawn = Plain::of(end).unwrap().nurb().unwrap();
