@@ -10546,6 +10546,37 @@ mod glass_tests {
         assert_eq!(pixel(&render(&mut renderer, 7, &[far_opaque, near_thin], false), 32), first);
     }
 
+    /// Ambient occlusion darkens the floor beside a step plainly, while the open floor away from it
+    /// stays as bright as without it (#23541).
+    #[test]
+    fn ambient_occlusion_plainly_darkens_corners_and_leaves_open_faces() {
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let depth = Some(crate::depth_format(&device, true));
+        let mut renderer = Renderer::new(&device, GpuTarget { format, depth, samples: 1, tess: false, oit: false, edges: false }, None);
+        // The floor just right of the step at x = 0, and far from it, both in the middle row.
+        let mut drawn = |key: u64, radius: f32| -> [i32; 2] {
+            let mut scene = GpuScene::default();
+            let grey = scene.color([200, 200, 200, 255]);
+            for (left, right, z) in [(-10.0_f32, 10.0_f32, 0.0_f32), (-10.0, 0.0, 2.0)] {
+                for [x, y] in [[left, -10.0], [right, -10.0], [right, 10.0], [left, -10.0], [right, 10.0], [left, 10.0]] {
+                    scene.tri([x, y, z], [0.0, 0.0, 1.0], grey);
+                }
+            }
+            let mut frame = test_frame(scene, 1.0);
+            (frame.key, frame.ao_radius) = (key, radius);
+            let picture = render_frame(&mut renderer, &device, &queue, &frame, true);
+            [34, 60].map(|column| i32::from(picture[(32 * 64 + column) * 4]))
+        };
+        let ([bare, open], [corner, far]) = (drawn(1, 0.0), drawn(2, 3.0));
+        assert_eq!((bare, far), (open, open), "one flat floor without ambient occlusion, and its open part with it");
+        assert!(corner * 100 < bare * 86 && corner * 100 > bare * 40, "{bare} without, {corner} beside the step");
+    }
+
     /// A raised line lying on a sloping face shows its whole width however finely the frame is
     /// supersampled. Face bias covers ordinary edges, but a thick highlight still needs its
     /// own lift on steep faces. Keep both the narrow Form line and the thick highlight covered.

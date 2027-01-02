@@ -814,6 +814,10 @@ fn ao_turn(pos: vec2<f32>) -> f32 {
     return (f32(v) + 0.5) / 16.0;
 }
 
+/// The power the visibility is raised to, so that corners and contacts can be told from the light
+/// falling off by itself (#23541). Open surfaces, where it is 1, keep their colour.
+const AO_STRENGTH: f32 = 2.5;
+
 /// The lit pass's occlusion: the blurred term where this point falls in the map, whatever the
 /// window's viewport offset and supersampling.
 fn occlusion(i: TOut) -> f32 {
@@ -824,7 +828,8 @@ fn occlusion(i: TOut) -> f32 {
     let q = u.vp * vec4<f32>(i.wp, 1.0);
     if (q.w <= 0.0) { return 1.0; }
     let uv = vec2<f32>(q.x / q.w * 0.5 + 0.5, 0.5 - q.y / q.w * 0.5);
-    return textureLoad(ao_map, clamp(vec2<i32>(uv * vec2<f32>(size)), vec2<i32>(0), size - vec2<i32>(1)), 0).x;
+    let visible = textureLoad(ao_map, clamp(vec2<i32>(uv * vec2<f32>(size)), vec2<i32>(0), size - vec2<i32>(1)), 0).x;
+    return pow(max(visible, 0.0), AO_STRENGTH);
 }
 
 // Cosine-weighted hemisphere samples, the pattern turned by a different angle at each pixel.

@@ -53,6 +53,8 @@ samples, and the full 32 follow once the view has held still for 0.25 s, the set
 adaptive supersampling uses (#7165). `ui.screenshot` waits for that full-quality frame (at most half a second). The radius follows
 model size, and depth-range rejection avoids shadows from distant foreground objects.
 It supports orthographic and perspective cameras and respects section clipping.
+The share of open samples is raised to the power 2.5 (`AO_STRENGTH` in viewport.wgsl), which makes
+corners and contacts plain to see and leaves open surfaces as bright as without the effect (#23541).
 Wireframe, transparent bodies, overlays and surface-analysis colours are unaffected.
 Disabling it skips the depth prepass and sampling and releases the full-size depth map.
 
