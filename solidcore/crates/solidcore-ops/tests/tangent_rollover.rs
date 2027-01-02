@@ -5383,11 +5383,13 @@ fn clamped_uniform_knots(n: usize, degree: usize) -> Vec<f64> {
 
 /// A tooth standing on a disc of radius `disc` about the z axis, both `TOOTH_HEIGHT` tall on
 /// z = 0 and joined: each side of the tooth a straight piece along y = +-w from inside the disc to
-/// the first of `points`, then the control point spline of `degree` over `points` out to the
-/// tip (the side at y = -w its mirror image), and the tip an arc about the disc's axis.
-fn tooth_on_disc(disc: f64, degree: usize, points: &[[f64; 2]]) -> Body {
+/// the first of `points`, then the control point spline of `degree` over `points` (the side at
+/// y = -w its mirror image), and the tip an arc about the disc's axis. With `corner`, the spline
+/// ends in a sharp corner and the side runs on straight to `corner`, and the tip is the line
+/// between `corner` and its mirror image.
+fn tooth_on_disc(disc: f64, degree: usize, points: &[[f64; 2]], corner: Option<[f64; 2]>) -> Body {
     let [x0, w] = points[0];
-    let [xt, yt] = points[points.len() - 1];
+    let [xe, ye] = points[points.len() - 1];
     let start = (disc * disc - w * w).sqrt() - 0.05;
     let knots = clamped_uniform_knots(points.len(), degree);
     let spline = |side: f64, reversed: bool| {
@@ -5409,22 +5411,28 @@ fn tooth_on_disc(disc: f64, degree: usize, points: &[[f64; 2]]) -> Body {
         start: [a[0], a[1], 0.0],
         end: [b[0], b[1], 0.0],
     };
-    let tip = det::atan2(yt, xt);
-    let profile = vec![
-        line([start, -w], [x0, -w]),
-        spline(-1.0, false),
-        Curve::Arc {
+    let tip = det::atan2(ye, xe);
+    let mut profile = vec![line([start, -w], [x0, -w]), spline(-1.0, false)];
+    match corner {
+        Some([xc, yc]) => profile.extend([
+            line([xe, -ye], [xc, -yc]),
+            line([xc, -yc], [xc, yc]),
+            line([xc, yc], [xe, ye]),
+        ]),
+        None => profile.push(Curve::Arc {
             center: [0.0, 0.0, 0.0],
             axis: [0.0, 0.0, 1.0],
             reference: [1.0, 0.0, 0.0],
-            radius: det::hypot(xt, yt),
+            radius: det::hypot(xe, ye),
             start: -tip,
             end: tip,
-        },
+        }),
+    }
+    profile.extend([
         spline(1.0, true),
         line([x0, w], [start, w]),
         line([start, w], [start, -w]),
-    ];
+    ]);
     let tooth = extrude(
         &profile,
         [0.0, 0.0, 1.0],
@@ -5677,7 +5685,7 @@ fn a_tooth_root_round_past_its_straight_piece_rolls_onto_the_spline() {
         (&parabola[..], 2, 0.4, [-1.0, 1.0].as_slice()),
     ] {
         let case = format!("degree {degree}, r {r}, {} edges", sides.len());
-        let b = tooth_on_disc(disc, degree, side);
+        let b = tooth_on_disc(disc, degree, side, None);
         let before = b.volume(1e-10).unwrap();
         let edges: Vec<usize> = sides
             .iter()
@@ -5701,6 +5709,75 @@ fn a_tooth_root_round_past_its_straight_piece_rolls_onto_the_spline() {
             "{case}: volume {volume}, expected {}",
             before + added
         );
+    }
+}
+
+/// The tooth's side past its straight piece a parabola only `ls` long (`y = 1.5 - 0.075 (x -
+/// 20.25)^2`, one quadratic span), which ends at E in a sharp corner where the side runs on
+/// straight, 45 degrees down. Rolled onto the parabola, a round r 0.4 whose contact lies past E
+/// leaves it there: it is refused as too large ("a contact line leaves the face it rolls on"),
+/// the body unchanged, naming the radius whose contact is E itself. That ball's centre is
+/// E + r n (n the parabola's unit normal at E, away from the tooth) and lies R + r from the disc's
+/// axis, so r = (|E|^2 - R^2) / (2 (R - E . n)). Where the contact lies on the parabola, the
+/// round builds, with the section of [`tooth_root_section`].
+#[test]
+fn a_tooth_root_round_past_a_short_spline_is_refused_where_the_spline_ends() {
+    fixes();
+    let (disc, r, x0) = (20.05, 0.4, 20.25);
+    let root = ((disc * disc - 2.25_f64).sqrt(), 1.5);
+    for ls in [0.05, 0.09, 0.13] {
+        let e = [x0 + ls, 1.5 - 0.075 * ls * ls];
+        let side = [[x0, 1.5], [x0 + ls / 2.0, 1.5], e];
+        // the parabola's slope at E is -0.15 ls
+        let l = det::hypot(1.0, 0.15 * ls);
+        let n = [0.15 * ls / l, 1.0 / l];
+        let fits =
+            (e[0] * e[0] + e[1] * e[1] - disc * disc) / (2.0 * (disc - e[0] * n[0] - e[1] * n[1]));
+        let corner = [e[0] + det::cos(PI / 4.0), e[1] - det::sin(PI / 4.0)];
+        for sides in [[1.0].as_slice(), [-1.0, 1.0].as_slice()] {
+            let case = format!("ls {ls}, {} edges", sides.len());
+            let b = tooth_on_disc(disc, 2, &side, Some(corner));
+            let before = b.volume(1e-10).unwrap();
+            let edges: Vec<usize> = sides
+                .iter()
+                .map(|&s| edge_at(&b, [root.0, s * root.1, TOOTH_HEIGHT / 2.0]))
+                .collect();
+            let built = blend(
+                &b,
+                Blend::Round,
+                &edges,
+                &vec![r; edges.len()],
+                &[],
+                Corners::Filled,
+            );
+            if fits > r {
+                built.unwrap_or_else(|err| panic!("{case}: {err:?}"));
+                let report = b.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{case}: {report}");
+                let added =
+                    TOOTH_HEIGHT * tooth_root_section(disc, r, 2, &side) * sides.len() as f64;
+                let volume = b.volume(1e-10).unwrap();
+                assert!(
+                    (volume - before - added).abs() < 1e-6,
+                    "{case}: volume {volume}, expected {}",
+                    before + added
+                );
+                continue;
+            }
+            match built {
+                Err(Error::TooLarge {
+                    why: Some(RoomReason::RailLeavesFace),
+                    below: Some(below),
+                    ..
+                }) => assert!((below - fits).abs() < 1e-6, "{case}: {below} for {fits}"),
+                other => panic!("{case}: {other:?}"),
+            }
+            let after = b.volume(1e-10).unwrap();
+            assert!(
+                (after - before).abs() < 1e-9,
+                "{case}: the body is unchanged, {after}"
+            );
+        }
     }
 }
 
