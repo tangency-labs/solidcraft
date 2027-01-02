@@ -5,8 +5,9 @@
 //! the release notes and Download, Skip this version and Remind me later.
 //!
 //! A launcher (ArtCraft Launcher) can manage this copy: `SOLIDCRAFT_MANAGED_BY=<its name>`, or its
-//! `installed.json` records this installation. The checks run as before, but the window only says
-//! to update SolidCraft in that launcher: no Update now, no AppImage replacement, no Download.
+//! `installed.json` records this installation. The checks run as before, but for a copy other than
+//! an AppImage the window only says to update SolidCraft in that launcher: no Update now, no
+//! Download. An AppImage is updated here, and the launcher's record of it follows (`launcher_record`).
 //!
 //! The request is the only thing sent: no identifiers, no usage data. A short timeout keeps it
 //! from hanging, a failed check (offline, rate limited) stays silent and is retried later, and
@@ -418,6 +419,14 @@ fn this_managed_by(kind: &InstallKind) -> Option<String> {
 #[cfg(target_arch = "wasm32")]
 fn this_managed_by(_kind: &InstallKind) -> Option<String> {
     None
+}
+
+/// The launcher that keeps this copy up to date, when the window leaves the update to it. An
+/// AppImage is updated from the window like any other (the launcher's record follows it, see
+/// `launcher_record`), so only the other copies are the launcher's.
+fn launcher_manages(app: &mut SolveApp) -> Option<String> {
+    let manager = app.updater.managed_by()?.to_string();
+    (!matches!(app.updater.kind(), InstallKind::AppImage(_))).then_some(manager)
 }
 
 impl InstallKind {
@@ -1097,8 +1106,8 @@ pub fn install_method(app: &mut SolveApp) -> Option<install::Method> {
     if STORE_BUILD {
         return None;
     }
-    // A launcher updates its copies itself: no Update now, no replacing the AppImage under it.
-    if app.updater.managed_by().is_some() {
+    // A launcher updates its copies itself: no Update now, no replacing the package under it.
+    if launcher_manages(app).is_some() {
         return None;
     }
     if app.services.http_get.is_none() || app.services.http_download.is_none() {
@@ -1143,6 +1152,9 @@ pub fn start_install(app: &mut SolveApp, ctx: &egui::Context) {
         let net = install::Net { get, download, feed, feed_url, cap };
         let spawned = std::thread::Builder::new().name("update-install".into()).spawn(move || {
             let result = install::run(&release, &kind, &method, std::env::consts::ARCH, &net, &staging, &progress);
+            if let (InstallKind::AppImage(old), Ok(install::Outcome::Restart(new))) = (&kind, &result) {
+                launcher_record::follow_update(old, new, release.version());
+            }
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -1366,7 +1378,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(release) = app.updater.release.clone() else { return };
     let kind = app.updater.kind().clone();
     let install = install_method(app);
-    let managed = app.updater.managed_by().map(str::to_string);
+    let managed = launcher_manages(app);
     let arch = std::env::consts::ARCH;
     let t = Tokens::get();
     let language = solidcraft_ui_text::effective_language(&app.preferences.language);
@@ -1607,7 +1619,7 @@ pub fn prefs_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
         tr!("update.prefs_web").to_string()
     } else if policy == Some(false) {
         tr!("policy.updates_off").to_string()
-    } else if can && let Some(manager) = app.updater.managed_by().map(str::to_string) {
+    } else if can && let Some(manager) = launcher_manages(app) {
         tr!("update.prefs_managed", version = current_version(), manager = &manager)
     } else if can {
         tr!("update.prefs_note", version = current_version(), kind = kind.label())
@@ -1977,6 +1989,8 @@ fn show_markdown_blocks(ui: &mut egui::Ui, blocks: &[Block], t: &Tokens, inline_
 
 pub mod at_quit;
 pub mod install;
+#[cfg(not(target_arch = "wasm32"))]
+mod launcher_record;
 pub mod others;
 
 #[cfg(test)]
