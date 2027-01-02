@@ -714,9 +714,9 @@ fn a_recess_whose_rim_and_wall_the_shell_uses_up_keeps_its_hollow() {
 
 /// The part of the test before turned a quarter only, slant 0.3: its rim and the recess's wall are
 /// sectors. The two cut sides move in by 2 as well, so at each level the hollow is what the
-/// quarter of radius `r` has past 2 from both, `r^2 (acos(2 / r) - asin(2 / r)) / 2
-/// - 2 sqrt(r^2 - 4) + 4`, less the same of the recess's radius above 14. Summed by Simpson's rule
-/// over 400 slices.
+/// quarter of radius `r` has past 2 from both,
+/// `r^2 (acos(2 / r) - asin(2 / r)) / 2 - 2 sqrt(r^2 - 4) + 4`,
+/// less the same of the recess's radius above 14. Summed by Simpson's rule over 400 slices.
 #[test]
 fn a_quarter_of_a_recessed_part_with_a_used_up_rim_keeps_its_hollow() {
     all_fixes();
