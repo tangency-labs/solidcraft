@@ -4262,6 +4262,51 @@ fn fold_and_jog_dialogs_bend_the_sheet_whose_face_is_picked() {
     }
 }
 
+/// #39315: Fold's Bend Line and Jog's Jog Line took an origin or construction axis, which the
+/// command refused. They take a line of a 2D sketch.
+#[test]
+fn fold_and_jog_take_a_sketch_line_and_no_axis() {
+    use crate::viewport::Hit;
+    for id in ["sheet.fold", "sheet.jog"] {
+        let mut app = SolveApp::new(Session::default(), Services::default());
+        app.home.open = false;
+        app.run("sheet.manage_rules", json!({"name": "Two", "thickness": 2, "bend_radius": 2, "active": true})).unwrap();
+        app.run("sketch.create", json!({"plane": "XY", "name": "Sheet"})).unwrap();
+        app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+        app.run("sheet.flange", json!({"type": "base", "sketch": "Sheet"})).unwrap();
+        app.run("sketch.create", json!({"plane": "XY", "name": "LineSk"})).unwrap();
+        app.run("sketch.line", json!({"points": [[40, 0], [40, 60]], "ids": ["bend"]})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+        let sketch = app.session.doc.find_feature("LineSk").unwrap().id;
+        app.run("construct.axis.two_points", json!({"a": {"point": [40, 0, 0]}, "b": {"point": [40, 60, 0]}, "name": "Spine"})).unwrap();
+        let spine = app.session.doc.find_feature("Spine").unwrap().id;
+        let line = Sel::SketchCurve { id: "bend".into(), sketch: Some(sketch) };
+        let axes = [Sel::Axis { name: "Y".into(), feature: None }, Sel::Axis { name: "Spine".into(), feature: Some(spine) }];
+        for (sel, good) in axes.iter().map(|a| (a, false)).chain([(&line, true)]) {
+            app.session.selection.clear();
+            app.start(id);
+            let mut d = app.dialog.take().unwrap();
+            let hit = match sel {
+                Sel::Axis { name, feature } => Hit::Axis { name: name.clone(), feature: *feature },
+                _ => Hit::SketchCurve { sketch, id: "bend".into(), straight: true, point: Vec3::new(40.0, 30.0, 0.0), ink_frame: None },
+            };
+            assert_eq!(d.candidate(&app.session, &hit).as_ref(), good.then_some(sel), "{id}: {sel:?}");
+            let mut boxed = d.clone();
+            boxed.take_box(&app.session, vec![sel.clone()], false);
+            assert_eq!(!boxed.inputs[0].items.is_empty(), good, "{id}: a marquee over {sel:?}");
+            app.session.selection = vec![sel.clone()];
+            app.start(id);
+            let started = app.dialog.take().unwrap();
+            assert_eq!(!started.inputs[0].items.is_empty(), good, "{id} starts with {sel:?}");
+            d.inputs[0].items = vec![sel.clone()];
+            let built = apply_commands(&app, &d)
+                .and_then(|cmds| cmds.into_iter().try_for_each(|(c, p)| app.session.execute(&c, &p).map(|_| ()).map_err(|e| e.to_string())));
+            assert_eq!(built.is_ok(), good, "{id} with {sel:?}: {built:?}");
+        }
+    }
+}
+
 /// A stretch's relief describes the junction at its own far end, so splitting the stretch in two
 /// leaves the relief on the last part: the new junction in the middle takes none.
 #[test]

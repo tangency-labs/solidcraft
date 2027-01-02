@@ -176,6 +176,132 @@ fn axis_through_edge_and_cylinder_take_only_what_their_command_builds_from() {
     }
 }
 
+/// Whether the active field of `d` takes `sel`: a click and a marquee over it agree.
+fn field_takes(h: &Harness, d: &crate::dialogs::Dialog, sel: &Sel) -> bool {
+    let clicked = d.candidate(&h.app.session, &hit(sel));
+    let mut boxed = d.clone();
+    boxed.take_box(&h.app.session, vec![sel.clone()], false);
+    let boxed = boxed.inputs[d.active].items.clone();
+    assert_eq!(clicked.iter().cloned().collect::<Vec<_>>(), boxed, "a click and a marquee over {sel:?}");
+    clicked.is_some()
+}
+
+/// The window's commands run as they stand: whether they build.
+fn builds(h: &mut Harness, d: &crate::dialogs::Dialog) -> bool {
+    let Ok(cmds) = crate::dialogs::apply_commands(&h.app, d) else { return false };
+    cmds.into_iter().all(|(id, params)| h.app.run(&id, params).is_ok())
+}
+
+/// #39315: a Direction field took any edge, and the command then refused an elliptical or spline
+/// one. A straight edge gives its line and a round edge its axis.
+#[test]
+fn direction_fields_take_only_edges_with_a_direction() {
+    let mut h = shaft();
+    let (_, ellipse) = straight_and_ellipse(&mut h);
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Wave"})).unwrap();
+    h.app.run("sketch.spline.fit_point", json!({"points": [[20, 40], [26, 48], [34, 44], [40, 40]]})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[40, 40], [20, 40]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch": "Wave", "distance": 10, "operation": "new", "body_name": "Ridge"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Across"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[5, 35], [5, 55]], "ids": ["cut"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Rail"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[47, 0], [47, 20]], "ids": ["path"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.frames(2);
+    let (_, rim, _) = picks(&h);
+    let st = h.app.session.world_state().unwrap();
+    let edge = |body: &str, want: &dyn Fn(&[Vec3]) -> bool| {
+        let edges = &st.body(body).unwrap().mesh().edges;
+        let index = edges.iter().position(|e| want(e)).unwrap();
+        Sel::Edge { body: body.into(), index, point: crate::viewport::polyline_mid(&edges[index]) }
+    };
+    let upright = edge("Block", &|e| (e[0].z - e[e.len() - 1].z).abs() > 9.0);
+    let level = edge("Block", &|e| e.iter().all(|p| p.z > 9.0));
+    let spline = edge("Ridge", &|e| e.len() > 2 && e.iter().all(|p| p.z > 9.0));
+    let top = {
+        let b = st.body("Block").unwrap();
+        let index = (0..b.body.face_count()).find(|i| b.body.planar_face(*i).is_some_and(|f| f.normal().z > 0.5)).unwrap();
+        Sel::Face { body: "Block".into(), index, point: Vec3::new(3.0, 45.0, 10.0) }
+    };
+    let line =
+        |h: &Harness, sketch: &str, id: &str| Sel::SketchCurve { id: id.into(), sketch: Some(h.app.session.doc.find_feature(sketch).unwrap().id) };
+    let (cut, path) = (line(&h, "Across", "cut"), line(&h, "Rail", "path"));
+    let section = profile(&h);
+    for (cmd, field, preselected) in
+        // An edge selected before Rectangular Pattern stands for its body, in Objects.
+        [("solid.pattern.rectangular", 1, false), ("solid.sweep", 2, false), ("surface.ruled", 2, false), ("solid.split_face", 2, true)]
+    {
+        for (sel, good) in [(&upright, true), (&rim, true), (&ellipse, false), (&spline, false)] {
+            h.app.session.selection.clear();
+            h.app.start(cmd);
+            let mut d = h.app.dialog.take().unwrap();
+            match &mut d.kind {
+                Kind::Sweep { opts, .. } => {
+                    opts.orientation = 2;
+                    d.inputs.truncate(2);
+                    d.inputs.push(crate::dialogs_sweep::direction_input());
+                    d.inputs[0].items = vec![section.clone()];
+                    d.inputs[1].items = vec![path.clone()];
+                }
+                Kind::Surface(crate::dialogs_surface::Surf::Ruled { mode, .. }) => {
+                    *mode = 3;
+                    d.inputs[0].items = vec![level.clone()];
+                }
+                Kind::Surface(_) => {
+                    d.inputs[0].items = vec![top.clone()];
+                    d.inputs[1].items = vec![cut.clone()];
+                }
+                _ => d.inputs[0].items = vec![Sel::Body { name: "Block".into() }],
+            }
+            d.active = field;
+            assert_eq!(field_takes(&h, &d, sel), good, "{cmd}: {sel:?}");
+            d.inputs[field].items = vec![sel.clone()];
+            let before = h.app.session.doc.features.len();
+            assert_eq!(builds(&mut h, &d), good, "{cmd} with {sel:?}");
+            if good {
+                assert!(h.app.session.doc.features.len() > before, "{cmd}");
+                h.app.run("edit.undo", json!({})).unwrap();
+            }
+            if preselected {
+                h.app.session.selection = vec![sel.clone()];
+                h.app.start(cmd);
+                let d = h.app.dialog.take().unwrap();
+                assert_eq!(d.inputs[field].items, if good { vec![sel.clone()] } else { vec![] }, "{cmd} starts with {sel:?}");
+            }
+        }
+    }
+}
+
+/// #39315: Thread's Cylindrical face took a flat face, which the command refused.
+#[test]
+fn thread_takes_only_a_cylindrical_face() {
+    let mut h = shaft();
+    h.app.run("solid.cone", json!({"base": [80, 0, 0], "radius": 5, "top_radius": 2, "height": 10, "body_name": "Taper"})).unwrap();
+    h.frames(2);
+    let (wall, _, cap) = picks(&h);
+    let cone = {
+        use solidcraft_engine::kernel::{FaceSurface, face_surface};
+        let st = h.app.session.world_state().unwrap();
+        let b = st.body("Taper").unwrap();
+        let index = (0..b.body.face_count()).find(|i| matches!(face_surface(&b.body, *i), Some(FaceSurface::Cone { .. }))).unwrap();
+        Sel::Face { body: "Taper".into(), index, point: Vec3::new(83.5, 0.0, 5.0) }
+    };
+    for (sel, good) in [(&cap, false), (&cone, false), (&wall, true)] {
+        h.app.session.selection.clear();
+        h.app.start("solid.thread");
+        let mut d = h.app.dialog.take().unwrap();
+        assert_eq!(field_takes(&h, &d, sel), good, "{sel:?}");
+        h.app.session.selection = vec![sel.clone()];
+        h.app.start("solid.thread");
+        let started = h.app.dialog.take().unwrap();
+        assert_eq!(started.inputs[0].items, if good { vec![sel.clone()] } else { vec![] }, "starts with {sel:?}");
+        d.inputs[0].items = vec![sel.clone()];
+        assert_eq!(builds(&mut h, &d), good, "the command with {sel:?}");
+    }
+}
+
 #[test]
 fn revolve_keeps_a_round_pick_as_a_reference_and_reopens_it() {
     let mut h = shaft();

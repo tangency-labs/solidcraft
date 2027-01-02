@@ -3863,7 +3863,13 @@ fn modelled_thread_preview_updates_reports_errors_and_cancels_without_changes() 
 fn newer_options_reach_their_commands() {
     let mut app = boxed();
     // Thread: Modeled.
-    let side = face(&app, Vec3::new(20.0, 0.0, 10.0));
+    app.run("solid.cylinder", json!({"base": [100, 0, 0], "radius": 5, "height": 10, "operation": "new", "body_name": "Pin"})).unwrap();
+    let side = {
+        let st = app.session.model.state();
+        let pin = &st.body("Pin").unwrap().body;
+        let index = (0..pin.face_count()).find(|i| solidcraft_engine::kernel::cylinder_face(pin, *i).is_some()).unwrap();
+        Sel::Face { body: "Pin".into(), index, point: Vec3::new(105.0, 0.0, 5.0) }
+    };
     let mut d = start(&mut app, vec![side.clone()], "solid.thread");
     d.extra.insert("modeled".into(), json!(true));
     assert_eq!(apply_commands(&app, &d).unwrap()[0].1["modeled"], json!(true));
