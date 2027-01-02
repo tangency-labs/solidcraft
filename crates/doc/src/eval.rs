@@ -24120,7 +24120,7 @@ enum BlendPickTarget {
     /// This pick's direct upstream maker feature(s) are suppressed: skipped if other picks survive,
     /// or reported as a suppressed-maker error if no picks remain (distinct from deleted/reselect).
     Suppressed(Vec<String>),
-    /// An unnamed pick has no body with an edge at its point.
+    /// No body holds this pick. For a named pick only inspection continues after a loss.
     Lost,
 }
 
@@ -24136,6 +24136,7 @@ fn blend_bodies(
     f: &Feature,
     body: &Option<crate::BodyName>,
     pts: &[Vec3],
+    collect_lost: bool,
 ) -> Result<(Vec<BlendPickTarget>, Vec<String>, usize)> {
     if pts.is_empty() {
         if let Some(n) = body {
@@ -24187,7 +24188,7 @@ fn blend_bodies(
     }
     let has_names = f.edge_names.iter().any(|n| !n.is_empty());
     if !has_names {
-        if solid_count == 0 {
+        if solid_count == 0 && !collect_lost {
             return Err(no_solid_body_error(st));
         }
         let mut out = Vec::with_capacity(pts.len());
@@ -24205,7 +24206,7 @@ fn blend_bodies(
                 }
             }
         }
-        if lost == pts.len() {
+        if lost == pts.len() && !collect_lost {
             return Err(DocError::Invalid("none of the selected edges exist any more".into()));
         }
         return Ok((out, notes, lost));
@@ -24217,20 +24218,25 @@ fn blend_bodies(
     let names: Vec<&str> = pts.iter().enumerate().filter_map(|(j, q)| trusted_edge_name(f, j, *q)).collect();
     for (i, &p) in pts.iter().enumerate() {
         if let Some(stored) = f.edge_names.get(i).filter(|n| !n.is_empty()) {
-            let Some(name) = trusted_edge_name(f, i, p) else {
-                return Err(lost_blend_edge(doc, stored.as_str()));
-            };
-            let since = || crate::split_since::edge(st.bodies.iter().enumerate(), name, p).map(|(ti, _)| ti);
-            if let Some(ti) = named_body(st, name, p, &names).or_else(since) {
-                out.push(BlendPickTarget::Body(ti));
-            } else {
+            if let Some(name) = trusted_edge_name(f, i, p) {
+                let since = || crate::split_since::edge(st.bodies.iter().enumerate(), name, p).map(|(ti, _)| ti);
+                if let Some(ti) = named_body(st, name, p, &names).or_else(since) {
+                    out.push(BlendPickTarget::Body(ti));
+                    continue;
+                }
                 let makers = suppressed_edge_makers(doc, f, name);
                 if !makers.is_empty() {
                     out.push(BlendPickTarget::Suppressed(makers.into_iter().map(str::to_string).collect()));
-                } else {
-                    return Err(lost_blend_edge(doc, stored.as_str()));
+                    continue;
                 }
             }
+            // Keep the original slot, even when its saved name is untrusted. Never fall
+            // through to finding a different body's edge by the point alone.
+            if !collect_lost {
+                return Err(lost_blend_edge(doc, stored.as_str()));
+            }
+            out.push(BlendPickTarget::Lost);
+            lost += 1;
         } else {
             let (on, note) = body_on_edge_noted(st, &mut lines, p);
             notes.extend(note);
@@ -24514,7 +24520,39 @@ pub fn lost_blend_picks(doc: &Document, st: &ModelState, f: &Feature) -> Result<
         FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } => (edges, body),
         _ => return Ok(Vec::new()),
     };
-    Ok(resolve_saved_picks(doc, st, f, edges, body)?.0)
+    Ok(resolve_saved_picks(doc, st, f, edges, body, true)?.0)
+}
+
+/// The face slots a failed blend, shell or draft can no longer resolve in its input model.
+/// Keep the same name context and body scope as evaluation, but visit every slot, even after
+/// the first failure. A temporarily suppressed source can return with its original identity.
+pub fn lost_face_picks(doc: &Document, st: &ModelState, f: &Feature) -> Vec<usize> {
+    let faces = match &f.kind {
+        FeatureKind::Fillet { faces, .. } | FeatureKind::Shell { faces, .. } | FeatureKind::Draft { faces, .. } => faces,
+        _ => return Vec::new(),
+    };
+    let body = f.kind.face_body();
+    if body.is_some_and(|b| st.body(b).is_none() && suppressed_body_maker(doc, f, b).is_some()) {
+        return Vec::new();
+    }
+    let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
+    let _old = crate::old_cap_names::reading(&f.old_cap_names);
+    let mut lost = Vec::new();
+    for (i, pick) in faces.iter().enumerate() {
+        let found = match f.face_names.get(i).filter(|n| !n.is_empty()) {
+            Some(name) => {
+                crate::name_lookup::locate_face_on_body(st, body, name, pick.0).is_some() || !suppressed_edge_makers(doc, f, name).is_empty()
+            }
+            None => st
+                .bodies
+                .iter()
+                .any(|b| body.is_none_or(|n| b.name == n) && !b.body.is_mesh() && b.body.face_at_point(pick.0).ok().flatten().is_some()),
+        };
+        if !found {
+            lost.push(i);
+        }
+    }
+    lost
 }
 
 /// Where each corner setback of the fillet `f` is on the bodies in `st`, the model as it was
@@ -24527,7 +24565,7 @@ pub fn followed_setbacks(doc: &Document, st: &ModelState, f: &Feature) -> Result
     if setbacks.is_empty() {
         return Ok(out);
     }
-    for (ti, points) in resolve_saved_picks(doc, st, f, edges, body)?.1 {
+    for (ti, points) in resolve_saved_picks(doc, st, f, edges, body, false)?.1 {
         let Some(mb) = st.bodies.get(ti) else { continue };
         for (slot, at) in out.iter_mut().zip(setback_corners(&mb.body, f, &points)) {
             *slot = slot.or(at);
@@ -24546,8 +24584,9 @@ fn resolve_saved_picks(
     f: &Feature,
     edges: &[crate::Position],
     body: &Option<crate::BodyName>,
+    collect_lost: bool,
 ) -> Result<SavedPicks> {
-    let (targets, _, _) = blend_bodies(doc, st, f, body, &crate::plain(edges))?;
+    let (targets, _, _) = blend_bodies(doc, st, f, body, &crate::plain(edges), collect_lost)?;
     let mut lost = Vec::new();
     let mut found = Vec::new();
     let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
@@ -48047,7 +48086,7 @@ fn eval_feature_kind(
             {
                 (Vec::new(), Vec::new(), 0)
             } else {
-                blend_bodies(doc, st, f, body, &crate::plain(edges))?
+                blend_bodies(doc, st, f, body, &crate::plain(edges), false)?
             };
             let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
             let mut suppressed_makers: Vec<String> = Vec::new();

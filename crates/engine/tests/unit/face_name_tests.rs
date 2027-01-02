@@ -1475,6 +1475,355 @@ fn a_lost_fillet_edge_names_its_source_faces_after_an_upstream_edit() {
     }
 }
 
+const REPLACE_PICK: &str = "timeline.replace_reference";
+
+fn reopen_repaired(s: &Session) -> Session {
+    crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
+}
+
+#[test]
+fn inspecting_the_edited_l_plate_lists_every_missing_pick_in_input_order() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Outline"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[100,0],[100,40],[60,40],[60,70],[0,70]],"closed":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Outline","distance":15,"operation":"new_body","name":"Plate","body_name":"Bracket"}));
+    let edges = [[100, 40, 7], [60, 40, 7], [60, 70, 7], [0, 70, 7]];
+    let sides = [[80, 40, 7], [60, 55, 7]];
+    run(&mut s, "solid.fillet", json!({"edges":edges,"radius":"5 mm","name":"Corner rounds"}));
+    run(&mut s, "solid.draft", json!({"faces":sides,"neutral":"XY","angle":"2 deg","name":"Side draft"}));
+    run(&mut s, "sketch.edit", json!({"sketch":"Outline"}));
+    run(&mut s, "sketch.delete", json!({"entities":["l2","l3","l4","l5"]}));
+    run(&mut s, "sketch.line", json!({"points":["l1.end",[100,70],"l6.start"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let all = run(&mut s, "timeline.inspect", json!({"features":"all"}));
+    for (feature, input, kind, points) in [("Corner rounds", "edges", "edge", edges.as_slice()), ("Side draft", "faces", "face", sides.as_slice())] {
+        let row = all["features"].as_array().unwrap().iter().find(|f| f["name"] == feature).unwrap();
+        let missing = row["lost_references"].as_array().unwrap();
+        assert_eq!(missing.len(), points.len(), "{row}");
+        for (i, pick) in missing.iter().enumerate() {
+            assert_eq!(pick["index"], i);
+            assert_eq!(pick["input"], input);
+            assert_eq!(pick["kind"], kind);
+            assert_eq!(pick["point"], json!(points[i].map(f64::from)));
+            assert!(pick["origin"].as_str().unwrap().contains("Outline"), "{pick}");
+        }
+        let one = run(&mut s, "timeline.inspect", json!({"feature":feature}));
+        assert_eq!(one["lost_references"], row["lost_references"]);
+    }
+
+    // Repair the four independent slots in one rebuild, without changing their order.
+    let mut changes = [[100, 0, 7], [100, 70, 7], [0, 70, 7], [0, 0, 7]]
+        .into_iter()
+        .enumerate()
+        .map(|(index, point)| json!({"from":{"feature":"Corner rounds","input":"edges","index":index},"to":{"body":"Bracket","edge":point}}));
+    let mut params = changes.next().unwrap();
+    params["also"] = Value::Array(changes.collect());
+    let before = s.doc.to_json();
+    let result = run(&mut s, REPLACE_PICK, params);
+    assert_eq!(result["uses"].as_array().unwrap().len(), 4);
+    let repaired = run(&mut s, "timeline.inspect", json!({"feature":"Corner rounds"}));
+    assert!(repaired["error"].is_null(), "{repaired}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+}
+
+#[test]
+fn a_missing_middle_chamfer_pick_keeps_its_index_and_a_suppressed_maker_is_not_lost() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Outline"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":10,"name":"Plate","body_name":"Block"}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[40,10,10],[20,0,10],[0,10,10]],"body":"Block","distance":1,"name":"Bevel"}));
+    run(&mut s, "timeline.suppress", json!({"feature":"Plate","suppressed":true}));
+    let suppressed = run(&mut s, "timeline.inspect", json!({"feature":"Bevel"}));
+    assert!(suppressed["lost_references"].as_array().is_none_or(Vec::is_empty), "{suppressed}");
+    run(&mut s, "timeline.suppress", json!({"feature":"Plate","suppressed":false}));
+    run(&mut s, "sketch.edit", json!({"sketch":"Outline"}));
+    run(&mut s, "sketch.delete", json!({"entities":["l1"]}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[20,6],[40,0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let bevel = run(&mut s, "timeline.inspect", json!({"feature":"Bevel"}));
+    let lost = bevel["lost_references"].as_array().unwrap();
+    assert_eq!(lost.len(), 1, "{bevel}");
+    assert_eq!(lost[0]["index"], 1);
+    assert_eq!(lost[0]["point"], json!([20.0, 0.0, 10.0]));
+}
+
+#[test]
+fn inspecting_a_multi_body_blend_keeps_lost_indices_around_suppressed_and_live_picks() {
+    let mut s = crate::session();
+    for (x, name) in [(0, "Left"), (60, "Hidden"), (120, "Middle"), (180, "Right"), (240, "Last")] {
+        run(&mut s, "solid.box", json!({"corner":[x,0,0],"length":40,"width":30,"height":10,"name":name}));
+    }
+    run(&mut s, "solid.chamfer", json!({"edges":[[20,0,10],[80,0,10],[140,0,10],[200,0,10],[260,0,10]],"distance":1,"name":"Bevel"}));
+    let id = s.doc.features.last().unwrap().id;
+    let picks = s.reference_inputs(id);
+    assert_eq!(picks.len(), 5);
+    assert!(picks.iter().all(|pick| pick.body.is_none() && !pick.name.is_empty()));
+
+    // A saved blend with two missing makers and a third that can come back.
+    let mut saved = (*s.doc).clone();
+    saved.features[1].suppressed = true;
+    saved.features.retain(|f| f.name != "Left" && f.name != "Right");
+    let mut reopened = crate::session_new(saved);
+    let before = reopened.doc.to_json();
+    let bevel = run(&mut reopened, "timeline.inspect", json!({"feature":id}));
+    assert!(bevel["error"].is_string(), "{bevel}");
+    let lost = bevel["lost_references"].as_array().unwrap();
+    assert_eq!(lost.len(), 2, "{bevel}");
+    for (row, index) in lost.iter().zip([0, 3]) {
+        assert_eq!(row["index"], index);
+        assert_eq!(row["name"], picks[index].name);
+    }
+    assert_eq!(reopened.doc.to_json(), before);
+}
+
+#[test]
+fn a_shell_reports_the_missing_side_without_retargeting_it() {
+    let mut s = crate::session();
+    let id = block_shelled_at_its_first_side(&mut s);
+    replace_first_side(&mut s, [[0.0, 0.0], [40.0, 6.0]]);
+    let before = s.doc.to_json();
+    let shell = run(&mut s, "timeline.inspect", json!({"feature":id}));
+    let lost = shell["lost_references"].as_array().unwrap();
+    assert_eq!(lost.len(), 1);
+    assert_eq!(lost[0]["input"], "faces");
+    assert_eq!(lost[0]["index"], 0);
+    assert_eq!(lost[0]["kind"], "face");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+#[test]
+fn a_draft_and_fillet_follow_one_face_or_neither_and_undo_together() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"}));
+    run(&mut s, "solid.draft", json!({"faces":[[20,0,5]],"neutral":"XY","angle":"2 deg","body":"Block","name":"Taper"}));
+    run(&mut s, "solid.fillet", json!({"faces":["F1:-y"],"radius":1,"body":"Block","name":"Rounds"}));
+    let from = json!({"feature":"Taper","input":"faces","index":0,"name":"F1:-y"});
+    let to = json!({"body":"Block","face":[20,30,5],"name":"F1:+y"});
+    let before = s.doc.to_json();
+    let preview = run(&mut s, REPLACE_PICK, json!({"from":from,"to":to,"dry_run":true}));
+    assert_eq!(preview["uses"].as_array().unwrap().len(), 2);
+    assert_eq!(preview["applied"], false);
+    assert_eq!(s.doc.to_json(), before);
+    let invalid = json!({"from":from,"to":{"body":"Block","face":[20,15,10]}});
+    let failure = s.execute(REPLACE_PICK, &invalid).unwrap_err().to_string();
+    assert!(failure.contains("Taper"), "{failure}");
+    assert_eq!(s.doc.to_json(), before);
+    let applied = run(&mut s, REPLACE_PICK, json!({"from":from,"to":to}));
+    assert_eq!(preview["uses"], applied["uses"]);
+    let reopened = reopen_repaired(&s);
+    for f in &reopened.doc.features[1..] {
+        assert_eq!(f.face_names, ["F1:+y"]);
+        assert_eq!(shell_error(&reopened, f.id), None);
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+}
+
+#[test]
+fn a_pair_of_equal_holes_needs_a_pick_in_both_creation_orders() {
+    for order in [[10, 30], [30, 10]] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"Plate outline"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]}));
+        let old = run(&mut s, "sketch.circle.center", json!({"center":[20,15],"radius":3}))["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance":8,"body_name":"Plate"}));
+        run(&mut s, "solid.chamfer", json!({"edges":[[20,18,8]],"distance":0.5,"body":"Plate","name":"Rim"}));
+        run(&mut s, "sketch.edit", json!({"sketch":"Plate outline"}));
+        for x in order {
+            run(&mut s, "sketch.circle.center", json!({"center":[x,15],"radius":3}));
+        }
+        run(&mut s, "sketch.delete", json!({"entities":[old]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let from = json!({"feature":"Rim","input":"edges","index":0});
+        let before = s.doc.to_json();
+        let preview = run(&mut s, REPLACE_PICK, json!({"from":from,"dry_run":true}));
+        assert_eq!(preview["needs_pick"], true);
+        assert!(preview["uses"][0]["to"].is_null());
+        for to in [
+            json!({"body":"Plate","edge":[20,18,8]}),
+            json!({"body":"Plate","edge":[30,18,8],"name":"wrong rim"}),
+            json!({"body":"Plate","face":[30,18,8]}),
+            json!({"body":"Plate","index":0}),
+        ] {
+            assert!(s.execute(REPLACE_PICK, &json!({"from":from,"to":to})).is_err());
+        }
+        assert_eq!(s.doc.to_json(), before);
+        run(&mut s, REPLACE_PICK, json!({"from":from,"to":{"body":"Plate","edge":[30,18,8]}}));
+        let reopened = reopen_repaired(&s);
+        let rim = reopened.doc.features.last().unwrap();
+        assert_eq!(shell_error(&reopened, rim.id), None);
+        let state = reopened.model.state();
+        let plate = &state.body("Plate").unwrap().body;
+        // A 0.5 mm chamfer removes this point on the top surface at the right hole alone.
+        for (x, stays) in [(10.0, true), (30.0, false)] {
+            let at = Vec3::new(x, 18.25, 8.0);
+            let on = (0..plate.face_count()).any(|i| plate.point_lies_on_face(i, at, 1e-6).unwrap().is_some());
+            assert_eq!(on, stays, "hole at {x}, order {order:?}");
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
+fn reference_plane_heights(s: &mut Session) -> [f64; 3] {
+    ["Seat", "Gage", "Control"].map(|name| run(s, "inspect.section", json!({"plane":name}))["section"]["origin"][2].as_f64().unwrap())
+}
+
+#[test]
+fn replacing_a_base_face_changes_only_the_chosen_planes_even_when_two_coincide() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"name":"Base","body_name":"First"}));
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":16,"corner":[60,0,0],"name":"New base","body_name":"Second"}));
+    let ids = [("Seat", 2), ("Gage", 5), ("Control", 8)].map(|(name, offset)| {
+        run(&mut s, "construct.plane.offset", json!({"base":{"face":[20,15,10]},"offset":offset,"name":name}));
+        s.doc.features.last().unwrap().id
+    });
+    let from = json!({"feature":"Seat","input":"base","index":0,"name":"F1:+z"});
+    let to = json!({"body":"Second","face":[80,15,16],"name":"F2:+z"});
+    let mut change = json!({"from":from,"to":to,"features":["Seat","Gage"],"dry_run":true});
+    let before = s.doc.to_json();
+    let preview = run(&mut s, REPLACE_PICK, change.clone());
+    let uses = preview["uses"].as_array().unwrap();
+    assert_eq!(uses.len(), 3);
+    for (i, row) in uses.iter().enumerate() {
+        assert_eq!(row["feature"], ids[i]);
+        assert_eq!(row["from"]["name"], "F1:+z");
+        assert_eq!(row["selected"], i != 2);
+    }
+    assert!(uses[2]["to"].is_null());
+    for subset in [json!([]), json!(null), json!(["Seat", "Seat"]), json!(["Seat", "Base"])] {
+        assert!(s.execute(REPLACE_PICK, &json!({"from":from,"to":to,"features":subset})).is_err());
+    }
+    assert_eq!(s.doc.to_json(), before);
+    change["dry_run"] = json!(false);
+    let after = run(&mut s, REPLACE_PICK, change);
+    assert_eq!(preview["uses"], after["uses"]);
+    let repaired = s.doc.to_json();
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+    // Each section is an undoable view change. Measure on a copy to keep the repair redoable.
+    assert_eq!(reference_plane_heights(&mut s.scratch()), [12.0, 15.0, 18.0]);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.to_json(), repaired);
+    let mut reopened = reopen_repaired(&s);
+    assert_eq!(ids.map(|id| reopened.reference_inputs(id)[0].name.clone()), ["F2:+z", "F2:+z", "F1:+z"]);
+    assert_eq!(reference_plane_heights(&mut reopened), [18.0, 21.0, 18.0]);
+    run(&mut reopened, "timeline.edit", json!({"feature":"New base","set":{"height":"17 mm"}}));
+    assert_eq!(reference_plane_heights(&mut reopened), [19.0, 22.0, 18.0]);
+}
+
+/// A side made from two sketch lines in one straight line is one face, and a pick on it is saved by
+/// the line under it. Its replacement is too, for a face, an edge and the base of a plane.
+#[test]
+fn a_replacement_on_a_side_of_two_lines_is_saved_by_the_line_picked() {
+    for (x, line) in [(10, "F1:side:l1"), (30, "F1:side:l2")] {
+        for (command, params, input, from_kind) in [
+            ("solid.draft", json!({"faces":[[20,30,5]],"neutral":"XY","angle":"2 deg","body":"Plate","name":"User"}), "faces", "face"),
+            ("solid.chamfer", json!({"edges":[[20,30,10]],"distance":1,"body":"Plate","name":"User"}), "edges", "edge"),
+            ("construct.plane.offset", json!({"base":{"face":[20,30,5]},"offset":2,"name":"User"}), "base", "face"),
+        ] {
+            let mut s = crate::session();
+            run(&mut s, "sketch.create", json!({"plane":"XY","name":"Outline"}));
+            run(&mut s, "sketch.line", json!({"points":[[0,0],[20,0],[40,0],[40,30],[0,30]],"closed":true}));
+            run(&mut s, "sketch.finish", json!({}));
+            let made = run(&mut s, "solid.extrude", json!({"distance":10,"name":"Plate","body_name":"Plate"}))["feature"].as_u64().unwrap();
+            let line = line.replace("F1:", &format!("F{made}:"));
+            run(&mut s, command, params);
+            let id = s.doc.features.last().unwrap().id;
+            let from = json!({"feature":"User","input":input,"index":0});
+            let to = json!({"body":"Plate",(from_kind):[x, 0, if from_kind == "edge" { 10 } else { 5 }]});
+            let preview = run(&mut s, REPLACE_PICK, json!({"from":from,"to":to,"dry_run":true}));
+            let applied = run(&mut s, REPLACE_PICK, json!({"from":from,"to":to}));
+            assert_eq!(preview["uses"], applied["uses"], "{command} at {x}");
+            let reopened = reopen_repaired(&s);
+            assert_eq!(shell_error(&reopened, id), None, "{command} at {x}");
+            let name = &reopened.reference_inputs(id)[0].name;
+            assert!(name.split('|').any(|face| face == line), "{command} at {x}: {name}");
+        }
+    }
+}
+
+fn replace_seat_support(flush_cover: bool) {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"First"}));
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":16,"corner":[60,0,0],"body_name":"Second"}));
+    if flush_cover {
+        run(&mut s, "solid.box", json!({"length":40,"width":30,"height":5,"corner":[60,0,16],"body_name":"Cover"}));
+    }
+    run(&mut s, "construct.plane.offset", json!({"base":{"face":[20,15,10]},"offset":2,"name":"Seat"}));
+    let id = s.doc.features.last().unwrap().id;
+    if !flush_cover {
+        run(&mut s, "solid.shell", json!({"faces":[[80,15,16]],"body":"Second","thickness":1}));
+    }
+    let at = Vec3::new(80.0, 15.0, 16.0);
+    let holds = |state: &solidcraft_doc::ModelState, body: &str| {
+        let solid = &state.body(body).unwrap().body;
+        (0..solid.face_count()).any(|i| solid.point_lies_on_face(i, at, 1e-6).unwrap().is_some())
+    };
+    assert!(holds(&s.model.state_before(id), "Second"));
+    assert_eq!(holds(&s.model.state(), "Second"), flush_cover);
+    if flush_cover {
+        assert!(holds(&s.model.state_before(id), "Cover"));
+    }
+    let from = json!({"feature":id,"input":"base","index":0});
+    let to = json!({"body":"Second","face":[80,15,16],"name":"F2:+z"});
+    let before = s.doc.to_json();
+    let preview = run(&mut s, REPLACE_PICK, json!({"from":from,"to":to,"dry_run":true}));
+    assert_eq!(s.doc.to_json(), before);
+    let applied = run(&mut s, REPLACE_PICK, json!({"from":from,"to":to}));
+    assert_eq!(preview["uses"], applied["uses"]);
+    let mut reopened = reopen_repaired(&s);
+    let pick = reopened.reference_inputs(id).pop().unwrap();
+    assert_eq!(pick.body.as_deref(), Some("Second"));
+    assert_eq!(pick.name, "F2:+z");
+    assert_eq!(run(&mut reopened, "inspect.section", json!({"plane":"Seat"}))["section"]["origin"][2], 18.0);
+}
+
+#[test]
+fn replacing_a_plane_base_uses_the_picked_body_at_a_flush_interface() {
+    replace_seat_support(true);
+}
+
+#[test]
+fn replacing_a_plane_base_uses_the_face_before_a_later_shell_opens_it() {
+    replace_seat_support(false);
+}
+
+#[test]
+fn replacement_rejects_stale_wrong_body_ambiguous_and_mechanically_incompatible_picks_atomically() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"First"}));
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":16,"corner":[60,0,0],"body_name":"Other"}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[20,0,10]],"body":"First","distance":1,"name":"Bevel"}));
+    run(&mut s, "solid.draft", json!({"faces":[[20,30,5]],"neutral":"XY","angle":"2 deg","body":"First","name":"Side"}));
+    let from = json!({"feature":"Bevel","input":"edges","index":0});
+    let to = json!({"body":"First","edge":[20,0,0]});
+    let before = s.doc.to_json();
+    for invalid in [
+        json!({"from":from}),
+        json!({"from":from,"to":{"body":"Other","edge":[80,0,16]}}),
+        json!({"from":from,"to":{"body":"First","edge":[0,0,0]}}),
+        json!({"from":from,"to":{"body":"First","edge":[20,0,0],"face":[20,0,5]}}),
+        json!({"from":from,"to":{"body":"First","edge":[20,0,0],"path":[44]}}),
+        json!({"from":{"feature":"Bevel","input":"edges","index":0,"name":"stale"},"to":to}),
+        json!({"from":from,"to":to,"also":[{"from":from,"to":to}]}),
+    ] {
+        assert!(s.execute(REPLACE_PICK, &invalid).is_err(), "{invalid}");
+    }
+    let second = json!({"from":{"feature":"Side","input":"faces","index":0},"to":{"body":"First","face":[20,15,10]}});
+    let error = s.execute(REPLACE_PICK, &json!({"from":from,"to":to,"also":[second]})).unwrap_err();
+    assert!(error.to_string().contains("Side"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    s.active_occurrence_path = Some(vec![44]);
+    assert!(s.execute(REPLACE_PICK, &json!({"from":from,"to":to})).is_err());
+    assert_eq!(s.doc.to_json(), before);
+}
+
 /// Regression for #42312: on a sheet-metal part with tear-relief edge flanges, fillet A is
 /// absorbed onto the sheet and geometric naming falls back for the tear-slit walls, which lie
 /// back-to-back with opposite-facing bend end faces. Breaking near-ties by face normal keeps

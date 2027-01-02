@@ -251,6 +251,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "timeline.replace_reference",
+            reason: "takes the saved pick and its replacement as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "select.same_surface",
             reason: "changes the selection at once, from the faces selected or named",
         })
