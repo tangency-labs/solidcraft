@@ -209,7 +209,8 @@ fn out_of_range() -> EngineError {
 
 impl Session {
     /// Mass, centre of mass and inertia of every occurrence and rigid group of the design, as
-    /// `assembly.mass_properties` returns them (kg, mm, kg·mm²), pending moves included.
+    /// `assembly.mass_properties` returns them (kg, mm, kg·mm²), pending moves included. An exploded
+    /// view shown moves nothing: it is display only ([`Session::uncaptured_moves`]).
     pub fn mass_properties(&self) -> Result<AssemblyMassResult> {
         self.mass_properties_listing(false)
     }
@@ -218,8 +219,9 @@ impl Session {
     /// placed more than once is listed at each of its placements, not at the first one only.
     pub fn mass_properties_listing(&self, every_placement: bool) -> Result<AssemblyMassResult> {
         let mut doc = self.doc.active_assembly().into_owned();
+        let moves = self.uncaptured_moves();
         for occurrence in &mut doc.occurrences {
-            if let Some(transform) = self.pending_moves.get(&occurrence.id) {
+            if let Some(transform) = moves.get(&occurrence.id) {
                 occurrence.transform = *transform;
             }
         }

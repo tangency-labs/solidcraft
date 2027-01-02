@@ -18430,6 +18430,47 @@ fn a_set_back_beside_a_wall_counts_from_the_end_of_the_flat_edge() {
     assert_eq!(classes, ["outside", "inside", "inside", "outside", "inside"], "{got}");
 }
 
+/// Set-backs or extensions that no end of the feature takes, each being a corner between two of its
+/// edges, are named in the feature's warning, once and also when they are set later; the part is the
+/// one without them (#44780). Where an end takes them it says nothing, and neither does a flange
+/// without them. On flanges that are features of their own the set-backs do apply.
+#[test]
+fn a_set_back_that_no_end_takes_is_named_in_the_warning() {
+    let ring = json!([[50, 0, 1.6002], [100, 30, 1.6002], [50, 60, 1.6002], [0, 30, 1.6002]]);
+    let built = |edges: &Value, ends: [f64; 4]| {
+        let mut s = Session::default();
+        let reply = a063_flanges(&mut s, edges.clone(), "inside", ends).unwrap_or_else(|e| panic!("{ends:?}: {e}"));
+        (s, reply["warning"].as_str().unwrap_or_default().to_string())
+    };
+    let (mut plain, said) = built(&ring, [0.0; 4]);
+    assert_eq!(said, "");
+    let whole = volume(&mut plain);
+    for (ends, names) in [
+        ([4.0, 4.0, 0.0, 0.0], "the set-backs are not used: "),
+        ([0.0, 4.0, 0.0, 0.0], "the set-backs are not used: "),
+        ([0.0, 0.0, 4.0, 4.0], "the extensions are not used: "),
+    ] {
+        let (mut s, said) = built(&ring, ends);
+        assert!(said.starts_with(names) && said.matches("not used").count() == 1, "{ends:?}: {said}");
+        assert!(rel(volume(&mut s), whole) < 1e-12, "{ends:?}: the part stays as it is");
+    }
+    let id = plain.doc.features.last().map(|f| f.id.to_string()).unwrap_or_default();
+    run(&mut plain, "timeline.edit", json!({"feature": id, "set": {"start_setback": "4 mm"}}));
+    let later = plain.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(later.starts_with("the set-backs are not used: "), "{later}");
+
+    // On two edges each value has an end of its own to apply at, and on one edge both have.
+    for edges in [json!([[50, 0, 1.6002], [0, 30, 1.6002]]), json!([[50, 0, 1.6002]])] {
+        assert_eq!(built(&edges, [4.0, 4.0, 0.0, 0.0]).1, "", "{edges}");
+    }
+    let (mut apart, _) = built(&json!([[50, 0, 1.6002]]), [5.0, 5.0, 0.0, 0.0]);
+    for edge in [[100.0, 30.0, 1.6002], [50.0, 60.0, 1.6002], [0.0, 30.0, 1.6002]] {
+        let p = json!({"edges": [edge], "height": "17.5962 mm", "position": "inside", "start_setback": "5 mm", "end_setback": "5 mm"});
+        run(&mut apart, "sheet.flange", p);
+    }
+    assert!(volume(&mut apart) < whole - 1.0, "set back as features of their own: {} from {whole}", volume(&mut apart));
+}
+
 /// A negative set-back or extension is refused on a feature whose edges all meet at their ends,
 /// where none of them is used, as on one edge: it stays on the feature, and an edge it is later
 /// used on would take it.
@@ -22669,6 +22710,18 @@ fn a_second_edge_flanges_set_back_says_where_it_is_measured_from() {
         run(&mut s, "sheet.flange", json!({"edges": [[120, 0, 2]], "height": 30, "start_setback": set_back, "name": "Second"}));
         assert_eq!(flange_runs(&mut s, "Second"), (start, 200.0), "set back {set_back}");
     }
+}
+
+/// A set-back measured from the whole edge (#46502) that ends short of the free part, 10 mm beside a
+/// first flange of 40 mm, has an end to apply at: no corner between two edges of the feature drops it,
+/// so the warning of #44780 stays away. The flange starts where the first one ends.
+#[test]
+fn a_set_back_that_ends_short_of_the_free_part_is_not_named_as_unused() {
+    let mut s = plate_with_a_flange_on_part_of_its_edge("inside", true, (0.0, 40.0));
+    run(&mut s, "sheet.flange", json!({"edges": [[120, 0, 2]], "height": 30, "start_setback": 10, "name": "Second"}));
+    assert_eq!(flange_runs(&mut s, "Second"), (40.0, 200.0));
+    let said = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(!said.contains("not used"), "{said}");
 }
 
 /// #46502: a second flange saved before keeps its place, and keeps it when its height is edited:

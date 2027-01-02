@@ -15,7 +15,7 @@ use solidcraft_engine::doc::{
     joint_rule_file,
     joint_rules::{self, Basis, Company, Confidence, Limit, MAX_THICKNESSES, Set, Snapshot},
 };
-use solidcraft_ui_intent::form::{ResultGroup, ResultRow};
+use solidcraft_ui_intent::form::{ResultGroup, ResultList, ResultRow};
 use solidcraft_ui_text::{format, tr};
 
 /// The built-in sets in the set pickers' order (this window's and the Joint Plate dialog's), with
@@ -555,7 +555,7 @@ fn table(host: &mut impl ToolBody, s: &Snapshot) {
     let columns = [tr!("ui.joint_rules.limit"), tr!("ui.joint_rules.value")];
     host.show([Field::control(
         "fabrication_rules_limits",
-        Control::Results { id: "fabrication_rules_limits", columns, groups, picked: None, reveal: None },
+        Control::Results(ResultList { id: "fabrication_rules_limits", columns, groups, ..Default::default() }),
     )]);
 }
 

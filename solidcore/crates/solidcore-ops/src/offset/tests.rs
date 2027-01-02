@@ -36239,22 +36239,68 @@ fn turned_arc(a: f64, b: f64, z0: f64, z1: f64) -> f64 {
 /// them: the hollow was 4 high, with no word, since the opening counted as an outside of the wall
 /// and lies nearer to that floor than 8. Such a shell is refused, or right.
 ///
+/// So is a cone that widens upwards, of radius 14 at the bottom and 19.83 at z = 20, its top edge
+/// rounded 12.5 (solidcraft#43457): the round's arc is about r = 3.166, z = 7.5 and meets the cone
+/// at z = 4.002. By 9 the floor's inset cuts the round's, an arc of radius 3.5, 1.5 above its
+/// middle, and the hollow builds. By 10 it only touches that arc and by more it passes it, and the
+/// hollow is the opening's circle straight down to the floor's wall. The false floor, 10 above the
+/// side's end, is within the wall of the round's rim, 6.8 from it on the axis, but the first place
+/// past the wall is not: at height 10.02 it is 10.47 from the rim.
+///
 /// A plate with a thin pin under it, its open top nearer to the pin's foot than the wall is
 /// thick on the way to it, still builds with the pin solid.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_shell_leaves_no_straight_side_solid_under_an_opening_near_by() {
     all_fixes();
-    let b = make_cylinder([0.0; 3], 30.0, 15.0).unwrap();
-    let rim = edge_at(&b, [0.0, 30.0, 15.0]);
-    blend(&b, Blend::Round, &[rim], &[12.0], &[], Corners::Filled).unwrap();
     let whole = 2700.0 * PI + turned_arc(18.0, 12.0, 0.0, 12.0);
-    assert!(rel(volume(&b), whole) < 1e-9, "{} {whole}", volume(&b));
-    let o = order(&b);
-    let open = through(&b, &o, [3.0, 4.0, 15.0]);
-    if shell(&b, &o, &[open], -8.0).is_ok() {
-        let want = whole - 324.0 * 7.0 * PI;
-        assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+    let lean = 5.83 / 20.0;
+    let long = 1.0_f64.hypot(lean);
+    // the opening's radius, and where the cone runs into the round
+    let mouth = 14.0 + 7.5 * lean - 12.5 * long;
+    let joint = 7.5 - 12.5 * lean / long;
+    let there = 14.0 + lean * joint;
+    let wide_whole = PI * joint / 3.0 * (196.0 + 14.0 * there + there * there)
+        + turned_arc(mouth, 12.5, joint - 7.5, 12.5);
+    let straight = |r: f64, high: f64| PI * r * r * high;
+    let cut = turned_arc(mouth, 3.5, 1.5, 3.5) + straight(mouth, 9.0);
+    // (wall, hollow, whether it has to build)
+    let of_tank = [(8.0, straight(18.0, 7.0), false)];
+    let of_wide = [
+        (9.0, cut, true),
+        (10.0, straight(mouth, 10.0), false),
+        (10.1, straight(mouth, 9.9), false),
+    ];
+    for (foot, r, height, round, whole, walls) in [
+        (30.0, 30.0, 15.0, 12.0, whole, &of_tank[..]),
+        (14.0, 19.83, 20.0, 12.5, wide_whole, &of_wide[..]),
+    ] {
+        for &(wall, hollow, builds) in walls {
+            let what = format!("height {height}, wall {wall}");
+            let b = if foot < r {
+                crate::make_cone([0.0; 3], foot, r, height).unwrap()
+            } else {
+                make_cylinder([0.0; 3], r, height).unwrap()
+            };
+            let rim = edge_at(&b, [0.0, r, height]);
+            blend(&b, Blend::Round, &[rim], &[round], &[], Corners::Filled).unwrap();
+            let is = |want: f64| {
+                let v = volume(&b);
+                assert!(rel(v, want) < 1e-9, "{what}: {v} {want}");
+            };
+            is(whole);
+            let o = order(&b);
+            let open = through(&b, &o, [1.0, 2.0, height]);
+            match shell(&b, &o, &[open], -wall) {
+                Ok(()) => is(whole - hollow),
+                // the shell's own refusal, the side and the floor not taken off
+                Err(Error::OffsetRefused {
+                    why: crate::OffsetRefusal::EdgeVanishes { .. },
+                    ..
+                }) if !builds => is(whole),
+                Err(other) => panic!("{what}: {other:?}"),
+            }
+        }
     }
 
     for (height, wall) in [(6.0, 3.5), (20.0, 3.5)] {

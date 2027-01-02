@@ -1455,7 +1455,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &m
                 && host.expanded("contact_collisions", "Collisions", true)
             {
                 let hits = c.get("collisions").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-                use solidcraft_ui_intent::form::{ResultGroup, ResultRow, ResultSeverity};
+                use solidcraft_ui_intent::form::{ResultGroup, ResultList, ResultRow, ResultSeverity};
                 let body = if let Some(e) = c.get("error").and_then(Value::as_str) {
                     Field::error_status("error", solidcraft_ui_text::tr_label(e))
                 } else if hits.is_empty() {
@@ -1471,7 +1471,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &m
                         .collect();
                     Field::control(
                         "pairs",
-                        Control::Results {
+                        Control::Results(ResultList {
                             id: "contact_collisions",
                             columns: [tr!("ui.bodies"), tr!("ui.depth")],
                             groups: vec![ResultGroup {
@@ -1481,9 +1481,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &m
                                 rows,
                                 ..Default::default()
                             }],
-                            picked: None,
-                            reveal: None,
-                        },
+                            ..Default::default()
+                        }),
                     )
                 };
                 host.show([body]);

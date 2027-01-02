@@ -6272,6 +6272,7 @@ mod tests {
             flip: false,
             visible: true,
             locked: false,
+            whole: false,
             component: 0,
             anchor: None,
         });

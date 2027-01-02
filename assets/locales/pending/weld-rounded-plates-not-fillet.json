@@ -1,0 +1,34 @@
+{
+  "ar": {
+    "ui.weld.notice.cmd_rounded_plates": "صفيحتان بحواف مدورة: يُنفذ لحامًا تناكبيًا عبر الفجوة بينهما وليس زاويًا؛ تحدد الصفيحتان مقاسه، فلا تنطبق ساقا اللحام الزاوي وحلقه وأشكال أطرافه وحوافه المتدرجة",
+    "ui.weld.switched_through_gap": "صفيحتان بحواف مدورة: تم التبديل إلى لحام تناكبي عبر الفجوة بينهما."
+  },
+  "de": {
+    "ui.weld.notice.cmd_rounded_plates": "zwei Bleche mit gerundeten Kanten: als Stumpfnaht durch den Spalt zwischen ihnen ausgeführt, nicht als Kehlnaht; die Bleche geben das Maß vor, darum gelten Schenkel, a-Maß, Endformen und verschliffene Übergänge einer Kehlnaht nicht",
+    "ui.weld.switched_through_gap": "Zwei Bleche mit gerundeten Kanten: auf eine Stumpfnaht durch den Spalt zwischen ihnen umgestellt."
+  },
+  "en": {
+    "ui.weld.notice.cmd_rounded_plates": "two plates with rounded edges: made as a butt weld through the gap between them, not a fillet; the plates give its size, so a fillet's legs, throat, end shapes and blended toes do not apply",
+    "ui.weld.switched_through_gap": "Two plates with rounded edges: switched to a butt weld through the gap between them."
+  },
+  "he": {
+    "ui.weld.notice.cmd_rounded_plates": "שני לוחות עם שפות מעוגלות: נעשה כריתוך השקה דרך המרווח שביניהם, לא כמילאת; הלוחות קובעים את מידתו, ולכן ניצבי המילאת, הצוואר, צורות הקצה והשוליים הממוזגים אינם חלים",
+    "ui.weld.switched_through_gap": "שני לוחות עם שפות מעוגלות: הוחלף לריתוך השקה דרך המרווח שביניהם."
+  },
+  "ja": {
+    "ui.weld.notice.cmd_rounded_plates": "縁を丸めた板が 2 枚あります。すみ肉ではなく、板の間のすき間を通す突合せ溶接として作成します。サイズは板で決まるため、すみ肉の脚長、のど厚、端の形、滑らかな止端は適用されません",
+    "ui.weld.switched_through_gap": "縁を丸めた 2 枚の板です。板の間のすき間を通す突合せ溶接に切り替えました。"
+  },
+  "ko": {
+    "ui.weld.notice.cmd_rounded_plates": "모서리를 둥글린 판 두 개입니다. 필렛이 아니라 두 판 사이의 틈을 채우는 맞대기 용접으로 만듭니다. 크기는 판이 정하므로 필렛의 다리, 목두께, 끝 모양, 매끄러운 토우는 적용되지 않습니다",
+    "ui.weld.switched_through_gap": "모서리를 둥글린 판 두 개입니다. 두 판 사이의 틈을 채우는 맞대기 용접으로 바꾸었습니다."
+  },
+  "vi": {
+    "ui.weld.notice.cmd_rounded_plates": "hai tấm có cạnh bo tròn: được làm thành mối hàn giáp mép xuyên qua khe hở giữa chúng, không phải hàn góc; các tấm quyết định kích thước, nên cạnh, chiều dày, dạng đầu và chân mối hàn chuyển tiếp êm của hàn góc không áp dụng",
+    "ui.weld.switched_through_gap": "Hai tấm có cạnh bo tròn: đã chuyển sang mối hàn giáp mép xuyên qua khe hở giữa chúng."
+  },
+  "zh": {
+    "ui.weld.notice.cmd_rounded_plates": "两块带圆角边的板：按贯穿两板间隙的对接焊缝而非角焊缝制作；尺寸由板决定，因此角焊缝的焊脚、焊喉、端部形状和平滑焊趾不适用",
+    "ui.weld.switched_through_gap": "两块带圆角边的板：已切换为贯穿两板间隙的对接焊缝。"
+  }
+}

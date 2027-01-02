@@ -3289,7 +3289,7 @@ fn interference_rows(
     decide: &mut crate::dialogs_clash::Decide,
 ) {
     use crate::dialogs_clash;
-    use solidcraft_ui_intent::form::{ResultGroup, ResultRow, ResultSeverity};
+    use solidcraft_ui_intent::form::{ResultGroup, ResultList, ResultRow, ResultSeverity};
     if let Some(e) = r.get("error").and_then(Value::as_str) {
         host.show([Field::error_status("interference_error", e)]);
         return;
@@ -3397,7 +3397,14 @@ fn interference_rows(
     let columns = [tr!("ui.bodies"), solidcraft_ui_text::tr_label("Value")];
     host.show([Field::control(
         "interference_results",
-        Control::Results { id: "interference_results", columns, groups, picked: Some(&mut picked), reveal: Some(&mut decide.reveal) },
+        Control::Results(ResultList {
+            id: "interference_results",
+            columns,
+            groups,
+            picked: Some(&mut picked),
+            reveal: Some(&mut decide.reveal),
+            ..Default::default()
+        }),
     )]);
     if picked != before
         && let Some(at) = picked
