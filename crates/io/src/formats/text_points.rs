@@ -59,7 +59,7 @@ struct Reader;
 
 impl FormatReader for Reader {
     fn read(&self, file: &mut SourceFile<'_>, _want: ImportTarget, options: &ReadOptions) -> Result<Imported> {
-        let cloud = crate::point_cloud::read_with(file.bytes, options.mm_per_unit, options.max_points, None)?;
+        let cloud = crate::point_cloud::read_with(file.bytes, options, None)?;
         Ok(Imported::PointCloud(Box::new(cloud)))
     }
 }

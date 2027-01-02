@@ -51,6 +51,8 @@ pub struct ReadOptions {
     pub mm_per_unit: f64,
     /// Points kept from a scan.
     pub max_points: usize,
+    /// Keep a scan's points at least this far apart (mm), instead of every n-th past `max_points`.
+    pub spacing: Option<f64>,
 }
 
 impl Default for ReadOptions {
@@ -62,6 +64,7 @@ impl Default for ReadOptions {
             step_mode: solidcraft_kernel::StepReadMode::default(),
             mm_per_unit: 1.0,
             max_points: crate::DEFAULT_MAX_POINTS,
+            spacing: None,
         }
     }
 }
