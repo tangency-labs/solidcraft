@@ -606,6 +606,7 @@ fn finish(
         made_as,
         record: part.brep,
         bare,
+        several_loops: false,
     })
 }
 

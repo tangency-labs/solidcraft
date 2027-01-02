@@ -50,7 +50,16 @@ pub(crate) struct Rounded {
     pub made_as: Vec<Made>,
     /// The uses (each `(face, loop, position)`, sorted) whose pcurves the kernel makes.
     pub bare: Vec<(u32, u32, u32)>,
+    /// Whether a face with several loops is among those the rounds changed, and was not taken
+    /// before #35335 ([`replane`]): the sessions rounded such a body.
+    pub several_loops: bool,
 }
+
+/// The fewest edges rounded here where a face with several loops is changed
+/// ([`Rounded::several_loops`]). The sessions build fewer in well under a second, and the bodies
+/// they leave are what saved designs and the steps after them were made on; their time grows with
+/// the square of the number of edges, so many come here.
+const MANY: usize = 24;
 
 /// What a face the rounds made is.
 #[derive(Clone, Copy, Debug)]
@@ -1033,6 +1042,7 @@ fn build(
     // Faces: the input's, their loops with the edges replaced and the end arcs put in; then each
     // round's face and each corner's patch.
     let mut faces: Vec<r::Face> = Vec::new();
+    let mut several_loops = false;
     let mut face_source: Vec<Option<u32>> = Vec::new();
     let mut shell: Vec<OrientedFace> = Vec::new();
     let Shell::Faces {
@@ -1158,7 +1168,7 @@ fn build(
             // a plane face the rounds change: its pcurves anew, its domain round its loops,
             // which must still be simple and nested as they were
             let (plane, _) = input.plane(fi)?;
-            replane(&mut face, plane, &edges, &vertices, &changed, tolerance)?;
+            several_loops |= replane(&mut face, plane, &edges, &vertices, &changed, tolerance)?;
         }
         face_source.push(Some(fi));
         shell.push(OrientedFace {
@@ -1375,6 +1385,7 @@ fn build(
         made_as,
         record: part.brep,
         bare: Vec::new(),
+        several_loops,
     })
 }
 
@@ -1441,7 +1452,9 @@ fn start_of(edges: &[r::Edge], u: &OrientedEdge) -> Option<u32> {
 
 /// A plane face the rounds change: the pcurves of the edges the rounds made or cut back worked
 /// out on its plane, its domain grown round its edges, and its loops checked to be simple and
-/// nested still (`None` where they are not).
+/// nested still (`None` where they are not). Whether the loops are several and hold only as
+/// they run, not with every edge taken in the direction it is stored, as they were checked
+/// before #35335.
 fn replane(
     face: &mut r::Face,
     plane: &k::Surface,
@@ -1449,14 +1462,15 @@ fn replane(
     vertices: &[r::Vertex],
     changed: &[bool],
     tolerance: f64,
-) -> Option<()> {
-    // per use: its curve and form, interval, vertices and their points, changed, loop
+) -> Option<bool> {
+    // per use: its curve and form, interval, vertices and their points, changed, forward, loop
     type Use = (
         k::Curve,
         Option<k::Curve>,
         [f64; 2],
         [u32; 2],
         [x::V3; 2],
+        bool,
         bool,
         usize,
     );
@@ -1489,19 +1503,22 @@ fn replane(
                 vertices.get(s as usize)?.point,
                 vertices.get(t as usize)?.point,
             ];
-            all.push((curve, form, e.interval, e.vertices, points, is_changed, li));
+            all.push((
+                curve, form, e.interval, e.vertices, points, is_changed, u.forward, li,
+            ));
         }
     }
-    let pieces: Vec<PlaneEdge<'_>> = all
+    let mut pieces: Vec<PlaneEdge<'_>> = all
         .iter()
         .map(
-            |(curve, form, interval, vs, points, is_changed, li)| PlaneEdge {
+            |(curve, form, interval, vs, points, is_changed, forward, li)| PlaneEdge {
                 curve,
                 nurbs: form.as_ref(),
                 interval: *interval,
                 vertices: *vs,
                 points: *points,
                 changed: *is_changed,
+                forward: *forward,
                 r#loop: *li,
             },
         )
@@ -1510,7 +1527,13 @@ fn replane(
         return None;
     }
     face.domain = domain;
-    Some(())
+    if face.loops.len() < 2 {
+        return Some(false);
+    }
+    for piece in &mut pieces {
+        piece.forward = true;
+    }
+    Some(plane_loops_hold(plane, domain, &pieces, tolerance) != Some(true))
 }
 
 /// A body's copy, its record, the record's order and the picked edges' record indices.
@@ -1602,6 +1625,9 @@ pub(super) fn round_on(
     let Some(rounded) = round(k, &rec, &at, radii) else {
         return Ok(None);
     };
+    if rounded.several_loops && picked.len() < MANY {
+        return Ok(None);
+    }
     on_kernel(k, &copy, &order, &rounded)
 }
 
@@ -1698,6 +1724,28 @@ fn on_kernel(
         Ok(()) => {}
         Err(e) if e.is_cancelled() => return Err(e),
         Err(_) => return Ok(None),
+    }
+    if !rounded.several_loops {
+        return Ok(Some((out, made)));
+    }
+    // every face the way the sessions leave it, its natural normal out of the material, where
+    // they built such rounds before: a cut leaves its walls turned the other way, and a later
+    // round that rolls off a wall held so onto a round beside it finds no section there. Turned
+    // only now, so that the definitions are read off the faces as they were built
+    for shell in &rounded.record.shells {
+        let Shell::Faces { faces, .. } = shell else {
+            continue;
+        };
+        for of in faces.iter().filter(|of| !of.forward) {
+            let Some(&face) = made_order.faces.get(of.face as usize) else {
+                return Ok(None);
+            };
+            match solidcore::topology::face::p1::swap_uv(k, &mut out, face) {
+                Ok(()) => {}
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => return Ok(None),
+            }
+        }
     }
     Ok(Some((out, made)))
 }

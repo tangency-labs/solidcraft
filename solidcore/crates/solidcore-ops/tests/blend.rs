@@ -58578,6 +58578,123 @@ fn boss_foot_round_keeps_side_without_blind_cross_hole_whole() {
     }
 }
 
+/// A step of 10 between two walls, both its upright edges rounded with 5.5: the rounds overlap
+/// on the step, so the second rolls off the step onto the first. The first takes or fills all
+/// that a round of a square corner does, the second a little less, whichever edge goes first.
+/// Picked together, the outside edge goes first. The step is in a notch through a block or in a
+/// pocket with a floor, so its wall is one a cut left.
+#[test]
+fn overlapping_rounds_on_a_step_in_a_notch_or_pocket_build() {
+    all_fixes(); // as the application rounds
+    let (leg, r, height) = (10.0_f64, 5.5_f64, 10.0);
+    // seen from above with the first edge at the origin, the step's wall on x = 0 and the
+    // second edge at (0, leg): the first round about (r, r), the second one about `c`
+    let c = [
+        r - det::sqrt(4.0 * r * r - (leg - 2.0 * r) * (leg - 2.0 * r)),
+        leg - r,
+    ];
+    let ring = [c, [c[0], leg], [0.0, leg], [0.0, r], [r, r]];
+    let twice: f64 = (0..5)
+        .map(|i| (ring[i], ring[(i + 1) % 5]))
+        .map(|(p, q)| p[0] * q[1] - q[0] * p[1])
+        .sum();
+    let lean = det::asin((2.0 * r - leg) / (2.0 * r));
+    let second = twice.abs() / 2.0 - r * r * lean / 2.0 - r * r * (PI / 2.0 - lean) / 2.0;
+    let first = r * r * (1.0 - PI / 4.0);
+    let (inside, outside) = (0, 1);
+    for (steps, gain) in [
+        (vec![vec![inside, outside]], second - first),
+        (vec![vec![outside], vec![inside]], second - first),
+        (vec![vec![inside], vec![outside]], first - second),
+    ] {
+        for (floor, inner) in [
+            (0.0, [25.0, 10.0, 5.0]),
+            (2.0, [25.0, 10.0, 5.0]),
+            (0.0, [15.0, 20.0, 5.0]),
+            (2.0, [15.0, 20.0, 5.0]),
+        ] {
+            let lower = if floor > 0.0 { 9.0 } else { 10.0 };
+            let want =
+                30.0 * 30.0 * (height + floor) - (20.0 * lower + 10.0 * 10.0 - gain) * height;
+            let (front, bottom) = if floor > 0.0 {
+                (1.0, 0.0)
+            } else {
+                (-1.0, -1.0)
+            };
+            // the step is a wall of the cutter's one box or of its other
+            let corners = [inner, [15.0, 10.0, 5.0]];
+            // the cutter: a notch runs out through the front and the bottom, a pocket stays
+            // inside both
+            let wide = make_box([5.0, front, bottom], [20.0, 10.0 - front, 12.0]).unwrap();
+            let narrow = make_box([5.0, front, bottom], [10.0, 20.0 - front, 12.0]).unwrap();
+            let joined = |a, b, how| solidcore_ops::boolean::boolean(a, b, how).unwrap().unwrap();
+            let cutter = joined(wide, narrow, solidcore_ops::BooleanOp::Union);
+            let block = make_box([0.0, 0.0, -floor], [30.0, 30.0, height + floor]).unwrap();
+            let b = joined(block, cutter, solidcore_ops::BooleanOp::Subtract);
+            for picked in &steps {
+                let edges: Vec<usize> = picked.iter().map(|&i| edge_at(&b, corners[i])).collect();
+                blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+            }
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "{steps:?}, floor {floor}, {inner:?}: {}",
+                report.text
+            );
+            let got = volume(&b);
+            assert!(
+                rel(got, want) < 1e-9,
+                "{steps:?}, floor {floor}, {inner:?}: {got}, want {want}"
+            );
+        }
+    }
+}
+
+/// Pockets 8 x 8 x 5 in a plate, their upright edges rounded with 2 and then their floors' with 1,
+/// one pocket or six: the plate's top has a loop for each pocket, and rounds of many edges on such
+/// a face are built another way than those of a few (#35335). The later round builds on both.
+///
+/// The upright rounds fill `(4 - pi) 2^2` of a pocket's area over its depth, the floor's rounds
+/// `1 - pi / 4` along 4 straight sides of 4, and round the 4 corners, one whole turn, the same
+/// section from 1 to 2 off the axis: `2 pi (1 - pi / 4 + 1 / 2 - 1 / 3)`.
+#[test]
+fn floors_of_rounded_pockets_round_after_a_few_or_many_uprights() {
+    all_fixes(); // as the application rounds
+    for (nx, ny) in [(1, 1), (3, 2)] {
+        let (w, l) = (12.0 * f64::from(nx), 12.0 * f64::from(ny));
+        let mut b = make_box([0.0; 3], [w, l, 8.0]).unwrap();
+        let (mut uprights, mut floors) = (Vec::new(), Vec::new());
+        for (i, j) in (0..nx).flat_map(|i| (0..ny).map(move |j| (i, j))) {
+            let (x, y) = (12.0 * f64::from(i) + 6.0, 12.0 * f64::from(j) + 6.0);
+            let tool = make_box([x - 4.0, y - 4.0, 3.0], [8.0, 8.0, 6.0]).unwrap();
+            b = solidcore_ops::boolean::boolean(b, tool, solidcore_ops::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let turn = 2.0 + det::sqrt(2.0);
+            for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+                uprights.push([x + 4.0 * sx, y + 4.0 * sy, 5.5]);
+                floors.push([x + turn * sx, y + turn * sy, 3.0]);
+            }
+            for (dx, dy) in [(4.0, 0.0), (-4.0, 0.0), (0.0, 4.0), (0.0, -4.0)] {
+                floors.push([x + dx, y + dy, 3.0]);
+            }
+        }
+        for (points, r) in [(&uprights, 2.0), (&floors, 1.0)] {
+            let edges: Vec<usize> = points.iter().map(|&p| edge_at(&b, p)).collect();
+            blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{nx} x {ny}, radius {r}: {e:?}"));
+        }
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{nx} x {ny}: {}", report.text);
+        let section = 1.0 - PI / 4.0;
+        let pocket =
+            (64.0 - 4.0 * (4.0 - PI)) * 5.0 - 16.0 * section - 2.0 * PI * (section + 1.0 / 6.0);
+        let want = w * l * 8.0 - f64::from(nx * ny) * pocket;
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "{nx} x {ny}: {got}, want {want}");
+    }
+}
+
 /// #41072: rounding the inside edge where a boss (R = 5 at (0, 19.2), H = 16) meets a drum
 /// (R = 19 at (0, 0), H = 24) when a previous join and cut left an extra degree-2 split vertex
 /// on the boss's top rim at `(4.997, 19.366, 16)`. Radii whose round ends past that leftover
