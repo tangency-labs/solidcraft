@@ -266,7 +266,7 @@ impl Document {
         self.configs.rules.retain(|rule| !rule_reads(rule));
         self.remove_configuration_columns(|c| matches!(c, Column::Param(name) if inputs.contains(name)));
         let went = (!went.is_empty())
-            .then(|| format!("this edit takes an input away, so the configuration table no longer has {} (Undo brings it back)", went.join(", ")));
+            .then(|| format!("an input is gone, so the configuration table no longer has {} (Undo brings it back)", went.join(", ")));
         let readers = (!readers.is_empty()).then(|| {
             format!("a cell of the configuration table still reads an input that is gone, so its row can't be activated: {}", readers.join(", "))
         });
