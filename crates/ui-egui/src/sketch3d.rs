@@ -152,6 +152,16 @@ pub(crate) fn tool_command<'a>(app: &SolveApp, id: &'a str) -> &'a str {
     if no_plane_chosen(app) { LINE3D } else { id }
 }
 
+/// Whether `tool` draws only on a sketch plane (Rectangle, Circle, Slot, ...) and the sketch being
+/// edited has none that was picked: the tool then does not start (#44209). The planar tools whose
+/// points may leave the plane do.
+pub(crate) fn needs_a_plane(app: &SolveApp, tool: &Tool) -> bool {
+    let draws = matches!(tool.kind, crate::tools::Kind::Draw(_))
+        || crate::sketch_tools::is_drawing_tool(tool.cmd)
+        || matches!(tool.cmd, "sketch.circle.two_tangent" | "sketch.circle.three_tangent");
+    draws && !takes(tool.cmd) && !lifts(tool.cmd) && tool.cmd != BLEND && no_plane_chosen(app)
+}
+
 /// The drawing plane of `cmd`'s tool in a sketch whose plane has the unit normal `normal`: Tab's
 /// choice, or else the one the sketch plane is parallel to. None for every tool but 3D Line, and
 /// for a tilted sketch plane until Tab is pressed: clicks then land parallel to the sketch plane.

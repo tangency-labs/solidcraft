@@ -78,6 +78,7 @@ const MAX_COMMAND_ID: usize = 64;
 /// own tabs and workspaces get ids made from their names ([`made_id`]).
 const PLACES: &[(&str, &str)] = &[
     ("SKETCH", "sketch"),
+    ("3D SKETCH", "sketch3d"),
     ("MODEL", "model"),
     ("SURFACE", "surface"),
     ("ASSEMBLE", "assemble"),

@@ -3843,7 +3843,7 @@ impl SolveApp {
                 }
             }
         }
-        if self.session.active_sketch.is_none() && self.ui.tab == "SKETCH" {
+        if self.session.active_sketch.is_none() && workspace::sketch_tab(&self.ui.tab) {
             self.tool = None;
         }
         sketch_palette::end_left_mirror(self);
@@ -4496,6 +4496,14 @@ impl SolveApp {
             self.open_choice_menu(opener, target);
             return;
         }
+        // Refused before anything ends or moves, so the running tool and the ribbon's tab stay
+        // (#44209).
+        if tools::Tool::for_command(sketch3d::tool_command(self, id)).is_some_and(|t| sketch3d::needs_a_plane(self, &t)) {
+            let label = solidcraft_engine::find_command(id).map_or("", |c| c.label);
+            let why = tr!(self, "sketch.needs_plane_in_3d", tool = self.tr_command(id, label)).to_string();
+            self.set_status(why, true);
+            return;
+        }
         // The ribbon moves to the command's tab; a command that starts nothing puts it back, so
         // a refusal is answered on the tab the user started from, as a disabled command above
         // already is (#10540).
@@ -5041,7 +5049,7 @@ impl SolveApp {
                 let Some(sketch) = self.session.active_sketch else { return };
                 self.ink_sketches.insert(self.session.uid, sketch);
                 // Started from the Annotate tab, it stays there: its panel has Done.
-                if self.ui.tab == "SKETCH" && self.ui.mode_return_tab.as_deref() == Some("ANNOTATE") {
+                if workspace::sketch_tab(&self.ui.tab) && self.ui.mode_return_tab.as_deref() == Some("ANNOTATE") {
                     self.ui.tab = "ANNOTATE".into();
                 }
             }
