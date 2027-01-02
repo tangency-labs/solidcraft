@@ -22,6 +22,12 @@ use solidcraft_kernel_solidcore::{adopt, blend_choices, checks};
 /// knife edge. Solidcore draws its own line far closer; between the two it is asked.
 const FOLDED_BACK: f64 = 0.999_847_695_156_391_2;
 
+/// Whether two faces with the outward unit normals `m` and `n` fold back on each other ([`FOLDED_BACK`]).
+/// Normals that aren't numbers count as if they did.
+fn fold_back(m: Vec3, n: Vec3) -> bool {
+    !cad_geom::facing::normals_agree(m, n, -FOLDED_BACK)
+}
+
 /// Why a kernel other than solidcore is not asked to chamfer `body` at `picks`: the design was saved
 /// before chamfers of a knife edge (two faces that run out into each other) were measured along its
 /// faces ([`crate::chamfers_as_before_scope`]), and one of the edges is a knife edge. Another kernel
@@ -46,8 +52,7 @@ pub(crate) fn only_by_the_older_rule(body: &Body, picks: &[Vec3]) -> Option<Back
         let (Some(at), &[f, g]) = (middle, faces.as_slice()) else { return true };
         let normal = |face| body.face_normal_at(face, at).ok().flatten();
         let Some((m, n)) = normal(f).zip(normal(g)) else { return true };
-        let between = m.x * n.x + m.y * n.y + m.z * n.z;
-        between.is_nan() || between < -FOLDED_BACK
+        fold_back(m, n)
     };
     edges.into_iter().any(folds_back).then(|| {
         BackendError::Failed(
@@ -555,6 +560,20 @@ mod tests {
                 assert!(nowhere.contains("no edge near the pick"), "{nowhere}");
             }
         });
+    }
+
+    /// Faces 0.9° from opposite fold back on each other, and 1.1° from it, square or smooth they don't. A
+    /// normal that isn't a number counts as folded back, on either side.
+    #[test]
+    fn faces_fold_back_within_a_degree_of_opposite_or_where_a_normal_is_no_number() {
+        let up = Vec3::Z;
+        let off_opposite = |degrees: f64| Vec3::new(degrees.to_radians().sin(), 0.0, -degrees.to_radians().cos());
+        for (degrees, folded) in [(0.0, true), (0.9, true), (1.1, false), (90.0, false), (180.0, false)] {
+            assert_eq!(super::fold_back(up, off_opposite(degrees)), folded, "{degrees}");
+            assert_eq!(super::fold_back(off_opposite(degrees), up), folded, "{degrees}");
+        }
+        let none = Vec3::new(0.0, 0.0, f64::NAN);
+        assert!(super::fold_back(none, up) && super::fold_back(up, none));
     }
 
     /// An older chamfer on an edge whose faces stand square at its middle and run out into each other at
