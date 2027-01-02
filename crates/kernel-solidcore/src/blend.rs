@@ -206,7 +206,7 @@ pub(crate) fn fillet_g2_removing(body: &Body, edges: &[Vec3], radius: f64) -> Re
             let one = |b: &Body| crate::blend_smlib::fillet_g2(b, edges, radius);
             let straight = |b: &Body, made: Body| straight_over_mouths(b, made, edges, (Reaches::Round(radius), Beside::Read), &one);
             let plain = plain.and_then(|made| straight(body, made));
-            let b = or_carried_on(plain, body, edges, radius, |carried| straight(carried, one(carried)?))?;
+            let b = or_carried_on(plain, body, edges, radius, CarriedKind::Curvature, |carried| straight(carried, one(carried)?))?;
             Ok((b, gone))
         })
     };
@@ -256,17 +256,33 @@ fn open_loops(body: &Body) -> Result<usize> {
 /// would name a largest size that fits, which a larger one may still beat). `reach` and `blend`
 /// as for [`concave_overflow_round`]. For a curvature round and a chord round, whose section changes
 /// where the flat face turns back ([`PastTurn::OtherSection`]).
-pub(crate) fn or_carried_on(plain: Result<Body>, body: &Body, edges: &[Vec3], reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Body> {
+/// How [`or_carried_on`] interprets its size parameter `asked`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CarriedKind {
+    /// A curvature-continuous (G2) round sized by `radius`.
+    Curvature,
+    /// A constant-chord round sized by `chord` width across the two contact lines.
+    Chord,
+}
+
+pub(crate) fn or_carried_on(
+    plain: Result<Body>,
+    body: &Body,
+    edges: &[Vec3],
+    asked: f64,
+    kind: CarriedKind,
+    blend: impl Fn(&Body) -> Result<Body>,
+) -> Result<Body> {
     match (plain, edges) {
         (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })), [pick]) => {
             let hint = fit_from_error(&e);
             attempts::run_opt("app.carried_on.concave_overflow_round", || {
-                concave_overflow_round_hint(body, *pick, reach, PastTurn::OtherSection, Beside::Read, hint, blend)
+                concave_overflow_round_hint(body, *pick, asked, PastTurn::OtherSection, Beside::Read, (hint, Some(kind)), blend)
             })?
             .ok_or(e)
         }
         (Err(e), [_, _, ..]) if loop_may_carry(&e) => {
-            attempts::run_opt("app.carried_on.concave_loop_round", || concave_loop_round(body, edges, reach, blend))?.ok_or(e)
+            attempts::run_opt("app.carried_on.concave_loop_round", || concave_loop_round(body, edges, asked, blend))?.ok_or(e)
         }
         (plain, _) => plain,
     }
@@ -1185,23 +1201,27 @@ fn concave_overflow_round(
     beside: Beside,
     blend: impl Fn(&Body) -> Result<Body>,
 ) -> Result<Option<Body>> {
-    concave_overflow_round_hint(body, pick, reach, past_turn, beside, None, blend)
+    concave_overflow_round_hint(body, pick, reach, past_turn, beside, (None, None), blend)
 }
 
 /// [`concave_overflow_round`], with `hint_fit` (the largest size that fits named by SMLib's own
-/// refusal, if any) so a cut-off carried-on round can report it ([`take_cut_off_round`]).
+/// refusal, if any) and optional [`CarriedKind`] so a cut-off carried-on round can report the
+/// largest fitting size accurately ([`take_cut_off_round`]).
 fn concave_overflow_round_hint(
     body: &Body,
     pick: Vec3,
-    reach: f64,
+    asked: f64,
     past_turn: PastTurn,
     beside: Beside,
-    hint_fit: Option<f64>,
+    (hint_fit, kind): (Option<f64>, Option<CarriedKind>),
     blend: impl Fn(&Body) -> Result<Body>,
 ) -> Result<Option<Body>> {
     // Each step checked as it is built: one whose result the check refuses fails that step, so
     // the caller never gets a body the feature's check refuses later.
-    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, reach, (false, past_turn, beside, hint_fit), blend)).0
+    crate::validation::validating(crate::Validation::EachStep, || {
+        carried_on_round(body, pick, asked, (false, past_turn, beside, hint_fit, kind), blend)
+    })
+    .0
 }
 
 /// [`concave_overflow_round`] of a round of `radius`, which rolls on over the end of a face lower than
@@ -1221,7 +1241,7 @@ fn concave_rolling_round_hint(
     blend: impl Fn(&Body) -> Result<Body>,
 ) -> Result<Option<Body>> {
     crate::validation::validating(crate::Validation::EachStep, || {
-        carried_on_round(body, pick, radius, (true, PastTurn::SameSection, Beside::Read, hint_fit), blend)
+        carried_on_round(body, pick, radius, (true, PastTurn::SameSection, Beside::Read, hint_fit, None), blend)
     })
     .0
 }
@@ -1381,8 +1401,12 @@ fn straight_over_mouths_of(
         let on_carried = |carried: &Body| straight_over_mouths_of(carried, blend(carried)?, picks, (contact, beside), blend, left);
         let traced = |carried: &Traced| carried.blended(&[*pick], &[e], on_carried);
         for c in &found {
-            if let Some(b) = carried_on_found(body, (&[*c], &rec, e), (contact.reach(), PastTurn::SameSection, beside, false, None), traced)?
-                && mouths_run_on(body, *pick, contact, &b)?.is_none()
+            if let Some(b) = carried_on_found(
+                body,
+                (&[*c], &rec, e),
+                (contact.reach(), contact.reach(), PastTurn::SameSection, beside, false, None, false),
+                traced,
+            )? && mouths_run_on(body, *pick, contact, &b)?.is_none()
             {
                 return Ok(Some(b));
             }
@@ -1438,8 +1462,8 @@ fn mouths_run_on(body: &Body, pick: Vec3, contact: Reaches, made: &Body) -> Resu
 fn carried_on_round(
     body: &Body,
     pick: Vec3,
-    reach: f64,
-    (rolls, past_turn, beside, hint_fit): (bool, PastTurn, Beside, Option<f64>),
+    asked: f64,
+    (rolls, past_turn, beside, hint_fit, kind): (bool, PastTurn, Beside, Option<f64>, Option<CarriedKind>),
     blend: impl Fn(&Body) -> Result<Body>,
 ) -> Result<Option<Body>> {
     // Where it applies: one edge picked, a body the kernel holds, and a face to carry on.
@@ -1448,6 +1472,12 @@ fn carried_on_round(
     let e = *e;
     let Some(form) = body.ops_body() else { return Ok(None) };
     let (ops, order) = &*form;
+    let reach = if kind == Some(CarriedKind::Chord) {
+        solidcore_ops::chord_radius_ordered(ops, order, e, asked).ok().filter(|r| r.is_finite() && *r > 0.0).unwrap_or(asked)
+    } else {
+        asked
+    };
+    let curvature = kind == Some(CarriedKind::Curvature);
     let Ok(found) = solidcore_ops::carried_faces_ordered(ops, order, e, reach) else { return Ok(None) };
     if found.is_empty() {
         return Ok(None);
@@ -1480,7 +1510,7 @@ fn carried_on_round(
         }
         match over_holes {
             Ok(solidcore_ops::OverHoles::Built(c)) => {
-                record_cut_off_round(c.cut_off_ratio, hint_fit, reach);
+                record_cut_off_round(c.cut_off_ratio, hint_fit, asked, curvature);
                 return Ok(Some(carried_over_body(c, body, e)));
             }
             Ok(solidcore_ops::OverHoles::Refused) => return lost.take().map_or(Ok(None), |lost| Err(feature_lost(lost))),
@@ -1504,7 +1534,7 @@ fn carried_on_round(
         keep_found = no_ledge;
     }
     if !rolls {
-        return carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside, rolls, hint_fit), blend);
+        return carried_on_found(body, (&keep_found, &rec, e), (reach, asked, past_turn, beside, rolls, hint_fit, curvature), blend);
     }
     let measured = |err| crate::body::ops_failure("measuring the ends of the two faces", err);
     // A ball that needs the ends of both faces: the face to carry on is the one that leaves no ledge,
@@ -1522,11 +1552,13 @@ fn carried_on_round(
         // Built all the same, for what stands in its way: where the round is refused for a boss or a hole
         // beside the edge, that refusal stands, and none is made on the other face instead
         // (solidcraft#38840). A body from here is not the round, or is made again below.
-        not_noting_cut_off_rounds(|| carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside, rolls, None), blend))?;
+        not_noting_cut_off_rounds(|| {
+            carried_on_found(body, (&keep_found, &rec, e), (reach, asked, past_turn, beside, rolls, None, curvature), blend)
+        })?;
         keep_found.retain(|c| !ledged(c));
     }
     if !keep_found.is_empty()
-        && let Some(b) = carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside, rolls, hint_fit), blend)?
+        && let Some(b) = carried_on_found(body, (&keep_found, &rec, e), (reach, asked, past_turn, beside, rolls, hint_fit, curvature), blend)?
     {
         return Ok(Some(b));
     }
@@ -1837,12 +1869,21 @@ fn fit_from_error(e: &KernelError) -> Option<f64> {
 }
 
 /// Record [`CUT_OFF_ROUND`] when a carried-on round was cut off at a sharp edge beside its face.
-fn record_cut_off_round(cut_off_ratio: Option<f64>, hint_fit: Option<f64>, asked: f64) {
+///
+/// Prefers the geometric ratio `cut_off_ratio` (so the named size never exceeds the distance to
+/// the sharp edge and scales properly for chord fillets), falling back to SMLib's earlier
+/// `TooLarge` hint only when no ratio is available (`ratio == 0.0`). For curvature (G2) rounds,
+/// takes the smaller of the two when both are known so the named radius builds cleanly.
+fn record_cut_off_round(cut_off_ratio: Option<f64>, hint_fit: Option<f64>, asked: f64, curvature: bool) {
     let Some(ratio) = cut_off_ratio else { return };
-    let largest = hint_fit
-        .filter(|&f| f.is_finite() && f > 0.0 && f < asked)
-        .or_else(|| (ratio.is_finite() && ratio > 0.0 && ratio < 1.0).then_some(asked * ratio))
-        .unwrap_or(0.0);
+    let from_ratio = (ratio.is_finite() && ratio > 0.0 && ratio < 1.0).then_some(asked * ratio);
+    let from_hint = hint_fit.filter(|&f| f.is_finite() && f > 0.0 && f < asked);
+    let largest = match (from_ratio, from_hint) {
+        (Some(r), Some(h)) if curvature => r.min(h),
+        (Some(r), _) => r,
+        (None, Some(h)) => h,
+        (None, None) => 0.0,
+    };
     note_cut_off_round(largest, asked);
 }
 
@@ -1855,7 +1896,7 @@ fn record_cut_off_round(cut_off_ratio: Option<f64>, hint_fit: Option<f64>, asked
 fn carried_on_found(
     body: &Body,
     (found, rec, e): (&[solidcore_ops::CarriedFace], &Faces, usize),
-    (reach, past_turn, beside, rolls, hint_fit): (f64, PastTurn, Beside, bool, Option<f64>),
+    (reach, asked_size, past_turn, beside, rolls, hint_fit, curvature): (f64, f64, PastTurn, Beside, bool, Option<f64>, bool),
     blend: impl Fn(&Traced) -> Result<Traced>,
 ) -> Result<Option<Body>> {
     let asked = Traced::asked(body);
@@ -1898,7 +1939,7 @@ fn carried_on_found(
     }
     match carried {
         Ok(Some(c)) if lost.get().is_none() => {
-            record_cut_off_round(c.cut_off_ratio, hint_fit, reach);
+            record_cut_off_round(c.cut_off_ratio, hint_fit, asked_size, curvature);
             Ok(Some(carried_over_body(c, body, e)))
         }
         Ok(_) => match (refused.into_inner(), lost.take()) {
