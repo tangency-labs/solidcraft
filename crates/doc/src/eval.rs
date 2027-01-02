@@ -493,6 +493,16 @@ impl ModelBody {
     /// have a recipe, remembers what that gave: a later
     /// evaluation cutting it the same way takes that instead of cutting again.
     fn cut(&self, tools: &[Traced], bop: BoolOp, validation: kernel::Validation) -> Result<Option<Traced>> {
+        self.cut_prepared(tools, bop, validation, None)
+    }
+
+    fn cut_prepared(
+        &self,
+        tools: &[Traced],
+        bop: BoolOp,
+        validation: kernel::Validation,
+        prepared: Option<&parallel::PreparedCut>,
+    ) -> Result<Option<Traced>> {
         // A certified retry must rebuild a fast cut. With checks off nothing is left for a later
         // check here: only features that never cut this way record it (`takes_unchecked_build`).
         let key = recipe_of(tools).filter(|_| matches!(self.made, crate::lineage::Made::Before)).map(|recipe| {
@@ -513,7 +523,10 @@ impl ModelBody {
         let mut left = Some(self.traced());
         if bop == BoolOp::Cut {
             let bodies: Vec<&Body> = tools.iter().map(|t| &t.body).collect();
-            let steps = kernel::cut_in_turn(&self.body, &bodies).map_err(|e| name_grazing_cut_face(e, std::iter::once(self)))?;
+            let steps = match prepared.and_then(|p| p.take(self, tools, validation)) {
+                Some(result) => vec![Some(result)],
+                None => kernel::cut_in_turn(&self.body, &bodies).map_err(|e| name_grazing_cut_face(e, std::iter::once(self)))?,
+            };
             for (made, t) in steps.into_iter().zip(tools) {
                 left = left.and_then(|a| Some(Traced::step(made?, &[&a, t])));
             }
@@ -15979,6 +15992,22 @@ impl Model {
             driven_meta.iter().map(|d| d.feature_index).fold(prefetch_limit, usize::min),
             watched.cancelled(),
         );
+        let mut primitive_wave = if self.results.is_empty()
+            && rolled_results.is_empty()
+            && primed.is_empty()
+            && primed_unchecked.is_empty()
+            && !self.no_cache
+            && !has_driven
+            && base_perr.is_empty()
+            && carried.is_none()
+            && self.preview == PreviewRigor::Off
+            && validation == kernel::Validation::EachFeature
+            && !watched.cancelled()
+        {
+            parallel::PrimitiveWave::new(doc, prefetch_limit)
+        } else {
+            parallel::PrimitiveWave::default()
+        };
         let mut poses = std::collections::HashMap::new();
         let mut component_keys = std::collections::HashMap::with_capacity(doc.features.len());
         // Pose-only features evaluated again for a pose change alone: their new bodies, which
@@ -16734,6 +16763,12 @@ impl Model {
                 if prefetched_use.is_some() {
                     hit_relative = true;
                 }
+                let mut solid = if reused.is_none() && prefetched_use.is_none() && checks.refused_at(i).is_none() {
+                    primitive_wave.take(i, doc, &base_vals).filter(|s| s.reads_match(eval_doc, &state, f, relative.and(reads).map(|r| &r.read)))
+                } else {
+                    None
+                };
+                let mut solid_ms = 0.0;
                 // Each feature computed is a profiler span named after its kind, with its id and
                 // name: the spans it runs (a STEP import's) are inside it on this thread (#22473).
                 let _feature_span = solidcraft_profile::span("feature", f.kind.type_name()).arg("feature", f.id).arg("name", &f.name);
@@ -16913,7 +16948,9 @@ impl Model {
                                                     &mut repair,
                                                     heal,
                                                     meshes,
-                                                    prepared_imports.get(f.id),
+                                                    prepared_imports.get(f.id).map(parallel::Prepared::Import).or_else(|| {
+                                                        solid.as_ref().filter(|_| at == first && !retry_refused).map(parallel::Prepared::Solid)
+                                                    }),
                                                     self.import_layouts
                                                         .get(&f.id)
                                                         .filter(|_| !self.no_cache && subset_imports.contains(&f.id))
@@ -16935,7 +16972,12 @@ impl Model {
                                         recorded = Some(steps);
                                         // Recorded under off, the steps are checked only where an
                                         // `each_feature` evaluation takes the build.
-                                        let deferred = steps.deferred && validation != kernel::Validation::Off;
+                                        // A worker left the same validation obligation as the inline call.
+                                        // Consume it once. A certified retry must build its own geometry.
+                                        let built = solid.take_if(|s| s.taken());
+                                        let (extra, owed) = built.as_ref().map_or((0.0, false), parallel::PreparedSolid::work);
+                                        solid_ms += extra;
+                                        let deferred = (steps.deferred || owed) && validation != kernel::Validation::Off;
                                         r.map_err(|e| match e {
                                             // A panic the kernel caught stays one.
                                             crate::DocError::Kernel(kernel::KernelError::Internal(m)) => kernel::KernelError::Internal(m),
@@ -17014,7 +17056,7 @@ impl Model {
                                     warning: split_input_warning.clone().unwrap_or_else(|| warning.clone()),
                                     import_report: import_report.clone(),
                                     repair: repair.clone(),
-                                    ms: ms_since(t0),
+                                    ms: ms_since(t0) + solid_ms,
                                 };
                                 let name = f.name.clone();
                                 let pool = checks.threads();
@@ -17121,7 +17163,7 @@ impl Model {
                     (Some(c), _) => c.ms,
                     (None, Some(x)) if retry_refused => x.ms + ms_since(t0),
                     (None, Some(x)) => x.ms,
-                    (None, None) => ms_since(t0),
+                    (None, None) => ms_since(t0) + solid_ms,
                 };
                 // What it used, as the evaluation that made it did when it was taken from one.
                 let results = match &cached {
@@ -21784,6 +21826,23 @@ fn apply_traced_with(
     seed_names: &[String],
     cut_slots: usize,
 ) -> Result<()> {
+    apply_traced_prepared(doc, state, f, tools, op, targets, extra, name_slots, seed_names, cut_slots, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_traced_prepared(
+    doc: &Document,
+    state: &mut ModelState,
+    f: &Feature,
+    tools: Vec<Traced>,
+    op: Operation,
+    targets: &[String],
+    extra: &[String],
+    name_slots: &[usize],
+    seed_names: &[String],
+    cut_slots: usize,
+    prepared: Option<&parallel::PreparedCut>,
+) -> Result<()> {
     // Participants: the feature's own targets, else its explicit participants, else the bodies
     // of its component (and what it made itself): other components are left alone.
     let targets: &[String] = if targets.is_empty() { &f.participants } else { targets };
@@ -22037,7 +22096,16 @@ fn apply_traced_with(
                     {
                         return Err(error);
                     }
-                    target.cut(local_tools, bop, cut_validation)
+                    let ready = prepared.filter(|_| {
+                        named
+                            && target_idx.as_slice() == [ti]
+                            && into.is_none()
+                            && !f.keep_removed
+                            && !f.has_implicit_boolean_targets()
+                            && extra.is_empty()
+                            && cut_slots == 1
+                    });
+                    target.cut_prepared(local_tools, bop, cut_validation, ready)
                 };
                 let acc = match (attempt(), retry_tools.as_ref()) {
                     (Err(error), Some(originals))
@@ -29063,10 +29131,23 @@ fn centered_extrude(
     cap_roles: CapRoles,
     one_sided_direction: Option<crate::Direction>,
 ) -> Result<Vec<Traced>> {
+    centered_extrude_prepared(plane, region, [start, end], sketch, thin, cap_roles, one_sided_direction, None)
+}
+
+fn centered_extrude_prepared(
+    plane: &Plane,
+    region: &Region2,
+    [start, end]: [f64; 2],
+    sketch: Option<&SolvedSketch>,
+    thin: Option<&crate::lineage::ThinWallRoles>,
+    cap_roles: CapRoles,
+    one_sided_direction: Option<crate::Direction>,
+    prepared: Option<&parallel::PreparedSolid>,
+) -> Result<Vec<Traced>> {
     // The faces' roles: the sketch curve under each side, the caps by where they lie.
     let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
     let (caps, cap_synonyms) = extrude_cap_names(cap_roles, lo, hi, one_sided_direction);
-    named_extrude(plane, region, start, end, crate::lineage::ProfileRoles { sketch, region: Some(region), caps, cap_synonyms, thin })
+    named_extrude(plane, region, start, end, crate::lineage::ProfileRoles { sketch, region: Some(region), caps, cap_synonyms, thin }, prepared)
 }
 
 /// The region `r` of `ss` swept along `segs`. With `whole_curves` each run of spans of one spline
@@ -29086,7 +29167,14 @@ fn swept_region(ss: &SolvedSketch, r: &Region2, segs: &[kernel::PathSeg], ctl: &
 
 /// [`centered_extrude`] with its faces named by `roles`: `region` extruded straight from `start`
 /// to `end` along `plane`'s normal.
-fn named_extrude(plane: &Plane, region: &Region2, start: f64, end: f64, roles: crate::lineage::ProfileRoles<'_>) -> Result<Vec<Traced>> {
+fn named_extrude(
+    plane: &Plane,
+    region: &Region2,
+    start: f64,
+    end: f64,
+    roles: crate::lineage::ProfileRoles<'_>,
+    prepared: Option<&parallel::PreparedSolid>,
+) -> Result<Vec<Traced>> {
     if !plane.origin.is_finite()
         || !plane.x.is_finite()
         || !plane.y.is_finite()
@@ -29115,7 +29203,13 @@ fn named_extrude(plane: &Plane, region: &Region2, start: f64, end: f64, roles: c
     let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
         free_form(s).is_some_and(|id| free_form(t).is_some_and(|other| other == id)) || offset_of(s).is_some_and(|o| offset_of(t) == Some(o))
     };
-    let bodies = kernel::extrude_whole_sides(&Plane::XY, std::slice::from_ref(region), start, end, &one_curve)?;
+    // Keep the real placement and lineage. The worker's grouping rule was
+    // always false, which is exact here only without thin or free-form sides.
+    let ready = prepared.filter(|_| thin.is_none() && !curves.as_ref().is_some_and(|c| c.has_free_form()));
+    let bodies = match ready.and_then(|p| p.take_extrusion(region, start, end)) {
+        Some(body) => vec![body],
+        None => kernel::extrude_whole_sides(&Plane::XY, std::slice::from_ref(region), start, end, &one_curve)?,
+    };
     if *plane == Plane::XY {
         return Ok(bodies.into_iter().map(|body| roles.extruded(body, None)).collect());
     }
@@ -29756,7 +29850,7 @@ fn with_slivers(
         s.wanted.set(Slivers::TakenAlong);
         s.taken.set(false);
     });
-    let tools = feature_tools_with_constructor(doc, vals, f, st, constructor, ModelBody::traced, to_body, warning, true);
+    let tools = feature_tools_with_constructor(doc, vals, f, st, constructor, ModelBody::traced, to_body, warning, true, None);
     let taken = SLIVERS.with(|s| {
         s.wanted.set(Slivers::AsPicked);
         s.taken.replace(false)
@@ -29826,6 +29920,7 @@ fn feature_tools_with_constructor(
     to_body: &mut Vec<String>,
     warning: &mut Option<String>,
     pack_disjoint: bool,
+    prepared: Option<&parallel::PreparedSolid>,
 ) -> Result<Vec<Traced>> {
     to_body.clear();
     let unnamed = |bodies: Vec<Body>| -> Vec<Traced> { bodies.into_iter().map(Traced::unnamed).collect() };
@@ -30434,7 +30529,7 @@ fn feature_tools_with_constructor(
                                     cap_synonyms: [s0, s1],
                                     thin: thin_roles.as_ref(),
                                 };
-                                out.extend(named_extrude(&ss.plane, r, base + reach.min(0.0), base + reach.max(0.0), roles)?);
+                                out.extend(named_extrude(&ss.plane, r, base + reach.min(0.0), base + reach.max(0.0), roles, None)?);
                             } else {
                                 let roles = crate::lineage::ProfileRoles {
                                     sketch: Some(&ss),
@@ -30804,15 +30899,15 @@ fn feature_tools_with_constructor(
                     tools = closed_thin_walls(&ss, &regions, span, inside + outside, closed, thin_roles.as_ref(), cap_roles, one_sided, certified)?;
                 } else {
                     for r in &regions {
-                        tools.extend(centered_extrude(
+                        tools.extend(centered_extrude_prepared(
                             &ss.plane,
                             r,
-                            run_lo + off,
-                            run_hi + off,
+                            [run_lo + off, run_hi + off],
                             Some(&ss),
                             thin_roles.as_ref(),
                             cap_roles,
                             one_sided,
+                            prepared.filter(|_| regions.len() == 1),
                         )?);
                     }
                 }
@@ -35032,6 +35127,7 @@ fn pattern_seed_center(
                     &mut Vec::new(),
                     &mut None,
                     true,
+                    None,
                 )?;
                 for tool in tools {
                     seed = seed.union(&tool.body.exact_bounds()?);
@@ -38129,8 +38225,8 @@ fn pattern_total_extent(
     } else {
         for src in replayed_sources(doc, features) {
             let _frames = ToolFrames::install(doc, src, st);
-            let tools =
-                feature_tools_with_constructor(doc, vals, src, st, &mut None, ModelBody::traced, &mut Vec::new(), &mut None, false).map_err(|e| {
+            let tools = feature_tools_with_constructor(doc, vals, src, st, &mut None, ModelBody::traced, &mut Vec::new(), &mut None, false, None)
+                .map_err(|e| {
                     DocError::Invalid(format!(
                         "total length cannot measure the replayed geometry of feature `{}`: {e}; use Quantity and Pitch",
                         src.name
@@ -39108,6 +39204,7 @@ fn pattern_tool_positions(
                 &mut Vec::new(),
                 &mut None,
                 false,
+                None,
             )?;
             let keys = pattern_members::tool_keys(st, src, &tools);
             tools.iter().zip(keys).map(|(tool, key)| Ok((key, pattern_markers::tool_positions(doc, st, src, &tool.body)?))).collect()
@@ -39191,7 +39288,7 @@ fn source_tools_apart(
     let _seed_frames = historical.as_ref().map(|_| ToolFrames::install(seed_doc, source, seed_state));
     let trim_operand = if historical.is_some() { ModelBody::historical_operand } else { ModelBody::traced };
     let tools = if historical.is_some() {
-        feature_tools_with_constructor(seed_doc, vals, source, seed_state, &mut None, trim_operand, &mut Vec::new(), &mut None, !separate)?
+        feature_tools_with_constructor(seed_doc, vals, source, seed_state, &mut None, trim_operand, &mut Vec::new(), &mut None, !separate, None)?
     } else {
         match feature_tools_with_constructor(
             doc,
@@ -39203,6 +39300,7 @@ fn source_tools_apart(
             &mut Vec::new(),
             &mut None,
             !separate,
+            None,
         ) {
             Ok(tools) => tools,
             // A Scale is refused in any model. This refusal names a body that is there now; the
@@ -39228,6 +39326,7 @@ fn source_tools_apart(
                     &mut Vec::new(),
                     &mut None,
                     !separate,
+                    None,
                 )?
             }
         }
@@ -41029,7 +41128,7 @@ fn replay_planned(
                 // The model as it was before the source ran.
                 let before = inputs.before(sources, src)?;
                 let seen = with_tool_lineage(doc, vals, src, before, inputs, sources);
-                feature_tools_with_constructor(doc, vals, src, &seen, &mut None, ModelBody::traced, &mut Vec::new(), &mut None, !separate)?
+                feature_tools_with_constructor(doc, vals, src, &seen, &mut None, ModelBody::traced, &mut Vec::new(), &mut None, !separate, None)?
             } else {
                 source_tools(doc, vals, st, inputs, src, sources, separate)?
             };
@@ -43015,6 +43114,8 @@ mod ancestry;
 pub mod cell_grid;
 #[path = "eval_edit_face.rs"]
 mod edit_face;
+#[path = "eval_extrude_inputs.rs"]
+mod extrude_inputs;
 #[path = "eval_form_offset.rs"]
 mod form_offset;
 #[path = "eval_frame.rs"]
@@ -45754,7 +45855,7 @@ fn eval_feature(
     repair: &mut Option<Arc<kernel::RepairReport>>,
     heal: bool,
     prepared_meshes: Option<&PreparedMeshImport>,
-    prepared_import: Option<&parallel::PreparedImport>,
+    prepared_import: Option<parallel::Prepared<'_>>,
     previous_import: Option<(&ImportLayout, &FeatureResult)>,
     history: &ReplayHistory<'_>,
     sources: Option<&SourceStates>,
@@ -45797,7 +45898,7 @@ fn eval_feature_on_any(
     repair: &mut Option<Arc<kernel::RepairReport>>,
     heal: bool,
     prepared_meshes: Option<&PreparedMeshImport>,
-    prepared_import: Option<&parallel::PreparedImport>,
+    prepared_import: Option<parallel::Prepared<'_>>,
     previous_import: Option<(&ImportLayout, &FeatureResult)>,
     history: &ReplayHistory<'_>,
     sources: Option<&SourceStates>,
@@ -46650,7 +46751,7 @@ fn eval_feature_kind(
     repair: &mut Option<Arc<kernel::RepairReport>>,
     heal: bool,
     prepared_meshes: Option<&PreparedMeshImport>,
-    prepared_import: Option<&parallel::PreparedImport>,
+    prepared_import: Option<parallel::Prepared<'_>>,
     previous_import: Option<(&ImportLayout, &FeatureResult)>,
     history: &ReplayHistory<'_>,
     sources: Option<&SourceStates>,
@@ -46799,13 +46900,18 @@ fn eval_feature_kind(
             refuse_ambiguous_targets(doc, st, f, targets)?;
             let mut constructor = None;
             let mut to_body = Vec::new();
-            let tools = match feature_tools_with_constructor(doc, vals, f, st, &mut constructor, ModelBody::traced, &mut to_body, warning, true) {
-                Ok(tools) => tools,
-                Err(e) => match with_slivers(doc, vals, f, st, &mut constructor, &mut to_body, warning, &e) {
-                    Some(tools) => tools?,
-                    None => return Err(e),
-                },
+            let prepared = match (prepared_import, &f.kind) {
+                (Some(parallel::Prepared::Solid(solid)), FeatureKind::Extrude { operation: Operation::NewBody, thin: None, .. }) => Some(solid),
+                _ => None,
             };
+            let tools =
+                match feature_tools_with_constructor(doc, vals, f, st, &mut constructor, ModelBody::traced, &mut to_body, warning, true, prepared) {
+                    Ok(tools) => tools,
+                    Err(e) => match with_slivers(doc, vals, f, st, &mut constructor, &mut to_body, warning, &e) {
+                        Some(tools) => tools?,
+                        None => return Err(e),
+                    },
+                };
             // #9969: a cut whose tool lies clear of the body (a profile drawn beside it, a
             // distance that stops short, the wrong direction) reported success and changed
             // nothing. Say so, as a hole does (#10701): the bodies are compared before and after,
@@ -48811,7 +48917,7 @@ fn eval_feature_kind(
             let s = Vec3::new(val(vals, length, Kind::Length)?, val(vals, width, Kind::Length)?, val(vals, height, Kind::Length)?);
             let pivot = point(vals, corner)?;
             let corner = box_low_corner(pivot, s, *centred);
-            let b = turned_box(kernel::box_solid(corner, corner + s)?, pivot, turn.as_ref())?;
+            let b = turned_box(parallel::Primitive::Box(corner, corner + s).take_or_build(prepared_import)?, pivot, turn.as_ref())?;
             let b = if matches!(operation, Operation::NewBody | Operation::Join) { b.with_box_certificate(f.id)? } else { b };
             let tool = crate::lineage::box_tool(b).with_recipe(tool_recipe_in(doc, f, vals, st));
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, vec![tool], *operation, &[]))
@@ -48820,10 +48926,11 @@ fn eval_feature_kind(
             let axis = direction(vals, axis, "axis")?;
             let base = cylinder_base(vals, st, f, base, axis)?;
             let (radius, height) = (val(vals, radius, Kind::Length)?, val(vals, height, Kind::Length)?);
-            let b = kernel::cylinder(base, axis, radius, height)?;
-            let b = if matches!(operation, Operation::NewBody | Operation::Join) { b.with_cylinder_certificate(f.id)? } else { b };
+            let (b, prepared) = parallel::Primitive::Cylinder(base, axis, radius, height).cylinder(prepared_import, f, *operation)?;
             let tool = crate::lineage::cylinder_tool(b).with_recipe(tool_recipe_in(doc, f, vals, st));
-            warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, vec![tool], *operation, &[]))
+            warn_empty_cut(st, f, *operation, "a body", warning, |st| {
+                apply_traced_prepared(doc, st, f, vec![tool], *operation, &[], &[], &[], &[], 1, prepared)
+            })
         }
         FeatureKind::Sphere { center, radius, operation } => {
             let b = kernel::sphere(point(vals, center)?, val(vals, radius, Kind::Length)?)?;
@@ -49616,8 +49723,8 @@ fn eval_feature_kind(
                 })
             };
             let (imp, digest) = match prepared_import {
-                Some((imp, digest)) => (imp.clone(), digest.clone()),
-                None => match read() {
+                Some(parallel::Prepared::Import((imp, digest))) => (imp.clone(), digest.clone()),
+                _ => match read() {
                     Ok(read) => read,
                     // The file gives nothing now: the import stays as it was.
                     Err(e) => match last.as_ref().and_then(|last| keep_import(last, f, &e, st)) {
