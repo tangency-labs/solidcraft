@@ -73,6 +73,7 @@ fn a_drift_that_cancels_changes_no_prediction() {
         assert_eq!(cancelling.planning, alone.planning);
         let (mut spread, mut alone) = (cancelling.spread.unwrap(), alone.spread.unwrap());
         assert!(spread.all_normal && spread.drift == 0.0);
+        assert!(spread.drift_contributions.is_empty());
         // The insert's limits are three standard deviations away. The rates are equal but for the rounding of `x`,
         // which the limits allow for.
         let (rates, rates_alone) = (spread.failures.take().unwrap(), alone.failures.take().unwrap());
@@ -98,7 +99,10 @@ fn a_drift_moves_the_ends_of_a_part_that_does_not_vary() {
     let spread = result(&study).spread.unwrap();
     close(spread.range.min, -0.1);
     close(spread.range.max, 0.9);
+    // The ends cap the range but do not change the spread of the uniform part.
+    close(spread.residual_half_width.unwrap(), 0.4 * 3.0_f64.sqrt());
     let failures = spread.failures.unwrap();
+    assert!(spread.estimated);
     assert_eq!((failures.below, failures.above, failures.outside), (0.0, 0.0, 0.0));
 }
 
@@ -154,6 +158,8 @@ fn a_shared_effect_does_not_cancel_a_drift() {
     study.shared_effects = vec![SharedEffect { name: "Setup".into(), std_dev: 0.02, acts_on }];
     let spread = result(&study).spread.unwrap();
     assert_eq!((spread.sigma, spread.effective_count), (0.0, None));
+    assert_eq!(spread.residual_half_width, Some(0.0));
+    assert_eq!(spread.drift_contributions, [(0, 0.1), (1, 0.2)]);
     close(spread.range.min, 0.1);
     close(spread.range.max, 0.7);
 }
@@ -172,6 +178,8 @@ fn a_planning_factor_enters_no_probability() {
     let r = planned(1.5, Drift::None);
     let planning = r.planning.unwrap();
     close(planning.allowance, 0.75);
+    close(planning.extra_allowance, 0.25);
+    close(planned(1.0, Drift::None).planning.unwrap().extra_allowance, 0.0);
     close(planning.range.min, -0.35);
     close(planning.range.max, 1.15);
     assert!(planning.wider_than_worst_case);
@@ -206,6 +214,20 @@ fn a_planned_range_too_wide_for_a_double_is_still_compared() {
     let planning = r.planning.unwrap();
     assert!(planning.range.max > 1.19e308 && r.closing.range.max < 1.01e308, "{planning:?}");
     assert!(planning.wider_than_worst_case);
+}
+
+/// The ends of 2x fit even though three standard deviations of 2x do not.
+#[test]
+fn finite_ends_survive_an_overflowing_residual_half_width() {
+    use super::super::BoundedShape;
+    let mut study = gap([Drift::None; 2]);
+    study.variables[0].process = Process::Bounded { shape: BoundedShape::Uniform, lower: -7e307, upper: 7e307 };
+    let terms = vec![Term { variable: 0, coefficient: 2.0 }];
+    study.closing_dimensions[0].equation = Equation::Linear(Linear { terms, constant: 0.0 });
+    study.closing_dimensions[0].requirement = None;
+    let spread = result(&study).spread.unwrap();
+    assert_eq!(spread.residual_half_width, None);
+    assert_eq!((spread.range.min, spread.range.max), (-1.4e308, 1.4e308));
 }
 
 /// 36 % and 64 %: `1 / (0.36^2 + 0.64^2)`.
@@ -271,9 +293,58 @@ fn a_drift_counts_by_its_factor() {
     study.closing_dimensions[0].equation = Equation::Linear(Linear { terms, constant: 0.0 });
     let spread = result(&study).spread.unwrap();
     close(spread.drift, 0.5);
+    assert_eq!(spread.drift_contributions.len(), 2);
+    close(spread.drift_contributions[0].1, 0.2);
+    close(spread.drift_contributions[1].1, 0.3);
     close(spread.sigma, 0.08_f64.sqrt());
     close(spread.mean.min, 15.1);
     close(spread.mean.max, 16.1);
     close(spread.range.min, 15.1 - 0.72_f64.sqrt());
     close(spread.range.max, 16.1 + 0.72_f64.sqrt());
+}
+
+#[test]
+fn the_effective_count_uses_independent_nonzero_variance_only() {
+    let mut study = gap([Drift::None; 2]);
+    for i in 2..4 {
+        study.variables.push(Variable::new(format!("part {i}"), 1.0, Limits::symmetric(0.3)));
+    }
+    let terms = (0..4).map(|variable| Term { variable, coefficient: if variable % 2 == 0 { 1.0 } else { -1.0 } }).collect();
+    study.closing_dimensions[0].equation = Equation::Linear(Linear { terms, constant: 0.0 });
+    for v in &mut study.variables {
+        v.limits = Limits::symmetric(0.3);
+    }
+    let count = |s: &Study| result(s).spread.unwrap().effective_count;
+    close(count(&study).unwrap(), 4.0);
+    for v in study.variables.iter_mut().skip(1) {
+        v.drift = Drift::Share(1.0);
+    }
+    close(count(&study).unwrap(), 1.0);
+    study.variables[0].drift = Drift::Share(1.0);
+    assert_eq!(count(&study), None);
+}
+
+#[test]
+fn a_long_term_case_changes_the_mean_once_and_never_resizes_the_residual() {
+    use super::super::Centre;
+    let mut study = gap([Drift::None; 2]);
+    let still = result(&study);
+    for (centre, mean) in [(Centre::LongTermHigh, 0.55), (Centre::LongTermLow, 0.25)] {
+        study.variables[0].centre = centre;
+        let case = result(&study);
+        assert_eq!(case.closing, still.closing);
+        let prediction = case.spread.unwrap();
+        close(prediction.mean.min, mean);
+        close(prediction.mean.max, mean);
+        close(prediction.drift, 0.0);
+        close(prediction.sigma, 0.5 / 3.0);
+        assert!(prediction.all_normal);
+    }
+    study.variables[0].drift = Drift::Limit(0.1);
+    assert!(evaluate(&study).is_err());
+    study.variables[0].process = Process::Normal { mean_offset: 0.0, width: NormalWidth::StdDev(0.1) };
+    study.variables[0].centre = Centre::Overall;
+    assert!(evaluate(&study).is_err());
+    study.variables[0].drift = Drift::None;
+    close(result(&study).spread.unwrap().sigma, 0.5 / 3.0);
 }

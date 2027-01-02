@@ -285,6 +285,7 @@ fn a_known_process_is_used_as_given() {
     near(&m["mean"]["lower"], 0.45);
     near(&m["std_dev"], (0.02_f64 * 0.02 + 0.15 * 0.15 / 6.0).sqrt());
     assert_eq!(m["all_normal"], false);
+    assert_eq!(m["expected_outside"]["basis"], "estimate");
 
     // 30.1 - 29.6 = 0.5, moved in full by 0.4 to either side.
     insert(&mut p, json!("limits_only"));
@@ -423,16 +424,88 @@ fn a_drift_widens_the_range_in_full() {
     assert!(refusal(&known).contains("shift_share"));
 }
 
+/// The same parts enter two measures. Combine each variable's signed factors before taking the magnitude.
+#[test]
+fn each_gap_reports_its_own_drift_and_residual_half_width() {
+    let mut p = gap("0.3 mm", "0.4 mm", json!({"lower": "0 mm", "upper": "1 mm"}));
+    p["definition"]["default_process"] = json!({"from_limits": {"shift_share": 0.5}});
+    p["definition"]["measures"].as_array_mut().unwrap().push(json!({
+        "id": "second",
+        "equation": {"linear": [
+            {"variable": "housing", "factor": 0.1}, {"variable": "housing", "factor": 0.2},
+            {"variable": "housing", "factor": -0.3}, {"variable": "insert", "factor": -2},
+            {"variable": "insert", "factor": 0.5}
+        ]}
+    }));
+    let plain = run(&p);
+    p["definition"]["planning_factor"] = json!(1.5);
+    let r = run(&p);
+    let first = &r["measures"][0];
+    let prediction = &first["prediction"];
+    assert_eq!(prediction, &plain["measures"][0]["prediction"]);
+    let rows = prediction["drift_contributions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["variable"], "housing");
+    assert_eq!(rows[1]["variable"], "insert");
+    near(&rows[0]["half_width"], 0.15);
+    near(&rows[1]["half_width"], 0.20);
+    near(&prediction["drift"], 0.35);
+    near(&prediction["residual_half_width"], 0.25);
+    assert_eq!(prediction["expected_outside"]["basis"], "upper_bound");
+    near(&first["planning"]["allowance"], 0.375);
+    near(&first["planning"]["extra_allowance"], 0.125);
+    near(&first["planning"]["range"]["upper"], 1.125);
+    near(&first["worst_case"]["upper"], 1.1);
+
+    // Only the insert moves the second measure, by 1.5 times its own drift and spread.
+    let second = &r["measures"][1]["prediction"];
+    let rows = second["drift_contributions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["variable"], "insert");
+    near(&rows[0]["half_width"], 0.3);
+    near(&second["residual_half_width"], 0.3);
+    assert!(second.get("expected_outside").is_none());
+}
+
+#[test]
+fn a_size_known_only_by_its_limits_moves_the_mean_without_adding_drift() {
+    let mut p = drifting(json!({}));
+    p["definition"]["variables"][0]["process"] = json!("limits_only");
+    let r = run(&p);
+    let prediction = &r["measures"][0]["prediction"];
+    assert_eq!(prediction["limits_only"], json!(["housing"]));
+    assert!(prediction.get("drift_contributions").is_none());
+    near(&prediction["mean"]["lower"], 0.1);
+    near(&prediction["mean"]["upper"], 0.7);
+    near(&prediction["residual_half_width"], 0.4);
+    near(&prediction["range"]["lower"], -0.3);
+    near(&prediction["range"]["upper"], 1.1);
+    assert_eq!(prediction["expected_outside"]["basis"], "upper_bound");
+
+    p["definition"]["variables"][1]["process"] = json!({"from_limits": {"shift_share": 1.0}});
+    p["definition"]["planning_factor"] = json!(1.5);
+    let r = run(&p);
+    let m = &r["measures"][0];
+    near(&m["prediction"]["drift"], 0.4);
+    near(&m["prediction"]["residual_half_width"], 0.0);
+    assert!(m["prediction"].get("effective_count").is_none());
+    near(&m["planning"]["allowance"], 0.0);
+    near(&m["planning"]["extra_allowance"], 0.0);
+}
+
 /// 0.5 mm widened by 1.5 is 0.75 mm, wider than the worst case. Nothing else in the reply changes.
 #[test]
 fn a_planning_factor_adds_an_allowance_and_changes_no_failure_rate() {
     let mut p = drifting(json!({}));
     let plain = run(&p);
+    assert_eq!(plain["measures"][0]["prediction"]["expected_outside"]["basis"], "normal");
+    near(&plain["measures"][0]["prediction"]["residual_half_width"], 0.5);
     p["definition"]["planning_factor"] = json!(1.5);
     let mut planned = run(&p);
     let planning = planned["measures"][0].as_object_mut().unwrap().remove("planning").unwrap();
     near(&planning["factor"], 1.5);
     near(&planning["allowance"], 0.75);
+    near(&planning["extra_allowance"], 0.25);
     near(&planning["range"]["lower"], -0.35);
     near(&planning["range"]["upper"], 1.15);
     assert_eq!(planning["wider_than_worst_case"], true);
@@ -445,4 +518,96 @@ fn a_planning_factor_adds_an_allowance_and_changes_no_failure_rate() {
     unknown["definition"]["planning_factor"] = json!(1.5);
     unknown["definition"]["default_process"] = json!("limits_only");
     assert!(run(&unknown)["measures"][0].get("planning").is_none(), "nothing says how the parts spread");
+}
+
+#[test]
+fn the_budget_keeps_the_method_and_centring_of_each_case() {
+    for (share, half) in [(0.0, 0.5), (0.5, 0.6), (1.0, 0.7)] {
+        let mut p = gap("0.3 mm", "0.4 mm", json!(null));
+        p["definition"]["default_process"] = json!({"from_limits":{"shift_share":share}});
+        p["definition"]["planning_factor"] = json!(1.5);
+        p["definition"]["planning_reason"] = json!("Bender margin for the first production run");
+        let report = run(&p);
+        let m = &report["measures"][0];
+        let prediction = &m["prediction"];
+        near(&m["worst_case"]["upper"], 1.1);
+        near(&prediction["range"]["upper"], 0.4 + half);
+        near(&prediction["range"]["lower"], 0.4 - half);
+        near(&report["processes"][0]["sigma_level"], 3.0);
+        near(&report["processes"][1]["shift_share"], share);
+        assert_eq!(prediction["basis"], if share > 0.0 { "upper_bound" } else { "normal" });
+        assert!(prediction.get("expected_outside").is_none());
+        assert_eq!(m["planning"]["reason"], p["definition"]["planning_reason"]);
+        assert_eq!(prediction["shared_sources"], false);
+        if share == 1.0 {
+            assert!(prediction.get("dominant").is_none() && prediction.get("effective_count").is_none());
+        } else {
+            assert_eq!(prediction["dominant"]["variable"], "insert");
+            near(&prediction["dominant"]["share"], 0.64);
+        }
+    }
+    let mut p = drifting(json!({"sigma_level":6}));
+    p["definition"]["variables"][0]["process"] = json!("limits_only");
+    let r = run(&p);
+    near(&r["measures"][0]["prediction"]["residual_half_width"], 0.2);
+    near(&r["measures"][0]["prediction"]["range"]["lower"], -0.1);
+}
+
+#[test]
+fn random_drift_belongs_to_the_stated_spread_and_follows_the_signed_equation() {
+    let mut p = drifting(json!({}));
+    let still = run(&p);
+    p["definition"]["shared_effects"] = json!([{
+        "name":"Batch","random_drift":true,"std_dev":"0.1 mm",
+        "acts_on":[{"variable":"housing","factor":1},{"variable":"insert","factor":1}]
+    }]);
+    let difference = run(&p);
+    let r = &difference["measures"][0]["prediction"];
+    assert_eq!(r["random_drifts"], json!(["Batch"]));
+    assert_eq!(r["shared_sources"], true);
+    near(&r["independent_std_dev"], 0.5 / 3.0);
+    assert_eq!(r["basis"], "normal");
+    assert!(r.get("drift").is_none());
+    near(&r["variance_shares"][2]["share"], 0.0);
+    near(&r["effective_count"], 1.0);
+    // 0.3² + 0.4² - 2 × 0.3² at three sigma.
+    near(&r["residual_half_width"], 0.07_f64.sqrt());
+    assert_eq!(difference["measures"][0]["worst_case"], still["measures"][0]["worst_case"]);
+    p["definition"]["shared_effects"][0]["acts_on"][1]["factor"] = json!(-1);
+    let opposite = run(&p);
+    let r = &opposite["measures"][0]["prediction"];
+    near(&r["residual_half_width"], 0.43_f64.sqrt());
+    near(&r["independent_std_dev"], 0.5 / 3.0);
+    assert_eq!(r["dominant"]["shared_effect"], "Batch");
+    near(&r["dominant"]["share"], 0.36 / 0.43);
+    p["definition"]["variables"][1]["process"] = json!({"from_limits":{"drift":"0.1 mm"}});
+    assert!(refusal(&p).contains("row 2 `Insert`: random drift"));
+    p["definition"]["variables"][1]["process"] = json!({"normal":{"std_dev":"0.2 mm"}});
+    p["definition"]["variables"][1]["centre"] = json!("overall");
+    assert!(refusal(&p).contains("random drift"));
+}
+
+#[test]
+fn long_term_shifts_are_opt_in_and_overall_data_is_not_shifted_twice() {
+    let mut p = drifting(json!({}));
+    let baseline = run(&p);
+    for (centre, mean) in [("long_term_high", 0.2), ("long_term_low", 0.6)] {
+        p["definition"]["variables"][1]["centre"] = json!(centre);
+        let r = run(&p);
+        assert_eq!(r["processes"][1]["centre"], centre);
+        near(&r["measures"][0]["prediction"]["mean"]["lower"], mean);
+        assert_eq!(r["measures"][0]["worst_case"], baseline["measures"][0]["worst_case"]);
+    }
+    p["definition"]["variables"][1]["process"] = json!({"normal":{"std_dev":"0.1 mm","mean_offset":"0.01 mm"}});
+    assert!(refusal(&p).contains("long-term"));
+    p["definition"]["variables"][1]["centre"] = json!("overall");
+    near(&run(&p)["processes"][1]["mean"], 29.61);
+    p["definition"]["variables"][1]["process"]["normal"]["drift"] = json!("10 um");
+    assert!(refusal(&p).contains("overall"));
+    for (factor, reason) in [(json!(null), "trial"), (json!(1.5), "  "), (json!(1.5), "a\nb")] {
+        let mut p = drifting(json!({}));
+        p["definition"]["planning_reason"] = json!(reason);
+        p["definition"]["planning_factor"] = factor;
+        assert!(refusal(&p).contains("planning_reason"));
+    }
 }

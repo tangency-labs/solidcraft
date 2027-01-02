@@ -1,5 +1,6 @@
 //! How a closing dimension spreads, from its variables' processes.
 
+use cad_geom::process_drift::planning_allowance;
 use cad_geom::process_spread::ProcessKind;
 use cad_geom::spread_sum::{Part, spread_sum};
 
@@ -20,8 +21,16 @@ pub struct ClosingSpread {
     pub mean: Range,
     /// The part of `mean` that comes from drift, to each side: every mean at its worse end.
     pub drift: f64,
+    /// Variable index and nonzero drift of the dimension to each side, in equation order.
+    pub drift_contributions: Vec<(usize, f64)>,
     /// The standard deviation of the variables with a process.
     pub sigma: f64,
+    /// Comparison at the same marginal spreads without shared effects. Absent without effects
+    /// or if the independent result overflows. It never feeds the prediction.
+    pub independent_sigma: Option<f64>,
+    /// The statistical half width before any cap at the ends of bounded processes.
+    /// The ends can be finite even when this width overflows.
+    pub residual_half_width: Option<f64>,
     /// [`RANGE_SIGMAS`] standard deviations beyond the mean, and no further than bounded processes
     /// let the dimension get.
     pub range: Range,
@@ -30,6 +39,8 @@ pub struct ClosingSpread {
     /// known only by their limits allow when all others are normal, and an estimate when another shape
     /// takes part, which they take as normal.
     pub all_normal: bool,
+    /// Whether a non-normal shape enters the residual, regardless of the requirement.
+    pub estimated: bool,
     /// The variables without a process that move the dimension.
     pub limits_only: Vec<usize>,
     /// What each variable with a process adds to the variance on its own, in the equation's order.
@@ -84,10 +95,13 @@ impl ClosingSpread {
         shared: &Shared<'_>,
     ) -> Result<Option<Self>, ClosingRefusal> {
         let mut parts = Vec::with_capacity(closing.influences.len());
+        let effects = shared.parts(&closing.influences);
+        let mut independent = Vec::new();
         let mut varying = Vec::new();
         let mut limits_only = Vec::new();
         let mut all_normal = true;
         let mut drift = 0.0;
+        let mut drift_contributions = Vec::new();
         // What each size is added up from, as the prediction takes it: from its nominal size, by its drift.
         let mut addends = vec![0.0; variables.len()];
         for influence in &closing.influences {
@@ -104,13 +118,21 @@ impl ClosingSpread {
             };
             // One that cancels moves nothing, also where its distance from nominal is past a double.
             let moved = |size: f64| if cancels { 0.0 } else { influence.sensitivity * (size - variable.nominal) };
-            drift += (influence.sensitivity * spread.drift).abs();
+            // The sensitivity already combines every occurrence of this variable.
+            let contribution = (influence.sensitivity * spread.drift).abs();
+            drift += contribution;
+            if contribution > 0.0 {
+                drift_contributions.push((influence.variable, contribution));
+            }
             if let Some(addends) = addends.get_mut(influence.variable) {
                 let furthest = spread.ends.map_or(spread.mean.abs(), |ends| ends.min.abs().max(ends.max.abs()));
                 *addends = furthest + variable.nominal.abs() + spread.drift;
             }
             all_normal &= cancels || spread.kind == ProcessKind::Normal;
             varying.push((parts.len(), influence.variable));
+            if !effects.is_empty() {
+                independent.push(part(0.0, influence.sensitivity * spread.sigma, None));
+            }
             let ends = spread.ends.map(|ends| {
                 let (a, b) = (moved(ends.min), moved(ends.max));
                 (a.min(b), a.max(b))
@@ -120,7 +142,6 @@ impl ClosingSpread {
         if varying.is_empty() {
             return Ok(None);
         }
-        let effects = shared.parts(&closing.influences);
         let first_effect = parts.len();
         parts.extend(effects.iter().map(|&(_, sigma)| part(0.0, sigma, None)));
         let sum = spread_sum(closing.nominal, &parts, RANGE_SIGMAS).and_then(|sum| sum.drifting(drift)).ok_or(ClosingRefusal::Overflow)?;
@@ -143,8 +164,12 @@ impl ClosingSpread {
         Ok(Some(Self {
             mean: Range { min: sum.mean_min, max: sum.mean_max },
             drift,
+            drift_contributions,
             sigma: sum.sigma,
+            independent_sigma: spread_sum(0.0, &independent, 0.0).map(|reference| reference.sigma),
+            residual_half_width: planning_allowance(sum.sigma, RANGE_SIGMAS, 1.0),
             range: Range { min: sum.min, max: sum.max },
+            estimated: !all_normal,
             all_normal: all_normal && limits_only.is_empty() && drift == 0.0,
             limits_only,
             shares: varying.into_iter().map(|(at, variable)| VarianceShare { variable, share: share(at) }).collect(),

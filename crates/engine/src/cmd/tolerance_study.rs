@@ -33,6 +33,7 @@ use crate::schema::tolerance_study::{
     StudySharedEffectInput, StudySides, StudyStatus, StudyTarget, StudyVariableInput, StudyVarianceShare, StudyViolation, ToleranceStudyParams,
     ToleranceStudyReply,
 };
+use crate::schema::tolerance_study::{StudyCentre, StudyDriftContribution, StudyFailureBasis};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -141,6 +142,12 @@ fn variable(input: &StudyVariableInput, default: Option<&StudyProcessInput>, row
         variable.process = process(input, row, lengths)?;
         variable.drift = drift(input, row, lengths)?;
     }
+    variable.centre = match input.centre {
+        None => study::Centre::AsGiven,
+        Some(StudyCentre::Overall) => study::Centre::Overall,
+        Some(StudyCentre::LongTermLow) => study::Centre::LongTermLow,
+        Some(StudyCentre::LongTermHigh) => study::Centre::LongTermHigh,
+    };
     variable.draw_number = Some(input.draw_number.unwrap_or_else(|| draw_number(&input.id)));
     Ok(variable)
 }
@@ -252,6 +259,14 @@ pub(super) fn read(definition: &StudyDefinition, lengths: &mut Lengths) -> Resul
     if definition.shared_effects.len() > MAX_SHARED_EFFECTS {
         return Err(refused(StudyRefusal::TooManySharedEffects));
     }
+    if let Some(reason) = &definition.planning_reason
+        && (definition.planning_factor.is_none()
+            || reason.trim().is_empty()
+            || reason.chars().nth(MAX_NAME).is_some()
+            || reason.contains(char::is_control))
+    {
+        return Err(bad(READER, format!("`planning_reason` needs a planning factor and 1 to {MAX_NAME} printable characters")));
+    }
     let mut ids = BTreeMap::new();
     let mut variables = Vec::with_capacity(definition.variables.len());
     for (index, input) in definition.variables.iter().enumerate() {
@@ -270,7 +285,27 @@ pub(super) fn read(definition: &StudyDefinition, lengths: &mut Lengths) -> Resul
         targets.push(target);
     }
     let effects = definition.shared_effects.iter().enumerate();
-    let shared_effects = effects.map(|(index, input)| shared_effect(index, input, &ids, lengths)).collect::<Result<Vec<_>>>()?;
+    let mut shared_effects = Vec::new();
+    for (index, input) in effects {
+        let effect = shared_effect(index, input, &ids, lengths)?;
+        if input.random_drift {
+            for act in &effect.acts_on {
+                if let Some(v) = variables.get(act.variable)
+                    && (v.drift != Drift::None || v.centre != study::Centre::AsGiven)
+                {
+                    let row = study::row(act.variable, &v.name);
+                    return Err(bad(
+                        READER,
+                        format!(
+                            "{row}: random drift in {} needs a process without another shift or overall data",
+                            study::effect(index, &effect.name)
+                        ),
+                    ));
+                }
+            }
+        }
+        shared_effects.push(effect);
+    }
     Ok((Study { variables, closing_dimensions, shared_effects, planning_factor: definition.planning_factor }, targets))
 }
 
@@ -325,6 +360,7 @@ pub(super) struct Variables<'a> {
     inputs: &'a [StudyVariableInput],
     checked: &'a [Variable],
     shared_effects: &'a [SharedEffect],
+    definition: &'a StudyDefinition,
 }
 
 impl<'a> Variables<'a> {
@@ -334,6 +370,7 @@ impl<'a> Variables<'a> {
             inputs: &definition.variables,
             checked: &study.variables,
             shared_effects: &study.shared_effects,
+            definition,
         }
     }
 
@@ -368,6 +405,15 @@ impl Variables<'_> {
         // Refused numbers were refused with the study.
         let spread = variable.spread().ok().flatten();
         StudyProcessReport {
+            centre: input.centre,
+            sigma_level: match variable.process {
+                Process::FromLimits { shape: Shape::Normal, sigma_level } => Some(sigma_level),
+                _ => None,
+            },
+            shift_share: match variable.drift {
+                Drift::Share(m) => Some(m),
+                _ => None,
+            },
             variable: input.id.clone(),
             name: variable.name.clone(),
             source: match (&input.process, chosen_process(input, self.default_process)) {
@@ -392,28 +438,56 @@ impl Variables<'_> {
     }
 
     fn prediction(&self, spread: &ClosingSpread) -> StudyPrediction {
+        let variance_shares: Vec<_> = spread
+            .shares
+            .iter()
+            .filter_map(|s| {
+                let (variable, checked) = self.get(s.variable)?;
+                Some(StudyVarianceShare { variable: Some(variable), name: Some(checked.name.clone()), shared_effect: None, share: s.share })
+            })
+            .chain(spread.effect_shares.iter().filter_map(|s| {
+                let shared_effect = Some(self.shared_effects.get(s.effect)?.name.clone());
+                Some(StudyVarianceShare { variable: None, name: None, shared_effect, share: s.share })
+            }))
+            .collect();
+        let dominant = variance_shares.iter().filter(|s| s.share > 0.0).reduce(|a, b| if b.share > a.share { b } else { a }).cloned();
+        let basis = if spread.estimated {
+            StudyFailureBasis::Estimate
+        } else if spread.all_normal {
+            StudyFailureBasis::Normal
+        } else {
+            StudyFailureBasis::UpperBound
+        };
         StudyPrediction {
+            basis,
+            dominant,
+            shared_sources: !spread.effect_shares.is_empty(),
+            independent_std_dev: spread.independent_sigma,
+            random_drifts: spread
+                .effect_shares
+                .iter()
+                .filter_map(|s| {
+                    let input = self.definition.shared_effects.get(s.effect)?;
+                    input.random_drift.then(|| input.name.trim().to_owned())
+                })
+                .collect(),
             mean: StudyRange { lower: spread.mean.min, upper: spread.mean.max },
             drift: (spread.drift > 0.0).then_some(spread.drift),
+            drift_contributions: spread
+                .drift_contributions
+                .iter()
+                .filter_map(|&(i, half_width)| Some(StudyDriftContribution { variable: self.get(i)?.0, half_width }))
+                .collect(),
             std_dev: spread.sigma,
             std_devs: RANGE_SIGMAS,
+            residual_half_width: spread.residual_half_width,
             range: StudyRange { lower: spread.range.min, upper: spread.range.max },
             all_normal: spread.all_normal,
             limits_only: spread.limits_only.iter().filter_map(|&i| Some(self.get(i)?.0)).collect(),
-            variance_shares: spread
-                .shares
-                .iter()
-                .filter_map(|s| {
-                    let (variable, checked) = self.get(s.variable)?;
-                    Some(StudyVarianceShare { variable: Some(variable), name: Some(checked.name.clone()), shared_effect: None, share: s.share })
-                })
-                .chain(spread.effect_shares.iter().filter_map(|s| {
-                    let shared_effect = Some(self.shared_effects.get(s.effect)?.name.clone());
-                    Some(StudyVarianceShare { variable: None, name: None, shared_effect, share: s.share })
-                }))
-                .collect(),
+            variance_shares,
             effective_count: spread.effective_count,
             expected_outside: spread.failures.map(|f| StudyExpectedOutside {
+                basis,
                 below_ppm: f.below * PPM,
                 above_ppm: f.above * PPM,
                 outside_ppm: f.outside * PPM,
@@ -461,8 +535,10 @@ fn report(
             .collect(),
         prediction: spread.as_ref().map(|s| variables.prediction(s)),
         planning: planning.map(|p| StudyPlanning {
+            reason: variables.definition.planning_reason.as_deref().map(str::trim).unwrap_or("User-selected margin on residual RSS only").to_owned(),
             factor: p.factor,
             allowance: p.allowance,
+            extra_allowance: p.extra_allowance,
             range: StudyRange { lower: p.range.min, upper: p.range.max },
             wider_than_worst_case: p.wider_than_worst_case,
         }),

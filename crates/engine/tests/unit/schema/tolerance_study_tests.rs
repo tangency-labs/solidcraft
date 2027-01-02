@@ -76,7 +76,12 @@ fn shared_effects_drift_and_a_planning_factor_keep_to_the_schemas() {
     assert!(conforms(input, input, &p), "{p} doesn't match {input}");
     let r = session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &p).unwrap();
     assert_eq!(r["measures"][0]["prediction"]["variance_shares"][2]["shared_effect"], "Setup");
+    let prediction = &r["measures"][0]["prediction"];
+    assert_eq!(prediction["drift_contributions"][1]["variable"], "pin");
+    assert!(prediction["residual_half_width"].is_number());
+    assert_eq!(prediction["expected_outside"]["basis"], "upper_bound");
     assert!(r["measures"][0]["planning"].is_object(), "{r}");
+    assert!(r["measures"][0]["planning"]["extra_allowance"].is_number());
     assert!(conforms(output, output, &r), "{r} doesn't match {output}");
 }
 
@@ -93,4 +98,20 @@ fn an_unknown_field_is_refused_in_every_mode() {
             assert!(e.contains("max_clearance"), "{pointer}: {e}");
         }
     }
+}
+
+#[test]
+fn a_budget_case_keeps_its_assumptions_in_strict_mode() {
+    let mut p = request(&json!({"deviations":{"lower":"0","upper":"0.03"}}), &json!({"lower":"0 mm"}));
+    p["definition"]["variables"][0]["centre"] = json!("long_term_low");
+    p["definition"]["shared_effects"] = json!([{
+        "name":"Tool","std_dev":"0.002 mm","random_drift":true,"acts_on":[{"variable":"pin","factor":1}]
+    }]);
+    p["definition"]["planning_factor"] = json!(1.5);
+    p["definition"]["planning_reason"] = json!("Initial tooling margin");
+    let (input, output) = (input_schema_for::<ToleranceStudyParams>(), output_schema_for::<ToleranceStudyReply>());
+    assert!(conforms(input.as_value(), input.as_value(), &p));
+    let r = session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &p).unwrap();
+    assert_eq!(r["measures"][0]["prediction"]["random_drifts"], json!(["Tool"]));
+    assert!(conforms(output.as_value(), output.as_value(), &r));
 }
