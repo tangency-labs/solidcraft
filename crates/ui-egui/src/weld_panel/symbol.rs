@@ -466,7 +466,13 @@ fn add_arrow(drawing: &mut weld::Drawing, h: f64, width: f64) {
     if drawing.convention.standard().layout.half_arrow() {
         right = base;
     }
-    drawing.items.push(Item::Stroke { path: vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: base }], closed: false, width_mm: width, pattern: None });
+    drawing.items.push(Item::Stroke {
+        path: vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: base }],
+        closed: false,
+        width_mm: width,
+        pattern: None,
+        layer: None,
+    });
     drawing.items.push(Item::Fill {
         region: Region2 {
             outer: Loop2 { segs: vec![Seg2::Line { a: tip, b: left }, Seg2::Line { a: left, b: right }, Seg2::Line { a: right, b: tip }] },

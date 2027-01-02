@@ -490,7 +490,13 @@ fn a_drawing_opened_by_command_after_new_drawing_closes_fully() {
 
 #[test]
 fn narrow_sheet_detail_keeps_view_outlines_but_omits_hatch_groups() {
-    let stroke = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(20.0, 10.0) }], closed: false, width_mm: 0.25, pattern: None };
+    let stroke = Item::Stroke {
+        path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(20.0, 10.0) }],
+        closed: false,
+        width_mm: 0.25,
+        pattern: None,
+        layer: None,
+    };
     let scene = Scene {
         size_mm: Vec2::new(100.0, 100.0),
         fonts: Vec::new(),
@@ -8840,6 +8846,120 @@ fn your_line_colour_comes_before_the_themes_and_ours() {
     assert_eq!(line_colours(&prefs, &themed, SheetColour::Blueprint, false), None, "one ink");
 }
 
+/// The colours a drawing sets for its layers (#33220) show on the sheet, over yours and SolidCraft's,
+/// as soon as they are set, and Drawing Settings has each beside its layer's weight. One too close to
+/// a dark sheet to be seen is left out there, and a one-ink sheet shows none.
+#[test]
+fn a_drawings_layer_colours_show_on_its_sheet() {
+    use solidcraft_engine::geom::paper::line::Pen;
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    h.frames(4);
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.app.preferences.drawing_sheet_colour = "white".into();
+    let (dimension, visible) = (MarkInk::from(Layer::Pen(Pen::Dimension)), MarkInk::from(Layer::Pen(Pen::Visible)));
+    let before = sheet_colours(&h.app).2;
+    h.app.run("drawing.set", json!({"line_colours": {"dimension": [0, 0, 200], "visible": [0, 0, 0]}})).unwrap();
+    let after = sheet_colours(&h.app).2;
+    assert_eq!((after.of(dimension), after.kinds), (Color32::from_rgb(0, 0, 200), before.kinds));
+    let own = h.app.session.drawing("test").unwrap().line_colours;
+    let dark = seen_on(own, Color32::from_rgb(20, 20, 20));
+    assert_eq!(dark.get(Layer::Pen(Pen::Visible)), None, "black on a dark sheet");
+    assert_eq!(seen_on(own, Color32::WHITE), own);
+    h.app.preferences.drawing_sheet_colour = "blueprint".into();
+    let blue = sheet_colours(&h.app).2;
+    assert_eq!((blue.of(dimension), blue.of(visible)), (blue.kinds[0], blue.kinds[0]), "one ink");
+
+    // Drawing Settings: a colour picked by its hex code is one undo step, and its button takes it off.
+    h.app.preferences.drawing_sheet_colour = "white".into();
+    crate::toolbar::run_file_row(&mut h.app, "drawing.set");
+    h.frames(3);
+    let steps = h.app.session.undo.len();
+    let label = solidcraft_ui_text::tr_by_id("ui.drawing_settings.layer_hidden");
+    h.step(&json!({"click": {"handle": format!("dialog:color:{label}")}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "color:format:Hex"}})).unwrap();
+    h.step(&json!({"click": {"handle": "color:hex"}})).unwrap();
+    h.step(&json!({"key": "A", "cmd": true, "ctrl": true})).unwrap();
+    h.step(&json!({"text": "#C80000"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(3);
+    let hidden = |h: &crate::scenario::Harness| h.app.session.drawing("test").unwrap().line_colours.get(Layer::Pen(Pen::Hidden));
+    assert_eq!((hidden(&h), h.app.session.undo.len()), (Some([0xC8, 0, 0]), steps + 1));
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "drawing:drawing_settings:colour:hidden:reset"}})).unwrap();
+    h.frames(3);
+    assert_eq!((hidden(&h), h.app.session.undo.len()), (None, steps + 2));
+
+    // The weight beside it, in the same row, is one step too.
+    h.step(&json!({"click": {"handle": format!("dialog:{label}")}})).unwrap();
+    h.step(&json!({"text": "0.3"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(3);
+    let weight = h.app.session.drawing("test").unwrap().line_weights.get(Pen::Hidden).map(|weight| weight.get());
+    assert_eq!((weight, h.app.session.undo.len()), (Some(0.3), steps + 3));
+}
+
+/// A line weight typed in Drawing Settings is set by Enter, by Tab and by a click elsewhere, each one
+/// undo step. Esc drops what was typed, and passing through a field changes nothing.
+#[test]
+fn a_typed_line_weight_is_set_when_its_field_is_left() {
+    use solidcraft_engine::geom::paper::line::Pen;
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    h.frames(4);
+    h.app.run("drawing.create", json!({})).unwrap();
+    crate::toolbar::run_file_row(&mut h.app, "drawing.set");
+    h.frames(3);
+    let field = format!("dialog:{}", solidcraft_ui_text::tr_by_id("ui.drawing_settings.layer_hidden"));
+    let steps = h.app.session.undo.len();
+    let state = |h: &crate::scenario::Harness| {
+        let weight = h.app.session.drawing("test").unwrap().line_weights.get(Pen::Hidden).map(|weight| weight.get());
+        (weight, h.app.session.undo.len() - steps)
+    };
+    // Click the field, replace its text, then leave it by `leave`.
+    let enter = |h: &mut crate::scenario::Harness, text: &str, leave: serde_json::Value| {
+        h.step(&json!({"click": {"handle": field}})).unwrap();
+        if !text.is_empty() {
+            h.step(&json!({"key": "A", "cmd": true, "ctrl": true})).unwrap();
+            h.step(&json!({"text": text})).unwrap();
+        }
+        h.step(&leave).unwrap();
+        h.frames(3);
+    };
+    let header = crate::scenario::rect_of("dialog:header").unwrap().center();
+    let away = json!({"click": [header.x, header.y]});
+    enter(&mut h, "0.3", json!({"key": "Enter"}));
+    assert_eq!(state(&h), (Some(0.3), 1), "Enter");
+    enter(&mut h, "0.4", json!({"key": "Tab"}));
+    assert_eq!(state(&h), (Some(0.4), 2), "Tab");
+    enter(&mut h, "0.6", away.clone());
+    assert_eq!(state(&h), (Some(0.6), 3), "a click elsewhere");
+    enter(&mut h, "", json!({"key": "Tab"}));
+    enter(&mut h, "0.60 mm", away);
+    assert_eq!(state(&h), (Some(0.6), 3), "the same weight");
+    enter(&mut h, "0.9", json!({"key": "Escape"}));
+    assert_eq!(state(&h), (Some(0.6), 3), "Esc");
+
+    // A click that lands on another control in one frame sets the weight and does what it clicked.
+    h.app.run("drawing.set", json!({"line_colours": {"hidden": [200, 0, 0]}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": field}})).unwrap();
+    h.step(&json!({"key": "A", "cmd": true, "ctrl": true})).unwrap();
+    h.step(&json!({"text": "0.8"})).unwrap();
+    let pos = crate::scenario::rect_of("drawing:drawing_settings:colour:hidden:reset").unwrap().center();
+    let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![egui::Event::PointerMoved(pos), press(true), press(false)]);
+    h.frames(3);
+    let colour = h.app.session.drawing("test").unwrap().line_colours.get(Layer::Pen(Pen::Hidden));
+    assert_eq!((state(&h), colour), ((Some(0.8), 6), None), "both changes, a step each");
+}
+
 /// Every colour a path or mesh in `shapes` is painted in, in paint order.
 fn painted_colours(shapes: &[egui::epaint::ClippedShape]) -> Vec<Color32> {
     fn walk(shape: &egui::Shape, out: &mut Vec<Color32>) {
@@ -8870,6 +8990,7 @@ fn each_kind_of_line_is_painted_in_its_colour() {
         closed: false,
         width_mm: 0.5,
         pattern: lengths_mm.map(|lengths_mm| Dashes { lengths_mm, phase_mm: 0.0 }),
+        layer: None,
     };
     let head = Loop2::polygon(&[Vec2::new(10.0, 20.0), Vec2::new(12.0, 21.0), Vec2::new(12.0, 19.0)]);
     let groups = vec![
@@ -8888,9 +9009,9 @@ fn each_kind_of_line_is_painted_in_its_colour() {
         .groups
         .iter()
         .flat_map(|group| {
-            group.roles.iter().zip(&group.marks).flat_map(|(role, mark)| {
+            group.inks.iter().zip(&group.marks).flat_map(|(ink, mark)| {
                 let count = if let Mark::Dashed { stroke, .. } = mark { stroke.ordinary.len() } else { 1 };
-                std::iter::repeat_n((group.owner, *role), count)
+                std::iter::repeat_n((group.owner, ink.role), count)
             })
         })
         .collect();
@@ -8944,19 +9065,26 @@ fn ordinary_line_runs(mark: &Mark) -> Box<dyn Iterator<Item = &Vec<Vec2>> + '_> 
 /// at their lengths, the arc within the tolerance, the fill's triangles its area.
 #[test]
 fn marks_draw_each_item_of_the_scene() {
-    let line =
-        Item::Stroke { path: vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) }], closed: false, width_mm: 0.5, pattern: None };
+    let line = Item::Stroke {
+        path: vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) }],
+        closed: false,
+        width_mm: 0.5,
+        pattern: None,
+        layer: None,
+    };
     let dashed = Item::Stroke {
         path: vec![Seg2::Line { a: Vec2::new(0.0, 10.0), b: Vec2::new(30.0, 10.0) }],
         closed: false,
         width_mm: 0.35,
         pattern: Some(Dashes { lengths_mm: vec![5.0, 5.0], phase_mm: 0.0 }),
+        layer: None,
     };
     let arc = Item::Stroke {
         path: vec![Seg2::Arc { center: Vec2::new(50.0, 50.0), radius: 20.0, start: 0.0, sweep: std::f64::consts::PI }],
         closed: false,
         width_mm: 0.5,
         pattern: None,
+        layer: None,
     };
     let fill =
         Item::Fill { region: Region2 { outer: square(Vec2::new(60.0, 0.0), 10.0), holes: vec![square(Vec2::new(62.0, 2.0), 2.0).reversed()] } };
@@ -8998,7 +9126,7 @@ fn a_closed_line_that_turns_back_stays_within_its_miter_limit() {
     let sliver: Vec<Vec2> =
         (0..16).map(|i| f64::from(i) * std::f64::consts::TAU / 16.0).map(|t| Vec2::new(40.0 * t.det_cos(), 0.002 * t.det_sin())).collect();
     let ring = Loop2::polygon(&sliver);
-    let stroke = Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None };
+    let stroke = Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None, layer: None };
     let fill = Item::Fill { region: Region2 { outer: ring, holes: vec![] } };
     let scene = Scene {
         size_mm: Vec2::new(100.0, 100.0),
@@ -9028,7 +9156,7 @@ fn a_closed_line_that_turns_back_stays_within_its_miter_limit() {
 #[test]
 fn a_sheets_lines_are_tessellated_once_until_it_moves() {
     let ring = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(30.0, 20.0), Vec2::new(0.0, 20.0)]);
-    let stroke = Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None };
+    let stroke = Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None, layer: None };
     let fill = Item::Fill { region: Region2 { outer: ring, holes: vec![] } };
     let scene = Scene {
         size_mm: Vec2::new(100.0, 100.0),
@@ -9079,7 +9207,7 @@ fn a_sheets_lines_are_tessellated_once_until_it_moves() {
 #[test]
 fn a_sheet_moved_part_of_a_pixel_is_painted_where_it_now_is() {
     let ring = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(30.0, 20.0), Vec2::new(0.0, 20.0)]);
-    let stroke = Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None };
+    let stroke = Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None, layer: None };
     let scene = Scene {
         size_mm: Vec2::new(100.0, 100.0),
         groups: vec![Group { object: 1, kind: ObjectKind::View, items: vec![stroke] }],
@@ -9152,18 +9280,20 @@ mod still_sheet_on_the_gpu {
     fn wide_sheet() -> Marks {
         let ring =
             |x: f64, width: f64| Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + width, 0.0), Vec2::new(x + width, 20.0), Vec2::new(x, 20.0)]);
-        let stroke = |ring: Loop2| Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None };
+        let stroke = |ring: Loop2| Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None, layer: None };
         let dashed = Item::Stroke {
             path: vec![Seg2::Line { a: Vec2::new(0.0, 30.0), b: Vec2::new(300.0, 30.0) }],
             closed: false,
             width_mm: 0.35,
             pattern: Some(Dashes { lengths_mm: vec![5.0, 2.0], phase_mm: 0.0 }),
+            layer: None,
         };
         let arc = Item::Stroke {
             path: vec![Seg2::Arc { center: Vec2::new(60.0, 10.0), radius: 8.0, start: 0.0, sweep: std::f64::consts::PI }],
             closed: false,
             width_mm: 0.25,
             pattern: None,
+            layer: None,
         };
         let fill = Item::Fill { region: Region2 { outer: ring(100.0, 15.0), holes: vec![] } };
         let scene = Scene {
@@ -9604,7 +9734,7 @@ mod still_sheet_on_the_gpu {
         let (ctx, pictures) = (egui::Context::default(), PictureTextures::default());
         let scene = |width: f64| {
             let ring = Loop2::polygon(&[Vec2::ZERO, Vec2::new(width, 0.0), Vec2::new(width, 20.0), Vec2::new(0.0, 20.0)]);
-            let items = vec![Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None }];
+            let items = vec![Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None, layer: None }];
             let groups = vec![Group { object: 1, kind: ObjectKind::View, items }];
             std::sync::Arc::new(Scene { size_mm: Vec2::new(300.0, 40.0), groups, fonts: Vec::new(), clips: Vec::new() })
         };
@@ -9648,7 +9778,7 @@ mod still_sheet_on_the_gpu {
         set_ideal_pen(None);
 
         let ring = Loop2::polygon(&[Vec2::ZERO, Vec2::new(300.0, 0.0), Vec2::new(300.0, 20.0), Vec2::new(0.0, 20.0)]);
-        let items = vec![Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None }];
+        let items = vec![Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None, layer: None }];
         let groups = vec![Group { object: 1, kind: ObjectKind::View, items }];
         let scene = std::sync::Arc::new(Scene { size_mm: Vec2::new(300.0, 40.0), groups, fonts: Vec::new(), clips: Vec::new() });
         for (detail, more) in [(true, 0), (false, 1)] {
@@ -9770,7 +9900,7 @@ mod still_sheet_on_the_gpu {
 #[test]
 fn a_dragged_objects_lines_are_tessellated_once_and_moved() {
     let ring = |x: f64| Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 30.0, 0.0), Vec2::new(x + 30.0, 20.0), Vec2::new(x, 20.0)]);
-    let stroke = |x: f64| Item::Stroke { path: ring(x).segs.clone(), closed: true, width_mm: 0.5, pattern: None };
+    let stroke = |x: f64| Item::Stroke { path: ring(x).segs.clone(), closed: true, width_mm: 0.5, pattern: None, layer: None };
     let scene = Scene {
         size_mm: Vec2::new(100.0, 100.0),
         groups: vec![
@@ -9854,7 +9984,7 @@ fn a_dragged_objects_lines_are_tessellated_once_and_moved() {
 #[test]
 fn a_dragged_object_is_painted_as_one_picture_when_it_fits() {
     let ring = |x: f64| Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 30.0, 0.0), Vec2::new(x + 30.0, 20.0), Vec2::new(x, 20.0)]);
-    let stroke = |x: f64| Item::Stroke { path: ring(x).segs.clone(), closed: true, width_mm: 0.5, pattern: None };
+    let stroke = |x: f64| Item::Stroke { path: ring(x).segs.clone(), closed: true, width_mm: 0.5, pattern: None, layer: None };
     let scene = Scene {
         size_mm: Vec2::new(100.0, 100.0),
         groups: vec![
@@ -9894,7 +10024,7 @@ fn a_dragged_object_is_painted_as_one_picture_when_it_fits() {
 #[test]
 fn a_drag_too_large_for_the_gpus_textures_paints_its_meshes() {
     let ring = |x: f64| Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 120.0, 0.0), Vec2::new(x + 120.0, 20.0), Vec2::new(x, 20.0)]);
-    let stroke = |x: f64| Item::Stroke { path: ring(x).segs.clone(), closed: true, width_mm: 0.5, pattern: None };
+    let stroke = |x: f64| Item::Stroke { path: ring(x).segs.clone(), closed: true, width_mm: 0.5, pattern: None, layer: None };
     let scene = Scene {
         size_mm: Vec2::new(200.0, 100.0),
         groups: vec![Group { object: 2, kind: ObjectKind::PartsList, items: vec![stroke(40.0)] }],
@@ -10102,7 +10232,7 @@ fn picture_by_boxes(meshes: &[egui::Mesh], origin: [i32; 2], size: [usize; 2], p
 fn a_drag_past_its_picture_draws_it_again() {
     let square = |x: f64| {
         let ring = Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 5.0, 0.0), Vec2::new(x + 5.0, 5.0), Vec2::new(x, 5.0)]);
-        Item::Stroke { path: ring.segs, closed: true, width_mm: 0.5, pattern: None }
+        Item::Stroke { path: ring.segs, closed: true, width_mm: 0.5, pattern: None, layer: None }
     };
     // A parts list 1 m long, a square every 10 mm; the canvas shows 100 mm of it.
     let scene = Scene {
@@ -10139,7 +10269,7 @@ fn a_drag_past_its_picture_draws_it_again() {
 /// the drag picture tests below.
 fn view_and_parts_list() -> Marks {
     let ring = |x: f64| Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 30.0, 0.0), Vec2::new(x + 30.0, 20.0), Vec2::new(x, 20.0)]);
-    let stroke = |x: f64| Item::Stroke { path: ring(x).segs.clone(), closed: true, width_mm: 0.5, pattern: None };
+    let stroke = |x: f64| Item::Stroke { path: ring(x).segs.clone(), closed: true, width_mm: 0.5, pattern: None, layer: None };
     let scene = Scene {
         size_mm: Vec2::new(100.0, 100.0),
         groups: vec![
@@ -10202,8 +10332,13 @@ fn a_drag_picture_is_drawn_again_for_a_zoom_or_another_object_and_not_otherwise(
 #[test]
 fn kept_dashes_at_the_pixel_floor_land_where_a_fresh_paint_puts_them() {
     let ring = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(30.0, 20.0), Vec2::new(0.0, 20.0)]);
-    let hidden =
-        Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.13, pattern: Some(Dashes { lengths_mm: vec![3.0, 1.5], phase_mm: 0.0 }) };
+    let hidden = Item::Stroke {
+        path: ring.segs.clone(),
+        closed: true,
+        width_mm: 0.13,
+        pattern: Some(Dashes { lengths_mm: vec![3.0, 1.5], phase_mm: 0.0 }),
+        layer: None,
+    };
     let scene = Scene {
         size_mm: Vec2::new(100.0, 100.0),
         groups: vec![Group { object: 1, kind: ObjectKind::View, items: vec![hidden] }],
@@ -10314,7 +10449,7 @@ fn filled_view_and_parts_list() -> Marks {
     let ring = |x: f64| Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 30.0, 0.0), Vec2::new(x + 30.0, 20.0), Vec2::new(x, 20.0)]);
     let items = |x: f64| {
         vec![
-            Item::Stroke { path: ring(x).segs.clone(), closed: true, width_mm: 0.5, pattern: None },
+            Item::Stroke { path: ring(x).segs.clone(), closed: true, width_mm: 0.5, pattern: None, layer: None },
             Item::Fill { region: Region2 { outer: ring(x), holes: vec![] } },
         ]
     };
@@ -10355,7 +10490,7 @@ fn highlighting_and_dragging_match_membership_in_sheet_order() {
     let mut groups = Vec::new();
     for owner in [8, 0, 3, 9, u64::MAX, 3, 1] {
         for kind in [ObjectKind::Note, ObjectKind::ViewLabel] {
-            groups.push(GroupMarks { owner, kind, callout: false, marks: Vec::new(), roles: Vec::new(), points: 0 });
+            groups.push(GroupMarks { owner, kind, callout: false, marks: Vec::new(), inks: Vec::new(), points: 0 });
         }
     }
     let lists: &[&[u64]] = &[&[], &[3], &[0, 3, 3, 9, u64::MAX], &[9, 0, 3, 8, 3], &[7, 42]];
@@ -10474,7 +10609,7 @@ fn filled_rings(count: u64) -> Marks {
             let x = (object - 1) as f64 * 20.0;
             let ring = Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 15.0, 0.0), Vec2::new(x + 15.0, 10.0), Vec2::new(x, 10.0)]);
             let items = vec![
-                Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None },
+                Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None, layer: None },
                 Item::Fill { region: Region2 { outer: ring, holes: vec![] } },
             ];
             Group { object, kind: ObjectKind::Note, items }
@@ -10564,7 +10699,7 @@ fn the_highlights_kept_before_are_bounded_and_the_oldest_goes_first() {
 fn a_sheet_paints_only_the_runs_of_marks_on_screen() {
     let square = |x: f64| {
         let ring = Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 10.0, 0.0), Vec2::new(x + 10.0, 10.0), Vec2::new(x, 10.0)]);
-        Item::Stroke { path: ring.segs, closed: true, width_mm: 0.5, pattern: None }
+        Item::Stroke { path: ring.segs, closed: true, width_mm: 0.5, pattern: None, layer: None }
     };
     // One square inside the canvas, one across its right edge at 100 mm, one far off it.
     let scene = Scene {
@@ -10615,7 +10750,7 @@ fn a_sheet_paints_only_the_runs_of_marks_on_screen() {
 fn a_run_cut_by_the_clip_is_tessellated_again_when_a_pan_shows_more_of_it() {
     let square = |x: f64| {
         let ring = Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 5.0, 0.0), Vec2::new(x + 5.0, 5.0), Vec2::new(x, 5.0)]);
-        Item::Stroke { path: ring.segs, closed: true, width_mm: 0.5, pattern: None }
+        Item::Stroke { path: ring.segs, closed: true, width_mm: 0.5, pattern: None, layer: None }
     };
     // One run of two squares: one inside the clip, one just past its right edge at 100 mm.
     let scene = Scene {
@@ -10718,6 +10853,7 @@ fn a_chain_line_keeps_its_dots_under_round_caps() {
         closed: false,
         width_mm: 0.5,
         pattern: Some(Dashes { lengths_mm: vec![12.0, 1.5, 0.5, 1.5], phase_mm: 0.0 }),
+        layer: None,
     };
     let scene = Scene {
         size_mm: Vec2::new(100.0, 100.0),
@@ -10741,6 +10877,7 @@ fn a_dotted_line_starts_on_its_dot() {
         closed: false,
         width_mm: 0.5,
         pattern: Some(Dashes { lengths_mm: vec![0.5, 1.5], phase_mm: 0.25 }),
+        layer: None,
     };
     let scene = Scene {
         size_mm: Vec2::new(100.0, 100.0),
@@ -12074,13 +12211,19 @@ fn paths(shapes: &[egui::epaint::ClippedShape]) -> Vec<Vec<Pos2>> {
 /// view for a hover still draws it (#20981).
 #[test]
 fn a_drags_preview_leaves_a_details_callout_where_it_is() {
-    let line =
-        Item::Stroke { path: vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) }], closed: false, width_mm: 0.35, pattern: None };
+    let line = Item::Stroke {
+        path: vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) }],
+        closed: false,
+        width_mm: 0.35,
+        pattern: None,
+        layer: None,
+    };
     let ring = Item::Stroke {
         path: vec![Seg2::Arc { center: Vec2::new(50.0, 50.0), radius: 5.0, start: 0.0, sweep: std::f64::consts::TAU }],
         closed: true,
         width_mm: 0.18,
         pattern: None,
+        layer: None,
     };
     let groups =
         vec![Group { object: 2, kind: ObjectKind::View, items: vec![line] }, Group { object: 2, kind: ObjectKind::ViewLabel, items: vec![ring] }];
@@ -12121,8 +12264,13 @@ fn rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<Rect> {
 /// view that drew nothing has, counts as having no marks: its group alone doesn't hide its box.
 #[test]
 fn a_lit_object_with_no_marks_shows_its_box() {
-    let line =
-        Item::Stroke { path: vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) }], closed: false, width_mm: 0.35, pattern: None };
+    let line = Item::Stroke {
+        path: vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) }],
+        closed: false,
+        width_mm: 0.35,
+        pattern: None,
+        layer: None,
+    };
     let groups = vec![Group { object: 2, kind: ObjectKind::View, items: vec![line] }, Group { object: 5, kind: ObjectKind::View, items: Vec::new() }];
     let scene = Scene { size_mm: Vec2::new(100.0, 100.0), groups, fonts: Vec::new(), clips: Vec::new() };
     let marks = Marks::of(&scene, 1, 0.01);
@@ -13720,6 +13868,7 @@ fn ideal_width_scales_dashed_centre_lines() {
                 closed: false,
                 width_mm: 0.5,
                 pattern: Some(Dashes { lengths_mm: vec![3.0, 0.75], phase_mm: 0.0 }),
+                layer: None,
             }],
         }],
     );
@@ -13774,6 +13923,7 @@ fn pixel_floor_preserves_native_dash_gaps_within_an_octave_and_at_hidpi() {
                     closed: false,
                     width_mm: 0.25,
                     pattern: Some(Dashes { lengths_mm: vec![3.0, 0.75], phase_mm: 0.0 }),
+                    layer: None,
                 }],
             }],
         );
@@ -13850,6 +14000,7 @@ fn pixel_floor_dash_cache_culls_each_run_and_keeps_ordinary_paint_on_failure() {
                 closed: false,
                 width_mm: 0.25,
                 pattern: Some(Dashes { lengths_mm: vec![3.0, 0.75], phase_mm: 0.0 }),
+                layer: None,
             }],
         }],
     );
@@ -13876,6 +14027,7 @@ fn a_view_wholly_in_a_dash_gap_keeps_its_empty_view_selection_fallback() {
                 closed: false,
                 width_mm: 0.25,
                 pattern: Some(Dashes { lengths_mm: vec![3.0, 0.75], phase_mm: 3.25 }),
+                layer: None,
             }],
         }],
     );

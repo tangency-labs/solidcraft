@@ -430,7 +430,8 @@ impl TitleBlockLayout {
     pub fn paper(&self, object: u64) -> Group {
         let Aabb2 { min, max } = self.outline;
         let corners = [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)];
-        let mut items = vec![Item::Stroke { path: Loop2::polygon(&corners).segs, closed: true, width_mm: self.outline_line_mm, pattern: None }];
+        let mut items =
+            vec![Item::Stroke { path: Loop2::polygon(&corners).segs, closed: true, width_mm: self.outline_line_mm, pattern: None, layer: None }];
         // Each cell edge off the outline, as (the line it is on, where it starts, where it ends).
         let (mut across, mut down) = (Vec::new(), Vec::new());
         for Aabb2 { min: a, max: b } in self.cells.iter().map(|cell| cell.rect) {
@@ -439,7 +440,7 @@ impl TitleBlockLayout {
         }
         across.sort_by(|p, q| q.0.total_cmp(&p.0).then(p.1.total_cmp(&q.1)));
         down.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.total_cmp(&q.1)));
-        let line = |a, b| Item::Stroke { path: vec![Seg2::Line { a, b }], closed: false, width_mm: self.cell_line_mm, pattern: None };
+        let line = |a, b| Item::Stroke { path: vec![Seg2::Line { a, b }], closed: false, width_mm: self.cell_line_mm, pattern: None, layer: None };
         items.extend(joined(&across).into_iter().map(|(y, x0, x1)| line(Vec2::new(x0, y), Vec2::new(x1, y))));
         items.extend(joined(&down).into_iter().map(|(x, y0, y1)| line(Vec2::new(x, y0), Vec2::new(x, y1))));
         Group { object, kind: ObjectKind::TitleBlock, items }

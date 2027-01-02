@@ -5990,6 +5990,7 @@ fn bend_lines_are_long_dashes_with_one_and_two_dots_in_every_group() {
             closed: false,
             width_mm: d,
             pattern: Some(Dashes { lengths_mm: bend_dashes_mm(up, group), phase_mm: 0.0 }),
+            layer: None,
         });
         // Chain lines, so the page and the files colour them as centre lines (#18989).
         for item in &items {
@@ -6950,7 +6951,7 @@ fn flat_lines(s: &Session, id: u64) -> Vec<(Vec<cad_values::Seg2>, bool, f64, Op
     let d = s.drawing("test").unwrap();
     let built = crate::drawing_scene::build(s, d, d.view(id).unwrap().sheet).unwrap();
     let stroke = |item: &solidcraft_geom::paper::Item| match item {
-        solidcraft_geom::paper::Item::Stroke { path, closed, width_mm, pattern } => {
+        solidcraft_geom::paper::Item::Stroke { path, closed, width_mm, pattern, .. } => {
             Some((path.clone(), *closed, *width_mm, pattern.as_ref().map(|p| p.lengths_mm.clone())))
         }
         _ => None,

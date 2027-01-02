@@ -551,8 +551,8 @@ fn preview(draft: &Draft, standard: Standard, (units, marker): (&str, DecimalMar
         .items
         .iter()
         .map(|item| match item {
-            Item::Stroke { path, closed, width_mm, pattern } => {
-                Item::Stroke { path: path.iter().map(moved).collect(), closed: *closed, width_mm: *width_mm, pattern: pattern.clone() }
+            Item::Stroke { path, closed, width_mm, pattern, layer } => {
+                Item::Stroke { path: path.iter().map(moved).collect(), closed: *closed, width_mm: *width_mm, pattern: pattern.clone(), layer: *layer }
             }
             Item::Fill { region } => {
                 let mut region = region.clone();

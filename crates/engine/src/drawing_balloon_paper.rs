@@ -27,7 +27,7 @@ pub fn balloon_group(balloon: &Balloon, item: Option<&str>, tip: Option<Vec2>, l
     let text = Text::set(item, TEXT_MM, lettering, &TextStyle::default());
     // Round the number's corners, a gap clear of them.
     let radius = RADIUS_MM.max(text.half.len() + GAP_MM);
-    let mut items = vec![Item::Stroke { path: Loop2::circle(centre, radius).segs, closed: true, width_mm: line_mm, pattern: None }];
+    let mut items = vec![Item::Stroke { path: Loop2::circle(centre, radius).segs, closed: true, width_mm: line_mm, pattern: None, layer: None }];
     let mut why = text.why;
     // Its box is the square round its circle, which holds its number: what a centre style that
     // breaks at text keeps its centre lines out of.

@@ -38,7 +38,7 @@ use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pi
 use solidcraft_doc::drawing::{DEFAULT_DPI, MAX_DPI, MIN_DPI};
 
 use super::flatten::flatten;
-use super::{Lines, NANOMETRES, PaperColour, line_role};
+use super::{Lines, MarkInk, NANOMETRES, PaperColour};
 use crate::{IoError, Result};
 
 /// The resolutions a sheet PNG may have, in dots per inch: a sheet's.
@@ -120,13 +120,13 @@ fn write(scene: &Prepared, options: PngOptions, lines: Lines, pictures: &dyn Pic
     let pixels = [grid.width, grid.height];
     let mut sheet = Sheet { px, height: on.size.y as f64, tolerance: 0.125 / px, points: 0 };
     let ink = if matches!(colour, PngColour::On(_)) { solid(PaperColour::INK) } else { Color::BLACK };
-    let tints = lines.on_white().filter(|_| matches!(colour, PngColour::Rgb | PngColour::Transparent)).map(|all| all.map(solid));
+    let tints = lines.on_white().filter(|_| matches!(colour, PngColour::Rgb | PngColour::Transparent));
     // Each shape with the colour it is painted in.
     let mut shapes: Vec<(Shape, Color)> = Vec::new();
     for group in &on.groups {
         for item in &group.items {
             let made = match item {
-                GridItem::Stroke { width, path, dashes } => {
+                GridItem::Stroke { width, path, dashes, .. } => {
                     let mut builder = PathBuilder::new();
                     sheet.trace(&mut builder, path)?;
                     let Some(mut line) = builder.finish() else { continue };
@@ -148,7 +148,7 @@ fn write(scene: &Prepared, options: PngOptions, lines: Lines, pictures: &dyn Pic
                 GridItem::Text { loops, .. } => sheet.traced(loops)?.map(Shape::Fill),
                 GridItem::Picture { picture, clip, visible } => grid.window(*visible).map(|window| Shape::Picture(*picture, window, *clip)),
             };
-            let tint = tints.map_or(ink, |tints| line_role(group.kind, item.into()).colour(ink, tints));
+            let tint = tints.and_then(|tints| tints.colour(MarkInk::on_grid(group.kind, item))).map_or(ink, solid);
             shapes.extend(made.map(|shape| (shape, tint)));
         }
     }

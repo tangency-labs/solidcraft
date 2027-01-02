@@ -38,7 +38,7 @@ fn geometry_is_valid_paper_scene_input_and_moves_with_its_centre() {
         assert_eq!(a.start() + Vec2::new(10.0, 20.0), b.start());
         assert_eq!(a.end() + Vec2::new(10.0, 20.0), b.end());
     }
-    let items = first.into_iter().map(|line| Item::Stroke { path: vec![line], closed: false, width_mm: 0.18, pattern: None }).collect();
+    let items = first.into_iter().map(|line| Item::Stroke { path: vec![line], closed: false, width_mm: 0.18, pattern: None, layer: None }).collect();
     let scene = Scene::new(Vec2::new(100.0, 100.0), vec![Group { object: 1, kind: ObjectKind::CentreMark, items }]);
     assert!(scene.validate().is_ok());
 }

@@ -145,7 +145,7 @@ pub fn marks_on_paper_along(
     marks_along_curve(&edges, MARK_SPACING_MM, look_on(drawing))
         .unwrap_or_default()
         .into_iter()
-        .map(|mark| Item::Stroke { path: vec![mark], closed: false, width_mm, pattern: None })
+        .map(|mark| Item::Stroke { path: vec![mark], closed: false, width_mm, pattern: None, layer: None })
         .collect()
 }
 
@@ -170,7 +170,7 @@ pub fn marks_on_paper(
             marks_along([from, on_paper(b)], across, MARK_SPACING_MM, look)
         })
         .flatten()
-        .map(|mark| Item::Stroke { path: vec![mark], closed: false, width_mm, pattern: None })
+        .map(|mark| Item::Stroke { path: vec![mark], closed: false, width_mm, pattern: None, layer: None })
         .collect()
 }
 

@@ -15,6 +15,7 @@ fn stroke(y: f64, width_mm: f64, lengths_mm: Option<Vec<f64>>) -> Item {
         closed: false,
         width_mm,
         pattern: lengths_mm.map(|lengths_mm| Dashes { lengths_mm, phase_mm: 0.0 }),
+        layer: None,
     }
 }
 
@@ -102,6 +103,7 @@ fn lines_and_arcs_keep_their_place_on_the_sheet() {
         closed: false,
         width_mm: 0.5,
         pattern: None,
+        layer: None,
     };
     let scene = Scene::new(p(297.0, 210.0), vec![Group { object: 1, kind: ObjectKind::View, items: vec![arc] }]);
     let (text, _) = paper_dxf(&scene.prepare().unwrap(), &|_| 0.5).unwrap();
@@ -137,12 +139,13 @@ fn a_wide_line_of_nothing_is_refused() {
 #[test]
 fn a_piece_shorter_than_the_dxf_grid_is_not_written_and_does_not_refuse_the_sheet() {
     let (a, b) = (p(150.0, 200.0), p(150.0 + 3e-14, 200.0));
-    let lone = Item::Stroke { path: vec![Seg2::Line { a, b }], closed: false, width_mm: 0.5, pattern: None };
+    let lone = Item::Stroke { path: vec![Seg2::Line { a, b }], closed: false, width_mm: 0.5, pattern: None, layer: None };
     let through = Item::Stroke {
         path: vec![Seg2::Line { a: p(100.0, 200.0), b: a }, Seg2::Line { a, b }, Seg2::Line { a: b, b: p(150.0, 250.0) }],
         closed: false,
         width_mm: 0.5,
         pattern: None,
+        layer: None,
     };
     let scene = Scene::new(p(297.0, 297.0), vec![Group { object: 1, kind: ObjectKind::View, items: vec![lone, through] }]);
     let (text, _) = paper_dxf(&scene.prepare().unwrap(), &|_| 0.5).unwrap();
@@ -261,7 +264,7 @@ fn a_sheet_of_dense_ellipses_within_the_scene_budget_is_written() {
         let (x, y) = (10.0 + 4.0 * f64::from(i % 100), 10.0 + 3.0 * f64::from(i / 100));
         Seg2::Conic { a: p(x + 2.0, y), apex: p(x + 2.0, y + 1.0), b: p(x, y + 1.0), w: std::f64::consts::FRAC_1_SQRT_2 }
     };
-    let items = (0..COUNT).map(|i| Item::Stroke { path: vec![quarter(i)], closed: false, width_mm: 0.5, pattern: None }).collect();
+    let items = (0..COUNT).map(|i| Item::Stroke { path: vec![quarter(i)], closed: false, width_mm: 0.5, pattern: None, layer: None }).collect();
     let scene = Scene::new(p(431.8, 279.4), vec![Group { object: 1, kind: ObjectKind::View, items }]);
     assert_eq!(scene.groups.iter().map(Group::records).sum::<usize>(), 16_001);
     let (text, _) = paper_dxf(&scene.prepare().unwrap(), &|_| 0.5).unwrap();

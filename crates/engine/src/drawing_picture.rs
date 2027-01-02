@@ -344,10 +344,12 @@ fn same_lines(a: &Group, b: &Group) -> bool {
     let seg = |(a, b): (&Seg2, &Seg2)| [0.0, 0.25, 0.5, 0.75, 1.0].into_iter().all(|t| at(a.point_at(t), b.point_at(t)));
     let item = |(a, b): (&Item, &Item)| match (a, b) {
         (
-            Item::Stroke { path, closed, width_mm, pattern },
-            Item::Stroke { path: other, closed: other_closed, width_mm: other_width, pattern: other_pattern },
+            Item::Stroke { path, closed, width_mm, pattern, layer },
+            Item::Stroke { path: other, closed: other_closed, width_mm: other_width, pattern: other_pattern, layer: other_layer },
         ) => {
-            (closed, width_mm, pattern) == (other_closed, other_width, other_pattern) && path.len() == other.len() && path.iter().zip(other).all(seg)
+            (closed, width_mm, pattern, layer) == (other_closed, other_width, other_pattern, other_layer)
+                && path.len() == other.len()
+                && path.iter().zip(other).all(seg)
         }
         (Item::Picture(a), Item::Picture(b)) => a.source == b.source && at(a.rect.min, b.rect.min) && at(a.rect.max, b.rect.max),
         _ => a == b,

@@ -9,6 +9,7 @@ fn drawing() -> weld::Drawing {
             closed: false,
             width_mm: 2.0,
             pattern: None,
+            layer: None,
         }],
         text: Vec::new(),
         reference_length_mm: 10.0,
@@ -56,6 +57,7 @@ fn weld_symbol_paint_rotates_text_baseline_and_flattens_arcs_for_display() {
         closed: false,
         width_mm: 1.0,
         pattern: None,
+        layer: None,
     });
     drawing.text.push(weld::Text { role: weld::TextRole::Tail, text: "135".into(), baseline: Vec2::new(10.0, 5.0), height_mm: 3.0, width_mm: 8.0 });
     let mut bounds = Rect::NOTHING;

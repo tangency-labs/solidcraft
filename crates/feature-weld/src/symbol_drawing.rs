@@ -1189,6 +1189,7 @@ impl Weld {
                 closed: false,
                 width_mm: thin,
                 pattern: Some(Dashes { lengths_mm: vec![dash, gap], phase_mm: phase }),
+                layer: None,
             });
         }
         let position = |side| -> (f64, f64) {
@@ -1494,7 +1495,7 @@ pub(crate) fn line(x1: f64, y1: f64, x2: f64, y2: f64) -> Seg2 {
 }
 
 pub(crate) fn stroke(items: &mut Vec<Item>, path: Vec<Seg2>, closed: bool, width_mm: f64) {
-    items.push(Item::Stroke { path, closed, width_mm, pattern: None });
+    items.push(Item::Stroke { path, closed, width_mm, pattern: None, layer: None });
 }
 
 /// The field weld's flag of ISO 2553 and AWS A2.4: a pennant, its pole from `from` over the elbow.

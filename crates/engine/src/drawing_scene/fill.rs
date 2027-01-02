@@ -92,7 +92,9 @@ pub fn paper_group(drawing: &Drawing, resolved: &ResolvedSketchFill) -> Result<G
             group.items.try_reserve_exact(marks.len()).map_err(|_| error("cannot allocate bounded hatch items".into()))?;
             for mark in marks {
                 group.items.push(match mark {
-                    Mark::Line { a, b } => Item::Stroke { path: vec![Seg2::Line { a, b }], closed: false, width_mm: *pen_width_mm, pattern: None },
+                    Mark::Line { a, b } => {
+                        Item::Stroke { path: vec![Seg2::Line { a, b }], closed: false, width_mm: *pen_width_mm, pattern: None, layer: None }
+                    }
                     Mark::Dot { at } => dot_item(at, *pen_width_mm).map_err(error)?,
                 });
             }

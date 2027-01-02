@@ -57,11 +57,11 @@ fn projection_symbol_with_centre_width(projection: Projection, h: f64, centre: V
     let cone = [(cone_at, y - h / 2.0), (cone_at + 2.0 * h, y - h), (cone_at + 2.0 * h, y + h), (cone_at, y + h / 2.0)];
     let cone = Loop2::polygon(&cone.map(|(x, y)| Vec2::new(x, y)));
     let circles = Vec2::new(circles_at, y);
-    let stroke = |path: Loop2| Item::Stroke { path: path.segs, closed: true, width_mm: h / 10.0, pattern: None };
+    let stroke = |path: Loop2| Item::Stroke { path: path.segs, closed: true, width_mm: h / 10.0, pattern: None, layer: None };
     // A centre line from `a` to `b`, its long dash centred `at` along it, where it crosses the other.
     let centre_line = |a: Vec2, b: Vec2, at: f64| {
         let pattern = Some(chain(width_mm, at));
-        Item::Stroke { path: vec![Seg2::Line { a, b }], closed: false, width_mm, pattern }
+        Item::Stroke { path: vec![Seg2::Line { a, b }], closed: false, width_mm, pattern, layer: None }
     };
     // Both lines run level or upright through the circles' centre, so where they cross is a sum.
     let axis = centre_line(Vec2::new(left - past, y), Vec2::new(left + 4.0 * h + gap + past, y), circles_at - (left - past));

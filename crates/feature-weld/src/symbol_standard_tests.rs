@@ -10,7 +10,7 @@ fn sum(d: &Drawing) -> f64 {
     let mut all = vec![d.reference_length_mm];
     for item in &d.items {
         let path = match item {
-            Item::Stroke { path, closed, width_mm, pattern } => {
+            Item::Stroke { path, closed, width_mm, pattern, .. } => {
                 all.extend([1.0, f64::from(u8::from(*closed)), *width_mm]);
                 if let Some(dashes) = pattern {
                     all.extend(&dashes.lengths_mm);

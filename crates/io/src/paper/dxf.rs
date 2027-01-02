@@ -126,7 +126,7 @@ pub fn paper_dxf(scene: &Prepared, wide_mm: &dyn Fn(u64) -> f64) -> Result<(Stri
         }
         for item in &group.items {
             match item {
-                Item::Stroke { path, closed, width_mm, pattern } => {
+                Item::Stroke { path, closed, width_mm, pattern, .. } => {
                     pieces = pieces.saturating_add(path.len());
                     let on = layer(
                         &mut file,

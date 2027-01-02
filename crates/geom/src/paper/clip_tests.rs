@@ -19,7 +19,7 @@ fn arc(start: f64, sweep: f64) -> Seg2 {
 }
 
 fn stroke(path: Vec<Seg2>, closed: bool, pattern: Option<Dashes>) -> Item {
-    Item::Stroke { path, closed, width_mm: 0.35, pattern }
+    Item::Stroke { path, closed, width_mm: 0.35, pattern, layer: None }
 }
 
 fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Clip {
@@ -53,9 +53,13 @@ fn same(a: &[Item], b: &[Item]) -> bool {
     let dashes = |d: &Option<Dashes>| d.as_ref().map(|d| [d.lengths_mm.clone(), vec![d.phase_mm]].concat());
     a.len() == b.len()
         && a.iter().zip(b).all(|pair| match pair {
-            (Item::Stroke { path: p, closed: c, width_mm: w, pattern: d }, Item::Stroke { path: q, closed: e, width_mm: v, pattern: f }) => {
+            (
+                Item::Stroke { path: p, closed: c, width_mm: w, pattern: d, layer: a },
+                Item::Stroke { path: q, closed: e, width_mm: v, pattern: f, layer: b },
+            ) => {
                 c == e
                     && w == v
+                    && a == b
                     && p.len() == q.len()
                     && p.iter().zip(q).all(|(s, t)| close(&numbers(s), &numbers(t)))
                     && match (dashes(d), dashes(f)) {

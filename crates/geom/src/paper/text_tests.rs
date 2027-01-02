@@ -325,7 +325,7 @@ fn fonts_count_toward_the_records() {
         scene.groups.push(Group {
             object: 2,
             kind: ObjectKind::View,
-            items: vec![Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None }],
+            items: vec![Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None, layer: None }],
         });
         scene.validate()
     };

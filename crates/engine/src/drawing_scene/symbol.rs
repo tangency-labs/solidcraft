@@ -34,6 +34,7 @@ pub fn paper_group(placed: &PlacedSymbol, symbol: &Symbol, line_group: LineGroup
                     closed: *closed,
                     width_mm: line.width_mm(line_group),
                     pattern,
+                    layer: None,
                 });
             }
             Piece::Fill { path } => {
