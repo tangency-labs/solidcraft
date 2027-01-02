@@ -1083,8 +1083,10 @@ pub fn exact_cylinder_face(b: &Body, face: usize) -> Option<CylinderFace> {
 
 /// Face `face` of a body as a cone from exact B-rep topology: its apex (`axis_point`), unit axis
 /// into the cone (`axis`), extent along the axis (`start`, `end`), larger-end radius (`radius`),
-/// side (`internal`), and half-angle in radians. `None` when the face is not a cone, is a mesh
-/// body, has a degenerate angle, or has no boundary points.
+/// side (`internal`), and half-angle in radians. A rim cut at a slant reaches to its point
+/// farthest along the axis, wherever its edge starts, as a cylinder's does ([`cylinder_face`]).
+/// `None` when the face is not a cone, is a mesh body, has a degenerate angle, or has no boundary
+/// points.
 pub fn cone_face(b: &Body, face: usize) -> Option<(CylinderFace, f64)> {
     if b.is_mesh() {
         return None;
@@ -1112,16 +1114,14 @@ pub fn cone_face(b: &Body, face: usize) -> Option<(CylinderFace, f64)> {
                 continue;
             }
         }
-        if let Some(e) = record.edges.get(edge)
-            && let Ok(eval) = solidcore_ops::eval_curve::ExactCurve::read(e.parameters())
-        {
-            let [t0, t1] = e.interval;
-            for k in 0..=4 {
-                let t = t0 + (t1 - t0) * (f64::from(k) / 4.0);
-                if let Some(p) = eval.point(t) {
-                    note(p.dist(apex) * cos_h);
-                }
-            }
+        let Some(e) = record.edges.get(edge) else { continue };
+        // A traced intersection is sampled within the tolerance of its chords, so a finer one
+        // would spend the kernel's budget of points before the whole edge is seen. Every other
+        // curve is read in closed form or enclosed.
+        let traced = matches!(e.parameters(), solidcore_record::brep::Curve::SurfaceIntersection { .. });
+        let tolerance = if traced { (b.size() * 1e-6).max(1e-6) } else { (b.size() * 1e-9).max(1e-9) };
+        if let Some(extent) = solidcore_ops::query::edge_axial_extent(e, apex, *axis, tolerance) {
+            extent.range.into_iter().for_each(&mut note);
         }
     }
     if let Some(f) = record.faces.get(face) {
