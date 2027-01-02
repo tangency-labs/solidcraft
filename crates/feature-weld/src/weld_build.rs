@@ -2245,7 +2245,7 @@ fn build_any(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&Wel
     }
     // a weld on both sides with its own weld on the other side: each side built as a weld of its
     // own, the other side's bead cut back where the arrow side's already fills
-    if let Some((arrow, other)) = halves(s, parts) {
+    if let Some((arrow, other, unread)) = halves_read(s, parts) {
         // (a mitre's seam that closes on itself is both sides: one bead, not a second in its place)
         let one_bead = other_side::one_bead(&arrow, &other, parts);
         // (nor is a square gap's bead with a hollow on either side two: each would fill the gap, and the hollow, W977)
@@ -2259,6 +2259,9 @@ fn build_any(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&Wel
             Err(why) if !one_bead && other_side::does_not_fit(&why) => (BuiltWeld { bodies: Vec::new(), notices: Vec::new() }, Some(why)),
             Err(why) => return Err(why),
         };
+        // (the picks neither side reads, [`halves_read`])
+        let unread = (unread > 0).then_some(WeldNotice::PicksSkipped { count: unread });
+        built.notices.extend(unread.clone());
         // (whole on one piece of its joint, beside a side in lengths: the one path told is that side's, and this one's
         // bead is read for the weld list)
         if row_of(&other, 0.0, false).is_some() && built.notices.iter().any(|n| matches!(n, WeldNotice::FootLaid { .. })) {
@@ -2304,7 +2307,9 @@ fn build_any(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&Wel
             toe_openings::told(&other, parts, far);
         }
         if let Some(why) = refused {
-            return Ok((other_side::laid_alone(far, why)?, None));
+            let mut alone = other_side::laid_alone(far, why)?;
+            alone.notices.extend(unread);
+            return Ok((alone, None));
         }
         let hollowed = far.as_mut().is_ok_and(|far| other_side::hollows_kept(s, [&arrow, &other], parts, [&mut built.bodies, &mut far.bodies]));
         if matches!(other.weld_type.as_str(), "fillet" | "butt")
@@ -4702,19 +4707,35 @@ fn root(shell: &mut [usize], mut f: usize) -> usize {
 /// The two sides of a weld whose other side is a weld of its own ([`WeldSettings::sides_apart`]), the
 /// other side with the picks of its own side where the ones clicked name the arrow side only.
 fn halves(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(WeldSettings, WeldSettings)> {
+    halves_read(s, parts).map(|(arrow, other, _)| (arrow, other))
+}
+
+/// [`halves`], and how many of the picks neither side reads.
+fn halves_read(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(WeldSettings, WeldSettings, usize)> {
     let (mut arrow, mut other) = s.sides_apart()?;
     // all around a box section or a tube: a ring outside and one inside, each its own weld (elsewhere the
     // bead round the part is on both its sides already)
     if s.all_around && arrow.weld_type == "fillet" && other.weld_type == "fillet" && other_side_inside(&arrow, parts) {
         (arrow.all_around, other.all_around) = (true, true);
     }
+    let mut unread = 0;
     if let Some((group, picks)) = behind_t(&arrow, &other, parts) {
+        // (a fillet behind a groove weld lies on picks of its own: a pick in a group the groove weld does not
+        // read, a face in `line` or in `hole`, is read by neither side. A fillet in front tells its own)
+        if group == "line" {
+            let others = arrow.picks.iter().filter(|(group, _)| group.as_str() != "start" && !GROOVE_GROUPS.contains(&group.as_str()));
+            unread = others.map(|(_, picks)| picks.len()).sum();
+        }
         other.picks.retain(|group, _| group == "start");
         other.picks.insert(group.to_owned(), picks);
         other.side = "arrow".into();
     }
-    Some((arrow, other))
+    Some((arrow, other, unread))
 }
+
+/// The pick groups a groove weld reads ([`butt_read`]): its joint's faces, its plates' outer faces and
+/// its strip.
+const GROOVE_GROUPS: [&str; 3] = ["groove", "area", "backing"];
 
 /// On a T cut from one face only, a groove weld on one side and a fillet on the other (W62, guide
 /// BT11): the picks of the `other` one, and their group. The fillet lies in the corner of the stem's
@@ -8553,9 +8574,13 @@ const BLEND_NOT_BUILT: WeldBuildRefusal = WeldBuildRefusal::NotBuiltYet(
 );
 
 /// How many picks of the fillet `s` are of a kind it does not read (a gap face in `groove`, a hole in
-/// `hole`: SY26).
+/// `hole`: SY26). An edge or face it also has in `line` is read: the other side's own fillet behind
+/// a groove weld has the groove's faces in `groove` and in `line` ([`WeldSettings::other_settings`]).
+/// A fixed point is read in no group ([`picked`] takes edges and faces only).
 fn other_kinds(s: &WeldSettings) -> usize {
-    s.picks.iter().filter(|(kind, _)| !["line", "start"].contains(&kind.as_str())).map(|(_, picks)| picks.len()).sum()
+    let read: Vec<&WeldPick> = s.picks.get("line").map_or(&[][..], Vec::as_slice).iter().filter(|p| p.point.is_none()).collect();
+    let others = s.picks.iter().filter(|(kind, _)| !["line", "start"].contains(&kind.as_str()));
+    others.flat_map(|(_, picks)| picks).filter(|pick| !read.contains(pick)).count()
 }
 
 /// How many picks of the fillet `s` name no joint, those of other kinds among them.
