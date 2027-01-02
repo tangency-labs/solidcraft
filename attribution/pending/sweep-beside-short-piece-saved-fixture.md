@@ -1,1 +1,0 @@
-| `crates/engine/src/tests/fixtures/sweep-notch-beside-short-piece-0.76.0.sc` | SolidCraft | made for the test, not from anyone's model: a 20 x 10 mm profile swept along a path with a 5 mm piece between two opposite turns, saved by SolidCraft 0.76.0 | MIT OR Apache-2.0 |

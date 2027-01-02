@@ -254,7 +254,7 @@ pub(super) fn eval_refined_weld(
         return Err(invalid("refined Weld could not retain both source body lineages"));
     }
     let result = a.remade(traced);
-    let slot = state.bodies.iter_mut().find(|body| body.name == name).ok_or_else(|| invalid("missing first refined Weld body"))?;
+    let slot = state.bodies.find_mut(|body| body.name == name).ok_or_else(|| invalid("missing first refined Weld body"))?;
     *slot = result;
     state.bodies.retain(|body| body.name != second_name.0);
     Ok(())
@@ -862,7 +862,18 @@ pub(super) fn eval(
             Ok(())
         }
         FeatureKind::SurfaceExtend {
-            body, edges, distance, mode, angle, up_to, neighbours, stays_surface, extend_target, picks_on_bodies, ..
+            body,
+            edges,
+            distance,
+            mode,
+            angle,
+            face,
+            up_to,
+            neighbours,
+            stays_surface,
+            extend_target,
+            picks_on_bodies,
+            ..
         } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
@@ -877,7 +888,6 @@ pub(super) fn eval(
                 Some(a) => val(vals, a, Kind::Angle)?,
                 None => 0.0,
             };
-            let at = |limit| kernel::ExtendOptions { mode, limit, neighbours: *neighbours, angle };
             if *extend_target && !matches!(up_to, Some(crate::ExtendTo::Body(_))) {
                 return Err(DocError::Invalid("only an extension up to a whole body grows the body it extends up to".into()));
             }
@@ -913,6 +923,12 @@ pub(super) fn eval(
             };
             doubts.refuse_gone(&mb)?;
             doubts.say(warning);
+            // A law strip's reference face is kept with its edges, in the sheet's frame.
+            let reference = face.map(|p| match into_sheet {
+                Some(m) => crate::apply_point(&m, p.0),
+                None => p.0,
+            });
+            let at = |limit| kernel::ExtendOptions { mode, limit, neighbours: *neighbours, angle, face: reference };
             let target = |name: &str| -> Result<(ModelBody, ModelBody, Option<crate::Mat>)> {
                 let own = st.body(name).cloned().ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
                 let placed = shown_from(doc, &mb, &own, false)?;
@@ -1021,6 +1037,32 @@ pub(super) fn eval(
             for said in notes.iter().filter_map(tangent_bends) {
                 append_warning(warning, said);
             }
+            // A law strip off edges between two faces is a new body; the body it leaves is not
+            // changed (#35407). It is built in the sheet's frame, where the new body is kept only
+            // when that is the feature's own.
+            if notes.contains(&kernel::ExtendNote::StandsAlone) {
+                // Placed apart as the evaluation cache sees it: a move too small to change the
+                // cache key keeps the strip as a rebuild from scratch would.
+                // The placement itself, multiplied out and rounded as the key does it.
+                let frame = doc.component_transform(f.component);
+                let inverse =
+                    crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
+                let component = doc.component_transform(doc.model_body_component(&mb));
+                if !crate::eval::placement_reads_as_identity(&crate::eval::keyed_placement(doc, &inverse, &component, &mb)) {
+                    return Err(DocError::Invalid(
+                        "not supported yet: an Angle strip off edges between two faces of a body placed apart from this feature's component".into(),
+                    ));
+                }
+                // Never silent: which face the strip leaves, where the picks don't settle it.
+                for said in notes.iter().filter_map(|n| face_taken(n, body, f.component != 0)) {
+                    append_warning(warning, said);
+                }
+                let made = Traced::step(out, &[&mb.traced()]);
+                let name = new_name(st, f, 0);
+                st.bodies.push(ModelBody::traced_new(name, made, f.id));
+                stays_a_surface(st, true);
+                return Ok(());
+            }
             // Nor a sheet that a side of this one lay on and no longer does (#37159).
             for beside in sheets_beside(doc, st, &mb, &FeatureComponents::new(doc)) {
                 if let Some(part) = kernel::side_parted(sheet, &edges, &out, &beside.body)? {
@@ -1063,7 +1105,7 @@ pub(super) fn eval(
                 BLEND_STATIONS,
                 *stitch,
             )?;
-            if gap > 1e-9 {
+            if gap > kernel::api::modelling::BLEND_FIT {
                 *warning = Some(format!("the blend's boundary lies up to {gap:.4} mm from the edges it was built on"));
             }
             let name = new_name(st, f, 0);
@@ -1570,6 +1612,13 @@ pub(super) fn eval(
             if faces.is_empty() {
                 order_unstitch_pieces(&mb, f, &mut pieces, &mut rest);
             }
+            // Each piece of a whole body has the name of the face it is made from (#46046).
+            let by_face = (!f.pieces_by_face.is_empty())
+                .then(|| {
+                    let from: Vec<Option<usize>> = pieces.iter().map(only_source_face).collect();
+                    crate::piece_faces::piece_names(doc, st, f, &crate::naming::names(&mb), &from)
+                })
+                .flatten();
             let source = mb.traced();
             // The faces left keep the body's name; each face taken out is a new surface body.
             let insert_at = match rest {
@@ -1592,7 +1641,10 @@ pub(super) fn eval(
                 None => (pieces, Vec::new()),
             };
             for (k, piece) in pieces.into_iter().enumerate() {
-                let name = new_name(st, f, slots.get(k).copied().unwrap_or(k));
+                let name = match by_face.as_ref().and_then(|names| names.get(k)) {
+                    Some(name) => name.clone(),
+                    None => new_name(st, f, slots.get(k).copied().unwrap_or(k)),
+                };
                 // Keep each unstitched face in the source body's component and frame so
                 // unstitching (and re-stitching) doesn't pull a subcomponent body to root.
                 let mut out = ModelBody::traced_new(name, source.then(piece), f.id);
@@ -5683,6 +5735,26 @@ fn tangent_bends(n: &kernel::ExtendNote) -> Option<String> {
     }
 }
 
+/// What a Surface Extend says of a law strip off an edge between two faces of `body` with no
+/// reference face given ([`kernel::ExtendNote::ReferenceFaceTaken`]): the face it leaves and how
+/// to use the other, each by a point on it, in the body's own frame: the design's, but for a body
+/// `in_part` (a component other than the root), of which it says so. Nothing of another note.
+fn face_taken(n: &kernel::ExtendNote, body: &str, in_part: bool) -> Option<String> {
+    let kernel::ExtendNote::ReferenceFaceTaken { points } = n else { return None };
+    let lies = format!("Surface Extend: a picked edge lies between two faces of `{body}`, and no `face` says which the strip leaves");
+    let Some((taken, other)) = points else {
+        return Some(format!(
+            "{lies}. It leaves one of them, its angle measured from that face; to choose, set `face` to a point on the one you want."
+        ));
+    };
+    // Not taken into the design's frame here: moving the part doesn't evaluate the feature again,
+    // so points in that frame would go stale.
+    let frame = if in_part { " Both points are in the part's own coordinates; `face` takes the design's." } else { "" };
+    Some(format!(
+        "{lies}. It leaves the one at {taken}, its angle measured from that face. To use the other, set `face` to a point on it, such as {other}.{frame}"
+    ))
+}
+
 /// What a Surface Extend up to the whole body `target` says where it ends past that body
 /// ([`kernel::ExtendNote::EndsPastBody`]): a point of the end that stays free and how far from the
 /// body it runs at the least, since only places along it are measured: in whole thousandths of a mm,
@@ -5906,6 +5978,16 @@ impl Ord for UnstitchGeomKey {
 /// Finite exact bounding box of `piece`, or `None` if unavailable or non-finite.
 fn unstitch_piece_bounds(piece: &kernel::Body) -> Option<solidcraft_geom::Aabb3> {
     piece.exact_bounds().ok().filter(|b| !b.is_empty() && b.min.is_finite() && b.max.is_finite())
+}
+
+/// The face of its source body that `piece`, one face taken out of it, was.
+fn only_source_face(piece: &kernel::Body) -> Option<usize> {
+    let history = piece.history()?;
+    let mut from = history.faces.iter().flat_map(|prov| &prov.origins).filter_map(|origin| match *origin {
+        kernel::history::FaceOrigin::Face { operand: 0, face } => Some(face),
+        _ => None,
+    });
+    from.next().filter(|_| from.next().is_none())
 }
 
 /// First non-fallback face name carried by `piece` from its source body `source_names`, in the order
