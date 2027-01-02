@@ -291,7 +291,9 @@ fn lower_band(kind: Blend, length: f64, wall: f64) -> f64 {
 /// One round or chamfer on a plate's upper edge, which ends at a block with a leaning end, and on its
 /// lower edge, which runs on under the block (#46312): the block's material stays out of the lower
 /// one. It is carried on three sizes deep, so a plate of 20 had it there. In one of 30 or 40 it was
-/// the upper one that took too little, by 2.178 at its end for a round.
+/// the upper one that took too little, by 2.178 at its end for a round. So too with the plate's
+/// upright edge that joins the two: its section times the height, less what it shares with each in
+/// the corner, `(5/3 - pi/2) r^3` for a round and `r^3 / 3` for a chamfer.
 #[test]
 fn a_leaning_block_at_the_top_edge_leaves_nothing_at_the_bottom_edge() {
     all_fixes();
@@ -315,10 +317,23 @@ fn a_leaning_block_at_the_top_edge_leaves_nothing_at_the_bottom_edge() {
             let (upper, lower) = ([-55.0, 0.0, 0.0], [-55.0, 0.0, -height]);
             // the upper one as it is blended alone, where no wall is carried on
             let want = off(&[upper]).unwrap() + lower_band(kind, length, wall);
-            for picks in [[upper, lower], [lower, upper]] {
+            let pi = std::f64::consts::PI;
+            let upright = match kind {
+                Blend::Chamfer => 18.0 * height - 2.0 * 216.0 / 3.0,
+                _ => 36.0 * (1.0 - pi / 4.0) * height - 2.0 * 216.0 * (5.0 / 3.0 - pi / 2.0),
+            };
+            let joins = [-60.0, 0.0, -height / 2.0];
+            for (picks, want) in [
+                (vec![upper, lower], want),
+                (vec![lower, upper], want),
+                (vec![upper, lower, joins], want + upright),
+            ] {
                 match off(&picks) {
                     Ok(off) if (off - want).abs() < 1e-4 => {}
-                    other => wrong.push(format!("{what}: {other:?}, not {want}")),
+                    other => wrong.push(format!(
+                        "{what}, {} edges: {other:?}, not {want}",
+                        picks.len()
+                    )),
                 }
             }
         }
