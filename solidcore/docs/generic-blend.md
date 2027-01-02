@@ -752,7 +752,7 @@ never returns "no kind": a configuration the table does not name is a Setback.
 
 | event | when | construction |
 |---|---|---|
-| **End** | one blend ends at the vertex | the end rib on the end face, S ∩ E; a tangent side is the tangent end of §3.1. At a vertex of mixed convexity the rib and the cap lie on E's surface continued past its side edge there. Round an axis that continuation is first a quarter of the turn E leaves open on each side; once the rails are traced, it goes as far round as the rails' ends, each found on E's surface closed round its axis (the crossing nearest the vertex), and never laps E (`fillet_corner/topology/nx1_end/reach.rs`). Where E is itself a chamfer's face and a constant chamfer between two planes ends on it within E's own length, E is continued only along its chords (`nx1_end/chord_end.rs`). Where the edge runs on smoothly into one not blended, the round is cut square to its edge at the vertex: the rails end on that plane, the end rib is S's section in it and the cap is its planar face. Not where a face of the edge closes to a point at the vertex against a face E that also meets the round's other face there (a chamfer narrowing to nothing where its top edge runs tangent into a cone's circle, E the cone): the rail on the closing face crosses onto E before the plane, and the round ends on E at the crest below. Without such an E (a ball's rim touching the face beyond at a point) the End stays at the smooth vertex. Nor does a face close there whose other edge leaves the vertex tangent to the blended edge and bends away from the face: the face goes all the way round the vertex (a plate's top at a post that touches the wall under its edge along a line, the air between wall and post closing to a point), and where the end face's edge is nearest the rail at the vertex, the round is cut square there. Where a rail never reaches its side edge (the edge dips towards the round and turns back short of the rail, so S ∩ E is an arch that never closes the trim) the round runs on past the vertex trimmed on E as far as the arch's crest, where E's edge is nearest the rail, and is cut square to the rail there: the rib S ∩ E ends at the crest, the rail on that plane, and the cap is the planar face between them and E's edge. The side edge is the one at the vertex, though the rail's end is looked for past its far end too. A run-on of E past that far end ends the round in the global merge only where the rail runs past it. The volume removed is continuous with the End whose rail reaches the edge; an edge that misses the rail by less than the cap can be built from is refused naming the radius whose rail it reaches |
+| **End** | one blend ends at the vertex | the end rib on the end face, S ∩ E; a tangent side is the tangent end of §3.1. At a vertex of mixed convexity the rib and the cap lie on E's surface continued past its side edge there. Round an axis that continuation is first a quarter of the turn E leaves open on each side; once the rails are traced, it goes as far round as the rails' ends, each found on E's surface closed round its axis (the crossing nearest the vertex), and never laps E (`fillet_corner/topology/nx1_end/reach.rs`). Where the two side edges lie on two end faces that meet at the vertex, in a straight edge or a curved one (two cylinders crossing in a mitre), the cap is divided along those faces' intersection run on past the vertex to S, and each part lies on its own face (`notch_split` in `fillet_corner/topology/nx1_end.rs`). It stays on one face where a curved end face cannot be continued exactly past the vertex, and at a concave end where the intersection does not run on into the blended edge. When it is divided, a variable round's S there is on the envelope of its balls. Where E is itself a chamfer's face and a constant chamfer between two planes ends on it within E's own length, E is continued only along its chords (`nx1_end/chord_end.rs`). Where the edge runs on smoothly into one not blended, the round is cut square to its edge at the vertex: the rails end on that plane, the end rib is S's section in it and the cap is its planar face. Not where a face of the edge closes to a point at the vertex against a face E that also meets the round's other face there (a chamfer narrowing to nothing where its top edge runs tangent into a cone's circle, E the cone): the rail on the closing face crosses onto E before the plane, and the round ends on E at the crest below. Without such an E (a ball's rim touching the face beyond at a point) the End stays at the smooth vertex. Nor does a face close there whose other edge leaves the vertex tangent to the blended edge and bends away from the face: the face goes all the way round the vertex (a plate's top at a post that touches the wall under its edge along a line, the air between wall and post closing to a point), and where the end face's edge is nearest the rail at the vertex, the round is cut square there. Where a rail never reaches its side edge (the edge dips towards the round and turns back short of the rail, so S ∩ E is an arch that never closes the trim) the round runs on past the vertex trimmed on E as far as the arch's crest, where E's edge is nearest the rail, and is cut square to the rail there: the rib S ∩ E ends at the crest, the rail on that plane, and the cap is the planar face between them and E's edge. The side edge is the one at the vertex, though the rail's end is looked for past its far end too. A run-on of E past that far end ends the round in the global merge only where the rail runs past it. The volume removed is continuous with the End whose rail reaches the edge; an edge that misses the rail by less than the cap can be built from is refused naming the radius whose rail it reaches |
 | **Join** | two blends meeting G1 and continuing each other, or one closed blend meeting itself G1, every other edge at the vertex tangent, its faces meeting so closely that the two balls are one within the corner's tolerance (faces meeting at an angle a put balls of radius r a distance r a apart), so an upright edge a degree or two off tangent between them makes a Turn | one shared section, the first blend's. Where it lies over the second blend (the edges turning towards the face they share), it crosses that blend short of its end, and the blend is cut there, not moved onto it: its trim is the section lifted onto the blend, proved within the corner's tolerance of the section over its whole length, or the Join is refused (`blend_corner/proved_trim.rs`) |
 | **Turn** | two blends sharing a face, turning at a sharp unrounded side edge (a boss base, a pocket's floor or rim; also blends meeting G1 where a side edge between their faces is sharp, such as a ruled loft's side edge at its rim), or at a vertex of four edges where an end face lies between the blends' other faces, or one closed blend meeting itself at an angle (a teardrop's tip) | **Mitre** (default) or **Swept** (option). The mitre ends at the rails' crossing, where the two blends touch and their traced intersection is not determined: two rounds of one radius on one plane, kept as their definitions, their other faces square to that plane, take it section by section, where the spines' offsets by one distance cross; which mitres do is read off the two definitions, and the mitre is proved within the corner's tolerance of both rounds or refused (`blend_corner/section_mitre.rs`) |
 | **Ball** | equal rounds of one convexity on every edge at a vertex without setback. Four or more rounds can share a ball on a ring of planes or a ring of spheres | the corner ball's sphere |
@@ -1038,6 +1038,9 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   the ribs cross on that face. This construction also serves equal-distance chamfers.
   Mixed-convexity selections and selections in which other joint corners reconnect both
   sides of a step retain their existing joint construction or refusal.
+  Two rounded edges in one line that share no face at the vertex, one convex and the other
+  concave, have no joint corner. `blend/run_on.rs` puts them in turns, each blend ending at the
+  vertex as it does alone.
   Rounded edges that leave the vertex along one tangent, within the blend's tangency tolerance
   (the shared face closes to a point there), have rails that run side by side or coincide at
   every size, and are refused saying so. Where the face that closes is flat and what closes it
@@ -1770,6 +1773,23 @@ Each cause is decided from its own geometry, before the construction that it wou
 - **An open end of an overflow.** An overflow's open end whose end face does not cut the blend,
   and a trimmed blend that keeps no length where no corner takes any, names where the blend stays
   on its faces (`LargestSizeOnItsFaces`, open).
+- **Where a closed edge's law starts.** A variable round runs its law from its edge's end nearest
+  the start point. A closed edge's one vertex is only where the wall's seam ends, so where the start
+  point lies on the closed edge, within the edge's tolerance, its law starts there, in the edge's
+  own direction. A circle is read along its axis: a start on the cylinder through it starts the law
+  at its point at that angle, so that a rim moved along its axis keeps its start. On a circular rim
+  whose wall is a surface of revolution the seams there are turned
+  until the vertex lies at that point, the law is laid from it in the turned rim's parameter, and
+  the seams go back to their rulings after the round (`closed_rim::start_rim_at`). Such a round is
+  one no earlier version built, so a law that turns where the rim closes is turned on first (by a
+  quarter, or half a turn where it has no corner inside the rim, below), and joined as it closes
+  only where that fails. A start
+  point off the edge asks for no place on it: one start serves every edge of a fillet, and the
+  Fillet window fills in a point of the first; and a start is a fixed point, which a part moved
+  since has left. Such an edge's law is laid from its vertex, and so are a law of one radius and a
+  start so near the vertex that the law started there changes no radius by more than the vertex's
+  tolerance. Any other closed edge with its start point on it elsewhere (an ellipse's rim) is
+  refused, saying so.
 - **A closed edge's law ending at another radius.** A variable round of a closed edge ends twice at
   its one vertex: with a ball of the law's radius at the edge's start and one of its radius at the
   edge's end. Where the two balls are not one within the body's intersection tolerance (the Join's
@@ -1785,17 +1805,18 @@ Each cause is decided from its own geometry, before the construction that it wou
   is turned until the vertex lies where the law is smooth, the law is read on from there, the
   corner is built as any inside the edge, and the seam goes back to its ruling
   (`blend/closed_rim.rs`). This runs only after the round failed as it closes, so what built
-  before keeps its result. Not every such rim builds so yet: some rims of revolved arcs, a revolved
-  spline wall's rim, and some steep laws of large radii on large rims (ends of 37 to 71 round rims
-  of radius 259 to 397) are still refused (#29647). A law with no corner inside the edge (a smooth
-  law) goes half a turn on. The round reads such a law along the rim's length where the law can be
-  held to it, and a law with a corner inside in the edge's parameter, so the law is first taken
-  along the rim's length as the round takes it (a law of the rim's own parameter) and that law is
-  read on, round the rim twice from half a turn back: the turned round has at each point of the
-  rim the radius the round as it closes would have, and its run-on past the turned vertex reads
-  the law as it goes on round. A smooth law the round does not hold to the rim's length runs in
-  the rim's parameter and is read on as a law with corners is. Any other closed edge keeps the
-  refusal (`blend_refusal::law_corner_where_it_closes`), with the round's own failure as its cause.
+  before keeps its result; on a rim turned for its start point it runs first (above). Not every
+  such rim builds so yet: some rims of revolved arcs, a revolved spline wall's rim, and some steep
+  laws of large radii on large rims (ends of 37 to 71 round rims of radius 259 to 397) are still
+  refused (#29647). A law with no corner inside the edge (a smooth law) goes half a turn on. The
+  round reads such a law along the rim's length where the law can be held to it, and a law with a
+  corner inside in the edge's parameter, so the law is first taken along the rim's length as the
+  round takes it (a law of the rim's own parameter) and that law is read on, round the rim twice
+  from half a turn back: the turned round has at each point of the rim the radius the round as it
+  closes would have, and its run-on past the turned vertex reads the law as it goes on round. A
+  smooth law the round does not hold to the rim's length runs in the rim's parameter and is read
+  on as a law with corners is. Any other closed edge keeps the refusal
+  (`blend_refusal::law_corner_where_it_closes`), with the round's own failure as its cause.
 
 The application shows the refusal and offers that size; it does not search by retrying builds.
 
@@ -1864,6 +1885,11 @@ given.
   rails cross on the plane, and the smaller round runs on along it to that point, by its
   definition where the two rim rounds share one profile (§2.3; where their nets do not, it is
   skinned as before). That corner needs no setback. A swept turn asked for keeps the Setback.
+- **The rounds of a ball stay in one pass.** Where a round overflows, it normally goes first and the
+  others follow. A round that ends in a ball at its other end does not go alone: every round of that
+  ball goes with it, and every asked round further along the same chain. Where they do not build
+  together, the overflowing round goes first as before. A corner of unequal radii, or of convex and
+  concave edges, has no ball and keeps the usual order.
 - **Default setback: max(1.5 r, contact-line minimum + 0.25 r)**, grown automatically to the
   smallest scale that certifies; an explicit setback that does not fit is refused, naming the size.
   Common practice has the user enter it.

@@ -1,0 +1,47 @@
+{
+  "ar": {
+    "ui.palette_fixed_snap_step": "خطوة التقاط ثابتة",
+    "ui.palette_fixed_snap_step_tip": "عند تشغيل الالتقاط، تقع النقاط في الرسم على مضاعفات هذه الخطوة عند أي تكبير. عند الإيقاف: تتبع الخطوة الشبكة المرسومة.",
+    "ui.palette_snap_step": "خطوة الالتقاط"
+  },
+  "de": {
+    "ui.palette_fixed_snap_step": "Feste Fangschrittweite",
+    "ui.palette_fixed_snap_step_tip": "Bei eingeschaltetem Fang landen Punkte in einer Skizze bei jedem Zoom auf Vielfachen dieser Schrittweite. Aus: Die Schrittweite folgt dem gezeichneten Raster.",
+    "ui.palette_snap_step": "Fangschrittweite"
+  },
+  "en": {
+    "ui.palette_fixed_snap_step": "Fixed snap step",
+    "ui.palette_fixed_snap_step_tip": "While Snap is on, points in a sketch land on multiples of this step at every zoom. Off: the step follows the drawn grid.",
+    "ui.palette_snap_step": "Snap step"
+  },
+  "es": {
+    "ui.palette_fixed_snap_step": "Paso de ajuste fijo",
+    "ui.palette_fixed_snap_step_tip": "Con Ajustar activado, los puntos de un boceto caen en múltiplos de este paso con cualquier zoom. Desactivado: el paso sigue la cuadrícula dibujada.",
+    "ui.palette_snap_step": "Paso de ajuste"
+  },
+  "he": {
+    "ui.palette_fixed_snap_step": "צעד הצמדה קבוע",
+    "ui.palette_fixed_snap_step_tip": "כשההצמדה פועלת, נקודות בסקיצה נוחתות על כפולות של הצעד הזה בכל זום. כבוי: הצעד עוקב אחר הרשת המצוירת.",
+    "ui.palette_snap_step": "צעד הצמדה"
+  },
+  "ja": {
+    "ui.palette_fixed_snap_step": "スナップ間隔を固定",
+    "ui.palette_fixed_snap_step_tip": "スナップがオンのとき、スケッチの点はどのズームでもこの間隔の倍数に配置されます。オフ: 間隔は表示中のグリッドに従います。",
+    "ui.palette_snap_step": "スナップ間隔"
+  },
+  "ko": {
+    "ui.palette_fixed_snap_step": "고정 스냅 간격",
+    "ui.palette_fixed_snap_step_tip": "스냅이 켜져 있으면 스케치의 점이 어느 확대 수준에서나 이 간격의 배수에 놓입니다. 끄면 간격이 표시된 그리드를 따릅니다.",
+    "ui.palette_snap_step": "스냅 간격"
+  },
+  "vi": {
+    "ui.palette_fixed_snap_step": "Bước bắt dính cố định",
+    "ui.palette_fixed_snap_step_tip": "Khi bật Bắt dính, các điểm trong phác thảo nằm ở bội số của bước này ở mọi mức thu phóng. Tắt: bước theo lưới đang vẽ.",
+    "ui.palette_snap_step": "Bước bắt dính"
+  },
+  "zh": {
+    "ui.palette_fixed_snap_step": "固定捕捉间距",
+    "ui.palette_fixed_snap_step_tip": "打开捕捉时，草图中的点在任何缩放级别下都落在此间距的整数倍上。关闭：间距跟随显示的网格。",
+    "ui.palette_snap_step": "捕捉间距"
+  }
+}

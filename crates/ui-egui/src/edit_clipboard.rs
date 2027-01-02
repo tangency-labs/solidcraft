@@ -705,8 +705,8 @@ fn paste_placement(app: &SolveApp, at: Option<Pos2>) -> (Vec<u64>, [f64; 3]) {
 
 /// The bodies another design copied or cut, into `into` (a component, placed by its placement)
 /// as imported bodies where they were in the world, or its components as independent copies,
-/// where they were in the world or, with `paste_components_at_origin`, at that component's
-/// origin; they are selected.
+/// where they were in the world or, with `paste_components_at_origin` and no body beside them, at
+/// that component's origin; they are selected.
 fn paste_from_design(app: &mut SolveApp, copy: std::sync::Arc<solidcraft_engine::ForeignCopy>, (component, path): (u64, Vec<u64>)) -> bool {
     if !copy.features.is_empty() {
         return paste_features(app, component, path, None);

@@ -214,7 +214,12 @@ if (-not $PortableOnly) {
   if (-not (Test-Path $Pdb)) { throw "Missing debug symbols: $Pdb" }
   $PdbZip = Join-Path $Dist "solidcraft-$Version-windows-$Arch.pdb.zip"
   Remove-Item -Force $PdbZip -ErrorAction SilentlyContinue
-  Compress-Archive -Path $Pdb -DestinationPath $PdbZip
+  # Not Compress-Archive: it holds the packed file's contents in memory and fails from 2 GiB on
+  # ("Stream was too long"). This copies from disk to disk.
+  Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+  $PdbArchive = [IO.Compression.ZipFile]::Open($PdbZip, 'Create')
+  try { $null = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($PdbArchive, $Pdb, 'solidcraft.pdb', 'Optimal') }
+  finally { $PdbArchive.Dispose() }
   $Outputs += $PdbZip
 }
 

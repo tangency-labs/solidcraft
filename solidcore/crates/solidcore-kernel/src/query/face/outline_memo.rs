@@ -13,8 +13,8 @@
 //! access of the loops' uses, the edges or the vertices drops it. A write to the face's own
 //! record does not, because a classification clears and restores the owner of the face's
 //! surface each time: nothing here is read from the surface, and the face use the loops hang
-//! on is compared. It is made at the second question under the same stamps, so a body
-//! written to between any two questions costs no more than before.
+//! on is compared. It is made at the question after [`ASKED_WITHOUT_OUTLINE`] under the same
+//! stamps: a body written to every few questions costs no more than before.
 //!
 //! Gated on [`Kernel::memoize_curve_caches`]; it never changes a result, only speed.
 
@@ -28,6 +28,10 @@ use crate::Kernel;
 
 /// The fewest edges of a face whose outline is kept: a shorter one is walked as fast.
 const LEAST_EDGES: usize = 32;
+/// How many questions about a face are answered by walking it before its outline is made. A split
+/// asks a few of each face it leaves, and then writes to it: in a comb of 500 teeth, making an
+/// outline at the second question cost more than the walks (#42319).
+const ASKED_WITHOUT_OUTLINE: u32 = 7;
 /// The most B-reps outlines are kept of; the oldest goes first.
 const MOST_BREPS: usize = 8;
 /// The most faces noted of one B-rep; cleared on overflow so memory stays bounded.
@@ -93,8 +97,8 @@ impl FaceOutline {
 }
 
 enum Kept {
-    /// Asked for once.
-    Seen,
+    /// Not made yet, with how many questions there were.
+    Asked(u32),
     /// A face with too few edges, or one that cannot be read.
     Plain,
     Outline(Arc<FaceOutline>),
@@ -145,8 +149,8 @@ impl FaceOutlineMemo {
     }
 }
 
-/// The outline of face `f` of `b` as it is, when it is worth keeping and was asked for
-/// before under the same stamps; `None` leaves the query to walk the face itself.
+/// The outline of face `f` of `b` as it is, when it is worth keeping and was asked for often
+/// enough under the same stamps; `None` leaves the query to walk the face itself.
 pub(crate) fn outline(k: &Kernel, b: &Brep, f: FaceId) -> Option<Arc<FaceOutline>> {
     if !k.memoize_curve_caches || b.edges().len() < LEAST_EDGES {
         return None;
@@ -155,14 +159,18 @@ pub(crate) fn outline(k: &Kernel, b: &Brep, f: FaceId) -> Option<Arc<FaceOutline
     {
         let mut slot = k.caches.face_outline_memo.try_borrow_mut().ok()?;
         let faces = FaceOutlineMemo::of(&mut slot)?.faces(b)?;
-        match faces.get(&f) {
+        match faces.get_mut(&f) {
             Some((fu, kept)) if *fu == faceuse => match kept {
                 Kept::Outline(outline) => return Some(Arc::clone(outline)),
                 Kept::Plain => return None,
-                Kept::Seen => {}
+                Kept::Asked(times) if *times < ASKED_WITHOUT_OUTLINE => {
+                    *times += 1;
+                    return None;
+                }
+                Kept::Asked(_) => {}
             },
             _ => {
-                faces.insert(f, (faceuse, Kept::Seen));
+                faces.insert(f, (faceuse, Kept::Asked(1)));
                 return None;
             }
         }
@@ -183,7 +191,7 @@ pub(crate) fn outline(k: &Kernel, b: &Brep, f: FaceId) -> Option<Arc<FaceOutline
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{face_vertices, outline};
+    use super::{face_vertices, outline, FaceOutline, ASKED_WITHOUT_OUTLINE};
     use crate::curve::curve::Curve;
     use crate::intersect::point_class::PointClassification;
     use crate::kernel::Kernel;
@@ -227,15 +235,23 @@ mod tests {
             .collect()
     }
 
-    /// An outline is made at the second question, kept through a write to the face's own
+    /// The outline of `f` after the questions that are answered without one.
+    fn asked_often(k: &Kernel, b: &Brep, f: FaceId) -> Option<std::sync::Arc<FaceOutline>> {
+        for times in 0..ASKED_WITHOUT_OUTLINE {
+            assert!(outline(k, b, f).is_none(), "asked {times} times before");
+        }
+        outline(k, b, f)
+    }
+
+    /// An outline is made at the eighth question, not at one of the few a split asks between two
+    /// writes (#42319), kept through a write to the face's own
     /// record, and not given after a write to an edge or a vertex. A short outline is not
     /// kept, nor any with the memos off.
     #[test]
     fn an_outline_is_kept_until_an_edge_or_a_vertex_is_written() {
         let k = Kernel::default();
         let (mut b, f) = planar_face(&teeth(64));
-        assert!(outline(&k, &b, f).is_none(), "asked for once");
-        let made = outline(&k, &b, f).unwrap();
+        let made = asked_often(&k, &b, f).unwrap();
         assert_eq!(made.edges().len(), 64);
         assert!(made.within_bound());
         let _ = b.face_mut(f).unwrap();
@@ -244,16 +260,15 @@ mod tests {
 
         let edge = made.edges()[3];
         b.edge_mut(edge).unwrap().tolerance = 0.5;
-        assert!(outline(&k, &b, f).is_none(), "an edge was written");
-        assert!(outline(&k, &b, f).is_some());
+        assert!(asked_often(&k, &b, f).is_some(), "an edge was written");
 
         let vertex = face_vertices(&b, f, false, None).unwrap()[5];
         b.vertex_mut(vertex).unwrap().point = Point3::new(1e200, 0.0, 0.0);
-        assert!(outline(&k, &b, f).is_none(), "a vertex was written");
-        assert!(outline(&k, &b, f).is_none_or(|o| !o.within_bound()));
+        // (a vertex was written)
+        assert!(asked_often(&k, &b, f).is_none_or(|o| !o.within_bound()));
 
         let (short, g) = planar_face(&teeth(16));
-        for _ in 0..3 {
+        for _ in 0..=ASKED_WITHOUT_OUTLINE {
             assert!(outline(&k, &short, g).is_none());
         }
         let k = Kernel {
@@ -261,7 +276,7 @@ mod tests {
             ..Kernel::default()
         };
         let (off, h) = planar_face(&teeth(64));
-        for _ in 0..3 {
+        for _ in 0..=ASKED_WITHOUT_OUTLINE {
             assert!(outline(&k, &off, h).is_none());
         }
     }
@@ -290,7 +305,7 @@ mod tests {
         let stopped = CancelToken::new();
         stopped.cancel();
         k.cancel = Some(stopped);
-        for _ in 0..3 {
+        for _ in 0..=ASKED_WITHOUT_OUTLINE {
             // (a cancelled box is passed over: the query that follows is cancelled itself)
             check_face_coordinates(&k, &b, f, "test").unwrap();
         }
@@ -341,8 +356,10 @@ mod tests {
                 memoize_curve_caches: false,
                 ..Kernel::default()
             };
-            // (the first question only notes the face)
-            classify(&kept, points[0]);
+            // (the first questions walk the face)
+            for _ in 0..ASKED_WITHOUT_OUTLINE {
+                classify(&kept, points[0]);
+            }
             let mut most = 0;
             let mut classes = std::collections::BTreeSet::new();
             for &uv in &points {

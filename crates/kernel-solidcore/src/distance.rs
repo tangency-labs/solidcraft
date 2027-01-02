@@ -928,6 +928,30 @@ pub fn point_closest(p: Vec3, b: &Body, to: Members) -> Result<Option<BodyDistan
     Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: 0.0 }))
 }
 
+/// [`point_closest`] of each of `points` against the faces `faces` of `b`, in order. One kernel
+/// call answers them all, so the body is copied once and not for each point; a point that call
+/// gives no answer for is asked for alone, for its answer or its own error. `None` for a mesh body.
+///
+/// # Errors
+///
+/// As [`point_closest`]'s, for any of the points.
+pub fn points_closest(points: &[Vec3], b: &Body, faces: &[usize]) -> Result<Option<Vec<BodyDistance>>> {
+    let alone = |p: &Vec3| point_closest(*p, b, Members::Faces(faces));
+    if b.held_body().is_some() {
+        // Another kernel answers point by point, and copies no record to do it.
+        return points.iter().map(alone).collect();
+    }
+    let Some(form) = exact_body(b)? else { return Ok(None) };
+    let (ops, order) = &*form;
+    let at: Vec<_> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+    let found = crate::watch::under_stop(|| ops.closest_to_points(order, faces, &at)).map_err(|e| failed(&e))?;
+    let answer = |(p, c): (&Vec3, Option<solidcore_ops::MembersClosest>)| match c {
+        Some(c) => Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: 0.0 })),
+        None => alone(p),
+    };
+    points.iter().zip(found).map(answer).collect()
+}
+
 /// The point of `b` farthest from `p`, on its exact vertices, edges and trimmed faces; `from` is
 /// `p`. `None` for a mesh body, and for a body with an edge or a face the kernel can't bound (an
 /// offset surface).

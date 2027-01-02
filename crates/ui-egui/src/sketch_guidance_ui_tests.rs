@@ -796,6 +796,43 @@ fn a_point_between_the_grid_lines_snaps_to_a_tenth_with_the_preference_off_41286
     }
 }
 
+/// #2604: a fixed snap step holds at every zoom, for a free point and for the free coordinate of
+/// a lined-up one, whichever way the grid snaps. Snap off frees the point that lines up with nothing.
+#[test]
+fn a_fixed_snap_step_holds_at_every_zoom_2604() {
+    let mut h = lining_up_fixture(&[("sketch.point", json!({"point":[3.7,100.3]}))]);
+    step(&mut h, json!({"start":"sketch.point"}));
+    h.call("ui.prefs", json!({"sketch_snap_step_mm": 2.5}));
+    for distance in [600, 1000] {
+        h.call("ui.camera", json!({"target":[25,60,0],"distance":distance}));
+        h.frames(3);
+        for (visible, snap, free) in [(true, true, [42.5, 27.5]), (false, true, [42.5, 27.5]), (true, false, [43.2, 26.9])] {
+            h.app.preferences.sketch_snap_to_visible_grid = visible;
+            h.app.run("sketch.options", json!({"snap":snap})).unwrap();
+            for (pointer, lands) in [([43.2, 26.9], free), ([43.2, 101.0], [42.5, 100.3])] {
+                step(&mut h, json!({"move":{"sketch":pointer}}));
+                let at = h.app.tool.as_ref().unwrap().hover.as_ref().unwrap().0;
+                let within = if snap { 1e-9 } else { 1e-3 };
+                assert!(
+                    at.dist(Vec2::new(lands[0], lands[1])) < within,
+                    "distance {distance}, visible crossings {visible}, snap {snap}: {pointer:?} landed at {at:?}, not {lands:?}"
+                );
+            }
+        }
+    }
+    // The values the control channel refuses leave the step alone; zero goes back to the grid.
+    for bad in [-1.0, 0.0001, 5000.0] {
+        assert!(crate::prefs::control(&mut h.app, &json!({"sketch_snap_step_mm": bad})).is_err(), "{bad}");
+        assert_eq!(h.app.preferences.sketch_snap_step_mm, 2.5);
+    }
+    h.call("ui.prefs", json!({"sketch_snap_step_mm": 0}));
+    assert_eq!(crate::prefs::sketch_snap_step(&h.app.preferences), None);
+    // A saved step out of range refuses no other setting, and goes back to the grid.
+    h.app.preferences.sketch_snap_step_mm = 5000.0;
+    h.call("ui.prefs", json!({"length_decimals": 4}));
+    assert_eq!((h.app.preferences.length_decimals, h.app.preferences.sketch_snap_step_mm), (4, 0.0));
+}
+
 /// A box with a Ø6 hole at (15, 20), seen from the top, and a sketch on XY under it.
 fn holed_box_sketch() -> Harness {
     let mut h = Harness::new();

@@ -410,6 +410,8 @@ pub struct MenuState {
     /// What the Properties window measured (command, params, title) and the design it measured:
     /// the design changing measures it again.
     pub props_of: Option<crate::design_properties::Asked>,
+    /// What its moment of inertia is about, when that is not the centre of mass (#10998).
+    pub props_about: crate::inertia_about_row::About,
     /// The viewport menu opened over something: it offers Select Other.
     pub over_geometry: bool,
     /// The plane under the cursor when the viewport menu opened: it offers a sketch on it.
@@ -4113,6 +4115,8 @@ pub fn toggle_visibility(app: &mut SolveApp) {
         let item = crate::browser::weld_eye_item(app, folder, &welds);
         return run_item(app, &item, Pos2::ZERO);
     }
+    // Placements, other items, joints and canvases take a command each: one key press, one undo step.
+    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
     let paths: Vec<Vec<u64>> =
         app.session.selection.iter().filter_map(|s| if let Sel::Occurrence { path } = s { Some(path.clone()) } else { None }).collect();
     if !paths.is_empty() {
@@ -4186,6 +4190,7 @@ pub fn toggle_visibility(app: &mut SolveApp) {
     for c in canvases {
         let _ = app.run("canvas.edit", json!({ "canvas": c, "visible": !hide }));
     }
+    start.fold(&mut app.session.undo);
 }
 
 /// Rename what is selected (F2): one body, sketch or feature, construction plane, component,
