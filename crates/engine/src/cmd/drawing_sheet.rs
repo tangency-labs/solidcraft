@@ -423,10 +423,10 @@ fn sheet_only_cell(sheet: &Sheet, cell: &str) -> bool {
 
 /// Whether `cell` typed on `source` can be shown by `target` and mean the same thing there:
 /// compatible GOST title-block forms or a GOST frame field both borders lay out, never a
-/// sheet-only cell such as its scale or sheet count, and only between sheets documenting the same
-/// component.
+/// sheet-only cell such as its scale or sheet count, and not between sheets that name different
+/// documented components. A sheet that documents nothing shares with the others.
 fn shares_override(source: &Sheet, target: &Sheet, cell: &str) -> bool {
-    if cell == "sheet" || source.documents != target.documents {
+    if cell == "sheet" || source.documents.zip(target.documents).is_some_and(|(source, target)| source != target) {
         return false;
     }
     let frame = solidcraft_geom::drawing_sheet::is_gost_frame_field(cell);

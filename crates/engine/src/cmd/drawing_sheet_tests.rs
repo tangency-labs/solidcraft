@@ -535,9 +535,7 @@ fn gost_later_sheets_take_form_2a_and_share_typed_fields() {
     assert_eq!(frame.len(), 8);
     let automatic = frame.iter().find(|field| field["name"] == "identification_number").unwrap()["value"].clone();
     assert!(automatic.is_string(), "the typed designation hides the automatic drawing number");
-    let same = sheets(&s)[0].documents.expect("the first sheet documents the design");
-    let docs = json!({"source": ids::encode(same.source), "component": same.component});
-    run(&mut s, "drawing.sheet.add", json!({"documents": docs}));
+    run(&mut s, "drawing.sheet.add", json!({}));
     let all = sheets(&s);
     assert_eq!(all[1].border, Some(gost::border()));
     assert_eq!(all[1].title_block, Some(gost::form_2a()), "the later sheet defaults to Form 2a");
