@@ -6,17 +6,31 @@
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
 
 use super::{
-    GrooveSide, PICK_SNAP, Picked, TOUCH, TabInSlot, Up, dot, faces_beside, from_axis, on_face, plate_across, plate_levels, plate_sides, read_plate,
-    slot_of, vsub,
+    GrooveSide, PICK_SNAP, Picked, TOUCH, TabInSlot, Up, dot, faces_beside, from_axis, groove_sides, on_face, plate_across, plate_levels,
+    plate_sides, read_plate, slot_of, slots, vsub,
 };
 
 /// The flush tab in a slot a butt weld's picks name ([`slot_of`]): none where the gap is a groove cut
 /// round an axis, whose walls are not square to the plate.
 pub(super) fn butt_slot(parts: &[(&str, &Body)], picks: &[Picked]) -> Option<(TabInSlot, usize)> {
-    let (slot, plate) = slot_of(parts, picks)?;
+    let (slot, plate) = slot_of(parts, picks).or_else(|| super::let_in::between_walls(parts, picks))?;
     let tab = picks.iter().map(|p| p.part).find(|&p| p != plate).or_else(|| plate_across(picks, parts).map(|(part, _)| part));
     let cut = tab.is_some_and(|tab| cut_round(parts[plate].1, parts[tab].1) || cut_round(parts[tab].1, parts[plate].1));
     (!cut).then_some((slot, plate))
+}
+
+/// The flush tabs in slots a butt weld's picks name ([`slots::slots_of`]), and how many picked edges name
+/// none. The plate's top clicked alone names the tab nearest the click, where that is the part nearest
+/// it (B37-13).
+pub(super) fn butt_slots(parts: &[(&str, &Body)], picks: &[Picked]) -> (Vec<(TabInSlot, usize)>, usize) {
+    let named = slots::slots_of(parts, picks, butt_slot);
+    let ([top], true) = (picks, named.0.is_empty()) else { return named };
+    let slot = plate_across(picks, parts).and_then(|(tab, _)| {
+        let slot = slots::slot_in_top(parts, top, tab)?;
+        let cut = cut_round(parts[top.part].1, parts[tab].1) || cut_round(parts[tab].1, parts[top.part].1);
+        (!cut).then_some(slot)
+    });
+    (slot.into_iter().collect(), 0)
 }
 
 /// Whether `body` shows `other` a bevel, a J's or a U's wall that runs round an axis.
@@ -67,6 +81,17 @@ pub(super) fn flush_in_hole(a: &Body, b: &Body) -> Option<[[Option<GrooveSide>; 
         })
     };
     in_hole(a, b).or_else(|| in_hole(b, a).map(|[plate, pipe]| [pipe, plate]))
+}
+
+/// Each part's arrow-side face and groove faces of a groove that runs round an axis, read as the build
+/// reads them whichever of its faces is clicked, so that its length is one and the same (B22-8). A T cut
+/// from one face has the side of its cut only. `None` for any other joint, or one groove face a part,
+/// which the picks say on their own.
+pub(super) fn sides_round([a, b]: [&Body; 2], near: Option<[f64; 3]>, other_side: bool) -> Option<[GrooveSide; 2]> {
+    read_plate(a, b).or_else(|| read_plate(b, a))?.round?;
+    let [of_a, of_b] = flush_in_hole(a, b).or_else(|| groove_sides(a, b, near, false))?;
+    let pick = |[arrow, other]: [Option<GrooveSide>; 2]| if other_side { other.or(arrow) } else { arrow };
+    Some([pick(of_a)?, pick(of_b)?])
 }
 
 /// The two sides of a round part one of whose two largest faces is a cone cut as a bevel, from its

@@ -147,6 +147,7 @@ organization, and the policy that turns each off:
 | What leaves the computer | Where it goes | Policy |
 |---|---|---|
 | Update checks | GitHub's `api.github.com`, or your own update feed | `CheckForUpdates` = `0`, or `UpdateFeedUrl` to ask your own server |
+| Plugin update checks | GitHub, one request for each installed plugin that names a repository (20 at most) | `CheckForUpdates` = `0` |
 | Anonymous usage statistics | SolidCraft's metrics server (`metrics.solidcraft.io`, [Privacy](https://github.com/tangency-labs/solidcraft/blob/main/docs/privacy.md)) | `UsageStatistics` = `0` |
 | What a person asks an AI agent, and what the agent sees | The AI provider the agent uses | `AiFeatures` = `0`, `AgentControl` = `0`, `ConnectAiApps` = `0` |
 | Problem reports, with what the person ticks | SolidCraft's ticket server, or GitHub | `AllowProblemReports` = `0` |
@@ -263,6 +264,8 @@ read it, for example `C:\ProgramData\ACME\solidcraft-profile.json`,
   a line break, a file that is missing or cannot be read, and a file that is not a settings
   profile each count as not set. SolidCraft writes one line to its log and starts with the usual
   defaults.
+- A profile also carries the weld presets of the person who saved it (the Weld panel's Personal
+  presets), so new people start with the company's. From then on the presets are their own.
 - A profile carries the Donate and Discord buttons as ordinary preferences, but not the usage
   statistics choice: use the `UsageStatistics` policy for that.
 

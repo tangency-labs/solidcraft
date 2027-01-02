@@ -1,1 +1,0 @@
-blend: a round or chamfer carried on over a flat face can build where a straight spline edge of that face ends in a tiny span (#38888)

@@ -1,8 +1,8 @@
 //! A linked part's face that Update Links brings in under another name, though it is the same face
 //! in the same place: a feature of the part deleted and made again as it was names its faces after
 //! its new number. What this design names such a face by (a fillet's edges, a hole's face, an
-//! extrude's end, a projection into a sketch, a drawing's dimension) takes the new name, so it finds
-//! the face where it was.
+//! extrude's end, a projection into a sketch, a drawing's dimension, a weld's pick) takes the new
+//! name, so it finds the face where it was.
 
 use cad_geom::Aabb3;
 use cad_values::Vec3;
@@ -12,6 +12,8 @@ use solidcraft_kernel::api::FaceExact;
 use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::query::Query;
 
+use crate::weld::{FromEdges, WeldPick, WeldSettings};
+use crate::weld_limits::{LimitAt, WeldLimits};
 use crate::{Document, FaceMap, Feature, FeatureKind, ModelBody, ModelState};
 
 use super::{LINKED_FACE_TOLERANCE, analytic_surface, on_surface};
@@ -20,15 +22,15 @@ impl Document {
     /// Give each face name of the bodies Import `feature` made in `before` that this design names
     /// a face by, and that no face of them answers to in `after`, the name of the one face there
     /// that is that face, unchanged and in the same place (on the same surface, bounded by the
-    /// same edges), wherever this design names it: in its features, its named selections and its
-    /// drawings. A name some face still answers to stays, as does one that no face, or more than
-    /// one, is: its reference finds its face as before, or says it is lost. Joints and the
+    /// same edges), wherever this design names it: in its features, its named selections, its
+    /// drawings and its welds. A name some face still answers to stays, as does one that no face, or
+    /// more than one, is: its reference finds its face as before, or says it is lost. Joints and the
     /// attachments a certificate holds to a face follow their own picks
     /// ([`Document::rebind_linked_faces`]).
     pub fn follow_renamed_linked_faces(&mut self, feature: u64, before: &ModelState, after: &ModelState) {
         let ours = format!("F{feature}:");
         // The texts that can name a face of the link, in the features (an import names none; its
-        // records and meshes are large), the named selections and the drawings.
+        // records and meshes are large), the named selections, the welds and the drawings.
         let mut used: Vec<String> = Vec::new();
         let mut naming: Vec<(usize, Value)> = Vec::new();
         for (at, f) in self.features.iter().enumerate() {
@@ -44,6 +46,8 @@ impl Document {
         }
         let selected = self.named_selections.iter().flat_map(|selection| &selection.items).filter_map(selected_face);
         used.extend(selected.filter(|name| name.contains(&ours)).map(str::to_string));
+        let welded = self.welds.iter_mut().flat_map(|weld| weld_names(&mut weld.settings));
+        used.extend(welded.filter(|name| name.contains(&ours)).map(|name| name.clone()));
         let component = self.links.iter().find(|(_, link)| link.feature == feature).map(|(component, _)| *component);
         let placements: Vec<u64> = self.occurrences.iter().filter(|o| Some(o.component) == component).map(|o| o.id).collect();
         let mut drawn: Vec<(String, Vec<String>)> = Vec::new();
@@ -105,6 +109,11 @@ impl Document {
                 *name = now;
             }
         }
+        for name in self.welds.iter_mut().flat_map(|weld| weld_names(&mut weld.settings)) {
+            if let Some(now) = rename(name) {
+                *name = now;
+            }
+        }
         let mut remade = Vec::new();
         for (body, names) in drawn {
             let names: Vec<(String, String)> = names.into_iter().filter_map(|name| rename(&name).map(|now| (name, now))).collect();
@@ -126,6 +135,29 @@ fn selected_face(item: &Value) -> Option<&str> {
         Some("face" | "edge") => item.get("name")?.as_str(),
         _ => None,
     }
+}
+
+/// Every name of a face, edge or corner in a weld's `settings`: those of its picks, of the faces and
+/// corners it runs from and to, and of what its clicks are kept by. Names of parts are not among them.
+fn weld_names(settings: &mut WeldSettings) -> Vec<&mut String> {
+    let mut names: Vec<&mut String> = Vec::new();
+    let mut picks: Vec<&mut WeldPick> = settings.picks.values_mut().flatten().collect();
+    for limit in settings.limits.iter_mut().flat_map(WeldLimits::each_mut) {
+        match &mut limit.at {
+            LimitAt::Face(pick) => picks.push(pick),
+            LimitAt::Vertex { name, .. } => names.push(name),
+            LimitAt::Origin(_) | LimitAt::Plane(_) => {}
+        }
+    }
+    let mut kept: Vec<&mut FromEdges> = settings.corners_from.iter_mut().collect();
+    for pick in picks {
+        names.extend(&mut pick.name);
+        kept.extend(&mut pick.from_edges);
+    }
+    for from in kept {
+        names.extend(from.edges.iter_mut().chain(&mut from.on).chain(from.round.iter_mut().map(|circle| &mut circle.edge)));
+    }
+    names
 }
 
 /// Adds each string of `v` that holds `part` to `found`.
@@ -370,6 +402,7 @@ fn runs_along(edges: &Query<'_>, edge: usize, b: &ModelBody, other: usize) -> bo
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::weld::WeldRecord;
     use cad_values::{Loop2, Plane, Region2, Seg2, Vec2};
 
     /// A 10 mm square sheet on XY whose bottom edge is `bottom`.
@@ -491,5 +524,48 @@ mod tests {
         let FeatureKind::FrameMember { body_name, names, .. } = &f.kind else { panic!("not a Frame Member") };
         assert_eq!(body_name.as_deref(), Some(old.as_str()));
         assert_eq!(names.get("l1"), Some(&old));
+    }
+
+    /// Each place a weld names a face, an edge or a corner by takes the new name: its picks, the face
+    /// and the corner it runs from and to, and what its clicks are kept by. The parts it names, here
+    /// called like the face, keep their names.
+    #[test]
+    fn every_name_a_weld_keeps_follows_the_face_and_its_parts_keep_theirs() {
+        let (before, after, old, new, mut design) = update(1, Some("Member"));
+        let weld = |face: &str| -> serde_json::Value {
+            let kept = |on: &str| {
+                serde_json::json!({"edges": [format!("{on}|F9:+z"), "F9:+x|F9:+z"], "inward": [1.0, 2.0], "at": [0.0, 0.0, 0.0],
+                    "on": format!("{on}|F9:+y|F9:+z"), "beside": old, "round": [{"edge": format!("{on}|F9:-z"), "axis": [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]}]})
+            };
+            let mut corner = kept(face);
+            corner["part"] = old.clone().into();
+            let pick = serde_json::json!({"face": [3.0, 5.0, 2.0], "body": old, "index": 0, "name": face, "from_edges": kept(face)});
+            serde_json::json!({"picks": {"ring": [pick]}, "corners_from": [corner], "limits": {
+                "from": {"at": {"face": pick}}, "to": {"at": {"vertex": {"point": [3.0, 3.0, 5.0], "body": old, "name": format!("{face}|F9:+y|F9:+z")}}}}})
+        };
+        let mut settings: WeldSettings = serde_json::from_value(weld(&old)).unwrap();
+        for name in weld_names(&mut settings) {
+            assert!(name.contains(&old) || name == "F9:+x|F9:+z", "{name}");
+        }
+        design.welds.push(WeldRecord {
+            id: 7,
+            number: 1,
+            label: None,
+            settings,
+            symbol: None,
+            symbol_place: None,
+            suppressed: false,
+            symbol_deleted: false,
+            review: None,
+            tests: Vec::new(),
+        });
+        design.follow_renamed_linked_faces(1, &before, &after);
+        let mut want: WeldSettings = serde_json::from_value(weld(&new)).unwrap();
+        // (an edge's or a corner's faces are written in order)
+        let (ids, bodies) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
+        for name in weld_names(&mut want) {
+            *name = crate::remap_topology(name, &ids, &bodies);
+        }
+        assert_eq!(design.welds[0].settings, want);
     }
 }

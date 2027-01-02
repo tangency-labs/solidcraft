@@ -1,1 +1,0 @@
-| assets/locales/pending/eu-servidor-1214-0424b.json | Ehuntabi | Original Basque translation of 25 messages, written with Claude Code from the meaning of each English string; not yet reviewed by a speaker with CAD vocabulary; no commercial CAD text used | MIT OR Apache-2.0 |

@@ -715,6 +715,11 @@ pub struct FilletVertex {
     /// Not upstream: the point is a rail's traced end standing in until the rails' rollover
     /// solves this end. Every [`FilletVertex::set_status`] clears it.
     pub stands_in: bool,
+    /// Not upstream (SolidCraft #42941): the end of the side edge the point is classified to
+    /// where the rail comes onto it, when that is not the corner's vertex: the rail rolled over
+    /// an edge that ends there, between this side edge and the corner's own. The search for the
+    /// rail's end starts from it. Every [`FilletVertex::set_point_class`] clears it.
+    pub side_edge_near: Option<VertexId>,
 }
 
 impl FilletVertex {
@@ -733,6 +738,7 @@ impl FilletVertex {
             end_face_run_on: None,
             facing_end: None,
             stands_in: false,
+            side_edge_near: None,
         }
     }
 
@@ -763,6 +769,7 @@ impl FilletVertex {
     /// `CopyPointClass`.
     pub fn copy_point_class(&mut self, pc: &PointClassification<EntityRef>) {
         self.point_class = *pc;
+        self.side_edge_near = None;
     }
 
     /// `GetMate(lIndex)`; `None` for an index past the two mates (upstream reads out
@@ -873,6 +880,7 @@ impl FilletVertex {
     /// `SetPointClass`.
     pub fn set_point_class(&mut self, point_class: PointClassType, object: Option<EntityRef>) {
         self.point_class.set_class_object(point_class, object);
+        self.side_edge_near = None;
     }
 }
 
