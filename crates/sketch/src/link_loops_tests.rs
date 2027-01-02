@@ -105,30 +105,54 @@ fn same(old: &Scene, fresh: &Scene, named: bool) -> bool {
 #[test]
 fn random_scenes_give_the_reference_answer() {
     let mut rng = Lcg(20240607);
-    let (mut some, mut none) = (0, 0);
-    for case in 0..160 {
-        let n = 1 + (rng.next() * 30.0) as usize;
-        let kinds: Vec<bool> = (0..n).map(|_| rng.next() < 0.3).collect();
-        let nested = rng.next() < 0.4;
-        let old = scene(&kinds, nested, 0.0, &mut rng);
-        let noise = [0.0, 0.01, 0.2][case % 3];
-        let moved = scene(&kinds, nested, noise, &mut rng);
-        let fresh = match case % 4 {
-            0 => moved,
-            1 => shuffled(&moved, &mut rng),
-            2 => reversed(&moved),
-            _ => {
-                // One curve slot swapped between two loops: no loop keeps its curves.
-                let mut f = shuffled(&moved, &mut rng);
-                let last = f.curves.len() - 1;
-                f.curves.swap(0, last);
-                f
-            }
-        };
-        for named in [true, false] {
-            if same(&old, &fresh, named) { some += 1 } else { none += 1 }
-        }
-    }
+    let cases: Vec<(Scene, Scene)> = (0..160)
+        .map(|case| {
+            let n = 1 + (rng.next() * 30.0) as usize;
+            let kinds: Vec<bool> = (0..n).map(|_| rng.next() < 0.3).collect();
+            let nested = rng.next() < 0.4;
+            let old = scene(&kinds, nested, 0.0, &mut rng);
+            let noise = [0.0, 0.01, 0.2][case % 3];
+            let moved = scene(&kinds, nested, noise, &mut rng);
+            let fresh = match case % 4 {
+                0 => moved,
+                1 => shuffled(&moved, &mut rng),
+                2 => reversed(&moved),
+                _ => {
+                    // One curve slot swapped between two loops: no loop keeps its curves.
+                    let mut f = shuffled(&moved, &mut rng);
+                    let last = f.curves.len() - 1;
+                    f.curves.swap(0, last);
+                    f
+                }
+            };
+            (old, fresh)
+        })
+        .collect();
+    let idx = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8);
+    let (some, none) = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                s.spawn(|| {
+                    let (mut local_some, mut local_none) = (0usize, 0usize);
+                    while let Some((old, fresh)) = cases.get(idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        for named in [true, false] {
+                            if same(old, fresh, named) {
+                                local_some += 1;
+                            } else {
+                                local_none += 1;
+                            }
+                        }
+                    }
+                    (local_some, local_none)
+                })
+            })
+            .collect();
+        handles.into_iter().fold((0usize, 0usize), |(s0, n0), h| {
+            let (s1, n1) = h.join().unwrap();
+            (s0 + s1, n0 + n1)
+        })
+    });
     assert!(some > 10 && none > 10, "{some} answers, {none} refusals");
 }
 

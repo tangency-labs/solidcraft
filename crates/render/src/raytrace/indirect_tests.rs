@@ -126,29 +126,74 @@ fn opaque_path_rectangles_have_exact_facing_intervals_area_pdf_and_sample_count_
 
 #[test]
 fn opaque_path_rectangle_nee_and_bsdf_mis_means_match_the_analytic_projected_solid_angle() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let light = rectangle();
     // Independent projected solid angle of a parallel rectangle, half extents1, height2.
     let expected = 4.0 / 5.0_f64.sqrt() * (1.0 / 5.0_f64.sqrt()).atan() / PI;
-    for samples in [1, 4, 16] {
-        let mut nee = 0.0;
-        let mut bsdf = 0.0;
-        let side = 512;
-        for y in 0..side {
-            for x in 0..side {
-                let u = [(f64::from(x) + 0.5) / f64::from(side), (f64::from(y) + 0.5) / f64::from(side)];
-                let s = light.sample(Vec3::ZERO, u).unwrap().unwrap();
-                let p = surface_pdf(white(), Vec3::Z, Vec3::Z, s.direction).unwrap();
-                nee += s.direction.z / (PI * s.pdf) * power_weight(f64::from(samples) * s.pdf, p).unwrap();
-                for component in [0.25, 0.75] {
-                    if let Some(s) = sample(white(), Vec3::Z, Vec3::Z, Vec3::Z, [component, u[0], u[1]]).unwrap()
-                        && let Some((_, point)) = light.intersect(Ray::new(Vec3::ZERO, s.direction, 0.0, 100.0).unwrap()).unwrap()
-                    {
-                        bsdf += 0.5 * s.weight.x * power_weight(s.pdf, f64::from(samples) * light.pdf(Vec3::ZERO, point).unwrap()).unwrap();
+    let sample_counts = [1_u32, 4, 16];
+    let side = 512_usize;
+    let next_row = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(side);
+    let mut row_totals = vec![([0.0_f64; 3], [0.0_f64; 3]); side];
+    let surf = white();
+    let partials: Vec<Vec<(usize, [f64; 3], [f64; 3])>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next_row = &next_row;
+            let light = &light;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let y = next_row.fetch_add(1, Ordering::Relaxed);
+                    if y >= side {
+                        break;
                     }
+                    let mut nee = [0.0_f64; 3];
+                    let mut bsdf = [0.0_f64; 3];
+                    let v = (y as f64 + 0.5) / side as f64;
+                    for x in 0..side {
+                        let u = [(x as f64 + 0.5) / side as f64, v];
+                        let s = light.sample(Vec3::ZERO, u).unwrap().unwrap();
+                        let p = surface_pdf(surf, Vec3::Z, Vec3::Z, s.direction).unwrap();
+                        let base_nee = s.direction.z / (PI * s.pdf);
+                        for (k, &samples) in sample_counts.iter().enumerate() {
+                            nee[k] += base_nee * power_weight(f64::from(samples) * s.pdf, p).unwrap();
+                        }
+                        for component in [0.25, 0.75] {
+                            if let Some(s) = sample(surf, Vec3::Z, Vec3::Z, Vec3::Z, [component, u[0], u[1]]).unwrap()
+                                && let Some((_, point)) = light.intersect(Ray::new(Vec3::ZERO, s.direction, 0.0, 100.0).unwrap()).unwrap()
+                            {
+                                let lp = light.pdf(Vec3::ZERO, point).unwrap();
+                                let w = 0.5 * s.weight.x;
+                                for (k, &samples) in sample_counts.iter().enumerate() {
+                                    bsdf[k] += w * power_weight(s.pdf, f64::from(samples) * lp).unwrap();
+                                }
+                            }
+                        }
+                    }
+                    local.push((y, nee, bsdf));
                 }
-            }
+                local
+            }));
         }
-        let actual = (nee + bsdf) / f64::from(side * side);
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for chunk in partials {
+        for (y, nee, bsdf) in chunk {
+            row_totals[y] = (nee, bsdf);
+        }
+    }
+    let mut nee = [0.0_f64; 3];
+    let mut bsdf = [0.0_f64; 3];
+    for (rn, rb) in &row_totals {
+        for k in 0..3 {
+            nee[k] += rn[k];
+            bsdf[k] += rb[k];
+        }
+    }
+    let cells = (side * side) as f64;
+    for (k, &samples) in sample_counts.iter().enumerate() {
+        let actual = (nee[k] + bsdf[k]) / cells;
         // A fixed midpoint grid crosses the emitter boundary; its integration error is
         // bounded here at 0.002 absolute radiance, independent of production's sampler.
         assert!((actual - expected).abs() < 0.002, "N={samples}: {actual} vs {expected}");
@@ -157,120 +202,188 @@ fn opaque_path_rectangle_nee_and_bsdf_mis_means_match_the_analytic_projected_sol
 
 #[test]
 fn opaque_path_oblique_and_grazing_coated_response_and_null_mass_match_independent_hemisphere_quadrature() {
-    let side = 512;
-    let cells = f64::from(side * side);
-    for cosine in [0.4_f64, 0.02] {
-        let view = Vec3::new((1.0 - cosine * cosine).sqrt(), 0.0, cosine);
-        for metallic in [0.0, 0.5, 1.0] {
-            let surface =
-                OpaqueSurface::new(Vec3::new(0.7, 0.3, 0.1), metallic, 0.6, 1.5).unwrap().with_clear_coat(ClearCoat::new(0.8, 0.5, 1.4).unwrap());
-            // The coat takes 0.4; the diffuse lobe takes 0.5 × (1 − metallic) of the other 0.6.
-            // One variate inside each nonempty interval, with that interval's probability.
-            let diffuse = 0.5 * (1.0 - metallic);
-            let components = [(0.2, 0.4), (0.4 + 0.3 * diffuse, 0.6 * diffuse), (0.4 + 0.6 * diffuse + 0.3 * (1.0 - diffuse), 0.6 * (1.0 - diffuse))];
-            let mut quadrature = Vec3::ZERO;
-            let mut density = 0.0;
-            let mut sampled = Vec3::ZERO;
-            let mut mass = 0.0;
-            let mut sampled_second_moment = 0.0;
-            let mut ndf_second_moment = 0.0;
-            for row in 0..side {
-                let u = (f64::from(row) + 0.5) / f64::from(side);
-                for col in 0..side {
-                    let v = (f64::from(col) + 0.5) / f64::from(side);
-                    // Independent integration over light-direction solid angle, not the
-                    // proposal's half-vector coordinates. Equal-area cells have dω=2π/N².
-                    let phi = TAU * v;
-                    let l = Vec3::new((1.0 - u * u).sqrt() * phi.cos(), (1.0 - u * u).sqrt() * phi.sin(), u);
-                    let half = unit_direction(view + l).unwrap();
-                    let vndf = |roughness: f64| {
-                        let a2 = roughness.powi(4);
-                        let denominator = 1.0 - half.z * half.z + half.z * half.z * a2;
-                        let lambda = 0.5 * ((1.0 + a2 * (1.0 - cosine * cosine) / (cosine * cosine)).sqrt() - 1.0);
-                        a2 / (PI * denominator * denominator * (1.0 + lambda) * 4.0 * cosine)
-                    };
-                    let independent_pdf = 0.6 * (diffuse * u / PI + (1.0 - diffuse) * vndf(0.6)) + 0.4 * vndf(0.5);
-                    density += independent_pdf * TAU / cells;
-                    let integrand = surface.brdf(Vec3::Z, view, l).unwrap() * u;
-                    quadrature += integrand * (TAU / cells);
-                    let ndf = |roughness: f64| {
-                        let a2 = roughness.powi(4);
-                        let denominator = 1.0 - half.z * half.z + half.z * half.z * a2;
-                        a2 * half.z / (PI * denominator * denominator * 4.0 * view.dot(half))
-                    };
-                    let ndf_pdf = 0.6 * (diffuse * u / PI + (1.0 - diffuse) * ndf(0.6)) + 0.4 * ndf(0.5);
-                    ndf_second_moment += integrand.x.powi(2) * TAU / (cells * ndf_pdf);
-                    // Enumerate mixture components with their original probability.
-                    // Rejected directions contribute zero mass and zero radiance;
-                    // no retry and no division by the number of accepted samples.
-                    for (component, probability) in components.into_iter().filter(|&(_, probability)| probability > 0.0) {
-                        if let Some(s) = sample(surface, Vec3::Z, Vec3::Z, view, [component, u, v]).unwrap() {
-                            mass += probability / cells;
-                            sampled += s.weight * (probability / cells);
-                            sampled_second_moment += s.weight.x.powi(2) * (probability / cells);
-                            assert!((s.pdf - surface_pdf(surface, Vec3::Z, view, s.direction).unwrap()).abs() < 1e-12 * s.pdf.max(1.0));
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let side = 512_usize;
+    let cells = (side * side) as f64;
+    let u_rows: Vec<(f64, f64)> = (0..side)
+        .map(|row| {
+            let u = (row as f64 + 0.5) / side as f64;
+            (u, (1.0 - u * u).sqrt())
+        })
+        .collect();
+    let v_cols: Vec<(f64, f64, f64)> = (0..side)
+        .map(|col| {
+            let v = (col as f64 + 0.5) / side as f64;
+            let (s, c) = (TAU * v).sin_cos();
+            (v, c, s)
+        })
+        .collect();
+    let cases = [(0.4_f64, 0.0_f64), (0.4, 0.5), (0.4, 1.0), (0.02, 0.0), (0.02, 0.5), (0.02, 1.0)];
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(cases.len());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next = &next;
+            let u_rows = &u_rows;
+            let v_cols = &v_cols;
+            let cases = &cases;
+            handles.push(scope.spawn(move || {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= cases.len() {
+                        break;
+                    }
+                    let (cosine, metallic) = cases[idx];
+                    let view = Vec3::new((1.0 - cosine * cosine).sqrt(), 0.0, cosine);
+                    let surface = OpaqueSurface::new(Vec3::new(0.7, 0.3, 0.1), metallic, 0.6, 1.5)
+                        .unwrap()
+                        .with_clear_coat(ClearCoat::new(0.8, 0.5, 1.4).unwrap());
+                    // The coat takes 0.4; the diffuse lobe takes 0.5 × (1 − metallic) of the other 0.6.
+                    // One variate inside each nonempty interval, with that interval's probability.
+                    let diffuse = 0.5 * (1.0 - metallic);
+                    let components =
+                        [(0.2, 0.4), (0.4 + 0.3 * diffuse, 0.6 * diffuse), (0.4 + 0.6 * diffuse + 0.3 * (1.0 - diffuse), 0.6 * (1.0 - diffuse))];
+                    let a2_base = 0.6_f64.powi(4);
+                    let a2_coat = 0.5_f64.powi(4);
+                    let tan2 = (1.0 - cosine * cosine) / (cosine * cosine);
+                    let lambda_base = 0.5 * ((1.0 + a2_base * tan2).sqrt() - 1.0);
+                    let lambda_coat = 0.5 * ((1.0 + a2_coat * tan2).sqrt() - 1.0);
+                    let vndf_scale_base = a2_base / (PI * (1.0 + lambda_base) * 4.0 * cosine);
+                    let vndf_scale_coat = a2_coat / (PI * (1.0 + lambda_coat) * 4.0 * cosine);
+                    let inv_cells = 1.0 / cells;
+                    let d_omega = TAU * inv_cells;
+                    let mut quadrature = Vec3::ZERO;
+                    let mut density = 0.0;
+                    let mut sampled = Vec3::ZERO;
+                    let mut mass = 0.0;
+                    let mut sampled_second_moment = 0.0;
+                    let mut ndf_second_moment = 0.0;
+                    for &(u, sin_theta) in u_rows {
+                        for &(v, cos_phi, sin_phi) in v_cols {
+                            // Independent integration over light-direction solid angle, not the
+                            // proposal's half-vector coordinates. Equal-area cells have dω=2π/N².
+                            let l = Vec3::new(sin_theta * cos_phi, sin_theta * sin_phi, u);
+                            let half = unit_direction(view + l).unwrap();
+                            let hz2 = half.z * half.z;
+                            let one_minus_hz2 = 1.0 - hz2;
+                            let denom_base = one_minus_hz2 + hz2 * a2_base;
+                            let denom_coat = one_minus_hz2 + hz2 * a2_coat;
+                            let vndf_base = vndf_scale_base / (denom_base * denom_base);
+                            let vndf_coat = vndf_scale_coat / (denom_coat * denom_coat);
+                            let independent_pdf = 0.6 * (diffuse * u / PI + (1.0 - diffuse) * vndf_base) + 0.4 * vndf_coat;
+                            density += independent_pdf * d_omega;
+                            let integrand = surface.brdf(Vec3::Z, view, l).unwrap() * u;
+                            quadrature += integrand * d_omega;
+                            let vh4 = 4.0 * view.dot(half);
+                            let ndf_base = a2_base * half.z / (PI * denom_base * denom_base * vh4);
+                            let ndf_coat = a2_coat * half.z / (PI * denom_coat * denom_coat * vh4);
+                            let ndf_pdf = 0.6 * (diffuse * u / PI + (1.0 - diffuse) * ndf_base) + 0.4 * ndf_coat;
+                            ndf_second_moment += integrand.x.powi(2) * d_omega / ndf_pdf;
+                            // Enumerate mixture components with their original probability.
+                            // Rejected directions contribute zero mass and zero radiance;
+                            // no retry and no division by the number of accepted samples.
+                            for (component, probability) in components.into_iter().filter(|&(_, probability)| probability > 0.0) {
+                                if let Some(s) = sample(surface, Vec3::Z, Vec3::Z, view, [component, u, v]).unwrap() {
+                                    let p_cell = probability * inv_cells;
+                                    mass += p_cell;
+                                    sampled += s.weight * p_cell;
+                                    sampled_second_moment += s.weight.x.powi(2) * p_cell;
+                                    assert!((s.pdf - surface_pdf(surface, Vec3::Z, view, s.direction).unwrap()).abs() < 1e-12 * s.pdf.max(1.0));
+                                }
+                            }
                         }
                     }
+                    assert!(mass < 1.0, "grazing null samples must remain in the estimator");
+                    if cosine == 0.02 && metallic == 1.0 {
+                        assert!(
+                            sampled_second_moment < 0.8 * ndf_second_moment,
+                            "visible normals second moment {sampled_second_moment}, full NDF {ndf_second_moment}"
+                        );
+                    }
+                    assert!((mass - density).abs() < 0.005, "nv={cosine}, metal={metallic}: accepted mass{mass}, independent PDF mass{density}");
+                    for (actual, expected) in [sampled.x, sampled.y, sampled.z].into_iter().zip([quadrature.x, quadrature.y, quadrature.z]) {
+                        assert!(
+                            (actual - expected).abs() < 0.005,
+                            "nv={cosine}, metal={metallic}: sampled{actual}, independent hemisphere{expected}"
+                        );
+                    }
                 }
-            }
-            assert!(mass < 1.0, "grazing null samples must remain in the estimator");
-            if cosine == 0.02 && metallic == 1.0 {
-                assert!(
-                    sampled_second_moment < 0.8 * ndf_second_moment,
-                    "visible normals second moment {sampled_second_moment}, full NDF {ndf_second_moment}"
-                );
-            }
-            assert!((mass - density).abs() < 0.005, "nv={cosine}, metal={metallic}: accepted mass{mass}, independent PDF mass{density}");
-            for (actual, expected) in [sampled.x, sampled.y, sampled.z].into_iter().zip([quadrature.x, quadrature.y, quadrature.z]) {
-                assert!((actual - expected).abs() < 0.005, "nv={cosine}, metal={metallic}: sampled{actual}, independent hemisphere{expected}");
-            }
+            }));
         }
-    }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 #[test]
 fn opaque_path_on_a_tilted_flake_samples_its_base_lobes_about_the_flake_and_matches_hemisphere_quadrature() {
     use solidcraft_viewport::flakes::{Flake, FlakeLayer};
-    let side = 512;
-    let cells = f64::from(side * side);
+    let side = 512_usize;
+    let cells = (side * side) as f64;
     let flakes = FlakeLayer::new(1.0, 0.05, 1.0, 1.0, Vec3::new(0.9, 0.8, 0.6), 1.0, 0.3).unwrap();
     let tilted = unit_direction(Vec3::new(0.45, 0.2, 1.0)).unwrap();
     let paint = OpaqueSurface::new(Vec3::new(0.1, 0.2, 0.5), 0.0, 0.5, 1.5)
         .unwrap()
         .with_clear_coat(ClearCoat::new(0.8, 0.3, 1.5).unwrap())
         .with_flakes(flakes);
-    for depth in [0.0, 0.4] {
-        let surface = paint.on_flake(Flake { normal: tilted, depth }).unwrap();
-        for view in [unit_direction(Vec3::new(0.6, 0.0, 0.8)).unwrap(), unit_direction(Vec3::new(-0.7, 0.4, 0.3)).unwrap()] {
-            let [diffuse, specular, coat] = solidcraft_viewport::clear_coat::lobe_probabilities(surface);
-            let components = [(0.5 * coat, coat), (coat + 0.5 * diffuse, diffuse), (coat + diffuse + 0.5 * specular, specular)];
-            let (mut quadrature, mut density, mut sampled, mut mass) = (Vec3::ZERO, 0.0, Vec3::ZERO, 0.0);
-            let mut drew_from_the_base = false;
-            for row in 0..side {
-                let u = (f64::from(row) + 0.5) / f64::from(side);
-                for col in 0..side {
-                    let v = (f64::from(col) + 0.5) / f64::from(side);
-                    let phi = TAU * v;
-                    let l = Vec3::new((1.0 - u * u).sqrt() * phi.cos(), (1.0 - u * u).sqrt() * phi.sin(), u);
-                    quadrature += surface.brdf(Vec3::Z, view, l).unwrap() * (u * TAU / cells);
-                    density += surface_pdf(surface, Vec3::Z, view, l).unwrap() * TAU / cells;
-                    for (component, probability) in components.into_iter().filter(|&(_, probability)| probability > 0.0) {
-                        if let Some(s) = sample(surface, Vec3::Z, Vec3::Z, view, [component, u, v]).unwrap() {
-                            mass += probability / cells;
-                            sampled += s.weight * (probability / cells);
-                            drew_from_the_base |= component > coat;
-                            assert!((s.pdf - surface_pdf(surface, Vec3::Z, view, s.direction).unwrap()).abs() < 1e-12 * s.pdf.max(1.0));
+    let u_rows: Vec<(f64, f64)> = (0..side)
+        .map(|row| {
+            let u = (row as f64 + 0.5) / side as f64;
+            (u, (1.0 - u * u).sqrt())
+        })
+        .collect();
+    let v_cols: Vec<(f64, f64, f64)> = (0..side)
+        .map(|col| {
+            let v = (col as f64 + 0.5) / side as f64;
+            let (s, c) = (TAU * v).sin_cos();
+            (v, c, s)
+        })
+        .collect();
+    let views = [unit_direction(Vec3::new(0.6, 0.0, 0.8)).unwrap(), unit_direction(Vec3::new(-0.7, 0.4, 0.3)).unwrap()];
+    let cases = [(0.0_f64, views[0]), (0.0, views[1]), (0.4, views[0]), (0.4, views[1])];
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(cases.len());
+        for &(depth, view) in &cases {
+            let u_rows = &u_rows;
+            let v_cols = &v_cols;
+            handles.push(scope.spawn(move || {
+                let surface = paint.on_flake(Flake { normal: tilted, depth }).unwrap();
+                let [diffuse, specular, coat] = solidcraft_viewport::clear_coat::lobe_probabilities(surface);
+                let components = [(0.5 * coat, coat), (coat + 0.5 * diffuse, diffuse), (coat + diffuse + 0.5 * specular, specular)];
+                let (mut quadrature, mut density, mut sampled, mut mass) = (Vec3::ZERO, 0.0, Vec3::ZERO, 0.0);
+                let mut drew_from_the_base = false;
+                let inv_cells = 1.0 / cells;
+                let d_omega = TAU * inv_cells;
+                for &(u, sin_theta) in u_rows {
+                    let u_d_omega = u * d_omega;
+                    for &(v, cos_phi, sin_phi) in v_cols {
+                        let l = Vec3::new(sin_theta * cos_phi, sin_theta * sin_phi, u);
+                        quadrature += surface.brdf(Vec3::Z, view, l).unwrap() * u_d_omega;
+                        density += surface_pdf(surface, Vec3::Z, view, l).unwrap() * d_omega;
+                        for (component, probability) in components.into_iter().filter(|&(_, probability)| probability > 0.0) {
+                            if let Some(s) = sample(surface, Vec3::Z, Vec3::Z, view, [component, u, v]).unwrap() {
+                                let p_cell = probability * inv_cells;
+                                mass += p_cell;
+                                sampled += s.weight * p_cell;
+                                drew_from_the_base |= component > coat;
+                                assert!((s.pdf - surface_pdf(surface, Vec3::Z, view, s.direction).unwrap()).abs() < 1e-12 * s.pdf.max(1.0));
+                            }
                         }
                     }
                 }
-            }
-            assert!(drew_from_the_base);
-            assert!((mass - density).abs() < 0.005, "depth {depth}, view {view:?}: accepted mass {mass}, density mass {density}");
-            for (actual, expected) in [sampled.x, sampled.y, sampled.z].into_iter().zip([quadrature.x, quadrature.y, quadrature.z]) {
-                assert!((actual - expected).abs() < 0.005, "depth {depth}, view {view:?}: sampled {actual}, hemisphere {expected}");
-            }
+                assert!(drew_from_the_base);
+                assert!((mass - density).abs() < 0.005, "depth {depth}, view {view:?}: accepted mass {mass}, density mass {density}");
+                for (actual, expected) in [sampled.x, sampled.y, sampled.z].into_iter().zip([quadrature.x, quadrature.y, quadrature.z]) {
+                    assert!((actual - expected).abs() < 0.005, "depth {depth}, view {view:?}: sampled {actual}, hemisphere {expected}");
+                }
+            }));
         }
-    }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
     // Seen from behind, the flake's base lobes have no mass; the coat still reflects.
     let behind = paint.on_flake(Flake { normal: tilted, depth: 0.0 }).unwrap();
     let view = unit_direction(Vec3::new(-0.95, -0.1, 0.25)).unwrap();

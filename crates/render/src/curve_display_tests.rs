@@ -39,17 +39,44 @@ fn exact_arcs_ellipses_rational_and_looping_control_hulls_bound_pixels() {
         Seg2::Cubic { p0: Vec2::new(0.0, -0.4), p1: Vec2::new(1.0, 0.9), p2: Vec2::new(-1.0, 0.9), p3: Vec2::new(0.0, -0.4) },
         Seg2::Bezier { n: 7, p: degree7 },
     ];
-    for scale in [0.003, 0.03, 0.3, 1.3] {
-        for pixels in [1.0, 1.5, 2.0] {
+    let scales = [0.003_f64, 0.03, 0.3, 1.3];
+    let pix_list = [1.0_f64, 1.5, 2.0];
+    let mut cases = Vec::with_capacity(scales.len() * pix_list.len() * curves.len());
+    for scale in scales {
+        for pixels in pix_list {
             for s in curves {
-                let v = view(scale, pixels);
-                let path = sample_segment(&s, &plane(), &v, &mut SamplingBudget::default());
-                assert_eq!(path.quality, SamplingQuality::Complete, "{s:?}");
-                assert!(dense_error(&s, &plane(), &v, &path) <= 0.501, "{s:?}");
-                assert!(path.vertex_count < 1024);
+                cases.push((scale, pixels, s));
             }
         }
     }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(cases.len());
+    let p = plane();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next = &next;
+            let cases = &cases;
+            let p = &p;
+            handles.push(scope.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= cases.len() {
+                        break;
+                    }
+                    let (scale, pixels, s) = cases[i];
+                    let v = view(scale, pixels);
+                    let path = sample_segment(&s, p, &v, &mut SamplingBudget::default());
+                    assert_eq!(path.quality, SamplingQuality::Complete, "{s:?}");
+                    assert!(dense_error(&s, p, &v, &path) <= 0.501, "{s:?}");
+                    assert!(path.vertex_count < 1024);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 #[test]
@@ -383,23 +410,43 @@ fn samples_the_same_points_bit_for_bit_as_the_reference() {
         perspective(7.5),
         perspective(0.05),
     ];
-    let mut compared = 0;
-    for segment in &segments {
-        for plane in &planes {
-            for view in &views {
-                for clip in [true, false] {
-                    for (vertices, nodes) in [(200_000, 400_000), (40, 1_000), (7, 9)] {
-                        let (mut a, mut b) = (SamplingBudget::new(vertices, nodes), SamplingBudget::new(vertices, nodes));
-                        let new = sample(segment, plane, view, &mut a, clip, PIXEL_ERROR);
-                        let old = reference_sample(segment, plane, view, &mut b, clip);
-                        assert!(same_path(&new, &old), "{segment:?} on {plane:?} in {view:?}, clipped {clip}, budget {vertices}/{nodes}");
-                        assert_eq!((a.remaining_vertices, a.remaining_nodes), (b.remaining_vertices, b.remaining_nodes));
-                        compared += new.vertex_count;
+    let total_pairs = segments.len() * planes.len();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(total_pairs);
+    let compared: usize = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next = &next;
+            let segments = &segments;
+            let planes = &planes;
+            let views = &views;
+            handles.push(scope.spawn(move || {
+                let mut local = 0_usize;
+                loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= total_pairs {
+                        break;
+                    }
+                    let segment = &segments[idx / planes.len()];
+                    let plane = &planes[idx % planes.len()];
+                    for view in views {
+                        for clip in [true, false] {
+                            for (vertices, nodes) in [(200_000, 400_000), (40, 1_000), (7, 9)] {
+                                let (mut a, mut b) = (SamplingBudget::new(vertices, nodes), SamplingBudget::new(vertices, nodes));
+                                let new = sample(segment, plane, view, &mut a, clip, PIXEL_ERROR);
+                                let old = reference_sample(segment, plane, view, &mut b, clip);
+                                assert!(same_path(&new, &old), "{segment:?} on {plane:?} in {view:?}, clipped {clip}, budget {vertices}/{nodes}");
+                                assert_eq!((a.remaining_vertices, a.remaining_nodes), (b.remaining_vertices, b.remaining_nodes));
+                                local += new.vertex_count;
+                            }
+                        }
                     }
                 }
-            }
+                local
+            }));
         }
-    }
+        handles.into_iter().map(|h| h.join().unwrap()).sum()
+    });
     assert!(compared > 10_000, "the views sample in earnest: {compared} vertices");
 }
 

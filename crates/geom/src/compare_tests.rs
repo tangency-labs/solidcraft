@@ -54,6 +54,31 @@ fn the_tree_finds_the_nearest_point_as_a_search_of_every_triangle_does() {
     assert!(TriangleTree::new(&Mesh::default()).nearest(Vec3::ZERO).is_none());
 }
 
+fn parallel(n: usize, job: &(dyn Fn(usize) + Sync)) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let workers = std::thread::available_parallelism().map_or(2, |c| c.get()).min(8).min(n).max(1);
+    if workers <= 1 {
+        for i in 0..n {
+            job(i);
+        }
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    job(i);
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn a_mesh_and_its_copy_are_identical() {
     let a = cuboid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0));
@@ -72,7 +97,7 @@ fn a_box_moved_up_has_material_only_it_has_on_top_and_none_below() {
     // b is a moved 0.3 up: a slab 40 x 30 x 0.3 of each side.
     let a = cuboid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0));
     let b = cuboid(Vec3::new(0.0, 0.0, 0.3), Vec3::new(40.0, 30.0, 10.3));
-    let c = compare(&a, &b, &CompareOptions::default(), &serial);
+    let c = compare(&a, &b, &CompareOptions::default(), &parallel);
     assert_eq!(c.regions.len(), 2, "{:?}", c.regions);
     assert!((c.a_to_b.max - 0.3).abs() < 1e-9 && (c.b_to_a.max - 0.3).abs() < 1e-9);
     for r in &c.regions {
@@ -97,7 +122,7 @@ fn a_box_inside_another_is_material_only_the_outer_one_has() {
     // No surface of one is near the other's: one region, the shell between them.
     let a = cuboid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0));
     let b = cuboid(Vec3::new(5.0, 5.0, 5.0), Vec3::new(15.0, 15.0, 15.0));
-    let c = compare(&a, &b, &CompareOptions::default(), &serial);
+    let c = compare(&a, &b, &CompareOptions::default(), &parallel);
     assert_eq!(c.regions.len(), 1, "{:?}", c.regions);
     let r = &c.regions[0];
     assert_eq!(r.side, Side::OnlyInA);

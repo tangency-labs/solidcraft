@@ -21,55 +21,87 @@ fn orientation(a: Vec2, b: Vec2, c: Vec2) -> f64 {
 /// are kept, so an orientation-preserving solution always exists. Returns (failed, mirrored)
 /// over 500 edits.
 fn fan(rnd: &mut Lcg, k: usize, lo: f64, hi: f64, on: bool) -> (usize, usize) {
-    let (mut failed, mut mirrored, mut kept) = (0, 0, 0);
-    while kept < 500 {
-        let mut sk = Sketch::new();
-        let ids: Vec<usize> = (0..k)
-            .map(|i| {
-                let t = i as f64 / k as f64 * std::f64::consts::TAU;
-                let r = 30.0 + rnd.next() * 10.0;
-                sk.add_point(v(r * t.det_cos(), r * t.det_sin()), None).unwrap()
-            })
-            .collect();
-        let pos = |sk: &Sketch, i: usize| sk.points[ids[i]].pos;
-        let orient = |sk: &Sketch| (1..k - 1).map(|i| orientation(pos(sk, 0), pos(sk, i), pos(sk, i + 1))).collect::<Vec<_>>();
-        let before = orient(&sk);
-        let mut dist = std::collections::HashMap::new();
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let unit: Vec<Vec2> = (0..k)
+        .map(|i| {
+            let t = i as f64 / k as f64 * std::f64::consts::TAU;
+            v(t.det_cos(), t.det_sin())
+        })
+        .collect();
+    let mut pts = vec![Vec2::ZERO; k];
+    let mut rim = vec![0.0_f64; k];
+    let mut diag = vec![0.0_f64; k];
+    let span = hi - lo;
+    let mut cases: Vec<(Sketch, Vec<usize>, Vec<f64>)> = Vec::with_capacity(500);
+    while cases.len() < 500 {
+        for i in 0..k {
+            let r = 30.0 + rnd.next() * 10.0;
+            pts[i] = v(r * unit[i].x, r * unit[i].y);
+        }
         for i in 1..k {
             let j = (i + 1) % k;
-            dist.insert((i, j), pos(&sk, i).dist(pos(&sk, j)) * (lo + rnd.next() * (hi - lo)));
+            rim[i] = pts[i].dist(pts[j]) * (lo + rnd.next() * span);
         }
-        dist.insert((0, 1), pos(&sk, 0).dist(pos(&sk, 1)));
+        diag[1] = pts[0].dist(pts[1]);
         for i in 2..k {
-            dist.insert((0, i), pos(&sk, 0).dist(pos(&sk, i)) * (lo + rnd.next() * (hi - lo)));
+            diag[i] = pts[0].dist(pts[i]) * (lo + rnd.next() * span);
         }
-        dist.insert((0, k - 1), dist[&(k - 1, 0)]);
+        diag[k - 1] = rim[k - 1];
         let feasible = (1..k - 1).all(|i| {
-            let (a, b, c) = (dist[&(0, i)], dist[&(i, i + 1)], dist[&(0, i + 1)]);
+            let (a, b, c) = (diag[i], rim[i], diag[i + 1]);
             a + b > c * 1.02 && a + c > b * 1.02 && b + c > a * 1.02
         });
         if !feasible {
             continue;
         }
-        kept += 1;
+        let mut sk = Sketch::new();
+        let ids: Vec<usize> = pts.iter().map(|&p| sk.add_point(p, None).unwrap()).collect();
+        let before: Vec<f64> = (1..k - 1).map(|i| orientation(pts[0], pts[i], pts[i + 1])).collect();
         for &p in &ids[..2] {
             sk.add_constraint(ConstraintKind::Fix { p }, None).unwrap();
         }
         for i in 1..k {
             let j = (i + 1) % k;
-            sk.add_constraint(ConstraintKind::Distance { p: ids[i], q: ids[j], value: dist[&(i, j)] }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Distance { p: ids[i], q: ids[j], value: rim[i] }, None).unwrap();
         }
         for i in 2..k - 1 {
-            sk.add_constraint(ConstraintKind::Distance { p: ids[0], q: ids[i], value: dist[&(0, i)] }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Distance { p: ids[0], q: ids[i], value: diag[i] }, None).unwrap();
         }
-        let rep = seeded(on, || solve(&mut sk));
-        if !rep.ok() {
-            failed += 1;
-        } else if orient(&sk) != before {
-            mirrored += 1;
-        }
+        cases.push((sk, ids, before));
     }
-    (failed, mirrored)
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |w| w.get()).min(cases.len());
+    let partials: Vec<(usize, usize)> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next = &next;
+            let cases = &cases;
+            handles.push(scope.spawn(move || {
+                let (mut failed, mut mirrored) = (0, 0);
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= cases.len() {
+                        break;
+                    }
+                    let (sk_ref, ids, before) = &cases[idx];
+                    let mut sk = sk_ref.clone();
+                    let rep = seeded(on, || solve(&mut sk));
+                    if !rep.ok() {
+                        failed += 1;
+                    } else {
+                        let after: Vec<f64> =
+                            (1..k - 1).map(|i| orientation(sk.points[ids[0]].pos, sk.points[ids[i]].pos, sk.points[ids[i + 1]].pos)).collect();
+                        if after != *before {
+                            mirrored += 1;
+                        }
+                    }
+                }
+                (failed, mirrored)
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    partials.into_iter().fold((0, 0), |(fa, ma), (f, m)| (fa + f, ma + m))
 }
 
 fn fan_table(on: bool) -> Vec<(f64, f64, usize, usize, usize)> {
@@ -193,20 +225,45 @@ fn edited_linkage(rnd: &mut Lcg) -> Sketch {
 /// solves; the solve then falls back to the plain start, so the seed never loses a solution.
 #[test]
 fn edited_linkages_never_fail_where_the_plain_start_solves() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let mut rnd = Lcg(7);
+    let sketches: Vec<Sketch> = (0..500).map(|_| edited_linkage(&mut rnd)).collect();
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |w| w.get()).min(sketches.len());
+    let partials: Vec<(Vec<usize>, Vec<usize>)> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next = &next;
+            let sketches = &sketches;
+            handles.push(scope.spawn(move || {
+                let (mut lost, mut gained) = (Vec::new(), Vec::new());
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= sketches.len() {
+                        break;
+                    }
+                    let (mut a, mut b) = (sketches[i].clone(), sketches[i].clone());
+                    let on = seeded(true, || solve(&mut a)).ok();
+                    let off = seeded(false, || solve(&mut b)).ok();
+                    if off && !on {
+                        lost.push(i);
+                    }
+                    if on && !off {
+                        gained.push(i);
+                    }
+                }
+                (lost, gained)
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
     let (mut lost, mut gained) = (Vec::new(), Vec::new());
-    for i in 0..500 {
-        let sk = edited_linkage(&mut rnd);
-        let (mut a, mut b) = (sk.clone(), sk.clone());
-        let on = seeded(true, || solve(&mut a)).ok();
-        let off = seeded(false, || solve(&mut b)).ok();
-        if off && !on {
-            lost.push(i);
-        }
-        if on && !off {
-            gained.push(i);
-        }
+    for (l, g) in partials {
+        lost.extend(l);
+        gained.extend(g);
     }
+    lost.sort_unstable();
+    gained.sort_unstable();
     eprintln!("edited linkages: seeded solves {} the plain start does not ({gained:?}), loses {lost:?}", gained.len());
     assert!(lost.is_empty(), "{lost:?}");
 }

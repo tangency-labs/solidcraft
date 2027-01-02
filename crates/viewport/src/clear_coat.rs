@@ -168,6 +168,8 @@ mod tests {
     /// sample often lands below the surface and a diffuse one never does.
     #[test]
     fn surface_pdf_matches_the_lobe_sampler() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         fn radical_inverse(mut i: u32, base: u32) -> f64 {
             let (mut value, mut scale) = (0.0, 1.0 / f64::from(base));
             while i > 0 {
@@ -179,46 +181,85 @@ mod tests {
         }
         const SAMPLES: u32 = 1 << 16;
         const GRID: u32 = 384;
+
+        let samples: Vec<(f64, f64, f64, Vec3)> = (0..SAMPLES)
+            .map(|i| {
+                let component = (f64::from(i) + 0.5) / f64::from(SAMPLES);
+                let x = radical_inverse(i, 2);
+                let y = radical_inverse(i, 3);
+                let phi = 2.0 * PI * y;
+                let diffuse_l = Vec3::new(x.sqrt() * phi.cos(), x.sqrt() * phi.sin(), (1.0 - x).sqrt());
+                (component, x, y, diffuse_l)
+            })
+            .collect();
+        let grid_mu: Vec<(f64, f64)> = (0..GRID)
+            .map(|i| {
+                let mu = (f64::from(i) + 0.5) / f64::from(GRID);
+                (mu, (1.0 - mu * mu).sqrt())
+            })
+            .collect();
+        let grid_phi: Vec<(f64, f64)> = (0..GRID)
+            .map(|j| {
+                let phi = 2.0 * PI * (f64::from(j) + 0.5) / f64::from(GRID);
+                (phi.cos(), phi.sin())
+            })
+            .collect();
+
+        let mut cases = Vec::with_capacity(12);
         for metallic in [0.0, 0.5, 1.0] {
             for weight in [0.0, 1.0] {
                 for cosine in [0.2_f64, 0.6] {
-                    let surface = OpaqueSurface::new(Vec3::new(0.8, 0.5, 0.2), metallic, 0.5, 1.5)
-                        .unwrap()
-                        .with_clear_coat(ClearCoat::new(weight, 0.3, 1.5).unwrap());
-                    let v = Vec3::new((1.0 - cosine * cosine).sqrt(), 0.0, cosine);
-                    let [diffuse, _, coat] = lobe_probabilities(surface);
-                    let mut above = 0_u32;
-                    for i in 0..SAMPLES {
-                        let component = (f64::from(i) + 0.5) / f64::from(SAMPLES);
-                        let x = radical_inverse(i, 2);
-                        let phi = 2.0 * PI * radical_inverse(i, 3);
-                        let l = if component < diffuse {
-                            Vec3::new(x.sqrt() * phi.cos(), x.sqrt() * phi.sin(), (1.0 - x).sqrt())
-                        } else {
-                            let r = if component >= 1.0 - coat { 0.3_f64 } else { 0.5 };
-                            let h = crate::surface::visible_normal(v, Vec3::Z, r * r, [x, radical_inverse(i, 3)]).unwrap();
-                            h * (2.0 * v.dot(h)) - v
-                        };
-                        above += u32::from(l.z > 0.0);
-                    }
-                    let sampled = f64::from(above) / f64::from(SAMPLES);
-                    let mut integrated = 0.0;
-                    for i in 0..GRID {
-                        let mu = (f64::from(i) + 0.5) / f64::from(GRID);
-                        let r = (1.0 - mu * mu).sqrt();
-                        for j in 0..GRID {
-                            let phi = 2.0 * PI * (f64::from(j) + 0.5) / f64::from(GRID);
-                            integrated += surface_pdf(surface, Vec3::Z, v, Vec3::new(r * phi.cos(), r * phi.sin(), mu)).unwrap();
-                        }
-                    }
-                    integrated *= 2.0 * PI / f64::from(GRID * GRID);
-                    assert!(
-                        (sampled - integrated).abs() < 0.001,
-                        "metallic={metallic} coat={weight} nv={cosine}: sampled {sampled}, density integrates to {integrated}"
-                    );
+                    cases.push((metallic, weight, cosine));
                 }
             }
         }
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(cases.len().max(1));
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let cases = &cases;
+                let samples = &samples;
+                let grid_mu = &grid_mu;
+                let grid_phi = &grid_phi;
+                let next = &next;
+                scope.spawn(move || {
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(metallic, weight, cosine)) = cases.get(idx) else {
+                            break;
+                        };
+                        let surface = OpaqueSurface::new(Vec3::new(0.8, 0.5, 0.2), metallic, 0.5, 1.5)
+                            .unwrap()
+                            .with_clear_coat(ClearCoat::new(weight, 0.3, 1.5).unwrap());
+                        let v = Vec3::new((1.0 - cosine * cosine).sqrt(), 0.0, cosine);
+                        let [diffuse, _, coat] = lobe_probabilities(surface);
+                        let mut above = 0_u32;
+                        for &(component, x, y, diffuse_l) in samples {
+                            let l = if component < diffuse {
+                                diffuse_l
+                            } else {
+                                let r = if component >= 1.0 - coat { 0.3_f64 } else { 0.5 };
+                                let h = crate::surface::visible_normal(v, Vec3::Z, r * r, [x, y]).unwrap();
+                                h * (2.0 * v.dot(h)) - v
+                            };
+                            above += u32::from(l.z > 0.0);
+                        }
+                        let sampled = f64::from(above) / f64::from(SAMPLES);
+                        let mut integrated = 0.0;
+                        for &(mu, r) in grid_mu {
+                            for &(cos_phi, sin_phi) in grid_phi {
+                                integrated += surface_pdf(surface, Vec3::Z, v, Vec3::new(r * cos_phi, r * sin_phi, mu)).unwrap();
+                            }
+                        }
+                        integrated *= 2.0 * PI / f64::from(GRID * GRID);
+                        assert!(
+                            (sampled - integrated).abs() < 0.001,
+                            "metallic={metallic} coat={weight} nv={cosine}: sampled {sampled}, density integrates to {integrated}"
+                        );
+                    }
+                });
+            }
+        });
     }
 
     #[test]
@@ -246,85 +287,148 @@ mod tests {
     }
     #[test]
     fn layered_white_furnace_and_pdf_quadrature() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         // Deterministic quadrature resolves these lobes; it is not a proof for
         // arbitrary roughness. Narrow coat lobes have separate GPU oracle checks.
+        let grid_mu: Vec<(f64, f64)> = (0..256)
+            .map(|i| {
+                let mu = (f64::from(i) + 0.5) / 256.0;
+                (mu, (1.0 - mu * mu).sqrt())
+            })
+            .collect();
+        let grid_phi: Vec<(f64, f64)> = (0..256)
+            .map(|j| {
+                let phi = 2.0 * PI * (f64::from(j) + 0.5) / 256.0;
+                (phi.cos(), phi.sin())
+            })
+            .collect();
+        let mut cases = Vec::with_capacity(12);
         for roughness in [0.25, 0.5, 1.0] {
             for metallic in [0.0, 1.0] {
                 for cosine in [0.2_f64, 1.0] {
-                    let s = OpaqueSurface::new(Vec3::new(1.0, 1.0, 1.0), metallic, 0.5, 1.5)
-                        .unwrap()
-                        .with_clear_coat(ClearCoat::new(1.0, roughness, 1.5).unwrap());
-                    let v = Vec3::new((1.0 - cosine * cosine).sqrt(), 0.0, cosine);
-                    let mut energy = 0.0;
-                    let mut probability = 0.0;
-                    for i in 0..256 {
-                        let mu = (f64::from(i) + 0.5) / 256.0;
-                        let r = (1.0 - mu * mu).sqrt();
-                        for j in 0..256 {
-                            let phi = 2.0 * PI * (f64::from(j) + 0.5) / 256.0;
-                            let l = Vec3::new(r * phi.cos(), r * phi.sin(), mu);
-                            energy += s.brdf(Vec3::Z, v, l).unwrap().x * mu;
-                            probability += surface_pdf(s, Vec3::Z, v, l).unwrap();
-                        }
-                    }
-                    energy *= 2.0 * PI / 65536.0;
-                    probability *= 2.0 * PI / 65536.0;
-                    assert!(energy <= 1.025, "roughness={roughness} metal={metallic} cosine={cosine} energy={energy}");
-                    assert!((0.2..=1.005).contains(&probability), "{probability}");
+                    cases.push((roughness, metallic, cosine));
                 }
             }
         }
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(cases.len().max(1));
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let cases = &cases;
+                let grid_mu = &grid_mu;
+                let grid_phi = &grid_phi;
+                let next = &next;
+                scope.spawn(move || {
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(roughness, metallic, cosine)) = cases.get(idx) else {
+                            break;
+                        };
+                        let s = OpaqueSurface::new(Vec3::new(1.0, 1.0, 1.0), metallic, 0.5, 1.5)
+                            .unwrap()
+                            .with_clear_coat(ClearCoat::new(1.0, roughness, 1.5).unwrap());
+                        let v = Vec3::new((1.0 - cosine * cosine).sqrt(), 0.0, cosine);
+                        let mut energy = 0.0;
+                        let mut probability = 0.0;
+                        for &(mu, r) in grid_mu {
+                            for &(cos_phi, sin_phi) in grid_phi {
+                                let l = Vec3::new(r * cos_phi, r * sin_phi, mu);
+                                energy += s.brdf(Vec3::Z, v, l).unwrap().x * mu;
+                                probability += surface_pdf(s, Vec3::Z, v, l).unwrap();
+                            }
+                        }
+                        energy *= 2.0 * PI / 65536.0;
+                        probability *= 2.0 * PI / 65536.0;
+                        assert!(energy <= 1.025, "roughness={roughness} metal={metallic} cosine={cosine} energy={energy}");
+                        assert!((0.2..=1.005).contains(&probability), "{probability}");
+                    }
+                });
+            }
+        });
     }
 
     #[test]
     fn conservative_bound_and_layer_furnace_include_shiny_bases_and_grazing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         const COUNT: u32 = 4096;
-        let mut maximum = 0.0_f64;
+        let samples: Vec<(f64, f64, Vec3)> = (0..COUNT)
+            .map(|i| {
+                let x = (f64::from(i) + 0.5) / f64::from(COUNT);
+                let phi = 2.0 * PI * f64::from(i.reverse_bits()) / 4294967296.0;
+                let diffuse_l = Vec3::new(x.sqrt() * phi.cos(), x.sqrt() * phi.sin(), (1.0 - x).sqrt());
+                (x, phi / (2.0 * PI), diffuse_l)
+            })
+            .collect();
+
+        let mut cases = Vec::with_capacity(432);
         for base_roughness in [0.045, 0.12, 0.5, 1.0] {
             for coat_roughness in [0.12, 0.5, 1.0] {
                 for weight in [0.25, 1.0] {
                     for ior in [1.0, 1.5, 3.0] {
                         for cosine in [0.02_f64, 0.2, 1.0] {
                             for metallic in [0.0, 1.0] {
-                                let coat = ClearCoat::new(weight, coat_roughness, ior).unwrap();
-                                let surface =
-                                    OpaqueSurface::new(Vec3::new(1.0, 1.0, 1.0), metallic, base_roughness, 1.5).unwrap().with_clear_coat(coat);
-                                let v = Vec3::new((1.0 - cosine * cosine).sqrt(), 0.0, cosine);
-                                let mut energy = 0.0;
-                                // Integrate each proposal with its mixture probability.
-                                // Visible-normal quadrature resolves sharp lobes, unlike
-                                // a uniform hemisphere grid at roughness 0.045.
-                                for (component, probability) in lobe_probabilities(surface).into_iter().enumerate() {
-                                    for i in 0..COUNT {
-                                        let x = (f64::from(i) + 0.5) / f64::from(COUNT);
-                                        let phi = 2.0 * PI * f64::from(i.reverse_bits()) / 4294967296.0;
-                                        let l = if component == 0 {
-                                            Vec3::new(x.sqrt() * phi.cos(), x.sqrt() * phi.sin(), (1.0 - x).sqrt())
-                                        } else {
-                                            let r = if component == 1 { base_roughness } else { coat_roughness };
-                                            let h = crate::surface::visible_normal(v, Vec3::Z, r * r, [x, phi / (2.0 * PI)]).unwrap();
-                                            h * (2.0 * v.dot(h)) - v
-                                        };
-                                        if l.z <= 0.0 {
-                                            continue;
-                                        }
-                                        let h = unit_direction(v + l).unwrap();
-                                        assert!(coat.fresnel(v.dot(h).clamp(0.0, 1.0)) <= coat.energy_bound(cosine) + 1e-12);
-                                        let pdf = surface_pdf(surface, Vec3::Z, v, l).unwrap();
-                                        energy += probability * surface.brdf(Vec3::Z, v, l).unwrap().x * l.z / pdf / f64::from(COUNT);
-                                    }
-                                }
-                                maximum = maximum.max(energy);
-                                assert!(
-                                    energy.is_finite() && energy <= 1.003,
-                                    "base={base_roughness}, coat={coat_roughness}, w={weight}, ior={ior}, nv={cosine}, m={metallic}: {energy}"
-                                );
+                                cases.push((base_roughness, coat_roughness, weight, ior, cosine, metallic));
                             }
                         }
                     }
                 }
             }
         }
+
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(cases.len().max(1));
+        let next = AtomicUsize::new(0);
+        let maximum = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let cases = &cases;
+                    let samples = &samples;
+                    let next = &next;
+                    scope.spawn(move || {
+                        let mut local_max = 0.0_f64;
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&(base_roughness, coat_roughness, weight, ior, cosine, metallic)) = cases.get(idx) else {
+                                break;
+                            };
+                            let coat = ClearCoat::new(weight, coat_roughness, ior).unwrap();
+                            let surface = OpaqueSurface::new(Vec3::new(1.0, 1.0, 1.0), metallic, base_roughness, 1.5).unwrap().with_clear_coat(coat);
+                            let v = Vec3::new((1.0 - cosine * cosine).sqrt(), 0.0, cosine);
+                            let mut energy = 0.0;
+                            // Integrate each proposal with its mixture probability.
+                            // Visible-normal quadrature resolves sharp lobes, unlike
+                            // a uniform hemisphere grid at roughness 0.045.
+                            for (component, probability) in lobe_probabilities(surface).into_iter().enumerate() {
+                                for &(x, u1, diffuse_l) in samples {
+                                    let l = if component == 0 {
+                                        diffuse_l
+                                    } else {
+                                        let r = if component == 1 { base_roughness } else { coat_roughness };
+                                        let h = crate::surface::visible_normal(v, Vec3::Z, r * r, [x, u1]).unwrap();
+                                        h * (2.0 * v.dot(h)) - v
+                                    };
+                                    if l.z <= 0.0 {
+                                        continue;
+                                    }
+                                    let h = unit_direction(v + l).unwrap();
+                                    assert!(coat.fresnel(v.dot(h).clamp(0.0, 1.0)) <= coat.energy_bound(cosine) + 1e-12);
+                                    let pdf = surface_pdf(surface, Vec3::Z, v, l).unwrap();
+                                    energy += probability * surface.brdf(Vec3::Z, v, l).unwrap().x * l.z / pdf / f64::from(COUNT);
+                                }
+                            }
+                            local_max = local_max.max(energy);
+                            assert!(
+                                energy.is_finite() && energy <= 1.003,
+                                "base={base_roughness}, coat={coat_roughness}, w={weight}, ior={ior}, nv={cosine}, m={metallic}: {energy}"
+                            );
+                        }
+                        local_max
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).fold(0.0_f64, f64::max)
+        });
         eprintln!("maximum conservative layered furnace reflectance: {maximum}");
         for cosine in [0.0, 1e-300, 1e-20, 0.02, 1.0] {
             let bound = ClearCoat::new(1.0, 0.12, 1.5).unwrap().energy_bound(cosine);

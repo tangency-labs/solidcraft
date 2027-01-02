@@ -248,24 +248,44 @@ fn bracket(rng: &mut Lcg, datum: Datum, scale: f64) -> Option<Case> {
 /// floats), every other dimension scaled by `lo..hi`; only cases where every fan triangle stays
 /// feasible.
 fn fan(rng: &mut Lcg, k: usize, lo: f64, hi: f64, anchored: bool) -> Option<Case> {
-    let pts: Vec<Vec2> = (0..k)
+    let unit: Vec<Vec2> = (0..k)
         .map(|i| {
             let t = i as f64 / k as f64 * std::f64::consts::TAU;
-            let r = rng.range(30.0, 40.0);
-            Vec2::new(r * t.det_cos(), r * t.det_sin())
+            Vec2::new(t.det_cos(), t.det_sin())
         })
         .collect();
-    let mut dist = std::collections::HashMap::new();
+    let mut pts = vec![Vec2::ZERO; k];
+    let mut rim = vec![0.0_f64; k];
+    let mut diag = vec![0.0_f64; k];
+    fan_draw(rng, k, lo, hi, anchored, &unit, &mut pts, &mut rim, &mut diag)
+}
+
+fn fan_draw(
+    rng: &mut Lcg,
+    k: usize,
+    lo: f64,
+    hi: f64,
+    anchored: bool,
+    unit: &[Vec2],
+    pts: &mut [Vec2],
+    rim: &mut [f64],
+    diag: &mut [f64],
+) -> Option<Case> {
+    for i in 0..k {
+        let r = rng.range(30.0, 40.0);
+        pts[i] = Vec2::new(r * unit[i].x, r * unit[i].y);
+    }
     for i in 1..k {
-        dist.insert((i, (i + 1) % k), pts[i].dist(pts[(i + 1) % k]) * rng.range(lo, hi));
+        let j = (i + 1) % k;
+        rim[i] = pts[i].dist(pts[j]) * rng.range(lo, hi);
     }
     for i in 2..k - 1 {
-        dist.insert((0, i), pts[0].dist(pts[i]) * rng.range(lo, hi));
+        diag[i] = pts[0].dist(pts[i]) * rng.range(lo, hi);
     }
-    dist.insert((0, 1), pts[0].dist(pts[1]));
-    dist.insert((0, k - 1), dist[&(k - 1, 0)]);
+    diag[1] = pts[0].dist(pts[1]);
+    diag[k - 1] = rim[k - 1];
     let feasible = (1..k - 1).all(|i| {
-        let (a, b, c) = (dist[&(0, i)], dist[&(i, i + 1)], dist[&(0, i + 1)]);
+        let (a, b, c) = (diag[i], rim[i], diag[i + 1]);
         a + b > c * 1.02 && a + c > b * 1.02 && b + c > a * 1.02
     });
     if !feasible {
@@ -279,17 +299,41 @@ fn fan(rng: &mut Lcg, k: usize, lo: f64, hi: f64, anchored: bool) -> Option<Case
             sk.add_constraint(ConstraintKind::Fix { p }, None).ok()?;
         }
     } else {
-        sk.add_constraint(ConstraintKind::Distance { p: ids[0], q: ids[1], value: dist[&(0, 1)] }, None).ok()?;
+        sk.add_constraint(ConstraintKind::Distance { p: ids[0], q: ids[1], value: diag[1] }, None).ok()?;
     }
     for i in 1..k {
         let j = (i + 1) % k;
-        sk.add_constraint(ConstraintKind::Distance { p: ids[i], q: ids[j], value: dist[&(i, j)] }, None).ok()?;
+        sk.add_constraint(ConstraintKind::Distance { p: ids[i], q: ids[j], value: rim[i] }, None).ok()?;
     }
     for i in 2..k - 1 {
-        sk.add_constraint(ConstraintKind::Distance { p: ids[0], q: ids[i], value: dist[&(0, i)] }, None).ok()?;
+        sk.add_constraint(ConstraintKind::Distance { p: ids[0], q: ids[i], value: diag[i] }, None).ok()?;
     }
     let checks = (1..k - 1).map(|i| Check::Turn(ids[0], ids[i], ids[i + 1])).collect();
     Some(Case { sk, target: None, checks, size: 40.0 })
+}
+
+fn sample_fans(rng: &mut Lcg, count: usize, k: usize, lo: f64, hi: f64, anchored: bool) -> Vec<Case> {
+    let unit: Vec<Vec2> = (0..k)
+        .map(|i| {
+            let t = i as f64 / k as f64 * std::f64::consts::TAU;
+            Vec2::new(t.det_cos(), t.det_sin())
+        })
+        .collect();
+    let mut pts = vec![Vec2::ZERO; k];
+    let mut rim = vec![0.0_f64; k];
+    let mut diag = vec![0.0_f64; k];
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut found = None;
+        for _ in 0..2_000_000 {
+            if let Some(c) = fan_draw(rng, k, lo, hi, anchored, &unit, &mut pts, &mut rim, &mut diag) {
+                found = Some(c);
+                break;
+            }
+        }
+        out.push(found.expect("no feasible case in 2000000 draws"));
+    }
+    out
 }
 
 /// Two triangles joined by three links (triconnected, Owen §3.3.1 step 4): base 0 fixed,
@@ -498,32 +542,79 @@ fn bracket_family_is_solved_exactly_by_solve() {
 
 #[test]
 fn fan_family_is_solved_exactly_by_solve() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let mut rng = Lcg(5);
+    let mut all_cases: Vec<(usize, Case)> = Vec::new();
     for k in [6, 8, 12] {
-        for _ in 0..60 {
-            let mut case = sample(&mut rng, &mut |r| fan(r, k, 0.5, 2.5, true));
-            let before = signature(&case.checks, &current(&case.sk));
-            let rep = solve(&mut case.sk);
-            assert!(rep.ok() && rep.iterations == 0, "{k}-gon: {rep:?}");
-            assert_eq!(signature(&case.checks, &current(&case.sk)), before, "{k}-gon mirrored");
+        for case in sample_fans(&mut rng, 60, k, 0.5, 2.5, true) {
+            all_cases.push((k, case));
         }
     }
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |w| w.get()).min(all_cases.len());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next = &next;
+            let all_cases = &all_cases;
+            handles.push(scope.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= all_cases.len() {
+                        break;
+                    }
+                    let (k, case) = &all_cases[i];
+                    let mut sk = case.sk.clone();
+                    let before = signature(&case.checks, &current(&sk));
+                    let rep = solve(&mut sk);
+                    assert!(rep.ok() && rep.iterations == 0, "{k}-gon: {rep:?}");
+                    assert_eq!(signature(&case.checks, &current(&sk)), before, "{k}-gon mirrored");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 #[test]
 fn fan_family_keeps_every_triangle() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let mut rng = Lcg(99);
+    let mut all_cases: Vec<(usize, Case)> = Vec::new();
     for k in [4, 6, 8, 12] {
-        for _ in 0..60 {
-            let case = sample(&mut rng, &mut |r| fan(r, k, 0.5, 2.5, true));
-            let d = decompose_from(&case.sk, &known(&case.sk), &current(&case.sk));
-            assert!(d.pos.iter().all(Option::is_some), "{k}-gon: every point placed");
-            let mut s = seeded(&case.sk, &d);
-            let rep = solve(&mut s);
-            assert!(rep.ok() && rep.iterations == 0, "{k}-gon: {rep:?}");
-            assert_eq!(signature(&case.checks, &current(&s)), signature(&case.checks, &current(&case.sk)), "{k}-gon mirrored");
+        for case in sample_fans(&mut rng, 60, k, 0.5, 2.5, true) {
+            all_cases.push((k, case));
         }
     }
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |w| w.get()).min(all_cases.len());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next = &next;
+            let all_cases = &all_cases;
+            handles.push(scope.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= all_cases.len() {
+                        break;
+                    }
+                    let (k, case) = &all_cases[i];
+                    let d = decompose_from(&case.sk, &known(&case.sk), &current(&case.sk));
+                    assert!(d.pos.iter().all(Option::is_some), "{k}-gon: every point placed");
+                    let mut s = seeded(&case.sk, &d);
+                    let rep = solve(&mut s);
+                    assert!(rep.ok() && rep.iterations == 0, "{k}-gon: {rep:?}");
+                    assert_eq!(signature(&case.checks, &current(&s)), signature(&case.checks, &current(&case.sk)), "{k}-gon mirrored");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// Mean position of the points.
@@ -537,26 +628,48 @@ fn centroid(pos: &[Vec2]) -> Vec2 {
 /// of freedom) and the polygon moves no more than the solver alone would move it.
 #[test]
 fn floating_fan_family_keeps_every_triangle() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let mut rng = Lcg(31);
-    let mut lm_mirrored = 0;
+    let mut all_cases: Vec<(usize, Case)> = Vec::new();
     for k in [4, 6, 8, 12] {
-        for _ in 0..60 {
-            let case = sample(&mut rng, &mut |r| fan(r, k, 0.5, 2.5, false));
-            let start = current(&case.sk);
-            let before = signature(&case.checks, &start);
-            let mut lm = case.sk.clone();
-            let lm_rep = lm_alone(&mut lm);
-            lm_mirrored += usize::from(lm_rep.ok() && signature(&case.checks, &current(&lm)) != before);
-            let mut s = case.sk.clone();
-            let rep = solve(&mut s);
-            assert!(rep.ok() && rep.dof == 3 && rep.iterations == 0, "{k}-gon: {rep:?}");
-            assert_eq!(signature(&case.checks, &current(&s)), before, "{k}-gon mirrored");
-            if lm_rep.ok() {
-                let (shift, lm_shift) = (centroid(&current(&s)).dist(centroid(&start)), centroid(&current(&lm)).dist(centroid(&start)));
-                assert!(shift <= lm_shift + 1e-6, "{k}-gon: centroid moved {shift}, the solver alone {lm_shift}");
-            }
+        for case in sample_fans(&mut rng, 60, k, 0.5, 2.5, false) {
+            all_cases.push((k, case));
         }
     }
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |w| w.get()).min(all_cases.len());
+    let lm_mirrored: usize = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next = &next;
+            let all_cases = &all_cases;
+            handles.push(scope.spawn(move || {
+                let mut local_mirrored = 0;
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= all_cases.len() {
+                        break;
+                    }
+                    let (k, case) = &all_cases[i];
+                    let start = current(&case.sk);
+                    let before = signature(&case.checks, &start);
+                    let mut lm = case.sk.clone();
+                    let lm_rep = lm_alone(&mut lm);
+                    local_mirrored += usize::from(lm_rep.ok() && signature(&case.checks, &current(&lm)) != before);
+                    let mut s = case.sk.clone();
+                    let rep = solve(&mut s);
+                    assert!(rep.ok() && rep.dof == 3 && rep.iterations == 0, "{k}-gon: {rep:?}");
+                    assert_eq!(signature(&case.checks, &current(&s)), before, "{k}-gon mirrored");
+                    if lm_rep.ok() {
+                        let (shift, lm_shift) = (centroid(&current(&s)).dist(centroid(&start)), centroid(&current(&lm)).dist(centroid(&start)));
+                        assert!(shift <= lm_shift + 1e-6, "{k}-gon: centroid moved {shift}, the solver alone {lm_shift}");
+                    }
+                }
+                local_mirrored
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).sum()
+    });
     eprintln!("floating fans, solver alone: {lm_mirrored}/240 mirrored");
 }
 
@@ -730,21 +843,29 @@ fn a_drag_frame_decomposes_within_its_budget() {
         strip.push((p, at));
     }
     let reading = crate::loci::read(&sk, &|i| sk.points.get(i).map(|p| p.pos), &crate::solver::points_on_curves(&sk), &crate::loci::radii(&sk));
-    let work = |limit: usize| Decomposition::new(&reading, &known(&sk), true, limit).work().0;
-    let (frame, full) = (work(FRAME_WORK), work(MAX_WORK));
+    let given = known(&sk);
+    let (frame, full, solved) = std::thread::scope(|scope| {
+        let reading = &reading;
+        let given = &given;
+        let sk = &sk;
+        let h_frame = scope.spawn(move || Decomposition::new(reading, given, true, FRAME_WORK).work().0);
+        let h_full = scope.spawn(move || Decomposition::new(reading, given, true, MAX_WORK).work().0);
+        let hold = crate::Hold::default();
+        let solved =
+            switch::without_differential(|| crate::solve_with(&mut sk.clone(), &hold, None, crate::Analysis::StatusOnly, Some(&mut Budget::frame())))
+                .ok();
+        (h_frame.join().unwrap(), h_full.join().unwrap(), solved)
+    });
     assert!(frame > FRAME_WORK / 2 && frame <= FRAME_WORK + FRAME_WORK / 100, "frame work {frame}");
     assert!(full > 10 * FRAME_WORK, "full work {full}");
-    let hold = crate::Hold::default();
-    assert!(
-        switch::without_differential(|| crate::solve_with(&mut sk.clone(), &hold, None, crate::Analysis::StatusOnly, Some(&mut Budget::frame())))
-            .ok()
-    );
+    assert!(solved);
 }
 
 /// Wherever the budget runs out, the merge search stops within one point's scan of it: a
 /// rigid triangle grows from a hub with thousands of relations, each one a candidate.
 #[test]
 fn growth_stops_at_the_budget() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let mut sk = Sketch::new();
     let h = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
     let a = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
@@ -766,12 +887,34 @@ fn growth_stops_at_the_budget() {
     assert!(total > 2 * n, "work {total}");
     // One point's scan: the hub's relations, and what its candidates cost.
     let scan = n + 16;
-    let worst = (1..total).step_by((total / 60).max(1)).map(|limit| {
-        let mut g = Graph::build(&reading, &none, limit).unwrap();
-        g.reduce();
-        g.work.saturating_sub(limit)
+    let mut limits: Vec<usize> = (1..total).step_by((total / 60).max(1)).collect();
+    limits.reverse();
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |w| w.get()).min(limits.len().max(1));
+    let worst: usize = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next = &next;
+            let limits = &limits;
+            let reading = &reading;
+            handles.push(scope.spawn(move || {
+                let mut local_worst = 0usize;
+                let none = |_: usize| None;
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= limits.len() {
+                        break;
+                    }
+                    let limit = limits[i];
+                    let mut g = Graph::build(reading, &none, limit).unwrap();
+                    g.reduce();
+                    local_worst = local_worst.max(g.work.saturating_sub(limit));
+                }
+                local_worst
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).max().unwrap_or(0)
     });
-    let worst = worst.max().unwrap_or(0);
     assert!(worst <= scan, "overshoot {worst} past the budget");
 }
 

@@ -444,8 +444,10 @@ fn kit_prefs_ids_are_in_ui_text_for_english() {
                 walk(&path, ids, files);
             } else if path.extension().is_some_and(|x| x == "rs") && !path.to_string_lossy().ends_with("_tests.rs") {
                 let source = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-                let file = syn::parse_file(&source).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-                ids.visit_file(&file);
+                if source.contains("prefs.") || source.contains('\\') {
+                    let file = syn::parse_file(&source).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                    ids.visit_file(&file);
+                }
                 *files += 1;
             }
         }

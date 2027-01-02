@@ -2362,70 +2362,99 @@ fn every_element_has_geometry_and_stays_in_its_allocation_in_both_themes() {
 /// `context()`.
 #[cfg(any(test, feature = "test-support"))]
 pub fn check_elements(elements: &[Element], context: fn() -> egui::Context) {
-    let previous = solidcraft_theme::is_dark();
-    for dark in [false, true] {
+    let run_case = |dark: bool, element: &Element| {
         solidcraft_theme::set_dark(dark);
-        for element in elements {
-            let name = element.name;
-            let ctx = context();
-            ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
-            for pass in 0..3 {
-                let events = if element.name.starts_with("checkbox_hovered") && pass > 0 {
-                    vec![egui::Event::PointerMoved(solidcraft_ui_registry::rect_of("gallery:allocation").expect("hover allocation").center())]
-                } else if element.name == "table_selection" && pass > 0 {
-                    vec![egui::Event::PointerMoved(solidcraft_ui_registry::rect_of("dialog:table:selection:Depth").expect("hover row").center())]
-                } else {
-                    vec![]
-                };
-                solidcraft_ui_registry::clear_handles();
-                let mut allocation = egui::Rect::NOTHING;
-                let mut published = ("", None);
-                let mut output = ctx.run_ui(
-                    egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 600.0))),
-                        events,
-                        ..Default::default()
-                    },
-                    |ui| {
-                        ui.set_width(320.0);
-                        allocation = ui
-                            .scope(|ui| {
-                                scope(ui, |ui| {
-                                    published = example(ui, element);
-                                })
+        let name = element.name;
+        let ctx = context();
+        ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+        for pass in 0..3 {
+            let events = if element.name.starts_with("checkbox_hovered") && pass > 0 {
+                vec![egui::Event::PointerMoved(solidcraft_ui_registry::rect_of("gallery:allocation").expect("hover allocation").center())]
+            } else if element.name == "table_selection" && pass > 0 {
+                vec![egui::Event::PointerMoved(solidcraft_ui_registry::rect_of("dialog:table:selection:Depth").expect("hover row").center())]
+            } else {
+                vec![]
+            };
+            solidcraft_ui_registry::clear_handles();
+            let mut allocation = egui::Rect::NOTHING;
+            let mut published = ("", None);
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 600.0))), events, ..Default::default() },
+                |ui| {
+                    ui.set_width(320.0);
+                    allocation = ui
+                        .scope(|ui| {
+                            scope(ui, |ui| {
+                                published = example(ui, element);
                             })
-                            .response
-                            .rect;
-                    },
+                        })
+                        .response
+                        .rect;
+                },
+            );
+            output.textures_delta.clear();
+            let rect = solidcraft_ui_registry::rect_of(published.0).unwrap_or_else(|| panic!("{name}: missing {}", published.0));
+            assert!(rect.is_finite() && rect.is_positive(), "{name}: {rect:?}");
+            assert!(allocation.expand(1.0).contains_rect(rect), "{name}: {rect:?} outside {allocation:?}");
+            if let Some(handle) = published.1 {
+                assert!(
+                    rect.contains(solidcraft_ui_registry::handle_at(handle).unwrap_or_else(|| panic!("{name}: missing {handle}"))),
+                    "{name}: handle outside {rect:?}"
                 );
-                output.textures_delta.clear();
-                let rect = solidcraft_ui_registry::rect_of(published.0).unwrap_or_else(|| panic!("{name}: missing {}", published.0));
-                assert!(rect.is_finite() && rect.is_positive(), "{name}: {rect:?}");
-                assert!(allocation.expand(1.0).contains_rect(rect), "{name}: {rect:?} outside {allocation:?}");
-                if let Some(handle) = published.1 {
-                    assert!(
-                        rect.contains(solidcraft_ui_registry::handle_at(handle).unwrap_or_else(|| panic!("{name}: missing {handle}"))),
-                        "{name}: handle outside {rect:?}"
-                    );
+            }
+            if published.0.starts_with("dialog:row:") {
+                let expected_height = if name == "sized_row" { row_height() * 2.0 } else { Tokens::get().control_height };
+                assert_eq!(rect.height(), expected_height, "{name}");
+            }
+            for shape in output.shapes {
+                // Native icon-only buttons keep an empty text shape. It has no vertices;
+                // its sentinel bounds do not describe any painted pixels.
+                if matches!(&shape.shape, egui::Shape::Text(text) if text.galley.num_vertices == 0) {
+                    continue;
                 }
-                if published.0.starts_with("dialog:row:") {
-                    let expected_height = if name == "sized_row" { row_height() * 2.0 } else { Tokens::get().control_height };
-                    assert_eq!(rect.height(), expected_height, "{name}");
-                }
-                for shape in output.shapes {
-                    // Native icon-only buttons keep an empty text shape. It has no vertices;
-                    // its sentinel bounds do not describe any painted pixels.
-                    if matches!(&shape.shape, egui::Shape::Text(text) if text.galley.num_vertices == 0) {
-                        continue;
-                    }
-                    let painted = shape.shape.visual_bounding_rect().intersect(shape.clip_rect);
-                    if painted.is_positive() {
-                        assert!(allocation.expand(1.0).contains_rect(painted), "{name}: paint {painted:?} outside {allocation:?}: {:?}", shape.shape);
-                    }
+                let painted = shape.shape.visual_bounding_rect().intersect(shape.clip_rect);
+                if painted.is_positive() {
+                    assert!(allocation.expand(1.0).contains_rect(painted), "{name}: paint {painted:?} outside {allocation:?}: {:?}", shape.shape);
                 }
             }
         }
+    };
+
+    let cases: Vec<(bool, &Element)> = [false, true].into_iter().flat_map(|dark| elements.iter().map(move |e| (dark, e))).collect();
+    let Some((&last_case, parallel_cases)) = cases.split_last() else { return };
+    let workers = std::env::var("RUST_TEST_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
+        .min(parallel_cases.len())
+        .clamp(1, 8);
+    let previous = solidcraft_theme::is_dark();
+    if workers <= 1 || parallel_cases.is_empty() {
+        for &(dark, element) in parallel_cases {
+            run_case(dark, element);
+        }
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope_guard| {
+            for _ in 0..workers {
+                let next = &next;
+                let run_case = &run_case;
+                scope_guard.spawn(move || {
+                    let worker_previous = solidcraft_theme::is_dark();
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&(dark, element)) = parallel_cases.get(idx) else { break };
+                        run_case(dark, element);
+                    }
+                    solidcraft_theme::set_dark(worker_previous);
+                });
+            }
+        });
     }
+    // Run the final case on the caller thread so callers inspecting the thread-local
+    // UI registry after `check_elements` see the same published handles/rects as before.
+    run_case(last_case.0, last_case.1);
     solidcraft_theme::set_dark(previous);
 }
 
@@ -2837,36 +2866,44 @@ fn compact_buttons_centre_glyph_ink_not_the_metrics_box() {
 fn material_widgets_board_in_both_themes() {
     use super::test_support::{raster, textures_update};
     use std::collections::HashMap;
-    let previous = solidcraft_theme::is_dark();
-    for dark in [false, true] {
-        solidcraft_theme::set_dark(dark);
-        let ctx = super::test_support::context();
-        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 240.0));
-        let mut textures = HashMap::new();
-        let mut image = None;
-        for _ in 0..3 {
-            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
-                ui.set_width(320.0);
-                ui.painter().rect_filled(bounds, 0.0, Tokens::get().panel);
-                scope(ui, |ui| {
-                    for name in ["sphere_thumbnail", "look_chain", "look_chain_empty"] {
-                        example(ui, ELEMENTS.iter().find(|e| e.name == name).unwrap());
-                        ui.add_space(Tokens::get().space_12);
+    std::thread::scope(|s| {
+        for dark in [false, true] {
+            s.spawn(move || {
+                let previous = solidcraft_theme::is_dark();
+                solidcraft_theme::set_dark(dark);
+                let ctx = super::test_support::context();
+                let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 240.0));
+                let mut textures = HashMap::new();
+                let mut image = None;
+                for pass in 0..3 {
+                    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+                        ui.set_width(320.0);
+                        ui.painter().rect_filled(bounds, 0.0, Tokens::get().panel);
+                        scope(ui, |ui| {
+                            for name in ["sphere_thumbnail", "look_chain", "look_chain_empty"] {
+                                example(ui, ELEMENTS.iter().find(|e| e.name == name).unwrap());
+                                ui.add_space(Tokens::get().space_12);
+                            }
+                        });
+                    });
+                    textures_update(&mut textures, &output.textures_delta);
+                    output.textures_delta.clear();
+                    if pass == 2 {
+                        image = Some(raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures));
                     }
-                });
+                }
+                let image = image.unwrap();
+                assert!(image.pixels().any(|p| p.0[3] != 0));
+                if let Some(dir) = std::env::var_os("SOLIDCRAFT_MATERIAL_WIDGET_EVIDENCE") {
+                    std::fs::create_dir_all(&dir).unwrap();
+                    image
+                        .save(std::path::Path::new(&dir).join(if dark { "material-widgets-dark.png" } else { "material-widgets-light.png" }))
+                        .unwrap();
+                }
+                solidcraft_theme::set_dark(previous);
             });
-            textures_update(&mut textures, &output.textures_delta);
-            output.textures_delta.clear();
-            image = Some(raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures));
         }
-        let image = image.unwrap();
-        assert!(image.pixels().any(|p| p.0[3] != 0));
-        if let Some(dir) = std::env::var_os("SOLIDCRAFT_MATERIAL_WIDGET_EVIDENCE") {
-            std::fs::create_dir_all(&dir).unwrap();
-            image.save(std::path::Path::new(&dir).join(if dark { "material-widgets-dark.png" } else { "material-widgets-light.png" })).unwrap();
-        }
-    }
-    solidcraft_theme::set_dark(previous);
+    });
 }
 
 #[test]
@@ -3055,51 +3092,68 @@ fn help_icon_opens_its_text_on_a_click_or_a_key() {
 fn preference_widgets_and_figures_board_in_both_themes() {
     use super::test_support::{raster, textures_update};
     use std::collections::HashMap;
-    let previous = solidcraft_theme::is_dark();
+    const WIDGET_NAMES: &[&str] = &["picture_card", "toggle_tile", "preset_card", "help_icon", "theme_browser", "preference_theme_thumbnails"];
+    const FIGURE_NAMES: &[&str] = &["preference_figures"];
+    let mut cases = Vec::with_capacity(8);
     for dark in [false, true] {
-        solidcraft_theme::set_dark(dark);
-        for (board, names) in [
-            ("widgets", &["picture_card", "toggle_tile", "preset_card", "help_icon", "theme_browser", "preference_theme_thumbnails"][..]),
-            ("figures", &["preference_figures"][..]),
-        ] {
+        for (board, names) in [("widgets", WIDGET_NAMES), ("figures", FIGURE_NAMES)] {
             for scale in [1.0_f32, 2.0] {
-                let ctx = super::test_support::context();
-                ctx.set_pixels_per_point(scale);
-                let bounds = egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    vec2(if board == "figures" { 700.0 } else { 360.0 }, if board == "figures" { 920.0 } else { 800.0 }),
-                );
-                let mut textures = HashMap::new();
-                let mut image = None;
-                for _ in 0..3 {
-                    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
-                        ui.set_width(bounds.width() - 40.0);
-                        ui.painter().rect_filled(bounds, 0.0, Tokens::get().dialog_body);
-                        ui.add_space(12.0);
-                        scope(ui, |ui| {
-                            for name in names {
-                                example(ui, ELEMENTS.iter().find(|e| e.name == *name).unwrap());
-                                ui.add_space(Tokens::get().space_12);
-                            }
-                        });
-                    });
-                    textures_update(&mut textures, &output.textures_delta);
-                    output.textures_delta.clear();
-                    image = Some(raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures));
-                }
-                let image = image.unwrap();
-                assert!(image.pixels().any(|p| p.0[3] != 0));
-                if let Some(dir) = std::env::var_os("SOLIDCRAFT_PREFERENCE_WIDGET_EVIDENCE") {
-                    std::fs::create_dir_all(&dir).unwrap();
-                    let suffix = if scale > 1.0 { "@2x" } else { "" };
-                    image
-                        .save(std::path::Path::new(&dir).join(format!("preferences-{board}-{}{suffix}.png", if dark { "dark" } else { "light" })))
-                        .unwrap();
-                }
+                cases.push((dark, board, names, scale));
             }
         }
     }
-    solidcraft_theme::set_dark(previous);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(cases.len()).clamp(1, 8);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let cases = &cases;
+            let next = &next;
+            s.spawn(move || {
+                let previous = solidcraft_theme::is_dark();
+                loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&(dark, board, names, scale)) = cases.get(idx) else { break };
+                    solidcraft_theme::set_dark(dark);
+                    let ctx = super::test_support::context();
+                    ctx.set_pixels_per_point(scale);
+                    let bounds = egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(if board == "figures" { 700.0 } else { 360.0 }, if board == "figures" { 920.0 } else { 800.0 }),
+                    );
+                    let mut textures = HashMap::new();
+                    let mut image = None;
+                    for pass in 0..3 {
+                        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+                            ui.set_width(bounds.width() - 40.0);
+                            ui.painter().rect_filled(bounds, 0.0, Tokens::get().dialog_body);
+                            ui.add_space(12.0);
+                            scope(ui, |ui| {
+                                for name in names {
+                                    example(ui, ELEMENTS.iter().find(|e| e.name == *name).unwrap());
+                                    ui.add_space(Tokens::get().space_12);
+                                }
+                            });
+                        });
+                        textures_update(&mut textures, &output.textures_delta);
+                        output.textures_delta.clear();
+                        if pass == 2 {
+                            image = Some(raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures));
+                        }
+                    }
+                    let image = image.unwrap();
+                    assert!(image.pixels().any(|p| p.0[3] != 0));
+                    if let Some(dir) = std::env::var_os("SOLIDCRAFT_PREFERENCE_WIDGET_EVIDENCE") {
+                        std::fs::create_dir_all(&dir).unwrap();
+                        let suffix = if scale > 1.0 { "@2x" } else { "" };
+                        image
+                            .save(std::path::Path::new(&dir).join(format!("preferences-{board}-{}{suffix}.png", if dark { "dark" } else { "light" })))
+                            .unwrap();
+                    }
+                }
+                solidcraft_theme::set_dark(previous);
+            });
+        }
+    });
 }
 
 #[test]
@@ -3265,52 +3319,67 @@ fn compact_table_comparison_board_in_both_themes() {
             Some(std::borrow::Cow::Borrowed("Add pin"))
         }
     }
-    let previous = solidcraft_theme::is_dark();
-    for dark in [false, true] {
-        solidcraft_theme::set_dark(dark);
-        for scale in [1.0_f32, 2.0_f32] {
-            let ctx = super::test_support::context();
-            ctx.set_pixels_per_point(scale);
-            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 440.0));
-            let mut textures = HashMap::new();
-            let mut image = None;
-            for _ in 0..3 {
-                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
-                    ui.painter().rect_filled(bounds, 0.0, Tokens::get().dialog_body);
-                    scope(ui, |ui| {
-                        ui.add_space(12.0);
-                        ui.horizontal_top(|ui| {
-                            ui.add_space(12.0);
-                            for (label, id, density) in [
-                                ("Regular (36 pt rows)", "reg_board", TableDensity::Regular),
-                                ("Compact (28 pt rows)", "cmp_board", TableDensity::Compact),
-                            ] {
-                                ui.vertical(|ui| {
-                                    ui.set_width(456.0);
-                                    text(ui, label, Text::Heading(id));
-                                    egui::ScrollArea::vertical().id_salt(("board_scroll", id)).max_height(370.0).show(ui, |ui| {
-                                        Grid::new(id).density(density).show(ui, &mut PinDemo);
-                                    });
+    let cases = [(false, 1.0_f32), (false, 2.0_f32), (true, 1.0_f32), (true, 2.0_f32)];
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(cases.len()).clamp(1, 8);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let cases = &cases;
+            let next = &next;
+            s.spawn(move || {
+                let previous = solidcraft_theme::is_dark();
+                loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&(dark, scale)) = cases.get(idx) else { break };
+                    solidcraft_theme::set_dark(dark);
+                    let ctx = super::test_support::context();
+                    ctx.set_pixels_per_point(scale);
+                    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 440.0));
+                    let mut textures = HashMap::new();
+                    let mut image = None;
+                    for pass in 0..3 {
+                        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+                            ui.painter().rect_filled(bounds, 0.0, Tokens::get().dialog_body);
+                            scope(ui, |ui| {
+                                ui.add_space(12.0);
+                                ui.horizontal_top(|ui| {
+                                    ui.add_space(12.0);
+                                    for (label, id, density) in [
+                                        ("Regular (36 pt rows)", "reg_board", TableDensity::Regular),
+                                        ("Compact (28 pt rows)", "cmp_board", TableDensity::Compact),
+                                    ] {
+                                        ui.vertical(|ui| {
+                                            ui.set_width(456.0);
+                                            text(ui, label, Text::Heading(id));
+                                            egui::ScrollArea::vertical().id_salt(("board_scroll", id)).max_height(370.0).show(ui, |ui| {
+                                                Grid::new(id).density(density).show(ui, &mut PinDemo);
+                                            });
+                                        });
+                                        ui.add_space(16.0);
+                                    }
                                 });
-                                ui.add_space(16.0);
-                            }
+                            });
                         });
-                    });
-                });
-                textures_update(&mut textures, &output.textures_delta);
-                output.textures_delta.clear();
-                image = Some(raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures));
-            }
-            let image = image.unwrap();
-            assert!(image.pixels().any(|p| p.0[3] != 0));
-            if let Some(dir) = std::env::var_os("SOLIDCRAFT_COMPACT_TABLE_EVIDENCE") {
-                std::fs::create_dir_all(&dir).unwrap();
-                let suffix = if scale > 1.0 { "@2x" } else { "" };
-                image.save(std::path::Path::new(&dir).join(format!("compact-table-{}{suffix}.png", if dark { "dark" } else { "light" }))).unwrap();
-            }
+                        textures_update(&mut textures, &output.textures_delta);
+                        output.textures_delta.clear();
+                        if pass == 2 {
+                            image = Some(raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures));
+                        }
+                    }
+                    let image = image.unwrap();
+                    assert!(image.pixels().any(|p| p.0[3] != 0));
+                    if let Some(dir) = std::env::var_os("SOLIDCRAFT_COMPACT_TABLE_EVIDENCE") {
+                        std::fs::create_dir_all(&dir).unwrap();
+                        let suffix = if scale > 1.0 { "@2x" } else { "" };
+                        image
+                            .save(std::path::Path::new(&dir).join(format!("compact-table-{}{suffix}.png", if dark { "dark" } else { "light" })))
+                            .unwrap();
+                    }
+                }
+                solidcraft_theme::set_dark(previous);
+            });
         }
-    }
-    solidcraft_theme::set_dark(previous);
+    });
 }
 
 /// A step label cut to fit its row (`...`) is read in full on hover and by assistive tools; a label

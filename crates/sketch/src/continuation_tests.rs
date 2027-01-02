@@ -106,7 +106,8 @@ fn feasible(d: &[f64], keep: Option<[bool; 2]>, near: Option<(&[Vec2], f64)>) ->
             }
             for q5 in tops.into_iter().filter(|q5| keep.is_none_or(|k| (q4.cross(*q5) > 0.0) == k[1])) {
                 let miss = |phi: f64, theta: f64, w: f64| {
-                    let rot = |q: Vec2| Vec2::new(q.x * theta.det_cos() - q.y * theta.det_sin(), q.x * theta.det_sin() + q.y * theta.det_cos());
+                    let (st, ct) = theta.det_sin_cos();
+                    let rot = |q: Vec2| Vec2::new(q.x * ct - q.y * st, q.x * st + q.y * ct);
                     let p3 = Vec2::from_angle(phi) * d03;
                     let (p4, p5) = (p3 + rot(q4), p3 + rot(q5));
                     if far(3, p3, lip * w) || far(4, p4, lip * w) || far(5, p5, lip * w) {
@@ -199,47 +200,77 @@ fn fine_path(sk: &Sketch, old: &[f64], new: &[f64]) -> Option<(f64, Vec<Vec2>)> 
 /// `solve_after_value_edit`, which must solve keeping both triangles' turn or refuse with the
 /// layout kept; every refusal and failure is explained (see [`Count`]).
 fn run_family(seed: u64, n: usize, lo: f64, hi: f64, lines: bool) -> Count {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let mut rng = Lcg(seed);
-    let mut count = Count::default();
-    for _ in 0..n {
-        let (sk, old) = linkage(&mut rng, lo, hi, lines);
-        let before = turns(&sk);
-        let (mut jump, mut cont) = (sk.clone(), sk.clone());
-        let (a, b) = switch::without_differential(|| (solve(&mut jump), solve_after_value_edit(&mut cont, &old)));
-        count.one_jump_failed += usize::from(!a.ok());
-        count.one_jump_folded += usize::from(a.ok() && turns(&jump) != before);
-        if a.ok() && turns(&jump) == before {
-            assert_eq!(jump.points, cont.points, "a one-jump solve that keeps its triangles is the result");
+    let cases: Vec<(Sketch, DrivingValues)> = (0..n).map(|_| linkage(&mut rng, lo, hi, lines)).collect();
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |w| w.get()).min(cases.len().max(1));
+    let partials: Vec<Count> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next = &next;
+            let cases = &cases;
+            handles.push(scope.spawn(move || {
+                let mut count = Count::default();
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= cases.len() {
+                        break;
+                    }
+                    let (sk, old) = &cases[idx];
+                    let before = turns(sk);
+                    let (mut jump, mut cont) = (sk.clone(), sk.clone());
+                    let (a, b) = switch::without_differential(|| (solve(&mut jump), solve_after_value_edit(&mut cont, old)));
+                    count.one_jump_failed += usize::from(!a.ok());
+                    count.one_jump_folded += usize::from(a.ok() && turns(&jump) != before);
+                    if a.ok() && turns(&jump) == before {
+                        assert_eq!(jump.points, cont.points, "a one-jump solve that keeps its triangles is the result");
+                    }
+                    if b.keeps_orientation() {
+                        assert_eq!(turns(&cont), before, "an accepted edit keeps every triangle's turn");
+                        continue;
+                    }
+                    if b.folded.is_empty() {
+                        count.failed += 1;
+                        assert_eq!(cont.points, sk.points, "a failed solve keeps the layout");
+                    } else {
+                        // Solved, turned over: kept as the best result, named for a command to refuse.
+                        count.refused += 1;
+                        assert!(b.ok() && turns(&cont) != before, "{b:?}");
+                        let dims: Vec<&str> = sk.constraints.iter().filter(|c| c.kind.value().is_some()).map(|c| c.id.as_str()).collect();
+                        assert!(b.folded.iter().all(|id| dims.contains(&id.as_str()) && b.failing.contains(id)), "{b:?}");
+                    }
+                    let new = distances(sk);
+                    let old_vals: Vec<f64> = sk.constraints.iter().filter_map(|c| old.get(&c.id).copied()).collect();
+                    if !feasible(&new, None, None) {
+                        count.infeasible += 1;
+                    } else if !feasible(&new, Some(before), None) {
+                        count.only_mirrored += 1;
+                    } else if let Some((t, last)) = fine_path(sk, &old_vals, &new)
+                        && !feasible(&along(&old_vals, &new, t), Some(before), Some((&last, 1.0)))
+                    {
+                        count.branch_ends += 1;
+                    } else {
+                        count.unexplained.push((old_vals, new));
+                    }
+                }
+                count
+            }));
         }
-        if b.keeps_orientation() {
-            assert_eq!(turns(&cont), before, "an accepted edit keeps every triangle's turn");
-            continue;
-        }
-        if b.folded.is_empty() {
-            count.failed += 1;
-            assert_eq!(cont.points, sk.points, "a failed solve keeps the layout");
-        } else {
-            // Solved, turned over: kept as the best result, named for a command to refuse.
-            count.refused += 1;
-            assert!(b.ok() && turns(&cont) != before, "{b:?}");
-            let dims: Vec<&str> = sk.constraints.iter().filter(|c| c.kind.value().is_some()).map(|c| c.id.as_str()).collect();
-            assert!(b.folded.iter().all(|id| dims.contains(&id.as_str()) && b.failing.contains(id)), "{b:?}");
-        }
-        let new = distances(&sk);
-        let old: Vec<f64> = sk.constraints.iter().filter_map(|c| old.get(&c.id).copied()).collect();
-        if !feasible(&new, None, None) {
-            count.infeasible += 1;
-        } else if !feasible(&new, Some(before), None) {
-            count.only_mirrored += 1;
-        } else if let Some((t, last)) = fine_path(&sk, &old, &new)
-            && !feasible(&along(&old, &new, t), Some(before), Some((&last, 1.0)))
-        {
-            count.branch_ends += 1;
-        } else {
-            count.unexplained.push((old, new));
-        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut total = Count::default();
+    for part in partials {
+        total.one_jump_failed += part.one_jump_failed;
+        total.one_jump_folded += part.one_jump_folded;
+        total.refused += part.refused;
+        total.failed += part.failed;
+        total.infeasible += part.infeasible;
+        total.only_mirrored += part.only_mirrored;
+        total.branch_ends += part.branch_ends;
+        total.unexplained.extend(part.unexplained);
     }
-    count
+    total
 }
 
 fn report(name: &str, c: &Count) {

@@ -685,7 +685,7 @@ fn workstation_progressive_resolves_every_checkpoint_through_its_admitted_cap() 
     let fixed = fixture(1, 1, Some(true));
     let cap = job::CpuBudget::Workstation.limits().max_samples_per_pixel;
     assert_eq!(cap, job::MAX_SAMPLES_PER_PIXEL);
-    for samples in [2048, cap] {
+    let run = |samples: u32| {
         let mut options = fixed.options.clone();
         options.budget = job::CpuBudget::Workstation;
         options.progressive = Some(job::CpuProgressiveOptions { samples_per_pixel: samples, seed: 123 });
@@ -694,11 +694,24 @@ fn workstation_progressive_resolves_every_checkpoint_through_its_admitted_cap() 
         let (previews, final_png, _) = progressive_complete(task, 16_384);
         let expected: Vec<_> = (1..samples).collect();
         assert_eq!(previews.iter().map(|(n, _)| *n).collect::<Vec<_>>(), expected);
-        for (_, png) in &previews {
-            assert_eq!(::image::load_from_memory(png).unwrap().to_rgba8().dimensions(), (1, 1));
-        }
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
+        let chunk_size = previews.len().div_ceil(workers).max(1);
+        std::thread::scope(|inner| {
+            for chunk in previews.chunks(chunk_size) {
+                inner.spawn(move || {
+                    for (_, png) in chunk {
+                        assert_eq!(::image::load_from_memory(png).unwrap().to_rgba8().dimensions(), (1, 1));
+                    }
+                });
+            }
+        });
         assert_eq!(::image::load_from_memory(&final_png).unwrap().to_rgba8().dimensions(), (1, 1));
-    }
+    };
+    std::thread::scope(|scope| {
+        let h = scope.spawn(|| run(cap));
+        run(2048);
+        h.join().unwrap();
+    });
     assert!(composite_spatial(Vec3::ZERO, 0, job::MAX_SAMPLES_PER_PIXEL + 1, [0; 3], 0.0).is_err());
 }
 
@@ -3106,24 +3119,45 @@ mod adaptive_cpu_images {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn native_adaptive_workers_preserve_pilot_and_production_outputs_counts_and_work() {
-        for (path, supersampling, lens) in [(false, 1, false), (true, 1, false), (false, 2, false), (true, 2, true)] {
-            let serial = finish(worker_fixture(1, path, supersampling, lens), 64);
-            let report = &serial.1;
-            let count = u64::from(17 * supersampling).pow(2);
-            assert!(report.minimum_production_samples < report.maximum_production_samples, "the fixture needs heterogeneous production allocation");
-            assert!(report.production_samples < count * 48, "at least one pixel stops before the production cap");
-            assert_eq!(report.primary_path_evaluations, count * 16 + report.production_samples);
-            assert!(serial.0.2.is_some(), "raw production radiance is compared as well as every displayed prefix");
-            for threads in [2, 4] {
-                let mut task = worker_fixture(threads, path, supersampling, lens);
-                first_worker_batch(&mut task);
-                assert_eq!(
-                    serial,
-                    finish(task, 64),
-                    "threads {threads}, path {path}, supersampling {supersampling}, lens {lens}: parallel lookahead preserves every seed, ordinal, count and work debit"
-                );
+        let cases = [(true, 2_u32, true), (false, 2, false), (true, 1, false), (false, 1, false)];
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = cases
+                .iter()
+                .map(|&(path, supersampling, lens)| {
+                    scope.spawn(move || {
+                        let (serial, p2, p4) = std::thread::scope(|inner| {
+                            let h_serial = inner.spawn(|| finish(worker_fixture(1, path, supersampling, lens), 64));
+                            let mut t2 = worker_fixture(2, path, supersampling, lens);
+                            first_worker_batch(&mut t2);
+                            let p2 = finish(t2, 64);
+                            let mut t4 = worker_fixture(4, path, supersampling, lens);
+                            first_worker_batch(&mut t4);
+                            let p4 = finish(t4, 64);
+                            (h_serial.join().unwrap(), p2, p4)
+                        });
+                        let report = &serial.1;
+                        let count = u64::from(17 * supersampling).pow(2);
+                        assert!(
+                            report.minimum_production_samples < report.maximum_production_samples,
+                            "the fixture needs heterogeneous production allocation"
+                        );
+                        assert!(report.production_samples < count * 48, "at least one pixel stops before the production cap");
+                        assert_eq!(report.primary_path_evaluations, count * 16 + report.production_samples);
+                        assert!(serial.0.2.is_some(), "raw production radiance is compared as well as every displayed prefix");
+                        for (threads, actual) in [(2, p2), (4, p4)] {
+                            assert_eq!(
+                                serial,
+                                actual,
+                                "threads {threads}, path {path}, supersampling {supersampling}, lens {lens}: parallel lookahead preserves every seed, ordinal, count and work debit"
+                            );
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
             }
-        }
+        });
     }
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -6458,14 +6492,68 @@ fn cpu_photon_refresh_reuses_the_map_allocation_and_preserves_completed_prefixes
         }
         panic!("refreshed camera task did not finish");
     };
-    let ordinary = render(false, 1);
-    let refreshed = render(true, 1);
-    let repeated = render(true, 4);
+    let (ordinary, refreshed, repeated, single_false, single_true, (), ()) = std::thread::scope(|scope| {
+        let h_ord = scope.spawn(|| render(false, 1));
+        let h_ref = scope.spawn(|| render(true, 1));
+        let h_rep = scope.spawn(|| render(true, 4));
+        let h_s1 = scope.spawn(|| complete_presentation(make(1, false, None), 1));
+        let h_s2 = scope.spawn(|| complete_presentation(make(1, true, None), 4));
+        let h_cancel = scope.spawn(|| {
+            let mut cancel = make(2, true, None);
+            let buffers = cancel.caustics[0].test_buffers();
+            loop {
+                match cancel.step_with_previews(4).unwrap() {
+                    ImagePoll::Preview { samples_per_pixel: 1, .. } => break,
+                    ImagePoll::Pending(_) => {}
+                    _ => panic!("expected the first preview before reset"),
+                }
+            }
+            let used = cancel.work.used();
+            let limit = cancel.work.limit;
+            cancel.work.limit = used;
+            assert_eq!(cancel.step_with_previews(1).err().unwrap().code, ErrorCode::LimitExceeded);
+            assert_eq!(cancel.caustics[0].test_epoch(), 0, "the debit precedes the map reset");
+            assert!(cancel.caustics[0].ready());
+            cancel.work.limit = limit;
+            assert!(matches!(cancel.step_with_previews(1).unwrap(), ImagePoll::Pending(Progress { phase: Phase::Running, .. })));
+            assert_eq!(cancel.work.used(), used + 1);
+            assert_eq!(cancel.caustics[0].test_epoch(), 1);
+            assert!(!cancel.caustics[0].ready());
+            cancel.cancel.cancel();
+            assert_eq!(cancel.step_with_previews(1).err().unwrap().code, ErrorCode::Cancelled);
+            assert_eq!(cancel.caustics[0].test_buffers(), buffers);
+        });
+        let h_adaptive = scope.spawn(|| {
+            let adaptive = job::adaptive::AdaptiveSampling { pilot_samples: 16, min_samples: 16, ..Default::default() };
+            let mut task = make(16, true, Some(adaptive));
+            let work = task.admission.caustic_work.unwrap();
+            assert_eq!(work.maps, 32);
+            let mut checkpoints = Vec::new();
+            for _ in 0..2_000_000 {
+                if let ImagePoll::Preview { samples_per_pixel, .. } = task.step_with_previews(4).unwrap() {
+                    checkpoints.push((samples_per_pixel, task.caustics[0].test_epoch()));
+                    if samples_per_pixel == 17 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(checkpoints, (1..=17).map(|pass| (pass, pass - 1)).collect::<Vec<_>>());
+        });
+        (
+            h_ord.join().unwrap(),
+            h_ref.join().unwrap(),
+            h_rep.join().unwrap(),
+            h_s1.join().unwrap(),
+            h_s2.join().unwrap(),
+            h_cancel.join().unwrap(),
+            h_adaptive.join().unwrap(),
+        )
+    });
     assert_eq!(refreshed, repeated, "epoch selection is independent of continuation size");
     assert_eq!(ordinary.0.len(), 1);
     assert_eq!(refreshed.0.len(), 3);
     assert_eq!(ordinary.0[0], refreshed.0[0], "pass zero retains the original map bits");
-    assert_eq!(complete_presentation(make(1, false, None), 1), complete_presentation(make(1, true, None), 4));
+    assert_eq!(single_false, single_true);
     assert_ne!(refreshed.0[0], refreshed.0[1]);
     assert_ne!(refreshed.0[1], refreshed.0[2]);
     assert_eq!(ordinary.1[0], refreshed.1[0], "the first complete checkpoint precedes refresh");
@@ -6478,45 +6566,6 @@ fn cpu_photon_refresh_reuses_the_map_allocation_and_preserves_completed_prefixes
     let expected = 0.96 / std::f64::consts::PI;
     assert!(rgb[..3].iter().all(|value| (f64::from(*value) - expected).abs() < expected * 0.25));
     assert_eq!(rgb[3], 1.0);
-
-    let mut cancel = make(2, true, None);
-    let buffers = cancel.caustics[0].test_buffers();
-    loop {
-        match cancel.step_with_previews(4).unwrap() {
-            ImagePoll::Preview { samples_per_pixel: 1, .. } => break,
-            ImagePoll::Pending(_) => {}
-            _ => panic!("expected the first preview before reset"),
-        }
-    }
-    let used = cancel.work.used();
-    let limit = cancel.work.limit;
-    cancel.work.limit = used;
-    assert_eq!(cancel.step_with_previews(1).err().unwrap().code, ErrorCode::LimitExceeded);
-    assert_eq!(cancel.caustics[0].test_epoch(), 0, "the debit precedes the map reset");
-    assert!(cancel.caustics[0].ready());
-    cancel.work.limit = limit;
-    assert!(matches!(cancel.step_with_previews(1).unwrap(), ImagePoll::Pending(Progress { phase: Phase::Running, .. })));
-    assert_eq!(cancel.work.used(), used + 1);
-    assert_eq!(cancel.caustics[0].test_epoch(), 1);
-    assert!(!cancel.caustics[0].ready());
-    cancel.cancel.cancel();
-    assert_eq!(cancel.step_with_previews(1).err().unwrap().code, ErrorCode::Cancelled);
-    assert_eq!(cancel.caustics[0].test_buffers(), buffers);
-
-    let adaptive = job::adaptive::AdaptiveSampling { pilot_samples: 16, min_samples: 16, ..Default::default() };
-    let mut task = make(16, true, Some(adaptive));
-    let work = task.admission.caustic_work.unwrap();
-    assert_eq!(work.maps, 32);
-    let mut checkpoints = Vec::new();
-    for _ in 0..2_000_000 {
-        if let ImagePoll::Preview { samples_per_pixel, .. } = task.step_with_previews(4).unwrap() {
-            checkpoints.push((samples_per_pixel, task.caustics[0].test_epoch()));
-            if samples_per_pixel == 17 {
-                break;
-            }
-        }
-    }
-    assert_eq!(checkpoints, (1..=17).map(|pass| (pass, pass - 1)).collect::<Vec<_>>());
 }
 
 #[test]
@@ -6571,14 +6620,7 @@ fn cpu_guided_photons_preserve_translated_aperture_power_and_upstream_occlusion(
     let compare = |actual: [f64; 3], expected: f64, tolerance: f64| {
         assert!(actual.into_iter().all(|value| (value - expected).abs() < expected * tolerance), "guided slab: {actual:?} vs {expected}");
     };
-    let (guided, guided_deposits) = prepare(make(scene.clone(), options.clone()));
-    let mut legacy = options.clone();
-    legacy.caustics.as_mut().unwrap().guided_emission = false;
-    let (_, legacy_deposits) = prepare(make(scene.clone(), legacy));
-    assert!(legacy_deposits > 0 && guided_deposits > 10 * legacy_deposits, "guided {guided_deposits}, legacy {legacy_deposits}");
     let pi = std::f64::consts::PI;
-    compare(path_mean(guided).0, 1.0 / pi, 0.12);
-
     let point = job::PunctualLightOptions {
         position_mm: [translation.x, translation.y, 8.0],
         color: [1.0; 3],
@@ -6594,40 +6636,80 @@ fn cpu_guided_photons_preserve_translated_aperture_power_and_upstream_occlusion(
     };
     let height = 7.0_f64;
     let expected = 2.0 * point.intensity * (1.0 - height / height.hypot(radius)) / (pi * radius * radius);
-    for (cone, lit) in [(None, true), (Some(spot([0.0, 0.0, -1.0])), true), (Some(spot([1.0, 0.0, 0.0])), false)] {
-        let mut options = options.clone();
-        options.lights = Some(vec![]);
-        options.punctual_lights = Some(vec![job::PunctualLightOptions { cone, ..point }]);
-        let actual = path_mean(make(scene.clone(), options)).0;
+    let mut blocked_scene = scene.clone();
+    let mut blocker = blocked_scene.meshes[1].clone();
+    blocker.name = "Opaque blocker before optical launch bounds".into();
+    for p in &mut Arc::make_mut(&mut blocker.mesh).positions {
+        p.z = 6.0;
+    }
+    blocked_scene.bounds = blocked_scene.bounds.union(&blocker.mesh.bounds());
+    blocked_scene.meshes.push(blocker);
+
+    let (guided_res, legacy_deposits, punctual_res, area_res, blocked_res) = std::thread::scope(|scope| {
+        let h_guided = scope.spawn(|| {
+            let (guided, guided_deposits) = prepare(make(scene.clone(), options.clone()));
+            (guided_deposits, path_mean(guided).0)
+        });
+        let h_legacy = scope.spawn(|| {
+            let mut legacy = options.clone();
+            legacy.caustics.as_mut().unwrap().guided_emission = false;
+            prepare(make(scene.clone(), legacy)).1
+        });
+        let h_p0 = scope.spawn(|| {
+            let mut opts = options.clone();
+            opts.lights = Some(vec![]);
+            opts.punctual_lights = Some(vec![job::PunctualLightOptions { cone: None, ..point }]);
+            path_mean(make(scene.clone(), opts)).0
+        });
+        let h_p1 = scope.spawn(|| {
+            let mut opts = options.clone();
+            opts.lights = Some(vec![]);
+            opts.punctual_lights = Some(vec![job::PunctualLightOptions { cone: Some(spot([0.0, 0.0, -1.0])), ..point }]);
+            path_mean(make(scene.clone(), opts)).0
+        });
+        let h_p2 = scope.spawn(|| {
+            let mut opts = options.clone();
+            opts.lights = Some(vec![]);
+            opts.punctual_lights = Some(vec![job::PunctualLightOptions { cone: Some(spot([1.0, 0.0, 0.0])), ..point }]);
+            path_mean(make(scene.clone(), opts)).0
+        });
+        let h_area = scope.spawn(|| {
+            let mut area = options.clone();
+            area.lights = Some(vec![]);
+            area.area_lights = Some(vec![job::RectangleLightOptions {
+                center_mm: point.position_mm,
+                edge_u_mm: [0.5, 0.0, 0.0],
+                edge_v_mm: [0.0, -0.5, 0.0],
+                color: [1.0; 3],
+                intensity: 1.0,
+            }]);
+            area.path = Some(job::CpuPathOptions { max_depth: 4 });
+            area.caustics.as_mut().unwrap().area_lights = true;
+            path_mean(make(scene.clone(), area)).0
+        });
+        let h_blocked = scope.spawn(|| path_mean(make(blocked_scene.clone(), options.clone())).0);
+        (
+            h_guided.join().unwrap(),
+            h_legacy.join().unwrap(),
+            [(true, h_p0.join().unwrap()), (true, h_p1.join().unwrap()), (false, h_p2.join().unwrap())],
+            h_area.join().unwrap(),
+            h_blocked.join().unwrap(),
+        )
+    });
+    let (guided_deposits, guided_mean) = guided_res;
+    assert!(legacy_deposits > 0 && guided_deposits > 10 * legacy_deposits, "guided {guided_deposits}, legacy {legacy_deposits}");
+    compare(guided_mean, 1.0 / pi, 0.12);
+    for (lit, actual) in punctual_res {
         if lit {
             compare(actual, expected, 0.18);
         } else {
             assert_eq!(actual, [0.0; 3]);
         }
     }
-    let mut area = options.clone();
-    area.lights = Some(vec![]);
-    area.area_lights = Some(vec![job::RectangleLightOptions {
-        center_mm: point.position_mm,
-        edge_u_mm: [0.5, 0.0, 0.0],
-        edge_v_mm: [0.0, -0.5, 0.0],
-        color: [1.0; 3],
-        intensity: 1.0,
-    }]);
-    area.path = Some(job::CpuPathOptions { max_depth: 4 });
-    area.caustics.as_mut().unwrap().area_lights = true;
     // A 0.5 mm panel and 0.75 mm gather radius at 7 mm are within 4%
     // of the centre-axis irradiance from a differential emitter.
-    compare(path_mean(make(scene.clone(), area)).0, 0.25 / (pi * height * height), 0.18);
-
-    let mut blocker = scene.meshes[1].clone();
-    blocker.name = "Opaque blocker before optical launch bounds".into();
-    for point in &mut Arc::make_mut(&mut blocker.mesh).positions {
-        point.z = 6.0;
-    }
-    scene.bounds = scene.bounds.union(&blocker.mesh.bounds());
-    scene.meshes.push(blocker);
-    assert_eq!(path_mean(make(scene, options)).0, [0.0; 3]);
+    compare(area_res, 0.25 / (pi * height * height), 0.18);
+    assert_eq!(blocked_res, [0.0; 3]);
 }
 
 #[test]
@@ -6740,7 +6822,6 @@ fn cpu_environment_caustics_match_disk_radiometry_and_preserve_finite_sun() {
         let request = ImageRequest { raytrace: Some(options.clone()), ..original.request.clone() };
         path_mean(ImageTask::new(scene, request, CancelToken::default(), options).unwrap()).0
     };
-    let render = |environment, photon_depth, camera_depth, sun, blocker| render_mode(environment, photon_depth, camera_depth, sun, blocker, false);
 
     // The receiver plane crosses the launch sphere's center. Project the
     // disk sample onto it along the incident line, independently of tracing.
@@ -6773,16 +6854,31 @@ fn cpu_environment_caustics_match_disk_radiometry_and_preserve_finite_sun() {
     }
     assert!(accepted > 0);
     let expected = f64::from(accepted) * 4.0 * source_radius.powi(2) / (f64::from(photons) * radius * radius);
-    let camera_with_sun = render(false, 2, 3, true, false);
-    let camera_without_sun = render(false, 2, 3, false, false);
+    let specs = [
+        (false, 2_u8, 3_u8, true, false, false),
+        (false, 2, 3, false, false, false),
+        (true, 1, 3, true, false, false),
+        (true, 2, 2, true, false, false),
+        (true, 2, 3, false, true, false),
+        (true, 2, 3, false, true, true),
+        (true, 2, 3, false, false, true),
+        (true, 2, 3, true, false, false),
+    ];
+    let results: Vec<[f64; 3]> = std::thread::scope(|scope| {
+        let handles: Vec<_> =
+            specs.iter().map(|&(env, pd, cd, sun, blocker, guided)| scope.spawn(move || render_mode(env, pd, cd, sun, blocker, guided))).collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let camera_with_sun = results[0];
+    let camera_without_sun = results[1];
     assert!(camera_without_sun[0] > 0.0 && camera_with_sun[0] > camera_without_sun[0]);
-    assert_eq!(render(true, 1, 3, true, false), camera_with_sun, "short photon depth keeps the entire camera endpoint");
-    assert_eq!(render(true, 2, 2, true, false), [0.0; 3], "short camera depth cannot fit the endpoint");
-    assert_eq!(render(true, 2, 3, false, true), [0.0; 3], "the rectangle beyond the launch disk blocks the environment");
-    assert_eq!(render_mode(true, 2, 3, false, true, true), [0.0; 3], "guided projection still checks the sky-side rectangle");
-    let guided = render_mode(true, 2, 3, false, false, true);
+    assert_eq!(results[2], camera_with_sun, "short photon depth keeps the entire camera endpoint");
+    assert_eq!(results[3], [0.0; 3], "short camera depth cannot fit the endpoint");
+    assert_eq!(results[4], [0.0; 3], "the rectangle beyond the launch disk blocks the environment");
+    assert_eq!(results[5], [0.0; 3], "guided projection still checks the sky-side rectangle");
+    let guided = results[6];
     assert!(guided.into_iter().all(|value| (value - 1.0).abs() < 0.18), "guided unit environment {guided:?}");
-    for (channel, value) in render(true, 2, 3, true, false).into_iter().enumerate() {
+    for (channel, value) in results[7].into_iter().enumerate() {
         let expected_with_sun = expected + camera_with_sun[channel] - camera_without_sun[channel];
         assert!((value - expected_with_sun).abs() < 1e-10, "environment caustic plus sun {value} vs {expected_with_sun}");
     }
@@ -7340,6 +7436,11 @@ fn cpu_photon_multi_receiver_reservoir_keeps_one_record_and_has_an_independent_f
 #[test]
 fn cpu_hdr_importance_path_nee_and_escape_mis_preserve_analytic_bright_cell_energy() {
     use crate::lighting::{HdrSource, environment_input::EnvironmentInput};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut hdr_bytes = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\nPRIMARIES=0.64 0.33 0.30 0.60 0.15 0.06 0.3127 0.3290\n\n-Y 2 +X 4\n".to_vec();
+    for i in 0..8 {
+        hdr_bytes.extend_from_slice(if i == 0 { &[128, 128, 128, 134] } else { &[0, 0, 0, 0] });
+    }
     let render = |importance, samples, seed, depth, source_count| {
         let original = path_fixture(samples, depth, false);
         let options = RaytraceOptions {
@@ -7349,20 +7450,59 @@ fn cpu_hdr_importance_path_nee_and_escape_mis_preserve_analytic_bright_cell_ener
             ..original.options
         };
         let request = ImageRequest { raytrace: Some(options.clone()), ..original.request };
-        let mut bytes = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\nPRIMARIES=0.64 0.33 0.30 0.60 0.15 0.06 0.3127 0.3290\n\n-Y 2 +X 4\n".to_vec();
-        for i in 0..8 {
-            bytes.extend_from_slice(if i == 0 { &[128, 128, 128, 134] } else { &[0, 0, 0, 0] });
-        }
-        let input = EnvironmentInput::new(HdrSource::new(bytes).unwrap(), 0.55, 1.0, source_count).unwrap();
+        let input = EnvironmentInput::new(HdrSource::new(hdr_bytes.clone()).unwrap(), 0.55, 1.0, source_count).unwrap();
         path_mean(ImageTask::new_with_environment(original.scene, request, CancelToken::default(), options, Some(input)).unwrap()).0
     };
+    let mut tasks: Vec<(bool, u32, u32, u8, u32)> = Vec::with_capacity(40);
+    for source_count in [1_u32, 4] {
+        for depth in [1_u8, 2] {
+            for seed in 9..13_u32 {
+                tasks.push((true, 1024, seed, depth, source_count));
+            }
+        }
+    }
+    for seed in 0..12_u32 {
+        tasks.push((false, 256, seed + 1, 1, 1));
+        tasks.push((true, 256, seed + 1, 1, 1));
+    }
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(tasks.len());
+    let mut results = vec![[0.0_f64; 3]; tasks.len()];
+    let partials: Vec<Vec<(usize, [f64; 3])>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next = &next;
+            let tasks = &tasks;
+            let render = &render;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= tasks.len() {
+                        break;
+                    }
+                    let (importance, samples, seed, depth, source_count) = tasks[i];
+                    local.push((i, render(importance, samples, seed, depth, source_count)));
+                }
+                local
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for chunk in partials {
+        for (i, val) in chunk {
+            results[i] = val;
+        }
+    }
     // Lambert albedo 1/2, radiance 32 on one upper-hemisphere quarter:
     // L * albedo/pi * integral(phi=pi/2, z=0..1) z dphi dz = 4.
-    for source_count in [1, 4] {
-        for depth in [1, 2] {
+    let mut idx = 0;
+    for source_count in [1_u32, 4] {
+        for depth in [1_u8, 2] {
             let mut actual = [0.0; 3];
-            for seed in 9..13 {
-                let value = render(true, 1024, seed, depth, source_count);
+            for _ in 9..13 {
+                let value = results[idx];
+                idx += 1;
                 for channel in 0..3 {
                     actual[channel] += value[channel] * 0.25;
                 }
@@ -7371,9 +7511,11 @@ fn cpu_hdr_importance_path_nee_and_escape_mis_preserve_analytic_bright_cell_ener
         }
     }
     let mut squared = [0.0; 2];
-    for seed in 0..12 {
-        for (index, importance) in [false, true].into_iter().enumerate() {
-            squared[index] += (render(importance, 256, seed + 1, 1, 1)[0] - 4.0).powi(2);
+    for _ in 0..12 {
+        for slot in &mut squared {
+            let value = results[idx];
+            idx += 1;
+            *slot += (value[0] - 4.0).powi(2);
         }
     }
     assert!(squared[1] < squared[0] * 0.2, "guided vs uniform HDR squared errors: {squared:?}");
@@ -7397,17 +7539,21 @@ fn cpu_power_weighted_photons_preserve_single_source_prefix_and_refreshed_energy
         let request = ImageRequest { raytrace: Some(options.clone()), ..original.request };
         ImageTask::new(original.scene, request, CancelToken::default(), options).unwrap()
     };
-    let ordinary = complete_presentation(make(false, false, true), 128);
-    let weighted = complete_presentation(make(true, false, true), 512);
+    let (ordinary, weighted, split_false, split_true) = std::thread::scope(|scope| {
+        let h_ord = scope.spawn(|| complete_presentation(make(false, false, true), 128));
+        let h_wt = scope.spawn(|| complete_presentation(make(true, false, true), 512));
+        let h_sf = scope.spawn(|| path_mean(make(false, true, true)).0);
+        let h_st = scope.spawn(|| path_mean(make(true, true, true)).0);
+        (h_ord.join().unwrap(), h_wt.join().unwrap(), h_sf.join().unwrap(), h_st.join().unwrap())
+    });
     assert_eq!(
         (ordinary.0, ordinary.1, ordinary.2),
         (weighted.0, weighted.1, weighted.2),
         "one source has probability one and preserves every original transport draw"
     );
     assert_eq!(weighted.3, ordinary.3 + 2, "one source and CDF finish are prepaid once, not once per refreshed map");
-    for weighted in [false, true] {
-        let actual = path_mean(make(weighted, true, true)).0;
-        let expected = 0.96 / std::f64::consts::PI;
+    let expected = 0.96 / std::f64::consts::PI;
+    for actual in [split_false, split_true] {
         assert!(actual.into_iter().all(|value| (value - expected).abs() < expected * 0.20), "two-source refreshed energy: {actual:?}");
     }
 }

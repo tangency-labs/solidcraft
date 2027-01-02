@@ -58,6 +58,7 @@ fn sparse_and_dense_rows_match_over_seeded_mixed_rank_matrices() {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (seed >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
     };
+    let mut cases: Vec<(Vec<Vec<f64>>, Vec<usize>, usize)> = Vec::new();
     for cols in [2, 3, 8, 17, 32] {
         for density in [0.05, 0.3, 1.0] {
             for _ in 0..20 {
@@ -71,10 +72,26 @@ fn sparse_and_dense_rows_match_over_seeded_mixed_rank_matrices() {
                     rows.push(row);
                 }
                 let owners: Vec<usize> = (0..rows.len()).map(|k| k / 2).collect();
-                compare(&rows, &owners, cols + 1);
+                cases.push((rows, owners, cols + 1));
             }
         }
     }
+    let idx = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                s.spawn(|| {
+                    while let Some((rows, owners, blocks)) = cases.get(idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        compare(rows, owners, *blocks);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 #[test]

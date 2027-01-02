@@ -176,22 +176,52 @@ fn chain(n: usize, at: Option<usize>) -> Sketch {
 
 #[test]
 fn the_cap_cuts_at_the_same_point_of_the_walk() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     // Point `i` of a chain is popped as the (i + 1)th: found up to the 4096th pop, not after.
-    for i in [0, 1, 4094, 4095, 4096, 4097, 4200] {
-        let sk = chain(4300, Some(i));
-        let start = sk.wires[0].id.clone();
-        assert_eq!(same(&sk, &pt(&start, 0)), i <= 4095, "fixed at {i}");
-    }
     // Walked from the middle the two ends alternate, so the cap cuts both sides together.
-    let sk = chain(9000, Some(0));
-    let start = sk.wires[0].id.clone();
-    assert!(!same(&sk, &pt(&start, 4500)));
-    assert!(same(&sk, &pt(&start, 2000)));
+    let sk9000 = chain(9000, Some(0));
+    let start9000 = sk9000.wires[0].id.clone();
+    let indices = [4200_usize, 4097, 4096, 4095, 4094, 1, 0];
+    let total_tasks = indices.len() + 2;
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |w| w.get()).min(total_tasks);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next = &next;
+            let indices = &indices;
+            let sk9000 = &sk9000;
+            let start9000 = &start9000;
+            handles.push(scope.spawn(move || {
+                loop {
+                    let task = next.fetch_add(1, Ordering::Relaxed);
+                    if task >= total_tasks {
+                        break;
+                    }
+                    if task == 0 {
+                        assert!(!same(sk9000, &pt(start9000, 4500)));
+                    } else if task == 1 {
+                        assert!(same(sk9000, &pt(start9000, 2000)));
+                    } else {
+                        let i = indices[task - 2];
+                        let sk = chain(4300, Some(i));
+                        let start = sk.wires[0].id.clone();
+                        assert_eq!(same(&sk, &pt(&start, 0)), i <= 4095, "fixed at {i}");
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 #[test]
 fn random_graphs_larger_than_the_cap_agree() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    let mut graphs: Vec<(Sketch, String, [usize; 3])> = Vec::with_capacity(4);
     for round in 0..4 {
         let mut sk = Sketch::new();
         let ids = drawn(&mut sk, 1);
@@ -201,10 +231,32 @@ fn random_graphs_larger_than_the_cap_agree() {
             coincident(&mut sk, pt(&ids[0], i), pt(&ids[0], j));
         }
         fix(&mut sk, pt(&ids[0], rng.below(n)));
-        for _ in 0..3 {
-            same(&sk, &pt(&ids[0], rng.below(n)));
-        }
+        let probes = [rng.below(n), rng.below(n), rng.below(n)];
+        graphs.push((sk, ids[0].clone(), probes));
     }
+    let total_tasks = graphs.len() * 3;
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |w| w.get()).min(total_tasks);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next = &next;
+            let graphs = &graphs;
+            handles.push(scope.spawn(move || {
+                loop {
+                    let task = next.fetch_add(1, Ordering::Relaxed);
+                    if task >= total_tasks {
+                        break;
+                    }
+                    let (sk, id, probes) = &graphs[task / 3];
+                    same(sk, &pt(id, probes[task % 3]));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// What one call took both ways.

@@ -320,63 +320,87 @@ fn fuzzed_content_texts_and_boxes_never_panic_and_follow_the_rules() {
     let string = |rng: &mut Lcg, len: usize| -> String { (0..len).map(|_| CHARS[pick(rng, CHARS.len())]).collect() };
     let number = |rng: &mut Lcg| if pick(rng, 4) == 0 { NUMBERS[pick(rng, NUMBERS.len())] } else { rng.unit() * 200.0 - 50.0 };
     let mut rng = Lcg(0x5eed);
-    let mut accepted = 0;
-    let mut combinations = std::collections::BTreeSet::new();
-    for round in 0..3000 {
-        let lengths = [0, 1, 7, 60, 1100, 4097];
-        let mut parts = Vec::new();
-        for i in 0..[0, 1, 3, 64, 65][round % 5] {
-            let len = lengths[(round + i) % lengths.len()];
-            parts.push(match i % 3 {
-                0 => Part::Text(string(&mut rng, len)),
-                1 => Part::Field { source: Source::Drawing, key: string(&mut rng, len % 40), format: Format::default() },
-                _ => {
-                    let format = Format { unit: Some(string(&mut rng, len % 5)), decimals: Some(3) };
-                    Part::Field { source: Source::Component, key: "mass".into(), format }
-                }
-            });
-        }
-        let content = Content(parts);
-        let strings: Vec<&str> = content
-            .0
-            .iter()
-            .flat_map(|p| match p {
-                Part::Text(t) => vec![t.as_str()],
-                Part::Field { key, format, .. } => [Some(key.as_str()), format.unit.as_deref()].into_iter().flatten().collect(),
+    let rounds: Vec<_> = (0..3000)
+        .map(|round| {
+            let lengths = [0, 1, 7, 60, 1100, 4097];
+            let mut parts = Vec::new();
+            for i in 0..[0, 1, 3, 64, 65][round % 5] {
+                let len = lengths[(round + i) % lengths.len()];
+                parts.push(match i % 3 {
+                    0 => Part::Text(string(&mut rng, len)),
+                    1 => Part::Field { source: Source::Drawing, key: string(&mut rng, len % 40), format: Format::default() },
+                    _ => {
+                        let format = Format { unit: Some(string(&mut rng, len % 5)), decimals: Some(3) };
+                        Part::Field { source: Source::Component, key: "mass".into(), format }
+                    }
+                });
+            }
+            let (x0, y0, x1, y1, cap, pitch) =
+                (number(&mut rng), number(&mut rng), number(&mut rng), number(&mut rng), number(&mut rng), number(&mut rng));
+            // Each of the lines, the alignment and the wrapping picked on its own, so every combination comes up.
+            let lines = [0, 1, 2, 5, 1000, usize::MAX][pick(&mut rng, 6)];
+            let (align, wrap) = ([HAlign::Left, HAlign::Centre, HAlign::Right][pick(&mut rng, 3)], pick(&mut rng, 2) == 0);
+            (round, Content(parts), (x0, y0, x1, y1, cap, pitch), lines, align, wrap)
+        })
+        .collect();
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8);
+    let chunk = rounds.len().div_ceil(workers);
+    let (accepted, combinations) = std::thread::scope(|s| {
+        let handles: Vec<_> = rounds
+            .chunks(chunk)
+            .map(|slice| {
+                s.spawn(move || {
+                    let mut local_accepted = 0usize;
+                    let mut local_combos = std::collections::BTreeSet::new();
+                    for &(round, ref content, (x0, y0, x1, y1, cap, pitch), lines, align, wrap) in slice {
+                        let strings: Vec<&str> = content
+                            .0
+                            .iter()
+                            .flat_map(|p| match p {
+                                Part::Text(t) => vec![t.as_str()],
+                                Part::Field { key, format, .. } => [Some(key.as_str()), format.unit.as_deref()].into_iter().flatten().collect(),
+                            })
+                            .collect();
+                        let bytes: usize = strings.iter().map(|s| s.len()).sum();
+                        let clean = strings.iter().all(|s| s.chars().all(|c| c == '\n' || !c.is_control()));
+                        let valid = content.0.len() <= MAX_PARTS && bytes <= MAX_TEXT_BYTES && clean;
+                        assert_eq!(content.validate().is_ok(), valid, "round {round}: {} parts, {bytes} bytes, clean {clean}", content.0.len());
+                        local_accepted += usize::from(valid);
+                        let back: Content = serde_json::from_value(serde_json::to_value(content).unwrap()).unwrap();
+                        assert_eq!(&back, content);
+                        let fit = Fit { max_chars: Some(30), wide_max_chars: Some(20), wrap: false };
+                        for s in &strings {
+                            let count = s.chars().filter(|&c| c != '\n').count();
+                            let max = if s.chars().any(is_wide) { 20 } else { 30 };
+                            assert_eq!(fit.warn_chars(s), (count > max as usize).then_some(Warning::Chars { count, max }), "{s:?}");
+                        }
+                        local_combos.insert((lines, align as u8, wrap));
+                        let value_box = rect(x0, y0, x1, y1);
+                        let on_paper = [x0, y0, x1, y1].iter().all(|v| v.abs() <= MAX_COORDINATE_MM);
+                        let sane = on_paper && [cap, pitch].iter().all(|v| v.is_finite() && *v > 0.0) && x0 <= x1 && y0 <= y1;
+                        let placed = place_lines(value_box, lines, cap, pitch, align, wrap);
+                        assert_eq!(placed.is_ok(), sane, "{value_box:?} {cap} {pitch}");
+                        if let Ok((at, warning)) = placed {
+                            assert!(at.is_finite() && at.x >= x0 && at.x <= x1 && at.y <= y1, "{at:?} in {value_box:?}");
+                            if lines == 1 && warning.is_none() {
+                                // Its baseline in the box, and its descenders above the line's inner edge, the padding below it.
+                                assert!(at.y >= y0 - EPS && at.y - cap * DESCENDER_OF_CAP >= y0 - PADDING_MM - EPS, "{at:?} {cap} in {value_box:?}");
+                            }
+                        }
+                    }
+                    (local_accepted, local_combos)
+                })
             })
             .collect();
-        let bytes: usize = strings.iter().map(|s| s.len()).sum();
-        let clean = strings.iter().all(|s| s.chars().all(|c| c == '\n' || !c.is_control()));
-        let valid = content.0.len() <= MAX_PARTS && bytes <= MAX_TEXT_BYTES && clean;
-        assert_eq!(content.validate().is_ok(), valid, "round {round}: {} parts, {bytes} bytes, clean {clean}", content.0.len());
-        accepted += usize::from(valid);
-        let back: Content = serde_json::from_value(serde_json::to_value(&content).unwrap()).unwrap();
-        assert_eq!(back, content);
-        let fit = Fit { max_chars: Some(30), wide_max_chars: Some(20), wrap: false };
-        for s in &strings {
-            let count = s.chars().filter(|&c| c != '\n').count();
-            let max = if s.chars().any(is_wide) { 20 } else { 30 };
-            assert_eq!(fit.warn_chars(s), (count > max as usize).then_some(Warning::Chars { count, max }), "{s:?}");
+        let mut accepted = 0usize;
+        let mut combinations = std::collections::BTreeSet::new();
+        for h in handles {
+            let (a, c) = h.join().unwrap();
+            accepted += a;
+            combinations.extend(c);
         }
-        let (x0, y0, x1, y1, cap, pitch) =
-            (number(&mut rng), number(&mut rng), number(&mut rng), number(&mut rng), number(&mut rng), number(&mut rng));
-        // Each of the lines, the alignment and the wrapping picked on its own, so every combination comes up.
-        let lines = [0, 1, 2, 5, 1000, usize::MAX][pick(&mut rng, 6)];
-        let (align, wrap) = ([HAlign::Left, HAlign::Centre, HAlign::Right][pick(&mut rng, 3)], pick(&mut rng, 2) == 0);
-        combinations.insert((lines, align as u8, wrap));
-        let value_box = rect(x0, y0, x1, y1);
-        let on_paper = [x0, y0, x1, y1].iter().all(|v| v.abs() <= MAX_COORDINATE_MM);
-        let sane = on_paper && [cap, pitch].iter().all(|v| v.is_finite() && *v > 0.0) && x0 <= x1 && y0 <= y1;
-        let placed = place_lines(value_box, lines, cap, pitch, align, wrap);
-        assert_eq!(placed.is_ok(), sane, "{value_box:?} {cap} {pitch}");
-        if let Ok((at, warning)) = placed {
-            assert!(at.is_finite() && at.x >= x0 && at.x <= x1 && at.y <= y1, "{at:?} in {value_box:?}");
-            if lines == 1 && warning.is_none() {
-                // Its baseline in the box, and its descenders above the line's inner edge, the padding below it.
-                assert!(at.y >= y0 - EPS && at.y - cap * DESCENDER_OF_CAP >= y0 - PADDING_MM - EPS, "{at:?} {cap} in {value_box:?}");
-            }
-        }
-    }
+        (accepted, combinations)
+    });
     assert!(accepted > 500, "{accepted}");
     assert_eq!(combinations.len(), 6 * 3 * 2, "every lines, alignment and wrapping together");
 }

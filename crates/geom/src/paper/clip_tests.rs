@@ -319,13 +319,35 @@ fn a_dashed_curve_keeps_its_pattern() {
     assert!((dashes.phase_mm - (0.5 + before).rem_euclid(3.0)).abs() < 1e-8, "{dashes:?}, {before}");
 }
 
+/// Conservative axis-aligned box containing every point of `seg` (control-point hull for curves,
+/// circle box for arcs). Any point `q` farther than `tol` from this box is guaranteed to be
+/// farther than `tol` from `seg`.
+fn seg_bounds(seg: &Seg2) -> (Vec2, Vec2) {
+    let hull = |pts: &[Vec2]| {
+        pts.iter().fold((Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY)), |(lo, hi), q| {
+            (Vec2::new(lo.x.min(q.x), lo.y.min(q.y)), Vec2::new(hi.x.max(q.x), hi.y.max(q.y)))
+        })
+    };
+    match *seg {
+        Seg2::Line { a, b } => hull(&[a, b]),
+        Seg2::Arc { center, radius, .. } => (Vec2::new(center.x - radius, center.y - radius), Vec2::new(center.x + radius, center.y + radius)),
+        Seg2::Cubic { p0, p1, p2, p3 } => hull(&[p0, p1, p2, p3]),
+        Seg2::Conic { a, apex, b, .. } => hull(&[a, apex, b]),
+        Seg2::Bezier { n, ref p } => hull(&p[..=usize::from(n)]),
+    }
+}
+
+fn within_bounds(lo: Vec2, hi: Vec2, q: Vec2, tol: f64) -> bool {
+    q.x >= lo.x - tol && q.x <= hi.x + tol && q.y >= lo.y - tol && q.y <= hi.y + tol
+}
+
 /// How far `q` is from `seg`: by `closest_param`, else by the nearest of 4096 samples, refined by
 /// halving the step about it (`closest_param` starts from 64 samples, and on a hairpin can settle
 /// on the other side of it).
 fn distance(seg: &Seg2, q: Vec2) -> f64 {
     let d = |t: f64| seg.point_at(t.clamp(0.0, 1.0)).dist(q);
     let near = d(seg.closest_param(q));
-    if near < 1e-6 {
+    if near < 1e-6 || matches!(seg, Seg2::Line { .. } | Seg2::Arc { .. }) {
         return near;
     }
     let mut t = (0..=4096).map(|k| k as f64 / 4096.0).min_by(|a, b| d(*a).total_cmp(&d(*b))).unwrap_or(0.0);
@@ -408,11 +430,12 @@ fn fuzzed_clips_keep_exactly_what_lies_inside() {
         for seg in &out {
             assert!(depth(&clip, seg.point_at(0.5)) > -1e-6, "case {case}: {seg:?} outside {clip:?}");
         }
+        let out_bounds: Vec<(Vec2, Vec2)> = out.iter().map(|s| seg_bounds(s)).collect();
         for seg in &path {
             for k in 0..=16 {
                 let q = seg.point_at(k as f64 / 16.0);
                 if depth(&clip, q) > 1e-6 {
-                    let drawn = out.iter().any(|s| distance(s, q) < 1e-6);
+                    let drawn = out.iter().zip(&out_bounds).any(|(s, &(lo, hi))| within_bounds(lo, hi, q, 1e-6) && distance(s, q) < 1e-6);
                     assert!(drawn, "case {case}: {q:?} inside {clip:?} isn't drawn: {path:?} by {clip:?}");
                 }
             }
@@ -488,11 +511,15 @@ fn shapes_at_the_clips_edge_keep_exactly_what_lies_inside() {
                 assert!(depth(&clip, q) > -3.0 * crate::EPS, "{name}: {q:?} of {seg:?} is outside {clip:?}");
             }
         }
+        let out_bounds: Vec<(Vec2, Vec2)> = out.iter().map(|s| seg_bounds(s)).collect();
         for seg in &path {
             for k in 0..=64 {
                 let q = seg.point_at(k as f64 / 64.0);
                 if depth(&clip, q) > 1e-6 {
-                    assert!(out.iter().any(|s| distance(s, q) < 1e-6), "{name}: {q:?} inside isn't drawn");
+                    assert!(
+                        out.iter().zip(&out_bounds).any(|(s, &(lo, hi))| within_bounds(lo, hi, q, 1e-6) && distance(s, q) < 1e-6),
+                        "{name}: {q:?} inside isn't drawn"
+                    );
                 }
             }
         }

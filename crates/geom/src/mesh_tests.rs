@@ -133,22 +133,45 @@ fn the_tree_counts_the_crossings_and_answers_inside_as_the_scan_on_random_meshes
     let lo = Vec3::new(-3.0, -2.0, -1.0);
     let hi = Vec3::new(4.0, 2.5, 1.5);
     let meshes = [grid_box(lo, hi, 6), soup(300, 5.0, &mut rng), soup(40, 1e-3, &mut rng)];
-    for (n, m) in meshes.iter().enumerate() {
+    let cases: Vec<Vec<(usize, Vec3, Vec3)>> = meshes
+        .iter()
+        .map(|m| {
+            (0..3000)
+                .map(|k| {
+                    let p = match k % 4 {
+                        0 => rng.vec(6.0),
+                        1 => rng.vec(2e-3),
+                        // On a vertex.
+                        2 => m.positions[k % m.positions.len()],
+                        _ => rng.within(lo, hi),
+                    };
+                    (k, p, direction(k, &mut rng))
+                })
+                .collect()
+        })
+        .collect();
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8);
+    for (n, (m, pts)) in meshes.iter().zip(&cases).enumerate() {
         let tree = m.inside_index();
         assert!(tree.tree.is_some() && tree.loose.is_empty(), "mesh {n}: every triangle is in the hierarchy");
-        let mut inside = 0;
-        for k in 0..3000 {
-            let p = match k % 4 {
-                0 => rng.vec(6.0),
-                1 => rng.vec(2e-3),
-                // On a vertex.
-                2 => m.positions[k % m.positions.len()],
-                _ => rng.within(lo, hi),
-            };
-            let d = direction(k, &mut rng);
-            assert_same(m, &tree, p, d, &format!("mesh {n}, point {k}"));
-            inside += usize::from(tree.contains(p));
-        }
+        let chunk = pts.len().div_ceil(workers);
+        let tree_ref = &tree;
+        let inside: usize = std::thread::scope(|s| {
+            let handles: Vec<_> = pts
+                .chunks(chunk)
+                .map(|slice| {
+                    s.spawn(move || {
+                        let mut count = 0usize;
+                        for &(k, p, d) in slice {
+                            assert_same(m, tree_ref, p, d, &format!("mesh {n}, point {k}"));
+                            count += usize::from(tree_ref.contains(p));
+                        }
+                        count
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
         assert!(n != 0 || (inside > 500 && inside < 2500), "the box has points inside and outside: {inside}");
     }
 }
@@ -174,10 +197,25 @@ fn points_on_the_corners_edges_and_faces_of_a_box_answer_as_the_scan() {
         })
         .collect();
     points.extend(near);
-    for (k, p) in points.iter().enumerate() {
-        let d = direction(k, &mut rng);
-        assert_same(&m, &tree, *p, d, &format!("point {k}"));
-    }
+    let cases: Vec<(usize, Vec3, Vec3)> = points.into_iter().enumerate().map(|(k, p)| (k, p, direction(k, &mut rng))).collect();
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8);
+    let chunk = cases.len().div_ceil(workers);
+    let (m_ref, tree_ref) = (&m, &tree);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = cases
+            .chunks(chunk)
+            .map(|slice| {
+                s.spawn(move || {
+                    for &(k, p, d) in slice {
+                        assert_same(m_ref, tree_ref, p, d, &format!("point {k}"));
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 #[test]
@@ -221,21 +259,60 @@ fn degenerate_and_non_finite_triangles_and_points_answer_as_the_scan() {
     ];
     points.extend((0..2000).map(|_| rng.vec(1.5)));
     points.extend((0..200).map(|_| rng.vec(1e300)));
-    for (k, p) in points.iter().enumerate() {
-        let d = direction(k, &mut rng);
-        assert_same(&m, &tree, *p, d, &format!("point {k}"));
-    }
+    let cases: Vec<(usize, Vec3, Vec3)> = points.into_iter().enumerate().map(|(k, p)| (k, p, direction(k, &mut rng))).collect();
     // A box of huge coordinates, and one of tiny ones.
     let huge = (Vec3::new(1e300, 1e300, 1e300), Vec3::new(1.5e300, 1.2e300, 1.7e300));
     let tiny = (Vec3::new(1e-300, 0.0, 2e-300), Vec3::new(3e-300, 1e-300, 4e-300));
-    for (lo, hi) in [huge, tiny] {
-        let m = grid_box(lo, hi, 3);
-        let tree = m.inside_index();
-        for k in 0..1000usize {
-            let p = if k.is_multiple_of(2) { rng.within(lo, hi) } else { rng.within(lo * 0.5, hi * 2.0) };
-            let d = direction(k, &mut rng);
-            assert_same(&m, &tree, p, d, &format!("scaled box, point {k}"));
+    let scaled: Vec<(Mesh, Vec<(usize, Vec3, Vec3)>)> = [huge, tiny]
+        .into_iter()
+        .map(|(lo, hi)| {
+            let sm = grid_box(lo, hi, 3);
+            let sc: Vec<_> = (0..1000usize)
+                .map(|k| {
+                    let p = if k.is_multiple_of(2) { rng.within(lo, hi) } else { rng.within(lo * 0.5, hi * 2.0) };
+                    (k, p, direction(k, &mut rng))
+                })
+                .collect();
+            (sm, sc)
+        })
+        .collect();
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8);
+    let chunk = cases.len().div_ceil(workers);
+    let (m_ref, tree_ref) = (&m, &tree);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = cases
+            .chunks(chunk)
+            .map(|slice| {
+                s.spawn(move || {
+                    for &(k, p, d) in slice {
+                        assert_same(m_ref, tree_ref, p, d, &format!("point {k}"));
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
+    });
+    for (sm, sc) in &scaled {
+        let stree = sm.inside_index();
+        let stree_ref = &stree;
+        let schunk = sc.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = sc
+                .chunks(schunk)
+                .map(|slice| {
+                    s.spawn(move || {
+                        for &(k, p, d) in slice {
+                            assert_same(sm, stree_ref, p, d, &format!("scaled box, point {k}"));
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
     }
     // No triangles at all.
     let empty = Mesh::default();
