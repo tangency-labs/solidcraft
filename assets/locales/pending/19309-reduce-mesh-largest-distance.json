@@ -1,0 +1,58 @@
+{
+  "en": {
+    "ui.mesh_reduce.deviation": "Largest distance from the original: {distance}.",
+    "ui.mesh_reduce.max_deviation": "Largest distance",
+    "ui.mesh_reduce.max_deviation_none": "no limit",
+    "ui.mesh_reduce.max_deviation_tip": "The largest distance the reduced mesh may lie from the original. Where the target would move the surface further, more triangles are kept. Leave it empty for no limit.",
+    "ui.mesh_reduce.volume_change": "Volume change: {percent} %."
+  },
+  "ar": {
+    "ui.mesh_reduce.deviation": "أكبر مسافة عن الأصل: {distance}.",
+    "ui.mesh_reduce.max_deviation": "أكبر مسافة",
+    "ui.mesh_reduce.max_deviation_none": "بلا حد",
+    "ui.mesh_reduce.max_deviation_tip": "أكبر مسافة يجوز أن تبتعد بها الشبكة المخفّضة عن الأصل. إذا كان الهدف سيحرّك السطح أكثر من ذلك، يُحتفظ بمثلثات أكثر. اتركه فارغًا لعدم وضع حد.",
+    "ui.mesh_reduce.volume_change": "تغيّر الحجم: {percent} %."
+  },
+  "de": {
+    "ui.mesh_reduce.deviation": "Größter Abstand vom Original: {distance}.",
+    "ui.mesh_reduce.max_deviation": "Größter Abstand",
+    "ui.mesh_reduce.max_deviation_none": "keine Grenze",
+    "ui.mesh_reduce.max_deviation_tip": "So weit darf das reduzierte Netz höchstens vom Original abweichen. Würde das Ziel die Oberfläche weiter verschieben, bleiben mehr Dreiecke erhalten. Leer lassen für keine Grenze.",
+    "ui.mesh_reduce.volume_change": "Volumenänderung: {percent} %."
+  },
+  "he": {
+    "ui.mesh_reduce.deviation": "המרחק הגדול ביותר מהמקור: {distance}.",
+    "ui.mesh_reduce.max_deviation": "המרחק הגדול ביותר",
+    "ui.mesh_reduce.max_deviation_none": "ללא הגבלה",
+    "ui.mesh_reduce.max_deviation_tip": "המרחק הגדול ביותר שהרשת המצומצמת יכולה להיות ממנו מהמקור. אם היעד היה מזיז את פני השטח רחוק יותר, נשמרים יותר משולשים. השאירו ריק ללא הגבלה.",
+    "ui.mesh_reduce.volume_change": "שינוי בנפח: {percent} %."
+  },
+  "ja": {
+    "ui.mesh_reduce.deviation": "元のメッシュからの最大距離: {distance}。",
+    "ui.mesh_reduce.max_deviation": "最大距離",
+    "ui.mesh_reduce.max_deviation_none": "制限なし",
+    "ui.mesh_reduce.max_deviation_tip": "削減後のメッシュが元のメッシュから離れてよい最大距離です。目標まで減らすと面がそれより動く場合は、より多くの三角形を残します。空欄なら制限なしです。",
+    "ui.mesh_reduce.volume_change": "体積の変化: {percent} %。"
+  },
+  "ko": {
+    "ui.mesh_reduce.deviation": "원본과의 최대 거리: {distance}.",
+    "ui.mesh_reduce.max_deviation": "최대 거리",
+    "ui.mesh_reduce.max_deviation_none": "제한 없음",
+    "ui.mesh_reduce.max_deviation_tip": "줄인 메시가 원본에서 벗어날 수 있는 최대 거리입니다. 목표까지 줄이면 표면이 그보다 더 움직이는 경우 삼각형을 더 남깁니다. 비워 두면 제한이 없습니다.",
+    "ui.mesh_reduce.volume_change": "부피 변화: {percent} %."
+  },
+  "vi": {
+    "ui.mesh_reduce.deviation": "Khoảng cách lớn nhất so với lưới gốc: {distance}.",
+    "ui.mesh_reduce.max_deviation": "Khoảng cách lớn nhất",
+    "ui.mesh_reduce.max_deviation_none": "không giới hạn",
+    "ui.mesh_reduce.max_deviation_tip": "Khoảng cách lớn nhất mà lưới đã giảm được phép lệch khỏi lưới gốc. Nếu mục tiêu làm bề mặt lệch xa hơn, nhiều tam giác hơn sẽ được giữ lại. Để trống nếu không giới hạn.",
+    "ui.mesh_reduce.volume_change": "Thay đổi thể tích: {percent} %."
+  },
+  "zh": {
+    "ui.mesh_reduce.deviation": "与原网格的最大距离：{distance}。",
+    "ui.mesh_reduce.max_deviation": "最大距离",
+    "ui.mesh_reduce.max_deviation_none": "不限制",
+    "ui.mesh_reduce.max_deviation_tip": "简化后的网格与原网格之间允许的最大距离。如果目标会使表面偏离更远，则保留更多三角形。留空表示不限制。",
+    "ui.mesh_reduce.volume_change": "体积变化：{percent} %。"
+  }
+}

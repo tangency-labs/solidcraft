@@ -152,6 +152,95 @@ fn reduction_rejects_invalid_and_unreachable_requests_atomically() {
     }
 }
 
+/// A design with a closed mesh ball of 10 mm radius as the body `Mesh`, 2,208 triangles.
+fn mesh_ball() -> Session {
+    let (rings, sides) = (24u32, 48u32);
+    let mut positions = vec![0.0, 0.0, 10.0];
+    for i in 1..rings {
+        let down = std::f64::consts::PI * f64::from(i) / f64::from(rings);
+        for j in 0..sides {
+            let round = std::f64::consts::TAU * f64::from(j) / f64::from(sides);
+            positions.extend([10.0 * down.det_sin() * round.det_cos(), 10.0 * down.det_sin() * round.det_sin(), 10.0 * down.det_cos()]);
+        }
+    }
+    positions.extend([0.0, 0.0, -10.0]);
+    let (at, last) = (|i: u32, j: u32| 1 + (i - 1) * sides + j % sides, 1 + (rings - 1) * sides);
+    let mut triangles = Vec::new();
+    for j in 0..sides {
+        triangles.extend([0, at(1, j), at(1, j + 1), last, at(rings - 1, j + 1), at(rings - 1, j)]);
+        for i in 1..rings - 1 {
+            triangles.extend([at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+        }
+    }
+    let mut s = imported_box();
+    let FeatureKind::MeshImport { meshes, .. } = &mut s.doc_mut().features[0].kind else { panic!("mesh") };
+    meshes[0].positions = positions.into();
+    meshes[0].triangles = triangles.into();
+    s.refresh();
+    s
+}
+
+/// #19309: a largest distance keeps as many triangles as it needs, the reply and the warning say
+/// what the reduction cost in shape, and the limit is kept when the design is changed or reopened.
+#[test]
+fn reduction_keeps_within_a_largest_distance_and_says_what_it_cost() {
+    let mut s = mesh_ball();
+    assert!(s.model.state().body("Mesh").unwrap().body.is_closed_mesh());
+    let count = |s: &Session, name: &str| s.model.state().body(name).unwrap().body.triangle_mesh().unwrap().1.len() as u64;
+
+    let free = run(&mut s, "mesh.reduce", json!({"body": "Mesh", "percentage": 4}));
+    assert_eq!(free["achieved_triangles"], free["target_triangles"], "{free}");
+    assert!(free.get("deviation").is_none(), "not measured unless a limit is set");
+    let lost = free["volume_change_percent"].as_f64().unwrap();
+    assert!(lost < -1.0, "a coarser ball holds less: {lost} %");
+    assert!(free["warning"].as_str().unwrap().contains("the volume is"), "{free}");
+    run(&mut s, "edit.undo", json!({}));
+
+    run(&mut s, "parameters.add", json!({"name": "near", "expression": "0.2 mm"}));
+    let near = run(&mut s, "mesh.reduce", json!({"body": "Mesh", "percentage": 4, "max_deviation": "near", "name": "Reduce"}));
+    let (achieved, target) = (near["achieved_triangles"].as_u64().unwrap(), near["target_triangles"].as_u64().unwrap());
+    assert!(achieved > target && achieved < near["original_triangles"].as_u64().unwrap(), "{near}");
+    let deviation = near["deviation"].as_f64().unwrap();
+    assert!(deviation > 0.02 && deviation <= 0.2, "{deviation}");
+    assert!(near["warning"].as_str().unwrap().contains("to stay within 0.2 mm of the original"), "{near}");
+    let name = near["created_bodies"][0].as_str().unwrap().to_owned();
+    assert!(s.model.state().body(&name).unwrap().body.is_closed_mesh());
+
+    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(count(&reopened, &name), achieved);
+    run(&mut s, "parameters.change", json!({"name": "near", "expression": "0.05 mm"}));
+    assert!(count(&s, &name) > achieved, "a nearer limit keeps more triangles");
+    run(&mut s, "parameters.change", json!({"name": "near", "expression": "5 mm"}));
+    assert_eq!(count(&s, &name), target, "a far limit reaches the count");
+    run(&mut s, "edit.undo", json!({}));
+
+    // Moved bodies: the distance is read between the two where they stand.
+    let mut s = mesh_ball();
+    run(&mut s, "solid.move", json!({"bodies": ["Mesh"], "translate": [100, 0, 0]}));
+    let moved = run(&mut s, "mesh.reduce", json!({"body": "Mesh", "percentage": 4, "max_deviation": 0.2}));
+    let read = moved["deviation"].as_f64().unwrap();
+    assert!(read > 0.02 && read <= 0.2, "read between the two where they stand: {read}");
+}
+
+#[test]
+fn a_largest_distance_that_cannot_be_kept_is_refused() {
+    let mut s = mesh_ball();
+    let before = s.doc.to_json();
+    for (most, why) in [
+        (json!(1e-9), "no mesh with fewer triangles"),
+        (json!(0), "greater than 0"),
+        (json!(-1), "greater than 0"),
+        (json!("nope"), "max_deviation"),
+        (json!("5 deg"), "max_deviation"),
+        (json!([1]), "max_deviation"),
+        (json!(true), "max_deviation"),
+    ] {
+        let error = s.execute("mesh.reduce", &json!({"body": "Mesh", "percentage": 50, "max_deviation": most})).unwrap_err().to_string();
+        assert!(error.contains(why), "{most}: {error}");
+        assert_eq!(s.doc.to_json(), before, "{most}");
+    }
+}
+
 #[test]
 fn reduction_reports_actual_count_for_a_noisy_mesh() {
     let mut s = subdivided_box();

@@ -1010,6 +1010,7 @@ markup.edit .at Point3
 measurement.add .items[]<MeasurementPick>.at Point3
 measurement.edit .items[]<MeasurementPick>.at Point3
 mesh.convert .tolerance LengthExpr
+mesh.reduce .max_deviation LengthExpr
 mesh.section_stack .from LengthExpr
 mesh.section_stack .plane<SketchPlane>.face Point3
 mesh.section_stack .plane<SketchPlane>.origin PointExpr3

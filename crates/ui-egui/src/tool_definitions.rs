@@ -168,7 +168,7 @@ pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 vec![Field::toggle("repair", "Repair mesh first", repair), Field::toggle("replace_source", "Replace source mesh", replace_source)],
             ),
         ],
-        Kind::MeshReduce { mode, count, percentage, replace_source } => {
+        Kind::MeshReduce { mode, count, percentage, max_deviation, replace_source } => {
             let target = if *mode == 0 {
                 Field::expr("percentage", "Retained percentage", percentage, "")
             } else {
@@ -177,6 +177,8 @@ pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             vec![
                 Field::segments("target", "Target", mode, &["Retained percentage", "Triangle count"], &[]),
                 target,
+                Field::expr("max_deviation", tr!("ui.mesh_reduce.max_deviation"), max_deviation, tr!("ui.mesh_reduce.max_deviation_none"))
+                    .with_help(tr!("ui.mesh_reduce.max_deviation_tip")),
                 Field::section("mesh_reduce_options", "Options", true, vec![Field::toggle("replace_source", "Replace source mesh", replace_source)]),
             ]
         }
