@@ -555,7 +555,8 @@ its menu offers:
 A projection whose source is gone keeps the last geometry it was stored with (Update
 References stores it) and says it is lost; it is never moved onto another copy of the part
 or a nearby edge. **Repair Link…** in a lost projection's menu (while its sketch is edited)
-starts a pick: the edge, face or vertex clicked next becomes its source
+starts a pick: the edge, face or vertex clicked next becomes its source, or the whole body
+clicked when the projection was made from a body
 (`sketch.repair_link {link, ref}`), keeping its curve ids and the constraints on them when the
 new geometry has the same shape. `sketch.references` lists every projection with its source,
 placements and status; `stale` means the model already shows the projection where its source

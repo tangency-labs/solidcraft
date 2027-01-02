@@ -67,6 +67,8 @@ fn tool_kinds(cmd: &str) -> Accept {
     match cmd {
         // It measures seams: a face it ignores lights nothing over the seam colours it draws.
         "inspect.continuity" => selection::EDGES,
+        // It takes the body a face is on.
+        "sketch.repair_link" if crate::sketch_tools::repairs_body() => selection::FACES,
         _ => EVERYTHING,
     }
 }
