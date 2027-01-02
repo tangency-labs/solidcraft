@@ -191,6 +191,49 @@ mod tests {
         assert_eq!(viewport_present_mode(true, PresentMode::AutoVsync, &wayland), PresentMode::AutoVsync);
     }
 
+    /// #36882: a panel dragged out of the main window gets its window made again on release. That
+    /// let go of every window's surface, so the main window, which stayed open, never painted
+    /// again. The surface host hears what is let go: that one window, not all of them.
+    #[test]
+    fn a_window_made_again_lets_go_of_its_own_surface_only() {
+        use crate::{SurfaceHost, egui_wgpu, painter::Painter, wgpu};
+        use egui::ViewportId;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Released {
+            One(ViewportId),
+            All,
+        }
+
+        #[derive(Default)]
+        struct RecordingHost(Mutex<Vec<Released>>);
+        impl SurfaceHost for RecordingHost {
+            fn create_target(
+                &self,
+                _viewport_id: ViewportId,
+                _window: &Arc<winit::window::Window>,
+                _backend: wgpu::Backend,
+            ) -> Option<wgpu::SurfaceTarget<'static>> {
+                None
+            }
+            fn release(&self, viewport_id: ViewportId) {
+                self.0.lock().unwrap().push(Released::One(viewport_id));
+            }
+            fn release_all(&self, _surfaces_released: bool) {
+                self.0.lock().unwrap().push(Released::All);
+            }
+        }
+
+        let host = Arc::new(RecordingHost::default());
+        let config = egui_wgpu::WgpuConfiguration::default();
+        let mut painter = pollster::block_on(Painter::new(egui::Context::default(), config, false, egui_wgpu::RendererOptions::default()))
+            .with_surface_host(Some(Arc::clone(&host) as Arc<dyn SurfaceHost>));
+        let panel = ViewportId::from_hash_of("panel window");
+        pollster::block_on(painter.set_window(panel, None)).unwrap();
+        assert_eq!(*host.0.lock().unwrap(), vec![Released::One(panel)], "the main window keeps its surface");
+    }
+
     #[test]
     fn a_surface_that_only_waits_and_a_chosen_mode_without_vsync_are_kept() {
         assert_eq!(viewport_present_mode(false, PresentMode::AutoVsync, &[PresentMode::Fifo]), PresentMode::AutoVsync);
