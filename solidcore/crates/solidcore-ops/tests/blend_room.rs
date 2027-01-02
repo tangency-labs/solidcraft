@@ -8463,3 +8463,45 @@ fn a_blend_wider_than_a_step_takes_its_side_with_the_lines_on_it() {
         }
     }
 }
+
+/// SolidCraft #46755: where the blend is refused once the lines along the step's side are out, the
+/// refusal names the corner by its place in the part as it was given, lines included. The corner is the
+/// one of `a_corner_no_setback_builds_is_refused_at_its_vertex_with_the_cause`, on a box beside the
+/// plate.
+#[test]
+fn a_corner_refused_beside_a_lined_step_is_named_in_the_part_with_the_lines() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::Curve as Line;
+    use solidcore_ops::trim::split_face_by_curves;
+    use solidcore_ops::UncertifiedWhy;
+    all_fixes();
+    let plate = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
+    let step = make_box([0.0, 10.0, 10.0], [40.0, 10.0, 3.0]).unwrap();
+    let apart = make_box([60.0, 0.0, 0.0], [5.0, 5.5, 7.0]).unwrap();
+    let part = boolean(plate, step, BooleanOp::Union).unwrap().unwrap();
+    let (record, order) = part.to_record().unwrap();
+    let line = [Line::Line {
+        start: [0.0, 10.0, 11.5],
+        end: [40.0, 10.0, 11.5],
+    }];
+    let part = (0..record.faces.len())
+        .find_map(|f| split_face_by_curves(&part, &order, f, &line, 1e-6).ok())
+        .unwrap()
+        .0;
+    let part = boolean(part, apart, BooleanOp::Union).unwrap().unwrap();
+    let corner = [65.0, 5.5, 7.0];
+    let edges = [
+        [20.0, 10.0, 13.0],
+        [62.5, 5.5, 7.0],
+        [65.0, 2.75, 7.0],
+        [65.0, 5.5, 3.5],
+    ]
+    .map(|p| edge_at(&part, p));
+    let at = vertex_at(&part, corner);
+    let sizes = [4.0, 2.0, 3.0, 4.0];
+    let e = blend(&part, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap_err();
+    let Error::SetbackUncertified { vertex, why, .. } = e else {
+        panic!("{e:?}");
+    };
+    assert_eq!((vertex, why), (Some(at), UncertifiedWhy::ConvexFill));
+}

@@ -31,8 +31,17 @@ struct Cleared {
     body: Body,
     /// The body's count of changes when it was copied.
     seen: u64,
+    places: Places,
+}
+
+/// Where the copy's edges and vertices were before the lines came out.
+struct Places {
     /// For each edge of the copy, its place in the caller's list.
-    places: Vec<Option<usize>>,
+    edges: Vec<Option<usize>>,
+    /// For each edge of the copy, its place in the body's own list.
+    own_edges: Vec<Option<usize>>,
+    /// For each vertex of the copy, its place in the body's own list.
+    vertices: Vec<Option<usize>>,
 }
 
 /// The blend `asked` for on a copy of `body` without the lines it takes off whole with a narrow side,
@@ -74,7 +83,7 @@ pub(super) fn blend_without_lines(
         .edges
         .iter()
         .enumerate()
-        .filter_map(|(i, pick)| Some((i, places.iter().position(|p| *p == Some(*pick))?)))
+        .filter_map(|(i, pick)| Some((i, places.edges.iter().position(|p| *p == Some(*pick))?)))
         .collect();
     let edges: Vec<usize> = found.iter().map(|&(_, place)| place).collect();
     let sizes: Vec<f64> = found
@@ -115,11 +124,11 @@ pub(super) fn blend_without_lines(
     Ok(Some(Blended { dropped, ..made }))
 }
 
-/// `e` with the edges it names by their places in the caller's list, `places` for each edge of the
-/// body without the lines.
-fn for_caller(mut e: Error, places: &[Option<usize>]) -> Error {
+/// `e` with the edges and vertices it names by their `places` in the body with the lines: a refused
+/// edge in the caller's list, a turn's side edge and a corner's vertex in the body's own.
+fn for_caller(mut e: Error, places: &Places) -> Error {
     let named = |edge: &mut usize| {
-        if let Some(&Some(place)) = places.get(*edge) {
+        if let Some(&Some(place)) = places.edges.get(*edge) {
             *edge = place;
         }
     };
@@ -133,6 +142,12 @@ fn for_caller(mut e: Error, places: &[Option<usize>]) -> Error {
         } => {
             named(edge);
             named(continues_into);
+        }
+        Error::TurnRefused { side_edge, .. } => {
+            *side_edge = side_edge.and_then(|at| places.own_edges.get(at).copied().flatten());
+        }
+        Error::SetbackUncertified { vertex, .. } => {
+            *vertex = vertex.and_then(|at| places.vertices.get(at).copied().flatten());
         }
         _ => {}
     }
@@ -200,23 +215,37 @@ fn without_lines(
         {
             return Ok(None);
         }
-        for (place, &e) in order.iter().enumerate() {
-            if native.contains(&e) {
-                b.add_attribute(
-                    EntityRef::Edge(e),
-                    Attribute::application(LINE_PICKED_ID, Behavior::Copy, Picked(place)),
-                )?;
-            }
+        let vertices = b.vertex_list().to_vec();
+        for (place, &e) in native.iter().enumerate() {
+            b.add_attribute(
+                EntityRef::Edge(e),
+                Attribute::application(LINE_PICKED_ID, Behavior::Copy, Picked(place)),
+            )?;
         }
         remove_topological_joins(k, b, &swallowed.lines, &swallowed.ends)?;
         let left = b.edge_list().to_vec();
         if swallowed.lines.iter().any(|e| left.contains(e)) {
             return Ok(None);
         }
-        let places = left
+        let own_edges: Vec<Option<usize>> = left
             .iter()
             .map(|&e| picked_under(b, e, LINE_PICKED_ID).map(|(_, place)| place))
             .collect();
+        let places = Places {
+            edges: own_edges
+                .iter()
+                .map(|own| {
+                    let was = native.get((*own)?)?;
+                    order.iter().position(|e| e == was)
+                })
+                .collect(),
+            own_edges,
+            vertices: b
+                .vertex_list()
+                .iter()
+                .map(|v| vertices.iter().position(|was| was == v))
+                .collect(),
+        };
         untagged_under(b, LINE_PICKED_ID)?;
         Ok(Some(places))
     })?;

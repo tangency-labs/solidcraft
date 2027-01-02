@@ -871,26 +871,27 @@ fn sides_in_turns_leave_shared_vertex_refusals_unchanged() {
     assert_eq!(before, after);
 }
 
+/// The place of the edge of `body` that runs through `q`.
+fn find_edge(body: &Body, q: Vec3) -> usize {
+    measure_body("find_step_edge", body, |k, b| {
+        for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+            if runs_through(k, b, e, (q, 1e-6))? {
+                return Ok(Ok::<_, Error>(Some(i)));
+            }
+        }
+        Ok(Ok(None))
+    })
+    .unwrap()
+    .unwrap()
+    .unwrap()
+}
+
 /// #40031: `sides_in_turns` with `[Side::Concave, Side::Convex]` must refuse whenever the second
 /// (convex) turn rolls onto or touches a non-planar round face made by the first (concave) turn,
 /// preventing a low step from silently shifting outward when convex-first is unavailable. When the
 /// two rounds stay apart on a tall step, both orders succeed with the same volume.
 #[test]
 fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round() {
-    let find_edge = |body: &Body, q: Vec3| -> usize {
-        measure_body("find_step_edge", body, |k, b| {
-            for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
-                if runs_through(k, b, e, (q, 1e-6))? {
-                    return Ok(Ok::<_, Error>(Some(i)));
-                }
-            }
-            Ok(Ok(None))
-        })
-        .unwrap()
-        .unwrap()
-        .unwrap()
-    };
-
     // Low step (h = 5.402, r = 4.767 -> 2 r > h): concave-first must return None (body untouched),
     // while convex-first succeeds with the true convex-first S-curve volume.
     let base = crate::make_box([0.0, 0.0, 0.0], [30.0, 20.0, 10.0]).unwrap();
@@ -1557,4 +1558,73 @@ fn curvature_rounds_skip_the_touches_apart_second_try() {
     );
     assert!(refused.is_err(), "{refused:?}");
     assert_eq!(take_touches_apart_runs(), 0);
+}
+
+/// SolidCraft #46755: a 3 high step whose top edge runs on past its middle, where the top turns up by
+/// `atan(4 / 3)` there. A round of 4 touches the step's side 4 below the edge of the flat half and
+/// `4 tan(atan(3 / 4) / 2) = 4 / 3` below that of the leaning one (its faces turn through `atan(3 / 4)`).
+/// A line along the side 2 below the edge is beyond the second round's reach, so it does not come out
+/// for the first one's. On a step that is flat all along it does.
+#[test]
+fn a_line_stays_where_the_round_past_a_turn_of_the_top_does_not_reach_it() {
+    use crate::sweep::Curve;
+    for (far, comes_out) in [([16.0, 21.0], false), ([16.0, 13.0], true)] {
+        let plate = crate::make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
+        let step = crate::make_box([0.0, 10.0, 10.0], [20.0, 10.0, 3.0]).unwrap();
+        let section = |x: f64| -> Vec<Curve> {
+            let p = [
+                [10.0, 10.0],
+                [10.0, 13.0],
+                far,
+                [20.0, far[1]],
+                [20.0, 10.0],
+            ];
+            let at = |i: usize| [x, p[i % 5][0], p[i % 5][1]];
+            (0..5)
+                .map(|i| Curve::Line {
+                    start: at(i),
+                    end: at(i + 1),
+                })
+                .collect()
+        };
+        let rest = crate::sweep::loft(&[section(20.0), section(40.0)], 1, true).unwrap();
+        let mut part = plate;
+        for more in [step, rest] {
+            let joined = crate::boolean::boolean(part, more, crate::BooleanOp::Union);
+            part = joined.unwrap().unwrap();
+        }
+        let (record, order) = part.to_record().unwrap();
+        let line = [Curve::Line {
+            start: [0.0, 10.0, 11.0],
+            end: [40.0, 10.0, 11.0],
+        }];
+        let part = (0..record.faces.len())
+            .find_map(|f| crate::trim::split_face_by_curves(&part, &order, f, &line, 1e-6).ok())
+            .unwrap()
+            .0;
+        let mut edges = [5.0, 35.0]
+            .map(|x| find_edge(&part, Vec3::new(x, 10.0, 13.0)))
+            .to_vec();
+        edges.dedup();
+        let asked = Asked {
+            order: None,
+            edges: &edges,
+            each: &vec![4.0; edges.len()],
+            edge_turns: &[],
+        };
+        let options = BlendOptions {
+            edge_overflow: EdgeOverflow::RollPast,
+            ..BlendOptions::default()
+        };
+        let corners = Corners::Filled;
+        let made = swallowed_lines::blend_without_lines(
+            &part,
+            asked,
+            Blend::Round,
+            corners,
+            options,
+            InTurn::No,
+        );
+        assert_eq!(made.unwrap().is_some(), comes_out, "{far:?}");
+    }
 }

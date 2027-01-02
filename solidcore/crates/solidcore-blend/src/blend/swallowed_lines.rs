@@ -182,16 +182,33 @@ pub fn plan(
 
 /// The stretch of the line through `start` along `along` that the straight edges `picks` cover without
 /// a gap, from the edge of length `length` that starts there: a line across an edge cuts it in
-/// pieces, and the blend runs on over all of them that are picked.
+/// pieces, and the blend runs on over all of them that are picked. Only pieces between the planes
+/// of `normals` count: past a piece whose other face leans differently the blend reaches another
+/// depth.
 fn blended_span(
     k: &Kernel,
     b: &Brep,
     picks: &[EdgeId],
     (start, along, length): (Point3, Vec3, f64),
+    normals: [Vec3; 2],
     tol: f64,
 ) -> Result<[f64; 2]> {
     let mut stretches = Vec::new();
     for &e in picks {
+        let mut planes = Vec::new();
+        for f in edge::faces(b, e, None)? {
+            planes.extend(plane_normal(k, b, f)?);
+        }
+        let parallel = |a: Vec3, b: Vec3| a.cross(b).length() < SMOOTH;
+        let same = match (planes.as_slice(), normals) {
+            (&[p, q], [n, m]) => {
+                (parallel(p, n) && parallel(q, m)) || (parallel(p, m) && parallel(q, n))
+            }
+            _ => false,
+        };
+        if !same {
+            continue;
+        }
         let straight = match edge::curve(b, e)? {
             Some(curve) => curve.is_line(k, 3, tol)?.is_some(),
             None => false,
@@ -279,7 +296,7 @@ fn beside(
         return Ok(Vec::new());
     }
     let along = (end - start) / length;
-    let span = blended_span(k, b, same, (start, along, length), tol)?;
+    let span = blended_span(k, b, same, (start, along, length), normals, tol)?;
     let mut sides = Vec::new();
     for (i, pieces) in pieces.iter().enumerate() {
         let [Some(normal), Some(opposite)] = [normals.get(i), normals.get(1 - i)] else {
