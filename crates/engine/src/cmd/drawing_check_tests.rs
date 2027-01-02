@@ -2066,3 +2066,24 @@ fn a_row_of_a_part_number_is_the_same_row_when_its_parts_change() {
     let why = other_why(&checked(&mut s, json!({})), &list);
     assert!(why.starts_with("its quantity in row 1 is \"2\", ") && why.contains("where it is \"1\""), "{why}");
 }
+
+/// A rod whose thread the active Blank suppresses, in a view of Threaded with thread symbols (#46919): the
+/// view draws it uncut, and the title block's mass, that of Blank, is still told of with the one of Threaded.
+#[test]
+fn a_view_with_symbols_of_a_thread_only_its_configuration_has_is_told_of() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 32, "height": 24, "body_name": "Rod"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Rod"], "material": "Steel"}));
+    run(&mut s, "solid.thread", json!({"name": "T", "face": [32, 0, 12], "designation": "M64x6", "modeled": true}));
+    run(&mut s, "config.configure", json!({"features": ["T"]}));
+    for (name, blank) in [("Threaded", false), ("Blank", true)] {
+        run(&mut s, "config.row", json!({"name": name, "values": {"suppress:T": blank}}));
+    }
+    run(&mut s, "config.activate", json!({"row": "Blank"}));
+    let sheet = run(&mut s, "drawing.create", json!({}))["sheets"][0]["id"].clone();
+    let view =
+        json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": [120, 200], "configuration": "Threaded", "thread_symbols": true});
+    run(&mut s, "drawing.view.base", view);
+    let why = other_why(&checked(&mut s, json!({})), &sheet);
+    assert!(why.starts_with("its mass is \"0.61 kg\", from the active configuration `Blank`") && why.contains("where it is \"0.54 kg\""), "{why}");
+}
