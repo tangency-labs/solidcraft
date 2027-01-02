@@ -2419,7 +2419,7 @@ mod tests {
 
     /// Walls that stand on a closed outline of lines through `corners`, `height` tall, and a point on
     /// each of their top edges.
-    fn walls(corners: &[[f64; 2]], height: f64) -> (Body, Vec<Vec3>) {
+    fn walls_on(corners: &[[f64; 2]], height: f64) -> (Body, Vec<Vec3>) {
         let n = corners.len();
         let at = |k: usize| Vec2::new(corners[k % n][0], corners[k % n][1]);
         let segs: Vec<_> = (0..n).map(|k| solidcore_record::Seg2::Line { a: at(k), b: at(k + 1) }).collect();
@@ -2432,14 +2432,14 @@ mod tests {
     /// the far side is patched.
     #[test]
     fn a_flat_loop_that_crosses_itself_is_refused_with_the_place() {
-        let notched = |tip: f64| walls(&[[0.0, 0.0], [40.0, 0.0], [40.0, 30.0], [20.0, tip], [0.0, 30.0]], 17.0);
+        let notched = |tip: f64| walls_on(&[[0.0, 0.0], [40.0, 0.0], [40.0, 30.0], [20.0, tip], [0.0, 30.0]], 17.0);
         let refusal = |(sheet, top): (Body, Vec<Vec3>)| match patch_edges(&sheet, &top) {
-            Err(KernelError::Invalid(said)) => said,
+            Err(crate::KernelError::Invalid(said)) => said,
             other => panic!("not refused: {other:?}"),
         };
         let said = refusal(notched(-10.0));
         assert!(said.contains("crosses itself at [15, 0, 17]") || said.contains("crosses itself at [25, 0, 17]"), "{said}");
-        let said = refusal(walls(&[[0.0, 0.0], [40.0, 0.0], [10.0, 30.0], [30.0, 30.0]], 17.0));
+        let said = refusal(walls_on(&[[0.0, 0.0], [40.0, 0.0], [10.0, 30.0], [30.0, 30.0]], 17.0));
         assert!(said.contains("crosses itself at [20, 20, 17]"), "{said}");
         let (sheet, top) = notched(5.0);
         let lid = patch_edges(&sheet, &top).unwrap();
