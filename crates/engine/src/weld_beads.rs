@@ -2310,6 +2310,15 @@ impl Session {
         }
     }
 
+    /// What reading the design said, as it opens: not that its welds were built again where the bead of every weld it
+    /// shows is the one in its file, which stays ([`kept_as_saved`] says of each that this version builds otherwise).
+    pub(crate) fn said_as_read(&self) -> Vec<String> {
+        let converted = self.converted_welds();
+        let mut shown = self.doc.welds.iter().filter(|w| !w.suppressed && !converted.contains(&w.id));
+        let kept = self.weld_beads.lock().is_ok_and(|held| shown.all(|w| held.built.get(&w.id).is_some_and(|b| b.as_saved.is_some())));
+        self.doc.load_warnings.iter().filter(|said| !(kept && said.as_str() == solidcraft_doc::format::WELDS_BUILT_AGAIN)).cloned().collect()
+    }
+
     /// Keep `beads`, built on `world` as weld `id` was placed, as its beads in the view: they are
     /// drawn as they are, and stay when a later rebuild on the view's model fails (weld playground:
     /// the bead seen at OK is the bead drawn).
@@ -4646,6 +4655,61 @@ fn a_bead_kept_as_saved_is_kept_by_a_save_in_an_exploded_view() {
     assert!((volume(&again.beads_to_save()) - wanted).abs() < 1e-6);
     let told = again.execute("weld.status", &json!({})).unwrap().to_string();
     assert!(told.contains("came out differently"), "{told}");
+}
+
+/// `fillet-weld-0.80.0.sc`: a flat fillet of throat 3 along a web 40 long (360 mm3), saved by 0.80.0's command line, which keeps
+/// no beads in the file. Opened by command, by `run --in` and in a window, it says once that its weld was built again; saved by this
+/// version it doesn't. A design whose file keeps the bead (here one of throat 4, 640 mm3) shows that one, and doesn't say so.
+#[test]
+fn an_older_design_says_its_welds_were_built_again_unless_it_keeps_their_beads() {
+    use serde_json::json;
+    use solidcraft_doc::format::WELDS_BUILT_AGAIN;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-weld-0.80.0.sc");
+    let times = |said: &[String]| said.iter().filter(|w| w.as_str() == WELDS_BUILT_AGAIN).count();
+    let open = |path: &std::path::Path, windowed: bool| {
+        let mut s = Session::default();
+        if windowed {
+            s.open_stale = Some(Box::new(|_| {}));
+        }
+        let reply = s.execute("doc.open", &json!({"path": path})).unwrap();
+        let mut said: Vec<String> = reply["warnings"].as_array().into_iter().flatten().map(|w| w.as_str().unwrap().to_owned()).collect();
+        said.extend(s.settle_recheck(true));
+        (s, said)
+    };
+    let headless = |path: &std::path::Path| {
+        let bytes = std::fs::read(path).unwrap();
+        Session::opened_container_at(&bytes, path.to_str().unwrap(), Default::default(), true).unwrap().1
+    };
+    let (mut by_command, said) = open(&path, false);
+    assert_eq!(times(&said), 1, "by command: {said:?}");
+    let (_, said) = open(&path, true);
+    assert_eq!(times(&said), 1, "in a window: {said:?}");
+    let said = headless(&path);
+    assert_eq!(times(&said), 1, "run --in: {said:?}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let again = dir.path().join("again.sc");
+    by_command.execute("file.save_as", &json!({"path": again})).unwrap();
+    let said = [open(&again, false).1, headless(&again)].concat();
+    assert_eq!(times(&said), 0, "saved by this version: {said:?}");
+
+    // the file as 0.80.0's window saves it, with the bead
+    let mut older = Session::default();
+    let weld = crate::tests::tee_weld(&mut older, 0, json!({"face":"flat","size":{"a":4}}));
+    older.execute("weld.create", &weld).unwrap();
+    let _ = older.weld_beads();
+    let mut theirs = older.beads_to_save();
+    let (doc, _) = solidcraft_io::read_design_with_stale_model(&std::fs::read(&path).unwrap()).unwrap();
+    theirs[0].weld = doc.welds[0].id;
+    let kept = Session::opened(doc, None);
+    assert_eq!(times(&kept.said_as_read()), 1, "no bead in the file");
+    let file = kept.model.saved_if_checked(&kept.doc).unwrap().with_weld_beads(theirs);
+    kept.take_saved_beads(&file, false);
+    assert_eq!(times(&kept.said_as_read()), 0, "the bead is in the file");
+    let _ = kept.weld_beads();
+    let news = kept.take_weld_news();
+    assert!(matches!(&news[..], [WeldNews::AsSaved(name, _)] if name == "W1"), "{news:?}");
+    assert_eq!(times(&kept.said_as_read()), 0, "and stays");
 }
 
 /// A bead another version saved that this one builds differently goes through the check of the saved bodies: it stays as

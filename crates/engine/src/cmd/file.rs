@@ -3712,10 +3712,8 @@ fn opened_design(
         warnings: opened_warnings(
             checked.link_warning.as_ref(),
             s.doc.newer_file.as_ref().map(|file| file.warnings()),
-            s.doc
-                .load_warnings
-                .iter()
-                .cloned()
+            s.said_as_read()
+                .into_iter()
                 .chain(s.doc.plugin_data.warnings())
                 .chain(linked)
                 .chain(lost_imported_bodies(s, s.doc.links.values().map(|link| link.feature)))
@@ -4830,6 +4828,7 @@ impl Session {
         if let Some(keep) = keep {
             keep.write(&opened);
         }
+        warnings.extend(opened.said_as_read().into_iter().filter(|said| said == solidcraft_doc::format::WELDS_BUILT_AGAIN));
         if opened.doc.pieces_named_before || opened.doc.rounds_named_before || opened.doc.has_active_unsettled_unstitch() {
             // Only the names of its pieces and of its rounds' faces are taken from an older build's
             // model (#37253, #36528).
