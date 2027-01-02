@@ -477,8 +477,13 @@ fn a_robot_export_says_when_face_colours_are_left_out() {
     }
     run(&mut s, "appearance.assign", json!({"faces": [[20, 15, 10]], "color": "#ff0000"}));
     for (format, command, to) in exports {
-        let note = "X keeps one colour for each body, so face colours are left out for 1 body: `Plate`";
+        let note = "X keeps no colours of single faces, so face colours are left out for 1 body: `Plate`";
         assert_eq!(said(&mut s, format, command, to), [note], "{format}");
     }
+    // A model of chosen bodies names none it does not write.
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Plain"}));
+    let reply = run(&mut s, "file.export_sdf", json!({"path": d.join("Plain").to_string_lossy(), "bodies": ["Plain"]}));
+    let warnings = reply["warnings"].to_string();
+    assert!(!warnings.contains("face colours"), "{warnings}");
     let _ = std::fs::remove_dir_all(&d);
 }
