@@ -439,6 +439,14 @@ pub(crate) fn drag_to(proj: &Proj, pos: Pos2, free: bool) {
     });
 }
 
+/// Set the feature's input `name` to `text`, one undo step. A rebuild that takes a while computes
+/// off the window thread, as one from Change Parameters does, so the window goes on answering.
+pub(crate) fn change(app: &mut SolveApp, name: &str, text: String) {
+    if let Err(e) = app.run_heavy("parameters.change", json!({"name": name, "expression": text})) {
+        app.set_status(e, true);
+    }
+}
+
 /// The drag is over: the feature takes the dragged value, as one undo step.
 pub(crate) fn drag_end(app: &mut SolveApp) {
     let Some(d) = DRAG.with(|d| d.borrow_mut().take()) else { return };
@@ -450,9 +458,7 @@ pub(crate) fn drag_end(app: &mut SolveApp) {
         } else {
             crate::length_input::model_drag(&app.session.doc, d.live, d.step, app.preferences.length_decimals)
         };
-        if let Err(e) = app.run("parameters.change", json!({"name": d.name, "expression": text})) {
-            app.set_status(e.to_string(), true);
-        }
+        change(app, &d.name, text);
     }
 }
 
@@ -730,9 +736,19 @@ fn edit_box(app: &mut SolveApp, ui: &egui::Ui, feature: u64) {
                     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         close = true;
                     } else if r.lost_focus() {
-                        // Enter applies; focus going elsewhere (a click outside) leaves it as it was.
-                        apply = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        close = true;
+                        // Enter and a save apply; focus going elsewhere (a click outside) leaves it
+                        // as it was. What a save can't read stays in the box, to be corrected.
+                        let saving = crate::ui_kit::typed_left(ui.ctx());
+                        let changed = edit.text.trim() != edit.opened.trim();
+                        if saving
+                            && changed
+                            && let Some(why) = crate::save_typed::no_value(app, &edit.text)
+                        {
+                            crate::ui_kit::refuse_typed(ui.ctx(), &why);
+                        } else {
+                            apply = saving || ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            close = true;
+                        }
                     }
                 });
             });
@@ -745,9 +761,7 @@ fn edit_box(app: &mut SolveApp, ui: &egui::Ui, feature: u64) {
     }
     if apply && edit.text.trim() != edit.opened.trim() {
         let text = typed(app, &edit.input, &edit.text);
-        if let Err(e) = app.run("parameters.change", json!({"name": edit.input.name, "expression": text})) {
-            app.set_status(e.to_string(), true);
-        }
+        change(app, &edit.input.name, text);
     }
 }
 

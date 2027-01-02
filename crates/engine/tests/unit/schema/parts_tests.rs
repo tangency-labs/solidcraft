@@ -36,6 +36,7 @@ fn schemas_and_the_key_check_agree() {
             "material",
             "min_engagement_d",
             "name",
+            "offset",
             "parent",
             "picks",
             "placements",
@@ -47,7 +48,7 @@ fn schemas_and_the_key_check_agree() {
             "washer_thickness_mm",
         ],
     );
-    assert_keys(input_schema_for::<PartsResizeParams>(), &["component", "length", "size", "thread"]);
+    assert_keys(input_schema_for::<PartsResizeParams>(), &["component", "length", "size", "thread", "typed"]);
     assert_keys(input_schema_for::<PartsHoleSizeParams>(), &["family", "picks"]);
 }
 

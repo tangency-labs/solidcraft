@@ -66,7 +66,7 @@ use super::p2::{inset_surface, OffsetNotifications, ShellOptions};
 use super::step_gaps::LoopGaps;
 use super::{isolated, reach};
 use crate::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
-use crate::error::Result;
+use crate::error::{ignored, Result};
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
 use crate::math::Point3;
@@ -446,7 +446,7 @@ pub(super) fn cavity(
         united = match united {
             None => Some(made),
             Some(first) => {
-                let Some(both) = declined(as_it_came(k, |k| {
+                let Some(both) = ignored(as_it_came(k, |k| {
                     privately(k, |k| boolean_union(k, first, made))
                 }))?
                 else {

@@ -27,10 +27,11 @@
 //! surely at a far tip than one traced from inside, so it is found the same way
 //! ([`end_at_the_tips`], #39711).
 //!
-//! Only for surfaces that are exact: fitted ones cross each other all along a contact, by what
-//! their fits are off. A loop whose tips turn in less than twenty tolerances is left out, as before:
-//! the B-spline check takes an edge that turns in under nine for a kink, and a span within the
-//! tolerance of the tip can turn about half as wide as the tip does.
+//! Only for surfaces that are exact: an analytic kind, or a NURBS form proved exact by
+//! [`crate::surface::recognise::analytic_of`]. Fitted ones cross each other all along a
+//! contact, by what their fits are off. A loop whose tips turn in less than twenty tolerances
+//! is left out, as before: the B-spline check takes an edge that turns in under nine for a
+//! kink, and a span within the tolerance of the tip can turn about half as wide as the tip does.
 
 use core::cell::Cell;
 
@@ -96,7 +97,7 @@ const fn other(s: SrfIndex) -> SrfIndex {
     }
 }
 
-fn exact(s: &Surface) -> bool {
+fn exact_kind(s: &Surface) -> bool {
     matches!(
         s.kind(),
         SurfaceKind::Plane(_)
@@ -104,6 +105,19 @@ fn exact(s: &Surface) -> bool {
             | SurfaceKind::Sphere(_)
             | SurfaceKind::Torus(_)
     )
+}
+
+/// Whether `s` is exact: an analytic kind, or a NURBS form that [`crate::surface::recognise::analytic_of`]
+/// proves exact at zero tolerance.
+fn exact(k: &Kernel, s: &Surface) -> Result<bool> {
+    if exact_kind(s) {
+        return Ok(true);
+    }
+    match crate::surface::recognise::analytic_of(k, s, 0.0) {
+        Ok(Some(recognised)) => Ok(recognised.exact),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Ok(None) | Err(_) => Ok(false),
+    }
 }
 
 /// The side with the deepest crossing beside it that a point of the curve just traced proves:
@@ -121,8 +135,8 @@ fn prove<'a, 's>(
     joined: bool,
 ) -> Result<Option<Side<'a, 's>>> {
     if si.doing_self_intersection
-        || !exact(si.surface(SrfIndex::First))
-        || !exact(si.surface(SrfIndex::Second))
+        || !exact(k, si.surface(SrfIndex::First))?
+        || !exact(k, si.surface(SrfIndex::Second))?
     {
         return Ok(None);
     }
@@ -909,7 +923,7 @@ fn may_nearly_touch_along_a_side(si: &SurfaceIntersector<'_>) -> bool {
     !si.doing_self_intersection
         && both
             .iter()
-            .all(|s| exact(s) && !matches!(s.kind(), SurfaceKind::Plane(_)))
+            .all(|s| exact_kind(s) && !matches!(s.kind(), SurfaceKind::Plane(_)))
         && both
             .iter()
             .any(|s| matches!(s.kind(), SurfaceKind::Sphere(_) | SurfaceKind::Torus(_)))

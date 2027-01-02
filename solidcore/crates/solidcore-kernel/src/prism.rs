@@ -4,10 +4,12 @@
 
 pub mod inset;
 pub mod measure;
+mod near_boxes;
 pub mod placement;
 pub mod profile;
 pub mod reach;
 pub mod read;
 pub mod section;
 pub mod section_measure;
+mod section_sides;
 pub mod sheet;

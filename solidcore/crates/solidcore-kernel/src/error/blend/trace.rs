@@ -277,6 +277,8 @@ impl TraceFailure {
 }
 
 impl core::fmt::Display for TraceFailure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::BaseDerivativeZero => f.write_str("a solver's surface has a zero derivative"),
@@ -381,6 +383,8 @@ impl SolidError {
     /// ([`super::BlendFailure::Trace`]), with the cause's status.
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub fn blend_trace(operation: &'static str, failure: TraceFailure) -> Self {
         Self::blend(operation, BlendFailure::Trace(failure))
     }

@@ -15,6 +15,7 @@ pub mod bezier;
 pub mod bezier_chain;
 pub mod certificate;
 pub mod circle_deviation;
+pub mod cone_section;
 pub mod crv_adv;
 pub mod crv_approx;
 pub mod crv_basic;

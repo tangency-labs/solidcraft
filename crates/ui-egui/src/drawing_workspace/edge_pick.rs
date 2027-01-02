@@ -57,6 +57,9 @@ pub(super) enum Want {
     /// none the nearest stroke: a filleted edge draws several strokes almost on top of each other,
     /// and the nearest may be an outline.
     Centre,
+    /// The nearest of a view that can be cut, as the sheet shows it: none of a section that shows its cut
+    /// face alone, which may lie over the view it cuts ([`drawing_scene::line_shown_to_cut_at`]).
+    ToCut,
 }
 
 /// A line picked on a view: what drew it, how the drawing commands name that, and its shape on
@@ -111,7 +114,11 @@ pub(crate) enum Shape {
     /// A circle or an arc about its centre: drawn as arcs, or as short lines that all lie on one
     /// circle.
     Round(Vec2),
-    /// Neither: a spline, or an ellipse a tilted circle makes.
+    /// An ellipse a tilted circle makes, picked for its centre in the model (#33120): it pairs with
+    /// a line or a circle by that centre but measures nothing alone. Its centre on paper is the
+    /// middle of its stroke when that closes; none for an arc of it, whose centre isn't read.
+    Ellipse(Option<Vec2>),
+    /// Neither: a spline, or an ellipse whose centre the engine doesn't find.
     Other,
 }
 
@@ -204,10 +211,11 @@ impl Picked {
     }
 
     /// The end of this outline line of a cylinder, as a corner of a dimension measured along `axis`,
-    /// square to it: the outermost point of one of its face's round edges ([`Picked::ends`]) on the
-    /// `high` side. Of its two ends the one toward `at`, on the view's own axes. `None` when no round
-    /// edge ends the face (a mitred or coped tube), or on a section view, where the command takes no
-    /// outermost point.
+    /// square to it: the outermost point of one of its face's round edges on the `high` side. Of its
+    /// two ends the one toward `at`, on the view's own axes. All the face's round edges count, not
+    /// only two whole rims ([`Picked::ends`]): a post that overhangs its block has a rim in several
+    /// arcs (#33143). `None` when no round edge ends the face (a mitred or coped tube), or on a
+    /// section view, where the command takes no outermost point.
     pub(super) fn outline_end(&self, app: &SolveApp, view: u64, axis: Vec2, high: bool, at: Vec2) -> Option<Value> {
         let resolved = app.session.drawing("drawing.dimension.add").ok()?.resolve_view(view).ok()?;
         if resolved.cut.is_some() {
@@ -217,7 +225,10 @@ impl Picked {
         let run = line_direction(p, q)?;
         let toward_q = along(at - (p + q) * 0.5, run) >= 0.0;
         let reach = |point: Vec3| along(resolved.basis.to_local(point), run);
-        let found = self.ends?.into_iter().filter_map(|edge| self.extreme_of(app, view, edge, axis, high));
+        let Of::Outline(face) = self.of else { return None };
+        let pick = EdgePick::Index { body: self.body.clone(), index: face };
+        let rims = app.session.doc.face_round_edges(&app.session.model, &pick, &self.path);
+        let found = rims.into_iter().filter_map(|edge| self.extreme_of(app, view, edge, axis, high));
         let best = found.max_by(|(_, a), (_, b)| if toward_q { reach(*a).total_cmp(&reach(*b)) } else { reach(*b).total_cmp(&reach(*a)) });
         best.map(|(corner, _)| corner)
     }
@@ -243,6 +254,7 @@ impl Picked {
         match self.shape {
             Shape::Straight(ends) => Shape::Straight(ends.map(|p| self.turn.back(p))),
             Shape::Round(centre) => Shape::Round(self.turn.back(centre)),
+            Shape::Ellipse(centre) => Shape::Ellipse(centre.map(|c| self.turn.back(c))),
             Shape::Other => Shape::Other,
         }
     }
@@ -307,8 +319,13 @@ pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw:
 
 /// [`pick`], taking among the lines within `band` the one `want` says.
 pub(super) fn pick_want(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool, want: Want) -> Result<Option<(u64, Picked)>, String> {
-    if want == Want::Nearest {
-        return pick(app, sheet, point, band, draw);
+    match want {
+        Want::Nearest => return pick(app, sheet, point, band, draw),
+        Want::ToCut => {
+            let line = drawing_scene::line_shown_to_cut_at(&mut app.session, sheet, point, band);
+            return Ok(line.map_err(|error| error.to_string())?.map(picked));
+        }
+        Want::Centre => {}
     }
     let hits = drawing_scene::lines_at(&mut app.session, sheet, point, band, draw).map_err(|error| error.to_string())?;
     let mut hits = hits.into_iter().map(picked);
@@ -468,6 +485,12 @@ fn hovered_in(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f
 /// Paper points per millimetre on screen.
 pub(super) fn at_scale(at: OnScreen) -> f64 {
     at.screen(Vec2::new(1.0, 0.0)).x as f64 - at.screen(Vec2::ZERO).x as f64
+}
+
+/// The body whose line is under the pointer, for tests.
+#[cfg(test)]
+pub(crate) fn hovered_body(app: &SolveApp) -> Option<&str> {
+    app.drawing_workspace.edge_hover.as_ref().and_then(|h| h.hit.as_ref().map(|(_, picked)| picked.body.as_str()))
 }
 
 /// What is shaded under the pointer, for tests: its shape on paper.

@@ -1979,6 +1979,14 @@ fn cpu_saved_closed_optics_do_not_broaden_geometry_or_guess_stale_targets() {
     s.execute("browser.visibility", &json!({"items":["Curved"],"visible":false})).unwrap();
     let error = s.execute("render.preflight", &json!({"setup":"CPU glass"})).unwrap_err().to_string();
     assert!(error.contains("hidden or absent"), "{error}");
+    assert!(error.contains("render setup `CPU glass`") && error.contains("target `Curved`"), "the refusal names the setup and the body: {error}");
+    assert_eq!(host.admitted_bytes(), 0);
+    // A renamed body is a different identity: the refusal still names the body the binding was saved for.
+    s.execute("browser.visibility", &json!({"items":["Curved"],"visible":true})).unwrap();
+    s.execute("body.rename", &json!({"body":"Curved","name":"Bent"})).unwrap();
+    let error = s.execute("render.preflight", &json!({"setup":"CPU glass"})).unwrap_err().to_string();
+    assert!(error.contains("explicit rebinding required"), "{error}");
+    assert!(error.contains("render setup `CPU glass`") && error.contains("target `Curved`"), "{error}");
     assert_eq!(host.admitted_bytes(), 0);
 }
 
@@ -4249,4 +4257,200 @@ fn render_start_without_settings_camera_keeps_render_camera_after_viewport_consu
     let small_status = s.execute("render.status", &json!({"job": small_id})).unwrap();
     assert_eq!(small_status["progress"]["phase"], "completed");
     assert_eq!(small_status["request"]["camera"], json!(custom));
+}
+
+#[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
+#[test]
+fn face_decals_render_into_cpu_raytrace_images_and_report_textures() {
+    let mut s = Session::default();
+    let host = CpuHost::for_platform().unwrap();
+    s.set_render_job_host(Some(host.clone())).unwrap();
+    s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Base"})).unwrap();
+    s.execute("appearance.assign", &json!({"bodies": ["Base"], "color": "#2040c0"})).unwrap();
+
+    // Camera looking straight down at the top face (+Z).
+    let top_camera = solidcraft_viewport::Camera {
+        target: cad_values::Vec3::new(20.0, 20.0, 10.0),
+        yaw: 0.0,
+        pitch: std::f64::consts::FRAC_PI_2 - 0.001,
+        distance: 60.0,
+        fov: 0.0,
+        ..Default::default()
+    };
+    let req = json!({
+        "integrator": "raytrace",
+        "settings": {"width": 32, "height": 32, "camera": top_camera},
+        "raytrace": {"primary_samples": 1, "shadows": false}
+    });
+
+    // Reference canvas on XY plane stays out of ray-traced renders.
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, 4, 4);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[230u8, 30, 30, 255].repeat(16)).unwrap();
+    }
+    let png_path = std::env::temp_dir().join(format!("solidcraft-job-decal-{}.png", std::process::id()));
+    std::fs::write(&png_path, &png_bytes).unwrap();
+    let png_str = png_path.to_string_lossy().into_owned();
+
+    s.execute("canvas.insert", &json!({"path": png_str, "plane": "XY", "width": 20, "name": "Ref"})).unwrap();
+    let before_check = s.execute("render.preflight", &req).unwrap();
+    assert!(before_check["textures"].is_null(), "reference canvas must not bind render textures: {before_check}");
+
+    let before_start = s.execute("render.start", &req).unwrap();
+    let before_id: JobId = serde_json::from_value(before_start["job"].clone()).unwrap();
+    let before_handle = s.render_job_handle(before_id).unwrap();
+    assert_eq!(before_handle.wait_timeout(std::time::Duration::from_secs(10)).unwrap().progress.phase, solidcraft_render::job::Phase::Completed);
+    let before_img = image::load_from_memory(before_handle.frame().unwrap().unwrap().png()).unwrap().to_rgba8();
+    let before_center = before_img.get_pixel(16, 16).0;
+    assert!(before_center[2] > before_center[0], "baseline box center should be blue, got {before_center:?}");
+
+    // Place a bright red decal on the top face center.
+    s.execute("canvas.decal", &json!({"path": png_str, "face": [20, 20, 10], "width": 20, "name": "Badge"})).unwrap();
+    let after_check = s.execute("render.preflight", &req).unwrap();
+    assert_eq!(after_check["textures"]["bodies"].as_u64(), Some(1), "face decal must bind a render texture: {after_check}");
+
+    let after_start = s.execute("render.start", &req).unwrap();
+    let after_id: JobId = serde_json::from_value(after_start["job"].clone()).unwrap();
+    let after_handle = s.render_job_handle(after_id).unwrap();
+    let status = after_handle.wait_timeout(std::time::Duration::from_secs(10)).unwrap();
+    assert_eq!(status.progress.phase, solidcraft_render::job::Phase::Completed, "{:?}", status.error);
+    let after_img = image::load_from_memory(after_handle.frame().unwrap().unwrap().png()).unwrap().to_rgba8();
+    let after_center = after_img.get_pixel(16, 16).0;
+    assert!(after_center[0] > after_center[2] + 60, "ray-traced center pixel must show the red decal, got {after_center:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn face_decals_bind_textures_and_invalidate_cache_for_progressive_gpu_path() {
+    use solidcraft_render::job::{Admission, CancelToken, ImageExecutor, ImageHost, ImageRequest, ImageTask, ImageWork, JobOptions};
+    struct GpuPathStub;
+    impl ImageExecutor for GpuPathStub {
+        fn descriptor(&self) -> solidcraft_render::job::Result<solidcraft_render::ExecutorDescriptor> {
+            let mut descriptor = CpuHost::cooperative().descriptor()?;
+            descriptor.id = solidcraft_render::ExecutorId::new("gpu-path").unwrap();
+            descriptor.profiles[0].features.push(solidcraft_render::RenderFeature::Progressive);
+            Ok(descriptor)
+        }
+        fn admit(
+            &self,
+            scene: &solidcraft_render::ProductScene,
+            request: &ImageRequest,
+            options: JobOptions,
+        ) -> solidcraft_render::job::Result<Admission> {
+            options.validate()?;
+            if let Some(textures) = &request.textures
+                && textures.filtering() != options.texture_filtering
+            {
+                return Err(solidcraft_render::job::JobError::new(
+                    solidcraft_render::job::ErrorCode::InvalidRequest,
+                    "captured GPU texture filtering does not match the requested policy",
+                ));
+            }
+            solidcraft_render::job::admit(scene, &ImageRequest { environment: None, textures: None, ..request.clone() })
+        }
+        fn begin(
+            &self,
+            scene: solidcraft_render::ProductScene,
+            request: ImageRequest,
+            _: JobOptions,
+            cancel: CancelToken,
+        ) -> solidcraft_render::job::Result<Box<dyn ImageWork>> {
+            Ok(Box::new(ImageTask::new(scene, request, cancel)?))
+        }
+    }
+    let (mut s, _cpu) = session();
+    s.register_render_job_host(ImageHost::with_executor(Arc::new(GpuPathStub)).unwrap()).unwrap();
+    s.execute("solid.box", &json!({"length": 30, "width": 30, "height": 10, "corner": [0, 0, 0]})).unwrap();
+    s.execute(
+        "render.settings.set",
+        &json!({"name": "GpuDecal", "set": {"width": 16, "height": 16, "job": {"method": "gpu_path", "options": {"texture_filtering": true}}}}),
+    )
+    .unwrap();
+
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, 4, 4);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[240u8, 40, 40, 255].repeat(16)).unwrap();
+    }
+    let png_path = std::env::temp_dir().join(format!("solidcraft-gpu-path-decal-{}.png", std::process::id()));
+    std::fs::write(&png_path, &png_bytes).unwrap();
+    let png_str = png_path.to_string_lossy().into_owned();
+
+    // Baseline progressive preflight has no textures (and caches the capture).
+    let before = s.execute("render.preflight", &json!({"setup": "GpuDecal"})).unwrap();
+    assert!(before["textures"].is_null(), "{before}");
+
+    // Adding a face decal invalidates the progressive capture cache and preserves texture_filtering.
+    s.execute("canvas.decal", &json!({"path": png_str, "face": [15, 15, 10], "width": 10, "name": "Badge"})).unwrap();
+    let with_decal = s.execute("render.preflight", &json!({"setup": "GpuDecal"})).unwrap();
+    assert_eq!(with_decal["textures"]["bodies"].as_u64(), Some(1), "{with_decal}");
+    assert_eq!(with_decal["textures"]["filtering"], true, "{with_decal}");
+
+    // Hiding the decal invalidates the cache again and removes the bound texture.
+    s.execute("canvas.edit", &json!({"canvas": "Badge", "visible": false})).unwrap();
+    let hidden = s.execute("render.preflight", &json!({"setup": "GpuDecal"})).unwrap();
+    assert!(hidden["textures"].is_null(), "{hidden}");
+}
+
+#[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
+#[test]
+fn cpu_raytrace_decal_only_with_filtering_and_reflection_override_both_succeed() {
+    let mut s = Session::default();
+    let host = CpuHost::for_platform().unwrap();
+    s.set_render_job_host(Some(host)).unwrap();
+    s.execute("solid.box", &json!({"body_name": "Base", "length": 20, "width": 20, "height": 4, "corner": [0, 0, 0]})).unwrap();
+    s.execute("solid.box", &json!({"body_name": "Reflector", "length": 10, "width": 10, "height": 4, "corner": [30, 0, 0], "operation": "new"}))
+        .unwrap();
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, 4, 4);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[240u8, 40, 40, 255].repeat(16)).unwrap();
+    }
+    let png_path = std::env::temp_dir().join(format!("solidcraft-cpu-decal-opts-{}.png", std::process::id()));
+    std::fs::write(&png_path, &png_bytes).unwrap();
+    let png_str = png_path.to_string_lossy().into_owned();
+    s.execute("canvas.decal", &json!({"path": png_str, "face": [10, 10, 4], "width": 10, "name": "Badge"})).unwrap();
+
+    // 1. Decal-only CPU raytrace with texture_filtering enabled passes Check and Start.
+    let filtered = json!({
+        "settings": {"width": 8, "height": 8}, "integrator": "raytrace",
+        "raytrace": {"texture_filtering": true, "lights": [], "environment": {"color": [1, 1, 1], "intensity": 1}}
+    });
+    let checked = s.execute("render.preflight", &filtered).unwrap();
+    assert_eq!(checked["textures"]["bodies"].as_u64(), Some(1), "{checked}");
+    assert_eq!(checked["textures"]["filtering"], true, "{checked}");
+    let started = s.execute("render.start", &filtered).unwrap();
+    let id: JobId = serde_json::from_value(started["job"].clone()).unwrap();
+    let status = s.render_job_handle(id).unwrap().wait_timeout(std::time::Duration::from_secs(60)).unwrap();
+    assert_eq!(status.progress.phase, solidcraft_render::job::Phase::Completed, "{:?}", status.error);
+
+    // 2. CPU reflection override on another body stays usable when a visible decal is present.
+    let reflective = json!({
+        "settings": {"width": 8, "height": 8}, "integrator": "raytrace",
+        "raytrace": {
+            "lights": [],
+            "environment": {"color": [1, 1, 1], "intensity": 1},
+            "reflections": {"max_bounces": 2, "samples": 1, "bodies": [{"body": "Reflector", "mode": "mirror"}]}
+        }
+    });
+    let checked_ref = s.execute("render.preflight", &reflective).unwrap();
+    assert!(checked_ref["textures"].is_null(), "{checked_ref}");
+    assert!(
+        checked_ref["warnings"].as_array().is_some_and(|w| w.iter().any(|v| v.as_str().is_some_and(|m| m.contains("Face decals")))),
+        "expected decal omission warning: {checked_ref}"
+    );
+    let started_ref = s.execute("render.start", &reflective).unwrap();
+    let id_ref: JobId = serde_json::from_value(started_ref["job"].clone()).unwrap();
+    let status_ref = s.render_job_handle(id_ref).unwrap().wait_timeout(std::time::Duration::from_secs(60)).unwrap();
+    assert_eq!(status_ref.progress.phase, solidcraft_render::job::Phase::Completed, "{:?}", status_ref.error);
 }

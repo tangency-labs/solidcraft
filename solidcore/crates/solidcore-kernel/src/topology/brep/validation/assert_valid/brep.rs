@@ -44,6 +44,7 @@ use crate::surface::plane::Plane;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::{p1, p2, p9};
 use crate::topology::edgeuse::p1 as eu1;
+use crate::topology::shell::NestingRays;
 use crate::topology::{edge as tedge, vertex as tvertex, vertexuse as tvu};
 use crate::topology::{Brep, EdgeId, EdgeuseId, RegionId, VertexId, VertexuseId};
 
@@ -69,7 +70,7 @@ pub(super) fn brep(
     }
 
     // Old style checks: ValidatePointers() and ValidateAndUpdateTolerances().
-    let (pointer_check, exclusion_failed) = if pointers {
+    let (pointer_check, checks_failed) = if pointers {
         super::validate_pointers_excluding(
             k,
             b,
@@ -86,9 +87,11 @@ pub(super) fn brep(
     if !pointer_check.is_passed() {
         return Ok(false);
     }
+    // Count a vertex off its edge here. A later walk can build its own trims
+    // and need not observe the same gap. The same rule applies where
     // Test #82 refused a vertex whose ball reaches other topology: reported above, and the
-    // body is not valid (the walk below still runs, so its reports are not cut short).
-    rtn &= !exclusion_failed;
+    // walk still runs to collect the remaining reports.
+    rtn &= !checks_failed;
 
     // old style ValidateAndUpdateTolerances check (no updating is done)
     let tolerances_ok = tolerances(k, b, cx)?;
@@ -140,6 +143,8 @@ pub(super) fn brep(
     // for Non-empty Breps
     if num_faces > 0 || num_edges > 0 || num_vertices > 0 {
         // Check Region/Shell containment for every region.
+        // (the rays of all of them walk one set of search trees)
+        let mut rays = None;
         for (ii, &region) in regions.iter().enumerate() {
             let region_shells = b.region(region)?.shells.clone();
             let num_region_shells = region_shells.len();
@@ -176,7 +181,10 @@ pub(super) fn brep(
                 let ok = !cx.rep.need(0)
                     || match outer {
                         None => true,
-                        Some(outer) => seams::is_inner_shell_of(k, b, inner, outer)?,
+                        Some(outer) => {
+                            let rays = rays.get_or_insert_with(|| NestingRays::new(b));
+                            seams::is_inner_shell_of(k, b, inner, outer, rays)?
+                        }
                     };
                 rtn &= cx.rep.this_bool(b, C, this, 12, ok)?;
             }

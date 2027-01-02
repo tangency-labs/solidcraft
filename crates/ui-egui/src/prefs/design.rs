@@ -3,6 +3,25 @@ use super::*;
 use solidcraft_engine::doc::{display_units, expr};
 use solidcraft_ui_kit::BackingTooltipExt as _;
 
+fn arrow_setting(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Response {
+    let wheel = app.preferences.wheel_steps_values();
+    let response = setting::step_values(app, ui);
+    if response.changed() {
+        // Keep the inherited wheel choice when the buttons change for the first time.
+        app.preferences.step_values_wheel = Some(wheel);
+    }
+    response
+}
+
+fn wheel_setting(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Response {
+    let mut wheel = app.preferences.wheel_steps_values();
+    let response = ui_kit::checkbox(ui, tr!(app, "prefs.step_wheel"), &mut wheel);
+    if response.changed() {
+        app.preferences.step_values_wheel = Some(wheel);
+    }
+    response
+}
+
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     let label_width = [
@@ -22,6 +41,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         "prefs.slicer_file_name",
         "prefs.designs_folder",
         "prefs.exports_folder",
+        "prefs.insert_design_folder",
+        "prefs.insert_step_folder",
+        "prefs.insert_mesh_folder",
     ]
     .into_iter()
     .map(|id| ui_kit::ContentWidth::label(ui, app.tr_by_id(id)))
@@ -111,11 +133,13 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
             for (setting, help, target, legacy) in [
                 (
-                    setting::step_values as fn(&mut SolveApp, &mut egui::Ui) -> egui::Response,
-                    "ui.step_values_tip",
-                    "step_values",
-                    "Step values with the arrow keys and the wheel",
+                    setting::default_units_for_imports as fn(&mut SolveApp, &mut egui::Ui) -> egui::Response,
+                    "prefs.default_units_for_imports_tip",
+                    "default_units_for_imports",
+                    "Open STEP and other files in the units of new designs",
                 ),
+                (arrow_setting, "prefs.step_arrows_tip", "step_values", "Step values with the arrow keys and the wheel"),
+                (wheel_setting, "prefs.step_wheel_tip", "step_values_wheel", "Change values with the mouse wheel"),
                 (
                     setting::value_boxes_in_view,
                     "prefs.value_boxes_in_view_tip",
@@ -125,15 +149,15 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             ] {
                 ui.horizontal_wrapped(|ui| {
                     let response = setting(app, ui);
-                    let show_wheel = target == "step_values" && app.preferences.step_values;
-                    let help = if show_wheel && app.preferences.wheel_focused_only { "prefs.wheel_focused_only_tip" } else { help };
+                    let wheel_steps = target == "step_values_wheel" && app.preferences.wheel_steps_values();
+                    let help = if wheel_steps && app.preferences.wheel_focused_only { "prefs.wheel_focused_only_tip" } else { help };
                     let response = response.backing_on_hover_text(app.tr_by_id(help));
                     crate::scenario::publish_target(&format!("prefs:{target}"), response.rect);
                     crate::scenario::publish_target(&format!("dialog:{legacy}"), response.rect);
                     if !crate::ui_kit::settings_search::suppress_chrome(ui) {
                         ui_kit::help_icon(ui, app.tr_by_id(help));
                     }
-                    if show_wheel {
+                    if wheel_steps {
                         let mut choice = usize::from(app.preferences.wheel_focused_only);
                         let options = [tr!(app, "prefs.wheel_on_hover"), tr!(app, "prefs.wheel_focused_only")];
                         let segments = ui_kit::Segments {
@@ -146,6 +170,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                         }
                     }
                 });
+                if target == "step_values" {
+                    fine_step_key(app, ui);
+                }
             }
         });
         // When SMLib's full check runs while features are computed (`diagnostics.validation`).
@@ -176,6 +203,14 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     ui_kit::segmented(ui, &mut selected, &labels, ui_kit::Segments { intrinsic: true, ..Default::default() });
                     if let Some(projection) = projections.get(selected) {
                         app.preferences.default_projection = *projection;
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let help = tr!(app, "prefs.warn_other_projection_help");
+                    let response = setting::warn_other_projection(app, ui).backing_on_hover_text(help);
+                    crate::scenario::publish_target("prefs:warn_other_projection", response.rect);
+                    if !crate::ui_kit::settings_search::suppress_chrome(ui) {
+                        ui_kit::help_icon(ui, help);
                     }
                 });
                 // Each kind's built-ins, by size: the kind is the row's, so each shows its paper's title.
@@ -221,10 +256,11 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     });
                 }
                 if let Some(assembly) = browse {
+                    let session = app.prefs_window.session();
                     app.pick_open_for(&[solidcraft_engine::io::TEMPLATE_EXT, solidcraft_engine::io::DRAWING_EXT, "json"], move |app, path| {
                         // Preferences closed (Cancel or OK) while the dialog was open: its answer
-                        // belongs to nothing any more.
-                        if !app.prefs_window.shell.open {
+                        // belongs to nothing any more, also once Preferences is opened again.
+                        if app.prefs_window.session() != session {
                             return;
                         }
                         let Some(path) = path.filter(|path| super::is_template_file(path)) else { return };
@@ -315,6 +351,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 }
             });
+            let unlock = setting::unlock_opened_assemblies(app, ui);
+            crate::scenario::publish_target("prefs:unlock_opened_assemblies", unlock.rect);
             let heal = setting::heal_tolerance_defects(app, ui).on_hover_text(tr!(app, "prefs.heal_tolerance_defects_note"));
             crate::scenario::publish_target("prefs:heal_tolerance_defects", heal.rect);
         });
@@ -344,6 +382,14 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     let response = ui_kit::settings_number(ui, &mut app.preferences.forms_cad_tolerance, 0.000001..=1.0, 0.001);
                     crate::scenario::publish_target("prefs:forms_cad_tolerance", response.rect);
                 });
+            });
+        });
+        ui_kit::settings_section(ui, "delete_checks", tr!(app, "prefs.delete_checks"), |ui| {
+            let to_marker = setting::delete_check_to_marker(app, ui);
+            crate::scenario::publish_target("prefs:delete_check_to_marker", to_marker.rect);
+            ui.add_enabled_ui(app.preferences.delete_check_to_marker, |ui| {
+                let names = setting::delete_names_unchecked(app, ui);
+                crate::scenario::publish_target("prefs:delete_names_unchecked", names.rect);
             });
         });
         ui_kit::settings_section(ui, "linked_designs", tr!(app, "prefs.linked_designs"), |ui| {
@@ -387,17 +433,14 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         });
         ui_kit::settings_section(ui, "weld_symbol_standard", tr!(app, "ui.weld.standard"), |ui| {
             let ids = solidcraft_engine::doc::weld::SYMBOL_STANDARDS;
-            let labels = [tr!(app, "ui.weld.standard.iso_a"), tr!(app, "ui.weld.standard.iso_b"), tr!(app, "ui.weld.standard.aws")];
-            let mut selected = ids.iter().position(|id| *id == app.preferences.weld_symbol_standard).unwrap_or(0);
+            let (labels, _) = crate::weld_panel::symbol::standards();
+            let mut selected = ids.iter().position(|id| *id == app.preferences.weld_symbol_standard).unwrap_or(ids.len());
             let locked = app.policy.locks("weld_symbol_standard");
             crate::policy::row(ui, locked, |ui| ui_kit::choice_row(ui, tr!(app, "ui.weld.standard"), "weld_symbol_standard", &mut selected, &labels));
             if let Some(id) = ids.get(selected) {
                 app.preferences.weld_symbol_standard = (*id).into();
             }
             ui_kit::text(ui, tr!(app, "ui.weld.standard.help"), ui_kit::Text::Hint("weld_symbol_standard"));
-            for id in ["ui.weld.standard.jis", "ui.weld.standard.gb", "ui.weld.standard.gost"] {
-                ui.add_enabled_ui(false, |ui| ui_kit::text(ui, app.tr_by_id(id), ui_kit::Text::Inline));
-            }
         });
     });
 }
@@ -460,6 +503,9 @@ fn folders(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
         ui_kit::settings_form(ui, label_width, |ui| {
             folder_row(app, ui, Folder::Designs);
             folder_row(app, ui, Folder::Exports);
+            folder_row(app, ui, Folder::InsertDesign);
+            folder_row(app, ui, Folder::InsertStep);
+            folder_row(app, ui, Folder::InsertMesh);
         });
     });
 }
@@ -469,6 +515,9 @@ fn folders(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
 enum Folder {
     Designs,
     Exports,
+    InsertDesign,
+    InsertStep,
+    InsertMesh,
 }
 
 impl Folder {
@@ -476,6 +525,9 @@ impl Folder {
         match self {
             Self::Designs => &mut prefs.designs_folder,
             Self::Exports => &mut prefs.exports_folder,
+            Self::InsertDesign => &mut prefs.insert_design_folder,
+            Self::InsertStep => &mut prefs.insert_step_folder,
+            Self::InsertMesh => &mut prefs.insert_mesh_folder,
         }
     }
 
@@ -484,6 +536,9 @@ impl Folder {
         match self {
             Self::Designs => "designs_folder",
             Self::Exports => "exports_folder",
+            Self::InsertDesign => "insert_design_folder",
+            Self::InsertStep => "insert_step_folder",
+            Self::InsertMesh => "insert_mesh_folder",
         }
     }
 }
@@ -503,8 +558,9 @@ fn folder_row(app: &mut SolveApp, ui: &mut egui::Ui, folder: Folder) {
             crate::scenario::publish_target(&format!("prefs:{name}:browse"), response.rect);
             if response.clicked() {
                 let current = folder.value(&mut app.preferences).clone();
+                let session = app.prefs_window.session();
                 app.pick_folder(&current, move |app, path| {
-                    if let Some(path) = path {
+                    if let Some(path) = path.filter(|_| app.prefs_window.session() == session) {
                         *folder.value(&mut app.preferences) = path;
                     }
                 });
@@ -631,4 +687,25 @@ fn origin_plane_names(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
 /// The Length decimals example: 12.5 in `units` (not 12.5 mm), with `decimals`.
 pub(super) fn length_decimals_sample(units: &str, decimals: u8) -> String {
     format_length(12.5 / unit_scale(units).0, units, decimals)
+}
+
+/// The key held for fine steps, under the stepping it belongs to (#37117). Shown with stepping off
+/// too: the dimension window steps then as well.
+fn fine_step_key(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let help = if app.preferences.fine_step_key == FineStepKey::Shift {
+        tr!(app, "prefs.fine_step_key_tip_alt", alt = &FineStepKey::Alt.label()).to_string()
+    } else {
+        tr!(app, "prefs.fine_step_key_tip", shift = &FineStepKey::Shift.label()).to_string()
+    };
+    ui_kit::settings_row_help(ui, tr!(app, "prefs.fine_step_key"), &help, |ui| {
+        let labels = FineStepKey::ALL.map(FineStepKey::label);
+        let options = labels.each_ref().map(String::as_str);
+        let mut choice = FineStepKey::ALL.iter().position(|k| *k == app.preferences.fine_step_key).unwrap_or(0);
+        let targets = &["prefs:fine_step_key:alt", "prefs:fine_step_key:shift", "prefs:fine_step_key:ctrl"];
+        if ui_kit::segmented(ui, &mut choice, &options, ui_kit::Segments { intrinsic: true, targets, ..Default::default() })
+            && let Some(key) = FineStepKey::ALL.get(choice)
+        {
+            app.preferences.fine_step_key = *key;
+        }
+    });
 }

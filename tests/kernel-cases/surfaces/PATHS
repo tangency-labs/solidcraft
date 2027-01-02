@@ -5,6 +5,7 @@ crates/engine/src/cmd/surface_boundary.rs
 crates/engine/src/cmd/surface_match.rs
 crates/engine/src/params.rs
 # Their evaluation.
+crates/doc/src/eval_edge_picks.rs
 crates/doc/src/eval_surface.rs
 # The kernel code they call.
 crates/kernel-solidcore/src/boundary.rs
