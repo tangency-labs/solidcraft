@@ -1,7 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <title>Automatic balloons</title>
-  <path d="M15 18L33 33M48 18L33 33M32 49L32 34" fill="none" stroke="#236ead" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="14" cy="17" r="8" fill="#b9ddf8" stroke="#236ead" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="50" cy="17" r="8" fill="#b9ddf8" stroke="#236ead" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="32" cy="49" r="8" fill="#b9ddf8" stroke="#236ead" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M11.5 40L52.5 40A2.5 2.5 0 0 1 55 42.5L55 54.5A2.5 2.5 0 0 1 52.5 57L11.5 57A2.5 2.5 0 0 1 9 54.5L9 42.5A2.5 2.5 0 0 1 11.5 40Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M17 26L20 32M47 26L44 32" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M24 40L13.21 32.03L23.9 26.58Z" fill="#236ead"/>
+  <path d="M40 40L40.1 26.58L50.79 32.03Z" fill="#236ead"/>
+  <circle cx="15" cy="17" r="10" fill="#b9ddf8" stroke="#236ead" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="49" cy="17" r="10" fill="#b9ddf8" stroke="#236ead" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
 </svg>

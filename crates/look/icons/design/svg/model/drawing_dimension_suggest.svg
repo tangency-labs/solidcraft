@@ -1,5 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <title>Suggest dimensions</title>
-  <path d="M10 43L54 43M10 31L10 47M54 31L54 47" fill="none" stroke="currentColor" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M10 22L19 22M27 22L36 22M44 22L54 22M16 16L10 22L16 28M48 16L54 22L48 28" fill="none" stroke="#236ead" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M10 10L10 55M54 10L54 55" fill="none" stroke="#6f879c" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M10.5 14L53.5 14A0.5 0.5 0 0 1 54 14.5L54 35.5A0.5 0.5 0 0 1 53.5 36L10.5 36A0.5 0.5 0 0 1 10 35.5L10 14.5A0.5 0.5 0 0 1 10.5 14Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M28 49L28.2 49M36 49L36.2 49" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M11 49L23 43L23 55Z" fill="#236ead"/>
+  <path d="M53 49L41 55L41 43Z" fill="#236ead"/>
+  <circle cx="49" cy="15" r="11" fill="#ffffff"/>
+  <circle cx="49" cy="15" r="9.5" fill="#236ead"/>
+  <path d="M44.5 15L53.5 15M49 10.5L49 19.5" fill="none" stroke="#ffffff" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>
 </svg>

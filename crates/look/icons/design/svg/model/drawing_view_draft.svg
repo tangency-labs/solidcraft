@@ -1,5 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <title>Draft view</title>
-  <path d="M11 10L53 10Q56 10 56 13L56 51Q56 54 53 54L11 54Q8 54 8 51L8 13Q8 10 11 10Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M17 43L26 21L39 21L48 43ZM19 47L46 47" fill="#b9ddf8" stroke="#236ead" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M9.5 8L54.5 8A2.5 2.5 0 0 1 57 10.5L57 53.5A2.5 2.5 0 0 1 54.5 56L9.5 56A2.5 2.5 0 0 1 7 53.5L7 10.5A2.5 2.5 0 0 1 9.5 8Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M16 17L20 17M28 17L34 17M42 17L47 17L47 20M16 17L16 20M16 28L16 34M16 42L16 46L20 46" fill="none" stroke="#236ead" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M27 49L30 39L49 20L56 27L37 46Z" fill="#ffffff" stroke="#ffffff" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M27 49L37 46L56 27L49 20L30 39Z" fill="#b9ddf8" stroke="#236ead" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M27 49L32 47.5L28.5 44Z" fill="#236ead"/>
 </svg>

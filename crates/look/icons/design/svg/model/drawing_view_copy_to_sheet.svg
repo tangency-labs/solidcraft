@@ -1,6 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <title>Copy view to sheet</title>
-  <path d="M10 12L26 12Q29 12 29 15L29 49Q29 52 26 52L10 52Q7 52 7 49L7 15Q7 12 10 12Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M38 12L54 12Q57 12 57 15L57 49Q57 52 54 52L38 52Q35 52 35 49L35 15Q35 12 38 12Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M13 25L23 25L23 39L13 39ZM41 25L51 25L51 39L41 39Z" fill="#b9ddf8" stroke="#236ead" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M8.5 10L26.5 10A2.5 2.5 0 0 1 29 12.5L29 49.5A2.5 2.5 0 0 1 26.5 52L8.5 52A2.5 2.5 0 0 1 6 49.5L6 12.5A2.5 2.5 0 0 1 8.5 10Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M37.5 10L55.5 10A2.5 2.5 0 0 1 58 12.5L58 49.5A2.5 2.5 0 0 1 55.5 52L37.5 52A2.5 2.5 0 0 1 35 49.5L35 12.5A2.5 2.5 0 0 1 37.5 10Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M13.5 22L21.5 22A1.5 1.5 0 0 1 23 23.5L23 36.5A1.5 1.5 0 0 1 21.5 38L13.5 38A1.5 1.5 0 0 1 12 36.5L12 23.5A1.5 1.5 0 0 1 13.5 22Z" fill="#b8c3cf" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M42.5 22L50.5 22A1.5 1.5 0 0 1 52 23.5L52 36.5A1.5 1.5 0 0 1 50.5 38L42.5 38A1.5 1.5 0 0 1 41 36.5L41 23.5A1.5 1.5 0 0 1 42.5 22Z" fill="#b9ddf8" stroke="#236ead" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="50" cy="50" r="11" fill="#ffffff"/>
+  <circle cx="50" cy="50" r="9.5" fill="#236ead"/>
+  <path d="M45.5 50L54.5 50M50 45.5L50 54.5" fill="none" stroke="#ffffff" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>
 </svg>
