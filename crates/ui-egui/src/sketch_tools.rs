@@ -147,7 +147,7 @@ thread_local! {
     /// The face a Canvas or Decal click was refused on, when a fixed plane would do.
     static FIXED_OFFER: RefCell<Option<FixedOffer>> = const { RefCell::new(None) };
     /// The link the Repair Link tool gives a new source.
-    static REPAIR: RefCell<Option<String>> = const { RefCell::new(None) };
+    static REPAIR: RefCell<Option<Repair>> = const { RefCell::new(None) };
     /// The tool finished its job with this click and ends.
     static ENDED: Cell<bool> = const { Cell::new(false) };
     /// Analysis markers shown while an analysis tool is active: (where, label).
@@ -158,6 +158,16 @@ thread_local! {
     /// last point is on screen.
     static TRIM_REMOVED: RefCell<Vec<Vec<Vec2>>> = const { RefCell::new(Vec::new()) };
     static TRIM_LAST: Cell<Option<Pos2>> = const { Cell::new(None) };
+}
+
+/// What Repair Link works on.
+struct Repair {
+    /// The design (`Session::uid`) and the sketch the link is in: every sketch has its own `j1`, and
+    /// Repeat can start the tool again in another one.
+    sketch: (u64, Option<u64>),
+    link: String,
+    /// The link was made from a whole body, so a click gives it a body again (#46022).
+    body: bool,
 }
 
 /// Screen distance the pointer moves before a Trim drag's path takes another point.
@@ -2026,6 +2036,7 @@ pub fn hint(id: &str) -> Option<String> {
     Some(
         match id {
             "sketch.project" => tr!("sketch.hint.project"),
+            "sketch.repair_link" if repairs_body() => tr!("sketch.hint.repair_link_body"),
             "sketch.repair_link" => "Repair Link: click the edge, face, vertex or sketch curve the projection should follow now",
             "sketch.intersect" => tr!("sketch.hint.intersect"),
             "sketch.include_3d" => tr!("sketch.hint.include_3d"),
@@ -2123,10 +2134,19 @@ pub(crate) fn take_ended() -> bool {
 }
 
 /// Start Repair Link for `link` of the sketch being edited: the next model reference clicked
-/// becomes its source.
+/// becomes its source. A link made from a whole body, or from a feature's bodies, takes a body.
 pub(crate) fn start_repair(app: &mut SolveApp, link: &str) {
-    REPAIR.with(|l| *l.borrow_mut() = Some(link.to_string()));
+    use solidcraft_engine::sketch::LinkSource;
+    let source = active_sketch(app).and_then(|id| app.session.doc.sketch(id).ok()).and_then(|sk| sk.link(link)).map(|l| &l.source);
+    let body = matches!(source, Some(LinkSource::Body { .. } | LinkSource::FeatureBodies { .. }));
+    let sketch = (app.session.uid, active_sketch(app));
+    REPAIR.with(|r| *r.borrow_mut() = Some(Repair { sketch, link: link.to_string(), body }));
     app.start("sketch.repair_link");
+}
+
+/// Whether Repair Link takes the whole body under the pointer, not the face, edge or vertex there.
+pub(crate) fn repairs_body() -> bool {
+    REPAIR.with(|r| r.borrow().as_ref().is_some_and(|r| r.body))
 }
 
 /// Translate the projection workflow's defaults into explicit command inputs: strict
@@ -2455,7 +2475,12 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
         }
         Mode::ModelRef if cmd == "sketch.project" => project_click(app, proj, pos, &hits),
         Mode::ModelRef => {
-            let r = hits.iter().find_map(|h| model_ref(app, h));
+            let r = if cmd == "sketch.repair_link" && repairs_body() {
+                // By its face, as an input for bodies takes one.
+                hits.iter().find_map(|h| if let Hit::Face { body, .. } = h { Some(json!({"body": body})) } else { None })
+            } else {
+                hits.iter().find_map(|h| model_ref(app, h))
+            };
             let Some(r) = r else { return };
             match cmd {
                 "sketch.fit_curves_to_section" => {
@@ -2470,9 +2495,11 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                     }
                 }
                 "sketch.repair_link" => {
-                    let Some(link) = REPAIR.with(|l| l.borrow().clone()) else { return };
+                    let here = (app.session.uid, active_sketch(app));
+                    let link = REPAIR.with(|r| r.borrow().as_ref().filter(|r| r.sketch == here).map(|r| r.link.clone()));
+                    let Some(link) = link else { return };
                     if app.run(cmd, json!({"link": link, "ref": r})).is_ok() {
-                        REPAIR.with(|l| *l.borrow_mut() = None);
+                        REPAIR.with(|r| *r.borrow_mut() = None);
                         app.set_status(tr!("sketch.projection_repaired"), false);
                         ENDED.with(|e| e.set(true));
                     }

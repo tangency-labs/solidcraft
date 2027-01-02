@@ -614,4 +614,138 @@ mod tests {
             assert!(h.app.tool.is_none(), "the tool ends once repaired");
         }
     }
+
+    /// Repair Link from the lost link's menu, then a click at `world`. Returns the tool's hint.
+    fn repair_by_click(h: &mut Harness, sketch: u64, link: &str, world: [f64; 3]) -> String {
+        h.app.edit_sketch(sketch);
+        h.frames(3);
+        let target = Target::SketchLink { sketch, link: link.to_string() };
+        let repair = crate::context_menu::items(&h.app, &target).into_iter().find(|i| i.id == "ui.repairLink").expect("a lost link offers Repair");
+        crate::context_menu::run_item(&mut h.app, &repair, egui::Pos2::ZERO);
+        let hint = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        h.settle();
+        h.app.cam.target = cad_values::Vec3::new(world[0], world[1], world[2]);
+        h.app.cam.distance = 200.0;
+        let at = h.call("ui.at", json!({ "world": world }))["result"].clone();
+        h.step(&json!({ "click": at })).unwrap();
+        h.frames(3);
+        hint
+    }
+
+    /// A link made from a whole body, or from a feature's bodies, takes a body again (#46022): the
+    /// block's whole outline follows, not the 16 x 12 outline of the face clicked.
+    #[test]
+    fn a_lost_body_projection_is_repaired_by_clicking_a_body() {
+        // On the tower's top face, and on that face's front edge.
+        let (face, edge) = ([80.0, 15.0, 22.0], [80.0, 9.0, 22.0]);
+        for (command, by_feature, click) in
+            [("sketch.project", false, face), ("sketch.project", false, edge), ("sketch.project", true, face), ("sketch.intersect", false, face)]
+        {
+            let case = format!("{command}, by feature {by_feature}, click {click:?}");
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            let mut block = |name: &str, x: f64| {
+                let foot = h.app.run("solid.box", json!({"length":40,"width":30,"height":8,"corner":[x,0,0],"body_name":name})).unwrap();
+                let tower = json!({"length":16,"width":12,"height":14,"corner":[x + 12.0,9,8],"operation":"join","targets":[name]});
+                let tower = h.app.run("solid.box", tower).unwrap();
+                [foot, tower].map(|made| made["feature"].as_u64().unwrap())
+            };
+            let old = block("Old block", 0.0);
+            block("New block", 60.0);
+            let offset = if command == "sketch.intersect" { 4 } else { 40 };
+            let sketch = h.app.run("sketch.create", json!({"plane":"XY","offset":offset})).unwrap()["sketch"].as_u64().unwrap();
+            let source = if by_feature { json!({"feature":old[0]}) } else { json!({"body":"Old block"}) };
+            let made = h.app.run(command, json!({ "refs": [source] })).unwrap();
+            let link = made["links"][0]["link"].as_str().unwrap().to_string();
+            h.app.finish_sketch();
+            let lines = |h: &Harness| -> Vec<(String, [f64; 4])> {
+                let sk = h.app.session.doc.sketch(sketch).unwrap();
+                let ends = |c: &solidcraft_engine::sketch::Curve| {
+                    let (a, b) = c.kind.ends().map(|(a, b)| (sk.points[a].pos, sk.points[b].pos)).unwrap();
+                    [a.x, a.y, b.x, b.y]
+                };
+                sk.link_curves(&link).iter().map(|c| &sk.curves[*c]).map(|c| (c.id.clone(), ends(c))).collect()
+            };
+            let before = lines(&h);
+            assert_eq!(before.len(), if command == "sketch.intersect" { 4 } else { 8 }, "{case}: {before:?}");
+            let items: Vec<serde_json::Value> = old.iter().map(|id| json!({"type":"feature","id":id})).collect();
+            h.app.run("selection.delete", json!({ "items": items })).unwrap();
+
+            let hint = repair_by_click(&mut h, sketch, &link, click);
+            let sk = h.app.session.doc.sketch(sketch).unwrap();
+            assert_eq!(sk.link(&link).unwrap().source, LinkSource::Body { body: "New block".into() }, "{case}: {:?}", h.app.status);
+            assert_eq!(status(&h.app, sketch, sk.link(&link).unwrap()), None, "{case}");
+            let after = lines(&h);
+            assert_eq!(after.len(), before.len(), "{case}: {after:?}");
+            for ((id, was), (now_id, now)) in before.iter().zip(&after) {
+                assert_eq!(now_id, id, "{case}: the lines keep their ids");
+                // The new block stands 60 mm along X from the old one.
+                for (now, was) in now.iter().zip([was[0] + 60.0, was[1], was[2] + 60.0, was[3]]) {
+                    assert!((now - was).abs() < 1e-6, "{case}: {id} {before:?} {after:?}");
+                }
+            }
+            assert!(h.app.tool.is_none(), "{case}: the tool ends once repaired");
+            assert_eq!(hint, "Repair Link: click the body the projection should follow now", "{case}");
+        }
+    }
+
+    /// Link ids count per sketch. Repair Link left with Esc and started again in another sketch
+    /// (Repeat Last Command) changes no link there.
+    #[test]
+    fn a_repair_left_in_one_sketch_changes_no_link_of_another() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Block"})).unwrap();
+        let mut project = |source: serde_json::Value| {
+            let sketch = h.app.run("sketch.create", json!({"plane":"XY","offset":30})).unwrap()["sketch"].as_u64().unwrap();
+            let made = h.app.run("sketch.project", json!({ "refs": [source] })).unwrap();
+            let link = made["links"][0]["link"].as_str().unwrap().to_string();
+            h.app.finish_sketch();
+            (sketch, link)
+        };
+        let (first, link) = project(json!({"body":"Block"}));
+        let (second, same) = project(json!({"body":"Block","face":[20,15,20]}));
+        assert_eq!(link, same, "both sketches number their links alike");
+        h.app.edit_sketch(first);
+        crate::sketch_tools::start_repair(&mut h.app, &link);
+        h.app.finish_sketch();
+
+        h.app.edit_sketch(second);
+        h.app.start("sketch.repair_link");
+        h.settle();
+        h.app.cam.target = cad_values::Vec3::new(20.0, 15.0, 20.0);
+        h.app.cam.distance = 200.0;
+        let before = h.app.session.doc.sketch(second).unwrap().link(&link).unwrap().source.clone();
+        let at = h.call("ui.at", json!({"world":[20,15,20]}))["result"].clone();
+        h.step(&json!({ "click": at })).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.doc.sketch(second).unwrap().link(&link).unwrap().source, before);
+    }
+
+    /// The body clicked on one placement of a part is read at that placement.
+    #[test]
+    fn a_body_projection_is_repaired_from_the_placement_clicked() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let a1 = h.app.run("component.create", json!({"name":"A"})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length":40,"width":40,"height":10,"body_name":"Plate"})).unwrap();
+        let mut copy = |to: [i32; 3]| {
+            let made = h.app.run("occurrence.copy", json!({"occurrence":a1})).unwrap()["occurrence"].as_u64().unwrap();
+            h.app.run("occurrence.move", json!({"occurrence":made,"translate":to})).unwrap();
+            made
+        };
+        let (a2, a3) = (copy([100, 0, 0]), copy([0, 100, 0]));
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        let sketch = h.app.run("sketch.create", json!({"plane":"XY","offset":20})).unwrap()["sketch"].as_u64().unwrap();
+        let made = h.app.run("sketch.project", json!({"refs":[{"body":"Plate (A:2)"}]})).unwrap();
+        let link = made["links"][0]["link"].as_str().unwrap().to_string();
+        h.app.finish_sketch();
+        h.app.run("selection.delete", json!({"items":[{"type":"occurrence","path":[a2]}]})).unwrap();
+
+        repair_by_click(&mut h, sketch, &link, [20.0, 120.0, 10.0]);
+        let repaired = h.app.session.doc.sketch(sketch).unwrap().link(&link).unwrap();
+        assert_eq!(repaired.source, LinkSource::Body { body: "Plate".into() }, "{:?}", h.app.status);
+        assert_eq!(repaired.placement.as_ref().map(|p| p.source.clone()), Some(vec![a3]));
+        assert_eq!(label(&h.app, repaired), "Plate (A:3)");
+    }
 }
