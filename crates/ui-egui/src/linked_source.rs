@@ -337,6 +337,53 @@ pub(crate) fn note_unread(app: &mut SolveApp) {
     }
 }
 
+/// The KiCad boards the shown design links to that the engine doesn't look at, as they are outside
+/// the design's folder and in no folder the user allowed: each with its folder. One that is not
+/// there, one a plugin reads and one on a network location are not among them, nor is any while a
+/// program opens the design, which asks nothing (`links`: a `component.links` reply).
+fn refused_boards(app: &SolveApp, links: &Value) -> Vec<(u64, String)> {
+    use solidcraft_engine::io::vfs;
+    if app.docs.quiet_open {
+        return Vec::new();
+    }
+    let boards = links["links"].as_array().into_iter().flatten().filter(|l| {
+        l["state"].as_str() == Some("not_allowed") && l["importer"]["format"].as_str() == Some("kicad") && l["importer"]["plugin"].is_null()
+    });
+    boards
+        .filter_map(|l| {
+            let (component, file) = (l["component"].as_u64()?, l["file"].as_str()?);
+            // A path on a server or a device is refused for that, and never asked of the disk.
+            if vfs::design_path_refusal(file, app.session.path.as_deref()).is_some() || !vfs::is_file(file) {
+                return None;
+            }
+            let folder = lexical(Path::new(file)).parent()?.to_path_buf();
+            let allowed = app.preferences.linked_file_folders.iter().any(|f| folder_within(&folder, Path::new(f)));
+            (!allowed).then(|| (component, folder.to_string_lossy().into_owned()))
+        })
+        .collect()
+}
+
+/// Update Links was chosen in the window: ask about the folders of the boards it may not read
+/// ([`refused_boards`]), also after Not now. The links left to read meanwhile, or `None` when no
+/// board is asked about and all of them are.
+pub(crate) fn ask_for_boards(app: &mut SolveApp) -> Option<Vec<u64>> {
+    // Looking at the links takes time in a large assembly: only for a design with a board.
+    if !app.session.doc.links.values().any(|l| l.importer.as_ref().is_some_and(|i| i.is_kicad())) {
+        return None;
+    }
+    crate::link_folders_prompt::allow_in_session(app);
+    let links = query_links(&mut app.session, true)?;
+    let boards = refused_boards(app, &links);
+    if boards.is_empty() {
+        return None;
+    }
+    // Naming a component that is gone would fail the whole run.
+    let there = |c: &u64| app.session.doc.components.iter().any(|x| x.id == *c);
+    let rest = app.session.doc.links.keys().copied().filter(|c| there(c) && boards.iter().all(|(b, _)| b != c)).collect();
+    crate::link_folders_prompt::ask(app, boards);
+    Some(rest)
+}
+
 /// The shown design came back to its tab, or was just opened: read again, off the window thread
 /// as Update Links does, the linked designs whose files changed since it last read them. All in
 /// one run, so they come in as one undo step (#9743); one that cannot be read holds up no other,
@@ -408,6 +455,12 @@ pub(crate) fn update_changed(app: &mut SolveApp) {
     // Only a file that is there to read is asked about (a missing one, or one on a server not
     // allowed, has no stamp).
     ask.retain(|(c, _)| now.iter().any(|(k, s)| k == c && s.is_some()));
+    // A board outside the design's folder is not looked at before its folder is allowed, so
+    // whether it changed is not known: the user is asked all the same, or it could never be read.
+    // Only as the design is met: one a program opened was met then, and its tab coming back asks
+    // nothing either.
+    let boards = links.as_ref().map(|l| refused_boards(app, l)).unwrap_or_default();
+    ask.extend(boards.into_iter().filter(|(c, _)| first.contains(c) && !crate::link_folders_prompt::held(app, *c)));
     for (c, s) in now {
         if !app.docs.link_stamps.iter().any(|(k, _)| *k == c) {
             app.docs.link_stamps.push((c, if changed.contains(&c) { None } else { s }));
@@ -1679,6 +1732,127 @@ mod tests {
         crate::link_folders_prompt::answer(&mut app, crate::link_folders_prompt::Answer::Load);
         settle(&mut app);
         assert!((volume(&app) - 6125.0).abs() < 1e-6, "Load reads the link: {}", volume(&app));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A KiCad board opened from `project/`, saved as a design in `design/`, then made 30 mm wide
+    /// instead of 20 (10 x 1.6 mm): the folder of both, the design and the board's folder.
+    fn board_elsewhere(tag: &str) -> (PathBuf, PathBuf, String) {
+        let root = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-board-folder-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("project")).unwrap();
+        std::fs::create_dir_all(root.join("design")).unwrap();
+        let write = |width: u32| {
+            let board = format!(r#"(kicad_pcb (general (thickness 1.6)) (gr_rect (start 0 0) (end {width} 10) (layer "Edge.Cuts")))"#);
+            std::fs::write(root.join("project").join("board.kicad_pcb"), board).unwrap();
+        };
+        write(20);
+        std::fs::write(root.join("project").join("board.kicad_pro"), "{}").unwrap();
+        let case = root.join("design").join("case.solidcraft");
+        let mut part = solidcraft_engine_app::session();
+        part.execute("doc.open", &json!({"path": root.join("project").join("board.kicad_pro")})).unwrap();
+        part.execute("file.save_as", &json!({"path": case})).unwrap();
+        write(30);
+        let folder = engine_folder(&root.join("project"));
+        (root, case, folder)
+    }
+
+    /// A design whose KiCad board is in another folder asks for that folder as it opens, before it
+    /// looks at the board; Load remembers the folder and reads the board (#44131).
+    #[test]
+    fn a_design_asks_for_the_folder_of_its_board_and_load_reads_it() {
+        let (root, case, folder) = board_elsewhere("load");
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        open(&mut app, &case, false);
+        assert!((volume(&app) - 320.0).abs() < 1e-6, "nothing is read before the answer: {}", volume(&app));
+        assert!(app.preferences.linked_file_folders.is_empty(), "no folder is allowed before the answer");
+        let prompt = app.link_folders_prompt.first().cloned().expect("asked");
+        let asked: Vec<String> = prompt.folders.iter().map(|f| engine_folder(Path::new(f))).collect();
+        assert_eq!(asked, std::slice::from_ref(&folder));
+        crate::link_folders_prompt::answer(&mut app, crate::link_folders_prompt::Answer::Load);
+        settle(&mut app);
+        assert!((volume(&app) - 480.0).abs() < 1e-6, "Load reads the board: {}", volume(&app));
+        assert_eq!(app.preferences.linked_file_folders, prompt.folders);
+        // Opened again, its folder is allowed: no question.
+        let preferences = app.preferences.clone();
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.preferences = preferences;
+        open(&mut app, &case, false);
+        assert!(app.link_folders_prompt.is_empty(), "no question for an allowed folder");
+        // As the window's next frame does.
+        crate::link_folders_prompt::allow_in_session(&mut app);
+        assert_eq!(app.session.execute("component.links", &json!({})).unwrap()["links"][0]["changed"], true, "its board is followed");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Not now allows nothing and isn't asked again as the tab comes back; Update Links asks
+    /// again, and reads the board only after Load (#44131).
+    #[test]
+    fn update_links_asks_again_for_the_folder_of_a_board_after_not_now() {
+        let (root, case, _) = board_elsewhere("not-now");
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        open(&mut app, &case, false);
+        crate::link_folders_prompt::answer(&mut app, crate::link_folders_prompt::Answer::NotNow);
+        crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
+        crate::documents::switch(&mut app, 0);
+        assert!(app.file_load.idle() && app.link_folders_prompt.is_empty(), "not read, not asked again");
+        app.start("component.update_links");
+        settle(&mut app);
+        assert_eq!(app.link_folders_prompt.len(), 1, "Update Links asks");
+        assert!((volume(&app) - 320.0).abs() < 1e-6, "nothing is read before the answer: {}", volume(&app));
+        assert!(app.preferences.linked_file_folders.is_empty(), "nothing is allowed before the answer");
+        crate::link_folders_prompt::answer(&mut app, crate::link_folders_prompt::Answer::Load);
+        settle(&mut app);
+        assert!((volume(&app) - 480.0).abs() < 1e-6, "Load reads the board: {}", volume(&app));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Update Links reads the other links while it asks about a board, and says nothing of the
+    /// board being refused.
+    #[test]
+    fn update_links_reads_the_other_links_while_it_asks_about_a_board() {
+        let (root, case, _) = board_elsewhere("mixed");
+        let near = root.join("design").join("near.solidcraft");
+        save_part(&near, [10.0, 20.0, 30.0], false);
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.preferences.update_changed_links = false;
+        open(&mut app, &case, false);
+        app.run("component.insert_design", json!({"path": near})).unwrap();
+        assert!((volume(&app) - 6320.0).abs() < 1e-6, "{}", volume(&app));
+        save_part(&near, [10.0, 20.0, 30.0], true);
+        assert!(app.link_folders_prompt.is_empty(), "this user's designs do not follow their files");
+        app.start("component.update_links");
+        settle(&mut app);
+        assert_eq!(app.link_folders_prompt.len(), 1, "asked about the board");
+        assert!((volume(&app) - 6570.0).abs() < 1e-6, "the part is read, the board is not: {}", volume(&app));
+        assert!(!app.status.as_ref().is_some_and(|s| format!("{s:?}").contains("not allowed")), "no refusal beside the question");
+        crate::link_folders_prompt::answer(&mut app, crate::link_folders_prompt::Answer::Load);
+        settle(&mut app);
+        assert!((volume(&app) - 6730.0).abs() < 1e-6, "Load reads the board: {}", volume(&app));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// No question for a board that is not there, for a file a plugin reads, or in a design a
+    /// program opened.
+    #[test]
+    fn only_a_board_that_is_there_is_asked_about() {
+        let (root, case, _) = board_elsewhere("no-question");
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        open(&mut app, &case, true);
+        assert!(app.link_folders_prompt.is_empty(), "a program's open asks nothing");
+        crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
+        crate::documents::switch(&mut app, 0);
+        assert!(app.link_folders_prompt.is_empty(), "nor does its tab coming back");
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        open(&mut app, &case, false);
+        app.link_folders_prompt.clear();
+        let links = app.session.execute("component.links", &json!({})).unwrap();
+        assert_eq!(refused_boards(&app, &links).len(), 1);
+        let mut by_plugin = links.clone();
+        by_plugin["links"][0]["importer"]["plugin"] = json!("someone.boards");
+        assert!(refused_boards(&app, &by_plugin).is_empty(), "a plugin's file");
+        std::fs::remove_file(root.join("project").join("board.kicad_pcb")).unwrap();
+        assert!(refused_boards(&app, &links).is_empty(), "a board that is gone");
         let _ = std::fs::remove_dir_all(root);
     }
 

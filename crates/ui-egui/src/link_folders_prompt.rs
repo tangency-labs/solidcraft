@@ -4,6 +4,9 @@
 //! General, `linked_file_folders`); otherwise the user is asked once: Load, which reads them now
 //! and remembers their folders, or Not now, which leaves them out of date until Update Links.
 //!
+//! A linked KiCad board in another folder is not even looked at before its folder is allowed, so
+//! it is asked about whether it changed or not, and Update Links asks again after Not now.
+//!
 //! The folders allowed are the user's own settings, never the design's. A design opened through
 //! the control channel or by the assistant never asks; its links in other folders stay out of
 //! date, allowed folders included (it may work within narrower folders than the user), and
@@ -19,7 +22,7 @@ pub struct LinkFoldersPrompt {
     pub session: u64,
     /// The folders, as they are shown and remembered, each once.
     pub folders: Vec<String>,
-    /// The links in them that are out of date.
+    /// The links in them that are out of date, and the boards in them that were not looked at.
     pub components: Vec<u64>,
 }
 
@@ -31,7 +34,7 @@ pub enum Answer {
 }
 
 /// Ask about the out-of-date links of the shown design that are in folders not allowed yet
-/// (`links`: each link with its folder). Nothing is asked when there are none. Each design keeps
+/// (`links`: each link with its folder), or about boards not looked at. Nothing is asked when there are none. Each design keeps
 /// its own question: one waiting for a design in another tab is asked when that tab is shown.
 pub(crate) fn ask(app: &mut SolveApp, links: Vec<(u64, String)>) {
     if links.is_empty() {
@@ -68,6 +71,16 @@ pub(crate) fn held(app: &SolveApp, component: u64) -> bool {
         || app.link_folders_prompt.iter().any(|p| p.session == session && p.components.contains(&component))
 }
 
+/// Give the shown design the folders the user allowed (Preferences, General): a file an importer
+/// reads is read outside the design's folder only from one of them. The user's own setting, never
+/// the design's.
+pub(crate) fn allow_in_session(app: &mut SolveApp) {
+    let allowed: Vec<std::path::PathBuf> = app.preferences.linked_file_folders.iter().map(std::path::PathBuf::from).collect();
+    if app.session.plugin_state.link_folders != allowed {
+        app.session.plugin_state.link_folders = allowed;
+    }
+}
+
 /// Act on the answer to the shown design's question. Load remembers the folders and reads the links.
 pub fn answer(app: &mut SolveApp, answer: Answer) {
     let shown = app.session.uid;
@@ -84,6 +97,7 @@ pub fn answer(app: &mut SolveApp, answer: Answer) {
         }
     }
     if session == app.session.uid {
+        allow_in_session(app);
         crate::linked_source::read(app, components);
     }
 }
@@ -106,6 +120,10 @@ fn list_heights(ctx: &egui::Context, folders: usize) -> (f32, f32, f32) {
 /// The question, when one is waiting for the design shown (one for a design in another tab waits
 /// for its tab to come back).
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    // One question at a time: the one about network locations first.
+    if app.network_prompt.as_ref().is_some_and(|p| p.design == app.session.uid) {
+        return;
+    }
     let Some(prompt) = app.link_folders_prompt.iter().find(|p| p.session == app.session.uid) else { return };
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     let detail = tr!("linked_files.other_folders_detail");
@@ -180,7 +198,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         _ if closed => Some(Answer::NotNow),
         _ => None,
     };
-    if ctx.input(|x| x.key_pressed(egui::Key::Escape)) {
+    // An Esc that closed the question about network locations in this frame isn't this one's too.
+    if !app.esc_handled && ctx.input(|x| x.key_pressed(egui::Key::Escape)) {
         chosen = Some(Answer::NotNow);
         app.esc_handled = true;
     }
