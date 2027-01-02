@@ -190,6 +190,15 @@ SolidCraft changes:
   (the `wp::pointer_gestures` module); drop the example and test targets.
 - `src/event.rs`, `src/changelog/unreleased.md`: the platform notes of both events and the
   changelog entry.
+- `src/platform_impl/linux/wayland/types/xdg_toplevel_icon_manager.rs` (new), `types/cursor.rs`,
+  `types/mod.rs`, `state.rs`, `window/mod.rs`, `window/state.rs`, `src/window.rs`: the window icon
+  works on Wayland, through `xdg_toplevel_icon_manager_v1` when the compositor has it. winit 0.30
+  ignores it there, so a compositor that finds no desktop entry named after the app_id (an AppImage,
+  a build run from a folder) showed a generic icon. Backport of rust-windowing/winit#4288 (winit
+  0.31 only), with two differences: the icon given at window creation also carries the app_id as its
+  icon name, so an installed icon theme entry, which has every size, wins over the one bitmap; and
+  an icon that is not square is ignored with a warning, since the protocol ends the connection for
+  it. Test: `cargo test -p winit --lib -- xdg_toplevel_icon_manager`.
 - `Cargo.toml`, `src/platform_impl/linux/wayland/` (`state.rs`, `types/mod.rs`, `window/mod.rs`,
   `window/state.rs`; `types/kwin_blur.rs` removed), `src/window.rs`: no KDE background blur.
   `Window::set_blur` does nothing on Wayland, as on X11 and Windows. SolidCraft never calls it, and
