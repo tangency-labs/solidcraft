@@ -44,7 +44,7 @@ mod pierce;
 
 #[path = "project_wrap.rs"]
 mod wrap;
-pub use wrap::{FaceWrap, WrapNames, WrapShown, pick_wrap, resolve_wrap, same_spot, wrap_anchor_at, wrap_on_face, wrap_shown};
+pub use wrap::{FaceWrap, Walls, WrapNames, WrapShown, pick_wrap, resolve_wrap, same_spot, wrap_anchor_at, wrap_on_face, wrap_shown};
 
 #[path = "project_sampled.rs"]
 mod sampled;
@@ -1504,8 +1504,9 @@ fn resolve_uncached(
         }
         LinkSource::WrappedOnFace { .. } => {
             // A new link: from here on it is found by the names (`wrap::wrap_by_name`).
-            let (picked, names) = pick_wrap(st, src, None)?;
-            return resolve_wrap(st, &picked, names);
+            let walls = Walls::default();
+            let (picked, names) = pick_wrap(st, src, None, &walls)?;
+            return resolve_wrap(st, &picked, names, &walls);
         }
         LinkSource::FaceOffset { .. } => {
             let (found, size, offset) = face_offset(st, src)?;
@@ -4571,6 +4572,7 @@ pub(crate) fn refresh_sketch_links_with(
 ) -> Result<Vec<String>> {
     let mut warn = Vec::new();
     let mut lost_by_name = Vec::new();
+    let walls = Walls::default();
     let links = sk.links.clone();
     let as_saved = links.iter().any(|l| l.lost).then(|| sk.clone());
     let sketch_plane = plane;
@@ -4818,7 +4820,7 @@ pub(crate) fn refresh_sketch_links_with(
                     found => found,
                 })
         } else if matches!(source, LinkSource::WrappedOnFace { .. }) {
-            match wrap::resolved(st, &source, WrapNames::of(l)) {
+            match wrap::resolved(st, &source, WrapNames::of(l), &walls) {
                 Ok(found) => Ok(found),
                 Err(wrap::WrapFailed::Refused(e @ DocError::Kernel(solidcraft_kernel::api::KernelError::Stopped(_)))) => return Err(e),
                 // A pick that finds nothing, or a wrap refused as things are now: the curves it had

@@ -210,6 +210,18 @@ impl StraightLine {
     }
 }
 
+impl StraightLine {
+    /// The sense of this line of a wall that is up. `lean` is the mean direction of the wall's lines, in the
+    /// sense that they all have and this one is given in; `up` agrees with it or is against it, and so
+    /// with every line of the wall alike, whichever way each leans by itself. `None` where `up` is square to
+    /// `lean`.
+    #[must_use]
+    pub fn up(&self, lean: [f64; 3], up: [f64; 3]) -> Option<[f64; 3]> {
+        along_up(lean, up)?;
+        Some(scaled(self.along, dot(lean, up).signum()))
+    }
+}
+
 /// How far along the axis `point` is from the surface's origin.
 #[must_use]
 pub fn height_of(surface: &RoundSurface, point: [f64; 3]) -> f64 {
@@ -245,6 +257,19 @@ mod tests {
     const Y: [f64; 3] = [0.0, 1.0, 0.0];
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
     const DOWN: [f64; 3] = [0.0, 0.0, -1.0];
+
+    /// Two lines of one wall that lean to either side of level have one sense of up, and turned about, the
+    /// other one.
+    #[test]
+    fn the_lines_of_a_wall_go_up_together() {
+        let line = |along: [f64; 3]| StraightLine { on: X, along };
+        let (rises, falls) = (line([0.8, 0.0, 0.6]), line([0.8, 0.0, -0.6]));
+        for (up, sense) in [(X, 1.0), ([-1.0, 0.0, 9.0], -1.0)] {
+            assert_eq!(rises.up(X, up), Some([0.8 * sense, 0.0, 0.6 * sense]));
+            assert_eq!(falls.up(X, up), Some([0.8 * sense, 0.0, -0.6 * sense]));
+        }
+        assert_eq!(rises.up(X, Z), None);
+    }
 
     fn close(a: [f64; 3], b: [f64; 3]) {
         assert!(length(sub(a, b)) < 1e-12, "{a:?}, not {b:?}");

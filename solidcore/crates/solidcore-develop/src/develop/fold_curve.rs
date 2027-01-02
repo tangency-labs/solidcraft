@@ -117,6 +117,7 @@ use crate::{Result, SolidError};
 #[path = "fold_wall.rs"]
 mod fold_wall;
 
+pub use fold_wall::UnrolledWall;
 use fold_wall::{Ask, Node, Wall};
 
 const OP: &str = "develop::fold_curve";
@@ -371,22 +372,21 @@ impl FlatAnchor {
         Ok(anchor)
     }
 
-    /// [`FlatAnchor::new`] on a B-spline `surface` with a straight line through every point, along one
-    /// of its parameters, that unrolls ([`fold_wall`]). The wall's straight lines stand for the
-    /// rulings, and the direction square to them for the parallel.
+    /// [`FlatAnchor::new`] on a B-spline wall that unrolls ([`fold_wall`]), with a straight line through every
+    /// point, along one of its parameters. The wall's straight lines stand for the rulings, and the
+    /// direction square to them for the parallel.
     ///
-    /// The wall is unrolled here, once for all curves folded from the anchor. One that is flat only nearly, as
-    /// one read from a file is, is taken where that changes a length by less than a curve's bound has
-    /// room for, and it is counted there.
+    /// One that is flat only nearly, as one read from a file is, is taken where that changes a length by less
+    /// than a curve's bound has room for, and it is counted there.
     ///
     /// # Errors
-    /// `NotFinite`; `NotSpline`, `Stretches` and `Crease` where the wall doesn't unroll;
-    /// `NoRulings` where its straight lines can't be read; `NoUnitDirection` for an outward
+    /// `NotFinite`;
+    /// `NoUnitDirection` for an outward
     /// direction along the surface, an `up` square to the ruling, or a point `near` with no one nearest place;
     /// `AtApex` where the rulings meet; `OffSurface` for a point beside an end of the wall.
     pub fn on_wall(
         k: &Kernel,
-        surface: &Surface,
+        wall: &UnrolledWall,
         near: Point3,
         (on, normal): (Point3, Vec3),
         up: Vec3,
@@ -398,12 +398,12 @@ impl FlatAnchor {
         if !(finite && numbers.into_iter().all(f64::is_finite)) {
             return Err(fail(DevelopFailure::NotFinite));
         }
-        let (wall, [foot, side]) = Wall::new(k, surface, near, on)?;
+        let (wall, [foot, side]) = Wall::new(k, wall, near, on)?;
         // The normal with the ruling up and the way u grows to the right looks at the reader.
         let (right, up) = sided(foot.ruling, side.normal, (normal, up), flip)?;
         let (sin, cos) = det::sin_cos(angle);
         Ok(FlatAnchor {
-            at: near + foot.at,
+            at: foot.at,
             round: Round::Wall(Box::new(wall)),
             from,
             cos,
@@ -569,21 +569,6 @@ impl FlatAnchor {
         }
         Ok(tip)
     }
-}
-
-/// The point of a B-spline `surface` that unrolls nearest `near`, and the unit direction of the
-/// straight line through it, as [`FlatAnchor::on_wall`] finds them. The surface goes on along its
-/// straight lines past its ends.
-///
-/// # Errors
-/// As [`FlatAnchor::on_wall`].
-pub fn ruling_at(k: &Kernel, surface: &Surface, near: Point3) -> Result<(Point3, Vec3)> {
-    if !near.is_finite() {
-        return Err(fail(DevelopFailure::NotFinite));
-    }
-    let foot = fold_wall::foot(k, surface, near)?;
-    let length = foot.ruling.length();
-    Ok((near + foot.at, foot.ruling * (1.0 / length)))
 }
 
 /// Whether the flat's right runs with the surface's angle u, and its up with the `ruling`: 1 or -1
@@ -784,7 +769,8 @@ pub struct ChainRefusal {
 /// less than a quarter of `target` apart always meet within it.
 ///
 /// # Errors
-/// [`ChainRefusal`]: the first curve that [`fold_curve`] refuses, or `NotCertified` for the first one
+/// [`ChainRefusal`]: the first one, with `NotFinite`, for a `target` that isn't a length above 0; the first
+/// curve that [`fold_curve`] refuses, or `NotCertified` for the first one
 /// moved out of `target` to meet a neighbour, as where the drawn ends are too far apart.
 pub fn fold_chain(
     k: &Kernel,
@@ -793,16 +779,23 @@ pub fn fold_chain(
     closed: bool,
     target: f64,
 ) -> std::result::Result<Vec<FoldedCurve>, ChainRefusal> {
-    let fold = |i: usize, (curve, span): &(Curve, [f64; 2]), exact: bool| {
-        fold_as(k, anchor, curve, *span, target / 3.0, exact).map_err(|why| ChainRefusal {
+    let refused = |i: usize| {
+        move |why| ChainRefusal {
             curve: i,
             why: Box::new(why),
-        })
+        }
+    };
+    if !(target > 0.0 && target.is_finite()) {
+        return Err(refused(0)(fail(DevelopFailure::NotFinite)));
+    }
+    let fold = |i: usize, (curve, span): &(Curve, [f64; 2]), exact: bool| {
+        k.check_cancelled(OP).map_err(refused(i))?;
+        fold_as(k, anchor, curve, *span, target / 3.0, exact).map_err(refused(i))
     };
     let drawn: Vec<_> = curves
         .iter()
         .enumerate()
-        .filter(|(_, (curve, span))| !no_length(curve, *span))
+        .filter(|(_, (curve, span))| !no_length(curve, *span, target / 3.0))
         .collect();
     let mut made = Vec::new();
     for &(i, one) in &drawn {
@@ -842,9 +835,15 @@ pub fn fold_chain(
     Ok(made)
 }
 
-/// Whether the part of a flat curve is one point.
-fn no_length(curve: &Curve, span: [f64; 2]) -> bool {
-    hermite::smooth_pieces(curve, span).is_some_and(|pieces| pieces.iter().all(Smooth::is_point))
+/// Whether the part of a flat curve is one point: a spline's as near as its numbers can tell, where that is
+/// within `target`. One that can't be told from a point so near is left for [`fold_curve`] to refuse.
+fn no_length(curve: &Curve, span: [f64; 2], target: f64) -> bool {
+    let told = |piece: &Smooth| match curve {
+        Curve::Spline { .. } | Curve::RationalSpline { .. } => piece.slack() <= target,
+        _ => true,
+    };
+    hermite::smooth_pieces(curve, span)
+        .is_some_and(|pieces| pieces.iter().all(|piece| piece.is_point() && told(piece)))
 }
 
 /// Whether both are arcs, and the end of the first and the start of the second further apart than

@@ -25,12 +25,14 @@
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing comparisons, kept as written
 
-use super::{finite, iv, within, Span};
+use super::{finite, iv, within, Span, OP};
 use crate::blend::fillet_section::interval::{sin_cos_certified, Ivl};
 use crate::blend::fillet_section::series::{v_add, v_scale, V3};
 use crate::blend::fillet_section::station::Nurbs;
 use crate::develop::edge::{cross, dot};
+use crate::kernel::Kernel;
 use crate::math::Vec3;
+use crate::Result;
 
 /// The highest power a polynomial has.
 const TOP: usize = 10;
@@ -311,10 +313,36 @@ impl Cell {
             let x = lo + (hi - lo) * (f64::from(i) / f64::from(READ - 1));
             let [_, beta, omega, _, delta] = self.shape.each_ref().map(|f| f.near(x));
             for s in self.rows(x) {
-                most = most.max(0.5 * (s * delta / (beta + s * omega)).powi(2));
+                let share = s * delta / (beta + s * omega);
+                most = most.max(0.5 * share * share);
             }
         }
         most
+    }
+
+    /// Its rulings' directions, summed over its width along the rail by Gauss' rule, as near as the cell's
+    /// polynomials are known.
+    pub(super) fn leans(&self) -> Vec3 {
+        let [lo, hi] = self.ends;
+        let [_, beta, ..] = &self.shape;
+        let (mid, half) = (0.5 * (lo + hi), 0.5 * (hi - lo));
+        GAUSS.iter().fold(Vec3::ZERO, |sum, (at, weight)| {
+            let x = mid + half * at;
+            sum + self.along_at(x) * (beta.near(x) * weight * half)
+        })
+    }
+
+    /// About how wide it is along the rail.
+    pub(super) fn across(&self) -> f64 {
+        let [lo, hi] = self.ends;
+        let [_, beta, ..] = &self.shape;
+        beta.near(0.0) * (hi - lo)
+    }
+
+    /// The unit direction of the ruling at `x` from the middle, in doubles.
+    pub(super) fn along_at(&self, x: f64) -> Vec3 {
+        let [x, y, z] = self.ruling.each_ref().map(|f| f.near(x));
+        Vec3::new(x, y, z)
     }
 
     pub(super) fn ranges(&self) -> Ranges {
@@ -420,14 +448,19 @@ impl Cell {
 
     /// How far along the ruling `x` from the middle the point `p` lies.
     pub(super) fn along(&self, p: Vec3, x: f64) -> f64 {
-        let v = |m: &[Model; 3]| {
-            let [x, y, z] = m.each_ref().map(|f| f.near(x));
-            Vec3::new(x, y, z)
-        };
-        (p - v(&self.rail)).dot(v(&self.ruling))
+        let [cx, cy, cz] = self.rail.each_ref().map(|f| f.near(x));
+        (p - Vec3::new(cx, cy, cz)).dot(self.along_at(x))
     }
 }
 
+/// The places and weights of Gauss' rule of five points on [-1, 1].
+const GAUSS: [(f64, f64); 5] = [
+    (-0.906_179_845_938_664, 0.236_926_885_056_189_1),
+    (-0.538_469_310_105_683_1, 0.478_628_670_499_366_5),
+    (0.0, 0.568_888_888_888_888_9),
+    (0.538_469_310_105_683_1, 0.478_628_670_499_366_5),
+    (0.906_179_845_938_664, 0.236_926_885_056_189_1),
+];
 /// Rulings of a cell at which its stretch is read.
 const READ: u32 = 5;
 /// Narrower than this share of its width at the rail, the wall is as good as at its tip: what it stretches
@@ -718,12 +751,16 @@ fn cell(net: &Nurbs, at: (usize, Span), u: [f64; 2], rail: f64, about: Vec3) -> 
 /// The wall of `net` (two rows of controls along v) over its `spans`, unrolled from its first ruling on,
 /// `about` taken off; and the pose at its end. `size` is about how far it reaches. `None` where no rail is
 /// proved regular.
+///
+/// # Errors
+/// `Cancelled`, asked at each cell.
 pub(super) fn unroll(
+    k: &Kernel,
     net: &Nurbs,
     spans: &[Span],
     size: f64,
     about: Vec3,
-) -> Option<(Vec<Cell>, Pose)> {
+) -> Result<Option<(Vec<Cell>, Pose)>> {
     // Half way up, from where the wall's two rows are nearest, unless the wall is much narrower there
     // than along a row: near a cone's tip.
     let narrowest = |rail: f64| {
@@ -737,7 +774,10 @@ pub(super) fn unroll(
     };
     let tried = [0.5, 0.0, 1.0].map(|rail| (narrowest(rail), rail));
     let most = tried.iter().map(|(wide, _)| *wide).fold(0.0, f64::max);
-    let (_, rail) = tried.into_iter().find(|(wide, _)| *wide >= 0.4 * most)?;
+    let found = tried.into_iter().find(|(wide, _)| *wide >= 0.4 * most);
+    let Some((_, rail)) = found else {
+        return Ok(None);
+    };
     let mut cells: Vec<Cell> = Vec::new();
     let mut pose = Pose::HOME;
     let mut before = 0;
@@ -752,6 +792,7 @@ pub(super) fn unroll(
                 todo.push(([u[0], m], level + 1));
                 continue;
             }
+            k.check_cancelled(OP)?;
             let made = cell(net, (i, *span), u, rail, about);
             let half = 0.5 * (u[1] - u[0]);
             // Its largest remainder, as a share of what is asked.
@@ -773,7 +814,9 @@ pub(super) fn unroll(
                 todo.push(([u[0], m], level + 1));
                 continue;
             }
-            let mut made = made?;
+            let Some(mut made) = made else {
+                return Ok(None);
+            };
             before = if room { level.saturating_sub(1) } else { level };
             // From the pose at its start to that at its middle, and on to its end.
             let [a, b] = made.ends.map(iv);
@@ -787,12 +830,12 @@ pub(super) fn unroll(
             let whole = made.pose.o.into_iter().all(Ivl::is_finite) && made.pose.phi.is_finite();
             let regular = made.ranges().0.iter().flatten().all(|x| x.is_finite());
             if !(whole && regular && finite(made.place(&Pose::HOME, 0.0, 0.0).p)) {
-                return None;
+                return Ok(None);
             }
             cells.push(made);
         }
     }
-    (!cells.is_empty()).then_some((cells, pose))
+    Ok((!cells.is_empty()).then_some((cells, pose)))
 }
 
 /// How the wall's tangent planes differ over the line between two cells, where their rulings are one.

@@ -48,7 +48,7 @@
 //! lie from their straight lines; and how far apart a seam is where a step meets it, `|Δc| + |s| |Δe|`.
 //!
 //! **Ends.** Across the rulings the wall ends with its first and last knot, up to [`PAST_END`] of the
-//! target past them ([`DevelopFailure::OffSurface`]): what follows there is nobody's. Along the rulings it
+//! fold's own target past them ([`DevelopFailure::OffSurface`]): what follows there is nobody's. Along the rulings it
 //! goes on, regular where each step's box proves it; where the rulings meet it isn't
 //! ([`DevelopFailure::AtApex`]). A ruling that has turned by half a turn in the flat from the anchor's
 //! is a cone's behind the tip ([`DevelopFailure::BehindApexCut`]).
@@ -83,7 +83,7 @@ use crate::develop::DevelopFailure;
 use crate::eval::vec::VecExt;
 use crate::eval::Surface;
 use crate::kernel::Kernel;
-use crate::math::{Vec2, Vec3, PI, TWO_PI};
+use crate::math::{det, Vec2, Vec3, PI, TWO_PI};
 use crate::{Result, SolidError};
 
 #[path = "fold_rail.rs"]
@@ -118,7 +118,8 @@ const AS_FLAT: f64 = 3e-7;
 /// The sharpest crease of a wall, as an angle: a file's rounded coordinates give as much. Each step counts
 /// what it crosses.
 const CREASE: f64 = 1e-5;
-/// How far past an end of the wall a curve may end, as a share of its target. It is counted.
+/// How far past an end of the wall a curve may end, as a share of the target its own fold has (in a chain
+/// that is a third of the chain's). It is counted.
 const PAST_END: f64 = 0.2;
 /// The rounding of a sum of a few products in doubles, as a share of its size.
 const FRAME_ROOM: f64 = 1e-12;
@@ -139,7 +140,11 @@ struct Span {
     u: [f64; 2],
 }
 
+/// Shorter than this, the mean of a wall's unit rulings is no direction.
+const NO_MEAN: f64 = 1e-6;
+
 /// A B-spline wall on two rows of controls, its straight lines along v.
+#[derive(Clone, Debug, PartialEq)]
 struct Read3 {
     net: Nurbs,
     spans: Vec<Span>,
@@ -416,40 +421,82 @@ pub(super) struct Foot {
     pub ruling: Vec3,
 }
 
-/// The wall's point nearest `near`, less `near`, its normal and its ruling. What the wall may be off being
-/// flat is held against [`AS_FLAT`] of its size.
-///
-/// # Errors
-/// `NotSpline`; `Stretches`, `Crease` and `NoRulings` where it doesn't unroll; `AtApex` where the rulings
-/// meet there, and those of [`Read3::nearest`].
-pub(super) fn foot(k: &Kernel, surface: &Surface, near: Vec3) -> Result<Foot> {
-    let read = Read3::new(k, surface, near)?;
-    read.unrolled(AS_FLAT * read.long)?;
-    read.foot(near)
-}
-
-/// A wall unrolled from its first ruling on.
-struct Unrolled {
+/// A B-spline wall unrolled from its first ruling on, for any number of flats to be laid on it
+/// ([`FlatAnchor::on_wall`](super::FlatAnchor::on_wall)).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnrolledWall {
+    read: Read3,
     cells: Vec<Cell>,
     kinks: Vec<Kink>,
     /// The pose one turn on, where the last ruling runs on into the first.
     round: Option<Pose>,
 }
 
+impl UnrolledWall {
+    /// The wall of `surface` unrolled, what it may be off being flat held against [`AS_FLAT`] of its size.
+    /// It is proved here, once for all that is asked of it.
+    ///
+    /// # Errors
+    /// `NotSpline`; `Stretches`, `Crease` and `NoRulings` where it doesn't unroll; `AtApex` where no part of
+    /// it is proved regular; `Cancelled`.
+    pub fn new(k: &Kernel, surface: &Surface) -> Result<UnrolledWall> {
+        let read = Read3::new(k, surface)?;
+        let target = AS_FLAT * read.long;
+        read.unrolled(k, target)
+    }
+
+    /// The mean direction of the wall's straight lines over its way round, unit, in the sense that all of them
+    /// have as [`UnrolledWall::ruling_at`] gives them: that runs on from each to the next. It is the wall's
+    /// alone, whatever place on it is asked for, so what agrees with it at one line does at every other. Where
+    /// the lines turn so far that they have no mean, it is the first one's.
+    #[must_use]
+    pub fn lean(&self) -> Vec3 {
+        let sum = self.cells.iter().fold(Vec3::ZERO, |sum, c| sum + c.leans());
+        let all: f64 = self.cells.iter().map(Cell::across).sum();
+        let first = self.cells.first().map(|c| c.along_at(c.end(false)));
+        let lean = if sum.length() > NO_MEAN * all {
+            sum
+        } else {
+            first.unwrap_or(sum)
+        };
+        lean * (1.0 / lean.length())
+    }
+
+    /// The wall's point nearest `near`, and the unit direction of the straight line through it. The wall
+    /// goes on along its straight lines past its ends.
+    ///
+    /// # Errors
+    /// `NotFinite`; `AtApex` where the rulings meet there; `NoUnitDirection` where two places are as near;
+    /// `OffSurface` for a point beside an end of the wall; `Cancelled`.
+    pub fn ruling_at(&self, k: &Kernel, near: Vec3) -> Result<(Vec3, Vec3)> {
+        if !near.is_finite() {
+            return Err(fail(DevelopFailure::NotFinite));
+        }
+        let foot = self.foot(k, near)?;
+        let length = foot.ruling.length();
+        Ok((foot.at, foot.ruling * (1.0 / length)))
+    }
+
+    /// [`UnrolledWall::ruling_at`] with the wall's own normal.
+    pub(super) fn foot(&self, k: &Kernel, near: Vec3) -> Result<Foot> {
+        self.read.foot(k, near)
+    }
+}
+
 impl Read3 {
-    fn new(k: &Kernel, surface: &Surface, near: Vec3) -> Result<Read3> {
+    fn new(k: &Kernel, surface: &Surface) -> Result<Read3> {
         k.check_cancelled(OP)?;
         let not_spline = || fail(DevelopFailure::NotSpline);
         let net = flat::net(surface)?;
-        let (mut long, mut far): (f64, f64) = (0.0, 0.0);
+        let mut long: f64 = 0.0;
         let mut first: Option<Vec3> = None;
         for c in net.pw.chunks_exact(4) {
             let &[x, y, z, w] = c else { continue };
             let p = Vec3::new(x, y, z) * (1.0 / w);
             long = long.max((p - *first.get_or_insert(p)).length());
-            far = far.max((p - near).length());
         }
-        let long = 2.0 * long;
+        let near = first.ok_or_else(not_spline)?;
+        let (far, long) = (long, 2.0 * long);
         let rows = two_rows(&net, near, [far, long]);
         let rows = rows.or_else(|| two_rows(&exchanged(&net)?, near, [far, long]));
         let Some((net, beside)) = rows else {
@@ -486,10 +533,10 @@ impl Read3 {
     /// without a crease.
     ///
     /// # Errors
-    /// `Stretches`, `Crease`; `AtApex` where no rail is proved regular.
-    fn unrolled(&self, target: f64) -> Result<Unrolled> {
-        let Some((cells, turn)) = rail::unroll(&self.net, &self.spans, self.long, self.about)
-        else {
+    /// `Stretches`, `Crease`; `AtApex` where no rail is proved regular; `Cancelled`.
+    fn unrolled(self, k: &Kernel, target: f64) -> Result<UnrolledWall> {
+        let made = rail::unroll(k, &self.net, &self.spans, self.long, self.about)?;
+        let Some((cells, turn)) = made else {
             let share = curved(&self.net, self.about);
             return Err(fail(if share * self.long > target {
                 DevelopFailure::Stretches { share }
@@ -524,19 +571,28 @@ impl Read3 {
             return Err(fail(DevelopFailure::Crease { direction: 0, knot }));
         }
         let round = self.meets && kinks.iter().zip(&cells).skip(inner).all(smooth);
-        Ok(Unrolled {
+        Ok(UnrolledWall {
+            read: self,
             cells,
             kinks,
             round: round.then_some(turn),
         })
     }
 
-    fn foot(&self, near: Vec3) -> Result<Foot> {
-        let (span, uv, _) = self.nearest(near)?;
+    fn foot(&self, k: &Kernel, near: Vec3) -> Result<Foot> {
+        let (span, uv, _) = self.nearest(k, near)?;
         let here = self.at(span, uv);
         here.as_ref()
-            .map(Foot::of)
+            .map(|here| self.foot_of(here))
             .ok_or_else(|| fail(DevelopFailure::AtApex))
+    }
+
+    fn foot_of(&self, here: &Local) -> Foot {
+        Foot {
+            at: self.about + mid(here.p),
+            normal: mid(here.n),
+            ruling: mid(here.ruling()),
+        }
     }
 
     /// The wall at a place of its span `span`.
@@ -558,16 +614,18 @@ impl Read3 {
     ///
     /// # Errors
     /// Of the nearest start, where its steps find no place; `NoUnitDirection` where two places are as
-    /// near; `OffSurface` where the nearest is an end of the wall and `p` lies beside it.
-    fn nearest(&self, p: Vec3) -> Result<(usize, [f64; 2], f64)> {
+    /// near; `OffSurface` where the nearest is an end of the wall and `p` lies beside it; `Cancelled`.
+    fn nearest(&self, k: &Kernel, p: Vec3) -> Result<(usize, [f64; 2], f64)> {
         let unread = || fail(DevelopFailure::NotSpline);
         let net = &self.net;
         let ends = net.v.first().zip(net.v.last());
         let ends = ends.map(|(a, b)| [*a, *b]).ok_or_else(unread)?;
+        // How far each is from `p`, its span, its u and the share of the ruling's length.
         let mut tried: Vec<(f64, usize, [f64; 2])> = Vec::new();
         let mut wide: f64 = 0.0;
         let mut first: Option<Vec3> = None;
         for (i, span) in self.spans.iter().enumerate() {
+            k.check_cancelled(OP)?;
             for j in 0..=PLACES {
                 let s = f64::from(j) / f64::from(PLACES);
                 let u = span.u[0] + (span.u[1] - span.u[0]) * s;
@@ -582,8 +640,7 @@ impl Read3 {
                 wide = wide.max(ab.length()).max(across.length());
                 let share = ((p - a).dot(ab) / ab.dot(ab)).clamp(0.0, 1.0);
                 let share = if share.is_finite() { share } else { 0.0 };
-                let v = ends[0] + (ends[1] - ends[0]) * share;
-                tried.push(((a + ab * share - p).length(), i, [u, v]));
+                tried.push(((a + ab * share - p).length(), i, [u, share]));
             }
         }
         let around = |i: usize| {
@@ -596,7 +653,9 @@ impl Read3 {
         });
         let mut found: Vec<Near> = Vec::new();
         let mut lost: Option<(f64, DevelopFailure)> = None;
-        for (_, &(far, span, uv)) in starts {
+        for (_, &(far, span, [u, share])) in starts {
+            k.check_cancelled(OP)?;
+            let uv = [u, self.down(span, u, ends, share).ok_or_else(unread)?];
             match self.refined(p, span, uv, wide) {
                 Ok(near) => found.push(near),
                 Err(why) if lost.is_none_or(|(least, _)| far < least) => lost = Some((far, why)),
@@ -621,6 +680,22 @@ impl Read3 {
             return Err(fail(DevelopFailure::OffSurface { t: [0.0; 2] }));
         }
         Ok((best.span, best.uv, wide))
+    }
+
+    /// The parameter v a `share` of the ruling's length on from `ends[0]` to `ends[1]`. By the weights of the
+    /// two, `v = share w₀ / (share w₀ + (1 − share) w₁)` of the way; the point half way in v lies
+    /// `w₁ / (w₀ + w₁)` of the length on, which gives them.
+    fn down(&self, span: usize, u: f64, [lo, hi]: [f64; 2], share: f64) -> Option<f64> {
+        let span = *self.spans.get(span)?;
+        let on = |v: f64| Some(mid(self.partials(span, [u, v], 0)?.at(0, 0)));
+        let (a, m, b) = (on(lo)?, on(0.5 * (lo + hi))?, on(hi)?);
+        let ab = b - a;
+        let w1 = (m - a).dot(ab) / ab.dot(ab);
+        let (first, second) = (share * (1.0 - w1), (1.0 - share) * w1);
+        let way = first / (first + second);
+        // Two rows that meet here have no length to share: any parameter is the place.
+        let way = if way.is_finite() { way } else { share };
+        Some(lo + (hi - lo) * way)
     }
 
     /// Newton's steps from a place to the one nearest `p` about it, on the rulings of the wall. What is left
@@ -691,16 +766,6 @@ impl Read3 {
     }
 }
 
-impl Foot {
-    fn of(here: &Local) -> Foot {
-        Foot {
-            at: mid(here.p),
-            normal: mid(here.n),
-            ruling: mid(here.ruling()),
-        }
-    }
-}
-
 /// The step asked of the wall.
 pub(super) struct Ask<'a> {
     pub piece: &'a Smooth,
@@ -724,27 +789,27 @@ enum Sought {
 }
 
 impl Wall {
-    /// The wall of `surface` unrolled, with the flat's origin at its point nearest `near`; and where the
-    /// wall lies nearest `on`.
+    /// The wall `of` with the flat's origin at its point nearest `near`; and where the wall lies nearest
+    /// `on`.
     ///
     /// # Errors
-    /// Those of [`foot`], the wall held against `target`, or [`AS_FLAT`] of its size where that is less.
+    /// Those of [`UnrolledWall::ruling_at`].
     pub(super) fn new(
         k: &Kernel,
-        surface: &Surface,
+        of: &UnrolledWall,
         near: Vec3,
         on: Vec3,
     ) -> Result<(Wall, [Foot; 2])> {
-        let read = Read3::new(k, surface, near)?;
-        let Unrolled {
+        let UnrolledWall {
+            read,
             cells,
             kinks,
             round,
-        } = read.unrolled(AS_FLAT * read.long)?;
+        } = of;
         let at_apex = || fail(DevelopFailure::AtApex);
-        let (span, uv, size) = read.nearest(near)?;
-        let foot = Foot::of(&read.at(span, uv).ok_or_else(at_apex)?);
-        let side = if on == near { foot } else { read.foot(on)? };
+        let (span, uv, size) = read.nearest(k, near)?;
+        let foot = read.foot_of(&read.at(span, uv).ok_or_else(at_apex)?);
+        let side = if on == near { foot } else { read.foot(k, on)? };
         let ranges = cells.iter().map(Cell::ranges).collect();
         let [u, _] = uv;
         // The nearest: an end from the middle may be a rounding short of the wall's own.
@@ -756,7 +821,7 @@ impl Wall {
         let nearest = these.min_by(|(_, a), (_, b)| beside(a).total_cmp(&beside(b)));
         let (at, cell) = nearest.ok_or_else(at_apex)?;
         let x = (u - cell.mid).max(cell.end(false)).min(cell.end(true));
-        let s = cell.along(foot.at, x);
+        let s = cell.along(foot.at - read.about, x);
         let first = cell.place(&Pose::HOME, x, s);
         let base = Pose {
             phi: first.phi,
@@ -777,14 +842,14 @@ impl Wall {
             bend: 0.0,
         };
         let wall = Wall {
-            about: near,
+            about: read.about,
             ranges,
-            kinks,
+            kinks: kinks.clone(),
             known,
-            round,
+            round: *round,
             beside: read.beside,
             ends: ends.ok_or_else(at_apex)?,
-            cells,
+            cells: cells.clone(),
             anchor,
         };
         Ok((wall, [foot, side]))
@@ -1369,10 +1434,10 @@ fn sizes(r: &Ranges, tube: &Tube, c: [f64; 4]) -> Option<[f64; 2]> {
         );
         (pe, pa) = to;
         if i == 0 {
-            second = (c2 + pe[0] + pa[0]).hypot(m[0]);
+            second = det::hypot(c2 + pe[0] + pa[0], m[0]);
         }
     }
-    let fourth = (c4 + pe[0] + pa[0]).hypot(m[0]);
+    let fourth = det::hypot(c4 + pe[0] + pa[0], m[0]);
     let out = [second, fourth].map(|x| x * (1.0 + 8.0 * ROUNDING));
     (least > 0.0 && out.iter().all(|x| x.is_finite())).then_some(out)
 }

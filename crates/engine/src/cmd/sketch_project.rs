@@ -2061,6 +2061,10 @@ fn link_made(sk: &Sketch, link: String) -> LinkMade {
     LinkMade { link, curves, points, wires, dropped_constraints: Vec::new() }
 }
 
+/// What a check of a changed link answers ([`relink`]): with a wrapped sketch the names its picks are found by,
+/// and the spline faces unrolled for it.
+type Checked<T> = (T, Option<(WrapNames, solidcraft_doc::project::Walls)>);
+
 /// Change link `link` of the active sketch, a link that makes only 3D curves and whose source
 /// `is_kind` accepts, to read `src` instead, and report it: one undo step, the link and its 3D
 /// curves keep their ids (constraints and features naming them stay), as Edit Text keeps a text's.
@@ -2082,7 +2086,7 @@ pub(super) fn relink<T>(
         &solidcraft_doc::ModelState,
         &solidcraft_sketch::Link,
         &mut LinkSource,
-    ) -> std::result::Result<(T, Option<WrapNames>), solidcraft_doc::DocError>,
+    ) -> std::result::Result<Checked<T>, solidcraft_doc::DocError>,
 ) -> Result<(LinkMade, T)> {
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
     let mut src = own_part_source(s, src);
@@ -2118,7 +2122,7 @@ pub(super) fn relink<T>(
         let st = solidcraft_doc::project::state_for_link(captured, &st, &reading, frame.as_ref()).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
         let (checked, names) = check(&st, &old, &mut src).map_err(|e| bad(cmd, e.to_string()))?;
         let r = match names {
-            Some(names) => solidcraft_doc::project::resolve_wrap(&st, &src, names),
+            Some((names, walls)) => solidcraft_doc::project::resolve_wrap(&st, &src, names, &walls),
             None => resolve_at(&doc, &vals, &st, &plane, old.kind, &src, frame.as_ref()),
         }
         .map_err(|e| bad(cmd, format!("{what}: {e}")))?;

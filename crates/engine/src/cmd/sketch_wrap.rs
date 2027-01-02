@@ -10,7 +10,7 @@
 //! thing (`solidcraft_doc::project::pick_wrap`).
 
 use serde_json::Value;
-use solidcraft_doc::project::{WrapNames, WrapShown, pick_wrap, same_spot, wrap_anchor_at, wrap_on_face, wrap_shown};
+use solidcraft_doc::project::{Walls, WrapNames, WrapShown, pick_wrap, same_spot, wrap_anchor_at, wrap_on_face, wrap_shown};
 use solidcraft_sketch::{LinkKind, LinkSource, WrapPlace, WrapSense, WrapSide};
 
 use super::sketch_project::{one_link, relink, source};
@@ -87,11 +87,12 @@ fn wrap_to_face(s: &mut Session, p: &Value) -> Result<Value> {
     let sense = WrapSense { up: cad_values::Vec3::Z, side: WrapSide::Front, inward: false };
     let place = Box::new(WrapPlace { anchor: anchor.map(Box::new), from, angle, flip, sense });
     let src = LinkSource::WrappedOnFace { sketch, curves, body, at, place, made: Vec::new(), runs: Vec::new() };
-    let report = |st: &solidcraft_doc::ModelState, src: &LinkSource, names: &WrapNames| -> std::result::Result<_, solidcraft_doc::DocError> {
-        let wrap = wrap_on_face(st, src, names)?;
-        let past_face = wrap.past_face(st);
-        Ok((wrap, past_face))
-    };
+    let report =
+        |st: &solidcraft_doc::ModelState, src: &LinkSource, names: &WrapNames, walls: &Walls| -> std::result::Result<_, solidcraft_doc::DocError> {
+            let wrap = wrap_on_face(st, src, names, walls)?;
+            let past_face = wrap.past_face(st);
+            Ok((wrap, past_face))
+        };
     let (made, (wrap, past_face)) = match link {
         None => {
             // The curves as the link will resolve them, and their refusal word for word, from the
@@ -99,7 +100,9 @@ fn wrap_to_face(s: &mut Session, p: &Value) -> Result<Value> {
             let doc = super::sketch_project::placed_candidate(s, &s.doc);
             let named: Vec<&str> = src.bodies().into_iter().filter(|b| !b.is_empty()).collect();
             let st = super::sketch_project::state_for_sketch(s, &doc, active, &before, &named).map_err(|e| bad(cmd, e.to_string()))?;
-            let r = pick_wrap(&st, &src, None).and_then(|(src, names)| report(&st, &src, &names)).map_err(|e| bad(cmd, e.to_string()))?;
+            let walls = Walls::default();
+            let picked = pick_wrap(&st, &src, None, &walls);
+            let r = picked.and_then(|(src, names)| report(&st, &src, &names, &walls)).map_err(|e| bad(cmd, e.to_string()))?;
             drop(st);
             drop(doc);
             (one_link(s, cmd, LinkKind::Include, src)?, r)
@@ -111,9 +114,10 @@ fn wrap_to_face(s: &mut Session, p: &Value) -> Result<Value> {
             src,
             |old| matches!(old, LinkSource::WrappedOnFace { .. }),
             |st, old, src| {
-                let (picked, names) = pick_wrap(st, src, Some(old))?;
+                let walls = Walls::default();
+                let (picked, names) = pick_wrap(st, src, Some(old), &walls)?;
                 *src = picked;
-                Ok((report(st, src, &names)?, Some(names)))
+                Ok((report(st, src, &names, &walls)?, Some((names, walls))))
             },
         )?,
     };

@@ -103,7 +103,8 @@ pub struct WrapPlace {
 /// would jump to its other answer as the model turns past a limit (#43476).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WrapSense {
-    /// The way up along the face: the sense of the face's axis that agrees with this.
+    /// The way up along the face: the sense of the face's axis that agrees with this. On a spline face, whose
+    /// straight lines need not be parallel, the sense of their mean direction, and so of all of them.
     pub up: Vec3,
     /// What says which side of the face the sketch is on, where its place on the face does not.
     pub side: WrapSide,

@@ -16,9 +16,15 @@ fn refused(e: solidcore_ops::Error) -> DevelopRefused {
     match e {
         solidcore_ops::Error::Develop(r) => failure(r.why),
         solidcore_ops::Error::Argument => DevelopRefused::NotFinite,
+        solidcore_ops::Error::Cancelled => DevelopRefused::Stopped,
         // A record the conversion refuses, or a failure the session reports.
         _ => DevelopRefused::Unreadable,
     }
+}
+
+fn wrapped(made: Result<Vec<ops::Wrapped>, ops::WrapRefusal>) -> Result<Vec<Wrapped>, WrapRefused> {
+    let made = made.map_err(|e| WrapRefused { curve: e.curve, why: refused(*e.why) })?;
+    Ok(made.into_iter().map(|ops::Wrapped { curves, bound, u }| Wrapped { curves, bound, u }).collect())
 }
 
 /// Every kernel reason named, so a new one fails to compile here rather than drift to a class.
@@ -72,6 +78,7 @@ fn flat_edge(e: ops::FlatEdge) -> FlatEdge {
 
 impl Developables for Solidcore {
     type Smooth = ops::Smooth;
+    type Wall = ops::Wall;
 
     const HERMITE_ROUNDING: f64 = ops::ROUNDING;
 
@@ -92,12 +99,23 @@ impl Developables for Solidcore {
     }
 
     fn wrap_curves(&self, surface: &Surface, place: &FlatPlace, chains: &[FlatChain], target: f64) -> Result<Vec<Wrapped>, WrapRefused> {
-        let made = ops::wrap_curves(surface, place, chains, target).map_err(|e| WrapRefused { curve: e.curve, why: refused(*e.why) })?;
-        Ok(made.into_iter().map(|ops::Wrapped { curves, bound, u }| Wrapped { curves, bound, u }).collect())
+        wrapped(ops::wrap_curves(surface, place, chains, target))
     }
 
-    fn ruling_at(&self, surface: &Surface, near: [f64; 3]) -> Result<StraightLine, DevelopRefused> {
-        ops::ruling_at(surface, near).map_err(refused)
+    fn unroll(&self, surface: &Surface) -> Result<ops::Wall, DevelopRefused> {
+        ops::unroll(surface).map_err(refused)
+    }
+
+    fn wall_line(&self, wall: &ops::Wall, near: [f64; 3]) -> Result<StraightLine, DevelopRefused> {
+        wall.ruling_at(near).map_err(refused)
+    }
+
+    fn wall_lean(&self, wall: &ops::Wall) -> [f64; 3] {
+        wall.lean()
+    }
+
+    fn wrap_on_wall(&self, wall: &ops::Wall, place: &FlatPlace, chains: &[FlatChain], target: f64) -> Result<Vec<Wrapped>, WrapRefused> {
+        wrapped(ops::wrap_on_wall(wall, place, chains, target))
     }
 
     fn smooth_pieces(&self, curve: &Curve, span: [f64; 2]) -> Option<Vec<ops::Smooth>> {

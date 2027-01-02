@@ -314,7 +314,7 @@ fn a_wrapped_rectangle_splits_a_wall() {
     let side = 60.0 * arc(40.0);
     assert_eq!(areas.len(), 5, "the wall, its patch, the back and the two ends: {areas:?}");
     for want in [120.0, side - 120.0] {
-        assert!(areas.iter().any(|a| (a - want).abs() < 2e-3 * want), "{areas:?} without {want}");
+        assert!(areas.iter().any(|a| (a - want).abs() < 5e-5 * want), "{areas:?} without {want}");
     }
 }
 
@@ -370,6 +370,150 @@ fn faces_that_dont_unroll_are_refused() {
     assert_eq!(s.doc.to_json(), saved);
 }
 
+/// A block whose side is the cone from `y = z² / 40` at x = 0, z from -40 to 40, to itself at half the size at
+/// x = 100: its straight lines all run to (200, 0, 0). A short side at either end of the flat back, at y = 50,
+/// tells its corners apart by name.
+fn half_size(s: &mut Session) {
+    let third = 40.0 / 3.0;
+    for (x, k) in [(0.0, 1.0), (100.0, 0.5)] {
+        let at = |points: &[[f64; 2]]| json!(points.iter().map(|p| p.map(|x| x * k)).collect::<Vec<_>>());
+        run(s, "sketch.create", json!({"plane": {"origin": [x, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": format!("S{x}")}));
+        run(s, "sketch.spline.control_point", json!({"points": at(&[[40.0, 40.0], [-third, third], [-third, -third], [40.0, -40.0]])}));
+        run(s, "sketch.line", json!({"points": at(&[[40.0, -40.0], [50.0, -40.0], [50.0, 40.0], [40.0, 40.0]])}));
+        run(s, "sketch.finish", json!({}));
+    }
+    run(s, "solid.loft", json!({"sections": [{"sketch": "S0"}, {"sketch": "S100"}], "body_name": "W"}));
+}
+
+/// On a wall whose straight lines lean to either side of level, up is one way for the whole wall: a line drawn
+/// up 10 runs along the edge it is placed on, away from the far end at either corner. An edited wrap moved from
+/// one corner to the other lies as a new one there.
+#[test]
+fn up_is_one_way_over_a_wall() {
+    // The line of the corner (100, 20, ±20) comes from (0, 40, ±40): 10 back along it.
+    let want = |side: f64| {
+        let along = Vec3::new(-100.0, 20.0, 20.0 * side);
+        Vec3::new(100.0, 20.0, 20.0 * side) + along * (10.0 / along.len())
+    };
+    let mut ends_at = Vec::new();
+    for (first, then) in [(1.0, -1.0), (-1.0, 1.0)] {
+        let mut s = crate::session();
+        half_size(&mut s);
+        drawn(&mut s, &PLAIN, &[[0.0, 0.0], [0.0, 10.0]], false);
+        let call = |side: f64| json!({"source": "Flat", "face": [50, 0, 0], "anchor": {"vertex": [100.0, 20.0, 20.0 * side]}});
+        let r = run(&mut s, WRAP, call(first));
+        let w = wires(&r)[0].clone();
+        let new = ends(&s, &w)[1];
+        let mut p = call(then);
+        p["link"] = r["link"].clone();
+        run(&mut s, WRAP, p);
+        ends_at.push([(first, new), (then, ends(&s, &w)[1])]);
+    }
+    for (side, end) in ends_at.into_iter().flatten() {
+        close(end, want(side), 1e-3);
+    }
+}
+
+/// A wrapped line that fits the wall, and then no more as it is drawn longer: the sketch fails with the
+/// reason, and it is back with the shorter line. The same where the wall comes to bulge both ways: placed by a
+/// corner or by an edge, it is the wall that is named and not the pick.
+#[test]
+fn a_wrap_that_no_longer_fits_a_wall_fails_its_sketch() {
+    let mut s = crate::session();
+    wall(&mut s, &PLAIN);
+    drawn(&mut s, &PLAIN, &[[0.0, 0.0], [30.0, 0.0]], false);
+    let w = wires(&run(&mut s, WRAP, at_vertex(&PLAIN)))[0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    let first = along(&s, &w, 20);
+    let pull = |s: &mut Session, from: f64, to: f64| {
+        run(s, "sketch.edit", json!({"sketch": "Flat"}));
+        run(s, "sketch.move_points", json!({"moves": [{"near": [from, 0], "to": [to, 0]}]}));
+        run(s, "sketch.finish", json!({}));
+    };
+    // The wall ends at x = 40.
+    pull(&mut s, 30.0, arc(40.0) + 1.0);
+    let reason = why(&s).expect("the sketch fails");
+    assert!(reason.contains("runs past the end of the face"), "{reason}");
+    pull(&mut s, arc(40.0) + 1.0, 30.0);
+    assert_eq!(why(&s), None);
+    assert!(along(&s, &w, 20).iter().zip(&first).all(|(a, b)| a.dist(*b) < 1e-6));
+
+    for anchor in [json!({"vertex": [100, 20, 20]}), json!({"edge": [50, 30, 30]})] {
+        let mut s = crate::session();
+        half_size(&mut s);
+        drawn(&mut s, &PLAIN, &[[0.0, 0.0], [0.0, 5.0]], false);
+        run(&mut s, WRAP, json!({"source": "Flat", "face": [50, 0, 0], "anchor": anchor}));
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(why(&s), None);
+        // The far section's middle pulled out by its control points: no cone any more.
+        run(&mut s, "sketch.edit", json!({"sketch": "S100"}));
+        let pulled = [20.0 / 3.0, -20.0 / 3.0].map(|z| json!({"near": [-20.0 / 3.0, z], "to": [-20.0, z]}));
+        run(&mut s, "sketch.move_points", json!({"moves": pulled}));
+        run(&mut s, "sketch.finish", json!({}));
+        let reason = why(&s).expect("the sketch fails");
+        assert!(reason.contains("the face stretches by up to about"), "{anchor}: {reason}");
+    }
+}
+
+/// A quarter of a cylinder and of a cone, held as splines: a line up the side lies as on the exact ones.
+#[test]
+fn round_faces_held_as_splines_take_a_wrap() {
+    use solidcraft_kernel::api::eval::CurveEval as _;
+    // A quarter of a turn of a rational quadratic is exact, and its loft is straight between the sections.
+    let weight = 0.5_f64.sqrt();
+    let row = |r: f64, z: f64| [[r, 0.0, z, 1.0], [r * weight, r * weight, z * weight, weight], [0.0, r, z, 1.0]];
+    for (top, place) in [(10.0, [10.0, 0.0, 20.0]), (5.0, [7.5, 0.0, 20.0])] {
+        let surface = solidcraft_kernel::api::record::brep::Surface::RationalSpline {
+            u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            homogeneous: row(10.0, 0.0).into_iter().zip(row(top, 40.0)).map(|(a, b)| vec![a, b]).collect(),
+        };
+        let wall = solidcraft_kernel::developables::unroll(&surface).unwrap();
+        let line = wall.line_at(place).unwrap();
+        let flat = solidcraft_kernel::developables::FlatPlace {
+            at: place,
+            outward: (place, [1.0, 0.0, (10.0 - top) / 40.0]),
+            up: [0.0, 0.0, 1.0],
+            from: [0.0, 0.0],
+            angle: 0.0,
+            flip: false,
+        };
+        assert!(line.up(wall.lean(), flat.up).unwrap()[2] > 0.9);
+        // Up along the side by 8: on the cone 8 · 40 / √(40² + 5²) higher, and as much nearer the axis.
+        let up = solidcraft_kernel::api::record::brep::Curve::Line { start: [0.0; 3], end: [0.0, 8.0, 0.0] };
+        let made = wall.wrap(&flat, &[(vec![(up, [0.0, 1.0])], false)], 1e-5).unwrap();
+        let (curve, span) = &made[0].curves[0];
+        let end = solidcraft_kernel::record_curve(curve).unwrap().point(span[1]).unwrap();
+        let slope = (10.0 - top) / 40.0;
+        let rise = 8.0 / (1.0 + slope * slope).sqrt();
+        close(end, Vec3::new(place[0] - rise * slope, 0.0, 20.0 + rise), 2e-5);
+    }
+}
+
+/// The time of a text of 200 letters on a wall, printed: the command, and the rebuild after it.
+#[test]
+#[ignore = "prints a time"]
+fn two_hundred_letters_on_a_wall_timed() {
+    let mut s = crate::session();
+    let on = Stand { k: 10.0, ..PLAIN };
+    wall(&mut s, &on);
+    flat(&mut s, &on, |s| {
+        for line in 0..4 {
+            let text = "Round the wall it goes and on to its far end, Bo".repeat(2);
+            let words: String = text.chars().filter(|c| *c != ' ').take(50).collect();
+            run(s, "sketch.text", json!({"text": words, "at": [-380.0, 12.0 * f64::from(line)], "height": 8}));
+        }
+    });
+    let from = std::time::Instant::now();
+    let r = run(&mut s, WRAP, at_vertex(&on));
+    println!("200 letters, {} outlines: the command {:?}", wires(&r).len(), from.elapsed());
+    let from = std::time::Instant::now();
+    run(&mut s, "sketch.finish", json!({}));
+    println!("the sketch finished {:?}", from.elapsed());
+    s.refresh();
+    println!("curves: {}", wires(&r).iter().map(|w| pieces(&s, w).len()).sum::<usize>());
+}
+
 /// The areas of a body's faces.
 fn areas(s: &mut Session, body: &str) -> Vec<f64> {
     let faces = run(s, "model.faces", json!({"body": body}));
@@ -411,7 +555,7 @@ fn a_lofted_wall_that_unrolls_takes_a_wrap() {
         assert!((p.y - p.x * p.x / (40.0 * k)).abs() < 1e-3, "{p:?} off the wall");
     }
     split(&mut s, "W", [-5.0, 25.0 / 30.0, 15.0]);
-    has_area(&areas(&mut s, "W"), 120.0, 2e-3);
+    has_area(&areas(&mut s, "W"), 120.0, 5e-5);
 }
 
 /// The wall written to a STEP file and read again takes the wrap the first one does.
@@ -432,7 +576,7 @@ fn an_imported_wall_takes_a_wrap() {
     assert!((length(&points) - 44.0).abs() < 1e-2, "{}", length(&points));
     assert!(points.iter().all(|p| (p.y - p.x * p.x / 40.0).abs() < 4e-4));
     split(&mut s, &body, [0.0, 0.0, 15.0]);
-    has_area(&areas(&mut s, &body), 120.0, 2e-3);
+    has_area(&areas(&mut s, &body), 120.0, 5e-5);
 }
 
 /// A letter with a hole in it keeps its area, its ring and its counter each as on a flat face.

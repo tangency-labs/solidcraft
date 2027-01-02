@@ -101,17 +101,62 @@ pub fn wrap_curves(surface: &Surface, place: &FlatPlace, chains: &[FlatChain], t
     }
 }
 
-/// The straight line through the point of the spline `surface` nearest `near`, that point its
-/// [`StraightLine::on`]; the surface goes on along its lines past its ends.
+/// A spline surface proved to unroll ([`unroll`]), in the form of the kernel that proved it: for any number
+/// of questions and wraps.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wall(WallForm);
+
+#[cfg(feature = "solidcore")]
+type WallForm = <Solidcore as Developables>::Wall;
+// The stub build unrolls nothing, so it holds none.
+#[cfg(not(feature = "solidcore"))]
+type WallForm = Never;
+
+/// The spline `surface` proved to unroll.
 ///
 /// # Errors
-/// As [`wrap_curves`] for the surface and the place.
-pub fn ruling_at(surface: &Surface, near: [f64; 3]) -> Result<StraightLine, DevelopRefused> {
+/// As [`wrap_curves`] for the surface.
+pub fn unroll(surface: &Surface) -> Result<Wall, DevelopRefused> {
     match which(OpKind::Developables) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.ruling_at(surface, near),
+        Which::Solidcore => Solidcore.unroll(surface).map(Wall),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(DevelopRefused::NoKernel),
+    }
+}
+
+impl Wall {
+    /// The straight line through the point of the wall nearest `near`, that point its [`StraightLine::on`];
+    /// the wall goes on along its lines past its ends. All its lines have one sense, that runs on from each to
+    /// the next.
+    ///
+    /// # Errors
+    /// As [`wrap_curves`] for the place.
+    pub fn line_at(&self, near: [f64; 3]) -> Result<StraightLine, DevelopRefused> {
+        #[cfg(feature = "solidcore")]
+        return Solidcore.wall_line(&self.0, near);
+        #[cfg(not(feature = "solidcore"))]
+        match self.0 {}
+    }
+
+    /// The mean direction of its straight lines, in their sense ([`StraightLine::up`]).
+    #[must_use]
+    pub fn lean(&self) -> [f64; 3] {
+        #[cfg(feature = "solidcore")]
+        return Solidcore.wall_lean(&self.0);
+        #[cfg(not(feature = "solidcore"))]
+        match self.0 {}
+    }
+
+    /// [`wrap_curves`] on this wall.
+    ///
+    /// # Errors
+    /// As [`wrap_curves`].
+    pub fn wrap(&self, place: &FlatPlace, chains: &[FlatChain], target: f64) -> Result<Vec<Wrapped>, WrapRefused> {
+        #[cfg(feature = "solidcore")]
+        return Solidcore.wrap_on_wall(&self.0, place, chains, target);
+        #[cfg(not(feature = "solidcore"))]
+        match self.0 {}
     }
 }
 

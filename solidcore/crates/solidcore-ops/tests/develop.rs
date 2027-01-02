@@ -14,7 +14,7 @@ use solidcore_ops::datum::face_foot_and_normal;
 use solidcore_ops::develop::{chart_jacobian, chart_param, chart_point, flatten_curves};
 use solidcore_ops::develop::{flatten, flatten_faces, DevelopRefusal, Flat, FlatEdge, Placement};
 use solidcore_ops::develop::{fold, fold_point, fold_sew, Development};
-use solidcore_ops::develop::{ruling_at, smooth_pieces, wrap_curves};
+use solidcore_ops::develop::{smooth_pieces, unroll, wrap_curves, wrap_on_wall};
 use solidcore_ops::develop::{tangent_cylinder, tangent_plane, AxisSide};
 use solidcore_ops::label::form_turns;
 use solidcore_ops::prism::region_area;
@@ -1041,7 +1041,7 @@ fn chains_wrap_onto_a_spline_wall() {
         flip: false,
     };
     // The parabola's arc from its vertex to x = 20.
-    let arc = 10.0 * (2.0_f64.sqrt() + 1.0_f64.asinh());
+    let arc = 10.0 * (2.0_f64.sqrt() + solidcore::math::det::asinh(1.0));
     let chains = [
         (vec![flat_line([0.0, 0.0], [arc, 5.0])], false),
         (vec![flat_line([0.0, 0.0], [0.0, 7.0])], false),
@@ -1054,7 +1054,12 @@ fn chains_wrap_onto_a_spline_wall() {
         let (last, span) = chain.curves.last().unwrap();
         assert!(apart(at_share(last, *span, 1.0), end) < 1e-6);
     }
-    let line = ruling_at(&wall, [20.0, 10.0, 50.0]).unwrap();
+    let unrolled = unroll(&wall).unwrap();
+    assert_eq!(
+        wrap_on_wall(&unrolled, &place, &chains, 1e-6).unwrap(),
+        made
+    );
+    let line = unrolled.ruling_at([20.0, 10.0, 50.0]).unwrap();
     assert!(apart(line.on, [20.0, 10.0, 50.0]) < 1e-9);
     assert!((line.along[2].abs() - 1.0).abs() < 1e-12);
 

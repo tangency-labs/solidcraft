@@ -86,6 +86,8 @@ pub enum DevelopRefused {
     NoRulings,
     /// A place past an end of a spline surface, across its straight lines: it goes on nowhere.
     PastEnd,
+    /// The work was stopped before it had an answer, as nobody waits for it any more.
+    Stopped,
     /// The build has no kernel to answer (the stub build, `docs/design/kernel-layer.md` §3).
     NoKernel,
 }
@@ -94,6 +96,8 @@ pub enum DevelopRefused {
 pub trait Developables: Backend {
     /// A piece of a curve's parameter over which the curve is smooth, in the kernel's own form.
     type Smooth: Clone + std::fmt::Debug + PartialEq + Send + Sync;
+    /// A spline surface proved to unroll ([`Developables::unroll`]), in the kernel's own form.
+    type Wall: Clone + std::fmt::Debug + PartialEq + Send + Sync;
     /// The relative rounding a cubic piece's control points carry ([`Developables::hermite_cubic`]).
     const HERMITE_ROUNDING: f64;
 
@@ -142,13 +146,31 @@ pub trait Developables: Backend {
     /// kernel does not read.
     fn wrap_curves(&self, surface: &Surface, place: &FlatPlace, chains: &[FlatChain], target: f64) -> Result<Vec<Wrapped>, WrapRefused>;
 
-    /// The straight line through the point of the spline `surface` nearest `near`, that point its
-    /// [`StraightLine::on`]. The surface is proved to unroll, and as long along its lines as need be.
+    /// The spline `surface` proved to unroll, once for all that is asked of it.
     ///
     /// # Errors
     ///
-    /// As [`Developables::wrap_curves`] for the surface and the place.
-    fn ruling_at(&self, surface: &Surface, near: [f64; 3]) -> Result<StraightLine, DevelopRefused>;
+    /// As [`Developables::wrap_curves`] for the surface.
+    fn unroll(&self, surface: &Surface) -> Result<Self::Wall, DevelopRefused>;
+
+    /// The straight line through the point of `wall` nearest `near`, that point its [`StraightLine::on`], the
+    /// wall as long along its lines as need be. All its lines have the sense that runs on from each to the
+    /// next.
+    ///
+    /// # Errors
+    ///
+    /// As [`Developables::wrap_curves`] for the place.
+    fn wall_line(&self, wall: &Self::Wall, near: [f64; 3]) -> Result<StraightLine, DevelopRefused>;
+
+    /// The mean direction of the straight lines of `wall`, in their sense, unit ([`StraightLine::up`]).
+    fn wall_lean(&self, wall: &Self::Wall) -> [f64; 3];
+
+    /// [`Developables::wrap_curves`] on a spline surface that is unrolled already.
+    ///
+    /// # Errors
+    ///
+    /// As [`Developables::wrap_curves`].
+    fn wrap_on_wall(&self, wall: &Self::Wall, place: &FlatPlace, chains: &[FlatChain], target: f64) -> Result<Vec<Wrapped>, WrapRefused>;
 
     /// The pieces of `curve` from parameter `span[0]` to `span[1]` over which it is smooth, in
     /// order, each with bounds on its first four derivatives. `None` for a curve whose pieces

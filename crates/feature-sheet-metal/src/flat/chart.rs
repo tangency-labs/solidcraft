@@ -267,6 +267,7 @@ fn refusal(e: DevelopRefused) -> PanelRefusal {
         | DevelopRefused::Crease
         | DevelopRefused::NoRulings
         | DevelopRefused::PastEnd
+        | DevelopRefused::Stopped
         | DevelopRefused::NoKernel => PanelRefusal::ChartRefused,
     }
 }
