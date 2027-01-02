@@ -3173,6 +3173,7 @@ impl SolveApp {
         let has_gpu = self.viewport.gpu.is_some();
         let custom_titlebar = self.custom_titlebar;
         let persist_design_present = self.services.persist_design.is_some();
+        let page_keeps_designs = crate::documents::has_no_tabs(self);
         let start_page = self.home.open;
         let quality = crate::prefs::drawn_quality(self);
         #[cfg(test)]
@@ -3195,6 +3196,7 @@ impl SolveApp {
                 help_gpu: help.gpu.as_deref(),
                 custom_titlebar,
                 persist_design_present,
+                page_keeps_designs,
                 open_documents,
                 shown_document_id,
                 start_page,
@@ -3487,6 +3489,7 @@ impl SolveApp {
         let has_gpu = self.viewport.gpu.is_some();
         let custom_titlebar = self.custom_titlebar;
         let persist_design_present = self.services.persist_design.is_some();
+        let page_keeps_designs = crate::documents::has_no_tabs(self);
         let start_page = self.home.open;
         let quality = crate::prefs::drawn_quality(self);
         let apply_off_thread = self.apply_off_thread;
@@ -3511,6 +3514,7 @@ impl SolveApp {
                 help_gpu: help.gpu.as_deref(),
                 custom_titlebar,
                 persist_design_present,
+                page_keeps_designs,
                 open_documents,
                 shown_document_id,
                 start_page,
@@ -3661,6 +3665,7 @@ impl SolveApp {
         let has_gpu = self.viewport.gpu.is_some();
         let custom_titlebar = self.custom_titlebar;
         let persist_design_present = self.services.persist_design.is_some();
+        let page_keeps_designs = crate::documents::has_no_tabs(self);
         let start_page = self.home.open;
         let quality = crate::prefs::drawn_quality(self);
         let apply_off_thread = self.apply_off_thread;
@@ -3696,6 +3701,7 @@ impl SolveApp {
                 help_gpu: help.gpu.as_deref(),
                 custom_titlebar,
                 persist_design_present,
+                page_keeps_designs,
                 open_documents,
                 shown_document_id,
                 start_page,

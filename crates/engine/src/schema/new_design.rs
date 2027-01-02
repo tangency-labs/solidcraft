@@ -26,6 +26,13 @@ pub struct NewDesignParams {
     /// design tabs has them: the command line and headless servers refuse it. Default: false.
     #[serde(default)]
     pub new_tab: Option<bool>,
+    /// true opens the new design in a tab of its own behind the one shown (with or without
+    /// `new_tab`): the shown design, its tab and its camera stay as they are, and commands after
+    /// this one still act on the shown design unless they name the new one with `document`. The
+    /// reply adds `background: true`. Only a window with design tabs has them: the command line
+    /// and headless servers refuse it. Default: false.
+    #[serde(default)]
+    pub background: Option<bool>,
 }
 
 /// A design a command left open with its unsaved changes, and started another one beside.
@@ -45,6 +52,9 @@ pub struct NewDesignResult {
     /// The new design's id, as `document.list` and `document.revision` give it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document_id: Option<String>,
+    /// With `background`: true, the design opened behind the one shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
     /// The design left open in its own tab because it has unsaved changes, where the new one
     /// would have replaced it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
