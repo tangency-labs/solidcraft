@@ -4237,6 +4237,12 @@ impl Session {
         held.built.iter().find(|(_, b)| b.beads.as_ref().is_ok_and(|v| v.iter().any(|bead| bead.name == name))).map(|(id, _)| *id)
     }
 
+    /// Whether body `name` is drawn as a bead: one skin with lines round and across it and none along it. A bead of a weld is,
+    /// and a body made from one until something changes its shape ([`Session::weld_copied_in`]).
+    pub fn drawn_as_bead(&self, name: &str) -> bool {
+        self.weld_of_body(name).is_some() || self.weld_copied_in(name).is_some()
+    }
+
     /// The process look of each bead the view draws (W73), by its body's name, with the colour of
     /// its own its weld has; none for a weld whose texture is off or whose process has no
     /// look, nor for beads in the error colour ([`Session::weld_beads_in_error`]).

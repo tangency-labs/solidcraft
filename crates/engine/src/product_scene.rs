@@ -146,7 +146,11 @@ fn settled(s: &Session) -> Result<()> {
 /// [`extract`] for the bodies `keep` picks, whatever the browser shows: a drawing view draws every
 /// body the design places. No welds' beads: they are no bodies.
 pub fn extract_where(s: &Session, keep: impl Fn(&ModelBody) -> bool) -> Result<ProductScene> {
-    extract_read(s, keep, crate::view::picture_mesh)
+    // (a body made from a weld's bead is drawn as the bead is)
+    extract_read(s, keep, |body| {
+        let mesh = crate::view::picture_mesh(body)?;
+        Ok(if s.drawn_as_bead(&body.name) { bead_skin(&mesh) } else { mesh })
+    })
 }
 
 fn extract_read(s: &Session, keep: impl Fn(&ModelBody) -> bool, read: impl Fn(&ModelBody) -> Result<Arc<Mesh>>) -> Result<ProductScene> {

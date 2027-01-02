@@ -1734,9 +1734,9 @@ fn build_scene(
         let shown = if preview.is_some() { 1.0 } else { s.display_opacity(&body.name) as f32 };
         let selected = selected_occurrences.contains(&body.name) || selection.iter().any(|x| matches!(x, Sel::Body { name } if *name == body.name));
         let mesh = picture_mesh(body)?;
-        // A weld's bead (no feature makes one) is one skin, with lines across it and none along it.
+        // A weld's bead, and a body made from one, is one skin, with lines across it and none along it.
         // shortcut: made again for each picture, keep it with the bead if long animations get slow
-        let skin = s.weld_of_body(&body.name).is_some().then(|| Arc::new(solidcraft_doc::weld_contact::bead_mesh(&mesh, true)));
+        let skin = s.drawn_as_bead(&body.name).then(|| Arc::new(solidcraft_doc::weld_contact::bead_mesh(&mesh, true)));
         let shown_mesh = skin.as_ref().unwrap_or(&mesh);
         // The body's appearance (or imported colour) and faces with looks of their own, as in
         // the viewport.
@@ -2642,11 +2642,22 @@ mod tests {
         let bead = drawn.bodies.last().unwrap();
         assert!(s.weld_of_body(&bead.name).is_some(), "{} is no bead", bead.name);
         assert!(bead.mesh().edges.iter().any(|e| along(e) == Some(true)), "the bead has no strips: this test shows nothing");
-        let bare = Guides { grid: false, axes: false, viewport_height_px: 0, ladder: GridLadder::DEFAULT };
-        let lines = scene_with_guides(&s, &home_camera(&s).unwrap(), &[], bare).unwrap().lines;
-        let pictured: Vec<bool> = lines.iter().filter_map(|l| along(&l.points)).collect();
-        assert!(pictured.contains(&false), "the lines across the bead are drawn");
-        assert_eq!(pictured.iter().filter(|along| **along).count(), 0, "lines along the bead's face");
+        let pictured = |s: &Session| -> Vec<bool> {
+            let bare = Guides { grid: false, axes: false, viewport_height_px: 0, ladder: GridLadder::DEFAULT };
+            let lines = scene_with_guides(s, &home_camera(s).unwrap(), &[], bare).unwrap().lines;
+            lines.iter().filter_map(|l| along(&l.points)).collect()
+        };
+        let weld = pictured(&s);
+        assert!(weld.contains(&false), "the lines across the bead are drawn");
+        assert_eq!(weld.iter().filter(|along| **along).count(), 0, "lines along the bead's face");
+        // turned into bodies it looks the same, and like any other body once a feature has changed its shape (W210)
+        s.execute("weld.to_bodies", &json!({})).unwrap();
+        assert_eq!(pictured(&s), weld, "as the weld is pictured");
+        let bodies = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).filter(|n| s.drawn_as_bead(n)).collect::<Vec<_>>();
+        assert!(!bodies.is_empty() && bodies.iter().all(|n| s.weld_of_body(n).is_none()), "no bead of the weld itself: {bodies:?}");
+        let half = json!({"corner": [50, -60, 60], "length": 100, "width": 120, "height": 40, "operation": "cut", "targets": bodies});
+        s.execute("solid.box", &half).unwrap();
+        assert!(pictured(&s).contains(&true), "a body cut since shows all its edges");
     }
 
     /// A render can leave out the ground grid and the origin's axes (a box straddling Z 0 is cut
