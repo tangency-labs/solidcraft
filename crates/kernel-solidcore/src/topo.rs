@@ -697,7 +697,7 @@ fn face_area_exact(b: &Body, f: usize) -> f64 {
 }
 
 /// solidcore's exact area of face `f` of `b` to within `accuracy` (relative); `None` when it
-/// cannot tell (a mesh body, a refusal). What the loopback answers for a body it holds.
+/// cannot tell (a mesh body, a refusal).
 pub(crate) fn own_face_area(b: &Body, f: usize, accuracy: f64) -> Option<f64> {
     b.ops_body().and_then(|form| form.0.face_area(&form.1, f, accuracy).ok())
 }

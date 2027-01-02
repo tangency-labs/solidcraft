@@ -315,12 +315,15 @@ pub(crate) struct FaceMeasures {
     /// Each face's area and centroid ([`Body::face_centroid`]). A moved copy's centroids are
     /// elsewhere, so it starts with none.
     centroids: std::sync::Mutex<Vec<Option<(f64, Vec3)>>>,
+    /// The form the faces are measured on ([`Body::measured_faces_form`]), let go of with the body's
+    /// others and once every face has its area.
+    form: FormCell<(solidcore_ops::Body, solidcore_ops::Order), OpsRefusal>,
 }
 
 impl FaceMeasures {
     /// What a rigidly moved copy of the body starts with.
     fn moved(&self) -> FaceMeasures {
-        FaceMeasures { areas: self.areas.clone(), centroids: std::sync::Mutex::default() }
+        FaceMeasures { areas: self.areas.clone(), ..FaceMeasures::default() }
     }
 }
 
@@ -574,6 +577,7 @@ pub(crate) struct HeldKernelForms {
 pub struct KernelForms {
     smlib: std::sync::Weak<FormCell<solidcraft_smlib::Brep, Refusal>>,
     ops: std::sync::Weak<FormCell<(solidcore_ops::Body, solidcore_ops::Order), OpsRefusal>>,
+    faces: std::sync::Weak<FaceMeasures>,
 }
 
 impl KernelForms {
@@ -585,11 +589,16 @@ impl KernelForms {
         if let Some(cell) = self.ops.upgrade() {
             cell.release();
         }
+        if let Some(faces) = self.faces.upgrade() {
+            faces.form.release();
+        }
     }
 
     /// Whether a form is kept now.
     pub fn held(&self) -> bool {
-        self.smlib.upgrade().is_some_and(|cell| cell.holds()) || self.ops.upgrade().is_some_and(|cell| cell.holds())
+        self.smlib.upgrade().is_some_and(|cell| cell.holds())
+            || self.ops.upgrade().is_some_and(|cell| cell.holds())
+            || self.faces.upgrade().is_some_and(|faces| faces.form.holds())
     }
 
     /// Whether the body, with every clone of it, is gone: nothing is left to let go.
@@ -605,6 +614,9 @@ impl KernelForms {
         }
         if let Some(cell) = self.ops.upgrade() {
             cell.tell(count);
+        }
+        if let Some(faces) = self.faces.upgrade() {
+            faces.form.tell(count);
         }
     }
 
@@ -2481,6 +2493,7 @@ impl Body {
     pub fn release_kernel_form(&self) {
         self.smlib.release();
         self.ops.release();
+        self.faces_measured.form.release();
     }
 
     /// [`Body::release_kernel_form`], the forms handed to `out` instead of freed here: freeing
@@ -2488,6 +2501,7 @@ impl Body {
     pub fn take_kernel_form(&self, out: &mut Vec<LetGoForm>) {
         out.extend(self.smlib.take().map(|form| form as LetGoForm));
         out.extend(self.ops.take().map(|form| form as LetGoForm));
+        out.extend(self.faces_measured.form.take().map(|form| form as LetGoForm));
     }
 
     /// Snapshot of which kernel forms (`smlib`, `ops`) this body currently holds, for pairing with
@@ -2503,6 +2517,7 @@ impl Body {
         }
         if !before.ops {
             self.ops.release();
+            self.faces_measured.form.release();
         }
     }
 
@@ -2526,14 +2541,18 @@ impl Body {
 
     /// The body's kernel forms, to let go later without keeping the body ([`KernelForms`]).
     pub fn kernel_forms(&self) -> KernelForms {
-        KernelForms { smlib: std::sync::Arc::downgrade(&self.smlib), ops: std::sync::Arc::downgrade(&self.ops) }
+        KernelForms {
+            smlib: std::sync::Arc::downgrade(&self.smlib),
+            ops: std::sync::Arc::downgrade(&self.ops),
+            faces: std::sync::Arc::downgrade(&self.faces_measured),
+        }
     }
 
     /// For tests: whether the body keeps a kernel form now, made by a use ([`Body::smlib`],
     /// [`Body::ops_body`]) and not let go since ([`Body::release_kernel_form`]).
     #[doc(hidden)]
     pub fn holds_kernel_form(&self) -> bool {
-        self.smlib.holds() || self.ops.holds()
+        self.smlib.holds() || self.ops.holds() || self.faces_measured.form.holds()
     }
 
     /// For tests: whether this body is a lazily placed copy whose moved B-rep record has not yet
@@ -3012,6 +3031,25 @@ impl Body {
         let (ops, order) = &*shared;
         let form = ops.copy_as_made(order).and_then(|copy| copy.map_or_else(|| self.ops_form_from_record(), Ok));
         Some(form.map(std::sync::Arc::new))
+    }
+
+    /// The form the areas and centroids of the faces are measured on: the body's own as the record
+    /// gives it ([`Body::ops_body_as_read`]), which nothing else is asked of. On the shared form
+    /// [`Body::area_samples`] moves the ends of the trims round a face together at its corners, within
+    /// the edges' tolerances, and the area after it is another one (#45508). `Ok(None)` where
+    /// [`Body::ops_body`] gives no form.
+    fn measured_faces_form(&self, what: &str) -> Result<Option<OpsForm>> {
+        let kept = &self.faces_measured.form;
+        if let Some(form) = kept.get() {
+            return Ok(Some(form));
+        }
+        let form = match self.ops_body_as_read() {
+            None => return Ok(None),
+            Some(Err(e)) => return Err(ops_failure(what, e)),
+            Some(Ok(form)) => form,
+        };
+        kept.restore(&form);
+        Ok(Some(kept.get().unwrap_or(form)))
     }
 
     /// For each edge of `self`, the faces it bounds (each once) and its exact polyline points.
@@ -5586,7 +5624,7 @@ impl Body {
         let (ops, order) = &*form;
         guard("faces", || {
             crate::watch::under_stop(|| {
-                body.face_centroids(&form)
+                body.face_centroids()?
                     .into_iter()
                     .enumerate()
                     .map(|(index, measured)| {
@@ -6012,7 +6050,7 @@ impl Body {
         if let Some(found) = self.faces_measured.centroids.lock().ok().and_then(|kept| kept.get(face_index).copied().flatten()) {
             return Ok(Some(found));
         }
-        let Some(form) = self.ops_body() else { return Ok(None) };
+        let Some(form) = self.measured_faces_form("face centroid")? else { return Ok(None) };
         let (body, order) = &*form;
         if face_index >= self.record.faces.len() {
             return Ok(None);
@@ -6028,15 +6066,19 @@ impl Body {
     /// measured together ([`solidcore_ops::Body::face_centroids`]: side by side on the kernel's
     /// threads, each the same to the bit as measured alone) and kept. `None` for a face that call
     /// gave no answer for (it was stopped, or a face's measurement panicked): ask for it alone.
-    fn face_centroids(&self, form: &OpsForm) -> Vec<Option<Result<Option<(f64, Vec3)>>>> {
-        let (body, order) = &**form;
+    ///
+    /// # Errors
+    /// A stop before the form they are measured on was made.
+    fn face_centroids(&self) -> Result<Vec<Option<Result<Option<(f64, Vec3)>>>>> {
         let kept = self.faces_measured.centroids.lock().map(|kept| kept.clone()).unwrap_or_default();
         let mut found: Vec<_> = (0..self.record.faces.len()).map(|i| kept.get(i).copied().flatten().map(|c| Ok(Some(c)))).collect();
         let missing: Vec<usize> = found.iter().enumerate().filter(|(_, c)| c.is_none()).map(|(i, _)| i).collect();
         if missing.is_empty() {
-            return found;
+            return Ok(found);
         }
-        let Ok(measured) = body.face_centroids(order, &missing, FACE_CENTROID_ACCURACY) else { return found };
+        let Some(form) = self.measured_faces_form("faces")? else { return Ok(found) };
+        let (body, order) = &*form;
+        let Ok(measured) = body.face_centroids(order, &missing, FACE_CENTROID_ACCURACY) else { return Ok(found) };
         for (index, measured) in missing.into_iter().zip(measured) {
             let measured = read_centroid(measured);
             if let Ok(Some(c)) = measured {
@@ -6046,7 +6088,7 @@ impl Body {
                 *slot = Some(measured);
             }
         }
-        found
+        Ok(found)
     }
 
     /// Keeps face `face_index`'s area and centroid for the next time it is asked for.
@@ -6082,7 +6124,7 @@ impl Body {
         }
         let area = match self.held_area_of(face_index) {
             Some(given) => given,
-            None => self.own_face_area(face_index)?,
+            None => self.own_face_area(face_index, FACE_AREA_ACCURACY)?,
         };
         if let Some(a) = area
             && let Ok(mut kept) = self.faces_measured.areas.lock()
@@ -6092,6 +6134,9 @@ impl Body {
             }
             if let Some(slot) = kept.get_mut(face_index) {
                 *slot = Some(a);
+            }
+            if self.faces_measured.form.holds() && kept.len() == self.record.faces.len() && kept.iter().all(Option::is_some) {
+                self.faces_measured.form.release();
             }
         }
         Ok(area)
@@ -6115,15 +6160,16 @@ impl Body {
         }
     }
 
-    /// solidcore's area of face `face_index` on its own form of the body (the record's, for a
-    /// body another kernel holds): `None` for a mesh body or an index out of range.
-    fn own_face_area(&self, face_index: usize) -> Result<Option<f64>> {
-        let Some(form) = self.ops_body() else { return Ok(None) };
+    /// solidcore's area of face `face_index` to within `accuracy` (relative) on its own form of the
+    /// body (the record's, for a body another kernel holds): `None` for a mesh body or an index out
+    /// of range. What the loopback answers for a body it holds.
+    pub(crate) fn own_face_area(&self, face_index: usize, accuracy: f64) -> Result<Option<f64>> {
+        let Some(form) = self.measured_faces_form("face area")? else { return Ok(None) };
         let (body, order) = &*form;
         if face_index >= self.record.faces.len() {
             return Ok(None);
         }
-        guard("face area", || match body.face_area(order, face_index, FACE_AREA_ACCURACY) {
+        guard("face area", || match body.face_area(order, face_index, accuracy) {
             Ok(a) => Ok(Some(a)),
             Err(solidcore_ops::Error::Argument) => Ok(None),
             Err(e) => Err(KernelError::Failed(format!("face area: {e}"))),
