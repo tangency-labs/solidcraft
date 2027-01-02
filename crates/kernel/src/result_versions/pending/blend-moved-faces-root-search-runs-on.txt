@@ -1,0 +1,1 @@
+blend: a fillet or chamfer that moves faces on its way (onto a wall on a sphere, or a fill past moved faces) runs Offset Face's root search for where a plane meets a curved face, which now runs Newton again while that halves the residual, so such a blend can differ (#44095)

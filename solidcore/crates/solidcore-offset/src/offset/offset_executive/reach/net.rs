@@ -239,6 +239,10 @@ pub(super) struct Net {
     /// edge (a thread's flank winds many turns: its stations are thousands, and on every
     /// piece of every edge they were enclosed again).
     stations: std::sync::OnceLock<Vec<((f64, f64), Vec3)>>,
+    /// The largest coordinate of the control points ([`Net::size`]) the first time it is asked
+    /// for: the same for every line met, so folded over them once, not once per piece of an
+    /// edge.
+    size: std::sync::OnceLock<f64>,
     /// Whether this is the net of a round that stays ([`Net::of_kept_round`]).
     kept_round: bool,
 }
@@ -461,6 +465,7 @@ impl Net {
             offset: None,
             nurb,
             stations: std::sync::OnceLock::new(),
+            size: std::sync::OnceLock::new(),
             kept_round: false,
         }))
     }
@@ -1582,6 +1587,20 @@ impl Net {
         Ok(self.at(a, b)?.map(|(p, _, _)| [a, b, (p - x0).dot(u)]))
     }
 
+    /// The largest coordinate of the net's control points, and its offset's distance: the size
+    /// of the terms its points add up from ([`solve_line_root`]'s rounding).
+    fn size(&self) -> f64 {
+        let points = *self.size.get_or_init(|| {
+            self.cn.pw.chunks_exact(4).fold(0.0_f64, |m, c| match c {
+                [x, y, z, w] if w.abs() > 0.0 => {
+                    [x, y, z].iter().fold(m, |m, x| m.max(x.abs() / w.abs()))
+                }
+                _ => m,
+            })
+        });
+        points + self.offset.map_or(0.0, f64::abs)
+    }
+
     /// The net's data as bits, for an edge's bound to be taken again from its other face
     /// ([`super::EdgeBounds`]): the offset, the degrees and counts, the knots, the
     /// homogeneous control points, the parameter range, which directions are closed and which
@@ -2504,6 +2523,19 @@ fn intersect3(a: I3, b: I3) -> I3 {
 /// Newton root and inverse Jacobian for `G(a, b) − mx0 − τ mu = 0`.
 type LineRoot = ([f64; 3], [[f64; 3]; 3]);
 
+/// [`solve_line_root`]'s rounds of [`newton`] again from the point the last one returned, at
+/// most (one was enough at every false stop measured).
+const LINE_ROOT_ROUNDS: usize = 8;
+
+/// The roundings of the residual's own terms within which [`solve_line_root`] takes a point as a
+/// root, with no further round of [`newton`]: the residual `G(a, b) − mx0 − τ mu` adds terms as
+/// large as `mx0`, `τ` and the net's control points (and its offset), so at a root it is that
+/// size's rounding, a few roundings. Measured on a ring quarter's corners at 35 placements out
+/// to 1e4: at a root at most about 10 roundings, at a false stop (Newton "settled" on a longer
+/// step, 15° from the root) at least 1e10. 1024 sits in that gap with three decades to spare
+/// on each side, and a count of roundings has no length of its own.
+const LINE_ROOT_ROUNDINGS: f64 = 1024.0;
+
 /// Newton root and inverse Jacobian for `G(a, b) − mx0 − τ mu = 0`, warm-started from
 /// `guess` (falling back to the grid when Newton fails, and with `near` when it leads nowhere, on
 /// an open net, or jumps to a far branch).
@@ -2552,7 +2584,51 @@ fn solve_line_root(
         let off = at(y)?.map(|([x, y, z], _)| Vec3::new(x, y, z).length());
         Ok(off.is_some_and(|off| off <= net.tolerance))
     };
-    let mut root = newton(start, &at, &inverse_of_columns3)?;
+    // Newton stops where a step no longer shrinks, which from a start far from the root (a
+    // station of the knots a quarter turn away, `foot`'s descent clamped at a side) can be a
+    // point that is no root: from there it runs again while that halves the residual, until the
+    // residual is a rounding of its own terms. A further round that does not halve it, or comes
+    // back with none, leaves the point as it was, so a root at rounding is kept as `newton` gave it
+    let residual = |y: [f64; 3]| -> Result<Option<f64>> {
+        Ok(at(y)?.map(|(f, _)| f.iter().fold(0.0_f64, |m, x| m.max(x.abs()))))
+    };
+    // a rounding of its own terms: the line's (`mx0`, `τ`) first, and only past those the
+    // net's control points' size (folded once, then kept on the net)
+    let at_rounding = |y: [f64; 3], r: f64| {
+        let line = [mx0.x, mx0.y, mx0.z, y[2]]
+            .iter()
+            .fold(0.0_f64, |m, x| m.max(x.abs()));
+        let rounding = |size: f64| r <= LINE_ROOT_ROUNDINGS * f64::EPSILON * size;
+        rounding(line) || rounding(net.size())
+    };
+    let again = |y: Option<[f64; 3]>| -> Result<Option<[f64; 3]>> {
+        let Some(mut y) = y else {
+            return Ok(None);
+        };
+        let Some(mut r) = residual(y)? else {
+            return Ok(Some(y));
+        };
+        for _ in 0..LINE_ROOT_ROUNDS {
+            if at_rounding(y, r) {
+                break;
+            }
+            let Some(next) = newton(y, &at, &inverse_of_columns3)? else {
+                break;
+            };
+            let Some(r_next) = residual(next)? else {
+                break;
+            };
+            // (false where the residual is not a number)
+            let halves = r_next < 0.5 * r;
+            if !halves {
+                break;
+            }
+            y = next;
+            r = r_next;
+        }
+        Ok(Some(y))
+    };
+    let mut root = again(newton(start, &at, &inverse_of_columns3)?)?;
     // (a start carried from a distant piece that leads nowhere is no start to carry on either. Not
     // on a net closed round its turn: the grid's point nearest the line can be the one across the
     // turn, which the line meets too, and a wall reached to there was carried on by the whole turn's
@@ -2565,7 +2641,7 @@ fn solve_line_root(
     }
     if root.is_none() && carried.is_some() {
         if let Some(g) = first(net)? {
-            root = newton(g, &at, &inverse_of_columns3)?;
+            root = again(newton(g, &at, &inverse_of_columns3)?)?;
         }
     }
     // Jumping between distant pieces in `interval_maximum`'s heap can carry a start from the
@@ -2582,9 +2658,11 @@ fn solve_line_root(
             };
             if let Some((a, b)) = near_uv {
                 if let Some((p, _, _)) = net.at(a, b)? {
-                    if let Some(near) =
-                        newton([a, b, (p - mx0).dot(mu)], &at, &inverse_of_columns3)?
-                    {
+                    if let Some(near) = again(newton(
+                        [a, b, (p - mx0).dot(mu)],
+                        &at,
+                        &inverse_of_columns3,
+                    )?)? {
                         let [_, _, tau_n] = near;
                         if tau_n.abs() < tau_r.abs() && (closed || meets(near)?) {
                             root = Some(near);
@@ -4031,6 +4109,67 @@ mod tests {
             "{hit:?}"
         );
         assert!(horizons.is_empty());
+    }
+
+    /// A quarter cylinder of radius R = 1e4 about (−1e4, 0), z −5 to 5, met near the origin by
+    /// the lines (−3, y, 0.7) + τ (1, 0, 0), y = 1 to 64: at τ = √(R² − y²) − R + 3. From the grid's
+    /// start, Newton alone stops on a longer step short of the root on about half of them; the
+    /// line's root search runs it again from there and reaches the root on every one. Where
+    /// Newton alone reached the root, the search keeps its point to the bit: no further round
+    /// replaces a root at rounding, though the net's points round at its control points' size,
+    /// 1e4, and the line's own terms are a few units.
+    #[test]
+    fn a_large_net_near_the_origin_is_met_where_its_closed_form_says_and_newtons_roots_are_kept() {
+        let k = Kernel::default();
+        let r = 1e4_f64;
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let row = |x: f64, y: f64, w: f64| {
+            vec![
+                CPoint::new(x * w, y * w, -5.0 * w, w),
+                CPoint::new(x * w, y * w, 5.0 * w, w),
+            ]
+        };
+        let patch = Patch::new(
+            vec![row(0.0, 0.0, 1.0), row(0.0, r, w), row(-r, r, 1.0)],
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let n = net(&k, &Surface::from(BSplineSurface::from_gw_nurb(&patch)));
+        let mu = Vec3::new(1.0, 0.0, 0.0);
+        let mut kept = 0;
+        for i in 1..=64 {
+            let y = f64::from(i);
+            let mx0 = Vec3::new(-3.0, y, 0.7);
+            let at = |q: [f64; 3]| -> Result<Linearised<3>> {
+                let [a, b, tau] = q;
+                Ok(n.at(a, b)?.map(|(p, su, sv)| {
+                    let f = p - mx0 - mu * tau;
+                    (
+                        [f.x, f.y, f.z],
+                        [
+                            [su.x, su.y, su.z],
+                            [sv.x, sv.y, sv.z],
+                            [-mu.x, -mu.y, -mu.z],
+                        ],
+                    )
+                }))
+            };
+            let want = (r * r - y * y).sqrt() - r + 3.0;
+            let start = n.nearest_to_line(mx0, mu).unwrap().unwrap();
+            let alone = newton(start, &at, &inverse_of_columns3).unwrap().unwrap();
+            let (root, _) = solve_line_root(&n, mx0, mu, &Cell::new(None), false)
+                .unwrap()
+                .unwrap();
+            assert!((root[2] - want).abs() < 1e-9, "{y}: {root:?}, τ = {want}");
+            if (alone[2] - want).abs() < 1e-9 {
+                assert_eq!(root.map(f64::to_bits), alone.map(f64::to_bits), "{y}");
+                kept += 1;
+            }
+        }
+        assert!(kept >= 16, "Newton alone reached {kept} of 64");
     }
 
     /// Newton's start for Krawczyk's box settles wherever the part lies: a quarter cylinder
