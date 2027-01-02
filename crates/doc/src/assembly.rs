@@ -793,8 +793,9 @@ fn map_exprs(m: &Mat, p: &mut crate::PointExpr, unit: &str) {
     let scale = if direction { read.iter().map(constant_of).fold(0.0_f64, |a, v| a.max(v.abs())) } else { 1.0 };
     for (row, out) in p.iter_mut().enumerate() {
         let mut constant = m[3][row];
-        // Each term's text and factor, and whether more than one coordinate gave it.
-        let mut terms: Vec<(&str, f64, bool)> = Vec::new();
+        // Each term's text, its factor, the sizes of the products summed into the factor, and
+        // whether more than one coordinate gave it.
+        let mut terms: Vec<(&str, f64, f64, bool)> = Vec::new();
         for (col, coordinate) in read.iter().enumerate() {
             let c = m[col][row];
             match coordinate {
@@ -808,20 +809,35 @@ fn map_exprs(m: &Mat, p: &mut crate::PointExpr, unit: &str) {
                         constant += c * sum.constant;
                     }
                     for (k, e) in &sum.terms {
+                        let part = c * k;
                         match terms.iter_mut().find(|t| t.0 == e.as_str()) {
-                            Some(t) => *t = (t.0, t.1 + c * k, true),
-                            None => terms.push((e.as_str(), c * k, false)),
+                            Some(t) => *t = (t.0, t.1 + part, t.2 + part.abs(), true),
+                            None => terms.push((e.as_str(), part, part.abs(), false)),
                         }
                     }
                 }
             }
         }
-        // A term that more than one coordinate gave is what a turn and its inverse leave of it,
-        // to rounding: cos² + sin² of it, or the cos sin - sin cos of another coordinate's.
+        // A term that more than one coordinate gave is what a turn and its inverse leave of it:
+        // cos² + sin² of it, or the cos sin - sin cos of another coordinate's. Its factor is a sum
+        // of products of the placement's entries and the factors written. The entries of a turn and
+        // of its inverse are rounded, and so are each product and the sum, each by a few times
+        // 2^-53 (1.1e-16) of its size: the factor is off from 1, -1 or 0 by about that much of
+        // `size`, the sum of the products' sizes. This takes it to be so within 1e-12 of `size`,
+        // thousands of times that, as it takes a direction's constant within 1e-12 of the numbers
+        // it came from to be 0. A factor written small (`1e-20 * sin(t)`) is as large as its
+        // products, and stays.
         let terms: Vec<(&str, f64)> = terms
             .into_iter()
-            .filter(|(_, k, collected)| !collected || k.abs() >= 1e-12)
-            .map(|(e, k, collected)| (e, if collected && (k.abs() - 1.0).abs() < 1e-12 { k.signum() } else { k }))
+            .filter_map(|(e, k, size, collected)| {
+                if collected && k.abs() < 1e-12 * size {
+                    None
+                } else if collected && (k.abs() - 1.0).abs() < 1e-12 * size {
+                    Some((e, k.signum()))
+                } else {
+                    Some((e, k))
+                }
+            })
             .collect();
         let kept = constant != 0.0 && constant.abs() >= 1e-12 * scale;
         // Rounding noise is 0 whether or not an expression is left beside it: written out, the
@@ -856,7 +872,7 @@ fn written_sum(terms: &[(&str, f64)], alone: bool) -> String {
             if alone && terms.len() == 1 && *k == 1.0 { e.to_string() } else { signed(e) }
         } else {
             let operand = if crate::expr::is_operand(e) { e.to_string() } else { format!("({e})") };
-            format!("{size} * {operand}")
+            format!("{} * {operand}", short_number(size))
         };
         let minus = k.is_sign_negative();
         out = match (i, minus) {

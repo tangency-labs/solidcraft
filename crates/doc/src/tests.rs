@@ -12494,6 +12494,58 @@ fn a_point_carried_out_of_a_turned_frame_and_back_keeps_its_text() {
     }
 }
 
+/// A factor written small keeps its size, carried out of a turned frame and back. Turned about Z
+/// (cos 0.6, sin 0.8), `1e-20 * sin(t)` shows as 6e-21 and 8e-21 times `sin(t)`; back, x has
+/// 0.6 · 6e-21 + 0.8 · 8e-21 = 1e-20 of it, a sum of products as large, and y has
+/// -0.8 · 6e-21 + 0.6 · 8e-21 = 0 of it. Taken for rounding because it is under 1e-12, the factor
+/// was dropped and left a zero direction.
+#[test]
+fn a_small_factor_carried_out_of_a_turned_frame_and_back_keeps_its_size() {
+    let mut d = Document::new("t");
+    d.set_param("t", "30 deg", None, None).unwrap();
+    let turn = three_four_five_turn();
+    let back = crate::mat_inverse(&turn).unwrap();
+    let mut direction: crate::DirExpr = ["1e-20 * sin(t)".into(), "0".into(), "0".into()];
+    for _ in 0..70 {
+        crate::map_dir_expr(&turn, &mut direction);
+        crate::map_dir_expr(&back, &mut direction);
+        let v = direction.clone().map(|e| d.eval(&e, crate::expr::Kind::Unitless).unwrap());
+        // sin 30° = 1/2.
+        assert!((v[0] - 0.5e-20).abs() < 1e-12 * 0.5e-20 && v[1] == 0.0 && v[2] == 0.0, "{direction:?} -> {v:?}");
+    }
+}
+
+/// A turn about Z with cos 0.6 and sin 0.8, the sides of a 3-4-5 triangle.
+fn three_four_five_turn() -> crate::Mat {
+    let mut turn = IDENTITY;
+    turn[0] = [0.6, 0.8, 0.0, 0.0];
+    turn[1] = [-0.8, 0.6, 0.0, 0.0];
+    turn
+}
+
+/// A small factor carried into a turned frame is written short. Turned about Z (cos 0.6, sin 0.8),
+/// sixteen factors of 1e-300 show as 6e-301 and 8e-301: written with their 300 zeros, the shown
+/// coordinate passed the 4096 characters an expression may have. Back, x is 16e-300 mm again.
+#[test]
+fn a_small_factor_carried_into_a_turned_frame_is_written_short() {
+    let mut d = Document::new("t");
+    for i in 0..16 {
+        d.set_param(&format!("a{i}"), "1 mm", None, None).unwrap();
+    }
+    let turn = three_four_five_turn();
+    let back = crate::mat_inverse(&turn).unwrap();
+    let sum: Vec<String> = (0..16).map(|i| format!("1e-300 * a{i}")).collect();
+    let mut p: PointExpr = [sum.join(" + ").into(), "0".into(), "0".into()];
+    let x = 16e-300;
+    map_point_expr(&turn, &mut p);
+    assert!(p.iter().all(|e| e.len() < 1000), "{p:?}");
+    let shown = d.eval_point(&p).unwrap();
+    assert!((shown.x - 0.6 * x).abs() < 1e-12 * x && (shown.y - 0.8 * x).abs() < 1e-12 * x && shown.z == 0.0, "{p:?} -> {shown:?}");
+    map_point_expr(&back, &mut p);
+    let got = d.eval_point(&p).unwrap();
+    assert!((got.x - x).abs() < 1e-12 * x && got.y == 0.0 && got.z == 0.0, "{p:?} -> {got:?}");
+}
+
 /// The model a feature is built from keeps each component's bodies in that component's own frame.
 /// A hole drilled into a plate of one component, while another component placed 500 mm away holds
 /// a block that, in its own frame, crosses the hole's column above the plate: the hole's run-on
