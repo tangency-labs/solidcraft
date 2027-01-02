@@ -110,6 +110,7 @@ mod weld_tests {
                     gap_mm: None,
                     angle_deg: None,
                     fillet: None,
+                    groove_depth_mm: None,
                 }),
                 other_side: None,
                 all_round: false,

@@ -92,7 +92,7 @@ pub fn store_exact_seam_curves(k: &mut Kernel, b: &mut Brep) -> Result<()> {
 /// A cancellation ([`SolidError::is_cancelled`]), those of the body's queries and those of the
 /// replacement itself. No other failure to find a form refuses the body, which is as good
 /// without one.
-pub(crate) fn store_exact_iso_edges(
+pub fn store_exact_iso_edges(
     k: &mut Kernel,
     b: &mut Brep,
     env: Option<&mut NotifyEnv<'_>>,
