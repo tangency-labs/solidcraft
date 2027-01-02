@@ -3252,7 +3252,7 @@ fn doc_evaluation_digest(
     feature_fingerprints: impl Iterator<Item = u64>,
 ) -> u64 {
     let marker = doc.marker.unwrap_or(usize::MAX);
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = crate::file_hash::FileHasher::default();
     ctx.hash(&mut h);
     doc.marker.hash(&mut h);
     doc.reserved_body_names.hash(&mut h);

@@ -58,7 +58,7 @@ pub(crate) fn clouds_digest(doc: &Document, f: &Feature) -> u64 {
     if ids.is_empty() {
         return 0;
     }
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = crate::file_hash::FileHasher::default();
     let bits = |v: f64| v.to_bits();
     let number = |m: &crate::Mat| m.iter().flatten().copied().map(bits).collect::<Vec<_>>();
     number(&doc.component_transform(f.component)).hash(&mut h);

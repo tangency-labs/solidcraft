@@ -27,6 +27,7 @@ use super::{
     note_cut_cavity, note_cut_removed, note_join_apart, now, overlap, own_copies, own_inputs, param_names, same_context_but_checks,
     track_altered_sheets, with_named_face_points,
 };
+use crate::file_hash::FileHasher;
 
 #[cfg(test)]
 use super::cost_tests;
@@ -125,7 +126,7 @@ pub(super) fn import_reads_key(
     depth: u64,
 ) -> u64 {
     let local = fingerprint(doc, 0, f, vals, false, digests) ^ depth;
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     "import-reads".hash(&mut h);
     own_inputs(doc, vals, f, local, shared_ctx, digests, &mut h);
     h.finish()

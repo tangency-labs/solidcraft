@@ -70,6 +70,7 @@ pub mod face_numbers;
 mod feature_geometry;
 mod feature_refs;
 mod features;
+mod file_hash;
 mod flush_join;
 pub use face_anchor::After;
 pub use face_anchor::FaceAnchor;
