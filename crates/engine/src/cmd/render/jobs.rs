@@ -116,6 +116,7 @@ struct SceneSourceKey {
     hidden_occurrences: Vec<Vec<u64>>,
     hidden_folders: Vec<String>,
     browser_groups: Option<Vec<solidcraft_doc::BrowserGroup>>,
+    beads: crate::product_scene::ShownBeads,
 }
 
 impl SceneSourceKey {
@@ -153,6 +154,7 @@ impl SceneSourceKey {
             hidden_occurrences: s.visibility.hidden_occurrences.clone(),
             hidden_folders: s.visibility.hidden_folders.clone(),
             browser_groups: (!s.visibility.hidden_folders.is_empty()).then(|| s.doc.browser_groups.clone()),
+            beads: crate::product_scene::ShownBeads::of(s, world),
         })
     }
 }
@@ -182,7 +184,7 @@ fn cached_base_scene(s: &Session) -> Result<solidcraft_render::ProductScene> {
     #[cfg(test)]
     capture_cache_counters().base_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Normalize owned Vec/String capacities via Clone so a cold miss matches cached hits in admission byte accounting.
-    let scene = crate::product_scene::extract(s)?.clone();
+    let scene = crate::product_scene::extract_with(s, &key.beads)?.clone();
     if let Ok(mut cache) = base_scene_cache().lock() {
         if let Some(pos) = cache.iter().position(|entry| entry.key == key) {
             cache.remove(pos);
@@ -950,6 +952,11 @@ fn prepare_setup(
         None
     };
     let mut scene = cached_base_scene(s)?;
+    // (the profile's limits, before the beads are more than it takes: the parts are still drawn)
+    let limits = input.raytrace.as_ref().map_or(solidcraft_render::job::CpuBudget::Compact, |o| o.budget).limits();
+    let beads = crate::product_scene::ShownBeads::of(s, s.world_state()?);
+    beads.take_out_over(&mut scene, limits.max_triangles, limits.max_bodies);
+    let welds_left_out = beads.missing_from(&scene);
     if let Some(bindings) = saved_optics {
         let options = input.raytrace.as_mut().ok_or_else(|| bad(command, "saved CPU optics require a CPU raytrace request"))?;
         if !options.dielectrics.is_empty() {
@@ -1191,6 +1198,7 @@ fn prepare_setup(
         refraction,
         dielectric_boundaries,
         coats: (!coats.is_empty()).then(|| retyped(command, &coats)).transpose()?,
+        welds_left_out,
         denoising: denoising.map(|options| denoising_reply(command, &options.denoise_settings, options.denoise_diagnostics, true)).transpose()?,
         param_warnings: Vec::new(),
     };
@@ -1365,6 +1373,8 @@ fn prepare_progressive(
         #[cfg(test)]
         capture_cache_counters().progressive_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut scene = cached_base_scene(s)?;
+        let (triangles, bodies) = (solidcraft_render::job::MAX_GPU_PATH_TRIANGLES, solidcraft_render::job::MAX_GPU_PATH_BODIES);
+        progressive_key.base.beads.take_out_over(&mut scene, triangles, bodies);
         if let Some(bindings) = saved_surfaces.filter(|bindings| !bindings.is_empty()) {
             input.raytrace.textures = super::surface_bindings::resolve(s, &scene, bindings, command)?;
         }
@@ -1388,6 +1398,7 @@ fn prepare_progressive(
         let aging = super::effects::resolve_aging(s, &scene, &input.aging, command)?;
         (scene, None, aging)
     };
+    let welds_left_out = progressive_key.base.beads.missing_from(&scene);
     let mut options = solidcraft_render::job::JobOptions::default();
     if let Some(samples) = input.samples {
         options.samples = samples;
@@ -1576,6 +1587,7 @@ fn prepare_progressive(
         refraction,
         dielectric_boundaries,
         coats: (!coats.is_empty()).then(|| retyped(command, &coats)).transpose()?,
+        welds_left_out,
         denoising: options.denoise.then(|| denoising_reply(command, &options.denoise_settings, options.denoise_diagnostics, false)).transpose()?,
         param_warnings: Vec::new(),
     };
@@ -1659,19 +1671,25 @@ pub(super) fn start(s: &mut Session, params: &Value) -> Result<Value> {
 }
 
 /// What Render Image returns once its job is queued: the job's `status`, and for a runtime
-/// request the ignored controls of its preflight reply `checked`. The window's own preparation
+/// request the ignored controls of its preflight reply `checked`, and whether the picture has no room
+/// for the welds. The window's own preparation
 /// (`render_preparation`) returns it too.
 pub(crate) fn started(command: &str, status: &solidcraft_render::job::JobStatus, checked: &RenderChecked, replaced: &[JobId]) -> Value {
-    let ignored_controls = match checked {
-        RenderChecked::Runtime(runtime) => Some(runtime.ignored_controls.clone()),
-        RenderChecked::Gpu(_) => None,
+    let (ignored_controls, welds_left_out) = match checked {
+        RenderChecked::Runtime(runtime) => (Some(runtime.ignored_controls.clone()), runtime.checked.welds_left_out),
+        RenderChecked::Gpu(gpu) => (None, gpu.checked.welds_left_out),
     };
     // The job is queued already, so this never fails: should the status ever not read as a
     // `JobState`, the reply is the status as the render crate gives it, as before the reply type.
     let typed = job_state(command, status).and_then(|state| {
         super::typed_reply(
             command,
-            RenderStarted { state, replaced: replaced.iter().copied().map(Job).collect(), ignored_controls: ignored_controls.clone() },
+            RenderStarted {
+                state,
+                replaced: replaced.iter().copied().map(Job).collect(),
+                ignored_controls: ignored_controls.clone(),
+                welds_left_out,
+            },
         )
     });
     typed.unwrap_or_else(|_| {
@@ -1682,6 +1700,9 @@ pub(crate) fn started(command: &str, status: &solidcraft_render::job::JobStatus,
             }
             if let Some(ignored) = ignored_controls {
                 out.insert("ignored_controls".into(), json!(ignored));
+            }
+            if welds_left_out {
+                out.insert("welds_left_out".into(), json!(true));
             }
             if !replaced.is_empty() {
                 out.insert("replaced".into(), json!(replaced));
@@ -2015,6 +2036,61 @@ mod capture_cache_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
+    }
+
+    /// W74: the shown welds' beads are in the scene after the parts, weld blue, and a scene kept from
+    /// before a weld was hidden, recoloured or made bodies is not used again. Over the triangle limit
+    /// they are left out and the parts still drawn.
+    #[test]
+    fn the_render_scene_has_the_shown_welds_beads_and_follows_them() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":100,"width":60,"height":8,"corner":[-50,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem"})).unwrap();
+        assert_eq!(cached_base_scene(&s).unwrap().meshes.len(), 2);
+        let state = s.world_state().unwrap();
+        let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+            let body = &state.body(name).unwrap().body;
+            let index = (0..body.face_count())
+                .find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+                .unwrap();
+            json!({"face":p,"body":name,"index":index})
+        };
+        let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
+        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":line}})).unwrap();
+        let shown = cached_base_scene(&s).unwrap();
+        assert!(shown.meshes.len() > 2, "the bead is drawn");
+        assert_eq!(shown.meshes[0].name, "Plate", "the parts keep their places");
+        for bead in &shown.meshes[2..] {
+            assert_eq!(bead.color, solidcraft_doc::weld_process::BLUE);
+            assert!(!bead.mesh.triangles.is_empty());
+        }
+        assert_eq!(s.world_state().unwrap().bodies.len(), 2, "a bead is no body of the design");
+        assert_eq!(crate::product_scene::extract_where(&s, |_| true).unwrap().meshes.len(), 2, "a drawing's picture has none");
+        let again = cached_base_scene(&s).unwrap();
+        assert!(Arc::ptr_eq(&again.meshes[2].mesh, &shown.meshes[2].mesh), "one skin for one bead");
+
+        // (each box 12 triangles, 12 edges and 12 pairs of faces beside them: 24 triangles, 48 edge entries)
+        let beads = crate::product_scene::ShownBeads::of(&s, s.world_state().unwrap());
+        let mut over = again.clone();
+        assert!(!beads.take_out_over(&mut over, u64::MAX, usize::MAX) && !beads.missing_from(&over));
+        assert_eq!(over.meshes.len(), shown.meshes.len());
+        assert!(beads.take_out_over(&mut over, 48, usize::MAX) && beads.missing_from(&over));
+        assert_eq!(over.meshes.len(), 2);
+        assert!((over.bounds.max.z - 40.0).abs() < 1e-9 && (over.bounds.min.z + 8.0).abs() < 1e-9);
+        assert!(!beads.take_out_over(&mut over, 0, 0), "no beads left to take out");
+        assert!(beads.take_out_over(&mut again.clone(), u64::MAX, 2), "more bodies than it may have");
+
+        // neither of these is a command: nothing but the beads tells the kept scene is an old one
+        s.set_welds_folder_hidden(true);
+        assert_eq!(cached_base_scene(&s).unwrap().meshes.len(), 2, "hidden welds stay out");
+        s.set_welds_folder_hidden(false);
+        s.set_standard_bead_colour(Some([200, 30, 30]));
+        assert_eq!(cached_base_scene(&s).unwrap().meshes[2].color, [200, 30, 30]);
+        s.set_standard_bead_colour(None);
+        s.execute("weld.to_bodies", &json!({})).unwrap();
+        let bodies = s.world_state().unwrap().bodies.len();
+        assert!(bodies > 2);
+        assert_eq!(cached_base_scene(&s).unwrap().meshes.len(), bodies, "a weld made bodies is drawn once");
     }
 
     #[test]

@@ -1699,6 +1699,30 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
         scoped.say_design(&mut result, opts);
         return with_lost_projection_hint(result);
     }
+    // A dry run that names no tab puts the design back at its end, and the app runs a request that
+    // names none on the tab then in front: another tab brought forward meanwhile would be
+    // restored in its place (#42039). So the run is pinned to the tab it started on.
+    // Not without a window, which has one design, and not for a batch that starts or opens
+    // another design: its later steps and the way back must follow it there.
+    if matches!(name, "batch" | "run_script")
+        && a.get("dry_run").and_then(Value::as_bool) == Some(true)
+        && b.has_ui()
+        && !a.get("commands").and_then(Value::as_array).is_some_and(|steps| steps.iter().any(changes_design))
+    {
+        let state = match b.batch_backend() {
+            Some(active) => active.design_state(),
+            None => b.design_state(),
+        };
+        if let Some(state) = state {
+            let target = if let Some(active) = b.batch_backend() { active } else { b };
+            let document = json!(state.document_id);
+            let mut scoped =
+                DocumentScopedBackend { inner: target, document: document.clone(), named: document, moved: false, beside: None, takes_back };
+            let mut result = call_tool_inner(&mut scoped, name, args, a, opts, ctx);
+            scoped.say_design(&mut result, opts);
+            return with_lost_projection_hint(result);
+        }
+    }
     // Steps after a new design are for that one, also where the call names none.
     if matches!(name, "batch" | "run_script") {
         let target = if let Some(active) = b.batch_backend() { active } else { b };
@@ -2385,6 +2409,17 @@ fn enrich_missing_body_error(b: &mut dyn Backend, error: String) -> String {
 
 pub(crate) fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
     b.call("engine.execute", json!({"command": command, "params": params}))
+        .map_err(|error| enrich_command_error(command, &params, command_error(command, error)))
+}
+
+/// [`exec`], for a step the caller takes back when it is a `dry_run`: the app then leaves alone what
+/// going back to a checkpoint does not cover, the user's recent library entries. An app that does
+/// not know the field runs the step as before.
+pub(crate) fn exec_step(b: &mut dyn Backend, command: &str, params: Value, dry_run: bool) -> Result<Value, String> {
+    if !dry_run || b.in_process() {
+        return exec(b, command, params);
+    }
+    b.call("engine.execute", json!({"command": command, "params": params, "dry_run": true}))
         .map_err(|error| enrich_command_error(command, &params, command_error(command, error)))
 }
 
@@ -3826,6 +3861,9 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
             | "diagnostics.crash_reports.clear"
             | "diagnostics.report_issue"
             | "diagnostics.crash_test"
+            | "weld.library.set"
+            | "weld.library.delete"
+            | "weld.library.import"
     );
     let writes_file = always_side_effect
         || solidcraft_engine::control_pending::command_effect(canonical, params.unwrap_or(&Value::Null)) == solidcraft_control::Effect::WritesFile
@@ -4272,13 +4310,11 @@ fn batch_run(
     }
     // A dry run that reads nothing of the simulated design afterwards (no `expect`, no `report`):
     // an app that can runs it whole on a copy of the design and says so (`discarded`), leaving
-    // the design as it was. An app that does not know the field runs it as before.
-    if dry_run
-        && expect.is_none()
-        && !report
-        && let Some(o) = params.as_object_mut()
-    {
-        o.insert("discard".into(), Value::Bool(true));
+    // the design as it was. One that does read it says only that it is a dry run, so the app keeps
+    // none of its library picks. An app that does not know the field runs it as before.
+    if dry_run && let Some(o) = params.as_object_mut() {
+        let field = if expect.is_none() && !report { "discard" } else { "dry_run" };
+        o.insert(field.into(), Value::Bool(true));
     }
     let fits_transport = params.to_string().len().saturating_add(64 * 1024) <= solidcraft_engine::MAX_LINE;
     let one_request = fits_transport && !step_deltas;
@@ -4587,7 +4623,7 @@ fn batch_run(
             let params = step.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({}));
             let _ = b.set_defer_edit_refreshes(deferring);
             let (r, took) = timing::time(profile, || match command {
-                Some(id) => exec(b, id, params.clone()),
+                Some(id) => exec_step(b, id, params.clone(), dry_run),
                 None => Err("missing `command`".to_string()),
             });
             let _ = b.set_defer_edit_refreshes(false);

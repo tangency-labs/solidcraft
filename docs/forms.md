@@ -227,7 +227,7 @@ and segments, or **CAD diagnostics** to run a CAD check or the cage check.
    fifth of the CAD tolerance, and that body is used if it passes.
 
 The topology section includes Inset faces, Fill Hole, Erase and Fill, Bridge,
-Collapse, Weld, Merge Edge, Unweld, Thicken, creases and uniform subdivision. Fill Hole offers
+Collapse, Weld, Merge Edge, Unweld, Thicken, Bevel edge, creases and uniform subdivision. Fill Hole offers
 Automatic, Single quad, Minimal quads and Reduced star on base cages. Single
 quad requires a four-edge opening. On a refined Form, select a rim edge or
 point and use Automatic to restore a deleted region and its sculpted detail.
@@ -251,6 +251,61 @@ is required. Extrusion, Match and symmetry require a Form without a derived
 cap. Bridge also requires a Form without retired cap faces. Scripts can use
 `fill_mode: "new_cap"` or `tool: "delete_faces"` with the cap face ID in
 `form.prototype.topology`.
+
+**Slide edge** in the topology section moves selected cage edges across the
+faces beside them without changing the cage: no face or point is added or
+removed, point numbers stay, and a crease stays on its edge. Select one edge,
+one connected path of edges or one closed loop (a double click on an edge
+selects its loop). Each point of the selection slides along the one cage edge
+that leaves it on the chosen side; an end of a path slides along the edge of
+the face beside its last selected edge. **Amount** is a share such as `25 %`
+or a length such as `3 mm`. A share moves every point by that part of its own
+edge, so the slid edge keeps its proportions between its neighbours where the
+edges differ in length. A length moves every point that far in a straight
+line and may be at most 0.999999 of the shortest of those edges; a longer one
+is refused with the longest length that slides. A negative amount
+slides to the other side. The view marks the edges the points can slide
+along; drag along one of them to set the share, from 0.1 % to 99 %. The
+preview follows, and Apply is one Undo step.
+
+With **Follow the curve of the cage** on, a point that has one cage edge on
+the other side as well does not take the straight edge: it follows the curve
+through the point behind it, itself and the point ahead, so an edge that
+slides over a rounded cage keeps the cage's bulge instead of cutting the
+corner. Three points on a line give that line. The surface still changes a
+little, because a cage cannot keep its surface exactly when its points move.
+A point slides straight where that curve would turn by more than 75 degrees,
+at a sharp point, along a selected edge with a crease, and where nothing lies
+behind it, as on an open rim.
+
+With **Move control points** off, the points on the surface slide and
+SolidCraft solves for the control points that put them there, 256 at once at
+most, and fewer at a high display level. With it on, the control points slide
+exactly; on an even cage the edge on the surface then moves about two thirds
+as far, because its neighbours stay.
+
+Slide edge is refused, and says which point or edge is in the way, when a
+point has no single edge on that side: where the selection turns the corner
+of one face, where several edges leave a point on that side (the outer side
+of a selection that turns at a point, or a point where five or more edges
+meet), and at an open rim toward the outside. The same selection may slide to
+the other side: the loop around the end of a box slides onto its sides, not
+onto the end face. It takes one path or loop at a time and no branches.
+Frozen points and the rim of a Form Surface stay while the other points
+slide, also when the slide would move every point of the Form; a selection of
+frozen points only is refused. With
+symmetry on the mirror image slides alike; edges that lie in the mirror plane
+cannot leave it, and that slide is refused. A path that crosses the mirror
+plane but is not its own mirror image can ask a point and its mirror partner
+for places that are not mirror images, as when one ends the path and follows
+the curve while the other lies within it and slides straight; that slide is
+refused and names both points. Slide the whole mirrored path, or a path on one
+side of the plane. A Form with local refinement or
+dissolved seams is refused; slide before refining. Scripts use
+`form.prototype.slide_edge` with `edges`, `fraction` or `distance`, `path`
+(`curved` or `straight`) and `points` (`surface` or `control`); a positive
+amount slides toward the face that has the first edge in the direction it is
+given.
 
 **Spin edge** changes the way the faces run without moving a point. It turns an edge
 between two four-sided faces to the next pair of their six corners, for example to
@@ -398,6 +453,56 @@ The first refined Collapse supports one triangular trim per Form. Both
 endpoints must be exclusive to the same quad and its opposite edge must
 retain one uncut neighbor. Subsequent edits must preserve the exact planar
 trim. The original endpoint handles and ordinal face aliases are retired.
+
+**Bevel edge** lays a narrow band of faces along the selected edges, so that
+the surface turns there in a tight round of a size you set, where a crease
+would leave a sharp kink. Select the edges (a double click selects a loop),
+choose **Bevel edge** in the topology section and set the **Width**. The band
+is two faces wide: a new edge runs beside each selected edge on either side,
+at the width from it, measured square to the edge along the cage, and the
+selected edge stays as the middle of the band. Every point of the Form keeps
+its place and its number. The new points stand on the edges that cross the
+selected ones, and on the open boundary where a chain ends there. Where a new
+point lies between two selected edges that it does not leave at the same
+angle, the width holds for their mean. Apply is one Undo step; scripts use
+`form.prototype.topology` with `tool: "bevel_edges"`, `edges` and the width in
+mm as `distance`.
+
+A narrower band gives a tighter round. Along a square edge whose neighbouring
+rows of points are 10 mm away, the surface passes the cage edge 1.67 mm inside
+it on each side, a sixth of those 10 mm. With a band of 3 mm it passes 0.5 mm
+inside, a sixth of the width, and each side is flat again 3.67 mm from the
+edge: (4 x width + the distance to the next row) / 6. The panel starts with a
+fiftieth of the Form's size.
+
+A chain that reaches the open boundary ends square on it, and a closed loop
+has no ends. A chain that ends inside the Form closes in a point: its last
+edge becomes one four-sided face between the end point and the band, which
+leaves a point with five edges at the end and one with three edges beside it.
+Such a chain needs at least three edges, or it ends on the open boundary or
+meets other selected edges at its other end. Where selected edges meet in a
+corner or branch, each fan of faces between two of them gets one new point; in
+a single face between two selected edges it lies inside that face. Where three
+or more selected edges meet inside the Form, as at the corner of a box, each
+of them also gets a new point on it, beside the point where they meet, and one
+small face for each fan closes the corner. The corner is then as tight as the
+edges: with every edge of a box selected, the result is the box with a row of
+points beside every face, and the surface passes each corner a quarter of the
+width inside it. Every new face has four sides.
+
+A crease on a beveled edge is removed, because the band takes its place. A
+crease on another edge that meets the band stays and still reaches the beveled
+point; where three or more beveled edges meet, it ends at the band. Sharp
+points stay sharp. Frozen points stay where they are and stay
+frozen, and the new points are not frozen. With symmetry on, the mirrored or
+turned copies of the selected edges get the same band. Bevel edge works on a
+Form without local refinement or dissolved seams. It says why and changes
+nothing when a selected edge lies on the open boundary, when a chain is too
+short to end inside the Form, or when the band does not fit between the
+neighbouring edges; that message names the largest width that fits. The check
+is that every edge of the faces beside the band, and every line across such a
+face from one corner to another, keeps its direction; on faces that are far
+from flat or square the band can still fold, which the preview shows.
 
 **Merge Edge** makes two open rims one, so that the surface runs across where
 they met. A rim here is a whole opening or a stretch of one. Select open edges
@@ -1012,8 +1117,8 @@ A tool that would move or remove a frozen point, such as Delete of its face, a
 Weld that merges it, Make symmetric or Make circular where it has to move it or
 a dimension change, is refused and names the point. Tools that leave it in place
 keep it frozen, also when they renumber the points: Delete of another face,
-Extrude, Insert Edge, Bridge, Add face and Inset faces. Thicken cannot move a frozen point,
-because it leaves the points of the sheet where they are and builds the second
+Extrude, Insert Edge, Bevel edge, Bridge, Add face and Inset faces. Thicken cannot move a
+frozen point, because it leaves the points of the sheet where they are and builds the second
 skin from new ones. Make symmetric also freezes the mirror partners of the
 frozen points, and Make circular all their turned copies. Unweld keeps each
 frozen point in the part it lands in, and a point on the cut stays frozen on
@@ -1026,7 +1131,7 @@ adds a finer level; the frozen points keep their place on the coarser level, and
 the surface does not change.
 
 Moving or scaling the whole Form, by Place or by moving all its points, takes
-frozen points along (Pull leaves frozen points out, so it never moves them all), and so does a support that Match or a Form Surface follows
+frozen points along (Pull and Slide edge leave frozen points out, so they never move them all), and so does a support that Match or a Form Surface follows
 when it changes. With symmetry on, a point and its mirror partner freeze and
 unfreeze together; with circular symmetry, a point and all its turned copies
 around the axis. **Unfreeze** and **Unfreeze all** free them again. Each
@@ -1335,6 +1440,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.cage_check` | List the star points, faces with other than four sides, T-points and free edges of the active Form's cage |
 | `form.prototype.refine` | Add local hierarchical leaves |
 | `form.prototype.insert_edge`, `form.prototype.insert_points`, `form.prototype.insert_loop` | Insert topology |
+| `form.prototype.slide_edge` | Slide cage edges along the edges beside them |
 | `form.prototype.match` | Associate an opening with CAD support |
 | `form.prototype.symmetry`, `form.prototype.make_symmetric` | Mirror about the Form's planes, or make a cage symmetric about any plane |
 | `form.prototype.make_circular` | Repeat a cage around an axis and keep circular symmetry |
@@ -1413,6 +1519,11 @@ an active Form for export does not finish or mutate the live editor.
   Erase and Fill add four-sided caps one opening at a time. The separate Weld
   command joins two saved refined Forms at coincident rims. Interior Collapse
   and the in-editor Weld and Thicken tools still require a base cage.
+- Slide edge works on a Form without local refinement or dissolved seams and
+  slides one path or loop at a time. It does not pass a point where several
+  edges leave on the side it slides to, and it never slides past the next
+  edge. The slid edge follows the cage, not the surface as it was: the
+  surface changes between the old and the new place of the edge.
 - Region selection requires complete exact face and guide mappings. Unsupported
   analytic routes, periodic seam ambiguities, near-plane intersections and
   exhausted work budgets return an error rather than a partial selection.

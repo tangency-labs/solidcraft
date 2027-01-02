@@ -16,7 +16,7 @@ use solidcore::Vec3;
 
 use crate::vec::VecExt as _;
 
-use super::{Lenient, Planar, Planned, PoleCap, Purpose, Shape, Sides, SplitSide, cap_fan, cap_ring, edges, on_edges, plan_face, poles, ring_off_boundary, seam, size, uv};
+use super::{Lenient, Line, Planar, Planned, PoleCap, Purpose, Shape, Sides, SplitSide, cap_fan, cap_ring, edges, on_edges, plan_face, poles, ring_off_boundary, seam, size, uv};
 use solidcore::math::det;
 
 fn record(body: &solidcore_ops::Body) -> brep::Brep {
@@ -969,6 +969,50 @@ fn a_ball_cut_where_its_seam_touches_a_face_is_planned_whole() {
         assert!(stats.unmeshed.is_empty(), "{t:?}: {:?}", stats.unmeshed);
         let meshed: std::collections::BTreeSet<u32> = plan.faces.iter().filter(|f| !f.triangles.is_empty()).map(|f| f.face).collect();
         assert_eq!(meshed.len(), 7, "{t:?}: the faces with triangles {meshed:?}");
+    }
+}
+
+/// tangency-labs/solidcraft#43471: a ball of radius 7.78 joined to a cylinder of radius 13.7
+/// along X, 3 long, as SolidCraft's kernel builds them: 6 faces, all of which mesh at the
+/// Normal, Fine and Ultra display qualities, and one of which got no triangles at the Coarse
+/// display quality (a chord of 3/1000 of its size, facets turning up to 30 degrees) and at the
+/// coarse chord the body's validity is checked at (a hundredth of its size): the body was
+/// called unsound, "1 face(s) don't mesh". Every face is planned at those tolerances.
+#[test]
+fn a_ball_joined_to_a_short_cylinder_is_planned_whole_when_coarse() {
+    let name = "issue_43471_ball_on_cylinder_x";
+    let b = crate::fixtures::fixture(name);
+    let size = crate::fixtures::size_of(name);
+    assert_eq!(b.faces.len(), 6);
+    let coarse_display = crate::MeshTolerance { chord: size * 3e-3, angle: Some(30f64.to_radians()) };
+    for t in [crate::MeshTolerance::chord(size * 0.01), coarse_display, crate::MeshTolerance::display_of(size)] {
+        let (plan, stats) = crate::plan(&b, &t, size).expect("a plan");
+        assert!(stats.unmeshed.is_empty(), "{t:?}: {:?}", stats.unmeshed);
+        let meshed: std::collections::BTreeSet<u32> = plan.faces.iter().filter(|f| !f.triangles.is_empty()).map(|f| f.face).collect();
+        assert_eq!(meshed.len(), 6, "{t:?}: the faces with triangles {meshed:?}");
+    }
+}
+
+/// tangency-labs/solidcraft#43471: a ball of radius 7 joined to a cylinder of radius 43.5 and
+/// height 44.5 about Z, the ball's centre 6.4 off the axis and 5.8 under the top, as
+/// SolidCraft's kernel builds them. Its STL export at the chords 0.5, 1 and 2 mm was refused,
+/// "face 3 (rational spline): triangulation does not follow the boundary"; at 0.2 mm it
+/// exported. It meshes closed at all four.
+#[test]
+fn a_ball_joined_into_a_cylinders_top_meshes_at_coarse_chords() {
+    let name = "issue_43471_ball_on_cylinder_z";
+    let b = crate::fixtures::fixture(name);
+    let size = crate::fixtures::size_of(name);
+    for chord in [0.2, 0.5, 1.0, 2.0] {
+        let what = format!("chord {chord}");
+        let (plan, stats) = match crate::mesh(&b, &MeshSpec::chord(chord), size, None) {
+            Ok(done) => done,
+            Err(e) => panic!("{what}: {e}"),
+        };
+        assert!(stats.unmeshed.is_empty(), "{what}: {:?}", stats.unmeshed);
+        let (w, refused) = plan.welded().expect("welded");
+        assert!(refused.is_empty(), "{what}: {refused:?}");
+        assert_closed(&w, &what);
     }
 }
 
@@ -2723,8 +2767,8 @@ fn a_cones_pole_ring_on_its_circles_pcurve_splits_the_seam() {
     let mut pts = rim.to_vec();
     pts.extend([vertex, apex, vertex]);
     let circle: Vec<Vec3> = std::iter::once(vertex).chain(rim).chain(std::iter::once(vertex)).collect();
-    let lines = vec![circle.clone(), vec![vertex, apex], vec![apex, vertex]];
-    let plan = |uv: Vec<[f64; 2]>, pts: Vec<Vec3>, lines: &[Vec<Vec3>]| {
+    let lines: Vec<Line> = [circle.clone(), vec![vertex, apex], vec![apex, vertex]].into_iter().map(Line::new).collect();
+    let plan = |uv: Vec<[f64; 2]>, pts: Vec<Vec3>, lines: &[Line]| {
         let mut stats = PlanStats::default();
         let l = seam::Loop { uv, pts };
         plan_face(174, "rational spline", &s, std::slice::from_ref(&l), lines, &rules, size, 0.01, &mut stats, Lenient::No, Purpose::Mesh(shape))
@@ -2745,7 +2789,7 @@ fn a_cones_pole_ring_on_its_circles_pcurve_splits_the_seam() {
     uv.splice(10..10, [[0.0, v_mid]]);
     pts.splice(8..8, [mid]);
     pts.splice(10..10, [mid]);
-    let lines = vec![circle, vec![vertex, mid, apex], vec![apex, mid, vertex]];
+    let lines: Vec<Line> = [circle, vec![vertex, mid, apex], vec![apex, mid, vertex]].into_iter().map(Line::new).collect();
     let kept = Shape { sides: Sides::Kept, ..shape };
     let mut stats = PlanStats::default();
     let l = seam::Loop { uv, pts };
