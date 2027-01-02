@@ -614,7 +614,8 @@ fn connectors_on_sections_in_space_are_refused_by_what_stops_them() {
     let mut s = Session::default();
     for (name, z) in [("P", 0.0), ("Q", HEIGHT)] {
         run(&mut s, "sketch.create3d", json!({"name": name}));
-        run(&mut s, "sketch.line3d", json!({"points": [0, 1, 2].map(|i| corner(i, z))}));
+        let points = [0, 1, 2].map(|i| corner(i, z));
+        run(&mut s, "sketch.line3d", json!({"points": points}));
         run(&mut s, "sketch.finish", json!({}));
     }
     for (name, z) in [("R", 0.0), ("T", HEIGHT)] {
