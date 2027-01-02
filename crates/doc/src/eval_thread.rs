@@ -1563,6 +1563,18 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             selected.push(on);
         }
     }
+    // Said once for holes alike, and before a grouped cut can return early.
+    if *modeled {
+        let mut notes: Vec<String> = Vec::new();
+        for note in selected.iter().filter_map(resized_past_thread) {
+            if !notes.contains(&note) {
+                notes.push(note);
+            }
+        }
+        if !notes.is_empty() {
+            *warning = Some(warning.take().into_iter().chain(notes).collect::<Vec<_>>().join("; "));
+        }
+    }
     // Record every selected face's modelled thread before a grouped cut can return early, so the
     // grouped paths list them too (#26387).
     if *modeled && !doc.threads_as_symbols {
@@ -1885,6 +1897,27 @@ fn sized_face(input: Traced, t: &ThreadInfo, cyl: &kernel::CylinderFace, size: F
 fn size_move(cyl: &kernel::CylinderFace, size: FaceSize) -> Option<f64> {
     let by = size.radius - cyl.radius;
     (by.abs() > AT_SIZE).then_some(if cyl.internal { -by } else { by })
+}
+
+/// What a modelled thread says when it is shorter than its face and setting the face to its size
+/// ([`sized_face`]) also changes the part without thread by more than a quarter of the thread's depth
+/// (#45541: 12 mm of M16x1.5 made a 16 mm hole 14.376 mm wide all the way through). A hole at its
+/// tap drill, or a shaft at the thread's size, moves by less. `None` for any other thread.
+fn resized_past_thread(on: &ThreadOn) -> Option<String> {
+    let (size, t) = (on.size?, &on.info);
+    let by = size_move(&on.cyl, size)?;
+    let plain = (t.start - on.ease[0] - on.cyl.start).max(on.cyl.end - t.end - on.ease[1]);
+    if by.abs() <= on.groove?.basic_depth / 4.0 || plain <= t.pitch {
+        return None;
+    }
+    let place = if on.cyl.internal { "hole" } else { "shaft" };
+    // Out of the material (`by` > 0) the face added some: a narrower hole, a thicker shaft.
+    let keep = if by > 0.0 { "cut it to that size again" } else { "add the material again" };
+    let (from, to) = (show_mm(2.0 * on.cyl.radius), show_mm(2.0 * size.radius));
+    Some(format!(
+        "the whole {place} is {to} mm across now, not {from} mm, also where it has no thread: a modelled thread sets its whole face to the {} thread's size. To keep {from} mm there, {keep} after the thread",
+        t.designation
+    ))
 }
 
 /// [`set_to_size`] at the pick moved out from the axis with the face, which lies on the thread's

@@ -1361,6 +1361,38 @@ fn an_m14_thread_turns_a_14_6_mm_boss_down_to_14_mm() {
     assert!((over_crests(&s, "Part") - 14.0).abs() < 1e-6, "{}", over_crests(&s, "Part"));
 }
 
+/// A modelled thread on part of a face sets the whole face to its size, and says so when that takes
+/// much off (or adds much to) the part without thread (#45541). A hole at about its tap drill, a
+/// thread along the whole face and a cosmetic one say nothing.
+#[test]
+fn a_thread_on_part_of_a_face_says_the_rest_changes_size_too() {
+    let warning = |diameter: f64, p: Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 14, "height": 40, "body_name": "Part"}));
+        run(&mut s, "solid.hole", json!({"position": [0, 0, 40], "diameter": diameter}));
+        let mut params = json!({"designation": "M16x1.5", "face": [diameter / 2.0, 0, 20], "from": [diameter / 2.0, 0, 40], "modeled": true});
+        params.as_object_mut().unwrap().extend(p.as_object().unwrap().clone());
+        run(&mut s, "solid.thread", params)["warning"].as_str().map(str::to_string)
+    };
+    let said = warning(16.0, json!({"length": 12})).unwrap();
+    // M16x1.5's minor diameter: 16 - 1.082532 x 1.5.
+    assert!(said.contains("the whole hole is 14.376202 mm across now, not 16 mm") && said.contains("cut it to that size again"), "{said}");
+    let said = warning(13.9, json!({"length": 12})).unwrap();
+    assert!(said.contains("the whole hole is 14.376202 mm across now, not 13.9 mm") && said.contains("add the material again"), "{said}");
+    assert_eq!(warning(14.5, json!({"length": 12})), None, "at its tap drill");
+    assert_eq!(warning(16.0, json!({})), None, "along the whole hole");
+    assert_eq!(warning(16.0, json!({"length": 12, "modeled": false})), None, "cosmetic");
+
+    for (radius, from, keep) in [(6.5, "13", "add the material again"), (5.7, "11.4", "cut it to that size again")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": radius, "height": 40}));
+        let thread = json!({"designation": "M12", "face": [radius, 0, 20], "from": [radius, 0, 40], "length": 10, "modeled": true});
+        let made = run(&mut s, "solid.thread", thread);
+        let said = made["warning"].as_str().unwrap_or_default();
+        assert!(said.contains(&format!("the whole shaft is 12 mm across now, not {from} mm")) && said.contains(keep), "{made}");
+    }
+}
+
 /// A shaft thinner than the thread's minor diameter is refused, and so is a thread on a shaft
 /// far thicker than it.
 #[test]
@@ -4690,7 +4722,12 @@ fn a_hole_open_along_the_thread_is_not_filled_in() {
         let before = exact_volume(&s, "Blk");
         let made = s.execute("solid.thread", &p).unwrap_or_else(|e| panic!("{what}: {e}"));
         let warning = made["feature"].as_u64().and_then(|f| s.model.result(f)).and_then(|r| r.warning.clone());
-        assert!(warning.is_none(), "{what}: {warning:?}");
+        // The bore outside 10 mm of thread gets the thread's size too, and that is said (#45541).
+        if p.get("length").is_some() {
+            assert!(warning.as_deref().is_some_and(|w| w.starts_with("the whole hole is 10.105569 mm across now, not 12 mm")), "{what}: {warning:?}");
+        } else {
+            assert!(warning.is_none(), "{what}: {warning:?}");
+        }
         if what == "chamfered" {
             // The 1 mm, 45° chamfer joins r=6 at z=19 to r=7 at z=20.
             // At z=19.5 its exact radius is 6.5: r=6.25 is strictly in air.
