@@ -6077,6 +6077,15 @@ impl FeatureResult {
         self.state.cut_splits.get(&self.id).map(|split| split.note(&self.state))
     }
 
+    /// How many pieces a cut that split bodies made of them, without the volumes that
+    /// [`FeatureResult::cut_split_note`] measures. `None` when it split none.
+    pub fn cut_split_pieces(&self) -> Option<usize> {
+        if self.skipped || self.error.is_some() {
+            return None;
+        }
+        self.state.cut_splits.get(&self.id).map(|split| split.0.iter().map(|(_, pieces)| pieces.len()).sum())
+    }
+
     /// What the command that made or edited a Cell Grid says of its size: a grid of more than
     /// [`cell_grid::SLOW_CUT_CELLS`] cells takes a while to cut. Not the feature's warning, which stays on its
     /// timeline row until something is changed: nothing is wrong with a large grid (#32143).
@@ -7273,6 +7282,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         && crate::project::sketch_curves_unnamed(doc, f.id)
     {
         "sketch-curves-unnamed".hash(&mut h);
+    }
+    // So does a sketch that projects a face by name, once a cut leaves the face in pieces. Such saved
+    // sketches rebuild once (#44656).
+    if let FeatureKind::Sketch { sketch, .. } = &f.kind
+        && crate::project::face_pieces_may_be_read(doc, f.id, sketch)
+    {
+        "projected-face-pieces-44656".hash(&mut h);
     }
     // A plane's offset or origin like `1 - w` reads its bare number in the design's unit, where
     // it read millimetres before #31221: in a design in other units, a saved feature holding such

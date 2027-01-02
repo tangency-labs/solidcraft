@@ -1167,8 +1167,9 @@ fn strip(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, can_apply: bool) {
     }
     set_shown_kind(k, to);
     // The ends move only once OK has applied the type as edited (`split_due`).
-    if let Some((ends, _)) = offer.filter(|_| split) {
-        let feature = k.feature.unwrap_or_else(|| app.session.doc.next_id.max(1));
+    if let Some((ends, _)) = offer.filter(|_| split)
+        && let Some(feature) = crate::dialogs_end_plate::type_id(app, k)
+    {
         (k.canvas.split, k.canvas.split_ok) = (Some((feature, ends)), true);
     }
 }

@@ -123,6 +123,16 @@ pub enum JointKind {
     Rip(Rip),
 }
 
+/// A common dividing plane for two slightly off-plane returns. Stored in
+/// the first panel's chart, with its normal pointing into that panel.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MitrePlane {
+    pub normal: Vec3,
+    pub point: Vec3,
+    /// Offsets from the original edges for any later change to the gap.
+    pub insets: cad_geom::rigid::PlaneInsets,
+}
+
 /// How a rip parts two panels along the edge they share, whatever the edge's course and the
 /// panels' surfaces. At every point of the edge each panel is cut back from it, square to it on
 /// its own surface, by as much as its lap asks there: so a rip between two planes, round a
@@ -145,6 +155,9 @@ pub struct Rip {
     /// named from it. A rip that a feature makes has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<ConvertedEdge>,
+    /// Where each return has its own cut line, their bends still clear one plane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub divider: Option<Box<MitrePlane>>,
 }
 
 /// The converted body's actual boundary edge and its two incident source faces. These are

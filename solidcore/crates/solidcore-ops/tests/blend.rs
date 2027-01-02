@@ -24739,6 +24739,112 @@ fn a_chamfer_of_a_cylinder_meeting_a_sphere_is_measured_along_both_faces() {
     );
 }
 
+/// A pill of radius `r` about the segment of length `straight` along x with its middle at z = `up`,
+/// and the plane z = 0. `pocket`: cut into the top of a block under the plane; else the pill's part
+/// under the plane. The rim is a slot's outline, two lines on the cylinder and two half circles on
+/// the balls.
+fn pill_at_a_plane(r: f64, straight: f64, up: f64, pocket: bool) -> Body {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+    let half = 0.5 * straight;
+    let rod = Curve::Arc {
+        center: [-half, 0.0, up],
+        axis: [1.0, 0.0, 0.0],
+        reference: [0.0, 1.0, 0.0],
+        radius: r,
+        start: 0.0,
+        end: 2.0 * PI,
+    };
+    let mut pill = extrude(
+        &[rod],
+        [1.0, 0.0, 0.0],
+        straight,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    for x in [-half, half] {
+        let ball = make_sphere([x, 0.0, up], r).unwrap();
+        pill = boolean(pill, ball, BooleanOp::Union).unwrap().unwrap();
+    }
+    let wide = 2.0 * (half + 3.0 * r);
+    let block = make_box([-0.5 * wide, -0.5 * wide, -4.0 * r], [wide, wide, 4.0 * r]).unwrap();
+    if pocket {
+        boolean(block, pill, BooleanOp::Subtract).unwrap().unwrap()
+    } else {
+        boolean(pill, block, BooleanOp::Intersect).unwrap().unwrap()
+    }
+}
+
+/// What a chamfer `d` takes off the rim of [`pill_at_a_plane`]: `d` along the plane and the chord
+/// `d` down the round, each a straight line from the rim. The section is the same all round the rim:
+/// it is slid along both lines and turned about each end's upright axis, together one full turn. In
+/// it the rim is `rho` from the middle, at the angle `a` above the round's own level.
+fn pill_rim_chamfer(r: f64, straight: f64, up: f64, d: f64, pocket: bool) -> f64 {
+    let rho = (r * r - up * up).sqrt();
+    let a = det::atan2(-up, rho);
+    let t = 2.0 * det::asin(d / (2.0 * r));
+    let (bx, bz) = (r * det::cos(a - t), up + r * det::sin(a - t));
+    let flat = if pocket { rho + d } else { rho - d };
+    let triangle = 0.5 * (flat - rho).abs() * bz.abs();
+    let segment = 0.5 * r * r * (t - det::sin(t));
+    let reach = 4.0 * r * det::powi(det::sin(0.5 * t), 3) / (3.0 * (t - det::sin(t)));
+    // the round bulges out of the triangle's chord into the pill: the pill's part has it, the
+    // block has not
+    let side = if pocket { -1.0 } else { 1.0 };
+    let area = triangle + side * segment;
+    let moment =
+        triangle * (flat + rho + bx) / 3.0 + side * segment * reach * det::cos(a - 0.5 * t);
+    2.0 * straight * area + 2.0 * PI * moment
+}
+
+/// The rim of a flat that runs from a rod onto the balls at its ends, and of the same shape as a pocket
+/// (#19966). Every edge has the same section, the flat and a circle of the pill's radius. The two
+/// offsets that give equal distances there differ, and the edges have their two faces in different
+/// orders, so the offsets did not seem to agree along the rim and the whole of it was measured on the
+/// straight section: at 0.86 the flat went back by 1.34, and 73.99 was taken off for 4.81.
+#[test]
+fn a_chamfer_round_a_flat_on_a_pill_is_measured_along_the_rod_and_its_ends() {
+    all_fixes();
+    let pick = |b: &Body, r: f64, straight: f64, up: f64| {
+        let (half, rho) = (0.5 * straight, (r * r - up * up).sqrt());
+        let mut edges = Vec::new();
+        for y in [-1.0, 1.0] {
+            edges.push(edge_at(b, [0.0, y * rho, 0.0]));
+            for x in [-1.0, 1.0] {
+                edges.push(edge_at(b, [x * (half + 0.8 * rho), 0.6 * y * rho, 0.0]));
+            }
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        edges
+    };
+    for (r, straight, up, sizes) in [
+        (3.75, 4.5, -3.25, [0.1, 0.27, 0.86, 1.0]),
+        (5.0, 12.0, 0.0, [0.05, 0.4, 1.15, 1.5]),
+        (2.0, 0.7, 0.6, [0.02, 0.16, 0.46, 0.6]),
+    ] {
+        for pocket in [false, true] {
+            for d in sizes {
+                let case = format!("r {r}, straight {straight}, up {up}, pocket {pocket}, {d}");
+                let b = pill_at_a_plane(r, straight, up, pocket);
+                let before = volume(&b);
+                let edges = pick(&b, r, straight, up);
+                let sizes = vec![d; edges.len()];
+                blend(&b, Blend::Chamfer, &edges, &sizes, &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+                let (taken, want) = (
+                    before - volume(&b),
+                    pill_rim_chamfer(r, straight, up, d, pocket),
+                );
+                assert!(rel(taken, want) < 1e-6, "{case}: {taken} against {want}");
+            }
+        }
+    }
+}
+
 /// The cone of radius 12 at z = 0 and `top` at z = 30 without what lies past the plane
 /// y = `flat`, and the volume an equal chamfer of `d` takes off it along the edge at `side` x
 /// (1 or -1), picked at half the height.

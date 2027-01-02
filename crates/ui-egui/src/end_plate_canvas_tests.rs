@@ -1938,6 +1938,34 @@ fn end_plate_make_type_applies_then_splits_then_opens_the_new_type() {
     assert_eq!(editing, made.iter().find(|t| t.1 == "EP-2").map(|t| t.0), "EP-2's editor is open");
 }
 
+/// After an Undo the next feature's id is past the ones given out before, not the design's own counter: the
+/// preview still answers, and Make EP-2 splits the type that OK made (#46702).
+#[test]
+fn end_plate_preview_and_make_type_work_after_an_undo() {
+    let mut h = two_ends_on_the_mating_surface();
+    for _ in 0..2 {
+        h.app.session.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [0, 200, 0]})).unwrap();
+    }
+    for _ in 0..2 {
+        h.app.session.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert!(h.app.session.next_item_id().unwrap() > h.app.session.doc.next_id, "the ids given out stay given out");
+    h.frames_after_preview(30);
+    assert!(h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
+    let kinds = match h.app.preview.report.as_mut() {
+        Some(r) => &mut r["mating"],
+        None => panic!("no preview reply"),
+    };
+    *kinds = mating_answer();
+    (kinds[0]["ends"], kinds[1]["ends"]) = (json!([2]), json!([1]));
+    h.frames(3);
+    let at = h.widget("Make EP-2 for this end…").expect("the Make button");
+    h.step(&json!({"click": at})).unwrap();
+    frames_until(&mut h, |h| types(h).len() == 2);
+    let made = types(&h);
+    assert_eq!(made.iter().map(|(_, m, n)| (m.as_str(), *n)).collect::<Vec<_>>(), [("EP-1", 1), ("EP-2", 1)], "{made:?} {:?}", h.app.status);
+}
+
 /// Make EP-2 on an OK that is refused applies nothing and moves no ends: the split is
 /// forgotten, so the OK that later applies the type keeps both ends in it. OK is held computing
 /// while the inputs stop making a type (a saved end not found, not yet left out): it is refused.

@@ -2021,6 +2021,17 @@ fn widest_edge(b: &Brep) -> Result<f64> {
     Ok(widest)
 }
 
+/// Whether `b`'s widest item, once each edge has its trims, can reach the limit the check holds it
+/// to ([`LARGE_SMALL_SIZE_RATIO`] times `b`'s tolerance): making them raises an edge by at most
+/// `CoarserTolerance::TRIMS_RAISE`.
+///
+/// # Errors
+/// Those of [`widest_tolerance`].
+pub fn trims_can_reach_limit(b: &Brep) -> Result<bool> {
+    let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
+    Ok(CoarserTolerance::TRIMS_RAISE * widest_tolerance(b)? >= limit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -687,6 +687,37 @@ pub(crate) fn history(app: &SolveApp, strip: &Strip) -> History {
     History { entries: plan.entries, marks, from_view_slots, picked_slots, folders: plan.folders, view: plan.view, within: plan.within }
 }
 
+/// At a folder's last feature, insert in the innermost open folder the user can see.
+/// The side History opens folders by default. The bar also opens the path to a focused
+/// component, so use its plan, where open chips precede the chips inside them.
+pub(crate) fn open_folder_at_marker(app: &SolveApp) -> Option<ObjectId> {
+    let doc = &app.session.doc;
+    let marker = doc.marker?;
+    let before = marker.checked_sub(1)?;
+    if marker >= doc.features.len() || doc.timeline_groups.is_empty() {
+        return None;
+    }
+    // Remembered folds only describe an insertion target while their History is shown.
+    let visible = if app.preferences.history_in_browser { crate::browser::panel_open(app) } else { crate::timeline::panel_open(app) };
+    if !visible {
+        return None;
+    }
+    if app.preferences.history_in_browser || crate::panel_runtime::history_at_side(app) {
+        let feature = doc.features.get(before)?.id;
+        let group = doc.timeline_groups.iter().find(|g| g.features.contains(&feature))?;
+        return crate::timeline_left::group_path(&doc.timeline_groups, group.id)
+            .into_iter()
+            .take_while(|id| crate::timeline_folders::is_open(app, *id, true))
+            .last();
+    }
+    let plan = build_plan(app, marker);
+    let at = plan.view.find(before)?;
+    plan.entries.iter().rev().find_map(|entry| match entry {
+        Entry::Folder(folder) if folder.open && folder.start <= at && at < folder.end => Some(folder.id),
+        _ => None,
+    })
+}
+
 /// The folders whose features hold feature `at`, at any depth.
 fn folders_holding(spans: &[Span], at: usize, out: &mut HashSet<ObjectId>) {
     for span in spans.iter().filter(|s| s.start <= at && at < s.end) {

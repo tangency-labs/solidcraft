@@ -176,7 +176,7 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         // A corner picked into a sketch window ("<sketch id>:<point id>", or a bare id when it
         // was selected outside one): the value box sits on the corner itself.
         Sel::SketchPoint { id } => (sketch_point_at(app, &st, id)?, None),
-        Sel::Body { name } => (st.body(name)?.mesh().bounds().center(), None),
+        Sel::Body { name } => (st.body(name)?.mesh_bounds().center(), None),
         // A feature picked as a whole (a pattern or mirror of features): the middle of what it
         // made, as a body sits at the middle of its box.
         Sel::Feature { id } => (crate::viewport::feature_bounds(app, *id)?.center(), None),

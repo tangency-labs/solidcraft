@@ -22,8 +22,8 @@ use super::{FilletBody, FilletObject, FilletSession, FilletSurfaceGenerator};
 use crate::blend::blend_refusal::{chains_among, setback_below_resolution, BlendRefusal};
 use crate::blend::chamfer_section::{self, AskedFeet};
 use crate::blend::chamfer_side::{
-    narrowest_wedge_station, widest_wedge_at_points, widest_wedge_bound, widest_wedge_station,
-    MAX_WEDGE_PIECES,
+    narrowest_wedge_station, sides_kept_along_chains, widest_wedge_at_points, widest_wedge_bound,
+    widest_wedge_station, MAX_WEDGE_PIECES,
 };
 use crate::blend::fillet_executive::p2::FilletParametersAccess;
 use crate::blend::fillet_geom::p1::{FilStatus, FilletErrorType};
@@ -600,6 +600,49 @@ fn chain_takes_curved(members: impl IntoIterator<Item = Option<[f64; 2]>>, tol: 
         }
     }
     low.iter().zip(high).all(|(lo, hi)| hi - lo <= tol)
+}
+
+/// Which of `edges` have their offsets on curves the other way round than their tangent chain
+/// (`chains`), `offsets` each edge's with the face of the first and of the second offset. Two equal
+/// sizes name no first face, so each edge's order is its own edge uses': along a chain the one
+/// wall can be first on one edge and second on the next. The faces are carried on along the chain
+/// as an unequal chamfer's sides are ([`sides_kept_along_chains`]). Edges of unequal sizes are
+/// `None`, their first size's face being the caller's.
+fn turned_along_chains(
+    k: &Kernel,
+    b: &crate::Brep,
+    edges: &[EdgeId],
+    chains: &[usize],
+    offsets: &[Option<([f64; 2], [crate::topology::FaceId; 2])>],
+    tol: f64,
+) -> Result<Vec<bool>> {
+    let mut turned = vec![false; edges.len()];
+    // alike on both faces, there is no order to keep
+    if !offsets
+        .iter()
+        .flatten()
+        .any(|([a, b], _)| (a - b).abs() > tol)
+    {
+        return Ok(turned);
+    }
+    let (mut at, mut on, mut leans) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, ((&id, chain), entry)) in edges.iter().zip(chains).zip(offsets).enumerate() {
+        let Some((_, [first, second])) = *entry else {
+            continue;
+        };
+        if chains.iter().filter(|c| *c == chain).count() > 1 {
+            at.push((i, first));
+            on.push(id);
+            leans.push([(first, 0.0), (second, 0.0)]);
+        }
+    }
+    let sides = sides_kept_along_chains(k, b, &on, &leans)?;
+    for ((i, first), side) in at.into_iter().zip(sides) {
+        if let Some(slot) = turned.get_mut(i) {
+            *slot = side != first;
+        }
+    }
+    Ok(turned)
 }
 
 /// Whether a size along `along` on edge `id`, of edge uses `u0`, `u1`, is along support 2.
@@ -2995,6 +3038,8 @@ impl FilletSession<'_> {
         self.objects.open_held_chamfers.extend(open_held);
         // each edge's chamfers (`None` for a knife)
         let mut built: Vec<Option<Prepared>> = Vec::new();
+        // the faces an edge of two equal sizes has its first and its second offset on
+        let mut faces: Vec<Option<[crate::topology::FaceId; 2]>> = Vec::new();
         let mut knife_sizes: Vec<Option<[f64; 2]>> = Vec::new();
         let mut knives = Vec::new();
         for (index, &id) in edges.iter().enumerate() {
@@ -3005,6 +3050,15 @@ impl FilletSession<'_> {
             // the support the first size is along: 1 unless `along` names support 2
             let on_second = first_on_second(target, id, [u0, u1], value(OP_ALONG, along, index)?)?;
             let size = value(OP_ALONG, sizes, index)?;
+            faces.push(match size {
+                ChamferSize::Distances([a, b]) if a != b => None,
+                ChamferSize::DistanceAngle { .. } => None,
+                _ => {
+                    let (one, two) = (eu1::face(target, u0)?, eu1::face(target, u1)?);
+                    let [one, two] = if on_second { [two, one] } else { [one, two] };
+                    one.zip(two).map(|(one, two)| [one, two])
+                }
+            });
             // a knife edge has no wedge: its distances are straight lines from the edge to
             // their feet on the faces' curves, as on any other edge, and the chamfer is the
             // linear section on the offsets that stand off both faces at those feet
@@ -3246,13 +3300,35 @@ impl FilletSession<'_> {
         // whole chain keeps its straight sections. They agree within half the body's tolerance,
         // as `planar_anchor_within_tolerance` takes planar offsets to.
         let chain_tol = 0.5 * self.objects.target.tolerance();
-        let curved_offsets = |i: usize| -> Option<[f64; 2]> {
+        let own_order = |i: usize| -> Option<[f64; 2]> {
             built
                 .get(i)
                 .copied()
                 .flatten()
                 .and_then(|p| p.curved)
                 .map(|(_, r)| r)
+        };
+        // equal sizes have no first face for `along` to name: theirs is kept along the chain
+        let turned = {
+            let offsets: Vec<_> = (0..edges.len())
+                .map(|i| own_order(i).zip(faces.get(i).copied().flatten()))
+                .collect();
+            turned_along_chains(
+                k,
+                &*self.objects.target,
+                edges,
+                &chains,
+                &offsets,
+                chain_tol,
+            )?
+        };
+        let curved_offsets = |i: usize| -> Option<[f64; 2]> {
+            let [r1, r2] = own_order(i)?;
+            Some(if turned.get(i) == Some(&true) {
+                [r2, r1]
+            } else {
+                [r1, r2]
+            })
         };
         let mut chamfers = Vec::new();
         let mut on_curves = Vec::new();
