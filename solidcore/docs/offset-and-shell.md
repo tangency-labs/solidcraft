@@ -1493,8 +1493,20 @@ stitch:
    every parameter.
 4. **A sheet** (the input is no manifold solid, `create_offset_solid`) is merged with the offset
    and stitched: from a tenth of the input's tolerance, ×10 per pass, at most four passes and never
-   past |d| / 2. With `merge_sheet_side_walls` the side walls of a thickened sheet's coplanar edges
-   become one face.
+   past |d| / 2. Until then the side walls stand open on the sheet's rim. `stitch_merged_offset`,
+   which widens its tolerance up to a 200th of the size over other gaps, stops where only that rim
+   is left open (`open_at_rim_only`): widened, it welded corners of the rim to each other
+   (`a_sheet_far_smaller_than_its_wall_is_thick_keeps_its_corners_apart`,
+   `solidcore-ops/src/offset/tests.rs`). Not for a blend carried on past a flat face
+   (`ThickenOptions::rims_wider`) with a hole at an angle or one covered in part: kept straight over
+   that face it would be wrong, so its sheet stays refused. A hole is at an angle where a wall beside
+   an edge of the face is a cylinder or a cone whose axis is neither along the face's normal nor
+   square to it, or a plane neither square to the face nor parallel to it (`leaning_wall`,
+   `solidcore-blend/src/blend/carried_face.rs`): on the face's outer loop too, where a slot breaks
+   through the face's end, and on every loop of the faces round a boss's foot
+   (`CarriedLoop::not_straight`). A chamfered rim of the face and a wall with draft count the same,
+   so beside those too the sheet is thickened as before. With `merge_sheet_side_walls` the side walls of a
+   thickened sheet's coplanar edges become one face.
    Where a crease ends partway along a straight rim (a wall on a part of a floor's side), the
    triangle that closes the wall's end (`cap_vertex_gaps`) bounds the solid outside the corner.
    Inside it lies in the floor's material and is left with a free edge. If the stitch leaves

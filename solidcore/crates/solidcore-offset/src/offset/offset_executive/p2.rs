@@ -3327,7 +3327,15 @@ impl OffsetExecutive {
             // transfer result ownership and clear the executive temporary.
             // WR-455 (#855; tangency-labs/smlib@601d804): [`stitch_merged_offset`].
             let to_be_solid = self.create_offset_solid() || brep_is_manifold_solid(original)?;
-            stitch_merged_offset(kernel, &mut result, to_be_solid)?;
+            // (a sheet's side walls stand open on its rim until the sheet is stitched in)
+            let open_sheet =
+                to_be_solid && !kernel.stitches_rims_wider() && !brep_is_manifold_solid(original)?;
+            stitch_merged_offset(
+                kernel,
+                &mut result,
+                to_be_solid,
+                open_sheet.then_some(&*original),
+            )?;
             // (not upstream, solidcraft#32440) The merge can fail on a face rebuilt with its seam
             // (`resolve_crossing_loops`), as where a wall only just dips through an open face's
             // plane: it leaves two edges in one place, and the cavity is open there.
@@ -7735,6 +7743,13 @@ fn shell_difference_with(
 /// An offset sheet is never widened: welding its lamina edges at up to a 200th of its
 /// size could close its slots.
 ///
+/// Nor is the wall of a thickened sheet once the pass leaves only the sheet's own rim open
+/// (solidcraft#41439). `open_sheet` is that sheet: the offset and the side walls standing on
+/// its rim are open along it until the sheet itself is stitched in ([`open_at_rim_only`]).
+/// The widening never comes to an end there. It went on to a 200th of the size, which grows
+/// with the thickness, and welded opposite corners of a hole 2 mm wide to each other under a
+/// wall 830 mm thick, or the two sides of a slit 0.01 mm wide under one of 2 mm.
+///
 /// # Errors
 ///
 /// Those of the one pass (SER), the copies, the snapshot and the topology queries;
@@ -7746,6 +7761,7 @@ pub(crate) fn stitch_merged_offset(
     kernel: &mut Kernel,
     result: &mut Brep,
     to_be_solid: bool,
+    open_sheet: Option<&Brep>,
 ) -> Result<()> {
     let mut callback = DefaultStitchCallback::new();
     let mut one_pass = Stitch::new(&mut callback, result.tolerance(), true, false);
@@ -7755,6 +7771,11 @@ pub(crate) fn stitch_merged_offset(
     one_pass.do_stitching(kernel, result, None, None, MinGapRequest::default())?;
     if !to_be_solid || brep_is_closed_manifold(result)? {
         return Ok(());
+    }
+    if let Some(sheet) = open_sheet {
+        if open_at_rim_only(kernel, result, sheet)? {
+            return Ok(());
+        }
     }
     let infinite = result.infinite_region();
     let closes_a_region = bp1::regions(result, None)?
@@ -7789,6 +7810,80 @@ pub(crate) fn stitch_merged_offset(
         ));
     }
     Ok(())
+}
+
+/// Whether `walls` has lamina edges, and every one runs along a lamina edge of `sheet`, the sheet its
+/// side walls stand on: all of it is proved to lie on that edge's curve ([`curve_within_edge`]) as
+/// near as the stitch asks of two edges it glues (the tolerance of `walls`, or the two edges'
+/// tolerances added). `false` where that can't be proved, or where `walls` has no lamina edge: what
+/// keeps it from being closed is then not its rim.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id, and what [`crate::error::ignored`] passes on.
+fn open_at_rim_only(kernel: &Kernel, walls: &Brep, sheet: &Brep) -> Result<bool> {
+    use crate::intersect::curve_class::p3::curve_within_edge;
+    use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
+    use crate::topology::edge;
+
+    let mut rim = Vec::new();
+    for e in bp1::edges(sheet, None)? {
+        if !eu::edge_is_lamina(sheet, e)? {
+            continue;
+        }
+        let Some(curve) = edge::curve(sheet, e)? else {
+            continue;
+        };
+        let request = BoundingBoxRequest {
+            normal: true,
+            ..BoundingBoxRequest::default()
+        };
+        let boxes = crate::query::edge::calculate_bounding_box(kernel, sheet, e, request, false);
+        let Some(reach) = crate::error::ignored(boxes)?.and_then(|b| b.normal) else {
+            return Ok(false);
+        };
+        let start = edge::start_vertex(sheet, e)?;
+        rim.push((
+            (curve, edge::interval(sheet, e)?),
+            start.is_some() && start == edge::end_vertex(sheet, e)?,
+            edge::tolerance(sheet, e)?,
+            reach,
+        ));
+    }
+    let mut some = false;
+    for e in bp1::edges(walls, None)? {
+        if !eu::edge_is_lamina(walls, e)? {
+            continue;
+        }
+        kernel.check_cancelled(OP_EXTENDED)?;
+        let Some(curve) = edge::curve(walls, e)? else {
+            return Ok(false);
+        };
+        let run = edge::interval(walls, e)?;
+        some = true;
+        let middle = crate::error::ignored(curve.evaluate_point(kernel, run.evaluate(0.5)))?;
+        let Some(middle) = middle else {
+            return Ok(false);
+        };
+        let own = edge::tolerance(walls, e)?;
+        let mut stands = false;
+        for ((under, along), closed, tolerance, reach) in &rim {
+            let near = walls.tolerance().max(own + tolerance);
+            // (the box only spares the proof along an edge elsewhere on the rim)
+            if !reach.may_reach_point(middle, near) {
+                continue;
+            }
+            let within = curve_within_edge(kernel, (curve, &run), (*under, along), *closed, near);
+            if crate::error::ignored(within)? == Some(true) {
+                stands = true;
+                break;
+            }
+        }
+        if !stands {
+            return Ok(false);
+        }
+    }
+    Ok(some)
 }
 
 /// The topology a widening stitch left: what [`stitch_merged_offset`] compares its
@@ -12114,7 +12209,7 @@ mod tests {
         };
         let mut k = Kernel::default();
         let (mut b, gap) = build(&mut k);
-        stitch_merged_offset(&mut k, &mut b, true).unwrap();
+        stitch_merged_offset(&mut k, &mut b, true, None).unwrap();
         crate::topology::brep::p5::make_manifold(&mut k, &mut b, None, false).unwrap();
         assert!(brep_is_manifold_solid(&b).unwrap());
         assert_eq!(bp1::faces(&b, None).unwrap().len(), 12);
@@ -12136,9 +12231,62 @@ mod tests {
         // as a sheet's offset: the one pass only, so the main box stays open
         let mut k = Kernel::default();
         let (mut b, _) = build(&mut k);
-        stitch_merged_offset(&mut k, &mut b, false).unwrap();
+        stitch_merged_offset(&mut k, &mut b, false, None).unwrap();
         assert!(!brep_is_closed_manifold(&b).unwrap());
         assert_eq!(bp1::faces(&b, None).unwrap().len(), 12);
+    }
+
+    /// solidcraft#41439: the walls of a thickened sheet are open at its rim only where each open edge
+    /// lies on the rim all along. One that does so at its ends, its middle and its quarters, and
+    /// is 0.004 off it halfway between two of them, does not.
+    #[test]
+    fn an_open_edge_off_the_rim_between_its_quarters_is_not_on_the_rim() {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::primitive::api_primitives::create_plane;
+        let mut k = Kernel::default();
+        let sheet = create_plane(&mut k, Vec3::ZERO, 10.0, 10.0).unwrap();
+        for (off, on_the_rim) in [(0.0, true), (0.004, false)] {
+            let mut walls = create_plane(&mut k, Vec3::ZERO, 10.0, 10.0).unwrap();
+            assert!(open_at_rim_only(&k, &walls, &sheet).unwrap());
+            let e = bp1::edges(&walls, None).unwrap()[0];
+            assert!(eu::edge_is_lamina(&walls, e).unwrap());
+            let run = crate::topology::edge::interval(&walls, e).unwrap();
+            let parts = [
+                (0.0, 0.0),
+                (0.125, off),
+                (0.25, 0.0),
+                (0.5, 0.0),
+                (0.75, 0.0),
+                (1.0, 0.0),
+            ];
+            let old = crate::topology::edge::curve(&walls, e).unwrap().unwrap();
+            let at = |part: f64| old.evaluate_point(&k, run.evaluate(part)).unwrap();
+            let points: Vec<CPoint> = parts
+                .iter()
+                .map(|&(part, up)| {
+                    let p = at(part);
+                    CPoint::new(p.x, p.y, p.z + up, NOW)
+                })
+                .collect();
+            let mut knots = vec![run.min()];
+            knots.extend(parts.map(|(part, _)| run.evaluate(part)));
+            knots.push(run.max());
+            let net = NurbCurve::new(points, 1, knots).unwrap();
+            let bent = Curve::from(BSplineCurve::from_nurb(net, 3, false));
+            for part in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let p = bent.evaluate_point(&k, run.evaluate(part)).unwrap();
+                assert!(p.distance(at(part)) < 1e-12);
+            }
+            walls.edge_mut(e).unwrap().curve = Some(bent);
+            assert_eq!(
+                open_at_rim_only(&k, &walls, &sheet).unwrap(),
+                on_the_rim,
+                "{off} off"
+            );
+        }
     }
 
     /// WR-346: an r 1, h 4 cylinder's extended inset by 1 or 1.5 collapses its side wall

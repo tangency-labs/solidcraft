@@ -12,7 +12,7 @@ use super::{local_events, Decided, EventKind, LocalEvents, Unclassified};
 use super::{
     offset_faces, offset_faces_with, offset_sheet, offset_sheet_with, offset_solid, shell,
     shell_with, thicken, thicken_closed, thicken_with, transform_face, transform_face_with, Motion,
-    ShellRules,
+    ShellRules, ThickenOptions,
 };
 use crate::blend::{blend, Blend, Corners};
 use crate::session::{self, run};
@@ -23401,8 +23401,11 @@ fn a_loft_from_a_polygon_to_a_circle_thickens_by_the_rules_for_touching_walls() 
         let sheet = polygon_to_circle(sides, 20.0, radius);
         assert!(sheet.faces_touch_at_edge_end().unwrap(), "{what}");
         // the sheet faces inward, so a wall `t` outward is a thickness of -t
-        thicken_with(&sheet, -t, false, false, ShellRules::TouchingWalls)
-            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let touching = ThickenOptions {
+            rules: ShellRules::TouchingWalls,
+            ..ThickenOptions::default()
+        };
+        thicken_with(&sheet, -t, false, touching).unwrap_or_else(|e| panic!("{what}: {e:?}"));
         let report = sheet.check(crate::CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{what}: {}", report.text);
         assert!(sheet.is_manifold_solid().unwrap(), "{what}");
@@ -23421,7 +23424,11 @@ fn walls_that_touch_nowhere_have_no_rules_for_touching_walls() {
         &[[22.0, 0.0, 20.0], [22.0, 21.0, 20.0], [0.0, 21.0, 20.0]],
     );
     assert!(!sheet.faces_touch_at_edge_end().unwrap());
-    let refused = thicken_with(&sheet, 1.0, false, false, ShellRules::TouchingWalls);
+    let touching = ThickenOptions {
+        rules: ShellRules::TouchingWalls,
+        ..ThickenOptions::default()
+    };
+    let refused = thicken_with(&sheet, 1.0, false, touching);
     assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
 }
 
@@ -23524,6 +23531,86 @@ fn flat_walls(low: &[[f64; 3]], high: &[[f64; 3]]) -> Body {
     crate::sweep::loft_sheet(&[section(low), section(high)], 1)
         .unwrap()
         .0
+}
+
+/// The flat sheet between the closed outlines `loops`, on z = 0.
+fn flat_sheet(loops: &[&[[f64; 2]]]) -> Body {
+    let curves: Vec<_> = loops
+        .iter()
+        .flat_map(|l| l.iter().zip(l.iter().cycle().skip(1)))
+        .map(|(a, b)| crate::sweep::Curve::Line {
+            start: [a[0], a[1], 0.0],
+            end: [b[0], b[1], 0.0],
+        })
+        .collect();
+    crate::sweep::planar_faces(&curves).unwrap()
+}
+
+/// solidcraft#41439: the walls round a sheet stand open on its rim until the sheet itself is
+/// stitched in. The stitch before that took the open rim for a gap, widened its tolerance up to
+/// a 200th of the wall's size, and so welded corners of the rim nearer together than that: a
+/// 2.9592 x 2.0009 hole's opposite ones under a wall 830 mm thick, the sides of a slit 0.01
+/// to 0.2 mm wide under one of 2 or 60 mm, a 2 mm square's under one of 900 mm. Each was refused
+/// ("not a closed solid"). The volume is the sheet's area times the thickness.
+#[test]
+fn a_sheet_far_smaller_than_its_wall_is_thick_keeps_its_corners_apart() {
+    let plate = [[0.0, 0.0], [100.0, 0.0], [100.0, 20.0], [0.0, 20.0]];
+    let hole = [
+        [30.6449, 16.0258],
+        [33.6041, 16.0258],
+        [33.6041, 18.0267],
+        [30.6449, 18.0267],
+    ];
+    let square = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]];
+    let slit = |g: f64| {
+        [
+            [0.0, 0.0],
+            [30.0, 0.0],
+            [30.0, 20.0],
+            [15.0 + g, 20.0],
+            [15.0 + g, 5.0],
+            [15.0, 5.0],
+            [15.0, 20.0],
+            [0.0, 20.0],
+        ]
+    };
+    let thick = |sheet: &dyn Fn() -> Body, t: f64, area: f64, faces: usize, what: &str| {
+        for symmetric in [false, true] {
+            let b = sheet();
+            thicken(&b, t, symmetric)
+                .unwrap_or_else(|e| panic!("{what}, {t} thick, both ways {symmetric}: {e:?}"));
+            let v = volume(&b);
+            assert!(rel(v, area * t) < 1e-9, "{what}, {t} thick: {v}");
+            assert_eq!(b.counts().unwrap()[0], faces, "{what}, {t} thick");
+            assert!(b.is_manifold_solid().unwrap(), "{what}, {t} thick");
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}, {t} thick: {}", report.text);
+        }
+    };
+    let area = 2000.0 - 2.9592 * 2.0009;
+    for t in [2.0, 800.0, 900.0, 6000.0] {
+        thick(
+            &|| flat_sheet(&[&plate, &hole]),
+            t,
+            area,
+            10,
+            "a plate with a hole",
+        );
+    }
+    for t in [500.0, 900.0, 3000.0] {
+        thick(&|| flat_sheet(&[&square]), t, 4.0, 6, "a square");
+    }
+    for g in [0.01, 0.05, 0.2] {
+        for t in [2.0, 60.0] {
+            thick(
+                &|| flat_sheet(&[&slit(g)]),
+                t,
+                600.0 - 15.0 * g,
+                10,
+                "a slit plate",
+            );
+        }
+    }
 }
 
 /// `sheet` thickened by `t` outwards is one valid closed solid of `faces` faces and the volume

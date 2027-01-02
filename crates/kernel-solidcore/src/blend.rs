@@ -2049,7 +2049,7 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
         crate::surfaces::taken(self.body, &rec.rec, &picked).map(Traced::made)
     }
 
-    fn thicken_both_sides(&self, sheet: &Traced, thickness: f64) -> Result<Traced> {
+    fn thicken_both_sides(&self, sheet: &Traced, thickness: f64, straight: bool) -> Result<Traced> {
         // A foot as wide as the flat face parts it into pieces that meet only at the points it
         // touches. Thicken takes such a sheet (#40594), but beyond those points the blend rolls over
         // the faces beside the flat one, which the pieces' walls don't hold (#42380).
@@ -2065,7 +2065,8 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
                 None => "the flat face beside the edge ends where the edge touches its rim".into(),
             }));
         }
-        crate::thicken(&sheet.body, thickness, true).map(Traced::made)
+        let thicken = if straight { crate::thicken } else { crate::surfaces::thicken_rims_wider };
+        thicken(&sheet.body, thickness, true).map(Traced::made)
     }
 
     fn exact_bounds(&self, b: &Traced) -> Result<solidcraft_geom::Aabb3> {

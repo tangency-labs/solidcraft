@@ -478,10 +478,12 @@ fn every_entry_point_answers() {
     assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());
     says("thicken", a.thicken(1.0, false));
     says("thicken_by_joints", a.thicken_by_joints(1.0, false));
-    says("thicken_with", a.thicken_with(1.0, false, false, crate::ShellRules::TouchingWalls));
+    let touching = solidcore_ops::offset::ThickenOptions { rules: crate::ShellRules::TouchingWalls, ..Default::default() };
+    says("thicken_with", a.thicken_with(1.0, false, touching));
     says("faces_touch_at_edge_end", a.faces_touch_at_edge_end());
     says("has_rim_joints", a.has_rim_joints());
     says("thicken_lifting_exactly", a.thicken_lifting_exactly(1.0, false));
+    says("thicken_with", a.thicken_with(1.0, false, solidcore_ops::offset::ThickenOptions { rims_wider: true, ..Default::default() }));
     says("offset_solid", a.offset_solid(1.0, true));
     says("merge_faces", a.merge_faces(&top, 0.1));
     says("merge_faces_keeping_edges", a.merge_faces_keeping_edges(&[0]));

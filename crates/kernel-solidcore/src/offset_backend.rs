@@ -16,6 +16,7 @@
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+use solidcore_ops::offset::ThickenOptions;
 use solidcore_record::Vec3;
 use solidcore_record::brep::Surface;
 use solidcraft_smlib::history::Order;
@@ -289,8 +290,12 @@ fn check_result(name: &str, b: &Body, sb: &Brep, body: &Body, history: &Option<H
 /// The one-sided or symmetric thicken of the open sheet `b` by `rules`, or where the check refuses
 /// it and a rim edge of the sheet runs over several spans, the thicken with those edges cut at
 /// their joints (a side wall per span), if that one passes; else the first as it was. Tried once.
-fn wall_per_span(b: &Body, thickness: f64, symmetric: bool, rules: ShellRules) -> Result<(Body, Option<History>)> {
-    let made = |by_joints: bool| run("thicken", b, Some(thickness.abs()), |s| s.thicken_with(thickness, symmetric, by_joints, rules));
+/// `rims_wider` as [`Walls`] has it.
+fn wall_per_span(b: &Body, thickness: f64, symmetric: bool, rims_wider: bool, rules: ShellRules) -> Result<(Body, Option<History>)> {
+    let made = |by_joints: bool| {
+        let options = ThickenOptions { by_joints, rims_wider, rules, ..ThickenOptions::default() };
+        run("thicken", b, Some(thickness.abs()), |s| s.thicken_with(thickness, symmetric, options))
+    };
     let first = made(false);
     let refused = match &first {
         Err(e) => crate::validation::is_result_only_check_refusal(e),
@@ -1228,24 +1233,36 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
 /// closed single-shell sheets become hollow two-shell solids. A result without a volume is refused
 /// ([`require_volume`]).
 pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
-    thicken_walls(b, thickness, symmetric, false)
+    thicken_walls(b, thickness, symmetric, Walls::default())
 }
 
-/// [`thicken`]; with `every_wall`, a wall that stands on several of the sheet's edges (SMLib makes
+/// How [`thicken_walls`] builds and names a sheet's walls. The default is [`thicken`]'s way.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Walls {
+    /// Whether a wall that stands on several of the sheet's edges is recorded as made in place of
+    /// each of them.
+    pub(crate) every_wall: bool,
+    /// Whether the walls are stitched ever wider also where only the sheet's own rim is open
+    /// ([`ThickenOptions::rims_wider`]).
+    pub(crate) rims_wider: bool,
+}
+
+/// [`thicken`] as `walls` say; with `every_wall`, a wall that stands on several of the sheet's edges (SMLib makes
 /// one flat wall along the edges two coplanar faces have on one line) is recorded as made in place
 /// of each of them. [`thicken`] leaves such a wall with no origin, as saved designs have it:
 /// named, it would change how the faces beside it are named. But a later step whose history is
 /// composed with this one's needs every face to come from something.
-pub(crate) fn thicken_walls(b: &Body, thickness: f64, symmetric: bool, every_wall: bool) -> Result<Body> {
+pub(crate) fn thicken_walls(b: &Body, thickness: f64, symmetric: bool, walls: Walls) -> Result<Body> {
     if !(thickness.is_finite() && thickness.abs() > 1e-9) {
         return Err(KernelError::Invalid("thickness must be non-zero".into()));
     }
     let closed = !b.is_surface();
+    let Walls { every_wall, rims_wider } = walls;
     let made = if closed {
         run("thicken", b, Some(thickness.abs()), |s| s.thicken_closed(thickness, symmetric))
     } else {
-        let first = wall_per_span(b, thickness, symmetric, ShellRules::Usual);
-        touching_walls(b, first, || wall_per_span(b, thickness, symmetric, ShellRules::TouchingWalls))
+        let by = |rules: ShellRules| wall_per_span(b, thickness, symmetric, rims_wider, rules);
+        touching_walls(b, by(ShellRules::Usual), || by(ShellRules::TouchingWalls))
     };
     // A flat sheet tens of metres wide can be refused for the fit of its own trims, or get a wall
     // that is off, with no message (#34865): it is tried once more with them lifted onto its plane
@@ -1255,8 +1272,10 @@ pub(crate) fn thicken_walls(b: &Body, thickness: f64, symmetric: bool, every_wal
     let (r, h) = match (made, flat) {
         (Err(e @ KernelError::Internal(_)), _) | (Err(e), None) => return Err(e),
         (Err(e), _) if stopped() => return Err(e),
-        (Err(e), Some(want)) => exactly_lifted(b, thickness, symmetric, want)?.ok_or(e)?,
-        (Ok(made), Some(want)) if !has_volume(&made.0, want, WALL_KEPT)? => exactly_lifted(b, thickness, symmetric, want)?.unwrap_or(made),
+        (Err(e), Some(want)) => exactly_lifted(b, thickness, symmetric, rims_wider, want)?.ok_or(e)?,
+        (Ok(made), Some(want)) if !has_volume(&made.0, want, WALL_KEPT)? => {
+            exactly_lifted(b, thickness, symmetric, rims_wider, want)?.unwrap_or(made)
+        }
         (Ok(made), _) => made,
     };
     require_volume(&r)?;
@@ -1314,9 +1333,11 @@ fn measured(body: &Body) -> Result<Option<crate::BodyMeasure>> {
 }
 
 /// The flat sheet `b` thickened with its trims lifted onto its plane exactly, where that builds a
-/// body of the volume `want`; an error only for work that was stopped.
-fn exactly_lifted(b: &Body, thickness: f64, symmetric: bool, want: f64) -> Result<Option<(Body, Option<History>)>> {
-    match run("thicken", b, Some(thickness.abs()), |s| s.thicken_lifting_exactly(thickness, symmetric)) {
+/// body of the volume `want`; an error only for work that was stopped. `rims_wider` as [`Walls`]
+/// has it.
+fn exactly_lifted(b: &Body, thickness: f64, symmetric: bool, rims_wider: bool, want: f64) -> Result<Option<(Body, Option<History>)>> {
+    let exact = ThickenOptions { exact: true, rims_wider, ..ThickenOptions::default() };
+    match run("thicken", b, Some(thickness.abs()), |s| s.thicken_with(thickness, symmetric, exact)) {
         Ok(made) => Ok(has_volume(&made.0, want, WALL_LIFTED)?.then_some(made)),
         Err(e) if stopped() => Err(e),
         Err(_) => Ok(None),

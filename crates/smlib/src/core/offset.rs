@@ -259,18 +259,6 @@ pub(crate) fn thicken_by_joints(body: &Body, thickness: f64, symmetric: bool) ->
     Ok(w)
 }
 
-/// [`thicken`], or (`by_joints`) [`thicken_by_joints`], its offsets made by `rules`
-/// ([`solidcore_ops::offset::thicken_with`]).
-pub(crate) fn thicken_with(body: &Body, thickness: f64, symmetric: bool, by_joints: bool, rules: ShellRules) -> Result<Body> {
-    if !distance_ok(thickness) {
-        return Err(Error::Argument);
-    }
-    const CALL: &str = "smlib_thicken_with";
-    let w = working_copy(CALL, body)?;
-    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::thicken_with(&w, thickness, symmetric, by_joints, rules))?;
-    Ok(w)
-}
-
 /// Whether two faces of `body` touch at an end of an edge they meet sharply along
 /// ([`solidcore_ops::Body::faces_touch_at_edge_end`]).
 pub(crate) fn faces_touch_at_edge_end(body: &Body) -> Result<bool> {
@@ -294,6 +282,17 @@ pub(crate) fn thicken_lifting_exactly(body: &Body, thickness: f64, symmetric: bo
     const CALL: &str = "smlib_thicken_lifting_exactly";
     let w = working_copy(CALL, body)?;
     ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::thicken_lifting_exactly(&w, thickness, symmetric))?;
+    Ok(w)
+}
+
+/// [`thicken`] built as `options` say ([`solidcore_ops::offset::thicken_with`]).
+pub(crate) fn thicken_with(body: &Body, thickness: f64, symmetric: bool, options: solidcore_ops::offset::ThickenOptions) -> Result<Body> {
+    if !distance_ok(thickness) {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_thicken_with";
+    let w = working_copy(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::thicken_with(&w, thickness, symmetric, options))?;
     Ok(w)
 }
 

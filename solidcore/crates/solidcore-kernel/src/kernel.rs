@@ -1741,6 +1741,11 @@ pub struct Caches {
     /// [`Kernel::with_exact_plane_lift`] runs an operation again that was refused; elsewhere
     /// the lift is fitted, as before. A [`Cell`] as [`Self::refit_raising_trims`].
     pub(crate) exact_plane_lift: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#41439): whether the walls of a thickened sheet are
+    /// stitched ever wider also where only the sheet's own rim is open
+    /// ([`Kernel::with_rims_stitched_wider`]). A [`Cell`] as [`Self::refit_raising_trims`].
+    /// Crate-private: not a kernel option.
+    pub(crate) rims_stitched_wider: Cell<bool>,
     /// Not upstream (tangency-labs/solidcraft#21194): whether a boolean works at a finer zone
     /// where a cylinder is sunk a hair into a flat face. Set by
     /// [`Kernel::set_sunk_cylinders_apart`]. A [`Cell`] as [`Self::refit_raising_trims`].
@@ -1845,6 +1850,7 @@ impl Default for Caches {
             refit_loose_trims: Cell::new(false),
             trims_meet_at_vertex: false,
             exact_plane_lift: Cell::new(false),
+            rims_stitched_wider: Cell::new(false),
             sunk_cylinders_apart: Cell::new(false),
             cover_across_sweeps: Cell::new(false),
             cover_spline_by_analytic: Cell::new(false),
@@ -1878,6 +1884,7 @@ impl Caches {
             refit_loose_trims: Cell::new(self.refit_loose_trims.get()),
             trims_meet_at_vertex: self.trims_meet_at_vertex,
             exact_plane_lift: Cell::new(self.exact_plane_lift.get()),
+            rims_stitched_wider: Cell::new(self.rims_stitched_wider.get()),
             sunk_cylinders_apart: Cell::new(self.sunk_cylinders_apart.get()),
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
             cover_spline_by_analytic: Cell::new(self.cover_spline_by_analytic.get()),
@@ -5159,6 +5166,7 @@ impl Kernel {
                 // (and trims meet at a vertex as the caller's do)
                 trims_meet_at_vertex: k.caches.trims_meet_at_vertex,
                 exact_plane_lift: Cell::new(k.caches.exact_plane_lift.get()),
+                rims_stitched_wider: Cell::new(k.caches.rims_stitched_wider.get()),
                 sunk_cylinders_apart: Cell::new(k.caches.sunk_cylinders_apart.get()),
                 close_trim_proofs_at_largest_gap: Cell::new(
                     k.caches.close_trim_proofs_at_largest_gap.get(),
@@ -5511,6 +5519,22 @@ impl Kernel {
         let out = f(self);
         self.caches.exact_plane_lift.set(held);
         out
+    }
+
+    /// Runs `f` with the walls of a thickened sheet stitched ever wider also where only the
+    /// sheet's own rim is open, as before tangency-labs/solidcraft#41439. That can weld the
+    /// sheet's corners to each other, and the thicken is refused.
+    pub fn with_rims_stitched_wider<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let held = self.caches.rims_stitched_wider.replace(true);
+        let out = f(self);
+        self.caches.rims_stitched_wider.set(held);
+        out
+    }
+
+    /// Whether [`Self::with_rims_stitched_wider`] is running.
+    #[must_use]
+    pub fn stitches_rims_wider(&self) -> bool {
+        self.caches.rims_stitched_wider.get()
     }
 
     /// Whether [`Self::with_exact_plane_lift`] is running.

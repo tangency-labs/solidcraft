@@ -15409,6 +15409,8 @@ pub struct Raised {
     pub crosses_smooth_boundary: bool,
     /// Whether a round kept over the face alone would end in a ledge there.
     pub ledge: bool,
+    /// Whether a blend kept straight over the face can be wrong beside a hole in it.
+    pub not_straight: bool,
     /// Whether the entire contact line at the ledge level lies outside the face's outer boundary.
     pub wholly_past_ledge: bool,
     /// When `wholly_past_ledge` holds, whether the outer boundary ends along straight, sharp,
@@ -15583,6 +15585,7 @@ pub fn raised_ordered(
                 short: raised.short,
                 crosses_smooth_boundary: raised.crosses_smooth_boundary,
                 ledge: raised.ledge,
+                not_straight: raised.not_straight,
                 wholly_past_ledge: raised.wholly_past_ledge,
                 straight_ledge_edge: raised.straight_ledge_edge,
             })
@@ -15609,6 +15612,9 @@ pub struct CarriedLoop {
     pub outline: [[f64; 2]; 4],
     /// The slab's extent along the outward normal.
     pub depth: [f64; 2],
+    /// Whether a round kept straight over `faces` can be wrong beside a wall that stands at an angle
+    /// to them, as a leaning hole's does.
+    pub not_straight: bool,
 }
 
 /// Where a round of `body`'s edges at indices `edges` (through `order`), a closed loop round a
@@ -15658,6 +15664,7 @@ pub fn carried_loop_ordered(
             y: [y.x, y.y, y.z],
             outline: found.outline,
             depth: found.depth,
+            not_straight: found.not_straight,
         })))
     })?
 }
