@@ -34,6 +34,17 @@ fn obj_survives_mutation() {
 }
 
 #[test]
+fn meshes_read_as_forms_survive_mutation() {
+    let faces = |b: &[u8], path: &str| crate::form_mesh::read(b, path, 1.0, &[]).ok().map(|i| i.objects.iter().map(|o| o.cage.faces.len()).sum());
+    let obj = b"o Box\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0 0 1\nv 1 0 1\nv 1 1 1\nv 0 1 1\nf 1 4 3 2\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n";
+    assert_eq!(faces(obj, "a.obj"), Some(6));
+    survives("OBJ as Forms", &mutations(obj, true, 0xf0b), crate::blend::MAX_TOTAL_FACES, |b| faces(b, "a.obj"));
+    let stl = crate::stl_binary(&[cube()], "fuzz");
+    assert_eq!(faces(&stl, "a.stl"), Some(12));
+    survives("STL as Forms", &mutations(&stl, false, 0xf57), crate::blend::MAX_TOTAL_FACES, |b| faces(b, "a.stl"));
+}
+
+#[test]
 fn svg_survives_mutation() {
     let good = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="50mm" viewBox="0 0 100 50">
 <g transform="translate(10 5) rotate(15) scale(1.5)">

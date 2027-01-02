@@ -391,17 +391,51 @@ pub(crate) enum Prompt {
     Options(Ask),
 }
 
+impl Prompt {
+    fn form_tab(&self) -> Option<u64> {
+        match self {
+            Prompt::Mesh(ask) => ask.form_tab(),
+            Prompt::Options(_) => None,
+        }
+    }
+}
+
+/// The design shown was replaced in its tab: its questions about Forms go with it.
+pub(crate) fn forget_forms(app: &mut SolveApp) {
+    let shown = Some(app.docs.current_tab());
+    app.mesh_units.take_if(|ask| ask.form_tab() == shown);
+    app.import_options_waiting.retain(|prompt| prompt.form_tab() != shown);
+}
+
+/// Whether a file's import options or mesh unit are asked, or wait to be, in the design shown: a
+/// question about Forms counts in its own design only.
+pub(crate) fn asks_here(app: &SolveApp) -> bool {
+    let here = |tab: Option<u64>| tab.is_none_or(|tab| tab == app.docs.current_tab());
+    app.import_options.is_some()
+        || app.mesh_units.as_ref().is_some_and(|ask| here(ask.form_tab()))
+        || app.import_options_waiting.iter().any(|prompt| here(prompt.form_tab()))
+}
+
 pub(crate) fn enqueue(app: &mut SolveApp, prompt: Prompt) {
     app.import_options_waiting.push_back(prompt);
     next_prompt(app);
 }
 
-/// Show the next file only when neither dialog is active.
+/// Show the next file only when neither dialog is active. A question about Forms belongs to its
+/// design: while another is shown it waits behind that design's questions, and it goes with its
+/// design when that is closed.
 fn next_prompt(app: &mut SolveApp) {
+    let shown = app.docs.current_tab();
+    if let Some(ask) = app.mesh_units.take_if(|ask| ask.form_tab().is_some_and(|tab| tab != shown)) {
+        app.import_options_waiting.push_front(Prompt::Mesh(ask));
+    }
+    let docs = &app.docs;
+    app.import_options_waiting.retain(|prompt| prompt.form_tab().is_none_or(|tab| docs.tab_open(tab)));
     if app.import_options.is_some() || app.mesh_units.is_some() {
         return;
     }
-    match app.import_options_waiting.pop_front() {
+    let next = app.import_options_waiting.iter().position(|prompt| prompt.form_tab().is_none_or(|tab| tab == shown));
+    match next.and_then(|next| app.import_options_waiting.remove(next)) {
         Some(Prompt::Mesh(ask)) => app.mesh_units = Some(ask),
         Some(Prompt::Options(ask)) => app.import_options = Some(ask),
         None => {}

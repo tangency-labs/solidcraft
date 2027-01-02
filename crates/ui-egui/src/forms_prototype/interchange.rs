@@ -51,8 +51,33 @@ pub(crate) fn pick(app: &mut SolveApp, import: bool) {
         });
     }
 }
+/// The kinds of mesh file `form.mesh.import` opens as Forms.
+const MESH_EXTENSIONS: &[&str] = &["obj", "stl", "3mf"];
+
+pub(crate) fn pick_mesh(app: &mut SolveApp) {
+    if app.forms_prototype.interchange.is_some() || app.forms_prototype.pending.is_some() {
+        return;
+    }
+    app.pick_open_for(MESH_EXTENSIONS, |app, path| {
+        // An STL or OBJ states no unit: the unit prompt asks first and then starts the import.
+        if let Some(path) = path
+            && !crate::mesh_units::ask_form(app, &path)
+        {
+            start_mesh_import(app, path, None);
+        }
+    });
+}
+/// Open the mesh file at `path` as editable Forms, its coordinates in `units` (millimetres when
+/// `None`).
+pub(crate) fn start_mesh_import(app: &mut SolveApp, path: String, units: Option<&str>) {
+    let mut params = json!({"path":path});
+    if let Some(units) = units {
+        params["units"] = json!(units);
+    }
+    start_command(app, "form.mesh.import", params);
+}
 fn start(app: &mut SolveApp, import: bool, path: String) {
-    start_command(app, import, json!({"path":path}));
+    start_command(app, if import { "form.blend.import" } else { "form.blend.export" }, json!({"path":path}));
 }
 fn start_export(app: &mut SolveApp, path: String, surface: bool) {
     let mut params = json!({"path":path,"surface":surface});
@@ -71,10 +96,12 @@ fn start_export(app: &mut SolveApp, path: String, surface: bool) {
             }
         }
     }
-    start_command(app, false, params);
+    start_command(app, "form.blend.export", params);
 }
-fn start_command(app: &mut SolveApp, import: bool, params: serde_json::Value) {
-    let id = if import { "form.blend.import" } else { "form.blend.export" };
+/// Run the interchange command `id` off the event thread: an import is prepared on a copy of the
+/// session and accepted when it is done, an export runs there.
+fn start_command(app: &mut SolveApp, id: &'static str, params: serde_json::Value) {
+    let import = id != "form.blend.export";
     #[cfg(not(target_arch = "wasm32"))]
     {
         // Closing the editor drops the receiver while its import or export may
@@ -114,9 +141,23 @@ fn complete(app: &mut SolveApp, id: &str, result: Result<serde_json::Value, Stri
         .filter(|s| !s.is_empty());
     let success = result.is_ok();
     let _ = app.command_completed(id, result);
-    if success && let Some(warning) = warning {
-        app.set_status(warning, true);
+    if !success {
+        return;
     }
+    let triangles = (id == "form.mesh.import" && only_triangles(app)).then(|| tr!(app, "forms.prototype.mesh_only_triangles").to_owned());
+    match (warning, triangles) {
+        (Some(warning), Some(triangles)) => app.set_status(format!("{warning}\n{triangles}"), true),
+        (Some(warning), None) => app.set_status(warning, true),
+        (None, Some(triangles)) => app.set_status(triangles, false),
+        (None, None) => {}
+    }
+}
+/// Every face of the imported Forms has three corners: tools that need four-sided faces refuse them.
+fn only_triangles(app: &SolveApp) -> bool {
+    app.session
+        .forms_prototype
+        .as_ref()
+        .is_some_and(|f| f.cage.faces.iter().chain(f.parts.values().flat_map(|p| p.definition.cage.faces.iter())).all(|face| face.len() == 3))
 }
 pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(pending) = &app.forms_prototype.interchange else {
@@ -155,13 +196,19 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         egui::Label::new(if evaluated { tr!(app, "forms.prototype.blend_surface_help") } else { tr!(app, "forms.prototype.blend_cage_help") }).wrap(),
     );
     ui.horizontal_wrapped(|ui| {
-        for (import, key, handle) in
-            [(true, "forms.prototype.blend_import", "forms_blend_import"), (false, "forms.prototype.blend_export", "forms_blend_export")]
-        {
+        for (id, key, handle) in [
+            ("form.blend.import", "forms.prototype.blend_import", "forms_blend_import"),
+            ("form.mesh.import", "forms.prototype.mesh_import", "forms_mesh_import"),
+            ("form.blend.export", "forms.prototype.blend_export", "forms_blend_export"),
+        ] {
             let r = crate::ui_kit::button(ui, app.tr_by_id(key), crate::ui_kit::Button::Normal);
             crate::scenario::publish_handle(handle, r.rect.center());
             if r.clicked() {
-                pick(app, import);
+                if id == "form.mesh.import" {
+                    pick_mesh(app);
+                } else {
+                    pick(app, id == "form.blend.import");
+                }
             }
         }
     });
@@ -182,8 +229,8 @@ mod tests {
         let mut app = SolveApp::new(Default::default(), Default::default());
         let permit = worker_permit().unwrap();
         *app.forms_prototype = Default::default();
-        for import in [false, true] {
-            start_command(&mut app, import, json!({"path":"unused.blend"}));
+        for id in ["form.blend.export", "form.blend.import", "form.mesh.import"] {
+            start_command(&mut app, id, json!({"path":"unused.blend"}));
             assert!(app.forms_prototype.interchange.is_none());
             assert_eq!(app.status.as_ref().unwrap().0, tr!(app, "forms.prototype.command_worker_busy"));
         }
@@ -249,6 +296,62 @@ mod tests {
             }
         }
         std::fs::remove_file(source).unwrap();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_mesh_picker_offers_obj_stl_and_3mf_and_stages_the_picked_mesh_through_the_worker() {
+        let folder = std::env::temp_dir().join(format!(
+            "solidcraft-form-mesh-ui-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&folder).unwrap();
+        let source = folder.join("picked.obj");
+        std::fs::write(
+            &source,
+            "o Picked box\nv 0 0 0\nv 6 0 0\nv 6 6 0\nv 0 6 0\nv 0 0 6\nv 6 0 6\nv 6 6 6\nv 0 6 6\n\
+             f 1 4 3 2\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n",
+        )
+        .unwrap();
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        // Cancelling the picker leaves everything as it was.
+        app.services.pick_open = Some(Box::new(|groups| {
+            assert_eq!(crate::OpenFilter::every(groups), ["obj", "stl", "3mf"]);
+            Box::pin(std::future::ready(None))
+        }));
+        app.start("form.mesh.import");
+        assert!(app.file_picker_busy());
+        crate::file_picker::tick(&mut app, &egui::Context::default());
+        assert!(app.forms_prototype.interchange.is_none());
+        assert!(app.session.forms_prototype.is_none());
+        // A picked file runs on the worker and opens as a Form once it is done.
+        let path = source.to_string_lossy().into_owned();
+        app.services.pick_open = Some(Box::new(move |groups| {
+            assert_eq!(crate::OpenFilter::every(groups), ["obj", "stl", "3mf"]);
+            Box::pin(std::future::ready(Some(path.clone())))
+        }));
+        app.start("form.mesh.import");
+        crate::file_picker::tick(&mut app, &egui::Context::default());
+        // An OBJ states no unit: the unit prompt holds it, for Forms and without Move to origin.
+        let held = app.mesh_units.take().expect("an OBJ asks for its unit");
+        assert!(held.form && !held.insert && app.forms_prototype.interchange.is_none());
+        start_mesh_import(&mut app, held.path, Some("cm"));
+        let pending = app.forms_prototype.interchange.take().expect("the picked mesh must start the worker");
+        let result = pending.done.recv().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(result).unwrap();
+        app.forms_prototype.interchange = Some(Pending { done: rx });
+        tick(&mut app, &egui::Context::default());
+        let form = app.session.forms_prototype.as_ref().expect("the mesh opens as a Form");
+        assert_eq!(form.imported.as_ref().unwrap().object, "Picked box");
+        assert_eq!(form.cage.faces.len(), 6);
+        assert!(form.cage.faces.iter().all(|f| f.len() == 4));
+        // Read in centimetres: the 6-unit box is 60 mm across.
+        let xs = form.cage.points.iter().map(|p| p.x);
+        let width = xs.clone().fold(f64::MIN, f64::max) - xs.fold(f64::MAX, f64::min);
+        assert!((width - 60.0).abs() < 1e-9, "{:?}", form.cage.points);
+        assert!(app.session.doc.features.is_empty());
+        std::fs::remove_dir_all(folder).unwrap();
     }
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

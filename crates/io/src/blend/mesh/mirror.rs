@@ -20,7 +20,8 @@ fn vector([x, y, z]: [f64; 3]) -> Vec3 {
     Vec3::new(x, y, z)
 }
 
-fn compact(mut cage: Cage) -> Result<Cage> {
+/// `cage` with only the points its faces use, renumbered in their order (creases follow).
+pub(crate) fn compact(mut cage: Cage) -> Result<Cage> {
     let used: BTreeSet<_> = cage.faces.iter().flatten().copied().collect();
     let mut ids = BTreeMap::new();
     let mut points = Vec::new();

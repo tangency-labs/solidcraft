@@ -5,6 +5,7 @@ use solidcraft_feature_forms::{Cage, EdgeCrease, MAX_FACES, MAX_POINTS, VertexCr
 use solidcraft_kernel::api::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
 mod mirror;
+pub(crate) use mirror::compact;
 mod shapes;
 
 #[derive(Clone, Copy)]
@@ -430,7 +431,7 @@ pub(super) fn read(f: &File<'_>) -> Result<Import> {
             Ok(object) => {
                 total_points += object.cage.points.len();
                 total_faces += object.cage.faces.len();
-                if total_points > 200_000 || total_faces > 150_000 {
+                if total_points > super::MAX_TOTAL_POINTS || total_faces > super::MAX_TOTAL_FACES {
                     return Err(bad("total imported control-cage budget exceeded"));
                 }
                 out.objects.push(object)

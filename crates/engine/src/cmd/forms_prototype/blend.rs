@@ -10,8 +10,11 @@ fn error(e: impl ToString) -> EngineError {
     EngineError::Other(e.to_string())
 }
 fn path(path: &str) -> Result<()> {
+    bounded(path, "choose a bounded Blender file path")
+}
+pub(super) fn bounded(path: &str, message: &str) -> Result<()> {
     if path.trim().is_empty() || path.len() > 4096 || path.contains('\0') {
-        return Err(error("choose a bounded Blender file path"));
+        return Err(error(message));
     }
     Ok(())
 }
@@ -61,6 +64,20 @@ fn definition(object: &Object, file: &str) -> Definition {
 pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let args: params::BlendImport = parse(p)?;
     path(&args.path)?;
+    stage(s, args.path, &args.objects, solidcraft_io::blend::MAX_BLEND_BYTES, "no supported quad control cages", |bytes| {
+        solidcraft_io::blend::read(bytes).map_err(error)
+    })
+}
+/// Open the cages `read` finds in the file at `path` as Forms staged in the editor, the ones
+/// named in `names` or all of them. `none` leads the refusal when the file has no cage.
+pub(super) fn stage(
+    s: &mut Session,
+    path: String,
+    names: &[String],
+    max_bytes: usize,
+    none: &str,
+    read: impl FnOnce(&[u8]) -> Result<Import>,
+) -> Result<Value> {
     if s.active_sketch.is_some() {
         return Err(error("finish the sketch before importing Forms"));
     }
@@ -70,23 +87,31 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(error("finish or cancel the current Form and staged objects before importing"));
     }
-    if args.objects.len() > 16 || args.objects.iter().any(|n| n.is_empty() || n.len() > 256) {
+    if names.len() > 16 || names.iter().any(|n| n.is_empty() || n.len() > 256) {
         return Err(error("select at most 16 bounded object names"));
     }
-    let bytes = solidcraft_io::vfs::read(&args.path, solidcraft_io::blend::MAX_BLEND_BYTES).map_err(error)?;
-    let Import { mut objects, rejected } = solidcraft_io::blend::read(&bytes).map_err(error)?;
-    if !args.objects.is_empty() {
-        let names: BTreeSet<_> = args.objects.iter().collect();
-        if names.len() != args.objects.len() || names.iter().any(|n| objects.iter().filter(|o| &o.name == *n).count() != 1) {
-            return Err(error("each selected object must identify one supported mesh"));
-        }
-        objects.retain(|o| names.contains(&o.name));
-    }
+    let bytes = solidcraft_io::vfs::read(&path, max_bytes).map_err(error)?;
+    let Import { mut objects, rejected } = read(&bytes)?;
     if objects.is_empty() {
-        return Err(error(format!("no supported quad control cages: {}", rejected.join("; "))));
+        return Err(error(format!("{none}: {}", rejected.join("; "))));
     }
-    let definitions = objects.iter().map(|o| (o.name.clone(), definition(o, &args.path), o.levels)).collect();
+    if !names.is_empty() {
+        let wanted: BTreeSet<_> = names.iter().collect();
+        if wanted.len() != names.len() || wanted.iter().any(|n| objects.iter().filter(|o| &o.name == *n).count() != 1) {
+            let why = if rejected.is_empty() { String::new() } else { format!(": {}", rejected.join("; ")) };
+            return Err(error(format!("each selected object must identify one supported mesh{why}")));
+        }
+        objects.retain(|o| wanted.contains(&o.name));
+    }
+    if objects.len() > 16 {
+        return Err(error(format!("the file has {} meshes; name up to 16 of them in `objects`", objects.len())));
+    }
+    let definitions = objects.iter().map(|o| (o.name.clone(), definition(o, &path), o.levels)).collect();
     let mut next = crate::forms_prototype::Form::from_import(definitions)?;
+    // The first Form opens in the editor, at a level its preview can show.
+    if let Some(first) = objects.first_mut() {
+        first.levels = next.levels;
+    }
     next.authoring_component = s.active_component;
     next.authoring_path = s.active_occurrence_path.clone();
     if let Some(current) = &mut s.forms_prototype {
@@ -94,8 +119,7 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         s.forms_prototype = Some(Box::new(next));
     }
-    serde_json::to_value(params::BlendReply { path: args.path, objects: summaries(&objects), rejected, active: true, bytes: None, surface: None })
-        .map_err(error)
+    serde_json::to_value(params::BlendReply { path, objects: summaries(&objects), rejected, active: true, bytes: None, surface: None }).map_err(error)
 }
 fn object(name: String, definition: &Definition, levels: usize) -> Result<Object> {
     if definition.profile.is_some() {

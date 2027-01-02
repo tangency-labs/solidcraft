@@ -177,6 +177,7 @@ pub const SECTIONS: &[Section] = &[
             "form.edit_face",
             "form.refined_weld",
             "form.blend.import",
+            "form.mesh.import",
             "form.blend.export",
         ],
     },

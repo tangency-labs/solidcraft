@@ -40,6 +40,21 @@ pub struct BlendImport {
     #[serde(default)]
     pub objects: Vec<String>,
 }
+/// The keys `form.mesh.import` reads.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MeshImport {
+    /// The mesh file: `.obj`, `.stl` or `.3mf` (any case).
+    pub path: String,
+    /// Exact names of the meshes to open (OBJ objects or groups, 3MF build items); default all,
+    /// at most 16.
+    #[serde(default)]
+    pub objects: Vec<String>,
+    /// For an STL or OBJ file: the unit its coordinates are in, `mm`, `cm`, `m`, `in` or `ft`, in
+    /// any case. Default: mm. A 3MF file states its own, and is refused `units`.
+    #[serde(default, deserialize_with = "super::insert_mesh::units_key")]
+    pub units: Option<super::insert_mesh::MeshUnits>,
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BlendExport {

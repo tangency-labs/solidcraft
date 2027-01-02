@@ -1,0 +1,50 @@
+{
+  "en": {
+    "cmd.form.mesh.import": "Import Mesh as Form",
+    "forms.prototype.mesh_import": "Import mesh…",
+    "help.form.mesh.import": "Open the faces of an OBJ, STL or 3MF mesh as an editable Form cage. Use an OBJ with four-sided faces where you can: STL and 3MF hold only triangles, which smooth unevenly and which Insert Edge, Weld, Match boundary and Thicken do not take.",
+    "forms.prototype.mesh_only_triangles": "This mesh has only triangles. It smooths unevenly, and tools that need four-sided faces will refuse it."
+  },
+  "de": {
+    "cmd.form.mesh.import": "Netz als Form importieren",
+    "forms.prototype.mesh_import": "Netz importieren…",
+    "help.form.mesh.import": "Die Flächen eines OBJ-, STL- oder 3MF-Netzes als bearbeitbaren Formkäfig öffnen. Wo möglich ein OBJ mit viereckigen Flächen verwenden: STL und 3MF enthalten nur Dreiecke, die ungleichmäßig glätten und die Kante einfügen, Verschweißen, Rand anpassen und Aufdicken nicht annehmen.",
+    "forms.prototype.mesh_only_triangles": "Dieses Netz hat nur Dreiecke. Es glättet ungleichmäßig, und Werkzeuge, die viereckige Flächen brauchen, lehnen es ab."
+  },
+  "ar": {
+    "cmd.form.mesh.import": "استيراد شبكة كشكل حر",
+    "forms.prototype.mesh_import": "استيراد شبكة…",
+    "help.form.mesh.import": "افتح أوجه شبكة OBJ أو STL أو 3MF كقفص شكل حر قابل للتحرير. استخدم ملف OBJ بأوجه رباعية حيثما أمكن: لا تحوي STL و3MF إلا مثلثات، وهي تُنعَّم بشكل غير متساوٍ ولا تقبلها أدوات إدراج حافة ودمج ومطابقة الحدود وزيادة السماكة.",
+    "forms.prototype.mesh_only_triangles": "هذه الشبكة مثلثات فقط. تُنعَّم بشكل غير متساوٍ، وسترفضها الأدوات التي تحتاج إلى أوجه رباعية."
+  },
+  "he": {
+    "cmd.form.mesh.import": "ייבוא רשת כצורה חופשית",
+    "forms.prototype.mesh_import": "ייבוא רשת…",
+    "help.form.mesh.import": "פתיחת הפאות של רשת OBJ‏, STL או 3MF ככלוב צורה חופשית הניתן לעריכה. עדיף OBJ עם פאות מרובעות: STL ו־3MF מכילים רק משולשים, שמוחלקים באופן לא אחיד ושהכלים הוספת קצה, איחוי, התאמת גבול ועיבוי אינם מקבלים.",
+    "forms.prototype.mesh_only_triangles": "לרשת הזו יש רק משולשים. היא מוחלקת באופן לא אחיד, וכלים שצריכים פאות מרובעות ידחו אותה."
+  },
+  "ja": {
+    "cmd.form.mesh.import": "メッシュをフォームとして読み込む",
+    "forms.prototype.mesh_import": "メッシュを読み込む…",
+    "help.form.mesh.import": "OBJ、STL、3MF メッシュの面を編集可能なフォームケージとして開きます。できれば四角形の面を持つ OBJ を使ってください。STL と 3MF は三角形のみで、滑らかさが不均一になり、エッジを挿入・結合・境界を一致させる・厚み付けでは使えません。",
+    "forms.prototype.mesh_only_triangles": "このメッシュは三角形のみです。滑らかさが不均一になり、四角形の面が必要なツールでは使えません。"
+  },
+  "zh": {
+    "cmd.form.mesh.import": "将网格导入为造型",
+    "forms.prototype.mesh_import": "导入网格…",
+    "help.form.mesh.import": "将 OBJ、STL 或 3MF 网格的面打开为可编辑的造型控制笼。尽量使用四边形面的 OBJ：STL 和 3MF 只有三角形，平滑不均匀，且插入边、焊接、匹配边界和加厚不接受它们。",
+    "forms.prototype.mesh_only_triangles": "此网格只有三角形。它平滑不均匀，需要四边形面的工具会拒绝它。"
+  },
+  "ko": {
+    "cmd.form.mesh.import": "메시를 자유형 형상으로 가져오기",
+    "forms.prototype.mesh_import": "메시 가져오기…",
+    "help.form.mesh.import": "OBJ, STL 또는 3MF 메시의 면을 편집 가능한 자유형 케이지로 엽니다. 가능하면 사각형 면의 OBJ를 사용하세요. STL과 3MF에는 삼각형만 있어 고르지 않게 매끄러워지며, 모서리 삽입, 접합, 경계 맞추기, 두께 주기에서 사용할 수 없습니다.",
+    "forms.prototype.mesh_only_triangles": "이 메시에는 삼각형만 있습니다. 고르지 않게 매끄러워지며, 사각형 면이 필요한 도구는 이를 거부합니다."
+  },
+  "vi": {
+    "cmd.form.mesh.import": "Nhập lưới thành hình tự do",
+    "forms.prototype.mesh_import": "Nhập lưới…",
+    "help.form.mesh.import": "Mở các mặt của lưới OBJ, STL hoặc 3MF dưới dạng lưới điều khiển hình tự do chỉnh sửa được. Nên dùng OBJ có mặt bốn cạnh: STL và 3MF chỉ chứa tam giác, làm mịn không đều và Chèn cạnh, Hàn hình, Khớp biên, Tạo độ dày cho mặt cong không nhận chúng.",
+    "forms.prototype.mesh_only_triangles": "Lưới này chỉ có tam giác. Nó làm mịn không đều, và các công cụ cần mặt bốn cạnh sẽ từ chối nó."
+  }
+}

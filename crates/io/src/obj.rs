@@ -201,13 +201,19 @@ fn library_colors(bytes: &[u8], colors: &mut std::collections::HashMap<String, [
 /// Meshes of an OBJ file and what could not be read. `load` reads the material libraries it names,
 /// by their file names.
 pub fn read_obj(bytes: &[u8], default_name: &str, load: crate::Loader<'_>) -> Result<(Vec<MeshObject>, Vec<String>)> {
+    read_obj_faces(bytes, default_name, Some(load))
+}
+
+/// [`read_obj`]; without `load` each object keeps its faces as the file has them
+/// ([`MeshObject::polygons`]) instead of its colour, for a Form.
+pub(crate) fn read_obj_faces(bytes: &[u8], default_name: &str, load: Option<crate::Loader<'_>>) -> Result<(Vec<MeshObject>, Vec<String>)> {
     // A byte order mark, as Windows editors write, is no part of the first line: left on, that line
     // is not read, and when it is a vertex every face names the wrong corners.
     let text = String::from_utf8_lossy(crate::without_byte_order_mark(bytes));
     let mut verts: Vec<Vec3> = Vec::new();
-    // Objects: name, polygons as vertex indices into `verts`, and the fan diagonals
-    // (file-vertex pairs) their splits add inside a face.
-    let mut objects: Vec<(String, Vec<Face>, Vec<[u32; 2]>)> = vec![(default_name.to_string(), Vec::new(), Vec::new())];
+    // Objects: name, polygons as vertex indices into `verts`, the fan diagonals (file-vertex
+    // pairs) their splits add inside a face, and the faces' corners for a Form.
+    let mut objects: Vec<(String, Vec<Face>, Vec<[u32; 2]>, Vec<Vec<u32>>)> = vec![(default_name.to_string(), Vec::new(), Vec::new(), Vec::new())];
     let mut warnings: Vec<String> = Vec::new();
     let mut bad_lines = 0usize;
     // Elements that are not faces: polylines, points, and free-form curves and surfaces.
@@ -286,8 +292,8 @@ pub fn read_obj(bytes: &[u8], default_name: &str, load: crate::Loader<'_>) -> Re
                 named_by_o |= is_o;
                 match objects.last_mut() {
                     // An empty object takes the name instead of starting another.
-                    Some((n, tris, _)) if tris.is_empty() => *n = name,
-                    _ => objects.push((name, Vec::new(), Vec::new())),
+                    Some((n, tris, _, _)) if tris.is_empty() => *n = name,
+                    _ => objects.push((name, Vec::new(), Vec::new(), Vec::new())),
                 }
             }
             Some("f") => {
@@ -309,7 +315,10 @@ pub fn read_obj(bytes: &[u8], default_name: &str, load: crate::Loader<'_>) -> Re
                             return Err(IoError::Invalid(format!("OBJ with more than {MAX_TRIANGLES} triangles")));
                         }
                         materials.use_on(objects.len() - 1);
-                        if let Some((_, tris, diags)) = objects.last_mut() {
+                        if let Some((_, tris, diags, faces)) = objects.last_mut() {
+                            if load.is_none() {
+                                faces.push(p.iter().map(|c| c.vertex).collect());
+                            }
                             let split = if p.len() > 3 {
                                 let corners: Vec<Vec3> = p.iter().filter_map(|c| verts.get(c.vertex as usize).copied()).collect();
                                 beyond_a_fan(&corners)
@@ -374,7 +383,7 @@ pub fn read_obj(bytes: &[u8], default_name: &str, load: crate::Loader<'_>) -> Re
         }
     }
     let mut out = Vec::new();
-    for (place, (name, tris, diags)) in objects.into_iter().enumerate() {
+    for (place, (name, tris, diags, faces)) in objects.into_iter().enumerate() {
         if tris.is_empty() {
             continue;
         }
@@ -396,6 +405,11 @@ pub fn read_obj(bytes: &[u8], default_name: &str, load: crate::Loader<'_>) -> Re
         // Every face corner is a triangle corner, so the diagonals' vertices are all in
         // `map`; give them the object's own indices like the triangles.
         let fan_diagonals: Vec<[u32; 2]> = diags.iter().filter_map(|&[a, b]| Some([*map.get(&a)?, *map.get(&b)?])).collect();
+        // So are the faces' corners, renumbered in place.
+        let mut polygons = faces;
+        for v in polygons.iter_mut().flatten() {
+            *v = *map.get(v).ok_or_else(|| IoError::Invalid("OBJ face corner outside its triangles".into()))?;
+        }
         let mesh = solidcraft_geom::Mesh { positions, triangles, ..Default::default() };
         let annotated = tris.iter().any(|f| f.smoothing != 0 || f.corners.iter().any(|c| c.normal.is_some()));
         let mut corner_normals = Vec::new();
@@ -410,7 +424,8 @@ pub fn read_obj(bytes: &[u8], default_name: &str, load: crate::Loader<'_>) -> Re
                 }
             }
         }
-        let object = MeshObject { name, positions: mesh.positions, triangles: mesh.triangles, corner_normals, fan_diagonals, ..Default::default() };
+        let object =
+            MeshObject { name, positions: mesh.positions, triangles: mesh.triangles, corner_normals, fan_diagonals, polygons, ..Default::default() };
         out.push((place, object));
     }
     if out.is_empty() {
@@ -423,7 +438,9 @@ pub fn read_obj(bytes: &[u8], default_name: &str, load: crate::Loader<'_>) -> Re
             "OBJ has no faces".into()
         }));
     }
-    materials.color(&mut out, load, &mut warnings);
+    if let Some(load) = load {
+        materials.color(&mut out, load, &mut warnings);
+    }
     Ok((out.into_iter().map(|(_, object)| object).collect(), warnings))
 }
 
