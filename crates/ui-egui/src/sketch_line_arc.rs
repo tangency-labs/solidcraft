@@ -10,7 +10,8 @@
 //! it. Coming back onto the point drops that choice. Until the pointer has been on the point (a
 //! click snapped to the grid lands beside it, and the palette is far off), the start follows the
 //! pointer instead. `sketch.line.segment_kind` and the Sketch Palette's Draw row switch between
-//! arcs and lines, until switched again or the chain ends.
+//! arcs and lines, until switched again or the chain ends. A deliberate pen shake, where its own
+//! option is on, does the same as the Draw row, and works without that row too.
 
 use cad_geom::arc_start::ArcStart;
 use cad_values::Vec2;
@@ -35,6 +36,105 @@ const ON_POINT: f32 = 8.0;
 const AWAY: f32 = 20.0;
 /// How far a resting pointer may drift, as a hand does (screen points).
 const STILL: f32 = 2.0;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PenWiggle {
+    pub(crate) switched: bool,
+    contact: Option<i64>,
+    motion: solidcraft_pen_input::Wiggle,
+    /// A pen hovering between taps: placing points by tapping, the shake comes in the air.
+    hover: solidcraft_pen_input::Wiggle,
+}
+
+impl PenWiggle {
+    pub(crate) fn switches(&mut self, e: &crate::input_sources::PointerEvent) -> usize {
+        use crate::input_sources::{Phase, Source};
+        if e.source != Source::Pen {
+            return 0;
+        }
+        if e.phase == Phase::Down {
+            // egui can paint another pass with the same platform frame.
+            if self.contact == Some(e.id) && self.motion.latest_time().is_some_and(|last| e.sample.time <= last) {
+                return 0;
+            }
+            *self = Self::default();
+            self.contact = (e.on_canvas && e.buttons == 1 && e.button == Some(0)).then_some(e.id);
+            // A press starts contact at its own sample; earlier history can be hovering.
+            if self.contact.is_some() {
+                self.motion.sample(e.sample.pos, e.sample.time);
+            }
+            return 0;
+        }
+        if self.contact.is_none() {
+            if e.phase != Phase::Move || e.buttons != 0 || !e.on_canvas {
+                self.hover = Default::default();
+                return 0;
+            }
+            return e.coalesced.iter().chain(std::iter::once(&e.sample)).filter(|s| self.hover.sample(s.pos, s.time)).count();
+        }
+        if self.contact != Some(e.id) {
+            return 0;
+        }
+        let lift = e.phase == Phase::Up && e.buttons == 0;
+        if !e.on_canvas || (e.buttons != 1 && !lift) || matches!(e.phase, Phase::Cancel | Phase::Leave) {
+            let switched = self.switched;
+            *self = Self { switched, ..Self::default() };
+            return 0;
+        }
+        let mut detected = 0;
+        // Predicted positions never count as travel. Duplicate coalesced timestamps count once.
+        for s in e.coalesced.iter().chain(std::iter::once(&e.sample)) {
+            detected += usize::from(self.motion.sample(s.pos, s.time));
+        }
+        if lift {
+            let switched = self.switched;
+            *self = Self { switched, ..Self::default() };
+        }
+        detected
+    }
+
+    #[cfg(test)]
+    pub(crate) fn event(&mut self, e: &crate::input_sources::PointerEvent) -> bool {
+        self.switches(e) > 0
+    }
+}
+
+/// Whether the pen now moving is still finishing the shake that switched the chain.
+fn finishing_shake(app: &SolveApp) -> bool {
+    let wiggle = &app.viewport.pen_line_wiggle;
+    app.pointers.frame().events.iter().any(|e| e.source == crate::input_sources::Source::Pen) && (wiggle.motion.settling() || wiggle.hover.settling())
+}
+
+/// Read the reported pen samples while the viewport owns a pen stroke, or while the pen hovers
+/// between taps. A shake is the Draw row's switch where that row is offered, and the hold trigger's
+/// otherwise, without needing the mouse hover preference.
+pub(crate) fn follow_pen(app: &mut SolveApp, replay: &[crate::input_sources::PointerEvent]) {
+    if !app.tool.as_ref().is_some_and(can_switch) || app.dialog.is_some() || crate::dim_view::editing() {
+        let switched = app.viewport.pen_line_wiggle.switched;
+        app.viewport.pen_line_wiggle = PenWiggle { switched, ..PenWiggle::default() };
+        return;
+    }
+    let mut detected = 0;
+    for e in replay.iter().chain(&app.pointers.frame().events) {
+        detected += app.viewport.pen_line_wiggle.switches(e);
+    }
+    for _ in 0..detected {
+        if can_choose_next(app) {
+            choose_next(app, None);
+        } else {
+            switch(app);
+        }
+        // Nothing was pressed, so the label by the pen says that it is lines again.
+        if let Some(t) = app.tool.as_mut() {
+            t.chain.back_to_lines = t.cmd == LINE;
+        }
+        app.viewport.pen_line_wiggle.switched = true;
+    }
+    // A small shake stays inside the hold slop, and a pause after it must not end the stroke.
+    if detected > 0 {
+        crate::select_other::forget_hold(app);
+    }
+}
 
 /// Where a Line tool's chain has got to.
 #[derive(Clone, Debug, Default)]
@@ -195,8 +295,14 @@ pub fn in_arc_mode(t: &Tool) -> bool {
     t.cmd == TANGENT_ARC && t.chain.curve.is_some()
 }
 
+/// Whether the one-segment pen stroke may draw with this tool: lines, and with the pen shake on the
+/// chain's arcs too. With it off, a press on the last point drags an arc out ([`start_drag`]).
+pub(crate) fn takes_pen_stroke(app: &SolveApp, t: &Tool) -> bool {
+    t.cmd == LINE || (app.preferences.line_pen_shake_tangent_arc && in_arc_mode(t))
+}
+
 /// Whether the tool has a chain to switch: a segment drawn, and nothing typed for the next one.
-fn can_switch(t: &Tool) -> bool {
+pub(crate) fn can_switch(t: &Tool) -> bool {
     (t.cmd == LINE || in_arc_mode(t)) && t.chain.curve.is_some() && t.pts.len() == 1 && !t.dims.iter().any(|b| b.locked)
 }
 
@@ -387,6 +493,8 @@ pub fn follow_direction(app: &mut SolveApp, proj: &Proj, p: Pos2) {
     let start = || start_toward(app, proj, p).unwrap_or_default();
     let leaving = match before {
         _ if !by_direction => Leaving::default(),
+        // The last swings of a shake go over the point and off it, and say nothing about the arc.
+        _ if finishing_shake(app) => Leaving::Following(start()),
         Leaving::OnPoint if on => before,
         // The view took the point away: `seen` keeps the old view, so the next move is no way off.
         Leaving::OnPoint if still => return,
@@ -488,19 +596,24 @@ pub fn start_drag(app: &mut SolveApp, proj: &Proj, press: Pos2) -> bool {
     if lines {
         switch(app);
     }
-    let by_direction = app.preferences.line_arc_by_direction;
     if let Some(t) = app.tool.as_mut() {
         t.chain.drag = Some(ArcDrag { from: press, lines });
         t.chain.back_to_lines = false;
-        if by_direction {
-            // The press was on the point, so the drag leaves from it.
-            t.chain.leaving = Leaving::OnPoint;
-            t.chain.seen = Some(Seen::new(proj, press));
-        }
     }
-    let hint = if by_direction { tr!(app, "ui.line_arc_direction_hint") } else { tr!(app, "ui.line_arc_drag_hint") };
+    leave_from_press(app, proj, press);
+    let hint = if app.preferences.line_arc_by_direction { tr!(app, "ui.line_arc_direction_hint") } else { tr!(app, "ui.line_arc_drag_hint") };
     app.set_tool_hint(hint.to_string());
     true
+}
+
+/// The press at `press` was on the chain's last point, so an arc by direction leaves from it.
+pub(crate) fn leave_from_press(app: &mut SolveApp, proj: &Proj, press: Pos2) {
+    if app.preferences.line_arc_by_direction
+        && let Some(t) = app.tool.as_mut().filter(|t| in_arc_mode(t))
+    {
+        t.chain.leaving = Leaving::OnPoint;
+        t.chain.seen = Some(Seen::new(proj, press));
+    }
 }
 
 /// Whether a press on the last point is being dragged into an arc.

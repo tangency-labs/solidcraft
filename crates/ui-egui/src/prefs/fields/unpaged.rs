@@ -139,6 +139,11 @@ macro_rules! unpaged_preferences {
             /// while it runs and kept for the next time; no Preferences page shows or resets it. Off
             /// (the default): every arc of the chain is tangent, as before.
             line_arc_by_direction: bool = false;
+            /// In the Line tool, a quick back-and-forth pen shake, mid-stroke or in the air between taps,
+            /// switches the segment to a tangent arc, and another shake back to a line. A mode of the Line
+            /// tool, set in the Sketch Palette's Feature Options while it runs with a pen and kept; no
+            /// Preferences page shows or resets it. Off, as it starts: the stroke places a line.
+            line_pen_shake_tangent_arc: bool = false;
             /// My Library: the folder new libraries are saved to, listed right after the built-in library.
             /// Empty where there is no data folder (the browser): then there is no My Library.
             my_library_folder: String = solidcraft_engine::recovery::data_dir().map(|d| d.join("libraries").to_string_lossy().into_owned()).unwrap_or_default();

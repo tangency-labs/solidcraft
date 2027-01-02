@@ -7803,6 +7803,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-pen-input"
+version = "0.78.0"
+dependencies = [
+ "cad-geom",
+ "emath",
+]
+
+[[package]]
 name = "solidcraft-profile"
 version = "0.80.0"
 dependencies = [
@@ -7955,6 +7963,7 @@ dependencies = [
  "solidcraft-kernel",
  "solidcraft-kernel-probe",
  "solidcraft-look",
+ "solidcraft-pen-input",
  "solidcraft-space-mouse",
  "solidcraft-theme",
  "solidcraft-ui-intent",
