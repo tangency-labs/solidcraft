@@ -553,6 +553,49 @@ fn numeric_preview_waits_for_the_unit_typed_in_another_window() {
     assert!(draw(0.6, "").0.1, "the pause ends it");
 }
 
+/// (#34244 review) A unit typed in the main window while one in the dialog's window is unfinished: each
+/// window's field holds the preview for itself. Finishing the main window's does not let the
+/// dialog's `2m` go while `2mm` is being typed. Fails when both share one record: the main window's
+/// replaced the dialog's, and took it along when it ended.
+#[test]
+fn numeric_preview_keeps_the_unfinished_unit_of_each_window() {
+    let ctx = context();
+    ctx.set_embed_viewports(false);
+    install_expressions(&ctx, std::sync::Arc::new(UnitExpressions));
+    let (mut main, mut dialog) = (String::new(), String::new());
+    let window = egui::ViewportId::from_hash_of("dialog");
+    let typed = |text: &str| -> Vec<egui::Event> { (!text.is_empty()).then(|| egui::Event::Text(text.into())).into_iter().collect() };
+    let mut draw = |time: f64, in_main: &str, in_dialog: &str| {
+        let events = typed(in_dialog);
+        egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+            let id = viewport.ids.this;
+            let viewports = std::iter::once((id, egui::ViewportInfo::default())).collect();
+            let raw = egui::RawInput { viewport_id: id, viewports, time: Some(time), events: events.clone(), ..Default::default() };
+            ctx.run_ui(raw, |ui| (viewport.viewport_ui_cb)(ui)).textures_delta.clear();
+        });
+        let mut ready = None;
+        let mut raw = egui::RawInput { time: Some(time), events: typed(in_main), ..Default::default() };
+        raw.viewports.insert(window, egui::ViewportInfo::default());
+        raw_frame(&ctx, raw, |ui| {
+            let ctx = ui.ctx().clone();
+            ctx.show_viewport_immediate(window, egui::ViewportBuilder::default(), |ui, _| {
+                checked_field(ui, &mut dialog, "", false).1.request_focus();
+            });
+            checked_field(ui, &mut main, "", false).1.request_focus();
+            ready = Some(numeric_preview_ready(&ctx));
+        });
+        (ready.unwrap(), main.clone(), dialog.clone())
+    };
+    draw(0.0, "", "");
+    draw(0.01, "", "");
+    draw(0.02, "3", "2");
+    assert_eq!(draw(0.03, "", "m"), (false, "3".into(), "2m".into()));
+    assert!(!draw(0.04, "m", "").0, "both are unfinished");
+    assert_eq!(draw(0.05, "m", ""), (false, "3mm".into(), "2m".into()), "the main window's is finished, the dialog's is not");
+    assert!(!draw(0.06, "", "").0, "nor in the frame after");
+    assert!(draw(0.07, "", "m").0, "2mm is complete");
+}
+
 /// (#34244 review) A slow frame: the main window's next pass comes long after the pause, and the
 /// second `m` typed in the dialog's window is still queued there. While the platform lists that
 /// window the preview waits for it, so the field reaches `2mm` first; a window it no longer lists

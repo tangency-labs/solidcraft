@@ -10433,8 +10433,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         crate::end_plate_canvas::show_window(app, ctx, k, ok_enabled, own_window);
         // Make EP-n… applies the type as edited first: its ends move once that is in.
         if crate::end_plate_canvas::split_asks_ok(k) && ok_enabled {
-            ok = true;
-            apply_again = false;
+            use crate::ui_kit::Action;
+            // It waits for the keys pressed in the dialog's own window before it, as OK there does.
+            let now = if own_window { crate::dialog_window::answer(&mut app.dialog_window, Action::Ok) } else { Action::Ok };
+            if now == Action::Ok {
+                ok = true;
+                apply_again = false;
+            }
         }
     }
     if let Kind::Frame(m) = &mut d.kind {
@@ -10683,6 +10688,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let ok = crate::op_auto::hold_ok(&mut d, ok, &mut apply_again, cancel, held);
     if ok && !cancel && app.applying.is_none() {
         d.repeat_after_apply = apply_again;
+        if let Kind::EndPlate(k) = &mut d.kind {
+            crate::end_plate_canvas::split_starts(k, app.session.doc.next_id);
+        }
         // Only components picked, not moved, and Capture All Positions unticked: nothing to do.
         let nothing_to_run = crate::dialogs_move::nothing_to_run(app, &d);
         // Saved picks that no longer exist are not dropped unasked (#26245, #37850).
@@ -10928,7 +10936,10 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
         let _ = app.session.execute("select.clear", &json!({}));
     }
     let split = match &mut d.kind {
-        Kind::EndPlate(k) => crate::end_plate_canvas::split_due(k, applied, app.applying.is_some()),
+        Kind::EndPlate(k) => {
+            let waits = app.applying.is_some() || crate::dialog_window::ok_waits(&app.dialog_window);
+            crate::end_plate_canvas::split_due(k, applied, waits)
+        }
         _ => None,
     };
     if keep && !cancel {

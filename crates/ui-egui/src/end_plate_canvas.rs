@@ -1172,13 +1172,21 @@ pub(crate) fn split_asks_ok(k: &mut EndPlate) -> bool {
     std::mem::take(&mut k.canvas.split_ok)
 }
 
-/// After the dialog's OK: the split to run once the type is `applied`; forgotten when nothing
-/// is `applying` (OK was refused), so a later OK moves no ends.
-pub(crate) fn split_due(k: &mut EndPlate, applied: bool, applying: bool) -> Option<(u64, Vec<u64>)> {
+/// OK starts: a new type gets the design's `next` id. Not the one at the click, as an Undo that the OK
+/// waited for may have given ids back.
+pub(crate) fn split_starts(k: &mut EndPlate, next: u64) {
+    if let (Some((feature, _)), None) = (&mut k.canvas.split, k.feature) {
+        *feature = next.max(1);
+    }
+}
+
+/// After the dialog's OK: the split to run once the type is `applied`; forgotten when OK neither
+/// runs nor `waits` for its turn (it was refused), so a later OK moves no ends.
+pub(crate) fn split_due(k: &mut EndPlate, applied: bool, waits: bool) -> Option<(u64, Vec<u64>)> {
     if applied {
         return k.canvas.split.take();
     }
-    if !applying {
+    if !waits {
         k.canvas.split = None;
     }
     None
