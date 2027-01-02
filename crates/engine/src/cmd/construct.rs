@@ -945,7 +945,9 @@ fn plane_tangent(s: &mut Session, p: &Value) -> Result<Value> {
         Some(r) => solidcraft_doc::construct::two_cylinder_tangent(&*pick_names(s)?, (&face, at), r, None).map(|(_, sides)| sides),
         None => None,
     };
-    plane(s, p, PlaneRef::Tangent { face: Box::new(face), at, reference, angle, point, sides })
+    // A point places the origin itself; without one it is the middle of the line of contact (#44446).
+    let centred = point.is_none();
+    plane(s, p, PlaneRef::Tangent { face: Box::new(face), at, reference, angle, point, sides, centred })
 }
 
 fn plane_along(s: &mut Session, p: &Value) -> Result<Value> {

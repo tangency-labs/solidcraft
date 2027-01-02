@@ -8872,6 +8872,55 @@ fn a_revolved_arc_split_by_a_handle_path_keeps_one_face_and_takes_its_round() {
     assert!(measured["total"]["volume_mm3"].as_f64().unwrap() > before, "the concave junction round adds material");
 }
 
+/// The origin of the construction plane `name`.
+fn plane_origin(s: &Session, name: &str) -> Vec3 {
+    crate::view::construction_planes(s).into_iter().find(|(_, n, _)| n == name).expect("the plane").2.origin
+}
+
+/// #44446: a Tangent Plane's origin was the point picked on the face, so it stood wherever the
+/// click fell. On a cylinder or cone it is the middle of the line of contact; a design saved
+/// before keeps its origin, also through an edit.
+#[test]
+fn a_tangent_plane_has_its_origin_in_the_middle_of_the_line_of_contact() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "base": [50, 40, 0]}));
+    let picks = [([60.0, 40.0, 4.0], "Low"), ([60.0, 40.0, 27.0], "High")];
+    for (pick, name) in picks {
+        run(&mut s, "construct.plane.tangent", json!({"face": {"face": pick}, "name": name}));
+        assert!(plane_origin(&s, name).dist(Vec3::new(60.0, 40.0, 15.0)) < 1e-9, "{name}: {:?}", plane_origin(&s, name));
+    }
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [50, 50, 2]}, "reverse": true, "name": "Back"}));
+    assert!(plane_origin(&s, "Back").dist(Vec3::new(50.0, 50.0, 15.0)) < 1e-9, "{:?}", plane_origin(&s, "Back"));
+
+    // Saved before, without `centred`: the origin stays at the pick, also after an edit.
+    let mut legacy: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    legacy.as_object_mut().unwrap().remove("format_pending");
+    let planes = legacy["features"].as_array_mut().unwrap().iter_mut().filter(|f| f["name"] == "Low");
+    for plane in planes {
+        assert_eq!(plane["plane"].as_object_mut().unwrap().remove("centred"), Some(json!(true)));
+    }
+    let dir = std::env::temp_dir().join(format!("solidcraft-tangent-origin-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("legacy.solidcraft");
+    std::fs::write(&path, legacy.to_string()).unwrap();
+    let mut old = Session::default();
+    run(&mut old, "doc.open", json!({"path": path}));
+    let picked = Vec3::new(60.0, 40.0, 4.0);
+    assert!(plane_origin(&old, "Low").dist(picked) < 1e-9, "{:?}", plane_origin(&old, "Low"));
+    let params = json!({"face": {"face": [60, 40, 4]}});
+    run(&mut old, "timeline.redefine", json!({"feature": "Low", "command": "construct.plane.tangent", "params": params}));
+    assert!(plane_origin(&old, "Low").dist(picked) < 1e-9, "edited: {:?}", plane_origin(&old, "Low"));
+    std::fs::remove_dir_all(dir).unwrap();
+
+    // A cone: level with the area centroid of its side, 30 (25 + 2·15) / (3 (25 + 15)) = 13.75 up,
+    // where its radius is 25 − 13.75 / 3.
+    let mut s = Session::default();
+    run(&mut s, "solid.cone", json!({"radius": 25, "top_radius": 15, "height": 30, "base": [0, 0, 0]}));
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [22, 0, 9]}, "name": "Side"}));
+    let want = Vec3::new(25.0 - 13.75 / 3.0, 0.0, 13.75);
+    assert!(plane_origin(&s, "Side").dist(want) < 1e-6, "{:?}", plane_origin(&s, "Side"));
+}
+
 #[test]
 fn an_old_split_revolve_reopens_with_both_named_faces() {
     let mut s = Session::default();
