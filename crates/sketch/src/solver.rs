@@ -15,6 +15,7 @@
 
 use cad_geom::det::DetMath;
 use cad_geom::touch::{Partner, piece_reach, turning_gap};
+use cad_geom::touch_starts::passes_through_end;
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
@@ -3634,6 +3635,17 @@ pub fn joints_doubled_back(before: &Sketch, after: &Sketch) -> Vec<String> {
 /// Unit tangent of curve `c` at its point `p`, where the sketch is now.
 pub(crate) fn direction_at(sk: &Sketch, c: usize, p: usize) -> Option<Vec2> {
     State { sk, lay: &as_it_stands(sk), x: &[] }.tangent_at(c, p)
+}
+
+/// Whether line, circle or arc `other` only passes through an end of open free-form curve `curve`, at
+/// an angle to it: the two meet there, but are not tangent.
+pub fn meets_end_at_an_angle(sk: &Sketch, curve: usize, other: usize) -> bool {
+    let partner = match sk.curves.get(other).map(|c| &c.kind) {
+        Some(CurveKind::Line { a, b }) => sk.point(*a).zip(sk.point(*b)).map(|(a, b)| Partner::Line(a, b)),
+        _ => sk.center(other).zip(sk.radius(other)).map(|(c, r)| Partner::Round(c, r)),
+    };
+    let (Some(partner), Some((a, b))) = (partner, sk.curves.get(curve).and_then(|c| c.kind.ends())) else { return false };
+    [a, b].into_iter().any(|p| sk.point(p).zip(direction_at(sk, curve, p)).is_some_and(|(end, along)| passes_through_end(end, along, partner)))
 }
 
 /// The layout that reads every point and radius of `sk` where it is, with no variables.

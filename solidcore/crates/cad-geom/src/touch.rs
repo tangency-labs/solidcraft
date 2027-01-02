@@ -19,7 +19,7 @@ pub enum Partner {
 
 impl Partner {
     /// The signed gap from `q` to it.
-    fn gap(self, q: Vec2) -> f64 {
+    pub(crate) fn gap(self, q: Vec2) -> f64 {
         match self {
             Partner::Line(a, b) => (b - a).cross(q - a) / (b - a).len().max(1e-12),
             Partner::Round(c, r) => q.dist(c) - r,
@@ -27,7 +27,7 @@ impl Partner {
     }
     /// The gap's rate at `q` along `d`, up to a positive factor: zero where the curve running along
     /// `d` runs alongside it.
-    fn rate(self, q: Vec2, d: Vec2) -> f64 {
+    pub(crate) fn rate(self, q: Vec2, d: Vec2) -> f64 {
         match self {
             Partner::Line(a, b) => (b - a).normalized().unwrap_or(Vec2::ZERO).cross(d),
             Partner::Round(c, _) => (q - c).dot(d),

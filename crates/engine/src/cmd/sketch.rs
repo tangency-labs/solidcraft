@@ -1,13 +1,14 @@
 //! Sketch commands: create/edit/finish sketches, draw curves, constraints and dimensions.
 
 use cad_geom::det::DetMath;
+use cad_geom::touch_starts::{line_starts, round_starts};
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::{FeatureKind, PlaneRef, ProfileSel, expr::Kind};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{
     Analysis, Budget, ConstraintKind, CurveKind, DrivenReadings, Hold, LinearAxis, PointExprs, Sketch, SolveReport, TwoCircles, axis_supports,
-    line_on_support, mirror_target, seed_distance, solve, solve_with,
+    line_on_support, meets_end_at_an_angle, mirror_target, seed_distance, solve, solve_with,
 };
 
 use super::drawing_dimension::tolerance_in;
@@ -4469,7 +4470,7 @@ fn apply_in_order_with_size(
         ordered(&[second], *f);
     }
     const TEMP: &str = "__keep_size";
-    let held = |base: &Sketch| {
+    let held = |base: &Sketch, tries: &[(Hold, Vec<ConstraintKind>)]| {
         tries.iter().find_map(|(h, extra)| {
             let mut trial = base.clone();
             trial.constraints.extend(extra.iter().cloned().map(|kind| solidcraft_sketch::Constraint {
@@ -4494,7 +4495,7 @@ fn apply_in_order_with_size(
     // Held where it is, a shape whose size is all dimensioned (a slot with its length) far
     // from where the new constraint puts it reads as turning its tangent caps over: shifted
     // there whole first, it only has to settle (#26218).
-    if let Some(trial) = held(sk).or_else(|| shifted_whole(sk, new).and_then(|moved| held(&moved))) {
+    if let Some(trial) = held(sk, &tries).or_else(|| shifted_whole(sk, new).and_then(|moved| held(&moved, &tries))) {
         *sk = trial;
         return Ok(());
     }
@@ -4502,19 +4503,35 @@ fn apply_in_order_with_size(
     // entity is enough: a symmetry's axis never moves, and with a width fixed between the mirrored
     // sides neither side moves alone, but the two together slide onto the axis (#4030).
     let first_movable = first.iter().any(|f| !ent_locked(sk, rep, *f));
+    let mut refused = None;
     if first_movable && !second_locked {
         let mut trial = sk.clone();
         if solve_with(&mut trial, &Hold::default(), None, Analysis::StatusOnly, None).ok() {
             if flung(sk, &trial) {
-                return Err(bad(cmd, "that would throw points of the sketch far away: its constraints have no solution near the sketch as it is"));
-            }
-            if let Some(curve) = shrunk(sk, &trial) {
+                refused = Some(bad(cmd, "that would throw points of the sketch far away: its constraints have no solution near the sketch as it is"));
+            } else if let Some(curve) = shrunk(sk, &trial) {
                 let why = collinear_refusal(sk, new, None);
-                return Err(bad(cmd, why.unwrap_or_else(|| shrink_message(&trial, &curve))));
+                refused = Some(bad(cmd, why.unwrap_or_else(|| shrink_message(&trial, &curve))));
+            } else {
+                *sk = trial;
+                return Ok(());
             }
+        }
+    }
+    // From where it was drawn, a line or circle made tangent to a free-form curve can settle at a
+    // near miss though it touches the curve elsewhere: solved again from places along the curve
+    // (#40754). Everything that keeps its size comes before anything that changes it.
+    if let Some((curve, mover)) = tangent_to_freeform(sk, new) {
+        let starts = touch_seeds(sk, rep, curve, mover);
+        let touches = |trial: &Sketch| !meets_end_at_an_angle(trial, curve, mover);
+        let found = tries.iter().find_map(|one| starts.iter().find_map(|start| held(start, std::slice::from_ref(one)).filter(touches)));
+        if let Some(trial) = found {
             *sk = trial;
             return Ok(());
         }
+    }
+    if let Some(refused) = refused {
+        return Err(refused);
     }
     // Neither holding one side nor a plain solve places it. Name the constraints the new one
     // conflicts with (the sketch may well have free degrees of freedom: the conflict is with
@@ -4694,6 +4711,55 @@ fn shifted_whole(sk: &Sketch, new: &[String]) -> Option<Sketch> {
         }
     }
     Some(moved)
+}
+
+/// The free-form curve, then the line, circle or arc, of a just-added Tangent (one of `new`) between two
+/// such curves.
+fn tangent_to_freeform(sk: &Sketch, new: &[String]) -> Option<(usize, usize)> {
+    let freeform = |c: usize| sk.curves.get(c).is_some_and(|c| c.kind.is_freeform());
+    sk.constraints.iter().filter(|c| new.contains(&c.id)).find_map(|c| match c.kind {
+        ConstraintKind::Tangent { a, b } if freeform(a) != freeform(b) => Some(if freeform(a) { (a, b) } else { (b, a) }),
+        _ => None,
+    })
+}
+
+/// The sketch with line, circle or arc `mover` moved to places along free-form curve `curve`, the
+/// nearest to where it is first: starts for a solve that finds no touch from there. Empty when it
+/// can't move.
+fn touch_seeds(sk: &Sketch, rep: &SolveReport, curve: usize, mover: usize) -> Vec<Sketch> {
+    let locked = |p: usize| ent_locked(sk, rep, Ent::Point(p));
+    let along = sk.polyline(curve);
+    match sk.curves.get(mover).map(|c| &c.kind) {
+        Some(&CurveKind::Line { a, b }) => {
+            let Some((p0, p1)) = line_pts(sk, mover) else { return Vec::new() };
+            let pin = if locked(a) { Some(p0) } else { locked(b).then_some(p1) };
+            let mut placed: Vec<(f64, Sketch)> = line_starts(&along, pin)
+                .into_iter()
+                .filter_map(|(on, direction)| {
+                    let trial = line_put_on(sk, rep, mover, &Hold::default(), on, direction)?;
+                    let (p, q) = line_pts(&trial, mover)?;
+                    Some((seed_distance(p, q, p0, p1), trial))
+                })
+                .collect();
+            placed.sort_by(|(left, _), (right, _)| left.total_cmp(right));
+            placed.into_iter().map(|(_, trial)| trial).collect()
+        }
+        Some(kind @ (&CurveKind::Circle { c, .. } | &CurveKind::Arc { c, .. })) if !locked(c) => {
+            let (Some(centre), Some(radius)) = (sk.center(mover), sk.radius(mover)) else { return Vec::new() };
+            let moving: Vec<usize> = kind.point_ids().into_iter().filter(|p| !locked(*p)).collect();
+            let moved_to = |to: Vec2| {
+                let mut trial = sk.clone();
+                for p in &moving {
+                    if let Some(pt) = trial.points.get_mut(*p) {
+                        pt.pos += to - centre;
+                    }
+                }
+                trial
+            };
+            round_starts(&along, centre, radius).into_iter().map(moved_to).collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// The points joined to point `q` through curves and the constraints other than `new`
@@ -6160,6 +6226,12 @@ fn seed_symmetry_axis(sk: &Sketch, rep: &SolveReport, a: usize, b: usize, l: usi
 /// Place the free ends of a line along a candidate support while keeping its size when both
 /// ends can move. The solve verifies all the sketch's constraints with the other lines held.
 fn seed_line_on(sk: &Sketch, rep: &SolveReport, line: usize, hold: &Hold, anchor: Vec2, direction: Vec2) -> Option<Sketch> {
+    let mut trial = line_put_on(sk, rep, line, hold, anchor, direction)?;
+    (solve_with(&mut trial, hold, None, Analysis::StatusOnly, None).ok() && shrunk(sk, &trial).is_none() && !flung(sk, &trial)).then_some(trial)
+}
+
+/// The sketch with the ends of `line` that can move, and that `hold` doesn't hold, put on a support.
+fn line_put_on(sk: &Sketch, rep: &SolveReport, line: usize, hold: &Hold, anchor: Vec2, direction: Vec2) -> Option<Sketch> {
     let (p0, p1) = line_pts(sk, line)?;
     let CurveKind::Line { a: p, b: q } = sk.curves.get(line)?.kind else { return None };
     let movable = |i| !hold.points.contains(&i) && !ent_locked(sk, rep, Ent::Point(i));
@@ -6171,7 +6243,7 @@ fn seed_line_on(sk: &Sketch, rep: &SolveReport, line: usize, hold: &Hold, anchor
     if let Some(pos) = new_q {
         trial.points.get_mut(q)?.pos = pos;
     }
-    (solve_with(&mut trial, hold, None, Analysis::StatusOnly, None).ok() && shrunk(sk, &trial).is_none() && !flung(sk, &trial)).then_some(trial)
+    Some(trial)
 }
 
 /// True when the ends of line `a` mirror (about the line `l`) closer onto the ends of `b` crossed
