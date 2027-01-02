@@ -1214,12 +1214,16 @@ fn a_keyhole_slot_in_two_arcs_closes_to_its_ridges() {
     }
 }
 
-/// #38852: a block with a slot in its top and one in its bottom, a web 4 thick between their
+/// #41027: a block with a slot in its top and one in its bottom, a web 4 thick between their
 /// floors, every inside corner rounded 1, drafted in 20 degrees over 10. The web closes along its
-/// whole length at d = 2, with no wall used up there: refused in the middle of it at 2 / tan 20,
-/// where it was built running through itself.
+/// whole length at d = 2, with no wall used up there, and the block falls into its two legs. (It
+/// was refused there, and before #38852 built running through itself.)
+///
+/// The section at d is the rectangle less both slots, 10 + 2d wide with their corners rounded
+/// r = 1 + d; from d = 2 on what the slots share is counted once: between the middles of the
+/// rounds, 8 wide, less the rounds' sagging from there.
 #[test]
-fn a_web_closing_between_two_slots_is_refused_where_it_closes() {
+fn a_web_closing_between_two_slots_splits_the_block() {
     let mut k = kernel();
     let corners = [
         (p(0.0, 0.0), 0.0),
@@ -1236,13 +1240,80 @@ fn a_web_closing_between_two_slots_is_refused_where_it_closes() {
         (p(0.0, 24.0), 0.0),
     ];
     let curves = rounded_outline(&k, &corners);
-    let result = taper(&mut k, &curves, 20.0, OffsetCornerType::LinearExtension);
-    let TaperExtrude::Refused(refusal) = result else {
-        panic!("built: {result:?}");
+    let section = |d: f64| {
+        let r = 1.0 + d;
+        let slot = 10.0 * (10.0 + 2.0 * d) - (2.0 - 0.5 * std::f64::consts::PI) * r * r;
+        let shared = if r > 3.0 {
+            16.0 * (r - 3.0) + 2.0 * r * r * det::acos(3.0 / r) - 6.0 * (r * r - 9.0).sqrt()
+        } else {
+            0.0
+        };
+        (30.0 - 2.0 * d) * (24.0 - 2.0 * d) - 2.0 * slot + shared
     };
-    assert_eq!(refusal.reason, TaperCornerRefusal::WallCloses);
-    let at = Vec3::new(15.0, 12.0, 2.0 / det::tan(20.0_f64.to_radians()));
-    assert!(at.distance(refusal.corner) <= 1e-6, "{refusal:?}");
+    let t = det::tan(20.0_f64.to_radians());
+    let want = (simpson(section, 0.0, 2.0, 1) + simpson(section, 2.0, 10.0 * t, 20_000)) / t;
+    for corner in [
+        OffsetCornerType::LinearExtension,
+        OffsetCornerType::CurveExtension,
+        OffsetCornerType::FilletCorner,
+    ] {
+        let (_, v) = built(&mut k, &curves, 20.0, corner);
+        assert_rel(v, want, 1e-6);
+    }
+}
+
+/// #41027: a 28 x 25 plate with a slot in its top and one in its bottom, each 6 wide with a full
+/// round at its end, that pass each other 2 apart, drafted in 25 degrees with every corner rule
+/// (no corner of it opens a gap, so all three give the same walls). The web between the slots
+/// closes face to face at d = 1, over the 1 it is long, and past either end of it a round goes on
+/// into the other slot's side. At d = 1.5 the 3 of plate over the second slot is gone too: the
+/// round corner rule stopped there with a shell that was not closed, the others at d = 1.
+///
+/// The section at d is added up in strips across it: from the second slot's round, or the bottom,
+/// up to the first one's, or the top.
+#[test]
+fn slots_that_pass_each_other_split_the_plate_as_the_web_between_them_closes() {
+    let mut k = kernel();
+    let points = [
+        p(0.0, 0.0),
+        p(10.0, 0.0),
+        p(10.0, 19.0),
+        p(16.0, 19.0),
+        p(16.0, 0.0),
+        p(28.0, 0.0),
+        p(28.0, 25.0),
+        p(8.0, 25.0),
+        p(8.0, 18.0),
+        p(2.0, 18.0),
+        p(2.0, 25.0),
+        p(0.0, 25.0),
+    ];
+    let curves = outline(&k, &points, &[(2, p(13.0, 22.0)), (8, p(5.0, 15.0))]);
+    let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+    let t = det::tan(25.0_f64.to_radians());
+    let section = |d: f64| {
+        let (r, wide, strips) = (3.0 + d, 28.0 - 2.0 * d, 2000);
+        let reach = |x: f64| (x.abs() < r).then(|| (r * r - x * x).sqrt());
+        let of_strip = |i: i32| {
+            let x = d + (f64::from(i) + 0.5) * wide / f64::from(strips);
+            let low = reach(x - 13.0).map_or(d, |up| 19.0 + up);
+            let high = reach(x - 5.0).map_or(25.0 - d, |down| 18.0 - down);
+            (high - low).max(0.0)
+        };
+        (0..strips).map(of_strip).sum::<f64>() * wide / f64::from(strips)
+    };
+    for height in [2.0, 2.2, 3.0, 3.25, 4.0, 8.0] {
+        let want = simpson(section, 0.0, height * t, 200) / t;
+        for corner in [
+            OffsetCornerType::LinearExtension,
+            OffsetCornerType::CurveExtension,
+            OffsetCornerType::FilletCorner,
+        ] {
+            let made = create_taper_extrude_with_corner(&mut k, &refs, height, 25.0, 3, corner);
+            let (_, v) = solid(&k, made.unwrap());
+            assert_rel(v, want, 2e-5);
+        }
+    }
 }
 
 /// #38852: a star of five points, 30 to its tips and 12 to its inside corners, its corners given
