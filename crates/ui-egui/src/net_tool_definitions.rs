@@ -39,8 +39,10 @@ pub(crate) fn convert() -> Result<Registration, String> {
         Input { parameter: Some("body"), route: Route::System { reason: "the body of the picked faces" } },
     ];
     inputs.extend(COMMON.map(|key| Input { parameter: Some(key), route: Route::System { reason: "the feature's own, as every feature has" } }));
-    let mode = Visit::new(boundary.clone())
-        .resolved_pick(faces, &Field::accessory("faces", Accessory::GeometryPick(&pick, &mut picked)))?
-        .finish(node("faces")?, &inputs, None)?;
+    let mode = Visit::new(boundary.clone()).resolved_pick(faces, &Field::accessory("faces", Accessory::GeometryPick(&pick, &mut picked)))?.finish(
+        node("faces")?,
+        &inputs,
+        None,
+    )?;
     Ok(Registration::Interactive { command: "surface.convert_to_nurbs", boundary, modes: vec![mode], inventory: None })
 }
