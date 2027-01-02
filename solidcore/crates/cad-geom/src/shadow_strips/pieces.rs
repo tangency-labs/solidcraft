@@ -7,14 +7,16 @@
 //! ([`ASIDE`]), and halved again if it isn't flat. Neighbouring lines are joined into triangles that
 //! share their corners, so no gap is left between two of them. Each corner keeps the surface's true normal:
 //! a flat piece near where the face turns over may lean the wrong way, and the true normals tell
-//! which side it is on. [`patches`] cuts the triangles where that side changes.
+//! which side it is on. Each triangle keeps one more of them, read inside it, for a piece that holds
+//! a whole flank of a rib and has level corners. [`patches`] cuts the triangles where that side
+//! changes.
 //!
 //! The work is bounded: [`COLUMNS`] columns are each halved at most [`MOST_HALVINGS`] times, by
 //! an explicit stack of no more than the sum of the two, so a face has at most 32,769 lines. The
 //! caller says how many triangles it takes at most. All lines held, those still waiting included,
 //! have no more spans between them than that, of five corners each at first. The steps along `v`
 //! double until the pieces are flat enough. How many triangles they give is worked out before any is
-//! made, and before a line is read finer, so the doubling ends, and no more than about seven corners
+//! made, and before a line is read finer, so the doubling ends, and no more than about eight corners
 //! are held for each triangle allowed. A face that still isn't flat enough then is not told. For each
 //! number of steps, two more places are read in each step of a line and four in each cell between two
 //! lines, at most once.
@@ -86,6 +88,15 @@ pub struct Corner {
     pub normal: Vec3,
 }
 
+/// A flat piece of a face between three corners on its surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Triangle {
+    /// Where it ends.
+    pub corners: [Corner; 3],
+    /// The surface's own normal at a place between them, off the sides, of length one.
+    pub inside: Vec3,
+}
+
 /// A trimmed face as flat triangles with their corners on its surface. Between two neighbouring
 /// lines, and between two corners of a line, the surface is within `chord` of flat and turns by
 /// no more than `turn` radians, as far as the places looked at tell. Between two lines as close as
@@ -112,7 +123,7 @@ pub fn triangles(
     turn: f64,
     most: usize,
     poll: &mut Poll<'_>,
-) -> Result<Option<Vec<[Corner; 3]>>, Halt> {
+) -> Result<Option<Vec<Triangle>>, Halt> {
     match cut(face, chord, turn, most, poll) {
         Ok(found) => Ok(Some(found)),
         Err(End::Unreadable) => Ok(None),
@@ -139,7 +150,7 @@ fn cut(
     turn: f64,
     most: usize,
     poll: &mut Poll<'_>,
-) -> Result<Vec<[Corner; 3]>, End> {
+) -> Result<Vec<Triangle>, End> {
     let usable = |x: f64| x.is_finite() && x > 0.0;
     if !(usable(chord) && usable(turn) && most > 0) {
         return Err(End::Unreadable);
@@ -163,9 +174,15 @@ fn cut(
 
     let mut found = Vec::new();
     for (left, right) in columns(&lines) {
-        for [a, b, c, d] in cells(left, right, steps) {
-            found.push([a, b, c]);
-            found.push([a, c, d]);
+        for ([a, b, c, d], &[first, second]) in cells(left, right, steps).zip(&right.inside) {
+            found.push(Triangle {
+                corners: [a, b, c],
+                inside: first,
+            });
+            found.push(Triangle {
+                corners: [a, c, d],
+                inside: second,
+            });
         }
     }
     Ok(found)
@@ -235,6 +252,9 @@ struct Span {
     row: Vec<Corner>,
     /// Those at [`ASIDE`] of each step, once all of them were found on the way.
     aside: Vec<[Corner; 2]>,
+    /// Of each cell between it and the span on the line before it, once all were found flat, the normals
+    /// read inside its two triangles: of the corners [a, b, c] that [`cells`] gives, and of [a, c, d].
+    inside: Vec<[Vec3; 2]>,
 }
 
 impl Span {
@@ -407,6 +427,7 @@ impl<'a> Surface<'a> {
                 to,
                 row,
                 aside,
+                inside: Vec::new(),
             });
         }
         Ok(Line {
@@ -593,7 +614,7 @@ impl<'a> Surface<'a> {
             {
                 let last = right.halved == MOST_HALVINGS;
                 let flat = if last { &closest } else { flat };
-                if self.inside(left, &right, steps, flat, poll)? {
+                if self.inside(left, &mut right, steps, flat, poll)? {
                     right.sure = steps;
                 } else if last {
                     right.apart = true;
@@ -619,24 +640,36 @@ impl<'a> Surface<'a> {
     fn inside(
         &self,
         left: &Line,
-        right: &Line,
+        right: &mut Line,
         steps: usize,
         flat: &Flat,
         poll: &mut Poll<'_>,
     ) -> Result<bool, End> {
-        for (a, b) in left.spans.iter().zip(&right.spans) {
+        let us = [left.u, right.u];
+        for (a, b) in left.spans.iter().zip(&mut right.spans) {
+            let mut inside = Vec::new();
             for (step, (at_a, at_b)) in a.aside.iter().zip(&b.aside).enumerate() {
+                let mut normals = [Vec3::default(); 2];
                 for (along, (at_a, at_b)) in ASIDE.into_iter().zip(at_a.iter().zip(at_b)) {
-                    let v = [a, b].map(|span| span.place(step, along, steps));
+                    let v = [a.place(step, along, steps), b.place(step, along, steps)];
                     for way in ASIDE {
-                        let u = part([left.u, right.u], way);
+                        let u = part(us, way);
                         let corner = self.corner(u, part(v, way), poll)?;
                         if !flat.on_the_way([at_a, at_b], way, &corner) {
                             return Ok(false);
                         }
+                        // Two of the four places lie on the diagonal, and one on either side of it.
+                        let [first, second] = &mut normals;
+                        if way > along {
+                            *first = corner.normal;
+                        } else if way < along {
+                            *second = corner.normal;
+                        }
                     }
                 }
+                inside.push(normals);
             }
+            b.inside = inside;
         }
         Ok(true)
     }
@@ -696,9 +729,10 @@ fn between(left: &Line, middle: &Line, right: &Line, flat: &Flat) -> bool {
 /// that they are shaded with.
 ///
 /// A corner exactly on that line belongs to both sides, so a triangle with no corner past it on
-/// one side is not cut. One with all three on it is a wall if it is level itself, and else looks the
-/// way it leans. So does one between whose corners the surface leans further than at any of them, and
-/// it is not cut. What is no wider than a hair is left out: it has no direction of its own.
+/// one side is not cut. Nor is one that holds a whole flank of a rib: it leans further than the surface
+/// does at any corner, and so does the surface as read inside it, to the same side. It looks that way.
+/// Any other with all three corners on the line is a wall. What is no wider than a hair is left out: it
+/// has no direction of its own.
 ///
 /// A triangle with a number that can't be used, or an `up` without a direction, can't be told: it
 /// becomes a [`Shape::Box`], which [`shade`](super::shade) leaves unread. An `error` that is not
@@ -707,14 +741,14 @@ fn between(left: &Line, middle: &Line, right: &Line, flat: &Flat) -> bool {
 pub fn patches(
     face: usize,
     solid: usize,
-    triangles: &[[Corner; 3]],
+    triangles: &[Triangle],
     up: Vec3,
     error: f64,
     angle: f64,
 ) -> Vec<Patch> {
     let mut found = Vec::new();
     let level = up.normalized();
-    for corners in triangles {
+    for Triangle { corners, inside } in triangles {
         let [a, b, c] = corners;
         let across = (b.at - a.at).cross(c.at - a.at);
         let usable = across.len().is_finite() && corners.iter().all(|c| finite(c.at));
@@ -761,25 +795,15 @@ pub fn patches(
                 });
             }
         };
+        // The plane alone doesn't tell a flank from a wall with a step in it, lower than the chord, nor
+        // from a narrow piece of a ball. The surface's own normal inside does. One that is no number tells
+        // nothing, and the corners decide.
         let lean = normal.dot(up);
-        // Between two corners the surface's normals are square to the way from one to the other in the
-        // mean. From the foot of a rib to its top those at the corners are not: the surface leans
-        // further on the way than at any corner, and looks the way the piece does, whichever way the
-        // corners turn by less. On an evenly round surface they are, however narrow the piece is, and an
-        // upright wall is level itself, however it bends.
-        let ends = corners.iter().zip([out_a, out_b, out_c]);
-        let ends: Vec<(Vec3, Vec3)> = ends.map(|(corner, out)| (corner.at, out)).collect();
+        let inner = inside.dot(up);
         let most = shares.iter().map(|(_, share)| share.abs());
-        let most = most.fold(0.0, f64::max);
-        let leans_further = lean.abs() > most + angle
-            && around(&ends).any(|((p, out_p), (q, out_q))| {
-                let way = (*q - *p).normalized().unwrap_or_default();
-                let out = (*out_p + *out_q) * 0.5;
-                let mean = (out - way * out.dot(way)).dot(up);
-                mean * lean > 0.0 && mean.abs() > most + angle
-            });
-        if leans_further {
-            add(normal, up * lean.signum(), corners.map(|c| c.at).to_vec());
+        let most = most.fold(0.0, f64::max) + angle;
+        if lean.abs() > most && inner.abs() > most && lean * inner > 0.0 {
+            add(normal, up * inner.signum(), corners.map(|c| c.at).to_vec());
             continue;
         }
         let mut edge_on = true;
@@ -790,15 +814,9 @@ pub fn patches(
             }
         }
         if edge_on {
-            let ring = corners.map(|corner| corner.at).to_vec();
-            if lean.abs() > angle {
-                // The surface can't be level all the way between corners that lie aslant: it is from
-                // the foot of a rib to its top, say, and looks the way the piece does.
-                add(normal, up * lean.signum(), ring);
-            } else {
-                let normal = (normal - up * lean).normalized().unwrap_or(normal);
-                add(normal, normal, ring);
-            }
+            // Its own plane may lean where the surface doesn't.
+            let normal = (normal - up * lean).normalized().unwrap_or(normal);
+            add(normal, normal, corners.map(|corner| corner.at).to_vec());
         }
     }
     found
@@ -843,7 +861,7 @@ mod tests {
     use super::super::strips::tests::{near, tolerances, v};
     use super::super::walls::is_wall;
     use super::super::{Halt, Part, Patch, Poll, Shade, Shape, outline_area, shade};
-    use super::{ASIDE, Corner, Reading, Trimmed, patches, triangles};
+    use super::{ASIDE, Corner, Reading, Triangle, Trimmed, patches, triangles};
     use crate::det;
     use crate::vec_geom::Vec3Geom as _;
 
@@ -928,13 +946,37 @@ mod tests {
         }
     }
 
-    fn read(mut face: Face) -> Option<Vec<[Corner; 3]>> {
+    fn read(mut face: Face) -> Option<Vec<Triangle>> {
         let stopped = || false;
         triangles(&mut face, CHORD, TURN, MOST, &mut Poll::new(&stopped, None)).unwrap()
     }
 
-    fn area(triangles: &[[Corner; 3]]) -> f64 {
-        let twice = |[a, b, c]: &[Corner; 3]| (b.at - a.at).cross(c.at - a.at).len();
+    /// The corners of the triangles.
+    fn all_corners(triangles: &[Triangle]) -> impl Iterator<Item = &Corner> {
+        triangles.iter().flat_map(|t| &t.corners)
+    }
+
+    /// The sides of the triangles, each as the corners it ends at.
+    fn sides(triangles: &[Triangle]) -> impl Iterator<Item = (Corner, Corner)> {
+        let of = |t: &Triangle| {
+            let [a, b, c] = t.corners;
+            [(a, b), (b, c), (c, a)]
+        };
+        triangles.iter().flat_map(of)
+    }
+
+    /// A triangle whose surface does inside what it does at the corners.
+    fn even(corners: [Corner; 3]) -> Triangle {
+        let [a, b, c] = corners.map(|corner| corner.normal);
+        let inside = (a + b + c) / 3.0;
+        Triangle { corners, inside }
+    }
+
+    fn area(triangles: &[Triangle]) -> f64 {
+        let twice = |t: &Triangle| {
+            let [a, b, c] = &t.corners;
+            (b.at - a.at).cross(c.at - a.at).len()
+        };
         0.5 * triangles.iter().map(twice).sum::<f64>()
     }
 
@@ -964,7 +1006,7 @@ mod tests {
             near(area(&got), 2827.433, 28.27);
             // No corner keeps the noise at a pole: each normal is the way out from the middle,
             // but for the 0.1% of the range that it is read beside it.
-            for corner in got.iter().flatten() {
+            for corner in all_corners(&got) {
                 assert!(corner.normal.dot(corner.at) > 15.0 * 0.9999, "{corner:?}");
             }
         }
@@ -1004,12 +1046,12 @@ mod tests {
     fn a_corner_exactly_on_the_line_belongs_to_both_sides() {
         let up = v(0.0, 0.0, 1.0);
         let whole = 50.0 * det::sqrt(2.0);
-        let one = patches(0, 0, &[sloped([0.0, -1.0, -1.0])], up, CHORD, 1e-6);
+        let one = patches(0, 0, &[even(sloped([0.0, -1.0, -1.0]))], up, CHORD, 1e-6);
         assert_eq!(one.len(), 1);
         near(patch_area(&one), whole, 1e-9);
         assert!(!faces_along(&one[0], up));
 
-        let two = patches(0, 0, &[sloped([1.0, 0.0, -1.0])], up, CHORD, 1e-6);
+        let two = patches(0, 0, &[even(sloped([1.0, 0.0, -1.0]))], up, CHORD, 1e-6);
         assert_eq!(two.len(), 2);
         for piece in &two {
             near(patch_area([piece]), 0.5 * whole, 1e-9);
@@ -1085,7 +1127,7 @@ mod tests {
         };
         // Its corners run the other way round than its normals say.
         let triangle = [at(0.0, 0.0), at(10.0, 0.0), at(0.0, 10.0)];
-        let got = patches(0, 0, &[triangle], up, CHORD, 1e-6);
+        let got = patches(0, 0, &[even(triangle)], up, CHORD, 1e-6);
         assert_eq!(got.len(), 1);
         near(patch_area(&got), 50.0, 1e-9);
         assert!(is_wall(&got[0].shape, up, 1e-6));
@@ -1153,11 +1195,9 @@ mod tests {
             let out = v(-y * 1e-3, -x * 1e-3, 1.0);
             (v(x, y, x * y * 1e-3), out / out.len(), out.len())
         });
-        for [a, b, c] in read(face).unwrap() {
-            for (p, q) in [(a, b), (b, c), (c, a)] {
-                let middle = (p.at + q.at) * 0.5;
-                near(middle.z, middle.x * middle.y * 1e-3, CHORD);
-            }
+        for (p, q) in sides(&read(face).unwrap()) {
+            let middle = (p.at + q.at) * 0.5;
+            near(middle.z, middle.x * middle.y * 1e-3, CHORD);
         }
     }
 
@@ -1174,9 +1214,9 @@ mod tests {
         });
         let got = read(face).unwrap();
         assert!(got.len() > 16);
-        let highest = got.iter().flatten().map(|c| c.at.z).fold(0.0, f64::max);
+        let highest = all_corners(&got).map(|c| c.at.z).fold(0.0, f64::max);
         near(highest, 0.3, 1e-9);
-        for (p, q) in got.iter().flat_map(|[a, b, c]| [(a, b), (b, c), (c, a)]) {
+        for (p, q) in sides(&got) {
             let middle = (p.at + q.at) * 0.5;
             near(middle.z, height(middle.y), CHORD);
         }
@@ -1214,21 +1254,22 @@ mod tests {
     }
 
     /// The triangles at a fineness of [`CHORD`] and [`TURN`], `None` if they are more than `most`.
-    fn within(mut face: Face, most: usize) -> Option<Vec<[Corner; 3]>> {
+    fn within(mut face: Face, most: usize) -> Option<Vec<Triangle>> {
         let running = || false;
         triangles(&mut face, CHORD, TURN, most, &mut Poll::new(&running, None)).unwrap()
     }
 
     /// How far off the surface the triangles lie at most, looked at where no corner is. `off` tells
     /// it of a point.
-    fn furthest(triangles: &[[Corner; 3]], off: impl Fn(Vec3) -> f64) -> f64 {
+    fn furthest(triangles: &[Triangle], off: impl Fn(Vec3) -> f64) -> f64 {
         let ways = [
             [0.43, 0.57, 0.0],
             [0.0, 0.57, 0.43],
             [0.57, 0.0, 0.43],
             [0.21, 0.33, 0.46],
         ];
-        let places = triangles.iter().flat_map(|[a, b, c]| {
+        let places = triangles.iter().flat_map(|t| {
+            let [a, b, c] = &t.corners;
             ways.map(|[along_a, along_b, along_c]| a.at * along_a + b.at * along_b + c.at * along_c)
         });
         places.map(|p| off(p).abs()).fold(0.0, f64::max)
@@ -1327,7 +1368,8 @@ mod tests {
             let parts: Vec<[f64; 2]> = parts
                 .map(|p| p.map(|n| (f64::from(n) + 0.3) / 20.0))
                 .collect();
-            let places = got.iter().flat_map(|[a, b, c]| {
+            let places = got.iter().flat_map(|t| {
+                let [a, b, c] = &t.corners;
                 let place = |[i, j]: &[f64; 2]| a.at * (1.0 - i - j) + b.at * *i + c.at * *j;
                 parts.iter().map(place)
             });
@@ -1497,7 +1539,7 @@ mod tests {
         // of that.
         let got = cut(16 * 2048).unwrap();
         assert_eq!(got.len(), 16 * 2048);
-        for (p, q) in got.iter().flat_map(|[a, b, c]| [(a, b), (b, c), (c, a)]) {
+        for (p, q) in sides(&got) {
             let middle = (p.at + q.at) * 0.5;
             let far = det::sqrt(middle.x * middle.x + middle.y * middle.y);
             near(far, radius, CHORD);
@@ -1576,7 +1618,7 @@ mod tests {
                 (0.9e-6, 1e-7, false),
                 (1.1e-6, 1e-6, false),
             ] {
-                let got = patches(0, 0, &[triangle(noise)], up, CHORD, angle);
+                let got = patches(0, 0, &[even(triangle(noise))], up, CHORD, angle);
                 let sides = |p: &Patch| match p.shape {
                     Shape::Piece { faces, .. } => faces.dist(v(0.0, 1.0, 0.0)) < 1e-12,
                     _ => panic!("no piece"),
@@ -1625,7 +1667,7 @@ mod tests {
             (with(|c| c.at.y = 1e200), up, CHORD),
         ];
         for (i, (triangle, along, error)) in cases.into_iter().enumerate() {
-            let got = patches(0, 0, &[triangle], along, error, 1e-6);
+            let got = patches(0, 0, &[even(triangle)], along, error, 1e-6);
             assert!(!got.is_empty(), "case {i} is lost");
             let parts: Vec<Part> = got.into_iter().map(Part::Exact).collect();
             let running = || false;
@@ -1635,35 +1677,69 @@ mod tests {
         }
     }
 
-    /// From the foot of a rib to its top a piece has level normals at all corners, and leans all the
-    /// same: it is within the chord of a flank that looks down, and the next of one that looks up.
+    /// From the foot of a rib to its top a piece has corners that are level, or off it by a hair, as on a
+    /// fitted curve. It looks the way it leans, as long as the surface inside leans so too. Where a corner
+    /// leans as much as the piece, the surface turns over on the way, and it is cut.
     #[test]
-    fn a_leaning_piece_with_level_corners_is_no_wall() {
+    fn a_flank_looks_the_way_it_leans_inside() {
         let up = v(0.0, 0.0, 1.0);
-        let level = |x: f64, y: f64, z: f64| Corner {
-            at: v(x, y, z),
-            normal: v(1.0, 0.0, 0.0),
-        };
-        for (top, side) in [(0.5, -1.0), (-0.5, 1.0)] {
-            let flank = [
-                level(0.0, 0.0, 0.0),
-                level(0.0, 10.0, 0.0),
-                level(top, 0.0, 10.0),
-            ];
-            let got = patches(0, 0, &[flank], up, CHORD, 1e-6);
-            let [Patch { shape, .. }] = &got[..] else {
-                panic!("{got:?}")
-            };
-            let Shape::Piece { normal, faces } = shape else {
-                panic!("{got:?}")
-            };
-            assert_eq!(*faces, up * side);
-            // It leans by 0.5 over 10, and keeps its own plane.
-            near(normal.dot(up) * side, 0.05 / det::sqrt(1.0025), 1e-12);
+        let out = |share: f64| v(det::sqrt(1.0 - share * share), 0.0, share);
+        for side in [1.0, -1.0] {
+            // It rises outwards by 0.5 over 10, so it leans by 0.05 / √1.0025 = 0.0499 against `side`.
+            // All of it is 50 × √1.0025. The shares of the foot, the top and inside, and what comes of
+            // it along `side`, against it, and as a wall.
+            for (foot, top, inside, want) in [
+                (0.0, 0.0, -0.07, [0, 1, 0]),
+                (0.001, -0.001, -0.07, [0, 1, 0]),
+                (0.001, 0.001, -0.07, [0, 1, 0]),
+                (0.0, 0.001, -0.07, [0, 1, 0]),
+                (0.045, -0.045, -0.07, [0, 1, 0]),
+                (0.055, -0.045, -0.07, [1, 1, 0]),
+                // The surface inside does what it does at the corners: the piece leans for a step in it.
+                (0.01, 0.01, 0.01, [1, 0, 0]),
+                (0.0, 0.0, 0.0, [0, 0, 1]),
+                (0.01, -0.01, 0.0, [1, 1, 0]),
+                // It leans further inside, but not as the piece does.
+                (0.01, 0.01, 0.07, [1, 0, 0]),
+                // Nothing is known of it.
+                (0.01, 0.01, f64::NAN, [1, 0, 0]),
+            ] {
+                let corner = |x: f64, y: f64, z: f64, share: f64| Corner {
+                    at: v(x, y, z * side),
+                    normal: out(share * side),
+                };
+                let flank = Triangle {
+                    corners: [
+                        corner(0.0, 0.0, 0.0, foot),
+                        corner(0.0, 10.0, 0.0, foot),
+                        corner(0.5, 0.0, 10.0, top),
+                    ],
+                    inside: out(inside * side),
+                };
+                let got = patches(0, 0, &[flank], up, CHORD, 1e-6);
+                let share = |patch: &Patch| match patch.shape {
+                    Shape::Piece { faces, .. } => faces.dot(up * side),
+                    _ => panic!("no piece: {patch:?}"),
+                };
+                let sides = [1.0, -1.0, 0.0].map(|s| got.iter().filter(|p| share(p) == s).count());
+                assert_eq!(sides, want, "{foot}, {top}, {inside}");
+                // A wall is measured upright.
+                let whole = if want[2] == 1 {
+                    50.0
+                } else {
+                    50.0 * det::sqrt(1.0025)
+                };
+                near(patch_area(&got), whole, 1e-9);
+            }
         }
-        // 32 ribs as high as 0.5625 are cut in just these places. All of their 64 flanks but the
-        // lowest and the topmost lie between two others. The strip is 2 × 600, and up to 0.28%
-        // wider and 0.22% longer on the ribs.
+    }
+
+    /// 32 ribs as high as 0.5625 are cut from foot to top. All of their 64 flanks but the lowest and the
+    /// topmost lie between two others. The strip is 2 × 600, and up to 0.28% wider and 0.22% longer on
+    /// the ribs.
+    #[test]
+    fn flanks_from_foot_to_top_are_covered() {
+        let up = v(0.0, 0.0, 1.0);
         for along_v in [true, false] {
             let [above, below, covered] = shaded(ribs(32.0, 0.5625, along_v), up);
             assert!(
@@ -1675,35 +1751,46 @@ mod tests {
         }
     }
 
-    /// A flank from the foot of a rib to its top whose corners are not quite level, as on a fitted curve:
-    /// it looks the way it leans, and a corner that looks the other way by a hair takes no half of it.
-    /// Where a corner leans as much as the piece, the surface turns over on the way, and it is cut.
+    /// A strip 12 high and 10 wide that looks up by 0.01 wherever it is read, with a step out by 0.075 that is
+    /// 0.001 high and lies between those places. The first piece leans down by 0.04 for it, over 1.5, and its
+    /// corners and all that was read between them look up.
     #[test]
-    fn a_flank_that_leans_more_than_its_corners_is_whole() {
-        let up = v(0.0, 0.0, 1.0);
-        let leaning = |x: f64, y: f64, z: f64, share: f64| Corner {
-            at: v(x, y, z),
-            normal: v(det::sqrt(1.0 - share * share), 0.0, share),
-        };
-        for side in [1.0, -1.0] {
-            // It rises outwards by 0.5 over 10, so it leans by 0.05 / √1.0025 = 0.0499 against `side`.
-            // All of it is 50 × √1.0025.
-            for (foot, top, pieces) in [
-                (0.001, -0.001, 1),
-                (0.001, 0.001, 1),
-                (0.0, 0.001, 1),
-                (0.045, -0.045, 1),
-                (0.055, -0.045, 2),
-            ] {
-                let flank = [
-                    leaning(0.0, 0.0, 0.0, foot * side),
-                    leaning(0.0, 10.0, 0.0, foot * side),
-                    leaning(0.5, 0.0, 10.0 * side, top * side),
-                ];
-                let got = patches(0, 0, &[flank], up, CHORD, 1e-6);
-                assert_eq!(got.len(), pieces, "{foot}, {top}");
-                assert!(got.iter().any(|p| !faces_along(p, up * side)), "{got:?}");
-                near(patch_area(&got), 50.0 * det::sqrt(1.0025), 1e-9);
+    fn a_piece_over_a_small_step_looks_as_the_surface_does() {
+        let (from, high, out) = (0.45 * 1.5, 0.001, 0.05 * 1.5);
+        for along_v in [false, true] {
+            let face = over_the_unit_square(move |p, q| {
+                let (p, q) = if along_v { (q, p) } else { (p, q) };
+                let z = 12.0 * p;
+                let past = ((z - from) / high).clamp(0.0, 1.0);
+                let steep = past > 0.0 && past < 1.0;
+                let slope = if steep { out / high } else { 0.0 } - 0.01;
+                let normal = v(1.0, 0.0, -slope);
+                let at = v(out * past - 0.01 * z, 10.0 * q, z);
+                (at, normal / normal.len(), 120.0 * normal.len())
+            });
+            let [above, below, covered] = shaded(face, v(0.0, 0.0, 1.0));
+            // 120 and next to nothing for the slopes, 0.01 and, in the first piece, 0.04. Only the step
+            // itself looks down, 10 × 0.075, and no place read shows it.
+            near(above, 120.0, 0.03);
+            near(below, 0.0, 0.0);
+            near(covered, 0.0, 0.0);
+        }
+    }
+
+    /// The normal inside a triangle is read on its own side of the cell's diagonal: closer to the corner off it
+    /// than to the two on it. In the first triangle of a cell that is the second corner, and in the other
+    /// one the last.
+    #[test]
+    fn the_normal_inside_a_triangle_is_read_there() {
+        for face in [ball(15.0, 1.0), ball_on_its_side(15.0), ring(20.0, 5.0)] {
+            for (i, triangle) in read(face).unwrap().iter().enumerate() {
+                near(triangle.inside.len(), 1.0, 1e-12);
+                let far = triangle.corners.map(|c| c.normal.dist(triangle.inside));
+                let off = far[1 + i % 2];
+                assert!(
+                    far.iter().all(|other| off <= *other + 1e-12),
+                    "{i}: {far:?}"
+                );
             }
         }
     }
@@ -1723,7 +1810,7 @@ mod tests {
                 corner(-1.0, 5.0, 0.0, [0.8, 0.6]),
                 corner(noise, 0.0, 10.0, [1.0, 0.0]),
             ];
-            let got = patches(0, 0, &[wall], up, CHORD, 1e-6);
+            let got = patches(0, 0, &[even(wall)], up, CHORD, 1e-6);
             assert_eq!(got.len(), 1);
             let Shape::Piece { normal, faces } = got[0].shape else {
                 panic!("no piece")

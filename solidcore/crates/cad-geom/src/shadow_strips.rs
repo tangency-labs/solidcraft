@@ -29,7 +29,7 @@ use std::ops::Range;
 use cad_values::Vec3;
 
 use self::grid::{Grid, Rect};
-pub use self::pieces::{Corner, Reading, Trimmed, patches, triangles};
+pub use self::pieces::{Corner, Reading, Triangle, Trimmed, patches, triangles};
 use self::seen::Seen;
 use self::strips::{Covered, covered};
 use self::walls::{footprint, is_wall, side_of, stuck};

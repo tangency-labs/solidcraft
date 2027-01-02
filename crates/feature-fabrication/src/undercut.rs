@@ -62,8 +62,8 @@ const COARSE_TURN: f64 = 2.0 * PIECE_TURN;
 /// How much further along the pull a face must lie to block another where one of them is a piece,
 /// as a part of how far the pieces may lie off.
 const PIECE_HEIGHT: f64 = 0.1;
-/// The most pieces a curved face is read in, and the most triangles they are cut from: 38 MB of them,
-/// and up to 88 MB of corners while they are made. A ball takes about 4,000, and one of 2.2 m radius
+/// The most pieces a curved face is read in, and the most triangles they are cut from: 44 MB of them,
+/// and up to 94 MB of corners while they are made. A ball takes about 4,000, and one of 2.2 m radius
 /// not yet more than this.
 const MOST_PIECES: usize = 262_144;
 /// The most pieces of all curved faces of a body together, which are held at once. Each takes about
