@@ -483,7 +483,8 @@ fn a_block_joined_across_a_shelled_circle_to_rectangle_loft_builds() {
         {"command": "solid.shell", "params": {"faces": [[-24.454, 4.6108, 100], [-27.0554, -15.1362, 0]], "thickness": 2}}
     ]);
     s.run_script(&steps).unwrap();
-    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    let state = s.model.state();
+    let [only] = state.bodies.as_slice() else { panic!("one body") };
     let (name, shell) = (only.name.clone(), solidcraft_kernel::measure(&only.body).unwrap().volume);
     let block = json!([
         {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 0], "x_dir": [0, -1, 0], "y_dir": [0, 0, 1]}}},
@@ -492,7 +493,8 @@ fn a_block_joined_across_a_shelled_circle_to_rectangle_loft_builds() {
         {"command": "solid.extrude", "params": {"distance": 70, "operation": "join"}}
     ]);
     s.run_script(&block).unwrap();
-    let [joined] = &s.model.state().bodies[..] else { panic!("one body") };
+    let state = s.model.state();
+    let [joined] = state.bodies.as_slice() else { panic!("one body") };
     assert!(joined.body.validity().is_empty(), "{:?}", joined.body.validity());
     let v = volume(&s, &name);
     assert!(v > shell && v < shell + 70.0 * 25.0 * 29.5, "{v} against the shell's {shell}");
@@ -542,6 +544,37 @@ fn two_cones_two_tolerances_apart_join_as_one() {
     let one = std::f64::consts::PI * 49.7 * (26.3 * 26.3 + 26.3 * 13.15 + 13.15 * 13.15) / 3.0;
     let made = volume(&s, "B");
     assert!((made - one).abs() < 0.05, "{made} for {one}");
+}
+
+/// Two boxes that share a side, one turned by 0.2 degrees about the middle line of that side, join
+/// in both orders and turned either way (#43110). They overlap on one half of the side, in a
+/// kite of area 2^2 tan(0.1 degrees), 60 mm long: 24000 - 240 tan(0.1 degrees) mm³ in all.
+#[test]
+fn a_box_turned_a_hair_about_the_side_it_shares_joins() {
+    let want = 24_000.0 - 240.0 * 0.1f64.to_radians().det_tan();
+    let mut wrong = Vec::new();
+    for angle in ["0.2 deg", "-0.2 deg"] {
+        for (target, tool) in [("A", "B"), ("B", "A")] {
+            let mut s = crate::session();
+            for (name, x) in [("A", -50), ("B", 0)] {
+                let size = json!({"corner": [x, 0, -2], "length": 50, "width": 60, "height": 4, "operation": "new", "body_name": name});
+                s.execute("solid.box", &size).unwrap();
+            }
+            s.execute("solid.move", &json!({"bodies": ["B"], "origin": [0, 0, 0], "axis": [0, 1, 0], "angle": angle})).unwrap();
+            if let Err(e) = s.execute("solid.combine", &json!({"target": target, "tools": [tool], "operation": "join"})) {
+                wrong.push(format!("{angle}, {target} + {tool}: {e}"));
+                continue;
+            }
+            let state = s.model.state();
+            let body = &state.body(target).unwrap().body;
+            let (made, bodies, found) = (volume(&s, target), state.bodies.len(), body.validity());
+            // the strip where the two cross can follow either box's face, 3e-6 mm³ at most
+            if (made - want).abs() > 1e-5 || bodies != 1 || body.shell_count() != 1 || !found.is_empty() {
+                wrong.push(format!("{angle}, {target} + {tool}: {bodies} bodies, {made} for {want}, {found:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A ring in a tube that touches it all round but for 0.000913 mm between their axes (#38841). Both
@@ -633,7 +666,8 @@ fn a_revolved_ring_segment_joins_its_face_revolved_the_other_way() {
         .unwrap();
     let nine = volume(&s, "Body1");
     s.run_script(&json!([{"command": "solid.revolve", "params": {"angle": "9 deg", "axis": "Z", "face": [234.7708341243822, 0, 33.90317822940949], "face_body": "Body1", "operation": "join"}}])).unwrap();
-    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    let state = s.model.state();
+    let [only] = state.bodies.as_slice() else { panic!("one body") };
     assert!(only.body.validity().is_empty(), "{:?}", only.body.validity());
     let joined = volume(&s, "Body1");
     assert!((joined - 2.0 * nine).abs() < 1e-6 * joined, "{joined} vs 2 × {nine}");
@@ -667,7 +701,8 @@ fn a_cut_from_a_side_face_across_a_slot_cut_in_five_regions_builds() {
         {"command": "solid.extrude", "params": {"sketch": "Side", "distance": "80 mm", "direction": "negative", "operation": "cut"}}
     ]);
     s.run_script(&steps).unwrap();
-    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    let state = s.model.state();
+    let [only] = state.bodies.as_slice() else { panic!("one body") };
     assert!(only.body.validity().is_empty(), "{:?}", only.body.validity());
     let slot = std::f64::consts::PI * 256.0 + 38.0 * 32.0;
     let want = 80.0 * 75.0 * 48.0 - slot * 75.0 - (80.0 * 65.0 * 36.0 - slot * 65.0);
@@ -740,17 +775,61 @@ fn a_hole_drawn_as_a_circle_with_a_polygon_a_hair_off_it_extrudes_as_one_hole() 
     }
 }
 
-/// #11924: two halves of a circle, split by an arc drawn almost on it, cut together. The
-/// unpicked slivers a micron wide between the circle and the arc made the merged outline fail to
-/// extrude, and would leave walls a micron thick; the extrude takes them along and cuts the
-/// halves and the slivers, 1.5 mm deep.
+/// #11924: two halves of a circle, split by an arc drawn almost on it, cut together 1.5 mm deep.
+/// The slivers a micron wide between the circle and the arc were not picked.
+///
+/// As reported (the arc's centre 1.4 micron off), the extrude builds and cuts what was picked: the
+/// circle's half, the arc's half, and two strips of the circle over the short sides. It was refused
+/// while the sketch still split the outline at caps under a millionth of a millimetre wide (#45522).
+///
+/// With the arc 1.6 micron off, those caps are wide enough to stay, and the picked halves alone are
+/// refused. The extrude then takes the slivers along: it cuts the whole circle and what the arc's
+/// half has beyond it.
 #[test]
 fn a_cut_of_regions_split_by_hairline_slivers_takes_the_slivers_along() {
-    let s = replay(include_str!("../../../../examples/regressions/hairline_slivers_between_picked_regions.json"));
-    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
-    assert!(errors.is_empty(), "{errors:?}");
-    let removed = 14.0 * 8.0 * 12.0 - volume(&s, "Body1");
-    assert!((removed - 2.650_719).abs() < 1e-3, "{removed}");
+    let mut script: Value =
+        serde_json::from_str(include_str!("../../../../examples/regressions/hairline_slivers_between_picked_regions.json")).unwrap();
+    let pi = std::f64::consts::PI;
+    // The circle's radius, the height of the arc's ends over its centre, and that centre.
+    let (r, h, at) = (0.75_f64, 8.447257438463492 - 7.698628719231746, [37.45, 7.698628719231746]);
+    // Half a disc of radius `r`, and the part of it beyond a line `c` from the centre.
+    let half = |r: f64| pi * r * r / 2.0;
+    let beyond = |r: f64, c: f64| r * r * (c / r).det_acos() - c * (r * r - c * c).sqrt();
+    // The arc's radius with its centre `d` beside the circle's, and its half: up to the line
+    // through its ends, which passes `d` from its centre.
+    let arc = |d: f64| (d * d + h * h).sqrt();
+    let arc_half = |d: f64| 2.0 * half(arc(d)) - beyond(arc(d), d);
+    let removed = |script: &Value| {
+        let s = replay_value(script);
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let body = s.model.state().body("Body1").unwrap().body.clone();
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        14.0 * 8.0 * 12.0 - volume(&s, "Body1")
+    };
+
+    let got = removed(&script);
+    let want = 1.5 * (half(r) + arc_half(37.45 - 37.44862872851365) + beyond(r, h));
+    assert!((got - want).abs() < 1e-6, "as reported: {got} against {want}");
+
+    // The arc and the circle meet `x` from the circle's centre, `y` over and under it.
+    let d = 0.0016;
+    let x = (h * h - r * r) / (2.0 * d);
+    let y = (r * r - x * x).sqrt();
+    let points = script["commands"][1]["params"]["feature"]["sketch"]["points"].as_array_mut().unwrap();
+    let mut put = |id: &str, axis: usize, to: f64| points.iter_mut().find(|p| p["id"] == id).unwrap()["pos"][axis] = json!(to);
+    // The arcs' centres only move sideways: level with the circles' to the last digit, the cut is
+    // refused.
+    put("a1.center", 0, at[0] - 5.0 + d);
+    put("a2.center", 0, at[0] - d);
+    for (id, to) in [("p6", at[0] - 5.0 - x), ("p7", at[0] + x)] {
+        put(id, 0, to);
+        put(id, 1, at[1] - y);
+    }
+    let got = removed(&script);
+    let lens = beyond(arc(d), -x - d) - beyond(r, -x);
+    let want = 1.5 * (2.0 * half(r) + lens);
+    assert!((got - want).abs() < 1e-6, "with the slivers: {got} against {want}");
 }
 
 /// #40959: a pocket cut with an outline of splines drawn twice, up to 0.008 mm apart. The
@@ -10356,8 +10435,10 @@ fn a_leaning_barrel_saved_by_0_73_0_opens_with_its_side() {
 /// #39099: Blend Surface, stitched, from one solid slot's rim to that of another above it, turned a
 /// quarter. `blend-ending-on-a-slot-0.71.0.sc` was saved by the 0.71.0 release CLI. The check
 /// refused the sewn body: two of its edges were left narrower than the next step made them. The
-/// design opens as it was saved, and the same blend builds in a new design. With "Certify geometry"
-/// off, as in a new design: with it on, 0.70.0 and 0.71.0 refuse the blend too.
+/// blend builds again, in the saved design and in a new one. Its boundary now lies nearer the
+/// slots' edges than the 0.0322 mm it was saved with, so the design keeps the saved body and says
+/// it came out differently. With "Certify geometry" off, as in a new design: with it on, 0.70.0 and
+/// 0.71.0 refuse the blend too.
 #[test]
 fn a_blend_that_ends_on_a_slot_builds_as_saved_by_0_71_0() {
     solidcraft_kernel::rigor::following_designs(blend_that_ends_on_a_slot);
@@ -10368,8 +10449,8 @@ fn blend_that_ends_on_a_slot() {
     let mut opened = crate::session();
     assert!(!opened.doc.certify_geometry);
     let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
-    assert!(!reply.to_string().contains("differently"), "{reply}");
-    let rebuilt = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    assert!(reply.to_string().contains("differently"), "{reply}");
+    let rebuilt = Session::new(solidcraft_io::read_design(&std::fs::read(&path).unwrap()).unwrap());
     let mut new = crate::session();
     for (sketch, z, body, lines) in [
         ("SLow", 0.0, "Low", [[[-10.0, -10.0], [10.0, -10.0]], [[10.0, 10.0], [-10.0, 10.0]]]),
@@ -10396,11 +10477,12 @@ fn blend_that_ends_on_a_slot() {
         json!([[15.042234337, 1.7481778, 40], [-4.4452842, 31.852173339, 40], [-15.042234337, 1.7481778, 40], [-4.4452842, -31.852173339, 40]]);
     let blend = json!({"from": {"body": "Low", "edges": low}, "to": {"body": "High", "edges": high}, "continuity": ["g2", "g0"], "stitch": true});
     new.execute("surface.blend", &blend).unwrap();
-    for (what, s) in [("opened", &opened), ("rebuilt", &rebuilt), ("new", &new)] {
+    // The rebuilt blend's boundary lies within 0.0005 mm of the slots' edges.
+    for (what, s, volume) in [("opened", &opened, 58571.585), ("rebuilt", &rebuilt, 58572.522), ("new", &new, 58572.522)] {
         let bodies = s.model.state().bodies.clone();
         assert!(s.model.results.iter().all(|r| r.error.is_none()) && bodies.len() == 1 && bodies[0].is_closed(), "{what}");
         let made = solidcraft_kernel::measure(&bodies[0].body).unwrap().volume;
-        assert!((made - 58571.585).abs() < 1e-2, "{what}: {made} mm³");
+        assert!((made - volume).abs() < 1e-2, "{what}: {made} mm³");
     }
 }
 

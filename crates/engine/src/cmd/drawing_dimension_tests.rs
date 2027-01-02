@@ -6686,6 +6686,64 @@ fn a_corner_shared_with_a_hidden_part_is_dimensioned_without_a_path() {
     }
 }
 
+/// A view of another configuration names a part by where that configuration keeps it (follow-up to
+/// #44554): the design moves the box into component A, whose occurrence the view hides, and the row
+/// the view draws leaves the box out of A. Its corners are named and its dimension has no warning; a
+/// view of the design itself leaves the box out.
+#[test]
+fn a_corner_is_named_where_the_views_configuration_keeps_its_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 80, "body_name": "Box"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "operation": "new_body", "body_name": "Other"}));
+    run(&mut s, "component.create", json!({"name": "A", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Box"], "component": "A"}));
+    let transfer = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::BodyTransfer { .. })).unwrap().name.clone();
+    run(&mut s, "config.configure", json!({"params": [], "features": [transfer]}));
+    run(&mut s, "config.row", json!({"name": "In A", "values": {(format!("suppress:{transfer}")): false}}));
+    run(&mut s, "config.row", json!({"name": "Apart", "values": {(format!("suppress:{transfer}")): true}}));
+    run(&mut s, "config.activate", json!({"row": "In A"}));
+    let hidden = s.doc.first_path(s.doc.model_body_component(s.model.state().body("Box").unwrap()));
+    assert_eq!(hidden.len(), 1, "the design keeps the box in A");
+    let (mut s, view) = drawn_from_the_front(s);
+    let v = ids::encode(view);
+    let across = json!({"view": v, "kind": {"linear": {"a": [0, 0, 0], "b": [100, 0, 0], "direction": "horizontal"}}});
+    run(&mut s, "drawing.view.edit", json!({"view": v, "set": {"hide": [hidden]}}));
+    let e = refused(&mut s, across.clone());
+    assert!(e.contains("doesn't draw that part"), "{e}");
+    run(&mut s, "drawing.view.edit", json!({"view": v, "set": {"configuration": "Apart"}}));
+    let added = run(&mut s, ADD, across);
+    assert!((added["value"].as_f64().unwrap() - 100.0).abs() < 1e-9, "{added}");
+    let read = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
+    assert!(read["warnings"].is_null(), "{read}");
+    run(&mut s, "drawing.view.edit", json!({"view": v, "set": {"configuration": "active"}}));
+    let read = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
+    assert!(read["warnings"][0].as_str().is_some_and(|w| w.contains("doesn't draw this part now")), "{read}");
+}
+
+/// A body the view's configuration leaves out keeps the place the design gives it: hidden there, it
+/// takes no part in naming a corner it shares with a body the view draws.
+#[test]
+fn a_corner_shared_with_a_hidden_part_the_views_configuration_leaves_out_is_named() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 80, "body_name": "Left"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 80, "corner": [100, 0, 0], "operation": "new", "body_name": "Right"}));
+    let right_box = s.doc.features.last().unwrap().name.clone();
+    run(&mut s, "component.from_bodies", json!({"bodies": ["Right"]}));
+    let right = s.doc.first_path(s.doc.model_body_component(s.model.state().body("Right").unwrap()));
+    assert_eq!(right.len(), 1, "the design keeps it in a component");
+    run(&mut s, "config.configure", json!({"params": [], "features": [right_box]}));
+    run(&mut s, "config.row", json!({"name": "Both", "values": {(format!("suppress:{right_box}")): false}}));
+    run(&mut s, "config.row", json!({"name": "Left only", "values": {(format!("suppress:{right_box}")): true}}));
+    run(&mut s, "config.activate", json!({"row": "Both"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let v = ids::encode(view);
+    run(&mut s, "drawing.view.edit", json!({"view": v, "set": {"hide": [right], "configuration": "Left only"}}));
+    let across = json!({"view": v, "kind": {"linear": {"a": [0, 0, 0], "b": [100, 0, 0], "direction": "horizontal"}}});
+    let added = run(&mut s, ADD, across);
+    let kind = &added["record"]["kind"]["linear"];
+    assert_eq!((&kind["a"]["body"], &kind["b"]["body"]), (&json!("Left"), &json!("Left")), "{added}");
+}
+
 /// A view that shows only what the design shows (#22107) leaves out a body hidden in the browser: a
 /// dimension on it is refused in words that say so, and one added before warns until the body is
 /// shown again. A view of every body still takes it.
@@ -8454,6 +8512,50 @@ fn a_flat_pattern_view_dimensions_its_flat() {
             let found = s.execute("drawing.scene.line", &at).unwrap();
             assert!(found["flat"]["place"].get("edge").is_some(), "{scale} {turn}: {found} at {p}");
         }
+    }
+}
+
+/// On a detail of a flat pattern view (#35304), a flat pattern dimension reads the flat's own size and is
+/// laid out at the detail's scale: the cut-out's centre is 30 mm from the left edge, 60 on paper at
+/// 2:1, and its diameter 10. One that measures to the right edge, or along the whole bend line, past
+/// the region, is refused, and so is one of the model's edges. A pick finds the flat's cut-out in the
+/// region, and nothing past its circle. Saved and opened again, both read the same.
+#[test]
+fn a_detail_of_a_flat_view_dimensions_its_flat() {
+    let (mut s, flat, _) = flat_plate("1:1", 0);
+    let region = json!({"circle": {"centre": [20, 35], "radius": 22}});
+    let made =
+        run(&mut s, "drawing.view.detail", json!({"parent": ids::encode(flat), "boundary": region, "scale": "2:1", "place": {"at": [340, 150]}}));
+    let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let from_left = add_flat(&mut s, detail, json!({"flat_distance": {"a": {"hole": [30, 35]}, "b": {"edge": [0, 35]}}}));
+    let [a, b] = dimension_line(&from_left);
+    assert!((value_of(&from_left) - 30.0).abs() < 1e-9 && (a.dist(b) - 60.0).abs() < 1e-6, "{from_left}");
+    let diameter = add_flat(&mut s, detail, json!({"flat_radial": {"hole": {"hole": [30, 35]}}}));
+    assert!((value_of(&diameter) - 10.0).abs() < 1e-9, "{diameter}");
+    for (kind, why) in [
+        (json!({"flat_distance": {"a": {"hole": [30, 35]}, "b": {"edge": [100, 35]}}}), "outside the detail"),
+        (json!({"flat_length": {"line": {"bend": 1}}}), "outside the detail"),
+        (json!({"length": {"edge": [50, 60, 2]}}), "nothing on it points at the model"),
+    ] {
+        let said = refused(&mut s, json!({"view": ids::encode(detail), "kind": kind}));
+        assert!(said.contains(why), "{kind}: {said}");
+    }
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let mut under = |x: f64, y: f64| {
+        let at = [340.0 + (x - 20.0) * 2.0, 150.0 + (y - 35.0) * 2.0];
+        s.execute("drawing.scene.line", &json!({"sheet": sheet, "point_mm": at, "band_mm": 1.0})).unwrap()
+    };
+    let hole = under(35.0, 35.0);
+    assert!(hole["flat"]["place"].get("hole").is_some(), "{hole}");
+    // On the left edge 21 mm above the region's middle: in its box, 29 mm from its centre.
+    let past = under(0.0, 56.0);
+    assert!(past.get("flat").is_none_or(Value::is_null), "{past}");
+
+    let drawing = s.open_drawing.unwrap();
+    let mut opened = reopened(&mut s, drawing, "flat-detail-dimensions.sc");
+    for added in [&from_left, &diameter] {
+        let p = json!({"dimension": added["dimension"]});
+        assert_eq!(run(&mut opened, INSPECT, p.clone())["value"], run(&mut s, INSPECT, p)["value"]);
     }
 }
 

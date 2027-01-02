@@ -45,7 +45,7 @@ use crate::drawing_dimension_paper::{
     set_dimension_text,
 };
 use crate::drawing_scene::{NO_PLACE, ShapeNow, moved};
-use crate::drawing_view::Room;
+use crate::drawing_view::{NamedBodies, Room};
 use crate::params::bad;
 use crate::schema::drawing_dimension::{
     AddParams, AngleLineParam, ArmParam, ArrowResult, AttachParams, AttachPickParam, BendParam, CandidateResult, CentreEndParam, CentrePickParam,
@@ -221,10 +221,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         ),
 ];
 
-/// Whether body `name`, placed through `path`, counts when a corner is named on `drawn`: every
+/// Whether body `name`, placed through `path`, counts when a corner is named on a view: every
 /// body when the view could not be resolved, otherwise the bodies that view draws (#25952).
-fn body_is_drawn(s: &Session, drawn: Option<&crate::drawing_view::DrawnView>, path: &[u64], name: &str) -> bool {
-    drawn.is_none_or(|view| crate::drawing_view::left_out_named(s, view, path, name).is_none())
+fn body_is_drawn(drawn: Option<&NamedBodies>, path: &[u64], name: &str) -> bool {
+    drawn.is_none_or(|bodies| bodies.left_out(path, name).is_none())
 }
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -277,7 +277,7 @@ fn new_dimension(s: &mut Session, request: AddParams) -> Result<(Drawing, Dimens
         }
         _ => None,
     };
-    let names = Names { s, drawn: drawn.as_ref(), cmd: ADD, along };
+    let names = Names { s, drawn: drawn.as_ref().map(|view| NamedBodies::new(s, view)), cmd: ADD, along };
     let (doc, model) = (&s.doc, &s.model);
     let edge = |e: &EdgeParam| names.edge(e);
     let corner = |c: &CornerParam| names.corner(c);
@@ -541,7 +541,7 @@ fn angle_line(
 /// rule for add and attach.
 struct Names<'a> {
     s: &'a Session,
-    drawn: Option<&'a crate::drawing_view::DrawnView>,
+    drawn: Option<NamedBodies<'a>>,
     cmd: &'static str,
     /// The unit direction the dimension measures along, in the design's frame, for a point picked
     /// where no corner is to be a circle's or an arc's outermost point that way (#28247); `None`
@@ -555,8 +555,8 @@ impl Names<'_> {
     }
 
     fn corner(&self, c: &CornerParam) -> Result<ModelPoint> {
-        let drawn = |name: &str| body_is_drawn(self.s, self.drawn, &c.path, name);
-        let view = self.drawn.map(|d| &d.view);
+        let drawn = |name: &str| body_is_drawn(self.drawn.as_ref(), &c.path, name);
+        let view = self.drawn.as_ref().map(|d| &d.view.view);
         self.s.doc.corner_reference_along(&self.s.model, &c.pick, &c.path, view, drawn, self.along).map_err(|why| bad(self.cmd, why.to_string()))
     }
 
@@ -1070,8 +1070,9 @@ impl Slot<'_> {
                         }
                         ModelPoint::Centre(_) => return Err(bad(cmd, CENTRE_REFERENCE)),
                     };
+                    let bodies = drawn.map(|view| NamedBodies::new(s, view));
                     *point = doc
-                        .corner_reference_on(model, p, &path, drawn.map(|d| &d.view), |name| body_is_drawn(s, drawn, &path, name))
+                        .corner_reference_on(model, p, &path, drawn.map(|d| &d.view), |name| body_is_drawn(bodies.as_ref(), &path, name))
                         .map_err(named)?;
                 }
             }
@@ -1258,7 +1259,7 @@ fn attached(s: &mut Session, request: &AttachParams) -> Result<Value> {
     let dimension = copy.dimension(id).ok_or_else(unknown)?.clone();
     let kind = {
         let drawn = crate::drawing_view::drawn_view(s, &copy, dimension.view).ok();
-        let names = Names { s, drawn: drawn.as_ref(), cmd: ATTACH, along: None };
+        let names = Names { s, drawn: drawn.as_ref().map(|view| NamedBodies::new(s, view)), cmd: ATTACH, along: None };
         attached_kind(s, &copy, &dimension, request.slot, &request.pick, &names)?
     };
     check_drawn(s, &copy, dimension.view, kind.references(), ATTACH)?;
@@ -1438,6 +1439,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             // set's direction (#28247), as add names it.
             let along = resolved.as_ref().and_then(|resolved| along_view(&resolved.basis, direction));
             let drawn = resolved.map(|resolved| crate::drawing_view::DrawnView::new(s, resolved));
+            let bodies = drawn.as_ref().map(|view| NamedBodies::new(s, view));
             let name = |p: &SetPointParam| match p {
                 SetPointParam::Corner(c) => s
                     .doc
@@ -1446,7 +1448,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
                         &c.pick,
                         &c.path,
                         drawn.as_ref().map(|d| &d.view),
-                        |body| body_is_drawn(s, drawn.as_ref(), &c.path, body),
+                        |body| body_is_drawn(bodies.as_ref(), &c.path, body),
                         along,
                     )
                     .map_err(|why| bad(EDIT, why.to_string())),
