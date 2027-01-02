@@ -56,6 +56,14 @@ pub trait GnScalar:
     const JOINT_OFFSET: bool = false;
     /// `T(double)`.
     fn of(d: f64) -> Self;
+    /// True only when `self` is an exact additive/multiplicative zero whose products with any
+    /// value are exact zero and whose addition to any value is bit-for-bit that value.
+    /// Defaults to `false` (preserving `f64` signed-zero/NaN and `Ivl` `1e-300` widening
+    /// semantics); overridden for [`super::taylor_model::TmN`].
+    #[inline]
+    fn is_exact_zero(&self) -> bool {
+        false
+    }
     /// `sm_Positive`: (every number in) it is positive.
     fn is_positive(self) -> bool;
     /// `sm_Sqrt`: `smos_Sqrt` for `double`, the enclosure for `sm_Ivl`.
@@ -293,7 +301,15 @@ fn cauchy_at<T: GnScalar>(a: &[[T; STORE_E + 1]], b: &[[T; STORE_E + 1]], i: usi
     let rows_b = b.iter().take(i + 1).rev();
     for (ra, rb) in a.iter().take(i + 1).zip(rows_b) {
         for (&x, &y) in ra.iter().take(k + 1).zip(rb.iter().take(k + 1).rev()) {
-            sum = sum + x * y;
+            if x.is_exact_zero() || y.is_exact_zero() {
+                continue;
+            }
+            let prod = x * y;
+            sum = if sum.is_exact_zero() {
+                prod
+            } else {
+                sum + prod
+            };
         }
     }
     sum
@@ -327,7 +343,15 @@ fn cauchy_valued_at<T: GnScalar>(
         let xa = ra.iter().skip(k1_lo).take(count);
         let yb = rb.iter().take(k - k1_lo + 1).rev().take(count);
         for (&x, &y) in xa.zip(yb) {
-            sum = sum + x * y;
+            if x.is_exact_zero() || y.is_exact_zero() {
+                continue;
+            }
+            let prod = x * y;
+            sum = if sum.is_exact_zero() {
+                prod
+            } else {
+                sum + prod
+            };
         }
     }
     sum
@@ -459,7 +483,13 @@ impl<T: GnScalar> Ser<T> {
             let k_len = tr.max_k(i) + 1;
             for (k, ((o, &x), &y)) in ro.iter_mut().zip(ra).zip(rb).enumerate().take(k_len) {
                 if tr.unskipped(i, k) {
-                    *o = x + y;
+                    *o = if y.is_exact_zero() {
+                        x
+                    } else if x.is_exact_zero() {
+                        y
+                    } else {
+                        x + y
+                    };
                 }
             }
         }
@@ -487,7 +517,7 @@ impl<T: GnScalar> Ser<T> {
             let k_len = tr.max_k(i) + 1;
             for (k, ((o, &x), &y)) in ro.iter_mut().zip(ra).zip(rb).enumerate().take(k_len) {
                 if tr.unskipped(i, k) {
-                    *o = x - y;
+                    *o = if y.is_exact_zero() { x } else { x - y };
                 }
             }
         }
@@ -497,31 +527,7 @@ impl<T: GnScalar> Ser<T> {
     /// coefficient `tr` does not compute (as every result of these operations under `tr`
     /// is): each computed coefficient is `c + b f`, rounded as the two operations round it.
     pub fn add_scaled(&mut self, b: &Self, f: T, tr: Trunc) {
-        let i_len = tr.max_i() + 1;
-        for (i, (row, rb)) in self
-            .c
-            .rows_mut()
-            .iter_mut()
-            .zip(b.c.rows())
-            .enumerate()
-            .take(i_len)
-        {
-            let k_len = tr.max_k(i) + 1;
-            for (k, (x, &y)) in row.iter_mut().zip(rb).enumerate().take(k_len) {
-                if tr.unskipped(i, k) {
-                    *x = *x + y * f;
-                }
-            }
-        }
-    }
-
-    /// [`Ser::add_scaled`] for a `b` that is 0 by construction at every total degree
-    /// `i + k` below `v` (a product of `v` factors without constant terms): those
-    /// coefficients of `self` are left as they are, as adding an exact 0 leaves them; in
-    /// f64 bit for bit [`Ser::add_scaled`]'s, in intervals the same or narrower (b's stored
-    /// coefficients there are the rounding of exact zeros).
-    pub fn add_scaled_from(&mut self, b: &Self, f: T, v: usize, tr: Trunc) {
-        if tr.degree < v {
+        if f.is_exact_zero() {
             return;
         }
         let i_len = tr.max_i() + 1;
@@ -535,8 +541,37 @@ impl<T: GnScalar> Ser<T> {
         {
             let k_len = tr.max_k(i) + 1;
             for (k, (x, &y)) in row.iter_mut().zip(rb).enumerate().take(k_len) {
-                if i + k >= v && tr.unskipped(i, k) {
-                    *x = *x + y * f;
+                if tr.unskipped(i, k) && !y.is_exact_zero() {
+                    let prod = y * f;
+                    *x = if x.is_exact_zero() { prod } else { *x + prod };
+                }
+            }
+        }
+    }
+
+    /// [`Ser::add_scaled`] for a `b` that is 0 by construction at every total degree
+    /// `i + k` below `v` (a product of `v` factors without constant terms): those
+    /// coefficients of `self` are left as they are, as adding an exact 0 leaves them; in
+    /// f64 bit for bit [`Ser::add_scaled`]'s, in intervals the same or narrower (b's stored
+    /// coefficients there are the rounding of exact zeros).
+    pub fn add_scaled_from(&mut self, b: &Self, f: T, v: usize, tr: Trunc) {
+        if tr.degree < v || f.is_exact_zero() {
+            return;
+        }
+        let i_len = tr.max_i() + 1;
+        for (i, (row, rb)) in self
+            .c
+            .rows_mut()
+            .iter_mut()
+            .zip(b.c.rows())
+            .enumerate()
+            .take(i_len)
+        {
+            let k_len = tr.max_k(i) + 1;
+            for (k, (x, &y)) in row.iter_mut().zip(rb).enumerate().take(k_len) {
+                if i + k >= v && tr.unskipped(i, k) && !y.is_exact_zero() {
+                    let prod = y * f;
+                    *x = if x.is_exact_zero() { prod } else { *x + prod };
                 }
             }
         }
@@ -579,6 +614,11 @@ impl<T: GnScalar> Ser<T> {
     /// Writes `self * f` at every coefficient `tr` computes into `out`, leaving other slots
     /// of `out` untouched.
     pub fn scale_into(&self, f: T, tr: Trunc, out: &mut Self) {
+        if f.is_exact_zero() {
+            out.zero_computed(tr);
+            return;
+        }
+        let zero = T::of(0.0);
         let i_len = tr.max_i() + 1;
         for (i, (ro, ra)) in out
             .c
@@ -591,7 +631,7 @@ impl<T: GnScalar> Ser<T> {
             let k_len = tr.max_k(i) + 1;
             for (k, (o, &x)) in ro.iter_mut().zip(ra).enumerate().take(k_len) {
                 if tr.unskipped(i, k) {
-                    *o = x * f;
+                    *o = if x.is_exact_zero() { zero } else { x * f };
                 }
             }
         }
@@ -599,11 +639,15 @@ impl<T: GnScalar> Ser<T> {
 
     /// Multiplies every coefficient `tr` computes by `f` in place.
     pub fn scale_in_place(&mut self, f: T, tr: Trunc) {
+        if f.is_exact_zero() {
+            self.zero_computed(tr);
+            return;
+        }
         let i_len = tr.max_i() + 1;
         for (i, row) in self.c.rows_mut().iter_mut().enumerate().take(i_len) {
             let k_len = tr.max_k(i) + 1;
             for (k, x) in row.iter_mut().enumerate().take(k_len) {
-                if tr.unskipped(i, k) {
+                if tr.unskipped(i, k) && !x.is_exact_zero() {
                     *x = *x * f;
                 }
             }
@@ -651,7 +695,14 @@ impl<T: GnScalar> Ser<T> {
             let k_len = tr.max_k(i) + 1;
             for (k, (o, &x)) in ro.iter_mut().zip(ra).enumerate().take(k_len) {
                 if tr.unskipped(i, k) {
-                    *o = x + cauchy_at(b_rows, c_rows, i, k);
+                    let p = cauchy_at(b_rows, c_rows, i, k);
+                    *o = if p.is_exact_zero() {
+                        x
+                    } else if x.is_exact_zero() {
+                        p
+                    } else {
+                        x + p
+                    };
                 }
             }
         }
@@ -1002,7 +1053,20 @@ impl<T: GnScalar> VSer<T> {
                     let s0 = cauchy_at(p0r, q0r, i, k);
                     let s1 = cauchy_at(p1r, q1r, i, k);
                     let s2 = cauchy_at(p2r, q2r, i, k);
-                    *x = (s0 + s1) + s2;
+                    let s01 = if s1.is_exact_zero() {
+                        s0
+                    } else if s0.is_exact_zero() {
+                        s1
+                    } else {
+                        s0 + s1
+                    };
+                    *x = if s2.is_exact_zero() {
+                        s01
+                    } else if s01.is_exact_zero() {
+                        s2
+                    } else {
+                        s01 + s2
+                    };
                 }
             }
         }
@@ -1041,9 +1105,10 @@ impl<T: GnScalar> VSer<T> {
             let k_len = tr.max_k(i) + 1;
             for (k, ((x0, x1), x2)) in r0.iter_mut().zip(r1).zip(r2).enumerate().take(k_len) {
                 if tr.unskipped(i, k) {
-                    *x0 = cauchy_at(p1r, q2r, i, k) - cauchy_at(p2r, q1r, i, k);
-                    *x1 = cauchy_at(p2r, q0r, i, k) - cauchy_at(p0r, q2r, i, k);
-                    *x2 = cauchy_at(p0r, q1r, i, k) - cauchy_at(p1r, q0r, i, k);
+                    let sub_z = |a: T, b: T| if b.is_exact_zero() { a } else { a - b };
+                    *x0 = sub_z(cauchy_at(p1r, q2r, i, k), cauchy_at(p2r, q1r, i, k));
+                    *x1 = sub_z(cauchy_at(p2r, q0r, i, k), cauchy_at(p0r, q2r, i, k));
+                    *x2 = sub_z(cauchy_at(p0r, q1r, i, k), cauchy_at(p1r, q0r, i, k));
                 }
             }
         }

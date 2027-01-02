@@ -46,8 +46,6 @@ use super::tay::{Ring, TayScalar};
 pub const TM_DEG: usize = 10;
 /// The most coefficients a [`TmN`] holds.
 pub const TM_MAX: usize = 16;
-/// The most coefficients of a product before truncation.
-const FULL: usize = 2 * TM_MAX - 1;
 
 const ZERO: Ivl = Ivl::new(0.0, 0.0);
 
@@ -124,7 +122,7 @@ fn times_power_range(x: Ivl, j: usize) -> Ivl {
     if j % 2 == 1 {
         let (a, b) = (x.lo.abs(), x.hi.abs());
         let m = if a < b { b } else { a };
-        Ivl::checked(-m, m)
+        Ivl::checked_symmetric(m)
     } else {
         let lo = if x.lo < 0.0 { x.lo } else { 0.0 };
         let lo = if x.hi < lo { x.hi } else { lo };
@@ -149,6 +147,7 @@ pub type Tm = TmN<{ TM_DEG + 1 }>;
 
 impl<const N: usize> TmN<N> {
     /// The constant `x`.
+    #[inline]
     #[must_use]
     pub fn constant(x: Ivl) -> Self {
         let mut c = [ZERO; N];
@@ -156,6 +155,13 @@ impl<const N: usize> TmN<N> {
             *c0 = x;
         }
         Self { c, rem: ZERO }
+    }
+
+    /// True when every coefficient and the remainder are exact `[0.0, 0.0]`.
+    #[inline]
+    #[must_use]
+    pub fn is_exact_zero(&self) -> bool {
+        is_zero(self.rem) && self.c.iter().all(|&x| is_zero(x))
     }
 
     /// Any function at all (the remainder is the whole line).
@@ -227,6 +233,7 @@ impl<const N: usize> TmN<N> {
     }
 
     /// Each coefficient and the remainder times the number range `x`.
+    #[inline]
     #[must_use]
     pub fn scale(self, x: Ivl) -> Self {
         Self {
@@ -236,6 +243,7 @@ impl<const N: usize> TmN<N> {
     }
 
     /// This plus the number range `x` (on the constant coefficient).
+    #[inline]
     #[must_use]
     pub fn add_ivl(self, x: Ivl) -> Self {
         let mut c = self.c;
@@ -246,17 +254,21 @@ impl<const N: usize> TmN<N> {
     }
 
     /// The polynomial's range over `[-1, 1]`, bounded term by term.
+    #[inline]
     #[must_use]
     pub fn poly_range(&self) -> Ivl {
         let mut r = ZERO;
         for (j, &cj) in self.c.iter().enumerate() {
-            r = add0(r, times_power_range(cj, j));
+            if !is_zero(cj) {
+                r = add0(r, times_power_range(cj, j));
+            }
         }
         r
     }
 
     /// The range over `[-1, 1]`: the polynomial's, bounded term by term, plus the
     /// remainder.
+    #[inline]
     #[must_use]
     pub fn range(&self) -> Ivl {
         add0(self.poly_range(), self.rem)
@@ -367,6 +379,7 @@ impl<const N: usize> TmN<N> {
 
 impl<const N: usize> Add for TmN<N> {
     type Output = Self;
+    #[inline]
     fn add(self, b: Self) -> Self {
         let mut c = [ZERO; N];
         for (ci, (&ai, &bi)) in c.iter_mut().zip(self.c.iter().zip(&b.c)) {
@@ -381,6 +394,7 @@ impl<const N: usize> Add for TmN<N> {
 
 impl<const N: usize> Sub for TmN<N> {
     type Output = Self;
+    #[inline]
     fn sub(self, b: Self) -> Self {
         let mut c = [ZERO; N];
         for (ci, (&ai, &bi)) in c.iter_mut().zip(self.c.iter().zip(&b.c)) {
@@ -395,37 +409,55 @@ impl<const N: usize> Sub for TmN<N> {
 
 impl<const N: usize> Mul for TmN<N> {
     type Output = Self;
+    #[inline]
     fn mul(self, b: Self) -> Self {
         if N > TM_MAX {
             // the truncation's scratch holds TM_MAX coefficients' products
             return Self::whole();
         }
-        let mut full = [ZERO; FULL];
+        let mut c = [ZERO; N];
+        let mut hi = [ZERO; N];
         for (i, &ai) in self.c.iter().enumerate() {
             if is_zero(ai) {
                 continue;
             }
-            for (j, &bj) in b.c.iter().enumerate() {
-                if let Some(f) = full.get_mut(i + j) {
-                    *f = add0(*f, mul0(ai, bj));
+            let split = N - i;
+            if i == 0 {
+                for (dst, &bj) in c.iter_mut().zip(&b.c) {
+                    if !is_zero(bj) {
+                        *dst = ai * bj;
+                    }
+                }
+            } else {
+                for (dst, &bj) in c[i..].iter_mut().zip(&b.c[..split]) {
+                    if !is_zero(bj) {
+                        *dst = add0(*dst, ai * bj);
+                    }
+                }
+                for (dst, &bj) in hi.iter_mut().zip(&b.c[split..]) {
+                    if !is_zero(bj) {
+                        *dst = add0(*dst, ai * bj);
+                    }
                 }
             }
         }
-        let mut c = [ZERO; N];
         let mut rem = ZERO;
-        for (n, &fnn) in full.iter().enumerate().take((2 * N).saturating_sub(1)) {
-            match c.get_mut(n) {
-                Some(cn) => *cn = fnn,
-                None => rem = add0(rem, times_power_range(fnn, n)),
+        for (k, &fnn) in hi.iter().enumerate().take(N.saturating_sub(1)) {
+            if !is_zero(fnn) {
+                rem = add0(rem, times_power_range(fnn, N + k));
             }
         }
-        if !is_zero(self.rem) {
+        let self_rem_nz = !is_zero(self.rem);
+        let b_rem_nz = !is_zero(b.rem);
+        if self_rem_nz {
             rem = add0(rem, mul0(self.rem, b.poly_range()));
         }
-        if !is_zero(b.rem) {
+        if b_rem_nz {
             rem = add0(rem, mul0(b.rem, self.poly_range()));
         }
-        rem = add0(rem, mul0(self.rem, b.rem));
+        if self_rem_nz && b_rem_nz {
+            rem = add0(rem, self.rem * b.rem);
+        }
         Self { c, rem }
     }
 }
@@ -462,8 +494,13 @@ impl<const N: usize> TayScalar for TmN<N> {
 impl<const N: usize> GnScalar for TmN<N> {
     type Storage = Box<[[Self; super::series::STORE_E + 1]]>;
     const JOINT_OFFSET: bool = true;
+    #[inline]
     fn of(d: f64) -> Self {
         Self::lift(d)
+    }
+    #[inline]
+    fn is_exact_zero(&self) -> bool {
+        TmN::is_exact_zero(self)
     }
     /// Its range over `[-1, 1]` is positive.
     fn is_positive(self) -> bool {

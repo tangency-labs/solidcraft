@@ -240,10 +240,7 @@ fn eval_with_tangent(
     orient: OrientType,
     pt_der: &mut [Vec3; 2],
 ) -> Result<(Point3, Vec3, f64)> {
-    let der = trim.evaluate(k, t, 1, false, true)?;
-    for (slot, v) in pt_der.iter_mut().zip(der) {
-        *slot = v;
-    }
+    trim.evaluate_into(k, t, false, true, pt_der)?;
     let [pt, mut tan] = *pt_der;
     if orient == OrientType::Opposite {
         tan = -tan;
@@ -325,12 +322,56 @@ pub(crate) fn contains_uv_point_with_topology(
         .loop_(l)?
         .loopuse
         .ok_or_else(|| null("ContainsUVPoint: loop without loop use"))?;
-    let listed;
+    // Stack-buffer small loops (up to 16 edge uses, covering every box/cylinder/slot face) to
+    // avoid per-call heap allocations in `contains_uv_point`.
+    let mut stack_eus = [EdgeuseId::from_index(0); 16];
+    let mut stack_len = 0usize;
+    let mut heap_eus = Vec::new();
     let eus: &[EdgeuseId] = if let Some(near) = near {
         near.edge_uses
     } else {
-        listed = eu1::loopuse_edgeuses(b, lu)?;
-        &listed
+        match b.loopuse(lu)?.start {
+            crate::topology::LoopuseStart::Edgeuse(Some(start)) => {
+                let max_steps = b.edgeuses().len();
+                let mut cur = start;
+                let mut steps = 0usize;
+                loop {
+                    if steps > max_steps {
+                        return Err(SolidError::invalid_input(
+                            "topology::loopuse",
+                            "loop use CCW chain does not close",
+                        ));
+                    }
+                    steps += 1;
+                    if heap_eus.is_empty() {
+                        if let Some(slot) = stack_eus.get_mut(stack_len) {
+                            *slot = cur;
+                            stack_len += 1;
+                        } else {
+                            heap_eus.extend_from_slice(&stack_eus);
+                            heap_eus.push(cur);
+                        }
+                    } else {
+                        heap_eus.push(cur);
+                    }
+                    let Some(next) = b.edgeuse(cur)?.ccw else {
+                        break;
+                    };
+                    if next == start {
+                        break;
+                    }
+                    cur = next;
+                }
+                if heap_eus.is_empty() {
+                    stack_eus.get(..stack_len).unwrap_or(&[])
+                } else {
+                    &heap_eus
+                }
+            }
+            crate::topology::LoopuseStart::Unknown
+            | crate::topology::LoopuseStart::Edgeuse(None)
+            | crate::topology::LoopuseStart::Vertexuse(_) => &[],
+        }
     };
     let Some(&last_eu) = eus.last() else {
         // could be a vertex loopuse
@@ -3457,5 +3498,59 @@ mod tests {
         assert_eq!(calc_quad_num(o, Point3::new(-1.0, -1.0, 0.0)), 2);
         assert_eq!(calc_quad_num(o, Point3::new(1.0, -1.0, 0.0)), 3);
         assert_eq!(calc_quad_num(o, o), 0);
+    }
+
+    #[test]
+    fn null_terminated_ccw_square_still_classifies_loop_and_face() {
+        use crate::intersect::point_class::{PointClassType, PointClassification};
+        use crate::query::face::p2::{point_classify, PointClassifyOptions};
+
+        let k = Kernel::default();
+        let mut b = square(plane(), true, &[]);
+        // Clear the final edgeuse's `ccw` link so the loop ends in `None` instead of cycling back.
+        b.edgeuse_mut(EdgeuseId::from_index(3)).unwrap().ccw = None;
+
+        // Loop classifier: point on first edge still classifies as OnBoundary (not InvalidInput).
+        let on_edge = contains_uv_point_with_topology(
+            &k,
+            &mut QueryTopology::Prepared(&b),
+            LoopId::from_index(0),
+            None,
+            Point2::new(0.0, -5.0),
+            1e-6,
+            None,
+        )
+        .unwrap();
+        assert_eq!(on_edge.containment, PointContainment::OnBoundary);
+
+        // Face classifier without memoization on a complete [0, 1]^2 square whose final
+        // edgeuse has `ccw = None`: center classifies Face and corner classifies Vertex.
+        let mut fb = Brep::new();
+        let f = crate::query::face::p2::tests::square(&mut fb);
+        fb.edgeuse_mut(EdgeuseId::from_index(3)).unwrap().ccw = None;
+
+        let mut pc_center = PointClassification::new(1e-6);
+        point_classify(
+            &k,
+            &mut fb,
+            f,
+            Point2::new(0.5, 0.5),
+            &mut pc_center,
+            PointClassifyOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(pc_center.point_class(), PointClassType::Face);
+
+        let mut pc_corner = PointClassification::new(1e-6);
+        point_classify(
+            &k,
+            &mut fb,
+            f,
+            Point2::new(0.0, 0.0),
+            &mut pc_corner,
+            PointClassifyOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(pc_corner.point_class(), PointClassType::Vertex);
     }
 }
