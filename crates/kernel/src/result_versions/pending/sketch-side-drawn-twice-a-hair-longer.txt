@@ -1,0 +1,1 @@
+sketch: a side drawn twice, one a hair longer, closes the areas beside it (#42422)
