@@ -1233,19 +1233,17 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
     // So does each side of an intersection curve ([`side_names`]).
     let live = || sk.links.iter().filter(|l| !l.frozen);
     let bodies: std::collections::BTreeSet<&str> = live().flat_map(|l| bodies_by_face(&l.source)).collect();
-    let bodies: std::collections::BTreeSet<String> =
-        bodies.into_iter().filter(|body| shown_apart(s, captured, &doc, id, body)).map(str::to_string).collect();
-    // A side saved without its body is asked about once the refresh has found one.
-    let no_body = |source: &LinkSource| source.sides().is_some_and(|sides| sides.into_iter().filter_map(side_body).any(str::is_empty));
+    // A face saved without its body can be found on another one while anything is shown elsewhere.
+    let elsewhere = bodies.contains("") && built_and_drawn(s, captured, &doc, id).is_some();
+    let apart = |body: &str| if body.is_empty() { elsewhere } else { shown_apart(s, captured, &doc, id, body) };
+    let bodies: std::collections::BTreeSet<String> = bodies.into_iter().filter(|body| apart(body)).map(str::to_string).collect();
     let apart: Vec<solidcraft_sketch::Link> =
-        live().filter(|l| no_body(&l.source) || bodies_by_face(&l.source).into_iter().any(|body| bodies.contains(body))).cloned().collect();
+        live().filter(|l| bodies_by_face(&l.source).into_iter().any(|body| bodies.contains(body))).cloned().collect();
     let refreshed = solidcraft_doc::project::refresh_sketch_links(captured, &vals, placed, &st, &plane, sk, attachment, frame.as_ref(), Some(id));
     for was in apart {
         let Some(l) = sk.links.iter_mut().find(|l| l.id == was.id) else { continue };
         if was.source.sides().is_some() {
-            put_sides_back(l, &was, |saved, found| {
-                if saved.is_empty() { !found.is_empty() && shown_apart(s, captured, &doc, id, found) } else { bodies.contains(saved) }
-            });
+            put_sides_back(l, &was, &bodies);
         } else if was.kept_face().is_some() {
             (l.source, l.face_name, l.face_name_at) = (was.source, was.face_name, was.face_name_at);
         } else {
@@ -1702,6 +1700,18 @@ fn add_link_unless_present(
     Ok(Added::Link(link, cut_at_edge))
 }
 
+/// The frames sketch `id` is built in and drawn in. None when no body can be shown elsewhere beside it
+/// than the design has it: no move is pending, and the two are one.
+fn built_and_drawn(s: &Session, doc: &Document, placed: &Document, id: u64) -> Option<(solidcraft_doc::Mat, solidcraft_doc::Mat)> {
+    let comp = doc.sketch_component(id);
+    let built = match attachment(doc, id) {
+        Some(anchor) => anchor.author_frame(doc, comp).ok()?,
+        None => doc.component_transform(comp),
+    };
+    let (_, drawn) = sketch_frame(s, placed, id)?;
+    (!s.pending_moves.is_empty() || !super::sketch::face::same_place(&built, &drawn)).then_some((built, drawn))
+}
+
 /// Whether body `body` is shown elsewhere beside sketch `id` than the design has it: a part moved
 /// and not captured yet, or a sketch drawn in a placement that is not its component's first. `doc`
 /// is the design and `placed` the design as it is shown ([`placed_candidate`]). The sketch is drawn
@@ -1730,15 +1740,7 @@ fn shown_apart(s: &Session, doc: &Document, placed: &Document, id: u64, body: &s
             _ => Some(solidcraft_doc::body_frame_in(doc, comp, frame, &inverse, &[], own)),
         }
     };
-    let built = match anchor {
-        Some(anchor) => anchor.author_frame(doc, comp).ok(),
-        None => Some(doc.component_transform(comp)),
-    };
-    let drawn = sketch_frame(s, placed, id).map(|(_, frame)| frame);
-    let (Some(built), Some(drawn)) = (built, drawn) else { return false };
-    if s.pending_moves.is_empty() && super::sketch::face::same_place(&built, &drawn) {
-        return false;
-    }
+    let Some((built, drawn)) = built_and_drawn(s, doc, placed, id) else { return false };
     beside(doc, &built).zip(beside(placed, &drawn)).is_some_and(|(built, drawn)| !super::sketch::face::same_place(&built, &drawn))
 }
 
@@ -1790,20 +1792,17 @@ fn bodies_by_face(source: &LinkSource) -> Vec<&str> {
     source.on_one_face().map(|(body, _)| body).into_iter().chain(sides).collect()
 }
 
-/// After a refresh read the sides of intersection curve `l` where they are shown: a side on a body that
-/// is not where the design has it keeps the face and the point it had in `was`, and gets no name when it
-/// had none. One that `was` has without its body goes on so: the one found now need not be the one the
-/// design finds there. `apart` says it of a side by its body in `was` and the one found.
-fn put_sides_back(l: &mut solidcraft_sketch::Link, was: &solidcraft_sketch::Link, apart: impl Fn(&str, &str) -> bool) {
+/// After a refresh read the sides of intersection curve `l` where they are shown: a side on a body of
+/// `apart`, not where the design has it, keeps the face and the point it had in `was`, and gets no name
+/// when it had none. One that `was` has without its body goes on so: the one found now need not be the
+/// one the design finds there.
+fn put_sides_back(l: &mut solidcraft_sketch::Link, was: &solidcraft_sketch::Link, apart: &std::collections::BTreeSet<String>) {
     let named = was.kept_sides().map(|name| name.is_some());
     let (Some(before), Some(now)) = (was.source.sides(), l.source.sides_mut()) else { return };
     let faces = [(&was.side_faces.a, &mut l.side_faces.a), (&was.side_faces.b, &mut l.side_faces.b)];
     for (((before, now), (had, face)), named) in before.into_iter().zip(now).zip(faces).zip(named) {
-        let Some((saved, found)) = side_body(before).zip(side_body(now)) else { continue };
-        if !apart(saved, found) {
-            continue;
-        }
-        if named || saved.is_empty() {
+        let Some(body) = side_body(before).filter(|body| apart.contains(*body)) else { continue };
+        if named || body.is_empty() {
             now.clone_from(before);
         }
         *face = if named { had.clone() } else { None };
