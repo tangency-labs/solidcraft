@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.agent_chat_new_design_tab": "The Assistant opened a new design, \"{tab}\", in a new tab and now works there. The design it worked in before, \"{previous}\", is still open in its own tab."
+  },
+  "ar": {
+    "ui.agent_chat_new_design_tab": "فتح المساعد تصميمًا جديدًا، \"{tab}\"، في علامة تبويب جديدة ويعمل هناك الآن. التصميم الذي كان يعمل فيه من قبل، \"{previous}\"، لا يزال مفتوحًا في علامة تبويبه."
+  },
+  "de": {
+    "ui.agent_chat_new_design_tab": "Der Assistent hat eine neue Konstruktion, „{tab}“, in einem neuen Tab geöffnet und arbeitet jetzt dort. Die Konstruktion, in der er zuvor gearbeitet hat, „{previous}“, ist weiterhin in ihrem eigenen Tab geöffnet."
+  },
+  "he": {
+    "ui.agent_chat_new_design_tab": "העוזר פתח עיצוב חדש, \"{tab}\", בלשונית חדשה ועובד בו כעת. העיצוב שבו עבד קודם, \"{previous}\", עדיין פתוח בלשונית שלו."
+  },
+  "ja": {
+    "ui.agent_chat_new_design_tab": "アシスタントは新しいデザイン「{tab}」を新しいタブで開き、現在そこで作業しています。それまで作業していたデザイン「{previous}」は、元のタブで開いたままです。"
+  },
+  "ko": {
+    "ui.agent_chat_new_design_tab": "어시스턴트가 새 탭에서 새 설계 \"{tab}\"을(를) 열었으며 이제 그곳에서 작업합니다. 이전에 작업하던 설계 \"{previous}\"은(는) 원래 탭에 그대로 열려 있습니다."
+  },
+  "vi": {
+    "ui.agent_chat_new_design_tab": "Trợ lý đã mở bản thiết kế mới \"{tab}\" trong một thẻ mới và hiện đang làm việc ở đó. Bản thiết kế trước đó, \"{previous}\", vẫn đang mở trong thẻ riêng."
+  },
+  "zh": {
+    "ui.agent_chat_new_design_tab": "助手在新标签页中打开了新设计“{tab}”，现在正在其中工作。它之前所处理的设计“{previous}”仍在自己的标签页中打开。"
+  }
+}
