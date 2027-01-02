@@ -1541,7 +1541,7 @@ fn a_sketch_size_sent_as_text_is_shown_as_its_command_reads_it() {
             let shown = tips(&mut h, text);
             let mut made = h.app.session.scratch();
             for (id, params) in apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap() {
-                made.run(&id, params).unwrap();
+                made.execute(&id, &params).unwrap();
             }
             let (radii, away) = sizes(&made);
             // Besides the rectangle's own lines at 0 and 150: one each way of the bottom one.
