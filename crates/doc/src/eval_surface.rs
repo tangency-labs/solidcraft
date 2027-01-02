@@ -875,6 +875,8 @@ pub(super) fn eval(
             mode,
             angle,
             face,
+            corners,
+            direction,
             up_to,
             neighbours,
             stays_surface,
@@ -890,6 +892,10 @@ pub(super) fn eval(
                 crate::ExtendMode::Curvature => kernel::ExtendMode::Curvature,
                 crate::ExtendMode::Law => kernel::ExtendMode::Law,
             };
+            // A law extension is saved with an angle or a direction. One with both was given its
+            // angle by a release that could not read the direction (0.69.0 and before) and kept it
+            // as it was: the angle is the later one, and what that release showed.
+            let direction = direction.filter(|_| angle.is_none());
             // Law only (0: tangent to the surface); the other modes keep no angle.
             let angle = match angle {
                 Some(a) => val(vals, a, Kind::Angle)?,
@@ -935,7 +941,12 @@ pub(super) fn eval(
                 Some(m) => crate::apply_point(&m, p.0),
                 None => p.0,
             });
-            let at = |limit| kernel::ExtendOptions { mode, limit, neighbours: *neighbours, angle, face: reference };
+            let direction = direction.map(|d| match into_sheet {
+                Some(m) => crate::assembly::apply_vector(&m, d.0),
+                None => d.0,
+            });
+            let corners = ruled_corners(*corners);
+            let at = |limit| kernel::ExtendOptions { mode, limit, neighbours: *neighbours, angle, face: reference, corners, direction };
             let target = |name: &str| -> Result<(ModelBody, ModelBody, Option<crate::Mat>)> {
                 let own = st.body(name).cloned().ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
                 let placed = shown_from(doc, &mb, &own, false)?;
@@ -2264,15 +2275,18 @@ pub(super) fn eval(
                     direction.map(Vec3::from).ok_or_else(|| DocError::Invalid("a ruled surface along a direction needs `direction`".into()))?,
                 ),
             };
-            let corners = match corners {
-                RuledCorners::Mitre => kernel::RuledCorners::Mitre,
-                RuledCorners::Round => kernel::RuledCorners::Round,
-            };
             let placed = if *picks_on_bodies { Some(source_shown(doc, st, f, body)?) } else { None };
             let shown = |points: &[crate::Position]| -> Vec<Vec3> { points.iter().map(|p| where_shown(placed.as_ref(), p.0)).collect() };
             let chain_side = chain_side
                 .map(|s| (where_shown(placed.as_ref(), s.point.0), placed.as_ref().map_or(s.tangent.0, |m| crate::apply_vector(m, s.tangent.0))));
-            let r = kernel::Ruled { distance: d, mode, flip: *flip, corners, face: face.map(|p| where_shown(placed.as_ref(), p.0)), chain_side };
+            let r = kernel::Ruled {
+                distance: d,
+                mode,
+                flip: *flip,
+                corners: ruled_corners(*corners),
+                face: face.map(|p| where_shown(placed.as_ref(), p.0)),
+                chain_side,
+            };
             let handles: Vec<Option<Vec<Vec3>>> = far.iter().map(|h| h.as_ref().map(|pts| shown(pts))).collect();
             let edges = shown(edges);
             let notes = std::cell::RefCell::new(Vec::new());
@@ -2761,6 +2775,14 @@ fn sheet_to_next(
         return Err(DocError::Invalid("part of the surface extrude To Next meets no body".into()));
     }
     Ok(kept)
+}
+
+/// How ruled strips meet at a sharp corner, as the kernel takes it.
+fn ruled_corners(corners: RuledCorners) -> kernel::RuledCorners {
+    match corners {
+        RuledCorners::Mitre => kernel::RuledCorners::Mitre,
+        RuledCorners::Round => kernel::RuledCorners::Round,
+    }
 }
 
 /// A surface builder's body, added to the model with what its faces came from.

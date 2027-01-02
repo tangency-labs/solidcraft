@@ -100,10 +100,16 @@
 //! or up to a plane, a face or sketch curves. Each such edge already has its two faces, so the
 //! strip is not sewn on: it is the result alone, a new body ([`ExtendNote::StandsAlone`]), and
 //! the body it leaves is not changed ([`law_between`]).
+//!
+//! The edges law picks may form several chains ([`law_chains`]): each has a strip of its own, all
+//! sewn on (or kept, off edges between two faces) as one result. A chain's sharp corners are
+//! mitred or rounded ([`ExtendOptions::corners`]), and its rulings may run along a fixed direction
+//! instead of at an angle to the surface ([`ExtendOptions::direction`]), both as Surface › Ruled
+//! builds them (#34043).
 
 use solidcraft_geom::prelude::*;
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::extend::{ExtendRefusal, PastCorner};
@@ -119,6 +125,7 @@ use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, FaceOrigin, FaceProv};
 use crate::native::{body_from_smlib_ordered, smlib_body_ordered, smlib_operand_ordered};
 use crate::splitface::{FarPoints, ToolSide, far_points};
+use crate::surface_ruled::{Ruled, RuledCorners, RuledMode, copies_a_face};
 use crate::surface_trim::TrimKeep;
 use crate::surfaces::{Followed, Parts, nearest_rim_edge, sewn_following, sheet_of_following};
 use crate::{KernelError, Result, SplitTool, record};
@@ -160,8 +167,9 @@ struct StoppedBy {
     /// The faces of the body whose surfaces, extended, cut the extension; none where the body's
     /// faces as they are stop all of it.
     faces: Vec<usize>,
-    /// Where those surfaces cut it, where they did.
-    end: Option<FarEnd>,
+    /// Where those surfaces cut it, where they did: one end, or one for each strip of an Angle
+    /// extension off several chains.
+    ends: Vec<FarEnd>,
 }
 
 /// The far end of an extension that surfaces cut: the edges those cuts made.
@@ -229,8 +237,8 @@ fn stands_alone() -> KernelError {
 pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<(Body, Vec<ExtendNote>)> {
     let mut notes = Vec::new();
     let (out, stopped) = extend_meeting(body, at, opts, Beside::Stops, None, &mut notes)?;
-    if let (ExtendLimit::UpToBody(target), Some(end)) = (opts.limit, &stopped.end) {
-        notes.extend(said_of_the_end(|past| ends_past(body, &out, end, target, past))?);
+    if let (ExtendLimit::UpToBody(target), false) = (opts.limit, stopped.ends.is_empty()) {
+        notes.extend(said_of_the_end(|past| all_end_past(body, &out, &stopped.ends, target, past))?);
     }
     Ok((out, notes))
 }
@@ -414,7 +422,8 @@ fn extend_picked(
         }
         _ => {}
     }
-    if opts.mode == ExtendMode::Law && ruling_angle(opts.angle).is_none() {
+    // A direction stands instead of the angle, which is not read then.
+    if opts.mode == ExtendMode::Law && opts.direction.is_none() && ruling_angle(opts.angle).is_none() {
         return Err(KernelError::Invalid("the law extension's angle must lie between -90° and 90°".into()));
     }
     // Two picks, counted before any is looked for on the body.
@@ -425,6 +434,9 @@ fn extend_picked(
     }
     if opts.face.is_some() && opts.mode != ExtendMode::Law {
         return Err(KernelError::Invalid("a reference face belongs to an Angle extension".into()));
+    }
+    if (opts.direction.is_some() || opts.corners != RuledCorners::Mitre) && opts.mode != ExtendMode::Law {
+        return Err(KernelError::Invalid("round corners and a direction belong to an Angle extension".into()));
     }
     let record = crate::native::shared_brep_record(body)?;
     let at = &off_seams(&record, body.size(), at)?;
@@ -441,30 +453,28 @@ fn extend_picked(
         return each_other(body, &picked, opts.mode).map(alone);
     }
     if opts.mode == ExtendMode::Law {
-        // Edges between two faces: the strip stands alone (#35407).
-        let picked = match law_picks(&record, body.size(), at)? {
+        let rule = law_rulings(opts)?;
+        return match law_picks(&record, body.size(), at)? {
+            // Edges between two faces: the strips stand alone (#35407).
             LawPicks::Between(edges) => {
-                reference_face(body, &record, &edges, opts.face)?;
-                let strip = law_between(body, at, &record, &edges, opts)?;
+                let picks = law_chains(&record, at, &edges)?;
+                reference_faces(body, &record, &picks, opts.face)?;
+                let strip = law_between(body, &record, &picks, &rule, opts)?;
                 notes.push(ExtendNote::StandsAlone);
-                if opts.face.is_none() {
-                    notes.extend(face_taken(body, &record, &edges)?);
+                // Along a direction the strip takes nothing from the face.
+                if opts.face.is_none() && opts.direction.is_none() {
+                    notes.extend(face_taken(body, &record, &edges.iter().copied().collect())?);
                 }
-                return Ok(alone(strip));
+                Ok(alone(strip))
             }
             // The usual refusal: edges of holes.
-            LawPicks::Boundary(picked) => picked,
-        };
-        let edges: BTreeSet<usize> = picked.iter().map(|(e, _)| *e).collect();
-        reference_face(body, &record, &edges, opts.face)?;
-        return match opts.limit {
-            ExtendLimit::Distance(d) => law(body, at, edges.len(), opts.angle, d).map(alone),
-            ExtendLimit::UpTo(tool) => law_up_to(body, at, &record, &edges, opts.angle, tool).map(alone),
-            ExtendLimit::UpToBody(target) => law_up_to_body(body, at, &record, &edges, opts.angle, (target, beside)),
-            // Refused above: a strip leaving the surface has no point of its bounds to stop at.
-            ExtendLimit::Bounds => Err(KernelError::Invalid("only a natural extension goes back to the surface's bounds".into())),
-            // Taken above.
-            ExtendLimit::EachOther => each_other(body, &picked, opts.mode).map(alone),
+            LawPicks::Boundary(picked) => {
+                let edges: Vec<usize> = picked.iter().map(|(e, _)| *e).collect();
+                reference_face(body, &record, &edges.iter().copied().collect(), opts.face)?;
+                let picks = law_chains(&record, at, &edges)?;
+                // A boundary edge has only the one face beside it.
+                law_on_boundary(body, &record, &picks, &Ruled { face: None, ..rule }, opts.limit, beside)
+            }
         };
     }
     // A plane's straight edges pushed out with their neighbours lengthened: the exact planar
@@ -4016,7 +4026,7 @@ struct StoppingFaces {
 impl StoppingFaces {
     /// What stopped the extension that these faces' surfaces cut at `end`.
     fn at(self, end: FarEnd) -> StoppedBy {
-        StoppedBy { faces: self.kept.into_iter().map(|(f, _)| f).collect(), end: Some(end) }
+        StoppedBy { faces: self.kept.into_iter().map(|(f, _)| f).collect(), ends: vec![end] }
     }
 }
 
@@ -4388,6 +4398,21 @@ fn ends_past(body: &Body, out: &Body, end: &FarEnd, target: &Body, past: &mut Op
     unread.map_or(Ok(()), Err)
 }
 
+/// [`ends_past`] over each of the `ends` of `out`, `past` told of them all: the first that can't be
+/// measured whole is the failure, told once the others are looked at, unless the look is stopped.
+fn all_end_past(body: &Body, out: &Body, ends: &[FarEnd], target: &Body, past: &mut Option<Past>) -> Result<()> {
+    let mut unread = None;
+    for end in ends {
+        if let Err(e) = ends_past(body, out, end, target, past) {
+            unread.get_or_insert(e);
+            if stopped() {
+                break;
+            }
+        }
+    }
+    unread.map_or(Ok(()), Err)
+}
+
 /// The refusal of an extension that runs on past the body it extends up to, and past the
 /// surfaces of the faces it meets first, extended.
 fn runs_past_the_body() -> KernelError {
@@ -4660,7 +4685,15 @@ fn grown_target(target: &Body, faces: &[usize], out: &Body, body: &Body, at: &[V
         // old middle.
         let picks = past.iter().map(|(e, d)| Ok((edge_middle(cur.record(), *e)?, *d))).collect::<Result<Vec<_>>>()?;
         for (at, d) in picks {
-            let opts = ExtendOptions { mode: ExtendMode::Natural, limit: ExtendLimit::Distance(d), neighbours: true, angle: 0.0, face: None };
+            let opts = ExtendOptions {
+                mode: ExtendMode::Natural,
+                limit: ExtendLimit::Distance(d),
+                neighbours: true,
+                angle: 0.0,
+                face: None,
+                corners: RuledCorners::Mitre,
+                direction: None,
+            };
             let next = extend_surface(grown.as_ref().unwrap_or(target), &[at], &opts).map_err(|e| cant(e.to_string()))?;
             grown = Some(match grown {
                 Some(prev) => crate::record::after(next, &prev, &counts),
@@ -5517,11 +5550,11 @@ fn closes_corner(body: &Body, r: &brep::Brep, out: &Body, faces: [usize; 2], cor
 /// strip stands alone, #35407).
 enum LawPicks {
     Boundary(Vec<(usize, usize)>),
-    Between(BTreeSet<usize>),
+    Between(Vec<usize>),
 }
 
-/// How [`LawPicks`] reads the edges `at` picks on `record`: boundary edges as
-/// [`picked_edges`] takes them (a hole's refused), or edges two faces share. Picks of both kinds
+/// How [`LawPicks`] reads the edges `at` picks on `record`, an edge for each point in turn:
+/// boundary edges as [`picked_edges`] takes them (a hole's refused), or edges two faces share. Picks of both kinds
 /// together, and an edge with no face or three or more beside it, are refused with the reason.
 fn law_picks(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<LawPicks> {
     let edges = edges_at(record, size, at)?;
@@ -5545,7 +5578,84 @@ fn law_picks(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<LawPicks> {
             "the picked edges mix the surface's boundary with edges between two faces: extend each kind in a feature of its own".into(),
         ));
     }
-    Ok(LawPicks::Between(edges.into_iter().collect()))
+    Ok(LawPicks::Between(edges))
+}
+
+/// The chains a law extension's picks form ([`law_chains`]).
+struct LawChains {
+    chains: Vec<Chain>,
+    /// With several chains: how many picked edges, of them all, lie beside each face (an edge
+    /// counted for each of its uses), so that every strip leaves the face beside the most picked
+    /// edges where the picks name no face ([`crate::surface_ruled::ruled_surface_close`]).
+    beside: Option<HashMap<usize, usize>>,
+}
+
+/// Some of an extension's picks: those on edges that join end to end.
+struct Chain {
+    /// The picks, in the order they were given.
+    at: Vec<Vec3>,
+    /// The record's edges they pick.
+    edges: BTreeSet<usize>,
+}
+
+/// The picks `at` (each on the edge of `r` that `picked` gives in the same place) in the chains
+/// their edges make: edges that share a vertex are in one chain. Edges that all join make one
+/// chain, of `at` as it is.
+fn picked_chains(r: &brep::Brep, at: &[Vec3], picked: &[usize]) -> Result<Vec<Chain>> {
+    // Each chain's vertices, its edges and its picks' places in `at`.
+    let mut chains: Vec<(BTreeSet<u32>, BTreeSet<usize>, BTreeSet<usize>)> = Vec::new();
+    for (i, &e) in picked.iter().enumerate() {
+        let mut ends: BTreeSet<u32> = record_edge(r, e)?.vertices.iter().copied().collect();
+        let mut edges = BTreeSet::from([e]);
+        let mut places = BTreeSet::from([i]);
+        let (joined, mut apart): (Vec<_>, Vec<_>) = chains.into_iter().partition(|(v, es, _)| es.contains(&e) || !v.is_disjoint(&ends));
+        for (v, es, ps) in joined {
+            ends.extend(v);
+            edges.extend(es);
+            places.extend(ps);
+        }
+        apart.push((ends, edges, places));
+        chains = apart;
+    }
+    Ok(chains.into_iter().map(|(_, edges, places)| Chain { at: places.iter().filter_map(|i| at.get(*i).copied()).collect(), edges }).collect())
+}
+
+/// The chains the picked `edges` of `record` form (`at` the points picking them, one each):
+/// [`picked_chains`], with the faces beside them all counted where there are several.
+fn law_chains(record: &brep::Brep, at: &[Vec3], edges: &[usize]) -> Result<LawChains> {
+    let chains = picked_chains(record, at, edges)?;
+    let beside = if chains.len() > 1 {
+        let mut faces = Vec::new();
+        for e in chains.iter().flat_map(|c| &c.edges) {
+            faces.extend(record_edge(record, *e)?.uses.iter().map(|u| u.face as usize));
+        }
+        Some(crate::surface_ruled::edges_beside(faces.into_iter()))
+    } else {
+        None
+    };
+    Ok(LawChains { chains, beside })
+}
+
+/// What `build` makes of each chain in turn. With several chains a refusal says which one it is
+/// of, by its first pick.
+fn each_chain<T>(picks: &LawChains, mut build: impl FnMut(&Chain) -> Result<T>) -> Result<Vec<T>> {
+    let several = picks.chains.len() > 1;
+    picks
+        .chains
+        .iter()
+        .map(|chain| {
+            build(chain).map_err(|e| match (e, chain.at.first()) {
+                (KernelError::Invalid(m), Some(p)) if several => KernelError::Invalid(format!("the strip off the edges at {p}: {m}")),
+                (e, _) => e,
+            })
+        })
+        .collect()
+}
+
+/// [`reference_face`] for every chain: each strip leaves the face, so each chain needs an edge
+/// beside it.
+fn reference_faces(body: &Body, record: &brep::Brep, picks: &LawChains, face: Option<Vec3>) -> Result<()> {
+    each_chain(picks, |chain| reference_face(body, record, &chain.edges, face)).map(|_| ())
 }
 
 /// Checks the law extension's reference face `face` (a point on it, [`ExtendOptions::face`]): it
@@ -5598,38 +5708,320 @@ fn face_taken(body: &Body, record: &brep::Brep, edges: &BTreeSet<usize>) -> Resu
         .collect()
 }
 
-/// The law extension off `edges` (of `record`, picked by `at`) between two faces: the strip
-/// alone, its history over `[body]`, which is left as it is. By a distance, or up to a plane, a
-/// face or sketch curves as [`law_up_to`] cuts a boundary strip; never sewn, since every picked
-/// edge already has its two faces. Up to a whole body is not supported yet: its stop keeps the
-/// pieces the surface's own faces lie in, and a strip alone has none.
-fn law_between(body: &Body, at: &[Vec3], record: &brep::Brep, edges: &BTreeSet<usize>, opts: &ExtendOptions) -> Result<Body> {
-    match opts.limit {
-        ExtendLimit::Distance(d) => off_the_body(body, at, opts.angle, opts.face, |_, _| d)?,
-        // As far as the target, where that is known before the cut: a plane's, a flat face's.
-        ExtendLimit::UpTo(tool) => {
-            let plane = flat_target(tool);
-            off_the_body(body, at, opts.angle, opts.face, |p, along| plane.map_or(0.0, |t| run_to(p, along, t)))?;
+/// The law extension of the chains `picks` (of `record`) between two faces: the strips alone,
+/// one body whose history is over `[body]`, which is left as it is. By a distance, or up to a
+/// plane, a face or sketch curves as [`law_strip_up_to`] cuts a boundary strip; never sewn, since every
+/// picked edge already has its two faces. Up to a whole body is not supported yet: its stop keeps
+/// the pieces the surface's own faces lie in, and a strip alone has none.
+fn law_between(body: &Body, record: &brep::Brep, picks: &LawChains, rule: &Ruled, opts: &ExtendOptions) -> Result<Body> {
+    let strips = each_chain(picks, |chain| {
+        match opts.limit {
+            ExtendLimit::Distance(d) => off_the_body(body, picks, chain, rule, runs_for(opts.limit), Some(d))?,
+            ExtendLimit::UpTo(_) => off_the_body(body, picks, chain, rule, runs_for(opts.limit), None)?,
+            _ => {}
         }
-        _ => {}
+        match opts.limit {
+            ExtendLimit::Distance(d) => law_strip(body, picks, chain, rule, d),
+            ExtendLimit::UpTo(tool) => law_strip_up_to(body, record, picks, chain, rule, tool),
+            ExtendLimit::UpToBody(_) => Err(KernelError::Invalid(
+                "not supported yet: an Angle extension off edges between two faces up to a whole body (pick a face of it)".into(),
+            )),
+            // Refused before the picks are read: a strip leaving the surface has no point of its
+            // bounds to stop at, and law builds no faces at each other.
+            ExtendLimit::Bounds => Err(KernelError::Invalid("only a natural extension goes back to the surface's bounds".into())),
+            ExtendLimit::EachOther => {
+                Err(KernelError::Invalid("an Angle extension builds a new strip off the edges, never two faces at each other".into()))
+            }
+        }
+    })?;
+    strips_pass_no_place_twice(body, record, picks, &strips, rule, opts.limit)?;
+    strips_apart(&strips, matches!(rule.mode, RuledMode::Direction(_)))?;
+    let several = match <[Body; 1]>::try_from(strips) {
+        Ok([strip]) => return Ok(strip),
+        Err(several) => several,
+    };
+    crate::surfaces::sheet_of(several.iter().map(strip_piece).collect::<Result<_>>()?, false, &[body])
+}
+
+/// The law extension of the chains `picks` (of `record`) on the surface's boundary, going as far
+/// as `limit` says: each chain's strip built on its own, by the distance or as long as it needs
+/// to reach the target, and all of them sewn to the surface. With the faces of a whole target
+/// body whose surfaces, extended, cut them ([`law_past_the_body`]).
+///
+/// Strips of two chains that meet are refused, and so is one along a fixed direction that lies on
+/// the surface or crosses it: at an angle a strip always leaves the surface at its edge, along a
+/// direction it may run back into it.
+fn law_on_boundary(
+    body: &Body,
+    record: &brep::Brep,
+    picks: &LawChains,
+    rule: &Ruled,
+    limit: ExtendLimit,
+    beside: Beside,
+) -> Result<(Body, StoppedBy)> {
+    let along = matches!(rule.mode, RuledMode::Direction(_));
+    if along {
+        each_chain(picks, |chain| off_the_body(body, picks, chain, rule, runs_for(limit), None))?;
     }
-    match opts.limit {
-        ExtendLimit::Distance(d) => law_strip(body, at, opts.angle, d, opts.face),
-        ExtendLimit::UpTo(tool) => {
-            let longest = body.size().max(1e-6) * REACH;
-            let first = first_length(body, record, edges.iter().copied(), toward_tool(tool), longest);
-            law_strip_up_to_tools(body, at, record, edges, opts.angle, opts.face, std::slice::from_ref(tool), first, longest).map(|(strip, _)| strip)
+    let mut stopped = StoppedBy::default();
+    let strips = match limit {
+        ExtendLimit::Distance(d) => each_chain(picks, |chain| law_strip(body, picks, chain, rule, d))?,
+        ExtendLimit::UpTo(tool) => each_chain(picks, |chain| law_strip_up_to(body, record, picks, chain, rule, tool))?,
+        ExtendLimit::UpToBody(target) => {
+            // The stop cuts a strip where it is sewn to the surface: one strip is the result as
+            // it stands, several are taken off their results to be sewn on together.
+            if let ([chain], false) = (picks.chains.as_slice(), along) {
+                return law_up_to_body(body, record, picks, chain, rule, (target, beside));
+            }
+            each_chain(picks, |chain| {
+                let (out, by) = law_up_to_body(body, record, picks, chain, rule, (target, beside))?;
+                stopped.faces.extend(by.faces);
+                stopped.ends.extend(by.ends);
+                strip_of(body, &out)
+            })?
         }
-        ExtendLimit::UpToBody(_) => Err(KernelError::Invalid(
-            "not supported yet: an Angle extension off edges between two faces up to a whole body (pick a face of it)".into(),
-        )),
         // Refused before the picks are read: a strip leaving the surface has no point of its
         // bounds to stop at, and law builds no faces at each other.
-        ExtendLimit::Bounds => Err(KernelError::Invalid("only a natural extension goes back to the surface's bounds".into())),
+        ExtendLimit::Bounds => return Err(KernelError::Invalid("only a natural extension goes back to the surface's bounds".into())),
         ExtendLimit::EachOther => {
-            Err(KernelError::Invalid("an Angle extension builds a new strip off the edges, never two faces at each other".into()))
+            return Err(KernelError::Invalid("an Angle extension builds a new strip off the edges, never two faces at each other".into()));
+        }
+    };
+    strips_pass_no_place_twice(body, record, picks, &strips, rule, limit)?;
+    strips_apart(&strips, along)?;
+    if along {
+        let faces = single_faces(body)?;
+        for (chain, strip) in picks.chains.iter().zip(&strips) {
+            clear_of_the_surface(body, record, &faces, chain, strip)?;
         }
     }
+    let count = picks.chains.iter().map(|c| c.edges.len()).sum();
+    stopped.faces.sort_unstable();
+    stopped.faces.dedup();
+    Ok((sewn_to(body, &strips, count)?, stopped))
+}
+
+/// The faces of `out` (`body` with one chain's strip sewn on) that are not faces of `body`, as a
+/// surface body of their own with the history they have in `out` (over `[body]`).
+fn strip_of(body: &Body, out: &Body) -> Result<Body> {
+    let h = out.history().ok_or_else(|| failed("strip", "the result has no history"))?;
+    let added: Vec<(usize, bool)> = h
+        .faces
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !f.origins.iter().any(|o| matches!(o, FaceOrigin::Face { .. })))
+        .map(|(i, _)| (i, false))
+        .collect();
+    let c = Parts::of(out.record(), &added)?.canonical()?;
+    let made = c
+        .faces
+        .iter()
+        .map(|p| h.faces.get(added.get(*p)?.0).cloned())
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| failed("strip", "a face of the strip is missing"))?;
+    crate::surfaces::sheet_of(vec![(c.brep, made)], false, &[body])
+}
+
+/// A strip's record and the history of its faces, to be joined with others.
+fn strip_piece(strip: &Body) -> Result<(brep::Brep, Vec<FaceProv>)> {
+    let made = strip.history().map(|h| h.faces.clone()).ok_or_else(|| failed("sew", "the strip has no history"))?;
+    Ok((strip.record().clone(), made))
+}
+
+/// How many places where its edge comes back over itself a strip up to a target is asked at
+/// ([`passes_no_place_twice`]).
+const PLACES_ASKED: usize = 64;
+
+/// [`passes_no_place_twice`] for the strip of each chain of `picks`, along a fixed direction; at an
+/// angle nothing is asked.
+fn strips_pass_no_place_twice(body: &Body, record: &brep::Brep, picks: &LawChains, strips: &[Body], rule: &Ruled, limit: ExtendLimit) -> Result<()> {
+    let RuledMode::Direction(along) = rule.mode else { return Ok(()) };
+    let length = if let ExtendLimit::Distance(d) = limit { Some(d) } else { None };
+    let mut strips = strips.iter();
+    each_chain(picks, |chain| strips.next().map_or(Ok(()), |strip| passes_no_place_twice(body, record, chain, strip, along, length))).map(|_| ())
+}
+
+/// Refuses `strip`, `along` a fixed direction off `chain` (edges of `record`, `body`'s), where it
+/// crosses or covers itself above one edge: where the edge comes back, seen along the direction, to
+/// a place it passed, nearer than the strip is long there
+/// ([`solidcore_ops::ruled_strip::passes_over_itself`]). `length` is the strip's, `None` for one
+/// that ends on a target: then the strip is asked just below the place the edge comes back at,
+/// clear of the edge. Two edges' strips are [`clear_of_itself`]'s. Refused too where the search ran
+/// out before its end and showed no such place: nothing after it asks a strip of one face. An edge
+/// that can't be read goes to the log: it is no proof of a crossing.
+fn passes_no_place_twice(body: &Body, record: &brep::Brep, chain: &Chain, strip: &Body, along: Vec3, length: Option<f64>) -> Result<()> {
+    let tol = on_tolerance(body, strip);
+    let direction = [along.x, along.y, along.z];
+    for &e in &chain.edges {
+        let curve = crate::surface_ruled::base_curve(record, e, true)?;
+        let (long, most) = length.map_or((f64::INFINITY, PLACES_ASKED), |d| (d, 1));
+        let Some(found) = solidcore_ops::ruled_strip::passes_over_itself(&curve.knots, &curve.ctrl, direction, long, tol, most) else {
+            log::warn!("surface extend: an edge could not be checked for a strip that crosses itself");
+            continue;
+        };
+        let mut places = found.places;
+        if length.is_none() && !places.is_empty() {
+            places = reached_from_below(body, strip, e, &places, tol)?;
+        }
+        if let Some([low, high]) = places.first() {
+            let instead = if length.is_some() { "a shorter distance" } else { "a nearer target" };
+            return Err(over_itself("would cross or cover itself", [low, high], instead));
+        }
+        if !found.settled {
+            return Err(KernelError::Invalid(
+                "the strip along that direction could not be checked for crossing itself: seen along it, one of its edges runs back and forth too many times. Use another direction".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The refusal of a strip along a direction that `how` says passes its own edge, off `low` to `high`.
+fn over_itself(how: &str, [low, high]: [&[f64; 3]; 2], instead: &str) -> KernelError {
+    let at = |p: &[f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    KernelError::Invalid(format!(
+        "the strip along that direction {how}: it starts at {} and reaches its edge again at {}. Use {instead} or another direction",
+        at(low),
+        at(high)
+    ))
+}
+
+/// `e`, the failure to cut the strip off `chain`, built `length` long, at a target. Where that strip
+/// runs along a fixed direction and passes through its own edge, no cut of it need pass the
+/// kernel's check: said as that, as [`passes_no_place_twice`] says it of a strip that was cut.
+/// The crossing may lie past the target, so the words are of the strip that was to be cut. A
+/// refusal in this crate's own words, and any other failure, stays as it is.
+fn cut_failed(e: KernelError, body: &Body, record: &brep::Brep, chain: &Chain, rule: &Ruled, length: f64) -> KernelError {
+    let RuledMode::Direction(along) = rule.mode else { return e };
+    if matches!(e, KernelError::Invalid(_)) || halts(&e) {
+        return e;
+    }
+    let (direction, tol) = ([along.x, along.y, along.z], on_tolerance(body, body));
+    let passed = chain.edges.iter().find_map(|&edge| {
+        let curve = crate::surface_ruled::base_curve(record, edge, true).ok()?;
+        solidcore_ops::ruled_strip::passes_over_itself(&curve.knots, &curve.ctrl, direction, length, tol, 1)?.places.into_iter().next()
+    });
+    let Some([low, high]) = &passed else { return e };
+    let how = format!("can't be cut at its target: {length:.6} mm long, to reach right past it, it would cross or cover itself");
+    over_itself(&how, [low, high], "a nearer target")
+}
+
+/// Those of `places`, where edge `e` of `body` comes back over itself (the lower point first), that
+/// `strip` reaches from below: it lies just below the upper point, clear of the edge.
+fn reached_from_below(body: &Body, strip: &Body, e: usize, places: &[[[f64; 3]; 2]], tol: f64) -> Result<Vec<[[f64; 3]; 2]>> {
+    let form = body.ops_body().ok_or_else(|| failed("Angle strip", "the body has no solidcore form"))?;
+    let (ops, order) = &*form;
+    let mut asked = Vec::new();
+    let mut below = Vec::new();
+    for place in places {
+        let Some(p) = solidcore_ops::ruled_strip::below_the_return(*place, tol) else { continue };
+        let near = ops.edge_closest_point(order, e, p).map_err(|e| failed("Angle strip", e.to_string()))?;
+        if near.is_some_and(|c| c.distance > 2.0 * tol) {
+            asked.push(*place);
+            below.push(p);
+        }
+    }
+    let faces: Vec<usize> = (0..strip.face_count()).collect();
+    let found = strip.closest_to_points(&faces, &below)?;
+    Ok(asked.into_iter().zip(found).filter(|(_, c)| c.as_ref().is_some_and(|c| c.distance <= tol)).map(|(place, _)| place).collect())
+}
+
+/// Refuses strips that meet off the edges they share ([`meets_off_shared`], [`meet`]): sewn to one
+/// surface they would make a sheet that crosses or covers itself. Strips of different chains are
+/// always asked, and refused where they only touch too ([`corners_touch`]), sewn on or alone: the
+/// sheet would have a joint nobody picked. Strips of one chain are asked `along` a fixed
+/// direction, where the chain may turn back beside itself as seen along it (at an angle each
+/// leaves its own edge, and corners that cut them away are refused as they are built). Bodies
+/// whose boxes are apart are not imprinted ([`crate::apart`]).
+fn strips_apart(strips: &[Body], along: bool) -> Result<()> {
+    for (i, a) in strips.iter().enumerate() {
+        for b in strips.iter().skip(i + 1) {
+            if crate::apart(a, b)? {
+                continue;
+            }
+            if meet(a, None, b, None)? {
+                return Err(KernelError::Invalid(
+                    "the strips off two of the chains would cross each other: use a shorter distance or another angle, or extend them in features of their own".into(),
+                ));
+            }
+            if corners_touch(a, b)? {
+                return Err(KernelError::Invalid(
+                    "the strips off two of the chains would touch each other: use another distance or another angle, or extend them in features of their own".into(),
+                ));
+            }
+        }
+        if along {
+            clear_of_itself(a)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a corner of `a` or `b` lies on the other, within [`on_tolerance`]. Strips that touch
+/// along any stretch of their sides have a corner at each end of it, and [`meet`] finds nothing
+/// there: its imprint makes no edge where both already have one.
+fn corners_touch(a: &Body, b: &Body) -> Result<bool> {
+    for (one, other) in [(a, b), (b, a)] {
+        let corners: Vec<[f64; 3]> = one.record().vertices.iter().map(|v| v.point).collect();
+        let faces: Vec<usize> = (0..other.face_count()).collect();
+        let tol = on_tolerance(one, other);
+        if other.closest_to_points(&faces, &corners)?.into_iter().flatten().any(|c| c.distance <= tol) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The faces of `body`, each as a body of its own.
+fn single_faces(body: &Body) -> Result<Vec<Body>> {
+    (0..body.face_count()).map(|f| crate::surfaces::taken(body, body.record(), &[(f, false)])).collect()
+}
+
+/// Refuses `strip`, one chain's along a fixed direction, where one of its faces meets another
+/// anywhere but along the edges they share.
+fn clear_of_itself(strip: &Body) -> Result<()> {
+    if strip.face_count() < 2 {
+        return Ok(());
+    }
+    let r = strip.record();
+    let faces = single_faces(strip)?;
+    for (i, a) in faces.iter().enumerate() {
+        for (j, b) in faces.iter().enumerate().skip(i + 1) {
+            if crate::apart(a, b)? {
+                continue;
+            }
+            let shared = shared_edges(r, i, j);
+            let crosses = if shared.is_empty() { meet(a, None, b, None)? } else { meets_off_shared(a, strip, j, &shared, 0.0)? != Some(false) };
+            if crosses {
+                return Err(KernelError::Invalid(
+                    "the strips off two of the edges would cross or cover each other along that direction: use another direction or a shorter distance".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses `strip`, along a fixed direction off `chain` (edges of `record`, `body`'s), where it
+/// meets a face of `body` (`faces`: each on its own) anywhere but along the edges it stands on
+/// ([`meets_off_shared`]).
+fn clear_of_the_surface(body: &Body, record: &brep::Brep, faces: &[Body], chain: &Chain, strip: &Body) -> Result<()> {
+    for (g, face) in faces.iter().enumerate() {
+        if crate::apart(strip, face)? {
+            continue;
+        }
+        let shared: Vec<usize> =
+            chain.edges.iter().copied().filter(|e| record.edges.get(*e).is_some_and(|x| x.uses.iter().any(|u| u.face as usize == g))).collect();
+        let crosses =
+            if shared.is_empty() { meet(strip, None, body, Some(&[g]))? } else { meets_off_shared(strip, body, g, &shared, 0.0)? != Some(false) };
+        if crosses {
+            let at = face.point_inside_face(0)?;
+            return Err(KernelError::Invalid(format!(
+                "the strip along that direction would cross the surface's face at {at}: use another direction"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// How far, as a share of the body's size, the strip [`off_the_body`] builds to look at reaches
@@ -5640,8 +6032,8 @@ const PROBE_REACH: f64 = 0.05;
 /// is clear of the edge it leaves.
 const PROBE_CLEARANCE: f64 = 8.0;
 
-/// How many times at most [`off_the_body`] halves a probe that lies on the body, or does not
-/// build (one folding sooner, on a tightly curved edge).
+/// How many times at most [`lies_however_short`] halves a strip that lies on the body, or does
+/// not build (one folding sooner, on a tightly curved edge).
 const PROBE_HALVINGS: usize = 8;
 
 /// The plane a cut by `tool` stops an extension at, a point of it and its normal: a plane's own or
@@ -5665,116 +6057,191 @@ fn run_to(p: Vec3, along: Vec3, (point, normal): (Vec3, Vec3)) -> f64 {
     run.filter(|t| t.is_finite() && *t > 0.0).unwrap_or(0.0)
 }
 
-/// Refuses a law strip off edges between two faces (picked by `at`) that would lie on a face of
-/// the body itself: an angle that turns it onto the other face beside its edges (the top face
-/// the reference and -90° on a box's top edge lays it on the side face below). Such a strip is a
+/// How far a law strip that goes as far as `limit` says runs from a point of its edge in a unit
+/// direction: its distance, or to the plane its target lies in ([`flat_target`]). 0 where that is
+/// not known before the cut: up to a curved face, curves or a whole body.
+fn runs_for(limit: ExtendLimit<'_>) -> impl Fn(Vec3, Vec3) -> f64 {
+    let (by, flat) = match limit {
+        ExtendLimit::Distance(d) => (d, None),
+        ExtendLimit::UpTo(tool) => (0.0, flat_target(tool)),
+        _ => (0.0, None),
+    };
+    move |p, along| flat.map_or(by, |plane| run_to(p, along, plane))
+}
+
+/// Refuses a law strip off `chain` that would lie on a face of the body itself: off edges between
+/// two faces, an angle that turns it onto the other face beside its edges (the top face the
+/// reference and -90° on a box's top edge lays it on the side face below); along a fixed
+/// direction, one that points back into the face it leaves. Such a strip is a
 /// copy of that face, not an extension, and its stop up to a target could not tell its far edge
 /// from the body's ([`keeps_far_edge`] skips edges that end on the body). A short strip, its
 /// own length whatever the strip asked for (a strip shorter than the tolerance would find its
 /// edge's faces beside every point of it), is built and a point inside each of its faces asked
-/// whether it lies on the body. One that does is halved and asked again, while its inside stays
-/// clear of its edge by more than the tolerance: a copy of the face beside its edges lies on it
-/// however short it is, where one that only runs over another face farther off soon stops short
-/// of that. A probe that does not build (it folds sooner, on a tightly curved edge) is halved
-/// the same way: one that never builds proves nothing, and the strip asked for answers for
-/// itself.
+/// whether it lies on the body, and shorter ones after it while it does ([`lies_however_short`]).
+/// One that never builds proves nothing, and the strip asked for answers for itself.
 ///
 /// Lying on the body however short it is does not make a strip a copy: where the body bends away
 /// smoothly at the edge (a round off the top, a wall going over into an arc) the distance between
 /// them shrinks with the square of the length, so a short strip only lies closer. So one whose
-/// probes all lie on the body is refused only if its rulings also stay on the face across the
-/// edge, wherever they are beside it, to second order and as far as `length` says (how far the
-/// strip asked for runs from a point of its edge in a direction; 0 where that is not known:
-/// [`crate::surface_ruled::copies_a_face`]).
-fn off_the_body(body: &Body, at: &[Vec3], angle: f64, face: Option<Vec3>, length: impl Fn(Vec3, Vec3) -> f64) -> Result<()> {
-    let first = body.size().max(1e-6) * PROBE_REACH;
-    let mut reach = first;
-    let tol = far_tolerance(body.size(), reach);
-    let mut on_the_body = false;
-    for _ in 0..=PROBE_HALVINGS {
-        match law_strip(body, at, angle, reach, face) {
-            Ok(probe) => {
-                on_the_body = false;
-                for f in 0..probe.face_count() {
-                    on_the_body |= body.face_at(probe.point_inside_face(f)?, tol).is_some();
-                }
-                if !on_the_body {
-                    return Ok(());
+/// probes all lie on the body is refused only if its rulings also stay on a face beside the edge,
+/// wherever they are beside it, to second order and as far as `length` says (how far the strip
+/// asked for runs from a point of its edge in a direction, [`runs_for`]:
+/// [`copies_a_face`]).
+///
+/// A face narrower than the probe reaches is passed over by it, so a strip `distance` long,
+/// shorter than the probe, is asked itself the same way, within the body's own modelling
+/// tolerance ([`Body::tolerance`]) and built as closely ([`law_strip_within`]). The point inside
+/// it lies near its edge, where a strip that leaves the face at a small angle is still within the
+/// tolerance of it: it lies on the face only where it would not have left it by its far edge
+/// either ([`runs_along`]). It too is a copy only if its rulings stay on a face, by the same angle
+/// and bend, read from nearer the edge.
+fn off_the_body(
+    body: &Body,
+    picks: &LawChains,
+    chain: &Chain,
+    rule: &Ruled,
+    length: impl Fn(Vec3, Vec3) -> f64,
+    distance: Option<f64>,
+) -> Result<()> {
+    let longest = body.size().max(1e-6) * PROBE_REACH;
+    let tol = far_tolerance(body.size(), longest);
+    let on_a_face = |probe: &Body, _| -> Result<bool> {
+        for f in 0..probe.face_count() {
+            if body.face_at(probe.point_inside_face(f)?, tol).is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let copies = |within: f64| {
+        let look = Look { clear: PROBE_CLEARANCE * within, within, reach: longest, tol };
+        copies_a_face(body, &chain.at, &Ruled { distance: longest, ..*rule }, picks.beside.as_ref(), &length, look)
+    };
+    let (lies, reach) = lies_however_short(longest, tol, true, |r| law_strip(body, picks, chain, rule, r), on_a_face)?;
+    let mut copy = lies && copies(tol)?;
+    let near = body.tolerance();
+    // The longest strip no probe has answered for: none was clear of the body, or the last one was.
+    let open = if lies { longest } else { reach };
+    if let Some(d) = distance.filter(|d| !copy && *d < open && d / 2.0 > PROBE_CLEARANCE * near) {
+        let along_a_face = |strip: &Body, length: f64| -> Result<bool> {
+            for f in 0..strip.face_count() {
+                if runs_along(body, chain, strip.point_inside_face(f)?, length, near)? {
+                    return Ok(true);
                 }
             }
-            // Stopped, or a defect: no answer about the body.
-            Err(e) if halts(&e) || matches!(e, KernelError::Stopped(_)) => return Err(e),
-            Err(_) => {}
-        }
-        if reach / 2.0 < PROBE_CLEARANCE * tol {
-            break;
-        }
-        reach /= 2.0;
+            Ok(false)
+        };
+        let (lies, _) = lies_however_short(d, near, false, |r| law_strip_within(body, picks, chain, rule, r, near), along_a_face)?;
+        copy = lies && copies(near)?;
     }
-    let look = Look { clear: PROBE_CLEARANCE * tol, within: tol, reach: first, tol };
-    if on_the_body && crate::surface_ruled::copies_a_face(body, at, &law_rulings(angle, first, face)?, length, look)? {
-        return Err(KernelError::Invalid(
-            "the Angle strip would lie on a face of the body beside the picked edges: use another angle or reference face".into(),
-        ));
+    if copy {
+        let other = if matches!(rule.mode, RuledMode::Direction(_)) { "direction" } else { "angle or reference face" };
+        return Err(KernelError::Invalid(format!("the Angle strip would lie on a face of the body beside the picked edges: use another {other}")));
     }
     Ok(())
 }
 
-/// The ruled settings of a law extension at `angle` (0: tangent) reaching `distance`: the ruled
-/// surface measures its angle from the face's normal, turned away from the face
-/// ([`solidcore_ops::ruled_strip::ruling_angle`]).
-fn law_rulings(angle: f64, distance: f64, face: Option<Vec3>) -> Result<crate::surface_ruled::Ruled> {
-    use crate::surface_ruled::{Ruled, RuledCorners, RuledMode};
-    let angle = ruling_angle(angle).ok_or_else(|| KernelError::Invalid("the law extension's angle must lie between -90° and 90°".into()))?;
-    let mode = RuledMode::Angle { angle, reference: None };
-    Ok(Ruled { distance, mode, flip: false, corners: RuledCorners::Mitre, face, chain_side: None })
+/// Whether the strip `build` makes, `longest` long at first, lies on the body as `on_the_body`
+/// reads it (given its length), and the length it was last built or tried at. A strip that lies
+/// on it is halved and asked again, while its inside stays clear of its edge by more than `tol`:
+/// a copy of the face beside its edges lies on it however short it is, where one that only runs
+/// over another face farther off soon stops short of that. With `folds`, a strip that does not
+/// build (it folds sooner, on a tightly curved edge) is halved the same way. Without, a shorter one
+/// says nothing of the strip asked for, which may leave the face farther out: the search ends. A
+/// strip that never builds lies on nothing.
+fn lies_however_short(
+    longest: f64,
+    tol: f64,
+    folds: bool,
+    build: impl Fn(f64) -> Result<Body>,
+    on_the_body: impl Fn(&Body, f64) -> Result<bool>,
+) -> Result<(bool, f64)> {
+    let mut reach = longest;
+    let mut lies = false;
+    for halved in 0..=PROBE_HALVINGS {
+        match build(reach) {
+            Ok(strip) => {
+                lies = on_the_body(&strip, reach)?;
+                if !lies {
+                    break;
+                }
+            }
+            // Stopped, or a defect: no answer about the body.
+            Err(e) if halts(&e) || matches!(e, KernelError::Stopped(_)) => return Err(e),
+            Err(_) if !(lies || folds) => break,
+            Err(_) => {}
+        }
+        if halved == PROBE_HALVINGS || reach / 2.0 < PROBE_CLEARANCE * tol {
+            break;
+        }
+        reach /= 2.0;
+    }
+    Ok((lies, reach))
 }
 
-/// The law strip alone on the edges `at` pick (one chain), as its own surface body whose history
-/// is over `[body]`; a strip that would fold over itself is refused. Where the rulings turn
-/// freely along an edge, the far edge is a fair curve of the ruled surface, refined until it
-/// passes within [`far_tolerance`] of the rulings' ends. `face` picks the face beside the edges
-/// the angle is measured from ([`ExtendOptions::face`]; `None`: as Surface › Ruled chooses).
-fn law_strip(body: &Body, at: &[Vec3], angle: f64, distance: f64, face: Option<Vec3>) -> Result<Body> {
-    let r = law_rulings(angle, distance, face)?;
-    let chain = |e: KernelError| match e {
+/// Whether a law strip `length` long off `chain`, `p` a point inside it, runs along a face of
+/// `body`: `p` lies within `tol` of the face, and so does the strip's far edge by what `p` has
+/// risen off the face from the edges ([`solidcore_ops::ruled_strip::stays_along`]). The rulings
+/// are straight and start on the edges, so a strip on the face whose far edge passes within `tol`
+/// of the rulings' ends ([`law_strip_within`]) has risen no more than its share of `tol` at `p`.
+fn runs_along(body: &Body, chain: &Chain, p: Vec3, length: f64, tol: f64) -> Result<bool> {
+    let Some((off, face)) = body.face_and_dist_at(p, tol) else { return Ok(false) };
+    let form = body.ops_body().ok_or_else(|| failed("Angle strip", "the body has no solidcore form"))?;
+    let (ops, order) = &*form;
+    let mut start: Option<(f64, Vec3)> = None;
+    for &e in &chain.edges {
+        let near = ops.edge_closest_point(order, e, [p.x, p.y, p.z]).map_err(|e| failed("Angle strip", e.to_string()))?;
+        if let Some(c) = near.filter(|c| start.is_none_or(|(d, _)| c.distance < d)) {
+            start = Some((c.distance, Vec3::new(c.point[0], c.point[1], c.point[2])));
+        }
+    }
+    let Some((out, at)) = start else { return Ok(true) };
+    let foot = body.point_lies_on_face(face, at, tol)?;
+    Ok(solidcore_ops::ruled_strip::stays_along([off, out], at, foot, length, tol))
+}
+
+/// How a law extension's strips are ruled, as `opts` says: along its direction, else at its angle
+/// to the surface ([`law_angle`]), with its corners and reference face. The distance is not read:
+/// each strip built has its own ([`law_strip`]).
+fn law_rulings(opts: &ExtendOptions) -> Result<Ruled> {
+    if opts.direction.is_some() && opts.corners == RuledCorners::Round {
+        return Err(KernelError::Invalid("strips along one direction meet at every corner: there is no corner to round".into()));
+    }
+    let mode = match opts.direction {
+        Some(v) if !v.is_finite() => return Err(KernelError::Invalid("the Angle extension's direction is not finite".into())),
+        Some(v) => RuledMode::Direction(v),
+        None => law_angle(opts.angle)?,
+    };
+    Ok(Ruled { distance: 0.0, mode, flip: false, corners: opts.corners, face: opts.face, chain_side: None })
+}
+
+/// The rulings of a law extension at `angle` (0: tangent): the ruled surface measures its angle
+/// from the face's normal, turned away from the face
+/// ([`solidcore_ops::ruled_strip::ruling_angle`]).
+fn law_angle(angle: f64) -> Result<RuledMode> {
+    let angle = ruling_angle(angle).ok_or_else(|| KernelError::Invalid("the law extension's angle must lie between -90° and 90°".into()))?;
+    Ok(RuledMode::Angle { angle, reference: None })
+}
+
+/// The law strip alone on the edges of `chain`, one of `picks`, `distance` long and ruled as
+/// `rule` says ([`law_rulings`]), as its own surface body whose history is over `[body]`; a strip
+/// that would fold over itself is refused. Where the rulings turn freely along an edge, the far
+/// edge is a fair curve of the ruled surface, refined until it passes within [`far_tolerance`] of
+/// the rulings' ends. The rule's face is the one beside the edges the angle is measured from
+/// ([`ExtendOptions::face`]; `None`: as Surface › Ruled chooses, over all the picks).
+fn law_strip(body: &Body, picks: &LawChains, chain: &Chain, rule: &Ruled, distance: f64) -> Result<Body> {
+    law_strip_within(body, picks, chain, rule, distance, far_tolerance(body.size(), distance))
+}
+
+/// [`law_strip`] whose far edge passes within `tol` of the rulings' ends.
+fn law_strip_within(body: &Body, picks: &LawChains, chain: &Chain, rule: &Ruled, distance: f64, tol: f64) -> Result<Body> {
+    let branches = |e: KernelError| match e {
         KernelError::Invalid(m) if m.contains("chain") || m.contains("branch") || m.contains("loop") => {
-            KernelError::Invalid(format!("a law extension takes one chain of edges: {m}"))
+            KernelError::Invalid(format!("an Angle extension takes chains of edges, open or closed: {m}"))
         }
         e => e,
     };
-    let tol = far_tolerance(body.size(), distance);
-    crate::surface_ruled::ruled_surface_close(body, at, &r, tol).map_err(chain)
-}
-
-/// Some of an extension's picks: those on edges that join end to end.
-struct Chain {
-    /// The picks, in the order they were given.
-    at: Vec<Vec3>,
-    /// The record's edges they pick.
-    edges: BTreeSet<usize>,
-}
-
-/// The picks `at` (each on the edge of `r` that `picked` gives in the same place) in the chains
-/// their edges make: edges that share a vertex are in one chain. Edges that all join make one
-/// chain, of `at` as it is.
-fn picked_chains(r: &brep::Brep, at: &[Vec3], picked: &[(usize, usize)]) -> Result<Vec<Chain>> {
-    // Each chain's vertices, its edges and its picks' places in `at`.
-    let mut chains: Vec<(BTreeSet<u32>, BTreeSet<usize>, BTreeSet<usize>)> = Vec::new();
-    for (i, &(e, _)) in picked.iter().enumerate() {
-        let mut ends: BTreeSet<u32> = record_edge(r, e)?.vertices.iter().copied().collect();
-        let mut edges = BTreeSet::from([e]);
-        let mut places = BTreeSet::from([i]);
-        let (joined, mut apart): (Vec<_>, Vec<_>) = chains.into_iter().partition(|(v, es, _)| es.contains(&e) || !v.is_disjoint(&ends));
-        for (v, es, ps) in joined {
-            ends.extend(v);
-            edges.extend(es);
-            places.extend(ps);
-        }
-        apart.push((ends, edges, places));
-        chains = apart;
-    }
-    Ok(chains.into_iter().map(|(_, edges, places)| Chain { at: places.iter().filter_map(|i| at.get(*i).copied()).collect(), edges }).collect())
+    crate::surface_ruled::ruled_surface_close(body, &chain.at, &Ruled { distance, ..*rule }, tol, picks.beside.as_ref()).map_err(branches)
 }
 
 /// The flat run-off of the picked edges by a distance or up to a target: for each chain of them
@@ -5782,12 +6249,15 @@ fn picked_chains(r: &brep::Brep, at: &[Vec3], picked: &[(usize, usize)]) -> Resu
 /// so each is the strip it would be alone. Refused where one of them is, where two of them run
 /// into each other or one runs into the surface ([`strip_meets_surface`]), or for any other limit.
 fn flat_off_each_chain(body: &Body, at: &[Vec3], record: &brep::Brep, picked: &[(usize, usize)], limit: ExtendLimit) -> Result<Body> {
-    let chains = picked_chains(record, at, picked)?;
+    let on: Vec<usize> = picked.iter().map(|(e, _)| *e).collect();
+    let picks = law_chains(record, at, &on)?;
+    let chains = &picks.chains;
+    let flat = Ruled { distance: 0.0, mode: law_angle(0.0)?, flip: false, corners: RuledCorners::Mitre, face: None, chain_side: None };
     let strips = chains
         .iter()
         .map(|c| match limit {
-            ExtendLimit::Distance(d) => law_strip(body, &c.at, 0.0, d, None),
-            ExtendLimit::UpTo(tool) => law_strip_up_to(body, &c.at, record, &c.edges, 0.0, tool),
+            ExtendLimit::Distance(d) => law_strip(body, &picks, c, &flat, d),
+            ExtendLimit::UpTo(tool) => law_strip_up_to(body, record, &picks, c, &flat, tool),
             _ => Err(KernelError::Invalid("only an extension by a distance or up to a face runs off flat in strips".into())),
         })
         .collect::<Result<Vec<_>>>()?;
@@ -5799,7 +6269,7 @@ fn flat_off_each_chain(body: &Body, at: &[Vec3], record: &brep::Brep, picked: &[
             }
         }
     }
-    for (strip, chain) in strips.iter().zip(&chains) {
+    for (strip, chain) in strips.iter().zip(chains) {
         if strip_meets_surface(body, record, strip, &chain.edges)? {
             return Err(KernelError::Invalid("a flat strip off the picked edges would run into the surface".into()));
         }
@@ -5836,8 +6306,8 @@ fn strip_meets_surface(body: &Body, r: &brep::Brep, strip: &Body, edges: &BTreeS
 }
 
 /// `strips` sewn to `body` along the `count` edges they stand on: one surface body whose history
-/// is over `[body]`, the body's faces kept, each strip's faces as its own history says. Strips
-/// that do not sew along every picked edge, or that sew anywhere else, are refused.
+/// is over `[body]`, the body's faces kept, the strips' faces as their own histories say. Strips
+/// that do not sew along every picked edge, or sew along any other, are refused.
 fn sewn_to(body: &Body, strips: &[Body], count: usize) -> Result<Body> {
     let r = body.record();
     let all: Vec<(usize, bool)> = (0..r.faces.len()).map(|f| (f, false)).collect();
@@ -5850,22 +6320,26 @@ fn sewn_to(body: &Body, strips: &[Body], count: usize) -> Result<Body> {
         .ok_or_else(|| failed("sew", "a face of the surface is missing"))?;
     let mut pieces = vec![(c.brep, kept)];
     for strip in strips {
-        let made = strip.history().map(|h| h.faces.clone()).ok_or_else(|| failed("sew", "the strip has no history"))?;
-        pieces.push((strip.record().clone(), made));
+        pieces.push(strip_piece(strip)?);
     }
     let out = crate::surfaces::sheet_of(pieces, true, &[body])?;
-    let faces = body.face_count() + strips.iter().map(Body::face_count).sum::<usize>();
-    let edges = body.edge_count() + strips.iter().map(Body::edge_count).sum::<usize>();
-    if out.face_count() != faces || out.edge_count() + count != edges {
-        return Err(KernelError::Invalid("the extension can't be sewn to the surface along the picked edges".into()));
+    let faces: usize = strips.iter().map(Body::face_count).sum();
+    let edges: usize = strips.iter().map(Body::edge_count).sum();
+    if out.face_count() != body.face_count() + faces || out.edge_count() + count != body.edge_count() + edges {
+        let why = if strips.len() > 1 {
+            "the strips off the picked chains can't be sewn to the surface along the picked edges alone: use another distance, or extend them in features of their own"
+        } else {
+            "the extension can't be sewn to the surface along the picked edges"
+        };
+        return Err(KernelError::Invalid(why.into()));
     }
     Ok(out)
 }
 
-/// The law extension of the picked edges (`count` of them, picked by `at`) by `distance`.
-fn law(body: &Body, at: &[Vec3], count: usize, angle: f64, distance: f64) -> Result<Body> {
-    let strip = law_strip(body, at, angle, distance, None)?;
-    sewn_to(body, std::slice::from_ref(&strip), count)
+/// The law extension of the edges of `chain`, one of `picks`, by `distance`: its strip sewn on.
+fn law(body: &Body, picks: &LawChains, chain: &Chain, rule: &Ruled, distance: f64) -> Result<Body> {
+    let strip = law_strip(body, picks, chain, rule, distance)?;
+    sewn_to(body, std::slice::from_ref(&strip), chain.edges.len())
 }
 
 /// How the search for a law strip's length reads its failure `e`
@@ -5880,27 +6354,21 @@ fn law_folds(e: &KernelError) -> Refused {
     }
 }
 
-/// The law extension of the picked `edges` (of `record`, picked by `at`) up to a plane, a face or
+/// The law strip off `chain`, one of `picks` (edges of `record`), up to a plane, a face or
 /// sketch curves (swept along the sketch's normal, or their own `along`, as a natural extension
 /// is cut by them): the strip built first a little past the least length that can reach the
 /// target ([`first_length`]), at most [`REACH`] body sizes long, cut where the target meets it
-/// keeping the piece on the edges, and sewn to the surface. The surface itself is never cut. A
+/// keeping the piece on the edges. Not sewn: the caller sews it on, or keeps it alone. A
 /// strip the target misses, wholly or in part (the piece kept still holds part of the strip's
 /// far edge), is lengthened, and refused at the longest. Where the strip folds over itself (or
 /// its corners cut one of its strips away), a shorter one is built
 /// ([`solidcore_ops::ruled_strip::up_to_target`] picks the lengths): only a target the strip
 /// reaches before it folds is accepted; one past the fold (or so near it the strip can't be
 /// built) is refused as a fold.
-fn law_up_to(body: &Body, at: &[Vec3], record: &brep::Brep, edges: &BTreeSet<usize>, angle: f64, tool: &SplitTool) -> Result<Body> {
-    let strip = law_strip_up_to(body, at, record, edges, angle, tool)?;
-    sewn_to(body, std::slice::from_ref(&strip), edges.len())
-}
-
-/// [`law_up_to`]'s strip alone, cut at the target, not yet sewn to the surface.
-fn law_strip_up_to(body: &Body, at: &[Vec3], record: &brep::Brep, edges: &BTreeSet<usize>, angle: f64, tool: &SplitTool) -> Result<Body> {
+fn law_strip_up_to(body: &Body, record: &brep::Brep, picks: &LawChains, chain: &Chain, rule: &Ruled, tool: &SplitTool) -> Result<Body> {
     let longest = body.size().max(1e-6) * REACH;
-    let first = first_length(body, record, edges.iter().copied(), toward_tool(tool), longest);
-    law_strip_up_to_tools(body, at, record, edges, angle, None, std::slice::from_ref(tool), first, longest).map(|(strip, _)| strip)
+    let first = first_length(body, record, chain.edges.iter().copied(), toward_tool(tool), longest);
+    law_strip_up_to_tools(body, record, picks, chain, rule, std::slice::from_ref(tool), first, longest).map(|(strip, _)| strip)
 }
 
 /// Cut a law strip back to the regions touching its starting edges. If all pieces
@@ -5937,24 +6405,23 @@ fn strip_apart(body: &Body, long: &Body, on_edges: &[Vec3]) -> Result<FarPoints>
     Ok(far_points(on_edges, &far))
 }
 
-/// [`law_up_to`] (off the reference face `face`, as [`law_strip`] takes it) with the strip built first `first` long, up to `reach` long, and cut by each of
+/// [`law_strip_up_to`] with the strip built first `first` long, up to `reach` long, and cut by each of
 /// `tools` in turn, keeping the piece on the edges: it stops where it first meets one of them. A tool that no
 /// longer crosses the strip (another cut it shorter) cuts nothing; a strip one of them misses in
-/// part, after all the cuts, is refused as [`law_up_to`] refuses it. The strip alone, not yet
+/// part, after all the cuts, is refused as [`law_strip_up_to`] refuses it. The strip alone, not yet
 /// sewn to the surface. With the end the cuts made.
 #[allow(clippy::too_many_arguments)]
 fn law_strip_up_to_tools(
     body: &Body,
-    at: &[Vec3],
     record: &brep::Brep,
-    edges: &BTreeSet<usize>,
-    angle: f64,
-    face: Option<Vec3>,
+    picks: &LawChains,
+    chain: &Chain,
+    rule: &Ruled,
     tools: &[SplitTool],
     first: f64,
     reach: f64,
 ) -> Result<(Body, FarEnd)> {
-    let on_edges = edges.iter().map(|e| edge_middle(record, *e)).collect::<Result<Vec<_>>>()?;
+    let on_edges = chain.edges.iter().map(|e| edge_middle(record, *e)).collect::<Result<Vec<_>>>()?;
     let missed = || KernelError::Invalid("the extension never reaches the face it extends up to (all along the edges)".into());
     // A strip too long for its corners (the mitres meet and cut a strip away) is shortened as a
     // folding one is: a shorter strip keeps that strip.
@@ -5964,12 +6431,13 @@ fn law_strip_up_to_tools(
     // The strip `length` long cut at the targets, or `None` where they miss it (wholly or in
     // part); `Err` with the fold's message where that strip folds.
     let attempt = |length: f64| -> Result<_> {
-        let long = law_strip(body, at, angle, length, face)?;
+        let long = law_strip(body, picks, chain, rule, length)?;
         let counts = crate::record::counts(&[&long]);
         let mut cut = crate::boolean_record::operand(&long, 0, &counts);
         let faces = tools.iter().any(|t| matches!(t, SplitTool::Face { .. }));
         let apart = if faces { strip_apart(body, &long, &on_edges)? } else { far_points(&on_edges, &[]) };
         for tool in tools {
+            // A round corner has no picked edge of its own: it is kept as joined to its strips.
             cut = match cut_law_strip(&cut, tool, &on_edges, &apart) {
                 Ok(Some(next)) => crate::record::after(next, &cut, &counts),
                 // One of several tools misses the strip: another cut it shorter.
@@ -5981,7 +6449,7 @@ fn law_strip_up_to_tools(
                     split_failure = Some(e);
                     return Ok(None);
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(cut_failed(e, body, record, chain, rule, length)),
             };
         }
         let tol = far_tolerance(body.size(), length);
@@ -6006,7 +6474,7 @@ fn law_strip_up_to_tools(
     Ok((crate::record::after(cut, &long, &crate::record::counts(&[body])), end))
 }
 
-/// The law extension of the picked `edges` (of `record`, picked by `at`) up to a whole body: the
+/// The law extension of the edges of `chain`, one of `picks` (edges of `record`), up to a whole body: the
 /// strip built first a little past the least length that can reach `target`'s bounds
 /// ([`first_length`]), lengthened where the body misses part of it, at most long enough to pass
 /// the whole of `target` ([`reach_of`]), and sewn to the surface,
@@ -6023,14 +6491,14 @@ fn law_strip_up_to_tools(
 /// longer one that folds.
 fn law_up_to_body(
     body: &Body,
-    at: &[Vec3],
     record: &brep::Brep,
-    edges: &BTreeSet<usize>,
-    angle: f64,
+    picks: &LawChains,
+    chain: &Chain,
+    rule: &Ruled,
     (target, beside): (&Body, Beside),
 ) -> Result<(Body, StoppedBy)> {
-    let reach = reach_of(body, at, target)?;
-    let first = first_length(body, record, edges.iter().copied(), toward_body(target), reach);
+    let reach = reach_of(body, &chain.at, target)?;
+    let first = first_length(body, record, chain.edges.iter().copied(), toward_body(target), reach);
     let inside = inside_points(body)?;
     let folds = law_folds;
     // The extension `length` long stopped at the body, or `None` where part of it never meets
@@ -6044,7 +6512,7 @@ fn law_up_to_body(
     // The longest strip that was built and that the body missed in part.
     let mut longest_missed: Option<f64> = None;
     let attempt = |length: f64| -> Result<Option<Body>> {
-        let long = law(body, at, edges.len(), angle, length).map_err(|e| noted(&mut refused, e, false))?;
+        let long = law(body, picks, chain, rule, length).map_err(|e| noted(&mut refused, e, false))?;
         // a strip's far edge is no edge of the surface moved
         match crate::surface_trim::stop_extension(&long, &BTreeSet::new(), body, &inside, target) {
             Ok(cut) => Ok(Some(crate::record::after(cut, &long, &crate::record::counts(&[body])))),
@@ -6052,7 +6520,7 @@ fn law_up_to_body(
                 longest_missed = Some(longest_missed.map_or(length, |l| l.max(length)));
                 Ok(None)
             }
-            Err(e) => Err(noted(&mut refused, e, true)),
+            Err(e) => Err(noted(&mut refused, cut_failed(e, body, record, chain, rule, length), true)),
         }
     };
     let found = solidcore_ops::ruled_strip::up_to_target(first, reach, attempt, folds)?;
@@ -6060,7 +6528,7 @@ fn law_up_to_body(
     let short = matches!(found, Reach::Missed | Reach::Folded) && refused.is_none();
     match (reached_body(found, refused), longest_missed) {
         (Ok(cut), _) => Ok(alone(cut)),
-        (Err(missed), Some(length)) if short => law_past_the_body(body, at, record, edges, angle, (target, beside), length, &inside, missed),
+        (Err(missed), Some(length)) if short => law_past_the_body(body, record, picks, chain, rule, (target, beside), length, &inside, missed),
         (Err(e), _) => Err(e),
     }
 }
@@ -6076,26 +6544,26 @@ fn law_up_to_body(
 #[allow(clippy::too_many_arguments)]
 fn law_past_the_body(
     body: &Body,
-    at: &[Vec3],
     record: &brep::Brep,
-    edges: &BTreeSet<usize>,
-    angle: f64,
+    picks: &LawChains,
+    chain: &Chain,
+    rule: &Ruled,
     (target, beside): (&Body, Beside),
     reach: f64,
     inside: &[Vec3],
     missed: KernelError,
 ) -> Result<(Body, StoppedBy)> {
-    let Ok(long) = law(body, at, edges.len(), angle, reach) else { return Err(missed) };
-    let on_edges = edges.iter().map(|e| edge_middle(record, *e)).collect::<Result<Vec<_>>>()?;
+    let Ok(long) = law(body, picks, chain, rule, reach) else { return Err(missed) };
+    let on_edges = chain.edges.iter().map(|e| edge_middle(record, *e)).collect::<Result<Vec<_>>>()?;
     let apart = strip_apart(body, &long, &on_edges)?;
     let stops = stopping_faces(body, &long, (inside, &apart), (target, beside), missed)?;
     let tools: Vec<SplitTool> = stops.kept.iter().map(|(face, _)| SplitTool::Face { body: target, face: *face }).collect();
     // Already sewn to the surface.
-    let (cut, end) = law_strip_up_to_tools(body, at, record, edges, angle, None, &tools, reach, reach).map_err(|e| match e {
+    let (cut, end) = law_strip_up_to_tools(body, record, picks, chain, rule, &tools, reach, reach).map_err(|e| match e {
         KernelError::Invalid(m) if m.contains("never reaches") => runs_past_the_body(),
         e => e,
     })?;
-    let out = sewn_to(body, std::slice::from_ref(&cut), edges.len())?;
+    let out = sewn_to(body, std::slice::from_ref(&cut), chain.edges.len())?;
     ends_where_it_should(body, (&long, &apart), (&out, &end), target, &stops)?;
     Ok((out, stops.at(end)))
 }
@@ -6355,9 +6823,7 @@ mod tests {
         for at in [[10.0, 0.0], [0.0, 10.0]] {
             let at = at.map(|z| Vec3::new(-5.0, 0.0, z));
             for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature] {
-                let out =
-                    extend_surface(&tube, &at, &ExtendOptions { mode, limit: ExtendLimit::Distance(2.0), neighbours: true, angle: 0.0, face: None })
-                        .unwrap();
+                let out = extend_surface(&tube, &at, &with(mode, ExtendLimit::Distance(2.0), true)).unwrap();
                 assert!(rel(area(&out), 140.0 * PI) < 1e-7, "{mode:?}: {}", area(&out));
             }
         }
@@ -6900,7 +7366,7 @@ mod tests {
         measure(b).unwrap().area
     }
     fn with(mode: ExtendMode, limit: ExtendLimit, neighbours: bool) -> ExtendOptions {
-        ExtendOptions { mode, limit, neighbours, angle: 0.0, face: None }
+        ExtendOptions { mode, limit, neighbours, angle: 0.0, face: None, corners: RuledCorners::Mitre, direction: None }
     }
     fn natural(d: f64) -> ExtendOptions<'static> {
         with(ExtendMode::Natural, ExtendLimit::Distance(d), true)
@@ -7943,7 +8409,7 @@ mod tests {
         assert_eq!((s.face_count(), edges(&s)), (3, 10));
         let ends = [Vec3::new(x, y, 10.0), Vec3::new(-x, y, 10.0)];
         let r = s.record();
-        assert_eq!(picked_chains(r, &ends, &picked_edges(r, s.size(), &ends).unwrap()).unwrap().len(), 2);
+        assert_eq!(picked_chains(r, &ends, &edges_at(r, s.size(), &ends).unwrap()).unwrap().len(), 2);
 
         let floor = level(-5.0);
         for (limit, d) in [(ExtendLimit::Distance(10.0), 10.0), (ExtendLimit::Distance(3.0), 3.0), (ExtendLimit::UpTo(&floor), 5.0)] {
@@ -9568,7 +10034,10 @@ mod tests {
     fn a_short_far_edge_piece_is_found_even_without_its_edge_origin() {
         let sheet = flat(0.0, 0.0, 40.0, 0.0, 20.0);
         let at = [Vec3::new(20.0, 20.0, 0.0)];
-        let long = law_strip(&sheet, &at, 0.0, 4.0, None).unwrap();
+        let edges: Vec<usize> = picked_edges(sheet.record(), sheet.size(), &at).unwrap().into_iter().map(|(e, _)| e).collect();
+        let picks = law_chains(sheet.record(), &at, &edges).unwrap();
+        let rule = law_rulings(&law(0.0, ExtendLimit::Distance(4.0))).unwrap();
+        let long = law_strip(&sheet, &picks, &picks.chains[0], &rule, 4.0).unwrap();
         let wall = wave(Plane::XY, &[(0.0, 21.0), (12.5, 21.0), (13.0, 27.0), (13.5, 21.0), (40.0, 21.0)]);
         let tool = SplitTool::Face { body: &wall, face: 0 };
         let cut = cut_law_strip(&long, &tool, &at, &FarPoints::default()).unwrap().unwrap();
@@ -10693,7 +11162,7 @@ mod tests {
         let (out, stopped) = extend_meeting(&s, &at, &opts, Beside::Stops, None, &mut Vec::new()).unwrap();
         let mut spent = 0;
         let said = said_of_the_end(|past| {
-            ends_past(&s, &out, stopped.end.as_ref().unwrap(), &wall, past)?;
+            ends_past(&s, &out, stopped.ends.first().unwrap(), &wall, past)?;
             spent = solidcraft_smlib::stop::token().and_then(|t| t.polls()).unwrap();
             Ok(())
         });
@@ -10742,7 +11211,7 @@ mod tests {
             assert!(e.to_string().contains("no nearest point of the border"), "{e}");
             // The check of the end alone, with the faces that stop it given.
             let (_, stopped) = extend_meeting(&side, &at, &opts, Beside::Stops, None, &mut Vec::new()).unwrap();
-            let end = stopped.end.unwrap();
+            let end = stopped.ends.into_iter().next().unwrap();
             let tol = on_tolerance(&end.on, &bent);
             assert_eq!(ends_on_the_nearest(&side, (&end.on, &FarPoints::default()), &end, &bent, tol), Ok(true));
             let e = with_border_unmeasured(|| ends_on_the_nearest(&side, (&end.on, &FarPoints::default()), &end, &bent, tol)).unwrap_err();
@@ -10859,7 +11328,15 @@ mod tests {
     }
 
     fn law(angle_deg: f64, limit: ExtendLimit) -> ExtendOptions {
-        ExtendOptions { mode: ExtendMode::Law, limit, neighbours: true, angle: angle_deg.to_radians(), face: None }
+        ExtendOptions {
+            mode: ExtendMode::Law,
+            limit,
+            neighbours: true,
+            angle: angle_deg.to_radians(),
+            face: None,
+            corners: RuledCorners::Mitre,
+            direction: None,
+        }
     }
 
     /// Law at 0° off the square's edge x = 10, 5 long: the natural extension's 15 × 10 (area
@@ -11395,6 +11872,524 @@ mod tests {
         assert!(e.to_string().contains("fold"), "{e}");
     }
 
+    // ---- Several chains, round corners, a fixed direction (#34043) ----
+
+    /// A law extension at `angle_deg` with round corners.
+    fn law_round(angle_deg: f64, limit: ExtendLimit) -> ExtendOptions {
+        ExtendOptions { corners: RuledCorners::Round, ..law(angle_deg, limit) }
+    }
+
+    /// A law extension along the direction `v`.
+    fn law_along(v: Vec3, limit: ExtendLimit) -> ExtendOptions {
+        ExtendOptions { direction: Some(v), ..law(0.0, limit) }
+    }
+
+    /// The middles of the 20 mm square's edges x = 20 and x = 0: two chains.
+    const OPPOSITE: [Vec3; 2] = [Vec3::new(20.0, 10.0, 0.0), Vec3::new(0.0, 10.0, 0.0)];
+
+    /// The issue's (a): 10 mm at 30° off two opposite edges of the 20 mm square, two strips of
+    /// 20 × 10: 400 + 200 + 200 = 800 mm², from x = −10 cos 30° to 20 + 10 cos 30°, 10 sin 30° =
+    /// 5 high. One sheet of three faces, the square kept and each strip made from its edge. Each
+    /// chain goes to a target by its own length: up to the plane z = 2 + 0.1x, the strip off
+    /// x = 20, s long, ends at x = 20 + s cos 30°, z = s/2, so s/2 = 4 + 0.1 s cos 30°; the one
+    /// off x = 0 at s/2 = 2 − 0.1 s cos 30°: 4/(0.5 − 0.1 cos 30°) and 2/(0.5 + 0.1 cos 30°) long.
+    #[test]
+    fn law_strips_off_two_opposite_edges() {
+        let s = square20();
+        let c30 = 30f64.to_radians().det_cos();
+        let (out, notes) = extend_surface_noted(&s, &OPPOSITE, &law(30.0, ExtendLimit::Distance(10.0))).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!((out.face_count(), edges(&out)), (3, 10));
+        assert!(rel(area(&out), 800.0) < 1e-9, "{}", area(&out));
+        let bb = measure(&out).unwrap().bbox;
+        assert!((bb.min.x + 10.0 * c30).abs() < 1e-9 && (bb.max.x - 20.0 - 10.0 * c30).abs() < 1e-9, "{bb:?}");
+        assert!((bb.max.z - 5.0).abs() < 1e-9 && bb.min.z.abs() < 1e-9, "{bb:?}");
+        let h = out.history().unwrap();
+        let made = h.faces.iter().filter(|f| matches!(f.origins.as_slice(), [FaceOrigin::Edge { operand: 0, .. }])).count();
+        assert_eq!(made, 2, "{h:?}");
+
+        let slant = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 2.0), Vec3::new(-0.1, 0.0, 1.0)).unwrap());
+        let out = extend_surface(&s, &OPPOSITE, &law(30.0, ExtendLimit::UpTo(&slant))).unwrap();
+        let want = 400.0 + 20.0 * (4.0 / (0.5 - 0.1 * c30) + 2.0 / (0.5 + 0.1 * c30));
+        assert!(rel(area(&out), want) < 1e-9, "{} vs {want}", area(&out));
+    }
+
+    /// Two chains up to a whole body, each stopped where it meets it: under a slab whose bottom is
+    /// z = 4 both strips at 30° are 8 long, 400 + 2 · 160 = 720 mm². So they are where the body
+    /// passes only the middle of both (y 5…11: its bottom's plane extended cuts them), which one
+    /// note says of both ends: 9 past it at y = 20, two edges. A sheet there that may grow grows
+    /// once, until both far edges (y 0…20) lie on it.
+    #[test]
+    fn law_strips_of_two_chains_go_up_to_a_body() {
+        let s = square20();
+        let slab = |y0: f64, y1: f64| crate::box_solid(Vec3::new(-20.0, y0, 4.0), Vec3::new(40.0, y1, 5.0)).unwrap();
+        for (y0, y1) in [(-5.0, 25.0), (5.0, 11.0)] {
+            let (out, notes) = extend_surface_noted(&s, &OPPOSITE, &law(30.0, ExtendLimit::UpToBody(&slab(y0, y1)))).unwrap();
+            assert_eq!(out.face_count(), 3, "{y0}");
+            match notes.as_slice() {
+                [] => assert!(y0 < 0.0, "the ends past the body are not said"),
+                [ExtendNote::EndsPastBody { farthest, edges: 2, unchecked: None, .. }] => {
+                    assert!(y0 > 0.0 && (farthest - 9.0).abs() < 1e-6, "{y0}: {farthest}");
+                }
+                _ => panic!("{y0}: {notes:?}"),
+            }
+            assert!(rel(area(&out), 720.0) < 1e-9, "{y0}: {}", area(&out));
+            assert!((measure(&out).unwrap().bbox.max.z - 4.0).abs() < 1e-9, "{y0}");
+        }
+        let r = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(-20.0, 5.0), Vec2::new(40.0, 5.0), Vec2::new(40.0, 11.0), Vec2::new(-20.0, 11.0)]),
+            holes: vec![],
+        };
+        let sheet = patch_region(&Plane { origin: Vec3::new(0.0, 0.0, 4.0), x: Vec3::X, y: Vec3::Y }, &r).unwrap();
+        let (out, grown) = extend_surface_growing_target(&s, &OPPOSITE, &law(30.0, ExtendLimit::UpToBody(&sheet))).unwrap();
+        assert!(rel(area(&out), 720.0) < 1e-9, "{}", area(&out));
+        let bb = measure(&grown.unwrap()).unwrap().bbox;
+        assert!(bb.min.y < 1e-9 && bb.max.y > 20.0 - 1e-9, "{bb:?}");
+    }
+
+    /// Several chains, and strips along a direction, never run through a face they meet first
+    /// (#41766), as one chain at an angle never does: a body with a wedge in front of its wall
+    /// x = 40, the wedge's face from (30, 5) to (25, 11), whose plane crosses the picked edge x = 20
+    /// itself (at y = 17), and an arm round to a wall x = −10 on the square's other side.
+    /// - The wall up to y = 22 stops all of the strip off x = 20, on the wedge where that is nearer:
+    ///   6 × 7.5 + 14 × 20 = 325 seen from above. At 0° off both edges, with 20 × 10 on the other
+    ///   side: 400 + 325 + 200 = 925. Along (1, 0, 1), at 45° to the sheet: 400 + 325 √2.
+    /// - The wall up to y = 18 leaves part of the strip to run past, so its plane would stop it, behind
+    ///   the wedge: refused, not 1000 and 400 + 400 √2 through the wedge.
+    #[test]
+    fn strips_of_two_chains_or_along_a_direction_never_run_through_a_face_met_first() {
+        let s = square20();
+        let round_to = |top: f64| {
+            let outer = [
+                (-15.0, -40.0),
+                (45.0, -40.0),
+                (45.0, top),
+                (40.0, top),
+                (40.0, 11.0),
+                (25.0, 11.0),
+                (30.0, 5.0),
+                (40.0, 5.0),
+                (40.0, -35.0),
+                (-10.0, -35.0),
+                (-10.0, 22.0),
+                (-15.0, 22.0),
+            ];
+            let r = Region2 { outer: Loop2::polygon(&outer.map(|(x, y)| Vec2::new(x, y))), holes: vec![] };
+            crate::extrude(&Plane::XY, &[r], -2.0, 60.0).unwrap().remove(0)
+        };
+        let two_chains = |b: &Body| extend_surface(&s, &OPPOSITE, &law(0.0, ExtendLimit::UpToBody(b)));
+        let along = |b: &Body| extend_surface(&s, &OPPOSITE[..1], &law_along(Vec3::new(1.0, 0.0, 1.0), ExtendLimit::UpToBody(b)));
+        let (whole, part) = (round_to(22.0), round_to(18.0));
+        for (out, want) in [(two_chains(&whole).unwrap(), 925.0), (along(&whole).unwrap(), 400.0 + 325.0 * std::f64::consts::SQRT_2)] {
+            assert!(rel(area(&out), want) < 1e-6, "{} vs {want}", area(&out));
+        }
+        for refused in [two_chains(&part), along(&part)] {
+            let e = refused.map(|out| area(&out)).unwrap_err();
+            assert!(e.to_string().contains("cuts the surface itself"), "{e}");
+        }
+    }
+
+    /// The issue's (b): 10 mm at 30° off the adjacent edges x = 20 and y = 20 with round corners:
+    /// the square, two strips and a quarter cone (its apex the corner, its slant 10, its radius
+    /// 10 cos 30°): 400 + 2 · 200 + π · 10 cos 30° · 10 / 4 = 868.017 mm², four faces. Up to the
+    /// plane z = 5 the strips and the cone are cut 10 long: the same. Mitred (the default) it is
+    /// 886.603, as before. All four edges at 0°: the square, four strips and four quarter discs,
+    /// 400 + 800 + 100π. An inside corner is cut back as a mitre is: the notch of
+    /// [`a_law_extension_up_to_a_target_short_of_its_corners_meeting`], strips 1 long, 102 −
+    /// 2 cos 30°.
+    #[test]
+    fn law_strips_with_round_corners() {
+        let s = square20();
+        let c30 = 30f64.to_radians().det_cos();
+        let corner = [Vec3::new(20.0, 10.0, 0.0), Vec3::new(10.0, 20.0, 0.0)];
+        let want = 800.0 + PI * 100.0 * c30 / 4.0;
+        let out = extend_surface(&s, &corner, &law_round(30.0, ExtendLimit::Distance(10.0))).unwrap();
+        assert_eq!(out.face_count(), 4);
+        assert!(rel(area(&out), want) < 1e-6, "{} vs {want}", area(&out));
+        assert!((measure(&out).unwrap().bbox.max.z - 5.0).abs() < 1e-9);
+        let z5 = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 5.0), Vec3::Z).unwrap());
+        let cut = extend_surface(&s, &corner, &law_round(30.0, ExtendLimit::UpTo(&z5))).unwrap();
+        assert_eq!(cut.face_count(), 4);
+        assert!(rel(area(&cut), want) < 1e-6, "{} vs {want}", area(&cut));
+        // Each strip mitred on to where the far edges meet, 10 cos 30° along each: 10 · 10 cos 30° / 2 more.
+        let mitred = extend_surface(&s, &corner, &law(30.0, ExtendLimit::Distance(10.0))).unwrap();
+        assert!(rel(area(&mitred), 800.0 + 100.0 * c30) < 1e-9, "{}", area(&mitred));
+
+        let round = [corner[0], corner[1], Vec3::new(0.0, 10.0, 0.0), Vec3::new(10.0, 0.0, 0.0)];
+        let out = extend_surface(&s, &round, &law_round(0.0, ExtendLimit::Distance(10.0))).unwrap();
+        assert_eq!(out.face_count(), 9);
+        assert!(rel(area(&out), 1200.0 + 100.0 * PI) < 1e-6, "{}", area(&out));
+
+        let out = extend_surface(&notch(), &NOTCH, &law_round(30.0, ExtendLimit::Distance(1.0))).unwrap();
+        assert!(rel(area(&out), 102.0 - 2.0 * c30) < 1e-9, "{}", area(&out));
+    }
+
+    /// The 10 mm square with a notch 2 wide (y 4…6) cut in from x = 10 to x = 2.
+    fn notch() -> Body {
+        floor(&[[0.0, 0.0], [10.0, 0.0], [10.0, 4.0], [2.0, 4.0], [2.0, 6.0], [10.0, 6.0], [10.0, 10.0], [0.0, 10.0]])
+    }
+
+    /// The middles of the notch's lower side, end and upper side.
+    const NOTCH: [Vec3; 3] = [Vec3::new(6.0, 4.0, 0.0), Vec3::new(2.0, 5.0, 0.0), Vec3::new(6.0, 6.0, 0.0)];
+
+    /// Strips of two chains that would cross are refused: off the notch's two long sides, 8 long
+    /// and 2 apart, at 30°, they meet in its middle plane 1 / cos 30° = 1.155 out. 1.5 long they
+    /// cross; 1 long they build, 84 + 2 · 8 = 100 mm². So do strips in one plane that overlap (at
+    /// 0°, 1.5 long).
+    #[test]
+    fn law_strips_of_two_chains_that_cross_refused() {
+        let sides = [NOTCH[0], NOTCH[2]];
+        for deg in [30.0, 0.0] {
+            let e = extend_surface(&notch(), &sides, &law(deg, ExtendLimit::Distance(1.5))).unwrap_err();
+            assert!(e.to_string().contains("cross each other"), "{deg}: {e}");
+        }
+        let out = extend_surface(&notch(), &sides, &law(30.0, ExtendLimit::Distance(1.0))).unwrap();
+        assert!(rel(area(&out), 100.0) < 1e-9, "{}", area(&out));
+    }
+
+    /// The same sides at 0°, 1 mm long: the strips meet edge to edge on y = 5, a joint nobody
+    /// picked: refused, sewn to the square or alone off the top (z = 10) of the prism on it. So are
+    /// they where the notch's upper side is 5 long, not 8, and only part of the lower strip's side
+    /// is met. 0.9 long they stay 0.2 apart and build: the strips are 0.9 · (8 + 8) = 14.4 and
+    /// 0.9 · (8 + 5) = 11.7 mm², the sheets 100 − 16 = 84 and 84 − 3 · 4 = 72. At 30° and 1 mm the
+    /// prism's strips end 1 − cos 30° short of y = 5: 8 + 8 = 16 and 8 + 5 = 13 mm².
+    #[test]
+    fn law_strips_of_two_chains_that_touch_refused() {
+        let even = [[0.0, 0.0], [10.0, 0.0], [10.0, 4.0], [2.0, 4.0], [2.0, 6.0], [10.0, 6.0], [10.0, 10.0], [0.0, 10.0]];
+        let mut uneven = even;
+        (uneven[5][0], uneven[6][0]) = (7.0, 7.0);
+        for (outline, upper, sheet_area, strips, leaning) in [(even, 6.0, 84.0, 14.4, 16.0), (uneven, 4.5, 72.0, 11.7, 13.0)] {
+            let sheet = floor(&outline);
+            let region = Region2 { outer: Loop2::polygon(&outline.map(|[x, y]| Vec2::new(x, y))), holes: vec![] };
+            let prism = crate::extrude(&Plane::XY, &[region], 0.0, 10.0).unwrap().remove(0);
+            for (body, z, alone) in [(&sheet, 0.0, false), (&prism, 10.0, true)] {
+                let sides = [Vec3::new(6.0, 4.0, z), Vec3::new(upper, 6.0, z)];
+                let strip = |deg: f64, d: f64| extend_surface_noted(body, &sides, &law(deg, ExtendLimit::Distance(d)));
+                let e = strip(0.0, 1.0).map(|(out, _)| area(&out)).unwrap_err();
+                assert!(e.to_string().contains("would touch each other"), "{upper} {z}: {e}");
+                let want = if alone { strips } else { sheet_area + strips };
+                let (out, _) = strip(0.0, 0.9).unwrap();
+                assert!(rel(area(&out), want) < 1e-9, "{upper} {z}: {} vs {want}", area(&out));
+                if alone {
+                    let (out, _) = strip(30.0, 1.0).unwrap();
+                    assert!(out.face_count() == 2 && rel(area(&out), leaning) < 1e-9, "{upper}: {}", area(&out));
+                }
+            }
+        }
+    }
+
+    /// One chain's own strips along a direction may cover each other: a floor and a wall on its
+    /// edge x = 0, their front edges (y = 0) a chain of two, along (−1, 0, 1): both strips lie in
+    /// the plane y = 0, the floor's over x from −z and the wall's from x = 0 on, both over the
+    /// triangle between: refused. Straight out of that plane, along −y, they are the floor and
+    /// the wall continued: 2 · 400 + 2 · 20 · 10 = 1200 mm². Off the outer edges x = 20 of the
+    /// floor and z = 20 of the wall (two chains) along (1, 0, 1), 10 long: 800 + 400.
+    #[test]
+    fn law_strips_of_one_chain_along_a_direction_that_cover_each_other_refused() {
+        let side = crate::extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(0.0, 20.0) }]], 0.0, 20.0).unwrap();
+        let sheet = sewn_up(&floor(&FLOOR), &side);
+        let front = [Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 10.0)];
+        let e = extend_surface(&sheet, &front, &law_along(Vec3::new(-1.0, 0.0, 1.0), ExtendLimit::Distance(10.0))).unwrap_err();
+        assert!(e.to_string().contains("cross or cover each other"), "{e}");
+        let out = extend_surface(&sheet, &front, &law_along(Vec3::new(0.0, -1.0, 0.0), ExtendLimit::Distance(10.0))).unwrap();
+        assert!(rel(area(&out), 1200.0) < 1e-9, "{}", area(&out));
+        let outer = [Vec3::new(20.0, 10.0, 0.0), Vec3::new(0.0, 10.0, 20.0)];
+        let out = extend_surface(&sheet, &outer, &law_along(Vec3::new(1.0, 0.0, 1.0), ExtendLimit::Distance(10.0))).unwrap();
+        assert_eq!(out.face_count(), 4);
+        assert!(rel(area(&out), 1200.0) < 1e-9, "{}", area(&out));
+    }
+
+    /// An edge on a cylinder along the direction that turns back past it, not in a plane: the
+    /// curve (12t − 20t², (12t − 20t²)² / 10, 10t), whose x turns back at t = 0.3, swept 10 along
+    /// −y. Along z its strip would run up and back over itself: refused. Along +y the strip is
+    /// the sheet's own sweep, 10 the other way, so the area doubles, though the edge as seen
+    /// along y turns by atan 1.2 + atan 2.8 = 120.6°.
+    #[test]
+    fn a_law_strip_along_a_direction_its_edge_turns_past_refused() {
+        // Degree 4: t is i/4, t² i(i − 1)/12, t³ 0, 0, 0, 1/4, 1 and t⁴ 0, 0, 0, 0, 1; with
+        // y = 14.4t² − 48t³ + 40t⁴.
+        let curve = [[0.0, 0.0, 0.0], [3.0, 0.0, 2.5], [8.0 / 3.0, 2.4, 5.0], [-1.0, -4.8, 7.5], [-8.0, 6.4, 10.0]];
+        let points: Vec<Vec3> = [0.0, 10.0].iter().flat_map(|d| curve.iter().map(move |p| Vec3::new(p[0], p[1] - d, p[2]))).collect();
+        let knots = [vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+        let sheet = crate::nurbs_sheet(&solidcraft_geom::bspline::NurbsSurface::new([4, 1], knots, &points, &[1.0; 10]).unwrap()).unwrap();
+        let at = [Vec3::new(1.0, 0.1, 5.0)];
+        let e = extend_surface(&sheet, &at, &law_along(Vec3::Z, ExtendLimit::Distance(5.0))).unwrap_err();
+        assert!(e.to_string().contains("fold back over itself"), "{e}");
+        let out = extend_surface(&sheet, &at, &law_along(Vec3::Y, ExtendLimit::Distance(10.0))).unwrap();
+        assert!(rel(area(&out), 2.0 * area(&sheet)) < 1e-6, "{} vs {}", area(&out), area(&sheet));
+    }
+
+    /// Up to a whole body, the slab whose bottom is z = 4: along +z off the adjacent edges x = 20
+    /// and y = 20, two strips 4 high, 400 + 2 · 80 = 560 mm²; along (0.6, 0, 0.8) the strip off x = 20 is
+    /// 5 long: 400 + 100 alone. At 30° with round corners both strips and the quarter
+    /// cone are 8 long: 400 + 320 + π · 8 cos 30° · 8 / 4. The slab over the middle of the strips
+    /// only (its bottom's plane extended) cuts them alike; the strips it cuts are 50 body sizes
+    /// long, the cone's side rulings then ending at the cut nearer it than a five-hundredth of
+    /// that, and the cone stays.
+    #[test]
+    fn law_strips_along_a_direction_and_with_round_corners_go_up_to_a_body() {
+        let s = square20();
+        let corner = [Vec3::new(20.0, 10.0, 0.0), Vec3::new(10.0, 20.0, 0.0)];
+        let cone = 720.0 + PI * 16.0 * 30f64.to_radians().det_cos();
+        for (lo, hi) in [(-20.0, 40.0), (8.0, 40.0)] {
+            let slab = crate::box_solid(Vec3::new(lo, lo, 4.0), Vec3::new(hi, hi, 5.0)).unwrap();
+            let to = ExtendLimit::UpToBody(&slab);
+            let up = extend_surface(&s, &corner, &law_along(Vec3::Z, to)).unwrap();
+            assert!(rel(area(&up), 560.0) < 1e-9, "{lo}: {}", area(&up));
+            let lean = extend_surface(&s, &corner[..1], &law_along(Vec3::new(0.6, 0.0, 0.8), to)).unwrap();
+            assert!(rel(area(&lean), 500.0) < 1e-9, "{lo}: {}", area(&lean));
+            let round = extend_surface(&s, &corner, &law_round(30.0, to)).unwrap();
+            assert_eq!(round.face_count(), 4, "{lo}");
+            assert!(rel(area(&round), cone) < 1e-6, "{lo}: {} vs {cone}", area(&round));
+        }
+    }
+
+    /// The round corner between two long edges, cut 4 mm up: the 2000 mm square's corner at 30° up
+    /// to z = 4, by the plane, by a face on it and by a slab whose bottom it is, is 8 long:
+    /// 4 000 000 + 2 · 2000 · 8 + π · 8 cos 30° · 8 / 4 = 4 032 043.531 mm², four faces. The cone
+    /// stands on no picked edge, and its side rulings all lie within 0.002 of the size of the
+    /// target.
+    #[test]
+    fn a_round_corner_off_long_edges_up_to_a_near_target_is_kept() {
+        let l = 2000.0;
+        let outer = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(l, 0.0), Vec2::new(l, l), Vec2::new(0.0, l)]);
+        let sheet = patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap();
+        let corner = [Vec3::new(l, l / 2.0, 0.0), Vec3::new(l / 2.0, l, 0.0)];
+        let slab = crate::box_solid(Vec3::new(-20.0, -20.0, 4.0), Vec3::new(l + 40.0, l + 40.0, 5.0)).unwrap();
+        let bottom = slab.face_at(Vec3::new(l / 2.0, l / 2.0, 4.0), 1e-6).unwrap();
+        let (plane, face) =
+            (SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 4.0), Vec3::Z).unwrap()), SplitTool::Face { body: &slab, face: bottom });
+        let want = l * l + 2.0 * l * 8.0 + PI * 16.0 * 30f64.to_radians().det_cos();
+        for (name, to) in [("plane", ExtendLimit::UpTo(&plane)), ("face", ExtendLimit::UpTo(&face)), ("body", ExtendLimit::UpToBody(&slab))] {
+            let out = extend_surface(&sheet, &corner, &law_round(30.0, to)).unwrap();
+            assert_eq!(out.face_count(), 4, "{name}");
+            assert!((area(&out) - want).abs() < 1e-3, "{name}: {} vs {want}", area(&out));
+        }
+    }
+
+    /// On a face narrower than the probe: off the top edge y = 20 of a plate 20 × 20 × 0.01, 0.005
+    /// long, at −90° from the top, or straight down: on the side face, refused, and so is one 0.1
+    /// long, past the side face. At 90° it stands up off the plate, 20 × 0.005 = 0.1 mm²; at −89°
+    /// it leaves the side face, the same area, its far edge 0.005 sin 1° = 8.7e-5 off it, over
+    /// four times the plate's tolerance (2e-5).
+    #[test]
+    fn a_law_strip_on_a_face_narrower_than_the_probe_refused() {
+        let plate = crate::box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 0.01)).unwrap();
+        let at = [Vec3::new(10.0, 20.0, 0.01)];
+        let top = Some(Vec3::new(10.0, 10.0, 0.01));
+        let short = ExtendLimit::Distance(0.005);
+        for opts in [law_from(-90.0, short, top), law_along(Vec3::new(0.0, 0.0, -1.0), short), law_from(-90.0, ExtendLimit::Distance(0.1), top)] {
+            let e = extend_surface_noted(&plate, &at, &opts).unwrap_err();
+            assert!(e.to_string().contains("would lie on a face"), "{e}");
+        }
+        for deg in [90.0, -89.0] {
+            let (out, _) = extend_surface_noted(&plate, &at, &law_from(deg, short, top)).unwrap();
+            assert!(rel(area(&out), 0.1) < 1e-6, "{deg}: {}", area(&out));
+        }
+    }
+
+    /// The strip asked of a body is halved from 1 long while it lies on it: one that lies there only
+    /// past 0.3 is clear at 0.25, one that always does lies at the last of the halvings (1/256) or
+    /// at the last length twice its half's clearance (0.5, the tolerance 0.05: 0.25 is under
+    /// 8 · 0.05). One that never builds lies on nothing.
+    #[test]
+    fn a_strip_lies_on_the_body_only_if_it_does_however_short() {
+        let built = |_: f64| Ok(square());
+        let asked = |tol: f64, past: f64| lies_however_short(1.0, tol, true, built, |_, r| Ok(r > past)).unwrap();
+        assert_eq!(asked(1e-9, 0.3), (false, 0.25));
+        assert_eq!(asked(1e-9, 0.0), (true, 1.0 / 256.0));
+        assert_eq!(asked(0.05, 0.0), (true, 0.5));
+        let never = lies_however_short(1.0, 1e-9, true, |_| Err(two_edges()), |_, _| Ok(true)).unwrap();
+        assert_eq!(never, (false, 1.0 / 256.0));
+        // One that builds only up to 0.3 lies on the body only where shorter strips stand for it.
+        let short = |r: f64| if r > 0.3 { Err(two_edges()) } else { Ok(square()) };
+        assert_eq!(lies_however_short(1.0, 1e-9, true, short, |_, _| Ok(true)).unwrap(), (true, 1.0 / 256.0));
+        assert_eq!(lies_however_short(1.0, 1e-9, false, short, |_, _| Ok(true)).unwrap(), (false, 1.0));
+        // Work stopped, or a defect, while a strip is built is that, no answer about the body.
+        for e in [KernelError::Stopped("extend: cancelled".into()), KernelError::Internal("extend".into())] {
+            let halted = lies_however_short(1.0, 1e-9, true, |r| if r < 1.0 { Err(e.clone()) } else { Ok(square()) }, |_, _| Ok(true));
+            assert_eq!(halted.unwrap_err(), e);
+        }
+    }
+
+    /// The issue's fixed direction: 10 mm along +Z off the adjacent edges x = 20 and y = 20, two
+    /// upright strips of 20 × 10 meeting at the corner: 400 + 200 + 200 = 800 mm², the square's
+    /// own outline, 10 high. The direction's length is not read, nor is an angle beside it. Up to z = 7: 680. On a curve: the
+    /// half cylinder's top rim (radius 10, 20 high) up by 5 is the cylinder on, 10π · 25.
+    #[test]
+    fn law_strips_along_a_direction() {
+        let s = square20();
+        let corner = [Vec3::new(20.0, 10.0, 0.0), Vec3::new(10.0, 20.0, 0.0)];
+        for (up, angle) in [(Vec3::Z, 0.0), (Vec3::new(0.0, 0.0, 3.0), f64::NAN)] {
+            let out = extend_surface(&s, &corner, &ExtendOptions { angle, ..law_along(up, ExtendLimit::Distance(10.0)) }).unwrap();
+            assert_eq!(out.face_count(), 3);
+            assert!(rel(area(&out), 800.0) < 1e-9, "{}", area(&out));
+            let bb = measure(&out).unwrap().bbox;
+            assert!((bb.max - Vec3::new(20.0, 20.0, 10.0)).len() < 1e-9 && bb.min.len() < 1e-9, "{bb:?}");
+        }
+        let z7 = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 7.0), Vec3::Z).unwrap());
+        let out = extend_surface(&s, &corner, &law_along(Vec3::Z, ExtendLimit::UpTo(&z7))).unwrap();
+        assert!(rel(area(&out), 680.0) < 1e-9, "{}", area(&out));
+        let c = cylinder_strip(PI);
+        let out = extend_surface(&c, &[Vec3::new(0.0, 10.0, 20.0)], &law_along(Vec3::Z, ExtendLimit::Distance(5.0))).unwrap();
+        assert!(rel(area(&out), 250.0 * PI) < 1e-3, "{}", area(&out)); // (measured on meshes)
+        assert!((measure(&out).unwrap().bbox.max.z - 25.0).abs() < 1e-9);
+    }
+
+    /// A direction back into the sheet is refused: along the floor (the strip would lie on it);
+    /// along (0, 1, 0.1) from the floor's front edge into the wall on its back edge, 30 long, which
+    /// it crosses at z = 2. 10 long it ends short of the wall: 400 + 200 + 20 · 10 = 800 mm². So is
+    /// a direction along a picked edge, one of no length or not finite, one in the plane of a rim
+    /// that turns back along it (the half circle, along its tangent a quarter of the way round),
+    /// and one given with another mode, as round corners are.
+    #[test]
+    fn law_strips_along_a_direction_refused() {
+        let sheet = sewn_up(&floor(&FLOOR), &wall(0.0, 20.0));
+        let front = [Vec3::new(10.0, 0.0, 0.0)];
+        let into = |v: Vec3, d: f64| extend_surface(&sheet, &front, &law_along(v, ExtendLimit::Distance(d)));
+        let lean = Vec3::new(0.0, 1.0, 0.1);
+        for (v, d, why) in [
+            (Vec3::Y, 10.0, "would lie on a face"),
+            (lean, 30.0, "would cross the surface's face at"),
+            (Vec3::X, 10.0, "run along an edge"),
+            (Vec3::ZERO, 10.0, "has no length"),
+            (Vec3::new(0.0, f64::NAN, 1.0), 10.0, "not finite"),
+        ] {
+            let e = into(v, d).unwrap_err();
+            assert!(e.to_string().contains(why), "{v}: {e}");
+        }
+        let out = into(lean, 10.0).unwrap();
+        assert!(rel(area(&out), 800.0) < 1e-9, "{}", area(&out));
+
+        let c = cylinder_strip(PI);
+        let e = extend_surface(&c, &[Vec3::new(0.0, 10.0, 20.0)], &law_along(Vec3::new(-1.0, 1.0, 0.0), ExtendLimit::Distance(5.0))).unwrap_err();
+        assert!(e.to_string().contains("fold back over itself"), "{e}");
+        // A quarter of the rim ends along the direction, where a ruling would run along the rim:
+        // refused, as Ruled Surface refuses it.
+        let along_x = law_along(Vec3::X, ExtendLimit::Distance(5.0));
+        let rim = |sweep: f64| [Vec3::new(10.0 * (sweep / 2.0).det_cos(), 10.0 * (sweep / 2.0).det_sin(), 20.0)];
+        let e = extend_surface(&cylinder_strip(PI / 2.0), &rim(PI / 2.0), &along_x).unwrap_err();
+        assert!(e.to_string().contains("run along an edge"), "{e}");
+        // 80° of it stops short of that: the strip covers 5 times its rise of 10 sin 80°.
+        let sweep = 80f64.to_radians();
+        let out = extend_surface(&cylinder_strip(sweep), &rim(sweep), &along_x).unwrap();
+        let want = 200.0 * sweep + 50.0 * sweep.det_sin();
+        assert!(rel(area(&out), want) < 1e-3, "{} not {want}", area(&out)); // (measured on meshes)
+        // The strips meet at every corner along a direction: nothing to round.
+        let e =
+            extend_surface(&square20(), &OPPOSITE, &ExtendOptions { corners: RuledCorners::Round, ..law_along(Vec3::Z, ExtendLimit::Distance(5.0)) })
+                .unwrap_err();
+        assert!(e.to_string().contains("no corner to round"), "{e}");
+        for opts in [
+            ExtendOptions { direction: Some(Vec3::Z), ..natural(5.0) },
+            ExtendOptions { corners: RuledCorners::Round, ..with(ExtendMode::Tangent, ExtendLimit::Distance(5.0), true) },
+        ] {
+            let e = extend_surface(&square20(), &OPPOSITE, &opts).unwrap_err();
+            assert!(e.to_string().contains("belong to an Angle extension"), "{e}");
+        }
+    }
+
+    /// The sheet 0.5 wide below the edge C(t) = (t² − 1, t³ − t, t), t from −1.5 to 1.5: seen along
+    /// z the edge passes (0, 0) at t = −1 and again at t = 1, 2 higher. And a point of the edge.
+    fn below_a_loop() -> (Body, Vec3) {
+        let edge = [(1.25, -1.875, -1.5), (-1.75, 3.875, -0.5), (-1.75, -3.875, 0.5), (1.25, 1.875, 1.5)];
+        let net: Vec<Vec3> = [-0.5, 0.0].iter().flat_map(|up| edge.map(|(x, y, z)| Vec3::new(x, y, z + up))).collect();
+        let knots = [vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+        (crate::nurbs_sheet(&NurbsSurface::new([3, 1], knots, &net, &[1.0; 8]).unwrap()).unwrap(), Vec3::new(-1.0, 0.0, 0.0))
+    }
+
+    /// Along z off [`below_a_loop`] the strip stands on the sheet, each 1 of it twice the sheet's
+    /// 0.5. 1 long it ends below the edge's second pass: it is built, and with the sheet has three
+    /// times the sheet's area. 3 long it runs through its own edge at (0, 0, 1), and so it does up to
+    /// a level plane over the whole edge, at z = 1.6, and up to one leaning over it: refused.
+    #[test]
+    fn a_strip_along_a_direction_that_crosses_itself_is_refused() {
+        let (sheet, at) = below_a_loop();
+        let along = |limit: ExtendLimit| extend_surface(&sheet, &[at], &law_along(Vec3::Z, limit));
+        let out = along(ExtendLimit::Distance(1.0)).unwrap();
+        assert!(rel(area(&out), 3.0 * area(&sheet)) < 1e-6, "{} of {}", area(&out), area(&sheet));
+        let why = "would cross or cover itself";
+        let e = along(ExtendLimit::Distance(3.0)).unwrap_err();
+        assert!(e.to_string().contains(why), "{e}");
+        for normal in [Vec3::Z, Vec3::new(-0.9, 0.0, 1.0)] {
+            let tool = SplitTool::Plane(Plane::from_normal(Vec3::new(-1.0, 0.0, 1.6), normal).unwrap());
+            let e = along(ExtendLimit::UpTo(&tool)).unwrap_err();
+            assert!(e.to_string().contains(why), "{normal}: {e}");
+        }
+    }
+
+    /// An edge the search for a crossing gives up on is refused in words of its own, not built: the
+    /// square's strip, asked with a zigzag of 1,000 strokes, 15 long and 0.01 apart, in the place of
+    /// its edge. With 100 strokes the search comes to its end, and nothing is refused.
+    #[test]
+    fn an_angle_strip_whose_edge_cannot_be_checked_is_refused() {
+        let sheet = square20();
+        let (_, e) = nearest_record_edge(sheet.record(), OPPOSITE[0], 1e-6).unwrap();
+        let chain = Chain { at: vec![OPPOSITE[0]], edges: BTreeSet::from([e]) };
+        let strip = extend_surface(&sheet, &OPPOSITE[..1], &law_along(Vec3::Z, ExtendLimit::Distance(5.0))).unwrap();
+        let asked = |strokes: u32| {
+            let at = |i: u32| {
+                let (x, y) = (f64::from(i % 2) * 15.0, f64::from(i) * 0.01);
+                [0.8 * x - 0.6 * y, 0.6 * x + 0.8 * y, 0.0]
+            };
+            let mut record = sheet.record().clone();
+            let edge = &mut record.edges[e];
+            edge.curve = brep::Curve::Polyline { points: (0..=strokes).map(at).collect() };
+            edge.nurbs = None;
+            edge.interval = [0.0, f64::from(strokes)];
+            passes_no_place_twice(&sheet, &record, &chain, &strip, Vec3::Z, Some(5.0))
+        };
+        asked(100).unwrap();
+        let e = asked(1000).unwrap_err().to_string();
+        assert!(e.contains("could not be checked for crossing itself"), "{e}");
+    }
+
+    /// Whether a strip whose length is not told reaches its edge again is read on the strip: one 1
+    /// long off [`below_a_loop`] ends 1 below the upper place, one 3 long passes it.
+    #[test]
+    fn a_strip_reaches_the_place_its_edge_comes_back_to_or_ends_below_it() {
+        let (sheet, at) = below_a_loop();
+        let (_, e) = nearest_record_edge(sheet.record(), at, 1e-6).unwrap();
+        let places = [[[0.0, 0.0, -1.0], [0.0, 0.0, 1.0]]];
+        for (distance, reached) in [(1.0, 0), (1.9, 0), (3.0, 1)] {
+            let rule =
+                Ruled { distance, mode: RuledMode::Direction(Vec3::Z), flip: false, corners: RuledCorners::Mitre, face: None, chain_side: None };
+            let strip = crate::ruled_surface(&sheet, &[at], &rule).unwrap();
+            assert_eq!(reached_from_below(&sheet, &strip, e, &places, 1e-6).unwrap().len(), reached, "{distance}");
+        }
+    }
+
+    /// Off a solid's edges the strips of several chains are one new body: the 20 mm box's opposite
+    /// top edges x = 20 and x = 0, 10 long at 0°. The top is beside both, so it is the face both
+    /// leave by default, whichever face of each edge comes first: level strips from x = −10 to 30
+    /// at z = 20, 2 · 200 = 400 mm², two faces. A reference face must lie beside each chain: the
+    /// top is not beside the bottom edge. Rounded at the top's corner: 2 · 200 + 25π. Along
+    /// (1, 0, 1), off the top edge x = 20: 200 mm².
+    #[test]
+    fn law_strips_of_several_chains_off_a_solid() {
+        let b = cube20();
+        let tops = [Vec3::new(20.0, 10.0, 20.0), Vec3::new(0.0, 10.0, 20.0)];
+        let (out, notes) = extend_surface_noted(&b, &tops, &law(0.0, ExtendLimit::Distance(10.0))).unwrap();
+        assert_eq!(notes, vec![ExtendNote::StandsAlone]);
+        assert_eq!(out.face_count(), 2);
+        assert!(rel(area(&out), 400.0) < 1e-9, "{}", area(&out));
+        let bb = measure(&out).unwrap().bbox;
+        assert!((bb.min - Vec3::new(-10.0, 0.0, 20.0)).len() < 1e-9 && (bb.max - Vec3::new(30.0, 20.0, 20.0)).len() < 1e-9, "{bb:?}");
+        assert!(out.history().is_some());
+
+        let mixed = [tops[0], Vec3::new(0.0, 10.0, 0.0)];
+        let e = extend_surface_noted(&b, &mixed, &law_from(0.0, ExtendLimit::Distance(10.0), Some(Vec3::new(10.0, 10.0, 20.0)))).unwrap_err();
+        assert!(e.to_string().contains("beside the picked edges") && e.to_string().contains("the strip off the edges at"), "{e}");
+
+        let corner = [tops[0], Vec3::new(10.0, 20.0, 20.0)];
+        let (out, _) = extend_surface_noted(&b, &corner, &law_round(0.0, ExtendLimit::Distance(10.0))).unwrap();
+        assert!(rel(area(&out), 400.0 + 25.0 * PI) < 1e-6, "{}", area(&out));
+        // Along a direction the face makes no difference: nothing is said of it.
+        let (out, notes) = extend_surface_noted(&b, &tops[..1], &law_along(Vec3::new(1.0, 0.0, 1.0), ExtendLimit::Distance(10.0))).unwrap();
+        assert_eq!(notes, vec![ExtendNote::StandsAlone]);
+        assert!(rel(area(&out), 200.0) < 1e-9, "{}", area(&out));
+    }
+
     /// Refused: an angle at or past ±90° or not finite; a strip folding over itself (the cylinder
     /// strip's top arc leaning 60° in, 15 long: 13 mm in at a radius of 10); a target the strip
     /// never reaches (behind the edge, or parallel to the strip); up to a whole body or back to the
@@ -11473,7 +12468,10 @@ mod tests {
         // A strip shorter than the tolerance, tangent off the top: the probe keeps its own length,
         // so it is never taken for one on the box (SMLib's stitch refuses a strip 0.0003 long for
         // its own reasons, which are not this check's).
-        off_the_body(&b, &at, 0.0, top, |_, _| 3e-4).unwrap();
+        let edges = edges_at(b.record(), b.size(), &at).unwrap();
+        let picks = law_chains(b.record(), &at, &edges).unwrap();
+        let rule = law_rulings(&law_from(0.0, ExtendLimit::Distance(1.0), top)).unwrap();
+        off_the_body(&b, &picks, &picks.chains[0], &rule, |_, _| 3e-4, None).unwrap();
         if let Err(e) = extend_surface_noted(&b, &at, &law_from(0.0, ExtendLimit::Distance(3e-4), top)) {
             assert!(!e.to_string().contains("would lie on a face of the body"), "{e}");
         }
@@ -11657,6 +12655,130 @@ mod tests {
             assert!(rel(area(&out), 524.2328 * k * k) < 1e-6, "x{k} at {from}: {}", area(&out));
             let end = [from + Vec3::new((size.x - radius) / 2.0, 0.0, size.z)];
             assert!(on_the_body(extend_surface_noted(&b, &end, &law_from(-90.0, ExtendLimit::Distance(d), top))), "x{k} at {from}");
+        }
+    }
+
+    /// A law extension along `v` with the reference face at `face`.
+    fn along_from(v: Vec3, limit: ExtendLimit, face: Vec3) -> ExtendOptions {
+        ExtendOptions { face: Some(face), ..law_along(v, limit) }
+    }
+
+    /// The same smooth bends along a fixed direction, whichever face beside the edge is named: the
+    /// reported box straight on from its top (+x) where its round starts, and straight up from the
+    /// side where the round ends (34.58 × 15.16 = 524.23 both), and a wall going over into an arc
+    /// straight up (its width times the length). By a distance, 0.1 long too, and up to a plane.
+    #[test]
+    fn a_strip_along_a_direction_off_a_smooth_bend_is_built() {
+        let (x, y, z, r) = (37.89, 34.58, 24.36, 20.14);
+        let b = rounded_box(Vec3::new(x, y, z), r);
+        let on_round = Vec3::new(x - r + r * FRAC_PI_4.det_sin(), y / 2.0, z - r + r * FRAC_PI_4.det_cos());
+        let (top, side) = (Vec3::new(5.0, y / 2.0, z), Vec3::new(x, y / 2.0, 2.0));
+        let (width, radius) = (20.0, 25.0);
+        let wall = wall_into_arc(width, radius);
+        let on_arc = Vec3::new(width / 2.0, radius * (1.0 - FRAC_PI_4.det_cos()), 12.0 + radius * FRAC_PI_4.det_sin());
+        for (b, at, v, faces, w) in [
+            (&b, Vec3::new(x - r, y / 2.0, z), Vec3::X, [top, on_round], y),
+            (&b, Vec3::new(x, y / 2.0, z - r), Vec3::Z, [side, on_round], y),
+            (&wall, Vec3::new(width / 2.0, 0.0, 12.0), Vec3::Z, [Vec3::new(width / 2.0, 0.0, 6.0), on_arc], width),
+        ] {
+            for (face, d) in faces.into_iter().flat_map(|f| [15.16, 3.0, 0.1].map(|d| (f, d))) {
+                let to = SplitTool::Plane(Plane::from_normal(at + v * d, v).unwrap());
+                for limit in [ExtendLimit::Distance(d), ExtendLimit::UpTo(&to)] {
+                    let (out, _) = extend_surface_noted(b, &[at], &along_from(v, limit, face)).unwrap_or_else(|e| panic!("{at} along {v}, {d}: {e}"));
+                    assert!(rel(area(&out), w * d) < 1e-9, "{at} along {v}, {d}: {} not {}", area(&out), w * d);
+                }
+            }
+        }
+    }
+
+    /// Along a direction a strip may be a copy of either face beside its edge, the one it leaves as
+    /// well as the one across, whichever of them is named or none: back along a box's top, down its
+    /// side, down a cylinder's wall, back along the top a round starts from and down the wall an arc
+    /// starts from. Refused, also longer than that face, and up to a plane 5 on.
+    #[test]
+    fn a_strip_along_a_direction_back_along_a_face_beside_it_is_refused() {
+        let cube = cube20();
+        let can = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+        let round = rounded_box(Vec3::new(40.0, 30.0, 24.0), 20.0);
+        let wall = wall_into_arc(20.0, 25.0);
+        let (edge, top, back) = (Vec3::new(10.0, 20.0, 20.0), Vec3::new(10.0, 10.0, 20.0), Vec3::new(10.0, 20.0, 10.0));
+        let sin = FRAC_PI_4.det_sin();
+        for (b, at, v, faces) in [
+            (&cube, edge, -Vec3::Y, [top, back]),
+            (&cube, edge, -Vec3::Z, [top, back]),
+            (&can, Vec3::new(10.0, 0.0, 20.0), -Vec3::Z, [Vec3::new(0.0, 0.0, 20.0), Vec3::new(10.0 * sin, 10.0 * sin, 10.0)]),
+            (&round, Vec3::new(20.0, 15.0, 24.0), -Vec3::X, [Vec3::new(10.0, 15.0, 24.0), Vec3::new(20.0 + 20.0 * sin, 15.0, 4.0 + 20.0 * sin)]),
+            (&wall, Vec3::new(10.0, 0.0, 12.0), -Vec3::Z, [Vec3::new(10.0, 0.0, 6.0), Vec3::new(10.0, 25.0 * (1.0 - sin), 12.0 + 25.0 * sin)]),
+        ] {
+            let to = SplitTool::Plane(Plane::from_normal(at + v * 5.0, v).unwrap());
+            let limits = [ExtendLimit::Distance(0.5), ExtendLimit::Distance(5.0), ExtendLimit::Distance(30.0), ExtendLimit::UpTo(&to)];
+            for (face, limit) in [Some(faces[0]), Some(faces[1]), None].into_iter().flat_map(|f| limits.map(|l| (f, l))) {
+                let opts = ExtendOptions { face, ..law_along(v, limit) };
+                assert!(on_the_body(extend_surface_noted(b, &[at], &opts)), "{at} along {v}, face {face:?}, {limit:?}");
+            }
+        }
+    }
+
+    /// Off a sheet's own edge, sewn to it. A quarter round (radius 25, 20 wide) from its lower edge
+    /// straight up its tangent: the round bends away from the strip, which is built,
+    /// 20 · (25π/2 + d). The same way up the flat wall below such a round it is a copy of the wall
+    /// (12 tall), also where it runs on past it.
+    #[test]
+    fn a_strip_along_a_direction_off_a_sheets_edge_beside_its_own_face() {
+        let arc = Seg2::Arc { center: Vec2::new(25.0, 12.0), radius: 25.0, start: PI, sweep: -FRAC_PI_2 };
+        let round = crate::extrude_sheet(&Plane::YZ, &[vec![arc]], 0.0, 20.0).unwrap();
+        for d in [1.0, 10.0, 30.0] {
+            let out = extend_surface(&round, &[Vec3::new(10.0, 0.0, 12.0)], &law_along(Vec3::Z, ExtendLimit::Distance(d))).unwrap();
+            let want = 20.0 * (12.5 * PI + d);
+            assert!(rel(area(&out), want) < 1e-4, "{d}: {} not {want}", area(&out)); // (measured on meshes)
+            assert_eq!(out.face_count(), 2);
+        }
+        for d in [0.5, 5.0, 30.0] {
+            let up = law_along(Vec3::Z, ExtendLimit::Distance(d));
+            assert!(on_the_body(extend_surface_noted(&wall_into_arc(20.0, 25.0), &[Vec3::new(10.0, 0.0, 0.0)], &up)), "{d}");
+        }
+    }
+
+    /// Strips much shorter than the probe, which clears the bend itself: off a round of radius 5
+    /// one 0.05 long is 0.05² / 10 = 2.5e-4 off it at its far edge, 0.03 long 9e-5, both more than
+    /// the box's tolerance (2e-5). At an angle and along a direction: 20 × d.
+    #[test]
+    fn a_strip_much_shorter_than_the_probe_off_a_round_is_built() {
+        let b = rounded_box(Vec3::new(20.0, 20.0, 20.0), 5.0);
+        let (at, top) = ([Vec3::new(15.0, 10.0, 20.0)], Vec3::new(7.0, 10.0, 20.0));
+        for d in [0.05, 0.03] {
+            let by = ExtendLimit::Distance(d);
+            for opts in [law_from(0.0, by, Some(top)), along_from(Vec3::X, by, top)] {
+                let (out, _) = extend_surface_noted(&b, &at, &opts).unwrap_or_else(|e| panic!("{d}: {e}"));
+                assert!(rel(area(&out), 20.0 * d) < 1e-6, "{d}: {} not {}", area(&out), 20.0 * d);
+            }
+        }
+    }
+
+    /// The reported box, one smooth bend among the picks, the top the reference, 0°. Two edges at a
+    /// corner with a round corner between: the end edge 17.75 long, the one at the round 34.58, and
+    /// a quarter disc, (17.75 + 34.58) d + π d² / 4. Two chains, the box's square edge x = 0 and the
+    /// one at the round: 2 · 34.58 d, two faces. At −90° the strip off the square edge is a copy of
+    /// the side below it, and the refusal names it by its pick.
+    #[test]
+    fn several_law_strips_with_one_at_a_smooth_bend() {
+        let (x, y, z, r) = (37.89, 34.58, 24.36, 20.14);
+        let b = rounded_box(Vec3::new(x, y, z), r);
+        let top = Some(Vec3::new(5.0, y / 2.0, z));
+        let bend = Vec3::new(x - r, y / 2.0, z);
+        for d in [15.16, 4.0] {
+            let by = ExtendLimit::Distance(d);
+            let corner = [bend, Vec3::new((x - r) / 2.0, y, z)];
+            let (out, _) = extend_surface_noted(&b, &corner, &ExtendOptions { corners: RuledCorners::Round, ..law_from(0.0, by, top) }).unwrap();
+            let want = (x - r + y) * d + PI * d * d / 4.0;
+            assert_eq!(out.face_count(), 3);
+            assert!(rel(area(&out), want) < 1e-6, "{d}: {} not {want}", area(&out));
+            let chains = [Vec3::new(0.0, y / 2.0, z), bend];
+            let (out, _) = extend_surface_noted(&b, &chains, &law_from(0.0, by, top)).unwrap();
+            assert_eq!(out.face_count(), 2);
+            assert!(rel(area(&out), 2.0 * y * d) < 1e-9, "{d}: {} not {}", area(&out), 2.0 * y * d);
+            let e = extend_surface_noted(&b, &chains, &law_from(-90.0, by, top)).unwrap_err().to_string();
+            assert!(e.contains("would lie on a face of the body") && e.contains("the strip off the edges at"), "{e}");
         }
     }
 
@@ -12211,7 +13333,15 @@ mod tests {
         let c30 = 30f64.to_radians().det_cos();
         let topped = extend_surface(&s, &[Vec3::new(20.0 + 5.0 * c30, 10.0, 2.5)], &law(0.0, ExtendLimit::Distance(3.0))).unwrap();
         refused(&topped, &[x_end, y_end], &at_each_other(), "grow with it");
-        let by_law = ExtendOptions { mode: ExtendMode::Law, limit: ExtendLimit::EachOther, neighbours: true, angle: 0.0, face: None };
+        let by_law = ExtendOptions {
+            mode: ExtendMode::Law,
+            limit: ExtendLimit::EachOther,
+            neighbours: true,
+            angle: 0.0,
+            face: None,
+            corners: RuledCorners::Mitre,
+            direction: None,
+        };
         refused(&s, &[x_end, y_end], &by_law, "law extension");
     }
 

@@ -54,6 +54,61 @@ pub fn turns_back(
     kernel::turns_back(knots, ctrl, range, vec(direction), tol)
 }
 
+/// Whether a strip along `direction` off the edge with homogeneous control points `ctrl` is flat
+/// within `tol` ([`kernel::is_flat`]). `None` for no points, or a direction of no length.
+#[must_use]
+pub fn is_flat(ctrl: &[[f64; 4]], direction: [f64; 3], tol: f64) -> Option<bool> {
+    kernel::is_flat(ctrl, vec(direction), tol)
+}
+
+/// Whether a strip along `direction`, not a flat one, turns back over itself: whether its edge, the spline on
+/// `knots` with homogeneous control points `ctrl`, reverses as seen along the direction
+/// ([`kernel::turns_past`]). `None` for an edge that is no positive-weight spline, or a direction
+/// of no length.
+#[must_use]
+pub fn turns_past(knots: &[f64], ctrl: &[[f64; 4]], direction: [f64; 3]) -> Option<bool> {
+    kernel::turns_past(knots, ctrl, vec(direction))
+}
+
+/// What [`passes_over_itself`] found ([`kernel::Passes`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Passes {
+    /// Two points of the edge for each place, the one the strip starts lower at first.
+    pub places: Vec<[[f64; 3]; 2]>,
+    /// Whether the search came to its end. Where not, there may be more places than these.
+    pub settled: bool,
+}
+
+/// Where a strip along `direction`, `length` long, off the edge with homogeneous control points
+/// `ctrl` on `knots` crosses or covers itself within `tol`: at most `most` pairs of points of the
+/// edge, the one the strip starts lower at first ([`kernel::passes_over_itself`]). `None` for an
+/// edge that is no positive-weight spline, a direction of no length, or a length or tolerance that
+/// is not positive.
+#[must_use]
+pub fn passes_over_itself(
+    knots: &[f64],
+    ctrl: &[[f64; 4]],
+    direction: [f64; 3],
+    length: f64,
+    tol: f64,
+    most: usize,
+) -> Option<Passes> {
+    let found = kernel::passes_over_itself(knots, ctrl, vec(direction), length, tol, most)?;
+    let places = found.places.into_iter();
+    Some(Passes {
+        places: places.map(|pair| pair.map(Vec3::to_array)).collect(),
+        settled: found.settled,
+    })
+}
+
+/// The point just below `high`, clear of it, where a strip that starts at `low` is if it reaches
+/// `high` ([`kernel::below_the_return`]): two places [`passes_over_itself`] gives. `None` where they
+/// are too near each other to tell.
+#[must_use]
+pub fn below_the_return([low, high]: [[f64; 3]; 2], tol: f64) -> Option<[f64; 3]> {
+    kernel::below_the_return([vec(low), vec(high)], tol).map(Vec3::to_array)
+}
+
 /// Whether a far edge strays more than `tol` from its rulings' ends, `at(f)` giving the far
 /// edge's point and the ruling's end at the parameter `f` from 0 to 1 ([`kernel::strays`]).
 /// `None` where `at` cannot evaluate one. Measured at sample parameters only, not bounded
@@ -69,6 +124,20 @@ pub fn cut_away(step: [f64; 3], direction: [f64; 3], eps: f64) -> bool {
     kernel::cut_away(vec(step), vec(direction), eps)
 }
 
+/// Whether a strip `length` long still lies within `tol` of a face at its far edge, read at a
+/// point of it `off` the face and `out` from the point `start` of its edge, `foot` the face's
+/// point nearest `start` ([`kernel::stays_along`]).
+#[must_use]
+pub fn stays_along(
+    [off, out]: [f64; 2],
+    start: Point,
+    foot: Option<Point>,
+    length: f64,
+    tol: f64,
+) -> bool {
+    kernel::stays_along([off, out], vec3(start), foot.map(vec3), length, tol)
+}
+
 /// `v` made unit ([`kernel::unit_direction`]); `None` where it has no length, or one that is not
 /// finite.
 #[must_use]
@@ -80,6 +149,13 @@ pub fn unit_direction(v: Point) -> Option<Point> {
 #[must_use]
 pub fn nearest_normal(want: Point, normals: impl Iterator<Item = Option<Point>>) -> Option<usize> {
     kernel::nearest_normal(vec3(want), normals.map(|n| n.map(vec3)))
+}
+
+/// Whether a strip runs on smoothly from the one before it, by the unit directions of their edges
+/// and their unit rulings at the shared vertex ([`kernel::runs_on`]).
+#[must_use]
+pub fn runs_on(tangents: [Point; 2], rulings: [Point; 2], tol: f64) -> bool {
+    kernel::runs_on(tangents.map(vec3), rulings.map(vec3), tol)
 }
 
 /// Whether the ruling from `p` along the unit `along`, `length` long, lies on the face of
@@ -589,6 +665,29 @@ mod tests {
         let x = [1.0, 0.0, 0.0];
         assert_eq!(strip_folds(|_| Some((x, [-1.0, 0.0, 0.0]))), Some(true));
         assert_eq!(strip_folds(|_| Some((x, x))), Some(false));
+        let line = [[0.0, 0.0, 0.0, 1.0], [2.0, 0.0, 0.0, 1.0]];
+        let knots = [0.0, 0.0, 1.0, 1.0];
+        assert_eq!(turns_past(&knots, &line, [0.0, 1.0, 0.0]), Some(false));
+        assert_eq!(turns_past(&knots, &line, x), Some(true));
+        let bent = [
+            [0.0, 0.0, 0.0, 1.0],
+            [2.0, 2.0, 0.0, 1.0],
+            [2.0, 0.0, 1.0, 1.0],
+            [0.0, 2.0, 1.0, 1.0],
+        ];
+        let over = |length: f64| {
+            let knots = [0.0, 0.0, 1.0, 2.0, 3.0, 3.0];
+            let found = passes_over_itself(&knots, &bent, [0.0, 0.0, 1.0], length, 1e-6, 1);
+            found.filter(|f| f.settled).map(|f| f.places)
+        };
+        // The first and the last of the three lines cross over (1, 1), at heights 0 and 1.
+        assert_eq!(over(0.9), Some(Vec::new()));
+        let found = over(1.1).unwrap();
+        assert_eq!(found.len(), 1);
+        let below = below_the_return(found[0], 1e-3).unwrap();
+        assert!((below[2] - 0.968).abs() < 1e-5, "{below:?}");
+        assert_eq!(is_flat(&line, [0.0, 1.0, 0.0], 1e-9), Some(true));
+        assert_eq!(is_flat(&line, x, 1e-9), Some(false));
         assert_eq!(
             strays(1e-3, |f| Some(([f, 0.0, 0.0], [f, 0.0, 0.0]))),
             Some(false)

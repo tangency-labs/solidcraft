@@ -11,6 +11,12 @@
 //! - Folding: where the far edge runs against the edge (or stands still), the rulings between
 //!   have crossed and the strip overlaps itself ([`folds`], [`strip_folds`] at
 //!   [`FOLD_SAMPLES`] parameters).
+//! - Turning past: a strip along a fixed direction that is not flat ([`is_flat`]) overlaps
+//!   itself too, where its edge passes along the direction and runs back beside it
+//!   ([`turns_past`], proved on its Bernstein coefficients).
+//! - Passing over itself: a strip along a fixed direction crosses or covers itself where its edge
+//!   comes back to a place it passed, seen along the direction, nearer than the strip is long
+//!   ([`passes_over_itself`]).
 //! - Closeness: a free far edge is fitted to its rulings' ends; it strays when it passes more
 //!   than a tolerance ([`far_tolerance`]) from them at any of [`STRAY_SAMPLES`] parameters
 //!   ([`strays`]; sampled only, no whole-span bound: see its notes). The edge's spans are then
@@ -18,11 +24,14 @@
 //! - The widest strip: how wide a strip may be before it folds ([`fold_limit`]), and whether a
 //!   flat one runs into itself further along ([`flat_strip_crosses`]).
 //! - A straight strip whose corners leave no length along its edge ([`cut_away`]).
+//! - Lying along a face: whether a strip near its edge on a face is still there at its far edge
+//!   ([`stays_along`]).
 //! - A copy: a strip whose rulings lie on a face beside its edge wherever they are beside it
 //!   ([`ruling_copies_face`]: read at points of a ruling by [`ruling_on_face`], and proved
 //!   between them).
 //! - The face a strip leaves: along a chain, the one that carries on from the edge before it
 //!   ([`nearest_normal`]); its directions are made unit by [`unit_direction`].
+//! - Running on: whether two strips meet smoothly where their edges do ([`runs_on`]).
 //! - The axis a round corner between two strips off two different faces turns about
 //!   ([`corner_axis`]).
 //! - Two strips that overlap at a corner ([`overlap`]) may both end where their rulings' ends meet
@@ -31,14 +40,21 @@
 //!
 //! Not upstream: no counterpart in SMLib. Deviations: none. No recursion.
 
-use crate::eval::query::{bezier_spans, halves};
+use crate::eval::query::{bezier_spans, halves, HALVING_UNDERFLOW};
 use crate::eval::vec::VecExt;
 use crate::geom::vector3d::Vec3;
 use crate::math::det;
+use crate::nurbs::math::{gamma, UNIT};
+use crate::prism::profile::{derivative, product};
 
+mod cut;
 mod face;
+mod itself;
+
+use cut::{spans, Cut};
 
 pub use face::{ruling_copies_face, Look, MOST_READS};
+pub use itself::{below_the_return, passes_over_itself, Passes, BELOW, FAR_APART, MOST_PAIRS};
 
 /// The largest law-extension angle (radians, either way): a right angle, where the strip stands
 /// along the surface's normal (a perpendicular extension). An angle past it within
@@ -56,6 +72,13 @@ pub const FAR_TOLERANCE: f64 = 1e-5;
 /// Parameters along a strip, ends included, where [`strip_folds`] compares its far edge with
 /// its edge.
 pub const FOLD_SAMPLES: usize = 64;
+
+/// The sine of the angle between an edge and the fixed direction its strip runs along, at or under
+/// which the edge runs along the direction ([`turns_past`]).
+pub const ALONG_SINE: f64 = 1e-9;
+
+/// Most times [`turns_past`] halves a span: past it a part is a rounding of the parameter.
+pub const PAST_HALVINGS: usize = 50;
 
 /// Parameters along a free strip, ends included, where [`strays`] measures its far edge against
 /// its rulings' ends.
@@ -103,6 +126,189 @@ pub fn strip_folds(mut at: impl FnMut(f64) -> Option<(Vec3, Vec3)>) -> Option<bo
         }
     }
     Some(false)
+}
+
+/// Whether a strip along `direction` off the edge with homogeneous control points `ctrl` is flat:
+/// whether they all lie within `tol` of one plane along the direction, so the edge between them does
+/// too. Then [`turns_back`] tells whether it lies on itself, else [`turns_past`]. A straight edge
+/// along the direction makes no strip and lies in no one such plane: not flat. `None` for no points,
+/// or a direction of no length.
+#[must_use]
+pub fn is_flat(ctrl: &[[f64; 4]], direction: Vec3, tol: f64) -> Option<bool> {
+    let along = direction.normalized()?;
+    let place = |h: &[f64; 4]| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+    let start = place(ctrl.first()?);
+    let beside = |h: &[f64; 4]| {
+        let from = place(h) - start;
+        from - along * from.dot(along)
+    };
+    let farthest = ctrl
+        .iter()
+        .map(beside)
+        .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))?;
+    let Some(side) = farthest.normalized().filter(|_| farthest.length() > tol) else {
+        return Some(false);
+    };
+    Some(ctrl.iter().all(|h| {
+        let b = beside(h);
+        (b - side * b.dot(side)).length() <= tol
+    }))
+}
+
+/// Whether a strip along the fixed direction `direction` turns back over itself: whether its
+/// edge, the positive-weight spline on `knots` with homogeneous control points `ctrl`, reverses
+/// as seen along the direction. `None` for an edge that is no such spline, or a direction of no
+/// length.
+///
+/// The edge reverses only where it runs along the direction, where its tangent's part square to
+/// the direction (its side) vanishes, or at a corner of its own that folds straight back
+/// ([`fold_back`]). The sides over a Bézier span are a Bernstein polynomial, so a span whose
+/// coefficients all lie on one side of a plane through the origin, by more than [`ALONG_SINE`] of
+/// its longest tangent, has no such point in it: that proves it, over the whole span. A span not
+/// proved is halved, and one still not proved when all its sides are within that of none, or after
+/// [`PAST_HALVINGS`], is taken to run along the direction: what is not proved clear turns back.
+///
+/// Each part is measured by its own tangents, so an edge whose parameter runs a million times
+/// slower at one end than at the other is read there as closely as anywhere. What the
+/// coefficients may be off by ([`Tangents::off`]) is held apart from the angle.
+#[must_use]
+pub fn turns_past(knots: &[f64], ctrl: &[[f64; 4]], direction: Vec3) -> Option<bool> {
+    let d = direction * (1.0 / direction.length());
+    if !(d.x.is_finite() && d.y.is_finite() && d.z.is_finite()) {
+        return None;
+    }
+    let mut last: Option<(Vec3, f64)> = None;
+    for span in spans(knots, ctrl, [f64::NEG_INFINITY, f64::INFINITY])? {
+        // About the span's first point, so a span far out loses nothing but to its place.
+        let &[x, y, z, w] = span.points.first()?;
+        let own = Cut::moved(span.points, Vec3::new(x / w, y / w, z / w));
+        let whole = Tangents::of(&own.over(span.knots, span.range)?)?;
+        let rounding = whole.rounding();
+        let first = vec3(whole.at.first()?).cross(d);
+        if last.is_some_and(|l| fold_back(l, (first, rounding))) {
+            return Some(true);
+        }
+        last = whole.at.last().map(|t| (vec3(t).cross(d), rounding));
+        let mut parts = vec![(whole, 0)];
+        while let Some((part, halvings)) = parts.pop() {
+            let sides: Vec<Vec3> = part.at.iter().map(|t| vec3(t).cross(d)).collect();
+            let none = ALONG_SINE * part.longest() + part.rounding();
+            let mean = sides
+                .iter()
+                .fold(Vec3::new(0.0, 0.0, 0.0), |sum, s| sum + *s);
+            let clear = none * mean.length();
+            if sides.iter().all(|s| s.dot(mean) > clear) {
+                continue;
+            }
+            if halvings >= PAST_HALVINGS || sides.iter().all(|s| s.length() <= none) {
+                return Some(true);
+            }
+            let (a, b) = part.halves();
+            parts.push((a, halvings + 1));
+            parts.push((b, halvings + 1));
+        }
+    }
+    Some(false)
+}
+
+/// Whether two sides, before and after a corner of an edge, point against each other (within
+/// [`ALONG_SINE`]): the edge, seen along the direction, folds straight back there. Each side comes
+/// with what it may be off by, and is asked within that too.
+fn fold_back((a, off): (Vec3, f64), (b, other): (Vec3, f64)) -> bool {
+    let rounding = (a.length() + off) * other + off * b.length();
+    a.dot(b) < 0.0 && a.cross(b).length() <= ALONG_SINE * a.length() * b.length() + rounding
+}
+
+/// The tangents of a Bézier span or a part of one: the Bernstein coefficients of the numerator
+/// `P' w − P w'` of the derivative of `P / w`, a positive multiple of it.
+struct Tangents {
+    at: Vec<[f64; 3]>,
+    /// How far each may be off, as a length.
+    off: f64,
+}
+
+impl Tangents {
+    /// Those of the span with the homogeneous Bézier control points `span`.
+    fn of(span: &Cut) -> Option<Tangents> {
+        let axis = |k: usize, off: f64| {
+            let at: Option<Vec<f64>> = span.points.iter().map(|h| h.get(k).copied()).collect();
+            at.map(|at| Coefficients { at, off })
+        };
+        let w = axis(3, span.weight_off)?;
+        let dw = w.derivative();
+        let mut at = vec![[0.0; 3]; (2 * span.points.len()).checked_sub(2)?];
+        let mut off = 0.0;
+        for k in 0..3 {
+            let p = axis(k, span.off)?;
+            let (up, down) = (p.derivative().times(&w)?, p.times(&dw)?);
+            off += up.off + down.off + gamma(2) * (up.largest() + down.largest());
+            for (t, (a, b)) in at.iter_mut().zip(up.at.iter().zip(&down.at)) {
+                *t.get_mut(k)? = a - b;
+            }
+        }
+        Some(Tangents { at, off })
+    }
+
+    /// The longest coefficient: no tangent of the part is longer.
+    fn longest(&self) -> f64 {
+        self.at.iter().fold(0.0, |m, t| m.max(vec3(t).length()))
+    }
+
+    /// What a side taken from one of these may be off by, with what comparing it with a plane
+    /// rounds: the coefficient's own error, and at most 16 operations on it (the unit direction,
+    /// the cross product with it and the dot product with the plane's normal).
+    fn rounding(&self) -> f64 {
+        gamma(16) * self.longest() + 2.0 * self.off
+    }
+
+    /// The two halves of the part. Each level of the halving rounds each coordinate once and may
+    /// underflow ([`HALVING_UNDERFLOW`]); a vector is off by no more than twice that.
+    fn halves(&self) -> (Tangents, Tangents) {
+        let level = 2.0 * (UNIT * self.longest() + HALVING_UNDERFLOW);
+        let off = self.off + self.at.len() as f64 * level;
+        let (a, b) = halves(&self.at);
+        (Tangents { at: a, off }, Tangents { at: b, off })
+    }
+}
+
+/// Bernstein coefficients, and how far each may be off.
+struct Coefficients {
+    at: Vec<f64>,
+    off: f64,
+}
+
+impl Coefficients {
+    fn largest(&self) -> f64 {
+        self.at.iter().fold(0.0, |m, x| m.max(x.abs()))
+    }
+
+    /// Those of the derivative: `n (b − a)` of two neighbours, each off by its own error, rounded
+    /// twice.
+    fn derivative(&self) -> Coefficients {
+        let n = self.at.len().saturating_sub(1) as f64;
+        Coefficients {
+            at: derivative(&self.at),
+            off: 2.0 * n * (self.off + gamma(4) * self.largest()),
+        }
+    }
+
+    /// Those of the product with `other`: each is a mean of products of one coefficient of either,
+    /// `(a + e) (b + f) − a b`, and rounds as [`product`] says.
+    fn times(&self, other: &Coefficients) -> Option<Coefficients> {
+        let (at, rounding) = product(&self.at, &other.at)?;
+        let carried = self.off * (other.largest() + other.off) + self.largest() * other.off;
+        let off = rounding + (1.0 + gamma(8)) * carried;
+        Some(Coefficients { at, off })
+    }
+}
+
+/// The sum of the sizes of a vector's coordinates: no less than its length.
+fn sum(v: Vec3) -> f64 {
+    v.x.abs() + v.y.abs() + v.z.abs()
+}
+
+fn vec3(a: &[f64; 3]) -> Vec3 {
+    Vec3::new(a[0], a[1], a[2])
 }
 
 /// Parameters in each span of an edge, ends included, where [`fold_limit`] reads its bend.
@@ -735,6 +941,26 @@ pub fn cut_away(step: Vec3, direction: Vec3, eps: f64) -> bool {
     step.dot(direction) <= eps
 }
 
+/// Whether a strip `length` long still lies along a face at its far edge, as read at one point of
+/// it: `off` the face, and `out` from the point `start` of the edge the strip leaves. `foot` is
+/// the face's point nearest `start`; `None` where the edge has none near it.
+///
+/// A strip's rulings are straight, so what the point has risen off the face since the edge grows
+/// with the length: carried on to the far edge it must be within `tol`. The edge's own distance
+/// from the face (an imported edge may lie off it) is no rise.
+#[must_use]
+pub fn stays_along(
+    [off, out]: [f64; 2],
+    start: Vec3,
+    foot: Option<Vec3>,
+    length: f64,
+    tol: f64,
+) -> bool {
+    let edge_off = foot.map_or(0.0, |foot| (foot - start).length());
+    let rise = off - edge_off;
+    rise <= 0.0 || rise * length <= tol * out
+}
+
 /// `v` made unit, for a strip's fixed direction or the direction its angle is measured from.
 /// `None` where it has no length, or one that is not finite.
 #[must_use]
@@ -752,6 +978,19 @@ pub fn nearest_normal(want: Vec3, normals: impl Iterator<Item = Option<Vec3>>) -
         .enumerate()
         .max_by(|(_, a), (_, b)| a.total_cmp(b))
         .map(|(k, _)| k)
+}
+
+/// The largest angle between two edges' directions at their shared vertex, in radians, for the
+/// second to run on from the first ([`runs_on`]).
+pub const RUNS_ON_ANGLE: f64 = 1e-3;
+
+/// Whether one strip runs on smoothly from the strip before it: `tangents`, the unit directions of
+/// the two edges at their shared vertex, less than [`RUNS_ON_ANGLE`] apart, and `rulings`, the
+/// two strips' unit rulings there, no farther apart than `tol`.
+#[must_use]
+pub fn runs_on(tangents: [Vec3; 2], rulings: [Vec3; 2], tol: f64) -> bool {
+    let ([t0, t1], [r0, r1]) = (tangents, rulings);
+    t0.dot(t1) > det::cos(RUNS_ON_ANGLE) && (r0 - r1).length() <= tol
 }
 
 /// How many equal steps of the length asked for [`ruling_on_face`] reads a face at.
@@ -901,6 +1140,22 @@ fn halfway_ruling(a: Vec3, b: Vec3, axis: Vec3) -> Option<Vec3> {
 mod tests {
     use super::*;
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_6};
+
+    #[test]
+    fn a_strip_runs_on_where_its_direction_and_its_ruling_do() {
+        let turned = |a: f64| Vec3::new(det::cos(a), det::sin(a), 0.0);
+        let (x, z) = (turned(0.0), Vec3::new(0.0, 0.0, 1.0));
+        let leaning = |by: f64| Vec3::new(by, 0.0, 1.0);
+        assert!(runs_on([x, x], [z, z], 1e-7));
+        // The directions: just less and just more than a thousandth of a radian apart.
+        assert!(runs_on([x, turned(0.9e-3)], [z, z], 1e-7));
+        assert!(!runs_on([x, turned(1.1e-3)], [z, z], 1e-7));
+        assert!(!runs_on([x, turned(std::f64::consts::PI)], [z, z], 1e-7));
+        // The rulings: just less and just more than the tolerance apart.
+        assert!(runs_on([x, x], [z, leaning(0.9e-7)], 1e-7));
+        assert!(!runs_on([x, x], [z, leaning(1.1e-7)], 1e-7));
+        assert!(!runs_on([x, x], [z, Vec3::new(f64::NAN, 0.0, 1.0)], 1e-7));
+    }
 
     #[test]
     fn the_ruling_angle_is_measured_from_the_normal() {
@@ -1148,6 +1403,182 @@ mod tests {
         assert_eq!(strip(11.6), Some(true));
         assert_eq!(strip(15.0), Some(true));
         assert_eq!(strip_folds(|_| None), None);
+    }
+
+    /// A strip 10 long read 0.5 out, 1e-4 off a face: at its far edge, 20 times as far out, it is
+    /// 2e-3 off, past 1e-3. Off by 4e-5 it is 8e-4 off there, within it. Where its edge lies 8e-5
+    /// off the face itself, the point has risen 2e-5 since, 4e-4 at the far edge; where the edge
+    /// is farther off than the point, nothing. At the edge itself any rise is too much.
+    #[test]
+    fn a_strip_that_rises_off_a_face_leaves_it_by_its_far_edge() {
+        let start = Vec3::new(3.0, 4.0, 20.0);
+        let above = |z: f64| Some(start - Vec3::new(0.0, 0.0, z));
+        let stays = |off, out, foot| stays_along([off, out], start, foot, 10.0, 1e-3);
+        assert!(!stays(1e-4, 0.5, None));
+        assert!(!stays(1e-4, 0.5, above(0.0)));
+        assert!(stays(4e-5, 0.5, None));
+        assert!(stays(1e-4, 0.5, above(8e-5)));
+        assert!(stays(1e-4, 0.5, above(3e-4)));
+        assert!(!stays(1e-9, 0.0, None));
+        assert!(stays(0.0, 0.0, None));
+        assert!(!stays(f64::NAN, 0.5, None));
+    }
+
+    /// [`turns_past`] on one Bézier span with weights 1 through `points`.
+    fn span_turns_past(points: &[[f64; 3]], d: Vec3) -> Option<bool> {
+        let n = points.len();
+        let knots = [vec![0.0; n], vec![1.0; n]].concat();
+        let ctrl: Vec<[f64; 4]> = points.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect();
+        turns_past(&knots, &ctrl, d)
+    }
+
+    /// Edges seen along z. In a plane: x = 4t(1 − t), z = 10t reverses at t = 1/2; x = 4t − t²
+    /// (x' = 4 − 2t) does not. Not in a plane: the curve (12t − 20t², (12t − 20t²)²/10, 10t), on a
+    /// cylinder along z, reverses at t = 0.3; seen along y its tangent (12 − 40t, ·, 10) only
+    /// turns, by atan 1.2 + atan 2.8 = 120.6°. A straight edge along z runs along it all the way.
+    #[test]
+    fn a_strip_along_a_direction_turns_past_where_its_edge_runs_along_it() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let up = [[0.0, 0.0, 0.0], [2.0, 0.0, 5.0], [0.0, 0.0, 10.0]];
+        assert_eq!(span_turns_past(&up, z), Some(true));
+        assert_eq!(span_turns_past(&up, z * -3.0), Some(true));
+        let on = [[0.0, 0.0, 0.0], [2.0, 0.0, 5.0], [3.0, 0.0, 10.0]];
+        assert_eq!(span_turns_past(&on, z), Some(false));
+        let far = on.map(|p| [p[0] + 1e6, p[1] - 1e6, p[2] + 1e6]);
+        assert_eq!(span_turns_past(&far, z), Some(false));
+        // t is i/4, t² i(i − 1)/12, t³ 0, 0, 0, 1/4, 1 and t⁴ 0, 0, 0, 0, 1; y is
+        // 14.4t² − 48t³ + 40t⁴.
+        let round = [
+            [0.0, 0.0, 0.0],
+            [3.0, 0.0, 2.5],
+            [8.0 / 3.0, 2.4, 5.0],
+            [-1.0, -4.8, 7.5],
+            [-8.0, 6.4, 10.0],
+        ];
+        assert_eq!(span_turns_past(&round, z), Some(true));
+        assert_eq!(
+            span_turns_past(&round, Vec3::new(0.0, 1.0, 0.0)),
+            Some(false)
+        );
+        let along = [[1.0, 2.0, 0.0], [1.0, 2.0, 5.0]];
+        assert_eq!(span_turns_past(&along, z), Some(true));
+        assert_eq!(span_turns_past(&along, Vec3::new(0.0, 0.0, 0.0)), None);
+        assert_eq!(turns_past(&[0.0, 1.0], &[], z), None);
+    }
+
+    /// A quarter arc is flat with a direction in its plane, one 10° out of it not; a curve on a
+    /// cylinder is not flat along that, nor a straight edge along the direction.
+    #[test]
+    fn an_edge_is_flat_with_a_direction_in_its_plane() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let arc = [[1.0, 0.0, 0.0, 1.0], [w, w, 0.0, w], [0.0, 1.0, 0.0, 1.0]];
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        assert_eq!(is_flat(&arc, x * -3.0, 1e-9), Some(true));
+        assert_eq!(is_flat(&arc, Vec3::new(1.0, 0.0, 0.176), 1e-9), Some(false));
+        let bent = [
+            [0.0, 0.0, 0.0, 1.0],
+            [3.0, 0.0, 2.0, 1.0],
+            [2.0, 2.0, 5.0, 1.0],
+        ];
+        assert_eq!(is_flat(&bent, Vec3::new(0.0, 0.0, 1.0), 1e-9), Some(false));
+        let line = [[0.0, 0.0, 0.0, 1.0], [2.0, 0.0, 0.0, 1.0]];
+        assert_eq!(is_flat(&line, x, 1e-9), Some(false));
+        assert_eq!(is_flat(&line, Vec3::new(0.0, 1.0, 0.0), 1e-9), Some(true));
+        assert_eq!(is_flat(&line, Vec3::new(0.0, 0.0, 0.0), 1e-9), None);
+        assert_eq!(is_flat(&[], x, 1e-9), None);
+    }
+
+    /// Two reversals 0.002 of the edge apart, closer than any sampling would tell: x' =
+    /// (t − a)(t − b) for a = 0.401, b = 0.403, so x = t³/3 − (a + b)t²/2 + abt, with z = 10t.
+    /// With x' = (t − a)² + 10⁻⁶ instead the edge passes z 10⁻⁷ rad off and never reverses.
+    #[test]
+    fn two_reversals_close_together_are_both_found() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let cubic = |t2: f64, t: f64| {
+            [
+                [0.0, 0.0, 0.0],
+                [t / 3.0, 0.0, 10.0 / 3.0],
+                [2.0 * t / 3.0 + t2 / 3.0, 0.0, 20.0 / 3.0],
+                [t + t2 + 1.0 / 3.0, 0.0, 10.0],
+            ]
+        };
+        let (a, b) = (0.401, 0.403);
+        assert_eq!(
+            span_turns_past(&cubic(-(a + b) / 2.0, a * b), z),
+            Some(true)
+        );
+        assert_eq!(span_turns_past(&cubic(-a, a * a + 1e-6), z), Some(false));
+    }
+
+    /// A weighted edge, the quarter circle from (1, 0) to (0, 1): its tangent runs along (−1, 1)
+    /// at 45° and never along (1, 1). An edge of two straight pieces reverses at its corner where
+    /// they lie over each other seen along z, and does not where the second leaves to the side.
+    #[test]
+    fn an_arc_and_a_corner_turn_back() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let arc = [[1.0, 0.0, 0.0, 1.0], [w, w, 0.0, w], [0.0, 1.0, 0.0, 1.0]];
+        let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        assert_eq!(
+            turns_past(&knots, &arc, Vec3::new(-1.0, 1.0, 0.0)),
+            Some(true)
+        );
+        assert_eq!(
+            turns_past(&knots, &arc, Vec3::new(1.0, 1.0, 0.0)),
+            Some(false)
+        );
+        let bent = |end: [f64; 4]| {
+            let ctrl = [[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 1.0, 1.0], end];
+            turns_past(&[0.0, 0.0, 1.0, 2.0, 2.0], &ctrl, Vec3::new(0.0, 0.0, 1.0))
+        };
+        assert_eq!(bent([0.0, 0.0, 2.0, 1.0]), Some(true));
+        assert_eq!(bent([1.0, 1.0, 2.0, 1.0]), Some(false));
+    }
+
+    /// A straight edge along x, square to z, that starts slowly: from 0 through `slow` to 1e5, its
+    /// tangent 2 `slow` at the start and 2e5 at the end. How its parameter runs along it does not
+    /// turn it back, so neither does the middle point's place; along x it runs all the way.
+    #[test]
+    fn a_straight_edge_with_a_slow_start_does_not_turn_back() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        for slow in [1.0, 1e-3, 1e-5, 1e-7] {
+            let edge = [[0.0, 0.0, 0.0], [slow, 0.0, 0.0], [1e5, 0.0, 0.0]];
+            assert_eq!(span_turns_past(&edge, z), Some(false), "{slow}");
+            let far = edge.map(|p| [p[0], p[1] + 1e3, p[2]]);
+            assert_eq!(span_turns_past(&far, z), Some(false), "{slow}");
+            let x = Vec3::new(1.0, 0.0, 0.0);
+            assert_eq!(span_turns_past(&edge, x), Some(true), "{slow}");
+        }
+    }
+
+    /// Straight edges along the direction, 10⁵ to 10⁶ out and up to 0.03 long: cubics on
+    /// unclamped knots, so each is cut at both ends. In steps of 1/1024 the stored points are exact;
+    /// in steps of 1/1000 each is stored to an ulp of its place, 10⁻⁸ of the tangents and more off
+    /// the line: enough to look clear of the direction all along, if that rounding is left out.
+    #[test]
+    fn an_edge_along_the_direction_turns_past_however_far_out() {
+        let knots = [0.0, 3.0, 5.0, 11.0, 13.0, 18.0, 25.0, 26.0];
+        for (place, steps) in [131_072.0, 1_048_576.0]
+            .into_iter()
+            .flat_map(|place| [(place, 1024.0), (place, 1000.0)])
+        {
+            for k in 1..=8 {
+                let k = f64::from(k);
+                let along = Vec3::new(1.0, 1.0 + k % 5.0, 3.0 + k % 7.0);
+                let ctrl: Vec<[f64; 4]> = (0..4)
+                    .map(|i| {
+                        let s = f64::from(i) / steps;
+                        [
+                            place + k + along.x * s,
+                            2.0 * place + k + along.y * s,
+                            3.0 * place + k + along.z * s,
+                            1.0,
+                        ]
+                    })
+                    .collect();
+                let turns = turns_past(&knots, &ctrl, along);
+                assert_eq!(turns, Some(true), "{along:?} at {place}, steps {steps}");
+            }
+        }
     }
 
     /// A parabola y = c x² (tightest at its foot, radius 1/(2c)) with rulings along its normal

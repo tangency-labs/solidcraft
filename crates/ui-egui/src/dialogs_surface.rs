@@ -1939,6 +1939,39 @@ pub(crate) const SPLIT_MISSING_TARGET: &str = "_split_missing_target";
 /// window: the command gets `tool` or `plane`.
 const KEPT_TOOL: &str = "_kept_tool";
 
+/// The edges round the reference face Edit Feature kept for an Angle extension, and the two vertices
+/// of each edge of its body, edge after edge: `{body, edges, vertices}`.
+/// They stay in the window ([`keeps_reference_face`]).
+const KEPT_FACE_EDGES: &str = "_kept_face_edges";
+
+/// Whether an Angle extension's kept reference face goes with the edges picked now: while each chain
+/// of them (edges that share a vertex) has an edge round it, as the command asks of it. The window has
+/// no row for the face, so with other edges, which it can't lie beside, it is dropped and the command
+/// takes the face beside them.
+fn keeps_reference_face(extra: &Map<String, Value>, picks: &[Sel]) -> bool {
+    let Some(kept) = extra.get(KEPT_FACE_EDGES) else { return true };
+    let list = |key: &str| kept.get(key).and_then(Value::as_array);
+    let (round, vertices) = (list("edges"), list("vertices"));
+    // Each chain's vertices, and whether one of its edges is round the face.
+    let mut chains: Vec<(Vec<&Value>, bool)> = Vec::new();
+    for pick in picks {
+        let Sel::Edge { body, index, .. } = pick else { continue };
+        let here = kept.get("body") == Some(&json!(body));
+        let mut ends: Vec<&Value> = vertices.filter(|_| here).map(|v| v.iter().skip(2 * *index).take(2).collect()).unwrap_or_default();
+        let mut beside = here && round.is_some_and(|e| e.contains(&json!(index)));
+        chains.retain(|(others, held)| {
+            let joined = others.iter().any(|v| ends.contains(v));
+            if joined {
+                ends.extend(others);
+                beside |= *held;
+            }
+            !joined
+        });
+        chains.push((ends, beside));
+    }
+    !chains.is_empty() && chains.iter().all(|(_, beside)| *beside)
+}
+
 /// The command a surface dialog makes.
 pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
     commands_in(app, app.session.active_component, k, inputs, extra)
@@ -2674,6 +2707,7 @@ pub(crate) fn commands_in(
             !(cmd == "surface.ruled" && k.as_str() == "direction")
                 && k.as_str() != crate::dialogs_new_component::NAME
                 && k.as_str() != KEPT_TOOL
+                && k.as_str() != KEPT_FACE_EDGES
                 && !TRIM_SAVED_KEEPS.contains(&k.as_str())
                 && !replaced(k)
         }) {
@@ -2682,6 +2716,17 @@ pub(crate) fn commands_in(
         // An extension's kept reference face goes with the law mode only (#35407).
         if cmd == "surface.extend" && m.get("mode").and_then(Value::as_str) != Some("law") {
             m.remove("face");
+            m.remove("corners");
+            m.remove("direction");
+        }
+        if cmd == "surface.extend" && !keeps_reference_face(extra, items(inputs, 0)) {
+            m.remove("face");
+        }
+        // Its kept direction (#34043) stands instead of the angle, whose row is left empty then:
+        // an angle put in, 0° too, drops it.
+        if cmd == "surface.extend" && m.contains_key("direction") {
+            let empty = m.get("angle").and_then(Value::as_str).is_none_or(|a| a.trim().is_empty());
+            m.remove(if empty { "angle" } else { "direction" });
         }
         // Hidden for one face alone, Corners and the tolerance neither stop it nor change what the
         // feature has saved: a redefine that names neither keeps them.
@@ -3408,7 +3453,7 @@ pub fn for_feature(
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::SurfaceExtend { body, edges, face, up_to, neighbours, picks_on_bodies, .. } => {
+        FeatureKind::SurfaceExtend { body, edges, angle, face, corners, direction, up_to, neighbours, picks_on_bodies, .. } => {
             // The dialog edits the edges, the distance or the plane, face or body they go up to, the
             // continuity, and a law extension with its angle; the rest is kept as it was.
             let mut extra = Map::new();
@@ -3419,15 +3464,29 @@ pub fn for_feature(
                 extra.insert("neighbours".into(), json!(false));
             }
             // A law strip's reference face (#35407) has no pick in the window: kept, by a point on
-            // the face where it is now, shown where its edges are; dropped with the law mode
-            // (`commands`).
+            // the face where it is now, shown where its edges are; dropped with the Angle mode, or
+            // when a chain of the edges picked has none round it (`commands`).
+            let (mut round, mut vertices) = (Vec::new(), Vec::new());
             if let Some(p) = face {
                 let now = face_names
                     .first()
                     .filter(|n| !n.is_empty())
                     .and_then(|n| solidcraft_engine::doc::naming::face_pick_on_body(&s.model.state(), body.as_ref(), n, p.0));
+                if let (Some((f, _)), Some(b)) = (now, s.model.state().body(body.as_ref())) {
+                    round = solidcraft_engine::kernel::face_edge_indices(&b.body, f);
+                    let edges = b.body.topology();
+                    vertices = (0..edges.edge_count()).flat_map(|e| edges.edge_vertices(e).unwrap_or([u32::MAX; 2])).collect();
+                }
                 let p = now.map_or(p.0, |(_, on)| on);
                 extra.insert("face".into(), pt(solidcraft_engine::doc::apply_point(&saved(body.as_ref()), p)));
+            }
+            // Round corners and a fixed direction (#34043) have no row in the window either: kept
+            // the same way.
+            if *corners == RuledCorners::Round {
+                extra.insert("corners".into(), json!("round"));
+            }
+            if let Some(d) = direction.filter(|_| angle.is_none()) {
+                extra.insert("direction".into(), pt(solidcraft_engine::doc::apply_vector(&saved(body.as_ref()), d.0)));
             }
             // The plane, face or body shows in the To Object input; one that can't be picked here is
             // kept as stored.
@@ -3487,6 +3546,10 @@ pub fn for_feature(
                     *distance = first;
                 }
             }
+            // A kept direction stands instead of an angle: the row is empty until one is put in.
+            if let (true, Surf::Extend { angle, .. }) = (extra.contains_key("direction"), &mut k) {
+                angle.clear();
+            }
             let mut ins = inputs(&k);
             if let Some(inp) = ins.first_mut() {
                 // Each edge on the sheet, in its frame: not an edge of another body that lies at
@@ -3496,6 +3559,9 @@ pub fn for_feature(
                 } else {
                     edges.iter().filter_map(edge).collect()
                 };
+                if let (false, Some(Sel::Edge { body: shown, .. })) = (round.is_empty(), inp.items.first()) {
+                    extra.insert(KEPT_FACE_EDGES.into(), json!({"body": shown, "edges": round, "vertices": vertices}));
+                }
             }
             if matches!(k, Surf::Extend { to_object: true, .. }) {
                 let mut active = 0;
@@ -3738,6 +3804,26 @@ pub(crate) fn loft_guides(app: &crate::SolveApp) -> &[Vec<Vec3>] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A kept reference face with the edges 0 and 1 round it, of a body whose edges 0 to 3 follow
+    /// each other from vertex 0 to 4, with 4 apart from them: it goes with a chain of picks while one
+    /// of them is round it, in any order, and with several only while each has one.
+    #[test]
+    fn a_kept_reference_face_needs_an_edge_of_every_chain() {
+        let extra = json!({KEPT_FACE_EDGES: {"body": "Box", "edges": [0, 1], "vertices": [0, 1, 1, 2, 2, 3, 3, 4, 5, 6]}});
+        let keeps = |body: &str, edges: &[usize]| {
+            let picks: Vec<Sel> = edges.iter().map(|i| Sel::Edge { body: body.into(), index: *i, point: Vec3::ZERO }).collect();
+            keeps_reference_face(extra.as_object().unwrap(), &picks)
+        };
+        for edges in [&[0][..], &[0, 1], &[1, 2, 3], &[3, 1, 2], &[3, 2, 1]] {
+            assert!(keeps("Box", edges), "{edges:?}");
+        }
+        for edges in [&[][..], &[2], &[0, 4], &[4, 0], &[0, 2], &[0, 3], &[1, 3]] {
+            assert!(!keeps("Box", edges), "{edges:?}");
+        }
+        assert!(!keeps("Other", &[0]));
+        assert!(keeps_reference_face(&Map::new(), &[]));
+    }
 
     #[test]
     fn refined_weld_dialog_uses_two_saved_refined_forms_in_pick_order() {

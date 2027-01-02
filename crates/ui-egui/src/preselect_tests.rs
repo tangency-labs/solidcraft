@@ -5222,6 +5222,110 @@ fn extend_dialog_builds_a_law_extension_at_an_angle_and_reopens_it() {
     assert_eq!(crate::timeline::icon_of(&h.app.session.doc.features.last().unwrap().kind), "surface_extend");
 }
 
+/// Round corners and a fixed direction (#34043) have no row in the Extend window: OK on the
+/// unchanged window rebuilds the same feature with either. The Angle row is empty while a
+/// direction stands; an angle put in, 30° or 0°, takes its place. Continue drops the corners.
+#[test]
+fn the_extend_window_keeps_a_law_extensions_corners_and_direction() {
+    let mut h = law_sheet();
+    let ok = |h: &mut crate::scenario::Harness| {
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    };
+    let edit = |h: &mut crate::scenario::Harness| {
+        let name = h.app.session.doc.features.last().unwrap().name.clone();
+        h.step(&json!({"call":"ui.editFeature","params":{"feature": name}})).unwrap();
+        h.frames(4);
+    };
+    let law = |extra: serde_json::Value| {
+        let mut p = json!({"body":"Sheet","edges":[[10,5,0]],"distance":"5 mm","mode":"law"});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        p
+    };
+    h.app.run("surface.extend", law(json!({"direction":[0.0,0.0,1.0]}))).unwrap();
+    h.frames(4);
+    let made = last_extend(&h);
+    assert_eq!(made["direction"], json!([0.0, 0.0, 1.0]));
+    edit(&mut h);
+    ok(&mut h);
+    assert_eq!(last_extend(&h), made);
+    for angle in ["30 deg", "0 deg"] {
+        edit(&mut h);
+        assert_eq!(extend_values(&h).3, "", "a direction stands instead");
+        type_extend(&mut h, "5 mm", angle);
+        ok(&mut h);
+        let saved = last_extend(&h);
+        assert_eq!(saved["angle"], angle);
+        assert!(saved.get("direction").is_none(), "{saved}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(last_extend(&h), made);
+    }
+    // The unchanged OK was a step of its own: undone, then the extension, so that the edge is the
+    // sheet's boundary again.
+    for _ in 0..2 {
+        h.app.run("edit.undo", json!({})).unwrap();
+    }
+    assert!((sheet_measure(&h).area - 100.0).abs() < 1e-9, "the square again: {}", sheet_measure(&h).area);
+
+    h.app.run("surface.extend", law(json!({"corners":"round","angle":"30 deg"}))).unwrap();
+    h.frames(4);
+    let made = last_extend(&h);
+    assert_eq!(made["corners"], "round");
+    edit(&mut h);
+    ok(&mut h);
+    assert_eq!(last_extend(&h), made);
+    edit(&mut h);
+    choose_in(&mut h, "Type", "ui.extend_continue");
+    ok(&mut h);
+    let saved = last_extend(&h);
+    assert!(saved.get("corners").is_none(), "{saved}");
+}
+
+/// An Angle strip's reference face (#35407) has no row in the Extend window. OK keeps it while an
+/// edge round it is picked: off a 20 mm box's top back edge from the top, unchanged, and moved to
+/// the top front edge. With the bottom front edge, which it isn't beside, the face is dropped and
+/// the strip built, 20 × 10 = 200 mm², where it would be refused; and so with a second strip's edge
+/// that has none of the face's edges in its chain, the bottom left one beside the top back one: two
+/// strips, 400 mm². With the top back and top front edges, two chains that both lie round it, it stays.
+#[test]
+fn the_extend_window_drops_a_reference_face_its_edges_left() {
+    let (back, front) = ([10.0, 20.0, 20.0], [10.0, 0.0, 20.0]);
+    for (edges, kept) in
+        [(vec![], true), (vec![front], true), (vec![back, front], true), (vec![back, [0.0, 10.0, 0.0]], false), (vec![[10.0, 0.0, 0.0]], false)]
+    {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"body_name":"Box"})).unwrap();
+        h.app
+            .run(
+                "surface.extend",
+                json!({"body":"Box","edges":[[10,20,20]],"distance":"10 mm","mode":"law","angle":"0 deg","face":[10,10,20],"body_name":"Flange"}),
+            )
+            .unwrap();
+        h.frames(4);
+        let made = last_extend(&h);
+        assert!(made.get("face").is_some(), "{made}");
+        let name = h.app.session.doc.features.last().unwrap().name.clone();
+        h.step(&json!({"call":"ui.editFeature","params":{"feature": name}})).unwrap();
+        h.frames(4);
+        if !edges.is_empty() {
+            let on = |[x, y, z]: &[f64; 3]| crate::dialogs::edge_sel_on(&h.app.session, Some("Box"), Vec3::new(*x, *y, *z)).expect("the box's edge");
+            let picks = edges.iter().map(on).collect();
+            h.app.dialog.as_mut().unwrap().inputs[0].items = picks;
+            h.frames(2);
+        }
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{edges:?}: {:?}", h.app.session.log);
+        let saved = last_extend(&h);
+        assert_eq!(saved.get("face"), kept.then_some(&made["face"]), "{edges:?}: {saved}");
+        let world = h.app.session.world_state().unwrap();
+        let strip = solidcraft_engine::kernel::measure(&world.body("Flange").unwrap().body).unwrap();
+        assert!((strip.area - 200.0 * edges.len().max(1) as f64).abs() < 1e-9, "{edges:?}: {}", strip.area);
+    }
+}
+
 /// Two faces extended at each other (#31078) show that limit in their Extend window: Extent
 /// Type Each Other, no Distance field, `up_to: "each_other"` sent with no distance, and OK on the
 /// unchanged window rebuilds the same feature. Choosing Distance shows its field and clears the

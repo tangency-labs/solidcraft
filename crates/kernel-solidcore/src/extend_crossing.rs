@@ -69,7 +69,7 @@ pub fn extension_crossings(body: &Body, out: &Body) -> Result<Vec<Vec3>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ExtendLimit, ExtendMode, ExtendOptions, extend_surface};
+    use crate::{ExtendLimit, ExtendMode, ExtendOptions, RuledCorners, extend_surface};
     use solidcore_record::{Plane, Seg2, Vec2};
     use std::f64::consts::PI;
 
@@ -92,7 +92,15 @@ mod tests {
     }
 
     fn tangent(distance: f64) -> ExtendOptions<'static> {
-        ExtendOptions { mode: ExtendMode::Tangent, limit: ExtendLimit::Distance(distance), neighbours: true, angle: 0.0, face: None }
+        ExtendOptions {
+            mode: ExtendMode::Tangent,
+            limit: ExtendLimit::Distance(distance),
+            neighbours: true,
+            angle: 0.0,
+            face: None,
+            corners: RuledCorners::Mitre,
+            direction: None,
+        }
     }
 
     /// The left bend ends at c = (-2 - r2, -2 - r2), r2 the root of 2, and runs off flat along
