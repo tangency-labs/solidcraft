@@ -915,7 +915,7 @@ fn ends_of(b: &Brep, e: EdgeId) -> Result<(VertexId, VertexId)> {
     Ok((s, t))
 }
 
-/// `sm_SideLineThrough`: the side edge of face `f` whose line holds `point` (a straight
+/// `sm_SideLineThrough`: the side edge of a face (`face_edges`) whose line holds `point` (a straight
 /// edge of the face that is not blended, `point` within `tol` of the line it lies on), and
 /// its end nearer `point`. Empty when none. Edges that lie on one line, a side the face's
 /// boundary leaves and comes back to (round the opening of a boss flush with the side,
@@ -924,7 +924,7 @@ fn ends_of(b: &Brep, e: EdgeId) -> Result<(VertexId, VertexId)> {
 fn side_lines_through(
     k: &Kernel,
     b: &Brep,
-    f: FaceId,
+    face_edges: &[EdgeId],
     point: Point3,
     blended: &[EdgeId],
     tol: f64,
@@ -933,7 +933,7 @@ fn side_lines_through(
     let mut found: Vec<(f64, EdgeId, VertexId)> = Vec::new();
     // the ends of each line's edge
     let mut spans: Vec<[Point3; 2]> = Vec::new();
-    for e in face::p4::edges(b, f, None, false, None)? {
+    for &e in face_edges {
         if blended.contains(&e) {
             continue;
         }
@@ -1517,6 +1517,65 @@ fn ways_round(
     Ok(ways)
 }
 
+/// A stretch of a rail off a face, with what its ends lie on.
+type OffStretch = (
+    Extent1d,
+    (PointClassType, Option<EdgeId>),
+    (PointClassType, Option<EdgeId>),
+);
+
+/// The stretches of `curve` over `off` that lie on none of `faces` either, those no longer than
+/// `tol` left out.
+///
+/// # Errors
+/// Those of the classification and the evaluations.
+fn off_these_too(
+    k: &Kernel,
+    target: &mut Brep,
+    faces: &[FaceId],
+    curve: &Curve,
+    off: OffStretch,
+    tol: f64,
+) -> Result<Vec<OffStretch>> {
+    let mut stretches = vec![off];
+    for &g in faces {
+        let mut left = Vec::new();
+        for (ivl, start, end) in stretches {
+            let classes = classify_free_curve_on_face(k, target, g, curve, ivl, tol, true)?;
+            // where the stretch off `g` under way starts, and what it starts on
+            let mut from = Some((ivl.min(), start));
+            for class in &classes {
+                let (a, b) = (class.interval.min(), class.interval.max());
+                let length = curve
+                    .evaluate_point(k, a)?
+                    .distance(curve.evaluate_point(k, b)?);
+                if class.mid == PointClassType::Unknown || length <= tol {
+                    continue;
+                }
+                if let Some((t, at)) = from.take() {
+                    left.push((Extent1d::from_min_max(t, a), at, class.start));
+                }
+                from = Some((b, class.end));
+            }
+            if let Some((t, at)) = from {
+                left.push((Extent1d::from_min_max(t, ivl.max()), at, end));
+            }
+        }
+        stretches = Vec::new();
+        for stretch in left {
+            let (a, b) = (stretch.0.min(), stretch.0.max());
+            if curve
+                .evaluate_point(k, a)?
+                .distance(curve.evaluate_point(k, b)?)
+                > tol
+            {
+                stretches.push(stretch);
+            }
+        }
+    }
+    Ok(stretches)
+}
+
 /// `sm_Extend`: the extension of the planar support face `f` of `target` to the kept
 /// rails on its plane that run off it into the material: a chamfer's leg past its wall's
 /// foot (the wall carries on down to the leg), an end rib under a lip standing on the end
@@ -1541,6 +1600,9 @@ fn ways_round(
 /// cylindrical or conical one over that surface continued along its axis (SolidCraft #36046: the
 /// wall a round ends on, whose foot lies above the round's rail).
 ///
+/// `beside` are the other pieces of a flat face that lines cut in pieces: the pieces are extended
+/// as the one face they make, whose outline the lines are no part of (SolidCraft #46596).
+///
 /// Crate-private: its rails come only from the trim at creases, which keeps the sheet's
 /// rails that lie on the face (`edge_on_surface`), so no caller hands it the rail off the
 /// plane its tangent Defect names.
@@ -1551,6 +1613,7 @@ pub fn extend(
     f: FaceId,
     rails: &[Rail],
     blended: &[EdgeId],
+    beside: &[FaceId],
     tol: f64,
     continued_rim: Option<&std::collections::BTreeSet<EdgeId>>,
     allow_curved: bool,
@@ -1642,72 +1705,76 @@ pub fn extend(
                     }
                 }
             }
-            let a = curve.evaluate_point(k, run.min())?;
-            let bb = curve.evaluate_point(k, run.max())?;
-            if a.distance(bb) <= tol {
-                continue;
-            }
-            let mid = curve.evaluate_point(k, run.evaluate(0.5))?;
-            let (inside, _) = in_material(k, target, mid)?;
-            if inside == fills_void {
-                continue;
-            }
-            let mut off = curve.copy(k)?;
-            if run != off.natural_interval() {
-                let mut trim = run;
-                off.trim(k, &mut trim, TrimMode::Notify)?;
-            }
-            let mut piece = OffRun {
-                curve: off,
-                ends: [a, bb],
-                vertices: [None, None],
-                crosses: [None, None],
-            };
-            let classes_at = [start_class, end_class];
-            let params = [run.min(), run.max()];
-            for (slot, (&t, &(pc, cross))) in params.iter().zip(classes_at.iter()).enumerate() {
-                let near = EFF_ZERO_SQRT * smos_max(1.0, all.length());
-                let rail_end = if (t - all.min()).abs() <= near {
-                    Some((rail.start, rail.start_point))
-                } else if (t - all.max()).abs() <= near {
-                    Some((rail.end, rail.end_point))
-                } else {
-                    None
-                };
-                let end = piece.ends.get(slot).copied().unwrap_or(Vec3::UNDEF);
-                if pc == PointClassType::Edge
-                    && cross.is_some_and(|e| {
-                        allow_curved || continued_rim.is_some_and(|rim| rim.contains(&e))
-                    })
-                {
-                    if let Some(crossing) = piece.crosses.get_mut(slot) {
-                        *crossing = cross;
-                    }
+            let off = (run, start_class, end_class);
+            for (run, start_class, end_class) in off_these_too(k, target, beside, curve, off, tol)?
+            {
+                let a = curve.evaluate_point(k, run.min())?;
+                let bb = curve.evaluate_point(k, run.max())?;
+                if a.distance(bb) <= tol {
                     continue;
                 }
-                match rail_end {
-                    Some((v, p)) if p.distance(end) <= 10.0 * tol => {
-                        if let Some(s) = piece.vertices.get_mut(slot) {
-                            *s = Some(v);
+                let mid = curve.evaluate_point(k, run.evaluate(0.5))?;
+                let (inside, _) = in_material(k, target, mid)?;
+                if inside == fills_void {
+                    continue;
+                }
+                let mut off = curve.copy(k)?;
+                if run != off.natural_interval() {
+                    let mut trim = run;
+                    off.trim(k, &mut trim, TrimMode::Notify)?;
+                }
+                let mut piece = OffRun {
+                    curve: off,
+                    ends: [a, bb],
+                    vertices: [None, None],
+                    crosses: [None, None],
+                };
+                let classes_at = [start_class, end_class];
+                let params = [run.min(), run.max()];
+                for (slot, (&t, &(pc, cross))) in params.iter().zip(classes_at.iter()).enumerate() {
+                    let near = EFF_ZERO_SQRT * smos_max(1.0, all.length());
+                    let rail_end = if (t - all.min()).abs() <= near {
+                        Some((rail.start, rail.start_point))
+                    } else if (t - all.max()).abs() <= near {
+                        Some((rail.end, rail.end_point))
+                    } else {
+                        None
+                    };
+                    let end = piece.ends.get(slot).copied().unwrap_or(Vec3::UNDEF);
+                    if pc == PointClassType::Edge
+                        && cross.is_some_and(|e| {
+                            allow_curved || continued_rim.is_some_and(|rim| rim.contains(&e))
+                        })
+                    {
+                        if let Some(crossing) = piece.crosses.get_mut(slot) {
+                            *crossing = cross;
                         }
+                        continue;
                     }
-                    _ => {
-                        if pc == PointClassType::Edge {
-                            if let Some(s) = piece.crosses.get_mut(slot) {
-                                *s = cross;
+                    match rail_end {
+                        Some((v, p)) if p.distance(end) <= 10.0 * tol => {
+                            if let Some(s) = piece.vertices.get_mut(slot) {
+                                *s = Some(v);
+                            }
+                        }
+                        _ => {
+                            if pc == PointClassType::Edge {
+                                if let Some(s) = piece.crosses.get_mut(slot) {
+                                    *s = cross;
+                                }
                             }
                         }
                     }
-                }
-                if piece.vertices.get(slot).copied().flatten().is_none()
-                    && piece.crosses.get(slot).copied().flatten().is_none()
-                {
-                    return Ok(ExtendOutcome::Refused(
+                    if piece.vertices.get(slot).copied().flatten().is_none()
+                        && piece.crosses.get(slot).copied().flatten().is_none()
+                    {
+                        return Ok(ExtendOutcome::Refused(
                         "Fillet Error: a blend's rail runs off a face into the material across a vertex of the face",
                     ));
+                    }
                 }
+                runs.push(piece);
             }
-            runs.push(piece);
         }
     }
     if runs.is_empty() {
@@ -1799,7 +1866,23 @@ pub fn extend(
             }
         }
     };
-    let face_edges = face::p4::edges(target, f, None, false, None)?;
+    // the outline of the face, the edges between two pieces of it left out
+    let mut face_edges = face::p4::edges(target, f, None, false, None)?;
+    for &g in beside {
+        for e in face::p4::edges(target, g, None, false, None)? {
+            if face_edges.contains(&e) {
+                face_edges.retain(|&x| x != e);
+            } else {
+                face_edges.push(e);
+            }
+        }
+    }
+    let own = face::p4::edges(target, f, None, false, None)?;
+    let own_edges: Vec<EdgeId> = face_edges
+        .iter()
+        .copied()
+        .filter(|e| own.contains(e))
+        .collect();
 
     let run = |i: usize| -> Result<&OffRun> { runs.get(i).ok_or_else(|| null_defect(CHAIN_RUNS)) };
     let mut extensions = Vec::new();
@@ -1877,7 +1960,12 @@ pub fn extend(
             if cross.is_some() {
                 continue;
             }
-            let found = side_lines_through(k, target, f, end, blended, 10.0 * tol)?;
+            // (the face's own side edges first: a side edge of another piece counts only where the
+            // rail runs on past that piece)
+            let mut found = side_lines_through(k, target, &own_edges, end, blended, 10.0 * tol)?;
+            if found.is_empty() && !beside.is_empty() {
+                found = side_lines_through(k, target, &face_edges, end, blended, 10.0 * tol)?;
+            }
             if found.is_empty() {
                 return Ok(ExtendOutcome::Refused(
                     "Fillet Error: a blend's rail past a face's boundary ends off the lines of the face's side edges",

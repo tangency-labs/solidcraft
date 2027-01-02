@@ -704,6 +704,14 @@ pub fn cut_fillet_at_open_end(
             )?;
             *held = class.point_class() != PointClassType::Unknown;
         }
+        // Not the fork's (SolidCraft #46596): on a short edge that leans, the foot of its middle on
+        // the fillet can lie past the fillet's other end, in neither piece. The end face's plane
+        // parts the two all the same: the piece on the middle's side of it is the one to keep.
+        if let (Some((at, normal, _)), [false, false]) = (&cut, holds) {
+            for (piece, held) in pieces.iter().zip(holds.iter_mut()) {
+                *held = on_side_of(region, *piece, *at, *normal, edge_mid, tol)?;
+            }
+        }
         let [held_first, held_new] = holds;
         if held_first == held_new {
             return refuse(
@@ -733,6 +741,32 @@ pub fn cut_fillet_at_open_end(
         })?;
     }
     Ok(())
+}
+
+/// Whether every vertex of the face `piece` of `region` lies on the side of the plane through `at`
+/// square to `normal` that `point` lies on, or on the plane within `tol`, and one of them off it.
+///
+/// # Errors
+/// Those of the topology walk; a zero normal's.
+fn on_side_of(
+    region: &Brep,
+    piece: FaceId,
+    at: Point3,
+    normal: Vec3,
+    point: Point3,
+    tol: f64,
+) -> Result<bool> {
+    let normal = normal.unitize()?;
+    let side = (point - at).dot(normal).signum();
+    let mut off = false;
+    for v in face::p4::vertices(region, piece, None, false, None)? {
+        let height = (vertex::point(region, v)? - at).dot(normal) * side;
+        if height < -tol {
+            return Ok(false);
+        }
+        off |= height > tol;
+    }
+    Ok(off)
 }
 
 /// Whether `point` lies on the face `piece` of `region` (in it or on its boundary, within the

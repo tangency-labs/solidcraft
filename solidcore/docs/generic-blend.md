@@ -835,6 +835,17 @@ a smooth edge that ends on the round's own edge, at the end's vertex, where the 
 no edge with the end face. Tests: `solidcore-ops/tests/tangent_rollover.rs`, module
 `seam_beside_a_slanted_end`.
 
+**An end face that lines cut in pieces.** A line drawn on a plate's top makes two faces of one flat
+end face, and a post can stand on the piece past the line. Whether something stands in the End's
+way, and where the end face is carried on under the post, is a question about the whole flat face.
+Its pieces are therefore read together: the End's face and every face its plane runs on into across
+a smooth edge (`band_room::flat_pieces`). The side edge runs on past a line that ends on it, the end
+section is classified on each piece, and the face under the post is bounded by the outline of the
+pieces together, which the lines are no part of. Only a blend that takes material off is judged this
+way; a concave blend's End keeps to its one end face, and a face beside the blended edge is
+not joined with its pieces. Test:
+`solidcore-ops/tests/blend_chamfer_corner.rs` `a_post_past_a_line_on_the_end_face_is_left_whole`.
+
 **An End whose end face runs on into the next face.** A slot through a plate and the wall on it, the
 wall's upright edge rounded: the plate's top S closes to a point between the slot's rim and the foot
 of the upright's round F, and F runs on smoothly into the wall H. A round of the rim that is wide

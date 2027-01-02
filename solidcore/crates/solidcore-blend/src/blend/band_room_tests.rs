@@ -374,3 +374,28 @@ fn a_rational_law_within_its_rounding_of_the_room_is_not_refused() {
     let law = FilletLaw::bspline(curve, &Extent1d::from_raw(0.0, 1.0));
     law_fits_band(&k, &mut b, e, &[0.5], &law).unwrap();
 }
+
+/// A flat face's pieces are the faces whose every vertex lies in its plane. Two sides of a prism meet
+/// at a turn of 5e-7, so their normals agree, but the far end of the second is 5e-5 off the first's
+/// plane: a piece at a tolerance of 1e-4 and not at 1e-5, seen from either side.
+#[test]
+fn a_flat_faces_pieces_have_every_vertex_in_its_plane() {
+    let mut k = Kernel::default();
+    let corners = [
+        (0.0, 0.0),
+        (100.0, 0.0),
+        (200.0, 5e-5),
+        (200.0, 50.0),
+        (0.0, 50.0),
+    ];
+    let mut b = prism(&mut k, &corners, 10.0);
+    let between = edge_at(&k, &b, Point3::new(100.0, 0.0, 5.0));
+    let sides = edge::faces(&b, between, None).unwrap();
+    assert_eq!(sides.len(), 2);
+    for &side in &sides {
+        let wide = flat_pieces(&k, &mut b, side, 1e-4, 0.1).unwrap();
+        assert!(wide.len() == 2 && sides.iter().all(|f| wide.contains(f)));
+        let close = flat_pieces(&k, &mut b, side, 1e-5, 0.1).unwrap();
+        assert_eq!(close, vec![side]);
+    }
+}

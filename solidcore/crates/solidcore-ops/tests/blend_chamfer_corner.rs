@@ -2517,6 +2517,94 @@ fn a_chamfer_is_not_cut_as_its_half_space_under_a_post() {
     }
 }
 
+/// SolidCraft #46596: lines drawn on a plate's top cut it in pieces, and a post stands on a piece
+/// past a line, over the band of the blend on the plate's upright corner edge. The blend goes
+/// under the post and leaves it whole, as without the lines. It used to cut through the post.
+///
+/// The blend takes the prism of its section, and nothing of the post, which stands on the top: a
+/// chamfer `d` takes `t d^2 / 2` and a round `r` takes `t r^2 (1 - pi / 4)` from a plate `t`
+/// thick. Where the edge leans by `(a, b)` over the height `t`, a rail at distance `d` from the
+/// edge lies `d / sin` of the angle between the edge and its side's level line farther along that
+/// line, so a chamfer takes `t h k / 2` with `h = d / sqrt(1 - a^2 / l^2)`, `k = d / sqrt(1 - b^2
+/// / l^2)` and `l^2 = a^2 + b^2 + t^2`.
+#[test]
+fn a_post_past_a_line_on_the_end_face_is_left_whole() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::loft;
+    use solidcore_ops::trim::split_face_by_curves;
+    all_fixes();
+    let (w, d, t) = (50.0, 36.0, 6.0);
+    let quad = |x: f64, y: f64, z: f64, w: f64, d: f64| {
+        let p = [[x, y, z], [x + w, y, z], [x + w, y + d, z], [x, y + d, z]];
+        (0..4)
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect::<Vec<_>>()
+    };
+    // the plate, its top moved by `lean`, with a post 6 x 6 over its corner, 3 from both sides
+    let part = |lean: [f64; 2], lines: &[[[f64; 2]; 2]]| {
+        let [a, b] = lean;
+        let plate = loft(&[quad(0.0, 0.0, 0.0, w, d), quad(a, b, t, w, d)], 1, true).unwrap();
+        let post = make_box([a + 3.0, b + 3.0, t], [6.0, 6.0, 4.0]).unwrap();
+        let mut part = boolean(plate, post, BooleanOp::Union).unwrap().unwrap();
+        for &[from, to] in lines {
+            let (record, order) = part.to_record().unwrap();
+            let on = |p: [f64; 2]| [p[0] + a, p[1] + b, t];
+            let line = [Curve::Line {
+                start: on(from),
+                end: on(to),
+            }];
+            part = (0..record.faces.len())
+                .find_map(|f| split_face_by_curves(&part, &order, f, &line, 1e-6).ok())
+                .unwrap()
+                .0;
+        }
+        part
+    };
+    let beside: &[[[f64; 2]; 2]] = &[[[1.5, 0.0], [1.5, 36.0]]];
+    let both: &[[[f64; 2]; 2]] = &[[[1.5, 0.0], [1.5, 36.0]], [[9.5, 0.0], [9.5, 36.0]]];
+    let corner: &[[[f64; 2]; 2]] = &[[[1.9, 0.0], [0.0, 1.7]]];
+    // (this one runs into the post and out of it, so the blend enters the post's foot from one
+    // piece and leaves it on another)
+    let into: &[[[f64; 2]; 2]] = &[[[0.0, 5.0], [50.0, 6.0]]];
+    let round = |r: f64| t * r * r * (1.0 - std::f64::consts::FRAC_PI_4);
+    for (name, lines) in [
+        ("no line", &[][..]),
+        ("a line beside the post", beside),
+        ("lines on both its sides", both),
+        ("a line across the corner", corner),
+        ("a line into the post", into),
+    ] {
+        for (lean, kind, size, want) in [
+            ([0.0; 2], Blend::Chamfer, 5.0, t * 12.5),
+            ([0.0; 2], Blend::Chamfer, 8.0, t * 32.0),
+            ([0.0; 2], Blend::Chamfer, 10.0, t * 50.0),
+            ([0.0; 2], Blend::Round, 8.0, round(8.0)),
+            ([0.0; 2], Blend::Round, 15.0, round(15.0)),
+            ([1.2, 1.5], Blend::Chamfer, 10.0, {
+                let l = 1.2_f64 * 1.2 + 1.5 * 1.5 + t * t;
+                let reach = |a: f64| 10.0 / (1.0 - a * a / l).sqrt();
+                t * reach(1.2) * reach(1.5) / 2.0
+            }),
+        ] {
+            let what = format!("{name}, {kind:?} {size}, lean {lean:?}");
+            let part = part(lean, lines);
+            let before = part.volume(1e-12).unwrap();
+            let edge = edge_at(&part, [lean[0] / 2.0, lean[1] / 2.0, t / 2.0]);
+            blend(&part, kind, &[edge], &[size], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert!(part.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let took = before - part.volume(1e-12).unwrap();
+            assert!(
+                (took - want).abs() < 1e-6 * want,
+                "{what}: {took} vs {want}"
+            );
+        }
+    }
+}
+
 /// #33634: chamfering the three bottom edges of a slot-ended tab whose 45-degree bevel step
 /// (`w = 3`) is narrower than the chamfer size (`d = 8`) must stop at the bevel's far edge
 /// (`x = -63`) rather than extending the bevel plane past it into `x < -63` (which took an
