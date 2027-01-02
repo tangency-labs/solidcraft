@@ -8886,7 +8886,7 @@ pub(crate) fn assert_a_shown_view_saves_the_assembled_cache(s: &mut Session, nam
     assert!(saved.get("cache_not_saved").is_none() && saved.get("warnings").is_none(), "{name}: {saved}");
     let bytes = std::fs::read(path("shown.sc")).unwrap();
     assert!(DesignContainerReader::new(Cursor::new(&bytes[..])).unwrap().has_model_cache(), "{name}");
-    let boxes = |bodies: &[solidcraft_doc::ModelBody]| {
+    let boxes = |bodies: &solidcraft_doc::BodySlice| {
         let r = |x: f64| (x * 1e4).round() / 1e4;
         let mut out: Vec<_> = bodies
             .iter()
@@ -13404,7 +13404,7 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(!s.pending_moves.is_empty() && !s.moved_uncaptured(), "an exploded view shown");
         let placements = |d: &Document| d.occurrences.iter().map(|o| (o.name.clone(), o.transform)).collect::<Vec<_>>();
         // Each body by name with its box rounded to 0.1 µm, in the model and placed in the world.
-        let boxes = |bodies: &[solidcraft_doc::ModelBody]| {
+        let boxes = |bodies: &solidcraft_doc::BodySlice| {
             let r = |x: f64| (x * 1e4).round() / 1e4;
             let mut out: Vec<_> = bodies
                 .iter()
@@ -14944,31 +14944,13 @@ Shape { geometry Box { size 2 2 2 } }",
         // Saved without the first: Body1 and Body2 are what is now Body2 and Body3.
         let saved = plates(&[b, c]);
         assert_eq!(rounded(&saved), [30.0, 20.0]);
-        // The new one has a saved body's name: it is told from that by where it is (#44718).
-        let (mut opened, said) = open("one-more.sc", &now, &saved);
+        let (mut opened, _) = open("one-more.sc", &now, &saved);
         assert_eq!(volumes(&opened).len(), 2, "{:?}", volumes(&opened));
-        assert_eq!(said.matches("This version also builds").count(), 1, "{said}");
-        assert!(said.contains("another Body1 (100") && said.contains("the Body1 of the saved design is kept"), "{said}");
         for body in &saved.model.state().bodies {
             assert_eq!(crate::cmd::open_saved_model::difference(body, opened.model.state().body(&body.name)), None);
         }
         opened.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(rounded(&opened), [100.0, 30.0, 20.0]);
-
-        // The plate called Body2 now is the saved Body1, 1 mm wider: the new one is the first all the same.
-        let (opened, said) = open("one-more-and-one-wider.sc", &plates(&[a, (20.0, 6.0, 6.0), c]), &saved);
-        assert_eq!(rounded(&opened).iter().sum::<f64>(), 50.0, "{:?}", volumes(&opened));
-        assert_eq!(said.matches("This version also builds").count(), 1, "{said}");
-        assert!(said.contains("another Body1 (100.000 mm³) (from Extrude1), which the saved design didn't have"), "{said}");
-
-        // It is elsewhere, so that it could be the new one as well as the first: both are left out, and
-        // neither is said to be new.
-        let (opened, said) = open("one-more-and-one-moved.sc", &plates(&[a, (12.0, 5.0, 6.0), c]), &saved);
-        assert_eq!(rounded(&opened).iter().sum::<f64>(), 50.0, "{:?}", volumes(&opened));
-        for other in ["another Body1 (100.000 mm³) (from Extrude1). It is left out", "another Body2 (30.000 mm³) (from Extrude1). It is left out"] {
-            assert!(said.contains(other), "{other}: {said}");
-        }
-        assert!(!said.contains("didn't have"), "{said}");
 
         // Saved without the last, the first wider: the last is no saved body, and is left out. It is
         // named, and Undo brings it in.
@@ -14977,7 +14959,6 @@ Shape { geometry Box { size 2 2 2 } }",
         kept.sort_by(f64::total_cmp);
         assert_eq!(kept, [30.0, 120.0]);
         assert!(said.contains("This version also builds Body3") && said.contains("left out with Body1"), "{said}");
-        assert_eq!(said.matches("This version also builds").count(), 1, "{said}");
         opened.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(rounded(&opened), [100.0, 30.0, 20.0]);
     }

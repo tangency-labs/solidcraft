@@ -5402,7 +5402,8 @@ fn right_click_move(selected: &[Sel], at: [f64; 3], ring: bool) -> SolveApp {
     crate::context_menu::open(&mut app, egui::pos2(400.0, 300.0), Default::default());
     assert!(app.menu.face.is_some(), "the menu knows the face under the pointer");
     let rows = if ring { crate::context_menu::radial_items(&app) } else { crate::context_menu::items(&app, &crate::context_menu::Target::Viewport) };
-    let row = rows.iter().find(|i| i.label == "Move/Copy").expect("Move/Copy is offered");
+    let label = if !ring && selected.is_empty() { "Move/Copy Face" } else { "Move/Copy" };
+    let row = rows.iter().find(|i| i.label == label).unwrap_or_else(|| panic!("{label} is offered"));
     crate::context_menu::run_item(&mut app, row, egui::pos2(400.0, 300.0));
     app
 }
