@@ -1079,14 +1079,14 @@ mod tests {
                 assert!((got - area).abs() < 1e-3, "{when}: {body} {got} mm² for {area}");
             }
         };
-        let saved = [("P", 2, 997.925_827), ("B", 2, 3301.556_450)];
+        let saved = [("P", 2, 997.925_827), ("B", 2, 3_301.556_450)];
         let mut s = opened("match-uneven-edges-flat-0.80.0.sc");
         holds(&mut s, "opened", saved);
         holds(&mut from_nothing(&s), "built from nothing", saved);
         for name in ["Match P", "Match B"] {
             press_ok(&mut s, name, "g2");
         }
-        let edited = [("P", 3, 1009.257_381), ("B", 3, 2962.788_640)];
+        let edited = [("P", 3, 1_009.257_381), ("B", 3, 2_962.788_640)];
         holds(&mut s, "made G2", edited);
         holds(&mut from_nothing(&s), "made G2, built from nothing", edited);
         for _ in 0..2 {
