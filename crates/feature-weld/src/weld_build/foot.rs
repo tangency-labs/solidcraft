@@ -26,14 +26,14 @@
 
 use cad_geom::bezier::SpaceBezier;
 use cad_geom::ring_section::{
-    Bend, Corner, Course, FreeEnd, Piece, Place, RingFace, Section, Shape, Side, Toes, Way, between, curves, one_sided, outline as section_outline,
-    placed, room_inside, section, skin_between, stays_clear, stays_out,
+    Bend, Corner, CornerFace, Course, FreeEnd, Piece, Place, RingFace, Section, Shape, Side, Toes, Way, between, curves, one_sided,
+    outline as section_outline, placed, room_inside, section, skin_between, stays_clear, stays_out,
 };
 use solidcraft_geom::PlaneGeom as _;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{
-    Body, BoolOp, EdgeCurveKind, EdgeSpec, FaceSpec, FaceSurface, PointClass, SurfSpec, boolean, half_space, profiles, sew_touching_traced, union_all,
+    Body, BoolOp, EdgeCurveKind, EdgeSpec, FaceSpec, FaceSurface, PointClass, SurfSpec, boolean, half_space, profiles, sew_touching_traced,
 };
 use solidcraft_weld_curved::{ROOT_STRIPS, slack};
 
@@ -598,12 +598,12 @@ fn ended(bead: &Body, foot: &Foot, plan: &Plan, ends: [End; 2]) -> Option<(Body,
             let (middle, place, short) = free.round()?;
             // (what else of the bead lies past that place, along another side of the foot, stays)
             let past = half(&whole, middle, free.out)?.lumps().ok()?;
-            let (own, others): (Vec<Body>, Vec<Body>) = past.into_iter().partition(|one| distance_within(one, free.root, TOUCH) <= TOUCH);
+            let own: Vec<Body> = past.into_iter().filter(|one| distance_within(one, free.root, TOUCH) <= TOUCH).collect();
             let [own] = &own[..] else { return None };
-            let mut pieces = others;
-            pieces.push(boolean(own, &profiles::ball([0.0; 3], 1.0, Some(&place)).ok()?, BoolOp::Intersect).ok()??);
-            pieces.push(half(&whole, middle, vscale(free.out, -1.0))?);
-            whole = union_all(&pieces.iter().collect::<Vec<_>>()).ok()?;
+            // (cut off the whole bead: laid together again from its pieces, one with a leaning corner's smooth face is refused)
+            if let Some(off) = boolean(own, &profiles::ball([0.0; 3], 1.0, Some(&place)).ok()?, BoolOp::Cut).ok()? {
+                whole = boolean(&whole, &off, BoolOp::Cut).ok()??;
+            }
             short
         };
         shorter |= short;
@@ -766,6 +766,12 @@ fn near(a: P3, b: P3) -> bool {
     dot(vsub(a, b), vsub(a, b)) < 1e-6
 }
 
+/// Whether `a` and `b` are one point that two faces share, but for rounding: two sides of a foot that leans 1 degree end less than a
+/// thousandth apart on its edge, which [`near`] takes for one.
+fn same(a: P3, b: P3) -> bool {
+    dot(vsub(a, b), vsub(a, b)) < 1e-18
+}
+
 /// An edge of a foot lying on a floor: the standing part, the floor's normal, the side face the edge
 /// meets and its points.
 struct FootEdge {
@@ -923,6 +929,8 @@ fn every(s: &WeldSettings, parts: &[(&str, &Body)], feet: &[Foot], ask: &dyn Fn(
             (bent.bead, bent.clear)
         } else {
             strips |= ask(share).run_out.is_some();
+            let throats = plan.corners.iter().flatten().filter_map(Corner::face).map(|face| face.throats);
+            under[0] = furthest(under[0].into_iter().chain(throats.filter(|[asked, built]| built < asked)), SHOWN);
             (sewn(foot, &plan, &ask(share))?, clear_of(foot, &plan, &ask(share)))
         };
         let clear: Vec<bool> = (0..parts.len()).map(|k| clear.contains(&Some(k))).collect();
@@ -1276,6 +1284,10 @@ fn plan(s: &WeldSettings, foot: &Foot, ask: &Ask, depth: f64, under: Option<&Bod
             Side { out: *oq, along: q.along[0], normal: q.normals[0], section: sq },
         ];
         let c = Corner::new(at, m, sides, depth, mitred, shape.is_straight())?;
+        // (round an upright edge the skin turns with no crease as it is, and a rounded side has no one way up to the edge)
+        let edge = vsub(c.low, c.root);
+        let leans = dot(edge, edge) > dot(edge, m) * dot(edge, m) * (1.0 + 1e-12);
+        let c = if leans && shape.is_straight() && p.bend.is_none() && q.bend.is_none() { c.smoothed(m, sides) } else { c };
         // a rounded side leaning into a sharp corner has no straight toe line for its tip
         if (p.bend.is_some() || q.bend.is_some()) && !c.level {
             return None;
@@ -1494,6 +1506,27 @@ fn outline(points: &[P3]) -> Skin {
     Skin::Flat(points.iter().zip(points.iter().cycle().skip(1)).map(|(a, b)| line(*a, *b)).collect())
 }
 
+/// The outline through `points`, along those of `curves` that go from one to the next, and straight elsewhere: two faces that share such a
+/// curve have the very same edge there.
+fn outline_along(points: &[P3], curves: &[SpaceBezier]) -> Skin {
+    let edge = |(a, b): (&P3, &P3)| {
+        let from_to = |curve: &SpaceBezier| same(arr(curve.start()), *a) && same(arr(curve.end()), *b);
+        let back = || curves.iter().map(SpaceBezier::reversed).find(&from_to);
+        curves.iter().copied().find(&from_to).or_else(back).map_or_else(|| line(*a, *b), |curve| EdgeSpec::Rational(Box::new(curve)))
+    };
+    Skin::Flat(points.iter().zip(points.iter().cycle().skip(1)).map(edge).collect())
+}
+
+/// A face of a ring's smooth skin.
+fn ring_skin(face: RingFace) -> Skin {
+    let edge = |s: &SpaceBezier| if s.degree() == 1 { line(arr(s.start()), arr(s.end())) } else { EdgeSpec::Rational(Box::new(*s)) };
+    let edges: Vec<EdgeSpec> = face.edges.iter().map(edge).collect();
+    match face.rows {
+        Some(rows) => Skin::Patch(rows, edges),
+        None => Skin::Flat(edges),
+    }
+}
+
 /// An edge's start, middle and end.
 fn three(e: &EdgeSpec) -> [P3; 3] {
     match e {
@@ -1571,7 +1604,9 @@ fn faces(foot: &Foot, plan: &Plan, ask: &Ask) -> Option<Vec<Skin>> {
                 // the wall, up to where the toe line starts and ends on it
                 let up_to = |e: &RunEnd, last: P3| e.over.last().copied().unwrap_or(last);
                 let wall = [Some(a.root), Some(b.root), b.wall, Some(up_to(b, tops.1)), Some(up_to(a, tops.0)), a.wall];
-                skin.push(outline(&wall.into_iter().flatten().collect::<Vec<P3>>()));
+                let corners = [(i + foot.runs.len() - 1) % foot.runs.len(), i].map(|k| plan.corners[k].as_ref().and_then(Corner::face));
+                let climbs: Vec<SpaceBezier> = corners.into_iter().flatten().filter_map(CornerFace::climb).collect();
+                skin.push(outline_along(&wall.into_iter().flatten().collect::<Vec<P3>>(), &climbs));
             }
             if plan.straight {
                 let there = b.nodes.iter().chain(&b.over);
@@ -1592,7 +1627,10 @@ fn faces(foot: &Foot, plan: &Plan, ask: &Ask) -> Option<Vec<Skin>> {
             }
         }
         if let Some(c) = plan.corners[i].as_ref().filter(|c| c.is_round()) {
-            round(c, &mut skin)?;
+            match c.face() {
+                Some(face) => skin.extend(face.faces()?.map(ring_skin)),
+                None => round(c, &mut skin)?,
+            }
         }
     }
     if foot.open {
@@ -1605,8 +1643,8 @@ fn faces(foot: &Foot, plan: &Plan, ask: &Ask) -> Option<Vec<Skin>> {
     Some(skin)
 }
 
-/// The skin's faces round the sharp corner `c`: its floor, its strips in columns, and the flat
-/// pieces up to the tip.
+/// The skin's faces round the sharp corner `c` that has no smooth one: its floor, its strips in columns, and
+/// the flat pieces up to the tip.
 fn round(c: &Corner, skin: &mut Vec<Skin>) -> Option<()> {
     let rails = curves(|s| c.points(s), 0.0, 1.0, SHARP_PIECES)?;
     // the last rail's points before the tip, joined straight: the pieces above them are flat
@@ -1831,14 +1869,7 @@ fn bent(foot: &Foot, plan: &Plan, ask: &Ask) -> Option<Bent> {
     if !on_faces(foot.post.1, &on_walls) || !on_faces(foot.floor.1, &on_floor) {
         return None;
     }
-    let edge = |s: &SpaceBezier| if s.degree() == 1 { line(arr(s.start()), arr(s.end())) } else { EdgeSpec::Rational(Box::new(*s)) };
-    let skin = skin.into_iter().map(|face| {
-        let edges: Vec<EdgeSpec> = face.edges.iter().map(edge).collect();
-        match face.rows {
-            Some(rows) => Skin::Patch(rows, edges),
-            None => Skin::Flat(edges),
-        }
-    });
+    let skin = skin.into_iter().map(ring_skin);
     Some(Bent {
         bead: laid(foot, skin.collect(), 0.0).ok()?,
         clear: proved_clear(foot, &cells, slack_of(ask.size), false),
@@ -1855,12 +1886,21 @@ fn sewn(foot: &Foot, plan: &Plan, ask: &Ask) -> Result<Body> {
 /// The closed skin `skin` round `foot`, its first face on the floor, as one body; cut to the floor's part
 /// where it runs on `depth` under it.
 fn laid(foot: &Foot, skin: Vec<Skin>, depth: f64) -> Result<Body> {
+    let mut bead = closed(skin, foot.m)?;
+    if depth > 0.0 {
+        bead = solidcraft_kernel::boolean(&bead, foot.floor.1, BoolOp::Cut)?.ok_or(APART)?;
+    }
+    if bead.lumps()?.len() == 1 { Ok(bead) } else { Err(APART) }
+}
+
+/// The closed skin `skin` as a body, its first face on a floor of normal `m`.
+fn closed(skin: Vec<Skin>, m: P3) -> Result<Body> {
     let edges: Vec<Vec<EdgeSpec>> = skin.iter().map(Skin::edges).collect();
     let loops: Vec<Vec<[P3; 3]>> = edges.iter().map(|e| e.iter().map(three).collect()).collect();
     let mut over = one_sided(&loops).ok_or(APART)?;
     // the first face, on the floor, looks down
     let look = |points: &[[P3; 3]]| points.iter().fold([0.0; 3], |sum, [a, _, b]| vadd(sum, cross(vsub(*a, points[0][0]), vsub(*b, points[0][0]))));
-    if loops.first().is_none_or(|l| l.is_empty() || dot(look(l), foot.m) > 0.0) {
+    if loops.first().is_none_or(|l| l.is_empty() || dot(look(l), m) > 0.0) {
         over.iter_mut().for_each(|o| *o = !*o);
     }
     let specs: Vec<FaceSpec> = skin
@@ -1882,11 +1922,7 @@ fn laid(foot: &Foot, skin: Vec<Skin>, depth: f64) -> Result<Body> {
             FaceSpec { loops: vec![turned], surface, probe }
         })
         .collect();
-    let mut bead = sew_touching_traced(&specs)?.0;
-    if depth > 0.0 {
-        bead = solidcraft_kernel::boolean(&bead, foot.floor.1, BoolOp::Cut)?.ok_or(APART)?;
-    }
-    if bead.lumps()?.len() == 1 { Ok(bead) } else { Err(APART) }
+    Ok(sew_touching_traced(&specs)?.0)
 }
 
 /// The root all the way round `foot`, from the start of the side picked and back to it (an open one's

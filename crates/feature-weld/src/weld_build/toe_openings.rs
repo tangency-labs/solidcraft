@@ -274,6 +274,15 @@ pub(super) fn at_end(bead: &Body, faces: &[u32], skin: &Skin, at: [f64; 2]) -> b
     })
 }
 
+/// Whether the bead goes on past the end of `skin` at the place `at` there, on its edge between `faces`: the face beyond looks back at the skin.
+/// So it does round the corner of a wall that leans, where the bead's one face climbs the corner's edge from the one side's height to the
+/// other's (W244). At a toe along a plate's end the bead's face goes back over the plate, and looks away from it.
+pub(super) fn past_end(bead: &Body, faces: &[u32], skin: &Skin, at: [f64; 2]) -> bool {
+    let (p, n) = (skin.at(at), skin.off(at));
+    let mut beyond = faces.iter().map(|&f| f as usize).filter(|&f| !self::skin(bead, f).is_some_and(|own| alike(&own, skin)));
+    beyond.any(|f| bead.face_normal_at(f, p.into()).ok().flatten().is_some_and(|m| dot(arr(m), n) < -SQUARE))
+}
+
 /// Whether the bead goes on through `skin` beside the place `at` on one of its edges, from which it lies `inward`: a seam
 /// between two sides of a bead round a corner, in line with the next wall but past its end, is no toe. A root `deep`
 /// into the part is not taken for that. `open`: how far in a part is there again; the bead is then looked for half way

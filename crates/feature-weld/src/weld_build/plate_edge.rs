@@ -550,8 +550,8 @@ fn ends_short(bead: &Body, plate: &Body, own: &[OnceLock<Vec<Side>>], bodies: &[
         let along = on.iter().filter(|(_, line)| line.iter().all(|&at| ended(at)) && track::length(line) > 2.0 * TOUCH);
         let short = along.filter_map(|(faces, line)| {
             let (at, way) = track::along(line, 0.5 * track::length(line))?;
-            // (a square end flush with the plate's side is no toe: a weld shorter than its leg is not told)
-            if toe_openings::at_end(bead, faces, &skin, at) {
+            // (a square end flush with the plate's side is no toe: a weld shorter than its leg is not told; nor is a leaning foot's corner)
+            if toe_openings::at_end(bead, faces, &skin, at) || toe_openings::past_end(bead, faces, &skin, at) {
                 return None;
             }
             let (inward, long) = toe_openings::laid(bead, &skin, at, way)?;
