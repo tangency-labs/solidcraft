@@ -8925,6 +8925,349 @@ fn a_view_with_thread_symbols_takes_the_rows_chamfer_depth() {
     assert!((volume - want).abs() < 1e-2, "{volume} for {want}");
 }
 
+/// The shaft of [`a_view_draws_a_modelled_shaft_thread_as_a_symbol`], whose cut M8 is called T in a timeline
+/// folder Threads, with the parameter Plain, 0.
+fn threaded_shaft() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "Plain", "expression": "0", "unit": ""}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "body_name": "Shaft"}));
+    let thread = json!({
+        "name": "T", "face": [4, 0, 10], "designation": "M8", "length": 10, "from": [4, 0, 20], "modeled": true, "clearance": 0.1, "ease_out": 1.5
+    });
+    run(&mut s, "solid.thread", thread);
+    run(&mut s, "timeline.group", json!({"name": "Threads", "features": ["T"]}));
+    s
+}
+
+/// `s` with what `config.configure` takes as `targets` configured, and two rows: Threaded, with `column` at
+/// `threaded`, and Blank, with it at `blank`.
+fn threaded_and_blank(mut s: Session, targets: Value, column: &str, [threaded, blank]: [Value; 2]) -> Session {
+    run(&mut s, "config.configure", targets);
+    for (name, value) in [("Threaded", threaded), ("Blank", blank)] {
+        run(&mut s, "config.row", json!({"name": name, "values": {column: value}}));
+    }
+    s
+}
+
+/// Whether view `view` draws from another copy with thread symbols than without ([`ViewSessions::choice`]).
+fn symbols_count(s: &Session, view: u64) -> bool {
+    let mut resolved = s.drawing("test").unwrap().resolve_view(view).unwrap();
+    let sessions = ViewSessions::new(s);
+    let [with, without] = [true, false].map(|symbols| {
+        resolved.thread_symbols.value = symbols;
+        sessions.choice(&resolved)
+    });
+    with != without
+}
+
+/// #46919: a view with thread symbols draws those of the configuration it shows, whichever is active. Threaded
+/// has the shaft's two root lines and its limit line, its outline from the exact shape, also while the active
+/// Blank suppresses the thread: by a column of the thread or of its timeline folder, or by a rule of the table.
+/// Blank has none, and by a column it draws from the copy a view without the symbols draws from.
+#[test]
+fn a_view_draws_thread_symbols_by_the_configuration_it_shows() {
+    for by in ["a column of the thread", "a column of its folder", "a rule"] {
+        let s = threaded_shaft();
+        let mut s = match by {
+            "a column of the thread" => threaded_and_blank(s, json!({"features": ["T"]}), "suppress:T", [json!(false), json!(true)]),
+            "a column of its folder" => {
+                threaded_and_blank(s, json!({"folders": ["Threads"]}), "suppress_folder:Threads", [json!(false), json!(true)])
+            }
+            _ => {
+                let mut s = threaded_and_blank(s, json!({"params": ["Plain"]}), "Plain", [json!("0"), json!("1")]);
+                let rule = json!({"id": "plain", "name": "No thread when plain",
+                    "condition": {"type": "parameter", "parameter": "Plain", "operator": "eq", "expression": "1"},
+                    "effect": {"type": "drive_suppression", "feature": "T", "value": true}});
+                run(&mut s, "config.rule", json!({ "rule": rule }));
+                s
+            }
+        };
+        run(&mut s, "config.activate", json!({"row": "Blank"}));
+        assert!(!s.doc.has_modelled_threads(), "{by}: Blank has no thread");
+        let (mut s, [front, ..]) = three_views_of(s);
+        for active in ["Blank", "Threaded"] {
+            in_the_model(&mut s, "config.activate", json!({"row": active}));
+            for (shows, lines) in [("Threaded", 3), ("Blank", 0)] {
+                edit_view(&mut s, front, json!({"configuration": shows, "thread_symbols": true}));
+                let (threads, exact) = drawn_threads(&s, front);
+                assert_eq!((threads.len(), exact), (lines, 1), "{by}, {active} active, {shows} shown: {threads:?}");
+                if by != "a rule" {
+                    assert_eq!(symbols_count(&s, front), lines > 0, "{by}, {active} active, {shows} shown");
+                }
+            }
+        }
+    }
+}
+
+/// #46919: the same where a motion study's step switches the configuration: from the active Blank to Threaded at
+/// step 5, and from the Threaded a view shows to Blank. A view of the design as it is, in Blank, draws from the
+/// design itself, and a thread suppressed by hand, which no row names, has no symbol in any row.
+#[test]
+fn thread_symbols_count_by_the_configuration_a_motion_study_switches_to() {
+    let mut s = threaded_and_blank(threaded_shaft(), json!({"features": ["T"]}), "suppress:T", [json!(false), json!(true)]);
+    run(&mut s, "motion.study", json!({"name": "Cut", "steps": 10, "configs": [{"step": 5, "config": "Threaded"}]}));
+    run(&mut s, "motion.study", json!({"name": "Strip", "steps": 10, "configs": [{"step": 0, "config": "Blank"}]}));
+    run(&mut s, "config.activate", json!({"row": "Blank"}));
+    let (mut s, [front, ..]) = three_views_of(s);
+    edit_view(&mut s, front, json!({"thread_symbols": true}));
+    let resolved = s.drawing("test").unwrap().resolve_view(front).unwrap();
+    assert!(ViewSessions::new(&s).choice(&resolved).is_placed(), "the design as it is has no thread");
+    for (shows, study, step, lines) in [("active", "Cut", 4, 0), ("active", "Cut", 5, 3), ("Threaded", "Strip", 0, 0)] {
+        edit_view(&mut s, front, json!({"configuration": shows, "pose": {"study": study, "step": step}}));
+        let (threads, _) = drawn_threads(&s, front);
+        assert_eq!((threads.len(), symbols_count(&s, front)), (lines, lines > 0), "{shows}, step {step} of {study}: {threads:?}");
+    }
+
+    let mut s = threaded_and_blank(threaded_shaft(), json!({"params": ["Plain"]}), "Plain", [json!("0"), json!("1")]);
+    run(&mut s, "timeline.suppress", json!({"feature": "T", "suppressed": true}));
+    let (mut s, [front, ..]) = three_views_of(s);
+    edit_view(&mut s, front, json!({"configuration": "Threaded"}));
+    assert!(!symbols_count(&s, front), "no row gives the thread back");
+}
+
+/// The volumes of the shaft a view draws and of the shaft its overlay draws. The shaft, 20 mm long and 8 mm
+/// across, is a component beside a plate, and half of it has a cut M8, T, which the configuration Blank
+/// suppresses. Motion study Up slides it up, in the configuration Threaded from step 5. With `active` active, the
+/// view shows `shows` with thread symbols, and step 10 of Up as its overlay, whose only part is the shaft.
+fn shafts_with_an_overlay(active: &str, shows: &str) -> [f64; 2] {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 2, "body_name": "Plate"}));
+    run(&mut s, "component.create", json!({"name": "Rod", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "base": [60, 10, 0], "body_name": "Shaft", "operation": "new"}));
+    let thread = json!({"name": "T", "face": [64, 10, 10], "designation": "M8", "length": 10, "from": [64, 10, 20], "modeled": true});
+    run(&mut s, "solid.thread", thread);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let at = json!({"occurrence": 0, "point": [60, 10, 0], "z": [0, 0, 1]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "name": "Lift", "a": 0, "b": "Rod", "at": at}));
+    let mut s = threaded_and_blank(s, json!({"features": ["T"]}), "suppress:T", [json!(false), json!(true)]);
+    let keys = json!([{"joint": "Lift", "points": [[0, 0], [10, 30]]}]);
+    run(&mut s, "motion.study", json!({"name": "Up", "steps": 10, "keys": keys, "configs": [{"step": 5, "config": "Threaded"}]}));
+    run(&mut s, "config.activate", json!({"row": active}));
+    let (mut s, [front, ..]) = three_views_of(s);
+    edit_view(&mut s, front, json!({"configuration": shows, "thread_symbols": true, "overlays": [{"study": "Up", "step": 10}]}));
+
+    let view = crate::drawing_view::drawn_view(&s, s.drawing("test").unwrap(), front).unwrap();
+    let mut sessions = ViewSessions::new(&s);
+    let own = crate::drawing_view::shown_by(&mut sessions, &view).unwrap();
+    let drawn = crate::drawing_view::overlays(&mut sessions, &view, &own);
+    let [(choice, Ok(moved))] = drawn.as_slice() else { panic!("one overlay that can be drawn") };
+    assert_eq!(moved.bodies.len(), 1, "the shaft alone moves");
+    let shaft = |from: &Session| from.model.state().bodies.iter().find(|b| b.name == "Shaft").unwrap().body.volume_at(1e-3).unwrap();
+    let lifted = sessions.drawing(choice).unwrap().0;
+    assert!(lifted.doc.has_modelled_threads(), "the overlay's step is in Threaded");
+    let lifted = shaft(lifted);
+    [shaft(sessions.of(&view).unwrap()), lifted]
+}
+
+/// #46919: an overlay whose motion study switches to a configuration with the thread has it as a symbol, as its
+/// view is set to, also over a view of a configuration that has none: its shaft is the bare 8 mm one.
+#[test]
+fn an_overlay_keeps_thread_symbols_over_a_view_of_a_configuration_without_the_thread() {
+    let bare = std::f64::consts::PI * 16.0 * 20.0;
+    let volumes = shafts_with_an_overlay("Threaded", "Blank");
+    assert!(volumes.iter().all(|volume| (volume - bare).abs() < 1e-3), "{volumes:?} for {bare}");
+}
+
+/// #46919: so it has while the active configuration, which the view shows, suppresses the thread.
+#[test]
+fn an_overlay_draws_symbols_for_a_thread_the_active_configuration_suppresses() {
+    let bare = std::f64::consts::PI * 16.0 * 20.0;
+    let volumes = shafts_with_an_overlay("Blank", "active");
+    assert!(volumes.iter().all(|volume| (volume - bare).abs() < 1e-3), "{volumes:?} for {bare}");
+}
+
+/// A plate and, beside it in the component Rod, the 8 mm shaft Shaft, `long` mm long.
+fn shaft_beside_a_plate(long: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 2, "body_name": "Plate"}));
+    run(&mut s, "component.create", json!({"name": "Rod", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": long, "base": [60, 10, 0], "body_name": "Shaft", "operation": "new"}));
+    s
+}
+
+/// [`shaft_beside_a_plate`], 20 mm long, with a cut M8, T, along the 6 mm at the shaft's top end. With `other`, a
+/// second part has a cut thread too.
+fn threaded_shaft_beside_a_plate(other: bool) -> Session {
+    let mut s = shaft_beside_a_plate(20.0);
+    let thread = json!({"name": "T", "face": [64, 10, 10], "designation": "M8", "length": 6, "from": [64, 10, 20], "modeled": true});
+    run(&mut s, "solid.thread", thread);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    if other {
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 5, "base": [30, 40, 0], "body_name": "Other", "operation": "new"}));
+        let thread = json!({"name": "U", "face": [33, 40, 2], "designation": "M6", "length": 2, "from": [33, 40, 5], "modeled": true});
+        run(&mut s, "solid.thread", thread);
+    }
+    s
+}
+
+/// [`threaded_shaft_beside_a_plate`], whose shaft slider Lift holds by the groove of T. The configuration Threaded
+/// has T and Lift. Blank, the active one, suppresses T, and Lift too where `suppressed`, else Lift is in error
+/// there. Motion study Slide slides the shaft 3 mm towards the plate by step 10, in Threaded from step 5. And its
+/// front view, which is set to thread symbols.
+fn shaft_held_by_its_groove(suppressed: bool, other: bool) -> (Session, u64) {
+    let mut s = threaded_shaft_beside_a_plate(other);
+    let groove = json!({"occurrence": "Rod", "face": [60, 13.7404, 13.9027]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "name": "Lift", "a": 0, "b": "Rod", "at": groove}));
+    run(&mut s, "config.configure", if suppressed { json!({"features": ["T"], "joints": ["Lift"]}) } else { json!({"features": ["T"]}) });
+    for (name, blank) in [("Threaded", false), ("Blank", true)] {
+        let with_joint = json!({"suppress:T": blank, "suppress_joint:Lift": blank});
+        let values = if suppressed { with_joint } else { json!({"suppress:T": blank}) };
+        run(&mut s, "config.row", json!({"name": name, "values": values}));
+    }
+    let keys = json!([{"joint": "Lift", "points": [[0, 0], [10, 3]]}]);
+    run(&mut s, "motion.study", json!({"name": "Slide", "steps": 10, "keys": keys, "configs": [{"step": 5, "config": "Threaded"}]}));
+    run(&mut s, "config.activate", json!({"row": "Blank"}));
+    let (mut s, [front, ..]) = three_views_of(s);
+    edit_view(&mut s, front, json!({"thread_symbols": true}));
+    (s, front)
+}
+
+/// What a view of [`shaft_held_by_its_groove`] is set to for each way it shows Threaded, and how far each slides
+/// the shaft: the configuration, the same with Lift at 3, a step of Slide, and an overlay of that step.
+fn views_of_the_held_shaft() -> [(&'static str, Value, f64); 4] {
+    let step = json!({"study": "Slide", "step": 10});
+    let lifted = json!([{"joint": "Lift", "values": [3]}]);
+    [
+        ("the configuration", json!({"configuration": "Threaded"}), 0.0),
+        ("with a position", json!({"pose": lifted}), 3.0),
+        ("a step", json!({"configuration": "active", "pose": step}), 3.0),
+        ("an overlay", json!({"pose": "designed", "overlays": [step]}), 3.0),
+    ]
+}
+
+/// Where the design of `s` has the shaft of [`shaft_beside_a_plate`], from where it was made.
+fn shaft_at(s: &Session) -> Vec3 {
+    let [x, y, z, _] = s.doc.occurrences.first().unwrap().transform[3];
+    Vec3::new(x, y, z)
+}
+
+/// Where `view` draws the shaft of [`shaft_beside_a_plate`], as [`shaft_at`] says it, the shaft's volume there, and
+/// how often its thread is listed as a symbol: in the view's overlay, where it has one.
+fn drawn_shaft(s: &Session, view: u64) -> (Vec3, f64, usize) {
+    let view = crate::drawing_view::drawn_view(s, s.drawing("test").unwrap(), view).unwrap();
+    let mut sessions = ViewSessions::new(s);
+    let own = crate::drawing_view::shown_by(&mut sessions, &view).unwrap();
+    let drawn = crate::drawing_view::overlays(&mut sessions, &view, &own);
+    let choice = match drawn.first() {
+        Some((choice, set)) => {
+            assert!(set.as_ref().is_ok_and(|moved| moved.bodies.len() == 1), "the overlay draws the shaft alone");
+            choice.clone()
+        }
+        None => sessions.choice(&view),
+    };
+    let from = sessions.drawing(&choice).unwrap().0;
+    let state = from.model.state();
+    let volume = state.body("Shaft").unwrap().body.volume_at(1e-3).unwrap();
+    (shaft_at(from), volume, state.threads.iter().filter(|thread| thread.body == "Shaft").count())
+}
+
+/// #46919: with thread symbols, a part is where its cut thread has it though its joint stands on the groove the
+/// symbol stands for. Neither is in the active Blank: its joint is suppressed there, or in error. The view is not
+/// refused, and its shaft doesn't stay behind.
+#[test]
+fn thread_symbols_leave_a_part_where_a_joint_on_the_groove_puts_it() {
+    for suppressed in [true, false] {
+        let (mut s, front) = shaft_held_by_its_groove(suppressed, false);
+        for (what, set, slid) in views_of_the_held_shaft() {
+            edit_view(&mut s, front, set);
+            assert_eq!(scene_entry(&mut s, front), (json!("drawn"), Value::Null), "{what}, Lift suppressed in Blank: {suppressed}");
+            let by = drawn_shaft(&s, front).0.dist(shaft_at(&s));
+            assert!((by - slid).abs() < 1e-6, "{what}, Lift suppressed in Blank: {suppressed}: {by} mm for {slid}");
+        }
+    }
+}
+
+/// #46919: and its thread is drawn as the symbol, once and with no groove: the shaft is the bare 8 mm one. So it
+/// is with Threaded active, and where another part has a cut thread in the active Blank too: such views were
+/// refused, or left the shaft behind.
+#[test]
+fn a_thread_is_a_symbol_though_a_joint_stands_on_its_groove() {
+    let bare = std::f64::consts::PI * 16.0 * 20.0;
+    let blank = [(true, false), (false, false), (true, true), (false, true)].map(|(suppressed, other)| ("Blank", suppressed, other));
+    for (active, suppressed, other) in blank.into_iter().chain([("Threaded", false, false)]) {
+        let (mut s, front) = shaft_held_by_its_groove(suppressed, other);
+        in_the_model(&mut s, "config.activate", json!({"row": active}));
+        for (what, set, slid) in views_of_the_held_shaft() {
+            edit_view(&mut s, front, set);
+            let what = format!("{what}, {active} active, Lift suppressed in Blank: {suppressed}, another thread: {other}");
+            assert_eq!(scene_entry(&mut s, front), (json!("drawn"), Value::Null), "{what}");
+            let (at, volume, listed) = drawn_shaft(&s, front);
+            let by = at.dist(shaft_at(&s));
+            assert!((by - slid).abs() < 1e-6 && (volume - bare).abs() < 1e-3, "{what}: {by} mm for {slid}, {volume} for {bare}");
+            assert_eq!(listed, 1, "{what}");
+        }
+    }
+}
+
+/// #46919: nor do thread symbols move a part that a rigid joint holds by the end its cut thread runs out of: the
+/// groove moves the middle of that face, by a third of a millimetre, and the symbol put the part there. With
+/// Threaded active, or Blank and a cut thread in another part, a view of the design as it is and one of Threaded
+/// have the shaft where they have it without the symbols.
+#[test]
+fn thread_symbols_leave_a_part_where_a_joint_on_the_threads_end_puts_it() {
+    for (active, other) in [("Threaded", false), ("Blank", true)] {
+        let mut s = threaded_shaft_beside_a_plate(other);
+        let end = json!({"occurrence": "Rod", "face": [60, 10, 20]});
+        run(&mut s, "joint.as_built", json!({"type": "rigid", "name": "Hold", "a": 0, "b": "Rod", "at": end}));
+        let s = threaded_and_blank(s, json!({"features": ["T"]}), "suppress:T", [json!(false), json!(true)]);
+        let (mut s, [front, ..]) = three_views_of(s);
+        in_the_model(&mut s, "config.activate", json!({"row": active}));
+        for shows in ["active", "Threaded"] {
+            let [cut, symbol] = [false, true].map(|symbols| {
+                edit_view(&mut s, front, json!({"configuration": shows, "thread_symbols": symbols}));
+                drawn_shaft(&s, front).0
+            });
+            let off = cut.dist(symbol);
+            assert!(off < 1e-6, "a view of {shows}, {active} active: {off} mm off");
+        }
+    }
+}
+
+/// #46919: a joint on the side of a shaft is in error in the design once a thread is cut all along that side, and
+/// not beside the symbol. A position that drives it moves the shaft in a view with thread symbols, as before.
+#[test]
+fn thread_symbols_move_a_part_by_a_joint_on_the_side_its_thread_is_cut_into() {
+    let mut s = shaft_beside_a_plate(6.0);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let side = json!({"occurrence": "Rod", "face": [64, 10, 3]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "name": "Lift", "a": 0, "b": "Rod", "at": side}));
+    run(&mut s, "component.activate", json!({"component": "Rod"}));
+    run(&mut s, "solid.thread", json!({"name": "T", "face": [64, 10, 3], "designation": "M8", "modeled": true}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (mut s, [front, ..]) = three_views_of(s);
+    edit_view(&mut s, front, json!({"thread_symbols": true, "pose": [{"joint": "Lift", "values": [3]}]}));
+    let (at, _, listed) = drawn_shaft(&s, front);
+    let by = at.dist(shaft_at(&s));
+    assert!((by - 3.0).abs() < 1e-6 && listed == 1, "{by} mm, {listed} symbols");
+}
+
+/// #46919: a motion study's step in Threaded, where a round stands on the groove's edge, is drawn with the symbol
+/// while the active Blank suppresses both, and says what fails without the groove, as a view of Threaded does.
+#[test]
+fn a_step_with_a_round_on_the_groove_is_drawn_with_the_symbol() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "body_name": "Shaft"}));
+    let thread = json!({"name": "T", "face": [4, 0, 10], "designation": "M8", "length": 6, "from": [4, 0, 20], "modeled": true});
+    run(&mut s, "solid.thread", thread);
+    run(&mut s, "solid.fillet", json!({"name": "X", "edges": [[0, 4, 14]], "radius": 0.1}));
+    run(&mut s, "config.configure", json!({"features": ["T", "X"]}));
+    for (name, blank) in [("Threaded", false), ("Blank", true)] {
+        run(&mut s, "config.row", json!({"name": name, "values": {"suppress:T": blank, "suppress:X": blank}}));
+    }
+    run(&mut s, "motion.study", json!({"name": "Cut", "steps": 10, "configs": [{"step": 5, "config": "Threaded"}]}));
+    run(&mut s, "config.activate", json!({"row": "Blank"}));
+    let (mut s, [front, ..]) = three_views_of(s);
+    let says = [
+        (json!({"configuration": "Threaded"}), "its configuration `Threaded`, with its threads as symbols, rebuilds with 1 failing feature"),
+        (json!({"configuration": "active", "pose": {"study": "Cut", "step": 5}}), "with its threads as symbols it rebuilds with 1 failing feature"),
+    ];
+    edit_view(&mut s, front, json!({"thread_symbols": true}));
+    for (set, why) in says {
+        edit_view(&mut s, front, set);
+        assert_eq!(scene_entry(&mut s, front), (json!("drawn"), json!(why)));
+    }
+}
+
 /// A view's list of failing features is that of the copy it draws: the sphere that fails in its
 /// row, and that its motion study's step puts right, is not listed (#30710).
 #[test]

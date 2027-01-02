@@ -1563,8 +1563,11 @@ fn pose_result(s: &Session, sessions: &mut ViewSessions, view: &ResolvedView, ow
 /// Saved view `view`'s overlays as inspect shows them (#13048), where `own` is what the view sets
 /// itself: each as [`pose_result`] shows a position, drawn as the view's own choice in it.
 fn overlays_result(s: &Session, sessions: &mut ViewSessions, view: &ResolvedView, own: Option<Arc<[Pose]>>) -> OverlaysResult {
-    let base = sessions.choice(view);
-    let drawn = view.overlays.value.iter().map(|pose| position_result(s, sessions, &base.with_pose(pose), pose)).collect();
+    let position = |pose: &Pose| {
+        let choice = sessions.choice_in(view, pose);
+        position_result(s, sessions, &choice, pose)
+    };
+    let drawn = view.overlays.value.iter().map(position).collect();
     let show = |overlays: Arc<[Pose]>| Value::Array(overlays.iter().cloned().map(pose_value).collect());
     OverlaysResult { setting: setting(view.overlays.clone(), own, show), drawn }
 }

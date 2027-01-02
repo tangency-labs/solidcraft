@@ -764,11 +764,13 @@ fn other_configuration(s: &Session, sessions: &mut ViewSessions, d: &Drawing, sh
     for (at, sheet) in d.sheets.iter().enumerate().filter(|(_, sheet)| sheets.contains(&sheet.id)) {
         // Each configuration its views show, with what a view of it draws; none where one shows the
         // design's own. A position only moves parts, so its copy is read as it is; a motion study can
-        // change the model itself, so a view of one is read without it.
+        // change the model itself, so a view of one is read without it. Where the design as it is has no
+        // modelled thread, a configuration's are read cut: uncut, they would weigh what the design does (#46919).
         let views = d.views.iter().filter(|view| view.sheet == sheet.id);
         let choices: Option<BTreeMap<u64, Choice>> = views
             .map(|view| {
-                let view = d.resolve_view(view.id).ok()?;
+                let mut view = d.resolve_view(view.id).ok()?;
+                view.thread_symbols.value &= s.doc.has_modelled_threads();
                 let choice = sessions.choice(&view);
                 let choice = if matches!(view.pose.value, Pose::Study(_)) { choice.with_pose(&Pose::Designed) } else { choice };
                 Some((choice.row()?, choice))
