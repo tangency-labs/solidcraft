@@ -396,6 +396,10 @@ impl CurveEval {
     pub(crate) fn derivs(&self, t: f64) -> Option<(Vec3, Vec3)> {
         self.0.derivs(t).map(|(p, d)| (c::record_vec3(p), c::record_vec3(d)))
     }
+    /// The angle between this curve's line at `t` and `other`'s at `at` ([`k::CurveEval::line_angle`]).
+    pub(crate) fn line_angle(&self, t: f64, other: &Self, at: f64) -> Option<f64> {
+        self.0.line_angle(t, &other.0, at)
+    }
 }
 
 /// Where a piece `on` of `curve`, its angle about the axis through `origin` (from unit `x`

@@ -1,0 +1,1 @@
+exchange: end the seam of a closed spline wall that comes to a point where its edge first crosses the start line seen from that point, instead of outside the wall (#43429)

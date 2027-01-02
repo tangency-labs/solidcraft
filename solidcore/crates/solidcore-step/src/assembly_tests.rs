@@ -2730,6 +2730,78 @@ fn every_face_with_one_bound_around_an_open_surface_is_named_in_one_refusal() {
     assert!(named.ends_with("(3 such faces: face #1, face #2, face #3)"), "{named}");
 }
 
+/// A bar 20 mm long whose rounded-square wall (20 mm across, each corner taking 2/3 mm² off) is one
+/// spline that starts along (10, 0, z), with a round blind hole, radius 2 and 6 mm deep, in that
+/// side. Centred at y = 2 or y = -2 the hole only touches the start line, at z = 10; at y = 5 it
+/// is clear of it. The volume is 20 (400 - 8/3) - 24π = 23840/3 - 24π each time, and the wall is
+/// one face with the hole in it.
+#[test]
+fn a_bar_with_a_hole_touching_its_spline_walls_start_line_is_a_valid_body() {
+    let profile = [
+        [10.0, 0.0],
+        [10.0, 6.0],
+        [10.0, 10.0],
+        [6.0, 10.0],
+        [-6.0, 10.0],
+        [-10.0, 10.0],
+        [-10.0, 6.0],
+        [-10.0, -6.0],
+        [-10.0, -10.0],
+        [-6.0, -10.0],
+        [6.0, -10.0],
+        [10.0, -10.0],
+        [10.0, -6.0],
+        [10.0, 0.0],
+    ];
+    let mut knots = vec![0.0; 3];
+    knots.extend((1..12).map(f64::from));
+    knots.extend([12.0; 3]);
+    for centre in [2.0, -2.0, 5.0] {
+        let mut asm = Assembly::new(1e-6, Some(&solidcore_ops::pcurve::KernelTrims));
+        let [bottom, top] = [0.0, 20.0].map(|z| {
+            let v = asm.add_vertex([10.0, 0.0, z]).unwrap();
+            let rim = BCurve::Spline { knots: knots.clone(), points: profile.iter().map(|&[x, y]| [x, y, z]).collect() };
+            asm.add_edge(1, rim, [0.0, 12.0], [v, v]).unwrap()
+        });
+        let across = |x: f64| Frame { origin: [x, centre, 10.0], x_axis: [0.0, 1.0, 0.0], y_axis: [0.0, 0.0, 1.0] };
+        let [floor, mouth] = [4.0, 10.0].map(|x| {
+            let v = asm.add_vertex([x, centre + 2.0, 10.0]).unwrap();
+            asm.add_edge(2, BCurve::Circle { frame: across(x), radius: 2.0 }, [0.0, std::f64::consts::TAU], [v, v]).unwrap()
+        });
+        let along = |(e, forward): (u32, bool)| Bound::Edges(vec![(e, forward)]);
+        let back = |(e, forward): (u32, bool)| Bound::Edges(vec![(e, !forward)]);
+        let wall = BSurface::Spline {
+            u_knots: knots.clone(),
+            v_knots: vec![0.0, 0.0, 20.0, 20.0],
+            points: profile.iter().map(|&[x, y]| vec![[x, y, 0.0], [x, y, 20.0]]).collect(),
+        };
+        let level = |z: f64| BSurface::Plane { origin: [0.0, 0.0, z], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+        let end = BSurface::Plane { origin: [4.0, centre, 10.0], u_axis: [0.0, 1.0, 0.0], v_axis: [0.0, 0.0, 1.0] };
+        let bore = BSurface::Cylinder { frame: across(4.0), radius: 2.0 };
+        let shell = vec![
+            (asm.add_face(1, wall, vec![along(bottom), back(top), back(mouth)], Some(0), true).unwrap(), true),
+            (asm.add_face(2, level(0.0), vec![along(bottom)], Some(0), false).unwrap(), true),
+            (asm.add_face(3, level(20.0), vec![along(top)], Some(0), true).unwrap(), true),
+            (asm.add_face(4, bore, vec![along(floor), back(mouth)], Some(0), false).unwrap(), true),
+            (asm.add_face(5, end, vec![along(floor)], Some(0), true).unwrap(), true),
+        ];
+        let solid = asm.finish(0, "bar".into(), vec![shell], Kind::Solid).unwrap();
+        assert!(!solid.sheet, "hole at y = {centre}");
+        assert_eq!(solid.brep.faces.len(), 5, "hole at y = {centre}");
+        let mut loops: Vec<usize> = solid.brep.faces.iter().map(|f| f.loops.len()).collect();
+        loops.sort_unstable();
+        assert_eq!(loops, [1, 1, 1, 1, 2], "hole at y = {centre}");
+        solidcore_ops::record_check::validate(&solid.brep).unwrap();
+        solidcore_ops::record_check::agreement(&solid.brep).unwrap();
+        let (body, _) = solidcore_ops::Body::from_record(&solid.brep, true).unwrap();
+        let expected = 23840.0 / 3.0 - 24.0 * std::f64::consts::PI;
+        let found = body.volume(1e-9).unwrap();
+        assert!((found - expected).abs() < 1e-6, "hole at y = {centre}: {found}, expected {expected}");
+        let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "hole at y = {centre}: {check:?}");
+    }
+}
+
 /// The rim's winding and height range also come from its whole spline, even though it has no
 /// analytic circle record. Construct it as the exact rational form of the upper circle.
 #[test]

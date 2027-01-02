@@ -1,0 +1,1 @@
+exchange: a closed spline wall whose rim crosses the surface's start line closer to the rim's vertex than that vertex is to the surface begins at the vertex
