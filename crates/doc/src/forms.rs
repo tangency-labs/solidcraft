@@ -3271,6 +3271,7 @@ mod tests {
                 tolerance: "0.05 mm".into(),
                 operation: Operation::NewBody,
                 targets: Vec::new(),
+                target_features: Vec::new(),
             };
             let id = document.add_feature(kind, None).unwrap();
             let reopened = Document::from_json(&document.to_json()).unwrap();
@@ -3373,7 +3374,13 @@ mod tests {
     }
 
     fn form_feature(definition: &Definition, operation: crate::Operation) -> crate::FeatureKind {
-        crate::FeatureKind::Form { definition: Box::new(definition.clone()), tolerance: "0.05 mm".into(), operation, targets: Vec::new() }
+        crate::FeatureKind::Form {
+            definition: Box::new(definition.clone()),
+            tolerance: "0.05 mm".into(),
+            operation,
+            targets: Vec::new(),
+            target_features: Vec::new(),
+        }
     }
 
     /// Every way to the body takes the second fit, and says its tolerance and deviation: the live
@@ -3725,6 +3732,7 @@ mod tests {
                     tolerance: "0.05 mm".into(),
                     operation: Operation::NewBody,
                     targets: Vec::new(),
+                    target_features: Vec::new(),
                 },
                 None,
             )
@@ -3792,6 +3800,7 @@ mod tests {
             tolerance: "0.05 mm".into(),
             operation: Operation::NewBody,
             targets: Vec::new(),
+            target_features: Vec::new(),
         }
     }
 
@@ -4083,6 +4092,7 @@ mod tests {
                     tolerance: "0.05 mm".into(),
                     operation: crate::Operation::NewBody,
                     targets: Vec::new(),
+                    target_features: Vec::new(),
                 },
                 None,
             )
@@ -4151,6 +4161,7 @@ mod tests {
                     tolerance: "0.05 mm".into(),
                     operation: crate::Operation::NewBody,
                     targets: Vec::new(),
+                    target_features: Vec::new(),
                 },
                 None,
             )
@@ -4230,6 +4241,7 @@ mod tests {
                     tolerance: "0.05 mm".into(),
                     operation: crate::Operation::NewBody,
                     targets: Vec::new(),
+                    target_features: Vec::new(),
                 },
                 None,
             )
@@ -4476,6 +4488,7 @@ mod tests {
                     tolerance: "0.05 mm".into(),
                     operation: crate::Operation::NewBody,
                     targets: Vec::new(),
+                    target_features: Vec::new(),
                 },
                 None,
             )

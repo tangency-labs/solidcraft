@@ -13704,10 +13704,17 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             }
             read_mapped_sketch(&mut reads, sid.0);
         }
-        FeatureKind::FrameCope { member, tools, .. } => {
+        FeatureKind::FrameCope { member, tools, tool_features, .. } => {
             reads.placed_body(st, member);
             for tool in tools {
                 reads.placed_body(st, tool);
+            }
+            if let Some(st) = st {
+                for id in tool_features {
+                    for name in st.feature_body_names(id.0) {
+                        reads.placed_body(Some(st), name);
+                    }
+                }
             }
         }
         // Tab and slot refuses a plate with a body offset at evaluation, so each plate's offset
@@ -29238,17 +29245,25 @@ fn form_tool(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &M
 
 /// Puts the Form's body into the model: a body of its own, or combined with its targets.
 fn place_form(doc: &Document, f: &Feature, st: &mut ModelState, form: PreparedForm, warning: &mut Option<String>) -> Result<()> {
-    let FeatureKind::Form { operation, targets, .. } = &f.kind else {
+    let FeatureKind::Form { operation, targets, target_features, .. } = &f.kind else {
         return Err(DocError::Invalid("expected an editable Form feature".into()));
     };
     let PreparedForm { tool, note, replacement, .. } = form;
     let tools = vec![tool];
-    let targets: Vec<_> = targets.iter().map(|t| t.0.clone()).collect();
+    let targets = if *operation == Operation::NewBody {
+        crate::plain(targets)
+    } else if targets.iter().any(|t| t.0 == "*") {
+        vec!["*".to_string()]
+    } else {
+        resolve_target_inputs(doc, st, f, targets, target_features, warning)?
+    };
     if *operation == Operation::NewBody {
         return apply_traced(doc, st, f, tools, *operation, &targets);
     }
     if tools.iter().any(|t| t.body.is_surface()) {
-        *warning = note;
+        if let Some(note) = note {
+            append_warning(warning, note);
+        }
         return apply_traced(doc, st, f, tools, Operation::NewBody, &[]);
     }
     if matches!(operation, Operation::Join | Operation::Cut)
@@ -29315,7 +29330,7 @@ fn place_form(doc: &Document, f: &Feature, st: &mut ModelState, form: PreparedFo
         }
         Err(error @ DocError::Kernel(kernel::KernelError::Internal(_))) => Err(error),
         Err(error) => {
-            *warning = Some(format!("Form kept separately: {error}"));
+            append_warning(warning, format!("Form kept separately: {error}"));
             apply_traced(doc, st, f, tools, Operation::NewBody, &[])
         }
     }
@@ -48846,7 +48861,7 @@ fn eval_feature_kind(
         FeatureKind::FrameJointPlate { .. } => crate::joint_plate::evaluate(doc, vals, f, st, warning),
         FeatureKind::FrameMember { .. } => frame_member::evaluate(doc, vals, f, st),
         FeatureKind::FrameTrim { .. } => frame_member::trim(doc, vals, f, st, warning),
-        FeatureKind::FrameCope { .. } => frame_member::cope(doc, f, st),
+        FeatureKind::FrameCope { .. } => frame_member::cope(doc, f, st, warning),
         FeatureKind::FramePlate { .. } => crate::frame_plate::evaluate(doc, vals, f, st),
         FeatureKind::BoundingSolid { bodies, body_features, margin, contents, margins, placed } => {
             let m = val(vals, margin, Kind::Length)?;

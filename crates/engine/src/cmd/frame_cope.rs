@@ -23,16 +23,28 @@ fn end(cmd: &str, p: &Value) -> Result<End> {
 pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "frame.cope";
     let member = str_(p, "member").filter(|n| !n.is_empty() && n.len() <= 1024).ok_or_else(|| bad(cmd, "`member` must name a round-tube member"))?;
-    let a = p
-        .get("tools")
-        .and_then(Value::as_array)
-        .filter(|a| !a.is_empty() && a.len() <= MAX_CUTTERS)
-        .ok_or_else(|| bad(cmd, "`tools` must list 1..16 mating members"))?;
-    if a.iter().any(|v| v.as_str().is_none_or(|n| n.is_empty() || n.len() > 1024)) {
-        return Err(bad(cmd, "invalid mating member name"));
+    let tool_features = crate::cmd::features::feature_body_refs(s, p, "tool_features", cmd)?;
+    let tools_raw: Vec<String> = match p.get("tools") {
+        None | Some(Value::Null) if !tool_features.is_empty() => Vec::new(),
+        Some(Value::Array(a)) if a.len() <= MAX_CUTTERS && (!a.is_empty() || !tool_features.is_empty()) => {
+            if a.iter().any(|v| v.as_str().is_none_or(|n| n.is_empty() || n.len() > 1024)) {
+                return Err(bad(cmd, "invalid mating member name"));
+            }
+            string_list(cmd, p, "tools")?
+        }
+        _ => return Err(bad(cmd, "`tools` must list 1..16 mating members")),
+    };
+    if !tool_features.is_empty() {
+        let mut resolved = crate::cmd::features::resolved_body_names(s, &tools_raw, &tool_features);
+        if !tools_raw.iter().any(|t| t == member) {
+            resolved.retain(|n| n != member);
+        }
+        if resolved.is_empty() || resolved.len() > MAX_CUTTERS {
+            return Err(bad(cmd, "`tools` must list 1..16 mating members"));
+        }
     }
-    let tools = string_list(cmd, p, "tools")?.into_iter().map(BodyName).collect();
-    super::add_feature(s, p, FeatureKind::FrameCope { member: member.into(), tools, end: end(cmd, p)? })
+    let tools = tools_raw.into_iter().map(BodyName).collect();
+    super::add_feature(s, p, FeatureKind::FrameCope { member: member.into(), tools, tool_features, end: end(cmd, p)? })
 }
 
 /// `frame.export_cope_dxf`: unwrap a retained cope onto the tube's outside as a 1:1 millimetre DXF
