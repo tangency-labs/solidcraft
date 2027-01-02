@@ -263,6 +263,7 @@ use crate::geom::spline_space::{
 use crate::kernel::Kernel;
 use crate::math::{clamp_to, det, Vec3, EFF_ZERO_PARAM};
 use crate::nurbs::b_spline_surface::BSplineSurface;
+use crate::nurbs::knots::Side;
 use crate::nurbs::math::{gamma, CPoint};
 use crate::nurbs::srf_basic::Surface;
 use crate::nurbs::srf_tool::p1::decompose_to_bez;
@@ -3224,15 +3225,15 @@ fn build(
             }
         }
     }
-    if !made.checks.is_empty() {
-        let mut at_one = || at_strengths(k, &mut us, &mut vs, &network, tol, &|_, _| 1.0);
-        check_folds(k, &made, &mut at_one, extra)?;
-    }
-    let (mut made, notes) = turns::settle(k, folds, &made, &mut us, &mut vs, &network, tol, extra)?;
     if let Some(between) = sides.widest {
         check_ring(k, &made, between, tol.fit, extra)?;
         turn_outward(&mut made)?;
     }
+    if !made.checks.is_empty() {
+        let mut at_one = || at_strengths(k, &mut us, &mut vs, &network, tol, &|_, _| 1.0);
+        check_folds(k, &made, &mut at_one, extra)?;
+    }
+    let (made, notes) = turns::settle(k, folds, &made, &mut us, &mut vs, &network, tol, extra)?;
     Ok((made, sides, notes))
 }
 
@@ -6286,7 +6287,6 @@ fn surface(su: &Space, sv: &Space, net: &[Vec<Vec3>]) -> Step<BSplineSurface> {
 mod tests {
     use super::*;
     use crate::kernel::CancelToken;
-    use crate::nurbs::knots::Side;
 
     /// A curve given by a function of its parameter.
     struct F<G: FnMut(f64) -> Vec3>(G);
@@ -7108,11 +7108,11 @@ mod tests {
     #[test]
     fn closed_curves_both_ways_build_the_ring_through_them() {
         for (deg, want) in [
-            (&[0.0, 180.0][..], 3933.602_41),
-            (&[0.0, 90.0, 180.0, 270.0][..], 3947.428_91),
+            (&[0.0, 180.0][..], 3_933.602_41),
+            (&[0.0, 90.0, 180.0, 270.0][..], 3_947.428_91),
             (
                 &[0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0][..],
-                3947.841_03,
+                3_947.841_03,
             ),
         ] {
             let s = built(parallels(1.0, deg), meridians(1.0, deg));
@@ -7286,15 +7286,15 @@ mod tests {
         refused_between(&[0.0, 10.0, 20.0], &[0.0, 10.0, 20.0], [u_id(2), u_id(0)]);
         for (a, b) in [
             (&[0.0, 90.0, 180.0][..], &top[..]),
-            (&[0.0, 90.0, 225.0], &top),
-            (&[0.0, 10.0, 20.0, 190.0], &top),
-            (&sides, &sides),
-            (&sides, &[45.0, 225.0]),
-            (&sides, &[0.0, 120.0, 240.0]),
-            (&[0.0, 120.0, 240.0], &top),
-            (&[0.0, 90.0], &sides),
-            (&[0.0, 10.0, 20.0], &sides),
-            (&[0.0, 10.0, 20.0], &[0.0, 90.0, 180.0, 270.0]),
+            (&[0.0, 90.0, 225.0][..], &top[..]),
+            (&[0.0, 10.0, 20.0, 190.0][..], &top[..]),
+            (&sides[..], &sides[..]),
+            (&sides[..], &[45.0, 225.0][..]),
+            (&sides[..], &[0.0, 120.0, 240.0][..]),
+            (&[0.0, 120.0, 240.0][..], &top[..]),
+            (&[0.0, 90.0][..], &sides[..]),
+            (&[0.0, 10.0, 20.0][..], &sides[..]),
+            (&[0.0, 10.0, 20.0][..], &[0.0, 90.0, 180.0, 270.0][..]),
         ] {
             let s = built(meridians(1.0, a), parallels(1.0, b));
             closes_both_ways(&s);

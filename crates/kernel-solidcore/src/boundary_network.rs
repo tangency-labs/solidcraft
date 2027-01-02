@@ -267,10 +267,9 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
             "{} is the only curve in its direction: a surface closed both ways round, as a torus is, needs two closed curves or more in each",
             label(curve)
         )),
-        R::PointOnRing { curve } => invalid(format!(
-            "{} is a point: every curve of a surface closed both ways round, as a torus is, runs round it",
-            label(curve)
-        )),
+        R::PointOnRing { curve } => {
+            invalid(format!("{} is a point: every curve of a surface closed both ways round, as a torus is, runs round it", label(curve)))
+        }
         R::RingFolds { between: [a, b], at } => invalid(format!(
             "the surface closed both ways round these curves pinches or turns over on itself near {}: add a curve between {} and {}, where the gap between curves is widest",
             point_text(Vec3::new(at[0], at[1], at[2])),
@@ -570,7 +569,10 @@ pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Resul
         if closed == Closed::Ring
             && let Some(at) = self_crossing(&made)?
         {
-            return Err(KernelError::Invalid(format!("the surface closed both ways round these curves passes through itself near {}", point_text(at))));
+            return Err(KernelError::Invalid(format!(
+                "the surface closed both ways round these curves passes through itself near {}",
+                point_text(at)
+            )));
         }
         // The sides: the first and last curves each way; on a tube, its two end rings and its
         // seam (the other curves across and rings lie inside it); on a ring, its two seams.
@@ -1183,9 +1185,7 @@ fn self_crossing(made: &Body) -> Result<Option<Vec3>> {
     let what = "a surface through itself";
     let form = made.ops_body_result(what, || KernelError::Internal("boundary surface: a mesh body".into()))?;
     let (ops, _) = &*form;
-    let found = crate::guard(what, || {
-        crate::watch::under_stop(|| ops.first_self_crossing()).map_err(|e| crate::body::ops_failure(what, e))
-    })?;
+    let found = crate::guard(what, || crate::watch::under_stop(|| ops.first_self_crossing()).map_err(|e| crate::body::ops_failure(what, e)))?;
     Ok(found.map(Into::into))
 }
 
