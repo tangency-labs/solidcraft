@@ -123,6 +123,7 @@ mod pieces;
 pub(crate) mod plate_edge;
 mod pulled;
 mod relief;
+mod rim;
 mod rolled;
 mod round_groove;
 mod round_joint;
@@ -2320,6 +2321,10 @@ fn build_any(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&Wel
     }
     if s.staggered_butt() {
         return other_side::staggered(s, parts, curved);
+    }
+    // a boss at its plate's rim: the fillet goes on over the edge as an I-weld (AlexanderMech, 1 Jan)
+    if let Some(built) = rim::laid(s, parts) {
+        return Ok((built, None));
     }
     // two half shells clicked at both their seams: each is welded, not the one nearest all the clicks
     if let Some(seams) = shell::each_seam(s, parts) {

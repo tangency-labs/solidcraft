@@ -15160,6 +15160,80 @@ fn a_from_to_on_a_boss_past_its_plate_starts_at_the_joint_w929e() {
     }
 }
 
+/// A boss of 20 on a round plate of 50, its middle `x` from the plate's: at 30 it touches the rim (AlexanderMech, 1 Jan).
+fn boss_at_the_rim(x: f64) -> [Body; 2] {
+    [
+        solidcraft_kernel::cylinder([0.0; 3].into(), UP.into(), 50.0, 10.0).unwrap(),
+        solidcraft_kernel::cylinder([x, 0.0, 10.0].into(), UP.into(), 20.0, 10.0).unwrap(),
+    ]
+}
+
+/// The fillet of throat 3 and `shape` (or blended toes) round that boss, its plate's top and its wall picked.
+fn rim_fillet([plate, boss]: &[Body; 2], x: f64, shape: &str) -> WeldSettings {
+    let line = vec![face_pick_at(plate, "plate", [-20.0, 0.0, 10.0]), face_pick_at(boss, "boss", [x - 20.0, 0.0, 15.0])];
+    saved("fillet", &[("a", 3.0)], vec![("line", line)], |s| {
+        s.blend_toes = shape == "blended";
+        s.face = if s.blend_toes { "standard" } else { shape }.into();
+    })
+}
+
+/// A boss that touches its plate's rim, or stands 1 mm inside it: one bead all round, over the plate's edge and down its
+/// side there, where it stopped or hung in the air. No part holds any of it (the plate's corner is kept), and the place
+/// where the boss touches the rim is weld on both sides of the joint line. Its plain fillet across from the rim: legs of
+/// 3 sqrt 2, flat (4 sqrt 2 for a concave face 1 deep, whose throat is 3 all the same), and 2 more for blended toes. The
+/// volumes are its sections', summed round the boss apart from this code.
+#[test]
+fn a_fillet_round_a_boss_at_its_plate_s_rim_goes_over_the_edge() {
+    let cases = [
+        (30.0, "standard", 1085.96),
+        (30.0, "flat", 1073.24),
+        (30.0, "convex", 1510.42),
+        (30.0, "concave", 1207.86),
+        (30.0, "blended", 1167.28),
+        (29.0, "standard", 1134.64),
+        (29.0, "blended", 1218.22),
+    ];
+    for (x, shape, volume) in cases {
+        let parts = boss_at_the_rim(x);
+        let got = build_weld(&rim_fillet(&parts, x, shape), &[("plate", &parts[0]), ("boss", &parts[1])]).unwrap_or_else(|e| panic!("{shape}: {e}"));
+        assert_eq!(got.bodies.len(), 1, "{shape}: {:?}", got.notices);
+        assert!(got.notices.iter().filter_map(WeldNotice::text).any(|t| t.contains("I-weld")), "{shape}: {:?}", got.notices);
+        let made = volume_of(&got.bodies);
+        assert!((made - volume).abs() < 1e-3 * volume, "{shape} at {x}: {made} mm3 against {volume}");
+        for part in &parts {
+            let shared = solidcraft_kernel::boolean(&got.bodies[0], part, BoolOp::Intersect).unwrap();
+            let held = shared.and_then(|b| b.volume_at(1e-9)).unwrap_or(0.0);
+            assert!(held < 1e-6, "{shape} at {x}: {held} mm3 inside a part");
+        }
+        // (0.1 off the wall, 1 mm over and under the joint line: both inside the cap, even the flush mark's 0.2)
+        if x == 30.0 {
+            for up in [-1.0, 1.0] {
+                assert!(holds(&got, [50.1, 0.0, 10.0 + up]), "{shape}: bare {up} from the joint line");
+            }
+        } else {
+            assert!(holds(&got, [50.02, 0.0, 9.9]), "{shape}: not over the edge");
+        }
+        // across from the rim: in the corner, and not past the toes
+        let leg = if shape == "concave" { 4.0 } else { 3.0 } * std::f64::consts::SQRT_2 + if shape == "blended" { 2.0 } else { 0.0 };
+        let across = |out: f64, up: f64| holds(&got, [x - 20.0 - out, 0.0, 10.0 + up]);
+        // (a blended toe thins out: 0.16 thick at 5)
+        let (to, over) = if shape == "blended" { (5.0, 0.1) } else { (leg - 0.1, 0.02) };
+        assert!(across(to, over) && across(over, to) && !across(leg + 0.1, 0.02) && !across(0.02, leg + 0.1), "{shape}: the legs");
+    }
+}
+
+/// With room for its leg all the way round it is the plain ring, and with a length of its own the other
+/// builders' as before: nothing is told of an edge.
+#[test]
+fn a_boss_with_room_for_its_leg_is_no_weld_at_a_rim() {
+    let parts = boss_at_the_rim(20.0);
+    let got = build_weld(&rim_fillet(&parts, 20.0, "flat"), &[("plate", &parts[0]), ("boss", &parts[1])]).unwrap();
+    // (Pappus: a section of 9 mm2 whose middle lies sqrt 2 off the boss)
+    let want = 9.0 * TAU * (20.0 + std::f64::consts::SQRT_2);
+    assert!((volume_of(&got.bodies) - want).abs() < 1e-3 * want, "{} against {want}", volume_of(&got.bodies));
+    assert!(!got.notices.iter().filter_map(WeldNotice::text).any(|t| t.contains("I-weld")), "{:?}", got.notices);
+}
+
 /// W670: the post 5 mm inside the plate of the test above, its side picked 2 mm over its foot, inside the plate: the same ring.
 #[test]
 fn a_sunk_post_picked_near_its_foot_is_welded_all_around_w670() {

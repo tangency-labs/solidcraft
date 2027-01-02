@@ -550,6 +550,55 @@ impl Piece {
     }
 }
 
+/// The run-out of a toe of an arched face, as a conic that ends `by` past the toe along the unit
+/// `way`. The face is a parabola by its Bézier points, from that `toe` to the `other`. A circle where
+/// one fits, its two tangents as long as each other, else one that takes [`MOST_RUN_OUT`] of the face.
+/// The share of the face it takes, where its tangents meet with its weight there, and its end. `None`
+/// where the face leads past that end.
+#[must_use]
+pub fn arch_run_out([toe, apex, other]: [P2; 3], way: P2, by: f64) -> Option<(f64, P3, P2)> {
+    // where the face's tangent at a share of it meets the part, how long it is up to there, and its
+    // way into the face
+    let corner = |share: f64| {
+        let rest = 1.0 - share;
+        let (go, come) = (sub2(apex, toe), sub2(other, apex));
+        let on = add2(scaled2(go, rest), scaled2(come, share));
+        let ends = add2(scaled2(toe, rest * rest), scaled2(apex, 2.0 * share * rest));
+        let at = add2(ends, scaled2(other, share * share));
+        let long = length2(on);
+        let back = cross2(sub2(toe, at), way) / cross2(on, way);
+        (
+            add2(at, scaled2(on, back)),
+            back.abs() * long,
+            scaled2(on, 1.0 / long),
+        )
+    };
+    let past = |p: P2| dot2(sub2(p, toe), way);
+    let longer = |share: f64| {
+        let (meets, long, _) = corner(share);
+        long >= by - past(meets)
+    };
+    let mut share = MOST_RUN_OUT;
+    if longer(share) {
+        let mut low = 0.0;
+        for _ in 0..60 {
+            let middle = 0.5 * (low + share);
+            if longer(middle) {
+                share = middle;
+            } else {
+                low = middle;
+            }
+        }
+    }
+    let (meets, _, goes) = corner(share);
+    if past(meets).is_nan() || past(meets) > 0.9 * by + 1e-9 {
+        return None;
+    }
+    let weight = (0.5 * (1.0 - dot2(goes, way))).max(0.0).sqrt();
+    let end = add2(toe, scaled2(way, by));
+    (weight > 1e-3).then_some((share, [meets[0], meets[1], weight], end))
+}
+
 /// A section between the floor and a wall whose two toes run out, by its curves: the run-out on the
 /// floor, the face and the run-out up the wall.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1703,6 +1752,23 @@ mod tests {
         let (middle, place, shorter) = end(1.5).round().unwrap();
         assert!(length(sub(middle, [0.0, 8.5, 0.0])) < 1e-12 && shorter);
         assert!((place[0][1] - 1.5).abs() < 1e-12 && (place[1][0] - 3.0).abs() < 1e-12);
+    }
+
+    /// On a flat face with legs of 3 the tangents of a run-out meet at the toe: one of 1 is a circle's
+    /// arc that turns by 45 degrees and takes 1 of the face's width of 3√2, one of 3 takes the most it may.
+    #[test]
+    fn an_arched_face_runs_out() {
+        let face = [[0.0, 3.0], [1.5, 1.5], [3.0, 0.0]];
+        let (share, corner, end) = arch_run_out(face, [0.0, 1.0], 1.0).unwrap();
+        assert!((share - 1.0 / 18.0_f64.sqrt()).abs() < 1e-12);
+        let weight = std::f64::consts::FRAC_PI_8.det_cos();
+        assert!(length(sub(corner, [0.0, 3.0, weight])) < 1e-12);
+        assert!(length2(sub2(end, [0.0, 4.0])) < 1e-12);
+        let (share, ..) = arch_run_out(face, [0.0, 1.0], 3.0).unwrap();
+        assert!((share - MOST_RUN_OUT).abs() < 1e-12);
+        // one that comes out of the wall 0.96 up, past most of a run-out of 1
+        let high = [[0.0, 3.0], [-1.0, 6.0], [3.0, 0.0]];
+        assert!(arch_run_out(high, [0.0, 1.0], 1.0).is_none());
     }
 
     const FLAT: Shape = Shape {

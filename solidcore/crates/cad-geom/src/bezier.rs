@@ -394,6 +394,37 @@ impl SpaceBezier {
         SpaceBezier::new(&p.map(|q| HPoint::weighted(q, 1.0)))
     }
 
+    /// The span of degree 5 that is at the six `points`, in homogeneous coordinates, at 0, 1/5 … 1.
+    /// `None` where a control point's weight comes out at zero or less.
+    pub fn through(points: &[HPoint; 6]) -> Option<SpaceBezier> {
+        // the two inner control points next to the start, by the points from there on; the two next
+        // to the end are the same from there
+        const NEXT: [f64; 6] = [-77.0 / 60.0, 5.0, -5.0, 10.0 / 3.0, -5.0 / 4.0, 1.0 / 5.0];
+        const SECOND: [f64; 6] = [
+            269.0 / 240.0,
+            -145.0 / 24.0,
+            295.0 / 24.0,
+            -115.0 / 12.0,
+            185.0 / 48.0,
+            -77.0 / 120.0,
+        ];
+        let inner = |by: &[f64; 6], from: &[HPoint; 6]| {
+            by.iter()
+                .zip(from)
+                .fold(HPoint::ZERO, |sum, (k, p)| sum + *p * *k)
+        };
+        let [a, b, c, d, e, f] = *points;
+        let back = [f, e, d, c, b, a];
+        SpaceBezier::new(&[
+            a,
+            inner(&NEXT, points),
+            inner(&SECOND, points),
+            inner(&SECOND, &back),
+            inner(&NEXT, &back),
+            f,
+        ])
+    }
+
     /// Its degree (1…[`MAX_BEZIER_DEGREE`]).
     pub fn degree(&self) -> usize {
         usize::from(self.n)
@@ -616,6 +647,27 @@ impl SpaceBezier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A span of degree 5 with weights that differ comes back from six of its own points.
+    #[test]
+    fn a_quintic_comes_back_from_six_of_its_points() {
+        let ctrl = [
+            (0.0, 0.0, 1.0),
+            (1.0, 4.0, 0.9),
+            (3.0, 5.0, 0.8),
+            (6.0, 2.0, 0.85),
+            (8.0, -1.0, 0.95),
+            (9.0, 3.0, 1.0),
+        ]
+        .map(|(x, y, w)| HPoint::weighted(Vec3::new(x, y, x - y), w));
+        let points = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0].map(|t| bezier_point(&ctrl, t));
+        let made = SpaceBezier::through(&points).unwrap();
+        assert_eq!(made.degree(), 5);
+        for (p, q) in made.ctrl().iter().zip(&ctrl) {
+            let off = *p - *q;
+            assert!([off.x, off.y, off.z, off.w].iter().all(|v| v.abs() < 1e-12));
+        }
+    }
 
     /// A symmetric arch with its inner points 4 off its chord rises to 3 at its middle, which is
     /// the bound but for its rounding, 16 units of 2^-53 of the 10 its coordinates reach; no cubic
