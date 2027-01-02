@@ -30,18 +30,29 @@ solidcraft-profile = { workspace = true }
 # CADIR read into B-rep records and records written into CADIR: this crate is solidcore-cadir's one
 # caller (RFC 0021 §3.2), and `cargo xtask layers` lets that use through.
 solidcore-cadir = { workspace = true, optional = true }
+# A FreeCAD file's `GuiDocument.xml`, mended before cadmpeg reads it (#45392).
+zip = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-# cadmpeg (Apache-2.0, pure Rust; native and browser builds): the registry decodes and encodes the
-# files, the model is read into records through solidcore-cadir.
-# Pinned: its IR and codec APIs change between minor versions. No default features: the open
-# formats, and Creo. Creo codecs enabled by owner decision 2026-12-19 (`creo`: parts and
-# assemblies read). cadmpeg's other codecs for commercial formats (f3d, sldprt, inventor, catia,
-# nx, ...) and its ShapeManager/ACIS `sat` codec are not compiled in. `step` is the writer we restate through;
+# A FreeCAD object's label, read from its element of Document.xml, and `GuiDocument.xml`, mended
+# before cadmpeg reads it (#45392).
+quick-xml = { workspace = true }
+# cadmpeg (Apache-2.0, pure Rust; native and browser builds): the concrete codecs decode and encode
+# the files, and the model is read into records through solidcore-cadir.
+# Pinned: its IR and codec APIs change between minor versions. Only the open formats and Creo are
+# linked. Creo codecs enabled by owner decision 2026-12-19 (`creo`: parts and assemblies read).
+# cadmpeg's other codecs for commercial formats (f3d, sldprt, inventor, catia, nx, ...) and its
+# ShapeManager/ACIS `sat` codec are not compiled in. `step` is the writer we restate through;
 # `iges` writes IGES when "Export STEP and IGES with cadmpeg" is on (no IGES import route).
 cadmpeg-core = "=0.7.13"
+cadmpeg-container = "=0.7.13"
 cadmpeg-ir = "=0.7.13"
-cadmpeg-registry = { version = "=0.7.13", default-features = false, features = ["creo", "fcstd", "iges", "rhino", "step", "usd"] }
+cadmpeg-codec-creo = "=0.7.13"
+cadmpeg-codec-freecad = "=0.7.13"
+cadmpeg-codec-iges = "=0.7.13"
+cadmpeg-codec-rhino = "=0.7.13"
+cadmpeg-codec-step = "=0.7.13"
+cadmpeg-codec-usd = "=0.7.13"
 
 [dev-dependencies]
 png = { workspace = true }

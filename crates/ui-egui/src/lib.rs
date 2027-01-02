@@ -92,6 +92,7 @@ pub mod dialogs_coupling;
 pub mod dialogs_dogbone;
 pub mod dialogs_end_cap;
 pub mod dialogs_end_plate;
+mod dialogs_fabrication_rules;
 pub mod dialogs_frame;
 pub mod dialogs_frame_plate;
 pub mod dialogs_gear;
@@ -102,6 +103,7 @@ mod dialogs_hole;
 pub mod dialogs_insert_airfoil;
 pub mod dialogs_insert_design;
 pub mod dialogs_insert_drawing;
+pub mod dialogs_joint_plate;
 pub mod dialogs_library;
 pub mod dialogs_living_hinge;
 pub mod dialogs_midsurface;
@@ -128,6 +130,9 @@ pub mod dialogs_tspline;
 pub mod dialogs_urdf;
 pub mod dialogs_view_dxf;
 pub mod dialogs_weld;
+pub mod dialogs_weld_library;
+pub mod dialogs_weld_part;
+pub mod dialogs_weld_several;
 pub mod dim_view;
 #[cfg(test)]
 mod dimension_create_ui_tests;
@@ -199,6 +204,7 @@ pub mod issue_report;
 pub mod joint_drag;
 pub(crate) mod joint_handles;
 pub(crate) mod joint_references;
+pub mod joint_rule_sets;
 pub(crate) mod joint_symbols;
 mod kept_measurements;
 pub(crate) mod keyboard_profiles;
@@ -239,6 +245,7 @@ pub(crate) mod mesh_lod;
 pub(crate) mod mesh_refusal;
 pub mod mesh_units;
 pub mod messages;
+pub(crate) mod mirror_edges;
 pub(crate) mod model_annotations;
 pub(crate) mod model_gdt;
 pub(crate) mod model_notes;
@@ -461,6 +468,7 @@ mod rule_editor;
 mod rule_editor_tests;
 pub mod safe_graphics;
 pub mod save_job;
+mod save_typed;
 mod scale_bar;
 pub mod scenario;
 pub(crate) mod scene_palette;
@@ -603,10 +611,19 @@ mod viewport_details;
 mod viewport_layout;
 mod viewport_status;
 mod viewport_status_fixture;
+mod weld_check_view;
+mod weld_drag;
+mod weld_export;
 mod weld_figures;
+mod weld_import;
 #[doc(hidden)]
 pub mod weld_panel;
+mod weld_part_definition;
+mod weld_part_hover;
+mod weld_part_pictures;
+mod weld_part_sketch;
 pub mod weld_symbol_paint;
+mod weld_wait;
 pub mod wheel_hint;
 pub use solidcraft_ui_kit::window_chrome;
 mod wireframe_silhouettes;
@@ -680,6 +697,10 @@ pub struct UiState {
     /// Show only constraints of selected geometry in the Sketch Palette (view-only).
     #[serde(skip)]
     pub constraint_glyphs_selected_only: bool,
+    /// Show the open sketch's grid on the face it lies on (#6799), which hides it otherwise: the grid
+    /// is drawn under the bodies. A Sketch Palette display choice, off by default.
+    #[serde(skip)]
+    pub sketch_grid_on_faces: bool,
     /// Which camera to reuse when reopening an existing sketch; chosen in the Sketch Palette.
     /// The saved design and Preferences remain unchanged.
     #[serde(skip)]
@@ -758,6 +779,7 @@ impl UiState {
             ribbon_context,
             dimension_hide_design_unit,
             constraint_glyphs_selected_only,
+            sketch_grid_on_faces,
             sketch_open_view,
             ..
         } = now;
@@ -769,6 +791,7 @@ impl UiState {
         self.ribbon_context.clone_from(ribbon_context);
         self.dimension_hide_design_unit = *dimension_hide_design_unit;
         self.constraint_glyphs_selected_only = *constraint_glyphs_selected_only;
+        self.sketch_grid_on_faces = *sketch_grid_on_faces;
         self.sketch_open_view = *sketch_open_view;
         self.last_shaded_style = now.shaded_style();
     }
@@ -797,6 +820,7 @@ impl Default for UiState {
             palette_open: false,
             dimension_hide_design_unit: false,
             constraint_glyphs_selected_only: false,
+            sketch_grid_on_faces: false,
             sketch_open_view: Default::default(),
             dark: true,
             pick_off: Vec::new(),
@@ -866,6 +890,10 @@ pub struct Services {
     pub install_app: Option<install::InstallApp>,
     /// A browser: open a document made in memory (its name, its media type, its bytes) in a new tab.
     pub open_bytes: Option<Box<dyn Fn(&str, &str, &[u8]) -> Result<(), String>>>,
+    /// The folder [`Self::pick_open`] or [`Self::pick_open_many`] is asked to open in, written just
+    /// before the call: the one set for Insert Design, Insert STEP or Insert Mesh (#23906). Empty,
+    /// or a folder that is gone: the host's usual one. The browser has no folders.
+    pub open_dialog_folder: std::rc::Rc<std::cell::RefCell<String>>,
     /// Open a file in the program the system opens its kind with (a PDF in its viewer, to print).
     pub open_path: Option<Box<dyn Fn(&str) -> Result<(), String>>>,
     /// A browser persists prepared design bytes and acknowledges them after the write ends.
@@ -916,6 +944,7 @@ pub struct Services {
     pub save_as_ended: Option<Box<dyn Fn(save_job::SaveAsEnd)>>,
     /// The system keychain, for API agents' keys; None: keys can't be stored.
     pub secrets: Option<std::sync::Arc<dyn agent_chat::backend::Secrets>>,
+    /// Show a file in its folder, in the system's file manager; a folder is opened itself.
     pub show_in_folder: Option<Box<dyn Fn(&str)>>,
     /// Where the ticket server's sign-in is kept: the system keyring (the browser's storage on
     /// the web). Never a plain file.
@@ -1202,6 +1231,8 @@ pub struct SolveApp {
     pub(crate) joint_match_faces: bool,
     /// Each command dialog's options and values as last applied (this session only).
     pub(crate) remembered_commands: Vec<dialogs::RememberedCommand>,
+    /// The settings of the last weld of each type, without its place (this session only).
+    pub(crate) last_welds: Vec<solidcraft_engine::doc::weld::WeldSettings>,
     /// Radius of the last new Fillet applied this session, for the next new Fillet dialog.
     pub(crate) last_fillet_radius: String,
     /// Font and height of the last text the Text tool placed this session, for the next one.
@@ -1287,6 +1318,19 @@ pub struct SolveApp {
     /// A command recomputing the history (the marker moved, undo) computing off the window
     /// thread, and those asked for meanwhile ([`deferred`]).
     pub deferred: Option<deferred::Deferred>,
+    /// Since when (ms) commands of the active design wait for a weld's bead, or behind one that does
+    /// ([`weld_wait`]); they stand in `deferred_queue`.
+    pub(crate) weld_wait: Option<f64>,
+    /// The command being run waits for no bead: a program's, the queue's own, a frame of a drag.
+    pub(crate) runs_now: bool,
+    /// Commands of the active design that Undo took out of the queue, for Redo ([`weld_wait`]).
+    pub(crate) weld_undone: Vec<weld_wait::Undone>,
+    /// The animations being saved beside the window, each with its file ([`dialogs_motion::tick_animations`]).
+    pub(crate) animations: Vec<(String, motion_study_job::Beside<serde_json::Value>)>,
+    /// The parts of the active design shown where a drag brought them, while the move waits ([`weld_drag`]).
+    pub(crate) weld_ahead: weld_drag::Ahead,
+    /// Save All was asked for while a move in some tab waits for a weld's bead: it is done after them.
+    pub(crate) save_all_waits: bool,
     /// Commands waiting their turn, each with its operation's serial ([`operations::serial`]).
     pub deferred_queue: Vec<(String, Value, u64)>,
     /// The copies of a paste that landed with the one before them, and their replies, until each is
@@ -1295,6 +1339,8 @@ pub struct SolveApp {
     /// Dimension values whose change computes off the window thread, their boxes waiting for the
     /// outcome ([`dim_view::Waiting`], #29138).
     pub(crate) dim_waiting: Vec<dim_view::Waiting>,
+    /// A save asked for from inside a text box, until the box's value is in ([`save_typed`]).
+    pub(crate) save_typed: Option<save_typed::SaveTyped>,
     /// Links being broken off the window thread, or waiting their turn ([`break_links`], #37964).
     pub(crate) breaking_links: Vec<break_links::BreakLinks>,
     /// Pastes whose copies compute off the window thread, or wait their turn ([`paste_job`], #35940).
@@ -1425,6 +1471,8 @@ pub struct SolveApp {
     /// A STEP, IGES, FreeCAD, Rhino or glTF file waiting for its import options (`import_options`).
     /// Add Drawing Revision's window, while it is open.
     pub revision_dialog: Option<revision_dialog::AddRevision>,
+    /// Import Weld Points' window, while it is open.
+    pub(crate) weld_import: Option<weld_import::ImportWeldPoints>,
     pub import_options: Option<import_options::Ask>,
     /// Files waiting for the current import dialog, in the order they were received.
     pub(crate) import_options_waiting: std::collections::VecDeque<import_options::Prompt>,
@@ -1846,6 +1894,7 @@ impl SolveApp {
             snaps: Default::default(),
             joint_match_faces: false,
             remembered_commands: Vec::new(),
+            last_welds: Vec::new(),
             last_fillet_radius: String::new(),
             last_text: None,
             flange_profile_sketch: None,
@@ -1889,9 +1938,16 @@ impl SolveApp {
             op_check: op_auto::OpCheck::default(),
             cut_check: op_auto::OpCheck::default(),
             deferred: None,
+            weld_wait: None,
+            runs_now: false,
+            weld_undone: Vec::new(),
+            animations: Vec::new(),
+            weld_ahead: weld_drag::Ahead::default(),
+            save_all_waits: false,
             deferred_queue: Vec::new(),
             landed_with: Vec::new(),
             dim_waiting: Vec::new(),
+            save_typed: None,
             breaking_links: Vec::new(),
             pastes: Vec::new(),
             released: None,
@@ -1949,6 +2005,7 @@ impl SolveApp {
             cut_faces: Default::default(),
             mesh_units: None,
             revision_dialog: None,
+            weld_import: None,
             import_options: None,
             import_options_waiting: Default::default(),
             open_picks: Vec::new(),
@@ -2618,9 +2675,15 @@ impl SolveApp {
         if rest.is_empty() {
             return self.run(first, params.clone()).map(|reply| vec![reply]);
         }
+        if let Some(why) = weld_wait::refusal(self) {
+            return Err(why);
+        }
         // The steps go to one drawing or the model: the view that takes the first takes them all.
         workspace::command_receiver(self, first, params)?;
         let commands: Vec<(String, Value)> = steps.iter().map(|(id, params)| ((*id).to_string(), params.clone())).collect();
+        if weld_wait::come_too_early(self, &commands) {
+            return Err(weld_wait::too_early(self, first));
+        }
         let mut prepared = self.session.scratch().compute_commands(&commands, None).map_err(|e| e.to_string())?;
         prepared.coalesce_undo(solidcraft_engine::find_command(first).map_or(*first, |spec| spec.label));
         let mut replies = Vec::with_capacity(steps.len());
@@ -2667,6 +2730,19 @@ impl SolveApp {
         }
     }
 
+    /// [`Self::run`] of a command that waits for no weld's bead ([`weld_wait`]): a program's, a frame of a drag.
+    pub(crate) fn run_now(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        self.at_once(|app| app.run(id, params))
+    }
+
+    /// `run`, none of whose commands waits for a weld's bead ([`weld_wait`]).
+    pub(crate) fn at_once<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = std::mem::replace(&mut self.runs_now, true);
+        let result = run(self);
+        self.runs_now = outer;
+        result
+    }
+
     /// Run a command programmatically (JSON parameters, no dialogs).
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         // The rules below name registered ids; a command spelled in another case is the same
@@ -2677,6 +2753,10 @@ impl SolveApp {
             && !control_job::refused_export(id, &params, solidcraft_engine::io::vfs::current_scope().as_ref())
         {
             joint_drag::land(self);
+        }
+
+        if let Some(answer) = weld_wait::before(self, id, &params) {
+            return answer;
         }
         crate::sketch_view::sync(self)?;
         self.sketch_view_named = params.get("view").is_some_and(|view| !view.is_null());
@@ -2746,7 +2826,8 @@ impl SolveApp {
         }
         // A tab showing its saved model while this build rebuilds the design: what would act on
         // it waits for the rebuild and runs then, in the order asked, instead of being refused.
-        if self.session.provisional && solidcraft_engine::waits_for_rebuild(id) {
+        let behind = !self.runs_now && file_load::rebuild_pending(self);
+        if (self.session.provisional || behind) && solidcraft_engine::waits_for_rebuild(id) {
             return file_load::wait_for_rebuild(self, id, params);
         }
         if matches!(id, "view.next_tab" | "view.previous_tab")
@@ -3319,6 +3400,22 @@ impl SolveApp {
                 }
                 _ => {}
             }
+            // (a stud or a nut now over another weld's: no panel is open that would say so)
+            // (each of several by itself: together, joined by "; ", they are no text of the languages)
+            let told = v.get("warning").and_then(Value::as_str).into_iter().flat_map(|all| all.split("; "));
+            let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+            let words = |one: &str| dialogs_weld::by_command(one, language).unwrap_or_else(|| one.to_owned());
+            let over: Vec<String> = told.filter(|one| one.contains(" stands over stud ")).map(words).collect();
+            if !over.is_empty() {
+                self.set_localized_status(over.join(" "), false);
+            }
+            // (once, at the first change to a library that held welders' certificates: it stays until dismissed)
+            if id.starts_with("weld.library.")
+                && let Some(kept) = v.get("warning").and_then(Value::as_str)
+            {
+                let kept = words(kept);
+                self.set_localized_status_sticky(kept);
+            }
             if id == "view.render_inspector" {
                 if v.get("visible").and_then(Value::as_bool).unwrap_or(true) {
                     render_workspace::reveal_inspector(self);
@@ -3462,6 +3559,9 @@ impl SolveApp {
                     self.preferences.display_quality = v.get("display_quality").and_then(Value::as_str).unwrap_or("normal").to_string();
                     self.preferences.supersampling = v.get("supersampling").and_then(Value::as_f64).unwrap_or(1.0) as f32;
                     self.preferences.supersampling_adaptive = v.get("supersampling_adaptive").and_then(Value::as_bool).unwrap_or(true);
+                    // Performance draws weld beads plainly, for big frames (W66); Quality with their lines and textures.
+                    self.preferences.weld_section_lines = self.preferences.ambient_occlusion;
+                    self.preferences.process_textures = self.preferences.ambient_occlusion;
                 }
             }
             if id == "view.navigate" {
@@ -3491,7 +3591,9 @@ impl SolveApp {
         let r = match r {
             Ok(v) if id.starts_with("settings.profile.") => settings_profiles::command(self, id, &v),
             // So do the library places.
-            Ok(v) if id.starts_with("library.places.") => library_places::command(self, id, &v),
+            Ok(v) if id.starts_with("library.places.") => {
+                library_places::command(&mut self.session, &mut self.preferences, &mut self.library_places, id, &v)
+            }
             // A library write read its library again: the app keeps that.
             Ok(v) if library_places::writes(id) => {
                 library_places::adopt(&self.session, &mut self.library_places);
@@ -3803,7 +3905,8 @@ impl SolveApp {
     /// file picked here is inserted the way Insert STEP or Insert Mesh would (#1240), and a KiCad
     /// board asks for its import options and opens as a design of its own (`import_options`).
     pub(crate) fn pick_design_to_insert(&mut self) {
-        self.pick_open(|app, path| {
+        let folder = self.preferences.insert_design_folder.clone();
+        self.pick_open_in(&folder, |app, path| {
             let Some(path) = path else { return };
             if solidcraft_engine::io::is_design_path(&path) {
                 dialogs_insert_design::open(app, &path, None);
@@ -3960,6 +4063,13 @@ impl SolveApp {
         if forms_prototype::start_from_header(self, id) {
             return;
         }
+        // Undo and Redo from a menu, as from their keys: an open dialog's last pick or drag, or a
+        // spline's last point, goes back before the design does.
+        if matches!(id, "edit.undo" | "edit.redo")
+            && (dialog_drag_undo::button(self, id == "edit.undo") || (id == "edit.undo" && tools::undo_spline_point(self)))
+        {
+            return;
+        }
         self.viewport.edit_dimensions = None;
         self.viewport.edit_feature = None;
         // A held drag of a feature value is given up, so its release changes nothing (#6642).
@@ -4013,6 +4123,11 @@ impl SolveApp {
         // Dialog OK runs OK in the open dialog and starts nothing (#17416).
         if id == "ui.dialog_ok" {
             dialogs::confirm(self);
+            return;
+        }
+        // Dialog Apply runs its Apply (#24180).
+        if id == "ui.dialog_apply" {
+            dialogs::confirm_again(self);
             return;
         }
         // A tool or dialog started, for usage statistics (`usage_stats`), even if it is cancelled.
@@ -4256,6 +4371,27 @@ impl SolveApp {
             self.break_links_of_selected_components();
             return;
         }
+        // The window asks for the file; run with no parameters the command could only fail.
+        if id == weld_import::COMMAND {
+            weld_import::open(self);
+            return;
+        }
+        // The name is typed in its box; run with no weld and no name the command could only fail.
+        if id == "weld.rename" {
+            browser::rename_picked_weld(self);
+            return;
+        }
+        // Run with no class the command only reads it: say it, and where it is set.
+        if id == "weld.execution_class" {
+            let class = self.session.doc.weld_execution_class.map_or(solidcraft_ui_text::tr_label("None"), |c| c.name());
+            self.set_localized_status(tr!(self, "ui.weld.execution_class_now", class = class), false);
+            return;
+        }
+        // From the command search: the weld list of every weld, once its file is chosen.
+        if id == weld_export::COMMAND {
+            weld_export::save(self, json!({}));
+            return;
+        }
         if render_workspace::start_interactive(self, id) {
             return;
         }
@@ -4269,6 +4405,16 @@ impl SolveApp {
                 crate::view_windows::cycle_view(self);
                 return;
             }
+            // with no values they act on every weld of the design
+            "weld.to_bodies" | "weld.symbol.look" => {
+                browser::start_on_welds(self, id);
+                return;
+            }
+            "weld.next" | "weld.previous" => {
+                browser::step_weld(self, id);
+                return;
+            }
+            "browser.isolate" if browser::isolate_picked_welds(self) => return,
             _ => {}
         }
         if id == "view.body_styles" {
@@ -4282,6 +4428,11 @@ impl SolveApp {
             view_gizmo::set_home(self);
             return;
         }
+        // A rendered result pans and zooms only: rolling would turn the model's view, which it hides.
+        if (id == "view.level" || crate::navigation::rolls_view(id).is_some()) && render_workspace::result_active(self) {
+            self.set_status(tr!(self, "render.result_navigation"), false);
+            return;
+        }
         // A display toggle leaves the current modelling tool and camera in place, and the ribbon
         // where it is: F6, the navigation bar and the navigator never went through `start`, so
         // command search and the VIEW tab's menus must not move the tab either (#10540).
@@ -4289,6 +4440,7 @@ impl SolveApp {
             id,
             "view.fit"
                 | "view.home"
+                | "view.level"
                 | "view.roll_left"
                 | "view.roll_right"
                 | "select.dimensions_on_click"
@@ -4371,7 +4523,7 @@ impl SolveApp {
             }
             return;
         }
-        if id == "inspect.colored_components" || id == "inspect.surface_types" {
+        if matches!(id, "inspect.colored_components" | "inspect.surface_types" | "inspect.weld_check") {
             drop(self.run(id, serde_json::json!({})));
             return;
         }
@@ -4580,13 +4732,17 @@ impl SolveApp {
             // not the window that also opens and downloads designs), so the file comes straight
             // back here and nothing has to remember which command asked.
             use solidcraft_engine::io::formats::{ImportTarget, extensions_read_as};
-            self.pick_open_many_for(&extensions_read_as(ImportTarget::Mesh), |app, paths| {
-                mesh_units::insert_chosen(app, paths);
+            let folder = self.preferences.insert_mesh_folder.clone();
+            self.in_open_folder(&folder, |app| {
+                app.pick_open_many_for(&extensions_read_as(ImportTarget::Mesh), |app, paths| {
+                    mesh_units::insert_chosen(app, paths);
+                });
             });
             return;
         }
         if matches!(id, "file.insert_step" | "pointcloud.insert") {
-            self.pick_open(|app, path| {
+            let folder = if id == "file.insert_step" { self.preferences.insert_step_folder.clone() } else { String::new() };
+            self.pick_open_in(&folder, |app, path| {
                 if let Some(path) = path {
                     app.insert_path_async(&path);
                 }
@@ -5018,8 +5174,10 @@ impl SolveApp {
             let _ = self.run_heavy(id, json!({}));
             return;
         }
-        // Auto Constrain solves the sketch many times over: off the window thread when slow.
-        if deferred::auto_constrains(id) {
+        // Check Mesh repairs a copy of the mesh, seconds on a large scan: off the window thread too.
+        // The run here then finds the report kept. Auto Constrain solves the sketch many times
+        // over: off the window thread when slow.
+        if id == "mesh.check" || deferred::auto_constrains(id) {
             if self.run_heavy(id, json!({})).is_err() {
                 self.restore_command_tab();
             }
@@ -5053,7 +5211,7 @@ impl SolveApp {
             return;
         }
         // Change Part Size with no standard part selected (its dialog had nothing to open on).
-        if id == "parts.resize" {
+        if matches!(id, "parts.resize" | "weld.part.edit") {
             dialogs_part_size::needs_a_part(self);
             self.restore_command_tab();
             return;
@@ -5969,6 +6127,15 @@ impl SolveApp {
                 status = Some(text);
             }
         }
+        // its welds in a symbol standard this version doesn't know: they have a bead but no symbol
+        for (name, count) in solidcraft_engine::doc::weld_standard_unknown::named(&self.session.doc.welds) {
+            let text = tr!("ui.weld.notice.standards_unknown", name = &name, count = &count.to_string());
+            if status.is_some() {
+                self.messages.push(&text, false, now_ms());
+            } else {
+                status = Some(text);
+            }
+        }
         if let Some(text) = status {
             self.set_status(text, false);
         }
@@ -6466,7 +6633,7 @@ impl SolveApp {
         }
         if render_workspace::active(self) {
             self.cancel_view_animation();
-            match solidcraft_engine::product_scene::extract(&self.session) {
+            match render_workspace::product_scene(self) {
                 Ok(scene) if !scene.bounds.is_empty() => self.fit_bounds(scene.bounds),
                 Err(e) => self.set_status(e.to_string(), true),
                 _ => {}
@@ -6993,8 +7160,12 @@ impl SolveApp {
         stand_up::tick(self, ctx);
         open_meshing::refresh(self, ctx.input(|i| i.time));
         // weld beads being built off the window thread: look again soon, to draw them when ready
-        if self.session.weld_beads_building() {
+        if self.session.weld_beads_building() || self.session.weld_vents_reading() {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
+        // (and while it is found out which welds of an opened design lie on another part: their rows say so)
+        if self.session.welds_looked_over() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         dialogs_weld::tell_news(self);
         // Routing survives a layout re-pass, but never the next input frame. The legacy
@@ -7022,6 +7193,7 @@ impl SolveApp {
             self.fitted = true;
         }
         self.now = ctx.input(|i| i.time);
+        plugin_events::read_clock(self);
         if self.cam.up != self.ui.up_axis {
             self.set_up_axis(self.ui.up_axis);
         }
@@ -7032,8 +7204,10 @@ impl SolveApp {
         // An agent's requests: a step of their own, which a frame stuck in them names (#29140).
         frame_watch::step(self, "background ticks");
         frame_watch::enters(self, "control jobs");
-        self.poll_control_jobs(ctx);
-        self.drain_control(ctx);
+        weld_drag::for_a_program(self, |app| {
+            app.poll_control_jobs(ctx);
+            app.drain_control(ctx);
+        });
         // Panel replies must progress even when a clean view hides the plugin UI.
         plugin_menu::poll(self);
         frame_watch::step(self, "control jobs");
@@ -7117,6 +7291,7 @@ impl SolveApp {
         let fresh_input = take_fresh_pass_input(ctx);
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         self.now = ctx.input(|i| i.time);
+        plugin_events::read_clock(self);
         if fresh_input {
             self.escape_owner = None;
             self.esc_handled = false;
@@ -7525,6 +7700,7 @@ impl SolveApp {
             issue_report::show(self, ui.ctx());
         }
         if !self.home.open {
+            keymap::show_first(self, ui.ctx());
             agent_cursor::paint(self, ui.ctx());
         }
         if self.file_picker_busy() {
@@ -7573,6 +7749,8 @@ impl SolveApp {
         scenario::clear_handles();
         self.poll_feature_edit(ui.ctx());
         self.poll_deferred(ui.ctx());
+        weld_wait::tick_save_all(self, ui.ctx());
+        dialogs_motion::tick_animations(self, ui.ctx());
         self.poll_delete_check(ui.ctx());
         timeline::tick_playback(self, ui.ctx());
         if !self.home.open && view_windows::is_clean(self) {
@@ -7605,6 +7783,7 @@ impl SolveApp {
         import_options::show(self, ui.ctx());
         insert_design_options::show(self, ui.ctx());
         revision_dialog::show(self, ui.ctx());
+        weld_import::show(self, ui.ctx());
         parts_gallery::show(self, ui.ctx());
         open_meshing::show(self, ui.ctx());
         documents::prompt(self, ui.ctx());
@@ -7635,7 +7814,7 @@ impl SolveApp {
                 if settings_open {
                     self.prepare_workspace_panels(ui, workspace, false);
                 }
-                prefs::show(self, ui.ctx());
+                ui_kit::outside_design(ui.ctx(), || prefs::show(self, ui.ctx()));
                 if matches!(self.menu.target, context_menu::Target::AppBar { .. }) {
                     context_menu::show(self, ui.ctx());
                 }
@@ -7712,7 +7891,7 @@ impl SolveApp {
         linked_source::show_copies(self, ui.ctx());
         joint_handles::show_warning(self, ui.ctx());
         toolbar::command_search(self, ui.ctx());
-        prefs::show(self, ui.ctx());
+        ui_kit::outside_design(ui.ctx(), || prefs::show(self, ui.ctx()));
         radial_context::show_editor(self, ui.ctx());
         toolbar_custom::window(self, ui.ctx());
         app_bar_custom::show(self, ui.ctx());
@@ -8555,7 +8734,7 @@ pub fn now_ms() -> f64 {
     use web_time::{SystemTime, UNIX_EPOCH};
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
     #[cfg(test)]
-    let ms = ms + test_support::wall_clock_skipped_ms();
+    let ms = test_support::wall_clock_stopped_at().unwrap_or(ms) + test_support::wall_clock_skipped_ms();
     ms
 }
 
@@ -8650,6 +8829,9 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "view.scale_bar",
     "view.set_home",
     "view.shots_strip",
+    "weld.import_points",
+    "weld.part.edit",
+    "weld.rename",
 ];
 
 /// Command id prefixes `SolveApp::start` handles as a group (Settings profiles open Preferences

@@ -991,6 +991,10 @@ fn read_input(
     } else {
         script_path(path)?;
         let script = script_of(serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?)?;
+        // It makes a new design, on the kernel new designs run on.
+        s = Session::new_design("Untitled");
+        s.param_check = check;
+        s.set_validation(validation);
         run_script_warning(&mut s, path, &script, written)?;
     }
     Ok((s, None, Vec::new()))
@@ -3283,7 +3287,7 @@ pub(crate) fn cmd_bench_open(args: &[String]) -> Result<(), String> {
     let q = solidcraft_engine::doc::display_quality::DisplayQuality::parse(level).ok_or("--display: coarse, normal, fine or ultra")?;
     let plans = |st: &solidcraft_engine::doc::ModelState| {
         let t = std::time::Instant::now();
-        solidcraft_engine::kernel::for_each_on_threads(&st.bodies, 16, |b| {
+        solidcraft_engine::kernel::for_each_on_threads(st.bodies.as_slice(), 16, |b| {
             let _ = b.plan_mesh_at(q);
         });
         let triangles: usize = st.bodies.iter().filter_map(|b| b.plan_mesh_at(q)).map(|m| m.triangles.len()).sum();
