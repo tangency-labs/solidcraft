@@ -1123,6 +1123,57 @@ fn a_face_pick_on_coincident_faces_of_two_bodies_warns_and_names_them() {
     assert!((body_volume(&mut s, "Small") - 500.0).abs() < 1e-6);
 }
 
+/// Extrude To Object on a point that a flat top and a slanted top share says which body it took
+/// (#40867); with one body there, or an end that is the same on both, it says nothing.
+#[test]
+fn an_extrude_to_a_point_on_two_bodies_warns_and_names_the_one_taken() {
+    let pin = |flat: bool, params: Value| {
+        let mut s = Session::default();
+        if flat {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Flat"}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "W"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [5, 0], [5, -13.5], [0, -8.5]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "W", "distance": 5, "operation": "new", "body_name": "Slanted"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+        run(&mut s, "sketch.line", json!({"points": [[1, 1], [3, 1], [3, 3], [1, 3]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"sketch": "P", "operation": "new", "body_name": "Pin"});
+        p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+        let out = run(&mut s, "solid.extrude", p);
+        (out["warning"].as_str().unwrap_or_default().to_string(), body_volume(&mut s, "Pin"))
+    };
+    let (warning, volume) = pin(true, json!({"to": [1.5, 2, 10]}));
+    let taken = if (volume - 40.0).abs() < 1e-6 { "Flat" } else { "Slanted" };
+    assert!(
+        warning.contains("`to` point [1.5, 2, 10] is on Flat and Slanted") && warning.contains(&format!("took the face of {taken};")),
+        "{volume} {warning}"
+    );
+    // The same from that point, up to 20.
+    let (warning, _) = pin(true, json!({"from": [1.5, 2, 10], "distance": 5}));
+    assert!(warning.contains("`from` point [1.5, 2, 10] is on Flat and Slanted"), "{warning}");
+    // One body holds the point.
+    for (flat, to) in [(false, [1.5, 2.0, 10.0]), (true, [8.0, 2.0, 10.0])] {
+        let (warning, _) = pin(flat, json!({"to": to}));
+        assert!(!warning.contains("point"), "{to:?}: {warning}");
+    }
+}
+
+/// Two flat tops at one level end a new body the same way, so nothing is said (#40867).
+#[test]
+fn an_extrude_to_a_point_on_two_level_flat_faces_says_nothing() {
+    let mut s = Session::default();
+    for x in [0, 10] {
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new"}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [1, 1], "p1": [3, 3]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let out = run(&mut s, "solid.extrude", json!({"sketch": "P", "to": [10, 2, 10], "operation": "new"}));
+    assert!(!out["warning"].as_str().unwrap_or_default().contains("point"), "{out}");
+}
+
 /// With `body` given, a pick on a shared face changes that body, shown or hidden.
 #[test]
 fn a_named_body_takes_a_pick_on_coincident_faces_even_when_hidden() {
@@ -2227,7 +2278,7 @@ fn face_at_on_mesh(st: &solidcraft_doc::ModelState, p: Pt, only: Option<&str>) -
         let mut near: Option<(u32, f64)> = None;
         for (t, f) in m.triangles.iter().zip(&m.tri_face) {
             let Some([a, bb, c]) = m.tri(t) else { continue };
-            let d = crate::cmd::mesh::point_triangle_dist(p, a, bb, c);
+            let d = cad_geom::simplify::closest_on_triangle(p, a, bb, c).dist(p);
             if near.is_none_or(|(_, nd)| d < nd) {
                 near = Some((*f, d));
             }
@@ -2454,6 +2505,46 @@ fn a_patterned_holes_edge_saved_on_a_piece_of_its_wall_is_found_when_the_wall_is
     assert!(locate(&saved, Vec3::new(-15., 5., 0.)).is_err());
     let (hole, _) = wall.rsplit_once('.').unwrap();
     assert!(locate(&saved.replace(&wall, &format!("{hole}.7")), rim).is_err());
+}
+
+/// #41120: a wider tube's wall goes through the end face of a branch and of its pattern copy, and
+/// leaves each in two pieces. A hole in the copy's end face finds its piece as the hole in the
+/// original's does, and takes the same material away.
+#[test]
+fn a_hole_on_a_pattern_copys_face_stays_when_a_size_change_splits_the_face() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "od", "expression": "70 mm"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "diameter": "od", "height": 120, "operation": "new_body"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "diameter": "od - 6 mm", "height": 120, "operation": "cut"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [0, 1, 0], "y_dir": [-1, 0, 1]}}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 28}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"name": "Branch", "operation": "join", "distance": 80}));
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Branch"], "axis": "Z", "count": 3, "angle": "360 deg"}));
+    // The middles of the two end faces, a third of a turn apart.
+    let height = 76.5685424949238;
+    let down = -std::f64::consts::FRAC_1_SQRT_2;
+    for (name, position, direction) in [
+        ("First", [56.568542494923804, 0.0, height], [down, 0.0, down]),
+        ("Copy", [-28.284271247461902, 48.98979485566356, height], [0.353553390593274, -0.612372435695795, down]),
+    ] {
+        run(&mut s, "solid.hole", json!({"name": name, "position": position, "direction": direction, "diameter": 8, "depth": 15}));
+    }
+    for od in [76, 80, 92, 70] {
+        run(&mut s, "parameters.change", json!({"name": "od", "expression": format!("{od} mm")}));
+        let [none, first, copy, both] = [[false, false], [true, false], [false, true], [true, true]].map(|made| {
+            for (name, made) in ["First", "Copy"].into_iter().zip(made) {
+                run(&mut s, "timeline.suppress", json!({"features": [name], "suppressed": !made}));
+            }
+            s.refresh();
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "od {od}: {:?}", s.model.results);
+            s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum::<f64>()
+        });
+        // The part looks the same after a third of a turn, so each hole takes the same away.
+        assert!(none - first > 100.0, "od {od}: {none} {first}");
+        assert!((first - copy).abs() < 1e-3, "od {od}: {first} {copy}");
+        assert!((none - first - copy + both).abs() < 1e-3, "od {od}: {none} {first} {copy} {both}");
+    }
 }
 
 /// Refs #10422: cutting down from a filleted cylinder cap must preserve the round rim.

@@ -66,6 +66,9 @@ fn standard_word(convention: Convention) -> &'static str {
         Convention::Iso2553_2019A { .. } => "iso2553_2019_a",
         Convention::Iso2553_2019B => "iso2553_2019_b",
         Convention::AwsA2_4_2020 => "aws_a2_4_2020",
+        Convention::JisZ3021_2016 => "jis_z_3021_2016",
+        Convention::GbT324_2008 { .. } => "gb_t_324_2008",
+        Convention::Gost2_312_72 { .. } => "gost_2_312_72",
     }
 }
 

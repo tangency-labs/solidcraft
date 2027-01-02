@@ -146,7 +146,8 @@ use crate::blend::feature_executive::{
     RebuildBrepType,
 };
 use crate::blend::fillet_executive::p1::is_radius_supported;
-use crate::blend::fillet_executive::session::FilletSession;
+use crate::blend::fillet_executive::session::{sized_failure, FilletSession};
+use crate::blend::fillet_executive::supported::SUPPORTED_TOLERANCES;
 use crate::blend::fillet_geom::p1::FilletErrorType;
 use crate::blend::fillet_removal::ring::RingFilletRemoval;
 use crate::blend::fillet_removal::{CylinderEnd, FilletRemoval};
@@ -4118,6 +4119,28 @@ fn rises_from(
     Ok((on - at).dot(out) > 0.0)
 }
 
+/// An outer round whose inside corner a shell left sharp: the wall takes all of its radius but
+/// a rest too small for a fillet ([`is_radius_supported`], solidcraft#30027).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SharpInside {
+    /// A point of the outer round, inside its face; `None` where none was found.
+    pub at: Option<crate::math::Point3>,
+    /// The radius left for the inside round: the outer round's less the wall.
+    pub radius: f64,
+    /// The least radius a fillet builds on the body.
+    pub least: f64,
+}
+
+/// What [`sharpen_inside_rounds`] did to the cavity's source.
+#[derive(Debug, Default)]
+pub(super) struct Sharpened {
+    /// Whether it took any round off, so that the source is not the body any more.
+    pub(super) changed: bool,
+    /// The rounds taken off though some radius was left for them inside. Not those the wall
+    /// takes whole: their inside corner is sharp in any shell.
+    pub(super) corners: Vec<SharpInside>,
+}
+
 /// On the private source of an open shell, take off convex rounds whose two walls
 /// move inward together and leave a positive radius too small for a fillet (#30027).
 /// Also remove an entire collapsed rim when it rides onto another collapsing round:
@@ -4128,9 +4151,9 @@ pub(super) fn sharpen_inside_rounds(
     b: &mut Brep,
     open: &[FaceId],
     wall: f64,
-) -> Result<bool> {
+) -> Result<Sharpened> {
     if open.is_empty() {
-        return Ok(false);
+        return Ok(Sharpened::default());
     }
     let faces = crate::topology::brep::p1::faces(b, None)?;
     let collapsed_rim = collapsed_round_rim(k, b, &faces, open, wall)?;
@@ -4151,15 +4174,24 @@ pub(super) fn sharpen_inside_rounds(
     } else {
         faces
     };
+    let only_rim = Sharpened {
+        changed: removed_rim,
+        corners: Vec::new(),
+    };
     let mut rounds = Vec::new();
+    let mut radii = Vec::new();
     for f in faces {
         k.check_cancelled(OP)?;
-        if !open.contains(&f) && inside_round_supports(k, b, f, open, wall, false)?.is_some() {
+        if open.contains(&f) {
+            continue;
+        }
+        if let Some(section) = inside_round_supports(k, b, f, open, wall, false)? {
             rounds.push(f);
+            radii.push((f, section.radius));
         }
     }
     if rounds.is_empty() {
-        return Ok(removed_rim);
+        return Ok(only_rim);
     }
     // Only the faces bordering the whole selection need to grow. A section at
     // the end of another section goes away with it.
@@ -4177,23 +4209,76 @@ pub(super) fn sharpen_inside_rounds(
                 continue;
             }
             let Some(s) = crate::topology::face::p2::surface(b, other)? else {
-                return Ok(removed_rim);
+                return Ok(only_rim);
             };
             if !grows_exactly(s)? {
-                return Ok(removed_rim);
+                return Ok(only_rim);
             }
         }
         // The chain edit joins opposite ends of four-sided sections. A lone
         // ring has no joins and uses the ordinary ring edit instead.
         if joins > 0 && (edges.len() != 4 || joins > 2) {
-            return Ok(removed_rim);
+            return Ok(only_rim);
         }
     }
 
+    // the points are read off the rounds before they go
+    let corners = sharp_corners(k, b, &radii, wall)?;
     // At a smooth corner all four edges of a section can be tangent. Remove
     // adjoining sections together so the chain identifies each section's ends.
     remove_cavity_rounds(k, b, open, &rounds)?;
-    Ok(true)
+    Ok(Sharpened {
+        changed: true,
+        corners,
+    })
+}
+
+/// The [`SharpInside`] of each of `rounds` (a face of `b` and its radius) under a wall of `wall`.
+/// A radius that differs from the wall by no more than the rounding of the two numbers
+/// ([`EFF_ZERO`](crate::math::EFF_ZERO) of it: 0.1 + 0.2 beside 0.3) is the wall's own, and leaves
+/// none.
+///
+/// The points only say where: finding them spends none of the shell's work budget, and one that
+/// is not found is left out. They are read off a copy, as the classifications may make UV trims
+/// on the body they read and the cavity is made from `b`.
+///
+/// # Errors
+/// A cancellation.
+fn sharp_corners(
+    k: &Kernel,
+    b: &Brep,
+    rounds: &[(FaceId, f64)],
+    wall: f64,
+) -> Result<Vec<SharpInside>> {
+    fn found<T>(r: Result<T>) -> Result<Option<T>> {
+        match r {
+            Err(e) if e.is_cancelled() => Err(e),
+            r => Ok(r.ok()),
+        }
+    }
+
+    let left: Vec<_> = rounds
+        .iter()
+        .map(|&(f, outer)| (f, outer, outer - wall))
+        .filter(|&(_, outer, radius)| radius > crate::math::EFF_ZERO * outer)
+        .collect();
+    if left.is_empty() {
+        return Ok(Vec::new());
+    }
+    let least = SUPPORTED_TOLERANCES * b.tolerance();
+    k.with_diagnostic_query(|k| {
+        let mut probe = found(b.clone_standing_for_self_keeping_definitions())?;
+        let mut corners = Vec::new();
+        for (f, _, radius) in left {
+            k.check_cancelled(OP)?;
+            let at = match &mut probe {
+                Some(probe) => found(super::wall_room::point_inside(k, probe, f))?.flatten(),
+                None => None,
+            };
+            corners.push(SharpInside { at, radius, least });
+        }
+        Ok(corners)
+    })
 }
 
 fn remove_cavity_rounds(
@@ -4323,6 +4408,8 @@ fn collapsed_round_rim(
 struct InsideRound {
     supports: [FaceId; 2],
     rails: [EdgeId; 2],
+    /// The outer round's radius.
+    radius: f64,
 }
 
 /// Recognition only nominates the rails. Prove the contacts on the actual
@@ -4528,6 +4615,7 @@ fn inside_round_supports(
     Ok(Some(InsideRound {
         supports: [a, z],
         rails: [*first, *last],
+        radius,
     }))
 }
 
@@ -5095,6 +5183,9 @@ impl OffsetFacesExecutive {
     /// `distance` in one local operation.
     fn move_by(&mut self, k: &mut Kernel, b: &mut Brep, distance: f64, tol: f64) -> Result<()> {
         let moved = marked_moved(b)?;
+        if local_operation::contract_offset_cone(k, b, &moved, distance)?.is_some() {
+            return Ok(());
+        }
         let make = OffsetGeometryCreation::new(distance.abs(), tol);
         if self.try_prepared_screw_offset(k, b, &moved, distance, tol)? {
             return Ok(());
@@ -5347,16 +5438,12 @@ impl OffsetFacesExecutive {
                 // (measured about the axis it had: a move that carries the face on further can
                 // leave it a spline)
                 let code = code_term(ii) * MARK_STRIDE + MARK_SUPPORT + code_term(side);
-                for f in crate::topology::brep::p1::faces(b, None)? {
-                    if FollowedBlendMark::has(b, Some(EntityRef::Face(f)), code)
-                        && reaches_past(b, f, end)?
-                    {
-                        return Err(self.refuse(
-                            OffsetFacesRefusal::Unsupported,
-                            "the round on a moved face would no longer meet the round it runs into, and the wall between the two cannot be put back yet",
-                            None,
-                        ));
-                    }
+                if support_reaches_past(b, code, end)? {
+                    return Err(self.refuse(
+                        OffsetFacesRefusal::Unsupported,
+                        "the round on a moved face would no longer meet the round it runs into, and the wall between the two cannot be put back yet",
+                        None,
+                    ));
                 }
             }
         }
@@ -5636,7 +5723,7 @@ impl OffsetFacesExecutive {
             if e.is_unported_or_cancelled() {
                 return Err(e);
             }
-            if code == FilletErrorType::NoRoom as i32 {
+            if put_back_has_no_room(code, &comment) {
                 return Err(self.refuse_after(
                     OffsetFacesRefusal::NoRoom,
                     "a blend that follows a moved face no longer fits",
@@ -5809,15 +5896,27 @@ fn touches_at_a_vertex(b: &Brep, face: FaceId, code: i64) -> Result<bool> {
     Ok(false)
 }
 
-/// Not in the fork (tangency-labs/solidcraft#39065): the ends, on `rb`'s side, of the cylinders
-/// across its rails.
+/// Not in the fork (tangency-labs/solidcraft#39065, #43491): per-rail cylinder bounds recorded
+/// before `take_off` — the natural domain end of each stationary cylinder support, and its
+/// equator bound when the opposite rail is a moved plane parallel to the cylinder's axis.
+#[derive(Clone, Copy, Default)]
+struct CylinderBounds {
+    domain: [Option<CylinderEnd>; 2],
+    equator: [Option<CylinderEnd>; 2],
+}
+
+/// Not in the fork (tangency-labs/solidcraft#39065, #43491): for each rail of `rb`, the end of a
+/// stationary cylinder across that rail and, when the opposite rail is a moved plane parallel to
+/// the cylinder's axis, the same end widened to the cylinder's equator (`CylinderEnd::at_equator`).
 ///
 /// # Errors
 ///
-/// Those of the topology queries and of [`CylinderEnd::nearest`].
-fn cylinder_ends(k: &Kernel, b: &Brep, rb: &Followed) -> Result<[Option<CylinderEnd>; 2]> {
-    let mut ends = [None; 2];
-    for (rail, end) in rb.rails.iter().zip(&mut ends) {
+/// Those of the topology queries, planarity checks, and [`CylinderEnd::nearest`].
+fn cylinder_ends(k: &Kernel, b: &Brep, rb: &Followed) -> Result<CylinderBounds> {
+    let mut domain = [None; 2];
+    let mut moved_plane_normals = [None; 2];
+    let tol = b.tolerance();
+    for (side, rail) in rb.rails.iter().enumerate() {
         let &Some(rail) = rail else {
             continue;
         };
@@ -5829,12 +5928,48 @@ fn cylinder_ends(k: &Kernel, b: &Brep, rb: &Followed) -> Result<[Option<Cylinder
             if Some(f) == rb.blend {
                 continue;
             }
-            if let Some(surface) = b.face(f)?.surface.as_ref() {
-                *end = CylinderEnd::nearest(k, surface, at)?;
+            let Some(surface) = b.face(f)?.surface.as_ref() else {
+                continue;
+            };
+            if FollowedBlendMark::has(b, Some(EntityRef::Face(f)), MARK_MOVED) {
+                let planar = surface.is_planar(k, tol)?;
+                if planar.is_planar {
+                    if let Some(slot) = moved_plane_normals.get_mut(side) {
+                        *slot = Some(planar.normal);
+                    }
+                }
+            } else if let Some(slot) = domain.get_mut(side) {
+                *slot = CylinderEnd::nearest(k, surface, at)?;
             }
         }
     }
-    Ok(ends)
+    let mut equator = [None; 2];
+    for side in 0..2 {
+        if let (Some(end), Some(normal)) = (
+            domain.get(side).copied().flatten(),
+            moved_plane_normals.get(1 - side).copied().flatten(),
+        ) {
+            if let Some(slot) = equator.get_mut(side) {
+                *slot = end.at_equator(normal);
+            }
+        }
+    }
+    Ok(CylinderBounds { domain, equator })
+}
+
+/// Not in the fork (tangency-labs/solidcraft#43491): whether any face marked with `code` already
+/// reaches past `end`.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn support_reaches_past(b: &Brep, code: i64, end: &CylinderEnd) -> Result<bool> {
+    for f in crate::topology::brep::p1::faces(b, None)? {
+        if FollowedBlendMark::has(b, Some(EntityRef::Face(f)), code) && reaches_past(b, f, end)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Not in the fork (tangency-labs/solidcraft#39065): whether face `f` has a vertex past `end`, by
@@ -6266,6 +6401,7 @@ impl OffsetFacesExecutive {
                 rb.rails = [None, None];
                 rb.rail_pieces.clear();
                 rb.taken_off = true;
+                rb.carried_on = ends.get(ii).map(|e| e.equator).unwrap_or_default();
                 let base = code_term(ii) * MARK_STRIDE;
                 FollowedBlendMark::add(b, Some(EntityRef::Edge(sharp)), base + MARK_SHARP)?;
                 progress = true;
@@ -6462,7 +6598,7 @@ impl OffsetFacesExecutive {
                             rb.rails = [None, None];
                             rb.rail_pieces.clear();
                             rb.taken_off = true;
-                            rb.carried_on = ends.get(alone).copied().unwrap_or_default();
+                            rb.carried_on = ends.get(alone).map(|e| e.domain).unwrap_or_default();
                         }
                         let base = code_term(alone) * MARK_STRIDE;
                         FollowedBlendMark::add(b, Some(EntityRef::Edge(sharp)), base + MARK_SHARP)?;
@@ -6572,11 +6708,25 @@ impl OffsetFacesExecutive {
                         None,
                     ));
                 }
+                let mut carried = [None; 2];
+                if let Some(bounds) = ends.get(lb) {
+                    for side in 0..2 {
+                        let code = base + MARK_SUPPORT + code_term(side);
+                        let bound = match bounds.domain.get(side).copied().flatten() {
+                            Some(end) if support_reaches_past(b, code, &end)? => Some(end),
+                            _ => bounds.equator.get(side).copied().flatten(),
+                        };
+                        if let Some(slot) = carried.get_mut(side) {
+                            *slot = bound;
+                        }
+                    }
+                }
                 if let Some(rb) = blends.get_mut(lb) {
                     rb.blend = None; // deleted
                     rb.rails = [None, None];
                     rb.rail_pieces.clear();
                     rb.taken_off = true;
+                    rb.carried_on = carried;
                 }
             }
             // (not in the fork) so does an edge a chamfer of held setbacks ended on, where the
@@ -8803,17 +8953,89 @@ fn round_reaches(
     Ok(false)
 }
 
+/// Whether the fillet's refusal `code` with `comment`, met while a face move puts its blends
+/// back, is a refusal for want of room ([`OffsetFacesRefusal::NoRoom`], a bare `NoRoom` to the
+/// caller) rather than a blend not put back, whose explanation the caller keeps. The crease
+/// trim's sized boundary overflow and the sized refusal of a round at a corner whose edges
+/// could not be computed ([`sized_failure`]) are
+/// `NoRoom` since #10843 only so a fillet can name the size that builds; here the blend keeps
+/// its own size, so they stay a blend not put back, with their explanation, as before (#36093
+/// review). The smooth corner's sized refusal
+/// ([`CORNER_FIT_SIZED`](crate::blend::fillet_executive::session::CORNER_FIT_SIZED)) was a
+/// bare `NoRoom` on `main` already and stays one. Pinned by
+/// `the_sized_boundary_overflow_keeps_its_explanation_in_a_face_move`,
+/// `the_sized_corner_refusal_keeps_its_explanation_in_a_face_move` and
+/// `the_smooth_corner_refusal_stays_no_room_in_a_face_move`.
+fn put_back_has_no_room(code: i32, comment: &str) -> bool {
+    code == FilletErrorType::NoRoom as i32 && sized_failure(comment).is_none()
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
     use super::*;
     use crate::blend::fillet_executive::api::fillet_edges;
+    use crate::blend::fillet_executive::session::{
+        BOUNDARY_OVERFLOW_SIZED, BUILDS_ON_ITS_FACES, CORNER_EDGES_FIT_SIZED, CORNER_FIT_SIZED,
+        SIDE_FACE_FIT_SIZED,
+    };
     use crate::boolean::api_brep::boolean_union;
     use crate::geom::attribute::AttributeStore;
     use crate::math::{Point3, Vec3};
     use crate::primitive::api_primitives::{create_box, create_cylinder};
     use crate::topology::vertex;
+
+    /// (#36093 review) A face move's put-back keeps the explanation of the crease trim's sized
+    /// boundary overflow: that refusal is a blend not put back, with its words, while every
+    /// other `NoRoom` of the fillet stays a refusal for want of room, as on main. Before the
+    /// review the overflow, a `NoRoom` since #10843, became a bare `NoRoom` and lost its words.
+    #[test]
+    fn the_sized_boundary_overflow_keeps_its_explanation_in_a_face_move() {
+        let no_room = FilletErrorType::NoRoom as i32;
+        assert!(!put_back_has_no_room(no_room, BOUNDARY_OVERFLOW_SIZED));
+        // any other stop of the trim, given its size
+        let sewn =
+            format!("Fillet Error: a blend past its faces does not sew{BUILDS_ON_ITS_FACES}");
+        assert!(!put_back_has_no_room(no_room, &sewn));
+        assert!(put_back_has_no_room(
+            no_room,
+            "Fillet Error: a blend past its faces would leave a strip of the body along an edge thinner than the part resolves: a smaller blend keeps it",
+        ));
+        assert!(put_back_has_no_room(no_room, ""));
+        assert!(!put_back_has_no_room(
+            FilletErrorType::BadMerge as i32,
+            BOUNDARY_OVERFLOW_SIZED
+        ));
+    }
+
+    /// (#36093 review) The sized refusal of a round at a corner whose edges could not be
+    /// computed keeps its explanation in a face move too: before #10843 sized it, that corner's
+    /// failure (code 3, or code 5 where the corner's edge missed a side face) was a blend not put
+    /// back. On the old classification it is a bare `NoRoom`.
+    #[test]
+    fn the_sized_corner_refusal_keeps_its_explanation_in_a_face_move() {
+        let no_room = FilletErrorType::NoRoom as i32;
+        assert!(!put_back_has_no_room(no_room, CORNER_EDGES_FIT_SIZED));
+        assert!(!put_back_has_no_room(no_room, SIDE_FACE_FIT_SIZED));
+        assert!(!put_back_has_no_room(
+            FilletErrorType::BadMerge as i32,
+            CORNER_EDGES_FIT_SIZED
+        ));
+    }
+
+    /// (#36093 review) The smooth corner's sized refusal ([`CORNER_FIT_SIZED`], a corner whose
+    /// geometry could not be computed, past a bound at a smooth edge) was a bare `NoRoom` in a
+    /// face move on `main`, and stays one: only the corner-edge refusal #10843 sized keeps its
+    /// explanation. When one comment served both, this refusal turned into a blend not put back.
+    #[test]
+    fn the_smooth_corner_refusal_stays_no_room_in_a_face_move() {
+        assert_ne!(CORNER_FIT_SIZED, CORNER_EDGES_FIT_SIZED);
+        assert!(
+            put_back_has_no_room(FilletErrorType::NoRoom as i32, CORNER_FIT_SIZED),
+            "the smooth corner's refusal is a bare NoRoom in a face move, as on main"
+        );
+    }
 
     /// The codes of `e`'s mark (empty without one).
     fn codes(b: &Brep, e: EntityRef) -> Vec<i64> {

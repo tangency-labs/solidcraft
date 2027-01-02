@@ -1899,6 +1899,15 @@ pub struct CapturePositionParams {
     /// Optional timeline feature name.
     #[serde(default)]
     pub name: Option<String>,
+    /// Whether to add a Capture Position entry to the timeline (default true). `false` keeps every
+    /// pending move as the component's placement, with no entry. A move that follows a parameter
+    /// stays pending then: only an entry keeps what it follows.
+    #[serde(default)]
+    pub timeline: Option<bool>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// What `component.capture_position` returns.
@@ -1911,6 +1920,9 @@ pub struct CapturePositionResult {
     /// The timeline feature created, when at least one move or joint was captured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feature: Option<u64>,
+    /// With `timeline: false`: how many moves stay pending because they follow a parameter.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pending: usize,
     /// The occurrences whose move was not kept, by name: the joints put them back where they hold
     /// them. Left out when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2092,6 +2104,12 @@ wraps_keys!(CopyParams, CopyKeys, "CopyParams");
 pub struct CopyResult {
     /// The new placement, by id.
     pub occurrence: u64,
+    /// The welds made along with it, by number: those wholly between its parts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub welds: Vec<String>,
+    /// What was told while those welds were built, and each one left out with why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weld_notes: Vec<String>,
     /// The component it places, by id.
     pub component: u64,
     /// When a Combine had used up a body of the part, tools not kept: the new placement places a
@@ -2202,6 +2220,12 @@ pub struct PasteNewResult {
     /// What was left behind or kept pointing outside the copy: links to bodies, sketches, planes,
     /// parameters and features outside it, and joints and motion across its boundary.
     pub notices: Vec<String>,
+    /// The welds made along with it, by number: those wholly between its parts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub welds: Vec<String>,
+    /// What was told while those welds were built, and each one left out with why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weld_notes: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2855,6 +2879,14 @@ pub struct MirrorComponentsResult {
     /// when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub independent: Vec<IndependentPlacement>,
+    /// Each opposite-hand part that could not take the mirror image of its source's mass override.
+    /// Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// The welds made along with it, by number: those wholly between its parts.
+    pub welds: Vec<String>,
+    /// What was told while those welds were built, and each one left out with why.
+    pub weld_notes: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2888,6 +2920,10 @@ pub struct PhysicalOverrideResult {
     /// The mass now saved in kg. Absent when cleared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mass: Option<f64>,
+    /// Each opposite-hand part that follows it and could not take the mirror image of the values.
+    /// Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
