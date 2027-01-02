@@ -132,7 +132,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             turn: FilletTurn = FilletTurn::Auto => *turn,
         } => {
             let mut p = json!({"radius": radius, "extend": extend});
-            // No row shows it: a fillet edited here keeps the turn it was made with.
+            // Only a constant round has a choice of turn; the default is left out.
             if *ftype == 0 && *turn != FilletTurn::Auto {
                 p["turn"] = json!(turn);
             }
@@ -696,11 +696,25 @@ fn fillet_face(picks: &[Sel], which: &str) -> Result<Value, String> {
     }
 }
 
-/// The rows Surface Fillet and Surface Chamfer share: what is left of the two surfaces, and
-/// whether a surface that stops short is extended to meet the other.
-fn fillet_trim_rows(host: &mut impl ToolBody, trim: &mut usize, extend: &mut bool) -> bool {
+/// Surface Fillet's Turns choices, in the order Fillet lists them.
+const SURFACE_FILLET_TURNS: [(&str, FilletTurn); 3] =
+    [("ui.fillet_turn_auto", FilletTurn::Auto), ("ui.fillet_turn_mitre", FilletTurn::Mitre), ("ui.fillet_turn_swept", FilletTurn::Swept)];
+
+/// The rows Surface Fillet and Surface Chamfer share: what is left of the two surfaces, whether a
+/// surface that stops short is extended to meet the other, and for a fillet that has the choice,
+/// how the rounds turn where the seam turns at a sharp edge (#32435).
+fn fillet_trim_rows(host: &mut impl ToolBody, trim: &mut usize, extend: &mut bool, turn: Option<&mut FilletTurn>) -> bool {
     let enter = render(host, [Field::choice("fillet_trim", "ui.trim", trim, &FILLET_TRIMS.map(|(label, _)| label))]);
-    render(host, [Field::section("fillet_options", "Options", true, vec![Field::toggle("extend", "Extend to meet", extend)])]);
+    let labels = SURFACE_FILLET_TURNS.map(|(label, _)| label);
+    let mut at = turn.as_deref().and_then(|turn| SURFACE_FILLET_TURNS.iter().position(|(_, t)| t == turn)).unwrap_or(0);
+    let mut options = vec![Field::toggle("extend", "Extend to meet", extend)];
+    if turn.is_some() {
+        options.push(Field::choice("sf_turn", "ui.fillet_turn", &mut at, &labels).with_help(tr!("ui.fillet_turn_tip")));
+    }
+    render(host, [Field::section("fillet_options", "Options", true, options)]);
+    if let (Some(turn), Some((_, chosen))) = (turn, SURFACE_FILLET_TURNS.get(at)) {
+        *turn = *chosen;
+    }
     enter
 }
 
@@ -975,15 +989,16 @@ pub(crate) fn rows(
             crate::mirror_edges::row(host, "match_order", order, mirror, &Construction::Match.offered(), None);
             crate::mirror_edges::sync_input(inputs, active, drafts, mirror.is_some());
         }
-        Surf::Fillet { radius, trim, extend, ftype, .. } => {
+        Surf::Fillet { radius, trim, extend, ftype, turn } => {
             // A hold line sets the radius along the seam, and its round is circular: nothing to choose.
-            if items(inputs, FILLET_HOLD).is_empty() {
+            let held = !items(inputs, FILLET_HOLD).is_empty();
+            if !held {
                 let labels = SURFACE_FILLET_TYPES.map(|(label, _)| label);
                 render(host, [Field::choice("fillet_type", "Type", ftype, &labels)]);
                 let chord = SURFACE_FILLET_TYPES.get(*ftype).is_some_and(|(_, t)| *t == SurfaceFilletType::Chord);
                 enter |= render(host, [Field::positive("radius", if chord { "Chord length" } else { "Radius" }, radius, "")]);
             }
-            enter |= fillet_trim_rows(host, trim, extend);
+            enter |= fillet_trim_rows(host, trim, extend, (!held && *ftype == 0).then_some(turn));
         }
         Surf::Chamfer { distance, ctype, distance2, angle, reference, flip, trim, extend } => {
             render(host, [Field::choice("ch_type", "Chamfer Type", ctype, &crate::dialogs::CHAMFER_TYPES)]);
@@ -998,7 +1013,7 @@ pub(crate) fn rows(
                 render(host, [Field::choice("ch_reference", "ui.surface_chamfer_reference", reference, &labels)]);
                 render(host, [Field::toggle("flip", "Flip", flip)]);
             }
-            enter |= fillet_trim_rows(host, trim, extend);
+            enter |= fillet_trim_rows(host, trim, extend, None);
         }
         Surf::Morph { map_mode, scale, tolerance, flip_u, flip_v, swap_uv, keep_original } => {
             enter |=
@@ -2546,9 +2561,10 @@ pub(crate) fn commands_in(
         && p.get("hold").is_some()
         && let Value::Object(m) = &mut p
     {
-        // Radius and Type are not shown beside a hold line. The radius is kept for when the line is
-        // taken away, but one that is no length is left out: it cannot be seen to be put right.
+        // Radius, Type and Turns are not shown beside a hold line. The radius is kept for when the
+        // line is taken away, but one that is no length is left out: it cannot be seen to be put right.
         m.remove("type");
+        m.remove("turn");
         if app.session.doc.eval(radius, ValueKind::Length).is_err() {
             m.remove("radius");
         }

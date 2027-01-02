@@ -4538,7 +4538,7 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
         p,
         json!({"a":{"body":"A", "point":[5.0,5.0,10.0]}, "b":{"body":"B", "point":[20.0,5.0,5.0]}, "radius":"3 mm", "trim":"first", "extend":true, "turn":"mitre"})
     );
-    // The window has no row for the turn: an edit sends the one saved, or nothing for the default,
+    // An edit sends the turn saved, or nothing for the default,
     // and none with a round that takes none (#32435).
     for (saved, kind, sent) in [
         (FilletTurn::Swept, SurfaceFilletType::Constant, json!("swept")),

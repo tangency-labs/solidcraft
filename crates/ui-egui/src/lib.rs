@@ -265,6 +265,8 @@ mod scale_tests;
 #[cfg(test)]
 mod surface_errors_tests;
 #[cfg(test)]
+mod surface_fillet_turn_dialog_tests;
+#[cfg(test)]
 mod surface_fullness_tests;
 #[cfg(test)]
 mod timeline_dependents_tests;
