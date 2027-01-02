@@ -358,8 +358,9 @@ struct Settled {
     stopped: bool,
     /// The bodies whose parts were healed (none when stopped).
     heals: Option<Arc<ImportHeals>>,
-    /// The run failed in the kernel outside any one check ([`gave_up`]): it is told of, and not kept
-    /// for the next read of the file ([`Ended::of`]), which checks the parts again.
+    /// The run failed in the kernel outside any one check ([`gave_up`]): it is told of, and kept
+    /// neither in the import store ([`Ended::of`]) nor in a design's saved model
+    /// ([`ImportChecks::gave_up`]), so the parts are checked when the file is read next.
     gave_up: bool,
 }
 
@@ -1038,6 +1039,12 @@ impl ImportChecks {
     /// The checks ended stopped by a token: their list is not complete.
     pub fn stopped(&self) -> bool {
         self.0.as_ref().and_then(|h| h.0.settled()).is_some_and(|s| s.stopped)
+    }
+
+    /// The run failed in the kernel part way, outside any one check: what it found says so of the
+    /// parts it had not checked, none was healed, and a later run may find more.
+    pub fn gave_up(&self) -> bool {
+        self.0.as_ref().and_then(|h| h.0.settled()).is_some_and(|s| s.gave_up)
     }
 
     /// No part was checked (none to check, or the report was read from a saved design).

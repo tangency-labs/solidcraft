@@ -12304,6 +12304,30 @@ fn an_import_whose_checks_failed_as_a_whole_is_checked_again_when_read_again() {
     store.wait_for(1);
 }
 
+/// An import whose checks were cancelled, or failed as a whole, is not taken from the recent reads
+/// again, which would leave its parts unchecked for as long as they hold it: the next read of the
+/// text checks them.
+#[test]
+fn an_import_whose_checks_were_cancelled_or_failed_is_not_a_recent_read() {
+    // what the cache holds is asserted below: no other test's read pushes ours out meanwhile
+    let _cache = super::recent_for_tests::hold();
+    let _defer = DeferredHere::on();
+    for what in ["cancelled", "failed"] {
+        let text = boxes_step(2, &format!("{what}, then read again"));
+        let first = step_import_shared(&text).unwrap();
+        assert!(Arc::ptr_eq(&first, &step_import_shared(&text).unwrap()), "{what}: one read while its checks wait");
+        if what == "cancelled" {
+            first.report.checks.cancel();
+        } else {
+            fail_after_one_part(&first.report.checks);
+        }
+        let again = step_import_shared(&text).unwrap();
+        assert!(!Arc::ptr_eq(&first, &again), "{what}: read again");
+        assert_eq!(again.report.checks.wait().as_deref(), Some(&Vec::new()), "{what}: both parts pass");
+        assert!(Arc::ptr_eq(&again, &step_import_shared(&text).unwrap()), "{what}: the checked read is the one held now");
+    }
+}
+
 /// The wall's faces lack trims and one corner of it lies off its edges. A measure makes the trims
 /// on the form every use of the body shares, and raises tolerances over that gap with them, so a
 /// check of that form passes. The part's check finds what it finds of a part nothing was asked of:

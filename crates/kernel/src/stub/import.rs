@@ -115,6 +115,11 @@ impl ImportChecks {
         false
     }
 
+    /// The run failed part way: the stub's never do.
+    pub fn gave_up(&self) -> bool {
+        false
+    }
+
     /// No part was checked: an import's report in the stub build.
     pub fn is_empty(&self) -> bool {
         self.0.is_none()
