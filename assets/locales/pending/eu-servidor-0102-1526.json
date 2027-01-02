@@ -1,0 +1,26 @@
+{
+  "eu": {
+    "weld_import.system_hint": "Identifikatzaileak nondik datozen, aukerakoa",
+    "weld_import.there": "Dagoeneko hor dagoen puntua",
+    "weld_import.there_refuse": "Jakinarazi arazo gisa",
+    "weld_import.there_skip": "Saltatu errenkada",
+    "weld_import.there_update": "Eguneratu soldadura bere identifikatzailearekin",
+    "weld_import.updated": "Eguneratuta",
+    "weld_import.weld": "Soldadura",
+    "weld_import.working": "Inportatzen…",
+    "weld_presets.confirm_delete": "Berretsi ezabatzea",
+    "weld_presets.delete": "Ezabatu",
+    "weld_presets.delete_prompt": "Ezabatu aurrezarpen pertsonal hau? Lehendik dauden soldadurak ez dira aldatuko.",
+    "weld_presets.invalid_settings": "Bete lehenik soldaduraren ezarpenak. Luzera etenek kopuru bat behar dute, edo haien juntura hautatu behar da.",
+    "weld_presets.overwrite": "Gorde aldaketak hautatutako aurrezarpenean",
+    "weld_presets.preset": "Aurrezarpena",
+    "weld_presets.rename": "Aldatu izena",
+    "weld_presets.save": "Gorde berri gisa",
+    "weld_presets.scope": "Zure profilean gordeta, proiektu guztietarako.",
+    "weld_presets.select": "Hautatu aurrezarpen bat",
+    "weld_presets.star": "Finkatu goian",
+    "weld_presets.title": "Aurrezarpen pertsonalak",
+    "weld_presets.unstar": "Askatu",
+    "weld_presets.unsupported": "Aurrezarpen honek bertsio honek erabil ezin dituen ezarpenak ditu."
+  }
+}
