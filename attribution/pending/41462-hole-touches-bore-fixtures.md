@@ -1,3 +1,0 @@
-| `crates/engine/src/tests/fixtures/hole-touches-bore-refused-0.74.0.sc` | SolidCraft contributors | made for the test of #41462, not from anyone's model: a block with a bore, a lip in it and a hole, saved by the SolidCraft 0.74.0 release CLI | MIT OR Apache-2.0 |
-| `solidcore/crates/solidcore-ops/tests/data/issue_41462_bore_with_a_lip.smb` | SolidCraft contributors | made for the test of #41462, not from anyone's model: the same block, as SolidCraft hands it to its kernel | MIT OR Apache-2.0 |
-| `solidcore/crates/solidcore-ops/tests/data/issue_41462_hole.smb` | SolidCraft contributors | made for the test of #41462, not from anyone's model: the hole's cylinder, as SolidCraft hands it to its kernel | MIT OR Apache-2.0 |

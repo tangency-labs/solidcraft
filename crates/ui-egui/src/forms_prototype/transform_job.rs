@@ -357,8 +357,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context) {
     let (tx, done) = std::sync::mpsc::channel();
     let wake = ctx.clone();
     let launched = job.and_then(|job| {
-        std::thread::Builder::new()
-            .name("form-transform".into())
+        solidcraft_engine::kernel::kernel_thread("form-transform")
             .spawn(move || {
                 let result = job.compute().map_err(|error| error.to_string());
                 drop(permit);

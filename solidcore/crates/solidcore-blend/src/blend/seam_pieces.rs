@@ -362,21 +362,29 @@ pub fn chain_off_short_seam_pieces(
         let Some(surface) = b.face(f)?.surface.clone() else {
             continue;
         };
+        // a turn before may have joined pieces of the chain on this face, its old seam's
+        // pieces now one edge: the gap is read from the chain's edges still on `b` (a bored
+        // ball's rim, split by the bore's seam and the ball's: once the bore's seam is turned
+        // its two pieces are one edge, and the ball's face was read with the gone piece, "edge
+        // not found"; a turned cup's outer and inner wall, solidcraft#35655)
+        let present: Vec<EdgeId> = live
+            .iter()
+            .copied()
+            .filter(|&e| b.edge(e).is_ok())
+            .collect();
         let turned = if matches!(surface.kind(), SurfaceKind::Cone(_) | SurfaceKind::Torus(_)) {
-            turned_about_axis(k, b, f, &live)?
+            // where such seams are left, the gone piece is read too: the turn fails, and with it
+            // all of them, and the caller blends the body as it is
+            let joined = present.len() < live.len();
+            let read = if joined && !turns_seam() {
+                &live
+            } else {
+                &present
+            };
+            turned_about_axis(k, b, f, read)?
         } else if matches!(surface.kind(), SurfaceKind::Sphere(_)) {
-            ball_turned_mid_chain(k, b, f, &live)?
+            ball_turned_mid_chain(k, b, f, &present)?
         } else {
-            // a turn before may have joined pieces of the chain on this face, its old seam's
-            // pieces now one edge: the gap is read from the chain's edges still on `b` (a bored
-            // ball's rim, split by the bore's seam and the ball's: once the bore's seam is
-            // turned its two pieces are one edge, and the ball's face was read with the gone
-            // piece, "edge not found")
-            let present: Vec<EdgeId> = live
-                .iter()
-                .copied()
-                .filter(|&e| b.edge(e).is_ok())
-                .collect();
             spline_seam_in_gap(k, b, f, &present)?
         };
         let Some(turned) = turned else {
@@ -941,6 +949,7 @@ fn pieces(
                             &seam_faces,
                             reach,
                         )?)
+                    || within_seam_end_reach(k, b, [e, n], at, edges, reach)?
             };
             if !short {
                 continue;
@@ -1977,6 +1986,59 @@ pub fn with_swept_walls<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// What is done with the seams that only the rules of solidcraft#35655 move off a chain, per
+/// thread: one whose own edge runs acutely beside a piece of the chain at its vertex
+/// ([`within_seam_end_reach`]), and a cone's or a torus's where a turn before joined pieces of
+/// the chain on it ([`chain_off_short_seam_pieces`]; without that rule the turn fails there).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeamTurns {
+    /// They are moved.
+    Moved,
+    /// As [`SeamTurns::Moved`]; `true` once one was.
+    Watched(bool),
+    /// They stay where they are.
+    Left,
+}
+
+std::thread_local! {
+    /// This thread's [`SeamTurns`] ([`with_seam_turns`]).
+    static SEAM_TURNS: std::cell::Cell<SeamTurns> =
+        const { std::cell::Cell::new(SeamTurns::Moved) };
+}
+
+/// This thread's [`SeamTurns`].
+#[must_use]
+pub fn seam_turns() -> SeamTurns {
+    SEAM_TURNS.with(std::cell::Cell::get)
+}
+
+/// Whether a seam that only the rules of [`SeamTurns`] move is moved, noting it where they are
+/// watched.
+fn turns_seam() -> bool {
+    match seam_turns() {
+        SeamTurns::Left => return false,
+        SeamTurns::Watched(_) => SEAM_TURNS.with(|c| c.set(SeamTurns::Watched(true))),
+        SeamTurns::Moved => {}
+    }
+    true
+}
+
+/// `f` with this thread's [`SeamTurns`] `how`, put back as it was afterwards, and what `f`
+/// left it.
+pub fn with_seam_turns<T>(how: SeamTurns, f: impl FnOnce() -> T) -> (T, SeamTurns) {
+    struct Restore(SeamTurns);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            SEAM_TURNS.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(SEAM_TURNS.with(|c| c.replace(how)));
+    let made = f();
+    let left = seam_turns();
+    (made, left)
+}
+
 /// What is done with the seams a chamfer that was refused is built once more without
 /// ([`with_seams_cleared`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2491,6 +2553,36 @@ fn ends_in_cusp(
         }
         if leaving(k, b, x, v)?.is_some_and(|tx| te.dot(tx) >= cusp) {
             return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether one of the two `pieces` of the chain `edges` at the seam's vertex `at` is proved no
+/// longer than the blend reaches along it from there: [`within_corner_reach`] with the factor of
+/// the seam's own edge running acutely beside the piece (a revolved face's generator meeting the
+/// chain where it crosses the seam), counted as a side edge at the far end is
+/// (solidcraft#35655). Asked last, of a chain no other rule finds short there, so that
+/// [`with_seam_turns`] learns of the seams this rule alone moves. Under
+/// [`SeamTurns::Left`], `false`.
+///
+/// # Errors
+/// Those of [`within_corner_reach`].
+fn within_seam_end_reach(
+    k: &Kernel,
+    b: &Brep,
+    pieces: [EdgeId; 2],
+    at: VertexId,
+    edges: &[EdgeId],
+    reach: f64,
+) -> Result<bool> {
+    if seam_turns() == SeamTurns::Left {
+        return Ok(false);
+    }
+    for piece in pieces {
+        let factor = corner_reach_factor(k, b, piece, at, edges, k.tolerances.ang_tol_deg)?;
+        if no_longer_than(k, b, piece, reach * factor)? {
+            return Ok(turns_seam());
         }
     }
     Ok(false)
