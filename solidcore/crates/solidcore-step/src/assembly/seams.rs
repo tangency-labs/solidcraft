@@ -5172,6 +5172,12 @@ impl Assembly<'_> {
                 super::go_on()?;
                 let edge = self.edges.get(e as usize).ok_or("edge reference")?;
                 let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
+                // The edge's ends that are meetings already, each with the reach it was taken by.
+                let mut ends = Vec::new();
+                for &v in &edge.vertices {
+                    let p = self.vpoint(v)?;
+                    ends.push((p, self.seam_reach(p, *start, *dir, eval).map_or(self.tol, |(_, reach)| reach)));
+                }
                 let mut roots = crate::kernel::curve_meetings(&edge.curve, edge.interval, line, [lo, hi], self.tol)?;
                 // Fitted edges need not meet the surface in 3D. Keep the projected crossings
                 // the reader already uses for them, alongside the geometric meetings. This
@@ -5187,9 +5193,11 @@ impl Assembly<'_> {
                 for [mut t, at] in roots {
                     super::go_on()?;
                     let p = c.point(t).ok_or("edge point")?;
-                    // A meeting within the tolerance of an end uses that end's vertex, already
-                    // collected above; never make a tolerance-sized edge beside it.
-                    if edge.vertices.iter().any(|&v| self.vpoint(v).is_ok_and(|q| q.dist(p) <= self.tol)) {
+                    // A meeting within an end's reach is that end's vertex, already collected
+                    // above. A vertex's reach is the file's tolerance or, where the vertex lies off
+                    // the surface, its distance from it: a split nearer than that would leave an
+                    // edge shorter than its own end vertex is exact.
+                    if ends.iter().any(|&(q, reach)| q.dist(p) <= reach) {
                         continue;
                     }
                     // Keep a meeting at a knot exactly at that knot, as `crossing` does. The
@@ -5240,15 +5248,20 @@ impl Assembly<'_> {
     /// The across-seam parameter of a point on the seam, using the same vertex reach as
     /// `seam_start`: the file's tolerance or its own measured distance from the surface.
     fn seam_position(&self, p: Vec3, start: f64, d: usize, eval: &SurfaceEval) -> Option<f64> {
+        self.seam_reach(p, start, d, eval).map(|(across, _)| across)
+    }
+
+    /// [`Self::seam_position`] with the reach by which the point is on the seam.
+    fn seam_reach(&self, p: Vec3, start: f64, d: usize, eval: &SurfaceEval) -> Option<(f64, f64)> {
         let q = eval.project(p, None, f64::INFINITY)?;
         let on = if d == 0 { [start, q[1]] } else { [q[0], start] };
         let c = eval.point(on)?;
         if c.dist(p) <= self.tol {
-            return q.get(1 - d).copied();
+            return Some((*q.get(1 - d)?, self.tol));
         }
         let foot = eval.point(q)?;
         let reach = self.tol.max(foot.dist(p)).min(super::MAX_TOLERANCE);
-        if c.dist(foot) <= reach { q.get(1 - d).copied() } else { None }
+        if c.dist(foot) <= reach { Some((*q.get(1 - d)?, reach)) } else { None }
     }
 
     /// The parameter inside edge `e`'s interval where its curve reaches the value `target` of
