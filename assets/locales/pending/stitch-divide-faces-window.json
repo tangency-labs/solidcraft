@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.stitch_divide_faces": "Divide faces where surfaces end on them",
+    "ui.stitch_divide_faces_tip": "Where an edge of one surface lies inside a face of another, such as the foot of a wall on a wider floor, the face is divided along it and the two are joined there. Off: they stay apart. With a solid among the picks no face is divided."
+  },
+  "ar": {
+    "ui.stitch_divide_faces": "تقسيم الأوجه حيث تنتهي أسطح عليها",
+    "ui.stitch_divide_faces_tip": "عندما تقع حافة سطح داخل وجه سطح آخر، مثل أسفل جدار على أرضية أعرض منه، يُقسَّم الوجه على طولها ويُوصل السطحان هناك. عند الإيقاف يبقيان منفصلين. إذا كان بين العناصر المحددة جسم صلب فلا يُقسَّم أي وجه."
+  },
+  "de": {
+    "ui.stitch_divide_faces": "Flächen teilen, wo andere darauf enden",
+    "ui.stitch_divide_faces_tip": "Wo eine Kante einer Oberfläche innerhalb einer Fläche einer anderen liegt, etwa der Fuß einer Wand auf einem breiteren Boden, wird die Fläche entlang der Kante geteilt und beide werden dort verbunden. Aus: Sie bleiben getrennt. Ist ein Volumenkörper dabei, wird keine Fläche geteilt."
+  },
+  "he": {
+    "ui.stitch_divide_faces": "חלוקת פאות במקום שבו משטחים מסתיימים עליהן",
+    "ui.stitch_divide_faces_tip": "כשקצה של משטח אחד נמצא בתוך פאה של אחר, כמו תחתית של קיר על רצפה רחבה ממנו, הפאה מחולקת לאורכו והשניים מחוברים שם. כבוי: הם נשארים נפרדים. אם יש גוף מוצק בין הבחירות, שום פאה אינה מחולקת."
+  },
+  "ja": {
+    "ui.stitch_divide_faces": "サーフェスの端が載る面を分割",
+    "ui.stitch_divide_faces_tip": "幅の広い床に立つ壁の下端のように、あるサーフェスのエッジが別のサーフェスの面の内側にある場合、面をそのエッジに沿って分割し、そこで両者をつなぎます。オフの場合は離れたままです。選択にソリッドが含まれると、面は分割されません。"
+  },
+  "ko": {
+    "ui.stitch_divide_faces": "서피스가 끝나는 면 분할",
+    "ui.stitch_divide_faces_tip": "더 넓은 바닥 위에 선 벽의 아래쪽처럼 한 서피스의 모서리가 다른 서피스의 면 안쪽에 있으면, 그 모서리를 따라 면을 분할하고 둘을 그곳에서 연결합니다. 끄면 서로 떨어진 채로 남습니다. 선택 항목에 솔리드가 있으면 면을 분할하지 않습니다."
+  },
+  "vi": {
+    "ui.stitch_divide_faces": "Chia mặt tại nơi bề mặt khác kết thúc trên đó",
+    "ui.stitch_divide_faces_tip": "Khi cạnh của một bề mặt nằm bên trong một mặt của bề mặt khác, như chân tường trên sàn rộng hơn, mặt đó được chia dọc theo cạnh và hai bề mặt được nối tại đó. Tắt: chúng vẫn tách rời. Nếu có khối đặc trong các mục đã chọn thì không mặt nào được chia."
+  },
+  "zh": {
+    "ui.stitch_divide_faces": "在曲面终止处分割面",
+    "ui.stitch_divide_faces_tip": "当一个曲面的边位于另一个曲面的面内时，例如较宽地面上墙体的底边，该面会沿这条边分割，两者在此处连接。关闭时它们保持分离。如果所选对象中有实体，则不分割任何面。"
+  }
+}

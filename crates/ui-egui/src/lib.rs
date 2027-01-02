@@ -250,6 +250,8 @@ mod prompt_cards_tests;
 #[cfg(test)]
 mod scale_tests;
 #[cfg(test)]
+mod stitch_divide_dialog_tests;
+#[cfg(test)]
 mod surface_errors_tests;
 #[cfg(test)]
 mod surface_fullness_tests;

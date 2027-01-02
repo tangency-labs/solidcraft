@@ -41,11 +41,12 @@ crate::dialog_descriptor::dialog_descriptors! {
             show_advanced: bool = false => tolerance.is_some(),
         } => json!({"distance": distance, "corners": if *apart { "apart" } else { "extended" }});
         Stitch("surface.stitch", "STITCH", [("Surfaces", crate::selection::BODY_OR_FEATURE, true)],
-            FeatureKind::Stitch { tolerance, allow_open, stays_surface, .. }) {
+            FeatureKind::Stitch { tolerance, allow_open, stays_surface, divide_faces, .. }) {
             tolerance: String = String::new() => if tolerance.trim() == "0" { String::new() } else { tolerance.to_string() },
             allow_open: bool = false => *allow_open,
             stays_surface: bool = false => *stays_surface,
-        } => json!({"allow_open": allow_open, "stays_surface": stays_surface});
+            divide_faces: bool = false => *divide_faces,
+        } => json!({"allow_open": allow_open, "stays_surface": stays_surface, "divide_faces": divide_faces});
         Thicken("surface.thicken", "THICKEN", [("Surfaces", crate::selection::BODY_OR_FEATURE, true)],
             FeatureKind::Thicken { thickness, symmetric, operation, .. }) {
             thickness: String = "2 mm".into() => thickness.to_string(),
@@ -968,7 +969,7 @@ pub(crate) fn rows(
                 )],
             );
         }
-        Surf::Stitch { tolerance, allow_open, stays_surface } => {
+        Surf::Stitch { tolerance, allow_open, stays_surface, divide_faces } => {
             enter |= render(
                 host,
                 [Field::expr("tolerance", "Tolerance", tolerance, tr!("ui.stitch_tolerance_hint")).with_help(tr!("ui.stitch_tolerance_tip"))],
@@ -980,6 +981,7 @@ pub(crate) fn rows(
                     vec![
                         Field::toggle("stays_surface", "ui.keep_as_surface", stays_surface).with_help(tr!("ui.stitch_keep_surface_tip")),
                         Field::toggle("allow_open", "ui.stitch_allow_open", allow_open).with_help(tr!("ui.stitch_allow_open_tip")),
+                        Field::toggle("divide_faces", "ui.stitch_divide_faces", divide_faces).with_help(tr!("ui.stitch_divide_faces_tip")),
                     ],
                 )],
             );
