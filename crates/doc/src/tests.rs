@@ -12457,6 +12457,43 @@ fn a_moved_points_marked_number_stays_in_millimetres() {
     assert_eq!(d.eval_point(&p).unwrap(), Vec3::new(14.0, 2.5, 0.0), "{p:?}");
 }
 
+/// A point of expressions carried into a turned frame and back, as Edit Feature shows a plane of
+/// a turned component and saves it, comes back as it went (#46714). Each coordinate was wrapped
+/// again on each way: `(20 mm)`, `((s))` and `-1 * (-10 mm)` after one OK. A quarter turn about X
+/// takes (x, y, z) to (x, -z, y), so `[20, s, 10]` shows as `[20 mm, -10 mm, s]`; back, y is the
+/// shown z and z is minus the shown y: `[20 mm, s, 10 mm]`, a number beside an expression keeping
+/// its unit. Any other turn and move: each term is collected from the three coordinates, with the
+/// factor it went out with to rounding (cos² + sin² for it, cos sin - sin cos for the others), and
+/// the move and its inverse leave nothing.
+#[test]
+fn a_point_carried_out_of_a_turned_frame_and_back_keeps_its_text() {
+    let mut d = Document::new("t");
+    for (name, value) in [("s", "5 mm"), ("t", "2 mm"), ("w", "40 mm")] {
+        d.set_param(name, value, None, None).unwrap();
+    }
+    let text = |p: &PointExpr| p.clone().map(String::from);
+    let quarter = crate::rigid(Vec3::ZERO, Vec3::ZERO, Vec3::X, std::f64::consts::FRAC_PI_2);
+    let back = crate::mat_inverse(&quarter).unwrap();
+    let mut p: PointExpr = ["20".into(), "s".into(), "10".into()];
+    // 70 OKs: more than the 64 levels an expression may nest.
+    for _ in 0..70 {
+        map_point_expr(&quarter, &mut p);
+        assert_eq!(text(&p), ["20 mm", "-10 mm", "s"]);
+        map_point_expr(&back, &mut p);
+        assert_eq!(text(&p), ["20 mm", "s", "10 mm"]);
+    }
+    assert_eq!(d.eval_point(&p).unwrap(), Vec3::new(20.0, 5.0, 10.0));
+    let turn = crate::rigid(Vec3::new(12.7, -3.0, 40.0), Vec3::new(1.0, 2.0, 3.0), Vec3::new(1.0, 2.0, 2.0), 0.3);
+    let back = crate::mat_inverse(&turn).unwrap();
+    let written: PointExpr = ["s + t".into(), "w / 2".into(), "-max(s, t)".into()];
+    let mut p = written.clone();
+    for _ in 0..70 {
+        map_point_expr(&turn, &mut p);
+        map_point_expr(&back, &mut p);
+        assert_eq!(text(&p), text(&written));
+    }
+}
+
 /// The model a feature is built from keeps each component's bodies in that component's own frame.
 /// A hole drilled into a plate of one component, while another component placed 500 mm away holds
 /// a block that, in its own frame, crosses the hole's column above the plate: the hole's run-on
