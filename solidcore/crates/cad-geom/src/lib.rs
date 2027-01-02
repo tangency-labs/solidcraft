@@ -80,6 +80,7 @@ pub mod edge_ends;
 pub mod edge_line;
 pub mod edge_sides;
 pub mod eigen;
+pub mod elastica;
 pub mod ellipse_distance;
 pub mod emboss_patch;
 pub mod endpoint_incidence;
