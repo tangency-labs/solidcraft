@@ -1,0 +1,1 @@
+blend: a face boundary whose curve on the face had slipped along its edge, which Check Body called wrong, is fitted again (#42935)

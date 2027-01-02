@@ -43,9 +43,9 @@ use solidcore::surface::face_surface::record_face;
 use solidcore::surface::procedural_blend::convert::face_definition;
 use solidcore::surface::procedural_sweep::record::face_sweep;
 use solidcore::surface::surface::p2::SurfaceKind;
-use solidcore::topology::brep::create_missing_uv_trim_curves;
 use solidcore::topology::brep::outer_shells::outer_shells;
 use solidcore::topology::brep::p1 as bl;
+use solidcore::topology::brep::{create_missing_uv_trim_curves, refit_slipped_uv_trim_curves};
 use solidcore::topology::brep_data::{BrepData, NO_OBJECT, UNDEF_ULONG};
 use solidcore::topology::brep_data_write::{data_regions, FromBrepEnv};
 use solidcore::topology::loopuse::notify_ref;
@@ -150,7 +150,8 @@ struct Edge {
 
 /// The kernel's body as the record, in canonical order, and the kernel entity each record
 /// face, edge and vertex is. Every use on a face without a UV trim first gets the kernel's own
-/// (`GetOrCreateUVTrimCurve`), which is why the body is taken `&mut`.
+/// (`GetOrCreateUVTrimCurve`), and a trim that has slipped along its edge by more than the record
+/// allows is fitted again (tangency-labs/solidcraft#42935), which is why the body is taken `&mut`.
 ///
 /// # Errors
 ///
@@ -160,6 +161,7 @@ struct Edge {
 /// together or a record that does not validate.
 pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
     create_missing_uv_trim_curves(k, b)?;
+    refit_slipped_uv_trim_curves(k, b)?;
     let b: &Brep = b;
     let store = AttributeStore::default();
     let records = NotifyRecords::new();
