@@ -7455,3 +7455,42 @@ fn stop_at_contact_keeps_the_expression_of_a_move_left_pending() {
     stands_at(&h, 5.0);
     assert!(h.app.session.pending_moves.contains_key(&slider));
 }
+
+/// A tube (Ø20 outside, Ø12 inside) 100 mm along Z, and the id of its extrude.
+fn tube_100(h: &mut crate::scenario::Harness) -> u64 {
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+    h.app.run("sketch.circle", json!({"center": [0, 0], "radius": 10})).unwrap();
+    h.app.run("sketch.circle", json!({"center": [0, 0], "radius": 6})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch": "S", "distance": "100 mm", "profiles": [{"at": [8, 0]}]})).unwrap()["feature"].as_u64().unwrap()
+}
+
+/// #45135: a Point to Point copy stays end to end with its tube when the tube gets shorter, and
+/// it reopens in Point to Point.
+#[test]
+fn a_point_to_point_copy_follows_its_points_when_the_length_changes() {
+    let mut h = crate::scenario::Harness::new();
+    let extrude = tube_100(&mut h);
+    h.app.start("solid.move");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.kind = kind(POINT_TO_POINT, &h.app.session.doc);
+    d.inputs = inputs(POINT_TO_POINT);
+    d.inputs[0].items = vec![body("Body1")];
+    d.inputs[1].items = vec![Sel::Vertex { body: "Body1".into(), point: Vec3::ZERO }];
+    d.inputs[2].items = vec![Sel::Vertex { body: "Body1".into(), point: Vec3::new(0.0, 0.0, 100.0) }];
+    d.extra.insert("copy".into(), json!(true));
+    press_ok(&mut h);
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let spans = |h: &crate::scenario::Harness| -> Vec<(f64, f64)> {
+        let st = h.app.session.world_state().unwrap();
+        st.bodies.iter().map(|b| b.body.exact_bounds().unwrap()).map(|b| (b.min.z, b.max.z)).collect()
+    };
+    println!("saved {}", serde_json::to_string(&h.app.session.doc.feature(id).unwrap().kind).unwrap());
+    println!("before {:?}", spans(&h));
+    h.app.run("timeline.edit", json!({"feature": extrude, "set": {"distance": "50 mm"}})).unwrap();
+    println!("after {:?}", spans(&h));
+    h.app.edit_feature(id);
+    h.settle();
+    println!("reopened {:?}", h.app.dialog.as_ref().unwrap().kind);
+    assert!((spans(&h)[1].0 - 50.0).abs() < 1e-6, "the copy starts where the tube ends: {:?}", spans(&h));
+}
