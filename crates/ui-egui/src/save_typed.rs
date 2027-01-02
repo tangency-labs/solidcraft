@@ -127,6 +127,14 @@ pub(crate) fn in_dialog_window(app: &mut SolveApp, ctx: &egui::Context, free: bo
     }
 }
 
+/// Whether a save asked for in a box of the dialog's own window, of the design the app holds, still takes that
+/// box's value: the window stays until it has, since the docked card's boxes are others (#34244 review).
+pub(crate) fn takes_value(app: &SolveApp) -> bool {
+    app.save_typed.as_ref().is_some_and(|asked| {
+        asked.window == crate::dialog_window::viewport() && asked.design == app.session.uid && !matches!(asked.stage, Stage::Computing)
+    })
+}
+
 /// The box of the dialog's own window that gave its value to a save in the frame before: it has the
 /// keyboard again before that window reads its keys, which are still the box's.
 pub(crate) fn box_left(app: &SolveApp) -> Option<egui::Id> {

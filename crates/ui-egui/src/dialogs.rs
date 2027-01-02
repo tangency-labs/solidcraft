@@ -10265,6 +10265,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 // Ctrl+S in a field of the window takes the typed value first, as in the docked card.
                 if own_window {
                     crate::save_typed::in_dialog_window(app, ctx, !under_modal && !keys_blocked);
+                    chords.value_out.set(crate::save_typed::takes_value(app));
                 }
             }
             // An Escape a popup or menu of the card takes closes that alone (#34244 review).
@@ -10456,14 +10457,22 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         let released = pick_before.take();
         let clicked_out = released.is_some();
         let picked = released.is_some_and(|before| crate::dialog_drag_undo::picked_in_window(&mut d, before));
+        // A click that picked nothing forgets the drags, and so does typing; Dock Dialog is no edit of
+        // the form and keeps them (#34244 review). Before a step of the same input batch: one made now
+        // would put the whole form back to before the drag, the option just clicked with it. An Undo
+        // then goes on to the design, as it does behind a click in a docked card.
+        let edited = clicked_out && !picked && !window_pressed.get();
+        if window_keys.typed || edited {
+            crate::dialog_drag_undo::forget(&mut d);
+        }
         // A key the dialog could not step after all goes on to the design's history, as the main
         // window's shortcuts take it for a docked card: queued, so it runs once the dialog is back
         // in the app and through the same input owners as the window's other keys. A Redo the
-        // window claimed for a step that a pick of the same input batch has just dropped goes
-        // nowhere: the new pick ended that redo, and the design's own Redo is not what was
+        // window claimed for a step that a click of the same input batch has just dropped goes
+        // nowhere: the click ended that redo, and the design's own Redo is not what was
         // pressed for (#34244 review).
         if let Some(back) = window_keys.step
-            && (back || !picked)
+            && (back || !(picked || edited))
             && !crate::dialog_drag_undo::step(&mut d, back)
             && let Some(key) = (if back { chords.undo.first().or(chords.undo_after_click.first()) } else { chords.redo.first() })
         {
@@ -10506,11 +10515,6 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             if ok {
                 apply_again = now == Action::Apply;
             }
-        }
-        // A click that picked nothing forgets the drags, after the step above, and so does typing;
-        // Dock Dialog is no edit of the form and keeps them (#34244 review).
-        if window_keys.typed || (clicked_out && !picked && !window_pressed.get()) {
-            crate::dialog_drag_undo::forget(&mut d);
         }
         if window_pressed.get() {
             // the header's press and release went to the workspace tracker as a click that
@@ -11562,21 +11566,23 @@ pub(crate) fn confirm_again(app: &mut SolveApp) {
     }
 }
 
+/// Whether `press` can confirm a dialog from its value box: a function key or a Ctrl chord. Any other key types
+/// there (with Alt and AltGr too) or moves the cursor, and is the box's.
+pub(crate) fn confirms_from_value(press: &crate::keymap::ChordKey) -> bool {
+    let function = (egui::Key::F1..=egui::Key::F35).contains(&press.key);
+    !press.repeat && (function || (press.raw.command && !press.raw.alt))
+}
+
 /// Dialog Apply's and Dialog OK's keys while the open dialog's value box has the keyboard, where a click in the
-/// view puts it for a size to be typed (#24180). True where one ran; the key is then used up. Only a function key
-/// or a Ctrl chord: any other key types there (with Alt and AltGr too) or moves the cursor, and is the box's. No
-/// other command's key runs.
+/// view puts it for a size to be typed (#24180). True where one ran; the key is then used up. Only a key that
+/// types nothing there ([`confirms_from_value`]). No other command's key runs.
 pub(crate) fn confirm_by_key(app: &mut SolveApp, ctx: &egui::Context) -> bool {
     let focus = ctx.memory(|memory| memory.focused());
     if focus.is_none() || focus != app.dialog.as_ref().and_then(Dialog::value_focus) {
         return false;
     }
     let presses: Vec<crate::keymap::ChordKey> = ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed && !c.repeat).collect());
-    for press in presses {
-        let function = (egui::Key::F1..=egui::Key::F35).contains(&press.key);
-        if !function && (!press.raw.command || press.raw.alt) {
-            continue;
-        }
+    for press in presses.into_iter().filter(confirms_from_value) {
         let run: fn(&mut SolveApp) = match crate::keymap::command_for(app, &crate::keymap::key_name(press.key, press.raw)) {
             Some("ui.dialog_apply") => confirm_again,
             Some("ui.dialog_ok") => confirm,

@@ -48,6 +48,10 @@ pub(crate) struct DialogWindow {
     /// ([`run_keys`]): [`drop_keys`], at the end of the same pass, leaves them for the next (#34244
     /// review).
     keys_held: bool,
+    /// How many of the keys above, from the first on, are an Undo or a Redo of the design for good: met with
+    /// nothing of the dialog's to step, they wait for a change still worked out, and a pick made in the
+    /// dialog meanwhile is not what they take back (#34244 review).
+    keys_of_design: usize,
     /// A bare Enter pressed while a key above still waits (an Undo of the design), with its Shift:
     /// the main window runs its shortcuts before the docked card reads Enter, so it is given to
     /// the dialog once those keys have run (#34244 review).
@@ -67,6 +71,9 @@ pub(crate) struct DialogWindow {
     /// waits: the dialog docks once it has been answered, so an OK given just before is not lost
     /// (#34244 review).
     dock_later: bool,
+    /// A save still takes the value of a field of the window ([`Chords::value_out`]): docking waits for it,
+    /// as the docked card has other fields (#34244 review).
+    value_out: bool,
     /// The dialog in its window, by its `opened` stamp, and which of its prompts (Save Preset, Define
     /// weld) are open and were given the system's keyboard in the window they are drawn in: one opened
     /// while another still is gets it too. The dialogs of the other designs share this state, so only
@@ -133,6 +140,9 @@ pub(crate) struct Chords {
     /// The keys bound to Dialog OK and Pop Out Dialog: a modified Enter among them (Ctrl+Enter) is
     /// that command's, not the dialog's Enter.
     pub commands: Vec<String>,
+    /// Those of Dialog OK and Dialog Apply, which also run from the value field
+    /// ([`crate::dialogs::confirms_from_value`]).
+    pub confirm: Vec<String>,
     /// Something else holds the app's input (an issue report being reviewed, a modal card of the
     /// main window): the window's keys step nothing and run no command, as the main window's
     /// shortcuts don't, and a field focus asked for waits.
@@ -147,6 +157,9 @@ pub(crate) struct Chords {
     pub pairs: Vec<String>,
     /// The field that gave its value to a save in the frame before ([`crate::save_typed::box_left`]).
     pub box_left: Option<egui::Id>,
+    /// Said by the card as it is drawn: a save asked for in a field of the window has not taken its value
+    /// yet ([`crate::save_typed::takes_value`]).
+    pub value_out: std::cell::Cell<bool>,
 }
 
 /// The commands a key pressed in the window runs, besides Save and Save As, whose keys are fixed
@@ -181,7 +194,7 @@ pub(crate) fn flip(window: &mut DialogWindow, opened: u64) {
 /// in the window, so it comes after the keys pressed before it, as the system's close button does
 /// (#34244 review).
 pub(crate) fn press_button(window: &mut DialogWindow, opened: u64) {
-    if window.popped == Some(opened) && answers_wait(window) {
+    if window.popped == Some(opened) && docking_waits(window) {
         window.dock_later = true;
     } else {
         flip(window, opened);
@@ -196,6 +209,7 @@ pub(crate) fn end_showing(window: &mut DialogWindow) {
     window.focus_next = None;
     window.dock_later = false;
     window.click_held = false;
+    window.value_out = false;
     window.edit = None;
     window.menu_keys.clear();
     window.menu_commands.clear();
@@ -261,6 +275,12 @@ fn answers_wait(window: &DialogWindow) -> bool {
     keys_wait(window) || window.answer_later.is_some() || window.click_held
 }
 
+/// Whether the dialog has to stay in its window a little longer: for what was pressed there, or for a save
+/// that takes the value of one of its fields.
+fn docking_waits(window: &DialogWindow) -> bool {
+    answers_wait(window) || window.value_out
+}
+
 /// Whether the window's runner has a click, an Enter, an Escape or typing for its next pass: typing
 /// still has to reach its field before the window goes
 /// ([`solidcraft_window_gpu::waiting`]). The web build has no such window.
@@ -280,6 +300,7 @@ fn unread_answer(ctx: &egui::Context) -> bool {
 fn clear_keys(window: &mut DialogWindow) {
     window.keys_out.clear();
     window.keys_held = false;
+    window.keys_of_design = 0;
     window.enter_later = None;
     window.escape_later = false;
     window.answer_later = None;
@@ -411,8 +432,11 @@ pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
     // are dropped.
     let still = |app: &SolveApp| app.dialog.as_ref().is_some_and(|d| d.opened == opened && shows(&app.dialog_window, d));
     let mut ended = false;
+    let mut of_design = std::mem::take(&mut app.dialog_window.keys_of_design);
     let mut keys = keys.into_iter();
     while let Some(key) = keys.next() {
+        let designs = of_design > 0;
+        of_design = of_design.saturating_sub(1);
         // A two-key shortcut (#12190) as in the main window: its first key waits, the second one
         // completes it, and a key that completes none ends the wait and does what it does alone
         // (#34244 review).
@@ -465,6 +489,7 @@ pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
             _ => None,
         };
         if let Some(back) = back
+            && !designs
             && app.dialog.as_mut().is_some_and(|d| d.opened == opened && crate::dialog_drag_undo::step(d, back))
         {
             continue;
@@ -478,8 +503,14 @@ pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
         // A change asked for before it and still being worked out comes first, as for the docked card:
         // undone at once, the step before that change would go and the change would start again on what
         // is left. The key waits here with those after it, so none of them overtakes it.
-        if back.is_some() {
+        if let Some(back) = back {
             if !ended && (app.deferred.is_some() || !app.deferred_queue.is_empty()) {
+                // From here on it is the design's, and so is the same key pressed again behind it, as the
+                // docked card queues both for the design at once. One that comes after a pick made
+                // meanwhile takes that pick back.
+                let again = keys.as_slice().iter().take_while(|next| **next == key).count();
+                let waited = if crate::dialog_drag_undo::offers(app, back) { of_design } else { again };
+                app.dialog_window.keys_of_design = 1 + waited;
                 app.dialog_window.keys_out = std::iter::once(key).chain(keys).collect();
                 app.dialog_window.keys_held = true;
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -774,12 +805,19 @@ pub(crate) fn show<R: Default>(
         // The other keys, while no field or popup has the keyboard, are the app's shortcuts' to
         // run, in the main window's next frame, which is asked for here: the press and release
         // may both be handled before it, and nothing else would wake it.
-        // With a field holding the keyboard, only an Enter bound with a modifier is the app's.
+        // With a field holding the keyboard, only an Enter bound with a modifier is the app's, and with
+        // the dialog's value field Dialog OK and Dialog Apply on a key that types nothing there.
         // A frame whose press stepped the dialog's history passes on no other, as the docked
         // card's history pass returns after its step: a Redo queued after an Undo would restore
         // the drag the Undo took back.
         if step.is_none() && !chords.blocked && !popup && !held {
-            let field = ctx.memory(|m| m.focused().is_some());
+            let focused = ctx.memory(|m| m.focused());
+            let field = focused.is_some();
+            let confirms = |c: &crate::keymap::ChordKey| {
+                focused == chords.value_focus
+                    && crate::dialogs::confirms_from_value(c)
+                    && chords.confirm.contains(&crate::keymap::key_name(c.key, c.raw))
+            };
             // The key pressed before, which may be the first one of a two-key shortcut.
             let mut before = window.keys_out.last().cloned().or_else(|| first.map(str::to_owned));
             let mut escapes = 0;
@@ -806,7 +844,7 @@ pub(crate) fn show<R: Default>(
                         let taken = c.pressed
                             && !(c.repeat && chords.once && !repeats)
                             && if field {
-                                command_enter(c.key, c.modifiers, true)
+                                command_enter(c.key, c.modifiers, true) || confirms(c)
                             } else {
                                 second || ends || !matches!(c.key, egui::Key::Enter | egui::Key::Escape) || command_enter(c.key, c.modifiers, false)
                             };
@@ -825,8 +863,9 @@ pub(crate) fn show<R: Default>(
                     !ended
                 });
             });
-            // A bound Enter is its command's alone: the form and its footer must not apply too.
-            for c in presses.iter().filter(|c| c.key == egui::Key::Enter) {
+            // A bound Enter is its command's alone: the form and its footer must not apply too. So is any key
+            // a command takes from a field.
+            for c in presses.iter().filter(|c| field || c.key == egui::Key::Enter) {
                 ctx.input_mut(|i| i.consume_key(c.raw, c.key));
             }
             let names: Vec<String> = presses.iter().map(|c| crate::keymap::key_name(c.key, c.modifiers)).collect();
@@ -860,6 +899,7 @@ pub(crate) fn show<R: Default>(
             })
         });
         let (out, card) = draw(&ctx);
+        window.value_out = chords.value_out.get();
         let focused = ctx.memory(|m| m.focused());
         let (enter, escape, outer, inner, closing, monitor) = ctx.input(|i| {
             let enter = i.events.iter().find_map(|e| match e {
@@ -921,9 +961,10 @@ pub(crate) fn show<R: Default>(
     // the app waits for its answer it does nothing, as the dialog's own buttons do, and one pressed
     // before the card opened waits for that answer (#34244 review).
     if (close || window.dock_later) && !crate::ui_kit::Container::modal_input_blocked_here_or_root(ctx) {
-        window.dock_later = answers_wait(window);
+        window.dock_later = docking_waits(window);
         if window.dock_later {
-            // A click that waited goes to the dialog in this frame, after this: it docks in the next.
+            // A click that waited goes to the dialog in this frame, after this: it docks in the next. So does
+            // the value of a field to a save.
             ctx.request_repaint();
         } else {
             window.popped = None;
@@ -1674,6 +1715,104 @@ mod tests {
         assert_eq!(h.app.session.doc.features.len(), 3, "both boxes stay, and the dialog's is made");
     }
 
+    /// (#34244 review) What an Undo takes back is settled when it is pressed: one that waits for a change of the
+    /// design undoes that change, and one pressed twice the step before it too, also when the dialog gets a step
+    /// of its own meanwhile. An Undo pressed after that step takes the step back. Fails when a waiting key looks
+    /// for a step of the dialog again: it took the later pick back, and the change stayed.
+    #[test]
+    fn an_undo_that_waits_stays_the_designs_when_something_is_picked_meanwhile() {
+        // How often Undo is pressed before the pick and after it.
+        for (before, after) in [(1, 0), (2, 0), (1, 1), (2, 1)] {
+            let case = format!("{before} before the pick, {after} after it");
+            let mut h = box_dialog_out();
+            h.app.run("parameters.add", serde_json::json!({"name": "W", "expression": "40 mm"})).expect("a parameter");
+            let made = h.app.run("solid.box", serde_json::json!({"corner": [100, 0, 0], "length": "W", "width": 5, "height": 5}));
+            made.expect("a box as long as the parameter");
+            h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+            h.app.run_heavy("parameters.change", serde_json::json!({"name": "W", "expression": "50 mm"})).expect("it starts");
+            let serial = h.app.deferred.as_ref().expect("worked out beside the window").serial;
+            let undo = || crate::keymap::key_name(egui::Key::Z, egui::Modifiers::COMMAND);
+            let ctx = h.ctx.clone();
+            h.app.dialog_window.keys_out.extend((0..before).map(|_| undo()));
+            run_keys_of_held(&mut h.app, &ctx);
+            let d = h.app.dialog.as_mut().expect("the dialog");
+            crate::dialog_drag_undo::before_change(d);
+            d.extra.insert("picked".into(), true.into());
+            h.app.dialog_window.keys_out.extend((0..after).map(|_| undo()));
+            for pass in 1..3 {
+                run_keys_of_held(&mut h.app, &ctx);
+                assert_eq!(h.app.dialog_window.keys_out.len(), before + after, "{case}: all wait in pass {pass}");
+            }
+            h.app.finish_heavy(serial);
+            h.app.apply_off_thread = None;
+            run_keys_of_held(&mut h.app, &ctx);
+            assert!(h.app.dialog_window.keys_out.is_empty(), "{case}: they have run");
+            let width = h.app.session.doc.params.iter().find(|p| p.name == "W").map(|p| p.expr.as_str());
+            assert_eq!((width, h.app.session.doc.features.len()), (Some("40 mm"), 3 - before), "{case}: the change, and then the box");
+            let d = h.app.dialog.as_ref().expect("the dialog stays open");
+            assert_eq!(d.extra.contains_key("picked"), after == 0, "{case}: the dialog's own step");
+        }
+    }
+
+    /// (#34244 review) Undo and Redo pressed in one input batch with a click on one of the form's options: the
+    /// click comes first and forgets the drags, as it does in two frames, so the option stays clicked. Undo then
+    /// takes back the design's last step, in the window as in the docked card, and a Redo of the drag goes
+    /// nowhere. Fails when the drag's step is made after the click: the whole form went back to before the drag,
+    /// and Thin Extrude was off again.
+    #[test]
+    fn an_option_clicked_together_with_an_undo_stays_clicked() {
+        use crate::dialogs::Kind;
+        for (own, redo) in [(true, false), (false, false), (true, true)] {
+            let case = format!("own window: {own}, Redo: {redo}");
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.ctx.set_embed_viewports(false);
+            h.os_windows.push(viewport());
+            let sketch = h.app.run("sketch.create", serde_json::json!({"plane": "XY"})).expect("a sketch")["sketch"].as_u64().expect("its id");
+            h.app.run("sketch.rectangle.two_point", serde_json::json!({"p0": [0, 0], "p1": [20, 10]})).expect("a rectangle");
+            h.app.run("sketch.finish", serde_json::json!({})).expect("the sketch is finished");
+            h.app.run("parameters.add", serde_json::json!({"name": "W", "expression": "40 mm"})).expect("the design's last step");
+            let events = window_events();
+            crate::dialogs::start_from_sketch(&mut h.app, "solid.extrude", sketch);
+            h.frames(2);
+            if own {
+                h.app.start("ui.dialog_pop_out");
+            }
+            h.frames(3);
+            let d = h.app.dialog.as_mut().expect("the Extrude dialog");
+            assert_eq!(shows(&h.app.dialog_window, d), own, "{case}");
+            crate::dialog_drag_undo::before_change(d);
+            let Kind::Extrude { distance, .. } = &mut d.kind else { panic!("{case}: an Extrude") };
+            *distance = "17 mm".into();
+            if redo {
+                assert!(crate::dialog_drag_undo::step(d, true), "{case}: the drag is taken back");
+            }
+            h.frames(1);
+            let form = |h: &crate::scenario::Harness| match &h.app.dialog.as_ref().expect("still open").kind {
+                Kind::Extrude { distance, thin, .. } => (distance.clone(), *thin),
+                _ => panic!("still an Extrude"),
+            };
+            let (dragged, thin) = form(&h);
+            assert!(!thin && (dragged == "17 mm") != redo, "{case}: {dragged}");
+            let at = crate::scenario::rect_of("dialog:widget:Thin Extrude").expect("the option").center();
+            let button =
+                |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            let key = press(if redo { egui::Key::Y } else { egui::Key::Z }, egui::Modifiers::COMMAND);
+            for batch in [vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false), key]] {
+                if own {
+                    events.replace(batch);
+                    h.frames(1);
+                } else {
+                    h.frame_with(batch);
+                }
+            }
+            h.frames(3);
+            assert_eq!(form(&h), (dragged, true), "{case}: the option stays, and so does the distance");
+            assert!(!crate::dialog_drag_undo::offers(&h.app, true) && !crate::dialog_drag_undo::offers(&h.app, false), "{case}: forgotten");
+            assert_eq!(h.app.session.doc.params.iter().any(|p| p.name == "W"), redo, "{case}: the design's last step");
+        }
+    }
+
     /// (#34244 review) An Undo pressed in the dialog's window waits for a change that is worked out, and a
     /// modal card opens meanwhile, in the window of the dialog's design or in the main one. The key is dropped,
     /// as the main window drops its own: the change stays, under the card and once it closes. Fails when the
@@ -1955,11 +2094,25 @@ mod tests {
 
     /// [`window_events`], with the keyboard left to the field that has it (`field`).
     fn window_events_in(field: bool) -> std::rc::Rc<std::cell::RefCell<Vec<egui::Event>>> {
+        window_events_and_close(field).0
+    }
+
+    /// [`window_events_in`], and whether the system's close button is pressed in the window's next pass.
+    #[allow(clippy::type_complexity)]
+    fn window_events_and_close(field: bool) -> (std::rc::Rc<std::cell::RefCell<Vec<egui::Event>>>, std::rc::Rc<std::cell::Cell<bool>>) {
         let next = std::rc::Rc::<std::cell::RefCell<Vec<egui::Event>>>::default();
         let events = std::rc::Rc::clone(&next);
+        let close = std::rc::Rc::<std::cell::Cell<bool>>::default();
+        let closing = std::rc::Rc::clone(&close);
         egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
             let id = viewport.ids.this;
-            let info = egui::ViewportInfo { focused: Some(true), native_pixels_per_point: Some(1.0), ..Default::default() };
+            let closes = closing.take().then_some(egui::ViewportEvent::Close);
+            let info = egui::ViewportInfo {
+                focused: Some(true),
+                native_pixels_per_point: Some(1.0),
+                events: closes.into_iter().collect(),
+                ..Default::default()
+            };
             let raw = egui::RawInput {
                 viewport_id: id,
                 viewports: std::iter::once((id, info)).collect(),
@@ -1975,7 +2128,7 @@ mod tests {
             };
             ctx.run_ui(raw, pass).textures_delta.clear();
         });
-        next
+        (next, close)
     }
 
     /// (#34244 review) Dialog OK's key and Escape in one batch, in a Move with two places collected: as in a
@@ -2438,6 +2591,84 @@ mod tests {
         }
         let boxes: Vec<_> = h.app.session.doc.features.iter().map(|f| format!("{:?}", f.kind)).collect();
         assert!(boxes.len() == 2 && boxes[1].contains("13"), "{boxes:?}");
+    }
+
+    /// (#34244 review) The window is closed by the system's button, or docked by the command, while a save takes
+    /// the value typed in one of its fields: in the pass of Ctrl+S itself, or in the next one. The value is read
+    /// first, and then the dialog docks: one that can't be read refuses the save, as in the docked card. Fails
+    /// when the window goes at once: the main window found no value to read, and the design was saved.
+    #[test]
+    fn closing_the_window_waits_for_the_value_a_save_takes() {
+        use egui::{Key, Modifiers};
+        for (typed, passes, command) in [("12 +", 0, false), ("12 +", 1, false), ("12 +", 1, true), ("12 mm", 0, false), ("12 mm", 1, false)] {
+            let case = format!("{typed}, closed {passes} passes after the key, by the command: {command}");
+            let mut h = box_dialog_out();
+            let (events, close) = window_events_and_close(true);
+            let path = h.dir.join("plate.sc");
+            h.app.run("file.save_as", serde_json::json!({"path": path})).expect("saved once");
+            h.frames(2);
+            let at = crate::scenario::rect_of("dialog:widget:ui.length").expect("the Length field").center();
+            let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            let keys = [press(Key::A, Modifiers::COMMAND), egui::Event::Text(typed.into())];
+            for event in [egui::Event::PointerMoved(at), button(true), button(false)].into_iter().chain(keys) {
+                events.replace(vec![event]);
+                h.frames(1);
+            }
+            h.app.session.doc_mut().name.push('2');
+            h.app.status = None;
+            assert!(h.app.session.is_dirty() && field_has_keyboard(&h.app), "{case}: typed, and changed since");
+            events.replace(vec![press(Key::S, Modifiers::COMMAND)]);
+            for pass in 0..=passes {
+                close.set(!command && pass == passes);
+                h.frames(1);
+            }
+            if command {
+                h.app.start("ui.dialog_pop_out");
+            }
+            h.frames(6);
+            h.settle();
+            assert_eq!((h.app.dialog_window.popped, h.app.save_typed.is_none()), (None, true), "{case}: docked, and the save is through");
+            assert!(h.app.dialog.is_some(), "{case}: the command goes on");
+            let refused = h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.starts_with("The design was not saved"));
+            let bad = typed == "12 +";
+            assert_eq!((refused, h.app.session.is_dirty()), (bad, bad), "{case}: {:?}", h.app.status);
+        }
+    }
+
+    /// A function key or a Ctrl chord bound to Dialog OK, pressed in a value field of the dialog's window,
+    /// makes the feature with the value typed there, as in the docked card (#24180); a letter bound to it is
+    /// typing. Fails when the window passes on no key but Enter from a field: nothing happened.
+    #[test]
+    fn dialog_oks_own_key_runs_from_a_value_field_of_the_window() {
+        use egui::{Key, Modifiers};
+        for (name, event, runs) in [
+            ("F9", press(Key::F9, Modifiers::NONE), true),
+            ("Ctrl+Shift+M", press(Key::M, Modifiers { shift: true, ..Modifiers::COMMAND }), true),
+            ("M", press(Key::M, Modifiers::NONE), false),
+        ] {
+            let mut h = box_dialog_out();
+            crate::keymap::bind(&mut h.app, "ui.dialog_ok", name, true).expect(name);
+            let events = window_events_in(true);
+            h.frames(2);
+            let at = crate::scenario::rect_of("dialog:widget:ui.length").expect("the Length field").center();
+            let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            let keys = [press(Key::A, Modifiers::COMMAND), egui::Event::Text("13 mm".into())];
+            for event in [egui::Event::PointerMoved(at), button(true), button(false)].into_iter().chain(keys) {
+                events.replace(vec![event]);
+                h.frames(1);
+            }
+            assert!(field_has_keyboard(&h.app), "{name}: typed in the field");
+            events.replace(vec![event]);
+            h.frames(2);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while runs && h.app.dialog.is_some() {
+                assert!(std::time::Instant::now() < deadline, "{name}: the dialog did not close: {:?}", h.app.status);
+                h.frames(1);
+            }
+            let boxes: Vec<_> = h.app.session.doc.features.iter().map(|f| format!("{:?}", f.kind)).collect();
+            assert_eq!(boxes.len(), if runs { 2 } else { 1 }, "{name}: {boxes:?}");
+            assert!(!runs || boxes[1].contains("13"), "{name}: {boxes:?}");
+        }
     }
 
     /// (#34244 review) Save All pressed in the dialog's window saves every open design that has a file, as with the docked

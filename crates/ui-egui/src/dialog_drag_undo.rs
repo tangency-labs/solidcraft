@@ -467,6 +467,7 @@ pub(crate) fn chords(app: &SolveApp, d: &Dialog) -> crate::dialog_window::Chords
     let forward = sketch(false) || (free && !track.redo.is_empty());
     let keys = |on: bool, id: &str| if on { crate::keymap::keys(app, id) } else { Vec::new() };
     let commands = ["ui.dialog_ok", "ui.dialog_apply", "ui.dialog_pop_out"].into_iter().flat_map(|id| crate::keymap::keys(app, id)).collect();
+    let confirm = ["ui.dialog_ok", "ui.dialog_apply"].into_iter().flat_map(|id| crate::keymap::keys(app, id)).collect();
     let blocked = input_held_elsewhere(app);
     // A click released in the window may pick in the same batch as an Undo (Apply to N): the
     // pick is recorded before the step, so the window takes Undo then even with no step yet.
@@ -479,11 +480,13 @@ pub(crate) fn chords(app: &SolveApp, d: &Dialog) -> crate::dialog_window::Chords
         undo_after_click,
         value_focus: d.value_focus(),
         commands,
+        confirm,
         blocked,
         once: app.preferences.shortcut_again_ends_tool,
         first: crate::keymap::waiting_first(app).map(str::to_owned),
         pairs: crate::keymap::two_keys_from(app, &crate::dialog_window::COMMANDS),
         box_left: crate::save_typed::box_left(app),
+        value_out: Default::default(),
     }
 }
 
