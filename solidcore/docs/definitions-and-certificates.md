@@ -461,7 +461,8 @@ parameter from end to end, the gap
     D(s) = F(L(t(s))) - H(s)
 
 is enclosed over each stretch I of s in D(m) + D'(I) (I - m), m the middle of I (§4.2). A cubic whose
-stretches are not all within the tolerance is made again as two. So every foot is within the
+stretches are not all within the tolerance, less the rounding of putting the cubics together as one
+curve, is made again as two. So every foot is within the
 tolerance of the curve, and every point of the curve within it of a foot. Curved lines, and walls
 without such a closed form, are still traced.
 

@@ -21,6 +21,12 @@
 //! outward rounded intervals. A cubic is taken where every stretch of it is so proved within the
 //! tolerance, and made again as two where it is not. `t` runs on from end to end, so every foot is
 //! within the tolerance of its point of the curve, and every point of the curve of its foot.
+//!
+//! **The curve as made.** [`through`] keeps one curve of these cubics: its knots are the sum of their
+//! lengths, each inner control value is worked out from a knot span, and a joint is left out, being
+//! then the mean of its two neighbours weighted by the spans beside it. So each control value of a
+//! span of it is off the proved cubic's by the rounding of a few sums, no more than [`made_off`], and
+//! the span by no more than that, a mean of them. The proof is held to the tolerance less that.
 
 use crate::blend::fillet_section::form::{
     hermite_knots_held, hermite_points_sided, without_double,
@@ -32,7 +38,7 @@ use crate::geom::interval_vector::{dot, norm, square};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::BSplineCurve;
-use crate::nurbs::math::CPoint;
+use crate::nurbs::math::{gamma, CPoint};
 use crate::surface::surface::{Surface, SurfaceKind};
 
 type I3 = [Ivl; 3];
@@ -315,7 +321,8 @@ impl Beside {
             let straight = (other.at - one.at).length();
             // (the arc through the three, to the fourth order)
             let length = near + far + (near + far - straight) / 3.0;
-            if self.proved(k, &one, &other, length, tolerance)? {
+            let within = Ivl::from(tolerance) - Ivl::from(made_off(&one, &other, along + length));
+            if self.proved(k, &one, &other, length, within.lo)? {
                 along += length;
                 at.push(along);
                 points.push(other.at);
@@ -376,6 +383,14 @@ impl Beside {
         }
         Ok(false)
     }
+}
+
+/// How far a span of the curve [`through`] makes is off the cubic between the two feet it was proved
+/// as, at the most, where the curve is `along` long up to its end (module docs): by the rounding of
+/// the knots and of the control values, each of a few sums of numbers no larger than these.
+fn made_off(one: &Station, other: &Station, along: f64) -> f64 {
+    let size = |p: Point3| p.x.abs() + p.y.abs() + p.z.abs();
+    gamma(32) * (size(one.at) + size(other.at) + along)
 }
 
 /// The cubics from point to point, `ways` their unit directions there and `at` how far along each
