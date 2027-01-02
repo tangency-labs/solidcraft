@@ -22,6 +22,7 @@ fn wire(id: &str, pts: &[Vec3]) -> Wire {
         fit: Vec::new(),
         ink_diameter: None,
         ink_color: None,
+        construction: false,
         arc: None,
         control: None,
         exact: Vec::new(),

@@ -365,6 +365,28 @@ fn view_dxf_exports_a_sketch_only_design_on_the_sketch_layer() {
     }
 }
 
+/// Construction 3D curves are left out as 2D ones are, and alone they are nothing to export.
+#[test]
+fn view_dxf_leaves_out_construction_3d_curves() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d":true}));
+    let drawn = run(&mut s, "sketch.line3d", json!({"points":[[0,0,10],[30,0,10]]}))["curves"][0].clone();
+    let reference = run(&mut s, "sketch.line3d", json!({"points":[[0,20,10],[50,20,10]]}))["curves"][0].clone();
+    let lengths = |s: &mut Session| {
+        let v = export(s, camera(StandardView::Top), "omit");
+        let mut all: Vec<i64> = lines(&v).iter().map(|(a, b)| (a.dist(*b) * 1000.).round() as i64).collect();
+        all.sort_unstable();
+        all
+    };
+    assert_eq!(lengths(&mut s), [30_000, 50_000]);
+    run(&mut s, "sketch.construction", json!({"curves":[reference]}));
+    assert_eq!(lengths(&mut s), [30_000]);
+    run(&mut s, "sketch.construction", json!({"curves":[drawn]}));
+    assert!(!super::sketch::exportable(&s));
+    assert!(s.execute(CMD, &json!({"camera":camera(StandardView::Top)})).is_err());
+}
+
 /// A visible sketch's four straight sides, one circle and one quarter arc are six source
 /// curves. In arcs mode those remain four LINEs, one CIRCLE and one ARC, on SKETCH;
 /// finishing the sketch changes neither their geometry nor the requested representation.

@@ -196,7 +196,7 @@ pub(crate) fn find_spatial_3d_loops(sk: &Sketch, plane: Plane, planar: &[Profile
         }
     }
     for w in &sk.wires {
-        if w.space != WireSpace::Component {
+        if w.space != WireSpace::Component || w.construction {
             continue;
         }
         let (Some(&a), Some(&b)) = (w.pts.first(), w.pts.last()) else { continue };
