@@ -121,13 +121,15 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl crate::dialog
         return;
     }
     let options = [tr!("pick_snap.all"), tr!("pick_snap.centers"), tr!("pick_snap.middles"), tr!("pick_snap.ends")];
-    host.show([Field::choice("point_snaps", tr!("pick_snap.filter"), &mut d.point_snap_filter, &options)]);
+    let filter = Field::choice("point_snaps", tr!("pick_snap.filter"), &mut d.point_snap_filter, &options);
+    host.show([filter.with_help(tr!("pick_snap.filter_help"))]);
     let Some(chord) = Scope::PointPick.bindings().iter().find(|b| b.action == ModAction::KeepSnapPoints).and_then(|b| b.defaults.first()) else {
         return;
     };
     let key = chord.shown_label();
     let label = tr!("pick_snap.through", key = &key);
-    host.show([Field::toggle("move_pick_through", &label, &mut d.point_pick_through)]);
+    let help = tr!("pick_snap.through_help", key = &key);
+    host.show([Field::toggle("move_pick_through", &label, &mut d.point_pick_through).with_help(&help)]);
     if visible_markers(app, Some(d)).next().is_some() {
         let hint = if app.viewport.holding_points { tr!("pick_snap.held").to_string() } else { tr!("pick_snap.hold", key = &key) };
         host.show([Field::hint("point_snap_help", &hint)]);

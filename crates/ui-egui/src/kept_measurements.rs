@@ -23,6 +23,7 @@ use solidcraft_ui_intent::form::{Accessory, Content, Control, Field, Readout, Re
 use crate::SolveApp;
 use crate::dialogs::tool_body::ToolBody;
 use crate::dialogs::{Dialog, Kind, measured_design};
+use crate::measured::{Measured as Reading, Quantity};
 
 /// What a list was measured in: the design ([`measured_design`]) with its parts where they showed,
 /// as the results above the list are measured (an exploded view, a motion being previewed).
@@ -276,34 +277,40 @@ fn start(app: &mut SolveApp, design: Design) {
     }
 }
 
-/// A measured row's value in the design's units, marked where it was read off the display mesh, or
-/// where the measurement stands: only one that was found and measured has a number.
-fn value_text(app: &SolveApp, row: &Value) -> String {
+/// A measured row's value as the results above the list show and copy theirs, marked where it was read
+/// off the display mesh, or where the measurement stands, with nothing to copy: only one that was found
+/// and measured has a number.
+fn value_text(app: &SolveApp, row: &Value) -> Reading {
+    let said = |shown: &str| Reading { shown: shown.to_owned(), copied: String::new() };
     let number = |key: &str| row[key].as_f64();
     let value = match row["state"].as_str() {
         Some("ok") => number("mm")
-            .map(|v| crate::prefs::show_mm(app, v, 1))
-            .or_else(|| number("mm2").map(|v| crate::prefs::show_mm(app, v, 2)))
-            .or_else(|| number("mm3").map(|v| crate::prefs::show_mm(app, v, 3)))
-            .or_else(|| number("deg").map(|v| format!("{v:.3}°"))),
-        Some("not_now") => return tr!("measure.kept_not_now").to_owned(),
-        Some("lost") => return tr!("measure.kept_lost").to_owned(),
+            .map(|v| Quantity::Mm(v, 1))
+            .or_else(|| number("mm2").map(|v| Quantity::Mm(v, 2)))
+            .or_else(|| number("mm3").map(|v| Quantity::Mm(v, 3)))
+            .or_else(|| number("deg").map(Quantity::Degrees)),
+        Some("not_now") => return said(tr!("measure.kept_not_now")),
+        Some("lost") => return said(tr!("measure.kept_lost")),
         _ => None,
     };
-    match value {
-        Some(value) if row["exact"].as_bool() == Some(false) => tr!("measure.kept_about", value = &value),
-        Some(value) => value,
-        None => tr!("measure.kept_unmeasured").to_owned(),
+    let Some(value) = value.map(|value| value.measured(app)) else { return said(tr!("measure.kept_unmeasured")) };
+    if row["exact"].as_bool() == Some(false) {
+        return Reading { shown: tr!("measure.kept_about", value = &value.shown), ..value };
     }
+    value
 }
 
 /// One line of the list. `row`: the measurement measured in the design as it is now, once it is.
 fn readout(app: &SolveApp, kept: &KeptMeasurement, row: Option<&Value>, chosen: bool) -> Readout {
     let state = row.and_then(|row| row["state"].as_str());
+    let updating = || Reading { shown: tr!("measure.kept_updating").to_owned(), copied: String::new() };
+    let value = row.map_or_else(updating, |row| value_text(app, row));
     Readout {
         key: format!("kept_{}", kept.id),
         name: kept.name.clone(),
-        value: row.map_or_else(|| tr!("measure.kept_updating").to_owned(), |row| value_text(app, row)),
+        value: value.shown,
+        copy: !value.copied.is_empty(),
+        copy_text: value.copied,
         selected: Some(chosen),
         flagged: state == Some("lost"),
         action: Some(ReadoutAction {
@@ -389,8 +396,9 @@ fn list(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody, draft: &mu
         "measure_kept_rows",
         Accessory::Readouts {
             namespace: "measure",
-            secondary_label: None,
             wrapped: false,
+            // In line with the results above, whose rows end in Keep.
+            room: tr!("measure.keep"),
             rows: readouts,
             chosen: &mut clicked,
             hovered: &mut hovered,

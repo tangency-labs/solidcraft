@@ -323,6 +323,10 @@ pub(crate) fn pick_covered_plate_center(command: &str, through: bool) -> Harness
     h.frames(3);
     assert!(!h.app.dialog.as_ref().unwrap().point_pick_through);
     if through {
+        if command == "inspect.measure" {
+            h.step(&json!({"click":{"handle":"dialog:section:Options"}})).unwrap();
+            h.frames(30);
+        }
         h.step(&json!({"click":{"handle":"dialog:Pick through bodies with Shift"}})).unwrap();
         assert!(h.app.dialog.as_ref().unwrap().point_pick_through);
     }

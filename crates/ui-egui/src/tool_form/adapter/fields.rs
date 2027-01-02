@@ -242,6 +242,7 @@ impl Panel {
             E::Accessory(A::SpotLooks { labels, selected, off }) => b.choice_but(field.id, selected, labels.iter().copied(), off),
             E::Control(K::FullWidthSegments { selected, options, .. }) => b.choice(field.id, selected, options.iter().copied()),
             E::Accessory(A::IconChoice { label, selected, options }) => b.choice(label, selected, options.iter().map(|o| o.0)),
+            E::Accessory(A::Modes { label, selected, options }) => b.choice(label, selected, options.iter().map(|o| o.label)),
             E::Accessory(A::PickList { label, selected, choices }) => b.choice(label, selected, choices.iter().map(|o| o.0)),
             E::Numeric(N::Integer(label, v, range, _)) => b.integer(label, *v, range),
             E::Numeric(N::Unsigned(label, v, range, ..)) => b.integer(label, *v, range),

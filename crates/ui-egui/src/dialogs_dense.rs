@@ -2,11 +2,14 @@
 use super::tool_body::{PickLayout, ToolBody, picks_range, render};
 use super::*;
 use crate::kept_measurements::Keep;
+use crate::measured::Quantity;
+use crate::measurement_rows::About;
 use crate::tool_form::Field;
 #[cfg(test)]
 use crate::ui_kit;
 use crate::ui_kit::parse_number;
 use solidcraft_engine::kernel::Continuity;
+use solidcraft_ui_intent::form::Readout;
 
 #[derive(Clone, Debug)]
 pub(super) struct MirrorCut {
@@ -1094,6 +1097,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     }
     placement_row(d, host, app);
     delete_mode_row(app, d, host);
+    if matches!(d.kind, Kind::Measure { .. }) {
+        quick_measure_row(app, host);
+    }
     super::section_box::mode_row(app, d, host);
     split_trim::mode(host, d);
     crate::dialogs_sweep::grow_loft_rails(d);
@@ -1181,7 +1187,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         crate::command_sketch::offer_row(app, d, host);
     }
     crate::dialogs_assembly::joint_error_rows(app, d, host);
-    crate::snap_wake::rows(app, d, host);
+    // Measure has them under its Options.
+    if !matches!(d.kind, Kind::Measure { .. }) {
+        crate::snap_wake::rows(app, d, host);
+    }
     // A loft's sections, as its picks make them, to move about or reverse (#34781).
     crate::loft_sections::rows(app, d, host);
     host.advance_focus(d);
@@ -3043,34 +3052,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::JointPlate(_) => enter |= crate::dialogs_joint_plate::rows(app, host, d),
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, host, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, host, k, &mut d.inputs, &mut d.active),
-        Kind::Measure { result, of, show, dual_units, part_axes, spacing, enclosed, labels, at, .. } => {
-            let mut quick = app.preferences.quick_measure;
-            render(
-                host,
-                [Field::toggle("quick_measure", tr!("measure.quick_on_selection"), &mut quick)
-                    .with_help(tr!("help.view.quick_measure"))
-                    .target("measure:quick_measure")],
-            );
-            if quick != app.preferences.quick_measure {
-                let _ = app.run("view.quick_measure", json!({"on":quick}));
-            }
-            let drawn = labels.hovered_axis;
-            let options = (*spacing, *enclosed);
-            let kept = measure_rows(app, host, result.as_ref(), of, show, (dual_units, part_axes), (spacing, enclosed), &mut labels.hovered_axis);
-            // The same open chain gives a length or a refusal, depending on the request.
-            if options != (*spacing, *enclosed) {
-                *at = None;
-                host.request_repaint();
-            }
-            // The view was painted before these rows: paint it again for the new hover.
-            if labels.hovered_axis != drawn {
-                host.request_repaint();
-            }
-            if let Some(params) = kept {
-                crate::kept_measurements::keep(app, d, params);
-            }
-            crate::kept_measurements::rows(app, d, host);
-        }
+        Kind::Measure { .. } => measure_panel(app, d, host),
         Kind::Section { .. } => {
             let boxed = super::section_box::on(&d.kind);
             enter |= if boxed { super::section_box::rows(app, d, host) } else { section::rows(app, d, host) };
@@ -3272,417 +3254,370 @@ fn saved_section_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBo
     d.saved_section_draft = draft;
 }
 
-/// The spacing of three or more round items in the Measure panel (#10170): what their centres
-/// lie on, each neighbouring pair's gap in order (the items numbered as the panel lists them),
-/// the span or the pitch circle, and whether the gaps are even.
-fn measure_spacing_rows(app: &SolveApp, host: &mut impl ToolBody, sp: &Value, dual: bool) {
-    let format = solidcraft_ui_text::format;
-    let mm = |x: f64| crate::prefs::show_measure(app, x, 1, dual);
-    let mut rows = Vec::new();
-    let mut line = |id: &str, text: String| rows.push(crate::tool_form::Report::line(&format!("measure_spacing_{id}"), text));
-    let order: Vec<usize> = sp["order"].as_array().into_iter().flatten().filter_map(|v| v.as_u64()).map(|i| i as usize).collect();
-    let circle = sp["pattern"].as_str() == Some("circle");
+/// Rows of the Measure panel under one heading.
+struct MeasuredGroup {
+    id: String,
+    heading: String,
+    rows: Vec<Readout>,
+    /// What each row does.
+    acts: Vec<Acts>,
+}
+
+impl MeasuredGroup {
+    fn new(id: String, heading: String, rows: impl IntoIterator<Item = (Readout, Acts)>) -> Self {
+        let (rows, acts) = rows.into_iter().unzip();
+        MeasuredGroup { id, heading, rows, acts }
+    }
+}
+
+/// The `value` of `measurement.add` that a row keeps, and the item it is of: none for one of all the
+/// picks.
+type Kept = (&'static str, Option<usize>);
+
+/// What a row's Keep button keeps, and what the view draws when the row is chosen.
+struct Acts {
+    keeps: Option<Kept>,
+    shows: Option<Shown>,
+}
+
+/// `readout` with the Keep button of `value` of `item`, for a value that a design can keep.
+fn with_keep(keep: &Keep<'_>, readout: Readout, value: Option<&'static str>, item: Option<usize>, shows: Option<Shown>) -> (Readout, Acts) {
+    let action = value.and_then(|_| keep.action(item));
+    (Readout { action, ..readout }, Acts { keeps: value.map(|value| (value, item)), shows })
+}
+
+/// A row of the Measure panel: a value, its second unit when `dual`, and its Copy button.
+fn measured_row(app: &SolveApp, key: String, name: &str, quantity: Quantity, dual: bool) -> Readout {
+    let value = quantity.measured(app);
+    let second = if dual { quantity.second_unit(app) } else { None };
+    Readout {
+        key,
+        name: name.to_owned(),
+        copy_text: match &second {
+            Some(second) => format!("{} [{}]", value.copied, second.copied),
+            None => value.copied,
+        },
+        value: value.shown,
+        secondary: second.map(|second| second.shown),
+        copy: quantity != Quantity::Nothing,
+        ..Default::default()
+    }
+}
+
+/// [`measured_row`], with a place on three rows, so that each coordinate has its own Copy button.
+/// They are named by `name` and their axis, or by the axis alone when it is empty.
+fn measured_rows(app: &SolveApp, key: &str, name: &str, quantity: Quantity, dual: bool) -> Vec<Readout> {
+    let Quantity::Position(at) = quantity else { return vec![measured_row(app, key.to_owned(), name, quantity, dual)] };
+    ["X", "Y", "Z"]
+        .into_iter()
+        .zip(at)
+        .map(|(axis, v)| measured_row(app, format!("{key}_{axis}"), format!("{name} {axis}").trim(), Quantity::Mm(v, 1), dual))
+        .collect()
+}
+
+/// The rows of measured item `i`, under the item's own heading, with the one that `current` shows marked.
+fn item_rows(
+    app: &SolveApp,
+    keep: &Keep<'_>,
+    i: usize,
+    rows: Vec<crate::measurement_rows::Row>,
+    current: Option<Shown>,
+    dual: bool,
+) -> Vec<(Readout, Acts)> {
+    let none = rows.iter().all(|row| row.keeps.is_none());
+    let mut lines = Vec::new();
+    for (k, row) in rows.into_iter().enumerate() {
+        // A place is on three rows, which need no more than their axes.
+        let name = if matches!(row.value, Quantity::Position(_)) { "" } else { &row.name };
+        let key = if row.shows.is_some() { row.key.to_owned() } else { format!("measure_item_{i}_{k}") };
+        let selected = row.shows.map(|which| Some(which) == current);
+        let rows = measured_rows(app, &key, name, row.value, dual);
+        lines.extend(rows.into_iter().map(|readout| with_keep(keep, Readout { selected, ..readout }, row.keeps, Some(i), row.shows)));
+    }
+    // A point, a plane or an axis has no value to keep: the button on its first row says so.
+    if let Some((first, _)) = lines.first_mut().filter(|_| none) {
+        first.action = keep.action(Some(i)).filter(|button| !button.enabled);
+    }
+    lines
+}
+
+/// Several items in one group, a row each: `lengths` of a loop's edges, else what each measures
+/// first, a hole's diameter.
+fn items_group(app: &SolveApp, keep: &Keep<'_>, items: &[Value], names: &[String], lengths: bool, dual: bool) -> MeasuredGroup {
+    let rows = items.iter().enumerate().filter_map(|(i, item)| {
+        let first = crate::measurement_rows::item(item).into_iter().next()?;
+        let length = item["length_mm"].as_f64().filter(|_| lengths).map(|v| Quantity::Mm(v, 1));
+        let keeps = if length.is_some() { Some("length") } else { first.keeps };
+        let mut row = measured_row(app, format!("measure_item_{i}_0"), &item_name(names, items.len(), i), length.unwrap_or(first.value), dual);
+        if length.is_none() && first.key == "diameter" {
+            row.value = format!("{} {}", solidcraft_engine::doc::tolerance::DIAMETER_SIGN, row.value);
+        }
+        Some(with_keep(keep, row, keeps, Some(i), None))
+    });
+    MeasuredGroup::new("measured_items".into(), tr!("Items").to_owned(), rows)
+}
+
+/// What a picked item is called in the panel, after the number the view marks it with when several
+/// are picked: "1  Line 3 · Sketch1".
+fn item_name(names: &[String], count: usize, i: usize) -> String {
+    let number = (i + 1).to_string();
+    match names.get(i).filter(|_| names.len() == count) {
+        Some(name) if count > 1 => format!("{number}  {name}"),
+        Some(name) => name.clone(),
+        // The engine left out a pick given twice: the names no longer stand beside the items.
+        None => tr!("measure.item", number = &number),
+    }
+}
+
+/// The names of the picked items, as Select Other lists them.
+fn measured_names(app: &SolveApp, items: &[Sel]) -> Vec<String> {
+    let name = |sel: &Sel| match sel {
+        // A curve of a sketch that is not being edited goes by its sketch too.
+        Sel::SketchCurve { id, sketch: Some(sketch) } if app.session.active_sketch != Some(*sketch) => {
+            crate::select_other::label(app, &Sel::ExternalSketchCurve { sketch: *sketch, id: id.clone() })
+        }
+        _ => crate::select_other::label(app, sel),
+    };
+    items.iter().map(name).collect()
+}
+
+/// What the centres of three or more round items lie on, over their spacing in the Measure panel.
+fn spacing_heading(sp: &Value) -> String {
     let pattern = match sp["pattern"].as_str() {
         Some("line") => "measure.spacing_row",
         Some("circle") => "measure.spacing_circle",
         _ => "measure.spacing_none",
     };
-    line("pattern", format(pattern, &[("count", &order.len().to_string())]));
-    let odd = |g: usize| sp["odd_gaps"].as_array().is_some_and(|o| o.iter().any(|v| v.as_u64() == Some(g as u64)));
-    for (g, gap) in sp["gaps"].as_array().into_iter().flatten().filter_map(Value::as_f64).enumerate() {
-        // The panel numbers the items from 1, in the order they were picked.
-        let number = |k: usize| order.get(k % order.len().max(1)).map(|i| (i + 1).to_string()).unwrap_or_default();
-        let id = if odd(g) { "measure.spacing_gap_odd" } else { "measure.spacing_gap" };
-        let mut text = format!("{}  {}", format(id, &[("from", &number(g)), ("to", &number(g + 1))]), mm(gap));
-        if let Some(a) = sp["angle_deg"].get(g).and_then(Value::as_f64) {
-            text.push_str(&format!("  {a:.3}°"));
-        }
-        line(&format!("gap_{g}"), text);
-    }
-    if let (true, Some(d)) = (circle, sp["pcd"].as_f64()) {
-        line("pcd", format!("{}  {}", tr!("measure.spacing_pcd"), mm(d)));
-    } else if let Some(span) = sp["span"].as_f64() {
-        line("span", format!("{}  {}", tr!("measure.spacing_span"), mm(span)));
-    }
-    let pitch = sp["pitch"].as_f64();
-    match (sp["even"].as_bool() == Some(true), pitch) {
-        (true, Some(p)) => line("even", format!("{}  {}", tr!("measure.spacing_even"), mm(p))),
-        (_, Some(p)) => line("even", format!("{}  {}", tr!("measure.spacing_uneven_most"), mm(p))),
-        _ => line("even", tr!("measure.spacing_uneven").to_string()),
-    };
-    if let Some(a) = sp["angle_pitch_deg"].as_f64() {
-        line("angle", format!("{}  {a:.3}°", tr!("measure.spacing_angle")));
-    }
-    render(host, [Field::content("spacing_results", crate::tool_form::Content::Report(&rows))]);
+    solidcraft_ui_text::format(pattern, &[("count", &sp["order"].as_array().map_or(0, Vec::len).to_string())])
 }
 
-/// The measured items' own sizes, each line with the Keep button of its value (of several holes,
-/// `spacing`: each one's diameter only, since a row's own figures follow). `measurement.add`'s
-/// parameters for the button pressed.
-fn measured_item_rows(app: &SolveApp, host: &mut impl ToolBody, keep: &Keep<'_>, items: &[Value], dual: bool, spacing: bool) -> Option<Value> {
-    let (mut rows, mut of) = (Vec::new(), Vec::new());
-    for (i, item) in items.iter().enumerate() {
-        let lines = crate::quick_measure::item_values(app, item, dual);
-        let none = lines.iter().all(|(_, value)| value.is_none());
-        let shown = if spacing { 1 } else { lines.len() };
-        for (k, (line, value)) in lines.into_iter().take(shown).enumerate() {
-            // A point, a plane or an axis has no value to keep: the button on its first line says so.
-            let action = keep.action(Some(i)).filter(|button| value.is_some() || (none && k == 0 && !button.enabled));
-            // Item descriptions include coordinate triples: keep the complete line wrapping
-            // above the comparable results, without widening their value/action columns.
-            let name = if k == 0 { format!("{}  {line}", tr!("measure.item", number = &(i + 1).to_string())) } else { line };
-            rows.push(solidcraft_ui_intent::form::Readout { key: format!("measure_item_{i}_{k}"), name, action, ..Default::default() });
-            of.push((i, value));
-        }
-    }
-    let (mut chosen, mut hovered, mut acted) = (None, None, None);
-    let lines = crate::tool_form::Accessory::Readouts {
-        namespace: "measure",
-        secondary_label: None,
-        wrapped: true,
-        rows,
-        chosen: &mut chosen,
-        hovered: &mut hovered,
-        acted: &mut acted,
-    };
-    render(host, [Field::accessory("measured_items", lines)]);
-    let (i, value) = of.get(acted?)?;
-    keep.params((*value)?, Some(*i))
+/// A flat face's second moments of area, then the centroid and the two axes they are about.
+fn area_moment_rows(app: &SolveApp, moments: &Value, dual: bool) -> Vec<Readout> {
+    let triple = |key: &str| crate::dialogs::vec3_of(&moments[key]).map(|v| [v.x, v.y, v.z]);
+    let values = [("Ixx", "ixx_mm4"), ("Iyy", "iyy_mm4"), ("Ixy", "ixy_mm4")];
+    let values = values.into_iter().filter_map(|(name, key)| Some((key, name, Quantity::Mm(moments[key].as_f64()?, 4))));
+    let axes = [("x_axis", tr!("measure.area_x_axis")), ("y_axis", tr!("measure.area_y_axis"))];
+    let axes = axes.into_iter().filter_map(|(key, name)| Some((key, name, Quantity::Direction(triple(key)?))));
+    let centroid = triple("centroid").map(|at| ("centroid", tr!("measure.area_centroid"), Quantity::Position(at)));
+    values
+        .chain(centroid)
+        .chain(axes)
+        .flat_map(|(key, name, quantity)| measured_rows(app, &format!("measure_area_{key}"), name, quantity, dual))
+        .collect()
 }
 
-/// A flat face's second moments of area, folded away at first: the three moments with their copy
-/// buttons, then the centroid and the two axes they are about.
-fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, dual: bool) {
-    if !moments.is_object() || !host.expanded("measure_area_moments", tr!("measure.area_moments"), false) {
-        return;
-    }
-    let rows = [("Ixx", "ixx_mm4"), ("Iyy", "iyy_mm4"), ("Ixy", "ixy_mm4")]
-        .into_iter()
-        .filter_map(|(name, key)| {
-            let value = moments[key].as_f64()?;
-            Some(solidcraft_ui_intent::form::Readout {
-                key: key.to_owned(),
-                name: name.to_owned(),
-                value: crate::prefs::show_mm(app, value, 4),
-                secondary: dual.then(|| crate::prefs::show_measure_secondary(app, value, 4)),
-                copy_text: crate::prefs::show_measure(app, value, 4, dual),
-                copy: true,
-                ..Default::default()
-            })
-        })
-        .collect();
-    let (mut chosen, mut hovered, mut acted) = (None, None, None);
-    render(
-        host,
-        [Field::accessory(
-            "measure_area_moment_values",
-            crate::tool_form::Accessory::Readouts {
-                namespace: "measure_moment",
-                secondary_label: dual.then(|| match crate::prefs::dual_measure_unit(app) {
-                    "mm" => tr!("unit.mm.short"),
-                    _ => tr!("unit.inch.short"),
-                }),
-                wrapped: false,
-                rows,
-                chosen: &mut chosen,
-                hovered: &mut hovered,
-                acted: &mut acted,
-            },
-        )],
-    );
-    let triple = |key: &str, show: &dyn Fn(f64) -> String| {
-        moments[key].as_array().into_iter().flatten().filter_map(Value::as_f64).map(show).collect::<Vec<_>>().join(", ")
-    };
-    // A direction's part that is only rounding reads as 0, never as -0.
-    let direction = |v: f64| format!("{:.4}", if v.abs() < 5e-5 { 0.0 } else { v });
-    let lines = [
-        ("centroid", tr!("measure.area_centroid"), triple("centroid", &|v| crate::prefs::show_mm(app, v, 1))),
-        ("x_axis", tr!("measure.area_x_axis"), triple("x_axis", &direction)),
-        ("y_axis", tr!("measure.area_y_axis"), triple("y_axis", &direction)),
-    ]
-    .map(|(key, name, value)| crate::tool_form::Report::line(&format!("measure_area_{key}"), format!("{name}  {value}")));
-    render(host, [Field::content("measure_area_axes", crate::tool_form::Content::Report(&lines))]);
-}
-
-/// The measurement in the dialog: each item's size, then the distance (a pair of round items
-/// offers centre to centre, closest and farthest), its ΔX/Y/Z and the angle between two items;
-/// for three or more round items, their spacing ([`measure_spacing_rows`]); for a circle alone,
-/// its size ([`measure_circle_rows`]); for the edges of a closed flat loop, the area inside and the
-/// perimeter; for an open chain, its total length. `picks`: what `r` measured.
-/// `measurement.add`'s parameters for a Keep button pressed.
-fn measure_rows(
-    app: &SolveApp,
-    host: &mut impl ToolBody,
-    r: Option<&Value>,
-    picks: &[Sel],
-    show: &mut Option<Shown>,
-    (dual, part_axes): (&mut bool, &mut bool),
-    (spacing, enclosed): (&mut bool, &mut bool),
-    hovered_axis: &mut Option<usize>,
-) -> Option<Value> {
-    *hovered_axis = None;
-    let before = (*spacing, *enclosed);
-    let distance = r.and_then(|result| shown_distance(result, *show));
-    let part = r.zip(distance).and_then(|(result, (which, ..))| shown_part_offsets(result, which));
-    if part.is_some() {
-        render(host, [Field::toggle("part_axes", tr!("measure.part_axes"), part_axes).target("measure:part_axes")]);
-    }
-    let shown_part = part.filter(|_| *part_axes);
+/// Quick measurement, a preference about the view and not about what is picked here: it is over the
+/// panel's picks and not among the options that change how they are measured.
+fn quick_measure_row(app: &mut SolveApp, host: &mut impl ToolBody) {
+    let mut on = app.preferences.quick_measure;
     render(
         host,
         [
-            Field::toggle("dual_units", tr!("measure.dual_units"), dual).target("measure:dual_units"),
-            Field::toggle("spacing", tr!("measure.spacing_option"), spacing).target("measure:spacing"),
-            Field::toggle("enclosed", tr!("measure.enclosed_option"), enclosed).target("measure:enclosed"),
+            Field::toggle("quick_measure", tr!("measure.quick_on_selection"), &mut on)
+                .with_help(tr!("help.view.quick_measure"))
+                .target("measure:quick_measure"),
+            Field::content("quick_measure_divider", crate::tool_form::Content::Divider),
         ],
     );
-    // The one just turned on turns the other off.
-    if *spacing && *enclosed {
-        *spacing = !before.0;
-        *enclosed = !before.1;
+    if on != app.preferences.quick_measure {
+        let _ = app.run("view.quick_measure", json!({"on": on}));
     }
+}
+
+/// What the Measure panel's options are set to.
+#[derive(Clone, Copy, Default)]
+struct MeasureOptions {
+    dual: bool,
+    part_axes: bool,
+    spacing: bool,
+    enclosed: bool,
+}
+
+impl MeasureOptions {
+    /// Which of the panel's modes is on: one or two items, hole spacing or loop area.
+    fn mode(self) -> usize {
+        if self.spacing { 1 } else { usize::from(self.enclosed) * 2 }
+    }
+}
+
+/// The Measure panel under its picks: the modes, the settings, then everything measured and what the design
+/// keeps. The settings are changed now and then, and folded so that the results have the room.
+fn measure_panel(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    if let Kind::Measure { spacing, enclosed, at, .. } = &mut d.kind {
+        let before = (*spacing, *enclosed);
+        measure_modes(host, spacing, enclosed);
+        // The same open chain gives a length or a refusal, depending on the request.
+        if before != (*spacing, *enclosed) {
+            *at = None;
+            host.request_repaint();
+        }
+    }
+    if host.expanded("measure_options", solidcraft_ui_text::tr_label("Options"), false) {
+        if let Kind::Measure { dual_units, .. } = &mut d.kind {
+            let dual = Field::toggle("dual_units", tr!("measure.dual_units"), dual_units);
+            render(host, [dual.with_help(tr!("measure.dual_units_help")).target("measure:dual_units")]);
+        }
+        crate::snap_wake::rows(app, d, host);
+    }
+    let Kind::Measure { result, of, show, dual_units, part_axes, spacing, enclosed, labels, .. } = &mut d.kind else { return };
+    if result.as_ref().is_some_and(|r| crate::measurement_rows::part_offsets(r, *show).is_some()) {
+        render(host, [Field::toggle("part_axes", tr!("measure.part_axes"), part_axes).target("measure:part_axes")]);
+    }
+    let options = MeasureOptions { dual: *dual_units, part_axes: *part_axes, spacing: *spacing, enclosed: *enclosed };
+    let (names, drawn) = (measured_names(app, of), labels.hovered_axis);
+    let kept = measure_results(app, host, result.as_ref(), (of, &names), show, options, &mut labels.hovered_axis);
+    // The view was painted before these rows: paint it again for the new hover.
+    if labels.hovered_axis != drawn {
+        host.request_repaint();
+    }
+    if let Some(params) = kept {
+        crate::kept_measurements::keep(app, d, params);
+    }
+    crate::kept_measurements::rows(app, d, host);
+}
+
+/// The Measure panel's modes: one or two items, hole spacing or loop area.
+fn measure_modes(host: &mut impl ToolBody, spacing: &mut bool, enclosed: &mut bool) {
+    let mode = |label, target, help| solidcraft_ui_intent::form::ModeOption { label, target, help };
+    let mut selected = MeasureOptions { spacing: *spacing, enclosed: *enclosed, ..Default::default() }.mode();
+    let modes = crate::tool_form::Accessory::Modes {
+        label: tr!("measure.mode"),
+        selected: &mut selected,
+        options: vec![
+            mode(tr!("measure.mode_items"), "measure:items", tr!("measure.mode_items_help")),
+            mode(tr!("measure.mode_spacing"), "measure:spacing", tr!("measure.mode_spacing_help")),
+            mode(tr!("measure.enclosed_area"), "measure:enclosed", tr!("measure.mode_loop_help")),
+        ],
+    };
+    render(host, [Field::accessory("measure_mode", modes)]);
+    (*spacing, *enclosed) = (selected == 1, selected == 2);
+}
+
+/// What the pointer did to the rows of a group, by their index.
+#[derive(Clone, Default)]
+struct Pointed {
+    chosen: Option<usize>,
+    hovered: Option<usize>,
+    acted: Option<usize>,
+}
+
+/// Everything measured, in one list: what quick measurement picks from too
+/// ([`crate::measurement_rows::groups`]), the items of a longer selection ([`items_group`]) and a face's
+/// second moments of area ([`area_moment_rows`]). `picks` are what `r` measured, with their names
+/// ([`measured_names`]). `measurement.add`'s parameters for a Keep button pressed.
+fn measure_results(
+    app: &SolveApp,
+    host: &mut impl ToolBody,
+    r: Option<&Value>,
+    (picks, names): (&[Sel], &[String]),
+    show: &mut Option<Shown>,
+    options: MeasureOptions,
+    hovered_axis: &mut Option<usize>,
+) -> Option<Value> {
+    let MeasureOptions { dual, part_axes, enclosed, .. } = options;
+    *hovered_axis = None;
+    let hint = match options.mode() {
+        1 => tr!("measure.spacing_hint"),
+        2 => tr!("measure.enclosed_hint"),
+        _ => tr!("pick one or two vertices, edges or faces"),
+    };
     let Some(r) = r else {
-        let hint = match (*spacing, *enclosed) {
-            (true, _) => tr!("measure.spacing_hint"),
-            (_, true) => tr!("measure.enclosed_hint"),
-            _ => tr!("pick one or two vertices, edges or faces"),
-        };
         render(host, [crate::tool_form::Field::hint("measure", hint)]);
         return None;
     };
-    if let Some(e) = r.get("error").and_then(Value::as_str) {
-        render(host, [Field::content("measure_error", crate::tool_form::Content::Error(e))]);
-        return None;
-    }
     let items = r["items"].as_array().map(Vec::as_slice).unwrap_or_default();
     let keep = Keep::new(app, picks, items.len());
-    if let Some(sp) = r.get("spacing").filter(|sp| sp.is_object() && !*enclosed) {
-        let kept = measured_item_rows(app, host, &keep, items, *dual, true);
-        measure_spacing_rows(app, host, sp, *dual);
-        return kept;
+    let error = r.get("error").and_then(Value::as_str);
+    // More picks than one or two, added up: that they are no row of holes and no loop matters only to
+    // the modes that look for one.
+    let added_up = options.mode() == 0 && items.len() > 2 && r["count"].is_number();
+    if let Some(e) = error.filter(|_| !added_up) {
+        render(host, [Field::content("measure_error", crate::tool_form::Content::Error(e))]);
+        if items.is_empty() {
+            return None;
+        }
     }
-    if crate::dialogs::measured_circle(r).is_some() {
-        return measure_circle_rows(app, host, &keep, r, show, *dual);
-    }
-    let primary_mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_mm(app, value, 1)).unwrap_or_default();
-    let secondary_mm = |value: &Value| (*dual).then(|| value.as_f64().map(|value| crate::prefs::show_measure_secondary(app, value, 1))).flatten();
-    let copy_mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_measure(app, value, 1, *dual)).unwrap_or_default();
-    let mut rows = Vec::new();
-    if let Some(total) = r.get("total_length_mm").filter(|v| v.is_number()) {
-        rows.push((
-            "total_length".to_owned(),
-            tr!("measure.total_length").to_owned(),
-            primary_mm(total),
-            secondary_mm(total),
-            copy_mm(total),
-            None,
-            true,
-        ));
-    }
-    // The area inside a loop is what was asked for: it comes before the length of every edge.
-    let items_last = r["enclosed"].is_object();
-    let mut kept = if items_last || items.is_empty() { None } else { measured_item_rows(app, host, &keep, items, *dual, false) };
-    area_moment_rows(app, host, &r["area_moments"], *dual);
-    let current = distance.as_ref().map(|(now, ..)| *now);
-    if let Some((_, distance, a, b)) = distance {
-        if r.get("center_distance").is_some() {
-            for (which, label, key) in [
-                (Shown::Centre, crate::quick_measure::centre_distance_label(r), "center_distance"),
-                (Shown::Min, tr("Min"), "distance_mm"),
-                (Shown::Max, tr("Max"), "max"),
-            ] {
-                if let Some(value) = r.get(key).filter(|value| value.is_number()) {
-                    rows.push((key.to_owned(), label.to_owned(), primary_mm(value), secondary_mm(value), copy_mm(value), Some(which), false));
-                }
+    let by_spacing = r.get("spacing").filter(|sp| sp.is_object() && !enclosed);
+    let mut groups = Vec::new();
+    // What the view shows now: a distance of a pair, or the size chosen of a circle.
+    let circle = crate::dialogs::measured_circle(r).is_some();
+    let current = crate::dialogs::shown_circle(r, *show).or_else(|| shown_distance(r, *show)).map(|(which, ..)| which);
+    let (mut pair, mut keys, mut has_distance) = (None, Vec::new(), false);
+    for group in crate::measurement_rows::groups(r, *show, part_axes) {
+        let (id, heading) = match group.about {
+            About::Spacing => {
+                let Some(sp) = by_spacing else { continue };
+                ("spacing_results".to_owned(), spacing_heading(sp))
             }
-        } else {
-            rows.push((
-                "distance".to_owned(),
-                solidcraft_ui_text::tr_label("Distance").to_owned(),
-                crate::prefs::show_mm(app, distance, 1),
-                (*dual).then(|| crate::prefs::show_measure_secondary(app, distance, 1)),
-                crate::prefs::show_measure(app, distance, 1, *dual),
-                None,
-                true,
-            ));
-        }
-        for (axis, value) in AXIS_OFFSETS.into_iter().zip(axis_offsets(a, b)) {
-            let label = if shown_part.is_some() { tr!("measure.world_offset", axis = axis) } else { axis.to_owned() };
-            rows.push((
-                axis.to_owned(),
-                label,
-                crate::prefs::show_mm(app, value, 1),
-                (*dual).then(|| crate::prefs::show_measure_secondary(app, value, 1)),
-                crate::prefs::show_measure(app, value, 1, *dual),
-                None,
-                true,
-            ));
-        }
-        if let Some((name, offsets)) = shown_part {
-            rows.push(("part_frame".to_owned(), tr!("measure.part_frame", name = name), String::new(), None, String::new(), None, false));
-            for ((key, axis), value) in ["part_x", "part_y", "part_z"].into_iter().zip(AXIS_OFFSETS).zip(offsets) {
-                let name = tr!("measure.part_offset", axis = axis);
-                let primary = trim_negative_zero(crate::prefs::show_mm(app, value, 1));
-                let secondary = (*dual).then(|| trim_negative_zero(crate::prefs::show_measure_secondary(app, value, 1)));
-                let copy = secondary.as_ref().map_or_else(|| primary.clone(), |other| format!("{primary} [{other}]"));
-                rows.push((key.to_owned(), name, primary, secondary, copy, None, true));
+            About::Loop => ("enclosed_results".to_owned(), tr!("Loop").to_owned()),
+            About::Pair => ("measure_results".to_owned(), tr!("measure.between").to_owned()),
+            About::Together => ("measure_total".to_owned(), tr!("measure.together").to_owned()),
+            About::Item(i) => {
+                let rows = item_rows(app, &keep, i, group.rows, current, dual);
+                groups.push(MeasuredGroup::new(format!("measured_item_{i}"), item_name(names, items.len(), i), rows));
+                continue;
             }
+        };
+        if group.about == About::Pair {
+            pair = Some(groups.len());
+            keys = group.rows.iter().map(|row| row.key).collect();
+            has_distance = group.rows.iter().any(|row| matches!(row.key, "distance" | "distance_mm"));
+        }
+        let rows = group.rows.into_iter().enumerate().map(|(k, row)| {
+            // The gaps of a row of holes have a row each, all of one kind.
+            let key = if group.about == About::Spacing { format!("measure_{}_{k}", row.key) } else { row.key.to_owned() };
+            let selected = row.shows.map(|which| Some(which) == current);
+            with_keep(&keep, Readout { selected, ..measured_row(app, key, &row.name, row.value, dual) }, row.keeps, None, row.shows)
+        });
+        groups.push(MeasuredGroup::new(id, heading, rows));
+    }
+    if items.len() > 2 {
+        groups.push(items_group(app, &keep, items, names, by_spacing.is_none(), dual));
+    }
+    // A mode that waits for more picks says so, over what those so far measure.
+    let waiting = options.mode() != 0 && by_spacing.is_none() && !r["enclosed"].is_object() && error.is_none();
+    let note = crate::measurement_rows::approximate_note(r).filter(|_| has_distance);
+    let moments = r["area_moments"].is_object().then(|| area_moment_rows(app, &r["area_moments"], dual));
+    let rows: Vec<Vec<Readout>> = groups.iter_mut().map(|group| std::mem::take(&mut group.rows)).collect();
+    let mut pointed = vec![Pointed::default(); groups.len()];
+    let mut at_moments = Pointed::default();
+    let mut fields = Vec::new();
+    if waiting {
+        fields.push(Field::hint("measure", hint));
+    }
+    for (i, ((group, rows), pointed)) in groups.iter().zip(rows).zip(&mut pointed).enumerate() {
+        fields.push(Field::content(&group.heading, crate::tool_form::Content::Heading(&group.heading)));
+        let rows = measured_field(&group.id, "measure", rows, pointed);
+        fields.push(if circle { rows.with_help(tr!("measure.circle_help")) } else { rows });
+        if let Some(note) = note.as_deref().filter(|_| Some(i) == pair) {
+            fields.push(Field::hint("closest_approximate", note).target("measure:closest_approximate"));
         }
     }
-    if let Some(angle) = r["angle_deg"].as_f64().filter(|_| items.len() == 2) {
-        let formatted = format!("{angle:.3}°");
-        rows.push(("angle".to_owned(), solidcraft_ui_text::tr_label("Angle").to_owned(), formatted.clone(), None, formatted, None, true));
+    if let Some(rows) = moments {
+        let rows = measured_field("measure_area_moment_values", "measure_moment", rows, &mut at_moments);
+        fields.push(Field::section("measure_area_moments", tr!("measure.area_moments"), false, vec![rows]));
     }
-    for (key, name, power) in [("area_mm2", tr!("measure.enclosed_area"), 2), ("perimeter_mm", tr!("measure.perimeter"), 1)] {
-        if let Some(value) = r["enclosed"][key].as_f64() {
-            rows.push((
-                format!("enclosed_{key}"),
-                name.to_owned(),
-                crate::prefs::show_mm(app, value, power),
-                (*dual).then(|| crate::prefs::show_measure_secondary(app, value, power)),
-                crate::prefs::show_measure(app, value, power, *dual),
-                None,
-                true,
-            ));
-        }
+    render(host, fields);
+    let act = |at: fn(&Pointed) -> Option<usize>| groups.iter().zip(&pointed).find_map(|(group, pointed)| group.acts.get(at(pointed)?));
+    if let Some(which) = act(|pointed| pointed.chosen).and_then(|act| act.shows) {
+        // A circle's size is put away when its row is clicked again. A pair always shows a distance.
+        *show = Some(which).filter(|which| !(circle && current == Some(*which)));
     }
-    if rows.is_empty() {
-        return kept;
-    }
-    // The offsets, and the area inside and the perimeter of several edges, are no values a design keeps.
-    let kept_as = |key: &str| match key {
-        "distance" | "distance_mm" => Some("distance"),
-        "center_distance" => Some("center_distance"),
-        "max" => Some("max_distance"),
-        "angle" => Some("angle"),
-        _ => None,
-    };
-    let secondary_label = (*dual && rows.iter().any(|row| row.3.is_some())).then(|| match crate::prefs::dual_measure_unit(app) {
-        "mm" => tr!("unit.mm.short"),
-        _ => tr!("unit.inch.short"),
-    });
-    let readouts = rows
-        .iter()
-        .map(|(key, name, value, secondary, copy_text, choice, copy)| solidcraft_ui_intent::form::Readout {
-            key: key.clone(),
-            name: name.clone(),
-            value: value.clone(),
-            secondary: secondary.clone(),
-            copy_text: copy_text.clone(),
-            selected: choice.map(|candidate| Some(candidate) == current),
-            copy: *copy,
-            action: kept_as(key).and_then(|_| keep.action(None)),
-            ..Default::default()
-        })
-        .collect();
-    let (mut chosen, mut hovered, mut acted) = (None, None, None);
-    render(
-        host,
-        [Field::accessory(
-            "measure_results",
-            crate::tool_form::Accessory::Readouts {
-                namespace: "measure",
-                secondary_label,
-                // Keep both sets of offsets in the panel's own scroll area. A nested
-                // table below two face reports can shrink to just its column headings.
-                wrapped: shown_part.is_some(),
-                rows: readouts,
-                chosen: &mut chosen,
-                hovered: &mut hovered,
-                acted: &mut acted,
-            },
-        )],
-    );
-    if distance.is_some()
-        && let Some(note) = crate::quick_measure::approximate_note(r)
-    {
-        render(host, [Field::hint("closest_approximate", &note).target("measure:closest_approximate")]);
-    }
-    if let Some((_, _, _, _, _, Some(selection), _)) = chosen.and_then(|i| rows.get(i)) {
-        *show = Some(*selection);
-    }
-    if items_last {
-        kept = measured_item_rows(app, host, &keep, items, *dual, false);
-    }
-    *hovered_axis = hovered.and_then(|i| rows.get(i)).and_then(|row| offset_axis(&row.0));
-    kept.or_else(|| keep.params(kept_as(&acted.and_then(|i| rows.get(i))?.0)?, None))
+    *hovered_axis = pair.and_then(|at| pointed.get(at)?.hovered).and_then(|i| keys.get(i)).and_then(|key| offset_axis(key));
+    let pressed = act(|pointed| pointed.acted).and_then(|act| act.keeps);
+    pressed.and_then(|(value, item)| keep.params(value, item))
 }
 
-/// A single circle's size: the lines any item has, its diameter and radius to choose, each with the
-/// Keep button of its value. The chosen one is drawn on the circle in the view; clicked again, it is put
-/// away. `measurement.add`'s parameters for the button pressed.
-fn measure_circle_rows(app: &SolveApp, host: &mut impl ToolBody, keep: &Keep<'_>, r: &Value, show: &mut Option<Shown>, dual: bool) -> Option<Value> {
-    let current = crate::dialogs::shown_circle(r, *show).map(|(which, ..)| which);
-    let choices = [("diameter", Shown::Diameter), ("radius", Shown::Radius)];
-    let (lines, of): (Vec<_>, Vec<_>) = crate::quick_measure::item_values(app, &r["items"][0], dual).into_iter().unzip();
-    let rows = lines
-        .into_iter()
-        .zip(&of)
-        .enumerate()
-        .map(|(k, (line, value))| {
-            let choice = choices.get(k);
-            solidcraft_ui_intent::form::Readout {
-                key: choice.map_or_else(|| format!("measure_item_0_{k}"), |(key, _)| (*key).to_owned()),
-                name: if k == 0 { format!("{}  {line}", tr!("measure.item", number = "1")) } else { line },
-                selected: choice.map(|(_, which)| Some(*which) == current),
-                action: value.and_then(|_| keep.action(Some(0))),
-                ..Default::default()
-            }
-        })
-        .collect();
-    let (mut chosen, mut hovered, mut acted) = (None, None, None);
-    let lines = crate::tool_form::Accessory::Readouts {
-        namespace: "measure",
-        secondary_label: None,
-        wrapped: true,
-        rows,
-        chosen: &mut chosen,
-        hovered: &mut hovered,
-        acted: &mut acted,
-    };
-    render(host, [Field::accessory("measured_items", lines).with_help(tr!("measure.circle_help"))]);
-    if let Some((_, which)) = chosen.and_then(|k| choices.get(k)) {
-        *show = (current != Some(*which)).then_some(*which);
-    }
-    keep.params((*of.get(acted?)?)?, Some(0))
-}
-
-/// Follow the distance actually shown, even when the previous choice is unavailable.
-fn shown_part_offsets(r: &Value, which: Shown) -> Option<(&str, [f64; 3])> {
-    let part = r.get("part_offsets")?;
-    let key = match which {
-        Shown::Min => "delta",
-        Shown::Max => "max_delta",
-        Shown::Centre => "center_delta",
-        Shown::Diameter | Shown::Radius => return None,
-    };
-    Some((part.get("name")?.as_str()?, vec3_of(part.get(key)?)?.into()))
-}
-
-/// A rotation can leave a tiny negative residue. Suppress its sign only when
-/// this unit's formatted value has already rounded to zero.
-fn trim_negative_zero(mut text: String) -> String {
-    if let Some((number, _)) = text.strip_prefix('-').and_then(|s| s.split_once(' '))
-        && number.bytes().all(|c| matches!(c, b'0' | b'.'))
-    {
-        text.remove(0);
-    }
-    text
-}
-
-/// The rows of a pair's X, Y and Z offsets, in the Measure tool and in quick measurement.
-pub(crate) const AXIS_OFFSETS: [&str; 3] = ["ΔX", "ΔY", "ΔZ"];
-
-/// How far apart a measured distance's two ends `a` and `b` are along X, Y and Z, each without
-/// its sign: the Measure tool's ΔX, ΔY and ΔZ (quick measurement lists the same).
-pub(crate) fn axis_offsets(a: Vec3, b: Vec3) -> [f64; 3] {
-    let delta = b - a;
-    [delta.x.abs(), delta.y.abs(), delta.z.abs()]
+/// The rows of one group, lined up with the other groups'.
+fn measured_field<'a>(id: &'a str, namespace: &'a str, rows: Vec<Readout>, pointed: &'a mut Pointed) -> Field<'a> {
+    let Pointed { chosen, hovered, acted } = pointed;
+    let room = tr!("measure.keep");
+    Field::accessory(id, crate::tool_form::Accessory::Readouts { namespace, wrapped: false, room, rows, chosen, hovered, acted })
 }
 
 /// The axis (0, 1, 2) whose offset a Measure row with this key shows.
 fn offset_axis(key: &str) -> Option<usize> {
-    AXIS_OFFSETS.iter().position(|axis| *axis == key)
+    crate::measurement_rows::AXIS_OFFSETS.iter().position(|axis| *axis == key)
 }
 
 /// The origin planes the view sees edge-on, as lines with nothing to click (#17606): in a top
@@ -3726,14 +3661,20 @@ mod tests {
         assert!(matches!(&d.kind,Kind::PatternRect{count,spacing,..} if count=="17"&&spacing=="33 mm"), "{:?}", d.kind);
     }
 
+    /// The panel's results, with nothing picked in the window itself.
+    fn measure_rows(app: &SolveApp, ui: &mut egui::Ui, r: &Value, show: &mut Option<Shown>, dual: bool) {
+        let options = MeasureOptions { dual, ..Default::default() };
+        measure_results(app, ui, Some(r), (&[], &[]), show, options, &mut None);
+    }
+
     #[test]
-    fn dual_measure_keeps_table_with_unelided_columns_at_high_precision() {
-        let mut h = Harness::new();
+    fn dual_measure_shows_every_value_whole_at_any_width() {
+        let h = Harness::new();
         let _language = solidcraft_ui_text::scope("en");
-        h.app.preferences.length_decimals = 8;
         for width in [200.0, 264.0, 344.0, 420.0] {
             for round_pair in [false, true] {
-                let mut r = json!({"items":[],"distance_mm":13.0,"from":[0,0,0],"to":[3,4,12]});
+                let point = |at: [f64; 3]| json!({"type": "point", "position": at});
+                let mut r = json!({"items":[point([0.0; 3]), point([3.0, 4.0, 12.0])],"distance_mm":13.0,"from":[0,0,0],"to":[3,4,12]});
                 if round_pair {
                     r["center_distance"] = json!(13.0);
                     r["center_from"] = json!([0, 0, 0]);
@@ -3748,36 +3689,18 @@ mod tests {
                     solidcraft_ui_registry::clear_handles();
                     let mut output = ctx.run_ui(
                         egui::RawInput {
-                            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 700.0))),
+                            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0))),
                             time: Some(frame as f64 / 60.0),
                             ..Default::default()
                         },
-                        |ui| {
-                            crate::ui_kit::scope(ui, |ui| {
-                                measure_rows(&h.app, ui, Some(&r), &[], &mut None, (&mut true, &mut false), (&mut false, &mut false), &mut None)
-                            });
-                        },
+                        |ui| crate::ui_kit::scope(ui, |ui| measure_rows(&h.app, ui, &r, &mut None, true)),
                     );
                     // Nothing is painted: drop the frame's texture changes.
                     output.textures_delta.clear();
                     if frame != 2 {
                         continue;
                     }
-                    if width >= 344.0 {
-                        let value_col = scenario::rect_of("dialog:column:measure_results:Value").expect("Value column");
-                        let dual_col = scenario::rect_of("dialog:column:measure_results:in").expect("secondary unit column");
-                        assert!(dual_col.left() >= value_col.right(), "{width}: {dual_col:?} should sit right of {value_col:?}");
-                    }
-                    for text in [
-                        "13.00000000 mm",
-                        "0.51181102 in",
-                        "3.00000000 mm",
-                        "0.11811024 in",
-                        "4.00000000 mm",
-                        "0.15748031 in",
-                        "12.00000000 mm",
-                        "0.47244094 in",
-                    ] {
+                    for text in ["13.00 mm", "0.5118 in", "3.00 mm", "0.1181 in", "4.00 mm", "0.1575 in", "12.00 mm", "0.4724 in"] {
                         let values: Vec<_> = output
                             .shapes
                             .iter()
@@ -3798,19 +3721,18 @@ mod tests {
     }
 
     #[test]
-    fn measure_table_keeps_distance_selection_and_copy() {
+    fn measure_rows_keep_distance_selection_and_copy() {
         let mut h = Harness::new();
         let _language = solidcraft_ui_text::scope("en");
         let undo = h.app.session.undo.len();
         for dual in [false, true] {
             let mut shown = None;
-            let result = json!({"items":[{"type":"point","position":[1234,5678,9012]}],
+            let result = json!({"items":[{"type":"point","position":[1234,5678,9012]},{"type":"point","position":[10,0,0]}],
             "distance_mm":4,"from":[0,0,0],"to":[4,0,0],
             "center_distance":10,"center_from":[0,0,0],"center_to":[10,0,0],
             "max":16,"max_from":[0,0,0],"max_to":[16,0,0]});
             let ctx = h.ctx.clone();
             let draw = |app: &SolveApp, shown: &mut Option<Shown>, result: &Value, events| {
-                let mut dual = dual;
                 solidcraft_ui_registry::clear_handles();
                 solidcraft_ui_kit::test_support::raw_frame(
                     &ctx,
@@ -3822,33 +3744,41 @@ mod tests {
                     },
                     |ui| {
                         ui.set_width(520.0);
-                        crate::ui_kit::scope(ui, |ui| {
-                            measure_rows(app, ui, Some(result), &[], shown, (&mut dual, &mut false), (&mut false, &mut false), &mut None)
-                        });
+                        crate::ui_kit::scope(ui, |ui| measure_rows(app, ui, result, shown, dual));
                     },
                 )
             };
             for _ in 0..3 {
                 draw(&h.app, &mut shown, &result, vec![]);
             }
-            let value_col = scenario::rect_of("dialog:column:measure_results:Value").expect("Value column");
-            assert_eq!(scenario::rect_of("dialog:column:measure_results:in").is_some(), dual);
-            assert!(scenario::rect_of("dialog:report:measure_item_0_0").is_some());
-            if dual {
-                let dual_col = scenario::rect_of("dialog:column:measure_results:in").unwrap();
-                assert!(dual_col.left() >= value_col.right(), "secondary column sits to the right of Value");
-                for label in ["ΔX", "ΔY", "ΔZ"] {
-                    let pri = scenario::rect_of(&format!("dialog:report:{label}")).expect("primary cell");
-                    let sec = scenario::rect_of(&format!("dialog:report:{label}:secondary")).expect("secondary cell");
-                    assert!(sec.left() >= pri.right(), "{label}: secondary cell should sit right of primary cell");
-                }
+            let rect = |key: &str| scenario::rect_of(&format!("dialog:report:{key}"));
+            // The picked point's own rows, one for each coordinate, line up with the distances' above.
+            let place = ["X", "Y", "Z"].map(|axis| rect(&format!("measure_item_0_0_{axis}")).expect("a row for each coordinate"));
+            for row in place.iter().chain(&[rect("max").unwrap(), rect("ΔX").unwrap()]) {
+                assert!((row.right() - place[0].right()).abs() < 0.5, "values end at one edge: {row:?}, {:?}", place[0]);
+            }
+            for label in ["ΔX", "ΔY", "ΔZ"] {
+                let second = rect(&format!("{label}:secondary"));
+                assert_eq!(second.is_some(), dual, "{label}");
+                assert!(second.is_none_or(|second| second.top() > rect(label).unwrap().center().y), "{label}: the second unit sits under the first");
+            }
+            let (above, below) = (rect("ΔX:secondary").or(rect("ΔX")).unwrap(), rect("ΔY").unwrap());
+            assert!(above.bottom() <= below.center().y - 4.0, "each row has room for what is in it: {above:?}, {below:?}");
+            // Copying one of the distances to choose from leaves the choice as it is.
+            for (key, value) in [("center_distance", ["10 mm", "10 mm [0.393700787402 in]"]), ("max", ["16 mm", "16 mm [0.629921259843 in]"])] {
+                let pos = scenario::handle_at(&format!("measure:copy:{key}")).unwrap();
+                draw(&h.app, &mut shown, &result, solidcraft_ui_kit::test_support::pointer(pos, true));
+                let output = draw(&h.app, &mut shown, &result, solidcraft_ui_kit::test_support::pointer(pos, false));
+                let copied = |c: &egui::OutputCommand| matches!(c, egui::OutputCommand::CopyText(text) if text == value[usize::from(dual)]);
+                assert!(output.platform_output.commands.iter().any(copied), "{key}: {:?}", output.platform_output.commands);
+                assert!(shown.is_none(), "{key}: its Copy button chooses nothing");
             }
             let pos = scenario::handle_at("dialog:list:max").unwrap();
             for pressed in [true, false] {
                 draw(&h.app, &mut shown, &result, solidcraft_ui_kit::test_support::pointer(pos, pressed));
             }
             assert!(shown == Some(Shown::Max));
-            let plain = json!({"items":[], "distance_mm":4,"from":[0,0,0],"to":[4,0,0]});
+            let plain = json!({"items":[{"type":"vertex"},{"type":"vertex"}], "distance_mm":4,"from":[0,0,0],"to":[4,0,0]});
             shown = None;
             for _ in 0..3 {
                 draw(&h.app, &mut shown, &plain, vec![]);
@@ -3857,18 +3787,20 @@ mod tests {
             draw(&h.app, &mut shown, &plain, solidcraft_ui_kit::test_support::pointer(pos, true));
             let output = draw(&h.app, &mut shown, &plain, solidcraft_ui_kit::test_support::pointer(pos, false));
             assert!(
-                output.platform_output.commands.iter().any(
-                    |command| matches!(command, egui::OutputCommand::CopyText(text) if text == &crate::prefs::show_measure(&h.app, 4.0, 1, dual))
-                )
+                output
+                    .platform_output
+                    .commands
+                    .iter()
+                    .any(|command| matches!(command, egui::OutputCommand::CopyText(text) if *text == crate::measured::Measured::mm_dual(&h.app, 4.0, 1, dual).copied))
             );
             // The offsets and the angle copy their own values; angle leaves the second length unit column blank.
-            let angled = json!({"items":[{"type":"edge"},{"type":"edge"}], "distance_mm":13,"from":[0,0,0],"to":[3,4,12],"angle_deg":30.0});
+            let angled = json!({"items":[{"type":"point"},{"type":"point"}], "distance_mm":13,"from":[0,0,0],"to":[3,4,12],"angle_deg":30.0});
             for _ in 0..3 {
                 draw(&h.app, &mut shown, &angled, vec![]);
             }
             assert!(scenario::rect_of("dialog:report:angle:secondary").is_none());
-            let length = |value| crate::prefs::show_measure(&h.app, value, 1, dual);
-            for (key, value) in [("ΔX", length(3.0)), ("ΔY", length(4.0)), ("ΔZ", length(12.0)), ("angle", "30.000°".to_owned())] {
+            let length = |value| crate::measured::Measured::mm_dual(&h.app, value, 1, dual).copied;
+            for (key, value) in [("ΔX", length(3.0)), ("ΔY", length(4.0)), ("ΔZ", length(12.0)), ("angle", "30°".to_owned())] {
                 let pos = scenario::handle_at(&format!("measure:copy:{key}")).unwrap();
                 draw(&h.app, &mut shown, &angled, solidcraft_ui_kit::test_support::pointer(pos, true));
                 let output = draw(&h.app, &mut shown, &angled, solidcraft_ui_kit::test_support::pointer(pos, false));
@@ -3880,9 +3812,7 @@ mod tests {
                 for _ in 0..3 {
                     draw(&h.app, &mut shown, &plain, vec![]);
                 }
-                let value_col = scenario::rect_of("dialog:column:measure_results:Value").expect("Value column");
-                let mm_col = scenario::rect_of("dialog:column:measure_results:mm").expect("mm column for inch doc");
-                assert!(mm_col.left() >= value_col.right());
+                assert!(scenario::rect_of("dialog:report:distance:secondary").is_some(), "millimetres under an inch design's values");
                 std::sync::Arc::make_mut(&mut h.app.session.doc).units = "mm".into();
             }
         }

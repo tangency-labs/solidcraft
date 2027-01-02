@@ -118,9 +118,21 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             return kit::row(ui, label, |ui| if expression { kit::focused_field(ui, text) } else { kit::focused_text_field(ui, text, "") });
         }
         Accessory::GeometryPick(pick, outcome) => super::geometry_pick::show(ui, id, pick, outcome),
-        Accessory::Readouts { namespace, secondary_label, wrapped, rows, chosen, hovered, acted } => {
+        Accessory::Readouts { namespace, wrapped, room, rows, chosen, hovered, acted } => {
             let mut events = super::readouts::Events { chosen, hovered, acted };
-            super::readouts::show(ui, id, namespace, secondary_label, wrapped, &rows, &mut events)
+            if wrapped {
+                super::readouts::wrapped(ui, namespace, &rows, &mut events);
+            } else {
+                super::readouts::lined_up(ui, namespace, room, &rows, &mut events);
+            }
+        }
+        Accessory::Modes { label, selected, options } => {
+            let labels: Vec<&str> = options.iter().map(|option| option.label).collect();
+            let targets: Vec<&str> = options.iter().map(|option| option.target).collect();
+            let help: Vec<&str> = options.iter().map(|option| option.help).collect();
+            let config = kit::Segments { targets: &targets, help: &help, proportional: true, ..Default::default() };
+            let shown = kit::named_control(ui, label, |ui| ui.scope(|ui| kit::segmented(ui, selected, &labels, config)).response);
+            *control_rect = Some(shown.rect);
         }
         Accessory::ValidatedExpression { label, value, placeholder, warning, focused } => {
             let (entered, response) = kit::checked_row(ui, label, value, placeholder, warning);

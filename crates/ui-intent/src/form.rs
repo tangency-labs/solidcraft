@@ -506,12 +506,20 @@ pub enum Accessory<'a> {
     },
     GeometryPick(&'a GeometryPick<'a>, &'a mut PickOutcome),
 
+    /// The modes a tool works in, side by side over the form's width, each with its own explanation.
+    Modes {
+        label: &'a str,
+        selected: &'a mut usize,
+        options: Vec<ModeOption<'a>>,
+    },
     Readouts {
         namespace: &'a str,
-        secondary_label: Option<&'a str>,
-        /// Rows stacked one under another, each wrapping to the width, instead of a table: for
-        /// names too long to cut short (a refusal's faces).
+        /// Names that wrap to the width instead of a name and its value on one line: for names too
+        /// long to cut short (a refusal's faces).
         wrapped: bool,
+        /// The label of a [`Readout::action`] whose room each row has after Copy, with the button or
+        /// without, so that the values of several readouts line up; empty for no such room.
+        room: &'a str,
         rows: Vec<Readout>,
         chosen: &'a mut Option<usize>,
         hovered: &'a mut Option<usize>,
@@ -805,12 +813,20 @@ impl Report {
     }
 }
 
+/// One of a tool's [`Accessory::Modes`].
+pub struct ModeOption<'a> {
+    pub label: &'a str,
+    pub target: &'a str,
+    pub help: &'a str,
+}
+
 /// A named value that can be copied, selected or linked to an object under the pointer.
 #[derive(Default)]
 pub struct Readout {
     pub key: String,
     pub name: String,
     pub value: String,
+    /// The value in a second unit, under it.
     pub secondary: Option<String>,
     pub copy_text: String,
     pub selected: Option<bool>,

@@ -40,6 +40,22 @@ fn face_at_height(h: &Harness, z: f64) -> Sel {
     Sel::Face { body: "Body1".into(), index: *f as usize, point: (ps[0] + ps[1] + ps[2]) * (1.0 / 3.0) }
 }
 
+/// The face of `body` at a point on it.
+fn face_at(h: &Harness, body: &str, at: [f64; 3]) -> Sel {
+    let (st, point) = (crate::open_meshing::session_world(&h.app.session), Vec3::from(at));
+    let index = solidcraft_engine::doc::appearance::face_index_at(st.body(body).unwrap(), point).expect("a face there");
+    Sel::Face { body: body.into(), index, point }
+}
+
+/// The circular edge of `body` about `centre`.
+fn rim(h: &Harness, body: &str, centre: [f64; 3], radius: f64) -> Sel {
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let m = st.body(body).unwrap().mesh();
+    let on = |e: &[Vec3]| e.len() > 2 && e.iter().all(|p| (p.dist(Vec3::from(centre)) - radius).abs() < 1e-6);
+    let index = m.edges.iter().position(|e| on(e)).expect("a rim there");
+    Sel::Edge { body: body.into(), index, point: m.edges[index][1] }
+}
+
 /// The readout once its measurement is in (empty if none comes).
 fn readout(h: &mut Harness) -> Vec<(String, String)> {
     for _ in 0..300 {
@@ -81,8 +97,8 @@ fn a_round_edge_shows_its_diameter_radius_and_circumference() {
     };
     h.app.session.selection = vec![edge(&h, on_rim)];
     let rows = readout(&mut h);
-    assert_eq!(rows.first(), Some(&row("⌀", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
-    assert_eq!(rows.get(1), Some(&row("R", crate::prefs::show_mm(&h.app, 5.0, 1))), "{rows:?}");
+    assert_eq!(rows.first(), Some(&row("Diameter", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
+    assert_eq!(rows.get(1), Some(&row("Radius", crate::prefs::show_mm(&h.app, 5.0, 1))), "{rows:?}");
     assert!(rows.iter().any(|(l, _)| l == "Circumference"), "{rows:?}");
 }
 
@@ -102,7 +118,7 @@ fn a_flat_round_end_shows_its_diameter_and_radius() {
     h.app.session.selection = vec![face_at_height(&h, 10.0)];
     let mm = |v: f64, power| crate::prefs::show_mm(&h.app, v, power);
     let tau = std::f64::consts::TAU;
-    let want = vec![row("⌀", mm(10.0, 1)), row("R", mm(5.0, 1)), row("Area", mm(12.5 * tau, 2)), row("Perimeter", mm(5.0 * tau, 1))];
+    let want = vec![row("Diameter", mm(10.0, 1)), row("Radius", mm(5.0, 1)), row("Area", mm(12.5 * tau, 2)), row("Perimeter", mm(5.0 * tau, 1))];
     assert_eq!(readout(&mut h), want);
 }
 
@@ -131,7 +147,7 @@ fn a_shown_sketchs_line_point_and_region_measure_too() {
     let rows = readout(&mut h);
     assert!(rows.iter().any(|(l, v)| l == "Length" && [30.0, 40.0].iter().any(|n| *v == crate::prefs::show_mm(&h.app, *n, 1))), "{rows:?}");
     h.app.session.selection = vec![Sel::ExternalSketchPoint { sketch, id: corner }];
-    assert!(readout(&mut h).iter().any(|(l, _)| l == "At"), "a point's position");
+    assert!(readout(&mut h).iter().any(|(l, _)| l == "Position"), "a point's position");
     h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
     assert_eq!(readout(&mut h), vec![row("Area", crate::prefs::show_mm(&h.app, 1200.0, 2))]);
 }
@@ -204,6 +220,8 @@ fn a_circle_and_a_line_show_the_distance_from_the_line_to_the_centre() {
     h.app.session.selection = ["c1", "l1"].into_iter().map(|id| Sel::SketchCurve { id: id.into(), sketch: None }).collect();
     let rows = readout(&mut h);
     assert!(rows.contains(&row("Line to center", crate::prefs::show_mm(&h.app, 20.0, 1))), "{rows:?}");
+    // The least distance goes by the name the Measure panel gives it.
+    assert!(rows.contains(&row("Min", crate::prefs::show_mm(&h.app, 15.0, 1))), "{rows:?}");
     assert!(!rows.iter().any(|(l, _)| l == solidcraft_ui_text::tr_by_id("Centre to centre")), "{rows:?}");
 
     h.app.run("sketch.circle.center", json!({"center": [50, 0], "radius": 5})).unwrap();
@@ -212,11 +230,120 @@ fn a_circle_and_a_line_show_the_distance_from_the_line_to_the_centre() {
     assert!(rows.iter().any(|(l, _)| l == solidcraft_ui_text::tr_by_id("Centre to centre")), "two circles still measure centre to centre: {rows:?}");
 }
 
+/// The Measure panel has every row that quick measurement shows for the same picks, by the same name,
+/// and never an error in place of them. A whole body is no pick of the panel's.
 #[test]
-fn several_edges_show_their_count_and_total_length() {
+fn the_measure_panel_has_every_row_of_quick_measurement() {
+    let mut h = harness();
+    h.app.preferences.language = "en".into();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Body1"})).unwrap();
+    for x in [10, 20, 30] {
+        h.app.run("solid.hole", json!({"position": [x, 10, 10], "diameter": 6})).unwrap();
+    }
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [80, 0], "radius": 5})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[60, 0], [60, 30]]})).unwrap();
+    let spline = |h: &mut Harness, x: f64| {
+        let r = h.app.run("sketch.spline.fit_point", json!({"points": [[x, 0], [x + 5.0, 10], [x, 20]]})).unwrap();
+        Sel::SketchCurve { id: r["curves"][0].as_str().unwrap().into(), sketch: None }
+    };
+    let splines = vec![spline(&mut h, 100.0), spline(&mut h, 120.0)];
+    h.frames(2);
+    let curve = |id: &str| Sel::SketchCurve { id: id.into(), sketch: None };
+    let vertex = |x: f64| Sel::Vertex { body: "Body1".into(), point: Vec3::new(x, 0.0, 0.0) };
+    let plane = Sel::Plane { name: "XY".into(), feature: None };
+    let edges = |at: &[[f64; 3]]| at.iter().map(|&[x, y, z]| edge(&h, Vec3::new(x, y, z))).collect::<Vec<_>>();
+    let rims = [10.0, 20.0, 30.0].map(|x| rim(&h, "Body1", [x, 10.0, 10.0], 3.0));
+    let (top, bottom) = (face_at_height(&h, 10.0), face_at_height(&h, 0.0));
+    let side = face_at(&h, "Body1", [20.0, 0.0, 5.0]);
+    for (what, picks, first) in [
+        ("a circle and a line", vec![curve("c1"), curve("l1")], "Line to center"),
+        ("a circle and a corner", vec![curve("c1"), vertex(0.0)], "Point to center"),
+        ("a circle and a plane", vec![curve("c1"), plane], "Plane to center"),
+        ("two corners", vec![vertex(0.0), vertex(40.0)], "Distance"),
+        ("an edge", edges(&[[20.0, 0.0, 0.0]]), "Length"),
+        ("a rim", rims[..1].to_vec(), "Diameter"),
+        ("a face", vec![top.clone()], "Area"),
+        ("a corner", vec![vertex(0.0)], "Position"),
+        ("two edges", edges(&[[20.0, 0.0, 0.0], [0.0, 15.0, 0.0]]), "Distance"),
+        ("two rims", rims[..2].to_vec(), "Center to center"),
+        ("two faces", vec![top.clone(), bottom.clone()], "Distance"),
+        ("two splines", splines, "Distance"),
+        ("three edges in a chain", edges(&[[20.0, 0.0, 0.0], [0.0, 15.0, 0.0], [20.0, 30.0, 0.0]]), "Total length (3 edges)"),
+        ("a loop", edges(&[[20.0, 0.0, 0.0], [0.0, 15.0, 0.0], [20.0, 30.0, 0.0], [40.0, 15.0, 0.0]]), "Loop area"),
+        ("a row of holes", rims.to_vec(), "Span"),
+        ("three faces", vec![top, bottom, side], "Total area (3 faces)"),
+    ] {
+        h.app.session.selection = picks.clone();
+        let rows = readout(&mut h);
+        assert_eq!(rows.first().map(|(name, _)| name.as_str()), Some(first), "{what}: {rows:?}");
+        h.app.session.selection = picks;
+        h.app.start("inspect.measure");
+        h.frames(4);
+        let has = |name: &str| crate::scenario::rect_of(&format!("dialog:row:{name}")).is_some();
+        for (name, _) in &rows {
+            // A place is on a row for each coordinate there.
+            let found = if name == "Position" { ["X", "Y", "Z"].into_iter().all(has) } else { has(name) };
+            assert!(found, "{what}: the panel has a row called {name}: {rows:?}");
+        }
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.app.session.selection.clear();
+    }
+}
+
+/// What quick measurement leaves to the panel: the greatest distance, the size of each of two items, two
+/// faces' area together, a face's outer and inner perimeter, the length of whole circles added up and
+/// each gap between holes, of which it shows the spacing.
+#[test]
+fn quick_measurement_answers_in_a_few_rows() {
+    let mut h = block();
+    h.app.preferences.language = "en".into();
+    h.app.run("solid.cylinder", json!({"radius": 5, "height": 10, "base": [50, 0, 0], "body_name": "Pin"})).unwrap();
+    h.app.run("solid.cylinder", json!({"radius": 3, "height": 10, "base": [80, 0, 0], "body_name": "Peg"})).unwrap();
+    h.app.run("solid.box", json!({"length": 100, "width": 40, "height": 5, "corner": [0, 100, 0], "body_name": "Plate"})).unwrap();
+    // A row at 10, 20, 30 and 55, and four round (80, 120) on a circle of 20.
+    let row = [[10.0, 110.0], [20.0, 110.0], [30.0, 110.0], [55.0, 110.0]];
+    let ring = [[90.0, 120.0], [80.0, 130.0], [70.0, 120.0], [80.0, 110.0]];
+    for [x, y] in row.into_iter().chain(ring) {
+        h.app.run("solid.cylinder", json!({"radius": 2, "height": 7, "base": [x, y, -1], "operation": "cut"})).unwrap();
+    }
+    h.frames(2);
+    let rims = |at: &[[f64; 2]]| at.iter().map(|&[x, y]| rim(&h, "Plate", [x, y, 5.0], 2.0)).collect::<Vec<_>>();
+    let mm = |v: f64| crate::prefs::show_mm(&h.app, v, 1);
+    let chord = 10.0 * std::f64::consts::SQRT_2;
+    let cases = vec![
+        (
+            "two pins",
+            vec![face_at(&h, "Pin", [55.0, 0.0, 5.0]), face_at(&h, "Peg", [83.0, 0.0, 5.0])],
+            vec![("Center to center", mm(30.0)), ("Min", mm(22.0))],
+        ),
+        ("two faces", vec![face_at_height(&h, 30.0), face_at_height(&h, 0.0)], vec![("Distance", mm(30.0)), ("Angle", "180.0°".into())]),
+        ("two holes", rims(&row[..2]), vec![("Center to center", mm(10.0)), ("Min", mm(6.0))]),
+        ("an even row", rims(&row[..3]), vec![("Span", mm(20.0)), ("Even spacing", mm(10.0))]),
+        ("a row with one further off", rims(&row), vec![("Span", mm(45.0)), ("Uneven spacing, most common", mm(10.0))]),
+        (
+            "an uneven row",
+            rims(&row[1..]).into_iter().skip(1).chain(rims(&row[..1])).collect(),
+            vec![("Span", mm(45.0)), ("Uneven spacing", String::new())],
+        ),
+        ("a bolt circle", rims(&ring), vec![("Bolt circle ⌀", mm(20.0)), ("Even spacing", mm(chord)), ("Angle between holes", "90.0°".into())]),
+        ("holes in no order", rims(&[row[0], row[1], ring[0], ring[1]]), vec![("Total length (4 edges)", mm(4.0 * std::f64::consts::TAU * 2.0))]),
+    ];
+    let plate = face_at(&h, "Plate", [5.0, 105.0, 5.0]);
+    for (what, picks, want) in cases {
+        h.app.session.selection = picks;
+        assert_eq!(readout(&mut h), want.into_iter().map(|(name, value)| self::row(name, value)).collect::<Vec<_>>(), "{what}");
+    }
+    h.app.session.selection = vec![plate];
+    let names: Vec<String> = readout(&mut h).into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, ["Area", "Perimeter"], "a face with holes");
+}
+
+#[test]
+fn several_edges_show_their_total_length_and_count() {
     let mut h = block();
     h.app.session.selection = [[5.0, 0.0, 0.0], [5.0, 20.0, 0.0], [5.0, 0.0, 30.0]].map(|[x, y, z]| edge(&h, Vec3::new(x, y, z))).to_vec();
-    assert_eq!(readout(&mut h), vec![row("3 edges", crate::prefs::show_mm(&h.app, 30.0, 1))]);
+    assert_eq!(readout(&mut h), vec![row("Total length (3 edges)", crate::prefs::show_mm(&h.app, 30.0, 1))]);
 }
 
 #[test]
@@ -225,10 +352,10 @@ fn a_missing_curve_never_gives_a_partial_length_total() {
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     h.app.run("sketch.line", json!({"points":[[0,0],[30,0],[30,40]]})).unwrap();
     let curves = ["l1", "l2", "missing"].map(|id| Sel::SketchCurve { id: id.into(), sketch: None });
-    let total = crate::quick_measure::length_total(&h.app.session, &curves[..2]).unwrap();
+    let total = crate::measurement_rows::measure(&h.app.session, &curves[..2]);
     assert_eq!(total["count"], 2);
     assert_eq!(total["total_length_mm"], 70.0);
-    assert!(crate::quick_measure::length_total(&h.app.session, &curves).is_none());
+    assert!(crate::measurement_rows::measure(&h.app.session, &curves).get("total_length_mm").is_none());
 }
 
 /// Edges that close a flat loop show the area inside as well, in any order (#37717).
@@ -238,7 +365,8 @@ fn edges_of_a_closed_loop_show_the_area_inside() {
     let top = [[5.0, 0.0, 30.0], [5.0, 20.0, 30.0], [0.0, 10.0, 30.0], [10.0, 10.0, 30.0]];
     h.app.session.selection = top.map(|[x, y, z]| edge(&h, Vec3::new(x, y, z))).to_vec();
     let area = row(solidcraft_ui_text::tr_by_id("measure.enclosed_area"), crate::prefs::show_mm(&h.app, 200.0, 2));
-    assert_eq!(readout(&mut h), vec![row("4 edges", crate::prefs::show_mm(&h.app, 60.0, 1)), area]);
+    // The edges' total length is the way round, by the name it has for a face and in the panel.
+    assert_eq!(readout(&mut h), vec![area, row("Perimeter", crate::prefs::show_mm(&h.app, 60.0, 1))]);
 }
 
 /// Two edges show their total length as several do, with their distance and angle (#6560).
@@ -247,14 +375,14 @@ fn two_edges_show_their_total_length_with_their_distance() {
     let mut h = block();
     h.app.session.selection = vec![edge(&h, Vec3::new(5.0, 0.0, 0.0)), edge(&h, Vec3::new(0.0, 10.0, 0.0))];
     let rows = readout(&mut h);
-    assert_eq!(rows.first(), Some(&row("2 edges", crate::prefs::show_mm(&h.app, 30.0, 1))), "{rows:?}");
-    assert!(rows.iter().any(|(l, _)| l == "Distance" || l == "Angle"), "the distance or angle stays: {rows:?}");
+    assert_eq!(rows.last(), Some(&row("Total length (2 edges)", crate::prefs::show_mm(&h.app, 30.0, 1))), "{rows:?}");
+    assert!(rows.iter().any(|(l, _)| l == "Distance" || l == "Angle"), "the distance or angle comes before it: {rows:?}");
     // A sketch line and an edge are two edges too.
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
     h.app.run("sketch.line", json!({"points": [[0, 0], [30, 40]]})).unwrap();
     h.app.session.selection = vec![Sel::SketchCurve { id: "l1".into(), sketch: None }, edge(&h, Vec3::new(5.0, 0.0, 0.0))];
     let rows = readout(&mut h);
-    assert_eq!(rows.first(), Some(&row("2 edges", crate::prefs::show_mm(&h.app, 60.0, 1))), "{rows:?}");
+    assert_eq!(rows.last(), Some(&row("Total length (2 edges)", crate::prefs::show_mm(&h.app, 60.0, 1))), "{rows:?}");
 }
 
 /// A whole circle in the selection more than once is one edge: a rim the kernel has in pieces is
@@ -277,15 +405,16 @@ fn a_circle_picked_as_the_pieces_of_its_rim_is_one_edge() {
     };
     h.app.session.selection = rim.clone();
     let rows = readout(&mut h);
-    assert_eq!(rows.first(), Some(&row("⌀", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
+    assert_eq!(rows.first(), Some(&row("Diameter", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
     assert!(rows.iter().any(|(l, _)| l == "Circumference"), "{rows:?}");
     assert!(!rows.iter().any(|(l, _)| l.contains("edges")), "one edge, not a total: {rows:?}");
-    // With the bottom circle as well: two edges, each circumference once.
+    // With the bottom circle as well: two circles, so how far apart they are.
     let mut picks = rim;
     picks.push(bottom);
     h.app.session.selection = picks;
-    let total = 2.0 * std::f64::consts::TAU * 5.0;
-    assert_eq!(readout(&mut h), vec![row("2 edges", crate::prefs::show_mm(&h.app, total, 1))]);
+    let rows = readout(&mut h);
+    assert_eq!(rows.first(), Some(&row(solidcraft_ui_text::tr_by_id("Centre to centre"), crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
+    assert_eq!(rows.len(), 2, "the centres' distance and the least one: {rows:?}");
 }
 
 #[test]
@@ -300,6 +429,8 @@ fn quick_measurement_controls_share_one_saved_setting() {
     h.step(&json!({"click":{"handle":"measure:quick_measure"}})).unwrap();
     assert!(h.app.preferences.quick_measure);
     assert!(h.app.dialog.is_some());
+    h.frames(2);
+    assert!(crate::scenario::rect_of("measure:quick").is_some(), "it shows as soon as it is ticked");
     h.step(&json!({"key":"Escape"})).unwrap();
     h.app.session.selection = vec![edge(&h, Vec3::new(5.0, 0.0, 0.0))];
     assert_eq!(readout(&mut h), vec![row("Length", crate::prefs::show_mm(&h.app, 10.0, 1))]);
@@ -339,14 +470,13 @@ fn quick_measurement_is_off_until_turned_on() {
     assert_eq!(readout(&mut h), vec![row("Length", crate::prefs::show_mm(&h.app, 10.0, 1))]);
 }
 
-/// Nothing shows with the preference off, with nothing selected, for something with nothing to
-/// measure (an open surface alone, which has no volume, or three bodies) or while the Measure
-/// tool, which says the same, is open.
+/// Nothing shows with the preference off, with nothing selected or for something with nothing to
+/// measure (an open surface alone, which has no volume, or three bodies).
 #[test]
 fn the_readout_stays_away_when_it_has_nothing_to_add() {
     let mut h = block();
     let e = edge(&h, Vec3::new(5.0, 0.0, 0.0));
-    h.app.session.selection = vec![e.clone()];
+    h.app.session.selection = vec![e];
     assert!(!readout(&mut h).is_empty());
     h.call("ui.prefs", json!({"quick_measure": false}));
     h.frames(2);
@@ -367,10 +497,80 @@ fn the_readout_stays_away_when_it_has_nothing_to_add() {
     assert!(readout(&mut h).is_empty(), "an open surface alone");
     h.app.session.selection = names.into_iter().map(|name| Sel::Body { name }).collect();
     assert!(readout(&mut h).is_empty(), "three bodies");
-    h.app.session.selection = vec![e];
+    h.app.session.selection.clear();
     h.app.start("inspect.measure");
+    h.call("ui.prefs", json!({"quick_measure": false}));
+    h.frames(3);
+    assert!(crate::scenario::rect_of("measure:quick").is_none(), "preference off, with Measure open");
+}
+
+/// With the Measure tool open the readout shows the tool's own picks, a part of the panel's rows, and
+/// asks for a pick while there is none. The offsets are the panel's: a click only copies.
+#[test]
+fn the_readout_shows_what_the_open_measure_tool_measured() {
+    let mut h = block();
+    h.app.start("inspect.measure");
+    h.frames(3);
+    let hint = tr!("measure.quick_nothing");
+    let painted = |h: &Harness, want: &str| h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == want));
+    assert!(painted(&h, hint) && h.app.quick_measure.lines(&h.app).is_empty());
+    let at = crate::scenario::rect_of("measure:quick").expect("the readout asks for a pick").center();
+    assert!(crate::measurement_ui_tests::tooltip(&mut h, at).is_empty(), "nothing to copy yet");
+    let pick = |h: &mut Harness, items: Vec<Sel>| {
+        h.app.dialog.as_mut().unwrap().inputs[0].items = items;
+        h.frames(3);
+    };
+    let points = [[0.0, 0.0, 0.0], [10.0, 20.0, 30.0]].map(|p| Sel::Vertex { body: "Body1".into(), point: p.into() });
+    pick(&mut h, points.to_vec());
+    let distance = vec![row("Distance", crate::prefs::show_mm(&h.app, 1400f64.sqrt(), 1))];
+    assert_eq!(h.app.quick_measure.lines(&h.app), distance);
+    assert!(!painted(&h, hint));
+    let readout = crate::scenario::rect_of("measure:quick").expect("the readout is drawn");
+    let covers = crate::shell::covered_rects(&h.app);
+    assert!(covers.iter().all(|panel| !panel.intersects(readout)), "{readout:?} is clear of the panels {covers:?}");
+    let button = |pressed| egui::Event::PointerButton {
+        pos: readout.center(),
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(readout.center())]);
+    h.frame_with(vec![button(true)]);
+    h.frame_with(vec![button(false)]);
+    let copied = h.output.commands.iter().find_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None });
+    assert_eq!(copied.as_deref(), Some("Distance 37.4165738677 mm"));
     h.frames(2);
-    assert!(h.app.quick_measure.lines(&h.app).is_empty(), "the Measure tool is open");
+    assert_eq!(h.app.quick_measure.lines(&h.app), distance, "no offsets: the panel has them");
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, points, "the click picked nothing under the readout");
+    pick(&mut h, Vec::new());
+    assert!(painted(&h, hint), "cleared: it asks again");
+}
+
+/// Loop area leaves out how round edges are spaced, in the panel and so in the readout.
+#[test]
+fn the_readout_follows_the_open_measure_tools_mode() {
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length": 60, "width": 20, "height": 10, "corner": [0, 0, 0]})).unwrap();
+    let holes = [10.0, 25.0, 40.0].map(|x| [x, 10.0, 10.0]);
+    for at in holes {
+        h.app.run("solid.cylinder", json!({"base": [at[0], at[1], 0.0], "radius": 3, "height": 10, "operation": "cut"})).unwrap();
+    }
+    h.frames(2);
+    h.app.session.selection = holes.iter().map(|at| rim(&h, "Body1", *at, 3.0)).collect();
+    h.app.start("inspect.measure");
+    h.frames(3);
+    let span = row("Span", crate::prefs::show_mm(&h.app, 30.0, 1));
+    assert!(h.app.quick_measure.lines(&h.app).contains(&span), "{:?}", h.app.quick_measure.lines(&h.app));
+    h.step(&json!({"click": {"handle": "measure:enclosed"}})).unwrap();
+    h.frames(3);
+    let lines = h.app.quick_measure.lines(&h.app);
+    let length = crate::prefs::show_mm(&h.app, 3.0 * std::f64::consts::TAU * 3.0, 1);
+    assert_eq!(lines, [row("Total length (3 edges)", length)], "no span or spacing");
+    let panel: Vec<String> =
+        h.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_owned()) } else { None }).collect();
+    for (name, value) in &lines {
+        assert!(panel.iter().filter(|text| *text == name).count() >= 2, "{name}, {value}: in the readout and in the panel: {panel:?}");
+    }
 }
 
 /// The readout sits in the view's bottom right corner above History; a click on it copies it.
@@ -390,7 +590,7 @@ fn the_readout_sits_above_history_and_a_click_copies_it() {
     h.frame_with(vec![button(true)]);
     h.frame_with(vec![button(false)]);
     let copied = h.output.commands.iter().find_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None });
-    assert_eq!(copied, Some(format!("Length {}", crate::prefs::show_mm(&h.app, 10.0, 1))));
+    assert_eq!(copied, Some("Length 10 mm".to_owned()));
 }
 
 /// Two items' distance (#24308): a click on the readout opens its X, Y and Z distances, the
@@ -404,6 +604,11 @@ fn a_click_on_a_distance_opens_its_x_y_and_z_distances() {
     assert!(!closed.iter().any(|(label, _)| label.starts_with('Δ')), "closed at first: {closed:?}");
     h.frames(2);
     assert!(crate::scenario::rect_of("measure:label").is_none(), "no path in the view yet");
+    // What a click copies is in the tooltip, over what the click does.
+    let at = crate::scenario::rect_of("measure:quick").expect("the readout is drawn").center();
+    let tip = crate::measurement_ui_tests::tooltip(&mut h, at);
+    let whole = "Distance 37.4165738677 mm\nΔX 10 mm\nΔY 20 mm\nΔZ 30 mm";
+    assert!(tip.join("\n").starts_with(whole), "{tip:?}");
     let click = |h: &mut Harness| {
         let at = crate::scenario::rect_of("measure:quick").expect("the readout is drawn").center();
         let button =
@@ -414,16 +619,18 @@ fn a_click_on_a_distance_opens_its_x_y_and_z_distances() {
         h.output.commands.iter().find_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None })
     };
     let copied = click(&mut h).expect("the readout is copied");
-    let mm = |v: f64| crate::prefs::show_mm(&h.app, v, 1);
-    let open = h.app.quick_measure.lines(&h.app);
-    for (label, value) in [("ΔX", 10.0), ("ΔY", 20.0), ("ΔZ", 30.0)] {
-        assert!(open.contains(&row(label, mm(value))), "{label} listed: {open:?}");
-        assert!(copied.contains(&format!("{label} {}", mm(value))), "{label} copied: {copied}");
-    }
-    assert!(copied.contains(&format!("Distance {}", mm(1400f64.sqrt()))), "{copied}");
+    // Shown to the length decimals, copied in full.
+    let rows = [("Distance", "37.42 mm"), ("ΔX", "10.00 mm"), ("ΔY", "20.00 mm"), ("ΔZ", "30.00 mm")];
+    assert_eq!(h.app.quick_measure.lines(&h.app), rows.map(|(label, value)| row(label, value.into())));
+    assert_eq!(copied, whole);
     h.frames(2);
     assert!(crate::scenario::rect_of("measure:label").is_some(), "the distance and its X, Y and Z path are drawn in the view");
-    click(&mut h);
+    // A tooltip comes back once the pointer has moved after a click.
+    h.step(&json!({"move": [5, 5]})).unwrap();
+    let at = crate::scenario::rect_of("measure:quick").expect("the readout is drawn").center();
+    let tip = crate::measurement_ui_tests::tooltip(&mut h, at);
+    assert!(tip.join("\n").starts_with(whole), "open, every value on show is in the tooltip: {tip:?}");
+    assert_eq!(click(&mut h).as_deref(), Some(whole), "and the click copies them");
     assert_eq!(h.app.quick_measure.lines(&h.app), closed, "a second click closes them");
     // One item has no X, Y and Z distances: a click only copies.
     h.app.session.selection = vec![edge(&h, Vec3::new(5.0, 0.0, 0.0))];
@@ -445,13 +652,14 @@ fn an_approximate_closest_distance_says_so() {
     let circle = curve(h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 20})).unwrap());
     let other = curve(h.app.run("sketch.circle.center", json!({"center": [50, 0], "radius": 5})).unwrap());
     h.frames(2);
-    let distance = |h: &Harness, d: f64, about: &str| row("Distance", format!("{about}{}", crate::prefs::show_mm(&h.app, d, 1)));
-    for (with, d, exact) in [(&ellipse, 10.0, false), (&other, 25.0, true)] {
+    let distance = |h: &Harness, name: &str, d: f64, about: &str| row(name, format!("{about}{}", crate::prefs::show_mm(&h.app, d, 1)));
+    // An ellipse has no centre to measure from, so there is one distance; two circles have a choice.
+    for (with, name, d, exact) in [(&ellipse, "Distance", 10.0, false), (&other, "Min", 25.0, true)] {
         h.app.session.selection = [with, &circle].map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).to_vec();
         let rows = readout(&mut h);
-        assert!(rows.contains(&distance(&h, d, if exact { "" } else { "≈ " })), "{rows:?}");
+        assert!(rows.contains(&distance(&h, name, d, if exact { "" } else { "≈ " })), "{rows:?}");
         let r = h.app.session.measure_items(&h.app.session.selection);
-        let note = crate::quick_measure::approximate_note(&r);
+        let note = crate::measurement_rows::approximate_note(&r);
         if exact {
             assert_eq!(note, None, "{r}");
         } else {

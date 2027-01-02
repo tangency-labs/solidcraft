@@ -45,7 +45,6 @@ pub(crate) use auto::Auto;
 pub(crate) use dense::angle_step;
 pub(crate) use dense::name_row;
 pub(crate) use dense::primitive_label;
-pub(crate) use dense::{AXIS_OFFSETS, axis_offsets};
 pub(crate) use targets::AutoTargets;
 pub(crate) use tool_definitions::fields as tool_fields;
 #[path = "dialogs_transform_face.rs"]
@@ -8541,8 +8540,8 @@ pub(crate) fn refusal_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dial
                         &group.rows_id,
                         Accessory::Readouts {
                             namespace: "refused",
-                            secondary_label: None,
                             wrapped: true,
+                            room: "",
                             rows: readout,
                             chosen: choice,
                             hovered: hover,
@@ -9384,7 +9383,11 @@ const MEASURE_SEVERAL_ITEMS: usize = 64;
 
 /// The centres of an open chain of arcs may also form a row or bolt circle.
 /// Only prefer length when the picked arcs themselves join end to end.
-fn open_arc_total(s: &Session, items: &[Sel], measured: &Value) -> Option<f64> {
+fn open_arc_path(s: &Session, items: &[Sel], measured: &Value) -> bool {
+    measured["spacing"].is_object() && open_arcs(s, items, measured).unwrap_or(false)
+}
+
+fn open_arcs(s: &Session, items: &[Sel], measured: &Value) -> Option<bool> {
     let lengths: Vec<_> = measured["items"].as_array()?.iter().map(|it| it["arc_length"].as_f64()).collect::<Option<_>>()?;
     let st = crate::open_meshing::session_world(s);
     let sketch_ends = |sketch: u64, id: &str| {
@@ -9410,7 +9413,7 @@ fn open_arc_total(s: &Session, items: &[Sel], measured: &Value) -> Option<f64> {
     const JOIN_MM: f64 = 1e-6;
     let path = cad_geom::chain::chain(&ends, &lengths, JOIN_MM)?;
     let [a, b] = path.ends.map(Vec3::from);
-    (a.dist(b) > JOIN_MM && path.length.is_finite()).then_some(path.length)
+    Some(a.dist(b) > JOIN_MM)
 }
 
 /// Measure again when the picked items or the design changed (a parameter edited, undo, a script
@@ -9428,28 +9431,27 @@ fn update_measure(app: &SolveApp, d: &mut Dialog) {
         }
         // A cut face still being looked for is measured once it is found.
         let ready = !crate::cut_face::awaited(app, &items);
+        let opened = result.is_none();
         *result = (ready && !items.is_empty()).then(|| {
-            let measured = app.session.measure_items(&items);
-            // An explicit request keeps its own result or refusal. A closed loop can
-            // also have spacing, so leave both answers available to the panel.
-            if *spacing
-                || *enclosed
-                || !(3..=MEASURE_SEVERAL_ITEMS).contains(&items.len())
-                || measured.get("enclosed").is_some()
-                || !crate::quick_measure::length_selection(&items)
+            let mut measured = crate::measurement_rows::measure(&app.session, &items);
+            if !*spacing
+                && open_arc_path(&app.session, &items, &measured)
+                && let Some(r) = measured.as_object_mut()
             {
-                return measured;
-            }
-            if measured.get("error").is_some() {
-                return crate::quick_measure::length_total(&app.session, &items).unwrap_or(measured);
-            }
-            if measured["spacing"].is_object()
-                && let Some(total) = open_arc_total(&app.session, &items, &measured)
-            {
-                return json!({"count": items.len(), "total_length_mm": total});
+                r.remove("spacing");
             }
             measured
         });
+        // Opened on several items selected before: in the mode that measures them.
+        if opened
+            && items.len() > 2
+            && !*spacing
+            && !*enclosed
+            && let Some(r) = result
+        {
+            *spacing = r["spacing"].is_object();
+            *enclosed = !*spacing && r["enclosed"].is_object();
+        }
         *of = items;
         *at = now.filter(|_| ready);
     }
@@ -9492,6 +9494,16 @@ pub(crate) fn shown_distance(r: &Value, show: Option<Shown>) -> Option<(Shown, f
     };
     let default = if r.get("measure").and_then(Value::as_str) == Some("center") { Shown::Centre } else { Shown::Min };
     show.and_then(get).or_else(|| get(default)).or_else(|| get(Shown::Min))
+}
+
+/// Does the distance `shown` of a measured pair run between two definite points: picked points, or
+/// for centre to centre the centres of round items? Only then does it say something how far apart its
+/// ends are along X, Y and Z. A line's or a face's end of it is wherever the distance happens to
+/// fall, and one of many where several are as close.
+pub(crate) fn between_points(r: &Value, shown: Shown) -> bool {
+    let point = |item: &Value| matches!(item["type"].as_str(), Some("vertex" | "sketch_point" | "point"));
+    let centre = |item: &Value| shown == Shown::Centre && item.get("round").is_some();
+    r["items"].as_array().is_some_and(|items| items.len() == 2 && items.iter().all(|item| point(item) || centre(item)))
 }
 
 /// The plane, centred on it, and the radius of the one whole circle a measurement is of (a round
@@ -9794,9 +9806,9 @@ pub(crate) fn card_width(d: &Dialog) -> f32 {
     } else if matches!(d.kind, Kind::Weld(_) | Kind::WeldPart(_)) {
         // (four pictures of weld-on parts side by side)
         t.form_card_width + 2.0 * (t.space_24 + t.space_16)
-    } else if matches!(d.kind, Kind::Measure { dual_units: true, .. }) {
-        // Room for the second unit column beside Name, Value and Copy.
-        t.form_card_width + 2.0 * (t.space_24 + t.space_16)
+    } else if matches!(d.kind, Kind::Measure { .. }) {
+        // Room for a name such as "Center to center", its value and its two buttons on one row.
+        t.form_card_width + 3.0 * t.space_24
     } else if matches!(d.kind, Kind::Frame(_)) {
         // Room for a corner override's type, Flip and bin on one row.
         t.form_card_width + 2.0 * t.space_24

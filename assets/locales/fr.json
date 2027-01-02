@@ -4461,7 +4461,7 @@
   "help.view.navigate": "Fait tourner, déplace ou zoome la vue par étapes, comme un quart de tour à gauche. À utiliser pour déplacer la caméra avec précision plutôt qu’en faisant glisser.",
   "help.view.navigation_bar": "Affiche ou masque la barre de navigation en bas de la vue 3D. Masquez-la pour gagner de la place, affichez-la pour accéder aux outils de vue à la souris.",
   "help.view.parts_library": "Affiche ou masque la bibliothèque de pièces. Faites glisser une pièce enregistrée depuis son dossier vers la conception.",
-  "help.view.quick_measure": "Affiche les mesures de la sélection en bas à droite de la vue lorsque l’outil « Mesurer » est fermé.",
+  "help.view.quick_measure": "Affiche les mesures de la sélection en bas à droite de la vue.",
   "help.view.rename": "Donne un nouveau nom à une vue nommée enregistrée. La vue elle-même reste inchangée.",
   "help.view.review": "Affiche ou masque la liste des annotations et les épingles de révision sur le modèle. Indiquez les modifications à apporter à l’aide de notes et d’images. Vous pouvez aussi traiter les annotations qu’un agent ou un collègue a laissées avec la conception.",
   "help.view.ribbon_tabs_only": "Réduit le ruban à sa rangée d’onglets afin de libérer dans la vue l’espace occupé par les panneaux. Cliquez sur un onglet pour afficher ses panneaux au-dessus de la vue ; sélectionnez de nouveau cette option pour réafficher le ruban complet.",

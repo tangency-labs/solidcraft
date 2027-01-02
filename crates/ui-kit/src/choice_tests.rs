@@ -651,6 +651,27 @@ fn proportional_segments_that_do_not_fit_become_a_dropdown() {
     }
 }
 
+/// What each option does is said in that dropdown too.
+#[test]
+fn the_dropdown_in_place_of_segments_keeps_each_options_help() {
+    let ctx = crate::test_support::context();
+    ctx.enable_accesskit();
+    let help = ["Grows one way", "Grows both ways", "Grows evenly"];
+    let step = |events: Vec<egui::Event>| {
+        raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+            let bounds = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(120.0, 120.0));
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(bounds));
+            segmented(&mut row, &mut 0, &["One Side", "Two Sides", "Symmetric"], Segments { proportional: true, help: &help, ..Default::default() });
+        })
+    };
+    step(vec![]);
+    step(key(egui::Key::Tab));
+    step(key(egui::Key::Enter));
+    let tree = step(vec![]).platform_output.accesskit_update.unwrap();
+    let said: Vec<&str> = tree.nodes.iter().filter_map(|(_, node)| node.description()).collect();
+    assert!(help.iter().all(|help| said.contains(help)), "{said:?}");
+}
+
 /// #9083: a keyboard choice in that dropdown closes it and gives the focus back to its field.
 #[test]
 fn a_keyboard_choice_closes_the_dropdown_in_place_of_segments() {

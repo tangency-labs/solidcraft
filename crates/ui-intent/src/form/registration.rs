@@ -110,6 +110,7 @@ fn slots(parent: &NodeId, enabled: bool, fields: &[Field<'_>], out: &mut BTreeMa
             Element::Expression { quantity: Some(Quantity::Unitless), .. }
             | Element::Text { .. }
             | Element::Choice { .. }
+            | Element::Accessory(Accessory::Modes { .. })
             | Element::Binary { .. }
             | Element::Toggle(..)
             | Element::Numeric(Numeric::Integer(..) | Numeric::Unsigned(..))

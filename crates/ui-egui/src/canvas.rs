@@ -21,6 +21,7 @@ use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind, Shown};
+use crate::measured::Measured;
 use crate::viewport::{Proj, projected_polygon};
 use solidcraft_theme::Tokens;
 
@@ -729,7 +730,7 @@ fn quick_measure_paths(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Pa
     if !ui.input(|i| i.pointer.primary_down()) {
         labels.grab = None;
     }
-    measure_line(app, ui, painter, proj, &r, None, &mut labels, false);
+    measure_line(app, ui, painter, proj, &r, None, &mut labels, (false, false));
     app.quick_measure.labels = labels;
 }
 
@@ -806,13 +807,13 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         return;
     }
     draw_normal_arrows(app, painter, proj, &d);
-    if let Kind::Measure { result, show, labels, dual_units, .. } = &mut d.kind {
+    if let Kind::Measure { result, show, labels, dual_units, part_axes, .. } = &mut d.kind {
         labels.start_frame();
         if !ui.input(|i| i.pointer.primary_down()) {
             labels.grab = None;
         }
         if let Some(r) = result {
-            measure_line(app, ui, painter, proj, r, *show, labels, *dual_units);
+            measure_line(app, ui, painter, proj, r, *show, labels, (*dual_units, *part_axes));
             app.dialog = Some(d);
             return;
         }
@@ -4408,10 +4409,12 @@ impl MeasureLabels {
     }
 }
 
-/// Label `i`, drawn at `rect`, follows a drag of the pointer; a double-click puts it back.
-fn drag_label(ui: &mut egui::Ui, labels: &mut MeasureLabels, i: usize, rect: egui::Rect) {
+/// Label `i`, drawn at `rect`, follows a drag of the pointer; a double-click puts it back. Over it, a
+/// tooltip has the measured value as the panel's Copy gives it.
+fn drag_label(ui: &mut egui::Ui, labels: &mut MeasureLabels, i: usize, rect: egui::Rect, value: &Measured) {
     labels.set_drawn(i, rect);
     let r = crate::motion::handle(ui, rect, egui::Id::unique(("sc_measure_label", i)), egui::Sense::click_and_drag());
+    let r = if r.dragged() { r } else { r.backing_on_hover_text(&value.copied) };
     if r.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     } else if r.hovered() {
@@ -4466,7 +4469,7 @@ fn measure_line(
     r: &serde_json::Value,
     show: Option<crate::dialogs::Shown>,
     labels: &mut MeasureLabels,
-    dual: bool,
+    (dual, part_axes): (bool, bool),
 ) {
     let t = Tokens::get();
     if let Some(sp) = r.get("spacing").filter(|sp| sp.is_object()) {
@@ -4491,11 +4494,8 @@ fn measure_line(
         Shown::Radius => "R",
         Shown::Centre | Shown::Min | Shown::Max => "",
     };
-    let galley = painter.layout_no_wrap(
-        format!("{sign}{}", crate::prefs::show_measure(app, d, 1, dual)),
-        egui::FontId::proportional(solidcraft_theme::Tokens::get().font_label),
-        t.text,
-    );
+    let value = Measured::mm_dual(app, d, 1, dual);
+    let galley = painter.layout_no_wrap(format!("{sign}{}", value.shown), egui::FontId::proportional(t.font_label), t.text);
     let size = galley.size() + vec2(10.0, 6.0);
     let along = sb - sa;
     // Where the label belongs, and its own place there: beside the middle of a distance, past the
@@ -4511,19 +4511,20 @@ fn measure_line(
     // and is dragged from where it shows.
     let own = if circle.is_some() { label_in_view(proj, beside) } else { beside };
     let rect = moved_label(proj, own, labels.offset(0));
-    if circle.is_none() {
-        pick_numbers(painter, sa, sb, rect);
-    }
+    let numbers = circle.is_none().then(|| pick_numbers(painter, sa, sb, rect));
     crate::scenario::publish_target("measure:label", rect);
-    if circle.is_none() && app.preferences.measure_axis_distances {
-        measure_components(app, ui, painter, proj, a, b, rect, labels, dual);
+    if let Some(numbers) = numbers
+        && app.preferences.measure_axis_distances
+        && crate::measurement_rows::shows_offsets(r, show, part_axes)
+    {
+        measure_components(app, ui, painter, proj, a, b, rect, numbers, labels, dual);
     }
     if rect != beside {
         painter.line_segment([at, rect.clamp(at)], Stroke::new(1.0, t.manipulator));
     }
     painter.rect(rect, t.radius_sm.saturating_sub(1), t.overlay, t.control_border_stroke(t.border), egui::StrokeKind::Inside);
     painter.galley(rect.min + vec2(5.0, 3.0), galley, t.text);
-    drag_label(ui, labels, 0, rect);
+    drag_label(ui, labels, 0, rect, &value);
 }
 
 /// The dot at an end of a measured line, and on the edge under a fillet's or chamfer's arrow.
@@ -4572,7 +4573,8 @@ fn measure_spacing(
             number(g + 1, sb);
         }
         let mid = sa + (sb - sa) * 0.5;
-        let galley = painter.layout_no_wrap(crate::prefs::show_measure(app, d, 1, dual), font.clone(), t.text);
+        let value = Measured::mm_dual(app, d, 1, dual);
+        let galley = painter.layout_no_wrap(value.shown.clone(), font.clone(), t.text);
         let own = egui::Rect::from_center_size(mid + vec2(0.0, -16.0), galley.size() + vec2(10.0, 6.0));
         let rect = moved_label(proj, own, labels.offset(PAIR_LABELS + g));
         crate::scenario::publish_target(&format!("measure:gap:{}", g + 1), rect);
@@ -4587,13 +4589,13 @@ fn measure_spacing(
             egui::StrokeKind::Inside,
         );
         painter.galley(rect.min + vec2(5.0, 3.0), galley, t.text);
-        drag_label(ui, labels, PAIR_LABELS + g, rect);
+        drag_label(ui, labels, PAIR_LABELS + g, rect, &value);
     }
 }
 
 /// "1" and "2" beside the measured line's ends (#6020), as the panel lists the picks: each just
-/// past its end, away from the line and from the distance `label`.
-fn pick_numbers(painter: &egui::Painter, sa: Pos2, sb: Pos2, label: egui::Rect) {
+/// past its end, away from the line and from the distance `label`. Returns where they are.
+fn pick_numbers(painter: &egui::Painter, sa: Pos2, sb: Pos2, label: egui::Rect) -> [egui::Rect; 2] {
     let t = Tokens::get();
     let galleys = ["1", "2"].map(|n| painter.layout_no_wrap(n.to_string(), egui::FontId::proportional(t.font_label), t.text));
     let size = galleys.iter().map(|g| g.size()).fold(egui::Vec2::ZERO, |a, b| a.max(b)) + vec2(8.0, 4.0);
@@ -4603,6 +4605,7 @@ fn pick_numbers(painter: &egui::Painter, sa: Pos2, sb: Pos2, label: egui::Rect) 
         painter.galley(rect.center() - galley.size() * 0.5, galley, t.text);
         crate::scenario::publish_target(&format!("measure:item:{n}"), rect);
     }
+    rects
 }
 
 /// Where "1" and "2" go, each `size` (text and padding): just past its end of the line, away
@@ -4644,13 +4647,14 @@ fn measure_components(
     a: Vec3,
     b: Vec3,
     total: egui::Rect,
+    numbers: [egui::Rect; 2],
     labels: &mut MeasureLabels,
     dual: bool,
 ) {
     let t = Tokens::get();
     let x = Vec3::new(b.x, a.y, a.z);
     let y = Vec3::new(b.x, b.y, a.z);
-    let mut occupied = vec![total];
+    let mut occupied = vec![total, numbers[0], numbers[1]];
     for (i, (axis, start, end, color)) in [("x", a, x, t.axis_x), ("y", x, y, t.axis_y), ("z", y, b, t.axis_z)].into_iter().enumerate() {
         let color = color.lerp_to_gamma(t.text, 0.25);
         let distance = start.dist(end);
@@ -4678,7 +4682,9 @@ fn measure_components(
         } else {
             (total.center(), vec2(20.0, 20.0))
         };
-        let text = format!("{}: {}", axis.to_uppercase(), crate::prefs::show_measure(app, distance, 1, dual));
+        // Named as the panel's rows name them.
+        let value = Measured::mm_dual(app, distance, 1, dual);
+        let text = format!("Δ{}: {}", axis.to_uppercase(), value.shown);
         let galley = painter.layout_no_wrap(text, egui::FontId::proportional(solidcraft_theme::Tokens::get().font_label), t.text);
         let size = galley.size() + vec2(10.0, 6.0);
         let bounds = proj.rect.shrink(4.0);
@@ -4693,7 +4699,7 @@ fn measure_components(
         };
         let preferred = clamp(egui::Rect::from_center_size(at + offset, size));
         let mut rect = preferred;
-        // Four labels at most. Search both sides of the anchor, including at viewport edges.
+        // Four labels and the two numbers at most. Search both sides of the anchor, including at viewport edges.
         'place: for row in 0..12 {
             for side in [1.0, -1.0] {
                 let candidate = clamp(preferred.translate(vec2(0.0, side * row as f32 * (size.y + 4.0))));
@@ -4713,7 +4719,7 @@ fn measure_components(
         painter.galley(rect.min + vec2(5.0, 3.0), galley, t.text);
         let handle = format!("measure:label:{axis}");
         crate::scenario::publish_target(&handle, rect);
-        drag_label(ui, labels, i + 1, rect);
+        drag_label(ui, labels, i + 1, rect, &value);
     }
 }
 
@@ -5839,7 +5845,7 @@ mod tests {
                 let input = egui::RawInput { screen_rect: Some(view), events, ..Default::default() };
                 let mut output = ctx.run_ui(input, |ui| {
                     let painter = ui.painter().clone();
-                    measure_line(&h.app, ui, &painter, &proj, &r, Some(show), &mut labels, false);
+                    measure_line(&h.app, ui, &painter, &proj, &r, Some(show), &mut labels, (false, false));
                 });
                 output.textures_delta.clear();
                 let leader = output.shapes.iter().find_map(|s| match &s.shape {
