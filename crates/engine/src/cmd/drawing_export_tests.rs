@@ -2799,8 +2799,9 @@ fn a_pdf_of_every_sheet_and_a_print_name_what_is_off_each_sheet() {
 }
 
 /// The block of #43638: 120 x 80 mm of aluminium, 40 mm high in `Thick`, which is active, and 8 mm in
-/// `Thin`; and a drawing of it, open, whose first sheet has one view, of `Thin`, and whose second has one
-/// of the design as it is. The two sheets, and the view on the second.
+/// `Thin`; and a drawing of it, open. Its first sheet has one view, of `Thin`, and a mass in its title
+/// block. Its second has a view of the design as it is, and a parts list with the mass. The two sheets,
+/// and the view on the second.
 fn thick_and_thin() -> (Session, [Value; 2], Value) {
     let mut s = Session::default();
     for (command, params) in [
@@ -2818,6 +2819,7 @@ fn thick_and_thin() -> (Session, [Value; 2], Value) {
     let second = run(&mut s, "drawing.sheet.add", json!({"name": "As it is"}))["sheet"].clone();
     run(&mut s, "drawing.view.base", json!({"view": "front", "sheet": first, "scale": "1:2", "configuration": "Thin"}));
     let view = run(&mut s, "drawing.view.base", json!({"view": "front", "sheet": second, "scale": "1:2"}))["view"].clone();
+    run(&mut s, "drawing.table.add", json!({"sheet": second, "kind": "parts_list"}));
     (s, [first, second], view)
 }
 

@@ -5654,11 +5654,7 @@ M30
         let progress = Arc::new(Progress::default());
         let failure = compute_sheet_batch(session.scratch_as_shown(), &batch, None, &progress).err().unwrap();
         assert!(failure.text.contains("0 of 2") && failure.text.contains("destination already exists"), "{}", failure.text);
-        assert_eq!(
-            failure.partial_result,
-            Some(json!({"exports": [], "outside_sheet": [], "other_configuration": []})),
-            "no sheet was committed"
-        );
+        assert_eq!(failure.partial_result, Some(json!({"exports": [], "outside_sheet": [], "other_configuration": []})), "no sheet was committed");
         assert!(!h.dir.join("2.png").exists(), "a known conflict stops the batch before the first file");
         assert_eq!(std::fs::read(&kept).unwrap(), b"existing file");
         std::fs::remove_file(&kept).unwrap();
@@ -5742,11 +5738,12 @@ M30
                 let sheet = solidcraft_engine::doc::ids::encode(*sheet);
                 let base = json!({"view": "front", "sheet": sheet, "scale": "1:2", "configuration": configuration});
                 session.execute("drawing.view.base", &base).unwrap();
+                session.execute("drawing.table.add", &json!({"sheet": sheet, "kind": "parts_list"})).unwrap();
             }
             let checked = session.execute("drawing.check", &json!({})).unwrap();
-            let found: Vec<Value> =
-                checked["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "other_configuration").cloned().collect();
-            assert!(found.len() == 1 && found[0]["sheet"] == solidcraft_engine::doc::ids::encode(sheets[0]), "{checked}");
+            let found: Vec<Value> = checked["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "other_configuration").cloned().collect();
+            let thin = solidcraft_engine::doc::ids::encode(sheets[0]);
+            assert!(found.len() == 2 && found.iter().all(|f| f["sheet"] == thin), "its title block and its parts list: {checked}");
             let path = |name: &str| h.dir.join(name).to_string_lossy().into_owned();
             let files = sheets.iter().copied().zip(["thin.svg", "as-it-is.svg"].map(path)).collect();
             let batch = SheetBatch { drawing: id, format: "svg", files, stamp: None, lines: Default::default() };
