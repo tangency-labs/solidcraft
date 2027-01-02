@@ -4495,6 +4495,163 @@ fn scale_about_another_base_point_keeps_the_profile() {
     assert!((profiles(&s)[0] - area).abs() < 1e-6, "{:?}", profiles(&s));
 }
 
+/// A 40 × 30 rectangle from (10, 10) with its width and height dimensioned, then its first
+/// `corners` corners cut by `cut` (a Fillet or an Equal Distance Chamfer) of 5 mm: the outline's
+/// curves, the two dimensions' parameters and the cut's reply. With `patterned` it is the original
+/// of a pattern, made before the cut.
+fn cut_rectangle(s: &mut Session, cut: &str, corners: usize, patterned: bool) -> (Vec<String>, [String; 2], Value) {
+    let mut curves = ids(&run(s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [50, 40]}))["curves"]);
+    let params = [(0, 40), (1, 30)].map(|(side, value)| {
+        let made = run(s, "sketch.dimension", json!({"entities": [curves[side]], "value": value}));
+        made["param"].as_str().unwrap().to_string()
+    });
+    if patterned {
+        run(s, "sketch.pattern.rectangular", json!({"entities": curves, "count": 2, "spacing": "200 mm", "dir": [1, 0]}));
+    }
+    if corners == 0 {
+        return (curves, params, Value::Null);
+    }
+    let points: Vec<String> = curves.iter().take(corners).map(|c| format!("{c}.end")).collect();
+    let size = if cut == "sketch.fillet" { "radius" } else { "distance" };
+    let made = run(s, cut, json!({"points": points, size: 5}));
+    curves.extend(ids(&made["curves"]));
+    (curves, params, made)
+}
+
+/// The value of the dimension with the parameter `param`, when the sketch still has it.
+fn dimension_value(sk: &solidcraft_sketch::Sketch, param: &str) -> Option<f64> {
+    sk.constraints.iter().find(|c| c.param.as_deref() == Some(param)).and_then(|c| c.kind.value())
+}
+
+/// #46567: a rectangle's width and height are measured to its sharp corners, which rounding or
+/// cutting the corners leaves on no curve. However many are cut, they go with the outline when it
+/// is scaled, moved or turned: the dimensions read the new size and still drive it.
+#[test]
+fn a_rectangle_with_cut_corners_keeps_its_width_and_height() {
+    for cut in ["sketch.fillet", "sketch.chamfer.equal_distance"] {
+        for corners in 0..=4 {
+            for (command, how, factor, lo, hi) in [
+                ("sketch.scale", json!({"base": [0, 0], "factor": 2}), 2.0, [20.0, 20.0], [100.0, 80.0]),
+                ("sketch.move", json!({"translate": [30, 5]}), 1.0, [40.0, 15.0], [80.0, 45.0]),
+                ("sketch.move", json!({"angle": 90, "center": [0, 0]}), 1.0, [-40.0, 10.0], [-10.0, 50.0]),
+                ("sketch.transform", json!({"angle": 90, "factor": 2, "center": [0, 0]}), 2.0, [-80.0, 20.0], [-20.0, 100.0]),
+            ] {
+                let at = format!("{cut} on {corners}, {command} {how}");
+                let mut s = new_sketch();
+                let (curves, params, _) = cut_rectangle(&mut s, cut, corners, false);
+                let mut given = how.clone();
+                given["entities"] = json!(curves);
+                let out = run(&mut s, command, given);
+                // Free to move across the plane, and nothing else, as before.
+                assert_eq!(out["sketch"], json!({"solved": true, "dof": 2}), "{at}: {out}");
+                let sk = sketch(&s);
+                assert!(box_is(&sk, &curves, lo, hi), "{at}: {:?}", bounds(&sk, &curves));
+                for (param, size) in params.iter().zip([40.0, 30.0]) {
+                    let value = dimension_value(&sk, param);
+                    assert!(value.is_some_and(|v| close(v, size * factor)), "{at}: {param} reads {value:?}");
+                }
+                run(&mut s, "parameters.change", json!({"name": params[0], "expression": "100"}));
+                let (lo, hi) = bounds(&sketch(&s), &curves);
+                assert!(((hi.x - lo.x).max(hi.y - lo.y) - 100.0).abs() < 1e-5, "{at}: the width still drives it: {lo:?} {hi:?}");
+            }
+        }
+    }
+}
+
+/// #46567: a sharp corner also dimensioned to something that is not picked goes with its sides,
+/// as it does when it is not rounded. What it was dimensioned to stays: a line, the origin and a
+/// fixed point. A free point that is only dimensioned to the corner keeps its distance in a Move,
+/// and stays in a Scale.
+#[test]
+fn a_cut_corner_dimensioned_to_something_outside_goes_with_its_sides() {
+    for (command, how, factor, lo, hi, free) in [
+        ("sketch.move", json!({"translate": [30, 5]}), 1.0, [40.0, 15.0], [80.0, 45.0], [90.0, 30.0]),
+        ("sketch.scale", json!({"base": [0, 0], "factor": 2}), 2.0, [20.0, 20.0], [100.0, 80.0], [60.0, 25.0]),
+    ] {
+        let mut s = new_sketch();
+        let (curves, params, made) = cut_rectangle(&mut s, "sketch.fillet", 4, false);
+        let corners = ids(&made["virtual_corners"]);
+        run(&mut s, "sketch.line", json!({"points": [[80, 0], [80, 30]], "ids": ["other"], "connect": false}));
+        run(&mut s, "sketch.point", json!({"point": [20, 70], "id": "pin"}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": "pin"}));
+        run(&mut s, "sketch.point", json!({"point": [60, 25], "id": "free"}));
+        for (from, to, kind) in [
+            ("origin", &corners[0], "horizontal"),
+            ("other.start", &corners[0], "vertical"),
+            ("pin", &corners[1], "vertical"),
+            ("free", &corners[0], "horizontal"),
+            ("free", &corners[0], "vertical"),
+        ] {
+            run(&mut s, "sketch.dimension", json!({"entities": [from, to], "type": kind}));
+        }
+        let mut given = how.clone();
+        given["entities"] = json!(curves);
+        let out = run(&mut s, command, given);
+        assert_eq!(out["sketch"]["solved"], true, "{command}: {out}");
+        let sk = sketch(&s);
+        assert!(box_is(&sk, &curves, lo, hi), "{command}: {:?}", bounds(&sk, &curves));
+        for (param, size) in params.iter().zip([40.0, 30.0]) {
+            let value = dimension_value(&sk, param);
+            assert!(value.is_some_and(|v| close(v, size * factor)), "{command}: {param} reads {value:?}");
+        }
+        for (id, [x, y]) in [("other.start", [80.0, 0.0]), ("other.end", [80.0, 30.0]), ("pin", [20.0, 70.0]), ("free", free)] {
+            let at = sk.point(sk.resolve_point(id).unwrap()).unwrap();
+            assert!(at.dist(Vec2::new(x, y)) < 1e-6, "{command}: {id} at {at:?}");
+        }
+    }
+}
+
+/// #46567: two sides and the round between them, scaled about their sharp corner without the rest
+/// of the rectangle: the corner is theirs, so both dimensions scale.
+#[test]
+fn a_cut_corner_scales_with_its_two_sides_alone() {
+    let mut s = new_sketch();
+    let (curves, params, made) = cut_rectangle(&mut s, "sketch.fillet", 1, false);
+    let picked = [&curves[0], &curves[1], &curves[4]];
+    let out = run(&mut s, "sketch.scale", json!({"entities": picked, "base": [50, 10], "factor": 2}));
+    assert_eq!(out["sketch"]["solved"], true, "{out}");
+    let sk = sketch(&s);
+    let corner = ids(&made["virtual_corners"])[0].clone();
+    for (id, x, y) in [(format!("{}.start", curves[0]), -30.0, 10.0), (corner, 50.0, 10.0), (format!("{}.end", curves[1]), 50.0, 70.0)] {
+        let at = sk.point(sk.resolve_point(&id).unwrap()).unwrap();
+        assert!(at.dist(Vec2::new(x, y)) < 1e-6, "{id} at {at:?}");
+    }
+    let values = params.map(|p| dimension_value(&sk, &p));
+    assert!(values[0].is_some_and(|v| close(v, 80.0)) && values[1].is_some_and(|v| close(v, 60.0)), "{values:?}");
+}
+
+/// #46567: a pattern's original with its corners rounded or cut scales to the size asked for, with
+/// its width and height. Left at 40 × 30, those two kept the original at its old size.
+#[test]
+fn a_patterns_original_with_cut_corners_scales_with_its_dimensions() {
+    for cut in ["sketch.fillet", "sketch.chamfer.equal_distance"] {
+        let mut s = new_sketch();
+        let (curves, params, _) = cut_rectangle(&mut s, cut, 4, true);
+        let out = run(&mut s, "sketch.scale", json!({"entities": curves, "base": [0, 0], "factor": 2}));
+        assert_eq!(out["sketch"]["solved"], true, "{cut}: {out}");
+        let sk = sketch(&s);
+        assert_eq!(sk.patterns.len(), 1, "{cut}: the pattern is kept");
+        assert!(box_is(&sk, &curves, [20.0, 20.0], [100.0, 80.0]), "{cut}: {:?}", bounds(&sk, &curves));
+        for (param, size) in params.iter().zip([80.0, 60.0]) {
+            let value = dimension_value(&sk, param);
+            assert!(value.is_some_and(|v| close(v, size)), "{cut}: {param} reads {value:?}");
+        }
+    }
+}
+
+/// #46567: Scale takes a rounded rectangle's centre point along, as Move does (#15697): it stays
+/// held at the middle of the outline, which has no more freedom than before.
+#[test]
+fn scale_takes_a_rounded_rectangles_centre_along() {
+    let mut s = new_sketch();
+    let made = run(&mut s, "sketch.rectangle.rounded", json!({"p0": [10, 10], "p1": [50, 40], "radius": 5}));
+    let out = run(&mut s, "sketch.scale", json!({"entities": made["curves"], "base": [0, 0], "factor": 2}));
+    assert_eq!(out["sketch"], made["sketch"], "{out}");
+    let sk = sketch(&s);
+    let centre = sk.point(sk.resolve_point(made["centre"].as_str().unwrap()).unwrap()).unwrap();
+    assert!(centre.dist(Vec2::new(60.0, 50.0)) < 1e-6, "{centre:?}");
+}
+
 /// #1485: after a circle is trimmed between two construction lines, clicking the trimmed end
 /// picks the construction line's end lying there, not the arc's own; the tangent arc still starts
 /// from the trimmed arc, tangent to it.

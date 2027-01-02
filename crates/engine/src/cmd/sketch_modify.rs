@@ -7676,20 +7676,91 @@ fn involved_points(sk: &Sketch, cs: &[usize], ps: &[usize]) -> Vec<usize> {
     out
 }
 
-/// The free points that ride on the moved points alone (#15697): on no curve, neither fixed nor
-/// linked, and held only by constraints whose other points all move, like a rounded rectangle's
-/// centre kept at the middle of its construction diagonal. They move too: left behind, the solve
-/// drags the moved shape back toward them and bends it.
-fn riders(sk: &Sketch, moved: &[usize]) -> Vec<usize> {
-    (0..sk.points.len())
-        .filter(|q| !moved.contains(q))
-        .filter(|&q| sk.points.get(q).is_some_and(|p| !p.fixed && p.link.is_none()))
-        .filter(|&q| !sk.curves.iter().any(|c| c.kind.point_ids().contains(&q)))
-        .filter(|&q| {
-            let mut tied = sk.constraints.iter().map(|c| sk.constraint_points(&c.kind)).filter(|pts| pts.contains(&q)).peekable();
-            tied.peek().is_some() && tied.all(|pts| pts.iter().all(|p| *p == q || moved.contains(p)))
-        })
-        .collect()
+/// The free points that go with the moved points (#15697): on no curve, and neither fixed nor
+/// linked. They move too: left behind, the solve drags the moved shape back toward them and bends
+/// it, or the dimensions between them are lost (#46567). They are
+/// - a virtual sharp corner whose two sides move whole, whatever else is tied to it: it goes as
+///   the corner did before it was rounded or cut, and a dimension to what stays is let go;
+/// - points held, directly or through each other, by moved points and by nothing that stays, like
+///   a rounded rectangle's centre kept at the middle of its construction diagonal. A point with a
+///   driving dimension counts only with `dimensioned`: without, it stays and the dimension is let go.
+fn riders(sk: &Sketch, moved: &[usize], dimensioned: bool) -> Vec<usize> {
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
+    let on_curves: HashSet<usize> = sk.curves.iter().flat_map(|c| c.kind.point_ids()).collect();
+    let free = |q: usize| !on_curves.contains(&q) && sk.points.get(q).is_some_and(|p| !p.fixed && p.link.is_none());
+    let mut moves: HashSet<usize> = moved.iter().copied().collect();
+    // What holds a point where it is. Fix holds a corner only as it does one that is not rounded:
+    // it moves with its sides and is fixed there.
+    let (mut fixed, mut pierced) = (HashSet::new(), HashSet::new());
+    let mut sides: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for k in &sk.constraints {
+        match k.kind {
+            ConstraintKind::Fix { p } => {
+                fixed.insert(p);
+            }
+            ConstraintKind::Pierce { p, .. } => {
+                pierced.insert(p);
+            }
+            // A circle has no ends: its centre can move with the selection while its edge stays.
+            ConstraintKind::PointOnCurve { p, c }
+                if !moves.contains(&p)
+                    && free(p)
+                    && sk.curves.get(c).is_some_and(|x| x.kind.ends().is_some() && x.kind.point_ids().iter().all(|q| moves.contains(q))) =>
+            {
+                sides.entry(p).or_default().insert(c);
+            }
+            _ => {}
+        }
+    }
+    let mut riding: Vec<usize> = sides.into_iter().filter(|(p, on)| on.len() > 1 && !pierced.contains(p)).map(|(p, _)| p).collect();
+    moves.extend(&riding);
+
+    // A closed group that nothing moved belongs to keeps all its points.
+    let touched = sk.groups_touching(&[], moved);
+    let grouped: HashSet<&str> =
+        sk.groups.iter().filter(|g| !g.is_open() && !touched.contains(&g.id)).flat_map(|g| g.points.iter().map(|(id, _)| id.as_str())).collect();
+    let alone =
+        |q: usize| free(q) && !fixed.contains(&q) && !pierced.contains(&q) && !sk.points.get(q).is_some_and(|p| grouped.contains(p.id.as_str()));
+    let ties: Vec<Vec<usize>> = sk.constraints.iter().map(|k| sk.constraint_points(&k.kind)).collect();
+    let mut tied: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (i, points) in ties.iter().enumerate() {
+        for &q in points {
+            if !moves.contains(&q) && alone(q) {
+                tied.entry(q).or_default().push(i);
+            }
+        }
+    }
+    // Each set of free points tied to each other goes as one, or stays as one.
+    let (mut seen, mut read) = (HashSet::new(), HashSet::new());
+    for &first in tied.keys() {
+        if !seen.insert(first) {
+            continue;
+        }
+        let (mut set, mut next) = (vec![first], 0);
+        let (mut carried, mut held) = (false, false);
+        while let Some(&q) = set.get(next) {
+            next += 1;
+            for &i in tied.get(&q).into_iter().flatten() {
+                if !read.insert(i) {
+                    continue;
+                }
+                held |= !dimensioned && sk.constraints.get(i).is_some_and(|k| !k.driven && k.kind.is_dimension());
+                for &p in ties.get(i).into_iter().flatten() {
+                    if moves.contains(&p) {
+                        carried = true;
+                    } else if !tied.contains_key(&p) {
+                        held = true;
+                    } else if seen.insert(p) {
+                        set.push(p);
+                    }
+                }
+            }
+        }
+        if carried && !held {
+            riding.extend(set);
+        }
+    }
+    riding
 }
 
 /// Copy curves and points through `f`. `flip` reverses arcs (mirroring). `keep(p)`: reuse the
@@ -8573,7 +8644,7 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
         for link in links {
             text_curves.extend(super::sketch_create::move_text(sk, &link, t, ang, c)?);
         }
-        let riding = riders(sk, &involved_points(sk, &cs, &ps));
+        let riding = riders(sk, &involved_points(sk, &cs, &ps), true);
         ps.extend(riding);
         let held = holding(sk, &involved_points(sk, &cs, &ps), false);
         let elsewhere = !text_curves.is_empty() || !moved_drawn.is_empty();
@@ -8707,7 +8778,13 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
             cs.append(&mut rounds);
         }
         groups.extend(with_groups(sk, &mut cs, &mut ps, true));
-        let riding = riders(sk, &involved_points(sk, &cs, &ps));
+        let mut riding = riders(sk, &involved_points(sk, &cs, &ps), true);
+        if stretched {
+            // A pattern original's cut corners are not among what a stretch has to keep: they go
+            // along below, past the refusal, and their rounds are fitted to them.
+            let cut = sk.pattern_corners_of(&[cs.as_slice(), rounds.as_slice()].concat());
+            riding.retain(|q| !cut.contains(q));
+        }
         ps.extend(riding);
         let (mut ellipses, mut centres) = (Vec::new(), Vec::new());
         if stretched {
@@ -9075,9 +9152,14 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         with_ellipse_axes(sk, &mut cs);
         cs.extend(sk.pattern_rounds_of(&cs));
         groups.extend(with_groups(sk, &mut cs, &mut ps, true));
-        // A constraint tying the selection to a point that stays (a fillet's virtual corner on
-        // the curves' extensions, the sketch origin) is let go when the scale moves the selection
-        // away from it, else the solve bends the profile back toward it (#16611).
+        // A rounded or cut corner's sharp point goes with its sides, and the dimensions measured
+        // to it scale with the rest (#46567). A point of its own that is only dimensioned to the
+        // selection is not picked: it stays at its place.
+        let riding = riders(sk, &involved_points(sk, &cs, &ps), false);
+        ps.extend(riding);
+        // A constraint tying the selection to a point that stays (the sketch origin, a corner with
+        // a side that is not picked) is let go when the scale moves the selection away from it,
+        // else the solve bends the profile back toward it (#16611).
         // A text's points move with it. What holds is read before the text is placed.
         let held = holding(sk, &[involved_points(sk, &cs, &ps), text_points.clone()].concat(), false);
         let mut text_curves = Vec::new();
