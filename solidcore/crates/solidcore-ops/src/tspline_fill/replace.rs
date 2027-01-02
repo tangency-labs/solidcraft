@@ -77,8 +77,8 @@ use solidcore_record::Vec3 as PlainVec3;
 use super::join::{sewn_replaced, FillBody, RimLoops};
 use super::{
     cage_err, cancelled, declined, laid_out_on, partials_on, pass_one, pass_two, place_param,
-    pole_at, rim_jets, rule_of, ruled_on, same_atlas, seated, side_sheet, uv_on, FillRim,
-    FillStart, Filled, Laid, Link, ON_CAGE,
+    pole_at, rim_jets, rule_of, ruled_on, same_atlas, seated, side_sheet, sound_at_more_spans,
+    uv_on, FillRim, FillStart, Filled, Laid, Link, ON_CAGE,
 };
 use crate::body::Body;
 use crate::pcurve;
@@ -494,8 +494,37 @@ pub fn replace(rf: &ReplaceFace<'_>) -> Result<ReplaceBody> {
 /// [`Error::Refused`] for a cage not of the face's layout; declined where the sewing does not glue
 /// along an edge of the loops, or does not close a solid; the kernel's.
 pub fn replace_on(rf: &ReplaceFace<'_>, cage: Option<&TSpline>) -> Result<ReplaceBody> {
-    let read = read(rf)?;
     let tolerance = rf.body.tolerance()?;
+    let asked = filled_at(rf, rf.spans, cage)?;
+    let (read, filled, fit) = if cage.is_some() {
+        asked
+    } else {
+        let holes = asked.0.rim.holes.len();
+        sound_at_more_spans(
+            asked,
+            holes,
+            tolerance,
+            |made| &made.1,
+            |spans| filled_at(rf, spans, None),
+        )?
+    };
+    let fill = sewn_replaced(&read.rim, filled, rf.face, tolerance)?;
+    Ok(ReplaceBody {
+        fill,
+        loops: read.loops,
+        orders: read.orders,
+        fit,
+    })
+}
+
+/// [`replace_on`]'s sheet at `spans`, before it is sewn: the face read, the sheet and its fit.
+fn filled_at<'a>(
+    rf: &ReplaceFace<'a>,
+    spans: usize,
+    cage: Option<&TSpline>,
+) -> Result<(Read<'a>, Filled, ReplaceFit)> {
+    let mut read = read(rf)?;
+    read.rim.spans = spans;
     let laid = laid_out_on(&read.rim, Some(read.face), cage)?;
     let (start, roles) = pass_one(&laid.cage, &laid, on_plane(&laid.record, read.face))?;
     let psi = psi_of(&laid, read.face, &start)?;
@@ -533,13 +562,7 @@ pub fn replace_on(rf: &ReplaceFace<'_>, cage: Option<&TSpline>) -> Result<Replac
         cage: used,
         sheet,
     };
-    let fill = sewn_replaced(&read.rim, filled, rf.face, tolerance)?;
-    Ok(ReplaceBody {
-        fill,
-        loops: read.loops,
-        orders: read.orders,
-        fit,
-    })
+    Ok((read, filled, fit))
 }
 
 /// `cage`, a cage of the face's layout as an edit left it (or the orders changed since), closed

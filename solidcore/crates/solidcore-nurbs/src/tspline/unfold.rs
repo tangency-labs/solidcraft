@@ -89,7 +89,12 @@
 //!
 //! # Work
 //!
-//! At most [`MAX_STEPS`] steps in all, each one factorisation of twice the start's unknowns; the
+//! At most [`MAX_STEPS`] steps in all, each one factorisation of twice the start's unknowns, and at
+//! most [`MAX_WORK`] multiplications, so a large grid gets fewer. A sheet that makes no progress,
+//! fewer folded places or a deepest fold shallower by [`SHALLOWER`], for [`STALL`] steps is given up.
+//! Measured on the starts of 211 flat openings: giving up at 40 steps loses one that 100 would open,
+//! at 30 four; the work's limit loses six with four or five islands that five times as much opens, and
+//! none with fewer. Both count operations, so a start gives one result everywhere. The
 //! caller's `cancelled` is asked before each. A start with no fold costs the check alone.
 //! Deterministic, as the start is.
 
@@ -141,6 +146,13 @@ const TRIES: [Balance; 4] = [
 const BACK: f64 = -0.965_925_826_289_068_3;
 /// The most steps in all.
 const MAX_STEPS: usize = 200;
+/// The part by which the deepest fold must grow shallower to count as progress.
+const SHALLOWER: f64 = 0.01;
+/// The steps without progress, fewer folded places or a shallower fold, after which a sheet is given
+/// up (module notes, Work).
+const STALL: usize = 40;
+/// The most multiplications in all, as [`Work::of`] counts a step's.
+const MAX_WORK: f64 = 0.8e9;
 /// The most rounds, each sampling a square still folded twice as finely as the last.
 const ROUNDS: usize = 3;
 /// The energy's relative gain below which a sheet without folds is done.
@@ -340,6 +352,32 @@ impl Pattern {
     }
 }
 
+/// What is left of the work a sheet may take (module notes, Work).
+struct Work {
+    steps: usize,
+    products: f64,
+}
+
+impl Work {
+    /// The multiplications of one step: each patch's matrix at its places, and the dense solve of
+    /// the unknowns that no chart holds alone, both coordinates.
+    fn of(patches: &[&Patch], owners: &[Option<usize>]) -> f64 {
+        let own = |p: &&Patch| (4 * p.places.len() * p.unknowns.len() * p.unknowns.len()) as f64;
+        let shared = owners.iter().filter(|o| o.is_none()).count() as f64;
+        patches.iter().map(own).sum::<f64>() + shared * shared * shared / 3.0
+    }
+
+    /// Whether there is a step left at `products`, which it takes.
+    fn take(&mut self, products: f64) -> bool {
+        let enough = self.steps > 0 && self.products >= products;
+        if enough {
+            self.steps -= 1;
+            self.products -= products;
+        }
+        enough
+    }
+}
+
 fn det(j: [[f64; 2]; 2]) -> f64 {
     j[0][0] * j[1][1] - j[0][1] * j[1][0]
 }
@@ -355,20 +393,21 @@ fn chi(eps: f64, d: f64) -> (f64, f64) {
     (c, c / r)
 }
 
-/// The energy at `x` (module notes) and the least determinant.
-fn energy(patches: &[&Patch], smooth: &Smooth, x: &[[f64; 2]], eps: f64) -> (f64, f64) {
-    let (mut sum, mut least) = (smooth.energy(x), f64::INFINITY);
+/// The energy at `x` (module notes), the least determinant and the places folded.
+fn energy(patches: &[&Patch], smooth: &Smooth, x: &[[f64; 2]], eps: f64) -> (f64, f64, usize) {
+    let (mut sum, mut least, mut folded) = (smooth.energy(x), f64::INFINITY, 0);
     for patch in patches {
         let x = patch.at(x);
         for p in &patch.places {
             let j = p.jacobian(&x);
             let d = det(j);
             least = least.min(d);
+            folded += usize::from(d <= 0.0);
             let size: f64 = j.iter().flatten().map(|v| v * v).sum();
             sum += p.weight * (size + smooth.balance.area * (d * d + 1.0)) / chi(eps, d).0;
         }
     }
-    (sum, least)
+    (sum, least, folded)
 }
 
 /// The Newton step from `x` (module notes, The step).
@@ -446,11 +485,13 @@ fn opened(
     smooth: &Smooth,
     mut x: Vec<[f64; 2]>,
     owners: &[Option<usize>],
-    left: &mut usize,
+    left: &mut Work,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Vec<[f64; 2]>> {
-    let (_, mut least) = energy(patches, smooth, &x, 1.0);
-    // the method's rule, at a gain of at least a tenth, from χ at ε = 1
+    let (_, mut least, mut fewest) = energy(patches, smooth, &x, 1.0);
+    let mut shallowest = least.min(0.0);
+    let (products, mut stalled) = (Work::of(patches, owners), 0);
+    // the method's rule, at a gain of at least a tenth
     let lowered = |least: f64, eps: f64, gain: f64| {
         let mu = (1.0 - gain.max(0.1)) * chi(eps, least).0;
         if least < mu {
@@ -459,14 +500,20 @@ fn opened(
             1e-10
         }
     };
-    let mut eps = lowered(least, 1.0, 0.0);
+    // from χ at ε = 1, or for a sheet opened before at the size of what is left: a large ε would let
+    // it fold up again
+    let from = if left.steps < MAX_STEPS {
+        (2.0 * least.abs()).clamp(1e-6, 1.0)
+    } else {
+        1.0
+    };
+    let mut eps = lowered(least, from, 0.0);
     let pattern = Pattern::of(patches, smooth);
-    while *left > 0 {
-        *left -= 1;
+    while left.take(products) {
         if cancelled() {
             return None;
         }
-        let (now, _) = energy(patches, smooth, &x, eps);
+        let (now, _, _) = energy(patches, smooth, &x, eps);
         let Some(dx) = step(patches, smooth, &pattern, &x, eps, owners.to_vec()) else {
             break;
         };
@@ -481,17 +528,27 @@ fn opened(
                     _ => *p,
                 })
                 .collect();
-            let (e, l) = energy(patches, smooth, &to, eps);
+            let (e, l, n) = energy(patches, smooth, &to, eps);
             if e < now {
-                next = Some((to, e, l));
+                next = Some((to, e, l, n));
                 break;
             }
             scale *= 0.5;
         }
-        let Some((to, e, l)) = next else {
+        let Some((to, e, l, folded)) = next else {
             break;
         };
         (x, least) = (to, l);
+        if folded < fewest || least > shallowest * (1.0 - SHALLOWER) {
+            fewest = fewest.min(folded);
+            shallowest = shallowest.max(least);
+            stalled = 0;
+        } else if folded > 0 {
+            stalled += 1;
+            if stalled >= STALL {
+                return None;
+            }
+        }
         let gain = 1.0 - e / now;
         if least > 0.0 && gain < SETTLED {
             break;
@@ -877,7 +934,10 @@ impl TSpline {
                 (a.into_iter().collect(), c)
             })
             .collect();
-        let mut left = MAX_STEPS;
+        let mut left = Work {
+            steps: MAX_STEPS,
+            products: MAX_WORK,
+        };
         let mut to = from.clone();
         let mut first = None;
         for balance in TRIES {
@@ -907,7 +967,7 @@ impl TSpline {
 
     /// The start of `net`, its unknowns at `from`, opened from their places `to` under `smooth`, its
     /// squares sampled by `patches` and more finely where they stay folded (module notes, The check),
-    /// in at most `left` steps, which it counts down; with the unknowns' places.
+    /// within the work `left`, which it counts down; with the unknowns' places.
     #[allow(clippy::too_many_arguments)]
     fn opened_with(
         &self,
@@ -916,7 +976,7 @@ impl TSpline {
         smooth: &Smooth,
         (from, mut to): (&[[f64; 2]], Vec<[f64; 2]>),
         mut patches: Vec<Vec<Patch>>,
-        left: &mut usize,
+        left: &mut Work,
         cancelled: &dyn Fn() -> bool,
     ) -> SplineResult<Option<(TSpline, Vec<[f64; 2]>)>> {
         let (plane, roles) = (net.plane, net.roles);
@@ -991,6 +1051,14 @@ impl TSpline {
             }
         }
         Ok(false)
+    }
+
+    /// Whether every cage point is within `tolerance` of one plane (module notes, When).
+    ///
+    /// # Errors
+    /// The evaluation's.
+    pub fn is_flat(&self, tolerance: f64) -> SplineResult<bool> {
+        Ok(self.plane(tolerance)?.is_some())
     }
 
     /// Whether the sheet lies in a plane within `tolerance` and is folded there (module notes, When
