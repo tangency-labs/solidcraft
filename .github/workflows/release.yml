@@ -187,7 +187,7 @@ jobs:
         if: steps.sccache.outcome == 'failure'
         run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
       - name: Build and package (AppImage, deb, rpm, tar.gz)
-        run: packaging/linux/package.sh
+        run: SOLIDCRAFT_AUDITABLE=1 packaging/linux/package.sh
       - name: Compiler cache statistics
         if: always()
         run: if command -v sccache >/dev/null && [ -n "${RUSTC_WRAPPER:-}" ]; then sccache --show-stats; else echo "built without the compiler cache"; fi
@@ -198,6 +198,19 @@ jobs:
           rpm -qip dist/release/*.rpm
           rpm -qlp dist/release/*.rpm | grep -E '/usr/bin/solidcraft$|THIRD-PARTY-LICENSES.txt'
           tar -tzf dist/release/solidcraft-[0-9]*-linux-*.tar.gz | grep -E '/bin/solidcraft$|THIRD-PARTY-LICENSES.txt'
+          # The bundled CLI is a launcher. The headless download is a different program.
+          audit_dir=$(mktemp -d)
+          trap 'rm -rf "$audit_dir"' EXIT
+          app="solidcraft-$SOLIDCRAFT_VERSION-linux-${{ matrix.arch }}"
+          cli="solidcraft-cli-$SOLIDCRAFT_VERSION-linux-${{ matrix.arch }}"
+          tar -xzf "dist/release/$app.tar.gz" -C "$audit_dir"
+          tar -xzf "dist/release/$cli.tar.gz" -C "$audit_dir"
+          for exe in "$app/bin/solidcraft" "$app/bin/solidcraft-cli" "$cli/solidcraft-cli"; do
+            test -x "$audit_dir/$exe"
+            if ! readelf -SW "$audit_dir/$exe" | grep -F ' .dep-v0 ' >/dev/null; then
+              echo "::warning::$exe has no dependency audit metadata in the release archive"
+            fi
+          done
           ldd target/release/solidcraft
           for appimage in dist/release/*.AppImage; do
             chmod +x "$appimage"
