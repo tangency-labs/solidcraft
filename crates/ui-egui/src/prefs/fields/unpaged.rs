@@ -256,6 +256,10 @@ macro_rules! unpaged_preferences {
             /// Palette and kept for the next sketch; no Preferences page shows or resets it. Off (the
             /// default): picks are as they always were.
             sketch_picks_inside_only: bool = false;
+            /// The step, in millimetres, a sketch's points snap to instead of the drawn grid, whatever the
+            /// zoom (#2604). Set in the Sketch Palette under More and kept for the next sketch; no
+            /// Preferences page shows or resets it. Zero (the default): the step follows the drawn grid.
+            sketch_snap_step_mm: f64 = 0.0;
             /// While drawing, a sketch point snaps to a shown point-cloud sample near the cursor, projected
             /// straight onto the sketch plane (#14352). A drawing mode, set in the Sketch Palette beside
             /// Snap while a sketch is open and kept for the next sketch; no Preferences page shows or
