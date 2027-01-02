@@ -220,3 +220,44 @@ fn a_shell_with_a_bulge_beside_the_hollows_end_wall_is_not_left_solid() {
         assert!((got - 2394.083).abs() < 1e-2, "{got}");
     }
 }
+
+/// A round running out from 3.2 to nothing along a top edge of a lofted, tapering rib was refused at
+/// one edge or at both. Made by commands at either edge with the 3.2 at either end, it takes the
+/// same at both, also in the design saved and opened again, set to 2.2 and undone. The
+/// volumes are the balls' (derived at the same rib in `solidcore-ops`, `tests/blend.rs`, with the
+/// reason for the 1e-3 they are held to).
+#[test]
+fn a_round_running_out_along_a_lofted_rib_is_made_edited_and_reopened_at_both_edges() {
+    // half the width at the foot and at the top, and the height, at each y
+    let sections = [(0.0, 11.0, 9.0, 17.0), (47.0, 7.5, 5.5, 11.0)];
+    let computed = |s: &mut Session| {
+        run(s, "timeline.compute_all", json!({}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        volume(s)
+    };
+    for ((y, _, top, z), whole, edited) in [(sections[0], 24.766_050_9, 11.739_301_0), (sections[1], 23.297_585_4, 10.990_068_7)] {
+        for side in [1.0, -1.0] {
+            let case = format!("3.2 at y = {y}, side {side}");
+            let mut s = Session::default();
+            for (k, (y, foot, top, z)) in sections.into_iter().enumerate() {
+                run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": y, "name": format!("P{k}")}));
+                run(&mut s, "sketch.create", json!({"plane": format!("P{k}"), "name": format!("S{k}")}));
+                let outline = [[-foot, 0.0], [foot, 0.0], [top, -z], [-top, -z], [-foot, 0.0]];
+                run(&mut s, "sketch.line", json!({"points": outline, "infer": false}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            run(&mut s, "solid.loft", json!({"sections": [{"sketch": "S0"}, {"sketch": "S1"}], "operation": "new", "body_name": "Rib"}));
+            let rib = volume(&mut s);
+            let round = json!({"edges": [[side * 7.25, 23.5, 14]], "body": "Rib", "type": "variable", "radius": 3.2, "radius2": 0, "start": [side * top, y, z], "name": "Round"});
+            run(&mut s, "solid.fillet", round);
+            let takes = |got: f64, want: f64, what: &str| assert!((rib - got - want).abs() < 1e-3, "{case}, {what}: {}, not {want}", rib - got);
+            takes(volume(&mut s), whole, "made");
+            let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            takes(computed(&mut again), whole, "saved and opened");
+            run(&mut again, "timeline.edit", json!({"feature": "Round", "set": {"radius": "2.2"}}));
+            takes(computed(&mut again), edited, "set to 2.2");
+            run(&mut again, "edit.undo", json!({}));
+            takes(computed(&mut again), whole, "undone");
+        }
+    }
+}

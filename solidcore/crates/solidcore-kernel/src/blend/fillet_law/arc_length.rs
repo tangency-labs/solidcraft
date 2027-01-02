@@ -491,6 +491,9 @@ impl ArcLengthMap {
 /// How many times a piece of [`FilletLaw::along_arc_length`]'s law may be halved.
 const MAX_HALVINGS: u32 = 10;
 
+/// Two joints of [`FilletLaw::along_arc_length`]'s law this near, as a share of the edge, are one.
+const JOINT_GAP: f64 = 1.0e-13;
+
 /// The share of the radius a piece of [`FilletLaw::along_arc_length`]'s law is held to.
 const LAW_FIT: f64 = 1.0e-12;
 
@@ -510,8 +513,11 @@ impl FilletLaw {
     /// interval (from the law's start) it is a piecewise quintic: on each piece between the
     /// map's nodes (the curve's knots among them), the Hermite quintic of its value and first
     /// two derivatives at the piece's ends (each from inside the piece), a piece halved until it
-    /// is within `1e-12` of the radius of the law at three points inside it (`None`, the law
-    /// left on the edge's parameter, where a piece is not after [`MAX_HALVINGS`]). The pieces join
+    /// is within `1e-12` of the radius of the law at three points inside it. Where a piece is
+    /// not after [`MAX_HALVINGS`], a B-spline law's second derivative can jump inside it, at one
+    /// of the law's own knots: no quintic runs across that, however short. On an edge that does
+    /// not close the pieces are then cut at the law's inner knots too. A law that still does not
+    /// fit, and a closed rim's, is left on the edge's parameter (`None`). The pieces join
     /// with the law's value and slope, so this law has no corners ([`FilletLaw::joins_smoothly`]).
     /// Its edge
     /// map is `[0, 1]`, and its curve runs on past the edge's ends, `run_on` of the interval
@@ -574,15 +580,29 @@ impl FilletLaw {
         cuts.extend([lo, 0.0, 1.0, hi]);
         cuts.retain(|x| x.is_finite() && (lo..=hi).contains(x));
         cuts.sort_by(f64::total_cmp);
-        cuts.dedup_by(|x, y| (*x - *y).abs() <= 1.0e-13);
+        cuts.dedup_by(|x, y| (*x - *y).abs() <= JOINT_GAP);
+        let (Some(&first), Some(_)) = (cuts.first(), cuts.get(1)) else {
+            return Ok(None);
+        };
+        // the law's value and derivatives by T at the share T, from the left of T or its right,
+        // `law_knots` the cuts at a knot of the law, each with its knot
         let mut law = self.clone();
-        // the law's value and derivatives by T at the share T, from the left of T or its right
-        let mut at = |share: f64, from_left: bool| -> Result<Node> {
+        let mut at = |law_knots: &[(f64, f64)], share: f64, from_left: bool| -> Result<Node> {
             let t = t_of(share);
             let t_side = if reverse { !from_left } else { from_left };
             let [u, du, ddu] = map.values_side(t, t_side);
             // (the law's flag, as the curve's, picks the span above a knot when set)
-            let [r, ru, ruu] = law.evaluate_side(u, interval, reverse, !from_left)?;
+            let knot = law_knots
+                .iter()
+                .find(|(x, _)| x.to_bits() == share.to_bits());
+            let at_knot = match knot {
+                Some(&(_, knot)) => law.evaluate_at_knot(knot, interval, reverse, !from_left)?,
+                None => None,
+            };
+            let [r, ru, ruu] = match at_knot {
+                Some(values) => values,
+                None => law.evaluate_side(u, interval, reverse, !from_left)?,
+            };
             let (rt, rtt) = (ru * du, ruu * du * du + ru * ddu);
             let slopes = Slopes {
                 ds: rt * sign * length,
@@ -595,24 +615,34 @@ impl FilletLaw {
                 right: slopes,
             })
         };
-        let mut pieces: Vec<[f64; 6]> = Vec::new();
-        let mut knots: Vec<f64> = Vec::new();
-        // (the radius at a joint, one value for the pieces on both sides of it: read from each
-        // side it differs by the rounding of the edge's parameter, which would turn the law)
-        let mut joint: Option<f64> = None;
-        for pair in cuts.windows(2) {
-            let [a, b] = *pair else {
-                continue;
-            };
-            let mut start = at(a, false)?;
-            start.s = joint.unwrap_or(start.s);
-            let end = at(b, true)?;
-            joint = Some(end.s);
-            if !fit_piece(&mut at, start, end, 0, &mut pieces, &mut knots)? {
-                return Ok(None);
+        let mut fitted = fit_pieces(&mut |x, left| at(&[], x, left), &cuts)?;
+        if fitted.is_none() && !closed {
+            // the shares where the law's own inner knots are read, each with its knot (one
+            // beside a node of the map is read there)
+            let mut law_knots: Vec<(f64, f64)> = Vec::new();
+            for (u, knot) in self.inner_knots(interval, reverse)? {
+                let share = share_of(map.inverse(u));
+                if !(share > lo && share < hi) {
+                    continue;
+                }
+                let beside = cuts
+                    .iter()
+                    .copied()
+                    .find(|x| (x - share).abs() <= JOINT_GAP);
+                law_knots.push((beside.unwrap_or(share), knot));
+                if beside.is_none() {
+                    cuts.push(share);
+                }
+            }
+            cuts.sort_by(f64::total_cmp);
+            if !law_knots.is_empty() {
+                fitted = fit_pieces(&mut |x, left| at(&law_knots, x, left), &cuts)?;
             }
         }
-        let (Some(&first), Some(last)) = (cuts.first(), pieces.last()) else {
+        let Some((pieces, knots)) = fitted else {
+            return Ok(None);
+        };
+        let Some(last) = pieces.last() else {
             return Ok(None);
         };
         // one B-spline of degree 5: each piece's Bezier points, the joints shared
@@ -651,6 +681,7 @@ impl FilletLaw {
             edge_map: Extent1d::from_min_max(0.0, 1.0),
             edge_arc_length: self.edge_arc_length,
             extended: self.extended.clone(),
+            comes_round: self.comes_round,
             section: self.section,
             measured: self.measured,
             run_on: self.run_on,
@@ -662,6 +693,34 @@ impl FilletLaw {
             joins_smoothly: true,
         }))
     }
+}
+
+/// Each piece's Bezier points and its end's share.
+type FittedPieces = (Vec<[f64; 6]>, Vec<f64>);
+
+/// The law fitted between each two neighbours of `cuts` ([`fit_piece`]), `at` its value and
+/// slopes at a share from the left or the right; `None` where a piece does not fit.
+fn fit_pieces(
+    at: &mut dyn FnMut(f64, bool) -> Result<Node>,
+    cuts: &[f64],
+) -> Result<Option<FittedPieces>> {
+    let (mut pieces, mut knots) = (Vec::new(), Vec::new());
+    // (the radius at a joint, one value for the pieces on both sides of it: read from each
+    // side it differs by the rounding of the edge's parameter, which would turn the law)
+    let mut joint: Option<f64> = None;
+    for pair in cuts.windows(2) {
+        let [a, b] = *pair else {
+            continue;
+        };
+        let mut start = at(a, false)?;
+        start.s = joint.unwrap_or(start.s);
+        let end = at(b, true)?;
+        joint = Some(end.s);
+        if !fit_piece(at, start, end, 0, &mut pieces, &mut knots)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some((pieces, knots)))
 }
 
 /// The law between `start` and `end` (value `s` and slopes by the share): its quintic
@@ -989,6 +1048,72 @@ mod tests {
                     (dr - fd).abs() < 1e-6 * (1.0 + fd.abs()),
                     "{reverse} {t}: {dr} {fd}"
                 );
+            }
+        }
+    }
+
+    /// A cubic law with a double knot at 0.41 along the same half circle, both ways round: its
+    /// second derivative jumps there, inside a piece of the map, so the piece is cut at the knot.
+    /// At each point the radius is the law's at the share of the angle come, worked out from the
+    /// two cubics' own Bernstein forms. Not cut there, no piece came near enough and the law
+    /// was left on the edge's parameter.
+    #[test]
+    fn a_law_whose_second_derivative_jumps_runs_with_the_angle_too() {
+        use crate::curve::arc::ArcDefinition;
+        use crate::curve::ellipse::Ellipse;
+        use std::f64::consts::PI;
+        let k = Kernel::default();
+        let arc = ArcDefinition {
+            centre: Point3::new(0.0, 0.0, 6.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            reference: Vec3::new(1.0, 0.0, 0.0),
+            radius: 5.0,
+            start: -PI / 2.0,
+            end: PI / 2.0,
+        };
+        let curve = Curve::from(Ellipse::arc(&k, &arc).unwrap());
+        let ivl = curve.natural_interval();
+        let (t0, t1) = (ivl.min(), ivl.max());
+        let (knot, radii) = (0.41, [1.3, 0.9, 1.7, 2.6, 1.1, 1.9]);
+        let law_curve = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 3,
+            control_points: &radii.map(|r| Point3::new(r, 0.0, 0.0)),
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[4, 2, 4],
+            knots: &[0.0, knot, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        // the radius at the knot, where the two cubics meet with one slope
+        let middle = radii[2] + knot * (radii[3] - radii[2]);
+        let radius_at = |share: f64| {
+            let (t, [a, b, c, d]) = if share < knot {
+                (share / knot, [radii[0], radii[1], radii[2], middle])
+            } else {
+                let t = (share - knot) / (1.0 - knot);
+                (t, [middle, radii[3], radii[4], radii[5]])
+            };
+            let s = 1.0 - t;
+            a * s * s * s + 3.0 * b * s * s * t + 3.0 * c * s * t * t + d * t * t * t
+        };
+        for reverse in [false, true] {
+            let unit = Extent1d::from_min_max(0.0, 1.0);
+            let law = FilletLaw::bspline(law_curve.clone(), &unit);
+            let mut along = law
+                .along_arc_length(&k, &curve, &ivl, reverse, 0.5)
+                .unwrap()
+                .expect("a law by the arc length");
+            for i in 0..=200 {
+                let t = t0 + (t1 - t0) * f64::from(i) / 200.0;
+                let p = curve.evaluate_point(&k, t).unwrap();
+                let share = (crate::math::det::atan2(p.y, p.x) + PI / 2.0) / PI;
+                let share = if reverse { 1.0 - share } else { share };
+                let [r, _, _] = along.evaluate(t, &ivl, reverse).unwrap();
+                let want = radius_at(share);
+                assert!((r - want).abs() < 1e-11, "{reverse} {t}: {r}, not {want}");
             }
         }
     }

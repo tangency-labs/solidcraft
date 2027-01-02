@@ -158,7 +158,9 @@ use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{gamma, UNIT};
+use crate::offset::construction::bernstein::{Bernstein2, Binomials, Bounded, MAX_DEGREE};
 use crate::surface::cone::Cone;
+use crate::surface::distance_bound::{measurable, pieces_about};
 use crate::surface::plane::Plane;
 use crate::surface::sphere::Sphere;
 use crate::surface::surf_of_extrusion::{CurveOrientType, SurfOfExtrusion};
@@ -865,7 +867,8 @@ fn b_spline_surface_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) 
 /// control net `part` doubles back on itself, a row or column turning back by more than 170
 /// degrees between neighbouring steps, where knots inserted into an open net do not certify
 /// it monotone after all ([`certify_monotone_net`]) and the surface is not proved to lie over
-/// a plane without folding ([`certify_over_plane`]).
+/// a plane without folding ([`certify_over_plane`]) nor the turns to be those of a conic arc that
+/// always moves ahead ([`certify_conic_arcs`]).
 fn net_doubles_back(k: &Kernel, s: &Surface, part: &BSplineSurface, tol: f64) -> Result<bool> {
     let uv_domain = s.natural_uv_domain_with_nurb(k)?;
     let (closed_row, _) = s.is_closed(k, &uv_domain, SurfParamType::U, Some(tol), false)?;
@@ -892,7 +895,8 @@ fn net_doubles_back(k: &Kernel, s: &Surface, part: &BSplineSurface, tol: f64) ->
     )?;
     Ok(non_monotonic
         && (closed_row || closed_col || !certify_monotone_net(part, &net)?)
-        && !certify_over_plane(part, &net)?)
+        && !certify_over_plane(part, &net)?
+        && !certify_conic_arcs(k, part, &net, [closed_row, closed_col], tol)?)
 }
 
 /// (not upstream) Whether `s` fails `SmBSplineSurface` test #5 as [`Surface::assert_valid`]
@@ -1116,6 +1120,445 @@ fn certify_over_plane(part: &BSplineSurface, net: &ControlPointNet) -> Result<bo
             turn(a, b) > spread * la * lb + eb * la + MIN_SINE * la * lb
         })
     }))
+}
+
+/// Whether the control net `net` turns back only along conic arcs that are proved to sweep a
+/// regular surface: one arc of three control points moves ahead through its own plane all along
+/// the sweep, every point of it to the same side. The two steps of those three points turn by
+/// nearly 180 degrees where the arc is nearly half a turn, as a ball's section between two faces
+/// that nearly meet at a knife edge is, and that turn is no fold.
+///
+/// The proof speaks for the turns along the arcs alone. Arcs that swing back and forth within
+/// their planes while they creep ahead through them are regular too, but lie nearly on one
+/// another like a pleat, so a line of the net across the arcs that turns back, read as the test
+/// reads it, is not decided here ([`sweep_line_turns_back`]), nor is one between two lines of the
+/// net ([`sweep_lines_move_on`]). Nor is an arc that runs out past one of its ends and back, or
+/// whose ends meet within `tol`, whether it is one of the net's ([`an_arc_turns_past_its_ends`])
+/// or one of the surface's between them ([`arcs_stay_between_their_ends`]): its two halves lie
+/// alongside one another, however regular it is, and no arc of a circle of less than half a turn
+/// does that. Whether arcs far from each other along the sweep meet is not asked: this is a proof
+/// about each place of the surface, as the test is. Nor is a crease along an arc at an inner knot
+/// of multiplicity equal to the degree, where two pieces regular each for itself meet at an angle:
+/// the test reads the steps of the net's lines and no such angle, whatever the arcs.
+///
+/// Along the arcs the net has three control points of degree 2. In homogeneous coordinates the
+/// surface is `X(u, v) = sum B_j(v) A_j(u)`, `j` from 0 to 2, and for each `u`
+///
+/// `det[X, X_v, X_vv, X_u] = 4 F`, `F(u, v) = det[A_0, A_1, A_2, X_u]`,
+///
+/// a polynomial, as the first three columns are combinations of `A_0`, `A_1` and `A_2` alone, of
+/// determinant 4. With `S` the surface's point and `w > 0` its weight the left side is
+/// `w^4 det[S_v, S_vv, S_u]` but for its sign, the same everywhere: the motion `S_u` against the
+/// arc's plane, which `S_v` and `S_vv` span. So where `F` is not zero, `S_u` leaves the plane that
+/// holds `S_v`, `S_v` is not zero, and the normal is not either. Where `F` has one sign over the
+/// whole surface each arc leaves its plane to the same side, between two knots and at one: the
+/// arc at a knot is the same from both sides, with inner knots of multiplicity up to the degree.
+///
+/// `F` lies between its least and largest Bernstein coefficient. Each Bezier patch
+/// ([`pieces_about`]) is quartered until every coefficient clears the bound on its error, the
+/// patch's own carried through ([`Bounded`]). `false` is no proof of a fold: an arc that stands
+/// still or moves within its plane at a point, an end where the arcs shrink to a point, or the
+/// budget below spent, are not decided here, nor is a construction that fails; a cancelled run
+/// and a defect of the kernel stay errors.
+///
+/// `closed` says whether the surface is closed in u and in v, within `tol`.
+fn certify_conic_arcs(
+    k: &Kernel,
+    part: &BSplineSurface,
+    net: &ControlPointNet,
+    closed: [bool; 2],
+    tol: f64,
+) -> Result<bool> {
+    let [closed_u, closed_v] = closed;
+    for (along, count, across, closed) in [
+        (SurfParamType::V, net.v_count, SurfParamType::U, closed_u),
+        (SurfParamType::U, net.u_count, SurfParamType::V, closed_v),
+    ] {
+        let degree = part.degree(across);
+        // `F` is of degree `4 degree - 1` across the arcs
+        if count != 3 || part.degree(along) != 2 || degree == 0 || 4 * degree > MAX_DEGREE {
+            continue;
+        }
+        // clamped both ways, and in one piece across the arcs
+        let (_, arc_knots) = part.knots(along, None)?;
+        let (_, sweep_knots) = part.knots(across, None)?;
+        let [arc_first, arc_last] = arc_knots.as_slice() else {
+            continue;
+        };
+        let [first, inner @ .., last] = sweep_knots.as_slice() else {
+            continue;
+        };
+        if [*arc_first, *arc_last] != [3; 2]
+            || [*first, *last] != [degree + 1; 2]
+            || inner.iter().any(|&m| m > degree)
+        {
+            continue;
+        }
+        let transpose = along == SurfParamType::U;
+        if sweep_line_turns_back(net, transpose, closed, tol)?
+            || an_arc_turns_past_its_ends(net, transpose, tol)
+        {
+            continue;
+        }
+        // a construction refused as invalid input proves nothing
+        let proved = conic_arcs_move_ahead(k, part, net, transpose, closed, tol);
+        if crate::error::native_failure(proved)?.unwrap_or(false) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the middle control point of one of the arcs of `net` ([`certify_conic_arcs`]) does not
+/// stand between the arc's ends, by more than `tol` from each along the line that joins them, the
+/// arcs running along v, or along u when `transpose`. An arc of a circle of less than half a turn
+/// always has it midway between them.
+fn an_arc_turns_past_its_ends(net: &ControlPointNet, transpose: bool, tol: f64) -> bool {
+    // from one arc to the next, and from one control point of an arc to the next
+    let (arcs, next, step) = if transpose {
+        (net.v_count, 1, net.v_count)
+    } else {
+        (net.u_count, net.v_count, 1)
+    };
+    (0..arcs).any(|i| {
+        let at = |j: usize| net.points.get(i * next + j * step).copied();
+        let (Some(first), Some(middle), Some(last)) = (at(0), at(1), at(2)) else {
+            return true;
+        };
+        let chord = last - first;
+        // level with an end the arc leaves it square to its chord, as half a circle does; ends
+        // that meet have no chord
+        let least = tol * chord.length();
+        let between = (middle - first).dot(chord) > least && (last - middle).dot(chord) > least;
+        !between
+    })
+}
+
+/// Whether one of the lines of `net` across its arcs ([`certify_conic_arcs`]), the arcs running
+/// along v, or along u when `transpose`, turns back as test #5 reads it; `closed` where the
+/// surface closes along these lines, within `tol`.
+fn sweep_line_turns_back(
+    net: &ControlPointNet,
+    transpose: bool,
+    closed: bool,
+    tol: f64,
+) -> Result<bool> {
+    let (lines, count) = if transpose {
+        (net.u_count, net.v_count)
+    } else {
+        (net.v_count, net.u_count)
+    };
+    for line in 0..lines {
+        let at = |i: usize| {
+            let (u, v) = if transpose { (line, i) } else { (i, line) };
+            net.points.get(u * net.v_count + v).copied()
+        };
+        let line: Vec<Point3> = (0..count).filter_map(at).collect();
+        // a grid of this one row: its columns are single points, closed and without a step
+        let (zero, poles) = (Zero::Rounding, Poles::default());
+        if grid_non_monotonic(&line, count, true, closed, zero, poles, tol)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The sign tests of [`certify_conic_arcs`], the arcs running along v, or along u when
+/// `transpose`; `closed` where the surface closes along the sweep, within `tol`.
+fn conic_arcs_move_ahead(
+    k: &Kernel,
+    part: &BSplineSurface,
+    net: &ControlPointNet,
+    transpose: bool,
+    closed: bool,
+    tol: f64,
+) -> Result<bool> {
+    let surface = Surface::from(part.clone());
+    let Some(&corner) = net.points.first() else {
+        return Ok(false);
+    };
+    if !measurable(k, &surface)? {
+        return Ok(false);
+    }
+    let bi = Binomials::new();
+    if !sweep_lines_move_on(k, net, transpose, closed, &bi)? {
+        return Ok(false);
+    }
+    let (pieces, _) = pieces_about(k, &surface, None, corner)?;
+    let mut motions = Vec::new();
+    for piece in &pieces {
+        k.check_cancelled(OP)?;
+        let x = piece.h.each_ref().map(|c| Bounded {
+            f: if transpose {
+                c.transpose_uv()
+            } else {
+                c.clone()
+            },
+            err: piece.err,
+        });
+        if !arcs_stay_between_their_ends(k, &x, tol, &bi)? {
+            return Ok(false);
+        }
+        motions.push(arcs_against_their_motion(&x, &bi)?);
+    }
+    keeps_a_sign(k, motions, None)
+}
+
+/// Whether the polynomials `stack` are proved to have one sign, the same for all of them, over
+/// the whole unit square: that of `sign`, or either where it is `None`. Each is cut in halves
+/// both ways until every coefficient clears the bound on its error; `false` is no proof of the
+/// contrary, as the cuts are limited.
+fn keeps_a_sign(k: &Kernel, mut stack: Vec<Bounded>, sign: Option<f64>) -> Result<bool> {
+    // the most cuts of all the polynomials together
+    const MAX_CUTS: usize = 4096;
+    let mut sign = sign.unwrap_or(0.0);
+    let mut cuts = 0;
+    while let Some(f) = stack.pop() {
+        k.check_cancelled(OP)?;
+        // no part clears the bound where the polynomial itself does not
+        let middle = f.f.eval(0.5, 0.5);
+        if !f.is_finite() || middle.abs() <= f.err || middle * sign < 0.0 {
+            return Ok(false);
+        }
+        sign = middle.signum();
+        let least = if sign > 0.0 {
+            f.f.min_coefficient()
+        } else {
+            -f.f.max_coefficient()
+        };
+        if least > f.err {
+            continue;
+        }
+        cuts += 1;
+        if cuts > MAX_CUTS {
+            return Ok(false);
+        }
+        match f.f.degrees() {
+            (0, _) => stack.extend(<[_; 2]>::from(f.halves(false))),
+            (_, 0) => stack.extend(<[_; 2]>::from(f.halves(true))),
+            _ => {
+                for (upper_u, upper_v) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    stack.push(f.quarter(upper_u, upper_v));
+                }
+            }
+        }
+    }
+    Ok(sign != 0.0)
+}
+
+/// `a w_b - b w_a` of two homogeneous points: the step from `b` to `a`, times both weights.
+fn homogeneous_step(a: &[Bounded; 4], b: &[Bounded; 4], bi: &Binomials) -> Result<[Bounded; 3]> {
+    let ([ax, ay, az, aw], [bx, by, bz, bw]) = (a, b);
+    let step = |p: &Bounded, q: &Bounded| p.mul(bw, bi)?.sub(&q.mul(aw, bi)?, bi);
+    Ok([step(ax, bx)?, step(ay, by)?, step(az, bz)?])
+}
+
+fn dot_product(a: &[Bounded; 3], b: &[Bounded; 3], bi: &Binomials) -> Result<Bounded> {
+    let ([ax, ay, az], [bx, by, bz]) = (a, b);
+    ax.mul(bx, bi)?
+        .add(&ay.mul(by, bi)?, bi)?
+        .add(&az.mul(bz, bi)?, bi)
+}
+
+/// Whether every arc of the patch `x`, homogeneous and of degree 2 in v, is proved to have ends
+/// more than `tol` apart and its middle control point between them along the line that joins
+/// them ([`certify_conic_arcs`]). With `P_j = A_j / w_j` the arc's control points, all weights
+/// positive, `(P_1 - P_0) . (P_2 - P_0)`, `(P_2 - P_1) . (P_2 - P_0)` and
+/// `(P_2 - P_0)^2 - tol^2` have the signs of polynomials in u.
+fn arcs_stay_between_their_ends(
+    k: &Kernel,
+    x: &[Bounded; 4],
+    tol: f64,
+    bi: &Binomials,
+) -> Result<bool> {
+    let [px, py, pz, pw] = x;
+    let point = |j: usize| -> Result<[Bounded; 4]> {
+        Ok([
+            arc_coefficient(px, j)?,
+            arc_coefficient(py, j)?,
+            arc_coefficient(pz, j)?,
+            arc_coefficient(pw, j)?,
+        ])
+    };
+    let (first, middle, last) = (point(0)?, point(1)?, point(2)?);
+    let chord = homogeneous_step(&last, &first, bi)?;
+    let out = dot_product(&homogeneous_step(&middle, &first, bi)?, &chord, bi)?;
+    let back = dot_product(&homogeneous_step(&last, &middle, bi)?, &chord, bi)?;
+    let ([_, _, _, w0], [_, _, _, w2]) = (&first, &last);
+    let gap = w0.mul(w2, bi)?.scale(tol);
+    let apart = dot_product(&chord, &chord, bi)?.sub(&gap.mul(&gap, bi)?, bi)?;
+    keeps_a_sign(k, vec![out, back, apart], Some(1.0))
+}
+
+/// Whether every line across the arcs of `net` ([`certify_conic_arcs`]), at each parameter along
+/// them and not only at those of the net's own lines, is proved not to turn back as test #5
+/// reads a line ([`turns_back`]): no step of its control polygon turns by 170 degrees from the
+/// one before, nor, where the surface is `closed` along the sweep, the first from the last. The
+/// arcs run along v, or along u when `transpose`. `Q_i(v)` being the control points of that line,
+/// each step `Q_(i+1) - Q_i` is a polynomial in v over the positive weights of its two ends
+/// ([`homogeneous_step`]).
+fn sweep_lines_move_on(
+    k: &Kernel,
+    net: &ControlPointNet,
+    transpose: bool,
+    closed: bool,
+    bi: &Binomials,
+) -> Result<bool> {
+    let (arcs, next, along) = if transpose {
+        (net.v_count, 1, net.v_count)
+    } else {
+        (net.u_count, net.v_count, 1)
+    };
+    let missing = || invalid("a control point missing");
+    // arc `i`, homogeneous, about `origin`
+    let arc = |i: usize, origin: Point3| -> Result<[Bounded; 4]> {
+        let mut c = [const { Vec::new() }; 4];
+        let mut size = 0.0_f64;
+        let mut heaviest = 0.0_f64;
+        for j in 0..3 {
+            let at = i * next + j * along;
+            let &p = net.points.get(at).ok_or_else(missing)?;
+            // a net without weights is not rational
+            let w = if net.weights.is_empty() {
+                1.0
+            } else {
+                *net.weights.get(at).ok_or_else(missing)?
+            };
+            let d = p - origin;
+            for (c, x) in c.iter_mut().zip([d.x * w, d.y * w, d.z * w, w]) {
+                c.push(x);
+            }
+            for x in [p.x, p.y, p.z, origin.x, origin.y, origin.z] {
+                size = size.max(x.abs());
+            }
+            heaviest = heaviest.max(w.abs());
+        }
+        // the point's division by its weight, the difference and the product by the weight
+        let err = gamma(8) * size * heaviest;
+        let [x, y, z, w] = c;
+        let bounded = |c: Vec<f64>, err: f64| -> Result<Bounded> {
+            Ok(Bounded {
+                f: Bernstein2::new(0, 2, c)?,
+                err,
+            })
+        };
+        Ok([
+            bounded(x, err)?,
+            bounded(y, err)?,
+            bounded(z, err)?,
+            bounded(w, 0.0)?,
+        ])
+    };
+    let moves_on = |a: usize, b: usize, c: usize, d: usize| -> Result<bool> {
+        let &origin = net.points.get(b * next + along).ok_or_else(missing)?;
+        let before = homogeneous_step(&arc(b, origin)?, &arc(a, origin)?, bi)?;
+        let after = homogeneous_step(&arc(d, origin)?, &arc(c, origin)?, bi)?;
+        stays_below_a_turn_back(k, &before, &after, bi)
+    };
+    for i in 2..arcs {
+        if !moves_on(i - 2, i - 1, i - 1, i)? {
+            return Ok(false);
+        }
+    }
+    // of two arcs the last step is the first
+    Ok(!closed || (arcs > 2 && moves_on(arcs - 2, arcs - 1, 0, 1)?))
+}
+
+/// Whether the steps `a` and `b`, polynomials in v, are proved to be less than 170 degrees apart
+/// all along v: each part of it, halved as needed, has them less than a quarter turn apart,
+/// `a . b > 0`, or neither level nor opposed within 10 degrees,
+/// `(a . b)^2 < cos^2(170 degrees) a^2 b^2`.
+fn stays_below_a_turn_back(
+    k: &Kernel,
+    a: &[Bounded; 3],
+    b: &[Bounded; 3],
+    bi: &Binomials,
+) -> Result<bool> {
+    // the most halvings
+    const MAX_CUTS: usize = 1024;
+    let cos = det::cos(170.0_f64.to_radians());
+    let dot = dot_product(a, b, bi)?;
+    let lengths = dot_product(a, a, bi)?.mul(&dot_product(b, b, bi)?, bi)?;
+    let aside = lengths.scale(cos * cos).sub(&dot.mul(&dot, bi)?, bi)?;
+    let mut stack = vec![(dot, aside)];
+    let mut cuts = 0;
+    while let Some((dot, aside)) = stack.pop() {
+        k.check_cancelled(OP)?;
+        if !dot.is_finite() || !aside.is_finite() {
+            return Ok(false);
+        }
+        if dot.f.min_coefficient() > dot.err || aside.f.min_coefficient() > aside.err {
+            continue;
+        }
+        // no half clears a bound where neither polynomial does
+        let clears = |p: &Bounded| p.f.eval(0.5, 0.5) > p.err;
+        cuts += 1;
+        if cuts > MAX_CUTS || !(clears(&dot) || clears(&aside)) {
+            return Ok(false);
+        }
+        let ((d0, d1), (a0, a1)) = (dot.halves(false), aside.halves(false));
+        stack.extend([(d0, a0), (d1, a1)]);
+    }
+    Ok(true)
+}
+
+/// The coefficient `j` in v of `c`, a polynomial in u.
+fn arc_coefficient(c: &Bounded, j: usize) -> Result<Bounded> {
+    let (du, dv) = c.f.degrees();
+    let all = c.f.coefficients();
+    let line = (0..=du).filter_map(|i| all.get(i * (dv + 1) + j).copied());
+    Ok(Bounded {
+        f: Bernstein2::new(du, 0, line.collect())?,
+        err: c.err,
+    })
+}
+
+/// `det[A_0, A_1, A_2, X_u]` of the patch `x`, homogeneous and of degree 2 in v, `A_j(u)` its
+/// coefficients in v ([`certify_conic_arcs`]).
+fn arcs_against_their_motion(x: &[Bounded; 4], bi: &Binomials) -> Result<Bounded> {
+    let minor = |a: &Bounded, b: &Bounded, c: &Bounded, d: &Bounded| -> Result<Bounded> {
+        a.mul(d, bi)?.sub(&b.mul(c, bi)?, bi)
+    };
+    let mut sum: Option<Bounded> = None;
+    // expanded along `X_u`: the coordinate left out, the others in order, the sign
+    for (out, [p, q, r], s) in [
+        (0, [1, 2, 3], -1.0),
+        (1, [0, 2, 3], 1.0),
+        (2, [0, 1, 3], -1.0),
+        (3, [0, 1, 2], 1.0),
+    ] {
+        let (Some(xp), Some(xq), Some(xr), Some(xo)) = (x.get(p), x.get(q), x.get(r), x.get(out))
+        else {
+            return Err(invalid("a homogeneous coordinate missing"));
+        };
+        let [p0, p1, p2] = [
+            arc_coefficient(xp, 0)?,
+            arc_coefficient(xp, 1)?,
+            arc_coefficient(xp, 2)?,
+        ];
+        let [q0, q1, q2] = [
+            arc_coefficient(xq, 0)?,
+            arc_coefficient(xq, 1)?,
+            arc_coefficient(xq, 2)?,
+        ];
+        let [r0, r1, r2] = [
+            arc_coefficient(xr, 0)?,
+            arc_coefficient(xr, 1)?,
+            arc_coefficient(xr, 2)?,
+        ];
+        let arc = p0
+            .mul(&minor(&q1, &q2, &r1, &r2)?, bi)?
+            .sub(&p1.mul(&minor(&q0, &q2, &r0, &r2)?, bi)?, bi)?
+            .add(&p2.mul(&minor(&q0, &q1, &r0, &r1)?, bi)?, bi)?;
+        let term = arc.mul(&xo.deriv_u(), bi)?.scale(s);
+        sum = Some(match sum {
+            Some(sum) => sum.add(&term, bi)?,
+            None => term,
+        });
+    }
+    sum.ok_or_else(|| invalid("a determinant without terms"))
 }
 
 /// Knot insertion preserves the surface and its parameterization. A high-degree
@@ -4699,6 +5142,301 @@ mod tests {
             .unwrap());
             assert_eq!(certify_monotone_net(&part, &net).unwrap(), valid);
         }
+    }
+    /// Half a turn, about the Z axis at `ring` from it, of an arc of 176 degrees of a circle of
+    /// radius `tube` that faces the axis: rows the arcs, or columns when `transpose`. `back`
+    /// puts the middle control point of the first arc back on the line of the other two.
+    fn half_ring_of_arcs(ring: f64, tube: f64, transpose: bool, back: bool) -> Surface {
+        let half: f64 = 88.0_f64.to_radians();
+        // the arc in the plane of the axis: distance from it, height, weight
+        let (c, s) = (det::cos(half), det::sin(half));
+        let arc = [
+            [ring - tube * c, -tube * s, 1.0],
+            [ring - tube / c, 0.0, c],
+            [ring - tube * c, tube * s, 1.0],
+        ];
+        let w = 0.5_f64.sqrt();
+        let turn = [
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, w],
+            [0.0, 1.0, 1.0],
+            [-1.0, 1.0, w],
+            [-1.0, 0.0, 1.0],
+        ];
+        let point = |i: usize, j: usize| {
+            let ([x, y, wi], [mut rho, mut z, wj]) = (turn[i], arc[j]);
+            if back && i == 0 && j == 1 {
+                (rho, z) = (arc[0][0], 3.0 * tube);
+            }
+            let w = wi * wj;
+            CPoint::new(rho * x * w, rho * y * w, z * w, w)
+        };
+        let turns = vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+        let arcs = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let (rows, cols, ku, kv) = if transpose {
+            (3, 5, arcs, turns)
+        } else {
+            (5, 3, turns, arcs)
+        };
+        let net = (0..rows)
+            .map(|i| {
+                (0..cols)
+                    .map(|j| if transpose { point(j, i) } else { point(i, j) })
+                    .collect()
+            })
+            .collect();
+        let nurb = NlSurface::new(net, 2, 2, ku, kv).unwrap();
+        Surface::from(BSplineSurface::from_nurb(nurb, true))
+    }
+
+    /// An arc of nearly half a turn is no fold, although the two steps of its three control
+    /// points turn back by more than 170 degrees: the round of a ball between two faces that
+    /// nearly meet at a knife edge is made of such arcs. A tube of them round a bend wider than
+    /// itself does not fold. Round a bend tighter than the tube the arcs cross one another, and
+    /// an arc whose control points run back along one line runs back along itself: both fold.
+    #[test]
+    fn arcs_of_nearly_half_a_turn_fold_only_where_they_cross() {
+        let k = Kernel::default();
+        for transpose in [false, true] {
+            for (ring, back, folds) in [
+                (3.0, false, false),
+                (1.05, false, false),
+                (0.95, false, true),
+                (0.5, false, true),
+                (3.0, true, true),
+            ] {
+                let s = half_ring_of_arcs(ring, 1.0, transpose, back);
+                assert_eq!(
+                    fails_net_fold_test(&k, &s).unwrap(),
+                    folds,
+                    "ring {ring}, transpose {transpose}, back {back}"
+                );
+            }
+        }
+    }
+
+    /// A hairpin whose middle control point stands level with one of its ends leaves that end
+    /// square to the line that joins them, so it does not move ahead along that line all the way,
+    /// as an arc of a circle of less than half a turn does: it is a fold however it is turned in
+    /// space. With the middle midway between the ends it moves ahead all the way.
+    #[test]
+    fn a_hairpin_with_its_middle_level_with_an_end_folds() {
+        let k = Kernel::default();
+        for turned in [0.0_f64, 0.3, 1.1, 2.7] {
+            let (c, s) = (det::cos(turned), det::sin(turned));
+            for (level, folds) in [(0.0, true), (1.0, true), (0.5, false)] {
+                let row = |[x, z]: [f64; 2]| {
+                    [0.0, 10.0]
+                        .map(|y| CPoint::new(c * x - s * z, y, s * x + c * z, 1.0))
+                        .to_vec()
+                };
+                let net = [[0.0, 0.0], [10.0, level], [0.0, 1.0]].map(row).to_vec();
+                let line = vec![0.0, 0.0, 1.0, 1.0];
+                let nurb = NlSurface::new(net, 2, 1, BEZ2.to_vec(), line).unwrap();
+                let s = Surface::from(BSplineSurface::from_nurb(nurb, true));
+                assert_eq!(
+                    fails_net_fold_test(&k, &s).unwrap(),
+                    folds,
+                    "level {level}, turned {turned}"
+                );
+            }
+        }
+    }
+
+    /// Arcs of 176 degrees that slide within their own plane lie over one another, whether the
+    /// slide is straight or stops halfway; arcs that move out of their plane and come back at a
+    /// knot do too. Arcs that slide out and back while they creep ahead by a thousandth of the
+    /// slide are a pleat, sharp at a knot or smooth. Arcs that move ahead all the way are no fold.
+    #[test]
+    fn arcs_of_nearly_half_a_turn_that_slide_in_their_plane_or_come_back_fold() {
+        let half: f64 = 88.0_f64.to_radians();
+        let (c, s) = (det::cos(half), det::sin(half));
+        let arc = [[-c, s, 1.0], [-1.0 / c, 0.0, c], [-c, -s, 1.0]];
+        let surface = |degree: usize, knots: Vec<f64>, moves: &[[f64; 2]], transpose: bool| {
+            // each arc moved within its plane, and out of it
+            let point = |[within, out]: [f64; 2], [x, y, w]: [f64; 3]| {
+                CPoint::new(x * w, (y + within) * w, out * w, w)
+            };
+            let arcs = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            let nurb = if transpose {
+                let net = arc
+                    .iter()
+                    .map(|&a| moves.iter().map(|&m| point(m, a)).collect())
+                    .collect();
+                NlSurface::new(net, 2, degree, arcs, knots)
+            } else {
+                let net = moves
+                    .iter()
+                    .map(|&m| arc.iter().map(|&a| point(m, a)).collect())
+                    .collect();
+                NlSurface::new(net, degree, 2, knots, arcs)
+            };
+            Surface::from(BSplineSurface::from_nurb(nurb.unwrap(), true))
+        };
+        let line = || vec![0.0, 0.0, 1.0, 1.0];
+        let bent = || vec![0.0, 0.0, 0.5, 1.0, 1.0];
+        let k = Kernel::default();
+        for transpose in [false, true] {
+            for (what, folds, s) in [
+                (
+                    "slides",
+                    true,
+                    surface(1, line(), &[[0.0, 0.0], [1.0, 0.0]], transpose),
+                ),
+                (
+                    "slides, degree 2",
+                    true,
+                    surface(
+                        2,
+                        BEZ2.to_vec(),
+                        &[[0.0, 0.0], [0.5, 0.0], [1.0, 0.0]],
+                        transpose,
+                    ),
+                ),
+                (
+                    "slides after a knot",
+                    true,
+                    surface(1, bent(), &[[0.0, 0.0], [0.0, 1.0], [1.0, 1.0]], transpose),
+                ),
+                (
+                    "comes back at a knot",
+                    true,
+                    surface(1, bent(), &[[0.0, 0.0], [0.0, 1.0], [0.5, 0.0]], transpose),
+                ),
+                (
+                    "a pleat",
+                    true,
+                    surface(
+                        1,
+                        bent(),
+                        &[[0.0, 0.0], [1.0, 1e-3], [0.0, 2e-3]],
+                        transpose,
+                    ),
+                ),
+                (
+                    "a smooth pleat",
+                    true,
+                    surface(
+                        2,
+                        BEZ2.to_vec(),
+                        &[[0.0, 0.0], [1.0, 1e-3], [0.0, 2e-3]],
+                        transpose,
+                    ),
+                ),
+                (
+                    "moves ahead",
+                    false,
+                    surface(1, bent(), &[[0.0, 0.0], [0.0, 1.0], [0.5, 1.5]], transpose),
+                ),
+            ] {
+                assert_eq!(
+                    fails_net_fold_test(&k, &s).unwrap(),
+                    folds,
+                    "{what}, transpose {transpose}"
+                );
+            }
+        }
+    }
+
+    /// An arc that runs out and back to where it began, within tolerance, lies on itself however
+    /// it moves ahead, and one that runs out past its start and back, or level with it, lies
+    /// alongside itself. With its ends apart and its middle control point between them it is no
+    /// fold.
+    #[test]
+    fn an_arc_that_turns_past_its_ends_is_a_fold() {
+        let line = [0.0, 0.0, 1.0, 1.0];
+        for (end, middle, folds) in [
+            ([0.0, 1e-9], 0.0, true),
+            ([-1.0, 0.1], 0.0, true),
+            ([0.0, 0.02], 0.0, true),
+            ([0.0, 0.02], 0.01, false),
+        ] {
+            let arc = |z: f64| [[0.0, 0.0, z], [1.0, middle, z], [end[0], end[1], z]];
+            let along_v = [arc(0.0), arc(1.0)].concat();
+            let along_u: Vec<_> = arc(0.0)
+                .into_iter()
+                .zip(arc(1.0))
+                .flat_map(<[_; 2]>::from)
+                .collect();
+            for s in [
+                bspline(1, 2, &line, &BEZ2, &along_v),
+                bspline(2, 1, &BEZ2, &line, &along_u),
+            ] {
+                assert_eq!(
+                    fails_net_fold_test(&Kernel::default(), &s).unwrap(),
+                    folds,
+                    "ends at {end:?}"
+                );
+            }
+        }
+    }
+
+    /// Between the arcs and the lines of a net that all read well the surface may still double
+    /// back: an arc halfway that runs far out past its ends, and a line halfway along the arcs
+    /// that turns back on itself.
+    #[test]
+    fn a_fold_between_the_arcs_or_lines_of_a_net_is_a_fold() {
+        const LINE: [f64; 4] = [0.0, 0.0, 1.0, 1.0];
+        const BENT: [f64; 6] = [0.0, 0.0, 1.0, 2.0, 3.0, 3.0];
+        let hairpin = [
+            [[0.0, -5.0, 0.0], [100.0, 4.5, 0.0], [0.0, 5.0, 0.0]],
+            [
+                [0.008_744, 5.009_992, 10.0],
+                [-99.991_978, 4.683_526, 10.0],
+                [-0.008_744, -5.009_992, 10.0],
+            ],
+        ];
+        let pleat = [
+            [[0.0, -0.5, 0.0], [10.0, 0.0, 0.0], [0.0, 0.5, 0.0]],
+            [
+                [0.017_431, -0.300_761, 1e-4],
+                [9.982_569, 0.199_239, 1e-4],
+                [0.017_431, 0.699_239, 1e-4],
+            ],
+            [
+                [0.034_862, -0.5, 2e-4],
+                [9.965_138, 0.0, 2e-4],
+                [0.034_862, 0.5, 2e-4],
+            ],
+            // aside from the others, so that no plane has the whole surface over it
+            [
+                [-9.965_138, -0.5, 10.0],
+                [-0.034_862, 0.0, 10.0],
+                [-9.965_138, 0.5, 10.0],
+            ],
+        ];
+        for (what, arcs, knots) in [
+            ("hairpin", &hairpin[..], &LINE[..]),
+            ("pleat", &pleat[..], &BENT[..]),
+        ] {
+            let along_v = arcs.concat();
+            let along_u: Vec<_> = (0..3)
+                .flat_map(|j| arcs.iter().map(move |a| a[j]))
+                .collect();
+            for s in [
+                bspline(1, 2, knots, &BEZ2, &along_v),
+                bspline(2, 1, &BEZ2, knots, &along_u),
+            ] {
+                assert!(
+                    fails_net_fold_test(&Kernel::default(), &s).unwrap(),
+                    "{what}, degrees {:?}",
+                    [SurfParamType::U, SurfParamType::V]
+                        .map(|d| b_spline_part(&s).unwrap().degree(d))
+                );
+            }
+        }
+    }
+
+    /// The arcs of a surface speak for themselves only: a net that doubles back along the other
+    /// direction is a fold still.
+    #[test]
+    fn a_net_that_doubles_back_across_its_conic_arcs_is_a_fold() {
+        let mut points = Vec::new();
+        for x in [0.0, 2.0, -1.0, 1.0] {
+            points.extend([[x, 0.0, 0.0], [x, 1.0, 1.0], [x, 2.0, 0.0]]);
+        }
+        let s = bspline(3, 2, &BEZ3, &BEZ2, &points);
+        assert!(fails_net_fold_test(&Kernel::default(), &s).unwrap());
     }
 
     #[test]

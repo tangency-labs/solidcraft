@@ -338,6 +338,51 @@ fn stations_of_own_end(
         .max_by(|a, b| covered(a).total_cmp(&covered(b)))
 }
 
+/// The stations of an open edge's round up to where their feet (`user_doubles[0]`) turn back past
+/// an end of `own`, the part of the edge's curve this solver rounds; `None` where all run on, or
+/// where the first and the last station on `own` stand at one place, so that they run no way.
+///
+/// Far past an edge's end the ball can come round so that its foot on the edge's extension runs
+/// back the way it came. The round is described over that foot's place, one section at each, so
+/// the stations past the turn are not on it: sorted by their place they interleave with the ones
+/// before it, and the sections between them do not solve. Over `own` nothing is left out.
+fn stations_running_on(own: &Extent1d, points: &[TsectPnt]) -> Option<Vec<TsectPnt>> {
+    let foot = |p: &TsectPnt| p.user_doubles.first().copied().unwrap_or(f64::NAN);
+    let mut ordered = points.to_vec();
+    ordered.sort_by(|a, b| a.curve_parameter.total_cmp(&b.curve_parameter));
+    let on_own = |p: &TsectPnt| own.contains_value(foot(p), 0.0);
+    let (first, last) = (
+        ordered.iter().position(on_own)?,
+        ordered.iter().rposition(on_own)?,
+    );
+    // (which way the feet run along the trace: a round with one station on its edge has none)
+    let way = foot(ordered.get(last)?) - foot(ordered.get(first)?);
+    if !(way != 0.0 && way.is_finite()) {
+        return None;
+    }
+    // (two stations nearer than this are one, as the section build merges them)
+    let same = 1.0e-9 * own.length().max(1.0);
+    let runs_on = |a: usize, b: usize| {
+        let step = ordered
+            .get(a)
+            .zip(ordered.get(b))
+            .map(|(p, q)| foot(q) - foot(p));
+        step.is_some_and(|step| step * way.signum() >= -same)
+    };
+    let mut lo = first;
+    while lo > 0 && runs_on(lo - 1, lo) {
+        lo -= 1;
+    }
+    let mut hi = last;
+    while hi + 1 < ordered.len() && runs_on(hi, hi + 1) {
+        hi += 1;
+    }
+    if lo == 0 && hi + 1 == ordered.len() {
+        return None;
+    }
+    ordered.get(lo..=hi).map(<[TsectPnt]>::to_vec)
+}
+
 /// Upstream `if (status != SM_SUCCESS) return SM_ERR;` after loading the equations: any
 /// failure becomes `SM_ERR`, as [`SolverFailure::JacobianNotLoaded`] caused by the
 /// failure; [`SolidError::Unported`] and [`SolidError::InvalidInput`] (an input upstream
@@ -2920,7 +2965,7 @@ impl VariableRadiusFs {
         };
 
         let curve: Curve = match &self.curve_based.extended {
-            Some(e) => Curve::from(e.clone()),
+            Some(e) => e.clone(),
             None => self
                 .curve_based
                 .original
@@ -4100,6 +4145,27 @@ pub fn law_in_parameter(lb: &LawBall) -> Result<Option<BSplineCurve>> {
     }))
 }
 
+/// The t a round of the radius `law` is needed over: its edge's own, run on past each end by the
+/// ball's diameter there along the `leader`. The end faces cut the round within that reach
+/// (a face that leans further is met by the round's own extension, or the fillet is refused).
+/// `None` where the leader does not move at an end.
+fn needed_past_the_ends(
+    leader: &BSplineCurve,
+    law: &BSplineCurve,
+    own: &Extent1d,
+) -> Option<Extent1d> {
+    let reach = |t: f64| {
+        let speed = leader.evaluate(t, 1, false, false).ok()?.get(1)?.length();
+        let radius = law.evaluate_point(t).ok()?.x;
+        let reach = 2.0 * radius / speed;
+        (reach.is_finite() && reach >= 0.0).then_some(reach)
+    };
+    Some(Extent1d::from_min_max(
+        own.min() - reach(own.min())?,
+        own.max() + reach(own.max())?,
+    ))
+}
+
 const OP_LAW: &str = "blend::fillet_standard_solver::p2::law_in_parameter";
 
 impl CircularCrossSectionFsg {
@@ -4232,6 +4298,14 @@ impl CircularCrossSectionFsg {
                     None
                 };
                 let points = own_end.as_deref().unwrap_or(points);
+                // (on an edge whose extension comes round to its other end a foot can be read at
+                // either of two places, so feet that turn back are no turn of the ball)
+                let onward = if unwrapped.is_none() && !lb.law.comes_round {
+                    stations_running_on(&lb.interval, points)
+                } else {
+                    None
+                };
+                let points = onward.as_deref().unwrap_or(points);
                 // The edge's curve cut to where the stations are: an unbounded line is held as a
                 // NURB a million times the part's size, whose control points round at about
                 // 1e-9 mm, and every move of the round's frame (its recertificate is taken in its
@@ -4500,6 +4574,10 @@ impl CircularCrossSectionFsg {
                 law,
                 points: kept,
                 range: *range,
+                needed: ball
+                    .law
+                    .as_ref()
+                    .and_then(|b| needed_past_the_ends(leader, law, &b.interval)),
             });
         let first = gn.build_given_ball(
             k,
@@ -5370,6 +5448,69 @@ pub struct SurfaceSurfaceStart {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
+
+    /// The feet of the stations [`stations_running_on`] keeps of a trace with its feet at `feet`,
+    /// over an edge from 0 to 2.
+    fn feet_kept(feet: &[f64]) -> Option<Vec<f64>> {
+        let points: Vec<TsectPnt> = (0_u32..)
+            .zip(feet)
+            .map(|(i, &foot)| {
+                let mut p = TsectPnt::new();
+                p.curve_parameter = f64::from(i);
+                p.user_doubles[0] = foot;
+                p
+            })
+            .collect();
+        let kept = stations_running_on(&Extent1d::from_min_max(0.0, 2.0), &points)?;
+        Some(kept.iter().map(|p| p.user_doubles[0]).collect())
+    }
+
+    /// A round's stations end where its trace turns back past an end of the edge, whichever way
+    /// the trace runs; a trace that runs on throughout is kept as it is.
+    #[test]
+    fn stations_end_where_the_trace_turns_back_past_the_edge() {
+        assert_eq!(feet_kept(&[-1.0, 0.0, 1.0, 2.0, 3.0]), None);
+        assert_eq!(feet_kept(&[3.0, 2.0, 1.0, 0.0, -1.0]), None);
+        assert_eq!(
+            feet_kept(&[-1.0, -1.5, 0.0, 1.0, 2.0, 3.0, 2.5]),
+            Some(vec![-1.5, 0.0, 1.0, 2.0, 3.0])
+        );
+        assert_eq!(
+            feet_kept(&[2.5, 3.0, 2.0, 1.0, 0.0, -1.5, -1.0]),
+            Some(vec![3.0, 2.0, 1.0, 0.0, -1.5])
+        );
+        // no way to run along: one station on the edge, or none
+        assert_eq!(feet_kept(&[-1.0, 1.0, 3.0]), None);
+        assert_eq!(feet_kept(&[3.0, 4.0, 3.5]), None);
+    }
+
+    /// A round is needed past each end of its edge by its ball's diameter there, in the
+    /// parameter of the leader the ball runs along.
+    #[test]
+    fn a_round_is_needed_a_diameter_past_its_edge() {
+        let line = |a, b| BSplineCurve::create_line_segment(3, a, b).unwrap();
+        // ten long over [0, 1], and radii from 1 to 0.5
+        let leader = line(Point3::new(0.0, 0.0, 0.0), Point3::new(10.0, 0.0, 0.0));
+        let law = line(Point3::new(1.0, 0.0, 0.0), Point3::new(0.5, 0.0, 0.0));
+        let own = Extent1d::from_min_max(0.0, 1.0);
+        let needed = needed_past_the_ends(&leader, &law, &own).unwrap();
+        assert!((needed.min() + 0.2).abs() < 1.0e-12, "{needed:?}");
+        assert!((needed.max() - 1.1).abs() < 1.0e-12, "{needed:?}");
+        let still = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 1,
+            control_points: &[Point3::new(1.0, 0.0, 0.0); 2],
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[2, 2],
+            knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        assert!(needed_past_the_ends(&still, &law, &own).is_none());
+    }
 
     /// A G^n section certificate that spent its work budget is not flattened to `SM_ERR`.
     #[test]

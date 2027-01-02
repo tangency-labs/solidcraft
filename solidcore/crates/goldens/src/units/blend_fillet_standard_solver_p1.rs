@@ -839,7 +839,11 @@ fn rust_record_seen(
                     },
                 }
             }
-            dump_curve(&mut o, fs.extended.as_ref());
+            let extended = fs.extended.as_ref().and_then(|c| match c.kind() {
+                CurveKind::BSpline(b) => Some(b),
+                _ => None,
+            });
+            dump_curve(&mut o, extended);
             o.push(f64::from(fs.solver_type() as i32));
             dump_types(
                 &mut o,
