@@ -191,7 +191,7 @@ All are normal commands with input and output schemas (optional fields use
 | `generator.insert` | `{generator, code}` or `{generator, parameters, configuration?}`, plus `placement?` (the `component.insert_design` placement keys) | `{component, occurrence, code, configuration, parameters, provenance}`. One undo step. A refusal is an error and leaves the design unchanged |
 | `generator.template` | `{template, code?, parameters?}` | `{parameters}` or `{code}` |
 | `generator.check` | `{generator}` | `{passed, results: [{code, ok, problems}]}` from the package's declared `[[example]]` codes: each parses, round-trips, inserts into a scratch design and its measurements match `[[example]] volume_mm3 / bbox_mm / faces` |
-| `component.set_link_parameters` | `{component, parameters}` (an object; `null` clears) | `{component, parameters, updated}`; replaces the link's parameters and rebuilds within limits; one undo step. All placements of the component follow |
+| `component.set_link_parameters` | `{component, parameters}` (an object; `null` clears) | `{component, parameters, updated}`; replaces the link's parameters and rebuilds within limits; one undo step; refused while the design's file has changes that Update Links has not read yet. All placements of the component follow |
 
 Measurement for a `generator.check` or a harness: `measure {body, summary: true}` or
 `document.inspect {bodies: true, timeline: "summary"}` on the inserted component, and

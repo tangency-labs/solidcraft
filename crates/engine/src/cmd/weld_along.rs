@@ -1086,7 +1086,16 @@ fn other_way(
     } else {
         WeldSettings { side: if settings.side == "other" { "arrow" } else { "other" }.into(), ..settings.clone() }
     };
-    let symbol = if *symbol == settings.symbol().ok() { turned.symbol().ok() } else { symbol.clone() };
+    let symbol = if super::weld::is_built(settings, symbol.as_ref()) {
+        let mut mark = turned.symbol().ok();
+        if let (Some(mark), Some(old)) = (mark.as_mut(), symbol.as_ref()) {
+            let [arrow, other] = old.groove_depths();
+            mark.keep_groove_depths([other, arrow]);
+        }
+        mark
+    } else {
+        symbol.clone()
+    };
     Some((turned, symbol))
 }
 
@@ -1230,7 +1239,8 @@ fn laid(
     replace: Option<u64>,
 ) -> Result<Value> {
     let before: Arc<Document> = s.doc.clone();
-    let made = super::weld::create_parsed(s, settings, symbol, replace, &[]);
+    let given = symbol.is_some();
+    let made = super::weld::create_parsed_with(s, settings, symbol, given, replace, &[]);
     s.refresh_render(&before);
     made
 }

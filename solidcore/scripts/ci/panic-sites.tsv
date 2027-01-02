@@ -679,6 +679,7 @@ crates/solidcore-kernel/src/intersect/adv_surface_intersector.rs	AdvSurfaceInter
 crates/solidcore-kernel/src/intersect/adv_surface_intersector.rs	AdvSurfaceIntersector::local_solve	copy_from_slice	2	proven	copy_from_slice(&[a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y])	destination prefix and source array have identical literal lengths in fixed MAX_PARAMS = 10 storage
 crates/solidcore-kernel/src/intersect/adv_surface_intersector.rs	AdvSurfaceIntersector::local_solve	copy_from_slice	3	proven	copy_from_slice(&[mn.x, mn.y, mn.z, mx.x, mx.y, mx.z])	destination prefix and source array have identical literal lengths in fixed MAX_PARAMS = 10 storage
 crates/solidcore-kernel/src/intersect/adv_surface_intersector.rs	AdvSurfaceIntersector::local_solve	copy_from_slice	4	proven	copy_from_slice(&[a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y])	destination prefix and source array have identical literal lengths in fixed MAX_PARAMS = 10 storage
+crates/solidcore-kernel/src/intersect/adv_surface_intersector.rs	InteriorCurves::remove::cut	Vec::drain	1	proven	drain(from..to)	to is at most list.len() by the min just above, and it runs only where from < to.
 crates/solidcore-kernel/src/intersect/adv_surface_intersector/tangent_contacts.rs	tp_solve4	split_at	1	proven	split_at_mut(k + 1)	k in 0..4, so k + 1 <= length of four-row array
 crates/solidcore-kernel/src/intersect/adv_surface_intersector/tangent_contacts.rs	tp_solve4	swap	1	proven	swap(k, i_piv)	k and i_piv in 0..4 on fixed four-element arrays
 crates/solidcore-kernel/src/intersect/adv_surface_intersector/tangent_contacts.rs	tp_solve4	swap	2	proven	swap(k, i_piv)	k and i_piv in 0..4 on fixed four-element arrays
@@ -992,6 +993,8 @@ crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	seam_
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	walls_closing_at_apexes	int-rem	1	proven	(i + count - 1) % count	inside for i in 0..count, so count > 0
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	walls_closing_at_apexes	int-rem	2	proven	(i + 1) % count	inside for i in 0..count, so count > 0
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	with_tangent_planes	int-rem	1	proven	(i + count - 1) % count	inside for i in 0..count, so count > 0
+crates/solidcore-kernel/src/prism/near_boxes.rs	BoxTree::new	chunks	1	proven	chunks_mut(strip)	strip is FAN (8) times a count plus one, so the chunk size is at least 8.
+crates/solidcore-kernel/src/prism/near_boxes.rs	BoxTree::new	chunks	2	proven	chunks(FAN)	FAN is the constant 8, so the chunk size is never zero.
 crates/solidcore-kernel/src/prism/profile.rs	distance_to_segment	f64::clamp	1	proven	clamp(0.0, 1.0)	constant bounds, min <= max
 crates/solidcore-kernel/src/primitive/primitive_creation/p3/sweeps.rs	split_curves_on_axis	with_capacity	1	proven	Vec::with_capacity(middle.len() + 1)	middle.len() + 1 <= at.len() + 1, an in-memory Vec length
 crates/solidcore-kernel/src/query/api_queries.rs	edge_piece_points	windows	1	proven	windows(2)	constant non-zero size

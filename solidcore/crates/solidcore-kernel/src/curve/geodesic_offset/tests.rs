@@ -599,6 +599,238 @@ fn a_geodesic_from_a_point_is_the_helix_and_stops_at_the_box() {
     assert!(end.distance(Vec3::new(5.0, 0.0, 10.0)) <= 1e-6, "{end:?}");
 }
 
+/// Round the cylinder of radius 5 from ten degrees before its seam, ten past it, and on it: the
+/// geodesic along its circle, 20 long (4 radians), meets the seam and, a period on, the lines
+/// between its quarters. A step that starts on one of them reads the quarter it runs into, so the
+/// steps' doubling settles; reading the one behind, it is first order there and does not.
+#[test]
+fn a_geodesic_along_a_circle_settles_past_the_seam_and_the_quarters_beyond_it() {
+    let mut k = Kernel::default();
+    let (s, dom) = wall(&mut k);
+    for (from, way) in [(350.0, 1.0), (10.0, -1.0), (0.0, 1.0), (0.0, -1.0)] {
+        let from = f64::to_radians(from);
+        let at = |th: f64| Vec3::new(5.0 * det::cos(th), 5.0 * det::sin(th), 5.0);
+        let along = Vec3::new(-det::sin(from), det::cos(from), 0.0) * way;
+        let g = geodesic_from(&k, &s, &dom, at(from), along, 20.0, 1e-6)
+            .unwrap_or_else(|e| panic!("{from} {way}: {e:?}"));
+        assert!(g.worst <= 1e-6, "{from} {way}: {}", g.worst);
+        for i in 0..=32 {
+            let long = 20.0 * f64::from(i) / 32.0;
+            let p = g.curve.evaluate_point(&k, long).unwrap();
+            let want = at(from + way * long / 5.0);
+            assert!(p.distance(want) <= 2e-6, "{from} {way} {long}: {p:?}");
+        }
+    }
+}
+
+/// Along the circles of a cylinder, `past` over its seam or short of it, either way, at 1/100, 1 and
+/// 100 times its size: the ends lie on the circle where the length says. 2.6e-5
+/// past the seam is nearer than the box's tolerance (1e-4), where the end was read on the seam: that
+/// far off, at every step count.
+#[test]
+fn a_geodesic_ends_past_the_seam_however_little() {
+    use crate::geom::axis2_placement::Axis2Placement;
+    let k = Kernel::default();
+    for r in [0.1, 10.0, 1000.0] {
+        // (a start is dropped on the surface to a billionth of its size)
+        let near = 2e-7_f64.max(1e-9 * r);
+        let frame = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+        let cone = crate::surface::cone::Cone::create_canonical(&k, &frame, r, r, r, false, false)
+            .unwrap();
+        let s = Surface::from(cone);
+        let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+        let at = |x: f64| Vec3::new(r * det::cos(x / r), r * det::sin(x / r), 0.5 * r);
+        let long = 0.7 * r;
+        for past in [2.6e-5, 1e-6, 9e-5, 1.1e-4, -2.6e-5] {
+            for way in [1.0, -1.0] {
+                // from `long - past` before the seam, square to the ruling there
+                let x = way * (past - long);
+                let ruling = through(5, |t| {
+                    let p = at(x);
+                    Vec3::new(p.x, p.y, r * (0.25 + 0.5 * t))
+                });
+                let side = if way > 0.0 { Side::Right } else { Side::Left };
+                let ivl = ruling.natural_interval();
+                let mid = ivl.evaluate(0.5);
+                let (p, _) = geodesic_end(&k, &s, &dom, &ruling, mid, long, side, 1e-7).unwrap();
+                let want = at(way * past);
+                assert!(
+                    p.distance(want) <= near,
+                    "{r} {past} {way}: {p:?} not {want:?}"
+                );
+                let from = at(x);
+                let along = Vec3::new(-from.y, from.x, 0.0) * way;
+                let g = geodesic_from(&k, &s, &dom, from, along, long, 1e-7).unwrap();
+                let end = g.curve.evaluate_point(&k, long).unwrap();
+                assert!(
+                    end.distance(want) <= near,
+                    "{r} {past} {way}: {end:?} not {want:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The tube `h` high from z = 0 over the ellipse of half axes `a` (x, the seam's) and `b`, a
+/// rational B-spline: the unit circle's points and knots stretched along x and y.
+fn elliptical_tube(a: f64, b: f64, h: f64) -> Surface {
+    use crate::nurbs::b_spline_surface::BSplineSurface;
+    use crate::nurbs::math::CPoint;
+    let circle = crate::primitive::api_curves::create_arc(Vec3::ZERO, 1.0, 0.0, 360.0).unwrap();
+    let (knots, counts) = circle.knots(None).unwrap();
+    let knots: Vec<f64> = knots
+        .iter()
+        .zip(&counts)
+        .flat_map(|(x, m)| (0..*m).map(|_| *x))
+        .collect();
+    let points = circle.control_points().unwrap();
+    let net: Vec<Vec<CPoint>> = points
+        .iter()
+        .map(|p| {
+            [0.0, h]
+                .map(|z| CPoint::new(p.x * a, p.y * b, z * p.w, p.w))
+                .to_vec()
+        })
+        .collect();
+    let (n, m) = (net.len() - 1, knots.len() - 1);
+    let up = [0.0, 0.0, 1.0, 1.0];
+    Surface::from(BSplineSurface::from_data(n, 1, 2, 1, m, 3, &net, &knots, &up).unwrap())
+}
+
+/// The same on tubes over an ellipse, where the box's tolerance (1e-4 of the parameter) is a length
+/// that grows with the tube: half axes 12 (the seam's) and 8, the end 0.001 past the seam, and 1200
+/// and 800, 0.1 past. The end lies on the ellipse as far past the seam as the length says (the arc
+/// there is its own height to a hundred-millionth of it).
+#[test]
+fn a_geodesic_on_an_elliptical_tube_ends_past_the_seam_however_little() {
+    let k = Kernel::default();
+    for (a, b, past) in [(12.0, 8.0, 1e-3), (12.0, 8.0, 5e-5), (1200.0, 800.0, 0.1)] {
+        let s = elliptical_tube(a, b, b);
+        let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+        // from 20 degrees before the seam: the length to it by Simpson's rule on 2000 parts
+        let h = f64::to_radians(20.0) / 2000.0;
+        let speed = |i: u32| {
+            let th = h * f64::from(i);
+            det::hypot(a * det::sin(th), b * det::cos(th))
+        };
+        let to_seam: f64 = (0..1000)
+            .map(|i| speed(2 * i) + 4.0 * speed(2 * i + 1) + speed(2 * i + 2))
+            .sum::<f64>()
+            * h
+            / 3.0;
+        for way in [1.0, -1.0] {
+            let th = f64::to_radians(20.0);
+            let from = Vec3::new(a * det::cos(th), -way * b * det::sin(th), 0.5 * b);
+            let along = Vec3::new(a * det::sin(th), way * b * det::cos(th), 0.0);
+            let long = to_seam + past;
+            let g = geodesic_from(&k, &s, &dom, from, along, long, 1e-6)
+                .unwrap_or_else(|e| panic!("{a} {past} {way}: {e:?}"));
+            let end = g.curve.evaluate_point(&k, long).unwrap();
+            let y = past / b;
+            let want = Vec3::new(a * (1.0 - y * y).sqrt(), way * past, 0.5 * b);
+            assert!(
+                end.distance(want) <= 5e-6,
+                "{a} {past} {way}: {end:?} not {want:?}"
+            );
+        }
+    }
+}
+
+/// A geodesic that meets a side a fifth of its radius on, asked 80 radii long: on the wall of
+/// radius `r` and height `r`, a fifth below the top, up at 45 degrees, it is `0.2 sqrt 2 r` long.
+/// Straight along the circle it meets no side and runs all it is asked, 3 radii. The same wall as a
+/// rational B-spline, whose parameter does not run evenly round it, 1000 in radius. (Asked 80 radii
+/// the first steps are longer than the part it runs, which every count then runs in one: two agree
+/// at once. For one they settle on too slowly see
+/// [`a_geodesic_too_short_for_its_steps_is_run_again_over_its_own_length`].)
+#[test]
+fn a_geodesic_that_soon_meets_a_side_settles_whatever_it_is_asked() {
+    use crate::geom::axis2_placement::Axis2Placement;
+    let k = Kernel::default();
+    let cone = |r: f64| {
+        let frame = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+        let cone = crate::surface::cone::Cone::create_canonical(&k, &frame, r, r, r, false, false);
+        Surface::from(cone.unwrap())
+    };
+    let up = (0.8, 1.0, 80.0, 0.2 * 2f64.sqrt());
+    let down = (0.2, -1.0, 80.0, 0.2 * 2f64.sqrt());
+    let round = (0.5, 0.0, 3.0, 3.0);
+    let spline = elliptical_tube(1000.0, 1000.0, 1000.0);
+    for (r, s, ways) in [
+        (0.1, cone(0.1), &[up, round][..]),
+        (10.0, cone(10.0), &[up, down, round][..]),
+        (1000.0, cone(1000.0), &[up, round][..]),
+        (1000.0, spline, &[up][..]),
+    ] {
+        // (a start is dropped on the surface to a billionth of its size)
+        let near = 2e-7_f64.max(1e-9 * r);
+        let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+        let at = |th: f64, z: f64| Vec3::new(r * det::cos(th), r * det::sin(th), z * r);
+        for &(z, up, asked, runs) in ways {
+            let from = 0.3;
+            let along = Vec3::new(-det::sin(from), det::cos(from), up);
+            let g = geodesic_from(&k, &s, &dom, at(from, z), along, asked * r, 1e-7)
+                .unwrap_or_else(|e| panic!("{r} {z}: {e:?}"));
+            let ran = g.curve.natural_interval().max();
+            assert!((ran - runs * r).abs() <= near, "{r} {z}: {ran}");
+            // (at 45 degrees as far round as up)
+            let round = if up == 0.0 { runs } else { runs / 2f64.sqrt() };
+            let want = at(from + round, z + round * up);
+            let end = g.curve.evaluate_point(&k, ran).unwrap();
+            assert!(end.distance(want) <= near, "{r} {z}: {end:?} not {want:?}");
+        }
+    }
+}
+
+/// On the wall of radius and height 10000 as a rational B-spline, from a fifth up it at 45 degrees,
+/// asked 24 radii: it meets the top after `0.8 sqrt 2` of them. The most steps over all it is asked,
+/// 4096, leave 193 to that part. The rule's error falls 16 times with each doubling, and by a model
+/// of it the last two counts still end 1.4e-7 apart where 1e-8 is wanted: settled over the length
+/// asked it is refused as not converged. Run again over twice the part, it settles.
+#[test]
+fn a_geodesic_too_short_for_its_steps_is_run_again_over_its_own_length() {
+    let k = Kernel::default();
+    let r = 1e4;
+    let s = elliptical_tube(r, r, r);
+    let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+    let at = |th: f64, z: f64| Vec3::new(r * det::cos(th), r * det::sin(th), z * r);
+    let along = Vec3::new(-det::sin(0.3), det::cos(0.3), 1.0);
+    let g = geodesic_run(&k, &s, &dom, at(0.3, 0.2), along, 24.0 * r, 1e-7).unwrap();
+    // (the start is dropped on the surface to a billionth of its size)
+    let ran = g.curve.natural_interval().max();
+    assert!((ran - 0.8 * 2f64.sqrt() * r).abs() <= 1e-9 * r, "{ran}");
+    let end = g.curve.evaluate_point(&k, ran).unwrap();
+    assert!(end.distance(at(1.1, 1.0)) <= 1e-9 * r, "{end:?}");
+}
+
+/// A copy of a knot is read at the knot itself, though taking the period off again gives another
+/// number; a state a rounding short of a knot or of its copy starts on it, one farther off than
+/// the margin of its step does not, nor one that does not move.
+#[test]
+fn a_knots_copy_is_read_at_the_knot() {
+    let period = 20.0 * std::f64::consts::PI;
+    let knots: Vec<f64> = (0..=4).map(|i| 0.25 * f64::from(i) * period).collect();
+    let mut rounded = 0;
+    for &kn in &knots {
+        for turns in [-3.0, -2.0, -1.0, 1.0, 2.0, 3.0] {
+            let copy = kn + turns * period;
+            rounded += usize::from(copy - turns * period != kn);
+            // a period's own start and end are one line
+            let read = base_knot(copy, &knots, period);
+            let off = (read - kn).abs();
+            assert!(off == 0.0 || off == period, "{kn} {turns}: {read}");
+            assert!(knot_at(copy * (1.0 - 1e-15), 0.1, &knots, period).is_some());
+        }
+    }
+    assert!(rounded > 0);
+    let kn = knots[1];
+    assert_eq!(knot_at(kn, 0.0, &knots, period), Some(kn));
+    assert_eq!(knot_at(kn - 1e-12, 0.1, &knots, 0.0), Some(kn));
+    assert_eq!(knot_at(kn - 1e-9, 0.1, &knots, 0.0), None);
+    assert_eq!(knot_at(kn - 1e-12, 0.0, &knots, 0.0), None);
+    assert_eq!(knot_at(kn + period, 0.1, &knots, 0.0), None);
+}
+
 /// The circle at z = 5 round the cylinder of radius 5: the geodesic 2 across it at its point
 /// at angle `th` ends at `(5 cos th, 5 sin th, 5 +- 2)` (a ruling), and the circle's tangent
 /// carried there is still `(-sin th, cos th, 0)`, the offset circle's own direction.
@@ -1068,4 +1300,39 @@ fn an_arc_with_no_short_way_round_or_bad_inputs_is_refused() {
     assert!(geodesic_arc(&k, &s, &dom, c, down, round, 2.0, f64::NAN).is_err());
     // the normal: no part along the surface
     assert!(geodesic_arc(&k, &s, &dom, c, Vec3::new(1.0, 0.0, 0.0), round, 2.0, 1e-7).is_err());
+}
+
+/// The helix of [`a_geodesic_from_a_point_is_the_helix_and_stops_at_the_box`] and the ruling that
+/// stops at the wall's top, read off one integration at each count of stations: the same curves,
+/// within the settling, and at most a quarter of the steps. (Each integration of 16 steps or more
+/// polls once a step; the first 17 stations and the 16 middles between them are 32 of them that
+/// each start again.)
+#[test]
+fn a_geodesic_read_off_one_integration_is_the_same_in_far_fewer_steps() {
+    use crate::kernel::CancelToken;
+    let mut k = Kernel::default();
+    let (s, dom) = wall(&mut k);
+    let a = std::f64::consts::FRAC_PI_6;
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let slant = Vec3::new(0.0, det::cos(a), det::sin(a));
+    let from = Vec3::new(5.0, 0.0, 1.0);
+    for (way, length, ran) in [(slant, 8.0, 8.0), (up, 20.0, 9.0)] {
+        let polls = CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(polls.clone());
+        geodesic_from(&k, &s, &dom, from, way, length, 1e-7).unwrap();
+        let apart = polls.polls().unwrap();
+        let one = geodesic_run(&k, &s, &dom, from, way, length, 1e-7).unwrap();
+        let together = polls.polls().unwrap() - apart;
+        assert!(4 * together <= apart, "{together} steps, not {apart}");
+        assert!(one.worst <= 1e-7, "{}", one.worst);
+        let end = one.curve.natural_interval().max();
+        assert!((end - ran).abs() <= 1e-6, "{end}");
+        for i in 0..=64 {
+            let at = end * f64::from(i) / 64.0;
+            let th = at * way.y / 5.0;
+            let want = Vec3::new(5.0 * det::cos(th), 5.0 * det::sin(th), 1.0 + at * way.z);
+            let p = one.curve.evaluate_point(&k, at).unwrap();
+            assert!(p.distance(want) <= 1e-6, "{at}: {p:?} vs {want:?}");
+        }
+    }
 }

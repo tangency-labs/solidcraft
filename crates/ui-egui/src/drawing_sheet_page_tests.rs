@@ -10317,6 +10317,31 @@ fn same_meshes(a: &[std::sync::Arc<egui::Mesh>], b: &[std::sync::Arc<egui::Mesh>
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
 }
 
+#[test]
+fn highlighting_and_dragging_match_membership_in_sheet_order() {
+    let mut groups = Vec::new();
+    for owner in [8, 0, 3, 9, u64::MAX, 3, 1] {
+        for kind in [ObjectKind::Note, ObjectKind::ViewLabel] {
+            groups.push(GroupMarks { owner, kind, callout: false, marks: Vec::new(), roles: Vec::new(), points: 0 });
+        }
+    }
+    let lists: &[&[u64]] = &[&[], &[3], &[0, 3, 3, 9, u64::MAX], &[9, 0, 3, 8, 3], &[7, 42]];
+    for &owners in lists {
+        for &labels in lists {
+            let select = Only { owners, labels }.group_filter();
+            for &except in lists {
+                let excluded = owner_lookup(except);
+                let kept = |g: &GroupMarks| !excluded(g.owner) && select(g);
+                let expected = |g: &GroupMarks| {
+                    !except.contains(&g.owner) && (owners.contains(&g.owner) || (g.kind == ObjectKind::ViewLabel && labels.contains(&g.owner)))
+                };
+                let indices = |f: &dyn Fn(&GroupMarks) -> bool| groups.iter().enumerate().filter_map(|(i, g)| f(g).then_some(i)).collect::<Vec<_>>();
+                assert_eq!(indices(&kept), indices(&expected));
+            }
+        }
+    }
+}
+
 /// What a selected or hovered object's highlight paints is stroked once and kept (#30733): the
 /// frames after paint the same kept ink, moved as far as the sheet has moved, and it is what
 /// stroking its marks each frame painted. The same object named twice (selected and hovered) is

@@ -425,6 +425,12 @@ fn prepare_certified(ex: &Exchange, job: &Job) -> Prepared {
     } else {
         (body, 0)
     };
+    // The reader asks the box of each part it takes in ([`super::too_large_to_measure`]), one part
+    // after another. Measured here, several parts' boxes are worked out at once and the body keeps
+    // its own; a box that fails or is stopped here is not kept, and the reader asks again.
+    if read.is_some() {
+        let _ = body.exact_bounds();
+    }
     Ok(Made { body, missing, part, read })
 }
 

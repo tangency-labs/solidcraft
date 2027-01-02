@@ -1608,6 +1608,14 @@ pub fn face_offset_room_of_proved(
 /// [`shell_wall_room`]; `proved`: the caller has proved `b` a valid solid facing out;
 /// `planar_face_offset`: the selected wall of a single inward planar face offset;
 /// `margin`: what a witness must show beyond the wall, from the wall and the body's tolerance.
+///
+/// The search starts from a grid of points on the walls. For a planar face offset that shows no
+/// room it starts again from the middles of the trim's own intervals: of a face that covers
+/// little of its chart the grid finds no point, or one beside an edge from which no climb gets
+/// away (tangency-labs/solidcraft#39955). Not where the body ends before the wall does
+/// ([`reaches_past`]): most moves refused are of that kind, and no point shows room there.
+/// Where neither search shows room, the answer says what the two reached together
+/// ([`not_shown_by_either`]).
 fn wall_room(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1615,6 +1623,85 @@ fn wall_room(
     wall: f64,
     proved: bool,
     planar_face_offset: Option<FaceId>,
+    margin: fn(f64, f64) -> Margin,
+) -> Result<WallRoom> {
+    let found = wall_room_from(k, b, open, wall, proved, planar_face_offset, false, margin)?;
+    match (planar_face_offset, &found) {
+        (Some(face), WallRoom::NotShown { needs, .. }) if reaches_past(k, b, face, *needs)? => {
+            let again = wall_room_from(k, b, open, wall, true, planar_face_offset, true, margin)?;
+            Ok(not_shown_by_either(found, again))
+        }
+        _ => Ok(found),
+    }
+}
+
+/// `second`, the answer of a second search from other points, with what `first` had reached when
+/// neither shows room: the greater depth, and unproved when either search was.
+fn not_shown_by_either(first: WallRoom, second: WallRoom) -> WallRoom {
+    match (first, second) {
+        (
+            WallRoom::NotShown {
+                deepest: before,
+                unproved: unproved_before,
+                ..
+            },
+            WallRoom::NotShown {
+                needs,
+                deepest,
+                unproved,
+            },
+        ) => WallRoom::NotShown {
+            needs,
+            deepest: before.into_iter().chain(deepest).reduce(f64::max),
+            unproved: unproved_before || unproved,
+        },
+        (_, second) => second,
+    }
+}
+
+/// Whether an edge of the body has a point more than `depth` behind the plane of `face`, on
+/// the material's side, of those [`edge_points`] takes: a cheap sign of what the search can
+/// reach, read from no face, so a dome that alone goes deeper is not seen.
+///
+/// # Errors
+/// Those of the topology queries and the evaluations.
+fn reaches_past(k: &Kernel, b: &Brep, face: FaceId, depth: f64) -> Result<bool> {
+    let Some(SurfaceKind::Plane(plane)) = b.face(face)?.surface.as_ref().map(Surface::kind) else {
+        return Ok(false);
+    };
+    let Some(fu) = outer_faceuse(b, face)? else {
+        return Ok(false);
+    };
+    let out = plane.position().z_axis();
+    let inward = if b.faceuse(fu)?.orientation == OrientType::Same {
+        -out
+    } else {
+        out
+    };
+    let origin = plane.position().origin();
+    for f in brep_p1::faces(b, None)? {
+        let points = edge_points(k, b, f)?;
+        if points
+            .iter()
+            .any(|p| above(p.distance_along(origin, inward), depth))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// [`wall_room`]'s search from one set of points on the walls: the grid's, or `from_trim` the
+/// middles of the trim's intervals.
+#[allow(clippy::too_many_arguments)] // the room search's own
+fn wall_room_from(
+    k: &mut Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+    proved: bool,
+    planar_face_offset: Option<FaceId>,
+    from_trim: bool,
     margin: fn(f64, f64) -> Margin,
 ) -> Result<WallRoom> {
     if !(wall.is_finite() && wall > 0.0) {
@@ -1690,10 +1777,10 @@ fn wall_room(
             1.0
         };
         let dom = b.face(f)?.uv_domain;
-        let first = samples.len();
-        sample_wall(k, b, f, dom, inward, own, &mut samples)?;
-        if planar_face_offset.is_some() && samples.len() == first {
+        if from_trim {
             sample_planar_trim(k, b, f, dom, inward, own, &mut samples)?;
+        } else {
+            sample_wall(k, b, f, dom, inward, own, &mut samples)?;
         }
     }
     let query = BrepQuery::of_brep(b);
@@ -2584,6 +2671,34 @@ mod tests {
         assert!(clearance <= exact + 1e-12, "{clearance} {exact}");
         let r = shell_wall_room(&mut k, &mut b, &open, 10.5).unwrap();
         assert!(matches!(r, WallRoom::NotShown { .. }), "{r:?}");
+    }
+
+    /// Two searches that show no room answer with the greater depth of the two, in either order,
+    /// and as unproved when one of them was. Room the second one shows stands as it is.
+    #[test]
+    fn two_searches_without_room_keep_what_either_reached() {
+        let short_of = |deepest, unproved| WallRoom::NotShown {
+            needs: 3.0,
+            deepest,
+            unproved,
+        };
+        for (first, second, both) in [
+            ((Some(2.0), false), (Some(1.0), false), (Some(2.0), false)),
+            ((Some(1.0), false), (Some(2.0), false), (Some(2.0), false)),
+            ((Some(3.5), true), (Some(1.0), false), (Some(3.5), true)),
+            ((Some(1.0), false), (Some(3.5), true), (Some(3.5), true)),
+            ((Some(2.0), false), (None, false), (Some(2.0), false)),
+            ((None, true), (None, false), (None, true)),
+        ] {
+            let of = |(deepest, unproved)| short_of(deepest, unproved);
+            assert_eq!(not_shown_by_either(of(first), of(second)), of(both));
+        }
+        let shown = WallRoom::Room {
+            centre: Point3::ZERO,
+            clearance: 4.0,
+            gap: 0.0,
+        };
+        assert_eq!(not_shown_by_either(short_of(Some(5.0), true), shown), shown);
     }
 
     /// The deepest point of a body that has no room for the wall: `needs` is the wall and five

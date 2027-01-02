@@ -75,7 +75,8 @@ use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::{BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ, UNDEF_DOUBLE};
-use crate::nurbs::b_spline_surface::SurfParamType;
+use crate::nurbs::b_spline_surface::p2::IsoCurveOptions;
+use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::NOZ;
@@ -1914,6 +1915,76 @@ fn blend_drop(
     Ok(Some((true, uv, end.solution_value)))
 }
 
+/// Not upstream: the four boundary curves of a B-spline surface, each with the direction and
+/// value of the parameter it holds constant. The curve's own parameter is the surface's other
+/// one. A side whose curve cannot be extracted is left out.
+///
+/// # Errors
+///
+/// The unported and cancelled errors of the extraction.
+pub(crate) fn boundary_curves(
+    k: &Kernel,
+    net: &BSplineSurface,
+) -> Result<Vec<(SurfParamType, f64, Curve)>> {
+    let domain = net.natural_uv_domain();
+    let mut sides = Vec::new();
+    for (constant, value) in [
+        (SurfParamType::U, domain.min().x),
+        (SurfParamType::U, domain.max().x),
+        (SurfParamType::V, domain.min().y),
+        (SurfParamType::V, domain.max().y),
+    ] {
+        let iso = net.create_iso_parametric_curve(k, constant, value, IsoCurveOptions::default());
+        if let Some(iso) = ignored(iso)? {
+            sides.push((constant, value, Curve::from(iso.curve)));
+        }
+    }
+    Ok(sides)
+}
+
+/// Not upstream: the point of a surface's boundary (`sides`, [`boundary_curves`]) nearest to
+/// `point`, its surface parameters and distance, where that is nearer than `distance`, the one
+/// a drop onto the surface measured; else `None`.
+///
+/// A drop onto a surface can stop at a stretch that is only locally the nearest: where two
+/// stretches of a shallow wall lie closer together than its control net's cells are wide, the
+/// search starts on the wrong one. A face's edge lies on the boundary of its surface as a
+/// rule, and there the search has one parameter instead of two. The distance to any point of
+/// the surface bounds the distance to the surface from above, so a nearer point found here is
+/// a better measurement of the same gap whatever the curve, and a real gap stays.
+///
+/// Each side is searched once, without a guess: a search from one can stop at a point that is
+/// only locally the nearest, as the drop onto the surface can. The sides after one that comes
+/// within `tol` are not searched.
+///
+/// # Errors
+///
+/// The unported and cancelled errors of the drops.
+pub(crate) fn nearer_on_boundary(
+    k: &Kernel,
+    sides: &[(SurfParamType, f64, Curve)],
+    point: Point3,
+    distance: f64,
+    tol: f64,
+) -> Result<Option<(Point2, f64)>> {
+    let mut best: Option<(Point2, f64)> = None;
+    for (constant, value, side) in sides {
+        let d = curve_drop(k, side, &side.natural_interval(), point, tol, None)?;
+        if d.success && d.distance < best.map_or(distance, |(_, b)| b) {
+            let uv = if *constant == SurfParamType::U {
+                Point2::new(*value, d.parameter)
+            } else {
+                Point2::new(d.parameter, *value)
+            };
+            best = Some((uv, d.distance));
+        }
+        if best.is_some_and(|(_, b)| b <= tol) {
+            break;
+        }
+    }
+    Ok(best)
+}
+
 /// `Evaluate(dOtherU, 1, TRUE, sOtherPD, TRUE)` of a curve, status ignored: the point
 /// and tangent, `SM_UNDEF_DOUBLE` on failure.
 fn curve_point_tangent(k: &Kernel, curve: &Curve, t: f64) -> Result<[Vec3; 2]> {
@@ -3023,7 +3094,6 @@ mod tests {
     use crate::curve::line::Line;
     use crate::math::det;
     use crate::nurbs::b_spline_curve::BSplineCurve;
-    use crate::nurbs::b_spline_surface::BSplineSurface;
     use crate::nurbs::math::CPoint;
     use crate::surface::curve_bounded_surface::CurveBoundedSurface;
 
@@ -3974,5 +4044,41 @@ mod tests {
             let gap = f.max_gap_sample(&k, false).unwrap().length();
             assert!(gap < 1e-9, "v {v}: {gap}");
         }
+    }
+
+    /// The square 0..10 by 0..10 at z = 0, as a net of degree one. (3, 0, 0) is on its side
+    /// v = 0, so a drop that stopped 0.3 away from it is bettered to nothing there. (3, 0, -1)
+    /// is 1 from the square, at the same point of that side: its measured gap of 1 stands, and
+    /// a drop that stopped 1.5 away is bettered to 1.
+    #[test]
+    fn a_point_on_a_surfaces_boundary_is_measured_there() {
+        let k = Kernel::default();
+        let rows: Vec<Vec<CPoint>> = [0.0, 10.0]
+            .into_iter()
+            .map(|x| {
+                [0.0, 10.0]
+                    .into_iter()
+                    .map(|y| CPoint::from_point(Point3::new(x, y, 0.0)))
+                    .collect()
+            })
+            .collect();
+        let knots = [0.0, 0.0, 10.0, 10.0];
+        let net = BSplineSurface::from_data(1, 1, 1, 1, 3, 3, &rows, &knots, &knots).unwrap();
+        let sides = boundary_curves(&k, &net).unwrap();
+        assert_eq!(sides.len(), 4);
+        let nearer = |z: f64, distance: f64| {
+            let point = Point3::new(3.0, 0.0, z);
+            nearer_on_boundary(&k, &sides, point, distance, 1e-5).unwrap()
+        };
+        for (z, distance, want) in [(0.0, 0.3, 0.0), (-1.0, 1.5, 1.0)] {
+            let (uv, gap) = nearer(z, distance).unwrap();
+            assert!((gap - want).abs() < 1e-9, "z {z}: {gap}");
+            assert!(
+                (uv.x - 3.0).abs() < 1e-6 && uv.y.abs() < 1e-6,
+                "z {z}: {uv:?}"
+            );
+        }
+        // (just under the distance itself: rounding decides nothing)
+        assert_eq!(nearer(-1.0, 1.0 - 1e-9), None);
     }
 }

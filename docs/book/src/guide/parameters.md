@@ -6,7 +6,8 @@ are ones you add yourself, with a unit, an expression and an optional comment. C
 uses them. Called from a script or an agent, the command's reply lists the features that now fail
 (`errors`) and the features whose warning the change gave, changed or ended (`warnings`, each with
 its warning now, or `null` when it ended), such as an extrude whose sketch outline comes to cross
-itself. Rest the pointer on a parameter's name to read its comment, even while the table is too
+itself. It also names each sketch whose corners of lines this change turned the other way
+(`sketch_notes`), to check that it is intended. Rest the pointer on a parameter's name to read its comment, even while the table is too
 narrow to show it.
 
 When creating or editing a sketch dimension, its value editor shows its model parameter

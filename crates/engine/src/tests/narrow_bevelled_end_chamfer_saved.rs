@@ -122,3 +122,27 @@ fn a_chamfer_under_a_round_wall_refused_by_0_69_0_builds_when_opened() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!((volume(&mut s) - rebuilt).abs() < 1e-6, "rebuilt: {} against {rebuilt}", volume(&mut s));
 }
+
+/// #43468: `round-at-a-mitre-of-cylinders-0.76.0.sc`, saved by SolidCraft 0.76.0: a stem 20 x 11 x 11
+/// from (-25, 2, 2) inside the cylinders of radius 18 about the Z and the Y axis, joined to a 19 cube
+/// from (-28, 9, 9), 8006.3558471323 mm³ in all, and a 2 mm round on the cube's edge along X at
+/// y = z = 9, which ends where the two cylinders meet. With y = 9 + u and z = 9 + v in the round's
+/// section, it takes material from x = -28 to the stem, which starts at
+/// `-sqrt(18² - (9 + max(u, v))²)`: 11.0317107497 mm³ over the section. 0.76.0 closed it on one
+/// cylinder run on over the whole end, `-sqrt(18² - (9 + u)²)`: 10.8885437863.
+/// The design opens as saved, the note says P came out differently, and Undo shows the right round.
+#[test]
+fn a_round_at_a_mitre_of_two_cylinders_saved_by_0_76_0_opens_as_saved() {
+    let sharp = 8_006.355_847_132_3;
+    let (saved, rebuilt) = (sharp - 10.888_543_786_3, sharp - 11.031_710_749_7);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/round-at-a-mitre-of-cylinders-0.76.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!((volume(&mut s) - rebuilt).abs() < 1e-3, "rebuilt: {} against {rebuilt}", volume(&mut s));
+}
