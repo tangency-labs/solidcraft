@@ -1237,6 +1237,10 @@ fn tangent_end_rib_with(
         _ => None,
     };
     let certified = faces.is_some();
+    // the sections' length, one for the rib's stations, its curves and their certificate
+    let d_sigma = faces.as_ref().map_or(sigma1 - sigma0, |(fillet, _)| {
+        fillet.sections(sigma0, sigma1)
+    });
 
     let transverse = if standoff.is_none() && !zero_speed {
         transverse_start(
@@ -1247,7 +1251,7 @@ fn tangent_end_rib_with(
             order,
             fil0,
             end0,
-            sigma1 - sigma0,
+            d_sigma,
             alpha1 - alpha0,
         )?
     } else {
@@ -1264,7 +1268,7 @@ fn tangent_end_rib_with(
         } else {
             t
         };
-        sigma0 + (sigma1 - sigma0) * s
+        sigma0 + d_sigma * s
     };
     // a rib across a line where the fillet surface's sections change speed (a joint of two of
     // its pieces, along a rail that passes from one curve to the next) turns there in alpha:
@@ -1276,7 +1280,7 @@ fn tangent_end_rib_with(
     let (d2_x, d2_fil, d2_end) = if zero_speed {
         let (_, f_u, f_v) = first_derivs(k, fillet, fil0)?;
         let (_, e_u, e_v) = first_derivs(k, end, end0)?;
-        let two_d_sigma = 2.0 * (sigma1 - sigma0);
+        let two_d_sigma = 2.0 * d_sigma;
         let d2_x = (if section == 0 { f_u } else { f_v }) * two_d_sigma;
         let d2_fil = if section == 0 {
             Vec3::new(two_d_sigma, 0.0, 0.0)
@@ -1518,7 +1522,7 @@ fn tangent_end_rib_with(
                 end,
                 section,
                 sigma0,
-                d_sigma: sigma1 - sigma0,
+                d_sigma,
                 sigma_lin,
                 odd,
                 order,
@@ -2997,6 +3001,22 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{e:?}"));
             let worst = farthest_off(&k, &rib, &fillet, &end);
             assert!(worst <= tol, "{worst:e}");
+        }
+        // (tangency-labs/solidcraft#45272) the plane starts a hair before the tangent end, as
+        // far as a rail's own rounding: at some of these places (the eighth is the first)
+        // `sigma0 + (sigma1 − sigma0)`, rounded once, is past the domain's end, and the rib was
+        // refused there
+        let step = across * (1.0 / across.length());
+        for i in 1..=16 {
+            let before = f64::from(i) * 3.0e-14;
+            let origin = p(3.5, 30.0, -5.0) - step * before;
+            let unit = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+            let scale = Vec2::new(length, width + before);
+            let fillet = Surface::from(Plane::new(origin, along, step, scale, &unit));
+            let rib = tangent_end_rib(&k, &fillet, &end, 1, start, other, None, false, tol, 0.0)
+                .unwrap_or_else(|e| panic!("{i}: {e:?}"));
+            let worst = farthest_off(&k, &rib, &fillet, &end);
+            assert!(worst <= tol, "{i}: {worst:e}");
         }
     }
 

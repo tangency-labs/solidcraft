@@ -1,0 +1,1 @@
+blend: a chamfer that ends on a slope's round and the slope it runs smoothly into ends on both; it ended on the round alone, took off a wrong amount and could leave a second shell (#45272)

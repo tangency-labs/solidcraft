@@ -219,6 +219,32 @@ impl<'f> Face<'f> {
 }
 
 impl Face<'_> {
+    /// The length of a rib's sections on this face from `sigma0` to `sigma1`: `sigma1 − sigma0`.
+    /// Rounded, it can carry the exact `sigma0 + d_sigma`, the rib's last section, past
+    /// `sigma1` by less than its own last bit. On a face that stops at its knots (a plane), whose
+    /// end that section is, nothing is enclosed there, however short the last span is. The length
+    /// is then the next one shorter, whose sum is not past `sigma1`: the rounding is at most half
+    /// the last bit. Every other face goes on past its knots, and keeps the rounded length.
+    pub(super) fn sections(&self, sigma0: f64, sigma1: f64) -> f64 {
+        let d = sigma1 - sigma0;
+        let Face::Nurbs {
+            past_knots: false, ..
+        } = self
+        else {
+            return d;
+        };
+        // the sum less sigma1, exactly: the two are neighbours or equal
+        let (sum, err) = two_sum(sigma0, d);
+        let past = (sum - sigma1) + err;
+        if d > 0.0 && past > 0.0 {
+            next_down(d)
+        } else if d < 0.0 && past < 0.0 {
+            next_up(d)
+        } else {
+            d
+        }
+    }
+
     /// The part of the box `u x v` at which the kernel evaluates the face for a parameter
     /// in it: a face not evaluated past its knots (a plane) clamps a parameter to its
     /// domain, to the nearest value inside, so for it the box's part inside the domain (the

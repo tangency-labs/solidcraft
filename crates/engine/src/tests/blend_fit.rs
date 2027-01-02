@@ -3496,6 +3496,34 @@ fn a_chamfer_into_a_slanted_rounded_end_saved_too_big_by_0_69_0_is_said_and_rebu
     assert!((got - want).abs() < 1e-5, "{got}, not {want}");
 }
 
+/// #45272: `chamfers-beside-a-rounded-slope-0.78.0.sc` was saved by SolidCraft 0.78.0
+/// (`solidcraft-cli run --save`): a block with a slope that falls 0.4 a length, its two edges
+/// rounded 0.5, a slanted face that ends the slope, and that face's edges chamfered 1.3. The
+/// chamfers took 37.630 and left a second shell. They take 37.147178 off 80850.757687, both
+/// integrals over the planes and arcs, without the kernel (its test
+/// `chamfers_of_a_slanted_end_take_the_corner_a_rounded_slope_left` has the first).
+///
+/// It opens as saved and the note says so; Undo shows the chamfers as they should be.
+#[test]
+fn chamfers_beside_a_rounded_slope_saved_by_0_78_0_are_said_and_made_again() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfers-beside-a-rounded-slope-0.78.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    assert!((saved - 80_813.128_061).abs() < 1e-4, "shown as 0.78.0 saved it: {saved}");
+    assert!(opened.rechecking(), "the saved chamfers must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Part came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-9, "kept as 0.78.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = volume(&mut opened);
+    assert!((rebuilt - (80_850.757_687 - 37.147_178)).abs() < 1e-4, "{rebuilt}");
+    let state = opened.model.state();
+    let body = &state.body("Part").unwrap().body;
+    assert_eq!((body.shell_count(), body.face_count()), (1, 12));
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
 /// The bar of #36730 with its end leaning `degrees`, rounded 2 along the top, and its straight top
 /// edge chamfered 0.4 on round the end, its top drawn as one spline or as a line and a spline.
 fn slanted_rounded_bar(degrees: f64, two_curves: bool) -> Session {

@@ -1,0 +1,1 @@
+offset: a chamfer put back after a face move ends on a slope's round and the slope it runs smoothly into; it ended on the round alone and took off a wrong amount (#45272)

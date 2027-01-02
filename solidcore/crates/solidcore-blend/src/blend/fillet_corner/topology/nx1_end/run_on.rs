@@ -14,7 +14,9 @@
 //! round's cylinder in place of its torus.
 //!
 //! S' is in closed form: the round of a straight edge between two planes is a cylinder, and a line
-//! meets a cylinder in a quadratic. Which End is built is read off the geometry before the trace:
+//! meets a cylinder in a quadratic. A chamfer there is the plane through its two contacts, which a
+//! line meets in a linear equation; all else is the same for both, and "round" below is either.
+//! Which End is built is read off the geometry before the trace:
 //! W lies on the strip of S that the round takes off ([`run_on_seam`]), and the rail on the round's
 //! other face G stays on G up to F run on ([`rail_stays_on_face`]). Where G stops short of that, at
 //! the inner corner of a narrow slot, the round has no such End and is as before.
@@ -39,13 +41,22 @@ use crate::topology::{edge, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
 const OP: &str = "blend::fillet_corner::topology::nx1_end::run_on";
 
-/// The round of a straight edge between two planes, as the cylinder it lies on.
+/// The section of a [`Round`] between its contacts.
+enum Profile {
+    /// A round's: the arc of this radius about the centre.
+    Arc(f64),
+    /// A chamfer's: the chord.
+    Chord,
+}
+
+/// The round or the chamfer of a straight edge between two planes, as the cylinder or the plane it
+/// lies on.
 struct Round {
     /// A point of the axis.
     centre: Point3,
     /// The axis's unit direction, the edge's.
     axis: Vec3,
-    radius: f64,
+    profile: Profile,
     /// The round's contacts on the two faces, in the section through `centre`: S's first.
     contacts: [Point3; 2],
 }
@@ -75,18 +86,30 @@ impl Round {
         self.inside_rail(p, edge_point).is_some_and(|d| d < -tol)
     }
 
-    /// Where the line from `from` along the unit `along` first meets the round, strictly between
-    /// its rails by more than `tol`; `None` where it does not, or only within `tol` of `from`.
+    /// How far along the unit `along` the line from `from`, a point outside the round, first meets
+    /// the cylinder or the plane the round lies on; `None` where it does not.
+    fn distance_along(&self, from: Point3, along: Vec3) -> Option<f64> {
+        match self.profile {
+            Profile::Arc(radius) => self.distance_to_cylinder(radius, from, along),
+            Profile::Chord => {
+                let [first, second] = self.contacts;
+                let normal = self.axis.cross(second - first);
+                Some((first - from).dot(normal) / along.dot(normal))
+            }
+        }
+    }
+
+    /// [`Round::distance_along`] to the cylinder of `radius`.
     ///
     /// With `w` and `a` the parts of `from - centre` and `along` square to the axis, the line's
     /// point at `t` is on the cylinder where `|w + t a| = radius`. `from` is outside it, so the
     /// first root ahead is the nearer one, taken in the form without cancellation.
-    fn first_crossing(&self, from: Point3, along: Vec3, tol: f64) -> Option<Point3> {
+    fn distance_to_cylinder(&self, radius: f64, from: Point3, along: Vec3) -> Option<f64> {
         let (w, a) = (self.across(from - self.centre), self.across(along));
         let (aa, half_b) = (a.dot(a), w.dot(a));
         // (as a product: near a rail the squares' difference would lose the gap)
-        let gap = w.length() - self.radius;
-        let c = gap * (gap + 2.0 * self.radius);
+        let gap = w.length() - radius;
+        let c = gap * (gap + 2.0 * radius);
         // ahead of `from`, outside and towards the axis
         let closing = c > 0.0 && half_b < 0.0;
         if !closing {
@@ -96,8 +119,14 @@ impl Round {
         if disc.is_nan() || disc <= 0.0 {
             return None;
         }
-        let t = c / (disc.sqrt() - half_b);
-        if t.is_nan() || t <= tol {
+        Some(c / (disc.sqrt() - half_b))
+    }
+
+    /// Where the line from `from` along the unit `along` first meets the round, strictly between
+    /// its rails by more than `tol`; `None` where it does not, or only within `tol` of `from`.
+    fn first_crossing(&self, from: Point3, along: Vec3, tol: f64) -> Option<Point3> {
+        let t = self.distance_along(from, along)?;
+        if !(t > tol && t.is_finite()) {
             return None;
         }
         let at = from + along * t;
@@ -300,7 +329,7 @@ fn continuation_holds(target: &Brep, face: FaceId, a: Point3, b: Point3, tol: f6
 /// Where the End of the round of `filleted` at `vertex` is split, its rail on `side`'s face S
 /// passing W, the far end of the side edge between S and the end face F ([`RunOn`], the
 /// seam's wall the face H that F runs on into). `None` wherever the End is not that one:
-/// - the blend is a round of one radius of a convex straight edge between two planes;
+/// - the blend is a round of one radius or a chamfer of a convex straight edge between two planes;
 /// - three edges meet at W, F runs on smoothly into H across one, the seam, and S meets H at a
 ///   sharp edge ([`side_edgeuse_across_end_face_run_on`], which the rail's search follows), whose
 ///   other end the round leaves on S, so the rail ends on it;
@@ -327,11 +356,12 @@ pub(super) fn run_on_seam(
     tangency_tol_deg: f64,
     tol: f64,
 ) -> Result<Option<RunOn>> {
-    let round = solver
+    let section = solver
         .fsg
         .as_ref()
-        .map(FilletSurfaceGenerator::fillet_surface_generator_type)
-        == Some(FilletSurfaceGeneratorType::Circular);
+        .map(FilletSurfaceGenerator::fillet_surface_generator_type);
+    let chamfer = section == Some(FilletSurfaceGeneratorType::Linear) && solver.chamfer.is_some();
+    let round = section == Some(FilletSurfaceGeneratorType::Circular) || chamfer;
     let (Some(blended), Some(side_edge)) = (eu1::edge(target, filleted)?, eu1::edge(target, side)?)
     else {
         return Ok(None);
@@ -408,8 +438,10 @@ pub(super) fn run_on_seam(
         };
         *offset = slot.surface.offset_distance();
     }
+    // a chamfer's contacts are the feet of a ball of its own offset from either face
     let [a, b] = offsets.map(f64::abs);
-    if a.to_bits() != b.to_bits() || !(a > tol && a.is_finite()) {
+    if (!chamfer && a.to_bits() != b.to_bits()) || ![a, b].iter().all(|&x| x > tol && x.is_finite())
+    {
         return Ok(None);
     }
     let Some(section) = planar_section(k, target, blended, [f0, f1], offsets)? else {
@@ -422,7 +454,11 @@ pub(super) fn run_on_seam(
     let round = Round {
         centre: section.m + section.x * section.centre.0 + section.y * section.centre.1,
         axis: section.d,
-        radius: a,
+        profile: if chamfer {
+            Profile::Chord
+        } else {
+            Profile::Arc(a)
+        },
         contacts: if rail == 0 { [on0, on1] } else { [on1, on0] },
     };
     let at = target.vertex(far)?.point;
@@ -466,7 +502,7 @@ pub(super) fn run_on_seam(
 
 #[cfg(test)]
 mod tests {
-    use super::Round;
+    use super::{Profile, Round};
     use crate::math::{Point3, Vec3};
 
     /// The round of radius 5 of the edge along x between z = 0 (material below) and y = 0
@@ -476,7 +512,7 @@ mod tests {
         Round {
             centre: Point3::new(0.0, 5.0, -5.0),
             axis: Vec3::new(1.0, 0.0, 0.0),
-            radius: 5.0,
+            profile: Profile::Arc(5.0),
             contacts: [Point3::new(0.0, 5.0, 0.0), Point3::new(0.0, 0.0, -5.0)],
         }
     }
@@ -517,7 +553,7 @@ mod tests {
         let large = Round {
             centre: Point3::new(0.0, r, -r),
             axis: Vec3::new(1.0, 0.0, 0.0),
-            radius: r,
+            profile: Profile::Arc(r),
             contacts: [Point3::new(0.0, r, 0.0), Point3::new(0.0, 0.0, -r)],
         };
         let at = large
@@ -537,6 +573,37 @@ mod tests {
         let too_far = Point3::new(0.0, 1.0e200, 0.0);
         assert!(large
             .first_crossing(too_far, Vec3::new(0.0, 0.0, -1.0), 1e-6)
+            .is_none());
+    }
+
+    /// The chamfer with the round's contacts is the plane z = y - 5: a line meets it where the
+    /// difference is made up, and not where it runs along it or away.
+    #[test]
+    fn a_line_down_from_the_strip_meets_the_chamfer_on_its_flat() {
+        let flat = Round {
+            profile: Profile::Chord,
+            ..round()
+        };
+        let from = Point3::new(7.0, 2.0, 0.0);
+        let at = flat
+            .first_crossing(from, Vec3::new(0.0, 0.0, -1.0), 1e-6)
+            .unwrap();
+        assert!(at.distance(Point3::new(7.0, 2.0, -3.0)) < 1e-14, "{at:?}");
+        let at = flat
+            .first_crossing(from, Vec3::new(0.6, 0.0, -0.8), 1e-6)
+            .unwrap();
+        assert!(at.distance(Point3::new(9.25, 2.0, -3.0)) < 1e-14, "{at:?}");
+        for along in [
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.6, 0.8), // away: the plane lies behind it
+        ] {
+            assert!(flat.first_crossing(from, along, 1e-6).is_none());
+        }
+        // on the rail itself
+        let rail = Point3::new(0.0, 5.0, 0.0);
+        assert!(flat
+            .first_crossing(rail, Vec3::new(0.0, 0.0, -1.0), 1e-6)
             .is_none());
     }
 

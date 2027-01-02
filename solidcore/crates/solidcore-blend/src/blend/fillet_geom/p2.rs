@@ -5013,12 +5013,14 @@ impl FilletBrep {
     /// [`crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS`], then `SM_ERR`; the fork
     /// has no bound).
     /// Not upstream (#23834): the face the rail at `rail_index` lies on (its original face),
-    /// where the corner is a convex round's End on its end face: only there does the rail end
+    /// where the corner is a convex blend's End on its end face: only there does the rail end
     /// on the end face's tangent continuation past its side edge
-    /// ([`side_edgeuse_across_end_face_run_on`]). A convex round takes material off up to the
-    /// body's surface, the end face and its continuation; a concave round adds material up to
-    /// its end face's plane, which a face beyond does not bound. A chamfer keeps its End as
-    /// before, and so does a sheet's edge (no material to call it convex). `None` there, and
+    /// ([`side_edgeuse_across_end_face_run_on`]). A convex round or chamfer takes material off up to
+    /// the body's surface, the end face and its continuation (#45272: a chamfer kept to the end
+    /// face alone left or took what lies between the two); a concave one adds material up to
+    /// its end face's plane, which a face beyond does not bound. A chamfer runs on only where its
+    /// End is planned across the two faces ([`FilletCorner::seam_cap`]), and keeps its End as before
+    /// otherwise. So does a sheet's edge (no material to call it convex). `None` there, and
     /// where a lookup fails: the run-on is then not taken, the path before #23834.
     ///
     /// # Errors
@@ -5048,6 +5050,7 @@ impl FilletBrep {
             let geom = self.geom(g1)?;
             match geom.fillet_solver() {
                 Some(id) if solvers.solver(id)?.chamfer.is_none() => {}
+                Some(_) if the_corner.seam_cap.is_some() => {}
                 _ => return Ok(None),
             }
             let Some(eu) = the_corner
