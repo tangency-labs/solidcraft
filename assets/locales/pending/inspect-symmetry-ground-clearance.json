@@ -1,0 +1,34 @@
+{
+  "en": {
+    "cmd.inspect.ground_clearance": "Ground Clearance",
+    "cmd.inspect.symmetry": "Check Symmetry"
+  },
+  "ar": {
+    "cmd.inspect.ground_clearance": "الخلوص الأرضي",
+    "cmd.inspect.symmetry": "فحص التماثل"
+  },
+  "de": {
+    "cmd.inspect.ground_clearance": "Bodenfreiheit",
+    "cmd.inspect.symmetry": "Symmetrie prüfen"
+  },
+  "he": {
+    "cmd.inspect.ground_clearance": "מרווח קרקע",
+    "cmd.inspect.symmetry": "בדיקת סימטריה"
+  },
+  "ja": {
+    "cmd.inspect.ground_clearance": "最低地上高",
+    "cmd.inspect.symmetry": "対称性チェック"
+  },
+  "ko": {
+    "cmd.inspect.ground_clearance": "지상고",
+    "cmd.inspect.symmetry": "대칭 검사"
+  },
+  "vi": {
+    "cmd.inspect.ground_clearance": "Khoảng sáng gầm",
+    "cmd.inspect.symmetry": "Kiểm tra đối xứng"
+  },
+  "zh": {
+    "cmd.inspect.ground_clearance": "离地间隙",
+    "cmd.inspect.symmetry": "对称性检查"
+  }
+}

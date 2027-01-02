@@ -2545,6 +2545,90 @@ pub struct WireArcInfo {
     pub sweep_deg: f64,
 }
 
+/// Check mirror symmetry of body pairs across a principal plane (`XY`, `XZ`, or `YZ`). Read-only.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct InspectSymmetryParams {
+    /// Mirror plane: `"XY"`, `"XZ"`, or `"YZ"` (default `"XZ"`, mirroring across Y = `offset`).
+    #[serde(default)]
+    pub plane: Option<String>,
+    /// Coordinate of the mirror plane along its normal axis in mm (default 0).
+    #[serde(default)]
+    pub offset: Option<f64>,
+    /// Explicit `[left, right]` body name pairs to compare. Left out: pairs bodies automatically by
+    /// nearest mirrored centroid (and checks straddling bodies for self-symmetry).
+    #[serde(default)]
+    pub pairs: Option<Vec<[String; 2]>>,
+    /// Linear mirror tolerance in mm (default 0.01 mm).
+    #[serde(default)]
+    pub tolerance: Option<f64>,
+}
+
+/// Symmetry metrics for one body pair (or self-symmetric body).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SymmetryPairResult {
+    pub a: String,
+    pub b: String,
+    pub symmetric: bool,
+    pub volume_diff_mm3: f64,
+    pub volume_diff_pct: f64,
+    pub centroid_offset_mm: f64,
+    pub bbox_mirror_error_mm: f64,
+}
+
+/// What `inspect.symmetry` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InspectSymmetryResult {
+    pub plane: String,
+    pub offset_mm: f64,
+    pub tolerance_mm: f64,
+    pub symmetric: bool,
+    pub max_volume_diff_mm3: f64,
+    pub max_centroid_offset_mm: f64,
+    pub max_bbox_mirror_error_mm: f64,
+    pub pairs: Vec<SymmetryPairResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Check body clearances above the ground plane defined by two or more contact bodies. Read-only.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct InspectGroundClearanceParams {
+    /// Names of 2 or more bodies resting on the ground (e.g. main landing gear and tailwheel, or
+    /// three wheel contact bodies).
+    pub contacts: Vec<String>,
+    /// Names of 1 or more bodies to measure clearance for above the ground plane.
+    pub check: Vec<String>,
+    /// World up direction (default `[0, 0, 1]`).
+    #[serde(default)]
+    pub up: Option<[f64; 3]>,
+    /// World forward direction used for signed `deck_angle_deg` (default `[1, 0, 0]`).
+    #[serde(default)]
+    pub forward: Option<[f64; 3]>,
+}
+
+/// Ground clearance measurement for one checked body.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct GroundClearanceBody {
+    pub body: String,
+    pub clearance_mm: f64,
+    pub clears: bool,
+}
+
+/// What `inspect.ground_clearance` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InspectGroundClearanceResult {
+    pub plane_origin: [f64; 3],
+    pub plane_normal: [f64; 3],
+    pub deck_angle_deg: f64,
+    pub all_clear: bool,
+    pub min_clearance_mm: f64,
+    pub bodies: Vec<GroundClearanceBody>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 #[cfg(test)]
 #[path = "inspect_tests.rs"]
 mod tests;

@@ -234,6 +234,18 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "inspect.symmetry",
+            reason: "it only reads body symmetry against a plane and returns a report",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "inspect.ground_clearance",
+            reason: "it only measures clearance above a ground plane and returns a report",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "drawing.sketch.line_weight",
             reason: "takes the sketch, its curves and the line as parameters",
         })

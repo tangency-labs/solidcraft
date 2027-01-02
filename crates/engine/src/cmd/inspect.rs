@@ -51,6 +51,8 @@ const SKETCH_INSPECT_CONTRACT: TypedContract<SketchInspectParams> = TypedContrac
 const MATERIAL_ASSIGN_CONTRACT: TypedContract<MaterialAssignParams> = TypedContract::new();
 const MATERIAL_LIST_CONTRACT: TypedContract<MaterialListParams> = TypedContract::new();
 const COMMANDS_CONTRACT: TypedContract<CommandsParams> = TypedContract::new();
+const SYMMETRY_CONTRACT: TypedContract<crate::schema::inspect::InspectSymmetryParams> = TypedContract::new();
+const GROUND_CLEARANCE_CONTRACT: TypedContract<crate::schema::inspect::InspectGroundClearanceParams> = TypedContract::new();
 
 #[path = "appearance_chain.rs"]
 mod appearance_chain;
@@ -142,6 +144,20 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&MEASURE_CONTRACT)
         .output(output_schema_for::<MeasureResult>)
         .params("bodies?: [names] (default all), or body?: name for one; within?: {min:[x,y,z], max:[x,y,z]} (world mm); mode?: intersects|inside (default intersects, includes touching); names_only?: bool (each world body's name and its definition's, nothing measured); count_only?: bool (only body_count of matching bodies, nothing listed or measured); summary?: bool (per body only name, volume_mm3, bbox, faces and closed, plus total.volume_mm3 and total.bbox); limit?: integer (>=1, page the bodies list, adding offset and truncated while body_count keeps the total matching count and total sums the page); offset?: integer (>=0, skip this many matching bodies first) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies (mass_g 0 for a body left out of the mass, body.mass); area, bbox and counts for all; total.bbox is the union of measured body boxes in the page (omitted when none); total.open_bodies_skipped counts bodies excluded from volume/mass totals; unmeasured_bodies?: [{body, reason}] and warnings? name bodies that could not be measured at all (left out of every total); unfiltered count_only and names_only with limit can include placements beyond the geometry walk; large name pages can be shortened to limit memory use (advance offset by the returned length); warnings? also says when the geometry walk can leave bodies out of measurements, or the count itself is incomplete; or items: [1-2 selections, or 3-64 round edges or cylinder faces with parallel axes] (face/edge: type, body, and point on it or index from model.faces/model.edges, or both) → length/area/volume; a face's perimeter_mm, with outer_perimeter_mm and inner_perimeter_mm on a flat face with holes; area_moments of a flat face {centroid, x_axis, y_axis, ixx_mm4, iyy_mm4, ixy_mm4} about its centroid, with a straight edge along the face as the second item the X axis runs along that edge; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders, diameter and radius of a flat face bounded by one circle; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle; part_offsets for two faces on one placed part (path, name and signed delta, max_delta or center_delta in its axes, mm); three or more round items (a row of holes, a bolt circle): spacing {pattern: line|circle|none, order, gaps (centre to centre, in order along the row or round the circle), span, even, pitch, odd_gaps, and for a circle pcd, pcd_center, angle_deg}"),
+    CommandSpec::new("inspect.symmetry", "Check Symmetry", crate::checked!("inspect.symmetry", symmetry))
+        .icon("inspect")
+        .noundo()
+        .read_only()
+        .contract(&SYMMETRY_CONTRACT)
+        .output(output_schema_for::<crate::schema::inspect::InspectSymmetryResult>)
+        .params("plane?: XY|XZ|YZ (default XZ); offset?: mm (default 0); pairs?: [[bodyA, bodyB]]; tolerance?: mm (default 0.01) → symmetric, max_volume_diff_mm3, max_centroid_offset_mm, max_bbox_mirror_error_mm, pairs: [{a, b, symmetric, volume_diff_mm3, volume_diff_pct, centroid_offset_mm, bbox_mirror_error_mm}]"),
+    CommandSpec::new("inspect.ground_clearance", "Ground Clearance", crate::checked!("inspect.ground_clearance", ground_clearance))
+        .icon("inspect")
+        .noundo()
+        .read_only()
+        .contract(&GROUND_CLEARANCE_CONTRACT)
+        .output(output_schema_for::<crate::schema::inspect::InspectGroundClearanceResult>)
+        .params("contacts: [2+ body names resting on ground]; check: [1+ body names to check]; up?: [x,y,z] (default [0,0,1]); forward?: [x,y,z] (default [1,0,0]) → plane_origin, plane_normal, deck_angle_deg, all_clear, min_clearance_mm, bodies: [{body, clearance_mm, clears}]"),
     CommandSpec::new("document.inspect", "Inspect Design", crate::checked!("document.inspect", inspect))
         .icon("inspect")
         .noundo().read_only()
@@ -2553,6 +2569,180 @@ fn kernel_curve_kind(k: solidcraft_kernel::CurveKind) -> KernelCurveKind {
     }
 }
 
+fn symmetry(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "inspect.symmetry";
+    let params: crate::schema::inspect::InspectSymmetryParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let plane_raw = params.plane.as_deref().unwrap_or("XZ").trim().to_ascii_uppercase();
+    let axis: usize = match plane_raw.as_str() {
+        "YZ" => 0,
+        "XZ" => 1,
+        "XY" => 2,
+        _ => return Err(bad(cmd, "`plane` must be \"XY\", \"XZ\", or \"YZ\"")),
+    };
+    let offset = params.offset.unwrap_or(0.0);
+    if !offset.is_finite() {
+        return Err(bad(cmd, "`offset` must be a finite number"));
+    }
+    let tol = params.tolerance.unwrap_or(0.01);
+    if !tol.is_finite() || tol < 0.0 {
+        return Err(bad(cmd, "`tolerance` must be a non-negative finite number"));
+    }
+    let world = s.world_state()?;
+    let defs = s.model.state();
+    let mut measured: std::collections::BTreeMap<String, (f64, [f64; 3], [f64; 3], [f64; 3])> = std::collections::BTreeMap::new();
+    for b in &world.bodies {
+        if let Ok(m) = measure_body(b, Some(&defs)) {
+            measured.insert(b.name.clone(), (m.volume, m.centroid.into(), m.bbox.min.into(), m.bbox.max.into()));
+        }
+    }
+    let mirror_pt = |mut pt: [f64; 3]| -> [f64; 3] {
+        pt[axis] = 2.0 * offset - pt[axis];
+        pt
+    };
+    let mirror_box = |min: [f64; 3], max: [f64; 3]| -> ([f64; 3], [f64; 3]) {
+        let (mut m_min, mut m_max) = (min, max);
+        m_min[axis] = 2.0 * offset - max[axis];
+        m_max[axis] = 2.0 * offset - min[axis];
+        (m_min, m_max)
+    };
+    let pairs_list: Vec<[String; 2]> = match params.pairs {
+        Some(list) => {
+            if list.len() > 1000 {
+                return Err(bad(cmd, "at most 1000 pairs"));
+            }
+            list
+        }
+        None => {
+            let names: Vec<String> = measured.keys().cloned().collect();
+            let mut used = std::collections::BTreeSet::new();
+            let mut auto_pairs = Vec::new();
+            for name in &names {
+                if used.contains(name) {
+                    continue;
+                }
+                let Some((_, com, min, max)) = measured.get(name) else { continue };
+                if min[axis] <= offset && max[axis] >= offset {
+                    used.insert(name.clone());
+                    auto_pairs.push([name.clone(), name.clone()]);
+                    continue;
+                }
+                let mc = mirror_pt(*com);
+                let best = names
+                    .iter()
+                    .filter(|other| *other != name && !used.contains(*other))
+                    .filter_map(|other| {
+                        let (_, ocom, _, _) = measured.get(other)?;
+                        let d = cad_geom::ground_clearance::point_distance(mc, *ocom);
+                        Some((other, d))
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1));
+                if let Some((other, _)) = best {
+                    used.insert(name.clone());
+                    used.insert(other.clone());
+                    auto_pairs.push([name.clone(), other.clone()]);
+                }
+            }
+            auto_pairs
+        }
+    };
+    let mut results = Vec::with_capacity(pairs_list.len());
+    let (mut max_vol_diff, mut max_com_off, mut max_bbox_err) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let mut all_sym = true;
+    for [a, b] in pairs_list {
+        let (vol_a, com_a, min_a, max_a) = *measured.get(&a).ok_or_else(|| bad(cmd, format!("no measured body `{a}`")))?;
+        let (vol_b, com_b, min_b, max_b) = *measured.get(&b).ok_or_else(|| bad(cmd, format!("no measured body `{b}`")))?;
+        let vol_diff = (vol_a - vol_b).abs();
+        let vol_pct = 100.0 * vol_diff / vol_a.max(vol_b).max(1e-12);
+        let mc = mirror_pt(com_a);
+        let com_off = cad_geom::ground_clearance::point_distance(mc, com_b);
+        let (m_min, m_max) = mirror_box(min_a, max_a);
+        let mut bbox_err = 0.0_f64;
+        for i in 0..3 {
+            bbox_err = bbox_err.max((m_min[i] - min_b[i]).abs()).max((m_max[i] - max_b[i]).abs());
+        }
+        let vol_tol = vol_a.max(vol_b).max(1.0) * 1e-3 + tol;
+        let sym = com_off <= tol && bbox_err <= tol && vol_diff <= vol_tol;
+        all_sym &= sym;
+        max_vol_diff = max_vol_diff.max(vol_diff);
+        max_com_off = max_com_off.max(com_off);
+        max_bbox_err = max_bbox_err.max(bbox_err);
+        results.push(crate::schema::inspect::SymmetryPairResult {
+            a,
+            b,
+            symmetric: sym,
+            volume_diff_mm3: vol_diff,
+            volume_diff_pct: vol_pct,
+            centroid_offset_mm: com_off,
+            bbox_mirror_error_mm: bbox_err,
+        });
+    }
+    typed_reply(
+        cmd,
+        crate::schema::inspect::InspectSymmetryResult {
+            plane: plane_raw,
+            offset_mm: offset,
+            tolerance_mm: tol,
+            symmetric: all_sym,
+            max_volume_diff_mm3: max_vol_diff,
+            max_centroid_offset_mm: max_com_off,
+            max_bbox_mirror_error_mm: max_bbox_err,
+            pairs: results,
+            param_warnings: Vec::new(),
+        },
+    )
+}
+
+fn ground_clearance(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "inspect.ground_clearance";
+    let params: crate::schema::inspect::InspectGroundClearanceParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    if params.contacts.len() < 2 || params.contacts.len() > 64 {
+        return Err(bad(cmd, "`contacts` must name 2…64 contact bodies"));
+    }
+    if params.check.is_empty() || params.check.len() > 1000 {
+        return Err(bad(cmd, "`check` must name 1…1000 bodies"));
+    }
+    let up_raw = params.up.unwrap_or([0.0, 0.0, 1.0]);
+    let fwd_raw = params.forward.unwrap_or([1.0, 0.0, 0.0]);
+    if !up_raw.iter().all(|v| v.is_finite()) || !fwd_raw.iter().all(|v| v.is_finite()) {
+        return Err(bad(cmd, "`up` and `forward` must be finite 3D vectors"));
+    }
+    let world = s.world_state()?;
+    let defs = s.model.state();
+    let measure_box = |name: &str| -> Result<([f64; 3], [f64; 3], [f64; 3])> {
+        let b = world.body(name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
+        let m = measure_body(b, Some(&defs)).map_err(|e| bad(cmd, format!("measuring `{name}` failed: {e}")))?;
+        Ok((m.bbox.min.into(), m.bbox.max.into(), m.centroid.into()))
+    };
+    let mut contact_boxes = Vec::with_capacity(params.contacts.len());
+    for name in &params.contacts {
+        contact_boxes.push(measure_box(name)?);
+    }
+    let plane = cad_geom::ground_clearance::fit_ground_plane(&contact_boxes, up_raw, fwd_raw).map_err(|e| bad(cmd, e))?;
+    let mut bodies = Vec::with_capacity(params.check.len());
+    let mut min_clearance = f64::INFINITY;
+    let mut all_clear = true;
+    for name in &params.check {
+        let (min, max, _) = measure_box(name)?;
+        let clearance = cad_geom::ground_clearance::box_clearance(min, max, &plane);
+        let clears = clearance >= 0.0;
+        all_clear &= clears;
+        min_clearance = min_clearance.min(clearance);
+        bodies.push(crate::schema::inspect::GroundClearanceBody { body: name.clone(), clearance_mm: clearance, clears });
+    }
+    typed_reply(
+        cmd,
+        crate::schema::inspect::InspectGroundClearanceResult {
+            plane_origin: plane.origin,
+            plane_normal: plane.normal,
+            deck_angle_deg: plane.deck_angle_deg,
+            all_clear,
+            min_clearance_mm: min_clearance,
+            bodies,
+            param_warnings: Vec::new(),
+        },
+    )
+}
+
 #[cfg(test)]
 mod unmeasured_tests {
     use super::*;
@@ -2714,5 +2904,55 @@ mod body_pattern_measure_tests {
         assert_ne!(plate["bbox"]["min"], copy2["bbox"]["min"]);
         // The second copy is the next one along `dir2`.
         assert!((copy2["bbox"]["min"][1].as_f64().unwrap() - 40.0).abs() < 1e-6, "{copy2}");
+    }
+
+    #[test]
+    fn inspect_symmetry_checks_mirrored_pairs_and_detects_asymmetry() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 5, "corner": [0, 10, 0], "body_name": "WingL"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 5, "corner": [0, -30, 0], "operation": "new", "body_name": "WingR"}));
+        let ok = run(&mut s, "inspect.symmetry", json!({"plane": "XZ", "pairs": [["WingL", "WingR"]]}));
+        assert_eq!(ok["symmetric"], true, "{ok}");
+        assert!(ok["max_volume_diff_mm3"].as_f64().unwrap() < 1e-6, "{ok}");
+        assert!(ok["max_centroid_offset_mm"].as_f64().unwrap() < 1e-6, "{ok}");
+        assert!(ok["max_bbox_mirror_error_mm"].as_f64().unwrap() < 1e-6, "{ok}");
+
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 10, "width": 22, "height": 5, "corner": [0, -30, 0], "operation": "new", "body_name": "WingR_Bad"}),
+        );
+        let bad_sym = run(&mut s, "inspect.symmetry", json!({"plane": "XZ", "pairs": [["WingL", "WingR_Bad"]]}));
+        assert_eq!(bad_sym["symmetric"], false, "{bad_sym}");
+        assert!(bad_sym["max_bbox_mirror_error_mm"].as_f64().unwrap() > 1.5, "{bad_sym}");
+    }
+
+    #[test]
+    fn inspect_ground_clearance_computes_deck_angle_and_strike() {
+        let mut s = Session::default();
+        // Main gear rests at z = 0, x = 0; tailwheel rests at z = 10, x = -100 (nose-up taildragger).
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, 0], "body_name": "MainGear"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 10, "width": 10, "height": 10, "corner": [-105, -5, 10], "operation": "new", "body_name": "TailWheel"}),
+        );
+        // Propeller tip extends to z = -2 at x = 50 (below the inclined ground line z = -5 -> clears by ~3 mm).
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 4, "width": 4, "height": 20, "corner": [48, -2, -2], "operation": "new", "body_name": "PropClear"}),
+        );
+        // Lower propeller tip extends to z = -10 at x = 50 (strikes ground line z = -5 by ~5 mm).
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 4, "width": 4, "height": 20, "corner": [48, -2, -10], "operation": "new", "body_name": "PropStrike"}),
+        );
+        let r = run(&mut s, "inspect.ground_clearance", json!({"contacts": ["MainGear", "TailWheel"], "check": ["PropClear", "PropStrike"]}));
+        assert_eq!(r["all_clear"], false, "{r}");
+        assert!(r["bodies"][0]["clears"].as_bool() == Some(true), "{r}");
+        assert!(r["bodies"][1]["clears"].as_bool() == Some(false), "{r}");
+        assert!(r["bodies"][1]["clearance_mm"].as_f64().unwrap() < 0.0, "{r}");
     }
 }
