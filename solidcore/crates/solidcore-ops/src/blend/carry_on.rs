@@ -172,6 +172,20 @@ pub trait CarryOnOps {
         carried: &Self::Body,
         rounded: &Self::Body,
     ) -> Result<bool, Self::Error>;
+    /// Whether a carried-on round rolled off the edge's other face onto a sharp edge even where
+    /// the other face still survives elsewhere (such as outside a rib's ends): used to warn when
+    /// clipping cuts the round off rather than refusing a body that `main` builds.
+    ///
+    /// # Errors
+    /// The application's.
+    fn rolled_off_other_face_partial(
+        &self,
+        _face: &CarriedFace,
+        _carried: &Self::Body,
+        _rounded: &Self::Body,
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
     /// Whether `face` survives in `joined`, by its history where `history` holds, else by where
     /// it lies.
     ///
@@ -221,14 +235,19 @@ fn nothing<E>(what: &'static str) -> impl FnOnce() -> StepFailure<E> {
     }
 }
 
-/// A blend carried on past its flat face: the body, and whether its history runs through the
-/// steps (`false` where the fallback route built it, whose history is not composed).
+/// A blend carried on past its flat face: the body, whether its history runs through the
+/// steps (`false` where the fallback route built it, whose history is not composed), and whether a
+/// round was cut off at a sharp edge beside its face.
 #[derive(Debug)]
 pub struct Carried<B> {
     /// The asked body with what the blend adds joined to it.
     pub body: B,
     /// Whether `body`'s history is the steps' own.
     pub history: bool,
+    /// When a carried-on round ran past a sharp edge beside its face and was cut off there, the
+    /// fraction `d / contact` of the requested size that fits without passing that edge (or `0.0`
+    /// when the caller's own refusal names the fitting size). `None` otherwise.
+    pub cut_off_ratio: Option<f64>,
 }
 
 fn polygon(outline: &[[f64; 2]]) -> Loop2 {
@@ -382,6 +401,7 @@ pub fn roll_on_end<O: CarryOnOps>(
     Ok(round.is_added(before, after).then_some(Carried {
         body: joined,
         history: true,
+        cut_off_ratio: None,
     }))
 }
 
@@ -554,12 +574,14 @@ fn between_ends<O: CarryOnOps>(
         checked(join(body, &added)).map(|body| Carried {
             body,
             history: true,
+            cut_off_ratio: None,
         })
     };
     let in_parts = || {
         checked(join(&beyond, &rounded)).map(|body| Carried {
             body,
             history: false,
+            cut_off_ratio: None,
         })
     };
     let lost = match ops.boolean(&within, &rounded, CarryOnBool::Cut) {
@@ -925,6 +947,7 @@ fn opened<O: CarryOnOps>(
         Ok(OverHoles::Built(Carried {
             body: joined,
             history: true,
+            cut_off_ratio: None,
         }))
     } else {
         Err(StepFailure {
@@ -1205,29 +1228,28 @@ pub fn carry_on<O: CarryOnOps>(
             .chain(&raised.feet)
             .chain(&raised.bores)
             .any(|r| region_overlaps_fill(c, &bounds, r));
-        let check_straight_clip = if rolled_onto_other {
+        let main_rolled_clip = if rolled_onto_other {
             if !ops
                 .carried_face_survives(c, &joined, history)
                 .map_err(failed("checking the carried face"))?
             {
                 return Err(None);
             }
-            c.other_turns.is_none()
-                && (raised.ledge || (raised.faces.len() > 1 && !has_overlapping_feature))
+            raised.ledge
         } else {
             false
         };
-        // When the blend rolled off the other face onto its sharp edge yet still ran past this
-        // face's ledge (`raised.ledge`) or a split face without overlapping features (#44096), or
-        // when this face ends wholly past the round's level along straight, sharp, falling edge(s)
-        // (`raised.straight_ledge_edge`, e.g. a slot rim or flat rib top) with no holes/pins/bores
-        // overlapping the fill, reject any result where clipping `fill` to `keep` actually chopped
-        // material off `fill` (leaving a vertical ridge over the slot or past the rib's top). A
-        // low rib on a split floor whose rolled round ends before the slot clips nothing and still
-        // builds (#41569).
-        if check_straight_clip
-            || (c.other_turns.is_none() && raised.straight_ledge_edge && !has_overlapping_feature)
-        {
+        let refuse_clip = main_rolled_clip
+            || (c.other_turns.is_none() && raised.straight_ledge_edge && !has_overlapping_feature);
+        let warn_clip = !refuse_clip
+            && c.other_turns.is_none()
+            && ((rolled_onto_other && raised.faces.len() > 1 && !has_overlapping_feature)
+                || ((raised.ledge || (raised.faces.len() > 1 && !has_overlapping_feature))
+                    && ops
+                        .rolled_off_other_face_partial(c, &carried, &rounded)
+                        .map_err(failed("checking the rolled face"))?));
+        let mut cut_off_ratio = None;
+        if refuse_clip || warn_clip {
             let what = "measuring the kept material";
             let fill_vol = ops.volume(&fill).map_err(failed(what))?;
             let clipped = if let Some(kept_body) = added.as_ref() {
@@ -1243,7 +1265,10 @@ pub fn carry_on<O: CarryOnOps>(
                 true
             };
             if clipped {
-                return Err(None);
+                if refuse_clip {
+                    return Err(None);
+                }
+                cut_off_ratio = Some(0.0);
             }
         }
         let what = "measuring the result";
@@ -1251,6 +1276,7 @@ pub fn carry_on<O: CarryOnOps>(
             Ok(Carried {
                 body: joined,
                 history,
+                cut_off_ratio,
             })
         } else {
             Err(Some(StepFailure {

@@ -259,8 +259,9 @@ fn open_loops(body: &Body) -> Result<usize> {
 pub(crate) fn or_carried_on(plain: Result<Body>, body: &Body, edges: &[Vec3], reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Body> {
     match (plain, edges) {
         (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })), [pick]) => {
+            let hint = fit_from_error(&e);
             attempts::run_opt("app.carried_on.concave_overflow_round", || {
-                concave_overflow_round(body, *pick, reach, PastTurn::OtherSection, Beside::Read, blend)
+                concave_overflow_round_hint(body, *pick, reach, PastTurn::OtherSection, Beside::Read, hint, blend)
             })?
             .ok_or(e)
         }
@@ -576,9 +577,10 @@ fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
                 if crate::watch::cancelled() {
                     return Err(crate::watch::cancelled_error("fillet"));
                 }
+                let hint = fit_from_error(&e);
                 or_refused(e, || {
                     attempts::run_opt("app.fillet.concave_overflow_round", || {
-                        concave_rolling_round(body, *pick, radius, |carried| straight(carried, one(carried)?))
+                        concave_rolling_round_hint(body, *pick, radius, hint, |carried| straight(carried, one(carried)?))
                     })
                 })
                 .map(|b| (b, Vec::new()))
@@ -1119,16 +1121,43 @@ fn concave_overflow_round(
     beside: Beside,
     blend: impl Fn(&Body) -> Result<Body>,
 ) -> Result<Option<Body>> {
+    concave_overflow_round_hint(body, pick, reach, past_turn, beside, None, blend)
+}
+
+/// [`concave_overflow_round`], with `hint_fit` (the largest size that fits named by SMLib's own
+/// refusal, if any) so a cut-off carried-on round can report it ([`take_cut_off_round`]).
+fn concave_overflow_round_hint(
+    body: &Body,
+    pick: Vec3,
+    reach: f64,
+    past_turn: PastTurn,
+    beside: Beside,
+    hint_fit: Option<f64>,
+    blend: impl Fn(&Body) -> Result<Body>,
+) -> Result<Option<Body>> {
     // Each step checked as it is built: one whose result the check refuses fails that step, so
     // the caller never gets a body the feature's check refuses later.
-    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, reach, (false, past_turn, beside), blend)).0
+    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, reach, (false, past_turn, beside, hint_fit), blend)).0
 }
 
 /// [`concave_overflow_round`] of a round of `radius`, which rolls on over the end of a face lower than
 /// it ([`solidcore_ops::blend_over_holes`]).
+#[cfg(test)]
 fn concave_rolling_round(body: &Body, pick: Vec3, radius: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+    concave_rolling_round_hint(body, pick, radius, None, blend)
+}
+
+/// [`concave_overflow_round_hint`] of a round of `radius`, which rolls on over the end of a face
+/// lower than it ([`solidcore_ops::blend_over_holes`]).
+fn concave_rolling_round_hint(
+    body: &Body,
+    pick: Vec3,
+    radius: f64,
+    hint_fit: Option<f64>,
+    blend: impl Fn(&Body) -> Result<Body>,
+) -> Result<Option<Body>> {
     crate::validation::validating(crate::Validation::EachStep, || {
-        carried_on_round(body, pick, radius, (true, PastTurn::SameSection, Beside::Read), blend)
+        carried_on_round(body, pick, radius, (true, PastTurn::SameSection, Beside::Read, hint_fit), blend)
     })
     .0
 }
@@ -1155,7 +1184,16 @@ fn carried_on_failure((what, why, cause): FailedStep) -> KernelError {
 /// face in `rounded` and the blend face meets `other`'s far edge (parallel to `along`) at an
 /// angle past half the kernel's angle tolerance from `other`'s normal (0.25°, whereas an exact fit
 /// is tangent to `other` within that bound and edge-contact rollover is at least 0.5°).
-fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carried: &Body, rounded: &Body, along: [f64; 3]) -> Result<bool> {
+fn rolled_off_other_face(
+    body: &Body,
+    rec: &Faces,
+    e: usize,
+    c_face: usize,
+    carried: &Body,
+    rounded: &Body,
+    along: [f64; 3],
+    allow_surviving_other: bool,
+) -> Result<bool> {
     use crate::history::FaceOrigin;
     let Some(other) = rec.faces_of(e).into_iter().map(|f| f as usize).find(|&f| f != c_face) else {
         return Ok(false);
@@ -1172,11 +1210,18 @@ fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carr
             .collect::<Vec<_>>()
     };
     let other_on_carried = on_carried(other);
+    if !allow_surviving_other {
+        let survives = |f: usize| rh.faces.iter().any(|rf| rf.origins.contains(&FaceOrigin::Face { operand: 0, face: f }));
+        if other_on_carried.iter().any(|&oc| survives(oc)) {
+            return Ok(false);
+        }
+    }
     let own_on_carried = on_carried(c_face);
     let rf = Faces::of(rounded)?;
     let mut candidates = Vec::new();
     for (bf, prov) in rh.faces.iter().enumerate() {
-        if prov.change != crate::history::Change::Generated && !prov.origins.iter().any(|o| matches!(o, FaceOrigin::Edge { operand: 0, .. })) {
+        let generated = allow_surviving_other && prov.change == crate::history::Change::Generated;
+        if !generated && !prov.origins.iter().any(|o| matches!(o, FaceOrigin::Edge { operand: 0, .. })) {
             continue;
         }
         for u in rf.uses(bf) {
@@ -1191,7 +1236,7 @@ fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carr
                             .is_some_and(|p| set.iter().any(|&oc| p.origins.contains(&FaceOrigin::Face { operand: 0, face: oc })))
                 })
             };
-            if !touches(&own_on_carried) && !touches(&other_on_carried) {
+            if !touches(&own_on_carried) && (!allow_surviving_other || !touches(&other_on_carried)) {
                 candidates.push((bf, ue));
             }
         }
@@ -1272,7 +1317,7 @@ fn straight_over_mouths_of(
         let on_carried = |carried: &Body| straight_over_mouths_of(carried, blend(carried)?, picks, (contact, beside), blend, left);
         let traced = |carried: &Traced| carried.blended(&[*pick], &[e], on_carried);
         for c in &found {
-            if let Some(b) = carried_on_found(body, (&[*c], &rec, e), (contact.reach(), PastTurn::SameSection, beside, false), traced)?
+            if let Some(b) = carried_on_found(body, (&[*c], &rec, e), (contact.reach(), PastTurn::SameSection, beside, false, None), traced)?
                 && mouths_run_on(body, *pick, contact, &b)?.is_none()
             {
                 return Ok(Some(b));
@@ -1330,7 +1375,7 @@ fn carried_on_round(
     body: &Body,
     pick: Vec3,
     reach: f64,
-    (rolls, past_turn, beside): (bool, PastTurn, Beside),
+    (rolls, past_turn, beside, hint_fit): (bool, PastTurn, Beside, Option<f64>),
     blend: impl Fn(&Body) -> Result<Body>,
 ) -> Result<Option<Body>> {
     // Where it applies: one edge picked, a body the kernel holds, and a face to carry on.
@@ -1371,6 +1416,7 @@ fn carried_on_round(
         }
         match over_holes {
             Ok(solidcore_ops::OverHoles::Built(c)) => {
+                record_cut_off_round(c.cut_off_ratio, hint_fit, reach);
                 return Ok(Some(carried_over_body(c, body, e)));
             }
             Ok(solidcore_ops::OverHoles::Refused) => return lost.take().map_or(Ok(None), |lost| Err(feature_lost(lost))),
@@ -1394,7 +1440,7 @@ fn carried_on_round(
         keep_found = no_ledge;
     }
     if !rolls {
-        return carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside, rolls), blend);
+        return carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside, rolls, hint_fit), blend);
     }
     let measured = |err| crate::body::ops_failure("measuring the ends of the two faces", err);
     // A ball that needs the ends of both faces: the face to carry on is the one that leaves no ledge,
@@ -1412,11 +1458,11 @@ fn carried_on_round(
         // Built all the same, for what stands in its way: where the round is refused for a boss or a hole
         // beside the edge, that refusal stands, and none is made on the other face instead
         // (solidcraft#38840). A body from here is not the round, or is made again below.
-        carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside, rolls), blend)?;
+        not_noting_cut_off_rounds(|| carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside, rolls, None), blend))?;
         keep_found.retain(|c| !ledged(c));
     }
     if !keep_found.is_empty()
-        && let Some(b) = carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside, rolls), blend)?
+        && let Some(b) = carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside, rolls, hint_fit), blend)?
     {
         return Ok(Some(b));
     }
@@ -1649,7 +1695,8 @@ fn size_that_builds(asked: f64, sized: impl Fn(f64) -> Result<()>, build: impl F
     // as the note says it, to six decimals, and never more than was named
     let six = |at: f64| (at * 1e6).floor() / 1e6;
     let named = named_fit(&why).map(six).filter(|at| *at > 0.0 && *at < asked)?;
-    let builds = |at: f64| !cancelled() && crate::validation::validating(crate::Validation::EachStep, || build(at)).0.is_ok();
+    let builds =
+        |at: f64| !cancelled() && not_noting_cut_off_rounds(|| crate::validation::validating(crate::Validation::EachStep, || build(at)).0).is_ok();
     if !builds(named) {
         return None;
     }
@@ -1684,6 +1731,57 @@ fn builds_without<T>(body: &Body, holes: &[solidcore_ops::OpenHole], blend: impl
     crate::validation::validating(crate::Validation::EachStep, || blend(&closed)).0.map(drop)
 }
 
+thread_local! {
+    /// `[largest_that_fits, asked]` of a carried-on round this thread built cut off at a sharp
+    /// edge beside its face ([`take_cut_off_round`], solidcraft#44096).
+    static CUT_OFF_ROUND: std::cell::Cell<Option<[f64; 2]>> = const { std::cell::Cell::new(None) };
+}
+
+/// `[largest, asked]` of a carried-on round this thread built cut off at a sharp edge beside its
+/// face, forgetting it. `largest` is the largest size that fits without being cut off (or `0.0`
+/// when none was determined), and `asked` is the requested size.
+#[must_use]
+pub fn take_cut_off_round() -> Option<[f64; 2]> {
+    CUT_OFF_ROUND.with(std::cell::Cell::take)
+}
+
+/// Run `f`, keeping whatever was noted for [`take_cut_off_round`] before and discarding any note
+/// from `f`: for trial builds (such as radius searches) whose result is not kept.
+fn not_noting_cut_off_rounds<T>(f: impl FnOnce() -> T) -> T {
+    let earlier = take_cut_off_round();
+    let made = f();
+    CUT_OFF_ROUND.with(|c| c.set(earlier));
+    made
+}
+
+/// Note a cut-off round whose largest fitting size is `largest` where `asked` was requested,
+/// keeping the tightest against its size when several edges in one feature are built.
+fn note_cut_off_round(largest: f64, asked: f64) {
+    CUT_OFF_ROUND.with(|c| {
+        if c.get().is_none_or(|[l, a]| largest * a < l * asked) {
+            c.set(Some([largest, asked]));
+        }
+    });
+}
+
+/// The largest size that fits named by SMLib's own `TooLarge` refusal, if any.
+fn fit_from_error(e: &KernelError) -> Option<f64> {
+    match e {
+        KernelError::TooLarge(why) => named_fit(why),
+        _ => None,
+    }
+}
+
+/// Record [`CUT_OFF_ROUND`] when a carried-on round was cut off at a sharp edge beside its face.
+fn record_cut_off_round(cut_off_ratio: Option<f64>, hint_fit: Option<f64>, asked: f64) {
+    let Some(ratio) = cut_off_ratio else { return };
+    let largest = hint_fit
+        .filter(|&f| f.is_finite() && f > 0.0 && f < asked)
+        .or_else(|| (ratio.is_finite() && ratio > 0.0 && ratio < 1.0).then_some(asked * ratio))
+        .unwrap_or(0.0);
+    note_cut_off_round(largest, asked);
+}
+
 /// The recipe [`solidcore_ops::carry_on`] on `body`'s edge `e` with its carried faces `found`, for a
 /// blend of `reach`.
 ///
@@ -1693,7 +1791,7 @@ fn builds_without<T>(body: &Body, holes: &[solidcore_ops::OpenHole], blend: impl
 fn carried_on_found(
     body: &Body,
     (found, rec, e): (&[solidcore_ops::CarriedFace], &Faces, usize),
-    (reach, past_turn, beside, rolls): (f64, PastTurn, Beside, bool),
+    (reach, past_turn, beside, rolls, hint_fit): (f64, PastTurn, Beside, bool, Option<f64>),
     blend: impl Fn(&Traced) -> Result<Traced>,
 ) -> Result<Option<Body>> {
     let asked = Traced::asked(body);
@@ -1735,7 +1833,10 @@ fn carried_on_found(
         STOPPED_PAST_TURNS.with(|n| n.set(n.get().saturating_add(1)));
     }
     match carried {
-        Ok(Some(c)) if lost.get().is_none() => Ok(Some(carried_over_body(c, body, e))),
+        Ok(Some(c)) if lost.get().is_none() => {
+            record_cut_off_round(c.cut_off_ratio, hint_fit, reach);
+            Ok(Some(carried_over_body(c, body, e)))
+        }
         Ok(_) => match (refused.into_inner(), lost.take()) {
             (Some((e, code)), _) => Err(crate::failure::remember(e, code)),
             (None, Some(lost)) => Err(feature_lost(lost)),
@@ -2018,7 +2119,15 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
 
     fn rolled_off_other_face(&self, c: &solidcore_ops::CarriedFace, carried: &Traced, rounded: &Traced) -> Result<bool> {
         let Some((rec, e)) = self.faces else { return Ok(false) };
-        rolled_off_other_face(self.body, rec, e, c.face, &carried.body, &rounded.body, c.along)
+        rolled_off_other_face(self.body, rec, e, c.face, &carried.body, &rounded.body, c.along, false)
+    }
+
+    fn rolled_off_other_face_partial(&self, c: &solidcore_ops::CarriedFace, carried: &Traced, rounded: &Traced) -> Result<bool> {
+        if !self.rolls {
+            return Ok(false);
+        }
+        let Some((rec, e)) = self.faces else { return Ok(false) };
+        rolled_off_other_face(self.body, rec, e, c.face, &carried.body, &rounded.body, c.along, true)
     }
 
     fn keeps_features(&self, joined: &Traced) -> Result<bool> {
@@ -2578,7 +2687,7 @@ fn fillet_max_why_removing(body: &Body, edges: &[Vec3], radius: f64, hint: Optio
     let removed = std::cell::RefCell::new(Vec::new());
     let widths = || widths_beside(body, edges, solidcore_ops::Blend::Round);
     let blend = |r: f64| -> Result<Body> {
-        let (rounded, gone) = rounds.round(edges, r)?;
+        let (rounded, gone) = not_noting_cut_off_rounds(|| rounds.round(edges, r))?;
         if !gone.is_empty() {
             removed.borrow_mut().push((r, gone));
         }
