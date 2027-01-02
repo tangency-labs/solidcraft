@@ -261,11 +261,15 @@ const MAX_FILE: u64 = 64 << 10;
 pub enum Value {
     Number(u32),
     Text(String),
+    /// Set, but to neither: no policy takes it.
+    Other,
 }
 
 /// One level of policy: each field is `None` until the administrator sets it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layer {
+    pub config_url: Option<String>,
+    pub config_signing_key: Option<String>,
     /// The valid values of [`LOCKS`], by the preference they set.
     pub settings: BTreeMap<&'static str, Setting>,
     /// The valid values of [`ALLOWS`], by feature: false turns it off.
@@ -378,6 +382,22 @@ impl Layer {
             None => None,
         };
         Layer {
+            config_url: match get(document::CONFIG_URL) {
+                Some(Value::Text(s)) => clean_feed_url(&s),
+                _ => None,
+            },
+            // A key that is set but isn't text stays set, as one no signature fits: dropped, it
+            // would let an unsigned document through.
+            config_signing_key: get(document::CONFIG_SIGNING_KEY).map(|value| match value {
+                Value::Text(key) => key,
+                other => {
+                    log::warn!(
+                        "policy: {} is {other:?}, expected text; the configuration document is refused until it is corrected",
+                        document::CONFIG_SIGNING_KEY
+                    );
+                    String::new()
+                }
+            }),
             settings,
             allowed,
             usage_statistics,
@@ -418,7 +438,9 @@ impl Layer {
 
     /// Whether any value is set.
     fn any(&self) -> bool {
-        !self.settings.is_empty()
+        self.config_url.is_some()
+            || self.config_signing_key.is_some()
+            || !self.settings.is_empty()
             || !self.allowed.is_empty()
             || self.usage_statistics.is_some()
             || self.update_check_hours.is_some()
@@ -444,6 +466,8 @@ impl Layer {
             }
         }
         Layer {
+            config_url: self.config_url.or(under.config_url),
+            config_signing_key: self.config_signing_key.or(under.config_signing_key),
             settings: self.settings,
             allowed: self.allowed,
             usage_statistics: self.usage_statistics.or(under.usage_statistics),
@@ -716,11 +740,11 @@ impl Policy {
             Layer::read(&|name| match object?.get(name)? {
                 // A number with a fraction (a macOS real, say) is read as its text.
                 serde_json::Value::Number(n) => match n.as_u64() {
-                    Some(n) => u32::try_from(n).ok().map(Value::Number),
+                    Some(n) => Some(u32::try_from(n).map_or(Value::Other, Value::Number)),
                     None => Some(Value::Text(n.to_string())),
                 },
                 serde_json::Value::String(s) => Some(Value::Text(s.clone())),
-                _ => None,
+                _ => Some(Value::Other),
             })
         };
         Policy {
@@ -732,7 +756,7 @@ impl Policy {
     }
 
     /// `self`, with `under` for the values `self` leaves unset.
-    fn or(self, under: Policy) -> Policy {
+    pub(crate) fn or(self, under: Policy) -> Policy {
         Policy {
             mandatory: self.mandatory.or(under.mandatory),
             recommended: self.recommended.or(under.recommended),
@@ -806,6 +830,19 @@ pub fn check_updates(app: &SolveApp) -> bool {
     app.policy.mandatory.check_for_updates().unwrap_or(app.preferences.check_updates)
 }
 
+/// Replace a remote layer while restoring personal choices for locks it removed.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn replace_managed(app: &mut SolveApp, mut policy: Policy) {
+    policy.own = std::mem::take(&mut app.policy.own);
+    let removed: Vec<_> = policy.own.keys().copied().filter(|key| !policy.locks(key)).collect();
+    for key in removed {
+        if let Some(value) = policy.own.remove(key) {
+            set(&mut app.preferences, key, &value);
+        }
+    }
+    app.policy = policy;
+}
+
 /// Give each preference a mandatory value sets that value. A preference that differs is the
 /// person's own choice (from the saved file, a reload or a shortcut such as the Donate pill's
 /// Hide): it is kept in [`Policy::own`] for when the policy goes. Cheap; runs every frame.
@@ -874,6 +911,7 @@ fn enforce_keeping(app: &mut SolveApp, keep_own: bool) {
 pub fn apply_settings_profile(app: &mut SolveApp) {
     let paths = app.policy.mandatory.settings_profiles.clone();
     if paths.is_empty() {
+        app.managed_config.profile_pending = app.policy.mandatory.config_url.is_some();
         return;
     }
     for path in paths {
@@ -1004,6 +1042,11 @@ pub fn usage_statistics_allowed(app: &SolveApp) -> bool {
 /// This computer's policy. The host reads it once at start; tests and the web app keep the default.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load() -> Policy {
+    crate::managed_config::with_cached(load_local())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn load_local() -> Policy {
     let file = std::env::var_os(FILE_ENV).and_then(|path| json_file(std::path::Path::new(&path)));
     system().or(file.unwrap_or_default())
 }
@@ -1034,7 +1077,9 @@ fn system() -> Policy {
             .filter_map(|hive| RegKey::predef(hive).open_subkey(path).ok())
             .map(|key| {
                 Layer::read(&|name| {
-                    key.get_value::<u32, _>(name).ok().map(Value::Number).or_else(|| key.get_value::<String, _>(name).ok().map(Value::Text))
+                    let number = key.get_value::<u32, _>(name).ok().map(Value::Number);
+                    let text = || key.get_value::<String, _>(name).ok().map(Value::Text);
+                    number.or_else(text).or_else(|| key.get_raw_value(name).ok().map(|_| Value::Other))
                 })
             })
             .fold(Layer::default(), Layer::or)
@@ -1119,6 +1164,80 @@ mod tests {
     fn one(policy: &str, value: Value) -> Option<Setting> {
         let pref = LOCKS.iter().find(|lock| lock.policy == policy).map(|lock| lock.pref)?;
         layer(&[(policy, value)]).settings.get(pref).cloned()
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn managed_config_document_priority_and_failures() {
+        use crate::managed_config::{refresh_with, resolve, validate};
+        let local = Policy::from_json(r#"{"ConfigUrl":"https://example.org/solidcraft.json","DefaultUnits":"mm"}"#);
+        let bytes = br#"{"Policies":{"DefaultUnits":"cm","CheckForUpdates":0,"ConfigUrl":"https://evil.example"},"Recommended":{"Theme":"light"},"Unknown":true}"#;
+        validate(bytes, "", &local).unwrap();
+        let document = resolve(bytes, false).unwrap();
+        assert!(document.mandatory.config_url.is_none());
+        let merged = local.clone().or(document);
+        assert_eq!(merged.mandatory.settings.get("default_units"), Some(&Setting::Text("mm".into())));
+        assert_eq!(merged.mandatory.check_for_updates(), Some(false));
+        assert_eq!(merged.recommended.settings.get("theme"), Some(&Setting::Text("light".into())));
+        assert!(refresh_with(local.clone(), &|_, _| Err("unreachable".into())).is_err());
+        assert!(validate(&vec![b' '; document::MAX_DOCUMENT_BYTES + 1], "", &local).is_err());
+        assert!(validate(b"{", "", &local).is_err());
+        assert!(validate(br#"{"Policies":3}"#, "", &local).is_err());
+
+        let (private, public) = solidcraft_engine::config_signing::keypair().unwrap();
+        let signature = solidcraft_engine::config_signing::sign(bytes, &private).unwrap();
+        let mut signed_local = local;
+        signed_local.mandatory.config_signing_key = Some(public);
+        validate(bytes, &signature, &signed_local).unwrap();
+        let cache = crate::managed_config::identity(&signed_local).unwrap();
+        let envelope = serde_json::to_vec(&(bytes.to_vec(), signature.clone())).unwrap();
+        crate::managed_config::save(&cache, &envelope).unwrap();
+        let cached = crate::managed_config::with_cached(signed_local.clone());
+        assert_eq!(cached.mandatory.check_for_updates(), Some(false));
+        let invalid_signature = refresh_with(signed_local.clone(), &|url, _| {
+            Ok(if url.ends_with(document::SIGNATURE_SUFFIX) { vec![b'0'; 128] } else { bytes.to_vec() })
+        });
+        assert!(invalid_signature.is_err());
+        assert_eq!(crate::managed_config::with_cached(signed_local.clone()), cached);
+        assert!(refresh_with(signed_local.clone(), &|_, _| Err("unreachable".into())).is_err());
+        assert_eq!(crate::managed_config::with_cached(signed_local.clone()), cached);
+        std::fs::remove_file(cache).unwrap();
+
+        assert!(validate(br#"{"Policies":{}}"#, &signature, &signed_local).is_err());
+        // A key that is set but can't be used refuses the document, signed or not.
+        for key in ["3", "4294967296", "1.5", "true", "null", "[]", "{}", r#""""#, r#""abc""#] {
+            let set = Policy::from_json(&format!(r#"{{"ConfigUrl":"https://example.org/solidcraft.json","ConfigSigningKey":{key}}}"#));
+            assert!(set.mandatory.config_signing_key.is_some(), "{key}");
+            for signature in ["", signature.as_str()] {
+                assert!(validate(bytes, signature, &set).is_err(), "{key}");
+            }
+            assert!(refresh_with(set, &|_, _| Ok(bytes.to_vec())).is_err(), "{key}");
+        }
+        // A failed refresh never produces a replacement for the last applied policy.
+        let last_good = merged.clone();
+        let result = refresh_with(signed_local, &|_, _| Err("unreachable".into()));
+        let retained = result.unwrap_or(merged);
+        assert_eq!(retained, last_good);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn managed_config_theme_cached_file_requires_its_pin() {
+        use sha2::{Digest, Sha256};
+        let bytes = br##"{"format":"solidcraft-theme/1","name":"Managed","base":"dark","colors":{"panel":"#010203"}}"##;
+        let hash = format!("{:x}", Sha256::digest(bytes));
+        let path = crate::managed_fetch::cache_path("theme", &hash).unwrap();
+        crate::managed_config::save(&path, bytes).unwrap();
+        let doc = serde_json::json!({document::THEME_FILE: {document::URL: "https://example.org/theme.json", document::SHA256: hash}});
+        let applied = crate::managed_config::resolve(&serde_json::to_vec(&doc).unwrap(), false).unwrap();
+        assert_eq!(applied.mandatory.settings.get("theme_follow"), Some(&Setting::Text(path.to_string_lossy().into_owned())));
+        let entry = doc.get(document::THEME_FILE).unwrap();
+        assert!(crate::managed_config::asset_with(entry, "theme", true, &|_, _, _| Err("unreachable".into())).is_err());
+        assert!(crate::managed_config::resolve(&serde_json::to_vec(&doc).unwrap(), false).is_ok(), "last good theme survives failed download");
+        crate::managed_config::save(&path, b"tampered").unwrap();
+        assert!(crate::managed_config::resolve(&serde_json::to_vec(&doc).unwrap(), false).is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(crate::managed_config::resolve(&serde_json::to_vec(&doc).unwrap(), false).is_err());
     }
 
     #[test]
@@ -2334,6 +2453,53 @@ mod tests {
         }
         assert!(mobileconfig.contains(&format!("<string>{MACOS_DOMAIN}</string>")));
     }
+}
+
+/// The names in the managed configuration document (#32279): one https document an administrator
+/// names with the local policy [`document::CONFIG_URL`]. The document's keys are the policy value
+/// names above, so a value means the same thing in the registry, a configuration profile,
+/// `policy.json` and the document; this module adds only the names the document needs beyond them.
+pub mod document {
+    /// Local policy only: the https URL of the configuration document. Never read from the
+    /// document itself or from preferences.
+    pub const CONFIG_URL: &str = "ConfigUrl";
+    /// Local policy only: the public key the document must be signed with. Without it a document is
+    /// read unsigned; with it a document without a valid signature is refused.
+    pub const CONFIG_SIGNING_KEY: &str = "ConfigSigningKey";
+    /// The signature is a separate file at the document's URL with this suffix, over the
+    /// document's exact bytes, so no re-encoding of the document can change what was signed.
+    pub const SIGNATURE_SUFFIX: &str = ".sig";
+    /// The document's object of mandatory values: policy value names to values, as under
+    /// [`super::KEY`]. Update rules are ordinary values here (`UpdateCheckInterval`,
+    /// `UpdateFeedUrl`, `UpdateMaxVersion`).
+    pub const POLICIES: &str = "Policies";
+    /// The document's object of recommended values, with the names used under
+    /// [`super::RECOMMENDED`].
+    pub const RECOMMENDED: &str = super::RECOMMENDED;
+    /// The settings profile: an object inline, or a [`URL`] and [`SHA256`].
+    pub const SETTINGS_PROFILE: &str = super::SETTINGS_PROFILE;
+    /// A theme file by [`URL`] and [`SHA256`]; a built-in theme is the `Theme` value in
+    /// [`POLICIES`] or [`RECOMMENDED`].
+    pub const THEME_FILE: &str = super::THEME_FILE;
+    /// The custom view navigator (#32280): [`URL`], [`SHA256`], [`BODY`] and [`TEXTURE`].
+    pub const VIEW_NAVIGATOR: &str = "ViewNavigator";
+    /// The plugins to install (#32281): a list of [`ID`], [`VERSION`], [`URL`] and [`SHA256`].
+    pub const PLUGINS: &str = "Plugins";
+    /// An https URL, in an entry above.
+    pub const URL: &str = "Url";
+    /// The lowercase hex SHA-256 of the file at [`URL`]; a file that does not match is refused.
+    pub const SHA256: &str = "Sha256";
+    /// The body of the view navigator's design to show.
+    pub const BODY: &str = "Body";
+    /// The texture of the view navigator's body.
+    pub const TEXTURE: &str = "Texture";
+    /// A plugin's id.
+    pub const ID: &str = "Id";
+    /// A plugin's exact version.
+    pub const VERSION: &str = "Version";
+    /// The largest document, theme, navigator design or plugin read from a URL, in bytes, unless a
+    /// kind of file sets its own smaller limit.
+    pub const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
 }
 
 #[cfg(test)]

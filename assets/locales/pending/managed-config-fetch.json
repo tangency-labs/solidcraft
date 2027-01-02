@@ -1,0 +1,20 @@
+{
+  "ar": {
+    "managed.update_failed": "تعذّر تحديث الإعدادات المُدارة: {reason}؛ يجري استخدام آخر نسخة سليمة"
+  },
+  "en": {
+    "managed.update_failed": "Managed configuration could not be updated: {reason}; using the last good copy"
+  },
+  "he": {
+    "managed.update_failed": "לא ניתן היה לעדכן את התצורה המנוהלת: {reason}; נעשה שימוש בעותק התקין האחרון"
+  },
+  "ja": {
+    "managed.update_failed": "管理された構成を更新できませんでした: {reason}。最後の正常なコピーを使用しています"
+  },
+  "vi": {
+    "managed.update_failed": "Không thể cập nhật cấu hình được quản lý: {reason}; đang dùng bản tốt gần nhất"
+  },
+  "zh": {
+    "managed.update_failed": "无法更新托管配置：{reason}；正在使用上一个有效副本"
+  }
+}

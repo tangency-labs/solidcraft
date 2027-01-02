@@ -68,6 +68,8 @@ name = "sketch_target_bench"
 required-features = ["solver-profiling"]
 
 [dependencies]
+ed25519-dalek = { workspace = true }
+getrandom = { version = "0.2", features = ["js"] }
 # Security-scoped bookmarks of opened files and linked designs (Mac App Store build, #26091);
 # does nothing in any other build.
 solidcraft-bookmarks = { workspace = true }

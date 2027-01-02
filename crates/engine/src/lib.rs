@@ -17,6 +17,7 @@ pub mod browser_ahead;
 pub mod browser_find;
 pub mod capture;
 pub mod cmd;
+pub mod config_signing;
 pub mod control_auth;
 pub mod control_pending;
 pub mod cosmetic_threads;
