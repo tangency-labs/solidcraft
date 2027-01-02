@@ -425,7 +425,12 @@ fn wireframe_cylinder() -> SolveApp {
     s.execute("sketch.circle.center", &json!({"center":[0,0],"radius":10})).unwrap();
     s.execute("sketch.finish", &json!({})).unwrap();
     s.execute("solid.extrude", &json!({"distance":20})).unwrap();
-    let mut app = SolveApp::new(s, crate::Services::default());
+    wireframe_view(s)
+}
+
+/// `session` in Wireframe, seen level from the front without perspective.
+fn wireframe_view(session: solidcraft_engine::Session) -> SolveApp {
+    let mut app = SolveApp::new(session, crate::Services::default());
     app.set_origin_shown(false);
     app.ui.show_grid = false;
     app.ui.ground_shadow = false;
@@ -475,6 +480,176 @@ fn wireframe_silhouettes_follow_orbit_without_changing_rims_or_model_buffers() {
     settle_wireframe(&mut app);
     assert!(app.viewport.wireframe.model().is_none(), "leaving Wireframe releases its cache");
     assert!(app.viewport.wireframe.segments().is_empty());
+}
+
+fn near_segments(a: &[[Vec3; 2]], b: &[[Vec3; 2]]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.iter().zip(b).all(|(p, q)| p.dist(*q) < 1e-9))
+}
+
+/// A base, and a round arm beside it that a revolute joint turns about Z, in Wireframe; with the joint.
+fn wireframe_arm() -> (SolveApp, serde_json::Value) {
+    let mut s = solidcraft_engine_app::session();
+    for (name, command, shape) in [
+        ("Base", "solid.box", json!({"length":20,"width":20,"height":5})),
+        ("Arm", "solid.cylinder", json!({"base":[30,0,0],"radius":5,"height":20})),
+    ] {
+        s.execute("component.activate", &json!({"component":"root"})).unwrap();
+        s.execute("component.create", &json!({"name":name})).unwrap();
+        s.execute(command, &shape).unwrap();
+    }
+    s.execute("component.activate", &json!({"component":"root"})).unwrap();
+    s.execute("occurrence.ground", &json!({"occurrence":"Base:1","grounded":true})).unwrap();
+    let at = |part: &str| json!({"occurrence":part,"point":[0,0,0],"z":[0,0,1]});
+    let joint = s.execute("joint.create", &json!({"type":"revolute","a":at("Arm:1"),"b":at("Base:1")})).unwrap()["joint"].clone();
+    (wireframe_view(s), joint)
+}
+
+/// #46246: in Wireframe, a part Drive Joints poses lost the side outlines of its round faces until
+/// the drive was applied. They are the ones the view draws once it is, and follow each value.
+#[test]
+fn wireframe_outlines_follow_a_part_drive_joints_poses() {
+    use crate::dialogs::Kind;
+    use crate::dialogs_assembly::Asm;
+    let outlines = |app: &mut SolveApp| {
+        settle_wireframe(app);
+        app.viewport.wireframe.segments().to_vec()
+    };
+    let (mut app, _) = wireframe_arm();
+    let rest = outlines(&mut app);
+    app.start("joint.drive");
+    let ctx = egui::Context::default();
+    for value in ["40.3 deg", "80.7 deg"] {
+        let (mut applied, joint) = wireframe_arm();
+        applied.run("joint.drive", json!({"joint":joint,"values":[value]})).unwrap();
+        let applied = outlines(&mut applied);
+        // The base reaches 29 mm from the joint's axis, the arm's sides past 30.
+        assert!(applied.iter().any(|[a, _]| Vec3::new(a.x, a.y, 0.0).len() > 30.0), "the arm has outlines");
+        assert!(!near_segments(&applied, &rest), "{value} moves them");
+
+        let Some(Kind::Assembly(Asm::Drive { values, .. })) = app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("Drive Joints is open") };
+        values[0] = value.into();
+        for _ in 0..3 {
+            crate::preview::update(&mut app, &ctx);
+            app.preview.wait_for_worker();
+        }
+        crate::preview::update(&mut app, &ctx);
+        assert_eq!(app.preview.effective_replaced().len(), 1, "the preview draws the arm");
+        let posed = outlines(&mut app);
+        assert!(near_segments(&posed, &applied), "{value}: {} segments in the preview, {} once applied", posed.len(), applied.len());
+    }
+    // Hidden for a pick, the part is drawn where it stands.
+    app.preview.rolled_back = true;
+    assert!(near_segments(&outlines(&mut app), &rest), "the preview is hidden");
+    app.preview.rolled_back = false;
+    app.dialog = None;
+    crate::preview::update(&mut app, &ctx);
+    assert!(near_segments(&outlines(&mut app), &rest), "the drive is cancelled");
+}
+
+/// A Move in Wireframe drew what it moves by its edges alone too.
+#[test]
+fn wireframe_outlines_follow_a_body_move_previews() {
+    let mut app = wireframe_cylinder();
+    settle_wireframe(&mut app);
+    let rest = app.viewport.wireframe.segments().to_vec();
+    let revision = app.session.revision;
+    for (key, x) in [(1, 30.0), (2, 45.0)] {
+        let cmds = [("solid.move".to_string(), json!({"bodies":["Body1"],"translate":[x, 0, 7]}))];
+        let built = crate::move_preview::MovePreview::default().compute(&app, &cmds, crate::preview::colors(&app)).unwrap().unwrap();
+        app.preview.show_joint_drive(key, 0.0, built, "solid.move", revision);
+        settle_wireframe(&mut app);
+        let moved: Vec<_> = rest.iter().map(|s| s.map(|p| p + Vec3::new(x, 0.0, 7.0))).collect();
+        assert!(!moved.is_empty() && near_segments(app.viewport.wireframe.segments(), &moved), "moved by {x}");
+    }
+    app.preview.clear();
+    settle_wireframe(&mut app);
+    assert!(near_segments(app.viewport.wireframe.segments(), &rest));
+}
+
+/// A part posed anew on every frame still gets its topology prepared: a pose cancels nothing.
+#[test]
+fn wireframe_silhouette_preparation_survives_poses() {
+    use crate::wireframe_silhouettes::{Outlines, Source};
+    use solidcraft_engine::doc::IDENTITY;
+    let app = wireframe_cylinder();
+    let mesh = app.session.world_state().unwrap().bodies[0].mesh();
+    let at = |x: f64| {
+        let mut placement = IDENTITY;
+        placement[3][0] = x;
+        [(mesh.clone(), placement)]
+    };
+    let step = |outlines: &mut Outlines, posed: &[(std::sync::Arc<solidcraft_engine::geom::Mesh>, Mat)]| {
+        outlines.set_posed(posed);
+        outlines.advance(&app.cam, 7, |i| Source::new(posed.get(i)?.0.clone(), posed.get(i)?.1));
+    };
+    let settle = |outlines: &mut Outlines, x: f64| {
+        for frames in 1..100_000 {
+            step(outlines, &at(x));
+            if !outlines.busy() {
+                return frames;
+            }
+        }
+        panic!("the outlines of a posed body did not finish");
+    };
+    let mut still = Outlines::default();
+    still.set_model(Some(1), 0);
+    let whole = settle(&mut still, 50.0);
+    assert!(!still.segments().is_empty());
+    let mut driven = Outlines::default();
+    driven.set_model(Some(1), 0);
+    for frame in 0..whole {
+        step(&mut driven, &at(f64::from(frame) / 10.0));
+    }
+    assert!(settle(&mut driven, 50.0) < whole, "only the classification was left");
+    assert_eq!(driven.segments(), still.segments());
+    driven.set_posed(&[]);
+    assert!(!driven.busy() && driven.segments().is_empty(), "no preview, no outlines of it");
+}
+
+/// A new pose leaves the outlines of the bodies that stand where they are, in the same frame, and
+/// another view draws both again.
+#[test]
+fn wireframe_silhouettes_of_standing_bodies_stay_while_another_is_posed() {
+    use crate::wireframe_silhouettes::{Outlines, Source};
+    use solidcraft_engine::doc::IDENTITY;
+    let mut app = wireframe_cylinder();
+    let mesh = app.session.world_state().unwrap().bodies[0].mesh();
+    let at = |x: f64| {
+        let mut placement = IDENTITY;
+        placement[3][0] = x;
+        placement
+    };
+    let settle = |outlines: &mut Outlines, cam: &Camera, x: f64| {
+        for _ in 0..100_000 {
+            outlines.advance(cam, 7, |i| Source::new(mesh.clone(), at(if i == 0 { 0.0 } else { x })));
+            if !outlines.busy() {
+                return outlines.segments().to_vec();
+            }
+        }
+        panic!("the outlines did not finish");
+    };
+    let mut outlines = Outlines::default();
+    outlines.set_model(Some(1), 1);
+    let standing = settle(&mut outlines, &app.cam, 0.0);
+    assert!(!standing.is_empty());
+    for x in [50.0, 80.0] {
+        outlines.set_posed(&[(mesh.clone(), at(x))]);
+        assert_eq!(outlines.segments(), standing, "the standing body keeps its outlines");
+        let both = settle(&mut outlines, &app.cam, x);
+        let (first, posed) = both.split_at(standing.len());
+        assert_eq!(first, standing);
+        let moved: Vec<_> = standing.iter().map(|s| s.map(|p| p + Vec3::new(x, 0.0, 0.0))).collect();
+        assert!(near_segments(posed, &moved), "the posed body's stand at {x}");
+        assert_eq!(outlines.lines().count(), both.len());
+    }
+    app.cam.yaw += 0.7;
+    let turned = settle(&mut outlines, &app.cam, 80.0);
+    let (first, posed) = turned.split_at(turned.len() / 2);
+    assert_ne!(first, standing, "another view has other outlines");
+    let moved: Vec<_> = first.iter().map(|s| s.map(|p| p + Vec3::new(80.0, 0.0, 0.0))).collect();
+    assert!(near_segments(posed, &moved), "of both bodies");
+    outlines.set_posed(&[]);
+    assert_eq!(outlines.segments(), first, "without the preview the standing body's are left");
 }
 
 #[test]
