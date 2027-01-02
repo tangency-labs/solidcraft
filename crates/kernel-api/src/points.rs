@@ -80,6 +80,20 @@ pub enum ClassifiedPoint {
     },
 }
 
+/// Where a point lies against a body, for a question that needs no face and no normal there.
+/// Unlike [`crate::PointClass`] it names a region the kernel cannot tell the material of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointLocation {
+    /// Inside a material region.
+    Inside,
+    /// Outside material, including holes and cavities.
+    Outside,
+    /// Within the body's modelling tolerance of a face, an edge or a vertex.
+    On,
+    /// In a region of which the kernel cannot tell whether it is material.
+    Undecided,
+}
+
 /// The points and picks of one kernel ([`crate::OpKind::Points`]).
 pub trait Points: Backend {
     /// The distance from `a` to `b`, with its proved rounding bound.

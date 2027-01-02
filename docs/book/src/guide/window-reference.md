@@ -303,7 +303,8 @@ the picture rotation to the nearest quarter turn; releasing Shift resumes the un
 Under it, **Turn around the vertical axis** makes sideways mouse drags spin the model around the
 world's vertical axis instead of the screen's, while up and down drags still tilt over the top
 without a limit. Both default to off for every mouse
-preset.
+preset. To give the 3D mouse a style of its own, choose **Free** or **Turntable** under
+**Preferences → 3D mouse → Orbit style**.
 
 **Right drag orbits** (Preferences › Navigation, on by default) is shown where the mouse
 preset orbits on a right drag. Turning it off skips that orbit gesture. Right-click can still
@@ -323,6 +324,11 @@ where the centre is too far away for your zoom. Other planar edges face you at t
 A finished sketch curve uses its sketch plane, even for an open line. In its right-click menu, **Normal to Selection** keeps your zoom and **Look At**
 frames the whole sketch. A spatial curve without a known plane has no single viewing direction.
 Repeat to flip sides while keeping scale and projection.
+
+To choose which side is at the top of the screen, pick a flat face or a straight edge second:
+click the face to look at, then **Ctrl**-click the one for the top. The second face's outside
+points up, or the edge runs upwards, also after the view flips. A second pick that points
+straight at you or away from you changes nothing, and neither do further picks.
 
 With **SolidWorks (Middle orbit, Shift zoom)**, right-click a planar face, supported
 edge or finished sketch curve and choose **Normal to Selection** to use Look At.
@@ -487,7 +493,8 @@ it is on, the sketch's state no longer shows in the view's top-left corner.
 
 Command messages and errors show for a few seconds in the status chip at the bottom left of the
 view. Click the chip, or choose Help › **Messages…**, for every message of the session: newest
-first, errors in red, each line selectable, with **Copy all** for a bug report.
+first, errors in red, each line selectable, with **Copy all** for a bug report. While a tool is
+running, a click on its own hint goes to the tool, as if the hint were not there; its × closes it.
 
 ## Command search
 
@@ -543,6 +550,8 @@ for example "Laptop" and "Large monitor", and switches them at once. A profile h
   command lists, and the sketch modifier keys;
 - the interface language;
 - the keyboard shortcuts, the toolbar and the S box favourites;
+- your personal weld presets: applying a profile adds the ones you do not have, and never changes
+  or removes your own;
 - the imported theme it uses, so it travels with an exported profile.
 
 Settings that belong to the computer stay out: the 3D mouse (calibration, driver, speeds and

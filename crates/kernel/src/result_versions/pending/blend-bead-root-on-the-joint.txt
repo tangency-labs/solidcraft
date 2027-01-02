@@ -1,1 +1,0 @@
-blend: a bead's root edge is the joint's own curve instead of a cubic up to 0.01 mm beside it

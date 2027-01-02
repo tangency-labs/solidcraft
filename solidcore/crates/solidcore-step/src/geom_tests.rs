@@ -978,6 +978,46 @@ fn a_curve_that_refers_to_itself_is_an_error_never_a_crash() {
     assert!(e.contains("surface #10"), "{e}");
 }
 
+/// How deep definitions may be nested is asked of a curve or surface read before too: one is read, or
+/// refused as nested too deep, whatever was read before it. Trims of trims, the profile of a swept
+/// surface, offsets of offsets, and the curves of a curve on a surface.
+#[test]
+fn the_limit_of_nested_definitions_holds_in_every_order() {
+    const LINE: u64 = 12;
+    let trimmed = |id: u64, basis: u64| format!("#{id}=TRIMMED_CURVE('',#{basis},(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(1.)),.T.,.PARAMETER.);");
+    let mut data = format!("{BASE}#10=PLANE('',#4);#11=VECTOR('',#3,1.);#{LINE}=LINE('',#1,#11);");
+    // #101 to #120 each a trim of the one before; #201 to #220 each swept from one of them; #301
+    // to #320 offsets of the plane; #401 to #420 curves on those, over the trims.
+    for i in 1..=20 {
+        data += &trimmed(100 + i, if i == 1 { LINE } else { 99 + i });
+        data += &format!("#{}=SURFACE_OF_LINEAR_EXTRUSION('',#{},#11);", 200 + i, 100 + i);
+        data += &format!("#{}=OFFSET_SURFACE('',#{},1.,.F.);", 300 + i, if i == 1 { 10 } else { 299 + i });
+        data += &format!("#{}=SURFACE_CURVE('',#{},(#{}),.CURVE_3D.);", 400 + i, 100 + i, 300 + i);
+    }
+    let ex = file(&data);
+    let read = |reader: &mut Reader<'_>, id: u64| match id {
+        201..=320 => reader.surface(id).map(|s| format!("{s:?}")),
+        _ => reader.curve(id).map(|c| format!("{c:?}")),
+    };
+    let asked: Vec<u64> = [100, 200, 300, 400].iter().flat_map(|start| (1..=20).map(move |i| start + i)).collect();
+    let alone: Vec<_> = asked.iter().map(|id| read(&mut Reader::new(&ex, MM), *id)).collect();
+    // The line or the plane is one level below the first of each chain, and a profile one more.
+    for (id, got) in asked.iter().zip(&alone) {
+        let levels = id % 100 + u64::from(*id > 200 && *id < 300 || *id > 400);
+        assert_eq!(got.is_ok(), levels <= 12, "#{id}");
+        assert!(got.is_ok() || got.as_ref().is_err_and(|e| e.contains("nested more than 12 deep")), "#{id}: {got:?}");
+    }
+    let (mut up, mut down) = (Reader::new(&ex, MM), Reader::new(&ex, MM));
+    for (id, want) in asked.iter().zip(&alone) {
+        let got = read(&mut up, *id);
+        assert_eq!(got.as_ref().ok(), want.as_ref().ok(), "#{id} after those nested in it");
+        assert!(got.is_ok() || got.is_err_and(|e| e.contains("nested more than 12 deep")), "#{id}");
+    }
+    for (id, want) in asked.iter().zip(&alone).rev() {
+        assert_eq!(read(&mut down, *id).ok().as_ref(), want.as_ref().ok(), "#{id} after those it is nested in");
+    }
+}
+
 /// Every edge curve and face surface of every STEP file in `SOLIDCRAFT_STEP_CORPUS` (the
 /// tangency-labs/models files): read, written, read back. Run with `--ignored`.
 #[test]

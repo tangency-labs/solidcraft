@@ -14,8 +14,9 @@
 //! A wall swept along the direction from a spline is held between two such outlines, one that holds
 //! the part and one that lies in it ([`curves`]): what both say holds for the part.
 //!
-//! [`outlines`] reads a body, once; [`FlatPair`] answers for two bodies where they stand. Whatever
-//! is not flat, or not decided here, is the caller's to decide on the solids.
+//! [`Directions`] reads a body, once, along each direction a pair needs; [`FlatPair`] answers for two
+//! bodies where they stand. Whatever is not flat, or not decided here, is the caller's to decide on the
+//! solids.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
@@ -24,17 +25,19 @@ use cad_geom::det::DetMath;
 
 mod curved;
 mod curves;
+mod directions;
 mod pair;
 mod segments;
 
 pub use curved::{Curved, CurvedContact, GAP_EPS, curved};
+pub use directions::{Directions, Part};
 pub use pair::{FlatPair, MetLayers};
 
 use std::f64::consts::TAU;
 use std::sync::{Arc, Mutex};
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface, planar_faces_on, planar_regions_boolean, plane_section_regions};
+use solidcraft_kernel::{Body, BoolOp, FaceSurface, planar_faces_on, planar_regions_boolean, plane_section_regions};
 use solidcraft_math::prelude::*;
 
 use segments::{Boxed, clearance};
@@ -78,6 +81,11 @@ pub struct Outline {
 }
 
 impl Outline {
+    /// Where it comes among the outlines of its body.
+    fn rank(&self) -> directions::Rank {
+        (self.layers.iter().any(|l| l.least.is_some()), self.layers.len())
+    }
+
     /// Layer `i` as a part the same all through from `lo` to `hi` (levels of this outline) meets it,
     /// where holes across it are known exactly ([`Layer::narrowed`]). Worked out once for each. It
     /// tells whether a part between those levels shares volume with the layer, and how far it is from
@@ -110,7 +118,7 @@ impl Outline {
 }
 
 /// The part between two levels, the same section from one to the other.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Layer {
     lo: f64,
     hi: f64,
@@ -234,30 +242,6 @@ impl Layer {
         };
         near(self.lo) && near(self.hi) && self.segs.iter().all(usable) && self.least.as_deref().is_none_or(Layer::is_usable)
     }
-}
-
-/// Every way `body` is a stack of prisms with outlines of lines and arcs (or held between two such, for
-/// walls swept from splines), those of fewest layers first. None for a body that is not a flat part.
-pub fn outlines(body: &Body) -> Vec<Outline> {
-    let faces = body.face_count();
-    if body.is_mesh() || faces > MAX_FACES || body.is_surface() {
-        return Vec::new();
-    }
-    // A face with no analytic surface can only be a wall swept from a spline ([`curves::wall_curve`]).
-    let surfaces: Vec<Option<FaceSurface>> = (0..faces).map(|f| face_surface(body, f)).collect();
-    let mut axes: Vec<Vec3> = Vec::new();
-    for surface in surfaces.iter().flatten() {
-        if let FaceSurface::Plane { normal, .. } = surface
-            && axes.len() < MAX_AXES
-            && !axes.iter().any(|a| parallel(*a, normal.vec()))
-        {
-            axes.push(normal.vec());
-        }
-    }
-    let mut read: Vec<Outline> = axes.into_iter().filter_map(|n| outline_along(body, &surfaces, n)).collect();
-    // Those that are the part all the way through before those with holes across them.
-    read.sort_by_key(|o| (o.layers.iter().any(|l| l.least.is_some()), o.layers.len()));
-    read
 }
 
 fn parallel(a: Vec3, b: Vec3) -> bool {
@@ -387,44 +371,91 @@ fn on_a_wall(s: &Seg2, surfaces: &[Option<FaceSurface>], plane: &Plane) -> bool 
     })
 }
 
-/// The outline along `n`, when every face is a cap, a wall along `n` (flat, round or swept from a
-/// spline) or the wall of a hole across it. Only a cap begins or ends a wall, so a section between two
-/// levels with caps that no hole passes is the section all the way, as if the holes were not there.
-fn outline_along(body: &Body, surfaces: &[Option<FaceSurface>], n: Vec3) -> Option<Outline> {
+/// The caps of a body along a direction, and its walls that are no plain ones, as its faces tell.
+struct Caps {
+    /// Through the origin, along the direction.
+    plane: Plane,
+    /// The levels the caps are at, from the bottom up.
+    levels: Vec<f64>,
+    /// The faces that are walls of holes across, and those that are swept from splines.
+    across: Vec<usize>,
+    swept: Vec<usize>,
+}
+
+/// How far apart caps of a body of `size` are at two levels, and how near they are at one. Caps a rounding
+/// error apart are at one level. Past a metre that error may be more than a section is read to, and caps
+/// further apart than that, but too near to tell apart, leave the body unread: a boss lost between them
+/// could be deeper than a touch.
+fn level_steps(size: f64) -> (f64, f64) {
+    let same = 1e-9 * size.max(1.0);
+    (same, same.min(READ))
+}
+
+/// The caps along `n` of a body of `size` whose faces lie on `surfaces`, when every face is a cap, a wall
+/// along `n` (flat, round or swept from a spline) or the wall of a hole across it.
+fn caps_along(surfaces: &[Option<FaceSurface>], n: Vec3, size: f64) -> Option<Caps> {
     let plane = Plane::from_normal(Vec3::ZERO, n)?;
-    let (mut levels, mut across, mut walls) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut levels, mut across, mut swept) = (Vec::new(), Vec::new(), Vec::new());
     for (f, surface) in surfaces.iter().enumerate() {
         match surface {
             Some(FaceSurface::Plane { normal, point }) if parallel(normal.vec(), n) => levels.push(plane.height(*point)),
             Some(FaceSurface::Plane { normal, .. }) if is_square_to(normal.vec(), n, PARALLEL) => {}
             Some(FaceSurface::Cylinder { axis, .. }) if parallel(axis.vec(), n) => {}
             Some(FaceSurface::Cylinder { axis, .. } | FaceSurface::Cone { axis, .. }) if is_square_to(axis.vec(), n, PARALLEL) => across.push(f),
-            None => walls.push(curves::wall_curve(body, f, &plane)?),
+            None => swept.push(f),
             _ => return None,
         }
     }
     // (Holes across a part with curved walls are not read.)
-    if !walls.is_empty() && !across.is_empty() {
+    if !swept.is_empty() && !across.is_empty() {
         return None;
     }
-    let band = BAND * body.size().max(1.0);
-    // Caps a rounding error apart are at one level. Past a metre that error may be more than a section
-    // is read to, and caps further apart than that, but too near to tell apart, leave the body unread:
-    // a boss lost between them could be deeper than a touch.
-    let same = 1e-9 * body.size().max(1.0);
-    let near = same.min(READ);
+    let (same, near) = level_steps(size);
     levels.sort_by(f64::total_cmp);
     levels.dedup_by(|x, y| (*x - *y).abs() <= near);
     if levels.len() > MAX_LEVELS || levels.windows(2).any(|w| matches!(w, [lo, hi] if hi - lo <= same)) {
         return None;
     }
+    Some(Caps { plane, levels, across, swept })
+}
+
+/// The least the rank of the outline along `caps` can be, `traces` those of its walls: no outline
+/// ([`outline_along`]) comes before it. A wall that runs from one level to the next shows in the section
+/// between them, or the part is not read ([`is_whole`]): so there is a layer there, of one piece at least.
+/// A round hole across whose axis is in such a layer passes it, and has it cut into pieces, one with the
+/// axis in it, which the hole passes too.
+fn least_rank(surfaces: &[Option<FaceSurface>], caps: &Caps, traces: &[Trace], size: f64) -> directions::Rank {
+    let near = level_steps(size).1;
+    // (A section is taken further than this from the levels it is between: [`clear_level`].)
+    let crossed = |lo: f64, hi: f64| traces.iter().any(|t| t.lo <= lo + 0.5 * near && t.hi >= hi - 0.5 * near);
+    let shown: Vec<(f64, f64)> =
+        caps.levels.windows(2).filter_map(|w| if let [lo, hi] = w { Some((*lo, *hi)) } else { None }).filter(|(lo, hi)| crossed(*lo, *hi)).collect();
+    let passes = |f: &usize| match surfaces.get(*f) {
+        Some(Some(FaceSurface::Cylinder { origin, radius, .. })) if *radius > 4.0 * near => {
+            let level = caps.plane.height(*origin);
+            shown.iter().any(|(lo, hi)| *lo <= level && level <= *hi)
+        }
+        _ => false,
+    };
+    (caps.across.iter().any(passes), shown.len().max(1))
+}
+
+/// The outline of `body`, whose faces lie on `surfaces`, along `caps`. Only a cap begins or ends a wall, so
+/// a section between two levels with caps that no hole passes is the section all the way, as if the holes
+/// were not there. `known`: the traces of its walls, where they were found before.
+fn outline_along(body: &Body, surfaces: &[Option<FaceSurface>], caps: &Caps, known: Option<Vec<Trace>>) -> Option<Outline> {
+    let Caps { plane, levels, across, swept } = caps;
+    let plane = *plane;
+    let (same, near) = level_steps(body.size());
+    let walls: Vec<_> = swept.iter().map(|f| curves::wall_curve(body, *f, &plane)).collect::<Option<_>>()?;
+    let band = BAND * body.size().max(1.0);
     // A part of one layer has every wall in its section: walls with more pieces than a section may have
     // leave it unread before it is cut.
     if levels.len() == 2 && curves::too_many_pieces(&walls, band) {
         return None;
     }
-    let traces = traces(body, surfaces, &plane)?;
-    let bands = if across.is_empty() { Vec::new() } else { hole_bands(body, surfaces, &across, &plane)? };
+    let traces = known.map_or_else(|| traces(body, surfaces, &plane), Some)?;
+    let bands = if across.is_empty() { Vec::new() } else { hole_bands(body, surfaces, across, &plane)? };
     // Which side of each hole's wall the material is on is asked first where there are fewer holes than
     // layers to read, as it was before: a boss among them then leaves the part unread at once. Where there
     // are more it is asked after the layers.

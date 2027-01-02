@@ -1104,6 +1104,46 @@ impl Surface {
             .map_or(Vec3::new(f64::NAN, f64::NAN, f64::NAN), CPoint::to_euclid)
     }
 
+    /// Whether a clamped boundary is a point to the rounding of its controls.
+    /// Differentiation on a short span can amplify that rounding above the
+    /// native derivative limit. Check each coordinate at its own scale.
+    pub(crate) fn rounded_pole(&self, side: NetSide, resolved: bool) -> bool {
+        let on_side = |i| match side {
+            NetSide::UMin => self.cpt(0, i),
+            NetSide::UMax => self.cpt(self.n(), i),
+            NetSide::VMin => self.cpt(i, 0),
+            NetSide::VMax => self.cpt(i, self.m()),
+        };
+        let last = match side {
+            NetSide::UMin | NetSide::UMax => self.m(),
+            NetSide::VMin | NetSide::VMax => self.n(),
+        };
+        let Ok(first) = on_side(0) else {
+            return false;
+        };
+        let p = first.to_euclid();
+        // A two-control side has a single chord. Preserve its resolved
+        // direction whenever the endpoints differ. For a refined row use
+        // the 8u refinement bound of clamped_collapsed_side, allowing a
+        // second blend (patch extraction) only for an unresolved tangent.
+        let relative = if resolved && last == 1 {
+            0.0
+        } else if resolved {
+            4.0 * f64::EPSILON
+        } else {
+            8.0 * f64::EPSILON
+        };
+        let blended = |x: f64, y: f64| (x - y).abs() <= relative * y.abs();
+        (1..=last).all(|i| {
+            on_side(i).is_ok_and(|c| {
+                let q = c.to_euclid();
+                blended(q.x, p.x) && blended(q.y, p.y) && blended(q.z, p.z)
+            })
+        }) && self
+            .clamped_collapsed_side(side, None, relative * p.length())
+            .is_some()
+    }
+
     /// Returns the collapsed 3D point `Some(p0)` if `side` is a clamped natural boundary
     /// of this NURBS net whose control points all represent the same point `p0` within
     /// `exact_tol` (plus the rational rounding bound on homogeneous coordinates below;
