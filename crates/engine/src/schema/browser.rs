@@ -1208,7 +1208,7 @@ pub struct BrowserIsolateParams {
 }
 
 /// `browser.swap_visibility`: the app's Origin preference, for a design that keeps no Origin
-/// choice of its own.
+/// choice of its own. With `clear`, it only ever swaps back, as the viewport's status pill does.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BrowserSwapParams {
@@ -1216,6 +1216,9 @@ pub struct BrowserSwapParams {
     /// (the app's Origin preference); default true.
     #[serde(default)]
     pub origin_shown: Option<bool>,
+    /// Swap back: does nothing while nothing is swapped.
+    #[serde(default)]
+    pub clear: Option<bool>,
 }
 
 /// `browser.toggle_bodies`, `browser.toggle_planes`, `browser.toggle_reference` and `browser.unisolate` take no
@@ -1336,6 +1339,9 @@ pub struct VisibilityState {
     /// Browser folders and groups hidden themselves, by tree key. Present when there are any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_folders: Vec<String>,
+    /// Shown and hidden items are swapped (`browser.swap_visibility`). Present while they are.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub swapped: bool,
     /// Placements turned off with Enable/Disable, by occurrence path. Present when there are any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_occurrences: Vec<Vec<u64>>,
@@ -1400,6 +1406,7 @@ impl From<&solidcraft_doc::Visibility> for VisibilityState {
             locked_bodies: v.locked_bodies.clone(),
             hidden_folders: v.hidden_folders.clone(),
             opacity: OpacityState::from(&*v.opacity),
+            swapped: v.swapped,
             disabled_occurrences: v.disabled_occurrences.clone(),
         }
     }
