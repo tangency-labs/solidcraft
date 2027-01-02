@@ -42,7 +42,7 @@ fn settings_form_builder(label_width: f32) -> egui::UiBuilder {
 /// A deliberate label grid for multi-column settings, inherited by the existing shared rows.
 #[inline]
 pub fn settings_form<R>(ui: &mut Ui, label_width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.scope_builder(settings_form_builder(label_width), add).inner
+    super::settings_search::fold_empty(ui, |ui| ui.scope_builder(settings_form_builder(label_width), add).inner)
 }
 
 /// [`settings_form`] whose label column is as wide as the widest of `labels`, and at least the

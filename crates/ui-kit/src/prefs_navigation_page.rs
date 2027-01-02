@@ -216,28 +216,30 @@ fn mouse(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: 
             text("prefs.extra_navigation").to_owned()
         };
         let gestures = mapping_rows(s);
-        crate::settings_mouse_mapping(ui, &gestures, |ui| {
-            let width = crate::ContentWidth::label(ui, text("prefs.mouse_mapping")) + t.space_16 + t.space_4;
-            crate::settings_form(ui, width, |ui| {
-                crate::settings_row_help(ui, text("prefs.mouse_mapping"), &help, |ui| {
-                    let width = NAV_PRESETS
-                        .iter()
-                        .map(|preset| crate::ContentWidth::dropdown(ui, &[preset.translated_label()]))
-                        .fold(t.space_24 * 9.0 + t.space_4, f32::max);
-                    crate::settings_control_width(ui, width, |ui| {
-                        let response = crate::dropdown_menu(ui, "pref_nav", nav_preset(&s.nav).translated_label(), |ui| {
-                            for preset in NAV_PRESETS {
-                                if crate::list_picker(ui, preset.id, preset.translated_label(), s.nav == preset.id)
-                                    .backing_on_hover_text(preset.translated_help())
-                                    .clicked()
-                                {
-                                    s.choose_preset(preset);
+        settings_search::fold_empty_card(ui, |ui| {
+            crate::settings_mouse_mapping(ui, &gestures, |ui| {
+                let width = crate::ContentWidth::label(ui, text("prefs.mouse_mapping")) + t.space_16 + t.space_4;
+                crate::settings_form(ui, width, |ui| {
+                    crate::settings_row_help(ui, text("prefs.mouse_mapping"), &help, |ui| {
+                        let width = NAV_PRESETS
+                            .iter()
+                            .map(|preset| crate::ContentWidth::dropdown(ui, &[preset.translated_label()]))
+                            .fold(t.space_24 * 9.0 + t.space_4, f32::max);
+                        crate::settings_control_width(ui, width, |ui| {
+                            let response = crate::dropdown_menu(ui, "pref_nav", nav_preset(&s.nav).translated_label(), |ui| {
+                                for preset in NAV_PRESETS {
+                                    if crate::list_picker(ui, preset.id, preset.translated_label(), s.nav == preset.id)
+                                        .backing_on_hover_text(preset.translated_help())
+                                        .clicked()
+                                    {
+                                        s.choose_preset(preset);
+                                    }
                                 }
-                            }
+                            });
+                            registry::publish_target("dialog:Pan, zoom, orbit", response.rect);
+                            registry::publish_target("prefs:nav", response.rect);
+                            response.backing_on_hover_text(nav_preset(&s.nav).translated_help());
                         });
-                        registry::publish_target("dialog:Pan, zoom, orbit", response.rect);
-                        registry::publish_target("prefs:nav", response.rect);
-                        response.backing_on_hover_text(nav_preset(&s.nav).translated_help());
                     });
                 });
             });
@@ -345,7 +347,7 @@ fn mouse(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: 
                 });
             });
         });
-        button_rows(s, ui);
+        settings_search::fold_empty_card(ui, |ui| button_rows(s, ui));
         host.mouse_gesture_rows(s, ui);
     });
 }
@@ -411,7 +413,7 @@ fn orbit(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: 
             Some(text("nav.orbit_around_selection.help")),
             Some("prefs:orbit_around_selection"),
         );
-        ui.add_enabled_ui(s.orbit_around_selection, |ui| {
+        settings_search::enabled_group(ui, s.orbit_around_selection, |ui| {
             check(
                 ui,
                 text("nav.orbit_keep_selection_centre.label"),
@@ -452,7 +454,7 @@ fn orbit(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: 
             });
         });
         check(ui, text("nav.arcball_orbit.label"), &mut s.arcball_orbit, Some(text("nav.arcball_orbit.help")), Some("prefs:arcball_orbit"));
-        ui.add_enabled_ui(s.arcball_orbit, |ui| {
+        settings_search::enabled_group(ui, s.arcball_orbit, |ui| {
             crate::row(ui, text("ui.arcball_sensitivity"), |ui| {
                 let response = crate::slider(
                     ui,
@@ -464,7 +466,7 @@ fn orbit(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: 
                 response
             });
         });
-        ui.add_enabled_ui(s.free_orbit, |ui| {
+        settings_search::enabled_group(ui, s.free_orbit, |ui| {
             check(
                 ui,
                 text("nav.free_orbit_upright.label"),
@@ -541,56 +543,58 @@ fn wheel(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: 
         let beside = available >= natural[0] + natural[1] + gap;
         let left = if beside { (available - gap) * natural[0] / (natural[0] + natural[1]).max(1.0) } else { available };
         let right = if beside { available - gap - left } else { available };
-        ui.with_layout(egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true), |ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            ui.allocate_ui_with_layout(egui::vec2(left, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                check(ui, &tr_label("Zoom to the cursor"), &mut s.zoom_to_cursor, Some(&tr_label(ZOOM_TO_CURSOR_HELP)), None);
-                check(ui, &tr_label("Reverse zoom direction"), &mut s.zoom_reverse, Some(text("ui.reverse_zoom_direction_tip")), None);
-                check(ui, &tr_label("ui.reverse_horizontal_pan_direction"), &mut s.pan_reverse_x, Some(&tr_label(PAN_X_HELP)), None);
-                check(ui, &tr_label("ui.reverse_vertical_pan_direction"), &mut s.pan_reverse_y, Some(&tr_label(PAN_Y_HELP)), None);
-            });
-            ui.allocate_ui_with_layout(egui::vec2(right, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                check(ui, &tr_label("Smooth wheel zoom"), &mut s.smooth_wheel_zoom, Some(&tr_label(SMOOTH_HELP)), None);
-                // Two mappings use two fingers for zoom, whatever the saved choice for the others.
-                let zooms = match s.nav.as_str() {
-                    TOUCHPAD_NAV => Some("nav.touchpad.scroll"),
-                    FREECAD_GESTURE_NAV => Some("nav.freecad_gesture.scroll"),
-                    _ => None,
-                };
-                let mut pans = zooms.is_none() && s.trackpad_pan;
-                ui.add_enabled_ui(zooms.is_none(), |ui| {
-                    let response = crate::checkbox(ui, text("ui.two_finger_scroll_pans"), &mut pans);
-                    let response = match zooms {
-                        Some(why) => response.backing_on_disabled_hover_text(text(why)),
-                        None => response.backing_on_hover_text(text("ui.trackpad_pan_tip")),
-                    };
-                    registry::publish_target("prefs:trackpad_pan", response.rect);
+        settings_search::fold_empty(ui, |ui| {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true), |ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(egui::vec2(left, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    check(ui, &tr_label("Zoom to the cursor"), &mut s.zoom_to_cursor, Some(&tr_label(ZOOM_TO_CURSOR_HELP)), None);
+                    check(ui, &tr_label("Reverse zoom direction"), &mut s.zoom_reverse, Some(text("ui.reverse_zoom_direction_tip")), None);
+                    check(ui, &tr_label("ui.reverse_horizontal_pan_direction"), &mut s.pan_reverse_x, Some(&tr_label(PAN_X_HELP)), None);
+                    check(ui, &tr_label("ui.reverse_vertical_pan_direction"), &mut s.pan_reverse_y, Some(&tr_label(PAN_Y_HELP)), None);
                 });
-                if zooms.is_none() {
-                    s.trackpad_pan = pans;
-                }
-                check(ui, &tr_label("ui.reverse_trackpad_orbit_direction"), &mut s.orbit_reverse, Some(&tr_label(ORBIT_HELP)), None);
-                if host.platform_delivers(PlatformOption::TrackpadTwist) {
-                    check(
-                        ui,
-                        text("prefs.trackpad_twist_turns"),
-                        &mut s.trackpad_twist_turns,
-                        Some(text("prefs.trackpad_twist_turns_tip")),
-                        Some("prefs:trackpad_twist_turns"),
-                    );
-                    ui.add_enabled_ui(s.trackpad_twist_turns, |ui| {
+                ui.allocate_ui_with_layout(egui::vec2(right, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    check(ui, &tr_label("Smooth wheel zoom"), &mut s.smooth_wheel_zoom, Some(&tr_label(SMOOTH_HELP)), None);
+                    // Two mappings use two fingers for zoom, whatever the saved choice for the others.
+                    let zooms = match s.nav.as_str() {
+                        TOUCHPAD_NAV => Some("nav.touchpad.scroll"),
+                        FREECAD_GESTURE_NAV => Some("nav.freecad_gesture.scroll"),
+                        _ => None,
+                    };
+                    let mut pans = zooms.is_none() && s.trackpad_pan;
+                    settings_search::enabled_group(ui, zooms.is_none(), |ui| {
+                        let response = crate::checkbox(ui, text("ui.two_finger_scroll_pans"), &mut pans);
+                        let response = match zooms {
+                            Some(why) => response.backing_on_disabled_hover_text(text(why)),
+                            None => response.backing_on_hover_text(text("ui.trackpad_pan_tip")),
+                        };
+                        registry::publish_target("prefs:trackpad_pan", response.rect);
+                    });
+                    if zooms.is_none() {
+                        s.trackpad_pan = pans;
+                    }
+                    check(ui, &tr_label("ui.reverse_trackpad_orbit_direction"), &mut s.orbit_reverse, Some(&tr_label(ORBIT_HELP)), None);
+                    if host.platform_delivers(PlatformOption::TrackpadTwist) {
                         check(
                             ui,
-                            text("prefs.trackpad_twist_rolls"),
-                            &mut s.trackpad_twist_rolls,
-                            Some(text("prefs.trackpad_twist_rolls_tip")),
-                            Some("prefs:trackpad_twist_rolls"),
+                            text("prefs.trackpad_twist_turns"),
+                            &mut s.trackpad_twist_turns,
+                            Some(text("prefs.trackpad_twist_turns_tip")),
+                            Some("prefs:trackpad_twist_turns"),
                         );
-                    });
-                }
-                let response = crate::checkbox(ui, text("prefs.zoom_stop_at_model"), &mut s.zoom_stop_at_model)
-                    .backing_on_hover_text(text("prefs.zoom_stop_at_model_tip"));
-                registry::publish_target("prefs:zoom_stop_at_model", response.rect);
+                        settings_search::enabled_group(ui, s.trackpad_twist_turns, |ui| {
+                            check(
+                                ui,
+                                text("prefs.trackpad_twist_rolls"),
+                                &mut s.trackpad_twist_rolls,
+                                Some(text("prefs.trackpad_twist_rolls_tip")),
+                                Some("prefs:trackpad_twist_rolls"),
+                            );
+                        });
+                    }
+                    let response = crate::checkbox(ui, text("prefs.zoom_stop_at_model"), &mut s.zoom_stop_at_model)
+                        .backing_on_hover_text(text("prefs.zoom_stop_at_model_tip"));
+                    registry::publish_target("prefs:zoom_stop_at_model", response.rect);
+                });
             });
         });
         let label_width = [text("ui.wheel_zoom_speed"), text("prefs.trackpad_zoom_modifier")]

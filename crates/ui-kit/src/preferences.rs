@@ -759,8 +759,11 @@ pub fn settings_pair<R>(ui: &mut Ui, controls: impl FnOnce(&mut Ui) -> R, previe
 
 /// Compact informational state badge for settings; never an interactive control.
 pub fn settings_badge(ui: &mut Ui, text: &str, warning: bool) {
-    if super::settings_search::suppress_chrome(ui) && !super::settings_search::texts_hit(ui, &[text]) {
-        return;
+    if super::settings_search::suppress_chrome(ui) {
+        if !super::settings_search::texts_hit(ui, &[text]) {
+            return;
+        }
+        super::settings_search::note_extra_drawn(ui);
     }
     let t = Tokens::get();
     if super::settings_page_active(ui) {
