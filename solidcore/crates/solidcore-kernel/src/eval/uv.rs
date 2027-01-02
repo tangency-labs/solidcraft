@@ -171,10 +171,16 @@ impl Domain {
 /// Damped Gauss–Newton (Levenberg–Marquardt) for the parameters nearest to `p`, from `start`.
 /// Returns the parameters and their distance to `p`.
 fn newton(s: &EvalSurface, dom: &Domain, p: Vec3, start: [f64; 2]) -> Option<([f64; 2], f64)> {
+    const INITIAL_DAMPING: f64 = 1e-6;
+    // Measure convergence in fractions of the intervals only when the two
+    // spans differ vastly, so a large u coordinate cannot hide a step in v
+    // while ordinary domains keep their exact stopping criterion.
+    let [du, dv] = s.spline_spans();
+    let skewed_spans = du.min(dv) < INITIAL_DAMPING * du.max(dv);
     let mut uv = dom.clamp(start);
     let (mut q, mut su, mut sv) = s.derivs(uv[0], uv[1])?;
     let mut dist = q.dist(p);
-    let mut lambda = 1e-6;
+    let mut lambda = INITIAL_DAMPING;
     for _ in 0..60 {
         let r = p - q;
         let (a, b, c) = (su.len2(), su.dot(sv), sv.len2());
@@ -183,22 +189,48 @@ fn newton(s: &EvalSurface, dom: &Domain, p: Vec3, start: [f64; 2]) -> Option<([f
         if !(scale > 0.0) || !scale.is_finite() {
             break;
         }
-        let (a2, c2) = (a + lambda * scale, c + lambda * scale);
+        // Keep the isotropic step in native parameters. On a long knot
+        // interval one column can be so slow that even the minimum damping
+        // overwhelms it. Cap its initial damping at its own squared speed only
+        // when the knot intervals themselves are skewed, letting later changes
+        // of lambda scale both penalties together. A zero column needs a
+        // positive pivot to move away from a pole.
+        let damp = |x: f64| {
+            let weight = if skewed_spans && x > 0.0 {
+                scale.min(x / INITIAL_DAMPING)
+            } else {
+                scale
+            };
+            x + lambda * weight
+        };
+        let (a2, c2) = (damp(a), damp(c));
         let det = a2 * c2 - b * b;
         if !(det.abs() > 0.0) {
             break;
         }
-        let step = [(c2 * g0 - b * g1) / det, (a2 * g1 - b * g0) / det];
-        let next = dom.clamp([uv[0] + step[0], uv[1] + step[1]]);
-        let Some((nq, nsu, nsv)) = s.derivs(next[0], next[1]) else {
+        let [u, v] = uv;
+        let step_u = (c2 * g0 - b * g1) / det;
+        let step_v = (a2 * g1 - b * g0) / det;
+        let next @ [nu, nv] = dom.clamp([u + step_u, v + step_v]);
+        let Some((nq, nsu, nsv)) = s.derivs(nu, nv) else {
             break;
         };
         let nd = nq.dist(p);
         if nd <= dist {
-            let moved = (next[0] - uv[0]).abs() + (next[1] - uv[1]).abs();
+            let (moved, limit) = if skewed_spans {
+                (
+                    (nu - u).abs() / du + (nv - v).abs() / dv,
+                    1e-15 * (1.0 + nu.abs() / du + nv.abs() / dv),
+                )
+            } else {
+                (
+                    (nu - u).abs() + (nv - v).abs(),
+                    1e-15 * (1.0 + nu.abs() + nv.abs()),
+                )
+            };
             (uv, q, su, sv, dist) = (next, nq, nsu, nsv, nd);
             lambda = (lambda * 0.1).max(1e-12);
-            if moved <= 1e-15 * (1.0 + uv[0].abs() + uv[1].abs()) {
+            if moved <= limit {
                 break;
             }
         } else {
@@ -544,6 +576,25 @@ mod tests {
             ],
             swap: false,
         }
+    }
+
+    #[test]
+    fn projection_can_leave_a_pole_along_the_nonzero_tangent() {
+        // S = (uv, v, 0). At v = 0 the u column vanishes.
+        let s = EvalSurface::nurbs(
+            [1, 1],
+            [vec![0., 0., 1., 1.], vec![0., 0., 1., 1.]],
+            [2, 2],
+            vec![
+                [0., 0., 0., 1.],
+                [0., 0., 0., 1.],
+                [0., 1., 0., 1.],
+                [1., 1., 0., 1.],
+            ],
+        );
+        let p = Vec3::new(0.25, 0.5, 0.);
+        let (_, distance) = newton(&s, &domain(&s), p, [0.5, 0.]).unwrap();
+        assert!(distance < 1e-12);
     }
 
     #[test]

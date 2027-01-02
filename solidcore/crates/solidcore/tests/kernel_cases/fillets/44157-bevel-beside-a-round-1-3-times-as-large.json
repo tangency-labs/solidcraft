@@ -1,0 +1,314 @@
+{
+ "area": "fillets",
+ "bodies": {
+  "b13": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b19": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b2": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b7": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 30.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        60.0,
+        0.0,
+        0.0
+       ],
+       "start": [
+        0.0,
+        0.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        60.0,
+        40.0,
+        0.0
+       ],
+       "start": [
+        60.0,
+        0.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        0.0,
+        40.0,
+        0.0
+       ],
+       "start": [
+        60.0,
+        40.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        0.0,
+        0.0,
+        0.0
+       ],
+       "start": [
+        0.0,
+        40.0,
+        0.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b2"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b3"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b6"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [],
+       "index": 11
+      }
+     ]
+    },
+    "kind": "chamfer",
+    "sizes": [
+     12.0
+    ],
+    "turn": "mitre"
+   }
+  },
+  {
+   "inputs": [
+    "b7"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b9"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b9"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b12"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [],
+       "index": 4
+      }
+     ]
+    },
+    "kind": "chamfer",
+    "sizes": [
+     4.0
+    ],
+    "turn": "mitre"
+   }
+  },
+  {
+   "inputs": [
+    "b13"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b15"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b15"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b18"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [],
+       "index": 15
+      }
+     ]
+    },
+    "kind": "round",
+    "sizes": [
+     5.2
+    ],
+    "turn": "mitre_first"
+   }
+  },
+  {
+   "inputs": [
+    "b19"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b21"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b21"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b24"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [],
+       "index": 3
+      },
+      {
+       "at": [],
+       "index": 0
+      }
+     ]
+    },
+    "kind": "round",
+    "sizes": [
+     3.0,
+     3.0
+    ],
+    "turn": "mitre_first"
+   }
+  }
+ ],
+ "case": "44157-bevel-beside-a-round-1-3-times-as-large",
+ "expected": {
+  "body_count": 1,
+  "method": "The body before the fillet, 68700.943593 mm3, is the length along x over its cross-section, integrated in closed form across the chamfer and by Gauss-Legendre quadrature up it. The fillet removes 4.841762 mm3: the integral of (1 - K . q) dA ds over the planes square to the path of the ball's centre, K the path's curvature vector, between the ball and the two faces and before the end planes.",
+  "source": "analytic",
+  "sources": [
+   "https://github.com/tangency-labs/solidcraft/issues/44157"
+  ],
+  "tolerance": {
+   "abs_mm": 0.0002
+  },
+  "volume_mm3": 68696.10183,
+  "what": "a 3 mm fillet along a 4 mm chamfer that a 5.2 mm round, a little larger, runs onto"
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "outcome": {
+  "ran": true,
+  "raw_counts": {
+   "edges": 28,
+   "faces": 12,
+   "vertices": 18
+  }
+ },
+ "records": "44157-bevel-beside-a-round-1-3-times-as-large.bodies.json.gz",
+ "result": [
+  {
+   "body": "P",
+   "made": "b24"
+  }
+ ],
+ "rig": {
+  "error": null,
+  "known_failing": null,
+  "measured": {
+   "area_mm2": 10208.218245423312,
+   "body_count": 1,
+   "edges": 28,
+   "faces": 12,
+   "vertices": 18,
+   "volume_mm3": 68696.10183100161
+  },
+  "refused_with": null,
+  "status": "pass"
+ },
+ "sources": [
+  "https://github.com/tangency-labs/solidcraft/issues/44157"
+ ],
+ "traced_ops": [
+  "extrude",
+  "tagged",
+  "blend_dropping",
+  "tagged",
+  "blend_dropping",
+  "tagged",
+  "blend_dropping",
+  "tagged",
+  "blend_dropping"
+ ],
+ "ungraded": [],
+ "what": "a 3 mm fillet along a 4 mm chamfer that a 5.2 mm round, a little larger, runs onto",
+ "why_not": []
+}

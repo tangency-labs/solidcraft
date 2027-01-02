@@ -36,6 +36,28 @@ pub struct NamingOrigin {
     pub mats: Vec<crate::Mat>,
 }
 
+impl NamingOrigin {
+    /// The bodies the feature makes faces with that its history does not hold, by name: those a Split
+    /// Body cuts with (a surface body, a body whose face is the tool, each whole body), the one a Solid
+    /// Sweep carries, and the plates of a Tab Slot, as a tab ends level with the plate it goes through.
+    /// None for any other feature, whose history names the faces of its tools.
+    pub(crate) fn tools_without_history(&self) -> Vec<&str> {
+        match &self.feature.kind {
+            FeatureKind::Split { tool, tool_bodies, tool_body_features, .. } => {
+                let named = tool.iter().map(|face| &face.body).chain(tool_bodies).map(AsRef::as_ref);
+                named.chain(tool_body_features.iter().flat_map(|made| self.before.feature_body_names(made.0))).collect()
+            }
+            FeatureKind::SolidSweep { tool, .. } => vec![tool.as_ref()],
+            FeatureKind::TabSlot { tab_plates, tab_plate_features, slot_plates, slot_plate_features, .. } => {
+                let named = tab_plates.iter().chain(slot_plates).map(|plate| plate.body.as_ref());
+                let made = tab_plate_features.iter().chain(slot_plate_features);
+                named.chain(made.flat_map(|made| self.before.feature_body_names(made.0))).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
 /// Cached persistent edge names of a body, with an O(1) exact-name index.
 #[derive(Debug)]
 pub(crate) struct EdgeNameIndex {
@@ -180,7 +202,8 @@ pub struct NameCell {
     /// The body this one is a moved copy of (its names are that body's).
     copy_of: Option<Arc<ModelBody>>,
     /// The motion from that body, where it is known.
-    copy_moved: Option<crate::Mat>,
+    /// Share the matrix across timeline snapshots. An unknown motion differs from a known identity.
+    copy_moved: Option<Arc<crate::Mat>>,
     /// How deep the chain of features that named it is, for names taken from a saved model
     /// (which has no origin): see [`NameCell::depth`].
     saved_depth: Option<usize>,
@@ -237,17 +260,17 @@ impl NameCell {
     }
     /// These names of a copy, which its source moved by `m` is.
     pub(crate) fn moved_by(mut self, m: &crate::Mat) -> Self {
-        self.copy_moved = Some(*m);
+        self.copy_moved = Some(Arc::new(*m));
         self
     }
     /// These names of a copy, moved from its source as the copy named by `before` was.
     pub(crate) fn moved_as(mut self, before: &NameCell) -> Self {
-        self.copy_moved = before.copy_moved;
+        self.copy_moved.clone_from(&before.copy_moved);
         self
     }
     /// The body this one is a moved copy of, with the motion from it.
     pub(crate) fn moved_source(&self) -> Option<(&ModelBody, &crate::Mat)> {
-        Some((self.copy_of.as_deref()?, self.copy_moved.as_ref()?))
+        Some((self.copy_of.as_deref()?, self.copy_moved.as_deref()?))
     }
     /// The body whose names a moved copy has.
     pub(crate) fn copied(&self) -> Option<&ModelBody> {
@@ -327,7 +350,7 @@ impl NameCell {
         }
         let mut cell = Self::traced(self.origin.clone(), self.lineage.clone());
         cell.copy_of = self.copy_of.clone();
-        cell.copy_moved = self.copy_moved;
+        cell.copy_moved = self.copy_moved.clone();
         cell.saved_depth = self.saved_depth;
         cell.chain = self.chain;
         cell
@@ -405,8 +428,9 @@ impl Drop for NameCell {
         while let Some(ancestor) = pending.pop() {
             match ancestor {
                 NamingAncestor::State(state) => {
-                    if let Some(mut state) = Arc::into_inner(state) {
-                        for body in &mut state.bodies {
+                    if let Some(state) = Arc::into_inner(state) {
+                        // (a body another state still holds goes with that one)
+                        for mut body in state.bodies.into_shared().filter_map(Arc::into_inner) {
                             body.names.detach_ancestors(&mut pending);
                         }
                     }
@@ -553,7 +577,8 @@ pub fn edge_named(b: &ModelBody, name: &str) -> Option<usize> {
     edge_name_index(b).find_exact(name)
 }
 
-/// How deep the bodies a feature makes on `before` are in the chain of features that named them.
+/// How deep the bodies a feature makes on `before` are in the chain of features that named them: what
+/// the evaluation keeps for its state ([`crate::eval`]'s `Along`), worked out from every body.
 pub(crate) fn depth_after(before: &ModelState) -> usize {
     before.bodies.iter().filter_map(|b| b.names.depth()).max().unwrap_or(0) + 1
 }
@@ -2755,6 +2780,27 @@ mod tests {
     fn same_hit(a: &FaceHit, b: &FaceHit) {
         assert_eq!((a.body, a.face, a.point), (b.body, b.face, b.point));
         assert_eq!((a.verified, a.on_point), (b.verified, b.on_point));
+    }
+
+    #[test]
+    fn copied_names_share_the_exact_motion_across_snapshots_and_renames() {
+        let body = ModelBody::new("Box".into(), solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4., 2., 1.)).unwrap(), 1);
+        let unknown = NameCell::same(&body);
+        assert!(unknown.moved_source().is_none());
+        let mut shifted = crate::IDENTITY;
+        shifted[3][0] = 12.5;
+        shifted[3][1] = -0.0;
+        for motion in [crate::IDENTITY, shifted] {
+            let names = unknown.clone().moved_by(&motion);
+            let (_, original) = names.moved_source().unwrap();
+            assert_eq!(original.map(|col| col.map(f64::to_bits)), motion.map(|col| col.map(f64::to_bits)));
+            for snapshot in [names.clone(), names.renamed("Box", "Plate"), unknown.clone().moved_as(&names)] {
+                let (source, kept) = snapshot.moved_source().unwrap();
+                assert_eq!(source.name, "Box");
+                assert!(std::ptr::eq(original, kept));
+            }
+        }
+        assert!(unknown.moved_source().is_none());
     }
 
     #[test]
