@@ -465,11 +465,13 @@ fn in_void(
     Ok(Some(BandIsland {
         faces,
         at: middle,
+        rim: points,
         probe: p + off,
         around: Vec::new(),
         bores: Vec::new(),
         brim: Vec::new(),
         fills: false,
+        up: Vec3::ZERO,
         far: wall,
         off,
     }))
@@ -573,6 +575,8 @@ pub struct BandIsland {
     pub faces: BTreeSet<FaceId>,
     /// The middle of its rim.
     pub at: Point3,
+    /// Points along its rim, [`RIM_SAMPLES`] an edge.
+    pub rim: Vec<Point3>,
     /// A point a little inside it by its far face.
     pub probe: Point3,
     /// More of them, by the far face's own rim: a round can cover the middle of a short boss's
@@ -588,10 +592,33 @@ pub struct BandIsland {
     pub brim: Vec<[Point3; 2]>,
     /// Whether the band is a concave edge's, whose round adds material.
     pub fills: bool,
+    /// The outward normal of the face it stands on, at its rim. Zero for a hole right through, which
+    /// opens on more than one face.
+    up: Vec3,
     /// Its far face, which the probe was stepped off.
     far: FaceId,
     /// The step from the far face to the probe.
     off: Vec3,
+}
+
+impl BandIsland {
+    /// Points close outside a boss that a round covering a part of it takes in: over its far face,
+    /// as far from it as [`BandIsland::probe`] and [`BandIsland::around`] are under it, and by its
+    /// rim over a side that leans in, a [`AROUND_STEP`] of the way to the rim's middle in and as
+    /// far up, or four times that. Over an upright side the last two are in the boss.
+    #[must_use]
+    pub fn over(&self) -> Vec<Point3> {
+        // Main stores each boundary point followed by its stepped-in probe.
+        let top = std::iter::once(&self.probe).chain(self.around.iter().skip(1).step_by(2));
+        let mut points: Vec<Point3> = top.map(|&p| p - self.off * 2.0).collect();
+        for &p in &self.rim {
+            let step = (self.at - p) * AROUND_STEP;
+            for rise in [1.0, 4.0] {
+                points.push(p + step + self.up * (rise * step.length()));
+            }
+        }
+        points
+    }
 }
 
 /// How far from its far face an island's probe lies: a twentieth of the far face's depth
@@ -810,7 +837,7 @@ fn probe(
     faces: BTreeSet<FaceId>,
     rim: &[EdgeId],
 ) -> Result<Option<BandIsland>> {
-    let Some((_, middle)) = rim_points(k, b, rim)? else {
+    let Some((along, middle)) = rim_points(k, b, rim)? else {
         return Ok(None);
     };
     // the face the rim is on (the one beside the rim's first edge that is not the island's),
@@ -879,11 +906,13 @@ fn probe(
     Ok(Some(BandIsland {
         faces,
         at: middle,
+        rim: along,
         probe: p + off,
         around,
         bores,
         brim,
         fills: false,
+        up,
         far: f,
         off,
     }))

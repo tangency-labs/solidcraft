@@ -1,0 +1,1 @@
+blend: a concave round over a counterbore with a pin standing in it keeps both, however high the pin; one that ran over the pin's far side was refused as losing the counterbore, or removed both (#38036)

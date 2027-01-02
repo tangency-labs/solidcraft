@@ -59282,6 +59282,10 @@ impl solidcore_ops::CarryOnOps for RimRecipeOps {
         Err(Error::Argument)
     }
 
+    fn stands_on(&self, _: &[usize], _: &[[f64; 3]]) -> solidcore_ops::Result<bool> {
+        Err(Error::Argument)
+    }
+
     fn thicken_both_sides(&self, _: &Body, _: f64) -> solidcore_ops::Result<Body> {
         Err(Error::Argument)
     }

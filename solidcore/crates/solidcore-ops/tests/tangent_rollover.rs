@@ -670,6 +670,10 @@ impl CarryOnOps for Steps {
         Err(Error::Argument)
     }
 
+    fn stands_on(&self, _: &[usize], _: &[[f64; 3]]) -> Result<bool, Error> {
+        Err(Error::Argument)
+    }
+
     fn thicken_both_sides(&self, _: &Body, thickness: f64) -> Result<Body, Error> {
         let (plane, outline) = self.outline.as_ref().ok_or(Error::Argument)?;
         extrude_planar_regions(plane, std::slice::from_ref(outline), -thickness, thickness)

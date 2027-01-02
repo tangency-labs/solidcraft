@@ -2049,6 +2049,12 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
         crate::surfaces::taken(self.body, &rec.rec, &picked).map(Traced::made)
     }
 
+    fn stands_on(&self, faces: &[usize], points: &[[f64; 3]]) -> Result<bool> {
+        let what = "checking what stands on the carried face";
+        let form = self.body.ops_body_result(what, || KernelError::Invalid("a mesh body has no faces".into()))?;
+        form.0.any_on_faces(&form.1, faces, points).map_err(|err| crate::body::ops_failure(what, err))
+    }
+
     fn thicken_both_sides(&self, sheet: &Traced, thickness: f64) -> Result<Traced> {
         // A foot as wide as the flat face parts it into pieces that meet only at the points it
         // touches. Thicken takes such a sheet (#40594), but beyond those points the blend rolls over
