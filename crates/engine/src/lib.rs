@@ -6552,6 +6552,29 @@ impl Session {
         Self::doc_configuration_alternatives(&self.doc, first, second)
     }
 
+    /// Whether the Import at `at` in the history builds its body as `numbered` only while a
+    /// Remove step before it, which takes `stored` away, is suppressed. The stored name then
+    /// stays, so the body has it again when the step is back, as a body kept as it was saved
+    /// does beside the rebuilt one (#45511). Not once a later feature names `numbered`: that
+    /// feature has to go on finding the body.
+    fn taken_while_remove_is_off(&self, at: usize, stored: &str, numbered: &str) -> bool {
+        use solidcraft_doc::FeatureKind;
+        let Some((before, rest)) = self.doc.features.split_at_checked(at) else { return false };
+        let import = rest.first().is_some_and(|f| matches!(f.kind, FeatureKind::Import { .. }));
+        let takes = |f: &solidcraft_doc::Feature| {
+            f.suppressed && matches!(&f.kind, FeatureKind::Remove { bodies, .. } if bodies.iter().any(|b| b.0 == stored))
+        };
+        fn names(value: &Value, name: &str) -> bool {
+            match value {
+                Value::String(s) => s == name,
+                Value::Array(items) => items.iter().any(|v| names(v, name)),
+                Value::Object(map) => map.iter().any(|(key, v)| key == name || names(v, name)),
+                _ => false,
+            }
+        }
+        import && before.iter().any(takes) && !rest.iter().skip(1).any(|f| serde_json::to_value(&f.kind).is_ok_and(|kind| names(&kind, numbered)))
+    }
+
     /// Per feature whose requested names a configuration alternative holds: whether they are the
     /// names of the material its cut keeps (#29393), and the names with the requests restored.
     fn doc_configuration_body_name_restorations(doc: &Document) -> Vec<(u64, bool, Vec<String>)> {
@@ -6811,7 +6834,7 @@ impl Session {
                     let requested_is_taken = !matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. })
                         && !slot.trim().is_empty()
                         && r.state.body(slot).is_some_and(|holder| self.configuration_alternatives(f.id, holder.feature));
-                    if *slot != name && !requested_is_taken {
+                    if *slot != name && !requested_is_taken && !self.taken_while_remove_is_off(i, slot, name) {
                         *slot = name.to_string();
                     }
                 }
