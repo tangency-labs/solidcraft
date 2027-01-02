@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/import-touching-bar-0.80.0.sc` | SolidCraft | made for the test, not from anyone's model: a bar with a notch touching its spline wall's start line, written entity by entity by our own script, imported from STEP and saved with SolidCraft 0.80.0 | MIT OR Apache-2.0 |
