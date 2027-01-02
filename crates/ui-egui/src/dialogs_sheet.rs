@@ -2928,6 +2928,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             (f, curves.iter().map(|id| crate::selection::curve_pick(id, sketch.0, app.session.active_sketch)).collect())
         }
         FeatureKind::SheetFlange {
+            balance_returns: _,
             edges,
             height,
             angle,

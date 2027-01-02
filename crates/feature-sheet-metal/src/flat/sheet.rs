@@ -7,7 +7,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 use super::slit::corner_spread;
-use crate::data::{Bend, Datum, Lap};
+use crate::data::{Bend, Datum, Lap, Rip};
 use cad_geom::bend_side::ahead_of_side;
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
@@ -17,6 +17,24 @@ use solidcraft_math::prelude::*;
 /// How far the way into a panel must lean off the halfway plane before a mitre's cut is found by
 /// dividing by that lean: a way that runs along the plane (a half turn) cuts nothing.
 const LAP_ALONG_TOL: f64 = 1e-9;
+
+impl Rip {
+    /// Each side of a balanced return has its own inclination to the
+    /// divider. An edited gap must use that plane on both sides.
+    #[must_use]
+    pub fn cuts_for(&self, lap: Lap, turn: f64, thickness: f64) -> (f64, f64) {
+        match (&self.divider, lap) {
+            (Some(plane), Lap::Miter { gap }) => plane.insets.at_distance(gap * 0.5),
+            _ => lap.cuts(turn, thickness),
+        }
+    }
+
+    /// The cutbacks in this rip's two panel charts.
+    #[must_use]
+    pub fn cuts(&self, turn: f64, thickness: f64) -> (f64, f64) {
+        self.cuts_for(self.lap, turn, thickness)
+    }
+}
 
 impl Lap {
     /// What each panel `(a, b)` is cut back from the edge, square to it on its own surface,
