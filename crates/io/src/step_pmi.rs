@@ -32,7 +32,7 @@ use cad_values::Vec3;
 use solidcraft_doc::ModelBody;
 use solidcraft_doc::annotations::{AnnotationPlane, Annotations, ModelControls, annotated_face, annotated_face_match};
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace, Status};
-use solidcraft_doc::persistent_name::EdgeName;
+use solidcraft_doc::persistent_name::{Base, EdgeName, FaceName};
 use solidcraft_doc::sketch_pmi::{End, On, SketchPmi};
 use solidcraft_geom::Vec3Geom;
 use solidcraft_geom::gdt::{Characteristic, MaterialModifier, ZoneShape};
@@ -141,6 +141,14 @@ fn size_faces(bodies: &[&ModelBody], plane: &AnnotationPlane, constraint: &str) 
     circle_faces(bodies, sketch, curve)
 }
 
+/// Whether `face` is a round's or chamfer's, or a shell's inner wall made from one.
+fn rounds(face: &FaceName) -> bool {
+    match &face.base {
+        Base::Inner { offsets, .. } => rounds(offsets),
+        _ => face.is_blend(),
+    }
+}
+
 /// The faces a projected circle `curve` of `sketch` lies on, as [`size_faces`] finds them.
 fn circle_faces(bodies: &[&ModelBody], sketch: &Sketch, curve: usize) -> Result<Vec<PmiFace>, String> {
     let link = sketch.curves.get(curve).and_then(|x| x.link.as_deref()).and_then(|id| sketch.links.iter().find(|l| l.id == id));
@@ -155,7 +163,7 @@ fn circle_faces(bodies: &[&ModelBody], sketch: &Sketch, curve: usize) -> Result<
     };
     // An edge's name is its faces' names, and a round's or chamfer's holds those of the edge it was made on.
     let names = name.iter().filter_map(|n| EdgeName::parse(n).ok()).flat_map(|edge| edge.faces);
-    let named: Vec<(usize, bool)> = names.filter_map(|face| Some((annotated_face(b, &face.to_string())?, face.is_blend()))).collect();
+    let named: Vec<(usize, bool)> = names.filter_map(|face| Some((annotated_face(b, &face.to_string())?, rounds(&face)))).collect();
     let candidates: Vec<(usize, bool)> = if named.is_empty() {
         let lies_on = |f: &usize| b.body.point_lies_on_face(*f, *at, ON_FACE).ok().flatten().is_some();
         (0..b.body.face_count()).filter(lies_on).map(|f| (f, false)).collect()
@@ -351,6 +359,10 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
             let [face] = faces.as_slice() else {
                 return Err("one of its ends is a circle's centre whose circle lies on more than one curved face".into());
             };
+            let surface = bodies.get(face.body).and_then(|b| solidcraft_kernel::face_surface(&b.body, face.face));
+            if !matches!(surface, Some(FaceSurface::Cylinder { .. })) {
+                return Err("one of its ends is the centre of a circle on no cylinder; only a cylinder's axis is written yet".into());
+            }
             return Ok(PmiItem::Centre(*face));
         }
         let ended = sketch.curves.iter().enumerate().find_map(|(ci, cu)| {
