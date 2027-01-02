@@ -19,7 +19,7 @@
   "nav.creo.help": "Middle drag orbits, Shift+middle pans, Ctrl+middle drag vertically zooms (down to zoom in); scroll the wheel to zoom",
   "nav.drag_keeps_mode.help": "A middle or right drag goes on orbiting, panning or zooming as it began until the button is released, whatever keys are pressed or let go meanwhile. Off: the keys held decide at every moment of the drag.",
   "nav.drag_keeps_mode.label": "A drag keeps the navigation it started with",
-  "nav.free_orbit.snap_help": "Mouse and 3D mouse rotate through both poles and preserve roll. Hold Shift during an orbit drag to snap the view direction and roll.",
+  "nav.free_orbit.snap_help": "The mouse rotates through both poles and preserves roll. The 3D mouse follows this setting unless you choose another orbit style on its own page. Hold Shift during an orbit drag to snap the view direction and roll.",
   "nav.free_orbit_key.help": "Hold this key when an orbit drag starts and that drag is a free orbit, or a turntable orbit if Free is chosen above. The drag keeps its style until the button is released, when \"A drag keeps the navigation it started with\" is on; off, the key held at each moment decides. A key the mouse mapping already needs for the orbit does nothing.",
   "nav.free_orbit_key.label": "Free orbit while holding",
   "nav.free_orbit_upright.help": "Sideways mouse drags spin the model around the world's vertical axis; up and down drags tilt over the top without a limit.",

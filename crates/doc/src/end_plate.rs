@@ -971,7 +971,9 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
         for (body, (slot, label)) in std::iter::once(plate).chain(face).zip([(slot, name.clone()), (face_slot, format!("{name} FP"))]) {
             // `new_name` for a stored one: a pinned `BodyN` counts as handed out.
             let body_name = if f.body_names.get(slot).is_some_and(|n| !n.is_empty()) { crate::eval::new_name(st, f, slot) } else { label };
-            st.bodies.push(ModelBody::traced_new(body_name, crate::lineage::numbered_tool(body), f.id));
+            let mut plate = ModelBody::traced_new(body_name, crate::lineage::numbered_tool(body), f.id);
+            plate.origin = Some(crate::BodyOrigin { step: f.id, end: Some(*i) });
+            st.bodies.push(plate);
             filled.push(slot);
         }
         if let Some(end) = ends.get(*i) {

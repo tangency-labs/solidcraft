@@ -16,6 +16,9 @@
 //! of the target meet, with shapes that part company, is a seam the target itself does not hold
 //! beyond that order, and no surface can be told to carry a condition the target has not got.
 //!
+//! A seam in a mirror plane has no face to go on from (#40202): there the rebuilt surface leaves
+//! the plane square, as it would a flat face that crosses it at a right angle ([`mirror_side`]).
+//!
 //! The face's holes are kept: the rebuilt surface is cut along each inner loop of the face,
 //! dropped square onto it ([`keep_holes`]). A hole that would not come out a hole of the rebuilt
 //! face is refused with the reason, never left out. So is a notch cut into a side the match
@@ -38,10 +41,11 @@ use solidcore_ops::eval_surface::{ExactSurface, faces_oppose};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::op_values::MatchSeam;
 use solidcraft_smlib::sweeps::Curve;
 
 use crate::body::Body;
-use crate::bridge::{self, Continuity, Frame};
+use crate::bridge::{self, Beside, Continuity, Frame};
 use crate::history::{Change, EdgeProv, History};
 use crate::surfaces::Chain;
 use crate::{KernelError, Result};
@@ -84,8 +88,10 @@ const SUPPLY_BEND_REL: f64 = 1e-1;
 /// Rebuild the face of `body` picked by `faces` (points on it) so that its boundary nearest the
 /// chain of `target`'s edges picked by `target_pick` takes that chain's place and repeats the
 /// target's own shape along it up to `order` — position, tangent, curvature vector, and the
-/// change of that curvature vector along the direction the match leaves in. The boundary
-/// opposite keeps its place and the original surface's own frame, and the middle is shaped to
+/// change of that curvature vector along the direction the match leaves in. With a
+/// [`MatchSeam::Mirror`] in place of an order, the chain lies in a mirror plane and the face leaves
+/// that plane square instead, keeping its own side.
+/// The boundary opposite keeps its place and the original surface's own frame, and the middle is shaped to
 /// stay as close to the original surface as the conditions allow, and the face's holes and the
 /// trims of its outer boundary clear of the moved side are cut in it where they were
 /// ([`keep_holes`], [`keep_side_trims`]). The body's other faces stay as they are, joined to the
@@ -106,10 +112,14 @@ pub fn match_surface_with_warning(
     faces: &[Vec3],
     target: &Body,
     target_pick: &[Vec3],
-    order: Continuity,
+    seam: impl Into<MatchSeam>,
     turned_side: bool,
     keep_others: bool,
 ) -> Result<(Body, Option<String>)> {
+    let (order, mirror) = match seam.into() {
+        MatchSeam::Continue(order) => (order, None),
+        MatchSeam::Mirror(plane) => (Continuity::G1, Some(plane)),
+    };
     body.require_brep("match")?;
     target.require_brep("match")?;
     if !body.is_surface() {
@@ -142,11 +152,10 @@ pub fn match_surface_with_warning(
     // Which face of the target the match continues from, and how much of the requested order the
     // target itself holds along that chain, for a match that leaves the chain's middle towards a
     // point.
+    let leaving = |towards: Vec3| (towards - mid_near).normalized().filter(|l| l.is_finite());
+    let nothing = || KernelError::Invalid("the far boundary sits on the picked chain: there is nothing to match".into());
     let continued = |towards: Vec3| -> Result<(Vec3, Vec<(usize, f64)>, Continuity)> {
-        let leave = (towards - mid_near)
-            .normalized()
-            .filter(|l| l.is_finite())
-            .ok_or_else(|| KernelError::Invalid("the far boundary sits on the picked chain: there is nothing to match".into()))?;
+        let leave = leaving(towards).ok_or_else(nothing)?;
         let candidates = support_faces(target, &chain, &line, leave)?;
         let supply = supply_order(target, &candidates, &chain, leave)?;
         Ok((leave, candidates, supply))
@@ -156,7 +165,14 @@ pub fn match_surface_with_warning(
     // point opposite its start, so from one it leaves towards that side's nearest point; where no
     // one face of the target holds that direction, the kept side's middle decides, as it did for
     // every rim.
-    let found = if bridge::chain_closes(target, &chain) {
+    let square = match mirror {
+        Some(plane) => Some(mirror_side(&crate::boundary_network::mirror_edge(target_record, &chain, line.clone())?, &original, far, plane)?),
+        None => None,
+    };
+    let found = if square.is_some() {
+        // The plane is all a mirrored seam goes on from: no face of the target need hold it.
+        (leaving(mid_far).or(square).ok_or_else(nothing)?, Vec::new(), order)
+    } else if bridge::chain_closes(target, &chain) {
         let nearest_kept = match body.closest_to_point(&[], &far_pool, mid_near.into()) {
             Err(e) if stops(&e) => return Err(e),
             found => found.ok().flatten().map_or(mid_far, |c| c.to.into()),
@@ -181,22 +197,26 @@ pub fn match_surface_with_warning(
             order.as_str()
         )));
     }
-    let Some(&(target_face, _)) = candidates.first() else {
-        return Err(KernelError::Invalid("no face of the target holds the picked edges".into()));
+    // The face the match goes on from: the target's, or in a mirror plane the one it rebuilds, whose
+    // own side it then keeps.
+    let (from, from_record, target_face) = match (square, candidates.first()) {
+        (Some(leave), _) => (Beside::Mirror(leave), record, face),
+        (None, Some(&(f, _))) => (Beside::Face(f), target_record, f),
+        (None, None) => return Err(KernelError::Invalid("no face of the target holds the picked edges".into())),
     };
     // The rebuilt face takes the target's own sense at the seam: the two surfaces then meet the
     // same way round, which is what a stitch, a thicken or a display of the result reads. It is
     // turned where its normal at the seam's middle opposes the target's there.
     // The sense counts: a target turned over (Reverse Normal) points against its surface's own
     // normal (#42459).
-    let turned = turned_side && !crate::surfaces::face_sides(target_record).get(target_face).copied().unwrap_or(true);
+    let turned = (turned_side || square.is_some()) && !crate::surfaces::face_sides(from_record).get(target_face).copied().unwrap_or(true);
     let target_sense = if turned { -1.0 } else { 1.0 };
-    let target_normal = Patch::of(target_record, target_face)?.normal_near(mid_near).map(|(t, _)| t * target_sense);
+    let target_normal = Patch::of(from_record, target_face)?.normal_near(mid_near).map(|(t, _)| t * target_sense);
     let opposes = |m: Vec3| target_normal.is_some_and(|t| m.dot(t) < 0.0);
     // The seam, whose stations read what the target does there along the direction the match
     // leaves in.
     let seam = Seam {
-        near: (target, target_face, &chain),
+        near: (target, from, &chain),
         hold: if keep_others { crate::match_sheet::kept_side_shared(record, face, &far_pool) } else { None },
         leave,
         order,
@@ -249,7 +269,7 @@ pub fn match_surface_with_warning(
         // sheet may have closed, and a closed shell's faces all face outwards, or the target may be
         // used against its surface, whose own normal the rebuilt face takes without `turned_side`,
         // as in 0.74.0.
-        if now.and_then(|now| oppose(mid_near, (o, now), (target_record, target_face))) == Some(true) {
+        if square.is_none() && now.and_then(|now| oppose(mid_near, (o, now), (target_record, target_face))) == Some(true) {
             notes.push(crate::match_sheet::AGAINST.into());
         }
         let said: Vec<String> = unsure.into_iter().chain(warning).chain(notes).collect();
@@ -261,6 +281,15 @@ pub fn match_surface_with_warning(
         edges: (0..sheet.edge_count()).map(|_| EdgeProv { faces: vec![0], origins: Vec::new() }).collect(),
     };
     Ok((sheet.with_history(history, &[body, target])?, warning))
+}
+
+/// The unit direction in which a match leaves the mirror plane its seam `own` lies in, square to it:
+/// `plane`, or with none the plane the seam lies in itself, to the side of it the kept side `far` of
+/// `original` is on.
+fn mirror_side(own: &solidcore_ops::network::MirrorEdge, original: &Patch, far: Side, plane: Option<solidcore_record::Plane>) -> Result<Vec3> {
+    let kept = (0..STATIONS).map(|i| original.at(far, i as f64 / (STATIONS - 1) as f64)).collect::<Result<Vec<_>>>()?;
+    let kept = crate::boundary_network::mirror_points(kept);
+    crate::boundary_network::mirror_direction("the picked edge chain", own, &[kept], plane)
 }
 
 /// Whether failure `e` is a stop rather than the match's answer: the kernel failed inside, or
@@ -361,12 +390,13 @@ impl Kept<'_> {
 }
 
 /// What a match builds its surface from, but the kept side: the picked chain (the target, its face
-/// the match continues from, and the chain), the direction the match leaves in, the order asked
+/// the match continues from or the mirror plane it leaves, and the chain), the direction the match
+/// leaves in, the order asked
 /// for, the face as it was (the rebuilt surface stays as close to it as it can), the middle of the
 /// picked chain, and whether a normal there opposes the target's (the rebuilt face then turns, to
 /// take the target's sense).
 struct Seam<'a> {
-    near: (&'a Body, usize, &'a Chain),
+    near: (&'a Body, Beside, &'a Chain),
     /// How near the kept side's edges the rebuilt one must run to be sewn to the faces that share
     /// them ([`crate::match_sheet::kept_side_shared`]); `None` where no other face does.
     hold: Option<f64>,
@@ -387,12 +417,15 @@ impl Seam<'_> {
     /// they start ([`bridge::frames_round`]), which the flag says; otherwise each is read from its
     /// own start.
     fn stations(&self, far: (&Body, usize, &Chain), count: usize) -> Result<(bool, [Vec<Frame>; 2])> {
-        if let Some(round) = bridge::frames_round(self.near, far, count)? {
+        let (far_body, far_face, far_edges) = far;
+        if let Some(round) = bridge::frames_round(self.near, (far_body, Beside::Face(far_face), far_edges), count)? {
             return Ok((true, round));
         }
-        let (target, target_face, chain) = self.near;
-        let (far_body, far_face, far_edges) = far;
-        let mut near_frames = bridge::frames(target, target_face, chain, self.leave, count)?;
+        let (target, beside, chain) = self.near;
+        let mut near_frames = match beside {
+            Beside::Face(target_face) => bridge::frames(target, target_face, chain, self.leave, count)?,
+            Beside::Mirror(leave) => bridge::frames_square(target, chain, leave, count)?,
+        };
         let far_frames = bridge::frames(far_body, far_face, far_edges, self.leave * -1.0, count)?;
         // The two chains are sampled from their own starts: turn one round when that pairs the
         // stations better (a match is built station to station).
