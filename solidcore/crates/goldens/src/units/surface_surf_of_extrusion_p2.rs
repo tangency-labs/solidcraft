@@ -1842,6 +1842,22 @@ mod tests {
             v3(*c) + v3(*x) * (*r * cos) + v3(*y) * (*r * sin) + v3(*vec) * height
         }
 
+        /// How far `p` is from the exact circle of `s`, moved to `height` on the sweep.
+        fn off_circle(s: &SrcIn, p: Vec3, height: f64) -> f64 {
+            let SrcIn::Built { surf } = s else {
+                panic!("expected the generated canonical extrusion");
+            };
+            let (GenIn::Circle { c, x, y, r, .. }, BuildIn::Canonical { vec }) =
+                (&surf.gen, &surf.build)
+            else {
+                panic!("expected a circle on the canonical sweep vector");
+            };
+            let from = p - v3(*c) - v3(*vec) * height;
+            let (a, b) = (from.dot(v3(*x)), from.dot(v3(*y)));
+            let out_of_plane = (from - v3(*x) * a - v3(*y) * b).length();
+            (det::hypot(a, b) - r).abs().max(out_of_plane)
+        }
+
         let case = crate::case::regression_case(&Runner, "gen1140");
         let inputs: Inputs = case.parse().unwrap();
         let Inputs::Op { src, op } = &inputs else {
@@ -1896,15 +1912,18 @@ mod tests {
             .unwrap()
             .evaluate_point(&k, 0.5)
             .unwrap();
-        assert_eq!(uv1.x, d1.min().x);
-        assert_eq!(uv2.x, d2.max().x);
+        // the point sits on a side of the first domain, to one rounding of the domain's size
+        let size = d1.min().x.abs().max(d1.max().x.abs());
+        assert!((uv1.x - d1.min().x).abs() <= f64::EPSILON * size, "{}", uv1.x);
         assert!(d1.contains_point(Point2::new(uv1.x, uv1.y), 0.0));
         assert!(d2.contains_point(Point2::new(uv2.x, uv2.y), 0.0));
 
-        // At these generator endpoints the exact definitions are the circle ends
-        // plus the sweep vector times v. No spline fit supplies these reference points.
+        // At the first generator's end the exact definition is the circle's end plus the sweep
+        // vector times v. No spline fit supplies this reference point.
         let p1 = circle_end(src, false, uv1.y);
-        let p2 = circle_end(other, true, uv2.y);
+        // The second point lies inside its domain since tangency-labs/solidcraft#41047, checked
+        // below against the exact circle. Before, it was the generator's other end.
+        let p2 = s2.evaluate_point(&k, Point2::new(uv2.x, uv2.y)).unwrap();
         let midpoint = (p1 + p2) * 0.5;
         let mut scale = 1.0_f64;
         for source in [&first, &second] {
@@ -1920,10 +1939,14 @@ mod tests {
         // the closed-form endpoint evaluations and midpoint use fewer than 128
         // rounded operations per coordinate. Huge sweep endpoints set the floor.
         let rounding = gamma(128) * scale;
+        let off_circle = off_circle(other, p2, uv2.y);
+        assert!(off_circle <= rounding, "{off_circle:e} off the second circle");
         let deviation = result.deviations[0];
         assert!(deviation.is_finite() && deviation > k.tolerances.approx_tol_3d);
         assert!(deviation < default_tol);
         assert!((deviation - p1.distance(p2)).abs() <= rounding);
+        // the closest pair the trace gave before was 0.458 apart
+        assert!(deviation < 0.006, "{deviation}");
 
         let mut asked = inputs.clone();
         if let Inputs::Op { op, .. } = &mut asked {

@@ -330,8 +330,16 @@ fn each_moved_row_is_mains_without_a_folded_end_span() {
     }
 }
 
+/// gen1306's first inner control point, whose V moved since tangency-labs/solidcraft#40919, as the
+/// indices of that V in the dropped curve and in the trace's record of the same polygon, each
+/// with those of its span's first and last V. The span now keeps the slope it was traced with
+/// at its start, so that point is a third of the way along; main's repeated the start's V. It
+/// moves by 3.6e-13, so the curve does by no more (the Bernstein basis is non-negative and sums
+/// to one), against the drop's tolerance of 1e-11. All else, the deviation too, is main's.
+const TRACED_SLOPE: [(usize, usize, usize); 2] = [(11, 7, 19), (120, 116, 128)];
+
 /// A trace that leaves a clamped sliver out but keeps main's result gives main's values
-/// bit for bit; gen0649 is the regression test of the lead span added back before a
+/// bit for bit, but for the one of [`TRACED_SLOPE`]; gen0649 is the regression test of the lead span added back before a
 /// failed trace's status is handled.
 #[test]
 fn kept_rows_are_mains_bit_for_bit() {
@@ -347,6 +355,18 @@ fn kept_rows_are_mains_bit_for_bit() {
         let ours = &out.values["rec"];
         assert_eq!(ours.len(), main.len(), "{case}: a span was lost");
         for (i, (a, b)) in ours.iter().zip(main.iter()).enumerate() {
+            let moved = TRACED_SLOPE
+                .iter()
+                .find(|(at, ..)| *case == "gen1306" && *at == i);
+            if let Some(&(_, first, last)) = moved {
+                let want = main[first] + (main[last] - main[first]) / 3.0;
+                assert!((a - want).abs() <= 1e-17, "{case}[{i}]: {a} != {want}");
+                assert!(
+                    (a - b).abs() <= 4e-13,
+                    "{case}[{i}]: {a} is too far from {b}"
+                );
+                continue;
+            }
             assert!(a.to_bits() == b.to_bits(), "{case}[{i}]: {a} != {b}");
         }
     }

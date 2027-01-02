@@ -1833,9 +1833,12 @@ mod tests {
     }
 
     /// tangency-labs/solidcraft#17720: `ssi-revolution-revolution-offset-axis` keeps its
-    /// one tangent curve, and the 4 touching points the first surface's default (5.15e-3)
-    /// also returned are no contacts: a box about 2e-3 across in space around each holds
-    /// no zero of `S1 - S2` (`certify::tube::no_zero`).
+    /// one tangent curve, and what the first surface's default (5.15e-3) also returns is no
+    /// contact. There the surfaces run up to 3.1e-3 apart beside the tangent curve, within that
+    /// tolerance, and the trace follows the gap: until tangency-labs/solidcraft#32448 as 4
+    /// touching points, since then as 4 curves from the surfaces' rims to the tangent curve.
+    /// At each one's rim end a box about 2e-3 across in space holds no zero of `S1 - S2`
+    /// (`certify::tube::no_zero`), and its other end lies on the tangent curve.
     #[test]
     fn offset_axis_drops_only_points_that_are_no_contacts() {
         use crate::certify::tube::{self, System};
@@ -1849,14 +1852,27 @@ mod tests {
         let (a, m, b) = (at(d[0].min()), at(d[0].evaluate(0.5, 0.5)), at(d[0].max()));
         let coarse = (a.distance(m) + m.distance(b)) / 1000.0;
         let (.., old, _) = global_answer(name, Some(coarse));
-        let points: Vec<usize> = (0..old.curves_3d.len())
-            .filter(|&i| old.curve_types[i] == TsectCurveType::Touching)
+        let extra: Vec<usize> = (0..old.curves_3d.len())
+            .filter(|&i| old.curve_types[i] != TsectCurveType::Tangent)
             .collect();
-        assert_eq!(points.len(), 4, "{:?}", old.curve_types);
+        assert_eq!(extra.len(), 4, "{:?}", old.curve_types);
+        assert_eq!(old.curve_types.len(), 5, "and the tangent curve");
         let sys = System::new(&k, [&s[0], &s[1]], [&d[0], &d[1]]);
-        for i in points {
+        for i in extra {
+            let (rim, inner) = {
+                let c = &old.curves_3d[i];
+                let n = c.natural_interval();
+                (n.min(), c.evaluate_point(&k, n.max()).unwrap())
+            };
+            // the tangent curve is where the surfaces meet in the plane y = 0
+            assert!(inner.y.abs() < 1e-9, "curve {i} ends at {inner:?}");
+            for s in &s {
+                let at = solidcore::query::api_queries::surface_closest_point(&k, s, inner);
+                let gap = at.unwrap().closest.point.distance(inner);
+                assert!(gap < 1e-9, "curve {i} ends {gap:e} off a surface");
+            }
             let uv = |c: &Option<Curve>| {
-                let p = c.as_ref().unwrap().evaluate_point(&k, 0.0).unwrap();
+                let p = c.as_ref().unwrap().evaluate_point(&k, rim).unwrap();
                 Point2::new(p.x, p.y)
             };
             let uv = [uv(&old.surface1_uv_curves[i]), uv(&old.surface2_uv_curves[i])];

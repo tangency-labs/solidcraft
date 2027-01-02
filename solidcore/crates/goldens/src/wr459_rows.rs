@@ -58,6 +58,12 @@
 //! are zero by the plate's mirror symmetry (`mass_properties` 3, 10 and 11) move by rounding,
 //! 3.4e-17, 2.0e-13 and 3.0e-12 absolute against moments of about 1e6 (each under one ulp of the
 //! largest moment, 2.3e-10), and nothing else in the line moves past the comparator.
+//! `sweep5-letter_g-e1-r1.0` also moves one edge's end parameter by 5.7e-6, and its samples with
+//! it, since tangency-labs/solidcraft#36172, and holds one face at the body's 1e-5 where main's
+//! line has 4e-5 ([`SLID`]). The test puts main's values back there too, and
+//! [`the_slid_edge_is_where_mains_was`] shows that the edge is where it was.
+//! `issue_2176_tabbed_plate_disc_wall_r0_5`'s three mass properties that are zero by the plate's
+//! mirror symmetry move by rounding once more ([`MIRROR_ZEROS`]).
 
 use std::collections::BTreeMap;
 
@@ -835,6 +841,72 @@ const ROWS: &[Row] = &[
     ),
 ];
 
+/// The row whose mass properties at these places are zero by its body's mirror symmetry, so
+/// their digits are rounding: each may move by an ulp of the row's largest moment (1.3e6).
+const MIRROR_ZEROS: (&str, [usize; 3]) = ("issue_2176_tabbed_plate_disc_wall_r0_5", [3, 10, 11]);
+
+/// The row with an edge whose parameters end elsewhere on the same line, and that edge's place.
+const SLID: (&str, usize) = ("sweep5-letter_g-e1-r1.0", 0);
+
+/// Main's values of the [`SLID`] edge that moved, as (index in `result_geometry`, value): the
+/// end of its interval, then the x and y of its three samples (at 0.17, 0.37 and 0.83 of the
+/// interval; z is 0). The last is a face's tolerance.
+const SLID_MAINS: [(usize, f64); 8] = [
+    (90, -8.724_452_240_174_625),
+    (93, 3.895_679_346_377_588),
+    (94, 14.236_393_895_920_601),
+    (97, -1.972_328_922_874_619),
+    (98, 12.423_288_869_400_126),
+    (101, -0.847_998_455_009_424),
+    (102, 0.919_490_750_689_220_5),
+    (880, 4e-5),
+];
+
+/// The [`SLID`] edge is where main's was: main's samples lie on this run's curve, it ends at a
+/// vertex within that vertex' tolerance, and it lies on both of its faces far within its own.
+#[test]
+fn the_slid_edge_is_where_mains_was() {
+    use solidcore::topology::{brep::p1, edge};
+    let mut k = crate::runner_kernel();
+    let b = crate::units::blend_fillet_executive_p3::result_body_of(&mut k, SLID.0);
+    let e = p1::edges(&b, None).unwrap()[SLID.1];
+    let rec = b.edge(e).unwrap();
+    let curve = rec.curve.as_ref().unwrap();
+    let end = rec.interval.max();
+    let main_end = SLID_MAINS[0].1;
+    assert!((end - main_end).abs() < 1e-5, "{end} {main_end}");
+    for xy in SLID_MAINS[1..7].chunks(2) {
+        let p = solidcore::math::Point3::new(xy[0].1, xy[1].1, 0.0);
+        let at = solidcore::query::api_queries::curve_closest_point(&k, curve, p).unwrap();
+        let off = at.closest.point.distance(p);
+        assert!(off < 1e-8, "main's sample {p:?} is {off:e} off this curve");
+    }
+    let near = |p: solidcore::math::Point3| {
+        p1::vertices(&b, None)
+            .unwrap()
+            .into_iter()
+            .map(|v| b.vertex(v).unwrap())
+            .map(|v| (v.point.distance(p), v.tolerance))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap()
+    };
+    let (gap, tol) = near(curve.evaluate_point(&k, end).unwrap());
+    assert!(gap <= tol, "its end is {gap:e} from its vertex");
+    let faces = edge::faces(&b, e, None).unwrap();
+    assert_eq!(faces.len(), 2);
+    for f in faces {
+        let surface = b.face(f).unwrap().surface.as_ref().unwrap();
+        for i in 0..=40 {
+            let p = curve
+                .evaluate_point(&k, rec.interval.evaluate(f64::from(i) / 40.0))
+                .unwrap();
+            let at = solidcore::query::api_queries::surface_closest_point(&k, surface, p).unwrap();
+            let gap = at.closest.point.distance(p);
+            assert!(gap < 1e-8, "the edge is {gap:e} off a face");
+        }
+    }
+}
+
 /// Each edge's index in `result_geometry` of its stored-trim count
 /// (`util::primitive::append`: per vertex its point and tolerance; per edge its tolerance,
 /// interval, whether it has a curve and then three samples, its use count and the count
@@ -881,7 +953,7 @@ fn unit() -> Box<dyn UnitDiff> {
 
 /// Each [`ROWS`] row: every listed edge holds this run's count, lower than main's, and
 /// with main's counts put back the row agrees with main's committed line under the goldens
-/// comparator: the topology, the integers and the error fields exactly, every vertex, edge
+/// comparator (and main's end of the one [`SLID`] edge): the topology, the integers and the error fields exactly, every vertex, edge
 /// and face sample and tolerance and the mass properties within the comparator's rounding.
 /// So nothing but those counts moved beyond rounding.
 #[test]
@@ -914,6 +986,26 @@ fn rows_move_only_by_the_trims_main_built() {
                 ));
             }
             g[at[e]] = f64::from(main);
+        }
+        if name == SLID.0 {
+            for (i, main) in SLID_MAINS {
+                // the values, or a tolerance that got smaller
+                let near = (g[i] - main).abs() < 1e-5 || (i == 880 && g[i] == 1e-5);
+                if !near {
+                    failures.push(format!("{name}: value {i} is {}, not near {main}", g[i]));
+                }
+                g[i] = main;
+            }
+        }
+        if name == MIRROR_ZEROS.0 {
+            let mass = out.values.get_mut("mass_properties").unwrap();
+            for i in MIRROR_ZEROS.1 {
+                let main = line["values"]["mass_properties"][i].as_f64().unwrap();
+                if (mass[i] - main).abs() > 2.4e-10 {
+                    failures.push(format!("{name}: moment {i} is {}, not {main}", mass[i]));
+                }
+                mass[i] = main;
+            }
         }
         if let Some(c) = diff(line, &encode(name, &out), floors) {
             failures.push(format!("{name}: not main's line with main's trims: {c:?}"));

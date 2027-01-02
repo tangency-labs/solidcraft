@@ -2018,24 +2018,31 @@ mod wr455_trim {
 -1.7976931348623157e+308, 3.0, 6.616425259842228, 7.808196908576104, 8.999968557309979, 4.0,
 3.0, 4.0, 6.616425259842228, 8.999968557309979]";
 
-    /// trim0041, a two-segment line on a torus' outer equator over `t in [2, 12]`: main's contact
-    /// with a boundary curve of the domain at `t = 11.99999875` is now reported at the curve's end
-    /// `t = 12`, so main's fourth piece, the line over `[11.99999875, 12]`, is gone. PROVEN: the
-    /// two contacts are one (joined within the drop's tolerance 9.43e-3 along the boundary curve),
-    /// so main's piece lies within the tolerance of the domain's boundary over its whole length,
-    /// and it is at most 1.8e-6 long: a touch of the boundary at the curve's end, of no length at
-    /// that tolerance, which the drop reports as no piece wherever the contact lies within
-    /// `EFF_ZERO_SQRT / 100` of the end. Every other value of the record is main's, exactly
-    /// (PROVEN), but six V coordinates: the two lines' (each level in V) and the B-spline's
-    /// first two control points', which tangency-labs/solidcraft#31931's exact polar-to-NURB
-    /// reading of the torus's profile arc moves by 1.4e-13 to 3.4e-12 ([`equal_but_moved`]);
-    /// in 3D at most `|S_v|` times that, asserted under 1e-9 against the tolerance 9.43e-3.
-    /// Class: equal at tolerance; main's piece is a point set the new row lacks, but one
-    /// shorter than the tolerance and on the boundary within it.
+    /// trim0041, a two-segment line past a torus over `t in [2, 12]`, tolerance 9.43e-3. The line
+    /// comes within the tolerance of the torus' face only at the face's boundary, near `t = 2`,
+    /// `9.4152` and `12`; between them it is up to 1.55 away. The record differs from main's
+    /// ([`MAIN_TRIM0041`]) in two ways:
+    ///
+    /// * Main's contact with a boundary curve at `t = 11.99999875` is reported at the curve's end
+    ///   `t = 12`, so main's sliver line over `[11.99999875, 12]` is gone. PROVEN: the two contacts
+    ///   are one (joined within the tolerance along the boundary curve), at most 2e-6 apart.
+    /// * Main's B-spline ran on to `t = 9.4152` along the side `v = 0` of the face, up to 1.54 from
+    ///   the line. Since tangency-labs/solidcraft#33292 it ends where it reaches that side, at
+    ///   `t = 2.1548`. From there the line is farther from the face than the tolerance until it
+    ///   comes near the next contact. Checked every 1e-3 in `t`, and between two such points by
+    ///   the line's speed bound (the distance to a face changes no faster than the point moves).
+    ///   The walk must get to within 0.0252 of the contact at `t = 9.4152`; that last stretch,
+    ///   where the line comes within the tolerance of the face, belongs to the contact.
+    ///
+    /// The two short lines on the boundary are main's, exactly (PROVEN), but for their V (each is
+    /// level in V), which tangency-labs/solidcraft#31931's polar-to-NURB reading of the torus'
+    /// profile arc moves by up to 4e-12 ([`equal_but_moved`]).
     #[test]
     fn wr455_trim0041_end_touch_is_one_contact() {
         let r = replay("trim0041");
-        assert!(matches!(r.surface.kind(), SurfaceKind::SurfOfRevolution(_)));
+        let SurfaceKind::SurfOfRevolution(rev) = r.surface.kind() else {
+            panic!("a surface of revolution");
+        };
         assert_eq!(
             r.breaks,
             [2.0, 2.000_006_221_610_731_5, 9.415_200_699_179_575, 9.415_211_055_639_727, 12.0]
@@ -2048,22 +2055,43 @@ mod wr455_trim {
         let old = [11.999_998_753_534_49, 0.134_270_820_798_680_72];
         let length = same_contact(&r, "trim0041", 3, old, new);
         assert!(length <= 2e-6 && length < r.tol, "{length}");
+
+        // the two short lines are main's, but for their V
         let main: Vec<f64> = serde_json::from_str(MAIN_TRIM0041).unwrap();
-        // main's pieces: two lines, the sliver line over [old, 12], the B-spline
-        let sliver = main.get(40..58).unwrap();
-        assert_eq!(sliver.get(16..18).unwrap(), [old[0], 12.0]);
-        let mut want = main.get(..40).unwrap().to_vec();
-        want.extend_from_slice(main.get(58..).unwrap());
-        want[3] = 3.0;
-        // only the sliver is gone, and #31931 moved six V coordinates
-        let dv = equal_but_moved(&r.rec, &want, &[8, 12, 26, 30, 44, 48], 4e-12, "trim0041");
-        let SurfaceKind::SurfOfRevolution(rev) = r.surface.kind() else {
-            panic!("a surface of revolution");
-        };
+        assert_eq!(r.rec[3], 3.0, "two lines and a B-spline");
+        let dv = equal_but_moved(&r.rec[4..40], &main[4..40], &[4, 8, 22, 26], 4e-12, "trim0041");
         let (_, lv) = net_lipschitz(rev.base().gw_nurb().expect("the revolution's NURB"));
         let moved_3d = lv * dv * (1.0 + gamma(4));
-        eprintln!("trim0041: V moved {dv:e}; |S_v| <= {lv:e}; 3D within {moved_3d:e}");
         assert!(moved_3d < 1e-9 && moved_3d < r.tol, "{moved_3d}");
+
+        // the B-spline: one cubic from main's start to the side `v = 0`
+        let piece = &r.rec[40..];
+        assert_eq!(piece[..3], [14033.0, 3.0, 4.0], "one cubic span");
+        assert_eq!(main[58..61], [14033.0, 3.0, 19.0], "main's six spans");
+        equal_but_moved(&piece[3..5], &main[61..63], &[1], 4e-12, "the B-spline's start");
+        assert_eq!(piece[16], 0.0, "it ends on the side");
+        assert_eq!(piece[20], r.breaks[1]);
+        let end = piece[21];
+        assert!((2.15..2.16).contains(&end), "{end}");
+        // its deviation is within the tolerance, and so is main's sampled distance no longer
+        assert!(r.rec[2] < r.tol, "{}", r.rec[2]);
+        assert!(r.rec[1] < 0.1 && main[1] > 1.5, "{} {}", r.rec[1], main[1]);
+
+        // from the B-spline's end the line is off the face until just before the next contact
+        let (step, contact) = (1e-3, r.breaks[2]);
+        let speed = r.curve.speed_bound(&Extent1d::from_min_max(end, contact)).unwrap();
+        let mut t = end;
+        while t < contact {
+            let p = r.curve.evaluate_point(&r.k, t).unwrap();
+            let at = solidcore::query::api_queries::surface_closest_point(&r.k, &r.surface, p);
+            let gap = at.unwrap().closest.point.distance(p) - 0.5 * speed * step;
+            if gap <= r.tol {
+                break;
+            }
+            t += step;
+        }
+        eprintln!("trim0041: off the face from {end} to {t}, the next contact at {contact}");
+        assert!(contact - t < 0.0252, "the line is near the face already at {t}");
     }
 
     /// trim0248, a four-segment line near a torus over `t in [-1, 9]`, tolerance 1e-3: main's
