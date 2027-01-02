@@ -3398,3 +3398,23 @@ fn group_properties_preserves_carried_pattern_removals_while_expanding_added_pat
     assert_eq!(b.patterns.len(), 1, "only the newly added external pattern is carried now: {:?}", b.patterns);
     assert_eq!(b.patterns[0].pattern, pat2["pattern"].as_str().unwrap());
 }
+
+/// A bare Distance 2 in an inch design draws its dimension where the same length written out does.
+#[test]
+fn two_sided_offset_reads_a_bare_second_distance_in_the_designs_unit() {
+    let (mut h, id) = open("sketch.offset");
+    std::sync::Arc::make_mut(&mut h.app.session.doc).units = "in".into();
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchCurve { id, sketch: None }];
+    let mut arrow = |second: &str| {
+        if let Kind::SketchModify(Mod::Offset { distance, distance2, mode, .. }) = &mut h.app.dialog.as_mut().unwrap().kind {
+            *mode = 1;
+            *distance = "0.5 in".into();
+            *distance2 = second.into();
+        }
+        h.frames(3);
+        crate::scenario::handle_at("arrow2").expect("Distance 2 has its dimension")
+    };
+    let (mm, written, bare) = (arrow("0.25 mm"), arrow("0.25 in"), arrow("0.25"));
+    assert!(bare.distance(written) < 1.0, "{bare:?} vs {written:?}");
+    assert!(bare.distance(mm) > 5.0, "{bare:?} vs {mm:?}");
+}

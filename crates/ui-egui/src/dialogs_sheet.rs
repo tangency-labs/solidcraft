@@ -3349,7 +3349,7 @@ pub fn hem_handle(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     let Kind::Sheet(Sm::Hem { gap, flip, .. }) = &d.kind else { return None };
     let Sel::Edge { point, .. } = d.inputs.first()?.items.first()? else { return None };
     let (n, end, thickness) = edge_frame(app, d)?;
-    let gap = app.session.doc.eval(gap, ValueKind::Length).ok().filter(|g| g.is_finite() && *g >= 0.0).unwrap_or(0.0);
+    let gap = crate::length_input::eval(&app.session.doc, gap, ValueKind::Length).ok().filter(|g| g.is_finite() && *g >= 0.0).unwrap_or(0.0);
     // The hem's side of the sheet, as a unit vector along the larger face's normal, and the
     // distance of the layer's centre line from the face the edge lies on.
     let (side, depth) = if *flip { (n, gap + thickness / 2.0) } else { (-n, thickness + gap + thickness / 2.0) };
