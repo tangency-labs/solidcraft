@@ -433,6 +433,21 @@ pub enum BackendError {
     /// The kernel made something, and it fails the shared check.
     #[error("{0}")]
     InvalidResult(String),
+    /// The kernel's own defect: it takes this input and should have done it. In plain words, what
+    /// failed ("the round's corner at the top edge did not close"), never only the name of a routine:
+    /// the user reads them, and a report carries them. A panic is [`BackendError::Internal`].
+    #[error("{whose}{0}", whose = KERNEL_FAULT)]
+    Fault(String),
+    /// The operation reached the most work the kernel lets one call do. It says nothing of the input:
+    /// not refused, not unsupported, and not known to be a defect.
+    #[error("{}", out_of_work(*.op, *.allowed))]
+    OutOfWork {
+        /// The operation asked for.
+        op: OpKind,
+        /// How much work one call may do, in the kernel's own units. The words name it, so a report
+        /// shows whether the limit is too low.
+        allowed: u64,
+    },
     /// The operation failed for a reason the kernel doesn't sort into the kinds above.
     #[error("{0}")]
     Failed(String),
@@ -457,6 +472,28 @@ pub enum BackendError {
         /// Where: empty where the kernel doesn't know. A cancel or a caught panic has no place.
         at: Vec<Place>,
     },
+}
+
+/// How the words of a [`BackendError::Fault`] start: what a reader of a failure's words knows it by.
+pub const KERNEL_FAULT: &str = "a fault in the kernel: ";
+
+/// What the words of every [`BackendError::OutOfWork`] say, for a reader that has only the words.
+pub const NEEDS_MORE_WORK: &str = "needs more work than the kernel allows one operation";
+
+/// The words of [`BackendError::OutOfWork`], with what may help where that is known for `op`.
+fn out_of_work(op: OpKind, allowed: u64) -> String {
+    let (what, hint) = match op {
+        OpKind::Fillet => ("the fillet", ". Try fewer edges in one fillet"),
+        OpKind::Chamfer => ("the chamfer", ". Try fewer edges in one chamfer"),
+        OpKind::Boolean => ("the boolean", ""),
+        OpKind::Shell => ("the shell", ""),
+        OpKind::Draft => ("the draft", ""),
+        OpKind::Split => ("the split", ""),
+        OpKind::Sweep => ("the sweep", ""),
+        OpKind::Loft => ("the loft", ""),
+        _ => ("this operation", ""),
+    };
+    format!("{what} {NEEDS_MORE_WORK} (the limit is {allowed} units){hint}")
 }
 
 impl BackendError {
