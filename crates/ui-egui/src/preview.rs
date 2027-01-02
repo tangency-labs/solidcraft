@@ -1155,10 +1155,10 @@ impl PreviewState {
                 self.dropped_refusal = self.shown_key;
             }
             self.refused = None;
-            self.warning = None;
+            let dropped_note = self.warning.take().is_some();
             self.hole_past_body = None;
-            // The curves dropped, with what was said of them, are computed again when their inputs come back.
-            if std::mem::take(&mut self.wrap_past_face) || dropped_curves {
+            // The curves dropped, and what was said of the result, are computed again when their inputs come back.
+            if std::mem::take(&mut self.wrap_past_face) || dropped_curves || dropped_note {
                 self.shown_key = None;
             }
             self.boundary_sides = Vec::new();
@@ -4461,6 +4461,19 @@ mod tests {
         assert!(pv.placed.is_some(), "the same inputs keep their reply");
         pv.poll_at(2, None, 0.0);
         assert!(pv.placed.is_none(), "other inputs drop the old reply");
+    }
+
+    /// What a result says goes when its inputs change, and is there again when they come back, also where
+    /// nothing else of it was dropped: it is computed again.
+    #[test]
+    fn a_note_comes_back_with_its_inputs() {
+        let mut pv = PreviewState { shown_key: Some(1), warning: Some("they overlap".into()), ..PreviewState::default() };
+        pv.poll_at(1, None, 0.0);
+        assert!(pv.warning.is_some() && pv.shown_key == Some(1));
+        pv.poll_at(2, None, 0.0);
+        assert!(pv.warning.is_none());
+        pv.poll_at(1, None, 0.0);
+        assert_eq!(pv.shown_key, None, "the first inputs are computed again");
     }
 
     /// A pose for a value the slider has left gets 500 ms (#14264), and so does a loft for a
