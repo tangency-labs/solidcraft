@@ -65,6 +65,12 @@ fn corner(i: usize, z: f64) -> [f64; 3] {
     [x, y, z]
 }
 
+/// The square's side from corner `i` to the next as [`wall`] takes it.
+fn side(i: usize) -> impl Fn(f64) -> [f64; 4] {
+    let ([ax, ay], [bx, by]) = (CORNERS[i % 4], CORNERS[(i + 1) % 4]);
+    move |v| [ax + (bx - ax) * v, ay + (by - ay) * v, bx - ax, by - ay]
+}
+
 /// The sketch `name` of the square in the plane through (0, 0, `z`) that leans `lean` (its x
 /// direction's x and z).
 fn square(s: &mut Session, name: &str, z: f64, lean: [f64; 2]) {
@@ -205,16 +211,10 @@ fn connectors_turn_a_loft_between_squares_whose_ends_are_above_g0() {
     assert!(why.contains("pass through a cap"), "{why}");
     let sections = json!([{"sketch": "A"}, {"sketch": "B"}]);
     let l = 800.0_f64.sqrt();
-    let line = |i: usize| {
-        move |v: f64| {
-            let ([ax, ay], [bx, by]) = (CORNERS[i % 4], CORNERS[(i + 1) % 4]);
-            [ax + (bx - ax) * v, ay + (by - ay) * v, bx - ax, by - ay]
-        }
-    };
     for (first, last, part, way) in ENDS {
         let ends = json!([first, last]);
         let more = json!({"continuity": ends, "connectors": corners_turned("l", 2)});
-        let walls = 4.0 * wall(|u| way(l, u), line(0), line(1));
+        let walls = 4.0 * wall(|u| way(l, u), side(0), side(1));
         if first == "g3" {
             let mut low = s.scratch();
             let why = loft(&mut low, "solid.loft", sections.clone(), more.clone()).unwrap_err();
@@ -507,4 +507,148 @@ fn a_connector_holds_on_an_end_that_follows_a_drafted_wall() {
     let sections = json!([{"sketch": "Rim"}, {"sketch": "Small"}]);
     loft(&mut s, "solid.loft", sections, json!({"continuity": ["g1", "g0"], "connectors": turned})).unwrap();
     assert!(has_edge(&s, [top, 0.0, 10.0], [0.0, 10.0, 30.0]));
+}
+
+/// The strength of an end above g0 beside connectors: with g1 and the strength s at the first end
+/// the walls leave at the speed s L, so z = s L u + (h - s L) u². Between the squares 20 apart the
+/// solid is 400 (40/3 + s √800/15): 5710.46 for s = 1/2, 6276.13 for s = 5/4. Above s = 2h/L = √2
+/// the walls come back through the cap. A surface loft's crown c is the strength 1 + c.
+#[test]
+fn a_strength_or_a_crown_goes_with_connectors_and_an_end_above_g0() {
+    let mut s = Session::default();
+    square(&mut s, "A", 0.0, [1.0, 0.0]);
+    square(&mut s, "B", HEIGHT, [1.0, 0.0]);
+    let sections = json!([{"sketch": "A"}, {"sketch": "B"}]);
+    let l = 800.0_f64.sqrt();
+    let strong = |strength: f64| json!({"continuity": ["g1", "g0"], "leave": [{"strength": strength}, null], "connectors": corners_turned("l", 2)});
+    for strength in [0.5, 1.25] {
+        let walls = 4.0 * wall(|u| [u * u, 2.0 * u, strength * l + 2.0 * (HEIGHT - strength * l) * u], side(0), side(1));
+        let mut solid = s.scratch();
+        loft(&mut solid, "solid.loft", sections.clone(), strong(strength)).unwrap();
+        close(measured(&mut solid, "volume_mm3"), 400.0 * (40.0 / 3.0 + strength * l / 15.0), &format!("strength {strength}"));
+        close(measured(&mut solid, "area_mm2"), 800.0 + walls, &format!("strength {strength}"));
+        let mut sheet = s.scratch();
+        let crowned = json!({"continuity": ["g1", "g0"], "crown": [strength - 1.0, 0.0], "connectors": corners_turned("l", 2)});
+        loft(&mut sheet, "surface.loft", sections.clone(), crowned).unwrap();
+        close(measured(&mut sheet, "area_mm2"), walls, &format!("crown {}", strength - 1.0));
+    }
+    let why = loft(&mut s, "solid.loft", sections, strong(1.5)).unwrap_err();
+    assert!(why.contains("pass through a cap"), "{why}");
+}
+
+/// Kept between two of its three sections, a surface loft with connectors and g1 at the first end
+/// is that part of the whole: its edges run between the joined corners of those two, and the two
+/// parts have the whole's area.
+#[test]
+fn a_loft_with_connectors_and_an_end_above_g0_is_kept_between_two_sections() {
+    let mut s = Session::default();
+    for (name, z) in [("A", 0.0), ("B", 20.0), ("C", 40.0)] {
+        square(&mut s, name, z, [1.0, 0.0]);
+    }
+    let area = |keep: Value| {
+        let mut s = s.scratch();
+        let sections = json!([{"sketch": "A"}, {"sketch": "B"}, {"sketch": "C"}]);
+        loft(&mut s, "surface.loft", sections, json!({"continuity": ["g1", "g0"], "connectors": corners_turned("l", 3), "keep_between": keep}))
+            .unwrap();
+        for (k, z) in [(0, 0.0), (1, 20.0)] {
+            let kept = keep == json!([k, k + 1]);
+            for i in 0..4 {
+                assert_eq!(has_edge(&s, corner(i + k, z), corner(i + k + 1, z + 20.0)), kept, "{keep}: corner {i} from {z}");
+            }
+        }
+        measured(&mut s, "area_mm2")
+    };
+    let [low, high, whole] = [json!([0, 1]), json!([1, 2]), Value::Null].map(area);
+    close(low + high, whole, "the two parts");
+}
+
+/// A 3D sketch of `points` joined by lines, `w1`, `w2`, ... in order, with the construction line
+/// `c` on its plane, at the height `z`.
+fn space_line_with_construction(s: &mut Session, name: &str, z: f64, points: &[[f64; 3]], c: [[f64; 2]; 2]) {
+    run(s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+    run(s, "sketch.options", json!({"sketch_3d": true}));
+    run(s, "sketch.line3d", json!({"points": points}));
+    run(s, "sketch.line", json!({"points": c, "ids": ["c"]}));
+    run(s, "sketch.construction", json!({"curves": ["c"], "value": true}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// A construction line among the curves of a section in space is no part of the section, for its
+/// connectors as for its walls: apart from the other curves it does not break their chain, and
+/// listed first, touching a corner, it does not count as the first piece.
+#[test]
+fn connectors_leave_a_construction_line_out_of_a_section_in_space() {
+    let apart = [[20.0, 0.0], [30.0, 0.0]];
+    let touching = [[-10.0, -10.0], [-20.0, -10.0]];
+    for (c, first) in [(apart, false), (touching, true)] {
+        let mut s = Session::default();
+        let round = |z: f64| [0, 1, 2, 3, 4].map(|i| corner(i, z));
+        for (name, z) in [("P", 0.0), ("Q", HEIGHT)] {
+            space_line_with_construction(&mut s, name, z, &round(z)[..3], c);
+        }
+        for (name, z) in [("R", 0.0), ("T", HEIGHT)] {
+            space_line_with_construction(&mut s, name, z, &round(z), c);
+        }
+        let of = |name: &str, lines: &[&str]| {
+            let curves: Vec<&str> = if first { [&["c"][..], lines].concat() } else { [lines, &["c"][..]].concat() };
+            json!({"sketch": name, "curves": curves})
+        };
+        // Open: the middle of the first line to the corner, as between planar sections.
+        let mut open = s.scratch();
+        let joined = json!([[{"curve": "w1", "at": 0.5}, {"curve": "w1", "at": 1}]]);
+        loft(&mut open, "surface.loft", json!([of("P", &["w1", "w2"]), of("Q", &["w1", "w2"])]), json!({"connectors": joined})).unwrap();
+        assert!(has_edge(&open, [0.0, -10.0, 0.0], corner(1, HEIGHT)), "first: {first}");
+        // Closed: the middle of each line to the middle of the next, which turns the corners
+        // between them too, so the walls are those of `connectors_turn_a_loft_between_closed_3d_sketch_loops`.
+        let all = ["w1", "w2", "w3", "w4"];
+        let middles: Value = (0..4).map(|i| json!([{"curve": all[i], "at": 0.5}, {"curve": all[(i + 1) % 4], "at": 0.5}])).collect();
+        loft(&mut s, "surface.loft", json!([of("R", &all), of("T", &all)]), json!({"connectors": middles})).unwrap();
+        close(measured(&mut s, "area_mm2"), 1_441.139_55, &format!("closed, first: {first}"));
+    }
+}
+
+/// Connectors on sections in space are refused with an end above g0 and along guide rails, each
+/// by its name and with what builds: both ends g0, no rails, or (open sections) no connectors.
+#[test]
+fn connectors_on_sections_in_space_are_refused_by_what_stops_them() {
+    let mut s = Session::default();
+    for (name, z) in [("P", 0.0), ("Q", HEIGHT)] {
+        run(&mut s, "sketch.create3d", json!({"name": name}));
+        run(&mut s, "sketch.line3d", json!({"points": [0, 1, 2].map(|i| corner(i, z))}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    for (name, z) in [("R", 0.0), ("T", HEIGHT)] {
+        loop_3d(&mut s, name, &[0, 1, 2, 3].map(|i| corner(i, z)));
+    }
+    run(&mut s, "sketch.create3d", json!({"name": "Rail"}));
+    run(&mut s, "sketch.line3d", json!({"points": [corner(0, 0.0), corner(0, HEIGHT)]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = s.doc.features.len();
+    let open = json!([{"sketch": "P", "curves": ["w1", "w2"]}, {"sketch": "Q", "curves": ["w1", "w2"]}]);
+    let closed = json!([{"sketch": "R", "curves": ["w1", "w2", "w3", "w4"]}, {"sketch": "T", "curves": ["w1", "w2", "w3", "w4"]}]);
+    let joined = json!([[{"curve": "w1", "at": 0}, {"curve": "w1", "at": 0}]]);
+    let rails = json!([{"sketch": "Rail", "curves": ["w1"]}]);
+    for sections in [&open, &closed] {
+        for (more, names, not) in [
+            (json!({"continuity": ["g1", "g0"]}), &["end above g0", "set both ends to g0"][..], "rails"),
+            (json!({"continuity": ["g0", "g2"]}), &["end above g0", "set both ends to g0"][..], "rails"),
+            (json!({"rails": rails}), &["along guide rails", "remove the rails"][..], "above g0"),
+            (
+                json!({"rails": rails, "continuity": ["g1", "g0"]}),
+                &["guide rails", "end above g0", "set both ends to g0", "remove the rails"],
+                "body's edges",
+            ),
+        ] {
+            let mut both = more.clone();
+            both["connectors"] = joined.clone();
+            let why = loft(&mut s, "surface.loft", sections.clone(), both).unwrap_err();
+            assert!(names.iter().all(|n| why.contains(n)) && !why.contains(not) && !why.contains("body's edges"), "{more}: {why}");
+        }
+        // The ways out it gives.
+        loft(&mut s.scratch(), "surface.loft", sections.clone(), json!({"connectors": joined})).unwrap();
+    }
+    for more in [json!({"continuity": ["g1", "g0"]}), json!({"rails": rails})] {
+        loft(&mut s.scratch(), "surface.loft", open.clone(), more).unwrap();
+    }
+    assert_eq!(s.doc.features.len(), before);
 }
