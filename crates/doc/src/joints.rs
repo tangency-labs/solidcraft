@@ -6831,6 +6831,26 @@ pub fn placement_moved(a: &Mat, b: &Mat) -> bool {
     dt > SOLVED_PLACEMENT_MM || da > SOLVED_PLACEMENT_RAD
 }
 
+/// Whether a joint on a part that a Capture Position moves does not hold it where `doc` has it, so that a
+/// solve puts the part back. Finds the origins of those joints only, and solves nothing. A joint without one
+/// of its origins is left out: a solve places nothing by it.
+pub fn puts_a_captured_move_back(doc: &Document, st: &ModelState) -> bool {
+    let moved = doc.moved_by_captures();
+    let on_moved = |j: &Joint| !j.suppressed && (moved.contains(&j.a.occurrence) || moved.contains(&j.b.occurrence));
+    if !doc.assembly.joints.iter().any(on_moved) {
+        return false;
+    }
+    let active = doc.active_assembly();
+    let doc = &*active;
+    let (origins, values, worlds) = (OriginResolver::new(doc, st), joint_values(&doc.assembly), worlds_by_id(doc));
+    let world = |occ: u64| worlds.get(&occ).copied().unwrap_or(IDENTITY);
+    doc.assembly.joints.iter().filter(|j| on_moved(j)).any(|j| {
+        let (Ok(a), Ok(b)) = (origins.resolve(&j.a), origins.resolve(&j.b)) else { return false };
+        let q = values.get(&j.id).unwrap_or(&j.values);
+        through(j, &(j.offset_frame_a(a), b), q, true, &world(j.a.occurrence)).is_some_and(|held| placement_moved(&world(j.b.occurrence), &held))
+    })
+}
+
 /// Placement parameters derived by [`keep_in_place_params`] so that an edited joint holds both
 /// occurrences in their current world poses.
 #[derive(Clone, Debug)]

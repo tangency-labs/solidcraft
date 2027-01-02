@@ -3904,6 +3904,7 @@ impl Session {
         };
         session.keep_uncaptured_drives_on_open();
         session.stood = session.placed_by_welds_and_joints();
+        let as_saved = session.doc.clone();
         // A design saved with a joint driven away from its captured value opens with its parts
         // there. Put back, they are where the timeline starts from: evaluated again, the model is
         // the design's, and its cache can be saved (#32931).
@@ -3911,9 +3912,14 @@ impl Session {
             session.model.evaluate_shared(&session.doc);
             session.sync_capture_position_state();
         }
-        // Opening solves nothing, but where that replayed a captured move of a part its joints put
-        // back, they do so now: later on, where the parts welded to it belong is no longer known.
-        if session.stood.as_ref().is_some_and(|stood| !same_placements(stood, &session.doc)) {
+        // The timeline ends with a captured part where its moves take it, also where a joint then puts
+        // it back. An edit solves the joints after the timeline, so opening does too where the
+        // timeline's places are not the saved ones, and where a file has the part saved at the
+        // timeline's place, off its joint. Not left to the first edit: where the parts welded to it
+        // belong is no longer known then. Otherwise opening solves nothing.
+        if !session.doc.assembly.joints.is_empty()
+            && (!same_placements(&as_saved, &session.doc) || solidcraft_doc::joints::puts_a_captured_move_back(&session.doc, &session.model.state()))
+        {
             session.solve_joints();
         }
         session.stood = None;

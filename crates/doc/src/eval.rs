@@ -16559,7 +16559,7 @@ fn tied_to_fixed(doc: &Document) -> std::collections::HashSet<u64> {
 
 impl Document {
     /// The occurrences the Capture Positions move by their own moves.
-    fn moved_by_captures(&self) -> std::collections::HashSet<u64> {
+    pub(crate) fn moved_by_captures(&self) -> std::collections::HashSet<u64> {
         let moves = self.features.iter().filter_map(|f| match &f.kind {
             FeatureKind::CapturePosition { moves, .. } => Some(moves.iter().map(|m| m.occurrence)),
             _ => None,

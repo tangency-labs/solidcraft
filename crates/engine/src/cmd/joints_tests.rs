@@ -10914,6 +10914,156 @@ fn a_joint_driven_along_opens_free_to_turn() {
     assert_eq!(rod.exprs.value(turn), None);
 }
 
+/// The design file at `path` opened as the window opens it, in steps.
+fn opened_in_steps(path: &std::path::Path) -> Session {
+    let mut steps = crate::OpenSteps::start(&json!({"path": path}), Default::default()).unwrap().expect("a design");
+    while steps.step() {}
+    let mut s = Session::default();
+    steps.finish(&mut s).unwrap();
+    s
+}
+
+/// `s` opened again: from its design alone, and from its file with the model saved in it. Not by `doc.open`, which
+/// is a command, and after a command the joints are solved.
+fn opened_both_ways(s: &mut Session) -> [(&'static str, Session); 2] {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("design.sc");
+    run(s, "file.save_as", json!({"path": path}));
+    let from_design = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    [("from its design", from_design), ("from its file", opened_in_steps(&path))]
+}
+
+/// `s` opens with every part where it is shown in `s`, stays so with the next edit, and opens so again.
+fn opens_as_shown(s: &mut Session, what: &str) {
+    let places = |s: &Session| solidcraft_doc::joints::occurrence_worlds(&s.doc);
+    let shown = places(s);
+    let same = |s: &Session| places(s).iter().zip(&shown).all(|(a, b)| !solidcraft_doc::joints::placement_moved(a, b));
+    for (how, mut opened) in opened_both_ways(s) {
+        assert!(same(&opened), "{what}, {how}: {:?}, not {shown:?}", places(&opened));
+        assert!(opened.model.is_current(&opened.doc), "{what}, {how}: the model is the design's");
+        for (again, mut opened) in opened_both_ways(&mut opened) {
+            assert!(same(&opened), "{what}, {how}, then {again}: {:?}, not {shown:?}", places(&opened));
+            run(&mut opened, "parameters.add", json!({"name": "other", "expression": "1 mm"}));
+            assert!(same(&opened), "{what}, {how}, then {again} and edited: {:?}, not {shown:?}", places(&opened));
+        }
+        run(&mut opened, "parameters.add", json!({"name": "other", "expression": "1 mm"}));
+        assert!(same(&opened), "{what}, {how}, edited: {:?}, not {shown:?}", places(&opened));
+    }
+}
+
+/// Two cubes, `A` grounded or not, with no joint between them yet.
+fn cubes(grounded: bool) -> Session {
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "A:1", "grounded": grounded}));
+    s
+}
+
+fn join_as_built(s: &mut Session, kind: &str) {
+    let at = json!({"occurrence": "A:1", "point": [0, 0, 0], "z": [0, 0, 1]});
+    run(s, "joint.as_built", json!({"type": kind, "a": "A:1", "b": "B:1", "at": at, "name": "Hold"}));
+}
+
+const HELD: [(&str, bool); 6] = [("slider", true), ("slider", false), ("revolute", true), ("revolute", false), ("rigid", true), ("rigid", false)];
+
+/// A captured move that a joint puts back is not shown by the session that saves the design, nor when it is opened.
+#[test]
+fn a_design_opens_with_a_part_where_its_joint_holds_it() {
+    for (kind, grounded) in HELD {
+        let what = format!("{kind}, A grounded {grounded}");
+        let mut s = cubes(grounded);
+        join_as_built(&mut s, kind);
+        let b = occ(&s, "B");
+        let reply = run(&mut s, "component.capture_position", json!({"moves": [{"occurrence": b, "translate": [0, 0, 3]}]}));
+        assert_eq!(reply["reverted"], json!(["B:1"]), "{what}: {reply}");
+        assert!(near(place(&s, "B", Vec3::ZERO), Vec3::ZERO), "{what}");
+        opens_as_shown(&mut s, &what);
+    }
+}
+
+/// The same where the joint is made after the captured move, whose parameter then changes.
+#[test]
+fn a_design_opens_with_a_part_held_where_it_was_joined_after_its_captured_move_changes() {
+    for (kind, grounded) in HELD {
+        let what = format!("{kind}, A grounded {grounded}");
+        let mut s = cubes(grounded);
+        run(&mut s, "parameters.add", json!({"name": "up", "expression": "20 mm"}));
+        let b = occ(&s, "B");
+        run(&mut s, "component.capture_position", json!({"moves": [{"occurrence": b, "translate": [0, 0, "up"]}]}));
+        join_as_built(&mut s, kind);
+        run(&mut s, "parameters.change", json!({"name": "up", "expression": "26 mm"}));
+        assert!(near(place(&s, "B", Vec3::ZERO), Vec3::new(0.0, 0.0, 20.0)), "{what}: {:?}", place(&s, "B", Vec3::ZERO));
+        opens_as_shown(&mut s, &what);
+    }
+}
+
+/// A file that has the part saved where its captured move takes it, off its joint, opens with it on its joint.
+#[test]
+fn a_design_opens_with_a_part_saved_off_its_joint_back_on_it() {
+    for (kind, grounded) in HELD {
+        let mut s = cubes(grounded);
+        join_as_built(&mut s, kind);
+        let b = occ(&s, "B");
+        run(&mut s, "component.capture_position", json!({"moves": [{"occurrence": b, "translate": [0, 0, 3]}]}));
+        let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        let part = doc.occurrences.iter_mut().find(|o| o.id == b).unwrap();
+        part.transform = solidcraft_doc::rigid(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, Vec3::Z, 0.0);
+        let opened = Session::new(doc);
+        let at = place(&opened, "B", Vec3::ZERO);
+        assert!(near(at, Vec3::ZERO), "{kind}, A grounded {grounded}: {at:?}");
+        assert!(opened.model.is_current(&opened.doc), "{kind}, A grounded {grounded}: the model is the design's");
+    }
+}
+
+/// The parts a joint puts back take along what is joined to them or placed in them.
+#[test]
+fn a_design_opens_with_the_parts_on_a_held_part_where_they_were() {
+    for (kind, grounded) in HELD {
+        for inside in [false, true] {
+            let what = format!("{kind}, A grounded {grounded}, C inside B {inside}");
+            let mut s = cubes(grounded);
+            boxed_component(&mut s, "C", if inside { "B" } else { "root" }, false, 40.0);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            join_as_built(&mut s, kind);
+            run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "B:1", "b": "C:1", "name": "Fix"}));
+            let b = occ(&s, "B");
+            run(&mut s, "component.capture_position", json!({"moves": [{"occurrence": b, "translate": [1, 2, 3]}]}));
+            opens_as_shown(&mut s, &what);
+        }
+    }
+}
+
+/// Opening solves the joints once, where a joint puts a captured move back, and otherwise not at all: a captured
+/// move that stands, with a joint between other parts or none, is opened as it is.
+#[test]
+fn opening_solves_the_joints_only_where_one_puts_a_captured_move_back() {
+    let solves = |s: &Session| {
+        let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        super::solve_counts::take();
+        let opened = Session::new(doc);
+        (opened, super::solve_counts::take().0)
+    };
+    for joined in [false, true] {
+        let mut s = cubes(true);
+        if joined {
+            boxed_component(&mut s, "C", "root", false, 40.0);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "joint.as_built", json!({"type": "slider", "a": "A:1", "b": "C:1", "name": "Rail"}));
+        }
+        assert_eq!(solves(&s).1, 0, "no captured move, joined {joined}");
+        let b = occ(&s, "B");
+        run(&mut s, "component.capture_position", json!({"moves": [{"occurrence": b, "translate": [0, 0, 3]}]}));
+        let (opened, count) = solves(&s);
+        assert!(near(place(&opened, "B", Vec3::ZERO), Vec3::new(0.0, 0.0, 3.0)), "joined {joined}: the move stands");
+        assert_eq!(count, 0, "a move that stands, joined {joined}");
+        opens_as_shown(&mut s, &format!("a move that stands, joined {joined}"));
+        join_as_built(&mut s, "slider");
+        assert_eq!(solves(&s).1, 0, "a joint made where the move took the part, joined {joined}");
+        run(&mut s, "component.capture_position", json!({"moves": [{"occurrence": b, "translate": [0, 0, 5]}]}));
+        assert_eq!(solves(&s).1, 1, "a move put back, joined {joined}");
+    }
+}
+
 /// A grounded base, a bar 70 long hinged to it at the origin, about z, and a rib (20 to 250 along x)
 /// on top of the bar that `hold` ties to it (`weld`, `joint`: a rigid joint, `group`: a rigid group).
 /// The bar and the rib are each made inside the components named, outermost first; the hinge is on `hinged`.
