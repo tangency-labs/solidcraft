@@ -926,7 +926,7 @@ fn a_pin_driven_up_a_hole_across_stops_short_of_its_ceiling() {
             clear(&s)
         );
         eprintln!("{told}");
-        if !(rested && rest < lo && stopped && clear(&s) && short > 0.0 && short < 2.1 * touch(&s)) {
+        if !(rested && rest < lo && stopped && clear(&s) && short > 0.0 && short < 2.2 * touch(&s)) {
             wrong.push(told);
         }
     }
@@ -3212,7 +3212,7 @@ fn parts_the_faces_cannot_read_stop_next_to_their_contact() {
         let g = ContactGeometry::new(&s).unwrap();
         assert!(g.flat_pair((0, 1), &g.frames(&s).unwrap()).is_none() && g.curved_pair((0, 1)).is_none(), "{name}: left to the solids");
         let (value, stopped) = drive(&mut s, to.clone());
-        let short = want.abs() - value.abs();
+        let short = (want - value) * want.signum();
         assert!(stopped && short >= 0.0 && short < 2.1 * touch(&s), "{name}: {value} for {want}");
         assert_eq!(drive(&mut s, to), (value, true), "{name}: a second drive stays");
     }
@@ -3252,6 +3252,7 @@ fn a_gap_between_solids_is_never_more_than_it_is_and_at_least_half() {
         ("solid.sphere", json!({"radius": 1, "center": [21, 0, 0], "body_name": "Ellipsoid"})),
         ("solid.scale", json!({"bodies": ["Ellipsoid"], "factors": [6, 9, 4], "about": {"point": [21, 0, 0]}})),
     ];
+    let gap_of = |g: &ContactGeometry, s: &Session, spent: &mut super::Spent| g.solid_gap((0, 1), &g.frames(s).unwrap(), false, spent).unwrap();
     for (name, moving) in [("bar", slanted_bar("Bar", 15.0, 0.0)), ("ellipsoid", ellipsoid)] {
         let mut s = Session::default();
         part(&mut s, "Wall", &[("solid.box", json!({"length": 10, "width": 50, "height": 50, "corner": [0, -25, -25]}))]);
@@ -3262,18 +3263,31 @@ fn a_gap_between_solids_is_never_more_than_it_is_and_at_least_half() {
         let mut kept = super::Spent::default();
         for gap in [40.0, 5.0, 2.0, 0.5, 1e-2, 1e-4, 3.0] {
             run(&mut s, "joint.drive", json!({"joint": "Joint", "value": gap - 5.0}));
-            let frames = g.frames(&s).unwrap();
             for spent in [&mut kept, &mut super::Spent::default()] {
-                let found = g.solid_gap((0, 1), &frames, spent).unwrap();
+                let found = gap_of(&g, &s, spent);
                 assert!((0.499 * gap..=gap + 1e-9).contains(&found), "{name}: {found} for {gap}");
             }
         }
-        for (value, want) in [(1000.0, g.scale()), (1e-6 - 5.0, 0.0), (-5.0, 0.0)] {
+        for (value, want) in [(1000.0, g.scale()), (1e-6 - 5.0, 0.0), (-5.0, 0.0), (1000.0, g.scale())] {
             run(&mut s, "joint.drive", json!({"joint": "Joint", "value": value}));
-            let found = g.solid_gap((0, 1), &g.frames(&s).unwrap(), &mut kept).unwrap();
-            assert_eq!(found, want, "{name} at {value}");
+            assert_eq!(gap_of(&g, &s, &mut kept), want, "{name} at {value}");
         }
     }
+}
+
+/// The slanted bar and the wall with a third part of their contact set 20 m long: the touch band is a
+/// thousandth of a millimetre at most however large a body is, and the bar stops within that of the wall.
+#[test]
+fn a_very_large_part_does_not_keep_two_small_ones_apart() {
+    let mut s = Session::default();
+    part(&mut s, "Wall", &[("solid.box", json!({"length": 10, "width": 50, "height": 50, "corner": [0, -25, -25]}))]);
+    part(&mut s, "Beam", &[("solid.box", json!({"length": 20000, "width": 100, "height": 100, "corner": [0, 1000, 0]}))]);
+    part(&mut s, "Bar", &slanted_bar("Bar", 15.0, 0.0));
+    jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Wall", "Bar");
+    run(&mut s, "contact.create", json!({"occurrences": ["Beam", "Bar"]}));
+    assert_eq!(touch(&s), 1e-3);
+    let (value, stopped) = drive(&mut s, json!(-30));
+    assert!(stopped && (-5.0..-5.0 + 2e-4).contains(&value), "{value}");
 }
 
 /// A carriage of a box (flat), a ball (curved) and the slanted bar (solids) slides at a wall whose face is

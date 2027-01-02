@@ -50,8 +50,8 @@ const MAX_COMPARED: usize = 500_000_000;
 /// Most checks of curved parts on their faces one joint drive makes (each bounded in its own steps);
 /// pairs past it are intersected as the others are.
 const MAX_CURVED: usize = 16_384;
-/// Most steps one search takes for the gap between two solids that are closed in on
-/// ([`ContactGeometry::solid_gap`]). Two curved faces that run side by side take more the nearer they
+/// Most steps one search of the kernel's takes for the gap between two solids that are closed in on; a
+/// measure is a few of them ([`ContactGeometry::solid_gap`]). Two curved faces that run side by side take more the nearer they
 /// are: an ellipsoid of half axes 13, 10 and 8 mm in a pocket 0.3 larger comes within 0.0015 mm of its contact.
 const MAX_SOLID_GAP_POLLS: usize = 32_768;
 /// Most searches of one pair on its curved faces that may run out of steps in one drive, the one to tell
@@ -463,7 +463,8 @@ pub(super) struct Spent {
     /// asked again to tell whether they overlap ([`ContactGeometry::curved_contact`]), and for their gap
     /// only until there are [`MAX_CUT_SHORT`].
     cut_short: Vec<(usize, usize)>,
-    /// The last gap measured between the solids of a pair: the next one is searched from there.
+    /// How far the solids of a pair last had to go until they come to rest: the next gap is searched from
+    /// there. None for a pair at rest.
     solid_gaps: BTreeMap<(usize, usize), f64>,
 }
 
@@ -1699,43 +1700,59 @@ impl ContactGeometry {
         {
             return Ok((gap, true));
         }
-        Ok((self.solid_gap(pair.bodies, frames, spent)?, pair.is_flat()))
+        Ok((self.solid_gap(pair.bodies, frames, pair.is_flat(), spent)?, pair.is_flat()))
     }
 
-    /// At least half the gap between the solids of two bodies where `frames` has them (or the size of the
-    /// largest body, where they are further apart), and never more than the gap. The kernel encloses it
-    /// ([`solidcraft_kernel::solid_gap_at`]) ever more closely, each time to a quarter of what it was found
-    /// to be, until the enclosure's lower end is half its upper one: closing in goes by a part of the gap,
-    /// so it needs no more digits. Where the pair was measured before in the drive (`spent`), the first
-    /// enclosure is to a quarter of what it had then, else to a quarter of the largest body. A pair found
-    /// no further apart than gaps are measured to ([`ContactGeometry::gap_precision`]) has none: much finer,
-    /// the faces' own rounding far from their origin keeps a search from ending. One whose search runs out
-    /// of steps ([`MAX_SOLID_GAP_POLLS`]) has the best lower end found.
-    fn solid_gap(&self, (a, b): (usize, usize), frames: &[Mat], spent: &mut Spent) -> Result<f64> {
+    /// A gap between the solids of two bodies where `frames` has them that is never more than theirs, and 0
+    /// where they are as near as closing in brings them ([`ContactGeometry::rest_band`] with `stands_off`).
+    /// The kernel encloses the gap ([`solidcraft_kernel::solid_gap_at`]) ever more closely until its lower
+    /// end leaves at least half of what the pair still has to go: closing in goes by a part of that, so it
+    /// needs no more digits. The first enclosure is as wide as what the pair had to go when it was last
+    /// measured in the drive (`spent`) asks for, else as a pair as far apart as the largest body is large
+    /// does; one further apart is given that size. Gaps are told no finer than an eighth of the touch band:
+    /// much finer, the faces' own rounding far from their origin keeps a search from ending. Where a search
+    /// runs out of steps ([`MAX_SOLID_GAP_POLLS`]) or fails it is the best lower end found, so the pair goes
+    /// no further than is known to be clear.
+    fn solid_gap(&self, (a, b): (usize, usize), frames: &[Mat], stands_off: bool, spent: &mut Spent) -> Result<f64> {
         let (Some(ca), Some(cb), Some(fa), Some(fb)) = (self.bodies.get(a), self.bodies.get(b), frames.get(a), frames.get(b)) else {
             return Err(limit("invalid contact geometry pair"));
         };
-        let (finest, furthest) = (self.gap_precision(), self.scale());
-        let last = spent.solid_gaps.get(&(a, b)).copied();
+        let (finest, furthest) = (0.125 * self.touch_band(), self.scale());
+        let (stand_off, near) = self.rest_band(stands_off);
+        let rest = stand_off + near.max(finest);
         // The first search of a pair also makes its bodies ready, which takes steps of its own.
-        let (mut width, mut steps) = last.map_or((0.25 * furthest, MAX_WORK), |gap| ((0.25 * gap).max(finest), MAX_SOLID_GAP_POLLS));
+        let (mut width, mut steps) = match spent.solid_gaps.remove(&(a, b)) {
+            Some(to_go) => ((0.25 * to_go).max(finest), MAX_SOLID_GAP_POLLS),
+            None => (0.25 * furthest, MAX_WORK),
+        };
         let mut least = 0.0_f64;
         loop {
-            match solidcraft_kernel::solid_gap_at((&ca.solid, fa), (&cb.solid, fb), finest, furthest, (width, 0), &mut steps)? {
-                BodyGap::Apart => least = furthest,
-                BodyGap::Within { distance, .. } if distance <= finest => least = 0.0,
-                BodyGap::Within { distance, error, .. } => {
-                    least = least.max(distance - error);
-                    if least < 0.5 * distance && width > finest {
-                        (width, steps) = ((0.25 * distance).max(finest), MAX_SOLID_GAP_POLLS);
-                        continue;
-                    }
+            let found = solidcraft_kernel::solid_gap_at((&ca.solid, fa), (&cb.solid, fb), finest, furthest, (width, 0), &mut steps);
+            let (distance, error) = match found {
+                Ok(BodyGap::Within { distance, error, .. }) => (distance, error),
+                Ok(BodyGap::Apart) => {
+                    least = furthest;
+                    break;
                 }
-                _ => {}
+                Err(e @ solidcraft_kernel::KernelError::Stopped(_)) => return Err(e.into()),
+                Ok(BodyGap::WorkLimit) | Err(_) => break,
+                Ok(_) => return Err(limit("unsupported body gap result")),
+            };
+            let to_go = distance - rest;
+            if to_go <= 0.0 {
+                return Ok(0.0);
             }
-            break;
+            least = least.max(distance - error);
+            let closer = (0.25 * to_go).max(finest);
+            // (each enclosure is asked to be closer than the last, so there are only so many)
+            if error <= 0.5 * to_go || closer >= width {
+                break;
+            }
+            (width, steps) = (closer, MAX_SOLID_GAP_POLLS);
         }
-        spent.solid_gaps.insert((a, b), least);
+        if least > rest {
+            spent.solid_gaps.insert((a, b), least - rest);
+        }
         Ok(least)
     }
 
@@ -2276,7 +2293,11 @@ impl ContactGeometry {
             }
             match self.met_before(&mut stand, (lo.clone(), rest.clone()), &watched, &hits, &mut looks, spent) {
                 Ok(None) => return Ok((rest.t, hits)),
-                Ok(Some((way, met))) => ((lo, hi), hits) = (way, met),
+                Ok(Some((way, met))) => {
+                    // Back to where the gaps are larger than the last ones found.
+                    spent.solid_gaps.clear();
+                    ((lo, hi), hits) = (way, met);
+                }
                 // Out of a budget: the drive's to report, as at a sample.
                 Err(e) if ran_out(&e).is_some() => return Err(e),
                 // A pair could not be decided: nothing past `lo` is known clear.
