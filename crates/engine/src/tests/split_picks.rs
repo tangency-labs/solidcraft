@@ -8,7 +8,7 @@
 use super::*;
 
 /// The bodies by name: volume, least x and least z.
-fn bodies(s: &Session) -> Vec<(String, [f64; 3])> {
+pub(super) fn bodies(s: &Session) -> Vec<(String, [f64; 3])> {
     let of = |b: &solidcraft_doc::ModelBody| {
         let m = b.measure().unwrap();
         (b.name.clone(), [m.volume, m.bbox.min.x, m.bbox.min.z])
@@ -19,7 +19,7 @@ fn bodies(s: &Session) -> Vec<(String, [f64; 3])> {
 }
 
 #[track_caller]
-fn has(s: &Session, when: &str, want: &[(&str, [f64; 3])]) {
+pub(super) fn has(s: &Session, when: &str, want: &[(&str, [f64; 3])]) {
     let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
     assert!(failed.is_empty(), "{when}: {failed:?}");
     let got = bodies(s);
@@ -29,13 +29,13 @@ fn has(s: &Session, when: &str, want: &[(&str, [f64; 3])]) {
 }
 
 /// The design read back from its text, evaluated from nothing.
-fn from_text(s: &Session) -> Session {
+pub(super) fn from_text(s: &Session) -> Session {
     let mut fresh = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     fresh.refresh();
     fresh
 }
 
-fn plane(x: Value, side: i32) -> Value {
+pub(super) fn plane(x: Value, side: i32) -> Value {
     json!({"origin": [x, 0, 0], "normal": [side, 0, 0]})
 }
 
@@ -57,7 +57,7 @@ fn left_lifted(c: f64) -> [(&'static str, [f64; 3]); 2] {
     [("Bar", [300.0 * c, 0.0, 50.0]), ("Bar (1)", [300.0 * (100.0 - c), c, 0.0])]
 }
 
-fn set(s: &mut Session, name: &str, mm: f64) {
+pub(super) fn set(s: &mut Session, name: &str, mm: f64) {
     run(s, "parameters.change", json!({"name": name, "expression": format!("{mm} mm")}));
 }
 
@@ -270,7 +270,7 @@ fn a_pasted_split_keeps_the_piece_its_original_has() {
 }
 
 /// The bar of length L cut by the planes x = 30 and x = 120 at once, `Bar` picked at `at`.
-fn bar_cut_twice(l: f64, at: Value) -> Session {
+pub(super) fn bar_cut_twice(l: f64, at: Value) -> Session {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "L", "expression": format!("{l} mm")}));
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": "L", "width": 30, "height": 10, "body_name": "Bar", "name": "Box"}));
@@ -317,6 +317,25 @@ fn a_prong_picked_for_the_name_stays_picked() {
             assert_eq!(all.len(), 3, "W = {w}, {when}: {all:?}");
             let [(_, want)] = right_prong(w);
             assert!(all[0].0 == "Fork" && all[0].1.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6), "W = {w}, {when}: {all:?}");
+        }
+    }
+}
+
+/// An edit sends the saved point again, as the window does. With W = 20 that point, at x = 32, is in no piece any more,
+/// and with W = 80 it is in the left prong. The right one stays the picked one, also where the edit moves the plane.
+#[test]
+fn an_edit_that_sends_the_saved_point_again_keeps_the_picked_prong() {
+    for (pick, count) in [(json!({"trim_piece": {"sides": [false], "at": [32, 5, 5]}}), 1), (json!({"keep_name_at": [32, 5, 5]}), 3)] {
+        let mut s = fork_split(pick.clone());
+        for (w, y) in [(20.0, 10.0), (20.0, 8.0), (80.0, 8.0), (80.0, 10.0)] {
+            set(&mut s, "W", w);
+            let mut params = json!({"body": "Fork", "trim_planes": [{"origin": [0, y, 0], "normal": [0, 1, 0]}]});
+            params.as_object_mut().unwrap().append(&mut pick.as_object().unwrap().clone());
+            run(&mut s, "timeline.redefine", json!({"feature": "Split", "command": "solid.split_body", "params": params}));
+            let all = bodies(&s);
+            let want = [10.0 * y * (w / 2.0 - 2.0), w / 2.0 + 2.0, 0.0];
+            assert_eq!(all.len(), count, "{pick}, W = {w}, y = {y}: {all:?}");
+            assert!(all[0].0 == "Fork" && all[0].1.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6), "{pick}, W = {w}, y = {y}: {all:?}");
         }
     }
 }
@@ -384,11 +403,11 @@ fn bar_by_a_turning_plane(by: Value, at: [i32; 3]) -> Session {
 }
 
 /// What the split records of its piece.
-fn record(s: &Session) -> Option<Vec<(u64, String)>> {
+pub(super) fn record(s: &Session) -> Option<Vec<(u64, String)>> {
     s.doc.features.iter().find(|f| f.name == "Split").unwrap().name_kept_by.clone()
 }
 
-fn turn(s: &mut Session, degrees: i32) {
+pub(super) fn turn(s: &mut Session, degrees: i32) {
     run(s, "parameters.change", json!({"name": "A", "expression": format!("{degrees} deg")}));
 }
 

@@ -10,16 +10,17 @@ use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::joints::{self, JointKind};
 use solidcraft_doc::motion::{ContactSet, ExplodedView, MotionStudy, StudyKey};
-use solidcraft_doc::{Mat, ModelState};
+use solidcraft_doc::{Document, Mat, ModelState};
 use solidcraft_geom::Aabb3;
 use solidcraft_kernel::api::body_values::Penetration;
 use solidcraft_kernel::{Body, KernelError};
 
 use super::CommandSpec;
 use super::joints::{
-    apply_solution, apply_solution_in_place, cam_rounds, cam_seats, cams_left_behind, cannot_move, drive_solution, drive_solution_on,
-    effective_values, joint_id, link_sets, occurrence_id, set_recoupled, value,
+    apply_solution_in_place, cam_rounds, cam_seats, cams_left_behind, cannot_move, drive_solution, drive_solution_on, effective_values, joint_id,
+    link_sets, occurrence_id, set_recoupled, value,
 };
+use super::optional_flag;
 use crate::params::{bad, bool_, move3, str_, unique_reference, vec3};
 use crate::schema::motion::{
     ContactCheck, ContactCollision, ContactCreateParams, ContactEditParams, ContactEnableParams, ContactNoParams, ContactSetChange,
@@ -174,7 +175,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          (ui.camera's reply; fields left out keep the default view: view.apply's camera, or the home view framing the model, for a \
          view both assembled and exploded); fps? (1…50, default 20); grid?, axes? (default true: the ground grid and the origin's \
          axes) - draws the study as it plays, the joint as it is driven or the view as it explodes, with the headless renderer → \
-         path, format, frames, width, height, fps (GIF), bytes, renderer, unmoved?: [{joint, name, reason}] (driven joints that can move nothing, so the frames stand still), stopped_at, stopped_by_loop, stopped_by_contact (the \
+         path, format, frames, width, height, fps (GIF), bytes, renderer, warning? (what the CPU rasterizer leaves out; for a view, that it moves no part that is shown, as when those parts are hidden, suppressed or deleted), unmoved?: [{joint, name, reason}] (driven joints that can move nothing, so the frames stand still), stopped_at, stopped_by_loop, stopped_by_contact (the \
          design is not changed, nor its placements)",
         ),
     CommandSpec::new("motion.trace", "Motion Trace", crate::checked!("motion.trace", trace))
@@ -603,76 +604,6 @@ fn shared_volume(a: &Body, fa: &Mat, b: &Body, fb: &Mat, tol: f64, intersections
     contact_sweep::intersection_volume((a, fa), (b, fb)).ok().filter(|volume| volume.is_finite() && *volume >= 0.0)
 }
 
-/// The fixed skew direction of [`inside`]'s ray.
-// Fixed ray coordinates, not an approximation used to compute Euler's constant.
-#[allow(clippy::approx_constant)]
-const RAY: Vec3 = Vec3::new(0.577_215_664_9, 0.327_118_441_9, 0.751_891_438_7);
-
-/// Ray parity along a skew direction (no axis-aligned edge hits).
-fn inside(p: Vec3, tris: &[[Vec3; 3]]) -> bool {
-    tris.iter().filter(|t| ray_crosses(p, t)).count() % 2 == 1
-}
-
-/// Whether the ray from `p` along [`RAY`] crosses triangle `t` (one that lies all but along
-/// the ray never does).
-fn ray_crosses(p: Vec3, t: &[Vec3; 3]) -> bool {
-    let [a, b, c] = t;
-    let (e1, e2) = (*b - *a, *c - *a);
-    let h = RAY.cross(e2);
-    let det = e1.dot(h);
-    if det.abs() < 1e-14 {
-        return false;
-    }
-    let f = 1.0 / det;
-    let sv = p - *a;
-    let u = f * sv.dot(h);
-    if !(0.0..=1.0).contains(&u) {
-        return false;
-    }
-    let q = sv.cross(e1);
-    let v = f * RAY.dot(q);
-    if v < 0.0 || u + v > 1.0 {
-        return false;
-    }
-    f * e2.dot(q) > 0.0
-}
-
-/// The point of triangle abc nearest p.
-fn closest(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
-    let (ab, ac, ap) = (b - a, c - a, p - a);
-    let (d1, d2) = (ab.dot(ap), ac.dot(ap));
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return a;
-    }
-    let bp = p - b;
-    let (d3, d4) = (ab.dot(bp), ac.dot(bp));
-    if d3 >= 0.0 && d4 <= d3 {
-        return b;
-    }
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        return a + ab * (d1 / (d1 - d3));
-    }
-    let cp = p - c;
-    let (d5, d6) = (ab.dot(cp), ac.dot(cp));
-    if d6 >= 0.0 && d5 <= d6 {
-        return c;
-    }
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        return a + ac * (d2 / (d2 - d6));
-    }
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
-    }
-    let den = va + vb + vc;
-    if den.abs() < 1e-300 {
-        return a;
-    }
-    a + ab * (vb / den) + ac * (vc / den)
-}
-
 /// Whether joint `id` keeps its value when a study or a drive asks for another: it is suppressed,
 /// so it places nothing, and a value stored now would turn its part when it is unsuppressed
 /// (#9742). A suppressed joint in a motion link still carries its value to the joints it drives.
@@ -875,11 +806,8 @@ fn drive_with_contact_within(
         // A drive moves nothing in a joined group nothing fixed reaches (#26373): the solve places
         // the group's parts, but the trial keeps them where the design has them.
         let on_layout = cams.is_empty() && prepared.borrow().is_some();
-        if on_layout {
-            apply_solution_in_place(s, &sol);
-        } else {
-            apply_solution(s, &sol, false);
-        }
+        // The design is the drive's own once a value is stored in it: it is not copied again.
+        apply_solution_in_place(s, &sol);
         // A part kept at the mirror image of a moved one follows it, as a refresh places it.
         super::component::mirror::follow_in_drive(s);
         if on_layout {
@@ -1307,7 +1235,7 @@ fn typed_reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
 }
 
 fn enable_sets(s: &mut Session, p: &Value) -> Result<Value> {
-    let enabled = bool_(p, "enabled").unwrap_or(true);
+    let enabled = optional_flag(p, "enabled", true, "contact.enable_sets")?;
     s.doc_mut().assembly.contact_enabled = enabled;
     typed_reply("contact.enable_sets", ContactSwitch { enabled, all: None, param_warnings: Vec::new() })
 }
@@ -1740,8 +1668,50 @@ pub(crate) fn keyed(m: &MotionStudy) -> BTreeSet<(u64, usize)> {
     m.keys.iter().map(|k| (k.joint, k.index)).collect()
 }
 
+/// Whether driving joint `id` (DOF `index`) away from `from` (radians for an angle DOF, mm for
+/// a linear DOF) by a fraction of `step` moves any occurrence. Used when a drive to a sample
+/// value moves nothing and gives no `reason` (e.g. a motion link on ungrounded chains vs a
+/// full-turn wrap-around): if probing further moves a part, the position is real and counts as
+/// reached; otherwise the joint moves nothing.
+pub(crate) fn drive_can_move_anything(s: &Session, id: u64, index: usize, from: f64, step: f64, free: bool) -> bool {
+    let Some(joint) = s.doc.assembly.joints.iter().find(|j| j.id == id) else { return false };
+    let dofs = joint.kind.dofs().len();
+    let angle = joint.kind.is_angle(index);
+    let min_probe = if angle { 1.0_f64.to_radians() } else { 1e-3 };
+    let base = if step.is_finite() && step.abs() > 1e-9 {
+        (step.abs() / 3.0).max(min_probe)
+    } else if angle {
+        5.0_f64.to_radians()
+    } else {
+        1.0
+    };
+    let given = BTreeSet::from([(id, index)]);
+    let probes: &[f64] = if angle { &[base, -base, base * (3.0 / 7.0), -base * (3.0 / 7.0)] } else { &[base, -base] };
+    for &delta in probes {
+        let mut t = s.scratch();
+        t.clear_pending_moves();
+        t.doc_mut().assembly.contact_enabled = false;
+        if free && let Some(limit) = t.doc_mut().assembly.joints.iter_mut().find(|j| j.id == id).and_then(|j| j.limits.get_mut(index)) {
+            *limit = None;
+        }
+        let before = positions(&t);
+        let mut q = t.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.values.clone()).unwrap_or_default();
+        q.resize(q.len().max(dofs), 0.0);
+        if let Some(x) = q.get_mut(index) {
+            *x = from + delta;
+        }
+        if drive_with_contact(&mut t, &[(id, q)], &given).is_ok() {
+            let after = positions(&t);
+            if moved(&before, &after).next().is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Where each occurrence is ([`positions`]): names and world transforms, side by side. The names are held in one
-/// text, as a drive makes two of these at each step and reads the names only where it lists what moved.
+/// text, as only the names of what moved are read.
 #[derive(Default)]
 pub(super) struct Positions {
     names: String,
@@ -1773,28 +1743,78 @@ impl Positions {
 
 /// Where each occurrence is: (name, world transform).
 pub(super) fn positions(s: &Session) -> Positions {
-    let mut all = Positions { worlds: joints::occurrence_worlds(&s.doc), ..Positions::default() };
-    s.doc.occurrences.iter().for_each(|o| all.name(&o.name));
+    positions_of(&s.doc)
+}
+
+/// [`positions`] of one design.
+fn positions_of(doc: &Document) -> Positions {
+    let mut all = Positions { worlds: joints::occurrence_worlds(doc), ..Positions::default() };
+    doc.occurrences.iter().for_each(|o| all.name(&o.name));
     // And the copies that flexible occurrences of linked subassemblies have of the occurrences
     // inside them, each named with its occurrence in front (`hinge:2/arm:1`), and the flexible
     // occurrences inside that one which it is under between them (`unit:2/hinge:1/arm:1`).
-    let posed = s.doc.posed_worlds();
-    if !posed.is_empty() {
-        let names: std::collections::HashMap<u64, &str> = s.doc.occurrences.iter().map(|o| (o.id, o.name.as_str())).collect();
-        let name = |id: u64| names.get(&id).copied().unwrap_or_default();
-        for copy in posed {
-            let way: Vec<&str> = std::iter::once(copy.occurrence).chain(copy.through.iter().copied()).chain([copy.inner]).map(name).collect();
-            all.push(&way.join("/"), copy.world);
-        }
+    let posed = doc.posed_worlds();
+    for (name, copy) in copy_names(doc, &posed).iter().zip(&posed) {
+        all.push(name, copy.world);
     }
+    #[cfg(test)]
+    LISTED.with(|listed| listed.set(listed.get() + all.len()));
     all
 }
+
+/// What [`positions`] calls each of `copies` of `doc`.
+fn copy_names(doc: &Document, copies: &[joints::PlacedCopy]) -> Vec<String> {
+    if copies.is_empty() {
+        return Vec::new();
+    }
+    let names: HashMap<u64, &str> = doc.occurrences.iter().map(|o| (o.id, o.name.as_str())).collect();
+    let name = |id: u64| names.get(&id).copied().unwrap_or_default();
+    let way = |copy: &joints::PlacedCopy| -> Vec<&str> {
+        std::iter::once(copy.occurrence).chain(copy.through.iter().copied()).chain([copy.inner]).map(name).collect()
+    };
+    copies.iter().map(|copy| way(copy).join("/")).collect()
+}
+
+/// Whether two world transforms place a part differently.
+fn differs(a: &Mat, b: &Mat) -> bool {
+    a.iter().flatten().zip(b.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9)
+}
+
+/// What a step that took the design from `before` to `after` moved: what [`moved`] finds in the
+/// [`positions`] of the two, without listing where the other parts are. A step of a drag moves a few
+/// parts: of the others only their places in their parents are compared.
+pub(super) fn moved_between(before: &Document, after: &Document) -> Vec<(String, Mat)> {
+    let found = match joints::worlds_apart(before, after) {
+        Some(apart) => {
+            let names = after.occurrences.as_slice();
+            let parts = apart.occurrences.iter().filter(|(_, was, now)| differs(now, was));
+            let mut found: Vec<(String, Mat)> = parts.filter_map(|(at, _, now)| Some((names.get(*at)?.name.clone(), *now))).collect();
+            let copies: Vec<joints::PlacedCopy> =
+                apart.copies.into_iter().filter(|(was, now)| differs(&now.world, &was.world)).map(|(_, now)| now).collect();
+            found.extend(copy_names(after, &copies).into_iter().zip(copies.iter().map(|copy| copy.world)));
+            found
+        }
+        // Parts or copies were made or given up in between.
+        None => moved(&positions_of(before), &positions_of(after)).map(|(name, world)| (name.to_string(), *world)).collect(),
+    };
+    // Every test checks it is what the lists of every part say; those are not counted.
+    #[cfg(test)]
+    {
+        let counted = LISTED.with(Cell::get);
+        let (was, now) = (positions_of(before), positions_of(after));
+        assert!(moved(&was, &now).eq(found.iter().map(|(name, world)| (name.as_str(), world))), "what moved is not what the lists say");
+        LISTED.with(|listed| listed.set(counted));
+    }
+    found
+}
+
+#[cfg(test)]
+thread_local!(static LISTED: Cell<usize> = const { Cell::new(0) });
 
 /// The occurrences placed differently `after` than `before` ([`positions`] of one design, so in
 /// the same order even where two share a name), and the copies of flexible occurrences that
 /// are: one of those that `before` has not got was made since, so it moved.
 pub(super) fn moved<'a>(before: &'a Positions, after: &'a Positions) -> impl Iterator<Item = (&'a str, &'a Mat)> {
-    let differs = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9);
     // The same lists: side by side. A copy was made or given up between them: by name.
     let aligned = before.ends == after.ends && before.names == after.names;
     let mut was: std::collections::HashMap<&str, Vec<&Mat>> = std::collections::HashMap::new();
@@ -1857,11 +1877,13 @@ pub(crate) struct StudyModelApplier {
     base_model: solidcraft_doc::Model,
     last: (Option<String>, Vec<(String, String)>),
     sample_seen: bool,
+    /// The weld beads and ties of the samples ([`Session::on_own_beads`]).
+    own: Option<Box<Session>>,
 }
 
 impl StudyModelApplier {
     pub(crate) fn new(s: &Session) -> Self {
-        Self { base_doc: s.doc.clone(), base_model: s.model.clone(), last: (None, Vec::new()), sample_seen: false }
+        Self { base_doc: s.doc.clone(), base_model: s.model.clone(), last: (None, Vec::new()), sample_seen: false, own: None }
     }
 
     pub(crate) fn reset(&mut self) {
@@ -1887,7 +1909,9 @@ impl StudyModelApplier {
         t.doc = self.base_doc.clone();
         t.model = self.base_model.clone();
         t.clear_pending_moves();
+        t.on_own_beads(&mut self.own);
         apply_study_model_step(t, study, step, cmd)?;
+        t.tie_welds_to_step();
         if !prev_joints.is_empty() {
             let restore_want: Vec<(u64, Vec<f64>)> = prev_joints
                 .into_iter()
@@ -1923,7 +1947,7 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Applying a step ends a preview: the design it was shown over is the one this play changes.
     end_play_preview(s);
-    let before = positions(s);
+    let before = s.doc.clone();
     let model_keyed = raw.has_model_keys();
     let prev_state = if model_keyed {
         let prev = (s.doc.clone(), s.model.clone());
@@ -1995,6 +2019,7 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     let run_play = (|| -> Result<(MotionStudy, Value, joints::Solution)> {
         if model_keyed {
             apply_study_model_step(s, &raw, clamped, cmd)?;
+            s.tie_welds_to_step();
         }
         let m = resolve_study(s, &raw, cmd)?;
         let want = values_at(s, &m, clamped, cmd)?;
@@ -2032,11 +2057,13 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
             Some(crate::StudyModelBaseline { study_id: raw.id, base_doc, base_model, carries_generated, after_doc: s.doc.clone() });
     }
     let drive = drive_report(cmd, out)?;
-    let after = positions(s);
-    let moved: Vec<(&str, &Mat)> = moved(&before, &after).collect();
+    let moved = moved_between(&before, &s.doc);
     let any_moved = !moved.is_empty();
-    let shown: Vec<(&str, &Mat)> = if bool_(p, "quiet").unwrap_or(false) { moved } else { after.iter().collect() };
-    let positions = shown.iter().map(|(n, t)| part_pose(n, t)).collect();
+    let positions = if bool_(p, "quiet").unwrap_or(false) {
+        moved.iter().map(|(n, t)| part_pose(n, t)).collect()
+    } else {
+        positions(s).iter().map(|(n, t)| part_pose(n, t)).collect()
+    };
     let unmoved = unmoved_joints(s, &sol, &keyed(&m));
     typed_reply(cmd, StudyPlayed { drive, moved: any_moved, positions, unmoved, param_warnings: Vec::new() })
 }

@@ -61,6 +61,8 @@ mod annotation_audit;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_coverage;
 pub(crate) mod annotation_mode;
+pub(crate) mod annotation_query;
+pub(crate) mod annotation_rebind;
 mod annotation_review;
 pub(crate) mod annotation_rules;
 mod annotation_sketch;
@@ -90,7 +92,7 @@ pub(crate) use clipboard_foreign::length_with_unit;
 pub(crate) use component::inertia_about::{AboutForm, about_form};
 pub use component::matrix::axis_angle as placement_axis_angle;
 pub(crate) use component::mirror::{MirrorAs, follow as follow_mirrors, mirror_as_form, mirror_symmetry_form};
-pub(crate) use selection::{edge_picks, follow_edge_picks};
+pub(crate) use selection::{follow_picks, shape_picks};
 pub(crate) mod component_clone;
 mod component_clone_assembly;
 mod component_select;
@@ -159,6 +161,8 @@ mod living_hinge;
 mod loft_handles;
 mod tab_slot;
 mod terminals;
+mod thicken_faces;
+pub(crate) use thicken_faces::{MAX_FACES, face_picks};
 mod thread_engagement;
 pub use annotation::PlaneNow;
 pub use annotation::plane_now as annotation_plane_now;
@@ -223,8 +227,10 @@ pub use features::HEAD_GAP_MM;
 pub(crate) use features::MAX_LOFT_CONNECTORS;
 pub use features::MirrorContact;
 pub(crate) use features::PLANE_FORMS;
+pub(crate) use features::ShownScope;
 pub(crate) use features::active_ancestor_frame;
 pub(crate) use features::and_list;
+pub(crate) use features::append_reply_warning;
 pub use features::auto_operation;
 #[cfg(test)]
 pub(crate) use features::auto_operation_point_tests;
@@ -267,6 +273,7 @@ pub(crate) use features::sketch_key;
 pub(crate) use features::sketch_profiles as feature_sketch_profiles;
 #[doc(hidden)]
 pub use features::sweep_orientation;
+pub(crate) use features::take_plastic_rule;
 pub(crate) use features::transform_face_motion;
 pub(crate) use features::{rail_curves_form, rail_fit_form};
 pub(crate) use features_more::MAX_SKETCH_ID;
@@ -289,6 +296,8 @@ pub use file::open_steps::OpenSteps;
 pub(crate) use file::refuse_step_placement;
 pub use file::runs_plugin_exporter;
 pub use file::staged_step_body_index;
+pub use file::threads::cosmetic_thread_count;
+pub use file::threads::{ThreadNote, ThreadReason, thread_note, thread_warnings};
 pub(crate) use file::up_form;
 pub(crate) use file::usable_path;
 pub use file::use_import_cache_dir;
@@ -416,7 +425,7 @@ pub(crate) mod measure_sel;
 pub(crate) mod measure_shape;
 mod measured_body;
 pub(crate) mod measurements;
-mod mesh;
+pub(crate) mod mesh;
 pub(crate) use mesh::nearest_facet;
 pub(crate) mod cap_names;
 mod metadata;
@@ -455,6 +464,7 @@ mod pulleys;
 mod pulleys_tests;
 pub mod scale_size;
 pub(crate) mod scan_align;
+mod scan_mesh;
 mod script;
 mod section;
 mod section_curves;
@@ -492,7 +502,7 @@ pub(crate) use render::render_cancel_params;
 pub(crate) use render::render_form_refusal;
 pub(crate) use render::render_saved_job_refusal;
 pub(crate) use render::render_started;
-pub(crate) use render_ui::{saved_batch_rows, shared_batch_request};
+pub(crate) use render_ui::{BatchTarget, batch_count, batch_inputs, saved_batch_rows};
 mod render_ui;
 #[cfg(test)]
 mod save_refresh_tests;
@@ -535,6 +545,7 @@ mod sketch;
 pub(crate) use sketch::CORNER_MUST;
 pub(crate) use sketch::PLANE_REF_FORMS;
 pub use sketch::SNAP_PREFIXES;
+pub use sketch::TANGENT_TWO_LINES;
 pub(crate) use sketch::author_path_for_rebind;
 pub(crate) use sketch::conflict_probe;
 pub(crate) use sketch::created as sketch_created;
@@ -556,9 +567,9 @@ mod sketch_create;
 mod sketch_cut_notes;
 mod sketch_group;
 mod sketch_helix;
-#[doc(hidden)]
-pub use sketch_create::AT_MUST;
 pub(crate) use sketch_create::MAX_TEXT_EDITS;
+#[doc(hidden)]
+pub use sketch_create::{AT_MUST, WIDTH_MUST};
 mod sketch_divide;
 mod sketch_ends;
 mod sketch_equation;
@@ -592,6 +603,7 @@ mod solid_sweep;
 mod split_files;
 pub(crate) mod split_picks;
 pub mod state;
+pub(crate) mod step_material;
 mod surface;
 mod surface_analysis;
 pub use surface_analysis::ThicknessJob;
@@ -599,6 +611,11 @@ pub use surface_tspline::{
     feature_after as tspline_feature_after, made_after as tspline_made_after, net as tspline_net, weight_range as tspline_weight_range,
     whole as tspline_whole,
 };
+pub use weld_on::outline::{
+    WeldPartAsked, WeldPartDim, WeldPartGhost, WeldPartGhosts, WeldPartInk, WeldPartOutline, WeldPartTop, weld_part_ghosts, weld_part_outline,
+};
+pub use weld_on::place_sketch::weld_part_step;
+pub use weld_on::weld_part_dimension_keys;
 mod surface_boundary;
 mod surface_match;
 mod surface_mirror;
@@ -619,8 +636,16 @@ mod view_dxf;
 mod view_navigation;
 mod view_pick;
 pub(crate) mod weld;
+pub(crate) mod weld_along;
+mod weld_check;
+mod weld_cover;
 mod weld_export;
 mod weld_import;
+mod weld_library;
+mod weld_limits;
+pub(crate) mod weld_on;
+pub mod weld_papers;
+mod weld_procedure;
 mod where_used;
 
 use serde::Serialize;
@@ -637,14 +662,39 @@ pub(crate) fn working_features(s: &Session) -> BTreeSet<u64> {
 }
 
 pub(crate) fn newly_failing_features(s: &Session, worked: &BTreeSet<u64>) -> Vec<FailingFeature> {
-    s.model
-        .results
-        .iter()
-        .filter_map(|r| {
-            let error = r.error.as_ref()?;
-            worked.contains(&r.id).then(|| FailingFeature { feature: r.name.clone(), error: error.clone() })
-        })
-        .collect()
+    failing_where(s, |id| worked.contains(&id))
+}
+
+/// The features that fail now, for [`failing_except`]. What the last evaluation found; nothing is evaluated.
+pub(crate) fn failed_features(s: &Session) -> BTreeSet<u64> {
+    s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect()
+}
+
+/// [`failed_features`] before Undo or Redo. While a sketch is open for an edit the features after it are not
+/// built, nor are they after another edit or its closed view finished it, until the next evaluation: one of
+/// them that failed when the sketch was opened counts as failed. One that was after the marker then does not.
+/// Any other design not evaluated yet is compared with the last one that was.
+pub(crate) fn failed_before_history_step(s: &Session) -> BTreeSet<u64> {
+    let mut failed = failed_features(s);
+    let open = s.sketch_entry.as_ref().filter(|entry| s.active_sketch == Some(entry.sketch) && entry.restore_marker.is_some());
+    let finished = s.sketch_finish_pending.then_some(&s.sketch_finish_failed);
+    if let Some(older) = open.map(|entry| &entry.failed_features).or(finished) {
+        let waiting = |id: u64| s.doc.feature(id).is_some_and(|f| !f.suppressed);
+        let results = s.model.results.iter().filter(|r| r.skipped && waiting(r.id));
+        failed.extend(results.map(|r| r.id).filter(|id| older.contains(id)));
+    }
+    failed
+}
+
+/// The features that fail now, `failed` left out: those that failed before a step of the history or a move of
+/// its marker. One that was not built then, as it was after the marker or not there, is named (#30933).
+pub(crate) fn failing_except(s: &Session, failed: &BTreeSet<u64>) -> Vec<FailingFeature> {
+    failing_where(s, |id| !failed.contains(&id))
+}
+
+fn failing_where(s: &Session, named: impl Fn(u64) -> bool) -> Vec<FailingFeature> {
+    let failing = s.model.results.iter().filter(|r| named(r.id));
+    failing.filter_map(|r| Some(FailingFeature { feature: r.name.clone(), error: r.error.clone()? })).collect()
 }
 
 /// Add to the `warnings` of a command's reply the features whose warning is not the one they had
@@ -1119,6 +1169,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(point_cloud::COMMANDS.iter());
     v.extend(point_cloud_deviation::COMMANDS.iter());
     v.extend(scan_align::COMMANDS.iter());
+    v.extend(scan_mesh::COMMANDS.iter());
     v.extend(sketch_3d::COMMANDS.iter());
     v.extend(sketch_3d::ink::COMMANDS.iter());
     v.extend(surface_analysis::COMMANDS.iter());
@@ -1160,8 +1211,13 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(frame_joint_plate::COMMANDS.iter());
     v.extend(frame_rotate_member::COMMANDS.iter());
     v.extend(weld::COMMANDS.iter());
+    v.extend(weld_along::COMMANDS.iter());
+    v.extend(weld_check::COMMANDS.iter());
     v.extend(weld_export::COMMANDS.iter());
     v.extend(weld_import::COMMANDS.iter());
+    v.extend(weld_library::COMMANDS.iter());
+    v.extend(weld_procedure::COMMANDS.iter());
+    v.extend(weld_on::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());
     v.extend(component_link::COMMANDS.iter());
     v.extend(section_curves::COMMANDS.iter());
@@ -1207,6 +1263,8 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(annotation_audit::COMMANDS.iter());
     v.extend(annotation_check::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
+    v.extend(annotation_query::COMMANDS.iter());
+    v.extend(annotation_rebind::COMMANDS.iter());
     v.extend(annotation_review::COMMANDS.iter());
     v.extend(annotation_zone::COMMANDS.iter());
     v.extend(annotation_zone_check::COMMANDS.iter());
@@ -1415,6 +1473,16 @@ pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
         }
     }
     row[b.len()]
+}
+
+/// An optional true/false under `key`: `default` when absent or null; any other value (such as
+/// the string "false") is refused rather than read as absent, so it cannot flip to the default.
+pub(crate) fn optional_flag(p: &Value, key: &str, default: bool, cmd: &str) -> Result<bool> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(crate::params::bad(cmd, format!("`{key}` must be true or false"))),
+    }
 }
 
 pub(super) fn alignment_param(p: &Value, key: &str, cmd: &str) -> Result<solidcraft_sketch::PatternAlignment> {

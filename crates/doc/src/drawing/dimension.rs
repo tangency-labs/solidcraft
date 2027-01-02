@@ -112,7 +112,7 @@ use super::centre_mark::MarkCircle;
 use super::coverage::{edge_makers, face_maker, measures_sketched};
 use super::flat_ref::{self, FlatFeatures, FlatPlace, FlatRef};
 use super::length_format::{LengthFormat, fractional_inches, rounded_to_fraction};
-use super::view::{MAX_BODY_BYTES, ResolvedView, ViewKind};
+use super::view::{MAX_BODY_BYTES, ResolvedView};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
 use crate::annotations::LeaderEnd;
 use crate::config::MAX_REFERENCE_NAME_BYTES;
@@ -138,8 +138,8 @@ pub use crate::model_ref::{
     AngleArm, AxisLine, BodyPoint, Candidate, CentrePoint, CrossingPoint, EdgeCrossing, EdgeEnd, Extreme, IntersectionPoint, LineIntersection,
     ModelEdge, ModelFace, ModelLine, ModelPoint, Reference, Status,
 };
-use crate::name_lookup::{BodyEdges, EdgeMatch, face_has_name, faces_with_stem};
-use crate::naming::{face_name_exact, face_names};
+use crate::name_lookup::{BodyEdges, EdgeMatch, edges_between_named_faces, face_has_name, faces_with_stem};
+use crate::naming::{face_name_exact, face_names, strip_piece};
 use crate::persistent_name::{Base, EdgeName, FaceName, FeatureId, MAX_NAME_LEN, Rounds};
 use crate::{
     DocError, Document, MAX_PLACEMENT_DEPTH, Mat, Model, ModelBody, ModelState, Result, apply_point, apply_vector, ids, map_plane, mat_inverse,
@@ -1243,7 +1243,7 @@ impl Drawing {
             }
         }
         if let Some(body) = d.kind.flat_body() {
-            let flat_of_it = self.view(d.view).is_some_and(|view| matches!(&view.kind, ViewKind::Flat { body: of, .. } if of == body));
+            let flat_of_it = self.flat_body_of(d.view) == Some(body);
             require(flat_of_it, || format!("it measures the flat of `{body}`, so it is on a flat pattern view of that body"))?;
         }
         let off_paper = || format!("its offset and its text's place are at most {MAX_SIDE_MM} mm on paper");
@@ -2059,14 +2059,110 @@ impl Document {
     /// `path`, or empty when it is the placement body `b` has without one (its component's first
     /// occurrence, through its parents' first ones), so that both ways to name it are one.
     fn own_path(&self, b: &ModelBody, path: &[u64]) -> Vec<u64> {
-        let mut component = self.model_body_component(b);
+        if self.in_own_place(self.model_body_component(b), path, 0) { Vec::new() } else { path.to_vec() }
+    }
+
+    /// Whether the placement `path` has the bodies of `component` where they are in component `within`
+    /// without a path: through `component`'s first occurrence and its parents' first ones, up to
+    /// `within`, wherever that is placed itself.
+    fn in_own_place(&self, mut component: u64, path: &[u64], within: u64) -> bool {
         for id in path.iter().rev() {
+            if component == within {
+                return true;
+            }
             match self.occurrence_of(component) {
                 Some(first) if first.id == *id => component = first.parent,
-                _ => return path.to_vec(),
+                _ => return false,
             }
         }
-        if component == 0 { Vec::new() } else { path.to_vec() }
+        component == within
+    }
+
+    /// Whether `part`, found for a reference that component `saved_in` saved without a placement, is
+    /// the face or edge `asked` (#36555). What is saved in a part is on each placement of it. What an
+    /// assembly saves for a part it places is on that place alone, wherever the assembly is placed.
+    pub fn is_part_at(&self, model: &Model, part: &ReferencePart, saved_in: u64, asked: &ReferencePart) -> bool {
+        let state = model.state();
+        (part.body, part.edge, part.index) == (asked.body, asked.edge, asked.index)
+            && (asked.path.is_empty()
+                || state.bodies.get(asked.body).is_some_and(|b| self.in_own_place(self.model_body_component(b), &asked.path, saved_in)))
+    }
+
+    /// Whether what component `saved_in` saved without a placement, on a body of component `owner`, is
+    /// at the placement `path` (#36555): [`Document::is_part_at`]'s rule, for a face or an edge the model
+    /// doesn't have any more. With the feature that made the body deleted no `owner` is known, and the
+    /// component that `path` places is taken for it. False for a path that is no placement now.
+    pub fn is_saved_at(&self, owner: Option<u64>, saved_in: u64, path: &[u64]) -> bool {
+        let Some(last) = path.last() else { return true };
+        let placed = self.occurrences.iter().find(|o| o.id == *last).map(|o| o.component);
+        self.placement_frame(path).is_ok()
+            && placed.is_some_and(|component| owner.is_none_or(|owner| owner == component) && self.in_own_place(component, path, saved_in))
+    }
+
+    /// Every face or edge `reference` finds on `model` (#36555): the one [`Document::reference_shape`]
+    /// gives, or each piece of a face or an edge that later features cut. Only a name without a number
+    /// has pieces, since a numbered one is one piece of several. Empty when nothing is found, and for a
+    /// point.
+    pub fn reference_parts(&self, model: &Model, reference: Reference<'_>) -> Vec<ReferencePart> {
+        if let Some((part, _)) = self.reference_shape(model, reference) {
+            return vec![part];
+        }
+        let (name, origin_feature, path) = match reference {
+            Reference::Face(face) => (&face.name, face.origin_feature, &face.path),
+            Reference::Edge(edge) => (&edge.name, edge.origin_feature, &edge.path),
+            Reference::Point(_) => return Vec::new(),
+        };
+        let lookup = Lookup::new(self, model);
+        let Ok((body, _)) = lookup.body(reference.body(), origin_feature, path) else { return Vec::new() };
+        let Some(b) = lookup.state.bodies.get(body) else { return Vec::new() };
+        let edge = matches!(reference, Reference::Edge(_));
+        let pieces = match edge {
+            true => edges_between_named_faces(b, name),
+            false if strip_piece(name) == name => faces_named(b, name).0,
+            false => Vec::new(),
+        };
+        pieces.into_iter().map(|index| ReferencePart { body, path: self.own_path(b, path), edge, index }).collect()
+    }
+
+    /// The faces and edges that stand for the same thing as the one `reference` finds on `model`, that
+    /// one with them, or each piece of it (#36555). Someone who asks about a hole's wall also means
+    /// what is saved on its rim, such as its diameter. Read off the body's exact surfaces, curves and
+    /// topology:
+    ///
+    /// - a cylinder or cone face, with the circles and arcs that bound it (a keyed bore's too);
+    /// - a circle or an arc, with the cylinder and cone faces it bounds and their other circles;
+    /// - a wall or a rim of one whole round hole or boss, with all its walls and rims
+    ///   ([`solidcraft_kernel::like_features`]);
+    /// - any other face or edge, alone: a hole's rim on a flat face is the hole's, not the face's.
+    ///
+    /// Empty when `reference` isn't found, and for a point.
+    pub fn feature_parts(&self, model: &Model, reference: Reference<'_>) -> Vec<ReferencePart> {
+        let pieces = self.reference_parts(model, reference);
+        let Some(asked) = pieces.first().cloned() else { return Vec::new() };
+        let state = model.state();
+        let Some(b) = state.bodies.get(asked.body) else { return pieces };
+        let picked: BTreeSet<usize> = pieces.iter().map(|piece| piece.index).collect();
+        let topology = b.body.topology();
+        let circle = |e: &usize| matches!(b.body.edge_curve_kind(*e), EdgeCurveKind::Circle { .. });
+        let round =
+            |f: &usize| matches!(face_surface_kind(&b.body, *f), FaceSurfaceKind::Analytic(FaceSurface::Cylinder { .. } | FaceSurface::Cone { .. }));
+        let mut faces: BTreeSet<usize> = match asked.edge {
+            true => picked.iter().copied().filter(circle).flat_map(|e| topology.edge_faces(e)).filter(round).collect(),
+            false => picked.iter().copied().filter(round).collect(),
+        };
+        let bounds = |f: &usize| topology.face_edge_loops(*f).into_iter().flatten().flatten().map(|(e, _)| e as usize).filter(circle);
+        let mut edges: BTreeSet<usize> = faces.iter().flat_map(bounds).collect();
+        // A body the kernel can't group keeps what its own faces and edges say.
+        for whole in solidcraft_kernel::like_features(&b.body).into_iter().flatten().flatten() {
+            let held = if asked.edge { &whole.rims } else { &whole.faces };
+            if held.iter().any(|index| picked.contains(index)) {
+                faces.extend(whole.faces);
+                edges.extend(whole.rims);
+            }
+        }
+        if asked.edge { &mut edges } else { &mut faces }.extend(picked);
+        let part = |edge: bool, index: usize| ReferencePart { body: asked.body, path: asked.path.clone(), edge, index };
+        faces.iter().map(|f| part(false, *f)).chain(edges.iter().map(|e| part(true, *e))).collect()
     }
 
     /// The flat face `pick` names, found as [`Document::face_reference`] finds it: a point of its
@@ -2087,7 +2183,7 @@ impl Document {
     /// Why no exact body called `body` is among `bodies` (#30345): a mesh body of that name has no
     /// exact faces; otherwise there is no body of that name, and the message names the bodies there
     /// are, and says so when `body` is the name of a feature rather than of a body.
-    fn no_exact_body(&self, bodies: &[ModelBody], body: &str) -> DocError {
+    fn no_exact_body(&self, bodies: &crate::BodySlice, body: &str) -> DocError {
         if bodies.iter().any(|b| b.name == body) {
             return DocError::Invalid(format!(
                 "body `{body}` is a mesh body, which has no exact faces to measure; use Convert Mesh to make it a solid first"
@@ -3121,6 +3217,18 @@ pub struct ReferencePart {
     index: usize,
 }
 
+impl ReferencePart {
+    /// Its index among its body's edges, or faces.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    /// The occurrences its body is placed through: none for the placement its component has first.
+    pub fn path(&self) -> &[u64] {
+        &self.path
+    }
+}
+
 /// Points of an edge on its own curve ([`Document::exact_edge_points`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EdgePoints {
@@ -3696,21 +3804,21 @@ impl<'a> Lookup<'a> {
         {
             return Err(Status::Unmeasurable(format!("it measures the flat of `{body}`, and its view doesn't draw that flat")));
         }
+        // A detail shows only its region of the parent's plane. Check the named points before scaling
+        // them onto paper, on every read in case the region or model moved.
+        let in_detail = |points: [Vec3; 2]| match view.detail {
+            Some(region) if points.into_iter().any(|point| !region.contains(basis.to_local(point))) => Err(Status::Unmeasurable(
+                "a linear dimension point lies outside the detail view. Enlarge the detail or dimension the parent view".into(),
+            )),
+            _ => Ok(()),
+        };
         match &d.kind {
             DimensionKind::Linear { a, b, direction, reading } => {
                 let (a_ref, b_ref) = (a, b);
                 let along = along_view(basis, *direction);
                 let a = self.point(a_ref, Some(basis), section, along)?;
                 let b = self.point(b_ref, Some(basis), section, along)?;
-                // A detail shows only its region of the parent's plane. Check the named points
-                // before scaling them onto paper, on every read in case the region or model moved.
-                if let Some(region) = view.detail
-                    && [a.at, b.at].into_iter().any(|point| !region.contains(basis.to_local(point)))
-                {
-                    return Err(Status::Unmeasurable(
-                        "a linear dimension point lies outside the detail view. Enlarge the detail or dimension the parent view".into(),
-                    ));
-                }
+                in_detail([a.at, b.at])?;
                 if *reading == Reading::True && (!a.in_3d || !b.in_3d) {
                     return Err(Status::Unmeasurable(
                         "a true length needs 3D points: an intersection of skew lines, or the centre of an edge only this view reads as a circle, has a place only in this view's projection".into(),
@@ -3857,6 +3965,7 @@ impl<'a> Lookup<'a> {
                 let flat = self.flat(body)?;
                 let [p, q] = flat_ref::span(flat.find(a)?, flat.find(b)?)?;
                 let (p, q) = (p.extend(0.0), q.extend(0.0));
+                in_detail([p, q])?;
                 let measured = measure::linear(basis, p, q, *direction, Reading::Projected).map_err(unmeasurable)?;
                 Ok(Found::new(measured, vec![p, q], true))
             }
@@ -3865,6 +3974,7 @@ impl<'a> Lookup<'a> {
                     return Err(Status::Unmeasurable("a flat pattern length is a straight edge's or a bend line's".into()));
                 };
                 let (p, q) = (p.extend(0.0), q.extend(0.0));
+                in_detail([p, q])?;
                 let measured = measure::linear(basis, p, q, *direction, Reading::Projected).map_err(unmeasurable)?;
                 Ok(Found::new(measured, vec![p, q], true))
             }

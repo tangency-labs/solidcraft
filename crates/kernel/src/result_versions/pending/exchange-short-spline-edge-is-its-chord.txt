@@ -1,1 +1,0 @@
-exchange: an edge on a spline shorter than the file's tolerance, between two vertices that project to no run along it, is imported as their chord, where it could be refused and its faces left out (#44361)

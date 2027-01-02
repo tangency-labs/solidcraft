@@ -39,7 +39,6 @@ pub(super) fn in_turns_of_rims(
         edges,
         each,
         edge_turns,
-        split,
     } = asked;
     // everything is read from one copy, and the turns are taken on it: a change to `body`
     // meanwhile is then seen when the result is put in its place
@@ -87,7 +86,6 @@ pub(super) fn in_turns_of_rims(
                 each,
                 edge_turns,
                 options,
-                split,
             },
             caps: None,
             whole: false,

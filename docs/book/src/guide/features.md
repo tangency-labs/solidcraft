@@ -62,7 +62,7 @@ does the same.
 | Create | extrude (one side, two sides, symmetric, taper, start offset, to a distance or through all; new body, join, cut, intersect; thin walls along curves), revolve, sweep, loft, box, cylinder, sphere, torus, coil, pipe, rib, web, emboss, hole (simple, counterbore, countersink, tapped; on faces, at distances from edges, or at sketch points; with a print allowance), thread, shaft spline, rectangular/circular/path patterns, mirror |
 | Modify | press pull, fillet, chamfer, shell, draft, parting draft, scale, combine, split body, offset face, replace face, move/copy, align, remove |
 | Construct | offset plane (at a distance or through a point), plane at angle, plane along path |
-| Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, surface types |
+| Inspect | measure, section analysis, interference, check body, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, surface types, weld check |
 
 **Move/Copy** (M) can move several parts in succession. Select a body or component, position it
 and click **Apply**. The window stays open with the selection cleared, ready for the next part.
@@ -131,6 +131,26 @@ the curves its edges lie on, its area, tolerance and parameter domain, and the f
 it with how long that feature took to build (the kernel keeps no time per face). Each view keeps
 its own setting, as with Component Colors. Scripts and agents use `inspect.surface_types` to turn
 it on or off and `inspect.face_kernel_info` for the same data.
+
+**Weld Check** (Solid › Inspect) colours the weld beads by how each weld stands in the model: green
+with nothing off, yellow with a notice, red (hatched) where it passes the last limit its standard
+gives, is not built, when its last good bead is what you see, or closes a space without a hole in a
+galvanised part (below). The process textures and the beads'
+own colours are not shown while it is on, and nothing in the design changes. It checks the model
+against the limits the weld tool already reads; it says nothing about the weld that is made. Welds
+made into bodies keep their look and are not checked. Under the legend are the findings, the worst
+first: the weld, what was said of it, and the value beside the limit it is past. The button on a row
+selects its weld and frames it. Information that is the same on several welds is one row. A missing WPS is listed only once you have entered a weld procedure, in the design or in your own library. A fillet laid in lengths has a notice where the gaps between them are wider,
+or a length shorter, than EN 1993-1-8 or AWS D1.1 gives, with the load each limit is for. A weld at a lower ISO 5817 quality level than the design's execution
+class asks for (EN 1090-2, 7.6) has a notice, and what its record leaves empty (quality level,
+process, WPS) is listed as information; neither changes the weld. Where the **Finish** of welded parts
+says hot dip galvanised, **Check vent and drain holes** under the legend reads the hollow spaces the
+welds close, by ISO 14713-2, Annex A. A closed space with no hole, and two faces welded shut on each
+other all round, are red; holes that are too small or in the wrong place are yellow. (EN 1090-2, 10.6,
+excepts an overlap so small that the risk is not significant, but gives no size.) It is a warning
+only. On a large weldment it takes a while and can be stopped; what was read stays until a part or a
+bead changes. Scripts and agents use `inspect.weld_check`, which returns the same
+rows with the source of each limit.
 
 **Quick measurement** shows the size of your selection in the bottom right corner of the view,
 above History. It is off by default. To turn it on, open Measure (**I**), tick
@@ -832,10 +852,15 @@ the dot on the path: the position follows in steps of 0.01.
 or with a solid.
 
 1. Start **Split Body**.
-2. For **Body to split**, pick the body you want to cut.
+2. For **Body to split**, pick the body you want to cut. To cut several bodies with the same tool,
+   hold Ctrl and click them, or drag a box over them, and then click the **Splitting tool** field.
 3. For **Splitting tool**, pick the other body in the Browser. Or click a face of it in the view:
    a **Cut with** choice appears, and **Whole body** makes all of it cut.
 4. Press OK.
+
+Several bodies are split in one step for Undo, and each gets a **Split** of its own in the timeline,
+so you can change or delete one without the others. If the tool misses one of the bodies, none is
+split.
 
 The largest piece keeps the body's name, and the others are named after it: `Body1 (1)` and so on. The
 name stays on that piece when a later change of size makes another piece larger, and in a copy of the
@@ -1075,6 +1100,36 @@ once. Subsequent rebuilds use the stored topology and path. An explicit `plane` 
 the initial world position and direction. The saved `offset` can be a length expression.
 `inspect.section.list` returns the saved section ID and reports `reference` and `stale`
 for attached planes.
+
+## Checking a body
+
+**Check Body** (`inspect.check_body`, in the menu of **INSPECT › CHECK**) says whether a body is
+sound, for example an imported part or one an operation fails on. Pick bodies and press **Check**,
+or press it with nothing picked to check the whole design, hidden bodies too. A body picked before
+you open the window is checked at once. The check runs on a copy beside the window, and **Cancel**
+stops it and keeps what it found, also on the body it was at. In the browser version the page
+itself does the check, so press **Check** there for picked bodies too. The button goes once
+everything was checked, and comes back when you change the picks, the limit or the design.
+
+The answer is one line:
+
+- **Sound**: every check ran and found nothing.
+- **Usable, 8 notes**: nothing is wrong, but there are things worth knowing.
+- **2 errors**: the body has faults that operations can fail on.
+- **Not fully checked**: no error was found, but something could not be checked, and the line or
+  the list says what and why. Mesh bodies are not checked, and a check you cancel is never called
+  sound.
+
+The list below it has the errors first, then open edges, edges shared by more than two faces, tiny
+edges and faces, and edges that lie off their faces. **Tiny is below** sets what counts as tiny:
+the length of an edge, or the width of a face. Click a row to see its face or edge in the view; a
+hidden body shows while its row is selected. The list shows the first 200 rows and says how many
+there are in all. **Copy as table** copies every row for a spreadsheet, in millimetres, also those
+the list has no room for. Of one body at most 200 findings are listed and copied.
+
+Whether a tiny face is a fault or wanted is for you to say. **Check Body** changes nothing;
+**Repair part** is offered under the list when a listed body with an error is one that command is
+made for.
 
 ## Comparing two bodies
 

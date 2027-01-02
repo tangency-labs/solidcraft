@@ -65,12 +65,12 @@ use solidcraft_kernel_solidcore::occt_exchange;
 #[allow(unused_imports, hidden_glob_reexports)]
 use solidcraft_kernel_solidcore::{
     adopt, behind_planes_with, body_from_smlib, boundary_join_with, build, carried_section, chamfer_max, convex_polyhedron, decode_native_body_with,
-    face_split_extended_with, fillet_g2_with_g2_corners, fillet_max, fillet_max_each, fillet_max_each_by, fillet_max_why, foot_blend_body,
+    face_split_extended_with, fillet_g2_with_g2_corners, fillet_max, fillet_max_each, fillet_max_each_by, foot_blend_body,
     half_space_body_sized_with, half_space_part_with, half_space_with, heal_curve_cusps, heal_tolerance_defects, intersect_prism_with,
     loft_regions_joined, loft_sheet_space_with_rails, loft_sheet_with_rails_joined, loft_sheet_with_rails_legacy_sides, loft_with_rails_joined,
-    match_surface_with_warning, native, neutral, offset_solid, patch_edges_crowned, patch_edges_with, patch_loops_across_with, point_path,
-    replace_matched_face_with, ruled_surface, sew_touching, stitch_split_with, sweep_path, sweep_path_with, thicken_opposite_sides_with, trim,
-    trim_sheet_keep_with, tspline_sheet, walls_of_loft,
+    match_surface_with_warning, native, neutral, offset_solid, patch_edges_crowned, patch_edges_with, patch_loops_across_with, plain_blend,
+    point_path, replace_matched_face_with, ruled_surface, sew_blend, sew_touching, stitch_split_with, sweep_path, sweep_path_with,
+    thicken_opposite_sides_with, trim, trim_sheet_keep_with, tspline_sheet, walls_of_loft,
 };
 /// Bodies through the exact exchange and back, for measuring it (the CLI's `exact_corpus` example).
 #[cfg(feature = "solidcore")]
@@ -157,18 +157,19 @@ pub use stub::validation::{
 };
 #[cfg(feature = "solidcore")]
 pub use unrouted::{
-    behind_planes, boundary_join, boundary_patch, boundary_side_seams, boundary_surface, boundary_surface_noted, bridge, chamfer_max_why,
-    chamfer_sides_max_why, closed_loft, crown_loop_sheet, cut_to_next, dome, draft_corners, extrude_sheet_tapered, extrude_to_next,
-    face_split_extended, face_split_if_on_face, faces_crossed_from, faceted_boolean, fair_faces, fillet_max_each_removing, fitted_nurbs_region_sheet,
-    fitted_nurbs_sheet, half_space, half_space_body_sized, half_space_part, inset_face, intersect_prism, loft_along_centerline, loft_blend,
-    loft_blend_strips, loft_regions_shaped, loft_sheet_along_centerline, loft_sheet_planar_g1, loft_sheet_relimited, loft_sheet_shaped,
-    loft_sheet_space_connected, loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends,
-    loft_with_rails_shaped, match_surface, mesh_body, nurbs_region_sheet, nurbs_region_sheet_with_planar_support, nurbs_sheet, offset_loop,
-    offset_on_face, offset_on_face_to, offset_surface, offset_surface_with, offset_tool, paired_riser_rounds, patch_path, patch_region,
-    planar_regions_boolean_with_history, reduce_mesh, reduce_mesh_with_cleanup, repair, replace_matched_face, revolve_about_axis, rounded_parts,
-    ruled_chain_edge_direction, ruled_surface_noted, seam_ends_rejoined, seam_ends_set_apart, sew, sew_touching_traced, solid_from_faces,
-    split_at_facing_side, split_body_not_continued, split_by_plane, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, sweep_smooth,
-    thicken_opposite_sides, thicken_tapered, touch_on_plane, trim_dropped_keep, trim_sheet_keep, untrim, wall_to_next,
+    adapt_boundary_guide, align_boundary_guide, behind_planes, boundary_join, boundary_patch, boundary_side_seams, boundary_surface,
+    boundary_surface_noted, bridge, chamfer_max_why, chamfer_sides_max_why, closed_loft, crown_loop_sheet, cut_to_next, dome, draft_corners,
+    extrude_sheet_tapered, extrude_to_next, face_split_extended, face_split_if_on_face, faces_crossed_from, faceted_boolean, fair_faces,
+    fillet_max_each_removing, fillet_max_why, fitted_nurbs_region_sheet, fitted_nurbs_sheet, half_space, half_space_body_sized, half_space_part,
+    inset_face, intersect_prism, loft_along_centerline, loft_blend, loft_blend_strips, loft_edge_section, loft_regions_shaped,
+    loft_sheet_along_centerline, loft_sheet_merge_tangent, loft_sheet_planar_g1, loft_sheet_relimited, loft_sheet_shaped, loft_sheet_space_connected,
+    loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends, loft_with_rails_shaped, match_surface,
+    mesh_body, nurbs_region_sheet, nurbs_region_sheet_with_planar_support, nurbs_sheet, offset_loop, offset_on_face, offset_on_face_to,
+    offset_surface, offset_surface_with, offset_tool, paired_riser_rounds, patch_path, patch_region, planar_regions_boolean_with_history,
+    reduce_mesh, reduce_mesh_with_cleanup, repair, replace_matched_face, revolve_about_axis, rounded_parts, ruled_chain_edge_direction,
+    ruled_surface_noted, seam_ends_rejoined, seam_ends_set_apart, sew, sew_touching_traced, solid_from_faces, split_at_facing_side,
+    split_body_not_continued, split_by_plane, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, sweep_smooth, thicken_opposite_sides,
+    thicken_tapered, touch_on_plane, trim_dropped_keep, trim_sheet_keep, untrim, wall_to_next,
 };
 
 pub mod affine;
@@ -188,7 +189,7 @@ pub use blends::{
 #[cfg(feature = "solidcore")]
 mod closest;
 #[cfg(feature = "solidcore")]
-pub use closest::{point_closest, point_farthest};
+pub use closest::{point_closest, point_farthest, points_closest};
 pub mod continuity;
 pub mod curves;
 pub mod datum;
@@ -285,8 +286,8 @@ pub use solidcraft_kernel_api::continuity::{
 pub use solidcraft_kernel_api::face_sources::{CapSignature, FaceSource};
 /// The largest-size-that-fits words a refusal carries, read and written the same in every build.
 pub use solidcraft_kernel_api::fit::{
-    BlendFit, blend_too_large, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note,
-    without_fit_note,
+    BlendFit, blend_too_large, builds_on_its_faces_at, built_fit_note, largest_blend_fit, largest_fit_note, leading_fit, named_blend_fit, named_fit,
+    names_largest_fit, scale_fit_note, stays_on_its_faces_at, with_fit_note, without_fit_note,
 };
 /// Whether imports and Repair heal a part's tolerance-scale defects: the app's preference, kept the
 /// same in every build.
@@ -301,11 +302,11 @@ pub use solidcraft_kernel_api::op_values::{
     Boundary, BoundaryNote, BridgedWalls, ChannelFill, ClosedLoftSection, Contact, ContactKind, Contour, CornerFill, CornerOption, CornerRefusal,
     CornerReport, CurveCuspHeal, EdgeSpec, ExtendMode, ExtendNote, FaceOffset, FaceSpec, FairOptions, FairReport, FillFailure, FillNote, FillOptions,
     FillRefusal, FillSide, Frame, GapRepair, Growth, Hole, IsoLine, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown,
-    LoopHeal, MAX_CHAIN_DEGREE, MAX_CHAIN_POINTS, MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MatchSeam, MeetingEdge,
-    MorphMapMode, MorphOptions, MorphProjection, OffsetFrom, OpenStretch, PLANAR_FIT_TOL, PastHeights, PatchReport, PatchSpec, PrismSection,
-    RadiusSpline, RebuiltFace, RefusedFace, RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RuledNote, RunArc, SeamHeal, SectionNearest,
-    SewnGap, SidePart, SpaceLoftPoint, SpaceLoftSection, Straight, StraightBy, SurfSpec, SurfaceKind, TANGENT_FOLLOWS_THE_SURFACE, Taper,
-    ToleranceHeal, UntrimHoles, UntrimOuter,
+    LoopHeal, LooseFaces, MAX_CHAIN_DEGREE, MAX_CHAIN_POINTS, MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MatchSeam,
+    MeetingEdge, MorphMapMode, MorphOptions, MorphProjection, OffsetFrom, OpenStretch, PLANAR_FIT_TOL, PastHeights, PatchReport, PatchSpec,
+    PrismSection, RadiusSpline, RebuiltFace, RefusedFace, RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RuledNote, RunArc, SeamHeal,
+    SectionNearest, SewnGap, SidePart, SpaceLoftPoint, SpaceLoftSection, Straight, StraightBy, SurfSpec, SurfaceKind, TANGENT_FOLLOWS_THE_SURFACE,
+    Taper, ToleranceHeal, UntrimHoles, UntrimOuter,
 };
 /// Which side of a curve an offset on a face goes to.
 pub use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};
@@ -591,7 +592,7 @@ pub use rigor::with_rigor;
 pub use runtime::{Stop, for_each_on_threads, kernel_thread, map_on_threads, stop_token};
 /// The facts about a body's faces against a pull ([`pull_side_facts`]): kernel-api's types.
 pub use solidcraft_kernel_api::pull_side;
-pub use validity::{Crossing, SmlibCheck, Validity, crossing, largest_gap, validity};
+pub use validity::{Crossing, LooseEdge, Measured, NarrowFace, SmlibCheck, Validity, crossing, largest_gap, loose_edges, narrow_faces, validity};
 
 use solidcraft_kernel_api::OpKind;
 
@@ -650,17 +651,18 @@ mod tests {
 mod bead_names {
     use crate::bead::{
         self, AngleRange, BeadFace, BeadStop, BeadStretch, Chain, CornerRead, End, HoleUnder, JointRead, Meet, MeetRead, OutsideCorners, Placed,
-        PlacedStop, Run, Size, StopCause,
+        PlacedStop, Run, Size, StopCause, ToeUnproved,
     };
     use crate::{Body, Result};
 
     #[test]
     fn bead_gives_what_welds_call_in_both_builds() {
         type Within<'a> = &'a [Option<Vec<[f64; 2]>>];
-        let _ = |b: &Body, r: &[Run], s: &[[f64; 2]], w: Within, e: [End; 2]| -> Result<(Body, Vec<CornerRead>)> {
+        type Among = (Body, Vec<PlacedStop>, Vec<CornerRead>, Vec<ToeUnproved>);
+        let _ = |b: &Body, r: &[Run], s: &[[f64; 2]], w: Within, e: [End; 2]| -> Result<(Body, Vec<CornerRead>, Vec<ToeUnproved>)> {
             bead::weld(b, r, BeadFace::Arc(0.0), s, w, e, &OutsideCorners::default())
         };
-        let _ = |p: &[&Body], j: &[Placed], s: &[[f64; 2]], e: [End; 2], w: Within| -> Result<(Body, Vec<PlacedStop>, Vec<CornerRead>)> {
+        let _ = |p: &[&Body], j: &[Placed], s: &[[f64; 2]], e: [End; 2], w: Within| -> Result<Among> {
             bead::weld_among(p, j, BeadFace::Arc(0.0), s, e, &[], w, &OutsideCorners::default())
         };
         let _: fn(&Body, &Run, BeadFace, f64) -> Result<Vec<BeadStretch>> = bead::run_stretches;

@@ -2,8 +2,8 @@
 
 A point cloud is scanned points kept in the design as a reference to model from (#5151): a
 lidar or SLAM map, a photogrammetry result, a part from a handheld scanner. It is drawn as dots
-in the viewport, depth-tested with the bodies, and never becomes a body; nothing in the timeline
-depends on it.
+in the viewport, depth-tested with the bodies. A scan mesh keeps its own copy of the measured
+surface. The cloud remains available as a reference.
 
 ## Files
 
@@ -230,6 +230,44 @@ In **Align Scan**, pick points for the primary plane, direction and **Origin**. 
 preview moves the point cloud, click the points where the preview shows them to add or remove
 origin picks. Align Scan uses their positions in the original cloud to calculate the alignment.
 Scripted `view.pick` calls use the stored point cloud placement, even while the preview is open.
+
+## An open mesh from height samples
+
+For a surface with one height per location, preview the measured patches in a CLI script or
+through MCP. For example, project along the design's Z axis onto XY.
+
+```json
+{"command":"scan.mesh","params":{"cloud":"Tiles","direction":[0,0,1],"max_edge":1.5,"preview":true}}
+```
+
+The command uses the placed points, including hidden ones. To choose a region, pass
+`rows` with distinct zero-based indices into the stored cloud, after any thinning at insert.
+Select between 3 and 2,000,000 samples. The command reports both rows if their heights
+disagree at the same projected location. Use a smaller region or change the direction.
+
+`max_edge` limits each triangle edge in 3D, in millimetres. On a square grid with 1 mm spacing
+a diagonal measures about 1.414 mm. A limit of 1.5 mm keeps these triangles, while 1.4 mm
+leaves the grid empty. Short edges alone cannot prove that the space between samples was
+measured. Inspect the patch areas, boundaries and unused points before applying.
+`spacing_mm` describes the shortest incident edges on the retained mesh, or is null for an
+empty preview. Counts are complete. Lists show up to 100 patches and 4096 rows per category.
+`truncated` flags shorter lists. A boundary always ends with an edge back to its first row.
+
+To add the mesh at the root of the design, run the same request with `preview` set to false
+(the default). Optionally set `body_name` and pass the preview's `source.digest` as
+`expected_digest` to refuse a changed scan. Undo removes the mesh in one step. The mesh
+can be sectioned or exported and keeps its open edges. Reopening requires no scan file.
+
+Call `scan.mesh_source` with the returned `feature` to check the saved settings and the
+source row of each vertex. Use `offset` to page through the vertex and unused row lists,
+4096 entries at a time. Moving the cloud or reloading changed measurements sets `stale`
+without moving or replacing the mesh. Deleting the cloud also sets `missing`. To use new
+measurements, preview and create another mesh.
+
+Pasting a scan mesh in the same design keeps its link to the cloud. When Break Link
+brings in a mesh's history from another design, the measurements stay there. The saved
+rows and settings remain available. The report gives `source.cloud` as 0 and sets both
+`missing` and `stale`, even if a local cloud has the same number as the original.
 
 ## A plane through scan points
 

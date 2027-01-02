@@ -123,6 +123,8 @@ pub(super) fn listed(app: &mut SolveApp, d: &mut ParamsDialog) -> Arc<Vec<Row>> 
             row.readers.extend(readers.remove(&row.name).unwrap_or_default());
             row.readers.sort();
             row.readers.dedup();
+            row.used_by =
+                row.readers.iter().map(|reader| if reader.starts_with("Drawing:") { reader_drawings(app, &row.name, reader).len() } else { 1 }).sum();
             row.reader_features = row
                 .readers
                 .iter()
@@ -609,6 +611,22 @@ fn reader_feature(app: &SolveApp, reader: &str) -> Option<u64> {
         .map(|f| f.id)
 }
 
+/// The drawings a `Drawing:<name>` reader stands for: those of that name with a sheet sketch that
+/// reads `parameter` (#39397). Drawings may share a name.
+fn reader_drawings(app: &SolveApp, parameter: &str, reader: &str) -> Vec<u64> {
+    let Some(name) = reader.strip_prefix("Drawing:") else { return Vec::new() };
+    let mut ids = Vec::new();
+    for user in app.session.doc.param_users(parameter) {
+        if let solidcraft_engine::doc::ParamUser::SheetSketch { drawing, drawing_name, .. } = user
+            && drawing_name == name
+            && !ids.contains(&drawing)
+        {
+            ids.push(drawing);
+        }
+    }
+    ids
+}
+
 fn show_feature(app: &mut SolveApp, name: &str) {
     if let Some(id) = app.session.doc.features.iter().find(|f| f.name == name).map(|f| f.id) {
         select_features(app, &[id]);
@@ -627,7 +645,7 @@ pub(super) fn other_uses(users: &Value) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for user in users.get("users").and_then(Value::as_array).into_iter().flatten() {
         let name = match user.get("type").and_then(Value::as_str) {
-            Some("parameter" | "feature" | "dimension") | None => continue,
+            Some("parameter" | "feature" | "dimension" | "sheet_sketch") | None => continue,
             Some("configuration") => user.get("column"),
             Some(_) => user.get("name"),
         };
@@ -641,11 +659,11 @@ pub(super) fn other_uses(users: &Value) -> Vec<String> {
 }
 
 /// The Used by cell and its list. Choosing a reader selects its feature or sketch, so it lights in
-/// the viewport and the Browser; a reader that is a user parameter filters the window to it
+/// the viewport and the Browser; a drawing opens; a reader that is a user parameter filters the window to it
 /// instead, to follow a chain of parameters; Select All selects every reader's feature at once;
 /// uses the list cannot select are named under Other uses (#20879).
 pub(super) fn used_by(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, r: &Row) -> egui::Response {
-    let response = ui_kit::text(ui, &r.readers.len().to_string(), ui_kit::Text::Cell).interact(egui::Sense::click());
+    let response = ui_kit::text(ui, &r.used_by.to_string(), ui_kit::Text::Cell).interact(egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tr!("parameters.redesign.used_by")));
     let key = response.id.with(("readers", app.session.revision));
     if response.clicked()
@@ -658,9 +676,19 @@ pub(super) fn used_by(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
         return response;
     }
     let users = ui.ctx().data(|data| data.get_temp::<Value>(key)).unwrap_or_default();
-    let title = tr!("parameters.redesign.used_title", name = &r.name, count = &r.readers.len().to_string());
+    let title = tr!("parameters.redesign.used_title", name = &r.name, count = &r.used_by.to_string());
     let mut items = vec![ui_kit::Item::heading(&title)];
+    let mut drawings = Vec::new();
     for (index, reader) in r.readers.iter().enumerate() {
+        if let Some(name) = reader.strip_prefix("Drawing:") {
+            for id in reader_drawings(app, &r.name, reader) {
+                let mut item = ui_kit::Item::action(&format!("drawing:{}", drawings.len()), name, "");
+                item.aliases.push(format!("param:reader:{}:{reader}", r.name));
+                items.push(item);
+                drawings.push(id);
+            }
+            continue;
+        }
         let label = reader.strip_prefix("Feature:").unwrap_or(reader);
         let detail =
             users.get("users").and_then(Value::as_array).into_iter().flatten().find(|user| user.get("name").and_then(Value::as_str) == Some(label));
@@ -697,6 +725,13 @@ pub(super) fn used_by(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
     if let Some(picked) = picked {
         if picked.id == "all" {
             select_features(app, &features);
+        } else if let Some(id) =
+            picked.id.strip_prefix("drawing:").and_then(|index| index.parse::<usize>().ok()).and_then(|index| drawings.get(index))
+        {
+            match crate::drawing_workspace::enter(app, true) {
+                Ok(()) => crate::drawing_workspace::open_drawing(app, *id),
+                Err(error) => app.set_status(error, true),
+            }
         } else if let Some(reader) =
             picked.id.strip_prefix("reader:").and_then(|index| index.parse::<usize>().ok()).and_then(|index| r.readers.get(index))
         {
@@ -806,6 +841,9 @@ pub(super) fn row_menu(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDial
                 }
                 if response.lost_focus() {
                     d.error = app.run("parameters.comment", json!({"name":r.name,"comment":comment})).err();
+                    if let Some(error) = &d.error {
+                        ui_kit::refuse_typed(ui.ctx(), error);
+                    }
                 }
             }
         });

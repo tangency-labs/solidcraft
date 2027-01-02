@@ -819,6 +819,14 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The body's volume, area and box, each with how far off it can be, or without what the kernel
+    /// can't bound. They are kept with [`HeldBody::write_form`]'s text and asked again of the body read
+    /// back: a difference beyond both errors is a warning that names the body. `None`: nothing is
+    /// compared.
+    fn measures(&self) -> Option<Result<crate::FormMeasures, BackendError>> {
+        None
+    }
+
     /// The surface face `face` (its id in [`HeldBody::topology`]) lies on, exactly, in the
     /// exchange form. `None`: the router reads the record's.
     fn face_exact(&self, _face: u64) -> Option<Result<FaceExact, BackendError>> {

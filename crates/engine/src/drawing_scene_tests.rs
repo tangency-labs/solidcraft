@@ -1314,7 +1314,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
     let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
     let stroke = |seg| Item::Stroke { path: vec![seg], closed: false, width_mm: 0.5, pattern: None };
     let items = vec![stroke(line([0.0, 0.0], [10.0, 0.0])), stroke(line([0.0, 0.0], [99_990.0, 0.0]))];
-    let shown = Shown { index: 0, path: Vec::new(), body: "Block".into(), reference: false };
+    let shown = Shown { index: 0, path: Vec::new(), body: "Block".into(), reference: false, edgeless: false };
     let owners = Owners {
         picture: None,
         picks: Default::default(),
@@ -9948,8 +9948,9 @@ fn sheet_fill_provider_failed_source_is_cached_and_draws_no_retained_fill() {
     assert_eq!(before.fills[0].status, FillStatus::Drawn);
     assert!(before.scene.groups.iter().any(|group| group.kind == ObjectKind::Fill && group.object == fill));
     let retained = s.doc.drawing(drawing).unwrap().fills[0].last_region.clone();
-    assert!(s.doc.param_users("MissingFillSource").is_empty(), "sheet expressions are resolved from declared source definitions");
-    s.doc_mut().remove_param("MissingFillSource").unwrap();
+    assert!(!s.doc.param_users("MissingFillSource").is_empty(), "a sheet sketch uses the parameters it names");
+    assert!(s.doc_mut().remove_param("MissingFillSource").is_err());
+    s.doc_mut().params.retain(|p| p.name != "MissingFillSource");
     assert!(s.doc.param("MissingFillSource").is_none());
     let doc = s.doc.clone();
     let evaluations = s.evaluations;

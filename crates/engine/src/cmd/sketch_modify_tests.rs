@@ -321,6 +321,17 @@ fn offset_keeps_a_picked_construction_line_that_ends_on_a_corner_of_a_closed_sha
     assert_eq!(chains, [(4, true), (1, false)], "{r}");
 }
 
+/// How near the curves `made` come to the curves `sources`, over points along all of them.
+fn nearest(sk: &solidcraft_sketch::Sketch, made: &[String], sources: &[&str]) -> f64 {
+    let along = |id: &str, steps: usize| {
+        let pieces = sk.exact_pieces(sk.curve_index(id).unwrap());
+        pieces.iter().flat_map(|piece| (0..=steps).map(move |k| piece.point_at(k as f64 / steps as f64))).collect::<Vec<Vec2>>()
+    };
+    let sources: Vec<Vec2> = sources.iter().flat_map(|id| along(id, 2000)).collect();
+    let made = made.iter().flat_map(|id| along(id, 16));
+    made.flat_map(|p| sources.iter().map(move |q| q.dist(p))).fold(f64::INFINITY, f64::min)
+}
+
 #[test]
 fn offset_chain_follows_construction_lines_but_skips_unpicked_tangent_handles() {
     let mut s = new_sketch();
@@ -346,24 +357,32 @@ fn offset_chain_follows_construction_lines_but_skips_unpicked_tangent_handles() 
 /// that only goes on from the spline's end is still taken along.
 #[test]
 fn offset_chain_passes_over_a_helper_line_that_crosses_the_spline() {
-    // The sources the offset records, on both sides, or its refusal.
+    // How many sources the offset records on both sides, how many of them are the line, and how
+    // near the offset comes to the spline and the line.
     let offset = |line: Value, pick_line: bool| {
         let mut s = new_sketch();
         run(&mut s, "sketch.line", json!({"points": line, "construction": true, "ids": ["helper"]}));
         let points = json!([[0, 40], [-6, 40], [0, 68], [6, 68], [0, 96]]);
         let made = run(&mut s, "sketch.spline.control_point", json!({"points": points, "construction": true, "connect": false}));
         let mut picks = ids(&made["curves"]);
+        let spline = picks[0].clone();
         picks.extend(pick_line.then(|| "helper".to_string()));
-        s.execute("sketch.offset", &json!({"curves": picks, "distance": 1, "symmetric": true})).map(|_| {
-            let sk = sketch(&s);
-            let chained = sk.freeform_chain_offsets.iter().flat_map(|o| &o.sources).map(|(id, _)| id.clone());
-            let sources: Vec<String> = sk.freeform_offsets.iter().map(|o| o.source.clone()).chain(chained).collect();
-            (sources.len(), sources.iter().filter(|id| *id == "helper").count())
-        })
+        let out = run(&mut s, "sketch.offset", json!({"curves": picks, "distance": 1, "symmetric": true}));
+        let sk = sketch(&s);
+        let chained = sk.freeform_chain_offsets.iter().flat_map(|o| &o.sources).map(|(id, _)| id.clone());
+        let sources: Vec<String> = sk.freeform_offsets.iter().map(|o| o.source.clone()).chain(chained).collect();
+        let near = nearest(&sk, &ids(&out["curves"]), &[&spline, "helper"]);
+        (sources.len(), sources.iter().filter(|id| *id == "helper").count(), near)
     };
-    assert_eq!(offset(json!([[0, 0], [0, 96]]), false).unwrap(), (2, 0), "the spline alone, once on each side");
-    assert!(offset(json!([[0, 0], [0, 96]]), true).is_err(), "picked, the line is not left out");
-    assert_eq!(offset(json!([[0, 96], [-20, 130]]), false).unwrap(), (4, 2), "a line that goes on from the end is taken along");
+    let (sources, lines, _) = offset(json!([[0, 0], [0, 96]]), false);
+    assert_eq!((sources, lines), (2, 0), "the spline alone, once on each side");
+    // The spline crosses the line, so no one curve is 1 mm from both. The offset of the two is cut
+    // where one comes too near the other, and every piece keeps the distance from both.
+    let (sources, lines, near) = offset(json!([[0, 0], [0, 96]]), true);
+    assert_eq!((sources, lines), (4, 2), "picked, the line is not left out");
+    assert!((near - 1.0).abs() < solidcraft_sketch::OFFSET_TOLERANCE, "{near}");
+    let (sources, lines, _) = offset(json!([[0, 96], [-20, 130]]), false);
+    assert_eq!((sources, lines), (4, 2), "a line that goes on from the end is taken along");
 }
 
 /// #37106: where a helper line that crosses the outline and one other construction curve meet it,
@@ -7209,6 +7228,67 @@ fn offset_refuses_the_combinations_that_would_be_guesswork() {
     assert_eq!(o["sides"].as_array().map(Vec::len), Some(2), "{o}");
 }
 
+/// #36504: the splines whose one end curls back over the middle. Their offsets came nearer to that
+/// end than the distance with no message; each is cut there into two curves now. At a distance the
+/// whole offset keeps it is one curve, as before.
+#[test]
+fn an_offset_is_cut_where_its_splines_end_comes_nearer_than_the_distance() {
+    let curl = json!([[-20, 0], [-10, 0], [0, 0], [10, 0], [20, 0], [20, 10], [10, 14], [0, 12], [0, 8], [0, 3]]);
+    let hook = json!([[-15, 0], [-5, 0], [0, 0], [5, 0], [9, 0], [10, -5], [6, -8], [1, -6], [1, -5], [0, -2]]);
+    for (points, distance, curves) in [(&curl, "2", 2), (&curl, "2.5", 2), (&hook, "-1.5", 2), (&hook, "-1", 1)] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.spline.control_point", json!({"points": points}));
+        let o = run(&mut s, "sketch.offset", json!({"curves": ["s1"], "distance": distance, "chain": false}));
+        assert_eq!(o["curves"].as_array().map(Vec::len), Some(curves), "{distance}: {o}");
+        assert_eq!(sketch(&s).clear_offsets.len(), 1);
+    }
+
+    // An offset of an older design is not looked at until its distance is edited. This one holds
+    // at 0.9 mm; at 1.5 mm it would be two curves, so the edit is refused and says what to do.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.spline.control_point", json!({"points": hook}));
+    let o = run(&mut s, "sketch.offset", json!({"curves": ["s1"], "distance": "-1", "chain": false}));
+    let param = o["param"].as_str().unwrap().to_string();
+    let id = s.active_sketch.unwrap();
+    s.doc_mut().sketch_mut(id).unwrap().clear_offsets.clear();
+    let e = s.execute("parameters.change", &json!({"name": param, "expression": "1.5 mm"})).unwrap_err().to_string();
+    assert!(e.contains("break the offset and make it again"), "{e}");
+    assert!(s.doc.sketch(id).unwrap().clear_offsets.is_empty(), "a refused edit leaves the sketch alone");
+    run(&mut s, "parameters.change", json!({"name": param, "expression": "0.9 mm"}));
+    assert_eq!(s.doc.sketch(id).unwrap().clear_offsets.len(), 1);
+}
+
+/// The same where the distance reads a driven dimension of an earlier sketch: its new value is
+/// known only once that sketch is solved again.
+#[test]
+fn an_older_offset_whose_distance_reads_a_driven_dimension_is_looked_at_when_that_changes() {
+    let hook = json!([[-15, 0], [-5, 0], [0, 0], [5, 0], [9, 0], [10, -5], [6, -8], [1, -6], [1, -5], [0, -2]]);
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "1 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [1, 4]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "w"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l3"], "driven": true, "name": "gap"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": hook}));
+    let o = run(&mut s, "sketch.offset", json!({"curves": ["s1"], "distance": "-1", "chain": false}));
+    let param = o["param"].as_str().unwrap().to_string();
+    let id = s.active_sketch.unwrap();
+    run(&mut s, "parameters.change", json!({"name": param, "expression": "gap"}));
+    run(&mut s, "sketch.finish", json!({}));
+    s.doc_mut().sketch_mut(id).unwrap().clear_offsets.clear();
+    s.refresh();
+    let e = s.execute("parameters.change", &json!({"name": "w", "expression": "1.5 mm"})).unwrap_err().to_string();
+    assert!(e.contains("break the offset and make it again"), "{e}");
+    assert!(s.doc.sketch(id).unwrap().clear_offsets.is_empty(), "a refused edit leaves the sketch alone");
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "0.9 mm"}));
+    assert_eq!(s.doc.sketch(id).unwrap().clear_offsets.len(), 1);
+    let after = s.model.state().sketch(id).unwrap().sketch.clone();
+    assert!((after.freeform_offsets.first().map_or_else(|| after.freeform_chain_offsets[0].distance, |o| o.distance).abs() - 0.9).abs() < 1e-9);
+    assert_eq!(after.clear_offsets.len(), 1, "the refreshed model has the mark too");
+}
+
 /// #32535: a 62 x 48 rectangle with one corner cut off by 0.8 mm, offset inward by 4.5 mm. The
 /// cut's 1.13 mm line has no copy at that distance: the copies of the sides beside it meet at
 /// (57.5, 43.5) before it starts. The whole offset was refused as "larger than the shape allows",
@@ -8131,6 +8211,108 @@ fn an_offset_side_takes_a_driving_dimension_and_its_source_follows() {
     let t = run(&mut s, "sketch.toggle_driven", json!({"constraint": r["created"]["dimensions"][0], "driven": false}));
     assert_eq!(t["sketch"]["dof"], 0, "{t}");
     follows(&s, 86.0);
+}
+
+/// A rectangle drawn 40 by 30 with its outline offset 3 outward: a corner or the sides of the
+/// offset go on the origin and the axes, or are dimensioned to it, and the rectangle goes along,
+/// its size kept (#45177). The offset's lines are held in place while a sketch solves, so with
+/// two freedoms left every one of them was refused as fully constrained.
+#[test]
+fn an_offsets_corner_and_sides_are_placed_by_the_origin_and_the_outline_follows() {
+    let start = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [45, 35]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 40}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 30}));
+        let o = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 3, "side": [0, 0]}));
+        assert_eq!(o["sketch"]["dof"], 2, "{o}");
+        s
+    };
+    // The lower left corners of the rectangle (`p1`) and of its offset (`p5`).
+    let placed = |s: &Session, outer: Vec2| {
+        let sk = sketch(s);
+        let at = |id: &str| sk.point(sk.point_index(id).unwrap()).unwrap();
+        for (id, want) in [("p5", (0.0, 0.0)), ("p1", (3.0, 3.0)), ("p3", (43.0, 33.0)), ("p7", (46.0, 36.0))] {
+            let want = outer + Vec2::new(want.0, want.1);
+            assert!(at(id).dist(want) < 1e-6, "{id} at {:?}, not {want:?}", at(id));
+        }
+    };
+    for (a, b) in [("p5", "origin"), ("origin", "p5")] {
+        let mut s = start();
+        let c = run(&mut s, "sketch.constraint.coincident", json!({"a": a, "b": b}));
+        assert_eq!(c["sketch"]["dof"], 0, "{c}");
+        placed(&s, Vec2::ZERO);
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        reopened.active_sketch = s.active_sketch;
+        placed(&reopened, Vec2::ZERO);
+        // The rectangle has its place by its offset now.
+        assert!(s.execute("sketch.constraint.coincident", &json!({"a": "p1", "b": "origin"})).is_err());
+        // Without the constraint it is free again.
+        let gone = run(&mut s, "sketch.delete", json!({"entities": [c["constraint"]]}));
+        assert_eq!(gone["sketch"]["dof"], 2, "{gone}");
+        placed(&s, Vec2::ZERO);
+    }
+    // The two sides on the axes.
+    let mut s = start();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "origin", "b": "l5"}));
+    let c = run(&mut s, "sketch.constraint.coincident", json!({"a": "l8", "b": "origin"}));
+    assert_eq!(c["sketch"]["dof"], 0, "{c}");
+    placed(&s, Vec2::ZERO);
+    // Dimensioned to the origin.
+    let mut s = start();
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p5"], "type": "distance_x", "value": 10}));
+    let c = run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p5"], "type": "distance_y", "value": 20}));
+    assert_eq!(c["sketch"]["dof"], 0, "{c}");
+    placed(&s, Vec2::new(10.0, 20.0));
+}
+
+/// A triangle's offset side made horizontal turns the triangle's side with it. A free point put
+/// on an offset corner still goes to the corner, and the triangle stays as drawn.
+#[test]
+fn an_offset_side_takes_a_constraint_only_it_can_meet() {
+    let start = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[5, 5], [45, 12], [40, 40]], "closed": true, "ids": ["l1", "l2", "l3"]}));
+        run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 3, "side": [-50, -50]}));
+        s
+    };
+    let ends = |s: &Session, id: &str| {
+        let sk = sketch(s);
+        let solidcraft_sketch::CurveKind::Line { a, b } = sk.curves[sk.curve_index(id).unwrap()].kind else { panic!("{id} is a line") };
+        (sk.point(a).unwrap(), sk.point(b).unwrap())
+    };
+    let mut s = start();
+    let outer = sketch(&s).offsets[0].outputs[0].clone();
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": outer, "mode": "horizontal"}));
+    for id in [outer.as_str(), "l1"] {
+        let (a, b) = ends(&s, id);
+        assert!((a.y - b.y).abs() < 1e-6 && a.dist(b) > 30.0, "{id}: {a:?} {b:?}");
+    }
+    let mut s = start();
+    let drawn = ["l1", "l2", "l3"].map(|id| ends(&s, id));
+    let corner = ends(&s, &outer).0;
+    let p = run(&mut s, "sketch.point", json!({"point": [-30, -20]}))["point"].as_str().unwrap().to_owned();
+    let sk = sketch(&s);
+    let id = sk.points.iter().find(|q| q.pos.dist(corner) < 1e-9).unwrap().id.clone();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": id, "b": p}));
+    assert_eq!(["l1", "l2", "l3"].map(|id| ends(&s, id)), drawn);
+    // A fixed corner of the triangle doesn't fix the offset's corner beside it: it goes round the
+    // fixed one as the triangle turns, here onto the X axis.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 2], [40, 9], [35, 37]], "closed": true, "ids": ["l1", "l2", "l3"]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1.start"]}));
+    run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 3, "side": [-50, -50]}));
+    let sk = sketch(&s);
+    let fixed = Vec2::new(0.0, 2.0);
+    let corner =
+        sk.points.iter().filter(|q| q.pos.dist(fixed) > 1e-6).min_by(|a, b| a.pos.dist(fixed).total_cmp(&b.pos.dist(fixed))).unwrap().id.clone();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": corner, "b": "x"}));
+    let sk = sketch(&s);
+    assert!(sk.point(sk.point_index(&corner).unwrap()).unwrap().y.abs() < 1e-6, "the offset's corner is on the axis");
+    assert!(ends(&s, "l1").0.dist(fixed) < 1e-9, "the fixed corner stays");
 }
 
 #[test]
@@ -9767,20 +9949,28 @@ fn a_splines_offset_trims_the_fold_of_a_hook_at_its_end() {
 }
 
 #[test]
-fn a_hooked_splines_offset_that_passes_its_other_end_too_closely_is_still_refused() {
-    // #33927 review: the hook at the first point is cut back, but the spline's last point
-    // (0, -2) comes back 0.5 mm from the offset's point (0, -1.5), nearer than the distance
-    // 1.5 mm. Cutting the ends does not mend that, so the offset is refused as in 0.69.0.
+fn a_hooked_splines_offset_is_cut_where_it_passes_the_other_end_too_closely() {
+    // #33927 review, #36504: the hook at the first point is cut back, and the spline's last point
+    // (0, -2) comes back 0.5 mm from the offset's point (0, -1.5), nearer than the distance 1.5 mm.
+    // There the offset is cut into two curves.
     let mut s = new_sketch();
     let points = json!([[-14.336, -0.378], [-15, 0], [-5, 0], [0, 0], [5, 0], [9, 0], [10, -5], [6, -8], [1, -6], [1, -5], [0, -2]]);
     run(&mut s, "sketch.spline.control_point", json!({"points": points}));
-    let before = s.doc.to_json();
-    let error = match s.execute("sketch.offset", &json!({"curves": ["s1"], "distance": "-1.5", "chain": false})) {
-        Ok(out) => panic!("the offset passes (0, -2) 0.5 mm away and must be refused: {out}"),
-        Err(error) => error.to_string(),
-    };
-    assert!(error.contains("larger than the tightest bend on that side"), "{error}");
-    assert_eq!(s.doc.to_json(), before, "a refused offset leaves the sketch as it was");
+    let out = run(&mut s, "sketch.offset", json!({"curves": ["s1"], "distance": "-1.5", "chain": false}));
+    let made = ids(&out["curves"]);
+    assert_eq!(made.len(), 2, "{out}");
+    let sk = sketch(&s);
+    let near = nearest(&sk, &made, &["s1"]);
+    assert!((near - 1.5).abs() < solidcraft_sketch::OFFSET_TOLERANCE, "{near}");
+    // The spline runs along y = 0 there, so the offset along y = -1.5. The circle of 1.5 mm about
+    // (0, -2) crosses that at x = ±√(1.5² - 0.5²) = ±√2.
+    let end = Vec2::new(0.0, -2.0);
+    for (id, x) in made.iter().zip([-std::f64::consts::SQRT_2, std::f64::consts::SQRT_2]) {
+        let pieces = sk.exact_pieces(sk.curve_index(id).unwrap());
+        let ends = [pieces.first().unwrap().point_at(0.0), pieces.last().unwrap().point_at(1.0)];
+        assert!(ends.iter().any(|p| p.dist(Vec2::new(x, -1.5)) < 1e-6), "{ends:?}");
+        assert!(ends.iter().all(|p| p.dist(end) > 1.5 - 1e-6), "{ends:?}");
+    }
 }
 
 #[test]
@@ -12447,6 +12637,87 @@ fn quarter_turns_of_a_rectangle_swap_or_keep_horizontal_and_vertical() {
             if swapped { (count(&before, false), count(&before, true)) } else { (count(&before, true), count(&before, false)) }
         );
         assert_eq!(after.constraints.len(), before.constraints.len());
+    }
+}
+
+/// The centres of a sketch's circles, in the order the circles were made.
+fn circle_centres(s: &Session) -> Vec<Vec2> {
+    let sk = sketch(s);
+    (0..sk.curves.len()).filter_map(|i| sk.center(i)).collect()
+}
+
+fn assert_places(s: &Session, want: &[[f64; 2]], what: &str) {
+    let at = circle_centres(s);
+    assert!(at.len() == want.len() && at.iter().zip(want).all(|(a, w)| a.dist(Vec2::new(w[0], w[1])) < 1e-6), "{what}: {at:?}, not {want:?}");
+}
+
+/// A rectangular pattern turned whole, its original and every copy picked, turns as one shape:
+/// its copies don't go back to the direction it had. Its spacing stays the one it was given, and
+/// a turn of the original alone still leaves the direction.
+#[test]
+fn a_rectangular_pattern_turned_whole_turns_its_directions() {
+    for command in ["sketch.move", "sketch.transform"] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.circle.center", json!({"center": [5, 0], "radius": 1, "id": "c1"}));
+        let made = run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["c1"], "count": 2, "spacing": "10", "count2": 2, "spacing2": "6"}));
+        assert_places(&s, &[[5.0, 0.0], [5.0, 6.0], [15.0, 0.0], [15.0, 6.0]], command);
+        let all: Vec<String> = std::iter::once("c1".to_string()).chain(ids(&made["curves"])).collect();
+        let out = run(&mut s, command, json!({"entities": all, "angle": 90, "center": [0, 0]}));
+        assert_eq!(out["sketch"]["solved"], true, "{command}: {out}");
+        assert!(out["released"].as_array().is_none_or(Vec::is_empty) && out["warning"].is_null(), "{command}: {out}");
+        assert_places(&s, &[[0.0, 5.0], [-6.0, 5.0], [0.0, 15.0], [-6.0, 15.0]], command);
+        // The spacing still sets how far apart the copies are, along the turned direction.
+        run(
+            &mut s,
+            "sketch.pattern.rectangular",
+            json!({"pattern": made["pattern"], "entities": ["c1"], "count": 2, "spacing": "20",
+            "dir": [0, 1], "count2": 2, "spacing2": "6"}),
+        );
+        assert_places(&s, &[[0.0, 5.0], [-6.0, 5.0], [0.0, 25.0], [-6.0, 25.0]], command);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_places(&s, &[[5.0, 0.0], [5.0, 6.0], [15.0, 0.0], [15.0, 6.0]], command);
+        run(&mut s, command, json!({"entities": ["c1"], "angle": 90, "center": [0, 0]}));
+        assert_places(&s, &[[0.0, 5.0], [0.0, 11.0], [10.0, 5.0], [10.0, 11.0]], command);
+    }
+}
+
+/// A pattern that runs along a sketch line: the line turned with it keeps setting the direction.
+/// A line left behind sets it no longer, and turning that line later moves no copy.
+#[test]
+fn a_pattern_along_a_line_turns_with_the_line_or_without_it() {
+    for with_line in [true, false] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, -20], [50, -20]], "ids": ["g"]}));
+        run(&mut s, "sketch.circle.center", json!({"center": [5, 0], "radius": 1, "id": "c1"}));
+        let made = run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["c1"], "count": 3, "spacing": "10", "direction": "g"}));
+        let mut all: Vec<String> = std::iter::once("c1".to_string()).chain(ids(&made["curves"])).collect();
+        if with_line {
+            all.push("g".into());
+        }
+        run(&mut s, "sketch.move", json!({"entities": all, "angle": 30, "center": [5, 0]}));
+        let (sin, cos) = 30f64.to_radians().det_sin_cos();
+        let want: Vec<[f64; 2]> = [0.0, 10.0, 20.0].map(|d| [5.0 + d * cos, d * sin]).to_vec();
+        assert_places(&s, &want, "turned");
+        run(&mut s, "sketch.move", json!({"entities": ["g"], "angle": 60, "center": "g.start"}));
+        let after = if with_line { vec![[5.0, 0.0], [5.0, 10.0], [5.0, 20.0]] } else { want };
+        assert_places(&s, &after, "line turned afterwards");
+    }
+}
+
+/// A direction line that is not picked but starts at the original's centre: its start turns with the
+/// circle, so the line points elsewhere by then. The copies turn from where it pointed before.
+#[test]
+fn a_pattern_along_a_line_that_shares_its_centre_turns_once() {
+    for command in ["sketch.move", "sketch.transform"] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[5, 0], [15, 0]], "ids": ["g"]}));
+        run(&mut s, "sketch.circle.center", json!({"center": "g.start", "radius": 1, "id": "c1"}));
+        let made = run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["c1"], "count": 3, "spacing": "10", "direction": "g"}));
+        let all: Vec<String> = std::iter::once("c1".to_string()).chain(ids(&made["curves"])).collect();
+        assert_places(&s, &[[5.0, 0.0], [15.0, 0.0], [25.0, 0.0]], command);
+        run(&mut s, command, json!({"entities": all, "angle": 90, "center": [15, 0]}));
+        assert_places(&s, &[[15.0, -10.0], [15.0, 0.0], [15.0, 10.0]], command);
     }
 }
 
@@ -15647,4 +15918,92 @@ fn projections_of_a_cut_curve_take_in_every_piece() {
         let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert!((drawn_length(&reopened, c) - left).abs() < 0.1, "{name}: reopened {}", drawn_length(&reopened, c));
     }
+}
+
+/// A dimension that Trim or Break takes away takes its parameter along, as Delete does: it stayed
+/// in the parameter list, used by nothing, and kept its name from the next dimension.
+#[test]
+fn trim_and_break_drop_the_parameter_of_a_dimension_they_remove() {
+    let names = |s: &Session| s.doc.params.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    let line = json!({"points": [[0, 0], [20, 0]], "infer": false});
+    let crossing = json!({"points": [[10, -5], [10, 5]], "infer": false});
+    let circle = json!({"center": [20, 0], "radius": 2});
+    let arc = json!({"center": [0, 0], "start": [5, 0], "end": [0, 5]});
+    let cases = [
+        ("sketch.circle.center", circle.clone(), json!({"value": 4}), "sketch.trim", json!({"at": [22, 0]})),
+        ("sketch.circle.center", circle, json!({"value": 4}), "sketch.trim.path", json!({"points": [[21, 0], [25, 0]]})),
+        ("sketch.line", line, json!({"value": 20}), "sketch.trim", json!({"at": [15, 0]})),
+        ("sketch.arc.center_point", arc, json!({"value": 8, "type": "arc_length"}), "sketch.break", json!({"points": [[3.6, 3.6]]})),
+    ];
+    for (draw, shape, dimension, command, mut params) in cases {
+        let mut s = new_sketch();
+        let curve = ids(&run(&mut s, draw, shape)["curves"])[0].clone();
+        run(&mut s, "sketch.line", crossing.clone());
+        let mut size = dimension;
+        size["entities"] = json!([curve]);
+        run(&mut s, "sketch.dimension", size);
+        // A parameter the user made stays, used or not.
+        run(&mut s, "parameters.add", json!({"name": "Mine", "expression": "7 mm"}));
+        assert_eq!(names(&s), ["d1", "Mine"], "{command} of {draw}");
+        let before = s.doc.to_json();
+        if command != "sketch.trim.path" {
+            params["curve"] = json!(curve);
+        }
+        run(&mut s, command, params);
+        assert_eq!(names(&s), ["Mine"], "{command} of {draw}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before, "{command} of {draw}: Undo brings both back");
+    }
+}
+
+/// A dimension that Trim leaves in place, or whose parameter another one uses, keeps its parameter.
+#[test]
+fn trim_keeps_the_parameters_that_are_still_used() {
+    let mut s = new_sketch();
+    let cut = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "infer": false}))["curves"])[0].clone();
+    let other = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 30], [20, 30]], "infer": false}))["curves"])[0].clone();
+    run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 5]], "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": [cut], "value": "20"}));
+    run(&mut s, "sketch.dimension", json!({"entities": [other], "value": "d1"}));
+    run(&mut s, "sketch.trim", json!({"curve": cut, "at": [15, 0]}));
+    let names: Vec<_> = s.doc.params.iter().map(|p| p.name.clone()).collect();
+    assert_eq!(names, ["d1", "d2"]);
+}
+
+/// A parameter that a saved section or a part's quantity uses stays when Trim takes its dimension.
+#[test]
+fn trim_keeps_a_parameter_used_outside_the_sketches() {
+    let section = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        run(s, "construct.plane.offset", json!({"base": "XY", "offset": 1, "name": "Datum"}));
+        run(s, "inspect.section", json!({"plane": "Datum", "offset": "d1 / 10", "follow": true, "save": "Cut"}));
+    };
+    let quantity = |s: &mut Session| {
+        run(s, "component.create", json!({"name": "Lid", "activate": false, "bom_quantity": "d1 / 1 mm"}));
+    };
+    let uses: [&dyn Fn(&mut Session); 2] = [&section, &quantity];
+    for (k, make) in uses.iter().enumerate() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Layout"}));
+        let cut = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "infer": false}))["curves"])[0].clone();
+        run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 5]], "infer": false}));
+        run(&mut s, "sketch.dimension", json!({"entities": [cut], "value": "20"}));
+        run(&mut s, "sketch.finish", json!({}));
+        make(&mut s);
+        run(&mut s, "sketch.edit", json!({"sketch": "Layout"}));
+        run(&mut s, "sketch.trim", json!({"curve": cut, "at": [15, 0]}));
+        assert!(s.doc.params.iter().any(|p| p.name == "d1"), "use {k}: {:?}", s.doc.params);
+    }
+}
+
+/// The same for a line of a 3D sketch.
+#[test]
+fn trimming_a_3d_line_away_drops_the_parameter_of_its_length() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create3d", json!({}));
+    run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [20, 0, 0]]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["w1"], "value": "20"}));
+    assert_eq!(s.doc.params.len(), 1);
+    run(&mut s, "sketch.trim", json!({"curve": "w1", "at": [10, 0]}));
+    assert!(s.doc.params.is_empty(), "{:?}", s.doc.params);
 }

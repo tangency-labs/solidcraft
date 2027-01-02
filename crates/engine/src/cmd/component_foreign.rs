@@ -3,7 +3,8 @@
 //! the same world coordinates as in their design, in one Import base feature in the target
 //! component. Components come as a Paste New does: an independent copy of each with what it
 //! holds, its history, appearances, joints and motion, where it is in the world, or with
-//! `placement: "origin"` at the target component's origin (#17621).
+//! `placement: "origin"` at the target component's origin (#17621). Bodies and components that
+//! were cut together both come, where they were in the world (#46195).
 
 use super::*;
 
@@ -39,17 +40,45 @@ pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     // The target as the design places it, without an exploded view shown.
     let frame = s.design_document().path_transform(to, &path).ok_or_else(|| bad(cmd, "that path is not a placement of the target"))?;
     let into_target = solidcraft_doc::mat_inverse(&frame).ok_or_else(|| bad(cmd, "the target's frame is not invertible"))?;
-    if copy.bodies.is_empty() {
-        // At the origin: the first copied component's origin goes on the target's origin, the
-        // others keeping where they are from it.
-        let into_target = if at_origin {
-            let first = copy.placed.first().map(|(_, _, world)| *world).unwrap_or(solidcraft_doc::IDENTITY);
-            solidcraft_doc::mat_inverse(&first).ok_or_else(|| bad(cmd, "the copied component's frame is not invertible"))?
-        } else {
-            into_target
-        };
-        return paste_components(s, &copy, to, path, into_target, p);
+    // At the origin: the first copied component's origin goes on the target's origin, the others
+    // keeping where they are from it. Bodies have no origin to put there, so components that come
+    // with some stay in their place beside them.
+    let place = if at_origin && copy.bodies.is_empty() {
+        let first = copy.placed.first().map(|(_, _, world)| *world).unwrap_or(solidcraft_doc::IDENTITY);
+        solidcraft_doc::mat_inverse(&first).ok_or_else(|| bad(cmd, "the copied component's frame is not invertible"))?
+    } else {
+        into_target
+    };
+    let mut reply = json!({"component": to});
+    let mut made: Vec<crate::Sel> = Vec::new();
+    let mut computed: Option<Session> = None;
+    if !copy.bodies.is_empty() {
+        let (next, names, feature) = with_bodies(s, &copy, to, into_target)?;
+        made.extend(names.iter().map(|name| crate::Sel::Body { name: name.clone() }));
+        reply["bodies"] = json!(names);
+        reply["feature"] = json!(feature);
+        computed = Some(next);
     }
+    if !copy.placed.is_empty() {
+        let (next, paths, notices) = with_components(computed.as_ref().unwrap_or(s), &copy, to, &path, place, p)?;
+        made.extend(paths.iter().map(|path| crate::Sel::Occurrence { path: path.clone() }));
+        reply["paths"] = json!(paths);
+        // What could not come across is said, not dropped.
+        if !notices.is_empty() {
+            reply["notices"] = json!(notices);
+        }
+        computed = Some(next);
+    }
+    let Some(mut scratch) = computed else { return Err(bad(cmd, "nothing was copied in another design")) };
+    scratch.selection = made;
+    s.accept_computed(scratch)?;
+    Ok(reply)
+}
+
+/// `s` with the bodies copied in another design in `to`, as one Import feature; the names they got
+/// and the feature's.
+fn with_bodies(s: &Session, copy: &crate::ForeignCopy, to: u64, into_target: solidcraft_doc::Mat) -> Result<(Session, Vec<String>, String)> {
+    let cmd = "component.paste_from_design";
     // Each body at its world coordinates in its design, in the target's frame, named as in its
     // component (a body seen in another placement without that placement) where that name is
     // free here, else numbered.
@@ -116,25 +145,23 @@ pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
             scratch.doc_mut().appearances.bodies.insert(new.clone(), look.clone());
         }
     }
-    crate::cmd::component_clone::bring_materials(&mut scratch, &copy.doc, &assigned)?;
+    crate::cmd::component_clone::bring_materials(&mut scratch, &copy.doc, &assigned, &[])?;
     // `copied_body_properties` kept the built-in ones the copied bodies are made of, and no other.
     crate::cmd::component_clone::bring_built_in_contacts(&mut scratch, &copy.doc, &copy.names);
-    scratch.selection = names.iter().map(|name| crate::Sel::Body { name: name.clone() }).collect();
-    s.accept_computed(scratch)?;
-    Ok(json!({"bodies": names, "feature": feature, "component": to}))
+    Ok((scratch, names, feature))
 }
 
-/// Independent copies of the components copied in another design, each with what it holds, in
-/// `to` (placed by `path`; `into_target` takes their world placements in the copied design to
-/// placements in `to`); one step to undo. They are selected.
-fn paste_components(
-    s: &mut Session,
+/// `s` with independent copies of the components copied in another design, each with what it
+/// holds, in `to` (placed by `path`; `into_target` takes their world placements in the copied
+/// design to placements in `to`); the copies' paths, and what could not come across.
+fn with_components(
+    s: &Session,
     copy: &crate::ForeignCopy,
     to: u64,
-    path: Vec<u64>,
+    path: &[u64],
     into_target: solidcraft_doc::Mat,
     p: &Value,
-) -> Result<Value> {
+) -> Result<(Session, Vec<Vec<u64>>, Vec<String>)> {
     let origin = crate::cmd::component_clone::Source::copied(copy);
     let mut computed: Option<Session> = None;
     let mut made = Vec::new();
@@ -146,19 +173,13 @@ fn paste_components(
             return Err(bad("component.paste_from_design", "copy transform exceeds supported numeric range"));
         }
         let target = computed.as_ref().unwrap_or(s);
-        let (next, out) = crate::cmd::component_clone::build(target, &origin, *component, source_occurrence, transform, to, Some(path.clone()), p)?;
+        let (next, out) = crate::cmd::component_clone::build(target, &origin, *component, source_occurrence, transform, to, Some(path.to_vec()), p)?;
         notices.extend(out.get("notices").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
         if let Some(id) = out.get("occurrence").and_then(Value::as_u64) {
             made.push(path.iter().copied().chain([id]).collect::<Vec<u64>>());
         }
         computed = Some(next);
     }
-    let Some(mut scratch) = computed else { return Err(bad("component.paste_from_design", "the copied components are gone")) };
-    scratch.selection = made.iter().map(|path| crate::Sel::Occurrence { path: path.clone() }).collect();
-    s.accept_computed(scratch)?;
-    // What could not come across is said, not dropped.
-    if notices.is_empty() {
-        return Ok(json!({"paths": made, "component": to}));
-    }
-    Ok(json!({"paths": made, "component": to, "notices": notices}))
+    let scratch = computed.ok_or_else(|| bad("component.paste_from_design", "the copied components are gone"))?;
+    Ok((scratch, made, notices))
 }

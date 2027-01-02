@@ -43,6 +43,9 @@ macro_rules! unpaged_preferences {
             /// The local appearance library the Appearance panel loads whenever it opens (#20361); empty:
             /// none, the panel opens with no library, as it always has. Set by the panel's own checkbox.
             appearance_library: String = String::new();
+            /// Whether Move/Copy and the Capture Position question add a Capture Position entry to the
+            /// timeline (#42112). Default true, as before; Move/Copy's Add to Timeline remembers the last choice.
+            capture_in_timeline: bool = true;
             /// The programs the user added to the slicer list, newest first.
             custom_slicers: Vec<String> = Vec::new();
             /// Imported theme files (`theme_files`), kept here so they also work in the browser.
@@ -112,6 +115,9 @@ macro_rules! unpaged_preferences {
             /// Preferences page shows or resets it. Off (the default): a new Hole opens with the usual
             /// defaults (or the session's, with `remember_dialog_values`).
             hole_remember: bool = false;
+            /// Company joint rule sets, offered by the Joint Plate dialog of every design in this profile
+            /// (#21885). No page reset discards this user-authored library.
+            joint_rule_sets: crate::joint_rule_sets::Library = crate::joint_rule_sets::Library::default();
             /// The material library entries the user starred, by qualified id (`<library id>/<entry id>`),
             /// across every library (`library.entry.favorite`). A starred appearance entry is in
             /// `render_library_favorites`, by its look. Per user, never the design; no page reset
@@ -201,6 +207,14 @@ macro_rules! unpaged_preferences {
             /// Save as mesh: whether the last file had its parts laid out side by side (#36380). A choice of that
             /// window, kept for its next opening; no Preferences page shows it.
             save_mesh_side_by_side: bool = false;
+            /// Save as mesh and the Send windows: the clearance last typed for threads modeled in the
+            /// file (#24613), as typed. No Preferences page shows or resets it.
+            save_mesh_thread_clearance: String = String::new();
+            /// Save as mesh and the Send windows: a design's cosmetic threads are modeled in the file
+            /// (#24613). Set in those windows, which show it for a design that has such threads, and
+            /// kept for the next one; no Preferences page shows or resets it. Off (the default): the
+            /// file shows them as the design does.
+            save_mesh_threads: bool = false;
             /// Save as mesh: the Custom quality's last tolerance, in mm (#11654).
             save_mesh_tolerance: f64 = crate::dialogs_save_mesh::START_TOLERANCE;
             /// Send to App: the last app used (an app target's id).
@@ -242,6 +256,10 @@ macro_rules! unpaged_preferences {
             /// Palette and kept for the next sketch; no Preferences page shows or resets it. Off (the
             /// default): picks are as they always were.
             sketch_picks_inside_only: bool = false;
+            /// The step, in millimetres, a sketch's points snap to instead of the drawn grid, whatever the
+            /// zoom (#2604). Set in the Sketch Palette under More and kept for the next sketch; no
+            /// Preferences page shows or resets it. Zero (the default): the step follows the drawn grid.
+            sketch_snap_step_mm: f64 = 0.0;
             /// While drawing, a sketch point snaps to a shown point-cloud sample near the cursor, projected
             /// straight onto the sketch plane (#14352). A drawing mode, set in the Sketch Palette beside
             /// Snap while a sketch is open and kept for the next sketch; no Preferences page shows or
@@ -331,6 +349,17 @@ macro_rules! unpaged_preferences {
             view_dxf_zero: String = "target".into();
             /// Named, app-wide arrangements of design windows.
             view_window_setups: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+            /// The metal last picked or typed for a new weld-on part, saved at OK; empty: none yet, each kind opens with its
+            /// own default, as does a kind that does not come in it. No Preferences page shows or resets it.
+            weld_part_material: String = String::new();
+            /// For a metal typed by name, the listed one it takes its density and look from.
+            weld_part_material_like: String = String::new();
+            /// The last new weld-on part was placed without its weld symbol, so the next one is too. Set by the box in its
+            /// panel, saved at OK; no Preferences page shows or resets it. Off (the default): each weld has its symbol.
+            weld_part_no_symbol: bool = false;
+            /// Personal weld presets, shared by every design in this profile.
+            /// No page reset discards this user-authored library.
+            weld_presets: crate::dialogs_weld::presets::Library = crate::dialogs_weld::presets::Library::default();
         }
     };
 }

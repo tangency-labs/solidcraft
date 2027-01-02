@@ -16,6 +16,31 @@ pub struct FileStat {
     pub stamp: Option<(std::time::SystemTime, u64)>,
 }
 
+/// What tells one content of a regular file from another without reading it ([`version`]): its
+/// size and modification time, and what else the system keeps that a rewrite changes. On Unix
+/// that includes its device, inode and change time, which nothing sets back; on Windows the
+/// creation time is recorded too, though NTFS tunnels creation times when a file is replaced
+/// under the same name within 15 s (as `safe_write::write_atomic` does), so in practice the key
+/// on Windows comes down to `(size, modified)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileVersion {
+    size: u64,
+    modified: std::time::SystemTime,
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileVersion {
+    /// The file's size in bytes.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// When the file was last written.
+    pub fn modified(&self) -> std::time::SystemTime {
+        self.modified
+    }
+}
+
 /// Kind of entry returned by [`list_dir`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DirEntryKind {
@@ -125,6 +150,31 @@ mod imp {
         touched();
         let meta = std::fs::metadata(path)?;
         Ok(FileStat { is_file: meta.is_file(), stamp: meta.modified().ok().map(|m| (m, meta.len())) })
+    }
+    /// The [`FileVersion`] of the regular file at `path`: `None` when the scope refuses it, it is
+    /// not a regular file or the system keeps no modification time. Nothing is opened.
+    pub fn version(path: &str) -> Option<FileVersion> {
+        check(path).ok()?;
+        touched();
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(FileVersion { size: meta.len(), modified: meta.modified().ok()?, identity: identity(&meta) })
+    }
+    #[cfg(unix)]
+    fn identity(meta: &std::fs::Metadata) -> (u64, u64, i64, i64) {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+    }
+    #[cfg(windows)]
+    fn identity(meta: &std::fs::Metadata) -> (u64, u64, i64, i64) {
+        use std::os::windows::fs::MetadataExt;
+        (meta.creation_time(), 0, 0, 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    fn identity(_meta: &std::fs::Metadata) -> (u64, u64, i64, i64) {
+        (0, 0, 0, 0)
     }
     pub fn exists(path: &str) -> bool {
         check(path).is_ok() && {
@@ -355,6 +405,10 @@ mod imp {
     /// Single presence lookup in browser storage (every entry is a regular file with no mtime).
     pub fn stat(path: &str) -> Result<FileStat> {
         FILES.with(|f| f.borrow().contains_key(path)).then_some(FileStat { is_file: true, stamp: None }).ok_or_else(|| missing(path))
+    }
+    /// Browser storage keeps no modification times.
+    pub fn version(_path: &str) -> Option<FileVersion> {
+        None
     }
     pub fn exists(path: &str) -> bool {
         FILES.with(|f| f.borrow().contains_key(path))
@@ -1480,6 +1534,12 @@ pub fn name_key(name: &str) -> String {
     name.to_lowercase().nfc().collect()
 }
 
+/// Whether `c` is a mark that Unicode orders and composes with the letter before it (its canonical
+/// combining class is not zero), so [`name_key`] spells it only together with that letter.
+pub fn is_combining_mark(c: char) -> bool {
+    unicode_normalization::char::canonical_combining_class(c) != 0
+}
+
 /// Where a path would lead other than to a file on this computer, judged from its text by Windows
 /// rules on every platform (a design made on one system is opened on another).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1775,6 +1835,7 @@ pub fn install_checks() {
     #[cfg(target_arch = "wasm32")]
     solidcraft_doc::sketch::set_font_file_reader(read_font_file);
     solidcraft_doc::worker_scope::set_carrier(carry_to_worker);
+    solidcraft_doc::worker_scope::set_later_carrier(carry_on);
 }
 
 /// A font file kept here, at most `max` bytes (#35442). Only the browser reads fonts this way:
@@ -1792,6 +1853,14 @@ fn carry_to_worker() -> solidcraft_doc::worker_scope::Carried {
     let hosts = current_allowed_hosts();
     let refusals = refusal_count();
     Arc::new(move |f: &mut dyn FnMut()| counting_into(&refusals, || scoped(scope.clone(), || allowing_hosts(&hosts, &mut *f))))
+}
+
+/// This thread's scope alone, for work that goes on beside it and may outlast the action that
+/// started it: the servers allowed for that action are not allowed there, and a path refused there
+/// is not counted here, where another plugin may run by then ([`refused_paths`]).
+fn carry_on() -> solidcraft_doc::worker_scope::Carried {
+    let scope = current_scope();
+    Arc::new(move |f: &mut dyn FnMut()| counting_into(&Arc::default(), || scoped(scope.clone(), &mut *f)))
 }
 
 /// File system calls made on this thread through this module (tests: a refused path made none).
@@ -1933,7 +2002,7 @@ pub fn same_file(a: &str, b: &str) -> bool {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let reachable = |p: &str, other: &str| design_path_refusal(p, Some(other)).is_none() && !leaves_the_scope_by_a_share(p);
+        let reachable = |p: &str, other: &str| design_path_refusal(p, Some(other)).is_none() && !leaves_the_scope_by_a_share(std::path::Path::new(p));
         if reachable(a, b)
             && reachable(b, a)
             && let (Ok(a), Ok(b)) = (canonicalize(a).map(system_spelling), canonicalize(b).map(system_spelling))
@@ -1949,8 +2018,8 @@ pub fn same_file(a: &str, b: &str) -> bool {
 /// agent reads or writes, and a file is compared with the open design wherever that is and however
 /// it is spelled, by a short name too. `false` without a scope, and off Windows.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn leaves_the_scope_by_a_share(path: &str) -> bool {
-    let refused = |scope: &PathScope| link_refusal(std::path::Path::new(path), |place| scope.place_refusal(place)).is_some();
+pub fn leaves_the_scope_by_a_share(path: &std::path::Path) -> bool {
+    let refused = |scope: &PathScope| link_refusal(path, |place| scope.place_refusal(place)).is_some();
     cfg!(windows) && SCOPE.with(|s| s.borrow().as_ref().is_some_and(refused))
 }
 
@@ -1971,14 +2040,18 @@ pub fn temp_dir() -> std::path::PathBuf {
     long_names(&std::env::temp_dir())
 }
 
-/// The system's temporary folder holding `path`, when an agent's [`PathScope`] is active on this
-/// thread and `path` (an existing file, or one whose folder exists) lies inside that folder. An
-/// agent's design saved there is at risk: the system may empty the folder (Windows' Storage
-/// Sense and Disk Cleanup delete old files in it), and the MCP server's own folder in it
-/// (`solidcraft-mcp-<pid>-<n>`) is a new one each session, so a later session cannot reach it.
-/// `None` without a scope: the user's own saves and the CLI are not judged.
+/// [`path_in_temp_dir`] when an agent's [`PathScope`] is active on this thread. `None` without a
+/// scope: the user's own saves and the CLI are not judged, and the MCP server judges those of an
+/// agent without a limit.
 pub fn agent_path_in_temp_dir(path: &str) -> Option<std::path::PathBuf> {
-    if cfg!(target_arch = "wasm32") || !SCOPE.with(|s| s.borrow().is_some()) {
+    if SCOPE.with(|s| s.borrow().is_some()) { path_in_temp_dir(path) } else { None }
+}
+
+/// The system's temporary folder, when `path` (an existing file, or one whose folder exists) lies
+/// inside it. A design an agent saved there is at risk: the system may empty the folder (Windows'
+/// Storage Sense and Disk Cleanup delete old files in it).
+pub fn path_in_temp_dir(path: &str) -> Option<std::path::PathBuf> {
+    if cfg!(target_arch = "wasm32") {
         return None;
     }
     let temp = canonical(&temp_dir()).filter(|t| t.parent().is_some())?;
@@ -2335,6 +2408,30 @@ mod tests {
             });
             assert_eq!(super::refused_paths(), before + 2);
         });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Work that goes on beside the action that started it keeps its folders, not the servers
+    /// allowed for it, and what is refused there does not count for the thread that started it.
+    #[test]
+    fn work_that_goes_on_keeps_the_folders_alone() {
+        let dir = super::temp_dir().join(format!("solidcraft-vfs-goes-on-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = super::temp_dir().join("solidcraft-vfs-goes-on-outside.txt").to_string_lossy().into_owned();
+        let before = super::refused_paths();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hosts = ["server".to_string()];
+        let work = super::scoped(Some(super::PathScope::new([dir.clone()])), || {
+            super::allowing_hosts(&hosts, || {
+                solidcraft_doc::worker_scope::carrying(move || {
+                    let _ = tx.send((super::check(&outside).is_err(), super::current_allowed_hosts()));
+                })
+            })
+        });
+        assert!(super::current_scope().is_none(), "started after the action ended");
+        std::thread::spawn(work).join().unwrap();
+        assert_eq!(rx.recv().unwrap(), (true, Vec::new()));
+        assert_eq!(super::refused_paths(), before);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

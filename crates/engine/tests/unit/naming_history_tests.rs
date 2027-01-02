@@ -1403,6 +1403,37 @@ fn a_solid_sweep_names_its_end_after_the_body_it_carries_and_keeps_its_steps() {
     assert!(has_volume(&s, "Swept", want), "{}, want {want}", volume_of(&s, "Swept"));
 }
 
+/// A Tab Slot names the end of each tab after the face of the slot plate it is level with. An Offset Face
+/// of 2 mm on the first of three tabs stays on a tab's end when there are four: each is 18 mm wide (three
+/// times the wall's 6 mm), so the wall gains 18 x 6 x 2 = 216 mm³ over one without that step.
+#[test]
+fn a_tab_slot_names_a_tabs_end_after_the_plate_it_goes_through_and_keeps_its_steps() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 160, "width": 100, "height": 6, "body_name": "Bottom", "name": "Bottom"}));
+    let wall = json!({"corner": [20, 30, 6], "length": 120, "width": 6, "height": 60, "operation": "new", "body_name": "Wall", "name": "Wall"});
+    run(&mut s, "solid.box", wall);
+    run(&mut s, "solid.tab_slot", json!({"tab_plates": ["Wall"], "slot_plates": ["Bottom"], "count": 3, "name": "Joints"}));
+    let bottom = id(&s, "Bottom");
+    let faces = run(&mut s, "model.faces", json!({"body": "Wall"}));
+    let mut ends: Vec<(f64, String)> = faces["faces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["centroid"][2].as_f64().unwrap().abs() < 1e-9)
+        .map(|f| (f["centroid"][0].as_f64().unwrap(), f["name"].as_str().unwrap().to_string()))
+        .collect();
+    ends.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(ends.iter().map(|(_, name)| name.clone()).collect::<Vec<_>>(), [1, 2, 3].map(|k| format!("F{bottom}:-z#{k}")));
+
+    run(&mut s, "solid.offset_face", json!({"faces": [[ends[0].0, 33, 0]], "body": "Wall", "distance": 2, "name": "Push"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Joints", "set": {"count": "4"}}));
+    assert_eq!(error(&s, "Push"), None);
+    let pushed = volume_of(&s, "Wall");
+    run(&mut s, "timeline.suppress", json!({"feature": "Push", "suppressed": true}));
+    let want = volume_of(&s, "Wall") + 216.0;
+    assert!((pushed - want).abs() < 1e-3, "{pushed}, want {want}");
+}
+
 /// The same where several surface bodies cut in one split: each face is named after the one that cut it,
 /// and a step on each stays there.
 #[test]
@@ -5658,50 +5689,368 @@ fn wire_box(length: f64) -> ([[f64; 3]; 8], [(usize, usize); 12]) {
     (corners, [(0, 1), (0, 3), (0, 4), (1, 2), (1, 5), (2, 3), (2, 6), (3, 7), (4, 5), (4, 7), (5, 6), (6, 7)])
 }
 
-/// #45098: the faces of a stitched Patch are told apart only by numbers, which go with the sketch's
-/// lines. The sketch of a square box turned a quarter turn in its own place takes them along: the
-/// box is as large as before, the fillet stays at its pick, and its name finds the turned edge. It
-/// says so. The same turn of an oblong box changes the part's size; the fillet goes by its name with
-/// the turned edge, and has nothing to say.
+/// #45098: the faces of a stitched Patch of an older release are told apart only by numbers, which go
+/// with the sketch's lines. The sketch of a square box turned a quarter turn in its own place takes
+/// them along: the box is as large as before, the fillet stays at its pick, and its name finds the
+/// turned edge. It says so. The same turn of an oblong box changes the part's size; the fillet goes by
+/// its name with the turned edge, and has nothing to say.
 #[test]
 fn a_fillet_on_a_stitched_patch_says_that_its_name_turned_away() {
     for (length, says) in [(40.0, true), (60.0, false)] {
-        let (corners, edges) = wire_box(length);
-        let mut s = crate::session();
-        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wires"}));
-        run(&mut s, "sketch.options", json!({"sketch": "Wires", "sketch_3d": true}));
-        for (a, b) in edges {
-            run(&mut s, "sketch.line3d", json!({"points": [corners[a], corners[b]]}));
-        }
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "surface.patch", json!({"sketch": "Wires", "profiles_3d": [0, 1, 2, 3, 4, 5], "body_name": "Facet"}));
-        let facets: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
-        assert_eq!(facets.len(), 6);
-        run(&mut s, "surface.stitch", json!({"bodies": facets}));
-        run(&mut s, "solid.fillet", json!({"edges": [[length / 2.0, 0, 0]], "radius": 2, "name": "Round"}));
-        assert_eq!((error(&s, "Round"), warning(&s, "Round")), (None, None), "{length}");
+        let mut b = line_box(length, true);
+        b.place(|c| [length / 2.0 - (c[1] - 20.0), 20.0 + (c[0] - length / 2.0), c[2]]);
+        assert_eq!(error(&b.s, "Round"), None, "{length}");
+        let warned = warning(&b.s, "Round");
+        assert_eq!(warned.as_deref().unwrap_or_default().contains(NAME_FINDS_ANOTHER_EDGE), says, "{length}: {warned:?}");
+    }
+}
 
-        let wires: Vec<Value> = {
-            let doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
-            let sketch = doc["features"].as_array().unwrap().iter().find(|f| f["name"] == "Wires").unwrap()["sketch"].clone();
-            sketch["wires"].as_array().unwrap().iter().map(|w| w["id"].clone()).collect()
-        };
+/// A box of 3D lines, one Patch of its six loops, stitched, with a fillet on the front bottom edge.
+/// The Patch saves what its faces are named after, unless it is one of an `old` release.
+struct LineBox {
+    s: Session,
+    corners: [[f64; 3]; 8],
+    edges: [(usize, usize); 12],
+}
+
+fn wires_sketch(s: &mut Session, name: &str, lines: &[Value]) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": name}));
+    run(s, "sketch.options", json!({"sketch": name, "sketch_3d": true}));
+    for points in lines {
+        run(s, "sketch.line3d", json!({"points": points}));
+    }
+}
+
+fn line_box(length: f64, old: bool) -> LineBox {
+    let (corners, edges) = wire_box(length);
+    let mut s = crate::session();
+    let lines: Vec<Value> = edges.iter().map(|&(a, b)| json!([corners[a], corners[b]])).collect();
+    wires_sketch(&mut s, "Wires", &lines);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "Wires", "profiles_3d": [0, 1, 2, 3, 4, 5], "body_name": "Facet", "name": "Facets"}));
+    if old {
+        let mut doc = saved(&s);
+        assert!(step_of(&mut doc, "Facets").as_object_mut().unwrap().remove("facets").is_some());
+        s = opened(&doc);
+    }
+    let facets: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    run(&mut s, "surface.stitch", json!({"bodies": facets, "name": "Sewn"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[length / 2.0, 0, 0]], "radius": 2, "name": "Round"}));
+    assert_eq!((error(&s, "Round"), warning(&s, "Round")), (None, None));
+    LineBox { s, corners, edges }
+}
+
+fn saved(s: &Session) -> Value {
+    serde_json::from_str(&s.doc.to_json()).unwrap()
+}
+
+fn opened(doc: &Value) -> Session {
+    crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap())
+}
+
+fn step_of<'a>(doc: &'a mut Value, name: &str) -> &'a mut Value {
+    doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == name).unwrap()
+}
+
+/// What the faces of the Patch `Facets` are named after, as saved.
+fn facets_of(s: &Session) -> Value {
+    step_of(&mut saved(s), "Facets")["facets"].clone()
+}
+
+/// Where the fillet is: the centroid of its one face.
+fn round_at(s: &mut Session) -> [f64; 3] {
+    let body = s.model.state().bodies[0].name.clone();
+    let faces = run(s, "model.faces", json!({"body": body}))["faces"].as_array().cloned().unwrap();
+    let rounds: Vec<&Value> = faces.iter().filter(|f| f["name"].as_str().unwrap().contains("blend(")).collect();
+    assert_eq!(rounds.len(), 1, "{faces:?}");
+    [0, 1, 2].map(|k| rounds[0]["centroid"][k].as_f64().unwrap())
+}
+
+fn near(a: [f64; 3], b: [f64; 3]) -> bool {
+    (0..3).all(|k| (a[k] - b[k]).abs() < 1.5)
+}
+
+fn face_names_of(s: &mut Session, body: usize) -> Vec<String> {
+    let body = s.model.state().bodies[body].name.clone();
+    let faces = run(s, "model.faces", json!({"body": body}))["faces"].as_array().cloned().unwrap();
+    let mut names: Vec<String> = faces.iter().map(|f| f["name"].as_str().unwrap().to_string()).collect();
+    names.sort();
+    names
+}
+
+fn redefine_facets(s: &mut Session, picks: Value) {
+    let params = json!({"sketch": "Wires", "profiles_3d": picks});
+    run(s, "timeline.redefine", json!({"feature": "Facets", "command": "surface.patch", "params": params}));
+}
+
+impl LineBox {
+    /// Moves every corner of the box to where `at` puts it.
+    fn place(&mut self, at: impl Fn([f64; 3]) -> [f64; 3]) {
+        let wires = step_of(&mut saved(&self.s), "Wires")["sketch"]["wires"].as_array().unwrap().clone();
         assert_eq!(wires.len(), 12);
-        let turned = |c: [f64; 3]| [length / 2.0 - (c[1] - 20.0), 20.0 + (c[0] - length / 2.0), c[2]];
-        run(&mut s, "sketch.edit", json!({"sketch": "Wires"}));
+        run(&mut self.s, "sketch.edit", json!({"sketch": "Wires"}));
         // First out of the way, so that no end moves onto another line's.
         for away in [300.0, 0.0] {
-            for (wire, (a, b)) in wires.iter().zip(edges) {
+            for (wire, (a, b)) in wires.iter().zip(self.edges) {
                 for (index, corner) in [a, b].into_iter().enumerate() {
-                    let to = turned(corners[corner]).map(|v| v + away);
-                    run(&mut s, "sketch.move3d", json!({"wire": wire, "index": index, "to": to}));
+                    let to = at(self.corners[corner]).map(|v| v + away);
+                    run(&mut self.s, "sketch.move3d", json!({"wire": wire["id"], "index": index, "to": to}));
                 }
             }
         }
-        run(&mut s, "sketch.finish", json!({}));
-        assert_eq!(error(&s, "Round"), None, "{length}");
-        assert_eq!(warning(&s, "Round").unwrap_or_default().contains(NAME_FINDS_ANOTHER_EDGE), says, "{length}: {:?}", warning(&s, "Round"));
+        run(&mut self.s, "sketch.finish", json!({}));
+        self.corners = self.corners.map(at);
     }
+}
+
+/// #45098: the box turned a quarter turn in its own place is as large as before. Its fillet goes with
+/// the line it was picked on at once, and stays with it at the next size change and when opened.
+#[test]
+fn a_fillet_on_stitched_patches_goes_with_its_line() {
+    let mut b = line_box(40.0, false);
+    assert!(near(round_at(&mut b.s), [20.0, 0.5, 0.5]));
+    b.place(|c| [40.0 - c[1], c[0], c[2]]);
+    assert!(near(round_at(&mut b.s), [39.5, 20.0, 0.5]));
+    assert_eq!((error(&b.s, "Round"), warning(&b.s, "Round")), (None, None));
+    b.place(|c| [c[0], c[1], if c[2] > 1.0 { c[2] + 3.0 } else { c[2] }]);
+    assert!(near(round_at(&mut b.s), [39.5, 20.0, 0.5]));
+    assert!(near(round_at(&mut opened(&saved(&b.s))), [39.5, 20.0, 0.5]));
+}
+
+/// A design of an older release opens and is saved again as it was, and its Patch stays one without
+/// such names also when it is edited.
+#[test]
+fn an_older_patch_is_saved_as_it_was() {
+    let mut b = line_box(60.0, true);
+    let before = saved(&b.s);
+    assert_eq!(saved(&opened(&before)), before);
+    assert!(face_names_of(&mut b.s, 0).iter().filter(|n| !n.contains("blend(")).all(|n| n.contains(":face:0")));
+    run(&mut b.s, "timeline.edit", json!({"feature": "Facets", "set": {"crown": 0.1}}));
+    assert!(facets_of(&b.s).is_null());
+    redefine_facets(&mut b.s, json!([0, 1, 2, 3, 4, 5]));
+    assert!(facets_of(&b.s).is_null());
+}
+
+/// The front bottom line is deleted and drawn again in two, and the Patch then edited with the same
+/// loops: each face keeps the name it had. With the numbers of an older Patch the fillet is lost.
+#[test]
+fn a_patch_edited_after_a_line_was_split_keeps_the_names_of_its_faces() {
+    for old in [false, true] {
+        for by_edit in [false, true] {
+            let mut b = line_box(60.0, old);
+            let before = facets_of(&b.s);
+            assert_eq!(before.is_null(), old);
+            run(&mut b.s, "sketch.edit", json!({"sketch": "Wires"}));
+            run(&mut b.s, "sketch.delete", json!({"sketch": "Wires", "entities": ["w1"]}));
+            for points in [[[0, 0, 0], [30, 0, 0]], [[30, 0, 0], [60, 0, 0]]] {
+                run(&mut b.s, "sketch.line3d", json!({"points": points}));
+            }
+            run(&mut b.s, "sketch.finish", json!({}));
+            if by_edit {
+                run(&mut b.s, "timeline.edit", json!({"feature": "Facets", "set": {"profiles_3d": [0, 1, 2, 3, 4, 5]}}));
+            } else {
+                redefine_facets(&mut b.s, json!([0, 1, 2, 3, 4, 5]));
+            }
+            let sorted = |v: &Value| {
+                let mut l: Vec<String> = v.as_array().into_iter().flatten().map(Value::to_string).collect();
+                l.sort();
+                l
+            };
+            assert_eq!(sorted(&facets_of(&b.s)), sorted(&before), "{old} {by_edit}");
+            let lost = error(&b.s, "Round").is_some_and(|e| e.contains("no longer exists as it was picked"));
+            assert_eq!(lost, old, "{old} {by_edit}: {:?}", error(&b.s, "Round"));
+        }
+    }
+}
+
+/// A saved name with curves that no face of the box is named after finds no edge: the fillet says so,
+/// though the pick lies on an edge of a box as large as before, and rounds nothing.
+#[test]
+fn a_fillet_on_a_patch_that_is_gone_says_so() {
+    let b = line_box(60.0, false);
+    let mut doc = saved(&b.s);
+    let name = step_of(&mut doc, "Round")["edge_names"][0].as_str().unwrap().to_string();
+    assert!(name.contains("loop:w1+w3+w5+w9"), "{name}");
+    step_of(&mut doc, "Round")["edge_names"] = json!([name.replace("w1+w3+w5+w9", "w1+w3+w5+w90")]);
+    let mut s = opened(&doc);
+    assert!(error(&s, "Round").is_some_and(|e| e.contains("no longer exists as it was picked")), "{:?}", error(&s, "Round"));
+    assert!(face_names_of(&mut s, 0).iter().all(|n| !n.contains("blend(")));
+}
+
+/// Two faces with the same curves around them (made so here) are told apart by a number, and a
+/// fillet whose name has the other's number says so.
+#[test]
+fn patches_with_the_same_curves_are_numbered_and_the_fillet_says_when_it_matters() {
+    let b = line_box(60.0, false);
+    let mut doc = saved(&b.s);
+    let edge = b.s.doc.find_feature("Round").unwrap().edge_names[0].clone();
+    // The front (w1 w3 w5 w9) and the back (w6 w7 w8 w12), both named after the front's.
+    let facets = step_of(&mut doc, "Facets")["facets"].as_array_mut().unwrap();
+    let front = json!(["w1", "w3", "w5", "w9"]);
+    assert!(facets.contains(&front), "{facets:?}");
+    let back = facets.iter().position(|f| *f == json!(["w12", "w6", "w7", "w8"])).expect("the back");
+    facets[back] = front;
+    let mut says = Vec::new();
+    for number in ["#1", "#2"] {
+        step_of(&mut doc, "Round")["edge_names"] = json!([edge.replace("w1+w3+w5+w9", &format!("w1+w3+w5+w9{number}"))]);
+        let mut twin = opened(&doc);
+        assert!(near(round_at(&mut twin), [30.0, 0.5, 0.5]));
+        says.push(warning(&twin, "Round").unwrap_or_default().contains(NAME_FINDS_ANOTHER_EDGE));
+    }
+    says.sort();
+    assert_eq!(says, [false, true]);
+}
+
+/// Four lines, two of which cross, bound two loops. A Patch of the first that is edited to be of the
+/// second doesn't hand the name of its face on.
+#[test]
+fn a_patch_moved_to_another_loop_gets_another_name() {
+    let mut s = crate::session();
+    wires_sketch(&mut s, "Wires", &[json!([[0, 0, 5], [40, 30, 5], [40, 0, 5], [0, 30, 5], [0, 0, 5]])]);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "Wires", "profiles_3d": [0], "name": "Facets"}));
+    let first = facets_of(&s);
+    redefine_facets(&mut s, json!([0]));
+    assert_eq!(facets_of(&s), first);
+    redefine_facets(&mut s, json!([1]));
+    assert_ne!(facets_of(&s), first);
+    assert_ne!(facets_of(&s), json!([[]]));
+}
+
+/// With the timeline rolled back before the sketch there are no loops to read. A Patch whose picks
+/// stay keeps its names, and one that would get others is refused; so no name goes to another face.
+#[test]
+fn a_patch_edited_before_its_sketch_is_there_keeps_its_names() {
+    let mut b = line_box(60.0, false);
+    let had = facets_of(&b.s);
+    run(&mut b.s, "timeline.roll_to", json!({"position": 0}));
+    run(&mut b.s, "timeline.edit", json!({"feature": "Facets", "set": {"crown": 0.1}}));
+    assert_eq!(facets_of(&b.s), had);
+    run(&mut b.s, "timeline.edit", json!({"feature": "Facets", "set": {"crown": 0, "profiles_3d": [0, 1, 2, 3, 4, 5]}}));
+    assert_eq!(facets_of(&b.s), had);
+    assert!(b.s.execute("timeline.edit", &json!({"feature": "Facets", "set": {"profiles_3d": [1, 2]}})).is_err());
+    assert_eq!(facets_of(&b.s), had);
+    run(&mut b.s, "timeline.rollback", json!({"position": "end"}));
+    assert_eq!((facets_of(&b.s), error(&b.s, "Round")), (had, None));
+    assert!(near(round_at(&mut b.s), [30.0, 0.5, 0.5]));
+}
+
+/// Another setting changed while a line of a picked loop is missing: the names stay, and once the
+/// line is back the fillet is where it was. The change is refused while the Patch is built, and
+/// taken with the timeline rolled back to before it.
+#[test]
+fn a_patch_edited_while_a_line_is_missing_keeps_its_names() {
+    for rolled_back in [false, true] {
+        let mut b = line_box(60.0, false);
+        let had = facets_of(&b.s);
+        if rolled_back {
+            run(&mut b.s, "timeline.roll_to", json!({"position": 1}));
+        }
+        run(&mut b.s, "sketch.edit", json!({"sketch": "Wires"}));
+        run(&mut b.s, "sketch.delete", json!({"sketch": "Wires", "entities": ["w12"]}));
+        run(&mut b.s, "sketch.finish", json!({}));
+        let edited = b.s.execute("timeline.edit", &json!({"feature": "Facets", "set": {"crown": 0.5}}));
+        assert_eq!((edited.is_ok(), facets_of(&b.s)), (rolled_back, had.clone()), "{:?}", edited.err());
+        run(&mut b.s, "sketch.edit", json!({"sketch": "Wires"}));
+        run(&mut b.s, "sketch.line3d", json!({"points": [[60, 40, 18], [0, 40, 18]]}));
+        run(&mut b.s, "sketch.finish", json!({}));
+        run(&mut b.s, "timeline.edit", json!({"feature": "Facets", "set": {"crown": 0}}));
+        if rolled_back {
+            run(&mut b.s, "timeline.rollback", json!({"position": "end"}));
+        }
+        assert_eq!((facets_of(&b.s), error(&b.s, "Round")), (had, None), "{rolled_back}");
+        assert!(near(round_at(&mut b.s), [30.0, 0.5, 0.5]), "{rolled_back}");
+    }
+}
+
+/// Two loops on three lines in a row. The rest of both is deleted and drawn once, so both find the
+/// one loop there is: a Patch of that one gets neither's name.
+#[test]
+fn a_loop_that_two_picks_find_gets_neither_name() {
+    let mut s = crate::session();
+    let mut lines: Vec<Value> = (0..3).map(|k| json!([[20 * k, 0, 0], [20 * k + 20, 0, 0]])).collect();
+    for top in [[30, 30, 0], [30, 0, 30]] {
+        lines.push(json!([[0, 0, 0], top]));
+        lines.push(json!([top, [60, 0, 0]]));
+    }
+    wires_sketch(&mut s, "Wires", &lines);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "Wires", "profiles_3d": [0, 1], "name": "Facets"}));
+    let had = facets_of(&s);
+    run(&mut s, "sketch.edit", json!({"sketch": "Wires"}));
+    run(&mut s, "sketch.delete", json!({"sketch": "Wires", "entities": ["w4", "w5", "w6", "w7"]}));
+    run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [30, 20, 20]]}));
+    run(&mut s, "sketch.line3d", json!({"points": [[30, 20, 20], [60, 0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(s.model.state().bodies.len(), 2, "both find the one there is");
+    redefine_facets(&mut s, json!([0]));
+    let now = facets_of(&s);
+    assert_eq!(now.as_array().unwrap().len(), 1);
+    assert!(now[0] != had[0] && now[0] != had[1] && now[0] != json!([]), "{had} then {now}");
+}
+
+/// Half a box from one sketch and half from another whose lines have the same ids, in one Stitch: the
+/// Patch's number keeps the names apart. Copied and pasted, both boxes have their names.
+#[test]
+fn patches_of_two_sketches_with_the_same_ids_have_names_of_their_own() {
+    let (corners, edges) = wire_box(60.0);
+    let mut s = crate::session();
+    for (sketch, turn) in [("A", false), ("B", true)] {
+        let at = |c: usize| {
+            let c = corners[c];
+            if turn { json!([60.0 - c[0], 40.0 - c[1], 18.0 - c[2]]) } else { json!(c) }
+        };
+        let lines: Vec<Value> = edges.iter().map(|&(p, q)| json!([at(p), at(q)])).collect();
+        wires_sketch(&mut s, sketch, &lines);
+        let loops = run(&mut s, "sketch.inspect", json!({"sketch": sketch}))["profiles_3d"].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        // The three faces at the first corner, each with two of its three lines.
+        let at_corner =
+            |k: &usize| loops[*k]["curves"].as_array().unwrap().iter().filter(|c| ["w1", "w2", "w3"].contains(&c.as_str().unwrap())).count() == 2;
+        let picks: Vec<usize> = (0..6).filter(at_corner).collect();
+        assert_eq!(picks.len(), 3);
+        run(&mut s, "surface.patch", json!({"sketch": sketch, "profiles_3d": picks, "name": format!("Facets{sketch}")}));
+    }
+    let bodies: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(bodies.len(), 6);
+    run(&mut s, "surface.stitch", json!({"bodies": bodies, "name": "Sewn"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[30, 0, 0]], "radius": 2, "name": "Round"}));
+    let first = face_names_of(&mut s, 0);
+    assert_eq!((first.len(), first.iter().filter(|n| n.contains('#')).count()), (7, 0), "{first:?}");
+    assert!(near(round_at(&mut s), [30.0, 0.5, 0.5]));
+    let all: Vec<String> = s.doc.features.iter().map(|f| f.name.clone()).collect();
+    run(&mut s, "timeline.copy", json!({"features": all}));
+    run(&mut s, "timeline.paste", json!({"translate": [300, 0, 0]}));
+    assert_eq!(s.model.state().bodies.len(), 2);
+    let copy = face_names_of(&mut s, 1);
+    assert_eq!((copy.len(), copy.iter().filter(|n| n.contains('#')).count()), (7, 0), "{copy:?}");
+    assert!(copy.iter().all(|n| !first.contains(n)), "{copy:?}");
+    assert_eq!(s.doc.features.iter().filter_map(|f| error(&s, &f.name)).collect::<Vec<_>>(), Vec::<String>::new());
+}
+
+/// A loop that lies in no plane keeps the name of its face when the Patch is edited. With one of its
+/// lines drawn again it is another loop, picked anew, and has another name.
+#[test]
+fn a_patch_on_a_loop_in_no_plane_keeps_its_name() {
+    let mut s = crate::session();
+    let corners = [[0, 0, 0], [40, 0, 8], [40, 40, 0], [0, 40, 8]];
+    let lines: Vec<Value> = (0..4).map(|k| json!([corners[k], corners[(k + 1) % 4]])).collect();
+    wires_sketch(&mut s, "Wires", &lines);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "Wires", "profiles_3d": [0], "name": "Facets"}));
+    let had = facets_of(&s);
+    assert_eq!(had, json!([["w1", "w2", "w3", "w4"]]));
+    let name = face_names_of(&mut s, 0);
+    run(&mut s, "timeline.edit", json!({"feature": "Facets", "set": {"crown": 0.3}}));
+    redefine_facets(&mut s, json!([0]));
+    assert_eq!((facets_of(&s), face_names_of(&mut s, 0)), (had.clone(), name));
+    run(&mut s, "sketch.edit", json!({"sketch": "Wires"}));
+    run(&mut s, "sketch.delete", json!({"sketch": "Wires", "entities": ["w1"]}));
+    run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [40, 0, 8]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    redefine_facets(&mut s, json!([0]));
+    assert_eq!(error(&s, "Facets"), None);
+    assert!(facets_of(&s) != had && facets_of(&s) != json!([[]]), "{}", facets_of(&s));
 }
 
 /// A saved name of a whole face finds the pieces it was split into since, on a copy as on the body it

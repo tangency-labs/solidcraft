@@ -271,6 +271,44 @@ fn near(got: f64, want: f64, tol: f64) -> bool {
     (got - want).abs() <= tol * want.abs().max(1e-3)
 }
 
+/// An exploded view is display only. A level arm of 100 mm with a 10 mm cube welded on its end, held
+/// at the hinge: the torque that holds it and the moment in the weld stay what gravity gives with
+/// the cube's centre 105 mm out, also while a view shows the cube 200 mm farther.
+#[test]
+fn an_exploded_view_shown_changes_no_load() {
+    let mut s = Session::default();
+    frame(&mut s);
+    part(&mut s, "Arm", false, [100.0, 10.0, 10.0], [0.0, -5.0, -5.0]);
+    part(&mut s, "Weight", false, [10.0, 10.0, 10.0], [100.0, -5.0, -5.0]);
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "name": "Hinge", "flip": true,
+               "a": {"occurrence": "Frame", "point": [0, 0, 0], "z": [0, 1, 0]},
+               "b": {"occurrence": "Arm", "point": [0, 0, 0], "z": [0, 1, 0]}}),
+    );
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "name": "Weld", "a": "Arm", "b": "Weight"}));
+    // kg · mm/s² · mm is 1e-6 N·m. The weld's frame is at the weight's origin, over the hinge.
+    let weld = mass_of(&mut s, "Weight") * G * 105.0 * 1e-6;
+    let held = mass_of(&mut s, "Arm") * G * 50.0 * 1e-6 + weld;
+    run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": "Weight", "translate": [200, 0, 0]}]}));
+
+    let simulation = json!({"duration": 0.01, "output_interval": 0.005,
+                            "drives": [{"joint": "Hinge", "profile": {"type": "constant", "value": 0}}]});
+    for shown in [false, true] {
+        if shown {
+            run(&mut s, "explode.show", json!({"view": "Apart"}));
+        }
+        assert_eq!(s.shown_apart(), shown);
+        let r = run(&mut s, "motion.simulate", simulation.clone());
+        let effort = num(&r["samples"][0]["drives"][0]["effort"]).abs();
+        assert!(near(effort, held, 1e-6), "view shown: {shown}, {effort} N·m against {held}");
+        let r = run(&mut s, "motion.load_case", json!({"occurrence": "Arm", "simulation": simulation}));
+        let moment = triple(&interface(&r, "Weld")["peaks"]["max_moment"]["moment"])[1].abs();
+        assert!(near(moment, weld, 1e-6), "view shown: {shown}, {moment} N·m against {weld}");
+    }
+}
+
 #[test]
 fn a_hanging_mass_has_a_cut_equal_to_its_weight() {
     let mut s = Session::default();

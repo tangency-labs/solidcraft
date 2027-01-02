@@ -46,7 +46,7 @@ fn until_applied(h: &mut Harness) {
 }
 
 /// An evaluated result held behind a channel, so widget assertions do not race the worker.
-fn hold_result(h: &mut Harness, different_commands: bool) -> std::sync::mpsc::Sender<Result<solidcraft_engine::ComputedCommands, String>> {
+pub(crate) fn hold_result(h: &mut Harness, different_commands: bool) -> std::sync::mpsc::Sender<Result<solidcraft_engine::ComputedCommands, String>> {
     let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     let (finish, done) = std::sync::mpsc::channel();
     h.app.applying = Some(crate::dialogs::Applying {
@@ -896,6 +896,37 @@ fn imported_mesh_for_conversion() -> Harness {
     h
 }
 
+/// Check Mesh picked in the command search repairs a copy of the mesh, which takes seconds on a
+/// large scan: beside the window too. The window's run then finds the report kept.
+#[test]
+fn check_mesh_picked_in_the_window_is_computed_beside_it() {
+    let mut h = imported_mesh_for_conversion();
+    crate::dialogs::cancel(&mut h.app);
+    h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Mesh".into() }];
+    let (finish, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    h.app.start("mesh.check");
+    assert!(h.app.computing_since().is_some(), "computing beside the window");
+    for _ in 0..3000 {
+        if h.app.session.has_mesh_check("Mesh") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(h.app.session.has_mesh_check("Mesh"), "repaired by the worker");
+    assert!(h.app.computing_since().is_some(), "the window waits for it");
+    finish.send(()).unwrap();
+    for _ in 0..3000 {
+        h.frames(1);
+        if h.app.computing_since().is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(h.app.computing_since().is_none(), "done");
+    assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+}
+
 /// Convert Mesh has no preview but takes seconds on a large mesh: OK computes it beside the
 /// window, which goes on drawing, and applies it once it is in, without evaluating it again.
 #[test]
@@ -1035,6 +1066,7 @@ fn ok_refuses_the_previews_round_with_the_words_building_it_gives() {
     h.app.run("solid.fillet", json!({"edges": [[10, 30, 10]], "radius": 1, "body": "Bloco", "name": "Round"})).unwrap();
     h.app.preferences.validation = solidcraft_engine::kernel::Validation::EachFeature;
     h.frames(1);
+    let was = drawn(&h);
     edit_round(&mut h, "1.5");
     let ok = built(&h);
     h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
@@ -1046,7 +1078,19 @@ fn ok_refuses_the_previews_round_with_the_words_building_it_gives() {
     *h.app.session.model.cache.lock().unwrap() = Default::default();
     assert_eq!(result(&h).err(), Some(refused));
     assert!(built(&h) >= 1, "built without the preview");
+    // Nothing of the refused round is drawn: the part is the one before the edit (#46478).
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(drawn(&h), was, "the mesh or plan of the refused round is shown");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The mesh and the display plan of every body the window shows.
+fn drawn(h: &Harness) -> Vec<String> {
+    let normal = solidcraft_engine::doc::display_quality::DisplayQuality::Normal;
+    let state = h.app.session.world_state().unwrap();
+    state.bodies.iter().map(|b| format!("{} {:?} {:?}", b.name, b.mesh(), b.display_plan_at(normal))).collect()
 }
 
 /// Frames until the reply to a request computing off the window thread comes (its worker's

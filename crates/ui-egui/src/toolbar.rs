@@ -642,6 +642,20 @@ pub enum FileAction {
     Quit,
 }
 
+/// Whether Undo and Redo have something to take back and to bring back: the Form's own steps
+/// while a Form is edited, as that is where `edit.undo` and `edit.redo` go, else the design's.
+pub(crate) fn undo_redo_available(app: &SolveApp) -> (bool, bool) {
+    let (undo, redo) = match &app.session.forms_prototype {
+        Some(form) => {
+            let (undo, redo) = form.history_available();
+            (undo || crate::forms_prototype::can_undo_insert_point(app), redo)
+        }
+        None => (!app.session.undo.is_empty(), !app.session.redo.is_empty()),
+    };
+    // A command that waits for a weld's bead is taken back first, and brought back first.
+    (undo || crate::weld_wait::can_take_back(app), redo || crate::weld_wait::can_redo(app))
+}
+
 impl FileAction {
     /// Whether this action is available in the current document, picker and report state.
     pub fn enabled(&self, app: &SolveApp) -> bool {
@@ -664,8 +678,8 @@ impl FileAction {
         let behind_report = app.issue_report.draft.is_some();
         let available = match self {
             Self::NewDrawing => app.session.doc.has_something_to_draw(),
-            Self::Undo => crate::forms_prototype::can_undo_insert_point(app) || !app.session.undo.is_empty(),
-            Self::Redo => !app.session.redo.is_empty(),
+            Self::Undo => undo_redo_available(app).0,
+            Self::Redo => undo_redo_available(app).1,
             Self::ClearRecent => !app.home.recent.is_empty(),
             Self::VerifySignature => app.session.path.is_some() && app.verifying.is_none(),
             Self::Revert => app.session.path.is_some(),
@@ -673,6 +687,13 @@ impl FileAction {
             Self::Command("document.metadata") => app.session.forms_prototype.is_none(),
             _ => true,
         };
+        // An open dialog's picks and handle drags go back with Undo before the design does.
+        let available = available
+            || match self {
+                Self::Undo => crate::dialog_drag_undo::offers(app, true),
+                Self::Redo => crate::dialog_drag_undo::offers(app, false),
+                _ => false,
+            };
         !app.file_picker_busy() && !app.file_load_holds() && !behind_report && (!needs_design || design_shown(app)) && available
     }
 
@@ -697,13 +718,18 @@ impl FileAction {
             Self::Save => save(app),
             Self::SaveAs => save_as(app),
             Self::SaveAll => save_all(app),
-            // While a spline is being placed, Undo takes its last point back first, as Ctrl+Z does.
+            // An open dialog's last pick or drag, or a spline's last point while it is placed, goes
+            // back first, as with Ctrl+Z.
             Self::Undo => {
-                if !crate::tools::undo_spline_point(app) {
+                if !crate::dialog_drag_undo::button(app, true) && !crate::tools::undo_spline_point(app) {
                     app.undo_or_redo("edit.undo");
                 }
             }
-            Self::Redo => app.undo_or_redo("edit.redo"),
+            Self::Redo => {
+                if !crate::dialog_drag_undo::button(app, false) {
+                    app.undo_or_redo("edit.redo");
+                }
+            }
             Self::SaveJson => save_as_with_extension(app, "json"),
             Self::Revert => crate::documents::revert(app),
             Self::VerifySignature => {
@@ -1154,6 +1180,9 @@ pub(crate) fn provenance_params(app: &SolveApp) -> Value {
 }
 
 pub fn save(app: &mut SolveApp) {
+    if crate::weld_wait::save_behind(app, crate::weld_wait::SAVE, Value::Null) {
+        return;
+    }
     if app.session.forms_prototype.is_some() {
         app.set_status(tr!(app, "forms.prototype.finish_before_save").to_owned(), true);
         return;
@@ -1185,6 +1214,9 @@ pub fn save(app: &mut SolveApp) {
 
 /// Save every open tab that is dirty and already has a writable file path.
 pub fn save_all(app: &mut SolveApp) {
+    if crate::weld_wait::save_all_behind(app) {
+        return;
+    }
     crate::save_job::start_all(app);
 }
 
@@ -1250,6 +1282,9 @@ fn save_as_with_extension(app: &mut SolveApp, extension: &str) {
 }
 
 pub(crate) fn save_as_named(app: &mut SolveApp, name: &str, extension: &str) {
+    if crate::weld_wait::save_behind(app, crate::weld_wait::SAVE_AS, json!([name, extension])) {
+        return;
+    }
     if app.session.forms_prototype.is_some() {
         app.set_status(tr!(app, "forms.prototype.finish_before_save").to_owned(), true);
         return;
@@ -1547,8 +1582,10 @@ pub(crate) fn exported_design(app: &mut SolveApp, path: &str, result: &Value, vi
     let listed = |key: &str| -> Vec<String> {
         result.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
     };
-    let warnings = listed("warnings");
+    // (a list of a component's welds says which are in no component there)
+    let warnings = [listed("warnings"), listed("param_warnings")].concat();
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    let warnings: Vec<String> = warnings.iter().map(|told| crate::dialogs_weld::in_words_of(told, language)).collect();
     for warning in &warnings {
         let text = language.diagnostic(warning);
         app.messages.push(&text, false, crate::now_ms());
@@ -1662,7 +1699,12 @@ pub(crate) fn persistent_button_name(app: &SolveApp, command: &solidcraft_engine
 }
 
 fn persistent_hint(app: &SolveApp, command: &solidcraft_engine::CommandSpec, enabled: bool) -> Option<String> {
-    (enabled && command.id != COMPONENT_COLORS && command.id != SURFACE_TYPES && persistent_pressed(app, command.id)).then(|| {
+    (enabled
+        && command.id != COMPONENT_COLORS
+        && command.id != SURFACE_TYPES
+        && command.id != state::WELD_CHECK
+        && persistent_pressed(app, command.id))
+    .then(|| {
         let name = persistent_button_name(app, command);
         tr!(solidcraft_ui_text::Locale::for_language(&app.preferences.language), "ui.viewport_status_clear_hint", name = &name)
     })
@@ -3740,6 +3782,9 @@ pub(crate) fn finish_tool(app: &mut SolveApp) {
 
 /// Global keyboard shortcuts (when no text field has focus).
 pub fn shortcuts(app: &mut SolveApp, ctx: &egui::Context) {
+    if crate::save_typed::step(app, ctx) {
+        return;
+    }
     let sketch = (app.session.active_sketch, app.session.active_sheet_sketch.as_ref().map(|entry| (entry.drawing, entry.sketch)));
     let held = if !crate::workspace::tool_receives_input(app) { app.tool.take() } else { None };
     // The Text tool that waits with its dialog after Apply ends with it: not put back once Esc
@@ -3878,7 +3923,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if crate::params_dialog::cancel_on_escape(app, ctx) {
         return;
     }
-    if crate::revision_dialog::cancel_on_escape(app, ctx) {
+    if crate::weld_import::cancel_on_escape(app, ctx) || crate::revision_dialog::cancel_on_escape(app, ctx) {
         return;
     }
     if crate::view_tiles::cancel_placement_on_escape(app, ctx) {
@@ -3893,7 +3938,9 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         || crate::dialogs_save_mesh::popup_open(ctx)
         || crate::opacity_menu::asking(app)
         || crate::hole_presets::name_prompt_open(app.dialog.as_ref())
+        || crate::dialogs_weld::presets::name_prompt_open(app.dialog.as_ref())
         || crate::personal_sheet_rules::name_prompt_open(app.dialog.as_ref())
+        || crate::dialogs_fabrication_rules::is_open(ctx, app.dialog.as_ref())
         || crate::thread_sizes::name_prompt_open(app.dialog.as_ref());
     // An inline editor, or a cell edit in a drawing table's window, owns the keyboard. egui takes
     // the focus from a field when Esc arrives, so the grid's own edit is asked, not the focus.
@@ -3930,6 +3977,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     // Undo and Redo take back an open dialog's last handle drag first, also with the keyboard
     // in that dialog's value box (#22838).
     if !popup_owner && !inline_editor && !chat_owner && crate::dialog_drag_undo::keys(app, ctx) {
+        return;
+    }
+    // Dialog Apply's and Dialog OK's own keys too: a click in the view leaves the keyboard there (#24180).
+    if !popup_owner && !inline_editor && !chat_owner && crate::dialogs::confirm_by_key(app, ctx) {
         return;
     }
     // The Browser search is a view filter, not a design editor, and an unlocked sketch dimension
@@ -4014,6 +4065,11 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             if crate::viewport_status::enabled(app) {
                 app.last_escape = None;
             }
+        }
+        // No box has a use of its own for Save's keys (#42084). A menu or a popup over the design
+        // is answered first, as for the other shortcuts.
+        if !popup_owner {
+            crate::save_typed::key(app, ctx);
         }
         return;
     }
@@ -4380,6 +4436,13 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     continue;
                 }
                 if cancel_unfinished(app) {
+                    continue;
+                }
+                // Only the pick ends: the Properties window that asked for it is drawn later in
+                // the frame and closes on Escape too.
+                if crate::inertia_about_row::escape(app) {
+                    ran.push(index);
+                    consumed.push(index);
                     continue;
                 }
                 if app.dialog.is_some() || app.pending_feature_edit.is_some() {
@@ -4792,6 +4855,35 @@ mod header_report_tests {
         app.session.execute("form.prototype.create", &json!({"primitive":"face","segments":[1,1,1],"levels":0})).unwrap();
         assert!(app.session.forms_prototype.is_some());
         assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), true), base, "Forms uses its own history");
+    }
+
+    #[test]
+    fn undo_and_redo_actions_follow_the_form_being_edited() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let offered = |app: &SolveApp| (FileAction::Undo.enabled(app), FileAction::Redo.enabled(app));
+        let gesture = |app: &SolveApp| crate::mouse_gesture::item(app, "undo").unwrap().enabled;
+        let faces = |app: &SolveApp| app.session.forms_prototype.as_ref().unwrap().inspect()["faces"].as_array().unwrap().len();
+
+        // A new design has no steps of its own, the Form has.
+        h.app.session.execute("form.prototype.create", &json!({"segments":[1,1,1],"size":10})).unwrap();
+        assert_eq!(offered(&h.app), (false, false));
+        h.app.session.execute("form.prototype.topology", &json!({"tool":"subdivide","faces":[0]})).unwrap();
+        let split = faces(&h.app);
+        assert_eq!(offered(&h.app), (true, false));
+        assert!(gesture(&h.app));
+        FileAction::Undo.run(&mut h.app);
+        assert_eq!(faces(&h.app), 6);
+        assert_eq!(offered(&h.app), (false, true));
+        FileAction::Redo.run(&mut h.app);
+        assert_eq!(faces(&h.app), split);
+
+        // The design's steps are not offered in place of the Form's.
+        h.app.session.execute("form.prototype.close", &json!({})).unwrap();
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        h.app.session.execute("form.prototype.create", &json!({"segments":[1,1,1],"size":10})).unwrap();
+        assert_eq!(offered(&h.app), (false, false));
+        assert!(!gesture(&h.app));
     }
 
     #[test]
@@ -6098,6 +6190,275 @@ mod header_report_tests {
         h.frames(3);
         h.settle();
         assert!(!h.app.session.is_dirty(), "Ctrl+S saved the design with the drawing open");
+    }
+
+    /// A design saved as `source.sc` with the parameter `width` at 10 mm and a 10 mm plate, with
+    /// the Parameters window open.
+    fn saved_with_parameters() -> (crate::scenario::Harness, std::path::PathBuf) {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name":"width","expression":"10 mm"})).unwrap();
+        h.app.run("solid.box", json!({"length":"width","width":10,"height":10})).unwrap();
+        let path = h.dir.join("source.sc");
+        h.app.run("file.save_as", json!({"path":path})).unwrap();
+        h.step(&json!({"start":"parameters.change"})).unwrap();
+        h.frames(3);
+        assert!(!h.app.session.is_dirty());
+        (h, path)
+    }
+
+    fn type_over(h: &mut crate::scenario::Harness, handle: &str, text: &str) {
+        h.run(&json!([{"click":{"handle":handle}}, {"key":"A","cmd":true}, {"text":text}])).unwrap();
+        assert!(h.ctx.egui_wants_keyboard_input(), "the box has the keyboard");
+    }
+
+    fn save_key(h: &mut crate::scenario::Harness, save_as: bool) {
+        h.step(&json!({"key":"S","cmd":true,"shift":save_as})).unwrap();
+        h.frames(6);
+        h.settle();
+    }
+
+    /// The expression of `width` in the design file at `path`.
+    fn saved_width(path: &std::path::Path) -> String {
+        let mut session = solidcraft_engine::Session::default();
+        session.execute("doc.open", &json!({"path":path})).unwrap();
+        session.doc.param("width").unwrap().expr.clone()
+    }
+
+    /// `width` typed as `text` in Parameters and Ctrl+S, its rebuild held off the window thread until
+    /// the sender is dropped.
+    fn saving_a_slow_value(text: &str) -> (crate::scenario::Harness, std::path::PathBuf, std::sync::mpsc::Sender<()>) {
+        let (mut h, path) = saved_with_parameters();
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        let (release, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+        type_over(&mut h, "param:width", text);
+        h.step(&json!({"key":"S","cmd":true})).unwrap();
+        h.frames(6);
+        assert!(h.app.deferred.is_some(), "the value computes off the window thread");
+        assert_eq!(saved_width(&path), "10 mm", "nothing is written before the value is in");
+        (h, path, release)
+    }
+
+    fn until_in(h: &mut crate::scenario::Harness) {
+        for _ in 0..1000 {
+            if h.app.deferred.is_none() && h.app.deferred_queue.is_empty() && h.app.save_typed.is_none() {
+                break;
+            }
+            h.frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.settle();
+    }
+
+    fn status_error(h: &crate::scenario::Harness) -> String {
+        h.app.status.as_ref().filter(|(_, _, error)| *error).map(|(text, ..)| text.clone()).unwrap_or_default()
+    }
+
+    /// #42084: Ctrl+S in a parameter's Expression box takes the typed value, then saves it.
+    #[test]
+    fn ctrl_s_in_a_parameters_box_saves_the_value_being_typed() {
+        let (mut h, path) = saved_with_parameters();
+        type_over(&mut h, "param:width", "15 mm");
+        save_key(&mut h, false);
+        assert_eq!(h.app.session.doc.param("width").unwrap().expr, "15 mm");
+        assert_eq!(saved_width(&path), "15 mm", "{:?}", h.app.status);
+        assert!(!h.app.session.is_dirty(), "nothing is left unsaved");
+        assert!(h.app.params.is_some(), "the window stays open");
+    }
+
+    /// #42084: a value that can't be read is said so, and the file keeps waiting for a save
+    /// instead of being written with the old one.
+    #[test]
+    fn ctrl_s_with_an_unreadable_value_says_so_and_saves_nothing() {
+        // `width * 2` can be read, but not as the value of `width` itself.
+        for (save_as, live, typed) in [(false, true, "12 +"), (true, true, "12 +"), (false, false, "12 +"), (false, true, "width * 2")] {
+            let (mut h, path) = saved_with_parameters();
+            h.app.preferences.parameters_apply_live = live;
+            h.app.run("parameters.add", json!({"name":"other","expression":"1 mm"})).unwrap();
+            h.app.session.doc_mut().name = "Copy".into();
+            h.frames(3);
+            let bytes = std::fs::read(&path).unwrap();
+            // Typed a second time over the refused draft, it is refused again.
+            for time in ["first", "second"] {
+                h.app.status = None;
+                type_over(&mut h, "param:width", typed);
+                save_key(&mut h, save_as);
+                assert!(status_error(&h).starts_with("The design was not saved"), "{typed}, {time}, live {live}: {:?}", h.app.status);
+                let banner = h.app.params.as_ref().unwrap().banner().unwrap_or_default();
+                assert!(banner.starts_with("The design was not saved"), "the window over the message says it too: {banner}");
+                assert_eq!(std::fs::read(&path).unwrap(), bytes, "{time}, live {live}: the file is as it was");
+            }
+            assert_eq!(h.app.session.path.as_deref(), path.to_str(), "Save As did not go on");
+            assert!(h.app.session.is_dirty());
+            assert_eq!(h.app.session.doc.param("width").unwrap().expr, "10 mm");
+        }
+    }
+
+    /// #42084: a new parameter without a name is no parameter yet: the save says so instead of
+    /// leaving it out, and with a name it is saved.
+    #[test]
+    fn ctrl_s_with_an_unnamed_new_parameter_says_so_and_saves_nothing() {
+        let (mut h, path) = saved_with_parameters();
+        h.app.run("parameters.add", json!({"name":"other","expression":"1 mm"})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:table:user:add"}})).unwrap();
+        h.frames(2);
+        let bytes = std::fs::read(&path).unwrap();
+        type_over(&mut h, "param:new:expression", "25 mm");
+        save_key(&mut h, false);
+        assert!(status_error(&h).starts_with("The design was not saved"), "{:?}", h.app.status);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the file is as it was");
+        assert_eq!(h.app.params.as_ref().unwrap().new_expr, "25 mm", "what was typed stays in the row");
+        type_over(&mut h, "param:new:name", "depth");
+        save_key(&mut h, false);
+        assert!(!h.app.session.is_dirty(), "{:?}", h.app.status);
+        assert_eq!(h.app.session.doc.param("depth").unwrap().expr, "25 mm");
+    }
+
+    /// #42084: Ctrl+Shift+S in a box is Save As with the value being typed.
+    #[test]
+    fn ctrl_shift_s_in_a_parameters_box_saves_the_value_in_the_new_file() {
+        let (mut h, path) = saved_with_parameters();
+        h.app.session.doc_mut().name = "Copy".into();
+        type_over(&mut h, "param:width", "15 mm");
+        save_key(&mut h, true);
+        let copy = h.dir.join("Copy.sc");
+        assert_eq!(h.app.session.path.as_deref(), copy.to_str(), "{:?}", h.app.status);
+        assert_eq!(saved_width(&copy), "15 mm");
+        assert_eq!(saved_width(&path), "10 mm", "the first file is as it was");
+    }
+
+    /// #42084: a value whose rebuild computes off the window thread is waited for, whether it is
+    /// taken or refused.
+    #[test]
+    fn ctrl_s_waits_for_a_typed_value_that_computes_off_the_window_thread() {
+        for (text, saved) in [("15 mm", "15 mm"), ("width * 2", "10 mm")] {
+            let (mut h, path, release) = saving_a_slow_value(text);
+            // Someone else's error meanwhile says nothing about the value.
+            h.app.set_status("an unrelated failure", true);
+            drop(release);
+            until_in(&mut h);
+            assert_eq!(saved_width(&path), saved, "{:?}", h.app.status);
+            assert_eq!(status_error(&h).starts_with("The design was not saved"), saved == "10 mm", "{:?}", h.app.status);
+        }
+    }
+
+    /// #42084: a second Ctrl+S from another box while the first box's value computes waits for that
+    /// value too, and cancelling the computation saves nothing: the file would hold the old value.
+    #[test]
+    fn ctrl_s_never_saves_the_old_value_while_the_typed_one_computes() {
+        let (mut h, path, release) = saving_a_slow_value("15 mm");
+        h.step(&json!({"click":{"handle":"param:width"}})).unwrap();
+        assert!(h.ctx.egui_wants_keyboard_input(), "another box has the keyboard");
+        h.step(&json!({"key":"S","cmd":true})).unwrap();
+        h.frames(6);
+        assert_eq!(saved_width(&path), "10 mm", "still waiting");
+        drop(release);
+        until_in(&mut h);
+        assert_eq!(saved_width(&path), "15 mm", "{:?}", h.app.status);
+
+        let (mut h, path, _release) = saving_a_slow_value("15 mm");
+        let bytes = std::fs::read(&path).unwrap();
+        let serial = h.app.deferred.as_ref().unwrap().serial;
+        crate::operations::cancel(&mut h.app, &format!("history:{serial}")).unwrap();
+        until_in(&mut h);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "a cancelled value is not saved, nor is the old one");
+        assert_eq!(h.app.session.doc.param("width").unwrap().expr, "10 mm");
+    }
+
+    /// #42084: a value typed in a box left before Ctrl+S, and still computing, is waited for too.
+    #[test]
+    fn ctrl_s_waits_for_the_value_of_a_box_left_before() {
+        for cancelled in [false, true] {
+            let (mut h, path) = saved_with_parameters();
+            h.app.run("parameters.add", json!({"name":"other","expression":"1 mm"})).unwrap();
+            h.frames(3);
+            h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+            type_over(&mut h, "param:width", "15 mm");
+            h.step(&json!({"click":{"handle":"param:other"}})).unwrap();
+            h.frames(2);
+            assert!(h.app.deferred.is_some(), "the value computes off the window thread");
+            assert!(h.ctx.egui_wants_keyboard_input(), "another box has the keyboard");
+            h.step(&json!({"key":"S","cmd":true})).unwrap();
+            h.frames(6);
+            assert_eq!(saved_width(&path), "10 mm", "still waiting");
+            let bytes = std::fs::read(&path).unwrap();
+            if cancelled {
+                let serial = h.app.deferred.as_ref().unwrap().serial;
+                crate::operations::cancel(&mut h.app, &format!("history:{serial}")).unwrap();
+                until_in(&mut h);
+                assert_eq!(std::fs::read(&path).unwrap(), bytes, "neither value is saved");
+            }
+            drop(release);
+            until_in(&mut h);
+            assert_eq!(saved_width(&path), if cancelled { "10 mm" } else { "15 mm" }, "{:?}", h.app.status);
+        }
+    }
+
+    /// #42084: in a sketch tool's second value box, the keyboard is back in that box after the save.
+    #[test]
+    fn ctrl_s_in_a_sketch_tools_second_box_hands_the_keyboard_back_to_it() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("sketch.sc");
+        h.app.run("file.save_as", json!({"path":path})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.step(&json!({"call":"ui.view","params":{"view":"top"}})).unwrap();
+        h.settle();
+        assert!(h.app.session.is_dirty());
+        h.step(&json!({"start":"sketch.rectangle.two_point"})).unwrap();
+        h.step(&json!({"click":{"world":[0, 0, 0]}})).unwrap();
+        h.step(&json!({"move":{"world":[20, 10, 0]}})).unwrap();
+        h.frames(3);
+        h.run(&json!([{"text":"40"}, {"key":"Tab"}, {"text":"30"}])).unwrap();
+        let height = egui::Id::unique(("sc_dim", 1usize));
+        assert_eq!(h.ctx.memory(|memory| memory.focused()), Some(height), "the keyboard is in Height");
+        save_key(&mut h, false);
+        assert!(!h.app.session.is_dirty(), "{:?}", h.app.status);
+        assert_eq!(h.ctx.memory(|memory| memory.focused()), Some(height), "and still is after the save");
+        let values: Vec<_> = h.app.tool.as_ref().unwrap().dims.iter().map(|b| b.value.clone()).collect();
+        assert_eq!(values, ["40", "30"], "both typed values are kept");
+    }
+
+    /// #42084: in a command's box the value stays with the open command, as in the box left by a
+    /// click, and the box keeps the keyboard; the design is saved as it is.
+    #[test]
+    fn ctrl_s_in_extrudes_distance_box_saves_and_keeps_the_keyboard() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let path = h.dir.join("block.sc");
+        h.app.run("file.save_as", json!({"path":path})).unwrap();
+        h.app.run("parameters.add", json!({"name":"width","expression":"10 mm"})).unwrap();
+        h.step(&json!({"start":"solid.extrude"})).unwrap();
+        h.settle();
+        for typed in ["12 +", "12 +,", "10 mm; 12 +"] {
+            h.app.status = None;
+            type_over(&mut h, "dialog:Distance", typed);
+            save_key(&mut h, false);
+            assert!(status_error(&h).starts_with("The design was not saved"), "{typed}: {:?}", h.app.status);
+            assert!(h.app.session.is_dirty(), "{typed}");
+        }
+        // A pattern's spacing list and a ratio are typed in boxes of the same kind.
+        for typed in ["10 mm; 20 mm;", "1:16", "12,5 mm"] {
+            h.app.session.doc_mut().name.push('2');
+            assert!(h.app.session.is_dirty());
+            type_over(&mut h, "dialog:Distance", typed);
+            save_key(&mut h, false);
+            assert!(!h.app.session.is_dirty(), "{typed}: {:?}", h.app.status);
+        }
+        h.app.session.doc_mut().name.push('2');
+        type_over(&mut h, "dialog:Distance", "12 mm");
+        let field = h.ctx.memory(|memory| memory.focused());
+        save_key(&mut h, false);
+        assert!(!h.app.session.is_dirty(), "{:?}", h.app.status);
+        assert_eq!(saved_width(&path), "10 mm");
+        assert!(h.app.dialog.is_some(), "Extrude stays open");
+        assert_eq!(h.ctx.memory(|memory| memory.focused()), field, "typing goes on in the box");
     }
 
     /// Ctrl+Alt+S saves all dirty open tabs with a writable path without switching tabs or opening
@@ -11689,6 +12050,10 @@ mod persistent_ribbon_tests {
         h.frame();
         assert_paint(&h, "inspect.draft", false);
         assert!(persistent_hint(&h.app, solidcraft_engine_app::find_command("inspect.zebra").unwrap(), false).is_none());
+        // (Weld Check is a view toggle, as Component Colors: its button turns it off, Esc does not, and the tip promises no Esc, W69)
+        h.app.session.set_weld_check(true);
+        assert!(persistent_pressed(&h.app, state::WELD_CHECK));
+        assert!(persistent_hint(&h.app, solidcraft_engine_app::find_command(state::WELD_CHECK).unwrap(), true).is_none());
     }
 
     #[test]

@@ -925,6 +925,83 @@ fn a_drive_step_makes_no_list_of_the_parts_that_do_not_move() {
     assert_eq!([10, 1000].map(indexed), [0, 0]);
 }
 
+/// What a step moved is told from the parts it placed: no world transform is worked out for the
+/// others, however many parts stand beside the moving ones.
+#[test]
+fn what_a_drive_step_moved_is_told_without_the_places_of_the_parts_that_do_not_move() {
+    let read = |idle: u64| {
+        let mut doc = hinge_beside(idle);
+        let before = doc.clone();
+        let sol = drive_step(&mut doc, 0.25);
+        let after = doc.with_joint_solution(&sol).expect("the bar moved");
+        PROBES.with(|probes| probes.set(0));
+        let apart = worlds_apart(&before, &after).expect("the same occurrences");
+        assert_eq!(apart.occurrences.iter().map(|(at, ..)| *at).collect::<Vec<_>>(), [1]);
+        PROBES.with(Cell::get)
+    };
+    // The bar, in the one design and in the other.
+    assert_eq!([10, 1000].map(read), [2, 2]);
+}
+
+/// [`worlds_apart`] names every occurrence and every copy that stands elsewhere, with the places the
+/// lists of all of them have, in random designs: nested, with ids and components that come twice,
+/// with poses and without, with a few placements and poses changed.
+#[test]
+fn what_stands_elsewhere_is_among_the_worlds_told_apart() {
+    let bits = |m: &Mat| m.iter().flatten().map(|x| x.to_bits()).collect::<Vec<u64>>();
+    let mut rng = Rng(0x1F3D_5B79_9775_3311);
+    let (mut moved, mut stood, mut copies_moved) = (0, 0, 0);
+    for round in 0..3000 {
+        let before = random_design(&mut rng, round % 2 == 0, round % 3 == 0);
+        let mut after = before.clone();
+        for _ in 0..rng.below(4) {
+            let at = rng.below(after.occurrences.len() as u64) as usize;
+            after.occurrences[at].transform = random_transform(&mut rng);
+        }
+        if let Some(at) = rng.below(2 * after.assembly.poses.len() as u64 + 1).checked_sub(after.assembly.poses.len() as u64 + 1) {
+            after.assembly.poses[at as usize].transform = random_transform(&mut rng);
+        }
+        let apart = worlds_apart(&before, &after).expect("the same occurrences");
+        let (was, now) = (occurrence_worlds(&before), occurrence_worlds(&after));
+        let mut told = apart.occurrences.iter().peekable();
+        for (at, (was, now)) in was.iter().zip(&now).enumerate() {
+            match told.next_if(|(told, ..)| *told == at) {
+                Some((_, a, b)) => assert_eq!((bits(a), bits(b)), (bits(was), bits(now)), "round {round}, {at}"),
+                None => assert_eq!(bits(was), bits(now), "round {round}, {at} moved and is not told"),
+            }
+            *if bits(was) == bits(now) { &mut stood } else { &mut moved } += 1;
+        }
+        assert!(told.next().is_none(), "round {round}");
+        let mut told = apart.copies.iter().peekable();
+        for (was, now) in before.posed_worlds().iter().zip(&after.posed_worlds()) {
+            let same = bits(&was.world) == bits(&now.world);
+            assert!(told.next_if(|(a, b)| (a, b) == (was, now)).is_some() || same, "round {round}: a copy moved and is not told");
+            copies_moved += usize::from(!same);
+        }
+        assert!(told.next().is_none(), "round {round}");
+    }
+    assert!(moved > 500 && stood > 500 && copies_moved > 20, "{moved} moved, {stood} stood, {copies_moved} copies moved");
+}
+
+/// Designs that do not have the same occurrences, names or copies are not told apart.
+#[test]
+fn designs_with_other_occurrences_or_copies_are_not_told_apart() {
+    let doc = two_of_one();
+    assert!(worlds_apart(&doc, &doc).is_some_and(|apart| apart.occurrences.is_empty() && apart.copies.is_empty()));
+    let changes: [fn(&mut Document); 5] = [
+        |d| drop(d.occurrences.pop()),
+        |d| d.occurrences[0].name.push('x'),
+        |d| d.occurrences[0].parent += 90,
+        |d| d.occurrences.swap(0, 1),
+        |d| d.assembly.poses.push(pose(91, 92, 1.0)),
+    ];
+    for (i, change) in changes.iter().enumerate() {
+        let mut other = doc.clone();
+        change(&mut other);
+        assert!(worlds_apart(&doc, &other).is_none(), "change {i}");
+    }
+}
+
 /// The lookups find what a search of the design finds: the first occurrence with an id, the first
 /// of a component, or none, in designs in order of id and in any other, with ids and components
 /// that come twice.

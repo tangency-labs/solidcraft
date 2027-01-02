@@ -107,7 +107,7 @@ impl Joining {
         let (tx, rx) = std::sync::mpsc::channel();
         let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
         let watching = progress.clone();
-        let spawned = solidcraft_kernel::kernel_thread("join ahead").spawn(move || {
+        let spawned = solidcraft_kernel::kernel_thread("join ahead").spawn(solidcraft_doc::worker_scope::carrying(move || {
             let stop = s.stop.clone();
             let after = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let runs_on = s.doc.runs_on.clone();
@@ -118,7 +118,7 @@ impl Joining {
             .ok()
             .flatten();
             let _ = tx.send(after);
-        });
+        }));
         Joining { running: spawned.ok().map(|_| (rx, progress)) }
     }
 
