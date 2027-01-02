@@ -1180,7 +1180,7 @@ impl WeldSettings {
     /// to the bytes a tail may hold.
     fn symbol_tail(&self, tack: Option<String>) -> Option<String> {
         use crate::symbol_drawing::MAX_TAIL_BYTES;
-        let wps = self.wps.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(|t| format!("WPS {t}"));
+        let wps = self.wps.as_deref().filter(|t| !t.trim().is_empty()).map(procedure_words);
         let insert = self.root_insert_words();
         let part = self.part_words();
         let parts: Vec<&str> = [
@@ -1217,20 +1217,26 @@ impl WeldSettings {
 
     /// `tail`, this weld's symbol's, in its items, to draw them below one another
     /// ([`Weld::draw_tail_lines`]): what its `/` separate (ISO 2553:2019 4.8). What was typed in one
-    /// box stays whole where it has a `/` of its own.
+    /// box stays whole where it has a `/` of its own. The boxes' words stand in the order [`Self::symbol_tail`] gives them, so that
+    /// a procedure named `WPS/WPS` does not take the filler `WPS` before it.
     pub fn tail_items(&self, tail: &str) -> Vec<String> {
-        let wps = self.wps.as_deref().map(|t| format!("WPS {}", t.trim()));
+        let wps = self.wps.as_deref().map(procedure_words);
+        // (a symbol saved before W220 names "WPS 12/3" as "WPS WPS 12/3")
+        let doubled = self.wps.as_deref().map(|t| format!("WPS {}", t.trim()));
         let insert = self.root_insert_words();
         // (a thread's name has a `/` of its own: 1/4-20 UNC)
         let part = self.part_words();
         let counted = self.part_counted().map(|(_, counted)| counted);
-        let typed = [&self.process, &counted, &part, &self.quality, &self.position, &self.filler, &insert, &wps, &self.tail_text];
-        let typed: Vec<&str> = typed.into_iter().flatten().map(|t| t.trim()).filter(|t| !t.is_empty()).collect();
-        let (mut items, mut rest) = (Vec::new(), tail.trim_start());
+        let before = [&self.process, &counted, &part, &self.quality, &self.position, &self.filler, &insert];
+        let typed = before.into_iter().enumerate().chain([(7, &wps), (7, &doubled), (8, &self.tail_text)]);
+        let typed: Vec<(usize, &str)> = typed.filter_map(|(k, t)| Some((k, t.as_deref()?.trim()))).filter(|(_, t)| !t.is_empty()).collect();
+        let (mut items, mut rest, mut from) = (Vec::new(), tail.trim_start(), 0);
         while !rest.is_empty() {
-            let ends = |t: &&&str| rest.strip_prefix(**t).map(str::trim_start).is_some_and(|after| after.is_empty() || after.starts_with('/'));
-            let whole = typed.iter().filter(ends).map(|t| t.len()).max();
-            let (item, after) = rest.split_at(whole.or_else(|| rest.find('/')).unwrap_or(rest.len()));
+            let ends = |t: &str| rest.strip_prefix(t).map(str::trim_start).is_some_and(|after| after.is_empty() || after.starts_with('/'));
+            // (of the two forms of a procedure the longer one)
+            let whole = typed.iter().filter(|(k, t)| *k >= from && ends(t)).min_by_key(|(k, t)| (*k, std::cmp::Reverse(t.len())));
+            from = whole.map_or(from, |(k, _)| k + 1);
+            let (item, after) = rest.split_at(whole.map(|(_, t)| t.len()).or_else(|| rest.find('/')).unwrap_or(rest.len()));
             if !item.trim().is_empty() {
                 items.push(item.trim().to_owned());
             }
@@ -1472,6 +1478,7 @@ impl WeldSettings {
                 Some(&leg) => Size::Leg(leg),
                 None => Size::Throat(self.size.get("a").copied().unwrap_or(crate::weld_build::ADDED_THROAT)),
             }),
+            groove_depth_mm: None,
         };
         // spots in a row labelled once: n (e), e centre to centre (ISO 2553:2019 5.8, Table 6
         // No. 5.1; AWS A2.4:2012 11.3, 11.4.1); otherwise each spot has a symbol of its own
@@ -1510,6 +1517,7 @@ impl WeldSettings {
                 gap_mm: None,
                 angle_deg: None,
                 fillet: None,
+                groove_depth_mm: None,
             });
         let backing = backing.map(|side| {
             let size = self.root_height.filter(|_| side.kind == Kind::MeltThrough).map(Size::Nominal);
@@ -2037,6 +2045,15 @@ pub(crate) fn even_row(mut points: Vec<[f64; 3]>) -> Option<(u16, f64)> {
     }
     Some((u16::try_from(n).ok()?, pitch))
 }
+
+/// The weld procedure `name` as a symbol's tail shows it: with `WPS` before it, unless the name starts with that word
+/// itself, or with `pWPS` of a preliminary one, in capitals or not (`WPS-017`, `wps 12`, `pWPS-3`).
+fn procedure_words(name: &str) -> String {
+    let name = name.trim();
+    let word = name.split(|c: char| !c.is_alphabetic()).next().unwrap_or_default();
+    if ["WPS", "pWPS"].iter().any(|own| word.eq_ignore_ascii_case(own)) { name.to_owned() } else { format!("WPS {name}") }
+}
+
 /// ISO 4063:2023 forms: `135`, a group `13`, a variant `131-D`, a hybrid `522+15`.
 // shortcut: a variant is 1-3 capital letters, not checked against ISO 4063:2023's own list (paywalled); narrow once it is read.
 pub fn process_valid(p: &str) -> bool {

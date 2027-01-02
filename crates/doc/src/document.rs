@@ -2454,6 +2454,12 @@ pub enum FeatureKind {
         /// (every hole of an older design).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         clearance: Option<HoleClearance>,
+        /// The least material the hole is to leave beside it, under it and between its own holes
+        /// (#12378), measured on every rebuild: the feature warns when there is less. It never
+        /// changes the hole. None: nothing is measured.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Least wall")]
+        min_wall: Option<Expr>,
         /// A print allowance on the hole's diameter (#36051), a length expression, negative to drill
         /// it smaller: the hole is drilled at the size it has without it (its `diameter`, the ISO
         /// 273 size of a bolt given as a text parameter, or its thread's drill) plus the allowance,
@@ -8415,6 +8421,13 @@ pub struct Feature {
     /// that makes no body of its own since the start) the bodies are counted as they come out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub names_by_pick: bool,
+    /// The face each piece of this Unstitch of a whole body was made from, by its name, with the name the
+    /// piece got (`piece_faces`, #46046): a piece has the name of its face, whatever comes and goes before.
+    /// Pieces that are not there now stay in the list, so they have their names when they are back. The
+    /// session keeps it from the first edit on, in the order the pieces are made; `body_names` stays what
+    /// it was, the names of the pieces there are. Empty (saved before then): the pieces are counted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pieces_by_face: Vec<crate::PieceOfFace>,
     /// The grids a Pattern or Mirror of features laid its copies out in, in the order they added
     /// places (#39109). A copy's number, which names its faces and edges (`F2:side@F4.3`), is
     /// the one its place got first, so a pick on it stays there when a count changes. Each grid
@@ -8597,9 +8610,11 @@ impl Feature {
     }
 
     /// Every body name stored in the feature: of the bodies it makes, of the material a cut kept
-    /// and of the pieces a join split off. An empty one stands for a body with no name stored.
+    /// and of the pieces a join split off, and of the pieces of an Unstitch whose face is gone for now.
+    /// An empty one stands for a body with no name stored.
     pub fn stored_body_names(&self) -> impl Iterator<Item = &String> {
-        self.body_names.iter().chain(&self.kept_names).chain(&self.split_names)
+        let pieces = self.pieces_by_face.iter().map(|(_, body)| body);
+        self.body_names.iter().chain(&self.kept_names).chain(&self.split_names).chain(pieces)
     }
 
     /// Record an explicit rename; an empty name clears the request.
@@ -9134,12 +9149,40 @@ pub struct LinkTree {
     /// link is flexible.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub nested: std::collections::BTreeSet<u64>,
+    /// The linked design's folders of placements, each with the folder kept for it here
+    /// ([`LinkFolder`]). An empty list records that it had none. Older links have no record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folders: Option<Vec<LinkFolder>>,
+}
+
+/// A folder of placements in the linked design, as it was at the last read, and the browser
+/// group kept for it here. Update Links applies only what the design has changed since, so
+/// what was changed here stays.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LinkFolder {
+    /// The group's id in the linked design.
+    pub source: ObjectId,
+    /// The group here.
+    pub group: ObjectId,
+    /// Its name in the linked design.
+    pub name: String,
+    /// The group that holds it in the linked design.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ObjectId>,
+    /// The placements directly in it, in its order, by their ids in the linked design.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<u64>,
 }
 
 impl LinkTree {
     /// Update Links must read the source to learn which of these parts were switched off.
     pub fn missing_suppressions(&self) -> bool {
         !self.components.is_empty() && self.suppressing.is_none()
+    }
+
+    /// Update Links must read the source to learn which folders it keeps its parts in.
+    pub fn missing_folders(&self) -> bool {
+        !self.components.is_empty() && self.folders.is_none()
     }
 }
 
@@ -10546,6 +10589,11 @@ impl Document {
         for &(old, _) in pairs {
             if is_counted_body_name(old) {
                 self.reserved_body_names.insert(old.to_string());
+            }
+        }
+        for (_, body) in self.features.iter_mut().flat_map(|f| &mut f.pieces_by_face) {
+            if let Some((_, new)) = pairs.iter().find(|(old, _)| old == body) {
+                *body = (*new).to_string();
             }
         }
         remap_body_map(&mut self.materials, pairs);
@@ -12434,6 +12482,7 @@ impl Document {
             pattern_names_in_order: false,
             pattern_names_by_place: false,
             names_by_pick: false,
+            pieces_by_face: Vec::new(),
             copy_places: Vec::new(),
             inactive_pattern_pieces: None,
             made_component: None,
