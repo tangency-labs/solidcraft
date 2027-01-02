@@ -762,3 +762,199 @@ only after the user starts it, and always gives them back on Escape.
 
 A docked panel showing a screen (the same frames in a plugin panel, with the pointer) builds on the
 same worker and contract, as its own small step.
+
+## Amendment 4: guided panels
+
+| | |
+|---|---|
+| Status | Draft, open for comment |
+| Started | 2026-12-20 |
+| Implements | one capability per section below, each its own PR |
+
+A guided panel walks someone through a task beside the model: a lesson for a new user, a shop's
+own setup steps, a checklist that waits for the user to do each step and then moves on. It is a
+docked panel plugin (section 1, amendment 2) that reads the design and the view, points at what to
+do next, and reacts when the user has done it. Most of that works today. This amendment lists only
+what such a plugin still can't do, as sixteen separate additive capabilities. Each follows amendment
+1's [rules for every new capability](#rules-for-every-new-capability): nothing that loads today
+changes, a host without the capability refuses it with the existing message, and each one is shown
+on the install confirmation.
+
+The rule from section 1 still holds for all sixteen: **data in, commands out.** The plugin describes,
+and the host draws and acts. None of these lets a plugin pass as host UI, edit from an event, or run
+when the user hasn't opened it.
+
+### 4a. Controls panels from a compiled plugin
+
+[Amendment 2](#amendment-2-the-widget-vocabulary-comes-from-the-ui-kit) and
+[#23968](https://github.com/tangency-labs/solidcraft/pull/23968) gave panels the UI kit's controls.
+A compiled component still can't declare a `controls` panel through the WIT, and the host compares
+each run's `describe` with the manifest, so a component can only use the older widget list. Two
+pieces are needed: a `controls` case in the WIT panel kind, with the same checks the JSON form
+already gets, and the `set-controls` call that replaces a panel's tree at run time. The design note
+describes `set-controls`, but it is not in the WIT yet and the prototype left it out. Related: [#35181](https://github.com/tangency-labs/solidcraft/issues/35181)
+(controls built from data at run time) and [#27001](https://github.com/tangency-labs/solidcraft/issues/27001).
+
+### 4b. Text and pictures in a panel
+
+A step needs a few lines of explanation and, often, a small picture. Three kit controls are asked
+for: a `paragraph` that wraps to the panel's width (plain text, the plugin's own words, never a
+link), a `heading` level above the existing label role, and an `image` from the plugin's package,
+shown at most the panel's width and checked like amendment 1's textures (size cap, decoded by the
+host, nothing animated). [#33495](https://github.com/tangency-labs/solidcraft/issues/33495), pictures
+from granted folders, is a different case and stays separate.
+
+### 4c. Reading the view
+
+[#18387](https://github.com/tangency-labs/solidcraft/pull/18387) lets a plugin move the camera with a
+view command. A guided step also needs to know where the user is looking ("turn the part so the
+hole faces you"). Proposed: a read-only `view.camera` query (eye, target, up, projection) and a
+`view.changed` listener event under section 1's listener rules: open panels only, debounced, read
+commands only, one pending call at most.
+
+### 4d. Pointing at the app's own controls
+
+"Click Extrude" works better when Extrude is marked. Proposed: a `ui.point_at` call that names a
+host command id or a fixed place (the timeline's marker, the Browser), and the host draws its own
+marker around it until the user acts or the step changes. The plugin never learns where things are
+on screen, never draws over host UI itself, and can't click anything. It needs no command group,
+because it changes nothing.
+
+### 4e. Timers for an open panel
+
+RFC 0002 section 6d leaves timers out of the background role, and that stays. A guided panel needs
+two small things while it is open: a one-shot callback ("show a hint if nothing happened for 20
+seconds") and a slow tick for playing a short demonstration. Proposed: `timer.after(ms, entry)` and
+`timer.every(ms, entry)` for open panels only, at least 250 ms apart, a handful per plugin, cancelled
+when the panel closes, and run under the event budget. A plugin asking for timers in the background
+role is still refused.
+
+### 4f. A fresh design to practise in
+
+A lesson should start in its own new tab, so the user's work is never touched. Today that needs the
+`designs` command group. Proposed: a narrower `design.new_tab` that opens an empty design (or a
+design from the plugin's own package) in a new tab, with the plugin's name in the tab's title. It
+can't open, read or close any other tab.
+
+Opening the tab isn't enough on its own, because each plugin run gets the session that is active
+when the call starts, and the user may switch tabs mid-lesson. So `design.new_tab` returns a handle
+to the practice tab, and the plugin's panel is bound to it. While the panel is bound, its entries
+and listeners run against that tab's session, whichever tab is in front. An edit entry finds no
+other design to change, and if the practice tab is closed, the panel's edit entries are refused
+with a plain message.
+
+### 4g. Plugins in the web build
+
+Plugins run on desktop only today, so a guided panel can't help anyone trying SolidCraft in the
+browser. Proposed: a browser execution backend for the same `craft:plugin` world, so one package runs
+on both, with the same manifest, permissions, budgets and errors. It is the largest item here and amends
+[RFC 0002](0002-plugins.md) section 3's runtime table. We're building it to the current runtime's
+interfaces, so it lands as a second backend, not a second plugin API.
+
+### 4h. Bundled and featured plugins
+
+A first-run lesson only helps if it's there on first run. Two options, for the maintainers to
+choose between: a plugin bundled with the app that the user can turn off or remove like any other,
+or a short featured list in Preferences › Plugins and the Workshop ([RFC 0017](0017-workshop.md))
+that installs with one click and the usual confirmation. Builds that install from a file only
+([#26362](https://github.com/tangency-labs/solidcraft/pull/26362)) would show neither.
+
+### 4i. Undoing a plugin's own step
+
+A guided step that ran a command for the user ("let me make the sketch for you") should be able to
+offer "undo that". Proposed: a plugin may undo only the steps its own entries made, newest first,
+and only while nothing else has been done since. Related: [#34427](https://github.com/tangency-labs/solidcraft/issues/34427)
+(undo by name) and [#34630](https://github.com/tangency-labs/solidcraft/issues/34630) (reading the undo steps).
+
+### 4j. Optional capabilities
+
+A plugin that uses any of the above can't also install on a release without it: a manifest that
+names an unknown capability is refused at install, and a component that imports an unknown
+interface fails to instantiate. So authors would have to ship one package per release. Proposed: a
+manifest field `optional_capabilities`, listed beside `capabilities`. The host wires up the ones it
+has and links each missing one's imports to stubs that return `unsupported`, so the plugin can check
+at run time and fall back (plain labels instead of a paragraph, no marker, no timer). The install
+confirmation shows only the optional capabilities this host actually grants. Required capabilities
+keep today's refusal. This is how any plugin adopts a new host feature without dropping older
+releases, not just a guided panel.
+
+### 4k. Plugin data that outlives a design
+
+A lesson has to remember where each learner got to, across days, whichever design is open. This
+mostly works already: `user-storage@0.1` keeps a small JSON map per plugin and per user, outside any
+design, and writing it is no design edit and adds no undo step. No new interface is needed.
+Two notes:
+- Uninstalling already offers "Remove this plugin's saved user settings too", which deletes the
+  plugin's user storage. It is off by default, so a reinstall keeps progress. Whether it should
+  default on is a default change for the maintainers to decide; this amendment doesn't change it.
+- The current caps are 128 keys and 64 KiB for the whole map. They are raised only if a real plugin
+  shows it needs more, with its measured sizes in that PR.
+
+`storage@0.1` (data inside one design) remains the fallback for hosts without `user-storage`.
+
+### 4l. A file for one run, and folder grants after install
+
+A plugin's folders are granted at install, and Preferences › Plugins has no way to grant one later.
+A missing grant fails the whole run with a host error the plugin can't catch. Two changes:
+- An entry can ask the host for a save or open dialog for one run. The person picks the file, the
+  plugin gets that one file for that run, and nothing is kept.
+- Each plugin's card can add, change, or remove its folder grants, as the install confirmation does.
+
+[#25116](https://github.com/tangency-labs/solidcraft/pull/25116) already gives a panel a file control
+that grants read access to one chosen file. This builds on it for command entries and save dialogs,
+and doesn't change it.
+
+### 4m. A panel's first data
+
+A panel's data is empty until one of its entries runs, so a freshly opened panel says "No rows
+yet". Proposed: a panel may name a read-only `on_show` entry, which the host runs when the panel is
+first shown, as a workspace's on-enter does, under the same listener rules.
+
+### 4n. What this plugin was granted
+
+A plugin can't tell whether an optional grant (a folder, the clock) was approved, so it can't grey
+out a button that would fail. Proposed: a read-only call that lists this plugin's own granted
+permissions and folder names (names only, never paths), and its granted optional capabilities.
+
+### 4o. A folder granted when it is first needed
+
+A featured plugin's install review today can't finish until a folder is typed for every files
+permission, even one the plugin uses only for an occasional export. Proposed: a manifest may mark a
+files permission `optional`. The install proceeds without it. The first time an entry needs it,
+in a run the person started from the window (a panel button, a menu or ribbon entry), the host
+asks for the folder once and records the grant, as editing the plugin's card would (4l). A
+required permission still asks at install. A run from a script, the control channel, or MCP never
+opens a picker: there the missing grant is the same catchable error as in 4l. Listeners and
+timers never prompt.
+
+### 4p. A whole command namespace in `runtime.commands`
+
+A guided-course plugin drives most of the app, so it lists well over a hundred exact command
+names. `runtime.commands` stops at 128, and the install review reduces the list to "use of N
+SolidCraft commands", which nobody reads. Proposed: an item in `runtime.commands` may be a
+namespace pattern, `drawing.*`, matching every command whose id starts with `drawing.`. A pattern
+is expanded at install against the commands the app has then. The install review shows one line
+per pattern with the commands it covers listed under it, and the approval record stores the
+expanded names, so a plugin gets exactly what the person saw. A command added to the namespace by a
+later app version is not covered until the plugin is reinstalled or updated and the review shows
+it. Patterns don't widen anything else: command-group permissions (files, designs, settings, other
+plugins) are still asked for separately, and a read entry still reaches only reads. A bare `*`, a `*` anywhere but after the last dot,
+or a pattern that matches nothing is refused. The cap of 128
+counts items as written, not expanded names.
+
+### Open work this leans on
+
+The panel controls in [#35535](https://github.com/tangency-labs/solidcraft/pull/35535),
+[#35536](https://github.com/tangency-labs/solidcraft/pull/35536),
+[#34446](https://github.com/tangency-labs/solidcraft/pull/34446),
+[#25116](https://github.com/tangency-labs/solidcraft/pull/25116) and
+[#26169](https://github.com/tangency-labs/solidcraft/pull/26169) are their authors' work and are
+not changed here. A guided panel uses whatever of them lands.
+
+### Open questions
+
+1. **Order.** We suggest 4a, 4b, 4c and 4e first (they are small and cover most lessons), then 4d,
+   4f and 4i, then 4h and 4g. 4j should land with the first of them, so plugins can adopt each one as it ships. Open.
+2. **4h.** Bundled, featured, or neither? Open.
+3. **4d.** Should the marker be allowed on any command, or only on commands the plugin lists in its
+   manifest and shows on the approval screen? Open.
