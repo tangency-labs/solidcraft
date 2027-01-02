@@ -243,13 +243,17 @@ fn proved_apart(
 
 /// Points whose convex hull holds a curve over an interval, each with the error bound of its
 /// coordinates.
-type Hull = Vec<(Point3, f64)>;
+pub(in crate::offset) type Hull = Vec<(Point3, f64)>;
 
 /// The [`Hull`] of `curve` over `interval`: that of [`Curve::piece_hull_points`], or the one
 /// read from the curve it is made of for a curve on a surface, an offset and a curve
 /// projected along its plane's normal. `None` for the other kinds, and where the points of
 /// the curve it is made of, or of its surface, cannot be read.
-fn hull(k: &Kernel, curve: &Curve, interval: &Extent1d) -> Result<Option<Hull>> {
+pub(in crate::offset) fn hull(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+) -> Result<Option<Hull>> {
     match curve.kind() {
         CurveKind::CrvOnSurf(c) => surface_curve_hull(k, c, interval),
         CurveKind::Offset(c) => Ok(offset_curve_hull(c, interval)),

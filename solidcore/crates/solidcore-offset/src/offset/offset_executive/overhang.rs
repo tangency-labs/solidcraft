@@ -134,7 +134,12 @@ fn edge_on_plane(k: &Kernel, b: &Brep, e: EdgeId, on: Point3, n: Vec3, tol: f64)
 /// `tol` of the plane through `on` of unit normal `n`: its distance, plus the point's error
 /// along `n`, plus the rounding of the distance (a difference and a three-term dot product,
 /// gamma(4) of the terms' magnitudes). A NaN is off the plane.
-fn points_on_plane(points: &[(Point3, f64)], on: Point3, n: Vec3, tol: f64) -> bool {
+pub(in crate::offset) fn points_on_plane(
+    points: &[(Point3, f64)],
+    on: Point3,
+    n: Vec3,
+    tol: f64,
+) -> bool {
     let reach = n.x.abs() + n.y.abs() + n.z.abs();
     points.iter().all(|&(p, err)| {
         let d = p - on;
