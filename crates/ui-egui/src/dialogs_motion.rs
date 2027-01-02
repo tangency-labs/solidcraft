@@ -2550,6 +2550,33 @@ mod tests {
     }
 
     #[test]
+    fn configuration_rule_stop_stays_reachable_in_a_narrow_window() {
+        // Beside a tall editor, then above one that takes the whole width.
+        for (width, height, browser) in [(1050, 700, false), (920, 640, true)] {
+            let mut h = editing_rule();
+            h.app.ui.show_browser = browser;
+            h.call("ui.resize", json!({"width":width,"height":height}));
+            h.frames(4);
+            let before = h.app.session.doc.clone();
+            let release = hold_work(&mut h);
+            click_config_handle(&mut h, "config:save_rule");
+            h.frames(4);
+            let job = h.app.deferred.as_ref().unwrap();
+            let stop = format!("operations:cancel:history:{}", job.serial);
+            let progress = job.progress.clone();
+            let panel = crate::scenario::rect_of("operations:panel").unwrap();
+            let card = crate::scenario::rect_of("dialog:card").unwrap();
+            assert!(!card.intersects(panel), "the rule editor {card:?} covers the Stop button on {panel:?}");
+            crate::test_support::click(&mut h, &stop);
+            assert!(progress.is_cancelled());
+            drop(release);
+            until_settled(&mut h);
+            assert!(h.app.changing_rule.is_none());
+            assert_eq!(h.app.session.doc, before);
+        }
+    }
+
+    #[test]
     fn configuration_rule_cancelled_in_operations_does_not_undo_the_previous_edit() {
         for change_visibility in [false, true] {
             let mut h = editing_rule();

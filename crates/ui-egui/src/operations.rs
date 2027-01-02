@@ -30,6 +30,7 @@ const SLIDE_S: f32 = 0.2;
 
 /// The panel's width, and a row's height.
 const WIDTH: f32 = 300.0;
+const MIN_WIDTH: f32 = 120.0;
 const ROW: f32 = 30.0;
 
 /// Waiting agent commands the panel shows as rows of their own, and as many of the history's; those
@@ -877,7 +878,24 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: Rect) {
     let height = 2.0 * pad + n * ROW + (n - 1.0).max(0.0) * gap;
     let bottom = app.frame_rate.top.filter(|top| top.is_finite() && *top > view.top()).map_or(view.bottom() - MARGIN, |top| top - 6.0);
     let at = Rect::from_min_max(pos2(view.right() - MARGIN - WIDTH, bottom - height), pos2(view.right() - MARGIN, bottom));
-    let column = crate::frame_rate::clear_corner_controls(app, &ctx, at, view);
+    let mut column = crate::frame_rate::clear_corner_controls(app, &ctx, at, view);
+    // A wide dialog such as the configuration table can leave less than WIDTH
+    // beside it. Once the panel reaches the left edge, its Stop button is still
+    // under the dialog. Shorten the bar and label, or try above the dialog.
+    if let Some(card) = app.viewport.dialog_rect.filter(|card| card.intersects(column)) {
+        let panes = crate::shell::covered_rects(app);
+        let fits = |r: Rect| view.contains_rect(r) && !panes.iter().any(|pane| pane.intersects(r));
+        let beside = Rect::from_min_max(column.min, pos2(card.left() - MARGIN, column.bottom()));
+        if beside.width() >= MIN_WIDTH && fits(beside) {
+            column = beside;
+        } else {
+            let above = at.translate(vec2(view.center().x - at.center().x, card.top() - MARGIN - at.bottom()));
+            let clear = crate::frame_rate::clear_corner_controls(app, &ctx, above, view);
+            if fits(clear) {
+                column = clear;
+            }
+        }
+    }
     let bottom = column.bottom();
     // Each row slides to its place: the rows above one that went move down into its place.
     let mut target = bottom - pad;
@@ -892,7 +910,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: Rect) {
         return;
     };
     let panel = Rect::from_min_max(pos2(column.left(), top - pad), pos2(column.right(), bottom));
-    if panel.height() <= 0.0 || panel.top() < view.top() || panel.width() < 120.0 {
+    if panel.height() <= 0.0 || panel.top() < view.top() || panel.width() < MIN_WIDTH {
         app.operations.panel_drew = false;
         return;
     }
