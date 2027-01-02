@@ -2335,11 +2335,19 @@ pub enum KeptDefinition {
     Offset(crate::surface::offset_definition::OffsetDefinition),
 }
 
+/// Whether a motion with the scale `scale` keeps every shape: no scale, or the same positive
+/// one on each axis, by the rule a round's, a corner's and a draft's transforms take it by.
+fn keeps_shape(scale: Option<Vec3>) -> bool {
+    scale.is_none_or(|s| are_same(s.x, s.y) && are_same(s.x, s.z) && s.x > EFF_ZERO)
+}
+
 impl KeptDefinition {
     /// Whether the definition follows a motion of its net by `scale`: a sweep's only
     /// under a uniform one ([`crate::surface::procedural_sweep::ProceduralSweep::follows`]);
-    /// a round's, a corner's and a drafted face's always (their own transforms refuse what
-    /// they cannot follow: a draft, a scale that is not uniform); a section blend's always (it
+    /// a round's, a corner's ([`corner::CornerDefinition::follows`]) and a drafted face's only
+    /// under a uniform and positive one ([`keeps_shape`], what their own transforms take), so
+    /// the net moves without them under any other (SolidCraft #45674: they refused it, and the
+    /// face stayed where it was while the body moved); a section blend's always (it
     /// keeps the motion); a foot blend's only under a rigid one (no scale, or 1 on every
     /// axis within rounding, [`crate::blend::foot_blend::FootBlendDefinition::follows`]): its
     /// legs, sagitta and bound are lengths it does not scale, and a mirror turns
@@ -2350,7 +2358,9 @@ impl KeptDefinition {
             Self::Sweep(_) => crate::surface::procedural_sweep::ProceduralSweep::follows(scale),
             Self::FootBlend(_) => crate::blend::foot_blend::FootBlendDefinition::follows(scale),
             Self::Offset(_) => crate::surface::offset_definition::OffsetDefinition::follows(scale),
-            Self::Round(_) | Self::Corner(_) | Self::Draft(_) | Self::SectionBlend(_) => true,
+            Self::Round(_) | Self::Draft(_) => keeps_shape(scale),
+            Self::Corner(c) => c.follows(scale),
+            Self::SectionBlend(_) => true,
         }
     }
 

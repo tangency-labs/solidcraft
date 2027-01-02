@@ -1248,12 +1248,29 @@ impl CornerDefinition {
         }
     }
 
+    /// Whether the definition follows a motion of its net with the scale `scale`: a uniform and
+    /// positive one, and for a Mixed corner only a rigid one (no scale, or 1 on every axis within
+    /// rounding, as `transform_matrix` passes for a rotation:
+    /// [`crate::blend::foot_blend::FootBlendDefinition::follows`]), as its ribbons' scalars are
+    /// not kept under a scale.
+    #[must_use]
+    pub fn follows(&self, scale: Option<Vec3>) -> bool {
+        match self {
+            Self::Mixed(_) => crate::blend::foot_blend::FootBlendDefinition::follows(scale),
+            Self::Ball(_)
+            | Self::Swept(_)
+            | Self::End(_)
+            | Self::Setback(_)
+            | Self::TightCorner(_) => super::keeps_shape(scale),
+        }
+    }
+
     /// Moves the definition with its net (`Transform`): its surfaces, curves, points and
     /// directions by the same motion; a uniform scale scales its lengths with them.
     ///
     /// # Errors
     ///
-    /// `InvalidInput` for a scale that is not uniform and positive (a corner's construction
+    /// `InvalidInput` for a scale it does not follow ([`Self::follows`]: a corner's construction
     /// is not kept under it); those of the surfaces' and curves' transforms.
     pub fn transform(
         &mut self,
@@ -1325,7 +1342,7 @@ impl CornerDefinition {
             }
             Self::Mixed(d) => {
                 // (its ribbons' scalars are not kept under a scale)
-                if scale.is_some() {
+                if !crate::blend::foot_blend::FootBlendDefinition::follows(scale) {
                     return Err(SolidError::invalid_input(
                         OP_TRANSFORM,
                         "a mixed corner's face moves rigidly",

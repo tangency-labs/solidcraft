@@ -336,6 +336,34 @@ fn a_moved_setback_fill_is_certified_again() {
     }
 }
 
+/// SolidCraft #45674: under a scale that is not uniform the fill's patches are left without
+/// their definition and go with the body, by 0.75 x 0.75 x 1 = 0.5625 in volume.
+#[test]
+fn a_setback_corner_is_scaled_unevenly_with_its_body() {
+    let (mut k, mut b, _) = round("issue_2369_g2_bar_corner.smb", &BAR);
+    assert_eq!(corner_faces(&b, CornerKind::Setback).len(), 6);
+    let (before, moved) = volume(&k, &mut b);
+    let scale = [
+        [0.75, 0.0, 0.0, 0.0],
+        [0.0, 0.75, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    solidcore::topology::brep::mirror::transform_matrix(&mut k, &mut b, &scale, true).unwrap();
+    assert!(corner_faces(&b, CornerKind::Setback).is_empty());
+    let (after, _) = volume(&k, &mut b);
+    assert!(check_brep(&mut k, &mut b, CheckLevel::Level2)
+        .unwrap()
+        .is_valid());
+    // The fill is within its tolerance (under 1e-3) of its definition over its own 6 patches
+    // alone, and both volumes are its net's: only the rounds' nets move them (`volume`).
+    let want = 0.5625 * before;
+    assert!(
+        (after - want).abs() <= 1e-7 * want + moved,
+        "volume {after}, want {want}"
+    );
+}
+
 #[test]
 fn a_setback_fill_off_its_rounds_is_refused() {
     let (k, b, _) = round("issue_2369_g2_bar_corner.smb", &BAR);
