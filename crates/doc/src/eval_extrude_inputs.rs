@@ -134,7 +134,7 @@ mod tests {
         other.holes.swap(0, 1);
         assert!(!input.matches(&other, 0.0, 3.0));
         let mut other = region;
-        let cad_values::Seg2::Arc { start, .. } = &mut other.holes[1].segs[0] else { unreachable!() };
+        let cad_values::Seg2::Arc { start, .. } = &mut other.holes[1].segs[0] else { panic!("expected an arc") };
         *start = -0.0;
         assert!(!input.matches(&other, 0.0, 3.0));
     }

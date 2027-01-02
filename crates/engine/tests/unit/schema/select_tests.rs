@@ -14,6 +14,8 @@ use crate::{Sel, Session};
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<SelectSetParams>(), &["add", "items"]);
     assert_keys(input_schema_for::<super::BoundaryParams>(), &["add", "body", "faces", "holes"]);
+    assert_keys(input_schema_for::<super::TangentFacesParams>(), &["add", "body", "faces"]);
+    assert_keys(input_schema_for::<super::RegionParams>(), &["add", "body", "faces"]);
     assert_keys(input_schema_for::<SelectClearParams>(), &[]);
     assert_keys(input_schema_for::<SelectFilterParams>(), &["mode"]);
     assert_keys(input_schema_for::<EdgeLoopParams>(), &["add", "body", "edge", "face"]);
@@ -353,6 +355,7 @@ fn every_selection_kind_is_taken() {
         json!({"type": "external_sketch_curve", "sketch": 2, "id": "c1"}),
         json!({"type": "external_sketch_point", "sketch": 2, "id": "p1"}),
         json!({"type": "sketch_constraint", "id": "k1"}),
+        json!({"type": "sketch_pattern", "id": "pat1"}),
         json!({"type": "profile", "sketch": 2, "index": 0}),
         json!({"type": "plane", "name": "XY"}),
         json!({"type": "construction_point", "name": "P"}),

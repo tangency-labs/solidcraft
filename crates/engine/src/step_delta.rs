@@ -35,6 +35,9 @@ pub const ABS_TOL: f64 = 1e-9;
 /// mm two centres of mass may differ by and count as the same: a rebuild of the same body settles
 /// its integrals no closer than this.
 const COM_TOL: f64 = 1e-6;
+/// Two inertia tensors are the same when no entry moved by more than this part of the trace, as
+/// `batch`'s `report` compares them.
+const INERTIA_TOL: f64 = 1e-6;
 
 type Xyz = [f64; 3];
 
@@ -186,7 +189,8 @@ impl StepState {
                             }
                         }
                         Some(o) => {
-                            if let Some(c) = changed(name, o, f) {
+                            let respread = || respread(name, o, f, self.kept.get(name).zip(after.kept.get(name)));
+                            if let Some(c) = changed(name, o, f).or_else(respread) {
                                 change.push(c);
                             }
                             if o.closed && !f.closed && f.error.is_none() {
@@ -375,6 +379,21 @@ fn changed(name: &str, old: &Figures, new: &Figures) -> Option<Value> {
     out.insert("name".into(), json!(name));
     out.extend(o);
     Some(Value::Object(out))
+}
+
+/// A rebuilt body whose other figures are all equal, with its material elsewhere: holes moved
+/// apart evenly about its middle. Its inertia is worked out only then, on the geometry before and
+/// after. `None` where it has not moved or has no exact inertia.
+fn respread(name: &str, old: &Figures, new: &Figures, kept: Option<(&solidcraft_kernel::Body, &solidcraft_kernel::Body)>) -> Option<Value> {
+    let (a, b) = kept?;
+    if !old.closed || !new.closed || old.error.is_some() || new.error.is_some() || a.same(b) {
+        return None;
+    }
+    let inertia = |body| solidcraft_kernel::measure_inertia(body).ok().flatten();
+    let (p, q) = (inertia(a)?, inertia(b)?);
+    let trace = (p[0][0] + p[1][1] + p[2][2]).abs().max((q[0][0] + q[1][1] + q[2][2]).abs());
+    let moved = p.iter().flatten().zip(q.iter().flatten()).any(|(x, y)| (x - y).abs() > INERTIA_TOL * trace);
+    moved.then(|| json!({"name": name, "inertia_changed": true}))
 }
 
 fn total_volume(bodies: &BTreeMap<String, Figures>) -> f64 {
