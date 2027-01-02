@@ -8330,3 +8330,101 @@ fn a_corner_keeps_its_ball_when_a_round_runs_past_a_narrow_wall_at_its_other_end
         );
     }
 }
+
+/// SolidCraft #46490: a round post stands half in front of a step and half in it, level with its top,
+/// and divides the step's top edge in two. A fillet of one of the two that is larger than the step is
+/// high ends on the post, and the other edge stays. It used to be cut as well, or the fillet was
+/// refused.
+///
+/// The post's wall goes on into the step as its whole cylinder, as it does for a smaller fillet, so at
+/// a depth `d` behind the step's side, `a` the axis's depth, the fillet is `p - sqrt(R^2 - (d - a)^2)`
+/// long, for an edge that starts `p` before the axis of a post of radius `R`. There it is
+/// `min(h, r - sqrt(r^2 - (r - d)^2))` high: it rolls past the step's foot, which the post interrupts.
+/// The volume is the integral of the two's product over `d` from 0 to `r`, here by Simpson's rule in
+/// `t`, `d = r sin^2 t`, which takes the roots out of both ends. Where `r` is more than `R + a` the post
+/// does not end the fillet, and it is refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // the expected volumes
+fn a_fillet_larger_than_a_step_ends_on_a_post_level_with_it() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    all_fixes();
+    let (l, p) = (60.0, 40.0);
+    let took = |r: f64, h: f64, post: f64, a: f64| {
+        let at = |t: f64| {
+            let d = r * t.sin() * t.sin();
+            let high = (r - (r * r - (r - d) * (r - d)).max(0.0).sqrt()).min(h);
+            let long = p - (post * post - (d - a) * (d - a)).max(0.0).sqrt();
+            high * long * 2.0 * r * t.sin() * t.cos()
+        };
+        let (n, mut sum) = (4000, 0.0);
+        let step = std::f64::consts::FRAC_PI_2 / f64::from(n);
+        for i in 0..=n {
+            let weight = match i {
+                _ if i == 0 || i == n => 1.0,
+                _ if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            sum += weight * at(step * f64::from(i));
+        }
+        (r <= post + a, sum * step / 3.0)
+    };
+    for (h, post, a) in [
+        (3.0, 5.0, 0.0),
+        (3.0, 5.0, 1.5),
+        (3.0, 6.0, -1.0),
+        (3.5, 2.5, 0.0),
+    ] {
+        for r in [2.0, 3.6, 4.0, 4.8] {
+            for edge_overflow in [EdgeOverflow::KeepEdges, EdgeOverflow::RollPast] {
+                let what = format!("post {post}, {a} behind, step {h}, r {r}, {edge_overflow:?}");
+                let plate = make_box([0.0; 3], [l, 32.0, 12.0]).unwrap();
+                let step = make_box([0.0, 10.0, 12.0], [l, 12.0, h]).unwrap();
+                let pin = make_cylinder([p, 10.0 + a, 12.0], post, h).unwrap();
+                let part = boolean(plate, step, BooleanOp::Union).unwrap().unwrap();
+                let part = boolean(part, pin, BooleanOp::Union).unwrap().unwrap();
+                let before = part.volume(1e-12).unwrap();
+                let edge = edge_at(&part, [13.0, 10.0, 12.0 + h]);
+                let options = BlendOptions {
+                    edge_overflow,
+                    ..BlendOptions::default()
+                };
+                let corners = Corners::Filled;
+                let made = blend_with(&part, Blend::Round, &[edge], &[r], &[], corners, options);
+                let (ends, want) = took(r, h, post, a);
+                if !ends {
+                    assert!(made.is_err(), "{what}: built");
+                    continue;
+                }
+                made.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert!(part.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+                let took = before - part.volume(1e-12).unwrap();
+                assert!(
+                    (took - want).abs() < 1e-5 * want,
+                    "{what}: {took} vs {want}"
+                );
+                // the edge past the post is whole
+                let past = (l + p + (post * post - a * a).sqrt()) / 2.0;
+                edge_at(&part, [past, 10.0, 12.0 + h]);
+            }
+        }
+    }
+    // two posts, and the edges on their outer sides picked: each ends on its own post, and the edge
+    // between the posts stays
+    for r in [3.2, 4.0, 4.8] {
+        let plate = make_box([0.0; 3], [100.0, 32.0, 12.0]).unwrap();
+        let mut part = make_box([0.0, 10.0, 12.0], [100.0, 12.0, 3.0]).unwrap();
+        part = boolean(plate, part, BooleanOp::Union).unwrap().unwrap();
+        for x in [p, 100.0 - p] {
+            let pin = make_cylinder([x, 10.0, 12.0], 5.0, 3.0).unwrap();
+            part = boolean(part, pin, BooleanOp::Union).unwrap().unwrap();
+        }
+        let before = part.volume(1e-12).unwrap();
+        let edges = [13.0, 87.0].map(|x| edge_at(&part, [x, 10.0, 15.0]));
+        blend(&part, Blend::Round, &edges, &[r, r], &[], Corners::Filled).unwrap();
+        assert!(part.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let want = 2.0 * took(r, 3.0, 5.0, 0.0).1;
+        let took = before - part.volume(1e-12).unwrap();
+        assert!((took - want).abs() < 1e-5 * want, "r {r}: {took} vs {want}");
+        edge_at(&part, [50.0, 10.0, 15.0]);
+    }
+}

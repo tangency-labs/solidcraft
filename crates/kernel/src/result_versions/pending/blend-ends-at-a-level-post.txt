@@ -1,0 +1,1 @@
+blend: a fillet larger than a step ends at a round post level with the step's top, and no longer cuts the step's edge beyond the post, which was not picked (#46490)
