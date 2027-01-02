@@ -23,6 +23,7 @@
 
 use super::seams::axis;
 use super::*;
+use crate::kernel::CurveNearest;
 use std::collections::BTreeSet;
 
 /// The least distance (mm) of a vertex from a pole that is an offset and not the rounding of a
@@ -46,10 +47,27 @@ const STEPS: usize = 16;
 /// that vertex alone (0 where it states none). `None` for a surface without poles, and for a vertex
 /// farther from each than its accuracy.
 pub fn pole_stood_for(surface: &BSurface, at: [f64; 3], stated: f64, own: f64) -> Option<[f64; 3]> {
-    let reach = stated.max((OWN_TOLERANCE_REACH * own).min(MAX_TOLERANCE));
+    let reach = pole_reach(stated, own);
     let at = Vec3::from(at);
     let poles = axis(surface)?.poles.into_iter().flatten().map(|p| (p.dist(at), p)).filter(|(gap, _)| *gap <= reach);
     poles.min_by(|(a, _), (b, _)| a.total_cmp(b)).map(|(_, p)| [p.x, p.y, p.z])
+}
+
+/// How far from a pole a vertex may stand for it ([`pole_stood_for`]).
+fn pole_reach(stated: f64, own: f64) -> f64 {
+    stated.max((OWN_TOLERANCE_REACH * own).min(MAX_TOLERANCE))
+}
+
+/// Whether the closed edge on `curve` over `interval`, its one vertex beside `pole`, lies wholly
+/// within the reach of that vertex ([`pole_stood_for`]): the rim of a small face the file keeps there
+/// (a cone's tip cut flat), and no edge that passes through the pole. With its vertex on the pole it
+/// would go round nothing. A point of the curve beyond the reach shows that it does not; that it
+/// does is proved of the whole curve, and a curve that proof can't bound is taken to.
+pub fn closed_edge_stays_by(pole: [f64; 3], curve: &BCurve, interval: [f64; 2], stated: f64, own: f64) -> bool {
+    let (pole, reach) = (Vec3::from(pole), pole_reach(stated, own) + ROUNDING);
+    let middle = CurveEval::new(curve).ok().and_then(|c| c.point(0.5 * (interval[0] + interval[1])));
+    middle.is_none_or(|p| p.dist(pole) <= reach)
+        && CurveNearest::new(curve, interval).and_then(|mut c| c.farthest(pole)).is_none_or(|far| far <= reach)
 }
 
 /// A vertex to put on a pole.
@@ -205,7 +223,7 @@ impl Assembly<'_> {
     /// How far from its written point vertex `v` may stand for a pole: what the file states for
     /// the part, and [`OWN_TOLERANCE_REACH`] of what it states for the vertex.
     fn vertex_accuracy(&self, v: u32) -> f64 {
-        self.tol.max(self.stated).max((OWN_TOLERANCE_REACH * self.own_tolerance(v)).min(MAX_TOLERANCE))
+        pole_reach(self.tol.max(self.stated), self.own_tolerance(v))
     }
 
     fn own_tolerance(&self, v: u32) -> f64 {
@@ -219,7 +237,8 @@ impl Assembly<'_> {
     /// Put vertex `v` on the pole of `seat`, the edge ends `ends` (edge, end) at it run to the
     /// pole; `off_a_face` says that it also bounds a face without the pole. Left as it is where
     /// that would leave an edge no length (both its vertices beside one pole: a small edge the file
-    /// keeps there), or put it farther off a curve than a record's tolerance covers.
+    /// keeps there) or nothing to go round (a closed one all beside the pole: a small face's rim), or
+    /// put it farther off a curve than a record's tolerance covers.
     fn seat(&mut self, v: u32, seat: &Seat, ends: &[(usize, usize)], seats: &BTreeMap<u32, Seat>, off_a_face: bool) -> R<bool> {
         let mut intervals: BTreeMap<usize, [f64; 2]> = BTreeMap::new();
         let (at, mut before, mut cover) = (self.vertex_at(v)?, 0.0_f64, 0.0_f64);
@@ -228,6 +247,11 @@ impl Assembly<'_> {
             let [a, b] = edge.vertices;
             let other = if k == 0 { b } else { a };
             if other != v && seats.get(&other).is_some_and(|s| s.pole.dist(seat.pole) <= self.vertex_accuracy(v)) {
+                return Ok(false);
+            }
+            let (stated, own) = (self.tol.max(self.stated), self.own_tolerance(v));
+            let pole = [seat.pole.x, seat.pole.y, seat.pole.z];
+            if other == v && k == 0 && closed_edge_stays_by(pole, &edge.curve, edge.interval, stated, own) {
                 return Ok(false);
             }
             let curve = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
@@ -310,8 +334,13 @@ fn nearest_from(curve: &CurveEval, natural: brep::Natural, interval: [f64; 2], k
     let mut best = (start, curve.point(start)?.dist(p));
     for _ in 0..STEPS {
         let Some((at, d)) = curve.derivs(best.0) else { break };
-        let t = (best.0 + (p - at).dot(d) / d.dot(d)).clamp(from, to);
-        let Some(gap) = t.is_finite().then(|| curve.point(t)).flatten().map(|x| x.dist(p)) else { break };
+        let t = best.0 + (p - at).dot(d) / d.dot(d);
+        // No step where the tangent gives none, or where the end's half of the interval is empty.
+        if !(t.is_finite() && from <= to) {
+            break;
+        }
+        let t = t.max(from).min(to);
+        let Some(gap) = curve.point(t).map(|x| x.dist(p)) else { break };
         if !(gap < best.1) {
             break;
         }

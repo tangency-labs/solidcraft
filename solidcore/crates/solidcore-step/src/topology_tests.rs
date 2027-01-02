@@ -18017,3 +18017,85 @@ fn a_vertex_where_two_seams_end_apart_stays_between_them() {
         }
     }
 }
+
+/// A cone of radius 10 mm and height 20 mm whose tip is cut flat at a radius of `tip`, in a file
+/// that states `uncertainty`.
+fn cut_cone(tip: f64, uncertainty: f64) -> p21::Exchange {
+    let (r, h, x, z) = (10.0, 20.0, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let mut w = W::default();
+    let (pl, pt) = ([r, 0.0, 0.0], [tip, 0.0, h]);
+    let (vl, vt) = (w.vertex(pl), w.vertex(pt));
+    let (low, top) = (w.circle([0.0; 3], z, x, r), w.circle([0.0, 0.0, h], z, x, tip));
+    let low = w.add(format!("EDGE_CURVE('',#{vl},#{vl},#{low},.T.)"));
+    let top = w.add(format!("EDGE_CURVE('',#{vt},#{vt},#{top},.T.)"));
+    let seam = w.line_edge((vl, pl), (vt, pt), true, 1.0);
+    let around = [w.oe(low, true), w.oe(seam, true), w.oe(top, false), w.oe(seam, false)];
+    let bound = w.bound(&around, true, true);
+    let place = w.axis([0.0; 3], neg(z), x);
+    let cone = w.add(format!("CONICAL_SURFACE('',#{place},{},{})", real(r), real(det::atan((r - tip) / h))));
+    let wall = w.face(&[bound], cone, true);
+    let ends = [(low, false, [0.0; 3], neg(z)), (top, true, [0.0, 0.0, h], z)].map(|(e, forward, at, normal)| {
+        let round = w.oe(e, forward);
+        let bound = w.bound(&[round], true, true);
+        let plane = w.plane(at, normal, x);
+        w.face(&[bound], plane, true)
+    });
+    solid_of(w, &[wall, ends[0], ends[1]], uncertainty)
+}
+
+/// tangency-labs/solidcraft#46168, review: a cone's tip is cut flat at a radius so small that the whole
+/// small face lies nearer the apex than the file's accuracy. Its rim is one closed edge, whose one
+/// vertex was put on the apex and left the rim behind it. The vertex stays where the file has it, and
+/// the body is the cut cone: pi h (R^2 + R r + r^2) / 3.
+#[test]
+fn the_rim_of_a_small_face_beside_a_cones_apex_keeps_its_vertex() {
+    for (uncertainty, tip) in [(0.01, 0.004), (0.005, 0.001), (0.005, 0.002), (0.01, 0.002), (0.05, 0.008), (0.05, 0.02)] {
+        let s = one_solid(&cut_cone(tip, uncertainty));
+        assert!(!s.sheet, "{tip} at {uncertainty}: {:?}", s.notes);
+        assert_eq!(s.brep.faces.len(), 3, "{tip} at {uncertainty}");
+        let (volume, check) = volume_and_check(&s);
+        assert!(check.is_valid(), "{tip} at {uncertainty}: {check}");
+        let by_formula = PI * 20.0 * (100.0 + 10.0 * tip + tip * tip) / 3.0;
+        assert!((volume - by_formula).abs() < 1e-6, "{tip} at {uncertainty}: {volume}, by formula {by_formula}");
+        assert!(s.brep.vertices.iter().any(|v| len3(sub3(v.point, [tip, 0.0, 20.0])) < 1e-9), "{tip}: {:?}", s.brep.vertices);
+    }
+}
+
+/// #46168, review: a closed edge may also pass through a pole. A ball of radius 12 mm is cut by a plane
+/// through its pole, 6 mm from its centre, along a circle whose one vertex is the pole, written beside
+/// it by no more than the 0.005 mm the file states. The circle reaches far from there, so the vertex is
+/// put on the pole: the cap above the plane is pi h^2 (3 r - h) / 3 with h = 6 mm.
+#[test]
+fn a_closed_edge_through_a_pole_has_its_vertex_put_on_it() {
+    let (r, x, z) = (12.0, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let (s60, c60) = (0.75_f64.sqrt(), 0.5);
+    let n = [s60, 0.0, c60];
+    for off in directions(2e-3).into_iter().chain([[0.0; 3]]) {
+        let mut w = W::default();
+        let v = w.vertex([off[0], off[1], r + off[2]]);
+        let centre = [6.0 * n[0], 0.0, 6.0 * n[2]];
+        // From the circle's centre to the pole.
+        let to = [-c60, 0.0, s60];
+        let circle = w.circle(centre, n, to, 108.0_f64.sqrt());
+        let rim = w.add(format!("EDGE_CURVE('',#{v},#{v},#{circle},.T.)"));
+        let round = w.oe(rim, true);
+        let bound = w.bound(&[round], true, true);
+        let place = w.axis([0.0; 3], z, x);
+        let ball = w.add(format!("SPHERICAL_SURFACE('',#{place},{})", real(r)));
+        let cap = w.face(&[bound], ball, true);
+        let back = w.oe(rim, false);
+        let bound = w.bound(&[back], true, true);
+        let plane = w.plane(centre, neg(n), to);
+        let flat = w.face(&[bound], plane, true);
+        // The circle has no closed form on the ball: the kernel makes its pcurve, as it does for the app.
+        let read = read_solids_with(&solid_of(w, &[cap, flat], 0.005), &KernelTrims);
+        assert!(read.failures.is_empty() && read.solids.len() == 1, "{off:?}: {:?}", read.failures);
+        let s = read.solids.into_iter().next().unwrap();
+        assert!(!s.sheet, "{off:?}: {:?}", s.notes);
+        assert!(s.brep.vertices.iter().any(|v| len3(sub3(v.point, [0.0, 0.0, r])) < 1e-9), "{off:?}: {:?}", s.brep.vertices);
+        let (volume, check) = volume_and_check(&s);
+        assert!(check.is_valid(), "{off:?}: {check}");
+        // The made pcurve is a fit, so the volume is the formula's to that and not to rounding.
+        assert!((volume - PI * 36.0 * 30.0 / 3.0).abs() < 1e-4, "{off:?}: {volume}");
+    }
+}

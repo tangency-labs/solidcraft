@@ -2724,3 +2724,82 @@ fn a_vertex_beside_one_at_the_pole_stays_off_it() {
         assert_eq!(after.position().get(), beside.1, "{rounding}");
     }
 }
+
+/// tangency-labs/solidcraft#46168, review: a cone of radius 10 mm and height 20 mm, its tip cut flat at a
+/// radius of 0.004 mm. The one vertex of that small rim is within its own tolerance of the apex, and so
+/// is all of the rim: on the apex it would go round nothing, so the vertex stays. The bottom's vertex
+/// states as much and is nowhere near.
+#[test]
+fn the_rim_of_a_small_face_beside_a_cones_apex_keeps_its_vertex() {
+    use solidcore_record::brep::{Curve, Frame, Surface};
+    let (r, h, tip) = (10.0, 20.0, 0.004);
+    let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let mut asm = Assembly::new(1e-6, None);
+    let low = asm.add_vertex([r, 0.0, 0.0]).unwrap();
+    let top = asm.add_vertex([tip, 0.0, h]).unwrap();
+    let round = |z: f64, radius: f64| Curve::Circle {
+        frame: Frame {
+            origin: [0.0, 0.0, z],
+            x_axis: x,
+            y_axis: y,
+        },
+        radius,
+    };
+    let (rim, _) = asm
+        .add_edge(1, round(0.0, r), [0.0, 2.0 * PI], [low, low])
+        .unwrap();
+    let (small, _) = asm
+        .add_edge(2, round(h, tip), [0.0, 2.0 * PI], [top, top])
+        .unwrap();
+    let line = Curve::Line {
+        start: [r, 0.0, 0.0],
+        end: [tip, 0.0, h],
+    };
+    let (seam, _) = asm.add_edge(3, line, [0.0, 1.0], [low, top]).unwrap();
+    let down = Frame {
+        origin: [0.0; 3],
+        x_axis: x,
+        y_axis: [0.0, -1.0, 0.0],
+    };
+    let cone = Surface::Cone {
+        frame: down,
+        radius_at_origin: r,
+        half_angle: det::atan((r - tip) / h),
+    };
+    let around = vec![(rim, true), (seam, true), (small, false), (seam, false)];
+    asm.add_face(1, cone, vec![Bound::Edges(around)], Some(0), true)
+        .unwrap();
+    for (e, forward, z, u_axis, v_axis) in [(rim, false, 0.0, y, x), (small, true, h, x, y)] {
+        let origin = [0.0, 0.0, z];
+        let plane = Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        };
+        let bound = Bound::Edges(vec![(e, forward)]);
+        asm.add_face(2 + e as u64, plane, vec![bound], Some(0), true)
+            .unwrap();
+    }
+    let shell = vec![(0, true), (1, true), (2, true)];
+    let solid = asm
+        .finish(1, "cone".into(), vec![shell], Kind::Solid)
+        .unwrap();
+    let mut ir = CadIr::empty();
+    write_body(&mut ir.geometry, &solid.brep, "test:cone", None).unwrap();
+    ir.finalize();
+    for v in &mut ir.geometry.vertices {
+        v.tolerance = Some(cadmpeg_ir::scalar::PositiveLength::new(0.01).unwrap());
+    }
+    let by_formula = PI * h * (r * r + r * tip + tip * tip) / 3.0;
+    // Read into a record as it is, and after the points are put on their poles for a writer.
+    for _ in 0..2 {
+        let s = one(&ir);
+        assert!(!s.sheet && s.brep.faces.len() == 3, "{:?}", s.notes);
+        assert!((volume(&s) - by_formula).abs() < 1e-6, "{}", volume(&s));
+        let (body, _) = solidcore_ops::Body::from_record(&s.brep, true).unwrap();
+        let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{check}");
+        seat_vertices_on_poles(&mut ir);
+        assert_eq!(top_of(&ir), [tip, 0.0, h]);
+    }
+}

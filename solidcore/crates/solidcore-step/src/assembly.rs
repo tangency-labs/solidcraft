@@ -56,7 +56,7 @@ mod tracked;
 mod walls;
 mod wound;
 
-pub use poles::pole_stood_for;
+pub use poles::{closed_edge_stays_by, pole_stood_for};
 
 /// Most control points in one direction of a schema spline.
 pub(crate) const MAX_SPLINE_POINTS: usize = solidcore_record::brep::MAX_SPLINE_CONTROLS;

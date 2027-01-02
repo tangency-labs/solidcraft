@@ -341,6 +341,17 @@ impl CurveNearest {
         let s = solidcore::curve::from_parameters::record_parameter(&self.record, self.interval, dropped.parameter, at);
         Some((s, dropped.distance))
     }
+
+    /// How far the point of the curve over the interval farthest from `p` lies: the kernel's
+    /// ([`solidcore::query::farthest_point::farthest_point`]) of a body of this one edge, proved by
+    /// bounds on the curve's pieces and not sampled. `None` where the curve has no B-spline to bound
+    /// (a traced intersection).
+    pub(crate) fn farthest(&mut self, p: Vec3) -> Option<f64> {
+        let mut wire = solidcore::topology::Brep::new_with_infinite_region().ok()?;
+        let (curve, interval) = (self.made.curve.clone(), self.made.interval);
+        solidcore::topology::brep::p5::create_wire_edge_from_curve(&mut self.kernel, &mut wire, curve, interval).ok()?;
+        solidcore::query::farthest_point::farthest_point(&self.kernel, &mut wire, c::vec3(p)).ok().map(|f| f.distance)
+    }
 }
 
 /// A curve record ready to evaluate.

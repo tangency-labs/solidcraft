@@ -6,8 +6,8 @@ use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::math::Point3;
 use cadmpeg_ir::topology::LoopBoundary;
 use cadmpeg_ir::units::FinitePoint3;
-use solidcore_record::brep::Surface;
-use solidcore_step::assembly::pole_stood_for;
+use solidcore_record::brep::{Curve, Surface};
+use solidcore_step::assembly::{closed_edge_stays_by, periodic_edge, pole_stood_for};
 
 use crate::{Model, geometry};
 
@@ -22,6 +22,7 @@ const ROUNDING: f64 = 1e-9;
 /// such a file held a point farther from the pole than all it stated.
 ///
 /// A vertex stays where an edge would be left without length, its other end beside the same pole,
+/// where a closed edge at it lies all beside the pole (the rim of a cone's tip cut flat),
 /// and where its point is also another vertex's that does not stand for the same pole.
 pub fn seat_vertices_on_poles(ir: &mut CadIr) {
     let moved = seats(ir);
@@ -72,6 +73,15 @@ fn seats(ir: &CadIr) -> BTreeMap<String, FinitePoint3> {
         {
             stay.extend([a, b]);
         }
+        // A closed edge has one vertex, at both its ends.
+        if let [a, b] = ends.as_slice()
+            && a == b
+            && let (Some((_, pole)), Some((_, own))) = (seats.get(a), at(&model, a))
+            && let Some((curve, interval)) = closed_curve(&model, edge)
+            && closed_edge_stays_by(*pole, &curve, interval, ROUNDING, own)
+        {
+            stay.insert(a);
+        }
     }
     let mut moved: BTreeMap<&str, [f64; 3]> = BTreeMap::new();
     let mut kept: HashSet<&str> = HashSet::new();
@@ -99,6 +109,26 @@ fn seats(ir: &CadIr) -> BTreeMap<String, FinitePoint3> {
             Some((point.to_string(), FinitePoint3::new(Point3::new(x, y, z))?))
         })
         .collect()
+}
+
+/// The curve of a closed `edge` and the edge's interval on it; `None` for an edge without one (a
+/// pole's own, of no length).
+fn closed_curve(model: &Model<'_>, edge: &cadmpeg_ir::topology::Edge) -> Option<(Curve, [f64; 2])> {
+    let carrier = model.curves.get(edge.carrier.curve()?.as_str())?;
+    let interval = edge.param_range()?.get();
+    match geometry::curve(&carrier.geometry, model.fit).ok()?? {
+        geometry::Carrier::Curve { curve, periodic } if periodic => {
+            periodic_edge(curve, interval).ok()
+        }
+        geometry::Carrier::Curve { curve, .. } => Some((curve, interval)),
+        geometry::Carrier::Stretched {
+            frame,
+            radii,
+            ahead,
+        } => Some((Curve::Ellipse { frame, radii }, interval.map(|t| t - ahead))),
+        // Neither closes.
+        geometry::Carrier::Parabola { .. } | geometry::Carrier::Hyperbola { .. } => None,
+    }
 }
 
 /// The vertices that bound `face`.

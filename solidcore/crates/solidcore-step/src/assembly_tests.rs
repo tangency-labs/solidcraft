@@ -3345,3 +3345,20 @@ fn a_vertex_within_its_own_tolerance_of_a_domes_pole_is_the_pole() {
     }
     assert!(!taken([0.0, 2.0, 0.0], Some(1e9)), "no vertex stands for points farther off than a record's tolerance may be");
 }
+
+/// tangency-labs/solidcraft#46168, review: whether a closed edge lies all beside a pole is asked of the
+/// whole curve. A circle of radius 0.005 mm, its plane 0.012 mm from the pole: with its centre 0.002 mm
+/// off the pole's axis, across from where the edge starts and where it is half way round, those two
+/// are sqrt(0.012^2 + 0.005^2 + 0.002^2) away and its farthest point, at neither, hypot(0.012, 0.007).
+#[test]
+fn a_closed_edge_is_beside_a_pole_only_with_all_of_its_curve() {
+    let frame = Frame { origin: [0.0, 2e-3, 1.2e-2], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let circle = BCurve::Circle { frame, radius: 5e-3 };
+    let (seen, farthest) = (1.73e-4_f64.sqrt(), det::hypot(1.2e-2, 7e-3));
+    let stays = |reach: f64| closed_edge_stays_by([0.0; 3], &circle, [0.0, std::f64::consts::TAU], reach, 0.0);
+    assert!(seen < 0.0135 && !stays(0.0135), "the start and the middle are within it, the curve is not");
+    assert!(!stays(farthest - 1e-7) && stays(farthest + 1e-7), "up to {farthest}");
+    // The tolerance of the vertex itself reaches half as far again.
+    let own = |own: f64| closed_edge_stays_by([0.0; 3], &circle, [0.0, std::f64::consts::TAU], 0.0, own);
+    assert!(!own(farthest / 1.5 - 1e-7) && own(farthest / 1.5 + 1e-7));
+}
