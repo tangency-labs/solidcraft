@@ -11501,6 +11501,166 @@ fn shape_index_matches_same_shape_for_lazy_moved_and_ready_bodies() {
 }
 
 #[test]
+fn immediate_eviction_matches_inserting_and_trimming_the_snapshot() {
+    check_immediate_eviction(0, false);
+}
+
+#[test]
+fn immediate_eviction_passes_on_the_debt_without_the_joint_stocks_pinned_ancestors() {
+    check_immediate_eviction(40, true);
+}
+
+fn check_immediate_eviction(owed: usize, with_stock: bool) {
+    use super::{CacheEntry, CachedEval, Change, EvalCache, ImportChange, KeptSlot, Store};
+    let shape = kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0)).unwrap();
+    let mut source = ModelBody::new("source".into(), shape.clone(), 1);
+    source.names = crate::naming::NameCell::known(Arc::new((0..6).map(|i| format!("F1:face:{i}")).collect()));
+    let mut shared = ModelBody::new("shared".into(), shape.clone(), 2);
+    shared.names = crate::naming::NameCell::same(&source);
+    let fresh = ModelBody::new("fresh".into(), shape, 3);
+    let mut state = ModelState { bodies: vec![shared, fresh].into(), ..Default::default() };
+    let mut pinned = 0;
+    if with_stock {
+        let post = |height| ModelBody::new("fresh".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(50.0, 50.0, height)).unwrap(), 1);
+        let source = post(500.0);
+        let mut stock = post(450.0);
+        stock.names = crate::naming::NameCell::same(&source);
+        pinned = source.body.retained_bytes();
+        assert!(pinned > 0);
+        state.frame_members.push(crate::frame::MemberRecord {
+            feature: 1,
+            line: "L1".into(),
+            body: "fresh".into(),
+            ends: [None; 2],
+            fitted: [None, None],
+            joint_stock: Some(Arc::new(stock)),
+            built: Some(state.bodies[1].body.clone()),
+        });
+    }
+    let state = Arc::new(state);
+    let whole = CachedEval {
+        error: None,
+        error_code: None,
+        failed_itself: false,
+        warning: None,
+        import_report: None,
+        repair: None,
+        lost_projections: None,
+        refused_faces: None,
+        tries_cut: false,
+        ms: 1.0,
+        state: state.clone(),
+        unchecked: None,
+        results: None,
+    };
+    let change = whole.with(Change::Import(ImportChange { bodies: Arc::from([]), threads: Arc::from([]), blocked: Arc::from([]) }));
+    let previous = Arc::new(ModelState::default());
+    let entry = CacheEntry {
+        key: 10,
+        feature: 2,
+        whole: whole.clone(),
+        bytes: 100 - owed,
+        kept_bytes: 7,
+        charged_from: Arc::downgrade(&previous),
+        cache_whole: true,
+        change: Some((3, change)),
+    };
+    // Only the full charge ties the incumbent. Missing the debt or the joint stock
+    // would make the candidate worth more, so the store would keep it.
+    let total = 100 + pinned;
+    let mut cache = EvalCache::with_budget(total);
+    if owed > 0 {
+        cache.owed.push((Arc::downgrade(&previous), owed));
+    }
+    // A prior cached body, shared at the end of the list, stays available.
+    let prior = Arc::new(state.bodies[1].clone());
+    cache.copies.0.push((Arc::downgrade(&state.bodies.as_slice()[1]), Arc::downgrade(&prior)));
+    let mut reference = Store::new(total);
+    let mut initial = Vec::new();
+    state.bodies[0].display_units(&mut initial);
+    for store in [&mut cache.states, &mut reference] {
+        assert!(store.put_with_display(20, whole.clone(), total, 1.0, &initial));
+        store.charge_display(|_| true, []);
+        assert!(store.dirty.is_empty());
+    }
+    let display = state.display_units();
+    assert!(!reference.put_with_display(10, whole, total, 1.0, &display));
+    let mut store = std::sync::Mutex::new(cache);
+    let kept = KeptSlot(Some(Arc::new(KeptResults::default())));
+    let (_, clones) = body_clones(|| entry.put(&store, &kept));
+    assert_eq!(clones, 0);
+    assert_eq!(kept.0.as_ref().unwrap().len(), 1);
+    assert_eq!(kept.0.as_ref().unwrap().bytes(), 7);
+    let cache = store.get_mut().unwrap();
+    assert!(cache.change(3).is_some());
+    assert!(Arc::ptr_eq(&cache.copies.of(&state.bodies, 1).unwrap(), &prior));
+    let check_debt = |cache: &EvalCache, from: &Arc<ModelState>| {
+        let mut debts = cache.owed.clone();
+        assert_eq!(super::take_owed(&mut debts, &Arc::downgrade(from)), 100);
+        assert!(debts.is_empty());
+    };
+    check_debt(cache, &state);
+    let got = &cache.states;
+    assert!(!got.map.contains_key(&10) && got.map.contains_key(&20));
+    assert_eq!(got.by_worth, reference.by_worth);
+    assert_eq!(got.floor.to_bits(), reference.floor.to_bits());
+    assert_eq!(got.bytes, reference.bytes);
+    assert_eq!(got.dirty, reference.dirty);
+    assert!(!got.dirty.is_empty());
+    assert_eq!(got.units.len(), reference.units.len());
+    for (id, unit) in &got.units {
+        assert_eq!(unit.holders, reference.units[id].holders);
+        assert_eq!(unit.payer, reference.units[id].payer);
+    }
+    assert!(state.bodies[0].names.retains_ancestors());
+    assert!(state.bodies[0].names.cached_names().is_some());
+
+    // Refresh the incumbent at the new floor. With no new bodies, the second
+    // transfer ties only through the unpaid 100 bytes and loses on its smaller key.
+    let incumbent = cache.states.get(20).unwrap();
+    let transfer = |key, from: &Arc<ModelState>| CacheEntry {
+        key,
+        feature: key,
+        whole: incumbent.with(Arc::new((**from).clone())),
+        bytes: 0,
+        charged_from: Arc::downgrade(from),
+        kept_bytes: 0,
+        cache_whole: true,
+        change: None,
+    };
+    let second = transfer(11, &state);
+    let next = second.whole.state.clone();
+    let (_, clones) = body_clones(|| second.put(&store, &KeptSlot::default()));
+    assert_eq!(clones, 0);
+    let cache = store.get_mut().unwrap();
+    check_debt(cache, &next);
+    assert_eq!(cache.states.map.len(), 1);
+    assert_eq!(cache.states.floor.to_bits(), cache.states.map[&20].worth.to_bits());
+
+    // The third transfer fits exactly and pays the debt once, plus its own pinned stock.
+    cache.set_budget(2 * total);
+    transfer(12, &next).put(&store, &KeptSlot::default());
+    let cache = store.into_inner().unwrap();
+    assert_eq!(cache.states.map[&12].bytes, total);
+    assert_eq!(cache.states.bytes, 2 * total);
+    assert!(cache.owed.is_empty());
+}
+
+#[test]
+fn immediate_eviction_requires_a_new_key_and_an_exact_first_victim() {
+    let mut store = super::Store::new(100);
+    assert!(store.evicted_on_insert(1, 200, 1.0).is_none());
+    store.put(5, (), 100, 1.0);
+    assert!(store.evicted_on_insert(5, 200, 1.0).is_none());
+    assert!(store.evicted_on_insert(6, 100, 1.0).is_none());
+    assert!(store.evicted_on_insert(4, 100, 1.0).is_some());
+    assert!(store.evicted_on_insert(4, 100, 2.0).is_none());
+    assert!(store.evicted_on_insert(4, usize::MAX, 1.0).is_none());
+    store.budget = 200;
+    assert!(store.evicted_on_insert(4, 100, 1.0).is_none());
+}
+
+#[test]
 fn over_budget_pinned_snapshot_skips_body_clones_but_keeps_the_change() {
     use super::{CacheEntry, CachedEval, Change, EvalCache, ImportChange, KeptSlot};
     let block = |name: &str, width| ModelBody::new(name.into(), kernel::box_solid(Vec3::ZERO, Vec3::new(width, 2.0, 3.0)).unwrap(), 1);
