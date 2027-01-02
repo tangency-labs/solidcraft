@@ -3212,6 +3212,112 @@ fn plan_mode_changes_nothing_in_the_design() {
     assert!(app.agent_chat.items.iter().any(|i| matches!(i, Item::Approval { answer: Some(false), .. })), "the card shows it wasn't run");
 }
 
+/// #36103 review: under Allow everything with each edit approved by hand, the question about an
+/// export into a slicer project names the file it writes and the one it reads the print settings
+/// from, alone and in a batch, for an endpoint's model and for an agent program. It showed only the
+/// key an answer is remembered under, `file.export_3mf (reads a preset)`.
+#[test]
+fn approving_edits_by_hand_names_both_files_of_an_export_with_a_preset() {
+    for kind in [agents::Kind::Acp, agents::Kind::Api] {
+        for id in ["file.export_3mf", "file.save_mesh"] {
+            let step = json!({"command": id, "params": {"path": "/tmp/lid.3mf", "preset": "/tmp/petg.3mf"}});
+            for (method, params) in [("engine.execute", step.clone()), ("engine.batch", json!({"commands": [boxed(0.0), step.clone()]}))] {
+                let (mut app, tx) = app_in_a_turn();
+                app.preferences.ai_permissions = agents::Mode::All;
+                app.agent_chat.running_kind = Some(kind);
+                app.agent_chat.manual_edits = Some(ManualEdits { from: "plan".into(), to: None });
+                app.agent_chat.mode = "plan".into();
+                app.agent_chat.plan_approved = true;
+                let _asked = ask(&tx, method, params);
+                frame(&mut app);
+                let Some(Item::Approval { title, answer: None, .. }) = app.agent_chat.items.last() else {
+                    panic!("{kind:?} {method} {id}: no question");
+                };
+                assert!(title.contains("write /tmp/lid.3mf, with the print settings read from /tmp/petg.3mf"), "{kind:?} {method}: {title}");
+            }
+        }
+    }
+}
+
+/// #36103 review: an agent program exports without a question, so it may use any file name. Where the
+/// user approves its changes by hand, a name that can't be shown whole is refused instead of asked
+/// about with a part missing, alone and in a batch: two such files could look the same on the card.
+#[test]
+fn approving_by_hand_refuses_a_preset_name_that_cannot_be_shown_whole() {
+    let get = |r: Receiver<Value>| r.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    let long = format!("/tmp/{}.3mf", "deep/".repeat(300));
+    for by_plan in [true, false] {
+        for (path, preset, key) in [("/tmp/lid.3mf", long.as_str(), "preset"), ("/tmp/li\u{8}d.3mf", "/tmp/petg.3mf", "path")] {
+            let step = json!({"command": "file.export_3mf", "params": {"path": path, "preset": preset}});
+            for (method, params) in [("engine.execute", step.clone()), ("engine.batch", json!({"commands": [boxed(0.0), step.clone()]}))] {
+                let (mut app, tx) = app_in_a_turn();
+                app.agent_chat.running_kind = Some(agents::Kind::Acp);
+                if by_plan {
+                    app.preferences.ai_permissions = agents::Mode::All;
+                    app.agent_chat.manual_edits = Some(ManualEdits { from: "plan".into(), to: None });
+                    app.agent_chat.mode = "plan".into();
+                    app.agent_chat.plan_approved = true;
+                } else {
+                    app.preferences.ai_permissions = agents::Mode::Ask;
+                }
+                let asked = ask(&tx, method, params);
+                frame(&mut app);
+                assert!(app.agent_chat.held.is_empty(), "{method} {key}: nothing waits for an answer");
+                let error = get(asked)["error"].as_str().unwrap_or_default().to_string();
+                assert!(error.contains(&format!("`{key}` can't be shown whole")), "{method} {key}: {error}");
+            }
+        }
+    }
+}
+
+/// #36103 review: with each edit approved by hand, one answer lets a whole batch run, so its question
+/// names the modelling steps beside the export that asks by itself, with a preset and without one.
+/// Only the export was named, also where the permission setting asks before each change. Reads are
+/// not named, and of many steps the rest are counted.
+#[test]
+fn approving_a_batch_by_hand_names_its_modelling_steps_beside_the_export() {
+    for (preset, by_plan) in [(None, true), (Some("/tmp/petg.3mf"), true), (None, false), (Some("/tmp/petg.3mf"), false)] {
+        let mut to = json!({"path": "/tmp/lid.3mf"});
+        if let Some(preset) = preset {
+            to["preset"] = json!(preset);
+        }
+        let mut steps = vec![json!({"command": "document.inspect", "params": {}}), json!({"command": "file.export_3mf", "params": to})];
+        steps.extend((0..8).map(|i| boxed(20.0 * f64::from(i))));
+        let (mut app, tx) = app_in_a_turn();
+        app.preferences.ai_permissions = if by_plan { agents::Mode::All } else { agents::Mode::Ask };
+        app.agent_chat.running_kind = Some(agents::Kind::Api);
+        if by_plan {
+            app.agent_chat.manual_edits = Some(ManualEdits { from: "plan".into(), to: None });
+            app.agent_chat.mode = "plan".into();
+            app.agent_chat.plan_approved = true;
+        }
+        let _asked = ask(&tx, "engine.batch", json!({"commands": steps}));
+        frame(&mut app);
+        let Some(Item::Approval { title, answer: None, .. }) = app.agent_chat.items.last() else {
+            panic!("{preset:?}: no question");
+        };
+        assert!(title.contains("/tmp/lid.3mf") && preset.is_none_or(|p| title.contains(p)), "{title}");
+        assert!(title.ends_with(&format!("; and the changes {} (+2)", ["solid.box"; 6].join(", "))), "{title}");
+        assert!(!title.contains("inspect"), "{title}");
+    }
+}
+
+/// #36103 review: an agent program may write files without a question, so in a batch that asks for
+/// another step its export into a slicer project is one of the changes named after it. It was only
+/// counted when it came after six of them; it is named with both its files wherever it is.
+#[test]
+fn a_batch_approved_by_hand_names_a_preset_export_that_comes_late() {
+    solidcraft_engine_app::install();
+    crate::i18n::install();
+    let mut steps = vec![json!({"command": "edit.undo", "params": {}})];
+    steps.extend((0..8).map(|i| boxed(20.0 * f64::from(i))));
+    steps.push(json!({"command": "file.export_3mf", "params": {"path": "/tmp/lid.3mf", "preset": "/tmp/petg.3mf"}}));
+    let batch = json!({"commands": steps});
+    let question = gate::by_hand("batch: edit.undo".into(), "engine.batch", &batch, gate::Reach::OwnFiles, false);
+    let export = "file.export_3mf: write /tmp/lid.3mf, with the print settings read from /tmp/petg.3mf";
+    assert_eq!(question, format!("batch: edit.undo; and the changes edit.undo, {}, {export} (+3)", ["solid.box"; 5].join(", ")));
+}
+
 /// A plan approved with "Yes, manually approve edits" makes each design change ask, even under
 /// Auto-allow model edits, until the agent's mode moves on from the one that answer chose; New
 /// chat ends it too. Approved with "auto mode", changes go by the permission setting (#19571).

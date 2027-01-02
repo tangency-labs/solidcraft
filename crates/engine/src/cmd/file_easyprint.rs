@@ -6,6 +6,7 @@
 use serde_json::{Value, json};
 use solidcraft_io::Format;
 
+use super::print_face::ForPrint;
 use crate::easyprint::{self, MAX_BYTES};
 use crate::params::{bad, bool_, str_};
 use crate::{Result, Session};
@@ -36,6 +37,23 @@ pub(super) fn export_bodies(s: &Session, cmd: &str, named: &[String], format: Fo
 /// [`export_bodies`], with `separate` writing each body of a 3MF as an object of its own, laid on
 /// its own print face, so the slicer can arrange the bodies of one component apart (#35939).
 pub(super) fn export_bodies_as(s: &Session, cmd: &str, named: &[String], format: Format, separate: bool) -> Result<Exported> {
+    export_bodies_into(s, cmd, named, format, separate, None)
+}
+
+/// [`export_bodies_as`], a 3MF written into the slicer project `project` when one is given (#34951).
+///
+/// A slicer puts the objects of its own project where the file has them, and arranges only what
+/// another program wrote. So the objects are laid out beside each other here: each body is laid on
+/// its print face with its centre over the origin, and two of them would lie in one place. An STL
+/// holds no print settings, so a 3MF that can't be written is an error then, not an STL.
+pub(super) fn export_bodies_into(
+    s: &Session,
+    cmd: &str,
+    named: &[String],
+    format: Format,
+    separate: bool,
+    project: Option<&solidcraft_io::SlicerProject>,
+) -> Result<Exported> {
     let mut bodies = named.to_vec();
     if bodies.is_empty() {
         bodies = s.selected_items()?.into_iter().filter_map(|x| if let crate::Sel::Body { name } = x { Some(name) } else { None }).collect();
@@ -51,7 +69,8 @@ pub(super) fn export_bodies_as(s: &Session, cmd: &str, named: &[String], format:
     let together = !separate && (format.takes("objects") || format == Format::STEP);
     let parts = if together { sent_component_parts(s, &bodies) } else { Vec::new() };
     let mut doc = s.doc.painted(&*s.world_state()?);
-    let mut laid = super::print_face::lay_on_print_faces(s, &mut doc, &bodies, &parts);
+    let how = ForPrint { side_by_side: project.is_some(), ..ForPrint::SLICER };
+    let mut laid = super::print_face::place_for_print(s, &mut doc, &bodies, &parts, how);
     // What meshing the bodies reported goes with the print-face warnings. Only a 3MF has parts.
     let write = |format: Format| {
         let parts = if format.takes("objects") { parts.as_slice() } else { &[] };
@@ -59,7 +78,7 @@ pub(super) fn export_bodies_as(s: &Session, cmd: &str, named: &[String], format:
             &doc,
             &bodies,
             parts,
-            solidcraft_io::PartsAs::OneMesh,
+            solidcraft_io::ThreeMfLayout { parts_as: solidcraft_io::PartsAs::OneMesh, project },
             format,
             &s.doc.name,
             &s.doc.metadata,
@@ -70,7 +89,7 @@ pub(super) fn export_bodies_as(s: &Session, cmd: &str, named: &[String], format:
     let mut fell_back = false;
     let ((bytes, notes), ext) = match (format, write(format)) {
         (_, Ok(b)) => (b, format.extension()),
-        (f, Err(_)) if f == Format::THREE_MF => {
+        (f, Err(_)) if f == Format::THREE_MF && project.is_none() => {
             fell_back = true;
             (write(Format::STL_BINARY)?, "stl")
         }

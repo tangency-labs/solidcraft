@@ -58,12 +58,17 @@ impl FormatWriter for Writer {
         // Reject an incomplete selection before a caller writes the file.
         let failures = if what.bodies.is_empty() { MeshFailures::KeepSuccessfulBodies } else { MeshFailures::RequireAllSelected };
         // Face tags promise a mesh per body with no transform (docs/formats/3mf-face-tags.md),
-        // and a file sent to a slicer keeps each body an object of its own mesh (#28199).
-        let share = !self.tagged && what.parts_as == PartsAs::Components;
+        // and a file sent to a slicer keeps each body an object of its own mesh (#28199). So does one
+        // written into a slicer's project (#34951): its place on the bed is measured on the meshes.
+        let share = !self.tagged && what.parts_as == PartsAs::Components && what.project.is_none();
         let (objects, copies, notes) = crate::threemf_objects(&sel, failures, self.tagged, share, what.quality)?;
         let index = |n: &String| objects.iter().position(|o| &o.name == n);
         let parts: Vec<(String, Vec<usize>)> = what.parts.iter().map(|(p, names)| (p.clone(), names.iter().filter_map(index).collect())).collect();
-        let bytes = crate::threemf::write_3mf_placed(&objects, &copies, &parts, &crate::threemf_metadata(what.meta), what.thumbnail, what.parts_as)?;
+        let meta = crate::threemf_metadata(what.meta);
+        let bytes = match what.project {
+            Some(project) => crate::write_3mf_into_project(&objects, &parts, &meta, what.thumbnail, what.parts_as, project)?,
+            None => crate::threemf::write_3mf_placed(&objects, &copies, &parts, &meta, what.thumbnail, what.parts_as)?,
+        };
         Ok((bytes, notes))
     }
 }

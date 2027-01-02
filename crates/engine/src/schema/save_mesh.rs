@@ -88,6 +88,14 @@ pub struct SaveMeshKeys {
     /// other formats. Default: body.
     #[serde(default)]
     pub objects: Option<MeshObjects>,
+    /// 3MF only: a Bambu Studio or OrcaSlicer project 3MF whose print settings the file keeps, as
+    /// `file.export_3mf`'s `preset` does: the printer, filament and process it was saved with. The
+    /// file opens in that slicer as its project, the objects on the middle of its bed (where
+    /// they are across it, with a warning, when the project gives no printable area). Never the file
+    /// at `path` itself. Refused with another format, and with a `slicer` that reads no such project
+    /// (PrusaSlicer, Cura). Default: none.
+    #[serde(default)]
+    pub preset: Option<String>,
     /// True saves each body with a print face (`body.print_face`) laid on it, as a slicer export
     /// lays it: turned so the face points down at Z = 0, its centre of mass over the origin. Each
     /// body is laid on its own, so several land on the origin together; a part of a 3MF object
@@ -111,7 +119,8 @@ pub struct SaveMeshKeys {
     /// True lays the parts out beside each other in rows, 5 mm apart and each standing on Z = 0, so
     /// none lies over another: on its print face if it has one, unless `lay_on_print_faces` is
     /// false. An object with parts (`objects: component`) is laid out as one. The design itself is not
-    /// changed. Default: false, every body where it lies.
+    /// changed. Default: false, every body where it lies; true for a file sent to `slicer` with a
+    /// `preset`, as a slicer does not arrange the objects of its own project.
     #[serde(default)]
     pub side_by_side: Option<bool>,
     /// OBJ only: write exact non-seam B-rep creases (and, when grouped, boundary edges between

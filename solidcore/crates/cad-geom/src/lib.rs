@@ -165,6 +165,7 @@ mod plate_layout_tests;
 pub mod plate_samples;
 pub mod point_layout;
 pub mod polyline;
+pub mod print_bed;
 pub mod process_drift;
 pub mod process_spread;
 pub mod profile;

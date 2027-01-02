@@ -150,12 +150,23 @@ fn close_discards(params: &Value) -> bool {
     !matches!(params.get("discard"), None | Some(Value::Null) | Some(Value::Bool(false)))
 }
 
+/// Whether an export with `params` also reads a second file: `preset`, a slicer project whose print
+/// settings it copies into the file it writes (`file.export_3mf`, `file.save_mesh`,
+/// `file.send_to_slicer`). "Always allow" remembers it under a key of its own, so an answer given for
+/// writing an export never covers reading another file into it (#36103 review). Those commands only:
+/// another one does not read a `preset` it is given, and its question names what it does use.
+fn reads_preset(id: &str, params: &Value) -> bool {
+    matches!(id, "file.export_3mf" | "file.save_mesh" | "file.send_to_slicer") && params.get("preset").is_some_and(|preset| !preset.is_null())
+}
+
 /// The key "Always allow" remembers for the command `id` (registered) run with `params`.
 fn approval_key(id: &str, params: &Value) -> String {
     if id == "assembly.propagate" && propagate_writes(params) {
         PROPAGATE_WRITE_KEY.into()
     } else if id == "document.close" && close_discards(params) {
         CLOSE_DISCARD_KEY.into()
+    } else if reads_preset(id, params) {
+        format!("{id} (reads a preset)")
     } else {
         id.into()
     }
@@ -524,30 +535,7 @@ fn command_on(id: &str, params: &Value, undo_left: usize, reach: Reach, unsaved:
         || matches!(id, "render.export" | "render.start" | "document.close")
         || matches!(id, "weld.library.set" | "weld.library.delete" | "weld.library.import")
         || crate::library_places::writes(id);
-    // The question says which program a send to a slicer would start.
-    // An app is named by its `target`: the user added it, and the question says which one starts.
-    let with_slicer = |question: String| {
-        let program = if id.ends_with("send_to_app") {
-            params.get("target")
-        } else if id.ends_with("save_mesh") || id.ends_with("send_to_slicer") {
-            params.get("slicer")
-        } else {
-            None
-        };
-        match program.and_then(Value::as_str) {
-            // An app: the command it would start, as its template says, so the user can see what runs.
-            Some(program) if id.ends_with("send_to_app") => match solidcraft_engine::apps::describe(program) {
-                Some(command) => format!(
-                    "{question}, send to {} (starts: {})",
-                    program.chars().take(200).collect::<String>(),
-                    command.chars().take(400).collect::<String>()
-                ),
-                None => format!("{question}, send to {}", program.chars().take(200).collect::<String>()),
-            },
-            Some(program) => format!("{question}, send to {}", program.chars().take(200).collect::<String>()),
-            None => question,
-        }
-    };
+    let with_slicer = |question: String| with_program(id, params, question);
     // The model leaves the machine: the user is asked, whatever the agent says about consent.
     if id == "file.open_in_easyprint" {
         return Verdict::Ask(format!("{id}, upload the model to Printables' servers (EasyPrint)"));
@@ -564,6 +552,12 @@ fn command_on(id: &str, params: &Value, undo_left: usize, reach: Reach, unsaved:
             |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default().chars().filter(|c| !c.is_control()).take(200).collect::<String>();
         return Verdict::Ask(format!("{id}: update and save the designs under {} that link {}", shown("root"), shown("path")));
     }
+    // An export into a slicer project reads one file and writes another: the question says which, each
+    // name whole. Two files in one deep folder differ only at the end of their names, so a name cut
+    // short would not say which of them is meant, and one that can't be shown whole is refused.
+    if reads_preset(id, params) {
+        return unshown_preset_file(id, params).map_or_else(|| Verdict::Ask(preset_question(id, params)), Verdict::Refuse);
+    }
     if id == "inspect.parameter_variants"
         && let Some(export) = params.get("export").filter(|v| !v.is_null())
     {
@@ -577,6 +571,102 @@ fn command_on(id: &str, params: &Value, undo_left: usize, reach: Reach, unsaved:
         return Verdict::Ask(with_slicer(id.to_string()));
     }
     Verdict::Run { change: !reads_only(id) }
+}
+
+/// `question` about the command `id`, saying which program a send to a slicer or an app would start.
+/// An app is named by its `target`: the user added it, and the question says which one starts.
+fn with_program(id: &str, params: &Value, question: String) -> String {
+    let program = if id.ends_with("send_to_app") {
+        params.get("target")
+    } else if id.ends_with("save_mesh") || id.ends_with("send_to_slicer") {
+        params.get("slicer")
+    } else {
+        None
+    };
+    match program.and_then(Value::as_str) {
+        // An app: the command it would start, as its template says, so the user can see what runs.
+        Some(program) if id.ends_with("send_to_app") => match solidcraft_engine::apps::describe(program) {
+            Some(command) => format!(
+                "{question}, send to {} (starts: {})",
+                program.chars().take(200).collect::<String>(),
+                command.chars().take(400).collect::<String>()
+            ),
+            None => format!("{question}, send to {}", program.chars().take(200).collect::<String>()),
+        },
+        Some(program) => format!("{question}, send to {}", program.chars().take(200).collect::<String>()),
+        None => question,
+    }
+}
+
+/// The parameter that says where the command `id`, given a preset ([`reads_preset`]), writes: the file,
+/// or the folder a sent file is kept in.
+fn written_key(id: &str) -> &'static str {
+    if id == "file.send_to_slicer" { "copy_to" } else { "path" }
+}
+
+/// Why the user can't be asked about the command `id`, given a preset ([`reads_preset`]): the name of
+/// one of its two files can't be shown whole.
+fn unshown_preset_file(id: &str, params: &Value) -> Option<String> {
+    let whole = |name: &str| !name.chars().any(char::is_control) && name.chars().count() <= LONGEST_SHOWN_PATH;
+    let key = [written_key(id), "preset"].into_iter().find(|key| !params.get(key).and_then(Value::as_str).is_none_or(whole))?;
+    Some(format!(
+        "{id}: `{key}` can't be shown whole to the user who is asked: it has a control character or is longer than {LONGEST_SHOWN_PATH} characters. Use another name or a shorter folder"
+    ))
+}
+
+/// [`unshown_preset_file`] for a request, also in a step of a batch. An agent program exports without
+/// a question, so [`request_on`] lets it use any name; where the user approves its changes by hand,
+/// a question is asked after all, and this says that it can't be (#36103 review).
+pub fn unshown_preset(method: &str, params: &Value) -> Option<String> {
+    let of = |step: &Value| {
+        let (id, params) = (resolve(command_of(step)?)?, step.get("params")?);
+        reads_preset(id, params).then(|| unshown_preset_file(id, params))?
+    };
+    match method {
+        "engine.execute" => of(params),
+        "engine.batch" => params.get("commands")?.as_array()?.iter().find_map(of),
+        _ => None,
+    }
+}
+
+/// What the command `id`, given a preset ([`reads_preset`]), does with its two files, for the user
+/// who is asked: the file it writes (or the folder a sent one is kept in; without `copy_to` it goes to
+/// the slicer folder, which needs no naming) and the one it reads the print settings from. A question with a
+/// name that can't be shown as it is does not reach the user ([`unshown_preset`]); it has its control
+/// characters replaced, and of a longer one the end, which tells files apart. The slicer a send starts
+/// is named after them, whoever asks: the gate, or the user's approval of each change (#36103 review).
+fn preset_question(id: &str, params: &Value) -> String {
+    let shown = |key: &str| {
+        let name = params.get(key).and_then(Value::as_str).unwrap_or("?");
+        let before = name.chars().count().saturating_sub(LONGEST_SHOWN_PATH);
+        let end = name.chars().skip(before).map(|c| if c.is_control() { char::REPLACEMENT_CHARACTER } else { c });
+        (before > 0).then_some('\u{2026}').into_iter().chain(end).collect::<String>()
+    };
+    let written = written_key(id);
+    let question = if id == "file.send_to_slicer" && params.get(written).is_none_or(Value::is_null) {
+        tr!("ui.agent_chat_preset_send_question", command = id, preset = &shown("preset"))
+    } else {
+        tr!("ui.agent_chat_preset_question", command = id, path = &shown(written), preset = &shown("preset"))
+    };
+    with_program(id, params, question)
+}
+
+/// The longest path a question shows whole, in characters: several times what Windows takes without
+/// its long paths (260), and still a text a card can hold.
+const LONGEST_SHOWN_PATH: usize = 1024;
+
+/// How many of a batch's asking steps the question names ([`batch_question`]).
+const SHOWN_STEPS: usize = 6;
+
+/// The question a batch asks, from what each of its steps would ask, in their order, and whether the
+/// step reads a second file ([`reads_preset`]). One answer lets the whole batch run, so after the
+/// first [`SHOWN_STEPS`] every step that reads a file is still named, and the rest are counted
+/// (#36103 review).
+fn batch_question(asks: &[(String, bool)]) -> String {
+    let shown: Vec<&str> = asks.iter().enumerate().filter(|(i, (_, reads))| *i < SHOWN_STEPS || *reads).map(|(_, (ask, _))| ask.as_str()).collect();
+    let more = asks.len() - shown.len();
+    let shown = shown.join("; ");
+    format!("batch: {}", if more == 0 { shown } else { tr!("ui.agent_chat_batch_more", steps = &shown, count = &more.to_string()) })
 }
 
 /// One request from the agent's tools: `method` and its `params` as the control channel has them.
@@ -617,7 +707,7 @@ pub fn request_on(method: &str, params: &Value, undo_left: usize, reach: Reach, 
                 match command_on(id, s.get("params").unwrap_or(&Value::Null), undo_left, reach, unsaved) {
                     Verdict::Refuse(e) => return Verdict::Refuse(e),
                     Verdict::Unknown(e) => return Verdict::Unknown(e),
-                    Verdict::Ask(a) => asks.push(a),
+                    Verdict::Ask(a) => asks.push((a, reads_preset(resolve(id).unwrap_or(id), s.get("params").unwrap_or(&Value::Null)))),
                     Verdict::Run { change: c } => {
                         change |= c;
                         if resolve(id) == Some("edit.undo") {
@@ -628,11 +718,7 @@ pub fn request_on(method: &str, params: &Value, undo_left: usize, reach: Reach, 
                     }
                 }
             }
-            if asks.is_empty() {
-                Verdict::Run { change }
-            } else {
-                Verdict::Ask(format!("batch: {}", asks.into_iter().take(6).collect::<Vec<_>>().join("; ")))
-            }
+            if asks.is_empty() { Verdict::Run { change } } else { Verdict::Ask(batch_question(&asks)) }
         }
         // A picture saved to a file names it.
         // The folders the request may use (`allow_paths`, `design_folders`) are the chat's own
@@ -737,16 +823,61 @@ pub fn asking_keys_on(method: &str, params: &Value, undo_left: usize, reach: Rea
 }
 
 /// A request as an approval card says it: the command, or a batch's commands.
+///
+/// An export that reads a preset names both its files here too ([`preset_question`]), alone and as
+/// a step of a batch: the user who approves each change by hand is asked with these words
+/// (#36103 review).
 pub fn describe(method: &str, params: &Value) -> String {
+    let with_preset = |step: &Value| {
+        let (id, params) = (resolve(command_of(step)?)?, step.get("params")?);
+        reads_preset(id, params).then(|| preset_question(id, params))
+    };
     match method {
+        "engine.execute" => with_preset(params).unwrap_or_else(|| tool_key(method, params)),
         "engine.batch" => {
             let steps = params.get("commands").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+            if steps.iter().any(|step| with_preset(step).is_some()) {
+                let named = |step: &Value| {
+                    let id = command_of(step).unwrap_or("?");
+                    with_preset(step).map_or_else(|| (resolve(id).unwrap_or(id).to_string(), false), |question| (question, true))
+                };
+                return batch_question(&steps.iter().map(named).collect::<Vec<_>>());
+            }
             let ids: Vec<&str> = steps.iter().filter_map(command_of).map(|id| resolve(id).unwrap_or(id)).take(6).collect();
             let more = if steps.len() > ids.len() { format!(" (+{})", steps.len() - ids.len()) } else { String::new() };
             format!("batch: {}{more}", ids.join(", "))
         }
         _ => tool_key(method, params),
     }
+}
+
+/// `question`, which a request asks ([`request_on`]), for a user who approves each change by hand: a
+/// batch's names only the steps that ask it, and the answer lets the others run too, so those that
+/// change the design are named after them (#36103 review). `reach` and `unsaved` as it was asked.
+pub fn by_hand(question: String, method: &str, params: &Value, reach: Reach, unsaved: bool) -> String {
+    if method != "engine.batch" {
+        return question;
+    }
+    let steps = params.get("commands").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let nothing = Value::Null;
+    // Whether a step asks does not hang on the undo steps left, except for an undo, which is named.
+    let change = |step: &Value| {
+        let (id, params) = (command_of(step)?, step.get("params").unwrap_or(&nothing));
+        let quiet = matches!(command_on(id, params, usize::MAX, reach, unsaved), Verdict::Run { change: true });
+        let id = resolve(id)?;
+        let reads = reads_preset(id, params);
+        quiet.then(|| (if reads { preset_question(id, params) } else { id.to_string() }, reads))
+    };
+    let changes: Vec<(String, bool)> = steps.iter().filter_map(change).collect();
+    if changes.is_empty() {
+        return question;
+    }
+    // As in [`batch_question`]: a step that reads a file is named wherever it is.
+    let named: Vec<&str> =
+        changes.iter().enumerate().filter(|(i, (_, reads))| *i < SHOWN_STEPS || *reads).map(|(_, (change, _))| change.as_str()).collect();
+    let more = changes.len() - named.len();
+    let rest = if more == 0 { String::new() } else { format!(" (+{more})") };
+    tr!("ui.agent_chat_batch_changes", question = &question, changes = &format!("{}{rest}", named.join(", ")))
 }
 
 /// The MCP server saves the pictures it hands back in its own scratch folder, inside its
@@ -1911,6 +2042,178 @@ mod tests {
         }
         // The command itself is judged the same way whatever was remembered.
         assert!(matches!(request("engine.execute", &real, 0), Verdict::Ask(_)));
+    }
+
+    /// #36103 review: "Always allow" for an export is not an answer for one that also reads a
+    /// slicer project and copies its print settings into the file: the two have their own keys,
+    /// alone and in a batch, and the question names the file read and the file written, whatever
+    /// the preset's name looks like.
+    #[test]
+    fn always_allow_for_an_export_does_not_cover_one_that_reads_a_preset() {
+        crate::i18n::install();
+        solidcraft_engine_app::install();
+        for id in ["file.export_3mf", "file.save_mesh"] {
+            let step = |params: Value| json!({"command": id, "params": params});
+            let with_preset = format!("{id} (reads a preset)");
+            for plain in [json!({"path": "out.3mf"}), json!({"path": "out.3mf", "preset": null})] {
+                assert_eq!(asking_keys("engine.execute", &step(plain.clone()), 0), [id], "{plain}");
+            }
+            for preset in ["mine.3mf", "/home/u/projects/mine.3mf", "mine"] {
+                let params = json!({"path": "out.3mf", "preset": preset});
+                assert_eq!(asking_keys("engine.execute", &step(params.clone()), 0), [with_preset.as_str()], "{params}");
+                let batch = json!({"commands": [step(json!({"path": "plain.3mf"})), step(params.clone())]});
+                assert_eq!(asking_keys("engine.batch", &batch, 0), [id, with_preset.as_str()], "{params}");
+                assert!(
+                    matches!(exec(id, params.clone()), Verdict::Ask(q) if q.contains("write out.3mf") && q.contains(&format!("read from {preset}"))),
+                    "{params}"
+                );
+            }
+            let spelled = json!({"id": format!(" {} ", id.to_uppercase()), "params": {"path": "out.3mf", "preset": "mine.3mf"}});
+            assert_eq!(tool_key("engine.execute", &spelled), with_preset);
+        }
+    }
+
+    /// #36103 review: the question about a preset shows both names whole, so two files of one deep
+    /// folder are told apart. They were cut at 200 characters, before the files' own names. A name that
+    /// can't be shown whole is refused, alone and as a step of a batch, instead of shown without a part.
+    #[test]
+    fn the_question_about_a_preset_shows_both_names_whole_or_refuses() {
+        crate::i18n::install();
+        solidcraft_engine_app::install();
+        let folder = format!("/home/u/{}", "deep folder/".repeat(20));
+        for id in ["file.export_3mf", "file.save_mesh"] {
+            let export = |path: &str, preset: &str| exec(id, json!({"path": path, "preset": preset}));
+            for (out, preset) in [("a.3mf", "mine.3mf"), ("a.3mf", "theirs.3mf"), ("b.3mf", "mine.3mf")] {
+                let (out, preset) = (format!("{folder}{out}"), format!("{folder}{preset}"));
+                let Verdict::Ask(question) = export(&out, &preset) else { panic!("a write asks") };
+                assert!(question.contains(&format!("write {out}, with the print settings read from {preset}")), "{question}");
+            }
+            let edge = "x".repeat(LONGEST_SHOWN_PATH);
+            assert!(matches!(export("a.3mf", &edge), Verdict::Ask(question) if question.contains(&edge)));
+            for unshown in [format!("{edge}x"), "mi\u{8}ne.3mf".to_string()] {
+                for (path, preset, key) in [(unshown.as_str(), "mine.3mf", "path"), ("a.3mf", unshown.as_str(), "preset")] {
+                    assert!(matches!(export(path, preset), Verdict::Refuse(why) if why.contains(&format!("`{key}`"))), "{id} {key}");
+                    let step = json!({"command": id, "params": {"path": path, "preset": preset}});
+                    let batch = request("engine.batch", &json!({"commands": [step]}), 0);
+                    assert!(matches!(batch, Verdict::Refuse(_)), "{batch:?}");
+                }
+            }
+        }
+    }
+
+    /// (#34951) A send reads the print settings of a project too, so its question names the project, the
+    /// slicer, and the folder the file is kept in when it is given one, and "Always allow" for a plain
+    /// send does not cover it. A name that can't be shown whole is refused, the folder's as well.
+    #[test]
+    fn a_send_that_reads_a_preset_names_the_project_and_the_slicer() {
+        crate::i18n::install();
+        solidcraft_engine_app::install();
+        let id = "file.send_to_slicer";
+        let key = |params: &Value| asking_keys("engine.execute", &json!({"command": id, "params": params}), 0);
+        let plain = json!({"slicer": "orca"});
+        assert_eq!(key(&plain), [id]);
+        for (folder, says) in [
+            (None, "write a file with the print settings read from mine.3mf"),
+            (Some("prints"), "write prints, with the print settings read from mine.3mf"),
+        ] {
+            let mut params = json!({"slicer": "orca", "preset": "mine.3mf"});
+            if let Some(folder) = folder {
+                params["copy_to"] = json!(folder);
+            }
+            assert_eq!(key(&params), ["file.send_to_slicer (reads a preset)"]);
+            let Verdict::Ask(question) = exec(id, params) else { panic!("a send asks") };
+            assert!(question.contains(says) && question.ends_with("send to orca"), "{question}");
+        }
+        let unshown = "x".repeat(LONGEST_SHOWN_PATH + 1);
+        for (params, named) in [
+            (json!({"slicer": "orca", "preset": unshown}), "`preset`"),
+            (json!({"slicer": "orca", "preset": "mine.3mf", "copy_to": unshown}), "`copy_to`"),
+        ] {
+            assert!(matches!(exec(id, params), Verdict::Refuse(why) if why.contains(named)), "{named}");
+        }
+    }
+
+    /// #36103 review: a user who approves each change by hand was asked about a send's files without
+    /// the slicer it starts, for a send alone and for one among the steps of a batch.
+    #[test]
+    fn a_send_approved_by_hand_names_the_slicer_it_starts() {
+        crate::i18n::install();
+        solidcraft_engine_app::install();
+        for (command, params, files) in [
+            ("file.send_to_slicer", json!({"slicer": "orca", "preset": "mine.3mf", "copy_to": "prints"}), "write prints"),
+            ("file.send_to_slicer", json!({"slicer": "orca", "preset": "mine.3mf"}), "write a file"),
+            ("file.save_mesh", json!({"slicer": "orca", "preset": "mine.3mf", "path": "out.3mf"}), "write out.3mf"),
+        ] {
+            let send = json!({"command": command, "params": params});
+            let said = describe("engine.execute", &send);
+            assert!(said.starts_with(&format!("{command}: {files}")) && said.contains("mine.3mf"), "{said}");
+            assert!(said.ends_with(", send to orca"), "{said}");
+            assert!(matches!(request("engine.execute", &send, 0), Verdict::Ask(asked) if asked == said), "{said}");
+            let batch = json!({"commands": [{"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1}}, send]});
+            assert_eq!(describe("engine.batch", &batch), format!("batch: solid.box; {said}"));
+            let by_hand = by_hand("batch: edit.undo".into(), "engine.batch", &batch, Reach::OwnFiles, false);
+            assert_eq!(by_hand, format!("batch: edit.undo; and the changes solid.box, {said}"));
+        }
+    }
+
+    /// #36103 review: only the commands that read a `preset` get the question about it. Another
+    /// file command given one by mistake is still asked about by what it does use, its folder.
+    #[test]
+    fn a_preset_given_to_another_command_leaves_its_question_alone() {
+        crate::i18n::install();
+        solidcraft_engine_app::install();
+        let ask = |params: Value| match exec("file.locks", params) {
+            Verdict::Ask(question) => question,
+            other => panic!("{other:?}"),
+        };
+        let plain = ask(json!({"folder": "/allowed/designs"}));
+        assert!(plain.contains("/allowed/designs"), "{plain}");
+        let params = json!({"folder": "/allowed/designs", "preset": "mine.3mf"});
+        let given = ask(params.clone());
+        assert!(given.starts_with(&plain) && !given.contains("print settings"), "{given}");
+        assert_eq!(asking_keys("engine.execute", &json!({"command": "file.locks", "params": params}), 0), ["file.locks"]);
+    }
+
+    /// #36103 review: the card shows the whole question of a batch that reads presets. It took the
+    /// text after `batch: ` for a list of command names, cut it at the commas and kept three
+    /// pieces, so of four presets the last two were not shown to the user who was asked.
+    #[test]
+    fn the_card_of_a_batch_shows_every_preset_it_reads() {
+        solidcraft_engine_app::install();
+        crate::i18n::install();
+        let step = |i: usize| json!({"command": "file.export_3mf", "params": {"path": format!("out{i}.3mf"), "preset": format!("mine{i}.3mf")}});
+        let Verdict::Ask(question) = request("engine.batch", &json!({"commands": (0..4).map(step).collect::<Vec<_>>()}), 0) else {
+            panic!("a batch that writes files asks");
+        };
+        let shown = crate::agent_label::card_title(solidcraft_ui_text::Locale::for_language("en"), &question);
+        for i in 0..4 {
+            assert!(shown.contains(&format!("write out{i}.3mf, with the print settings read from mine{i}.3mf")), "{shown}");
+        }
+    }
+
+    /// #36103 review: one answer lets a whole batch run, so its question names every file a step
+    /// reads settings from, wherever the step is, and says how many steps it leaves out. Before, it
+    /// named the first six and left the rest out without a word.
+    #[test]
+    fn a_batch_names_every_preset_it_reads_and_counts_what_it_leaves_out() {
+        crate::i18n::install();
+        solidcraft_engine_app::install();
+        let plain = |i: usize| json!({"command": "file.export_3mf", "params": {"path": format!("out{i}.3mf")}});
+        let into = |i: usize| json!({"command": "File.Export_3MF", "params": {"path": format!("into{i}.3mf"), "preset": format!("mine{i}.3mf")}});
+        let ask = |steps: Vec<Value>| match request("engine.batch", &json!({"commands": steps}), 0) {
+            Verdict::Ask(question) => question,
+            other => panic!("{other:?}"),
+        };
+        let mut steps: Vec<Value> = (0..8).map(plain).collect();
+        steps.insert(7, into(1));
+        steps.push(into(2));
+        let question = ask(steps);
+        for i in [1, 2] {
+            assert!(question.contains(&format!("write into{i}.3mf, with the print settings read from mine{i}.3mf")), "{question}");
+        }
+        assert!(question.contains("out5.3mf") && !question.contains("out6.3mf") && question.ends_with("; and 2 more"), "{question}");
+        let six = ask((0..6).map(plain).collect());
+        assert!(six.contains("out5.3mf") && !six.contains("more"), "{six}");
     }
 
     /// Closing a design and throwing away its unsaved changes asks every agent, an agent program

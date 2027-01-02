@@ -10,9 +10,9 @@
 use serde_json::{Value, json};
 use solidcraft_io::Format;
 
-use super::easyprint::{Exported, export_bodies_as};
-use super::export_laid_to;
+use super::easyprint::{Exported, export_bodies_into};
 use super::print_face::ForPrint;
+use super::{export_laid_to, slicer_project, with_bed_note};
 use crate::apps;
 use crate::params::bad;
 use crate::schema::save_mesh::SlicerDelivery;
@@ -80,6 +80,9 @@ pub(super) struct Send<'a> {
     pub name: Option<&'a str>,
     /// Only for [`Dest::Folder`].
     pub copy: Option<Copy>,
+    /// A 3MF for a slicer only: the slicer project (its path) whose print settings the file keeps
+    /// (#34951).
+    pub preset: Option<&'a str>,
     pub single_instance: bool,
     pub wait: Wait,
     /// An app only: send a copy of the design file (`sc`) instead of a mesh; `format` is then not read.
@@ -104,21 +107,32 @@ pub(super) fn send(s: &mut Session, r: Send<'_>) -> Result<Value> {
     if !target.target().accepts(format_name(r.format)) {
         return Err(bad(r.cmd, format!("{} does not take {}", target.name, format_name(r.format))));
     }
+    if r.preset.is_some() && !target.target().projects {
+        return Err(bad(
+            r.cmd,
+            format!("{} does not take the print settings of a Bambu Studio or OrcaSlicer project: send it the bodies without `preset`", target.name),
+        ));
+    }
     let mut out = match r.dest {
         Dest::Path(path) => {
+            let project = slicer_project(r.preset, r.cmd, Some(path))?;
             let how = ForPrint { side_by_side: r.side_by_side, ..ForPrint::SLICER };
-            export_laid_to(s, path, r.format, &r.bodies, &r.parts, r.quality, how, None)?
+            let layout = solidcraft_io::ThreeMfLayout { parts_as: solidcraft_io::PartsAs::Components, project: project.as_ref() };
+            with_bed_note(export_laid_to(s, path, r.format, &r.bodies, &r.parts, r.quality, how, layout, r.preset, None)?, project.as_ref())
         }
-        Dest::Folder => write_in_folder(s, &r)?,
+        Dest::Folder => {
+            let project = slicer_project(r.preset, r.cmd, None)?;
+            with_bed_note(write_in_folder(s, &r, project.as_ref())?, project.as_ref())
+        }
     };
     let path = out.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
     deliver(&target, &path, r.single_instance, r.wait, &mut out);
     Ok(out)
 }
 
-/// Write the bodies into the slicer folder.
-fn write_in_folder(s: &mut Session, r: &Send<'_>) -> Result<Value> {
-    let Exported { bytes, ext, fell_back, bodies, laid } = export_for(s, r)?;
+/// Write the bodies into the slicer folder, a 3MF into the slicer project `project` when one is given.
+fn write_in_folder(s: &mut Session, r: &Send<'_>, project: Option<&solidcraft_io::SlicerProject>) -> Result<Value> {
+    let Exported { bytes, ext, fell_back, bodies, laid } = export_for(s, r, project)?;
     if let Some(copy) = &r.copy {
         // The file the user keeps: named after the design (or the one body sent), in their folder,
         // and the slicer opens it.
@@ -126,11 +140,14 @@ fn write_in_folder(s: &mut Session, r: &Send<'_>) -> Result<Value> {
         // The file replaced in place has the name alone, and Windows can't make `Aux.stl`: `_`
         // first, as Insert STEP's split files get. A numbered one (`Aux-v1.stl`) is a plain file.
         let bare = if solidcraft_io::vfs::is_windows_device_name(&stem) { format!("_{stem}") } else { stem.clone() };
-        // Replacing is for the user's own kept copy: never for the file that is open in SolidCraft.
-        let overwrite = copy.overwrite && !is_open_file(s, &copy.dir, &bare, ext);
+        // Replacing is for the user's own kept copy: never for the file that is open in SolidCraft, nor
+        // for the slicer project the print settings come from, whose own objects would be lost.
+        let kept = copy.dir.join(format!("{bare}.{ext}"));
+        let is_preset = r.preset.is_some_and(|preset| solidcraft_io::vfs::same_file(preset, &kept.to_string_lossy()));
+        let overwrite = copy.overwrite && !is_preset && !is_open_file(s, &copy.dir, &bare, ext);
         let (file, numbered, version) = if overwrite {
-            let (file, numbered) =
-                slicer_files::write_copy(&copy.dir, &bare, ext, &bytes).map_err(|e| EngineError::Other(format!("{}: {e}", copy.dir.display())))?;
+            let (file, numbered) = slicer_files::write_copy(&copy.dir, &bare, ext, &bytes, r.preset)
+                .map_err(|e| EngineError::Other(format!("{}: {e}", copy.dir.display())))?;
             (file, numbered, None)
         } else {
             let (file, n) =
@@ -156,7 +173,8 @@ fn write_in_folder(s: &mut Session, r: &Send<'_>) -> Result<Value> {
         return Ok(json!({"path": file.to_string_lossy(), "bytes": bytes.len(), "format": ext, "numbered": false, "version": version}));
     }
 
-    let (file, numbered) = slicer_files::write(&dir, &stem, ext, &bytes).map_err(|e| EngineError::Other(format!("{}: {e}", dir.display())))?;
+    let (file, numbered) =
+        slicer_files::write(&dir, &stem, ext, &bytes, r.preset).map_err(|e| EngineError::Other(format!("{}: {e}", dir.display())))?;
     let mut out = json!({"path": file.to_string_lossy(), "bytes": bytes.len(), "format": ext, "numbered": numbered, "stl_fallback": fell_back});
     laid.report(&mut out);
     Ok(out)
@@ -172,8 +190,9 @@ fn is_open_file(s: &Session, dir: &std::path::Path, stem: &str, ext: &str) -> bo
     }
 }
 
-/// The bytes to send: the bodies as a mesh, as STEP, or a copy of the design file.
-fn export_for(s: &Session, r: &Send<'_>) -> Result<Exported> {
+/// The bytes to send: the bodies as a mesh (a 3MF into `project`, when one is given), as STEP, or a
+/// copy of the design file.
+fn export_for(s: &Session, r: &Send<'_>, project: Option<&solidcraft_io::SlicerProject>) -> Result<Exported> {
     if r.design {
         // The folder the copy will be in decides the relative paths of its links.
         let dir = match &r.copy {
@@ -184,7 +203,7 @@ fn export_for(s: &Session, r: &Send<'_>) -> Result<Exported> {
         let bytes = super::design_copy_bytes(s, r.cmd, &at.to_string_lossy())?;
         return Ok(Exported { bytes, ext: "sc", fell_back: false, bodies: Vec::new(), laid: Default::default() });
     }
-    export_bodies_as(s, r.cmd, &r.bodies, r.format, r.separate)
+    export_bodies_into(s, r.cmd, &r.bodies, r.format, r.separate, project)
 }
 
 /// Send to an app the user added: write the file in the send folder (or the copy folder), start the
@@ -200,7 +219,7 @@ fn send_app(s: &mut Session, r: &Send<'_>) -> Result<Value> {
     if !matches!(r.dest, Dest::Folder) {
         return Err(bad(r.cmd, "an app is sent the file in the send folder"));
     }
-    let mut out = write_in_folder(s, r)?;
+    let mut out = write_in_folder(s, r, None)?;
     let path = out.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
     // What the template calls the format: the one written, which is an STL when a 3MF could not be.
     let written = if out.get("stl_fallback").and_then(Value::as_bool) == Some(true) { "stl" } else { format };
@@ -381,7 +400,7 @@ mod tests {
     fn step_sent(s: &mut Session, dir: &std::path::Path) -> (Value, solidcraft_geom::Aabb3, cad_values::Vec3) {
         let mut request = design_send(Some(Copy { dir: dir.to_path_buf(), overwrite: false }));
         (request.design, request.format, request.bodies) = (false, Format::STEP, vec!["Block".into()]);
-        let out = write_in_folder(s, &request).unwrap();
+        let out = write_in_folder(s, &request, None).unwrap();
         let mut read = Session::default();
         read.execute("file.insert_step", &json!({"path": out["path"], "up": "z", "link": false})).unwrap();
         let state = read.model.state();
@@ -432,6 +451,7 @@ mod tests {
             side_by_side: false,
             name: None,
             copy,
+            preset: None,
             single_instance: false,
             separate: false,
             wait: Wait::No,
@@ -450,7 +470,7 @@ mod tests {
         let open = dir.join(format!("{}.sc", slicer_files::copy_stem(&s.doc.name, &[])));
         std::fs::write(&open, b"the saved design").unwrap();
         s.path = Some(open.to_string_lossy().into_owned());
-        let out = write_in_folder(&mut s, &design_send(Some(Copy { dir: dir.clone(), overwrite: true }))).unwrap();
+        let out = write_in_folder(&mut s, &design_send(Some(Copy { dir: dir.clone(), overwrite: true })), None).unwrap();
         assert_eq!(std::fs::read(&open).unwrap(), b"the saved design", "the open file is untouched");
         assert!(out["path"].as_str().unwrap().ends_with("-v1.sc") && out["version"] == 1, "{out}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -466,14 +486,14 @@ mod tests {
         let copy = |overwrite| Some(Copy { dir: dir.clone(), overwrite });
         let file = |out: &Value| std::path::Path::new(out["path"].as_str().unwrap()).file_name().unwrap().to_string_lossy().into_owned();
         // The design's name, then one body's.
-        let out = write_in_folder(&mut s, &design_send(copy(true))).unwrap();
+        let out = write_in_folder(&mut s, &design_send(copy(true)), None).unwrap();
         assert_eq!(file(&out), "_Aux.sc", "{out}");
         let mut mesh = design_send(copy(true));
         (mesh.design, mesh.format, mesh.bodies) = (false, Format::STL_BINARY, vec!["nul".into()]);
-        let out = write_in_folder(&mut s, &mesh).unwrap();
+        let out = write_in_folder(&mut s, &mesh, None).unwrap();
         assert_eq!(file(&out), "_nul.stl", "{out}");
         // A numbered copy is no device and keeps the name it always had.
-        let out = write_in_folder(&mut s, &design_send(copy(false))).unwrap();
+        let out = write_in_folder(&mut s, &design_send(copy(false)), None).unwrap();
         assert_eq!(file(&out), "Aux-v1.sc", "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -484,8 +504,8 @@ mod tests {
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Part"})).unwrap();
         let mut request = design_send(None);
         request.name = Some("Chosen private design");
-        let a = write_in_folder(&mut s, &request).unwrap();
-        let b = write_in_folder(&mut s, &request).unwrap();
+        let a = write_in_folder(&mut s, &request, None).unwrap();
+        let b = write_in_folder(&mut s, &request, None).unwrap();
         assert_ne!(a["path"], b["path"], "{a} {b}");
         assert_eq!(b["version"].as_u64(), a["version"].as_u64().map(|v| v + 1));
         assert!(std::path::Path::new(a["path"].as_str().unwrap()).exists() && std::path::Path::new(b["path"].as_str().unwrap()).exists());
@@ -494,9 +514,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-send-sc-copy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let copy = || Some(Copy { dir: dir.clone(), overwrite: false });
-        let c = write_in_folder(&mut s, &design_send(copy())).unwrap();
+        let c = write_in_folder(&mut s, &design_send(copy()), None).unwrap();
         let first = std::fs::read(c["path"].as_str().unwrap()).unwrap();
-        let d = write_in_folder(&mut s, &design_send(copy())).unwrap();
+        let d = write_in_folder(&mut s, &design_send(copy()), None).unwrap();
         assert_eq!((c["version"].as_u64(), d["version"].as_u64()), (Some(1), Some(2)), "{c} {d}");
         assert!(c["path"].as_str().unwrap().ends_with("-v1.sc") && d["path"].as_str().unwrap().ends_with("-v2.sc"));
         assert_eq!(std::fs::read(c["path"].as_str().unwrap()).unwrap(), first, "the first copy is untouched");

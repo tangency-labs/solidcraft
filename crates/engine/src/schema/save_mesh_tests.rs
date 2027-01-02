@@ -38,6 +38,7 @@ fn schemas_and_the_key_check_agree() {
             "named_selections",
             "objects",
             "path",
+            "preset",
             "quality",
             "side_by_side",
             "single_instance",

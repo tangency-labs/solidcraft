@@ -78,7 +78,19 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<Export3mfParams>(),
-        &["bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "objects", "path", "quality", "side_by_side", "visible_only"],
+        &[
+            "bodies",
+            "chord",
+            "curved_faces",
+            "flat_faces",
+            "lay_on_print_faces",
+            "objects",
+            "path",
+            "preset",
+            "quality",
+            "side_by_side",
+            "visible_only",
+        ],
     );
     assert_keys(
         input_schema_for::<ExportUrdfParams>(),

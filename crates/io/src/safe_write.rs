@@ -381,11 +381,22 @@ fn open_to_flush(path: &Path) -> std::io::Result<fs::File> {
 /// and refuses creating temporary files or backups beside it (#23097).
 fn is_document_portal(path: &Path) -> bool {
     #[cfg(test)]
-    if tests::SIMULATE_PORTAL.with(std::cell::Cell::get) {
+    if tests::SIMULATE_PORTAL.with(std::cell::Cell::get) || tests::PORTAL_FOLDER.with_borrow(|f| f.as_ref().is_some_and(|f| path.starts_with(f))) {
         return true;
     }
     let runtime = std::env::var_os("XDG_RUNTIME_DIR");
     document_portal_subpath(path, runtime.as_deref().map(Path::new)).is_some()
+}
+
+/// Whether writing `path` would write over `other`: a file of a document portal is emptied and
+/// written where it is, under all its names, and the portal gives each name a number of its own, so
+/// a hard link of `other` there is told by what it holds (#36103 review). A copy of `other` is told
+/// the same way. Anywhere else the new file takes the name `path` alone. A link at `path` is followed
+/// first, as the writer follows it ([`atomic_write_path`]): where the file it leads to is decides.
+pub fn writes_over(path: &Path, other: &Path) -> bool {
+    atomic_write_path(path).is_ok_and(|target| is_document_portal(&target))
+        && fs::metadata(path).ok().zip(fs::metadata(other).ok()).is_some_and(|(a, b)| a.len() == b.len())
+        && fs::read(path).ok().zip(fs::read(other).ok()).is_some_and(|(a, b)| a == b)
 }
 
 #[cfg(unix)]
@@ -1338,6 +1349,8 @@ mod tests {
         pub(super) static CHMOD_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// This thread's saves simulate an XDG document portal path (#23097).
         pub(super) static SIMULATE_PORTAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// The one folder this thread's saves take for a document portal, where a test needs both (#36103).
+        pub(super) static PORTAL_FOLDER: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
         /// This thread's saves find deleting refused, as in a Windows folder that lets files be written only (#37107).
         pub(super) static DELETE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// A file this thread's folder export saves into the folder just after copying it, as another program would.
@@ -2539,6 +2552,58 @@ mod tests {
         assert!(res.is_ok(), "{res:?}");
         assert_eq!(fs::read(&path).unwrap(), b"short new content");
         assert!(stale_temps(&path).is_empty());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// #36103 review: in a document portal a file is written over where it is, so a hard link of
+    /// another file would take that file with it, and is told before the write. Anywhere else the
+    /// new file takes the one name, and the other keeps what it held.
+    #[test]
+    fn a_portal_write_over_another_name_of_a_file_is_told_first() {
+        let directory = fresh_dir("portal-hard-link");
+        let project = directory.join("project.3mf");
+        let (link, other, missing) = (directory.join("link.3mf"), directory.join("other.3mf"), directory.join("missing.3mf"));
+        fs::write(&project, b"project").unwrap();
+        fs::write(&other, b"another").unwrap();
+        fs::hard_link(&project, &link).unwrap();
+        SIMULATE_PORTAL.with(|p| p.set(true));
+        let told = [&link, &other, &missing].map(|path| writes_over(path, &project));
+        write_atomic(&link, b"written in place", false).unwrap();
+        SIMULATE_PORTAL.with(|p| p.set(false));
+        assert_eq!(told, [true, false, false]);
+        assert_eq!(fs::read(&project).unwrap(), b"written in place", "what the question is for");
+        assert!(!writes_over(&link, &project));
+        write_atomic(&link, b"its own file", false).unwrap();
+        assert_eq!(fs::read(&project).unwrap(), b"written in place");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// #36103 review: a link is followed before the portal is asked about, as the writer follows it.
+    /// One outside the portal that leads to another name of the project in it was not told, and the
+    /// project was written over; one in the portal that leads out of it replaces that name alone.
+    #[test]
+    #[cfg(unix)]
+    fn a_link_into_a_portal_is_told_by_the_file_it_leads_to() {
+        let directory = fresh_dir("portal-link");
+        let (portal, outside) = (directory.join("doc"), directory.join("outside"));
+        fs::create_dir_all(&portal).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let (project, other) = (portal.join("project.3mf"), outside.join("copy.3mf"));
+        fs::write(&project, b"project").unwrap();
+        fs::write(&other, b"project").unwrap();
+        fs::hard_link(&project, portal.join("name.3mf")).unwrap();
+        let (into, out) = (outside.join("into.3mf"), portal.join("out.3mf"));
+        std::os::unix::fs::symlink(portal.join("name.3mf"), &into).unwrap();
+        std::os::unix::fs::symlink(&other, &out).unwrap();
+        PORTAL_FOLDER.set(Some(portal));
+        let told = [&into, &out].map(|path| writes_over(path, &project));
+        write_atomic(&out, b"replaced", false).unwrap();
+        let kept = fs::read(&project).unwrap();
+        write_atomic(&into, b"written in place", false).unwrap();
+        PORTAL_FOLDER.set(None);
+        assert_eq!(told, [true, false]);
+        assert_eq!(kept, b"project", "a file outside the portal is replaced");
+        assert_eq!(fs::read(&project).unwrap(), b"written in place", "what the question is for");
         fs::remove_dir_all(directory).unwrap();
     }
 

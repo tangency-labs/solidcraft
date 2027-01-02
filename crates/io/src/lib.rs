@@ -358,6 +358,7 @@ pub use sdf::sdf_robot;
 pub use threemf::MAX_3MF_BYTES;
 pub use threemf::MeshObject;
 pub use threemf::PartsAs;
+pub use threemf::SlicerProject;
 pub use threemf::model_xml;
 pub use threemf::model_xml_parts;
 pub use threemf::model_xml_parts_as;
@@ -365,6 +366,7 @@ pub use threemf::model_xml_with;
 pub use threemf::read_3mf;
 pub use threemf::weld;
 pub use threemf::write_3mf;
+pub use threemf::write_3mf_into_project;
 pub use threemf::write_3mf_parts;
 pub use threemf::write_3mf_parts_as;
 pub use threemf::write_3mf_with;
@@ -3944,31 +3946,48 @@ pub fn export_with_parts_noted(
     export_with_parts_as_noted(state, bodies, parts, PartsAs::Components, format, name, meta, quality, thumbnail)
 }
 
-/// [`export_with_parts_noted`], with a 3MF's parts written as `parts_as` says
-/// ([`model_xml_parts_as`]): [`PartsAs::OneMesh`] for a file a slicer is sent (#28199).
+/// How a 3MF export is written: its parts ([`PartsAs`]), and the slicer project whose print
+/// settings it keeps, if any (#34951, [`write_3mf_into_project`]). A [`PartsAs`] alone is a file
+/// of no project.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ThreeMfLayout<'a> {
+    pub parts_as: PartsAs,
+    pub project: Option<&'a SlicerProject>,
+}
+
+impl From<PartsAs> for ThreeMfLayout<'_> {
+    fn from(parts_as: PartsAs) -> Self {
+        Self { parts_as, project: None }
+    }
+}
+
+/// [`export_with_parts_noted`], with a 3MF written as `layout` says: its parts as
+/// [`model_xml_parts_as`] does ([`PartsAs::OneMesh`] for a file a slicer is sent, #28199), and
+/// into a slicer project when it names one. A project is for 3MF only; with another format it is
+/// refused.
 #[allow(clippy::too_many_arguments)]
-pub fn export_with_parts_as_noted(
+pub fn export_with_parts_as_noted<'a>(
     state: &ModelState,
     bodies: &[String],
     parts: &[(String, Vec<String>)],
-    parts_as: PartsAs,
+    layout: impl Into<ThreeMfLayout<'a>>,
     format: Format,
     name: &str,
     meta: &Metadata,
     quality: impl Into<MeshOptions>,
     thumbnail: Option<&[u8]>,
 ) -> Result<(Vec<u8>, Vec<String>)> {
-    export_with_parts_as_noted_in(state, bodies, parts, parts_as, format, name, meta, quality, 1.0, thumbnail)
+    export_with_parts_as_noted_in(state, bodies, parts, layout, format, name, meta, quality, 1.0, thumbnail)
 }
 
 /// [`export_with_parts_as_noted`] scaled into `mm_per_unit` millimetres per output length unit
 /// for formats that take `units` (`STL`, `OBJ`).
 #[allow(clippy::too_many_arguments)]
-pub fn export_with_parts_as_noted_in(
+pub fn export_with_parts_as_noted_in<'a>(
     state: &ModelState,
     bodies: &[String],
     parts: &[(String, Vec<String>)],
-    parts_as: PartsAs,
+    layout: impl Into<ThreeMfLayout<'a>>,
     format: Format,
     name: &str,
     meta: &Metadata,
@@ -3977,7 +3996,11 @@ pub fn export_with_parts_as_noted_in(
     thumbnail: Option<&[u8]>,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     let quality = quality.into();
-    format.write(&formats::WriteRequest { state, bodies, curves: &[], parts, parts_as, name, meta, quality, mm_per_unit, thumbnail })
+    let ThreeMfLayout { parts_as, project } = layout.into();
+    if project.is_some() && format != Format::THREE_MF && format != Format::THREE_MF_TAGGED {
+        return Err(IoError::Invalid(format!("a slicer project's print settings go into a 3MF only, not {format:?}")));
+    }
+    format.write(&formats::WriteRequest { state, bodies, curves: &[], parts, parts_as, project, name, meta, quality, mm_per_unit, thumbnail })
 }
 
 /// The bodies as STEP or IGES (`format`) with the curves of sketches beside them, placed as they
@@ -3999,7 +4022,19 @@ pub fn export_with_curves_noted(
         return Err(IoError::Invalid(format!("{} export writes no sketch curves", format.label())));
     }
     let (parts, parts_as, quality) = (&[], PartsAs::Components, quality.into());
-    format.write(&formats::WriteRequest { state, bodies, curves, parts, parts_as, name, meta, quality, mm_per_unit: 1.0, thumbnail: None })
+    format.write(&formats::WriteRequest {
+        state,
+        bodies,
+        curves,
+        parts,
+        parts_as,
+        project: None,
+        name,
+        meta,
+        quality,
+        mm_per_unit: 1.0,
+        thumbnail: None,
+    })
 }
 
 /// Most threads an export meshes its bodies on, as many as the model cache encodes them on.
@@ -8762,6 +8797,7 @@ ENDSEC;END-ISO",
             curves: &[],
             parts: &[],
             parts_as: PartsAs::default(),
+            project: None,
             name: "Tiny",
             meta: &meta,
             quality: MeshOptions::default(),

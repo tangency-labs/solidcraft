@@ -115,6 +115,10 @@ pub struct Target {
     /// Its own setting that makes a launch with a file add it to the window already open, for a
     /// slicer with no flag that does it.
     pub one_window: Option<OneWindowSetting>,
+    /// Whether it may open a Bambu Studio or OrcaSlicer project with the print settings in it
+    /// (#34951): those two, the slicers built on them, and a program SolidCraft doesn't know. The
+    /// others read only the shapes of one, so a `preset` sent to them would be lost without a word.
+    pub projects: bool,
 }
 
 /// A slicer's own "one window" setting, kept in its settings file. OrcaSlicer 2.5 and Bambu Studio
@@ -147,6 +151,7 @@ impl Target {
         on_url_swap_below: None,
         ready: None,
         one_window: None,
+        projects: true,
     };
 
     /// The formats of a slicer that also reads STEP: PrusaSlicer since 2.4 and the slicers built on
@@ -174,6 +179,7 @@ const TARGETS: &[Target] = &[
         single_instance: Some("--single-instance"),
         on_url_swap_below: Some(3),
         ready: Some(PRUSA_READY),
+        projects: false,
         ..Target::SLICER
     },
     Target {
@@ -200,6 +206,7 @@ const TARGETS: &[Target] = &[
         keys: &["ultimakercura", "curaultimaker", "cura"],
         exes: &["cura", "UltiMaker-Cura", "UltiMaker-Cura.exe", "Cura.exe"],
         single_instance: Some("--single-instance"),
+        projects: false,
         ..Target::SLICER
     },
     Target {
@@ -209,6 +216,7 @@ const TARGETS: &[Target] = &[
         exes: &["superslicer", "SuperSlicer", "superslicer.exe"],
         formats: Target::WITH_STEP,
         single_instance: Some("--single-instance"),
+        projects: false,
         ..Target::SLICER
     },
     Target {
@@ -232,12 +240,13 @@ const TARGETS: &[Target] = &[
         exes: &["AnycubicSlicerNext", "AnycubicSlicerNext.exe"],
         ..Target::SLICER
     },
-    Target { id: "ideamaker", name: "ideaMaker", keys: &["ideamaker"], exes: &["ideamaker", "ideaMaker.exe"], ..Target::SLICER },
+    Target { id: "ideamaker", name: "ideaMaker", keys: &["ideamaker"], exes: &["ideamaker", "ideaMaker.exe"], projects: false, ..Target::SLICER },
     Target {
         id: "lychee",
         name: "Lychee Slicer",
         keys: &["lycheeslicer"],
         exes: &["lychee-slicer", "Lychee Slicer.exe", "LycheeSlicer.exe"],
+        projects: false,
         ..Target::SLICER
     },
     // QIDI Studio is a Bambu Studio fork and takes what it takes.
@@ -266,6 +275,7 @@ const TARGETS: &[Target] = &[
         exes: &["CHITUBOX_Basic.exe", "CHITUBOX Pro.exe"],
         formats: &["stl"],
         default_format: "stl",
+        projects: false,
         ..Target::SLICER
     },
     Target {
@@ -275,9 +285,10 @@ const TARGETS: &[Target] = &[
         exes: &["CreatWare-slicer.exe"],
         formats: &["stl"],
         default_format: "stl",
+        projects: false,
         ..Target::SLICER
     },
-    Target { id: "slic3r", name: "Slic3r", keys: &["slic3r"], exes: &["slic3r", "Slic3r", "slic3r.exe"], ..Target::SLICER },
+    Target { id: "slic3r", name: "Slic3r", keys: &["slic3r"], exes: &["slic3r", "Slic3r", "slic3r.exe"], projects: false, ..Target::SLICER },
 ];
 
 /// Lower-case letters and digits only: how names are compared.

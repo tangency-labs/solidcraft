@@ -4930,8 +4930,17 @@ fn pump_tools_for(
         } else {
             (tool, always)
         };
+        // What the gate would have asked, for a user who approves each change by hand: it names the
+        // files a request reads and writes, which its short description does not (#36103 review).
+        let question = match &judged {
+            gate::Verdict::Ask(question) => Some(question.clone()),
+            _ => None,
+        };
         let verdict = match judged {
             gate::Verdict::Ask(_) if !plugin_run && (mode == agents::Mode::All || always) => gate::Verdict::Run { change: true },
+            gate::Verdict::Ask(question) if mode == agents::Mode::Ask && !always => {
+                gate::Verdict::Ask(gate::by_hand(question, &req.method, &req.params, reach, unsaved))
+            }
             gate::Verdict::Run { change: true } if mode == agents::Mode::Ask && !always => {
                 gate::Verdict::Ask(gate::describe(&req.method, &req.params))
             }
@@ -4940,7 +4949,17 @@ fn pump_tools_for(
         let verdict = match verdict {
             // Neither Allow everything nor an earlier "always allow" overrides plan mode.
             gate::Verdict::Run { change: true } | gate::Verdict::Ask(_) if plans_only => gate::Verdict::Refuse(PLAN_MODE_REFUSAL.into()),
-            gate::Verdict::Run { change: true } if edits_ask && !always => gate::Verdict::Ask(gate::describe(&req.method, &req.params)),
+            gate::Verdict::Run { change: true } if edits_ask && !always => gate::Verdict::Ask(match question {
+                Some(question) => gate::by_hand(question, &req.method, &req.params, reach, unsaved),
+                None => gate::describe(&req.method, &req.params),
+            }),
+            v => v,
+        };
+        // Whoever asks, a file name in the question is shown whole or the request is refused.
+        let verdict = match verdict {
+            gate::Verdict::Ask(question) => {
+                gate::unshown_preset(&req.method, &req.params).map_or(gate::Verdict::Ask(question), gate::Verdict::Refuse)
+            }
             v => v,
         };
         // Stopped, but the call it was on still has to go back (#39579): taking the design back to

@@ -63,6 +63,9 @@ single face (tag 0).
 
 - `unit="millimeter"`, Z up. There is one `<object type="model">` with a `<mesh>` per body,
   named after the body, and one `<item>` per object, with no transform and no components.
+  Written into a slicer's project (`preset`), every `<item>` has the same `transform`, a plain move
+  onto that project's bed: a reader that needs the design's coordinates leaves it out, one that
+  follows the Core specification applies it. The vertices and the tags are the same either way.
 - The tessellation is the export mesh (chord tolerance 2·10⁻⁴ of the body size). It is welded
   watertight: vertices within 10⁻⁶ of the body size are merged and T-junctions between faces are
   split. Each piece of a split triangle keeps its face. Triangles are counter-clockwise seen from
