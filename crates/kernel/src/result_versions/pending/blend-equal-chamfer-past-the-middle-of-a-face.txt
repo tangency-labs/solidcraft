@@ -1,0 +1,1 @@
+blend: an equal chamfer beside a round face has the size asked past the middle of that face too, not its mirror image (#41488)

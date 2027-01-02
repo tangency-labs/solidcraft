@@ -1,5 +1,6 @@
 //! Not upstream: a chamfer of two sizes, or of a distance and an angle, on a straight convex edge
-//! beside a round face, built at the size asked wherever that size fits (solidcraft#40686). The
+//! beside a round face, built at the size asked wherever that size fits (solidcraft#40686), and one
+//! of equal sizes (solidcraft#41488). The
 //! blend executives hold a chamfer by its offsets from its two faces. Beside a round face some
 //! chamfers that fit have no offsets, and the executives built another size with no message; others
 //! they refuse, or build at the faces' other crossing. Each is one flat cut. The kernel decides
@@ -20,7 +21,7 @@ use super::{
     blend_expect, blend_pieces, done, each_once, first_faces, run_out_mark, without_run_out_marks,
     Along, Prism,
 };
-use crate::body::{Body, Contract, Expect};
+use crate::body::{Body, Contract, Expect, FinishJudge};
 use crate::boolean::boolean;
 use crate::session::{code_back, code_now, note, note_back, read_body, with_body};
 use crate::{BooleanOp, Error, FitKind, PointClass, Result, RoomReason};
@@ -39,6 +40,8 @@ pub(super) struct Asked<'a> {
     pub(super) along: Along<'a>,
     pub(super) size: ChamferSize,
     pub(super) contract: Contract,
+    /// Who judges the result of a cut ([`crate::BlendOptions::judge`]), as the executives' is.
+    pub(super) judge: Option<FinishJudge>,
 }
 
 /// A copy of the body, how often the body had been opened to change when it was taken, and the cuts
@@ -68,24 +71,27 @@ const NOT_AT_SIZE: &str =
 /// before them where they have no offsets for it, and after them where they refuse it or their
 /// chamfer lies elsewhere. The chamfers of several edges are cut one after the other, where nothing
 /// one takes is another's (solidcraft#41202). Where the cut is not made and a chamfer of the
-/// executives lies elsewhere, it is refused (solidcraft#41301).
+/// executives lies elsewhere, it is refused (solidcraft#41301). What the executives answer, or `chamfer`
+/// of the faces the cuts made, by index in the result's face list.
 ///
 /// # Errors
 /// Those of `executives`; [`Error::NoRoom`] and [`Error::Unsupported`] for chamfers that lie
 /// elsewhere, [`Error::TooLarge`] for one that ends past a face beside its edge; a cancel, a spent
 /// budget or a change of the body meanwhile as it comes.
-pub(super) fn at_the_size_asked(
+pub(super) fn at_the_size_asked<T>(
     asked: Asked<'_>,
-    executives: impl Fn(&Body, Option<&crate::Order>) -> Result<()>,
-) -> Result<()> {
+    executives: impl Fn(&Body, Option<&crate::Order>) -> Result<T>,
+    chamfer: impl Fn(Vec<usize>) -> T,
+) -> Result<T> {
     let Some(planned) = or_none(planned(asked))? else {
         return executives(asked.body, asked.order);
     };
     let (seen, together) = (planned.seen, asked.edges.len() > 1);
+    let equal = matches!(asked.size, ChamferSize::Distances([a, b]) if a == b);
     let held = planned.cuts.iter().all(|cut| cut.held);
     if !held {
-        if let Some(out) = cut_to_size(&planned, asked.contract)? {
-            return install(asked.body, &out, seen);
+        if let Some((out, faces)) = cut_to_size(&planned, asked.contract)? {
+            return install(asked.body, &out, seen).map(|()| chamfer(faces));
         }
     }
     // on a copy, so that one result is installed, once, on the body the cuts were planned on
@@ -101,14 +107,14 @@ pub(super) fn at_the_size_asked(
         }
     };
     match executives(&made, order.as_ref()) {
-        Ok(()) => {
+        Ok(theirs) => {
             // the executives' chamfer stands wherever it cannot be read again
             let (noted, code) = (note(), code_now());
             let read = elsewhere(&made, &planned.across).map(|other| other.then_some(()));
             let out = if or_none(read)?.is_some() {
                 let out = cut()?;
                 if out.is_none() {
-                    if let Some(why) = or_none(not_as_asked(&made, &planned, together))? {
+                    if let Some(why) = or_none(not_as_asked(&made, &planned, together, equal))? {
                         return Err(why);
                     }
                 }
@@ -118,7 +124,10 @@ pub(super) fn at_the_size_asked(
                 code_back(code);
                 None
             };
-            install(asked.body, out.as_ref().unwrap_or(&made), seen)
+            match out {
+                Some((out, faces)) => install(asked.body, &out, seen).map(|()| chamfer(faces)),
+                None => install(asked.body, &made, seen).map(|()| theirs),
+            }
         }
         Err(
             e @ (Error::Cancelled
@@ -127,7 +136,7 @@ pub(super) fn at_the_size_asked(
             | Error::Argument),
         ) => Err(e),
         Err(refused) => match cut()? {
-            Some(out) => install(asked.body, &out, seen),
+            Some((out, faces)) => install(asked.body, &out, seen).map(|()| chamfer(faces)),
             None => Err(refused),
         },
     }
@@ -147,7 +156,7 @@ pub(super) fn where_refused(asked: Asked<'_>) -> Result<Option<Vec<usize>>> {
     if planned.cuts.iter().all(|cut| cut.held) {
         return Ok(None);
     }
-    let Some(out) = cut_to_size(&planned, asked.contract)? else {
+    let Some((out, _)) = cut_to_size(&planned, asked.contract)? else {
         return Ok(None);
     };
     let made = or_none(read_body("chamfer_at_size", &out, |k, b| {
@@ -291,7 +300,7 @@ fn planned(asked: Asked<'_>) -> Result<Option<Planned>> {
             .enumerate()
             .all(|(i, v)| !ends.iter().skip(i + 1).any(|other| other == v));
         let whole = cuts.len() == edges.len() && apart;
-        let expect = blend_expect(k, b, asked.contract)?;
+        let expect = blend_expect(k, b, asked.contract)?.judged_by(asked.judge);
         Ok(Ok::<_, Error>(Some((cuts, across, whole, expect))))
     })??;
     Ok(laid_out.map(|(cuts, across, whole, expect)| Planned {
@@ -379,8 +388,14 @@ fn a_hair_off(made: &Body, before: &Body, chamfer: &AcrossChamfer) -> Result<boo
 /// Why `made` is refused, where a chamfer of it is not the one asked: its edge is still there, or
 /// neither a point of that one's face nor any new face on its plane is, nor one a hair off it
 /// ([`a_hair_off`]). A chamfer that is cut short by another face, or has a hole through it, keeps a
-/// face on its plane. Asked larger than a face beside its edge where an end of it lies past that face.
-fn not_as_asked(made: &Body, planned: &Planned, together: bool) -> Result<Option<Error>> {
+/// face on its plane. Asked larger than a face beside its edge where an end of it lies past that face;
+/// which of the two is said only where the sizes are not `equal`.
+fn not_as_asked(
+    made: &Body,
+    planned: &Planned,
+    together: bool,
+    equal: bool,
+) -> Result<Option<Error>> {
     let mut why = None;
     for chamfer in &planned.across {
         let Some(chamfer) = chamfer else {
@@ -402,10 +417,14 @@ fn not_as_asked(made: &Body, planned: &Planned, together: bool) -> Result<Option
                 let at = chamfer.edge;
                 return Ok(Some(Error::TooLarge {
                     size: 0.0,
-                    kind: FitKind::Scale,
+                    kind: if equal {
+                        FitKind::Distance
+                    } else {
+                        FitKind::Scale
+                    },
                     at: Some([at.x, at.y, at.z]),
                     face: None,
-                    why: Some(past),
+                    why: Some(if equal { RoomReason::PastFace } else { past }),
                     builds: false,
                     below: None,
                 }));
@@ -421,11 +440,12 @@ fn not_as_asked(made: &Body, planned: &Planned, together: bool) -> Result<Option
 }
 
 /// The body `planned` was planned on with each of its cuts made ([`cut_from`]); `None` where they are
-/// not the whole chamfer, or one is not made.
+/// not the whole chamfer, or one is not made. With it the faces their middles lie on, by index in its
+/// face list.
 ///
 /// # Errors
 /// A cancel and a spent budget.
-fn cut_to_size(planned: &Planned, contract: Contract) -> Result<Option<Body>> {
+fn cut_to_size(planned: &Planned, contract: Contract) -> Result<Option<(Body, Vec<usize>)>> {
     if !planned.whole {
         return Ok(None);
     }
@@ -442,7 +462,16 @@ fn cut_to_size(planned: &Planned, contract: Contract) -> Result<Option<Body>> {
         with_body("chamfer_at_size", &part, |k, b| {
             done(k, b, planned.expect, contract)
         })??;
-        Ok(Some(part))
+        let mut faces = Vec::new();
+        for cut in &planned.cuts {
+            let at = cut.run.face_point;
+            // (a face that is not found is not reported: the cut is right all the same)
+            let picked = crate::pick::faces(&part, &[[at.x, at.y, at.z]], cut.run.tolerance);
+            faces.extend(or_none(picked.map(std::result::Result::ok))?.unwrap_or_default());
+        }
+        faces.sort_unstable();
+        faces.dedup();
+        Ok(Some((part, faces)))
     });
     let out = or_none(made)?;
     if out.is_none() {
@@ -514,8 +543,12 @@ fn cut_from(part: Body, cut: &SizedChamferCut) -> Result<Option<Body>> {
 #[cfg(test)]
 mod tests {
     use super::{at_the_size_asked, planned, Asked};
-    use crate::blend::{chamfer_sides, side_size, Along, ChamferSecond};
-    use crate::body::Contract;
+    use crate::blend::{
+        blend, blend_with, chamfer_sides, side_size, Along, Blend, BlendOptions, ChamferSecond,
+        Corners,
+    };
+    use crate::body::{Contract, FinishJudge};
+    use crate::session::read_body;
     use crate::{Body, BooleanOp, Error};
 
     /// A shaft of radius 2.182 and length 5 with a flat whose plane is 0.973 from its axis, the
@@ -546,6 +579,7 @@ mod tests {
             along: Along::Facing([0.0, 1.0, 0.0]),
             size: side_size(0.359, ChamferSecond::Distance(0.4)),
             contract: Contract::Closed,
+            judge: None,
         };
         let plan = planned(asked)
             .unwrap()
@@ -553,16 +587,85 @@ mod tests {
         assert!(plan.cuts[0].held, "the executives are asked first");
         let before = part.edits_now();
         // (executives that build nothing: their chamfer is read as elsewhere, and the cut made)
-        let made = at_the_size_asked(asked, |_, _| {
-            crate::session::with_body("the other edit", &part, |_, _| Ok(()))
-        });
+        let made = at_the_size_asked(
+            asked,
+            |_, _| crate::session::with_body("the other edit", &part, |_, _| Ok(())),
+            |_| (),
+        );
         assert_eq!(made, Err(Error::ChangedMeanwhile));
         assert_eq!(part.edits_now(), before + 1, "only the other edit was kept");
         assert_eq!(
-            at_the_size_asked(asked, |_, _| Ok(())),
+            at_the_size_asked(asked, |_, _| Ok(()), |_| ()),
             Ok(()),
             "with no edit it is cut"
         );
+    }
+
+    /// solidcraft#41488: an equal chamfer that ends past the middle of the flat (3 of its 3.906) is
+    /// built, and its face reported as made: the one the chamfer's middle lies on.
+    ///
+    /// The shaft's side is two faces, split by the cylinder's seam at +x: 26.48 degrees of it from the
+    /// edge to the seam, and the rest. The chamfer reaches the side 86.86 degrees on from the edge, so
+    /// the first of the two goes whole and the chamfer's face comes instead: as many faces as before.
+    /// Of the section, 11.579678 (the disc less its part past the flat), it takes the triangle between
+    /// its two ends and the edge, 4.304616, and the sliver between that and the circle, 1.231772.
+    #[test]
+    fn an_equal_chamfer_past_the_middle_of_the_flat_names_the_face_it_made() {
+        let (part, edge) = shaft();
+        let count = || read_body("faces", &part, |_, b| Ok(b.face_list().len())).unwrap();
+        let volume = || part.volume(1e-9).unwrap();
+        // 13 degrees from the seam, between it and the edge
+        let short = || crate::pick::faces(&part, &[[2.126_075_481_4, -0.482_156_799_4, 2.5]], 1e-6);
+        let faces = count();
+        assert!(short().unwrap().is_ok());
+        assert!((volume() - 57.898_389_861).abs() < 1e-6, "{}", volume());
+        let made = blend(&part, Blend::Chamfer, &[edge], &[3.0], &[], Corners::Filled).unwrap();
+        assert!((volume() - 30.216_453_466).abs() < 1e-6, "{}", volume());
+        assert!(short().unwrap().is_err(), "the side's short face is gone");
+        assert_eq!(count(), faces);
+        assert_eq!((made.dropped, made.holes.len()), (vec![false], 0));
+        // halfway from (1.953048 - 3, 0) on the flat to the point of the shaft 3 from the edge
+        let to = crate::pick::faces(&part, &[[0.015_849_047_6, -1.434_871_914_0, 2.5]], 1e-6);
+        assert_eq!(made.made, to.unwrap().unwrap());
+    }
+
+    /// The caller's judge ([`BlendOptions::judge`]) is asked of a chamfer cut at its size, as it is of
+    /// one the executives build: it gets the part as cut, whose volume is worked out at
+    /// [`an_equal_chamfer_past_the_middle_of_the_flat_names_the_face_it_made`]. One that does not pass
+    /// the part leaves the level-2 check to decide, which passes it.
+    #[test]
+    fn a_callers_judge_is_asked_of_an_equal_chamfer_cut_at_its_size() {
+        use std::sync::Mutex;
+        /// The volume of each part the judge got.
+        static SEEN: Mutex<Vec<f64>> = Mutex::new(Vec::new());
+        fn seen(part: &Body) {
+            let volume = part.volume(1e-9).unwrap();
+            SEEN.lock().unwrap().push(volume);
+        }
+        // (each has the judge's signature, `fn(Body) -> Option<bool>`)
+        #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+        fn passes(part: Body) -> Option<bool> {
+            seen(&part);
+            Some(true)
+        }
+        #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+        fn fails(part: Body) -> Option<bool> {
+            seen(&part);
+            Some(false)
+        }
+        const CUT: f64 = 30.216_453_466;
+        for judge in [passes as fn(Body) -> Option<bool>, fails] {
+            let (part, edge) = shaft();
+            let options = BlendOptions {
+                judge: Some(FinishJudge(judge)),
+                ..BlendOptions::default()
+            };
+            let (kind, corners) = (Blend::Chamfer, Corners::Filled);
+            blend_with(&part, kind, &[edge], &[3.0], &[], corners, options).unwrap();
+            assert!((part.volume(1e-9).unwrap() - CUT).abs() < 1e-6);
+            let seen = std::mem::take(&mut *SEEN.lock().unwrap());
+            assert!(seen.iter().any(|v| (v - CUT).abs() < 1e-6), "{seen:?}");
+        }
     }
 
     /// A chamfer longer than its round face is across lies nowhere on that face: what the executives
@@ -577,11 +680,12 @@ mod tests {
             along: Along::Facing([0.0, 1.0, 0.0]),
             size: side_size(0.359, ChamferSecond::Distance(d)),
             contract: Contract::Closed,
+            judge: None,
         };
         let before = part.edits_now();
         // (the round face goes on 4.36 across: no chamfer of 4.4 there)
         assert_eq!(
-            at_the_size_asked(asked(4.4), |_, _| Ok(())),
+            at_the_size_asked(asked(4.4), |_, _| Ok(()), |_| ()),
             Err(Error::NoRoom)
         );
         assert_eq!(part.edits_now(), before, "left alone");
@@ -603,15 +707,19 @@ mod tests {
             along: Along::Facing([0.0, 1.0, 0.0]),
             size: side_size(0.359, ChamferSecond::Distance(0.4)),
             contract: Contract::Closed,
+            judge: None,
         };
         let before = part.edits_now();
         assert_eq!(
-            at_the_size_asked(asked(&meeting), |_, _| Ok(())),
+            at_the_size_asked(asked(&meeting), |_, _| Ok(()), |_| ()),
             Err(Error::Unsupported(super::NOT_TOGETHER))
         );
         assert_eq!(part.edits_now(), before, "left alone");
         let volume = part.volume(1e-9).unwrap();
-        assert_eq!(at_the_size_asked(asked(&clear), |_, _| Ok(())), Ok(()));
+        assert_eq!(
+            at_the_size_asked(asked(&clear), |_, _| Ok(()), |_| ()),
+            Ok(())
+        );
         assert!(part.volume(1e-9).unwrap() < volume - 0.5);
     }
 
