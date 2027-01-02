@@ -256,6 +256,55 @@ fn a_face_left_out_by_the_marker_or_a_configuration_is_hidden_and_a_deleted_one_
     assert!(why.contains("deleted or replaced") && !why.chars().any(|c| c.is_ascii_digit()), "{why}");
 }
 
+/// An edge's name holds the names of its two faces, and a chamfer's or fillet's the two it is between.
+/// A markup on such an edge, and a measurement kept of it, wait for the feature that made it while that
+/// one is suppressed or past the history marker (#46920).
+#[test]
+fn a_markup_on_an_edge_of_a_suppressed_boss_chamfer_or_fillet_is_hidden() {
+    let (mut s, _dir) = session("feature-edges");
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate", "name": "Plate"}));
+    let hole = json!({"radius": 5, "height": 10, "base": [20, 20, 0], "operation": "cut", "targets": ["Plate"], "name": "Hole"});
+    run(&mut s, "solid.cylinder", hole);
+    let boss = json!({"radius": 4, "height": 5, "base": [45, 20, 10], "operation": "join", "targets": ["Plate"], "name": "Boss"});
+    run(&mut s, "solid.cylinder", boss);
+    run(&mut s, "solid.chamfer", json!({"edges": [[15, 20, 10]], "distance": 1, "name": "Chamfer"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[15, 20, 0]], "radius": 1, "name": "Fillet"}));
+    let states = |s: &mut Session, id: u64| {
+        let found = listed(s).iter().find(|m| m["id"] == json!(id)).map(|m| m["found"].clone()).unwrap();
+        let kept = run(s, "measurement.list", json!({}))["measurements"].as_array().and_then(|kept| kept.last()).unwrap().clone();
+        (found, kept)
+    };
+    for (feature, edge, at) in [
+        // The boss's foot, the chamfer's edge on the hole's wall, the fillet's edge on the plate's bottom.
+        ("Boss", "F1:+z|F3:side", [41, 20, 10]),
+        ("Chamfer", "F2:side|F4:blend(F1:+z|F2:side)", [15, 20, 9]),
+        ("Fillet", "F1:-z|F5:blend(F1:-z|F2:side)", [14, 20, 0]),
+    ] {
+        let id = mark(&mut s, json!({"body": "Plate", "edge": edge, "text": feature}));
+        run(&mut s, "measurement.add", json!({"value": "length", "items": [{"type": "edge", "body": "Plate", "at": at}]}));
+        let (found, kept) = states(&mut s, id);
+        assert_eq!((&found["state"], &kept["state"]), (&json!("anchored"), &json!("ok")), "{feature}: {found} {kept}");
+
+        run(&mut s, "timeline.suppress", json!({"features": [feature], "suppressed": true}));
+        let (found, kept) = states(&mut s, id);
+        assert_eq!((&found["state"], &kept["state"]), (&json!("hidden"), &json!("not_now")), "{feature}: {found} {kept}");
+        assert_eq!(found["why"], json!(format!("the edge of `Plate` it was on is made by `{feature}`, which is suppressed")));
+        run(&mut s, "timeline.suppress", json!({"features": [feature], "suppressed": false}));
+
+        // Back to where only the plate and its hole are.
+        run(&mut s, "timeline.rollback", json!({"position": 2}));
+        let (found, kept) = states(&mut s, id);
+        assert_eq!((&found["state"], &kept["state"]), (&json!("hidden"), &json!("not_now")), "{feature}, rolled back: {found} {kept}");
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        let (found, kept) = states(&mut s, id);
+        assert_eq!((&found["state"], &kept["state"]), (&json!("anchored"), &json!("ok")), "{feature}, back: {found} {kept}");
+
+        run(&mut s, "timeline.delete", json!({"features": [feature]}));
+        let (found, kept) = states(&mut s, id);
+        assert_eq!((&found["state"], &kept["state"]), (&json!("gone"), &json!("lost")), "{feature}, deleted: {found} {kept}");
+    }
+}
+
 #[test]
 fn an_agent_says_it_in_280_characters_and_only_the_maker_changes_the_note() {
     let (mut s, _dir) = session("limits");

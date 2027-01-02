@@ -685,6 +685,15 @@ fn face_features(name: &str) -> Vec<u64> {
     persistent_name::FaceName::parse(name).map(|f| f.features().into_iter().map(|id| id.0).collect()).unwrap_or_default()
 }
 
+/// The features an edge name says made its faces. A chamfer's or fillet's face names the two faces
+/// of its own edge, with a `|` between them too.
+fn edge_features(name: &str) -> Vec<u64> {
+    match persistent_name::EdgeName::parse(name) {
+        Ok(edge) => edge.faces.iter().flat_map(|face| face.features()).map(|id| id.0).collect(),
+        Err(_) => edge_stem(name).split('|').flat_map(face_features).collect(),
+    }
+}
+
 /// Where `anchor` stands in the session's model now.
 pub(crate) fn found(s: &Session, st: &ModelState, anchor: &Anchor) -> Found {
     stand(s, st, anchor, &MARKUP).0
@@ -734,7 +743,7 @@ pub(super) fn stand_on<'a>(
         }
         Anchor::Edge { body, maker, edge, at, config } => {
             let Some((b, edges)) = find_edge(&s.doc, st, body, *maker, edge, &|b| on(b, vec(*at)), words.renamed) else {
-                let mut features: Vec<u64> = edge_stem(edge).split('|').flat_map(face_features).collect();
+                let mut features = edge_features(edge);
                 features.push(*maker);
                 let what = match find_body(&s.doc, st, body, *maker, words.renamed) {
                     Some(b) => format!("the edge of `{}`{}", b.name, words.on_it),
