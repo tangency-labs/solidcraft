@@ -160,6 +160,64 @@ fn a_boss_at_the_top_edge_of_a_side_blended_all_round() {
     }
 }
 
+/// Two rounds of 6.1 on a plate 10 thick, one above the other: they overlap, and a boss stands in
+/// the upper one's band. Refused before, for a wall 75 away from the edge.
+///
+/// At the depth `u` in front of a round's centre line the two are `6.1 - sqrt(6.1^2 - u^2)` deep
+/// each, together more than the plate's 10 where that root is under 1.1. There they take the 10 once:
+/// twice the area between 1.1 and the root, from `u = sqrt(6.1^2 - 1.1^2) = 6` to 6.1, comes off the
+/// sum of the two. The boss starts at x = 4.06, beside the overlap.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn rounds_that_overlap_beside_a_boss() {
+    all_fixes();
+    let part = plate_with_boss(10.13, 6.07);
+    let before = volume(&part);
+    let picks = [
+        edge_at(&part, [0.0, 3.0, 10.0]),
+        edge_at(&part, [0.0, 3.0, 0.0]),
+    ];
+    blend(&part, Blend::Round, &picks, &[6.1], &[], Corners::Filled).unwrap();
+    let r = 6.1_f64;
+    let section = (1.0 - std::f64::consts::FRAC_PI_4) * r * r;
+    let under_root = 0.5 * (r * r * det::asin(1.1 / r) - 6.0 * 1.1);
+    let both = 2.0 * (1.1 * (r - 6.0) - under_root);
+    let want = 20.0 * (2.0 * section - both) - kept_under(Blend::Round, r, 10.13, 6.07);
+    // 316.9118
+    let off = before - volume(&part);
+    assert!((off - want).abs() < 1e-4, "{off}, not {want}");
+}
+
+/// As [`a_boss_at_the_top_edge_of_a_side_blended_all_round`], the boss near the plate's corner and
+/// clear of the upright edge's band: too little came off, by 1.35 for the round.
+#[test]
+fn a_boss_in_the_corner_of_a_side_blended_all_round() {
+    all_fixes();
+    for kind in [Blend::Chamfer, Blend::Round] {
+        let off = |part: Body| {
+            let before = volume(&part);
+            let picks = [
+                [0.0, 10.0, 10.0],
+                [0.0, 10.0, 0.0],
+                [0.0, 0.0, 5.0],
+                [0.0, 20.0, 5.0],
+            ]
+            .map(|at| edge_at(&part, at));
+            blend(&part, kind, &picks, &[4.3], &[], Corners::Filled).unwrap();
+            before - volume(&part)
+        };
+        let plate = || make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap();
+        let boss = make_cylinder([5.2, 5.3, 10.0], 3.1, 10.0).unwrap();
+        let plain = off(plate());
+        let with_boss = off(boolean(plate(), boss, BooleanOp::Union).unwrap().unwrap());
+        let want = plain - kept_under(kind, 4.3, 5.2, 3.1);
+        assert!(
+            (with_boss - want).abs() < 1e-4,
+            "{kind:?}: {with_boss}, not {want}"
+        );
+    }
+}
+
 /// The tangent of 10 degrees, by which the block's end leans.
 const LEAN: f64 = 0.176_326_980_708_464_98;
 
