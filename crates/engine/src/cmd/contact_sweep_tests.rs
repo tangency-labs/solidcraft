@@ -1074,7 +1074,8 @@ fn plates_with_countersunk_holes_stop_on_their_outlines() {
 /// narrower: the distance in the plane to the wall at the pin's levels is more than the corner has to
 /// go, up to about 10 times for the thinnest pin, so it is no gap for a move up. Closed in on from the
 /// start toward a placement just past the contact (in the hole's layer alone), the pin comes to rest
-/// clear of the plate and short of the contact; the drive stops next to it too, never past it.
+/// clear of the plate and short of the contact; the drive stops next to it too, never past it: the corner is
+/// then the stand-off of flat parts, at most two touch bands, from the hole's wall.
 #[test]
 fn a_pin_driven_up_a_hole_across_stops_short_of_its_ceiling() {
     // The pin's radius, how far off the hole's axis along x and where its foot starts, and the direction.
@@ -1132,7 +1133,7 @@ fn a_pin_driven_up_a_hole_across_stops_short_of_its_ceiling() {
             clear(&s)
         );
         eprintln!("{told}");
-        if !(rested && rest < lo && stopped && clear(&s) && short > 0.0 && short < 2.2 * touch(&s)) {
+        if !(rested && rest < lo && stopped && clear(&s) && short > 0.0 && -out(value) < 2.2 * touch(&s)) {
             wrong.push(told);
         }
     }
@@ -3033,10 +3034,11 @@ fn a_corner_clipped_for_longer_than_the_even_spacing_stops_the_drive() {
     let (_, even, r) = checks_of(&mut s, "Joint", 2.0 * 2_f64.sqrt());
     assert_eq!(even, 2);
     assert!(r["stopped_by_contact"].is_object(), "{r}");
-    // The corner meets the face at x = 10 a fifth of the way; closing in stops next to it.
+    // The corner meets the face at x = 10 a fifth of the way; closing in stops next to it,
+    // the stand-off of flat parts away: at most two touch bands along x, which the slider runs at 45 degrees to.
     let value = s.doc.assembly.joints.iter().find(|j| j.name == "Joint").unwrap().values[0];
-    let touch = 0.4 * 2_f64.sqrt();
-    assert!((touch - 4e-5..=touch + 1e-6).contains(&value), "stopped at {value}, the cubes touch at {touch}");
+    let (meets, stand_off) = (0.4 * 2_f64.sqrt(), 2.2 * touch(&s) * 2_f64.sqrt());
+    assert!((meets - stand_off..=meets + 1e-6).contains(&value), "stopped at {value}, the cubes touch at {meets}");
     assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
 }
 
