@@ -97,5 +97,6 @@
   ],
   "ungraded": [],
   "what": "Offset Face moves the wall x = 0 of an imported 10 mm block out 1 mm; four of its edges bow 0.045 off a face they join (two on the top, the upright one at x = y = 10 and one at the bottom, each in the plane of its other face), and a step was cut off its top at x = 10 (x from 7, z from 5) before",
-  "why_not": []
+  "why_not": [],
+  "gallery_note": "The render is the result seen from behind on the right, close on the step: the top's front edge, which bows in the imported file, ends at the step's riser, drawn thick as every edge whose tolerance is above 0.01 mm is; the inset shows the whole part with the four edges that bow in the file. It passes because a face the move keeps pairs each of its rebuilt edges with the edge it was made from, and an edge the move makes again keeps its tolerance under the limit of the body check, taken at the tolerance the result is checked at."
 }

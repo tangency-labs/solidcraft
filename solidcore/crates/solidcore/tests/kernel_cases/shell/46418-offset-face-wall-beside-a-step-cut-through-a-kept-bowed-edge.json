@@ -97,5 +97,6 @@
   ],
   "ungraded": [],
   "what": "Offset Face moves the wall x = 0 of an imported 10 mm block out 1 mm; its upright edge at x = y = 10 bows 0.045 off the side x = 10, in the plane of the back, and a step was cut off its top at x = 10 (x from 7, z from 5) before, which ends the edge at its middle, 0.045 from the step's corner",
-  "why_not": []
+  "why_not": [],
+  "gallery_note": "The render is the result seen from behind on the right, close on the step's back corner: the bowed upright edge, drawn thick as every edge whose tolerance is above 0.01 mm is, runs down from the step's floor; the inset shows the whole part. It passes because a face the move keeps pairs each of its rebuilt edges with the edge it was made from, not by the middle of its trim, which moved when the 0.045 gap at the step's corner was closed."
 }

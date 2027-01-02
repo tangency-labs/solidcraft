@@ -1,0 +1,4 @@
+| File | Author | Source | Licence |
+|---|---|---|---|
+| solidcore/crates/solidcore/tests/kernel_cases/shell/46418-offset-face-wall-beside-a-step-cut-through-a-kept-bowed-edge.jpg | SolidCraft contributors | Original solidcore-diag render of the case's result B-rep record for #46418 (written by the kernel rig's KERNEL_CASES_SMB), cropped close on the step's back corner and the bowed upright edge, with an inset of the whole part from the same view; no external CAD data | MIT OR Apache-2.0 |
+| solidcore/crates/solidcore/tests/kernel_cases/shell/46418-offset-face-wall-beside-a-step-cut-through-bowed-edges.jpg | SolidCraft contributors | Original solidcore-diag render of the case's result B-rep record for #46418 (written by the kernel rig's KERNEL_CASES_SMB), cropped close on the step and the top edge that bows beside it, with an inset of the whole part from the same view; no external CAD data | MIT OR Apache-2.0 |
