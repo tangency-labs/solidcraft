@@ -1,0 +1,26 @@
+{
+  "en": {
+    "render.error_export_write": "Could not export the image to {path}: {error}"
+  },
+  "ar": {
+    "render.error_export_write": "تعذّر تصدير الصورة إلى {path}: {error}"
+  },
+  "de": {
+    "render.error_export_write": "Das Bild konnte nicht nach {path} exportiert werden: {error}"
+  },
+  "he": {
+    "render.error_export_write": "לא ניתן לייצא את התמונה אל {path}: {error}"
+  },
+  "ja": {
+    "render.error_export_write": "画像を {path} にエクスポートできませんでした: {error}"
+  },
+  "ko": {
+    "render.error_export_write": "이미지를 {path}(으)로 내보낼 수 없습니다: {error}"
+  },
+  "vi": {
+    "render.error_export_write": "Không thể xuất hình ảnh sang {path}: {error}"
+  },
+  "zh": {
+    "render.error_export_write": "无法将图像导出到 {path}：{error}"
+  }
+}

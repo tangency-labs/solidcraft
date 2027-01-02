@@ -1079,7 +1079,9 @@ fn unsupported_intent_is_rejected_and_export_preserves_existing_files() {
     s.execute("render.export", &json!({"job":id,"path":path})).unwrap();
     let png = std::fs::read(&path).unwrap();
     assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-    assert!(s.execute("render.export", &json!({"job":id,"path":path})).is_err());
+    // A caller that did not ask to replace the file is told how to (#34802).
+    let refused = s.execute("render.export", &json!({"job":id,"path":path})).unwrap_err().to_string();
+    assert!(refused.contains("the file exists; pass overwrite: true to replace it"), "{refused}");
     assert_eq!(std::fs::read(&path).unwrap(), png);
     s.execute("render.export", &json!({"job":id,"path":path,"overwrite":true})).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), png);

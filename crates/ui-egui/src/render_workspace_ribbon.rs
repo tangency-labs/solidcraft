@@ -212,14 +212,14 @@ pub(super) fn perform_job(app: &mut SolveApp, id: &str) -> Result<(), String> {
         }
         "render.export" => {
             let job = app.render_workspace.view.completed.ok_or_else(|| tr!(app, "render.ribbon_no_result").to_string())?;
-            let overwrite = app.render_workspace.view.overwrite;
-            if app.render_workspace.view.studio.export_denoise_mask {
-                super::export_denoise_mask(app, job, overwrite);
+            let kind = if app.render_workspace.view.studio.export_denoise_mask {
+                super::ExportKind::DenoiseMask
             } else if app.render_workspace.view.studio.export_exr {
-                super::export_linear_image(app, job, overwrite);
+                super::ExportKind::Linear
             } else {
-                super::export_image(app, job, overwrite);
-            }
+                super::ExportKind::Image
+            };
+            super::export_to_picked_file(app, job, kind);
         }
         _ => return Err(tr!("render.error_job_action").into()),
     }
