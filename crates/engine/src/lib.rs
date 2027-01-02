@@ -9978,6 +9978,12 @@ impl Session {
         Ok(ComputedCommands { source: self, computed, steps, editor_original, start, editor_rollback: None, step_undo: None })
     }
 
+    /// Whether a played motion study whose keys change the model still holds the design it started
+    /// from, for its next step. A scratch copy has none, and accepting one drops it.
+    pub fn holds_study_start(&self) -> bool {
+        self.study_model_baseline.is_some()
+    }
+
     /// Whether this session is free of interactive/window-only state that a scratch copy cannot
     /// replicate when adopting off-thread computed batches (`active_sketch`, live previews, active
     /// section analysis, etc.).

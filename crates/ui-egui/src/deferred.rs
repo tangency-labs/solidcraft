@@ -24,6 +24,11 @@
 //! components or features does the same: its checks of the copy would run here again
 //! ([`crate::paste_job`]).
 //!
+//! The marker moved, a feature suppressed and a parameter changed are taken finished as well, while
+//! nothing else is open ([`SolveApp::takes_finished`], #46630). To run one again here computes no
+//! feature, but it goes through the whole history to find that each result fits, which a large
+//! design notices.
+//!
 //! A delete first checks what it takes with it and what it would make fail (#2678): the
 //! timeline's Delete asks `timeline.dependents`, Delete on the selection runs `selection.delete`
 //! as a dry run. Each check evaluates the history after the deleted feature, so it is computed
@@ -93,6 +98,23 @@ impl Deferred {
     pub(crate) fn computed_ahead(&self) -> &[u64] {
         self.ahead.get(..self.computed.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(&self.ahead)
     }
+}
+
+/// A marker moved whose worker went away without a result is moved here (#46630).
+#[test]
+fn a_marker_whose_worker_is_gone_is_moved_here() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    for name in ["A", "B"] {
+        h.app.run("solid.box", serde_json::json!({"length": 10, "width": 10, "height": 10, "operation": "new", "body_name": name})).unwrap();
+    }
+    let (mut job, done) = Deferred::never_done("timeline.roll_to", serde_json::json!({"position": 1}), h.app.session.revision);
+    job.whole = Some(std::sync::mpsc::channel().1);
+    h.app.deferred = Some(job);
+    drop(done);
+    h.frames(3);
+    assert!(h.app.deferred.is_none());
+    assert_eq!(h.app.session.doc.marker, Some(1));
 }
 
 /// Of three copies that wait behind a paste the worker computed one with it: a cancel of the last
@@ -426,6 +448,12 @@ fn computes_whole(id: &str) -> bool {
     id == crate::break_links::COMMAND || crate::paste_job::runs(id) || auto_constrains(id)
 }
 
+/// The history's commands that the window can take finished too ([`SolveApp::takes_finished`]).
+/// Undo and redo are none: the copy a worker computes on has no steps to go back to.
+fn history_finishes(id: &str) -> bool {
+    matches!(id, "timeline.roll_to" | "timeline.suppress" | CHANGE)
+}
+
 /// The Auto Constrain commands: their time goes into solving the sketch, which running them again
 /// here would repeat on the window thread (#40053). They work on the sketch being edited.
 pub(crate) fn auto_constrains(id: &str) -> bool {
@@ -606,6 +634,25 @@ impl SolveApp {
                 r
             }
         }
+    }
+
+    /// Whether the history's command `id` is computed whole now. While a sketch, a Form or a dialog is
+    /// open, or a played motion study can still go back to the design it started from, it runs here as
+    /// ever: those belong to this session, not to the copy it is computed on.
+    /// So it does in the browser, whose worker hands back the features alone.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn takes_finished(&self, id: &str) -> bool {
+        let s = &self.session;
+        history_finishes(id)
+            && !self.file_operation_runs()
+            && !s.provisional
+            && s.active_sketch.is_none()
+            && s.active_sheet_sketch.is_none()
+            && s.forms_prototype.is_none()
+            && !s.holds_study_start()
+            && self.dialog.is_none()
+            && self.applying.is_none()
+            && self.pending_feature_edit.is_none()
     }
 
     /// Whether the operation `serial` ([`Self::run_heavy_as`]) is computing off the window thread
@@ -844,8 +891,14 @@ impl SolveApp {
         let (id, params) = std::mem::take(&mut job.command);
         let params = crate::joint_drag::params_now(self, serial, params);
         let evaluated = job.evaluated.take().flatten().filter(|_| job.revision == self.session.revision);
+        // What it finished counts only for the design it was computed for, as where it lands by itself.
+        let whole = job.whole.take().filter(|_| history_finishes(&id) && job.revision == self.session.revision);
+        let whole = whole.and_then(|whole| whole.try_recv().ok()).filter(|whole| whole.as_ref().map_or(true, |w| w.is_current(&self.session)));
         let param_changes = (id == CHANGE).then(|| params.clone());
-        let r = self.run_evaluated(&id, params, evaluated.as_ref(), job.kept.take());
+        let r = match whole {
+            Some(whole) => self.land_whole(&id, &params, whole),
+            None => self.run_evaluated(&id, params, evaluated.as_ref(), job.kept.take()),
+        };
         if let Some(params) = param_changes {
             crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
         }
@@ -868,7 +921,7 @@ impl SolveApp {
     pub(crate) fn land_changes(&mut self) {
         while self.change_is_on_its_way() && !self.file_operation_runs() {
             let ahead = (self.deferred.as_ref().map(|job| job.serial), self.deferred_queue.len());
-            match self.deferred.as_ref().map(|job| (job.serial, job.whole.is_some())) {
+            match self.deferred.as_ref().map(|job| (job.serial, job.whole.is_some() && !history_finishes(&job.command.0))) {
                 Some((_, true)) => return,
                 Some((serial, false)) => self.finish_heavy(serial),
                 None => _ = self.start_next_queued(),
@@ -934,8 +987,9 @@ impl SolveApp {
         crate::joint_drag::forget_dropped(self);
         // A drag's release would be refused while a file dialog is open or a file is read or
         // written, and its part go back: it lands after, or before the save that follows. So does a
-        // changed value.
-        let waits = |job: &Deferred| job.command.0 == CHANGE || self.released.as_ref().is_some_and(|r| r.is(job.serial));
+        // changed value, and a command of the history computed whole.
+        let whole = |job: &Deferred| job.whole.is_some() && history_finishes(&job.command.0);
+        let waits = |job: &Deferred| job.command.0 == CHANGE || whole(job) || self.released.as_ref().is_some_and(|r| r.is(job.serial));
         if self.deferred.as_ref().is_some_and(waits) && self.file_operation_runs() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
@@ -962,7 +1016,11 @@ impl SolveApp {
             }
             if let Some(mut job) = self.deferred.take() {
                 let (id, params) = std::mem::take(&mut job.command);
-                let mut whole = job.whole.take().map(|whole| whole.try_recv().unwrap_or_else(|_| Err(NO_RESULT.into())));
+                let mut whole = match job.whole.take().map(|whole| whole.try_recv()) {
+                    // Its worker is gone: the history's commands can run here as well.
+                    Some(Err(_)) if history_finishes(&id) => None,
+                    whole => whole.map(|whole| whole.unwrap_or_else(|_| Err(NO_RESULT.into()))),
+                };
                 let changed = match &mut whole {
                     // What was hidden, turned or picked meanwhile is no change of the design.
                     Some(Ok(prepared)) => {
@@ -991,7 +1049,7 @@ impl SolveApp {
                     }
                 } else if !superseded {
                     // This is playback's own completed step, not a manual history edit.
-                    let playback = self.timeline_playback.take();
+                    let mut playback = self.timeline_playback.take();
                     let param_changes = (id == "parameters.change").then(|| params.clone());
                     let r = match whole {
                         Some(whole) => {
@@ -1000,6 +1058,9 @@ impl SolveApp {
                         }
                         None => self.run_evaluated(&id, params, job.evaluated.take().flatten().as_ref(), job.kept.take()),
                     };
+                    if let Some(playback) = &mut playback {
+                        playback.landed(self);
+                    }
                     self.timeline_playback = playback;
                     if let Some(params) = param_changes {
                         crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
@@ -1074,7 +1135,12 @@ impl SolveApp {
     /// ([`SolveApp::apply_off_thread`]), a file operation in progress, no threads (the web), or
     /// done within the wait.
     #[cfg(not(target_arch = "wasm32"))]
-    fn begin_deferred(&self, id: &str, params: &Value, serial: u64) -> Start {
+    fn begin_deferred(&mut self, id: &str, params: &Value, serial: u64) -> Start {
+        if self.takes_finished(id)
+            && let Ok(start) = self.begin_whole(id, params, serial)
+        {
+            return start;
+        }
         let Some(wait) = self.apply_off_thread else { return Start::Now(None, None) };
         if self.file_load_holds() || self.file_picker.is_some() {
             return Start::Now(None, None);
@@ -1200,7 +1266,10 @@ impl SolveApp {
             return Ok(Start::Now(None, None));
         }
         if !wait.is_zero() && !matches!(done.recv_timeout(wait), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
-            return Ok(Start::Whole(Box::new(whole.try_recv().unwrap_or_else(|_| Err(NO_RESULT.into())))));
+            return Ok(match whole.try_recv() {
+                Err(_) if history_finishes(id) => Start::Now(None, None),
+                whole => Start::Whole(Box::new(whole.unwrap_or_else(|_| Err(NO_RESULT.into())))),
+            });
         }
         Ok(Start::Later(Deferred {
             done,

@@ -1786,6 +1786,16 @@ pub(crate) struct Playback {
     next_at: f64,
 }
 
+impl Playback {
+    /// Its step is in: one edit, however far a result taken finished from its worker counts the
+    /// revision on (`deferred`).
+    pub(crate) fn landed(&mut self, app: &SolveApp) {
+        if app.session.revision > self.revision {
+            self.revision = app.session.revision - 1;
+        }
+    }
+}
+
 const PLAYBACK_STEP_SECONDS: f64 = 0.5;
 
 pub(crate) fn stop_playback(app: &mut SolveApp) {
@@ -1855,7 +1865,9 @@ pub(crate) fn request_playback(app: &mut SolveApp, action: PlaybackAction) -> Re
         // (#10798).
         let revision = app.session.revision;
         app.run_heavy("timeline.roll_to", json!({"position": 0}))?;
-        app.timeline_playback = Some(Playback { revision, position: 0, waiting: true, next_at: 0.0 });
+        let mut playback = Playback { revision, position: 0, waiting: true, next_at: 0.0 };
+        playback.landed(app);
+        app.timeline_playback = Some(playback);
         return Ok(());
     }
     let n = app.session.doc.features.len();
@@ -1903,6 +1915,7 @@ pub(crate) fn tick_playback(app: &mut SolveApp, ctx: &egui::Context) {
         if app.run_heavy("timeline.roll_to", json!({"position": playback.position})).is_err() {
             return;
         }
+        playback.landed(app);
         // Observe completion on the next frame even for a synchronous rebuild (the web).
         // This frame's input time predates that work and cannot time the visible pause.
         playback.waiting = true;
@@ -5502,6 +5515,52 @@ mod tests {
         idle(&mut h);
         h.frames(4);
         assert_eq!(h.app.session.doc.marker, None, "one Undo puts the marker back where the drag began");
+    }
+
+    /// So it is when each roll is computed beside the window and taken from there finished, and a
+    /// roll after the drag is a step of its own.
+    #[test]
+    fn a_marker_drag_taken_finished_from_the_worker_is_one_undo_step() {
+        let (mut h, marker, second, first) = marker_drag_rig();
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        let labels = |h: &Harness| h.app.session.undo.iter().map(|step| step.label.clone()).collect::<Vec<_>>();
+        let before = labels(&h);
+        let land = |h: &mut Harness, at: Option<usize>| {
+            for _ in 0..500 {
+                if h.app.deferred.is_none() && h.app.deferred_queue.is_empty() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                h.frames(1);
+            }
+            assert!(h.app.deferred.is_none() && h.app.deferred_queue.is_empty());
+            assert_eq!(h.app.session.doc.marker, at);
+        };
+        let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+        solidcraft_engine::doc::progress::watch(window.clone(), || {
+            h.frame_with(vec![egui::Event::PointerMoved(marker), button(true, marker)]);
+            for (to, at) in [(second, 1), (first, 0), (second, 1)] {
+                h.frame_with(vec![egui::Event::PointerMoved(to)]);
+                h.frame_with(vec![egui::Event::PointerMoved(to)]);
+                land(&mut h, Some(at));
+            }
+            h.frame_with(vec![egui::Event::PointerMoved(first), button(false, first)]);
+            land(&mut h, Some(0));
+        });
+        assert_eq!(window.features(), (0, 0), "the window took each roll finished");
+        h.frames(4);
+        let drag = [before.as_slice(), &["Roll History Marker".to_string()]].concat();
+        assert_eq!(labels(&h), drag, "the drag is one step");
+
+        h.app.run_heavy("timeline.roll_to", json!({"position": 1})).unwrap();
+        land(&mut h, Some(1));
+        assert_eq!(h.app.session.undo.len(), drag.len() + 1, "the next roll is its own");
+        for at in [Some(0), None] {
+            h.app.undo_or_redo("edit.undo");
+            land(&mut h, at);
+        }
+        assert_eq!(labels(&h), before);
     }
 
     /// Three boxes in the History bar: the window, the marker, and the places before the second

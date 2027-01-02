@@ -335,6 +335,8 @@ mod file_load;
 mod file_picker;
 pub(crate) mod frame_watch;
 #[cfg(test)]
+mod history_finished_tests;
+#[cfg(test)]
 mod history_off_thread_tests;
 #[cfg(test)]
 mod insert_design_ahead_tests;
@@ -2909,9 +2911,6 @@ impl SolveApp {
             })
         };
         self.big_operation |= now_ms() - t0 >= recovery_ui::BIG_OPERATION_MS;
-        if id == "timeline.roll_to" && r.is_ok() {
-            timeline::fold_marker_drag(self);
-        }
         if let Some(picks) = sketch_picks
             && r.is_ok()
         {
@@ -2957,6 +2956,10 @@ impl SolveApp {
         selected_before: Vec<solidcraft_engine::Sel>,
         r: Result<Value, String>,
     ) -> Result<Value, String> {
+        // Here and not in `run`: a roll computed beside the window lands without running (`deferred`).
+        if id == "timeline.roll_to" && r.is_ok() {
+            timeline::fold_marker_drag(self);
+        }
         self.drop_stale_undo(revision);
         let done = self.command_completed_with_params(id, Some(params), r);
         if done.is_ok()
