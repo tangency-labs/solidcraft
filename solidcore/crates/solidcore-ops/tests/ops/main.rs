@@ -133,6 +133,8 @@ mod issue_2952_tee_equal;
 mod issue_2953_drafted_peg;
 #[path = "../issue_3780_union_seam_record.rs"]
 mod issue_3780_union_seam_record;
+#[path = "../issue_3781_grazing_cylinders.rs"]
+mod issue_3781_grazing_cylinders;
 #[path = "../measure.rs"]
 mod measure;
 #[path = "../normal_drop.rs"]

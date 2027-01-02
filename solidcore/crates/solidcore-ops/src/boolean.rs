@@ -992,9 +992,10 @@ fn matched_pair(
         Held::default()
     };
     let res = if op == BooleanOp::Union {
-        sm::boolean_union_constrained(k, a, b).map(|body| (body, None))
+        k.with_arc_spans(|k| sm::boolean_union_constrained(k, a, b))
+            .map(|body| (body, None))
     } else {
-        sm::boolean_with_empty_crossing_diagnostic(k, a, b, operation(op))
+        k.with_arc_spans(|k| sm::boolean_with_empty_crossing_diagnostic(k, a, b, operation(op)))
     };
     let done = finish_or_refute_empty(
         k,
@@ -2572,7 +2573,7 @@ fn union_step(
         Apart::United(r) => *r,
         Apart::NotProved(a, b) => {
             booleans.store(true, Ordering::Relaxed);
-            sm::boolean_union_constrained(k, *a, *b)?
+            k.with_arc_spans(|k| sm::boolean_union_constrained(k, *a, *b))?
         }
     };
     after_boolean(k, &mut r, coarser)?;
