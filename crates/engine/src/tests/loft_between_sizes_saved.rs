@@ -67,6 +67,50 @@ fn a_loft_older_versions_folded_between_circles_opens_as_saved_and_rebuilds_righ
     }
 }
 
+/// #46555: `loft-three-close-squares-0.80.0.sc`, saved by SolidCraft 0.80.0, is a loft through squares
+/// 60, 6 and 20 mm wide at 0, 1 and 40 mm. Its wall ran 1.67 mm below the first and through its end face,
+/// and nothing said so. The design opens as saved; rebuilt, the body keeps between the first and the last.
+///
+/// The volume: the half side and the height are cubics over `t` between two squares. The middle
+/// square is the smallest, so the wall stands upright there, with 2.4 times the height's even
+/// derivative; it leaves either end with the even derivative and 1.5 times the half side's.
+#[test]
+fn a_loft_0_80_folded_between_three_squares_opens_as_saved_and_rebuilds_right() {
+    let saved = 1_411.834_756;
+    let mut want = 0.0;
+    // Of each piece: the height it rises, the half sides, the middle square's first.
+    for (rise, middle, end) in [(1.0, 3.0, 30.0), (39.0, 3.0, 10.0)] {
+        // `t` runs from the middle square to the end.
+        let slab = |t: f64| {
+            let u = 1.0 - t;
+            let half = middle + (end - middle) * (t * t * (3.0 - 2.0 * t) - 1.5 * t * t * u);
+            4.0 * half * half * rise * (6.0 * t * u + 2.4 * u * (1.0 - 3.0 * t) - t * (2.0 - 3.0 * t))
+        };
+        for j in 0..1000 {
+            let j = f64::from(j);
+            want += (slab(j / 1000.0) + 4.0 * slab((j + 0.5) / 1000.0) + slab((j + 1.0) / 1000.0)) / 6000.0;
+        }
+    }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-three-close-squares-0.80.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let size = |s: &mut Session| {
+        let body = run(s, "inspect.measure", json!({}))["bodies"][0].clone();
+        (body["volume_mm3"].as_f64().unwrap(), body["bbox"]["min"][2].as_f64().unwrap())
+    };
+    let (volume, _) = size(&mut s);
+    assert!((volume - saved).abs() < 1e-3, "shown as saved: {volume}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Loft came out differently"), "{said}");
+    let (volume, _) = size(&mut s);
+    assert!((volume - saved).abs() < 1e-3, "kept as saved: {volume}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let (volume, lowest) = size(&mut s);
+    assert!((volume - want).abs() < 1e-3, "rebuilt: {volume} against {want}");
+    assert!(lowest.abs() < 1e-6, "the lowest point is at {lowest}");
+}
+
 /// Rounded rectangles 94, 6, 6 and 5 wide on planes 3, 1 and 11 apart, each well to the side of the
 /// one before (one of the lofts of #38194's sweep). Every wall tried between them runs through
 /// itself. The loft used to build one that does; it is refused, with what to do about it.

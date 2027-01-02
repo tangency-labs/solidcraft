@@ -1577,10 +1577,33 @@ fn only_sharp_corners(made: SimpleShell) -> (Brep, ShellNotes) {
 /// meet inwards, as in the notch between two overlapping bosses, whether their hollows still meet
 /// or the wall parts them ([`parted_row`]): that is the shell asked for.
 ///
+/// A seam that divides its face, as where a hole cuts a piece off a dome, is an edge between two
+/// faces, left a curve on their surface. It is stored exactly here
+/// ([`store_exact_iso_edges`](crate::topology::brep::seam_turn::store_exact_iso_edges)): a record
+/// only fits such a curve, and the fit can lie farther off the surface than the check allows
+/// (solidcraft#46240). Not before: the steps of a shell, and the choice between its tries, read the
+/// curve as it is made.
+///
 /// # Errors
 ///
 /// Those of [`shell_brep`].
 pub fn shell_brep_noted(
+    k: &mut Kernel,
+    b: &Brep,
+    options: ShellOptions,
+    open: &[FaceId],
+) -> Result<(Brep, ShellNotes)> {
+    let (mut made, notes) = shell_as_made(k, b, options, open)?;
+    crate::topology::brep::seam_turn::store_exact_iso_edges(k, &mut made, None)?;
+    Ok((made, notes))
+}
+
+/// [`shell_brep_noted`], its seams as the shell left them.
+///
+/// # Errors
+///
+/// Those of [`shell_brep`].
+fn shell_as_made(
     k: &mut Kernel,
     b: &Brep,
     options: ShellOptions,

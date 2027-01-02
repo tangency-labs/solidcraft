@@ -673,6 +673,14 @@ impl Body {
         refused("the area of a face")
     }
 
+    /// The area of face `face_index`, for work that may be told to stop.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn face_area_until_stopped(&self, _face_index: usize) -> Result<Option<f64>> {
+        refused("the area of a face")
+    }
+
     /// The area of face `face_index` and its centroid.
     ///
     /// # Errors
@@ -2111,6 +2119,31 @@ pub fn faces_closest(_a: &Body, _faces: &[usize], _b: &Body, _to: &[usize]) -> R
     refused("the closest points between faces")
 }
 
+/// What a hole leaves standing, where it is less than was asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HoleWall {
+    /// The thinnest wall beside the hole, in mm; 0 where the hole breaks out through its side.
+    pub side: Option<f64>,
+    /// The thinnest floor past the end of a blind hole, in mm.
+    pub floor: Option<f64>,
+}
+
+/// The least material `body` has beside and under a hole of this `outline`.
+///
+/// # Errors
+/// Always, in the stub build: it measures no face.
+pub fn hole_wall(_body: &Body, _start: Vec3, _dir: Vec3, _outline: &[[f64; 2]], _through: bool, _least: f64) -> Result<HoleWall> {
+    refused("the wall beside a hole")
+}
+
+/// Where the straight line from `from` to `to` runs in the material of `body`.
+///
+/// # Errors
+/// Always, in the stub build: it measures no face.
+pub fn solid_along(_body: &Body, _from: Vec3, _to: Vec3) -> Result<Vec<[f64; 2]>> {
+    refused("the material along a line")
+}
+
 /// Whether faces `faces` of `a` and faces `to` of `b` come within `reach` of each other.
 ///
 /// # Errors
@@ -2747,6 +2780,14 @@ pub fn point_closest(_p: Vec3, _b: &Body, _to: Members) -> Result<Option<BodyDis
     refused("closest point")
 }
 
+/// The point of `b`'s faces `faces` closest to each of `points`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn points_closest(_points: &[Vec3], _b: &Body, _faces: &[usize]) -> Result<Option<Vec<BodyDistance>>> {
+    refused("closest points")
+}
+
 /// The point of `b` farthest from `p`.
 ///
 /// # Errors
@@ -3364,6 +3405,7 @@ mod tests {
             limit: crate::ExtendLimit::UpToBody(&body),
             neighbours: false,
             angle: 0.0,
+            face: None,
         };
         assert!(crate::extend_surface_growing_target(&body, &[], &opts).is_err());
         assert!(crate::query::FaceSurface::of_body(&body, 0).is_err());

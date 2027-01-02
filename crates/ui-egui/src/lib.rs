@@ -85,6 +85,7 @@ pub mod dialogs_appearance;
 pub mod dialogs_assembly;
 pub mod dialogs_capture;
 pub mod dialogs_cell_grid;
+pub mod dialogs_check_body;
 pub mod dialogs_clash;
 pub mod dialogs_combine;
 pub mod dialogs_constrain;
@@ -195,6 +196,7 @@ mod i18n_ui_tests;
 pub mod icon_svg;
 pub mod icons;
 pub mod import_options;
+mod inertia_about_row;
 pub mod inference;
 pub mod input_sources;
 mod insert_design_options;
@@ -234,6 +236,7 @@ mod look_at_tests;
 mod manage_dialogs_tests;
 mod material_card_review;
 mod material_editor;
+mod material_picker;
 #[cfg(test)]
 mod patch_dialog_tests;
 
@@ -387,6 +390,7 @@ pub mod op_auto;
 pub mod opacity_menu;
 pub mod open_elsewhere;
 pub(crate) mod open_meshing;
+pub use open_meshing::framing as design_still_meshing;
 pub mod operations;
 pub mod panel_runtime;
 mod parameter_hover;
@@ -400,6 +404,7 @@ pub mod pen_detection;
 pub mod pen_offer;
 pub(crate) mod pen_wheel;
 pub mod pencil;
+mod per_view;
 pub mod personal_sheet_rules;
 pub(crate) mod pick_frame;
 pub(crate) mod pick_index;
@@ -470,6 +475,7 @@ mod rule_editor;
 mod rule_editor_tests;
 pub mod safe_graphics;
 pub mod save_job;
+mod save_typed;
 mod scale_bar;
 pub mod scenario;
 pub(crate) mod scene_palette;
@@ -607,6 +613,7 @@ mod view_window_scale;
 pub mod view_windows;
 #[cfg(test)]
 mod view_windows_tests;
+mod view_work;
 pub mod viewport;
 mod viewport_details;
 mod viewport_layout;
@@ -1167,8 +1174,8 @@ pub struct SolveApp {
     file_picker: Option<file_picker::Pending>,
     /// A slicer started alone and waited for before the file is sent (Send to Slicer).
     pub(crate) slicer_wait: Option<dialogs_save_mesh::SlicerWait>,
-    /// Send to App: the program just started, whose early exit is read without blocking the window.
-    pub(crate) app_exit: Option<dialogs_save_mesh::AppExit>,
+    /// Send to App: the programs just started, whose early exits are read without blocking the window.
+    pub(crate) app_exits: Vec<dialogs_save_mesh::AppExit>,
     /// Open with EasyPrint: the upload in flight and the question before the first one.
     pub(crate) easyprint: easyprint_ui::State,
     /// Install plugin…: the plugin waiting for the user's answer.
@@ -1340,6 +1347,8 @@ pub struct SolveApp {
     /// Dimension values whose change computes off the window thread, their boxes waiting for the
     /// outcome ([`dim_view::Waiting`], #29138).
     pub(crate) dim_waiting: Vec<dim_view::Waiting>,
+    /// A save asked for from inside a text box, until the box's value is in ([`save_typed`]).
+    pub(crate) save_typed: Option<save_typed::SaveTyped>,
     /// Links being broken off the window thread, or waiting their turn ([`break_links`], #37964).
     pub(crate) breaking_links: Vec<break_links::BreakLinks>,
     /// Pastes whose copies compute off the window thread, or wait their turn ([`paste_job`], #35940).
@@ -1356,6 +1365,8 @@ pub struct SolveApp {
     /// that starts nothing (refused with a parameter or status error) puts it back (#10540).
     pub(crate) command_tab_before_start: Option<String>,
     pub(crate) timeline_playback: Option<timeline::Playback>,
+    /// The history marker drag whose rolls are one undo step.
+    marker_drag: Option<timeline::MarkerDrag>,
     pub(crate) pick_history: Option<timeline_pick::Panel>,
     /// A delete's check of what it takes with it or breaks, computing off the window thread
     /// ([`deferred::DeleteCheck`], #2678).
@@ -1859,7 +1870,7 @@ impl SolveApp {
             services,
             file_picker: None,
             slicer_wait: None,
-            app_exit: None,
+            app_exits: Vec::new(),
             easyprint: Default::default(),
             plugin_install: Default::default(),
             plugin_updates: Default::default(),
@@ -1946,6 +1957,7 @@ impl SolveApp {
             deferred_queue: Vec::new(),
             landed_with: Vec::new(),
             dim_waiting: Vec::new(),
+            save_typed: None,
             breaking_links: Vec::new(),
             pastes: Vec::new(),
             released: None,
@@ -1953,6 +1965,7 @@ impl SolveApp {
             start_after_roll: None,
             command_tab_before_start: None,
             timeline_playback: None,
+            marker_drag: None,
             pick_history: None,
             delete_check: None,
             apply_off_thread: None,
@@ -2856,6 +2869,7 @@ impl SolveApp {
         solidcraft_engine::apps::set_targets(&self.preferences.app_targets);
         self.session.set_validation(self.preferences.validation);
         self.session.view_up_axis = self.cam.up;
+        plugin_events::note_camera(self);
         workspace::command_receiver(self, id, &params)?;
         print_face_ui::sync(&mut self.session, &self.preferences);
         dialogs_library::sync(&mut self.session, &self.preferences);
@@ -2897,6 +2911,9 @@ impl SolveApp {
             })
         };
         self.big_operation |= now_ms() - t0 >= recovery_ui::BIG_OPERATION_MS;
+        if id == "timeline.roll_to" && r.is_ok() {
+            timeline::fold_marker_drag(self);
+        }
         if let Some(picks) = sketch_picks
             && r.is_ok()
         {
@@ -3134,6 +3151,11 @@ impl SolveApp {
                 }
             }
             match id {
+                "parameters.change" => {
+                    for note in v.get("sketch_notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        self.set_status(note.to_string(), false);
+                    }
+                }
                 "ui.appBarReset" => self.toolbar_custom.reset_app_bar(),
                 "plugin.screen_run" => plugin_screens::run_command(self, v),
                 "sketch.create" | "sketch.edit" => {
@@ -3589,7 +3611,9 @@ impl SolveApp {
         let r = match r {
             Ok(v) if id.starts_with("settings.profile.") => settings_profiles::command(self, id, &v),
             // So do the library places.
-            Ok(v) if id.starts_with("library.places.") => library_places::command(self, id, &v),
+            Ok(v) if id.starts_with("library.places.") => {
+                library_places::command(&mut self.session, &mut self.preferences, &mut self.library_places, id, &v)
+            }
             // A library write read its library again: the app keeps that.
             Ok(v) if library_places::writes(id) => {
                 library_places::adopt(&self.session, &mut self.library_places);
@@ -5234,7 +5258,7 @@ impl SolveApp {
     pub(crate) fn interactive(&self, id: &str) -> bool {
         matches!(id, "form.prototype.create" | "form.pipe" | "form.extrude" | "form.revolve" | "form.surface")
             || tools::Tool::for_command(id).is_some()
-            || dialogs::Dialog::for_command(self, id).is_some()
+            || dialogs::Dialog::opens_for(self, id)
     }
 
     /// Does `start` do something of its own with `id`, rather than run it with no values: open a
@@ -5867,7 +5891,12 @@ impl SolveApp {
         if let Some(lit) = kept_measurements::lit(self) {
             v.extend(lit.iter().cloned());
         } else if let Some(d) = &self.dialog {
-            v.extend(d.highlighted(&self.session));
+            if dialogs_surface::loft_guides(self).is_empty() {
+                v.extend(d.highlighted(&self.session));
+            } else if let Some(sections) = d.inputs.first() {
+                // The viewport draws the adapted guide in place of its source curve's highlight.
+                v.extend(sections.items.iter().cloned());
+            }
         }
         v.extend(agent_chat::hovered_chip(self).iter().cloned());
         v.extend(agent_chat::model_changes_targets(self));
@@ -7213,6 +7242,7 @@ impl SolveApp {
         agent_cursor::step(self, ctx);
         if fresh_input {
             browser::eye_drag_frame(self, ctx);
+            timeline::marker_drag_frame(self, ctx);
         } else {
             semantic_content::ensure_session(self, ctx);
         }
@@ -7721,6 +7751,7 @@ impl SolveApp {
         plugin_events::tick(self, ui.ctx());
         touch_keyboard::hold(self, ui.ctx());
         self.view_windows.opening_host(opening_host);
+        shortcut_box::read_schemas_ahead();
         // The frame ends last: a frame stuck after its panels is written down too (#32464).
         frame_watch::end(self);
     }
@@ -7810,7 +7841,7 @@ impl SolveApp {
                 if settings_open {
                     self.prepare_workspace_panels(ui, workspace, false);
                 }
-                prefs::show(self, ui.ctx());
+                ui_kit::outside_design(ui.ctx(), || prefs::show(self, ui.ctx()));
                 if matches!(self.menu.target, context_menu::Target::AppBar { .. }) {
                     context_menu::show(self, ui.ctx());
                 }
@@ -7887,7 +7918,7 @@ impl SolveApp {
         linked_source::show_copies(self, ui.ctx());
         joint_handles::show_warning(self, ui.ctx());
         toolbar::command_search(self, ui.ctx());
-        prefs::show(self, ui.ctx());
+        ui_kit::outside_design(ui.ctx(), || prefs::show(self, ui.ctx()));
         radial_context::show_editor(self, ui.ctx());
         toolbar_custom::window(self, ui.ctx());
         app_bar_custom::show(self, ui.ctx());
@@ -8730,7 +8761,7 @@ pub fn now_ms() -> f64 {
     use web_time::{SystemTime, UNIX_EPOCH};
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
     #[cfg(test)]
-    let ms = ms + test_support::wall_clock_skipped_ms();
+    let ms = test_support::wall_clock_stopped_at().unwrap_or(ms) + test_support::wall_clock_skipped_ms();
     ms
 }
 

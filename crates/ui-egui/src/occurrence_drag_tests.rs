@@ -324,6 +324,111 @@ fn dragging_a_free_part_moves_it_in_one_undo_step() {
 }
 
 #[test]
+fn clearing_a_joint_pick_lets_the_part_move_and_be_picked_again() {
+    let (mut h, base, free) = two_parts();
+    h.call("ui.camera", json!({"target": [38, 0, 0]}));
+    h.app.start("joint.create");
+    h.settle();
+    h.step(&json!({"click": {"world": [3, -3, 10]}})).unwrap();
+    let first = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+    assert_eq!(first.len(), 1);
+    h.step(&json!({"click": {"world": [25, 5, 10]}})).unwrap();
+    h.frames_after_preview(3);
+    assert!(h.app.preview.active, "{:?}", h.app.preview.error);
+    h.step(&json!({"click": {"handle": "dialog:clear:Component 2"}})).unwrap();
+    h.settle();
+    assert!(!h.app.preview.active);
+
+    let undo = h.app.session.undo.len();
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    assert!(h.app.viewport.occurrence_drag.is_some() && h.app.viewport.boxsel.is_none());
+    h.step(&json!({"key": "Escape"})).unwrap();
+    release(&mut h, b);
+    assert_eq!(origin(&h, &[free]), Vec3::ZERO);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, first);
+
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 30.0, 0.0)) < 0.5);
+    assert_eq!(origin(&h, &[base]), Vec3::ZERO);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, first);
+    assert!(d.inputs[1].items.is_empty() && d.active == 1);
+
+    h.step(&json!({"click": {"world": [25, 35, 10]}})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, first);
+    let snap = crate::dialogs_assembly::picked_snap(&h.app, &d.inputs[1].items[0]).unwrap();
+    assert!(snap.at.dist(Vec3::new(25.0, 35.0, 10.0)) < 0.5, "{snap:?}");
+}
+
+#[test]
+fn a_joint_origin_plane_or_axis_holds_its_part_until_cleared() {
+    for item in ["XY", "Z"] {
+        let (mut h, _, free) = two_parts();
+        h.call("ui.camera", json!({"target": [38, 0, 0]}));
+        h.app.start("joint.create");
+        h.settle();
+        let name = solidcraft_engine::origins::key(&[free], item);
+        let pick = if item == "XY" { Sel::Plane { name, feature: None } } else { Sel::Axis { name, feature: None } };
+        h.app.dialog.as_mut().unwrap().pick(&h.app.session, pick.clone());
+        h.settle();
+        let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+        press_and_move(&mut h, a, b, Default::default());
+        release(&mut h, b);
+        assert_eq!(origin(&h, &[free]), Vec3::ZERO);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [pick]);
+
+        h.step(&json!({"click": {"handle": "dialog:clear:Component 1"}})).unwrap();
+        h.settle();
+        press_and_move(&mut h, a, b, Default::default());
+        release(&mut h, b);
+        assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 30.0, 0.0)) < 0.5);
+    }
+}
+
+#[test]
+fn a_joint_pick_keeps_the_same_part_in_another_copy_in_place() {
+    let (mut h, _, holder) = two_parts();
+    run(&mut h, "component.activate", json!({"component": "Free"}));
+    let inner = run(&mut h, "component.create", json!({"name": "Inner"}))["occurrence"].as_u64().unwrap();
+    run(&mut h, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0]}));
+    run(&mut h, "component.activate", json!({"component": "root"}));
+    run(&mut h, "occurrence.copy", json!({"component": "Free", "translate": [0, -40, 0]}));
+    run(&mut h, "assembly.drag_scope", json!({"scope": "subassembly"}));
+    h.call("ui.camera", json!({"target": [60, 0, 0]}));
+    h.app.start("joint.create");
+    h.settle();
+    h.step(&json!({"click": {"world": [45, 5, 10]}})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 1);
+    let before = origin(&h, &[holder, inner]);
+    let (a, b) = (screen(&mut h, Vec3::new(45.0, -35.0, 10.0)), screen(&mut h, Vec3::new(45.0, -15.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert_eq!(origin(&h, &[holder, inner]), before);
+}
+
+#[test]
+fn picking_a_joint_does_not_drag_a_floating_chain() {
+    let (mut h, base, free) = two_parts();
+    run(&mut h, "occurrence.ground", json!({"occurrence": base, "grounded": false}));
+    let at = |o| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, 1]});
+    run(&mut h, "joint.create", json!({"type": "revolute", "a": at(base), "b": at(free), "flip": true}));
+    assert_eq!(h.app.session.drag_group(&[free]).unwrap().len(), 2);
+    h.call("ui.camera", json!({"target": [38, 0, 0]}));
+    h.app.start("joint.create");
+    h.settle();
+    let before = h.app.session.doc.clone();
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    assert!(h.app.viewport.occurrence_drag.is_none() && h.app.viewport.joint_drag.is_none());
+    release(&mut h, b);
+    assert!(std::sync::Arc::ptr_eq(&before, &h.app.session.doc));
+}
+
+#[test]
 fn freecad_gesture_dragging_a_free_part_moves_it_without_orbiting() {
     let (mut h, _, free) = two_parts();
     h.app.preferences.navigation.nav = crate::prefs::FREECAD_GESTURE_NAV.to_owned();

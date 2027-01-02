@@ -17,16 +17,16 @@ pub fn script() -> Value {
         {"command": "solid.extrude", "params": {"distance": "thickness", "body_name": "Plate"}},
         {"command": "solid.fillet", "params": {"edges": [[0, 0, 4], [80, 0, 4], [80, 50, 4], [0, 50, 4]], "radius": "6 mm"}},
         {"command": "sketch.create", "params": {"plane": "XY", "name": "Holes"}},
-        {"command": "sketch.circle.center", "params": {"center": [12, 25], "diameter": 8}},
-        {"command": "sketch.circle.center", "params": {"center": [68, 25], "diameter": 8}},
+        {"command": "sketch.circle.center", "params": {"center": ["12 mm", "depth / 2"], "diameter": 8}},
+        {"command": "sketch.circle.center", "params": {"center": ["width - 12 mm", "depth / 2"], "diameter": 8}},
         {"command": "sketch.finish", "params": {}},
         {"command": "solid.extrude", "params": {"distance": "thickness", "operation": "cut", "name": "Holes"}},
         {"command": "sketch.create", "params": {"plane": "XY", "offset": "thickness", "name": "Boss"}},
-        {"command": "sketch.circle.center", "params": {"center": [40, 25], "diameter": 24}},
+        {"command": "sketch.circle.center", "params": {"center": ["width / 2", "depth / 2"], "diameter": 24}},
         {"command": "sketch.finish", "params": {}},
         {"command": "solid.extrude", "params": {"distance": 14, "operation": "join", "name": "Boss"}},
         {"command": "sketch.create", "params": {"plane": "XY", "offset": "thickness + 14 mm", "name": "Bore"}},
-        {"command": "sketch.circle.center", "params": {"center": [40, 25], "diameter": 12}},
+        {"command": "sketch.circle.center", "params": {"center": ["width / 2", "depth / 2"], "diameter": 12}},
         {"command": "sketch.finish", "params": {}},
         {"command": "solid.extrude", "params": {"distance": "thickness + 14 mm", "direction": "negative", "operation": "cut", "name": "Bore"}},
     ]})
@@ -117,7 +117,7 @@ fn flange() -> Value {
         {"command": "sketch.finish", "params": {}},
         {"command": "solid.extrude", "params": {"through_all": true, "operation": "cut", "name": "Bore"}},
         {"command": "sketch.create", "params": {"plane": "XY", "name": "Bolt"}},
-        {"command": "sketch.circle.center", "params": {"center": [35, 0], "diameter": 9}},
+        {"command": "sketch.circle.center", "params": {"center": ["pcd / 2", 0], "diameter": 9}},
         {"command": "sketch.finish", "params": {}},
         {"command": "solid.extrude", "params": {"through_all": true, "operation": "cut", "name": "BoltHole"}},
         {"command": "solid.pattern.circular", "params": {"features": ["BoltHole"], "axis": "Z", "count": "bolts"}},
@@ -253,6 +253,50 @@ mod tests {
                 let volume = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
                 assert!((volume - expected).abs() < 0.01, "{feature}: {volume} vs {expected}");
             }
+        }
+    }
+
+    /// The flange sample's "bolt circle diameter" parameter moves all the bolt holes.
+    #[test]
+    fn flange_bolt_holes_follow_the_bolt_circle_diameter() {
+        // For each diameter: where the six hole centres are.
+        let cases = [
+            (80.0, [(40.0, 0.0), (20.0, 34.641), (-20.0, 34.641), (-40.0, 0.0), (-20.0, -34.641), (20.0, -34.641)]),
+            (60.0, [(30.0, 0.0), (15.0, 25.981), (-15.0, 25.981), (-30.0, 0.0), (-15.0, -25.981), (15.0, -25.981)]),
+            (70.0, [(35.0, 0.0), (17.5, 30.311), (-17.5, 30.311), (-35.0, 0.0), (-17.5, -30.311), (17.5, -30.311)]),
+        ];
+        let mut session = crate::Session::default();
+        session.run_script(&super::flange()).unwrap();
+        for (diameter, centres) in cases {
+            session.execute("parameters.change", &serde_json::json!({"name": "pcd", "expression": format!("{diameter} mm")})).unwrap();
+            assert!(session.model.results.iter().all(|result| result.error.is_none()));
+            let world = session.world_state().unwrap();
+            let flange = world.body("Flange").unwrap().mesh();
+            for (x, y) in centres {
+                assert!(!flange.contains(solidcraft_kernel::api::record::Vec3::new(x, y, 5.0)), "pcd {diameter}: no hole at {x}, {y}");
+            }
+        }
+    }
+
+    /// The plate sample's "width" and "depth" move its holes and boss with the outline.
+    #[test]
+    fn plate_holes_and_boss_follow_width_and_depth() {
+        let mut session = crate::Session::default();
+        session.run_script(&super::script()).unwrap();
+        for (width, depth) in [(80.0, 50.0), (60.0, 30.0), (160.0, 100.0), (40.0, 75.0)] {
+            for (name, value) in [("width", width), ("depth", depth)] {
+                session.execute("parameters.change", &serde_json::json!({"name": name, "expression": format!("{value} mm")})).unwrap();
+            }
+            assert!(session.model.results.iter().all(|result| result.error.is_none()), "{width} x {depth}");
+            let world = session.world_state().unwrap();
+            let plate = world.body("Plate").unwrap().mesh();
+            let inside = |x: f64, y: f64, z: f64| plate.contains(solidcraft_kernel::api::record::Vec3::new(x, y, z));
+            // Both holes, 12 from each end, and the bore through the boss are empty.
+            for x in [12.0, width - 12.0, width / 2.0] {
+                assert!(!inside(x, depth / 2.0, 4.0), "{width} x {depth}: no hole at x {x}");
+            }
+            // The boss stands around the bore.
+            assert!(inside(width / 2.0 + 9.0, depth / 2.0, 15.0), "{width} x {depth}: no boss");
         }
     }
 

@@ -784,6 +784,15 @@ pub enum DimensionInput {
 pub const DIMENSION_STEP_MM: std::ops::RangeInclusive<f64> = 0.001..=1000.0;
 pub const DIMENSION_STEP_DEG: std::ops::RangeInclusive<f64> = 0.001..=180.0;
 
+/// The steps (millimetres) a sketch's points may snap to instead of the drawn grid.
+pub const SKETCH_SNAP_STEP_MM: std::ops::RangeInclusive<f64> = 0.001..=1000.0;
+
+/// The step a sketch's points snap to whatever the zoom, when the user set one (#2604). `None`
+/// follows the drawn grid, also for a saved value outside the accepted range (a hand edit).
+pub fn sketch_snap_step(p: &Prefs) -> Option<f64> {
+    Some(p.sketch_snap_step_mm).filter(|step| SKETCH_SNAP_STEP_MM.contains(step))
+}
+
 /// How far a sketch dimension's text may be scaled (Preferences › Sketch › Dimension text size).
 pub const DIMENSION_TEXT_SCALE: std::ops::RangeInclusive<f32> = 0.5..=2.5;
 /// The `sketch_line_scale` values Preferences › Sketch offers and sketch curves honour (#12374).
@@ -5491,6 +5500,10 @@ fn prepare_preferences(
     if let Some(rows) = asked_places {
         new.library_places = rows;
     }
+    // A saved step out of range (a hand edit) is the drawn grid's: it refuses no other setting.
+    if p.get("sketch_snap_step_mm").is_none() && sketch_snap_step(&new).is_none() {
+        new.sketch_snap_step_mm = 0.0;
+    }
     if !solidcraft_engine::doc::weld::SYMBOL_STANDARDS.contains(&new.weld_symbol_standard.as_str()) {
         return Err("unknown weld_symbol_standard".into());
     }
@@ -5717,6 +5730,9 @@ fn prepare_preferences(
     }
     if !accepted::dimension_step_mm(&new) || !accepted::dimension_step_deg(&new) {
         return Err("`dimension_step_mm` must be 0.001…1000 and `dimension_step_deg` 0.001…180".into());
+    }
+    if new.sketch_snap_step_mm != 0.0 && sketch_snap_step(&new).is_none() {
+        return Err("`sketch_snap_step_mm` must be 0 (the drawn grid) or 0.001…1000".into());
     }
     if !accepted::max_sketch_points(&new) {
         use solidcraft_engine::sketch::limits::{CEILING_POINTS, DEFAULT_POINTS};
@@ -9201,6 +9217,7 @@ mod tests {
             ("ui_font", json!("test font"), PAGE_APPEARANCE),
             ("layout", json!("compact"), PAGE_LAYOUT),
             ("live_panel_drag_preview", json!(false), PAGE_LAYOUT),
+            ("panel_window_title_bar", json!(false), PAGE_LAYOUT),
             ("drawing_dimension_card", json!(true), PAGE_LAYOUT),
             ("ribbon_labels", json!(false), PAGE_LAYOUT),
             ("persistent_ribbon_pressed", json!(false), PAGE_LAYOUT),
@@ -18547,6 +18564,31 @@ mod settings_search_tests {
         h.step(&serde_json::json!({"text": "7"})).expect("type");
         h.frames(2);
         assert!(h.app.prefs_window.shell.filter.is_empty(), "typed `{}` into the search", h.app.prefs_window.shell.filter);
+    }
+
+    /// #42084: Ctrl+S in a Preferences number box saves the design, also when the box can't read
+    /// what is typed: its value is none of the design's.
+    #[test]
+    fn ctrl_s_in_a_preferences_number_box_saves_the_design() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("own.sc");
+        h.app.run("file.save_as", serde_json::json!({"path": path})).unwrap();
+        h.app.run("parameters.add", serde_json::json!({"name": "width", "expression": "10 mm"})).unwrap();
+        crate::prefs::open_at(&mut h.app, crate::prefs::PAGE_GENERAL);
+        h.frames(2);
+        crate::prefs::reveal_preference(&mut h, "prefs:max_step_file_mb");
+        let field = crate::scenario::rect_of("prefs:max_step_file_mb").expect("STEP limit field");
+        h.step(&serde_json::json!({"click": [field.center().x, field.center().y]})).expect("click the field");
+        h.frames(2);
+        h.step(&serde_json::json!({"text": "abc"})).expect("type");
+        let limit = h.app.preferences.max_step_file_mb;
+        assert!(h.app.session.is_dirty());
+        h.step(&serde_json::json!({"key": "S", "cmd": true})).unwrap();
+        h.frames(6);
+        h.settle();
+        assert!(!h.app.session.is_dirty(), "{:?}", h.app.status);
+        assert_eq!(h.app.preferences.max_step_file_mb, limit, "the preference keeps its value");
     }
 
     /// The selected match is scrolled to when the arrows move it, not on every frame, so the

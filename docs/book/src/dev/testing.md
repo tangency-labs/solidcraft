@@ -1,11 +1,15 @@
 # Test harnesses
 
-`cargo xtask ci` runs everything a pull request must pass: fmt, `xtask assets`,
+`cargo xtask ci` is the check to run before you push. It runs fmt, `xtask assets`,
 `xtask licences --check`, `xtask layers`, clippy with `-D warnings`, the tests with the `ci`
 profile and the wasm build check. Like a pull request, it leaves the heavy tests and the action
 matrix sample to the merge queue (`SOLIDCRAFT_TEST_HEAVY=1` runs them), and it builds each
 shared crate on its own only when the change can affect it, without running its tests there
 (the workspace's test run runs them; `cargo xtask shared` runs them on their own).
+
+It does not lint or test the kernel's own workspace, `solidcore/`. When you change code there, also
+run `cargo xtask fast` (below). A kernel change also needs the comparison with `main`'s results that
+solidcore/AGENTS.md §4 asks for, which `cargo xtask fast` does not make.
 
 It numbers each step as it starts and times it as it ends (`ci: [7/17] clippy -D warnings: ok in
 3m12s`), counting only the steps this run makes, and a failure names its step.
@@ -16,9 +20,9 @@ It numbers each step as it starts and times it as it ends (`ci: [7/17] clippy -D
 Clippy builds in a target directory of its own (`target/clippy`), so it and the test build don't
 rebuild each other's crates.
 
-`cargo xtask fast` is the check before a commit and a push: it checks only what your change
-touches. It compares your branch with `origin/main` (`--base REF` for another), counting
-committed, uncommitted and untracked files, and:
+`cargo xtask fast` is a narrower check for while you work: it tests only the packages your change
+touches, and it doesn't replace `cargo xtask ci` before a push. It compares your branch with
+`origin/main` (`--base REF` for another), counting committed, uncommitted and untracked files, and:
 
 - formats the code;
 - runs the quick checks of `cargo xtask ci` (assets, lists, skills, layers, ui-containers,
