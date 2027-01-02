@@ -118,7 +118,8 @@ impl OpenSteps {
 
     fn read_on(p: &Value, validation: solidcraft_kernel::Validation, on: RunsOn) -> Result<Option<OpenSteps>> {
         let Some(path) = p.get("path").and_then(Value::as_str) else { return Ok(None) };
-        let other = solidcraft_io::is_step_path(path)
+        let other = solidcraft_io::is_zip_path(path)
+            || solidcraft_io::is_step_path(path)
             || solidcraft_io::is_mesh_path(path)
             || solidcraft_io::is_point_cloud_path(path)
             || super::super::drawing_import_command(path).is_some()

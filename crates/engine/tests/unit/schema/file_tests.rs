@@ -173,6 +173,7 @@ fn schemas_and_the_key_check_agree() {
             "components",
             "copper",
             "design_units",
+            "entry",
             "folder",
             "format",
             "geometry",

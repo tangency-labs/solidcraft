@@ -2043,6 +2043,9 @@ pub(crate) struct StudyModelBaseline {
 }
 
 pub struct Session {
+    /// Private archive sources, owned by this document and its worker snapshots.
+    pub archive_staging: Option<Arc<solidcraft_io::open_zip::ArchiveStaging>>,
+
     /// Active Forms draft. Idle sessions and their UI snapshots only reserve a pointer.
     pub forms_prototype: Option<Box<forms_prototype::Form>>,
     pub doc: Arc<Document>,
@@ -3760,6 +3763,7 @@ impl Session {
             deferred_dirty: false,
             deferred_moves: false,
             saved: doc.clone(),
+            archive_staging: None,
             forms_prototype: None,
             doc,
             model,
@@ -7764,7 +7768,16 @@ impl Session {
         // the rows checked before stay checked.
         let switches = spec.id == "config.activate";
         let keeps = switches || matches!(spec.id, "file.save" | "file.save_as");
-        let run = |session: &mut Self| session.run_copy_command(spec.id, params, |session| session.execute_registered_inner(spec, params));
+        let run = |session: &mut Self| {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let (Some(staging), Some(scope)) = (session.archive_staging.clone(), solidcraft_io::vfs::current_scope()) {
+                let scope = scope.with_staging_folder(staging.path());
+                return solidcraft_io::vfs::scoped(Some(scope), || {
+                    session.run_copy_command(spec.id, params, |session| session.execute_registered_inner(spec, params))
+                });
+            }
+            session.run_copy_command(spec.id, params, |session| session.execute_registered_inner(spec, params))
+        };
         // A command refused or cancelled applies nothing: not what it found in rows either.
         let found = (self.row_checks.clone(), self.row_failures.clone());
         let replacements = self.replacements;
@@ -9128,6 +9141,7 @@ impl Session {
             copied_at: if self.is_copy && self.undo.is_empty() && self.redo.is_empty() { self.copied_at } else { StepId::next() },
             parameter_edits: self.parameter_edits.clone(),
             stamp_as: None,
+            archive_staging: self.archive_staging.clone(),
             forms_prototype: self.forms_prototype.clone(),
             background_checks: false,
             answers_import_checks: false,
@@ -9503,6 +9517,7 @@ impl Session {
             feature_edit_sketch: None,
             selection: Vec::new(),
             selection_all_bodies: false,
+            archive_staging: self.archive_staging.clone(),
             path: self.path.clone(),
             source_path: self.path.clone().or_else(|| self.source_path.clone()),
             ids: self.ids.clone(),

@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.open_zip.stopped": "Reading the zip stopped before it finished",
+    "ui.open_zip.title": "Open a file from the zip"
+  },
+  "ar": {
+    "ui.open_zip.stopped": "توقفت قراءة ملف zip قبل أن تكتمل",
+    "ui.open_zip.title": "افتح ملفًا من ملف zip"
+  },
+  "he": {
+    "ui.open_zip.stopped": "קריאת קובץ ה-zip נעצרה לפני שהסתיימה",
+    "ui.open_zip.title": "פתיחת קובץ מתוך קובץ ה-zip"
+  },
+  "ja": {
+    "ui.open_zip.stopped": "zip の読み込みが完了前に停止しました",
+    "ui.open_zip.title": "zip 内のファイルを開く"
+  },
+  "vi": {
+    "ui.open_zip.stopped": "Việc đọc tệp zip đã dừng trước khi hoàn tất",
+    "ui.open_zip.title": "Mở một tệp trong tệp zip"
+  },
+  "zh": {
+    "ui.open_zip.stopped": "zip 读取在完成前已停止",
+    "ui.open_zip.title": "打开 zip 中的文件"
+  }
+}

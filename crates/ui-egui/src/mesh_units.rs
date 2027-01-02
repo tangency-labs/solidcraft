@@ -162,6 +162,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
         ui_kit::Action::None if !closed => app.mesh_units = Some(ask),
         _ => {
+            file_load::cancel_zip_options(app, &ask.path);
             app.mesh_units = None;
             if let Some(picked) = &ask.picked {
                 answered(app, picked, Vec::new());
