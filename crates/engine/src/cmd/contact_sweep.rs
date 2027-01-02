@@ -1708,13 +1708,14 @@ impl ContactGeometry {
     /// to be, until the enclosure's lower end is half its upper one: closing in goes by a part of the gap,
     /// so it needs no more digits. Where the pair was measured before in the drive (`spent`), the first
     /// enclosure is to a quarter of what it had then, else to a quarter of the largest body. A pair found
-    /// no further apart than closing in goes on for has no gap, and one whose search runs out of steps
-    /// ([`MAX_SOLID_GAP_POLLS`]) has the best lower end found.
+    /// no further apart than gaps are measured to ([`ContactGeometry::gap_precision`]) has none: much finer,
+    /// the faces' own rounding far from their origin keeps a search from ending. One whose search runs out
+    /// of steps ([`MAX_SOLID_GAP_POLLS`]) has the best lower end found.
     fn solid_gap(&self, (a, b): (usize, usize), frames: &[Mat], spent: &mut Spent) -> Result<f64> {
         let (Some(ca), Some(cb), Some(fa), Some(fb)) = (self.bodies.get(a), self.bodies.get(b), frames.get(a), frames.get(b)) else {
             return Err(limit("invalid contact geometry pair"));
         };
-        let (finest, furthest) = (1e-9 * self.scale(), self.scale());
+        let (finest, furthest) = (self.gap_precision(), self.scale());
         let last = spent.solid_gaps.get(&(a, b)).copied();
         // The first search of a pair also makes its bodies ready, which takes steps of its own.
         let (mut width, mut steps) = last.map_or((0.25 * furthest, MAX_WORK), |gap| ((0.25 * gap).max(finest), MAX_SOLID_GAP_POLLS));

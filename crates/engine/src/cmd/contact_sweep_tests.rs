@@ -3245,7 +3245,7 @@ fn a_part_that_runs_beside_a_curved_face_stops_close_to_its_contact() {
 /// The gap closing in goes by between solids, of the slanted bar (its near end flat) and of an ellipsoid at
 /// a wall, each standing `gap` off it: never more than that and at least half of it, however near the two
 /// are and whether or not the pair was measured before, also nearer. Further apart than the largest body is
-/// large it is that size, and where they touch there is none.
+/// large it is that size, and where they touch or are nearer than gaps are measured to there is none.
 #[test]
 fn a_gap_between_solids_is_never_more_than_it_is_and_at_least_half() {
     let ellipsoid = vec![
@@ -3260,7 +3260,7 @@ fn a_gap_between_solids_is_never_more_than_it_is_and_at_least_half() {
         let g = ContactGeometry::new(&s).unwrap();
         run(&mut s, "contact.enable_sets", json!({"enabled": false}));
         let mut kept = super::Spent::default();
-        for gap in [40.0, 5.0, 2.0, 0.5, 1e-2, 1e-4, 1e-6, 3.0] {
+        for gap in [40.0, 5.0, 2.0, 0.5, 1e-2, 1e-4, 3.0] {
             run(&mut s, "joint.drive", json!({"joint": "Joint", "value": gap - 5.0}));
             let frames = g.frames(&s).unwrap();
             for spent in [&mut kept, &mut super::Spent::default()] {
@@ -3268,10 +3268,10 @@ fn a_gap_between_solids_is_never_more_than_it_is_and_at_least_half() {
                 assert!((0.499 * gap..=gap + 1e-9).contains(&found), "{name}: {found} for {gap}");
             }
         }
-        for (value, want) in [(1000.0, g.scale()), (-5.0, 0.0)] {
+        for (value, want) in [(1000.0, g.scale()), (1e-6 - 5.0, 0.0), (-5.0, 0.0)] {
             run(&mut s, "joint.drive", json!({"joint": "Joint", "value": value}));
             let found = g.solid_gap((0, 1), &g.frames(&s).unwrap(), &mut kept).unwrap();
-            assert!((found - want).abs() <= 1e-7, "{name} at {value}: {found} for {want}");
+            assert_eq!(found, want, "{name} at {value}");
         }
     }
 }
