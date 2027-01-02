@@ -1675,33 +1675,50 @@ fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
     });
     let shortcut = if cfg!(target_os = "macos") { "⌘O" } else { "Ctrl+O" };
     let open_hint = tr!("home.open_hint", shortcut = shortcut);
+    use start_page::Icon;
+    // A New card shows the icon of the file it makes, with the "+" badge. `cargo xtask icons` checks
+    // that these are the icons the file manager shows (xtask/src/document_icons.rs).
     let tiles = [
         // A Unified design: everything in one .sc, as ever, first.
-        ("home:new_mm", "new", tr!(app, "home.new_mm"), start_page::Label::from(tr!(app, "home.new_unified_hint")), true, FileAction::New("mm")),
-        ("home:new_inches", "new", tr!(app, "home.new_inches"), tr!(app, "home.new_unified_inches_hint").into(), false, FileAction::New("in")),
+        (
+            "home:new_mm",
+            Icon::New(&Icon::Paint(&design_icon)),
+            tr!(app, "home.new_mm"),
+            start_page::Label::from(tr!(app, "home.new_unified_hint")),
+            true,
+            FileAction::New("mm"),
+        ),
+        (
+            "home:new_inches",
+            Icon::New(&Icon::Paint(&design_icon)),
+            tr!(app, "home.new_inches"),
+            tr!(app, "home.new_unified_inches_hint").into(),
+            false,
+            FileAction::New("in"),
+        ),
         // A Linked design: parts, assemblies and drawings in files of their own that link.
-        ("home:new_part", "box", tr!(app, "home.new_part"), tr!(app, "home.new_part_hint").into(), false, FileAction::NewPart),
-        ("home:new_assembly", "component", tr!(app, "home.new_assembly"), tr!(app, "home.new_assembly_hint").into(), false, FileAction::NewAssembly),
+        ("home:new_part", Icon::New(&Icon::Kit("box")), tr!(app, "home.new_part"), tr!(app, "home.new_part_hint").into(), false, FileAction::NewPart),
+        (
+            "home:new_assembly",
+            Icon::New(&Icon::Kit("component")),
+            tr!(app, "home.new_assembly"),
+            tr!(app, "home.new_assembly_hint").into(),
+            false,
+            FileAction::NewAssembly,
+        ),
         (
             "home:new_drawing_file",
-            "drawing_base_view",
+            Icon::New(&Icon::Kit("drawing_file")),
             tr!(app, "home.new_drawing_file"),
             tr!(app, "home.new_drawing_file_hint").into(),
             false,
             FileAction::NewDrawingFile,
         ),
-        ("home:open_tile", "open", tr!(app, "home.open"), open_hint.into(), false, FileAction::Open),
-        ("home:import", "import", tr!(app, "home.import"), tr!(app, "home.import_hint").into(), false, FileAction::Import),
+        ("home:open_tile", Icon::Kit("open"), tr!(app, "home.open"), open_hint.into(), false, FileAction::Open),
+        ("home:import", Icon::Kit("import"), tr!(app, "home.import"), tr!(app, "home.import_hint").into(), false, FileAction::Import),
     ]
     .into_iter()
-    .map(|(id, icon, title, hint, primary, chosen)| start_page::Tile {
-        id: id.into(),
-        icon: start_page::Icon::Kit(icon),
-        title: title.into(),
-        hint,
-        primary,
-        chosen,
-    })
+    .map(|(id, icon, title, hint, primary, chosen)| start_page::Tile { id: id.into(), icon, title: title.into(), hint, primary, chosen })
     .collect();
     let recent = app.home.recent.iter().enumerate().map(|(index, path)| recent_entry(app, index, path)).collect();
     let samples = solidcraft_engine::sample::samples()
@@ -1725,6 +1742,43 @@ fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
         samples_title: tr!(app, "home.samples").into(),
         samples,
     }
+}
+
+/// The textures of [`design_icon`], by their size in pixels.
+#[derive(Clone, Default)]
+struct DesignIcons(std::collections::BTreeMap<usize, egui::TextureHandle>);
+
+/// Drop the textures of [`design_icon`], so the next frame uploads them again.
+pub(crate) fn forget_design_icon(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<DesignIcons>(egui::Id::NULL));
+}
+
+/// The app icon, which a `.sc` design shows in the file manager, at the kit icons' optical size.
+pub(crate) fn design_icon(painter: &egui::Painter, rect: egui::Rect, opacity: f32) {
+    let ctx = painter.ctx();
+    let ppp = ctx.pixels_per_point();
+    let px = (rect.width() * 58.0 / 64.0 * ppp).round().clamp(8.0, 512.0) as usize;
+    let cached = ctx.data(|data| data.get_temp::<DesignIcons>(egui::Id::NULL)).and_then(|icons| icons.0.get(&px).cloned());
+    let texture = match cached {
+        Some(texture) => texture,
+        None => {
+            let Ok(rgba) = solidcraft_viewport::app_icon::rgba(px) else { return };
+            let image = egui::ColorImage::from_rgba_unmultiplied([px, px], &rgba);
+            let texture = ctx.load_texture("home:design_icon", image, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|data| data.get_temp_mut_or_default::<DesignIcons>(egui::Id::NULL).0.insert(px, texture.clone()));
+            texture
+        }
+    };
+    // On whole pixels, so the mark's edges stay crisp.
+    let side = px as f32 / ppp;
+    let corner = ((rect.center() - egui::Vec2::splat(side / 2.0)).to_vec2() * ppp).round() / ppp;
+    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    painter.image(
+        texture.id(),
+        egui::Rect::from_min_size(corner.to_pos2(), egui::Vec2::splat(side)),
+        uv,
+        egui::Color32::WHITE.gamma_multiply(opacity),
+    );
 }
 
 fn recent_entry<'a>(app: &'a SolveApp, index: usize, path: &'a str) -> start_page::Recent<'a, FileAction> {
