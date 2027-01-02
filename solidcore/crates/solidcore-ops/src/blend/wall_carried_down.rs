@@ -27,7 +27,7 @@ use solidcore::EntityRef;
 
 use super::{
     blend_expect, blend_impl_in, done, picked_on, untagged, Asked, Blend, BlendOptions, Blended,
-    Corners, EdgeTurn, InTurn, Picked, SplitEnds, TurnMade, PICKED_ID, TURN_MADE_ID,
+    Corners, EdgeTurn, InTurn, Picked, TurnMade, PICKED_ID, TURN_MADE_ID,
 };
 use crate::body::{Body, Expect};
 use crate::boolean::{boolean_with, BooleanOp};
@@ -118,7 +118,12 @@ fn place_between(body: &Body, ends: [Vec3; 2], tol: f64) -> Result<Option<usize>
 }
 
 /// The boolean `op` of `a` and `b` under `options`' contract; `None` where it leaves nothing.
-fn bool_op(a: Body, b: Body, op: BooleanOp, options: BlendOptions) -> Result<Option<Body>> {
+pub(super) fn bool_op(
+    a: Body,
+    b: Body,
+    op: BooleanOp,
+    options: BlendOptions,
+) -> Result<Option<Body>> {
     boolean_with(a, b, op, options.contract)
 }
 
@@ -144,7 +149,6 @@ fn end_piece(
     kind: Blend,
     size: f64,
     options: BlendOptions,
-    split: SplitEnds,
 ) -> Result<Option<(Body, Body)>> {
     let Some(model) = bool_op(
         prism(&end.lower)?,
@@ -180,7 +184,6 @@ fn end_piece(
         Corners::Filled,
         options,
         InTurn::Yes,
-        split,
     )?;
     mark_made(&model, &made.made)?;
     let wedge = prism(&end.wedge)?;
@@ -200,7 +203,7 @@ fn no_new_failure(before: &[u32], after: &[u32]) -> bool {
 }
 
 /// Whether `e` stops the call: a cancellation, fuel run out, or `body` changed meanwhile.
-fn stops(e: &Error) -> bool {
+pub(super) fn stops(e: &Error) -> bool {
     matches!(
         e,
         Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
@@ -267,7 +270,6 @@ pub(super) fn blend_ending_under_a_wall(
         edges,
         each,
         edge_turns,
-        split,
     } = asked;
     let Some((&size, rest)) = each.split_first() else {
         return Ok(None);
@@ -338,7 +340,7 @@ pub(super) fn blend_ending_under_a_wall(
         kind,
         size,
     };
-    let (out, made) = match build(laid, options, expect, split) {
+    let (out, made) = match build(laid, options, expect) {
         Ok(Some(built)) => built,
         Err(e) if stops(&e) => return Err(e),
         Ok(None) | Err(_) if kind == Blend::Chamfer => return Ok(None),
@@ -378,7 +380,6 @@ fn build(
     laid: Laid<'_>,
     options: BlendOptions,
     expect: Expect,
-    split: SplitEnds,
 ) -> Result<Option<(Body, Vec<usize>)>> {
     let Laid {
         snapshot,
@@ -396,8 +397,7 @@ fn build(
     // the pieces at the touch points, and their wedges
     let (mut pieces, mut wedges) = (Vec::new(), Vec::new());
     for end in &plan.ends {
-        let Some((piece, wedge)) = end_piece(snapshot, plan, end, kind, size, options, split)?
-        else {
+        let Some((piece, wedge)) = end_piece(snapshot, plan, end, kind, size, options)? else {
             return Ok(None);
         };
         pieces.push(piece);
@@ -487,7 +487,6 @@ fn build(
         Corners::Filled,
         options,
         InTurn::Yes,
-        split,
     )?;
     mark_made(&rounded, &made.made)?;
     let Some(taken) = bool_op(lowered, rounded, BooleanOp::Subtract, options)? else {

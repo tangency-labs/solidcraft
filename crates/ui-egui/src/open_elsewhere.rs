@@ -179,6 +179,69 @@ pub fn close(app: &mut SolveApp) {
     }
 }
 
+/// Back in the window: a design that is read-only only because its file was read-only on disk can be
+/// saved again if the file can by now (#42728). The files are looked at on a thread of their own,
+/// because a shared folder can be slow or away.
+pub(crate) fn recheck_on_focus(app: &mut SolveApp, ctx: &egui::Context) {
+    // An answer from the check thread lands here, on the window thread.
+    if let Some(answer) = app.writable_check.take() {
+        match answer.try_recv() {
+            Ok(writable) => land_writable(app, &writable),
+            Err(std::sync::mpsc::TryRecvError::Empty) => app.writable_check = Some(answer),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+        }
+    }
+    let focused = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))));
+    if !focused || app.writable_check.is_some() {
+        return;
+    }
+    let mut paths: Vec<String> =
+        std::iter::once(&app.session).chain(app.docs.background()).filter(|s| s.read_only_on_disk).filter_map(|s| s.path.clone()).collect();
+    paths.sort();
+    paths.dedup();
+    if paths.is_empty() {
+        return;
+    }
+    let (answer, waiting) = std::sync::mpsc::channel();
+    let ctx = ctx.clone();
+    let spawned = std::thread::Builder::new().name("read-only-check".into()).spawn(move || {
+        let now = design_lock::now_secs();
+        let writable: Vec<String> = paths.into_iter().filter(|p| design_lock::writable_again(std::path::Path::new(p), now)).collect();
+        let _ = answer.send(writable);
+        ctx.request_repaint();
+    });
+    if spawned.is_ok() {
+        app.writable_check = Some(waiting);
+    }
+}
+
+/// Let the open designs whose files are in `writable` be saved again.
+fn land_writable(app: &mut SolveApp, writable: &[String]) {
+    let listed = |s: &solidcraft_engine::Session| s.read_only_on_disk && s.path.as_deref().is_some_and(|p| writable.iter().any(|w| w == p));
+    let shown_again = listed(&app.session) && app.session.end_read_only_on_disk();
+    for slot in app.docs.background_mut() {
+        if listed(&slot.session) {
+            slot.session.end_read_only_on_disk();
+        }
+    }
+    if shown_again {
+        say_writable_again(app);
+    }
+}
+
+/// Say in the status line that the shown design can be saved to its file again.
+pub(crate) fn say_writable_again(app: &mut SolveApp) {
+    app.set_status(tr!("document.writable_again").to_string(), false);
+}
+
+/// Look at the shown design's file now, if the design is read-only only because of it (#42728): for
+/// a Save, and for a question about its state, which can't wait for [`recheck_on_focus`].
+pub(crate) fn recheck_shown(app: &mut SolveApp) {
+    if app.session.recheck_read_only() {
+        say_writable_again(app);
+    }
+}
+
 /// Before an interactive Open of a design: when another SolidCraft has it open, hold the request
 /// and ask (`None`); otherwise hand it back to be opened. Insert Design only reads the file, and a
 /// read-only open (`solidcraft --read-only`) never writes it, so neither asks.

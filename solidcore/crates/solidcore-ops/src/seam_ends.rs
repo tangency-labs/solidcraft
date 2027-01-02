@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use cad_geom::plane_geom::PlaneGeom;
 use cad_geom::vec_geom::Vec3Geom;
-use solidcore_record::brep::Brep;
+use solidcore_record::brep::{Brep, Edge};
 use solidcore_record::{Plane, Vec3};
 
 use crate::eval_curve::ExactCurve;
@@ -62,6 +62,28 @@ fn leaving(r: &Brep, e: usize, v: u32) -> Option<Vec3> {
     };
     let d = c.derivative(t)?;
     (Vec3::new(d[0], d[1], d[2]) * sign).normalized()
+}
+
+/// The unit direction in which `edge` leaves its vertex `v`, from its curve over its interval
+/// ([`ExactCurve::at`]); `None` where the curve cannot be read or has no length there.
+pub fn direction_from_vertex(edge: &Edge, v: u32) -> Option<Vec3> {
+    let curve = ExactCurve::read(edge.parameters()).ok()?;
+    let (fraction, sign) = if edge.vertices[0] == v {
+        (0.0, 1.0)
+    } else {
+        (1.0, -1.0)
+    };
+    let (_, along) = curve.at(edge.interval, fraction)?;
+    (along * sign).normalized()
+}
+
+/// How far the unit direction `leaves` goes into a face from an end of one of its edges: the
+/// cosine of its angle to the direction square to the edge there, on the face's side. That is
+/// `across`, turned round where `middle`, the same direction at the edge's middle, points
+/// against `inward`, a direction into the face there.
+pub fn inward_part(leaves: Vec3, across: Vec3, middle: Vec3, inward: Vec3) -> f64 {
+    let sign = if middle.dot(inward) < 0.0 { -1.0 } else { 1.0 };
+    leaves.dot(across * sign)
 }
 
 /// Every place where a face beside one of the edges `seams` runs on past the seam's end. A
@@ -128,6 +150,48 @@ mod tests {
         assert!(lies_behind(Vec3::new(0.0, 0.9, 7.0), foot, Vec3::Y));
         assert!(!lies_behind(Vec3::new(0.0, 1.1, 7.0), foot, Vec3::Y));
         assert!(!lies_behind(Vec3::new(0.0, 1.0, 7.0), foot, Vec3::Y));
+    }
+
+    /// An arc from (2, 0) to (0, 2) whose tangents meet in (2, 2): it leaves its start along +y,
+    /// and its end, going back, along +x.
+    #[test]
+    fn an_edge_leaves_each_vertex_along_its_curve_away_from_it() {
+        let mut edge = Edge {
+            curve: Curve::Spline {
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                points: vec![[2.0, 0.0, 0.0], [2.0, 2.0, 0.0], [0.0, 2.0, 0.0]],
+            },
+            nurbs: None,
+            interval: [0.0, 1.0],
+            vertices: [4, 7],
+            tolerance: 1e-6,
+            uses: Vec::new(),
+        };
+        let start = direction_from_vertex(&edge, 4).unwrap();
+        let end = direction_from_vertex(&edge, 7).unwrap();
+        assert!((start - Vec3::Y).len() < 1e-12, "{start:?}");
+        assert!((end - Vec3::X).len() < 1e-12, "{end:?}");
+        // No length, no direction.
+        edge.curve = Curve::Line {
+            start: [1.0; 3],
+            end: [1.0; 3],
+        };
+        assert_eq!(direction_from_vertex(&edge, 4), None);
+    }
+
+    /// An edge along x with its face on the +y side: a side leaving 4 along it and 3 into
+    /// the face, 5 long, goes 3 / 5 = 0.6 into it, whichever way the square direction was taken,
+    /// and one leaving to the other side goes out of it.
+    #[test]
+    fn a_side_goes_into_the_face_by_the_sine_of_its_angle_to_the_edge() {
+        let side = Vec3::new(0.8, 0.6, 0.0);
+        let inward = Vec3::Y * 3.0;
+        for across in [Vec3::Y, -Vec3::Y] {
+            let into = inward_part(side, across, across, inward);
+            assert!((into - 0.6).abs() < 1e-12, "{into}");
+            assert!((inward_part(-side, across, across, inward) + 0.6).abs() < 1e-12);
+            assert!(inward_part(Vec3::X, across, across, inward).abs() < 1e-12);
+        }
     }
 
     /// A wall's foot from x = 0 to 20 (the seam, between the wall, face 0, and the floor, face

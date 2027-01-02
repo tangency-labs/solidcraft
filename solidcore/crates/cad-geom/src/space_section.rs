@@ -504,6 +504,101 @@ fn hull_off(
     Some(half(&left)?.max(half(&right)?))
 }
 
+/// How far `spans` reach from `origin` along the unit `toward`: the most `(p - origin) . toward`
+/// over their points, never less, and more by no more than the rounding of their pieces. Each
+/// span as rational Bézier pieces (an arc's as its conics, a rational quadratic in standard form
+/// as in [`farthest_off`]), each in the hull of its control points, which its points reach no
+/// further than. A piece whose hull reaches further than the farthest end of a piece found so far
+/// (a point on the curves) by more than its rounding ([`off_rounding`]) is halved, until that
+/// holds or [`DECIDE_HALVINGS`] halvings down, where its hull is within 4^-40 of its curve
+/// relative to its size: what is left of it is its hull with the rounding added. Exact for any
+/// curve the halvings settle, so a decision taken on the answer holds for the curves whatever
+/// lies between samples of them. A piece is halved no more than [`DECIDE_HALVINGS`] times its
+/// number of control points in all (it reaches farthest at no more places than that); past that
+/// the rest of it is its hull. `None` for a span that is not finite.
+#[must_use]
+pub fn farthest_along(spans: &[PathSpan], origin: Vec3, toward: Vec3) -> Option<f64> {
+    let mut pieces = Vec::new();
+    let mut found = f64::NEG_INFINITY;
+    for span in spans {
+        for piece in span_beziers(span)? {
+            let piece = match standard(&piece) {
+                Some(PathSpan::Bezier(even)) => even,
+                _ => piece,
+            };
+            let rounding = off_rounding(&piece, origin)?;
+            let along = reach_along(piece.ctrl(), origin, toward)?;
+            found = found.max(along.ends);
+            pieces.push((piece, rounding));
+        }
+    }
+    let mut most = f64::NEG_INFINITY;
+    for (piece, rounding) in &pieces {
+        let mut left = DECIDE_HALVINGS.saturating_mul(u32::try_from(piece.ctrl().len()).ok()?);
+        let hull = hull_along(
+            piece.ctrl(),
+            origin,
+            toward,
+            *rounding,
+            0,
+            (&mut found, &mut left),
+        )?;
+        most = most.max(hull);
+    }
+    most.is_finite().then_some(most)
+}
+
+/// What control points reach along a direction ([`reach_along`]).
+struct Along {
+    /// The most of them.
+    hull: f64,
+    /// The more of the two ends, points on the curve.
+    ends: f64,
+}
+
+/// What the control points `ctrl` reach along `toward` from `origin`; `None` where one is not
+/// finite.
+fn reach_along(ctrl: &[HPoint], origin: Vec3, toward: Vec3) -> Option<Along> {
+    let along = ctrl
+        .iter()
+        .map(|q| q.project().map(|p| (p - origin).dot(toward)))
+        .collect::<Option<Vec<f64>>>()?;
+    let hull = along.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let ends = along.first().copied()?.max(along.last().copied()?);
+    (hull.is_finite() && ends.is_finite()).then_some(Along { hull, ends })
+}
+
+/// The farthest the piece `ctrl` reaches along `toward` from `origin`, never less, for
+/// [`farthest_along`]: its hull with `rounding` added once nothing of it can reach further than
+/// `found` (the farthest point found on the curves, raised by its ends) by more than the
+/// rounding, else the farther of its halves', `depth` halvings so far and `left` more allowed.
+fn hull_along(
+    ctrl: &[HPoint],
+    origin: Vec3,
+    toward: Vec3,
+    rounding: f64,
+    depth: u32,
+    (found, left): (&mut f64, &mut u32),
+) -> Option<f64> {
+    let Along { hull, ends } = reach_along(ctrl, origin, toward)?;
+    *found = found.max(ends);
+    if hull - *found <= rounding || depth >= DECIDE_HALVINGS || *left == 0 {
+        return Some(hull + rounding);
+    }
+    *left = left.saturating_sub(1);
+    let (first, second) = split(ctrl, 0.5);
+    let a = hull_along(
+        &first,
+        origin,
+        toward,
+        rounding,
+        depth + 1,
+        (&mut *found, &mut *left),
+    )?;
+    let b = hull_along(&second, origin, toward, rounding, depth + 1, (found, left))?;
+    Some(a.max(b))
+}
+
 /// Whether `points` (a curve known only as its points) lie on the line through the first and
 /// the last of them, each within 1e-9 of their span: then the chords between them are the
 /// curve. Two points always do; points all in one place, or not finite, do not.
@@ -1004,6 +1099,17 @@ pub fn span_beziers(span: &PathSpan) -> Option<Vec<SpaceBezier>> {
         }
     }
     Some(out)
+}
+
+/// Control points whose hull holds the span: those of its Bézier pieces ([`span_beziers`]).
+/// `None` for a span that has none, or whose weights are not all positive (it may leave the hull).
+#[must_use]
+pub fn span_hull(span: &PathSpan) -> Option<Vec<[f64; 3]>> {
+    let pieces = span_beziers(span)?;
+    let points = pieces.iter().flat_map(SpaceBezier::ctrl);
+    points
+        .map(|h| (h.w > 0.0).then(|| h.project().map(<[f64; 3]>::from))?)
+        .collect()
 }
 
 /// The parameters on the open segment `given` of the ends of `part`, a part of it. A segment that

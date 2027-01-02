@@ -77,6 +77,14 @@ fn a_pitch_circle_splits_round_its_first_hole_and_crosses_every_hole() {
 }
 
 #[test]
+fn a_pitch_circles_lines_start_at_its_centre_with_their_outer_ends_kept() {
+    let centre = Vec2::new(50.0, 40.0);
+    let (_, mut lines) = pitch_circle(centre, 20.0, &[(Vec2::new(50.0, 60.0), 3.0), (Vec2::new(70.0, 40.0), 3.0)], 2.0).unwrap();
+    start_at(centre, &mut lines);
+    assert_eq!(lines, [Seg2::Line { a: centre, b: Vec2::new(50.0, 65.0) }, Seg2::Line { a: centre, b: Vec2::new(75.0, 40.0) }]);
+}
+
+#[test]
 fn dimension_gaps_merge_and_keep_distances_for_dash_phase() {
     use super::{GapObstacles, gaps};
     let obstacle = GapObstacles {

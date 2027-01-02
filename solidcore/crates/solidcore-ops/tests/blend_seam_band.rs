@@ -1,8 +1,9 @@
 //! A round or chamfer on a hole's opening through a closed face whose seam runs beside the
 //! opening, in the band the blend covers, without meeting it (solidcore#3459): the same solid
 //! with the seam turned elsewhere is the reference. A seam is the surface's parameterisation, so
-//! the two blends are one result: the same volume and the same faces. A pin that is a true cone,
-//! and a ball, keep main's refusal: the seam is turned on cylinders only.
+//! the two blends are one result: the same volume and the same faces. A pin that is a true cone
+//! keeps main's refusal: the seam is turned on cylinders only. A ball is placed about another axis
+//! where it refuses the round (#41978).
 //! A round of a bore's rim that builds with the seam where it is keeps that result (#20532).
 //! And the round at the foot of a pipe that touches the circle between a tank and its dome, however
 //! the seams lie (SolidCraft #41861).
@@ -23,9 +24,10 @@ use solidcore::math::det;
 use solidcore::topology::edge;
 use solidcore_ops::affine::{rotation, scaling, then, translation};
 use solidcore_ops::boolean::boolean;
+use solidcore_ops::session::certifying;
 use solidcore_ops::{
-    blend, make_box, make_cone, make_cylinder, make_sphere, make_torus, Blend, Body, BooleanOp,
-    CheckLevel, Corners, Error, FitKind,
+    blend, blend_with, make_box, make_cone, make_cylinder, make_sphere, make_torus, Blend,
+    BlendOptions, Body, BooleanOp, CheckLevel, Corners, Error, FitKind,
 };
 
 /// The pin's seam ruling the subjects are built with (any off the gap's middle), in degrees from
@@ -572,8 +574,18 @@ fn round_of_a_hole_through_a_cone_beside_its_seam_refuses_as_on_main() {
     refuses(&build, [20.0, -9.0, 5.0 + r], 0.5, &seams, CORNER_EDGE);
 }
 
+/// A ball has no fixed place for its seam: it is placed about another axis through its centre
+/// where its pole or seam refuses a round (#41978), so this one builds wherever the seam was.
+///
+/// What it takes, worked out without the kernel: the rolling ball's centre runs along
+/// `c(s) = (2.5 + 1.5 cos s, 1.5 sin s, z)` with `|c| = 5 - 0.5`, and touches the ball at `c 5 / 4.5`
+/// and the hole's wall 0.5 from `c` toward its axis. Seen from above the round covers the ring
+/// between the wall and the line of the first points, so it takes the integral over that ring of
+/// `sqrt(25 - x^2 - y^2)` less that of the round's own height, `c.z` and the arc between the two
+/// points: both by Gauss's rule across and the trapezoidal rule round, 1.3507197907 at 1000 by 30
+/// points and at 4000 by 60.
 #[test]
-fn round_of_a_hole_through_a_sphere_beside_its_seam_refuses_as_on_main() {
+fn round_of_a_hole_through_a_sphere_beside_its_seam_has_one_volume() {
     // a ball r 5 at the origin, a vertical through hole r 1 at x 2.5; its top opening spans
     // asin(1 / 2.5) = 23.6 degrees either side of +X
     let build = |seam: f64| {
@@ -584,14 +596,20 @@ fn round_of_a_hole_through_a_sphere_beside_its_seam_refuses_as_on_main() {
         let hole = make_cylinder([2.5, 0.0, -10.0], 1.0, 20.0).unwrap();
         boolean(ball, hole, BooleanOp::Subtract).unwrap().unwrap()
     };
-    let seams = [25.0, 27.0, 29.0, 31.0, 33.0];
-    refuses(
-        &build,
-        [2.5, 1.0, 17.75_f64.sqrt()],
-        0.5,
-        &seams,
-        "Status(1006)",
-    );
+    all_fixes();
+    let takes = 1.350_719_790_7;
+    for seam in [25.0, 27.0, 29.0, 31.0, 33.0] {
+        let b = build(seam);
+        let given = volume(&b);
+        let e = edge_near(&b, [2.5, 1.0, 17.75_f64.sqrt()]);
+        blend(&b, Blend::Round, &[e], &[0.5], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "seam {seam}");
+        let took = given - volume(&b);
+        assert!(
+            (took - takes).abs() < 1e-5 * takes,
+            "seam {seam}: {took}, not {takes}"
+        );
+    }
 }
 
 /// What a blend takes off the plate (round a pocket) or puts on it (round a boss) along the rim
@@ -1815,6 +1833,65 @@ fn a_round_ending_beside_a_seam_sliver_equals_its_twin() {
     }
 }
 
+/// A disc r 50 and 40 high about +Z, its seam at 35.13 degrees from +X, with both rims rounded 6,
+/// and a pipe r 12 joined that runs 90 along +Y from (35, 0, 20): the pipe's foot crosses the
+/// disc's seam, and the rounds of the rims have their seams on the same meridian. The pipe's own
+/// seam lies at `seam` degrees round its axis from +X, towards the disc's bottom.
+fn pipe_on_a_rounded_disc(seam: f64) -> Body {
+    let disc = seam_at(make_cylinder([0.0; 3], 50.0, 40.0).unwrap(), 35.13);
+    let rims = [
+        edge_near(&disc, [0.0, 50.0, 0.0]),
+        edge_near(&disc, [0.0, 50.0, 40.0]),
+    ];
+    blend(&disc, Blend::Round, &rims, &[6.0], &[], Corners::Filled).unwrap();
+    let pipe = seam_at(make_cylinder([0.0; 3], 12.0, 90.0).unwrap(), seam);
+    let lay = rotation([0.0; 3], [1.0, 0.0, 0.0], -std::f64::consts::FRAC_PI_2).unwrap();
+    let onto = translation([35.0, 0.0, 20.0]).unwrap();
+    pipe.transform(&then(&lay, &onto).unwrap()).unwrap();
+    boolean(disc, pipe, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// solidcraft#41240: the round of the pipe's foot rolls over the disc's smooth rims, onto the rims'
+/// rounds, and from 5.4 to 6.3 its contact there crosses the rounds' own seams; it was refused as
+/// leaving its face. Expected: the volume between the ball rolled round the pipe and the two
+/// bodies, integrated along the ball's path (Gauss points, 1e-8 mm3). 5.0 stays off the seams.
+/// The pipe's own seam, where the ball has rolled off the disc's side (-54.87) or just beside
+/// that (15.13), changes nothing: the round was refused at every size there.
+#[test]
+fn a_round_that_rolls_over_a_rim_past_the_rims_seam_builds() {
+    all_fixes();
+    for (r, seam, added) in [
+        (5.0, -144.87, 503.240_741_1),
+        (5.5, -144.87, 595.299_096_6),
+        (6.3, -144.87, 753.052_240_4),
+        (5.5, -54.87, 595.299_096_6),
+        (6.0, 15.13, 692.470_586_2),
+    ] {
+        let b = pipe_on_a_rounded_disc(seam);
+        let whole = volume(&b);
+        let mut foot = Vec::new();
+        for i in 0..12 {
+            let (s, c) = (30.0 * f64::from(i) + 7.0).to_radians().sin_cos();
+            let x = 35.0 + 12.0 * c;
+            let e = edge_within(&b, [x, (2500.0 - x * x).sqrt(), 20.0 + 12.0 * s], 1e-5);
+            if !foot.contains(&e) {
+                foot.push(e);
+            }
+        }
+        // as the app runs a fillet first: the fits measured, not proved
+        certifying(false, || {
+            blend(&b, Blend::Round, &foot, &[r], &[], Corners::Filled)
+        })
+        .unwrap_or_else(|e| panic!("{r} at {seam}: {e:?}"));
+        b.check_solid().unwrap();
+        let made = volume(&b) - whole;
+        assert!(
+            (made - added).abs() < 1e-3,
+            "{r} at {seam}: {made} added, expected {added}"
+        );
+    }
+}
+
 /// A 60 x 40 x 40 block about the X axis with a bore r 8 along it, its seam at `seam` degrees
 /// from +Y toward +Z, and a hole r `hole` along +Z from the bore's axis at x = 30 out through the
 /// block's top.
@@ -2097,6 +2174,61 @@ fn a_round_too_large_beside_a_bore_is_refused_and_leaves_the_body() {
     assert_eq!(volume(&b), before);
 }
 
+/// solidcraft#43145: a round that builds only with the bore's seam turned, and that the caller's
+/// own check fails, is refused as it was before the seam was turned, and the part is left as it was.
+/// Taken, it was refused by that check later, when the caller no longer looked for a smaller radius.
+/// Where that check fails the part itself too, the round is kept, for the caller to judge.
+#[test]
+fn a_round_past_a_turned_seam_the_caller_would_not_keep_is_refused() {
+    use solidcore_ops::body::FinishJudge;
+    // the part has 10 faces, and one more with the round
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+    fn fails_the_round(b: Body) -> Option<bool> {
+        Some(b.counts().ok()?[0] == 10)
+    }
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+    fn fails_both(_: Body) -> Option<bool> {
+        Some(false)
+    }
+    all_fixes();
+    let round = |seam: f64, judge: Option<FinishJudge>| {
+        let b = bore_beside_a_wall(9.0, seam);
+        let e = edge_near(&b, [20.0, 10.0, 20.0]);
+        let options = BlendOptions {
+            judge,
+            ..BlendOptions::default()
+        };
+        let made = blend_with(
+            &b,
+            Blend::Round,
+            &[e],
+            &[4.0],
+            &[],
+            Corners::Filled,
+            options,
+        );
+        (made.map(|_| ()), volume(&b), b.counts().unwrap()[0])
+    };
+    let plain = volume(&bore_beside_a_wall(9.0, 35.128));
+    let want = bore_beside_a_wall_volume(9.0, &[4.0]);
+
+    let (made, v, faces) = round(35.128, Some(FinishJudge(fails_the_round)));
+    assert!(matches!(made, Err(Error::TooLarge { .. })), "{made:?}");
+    assert_eq!((v, faces), (plain, 10));
+
+    for judge in [None, Some(FinishJudge(fails_both))] {
+        let (made, v, faces) = round(35.128, judge);
+        assert!(made.is_ok(), "{judge:?}: {made:?}");
+        assert_eq!(faces, 11, "{judge:?}");
+        assert!(rel(v, want) < 1e-8, "{judge:?}: volume {v}, not {want}");
+    }
+
+    // with the seam out of the way the first try builds, and its result is taken as before
+    let (made, v, _) = round(270.0, Some(FinishJudge(fails_the_round)));
+    assert!(made.is_ok(), "{made:?}");
+    assert!(rel(v, want) < 1e-8, "volume {v}, not {want}");
+}
+
 /// Part B of solidcraft#41231: a ball r 30 with a pipe r 18 along +X, 70 long, and one r 15, 55
 /// long, leaning `lean` degrees from +Z towards it, its seam at `seam` degrees; with the edges of
 /// the second pipe's foot on the ball.
@@ -2203,6 +2335,81 @@ fn a_round_of_a_boss_on_a_rounded_edge_equals_its_twin() {
                 "reach {reach}, size {size}, seam at {seam}: volume {got}, not {want}"
             );
         }
+    }
+}
+
+/// The mug of solidcraft#14549, a cup r 35 with its seam at `seam` degrees, and the upper half of its
+/// ear: a bar 10 wide and 4.8 high, its edges rounded with 2, that leaves the cup level at z = 59.35
+/// to 64.15 and bends down from x = 35 on. There its flat top and bottom end in a line that touches
+/// the cup at y = 0, so each is two slivers that run out to a tip on the cup. With the edges of the
+/// ear's foot on the cup.
+fn mug(seam: f64) -> (Body, Vec<usize>) {
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let bend = |r: f64, z: f64, long: f64| {
+        let b = make_cylinder([35.0, 0.0, z], r, long).unwrap();
+        b.transform(&rotation([35.0, 0.0, 41.75], [1.0, 0.0, 0.0], quarter).unwrap())
+            .unwrap();
+        b
+    };
+    let made = |a, b, op| boolean(a, b, op).unwrap().unwrap();
+    let ring = made(
+        bend(22.4, 36.75, 10.0),
+        bend(17.6, 30.0, 30.0),
+        BooleanOp::Subtract,
+    );
+    let inside = make_box([-40.0, -20.0, 0.0], [75.0, 40.0, 83.0]).unwrap();
+    let ear = made(ring, inside, BooleanOp::Subtract);
+    let level = make_box([32.0, -5.0, 59.35], [3.0, 10.0, 4.8]).unwrap();
+    let ear = made(ear, level, BooleanOp::Union);
+    let mut edges = Vec::new();
+    for y in [-5.0, 5.0] {
+        for (r, z) in [(17.6, 59.35), (22.4, 64.15)] {
+            edges.push(edge_near(&ear, [33.0, y, z]));
+            for up in [-0.6, 0.6] {
+                let e = edge_near(&ear, [35.0 + 0.8 * r, y, 41.75 + up * r]);
+                if !edges.contains(&e) {
+                    edges.push(e);
+                }
+            }
+        }
+    }
+    blend(&ear, Blend::Round, &edges, &[2.0], &[], Corners::Filled).unwrap();
+    let cup = seam_at(make_cylinder([0.0; 3], 35.0, 83.5).unwrap(), seam);
+    let mug = made(cup, ear, BooleanOp::Union);
+    let round = 2.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let mut edges = Vec::new();
+    for side in [-1.0, 1.0] {
+        for (y, z) in [
+            (1.5, 64.15),
+            (3.0 + round, 62.15 + round),
+            (5.0, 61.75),
+            (3.0 + round, 61.35 - round),
+            (1.5, 59.35),
+        ] {
+            edges.push(edge_within(
+                &mug,
+                [(1225.0 - y * y).sqrt(), side * y, z],
+                1e-5,
+            ));
+        }
+    }
+    (mug, edges)
+}
+
+/// solidcraft#14549: the round of the ear's foot is one solid wherever the cup's seam is. At 0
+/// degrees the seam ran into the tips of the ear's slivers, and the corner there was refused.
+#[test]
+fn a_round_of_a_mugs_ear_with_the_seam_at_its_tips_equals_its_twin() {
+    all_fixes();
+    let (twin, edges) = mug(180.0);
+    let sizes = [0.3, 1.0, 2.8];
+    let want =
+        sizes.map(|r| blended_counts(&twin.copy().unwrap(), Blend::Round, r, &edges).unwrap());
+    let (b, edges) = mug(0.0);
+    for (r, (want, _)) in sizes.into_iter().zip(want) {
+        let (got, _) = blended_counts(&b.copy().unwrap(), Blend::Round, r, &edges)
+            .unwrap_or_else(|e| panic!("r {r}: {e}"));
+        assert!(rel(got, want) < 1e-9, "r {r}: volume {got}, not {want}");
     }
 }
 

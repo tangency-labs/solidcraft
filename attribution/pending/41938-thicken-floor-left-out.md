@@ -1,2 +1,0 @@
-| `crates/engine/src/tests/fixtures/thicken-floor-left-out-0.74.0.sc` | SolidCraft | made for the test, not from any other product: two floors and two walls stitched and thickened half each way, saved by the released solidcraft-cli 0.74.0 | MIT OR Apache-2.0 |
-| `crates/engine/src/tests/fixtures/thicken-floor-two-walls-0.74.0.sc` | SolidCraft | made for the test, not from any other product: one floor and two walls stitched and thickened half each way, saved by the released solidcraft-cli 0.74.0 | MIT OR Apache-2.0 |

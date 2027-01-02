@@ -20,6 +20,7 @@ use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::Sketch;
 
 use crate::SolveApp;
+use crate::selection::SelInput;
 use crate::tools::Tool;
 use crate::viewport::Proj;
 
@@ -197,6 +198,138 @@ pub fn in_arc_mode(t: &Tool) -> bool {
 /// Whether the tool has a chain to switch: a segment drawn, and nothing typed for the next one.
 fn can_switch(t: &Tool) -> bool {
     (t.cmd == LINE || in_arc_mode(t)) && t.chain.curve.is_some() && t.pts.len() == 1 && !t.dims.iter().any(|b| b.locked)
+}
+
+/// Only the last two segments of this chain count. A new line can also start
+/// on the end of an older line in the sketch.
+fn last_lines<'a>(t: &'a Tool, sk: &Sketch) -> Option<[&'a str; 2]> {
+    use solidcraft_engine::sketch::CurveKind;
+    let first = t.chain.back.last()?.1.as_deref()?;
+    let last = t.chain.curve.as_deref()?;
+    let line = |id: &str| {
+        let c = sk.curves.get(sk.curve_index(id)?)?;
+        if c.construction || c.centerline || c.infinite {
+            return None;
+        }
+        let CurveKind::Line { a, b } = c.kind else { return None };
+        Some(if c.reversed { (b, a) } else { (a, b) })
+    };
+    let (start, corner) = line(first)?;
+    let (next, end) = line(last)?;
+    let current = t.pts.last()?.1.as_deref()?;
+    (corner == next && start != end && sk.resolve_point(current) == Some(end)).then_some([first, last])
+}
+
+pub(crate) fn can_round(app: &SolveApp) -> bool {
+    let Some(t) = app.tool.as_ref().filter(|t| t.cmd == LINE && can_switch(t)) else { return false };
+    if app.dialog.is_some() || dragging(app) || crate::sketch3d::active(app) || crate::dim_view::editing() {
+        return false;
+    }
+    let state = crate::open_meshing::session_world(&app.session);
+    app.session.active_sketch.and_then(|id| state.sketch(id)).and_then(|s| last_lines(t, &s.sketch)).is_some()
+}
+
+/// The Fillet window owns the paused Line tool. The fixed pair cannot be
+/// replaced by a viewport pick, and neither a preview nor a trim adds a
+/// segment to the chain's history.
+#[derive(Clone, Debug)]
+pub(crate) struct LineCorner {
+    tool: Tool,
+    inputs: [SelInput; 1],
+    document: u64,
+    sketch: u64,
+    language: &'static str,
+}
+
+pub(crate) fn round_last(app: &mut SolveApp) {
+    if !can_round(app) {
+        return;
+    }
+    let Some(sketch) = app.session.active_sketch else { return };
+    let Some(mut d) = crate::dialogs::Dialog::for_command(app, "sketch.fillet") else { return };
+    let state = crate::open_meshing::session_world(&app.session);
+    let Some(lines) = app.tool.as_ref().and_then(|t| last_lines(t, &state.sketch(sketch)?.sketch)) else { return };
+    let Some(mut input) = d.inputs.pop() else { return };
+    input.items = lines.map(|id| solidcraft_engine::Sel::SketchCurve { id: id.to_string(), sketch: Some(sketch) }).into();
+    let Some(tool) = app.tool.take() else { return };
+    d.line_corner =
+        Some(std::sync::Arc::new(LineCorner { tool, inputs: [input], document: app.session.uid, sketch, language: solidcraft_ui_text::language() }));
+    crate::sketch_tools::clear_snap();
+    crate::inference::clear();
+    app.view_windows.start_tool_panel(app.docs.current_tab());
+    app.dialog = Some(d);
+}
+
+impl LineCorner {
+    fn current(&self, app: &SolveApp) -> bool {
+        self.document == app.session.uid && Some(self.sketch) == app.session.active_sketch
+    }
+
+    pub(crate) fn inputs(&self, app: &SolveApp) -> Result<&[SelInput], String> {
+        let state = crate::open_meshing::session_world(&app.session);
+        if !self.current(app) || state.sketch(self.sketch).and_then(|s| last_lines(&self.tool, &s.sketch)).is_none() {
+            return Err(tr!(app, "ui.line_round_changed").to_string());
+        }
+        if crate::sketch_modify_ui::picks_two_parallel_lines(app, &self.inputs) {
+            return Err(tr!(app, "ui.line_round_straight").to_string());
+        }
+        Ok(&self.inputs)
+    }
+
+    /// Standalone Fillet can use up a whole leg or release its constraints.
+    /// Check the actual transaction before it can replace the live sketch.
+    pub(crate) fn check(&self, preview: &solidcraft_engine::Preview) -> Result<(), String> {
+        let _language = solidcraft_ui_text::scope(self.language);
+        let [reply] = preview.replies.as_slice() else { return Err(tr!("ui.line_round_changed").to_string()) };
+        if reply.get("used_up_lines").is_some() {
+            return Err(tr!("ui.line_round_smaller").to_string());
+        }
+        let end = self.tool.pts.last().and_then(|p| p.1.as_deref()).ok_or_else(|| tr!("ui.line_round_changed").to_string())?;
+        let point = |state: &solidcraft_engine::doc::ModelState| state.sketch(self.sketch)?.sketch.point_by_ref(end).map(|p| p.pos);
+        let unchanged =
+            point(&preview.before).zip(point(&preview.after)).is_some_and(|(a, b)| a.dist(b) <= solidcraft_engine::sketch::ENDPOINT_JOIN_TOL);
+        if !unchanged
+            || reply.get("released").is_some()
+            || reply.get("offset_released").is_some()
+            || !matches!(reply.get("curves").and_then(Value::as_array).map(Vec::as_slice), Some([_]))
+            || reply.pointer("/sketch/solved").and_then(Value::as_bool) != Some(true)
+        {
+            return Err(tr!("ui.line_round_preserve").to_string());
+        }
+        Ok(())
+    }
+
+    /// The regular preview shows the new arc and the two tangency points.
+    /// Mark just the two pieces between those points and the old corner.
+    pub(crate) fn paint_trim(&self, app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
+        let Some(after) = app.preview.sketches.iter().find(|s| s.sketch.feature == self.sketch) else { return };
+        let state = crate::open_meshing::session_world(&app.session);
+        let Some(before) = state.sketch(self.sketch) else { return };
+        let Some([first, last]) = last_lines(&self.tool, &before.sketch) else { return };
+        let end = format!("{first}.end");
+        let Some(corner) = before.sketch.point_by_ref(&end).and_then(|p| proj.to_screen(before.plane.to_world(p.pos))) else { return };
+        let stroke = Stroke::new(2.5, solidcraft_theme::Tokens::get().preview_cut);
+        for id in [end, format!("{last}.start")] {
+            if let Some(to) = after.sketch.sketch.point_by_ref(&id).and_then(|p| proj.to_screen(after.sketch.plane.to_world(p.pos))) {
+                painter.line_segment([corner, to], stroke);
+            }
+        }
+    }
+
+    pub(crate) fn resume(self: std::sync::Arc<Self>, app: &mut SolveApp) {
+        if !self.current(app) || app.tool.is_some() {
+            return;
+        }
+        let mut t = std::sync::Arc::unwrap_or_clone(self).tool;
+        rejoin(app, &mut t);
+        t.hover = None;
+        t.lined.clear();
+        t.chain.left = false;
+        t.chain.rest = None;
+        crate::sketch_dims::reset(&mut t);
+        app.tool = Some(t);
+        app.set_tool_hint(crate::tools::hint(LINE));
+    }
 }
 
 /// Whether the chain can be switched between lines and arcs now: the option is on, and there is a

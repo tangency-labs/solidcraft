@@ -54,6 +54,7 @@ center_of_mass	false
 centerline	false
 chain	false
 chamfer	false
+check_body	false
 checkpoint	false
 chevron	false
 chevron_right	false
@@ -109,6 +110,7 @@ dome	false
 dots	false
 draft	false
 draft_analysis	false
+drag_active	false
 drag_assembly	false
 drag_joint	false
 drag_none	false
@@ -224,6 +226,7 @@ jog	false
 joint	false
 joint_folder	false
 joint_origin	false
+joint_plate	false
 kofi	false
 library	false
 line	false
@@ -233,6 +236,7 @@ list	false
 living_hinge	false
 loft	false
 lookat	false
+mass_properties	false
 material	false
 measure	false
 merge_lines	false
@@ -398,10 +402,13 @@ status_error	false
 status_pin	false
 status_recovery	false
 style	false
+style_faint_tangents	false
 style_hidden_edges	false
 style_shaded	false
 style_shaded_edges	false
+style_sharp_edges	false
 style_translucent	false
+style_visible_tangents	false
 style_wireframe	false
 suppress	false
 surface	false
@@ -460,16 +467,19 @@ warning	false
 web	false
 wedge	false
 weld	false
+weld_check	false
 weld_contour_fillet_blended	false
 weld_contour_fillet_concave	false
 weld_contour_fillet_convex	false
 weld_contour_fillet_flat	false
 weld_contour_fillet_none	false
+weld_part	false
 weld_side_arrow	false
 weld_side_both	false
 weld_side_other	false
 weld_symbol_edge	false
 weld_symbol_fillet	false
+weld_symbol_interface	false
 weld_symbol_plug	false
 weld_symbol_seam	false
 weld_symbol_spot	false

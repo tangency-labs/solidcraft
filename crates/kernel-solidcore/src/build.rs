@@ -38,10 +38,29 @@ fn oriented(r: &Region2) -> Result<NumberedRegion> {
     numbered_region(r).map(|n| n.oriented())
 }
 
-/// The outer loop a tapered extrusion takes: counterclockwise, collinear lines merged.
+/// The outer loop a tapered extrusion takes: counterclockwise, its curves end to end, collinear
+/// lines merged.
 pub(crate) fn oriented_outer(r: &Region2) -> Result<Loop2> {
-    Ok(oriented(r)?.map_loops(|l| l.merged_lines(continues_straight)).outer.lp)
+    Ok(oriented_to_taper(r)?.outer.lp)
 }
+
+/// [`oriented`] for a tapered extrusion: its curves end to end, collinear lines merged.
+fn oriented_to_taper(r: &Region2) -> Result<NumberedRegion> {
+    Ok(oriented(r)?.map_loops(|l| l.end_to_end(TAPER_GAP, JOINT_MOVE).merged_lines(continues_straight)))
+}
+
+/// How far apart (mm) the ends of a tapered extrusion's curves are left: a little under the 1e-6
+/// the kernel's draft takes for one closed loop, for the rounding of the ends.
+const TAPER_GAP: f64 = 0.9e-6;
+
+/// How far apart the ends of a straight extrusion's curves are left, as a part of the kernel's
+/// zone tolerance, within which it takes two ends for one vertex: a little under it, likewise.
+const STRAIGHT_GAP: f64 = 0.9;
+
+/// How far (mm) a point of a profile's curve may move to put its end on the next one's: as far as
+/// a path's ([`solidcraft_kernel_api::PATH_JOIN`]). The sketch joins ends up to 1e-4 apart, or
+/// 2.5e-4 where two curves touch.
+const JOINT_MOVE: f64 = solidcraft_kernel_api::PATH_JOIN;
 
 /// A profile the kernel can build on: an area above the square of the kernel's zone tolerance (a
 /// square no wider than the tolerance has none it can tell from a point), and finite numbers.
@@ -159,8 +178,12 @@ pub(crate) fn check_extrude_inputs(plane: &Plane, regions: &[Region2], start: f6
     }
     let (start, end) = (finite(start, "start")?, finite(end, "end")?);
     let (lo, hi) = if end >= start { (start, end) } else { (end, start) };
-    if hi - lo < 1e-6 {
+    if hi - lo == 0.0 {
         return Err(KernelError::Invalid("extrude distance is zero".into()));
+    }
+    // Within the kernel's tolerance (1e-5 mm) the two ends are one: no walls are left (#42645).
+    if hi - lo <= 1e-5 {
+        return Err(KernelError::Invalid("the extrusion is too thin: its distance must be longer than 0.00001 mm".into()));
     }
     if regions.is_empty() {
         return Err(KernelError::Invalid("no profile selected".into()));
@@ -180,16 +203,19 @@ pub(crate) fn extrusion_plans<'a, T>(
     mut each: impl FnMut(ExtrusionPlan<'a>) -> Result<T>,
 ) -> Result<Vec<T>> {
     let (lo, hi) = check_extrude_inputs(plane, regions, start, end)?;
+    let zone = solidcore_ops::sweep::zone_tolerance().map_err(|e| KernelError::Failed(format!("extrude: zone tolerance: {e}")))?;
+    let open = STRAIGHT_GAP * zone;
     regions
         .iter()
         .map(|r| {
             region_ok(r)?;
-            let pieces = oriented(r)?;
+            let drawn = oriented(r)?;
+            let pieces = drawn.map_loops(|l| l.end_to_end(open, JOINT_MOVE));
             let plan = |pieces| ExtrusionPlan { pieces, region: r, from: lo, distance: hi - lo };
             let Some(one_curve) = one_curve else {
-                return each(plan(crate::smlib_sweeps::region_pieces(&pieces, &pieces)));
+                return each(plan(crate::smlib_sweeps::region_pieces(&pieces, &drawn)));
             };
-            each(plan(whole_side_pieces(&pieces, one_curve)))
+            each(plan(whole_side_pieces(&pieces, &drawn, one_curve)))
         })
         .collect()
 }
@@ -198,11 +224,11 @@ pub(crate) fn extrusion_plans<'a, T>(
 /// lines that carry on one another in a straight line one piece, and each run of free-form
 /// segments of one degree that `one_curve` says are pieces of one curve marked to go in as one
 /// curve ([`crate::smlib_sweeps::Piece::joins_previous`]). Each loop starts where such a run
-/// starts, so no run wraps round its end.
-fn whole_side_pieces(pieces: &NumberedRegion, one_curve: &dyn Fn(&Seg2, &Seg2) -> bool) -> Vec<crate::smlib_sweeps::Piece> {
+/// starts, so no run wraps round its end. `drawn` is the region before its ends were put together.
+fn whole_side_pieces(pieces: &NumberedRegion, drawn: &NumberedRegion, one_curve: &dyn Fn(&Seg2, &Seg2) -> bool) -> Vec<crate::smlib_sweeps::Piece> {
     let joins = |s: &Seg2, t: &Seg2| free_form_degree(s).is_some_and(|d| free_form_degree(t) == Some(d)) && one_curve(s, t);
     let numbered = pieces.map_loops(|l| l.merged_lines(continues_straight).starting_a_run(joins));
-    let mut swept = crate::smlib_sweeps::region_pieces(&numbered, pieces);
+    let mut swept = crate::smlib_sweeps::region_pieces(&numbered, drawn);
     let mut k = 0;
     for l in numbered.loops() {
         for i in 1..l.lp.segs.len() {
@@ -1218,7 +1244,7 @@ pub fn extrude_tapered_between(
 /// nothing.
 #[allow(clippy::too_many_arguments)]
 fn smlib_tapered(plane: &Plane, region: &Region2, from: f64, to: f64, foot: f64, sign: f64, taper: f64, corner: DraftCorner) -> Result<Body> {
-    let joined = oriented(region)?.map_loops(|l| l.merged_lines(continues_straight));
+    let joined = oriented_to_taper(region)?;
     // A loop's section `at` along the extrusion: counter-clockwise, grown by `taper` (a hole's
     // the other way, as the wall of the material round it leans).
     let section = |l: &NumberedLoop, at: f64, taper: f64| -> Result<NumberedLoop> {
@@ -1475,14 +1501,8 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
         // The loft is built from the section given last when its first section is not the first
         // given ([`loft_reversed`]): its ends turn round with it.
         return if joins.is_some() {
-            crate::smlib_sweeps::loft_joined(
-                &pieces,
-                first,
-                loft_shape::leaves(shape, first != 0)?,
-                loft_shape::ends(shape, first != 0)?,
-                !shape.connectors.is_empty(),
-                skin_options(shape),
-            )
+            let (leaves, ends) = loft_shape::solid_ends(shape, first != 0)?;
+            crate::smlib_sweeps::loft_joined(&pieces, first, leaves, ends, !shape.connectors.is_empty(), skin_options(shape))
         } else {
             crate::smlib_sweeps::loft(&pieces, first)
         };
@@ -1507,7 +1527,7 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
     let runs = joins.is_some();
     let mut pieces = loft_pieces_of(&loops);
     let mut all = crate::smlib_sweeps::rail_curves(&pieces, reversed, rails, fit, runs, shape.homogeneous_spacing)?;
-    if all.iter().map(Vec::len).sum::<usize>() > solidcraft_smlib::sweeps::MAX_CURVES {
+    if all.curves.iter().map(Vec::len).sum::<usize>() > solidcraft_smlib::sweeps::MAX_CURVES {
         pieces = loft_pieces_of(&loft_numbered_runs(&numbered, reversed, true, joins, pins)?);
         all = crate::smlib_sweeps::rail_curves(&pieces, reversed, rails, fit, runs, shape.homogeneous_spacing)?;
     }
@@ -1647,8 +1667,8 @@ fn loft_regions_by(sections: &[(Plane, Region2)], joins: LoftJoins, shape: &Loft
     if counts.iter().sum::<usize>() > MAX_SEGS {
         return Err(KernelError::Invalid("matching loft sections would create too many segments".into()));
     }
-    let ends = loft_shape::ends(shape, reversed)?;
-    smlib_loft_regions_by(&outlines, &planes, &numbered, reversed, false, joins, (loft_shape::leaves(shape, reversed)?, ends), skin_options(shape))
+    let ends = loft_shape::solid_ends(shape, reversed)?;
+    smlib_loft_regions_by(&outlines, &planes, &numbered, reversed, false, joins, ends, skin_options(shape))
 }
 
 /// [`loft_regions`] through SMLib's skin, which lofts a section's loops (its outline, then its
@@ -1961,8 +1981,8 @@ fn loft_numbered_loops_by(sections: &[(Plane, NumberedLoop)], reversed: bool, re
 /// loop that is not a full circle by splitting its longest segment in half until it has them,
 /// a full circle at the directions of the section before it), each wound as the section before it
 /// about the normal they share, and the numbering turned once to start where every vertex lines
-/// up best with the one of the same number in the section before it. The first section is
-/// matched to the one with the most segments.
+/// up best with the one of the same number in the section before it, the two planes laid over each
+/// other. The first section is matched to the one with the most segments.
 pub(crate) fn resplit_numbered_loops(ordered: &[(Plane, NumberedLoop)]) -> Result<Vec<(Plane, NumberedLoop)>> {
     let n = ordered.iter().map(|(_, l)| l.lp.segs.len()).max().unwrap_or(0);
     if n == 0 || n > MAX_SEGS {
@@ -1975,8 +1995,11 @@ pub(crate) fn resplit_numbered_loops(ordered: &[(Plane, NumberedLoop)]) -> Resul
     };
     let first_normal = ordered.first().map(|(p, _)| p.normal()).ok_or_else(|| KernelError::Invalid("no sections".into()))?;
     // What each section is matched to: the normal the windings share, and the corners' directions
-    // from the centre (the lead's for the first section, then the section before).
-    let (mut normal, mut dirs) = (first_normal, corners(&lead.0, &lead.1.oriented(lead.0.normal().dot(first_normal) < 0.0)).1);
+    // from the centre (the lead's for the first section, then the section before) with the normal
+    // of the plane they lie in, from which they are turned onto the section's own.
+    let lead_back = lead.0.normal().dot(first_normal) < 0.0;
+    let (mut normal, mut dirs) = (first_normal, corners(&lead.0, &lead.1.oriented(lead_back)).1);
+    let mut dirs_normal = if lead_back { lead.0.normal() * -1.0 } else { lead.0.normal() };
     // The share of the lead's perimeter before each of its vertices: where a circle section
     // breaks when the matched directions do not go round in order.
     let lead_len: f64 = lead.1.lp.segs.iter().map(Seg2::length).sum();
@@ -1998,7 +2021,15 @@ pub(crate) fn resplit_numbered_loops(ordered: &[(Plane, NumberedLoop)]) -> Resul
         let back =
             before.is_some_and(|c: Vec3| solidcore_ops::sweep::loft_section_faces_back(normal.into(), c.into(), p.normal().into(), centre.into()));
         before = Some(centre);
-        let local: Vec<Vec2> = dirs.iter().map(|d| Vec2::new(d.dot(p.x), d.dot(p.y))).collect();
+        let own_normal = if back { p.normal() * -1.0 } else { p.normal() };
+        let turned: Vec<[f64; 3]> = dirs.iter().map(|d| (*d).into()).collect();
+        let local: Vec<Vec2> = solidcore_ops::sweep::loft_directions_turned(&turned, dirs_normal.into(), own_normal.into())
+            .into_iter()
+            .map(|d| {
+                let d = Vec3::from(d);
+                Vec2::new(d.dot(p.x), d.dot(p.y))
+            })
+            .collect();
         // Break angles: the matched corners seen in this plane. A re-split circle runs counter-
         // clockwise in its plane; wound the other way when the plane faces back.
         let angles: Vec<f64> = local.iter().map(|d| d.angle()).collect();
@@ -2013,7 +2044,7 @@ pub(crate) fn resplit_numbered_loops(ordered: &[(Plane, NumberedLoop)]) -> Resul
         if let Some(k) = (0..m).min_by(|a, b| fit(*b).total_cmp(&fit(*a))) {
             r.rotate_left(k);
         }
-        normal = if back { p.normal() * -1.0 } else { p.normal() };
+        (normal, dirs_normal) = (own_normal, own_normal);
         dirs = corners(p, &r).1;
         out.push((*p, r));
     }
@@ -2104,15 +2135,13 @@ fn smlib_sweep(
     if path.iter().any(|s| s.tangents().is_none()) {
         return Err(KernelError::Invalid("a path segment has no direction".into()));
     }
-    let translate = match ctl.orientation {
-        _ if ctl.varies() => return crate::smlib_sweeps::sweep_controlled(plane, &oriented(region)?, path, ctl),
-        crate::SweepOrientation::Perpendicular => false,
-        crate::SweepOrientation::Parallel => true,
-        crate::SweepOrientation::Direction(_) => return crate::smlib_sweeps::sweep_controlled(plane, &oriented(region)?, path, ctl),
-    };
+    if ctl.varies() || ctl.is_placed() {
+        return crate::smlib_sweeps::sweep_controlled(plane, &oriented(region)?, path, ctl);
+    }
+    let translate = ctl.orientation == crate::SweepOrientation::Parallel;
     let pieces = oriented(region)?;
     let pieces = match one_curve {
-        Some(one_curve) => whole_side_pieces(&pieces, one_curve),
+        Some(one_curve) => whole_side_pieces(&pieces, &pieces, one_curve),
         None => crate::smlib_sweeps::pieces(pieces.loops()),
     };
     crate::smlib_sweeps::sweep(plane, &pieces, path, translate)

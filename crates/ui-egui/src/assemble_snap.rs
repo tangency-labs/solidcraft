@@ -62,7 +62,7 @@ impl Kinds {
     fn takes(self, kind: SnapKind) -> bool {
         match kind {
             SnapKind::Centre | SnapKind::FaceCentre => self.centres,
-            SnapKind::Middle => self.middles,
+            SnapKind::Middle | SnapKind::AxisMiddle => self.middles,
             SnapKind::End | SnapKind::Vertex => self.corners,
         }
     }
@@ -146,8 +146,8 @@ fn face_points(app: &SolveApp, body: &str, index: usize, on: Vec3) -> (Vec<Point
 /// the entry of `left` a body draws on, or `None` to pass it by, and `visit` gets the body, that
 /// entry and the face's index. The points of a face come from its exact shape (by
 /// `solidcraft_engine::snap`), so a budget keeps a large model from stalling the press.
-pub(crate) fn for_each_face(
-    bodies: &[ModelBody],
+pub(crate) fn for_each_face<'a>(
+    bodies: impl IntoIterator<Item = &'a ModelBody>,
     left: &mut [usize],
     budget: impl Fn(&ModelBody) -> Option<usize>,
     mut visit: impl FnMut(&ModelBody, usize, usize),
@@ -155,7 +155,8 @@ pub(crate) fn for_each_face(
     for b in bodies {
         let Some(drew) = budget(b) else { continue };
         let Some(left) = left.get_mut(drew) else { continue };
-        let faces = b.body.try_record().map_or(0, |r| r.faces.len()).min(*left);
+        // `face_count` calls a mesh body one face, but it has no exact face to read points from.
+        let faces = if b.body.is_mesh() { 0 } else { b.body.face_count().min(*left) };
         *left -= faces;
         for f in 0..faces {
             visit(b, drew, f);

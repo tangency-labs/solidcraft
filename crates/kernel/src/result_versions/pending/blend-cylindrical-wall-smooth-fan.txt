@@ -1,1 +1,0 @@
-blend: a round wider than its upright corner closes smoothly between a flat wall and a cylindrical wall on their real offsets

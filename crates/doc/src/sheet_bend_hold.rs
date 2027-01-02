@@ -69,7 +69,7 @@ pub(crate) fn hold_of(state: &ModelState, body: &ModelBody, face: usize) -> Opti
 /// The place and way `panel` is held at in the flat `dev` ([`BendHold`]), walking the bends and
 /// seams out from the panel the flat was taken from.
 fn held_in_flat(sheet: &SurfaceSheet, dev: &Development, panel: usize) -> Option<(Vec2, Vec2)> {
-    let anchors = flat_anchors(&sheet.sheet, &sheet.places, &sheet.flat);
+    let anchors = flat_anchors(&sheet.sheet, &sheet.places, &sheet.flat, sheet.held);
     let own = |i: usize| sheet.places.get(i).copied().flatten() == Some(sheet.flat);
     let root = anchors.iter().find(|(i, _)| own(*i)).or(anchors.first())?.0;
     let mut held: Vec<Option<(Vec2, Vec2)>> = vec![None; sheet.sheet.panels.len()];

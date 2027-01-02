@@ -79,7 +79,7 @@ use crate::intersect::surface_intersector::p1::SurfaceIntersector;
 use crate::kernel::Kernel;
 use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
-use crate::query::brep::{BrepFaceServices, CurveFaceObject, CurveFaceServices, FaceCaches};
+use crate::query::brep::{BrepFaceServices, CurveFaceObject, CurveFaceServices};
 use crate::query::face::p1::{point_3d_classify_at, Point3dClassifyOptions};
 use crate::surface::plane::Plane;
 use crate::surface::surface::{Surface, SurfaceIntersection, SurfaceKind, TsectCurveType};
@@ -658,8 +658,8 @@ pub fn intersect_faces(
 /// surface caches and tolerances the intersection makes or raises stay on the copies. The
 /// same B-rep passed twice ([`core::ptr::eq`]) is one copy ([`FaceBodies::One`]), as
 /// [`intersect_faces`] takes it. What the copies share with the B-reps is only caches of
-/// values they give alike: the edge curves' memos, the cache slots of nested surfaces (an
-/// offset's or a STEP surface's base) and of edge curves' surfaces.
+/// values they give alike: the edge curves' geometry memos and the cache slots of edge
+/// curves' surfaces.
 ///
 /// # Errors
 ///
@@ -1205,38 +1205,38 @@ pub(crate) fn intersect_curve_face_within(
     f: FaceId,
     tolerance: f64,
 ) -> Result<CurveHits> {
-    intersect_curve_face_keeping(k, curve, b, f, tolerance, &mut FaceCaches::new())
+    intersect_curve_face_on(k, curve, &BrepFaceServices::new(b), f, tolerance)
 }
 
-/// (Not upstream) [`intersect_curve_face_within`] with the face's trimmed cache in `caches`,
-/// made there when it is not, for the next solve of the same B-rep.
+/// (Not upstream) [`intersect_curve_face_within`] on the B-rep `services` holds: the face's
+/// trimmed cache is the one `services` keeps, made there when it is not, for the next solve of
+/// the same B-rep.
 ///
 /// # Errors
 ///
 /// Those of [`intersect_curve_face`].
-pub(crate) fn intersect_curve_face_keeping(
+pub(crate) fn intersect_curve_face_on(
     k: &Kernel,
     curve: &Curve,
-    b: &mut Brep,
+    services: &BrepFaceServices<'_>,
     f: FaceId,
     tolerance: f64,
-    caches: &mut FaceCaches,
 ) -> Result<CurveHits> {
-    // (an evaluation copy of the face's surface: same owner and cache slot)
-    let surface = crate::topology::face::p2::surface(b, f)?
-        .ok_or_else(|| {
-            // the caller's face (rule 9), keeping upstream's SM_ERR
-            Failure::new(OP_CURVE_FACE, IntersectFailure::FaceWithoutSurface)
-                .with_status(SM_ERR)
-                .into_error()
-        })?
-        .clone_for_evaluation()?;
-    let uv_domain = crate::topology::face::p2::uv_domain(b, f)?;
-    let services = BrepFaceServices::with_caches(b, std::mem::take(caches));
-    let solutions = curve_face_solutions(k, curve, &services, f, &surface, &uv_domain, tolerance)?;
+    let (surface, uv_domain) = services.with_brep(|b| {
+        // (an evaluation copy of the face's surface: same owner and cache slot)
+        let surface = crate::topology::face::p2::surface(b, f)?
+            .ok_or_else(|| {
+                // the caller's face (rule 9), keeping upstream's SM_ERR
+                Failure::new(OP_CURVE_FACE, IntersectFailure::FaceWithoutSurface)
+                    .with_status(SM_ERR)
+                    .into_error()
+            })?
+            .clone_for_evaluation()?;
+        Ok((surface, crate::topology::face::p2::uv_domain(b, f)?))
+    })?;
+    let solutions = curve_face_solutions(k, curve, services, f, &surface, &uv_domain, tolerance)?;
     let mut hits = CurveHits::default();
-    append_curve_surface_hits(k, curve, &solutions, Some((&services, f)), false, &mut hits)?;
-    *caches = services.into_caches();
+    append_curve_surface_hits(k, curve, &solutions, Some((services, f)), false, &mut hits)?;
     found(hits, OP_CURVE_FACE)
 }
 

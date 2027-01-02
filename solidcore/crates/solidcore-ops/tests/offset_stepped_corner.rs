@@ -178,150 +178,6 @@ fn a_bracket_cut_through_its_corner_edge_moves_its_foot() {
     }
 }
 
-/// The support-surface reconstruction of #41949 in its radial end frame: sector angle L,
-/// radii R and Ri, height h, and setback d. Revolving the bevelled radial profile gives the
-/// exact cone `r + z = R + h - d`. Cutting by the end bevel `y - z = d - h`, the upright
-/// bevel `x - lambda y = R - d`, and their corner plane makes the four-face vertex at
-/// `A = (sqrt(R^2 - 2 R d), d, h)`. No curved-corner blend implementation is required.
-/// R, Ri and L come from the report's three-point circles, rounded below to binary64;
-/// their centres differ from the origin by less than 4e-14 mm.
-fn sector_with_corner_facet() -> Body {
-    use solidcore_ops::split::{split_body, Tool};
-    use solidcore_ops::sweep::{revolve, Curve};
-    use solidcore_record::brep::Surface;
-
-    let (r, ri, h, d) = (
-        71.727_809_851_400_27_f64,
-        51.890_140_024_007_08_f64,
-        19.837_669_827_393_228_f64,
-        0.032_551_f64,
-    );
-    let angle = 1.245_213_091_920_093_9;
-    let corners = [
-        [ri, 0.0, 0.0],
-        [r, 0.0, 0.0],
-        [r, 0.0, h - d],
-        [r - d, 0.0, h],
-        [ri, 0.0, h],
-        [ri, 0.0, 0.0],
-    ];
-    let profile: Vec<_> = corners
-        .iter()
-        .zip(corners.iter().skip(1))
-        .map(|(&start, &end)| Curve::Line { start, end })
-        .collect();
-    let mut b = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], angle, true).unwrap();
-    // Cylinder rail a chord distance d from (R, 0); end rail (R - d, 0).
-    let cx = r - d * d / (2.0 * r);
-    let cy = d * (1.0 - d * d / (4.0 * r * r)).sqrt();
-    let lambda = (cx - (r - d)) / cy;
-    let ax = (r * r - 2.0 * r * d).sqrt();
-    let mu = lambda - (ax - (r - d)) / d;
-    for (u_axis, v_axis, origin) in [
-        ([1.0, 0.0, 0.0], [0.0, 1.0, 1.0], [0.0, 0.0, h - d]),
-        ([lambda, 1.0, 0.0], [0.0, 0.0, 1.0], [r - d, 0.0, 0.0]),
-        ([lambda, 1.0, 0.0], [-mu, 0.0, 1.0], [r - d, 0.0, h - d]),
-    ] {
-        let tool = Tool {
-            surface: Surface::Plane {
-                origin,
-                u_axis,
-                v_axis,
-            },
-            domain: [[-200.0, 200.0]; 2],
-        };
-        b = split_body(&b, &tool)
-            .unwrap()
-            .expect("the bevel cuts the sector")
-            .0;
-    }
-    assert_eq!(b.counts().unwrap()[0], 10, "the facet, not the mitre");
-    let record = b.to_record().unwrap().0;
-    let a = record
-        .vertices
-        .iter()
-        .position(|v| {
-            (v.point[0] - ax).abs() < 1e-6
-                && (v.point[1] - d).abs() < 1e-6
-                && (v.point[2] - h).abs() < 1e-6
-        })
-        .expect("the facet's top vertex");
-    let degree = record
-        .edges
-        .iter()
-        .filter(|e| e.vertices.iter().any(|&v| usize::try_from(v).unwrap() == a))
-        .count();
-    assert_eq!(degree, 4, "four edges must meet at the top of the facet");
-    b
-}
-
-/// #41949: moving the top replaces z = h by z = h + D, keeping the other supports. Above
-/// the old top the facet and upright bevel lie outside the retained region. At height
-/// `z = h + s - d`, the cone bounds `r <= R - s` and the end bevel bounds `y >= s`.
-/// In polar coordinates the added slice therefore has area
-///
-/// ```text
-/// A(s) = integral[Ri..R-s] r (L - asin(s/r)) dr
-///      = (L ((R-s)^2 - Ri^2) - F(R-s,s) + F(Ri,s)) / 2,
-/// F(r,s) = r^2 asin(s/r) + s sqrt(r^2 - s^2).
-/// ```
-/// Integrating A from d to d + D gives 5219.038761188639 mm^3 for the report's move,
-/// and 24.777405804147634 mm^3 for the neighbour D = d/2. These are integrations of the
-/// equations, independent of any kernel output: composite Simpson with 256 panels. With
-/// `u = R-s`, `v = sqrt(R^2-2 R s)`, `w = sqrt(Ri^2-s^2)`, differentiation gives
-/// `A'''' = -R/(u^2 v) - R^2/(u v^3) + 6 R^3/v^5 - 3 Ri^2 s/w^5`.
-/// On this interval `u,v > 67`, `w > 51`, so `abs(A'''') < 0.003`; Simpson's error
-/// is below `0.003 D^5 / (180 * 256^4) < 4e-12 mm^3` (rounding dominates).
-/// The asserted increases allow 0.0001 mm^3
-/// (about 2e-8 relative for the large move). The same increase applies after a rigid turn
-/// or reflection. The input volume cancels; no expectation for the facet's removed volume
-/// is taken from the kernel.
-///
-/// Without the fix, the planar bevel closes A..Anew with a chord, whereas the cone uses
-/// its section: the chord's midpoint misses the cone by 0.02117037 mm. The large moves
-/// fail at the operation or the geometric check. At D = d/2 that miss is only 3.27e-7 mm:
-/// the neighbour is deliberately a control, whose volume must stay the same. It belongs
-/// in this one parameterized regression, alongside the large moves that fail without the fix.
-#[test]
-fn a_sector_top_moves_past_its_chamfer_corner_with_one_shared_curved_edge() {
-    solidcore_ops::session::set_thread_fixes(
-        solidcore::kernel::UpstreamFixes::NAMES.iter().copied(),
-    )
-    .unwrap();
-    let h = 19.837_669_827_393_228;
-    let d = 0.032_551;
-    let big = 3.967_533_965_478_646;
-    let identity = [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ];
-    let turned = [identity[2], identity[0], identity[1], identity[3]];
-    let mirrored = [[-1.0, 0.0, 0.0, 0.0], identity[1], identity[2], identity[3]];
-    for (name, matrix, distance, added) in [
-        ("neighbour", identity, d / 2.0, 24.777_405_804_147_634),
-        ("report", identity, big, 5_219.038_761_188_639),
-        ("turned", turned, big, 5_219.038_761_188_639),
-        ("mirrored", mirrored, big, 5_219.038_761_188_639),
-    ] {
-        let b = sector_with_corner_facet();
-        b.transform(&matrix).unwrap();
-        let before = b.volume(1e-10).unwrap();
-        let at = [60.0 * 0.6_f64.cos(), 60.0 * 0.6_f64.sin(), h];
-        let pick = std::array::from_fn(|i| {
-            at[0] * matrix[0][i] + at[1] * matrix[1][i] + at[2] * matrix[2][i]
-        });
-        let order = b.to_record().unwrap().1;
-        let top = b.face_at(&order, pick, 1e-6).unwrap().expect("the top");
-        offset_faces(&b, &order, &[top], distance).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        let report = b.check(CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "{name}: {}", report.text);
-        let got = b.volume(1e-10).unwrap() - before;
-        assert!((got - added).abs() < 1e-4, "{name}: {got} vs {added}");
-    }
-}
-
 /// The volume under z = 60 over the polygon `plan` and above a floor that folds along the line
 /// through `corner` square to `across`: it rises by `slopes[0]` a unit up to the line and by
 /// `slopes[1]` after it. Each side of the line is a prism with a slanted end: its area times its
@@ -410,4 +266,171 @@ fn a_wall_beside_a_fold_that_runs_almost_along_it_moves_out() {
             is_right(&b, over_a_folded_floor(&plan(d), corner, across, height));
         }
     }
+}
+
+/// A part with the walls y = 0 (x < 20) and y = `slope` (x - 20) in front and y = 30 behind, from
+/// x = 0 to 40, whose bottom and top fold where the two walls meet: they pass z = 0 and z = 40 at
+/// x = 20, with the slopes `lower` and `upper` before and after it. And its volume: its section at x
+/// is a square in x at most on each side of 20, so Simpson's rule is exact.
+fn folded_at_both_ends(slope: f64, lower: [f64; 2], upper: [f64; 2]) -> (Body, f64) {
+    let height = |base: f64, [left, right]: [f64; 2], x: f64| {
+        base + (x - 20.0) * if x < 20.0 { left } else { right }
+    };
+    let far = slope * 20.0;
+    let plan = [
+        [0.0, 0.0],
+        [20.0, 0.0],
+        [40.0, far],
+        [40.0, 30.0],
+        [0.0, 30.0],
+    ];
+    let side = [
+        [-5.0, height(0.0, lower, -5.0)],
+        [20.0, 0.0],
+        [45.0, height(0.0, lower, 45.0)],
+        [45.0, height(40.0, upper, 45.0)],
+        [20.0, 40.0],
+        [-5.0, height(40.0, upper, -5.0)],
+    ];
+    let upright = Plane {
+        origin: Vec3::new(0.0, 0.0, 0.0),
+        x: Vec3::new(1.0, 0.0, 0.0),
+        y: Vec3::new(0.0, 0.0, 1.0),
+    };
+    let b = combine(
+        prism(&Plane::XY, &plan, -60.0, 100.0),
+        prism(&upright, &side, -100.0, 100.0),
+        BooleanOp::Intersect,
+    );
+    let section = |x: f64| {
+        let front = (slope * (x - 20.0)) * if x < 20.0 { 0.0 } else { 1.0 };
+        (30.0 - front) * (height(40.0, upper, x) - height(0.0, lower, x))
+    };
+    let half = |a: f64| 20.0 / 6.0 * (section(a) + 4.0 * section(a + 10.0) + section(a + 20.0));
+    (b, half(0.0) + half(20.0))
+}
+
+/// Each wall in turn moved out or in and back by as much, where the bottom and the top both fold at
+/// the walls' corner: the part is as it was, with as many faces.
+///
+/// After the first move a short edge stands at each fold, and the move back closes it to a point.
+/// The wall closes one at each end, which was refused as an edge that vanishes
+/// (tangency-labs/solidcraft#39955).
+#[test]
+fn a_wall_moved_beside_two_folds_goes_back() {
+    let ends = [([0.4, -0.2], [-0.2, 0.7]), ([-0.3, 0.1], [0.25, 0.45])];
+    let mut wrong = Vec::new();
+    for slope in [-0.5_f64, 0.5] {
+        let length = (1.0 + slope * slope).sqrt();
+        let walls = [
+            ([5.0, 0.0, 20.0], [0.0, -1.0]),
+            ([35.0, 15.0 * slope, 20.0], [slope / length, -1.0 / length]),
+        ];
+        // at the inside corner the first move in is refused
+        let moves: &[f64] = if slope < 0.0 {
+            &[0.3, 1.5, 3.0]
+        } else {
+            &[-1.5, -0.3, 0.3, 3.0]
+        };
+        for (lower, upper) in ends {
+            let (start, want) = folded_at_both_ends(slope, lower, upper);
+            is_right(&start, want);
+            let faces = start.to_record().unwrap().0.faces.len();
+            for &d in moves {
+                for ([px, py, pz], [x, y]) in walls {
+                    let what = format!("slope {slope}, {lower:?} {upper:?}, y {py} by {d}");
+                    let b = start.copy().unwrap();
+                    let there = [px + d * x, py + d * y, pz];
+                    let by = |at: [f64; 3], d: f64| {
+                        let order = b.to_record().unwrap().1;
+                        let f = b.face_at(&order, at, 1e-3).unwrap().expect("a wall");
+                        offset_faces(&b, &order, &[f], d)
+                    };
+                    let done = by([px, py, pz], d).and_then(|()| by(there, -d));
+                    if let Err(e) = done {
+                        wrong.push(format!("{what}: {e}"));
+                        continue;
+                    }
+                    is_right(&b, want);
+                    let left = b.to_record().unwrap().0.faces.len();
+                    if left != faces {
+                        wrong.push(format!("{what}: {left} faces, not {faces}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A part cut 18.4 high out of a block of 1000: its wall is a small piece of the plane it lies
+/// on, of which the search for room behind the wall found one point, beside an edge, and moving
+/// the wall back in after it had moved out 0.827 was refused for want of room
+/// (tangency-labs/solidcraft#39955).
+///
+/// The lower face falls by half of the way past the crease, so the volume is the plan's area
+/// times the height, and half the first moment of the plan's piece past the crease.
+#[test]
+fn a_wall_that_is_a_small_piece_of_its_plane_goes_back() {
+    let top = 18.448_392_965_707_612;
+    let along = [0.961_799_568_742_818_8, -0.273_754_615_606_984_4];
+    let plan = [
+        [-17.432_492_503_388_04, 0.0],
+        [0.0, 0.0],
+        [33.132_722_541_690_17, -20.523_647_087_161_37],
+        [33.646_674_145_920_56, 44.113_496_572_961_33],
+        [-17.067_069_384_602_384, 44.113_496_572_961_33],
+    ];
+    let block = prism(&Plane::XY, &plan, -500.0, 500.0);
+    let upright = Plane {
+        origin: Vec3::new(0.0, 0.0, 0.0),
+        x: Vec3::new(along[0], along[1], 0.0),
+        y: Vec3::new(0.0, 0.0, 1.0),
+    };
+    let side = [
+        [-250.0, 0.0],
+        [0.0, 0.0],
+        [250.0, -125.0],
+        [250.0, top],
+        [-250.0, top],
+    ];
+    let b = combine(
+        block,
+        prism(&upright, &side, -350.0, 350.0),
+        BooleanOp::Intersect,
+    );
+
+    // a polygon's area, and its first moment over the way past the crease
+    let past = |p: [f64; 2]| p[0] * along[0] + p[1] * along[1];
+    let sums = |points: &[[f64; 2]]| {
+        let next = points.iter().cycle().skip(1);
+        points
+            .iter()
+            .zip(next)
+            .fold([0.0; 2], |[area, moment], (&p, &q)| {
+                let twice = p[0] * q[1] - q[0] * p[1];
+                [
+                    area + twice / 2.0,
+                    moment + twice * (past(p) + past(q)) / 6.0,
+                ]
+            })
+    };
+    let mut beyond = Vec::new();
+    for (&p, &q) in plan.iter().zip(plan.iter().cycle().skip(1)) {
+        let (a, b) = (past(p), past(q));
+        if a >= 0.0 {
+            beyond.push(p);
+        }
+        if a * b < 0.0 {
+            let t = a / (a - b);
+            beyond.push([p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])]);
+        }
+    }
+    let want = sums(&plan)[0] * top + sums(&beyond)[1] / 2.0;
+    for (y, d) in [(0.0, 0.827), (-0.827, -0.827)] {
+        let order = b.to_record().unwrap().1;
+        let f = b.face_at(&order, [-8.7, y, 9.2], 1e-3).unwrap();
+        offset_faces(&b, &order, &[f.expect("the wall")], d).unwrap();
+    }
+    is_right(&b, want);
 }

@@ -111,6 +111,7 @@ fn records_box(origin: Vec3, size: Vec3, name: &str) -> kernel::SharedRecords {
             copy_of: None,
             mesh: None,
             unchecked_faces: Vec::new(),
+            own_form: None,
         }],
         vec![step_node(name)],
         Vec::new(),
@@ -198,6 +199,11 @@ fn an_imports_fingerprint_follows_every_field_of_it() {
     let edits: Vec<Edit> = vec![
         ("linked face names", true, Box::new(|f: &mut Feature| Arc::make_mut(&mut f.link_faces)[0][1] = "F1:link:renamed".into())),
         ("a linked face more", true, Box::new(|f: &mut Feature| Arc::make_mut(&mut f.link_faces)[0].push("F1:link:extra".into()))),
+        (
+            "linked face numbers",
+            true,
+            Box::new(|f: &mut Feature| f.link_face_numbers.bodies = vec![crate::linked_face_numbers::FaceNumbers { faces: vec![1, 0], next: 2 }]),
+        ),
         ("body names", true, Box::new(|f: &mut Feature| f.body_names = vec!["Renamed".into()])),
         ("name", true, Box::new(|f: &mut Feature| f.name = "Other".into())),
         ("suppressed", true, Box::new(|f: &mut Feature| f.suppressed = true)),
@@ -476,5 +482,26 @@ fn bench_import_fingerprints() {
         println!(
             "A fingerprints L={links:<3} {rounds} evaluations  texts written {old_written}->{new_written}  time {old_ms:.2} ms -> {new_ms:.2} ms"
         );
+    }
+}
+
+/// Setting a step's material changes no fingerprint, so nothing is evaluated for it: a frame's, and
+/// one a damaged design holds on an import or a mesh.
+#[test]
+fn the_material_of_a_step_is_not_in_its_fingerprint() {
+    let steps = ImportDigests::default();
+    let mut doc = Document::new("fingerprint");
+    let frame =
+        crate::end_plate::tests::add_member(&mut doc, [[0.0, 0.0], [600.0, 0.0]], crate::end_plate::tests::tube(), "T", serde_json::json!({}));
+    for f in [doc.feature(frame).unwrap().clone(), linked_import(4)] {
+        let print = |f: &Feature| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let written = hash_feature_json(f, &steps, &mut h);
+            (written.is_some(), feature_json(f, &steps), h.finish())
+        };
+        let before = print(&f);
+        for material in [crate::FeatureMaterial::Named("S355J2".into()), crate::FeatureMaterial::Member] {
+            assert_eq!(print(&Feature { material: Some(material), ..f.clone() }), before, "{}", f.name);
+        }
     }
 }
