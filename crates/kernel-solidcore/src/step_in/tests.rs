@@ -18410,3 +18410,37 @@ fn a_cut_whose_bowed_edges_the_result_allows_is_made_as_before() {
     let widest = made.record().edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
     assert!((widest - 0.018852).abs() < 1e-4, "{widest}");
 }
+
+/// #45723. A volume query must not widen the edges a subsequent cut sees.
+#[test]
+fn p1_mass_leaves_imported_topology_unchanged() {
+    let text = include_str!("../../../../tests/step-regressions/block_with_loose_edge.step");
+    let import = LiveReading::with_selection_mode(text, 1, true, None, None, None).unwrap().finish().unwrap();
+    let form = import.bodies[0].body.measured_form().unwrap();
+    // Recreate an import without stored parameter curves, independent of
+    // whether background import checks have already prepared the original.
+    let record = form.to_native().unwrap();
+    let bare: Vec<_> = (0..6).flat_map(|f| (0..4).map(move |i| (f, 0, i))).collect();
+    let (body, _) = solidcore_ops::Body::from_record_bare(&record, true, &bare).unwrap();
+    let before = body.stamp();
+    body.mass_properties(1e-8).unwrap();
+    assert_eq!(before, body.stamp());
+}
+
+/// #45723. Cutting a 16 by 12 pocket 5 deep removes 960 cubic mm, whether
+/// or not the STEP store has already computed mass properties.
+#[test]
+fn p1_pocket_is_independent_of_step_measurement() {
+    let text = include_str!("../../../../tests/step-regressions/block_with_loose_edge.step");
+    let tool = box_solid(Vec3::new(12.0, 9.0, 5.0), Vec3::new(28.0, 21.0, 15.0)).unwrap();
+    for measured in [false, true] {
+        let import = LiveReading::with_selection_mode(text, 1, true, None, None, None).unwrap().finish().unwrap();
+        let part = &import.bodies[0].body;
+        if measured {
+            measure(part).unwrap();
+        }
+        let cut = boolean(part, &tool, BoolOp::Cut).unwrap().unwrap();
+        let volume = measure(&cut).unwrap().volume;
+        assert!((volume - 11040.0).abs() < 1e-4, "measured {measured}, volume {volume}");
+    }
+}
