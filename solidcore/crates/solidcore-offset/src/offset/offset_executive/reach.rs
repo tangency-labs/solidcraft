@@ -1863,7 +1863,7 @@ fn edge_runs_out(
 ///
 /// # Errors
 ///
-/// Those of the drop and the evaluations.
+/// Those of the drop and the evaluations; a cancel, polled at every step.
 fn runs_out_at(
     k: &Kernel,
     surface: &Surface,
@@ -1952,6 +1952,7 @@ fn runs_out_at(
     // the most the wall bends towards the side it moves to, over a length
     let mut bend = 0.0_f64;
     for _ in 0..WALK_STEPS {
+        k.check_cancelled(LOCAL_OP)?;
         let next = on(uv, rate, by);
         if !used.contains_point(next, 0.0) {
             return Ok(None);
@@ -1985,6 +1986,7 @@ fn runs_out_at(
                     |s: f64| -> Result<f64> { Ok(below(surface.evaluate_point(k, between(s))?)) };
                 let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
                 for _ in 0..BOTTOM_STEPS {
+                    k.check_cancelled(LOCAL_OP)?;
                     let third = (hi - lo) / 3.0;
                     if far_at(lo + third)? < far_at(hi - third)? {
                         lo += third;

@@ -2007,7 +2007,8 @@ A reviewer checks each of these on a change to offsets or shells.
 6. **The input's tolerance.** The offset body, the shell's net replacements and the shell's
    boolean run at the input body's tolerance; tolerances only grow.
 7. **Bounded work.** Certificates and searches run fixed budgets (14 rounds, 2048 spans, 20,000
-   patches, 2048 room samples, 48 climbing steps and 64 halvings of a climb's stride) over
+   patches, 2048 room samples, 48 climbing steps and 64 halvings of a climb's stride, 4096 steps
+   across a wall beside a kept plane and 80 cuts of the stretch round a groove's bottom) over
    explicit stacks, and poll the cancel token.
 8. **Tests gate on values a wrong result changes:** exact volumes (the tube formula
    20 (t L ∓ t² π/4) for the parabolic sheet, closed forms for the cup, the sphere and the torus),
