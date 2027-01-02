@@ -11,7 +11,7 @@ use serde::Serialize;
 use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::weld::WeldRecord;
 use solidcraft_doc::{Feature, FeatureKind};
-use solidcraft_io::vfs::name_key;
+use solidcraft_io::vfs::{is_combining_mark, name_key};
 
 use crate::occurrences::OccurrencePlacement;
 use crate::{Sel, Session};
@@ -135,30 +135,34 @@ impl Pattern {
             return None;
         }
         let pieces = pieces(name);
-        (0..pieces.len()).find_map(|first| {
-            let mut spelt = String::new();
-            for piece in pieces.iter().skip(first) {
+        let mut spelt = String::new();
+        // Where each piece's spelling ends in `spelt`.
+        let ends: Vec<usize> = pieces
+            .iter()
+            .map(|piece| {
                 spelt.push_str(&piece.key);
-                if !self.text.starts_with(spelt.as_str()) {
-                    return None;
-                }
-                if spelt.len() == self.text.len() {
-                    return Some(pieces.get(first)?.start..piece.end);
-                }
-            }
-            None
-        })
+                spelt.len()
+            })
+            .collect();
+        let at = spelt.find(self.text.as_str())?;
+        // A match may cover part of what one character spells: the whole character is marked.
+        let first = pieces.get(ends.partition_point(|&end| end <= at))?;
+        let last = pieces.get(ends.partition_point(|&end| end < at + self.text.len()))?;
+        Some(first.start..last.end)
     }
 }
 
-/// A part of a name that [`name_key`] spells on its own: where it is, and that spelling.
+/// A part of a name that [`name_key`] spells on its own: where it is, its lower case, and that
+/// spelling.
 struct Piece {
     start: usize,
     end: usize,
+    lower: String,
     key: String,
 }
 
-/// `name` cut into characters, keeping together those that compose into one.
+/// `name` cut into characters, each letter keeping the marks after it, and characters that compose
+/// into one kept together.
 fn pieces(name: &str) -> Vec<Piece> {
     // Far more than any letter takes: it keeps a name of nothing but marks quick.
     const MAX_PIECE_BYTES: usize = 64;
@@ -167,14 +171,17 @@ fn pieces(name: &str) -> Vec<Piece> {
         let end = start + c.len_utf8();
         let lower: String = c.to_lowercase().collect();
         let key = name_key(&lower);
-        if let Some(last) = pieces.last_mut().filter(|last| last.key.len() < MAX_PIECE_BYTES) {
-            let joined = name_key(&format!("{}{lower}", last.key));
-            if joined != format!("{}{key}", last.key) {
-                (last.end, last.key) = (end, joined);
+        if let Some(last) = pieces.last_mut().filter(|last| last.lower.len() < MAX_PIECE_BYTES) {
+            let joined = name_key(&format!("{}{lower}", last.lower));
+            // Marks are put in one order, and may compose past one another: they stay together.
+            if lower.starts_with(is_combining_mark) || joined != format!("{}{key}", last.key) {
+                last.end = end;
+                last.lower.push_str(&lower);
+                last.key = joined;
                 continue;
             }
         }
-        pieces.push(Piece { start, end, key });
+        pieces.push(Piece { start, end, lower, key });
     }
     pieces
 }

@@ -1266,6 +1266,70 @@ fn a_wall_moves_past_the_whole_of_the_wall_beside_it() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// #40254: a part whose bottom and top each fold along an upright plane through its corner (20, 0),
+/// the two about 4 degrees apart. The slanted wall there, along (2, -5), moves in by d, so it shifts
+/// by d sqrt(29) / 5 along x. The kernel refuses the move, and the part is made without the faces the
+/// wall takes in. The volume by hand: the plan after the move is cut along each fold, and over each
+/// piece, fanned into triangles, the height is linear, so its integral is area times mean height.
+#[test]
+fn a_wall_moves_in_at_a_corner_where_bottom_and_top_fold() {
+    // the unit vector across the fold, the height at it, and the rise per length before and after it
+    let bottom = (Vec3::new(3.0, 1.0, 0.0).normalized().unwrap(), 0.0, 0.1, -0.25);
+    let top = (Vec3::new(12.0, 5.0, 0.0).normalized().unwrap(), 60.0, -0.3, 0.3);
+    let corner = Vec3::new(20.0, 0.0, 0.0);
+    let drawn = |plane: &Plane, points: &[[f64; 2]], to: f64| {
+        let points: Vec<Vec2> = points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+        extrude(plane, &[Region2 { outer: Loop2::polygon(&points), holes: vec![] }], -to, to).unwrap().remove(0)
+    };
+    // the solid from the folded face on, up or down to `far`
+    let beyond = |(across, at, before, after): (Vec3, f64, f64, f64), far: f64| {
+        let side = [[-90.0, at - 90.0 * before], [0.0, at], [90.0, at + 90.0 * after], [90.0, far], [-90.0, far]];
+        drawn(&Plane { origin: corner, x: across, y: Vec3::Z }, &side, 450.0)
+    };
+    let under = |(across, at, before, after): (Vec3, f64, f64, f64), plan: &[[f64; 2]]| {
+        let past = |p: [f64; 2]| (Vec3::new(p[0], p[1], 0.0) - corner).dot(across);
+        let mut volume = 0.0;
+        for (side, slope) in [(-1.0, before), (1.0, after)] {
+            let mut part: Vec<[f64; 2]> = Vec::new();
+            for (&a, &b) in plan.iter().zip(plan.iter().cycle().skip(1)) {
+                let (from, to) = (side * past(a), side * past(b));
+                if from >= 0.0 {
+                    part.push(a);
+                }
+                if (from >= 0.0) != (to >= 0.0) {
+                    let t = from / (from - to);
+                    part.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
+                }
+            }
+            let height = |p: [f64; 2]| at + slope * past(p);
+            for i in 2..part.len() {
+                let (o, p, q) = (part[0], part[i - 1], part[i]);
+                let area = 0.5 * ((p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0]));
+                volume += area * (height(o) + height(p) + height(q)) / 3.0;
+            }
+        }
+        volume
+    };
+    let want = |plan: &[[f64; 2]]| under(top, plan) - under(bottom, plan);
+    let mut plan = [[0.0, 0.0], [20.0, 0.0], [30.0, -25.0], [30.0, 45.0], [0.0, 45.0]];
+    let b = boolean(&drawn(&Plane::XY, &plan, 480.0), &beyond(top, -500.0), BoolOp::Intersect).unwrap().unwrap();
+    let b = boolean(&b, &beyond(bottom, 500.0), BoolOp::Intersect).unwrap().unwrap();
+    assert!((volume(&b) - want(&plan)).abs() < 1e-6, "the part: {}, not {}", volume(&b), want(&plan));
+    let (at, out) = (Vec3::new(25.0, -12.5, 30.0), Vec3::new(-5.0, -2.0, 0.0).normalized().unwrap());
+    for d in [3.0, 4.0] {
+        let shift = d * 29f64.sqrt() / 5.0;
+        plan[1] = [20.0 + shift, 0.0];
+        // (30, y) on the shifted wall
+        plan[2] = [30.0, -2.5 * (10.0 - shift)];
+        let want = want(&plan);
+        for (how, r) in [("offset", crate::offset_faces(&b, &[at], -d)), ("move", crate::transform_face(&b, at, out * -d, at, Vec3::Z, 0.0))] {
+            let r = r.unwrap_or_else(|e| panic!("{how} in by {d}: {e}"));
+            assert!((volume(&r) - want).abs() < 1e-6, "{how} in by {d}: {}, not {want}", volume(&r));
+            r.history().unwrap().check(&r, &[&b]).unwrap();
+        }
+    }
+}
+
 /// #41831: a plate with a disc about its corner at the origin, drawn in one outline, its side x = 0
 /// moved in along the disc past the whole of the bevel at its other end. The disc stays whole, and of
 /// the plate what lies past x = d outside it: a quarter of the disc, less its strip up to x = d, is

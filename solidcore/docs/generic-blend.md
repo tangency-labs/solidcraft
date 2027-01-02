@@ -1074,7 +1074,13 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   nothing, the round is built with the columns of the faces whose feet all close into loops,
   alone, as before either kind was planned (not for a round refused as having no room, which
   was not built then); only where those give nothing too does a refusal stand, the kernel's
-  beside a run of planes, too large beside a cylinder's foot. A column can hold a
+  beside a run of planes, too large beside a cylinder's foot. Beside a foot that closes into a
+  loop (a post's), the part given back reaches three sizes into the face's material, through a
+  thinner plate, so it would take back the round of an edge on the plate's far side under the
+  post. Such edges, with those they meet in corners, are rounded after the wall is given back;
+  where they meet the closing face's own rounded edges in corners, all are one round, and the
+  part given back ends midway between the two rounds (`round_into_wall::end_short`).
+  A column can hold a
   picked edge within it too (the next edge along, past a low step that leans), and the
   part given back there would undo its round. Where a sharp edge of the body built still runs
   along a picked edge, nothing is built: the round is refused as too large at that edge.

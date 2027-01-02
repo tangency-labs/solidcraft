@@ -486,19 +486,20 @@ fn form_validation_refusal(app: &SolveApp, steps: &[Value]) -> Option<&'static s
 /// `rollback` (the default), the design goes back to its checkpoint. Step failures are part of
 /// the reply; refusals (`engine.batch unavailable: …`) come before anything runs, so the client
 /// can send the steps one by one instead. A dry run (`discard` or `dry_run`) leaves the user's
-/// library picks as they were: its client puts back only the design.
+/// library picks and places as they were: its client puts back only the design.
 fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     let dry = q.discard || q.dry_run;
     holding_picks(app, dry, |app| batch_beside(app, q))
 }
 
-/// What `run` answers, with the user's library picks as they were before it when it is `dry`.
+/// What `run` answers, with the user's library picks and places as they were before it when it is `dry`.
 fn holding_picks<T>(app: &mut SolveApp, dry: bool, run: impl FnOnce(&mut SolveApp) -> T) -> T {
     let held = dry.then(|| crate::library_picks::Held::of(&app.preferences));
     let answer = run(app);
     if let Some(held) = held {
         held.put_back(&mut app.preferences);
         crate::library_picks::sync(&mut app.session, &app.preferences);
+        crate::library_places::sync_rows(&mut app.session, &app.preferences, &mut app.library_places);
     }
     answer
 }
@@ -3009,10 +3010,12 @@ pub(crate) struct BackgroundSavedEvent {
 
 /// Window-wide configuration and shared collectors passed to background-tab tool execution
 /// without borrowing the foreground tab's session, camera, or UI state. All of the configuration
-/// is only read, except the user's libraries and library picks ([`crate::library_picks::keep`]).
+/// is only read, except the user's libraries, their places and the library picks
+/// ([`crate::library_picks::keep`]).
 pub(crate) struct BackgroundContext<'a> {
     pub(crate) preferences: &'a mut crate::prefs::Prefs,
-    /// The user's libraries, which each command reads and a library write updates.
+    /// The user's libraries, which each command reads; a library write or `library.places.*` updates
+    /// them.
     pub(crate) library_places: &'a mut crate::library_places::Places,
     pub(crate) policy: &'a crate::policy::Policy,
     pub(crate) keymap: &'a crate::keymap::Keymap,
@@ -3233,6 +3236,7 @@ fn dispatch_background(
             let result = execute_background(session, cam, big_operation, sketch_last_views, bg, &id, q.params());
             if let Some(held) = held {
                 held.put_back(bg.preferences);
+                crate::library_places::sync_rows(session, bg.preferences, bg.library_places);
             }
             wrap(result)
         }),
@@ -3402,8 +3406,9 @@ fn execute_background(
         Some(reply) => Ok(reply),
         None => session.execute(id, &params).map_err(|e| e.to_string()),
     };
-    // The user's libraries and library picks, as the window's own commands keep them.
+    // The user's libraries, their places and the library picks, as the window's own commands keep them.
     let result = match result {
+        Ok(v) if id.starts_with("library.places.") => crate::library_places::command(session, bg.preferences, bg.library_places, id, &v),
         Ok(v) if crate::library_places::writes(id) => {
             crate::library_places::adopt(session, bg.library_places);
             Ok(v)
@@ -3534,6 +3539,7 @@ fn batch_background(
     });
     if let Some(held) = held {
         held.put_back(bg.preferences);
+        crate::library_places::sync_rows(session, bg.preferences, bg.library_places);
     }
     ok(reply)
 }

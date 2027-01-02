@@ -47029,6 +47029,162 @@ mod round_into_wall {
         rim_blend_takes(4.0, Blend::Round, r, ring);
     }
 
+    /// A plate x 0..30, y 0..80, z 0..15 with a post of radius 12 standing on it at (16, 40), up
+    /// to z = 45: its foot 2 from the plate's edge x = 30. `under`: a second one hangs under the
+    /// plate at (16, 40), down to z = -30.
+    fn plate_with_a_post(under: bool) -> Body {
+        let plate = make_box([0.0; 3], [30.0, 80.0, 15.0]).unwrap();
+        let post = make_cylinder([16.0, 40.0, 15.0], 12.0, 30.0).unwrap();
+        let part = boolean(plate, post, BooleanOp::Union).unwrap().unwrap();
+        if !under {
+            return part;
+        }
+        let post = make_cylinder([16.0, 40.0, -30.0], 12.0, 30.0).unwrap();
+        boolean(part, post, BooleanOp::Union).unwrap().unwrap()
+    }
+
+    /// What a round takes off a long edge of [`plate_with_a_post`] that no post stands beside:
+    /// its section, the corner's square less the ball's quarter disc, along the plate's 80.
+    fn whole_edge(r: f64) -> f64 {
+        80.0 * (1.0 - std::f64::consts::FRAC_PI_4) * r * r
+    }
+
+    /// What it takes off the edge beside the post: at `s = r (1 - sin theta)` in from the edge
+    /// the round's section is `r (1 - cos theta)` tall, over the plate's 80 less the chord
+    /// `2 sqrt(12^2 - (14 - s)^2)` the post's cylinder, carried on down, has there (its axis is
+    /// 14 in from the edge). The midpoint rule in `theta` on 400000 points.
+    fn edge_beside_the_post(r: f64) -> f64 {
+        let n = 400_000_u32;
+        let mut sum = 0.0;
+        for i in 0..n {
+            let theta = (f64::from(i) + 0.5) / f64::from(n) * std::f64::consts::FRAC_PI_2;
+            let s = r * (1.0 - theta.sin());
+            let ds = r * theta.cos() * std::f64::consts::FRAC_PI_2;
+            let chord = 2.0 * (144.0 - (14.0 - s) * (14.0 - s)).max(0.0).sqrt();
+            sum += (80.0 - chord) * r * (1.0 - theta.cos()) * ds;
+        }
+        sum / f64::from(n)
+    }
+
+    /// The blend of the edges through `at` in one go takes `expect` off, and leaves one valid
+    /// solid.
+    fn edges_blend_takes(b: &Body, kind: Blend, size: f64, at: &[[f64; 3]], expect: f64) {
+        let what = format!("{kind:?} {size} at {at:?}");
+        let before = volume(b);
+        let edges: Vec<usize> = at.iter().map(|&p| edge_at(b, p)).collect();
+        let sizes = vec![size; edges.len()];
+        blend(b, kind, &edges, &sizes, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{what}");
+        let got = before - volume(b);
+        assert!(rel(got, expect) < 1e-7, "{what}: took {got}, not {expect}");
+    }
+
+    /// The edge the post stands beside, on the plate's top, and the one under it.
+    const TOP: [f64; 3] = [30.0, 5.0, 15.0];
+    const BOTTOM: [f64; 3] = [30.0, 5.0, 0.0];
+
+    /// The top edge's blend runs into the post and is cut off by its wall carried on down, three
+    /// sizes deep: through the plate. The bottom edge's blend, asked with it, is whole: the post's
+    /// material given back must not come out under the plate.
+    #[test]
+    fn a_plates_bottom_edge_under_a_post_keeps_its_blend() {
+        all_fixes();
+        for r in [3.0, 5.0, 7.0, 7.499] {
+            let (post, whole) = (edge_beside_the_post(r), whole_edge(r));
+            for (at, takes) in [
+                (&[TOP][..], post),
+                (&[TOP, BOTTOM], post + whole),
+                (&[BOTTOM, TOP], post + whole),
+            ] {
+                edges_blend_takes(&plate_with_a_post(false), Blend::Round, r, at, takes);
+            }
+        }
+    }
+
+    /// The chamfers of a bar 100 x 20 x 15 on a pin of radius 8, its bottom edge 10 from the
+    /// pin's axis and the top edge over it: the bottom one leaves what lies on the pin
+    /// (the integral of `2 sqrt(64 - y^2) (y - a)` from `a = 10 - d` to 8), the top one takes the
+    /// whole prism.
+    #[test]
+    fn a_bars_top_edge_over_its_pin_keeps_its_chamfer() {
+        all_fixes();
+        for d in [4.0, 5.0] {
+            let pin = make_cylinder([0.0; 3], 8.0, 30.0).unwrap();
+            let bar = make_box([-50.0, -10.0, 30.0], [100.0, 20.0, 15.0]).unwrap();
+            let whole = boolean(pin, bar, BooleanOp::Union).unwrap().unwrap();
+            let a: f64 = 10.0 - d;
+            let root = (64.0 - a * a).sqrt();
+            let segment = 64.0 * (a / 8.0).acos() - a * root;
+            let on_the_pin = 2.0 / 3.0 * root.powi(3) - a * segment;
+            let (bottom, top) = ([-30.0, -10.0, 30.0], [-30.0, -10.0, 45.0]);
+            let prism = 100.0 * d * d / 2.0;
+            let takes = 2.0 * prism - on_the_pin;
+            edges_blend_takes(&whole, Blend::Chamfer, d, &[bottom, top], takes);
+        }
+    }
+
+    /// The same with the plate's far bottom edge, which no column reaches, and the post's own top
+    /// rim, on the walls' side of the plate. A round of a cylinder's rim takes Pappus's ring: the
+    /// section `(1 - pi/4) r^2` about its centroid `r (5/6 - pi/4) / (1 - pi/4)` in from the rim.
+    #[test]
+    fn a_posts_own_rim_and_the_plates_edges_round_in_one_go() {
+        all_fixes();
+        let r = 5.0;
+        let quarter = std::f64::consts::FRAC_PI_4;
+        let centroid = 12.0 - r * (5.0 / 6.0 - quarter) / (1.0 - quarter);
+        let rim = std::f64::consts::TAU * centroid * (1.0 - quarter) * r * r;
+        edges_blend_takes(
+            &plate_with_a_post(false),
+            Blend::Round,
+            r,
+            &[TOP, BOTTOM, [0.0, 5.0, 0.0], [16.0, 52.0, 45.0]],
+            edge_beside_the_post(r) + 2.0 * whole_edge(r) + rim,
+        );
+    }
+
+    /// The plate's top and bottom edges linked by its upright edge at (30, 80): one blend builds
+    /// the three, so the post's material is given back only as deep as halfway between the two
+    /// rounds. At each of the corner's two ends the three rounds meet in a ball: of the corner's
+    /// cube they leave `pi/6 r^3`, and each round runs up to that cube.
+    #[test]
+    fn a_plates_edges_linked_round_a_corner_beside_a_post_keep_their_rounds() {
+        all_fixes();
+        let corner = [30.0, 80.0, 7.5];
+        for r in [3.0_f64, 5.0, 7.0] {
+            let section = (1.0 - std::f64::consts::FRAC_PI_4) * r * r;
+            // the plate's round of the end edges at y = 80 too, over 30 less the cube
+            let ends = 2.0 * (30.0 - r) * section;
+            let upright = (15.0 - 2.0 * r) * section;
+            let cubes = 2.0 * (1.0 - PI / 6.0) * r.powi(3);
+            let long = edge_beside_the_post(r) + whole_edge(r) - 2.0 * r * section;
+            edges_blend_takes(
+                &plate_with_a_post(false),
+                Blend::Round,
+                r,
+                &[TOP, corner, BOTTOM, [5.0, 80.0, 15.0], [5.0, 80.0, 0.0]],
+                long + ends + upright + cubes,
+            );
+        }
+    }
+
+    /// A post on each side of the plate: each edge's round is cut off by its own post, and what
+    /// one post gives back leaves the other's round alone.
+    #[test]
+    fn a_plate_with_a_post_on_each_side_rounds_both_edges() {
+        all_fixes();
+        for r in [3.0, 5.0, 7.0] {
+            edges_blend_takes(
+                &plate_with_a_post(true),
+                Blend::Round,
+                r,
+                &[TOP, BOTTOM],
+                2.0 * edge_beside_the_post(r),
+            );
+        }
+    }
+
     /// A disc as [`boss_under_disc`]'s with, under it, the elliptic boss of semi-axes 6 (x)
     /// and 4 (y) about (4, 0), 3 tall: its wall a surface of extrusion of the ellipse (a
     /// rational spline). The ellipse's end at (10, 0) touches the rim from inside: its

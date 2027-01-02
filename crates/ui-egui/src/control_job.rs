@@ -3136,6 +3136,9 @@ impl SolveApp {
         revoked_plugins: Vec<String>,
         starred_look: bool,
     ) {
+        // A request that runs on a copy of the shown design in this frame reads the libraries as
+        // the background tabs left them.
+        crate::library_places::give(&mut self.session, &self.library_places);
         if starred_look {
             crate::render_workspace::library::favorites_changed(self);
         }
@@ -4495,7 +4498,7 @@ fn start_extract_component_worker(
                         return Err(format!("file operation cancelled; {file_note} may already have been written"));
                     }
                     let world = crate::open_meshing::session_world(session);
-                    solidcraft_engine::kernel::for_each_on_threads(&world.bodies, 16, |b| {
+                    solidcraft_engine::kernel::for_each_on_threads(world.bodies.as_slice(), 16, |b| {
                         let _ = b.outline_bounds();
                     });
                     drop(world);

@@ -6741,11 +6741,15 @@ fn made_bodies_of(s: &Session, id: u64) -> Vec<String> {
 }
 
 /// Whether another body is called `name` in feature `id` or after it, as one can be once a step between took
-/// away the one of `id`: what is kept under the name, and the steps after it, are that body's (#43075).
+/// away the one of `id`: what is kept under the name, and the steps after it, are that body's (#43075). What a
+/// feature built says so. The names stored in one only count while it isn't built: a cut can store a name and
+/// make no body.
 fn a_later_body_has(s: &Session, id: u64, name: &str) -> bool {
     let Some(at) = s.doc.feature_index(id) else { return false };
-    let mut built = s.doc.features.iter().skip(at).filter_map(|f| s.model.result(f.id));
-    built.any(|r| r.state.body(name).is_some_and(|b| b.feature != id)) || super::clipboard::body_names_from(s, at + 1).contains(name)
+    s.doc.features.iter().skip(at).any(|f| match s.model.result(f.id).filter(|r| r.error.is_none() && !r.skipped) {
+        Some(built) => built.state.body(name).is_some_and(|b| b.feature != id),
+        None => f.id != id && super::clipboard::stored_body_names(f).any(|stored| stored == name),
+    })
 }
 
 /// Bodies a feature is redefined with new names for are renamed first, as `body.rename` does it, so
@@ -7711,7 +7715,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
             // the unfold, the model lacks what the unfold saw, so nothing is assumed.
             let built = s.doc.marker.is_none_or(|marker| idx < marker);
             named == body.as_ref().map(|b| b.0.as_str())
-                || (body.is_none() && built && matches!(&s.model.state().bodies[..], [only] if Some(only.name.as_str()) == named))
+                || (body.is_none() && built && matches!(s.model.state().bodies.as_slice(), [only] if Some(only.name.as_str()) == named))
         }
     {
         parameters.entry("fixed").or_insert_with(|| json!(fixed));

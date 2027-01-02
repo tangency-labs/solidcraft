@@ -1654,13 +1654,25 @@ fn point_number_in(
             Ok((x, None))
         }
         Value::String(e) if !e.trim().is_empty() && e.len() <= 4096 => {
+            // A coordinate typed as `x = 5 mm` defines the parameter `x` (#4071), which can't read a
+            // point's coordinate. A drawing sheet defines no parameters of the design.
+            let defines = solidcraft_doc::expr::definition(e.trim());
+            if defines.is_some() && paper {
+                return Err(bad(cmd, format!("{key}: a sheet sketch cannot define source parameters; give the coordinate alone")));
+            }
+            if let Some((name, rhs)) = defines
+                && !solidcraft_doc::expr::point_members(rhs).is_empty()
+            {
+                return Err(bad(cmd, format!("{key}: a parameter cannot read a point's coordinate; give `{rhs}` without `{name} =`")));
+            }
             let e = if paper { e.trim().to_string() } else { doc.with_design_unit(e.trim(), Kind::Length) };
             match crate::cmd::features::typed(&e).and_then(|()| doc.eval_point_expr(sk, &e)) {
                 Ok(x) => {
                     let x = crate::params::finite(x).ok_or_else(|| bad(cmd, must))?;
-                    // The expression is kept when it names a parameter or a point, so the point
-                    // follows them.
-                    let follows = !solidcraft_doc::expr::references(&e).is_empty() || !solidcraft_doc::expr::point_members(&e).is_empty();
+                    // The expression is kept when it names a parameter or a point, or defines a
+                    // parameter, so the point follows them.
+                    let follows =
+                        defines.is_some() || !solidcraft_doc::expr::references(&e).is_empty() || !solidcraft_doc::expr::point_members(&e).is_empty();
                     Ok((x, follows.then_some(e)))
                 }
                 // Say what is wrong with it (an unknown parameter, a length where an angle goes).
@@ -3373,22 +3385,40 @@ pub(super) fn radius_arg(p: &Value, cmd: &str) -> Result<f64> {
 /// the design's parameters, which is then a driving dimension on the circle (the parameter
 /// `dN` holds the expression) so that the circle follows it. A bare number reads in the design's
 /// unit, and an expression naming no parameter is just the number it comes to. Returns the
-/// radius, and the expression with whether it is a diameter. `radius` wins over `diameter`.
+/// radius, and the expression with whether it is a diameter. `radius` wins over `diameter`, unless
+/// only the diameter follows or defines a parameter. A `diameter` that defines one (`d = 10 mm`) is
+/// never dropped: where the radius is to be used it is refused.
 fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String, bool)>)> {
     let radius_given = p.get("radius").is_some_and(|v| !v.is_null());
     let key = if radius_given { "radius" } else { "diameter" };
+    let defined = if radius_given { p.get("diameter").and_then(Value::as_str).and_then(solidcraft_doc::expr::definition) } else { None };
+    let dropped = |name: &str| {
+        bad(
+            cmd,
+            format!("give `radius` or `diameter`, not both: the shape can keep only one of them, and `{name}` in the `diameter` would not be made"),
+        )
+    };
     if !p.get(key).is_some_and(Value::is_string) {
+        if let Some((name, _)) = defined {
+            return Err(dropped(name));
+        }
         return Ok((radius_arg(p, cmd)?, None));
     }
     let (v, e) = length_expr(s, p, key, cmd)?;
     let r = if key == "diameter" { v / 2.0 } else { v };
-    // A `diameter` typed as an expression beside a `radius` typed as one is dropped: both read in
-    // the design's unit, so they must say the same size. (A number beside an expression has no
+    let mut size = e.map(|e| (e, key == "diameter"));
+    // A `diameter` typed as an expression beside a `radius` typed as one: both read in the
+    // design's unit, so they must say the same size. (A number beside an expression has no
     // common unit to compare in here.)
     if radius_given && p.get("diameter").is_some_and(Value::is_string) {
-        let d = length_expr(s, p, "diameter", cmd)?.0;
+        let (d, by_diameter) = length_expr(s, p, "diameter", cmd)?;
         if !radius_and_diameter_agree(r, d) {
             return Err(radius_and_diameter_differ(cmd, r, d));
+        }
+        match (&size, defined) {
+            (Some(_), Some((name, _))) => return Err(dropped(name)),
+            (None, _) => size = by_diameter.map(|e| (e, true)),
+            (Some(_), None) => {}
         }
     }
     if r >= 1e8 {
@@ -3397,7 +3427,7 @@ fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String
     if r.is_nan() || r <= 1e-9 {
         return Err(bad(cmd, "radius must be positive"));
     }
-    Ok((r, e.map(|e| (e, key == "diameter"))))
+    Ok((r, size))
 }
 
 /// What `e` comes to as the sketch reads it when the design is rebuilt: a bare number beside a
