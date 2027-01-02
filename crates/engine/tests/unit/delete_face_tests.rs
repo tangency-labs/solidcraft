@@ -1538,7 +1538,75 @@ fn the_walls_and_top_of_a_chamfered_boss_take_all_of_it() {
         assert!((got - want).abs() < 1e-6 * want, "{what}: {got}, want {want}");
         assert_eq!(faces(&s, "Part"), 6, "{what}");
         let id = r["feature"].as_u64().unwrap();
-        let more = s.model.result(id).and_then(|r| r.state.grown_faces(id).map(|g| g.faces.len())).unwrap_or(0);
-        assert!(more > 0, "{what}: the rest goes along, and it is said");
+        let said = s.model.result(id).and_then(|r| r.state.grown_faces(id).map(|g| g.notice())).unwrap_or_default();
+        assert!(said.starts_with("Delete Face: also removed") && said.ends_with("(the rest of this boss or pocket)"), "{what}: {said}");
+    }
+}
+
+/// #46681: picks on a plate 120 x 80 x 30 that no single boss or pocket holds stay refused, where
+/// more faces went along than the chamfers of it, without a word:
+/// - a pocket's walls and floor with a boss's four walls, its top left out, and two walls and the
+///   top of one boss with three walls of another: the plate rose to the boss whose top stayed;
+/// - only the walls of two bosses, one with chamfered corners and one with a chamfered top: the
+///   first went with its top, the second became a roof;
+/// - a rib's two walls with the plate's long sides and the land beside the rib: the plate's own top
+///   went, and its sides leaned;
+/// - a slot's walls with the plate's side and the land between: the slot's floor went.
+#[test]
+fn a_pick_on_two_bosses_or_on_the_plate_takes_nothing_else_along() {
+    let mid = |x: [f64; 2], y: [f64; 2], z: f64| {
+        let (a, b) = ((x[0] + x[1]) / 2.0, (y[0] + y[1]) / 2.0);
+        json!([[a, y[0], z], [a, y[1], z], [x[0], b, z], [x[1], b, z]])
+    };
+    let plate = json!({"corner": [0, 0, 0], "length": 120, "width": 80, "height": 30, "body_name": "P"});
+    let chamfer = |edges: Value, d: f64| ("solid.chamfer", json!({"body": "P", "edges": edges, "distance": d}));
+    let add = |x: f64, y: f64, z: f64, w: f64, h: f64, op: &str| {
+        ("solid.box", json!({"corner": [x, y, z], "length": 40, "width": w, "height": h, "operation": op, "targets": ["P"]}))
+    };
+    let first = vec![
+        add(10.0, 27.5, 22.0, 37.0, 9.0, "cut"),
+        chamfer(mid([10.0, 50.0], [27.5, 64.5], 22.0), 0.9),
+        add(54.0, 30.5, 30.0, 37.0, 8.0, "join"),
+        chamfer(mid([54.0, 94.0], [30.5, 67.5], 38.0), 0.9),
+        chamfer(mid([54.0, 94.0], [30.5, 67.5], 30.0), 0.7),
+    ];
+    let walls =
+        json!([[30, 27.5, 26], [30, 64.5, 26], [10, 46, 26], [50, 46, 26], [74, 30.5, 34], [74, 67.5, 34], [54, 49, 34], [94, 49, 34], [30, 46, 22]]);
+    let second = vec![
+        add(10.0, 17.0, 30.0, 50.0, 15.6, "join"),
+        chamfer(mid([10.0, 50.0], [17.0, 67.0], 45.6), 4.2),
+        chamfer(mid([10.0, 50.0], [17.0, 67.0], 30.0), 3.4),
+        add(54.5, 20.0, 30.0, 50.0, 11.0, "join"),
+        chamfer(json!([[54.5, 20, 35.5], [54.5, 70, 35.5], [94.5, 20, 35.5], [94.5, 70, 35.5]]), 1.3),
+    ];
+    let some = json!([[30, 17, 37], [30, 67, 37], [54.5, 45, 35.5], [94.5, 45, 35.5], [74.5, 70, 35.5], [30, 42, 45.6]]);
+    let third = vec![
+        add(10.0, 9.0, 30.0, 32.0, 10.2, "join"),
+        chamfer(json!([[10, 9, 35], [10, 41, 35], [50, 9, 35], [50, 41, 35]]), 2.5),
+        add(54.5, 12.0, 30.0, 32.0, 7.2, "join"),
+        chamfer(mid([54.5, 94.5], [12.0, 44.0], 37.2), 0.6),
+    ];
+    let both = json!([[74.5, 12, 33], [74.5, 44, 33], [54.5, 28, 33], [94.5, 28, 33], [30, 9, 35], [30, 41, 35], [10, 25, 35], [50, 25, 35]]);
+    let rib = json!({"corner": [0, 11, 30], "length": 120, "width": 17, "height": 7.3, "operation": "join", "targets": ["P"]});
+    let fourth = vec![("solid.box", rib), chamfer(json!([[60, 11, 37.3], [60, 28, 37.3]]), 1.0), chamfer(json!([[60, 11, 30], [60, 28, 30]]), 0.8)];
+    let sides = json!([[60, 11, 33.5], [60, 28, 33.5], [60, 0, 13], [60, 80, 13], [60, 5, 30]]);
+    let slot = json!({"corner": [-1, 9, 15.4], "length": 122, "width": 24.5, "height": 15.6, "operation": "cut", "targets": ["P"]});
+    let fifth = vec![("solid.box", slot), chamfer(json!([[60, 9, 15.4], [60, 33.5, 15.4]]), 3.9), chamfer(json!([[60, 9, 30], [60, 33.5, 30]]), 3.1)];
+    let land = json!([[60, 33.5, 23], [60, 9, 23], [60, 80, 13], [60, 55, 30]]);
+    for (what, steps, picks) in [
+        ("a pocket and a boss's walls", first, walls),
+        ("two bosses in part", second, some),
+        ("the walls of two bosses", third, both),
+        ("a rib and the plate's sides", fourth, sides),
+        ("a slot, the plate's side and the land between", fifth, land),
+    ] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", plate.clone());
+        for (command, params) in steps {
+            run(&mut s, command, params);
+        }
+        let before = volume(&mut s, "P");
+        let refused = s.execute("face.delete", &json!({"body": "P", "faces": picks}));
+        assert!(refused.is_err(), "{what}: {before} became {}", volume(&mut s, "P"));
     }
 }
