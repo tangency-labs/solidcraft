@@ -51,8 +51,9 @@ fn params(s: &Session) -> Vec<solidcraft_engine::doc::Param> {
 
 #[test]
 fn corpus_designs_replay_from_their_scripts() {
-    let mut replayed = 0;
-    for p in corpus() {
+    let files = corpus();
+    let replayed = crate::cli_support::run_parallel(files.len(), |i| {
+        let p = &files[i];
         let name = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
         let mut s = crate::cli_support::session();
         s.execute("doc.open", &json!({"path": p.to_string_lossy()})).unwrap();
@@ -85,8 +86,10 @@ fn corpus_designs_replay_from_their_scripts() {
         assert_eq!(t.doc.links, s.doc.links, "{name}: linked designs");
         assert_eq!(errors(&t), errors(&s), "{name}: feature results");
         assert_eq!(bodies(&mut t), bodies(&mut s), "{name}: bodies");
-        replayed += 1;
-    }
+        1usize
+    })
+    .into_iter()
+    .sum::<usize>();
     assert!(replayed >= 7, "replayed {replayed} corpus designs");
 }
 
@@ -97,7 +100,7 @@ fn a_design_naming_a_sketch_and_its_extrude_alike_replays_from_its_script() {
     let dir = std::env::temp_dir().join(format!("solidcraft-shared-names-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let cli = |args: &[&std::ffi::OsStr]| {
-        let out = crate::cli_support::command().args(args).output().unwrap();
+        let out = crate::cli_support::command().env("SOLIDCRAFT_GPU", "cpu").args(args).output().unwrap();
         assert!(
             out.status.success(),
             "{}: {}",
@@ -204,7 +207,7 @@ fn a_design_with_an_imported_step_part_replays_from_its_script() {
     let dir = std::env::temp_dir().join(format!("solidcraft-imported-script-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let cli = |args: &[&std::ffi::OsStr]| {
-        let out = crate::cli_support::command().current_dir(&dir).args(args).output().unwrap();
+        let out = crate::cli_support::command().env("SOLIDCRAFT_GPU", "cpu").current_dir(&dir).args(args).output().unwrap();
         assert!(
             out.status.success(),
             "{}: {}",
@@ -221,9 +224,15 @@ fn a_design_with_an_imported_step_part_replays_from_its_script() {
     let (native, step, imported, exported) =
         (dir.join("native.solidcraft"), dir.join("box.step"), dir.join("imported.solidcraft"), dir.join("imported-replay.json"));
     cli(&["run".as_ref(), script.as_ref(), "--save".as_ref(), native.as_ref(), "--out".as_ref(), step.as_ref()]);
-    cli(&["script".as_ref(), native.as_ref(), "--out".as_ref(), dir.join("native-replay.json").as_ref()]);
-    cli(&["run".as_ref(), "--in".as_ref(), step.as_ref(), "--save".as_ref(), imported.as_ref()]);
-    cli(&["script".as_ref(), imported.as_ref(), "--out".as_ref(), exported.as_ref()]);
+    let native_replay = dir.join("native-replay.json");
+    crate::cli_support::run_parallel(2, |idx| {
+        if idx == 0 {
+            cli(&["script".as_ref(), native.as_ref(), "--out".as_ref(), native_replay.as_ref()]);
+        } else {
+            cli(&["run".as_ref(), "--in".as_ref(), step.as_ref(), "--save".as_ref(), imported.as_ref()]);
+            cli(&["script".as_ref(), imported.as_ref(), "--out".as_ref(), exported.as_ref()]);
+        }
+    });
     let replay: Value = serde_json::from_str(&std::fs::read_to_string(&exported).unwrap()).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     let mut s = crate::cli_support::session();

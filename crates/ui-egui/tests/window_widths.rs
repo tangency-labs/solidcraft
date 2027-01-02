@@ -119,18 +119,33 @@ fn render_strip_is_excluded_while_real_windows_are_still_measured() {
     assert!(dialog.width() >= DIALOG_MIN_W - 4.0, "actual DXF dialog remains at least the dialog minimum: {dialog:?}");
 }
 
-#[test]
-fn command_dialogs_shrink_to_their_content_within_limits() {
+fn check_command_dialog_worker(specs: &[&solidcraft_engine::CommandSpec], next: &std::sync::atomic::AtomicUsize, slack: f32) -> Vec<String> {
     let mut h = fresh();
     let mut bad = Vec::new();
-    // The frame border and shadow add a little to the content limits.
-    let slack = 4.0;
-    // `file.gpg_keys` opens no window: it runs this computer's GnuPG to list the user's keys, and
-    // GnuPG can leave a background process holding the test's output open (#25939).
-    for spec in solidcraft_engine::command_specs().into_iter().filter(|spec| spec.id != "file.gpg_keys") {
-        h.call("ui.start", json!({"command": spec.id}));
-        h.frames(4);
-        for (layer, w) in window_widths(&h) {
+    while let Some(spec) = specs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+        h.app.start(spec.id);
+        let opened = h.app.dialog.is_some()
+            || h.app.params.is_some()
+            || h.app.design_properties.is_some()
+            || h.app.sketch_report.is_some()
+            || h.app.design_report.is_some()
+            || h.app.bom.is_some()
+            || h.app.menu.props.is_some()
+            || h.app.prefs_window.shell.open
+            || h.app.keymap.open
+            || h.app.help.about
+            || h.app.ui.palette_open
+            || h.app.tool.is_some()
+            || h.app.session.active_sketch.is_some()
+            || spec.id == "material.properties.validate";
+        h.frames(if opened { 4 } else { 1 });
+        let mut windows = window_widths(&h);
+        if !opened && !windows.is_empty() {
+            h.frames(3);
+            windows = window_widths(&h);
+        }
+        for (layer, w) in &windows {
+            let (layer, w) = (*layer, *w);
             // Floating windows a command opened (Parameters…) have their own limit.
             let limit = kit_table_limit(&h, layer).unwrap_or(if h.app.dialog.is_some() {
                 DIALOG_MAX_W
@@ -151,6 +166,7 @@ fn command_dialogs_shrink_to_their_content_within_limits() {
                 bad.push(format!("{}: active dialog {w} px is narrower than {DIALOG_MIN_W}", spec.id));
             }
         }
+        let needs_settle = !windows.is_empty() || opened;
         h.app.dialog = None;
         h.app.params = None;
         h.app.design_properties = None;
@@ -166,12 +182,31 @@ fn command_dialogs_shrink_to_their_content_within_limits() {
         if spec.id == "material.properties.validate" {
             h.step(&json!({"click":{"handle":"dialog:close"}})).unwrap();
         }
+        h.app.prefs_window.shell.open = false;
+        h.app.keymap.open = false;
+        h.app.help.about = false;
+        h.app.ui.palette_open = false;
         h.app.tool = None;
         if h.app.session.active_sketch.is_some() {
             h.app.finish_sketch();
         }
-        h.frames(2);
+        if needs_settle {
+            h.frames(1);
+        }
     }
+    bad
+}
+
+#[test]
+fn command_dialogs_shrink_to_their_content_within_limits() {
+    // The frame border and shadow add a little to the content limits.
+    let slack = 4.0;
+    // `file.gpg_keys` opens no window: it runs this computer's GnuPG to list the user's keys, and
+    // GnuPG can leave a background process holding the test's output open (#25939).
+    let specs: Vec<_> = solidcraft_engine::command_specs().into_iter().filter(|spec| spec.id != "file.gpg_keys").collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let bad: Vec<String> =
+        crate::support::run_workers(specs.len(), || check_command_dialog_worker(&specs, &next, slack)).into_iter().flatten().collect();
     assert!(bad.is_empty(), "windows too wide or too narrow:\n{}", bad.join("\n"));
 }
 

@@ -14,7 +14,7 @@ fn setup() -> Harness {
 
 #[test]
 fn clicked_lines_become_collinear_in_both_orders() {
-    for reverse in [false, true] {
+    support::run_parallel(&[false, true], |&reverse| {
         let mut h = setup();
         let before = serde_json::to_value(&h.app.session.doc).unwrap();
         let undo = h.app.session.undo.len();
@@ -45,7 +45,7 @@ fn clicked_lines_become_collinear_in_both_orders() {
         assert_eq!(serde_json::to_value(&h.app.session.doc).unwrap(), before);
         h.run(&json!([{"call":"engine.execute","params":{"command":"edit.redo","params":{}}}])).unwrap();
         assert_eq!(serde_json::to_value(&h.app.session.doc).unwrap(), after);
-    }
+    });
 }
 
 #[test]
@@ -107,7 +107,7 @@ fn clicking_a_3d_lines_end_holds_that_end_to_the_2d_point() {
 /// line's middle lands on the other line instead of the two lines becoming collinear (#26244).
 #[test]
 fn clicking_a_lines_middle_puts_that_middle_on_the_other_line() {
-    for reverse in [false, true] {
+    support::run_parallel(&[false, true], |&reverse| {
         let mut h = setup();
         let undo = h.app.session.undo.len();
         // l1's middle is (20, 10); l2's middle is (35, 27.5). The other pick is off the middle.
@@ -128,5 +128,5 @@ fn clicking_a_lines_middle_puts_that_middle_on_the_other_line() {
         let (c, d) = (sk.point(sk.resolve_point("l2.start").unwrap()).unwrap(), sk.point(sk.resolve_point("l2.end").unwrap()).unwrap());
         let dir = (d - c).normalized().unwrap();
         assert!((p - c).cross(dir).abs() < 1e-6, "l1's middle is on l2");
-    }
+    });
 }

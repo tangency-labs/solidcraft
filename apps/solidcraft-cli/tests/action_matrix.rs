@@ -32,7 +32,7 @@ mod cli_support;
 
 use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -244,6 +244,7 @@ fn actions(s: &Session) -> Vec<Action> {
                 b.body.planar_face(i).map(|pl| (p, pl.normal()))
             })
             .collect();
+        let face_surfaces: Vec<Option<FaceSurface>> = (0..face_count).map(|i| face_surface(&b.body, i)).collect();
         let edges_of = |f: usize| mesh.face_edges(f as u32);
         let mut faces: Vec<usize> = (0..face_count).collect();
         faces.sort_by_cached_key(|i| (names.get(*i).cloned().unwrap_or_default(), inside.get(i).map(|(p, _)| place(*p)).unwrap_or_default()));
@@ -317,14 +318,15 @@ fn actions(s: &Session) -> Vec<Action> {
                 }
                 add("face.shell", Act::Run("solid.shell", json!({"faces": [pt(p)], "thickness": round3((size * 0.01).clamp(0.1, 0.5))})));
             } else {
+                let surf = face_surfaces.get(i).and_then(Option::as_ref);
                 let curved = matches!(
-                    face_surface(&b.body, i),
+                    surf,
                     Some(FaceSurface::Cylinder { .. } | FaceSurface::Cone { .. } | FaceSurface::Torus { .. } | FaceSurface::Sphere { .. })
                 );
                 if !curved {
                     continue;
                 }
-                let round = !matches!(face_surface(&b.body, i), Some(FaceSurface::Sphere { .. }));
+                let round = !matches!(surf, Some(FaceSurface::Sphere { .. }));
                 if round {
                     out.push(Action {
                         entity: entity.clone(),
@@ -341,10 +343,13 @@ fn actions(s: &Session) -> Vec<Action> {
         }
         // Edges.
         let pickable: Vec<usize> = (0..mesh.edges.len()).filter(|e| mesh.edge_pickable(*e)).collect();
-        let ends = |e: usize| -> Vec<Vec3> {
-            match mesh.edges.get(e) {
-                Some(pts) if !closed(pts) => [pts.first(), pts.last()].into_iter().flatten().copied().collect(),
-                _ => Vec::new(),
+        let edge_ends: Vec<Option<[Vec3; 2]>> =
+            mesh.edges.iter().map(|pts| if !closed(pts) { Some([*pts.first()?, *pts.last()?]) } else { None }).collect();
+        let edge_lens: Vec<f64> = mesh.edges.iter().map(|pts| polyline_len(pts)).collect();
+        let ends = |e: usize| -> &[Vec3] {
+            match edge_ends.get(e).and_then(Option::as_ref) {
+                Some(pair) => pair.as_slice(),
+                None => &[],
             }
         };
         let near = |a: Vec3, b: Vec3| a.dist(b) < 1e-6 * size.max(1.0);
@@ -361,21 +366,21 @@ fn actions(s: &Session) -> Vec<Action> {
         };
         // The surface's normal at `p` (either way round): exact on analytic faces.
         let normal_at = |f: u32, p: Vec3| -> Option<Vec3> {
-            match face_surface(&b.body, f as usize) {
-                Some(FaceSurface::Plane { normal, .. }) => Some(*normal),
+            match face_surfaces.get(f as usize).and_then(Option::as_ref) {
+                Some(FaceSurface::Plane { normal, .. }) => Some(**normal),
                 Some(FaceSurface::Cylinder { origin, axis, .. }) => {
-                    let v = p - origin;
-                    (v - axis * v.dot(axis)).normalized()
+                    let v = p - *origin;
+                    (v - *axis * v.dot(*axis)).normalized()
                 }
                 Some(FaceSurface::Cone { apex, axis, half_angle }) => {
-                    let v = p - apex;
-                    let radial = (v - axis * v.dot(axis)).normalized()?;
-                    (radial * half_angle.det_cos() - axis * half_angle.det_sin()).normalized()
+                    let v = p - *apex;
+                    let radial = (v - *axis * v.dot(*axis)).normalized()?;
+                    (radial * half_angle.det_cos() - *axis * half_angle.det_sin()).normalized()
                 }
-                Some(FaceSurface::Sphere { center, .. }) => (p - center).normalized(),
+                Some(FaceSurface::Sphere { center, .. }) => (p - *center).normalized(),
                 Some(FaceSurface::Torus { center, axis, major, .. }) => {
-                    let q = p - center;
-                    let ring = center + (q - axis * q.dot(axis)).normalized()? * major;
+                    let q = p - *center;
+                    let ring = *center + (q - *axis * q.dot(*axis)).normalized()? * *major;
                     (p - ring).normalized()
                 }
                 None => normal_near(f, p),
@@ -397,12 +402,12 @@ fn actions(s: &Session) -> Vec<Action> {
             }
             let entity = format!("{world}/{}", edge_names.get(e).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| format!("edge{e}")));
             let mid = polyline_mid(pts);
-            let own = if closed(pts) { polyline_len(pts) / std::f64::consts::PI } else { polyline_len(pts) };
+            let own = if closed(pts) { edge_lens[e] / std::f64::consts::PI } else { edge_lens[e] };
             let my_ends = ends(e);
             let shortest = pickable
                 .iter()
                 .filter(|&&o| o != e && ends(o).iter().any(|q| my_ends.iter().any(|m| near(*m, *q))))
-                .filter_map(|&o| mesh.edges.get(o).map(|p| polyline_len(p)))
+                .map(|&o| edge_lens[o])
                 .fold(own, f64::min);
             let r = round3((shortest * 0.1).max(0.01));
             let mut add = |action, act| out.push(Action { entity: entity.clone(), action, act });
@@ -429,7 +434,7 @@ fn actions(s: &Session) -> Vec<Action> {
         // Vertices: the ends of open edges, each with the edges at it.
         let mut verts: Vec<(Vec3, Vec<usize>)> = Vec::new();
         for &e in &pickable {
-            for q in ends(e) {
+            for &q in ends(e) {
                 match verts.iter_mut().find(|(v, _)| near(*v, q)) {
                     Some((_, es)) => es.push(e),
                     None => verts.push((q, vec![e])),
@@ -464,7 +469,7 @@ fn actions(s: &Session) -> Vec<Action> {
                 act: Act::Run("construct.point.vertex", json!({"point": {"vertex": pt(*v)}})),
             });
             // Two neighbours along its edges, not in line with it.
-            let others: Vec<Vec3> = es.iter().flat_map(|e| ends(*e)).filter(|q| !near(*q, *v)).collect();
+            let others: Vec<Vec3> = es.iter().flat_map(|e| ends(*e).iter().copied()).filter(|q| !near(*q, *v)).collect();
             let pair = others
                 .iter()
                 .enumerate()
@@ -650,12 +655,12 @@ const SAMPLE_FAMILY_MAX: usize = 8;
 /// alone.
 struct Sampler {
     sample: u64,
-    taken: BTreeMap<String, usize>,
+    taken: HashMap<String, usize>,
 }
 
 impl Sampler {
     fn new(sample: u64) -> Self {
-        Self { sample: sample.max(1), taken: BTreeMap::new() }
+        Self { sample: sample.max(1), taken: HashMap::new() }
     }
 
     /// Whether the action of family key `k` runs, counting it if so.
@@ -666,7 +671,7 @@ impl Sampler {
         if self.sample == 1 {
             return true;
         }
-        let n = self.taken.entry(k.to_string()).or_insert(0);
+        let n = if let Some(n) = self.taken.get_mut(k) { n } else { self.taken.entry(k.to_string()).or_insert(0) };
         *n += 1;
         *n <= SAMPLE_FAMILY_MAX
     }
@@ -731,7 +736,9 @@ fn action_matrix_worker() {
         }
     }
     let list = actions(&s);
-    let edit = driving_parameter(&s);
+    // Lazily find a driving parameter only if at least one passing action is sampled for an edit
+    // round (avoids up to 6 full design re-evaluations on designs whose PR sample needs no edit).
+    let mut edit: Option<Option<(String, String)>> = None;
     // Local runs only: `ACTION_MATRIX_ACTIONS=edge.fillet,edge.chamfer` tries just those actions
     // (don't bless such a run), `ACTION_MATRIX_VALIDITY=1` adds each passing action's body check.
     let only: Option<Vec<String>> = std::env::var("ACTION_MATRIX_ACTIONS").ok().map(|v| v.split(',').map(str::to_string).collect());
@@ -744,7 +751,6 @@ fn action_matrix_worker() {
         if slice.is_some_and(|part| !in_slice(&a.entity, a.action, part)) {
             continue;
         }
-        let k = key(&design, &family(&a.entity), a.action);
         // (the actions before `from` count toward their family's members, so a restart after a
         // hang or a crash takes the same ones as an unbroken run)
         if !sampler.takes(&key(&design, &copies_family(&a.entity), a.action)) || i < from {
@@ -788,8 +794,8 @@ fn action_matrix_worker() {
         }
         // The edit round: a driving parameter changes; the new feature still resolves.
         if r.is_ok()
-            && let Some((name, expr)) = &edit
-            && stable_hash(&format!("{k} edit")).is_multiple_of(EDIT_SAMPLE)
+            && stable_hash(&format!("{} edit", key(&design, &family(&a.entity), a.action))).is_multiple_of(EDIT_SAMPLE)
+            && let Some((name, expr)) = edit.get_or_insert_with(|| driving_parameter(&s))
         {
             // Marked like an action, so a hang here is put down to the edit round (not to loading).
             emit(json!({"start": i, "edit": true}));
@@ -961,11 +967,17 @@ fn run_units(sample: u64, queue: &[Unit]) -> Vec<Value> {
 /// slow-loading ones).
 fn run_matrix(sample: u64) -> Vec<Value> {
     let costs = read_costs();
-    let queue: Vec<Unit> = design_names()
+    let mut queue: Vec<Unit> = design_names()
         .into_iter()
         .filter(|n| sample == 1 || !(SLOW.contains(&n.as_str()) || costs.get(n).is_some_and(|c| c.load > SAMPLE_MAX_LOAD_SECS)))
-        .map(|design| Unit { design, slice: None, cost: 0.0 })
+        .map(|design| {
+            let c = costs.get(&design).copied().unwrap_or(UNKNOWN_COST);
+            let cost = c.load + (c.secs - c.load).max(0.0) / sample.max(1) as f64;
+            Unit { design, slice: None, cost }
+        })
         .collect();
+    // Schedule heaviest designs first (LPT) so worker threads don't stall on a tail straggler.
+    queue.sort_by(|a, b| b.cost.total_cmp(&a.cost).then_with(|| a.design.cmp(&b.design)));
     run_units(sample, &queue)
 }
 
@@ -991,6 +1003,7 @@ fn run_design(design: &str, out: &Path, sample: u64, slice: Option<(usize, usize
         let loaded_at = std::fs::metadata(out).map(|m| m.len() as usize).unwrap_or(0);
         let mut seen = loaded_at;
         let mut last_change = Instant::now();
+        let mut poll_ms = 5u64;
         let (status, timed_out) = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break (Some(status), false);
@@ -999,12 +1012,14 @@ fn run_design(design: &str, out: &Path, sample: u64, slice: Option<(usize, usize
             if n != seen {
                 seen = n;
                 last_change = Instant::now();
+                poll_ms = 5;
             } else if last_change.elapsed() > if seen == loaded_at { LOAD_TIMEOUT } else { ACTION_TIMEOUT } {
                 let _ = child.kill();
                 let _ = child.wait();
                 break (None, true);
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(poll_ms));
+            poll_ms = (poll_ms * 2).min(50);
         };
         // Read what it wrote.
         let lines: Vec<Value> = std::fs::File::open(out)
@@ -2106,34 +2121,63 @@ fn a_sample_tries_each_sampled_family_on_a_few_members_and_the_whole_matrix_on_a
     assert_eq!(copies_family("Plate (Plate:7)/F2:face:3"), "Plate (Plate:n)/F2:face:3");
     let faces = ["F1:+x", "F1:-z", "F3:hole:side:1#1", "F3:hole:side:1#2", "F5:face:2"];
     let entities: Vec<String> = (1..=1936).flat_map(|b| faces.map(|f| format!("Plate (Plate:{b})/{f}"))).collect();
+    let entity_families: Vec<String> = entities.iter().map(|e| copies_family(e)).collect();
     let actions: Vec<String> = (0..200).map(|i| format!("action{i}")).collect();
-    for sample in [PR_SAMPLE, DETERMINISM_SAMPLE] {
-        let mut sampler = Sampler::new(sample);
-        let mut taken: BTreeMap<String, usize> = BTreeMap::new();
-        let mut families = BTreeSet::new();
-        for e in &entities {
-            for a in &actions {
-                let k = key("examples/large-assembly", &copies_family(e), a);
-                if stable_hash(&k).is_multiple_of(sample) {
-                    families.insert(k.clone());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for sample in [PR_SAMPLE, DETERMINISM_SAMPLE] {
+            let entity_families = &entity_families;
+            let actions = &actions;
+            handles.push(scope.spawn(move || {
+                let mut sampler = Sampler::new(sample);
+                let mut taken: BTreeMap<String, usize> = BTreeMap::new();
+                let mut families = BTreeSet::new();
+                let mut buf = String::with_capacity(64);
+                for ef in entity_families {
+                    for a in actions {
+                        buf.clear();
+                        buf.push_str("examples/large-assembly :: ");
+                        buf.push_str(ef);
+                        buf.push_str(" :: ");
+                        buf.push_str(a);
+                        if stable_hash(&buf).is_multiple_of(sample) && !families.contains(buf.as_str()) {
+                            families.insert(buf.clone());
+                        }
+                        if sampler.takes(&buf) {
+                            if let Some(count) = taken.get_mut(buf.as_str()) {
+                                *count += 1;
+                            } else {
+                                taken.insert(buf.clone(), 1);
+                            }
+                        }
+                    }
                 }
-                if sampler.takes(&k) {
-                    *taken.entry(k).or_default() += 1;
+                assert!(!families.is_empty(), "one in {sample} samples no family");
+                assert_eq!(taken.keys().cloned().collect::<BTreeSet<_>>(), families, "one in {sample}: the families taken");
+                // Each family has 1,936 members (the hole side's twice that).
+                assert!(taken.values().all(|n| *n == SAMPLE_FAMILY_MAX), "one in {sample}: {taken:?}");
+            }));
+        }
+        let mut whole = Sampler::new(1);
+        let mut buf = String::with_capacity(64);
+        let mut n = 0usize;
+        for ef in &entity_families {
+            for a in &actions {
+                buf.clear();
+                buf.push_str("examples/large-assembly :: ");
+                buf.push_str(ef);
+                buf.push_str(" :: ");
+                buf.push_str(a);
+                if whole.takes(&buf) {
+                    n += 1;
                 }
             }
         }
-        assert!(!families.is_empty(), "one in {sample} samples no family");
-        assert_eq!(taken.keys().cloned().collect::<BTreeSet<_>>(), families, "one in {sample}: the families taken");
-        // Each family has 1,936 members (the hole side's twice that).
-        assert!(taken.values().all(|n| *n == SAMPLE_FAMILY_MAX), "one in {sample}: {taken:?}");
-    }
-    let mut whole = Sampler::new(1);
-    let n = entities
-        .iter()
-        .flat_map(|e| actions.iter().map(move |a| key("examples/large-assembly", &copies_family(e), a)))
-        .filter(|k| whole.takes(k))
-        .count();
-    assert_eq!(n, entities.len() * actions.len());
+        assert_eq!(n, entities.len() * actions.len());
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// A design not in costs.json yet counts by its bodies: a part or a small assembly as before, so

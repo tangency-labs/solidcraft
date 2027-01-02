@@ -215,7 +215,7 @@ fn adding_a_parameter_inside_a_group_assigns_it_in_one_undo_step() {
 #[test]
 fn nested_parameter_moves_follow_the_same_favorite_at_both_widths() {
     use solidcraft_ui_egui::scenario::{count_of, handle_at, rect_of};
-    for width in [420.0_f32, 980.0] {
+    crate::support::run_parallel(&[420.0_f32, 980.0], |&width| {
         let mut h = Harness::new();
         h.call("ui.resize", json!({"width":1440,"height":1100}));
         h.ctx.data_mut(|d| d.insert_persisted(egui::Id::unique("sc_params_width"), width));
@@ -255,5 +255,5 @@ fn nested_parameter_moves_follow_the_same_favorite_at_both_widths() {
         assert_eq!(h.app.session.doc.param("drill.hole").unwrap().expr, "4 mm");
         assert_eq!(h.app.session.doc.user_parameter_groups.membership("drill.hole"), Some(child));
         assert_eq!(count_of(&format!("{band}:count")), Some(1.0));
-    }
+    });
 }

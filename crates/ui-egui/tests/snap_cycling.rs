@@ -170,18 +170,21 @@ fn the_keys_step_while_a_value_box_has_the_keyboard() {
 /// Every drawing tool takes its points through the same snap.
 #[test]
 fn a_held_crossing_starts_each_drawing_tool() {
-    for tool in ["sketch.line", "sketch.point", "sketch.circle.center", "sketch.rectangle.two_point", "sketch.arc.three_point"] {
-        let mut h = fixture(tool);
-        let ids: Vec<String> = sketch(&h).curves.iter().map(|c| c.id.clone()).collect();
-        let points = sketch(&h).points.len();
-        hold(&mut h, &format!("x:{}+{}", ids[0], ids[1]));
-        step(&mut h, json!({"click":{"sketch":NEAR}}));
-        let placed = match h.app.tool.as_ref().unwrap().pts.first() {
-            Some(p) => p.0,
-            None => sketch(&h).points.get(points).unwrap().pos,
-        };
-        assert!(placed.dist(Vec2::new(10.0, 0.0)) < 1e-6, "{tool}: {placed:?}");
-    }
+    crate::support::run_parallel(
+        &["sketch.line", "sketch.point", "sketch.circle.center", "sketch.rectangle.two_point", "sketch.arc.three_point"],
+        |&tool| {
+            let mut h = fixture(tool);
+            let ids: Vec<String> = sketch(&h).curves.iter().map(|c| c.id.clone()).collect();
+            let points = sketch(&h).points.len();
+            hold(&mut h, &format!("x:{}+{}", ids[0], ids[1]));
+            step(&mut h, json!({"click":{"sketch":NEAR}}));
+            let placed = match h.app.tool.as_ref().unwrap().pts.first() {
+                Some(p) => p.0,
+                None => sketch(&h).points.get(points).unwrap().pos,
+            };
+            assert!(placed.dist(Vec2::new(10.0, 0.0)) < 1e-6, "{tool}: {placed:?}");
+        },
+    );
 }
 
 #[test]

@@ -32,7 +32,7 @@ fn starts_at_centre(h: &Harness) -> bool {
 /// a point's usual reach) takes it, here as the start of a line.
 #[test]
 fn hovering_a_circles_edge_makes_its_centre_easy_to_take() {
-    for wake in [false, true] {
+    crate::support::run_parallel(&[false, true], |&wake| {
         let mut h = sketch();
         h.step(&json!({"start":"sketch.line"})).unwrap();
         if wake {
@@ -46,7 +46,7 @@ fn hovering_a_circles_edge_makes_its_centre_easy_to_take() {
         h.step(&json!({"click":{"world":[20,27,0]}})).unwrap();
         h.step(&json!({"key":"Escape"})).unwrap();
         assert_eq!(starts_at_centre(&h), wake, "wake={wake}");
-    }
+    });
 }
 
 /// The pointer leaves the circle: past its radius from the centre, the centre sleeps again
@@ -111,7 +111,7 @@ fn centre_is_highlighted(h: &mut Harness, centre: [f64; 2]) -> bool {
 
 #[test]
 fn selected_arcs_and_circles_keep_their_centres_highlighted_until_deselected() {
-    for arc in [false, true] {
+    crate::support::run_parallel(&[false, true], |&arc| {
         let mut h = round_sketch(arc);
         h.step(&json!({"click":{"sketch":[27.0710678,27.0710678]}})).unwrap();
         let selection = h.app.session.selection.clone();
@@ -128,7 +128,7 @@ fn selected_arcs_and_circles_keep_their_centres_highlighted_until_deselected() {
         h.frames(2);
         assert!(h.app.session.selection.is_empty());
         assert!(!centre_is_highlighted(&mut h, [20.0, 20.0]), "deselecting removes the centre's ring");
-    }
+    });
 }
 
 #[test]

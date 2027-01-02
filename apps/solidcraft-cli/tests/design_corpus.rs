@@ -29,10 +29,12 @@ fn open(path: &Path) -> Session {
 /// today).
 #[test]
 fn old_designs_open_upgrade_and_evaluate() {
-    let mut problems = Vec::new();
-    for p in corpus() {
+    let files = corpus();
+    let per_file = crate::cli_support::run_parallel(files.len(), |i| {
+        let p = &files[i];
+        let mut problems = Vec::new();
         let name = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
-        let mut s = open(&p);
+        let mut s = open(p);
         for r in &s.model.results {
             let lost = |e: &str| solidcraft_engine::doc::reselect_parts(e).is_some() || solidcraft_engine::doc::lost_projection_parts(e).is_some();
             if let Some(e) = r.error.as_deref().filter(|e| !lost(e)) {
@@ -56,7 +58,9 @@ fn old_designs_open_upgrade_and_evaluate() {
         let package = solidcraft_engine::io::write_design_container(&s.doc).unwrap();
         let packaged = solidcraft_engine::io::read_design(&package).unwrap();
         assert_eq!(packaged, *s.doc, "{name}: container round trip after migration");
-    }
+        problems
+    });
+    let problems: Vec<String> = per_file.into_iter().flatten().collect();
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
@@ -144,10 +148,12 @@ fn undo_to(s: &mut Session, features: usize) {
 /// (design, body, face, issue it is known under, what went wrong or None).
 fn flat_face_attachments() -> Vec<(String, String, usize, Option<(u32, bool)>, Option<String>)> {
     use solidcraft_engine::doc::{FaceAttachmentStatus, apply_point};
-    let mut out = Vec::new();
-    for p in corpus() {
+    let files = corpus();
+    crate::cli_support::run_parallel(files.len(), |i| {
+        let p = &files[i];
+        let mut out = Vec::new();
         let name = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
-        let mut s = open(&p);
+        let mut s = open(p);
         let failed_on_open: Vec<u64> = s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect();
         let state = s.model.state();
         let placed = s.placed_document();
@@ -202,8 +208,11 @@ fn flat_face_attachments() -> Vec<(String, String, usize, Option<(u32, bool)>, O
         }
         let failed: Vec<u64> = s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect();
         assert_eq!(failed, failed_on_open, "{name}: undo leaves the features that failed on opening, and only those, failed");
-    }
-    out
+        out
+    })
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// Every flat face of every corpus design takes a durable attachment (issue #489: the top face

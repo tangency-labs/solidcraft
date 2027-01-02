@@ -171,7 +171,8 @@ fn invalid_parameter_name_stays_editable_after_leaving_it() {
 
 #[test]
 fn parameter_add_resets_expression_for_next_row() {
-    for (units, selected) in [("mm", 0), ("cm", 1), ("m", 2), ("in", 5), ("ft", 7)] {
+    let cases = [("mm", 0), ("cm", 1), ("m", 2), ("in", 5), ("ft", 7)];
+    crate::support::run_parallel(&cases, |&(units, selected)| {
         let mut h = open_in_units(units);
         let d = h.app.params.as_ref().unwrap();
         assert!(d.new_expr.is_empty(), "{units}: the initial draft is blank");
@@ -185,7 +186,7 @@ fn parameter_add_resets_expression_for_next_row() {
         assert!(d.new_name.is_empty());
         assert!(d.new_expr.is_empty(), "{units}: adding a parameter clears the next draft");
         assert_eq!(d.new_unit, selected, "{units}: adding preserves the selected unit");
-    }
+    });
 }
 
 #[test]

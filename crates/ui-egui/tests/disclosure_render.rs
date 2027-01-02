@@ -24,7 +24,7 @@ fn appearance_and_browser_folds_keep_handles_and_render_both_states() {
     let previous = solidcraft_theme::is_dark();
     let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/disclosure-review");
     std::fs::create_dir_all(&dir).unwrap();
-    for dark in [false, true] {
+    crate::support::run_parallel(&[false, true], |&dark| {
         let mut h = Harness::new();
         h.app.home.open = false;
         h.call("ui.resize", json!({"width":1100,"height":1500}));
@@ -49,23 +49,23 @@ fn appearance_and_browser_folds_keep_handles_and_render_both_states() {
             solidcraft_ui_egui::fonts::setup_fonts(&h.ctx);
             solidcraft_theme::apply(&h.ctx);
             let mut textures: HashMap<TextureId, ColorImage> = HashMap::new();
-            for _ in 0..8 {
+            for _ in 0..3 {
                 raster::paint(&mut h, &mut textures, vec![]);
             }
             let output = raster::paint(&mut h, &mut textures, vec![]);
             let screenshot = raster::raster(&mut h, &textures, output);
             let mode = if dark { "dark" } else { "light" };
             let state = if open { "open" } else { "closed" };
-            screenshot.save(dir.join(format!("{mode}-{state}.png"))).unwrap();
+            raster::save_png(&screenshot, &dir.join(format!("{mode}-{state}.png")));
             for (name, rect) in [("appearance", scenario::rect_of("dialog:header").unwrap()), ("browser", rect(panel(&h, "browser").header))] {
                 let bounds = rect.intersect(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(screenshot.width() as f32, screenshot.height() as f32)));
-                image::imageops::crop_imm(&screenshot, bounds.left() as u32, bounds.top() as u32, bounds.width() as u32, bounds.height() as u32)
-                    .to_image()
-                    .save(dir.join(format!("{mode}-{state}-{name}.png")))
-                    .unwrap();
+                let cropped =
+                    image::imageops::crop_imm(&screenshot, bounds.left() as u32, bounds.top() as u32, bounds.width() as u32, bounds.height() as u32)
+                        .to_image();
+                raster::save_png(&cropped, &dir.join(format!("{mode}-{state}-{name}.png")));
             }
         }
-    }
+    });
     solidcraft_theme::set_dark(previous);
 }
 
@@ -79,7 +79,7 @@ fn trim_cutting_sheet_and_missing_inputs_render_at_full_and_small_sizes() {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/trim-review"));
     std::fs::create_dir_all(&dir).unwrap();
-    for (width, height) in [(1280, 720), (640, 480)] {
+    crate::support::run_parallel(&[(1280u32, 720u32), (640, 480)], |&(width, height)| {
         let mut h = Harness::new();
         h.app.home.open = false;
         h.call("ui.resize", json!({"width":width,"height":height}));
@@ -132,16 +132,17 @@ fn trim_cutting_sheet_and_missing_inputs_render_at_full_and_small_sizes() {
             let output = raster::paint_at(&mut h, &mut textures, vec![], size);
             assert_eq!(scenario::rect_of("dialog:trim_missing_input").is_some(), state == "missing");
             assert_eq!(scenario::count_of("dialog:ok:enabled"), Some(f64::from(state == "ready")));
-            raster::raster(&mut h, &textures, output).save(dir.join(format!("trim-{width}-{height}-{state}.png"))).unwrap();
+            let img = raster::raster(&mut h, &textures, output);
+            raster::save_png(&img, &dir.join(format!("trim-{width}-{height}-{state}.png")));
         }
-    }
+    });
 }
 
 #[test]
 fn render_browser_uses_shared_rows_in_both_lenses_and_themes() {
     let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/render-browser-review");
     std::fs::create_dir_all(&dir).unwrap();
-    for dark in [false, true] {
+    crate::support::run_parallel(&[false, true], |&dark| {
         let mut h = Harness::new();
         h.app.home.open = false;
         h.app.session.run_script(&solidcraft_engine::sample::script()).unwrap();
@@ -165,7 +166,7 @@ fn render_browser_uses_shared_rows_in_both_lenses_and_themes() {
         solidcraft_ui_egui::fonts::setup_fonts(&h.ctx);
         solidcraft_theme::apply(&h.ctx);
         let mut textures: HashMap<TextureId, ColorImage> = HashMap::new();
-        for _ in 0..8 {
+        for _ in 0..3 {
             raster::paint(&mut h, &mut textures, vec![]);
         }
         for lens in ["object", "look"] {
@@ -184,7 +185,7 @@ fn render_browser_uses_shared_rows_in_both_lenses_and_themes() {
                     );
                 }
             }
-            for _ in 0..4 {
+            for _ in 0..2 {
                 raster::paint(&mut h, &mut textures, vec![]);
             }
             let output = raster::paint(&mut h, &mut textures, vec![]);
@@ -197,20 +198,10 @@ fn render_browser_uses_shared_rows_in_both_lenses_and_themes() {
             assert_eq!(solidcraft_theme::is_dark(), dark);
             assert_eq!(scenario::rect_of("render:tree:look:0").is_some(), lens == "look");
             let browser = rect(panel(&h, "render-browser").outer);
-            let screenshot = raster::raster(&mut h, &textures, output);
-            let ppp = h.ctx.pixels_per_point();
-            image::imageops::crop_imm(
-                &screenshot,
-                (browser.left() * ppp) as u32,
-                (browser.top() * ppp) as u32,
-                (browser.width() * ppp) as u32,
-                (browser.height() * ppp) as u32,
-            )
-            .to_image()
-            .save(dir.join(format!("{}-{lens}.png", if dark { "dark" } else { "light" })))
-            .unwrap();
+            let cropped = raster::raster_rect(&mut h, &textures, output, browser);
+            raster::save_png(&cropped, &dir.join(format!("{}-{lens}.png", if dark { "dark" } else { "light" })));
         }
-    }
+    });
 }
 
 #[test]
@@ -226,17 +217,30 @@ fn stand_up_memory_controls_apply_and_forget_with_visible_evidence() {
     // Main's settings layout can put either row below the viewport. Reveal controls before
     // clicking, just as the current preference tests do, instead of relying on page height.
     let reveal = |h: &mut Harness, handles: &[&str]| {
+        let prev = h.frame_seconds;
+        h.frame_seconds = 0.15;
         for _ in 0..32 {
             let page = scenario::rect_of("dialog:page_body").unwrap();
             if handles
                 .iter()
                 .all(|name| scenario::handle_at(name).is_some_and(|at| page.shrink(solidcraft_theme::Tokens::get().space_16).contains(at)))
             {
+                h.frame_seconds = prev;
                 return;
             }
-            h.call("ui.scroll", json!({"x":page.center().x,"y":page.center().y,"delta":-100}));
-            h.frames(20);
+            h.call("ui.scroll", json!({"x":page.center().x,"y":page.center().y,"delta":-280}));
+            for _ in 0..8 {
+                h.frame();
+                if handles
+                    .iter()
+                    .all(|name| scenario::handle_at(name).is_some_and(|at| page.shrink(solidcraft_theme::Tokens::get().space_16).contains(at)))
+                {
+                    h.frame_seconds = prev;
+                    return;
+                }
+            }
         }
+        h.frame_seconds = prev;
         panic!("preference controls were not revealed: {handles:?}");
     };
     reveal(&mut h, &["prefs:remember_stand_up"]);
@@ -258,12 +262,12 @@ fn stand_up_memory_controls_apply_and_forget_with_visible_evidence() {
     h.app.preferences.stand_up_answers.remember(digest.clone(), Answer::Leave);
     h.step(&json!({"widget":"Forget remembered answers"})).unwrap();
     assert_eq!(h.app.preferences.stand_up_answers.get(&digest), None);
-    let capture = |h: &mut Harness, name: &str| {
+    let capture = |h: &mut Harness, name: &str, reset_ctx: bool| {
         h.ctx = egui::Context::default();
         solidcraft_ui_egui::fonts::setup_fonts(&h.ctx);
         solidcraft_theme::apply(&h.ctx);
         let mut textures: HashMap<TextureId, ColorImage> = HashMap::new();
-        for _ in 0..8 {
+        for _ in 0..3 {
             raster::paint(h, &mut textures, vec![]);
         }
         for _ in 0..16 {
@@ -278,26 +282,31 @@ fn stand_up_memory_controls_apply_and_forget_with_visible_evidence() {
                     egui::Event::PointerMoved(page.center()),
                     egui::Event::MouseWheel {
                         unit: egui::MouseWheelUnit::Point,
-                        delta: egui::vec2(0.0, -100.0),
+                        delta: egui::vec2(0.0, -280.0),
                         modifiers: egui::Modifiers::NONE,
                         phase: egui::TouchPhase::Move,
                         source: egui::MouseWheelSource::Unknown,
                     },
                 ],
             );
-            for _ in 0..20 {
+            for _ in 0..8 {
                 raster::paint(h, &mut textures, vec![]);
+                if scenario::handle_at("prefs:clear_imports").is_some_and(|at| page.contains(at)) {
+                    break;
+                }
             }
         }
         let output = raster::paint(h, &mut textures, vec![]);
-        raster::raster(h, &textures, output).save(dir.join(name)).unwrap();
-        // The raster pass keeps its own clock; the harness goes on with a fresh context, so its
-        // later frames are not earlier than the ones the raster pass ran.
-        h.ctx = egui::Context::default();
-        solidcraft_ui_egui::fonts::setup_fonts(&h.ctx);
-        solidcraft_theme::apply(&h.ctx);
+        raster::save_png(&raster::raster(h, &textures, output), &dir.join(name));
+        if reset_ctx {
+            // The raster pass keeps its own clock; the harness goes on with a fresh context, so its
+            // later frames are not earlier than the ones the raster pass ran.
+            h.ctx = egui::Context::default();
+            solidcraft_ui_egui::fonts::setup_fonts(&h.ctx);
+            solidcraft_theme::apply(&h.ctx);
+        }
     };
-    capture(&mut h, "preferences.png");
+    capture(&mut h, "preferences.png", true);
     h.call("ui.prefs", json!({"button":"ok", "stand_up_unknown":"ask"}));
     let path = dir.join("plate.step").to_string_lossy().to_string();
     h.app.run("solid.box", json!({"length":10,"width":40,"height":5})).unwrap();
@@ -306,13 +315,13 @@ fn stand_up_memory_controls_apply_and_forget_with_visible_evidence() {
     std::fs::write(&path, text).unwrap();
     h.app.open_path_with(&path, &Default::default()).unwrap();
     assert!(h.app.stand_up.is_some());
-    capture(&mut h, "first-offer.png");
+    capture(&mut h, "first-offer.png", true);
     h.step(&json!({"click":{"handle":"stand_up:stand"}})).unwrap();
     let stood = solidcraft_engine::view::bounds(&h.app.session).unwrap();
     h.app.open_path_with(&path, &Default::default()).unwrap();
     assert!(h.app.stand_up.is_none());
     assert_eq!(solidcraft_engine::view::bounds(&h.app.session).unwrap(), stood);
-    capture(&mut h, "reopened.png");
+    capture(&mut h, "reopened.png", false);
 }
 
 /// Nested assembly rows in the Browser tree respect `browser_indent_guides` and
@@ -364,10 +373,21 @@ fn browser_nested_tree_renders_indent_guides_in_both_themes() {
         h
     };
 
-    for dark in [false, true] {
-        let mode = if dark { "dark" } else { "light" };
-        // Capture Preferences › Layout › Browser at 1280x720 and small window (860x580).
-        for (size_tag, width, height) in [("1280x720", 1280u32, 720u32), ("small", 860, 580)] {
+    enum Task {
+        Prefs(bool, &'static str, u32, u32),
+        Browser(bool),
+    }
+    let tasks = [
+        Task::Browser(false),
+        Task::Browser(true),
+        Task::Prefs(false, "1280x720", 1280, 720),
+        Task::Prefs(false, "small", 860, 580),
+        Task::Prefs(true, "1280x720", 1280, 720),
+        Task::Prefs(true, "small", 860, 580),
+    ];
+    crate::support::run_parallel(&tasks, |task| match *task {
+        Task::Prefs(dark, size_tag, width, height) => {
+            let mode = if dark { "dark" } else { "light" };
             let mut h = Harness::new();
             h.app.home.open = false;
             h.call("ui.resize", json!({"width": width, "height": height}));
@@ -379,20 +399,23 @@ fn browser_nested_tree_renders_indent_guides_in_both_themes() {
             solidcraft_theme::apply(&h.ctx);
             let size = egui::vec2(width as f32, height as f32);
             let mut textures: HashMap<TextureId, ColorImage> = HashMap::new();
-            for _ in 0..6 {
+            for _ in 0..3 {
                 raster::paint_at(&mut h, &mut textures, vec![], size);
             }
-            for _ in 0..24 {
+            let both_visible = || {
                 let (Some(page), Some(a), Some(b)) = (
                     scenario::rect_of("dialog:page_body"),
                     scenario::handle_at("prefs:browser_indent_guides"),
                     scenario::handle_at("prefs:browser_color_tabs"),
                 ) else {
-                    break;
+                    return None;
                 };
-                if page.shrink(solidcraft_theme::Tokens::get().space_16).contains(a)
-                    && page.shrink(solidcraft_theme::Tokens::get().space_16).contains(b)
-                {
+                let inner = page.shrink(solidcraft_theme::Tokens::get().space_16);
+                Some((page, inner.contains(a) && inner.contains(b)))
+            };
+            for _ in 0..24 {
+                let Some((page, visible)) = both_visible() else { break };
+                if visible {
                     break;
                 }
                 raster::paint_at(
@@ -402,7 +425,7 @@ fn browser_nested_tree_renders_indent_guides_in_both_themes() {
                         egui::Event::PointerMoved(page.center()),
                         egui::Event::MouseWheel {
                             unit: egui::MouseWheelUnit::Point,
-                            delta: egui::vec2(0.0, -100.0),
+                            delta: egui::vec2(0.0, -280.0),
                             modifiers: egui::Modifiers::NONE,
                             phase: egui::TouchPhase::Move,
                             source: egui::MouseWheelSource::Unknown,
@@ -410,8 +433,11 @@ fn browser_nested_tree_renders_indent_guides_in_both_themes() {
                     ],
                     size,
                 );
-                for _ in 0..16 {
+                for _ in 0..8 {
                     raster::paint_at(&mut h, &mut textures, vec![], size);
+                    if both_visible().is_none_or(|(_, visible)| visible) {
+                        break;
+                    }
                 }
             }
             assert!(scenario::handle_at("prefs:browser_indent_guides").is_some(), "{mode}-{size_tag}: indent guides checkbox drawn");
@@ -421,81 +447,88 @@ fn browser_nested_tree_renders_indent_guides_in_both_themes() {
                 raster::raster(&mut h, &textures, output).save(dir.join(format!("prefs-layout-{mode}-{size_tag}.png"))).unwrap();
             }
         }
-
-        // Capture Browser states at 1280x720 plus a small-window (860x580) check.
-        for (style_tag, width, height, guides, tabs) in [
-            ("default-1280x720", 1280, 720, false, false),
-            ("lines-1280x720", 1280, 720, true, false),
-            ("tabs-1280x720", 1280, 720, false, true),
-            ("lines-and-tabs-1280x720", 1280, 720, true, true),
-            ("lines-and-tabs-small", 860, 580, true, true),
-        ] {
-            let mut h = build_assembly(dark, width, height, guides, tabs);
-            assert_eq!(h.app.preferences.browser_indent_guides, guides);
-            assert_eq!(h.app.preferences.browser_color_tabs, tabs);
-            h.ctx = egui::Context::default();
-            solidcraft_ui_egui::fonts::setup_fonts(&h.ctx);
-            solidcraft_theme::apply(&h.ctx);
-            let size = egui::vec2(width as f32, height as f32);
+        Task::Browser(dark) => {
+            let mode = if dark { "dark" } else { "light" };
+            // Build the 4-level assembly once per theme and sweep styles + window size.
+            let mut h = build_assembly(dark, 1280, 720, false, false);
             let mut textures: HashMap<TextureId, ColorImage> = HashMap::new();
-            for _ in 0..6 {
-                raster::paint_at(&mut h, &mut textures, vec![], size);
-            }
-            let output = raster::paint_at(&mut h, &mut textures, vec![], size);
-            assert!(scenario::handle_at("indent:Housing:1").is_some(), "{mode}-{style_tag}: Housing row drawn");
-            assert!(scenario::handle_at("indent:Cover:1").is_some(), "{mode}-{style_tag}: Cover row drawn");
-            if height >= 720 {
-                assert!(scenario::handle_at("indent:Mount:1").is_some(), "{mode}-{style_tag}: Mount row drawn");
-            }
-            let browser_body = rect(panel(&h, "browser").body.unwrap());
-            let mut guide_lines = 0usize;
-            let mut color_tab_rects = 0usize;
-            for clipped in &output.shapes {
-                match &clipped.shape {
-                    egui::Shape::LineSegment { points: [a, b], .. }
-                        if (a.x - b.x).abs() < 0.01 && (b.y - a.y).abs() > 10.0 && browser_body.contains(egui::pos2(a.x, (a.y + b.y) * 0.5)) =>
-                    {
-                        guide_lines += 1;
-                    }
-                    egui::Shape::Rect(r)
-                        if r.stroke.width == 0.0
-                            && r.rect.width() >= 1.5
-                            && r.rect.width() <= 3.0
-                            && r.rect.height() >= 12.0
-                            && r.rect.height() <= 17.0
-                            && r.rect.left() > browser_body.left() + 12.0
-                            && browser_body.contains(r.rect.center()) =>
-                    {
-                        color_tab_rects += 1;
-                    }
-                    _ => {}
+            for (idx, (style_tag, width, height, guides, tabs)) in [
+                ("default-1280x720", 1280u32, 720u32, false, false),
+                ("lines-1280x720", 1280, 720, true, false),
+                ("tabs-1280x720", 1280, 720, false, true),
+                ("lines-and-tabs-1280x720", 1280, 720, true, true),
+                ("lines-and-tabs-small", 860, 580, true, true),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                h.call("ui.prefs", json!({"browser_indent_guides": guides, "browser_color_tabs": tabs}));
+                assert_eq!(h.app.preferences.browser_indent_guides, guides);
+                assert_eq!(h.app.preferences.browser_color_tabs, tabs);
+                h.ctx = egui::Context::default();
+                solidcraft_ui_egui::fonts::setup_fonts(&h.ctx);
+                solidcraft_theme::apply(&h.ctx);
+                textures.clear();
+                let size = egui::vec2(width as f32, height as f32);
+                for _ in 0..if idx == 0 { 3 } else { 2 } {
+                    raster::paint_at(&mut h, &mut textures, vec![], size);
                 }
-            }
-            assert_eq!(guide_lines > 0, guides, "{mode}-{style_tag}: expected guides={guides}, saw {guide_lines} vertical guide segments");
-            assert_eq!(color_tab_rects > 0, tabs, "{mode}-{style_tag}: expected tabs={tabs}, saw {color_tab_rects} vertical colour tabs");
-            if let Some(dir) = &shots_dir {
-                let screenshot = raster::raster(&mut h, &textures, output);
-                screenshot.save(dir.join(format!("browser-{style_tag}-{mode}.png"))).unwrap();
+                let output = raster::paint_at(&mut h, &mut textures, vec![], size);
+                assert!(scenario::handle_at("indent:Housing:1").is_some(), "{mode}-{style_tag}: Housing row drawn");
+                assert!(scenario::handle_at("indent:Cover:1").is_some(), "{mode}-{style_tag}: Cover row drawn");
                 if height >= 720 {
-                    let browser_rect = rect(panel(&h, "browser").body.unwrap()).union(rect(panel(&h, "browser").header));
-                    let bounds = browser_rect
-                        .intersect(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(screenshot.width() as f32, screenshot.height() as f32)));
-                    if bounds.width() > 0.0 && bounds.height() > 0.0 {
-                        image::imageops::crop_imm(
-                            &screenshot,
-                            bounds.left() as u32,
-                            bounds.top() as u32,
-                            bounds.width() as u32,
-                            bounds.height() as u32,
-                        )
-                        .to_image()
-                        .save(dir.join(format!("browser-{style_tag}-{mode}-crop.png")))
-                        .unwrap();
+                    assert!(scenario::handle_at("indent:Mount:1").is_some(), "{mode}-{style_tag}: Mount row drawn");
+                }
+                let browser_body = rect(panel(&h, "browser").body.unwrap());
+                let mut guide_lines = 0usize;
+                let mut color_tab_rects = 0usize;
+                for clipped in &output.shapes {
+                    match &clipped.shape {
+                        egui::Shape::LineSegment { points: [a, b], .. }
+                            if (a.x - b.x).abs() < 0.01 && (b.y - a.y).abs() > 10.0 && browser_body.contains(egui::pos2(a.x, (a.y + b.y) * 0.5)) =>
+                        {
+                            guide_lines += 1;
+                        }
+                        egui::Shape::Rect(r)
+                            if r.stroke.width == 0.0
+                                && r.rect.width() >= 1.5
+                                && r.rect.width() <= 3.0
+                                && r.rect.height() >= 12.0
+                                && r.rect.height() <= 17.0
+                                && r.rect.left() > browser_body.left() + 12.0
+                                && browser_body.contains(r.rect.center()) =>
+                        {
+                            color_tab_rects += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(guide_lines > 0, guides, "{mode}-{style_tag}: expected guides={guides}, saw {guide_lines} vertical guide segments");
+                assert_eq!(color_tab_rects > 0, tabs, "{mode}-{style_tag}: expected tabs={tabs}, saw {color_tab_rects} vertical colour tabs");
+                if let Some(dir) = &shots_dir {
+                    let screenshot = raster::raster(&mut h, &textures, output);
+                    screenshot.save(dir.join(format!("browser-{style_tag}-{mode}.png"))).unwrap();
+                    if height >= 720 {
+                        let browser_rect = rect(panel(&h, "browser").body.unwrap()).union(rect(panel(&h, "browser").header));
+                        let bounds = browser_rect
+                            .intersect(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(screenshot.width() as f32, screenshot.height() as f32)));
+                        if bounds.width() > 0.0 && bounds.height() > 0.0 {
+                            image::imageops::crop_imm(
+                                &screenshot,
+                                bounds.left() as u32,
+                                bounds.top() as u32,
+                                bounds.width() as u32,
+                                bounds.height() as u32,
+                            )
+                            .to_image()
+                            .save(dir.join(format!("browser-{style_tag}-{mode}-crop.png")))
+                            .unwrap();
+                        }
                     }
                 }
             }
         }
-    }
+    });
     solidcraft_theme::set_dark(previous);
 }
 
@@ -551,7 +584,7 @@ fn forms_tool_actions_stay_visible_while_settings_scroll() {
         open_tool(&mut h, "forms_topology_match");
         for (width, height) in [(640, 480), (800, 600), (1280, 720)] {
             h.call("ui.resize", json!({"width":width,"height":height}));
-            h.frames(5);
+            h.frames(2);
             capture(&mut h, &format!("forms-match-{width}x{height}.png"));
             let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
             let apply = scenario::handle_at("forms_tool_apply").unwrap();
@@ -564,7 +597,10 @@ fn forms_tool_actions_stay_visible_while_settings_scroll() {
             }
             let first = scenario::handle_at("forms_match_body").unwrap();
             h.call("ui.scroll", json!({"x":body.center().x,"y":body.center().y,"delta":-600}));
-            h.frames(20);
+            let prev = h.frame_seconds;
+            h.frame_seconds = 0.2;
+            h.frames(3);
+            h.frame_seconds = prev;
             if height == 480 {
                 assert!(scenario::handle_at("forms_match_body").unwrap().y < first.y, "settings must scroll");
             }
