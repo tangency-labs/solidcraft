@@ -1876,7 +1876,3 @@ fn join(s: &mut Session, p: &Value) -> Result<Value> {
     let sewn = q.join.then(|| Sewn { body: body.clone(), face: None });
     write_fill(s, cmd, &f, &f.definition, &fill.start, Some(sewn.as_ref()), &Besides::default())
 }
-
-#[cfg(test)]
-#[path = "surface_tspline_tests.rs"]
-mod tests;

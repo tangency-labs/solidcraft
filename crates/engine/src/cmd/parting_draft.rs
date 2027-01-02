@@ -200,7 +200,3 @@ impl Session {
         local.get("plane").is_some_and(|plane| self.parting_draft_flat_back(plane, body, editing))
     }
 }
-
-#[cfg(test)]
-#[path = "parting_draft_tests.rs"]
-mod tests;

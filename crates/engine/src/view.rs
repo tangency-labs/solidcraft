@@ -3439,9 +3439,5 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "view_display_tests.rs"]
-mod display_tests;
-
-#[cfg(test)]
 #[path = "view_palette_tests.rs"]
 mod palette_tests;

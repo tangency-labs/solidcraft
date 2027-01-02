@@ -531,11 +531,6 @@ mod limits;
 #[path = "motion_simulate_settings.rs"]
 mod settings;
 
-#[cfg(test)]
-#[path = "motion_limits_tests.rs"]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod limits_tests;
-
 // `motion.load_case`: the loads of one part over a run of this simulation.
 #[path = "motion_load_case.rs"]
 pub(crate) mod load_case;

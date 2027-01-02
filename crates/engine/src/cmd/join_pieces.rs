@@ -203,7 +203,3 @@ fn with_operation(cmds: &[(String, Value)], op: &str) -> Option<Vec<(String, Val
     }
     any.then_some(out)
 }
-
-#[cfg(test)]
-#[path = "join_pieces_tests.rs"]
-mod tests;

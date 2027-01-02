@@ -470,7 +470,3 @@ fn far_seat_schema(generator: &mut SchemaGenerator) -> Schema {
         ]
     })
 }
-
-#[cfg(test)]
-#[path = "hole_tests.rs"]
-mod tests;

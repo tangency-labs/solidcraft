@@ -252,7 +252,7 @@ with the first section's direction), which is not always the side it faces now; 
 read any more (on a body sewn together with other faces, for one), the plane says so. Tests:
 `what_stands_on_a_tangent_plane_saved_by_0_50_0_stays_on_its_side_of_the_loft_wall`,
 `what_stands_on_a_plane_through_a_point_of_the_saved_loft_wall_stays_on_its_side`
-(`crates/engine/src/tests/surface_loft_tangent_ends_saved.rs`),
+(`crates/engine/tests/unit/tests/surface_loft_tangent_ends_saved.rs`),
 `plane_tangent_keeps_a_tangent_loft_wall_saved_by_number` (`crates/engine/tests/unit/construct_tests.rs`).
 
 Which way tie numbers count (#38805): builds up to 0.75 chose the axis at every rebuild, the one the

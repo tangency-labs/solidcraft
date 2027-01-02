@@ -12915,16 +12915,8 @@ mod patterns_tests;
 mod solid_move_copy_tests;
 
 #[cfg(test)]
-#[path = "move_in_sketch_tests.rs"]
-mod move_in_sketch_tests;
-
-#[cfg(test)]
 #[path = "extrude_convention_tests.rs"]
 mod extrude_convention_tests;
-
-#[cfg(test)]
-#[path = "extrude_profile_offset_tests.rs"]
-mod extrude_profile_offset_tests;
 
 /// A size or an angle a solid command may leave out, given as no number or expression (a number
 /// past 1e9, `true`, a list), is refused naming it, as Extrude's `distance` is. Before, it was

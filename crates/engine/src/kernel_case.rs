@@ -28,7 +28,3 @@ pub fn rebuild(session: &Session, command: &str, params: &Value, commit: &str) -
     scratch.model.cache = std::sync::Arc::new(std::sync::Mutex::new(solidcraft_doc::EvalCache::default()));
     solidcraft_kernel::kernel_case(command, commit, || scratch.execute(command, params))
 }
-
-#[cfg(test)]
-#[path = "kernel_case_tests.rs"]
-mod tests;

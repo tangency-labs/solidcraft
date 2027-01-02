@@ -598,7 +598,3 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = SelectResult { kind: q.kind, count: matches.len(), matches, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
-
-#[cfg(test)]
-#[path = "model_select_tests.rs"]
-mod tests;

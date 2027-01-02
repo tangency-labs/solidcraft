@@ -17,10 +17,6 @@ use crate::schema::sketch_equation::{EquationCurveParams, EquationCurveResult, E
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
-#[cfg(test)]
-#[path = "sketch_equation_tests.rs"]
-mod tests;
-
 const CREATE_CONTRACT: TypedContract<EquationCurveParams> = TypedContract::new();
 const EDIT_CONTRACT: TypedContract<EquationEditParams> = TypedContract::new();
 

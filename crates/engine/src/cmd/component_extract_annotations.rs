@@ -327,8 +327,3 @@ pub(super) fn leave(s: &mut Session, sc: &Scope, part: &Document) {
     doc.annotations = annotations;
     doc.notes.retain(|note| !(gone(note.component) && part.notes.iter().any(|kept| kept.id == note.id)));
 }
-
-#[cfg(test)]
-#[path = "component_extract_annotations_tests.rs"]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests;

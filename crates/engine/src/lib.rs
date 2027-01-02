@@ -11361,8 +11361,6 @@ mod browser_find_tests;
 #[cfg(test)]
 mod computed_commands_tests;
 #[cfg(test)]
-mod extent_tests;
-#[cfg(test)]
 mod format_test_util;
 #[cfg(test)]
 mod measure_centre_tests;
@@ -11374,8 +11372,6 @@ mod refresh_pattern_tests;
 mod snap_tests;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod thread_tests;
 #[cfg(test)]
 mod world_placement_cache_tests;
 

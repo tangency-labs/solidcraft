@@ -99,6 +99,7 @@ pub(crate) mod fastener_rationalize {
 #[path = "."]
 pub(crate) mod features {
     mod chamfered_notch_round_tests;
+    mod extrude_profile_offset_tests;
     mod finger_joint_tests;
     mod lineage_face_tests;
     mod loft_ball_cut_tests;
@@ -108,6 +109,7 @@ pub(crate) mod features {
     mod loft_shell_tests;
     mod loft_spacing_tests;
     mod model_axis_tests;
+    mod move_in_sketch_tests;
     mod nicked_wall_round_tests;
     mod offset_chain_tangent_tests;
     mod offset_edit_guard_tests;
@@ -228,6 +230,8 @@ pub(crate) mod sketch {
     mod flip_tests;
     #[path = "sketch_ids_tests.rs"]
     mod ids_tests;
+    #[path = "sketch_infinite_tests.rs"]
+    mod infinite_tests;
     #[path = "sketch_line_circle_tests.rs"]
     mod line_circle_tests;
     #[path = "sketch_pierce_tests.rs"]
@@ -351,5 +355,123 @@ pub(crate) mod undercuts {
 #[path = "."]
 pub(crate) mod vertex_chamfer {
     #[path = "vertex_chamfer_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod component_clone {
+    #[path = "component_clone_annotations_tests.rs"]
+    mod annotations_tests;
+}
+#[path = "."]
+pub(crate) mod component_link {
+    #[path = "."]
+    pub(crate) mod extract {
+        #[path = "."]
+        pub(crate) mod annotations {
+            #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+            #[path = "component_extract_annotations_tests.rs"]
+            mod tests;
+        }
+        #[path = "."]
+        pub(crate) mod references {
+            #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+            #[path = "component_extract_references_tests.rs"]
+            mod tests;
+        }
+    }
+}
+pub(crate) mod forms_prototype {
+    mod bridge_edges_tests;
+    mod cage_check_tests;
+    mod corner_tests;
+    mod edit_curve_tests;
+    mod freeze_tests;
+    mod inset_tests;
+    mod spin_tests;
+}
+#[path = "."]
+pub(crate) mod join_pieces {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::cmd::{Addition, addition};
+    #[path = "join_pieces_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod joints {
+    #[path = "joints_keep_tests.rs"]
+    mod keep_tests;
+}
+#[path = "."]
+pub(crate) mod model_select {
+    #[path = "model_select_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod motion_simulate {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::motion_simulate::SimulateResult;
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[path = "motion_limits_tests.rs"]
+    mod limits_tests;
+}
+#[path = "."]
+pub(crate) mod parting_draft {
+    #[path = "parting_draft_tests.rs"]
+    mod tests;
+}
+mod save_refresh_tests;
+#[path = "."]
+pub(crate) mod shaft_spline {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::cmd::{SplinePart, shaft_spline_preview};
+    #[path = "shaft_spline_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod sketch_cut_notes {
+    #[path = "sketch_cut_notes_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod sketch_equation {
+    #[path = "sketch_equation_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod split_files {
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    #[path = "split_files_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod surface_tspline {
+    #[path = "surface_tspline_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod terminals {
+    #[path = "terminals_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod weld_cover {
+    #[path = "weld_cover_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod weld_papers {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::cmd::weld_papers::*;
+    #[path = "weld_papers_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod weld_procedure {
+    #[path = "weld_procedure_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod weld {
+    #[path = "weld_tests.rs"]
     mod tests;
 }

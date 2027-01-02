@@ -802,6 +802,34 @@ pub(crate) mod where_used {
     #[path = "where_used_tests.rs"]
     mod tests;
 }
+#[path = "."]
+pub(crate) mod component_link {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::component_link::*;
+    #[path = "component_link_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod hole {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::hole::*;
+    #[path = "hole_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod save_mesh {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::save_mesh::*;
+    #[path = "save_mesh_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod sketch_import {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::sketch_import::*;
+    #[path = "sketch_import_tests.rs"]
+    mod tests;
+}
 /// [`solidcraft_engine::schema::issues`], with every command family installed first (it looks the
 /// command up, and a test that checks parameters before making a session would see the lookup panic).
 #[allow(dead_code)]

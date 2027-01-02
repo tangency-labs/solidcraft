@@ -6826,9 +6826,6 @@ pub(crate) mod face_tests;
 #[path = "joint_frames_tests.rs"]
 mod frames_tests;
 #[cfg(test)]
-#[path = "joints_keep_tests.rs"]
-mod keep_tests;
-#[cfg(test)]
 #[path = "joints_point_x_tests.rs"]
 mod point_x_tests;
 #[cfg(test)]

@@ -4,6 +4,7 @@
 //! uses only some of them.
 #![allow(dead_code)]
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -259,4 +260,106 @@ pub(crate) fn retagged_but(path: &std::path::Path, dir: &std::path::Path, kept: 
     }
     out.finish().unwrap();
     to
+}
+
+pub(crate) fn run(s: &mut Session, id: &str, p: Value) -> Value {
+    match s.execute(id, &p) {
+        Ok(v) => v,
+        Err(e) => panic!("{id} {p}: {e}"),
+    }
+}
+
+/// [`run`] for a Move or Scale whose `p` names each body once, with `bodies` then put in its
+/// feature's list. The commands refuse a body listed twice (#41338), but a design saved before they
+/// did can hold such a list, and is built by it.
+pub(crate) fn run_as_saved(s: &mut Session, id: &str, p: Value, bodies: &[&str]) -> Value {
+    use solidcraft_doc::{BodyName, FeatureKind};
+    let reply = run(s, id, p);
+    let feature = reply["feature"].as_u64().unwrap();
+    match s.doc_mut().feature_mut(feature).map(|f| &mut f.kind) {
+        Some(FeatureKind::Move { bodies: listed, .. } | FeatureKind::Scale { bodies: listed, .. }) => {
+            *listed = bodies.iter().map(|b| BodyName((*b).to_string())).collect();
+        }
+        other => panic!("{id} made {other:?}"),
+    }
+    s.refresh();
+    let error = s.model.result(feature).and_then(|r| r.error.clone());
+    assert!(error.is_none(), "{id} with {bodies:?}: {error:?}");
+    reply
+}
+
+pub(crate) fn volume(s: &mut Session) -> f64 {
+    let m = run(s, "inspect.measure", json!({}));
+    m["total"]["volume_mm3"].as_f64().unwrap()
+}
+
+pub(crate) fn rel(a: f64, b: f64) -> f64 {
+    (a - b).abs() / b.abs().max(1e-12)
+}
+
+/// The volume of `name`, which must be one closed body that the kernel's own check takes.
+#[track_caller]
+pub(crate) fn sound_volume(s: &Session, name: &str) -> f64 {
+    let state = s.world_state().unwrap();
+    let body = &state.body(name).unwrap().body;
+    assert!(body.validity().is_empty() && !body.is_surface() && body.shell_count() == 1, "{name}: {:?}", body.validity());
+    solidcraft_kernel::measure(body).unwrap().volume
+}
+
+/// weld.create's parameters for a fillet on a T joint of its own: a base plate and a web standing
+/// on it, made here `n` x 100 mm along y from the others, the web's +x side and the base's top
+/// picked; `extra` keys are added. A weld needs picks or a path (no symbol-only welds, 18 Dec),
+/// so a test that needs a saved weld places it here.
+pub(crate) fn tee_weld(s: &mut Session, n: u32, extra: Value) -> Value {
+    let (base, web, y) = (format!("Base{n}"), format!("Web{n}"), f64::from(n) * 100.0);
+    let corner = y - 20.0;
+    s.execute("solid.box", &json!({"length":42,"width":40,"height":8,"corner":[-30,corner,0],"operation":"new","body_name":&base})).unwrap();
+    s.execute("solid.box", &json!({"length":8,"width":40,"height":32,"corner":[-4,corner,8],"operation":"new","body_name":&web})).unwrap();
+    let state = s.model.state();
+    // the face hit on the plane `axis` = `at`
+    let hit = |name: &str, from: [f64; 3], dir: [f64; 3], axis: usize, at: f64| {
+        state.body(name).unwrap().body.face_hits_by_ray(from, dir).unwrap().into_iter().find(|h| (h.point[axis] - at).abs() < 1e-6).unwrap()
+    };
+    let side = hit(&web, [20.0, y, 20.0], [-1.0, 0.0, 0.0], 0, 4.0);
+    let top = hit(&base, [8.0, y, 50.0], [0.0, 0.0, -1.0], 2, 8.0);
+    let mut weld = json!({"weld_type":"fillet","picks":{"line":[
+        {"face":side.point,"body":web,"index":side.face},
+        {"face":top.point,"body":base,"index":top.face}
+    ]}});
+    if let (Some(weld), Some(extra)) = (weld.as_object_mut(), extra.as_object()) {
+        weld.extend(extra.clone());
+    }
+    weld
+}
+
+/// The radii at four angles about the axis of body `B`, `depth` in from `at`.
+pub(crate) fn end_radii(s: &Session, at: Vec3, inward: Vec3, depth: f64, internal: bool, max: f64) -> [f64; 4] {
+    let state = s.model.state();
+    let body = &state.body("B").unwrap().body;
+    [0.3, 1.7, 3.5, 5.0].map(|angle| end_radius(body, at, inward, depth, angle, internal, max))
+}
+
+/// The radius about the axis through `at` (a point on the axis) of a threaded hole's void
+/// (`internal`) or of a shaft, `depth` along `inward` from `at`, along the ray at `angle`: from
+/// point classification, the first material going out from the hole's axis, or the first
+/// material going in from `max` on a shaft.
+fn end_radius(b: &solidcraft_kernel::Body, at: Vec3, inward: Vec3, depth: f64, angle: f64, internal: bool, max: f64) -> f64 {
+    let ray = Vec3::new(1.0, 0.0, 0.0) * angle.det_cos() + Vec3::new(0.0, 1.0, 0.0) * angle.det_sin();
+    let inside = |r: f64| matches!(b.classify_point(at + inward * depth + ray * r), Ok(solidcraft_kernel::PointClass::Inside));
+    let step = 0.05;
+    let (mut lo, mut hi) = if internal { (0.0, 0.2) } else { (max + step, max) };
+    while !inside(hi) {
+        lo = hi;
+        hi += if internal { step } else { -step };
+        assert!(hi > 0.0 && hi <= max + 1.0, "no material along the ray at depth {depth}");
+    }
+    for _ in 0..14 {
+        let mid = 0.5 * (lo + hi);
+        if inside(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
 }

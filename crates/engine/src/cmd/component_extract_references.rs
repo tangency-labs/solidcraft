@@ -322,8 +322,3 @@ pub(in crate::cmd) fn follow_faces(s: &mut Session, anew: &dyn BuiltAnew) {
         d.annotations = annotations;
     }
 }
-
-#[cfg(test)]
-#[path = "component_extract_references_tests.rs"]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests;
