@@ -278,7 +278,7 @@ pub(crate) fn picks(body: &Brep, kind: PickKind, points: &[[f64; 3]], tolerance:
 /// each of `points`, traced as [`picks`] traces them, each at its place in the record a replay reads.
 pub(crate) fn resolved_edges(body: &Brep, points: &[[f64; 3]], tolerance: f64, indices: &[usize]) -> Value {
     let read = current().and_then(|run| run.edges_read(body.id));
-    let picked = match crate::core::picked::places_in_record(body.core(), read, indices) {
+    let picked: Value = match crate::core::picked::places_in_record(body.core(), read, indices) {
         Ok(places) => places
             .into_iter()
             .map(|place| match place {
