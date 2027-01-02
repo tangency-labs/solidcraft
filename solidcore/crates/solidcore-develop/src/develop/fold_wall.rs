@@ -71,19 +71,19 @@
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing comparisons, kept as written
 
-use super::{iv, mid_rad, Flat as Read, Folded, Halve, FRAME, OP};
+use super::{FRAME, Flat as Read, Folded, Halve, OP, iv, mid_rad};
 use crate::blend::fillet_section::certificate::nurbs_partials_over_piece_about;
-use crate::blend::fillet_section::interval::{sin_cos_certified, Ivl};
-use crate::blend::fillet_section::series::{v_add, v_scale, V3};
+use crate::blend::fillet_section::interval::{Ivl, sin_cos_certified};
+use crate::blend::fillet_section::series::{V3, v_add, v_scale};
 use crate::blend::fillet_section::station::{Nurbs, Partials};
+use crate::develop::DevelopFailure;
 use crate::develop::edge::{cross, dot, vdiv};
 use crate::develop::flat;
-use crate::develop::hermite::{self, Smooth, ROUNDING};
-use crate::develop::DevelopFailure;
-use crate::eval::vec::VecExt;
+use crate::develop::hermite::{self, ROUNDING, Smooth};
 use crate::eval::Surface;
+use crate::eval::vec::VecExt;
 use crate::kernel::Kernel;
-use crate::math::{det, Vec2, Vec3, PI, TWO_PI};
+use crate::math::{PI, TWO_PI, Vec2, Vec3, det};
 use crate::{Result, SolidError};
 
 #[path = "fold_rail.rs"]
@@ -387,7 +387,10 @@ fn two_rows(net: &Nurbs, about: Vec3, [far, long]: [f64; 2]) -> Option<(Nurbs, f
 fn curved(net: &Nurbs, about: Vec3) -> f64 {
     let cells = |knots: &[f64], p: usize, n: usize| {
         let spans = flat::spans(knots, p, n);
-        let each = PLACED.div_ceil(spans.len().max(1));
+        // (rounded up)
+        let each = (PLACED - 1)
+            .checked_div(spans.len())
+            .map_or(1, |whole| whole + 1);
         let cut = move |(k, [lo, hi]): (usize, [f64; 2])| {
             let step = (hi - lo) / each as f64;
             (0..each).map(move |i| (k, lo + step * (i as f64 + 0.5), step))
@@ -752,17 +755,13 @@ impl Read3 {
                 aside
             };
             let [du, dv] = rates(across * step + ruling * along);
-            uv = [(uv[0] + du).clamp(first, last), uv[1] + dv];
+            uv = [(uv[0] + du).max(first).min(last), uv[1] + dv];
             let holding = |s: &Span| s.u[0] <= uv[0] && uv[0] <= s.u[1];
             span = self.spans.iter().position(holding).ok_or(lost)?;
         }
         let (left, near) = best.ok_or(lost)?;
         let there = left <= AS_NEAR * (wide + near.far);
-        if there {
-            Ok(near)
-        } else {
-            Err(lost)
-        }
+        if there { Ok(near) } else { Err(lost) }
     }
 }
 
@@ -1185,7 +1184,7 @@ impl Wall {
     fn reaches(&self, here: &Node, tube: &Tube) -> Option<Vec<(bool, f64)>> {
         let own = self.cells.get(here.cell)?;
         let these = self.cells.iter().filter(|c| c.span == own.span);
-        let (first, last) = (these.clone().next()?, these.last()?);
+        let (first, last) = (these.clone().next()?, these.clone().next_back()?);
         let start = iv(own.mid) + iv(here.x);
         let below = iv(first.mid) + iv(first.end(false)) - (start + iv(tube.u.lo));
         let above = start + iv(tube.u.hi) - (iv(last.mid) + iv(last.end(true)));
@@ -1331,7 +1330,7 @@ impl Ranges {
         let tilt = self.off(s).mag() / wide;
         let along = s.mag() * rate.mag() + alpha.mag() * delta.mag();
         let all = (tau.mag() + 2.0 * delta.mag() + along / wide) / wide;
-        (wide > 0.0).then(|| all * (1.0 + tilt * tilt) * (1.0 + ROUNDING))
+        (wide > 0.0).then_some(all * (1.0 + tilt * tilt) * (1.0 + ROUNDING))
     }
 }
 
