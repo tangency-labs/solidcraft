@@ -123,6 +123,8 @@ impl NotBand {
 }
 /// Why an emboss onto a picked face is refused when a profile lies off it, and what to do.
 const NOT_ON_FACE: &str = "a profile does not lie on the cylindrical face it is tangent to (it is off the face, or in a cut or hole of it)";
+/// Why a profile that runs over an edge of a picked face with a cut in it is refused.
+const CROSSES_AN_EDGE: &str = "profile crosses an edge of the cylindrical face (a cut's, a seam's or an endcap's)";
 /// Why a wall whose boundary has a curve the wrap cannot follow is refused: its outline is read
 /// only as boxes round such curves, and a profile reaches one.
 const REACHES_CURVED_CUT: &str =
@@ -131,6 +133,13 @@ const REACHES_CURVED_CUT: &str =
 /// cut lies inside any of them: each one's solid is then cut from the body or joined to it whole,
 /// and would bridge the cut.
 const CUT_INSIDE_AT_END: &str = "a profile has a cut in the wall inside it, and that profile or another reaches an end face of the cylindrical wall; keep the profiles clear of the cut";
+/// Why a sunk profile over a cut is refused where the body stands on the wall there.
+const UNDER_A_BOSS: &str = "the sunk profile runs under material that stands on the cylindrical wall; keep it clear of that";
+/// The most pieces of the profiles [`point_on_wall`] looks at: a side that runs along a cut's edge is
+/// halved all over, and the others with it eight times and more.
+const MOST_PIECES: usize = 4096;
+/// How thick the slabs are that tell what lies over and under the wall's surface at a cut, mm.
+const SKIN: f64 = 0.01;
 const NOT_FITTING: &str = "the sketch is not fitting the selected target face. Either scale the face up or the sketch down";
 /// Why an emboss onto a picked face is refused where its sketch is on the face, but the floor of
 /// the cut lies the depth under the face and is too small for the sketch (#21567): under a face
@@ -800,12 +809,21 @@ fn apply_pieces(body: &Body, pieces: Vec<Body>, depth: f64) -> Result<Body> {
     Ok(current)
 }
 
+/// [`apply_pieces`], with the body it makes checked.
+fn applied(body: &Body, pieces: Vec<Body>, depth: f64) -> Result<Body> {
+    let result = apply_pieces(body, pieces, depth)?;
+    if !result.validity().is_empty() {
+        return Err(fail("the embossed body is not a closed manifold"));
+    }
+    Ok(result)
+}
+
 /// Wrap sketch arc length around a cylindrical wall (outside, or a bore), retaining exact radial depth.
 /// Profiles of any segments must lie inside one uninterrupted wall face, up to its ends; on a
 /// complete cylinder or sleeve, across its seam as well (the body is turned about its axis to
 /// clear it).
 pub fn emboss_cylinder(body: &Body, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Body> {
-    emboss_impl(body, None, plane, regions, depth, false).and_then(EmbossOutcome::body)
+    emboss_impl(body, None, plane, regions, depth, false)?.body(body, depth)
 }
 
 /// As [`emboss_cylinder`], requiring the saved selected point to identify that wall.
@@ -813,19 +831,42 @@ pub fn emboss_cylinder_at(body: &Body, at: Vec3, plane: &Plane, regions: &[Regio
     if !at.is_finite() || at.len() > 1e9 {
         return Err(fail("invalid selected face point"));
     }
-    emboss_impl(body, Some(at), plane, regions, depth, false).and_then(EmbossOutcome::body)
+    emboss_impl(body, Some(at), plane, regions, depth, false)?.body(body, depth)
 }
 
+/// What an emboss on a cylindrical wall makes: the body, or for a sunk profile on a wall with a cut in
+/// it the cavities to cut from the body, so that whoever cuts them keeps the names of its faces.
 #[allow(clippy::large_enum_variant)] // Body holds a whole body; an emboss returns one once per build
+pub enum CylinderEmboss {
+    Body(Body),
+    Cavities(Vec<Body>),
+}
+
+/// As [`emboss_cylinder_at`], with the cavities a sunk profile takes from a wall with a cut in it
+/// left to the caller to cut.
+pub fn emboss_cylinder_parts_at(body: &Body, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64) -> Result<CylinderEmboss> {
+    if !at.is_finite() || at.len() > 1e9 {
+        return Err(fail("invalid selected face point"));
+    }
+    match emboss_impl(body, Some(at), plane, regions, depth, false)? {
+        EmbossOutcome::Cavities(cavities) => Ok(CylinderEmboss::Cavities(cavities)),
+        made => made.body(body, depth).map(CylinderEmboss::Body),
+    }
+}
+
+#[allow(clippy::large_enum_variant)] // as `CylinderEmboss`
 enum EmbossOutcome {
     Body(Body),
+    Cavities(Vec<Body>),
     Anchor(usize, Vec3),
     NoMatch,
 }
 impl EmbossOutcome {
-    fn body(self) -> Result<Body> {
+    /// The body made of `from` by an emboss of `depth`.
+    fn body(self, from: &Body, depth: f64) -> Result<Body> {
         match self {
             Self::Body(body) => Ok(body),
+            Self::Cavities(cavities) => applied(from, cavities, depth),
             Self::Anchor(..) | Self::NoMatch => Err(fail("unexpected qualification result")),
         }
     }
@@ -896,7 +937,7 @@ pub fn infer_cylinder_emboss(body: &Body, plane: &Plane, regions: &[Region2], de
         match emboss_impl(body, None, plane, regions, depth, true)? {
             EmbossOutcome::Anchor(index, at) => Ok(Some((index, at))),
             EmbossOutcome::NoMatch => Ok(None),
-            EmbossOutcome::Body(_) => Err(fail("unexpected construction result")),
+            EmbossOutcome::Body(_) | EmbossOutcome::Cavities(_) => Err(fail("unexpected construction result")),
         }
     })
 }
@@ -1159,9 +1200,21 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                         unread.insert(fi, why.clone());
                     }
                     if let Ok(loops) = read {
-                        if let Some(turn) = probes.iter().find_map(|p| holds(&loops, on_wall_of(*p), r, tol)) {
-                            let shift = turn * std::f64::consts::TAU * r;
-                            let outline: Vec<WallLoop> = loops.iter().map(|l| l.shifted(shift)).collect();
+                        // A sunk profile may run over a cut, so a probe in the box round a cut's
+                        // curve places it: what it takes of the body is checked once it is built.
+                        let turn = probes.iter().find_map(|p| holds(&loops, on_wall_of(*p), r, tol));
+                        let over = || probes.iter().find_map(|p| undecided(&loops, on_wall_of(*p), r, tol));
+                        // All of them can lie in a cut while a side between them runs over the wall.
+                        let side = || {
+                            let ends = loops.iter().flat_map(|l| &l.edges).map(WallEdge::bounds);
+                            let ends = ends.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), (bl, bh)| (l.min(bl.y), h.max(bh.y)));
+                            let first = regions.get(..1)?;
+                            let at = on_wall_of(Vec2::ZERO);
+                            let segs = wall_segments(plane, first, at.x, at.y, tangent, a)?;
+                            TURNS.into_iter().find(|turn| point_on_wall(&on_turn(&loops, *turn, r), segs.iter().copied(), ends, tol).is_some())
+                        };
+                        if let Some(turn) = turn.or_else(|| (depth < 0.0).then(|| over().or_else(side)).flatten()) {
+                            let outline = on_turn(&loops, turn, r);
                             let xs = outline.iter().flat_map(|l| l.edges.iter().map(WallEdge::bounds));
                             let (xlo, xhi) = xs.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), (bl, bh)| (l.min(bl.x), h.max(bh.x)));
                             outlines.insert(fi, outline);
@@ -1169,7 +1222,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                             continue;
                         }
                         // A probe in the box round a curve the wrap cannot follow cannot be placed.
-                        if probes.iter().any(|p| undecided(&loops, on_wall_of(*p), r, tol)) {
+                        if probes.iter().any(|p| undecided(&loops, on_wall_of(*p), r, tol).is_some()) {
                             unread.insert(fi, REACHES_CURVED_CUT.to_string());
                         }
                     }
@@ -1295,10 +1348,25 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
             Some(segs) => turned_clear(body, &surfaces, fi, &flat::Axes { o, axis, radial, tangent, r }, (alo, ahi), &segs, tol)?,
             None => None,
         };
+        // A cut in the wall rules that out, and a cut can even move the seam to its own edge. A sunk
+        // profile there is cut from the body, so only the wall's form is turned for it.
+        let reseamed = if depth < 0.0 && outline.is_some() && ahi - alo >= std::f64::consts::TAU * (1.0 - 1e-6) {
+            let axes = flat::Axes { o, axis, radial, tangent, r };
+            match wall_segments(plane, regions, s0, z0, tangent, axis) {
+                Some(segs) => turned_form(body, fi, &axes, (alo, ahi), (lo, hi), &segs, tol)?,
+                None => None,
+            }
+        } else {
+            None
+        };
         // The record the result is assembled from: the turned body's, or the body's own.
         let (rec, alo, ahi) = match turned {
             Some(t) => t,
             None => (record(body)?, alo, ahi),
+        };
+        let (reseamed, alo, ahi) = match reseamed {
+            Some((form, lo, hi)) => (Some(form), lo, hi),
+            None => (None, alo, ahi),
         };
         // A partial outside wall carries the wrap on onto the planes tangent to it (#5358). Raised
         // profiles that lie on the wall alone take nothing from those planes, so they may end on
@@ -1416,6 +1484,9 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                     // On a face with a cut in it: whether the only edges met are the wall's ends.
                     let mut at_end = false;
                     let clear = match &outline {
+                        // On the turned form the cut's edges are not looked for: what the profile takes
+                        // is checked once it is built.
+                        Some(_) if reseamed.is_some() => false,
                         // Clear of every edge of the face, a cut's as well as a seam's or an endcap's.
                         Some(edges) => {
                             let mut met = edges.iter().flat_map(|l| &l.edges).filter(|edge| edge.meets(*s, tol, &mut 256)).peekable();
@@ -1430,29 +1501,25 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                         }
                         None => clear_within(*s, Vec2::new(xlo, lo + tol), Vec2::new(xhi, hi - tol), tol, &mut 256),
                     };
-                    if curved {
+                    if curved && depth > 0.0 {
                         return Err(fail(REACHES_CURVED_CUT));
                     }
-                    // On a face with a cut in it, a profile opens only where it ends on an end face
-                    // of the wall, raised or sunk: it meets no other edge of the face, and does not
-                    // run past the end. The cut is still an edge it may not meet.
-                    let ends_on_end = || at_end && clear_within(*s, Vec2::new(xlo, lo - tol), Vec2::new(xhi, hi + tol), tol, &mut 256);
+                    // On a face with a cut in it, a raised profile opens only where it ends on an end
+                    // face of the wall: the cut is still an edge it may not meet. A sunk one may run
+                    // over the cut too, where there is nothing to take (#15516). Neither runs past
+                    // the end.
+                    let within_ends = || clear_within(*s, Vec2::new(xlo, lo - tol), Vec2::new(xhi, hi + tol), tol, &mut 256);
                     // A complete wall's seam is still crossed only by turning the body (above).
                     if !clear
                         && depth < 0.0
-                        && (outline.is_none() || ends_on_end())
+                        && (outline.is_none() || within_ends())
                         && flats.is_empty()
                         && (whole.is_none() || clear_within(*s, Vec2::new(xlo, f64::NEG_INFINITY), Vec2::new(xhi, f64::INFINITY), tol, &mut 256))
                     {
                         region_opens = true;
                         continue;
                     }
-                    if !clear
-                        && depth > 0.0
-                        && (outline.is_none() || at_end)
-                        && flats.is_empty()
-                        && clear_within(*s, Vec2::new(xlo, lo - tol), Vec2::new(xhi, hi + tol), tol, &mut 256)
-                    {
+                    if !clear && depth > 0.0 && (outline.is_none() || at_end) && flats.is_empty() && within_ends() {
                         region_opens = true;
                         continue;
                     }
@@ -1505,7 +1572,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                             }
                         }
                         if outline.is_some() {
-                            return Err(fail("profile crosses an edge of the cylindrical face (a cut's, a seam's or an endcap's)"));
+                            return Err(fail(CROSSES_AN_EDGE));
                         }
                         // Which boundary it is: an end face the profile runs past, else a side.
                         let within = |a: Vec2, b: Vec2| region.loops().flat_map(|l| &l.segs).all(|t| clear_within(*t, a, b, tol, &mut 256));
@@ -1551,6 +1618,18 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
             }
             // Every profile, not only the first, lies on this face.
             if let Some(edges) = &outline {
+                // A sunk one over a cut is cut from the body; whether it takes anything of it is
+                // checked there.
+                if depth < 0.0 && (reseamed.is_some() || over_cut(edges, region, (lo, hi), tol)) {
+                    // Above a cut that opens an end, a side of the profile can run past that end and
+                    // meet no edge: asked of every side, not only of those that met one.
+                    let (from, to) = (Vec2::new(f64::NEG_INFINITY, lo - tol), Vec2::new(f64::INFINITY, hi + tol));
+                    if !region.loops().flat_map(|l| &l.segs).all(|s| clear_within(*s, from, to, tol, &mut 256)) {
+                        return Err(fail(CROSSES_AN_EDGE));
+                    }
+                    opens = true;
+                    continue;
+                }
                 let found: Vec<Option<bool>> = std::iter::once(region.interior_point())
                     .chain(region.outer.segs.iter().map(Seg2::start))
                     .map(|p| on_face(edges, p, tol))
@@ -1569,14 +1648,14 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 }
             }
         }
-        // With one profile open to an end face every one is swept whole. None meets an edge of a
-        // cut, so each such edge is inside a profile whole or outside it whole, and one point of
-        // the edge says which.
-        if opens && let Some(edges) = &outline {
-            let cut = |e: &WallEdge| !e.is_end(lo, hi, tol) && unoriented.iter().any(|region| scan::region_contains(region, e.start()));
-            if edges.iter().flat_map(|l| &l.edges).any(cut) {
-                return Err(fail(CUT_INSIDE_AT_END));
-            }
+        // With one raised profile open to an end face every one is swept whole. None meets an edge
+        // of a cut, so each such edge is inside a profile whole or outside it whole.
+        if opens
+            && depth > 0.0
+            && let Some(edges) = &outline
+            && unoriented.iter().any(|region| over_cut(edges, region, (lo, hi), tol))
+        {
+            return Err(fail(CUT_INSIDE_AT_END));
         }
         // A loop of one closed curve (a circle) is split in two, so each wall has two corners.
         let oriented: Vec<NumberedRegion> = solidcraft_math::numbered::number_regions(&unoriented).iter().map(NumberedRegion::oriented).collect();
@@ -1593,7 +1672,21 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 outline.is_none() || (y > lo && y < hi)
             };
             let segment = segments.iter().find(between).or(segments.first()).ok_or_else(|| fail("empty profile"))?;
-            let p = segment.point_at(0.5);
+            // A sunk profile over a cut can have that point in the cut, so there it is a point of
+            // the profiles on the wall.
+            let on_wall = |edges: &Vec<WallLoop>| {
+                let segs = mapped.iter().flat_map(Region2::loops).flat_map(|l| &l.segs).copied();
+                let inner: Vec<Vec2> = mapped.iter().map(Region2::interior_point).collect();
+                TURNS.into_iter().take(if reseamed.is_some() { TURNS.len() } else { 1 }).find_map(|turn| {
+                    let edges = on_turn(edges, turn, r);
+                    point_on_wall(&edges, segs.clone(), (lo, hi), tol)
+                        .or_else(|| inner.iter().copied().find(|p| p.y > lo + tol && p.y < hi - tol && on_face(&edges, *p, tol) == Some(true)))
+                })
+            };
+            let middle = segment.point_at(0.5);
+            let in_cut =
+                |edges: &&Vec<WallLoop>| depth < 0.0 && !(on_face(edges, middle, tol) == Some(true) && clear_of_cuts(edges, middle, (lo, hi), tol));
+            let p = outline.as_ref().filter(in_cut).and_then(on_wall).unwrap_or(middle);
             // On the wall face itself, between its angles and heights: a profile reaching a
             // tangent plane can have this point past the seam, where a replay would not find the
             // wall (#5358). A point inside is kept.
@@ -1625,6 +1718,8 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
         }
         let mut asm = Assembly::from_record(&rec)?;
         let selected = asm.faces.get_mut(fi).and_then(Option::take).ok_or_else(|| fail("face"))?;
+        let turned_wall = reseamed.is_some();
+        let selected = reseamed.unwrap_or(selected);
         // A form on the face's own arcs takes the footprint's angles about its middle.
         let (x_lo, x_hi) = mapped
             .iter()
@@ -1726,15 +1821,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 cap.push(top);
                 added.extend(walls);
             }
-            // A cap bounded by fitted edges carries their fitted pcurves, so it is put on its form
-            // here (the cap's frame's quarter grid, as the pcurves are) over the region's box.
-            let (nurbs, domain) = if reg.loops().flat_map(|l| &l.lp.segs).any(|seg| !wall.exact(seg)) {
-                let (n, d) = wall.cap_form_turned(&region, rr, cap_turn)?;
-                (Some(n.into()), Some(d))
-            } else {
-                (None, None)
-            };
-            added.push(AFace { surface: wall.cylinder_at(rr, cap_turn), nurbs, natural_out: cap_out, loops: cap, shell: selected.shell, domain });
+            added.push(wall.cap(reg, rr, cap_turn, cap, cap_out, selected.shell)?);
             added_history.push(solidcraft_kernel::api::history::cap(true));
             swept_pieces.push((footprint, start..added.len()));
         }
@@ -1750,6 +1837,48 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 let faces = added.get(range).ok_or_else(|| fail("profile faces"))?;
                 let segs: Vec<Seg2> = reg.loops().flat_map(|l| l.lp.segs.iter().copied()).collect();
                 let cavity = swept(&asm, lid, footprint, faces, raised)?;
+                if !raised
+                    && let Some(edges) = &outline
+                    && (turned_wall || over_cut(edges, &reg.region(), (lo, hi), tol))
+                {
+                    // The profile as a thin slab on the wall, outside it or inside.
+                    let skin = (0.5 * depth.abs()).min(SKIN);
+                    let mut slab = |rr: f64, raised: bool| {
+                        let (mut footprint, mut faces, region) = (Vec::new(), Vec::new(), reg.region());
+                        let turn = wall.cap_turn(&region, rr);
+                        let mut cap = Vec::new();
+                        for l in reg.loops() {
+                            let (base, top, walls) = wall.wrapped_loop(&mut asm, &l.lp, rr, selected.shell, turn)?;
+                            footprint.push(reversed(&base));
+                            cap.push(top);
+                            faces.extend(walls);
+                        }
+                        faces.push(wall.cap(reg, rr, turn, cap, outside, selected.shell)?);
+                        swept(&asm, lid, footprint, &faces, raised)
+                    };
+                    let (out, into) = if outside { (r + skin, r - skin) } else { (r - skin, r + skin) };
+                    // Where the wall is cut away the body can also stand higher than the wall (a
+                    // boss): a profile sunk there would hollow it out from below.
+                    if meets(body, &slab(out, true)?, true)? {
+                        return Err(fail(UNDER_A_BOSS));
+                    }
+                    // On the wall's own surface, not only under it: a profile wholly in a pocket can still
+                    // reach the pocket's floor, which may lie a hair under the wall.
+                    let under = slab(into, false)?;
+                    let kept = solidcraft_kernel::boolean(&under, body, solidcraft_kernel::BoolOp::Intersect)?;
+                    let on_wall = |part: &Body| {
+                        (0..part.face_count()).any(|f| matches!(face_surf(part, f), Some(Surf::Cylinder { r: on, .. }) if (on - r).abs() <= tol))
+                    };
+                    if !kept.as_ref().is_some_and(on_wall) {
+                        return Err(fail(NOT_ON_FACE));
+                    }
+                    // Like one that runs past the face's ends, a profile open to the cut may go
+                    // through the wall. One that only comes near the cut may not.
+                    if meets(body, &under, false)? {
+                        cavities.push(cavity);
+                        continue;
+                    }
+                }
                 // A profile inside the face, beside one reaching its edge, is checked as it is
                 // alone: on a partial wall, it must not break through another face. A raised one
                 // must not run into the rest of the body wherever it ends. On a face with a cut in
@@ -1761,11 +1890,10 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 }
                 cavities.push(cavity);
             }
-            let result = apply_pieces(body, cavities, depth)?;
-            if !result.validity().is_empty() {
-                return Err(fail("the embossed body is not a closed manifold"));
+            if outline.is_some() && !raised {
+                return Ok(EmbossOutcome::Cavities(cavities));
             }
-            return Ok(EmbossOutcome::Body(result));
+            return Ok(EmbossOutcome::Body(applied(body, cavities, depth)?));
         }
         // The sector over every profile met the body: each profile's own solid, exactly as raised
         // or sunk, must not (so text either side of a post, clear of it, is kept).
@@ -2174,6 +2302,43 @@ fn turned_clear(
     let Some((lo, hi)) = wall_angles(&turned, face, o, axis, radial, tangent) else { return Ok(None) };
     let shift = std::f64::consts::TAU * ((centre - 0.5 * (lo + hi)) / std::f64::consts::TAU).round();
     Ok(Some((record(&turned)?, lo + shift, hi + shift)))
+}
+
+/// For sunk profile segments `segs` (wall coordinates) on a wall face `face` of a whole turn with a
+/// cut in it, whose angles are `angles` and whose ends `ends`: when they reach past the face's seam,
+/// the face's own form turned about the axis so that its angles centre on them, and those angles.
+/// Only a cavity is made on that form, so the cut may lie anywhere. `None` when the profiles keep
+/// clear of the seam or are as wide as the wall, or when the turned body has its faces in another order.
+fn turned_form(
+    body: &Body,
+    face: usize,
+    axes: &flat::Axes,
+    angles: (f64, f64),
+    ends: (f64, f64),
+    segs: &[Seg2],
+    tol: f64,
+) -> Result<Option<(AFace, f64, f64)>> {
+    let flat::Axes { o, axis, radial, tangent, r } = *axes;
+    let (alo, ahi) = angles;
+    let (lo, hi) = (Vec2::new(alo * r + tol, f64::NEG_INFINITY), Vec2::new(ahi * r - tol, f64::INFINITY));
+    if segs.iter().all(|s| clear_within(*s, lo, hi, tol, &mut 256)) {
+        return Ok(None);
+    }
+    let (xlo, xhi) = segs.iter().map(seg_box).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), (l, h)| (a.min(l.x), b.max(h.x)));
+    if xhi - xlo >= (ahi - alo) * r - 2.0 * tol {
+        return Ok(None);
+    }
+    let by = cad_geom::cylinder::turn_to_middle([xlo, xhi], r, [alo, ahi]);
+    let sense = cad_geom::vector::triple_product(arr(axis), arr(radial), arr(tangent));
+    let turned = solidcraft_kernel::transform(body, Vec3::ZERO, o, axis, by.copysign(by * sense))?;
+    let same = brep_face_count(&turned)? == brep_face_count(body)?
+        && matches!(face_surf(&turned, face), Some(Surf::Cylinder { r: s, .. }) if (s - r).abs() <= tol)
+        && face_axial_bounds(&turned, face, o, axis)?.is_some_and(|(a, b)| (a - ends.0).abs() <= tol && (b - ends.1).abs() <= tol);
+    if !same {
+        return Ok(None);
+    }
+    let form = Assembly::from_record(&record(&turned)?)?.faces.get_mut(face).and_then(Option::take);
+    Ok(form.map(|form| (form, alo + by, ahi + by)))
 }
 
 /// `x` brought to (-pi, pi].
@@ -2674,10 +2839,64 @@ fn holds(loops: &[WallLoop], p: Vec2, r: f64, tol: f64) -> Option<f64> {
     TURNS.into_iter().find(|k| on_face(loops, Vec2::new(p.x - k * std::f64::consts::TAU * r, p.y), tol) == Some(true))
 }
 
-/// Whether, on some turn of the wall, `p` is in the box of a curve of the face's boundary that
-/// decides whether it is on the face.
-fn undecided(loops: &[WallLoop], p: Vec2, r: f64, tol: f64) -> bool {
-    TURNS.into_iter().any(|k| on_face(loops, Vec2::new(p.x - k * std::f64::consts::TAU * r, p.y), tol).is_none())
+/// The face's `loops` moved by `turn` whole turns of a wall of radius `r`.
+fn on_turn(loops: &[WallLoop], turn: f64, r: f64) -> Vec<WallLoop> {
+    loops.iter().map(|l| l.shifted(turn * std::f64::consts::TAU * r)).collect()
+}
+
+/// The whole turns of the wall, as [`holds`], on which `p` is in the box of a curve of the face's
+/// boundary that decides whether it is on the face, if any.
+fn undecided(loops: &[WallLoop], p: Vec2, r: f64, tol: f64) -> Option<f64> {
+    TURNS.into_iter().find(|k| on_face(loops, Vec2::new(p.x - k * std::f64::consts::TAU * r, p.y), tol).is_none())
+}
+
+/// Whether profile `region` runs over an edge of a cut in the wall whose loops are `loops`, from
+/// height `lo` to `hi`, or has one inside it: an edge that is not an end of the wall. Of a curve the
+/// wrap cannot follow only the box is known, so a profile in that box is taken to be over it.
+fn over_cut(loops: &[WallLoop], region: &Region2, (lo, hi): (f64, f64), tol: f64) -> bool {
+    loops
+        .iter()
+        .flat_map(|l| &l.edges)
+        .filter(|edge| !edge.is_end(lo, hi, tol))
+        .any(|edge| region.loops().flat_map(|l| &l.segs).any(|s| edge.meets(*s, tol, &mut 256)) || scan::region_contains(region, edge.start()))
+}
+
+/// How far from a cut's edge a point that names the wall is taken, in millimetres, where it can be.
+const OFF_A_CUT: f64 = 0.01;
+
+/// A point of the profile segments `segs` on the face whose loops are `loops`, between the heights
+/// `lo` and `hi`, however narrow the strip is that a cut leaves of them: a piece whose middle is not
+/// there is halved where an edge of a cut meets it, and dropped where none does, the longest pieces
+/// first. `None` once [`MOST_PIECES`] are looked at. A point [`clear_of_cuts`] is taken where there is
+/// one.
+fn point_on_wall(loops: &[WallLoop], segs: impl Iterator<Item = Seg2>, (lo, hi): (f64, f64), tol: f64) -> Option<Vec2> {
+    let mut pieces: std::collections::VecDeque<Seg2> = segs.collect();
+    let mut beside = None;
+    for _ in 0..MOST_PIECES {
+        let Some(piece) = pieces.pop_front() else { break };
+        let middle = piece.point_at(0.5);
+        if middle.y > lo + tol && middle.y < hi - tol && on_face(loops, middle, tol) == Some(true) {
+            if clear_of_cuts(loops, middle, (lo, hi), tol) {
+                return Some(middle);
+            }
+            beside = beside.or(Some(middle));
+        }
+        let mut cuts = loops.iter().flat_map(|l| &l.edges).filter(|edge| !edge.is_end(lo, hi, tol));
+        if piece.length() > tol && cuts.any(|edge| edge.meets(piece, tol, &mut 256)) {
+            pieces.extend(<[Seg2; 2]>::from(piece.split_half()));
+        }
+    }
+    beside
+}
+
+/// Whether wall point `p` stands off every edge of a cut in the wall, by [`OFF_A_CUT`]: a point on
+/// such an edge is on the cut's face as well, and would name that one as readily as the wall.
+fn clear_of_cuts(loops: &[WallLoop], p: Vec2, (lo, hi): (f64, f64), tol: f64) -> bool {
+    let cross = cad_geom::cylinder::cross_at([p.x, p.y], OFF_A_CUT).map(|ends| {
+        let [a, b] = ends.map(|[x, y]| Vec2::new(x, y));
+        Seg2::Line { a, b }
+    });
+    !loops.iter().flat_map(|l| &l.edges).filter(|edge| !edge.is_end(lo, hi, tol)).any(|edge| cross.iter().any(|s| edge.meets(*s, tol, &mut 256)))
 }
 
 /// Whether wall face `face` is a rectangle in angle and height: one loop of four uses, two arcs
@@ -3143,6 +3362,19 @@ impl Wrap {
         };
         let domain = [[a0 - margin, a1 + margin], [0.0, 1.0]];
         if form::turn_quarters(&self.cylinder(rr), domain, 0.0).is_some_and(|q| q <= 4) { 0.0 } else { 0.5 * (a0 + a1) - std::f64::consts::PI }
+    }
+
+    /// The cap of profile `reg` at `rr`, bounded by `loops`.
+    fn cap(&self, reg: &NumberedRegion, rr: f64, cap_turn: f64, loops: Vec<Vec<AUse>>, natural_out: bool, shell: usize) -> Result<AFace> {
+        // A cap bounded by fitted edges carries their fitted pcurves, so it is put on its form
+        // here (the cap's frame's quarter grid, as the pcurves are) over the region's box.
+        let (nurbs, domain) = if reg.loops().flat_map(|l| &l.lp.segs).any(|seg| !self.exact(seg)) {
+            let (n, d) = self.cap_form_turned(&reg.region(), rr, cap_turn)?;
+            (Some(n.into()), Some(d))
+        } else {
+            (None, None)
+        };
+        Ok(AFace { surface: self.cylinder_at(rr, cap_turn), nurbs, natural_out, loops, shell, domain })
     }
 
     /// An edge from vertex `a` at `p` to vertex `b` at `q` (wrapped coordinates) at `radius`:
@@ -5478,8 +5710,8 @@ mod tests {
 
     /// A wall bounded somewhere by a curve the wrap cannot follow (another cylinder's cut, a
     /// round's edge) is still wrapped where the profile is clear of it (#29571), changing by the
-    /// region's exact volume, `area (rr^2 - r^2) / 2r`; a profile that reaches such a curve is
-    /// still refused.
+    /// region's exact volume, `area (rr^2 - r^2) / 2r`; a raised profile that reaches such a curve is
+    /// still refused, a sunk one takes what is there beside it (#15516).
     #[test]
     fn a_curved_cut_away_from_the_profile_does_not_refuse_the_wrap() {
         let post = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 20., 60.).unwrap();
@@ -5514,17 +5746,36 @@ mod tests {
             let change = volume(&result) - volume(body);
             assert!((change - want).abs() < 1e-6 * area, "depth {depth}: {change} vs {want}");
         }
-        // A disc across the hole's rim, or round the whole of it, is refused, raised or sunk: on
-        // the side the hole comes out of, across its lower edge (the hole's lowest point there is
-        // at height 40) and round it; and from the sketch a quarter turn away, across its top.
-        let side = Plane::new(Vec3::new(-20., 0., 45.), -Vec3::Y, Vec3::Z).unwrap();
-        for (plane, c, radius) in
-            [(&side, Vec2::new(0., -5.5), 1.), (&side, Vec2::ZERO, 7.5), (&low, Vec2::new(-std::f64::consts::FRAC_PI_2 * r, 37.), 3.)]
-        {
-            for depth in [-1., 1.] {
-                let e = emboss_cylinder(&drilled, plane, &[disc(c, radius)], depth).unwrap_err();
-                assert!(e.to_string().contains("curved cut"), "{c:?} r{radius} depth {depth}: {e}");
+        // A disc across the hole's rim, or round the whole of it, is refused raised: on the side the
+        // hole comes out of, across its lower edge (the hole's lowest point there is at height 40)
+        // and round it; and from the sketch a quarter turn away, across its top. Sunk by 1, it takes
+        // the slice under it less what the hole already took, `disc`'s middle `up` above the hole's.
+        let taken = |up: f64, radius: f64| {
+            let (rounds, turns) = (40, 20_000);
+            let (dr, dt) = (1. / f64::from(rounds), 2. * radius / r / f64::from(turns));
+            let half = |radius: f64, across: f64| (radius * radius - across * across).max(0.).sqrt();
+            let mut sum = 0.;
+            for i in 0..rounds {
+                let rho = r - 1. + (f64::from(i) + 0.5) * dr;
+                for j in 0..turns {
+                    let t = (f64::from(j) + 0.5) * dt - radius / r;
+                    let (label, hole) = (half(radius, r * t), half(5., rho * t.det_sin()));
+                    let gone = ((up + label).min(hole) - (up - label).max(-hole)).max(0.);
+                    sum += rho * (2. * label - gone);
+                }
             }
+            sum * dr * dt
+        };
+        let side = Plane::new(Vec3::new(-20., 0., 45.), -Vec3::Y, Vec3::Z).unwrap();
+        for (plane, c, up, radius) in
+            [(&side, Vec2::new(0., -5.5), -5.5, 1.), (&side, Vec2::ZERO, 0., 7.5), (&low, Vec2::new(-std::f64::consts::FRAC_PI_2 * r, 37.), 7., 3.)]
+        {
+            let e = emboss_cylinder(&drilled, plane, &[disc(c, radius)], 1.).unwrap_err();
+            assert!(e.to_string().contains("curved cut"), "{c:?} r{radius}: {e}");
+            let sunk = emboss_cylinder(&drilled, plane, &[disc(c, radius)], -1.).unwrap();
+            assert!(sunk.validity().is_empty(), "{c:?} r{radius}");
+            let (want, change) = (taken(up, radius), volume(&drilled) - volume(&sunk));
+            assert!((change - want).abs() < 2e-5 * want, "{c:?} r{radius}: took {change}, not {want}");
         }
     }
 
@@ -5574,7 +5825,7 @@ mod tests {
             assert!((change - slice(area, depth)).abs() < 1e-6 * area, "{case}, depth {depth}: {change} vs {}", slice(area, depth));
         };
         let refused = |body: &Body, region: Region2, depth: f64| emboss_cylinder(body, &sketch, &[region], depth).unwrap_err().to_string();
-        let crosses = "profile crosses an edge of the cylindrical face (a cut's, a seam's or an endcap's)";
+        let crosses = CROSSES_AN_EDGE;
         for depth in [1., -1.] {
             // As before: on the tube without a cut, to its top and to its bottom; on the walls
             // with a cut, short of the end.
@@ -5595,6 +5846,11 @@ mod tests {
             // Still refused. Past the end, raised or sunk: the profile crosses the end's edge.
             for body in [&holed, &window, &notched] {
                 assert!(refused(body, rect(15., 35., 32., 52.), depth).contains(crosses), "past the top, depth {depth}");
+            }
+            // A sunk one takes nothing where the cut is, and builds
+            // (`a_sunk_profile_runs_over_a_cut_in_the_wall`).
+            if depth < 0. {
+                continue;
             }
             // To the end and across the cut, or with the cut inside it.
             let e = refused(&holed, rect(0., 20., 25., 50.), depth);
@@ -5635,6 +5891,243 @@ mod tests {
         assert!(at.dist(side) < 1e-9, "{at:?} vs {side:?}");
         let result = emboss_cylinder_at(&holed, at, &sketch, std::slice::from_ref(&label), -1.).unwrap();
         assert!((volume(&result) - volume(&holed) - slice(360., -1.)).abs() < 1e-6 * 360.);
+    }
+
+    /// A sunk profile may run over a cut in the wall (#15516): it takes what is there and nothing
+    /// where the cut is. On the tube of the test above, with its cross hole, its window or its notch,
+    /// a label is sunk across the cut's edge, round the whole cut, to an end face too, through the
+    /// wall, and from the bore. What each takes is worked out from the drawing alone: the slice of
+    /// the ring between the two radii, its height at each angle less the part in the cut, added up
+    /// over the angle and the radius. Still refused: raised, past the end, wholly in the cut, under
+    /// a boss, and through the wall where the label only comes near the cut.
+    #[test]
+    fn a_sunk_profile_runs_over_a_cut_in_the_wall() {
+        let (boolean, cut) = (solidcraft_kernel::boolean, solidcraft_kernel::BoolOp::Cut);
+        let (r, bore) = (51.261_049_394_710_895, 46.25);
+        let ring = Region2 { outer: Loop2::circle(Vec2::ZERO, r), holes: vec![Loop2::circle(Vec2::ZERO, bore)] };
+        let tube = solidcraft_kernel::extrude(&Plane::new(Vec3::Z * 5., Vec3::X, Vec3::Y).unwrap(), &[ring], 0., 45.).unwrap().remove(0);
+        let drill = solidcraft_kernel::cylinder(Vec3::new(0.5715, -66., 20.), Vec3::Y, 10., 132.).unwrap();
+        let without = |lo: Vec3, hi: Vec3| boolean(&tube, &solidcraft_kernel::box_solid(lo, hi).unwrap(), cut).unwrap().unwrap();
+        let holed = boolean(&tube, &drill, cut).unwrap().unwrap();
+        let window = without(Vec3::new(-5., -60., 20.), Vec3::new(5., -40., 30.));
+        let notched = without(Vec3::new(-5., -60., 40.), Vec3::new(5., -40., 60.));
+        let on = |radius: f64| Plane::new(Vec3::new(0., -radius, 0.), Vec3::X, Vec3::Z).unwrap();
+        let rect = |x0: f64, x1: f64, y0: f64, y1: f64| Region2 {
+            outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
+            holes: vec![],
+        };
+        // The heights each cut takes of the line at `x` across the tube, if any.
+        let hole = |x: f64| {
+            let half = 100. - (x - 0.5715) * (x - 0.5715);
+            (half > 0.).then(|| (20. - half.sqrt(), 20. + half.sqrt()))
+        };
+        let square = |x: f64| (x.abs() < 5.).then_some((20., 30.));
+        let notch = |x: f64| (x.abs() < 5.).then_some((40., 60.));
+        // What a label on the wall of radius `on`, from `x0` to `x1` round it and `y0` to `y1` along
+        // it, takes between the radii `from` and `to`.
+        type Heights<'a> = &'a dyn Fn(f64) -> Option<(f64, f64)>;
+        let taken = |[x0, x1, y0, y1]: [f64; 4], on: f64, (from, to): (f64, f64), cut: Heights| {
+            let (rounds, turns) = (40, 20_000);
+            let (dr, dt) = ((to - from) / f64::from(rounds), (x1 - x0) / on / f64::from(turns));
+            let mut sum = 0.;
+            for i in 0..rounds {
+                let rho = from + (f64::from(i) + 0.5) * dr;
+                for j in 0..turns {
+                    let t = x0 / on + (f64::from(j) + 0.5) * dt;
+                    let gone = cut(rho * t.det_sin()).map_or(0., |(lo, hi)| (hi.min(y1) - lo.max(y0)).max(0.));
+                    sum += rho * (y1 - y0 - gone);
+                }
+            }
+            sum * dr * dt
+        };
+        // (the sum itself, where there is no cut: 360 of the wall, 1 deep)
+        assert!((taken([15., 35., 32., 50.], r, (r - 1., r), &|_| None) - 356.488_561_937).abs() < 1e-6);
+        let built = |body: &Body, outside: bool, label: [f64; 4], depth: f64, cut: Heights, case: &str| {
+            let [x0, x1, y0, y1] = label;
+            let wall = if outside { r } else { bore };
+            let result = emboss_cylinder(body, &on(wall), &[rect(x0, x1, y0, y1)], depth).unwrap_or_else(|e| panic!("{case}, {depth}: {e}"));
+            assert!(result.validity().is_empty(), "{case}, {depth}: {:?}", result.validity());
+            let radii = if outside { ((r + depth).max(bore), r) } else { (bore, (bore - depth).min(r)) };
+            let (want, change) = (taken(label, wall, radii, cut), volume(body) - volume(&result));
+            assert!((change - want).abs() < 2e-5 * want, "{case}, {depth}: took {change}, not {want}");
+        };
+        let cuts: [(&Body, Heights, &str); 3] = [(&holed, &hole, "a hole"), (&window, &square, "a window"), (&notched, &notch, "a notch")];
+        for (body, cut, case) in cuts {
+            for (label, place) in [
+                ([0., 20., 25., 45.], "across its edge"),
+                ([0., 20., 25., 50.], "across its edge to the top"),
+                ([-20., 3., 5., 45.], "across its edge from the bottom"),
+                ([-15., 15., 7., 47.], "round it"),
+                ([-15., 15., 5., 50.], "round it from end to end"),
+            ] {
+                // Into the wall, and through it, which is 5.011 thick.
+                for depth in [-1., -20.] {
+                    built(body, true, label, depth, cut, &format!("{case}, {place}"));
+                }
+            }
+            built(body, false, [0., 20., 25., 50.], -1., cut, &format!("{case}, from the bore"));
+        }
+        // A vent through one side of a sleeve made of two cylinders: the cut moves the wall's seam to
+        // the vent's own rim, 3.7 beside its middle and up from there, and a label across it crosses both.
+        let pipe = |radius: f64, z: f64, h: f64| solidcraft_kernel::cylinder(Vec3::Z * z, Vec3::Z, radius, h).unwrap();
+        let sleeve = boolean(&pipe(30., 0., 64.), &pipe(26., -1., 66.), cut).unwrap().unwrap();
+        let sleeve = solidcraft_kernel::transform(&sleeve, Vec3::ZERO, Vec3::ZERO, Vec3::Z, -118_f64.to_radians()).unwrap();
+        let vent = solidcraft_kernel::cylinder(Vec3::Z * 33.5, -Vec3::Y, 4., 35.).unwrap();
+        let vented = boolean(&sleeve, &vent, cut).unwrap().unwrap();
+        let round_vent = |x: f64| {
+            let half = 16. - x * x;
+            (half > 0.).then(|| (33.5 - half.sqrt(), 33.5 + half.sqrt()))
+        };
+        for label in [[2., 8., 30., 44.], [3., 6., 31., 42.], [-6., 6., 28., 46.], [-9., 3.9, 34., 50.]] {
+            for (depth, inner) in [(-1., 29.), (-8., 26.)] {
+                let [x0, x1, y0, y1] = label;
+                let result = emboss_cylinder(&vented, &on(30.), &[rect(x0, x1, y0, y1)], depth).unwrap_or_else(|e| panic!("{label:?}, {depth}: {e}"));
+                assert!(result.validity().is_empty(), "{label:?}, {depth}: {:?}", result.validity());
+                let (want, change) = (taken(label, 30., (inner, 30.), &round_vent), volume(&vented) - volume(&result));
+                assert!((change - want).abs() < 2e-5 * want, "{label:?}, {depth}: took {change}, not {want}");
+            }
+        }
+        // Beside the hole in the corner of the box round its rim, clear of the rim itself (12.3
+        // from the hole's middle): a label as on any wall, so it may not go through.
+        let near = [9.5, 28.5, 28.5, 40.];
+        built(&holed, true, near, -1., &|_| None, "near the hole");
+        let sketch = on(r);
+        let refused = |body: &Body, [x0, x1, y0, y1]: [f64; 4], depth: f64| {
+            emboss_cylinder(body, &sketch, &[rect(x0, x1, y0, y1)], depth)
+                .map_or_else(|e| e.to_string(), |b| format!("took {}", volume(body) - volume(&b)))
+        };
+        let e = refused(&holed, near, -6.);
+        assert!(e.contains("the sunk profile breaks through another face of the body"), "{e}");
+        // It may leave a thin wall (0.111), but not one the hole's side has come through: that runs
+        // nearer to the label the deeper it is, 10.2 from the hole's middle on the wall, 9.6 at the floor.
+        built(&holed, true, near, -4.9, &|_| None, "near the hole");
+        let nearer = [8., 27., 27., 40.];
+        built(&holed, true, nearer, -1., &|_| None, "nearer to the hole");
+        let e = refused(&holed, nearer, -4.9);
+        assert!(e.contains("the sunk profile breaks through another face of the body"), "{e}");
+        // A wall of half a turn that planes carry on, with a hole 2 in radius in its middle: a label
+        // on the wall, clear of the hole or over it, takes what is there. One that runs on to the
+        // plane is refused, as any is where the wall has a cut in it.
+        let drill = solidcraft_kernel::cylinder(Vec3::new(-20., 0., 10.), Vec3::X, 2., 15.).unwrap();
+        let slot = boolean(&round_ended(15.), &drill, cut).unwrap().unwrap();
+        let round = |x: f64| (x.abs() < 2.).then(|| (-(4. - x * x).sqrt(), (4. - x * x).sqrt()));
+        let none = |_: f64| None;
+        for (label, cut) in [([1.9, 9., 1.9, 5.], &none as Heights), ([-1., 9., -3., 3.], &round), ([-9., 9., -3., 3.], &round)] {
+            let [x0, x1, y0, y1] = label;
+            let result = emboss_cylinder(&slot, &on_round_end(), &[rect(x0, x1, y0, y1)], -0.5).unwrap_or_else(|e| panic!("{label:?}: {e}"));
+            assert!(result.validity().is_empty(), "{label:?}");
+            let (want, change) = (taken(label, 10., (9.5, 10.), cut), volume(&slot) - volume(&result));
+            assert!((change - want).abs() < 2e-5 * want, "{label:?}: took {change}, not {want}");
+        }
+        for [x0, x1, y0, y1] in [[12., 20., -3., 3.], [-1., 20., -3., 3.], [1.9, 20., 1.9, 5.], [-1., 5. * std::f64::consts::PI, -3., 3.]] {
+            for depth in [-0.5, 0.5] {
+                let e = emboss_cylinder(&slot, &on_round_end(), &[rect(x0, x1, y0, y1)], depth).map(|_| ()).unwrap_err().to_string();
+                assert!(
+                    e.contains("profile crosses an edge of the cylindrical face") || (x0 < 0. && e.contains(REACHES_CURVED_CUT)),
+                    "{x0} to {x1}, {depth}: {e}"
+                );
+            }
+        }
+        let e = refused(&holed, [-2., 2., 18., 22.], -1.);
+        assert!(e.contains("sketch must be tangent to one cylindrical wall"), "in the hole: {e}");
+        let e = refused(&holed, [0., 20., 25., 45.], 1.);
+        assert!(e.contains(REACHES_CURVED_CUT), "raised: {e}");
+        // Past the end through the notch, where no edge of the wall is met: refused like one beside
+        // it, as one rectangle and with its sides split at a height in the notch. So is one round
+        // the whole notch.
+        for (label, place) in [([-2., 2., 35., 55.], "in the notch"), ([-15., 15., 35., 55.], "round it"), ([15., 30., 35., 55.], "beside it")] {
+            let e = refused(&notched, label, -1.);
+            assert!(e.contains(CROSSES_AN_EDGE), "past the end, {place}: {e}");
+            let [x0, x1, y0, y1] = label;
+            let corners = [(x0, y0), (x1, y0), (x1, 45.), (x1, y1), (x0, y1), (x0, 45.)].map(|(x, y)| Vec2::new(x, y));
+            let split = Region2 { outer: Loop2::polygon(&corners), holes: vec![] };
+            let e = emboss_cylinder(&notched, &sketch, std::slice::from_ref(&split), -1.).map(|_| ()).unwrap_err().to_string();
+            assert!(e.contains(CROSSES_AN_EDGE), "past the end with split sides, {place}: {e}");
+        }
+        // Up to the end, with the same split sides, it takes what is under the notch.
+        let corners = [(-2., 35.), (2., 35.), (2., 45.), (2., 50.), (-2., 50.), (-2., 45.)].map(|(x, y)| Vec2::new(x, y));
+        let split = Region2 { outer: Loop2::polygon(&corners), holes: vec![] };
+        let result = emboss_cylinder(&notched, &sketch, &[split], -1.).unwrap();
+        let (want, change) = (taken([-2., 2., 35., 50.], r, (r - 1., r), &notch), volume(&notched) - volume(&result));
+        assert!((change - want).abs() < 2e-5 * want, "to the end with split sides: took {change}, not {want}");
+        // A boss on the wall: sunk over its foot, the label would hollow it out from below.
+        let peg = solidcraft_kernel::cylinder(Vec3::new(0., -48., 20.), Vec3::new(0., -1., 0.), 6., 20.).unwrap();
+        let bossed = boolean(&tube, &peg, solidcraft_kernel::BoolOp::Union).unwrap().unwrap();
+        for label in [[0., 20., 22., 45.], [-15., 15., 8., 45.]] {
+            let e = refused(&bossed, label, -1.);
+            assert!(e.contains(UNDER_A_BOSS), "{label:?}: {e}");
+        }
+        // Two labels, one over the hole and one beside it, and one with a hole of its own round the
+        // cut: each takes its own part.
+        let (over, beside) = ([0., 20., 25., 45.], [30., 40., 10., 20.]);
+        let two = [rect(0., 20., 25., 45.), rect(30., 40., 10., 20.)];
+        let result = emboss_cylinder(&holed, &sketch, &two, -1.).unwrap();
+        let want = taken(over, r, (r - 1., r), &hole) + taken(beside, r, (r - 1., r), &|_| None);
+        assert!((volume(&holed) - volume(&result) - want).abs() < 2e-5 * want, "two labels");
+        let framed = Region2 { outer: rect(-20., 20., 6., 45.).outer, holes: vec![rect(-5., 5., 15., 25.).outer] };
+        let result = emboss_cylinder(&holed, &sketch, &[framed], -1.).unwrap();
+        // (the label's own hole lies in the drilled one)
+        let want = taken([-20., 20., 6., 45.], r, (r - 1., r), &hole);
+        assert!((volume(&holed) - volume(&result) - want).abs() < 2e-5 * want, "a label with a hole");
+        // A label whose first side runs along the window's upper edge: the point that names the wall
+        // is not on that edge, where the window's own face would do as well.
+        for (x0, x1) in [(-4., 4.), (-4., 20.), (-20., 20.)] {
+            let label = rect(x0, x1, 30., 45.);
+            let (_, at) = infer_cylinder_emboss(&window, &sketch, std::slice::from_ref(&label), -1.).unwrap().unwrap();
+            assert!((at.z - 30.).abs() > 0.009 || at.x.abs() > 5.009, "{x0} to {x1}: {at:?}");
+            let result = emboss_cylinder_at(&window, at, &sketch, std::slice::from_ref(&label), -1.).unwrap();
+            let want = taken([x0, x1, 30., 45.], r, (r - 1., r), &|_| None);
+            assert!((volume(&window) - volume(&result) - want).abs() < 2e-5 * want, "{x0} to {x1}, above the window");
+        }
+        // With no face picked, the point that names the wall is on the wall, not in the hole, though
+        // the middle of the label's first edge is in it.
+        let label = rect(-14., 20., 20., 45.);
+        let (_, at) = infer_cylinder_emboss(&holed, &sketch, std::slice::from_ref(&label), -1.).unwrap().unwrap();
+        assert!(((at.x - 0.5715) * (at.x - 0.5715) + (at.z - 20.) * (at.z - 20.)).sqrt() > 10.1, "{at:?}");
+        let result = emboss_cylinder_at(&holed, at, &sketch, std::slice::from_ref(&label), -1.).unwrap();
+        let want = taken([-14., 20., 20., 45.], r, (r - 1., r), &hole);
+        assert!((volume(&holed) - volume(&result) - want).abs() < 2e-5 * want, "no face picked");
+        // So it is where the cut, a window wider than the label, leaves only a strip of the wall
+        // under it, 1 or 0.05 high, from the end to the window.
+        for strip in [1., 0.05] {
+            let windowed = without(Vec3::new(-10., -60., 5. + strip), Vec3::new(10., -40., 30.));
+            let label = rect(-4., 4., 5., 25.);
+            let (_, at) = infer_cylinder_emboss(&windowed, &sketch, std::slice::from_ref(&label), -1.).unwrap().unwrap();
+            assert!(at.z > 5. && at.z < 5. + strip, "{strip}: {at:?}");
+            let result = emboss_cylinder_at(&windowed, at, &sketch, std::slice::from_ref(&label), -1.).unwrap();
+            let want = taken([-4., 4., 5., 25.], r, (r - 1., r), &|_| Some((5. + strip, 30.)));
+            let change = volume(&windowed) - volume(&result);
+            assert!((change - want).abs() < 2e-5 * want + 1e-7, "a strip of {strip}: took {change}, not {want}");
+        }
+        // A disc whose middle and whose drawn start both lie in the window still finds the wall its
+        // top runs over: it takes the part of it over the window, a segment 2 high of a radius of 4.
+        let windowed = without(Vec3::new(-10., -60., 20.), Vec3::new(10., -40., 30.));
+        let disc = Region2 { outer: Loop2::circle(Vec2::new(0., 28.), 4.), holes: vec![] };
+        let result = emboss_cylinder(&windowed, &sketch, &[disc], -1.).unwrap();
+        let segment = 16. * std::f64::consts::FRAC_PI_3 - 2. * 12_f64.sqrt();
+        let (want, change) = (segment * (r - 0.5) / r, volume(&windowed) - volume(&result));
+        assert!((change - want).abs() < 2e-5 * want, "a disc over the window's edge: took {change}, not {want}");
+        // A label wholly in a pocket 2.26 deep lies on no wall, however deep it goes, though its top
+        // runs along the pocket's own edge and another label lies on the wall.
+        let pocket = without(Vec3::new(-5., -60., 20.), Vec3::new(5., -49., 30.));
+        for depth in [-0.5, -3.] {
+            let labels = [rect(15., 30., 32., 45.), rect(-2., 2., 22., 30.)];
+            let e = emboss_cylinder(&pocket, &sketch, &labels, depth).map(|_| ()).unwrap_err().to_string();
+            assert!(e.contains(NOT_ON_FACE), "in a pocket, {depth}: {e}");
+        }
+        // So does one in a pocket whose floor lies only 0.005 or 0.02 under the wall, while one that
+        // is partly on the wall runs over that pocket and takes its floor with it.
+        for deep in [0.005, 0.02] {
+            let shallow = without(Vec3::new(-1., -60., 20.), Vec3::new(1., deep - r, 30.));
+            let beside = rect(15., 30., 32., 45.);
+            let e = emboss_cylinder(&shallow, &sketch, &[beside.clone(), rect(-0.1, 0.1, 22., 30.)], -0.5).map(|_| ()).unwrap_err().to_string();
+            assert!(e.contains(NOT_ON_FACE), "in a pocket {deep} deep: {e}");
+            let result = emboss_cylinder(&shallow, &sketch, &[beside, rect(-0.1, 0.1, 22., 31.)], -0.5).unwrap();
+            let whole = taken([15., 30., 32., 45.], r, (r - 0.5, r), &|_| None) + taken([-0.1, 0.1, 22., 31.], r, (r - 0.5, r), &|_| None);
+            let change = volume(&shallow) - volume(&result);
+            // the pocket had taken at most 0.02 of the 0.2 by 8 under its rim
+            assert!(change < whole && change > whole - 0.2 * 8. * 0.021, "over a pocket {deep} deep: {change} of {whole}");
+        }
     }
 
     /// A wall face of any body is wrapped, bounded by that face (#12029): a half tube, the

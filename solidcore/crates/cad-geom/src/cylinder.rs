@@ -305,6 +305,20 @@ pub fn stacks_at_one_height(
             .is_some_and(|&first| centres.iter().any(|&c| (lost(c) - lost(first)).abs() > tol))
 }
 
+/// The turn about a wall's axis that brings the middle of `angles`, the wall's first and last, to
+/// the middle of `sides`, two places round the wall given as lengths along it at `radius`.
+#[must_use]
+pub fn turn_to_middle([from, to]: [f64; 2], radius: f64, [first, last]: [f64; 2]) -> f64 {
+    0.5 * (from + to) / radius - 0.5 * (first + last)
+}
+
+/// The ends of two strokes that cross in `p`, one round the wall and one along it, each reaching
+/// `arm` to both sides.
+#[must_use]
+pub fn cross_at([x, y]: [f64; 2], arm: f64) -> [[[f64; 2]; 2]; 2] {
+    [[[x - arm, y], [x + arm, y]], [[x, y - arm], [x, y + arm]]]
+}
+
 /// How deep a prism through a wall's ring (outer radius `r`, inner radius `r_in`) reaches each side
 /// of the region's tangent plane, so it covers the ring under a region `w` wide at its widest (see
 /// [`region_half_width`]), for an emboss `reach` deep (its depth and overlap) and overlapping the
@@ -1046,6 +1060,20 @@ mod tests {
         assert!(!stacks([0.0, 1.0], &apart));
         // x is turned a quarter: now it is x that is lost.
         assert!(stacks_at_one_height([0.0, 0.0], [0.0, 1.0], &level, 1e-6));
+    }
+
+    #[test]
+    fn a_wall_is_turned_to_the_middle_of_what_lies_on_it() {
+        // From 20 to 40 round a wall of radius 10 is from 2 to 4 radians; its own middle is at 0.5.
+        assert!((turn_to_middle([20.0, 40.0], 10.0, [0.0, 1.0]) - 2.5).abs() < 1e-15);
+        assert!((turn_to_middle([-5.0, 5.0], 10.0, [-1.0, 3.0]) + 1.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn the_strokes_of_a_cross_meet_in_its_middle() {
+        let [round, along] = cross_at([3.0, -2.0], 0.5);
+        assert_eq!(round, [[2.5, -2.0], [3.5, -2.0]]);
+        assert_eq!(along, [[3.0, -2.5], [3.0, -1.5]]);
     }
 
     #[test]

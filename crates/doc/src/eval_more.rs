@@ -153,10 +153,26 @@ fn emboss_on_face(
     let (face, point) = on;
     match solidcraft_feature_plastic::emboss::cylinder_emboss_anchor(&mb.body, face, point) {
         Ok(at) if solidcraft_feature_plastic::emboss::infer_cylinder_emboss(&mb.body, plane, regions, signed)?.is_some() => {
-            let result = solidcraft_feature_plastic::emboss::emboss_cylinder_at(&mb.body, at, plane, regions, signed)?;
-            Ok(Traced::step(result, &[&mb.traced()]))
+            emboss_wrapped(mb, at, plane, regions, signed)
         }
         _ => emboss_projected(mb, on, plane, regions, signed, place, warning),
+    }
+}
+
+/// [`emboss_on_face`] for a cylindrical wall the profiles are wrapped round, picked at `at`. What a
+/// sunk profile takes from a wall with a cut in it is cut here, so the body's other faces keep their
+/// names.
+fn emboss_wrapped(mb: &ModelBody, at: Vec3, plane: &Plane, regions: &[Region2], signed: f64) -> Result<Traced> {
+    use solidcraft_feature_plastic::emboss::{CylinderEmboss, emboss_cylinder_parts_at};
+    match emboss_cylinder_parts_at(&mb.body, at, plane, regions, signed)? {
+        CylinderEmboss::Body(result) => Ok(Traced::step(result, &[&mb.traced()])),
+        CylinderEmboss::Cavities(cavities) => {
+            let (cut, _) = apply_emboss_pieces(mb.traced(), cavities, signed, None)?;
+            if !cut.body.validity().is_empty() {
+                return Err(kernel::KernelError::Failed("cylinder emboss: the embossed body is not a closed manifold".into()).into());
+            }
+            Ok(cut)
+        }
     }
 }
 
@@ -306,8 +322,7 @@ pub(super) fn emboss_copy(seed: &EmbossSeed, mb: &ModelBody, m: &crate::Mat, at:
     if seed.wrapped
         && let Some((_, on_wall)) = solidcraft_feature_plastic::emboss::infer_cylinder_emboss(&mb.body, &plane, &regions, signed)?
     {
-        let result = solidcraft_feature_plastic::emboss::emboss_cylinder_at(&mb.body, on_wall, &plane, &regions, signed)?;
-        return Ok(Traced::step(result, &[&mb.traced()]));
+        return emboss_wrapped(mb, on_wall, &plane, &regions, signed);
     }
     // The face the copy lands on, by exact distance, as the Emboss command finds the face of a
     // picked point (#23361).
