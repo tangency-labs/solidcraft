@@ -879,3 +879,45 @@ fn a_loft_whose_walls_fold_says_so_with_smooth_ends_too() {
         assert!(said.contains("the loft's walls fold") && !said.contains("loft: loft"), "{ends:?}: {said}");
     }
 }
+
+/// A loft with a g1 end is made with the old spacing, too, where the new one's wall passes through
+/// itself and the old one's doesn't (#46680): it isn't made again between its sections, which
+/// would give 17133.5 mm³. The circles lie on one axis, so the old spacing's wall is one cubic turned round
+/// it, in the radius and in the height. Both are fixed by the circles, by the radius standing still at
+/// the g1 end, and by two numbers read from the wall: where along the cubic the middle circle
+/// comes, and how fast the height starts. The volume is ∫ π r² dz along it, by Simpson's rule.
+#[test]
+fn a_loft_with_a_smooth_end_is_made_with_the_old_spacing_where_only_that_one_is_sound() {
+    let mut s = crate::session();
+    let circles = [(0.0, 30.0), (10.0, 5.0), (30.0, 10.0)];
+    for (i, (z, radius)) in circles.iter().enumerate() {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": format!("C{i}")}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let sections: Vec<Value> = (0..3).map(|i| json!({"sketch": format!("C{i}")})).collect();
+    run(&mut s, "solid.loft", json!({"sections": sections, "continuity": ["g1", "g0"], "body_name": "Loft"}));
+    let check = solidcraft_kernel::validity(&s.world_state().unwrap().body("Loft").unwrap().body);
+    assert!(check.ok(), "{check:?}");
+
+    let (middle, start) = (0.596_414_482_06, 45.146_160_674_5);
+    let [low, mid, high] = circles;
+    // A cubic's four control values: its ends, its derivative at the start, its value at `middle`.
+    let cubic = |a: f64, slope: f64, m: f64, b: f64| {
+        let (t, u) = (middle, 1.0 - middle);
+        let second = a + slope / 3.0;
+        [a, second, (m - a * u * u * u - 3.0 * second * t * u * u - b * t * t * t) / (3.0 * t * t * u), b]
+    };
+    let (r, z) = (cubic(low.1, 0.0, mid.1, high.1), cubic(low.0, start, mid.0, high.0));
+    let slice = |t: f64| {
+        let u = 1.0 - t;
+        let radius = r[0] * u * u * u + 3.0 * r[1] * t * u * u + 3.0 * r[2] * t * t * u + r[3] * t * t * t;
+        let rise = 3.0 * ((z[1] - z[0]) * u * u + 2.0 * (z[2] - z[1]) * t * u + (z[3] - z[2]) * t * t);
+        assert!(radius > 1.0 && rise > 7.0, "the old spacing's wall is sound: {radius}, {rise}");
+        std::f64::consts::PI * radius * radius * rise
+    };
+    let steps = 1000;
+    let at = |i: f64| slice(i / f64::from(steps));
+    let volume: f64 = (0..steps).map(f64::from).map(|i| (at(i) + 4.0 * at(i + 0.5) + at(i + 1.0)) / f64::from(6 * steps)).sum();
+    close(size(&mut s, "Loft"), volume, "the old spacing's");
+}

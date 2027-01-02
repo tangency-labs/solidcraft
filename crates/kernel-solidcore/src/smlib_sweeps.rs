@@ -4179,15 +4179,17 @@ mod imp {
         options: solidcore_ops::sweep::LoftOptions,
     ) -> std::result::Result<Body, LoftFailed> {
         if ends != [solidcore_ops::sweep::LoftEnd::Free; 2] {
-            let made =
-                crate::watch::under_stop(|| solidcore_ops::sweep::loft_with_ends(curves, true, ends, options.homogeneous_spacing)).map_err(|e| {
-                    let cross = solidcore_ops::sweep::is_walls_cross(&e);
-                    let said = match e {
-                        solidcore_ops::Error::Argument => KernelError::Invalid("loft: a section or an end refused".into()),
-                        e => crate::loft_shape::ends_refused(e, ends, first != 0),
-                    };
-                    LoftFailed::of(cross, said)
-                })?;
+            let made = crate::watch::under_stop(|| {
+                solidcore_ops::sweep::loft_with_ends_with(curves, true, ends, options.homogeneous_spacing, options.walls)
+            })
+            .map_err(|e| {
+                let cross = solidcore_ops::sweep::is_walls_cross(&e);
+                let said = match e {
+                    solidcore_ops::Error::Argument => KernelError::Invalid("loft: a section or an end refused".into()),
+                    e => crate::loft_shape::ends_refused(e, ends, first != 0),
+                };
+                LoftFailed::of(cross, said)
+            })?;
             let (record, _) = made.to_record().map_err(|e| KernelError::Failed(format!("loft: {e}")))?;
             return Ok(loft_roles(body_from_record(&record, "loft")?, sections, first)?);
         }

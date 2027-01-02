@@ -67,6 +67,29 @@ fn a_loft_older_versions_folded_between_circles_opens_as_saved_and_rebuilds_righ
     }
 }
 
+/// A design `fixture` of one Loft, saved by 0.80.0 with the volume `saved`: it opens with that body
+/// and keeps it, with a note, and Undo makes it again with the volume `want`, between its sections.
+fn opens_as_saved_and_rebuilds(fixture: &str, saved: f64, want: f64) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let size = |s: &mut Session| {
+        let body = run(s, "inspect.measure", json!({}))["bodies"][0].clone();
+        (body["volume_mm3"].as_f64().unwrap(), body["bbox"]["min"][2].as_f64().unwrap())
+    };
+    let (volume, _) = size(&mut s);
+    assert!((volume - saved).abs() < 1e-3, "shown as saved: {volume}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Loft came out differently"), "{said}");
+    let (volume, _) = size(&mut s);
+    assert!((volume - saved).abs() < 1e-3, "kept as saved: {volume}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let (volume, lowest) = size(&mut s);
+    assert!((volume - want).abs() < 1e-3, "rebuilt: {volume} against {want}");
+    assert!(lowest.abs() < 1e-6, "the lowest point is at {lowest}");
+}
+
 /// #46555: `loft-three-close-squares-0.80.0.sc`, saved by SolidCraft 0.80.0, is a loft through squares
 /// 60, 6 and 20 mm wide at 0, 1 and 40 mm. Its wall ran 1.67 mm below the first and through its end face,
 /// and nothing said so. The design opens as saved; rebuilt, the body keeps between the first and the last.
@@ -91,24 +114,33 @@ fn a_loft_0_80_folded_between_three_squares_opens_as_saved_and_rebuilds_right() 
             want += (slab(j / 1000.0) + 4.0 * slab((j + 0.5) / 1000.0) + slab((j + 1.0) / 1000.0)) / 6000.0;
         }
     }
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-three-close-squares-0.80.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
-    let size = |s: &mut Session| {
-        let body = run(s, "inspect.measure", json!({}))["bodies"][0].clone();
-        (body["volume_mm3"].as_f64().unwrap(), body["bbox"]["min"][2].as_f64().unwrap())
-    };
-    let (volume, _) = size(&mut s);
-    assert!((volume - saved).abs() < 1e-3, "shown as saved: {volume}");
-    let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Loft came out differently"), "{said}");
-    let (volume, _) = size(&mut s);
-    assert!((volume - saved).abs() < 1e-3, "kept as saved: {volume}");
-    run(&mut s, "edit.undo", json!({}));
-    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    let (volume, lowest) = size(&mut s);
-    assert!((volume - want).abs() < 1e-3, "rebuilt: {volume} against {want}");
-    assert!(lowest.abs() < 1e-6, "the lowest point is at {lowest}");
+    opens_as_saved_and_rebuilds("loft-three-close-squares-0.80.0.sc", saved, want);
+}
+
+/// The same three squares, 60, 6 and 20 mm wide at 0, 1 and 40 mm, with the last end asked to lean
+/// 30 degrees outward (#46680). 0.80.0 saved a body that runs past the first sketch. Made again, each
+/// piece is a cubic by the derivatives at its ends, and only the last end's is another: without the
+/// angle it runs 10.5 mm outward and 39 mm up, 1.5 times the straight way's 7 mm outward, and that is
+/// turned by 30 degrees.
+#[test]
+fn a_loft_0_80_folded_with_an_angle_at_its_end_opens_as_saved_and_rebuilds_right() {
+    let (s, c) = cad_geom::det::sin_cos(30.0_f64.to_radians());
+    let mut want = 0.0;
+    // Of each piece: the height it rises, the half sides, and the end's derivative, outward and
+    // away from the middle square.
+    for (rise, middle, end, [out, up]) in [(1.0, 3.0, 30.0, [1.5 * 27.0, 1.0]), (39.0, 3.0, 10.0, [10.5 * c - 39.0 * s, 39.0 * c + 10.5 * s])] {
+        // `t` runs from the middle square to the end.
+        let slab = |t: f64| {
+            let u = 1.0 - t;
+            let half = middle + (end - middle) * t * t * (3.0 - 2.0 * t) - out * t * t * u;
+            4.0 * half * half * (rise * (6.0 * t * u + 2.4 * u * (1.0 - 3.0 * t)) - up * t * (2.0 - 3.0 * t))
+        };
+        for j in 0..1000 {
+            let j = f64::from(j);
+            want += (slab(j / 1000.0) + 4.0 * slab((j + 0.5) / 1000.0) + slab((j + 1.0) / 1000.0)) / 6000.0;
+        }
+    }
+    opens_as_saved_and_rebuilds("loft-three-close-squares-angle-0.80.0.sc", 2_129.209_986, want);
 }
 
 /// Rounded rectangles 94, 6, 6 and 5 wide on planes 3, 1 and 11 apart, each well to the side of the

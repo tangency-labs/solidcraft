@@ -350,7 +350,9 @@ impl RailedRows {
                 }
                 found.unwrap_or(false)
             }
-            Err(KernelError::Failed(why)) => why.contains(solidcore_ops::sweep::WALLS_CROSS),
+            Err(KernelError::Failed(why) | KernelError::Invalid(why)) => {
+                [solidcore_ops::sweep::WALLS_CROSS, solidcore_ops::sweep::WALLS_CROSS_AT_END].iter().any(|cross| why.contains(cross))
+            }
             Err(_) => false,
         };
         if !crossed {
