@@ -1387,6 +1387,76 @@ pub fn selection_group(app: &SolveApp, target: &Target) -> Option<Value> {
     (sel.len() > 1).then(|| json!({ "component": comp, "folder": folder, "items": sel }))
 }
 
+/// Move to Folder in the menu of a component placement, body, sketch or construction item: the groups of the folder it
+/// is listed in, in the Browser's order, each one level in from the group around it, and Move out of Folder where an
+/// item is in one. It acts on the items selected with the row. `None` where the folder has no group (#46219).
+pub(crate) fn move_to_group(app: &SolveApp, target: &Target) -> Option<Item> {
+    let (comp, folder, own) = match target {
+        Target::Occurrence { path } => {
+            let id = *path.last()?;
+            (app.session.doc.occurrences.iter().find(|o| o.id == id)?.parent, "components", id.to_string())
+        }
+        Target::Body { name } => (crate::open_meshing::session_world(&app.session).body(name)?.component, "bodies", name.clone()),
+        Target::Sketch { id } => (app.session.doc.feature(*id)?.component, "sketches", id.to_string()),
+        Target::Plane { id } => (app.session.doc.feature(*id)?.component, "construction", id.to_string()),
+        _ => return None,
+    };
+    let doc = &app.session.doc;
+    if !doc.browser_groups.iter().any(|g| g.component == comp && g.folder == folder) {
+        return None;
+    }
+    let items: Vec<String> = match target {
+        Target::Occurrence { path } => {
+            // Only its siblings: a group holds the placements of one component.
+            let mut ids: Vec<u64> = selected_occurrence_paths(app, path).iter().filter_map(|path| path.last().copied()).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids.retain(|id| doc.occurrences.iter().any(|o| o.id == *id && o.parent == comp));
+            displayed_placement_keys(doc, comp, &ids, &doc.ordered_entries(comp, folder, None))
+        }
+        Target::Body { name } => {
+            // A row of a further copy of the component has a name of its own; the folder lists the definition's.
+            let frames = doc.body_frames_with_source(&app.session.model.state());
+            let listed = |name: &str| frames.iter().find(|(world, ..)| world == name).map_or(name, |(_, source, ..)| source).to_owned();
+            let picked: Vec<&str> =
+                app.session.selection.iter().filter_map(|s| if let Sel::Body { name } = s { Some(name.as_str()) } else { None }).collect();
+            let keys: Vec<String> = if picked.contains(&name.as_str()) { picked.into_iter().map(listed).collect() } else { vec![listed(name)] };
+            entries(app, comp, folder).into_iter().map(|e| e.key).filter(|key| keys.contains(key)).collect()
+        }
+        _ => {
+            let all = entries(app, comp, folder);
+            let selected: Vec<String> = all.iter().filter(|e| e.selected).map(|e| e.key.clone()).collect();
+            if selected.contains(&own) { selected } else { all.into_iter().filter(|e| e.key == own).map(|e| e.key).collect() }
+        }
+    };
+    if items.is_empty() {
+        return None;
+    }
+    let to = |group: Option<ObjectId>| json!({ "component": comp, "folder": folder, "items": items, "group": group });
+    let groups_in = |holder: Option<ObjectId>, indent: usize| -> Vec<(ObjectId, usize)> {
+        let inside = doc.ordered_entries(comp, folder, holder).into_iter().rev();
+        inside.filter_map(|e| if let BrowserEntry::Group(id) = e { Some((id, indent)) } else { None }).collect()
+    };
+    let mut rows = Vec::new();
+    // The groups still to list, the next one last.
+    let mut left = groups_in(None, 0);
+    while let Some((id, indent)) = left.pop() {
+        let Some(group) = doc.browser_group(id) else { continue };
+        let already = items.iter().all(|key| group.has_item(key)).then(|| tr!("timeline.already_in_folder").to_string());
+        let mut row = Item::action("browser.move", &group.name, "folder").with(to(Some(id))).off_because(already);
+        row.indent = indent;
+        rows.push(row);
+        if indent < solidcraft_engine::doc::MAX_GROUP_NESTING {
+            left.extend(groups_in(Some(id), indent + 1));
+        }
+    }
+    if items.iter().any(|key| doc.group_of_item(comp, folder, key).is_some()) {
+        rows.push(Item::sep());
+        rows.push(Item::action("browser.move", tr!("timeline.move_out_of_folder"), "folder").with(to(None)));
+    }
+    Some(Item::submenu("ui.moveToGroup", tr!("timeline.move_to_group"), "folder", rows))
+}
+
 /// The group holding an item in a component's folder, then the groups holding that one, out to the
 /// folder.
 fn group_chain(app: &SolveApp, component: u64, folder: &str, key: &str) -> Vec<ObjectId> {
