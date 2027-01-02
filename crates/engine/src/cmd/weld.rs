@@ -220,6 +220,7 @@ fn create_one(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let bare = no_number(&settings);
+    let not_fillet = if settings.groove == "flare_v" { FLARE_NOT_FILLET } else { THROUGH_NOT_FILLET };
     let mut made = create_at_steps(s, settings, symbol, whole, replace, &fuse)?;
     let told = made["id"].as_u64().and_then(|id| s.weld_symbol_told(id)).map(|what| symbol_only(&what));
     let unknown = made["id"].as_u64().and_then(|id| s.weld_standard_unknown(id)).map(|name| standard_unknown(&name));
@@ -227,7 +228,7 @@ fn create_one(s: &mut Session, p: &Value) -> Result<Value> {
     let standard = made["id"].as_u64().map_or_else(Vec::new, |id| s.weld_standard_told(id));
     let told: Vec<String> = told.into_iter().chain(standard.iter().map(|what| of_standard(what))).collect();
     let told = told.into_iter().chain(bare.then(|| WIDTH_NOT_ON_SYMBOL.to_owned()));
-    for note in (flare && was_fillet).then(|| FLARE_NOT_FILLET.to_owned()).into_iter().chain(told) {
+    for note in (flare && was_fillet).then(|| not_fillet.to_owned()).into_iter().chain(told) {
         match made.get_mut("notes").and_then(Value::as_array_mut) {
             Some(notes) => notes.push(note.into()),
             None => made["notes"] = Value::Array(vec![note.into()]),
@@ -274,7 +275,11 @@ fn standard_unknown(name: &str) -> String {
 /// What the user is told of a fillet made as a flare weld ([`rods_as_flare`]).
 const FLARE_NOT_FILLET: &str = "two round bars side by side: made as a butt weld with a flare-V groove, not a fillet; the bars give its size, so a fillet's legs, throat, end shapes and blended toes do not apply";
 
-/// A weld picked on two round bars side by side as the flare-V it is made as
+/// What the user is told of a fillet picked on the rounded edges of two plates, made as the weld through the gap between them
+/// ([`rods_as_flare`]).
+const THROUGH_NOT_FILLET: &str = "two plates with rounded edges: made as a butt weld through the gap between them, not a fillet; the plates give its size, so a fillet's legs, throat, end shapes and blended toes do not apply";
+
+/// A weld picked on two round bars side by side as the flare-V it is made as, or on two plates' rounded edges as the butt weld between them
 /// ([`solidcraft_doc::weld_build::rods_as_flare`]); whether it was changed.
 fn rods_as_flare(s: &Session, settings: &mut WeldSettings) -> bool {
     let Ok(state) = s.world_state() else { return false };

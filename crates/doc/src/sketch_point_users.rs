@@ -266,7 +266,8 @@ mod tests {
              FeatureKind.SheetContour.rule FeatureKind.SheetFlange.bend_relief_shape FeatureKind.SheetFlange.corner_relief_shape \
              FeatureKind.SheetFlange.height_from FeatureKind.SheetFlange.position FeatureKind.SheetFold.position \
              FeatureKind.SheetJog.measure FeatureKind.SheetJog.position FeatureKind.SheetPerforate.cut \
-             FeatureKind.SheetPerforate.pattern FeatureKind.Patch.spatial_loops",
+             FeatureKind.SheetPerforate.pattern FeatureKind.Patch.spatial_loops \
+             FeatureKind.Patch.facets",
         ),
     ];
 

@@ -353,6 +353,19 @@ lie from a curved face (0.001 mm to 1000 mm, the same for every body), and **Cur
 **Compact** uses only as many triangles as the tolerance needs. That makes a smaller file, with long,
 thin triangles. SolidCraft keeps the choices for the next time.
 
+**Threads in the file.** Threads you leave cosmetic keep a design light, but a cosmetic thread
+prints as a plain cylinder. For a design that has cosmetic threads or cosmetic tapped holes, this
+dialog, Send to Slicer and Send to App have a **Threads** row: **As in the design**, or **Modeled in
+the file**, which cuts them in the exported copy only and leaves the design as it is. **Clearance**
+then moves each thread away from its material by that much per side, so that a printed bolt turns in
+a printed nut; what fits depends on your printer and filament, so print a small test first. A taper
+pipe thread, a thread too shallow for the clearance and a tapped hole are cut at their own size. The
+message after the export is about all the threads of the design, also those on bodies you left out
+of the file, and names each one that went in otherwise than you asked. Both choices are
+kept for the next file. Scripts and agents give the same choice as `model_threads` (`"all"`, or a
+list of feature names) and `thread_clearance` (mm per side) to `file.export`, `file.save_mesh`,
+`file.send_to_slicer`, `file.send_to_app` and `file.open_in_easyprint`.
+
 If a body cannot be meshed, STL, OBJ and 3MF exports still write the other bodies. The toast
 names each body that was left out and stays until you dismiss it, and the command's reply lists
 them in `skipped`, with the reason for each in `warnings`. If no body can be meshed, the export

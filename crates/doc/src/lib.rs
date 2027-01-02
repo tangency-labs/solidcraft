@@ -175,7 +175,7 @@ pub use profile_refs::crossing_loop_notes;
 pub use profile_refs::profile_fallback_notes;
 pub use profile_refs::profile_selection_indices;
 pub use profile_refs::profile_selection_indices_lenient;
-pub use profile_refs::{capture_patch_loops, patch_loop_mostly_new, patch_loops};
+pub use profile_refs::{capture_patch_loops, patch_facets, patch_loop_mostly_new, patch_loops, same_patch_picks};
 pub use profile_refs::{capture_profile_selection, keep_outlines_beside, picked_holes, picked_sides};
 pub use profile_refs::{default_profile_selection, material_profiles};
 pub use saved_radii::SavedRadii;
@@ -473,7 +473,7 @@ pub use eval::{SpoiledImports, with_spoiled_imports};
 pub use eval::{ThreadStartAsk, thread_start_in};
 pub use eval::{cable_centreline_now, installation_now, part_frame, solved_shape};
 #[doc(hidden)]
-pub use eval::{cable_part_frame_salt, edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
+pub use eval::{cable_part_frame_salt, edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt, tapped_wall_probe_salt};
 pub use eval::{copy_turn_line, move_turn_point, turn_edge_body};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, records_kept_piece};
 pub use eval::{patch_picks_kept, picks_to_keep, surface_edge_picks};

@@ -205,6 +205,7 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
             profiles_3d: Vec::new(),
             loops_3d: Vec::new(),
             spatial_loops: Vec::new(),
+            facets: Vec::new(),
             body: body.map(BodyName),
             edges: edges.into_iter().map(Position).collect(),
             crown,
@@ -233,6 +234,7 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
             // Named by `add_feature`, as the profiles are.
             loops_3d: Vec::new(),
             spatial_loops,
+            facets: Vec::new(),
             body: None,
             edges: Vec::new(),
             crown,
