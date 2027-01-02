@@ -1,5 +1,5 @@
 //! An assistant's text as the panel shows it: Markdown (paragraphs, headings, lists, quotes,
-//! fenced code, rules, and bold, italic, code and link spans), parsed by [`super::markdown`].
+//! fenced code, rules, and bold, italic, code, link and picture spans), parsed by [`super::markdown`].
 //!
 //! Parsing and laying out a long reply every frame would show in the frame time while it streams,
 //! so the parsed blocks are kept per conversation item and parsed again only when its text
@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use super::entity_links::{EntityIndex, EntityRef};
 use super::markdown::{self, Block, Span};
+use super::pictures::{AnswerPictures, Found};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, Margin, RichText, Stroke, vec2};
 
@@ -22,6 +23,8 @@ use solidcraft_theme::Tokens;
 pub(super) struct LinkInteraction {
     pub hovered: Option<EntityRef>,
     pub clicked: Option<EntityRef>,
+    /// The picture clicked, by its place in [`AnswerPictures`].
+    pub picture: Option<usize>,
     pub focused: bool,
 }
 
@@ -33,8 +36,19 @@ impl LinkInteraction {
         if self.clicked.is_none() {
             self.clicked = other.clicked;
         }
+        self.picture = self.picture.or(other.picture);
         self.focused |= other.focused;
     }
+}
+
+/// The pictures drawn for `spans`: each path with its caption.
+fn images(spans: &[Span]) -> impl Iterator<Item = (&str, &str)> {
+    spans.iter().filter_map(|s| if let Span::Image { alt, path } = s { Some((path.as_str(), alt.as_str())) } else { None })
+}
+
+/// Whether `spans` are pictures without captions: they have no line of text above them.
+fn only_pictures(spans: &[Span]) -> bool {
+    !spans.is_empty() && spans.iter().all(|s| matches!(s, Span::Image { alt, .. } if alt.is_empty()))
 }
 
 #[derive(Clone, Debug)]
@@ -63,15 +77,20 @@ fn blocks(ctx: &egui::Context, slot: usize, src: &str) -> Arc<Vec<Block>> {
 }
 
 /// Whether rendering `src` with [`show_with_entities`] produces any keyboard Tab stop
-/// (fenced code Copy button or hyperlink) when screen-reader label focus is off.
-pub(super) fn has_tab_stop(ctx: &egui::Context, slot: usize, src: &str) -> bool {
-    let has_link = |spans: &[Span]| spans.iter().any(|s| matches!(s, Span::Link { .. }));
+/// (fenced code Copy button, hyperlink, picture or its **Show picture**) when screen-reader label
+/// focus is off.
+pub(super) fn has_tab_stop(ctx: &egui::Context, slot: usize, src: &str, pictures: &AnswerPictures) -> bool {
+    let has_picture = |spans: &[Span]| images(spans).any(|(path, _)| pictures.clickable(slot as u64, path));
+    let has_link = |spans: &[Span]| spans.iter().any(|s| matches!(s, Span::Link { .. })) || has_picture(spans);
     blocks(ctx, slot, src).iter().any(|block| match block {
         Block::Code { .. } => true,
         Block::Paragraph(s) | Block::Quote(s) => has_link(s),
         Block::List { items, .. } => items.iter().any(|item| has_link(item)),
-        Block::Table { rows, .. } => rows.iter().any(|row| row.iter().any(|cell| has_link(cell))),
-        Block::Heading { .. } | Block::Pre(_) | Block::Rule => false,
+        Block::Table { header, rows, .. } => {
+            header.iter().any(|cell| has_picture(cell)) || rows.iter().any(|row| row.iter().any(|cell| has_link(cell)))
+        }
+        Block::Heading { spans, .. } => has_picture(spans),
+        Block::Pre(_) | Block::Rule => false,
     })
 }
 
@@ -164,6 +183,7 @@ fn job(
             Span::Link { label, .. } => {
                 append_slice(&mut j, &mut char_offset, label, TextFormat { color: t.accent, underline: Stroke::new(1.0, t.accent), ..plain });
             }
+            Span::Image { alt, .. } => append_slice(&mut j, &mut char_offset, alt, TextFormat { color: t.text_dim, ..plain }),
         }
     }
     (j, matches)
@@ -230,7 +250,9 @@ fn hit_at<'a>(pos: egui::Pos2, galley: &egui::Galley, matches: &'a [MatchedSpan]
     })
 }
 
-/// A paragraph's text, then its links as buttons (a laid-out text cannot be clicked in parts).
+/// A paragraph's text, then its links as buttons (a laid-out text cannot be clicked in parts) and
+/// its pictures.
+#[allow(clippy::too_many_arguments)]
 fn spans(
     ui: &mut egui::Ui,
     spans: &[Span],
@@ -239,8 +261,59 @@ fn spans(
     selected: bool,
     entities: Option<&EntityIndex>,
     hover_key: egui::Id,
+    pictures: (u64, &mut AnswerPictures),
 ) -> LinkInteraction {
-    spans_in(ui, spans, size, color, selected, true, entities, hover_key)
+    spans_in(ui, spans, size, color, selected, true, entities, hover_key, pictures)
+}
+
+/// The pictures of `spans` under their text, small ones where the text does not `wrap`.
+#[cfg(not(target_arch = "wasm32"))]
+fn show_pictures(ui: &mut egui::Ui, spans: &[Span], wrap: bool, (slot, pictures): (u64, &mut AnswerPictures)) -> LinkInteraction {
+    let mut out = LinkInteraction::default();
+    if images(spans).next().is_none() {
+        return out;
+    }
+    let t = Tokens::get();
+    let max = if wrap { super::panel::AGENT_PICTURE_MAX } else { super::panel::THUMB_MAX };
+    let plain = |path: &str| RichText::new(path).color(t.text_dim).size(t.font_small);
+    let mut more = Vec::new();
+    ui.horizontal_wrapped(|ui| {
+        for (path, alt) in images(spans) {
+            match pictures.file(slot, path, alt) {
+                Some((at, Some(Found::Picture(picture)))) => {
+                    if let Some(thumb) = super::panel::picture_thumb(ui, &format!("agent_chat:answer_picture:{slot}:{at}"), &picture, max) {
+                        out.focused |= thumb.has_focus();
+                        out.picture = out.picture.or(thumb.clicked().then_some(at));
+                    }
+                }
+                Some((at, Some(Found::Asks(real)))) => {
+                    ui.label(plain(&super::pictures::shown(&real)));
+                    let show = crate::ui_kit::button(ui, tr!("ui.agent_chat_show_picture"), crate::ui_kit::Button::Small);
+                    solidcraft_ui_registry::publish_handle(&format!("agent_chat:show_picture:{slot}:{at}"), show.rect.center());
+                    out.focused |= show.has_focus();
+                    if show.clicked() {
+                        pictures.show(real);
+                    }
+                }
+                Some((_, None)) => {
+                    ui.add(egui::Spinner::new().size(t.space_24));
+                }
+                None => more.push(path),
+            }
+        }
+        if !more.is_empty() {
+            ui.label(plain(&more.join("\n")));
+        }
+    });
+    if pictures.waiting() {
+        ui.request_repaint();
+    }
+    out
+}
+
+#[cfg(target_arch = "wasm32")]
+fn show_pictures(_: &mut egui::Ui, _: &[Span], _: bool, _: (u64, &mut AnswerPictures)) -> LinkInteraction {
+    LinkInteraction::default()
 }
 
 /// [`spans`]; `wrap` false keeps the text on one line however narrow the panel (a table cell: the
@@ -255,8 +328,12 @@ fn spans_in(
     wrap: bool,
     entities: Option<&EntityIndex>,
     hover_key: egui::Id,
+    pictures: (u64, &mut AnswerPictures),
 ) -> LinkInteraction {
     let t = Tokens::get();
+    if only_pictures(spans) {
+        return show_pictures(ui, spans, wrap, pictures);
+    }
     let prev_hovered = ui.data(|d| d.get_temp::<(usize, usize)>(hover_key));
     let (mut text, matches) = job(ui, spans, size, color, entities, prev_hovered);
     if !wrap {
@@ -341,6 +418,7 @@ fn spans_in(
             }
         });
     }
+    out.merge(show_pictures(ui, spans, wrap, pictures));
     out
 }
 
@@ -369,7 +447,15 @@ pub(super) fn plain_text(blocks: &[Block]) -> String {
 }
 
 /// Draw `src` as Markdown, optionally making recognized part/entity names interactive links.
-pub(super) fn show_with_entities(ui: &mut egui::Ui, slot: usize, src: &str, selected: bool, entities: Option<&EntityIndex>) -> LinkInteraction {
+pub(super) fn show_with_entities(
+    ui: &mut egui::Ui,
+    slot: usize,
+    src: &str,
+    selected: bool,
+    entities: Option<&EntityIndex>,
+    pictures: &mut AnswerPictures,
+) -> LinkInteraction {
+    let of = slot as u64;
     let t = Tokens::get();
     let size = t.font_button;
     let parsed = blocks(ui.ctx(), slot, src);
@@ -377,7 +463,16 @@ pub(super) fn show_with_entities(ui: &mut egui::Ui, slot: usize, src: &str, sele
     for (n, block) in parsed.iter().enumerate() {
         match block {
             Block::Paragraph(s) => {
-                out.merge(spans(ui, s, size, t.text, selected, entities, egui::Id::unique(("agent_chat_link_hover", slot, n, 0usize))));
+                out.merge(spans(
+                    ui,
+                    s,
+                    size,
+                    t.text,
+                    selected,
+                    entities,
+                    egui::Id::unique(("agent_chat_link_hover", slot, n, 0usize)),
+                    (of, &mut *pictures),
+                ));
             }
             Block::Heading { level, spans: s } => {
                 let size = match level {
@@ -386,7 +481,10 @@ pub(super) fn show_with_entities(ui: &mut egui::Ui, slot: usize, src: &str, sele
                     _ => t.font_heading,
                 };
                 ui.add_space(4.0);
-                selectable(ui, egui::Label::new(RichText::new(markdown::plain(s)).size(size).semibold().color(t.text)).wrap(), selected);
+                if !only_pictures(s) {
+                    selectable(ui, egui::Label::new(RichText::new(markdown::plain(s)).size(size).semibold().color(t.text)).wrap(), selected);
+                }
+                out.merge(show_pictures(ui, s, true, (of, &mut *pictures)));
             }
             Block::Code { lang, text } => {
                 let bar_h = ui.spacing().interact_size.y.max(t.font_small + 8.0);
@@ -434,7 +532,16 @@ pub(super) fn show_with_entities(ui: &mut egui::Ui, slot: usize, src: &str, sele
                         let mark = if *ordered { format!("{}.", start.saturating_add(i as u64)) } else { "•".to_string() };
                         ui.label(RichText::new(mark).size(size).color(t.text_dim));
                         let item_out = ui.vertical(|ui| {
-                            spans(ui, item, size, t.text, selected, entities, egui::Id::unique(("agent_chat_link_hover", slot, n, i)))
+                            spans(
+                                ui,
+                                item,
+                                size,
+                                t.text,
+                                selected,
+                                entities,
+                                egui::Id::unique(("agent_chat_link_hover", slot, n, i)),
+                                (of, &mut *pictures),
+                            )
                         });
                         out.merge(item_out.inner);
                     });
@@ -445,7 +552,16 @@ pub(super) fn show_with_entities(ui: &mut egui::Ui, slot: usize, src: &str, sele
                     let (bar, _) = ui.allocate_exact_size(vec2(3.0, 16.0), egui::Sense::hover());
                     ui.painter().rect_filled(bar, t.radius_sm / 4, t.border);
                     let quote_out = ui.vertical(|ui| {
-                        spans(ui, s, size, t.text_dim, selected, entities, egui::Id::unique(("agent_chat_link_hover", slot, n, 0usize)))
+                        spans(
+                            ui,
+                            s,
+                            size,
+                            t.text_dim,
+                            selected,
+                            entities,
+                            egui::Id::unique(("agent_chat_link_hover", slot, n, 0usize)),
+                            (of, &mut *pictures),
+                        )
                     });
                     out.merge(quote_out.inner);
                 });
@@ -454,8 +570,14 @@ pub(super) fn show_with_entities(ui: &mut egui::Ui, slot: usize, src: &str, sele
                 egui::ScrollArea::horizontal().id_salt(("agent_chat_table", slot, n)).show(ui, |ui| {
                     egui::Grid::new(("agent_chat_table_grid", slot, n)).striped(true).spacing(vec2(14.0, 4.0)).show(ui, |ui| {
                         for cell in header {
-                            let head = RichText::new(markdown::plain(cell)).size(size).semibold().color(t.text);
-                            selectable(ui, egui::Label::new(head).extend(), selected);
+                            let cell_out = ui.vertical(|ui| {
+                                if !only_pictures(cell) {
+                                    let head = RichText::new(markdown::plain(cell)).size(size).semibold().color(t.text);
+                                    selectable(ui, egui::Label::new(head).extend(), selected);
+                                }
+                                show_pictures(ui, cell, false, (of, &mut *pictures))
+                            });
+                            out.merge(cell_out.inner);
                         }
                         ui.end_row();
                         for (row_idx, row) in rows.iter().enumerate() {
@@ -471,6 +593,7 @@ pub(super) fn show_with_entities(ui: &mut egui::Ui, slot: usize, src: &str, sele
                                         false,
                                         entities,
                                         egui::Id::unique(("agent_chat_link_hover", slot, n, row_idx * 32 + col_idx + 1)),
+                                        (of, &mut *pictures),
                                     )
                                 });
                                 out.merge(cell_out.inner);

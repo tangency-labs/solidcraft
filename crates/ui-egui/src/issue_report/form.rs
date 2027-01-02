@@ -54,7 +54,7 @@ pub(super) fn open_github(draft: &mut Draft, ctx: &egui::Context, path: &str) {
         }
         if let Some(image) = &draft.image {
             match crate::control::write_screenshot(image, path) {
-                Ok(()) => {
+                Ok(_) => {
                     #[cfg(target_arch = "wasm32")]
                     let path = path.strip_prefix("/downloads/").unwrap_or(path);
                     let key = "ui.report_screenshot_drag";
@@ -156,7 +156,7 @@ fn screenshot_actions(app: &mut SolveApp, draft: &mut Draft, ui: &mut Ui) -> boo
                     let result = crate::control::write_screenshot(&image, &path);
                     if let Some(draft) = app.issue_report.draft.as_mut() {
                         draft.note = match result {
-                            Ok(()) => "Screenshot saved. Attach the PNG in the GitHub draft.".into(),
+                            Ok(_) => "Screenshot saved. Attach the PNG in the GitHub draft.".into(),
                             Err(e) => format!("Could not save screenshot: {}", super::limited(&e, 1000)),
                         };
                     }

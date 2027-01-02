@@ -40,6 +40,7 @@ pub(crate) mod overview;
 mod panel;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod paste;
+mod pictures;
 mod pills;
 #[cfg(not(target_arch = "wasm32"))]
 mod process;
@@ -80,6 +81,9 @@ pub use panel::tip as panel_tip;
 pub use panel::toggle;
 pub use panel::toggle_shortcut;
 pub(crate) use panel::tool_space;
+use pictures::Look;
+pub use pictures::Picture;
+pub(crate) use pictures::Shot;
 use solidcraft_ui_text::tr;
 
 /// Most entries kept in the conversation; older ones are dropped.
@@ -97,6 +101,11 @@ const APPROVAL_TIMEOUT_MS: f64 = 240_000.0;
 const VIEW_IMAGE: (u32, u32) = (960, 600);
 /// A picture kept for the user to open later, at most this big.
 const MAX_PICTURE_BYTES: usize = 4 << 20;
+/// Most pictures from the agent kept in the conversation (older ones are dropped), and most files
+/// of one answer drawn as pictures.
+const MAX_AGENT_PICTURES: usize = 64;
+/// Most pictures of the window kept for the message being answered ([`Shot`]).
+const MAX_SHOTS: usize = 4;
 /// A tool call's arguments kept for its card, at most this big (as JSON text).
 const MAX_TOOL_INPUT: usize = 64 << 10;
 /// Most characters from a plan step shown above the conversation.
@@ -151,89 +160,6 @@ impl State {
     }
     fn running(self) -> bool {
         matches!(self, State::Starting | State::Ready | State::Busy | State::NeedsAuth)
-    }
-}
-
-/// A picture shown with a message: what the agent got (a picture of the view, or a file the user
-/// attached) as the encoded bytes it was sent in (PNG, JPEG, GIF, WebP…), and a note shown with it
-/// (the file's name). The thumbnail and the viewer share one texture, decoded off the window
-/// thread the first time the picture is drawn.
-#[derive(Clone)]
-pub struct Picture {
-    bytes: Arc<Vec<u8>>,
-    note: String,
-    /// The picture of the view that Attach view sends, not a file.
-    view: bool,
-    decode: Arc<Decode>,
-}
-
-/// A picture's decoding: started once, and the texture (`None`: not a picture) once it is in.
-#[derive(Default)]
-struct Decode {
-    started: std::sync::atomic::AtomicBool,
-    texture: std::sync::OnceLock<Option<egui::TextureHandle>>,
-}
-
-/// How a picture can be drawn now.
-#[cfg(not(target_arch = "wasm32"))]
-pub enum Shown {
-    /// Still being decoded: a repaint comes when it is in.
-    Loading,
-    Ready(egui::TextureHandle),
-    /// The bytes are not a picture the app can read.
-    Failed,
-}
-
-impl Picture {
-    pub fn new(bytes: Vec<u8>, note: impl Into<String>) -> Self {
-        Self::shared(Arc::new(bytes), note, false)
-    }
-
-    fn shared(bytes: Arc<Vec<u8>>, note: impl Into<String>, view: bool) -> Self {
-        Self { bytes, note: note.into(), view, decode: Arc::default() }
-    }
-
-    /// The picture as a texture, decoded in the background on first use.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn texture(&self, ctx: &egui::Context) -> Shown {
-        use std::sync::atomic::Ordering;
-        if let Some(done) = self.decode.texture.get() {
-            return done.clone().map_or(Shown::Failed, Shown::Ready);
-        }
-        if !self.decode.started.swap(true, Ordering::AcqRel) {
-            let (bytes, decode, ctx) = (Arc::clone(&self.bytes), Arc::clone(&self.decode), ctx.clone());
-            let spawned = std::thread::Builder::new().name("agent-chat-picture".into()).spawn(move || {
-                let texture = decode_picture(&bytes).map(|image| ctx.load_texture("sc_agent_chat_picture", image, egui::TextureOptions::LINEAR));
-                let _ = decode.texture.set(texture);
-                ctx.request_repaint();
-            });
-            if spawned.is_err() {
-                let _ = self.decode.texture.set(None);
-                return Shown::Failed;
-            }
-        }
-        Shown::Loading
-    }
-}
-
-/// Decode a picture in any format the app reads, within limits (it came through the attachment
-/// checks already; a hostile header still can't ask for gigabytes here).
-#[cfg(not(target_arch = "wasm32"))]
-fn decode_picture(bytes: &[u8]) -> Option<egui::ColorImage> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(20_000);
-    limits.max_image_height = Some(20_000);
-    limits.max_alloc = Some(1 << 30);
-    reader.limits(limits);
-    let rgba = solidcraft_engine::render::image_orientation::decode_upright(reader).ok()?.0.to_rgba8();
-    let size = [usize::try_from(rgba.width()).ok()?, usize::try_from(rgba.height()).ok()?];
-    Some(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
-}
-
-impl std::fmt::Debug for Picture {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Picture({} bytes, {:?})", self.bytes.len(), self.note)
     }
 }
 
@@ -340,7 +266,11 @@ pub enum Item {
         /// for the card's summary, #1457).
         input: Option<Value>,
         output: Option<String>,
+        /// What it returned to look at, shown under its card.
+        pictures: Vec<Picture>,
     },
+    /// Pictures the agent put in its answer.
+    Pictures(Vec<Picture>),
     Plan(Vec<(String, String)>),
     /// The agent asks before running something of its own (its options, its words); `plan`: the
     /// plan it asks the user to approve, shown with the question.
@@ -374,6 +304,16 @@ pub enum Item {
         text: String,
         error: bool,
     },
+}
+
+impl Item {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pictures_mut(&mut self) -> &mut [Picture] {
+        match self {
+            Item::User { pictures, .. } | Item::Tool { pictures, .. } | Item::Pictures(pictures) => pictures,
+            _ => &mut [],
+        }
+    }
 }
 
 /// The chat keeps an [`UndoMark`] as a [`Revision`] ([`UndoMark::revision`]) and never reads it;
@@ -849,9 +789,9 @@ pub struct AgentChat {
     /// parked background conversation rather than the visible tab's `AgentChat`.
     pub(crate) active_tool_turn: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub items: Vec<Item>,
-    /// Transcript items evicted from the front of [`Self::items`] when it passed [`MAX_ITEMS`], so
-    /// external cursors (`assistant.read` / `assistant.wait`) keep monotonic indices and detect
-    /// dropped items.
+    /// Transcript items evicted from [`Self::items`] when it passed [`MAX_ITEMS`] or
+    /// [`MAX_AGENT_PICTURES`], so external cursors (`assistant.read` / `assistant.wait`) keep
+    /// monotonic indices and detect dropped items.
     pub(crate) evicted_items: u64,
     /// When each item came in, beside it (`times[n]` is `items[n]`'s); shorter when items were
     /// added without one, which then show no time.
@@ -984,6 +924,8 @@ pub struct AgentChat {
     results: Option<std::path::PathBuf>,
     /// Files still being read for the next message.
     pub(crate) loading: Vec<Loading>,
+    /// Pictures still being read; with each new reading of a file, the picture whose place it takes.
+    coming: Vec<(Picture, Option<Picture>)>,
     /// Where the chat was drawn last frame (the panel, or its folded strip), for drops; `None`
     /// when it isn't drawn.
     pub(crate) drop_rect: Option<egui::Rect>,
@@ -1049,6 +991,8 @@ pub struct AgentChat {
     /// The calls given up on that had not gone back when their message ended: refused if their
     /// tools ask for that later ([`backend::ChatBackend::call_left_behind`]).
     left_behind: Vec<Undoable>,
+    /// The newest pictures of the window its tools asked for, while a message is answered.
+    shots: Vec<Shot>,
     tools_tx: Option<Sender<ControlRequest>>,
     /// Settings → AI: the Add agent dialog and connection tests.
     pub settings: settings::State,
@@ -1461,7 +1405,7 @@ impl AgentChat {
         if at < self.items.len() {
             self.items.remove(at);
             #[cfg(not(target_arch = "wasm32"))]
-            self.transcript_cache.invalidate_from(self.evicted_items + at as u64);
+            self.transcript_cache.invalidate_from(self.slot(at));
         }
         if at < self.times.len() {
             self.times.remove(at);
@@ -1487,6 +1431,72 @@ impl AgentChat {
             && png.len() <= MAX_PICTURE_BYTES
         {
             pictures.push(Picture::shared(Arc::new(png), "", true));
+        }
+    }
+    /// Keep the newest [`MAX_AGENT_PICTURES`] of the agent's pictures.
+    fn drop_old_pictures(&mut self) {
+        let mut room = MAX_AGENT_PICTURES;
+        for at in (0..self.items.len()).rev() {
+            let Some(item) = self.items.get_mut(at) else { continue };
+            let of_answer = matches!(item, Item::Pictures(_));
+            let (Item::Tool { pictures, .. } | Item::Pictures(pictures)) = item else { continue };
+            pictures.drain(..pictures.len().saturating_sub(room));
+            room -= pictures.len();
+            if of_answer && pictures.is_empty() {
+                self.evict_item(at);
+            }
+        }
+    }
+    /// Take the item at `at` out as one the limits dropped: the others keep their [`Self::slot`].
+    fn evict_item(&mut self, at: usize) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.transcript_cache.leave_out(self.evicted_items, at);
+        self.items.remove(at);
+        if at < self.times.len() {
+            self.times.remove(at);
+        }
+        self.evicted_items = self.evicted_items.saturating_add(1);
+        self.chips_version += 1;
+        let waiting = [&mut self.queued, &mut self.last, &mut self.unfinished];
+        let messages = waiting.into_iter().flatten().filter_map(|(_, _, message, ..)| message.as_mut());
+        for place in messages.chain(self.model_changes_shown.as_mut().map(|(place, _)| place)) {
+            *place -= usize::from(*place > at);
+        }
+    }
+    /// The number the panel and `assistant.read` know the item at `at` by: it keeps it while the
+    /// limits drop others.
+    fn slot(&self, at: usize) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.transcript_cache.slot(self.evicted_items, at)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.evicted_items.saturating_add(at as u64)
+        }
+    }
+    /// Start reading the pictures that are to come; a new reading of a file that differs takes the
+    /// place of the earlier one.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_pictures(&mut self, ctx: &egui::Context, preferences: &crate::prefs::Prefs, policy: &crate::policy::Policy) {
+        if self.coming.is_empty() {
+            return;
+        }
+        let folders = coding_agent_folders(self, preferences, policy);
+        let (coming, read): (Vec<_>, Vec<_>) = std::mem::take(&mut self.coming).into_iter().partition(|(picture, _)| {
+            picture.read(ctx, &folders);
+            picture.coming()
+        });
+        self.coming = coming;
+        for (picture, earlier) in read {
+            let Some(earlier) = earlier else { continue };
+            if picture.look() == Look::Unreadable || picture.bytes() == earlier.bytes() {
+                continue;
+            }
+            let mut kept = self.items.iter_mut().flat_map(Item::pictures_mut);
+            if let Some(place) = kept.find(|kept| kept.shares_texture(&earlier)) {
+                *place = picture;
+            }
         }
     }
     /// Say that the agent refused a model, and in its words why.
@@ -1666,7 +1676,7 @@ impl AgentChat {
             // A newer chat result supersedes the old test, including one still in flight.
             self.settings.tests.remove(&self.running_id);
         }
-        if matches!(e, Event::Text { .. } | Event::Tool { .. } | Event::Plan(_))
+        if matches!(e, Event::Text { .. } | Event::Pictures(_) | Event::Tool { .. } | Event::CutPicture { .. } | Event::Plan(_))
             && let Some(turn) = self.turn.as_mut()
         {
             turn.heard = crate::now_ms();
@@ -1705,14 +1715,37 @@ impl AgentChat {
                     self.push(Item::Agent { thought, text });
                 }
             }
-            Event::Tool { id, title, kind, status, input, output } => {
+            Event::Pictures(new) => {
+                if let Some(turn) = self.turn.as_mut() {
+                    turn.replied = true;
+                }
+                if let Some(Item::Pictures(pictures)) = self.items.last_mut() {
+                    pictures.extend(new);
+                } else {
+                    self.push(Item::Pictures(new));
+                }
+                self.drop_old_pictures();
+            }
+            Event::Tool { id, title, kind, status, input, output, pictures } => {
                 if let Some(turn) = self.turn.as_mut() {
                     turn.tool_called = true;
                 }
                 // Arguments too large to show or read are left with the agent.
                 let input = input.filter(|v| serde_json::to_string(v).is_ok_and(|s| s.len() <= MAX_TOOL_INPUT));
                 let existing = self.items.iter_mut().enumerate().rev().find(|(_, i)| matches!(i, Item::Tool { id: x, .. } if *x == id));
-                if let Some((idx, Item::Tool { title: t, kind: k, status: s, input: i, output: o, .. })) = existing {
+                let shows = pictures.is_some();
+                if let Some((idx, Item::Tool { title: t, kind: k, status: s, input: i, output: o, pictures: p, .. })) = existing {
+                    // A picture reported again stays as it is, unless it could not be read then.
+                    if let Some(new) = pictures {
+                        let known = |new: &Picture| p.iter().find(|old| *old == new && old.look() != Look::Unreadable).cloned();
+                        *p = new.into_iter().map(|new| known(&new).unwrap_or(new)).collect();
+                        self.coming.extend(p.iter().filter(|picture| picture.coming()).map(|picture| (picture.clone(), None)));
+                    }
+                    // The call may have written a file after it linked it.
+                    let over = |status| matches!(status, Some(ToolStatus::Completed | ToolStatus::Failed));
+                    if over(status) && !over(*s) {
+                        self.coming.extend(p.iter().filter_map(|picture| Some((picture.again()?, Some(picture.clone())))));
+                    }
                     if let Some(v) = title {
                         *t = v;
                     }
@@ -1731,12 +1764,31 @@ impl AgentChat {
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     if payload_changed {
-                        self.transcript_cache.bump_tool_payload(self.evicted_items + idx as u64);
+                        self.transcript_cache.bump_tool_payload(self.transcript_cache.slot(self.evicted_items, idx));
                     }
                     #[cfg(target_arch = "wasm32")]
                     let _ = (idx, payload_changed);
                 } else {
-                    self.push(Item::Tool { id, title: title.unwrap_or_default(), kind: kind.unwrap_or_default(), status, input, output });
+                    let (title, kind, pictures) = (title.unwrap_or_default(), kind.unwrap_or_default(), pictures.unwrap_or_default());
+                    self.coming.extend(pictures.iter().filter(|picture| picture.coming()).map(|picture| (picture.clone(), None)));
+                    self.push(Item::Tool { id, title, kind, status, input, output, pictures });
+                }
+                if shows {
+                    self.drop_old_pictures();
+                }
+            }
+            Event::CutPicture { id, head } => {
+                let sent = self.shots.iter().rev().find(|shot| shot.starts_with(&head)).map(|shot| shot.picture.clone());
+                let call = self.items.iter_mut().rev().find_map(|i| match i {
+                    Item::Tool { id: x, pictures, .. } if *x == id => Some(pictures),
+                    _ => None,
+                });
+                if let (Some(sent), Some(pictures)) = (sent, call)
+                    && pictures.is_empty()
+                {
+                    self.coming.push((sent.clone(), None));
+                    pictures.push(sent);
+                    self.drop_old_pictures();
                 }
             }
             Event::Plan(entries) => {
@@ -2091,8 +2143,9 @@ pub(crate) fn find_cli() -> Option<std::path::PathBuf> {
 }
 
 /// The agent's working folder ([`solidcraft_engine::recovery::assistant_dir`]), made when it isn't there.
+/// Unit tests have one in the temporary folder.
 fn working_dir() -> std::path::PathBuf {
-    let d = solidcraft_engine::recovery::assistant_dir();
+    let d = if cfg!(test) { std::env::temp_dir().join("solidcraft-agent-chat") } else { solidcraft_engine::recovery::assistant_dir() };
     #[cfg(not(target_arch = "wasm32"))]
     let _ = std::fs::create_dir_all(&d);
     d
@@ -3694,6 +3747,7 @@ pub fn new_chat(app: &mut SolveApp) {
     chat.attachments.clear();
     chat.by_path.clear();
     chat.loading.clear();
+    chat.coming.clear();
     chat.pending_edit = None;
     chat.queued = None;
     chat.queued_from_control = false;
@@ -3770,6 +3824,12 @@ fn add_chat_folders(params: &mut Value, work: &std::path::Path, allowed: &[Strin
 /// out is out of reach at once.
 fn server_folders(kind: agents::Kind) -> Vec<std::path::PathBuf> {
     if kind.is_api() { vec![working_dir()] } else { Vec::new() }
+}
+
+/// The chat's working folder, and the folders configured in Assistant preferences.
+#[cfg(not(target_arch = "wasm32"))]
+fn chat_folders(allowed: &[String]) -> Vec<std::path::PathBuf> {
+    std::iter::once(working_dir()).chain(configured_allow_paths(allowed)).collect()
 }
 
 /// The folders configured in Assistant preferences (#20326).
@@ -4241,6 +4301,30 @@ fn in_allowed_folders(path: &std::path::Path, allowed: &[String]) -> bool {
         .any(|root| real.starts_with(&root))
 }
 
+/// The folders and files a coding agent may read without asking in `chat`.
+#[cfg(not(target_arch = "wasm32"))]
+fn coding_agent_folders(chat: &AgentChat, preferences: &crate::prefs::Prefs, policy: &crate::policy::Policy) -> Vec<std::path::PathBuf> {
+    let mut folders = chat_folders(if policy.locks("ai_permissions") { &[] } else { &preferences.agent_allowed_paths });
+    folders.push(std::env::temp_dir());
+    #[cfg(unix)]
+    folders.push("/tmp".into());
+    folders.extend(chat.by_path.iter().cloned());
+    folders
+}
+
+/// The folders and files the chat's agent may read without asking: the pictures its answers name
+/// there are drawn by themselves.
+#[cfg(not(target_arch = "wasm32"))]
+fn picture_folders(app: &SolveApp) -> Vec<std::path::PathBuf> {
+    let chat = &app.agent_chat;
+    if chat.running_kind == Some(agents::Kind::Acp) {
+        return coding_agent_folders(chat, &app.preferences, &app.policy);
+    }
+    let covered =
+        |key: &str| agents::mode_in_force(app, &chat.running_id) == agents::Mode::All || agents::always_allowed_in_force(app, &chat.running_id, key);
+    if gate::reads_picture_unasked(covered) { chat_folders(&app.preferences.agent_allowed_paths) } else { Vec::new() }
+}
+
 fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crate::prefs::Prefs, policy: &crate::policy::Policy, claude: bool) {
     let Question { key, title, kind, options, reads, writes, plan, claude_tool } = question;
     let agent = chat.running_id.clone();
@@ -4455,6 +4539,15 @@ fn end_turn(app: &mut SolveApp) {
     end_turn_on(&mut app.agent_chat, &mut app.session);
 }
 
+/// Keep a picture of the window for the chat, shown or in the background, that asked for it in `turn`.
+pub(crate) fn keep_shot(app: &mut SolveApp, turn: &Arc<std::sync::atomic::AtomicBool>, shot: Shot) {
+    let mut chats = std::iter::once(&mut app.agent_chat).chain(app.docs.background_mut().map(|slot| &mut slot.agent_chat));
+    if let Some(chat) = chats.find(|chat| chat.turn.as_ref().is_some_and(|own| Arc::ptr_eq(&own.active, turn))) {
+        chat.shots.push(shot);
+        chat.shots.drain(..chat.shots.len().saturating_sub(MAX_SHOTS));
+    }
+}
+
 fn end_turn_on(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) {
     decline_all_on(chat, "the message ended");
     retire_permission_cards(chat);
@@ -4462,7 +4555,11 @@ fn end_turn_on(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) {
 }
 
 fn finish_turn(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) {
+    chat.shots.clear();
     let Some(turn) = chat.turn.take() else { return };
+    // A file the answer named may have been written after its text.
+    #[cfg(not(target_arch = "wasm32"))]
+    chat.transcript_cache.answer_pictures.retry();
     turn.active.store(false, std::sync::atomic::Ordering::Relaxed);
     let steps = merge_turn(&mut session.undo, &turn);
     record_design_note(&chat.agent, session, &turn);
@@ -5110,6 +5207,7 @@ fn take_loaded_on(chat: &mut AgentChat, ctx: &egui::Context) {
 
 #[allow(clippy::too_many_arguments)]
 fn poll_background_events(
+    ctx: &egui::Context,
     chat: &mut AgentChat,
     session: &mut solidcraft_engine::Session,
     cam: &solidcraft_viewport::Camera,
@@ -5216,6 +5314,10 @@ fn poll_background_events(
             start_turn_with_on(chat, session, None, text, image, at, files, Some(request), None, view_png);
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    chat.read_pictures(ctx, preferences, policy);
+    #[cfg(target_arch = "wasm32")]
+    let _ = ctx;
     turn_ended
 }
 
@@ -5320,7 +5422,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
             let SolveApp { session, chat_jobs, control_held, docs, preferences, policy, agent_chat, .. } = app;
             take_loaded_on(&mut chat, ctx);
             if target == current_tab {
-                let _ = poll_background_events(&mut chat, session, &cam_copy, preferences, policy, &entries, viewport_dark, show_grid);
+                let _ = poll_background_events(ctx, &mut chat, session, &cam_copy, preferences, policy, &entries, viewport_dark, show_grid);
                 for (id, signed_in) in chat.login_results.drain() {
                     agent_chat.login_results.insert(id.clone(), signed_in);
                     agent_chat.settings.tests.remove(&id);
@@ -5331,6 +5433,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
                 pump_tools_for(&mut chat, session, preferences, policy, &mut chat_jobs.held, Some(control_held), None, false, None);
             } else if let Some(target_slot) = docs.slot_for_tab_mut(target) {
                 release_idle |= poll_background_events(
+                    ctx,
                     &mut chat,
                     &mut target_slot.session,
                     &target_slot.cam,
@@ -5378,7 +5481,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
         let shown_unsaved = has_unsaved_changes(shown);
         let Some(slot) = docs.slot_mut(idx) else { continue };
         take_loaded_on(&mut slot.agent_chat, ctx);
-        if poll_background_events(&mut slot.agent_chat, &mut slot.session, &slot.cam, preferences, policy, &entries, viewport_dark, show_grid) {
+        if poll_background_events(ctx, &mut slot.agent_chat, &mut slot.session, &slot.cam, preferences, policy, &entries, viewport_dark, show_grid) {
             release_idle = true;
         }
         for (id, signed_in) in slot.agent_chat.login_results.drain() {
@@ -5536,6 +5639,14 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
             app.agent_chat.queued_from_control = false;
             app.agent_chat.queued_control_tab = None;
             start_turn_with(app, text, image, at, files, Some(request), None);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.agent_chat.read_pictures(ctx, &app.preferences, &app.policy);
+        if app.agent_chat.transcript_cache.answer_pictures.open() {
+            let folders = picture_folders(app);
+            app.agent_chat.transcript_cache.answer_pictures.find(ctx, folders);
         }
     }
     // Looking at the panel is seeing a turn's end, however long ago it came (or just now).
@@ -6447,9 +6558,10 @@ pub fn status(app: &SolveApp) -> Value {
                 json!({"user": text, "image": image, "pictures": pictures.len(), "files": files, "quotes": quotes.iter().map(|q| json!({"id": q.id, "label": q.label, "fullText": q.full_text})).collect::<Vec<_>>(), "context": context.items.iter().map(|i| json!({"label": i.label, "detail": i.detail})).collect::<Vec<_>>(), "context_omitted": context.omitted})
             }
             Item::Agent { thought, text } => json!({"agent": text, "thought": thought}),
-            Item::Tool { id, title, kind, status, input, output } => {
-                json!({"tool": id, "title": title, "kind": kind, "status": status.map(|s| format!("{s:?}")), "input": input, "output": output})
+            Item::Tool { id, title, kind, status, input, output, pictures } => {
+                json!({"tool": id, "title": title, "kind": kind, "status": status.map(|s| format!("{s:?}")), "input": input, "output": output, "pictures": pictures.len()})
             }
+            Item::Pictures(pictures) => json!({"pictures": pictures.len()}),
             Item::Plan(p) => json!({"plan": p}),
             Item::Permission { title, options, answer, plan, .. } => {
                 json!({"permission": title, "options": options.iter().map(|o| json!({"id": o.id, "name": o.name, "kind": o.kind})).collect::<Vec<_>>(), "answer": answer, "plan": plan})
