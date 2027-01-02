@@ -1,1 +1,0 @@
-| crates/io/src/native_cad/fixtures/loose_block.FCStd | SolidCraft contributors | original test compound of a 10 × 20 × 30 mm box, a wire of 4 of its own edges, a line and a point clear of it, saved by FreeCAD 26.3 run as an external program (`make_loose_block_fcstd.py` beside it); no third-party geometry | MIT OR Apache-2.0 |

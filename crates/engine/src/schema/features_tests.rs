@@ -738,6 +738,8 @@ fn sweep_schemas_and_the_key_check_agree() {
         "path_body",
         "path_edges",
         "path_sketch",
+        "profile_body",
+        "profile_edges",
         "profiles",
         "sketch",
         "stays_surface",
@@ -764,6 +766,14 @@ fn sweep_path_on_a_body_is_accepted_and_unknown_keys_are_not() {
         assert_eq!(issues.len(), 1, "{typo}");
         assert_eq!(issues[0].path, "path_boddy", "{typo}");
         assert_eq!(issues[0].message, "unknown key `path_boddy`; did you mean `path_body`?", "{typo}");
+    }
+    // The profile's edges and their body are refused by their own names.
+    for (p, key, says) in [
+        (json!({"profile_edges": [[0, 0, 0]], "profile_body": 5}), "profile_body", "`profile_body` must be a body name"),
+        (json!({"profile_edges": 5}), "profile_edges", "`profile_edges` must list 1 to 1000 points [x, y, z] on a body's edges"),
+    ] {
+        let issues = crate::schema::Contract::check(&surface, &p);
+        assert!(issues.len() == 1 && issues[0].path == key && issues[0].message == says, "{p}: {issues:?}");
     }
     // `path_body` is a body name, or `null` (which the handler reads as absent).
     for p in [json!({"path_body": null}), json!({"path_body": "Body1", "path_edges": [[0, 0, 0]]})] {
@@ -846,7 +856,7 @@ fn sweep_strict_keeps_todays_errors() {
         json!({"twist": [10]}),
         json!({"twist": 1e9}),
         json!({"twist": "no_such_parameter"}),
-        json!({"twist": "1441 deg"}),
+        json!({"twist": "18001 deg"}),
         json!({"scale": true}),
         json!({"scale": 1e9}),
         json!({"scale": "x".repeat(4097)}),
@@ -1109,6 +1119,11 @@ fn sweep_values_match_the_handler_readers() {
         (json!([{"curves": []}]), false),
         (json!([{"curves": [1]}]), false),
         (json!([{"sketch": true, "curves": ["a"]}]), false),
+        (json!([{"curves": [{"edge": [1, 2, 3]}, {"edge": [4, 5, 6], "body": "Block"}]}]), true),
+        (json!([{"sketch": "R", "curves": ["a", {"edge": [1, 2, 3], "body": null}, {"sketch": "S", "curve": "b"}]}]), true),
+        (json!([{"curves": [{"edge": [1, 2]}]}]), false),
+        (json!([{"curves": [{"edge": [1, 2, 3], "body": 7}]}]), false),
+        (json!([{"curves": [{"edge": [1, 2, 3], "curve": "a"}]}]), false),
         (json!([{"curves": ["a"], "skecth": "R"}]), false),
         (json!(["a"]), false),
         (json!({"curves": ["a"]}), false),
@@ -1143,6 +1158,8 @@ fn feature_result_serializes_like_the_old_reply() {
             sides: vec![],
             broken: None,
             error: None,
+            material: None,
+            entry: None,
         };
         assert_eq!(serde_json::to_value(&new).ok(), Some(old));
     }

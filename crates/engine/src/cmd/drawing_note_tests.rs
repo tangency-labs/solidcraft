@@ -253,6 +253,100 @@ fn a_note_on_an_edge_can_end_where_it_was_picked_and_follows_the_edge() {
     ends_at(&grown, [25.0, 0.0, 0.0]);
 }
 
+#[test]
+fn joint_callout_kind_and_text_edits_finish_the_active_sheet_sketch() {
+    let (mut s, sheet, view, [bracket, _]) = placed();
+    let note = on_edge(&mut s, view, bracket)["note"].clone();
+    run(&mut s, EDIT, json!({"note": note, "set": {"joint": "folded"}}));
+
+    for (name, set, field) in [
+        ("Designation", json!({"content": "OP-17"}), "content"),
+        ("Kind", json!({"joint": "pressed"}), "joint"),
+        ("Clear", json!({"joint": null}), "joint"),
+    ] {
+        let made = run(&mut s, "drawing.sketch.create", json!({"owner": ids::encode(sheet), "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 10], [20, 10]]}));
+        let sketch = s.active_sheet_sketch.as_ref().unwrap().sketch;
+        assert_eq!(made["sketch"], ids::encode(sketch));
+        let reply = run(&mut s, EDIT, json!({"note": note, "set": set}));
+        assert_eq!(reply["changed"], json!([field]));
+        assert_eq!(reply["finished_sketch"], name);
+        assert!(s.active_sheet_sketch.is_none());
+        assert_eq!(s.take_sketch_finish_event().unwrap().sketch, sketch);
+        assert!(s.take_sketch_finish_event().is_none());
+    }
+}
+
+/// #37704: a drawing can identify a joint on an ordinary solid. Only the kind changes, so the
+/// designation and the point picked a quarter of the way along the edge stay on the plot.
+#[test]
+fn joint_callout_keeps_its_edge_and_designation_on_edit_and_reopen() {
+    use solidcraft_geom::paper::Item;
+
+    let (mut s, sheet, view, [bracket, _]) = placed();
+    let anchor = json!({"edge": {"view": ids::encode(view), "edge": {"point": [20, 0, 0], "path": [bracket]}}});
+    let params = json!({"anchor": anchor, "at": [20, 40], "at_edge": "picked", "joint": "folded", "content": "OP-17"});
+    let added = run(&mut s, ADD, params);
+    let id = added["note"].clone();
+    assert_eq!(added["text"], "Folded seam OP-17");
+    assert_eq!(added["record"]["joint"], "folded");
+    ends_at(&added, [20.0, 0.0, 0.0]);
+    let plot = |s: &mut Session| run(s, "drawing.export", json!({"sheet": ids::encode(sheet), "format": "svg"}))["svg"].as_str().unwrap().to_owned();
+    let folded = plot(&mut s);
+    let edit = json!({"note": id, "set": {"joint": "pressed"}});
+    assert_eq!(run(&mut s, EDIT, edit.clone())["changed"], json!(["joint"]));
+    assert_eq!(run(&mut s, EDIT, edit)["changed"], json!([]));
+    let opened = Drawing::from_json(&saved(&s)).unwrap();
+    s.doc_mut().put_drawing(Arc::new(opened));
+    let pressed = run(&mut s, INSPECT, json!({"note": id}));
+    assert_eq!(pressed["record"]["joint"], "pressed");
+    assert_eq!(pressed["record"]["anchor"], added["record"]["anchor"]);
+    assert_eq!(pressed["record"]["at"], added["record"]["at"]);
+    assert_eq!(pressed["text"], "Pressed joint OP-17");
+    ends_at(&pressed, [20.0, 0.0, 0.0]);
+    let paper = sheet_now(&s);
+    let group = drawn_group(&paper, &pressed);
+    let mut text = String::new();
+    for item in &group.items {
+        if let Item::Text(run) = item {
+            text.push_str(&run.text);
+        }
+    }
+    assert_eq!(text, "Pressed joint OP-17");
+    // Centre (200, 150) plus (20, 0) minus the view's model centre (90, 15), at 1:1.
+    let (_, tips, _) = group_parts(group);
+    assert_eq!(tips.len(), 1);
+    assert!(tips[0].dist(Vec2::new(130.0, 135.0)) < 1e-9);
+    assert!(plot(&mut s) != folded, "changing the joint must change the plotted text");
+    run(&mut s, EDIT, json!({"note": id, "set": {"content": "P2"}}));
+    assert_eq!(run(&mut s, INSPECT, json!({"note": id}))["text"], "Pressed joint P2");
+    run(&mut s, EDIT, json!({"note": id, "set": {"joint": null}}));
+    let plain = run(&mut s, INSPECT, json!({"note": id}));
+    assert_eq!(plain["text"], "P2");
+    assert!(plain["record"].get("joint").is_none());
+}
+
+/// An invalid callout must not turn a plain note into a partial or misleading indication.
+#[test]
+fn joint_callout_requires_an_edge_and_a_single_plain_reference() {
+    let (mut s, _, view, [bracket, _]) = placed();
+    let before = saved(&s);
+    let view_only = json!({"anchor": {"view": ids::encode(view)}, "at": [20, 40], "joint": "folded", "content": "F1"});
+    assert!(refused(&mut s, ADD, view_only).contains("edge anchor"));
+    assert_eq!(saved(&s), before);
+    let note = on_edge(&mut s, view, bracket)["note"].clone();
+    let before = saved(&s);
+    for set in [
+        json!({"joint": "adhesive"}),
+        json!({"joint": "pressed", "content": "   "}),
+        json!({"joint": "pressed", "content": "P1\nP2"}),
+        json!({"joint": "folded", "content": [{"field": {"source": "sheet", "key": "number"}}]}),
+    ] {
+        refused(&mut s, EDIT, json!({"note": note, "set": set}));
+        assert_eq!(saved(&s), before);
+    }
+}
+
 /// An edit changes what it is told, once, and an edit with nothing new makes no step. What it belongs
 /// to stays. A view's note goes with its view's copy and delete; a sheet's stays, and is selected and
 /// deleted by its id.
@@ -1090,6 +1184,54 @@ fn a_notes_preview_changes_nothing() {
     assert_eq!(s.drawing("test").unwrap().notes.len(), 1);
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.drawing("test").unwrap().notes.len(), 0, "undo takes back the note added, not a draft");
+}
+
+/// A note's preview, asked for at every step of the pointer, takes its view's frame from the page as a
+/// dimension's does (#32755): with the page drawn, a note on a view or on an edge of either placed copy is
+/// previewed with no body placed and no view measured again, and it is what a session with nothing kept
+/// previews by doing both.
+#[test]
+fn a_notes_preview_measures_no_view_its_page_has_drawn() {
+    use crate::drawing_view::VIEWS_MEASURED;
+    use crate::tests::WORLDS_PLACED;
+    let (mut s, _, view, [bracket, second]) = placed();
+    let v = ids::encode(view);
+    let edge = |point: [i32; 3], occurrence: u64| json!({"edge": {"view": &v, "edge": {"point": point, "path": [occurrence]}}});
+    let anchors = [json!({"view": &v}), edge([40, 0, 0], bracket), edge([140, 0, 0], second)];
+    let at_steps = |anchor: &Value| [[60, 40], [-60, 45], [20, -50]].map(|at| json!({"anchor": anchor, "at": at, "content": "Deburr"}));
+    let drafts: Vec<Value> = anchors.iter().flat_map(at_steps).collect();
+    let previews = |s: &Session| -> Vec<String> {
+        let scene = |p| crate::drawing_scene::note_preview_scene(s, p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        drafts.iter().map(|p| format!("{:?}", scene(p).groups)).collect()
+    };
+    let afresh = s.scratch();
+    *afresh.world_cache.lock().unwrap() = None;
+    let anew = previews(&afresh);
+    run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+    WORLDS_PLACED.take();
+    VIEWS_MEASURED.take();
+    for ((draft, now), before) in drafts.iter().zip(previews(&s)).zip(&anew) {
+        assert!(now == *before, "from the page, {draft} is previewed otherwise");
+    }
+    assert_eq!((WORLDS_PLACED.take(), VIEWS_MEASURED.take()), (0, 0), "worlds placed, views measured");
+}
+
+/// A note on a sheet reads no view, so its preview places no body, not even the first one after the
+/// design's bodies were let go (#36757 review: finding out which of the page's views are current placed
+/// the whole assembly). It is what a session with nothing kept previews.
+#[test]
+fn a_sheet_notes_preview_places_no_body() {
+    use crate::tests::WORLDS_PLACED;
+    let (mut s, ..) = placed();
+    let draft = json!({"anchor": {"sheet": "Sheet 1"}, "at": [20, 20], "content": "Deburr"});
+    let preview = |s: &Session| format!("{:?}", crate::drawing_scene::note_preview_scene(s, &draft).unwrap().groups);
+    let anew = preview(&s.scratch());
+    run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+    *s.world_cache.lock().unwrap() = None;
+    WORLDS_PLACED.take();
+    let now = preview(&s);
+    assert_eq!(WORLDS_PLACED.take(), 0, "worlds placed");
+    assert_eq!(now, anew);
 }
 
 /// A note on a view of another configuration row lays out as that row draws it, where the sheet draws

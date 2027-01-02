@@ -352,10 +352,41 @@ pub(super) struct SyncedDoc {
     pub needs_refresh: bool,
 }
 
-/// Rename component `id` as `component.rename` does: its placements still named after it
+/// Positions in the linking design while one link is updated. Components are only appended
+/// until the ones lost from the link are removed. Read the parents from the design itself:
+/// repairing one chain can put the next component back under the link.
+struct ComponentIndex {
+    first: HashMap<u64, usize>,
+}
+
+impl ComponentIndex {
+    fn of(d: &Document) -> Self {
+        let mut first = HashMap::with_capacity(d.components.len());
+        for (at, c) in d.components.iter().enumerate() {
+            first.entry(c.id).or_insert(at);
+        }
+        Self { first }
+    }
+
+    fn within(&self, d: &Document, id: u64, top: u64) -> bool {
+        solidcraft_doc::created_within(id, top, |c| self.first.get(&c).and_then(|at| d.components.get(*at)).map(|x| x.parent))
+    }
+
+    fn any(&self, d: &Document, id: u64, test: impl Fn(&solidcraft_doc::Component) -> bool) -> bool {
+        // A corrupt design can use an id twice. Changes are made on the first, but either
+        // component can say that a name or parent differs.
+        if self.first.len() != d.components.len() {
+            return d.components.iter().any(|x| x.id == id && test(x));
+        }
+        self.first.get(&id).and_then(|at| d.components.get(*at)).is_some_and(test)
+    }
+}
+
+/// Rename the component at `at` as `component.rename` does: its placements still named after it
 /// ("Old:2") follow, and a name another placement of this design has already is not taken twice.
-fn rename(d: &mut Document, id: u64, name: &str) {
-    let Some(c) = d.components.iter_mut().find(|c| c.id == id) else { return };
+fn rename(d: &mut Document, at: usize, name: &str) {
+    let Some(c) = d.components.get_mut(at) else { return };
+    let id = c.id;
     let old = std::mem::replace(&mut c.name, name.to_string());
     crate::cmd::component::rename_placements(d, id, &old, name);
 }
@@ -754,9 +785,9 @@ fn sync_doc_inner(
 
     // What the record names is trusted only where it still is what the link made: a component
     // inside the linked one, an occurrence of such a component in it or in another such.
-    let ours =
-        |d: &Document, id: u64| id != top && !d.links.contains_key(&id) && d.components.iter().any(|c| c.id == id) && d.component_within(id, top);
-    let was: BTreeSet<u64> = kept.components.values().copied().filter(|id| ours(d, *id)).collect();
+    let mut positions = ComponentIndex::of(d);
+    let ours = |id: &u64| *id != top && !d.links.contains_key(id) && positions.first.contains_key(id) && positions.within(d, *id, top);
+    let was: BTreeSet<u64> = kept.components.values().copied().filter(ours).collect();
     let was_placed: BTreeSet<u64> = {
         let at: BTreeMap<u64, (u64, u64)> = d.occurrences.iter().map(|o| (o.id, (o.component, o.parent))).collect();
         kept.occurrences
@@ -775,7 +806,9 @@ fn sync_doc_inner(
             Some(id) => id,
             None => {
                 // Its occurrences are made below, where the design has them.
+                let at = d.components.len();
                 let id = d.add_component_unplaced(Some(&c.name), top).map_err(fail)?;
+                positions.first.entry(id).or_insert(at);
                 taken.insert(id);
                 changed = true;
                 id
@@ -785,7 +818,7 @@ fn sync_doc_inner(
     }
     let will_rename = source.components.iter().any(|c| {
         let name = c.name.trim();
-        !name.is_empty() && components.get(&c.id).is_some_and(|&id| d.components.iter().any(|x| x.id == id && x.name != name))
+        !name.is_empty() && components.get(&c.id).is_some_and(|&id| positions.any(d, id, |x| x.name != name))
     });
     let placed_before = state.filter(|_| will_rename).map(|st| d.body_frames_with_source(st));
     let mut parent_before: Vec<(u64, u64)> = Vec::new();
@@ -793,16 +826,24 @@ fn sync_doc_inner(
         let Some(&id) = components.get(&c.id) else { continue };
         let parent = components.get(&c.parent).copied().filter(|p| *p != id).unwrap_or(top);
         let name = c.name.trim();
-        if !name.is_empty() && d.components.iter().any(|x| x.id == id && x.name != name) {
-            rename(d, id, name);
+        let Some(&at) = positions.first.get(&id) else { continue };
+        if !name.is_empty() && positions.any(d, id, |x| x.name != name) {
+            rename(d, at, name);
             changed = true;
         }
-        if let Some(x) = d.components.iter_mut().find(|x| x.id == id) {
-            if x.metadata != c.metadata {
+        // Taking a mutable reference would copy the whole component list even on an unchanged link.
+        let Some(before) = d.components.get(at) else { continue };
+        let metadata_changed = before.metadata != c.metadata;
+        let properties_changed = before.properties != c.properties;
+        if !metadata_changed && !properties_changed && before.parent == parent {
+            continue;
+        }
+        if let Some(x) = d.components.get_mut(at) {
+            if metadata_changed {
                 x.metadata.clone_from(&c.metadata);
                 changed = true;
             }
-            if x.properties != c.properties {
+            if properties_changed {
                 x.properties.clone_from(&c.properties);
                 changed = true;
             }
@@ -815,8 +856,9 @@ fn sync_doc_inner(
     // Every one of them is inside the linked component, so it goes when that one is deleted: a
     // design whose own components do not lead back to it hangs them from the linked one.
     for id in components.values() {
-        if !d.component_within(*id, top)
-            && let Some(x) = d.components.iter_mut().find(|x| x.id == *id)
+        if !positions.within(d, *id, top)
+            && let Some(&at) = positions.first.get(id)
+            && let Some(x) = d.components.get_mut(at)
             && x.parent != top
         {
             if !parent_before.iter().any(|(cid, _)| *cid == *id) {
@@ -826,7 +868,7 @@ fn sync_doc_inner(
         }
     }
     if !changed {
-        changed = parent_before.iter().any(|(id, old_parent)| d.components.iter().any(|x| x.id == *id && x.parent != *old_parent));
+        changed = parent_before.iter().any(|(id, old_parent)| positions.any(d, *id, |x| x.parent != *old_parent));
     }
 
     // The occurrences, each where the design has it. One the design has moved into another of
@@ -1337,6 +1379,7 @@ pub(super) fn sync(
     source: &SourceTree,
     keep: Keep,
     as_it_was: Option<&ModelState>,
+    on_faces: Option<&super::faces::LinkFaces>,
     warnings: &mut Vec<String>,
 ) -> Result<Synced> {
     if is_noop_empty(&s.doc, top, source, keep) {
@@ -1346,9 +1389,17 @@ pub(super) fn sync(
     let state = s.model.state();
     let mut d: Document = (*s.doc).clone();
     let out = sync_doc(&mut d, state.as_ref(), top, feature, source, keep, as_it_was, warnings)?;
+    // What is attached to the linked bodies' faces stays on them where the link has started or
+    // stopped keeping components, which gave the bodies to other components.
+    if let (Some(on_faces), Some(made)) = (on_faces, s.model.result(feature)) {
+        on_faces.keep(&mut d, &made.state, top);
+    }
     if out.synced.changed {
         if out.needs_refresh {
-            let failing: BTreeSet<u64> = s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect();
+            // From before the bodies were replaced, when known: a feature that already fails on the
+            // new ones is said too.
+            let failing: BTreeSet<u64> = on_faces
+                .map_or_else(|| s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect(), |on_faces| on_faces.failing.clone());
             s.set_doc(d);
             s.visibility.hidden_joints.retain(|h| !out.gone_joints.contains(h));
             s.refresh();
