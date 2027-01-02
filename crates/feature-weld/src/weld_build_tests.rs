@@ -48843,3 +48843,52 @@ fn a_fillet_along_a_long_row_of_holes_stops_at_each_and_goes_on() {
     let told = |n: &WeldNotice| matches!(n, WeldNotice::Fillet(StopsAtGap { stretches: 41, length, .. }) if (length - laid).abs() < 1.0);
     assert!(got.notices.iter().any(told), "{:?}", got.notices);
 }
+
+/// W248: a rib 100 x 8 on a plate, a hole or a notch through it that cuts its root in two, one piece of the root picked: what is told
+/// of the bead, and its length in the list of welds, is that of the piece it lies on. A hole that is wider further up stops the bead
+/// before the root ends. By hand the length is the bead's volume over its section, 9 mm2 of an a3 (to 0.05 mm, what counts as
+/// touching: up to there the joint's own length is told). It was told in 2 stretches and
+/// counted twice, 92.54 mm of 46.27.
+#[test]
+fn a_rib_with_a_hole_at_its_root_is_told_how_much_of_it_is_welded_w248() {
+    let plate = block([-100.0, -60.0, -10.0], [100.0, 60.0, 0.0]);
+    let rib = block([-50.0, -4.0, 0.0], [50.0, 4.0, 60.0]);
+    let less = |body: &Body, tool: &Body| solidcraft_kernel::boolean(body, tool, BoolOp::Cut).unwrap().unwrap();
+    let hole = |x: f64, z: f64, r: f64| solidcraft_kernel::cylinder([x, -10.0, z].into(), [0.0, 1.0, 0.0].into(), r, 20.0).unwrap();
+    let slot = |half: f64, top: f64| block([-half, -10.0, -1.0], [half, 10.0, top]);
+    let mut wrong = Vec::new();
+    let mut ribs: Vec<(String, Body)> = [(3.0, 4.0), (2.0, 3.0), (4.0, 5.0), (3.9, 4.0), (2.0, 6.0), (0.0, 4.0)]
+        .map(|(z, r)| (format!("hole {r} at {z}"), less(&rib, &hole(0.0, z, r))))
+        .into();
+    ribs.push(("notch".into(), less(&rib, &slot(6.0, 8.0))));
+    ribs.push(("notch wider from 2 up".into(), less(&less(&rib, &slot(6.0, 2.0)), &block([-9.0, -10.0, 2.0], [9.0, 10.0, 8.0]))));
+    ribs.push(("two holes".into(), less(&less(&rib, &hole(-12.0, 3.0, 4.0)), &hole(12.0, 3.0, 4.0))));
+    for (what, rib) in &ribs {
+        let parts = [("plate", &plate), ("rib", rib)];
+        for x in [-30.0, 30.0] {
+            for side in ["arrow", "other", "both"] {
+                let q = [x, -4.0, 0.0];
+                let edge = rib.nearest_edge(q.into(), 1e-3).unwrap().unwrap().0;
+                let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![edge_pick("rib", edge, q)])], |s| {
+                    (s.face, s.both_sides) = ("flat".into(), side == "both");
+                    if side == "other" {
+                        s.side = side.into();
+                    }
+                });
+                let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{what}, {side}: {e}"));
+                let sides = if side == "both" { 2.0 } else { 1.0 };
+                let long = volume_of(&got.bodies) / 9.0 / sides;
+                let listed = super::side_lengths(&s, &parts, &got);
+                let laid: Vec<f64> = listed.deposited.into_iter().flatten().collect();
+                if laid.is_empty() || laid.iter().any(|l| (l - long).abs() > super::TOUCH) {
+                    wrong.push(format!("{what}, {side} at {x}: {laid:?} in the list, {long:.3} laid"));
+                }
+                let told: Vec<String> = got.notices.iter().map(ToString::to_string).collect();
+                if told.iter().any(|t| t.contains("stretches")) {
+                    wrong.push(format!("{what}, {side} at {x}: {told:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

@@ -22,6 +22,7 @@ use solidcraft_kernel::bead::JointRead;
 use solidcraft_kernel::{Body, EdgeCurveKind, PointClass, affine};
 
 use super::edge_stack::{not_picked, not_picked_long};
+use super::lengths::laid_on_lines;
 use super::meant::covered;
 use super::{
     BuiltWeld, GAP_SLACK, NEIGHBOUR_REACH, NO_BEAD_ON, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, apart_legs, arr, bends, bends_for_face,
@@ -603,7 +604,7 @@ pub(super) fn only_clicked(s: &WeldSettings, parts: &[(&str, &Body)], built: &mu
     if left.is_empty() {
         return Err(asked.iter().find_map(|(named, foot)| refusal(s, parts, named, *foot)).unwrap_or(NOT_ON_FOOT));
     }
-    built.bodies = left;
+    let whole_bead = std::mem::replace(&mut built.bodies, left);
     // (one of several feet clicked that has none; up to 5 mm off the gap builder says so)
     // (it names one foot of the joint, which with some left bare need not be the one clicked)
     let told_one = || built.notices.iter().any(|n| matches!(n, WeldNotice::Curved(words) if words.contains(NO_BEAD_ON)));
@@ -617,10 +618,16 @@ pub(super) fn only_clicked(s: &WeldSettings, parts: &[(&str, &Body)], built: &mu
     }
     let lies_on = |(places, _): &Stretch| places.iter().any(|&path| covered(path, &built.bodies));
     let all = |stretches: &[Stretch]| stretches.iter().map(|(_, length)| length).sum::<f64>();
-    // the joint's stretches as told, now the ones laid
+    let along = |stretches: &[Stretch], bodies: &[Body]| {
+        laid_on_lines(&stretches.iter().flat_map(|(places, _)| places).copied().collect::<Vec<Path>>(), bodies)
+    };
+    // the joint's stretches as told, now the ones laid; told is the joint up to its openings, or the bead where that stops
+    // before one that is wider further up (W248)
     for (mut laid, others) in cut {
         let count = laid.len() + others.iter().map(Vec::len).sum::<usize>();
         let whole = all(&laid) + others.iter().map(|foot| all(foot)).sum::<f64>();
+        let short = along(&laid, &whole_bead) + others.iter().map(|foot| along(foot, &whole_bead)).sum::<f64>();
+        let is = |length: f64, one: f64| (length - one).abs() <= TOUCH * count as f64;
         // (a foot not clicked whose bead is one with the foot clicked, round a bend, keeps it)
         laid.extend(others.into_iter().filter(|foot| foot.iter().any(lies_on)).flatten());
         if laid.len() == count {
@@ -628,9 +635,10 @@ pub(super) fn only_clicked(s: &WeldSettings, parts: &[(&str, &Body)], built: &mu
         }
         let stops = |n: &mut WeldNotice| match n {
             WeldNotice::Fillet(FilletNotice::StopsAtGap { joint, stretches, length })
-                if *stretches == count && (*length - whole).abs() <= TOUCH * count as f64 =>
+                if *stretches == count && (is(*length, whole) || is(*length, short)) =>
             {
-                let now = laid_told(*joint, laid.len(), all(&laid));
+                let long = if is(*length, whole) { all(&laid) } else { along(&laid, &built.bodies) };
+                let now = laid_told(*joint, laid.len(), long);
                 *n = now;
                 true
             }
