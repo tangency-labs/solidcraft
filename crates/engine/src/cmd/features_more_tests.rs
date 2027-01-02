@@ -18669,3 +18669,15 @@ fn a_face_given_by_name_among_picks_on_other_parts_keeps_its_place() {
     let id = made["feature"].as_u64().unwrap();
     assert_eq!(s.doc.feature(id).unwrap().face_names, want);
 }
+
+#[test]
+fn feature_targeting_body_in_other_component_warns_about_frame() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Arm", "activate": true}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Link"}));
+    // Activate root and cut a cylinder targeting Link inside Arm.
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let reply = run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 20, "base": [10, 10, 0], "operation": "cut", "targets": ["Link"]}));
+    let warn = reply["warning"].as_str().unwrap_or_default();
+    assert!(warn.contains("Arm") && warn.contains("Link") && warn.contains("activate"), "expected cross-component frame warning: {reply}");
+}
