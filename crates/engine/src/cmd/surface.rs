@@ -22363,10 +22363,10 @@ mod tests {
     fn thicken_ring_sector_symmetrically_after_turning() {
         let mut s = ring_sector_sheet([6.8, 9.0, 9.63], 218.48, 67.0, [0.0; 2], false);
         run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": 2.04, "symmetric": true, "body_name": "T"}));
-        // Symmetric Thicken offsets by -1.02 first, then builds a wall of 2.04
-        // on that sheet. Preserve the volume of the original successful build.
+        // Half the wall stands on each side of the sheet. The formula above gives 115.3993 for a
+        // wall of 1.02 on one side and 106.2372 for one on the other: 221.6365 together.
         let got = volume(&s, "T");
-        assert!((got - 220.36).abs() < 0.005, "{got}");
+        assert!((got - 221.6365).abs() < 0.005, "{got}");
     }
 
     #[test]
