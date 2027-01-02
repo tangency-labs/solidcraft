@@ -4109,7 +4109,7 @@
   "help.solid.thread": "Lägger till en ISO-metrisk gänga på en cylindrisk yta, antingen som en kosmetisk gänga eller skuren in i kroppen. Använd det för bultar, gängade hål och utskrivna skruvdelar.",
   "help.solid.torus": "Skapar en ring utifrån en stor radie kring dess axel och en liten radie för dess runda tvärsnitt. Använd det för O-ringar, handtag och runda pärlor.",
   "help.solid.transform_face": "Flyttar eller roterar den markerade ytan. De omgivande ytorna förlängs eller trimmas för att möta den. Om en plan yta flyttas längs sitt eget plan förblir soliden oförändrad.",
-  "help.solid.vertex_chamfer": "Skär av hörnet där tre raka kanter möts med en plan yta, på det avstånd du anger längs varje kant. Använd det för att bryta ett skarpt ytterhörn på ett block eller en platta. Hörnen sparas som punkter: om en storleksändring flyttar ett hörn redigerar du funktionen och väljer det igen.",
+  "help.solid.vertex_chamfer": "Skär av hörnet där tre raka kanter möts med en plan yta, på det avstånd du anger längs varje kant. Använd det för att bryta ett skarpt ytterhörn på ett block eller en platta.",
   "help.solid.web": "Lägger till en tunn vägg längs varje öppen skisskurva, var och en utfylld till kroppens närmaste ytor. Använd det för ett rutnät av stödväggar inuti höljen och brickor.",
   "help.solid.wedge": "Skapar en kil utifrån ett rätblocks mått samt X- och Z-intervallen för dess yta längs Y, med start i en hörnpunkt. Använd det för ramper, avsmalnande block och triangulära prismor utan att rita en skiss först.",
   "help.surface.blend": "Skapar en yta som överbryggar kanterna på två kroppar, tangent- eller krökningskontinuerlig mot båda. Använd det för att foga samman två ytor mjukt över ett glapp.",

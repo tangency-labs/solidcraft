@@ -4199,7 +4199,7 @@
   "help.solid.thread": "Dodaje gwint metryczny ISO do ściany walcowej, jako gwint kosmetyczny lub wycięty w bryle. Służy do śrub, otworów gwintowanych i drukowanych części gwintowanych.",
   "help.solid.torus": "Tworzy pierścień z promienia głównego wokół osi i promienia mniejszego jego okrągłego przekroju. Służy do o-ringów, uchwytów i okrągłych wałeczków.",
   "help.solid.transform_face": "Przesuwa lub obraca zaznaczoną ścianę. Otaczające ściany wydłużają się lub skracają, aby się z nią spotkać. Przesunięcie płaskiej ściany we własnej płaszczyźnie nie zmienia bryły.",
-  "help.solid.vertex_chamfer": "Ścina narożnik, w którym schodzą się trzy proste krawędzie, jedną płaską ścianą, w zadanej odległości wzdłuż każdej krawędzi. Służy do usunięcia ostrego zewnętrznego narożnika bloku lub płyty. Narożniki są zapamiętane jako punkty: gdy zmiana rozmiaru przesunie narożnik, edytuj operację i wskaż go ponownie.",
+  "help.solid.vertex_chamfer": "Ścina narożnik, w którym schodzą się trzy proste krawędzie, jedną płaską ścianą, w zadanej odległości wzdłuż każdej krawędzi. Służy do usunięcia ostrego zewnętrznego narożnika bloku lub płyty.",
   "help.solid.web": "Dodaje cienką ściankę wzdłuż każdej otwartej krzywej szkicu, każdą wypełnioną do najbliższych ścian bryły. Służy do siatki ścianek podpierających wewnątrz obudów i tacek.",
   "help.solid.wedge": "Tworzy klin z rozmiaru pudełka oraz rozpiętości X i Z jego ściany wzdłuż Y, od punktu narożnego. Służy do ramp, zbieżnych bloków i graniastosłupów trójkątnych bez wcześniejszego rysowania szkicu.",
   "help.surface.blend": "Tworzy powierzchnię łączącą krawędzie dwóch brył, styczną lub o ciągłej krzywiźnie względem obu. Służy do gładkiego połączenia dwóch powierzchni przez lukę.",

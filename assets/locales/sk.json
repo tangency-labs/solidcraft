@@ -4383,7 +4383,7 @@
   "help.solid.thread": "Na valcovej stene vytvorí metrický závit ISO. Závit možno zobraziť symbolicky alebo vyrezať do telesa. Použite na skrutky, závitové otvory a tlačené závitové súčiastky.",
   "help.solid.torus": "Vytvorí prstenec podľa hlavného polomeru okolo osi a malého polomeru kruhového prierezu. Použite na tesniace O-krúžky, rukoväti a oblé obruby.",
   "help.solid.transform_face": "Presunie alebo otočí vybranú stenu. Okolité steny sa predĺžia alebo orežú tak, aby na ňu nadväzovali. Posun rovinnej steny v jej vlastnej rovine teleso nezmení.",
-  "help.solid.vertex_chamfer": "V mieste styku troch priamych hrán odreže roh jednou rovinou v zadaných vzdialenostiach pozdĺž hrán. Odstráni tak ostrý vonkajší roh bloku alebo dosky. Rohy sa ukladajú ako body. Ak zmena rozmerov posunie roh, upravte prvok a vyberte roh znova.",
+  "help.solid.vertex_chamfer": "V mieste styku troch priamych hrán odreže roh jednou rovinou v zadaných vzdialenostiach pozdĺž hrán. Odstráni tak ostrý vonkajší roh bloku alebo dosky.",
   "help.solid.web": "Pozdĺž každej otvorenej krivky náčrtu vytvorí tenkú stenu siahajúcu po najbližšie steny telesa. Použite na mriežku výstužných priečok v krytoch a vaničkách.",
   "help.solid.wedge": "Z rohového bodu vytvorí klin podľa rozmerov kvádra a rozsahu jeho steny v smeroch X a Z pozdĺž osi Y. Bez náčrtu tak vytvoríte rampu, zúžený blok alebo trojboký hranol.",
   "help.surface.blend": "Prepojí hrany dvoch telies plochou s dotyčnicovou spojitosťou alebo spojitou krivosťou na oboch stranách. Použite na plynulé preklenutie medzery medzi plochami.",

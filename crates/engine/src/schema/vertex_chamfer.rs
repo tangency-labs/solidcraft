@@ -42,8 +42,8 @@ impl JsonSchema for VertexPoints {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct VertexChamferParams {
-    /// The vertices whose corners to cut off: a point at each. The corners are kept as points,
-    /// not as the edges that meet there: when a change of size moves a corner, pick it again.
+    /// The vertices whose corners to cut off: a point at each. Each is kept by the faces that meet
+    /// there, so the cut stays on its corner when a change of size moves it.
     pub vertices: VertexPoints,
     /// How far along each edge from the vertex the cut passes: along the edge leaving the vertex
     /// most along X when `distance2` or `distance3` is given. More than 0 and shorter than the

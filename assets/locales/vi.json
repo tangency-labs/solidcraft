@@ -4607,7 +4607,7 @@
   "help.solid.thread": "Thêm ren hệ mét ISO lên mặt trụ, dưới dạng ren biểu diễn hoặc cắt vào thân khối. Dùng cho bu lông, lỗ ren và các chi tiết ren được in.",
   "help.solid.torus": "Tạo khối vòng từ bán kính lớn quanh trục và bán kính nhỏ của tiết diện tròn. Dùng cho vòng đệm kín, tay cầm và gờ tròn dạng vòng.",
   "help.solid.transform_face": "Di chuyển hoặc xoay mặt đã chọn. Các mặt liền kề được kéo dài hoặc cắt bớt để gặp mặt đó. Trượt một mặt phẳng dọc theo chính nó không làm thay đổi khối rắn.",
-  "help.solid.vertex_chamfer": "Cắt bỏ góc nơi ba cạnh thẳng gặp nhau bằng một mặt phẳng, cách đỉnh một khoảng bạn đặt dọc theo mỗi cạnh. Dùng để loại bỏ góc ngoài sắc nhọn của khối hoặc tấm. Các góc được lưu dưới dạng điểm: khi thay đổi kích thước làm góc dịch chuyển, hãy chỉnh sửa tính năng và chọn lại góc đó.",
+  "help.solid.vertex_chamfer": "Cắt bỏ góc nơi ba cạnh thẳng gặp nhau bằng một mặt phẳng, cách đỉnh một khoảng bạn đặt dọc theo mỗi cạnh. Dùng để loại bỏ góc ngoài sắc nhọn của khối hoặc tấm.",
   "help.solid.web": "Thêm thành mỏng dọc theo mỗi đường cong phác thảo hở, mỗi thành kéo đầy tới các mặt kế tiếp của thân khối. Dùng để tạo mạng lưới gân đỡ bên trong vỏ hộp và khay.",
   "help.solid.wedge": "Tạo hình nêm từ kích thước hộp và khoảng X, Z của mặt dọc theo trục Y, tính từ một điểm góc. Dùng cho mặt dốc, khối vát và lăng trụ tam giác mà không cần vẽ phác thảo trước.",
   "help.surface.blend": "Tạo mặt cong nối các cạnh của hai thân khối, tiếp tuyến hoặc liên tục độ cong với cả hai. Dùng để nối hai mặt cong mượt qua một khoảng hở.",

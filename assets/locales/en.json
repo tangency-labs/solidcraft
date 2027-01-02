@@ -4605,7 +4605,7 @@
   "help.solid.thread": "Adds an ISO metric thread to a cylindrical face, either as a cosmetic thread or cut into the body. Use it for bolts, threaded holes and printed screw parts.",
   "help.solid.torus": "Creates a ring from a major radius around its axis and a minor radius for its round section. Use it for O-rings, handles and round beads.",
   "help.solid.transform_face": "Moves or rotates the selected face. The surrounding faces extend or trim to meet it. Sliding a flat face along its own plane leaves the solid unchanged.",
-  "help.solid.vertex_chamfer": "Cuts off the corner where three straight edges meet with one flat face, at the distance you set along each edge. Use it to take a sharp outside corner off a block or a plate. The corners are kept as points: when a change of size moves a corner, edit the feature and pick it again.",
+  "help.solid.vertex_chamfer": "Cuts off the corner where three straight edges meet with one flat face, at the distance you set along each edge. Use it to take a sharp outside corner off a block or a plate.",
   "help.solid.web": "Adds a thin wall along each open sketch curve, each filled out to the next faces of the body. Use it for a grid of supporting walls inside housings and trays.",
   "help.solid.wedge": "Creates a wedge from a box size and the X and Z spans of its face along Y, from a corner point. Use it for ramps, tapered blocks and triangular prisms without drawing a sketch first.",
   "help.surface.blend": "Creates a surface that bridges the edges of two bodies, tangent or curvature continuous to both. Use it to join two surfaces smoothly across a gap.",

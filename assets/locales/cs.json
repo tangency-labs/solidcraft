@@ -4045,7 +4045,7 @@
   "help.solid.thread": "Přidá metrický závit ISO na válcovou plochu, buď jako kosmetický závit, nebo vyříznutý do tělesa. Použijte to pro šrouby, závitové otvory a tištěné šroubové díly.",
   "help.solid.torus": "Vytvoří anuloid, tedy prstenec, z hlavního poloměru kolem jeho osy a vedlejšího poloměru jeho kulatého průřezu. Použijte to pro O-kroužky, držadla a kulaté korálky.",
   "help.solid.transform_face": "Posune nebo otočí vybranou plochu. Okolní plochy se prodlouží nebo oříznou, aby na ni navazovaly. Posun rovinné plochy v její vlastní rovině těleso nezmění.",
-  "help.solid.vertex_chamfer": "Odřízne roh, kde se stýkají tři přímé hrany, jednou rovinnou plochou ve vzdálenosti zadané podél každé hrany. Použijte ho k odstranění ostrého vnějšího rohu kvádru nebo desky. Rohy se ukládají jako body: když změna rozměru roh posune, upravte prvek a vyberte ho znovu.",
+  "help.solid.vertex_chamfer": "Odřízne roh, kde se stýkají tři přímé hrany, jednou rovinnou plochou ve vzdálenosti zadané podél každé hrany. Použijte ho k odstranění ostrého vnějšího rohu kvádru nebo desky.",
   "help.solid.web": "Přidá tenkou stěnu podél každé otevřené křivky náčrtu, každou vyplněnou až k nejbližším plochám tělesa. Použijte to pro mřížku podpůrných stěn uvnitř krytů a táců.",
   "help.solid.wedge": "Vytvoří klín z rozměrů kvádru a rozpětí X a Z jeho plochy podél Y, od rohového bodu. Použijte to pro rampy, zkosené bloky a trojboké hranoly bez kreslení náčrtu.",
   "help.surface.blend": "Vytvoří plochu, která překlenuje hrany dvou těles, tečně nebo spojitě v křivosti k oběma. Použijte to k hladkému spojení dvou ploch přes mezeru.",

@@ -3440,7 +3440,7 @@
   "help.solid.thread": "Adiciona uma rosca métrica ISO a uma face cilíndrica, como rosca cosmética ou cortada no corpo. Use para parafusos, furos roscados e peças roscadas impressas.",
   "help.solid.torus": "Cria um anel a partir de um raio maior em torno do eixo e de um raio menor para a seção redonda. Use para anéis de vedação, alças e frisos redondos.",
   "help.solid.transform_face": "Move ou gira a face selecionada. As faces circundantes se estendem ou cortam para encontrá-la. Deslizar uma face plana ao longo de seu próprio plano deixa o sólido inalterado.",
-  "help.solid.vertex_chamfer": "Corta o canto onde três arestas retas se encontram com uma face plana, na distância definida ao longo de cada aresta. Use para remover um canto externo vivo de um bloco ou de uma chapa. Os cantos são mantidos como pontos: quando uma mudança de tamanho mover um canto, edite o recurso e escolha-o novamente.",
+  "help.solid.vertex_chamfer": "Corta o canto onde três arestas retas se encontram com uma face plana, na distância definida ao longo de cada aresta. Use para remover um canto externo vivo de um bloco ou de uma chapa.",
   "help.solid.web": "Adiciona uma parede fina ao longo de cada curva de esboço aberta, cada uma preenchida até as próximas faces do corpo. Use para uma grade de paredes de apoio dentro de carcaças e bandejas.",
   "help.surface.blend": "Cria uma superfície que liga as arestas de dois corpos, tangente ou com continuidade de curvatura com ambos. Use para unir suavemente duas superfícies através de uma abertura.",
   "help.surface.boundary": "Cria uma superfície que preenche um laço de duas a quatro curvas de esboço, ou uma rede de curvas. Use para painéis de forma livre definidos por suas bordas.",

@@ -3883,7 +3883,7 @@
   "help.solid.thread": "Silindirik bir yüze, kozmetik diş olarak ya da gövdeye kesilmiş olarak bir ISO metrik diş ekler. Cıvatalar, dişli delikler ve basılmış vida parçaları için kullanın.",
   "help.solid.torus": "Ekseni etrafındaki bir büyük yarıçap ve yuvarlak kesiti için bir küçük yarıçaptan halka oluşturur. O-ringler, saplar ve yuvarlak boncuklar için kullanın.",
   "help.solid.transform_face": "Seçili yüzü taşır veya döndürür. Çevre yüzler onu karşılamak için uzar veya kırpılır. Düz bir yüzü kendi düzlemi boyunca kaydırmak katıyı değiştirmez.",
-  "help.solid.vertex_chamfer": "Üç düz kenarın buluştuğu köşeyi, belirlediğiniz mesafede tek bir düz yüzle keser. Bir bloğun veya plakanın keskin dış köşesini almak için kullanın. Köşeler nokta olarak tutulur: boyut değişimi bir köşeyi taşırsa özelliği düzenleyin ve yeniden seçin.",
+  "help.solid.vertex_chamfer": "Üç düz kenarın buluştuğu köşeyi, belirlediğiniz mesafede tek bir düz yüzle keser. Bir bloğun veya plakanın keskin dış köşesini almak için kullanın.",
   "help.solid.web": "Her açık eskiz eğrisi boyunca, her biri gövdenin bir sonraki yüzlerine kadar uzanan ince bir cidar ekler. Kasaların ve tepsilerin içindeki destek cidarlarından oluşan bir ızgara için kullanın.",
   "help.solid.wedge": "Bir köşe noktasından başlayarak kutu boyutu ve yüzünün Y boyunca X ve Z açıklıklarıyla kama oluşturur. Önce eskiz çizmeden rampalar, konik bloklar ve üçgen prizmalar için kullanın.",
   "help.surface.blend": "İki gövdenin kenarları arasında köprü kuran, ikisine de teğet veya eğrilik sürekli bir yüzey oluşturur. İki yüzeyi bir boşluk boyunca pürüzsüzce birleştirmek için kullanın.",

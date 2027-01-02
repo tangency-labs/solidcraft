@@ -18634,7 +18634,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::VertexChamfer { vertices, body, .. } => {
+        FeatureKind::VertexChamfer { body, .. } => {
             let mut d = start("solid.vertex_chamfer")?;
             d.kind = Kind::simple_restore(&f.kind)?;
             if let Some(inp) = d.inputs.first_mut() {
@@ -18658,7 +18658,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         .min_by(|a, b| a.0.total_cmp(&b.0))
                         .map_or(p, |(_, q)| q)
                 };
-                inp.items = vertices.iter().map(|p| Sel::Vertex { body: body.clone(), point: world(p.0) }).collect();
+                // Where each corner is now, which an earlier change may have moved (#46527).
+                let now = solidcraft_engine::doc::chamfered_vertices_now(&s.model.state_before(f.id), &f);
+                inp.items = now.into_iter().map(|p| Sel::Vertex { body: body.clone(), point: world(p) }).collect();
             }
             d
         }

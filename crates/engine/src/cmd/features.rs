@@ -1891,6 +1891,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
                 solidcraft_doc::edge_names_for(&st, body, &solidcraft_doc::plain(edges)),
             )
         }
+        // A vertex chamfer follows its vertices by name, as a blend does its edges (#46527).
+        FeatureKind::VertexChamfer { .. } => (Vec::new(), solidcraft_doc::vertex_chamfer_names(&s.model.state(), &kind, None)),
         // A path along a body's edges follows each edge by name, as a blend does (#35212).
         kind if kind.edge_path().is_some() => (Vec::new(), solidcraft_doc::edge_path_names(&s.doc, &s.model.state(), s.active_component, kind)),
         // Sheet metal edges are named by the sheet model.

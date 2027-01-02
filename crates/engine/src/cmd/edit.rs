@@ -3567,6 +3567,19 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         nf.edge_refs = refs;
         nf.edge_names = names;
     }
+    // New vertices for a vertex chamfer, or the saved ones sent again: their names now (#46527). Past
+    // the history marker none can be named: on the same body the saved ones keep theirs, as a
+    // path's edges do.
+    if let (FeatureKind::VertexChamfer { vertices: a, body, .. }, FeatureKind::VertexChamfer { vertices: b, body: was, .. }) = (&nf.kind, &f.kind)
+        && (a != b || body != was || sets_path(set, "vertices"))
+    {
+        nf.edge_names = if unbuilt_before {
+            if body == was { solidcraft_doc::kept_vertex_names(&f, &nf.kind) } else { Vec::new() }
+        } else {
+            s.flush_deferred_edits_checked()?;
+            solidcraft_doc::vertex_chamfer_names(&s.model.state_before(id), &nf.kind, Some(&f))
+        };
+    }
     // New edges for a path along a body's edges (or edges re-sent at the same coordinates): the names
     // of the edges there now, so the path follows them when an earlier feature moves them (#35212).
     if let Some(path) = nf.kind.edge_path() {

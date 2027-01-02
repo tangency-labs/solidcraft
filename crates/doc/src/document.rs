@@ -2034,7 +2034,9 @@ pub enum FeatureKind {
     /// along the edge leaving the vertex most along X, the second along the one of the others
     /// most along Y, the third along the last. See `kernel::chamfer_vertices`.
     VertexChamfer {
-        /// A point at each vertex to chamfer (each finds the nearest vertex).
+        /// A point at each vertex to chamfer. The feature's `edge_names` hold the name of each of
+        /// those vertices, which finds it again when an earlier change moves it; a vertex without
+        /// one is the nearest to its point (`format/pending/vertex-chamfer-corner-names.rs`).
         vertices: Vec<Position>,
         #[walk(length = "Distance")]
         distance: Expr,
@@ -8283,7 +8285,8 @@ pub struct Feature {
     /// one a name, [`crate::EdgeRef::NONE`] for a pick with none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edge_refs: Vec<crate::EdgeRef>,
-    /// Persistent names of the picked edges (resolved first; see `naming`).
+    /// Persistent names of the picked edges (resolved first; see `naming`). A vertex chamfer's picks
+    /// are vertices, each named by the faces that meet at it ([`crate::naming::vertex_names`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edge_names: Vec<String>,
     /// Persistent names of the faces at the feature's face points (`FeatureKind::face_points`).

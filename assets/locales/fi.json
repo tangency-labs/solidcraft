@@ -4052,7 +4052,7 @@
   "help.solid.thread": "Lisää ISO-metrisen kierteen sylinterimäiselle pinnalle joko kosmeettisena kierteenä tai kappaleeseen leikattuna. Käytä sitä pultteihin, kierrereikiin ja tulostettaviin ruuviosiin.",
   "help.solid.torus": "Luo renkaan akselin ympäri mitatusta isosäteestä ja pyöreän poikkileikkauksen pikkusäteestä. Käytä sitä O-renkaisiin, kahvoihin ja pyöreisiin reunalistoihin.",
   "help.solid.transform_face": "Siirtää tai kiertää valittua pintaa. Ympäröivät pinnat jatkuvat tai trimmautuvat kohtaamaan sen. Tasopinnan liu'uttaminen sen omaa tasoa pitkin jättää solidin ennalleen.",
-  "help.solid.vertex_chamfer": "Leikkaa pois kolmen suoran särmän kohtaamiskulman yhdellä tasopinnalla asettamallasi etäisyydellä kutakin särmää pitkin. Käytä sitä terävän ulkokulman poistamiseen lohkosta tai levystä. Kulmat säilytetään pisteinä: kun kokomuutos siirtää kulmaa, muokkaa piirrettä ja valitse kulma uudelleen.",
+  "help.solid.vertex_chamfer": "Leikkaa pois kolmen suoran särmän kohtaamiskulman yhdellä tasopinnalla asettamallasi etäisyydellä kutakin särmää pitkin. Käytä sitä terävän ulkokulman poistamiseen lohkosta tai levystä.",
   "help.solid.web": "Lisää ohuen seinämän jokaista avointa luonnoskäyrää pitkin ja täyttää kunkin kappaleen seuraaviin pintoihin asti. Käytä sitä tukiseinämien ruudukkoon koteloiden ja alustojen sisällä.",
   "help.solid.wedge": "Luo kiilan laatikon koosta ja sen Y-suuntaisen pinnan X- ja Z-ulottuvuuksista kulmapisteestä alkaen. Käytä sitä ramppeihin, kapeneviin lohkoihin ja kolmioprismoihin ilman, että piirrät ensin luonnosta.",
   "help.surface.blend": "Luo pinnan, joka yhdistää kahden kappaleen särmät tangentiaalisesti tai kaarevuusjatkuvasti molempiin. Käytä sitä yhdistämään kaksi pintaa sulavasti raon yli.",

@@ -3,7 +3,7 @@ Cut a sharp outside corner off a solid with one flat face: the corner where thre
 #### Before you start
 
 - You need a solid body with a convex corner where exactly three straight edges meet, like the corner of a block. The three faces around it must be flat.
-- Vertex Chamfer has no dialog of its own yet. Run it from a script, the command line or an assistant, giving a point at each corner to cut. A point away from every corner is refused.
+- Pick the corners and set the distances in its window. A script, the command line or an assistant gives a point at each corner to cut; a point away from every corner is refused.
 - To bevel a whole edge instead of one corner, use Chamfer.
 
 #### Options
@@ -30,7 +30,7 @@ Cut a sharp outside corner off a solid with one flat face: the corner where thre
 - **Don't** pick a corner with a curved edge or a curved face beside it, or one where more or fewer than three edges meet. Use Fillet or Chamfer on its edges instead.
 - **Don't** set a distance as long as the edge it runs along, or longer: the cut must end before the edge's other end.
 - **Don't** cut two corners at the ends of one edge with distances that reach each other along it: the two cuts would overlap, so they are refused. Make the distances smaller, so that together they stay shorter than the edge.
-- **Do** pick the corners again when a size changes. The corners are kept as points, not as the edges that meet there: when a change of size moves a corner, run Vertex Chamfer again with the new points (or update `vertices` via `timeline.edit`), or the feature is refused with "no vertex at" that point.
+- The cut stays on its corner when a change of size moves the corner. A Vertex Chamfer saved by an older version keeps its corners as points instead: edit it and pick the corners again once, and they follow from then on.
 - Each refusal names its reason and leaves the body as it was.
 
 #### See also

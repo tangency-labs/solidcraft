@@ -3651,7 +3651,7 @@
   "help.solid.thread": "Pievieno cilindriskai skaldnei ISO metrisko vītni – kā kosmētisku vītni vai iegrieztu ķermenī. Izmantojiet to bultskrūvēm, vītņotiem caurumiem un drukātām skrūvju detaļām.",
   "help.solid.torus": "Izveido gredzenu no lielā rādiusa ap tā asi un mazā rādiusa tā apaļajam šķērsgriezumam. Izmantojiet to O veida blīvgredzeniem, rokturiem un apaļām apmalēm.",
   "help.solid.transform_face": "Pārvieto vai pagriež atlasīto skaldni. Apkārtējās skaldnes pagarinās vai apgriežas, lai ar to satiktos. Plakanas skaldnes bīdīšana pa tās pašas plakni cietķermeni nemaina.",
-  "help.solid.vertex_chamfer": "Nogriež stūri, kur satiekas trīs taisnas šķautnes, ar vienu plakanu skaldni jūsu iestatītajā attālumā gar katru šķautni. Izmantojiet to, lai noņemtu asu ārējo stūri blokam vai plāksnei. Stūri tiek saglabāti kā punkti: ja izmēra maiņa pārvieto stūri, rediģējiet operāciju un izvēlieties to vēlreiz.",
+  "help.solid.vertex_chamfer": "Nogriež stūri, kur satiekas trīs taisnas šķautnes, ar vienu plakanu skaldni jūsu iestatītajā attālumā gar katru šķautni. Izmantojiet to, lai noņemtu asu ārējo stūri blokam vai plāksnei.",
   "help.solid.web": "Pievieno plānu sienu gar katru atvērtu skices līkni, katru aizpildītu līdz tuvākajām ķermeņa skaldnēm. Izmantojiet to atbalsta sienu režģim korpusos un paplātēs.",
   "help.surface.blend": "Izveido virsmu, kas savieno divu ķermeņu šķautnes ar pieskari vai izliekuma nepārtrauktību pret abām. Izmantojiet to, lai gludi savienotu divas virsmas pāri spraugai.",
   "help.surface.boundary": "Izveido virsmu, kas aizpilda divu līdz četru skices līkņu cilpu vai līkņu tīklu. Izmantojiet to brīvas formas paneļiem, ko nosaka to malas.",
