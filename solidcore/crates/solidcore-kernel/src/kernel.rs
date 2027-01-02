@@ -301,11 +301,14 @@ enum Note {
     Between = 1 << 28,
     /// A thin strip of two flat faces lacked edges ([`ContactReadings::with_strip_edges`], #43110).
     StripEdges = 1 << 29,
+    /// Two flat faces that cross at a hair's angle were read at an edge farther off them
+    /// ([`ContactReadings::at_crossings`]).
+    CrossingPlanes = 1 << 30,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 30] = [
+    const ALL: [Self; 31] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -336,6 +339,7 @@ impl Note {
         Self::PointPastTolerance,
         Self::Between,
         Self::StripEdges,
+        Self::CrossingPlanes,
     ];
 }
 
@@ -511,6 +515,8 @@ pub struct ContactReadings {
     traces_turned_walls: bool,
     /// Whether the pieces of a thin band are left to the radial sectors ([`Self::by_sectors`]).
     by_sectors: bool,
+    /// Whether two planes at a hair's angle are read where they cross ([`Self::at_crossings`]).
+    at_crossings: bool,
     /// The corner identifications of this Boolean, observed without a geometry query.
     glue_corners: GlueCorners,
 }
@@ -1097,6 +1103,36 @@ impl ContactReadings {
     #[must_use]
     pub fn proved_a_band_piece(&self) -> bool {
         self.has(Note::BandPiece)
+    }
+
+    /// These readings, with the side of two flat faces that cross at a hair's angle read at the
+    /// edge they cross in, and not at one that lies farther off them
+    /// (`boolean::wall_strips::planes_cross_at_another_edge`, not upstream,
+    /// tangency-labs/solidcraft#32811). What is built so is refused where a face goes with the
+    /// wrong side by more than the tolerances. They note into the same record.
+    #[must_use]
+    pub fn at_crossings(&self) -> Self {
+        Self {
+            at_crossings: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether two such faces are read where they cross ([`Self::at_crossings`]).
+    pub(crate) const fn reads_at_crossings(&self) -> bool {
+        self.at_crossings
+    }
+
+    /// Notes that two such faces were read at an edge that lies farther off them.
+    pub(crate) fn note_crossing_planes(&self) {
+        self.keep(Note::CrossingPlanes);
+    }
+
+    /// Whether two such faces were read at an edge that lies farther off them, so an operation
+    /// that failed with these may succeed with [`Self::at_crossings`].
+    #[must_use]
+    pub fn had_crossing_planes(&self) -> bool {
+        self.has(Note::CrossingPlanes)
     }
 
     /// Keeps `note`.
@@ -5894,10 +5930,11 @@ mod tests {
                     readings.had_line_beside(),
                     readings.took_a_walls_own_curve(),
                     readings.lacked_strip_edges(),
+                    readings.had_crossing_planes(),
                 ],
             )
         };
-        let none = [false; 9];
+        let none = [false; 10];
         assert_eq!(read(|_| ()), (vec![], none));
         assert_eq!(
             read(|r| r.note(true)),
@@ -5917,7 +5954,7 @@ mod tests {
         assert!(with_edges.takes_one_patch() && with_edges.takes_strip_edges());
         assert!(!with_edges.touched_along_a_strip() && !with_edges.lacked_strip_edges());
         assert!(!one_patch.takes_strip_edges());
-        let taken: [Take; 9] = [
+        let taken: [Take; 10] = [
             ContactReadings::note_exact,
             ContactReadings::note_pair_turned,
             ContactReadings::note_hook_in_doubt,
@@ -5930,6 +5967,7 @@ mod tests {
             ContactReadings::note_line_beside,
             ContactReadings::note_walls_own_curve,
             |r| assert!(!r.takes_strip_edges()),
+            ContactReadings::note_crossing_planes,
         ];
         for (at, take) in taken.into_iter().enumerate() {
             let mut alone = none;

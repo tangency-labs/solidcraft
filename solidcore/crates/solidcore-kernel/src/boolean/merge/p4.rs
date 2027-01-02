@@ -79,7 +79,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use super::p1::{self, MergeOptions};
 use crate::boolean::band_pieces::{piece_region, Operand};
 use crate::boolean::wall_strips::{
-    is_cylinder_wall, outside_sliver, strip_witness, touching_strip,
+    is_cylinder_wall, outside_sliver, planes_cross_at_another_edge, strip_witness, touching_strip,
 };
 use crate::error::boolean::{BooleanFailure, BooleanStage};
 use crate::error::{ignored, Failure, Result, SolidError};
@@ -90,6 +90,7 @@ use crate::geom::attribute::{
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::context::{MarkLock, MarkType};
 use crate::geom::extent3d::Extent3d;
+use crate::geom::tol::contact_tol_3d;
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
@@ -2119,6 +2120,38 @@ fn classify_edge_faces(
             }
             continue;
         }
+        // Not upstream (#32811): at an edge that lies off the plane of a face it is related to, two
+        // planes crossing at a hair's angle show the wrong side or none. Where they cross at
+        // another common edge, an operation that fails is done again with the face classified there
+        // (`planes_cross_at_another_edge`, `ContactReadings::at_crossings`).
+        if !source_marked {
+            let elsewhere = if reverse {
+                planes_cross_at_another_edge(
+                    kernels.other(),
+                    other,
+                    source_face,
+                    primary,
+                    (other_edge, edge_id),
+                    [&state.other_edges, &state.edges],
+                )?
+            } else {
+                planes_cross_at_another_edge(
+                    kernels.primary,
+                    primary,
+                    source_face,
+                    other,
+                    (edge_id, other_edge),
+                    [&state.edges, &state.other_edges],
+                )?
+            };
+            if elsewhere {
+                let readings = kernels.primary.contact_readings();
+                if readings.reads_at_crossings() {
+                    continue;
+                }
+                readings.note_crossing_planes();
+            }
+        }
         if !source_marked
             && classify_outside_slivers(
                 kernels,
@@ -2916,6 +2949,80 @@ fn open_loop_evidence(
         Err(e) if e.is_cancelled() => Err(e),
         Ok(()) | Err(_) => Ok(proved),
     }
+}
+
+/// Not upstream (#32811): a classified face with an edge of its own, one the bodies do not share,
+/// that goes through the other operand's other side: a point of the edge lies in a region there,
+/// clear of its boundary by more than the edge's tolerance and the contact tolerance, that gives the
+/// class the face does not have. Two walls within a hair of each other can cross along a curve that
+/// was not found. Each then stays one face across it, and its whole side goes with the piece at one
+/// common edge. The walls meet at no clear angle there, so [`sector_conflict`] does not ask. Such a
+/// face is asked only with [`crate::kernel::ContactReadings::at_crossings`].
+///
+/// # Errors
+///
+/// The B-rep walks'; a cancellation. A point that cannot be classified shows nothing.
+fn across_by_its_edges(
+    kernels: &mut BooleanKernels<'_>,
+    primary: &mut Brep,
+    other: &mut Brep,
+    state: &ManifoldState,
+    operation: BooleanOperation,
+    faces: &Faces,
+) -> Result<Option<(SectorConflict, Point3)>> {
+    leaving_nothing(primary, other, |mut primary, mut other| {
+        for in_other in [false, true] {
+            let (source_k, opposite_k): (&Kernel, &Kernel) = if in_other {
+                (kernels.other(), &*kernels.primary)
+            } else {
+                (&*kernels.primary, kernels.other())
+            };
+            let (source, opposite, common, classes) = if in_other {
+                let classes = recorded_classes(&faces.other_keep, &faces.other_delete);
+                (&*other, primary.edit()?, &state.other_edges, classes)
+            } else {
+                let classes = recorded_classes(&faces.keep, &faces.delete);
+                (&*primary, other.edit()?, &state.edges, classes)
+            };
+            let query = BrepQuery::of_brep(opposite);
+            for (face, recorded) in classes {
+                let Some(recorded) = recorded else {
+                    continue;
+                };
+                for edge in crate::topology::face::p4::edges(source, face, None, false, None)? {
+                    let data = source.edge(edge)?;
+                    let Some(curve) = data.curve.as_ref().filter(|_| !common.contains(&edge))
+                    else {
+                        continue;
+                    };
+                    let clear = data.tolerance + contact_tol_3d(source_k);
+                    for s in [0.25, 0.5, 0.75] {
+                        let at = curve.evaluate_point(source_k, data.interval.evaluate(s))?;
+                        let located = ignored(p1::classify_point_unedited(
+                            opposite_k, &query, opposite, at, clear, true,
+                        ))?;
+                        let region = located
+                            .filter(|l| l.point_class() == PointClassType::Region)
+                            .and_then(|l| l.object());
+                        let Some(EntityRef::Region(region)) = region else {
+                            continue;
+                        };
+                        let keep = decided_void(opposite, region)?
+                            .and_then(|void| region_keep(operation, in_other, void, None));
+                        if keep.is_some_and(|k| k != recorded) {
+                            let conflict = SectorConflict {
+                                face,
+                                edge,
+                                in_other,
+                            };
+                            return Ok(Some((conflict, at)));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    })
 }
 
 /// `read`'s answer, with both B-reps left as a snapshot of each put back would leave them: with
@@ -5439,6 +5546,22 @@ fn editing_stages(
     if operation == BooleanOperation::ImprintClassify || options.imprint_and_classify_faces {
         label_classification(state, intersector, faces, attributes)?;
         return Ok(true);
+    }
+    if kernels.primary.contact_readings().reads_at_crossings() {
+        if let Some((conflict, at)) =
+            across_by_its_edges(kernels, primary, other, state, operation, faces)?
+        {
+            return Err(SolidError::boolean(
+                OP,
+                BooleanFailure::LoopLeftOpenAcrossCut {
+                    face: conflict.face,
+                    edge: conflict.edge,
+                    in_other: conflict.in_other,
+                    result_empty: faces.keep.is_empty() && faces.other_keep.is_empty(),
+                    misplaced: Some(at),
+                },
+            ));
+        }
     }
     // A difference has no union-leak refusal to give priority to. Once a
     // classified face has a proved witness across the open cut, copying the

@@ -1660,8 +1660,9 @@ fn a_thin_strip_is_one_patch_only_where_no_try_before_stands() {
         Unsplit,
         Apart,
         OnePatch,
+        Crossed,
     }
-    use Try::{Apart, First, OnePatch, Unsplit};
+    use Try::{Apart, Crossed, First, OnePatch, Unsplit};
     all_fixes();
     let prism = |outline: [[f64; 2]; 4], from: f64, to: f64| {
         let region = Region2 {
@@ -1721,11 +1722,13 @@ fn a_thin_strip_is_one_patch_only_where_no_try_before_stands() {
                     let c = c.borrow();
                     let shown = format!("{c:?}");
                     let on = |reading: &str| shown.contains(&format!("{reading}: true"));
-                    match (c.is_strict(), on("all_over"), on("one_patch")) {
-                        (false, false, false) => First,
-                        (true, false, false) => Unsplit,
-                        (false, true, false) => Apart,
-                        (false, false, true) => OnePatch,
+                    let strict = c.is_strict();
+                    match (strict, on("all_over"), on("one_patch"), on("at_crossings")) {
+                        (false, false, false, false) => First,
+                        (true, false, false, false) => Unsplit,
+                        (false, true, false, false) => Apart,
+                        (false, false, true, false) => OnePatch,
+                        (false, false, false, true) => Crossed,
                         other => panic!("no such try: {other:?}"),
                     }
                 });
@@ -1743,8 +1746,11 @@ fn a_thin_strip_is_one_patch_only_where_no_try_before_stands() {
     assert_eq!(tries(Some(First)), (First, vec![First]));
     assert_eq!(tries(Some(Unsplit)), (Unsplit, vec![First, Unsplit]));
     assert_eq!(tries(Some(Apart)), (Apart, vec![First, Unsplit, Apart]));
-    let every = vec![First, Unsplit, Apart, OnePatch];
-    assert_eq!(tries(Some(OnePatch)), (OnePatch, every.clone()));
+    let patched = vec![First, Unsplit, Apart, OnePatch];
+    assert_eq!(tries(Some(OnePatch)), (OnePatch, patched));
+    // (the two walls cross at a hair's angle as well, which is tried last, #32811)
+    let every = vec![First, Unsplit, Apart, OnePatch, Crossed];
+    assert_eq!(tries(Some(Crossed)), (Crossed, every.clone()));
     assert_eq!(tries(None), (First, every));
     let later = trying_again(|| tries(Some(OnePatch)));
     assert_eq!(later, (First, vec![First, Unsplit]));
