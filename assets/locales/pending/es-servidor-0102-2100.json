@@ -25,7 +25,7 @@
     "ui.weld.symbol_only.sign": "Signo",
     "ui.weld.symbol_only.size": "Tamaño",
     "ui.weld.symbol_only.tail": "Cola",
-    "ui.weld.symbol_only.toes_blended": "Pies fundidos",
+    "ui.weld.symbol_only.toes_blended": "Pies suavizados",
     "ui.weld.symbol_only.unread": "Solo en el símbolo: «{text}» no es un número. Escribe un número, un guion para dejarlo fuera o nada para lo construido.",
     "ui.weld.symbols_apart": "Símbolos separados",
     "ui.weld.symbols_as_one": "Un símbolo con varias flechas",
