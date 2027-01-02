@@ -337,6 +337,23 @@ pub fn passages_in_band(
     b: &mut Brep,
     picked: &[(EdgeId, f64)],
 ) -> Result<Vec<BandIsland>> {
+    let mut widths = Vec::new();
+    for &(e, r) in picked {
+        widths.push((e, band_width(r, wedge_at_middle(k, b, e)?)));
+    }
+    passages_in_widths(k, b, &widths)
+}
+
+/// [`passages_in_band`] with each edge's face band width given directly (before [`BAND_MARGIN`]), as
+/// [`islands_in_widths`] takes it.
+///
+/// # Errors
+/// Those of [`passages_in_band`].
+pub fn passages_in_widths(
+    k: &mut Kernel,
+    b: &mut Brep,
+    picked: &[(EdgeId, f64)],
+) -> Result<Vec<BandIsland>> {
     let mut beside = Vec::new();
     for &(e, _) in picked {
         beside.push(edge::faces(b, e, None)?);
@@ -344,8 +361,8 @@ pub fn passages_in_band(
     let supports: BTreeSet<FaceId> = beside.iter().flatten().copied().collect();
     let mut tried: BTreeSet<FaceId> = BTreeSet::new();
     let mut found = Vec::new();
-    for (&(e, r), sides) in picked.iter().zip(&beside) {
-        let width = band_width(r, wedge_at_middle(k, b, e)?) * BAND_MARGIN;
+    for (&(e, raw_width), sides) in picked.iter().zip(&beside) {
+        let width = raw_width * BAND_MARGIN;
         if !(width.is_finite() && width > 0.0) {
             continue;
         }
@@ -470,6 +487,7 @@ fn in_void(
         bores: Vec::new(),
         brim: Vec::new(),
         fills: false,
+        passage: true,
         far: wall,
         off,
     }))
@@ -588,6 +606,8 @@ pub struct BandIsland {
     pub brim: Vec<[Point3; 2]>,
     /// Whether the band is a concave edge's, whose round adds material.
     pub fills: bool,
+    /// Whether it is a hole that opens on more than one of the faces ([`passages_in_band`]).
+    pub passage: bool,
     /// Its far face, which the probe was stepped off.
     far: FaceId,
     /// The step from the far face to the probe.
@@ -884,6 +904,7 @@ fn probe(
         bores,
         brim,
         fills: false,
+        passage: false,
         far: f,
         off,
     }))

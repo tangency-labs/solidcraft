@@ -19,7 +19,8 @@
 //!
 //! A hole that opens on two or more faces the rounds roll on (a bore right through a rib with both
 //! sides rounded) is no island, and is watched the same way, by a probe beside its wall
-//! ([`passages_in_band`]).
+//! ([`passages_in_band`]). Under chamfers of concave edges it is watched too, and where they filled
+//! it they are made once more with every feature kept in the fill.
 //!
 //! A round of concave edges watches a solid boss by more probes round its far face's own rim, on
 //! it and a little inside, since it can cover the middle of a short boss and not its far side
@@ -49,7 +50,7 @@ use std::cell::Cell;
 use solidcore::blend::band_islands::{
     chamfer_band_width, chord_radius, holds_more, islands_in_band, islands_in_widths,
     islands_rolled_onto, islands_rolled_onto_widths, left_open, may_roll_onto_islands,
-    passages_in_band, BandIsland,
+    passages_in_band, passages_in_widths, BandIsland,
 };
 use solidcore::blend::fillet_executive::session::with_features_kept_in_fills;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
@@ -156,6 +157,8 @@ struct Watched {
     part: Part,
     /// Its island is a boss with a hole in its top, in a round's fill.
     bored: bool,
+    /// Its island is a hole through the part ([`BandIsland::passage`]).
+    passage: bool,
 }
 
 /// The probes of the islands in the bands.
@@ -196,8 +199,9 @@ fn in_material(read: Option<Result<PointClass>>) -> Result<Option<bool>> {
 
 /// The probes of `islands` on `body`, each on the side it must stay on: a hole's in its void, a
 /// boss's in its material; `pieces`, whether the bosses' pieces are watched; `bosses_only`, when
-/// only solid bosses are watched (concave chamfers, solidcraft#43467, leaving buried blind bores
-/// and holes as before). `None` where there is none, or none can be read.
+/// only solid bosses and the holes through the part are watched (concave chamfers,
+/// solidcraft#43467, leaving buried blind bores and holes as before). `None` where there is none,
+/// or none can be read.
 ///
 /// # Errors
 /// A classification's cancellation, and running out of fuel.
@@ -255,7 +259,7 @@ fn watch(
             }
         }
         let kind = match first {
-            Some(PointClass::Outside) if !bosses_only => BandFeatureKind::Hole,
+            Some(PointClass::Outside) if !bosses_only || island.passage => BandFeatureKind::Hole,
             Some(PointClass::Inside) => BandFeatureKind::Boss,
             _ => continue,
         };
@@ -264,6 +268,7 @@ fn watch(
             at: island.at,
             part: Part::Whole,
             bored: !bores.is_empty(),
+            passage: island.passage,
         };
         found.probes.push(whole);
         found.points.push(point(&island.probe));
@@ -344,6 +349,18 @@ fn pitted(made: &Body, watch: &Watch) -> Result<Option<Watched>> {
     Ok(None)
 }
 
+/// The holes through the part that were `found`, or none where they cannot be read: the islands are
+/// watched all the same.
+///
+/// # Errors
+/// A cancellation.
+fn where_read(found: solidcore::Result<Vec<BandIsland>>) -> solidcore::Result<Vec<BandIsland>> {
+    match found {
+        Err(e) if !e.is_cancelled() => Ok(Vec::new()),
+        found => found,
+    }
+}
+
 /// Chamfers of `edges` with unequal or distance-angle `size` when at least one edge is concave:
 /// keeps any solid boss that pokes out of an all-concave fill (solidcraft#43467), and refuses a
 /// mixed concave/convex selection that would silently drop a boss inside a concave band. `None`
@@ -398,6 +415,7 @@ pub(super) fn chamfer_sides_over(
         }
         let mut found = islands_in_widths(k, b, &widths)?;
         found.extend(islands_rolled_onto_widths(k, b, &widths, &found)?);
+        found.extend(where_read(passages_in_widths(k, b, &widths))?);
         Ok((!found.is_empty()).then_some((found, all_concave)))
     });
     let (islands, all_concave) = match islands {
@@ -522,6 +540,7 @@ pub(super) fn round_over(
         let found = if kind == super::Blend::Chamfer {
             let mut found = islands_in_widths(k, b, &concave_picked)?;
             found.extend(islands_rolled_onto_widths(k, b, &concave_picked, &found)?);
+            found.extend(where_read(passages_in_widths(k, b, &concave_picked))?);
             found
         } else {
             // the band of a chord's round is its circle's; a curvature-continuous round's rails are
@@ -533,12 +552,7 @@ pub(super) fn round_over(
             }
             let mut found = islands_in_band(k, b, &picked)?;
             found.extend(islands_rolled_onto(k, b, &picked, &found)?);
-            match passages_in_band(k, b, &picked) {
-                Ok(passages) => found.extend(passages),
-                Err(e) if e.is_cancelled() => return Err(e),
-                // the islands are watched all the same
-                Err(_) => {}
-            }
+            found.extend(where_read(passages_in_band(k, b, &picked))?);
             found
         };
         Ok((!found.is_empty()).then_some((found, all_concave)))
@@ -597,8 +611,8 @@ pub(super) fn round_over(
 
 /// Resolves any watched probes lost by `plain`: refuses lost holes/whole bosses (unless an
 /// all-concave chamfer lost only unbored solid bosses, which [`give_back`] restores by unioning
-/// with `before`), retries with [`with_features_kept_in_fills`] for lost bores, and joins back
-/// lost boss pieces when `can_give_back` is true (all edges concave, so unioning `before` cannot
+/// with `before`), retries with [`with_features_kept_in_fills`] for lost bores and for a hole
+/// through the part that a chamfer filled, and joins back lost boss pieces when `can_give_back` is true (all edges concave, so unioning `before` cannot
 /// undo a convex cut).
 #[allow(clippy::too_many_arguments)]
 fn resolve_lost(
@@ -621,9 +635,12 @@ fn resolve_lost(
     let mut gone = lost(&plain, watch)?;
     let whole_boss_given_back =
         |w: &Watched| chamfer_fill && can_give_back && w.kind == BandFeatureKind::Boss && !w.bored;
+    // a hole through the part under a chamfer is kept as the holes in a boss are; one under a
+    // round is refused
+    let kept_open = |w: &Watched| chamfer_fill && w.passage;
     if let Some(w) = gone
         .iter()
-        .find(|w| w.part == Part::Whole && !w.bored && !whole_boss_given_back(w))
+        .find(|w| w.part == Part::Whole && !w.bored && !kept_open(w) && !whole_boss_given_back(w))
     {
         return Err(refused(w));
     }

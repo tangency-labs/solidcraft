@@ -45020,6 +45020,121 @@ fn rounds_that_would_fill_a_hole_through_a_rib_between_them_are_refused() {
     assert_eq!(b.volume(1e-10).unwrap().to_bits(), before.to_bits());
 }
 
+/// A plate 20 x 24 x 3 under z 0 with a rib 4 thick and 9 high on it, from `from` to `to` along x, and a
+/// square hole 1 x 1 right through the rib, its middle 1.5 above the plate.
+fn rib_with_a_square_hole_through_it([from, to]: [f64; 2]) -> Body {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    let rib = boolean(
+        make_box([0.0, 0.0, -3.0], [20.0, 24.0, 3.0]).unwrap(),
+        make_box([from, 10.0, 0.0], [to - from, 4.0, 9.0]).unwrap(),
+        BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    let hole = make_box([9.5, 5.0, 1.0], [1.0, 14.0, 1.0]).unwrap();
+    boolean(rib, hole, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// Chamfers of both feet of a rib in one call keep a hole right through it that both cover open, and so
+/// do chamfers all round the foot of a shorter rib. They used to fill it from side to side. By hand:
+/// the chamfers of `a` up the rib and `c` over the plate add `a c / 2` a length and, at each corner of
+/// the short rib's foot, `d^3 / 3`. The hole, 1 x 1, takes its square through the rib and through what
+/// stands before each side of it, `c (1 - 1.5 / a)` deep on average.
+#[test]
+fn chamfers_keep_a_hole_through_a_rib_between_them_open() {
+    all_fixes();
+    let plate = 20.0 * 24.0 * 3.0;
+    for d in [3.0, 4.0, 6.0] {
+        let b = rib_with_a_square_hole_through_it([0.0, 20.0]);
+        let feet = [edge_at(&b, [3.0, 10.0, 0.0]), edge_at(&b, [3.0, 14.0, 0.0])];
+        let hand = |up: f64, over: f64| {
+            plate + 20.0 * 4.0 * 9.0 + 20.0 * up * over - (4.0 + 2.0 * over * (1.0 - 1.5 / up))
+        };
+        let equal = b.copy().unwrap();
+        blend(&equal, Blend::Chamfer, &feet, &[d], &[], Corners::Filled).unwrap();
+        let made = equal.volume(1e-10).unwrap();
+        assert!(
+            (made - hand(d, d)).abs() < 1e-7,
+            "{d}: {made} against {}",
+            hand(d, d)
+        );
+        // `d` over the plate and 2.5 up the rib
+        let top = feet.map(|e| {
+            let sides = edge_faces_along(&b, e, [0.0, 0.0, 1.0]).unwrap();
+            sides[usize::from(sides[0].1 < sides[1].1)].0
+        });
+        chamfer_sides(&b, &feet, &top, d, ChamferSecond::Distance(2.5)).unwrap();
+        let made = b.volume(1e-10).unwrap();
+        assert!(
+            (made - hand(2.5, d)).abs() < 1e-7,
+            "{d} by 2.5: {made} against {}",
+            hand(2.5, d)
+        );
+    }
+    // with a blind hole of 1 x 1, 2 deep into the plate and 0.5 to 1.5 before the rib: it stays open too,
+    // and takes 2 from the plate and 3 from the chamfer of 4 over it
+    let pit = make_box([3.0, 8.5, -2.0], [1.0, 1.0, 2.0]).unwrap();
+    let b = solidcore_ops::boolean::boolean(
+        rib_with_a_square_hole_through_it([0.0, 20.0]),
+        pit,
+        solidcore_ops::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let feet = [edge_at(&b, [1.0, 10.0, 0.0]), edge_at(&b, [1.0, 14.0, 0.0])];
+    blend(&b, Blend::Chamfer, &feet, &[4.0], &[], Corners::Filled).unwrap();
+    let hand = plate + 20.0 * 4.0 * 9.0 + 20.0 * 16.0 - (4.0 + 2.0 * 2.5) - (2.0 + 3.0);
+    let made = b.volume(1e-10).unwrap();
+    assert!(
+        (made - hand).abs() < 1e-7,
+        "a blind hole too: {made} against {hand}"
+    );
+    let b = rib_with_a_square_hole_through_it([5.0, 15.0]);
+    let foot = [[7.0, 10.0], [7.0, 14.0], [5.0, 12.0], [15.0, 12.0]]
+        .map(|[x, y]| edge_at(&b, [x, y, 0.0]));
+    blend(&b, Blend::Chamfer, &foot, &[4.0], &[], Corners::Filled).unwrap();
+    let hand = plate + 10.0 * 4.0 * 9.0 + 28.0 * 8.0 + 4.0 * 64.0 / 3.0 - (4.0 + 2.0 * 2.5);
+    let made = b.volume(1e-10).unwrap();
+    assert!(
+        (made - hand).abs() < 1e-7,
+        "all round: {made} against {hand}"
+    );
+    // the plate's 6 faces, the rib's 5, 4 chamfers and the hole's 4 walls, each wall in one piece: 12
+    // edges of the plate, 4 along the foot, 4 at its corners, 4 where the chamfers end on the rib, the
+    // rib's 8 above them, and the hole's 4 along it and 8 round its mouths
+    assert_eq!(counts(&b), [19, 44, 28]);
+}
+
+/// How many faces, edges and vertices `body` has.
+fn counts(body: &Body) -> [usize; 3] {
+    let (record, _) = body.to_record().unwrap();
+    [
+        record.faces.len(),
+        record.edges.len(),
+        record.vertices.len(),
+    ]
+}
+
+/// A round of 5 on a plate's top edge runs under a square pin, 1 to 3 from the edge, whose walls go on
+/// down to it. Each wall is made longer in two halves, and they and the wall are one face again: no edge
+/// is left along its middle. By hand, over the box's own 6, 12 and 8, the round adds 1, 3 and 2, and the
+/// pin's 4 walls and top add 5, 12 and 8.
+#[test]
+fn a_pin_kept_beside_a_round_has_whole_walls() {
+    all_fixes();
+    let b = solidcore_ops::boolean::boolean(
+        make_box([0.0, 0.0, -10.0], [40.0, 30.0, 10.0]).unwrap(),
+        make_box([18.0, 1.0, 0.0], [2.0, 2.0, 4.0]).unwrap(),
+        solidcore_ops::BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    let e = edge_at(&b, [3.0, 0.0, 0.0]);
+    blend(&b, Blend::Round, &[e], &[5.0], &[], Corners::Filled).unwrap();
+    assert_eq!(counts(&b), [12, 27, 18]);
+}
+
 /// The part of #37977 before its tube: a floor 45 x 40 x 5 under z 0 with a wall 20 high
 /// and 5 thick along x 0, its foot the edge x = z = 0.
 fn floor_and_wall() -> Body {

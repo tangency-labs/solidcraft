@@ -265,6 +265,22 @@ fn edge_along(k: &Kernel, b: &Brep, e: EdgeId, curves: &[Curve], tol: f64) -> Re
     Ok(false)
 }
 
+/// Whether an end of edge `e` lies within `tol` of a point of `at`.
+fn ends_at(k: &Kernel, b: &Brep, e: EdgeId, at: &[Point3], tol: f64) -> Result<bool> {
+    if at.is_empty() {
+        return Ok(false);
+    }
+    let curve = edge::curve(b, e)?.ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?;
+    let ivl = edge::interval(b, e)?;
+    for t in [ivl.min(), ivl.max()] {
+        let end = curve.evaluate_point(k, t)?;
+        if at.iter().any(|&p| (end - p).length() <= tol) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// `kf_Creases`: the curves where the sheet face's surface meets the wall's: a planar wall
 /// sections it exactly, any other wall meets it by the surface intersection over both faces'
 /// domains (within `tol`), its touching points left out.
@@ -2776,7 +2792,15 @@ impl FilletSession<'_> {
             return Err(self.feature_lost());
         }
         // each boss's wall and its continuation one face again: only the edges along its
-        // footprint go
+        // footprint go and, not in the fork, those between the two halves each wall was continued
+        // in, which would be left as loose ends in the joined face
+        let mut middles = Vec::new();
+        for feature in kept.iter().filter(|f| f.continued) {
+            for rim_curve in &feature.rim_curves {
+                let middle = rim_curve.natural_interval().evaluate(0.5);
+                middles.push(rim_curve.evaluate_point(k, middle)?);
+            }
+        }
         let mut keep = Vec::new();
         let mut any_rim = false;
         for e in crate::topology::brep::p1::edges(self.objects.target, None)? {
@@ -2791,7 +2815,7 @@ impl FilletSession<'_> {
             }
             if rim {
                 any_rim = true;
-            } else {
+            } else if !ends_at(k, self.objects.target, e, &middles, on_tol)? {
                 keep.push(e);
             }
         }

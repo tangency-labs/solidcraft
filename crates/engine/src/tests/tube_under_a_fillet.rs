@@ -2705,3 +2705,41 @@ fn a_through_hole_0_74_0_filled_with_two_rounds_says_so_when_opened() {
     let open = filled - PI * 0.25 * 4.0 - 2.0 * column_in_a_foot_round([1.5, 0.5], 4.0, 9.0);
     assert!((volume(&mut s) - open).abs() < 1e-3, "{} against {open}", volume(&mut s));
 }
+
+/// Both feet of a rib in one Chamfer, with holes through the rib that both chamfers cover: each hole
+/// stays open through both, as with two Chamfers. The part is the plate, the rib and the two chamfers
+/// of `d`, less each hole: at a height `z` the chamfer stands `d - z` before the wall, in proportion, so
+/// a hole of radius `q` with its axis `z` up takes `pi q^2 (4 + 2 (d - z))`. One of `d` and 45 degrees is
+/// the same chamfer and is made another way. The Chamfer used to fill such a hole from side to side,
+/// with no message.
+#[test]
+fn a_hole_through_a_rib_stays_open_with_both_feet_chamfered_in_one_chamfer() {
+    for (d, holes) in [(4.0, vec![[10.0, 1.5, 0.5]]), (4.0, vec![[10.0, 3.0, 0.9]]), (4.0, vec![[5.0, 1.5, 0.5], [12.0, 2.0, 1.0]])] {
+        let whole = 20.0 * 24.0 * 3.0 + 20.0 * 4.0 * 9.0 + 20.0 * d * d;
+        let taken: f64 = holes.iter().map(|&[_, z, q]| PI * q * q * (4.0 + 2.0 * (d - z))).sum();
+        let bare = rib(9.0);
+        let drilled: Vec<_> = holes.iter().map(|&hole| across_the_rib(hole, 5.0, 14.0)).collect();
+        let feet = json!([[3, 10, 0], [3, 14, 0]]);
+        for size in [json!({"edges": feet, "distance": d}), json!({"edges": feet, "distance": d, "angle": 45})] {
+            let made = built(&[&bare[..], &drilled, &[("solid.chamfer", size.clone())]].concat()).unwrap();
+            assert!((made - (whole - taken)).abs() < 1e-6, "{holes:?} {size}: {made} against {}", whole - taken);
+        }
+    }
+}
+
+/// `chamfer-both-sides-filled-a-through-hole-0.79.0.sc`, saved by SolidCraft 0.79.0 (`solidcraft-cli run
+/// --save`): the first part of the test above, whose one Chamfer filled the hole. Opened, it is shown as
+/// saved and said to come out differently, and Undo shows the hole.
+#[test]
+fn a_through_hole_0_79_0_filled_with_two_chamfers_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-both-sides-filled-a-through-hole-0.79.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let filled = 20.0 * 24.0 * 3.0 + 20.0 * 4.0 * 9.0 + 20.0 * 16.0;
+    assert!((volume(&mut s) - filled).abs() < 1e-6, "as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    let open = filled - PI * 0.25 * (4.0 + 2.0 * 2.5);
+    assert!((volume(&mut s) - open).abs() < 1e-6, "{} against {open}", volume(&mut s));
+}
