@@ -919,3 +919,164 @@ fn renaming_a_rolled_back_seed_remaps_saved_inactive_pattern_pieces() {
         assert!(row(&s).inactive_pattern_pieces.is_none(), "reopen={reopen}");
     }
 }
+
+/// A 10 mm cube, a Grid of it with 2 along X at `along` and 2 along Y at 30, and a joined Row of both,
+/// 2 along X at 200 (#43608). Each copy of Row makes several pieces.
+fn joined_grid(along: u32) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "name": "Post"}));
+    add_grid_and_row(&mut s, along);
+    s
+}
+
+/// The Grid and the Row of [`joined_grid`], of the feature Post.
+fn add_grid_and_row(s: &mut Session, along: u32) {
+    let grid = json!({"features": ["Post"], "dir1": [1, 0, 0], "count1": 2, "spacing1": along, "dir2": [0, 1, 0], "count2": 2, "spacing2": 30, "name": "Grid"});
+    run(s, "solid.pattern.rectangular", grid);
+    let row = json!({"features": ["Post", "Grid"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 200, "join": true, "name": "Row"});
+    run(s, "solid.pattern.rectangular", row);
+}
+
+fn lay_out_grid(s: &mut Session, count1: u32, count2: u32) {
+    run(s, "timeline.edit", json!({"feature": "Grid", "set": {"pattern.count1": count1, "pattern.count2": count2}}));
+}
+
+/// The corner nearest the origin of every body, in x and y, and its volume in mm³, by its name.
+fn corners(s: &mut Session) -> std::collections::BTreeMap<String, (i64, i64, i64)> {
+    let m = run(s, "inspect.measure", json!({}));
+    let bodies = m["bodies"].as_array().unwrap().iter().map(|b| {
+        let (min, volume) = (&b["bbox"]["min"], b["volume_mm3"].as_f64().unwrap());
+        let [x, y] = [0, 1].map(|axis| min[axis].as_f64().unwrap().round() as i64);
+        (b["name"].as_str().unwrap().to_string(), (x, y, volume.round() as i64))
+    });
+    bodies.collect()
+}
+
+/// The bodies more than 4 mm above the lowest one: those a Move by 5 mm up is on.
+fn raised(s: &mut Session) -> Vec<String> {
+    let m = run(s, "inspect.measure", json!({}));
+    let bottoms: Vec<(String, f64)> =
+        m["bodies"].as_array().unwrap().iter().map(|b| (b["name"].as_str().unwrap().to_string(), b["bbox"]["min"][2].as_f64().unwrap())).collect();
+    let lowest = bottoms.iter().map(|(_, z)| *z).fold(f64::INFINITY, f64::min);
+    bottoms.into_iter().filter(|(_, z)| z - lowest > 4.0).map(|(name, _)| name).collect()
+}
+
+/// The pieces of [`joined_grid`] 40 mm apart with 2 by 2: their names and corners.
+const GRID_OF_FOUR: [(&str, i64, i64); 8] = [
+    ("Body1", 0, 0),
+    ("Body1 (2)", 0, 30),
+    ("Body1 (3)", 40, 0),
+    ("Body1 (4)", 40, 30),
+    ("Body1 (5)", 200, 0),
+    ("Body1 (6)", 200, 30),
+    ("Body1 (7)", 240, 0),
+    ("Body1 (8)", 240, 30),
+];
+
+/// Lay out Grid again and again: no cube of the first four and their copies ever moves, so each keeps
+/// its name, and every new one has another. The 1 mm chamfer on `Body1 (7)` takes
+/// 1 x 1 / 2 x 10 = 5 mm³ off it and stays there.
+#[track_caller]
+fn grid_keeps_its_names(s: &mut Session) {
+    for (count1, count2) in [(2, 3), (3, 2), (3, 3), (2, 2), (4, 2), (2, 2)] {
+        lay_out_grid(s, count1, count2);
+        let now = corners(s);
+        let when = format!("{count1} by {count2}: {now:?}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+        assert_eq!(now.len() as u32, 2 * count1 * count2, "{when}");
+        for (name, x, y) in GRID_OF_FOUR {
+            let volume = if name == "Body1 (7)" { 995 } else { 1000 };
+            assert_eq!(now.get(name), Some(&(x, y, volume)), "{name}, {when}");
+        }
+    }
+}
+
+/// #43608: the copies of a pattern's copies are pieces of their own, several to each copy of Row.
+#[test]
+fn pieces_of_a_joined_pattern_of_a_pattern_keep_their_names_when_a_count_changes() {
+    let mut s = joined_grid(40);
+    let first: Vec<_> = GRID_OF_FOUR.iter().map(|(name, x, y)| (name.to_string(), (*x, *y, 1000))).collect();
+    assert_eq!(corners(&mut s).into_iter().collect::<Vec<_>>(), first);
+    run(&mut s, "solid.chamfer", json!({"edges": [[245, 0, 10]], "distance": 1, "name": "Chamfer"}));
+    grid_keeps_its_names(&mut s);
+
+    // Saved with a third row and opened again, the names are the same and hold through the next change.
+    lay_out_grid(&mut s, 2, 3);
+    let saved = corners(&mut s);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("grid.sc");
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(corners(&mut s), saved);
+    grid_keeps_its_names(&mut s);
+
+    // With one row the copy at (240, 30) is gone. A step on it says so and goes to no other piece.
+    let mut s = joined_grid(40);
+    run(&mut s, "solid.move", json!({"bodies": ["Body1 (8)"], "translate": [0, 0, 5], "name": "Lift"}));
+    lay_out_grid(&mut s, 2, 1);
+    let error = s.model.results.last().unwrap().error.as_deref().unwrap().to_string();
+    assert!(error.contains("unknown body `Body1 (8)`: none of the pieces of Row has this name now"), "{error}");
+    let left = [("Body1", 0), ("Body1 (3)", 40), ("Body1 (5)", 200), ("Body1 (7)", 240)];
+    assert_eq!(corners(&mut s).into_iter().collect::<Vec<_>>(), left.map(|(name, x)| (name.to_string(), (x, 0, 1000))));
+}
+
+/// `joined-grid-0.70.0.sc` is the same design with the chamfer, saved by SolidCraft 0.70.0, which
+/// stored no places for the copies. It opens as it was saved, unchanged, and keeps its names from
+/// the first edit on.
+#[test]
+fn pieces_of_a_joined_pattern_of_a_pattern_saved_by_0_70_0_keep_their_names() {
+    let mut s = opened("joined-grid-0.70.0.sc");
+    assert!(!s.is_dirty());
+    let saved = GRID_OF_FOUR.map(|(name, x, y)| (name.to_string(), (x, y, if name == "Body1 (7)" { 995 } else { 1000 })));
+    assert_eq!(corners(&mut s).into_iter().collect::<Vec<_>>(), saved);
+    grid_keeps_its_names(&mut s);
+}
+
+/// 10 mm apart the two cubes of each row are one piece of 20 x 10 x 10 = 2000 mm³. A third row adds
+/// two pieces, and the others keep their names.
+#[test]
+fn touching_pieces_of_a_joined_pattern_of_a_pattern_keep_their_names_when_a_count_changes() {
+    let mut s = joined_grid(10);
+    let two_rows = [("Body1", 0, 0), ("Body1 (2)", 0, 30), ("Body1 (3)", 200, 0), ("Body1 (4)", 200, 30)].map(|(n, x, y)| (n.to_string(), (x, y)));
+    let places = |s: &mut Session| corners(s).into_iter().map(|(name, (x, y, _))| (name, (x, y))).collect::<Vec<_>>();
+    assert_eq!(places(&mut s), two_rows);
+    run(&mut s, "solid.move", json!({"bodies": ["Body1 (4)"], "translate": [0, 0, 5], "name": "Lift"}));
+    for rows in [3, 2, 4, 2] {
+        lay_out_grid(&mut s, 2, rows);
+        let now = corners(&mut s);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{rows} rows: {:?}", s.model.results);
+        assert_eq!(now.len() as u32, 2 * rows, "{now:?}");
+        assert!(now.values().all(|(_, _, volume)| *volume == 2000), "{now:?}");
+        for (name, (x, y)) in &two_rows {
+            assert_eq!(now.get(name), Some(&(*x, *y, 2000)), "{name}, {rows} rows: {now:?}");
+        }
+    }
+    // The Move is still on the piece at (200, 30).
+    assert_eq!(raised(&mut s), ["Body1 (4)"]);
+}
+
+/// Post is a ring turned all the way round, so only the lines of its profile name its faces, and each
+/// of them is new once the profile is drawn anew. The copies are the same, so the names stay, and so
+/// does the Move on the piece at 240 - 5 = 235 mm. The ring is π x (5² - 2²) x 10 = 659.7 mm³, and
+/// π x (6² - 2²) x 10 = 1005.3 mm³ once it is 6 mm in radius.
+#[test]
+fn pieces_of_a_joined_pattern_of_a_pattern_keep_their_names_when_the_profile_is_drawn_anew() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [2, 0], "p1": [5, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "y", "name": "Post"}));
+    add_grid_and_row(&mut s, 40);
+    run(&mut s, "solid.move", json!({"bodies": ["Body1 (7)"], "translate": [0, 0, 5], "name": "Lift"}));
+    let rings = |radius: i64, volume: i64| GRID_OF_FOUR.map(|(name, x, y)| (name.to_string(), (x - radius, y - radius, volume)));
+    assert_eq!(corners(&mut s).into_iter().collect::<Vec<_>>(), rings(5, 660));
+
+    run(&mut s, "sketch.edit", json!({"sketch": "Profile"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["l1", "l2", "l3", "l4"]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [2, 0], "p1": [6, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert_eq!(corners(&mut s).into_iter().collect::<Vec<_>>(), rings(6, 1005));
+    assert_eq!(raised(&mut s), ["Body1 (7)"]);
+}
