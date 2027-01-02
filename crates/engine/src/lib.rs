@@ -6145,6 +6145,8 @@ impl Session {
                 self.settle_cap_names();
                 if let Some((before, was)) = held {
                     self.follow_released_values(&before, &was, &copies);
+                    // (an undo right after gives none of their ids to something else, #28014)
+                    self.issued_ids = self.issued_ids.max(self.doc.next_id);
                 }
                 if !Arc::ptr_eq(&built, &self.doc) && *built != *self.doc {
                     self.commit_design_token();

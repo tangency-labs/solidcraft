@@ -461,16 +461,22 @@ fn slider_and_reader(reads: &str) -> Session {
     s
 }
 
-/// The slider to `to` in two frames of a drag, which leave `still` as it is, and its release.
-fn drag_rail(s: &mut Session, to: f64, still: impl Fn(&Session)) {
+/// The slider to `to` in two frames of a drag, which leave `still` as it is, and its release, by the
+/// next command or as the window does it.
+fn drag_rail(s: &mut Session, to: f64, by_command: bool, still: impl Fn(&Session)) {
     for v in [to - 0.5, to] {
         run(s, "joint.drive", json!({"joint": "Rail", "value": v, "continuous": true, "frame": true, "quiet": true}));
         assert!(s.joint_value_hold.is_some(), "the drag holds the value");
         still(s);
     }
     // Any command without `frame` is the release.
-    run(s, "joint.list", json!({"quiet": true}));
+    if by_command {
+        run(s, "joint.list", json!({"quiet": true}));
+    } else {
+        s.end_joint_value_hold().unwrap();
+    }
     assert!(s.joint_value_hold.is_none(), "the release ended the hold");
+    assert!(s.issued_ids >= s.doc.next_id, "no id is given twice after an undo");
 }
 
 /// A plate and a stem welded on it, patterned by their features, `slide` times 200 apart. One more by a
@@ -498,7 +504,7 @@ fn joint_value_that_counts_a_pattern_of_features_takes_the_weld_along() {
     let undo = s.undo.len();
     run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 4}));
     assert_eq!((s.doc.welds.len(), s.undo.len()), (4, undo + 1), "a drive");
-    drag_rail(&mut s, 5.0, |s| assert_eq!(s.doc.welds.len(), 4, "a frame makes no copy"));
+    drag_rail(&mut s, 5.0, false, |s| assert_eq!(s.doc.welds.len(), 4, "a frame makes no copy"));
     assert_eq!((s.doc.welds.len(), s.undo.len()), (5, undo + 2), "a drag");
     for left in [4, 3] {
         run(&mut s, "edit.undo", json!({}));
@@ -523,7 +529,7 @@ fn joint_value_that_raises_a_plate_takes_its_stud_along_at_the_release() {
     };
     assert!(foot(&s).abs() < 1e-6, "{}", foot(&s));
     let undo = s.undo.len();
-    drag_rail(&mut s, 8.0, |s| assert!(foot(s).abs() < 1e-6, "a frame leaves the plate: {}", foot(s)));
+    drag_rail(&mut s, 8.0, true, |s| assert!(foot(s).abs() < 1e-6, "a frame leaves the plate: {}", foot(s)));
     assert!((foot(&s) - 5.0).abs() < 1e-6, "{}", foot(&s));
     assert_eq!(s.undo.len(), undo + 1, "one undo step for the drag");
     run(&mut s, "edit.undo", json!({}));
