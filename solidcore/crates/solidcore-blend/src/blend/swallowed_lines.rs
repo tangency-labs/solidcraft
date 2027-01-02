@@ -34,12 +34,14 @@ use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 const SMOOTH: f64 = 1e-3;
 
 /// The lines a blend takes off whole with a narrow side ([`plan`]).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwallowedLines {
     /// The lines.
     pub lines: Vec<EdgeId>,
     /// Their ends, where the edges they end on are one edge once the lines are out.
     pub ends: Vec<VertexId>,
+    /// The picks, by place, that are one edge once the lines are out, two by two.
+    pub joined: Vec<[usize; 2]>,
 }
 
 /// The band of a blend on one side of its edge: the edge's start, its direction, the stretch along it
@@ -74,12 +76,16 @@ impl Band {
     }
 }
 
-/// The edges of the faces `pieces`: the lines between two of them, and their outline.
+/// The edges of the faces `pieces`: the lines between two of them, and their outline, an open body's
+/// free edges included.
 fn lines_and_outline(b: &Brep, pieces: &[FaceId]) -> Result<[Vec<EdgeId>; 2]> {
     let (mut lines, mut outline) = (Vec::new(), Vec::new());
     for &f in pieces {
         for e in face_p4::edges(b, f, None, false, None)? {
-            let between = edge::faces(b, e, None)?.iter().all(|g| pieces.contains(g));
+            let between = match edge::faces(b, e, None)?.as_slice() {
+                [one, other] => pieces.contains(one) && pieces.contains(other),
+                _ => false,
+            };
             let list = if between { &mut lines } else { &mut outline };
             if !list.contains(&e) {
                 list.push(e);
@@ -90,7 +96,7 @@ fn lines_and_outline(b: &Brep, pieces: &[FaceId]) -> Result<[Vec<EdgeId>; 2]> {
 }
 
 /// Whether [`plan`] may have a plan for `picks`, read without changing `b`: a flat face beside one of
-/// them meets another flat face with the same normal. A caller asks this before it copies the body.
+/// them meets another flat face along the same plane. A caller asks this before it copies the body.
 ///
 /// # Errors
 /// The kernel's errors from the topology walks; a cancellation.
@@ -104,9 +110,7 @@ pub fn may_apply(k: &Kernel, b: &Brep, picks: &[EdgeId]) -> Result<bool> {
             for e in face_p4::edges(b, f, None, false, None)? {
                 for g in edge::faces(b, e, None)? {
                     if g != f
-                        && plane_normal(k, b, g)?.is_some_and(|n| {
-                            n.dot(normal) > 0.0 && n.cross(normal).length() < SMOOTH
-                        })
+                        && plane_normal(k, b, g)?.is_some_and(|n| n.cross(normal).length() < SMOOTH)
                     {
                         return Ok(true);
                     }
@@ -120,7 +124,8 @@ pub fn may_apply(k: &Kernel, b: &Brep, picks: &[EdgeId]) -> Result<bool> {
 /// The lines that the blends of `picks`, sized `each`, take off whole with a flat side narrower than
 /// their bands (the module's note); `None` where there are none. Also `None` where a line ends
 /// between a picked and an unpicked piece of one edge, or between pieces picked at two sizes: those
-/// are not one pick once the line is out.
+/// are not one pick once the line is out. `keeps_far_edge` where a round wider than the side keeps
+/// the side's far edge, and so reaches less far on the other face.
 ///
 /// # Errors
 /// The kernel's errors from the topology walks and the evaluations; a cancellation.
@@ -130,6 +135,7 @@ pub fn plan(
     picks: &[EdgeId],
     kind: RunOutKind,
     each: &[f64],
+    keeps_far_edge: bool,
 ) -> Result<Option<SwallowedLines>> {
     let mut lines: BTreeSet<EdgeId> = BTreeSet::new();
     for (&e, &size) in picks.iter().zip(each) {
@@ -140,7 +146,7 @@ pub fn plan(
             .filter(|&(_, &other)| other == size)
             .map(|(&other, _)| other)
             .collect();
-        lines.extend(beside(k, b, e, &same, kind, size)?);
+        lines.extend(beside(k, b, e, &same, (kind, size, keeps_far_edge))?);
     }
     if lines.is_empty() || picks.iter().any(|e| lines.contains(e)) {
         return Ok(None);
@@ -150,24 +156,27 @@ pub fn plan(
         let (start, end) = edge::start_end_vertices(b, e)?;
         ends.extend(start.into_iter().chain(end));
     }
+    let mut joined = Vec::new();
     for &v in &ends {
-        let mut sizes = Vec::new();
-        for e in vertex::edges(b, v, None)? {
-            if !lines.contains(&e) {
-                let at = picks.iter().position(|&p| p == e);
-                sizes.push(at.and_then(|i| each.get(i)).copied());
-            }
-        }
-        if sizes
-            .windows(2)
-            .any(|pair| matches!(pair, [x, y] if x != y))
-        {
-            return Ok(None);
+        let left: Vec<EdgeId> = vertex::edges(b, v, None)?
+            .into_iter()
+            .filter(|e| !lines.contains(e))
+            .collect();
+        // two edges left there are one edge without the lines; where more meet, the vertex stays
+        let &[one, other] = left.as_slice() else {
+            continue;
+        };
+        let place = |e: EdgeId| picks.iter().position(|&p| p == e);
+        match [place(one), place(other)] {
+            [None, None] => {}
+            [Some(i), Some(j)] if each.get(i) == each.get(j) => joined.push([i, j]),
+            _ => return Ok(None),
         }
     }
     Ok(Some(SwallowedLines {
         lines: lines.into_iter().collect(),
         ends: ends.into_iter().collect(),
+        joined,
     }))
 }
 
@@ -219,8 +228,7 @@ fn beside(
     b: &mut Brep,
     e: EdgeId,
     same: &[EdgeId],
-    kind: RunOutKind,
-    size: f64,
+    (kind, size, keeps_far_edge): (RunOutKind, f64, bool),
 ) -> Result<Vec<EdgeId>> {
     let faces = edge::faces(b, e, None)?;
     let &[one, other] = faces.as_slice() else {
@@ -272,8 +280,7 @@ fn beside(
     }
     let along = (end - start) / length;
     let span = blended_span(k, b, same, (start, along, length), tol)?;
-    let mut narrow = false;
-    let mut swallowed = Vec::new();
+    let mut sides = Vec::new();
     for (i, pieces) in pieces.iter().enumerate() {
         let [Some(normal), Some(opposite)] = [normals.get(i), normals.get(1 - i)] else {
             continue;
@@ -290,17 +297,62 @@ fn beside(
         };
         let [lines, outline] = lines_and_outline(b, pieces)?;
         let mut whole = true;
+        for &side in lines.iter().chain(&outline) {
+            whole = whole && band.holds(k, b, side)?;
+        }
+        sides.push((band, lines, outline, whole));
+    }
+    let [one, other] = sides.as_mut_slice() else {
+        return Ok(Vec::new());
+    };
+    if !one.3 && !other.3 {
+        return Ok(Vec::new());
+    }
+    // a ball kept on the far edge of the narrow side touches the other face nearer the edge
+    if keeps_far_edge && matches!(kind, RunOutKind::Round) && one.3 != other.3 {
+        let (side, wide, out) = if one.3 {
+            (&*one, &mut *other, normals[1])
+        } else {
+            (&*other, &mut *one, normals[0])
+        };
+        let (band, far) = (&side.0, far_edges(b, &side.0, &side.2)?);
+        for t in far {
+            let foot = band.into * t;
+            let depth = -foot.dot(out);
+            let under = size * size - (size - depth) * (size - depth);
+            if under > 0.0 {
+                wide.0.reach = wide.0.reach.min(foot.dot(wide.0.into) + under.sqrt());
+            }
+        }
+    }
+    let mut swallowed = Vec::new();
+    for (band, lines, _, _) in sides {
         for line in lines {
             if band.holds(k, b, line)? {
                 swallowed.push(line);
-            } else {
-                whole = false;
             }
         }
-        for side in outline {
-            whole = whole && band.holds(k, b, side)?;
-        }
-        narrow = narrow || whole;
     }
-    Ok(if narrow { swallowed } else { Vec::new() })
+    Ok(swallowed)
+}
+
+/// How far in from the blended edge the ends of a side's far edges lie: those edges of its `outline`
+/// that run along the blended edge rather than away from it, and not on it.
+fn far_edges(b: &Brep, band: &Band, outline: &[EdgeId]) -> Result<Vec<f64>> {
+    let mut far = Vec::new();
+    for &e in outline {
+        let (Some(from), Some(to)) = edge::start_end_vertices(b, e)? else {
+            continue;
+        };
+        let at = [from, to].map(|v| vertex::point(b, v));
+        let [from, to] = at;
+        let (from, to) = (from? - band.start, to? - band.start);
+        let run = to - from;
+        let ins = [from.dot(band.into), to.dot(band.into)];
+        if run.dot(band.along).abs() > run.dot(band.into).abs() && ins.iter().any(|t| *t > band.tol)
+        {
+            far.extend(ins);
+        }
+    }
+    Ok(far)
 }

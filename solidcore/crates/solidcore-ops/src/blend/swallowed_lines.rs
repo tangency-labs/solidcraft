@@ -10,9 +10,10 @@ use solidcore::topology::brep::p5::remove_topological_joins;
 use solidcore::topology::EdgeId;
 use solidcore::EntityRef;
 
+use super::wall_carried_down::stops;
 use super::{
     blend_impl_in, picked_under, run_out_kind, untagged_under, Asked, Blend, BlendOptions, Blended,
-    Corners, InTurn, Picked,
+    Corners, EdgeOverflow, EdgeTurn, InTurn, Picked,
 };
 use crate::body::Body;
 use crate::session::{read_body, with_body};
@@ -21,20 +22,29 @@ use crate::{Error, Result};
 /// The call's name in the session's records.
 const CALL: &str = "blend_swallowed_lines";
 
-/// The attribute id of [`Picked`] while the lines come out, apart from the turns' own: below
+/// The attribute id of each edge's place, a [`Picked`], while the lines come out, apart from the turns' own: below
 /// `ids::USER_1`.
 const LINE_PICKED_ID: u64 = solidcore::geom::attribute::ids::USER_1 - 14;
+
+/// A copy of the body without the lines.
+struct Cleared {
+    body: Body,
+    /// The body's count of changes when it was copied.
+    seen: u64,
+    /// For each edge of the copy, its place in the caller's list.
+    places: Vec<Option<usize>>,
+}
 
 /// The blend `asked` for on a copy of `body` without the lines it takes off whole with a narrow side,
 /// held to the caller's contract and judge. `body` takes the result.
 ///
-/// `None`, `body` untouched, where there are no such lines, or they do not all come out. Then the
-/// blend goes on as before.
+/// `None`, `body` untouched, where there are no such lines, they do not all come out, or a read that
+/// looks for them fails. Then the blend goes on as before.
 ///
 /// # Errors
 /// Once the lines are out, `body` untouched: the errors of the blend without them, which are its
-/// answer. A cancellation, and a session running out of fuel; [`Error::ChangedMeanwhile`] where
-/// another call changed `body` since it was first read; else the errors of the kernel's reads.
+/// answer, an edge they name by its place in the caller's list. A cancellation, and a session running
+/// out of fuel; [`Error::ChangedMeanwhile`] where another call changed `body` since it was first read.
 pub(super) fn blend_without_lines(
     body: &Body,
     asked: Asked<'_>,
@@ -43,6 +53,100 @@ pub(super) fn blend_without_lines(
     options: BlendOptions,
     in_turn: InTurn,
 ) -> Result<Option<Blended>> {
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    let keeps_far_edge = !matches!(options.edge_overflow, EdgeOverflow::RollPast);
+    let Cleared {
+        body: copy,
+        seen,
+        places,
+    } = match without_lines(body, asked, kind, keeps_far_edge) {
+        Ok(Some(cleared)) => cleared,
+        Err(e) if stops(&e) => return Err(e),
+        // the blend goes on with nothing of this left
+        Ok(None) | Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            return Ok(None);
+        }
+    };
+    // the picks on the copy: two pieces of one edge, picked both at one size, are one pick there
+    let found: Vec<(usize, usize)> = asked
+        .edges
+        .iter()
+        .enumerate()
+        .filter_map(|(i, pick)| Some((i, places.iter().position(|p| *p == Some(*pick))?)))
+        .collect();
+    let edges: Vec<usize> = found.iter().map(|&(_, place)| place).collect();
+    let sizes: Vec<f64> = found
+        .iter()
+        .filter_map(|&(i, _)| asked.each.get(i).copied())
+        .collect();
+    // (empty where the caller gave none)
+    let turns: Vec<EdgeTurn> = found
+        .iter()
+        .filter_map(|&(i, _)| asked.edge_turns.get(i).copied())
+        .collect();
+    if found.is_empty() {
+        return Ok(None);
+    }
+    // from here this is the blend's one construction, and where it does not build that is the answer
+    let made = blend_impl_in(
+        &copy,
+        None,
+        kind,
+        &edges,
+        &sizes,
+        &turns,
+        &[],
+        corners,
+        options,
+        in_turn,
+    )
+    .map_err(|e| for_caller(e, &places))?;
+    if !body.take_from_unchanged(&copy, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    let mut dropped = vec![false; asked.edges.len()];
+    for (&(i, _), &was) in found.iter().zip(&made.dropped) {
+        if let Some(slot) = dropped.get_mut(i) {
+            *slot = was;
+        }
+    }
+    Ok(Some(Blended { dropped, ..made }))
+}
+
+/// `e` with the edges it names by their places in the caller's list, `places` for each edge of the
+/// body without the lines.
+fn for_caller(mut e: Error, places: &[Option<usize>]) -> Error {
+    let named = |edge: &mut usize| {
+        if let Some(&Some(place)) = places.get(*edge) {
+            *edge = place;
+        }
+    };
+    match &mut e {
+        Error::EdgeNotBlendable { edge, .. }
+        | Error::RoundTooSmall { edge, .. }
+        | Error::ChamferAngleTooLarge { edge, .. } => named(edge),
+        Error::ContinuesInto {
+            edge,
+            continues_into,
+        } => {
+            named(edge);
+            named(continues_into);
+        }
+        _ => {}
+    }
+    e
+}
+
+/// A copy of `body` without the lines that the blend `asked` for takes off whole with a narrow side;
+/// `None` where there are none, or they do not all come out.
+fn without_lines(
+    body: &Body,
+    asked: Asked<'_>,
+    kind: Blend,
+    keeps_far_edge: bool,
+) -> Result<Option<Cleared>> {
     let Asked {
         order,
         edges,
@@ -76,73 +180,49 @@ pub(super) fn blend_without_lines(
     if seen != edits {
         return Err(Error::ChangedMeanwhile);
     }
-    // the picks' places on the copy without the lines: for each, the first pick it was. Two pieces
-    // of one edge, picked both at one size, are one pick there
-    let found = with_body(CALL, &copy, |k, b| {
+    let places = with_body(CALL, &copy, |k, b| {
         let native = b.edge_list().to_vec();
         let order = copied
             .as_ref()
-            .map_or(native.as_slice(), |o| o.edges.as_slice());
+            .map_or_else(|| native.clone(), |o| o.edges.clone());
         let picks: Option<Vec<EdgeId>> = edges.iter().map(|&i| order.get(i).copied()).collect();
         let Some(picks) = picks else {
-            return Ok(Ok::<_, Error>(None));
+            return Ok(None);
         };
-        let Some(swallowed) = plan(k, b, &picks, run_out, each)? else {
-            return Ok(Ok(None));
+        let Some(swallowed) = plan(k, b, &picks, run_out, each, keeps_far_edge)? else {
+            return Ok(None);
         };
-        for (i, &e) in picks.iter().enumerate() {
-            b.add_attribute(
-                EntityRef::Edge(e),
-                Attribute::application(LINE_PICKED_ID, Behavior::Copy, Picked(i)),
-            )?;
+        // one pick has one rule for how its corners close
+        if swallowed
+            .joined
+            .iter()
+            .any(|&[i, j]| edge_turns.get(i) != edge_turns.get(j))
+        {
+            return Ok(None);
+        }
+        for (place, &e) in order.iter().enumerate() {
+            if native.contains(&e) {
+                b.add_attribute(
+                    EntityRef::Edge(e),
+                    Attribute::application(LINE_PICKED_ID, Behavior::Copy, Picked(place)),
+                )?;
+            }
         }
         remove_topological_joins(k, b, &swallowed.lines, &swallowed.ends)?;
         let left = b.edge_list().to_vec();
         if swallowed.lines.iter().any(|e| left.contains(e)) {
-            return Ok(Ok(None));
+            return Ok(None);
         }
-        let mut found: Vec<(usize, usize)> = left
+        let places = left
             .iter()
-            .enumerate()
-            .filter_map(|(place, &e)| picked_under(b, e, LINE_PICKED_ID).map(|(_, i)| (i, place)))
+            .map(|&e| picked_under(b, e, LINE_PICKED_ID).map(|(_, place)| place))
             .collect();
         untagged_under(b, LINE_PICKED_ID)?;
-        found.sort_unstable();
-        Ok(Ok(Some(found)))
-    })??;
-    let Some(found) = found.filter(|found| !found.is_empty()) else {
-        return Ok(None);
-    };
-    let places: Vec<usize> = found.iter().map(|&(_, place)| place).collect();
-    let sizes: Vec<f64> = found
-        .iter()
-        .filter_map(|&(i, _)| each.get(i).copied())
-        .collect();
-    let turns: Vec<_> = found
-        .iter()
-        .filter_map(|&(i, _)| edge_turns.get(i).copied())
-        .collect();
-    // from here this is the blend's one construction, and where it does not build that is the answer
-    let made = blend_impl_in(
-        &copy,
-        None,
-        kind,
-        &places,
-        &sizes,
-        &turns,
-        &[],
-        corners,
-        options,
-        in_turn,
-    )?;
-    if !body.take_from_unchanged(&copy, seen) {
-        return Err(Error::ChangedMeanwhile);
-    }
-    let mut dropped = vec![false; edges.len()];
-    for (&(i, _), &was) in found.iter().zip(&made.dropped) {
-        if let Some(slot) = dropped.get_mut(i) {
-            *slot = was;
-        }
-    }
-    Ok(Some(Blended { dropped, ..made }))
+        Ok(Some(places))
+    })?;
+    Ok(places.map(|places| Cleared {
+        body: copy,
+        seen,
+        places,
+    }))
 }

@@ -8342,6 +8342,7 @@ fn a_corner_keeps_its_ball_when_a_round_runs_past_a_narrow_wall_at_its_other_end
 /// it passes through the foot. With `I` the integral of the root over `y` from 0 to `h`,
 /// `I = r^2 acos((r - h) / r) / 2 - (r - h) s / 2`, that is the area `c h - I`.
 #[test]
+#[allow(clippy::disallowed_methods)] // the expected areas
 fn a_blend_wider_than_a_step_takes_its_side_with_the_lines_on_it() {
     use solidcore_ops::boolean::{boolean, BooleanOp};
     use solidcore_ops::sweep::Curve as Line;
@@ -8351,7 +8352,7 @@ fn a_blend_wider_than_a_step_takes_its_side_with_the_lines_on_it() {
     let side = |x: f64, up: f64| [x, 10.0, 10.0 + up];
     let top = |x: f64, y: f64| [x, 10.0 + y, 13.0];
     let along = |up: f64| [side(0.0, up), side(l, up)];
-    let part = |lines: &[[[f64; 3]; 2]]| {
+    let lined = |lines: &[[[f64; 3]; 2]]| {
         let plate = make_box([0.0; 3], [l, 30.0, 10.0]).unwrap();
         let step = make_box([0.0, 10.0, 10.0], [l, 10.0, h]).unwrap();
         let mut part = boolean(plate, step, BooleanOp::Union).unwrap().unwrap();
@@ -8374,7 +8375,7 @@ fn a_blend_wider_than_a_step_takes_its_side_with_the_lines_on_it() {
             r * h - under
         }
     };
-    let layouts: [(&str, Vec<[[f64; 3]; 2]>); 6] = [
+    let layouts: [(&str, Vec<[[f64; 3]; 2]>); 9] = [
         ("no line", vec![]),
         ("one line", vec![along(1.5)]),
         ("two lines", vec![along(1.5), along(2.25)]),
@@ -8388,12 +8389,31 @@ fn a_blend_wider_than_a_step_takes_its_side_with_the_lines_on_it() {
             "a line on the top too",
             vec![along(1.5), [top(0.0, 1.0), top(l, 1.0)]],
         ),
+        (
+            "a diagonal from the edge's end",
+            vec![[side(0.0, h), side(l, 0.0)]],
+        ),
+        // (the line on the top runs on past the blend, so the picked edge stays in two pieces, and
+        // the far edge is kept for a lone edge only: two chamfers roll past it, and two rounds wider
+        // than the side are refused, as where the top alone has a line across)
+        (
+            "a line across that runs on over the top",
+            vec![
+                [side(15.0, 0.0), side(15.0, h)],
+                [top(15.0, 0.0), top(15.0, 10.0)],
+            ],
+        ),
+        (
+            "a line on the top at the blend's far side",
+            vec![along(1.5), [top(0.0, 3.95), top(l, 3.95)]],
+        ),
     ];
     for (name, lines) in &layouts {
         for (keeps, edge_overflow) in [
             (true, EdgeOverflow::KeepEdges),
             (false, EdgeOverflow::RollPast),
         ] {
+            let keeps = keeps && !name.contains("runs on");
             let chamfer = |d: f64| if keeps { h * d / 2.0 } else { d * d / 2.0 };
             for (kind, size, area) in [
                 (Blend::Chamfer, 3.3, chamfer(3.3)),
@@ -8402,7 +8422,8 @@ fn a_blend_wider_than_a_step_takes_its_side_with_the_lines_on_it() {
                 (Blend::Round, 4.0, round(4.0, keeps)),
             ] {
                 let what = format!("{name}, {kind:?} {size}, {edge_overflow:?}");
-                let part = part(lines);
+                let refused = name.contains("runs on") && matches!(kind, Blend::Round);
+                let part = lined(lines);
                 let before = part.volume(1e-12).unwrap();
                 let mut edges = vec![edge_at(&part, side(7.0, h)), edge_at(&part, side(30.0, h))];
                 edges.dedup();
@@ -8411,10 +8432,28 @@ fn a_blend_wider_than_a_step_takes_its_side_with_the_lines_on_it() {
                     ..BlendOptions::default()
                 };
                 let corners = Corners::Filled;
+                if refused {
+                    for part in [part, lined(&lines[1..])] {
+                        let edges = [edge_at(&part, side(7.0, h)), edge_at(&part, side(30.0, h))];
+                        let r = blend_with(&part, kind, &edges, &[size], &[], corners, options);
+                        assert!(matches!(r, Err(Error::TooLarge { .. })), "{what}: {r:?}");
+                    }
+                    continue;
+                }
                 let made = blend_with(&part, kind, &edges, &[size], &[], corners, options)
                     .unwrap_or_else(|e| panic!("{what}: {e:?}"));
                 assert_eq!(made.dropped, vec![false; edges.len()], "{what}");
                 assert!(part.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+                // R4 kept on the foot touches the top at sqrt(15) = 3.873, short of the line at 3.95
+                if name.ends_with("far side") {
+                    let line_stays = size < 3.95 || (keeps && matches!(kind, Blend::Round));
+                    let faces = part.to_record().unwrap().0.faces.len();
+                    // the plate's 5 sides and its top on both sides of the step, the step's top
+                    // and back (its ends are flush with the plate's) and the blend; a chamfer
+                    // rolled past the foot goes on into the plate, with an upright wall there
+                    let wall = usize::from(!keeps && matches!(kind, Blend::Chamfer));
+                    assert_eq!(faces, 10 + wall + usize::from(line_stays), "{what}");
+                }
                 let (took, want) = (before - part.volume(1e-12).unwrap(), area * l);
                 assert!(
                     (took - want).abs() < 1e-6 * want,
