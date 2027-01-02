@@ -356,7 +356,7 @@ fn built(body: &Body, sheet: &b::Brep, seams: &[Seam<'_>]) -> Result<ops::SidesM
                 place([at.x, at.y, at.z])
             ),
             SidesRefused::Narrow { side, at } => format!(
-                "side {} cannot be smooth with its target: the face closes to a point at {}, where it has no tangent plane. Use g0 for that side",
+                "side {} cannot be smooth with its target: at {} the face has no tangent plane (it closes to a point there, or its outermost control points coincide). Use g0 for that side",
                 side + 1,
                 place([at.x, at.y, at.z])
             ),

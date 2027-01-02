@@ -331,8 +331,8 @@ pub enum SidesRefused {
         /// Where on the side.
         at: Vec3,
     },
-    /// A side to be smooth with its target runs into a point, where the surface has no width and so
-    /// no tangent plane.
+    /// A side to be smooth with its target that the surface leaves in no direction at a place, so that
+    /// it has no tangent plane there: it closes to a point, or its first two rows meet.
     Narrow {
         /// The entry.
         side: usize,
@@ -1193,8 +1193,9 @@ impl Leaving {
 type Leaves = Vec<Vec<Option<Leaving>>>;
 
 /// How `s`, in position and of the size `size`, leaves each side of order 1 or more at its places
-/// (the places beside one where the edge stands still tell of it), nothing for the other sides. Where the side of the edge the target's face lies on is not known, the way on is the
-/// one `s` leaves for: at the corners another side sets, or else in the sum of all places.
+/// (the places beside one where the edge stands still tell of it), nothing for the other sides. Where
+/// it is not known on which side of the edge the target's face lies, the way on is the one `s` leaves
+/// for: at the corners another side sets, or else in the sum of all places.
 fn leaving(
     s: &Surface,
     targets: &[Target<'_>],
@@ -1479,9 +1480,10 @@ fn rows(
     }
     let mut systems: Vec<Option<Row<'_>>> = Vec::new();
     for (i, (t, at)) in targets.iter().zip(places).enumerate() {
-        let free = match ways {
-            Ways::Free(by) => by.get(i).and_then(Option::as_ref),
-            _ => None,
+        let free = if let Ways::Free(by) = ways {
+            by.get(i).and_then(Option::as_ref)
+        } else {
+            None
         };
         if t.ask.order < k || (matches!(ways, Ways::Free(_)) && free.is_none()) {
             systems.push(None);
