@@ -87,6 +87,10 @@ const OP: &str = "heal::curve_cusps";
 /// checks against edge tolerance; SMLib's `SetUVTrimCurve` checks half).
 const GAP_SHARE: f64 = 0.5;
 
+/// How much further off the faces a bridged stretch may lie than the curve it is part of, as a
+/// share of the edge's tolerance.
+const BRIDGE_SHARE: f64 = 0.1;
+
 /// An edge split to isolate a `SmBSplineCurve::Test #14` cusp or sharp end.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SplitCuspEdge {
@@ -513,6 +517,17 @@ fn refine_exact_union(n1: &NlCurve, n2: &NlCurve) -> Result<Option<(Curve, Curve
     Ok(Some((b1, b2, round_err)))
 }
 
+/// How much of an edge's curve a candidate replaces.
+#[derive(Clone, Copy)]
+enum Replaced {
+    /// Nothing moves: the same curve, trimmed or in another parameter.
+    Nothing,
+    /// All of it, by a curve that stays this near at equal parameters.
+    Whole(f64),
+    /// Only the stretch between two parameters. The rest is the original curve.
+    Between([f64; 2]),
+}
+
 /// Checks whether a candidate 3D B-spline curve `cand` on `e` meets both vertex tolerances,
 /// incident face tolerances, and minimum edge length.
 fn validate_3d_replacement(
@@ -522,7 +537,7 @@ fn validate_3d_replacement(
     cand: &BSplineCurve,
     ivl: Extent1d,
     orig_curve: &Curve,
-    max_curve_shift: Option<f64>,
+    replaced: Replaced,
 ) -> Result<std::result::Result<f64, CuspRefusal>> {
     let edge_tol = edge::tolerance(b, e)?;
     let ends = edge_ends(k, b, e)?;
@@ -561,7 +576,7 @@ fn validate_3d_replacement(
         }
     }
 
-    if let Some(allowed_shift) = max_curve_shift {
+    if let Replaced::Whole(allowed_shift) = replaced {
         let shift = certified_3d_curve_shift(k, orig_curve, cand, ivl)?;
         if !(shift.is_finite() && shift <= allowed_shift) {
             return Ok(Err(CuspRefusal::NotCertifiedWithinTolerance));
@@ -584,6 +599,12 @@ fn validate_3d_replacement(
             Some(g) if g.is_finite() && g > GAP_SHARE * edge_tol && g <= edge_tol => g,
             _ => return Ok(Err(CuspRefusal::NotCertifiedWithinTolerance)),
         };
+        // Outside a bridged stretch the curve is the original one. Across the stretch it cannot
+        // follow a hook, so it may lie a little further off, still within the edge's tolerance.
+        let allowed = match replaced {
+            Replaced::Between(_) => (allowed + BRIDGE_SHARE * edge_tol).min(edge_tol),
+            Replaced::Nothing | Replaced::Whole(_) => allowed,
+        };
         if face_gap > allowed {
             return Ok(Err(CuspRefusal::NotCertifiedWithinTolerance));
         }
@@ -600,6 +621,7 @@ fn sync_trims_for_replaced_3d_curve(
     e: EdgeId,
     cand_curve: &Curve,
     ivl: Extent1d,
+    replaced: Replaced,
 ) -> Result<bool> {
     let edge_tol = edge::tolerance(b, e)?;
     let ends = edge_ends(k, b, e)?;
@@ -659,20 +681,31 @@ fn sync_trims_for_replaced_3d_curve(
         let CurveKind::BSpline(orig_uv) = trim.kind() else {
             return Ok(false);
         };
-        let Some((rebuilt, _)) = rebuild_smooth_uv_trim(
-            k,
-            b,
-            holder,
-            &surface,
-            &cand_eval,
-            orig_uv,
-            ivl,
-            edge_tol,
-            edge_tol,
-            &[],
-            &ends,
-        )?
-        else {
+        let bridged = match replaced {
+            Replaced::Between(stretch) => bridge_uv_trim(
+                k, b, holder, &surface, &cand_eval, orig_uv, ivl, stretch, edge_tol, &ends,
+            )?,
+            Replaced::Nothing | Replaced::Whole(_) => None,
+        };
+        let rebuilt = if bridged.is_some() {
+            bridged
+        } else {
+            rebuild_smooth_uv_trim(
+                k,
+                b,
+                holder,
+                &surface,
+                &cand_eval,
+                orig_uv,
+                ivl,
+                edge_tol,
+                edge_tol,
+                &[],
+                &ends,
+            )?
+            .map(|(trim, _)| trim)
+        };
+        let Some(rebuilt) = rebuilt else {
             return Ok(false);
         };
         eu1::set_uv_trim_curve(
@@ -685,6 +718,101 @@ fn sync_trims_for_replaced_3d_curve(
         )?;
     }
     Ok(true)
+}
+
+/// The UV trim that goes with an edge curve bridged over `stretch`: the original trim outside the
+/// stretch, and across it the cubic whose ends run as fast as the bridge does on the surface.
+#[allow(clippy::too_many_arguments)]
+fn bridge_uv_trim(
+    k: &Kernel,
+    b: &mut Brep,
+    holder: EdgeuseId,
+    surface: &Surface,
+    edge_curve: &Curve,
+    orig_uv: &BSplineCurve,
+    ivl: Extent1d,
+    [t_a, t_b]: [f64; 2],
+    edge_tol: f64,
+    ends: &EdgeEnds,
+) -> Result<Option<BSplineCurve>> {
+    let CurveKind::BSpline(edge_bs) = edge_curve.kind() else {
+        return Ok(None);
+    };
+    let [t0, t1] = [ivl.min(), ivl.max()];
+    let width = t_b - t_a;
+    let mut ctrl = Vec::with_capacity(4);
+    // (`leaving`: the derivative of the piece that starts at `t`, not of the one that ends there)
+    for (t, leaving, arm) in [(t_a, true, width / 3.0), (t_b, false, -width / 3.0)] {
+        let at = orig_uv.evaluate_point(t)?;
+        let ders = edge_bs.evaluate(t, 1, leaving, false)?;
+        let Some(&run) = ders.get(1) else {
+            return Ok(None);
+        };
+        let (_, su, sv) =
+            surface.evaluate_1st_derivatives(k, Point2::new(at.x, at.y), true, true)?;
+        let (a00, a01, a11) = (su.dot(su), su.dot(sv), sv.dot(sv));
+        let det = a00 * a11 - a01 * a01;
+        if !(det.is_finite() && det > 1e-12 * a00 * a11) {
+            return Ok(None);
+        }
+        let (r0, r1) = (su.dot(run), sv.dot(run));
+        let mut du = (r0 * a11 - r1 * a01) / det;
+        let mut dv = (r1 * a00 - r0 * a01) / det;
+        if t > t0 && t < t1 {
+            // Go on in the trim's own direction, so that no kink is left where they meet.
+            let own = orig_uv.evaluate(t, 1, !leaving, false)?;
+            let Some(own) = own.get(1).map(|d| Vec3::new(d.x, d.y, 0.0)) else {
+                return Ok(None);
+            };
+            let speed = Vec3::new(du, dv, 0.0).length() / own.length();
+            if !speed.is_finite() || own.x * du + own.y * dv <= 0.0 {
+                return Ok(None);
+            }
+            (du, dv) = (own.x * speed, own.y * speed);
+        }
+        let end = CPoint::new(at.x, at.y, 0.0, NOW);
+        let inner = CPoint::new(at.x + arm * du, at.y + arm * dv, 0.0, NOW);
+        if arm > 0.0 {
+            ctrl.extend([end, inner]);
+        } else {
+            ctrl.extend([inner, end]);
+        }
+    }
+    let knots = vec![t_a, t_a, t_a, t_a, t_b, t_b, t_b, t_b];
+    let Ok(nurb) = NlCurve::new(ctrl, 3, knots) else {
+        return Ok(None);
+    };
+    let mut segments = Vec::with_capacity(3);
+    if t_a > t0 {
+        let Some(head) = orig_uv.trimmed(k, t0, t_a)? else {
+            return Ok(None);
+        };
+        segments.push(head);
+    }
+    segments.push(BSplineCurve::from_nurb(nurb, 2, false));
+    if t_b < t1 {
+        let Some(tail) = orig_uv.trimmed(k, t_b, t1)? else {
+            return Ok(None);
+        };
+        segments.push(tail);
+    }
+    let Some(cand) = join_segments_on_interval(&mut segments, ivl) else {
+        return Ok(None);
+    };
+    let clamp = UvClamp::from_surface(k, surface)?;
+    let accepted = validate_2d_uv_trim_candidate(
+        k,
+        b,
+        holder,
+        surface,
+        edge_curve,
+        cand,
+        [t0, t1],
+        &clamp,
+        edge_tol,
+        ends,
+    )?;
+    Ok(accepted.map(|(trim, _)| trim))
 }
 
 /// Collects `(holder, trim)` pairs for all edgeuses on `e` that own a UV trim curve.
@@ -863,7 +991,9 @@ fn try_reparameterize_edge_cusp(
             let new_ends = edge_ends(k, b, e)?;
             if let CurveKind::BSpline(bs) = new_3d.kind() {
                 if require_3d_pass {
-                    if validate_3d_replacement(k, b, e, bs, new_ivl, &new_3d, None)?.is_err() {
+                    if validate_3d_replacement(k, b, e, bs, new_ivl, &new_3d, Replaced::Nothing)?
+                        .is_err()
+                    {
                         return Ok(false);
                     }
                 } else {
@@ -977,7 +1107,16 @@ fn heal_3d_edge_cusps(
                 let t_nat = trimmed.natural_interval();
                 if (t_nat.min() - ivl.min()).abs() <= zero_min
                     && (t_nat.max() - ivl.max()).abs() <= zero_max
-                    && validate_3d_replacement(k, b, e, &trimmed, ivl, &orig_curve, None)?.is_ok()
+                    && validate_3d_replacement(
+                        k,
+                        b,
+                        e,
+                        &trimmed,
+                        ivl,
+                        &orig_curve,
+                        Replaced::Nothing,
+                    )?
+                    .is_ok()
                 {
                     replace_3d_curve_preserving_trims(b, e, Curve::from(trimmed), env)?;
                     out.trimmed_edges.push(e);
@@ -1437,18 +1576,17 @@ fn try_accept_3d_candidate(
     cand: &BSplineCurve,
     ivl: Extent1d,
     orig_curve: &Curve,
-    max_shift: Option<f64>,
+    replaced: Replaced,
     env: &mut NotifyEnv<'_>,
 ) -> Result<Option<f64>> {
     b.with_rollback(
         |b| {
-            let Ok(gap) = validate_3d_replacement(k, b, e, cand, ivl, orig_curve, max_shift)?
-            else {
+            let Ok(gap) = validate_3d_replacement(k, b, e, cand, ivl, orig_curve, replaced)? else {
                 return Ok(None);
             };
             let cand_curve = Curve::from(cand.clone());
             replace_3d_curve_preserving_trims(b, e, cand_curve.clone(), env)?;
-            if sync_trims_for_replaced_3d_curve(k, b, e, &cand_curve, ivl)? {
+            if sync_trims_for_replaced_3d_curve(k, b, e, &cand_curve, ivl, replaced)? {
                 Ok(Some(gap))
             } else {
                 Ok(None)
@@ -1516,9 +1654,13 @@ fn certified_directed_hausdorff_within(
     }
 
     let cell_at = |c: &Curve, u0: f64, u1: f64| -> Option<(f64, f64, [Ivl; 3])> {
+        // (one box for each knot span the cell meets, the curve's own joints with a bridge among
+        // them: the cell is all of them)
         let boxes = bounds::curve_cover(c, u0, u1, 1).ok()?;
-        let bx = *boxes.first()?;
-        Some((u0, u1, bx))
+        let whole = boxes
+            .into_iter()
+            .reduce(|[ax, ay, az], [bx, by, bz]| [ax.hull(bx), ay.hull(by), az.hull(bz)])?;
+        Some((u0, u1, whole))
     };
 
     let mut dst_cells = Vec::new();
@@ -1783,7 +1925,8 @@ fn try_bridge_3d_cusp_hooks(
     let scaled_zero = EFF_ZERO_PARAM * (1.0 + t0.abs().max(t1.abs()));
 
     for &tf in t_fails {
-        if !(tf.is_finite() && tf > t0 + scaled_zero && tf < t1 - scaled_zero) {
+        // (a turn may lie at the very end of the edge)
+        if !(tf.is_finite() && tf >= t0 && tf <= t1) {
             continue;
         }
         let pf = source_bs.evaluate_point(tf)?;
@@ -1824,8 +1967,9 @@ fn try_bridge_3d_cusp_hooks(
                 )? {
                     continue;
                 }
+                let shape = Replaced::Between([t0, t_b]);
                 if let Some(gap) =
-                    try_accept_3d_candidate(k, b, e, &cand, ivl, orig_curve, None, env)?
+                    try_accept_3d_candidate(k, b, e, &cand, ivl, orig_curve, shape, env)?
                 {
                     return Ok(Some(gap));
                 }
@@ -1868,8 +2012,9 @@ fn try_bridge_3d_cusp_hooks(
                 )? {
                     continue;
                 }
+                let shape = Replaced::Between([t_a, t1]);
                 if let Some(gap) =
-                    try_accept_3d_candidate(k, b, e, &cand, ivl, orig_curve, None, env)?
+                    try_accept_3d_candidate(k, b, e, &cand, ivl, orig_curve, shape, env)?
                 {
                     return Ok(Some(gap));
                 }
@@ -1908,7 +2053,8 @@ fn try_bridge_3d_cusp_hooks(
             {
                 continue;
             }
-            if let Some(gap) = try_accept_3d_candidate(k, b, e, &cand, ivl, orig_curve, None, env)?
+            let shape = Replaced::Between([t_a, t_b]);
+            if let Some(gap) = try_accept_3d_candidate(k, b, e, &cand, ivl, orig_curve, shape, env)?
             {
                 return Ok(Some(gap));
             }
@@ -1956,7 +2102,7 @@ fn try_refit_3d_cusp_edge(
                         &cand,
                         ivl,
                         orig_curve,
-                        Some(allowed_shift),
+                        Replaced::Whole(allowed_shift),
                         env,
                     )? {
                         return Ok(Some(gap));
@@ -1996,9 +2142,16 @@ fn try_refit_3d_cusp_edge(
         let Some(cand) = fit_clamped_cubic(&samples, &params, [t0, t1], spans, 3)? else {
             continue;
         };
-        if let Some(gap) =
-            try_accept_3d_candidate(k, b, e, &cand, ivl, orig_curve, Some(allowed_shift), env)?
-        {
+        if let Some(gap) = try_accept_3d_candidate(
+            k,
+            b,
+            e,
+            &cand,
+            ivl,
+            orig_curve,
+            Replaced::Whole(allowed_shift),
+            env,
+        )? {
             return Ok(Some(gap));
         }
     }
