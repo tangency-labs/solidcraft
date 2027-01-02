@@ -6676,18 +6676,20 @@ fn keep_match_face_on_the_same_edges(s: &Session, before: &Feature, after: &mut 
     *edge_middle = *was || on != target || plane.is_some() != mirror.is_some() || !same_match_edges(s, before.id, on, picked, edges);
 }
 
-/// Whether `a` and `b` pick the same edges of `body` in the model before the feature `id`: the same
-/// points, as its window sends them back, or others on those edges.
+/// Whether `a` and `b` pick the same edges of `body` in the model the feature `id` is made on, also where
+/// the history marker is further back: the same points, as its window sends them back, or others on
+/// those edges. True too where that can't be told: `body` is not there (the step that makes it is
+/// suppressed or fails), or neither pick finds an edge of it.
 fn same_match_edges(s: &Session, id: u64, body: &str, a: &[solidcraft_doc::Position], b: &[solidcraft_doc::Position]) -> bool {
     if a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.dist(b.0) < 1e-6) {
         return true;
     }
-    let state = s.model.state_before(id);
-    let Some(body) = state.body(body) else { return false };
+    let state = built_to(s, id).map_or_else(|| s.model.state_before(id), |built| built.model.state_before(id));
+    let Some(body) = state.body(body) else { return true };
     let taken = |picks: &[solidcraft_doc::Position]| -> Option<std::collections::BTreeSet<usize>> {
         Some(solidcraft_kernel::blend_edges(&body.body, &solidcraft_doc::plain(picks)).ok()?.into_iter().collect())
     };
-    taken(a).is_some_and(|edges| taken(b) == Some(edges))
+    taken(a) == taken(b)
 }
 
 /// A surface loft keeps whether it builds construction curves while its editing handles are drawn,
