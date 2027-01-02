@@ -14,8 +14,8 @@ use crate::capture::{self, Renderer, Sequence, SequenceRenderer, SlotMotion};
 use crate::params::{bad, str_};
 use crate::schema::motion_analysis::StudyStop;
 use crate::schema::motion_animation::{
-    AnimationBackground, AnimationExported, CAMERA_FIELDS, CameraEasing, DEFAULT_GIF_PIXELS, MAX_FRAMES, MAX_GIF_PIXELS, MAX_PNG_PIXELS, MAX_SIDE,
-    OutputFormat, parse_background, parse_camera_keys, parse_output_path,
+    AnimationBackground, AnimationExported, CameraEasing, DEFAULT_GIF_PIXELS, MAX_FRAMES, MAX_GIF_PIXELS, MAX_PNG_PIXELS, MAX_SIDE, OutputFormat,
+    apply_camera_fields, parse_background, parse_camera_keys, parse_output_path,
 };
 use crate::schema::motion_play::UnmovedJoint;
 use crate::view::TrackedOccurrence;
@@ -208,11 +208,11 @@ pub(super) fn export_with_budget(
     let camera_keys = p
         .get("camera_keys")
         .map(|v| -> Result<Vec<ResolvedCameraKey>> {
-            parse_camera_keys(v)
+            parse_camera_keys(v, Some(cam.frame))
                 .map_err(|e| bad(cmd, e))?
                 .into_iter()
                 .map(|k| {
-                    let resolved = apply_camera_fields(cam, &k.fields, cmd)?;
+                    let resolved = apply_camera_fields(cam, &k.fields).map_err(|e| bad(cmd, e))?;
                     Ok(ResolvedCameraKey { at: k.at, easing: k.easing, cam: resolved })
                 })
                 .collect()
@@ -412,29 +412,6 @@ struct ResolvedCameraKey {
     cam: Camera,
 }
 
-fn apply_camera_fields(base: Camera, fields: &Map<String, Value>, cmd: &str) -> Result<Camera> {
-    let mut v = serde_json::to_value(base).map_err(|e| bad(cmd, e.to_string()))?;
-    for (k, x) in fields {
-        if !CAMERA_FIELDS.contains(&k.as_str()) {
-            return Err(bad(cmd, format!("unknown camera field `{k}` (it takes {})", CAMERA_FIELDS.join(", "))));
-        }
-        if let Some(o) = v.as_object_mut() {
-            o.insert(k.clone(), x.clone());
-        }
-    }
-    let mut cam: Camera = serde_json::from_value(v).map_err(|e| bad(cmd, format!("bad camera: {e}")))?;
-    if !cam.is_valid() || cam.distance > 1e15 || cam.pitch.abs() > std::f64::consts::FRAC_PI_2 || !(0.0..3.0).contains(&cam.fov) {
-        return Err(bad(
-            cmd,
-            "the camera must be finite, with a distance up to 1e15 mm, a pitch within ±π/2 and a fov of 0 (orthographic) to 3 radians",
-        ));
-    }
-    // Straight up or down keeps a heading, as ui.camera does.
-    let lim = std::f64::consts::FRAC_PI_2 - 1e-6;
-    cam.pitch = cam.pitch.clamp(-lim, lim);
-    Ok(cam)
-}
-
 fn camera_at(base: &Camera, keys: Option<&[ResolvedCameraKey]>, k: usize, n: usize) -> Camera {
     let Some(keys) = keys else { return *base };
     let u = k as f64 / (n - 1).max(1) as f64;
@@ -478,7 +455,7 @@ fn camera(s: &Session, home: impl FnOnce() -> Result<Camera>, given: Option<&Val
     };
     let Some(given) = given else { return Ok(base) };
     let fields = given.as_object().ok_or_else(|| bad(cmd, "`camera` must be an object, such as ui.camera's reply"))?;
-    apply_camera_fields(base, fields, cmd)
+    apply_camera_fields(base, fields).map_err(|e| bad(cmd, e))
 }
 
 fn compute_slot_motions(s: &Session, tracked: &[TrackedOccurrence]) -> Vec<SlotMotion> {
