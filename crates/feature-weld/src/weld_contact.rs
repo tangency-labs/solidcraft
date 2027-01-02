@@ -718,7 +718,11 @@ pub fn bead_mesh(mesh: &solidcraft_geom::Mesh, sections: bool) -> solidcraft_geo
 /// Which of a bead's `smooth` edges run across it. The bead's faces lie in a grid, so at a corner
 /// four edges meet, and the one straight on shares no face with the one before it. A line across
 /// goes on over the toe, into the line between the legs' pieces; a line along the bead stops at
-/// its end, where three edges meet. From the toes inwards the lines across are followed straight on.
+/// its end, where three edges meet. From the toes inwards the lines across are followed straight on. Where the face
+/// ends in unlike strips on the two sides of a line across (one of a flat side, several round a rounded edge), three
+/// edges meet on it too: the line is the one of them that runs on. One that does not come to another toe is no line
+/// across: none of it is, so that no short end of it stays. Where the two sections differ a little a thin face stands between them,
+/// with hard edges that are drawn as they are: the line goes on from them to the toe.
 fn lines_across(mesh: &solidcraft_geom::Mesh, smooth: &[bool]) -> Vec<bool> {
     // (the sewing joins ends a micrometre apart)
     const SAME: f64 = 1e-4;
@@ -733,19 +737,45 @@ fn lines_across(mesh: &solidcraft_geom::Mesh, smooth: &[bool]) -> Vec<bool> {
         }
     }
     let is_smooth = |i: usize| smooth.get(i) == Some(&true);
+    let at_a_toe = |met: &[usize]| met.iter().any(|&i| !is_smooth(i));
     let apart = |a: usize, b: usize| mesh.edge_faces.get(a).zip(mesh.edge_faces.get(b)).is_some_and(|(a, b)| !a.iter().any(|f| b.contains(f)));
-    let mut across = vec![false; mesh.edges.len()];
-    let mut next: Vec<usize> = Vec::new();
-    for (_, met) in corners.iter().filter(|(_, met)| met.iter().any(|&i| !is_smooth(i))) {
-        next.extend(met.iter().copied().filter(|&i| is_smooth(i) && met.iter().any(|&j| is_smooth(j) && apart(i, j))));
-    }
-    while let Some(i) = next.pop() {
-        let Some(slot) = across.get_mut(i) else { continue };
-        if std::mem::replace(slot, true) {
-            continue;
+    // the way line `i` goes from its end at `p`
+    let way = |i: usize, p: Vec3| {
+        let (from, to) = match mesh.edges.get(i)?.as_slice() {
+            [a, b, ..] if (p - *a).len() <= SAME => (*a, *b),
+            [.., b, a] => (*a, *b),
+            _ => return None,
+        };
+        cad_geom::vector::direction_between(from.into(), to.into())
+    };
+    // (an arched face's strips turn less than this from one to the next, and a line along the bead goes off square)
+    let straight = 30.0_f64.to_radians().det_cos();
+    let runs_on = |i: usize, j: usize, p: Vec3| {
+        way(i, p).zip(way(j, p)).and_then(|(a, b)| cad_geom::affine::direction_cosine(a, b)).is_some_and(|turn| turn < -straight)
+    };
+    // the line that starts with edge `i` at the corner `from`, as far as another toe
+    let followed = |mut i: usize, mut from: usize| -> Option<Vec<usize>> {
+        let mut line = vec![i];
+        loop {
+            let (far, (p, met)) = corners.iter().enumerate().find(|(k, (_, met))| *k != from && met.contains(&i))?;
+            if at_a_toe(met) {
+                return Some(line);
+            }
+            let next = met.iter().copied().filter(|j| !line.contains(j));
+            let next = next.clone().find(|&j| apart(i, j)).or_else(|| next.clone().find(|&j| met.len() == 3 && runs_on(i, j, *p)))?;
+            line.push(next);
+            (i, from) = (next, far);
         }
-        for (_, met) in corners.iter().filter(|(_, met)| met.contains(&i)) {
-            next.extend(met.iter().copied().filter(|&j| is_smooth(j) && apart(i, j)));
+    };
+    let mut across = vec![false; mesh.edges.len()];
+    for (k, (p, met)) in corners.iter().enumerate().filter(|(_, (_, met))| at_a_toe(met)) {
+        let starts = |i: usize| met.iter().any(|&j| if is_smooth(j) { apart(i, j) } else { runs_on(i, j, *p) });
+        for &i in met.iter().filter(|&&i| is_smooth(i) && starts(i)) {
+            for edge in followed(i, k).into_iter().flatten() {
+                if let Some(slot) = across.get_mut(edge) {
+                    *slot = true;
+                }
+            }
         }
     }
     across
@@ -856,6 +886,68 @@ mod tests {
         assert_eq!(bores(&lines), [false, false]);
         assert_eq!(exterior_bores(&[&tube], &lines), [false, true]);
         assert_eq!(exterior_bores(&[&tube], &lines[1..]), [false]);
+    }
+
+    /// A line across a bead goes from toe to toe, whether as many strips end at it on both sides, or one on the one side and three on the
+    /// other, where it stopped after its first stretch from each toe, or unlike many on each, as 13 and 12, with no corner in common. The
+    /// lines along the bead between the strips stay out. Where the line has a hole, none of it is left, but for the lines between the legs.
+    /// With a thin face between the two sections, whose edges are hard, and the legs in one piece, its first and last stretch are.
+    #[test]
+    fn a_line_across_a_bead_runs_from_toe_to_toe() {
+        let at = |t: f64, z: f64| Vec3::new(3.0 * (1.0 - t), 3.0 * t + 0.9 * t * (1.0 - t), z);
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Middle {
+            Whole,
+            Hole,
+            ThinFace,
+        }
+        use Middle::{Hole, ThinFace, Whole};
+        for ([before, after], kind) in
+            [([3, 3], Whole), ([1, 3], Whole), ([3, 1], Whole), ([4, 3], Whole), ([13, 12], Whole), ([13, 12], Hole), ([13, 12], ThinFace)]
+        {
+            // (the strips by their number from 100 before the line and from 200 after it; the legs' pieces on the floor 1 and 2, on the wall 3 and 4)
+            let ends = |strips: usize| (1..strips).map(move |k| k as f64 / strips as f64);
+            let strip = |strips: usize, t: f64| (t * strips as f64) as u32;
+            let mut stops: Vec<f64> = [0.0, 1.0].into_iter().chain(ends(before)).chain(ends(after)).collect();
+            stops.sort_by(f64::total_cmp);
+            stops.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+            let (mut edges, mut faces, mut smooth, mut across) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let mut edge = |line: [Vec3; 2], on: [u32; 2], is_smooth: bool, is_across: bool| {
+                edges.push(line.to_vec());
+                faces.push(on.to_vec());
+                smooth.push(is_smooth);
+                across.push(is_across);
+            };
+            for (k, pair) in stops.windows(2).enumerate() {
+                let middle = 0.5 * (pair[0] + pair[1]);
+                // (every other stretch the other way round)
+                let line = if k % 2 == 1 { [at(pair[1], 0.0), at(pair[0], 0.0)] } else { [at(pair[0], 0.0), at(pair[1], 0.0)] };
+                let on = [100 + strip(before, middle), 200 + strip(after, middle)];
+                if kind == ThinFace && k > 0 && k + 2 < stops.len() {
+                    edge(line, [on[0], 300], false, false);
+                    edge(line, [on[1], 300], false, false);
+                } else if kind != Hole || k != stops.len() / 2 {
+                    edge(line, on, true, kind != Hole);
+                }
+            }
+            for (t, leg, last) in [(0.0, 1, [0, 0]), (1.0, 3, [before as u32 - 1, after as u32 - 1])] {
+                edge([at(t, -5.0), at(t, 0.0)], [100 + last[0], leg], false, false);
+                edge([at(t, 0.0), at(t, 5.0)], [200 + last[1], if kind == ThinFace { leg } else { leg + 1 }], false, false);
+                if kind != ThinFace {
+                    edge([at(t, 0.0), Vec3::ZERO], [leg, leg + 1], true, true);
+                }
+            }
+            // (the root, along which the legs' pieces meet square)
+            edge([Vec3::new(0.0, 0.0, -5.0), Vec3::ZERO], [1, 3], false, false);
+            edge([Vec3::ZERO, Vec3::new(0.0, 0.0, 5.0)], [2, 4], false, false);
+            for (strips, first, z) in [(before, 100, -5.0), (after, 200, 5.0)] {
+                for (k, t) in ends(strips).enumerate() {
+                    edge([at(t, z), at(t, 0.0)], [first + k as u32, first + 1 + k as u32], true, false);
+                }
+            }
+            let mesh = solidcraft_geom::Mesh { edges, edge_faces: faces, ..Default::default() };
+            assert_eq!(lines_across(&mesh, &smooth), across, "{before} strips and {after}, {kind:?}");
+        }
     }
 
     #[test]
