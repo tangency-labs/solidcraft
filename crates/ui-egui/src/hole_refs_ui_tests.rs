@@ -885,3 +885,147 @@ fn a_hole_on_a_circle_in_a_turned_component_reopens_where_it_is() {
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
     assert!(drilled_at(&h, there - Vec3::Z * 2.0), "OK without an edit keeps the hole");
 }
+
+/// A hole 22 mm and 13 mm from two edges of a part, over an opening made since by a feature before
+/// it, in the part moved and, for `tipped`, turned by 90° about X. The hole is `named` for the body
+/// it cuts and edited from the design's root, or names none, as one made in the window, and is edited
+/// in its part. Its feature, and where the model shows a point of the part.
+fn hole_over_an_opening(tipped: bool, named: bool) -> (Harness, u64, impl Fn(f64, f64, f64) -> Vec3) {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    let part = h.app.run("component.create", json!({"name": "Base", "grounded": false})).unwrap()["occurrence"].clone();
+    h.app.run("solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Block"})).unwrap();
+    let references = json!([{"edge": [0, 20, 10], "distance": 22}, {"edge": [25, 0, 10], "distance": 13}]);
+    let mut hole = json!({"position": [22, 13, 10], "diameter": 6, "depth": 4, "references": references, "name": "H"});
+    if named {
+        hole["participants"] = json!(["Block"]);
+    }
+    let id = h.app.run("solid.hole", hole).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("solid.hole", json!({"position": [22, 13, 0], "diameter": 3, "depth": 10, "name": "Bore"})).unwrap();
+    h.app.run("timeline.reorder", json!({"feature": "Bore", "before": "H"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let mut to = json!({"occurrence": part, "translate": [50, 20, 0]});
+    if tipped {
+        to["axis"] = json!([1, 0, 0]);
+        to["angle"] = json!("90 deg");
+    }
+    let placed: solidcraft_engine::doc::Mat = serde_json::from_value(h.app.run("occurrence.move", to).unwrap()["transform"].clone()).unwrap();
+    if !named {
+        h.app.run("component.activate", json!({"component": "Base"})).unwrap();
+    }
+    h.settle();
+    (h, id, move |x, y, z| solidcraft_engine::doc::apply_point(&placed, Vec3::new(x, y, z)))
+}
+
+/// The hole `id` as saved: its place in its part, its diameter and its references' distances.
+fn saved_hole(h: &Harness, id: u64) -> (Vec3, String, Vec<String>) {
+    let f = h.app.session.doc.feature(id).unwrap();
+    assert!(h.app.session.model.result(id).is_some_and(|r| r.error.is_none()), "the hole is made");
+    let FeatureKind::Hole { position, diameter, references, .. } = &f.kind else { panic!("a hole, not {}", f.kind.type_name()) };
+    (position.0, diameter.to_string(), references.iter().map(|r| r.distance.to_string()).collect())
+}
+
+/// What the open window says of reference edges it did not find.
+fn lost_references(h: &Harness) -> Option<String> {
+    let texts = h.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_owned()) } else { None });
+    let said = texts.into_iter().find(|t| t.contains("Reference edges not found"));
+    assert_eq!(said.is_some(), crate::scenario::handle_at("dialog:lost_references").is_some(), "{said:?}");
+    said
+}
+
+/// Edit Hole on the hole `id`.
+fn edit_hole(h: &mut Harness, id: u64) {
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+    h.frames(4);
+}
+
+/// Pick the edge of the block through `p` as the open window's reference `label`.
+fn pick_edge(h: &mut Harness, label: &str, p: Vec3) {
+    let edge = crate::dialogs::edge_sel_shown_on(&h.app.session, "Block", p).expect("an edge of the block");
+    h.app.dialog.as_mut().unwrap().inputs.iter_mut().find(|i| i.label == label).expect("a reference input").items = vec![edge];
+    h.frames(3);
+}
+
+/// OK in the open Hole window.
+fn press_ok(h: &mut Harness) {
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+}
+
+/// Edit Hole over an opening in a part that was moved and turned does not find the reference edges
+/// (#46829): OK still works and leaves the hole where it is, and the window says that the edges were
+/// not found, were removed and can be picked again. Cancel keeps them, and after OK they can be
+/// picked again too, each measured where the part stands (#44846).
+#[test]
+fn edit_hole_says_which_reference_edges_it_did_not_find() {
+    let (mut h, id, _) = hole_over_an_opening(true, true);
+    let at = Vec3::new(22.0, 13.0, 10.0);
+    let before = saved_hole(&h, id);
+    assert_eq!(before.2.len(), 2, "{before:?}");
+
+    edit_hole(&mut h, id);
+    assert!(picked_edge(&h, "Reference 1").is_none() && picked_edge(&h, "Reference 2").is_none());
+    let said = lost_references(&h).expect("the window says that the edges were not found");
+    for part in ["Reference 1, Reference 2", "removed from this hole", "Pick them again"] {
+        assert!(said.contains(part), "{part:?} in {said:?}");
+    }
+    h.step(&json!({"widget": "Cancel"})).unwrap();
+    assert_eq!(saved_hole(&h, id), before, "Cancel keeps the hole with its edges");
+
+    edit_hole(&mut h, id);
+    let Some(Kind::Hole { diameter, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the hole dialog") };
+    *diameter = "8".into();
+    h.frames(2);
+    assert!(lost_references(&h).is_some(), "still said after an edit");
+    press_ok(&mut h);
+    let (place, diameter, references) = saved_hole(&h, id);
+    assert!(place.dist(at) < 1e-6, "OK leaves the hole at {at:?}, not at {place:?}");
+    assert!(diameter.starts_with('8') && references.is_empty(), "{diameter}, {references:?}");
+
+    // Nothing is lost any more, so nothing is said.
+    edit_hole(&mut h, id);
+    assert_eq!(lost_references(&h), None);
+}
+
+/// The edges [`edit_hole_says_which_reference_edges_it_did_not_find`] misses, picked again in the
+/// same window and in a later one: each is measured from where the part stands now, the note names
+/// only the edge still missing, and OK keeps the hole on them, whether or not it names its body.
+#[test]
+fn lost_reference_edges_can_be_picked_again() {
+    for (named, later) in [(true, false), (true, true), (false, false), (false, true)] {
+        let case = format!("named: {named}, later: {later}");
+        let (mut h, id, shown) = hole_over_an_opening(true, named);
+        edit_hole(&mut h, id);
+        if later {
+            press_ok(&mut h);
+            assert!(saved_hole(&h, id).2.is_empty());
+            edit_hole(&mut h, id);
+        }
+        // The right edge this time, 28 mm away: not the distance that was saved.
+        pick_edge(&mut h, "Reference 1", shown(50.0, 20.0, 10.0));
+        let said = lost_references(&h);
+        assert_eq!(said.is_some(), !later, "{case}: {said:?}");
+        assert!(said.is_none_or(|said| said.contains("Reference 2") && !said.contains("Reference 1")), "only the edge still missing");
+        pick_edge(&mut h, "Reference 2", shown(25.0, 0.0, 10.0));
+        assert_eq!(lost_references(&h), None, "{case}");
+        assert_eq!(distances(&h), ["28.00 mm", "13.00 mm"], "{case}");
+        assert!(place(&h).dist(shown(22.0, 13.0, 10.0)) < 1e-6, "{case}: {:?}", place(&h));
+        press_ok(&mut h);
+        let (place, _, references) = saved_hole(&h, id);
+        assert!(place.dist(Vec3::new(22.0, 13.0, 10.0)) < 1e-6, "{case}: {place:?}");
+        assert_eq!(references.len(), 2, "{case}");
+    }
+}
+
+/// In a part that is only moved, the same hole's edges are found: nothing is said, and OK keeps them.
+#[test]
+fn edit_hole_says_nothing_of_reference_edges_it_finds() {
+    let (mut h, id, _) = hole_over_an_opening(false, true);
+    let before = saved_hole(&h, id);
+    edit_hole(&mut h, id);
+    assert!(picked_edge(&h, "Reference 1").is_some() && picked_edge(&h, "Reference 2").is_some());
+    assert_eq!(lost_references(&h), None);
+    press_ok(&mut h);
+    let after = saved_hole(&h, id);
+    assert!(after.0.dist(before.0) < 1e-6 && after.2.len() == 2, "{after:?}");
+}

@@ -19063,6 +19063,8 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 }
                 None => {
                     let original = solidcraft_engine::doc::apply_point(&frame, position.0);
+                    // The placement of the body cut over an opening, where no face is picked.
+                    let mut cut = None;
                     let pick = if free_start {
                         Sel::Face { body: String::new(), index: 0, point: original }
                     } else {
@@ -19079,6 +19081,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         );
                         let pick = hole_place_sel(s, &f, on_face).0;
                         d.extra.extend(hole_place_body(s, &f, &pick, on_face).map(|body| ("place_body".to_string(), body)));
+                        if matches!(&pick, Sel::Face { body, .. } if body.is_empty()) {
+                            cut = hole_cut_body(s, &f, on_face).map(|(body, _)| body_placement(s, &body));
+                        }
                         pick
                     };
                     // A place on a face, its direction and its reference edges are saved in the
@@ -19111,6 +19116,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     // Everything the references are found by is in the world now.
                     let _world = WorldRefill::start();
                     crate::hole_refs::restore(s, &mut d, &placed, references, &f.edge_names, app.preferences.length_decimals);
+                    // Over an opening the drill direction stands as the body cut there does, so an
+                    // edge picked in the window is measured on the face the hole goes into.
+                    if let Some(cut) = cut.filter(|cut| *cut != solidcraft_engine::doc::IDENTITY) {
+                        solidcraft_engine::doc::map_dir_expr(&cut, &mut direction);
+                        d.extra.insert("direction".into(), pt_expr(&direction));
+                    }
                 }
             }
             if let Some(to) = to {
