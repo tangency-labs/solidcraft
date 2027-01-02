@@ -1,0 +1,1 @@
+blend: a chamfer or a large fillet of a plate's corner edge keeps a post on its top whole where a line drawn on the top runs beside the post, instead of cutting through the post (#46596)

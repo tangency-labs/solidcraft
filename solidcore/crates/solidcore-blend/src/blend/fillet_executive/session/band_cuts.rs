@@ -28,6 +28,7 @@
 
 // the fork's NaN-safe tests (`!(a > b)`) are kept as written
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
+use crate::blend::band_room::flat_pieces;
 use crate::blend::fillet_custom_solver::OffsetSurface;
 use crate::blend::fillet_executive::session::ball_regular::{
     ball_law, ball_section_at, ball_section_from, rolls_a_ball, section_symmetry, set_ball_radius,
@@ -3077,6 +3078,24 @@ pub(crate) fn band_breaks_through_the_part_cached(
         None => cache_slot.insert(BandCutCache::new(k, target)?),
     };
     // no face a break-through could be through: no section needs judging
+    if !cache.faces.iter().any(|face| faces.decides(face.id)) {
+        return Ok(None);
+    }
+    // (SolidCraft #46596) a flat face that lines cut in pieces is one face here as well
+    let tangency_tol = solver.base().tangency_tolerance();
+    let flat_tol = target.tolerance();
+    for f in faces.skip.clone() {
+        faces
+            .skip
+            .extend(flat_pieces(k, target, f, flat_tol, tangency_tol)?);
+    }
+    for f in edge::faces(target, edge_id, None)? {
+        for piece in flat_pieces(k, target, f, flat_tol, tangency_tol)? {
+            for e in face::p4::edges(target, piece, None, false, None)? {
+                faces.reached.extend(edge::faces(target, e, None)?);
+            }
+        }
+    }
     if !cache.faces.iter().any(|face| faces.decides(face.id)) {
         return Ok(None);
     }
