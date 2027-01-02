@@ -6,6 +6,7 @@
 
 use std::cell::Cell;
 
+use cad_geom::vec_geom::Vec3Geom;
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
 pub use solidcore::nurbs::crv_basic::Boundary;
 use solidcore::nurbs::srf_match::sides::{match_sides as kernel_match_sides, Carried, SideAsk};
