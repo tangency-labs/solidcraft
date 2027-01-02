@@ -373,10 +373,197 @@ fn a_new_design_and_an_import_run_on_the_designs_kernel() {
         assert_eq!((mesh.doc.runs_on.name(), mesh.model.state().bodies.len()), (Some("probe"), 1));
         let mut step = Session::default();
         match step.execute("doc.open", &json!({"path": path("block.step")})) {
-            Ok(_) => assert_eq!((step.doc.runs_on.name(), step.model.state().bodies.len()), (Some("probe"), 0), "{:?}", step.model.results),
+            Ok(_) => {
+                assert_eq!((step.doc.runs_on.name(), step.model.state().bodies.len()), (Some("probe"), 0), "{:?}", step.model.results);
+                let refused = |r: &solidcraft_doc::FeatureResult| r.error.as_ref().is_some_and(|e| e.to_string().contains("probe"));
+                assert!(step.model.results.iter().any(refused), "the import is refused, not passed over: {:?}", step.model.results);
+            }
             Err(e) => assert!(e.to_string().contains("probe"), "{e}"),
         }
     });
+}
+
+/// The records of the design's only import.
+fn records(s: &Session) -> solidcraft_kernel::ImportRecords {
+    let kept = s.doc.features.iter().find_map(|f| match &f.kind {
+        solidcraft_doc::FeatureKind::Import { records: Some(records), .. } => Some((**records).clone()),
+        _ => None,
+    });
+    kept.expect("an import kept as records")
+}
+
+/// What the design's steps say, errors and warnings.
+fn said(s: &Session) -> String {
+    s.model.results.iter().flat_map(|r| r.error.iter().chain(&r.warning)).cloned().collect::<Vec<_>>().join("; ")
+}
+
+/// How far the design's exact bodies reach along X.
+fn lengths(s: &Session) -> Vec<f64> {
+    let state = s.model.state();
+    state.bodies.iter().filter_map(|b| b.body.held_body()?.bounds()).map(|[min, max]| max[0] - min[0]).collect()
+}
+
+/// A linked design's body is the design's own kernel's, and is kept in that kernel's form: it comes
+/// back from the file without the linked design. A design on solidcore can't take it, names it, and
+/// saves it as it was.
+#[test]
+fn a_linked_designs_body_is_kept_in_the_designs_kernels_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let mut part = Session::default();
+    run(&mut part, "solid.box", a_block());
+    run(&mut part, "file.save", json!({"path": path("part.sc")}));
+    let mut s = on_the_probe();
+    run(&mut s, "component.insert_design", json!({"path": path("part.sc")}));
+    assert_eq!((not_the_probes(&s), lengths(&s)), (vec![], vec![10.0]), "{}", said(&s));
+    let kept = records(&s).bodies.remove(0);
+    assert_eq!((kept.brep, kept.own_form.map(|form| form.kernel)), (None, Some("probe".to_owned())));
+
+    run(&mut part, "solid.box", json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5}));
+    run(&mut part, "file.save", json!({"path": path("part.sc")}));
+    run(&mut s, "component.update_links", json!({}));
+    assert_eq!((not_the_probes(&s), lengths(&s)), (vec![], vec![10.0, 5.0]), "{}", said(&s));
+    run(&mut s, "file.save_as", json!({"path": path("assembly.sc"), "cache": false}));
+    std::fs::remove_file(path("part.sc")).unwrap();
+
+    let open = || {
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path("assembly.sc")}));
+        s
+    };
+    let probe = std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
+    let again = solidcraft_kernel::held_kernel::with_for_designs(probe, open);
+    assert_eq!((again.doc.runs_on.name(), again.doc.runs_on.instead_of()), (Some("probe"), None));
+    assert_eq!((not_the_probes(&again), lengths(&again)), (vec![], vec![10.0, 5.0]), "{}", said(&again));
+
+    let mut other = open();
+    assert_eq!((other.doc.runs_on.name(), other.model.state().bodies.len()), (None, 0));
+    let words = said(&other);
+    assert!(words.contains("Block") && words.contains("the kernel probe (probe 1), which this design does not run on"), "{words}");
+    run(&mut other, "file.save_as", json!({"path": path("copy.sc")}));
+    let mut copy = Session::default();
+    run(&mut copy, "doc.open", json!({"path": path("copy.sc")}));
+    assert_eq!(records(&copy), records(&s));
+}
+
+/// A kept body its kernel can't read, or whose faces are not as many as the file names, is left out
+/// by name, and the others come in.
+#[test]
+fn a_kept_body_its_kernel_cant_read_is_left_out_by_name() {
+    let probe = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+    probe.run(|| {
+        let mut s = on_the_probe();
+        for (name, x) in [("Good", 0), ("Bad", 100), ("Odd", 200)] {
+            run(&mut s, "solid.box", json!({"corner": [x, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": name}));
+        }
+        let state = s.model.state();
+        let entry = |b: &solidcraft_doc::ModelBody| (b.name.clone(), b.body.clone());
+        let bodies: Vec<_> = state.bodies.iter().map(entry).collect();
+        let entries: Vec<_> =
+            bodies.iter().map(|(name, body)| solidcraft_kernel::NativeRecordBody { name: name.clone(), body, issues: Vec::new() }).collect();
+        let mut kept = (*solidcraft_kernel::records_from_bodies("Kept", &entries).unwrap().0).clone();
+        kept.bodies[1].own_form.as_mut().unwrap().text = "0 0 0 5 5 nan".into();
+        kept.bodies[2].face_origin.pop();
+        let read = solidcraft_kernel::records_import(&kept).unwrap();
+        let names: Vec<&str> = read.bodies.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!((names, read.warnings.len()), (vec!["Good"], 2), "{:?}", read.warnings);
+        assert!(read.warnings[0].contains("Bad") && read.warnings[0].contains("not a probe box"), "{:?}", read.warnings);
+        assert!(read.warnings[1].contains("Odd") && read.warnings[1].contains("6 faces that names 5"), "{:?}", read.warnings);
+    });
+}
+
+/// A kept body its kernel reads back otherwise than it was saved comes in with a warning that names it
+/// and says what differs. A form without measures says nothing.
+#[test]
+fn a_kept_body_that_reads_back_otherwise_warns() {
+    let probe = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+    probe.run(|| {
+        let mut s = on_the_probe();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Block"}));
+        let state = s.model.state();
+        let entry = [solidcraft_kernel::NativeRecordBody { name: "Block".into(), body: &state.bodies[0].body, issues: Vec::new() }];
+        let mut kept = (*solidcraft_kernel::records_from_bodies("Kept", &entry).unwrap().0).clone();
+        let warned = |kept: &solidcraft_kernel::ImportRecords| {
+            let read = solidcraft_kernel::records_import(kept).unwrap();
+            assert_eq!(read.bodies.len(), 1);
+            read.warnings.clone()
+        };
+        assert_eq!(warned(&kept), Vec::<String>::new());
+        // 1 mm higher: 150 mm³ for 125, and 170 mm² for 150.
+        kept.bodies[0].own_form.as_mut().unwrap().text = "0 0 0 5 5 6".into();
+        let words = warned(&kept);
+        assert_eq!(
+            words,
+            ["Block: kept by probe (probe 1), it now reads with volume 150 mm³, saved with 125 mm³; area 170 mm², saved with 150 mm²; another extent than it was saved with"]
+        );
+        kept.bodies[0].own_form.as_mut().unwrap().measured = None;
+        assert_eq!(warned(&kept), Vec::<String>::new());
+    });
+}
+
+/// A design on solidcore that links one with a body kept in another kernel's form can't take that body:
+/// it takes the others and names the one it lacks, when it is linked and when the link is updated.
+#[test]
+fn a_link_names_a_body_kept_in_another_kernels_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let mut part = Session::default();
+    run(&mut part, "solid.box", a_block());
+    run(&mut part, "file.save", json!({"path": path("part.sc")}));
+    let save_middle = |mut s: Session| {
+        run(&mut s, "component.insert_design", json!({"path": path("part.sc")}));
+        run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Loose"}));
+        run(&mut s, "file.save_as", json!({"path": path("middle.sc"), "cache": false}));
+    };
+    let exact = |s: &Session| s.model.state().bodies.iter().filter(|b| !b.body.is_mesh()).count();
+    let names_it = |s: &Session, reply: &Value| {
+        let words = format!("{reply} {}", said(s));
+        assert!(words.contains("Block") && words.contains("which this design does not run on"), "{words}");
+    };
+
+    save_middle(Session::default());
+    let mut updated = Session::default();
+    run(&mut updated, "component.insert_design", json!({"path": path("middle.sc")}));
+    assert_eq!(exact(&updated), 2);
+
+    save_middle(on_the_probe());
+    let mut linked = Session::default();
+    let reply = run(&mut linked, "component.insert_design", json!({"path": path("middle.sc")}));
+    assert_eq!(exact(&linked), 1);
+    names_it(&linked, &reply);
+    let reply = run(&mut updated, "component.update_links", json!({}));
+    assert_eq!(exact(&updated), 1);
+    names_it(&updated, &reply);
+}
+
+/// A body whose steps are removed is kept in the design's kernel's form as well.
+#[test]
+fn a_body_without_its_history_stays_with_the_designs_kernel() {
+    let mut s = on_the_probe();
+    run(&mut s, "solid.box", a_block());
+    run(&mut s, "body.remove_history", json!({"body": "Block"}));
+    assert_eq!((not_the_probes(&s), lengths(&s)), (vec![], vec![10.0]), "{}", said(&s));
+    assert!(records(&s).bodies[0].own_form.is_some());
+}
+
+/// A design solidcore saved with a linked design in it holds solidcore's body, which the designs'
+/// kernel does not take: the design opens whole on solidcore and names the link.
+#[test]
+fn a_design_with_a_link_solidcore_saved_opens_on_solidcore() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let mut part = Session::default();
+    run(&mut part, "solid.box", a_block());
+    run(&mut part, "file.save", json!({"path": path("part.sc")}));
+    let mut assembly = Session::default();
+    let link = run(&mut assembly, "component.insert_design", json!({"path": path("part.sc")}));
+    run(&mut assembly, "file.save", json!({"path": path("assembly.sc")}));
+    let probe = std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
+    let mut s = Session::default();
+    solidcraft_kernel::held_kernel::with_for_designs(probe, || run(&mut s, "doc.open", json!({"path": path("assembly.sc")})));
+    let steps: Vec<u64> = s.doc.runs_on.instead_of().map(|of| of.steps.iter().map(|step| step.feature).collect()).unwrap_or_default();
+    assert_eq!((s.doc.runs_on.name(), Some(steps)), (Some("solidcore"), link["feature"].as_u64().map(|id| vec![id])));
+    assert_eq!(not_the_probes(&s).len(), 1, "{}", said(&s));
 }
 
 /// The recovery copy of a new design opens on the kernel the design ran on, also with a step that
@@ -402,6 +589,22 @@ fn a_recovered_design_opens_on_the_kernel_it_ran_on() {
         assert_eq!((kept.doc.runs_on.name(), kept.doc.runs_on.instead_of().map(|of| of.known)), (Some("solidcore"), Some(false)));
         let back = crate::recovery::restore_bytes(&crate::recovery::capture_bytes(&kept).unwrap(), None).unwrap();
         assert_eq!((back.doc.runs_on.name(), back.doc.runs_on.instead_of().map(|of| of.known)), (Some("solidcore"), Some(true)));
+    });
+}
+
+/// A linked design is built on the kernels of the design that asks for it: the program's, where that one
+/// runs on them, though designs opened by themselves have a kernel of their own.
+#[test]
+fn a_linked_design_goes_with_the_program_where_its_assembly_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("part.sc").to_string_lossy().into_owned();
+    let mut part = Session::default();
+    run(&mut part, "solid.box", a_block());
+    run(&mut part, "file.save", json!({"path": path}));
+    solidcraft_kernel::held_kernel::with_for_designs(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel), || {
+        let mut assembly = Session::default();
+        run(&mut assembly, "component.insert_design", json!({"path": path}));
+        assert_eq!((assembly.doc.runs_on.name(), assembly.model.state().bodies.len(), not_the_probes(&assembly).len()), (None, 1, 1));
     });
 }
 

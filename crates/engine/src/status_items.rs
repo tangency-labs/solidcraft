@@ -274,8 +274,9 @@ impl Session {
             )
         });
         // Ended by browser.isolate {clear: true}, as the analyses end by their own command (#8120).
-        let isolate = self.visibility.before_isolate.as_ref().map(|_| {
-            let hidden = self.visibility.hidden_bodies.len() + self.visibility.hidden_occurrences.len();
+        let isolate = self.visibility.before_isolate.as_ref().map(|before| {
+            let beads = before.hidden_welds.iter().filter(|key| self.folder_hidden(key)).count();
+            let hidden = self.visibility.hidden_bodies.len() + self.visibility.hidden_occurrences.len() + beads;
             item(StatusId::Isolate, "browser.isolate", StatusSetting::Isolate { hidden }, false)
         });
         // Ended by inspect.control_net {clear: true}.

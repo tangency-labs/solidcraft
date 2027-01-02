@@ -455,6 +455,8 @@ fn remap_geo(
         }
         GeoRef::Plane { plane } => remap_plane(plane, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?,
         GeoRef::Datum { datum } => placements.remap(&mut datum.path, true)?,
+        // The scan is not copied: a copy keeps the point where it is in the copied component.
+        GeoRef::CloudPoint { seen, .. } if matches!(placements, PlacementRemap::Clone(_)) => *g = GeoRef::Point { p: *seen },
         GeoRef::Snap { of, .. } => remap_geo(of, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?,
         _ => {}
     }
@@ -1024,6 +1026,17 @@ impl crate::Feature {
             K::PartingDraft { plane, .. } => checked_plane(plane, 0)?,
             K::ReplaceFace { target, .. } => checked_plane(target, 0)?,
             K::SurfaceExtend { up_to: Some(crate::ExtendTo::Plane(plane)), .. } => checked_plane(plane, 0)?,
+            K::Patch { continuity, .. } => {
+                for plane in continuity.edges.iter().filter_map(|e| e.mirror.as_ref()?.plane.as_ref()) {
+                    checked_plane(plane, 0)?;
+                }
+            }
+            K::SurfaceMatch { mirror: Some(crate::MirrorSide { plane: Some(plane) }), .. } => checked_plane(plane, 0)?,
+            K::SurfaceNetwork { u, v, .. } => {
+                for plane in u.iter().chain(v).filter_map(|c| c.mirror.as_ref()?.plane.as_ref()) {
+                    checked_plane(plane, 0)?;
+                }
+            }
             K::Thread { up_to: Some(crate::ThreadLimit::Plane(plane)), .. } => checked_plane(plane, 0)?,
             K::ConstructionAxis { def, .. } => {
                 for r in def.refs() {
@@ -1092,6 +1105,10 @@ impl crate::Feature {
         }
         for n in &mut self.face_names {
             *n = remap_frozen_faces(n, ids, bodies, frozen_faces)?;
+        }
+        for (face, body) in &mut self.pieces_by_face {
+            *face = remap_frozen_faces(face, ids, bodies, frozen_faces)?;
+            mapped_name(body, bodies);
         }
         for kept in &mut self.piece_axes {
             kept.remap(ids, bodies);
@@ -1205,6 +1222,19 @@ impl crate::Feature {
             K::ReplaceFace { target, .. } => remap_plane(target, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?,
             K::SurfaceExtend { up_to: Some(crate::ExtendTo::Plane(plane)), .. } => {
                 remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?
+            }
+            K::Patch { continuity, .. } => {
+                for plane in continuity.edges.iter_mut().filter_map(|e| e.mirror.as_mut()?.plane.as_mut()) {
+                    remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+                }
+            }
+            K::SurfaceMatch { mirror: Some(crate::MirrorSide { plane: Some(plane) }), .. } => {
+                remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?
+            }
+            K::SurfaceNetwork { u, v, .. } => {
+                for plane in u.iter_mut().chain(v).filter_map(|c| c.mirror.as_mut()?.plane.as_mut()) {
+                    remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+                }
             }
             K::Thread { up_to: Some(crate::ThreadLimit::Plane(plane)), .. } => {
                 remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?
@@ -1504,6 +1534,7 @@ fn checked_plane(p: &PlaneRef, depth: usize) -> crate::Result<()> {
             checked_plane(base, depth + 1)?;
             checked_geo(point, depth + 1)?;
         }
+        PlaneRef::BestFit { points } => points.iter().try_for_each(|g| checked_geo(g, depth + 1))?,
         PlaneRef::ThreePoints { a, b, c } => {
             checked_geo(a, depth + 1)?;
             checked_geo(b, depth + 1)?;

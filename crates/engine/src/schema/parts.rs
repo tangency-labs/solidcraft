@@ -1,6 +1,7 @@
 //! Contracts and result types for the commands in `cmd/parts.rs`: standard parts (#11003).
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
@@ -27,7 +28,9 @@ pub struct PartsLibraryParams {
 #[schemars(deny_unknown_fields)]
 pub struct PartsInsertParams {
     /// The family, as `parts.library` lists it: socket_head_cap_screw, button_head_cap_screw,
-    /// countersunk_socket_screw, pan_head_screw, hex_bolt, hex_nut, hex_nut_thin (ISO 4035; also taken
+    /// countersunk_socket_screw, pan_head_screw, socket_head_cap_screw_hexalobular (Torx, ISO 14579;
+    /// also taken as iso_14579), pan_head_screw_hexalobular (Torx, ISO 14583; also taken as
+    /// iso_14583), countersunk_screw_hexalobular (Torx, ISO 14581; also taken as iso_14581), hex_bolt, hex_nut, hex_nut_thin (ISO 4035; also taken
     /// as iso_4035), coupling_nut (DIN 6334; also taken as din_6334),
     /// hex_nut_flange (ISO 4161; also taken as iso_4161 or flange_nut),
     /// washer, set_screw, dowel_pin, parallel_pin_unhardened (ISO 2338; also taken as iso_2338),
@@ -78,6 +81,10 @@ pub struct PartsInsertParams {
     /// The component's name (default: the part's, such as `Socket Head Cap Screw M6x20`).
     #[serde(default)]
     pub name: Option<String>,
+    /// The new body's name (default: the next free `Body1`, `Body2`…), as `solid.box` takes it: a
+    /// name another body has isn't given twice. `created_bodies` replies with the name it got.
+    #[serde(default)]
+    pub body_name: Option<String>,
     /// Turn the part over from the way it is placed: with `at`, head into the material and shank
     /// out of the face; with `point`, its +Z against `direction`; with `placements`, each turned
     /// over about its own X axis, its +X kept (default false).
@@ -304,6 +311,9 @@ pub struct PartsResizeParams {
     /// The new size (default: the part's).
     #[serde(default)]
     pub size: Option<String>,
+    /// A weld-on part's dimensions in mm by their keys, as `weld.part.edit` takes them.
+    #[serde(default)]
+    pub typed: Option<BTreeMap<String, f64>>,
     #[serde(default, deserialize_with = "length")]
     #[schemars(schema_with = "length_schema")]
     pub length: Option<f64>,
@@ -479,6 +489,9 @@ pub struct InsertedPart {
     pub size: String,
     /// The component's name.
     pub name: String,
+    /// The bodies made, by name, as solid features list them: the part's one body, which its
+    /// further occurrences show again.
+    pub created_bodies: Vec<String>,
     /// How its thread was made (`cosmetic` or `modeled`), for a part with a metric thread.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread: Option<String>,

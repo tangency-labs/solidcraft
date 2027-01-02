@@ -5,6 +5,7 @@
 //! One implementation: the applications' maths crate calls these for the same operations, and the
 //! code moved here unchanged, operation for operation, so results are bit-identical.
 
+use crate::rigid::Rigid2;
 use cad_values::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Plane, Seg2, Vec2, Vec3};
 
 /// Below this length a vector has no direction (the applications' shared `EPS`, 1e-9 mm).
@@ -150,6 +151,44 @@ pub fn arc_bounds(center: Vec2, radius: f64, start: f64, sweep: f64) -> crate::A
         }
     }
     bounds
+}
+
+/// The exact box of a segment: a curve counts to its farthest point, not to its control points.
+/// `None` for a Bézier curve of its own degree, a conic without a positive weight, and a segment
+/// that is not finite.
+pub fn seg_bounds(s: &Seg2) -> Option<crate::Aabb2> {
+    // (a box leaves out points that are not finite, so they are looked for first)
+    let usable = match *s {
+        Seg2::Line { a, b } => a.is_finite() && b.is_finite(),
+        Seg2::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+        } => center.is_finite() && [radius, start, sweep].iter().all(|v| v.is_finite()),
+        Seg2::Conic { a, apex, b, w } => {
+            [a, apex, b].iter().all(|p| p.is_finite()) && w.is_finite() && w > 0.0
+        }
+        Seg2::Cubic { p0, p1, p2, p3 } => [p0, p1, p2, p3].iter().all(|p| p.is_finite()),
+        Seg2::Bezier { .. } => false,
+    };
+    if !usable {
+        return None;
+    }
+    let bounds = crate::profile::Seg2Geom::bounds(s);
+    (bounds.min.is_finite() && bounds.max.is_finite()).then_some(bounds)
+}
+
+/// The size of the segments together: along the direction at `angle` (radians) and square to it.
+/// `None` for no segments and for one without a box ([`seg_bounds`]).
+pub fn segs_size(segs: &[Seg2], angle: f64) -> Option<Vec2> {
+    let level = Rigid2::along_unit(from_angle(-angle), Vec2::ZERO);
+    let mut bounds = crate::Aabb2::default();
+    for s in segs {
+        let b = seg_bounds(&level.seg(s))?;
+        bounds.extend([b.min, b.max]);
+    }
+    (!bounds.is_empty()).then(|| bounds.max - bounds.min)
 }
 
 /// Where the segment starts.
@@ -1627,6 +1666,7 @@ pub fn cut_leaves_line(corner: Vec2, far: Vec2, end: Vec2, other: Vec2) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vec_geom::Vec2Geom;
 
     /// A line 5 from a circle's centre touches a circle of radius 5 at the centre's foot, also
     /// with the radius a rounding error off, and misses or cuts one of radius 4.9 or 5.1.
@@ -2805,5 +2845,99 @@ mod tests {
             radius_using_up_line([v(1.0, 1.0), v(1.0, 1.0)], [Some((v(0.0, 0.0), 1.0)), None]),
             None
         );
+    }
+
+    /// Curves count to their farthest point, which is neither an end nor a control point. The
+    /// box of every kind of segment holds the points along it and touches some on each side.
+    #[test]
+    fn a_segment_that_is_not_finite_has_no_box() {
+        let v = Vec2::new;
+        let (o, p) = (v(0.0, 0.0), v(2.0, 1.0));
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let q = v(bad, 0.0);
+            let conic = |a, apex, b, w| Seg2::Conic { a, apex, b, w };
+            let cubic = |p0, p1, p2, p3| Seg2::Cubic { p0, p1, p2, p3 };
+            let arc = |center, radius, start, sweep| Seg2::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            };
+            for s in [
+                Seg2::Line { a: q, b: p },
+                Seg2::Line {
+                    a: p,
+                    b: v(0.0, bad),
+                },
+                conic(q, o, p, 1.0),
+                conic(o, q, p, 1.0),
+                conic(o, p, q, 1.0),
+                conic(o, v(1.0, 2.0), p, bad),
+                cubic(q, o, p, p),
+                cubic(o, q, p, p),
+                cubic(o, p, q, p),
+                cubic(o, p, p, q),
+                arc(q, 1.0, 0.0, 1.0),
+                arc(o, bad, 0.0, 1.0),
+                arc(o, 1.0, bad, 1.0),
+                arc(o, 1.0, 0.0, bad),
+            ] {
+                assert!(seg_bounds(&s).is_none(), "{s:?}");
+                assert!(segs_size(&[Seg2::Line { a: o, b: p }, s], 0.3).is_none());
+            }
+            assert!(segs_size(&[Seg2::Line { a: o, b: p }], bad).is_none());
+        }
+    }
+
+    #[test]
+    fn a_segments_box_is_exact() {
+        let v = Vec2::new;
+        let conic = Seg2::Conic {
+            a: v(0.0, 0.0),
+            apex: v(1.0, 2.0),
+            b: v(2.0, 0.0),
+            w: 3.0,
+        };
+        // The top of a conic is at w / (1 + w) of its apex.
+        let b = seg_bounds(&conic).unwrap();
+        assert!(b.min.dist(v(0.0, 0.0)) < 1e-12 && b.max.dist(v(2.0, 1.5)) < 1e-12);
+        let cubic = Seg2::Cubic {
+            p0: v(0.0, 0.0),
+            p1: v(5.0, 4.0),
+            p2: v(-3.0, 1.0),
+            p3: v(1.0, -2.0),
+        };
+        let arc = Seg2::Arc {
+            center: v(1.0, 1.0),
+            radius: 2.0,
+            start: 0.5,
+            sweep: 3.0,
+        };
+        for s in [conic, cubic, arc] {
+            let b = seg_bounds(&s).unwrap();
+            let sampled: crate::Aabb2 = (0..=100_000)
+                .map(|i| seg_point_at(&s, f64::from(i) / 100_000.0))
+                .collect();
+            assert!(b.min.dist(sampled.min) < 1e-8 && b.max.dist(sampled.max) < 1e-8);
+        }
+        let flat = Seg2::Conic {
+            a: v(0.0, 0.0),
+            apex: v(1.0, 2.0),
+            b: v(2.0, 0.0),
+            w: 0.0,
+        };
+        assert!(seg_bounds(&flat).is_none());
+    }
+
+    #[test]
+    fn segments_are_measured_along_an_angle() {
+        let v = Vec2::new;
+        let line = Seg2::Line {
+            a: v(1.0, 1.0),
+            b: v(4.0, 5.0),
+        };
+        let size = segs_size(&[line], crate::det::atan2(4.0, 3.0)).unwrap();
+        assert!(size.dist(v(5.0, 0.0)) < 1e-12);
+        assert!(segs_size(&[], 0.0).is_none());
     }
 }

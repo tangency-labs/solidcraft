@@ -1072,11 +1072,12 @@ pub(super) struct Tightened {
 /// and points stay in place.
 ///
 /// First every candidate edge at or past the body's limit ([`tighten_wide_edges`]). Then, where
-/// the body's tolerance is still wider than the context's zone tolerance and a face's coincident
+/// the body or an edge is still wider than the context's zone tolerance and a face's coincident
 /// edge tests (`SmFace` #33, #34) or a loop's side test (`SmLoop` #2) fail, every edge, vertex and
 /// face goes to the width its geometry is proved to need, and the body to the smallest
-/// tolerance those widths allow ([`tighten_to_proved_widths`]): an import's uniform tolerance
-/// can be wider than the features it holds apart. A face that still fails then stays reported.
+/// tolerance those widths allow ([`tighten_to_proved_widths`]): an import's uniform tolerance,
+/// or that of a few of its edges, can be wider than the features it holds apart. A face that
+/// still fails then stays reported.
 /// The candidate list may include edges that cleanup removed from the body.
 pub(super) fn tighten_wide_tolerances(
     k: &mut Kernel,
@@ -1089,10 +1090,11 @@ pub(super) fn tighten_wide_tolerances(
         vertices,
         body: false,
     };
+    let body_old = b.tolerance();
     if let Some((edges, vertices)) = tighten_to_proved_widths(k, b)? {
         tightened.edges += edges;
         tightened.vertices += vertices;
-        tightened.body = true;
+        tightened.body = b.tolerance() < body_old;
     }
     Ok(tightened)
 }
@@ -1116,23 +1118,34 @@ fn fails_spacing_tests(k: &mut Kernel, b: &Brep, f: FaceId) -> Result<bool> {
     Ok(false)
 }
 
-/// Lower a body whose tolerance is wider than its features to the widths its geometry is proved
+/// Lower a body whose tolerances are wider than its features to the widths its geometry is proved
 /// to need ([`tighten_wide_tolerances`]' second step). Each edge goes to its certified width
 /// ([`certified_edge_width`]) and each vertex to the widest of its edges where its own width is
 /// certified ([`certified_vertex_width`]), never under the context's zone tolerance; an entity
 /// whose width is not proved keeps its tolerance. A face goes to its narrowest edge's width. The
 /// body then goes to the smallest tolerance that keeps every entity inside the check's ratio
 /// band (over 0.99 times the body's, under [`LARGE_SMALL_SIZE_RATIO`] times it), and an entity
-/// under it rises to it. Nothing ends wider than it was: where the band would need that, nothing
-/// changes. The change stands only where the checks of every face and edge do not regress.
+/// under it rises to it; a body at the zone tolerance or under it keeps its own. Nothing ends
+/// wider than it was: where the band would need that, nothing changes. The change stands only
+/// where the checks of every face and edge do not regress.
 ///
 /// Returns the edges and vertices lowered, `None` where nothing changed.
 fn tighten_to_proved_widths(k: &mut Kernel, b: &mut Brep) -> Result<Option<(usize, usize)>> {
     use crate::topology::brep::p1 as brep1;
     let zone = k.tolerances.zone_tol_3d;
     let body_old = b.tolerance();
-    if !body_old.is_finite() || !zone.is_finite() || zone <= 0.0 || body_old <= zone {
+    if !body_old.is_finite() || !zone.is_finite() || zone <= 0.0 {
         return Ok(None);
+    }
+    let edges = brep1::edges(b, None)?;
+    if body_old <= zone {
+        let mut wide = false;
+        for &e in &edges {
+            wide |= b.edge(e)?.tolerance > zone;
+        }
+        if !wide {
+            return Ok(None);
+        }
     }
     let faces = brep1::faces(b, None)?;
     let mut failing = false;
@@ -1146,7 +1159,6 @@ fn tighten_to_proved_widths(k: &mut Kernel, b: &mut Brep) -> Result<Option<(usiz
     if !failing {
         return Ok(None);
     }
-    let edges = brep1::edges(b, None)?;
     let vertices = brep1::vertices(b, None)?;
     let mut edge_widths = Vec::new();
     for &e in &edges {
@@ -1235,6 +1247,21 @@ fn lower_to_widths(
     for &(f, _, new) in &face_widths {
         face3::set_tolerance(b, f, new, false, false)?;
     }
+    let lowered = |b: &Brep| {
+        let edges = edge_widths
+            .iter()
+            .filter(|&&(e, old, _)| b.edge(e).is_ok_and(|d| d.tolerance < old))
+            .count();
+        let vertices = vertex_widths
+            .iter()
+            .filter(|&&(v, old, _)| b.vertex(v).is_ok_and(|d| d.tolerance < old))
+            .count();
+        (edges, vertices)
+    };
+    // (no entity went under the zone tolerance, so none is under a body that is not over it)
+    if body_old <= zone {
+        return Ok(Some(lowered(b)));
+    }
     // The band: every entity over BAND_LOW times the body's tolerance and under the ratio times
     // it. The body takes the finest entity's width, or a ratio-th of the widest's with the
     // band's margin where that is more.
@@ -1258,16 +1285,7 @@ fn lower_to_widths(
         return Ok(None);
     }
     crate::topology::brep::p2::set_tolerance(k, b, body, false, false)?;
-    Ok(Some((
-        edge_widths
-            .iter()
-            .filter(|&&(e, old, _)| b.edge(e).is_ok_and(|d| d.tolerance < old))
-            .count(),
-        vertex_widths
-            .iter()
-            .filter(|&&(v, old, _)| b.vertex(v).is_ok_and(|d| d.tolerance < old))
-            .count(),
-    )))
+    Ok(Some(lowered(b)))
 }
 
 /// Remove excess width only from edge tolerances at or past the body's limit. The edge's

@@ -226,6 +226,30 @@ fn a_sweep_refuses_what_it_cannot_do() {
     assert!(s.execute("joint.sweep", &json!({"joint": "Lock", "from": 0, "to": 1})).is_err(), "a rigid joint does not move");
 }
 
+/// A joint on a chain nothing grounded reaches moves nothing, whatever its value: Sweep Joint and
+/// Find Limits refuse it with the reason `joint.drive` gives. They used to sweep parts that stood
+/// still and find them clear all the way.
+#[test]
+fn a_joint_on_a_floating_chain_is_refused_not_swept_clear() {
+    let mut s = door();
+    block(&mut s, "Stand", [300.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    block(&mut s, "Leaf", [300.0, 0.0, 10.0], [100.0, 4.0, 50.0]);
+    let at = |o: &str| json!({"occurrence": o, "point": [300, 0, 10], "z": [0, 0, 1]});
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at("Stand"), "b": at("Leaf"), "flip": true, "name": "Loose"}));
+    let driven = run(&mut s, "joint.drive", json!({"joint": "Loose", "value": 30}));
+    let why = driven["reason"].as_str().unwrap_or_default();
+    assert!(why.starts_with("Stand:1 is not connected to anything grounded"), "{driven}");
+    let sweep = json!({"joint": "Loose", "from": 0, "to": 90});
+    for (command, params) in [("joint.sweep", sweep.clone()), ("joint.find_limits", json!({"joint": "Loose"}))] {
+        let e = s.execute(command, &params).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains(why), "{command}: {e}");
+    }
+    // Its stand grounded, the joint is swept.
+    let stand = occ(&s, "Stand");
+    run(&mut s, "occurrence.ground", json!({"occurrence": stand, "grounded": true}));
+    run(&mut s, "joint.sweep", sweep);
+}
+
 /// Past its sample cap a sweep stops at the last sample it took, clear, instead of failing
 /// (#5963): 4096 steps of 1e-6° from 0.
 #[test]
@@ -1028,7 +1052,7 @@ fn curved_clearance_sweep_finds_both_piston_limits_open() {
 }
 
 /// An O-ring (a torus of radii 10 and 2 mm) in a bore of radius 12.4 mm, sliding along it: 0.4 mm
-/// apart at every value. The solid search runs out of work on this pair.
+/// apart at every value, all round the ring: the last digit of the gap would take the search too long.
 fn ring_in_a_bore() -> Session {
     let mut s = Session::default();
     let axis = [0.0, 0.0, 1.0];
@@ -1041,9 +1065,9 @@ fn ring_in_a_bore() -> Session {
     s
 }
 
-/// A pair the solid search gave up on is measured on its triangles for the rest of the sweep. It
-/// was searched again at every position, which made the sweep several times as long for the same
-/// gaps.
+/// A pair whose gap the search settled for is measured to that tolerance for the rest of the sweep.
+/// It went for the last digit again at every position, which made the sweep several times as long for
+/// the same gaps.
 #[test]
 fn a_sweep_gives_up_the_solid_search_of_a_pair_once() {
     use crate::cmd::motion::contact_sweep::counts;
@@ -1051,24 +1075,27 @@ fn a_sweep_gives_up_the_solid_search_of_a_pair_once() {
     counts::take_solid_run_outs();
     let r = run(&mut s, "joint.sweep", json!({"joint": "Clearance", "from": 0, "to": 5, "step": 1, "report_gaps": true}));
     assert_eq!(counts::take_solid_run_outs(), 1, "{r}");
-    assert!(r["stopped_by"].is_null() && r["gap_method"] == "mesh", "{r}");
+    assert!(r["stopped_by"].is_null() && r["gap_method"] == "brep", "{r}");
     let samples = r["samples"].as_array().unwrap();
     assert_eq!(samples.len(), 6, "{r}");
     let error = num(&r["gap_tolerance_mm"]);
     assert!((0.0..0.2).contains(&error), "{r}");
     for sample in samples {
-        assert!((num(&sample["min_gap_mm"]) - 0.4).abs() <= error, "{sample}: gap 0.4, reported error {error}");
+        // (between the two bodies' triangles it was up to 0.049 mm more)
+        let off = (num(&sample["min_gap_mm"]) - 0.4).abs();
+        assert!(off <= error && off < 1e-3, "{sample}: gap 0.4, reported error {error}");
     }
 }
 
-/// The way down of a limit search does not search a pair again that the way up gave up on.
+/// A limit search asks only whether the parts touch, so it never goes for the last digit of a gap. It
+/// did once each way, which took longer than the rest of the search.
 #[test]
-fn find_limits_gives_up_the_solid_search_of_a_pair_once() {
+fn find_limits_does_not_go_for_the_last_digit_of_a_gap() {
     use crate::cmd::motion::contact_sweep::counts;
     let mut s = ring_in_a_bore();
     counts::take_solid_run_outs();
     let r = run(&mut s, "joint.find_limits", json!({"joint": "Clearance"}));
-    assert_eq!(counts::take_solid_run_outs(), 1, "{r}");
+    assert_eq!(counts::take_solid_run_outs(), 0, "{r}");
     let v = &r["values"][0];
     assert!(v["min"].is_null() && v["max"].is_null() && v["min_by"] == "range" && v["max_by"] == "range", "{r}");
 }
@@ -1124,6 +1151,55 @@ fn find_limits_measures_a_cone_turning_in_its_seat_once_each_way() {
     run(&mut s, "component.create", json!({"name": "Moving"}));
     run(&mut s, "solid.cone", json!({"base": [0, 0, 35], "axis": [0, 0, -1], "radius": 16, "height": 32}));
     check_turns_in_place(&mut s, [0.0, 0.0, 1.0]);
+}
+
+/// A component `name` of one body made round by `makes`, then stretched about the origin along x, y and z.
+fn stretched_part(s: &mut Session, name: &str, makes: &[(&str, Value)], factors: [f64; 3]) {
+    run(s, "component.activate", json!({"component": "root"}));
+    run(s, "component.create", json!({"name": name}));
+    for (command, p) in makes {
+        run(s, command, p.clone());
+    }
+    run(s, "solid.scale", json!({"bodies": [name], "factors": factors, "about": {"point": [0, 0, 0]}}));
+}
+
+/// An oval pin of half axes 14 and 10 mm in a hole 0.005 mm larger all round: it slides along the hole
+/// as far as the search looks, 0.005 mm apart all round and all along at every position. The gap search
+/// ran out of work before the first move, so the joint seemed not to move at all (#43780).
+#[test]
+fn find_limits_of_an_oval_pin_close_to_its_hole_are_open() {
+    let mut s = Session::default();
+    let block = json!({"corner": [-20, -25, 0], "length": 40, "width": 50, "height": 20, "body_name": "Fixed"});
+    let hole = json!({"base": [0, 0, -1], "axis": [0, 0, 1], "radius": 10, "height": 22, "operation": "cut"});
+    stretched_part(&mut s, "Fixed", &[("solid.box", block), ("solid.cylinder", hole)], [1.4005, 1.0005, 1.0]);
+    let pin = json!({"base": [0, 0, 2], "axis": [0, 0, 1], "radius": 10, "height": 16, "body_name": "Moving"});
+    stretched_part(&mut s, "Moving", &[("solid.cylinder", pin)], [1.4, 1.0, 1.0]);
+    clearance_joint(&mut s, "Moving", "slider", [0.0, 0.0, 1.0]);
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Clearance"}));
+    let v = &r["values"][0];
+    assert!(v["min"].is_null() && v["max"].is_null() && v["min_by"] == "range" && v["max_by"] == "range", "{r}");
+}
+
+/// An egg of half axes 78, 60 and 48 mm in a hollow 0.12 mm larger all round, both about the middle of
+/// the block's upper face: it goes down 0.12 mm until its lowest point meets the hollow's. The gap search
+/// ran out of work before the first move (#43780).
+#[test]
+fn find_limits_stops_an_egg_at_the_bottom_of_its_hollow() {
+    let mut s = Session::default();
+    let block = json!({"corner": [-15, -20, -19], "length": 30, "width": 40, "height": 19, "body_name": "Fixed"});
+    let ball = |more: Value| {
+        let mut p = json!({"center": [0, 0, 0], "radius": 10});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        ("solid.sphere", p)
+    };
+    stretched_part(&mut s, "Fixed", &[("solid.box", block), ball(json!({"operation": "cut"}))], [7.812, 6.012, 4.812]);
+    stretched_part(&mut s, "Moving", &[ball(json!({"body_name": "Moving"}))], [7.8, 6.0, 4.8]);
+    clearance_joint(&mut s, "Moving", "slider", [0.0, 0.0, 1.0]);
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Clearance"}));
+    let v = &r["values"][0];
+    assert!(by_parts(&v["min_by"], "Fixed:1", "Moving:1") && v["max"].is_null() && v["max_by"] == "range", "{r}");
+    let error = num(&r["gap_tolerance_mm"]) + num(&r["refine_mm"]);
+    assert!((num(&v["min"]) + 0.12).abs() <= error && error < 0.02, "{r}");
 }
 
 /// A ball turned about a line beside its centre does move, so it is measured on the way. Its centre
@@ -1252,6 +1328,31 @@ fn nested_clearance_of_a_stepped_shaft_in_its_bore() {
     round_part(&mut s, "Moving", [0.0, 0.0, 10.0], axis, 9.5, 16.0);
     run(&mut s, "solid.cylinder", json!({"base": [0, 0, 22], "radius": 14.5, "height": 10, "operation": "join"}));
     check_nested_clearance(&mut s, 4.0, 1.0, |_| 0.5, -2.0);
+}
+
+/// A ball of radius 10 mm in a socket of radius 10.4 mm. The ball is nearest the socket's rim, so a
+/// slide by `t` leaves `sqrt(10.4² + t²) - 10`. The search for the last digit runs out of work on this
+/// pair, and its triangles gave gaps up to 0.044 mm short (#43778).
+#[test]
+fn a_ball_in_its_socket_is_measured_on_the_solids() {
+    let mut s = Session::default();
+    block(&mut s, "Fixed", [-16.0, -16.0, -18.0], [32.0, 32.0, 18.0]);
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 10.4, "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Moving"}));
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 10}));
+    clearance_joint(&mut s, "Moving", "slider", [0.0, 0.0, 1.0]);
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Clearance", "from": 0, "to": 4, "step": 1, "report_gaps": true}));
+    assert!(r["stopped_by"].is_null() && r["budget_ran_out"].is_null(), "{r}");
+    assert_eq!(r["gap_method"], "brep", "{r}");
+    let samples = r["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 5, "{r}");
+    let allowance = num(&r["gap_tolerance_mm"]);
+    for (t, sample) in samples.iter().enumerate() {
+        let expected = 10.4_f64.det_hypot(t as f64) - 10.0;
+        let error = (num(&sample["min_gap_mm"]) - expected).abs();
+        assert!(error <= allowance && error < 1e-3, "{sample}: gap {expected}, off by {error}, allowance {allowance}");
+    }
 }
 
 /// A bolt whose head rests on a block, its shank in the block's hole, on a cylindrical joint.
@@ -1578,4 +1679,28 @@ fn a_value_that_follows_a_motion_link_is_not_swept() {
     }
     let r = run(&mut s, "joint.find_limits", json!({"joint": "Turn"}));
     assert_eq!(r["values"].as_array().map(Vec::len), Some(1), "{r}");
+}
+
+/// Two joints linked in a motion link whose chains are joined to nothing grounded: `cannot_move`
+/// returns `None` for linked joints, so `joint.sweep` and `joint.find_limits` probe movement and
+/// refuse instead of reporting clear all the way round.
+#[test]
+fn a_linked_joint_that_moves_nothing_is_refused_by_sweep_and_find_limits() {
+    let mut s = door();
+    block(&mut s, "C", [40.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    block(&mut s, "D", [60.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    block(&mut s, "E", [80.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    block(&mut s, "F", [100.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let at = |o: u64, x: f64| json!({"occurrence": o, "point": [x, 5, 0], "z": [0, 0, 1]});
+    let (c, d, e, f) = (occ(&s, "C"), occ(&s, "D"), occ(&s, "E"), occ(&s, "F"));
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(c, 55.0), "b": at(d, 55.0), "name": "Loose"}));
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(e, 95.0), "b": at(f, 95.0), "name": "Follower"}));
+    run(&mut s, "joint.motion_link", json!({"a": "Loose", "b": "Follower", "ratio": 1}));
+    for (cmd, params) in
+        [("joint.sweep", json!({"joint": "Loose", "from": 0, "to": 30, "step": 15})), ("joint.find_limits", json!({"joint": "Loose"}))]
+    {
+        let err = s.execute(cmd, &params).expect_err(cmd).to_string();
+        assert!(err.contains("moves nothing"), "{cmd}: {err}");
+    }
 }

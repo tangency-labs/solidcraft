@@ -218,6 +218,9 @@ pub struct StudyPreview {
     base_model: Option<Arc<ModelState>>,
     base_token: Option<u64>,
     states: BTreeMap<ModelStateKey, (Arc<Document>, Model)>,
+    /// Those of `states` whose own weld beads are being built beside the window: until they land their joints hold what the
+    /// design's welds do (H15).
+    own_beads: BTreeMap<ModelStateKey, crate::motion_study_job::Beside<(Arc<Document>, Model)>>,
     shown: Option<StudyFrame>,
     /// Steps shown as frames of a drag ([`began_on`]): the design and world the first was shown
     /// over, with the moves not captured then.
@@ -443,7 +446,7 @@ fn fill_step_poses(copy: &StudyCopy, playing: bool) {
         let listed = copy.poses.listed();
         nearer(copy.warm.as_ref(), listed.warm.as_ref(), listed.shown).cloned()
     };
-    let _ = std::thread::Builder::new().name("study poses".into()).spawn(move || {
+    let _ = solidcraft_engine::kernel::kernel_thread("study poses").spawn(move || {
         loop {
             let Some(made) = poses.upgrade() else { return };
             let step = match made.next(std::time::Duration::from_millis(100)) {
@@ -490,6 +493,25 @@ fn shown_study_frame(app: &SolveApp) -> Option<&StudyFrame> {
 }
 
 impl StudyPreview {
+    /// Take up the states whose own weld beads are there now; one that failed stays as it is shown. True: the pose is to be
+    /// worked out again.
+    fn take_own_beads(&mut self) -> bool {
+        let mut landed = Vec::new();
+        self.own_beads.retain(|key, slot| {
+            let answer = slot.lock().ok().and_then(|mut slot| slot.take());
+            let waits = answer.is_none();
+            landed.extend(answer.map(|answer| (key.clone(), answer)));
+            waits
+        });
+        let mut changed = false;
+        for (key, answer) in landed {
+            if let (Ok(state), Some(shown)) = (answer, self.states.get_mut(&key)) {
+                (*shown, changed) = (state, true);
+            }
+        }
+        changed
+    }
+
     fn clear_shown(&mut self) -> bool {
         self.shown.take().is_some()
     }
@@ -499,6 +521,7 @@ impl StudyPreview {
         self.base_model = None;
         self.base_token = None;
         self.states.clear();
+        self.own_beads.clear();
         self.copy = None;
         self.solving = None;
         self.stopped = None;
@@ -650,11 +673,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 preview: Box::default(),
             },
             // A point to plot, and the parts to check for collisions (each optional).
-            vec![
-                SelInput::new("Point", crate::dialogs_assembly::SNAPS, false),
-                SelInput::new("Components", BODIES, true),
-                SelInput::new("Against", BODIES, true),
-            ],
+            vec![SelInput::joint_origin("Point"), SelInput::new("Components", BODIES, true), SelInput::new("Against", BODIES, true)],
         ),
         "explode.create" => {
             (Mo::Explode { name: n("Exploded View", "explode.list"), scale: 1.0, preview: None, saved: None, shown: None, error: None }, vec![])
@@ -1043,7 +1062,7 @@ fn study_start(app: &SolveApp, params: &Value, generation: u64, step: u32, total
         Some(c) => c,
         None => {
             *copy = None;
-            let mut sc = s.scratch();
+            let mut sc = s.scratch_building_no_beads();
             let study = scratch_study(&mut sc, params)?;
             copy.insert(StudyCopy {
                 design: s.doc.clone(),
@@ -1120,6 +1139,16 @@ fn design_token_hash(app: &SolveApp) -> u64 {
     h.finish()
 }
 
+/// The design and model of `step` of the study `params` on `sc`, a copy of the design, and whether a weld bead its joints
+/// read there was missing, on a copy that builds none.
+fn play_state(mut sc: Session, params: &Value, step: u32) -> Result<((Arc<Document>, Model), bool), String> {
+    sc.pending_moves.clear();
+    sc.pending_poses = None;
+    let id = scratch_study(&mut sc, params)?;
+    sc.execute("motion.play", &json!({"study": id, "step": step})).map_err(|e| e.to_string())?;
+    Ok(((sc.doc.clone(), sc.model.clone()), sc.lacks_weld_beads()))
+}
+
 /// Evaluates a study with configuration/parameter keyframes on a scratch copy, caching the rebuilt
 /// `(Document, Model)` per distinct `(active_config, active_params)` state and solving only joint
 /// poses while scrubbing within that cached state.
@@ -1141,6 +1170,7 @@ fn study_model_preview(
         preview.base_model = Some(live_model);
         preview.base_token = Some(live_token);
         preview.states.clear();
+        preview.own_beads.clear();
     }
     let mut sorted_configs = configs.to_vec();
     sorted_configs.sort_by_key(|c| c.step);
@@ -1168,12 +1198,13 @@ fn study_model_preview(
             if let Some(obj) = model_req.as_object_mut() {
                 obj.insert("keys".into(), json!([]));
             }
-            let mut sc = app.session.scratch();
-            sc.pending_moves.clear();
-            sc.pending_poses = None;
-            let id = scratch_study(&mut sc, &model_req)?;
-            sc.execute("motion.play", &json!({"study": id, "step": step})).map_err(|e| e.to_string())?;
-            (sc.doc.clone(), sc.model.clone())
+            let (state, lacks_beads) = play_state(app.session.scratch_building_no_beads(), &model_req, step)?;
+            if lacks_beads && crate::weld_wait::may_wait(app) {
+                let own = app.session.scratch_with_own_beads();
+                let job = crate::motion_study_job::beside(move || Ok(play_state(own, &model_req, step)?.0));
+                preview.own_beads.insert(state_key.clone(), job);
+            }
+            state
         };
         if preview.states.len() >= MAX_PREVIEW_STATES
             && let Some(oldest) = preview.states.keys().next().cloned()
@@ -1183,7 +1214,8 @@ fn study_model_preview(
         preview.states.insert(state_key.clone(), entry);
     }
     let (cached_doc, cached_model) = preview.states.get(&state_key).ok_or_else(|| "missing cached preview state".to_string())?;
-    let mut sc = app.session.scratch();
+    // (its joints hold what the welds of its state do: [`StudyPreview::own_beads`])
+    let mut sc = app.session.scratch_building_no_beads();
     sc.doc = cached_doc.clone();
     sc.model = cached_model.clone();
     sc.pending_moves.clear();
@@ -1206,6 +1238,11 @@ fn study_model_preview(
 /// background. Drawn on a scratch copy, so the dialog's keys need not be saved first and the
 /// design is not changed.
 fn export_animation(app: &mut SolveApp, params: Value, name: &str) {
+    // (before a file is asked for, W966)
+    if crate::weld_wait::may_wait(app) && crate::weld_wait::needs_beads(app, "motion.export_animation") {
+        crate::weld_wait::too_early(app, "motion.export_animation");
+        return;
+    }
     // The view as the viewport shows it: its camera, its background/theme, and its grid and axes.
     let (camera, guides) = (app.cam, crate::control::window_guides(app));
     let bg = match app.preferences.viewport_background_colours() {
@@ -1225,20 +1262,9 @@ fn export_animation(app: &mut SolveApp, params: Value, name: &str) {
         if !lower.ends_with(".gif") && !lower.ends_with(".apng") {
             path.push_str(".gif");
         }
-        let mut sc = app.session.scratch();
-        // Cut as the viewport is (a copy leaves the section out).
-        sc.set_section_state(app.session.section_state());
-        let made = sc.execute("motion.study", &params).and_then(|r| {
-            sc.execute(
-                "motion.export_animation",
-                // At the rate the dialog plays it, so the animation lasts as long as playing does.
-                &json!({"study": r["study"], "path": path, "camera": camera, "grid": guides.grid, "axes": guides.axes, "grid_base_mm": guides.ladder.base_unit, "grid_factor": guides.ladder.uniform_factor(), "fps": STEPS_PER_S, "background": bg}),
-            )
-        });
-        match made {
-            Ok(reply) => app.set_localized_status(animation_saved(crate::display_user_path(&path), &reply), false),
-            Err(e) => app.set_status(e.to_string(), true),
-        }
+        // At the rate the dialog plays it, so the animation lasts as long as playing does.
+        let look = json!({"path": path, "camera": camera, "grid": guides.grid, "axes": guides.axes, "grid_base_mm": guides.ladder.base_unit, "grid_factor": guides.ladder.uniform_factor(), "fps": STEPS_PER_S, "background": bg});
+        save_animation(app, params, look, path);
     });
 }
 
@@ -1264,6 +1290,49 @@ fn animation_saved(path: &str, reply: &Value) -> String {
         return tr!("ui.animation_saved_contact", path = path, frame = &frame, a = &text(&contact["a"]), b = &text(&contact["b"]));
     }
     tr!("ui.saved_to", path = path)
+}
+
+/// Save the study `params` as the animation `path`, drawn as `look` says: beside the window where the design has welds,
+/// whose beads are built again for each configuration the study puts on (H71), else at once.
+fn save_animation(app: &mut SolveApp, params: Value, mut look: Value, path: String) {
+    let beside = !app.session.doc.welds.is_empty() && crate::weld_wait::may_wait(app);
+    let mut sc = if beside { app.session.scratch_with_own_beads() } else { app.session.scratch() };
+    // Cut as the viewport is (a copy leaves the section out).
+    sc.set_section_state(app.session.section_state());
+    let mut work = move || {
+        look["study"] = scratch_study(&mut sc, &params)?;
+        sc.execute("motion.export_animation", &look).map_err(|e| e.to_string())
+    };
+    if beside {
+        app.animations.push((path, crate::motion_study_job::beside(work)));
+    } else {
+        animation_ended(app, &path, work());
+    }
+}
+
+/// Say that the animation `path` is saved, or why it is not.
+fn animation_ended(app: &mut SolveApp, path: &str, made: Result<Value, String>) {
+    match made {
+        Ok(reply) => app.set_localized_status(animation_saved(crate::display_user_path(path), &reply), false),
+        Err(why) => app.set_status(why, true),
+    }
+}
+
+/// Each frame: say of the animations saved beside the window how they ended ([`save_animation`]).
+pub(crate) fn tick_animations(app: &mut SolveApp, ctx: &egui::Context) {
+    let mut ended = Vec::new();
+    app.animations.retain(|(path, slot)| {
+        let made = slot.lock().ok().and_then(|mut slot| slot.take());
+        let waits = made.is_none();
+        ended.extend(made.map(|made| (path.clone(), made)));
+        waits
+    });
+    for (path, made) in ended {
+        animation_ended(app, &path, made);
+    }
+    if !app.animations.is_empty() {
+        ctx.request_repaint_after(crate::motion_study_job::POLL);
+    }
 }
 
 /// Makes (or edits) the study on a scratch copy, as OK would: its id there (a name may be
@@ -1707,7 +1776,19 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
             host.request_frame_after(crate::motion_study_job::POLL);
         }
     }
-    if *shown != Some(wanted) && !(joints_only && (preview.solving.is_some() || preview.stopped == Some(wanted))) {
+    // The beads of another configuration are built beside the window, and its pose shown again once they are there (H15).
+    if preview.take_own_beads() {
+        *shown = None;
+    }
+    if !preview.own_beads.is_empty() {
+        host.request_frame_after(crate::motion_study_job::POLL);
+    }
+    // The first pose waits for the weld beads the joints need: built here, the window would stand still (W966). The
+    // poses after it find them there.
+    let first = if joints_only { preview.copy.is_none() } else { preview.states.is_empty() };
+    if first && *shown != Some(wanted) && crate::weld_wait::may_wait(app) && crate::weld_wait::needs_beads(app, "motion.play") {
+        host.request_frame_after(crate::motion_study_job::POLL);
+    } else if *shown != Some(wanted) && !(joints_only && (preview.solving.is_some() || preview.stopped == Some(wanted))) {
         if !joints_only {
             end_frames(app, preview);
             match params.and_then(|p| study_model_preview(app, p, configs, model_params, now, preview)) {
@@ -2034,6 +2115,32 @@ mod tests {
         assert_eq!(displaced(&h), 0, "the frame did not wait for the step");
         crate::motion_study_job::settle(&mut h);
         assert_ne!(displaced(&h), 0, "step 0's pose landed: the hinge at 90°");
+    }
+
+    /// W966: the study's first pose waits for the weld beads beside the window, and comes by itself.
+    #[test]
+    fn a_study_waits_for_the_weld_beads_w966() {
+        let mut h = crate::scenario::Harness::new();
+        for (name, x) in [("A", 0), ("B", 30)] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({ "name": name })).unwrap();
+            h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        }
+        let a = json!({"occurrence": "A:1", "face": [10, 10, 10]});
+        h.app.run("joint.create", json!({"type": "revolute", "name": "Hinge", "a": a, "b": {"occurrence": "B:1", "face": [40, 10, 0]}})).unwrap();
+        h.app.apply_off_thread = Some(std::time::Duration::from_secs(3600));
+        let made = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::Motion(Mo::MotionStudy { preview, .. })) => preview.copy.is_some(),
+            _ => panic!("the study dialog is open"),
+        };
+        let held = crate::weld_wait::hold();
+        h.app.start("motion.study");
+        h.frames(3);
+        assert!(!made(&h) && crate::motion_study_job::solving(&h.app).is_none(), "worked out before the bead");
+        drop(held);
+        h.frames(3);
+        show_step(&mut h, 4.0);
+        assert!(made(&h));
     }
 
     /// The operations row's X stops a step solving, and playback with it: the pose shown stays,
@@ -2667,6 +2774,47 @@ mod tests {
             );
             assert!(bounds.iter().all(|b| b.y1 - b.y0 <= Tokens::get().control_height as f64), "{label} wrapped: {bounds:?}");
         }
+    }
+
+    /// H71: the animation of a design with a weld is saved beside the window: listed as under way, told once it is there,
+    /// and the design keeps no study.
+    #[test]
+    fn an_animation_of_a_welded_design_is_saved_beside_the_window_h71() {
+        #[cfg(not(target_arch = "wasm32"))]
+        if solidcraft_engine::capture::installed().is_none() {
+            solidcraft_engine::capture::install(std::sync::Arc::new(|scene, cam, w, h| {
+                let (rgba, renderer) = solidcraft_gpu::env::headless_rgba(scene, cam, w, h)?;
+                Ok(solidcraft_engine::capture::Picture { rgba, renderer })
+            }));
+        }
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("parameters.add", json!({"name":"gap","expression":"0 mm"})).unwrap();
+        for (name, height, z) in [("Under", 1.5, "-1.5 mm - gap"), ("Top", 1.0, "0 mm")] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({"name": name, "grounded": false})).unwrap();
+            h.app.run("solid.box", json!({"length":60,"width":40,"height":height,"corner":[-30, -20, z],"body_name":name})).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("config.configure", json!({"params":["gap"]})).unwrap();
+        h.app.run("config.row", json!({"name":"Far","values":{"param:gap":"5 mm"}})).unwrap();
+        let (_, face) = h.app.session.world_state().unwrap().body("Top").unwrap().body.nearest_face([0.0, 0.0, 1.0].into()).unwrap();
+        let picks = json!({"point":[{"body":"Top","index":face,"face":[0.0,0.0,1.0]}]});
+        h.app.run("weld.create", json!({"weld_type":"spot","size":{"d":5},"picks":picks})).unwrap();
+        h.app.apply_off_thread = Some(std::time::Duration::from_secs(3600));
+
+        let path = h.dir.join("apart.gif").to_string_lossy().into_owned();
+        let study = json!({"name":"Apart","steps":2,"configs":[{"step":1,"config":"Far"}]});
+        save_animation(&mut h.app, study, json!({"path":path,"samples":2,"width":16,"height":16}), path.clone());
+        assert_eq!(h.app.animations.len(), 1, "beside the window");
+        assert!(crate::operations::current(&h.app).iter().any(|row| row.key.starts_with("animation:")), "listed");
+        let began = std::time::Instant::now();
+        while !h.app.animations.is_empty() && began.elapsed() < std::time::Duration::from_secs(120) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.frames(1);
+        }
+        assert!(h.app.status.as_ref().is_some_and(|s| !s.2), "{:?}", h.app.status);
+        assert!(std::fs::read(&path).unwrap().starts_with(b"GIF89a"));
+        assert!(h.app.session.doc.assembly.studies.is_empty(), "exporting saves no study");
     }
 
     /// Export Animation saves the study the dialog shows (its keys need not be saved) as a GIF,

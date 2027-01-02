@@ -1801,6 +1801,63 @@ fn rows_name_their_materials_and_with_mass_weigh_one_part() {
     assert_eq!(weights(&frame["children"]), [weight("Block", "Steel", Some(392.5)), weight("Bracket", "Aluminum; Steel", Some(14.33))]);
 }
 
+/// A body without a usable material is weighed at the default density, and a drawing prints no mass for
+/// it. The list keeps its number and names the body, in the words Check Drawing uses (#44557): also with a
+/// material typed for the part, which is text, and with one the design hasn't got. Nothing is said without
+/// masses, about a body left out of the mass, given a mass, or that weighs nothing (a surface), or once
+/// each body has a material. Of many the first three are named.
+#[test]
+fn a_mass_at_the_default_density_names_the_bodies_without_a_material() {
+    let mut s = frame();
+    let warnings = |s: &mut Session, p: Value| run(s, "assembly.bom", p).get("warnings").cloned();
+    let said = |why: &str| {
+        let text = "weighed at the default density, 1.29 g/cm³. A new drawing prints no mass where a body has no material (material.assign).";
+        Some(json!([format!("no usable material on {why}: {text}")]))
+    };
+    for levels in ["flat", "top", "all"] {
+        assert_eq!(warnings(&mut s, json!({"levels": levels, "mass": true})), said("Spacer"), "{levels}");
+        assert_eq!(warnings(&mut s, json!({"levels": levels})), None, "{levels}");
+    }
+    assert_eq!(warnings(&mut s, json!({"component": "Frame", "mass": true})), None, "the spacer is outside the frame");
+
+    run(&mut s, "component.metadata.set", json!({"component": "Spacer", "material": "Example material"}));
+    let typed = run(&mut s, "assembly.bom", json!({"mass": true}));
+    assert_eq!(weights(&typed)[3], weight("Spacer", "Example material", Some(1.29)), "{typed}");
+    assert_eq!(typed.get("warnings").cloned(), said("Spacer"));
+    // The drawing leaves that mass out for the same reason.
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = solidcraft_doc::ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    run(&mut s, "drawing.table.add", json!({"sheet": sheet, "kind": "parts_list"}));
+    let check = run(&mut s, "drawing.check", json!({})).to_string();
+    assert!(check.contains("a row's mass has no value: no usable material on Spacer\""), "{check}");
+    run(&mut s, "drawing.close", json!({}));
+
+    s.doc_mut().materials.insert("Spacer".into(), "Gone alloy".into());
+    assert_eq!(warnings(&mut s, json!({"mass": true})), said("Spacer (its Gone alloy isn't in the design or has no density)"));
+    s.doc_mut().materials.remove("Spacer");
+    run(&mut s, "body.mass", json!({"body": "Spacer", "include": false}));
+    assert_eq!(warnings(&mut s, json!({"mass": true})), None);
+    run(&mut s, "body.mass", json!({"body": "Spacer", "include": true}));
+    run(&mut s, "body.mass", json!({"body": "Spacer", "mass": 0.25}));
+    let given = run(&mut s, "assembly.bom", json!({"mass": true}));
+    assert_eq!((grams(&given["rows"][3]), given.get("warnings")), (Some(250.0), None), "{given}");
+    run(&mut s, "body.mass", json!({"body": "Spacer", "mass": null}));
+    assert_eq!(warnings(&mut s, json!({"mass": true})), said("Spacer"));
+    run(&mut s, "material.assign", json!({"bodies": ["Spacer"], "material": "Steel"}));
+    assert_eq!(warnings(&mut s, json!({"mass": true})), None);
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 50], [10, 50]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Sketch1", "curves": ["l1"], "distance": 10}));
+    assert_eq!((s.model.state().bodies.len(), warnings(&mut s, json!({"mass": true}))), (1, None), "an open surface has no mass");
+    for (at, name) in ["A", "B", "C", "D", "E"].into_iter().enumerate() {
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [at * 20, 0, 0], "body_name": name, "operation": "new"}));
+    }
+    assert_eq!(warnings(&mut s, json!({"mass": true})), said("A, B, C and 2 more"));
+}
+
 #[test]
 fn a_reference_placement_adds_nothing_to_what_its_assembly_weighs() {
     let mut s = frame();
@@ -2157,8 +2214,9 @@ fn a_perforated_sheet_weighs_without_its_holes() {
 }
 
 /// One pin modelled two ways, as a cylinder and as a revolved rectangle: one part with one mass.
-/// The kernel measures a body on its exact surfaces (`smlib::measure`), and both pins have the same
-/// cylinder and planes, so they measure exactly alike. A pin 0.1% wider is another part.
+/// The kernel measures a body on its exact surfaces (`smlib::measure`), so both have the mass of the
+/// cylinder they are, but for the last digits: their circles run over other parameters (0 to 1, and
+/// 0 to 22), and the sums over them round differently. A pin 0.1% wider is another part.
 #[test]
 fn equal_parts_modelled_apart_have_one_mass() {
     let mut s = Session::default();
@@ -2178,7 +2236,11 @@ fn equal_parts_modelled_apart_have_one_mass() {
         run(s, "component.properties", json!({"component": name}))["total"]["mass_g"].as_f64().unwrap()
     };
     let (cylinder, revolved) = (pin(&mut s, "Pin A", false, 7.0), pin(&mut s, "Pin B", true, 7.0));
-    assert_eq!(cylinder.to_bits(), revolved.to_bits(), "{cylinder} g as a cylinder, {revolved} g revolved");
+    let want = std::f64::consts::PI * 3.5 * 3.5 * 31.0 * s.doc.density("Pin A") / 1000.0;
+    for (what, grams) in [("as a cylinder", cylinder), ("revolved", revolved)] {
+        assert!((grams - want).abs() <= 1e-12 * want, "{grams} g {what}, not {want}");
+    }
+    assert!((cylinder - revolved).abs() <= 1e-14 * want, "{cylinder} g as a cylinder, {revolved} g revolved");
     let r = run(&mut s, "assembly.bom", json!({"mass": true}));
     assert_eq!(r["rows"].as_array().map(Vec::len), Some(1), "{r}");
     assert!(r["rows"][0]["mass_g"].as_f64().is_some(), "one mass for both: {r}");

@@ -218,6 +218,34 @@ restarts. Nothing is drawn halfway.
 `shaders@0.2` is a superset of `shaders@0.1`: backgrounds work the same under it, and 0.1
 plugins keep working unchanged. While it is 0.x, a later minor version may change it, and SolidCraft then asks you to update the plugin rather than drawing it wrongly.
 
+### Undoing an entry's own step
+
+A panel button may call an edit entry that lists `plugin.undo_own` in
+`runtime.commands` and declares `undo-own@0.1` in its capabilities. The entry
+calls `plugin.undo_own` with `{}` through the existing command interface. No
+additional command group is needed. The reply is `{"requested": true}`; the
+host applies the request only after the entry succeeds. The entry must make no
+other design edits and may request only one undo per run.
+
+The host undoes only the newest step, and only if that step was made by an
+entry of the same plugin. A user edit or another plugin's step blocks it with
+a plain refusal. It never searches older history or accepts a caller-supplied
+plugin identity. Close an active sketch editor before requesting it. Ordinary
+Redo restores the step, including its ownership. Ownership is transient history
+state, so loading a design grants no ownership over earlier work.
+
+The capability appears alongside the plugin's other requested capabilities on
+installation. Older hosts refuse it through the existing unsupported-capability
+message; existing manifests do not need to change. No new WIT interface is needed.
+
+Own-step undo requests from background plugin runs are checked against the live
+session when the window accepts the result. A newer user step causes refusal,
+and the reply says why; a successful request does not append another edit. Redo
+brings the undone step back first, then the steps that were undone before it.
+
+Panel data and user settings the entry writes in the same run are kept with the
+undo. When the undo is refused, neither is.
+
 ### Initial panel data
 
 A manifest panel may declare `"on_show": "refresh"` with the required
@@ -234,3 +262,23 @@ run permitted read commands and call `ui.set-data` for that panel only. It canno
 edit the design, clear data, or change panel visibility. Each invocation has its
 own bounded listener budget. An error appears in the panel and leaves it open.
 Existing panels without `on_show` retain their behaviour.
+
+## Reading the view
+
+`view.camera {}` is a read command available to MCP and plugin entries. It returns
+`camera` (the complete existing camera state), `eye`, `target`, and `up` as world-space
+three-number arrays, and `projection` (`orthographic` or `perspective`). The camera
+contains distance, field of view in radians, yaw, pitch, roll, the world up axis,
+and any design view frame. In a headless session without a camera, it reports the home view.
+
+A panel can request `view@0.1` and declare
+`"listeners": [{"entry": "refresh", "on": ["view.changed"]}]` in `runtime`.
+Installation review says that the entry refreshes when the view comes to rest. Older hosts refuse it through the
+usual unsupported-capability message. The listener entry must have `effect: "read"`;
+it can query `view.camera` and update its own panel data, but cannot edit or write files.
+View changes settle for 100 ms before delivery. Only open panels or workspaces
+receive these events. One worker runs at a time, with changes during that call
+folded into one pending notification. A listener failure stays in its own diagnostics
+and never cancels camera navigation. Existing design listeners keep their subscriptions.
+Design and linked-file notifications keep their own delivery deadline and publish
+independently of camera movement. Settled view notifications run in a separate call.

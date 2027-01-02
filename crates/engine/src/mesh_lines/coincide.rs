@@ -252,7 +252,7 @@ mod tests {
     use cad_geom::det::DetMath;
 
     fn line(a: (f64, f64), b: (f64, f64), hidden: bool) -> Line {
-        Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1), hidden, owner: None, covered: false, depth: 0. }
+        Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1), hidden, behind_left_out: false, owner: None, covered: false, depth: 0. }
     }
 
     fn path(points: &[(f64, f64)], hidden: bool) -> Path {

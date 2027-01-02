@@ -90,6 +90,56 @@ fn a_rail_picked_in_the_surface_loft_dialog_is_kept_through_an_edit() {
     assert_eq!(rails(&h).0.len(), 1);
 }
 
+/// The Rail row takes a click on an edge of a body, alone or beside a sketch curve (#15267), and
+/// Edit Feature shows the curve the edge became.
+#[test]
+fn a_rail_takes_a_clicked_edge_beside_a_sketch_curve() {
+    let mut h = Harness::new();
+    let (base, top, _) = setup(&mut h);
+    let plane = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    h.app.run("sketch.create", json!({"plane": plane, "name": "Outline"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[10, 0], [15, 20], [25, 20], [25, 0], [10, 0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch": "Outline", "distance": -6, "operation": "new", "body_name": "Plate"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": plane, "name": "Upper"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[15, 20], [10, 40]], "ids": ["up"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("view.fit", json!({})).ok();
+    let upper = h.app.session.doc.find_feature("Upper").unwrap().id;
+    h.app.session.selection.clear();
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Profile { sketch: base, index: 0 }, Sel::Profile { sketch: top, index: 0 }];
+    let Kind::Loft { operation, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    *operation = 0;
+    d.active = 1;
+    h.frames(2);
+    let state = h.app.session.model.state();
+    let plate = &state.body("Plate").unwrap().body;
+    let (index, point) = (0..plate.edge_count())
+        .filter_map(|e| plate.edge_curve(e).and_then(|c| c.point(0.5 * (c.interval()[0] + c.interval()[1]))).map(|q| (e, q)))
+        .find(|(_, q)| (q.x - 12.5).abs() + q.y.abs() + (q.z - 10.0).abs() < 1e-6)
+        .unwrap();
+    let hit = Hit::Edge { body: "Plate".into(), index, mid: point, point };
+    let d = h.app.dialog.as_mut().unwrap();
+    let pick = d.candidate_on(&h.app.session, &hit, None).unwrap();
+    assert!(matches!(&pick, Sel::Edge { .. }), "{pick:?}");
+    d.pick(&h.app.session, pick);
+    d.pick(&h.app.session, Sel::SketchCurve { id: "up".into(), sketch: Some(upper) });
+    assert_eq!(d.inputs[1].items.len(), 2, "{:?}", d.inputs[1].items);
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let edge = crate::selection::point_value(point);
+    assert_eq!(commands[0].1["rails"], json!([{"curves": [{"edge": edge, "body": "Plate"}, {"sketch": upper, "curve": "up"}]}]));
+    ok(&mut h);
+    let f = h.app.session.doc.features.last().unwrap();
+    let id = f.id;
+    let FeatureKind::Loft { rails, .. } = &f.kind else { panic!("{:?}", f.kind) };
+    assert_eq!((rails.len(), rails[0].curves.len()), (1, 2), "{rails:?}");
+    let back = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert!(matches!(back.inputs[1].items.as_slice(), [Sel::SketchCurve { .. }, Sel::SketchCurve { .. }]), "{:?}", back.inputs[1].items);
+}
+
 /// Curve ids repeat from one sketch to the next (#3726). Rails `out` in two sketches each reach
 /// the loft from their own sketch, not both from the newest one with an `out`; and two sketches'
 /// lines `l` both stay in Surface Loft's sections, the second pick not taking the first back out.
@@ -1042,6 +1092,47 @@ fn a_surface_loft_kept_between_two_sections_keeps_them_through_an_edit() {
     h.frames(3);
     ok(&mut h);
     assert_eq!(kept(&h), None);
+}
+
+#[test]
+fn guided_surface_loft_keeps_alignment_and_weights_through_an_edit() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1280,"height":720}));
+    for (name, z, body) in [("Base", 0, "Support"), ("High", 40, "FarSupport")] {
+        h.app.run("sketch.create", json!({"name":name, "plane":{"origin":[0,0,z],"x_dir":[1,0,0],"y_dir":[0,1,0]}})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[10,0]],"ids":["section"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("surface.extrude", json!({"sketch":name,"curves":["section"],"distance":10,"body_name":body})).unwrap();
+    }
+    h.app.run("sketch.create", json!({"plane":"XZ","name":"Guide"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[10,-10],[10,-40]],"ids":["rail"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app
+        .run(
+            "surface.loft",
+            json!({
+                "sections":[{"body":"Support","edges":[[5,0,10]]},{"body":"FarSupport","edges":[[5,0,40]]}],
+                "rails":[{"sketch":"Guide","curves":["rail"]}],
+                "continuity":["g1","g2"],"guide_alignment":[true,false],"crown":[-0.5,0.0]
+            }),
+        )
+        .unwrap();
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    assert!(h.widget("Align guide to start surface").is_some());
+    assert!(h.widget("Align guide to end surface").is_some());
+    ok(&mut h);
+    let FeatureKind::SurfaceLoft { guide_alignment, crown, .. } = &h.app.session.doc.find_feature(&name).unwrap().kind else { panic!() };
+    assert_eq!(*guide_alignment, Some([true, false]));
+    assert_eq!(*crown, [-0.5, 0.0]);
+
+    edit(&mut h, &name);
+    click(&mut h, "dialog:loft:sections:reverse");
+    ok(&mut h);
+    let FeatureKind::SurfaceLoft { guide_alignment, crown, .. } = &h.app.session.doc.find_feature(&name).unwrap().kind else { panic!() };
+    assert_eq!(*guide_alignment, Some([false, true]));
+    assert_eq!(*crown, [0.0, -0.5]);
 }
 
 /// A loft with a section on a flat 3D sketch loop (#32026) opens no Loft dialog, which would
