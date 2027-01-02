@@ -905,3 +905,24 @@ fn yz_three_point_arc_pill_revolves_to_a_capsule() {
     let measured = solidcraft_kernel::measure(body).unwrap();
     assert!((measured.volume - expected).abs() < 0.01, "{} vs {expected}", measured.volume);
 }
+
+/// A wire with a curved far end and a ring round its near end: whether they touch is found at the
+/// near end, in few of the kernel's checks for a stop, whatever the far end is made of (#46066).
+#[test]
+fn a_ring_finds_the_wires_it_touches_without_searching_their_far_ends() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [60, 0], [75, 12]]}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[75, 12], [82, 22], [84, 34], [78, 46]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.pipe", json!({"path_sketch": 1, "path": ["l1", "l2", "s1"], "diameter": 2, "body_name": "Wire"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [18, -3], "p1": [26, 3]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"axis": "Z", "angle": "360 deg", "body_name": "Ring"}));
+    let state = s.model.state();
+    let (wire, ring) = (&state.body("Wire").unwrap().body, &state.body("Ring").unwrap().body);
+    let (touch, spent) = solidcraft_kernel::within_polls(256, || wire.meets(ring));
+    assert!(!spent, "the search went on past the ring");
+    assert!(touch.unwrap());
+}
