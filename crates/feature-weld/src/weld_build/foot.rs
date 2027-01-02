@@ -1715,23 +1715,41 @@ struct Bent {
     under: [Option<[f64; 2]>; 2],
 }
 
-/// The bead of `plan` round a foot with walls that lean, its toes blended: the skin from the section at each
-/// corner to the next ([`skin_between`]), a rounded corner's in quarter turns at most (half a turn is no
+/// The bead of `plan` round a foot with walls that lean, its toes blended or not, or round any foot with its face arched: the skin from
+/// the section at each corner to the next ([`skin_between`]), a rounded corner's in quarter turns at most (half a turn is no
 /// one conic), a large one's in more pieces ([`Bend::pieces`]).
+///
+/// At a sharp corner both sides end at one place of its edge, as high as the higher one. So the skin round it has one tip, as round an
+/// upright edge. A lower side comes down from there to its own height, with no crease at either end: over as much of its length as
+/// the bead is high at the corner, or less on a short side ([`Place::along_side`]). With blended toes only the wall toe does, all along the side. (W244: with
+/// each side at its own height the skin has to climb the edge and to come to rest there at both ends, which the kernel takes for a cusp.)
 /// `None` where that does not close, or a corner's toe, further out than the strips' for its throat,
 /// runs off the floor: the bead is then laid in strips, and the user told.
 fn bent(foot: &Foot, plan: &Plan, ask: &Ask) -> Option<Bent> {
-    if ask.run_out.is_none() || foot.open || plan.depth > 0.0 {
+    if foot.open || plan.depth > 0.0 {
         return None;
+    }
+    // (toes that do not run out: round sharp corners that both sides run up to, without a root in the skin, and a flat face only round an
+    // edge that leans. Round an upright one the strips are that skin)
+    let sharp = ask.run_out.is_none();
+    if sharp {
+        let corners = || plan.corners.iter().flatten();
+        let flat = ask.bow == 0.0 && (foot.runs.iter().any(|run| run.bend.is_some()) || !corners().any(|c| c.leans(foot.m)));
+        if flat || carried(foot, plan, ask) || !corners().all(Corner::is_round) {
+            return None;
+        }
     }
     let (runs, m) = (&foot.runs, foot.m);
     let shape = Shape { bow: ask.bow, run_out: ask.run_out, tip: false };
-    // on a wall of normal `n`: the section, the way out over the floor, and the way up the wall for each step up
-    let on_wall = |n: P3| -> Option<(Toes, P3, P3)> {
+    // on a wall of normal `n`: the section, the way out over the floor, and the way up the wall for each step up; as high as it is, or `top`
+    let as_high = |n: P3, top: Option<f64>| -> Option<(Toes, P3, P3)> {
         let (up, sizes) = legs(n, m, ask.size)?;
-        let out = vunit(vsub(n, vscale(m, dot(n, m))))?;
-        Some((Toes::new([dot(up, out), dot(up, m)], sizes, &shape)?, out, vscale(up, 1.0 / dot(up, m))))
+        let (out, rise) = (vunit(vsub(n, vscale(m, dot(n, m))))?, dot(up, m));
+        let goes = [dot(up, out), rise];
+        let toes = top.map_or_else(|| Toes::new(goes, sizes, &shape), |top| Toes::raised(goes, sizes, top, &shape))?;
+        Some((toes, out, vscale(up, 1.0 / rise)))
     };
+    let on_wall = |n: P3| as_high(n, None);
     // after each run: its last section and the next one's first, one and the same but round a sharp corner
     let mut joints: Vec<[Place; 2]> = Vec::new();
     for (i, p) in runs.iter().enumerate() {
@@ -1746,7 +1764,8 @@ fn bent(foot: &Foot, plan: &Plan, ask: &Ask) -> Option<Bent> {
                     return None;
                 }
                 let top = one.0.top().max(other.0.top());
-                [&one, &other].map(|(toes, out, _)| Place::new(c.root, *out, edge, toes, top))
+                let (one, other) = if sharp { (as_high(p.normals[1], Some(top))?, as_high(q.normals[0], Some(top))?) } else { (one, other) };
+                [one, other].map(|(toes, out, _)| Place::new(c.root, out, edge, &toes, top))
             }
             Some(c) => [Place::mitred(c.root, [one.1, other.1], m, &one.0)?; 2],
             None => {
@@ -1780,7 +1799,7 @@ fn bent(foot: &Foot, plan: &Plan, ask: &Ask) -> Option<Bent> {
     };
     for (i, run) in runs.iter().enumerate() {
         let (from, to) = (joints[(i + runs.len() - 1) % runs.len()][1], joints[i][0]);
-        for (place, n) in [(&from, run.normals[0]), (&to, run.normals[1])] {
+        for (place, n) in [(&from, run.normals[0]), (&to, run.normals[1])].into_iter().filter(|_| !sharp) {
             toes.push([on_wall(n)?.0.top(), dot(vsub(place.tip, place.root), m)]);
         }
         if let Some(bend) = &run.bend {
@@ -1818,9 +1837,15 @@ fn bent(foot: &Foot, plan: &Plan, ask: &Ask) -> Option<Bent> {
                 (last, start) = (next, stop);
             }
         } else {
-            let high = |place: &Place| between(place.root, place.tip, 0.98);
-            on_walls.extend([0.02, 0.5, 0.98].map(|t| Vec3::from(between(high(&from), high(&to), t))));
-            lay(&from, &to, Way::Side(run.along[0]))?;
+            let way = run.along[0];
+            // (from a corner that the next side is higher at down to its own height, and up again at its other end)
+            let (own, out, _) = on_wall(run.normals[0])?;
+            let places = if sharp { from.along_side(&to, way, out, &own)? } else { vec![from, to] };
+            for pair in places.windows(2) {
+                let high = |place: &Place| between(place.root, place.tip, 0.98);
+                on_walls.extend([0.02, 0.5, 0.98].map(|t| Vec3::from(between(high(&pair[0]), high(&pair[1]), t))));
+                lay(&pair[0], &pair[1], Way::Side(way))?;
+            }
         }
         if plan.corners[i].as_ref().is_some_and(Corner::is_round) {
             let ways = [run.along[1], runs[(i + 1) % runs.len()].along[0]];
