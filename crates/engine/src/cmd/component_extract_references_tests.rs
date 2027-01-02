@@ -163,6 +163,74 @@ fn what_is_kept_on_a_second_placement_follows_too() {
     assert_eq!(read(&mut s), all_ok(2), "link broken");
 }
 
+/// A linked design that places a part twice brings one body back, placed twice (#39552). A datum, a frame, a named
+/// selection and a kept measurement on the second one stay where they were: on that body, by the way down to that placement. What is
+/// projected from the first stays; what is projected from the second reads lost, and is said to.
+#[test]
+fn what_is_kept_on_a_part_the_linked_design_places_twice_follows_to_that_placement() {
+    let dir = crate::tests::Folder::new("break-references-inner-twice");
+    let file = dir.path("rig.sc");
+    let mut rig = Session::default();
+    let (lid, _) = part(&mut rig, "Lid", 30.0, &[0.0]);
+    run(&mut rig, "occurrence.copy", json!({"component": lid, "translate": [0, 50, 0]}));
+    run(&mut rig, "file.save", json!({"path": file}));
+    let mut s = Session::default();
+    let linked = run(&mut s, "component.insert_design", json!({"path": file, "name": "Rig"}));
+    let (comp, occ) = (linked["component"].as_u64().unwrap(), s.doc.occurrences[0].id);
+    run(&mut s, "occurrence.ground", json!({"occurrence": occ, "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occ, "translate": [100, 0, 0], "capture": true}));
+    let body_at = |s: &Session, y: f64| {
+        let world = s.world_state().unwrap();
+        let at = |b: &&ModelBody| (b.body.exact_bounds().unwrap().min.y - y).abs() < 1e-6;
+        world.bodies.iter().find(at).unwrap().name.clone()
+    };
+    let front = plane(&mut s, 0, "Front", json!({"view": "front"}));
+    let on_top = plane(&mut s, comp, "Top", json!({"view": "top"}));
+    for (y, letters) in [(5, "A"), (55, "B")] {
+        let face = json!({"point": [125, y, 8], "path": [occ]});
+        run(&mut s, "annotation.datum.add", json!({"plane": front, "controls": {"face": face}, "at": [30, 20 + y], "letters": letters}));
+        let edge = json!({"point": [115, y - 5, 8], "path": [occ]});
+        run(
+            &mut s,
+            "annotation.frame.add",
+            json!({"plane": front, "controls": {"edge": {"edge": edge}}, "at": [30, 40 + y], "characteristic": "straightness", "tolerance_mm": 0.05}),
+        );
+    }
+    run(&mut s, "sketch.project", json!({"sketch": on_top, "refs": [{"edge": [15, 0, 8]}, {"edge": [15, 50, 8]}]}));
+    let copy = body_at(&s, 50.0);
+    let items = json!([{"type": "face", "body": copy, "point": [125, 55, 8]}, {"type": "body", "name": copy}]);
+    run(&mut s, "named_selection.save", json!({"name": "Kept", "items": items}));
+    // Kept measurements: from the front of the first to the front of the second, and the second's volume (30 x 20 x 8).
+    let front_of = |s: &Session, y: f64| json!({"type": "face", "body": body_at(s, y), "at": [125.0, y, 4.0]});
+    let across = json!([front_of(&s, 0.0), front_of(&s, 50.0)]);
+    run(&mut s, "measurement.add", json!({"value": "distance", "items": across}));
+    run(&mut s, "measurement.add", json!({"value": "volume", "items": [{"type": "body", "body": copy}]}));
+    let measured = |s: &mut Session| {
+        let list = run(s, "measurement.list", json!({}));
+        let near = |i: usize, unit: &str, want: f64| list["measurements"][i][unit].as_f64().is_some_and(|n| (n - want).abs() < 1e-6);
+        assert!(near(0, "mm", 50.0) && near(1, "mm3", 4800.0), "{list}");
+    };
+    measured(&mut s);
+    assert_eq!(read(&mut s), all_ok(6), "linked");
+
+    let out = run(&mut s, "component.break_link", json!({"component": comp}));
+    assert_eq!(out["history"], true, "{out}");
+    measured(&mut s);
+    assert_eq!(s.model.state().bodies.len(), 1, "one body, placed twice");
+    let warnings = out["warnings"].as_array().unwrap();
+    assert!(warnings.len() == 1 && warnings[0].as_str().unwrap().contains("1 projection on annotation planes"), "{out}");
+    assert_eq!(read(&mut s), all_ok(6), "link broken");
+    // Each is on its own placement, found by the way down to it.
+    let planes = s.doc.annotations.plane(front).unwrap();
+    let paths: Vec<Vec<u64>> = planes.datums.iter().map(|d| d.controls.reference().unwrap().path().to_vec()).collect();
+    assert!(paths[0].len() == 2 && paths[1].len() == 2 && paths[0] != paths[1], "{paths:?}");
+    let picked = s.doc.named_selections[0].items[1]["name"].as_str().unwrap();
+    assert_eq!(picked, body_at(&s, 50.0));
+    let links = &s.doc.annotations.plane(on_top).unwrap().sketch.links;
+    projected_where_it_was(&s.model.state().bodies[0], &links[0], [15.0, 0.0, 8.0]);
+    assert!(s.model.state().body(links[1].source.bodies()[0]).is_none(), "{:?}", links[1]);
+}
+
 /// Behind a link each piece of a body is a body of its own: what was kept on the second piece is on that body, also
 /// what is projected from it and what was selected on a second placement.
 #[test]
@@ -209,6 +277,38 @@ fn what_is_kept_on_a_piece_of_a_body_goes_to_the_body_of_that_piece() {
         let min = world.body(item["body"].as_str().unwrap()).unwrap().body.exact_bounds().unwrap().min;
         assert!((min.x - 10.5).abs() < 1e-6 && (min.y - y).abs() < 1e-6, "{item}: {min:?}");
     }
+}
+
+/// Two bodies of a part touch at a corner: what is projected from the corner of the one stays on that one, behind a
+/// link and out of it.
+#[test]
+fn a_vertex_two_bodies_share_stays_on_its_own_body() {
+    let dir = crate::tests::Folder::new("extract-references-corner");
+    let mut s = Session::default();
+    let unit = run(&mut s, "component.create", json!({"name": "Unit", "grounded": false}))["component"].as_u64().unwrap();
+    for (name, corner) in [("One", [0, 0, 0]), ("Two", [10, 10, 0])] {
+        let p = json!({"length": 10, "width": 10, "height": 10, "corner": corner, "operation": "new", "body_name": name});
+        run(&mut s, "solid.box", p);
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let flat = plane(&mut s, unit, "Flat", json!({"plane": "XY"}));
+    let refs = json!([{"vertex": [10, 10, 10], "body": "One"}, {"vertex": [10, 10, 10], "body": "Two"}]);
+    run(&mut s, "sketch.project", json!({"sketch": flat, "refs": refs}));
+    let check = |s: &Session, case: &str| {
+        let state = s.model.state();
+        let links = &s.doc.annotations.plane(flat).unwrap().sketch.links;
+        assert_eq!(links.len(), 2, "{case}");
+        for (link, body) in links.iter().zip(["One", "Two"]) {
+            assert_eq!(link.source.bodies(), [body], "{case}");
+            projected_where_it_was(state.body(body).unwrap(), link, [10.0, 10.0, 10.0]);
+        }
+    };
+    check(&s, "before");
+    run(&mut s, "component.extract", json!({"component": unit, "path": dir.path("unit.sc")}));
+    check(&s, "extracted");
+    let out = run(&mut s, "component.break_link", json!({"component": unit}));
+    assert_eq!(out["history"], true, "{out}");
+    check(&s, "link broken");
 }
 
 /// In a design from before moves between components were features, a body can have an offset of its own. One that moves

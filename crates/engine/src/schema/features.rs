@@ -21,7 +21,8 @@ use super::types::{
     DraftCornerParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRef, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam,
     FilletOverflowParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam,
     OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors,
-    ScaleSize, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToObject2, ToolFacesParam, TouchingParam, feature_common, present,
+    ScaleSize, SketchRef, StringList, ThinEndsParam, ThinSideParam, ThreadFromPoint, ToObject, ToObject2, ToolFacesParam, TouchingParam,
+    feature_common, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use crate::params::MAX_STRING_LIST;
@@ -101,6 +102,14 @@ pub struct FingerJointParams {
     /// Two to 32 distinct body names in processing order. Default: the selected bodies.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// Upstream features whose live created bodies are joined, tracked across rebuilds as their
+    /// body counts change. Combined with `bodies` when both are given.
+    #[serde(default)]
+    pub body_features: Option<super::types::FeatureRefList>,
+    /// Place `body_features`' resolved bodies ahead of `bodies` so the first feature pick is the
+    /// anchor plate. Default: false.
+    #[serde(default)]
+    pub features_first: Option<bool>,
     /// The number of alternating finger/slot pairs, producing 2 * count + 1 segments. Default: 3.
     #[serde(default)]
     #[schemars(range(min = 1, max = 64))]
@@ -324,6 +333,10 @@ pub struct ExtrudeParams {
     /// face. False: a face per fitted piece, as thin extrudes saved before it keep.
     #[serde(default)]
     pub whole_curves: Option<bool>,
+    /// With `thin`: the ends at which the space inside a closed wall is closed by a plate as
+    /// thick as the wall. Default: none.
+    #[serde(default)]
+    pub close_ends: Option<ThinEndsParam>,
 }
 
 /// Revolve sketch profiles (or a planar body face) about an axis into a solid.
@@ -923,6 +936,16 @@ pub struct SurfaceSweepParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ProfilesParam")]
     pub profiles: Option<ProfilesParam>,
+    /// Points on a body's edges to sweep instead of a sketch's curves, 1 to 1000: edges that all lie
+    /// round one flat face. They come into a sketch on that face as linked curves, so the sweep
+    /// follows them when the body changes.
+    #[serde(default, deserialize_with = "profile_edges_opt", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PathEdgePoints")]
+    pub profile_edges: Option<PathEdgePoints>,
+    /// The name of the body `profile_edges` are on. Needed only where edges of several bodies meet
+    /// at the first point.
+    #[serde(default, deserialize_with = "profile_body_opt", skip_serializing_if = "Option::is_none")]
+    pub profile_body: Option<String>,
     /// Each index or point pick is exactly the region it names. Without it, a pick on a drawn
     /// profile that reference geometry (a face's projected outline) cuts into regions takes the
     /// whole drawn profile. The dialogs send `true`: they highlight the regions they pick.
@@ -951,7 +974,7 @@ pub struct SurfaceSweepParams {
     #[serde(default)]
     pub stays_surface: Option<bool>,
     /// Default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's
-    /// are (not with a twist, an end scale, rails or an orientation direction). False: a wall per
+    /// are (not with a twist, an end scale, rails or an orientation by a direction or faces). False: a wall per
     /// span, as surface sweeps saved before it keep.
     #[serde(default)]
     pub whole_curves: Option<bool>,
@@ -974,7 +997,7 @@ pub struct SweepShape {
     #[serde(default)]
     pub orientation: Option<super::types::SweepOrientationParam>,
     /// How far the profile turns about the path over its length, from none at the start: within
-    /// four turns (1440 deg) either way. Default: none.
+    /// 50 turns (18000 deg) either way. Default: none.
     #[serde(default)]
     #[schemars(with = "Option<AngleExpr>")]
     pub twist: Option<super::types::SweepTwist>,
@@ -1270,6 +1293,26 @@ fn path_body_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::E
         Value::Null => Ok(None),
         Value::String(name) => Ok(Some(name)),
         _ => Err(D::Error::custom(whole("`path_body` must be a body name"))),
+    }
+}
+
+/// `profile_edges`: the points of [`PathEdgePoints`], refused in the handler's words.
+fn profile_edges_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PathEdgePoints>, D::Error> {
+    let v = Value::deserialize(d)?;
+    if v.is_null() {
+        return Ok(None);
+    }
+    PathEdgePoints::deserialize(v)
+        .map(Some)
+        .map_err(|_| D::Error::custom(whole("`profile_edges` must list 1 to 1000 points [x, y, z] on a body's edges")))
+}
+
+/// `profile_body`: a name; `null` is none.
+fn profile_body_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::String(name) => Ok(Some(name)),
+        _ => Err(D::Error::custom(whole("`profile_body` must be a body name"))),
     }
 }
 
@@ -1982,6 +2025,9 @@ pub enum MoveResult {
         placements: Vec<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         bodies: Option<FeatureResult>,
+        /// That the call gave no movement, so nothing moved.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
     },
 }
 
@@ -3060,7 +3106,7 @@ pub struct FeatureResult {
     /// Bodies that are gone.
     pub removed_bodies: Vec<String>,
     /// A warning from the evaluation (a Boolean that needed a retry, a reference found again
-    /// elsewhere), or `null`.
+    /// elsewhere), or that a join left more than one body (as `note` says it too), or `null`.
     pub warning: Option<String>,
     /// The component a feature made with `operation: new_component`. Left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3086,14 +3132,46 @@ pub struct FeatureResult {
     /// (at least 0.001 mm) is also named in `warning`. Left out by every other feature.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub picks: Vec<PickedEdge>,
+    /// A boundary surface's sides with g1 or g2, `u` before `v`: how the surface meets the faces
+    /// beside each. Left out by every other feature, and where no side has either.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sides: Vec<BoundarySide>,
     /// Why the feature fails to build, when it was kept in its failed state
     /// (`Session::set_keep_failed_features`, #34504). Left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The material a Frame Member or an Endplate Connector gives its bodies, by name, or `member`
+    /// for plates that have their members'. Left out when it is not set, and by other features.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
+    /// The library entry given, when `entry` named the material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
     /// A fillet or chamfer made with `after` and `allow_errors: true`: the later features it
     /// broke; empty when it broke none. Left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broken: Option<Vec<super::edit::BrokenFeature>>,
+}
+
+/// How one side of a boundary surface meets the faces beside it, measured on the surface as built.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BoundarySide {
+    /// The curve: `U1` is the first of `u`, `V2` the second of `v`.
+    pub curve: String,
+    /// The body its edges are on.
+    pub body: String,
+    /// The continuity asked for: g1 or g2.
+    pub continuity: String,
+    /// Each of the curve's edges, as `inspect.continuity` reports a seam at its default stations
+    /// and tolerances: the largest gap, angle and curvature difference, each with its place in the
+    /// world. Of an edge that runs on past the surface's corners, the part between them. `edge` is
+    /// the edge's index in `body`, or with `operation: join` in the joined body, where one edge can
+    /// be several seams.
+    pub edges: Vec<super::surface_analysis::EdgeReport>,
+    /// Edges left out of the measurement.
+    pub skipped: usize,
+    /// Edges that could not be measured.
+    pub unmeasured: usize,
 }
 
 /// Where one edge pick of a fillet or chamfer landed.

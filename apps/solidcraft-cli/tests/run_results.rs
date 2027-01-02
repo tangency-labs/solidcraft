@@ -1744,3 +1744,23 @@ fn run_prints_the_warning_a_parameter_change_gives_a_feature() {
         assert!(stderr.contains("`l1` and `l4` cross"), "{extra:?}: {stderr}");
     }
 }
+
+/// #45011: a join that leaves an extra body beside its target is named on stderr, also with
+/// `--quiet`: exported by the target's name, the file leaves that body out.
+#[test]
+fn run_prints_the_warning_of_a_join_that_leaves_an_extra_body() {
+    let scratch = Scratch::new();
+    let script = scratch.0.join("joined.json");
+    let commands = json!({"commands": [
+        {"command": "solid.box", "params": {"center": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "Cube"}},
+        {"command": "solid.cylinder", "params": {"base": [-5, 0, 14], "axis": "X", "height": 10, "radius": 4, "operation": "join", "targets": ["Cube"]}},
+    ]});
+    std::fs::write(&script, commands.to_string()).unwrap();
+    for extra in [&[][..], &["--results"], &["--quiet"]] {
+        let output = cli().arg("run").arg(&script).args(extra).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{extra:?}: {stderr}");
+        let line = "joined.json: step 2: warning: the join left more than one body. `Cube` was split into 2 bodies: `Cube` (8,000 mm³) and `Cube (1)` (503 mm³).";
+        assert_eq!(stderr.matches(line).count(), 1, "{extra:?}: {stderr}");
+    }
+}

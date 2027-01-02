@@ -438,7 +438,7 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
             }
             FeatureKind::SheetFlange { edges, body, .. } if need_edge_names => {
                 let points: Vec<_> = edges.iter().map(|e| e.point).collect();
-                let names = solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &st, body, f.component, &solidcraft_doc::plain(&points));
+                let names = solidcraft_doc::sheet::flange_edge_names_for(&s.doc, &st, body, f.component, &solidcraft_doc::plain(&points));
                 if names.iter().any(|n| !n.is_empty()) {
                     f.edge_names = names;
                 }
@@ -587,7 +587,7 @@ pub(crate) fn step_params(cmd: &str, v: Option<&Value>) -> Result<Vec<Param>> {
 fn export_script(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.export_script";
     let state = s.model.state();
-    let (commands, omitted) = script_steps(&s.doc, &|body| state.body(body).is_some(), s.path.as_deref())?;
+    let (commands, omitted) = script_steps(&s.doc, &s.visibility.placement_orders, &|body| state.body(body).is_some(), s.path.as_deref())?;
     let steps = commands.len();
     let script = Script {
         about: ScriptAbout {
@@ -647,7 +647,13 @@ fn not_supported(what: &str) -> EngineError {
 /// The steps that rebuild `doc` on an empty design, and what they leave out. `has_body` says
 /// whether the design has a body of that name now, for the columns of the configuration table,
 /// and `own` is the design's own file, for the paths of linked designs.
-pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own: Option<&str>) -> Result<(Vec<Value>, Vec<String>)> {
+/// An open design keeps its Browser sort choices in the session until save.
+pub(crate) fn script_steps(
+    doc: &Document,
+    live_orders: &solidcraft_doc::placement_order::Orders,
+    has_body: &dyn Fn(&str) -> bool,
+    own: Option<&str>,
+) -> Result<(Vec<Value>, Vec<String>)> {
     if doc.components.iter().any(|c| c.parent != 0) {
         return Err(not_supported("nested components"));
     }
@@ -669,7 +675,7 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
             gid = parent;
         }
     }
-    timeline_steps(doc, has_body, own, &required_ns, true)
+    timeline_steps(doc, live_orders, has_body, own, &required_ns, true)
 }
 
 // A new field must be reviewed here (#39404). "handled" includes fields used by
@@ -696,19 +702,19 @@ script_fields! {
     ],
     reported: [
         appearances, identification, canvases, point_clouds, print_faces, named_views, home_view, saved_sections, cable_routes,
-        browser_groups, browser_order, timeline_groups, visibility, hidden_sketch_copies, drawings, notes, design_notes, annotations,
+        browser_groups, browser_order, placement_orders, timeline_groups, visibility, hidden_sketch_copies, drawings, notes, design_notes, annotations,
         welds, weld_execution_class, weld_standard, weld_symbol_look, named_selections, gears, collision_shapes, material_contacts,
         body_visual_styles,
         edgeless_bodies, triangle_edge_bodies, massless_bodies, body_masses, plane_extents, view_frame, plugin_data, render,
-        bend_notes, plugin_screens, file_materials, measurements,
+        bend_notes, plugin_screens, file_materials, measurements, placed_after,
     ],
     other: [
         // File, load, naming and allocation state.
-        load_warnings, faces_renumbered, pieces_named_before, rounds_named_before, renamed_faces, pieces_never_asked, tangents_estimated, kept_faces, joins_saved_as_one, body_name_log,
-        param_name_log, remade_log, newer_file, container_generator, weld_touches, kernel, runs_on, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
-        copied_bodies, next_component_color_index, linked_bodies_left_out, plugin_data_omissions,
+        load_warnings, faces_renumbered, pieces_named_before, rounds_named_before, unstitch_names_unsettled, renamed_faces, pieces_never_asked, tangents_estimated, unsure_picks, threads_as_symbols, kept_faces, kept_pieces, joins_saved_as_one, body_name_log,
+        param_name_log, remade_log, newer_file, container_generator, weld_touches, beads_rebuilt, kernel, kept_on_solidcore, runs_on, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
+        copied_bodies, body_origins, next_component_color_index, linked_bodies_left_out, plugin_data_omissions,
         // Additional weld and review records.
-        weld_bodies, weld_sequence, markup_images,
+        weld_bodies, weld_sequence, weld_parts, weld_procedures, markup_images,
     ],
 }
 script_fields! {
@@ -735,13 +741,14 @@ script_fields! {
 }
 script_fields! {
     solidcraft_doc::joints::Joint,
-    handled: [id, name, kind, a, b, values, limits, flip, offset, offset_xy, angle, suppressed, exprs, constraint],
+    handled: [id, name, kind, a, b, values, limits, flip, offset, offset_xy, angle, suppressed, exprs, constraint, reverse],
     reported: [captured, dynamics],
     other: [base_values, base_exprs, starts_at, center_faces],
 }
 
 fn timeline_steps(
     doc: &Document,
+    live_orders: &solidcraft_doc::placement_order::Orders,
     has_body: &dyn Fn(&str) -> bool,
     own: Option<&str>,
     required_ns: &BTreeSet<u64>,
@@ -762,8 +769,12 @@ fn timeline_steps(
         (doc.home_view.is_none(), "the Home view"),
         (doc.saved_sections.is_empty(), "saved section analyses"),
         (doc.cable_routes.is_empty(), "cable routes (route.create)"),
-        (doc.browser_groups.is_empty() && doc.browser_order.is_empty(), "Browser folders and order"),
+        (
+            doc.browser_groups.is_empty() && doc.browser_order.is_empty() && doc.placement_orders.is_empty() && live_orders.is_empty(),
+            "Browser folders and order",
+        ),
         (doc.timeline_groups.is_empty(), "timeline folders"),
+        (doc.placed_after.is_empty(), "which components stay in place when an earlier Capture Position entry is deleted"),
         (!doc.user_parameter_groups.groups().iter().any(|g| !required_ns.contains(&g.id)), "user parameter groups"),
         (doc.visibility.is_empty() && doc.hidden_sketch_copies.is_empty(), "hidden items and display opacity"),
         (doc.drawings.is_empty(), "drawings"),
@@ -1036,7 +1047,7 @@ fn timeline_steps(
                 staged.rename_param(name, &alias)?;
                 restore.push(step("parameters.rename", json!({"name":alias,"new_name":name})));
             }
-            let (mut steps, omissions) = timeline_steps(&staged, has_body, own, required_ns, false)?;
+            let (mut steps, omissions) = timeline_steps(&staged, live_orders, has_body, own, required_ns, false)?;
             steps.extend(restore);
             return Ok((steps, omissions));
         }
@@ -1229,6 +1240,9 @@ fn timeline_steps(
                         o.insert("length".into(), json!(length));
                     }
                     o.insert("name".into(), json!(c.name));
+                    if let Some(body) = part_body_name(doc, c.id) {
+                        o.insert("body_name".into(), json!(body));
+                    }
                     out.push(step("parts.insert", Value::Object(o)));
                     comp_map.insert(c.id, c.id);
                     occ_map.insert(c.id.saturating_add(1), c.id.saturating_add(1));
@@ -1389,6 +1403,9 @@ fn timeline_steps(
         if j.flip {
             o.insert("flip".into(), json!(true));
         }
+        if j.turns_back() {
+            o.insert("reverse".into(), json!(true));
+        }
         // The offset and the rest angle travel as they are stored, zero
         // included: a value left out would be re-inferred at creation from
         // wherever the parts sit (`least_turn_angle`), not restored.
@@ -1527,10 +1544,11 @@ fn timeline_steps(
 
     // Materials and plastic rules of bodies, once the bodies exist. The
     // default material is no assignment (material.assign removes one) and
-    // comes back with whatever inherited it, so it travels as nothing.
+    // comes back with whatever inherited it, so it travels as nothing; but on
+    // a frame's or connector's body it is one: without it the body has the step's.
     let mut by_material: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (body, material) in &doc.materials {
-        if *material == solidcraft_doc::DEFAULT_MATERIAL {
+        if *material == solidcraft_doc::DEFAULT_MATERIAL && !doc.keeps_default(body) {
             continue;
         }
         by_material.entry(material.as_str()).or_default().push(body.as_str());
@@ -1871,6 +1889,18 @@ fn place_occurrence(doc: &Document, id: u64, name: &str, out: &mut Vec<Value>) {
     }
 }
 
+/// The name a standard part's body was given (`parts.insert`'s `body_name`); `None` for one the
+/// design's counter named, which the replay counts again. The name asked for comes first: it can
+/// look like a counted one, or have been taken, and then the body's own differs.
+fn part_body_name(doc: &Document, comp: u64) -> Option<&str> {
+    fn given(names: &[String]) -> Option<&str> {
+        names.iter().map(String::as_str).find(|name| !name.trim().is_empty())
+    }
+    let mut features = doc.features.iter().filter(|f| f.component == comp);
+    let (asked, name) = features.find_map(|f| given(&f.body_names).map(|name| (given(&f.requested_body_names), name)))?;
+    asked.or_else(|| Some(name).filter(|name| !solidcraft_doc::is_counted_body_name(name)))
+}
+
 /// A standard part rebuilt at the part's own ids by `parts.insert`, in a
 /// scratch session whose next id is the component's and whose names are the
 /// ones the replay will have taken by then (the surviving features below the
@@ -1901,15 +1931,24 @@ fn rebuilt_part(doc: &Document, comp: u64, part: &solidcraft_doc::StandardPart, 
         o.insert("length".into(), json!(length));
     }
     o.insert("name".into(), json!(name));
+    if let Some(body) = part_body_name(doc, comp) {
+        o.insert("body_name".into(), json!(body));
+    }
     scratch.execute("parts.insert", &Value::Object(o)).map_err(|_| what("not rebuildable from its library entry"))?;
     // The export runs nested inside its own command, where a command pins no
     // body names; the replay's parts.insert is outermost and pins them, as the
     // design's own insert did.
     scratch.pin_body_names();
-    let fresh: Vec<Feature> = scratch.doc.features.iter().filter(|f| f.id > comp.saturating_add(1)).cloned().collect();
-    for f in &fresh {
-        match doc.features.iter().find(|g| g.id == f.id) {
-            Some(g) if g == f => {}
+    let mut fresh: Vec<Feature> = scratch.doc.features.iter().filter(|f| f.id > comp.saturating_add(1)).cloned().collect();
+    for f in &mut fresh {
+        let own = doc.features.iter().find(|g| g.id == f.id);
+        // A name asked for is numbered beside a body that has it (`Nut (2)`). The scratch session
+        // has no other bodies; the replay has them, and numbers it again.
+        if let Some(own) = own.filter(|own| !own.requested_body_names.is_empty() && own.requested_body_names == f.requested_body_names) {
+            f.body_names.clone_from(&own.body_names);
+        }
+        match own {
+            Some(g) if *g == *f => {}
             Some(g) if g.suppressed => return Err(what("suppressed")),
             Some(_) => return Err(what("hand-edited")),
             None => return Err(what("deleted")),

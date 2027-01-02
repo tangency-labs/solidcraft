@@ -24,9 +24,17 @@ pub(super) struct Node {
     pub first: bool,
     pub children: Vec<Vec<u64>>,
     pub component_rows: Vec<ComponentRow>,
+    pub(super) view: placement_order::View,
     pub component_top_order: Vec<solidcraft_engine::doc::BrowserEntry>,
     pub hover_bodies: Option<Vec<String>>,
     pub folders: [Option<Folder>; 3],
+}
+
+impl Node {
+    pub(super) fn display_rows<'a>(&'a self, folder: Option<&'a ComponentGroup>) -> impl Iterator<Item = &'a ComponentRow> {
+        let rows = folder.map_or(&self.component_rows, |g| &g.rows);
+        self.view.rows(rows, folder.map(|g| g.id))
+    }
 }
 
 /// A row in a component's placed children: a placement path, or a `"components"` browser group.
@@ -91,6 +99,14 @@ fn arrange_components(
     children: &[Vec<u64>],
 ) -> (Vec<ComponentRow>, Vec<solidcraft_engine::doc::BrowserEntry>) {
     use solidcraft_engine::doc::BrowserEntry;
+    let order = doc.ordered_entries(comp, "components", None);
+    // With no groups or saved order, every child stays loose in document order.
+    // Skip the string index and the pool of paths used to take children out of order.
+    if order.is_empty() {
+        let rows = children.iter().cloned().map(ComponentRow::Placement).collect();
+        let top = children.iter().filter_map(|path| path.last().map(|id| BrowserEntry::Item(id.to_string()))).collect();
+        return (rows, top);
+    }
     let mut index: HashMap<String, usize> = HashMap::with_capacity(children.len());
     for (i, path) in children.iter().enumerate() {
         if let Some(id) = path.last() {
@@ -119,7 +135,6 @@ fn arrange_components(
         let count = rows.iter().map(ComponentRow::count).sum();
         Some(ComponentGroup { id, key: format!("{prefix}/g{id}"), label: g.name.clone(), count, rows })
     }
-    let order = doc.ordered_entries(comp, "components", None);
     // Groups first, so a placement inside a group is never also listed loose.
     let mut groups: HashMap<solidcraft_engine::doc::ids::ObjectId, ComponentGroup> = HashMap::new();
     for e in &order {
@@ -138,11 +153,37 @@ fn arrange_components(
     let top_order = rows
         .iter()
         .filter_map(|r| match r {
-            ComponentRow::Placement(p) => p.last().map(|id| BrowserEntry::item(&id.to_string())),
+            ComponentRow::Placement(p) => p.last().map(|id| BrowserEntry::Item(id.to_string())),
             ComponentRow::Group(g) => Some(BrowserEntry::Group(g.id)),
         })
         .collect();
     (rows, top_order)
+}
+
+#[test]
+fn component_rows_keep_placement_paths_and_follow_saved_groups() {
+    use solidcraft_engine::doc::{BrowserEntry, BrowserGroup, ids::ObjectId};
+    let mut doc = Document::new("assembly");
+    let children = vec![vec![8, 31], vec![8, 12], vec![8, 17]];
+    let (rows, top) = arrange_components(&doc, 4, "test", &children);
+    let mut paths = Vec::new();
+    collect_placements(&rows, &mut paths);
+    assert_eq!(paths, children);
+    let item = BrowserEntry::item;
+    assert_eq!(top, vec![item("31"), item("12"), item("17")]);
+
+    let id = ObjectId::numbered(22);
+    doc.browser_groups.push(BrowserGroup { id, component: 4, folder: "components".into(), items: vec![item("12")], ..Default::default() });
+    let (rows, top) = arrange_components(&doc, 4, "test", &children);
+    assert_eq!(top, vec![BrowserEntry::Group(id), item("31"), item("17")]);
+    let mut paths = Vec::new();
+    collect_placements(&rows, &mut paths);
+    assert_eq!(paths, [&children[1], &children[0], &children[2]]);
+
+    doc.browser_groups.clear();
+    doc.browser_order.insert("4/components".into(), vec![item("17"), item("12"), item("99")]);
+    let (_, top) = arrange_components(&doc, 4, "test", &children);
+    assert_eq!(top, vec![item("17"), item("12"), item("31")]);
 }
 
 /// A row of a folder or group: an item, or a group with its own rows.
@@ -246,6 +287,17 @@ pub(super) struct Cache {
 }
 
 impl Cache {
+    pub(super) fn prepare_order(&self, app: &SolveApp, path: &[u64], node: &mut Node) {
+        if matches!(node.component_rows.as_slice(), [] | [ComponentRow::Placement(_)]) {
+            return;
+        }
+        let order = app.session.visibility.placement_orders.get(path);
+        node.view.prepare(&node.component_rows, order, |id| {
+            let o = app.session.doc.occurrences.get(*self.ids.get(&id)?)?;
+            Some(crate::dialogs_part_size::browser_label(app, o.component, &o.name))
+        });
+    }
+
     /// Indexes the design for the rows, once for each evaluated design: nothing is done while the
     /// design, its model, the sketch being edited and the two theme colours are the ones the cache
     /// was made for.
@@ -409,6 +461,7 @@ impl Cache {
                 first,
                 children,
                 component_rows,
+                view: Default::default(),
                 component_top_order,
                 hover_bodies: None,
                 folders: Default::default(),

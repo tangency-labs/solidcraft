@@ -3,11 +3,18 @@ use crate::dialogs::tool_body::ToolBody;
 use crate::tool_form::Field;
 use crate::{
     SolveApp,
-    dialogs::{Kind, shown_expr},
+    dialogs::{Dialog, Kind, shown_expr},
+    gizmo::{self, Change, Drag, Triad},
     selection::SelInput,
 };
+use cad_values::Vec3;
 use serde_json::{Map, Value, json};
-use solidcraft_engine::doc::{CapturedJoint, CapturedOccurrenceMove, Document, Mat, MoveSpace, expr::Kind as ValueKind, joints::JointKind};
+use solidcraft_engine::doc::{
+    CapturedJoint, CapturedOccurrenceMove, Document, Expr, Mat, MoveSpace, apply_point, apply_vector, expr::Kind as ValueKind, joints::JointKind,
+    mat_inverse, mat_mul, rigid,
+};
+use solidcraft_engine::geom::Aabb3;
+use solidcraft_engine::geom::prelude::*;
 use solidcraft_ui_intent::form::Quantity;
 use solidcraft_ui_text::tr_by_id;
 use std::collections::BTreeMap;
@@ -55,7 +62,24 @@ pub struct CaptureJointDraft {
 pub struct CapturePosition {
     pub moves: Vec<CaptureMoveDraft>,
     pub joints: Vec<CaptureJointDraft>,
+    /// Which of `moves` the handles in the view drag.
+    pub handles: usize,
+    /// The move as it was when the handle drag in progress began.
+    drag: Option<DragStart>,
 }
+
+/// What a handle drag is measured from.
+#[derive(Clone, Debug)]
+struct DragStart {
+    index: usize,
+    draft: CaptureMoveDraft,
+    frame: Mat,
+    /// The point a ring turns the part about.
+    pivot: Vec3,
+}
+
+/// The egui id of the handles' drag.
+pub(crate) const TRIAD_ID: &str = "sc_capture_triad";
 
 fn dof_label(name: &str) -> &'static str {
     match name {
@@ -177,7 +201,7 @@ pub fn for_feature(doc: &Document, moves: &[CapturedOccurrenceMove], joints: &[C
     if move_drafts.is_empty() && joint_drafts.is_empty() {
         return None;
     }
-    Some((Kind::CapturePosition(CapturePosition { moves: move_drafts, joints: joint_drafts }), Vec::new(), Map::new()))
+    Some((Kind::CapturePosition(CapturePosition { moves: move_drafts, joints: joint_drafts, handles: 0, drag: None }), Vec::new(), Map::new()))
 }
 
 /// Submit occurrence moves and joint degrees of freedom together, including collapsed cards.
@@ -185,7 +209,12 @@ pub(crate) fn fields(c: &mut CapturePosition, body: &mut impl ToolBody) {
     let axes: Vec<_> = c.moves.iter().map(|m| m.rotate_axis.map(|[x, y, z]| format!("{x:.4}, {y:.4}, {z:.4}"))).collect();
     let titles: Vec<_> = c.joints.iter().map(|j| crate::dialogs_assembly::joint_choice(&j.name, j.kind)).collect();
     let ids: Vec<_> = (0..c.joints.iter().map(|j| j.dofs.len()).max().unwrap_or_default()).map(|i| format!("dof:{i}")).collect();
-    let mut cards = Vec::with_capacity(c.moves.len() + usize::from(!c.joints.is_empty()));
+    let labels: Vec<String> = c.moves.iter().map(|m| m.label.clone()).collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let mut cards = Vec::with_capacity(c.moves.len() + 2);
+    if labels.len() > 1 {
+        cards.push(Field::choice("capture_handles", tr!("ui.capture_position.handles_on"), &mut c.handles, &labels));
+    }
     let has_move_angle = c.moves.iter().any(|m| m.angle.is_some() && m.rotation.is_none());
     let only_joints = c.moves.is_empty();
     for (index, (m, axis)) in c.moves.iter_mut().zip(&axes).enumerate() {
@@ -244,6 +273,225 @@ pub(crate) fn fields(c: &mut CapturePosition, body: &mut impl ToolBody) {
         cards.push(Field::section("capture_joints", tr!("ui.joints"), only_joints, joints));
     }
     body.fields(cards);
+}
+
+/// The move as numbers, as its fields read now. `None` when a field does not evaluate.
+fn evaluated(app: &SolveApp, m: &CaptureMoveDraft) -> Option<CapturedOccurrenceMove> {
+    let value = |text: &str, kind: ValueKind| crate::length_input::eval_or_zero(&app.session.doc, text, kind).ok().filter(|v: &f64| v.is_finite());
+    let point = |x: &str, y: &str, z: &str| -> Option<[Expr; 3]> {
+        let mm = |text: &str| Some(Expr::new(format!("{} mm", value(text, ValueKind::Length)?)));
+        Some([mm(x)?, mm(y)?, mm(z)?])
+    };
+    Some(CapturedOccurrenceMove {
+        occurrence: m.occurrence,
+        space: if m.space == 1 { MoveSpace::World } else { MoveSpace::Local },
+        translate: point(&m.x, &m.y, &m.z)?,
+        origin: if m.has_origin { Some(point(&m.ox, &m.oy, &m.oz)?) } else { None },
+        rotate_axis: m.rotate_axis,
+        angle: match &m.angle {
+            Some(angle) => Some(Expr::new(format!("{} deg", value(angle, ValueKind::Angle)?.to_degrees()))),
+            None => None,
+        },
+        rotation: m.rotation,
+        path: m.path.clone(),
+    })
+}
+
+/// Where the handles go for a captured move.
+struct Placed {
+    index: usize,
+    /// The frame the move acts in.
+    frame: Mat,
+    /// The part's centre where the feature puts it.
+    center: Vec3,
+    /// The point a ring turns the part about, in the world before any later world move of a part
+    /// inside that `frame` leaves out. The part's centre when there is none.
+    pivot: Vec3,
+}
+
+/// The frame the move with the handles acts in, and its part's centre where the feature puts it.
+/// `None` when its part has no bodies, or joints or a rigid group hold it: they place it, not
+/// the captured move.
+fn placed(app: &SolveApp, d: &Dialog) -> Option<Placed> {
+    let (Kind::CapturePosition(c), Some((feature, _))) = (&d.kind, d.editing) else { return None };
+    let index = c.handles;
+    let m = c.moves.get(index)?;
+    let path = m.path.clone().unwrap_or_else(|| crate::dialogs_move::first_path(app, m.occurrence));
+    if path.is_empty() || !matches!(crate::dialogs_move::constraint_of(app, vec![path.clone()]), crate::dialogs_move::MoveConstraint::Free) {
+        return None;
+    }
+    let moves: Vec<CapturedOccurrenceMove> = c.moves.iter().map(|m| evaluated(app, m)).collect::<Option<_>>()?;
+    let doc = &app.session.doc;
+    // The fields are numbers by now, so no parameters are needed to read them.
+    let step = doc.captured_move_frame(&BTreeMap::new(), &moves, index).ok()??;
+    // This runs every frame: place the box rather than every body of the earlier model.
+    let st = app.session.model.state_before(feature);
+    let mut bodies = Vec::new();
+    for (_, source, _, at, m) in doc.body_frames_with_source(&st) {
+        if !at.starts_with(&path) {
+            continue;
+        }
+        let Some(b) = st.body(&source).map(|b| b.mesh().bounds()) else { continue };
+        // Along the body's own path: the step can move a part inside this one too.
+        bodies.push((b, mat_mul(&step.carried(&at)?, &m), step.frame_at(&at)?));
+    }
+    // A later world move of a part inside changes the frame for its bodies. When all of the bodies
+    // have one frame the handles take it; otherwise they take the move's own.
+    let (_, _, first) = bodies.first()?;
+    let same = |f: &Mat| f.iter().flatten().zip(first.iter().flatten()).all(|(a, b)| (a - b).abs() <= 1e-6);
+    let frame = if bodies.iter().all(|(_, _, f)| same(f)) { *first } else { step.frame };
+    let mut bounds = Aabb3::EMPTY;
+    let mut turned = Aabb3::EMPTY;
+    for (b, m, own) in &bodies {
+        // Where the body is for a turn in `frame`: a later world move that `frame` leaves out is
+        // added to the turn afterwards.
+        let for_turn = mat_mul(&mat_mul(&frame, &mat_inverse(own)?), m);
+        for x in [b.min.x, b.max.x] {
+            for y in [b.min.y, b.max.y] {
+                for z in [b.min.z, b.max.z] {
+                    let corner = Vec3::new(x, y, z);
+                    bounds.add(apply_point(m, corner));
+                    turned.add(apply_point(&for_turn, corner));
+                }
+            }
+        }
+    }
+    (!bounds.is_empty()).then(|| Placed { index, frame, center: bounds.center(), pivot: turned.center() })
+}
+
+/// Move/Copy's handles for the captured move chosen in the form, on its part where the feature
+/// puts it. They lie along the axes the move's X, Y and Z distances are measured on.
+pub(crate) fn triad(app: &SolveApp, d: &Dialog) -> Option<Triad> {
+    let Placed { frame, center, .. } = placed(app, d)?;
+    // The frame is made of placements, which only turn and shift: its axes are unit length.
+    Some(Triad { frame: [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| apply_vector(&frame, axis)), ..Triad::world(center, true, true) })
+}
+
+/// Write a handle drag into the move's fields. Everything is worked out from the move as it was
+/// when the drag began, so a drag back to its start leaves the fields as they were.
+pub(crate) fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine::view::GridDrawContext) {
+    let start = if g.started { placed(app, d) } else { None };
+    let Kind::CapturePosition(c) = &mut d.kind else { return };
+    // With no start, this is the rest of a drag that began in an editor since closed.
+    if g.started {
+        c.drag = start.and_then(|p| Some(DragStart { index: p.index, draft: c.moves.get(p.index)?.clone(), frame: p.frame, pivot: p.pivot }));
+    }
+    let Some(start) = &c.drag else { return };
+    let edited = match g.change {
+        Change::Translate(by) => translated(app, start, g.handle, by, grid_ctx),
+        Change::Rotate { axis, angle } => turned(app, start, axis.min(2), angle),
+    };
+    if let (Some(edited), Some(slot)) = (edited, c.moves.get_mut(start.index)) {
+        *slot = edited;
+    }
+    if g.done {
+        c.drag = None;
+    }
+}
+
+/// End the drag in progress where it is: the handles are gone, so its release never comes.
+pub(crate) fn end_drag(d: &mut Dialog) {
+    if let Kind::CapturePosition(c) = &mut d.kind {
+        c.drag = None;
+    }
+}
+
+/// The move at the start of a drag, taken `by` further in the world. An axis the handle does not
+/// move keeps its text, expressions included.
+fn translated(
+    app: &SolveApp,
+    start: &DragStart,
+    handle: gizmo::Handle,
+    by: Vec3,
+    grid_ctx: solidcraft_engine::view::GridDrawContext,
+) -> Option<CaptureMoveDraft> {
+    let doc = &app.session.doc;
+    let by = apply_vector(&mat_inverse(&start.frame)?, by);
+    let mut m = start.draft.clone();
+    for (i, (text, by)) in [&mut m.x, &mut m.y, &mut m.z].into_iter().zip([by.x, by.y, by.z]).enumerate() {
+        if !crate::canvas::handle_moves_axis(handle, i) || by.abs() < 1e-9 {
+            continue;
+        }
+        let to = crate::length_input::eval_or_zero(doc, text, ValueKind::Length).ok()? + by;
+        *text = if crate::tool_modifiers::manipulator_free() {
+            crate::length_input::model(doc, to)
+        } else {
+            crate::canvas::format_len_triad_drag(doc, to, crate::canvas::snap_step(app.cam.half_height(), grid_ctx), app.preferences.length_decimals)
+        };
+    }
+    Some(m)
+}
+
+/// The move at the start of a drag, with its part turned `by` more about its centre and the ring's
+/// axis. A move that did not turn starts turning about that centre. One that turns about the same
+/// axis adds to its angle; about another axis, its axis and angle become the two turns' together.
+fn turned(app: &SolveApp, start: &DragStart, ring: usize, by: f64) -> Option<CaptureMoveDraft> {
+    let mut m = start.draft.clone();
+    if by == 0.0 {
+        return Some(m);
+    }
+    let doc = &app.session.doc;
+    let from = evaluated(app, &m)?.eval_delta(&BTreeMap::new()).ok()?;
+    let center = apply_point(&mat_inverse(&start.frame)?, start.pivot);
+    let about = [Vec3::X, Vec3::Y, Vec3::Z].get(ring).copied()?;
+    let after = |by: f64| mat_mul(&rigid(Vec3::ZERO, center, about, by), &from);
+    let length = |text: &str| crate::length_input::eval_or_zero(doc, text, ValueKind::Length).ok();
+    let distances = Vec3::new(length(&m.x)?, length(&m.y)?, length(&m.z)?);
+
+    let (to, origin) = if m.rotation.is_some() {
+        // A turn kept as a matrix has no angle to show: it turns about the frame's origin.
+        let to = after(by);
+        let mut turn = to;
+        turn[3] = [0.0, 0.0, 0.0, 1.0];
+        m.rotation = Some(turn);
+        (to, Vec3::ZERO)
+    } else {
+        let angle = match &m.angle {
+            Some(text) => crate::length_input::eval_or_zero(doc, text, ValueKind::Angle).ok()?,
+            None => 0.0,
+        };
+        // The saved axis may be any length: it is the ring's when it has nothing across it.
+        let axis = m.rotate_axis.unwrap_or([0.0, 0.0, 1.0]);
+        let along = axis.get(ring).copied()?;
+        let same_axis = axis.iter().enumerate().all(|(i, v)| i == ring || v.abs() <= 1e-12 * along.abs());
+        if angle == 0.0 || same_axis {
+            let sign = if angle != 0.0 && along < 0.0 { -1.0 } else { 1.0 };
+            // The angle as the field shows it, and the part turned by just that.
+            let text = crate::dialogs_move::deg(gizmo::within_turn(angle + sign * by));
+            let shown = crate::length_input::eval_or_zero(doc, &text, ValueKind::Angle).ok()?;
+            m.angle = Some(text);
+            let origin = if angle == 0.0 {
+                let origin = center - distances;
+                m.rotate_axis = Some(about.into());
+                m.has_origin = true;
+                [m.ox, m.oy, m.oz] = [origin.x, origin.y, origin.z].map(|v| crate::length_input::model(doc, v));
+                origin
+            } else {
+                saved_origin(&m, length)?
+            };
+            (after(sign * (shown - angle)), origin)
+        } else {
+            let to = after(by);
+            let (axis, angle) = gizmo::axis_angle(&crate::dialogs_move::rows_of(&to));
+            m.rotate_axis = Some(axis.into());
+            m.angle = Some(crate::dialogs_move::saved_deg(angle));
+            (to, saved_origin(&m, length)?)
+        }
+    };
+    // The distances are how far the point turned about goes.
+    let moved = apply_point(&to, origin) - origin;
+    for (text, (now, was)) in [&mut m.x, &mut m.y, &mut m.z].into_iter().zip([(moved.x, distances.x), (moved.y, distances.y), (moved.z, distances.z)])
+    {
+        if (now - was).abs() > 1e-9 {
+            *text = crate::length_input::model(doc, now);
+        }
+    }
+    Some(m)
+}
+
+/// The point a move turns about: its Origin, or its frame's.
+fn saved_origin(m: &CaptureMoveDraft, length: impl Fn(&str) -> Option<f64>) -> Option<Vec3> {
+    if m.has_origin { Some(Vec3::new(length(&m.ox)?, length(&m.oy)?, length(&m.oz)?)) } else { Some(Vec3::ZERO) }
 }
 
 /// Build the `component.capture_position` command parameters (wrapped in `timeline.redefine` by
@@ -334,8 +582,8 @@ pub fn commands(app: &SolveApp, c: &CapturePosition) -> Result<Vec<(String, Valu
 mod tests {
     use super::*;
     use crate::scenario::Harness;
+    use cad_geom::det::DetMath;
     use solidcraft_engine::doc::FeatureKind;
-    use solidcraft_engine::geom::MeshGeom as _;
 
     fn two_part_harness() -> (Harness, u64, u64) {
         let mut h = Harness::new();
@@ -1038,5 +1286,311 @@ mod tests {
         assert_eq!(moves[0].translate[0], "50 mm");
         let b = h.app.session.world_state().unwrap().body("BoxA").unwrap().mesh().bounds();
         assert!((b.min.x - 50.0).abs() < 1e-5, "{b:?}");
+    }
+
+    /// Drags a handle of the triad last drawn, from its grip `from` to `to`.
+    fn pull(h: &mut Harness, from: Vec3, to: Vec3) {
+        h.step(&json!({"drag": [{"world": [from.x, from.y, from.z]}, {"world": [to.x, to.y, to.z]}], "steps": 12})).unwrap();
+        h.frames_after_preview(3);
+    }
+
+    fn draft(h: &Harness, i: usize) -> CaptureMoveDraft {
+        let Some(Kind::CapturePosition(c)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("no Capture Position open") };
+        c.moves[i].clone()
+    }
+
+    fn shown_triad(h: &Harness) -> Option<Triad> {
+        triad(&h.app, h.app.dialog.as_ref().unwrap())
+    }
+
+    fn look_at(h: &mut Harness, target: Vec3) {
+        h.app.home.open = false;
+        h.app.cam = h.app.cam.looking_from(Vec3::new(1.0, 0.8, 0.6));
+        h.app.cam.target = target;
+        h.app.cam.distance = 200.0;
+    }
+
+    fn turn_ring(h: &mut Harness, ring: usize, by: f64) {
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let grip = gizmo::ring_grip(&proj, &shown_triad(h).unwrap(), ring).unwrap();
+        let name = ["rx", "ry", "rz"][ring];
+        let [a, b] = [grip, grip + by].map(|a| gizmo::handle_point(name, Vec3::ZERO, a).unwrap());
+        pull(h, a, b);
+    }
+
+    fn close(a: Vec3, b: Vec3) -> bool {
+        (a - b).len() < 1e-4
+    }
+
+    #[test]
+    fn editing_shows_move_handles_on_the_placed_part_that_drag_and_turn_it() {
+        let (mut h, o1, _) = two_part_harness();
+        h.app.run("occurrence.move", json!({"occurrence": o1, "translate": ["dx * 3", "dy", "0"], "capture": false})).unwrap();
+        let cp_id = h.app.run("component.capture_position", json!({})).unwrap()["feature"].as_u64().unwrap();
+        look_at(&mut h, Vec3::new(35.0, 10.0, 5.0));
+        h.frames(2);
+        h.app.edit_feature(cp_id);
+        h.frames_after_preview(3);
+        let t = shown_triad(&h).expect("handles as Move/Copy shows");
+        assert!(t.translate && t.rotate);
+        assert!(close(t.center, Vec3::new(35.0, 10.0, 5.0)), "on the part where the capture puts it: {:?}", t.center);
+
+        // The Y arrow changes Y alone: X keeps its expression.
+        let from = gizmo::handle_point("y", Vec3::ZERO, 0.0).unwrap();
+        pull(&mut h, from, from + Vec3::Y * 12.0);
+        let m = draft(&h, 0);
+        assert_eq!((m.x.as_str(), m.angle.is_none()), ("dx * 3", true));
+        let y = h.app.session.doc.eval(&m.y, ValueKind::Length).unwrap();
+        assert!((y - 17.0).abs() < 2.0, "the arrow followed the pointer: {}", m.y);
+        assert!(close(shown_triad(&h).unwrap().center, Vec3::new(35.0, y + 5.0, 5.0)));
+        assert!((h.app.preview.bounds.max.y - y - 10.0).abs() < 1e-5, "the preview follows: {:?}", h.app.preview.bounds);
+
+        // A ring turns the part about its centre: the centre and the distances stay.
+        turn_ring(&mut h, 2, 30.0);
+        let m = draft(&h, 0);
+        assert_eq!((m.x.as_str(), m.rotate_axis), ("dx * 3", Some([0.0, 0.0, 1.0])));
+        let angle = h.app.session.doc.eval(m.angle.as_deref().unwrap(), ValueKind::Angle).unwrap().to_degrees();
+        assert!((angle - 30.0).abs() < 6.0, "{angle}");
+        assert!(close(shown_triad(&h).unwrap().center, Vec3::new(35.0, y + 5.0, 5.0)));
+
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        let b = h.app.session.world_state().unwrap().body("BoxA").unwrap().mesh().bounds();
+        assert!(close(b.center(), Vec3::new(35.0, y + 5.0, 5.0)), "OK keeps what the handles showed: {b:?}");
+        let half = 5.0 * (angle.to_radians().det_cos() + angle.to_radians().det_sin());
+        assert!((b.max.x - b.min.x - 2.0 * half).abs() < 1e-4, "turned {angle}: {b:?}");
+    }
+
+    /// Rings on a move that already turns: about its own axis, another one, and a kept matrix.
+    #[test]
+    fn a_ring_turns_an_already_turned_capture_about_the_parts_centre() {
+        let (mut h, o1, _) = two_part_harness();
+        let matrix = rigid(Vec3::new(20.0, 0.0, 0.0), Vec3::ZERO, Vec3::X, 0.5);
+        let mut turn = matrix;
+        turn[3] = [0.0, 0.0, 0.0, 1.0];
+        for (start, rows) in [
+            (json!({"occurrence": o1, "translate": [20, 0, 0], "origin": [0, 0, 0], "rotate_axis": [0, 0, -1], "angle": "40 deg"}), "angle"),
+            (json!({"occurrence": o1, "translate": [20, 0, 0], "origin": [3, 0, 0], "rotate_axis": [0, 1, 0], "angle": "40 deg"}), "angle"),
+            (json!({"occurrence": o1, "translate": [20, 0, 0], "rotation": turn}), "matrix"),
+        ] {
+            let cp_id = h.app.run("component.capture_position", json!({"moves": [start]})).unwrap()["feature"].as_u64().unwrap();
+            h.app.edit_feature(cp_id);
+            let d = h.app.dialog.take().unwrap();
+            let Kind::CapturePosition(c) = &d.kind else { panic!("expected Kind::CapturePosition") };
+            let Placed { index, frame, center, pivot } = placed(&h.app, &d).unwrap();
+            let start = DragStart { index, draft: c.moves[0].clone(), frame, pivot };
+            let was = evaluated(&h.app, &start.draft).unwrap().eval_delta(&BTreeMap::new()).unwrap();
+            assert_eq!(format!("{:?}", turned(&h.app, &start, 2, 0.0).unwrap()), format!("{:?}", start.draft), "a click changes nothing");
+            let by = 25f64.to_radians();
+            let m = turned(&h.app, &start, 2, by).unwrap();
+            assert_eq!(m.rotation.is_some(), rows == "matrix");
+            let got = evaluated(&h.app, &m).unwrap().eval_delta(&BTreeMap::new()).unwrap();
+            let want = mat_mul(&rigid(Vec3::ZERO, center, Vec3::Z, by), &was);
+            for (a, b) in got.iter().flatten().zip(want.iter().flatten()) {
+                assert!((a - b).abs() < 1e-6, "{got:?} != {want:?}");
+            }
+            h.app.run("edit.undo", json!({})).unwrap();
+        }
+    }
+
+    /// Two parts captured in one feature: the handles go to the one chosen in the form.
+    #[test]
+    fn the_form_chooses_which_captured_part_has_the_handles() {
+        let (mut h, o1, o2) = two_part_harness();
+        h.app.run("occurrence.move", json!({"occurrence": o1, "translate": [30, 0, 0], "capture": false})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": o2, "translate": [0, 40, 0], "capture": false})).unwrap();
+        let cp_id = h.app.run("component.capture_position", json!({})).unwrap()["feature"].as_u64().unwrap();
+        look_at(&mut h, Vec3::new(5.0, 45.0, 5.0));
+        h.app.edit_feature(cp_id);
+        h.frames_after_preview(3);
+        assert!(close(shown_triad(&h).unwrap().center, Vec3::new(35.0, 5.0, 5.0)));
+        if let Some(Kind::CapturePosition(c)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            c.handles = 1;
+        }
+        h.frames_after_preview(3);
+        assert!(close(shown_triad(&h).unwrap().center, Vec3::new(5.0, 45.0, 5.0)));
+        let from = gizmo::handle_point("x", Vec3::ZERO, 0.0).unwrap();
+        pull(&mut h, from, from + Vec3::X * 12.0);
+        assert_ne!(draft(&h, 1).x, "0 mm");
+        assert!(draft(&h, 0).x.starts_with("30"), "the other part stays: {}", draft(&h, 0).x);
+    }
+
+    /// A joint places the part it holds, so a captured move of it has no handles to drag.
+    #[test]
+    fn a_part_held_by_a_joint_has_no_handles() {
+        let (mut h, o1, _) = two_part_harness();
+        let cp_id = h.app.run("component.capture_position", json!({"moves": [{"occurrence": o1, "translate": [30, 0, 0]}]})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        h.app.edit_feature(cp_id);
+        assert!(shown_triad(&h).is_some());
+        h.app.dialog = None;
+        h.app.run("timeline.roll_to", json!({"position": "end"})).unwrap();
+        h.app
+            .run("joint.create", json!({"type": "rigid", "a": {"occurrence": 0, "point": [0, 0, 0]}, "b": {"occurrence": o1, "point": [0, 0, 0]}}))
+            .unwrap();
+        h.app.edit_feature(cp_id);
+        assert!(shown_triad(&h).is_none());
+    }
+
+    /// A drag cut short, by a field that hides the handles, by the dialog closing or by OK computing,
+    /// ends there: the handles that come back leave the fields alone until they are pressed again.
+    #[test]
+    fn a_drag_cut_short_leaves_later_edits_alone() {
+        for (closes, computes) in [(false, false), (true, false), (false, true)] {
+            let (mut h, o1, _) = two_part_harness();
+            let cp_id = h.app.run("component.capture_position", json!({"moves": [{"occurrence": o1, "translate": [30, 0, 0]}]})).unwrap()["feature"]
+                .as_u64()
+                .unwrap();
+            look_at(&mut h, Vec3::new(35.0, 5.0, 5.0));
+            h.app.edit_feature(cp_id);
+            h.frames_after_preview(3);
+            let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+            let grip = gizmo::handle_point("y", Vec3::ZERO, 0.0).unwrap();
+            let [from, to] = [0.0, 12.0].map(|by| proj.to_screen(grip + Vec3::Y * by).unwrap());
+            let button = |pressed: bool| egui::Event::PointerButton {
+                pos: if pressed { from } else { to },
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            h.frame_with(vec![egui::Event::PointerMoved(from)]);
+            h.frame_with(vec![button(true)]);
+            for i in 1..=6 {
+                h.frame_with(vec![egui::Event::PointerMoved(from + (to - from) * (i as f32 / 6.0))]);
+            }
+            assert_ne!(draft(&h, 0).y, "0 mm", "the drag is under way");
+            let computing = computes.then(|| crate::apply_off_thread_tests::hold_result(&mut h, false));
+            if closes {
+                h.app.dialog = None;
+                h.app.run("timeline.roll_to", json!({"position": "end"})).unwrap();
+            } else if !computes && let Some(Kind::CapturePosition(c)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+                c.moves[0].y = "?".into();
+            }
+            h.frame_with(vec![]);
+            h.frame_with(vec![button(false)]);
+            // OK that ends with no result fails, and its dialog comes back.
+            drop(computing);
+            if closes {
+                h.app.edit_feature(cp_id);
+            }
+            if let Some(Kind::CapturePosition(c)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+                c.moves[0].y = "3 mm".into();
+            }
+            h.frame_with(vec![egui::Event::PointerMoved(to + egui::vec2(9.0, 9.0))]);
+            h.frames_after_preview(3);
+            assert!(shown_triad(&h).is_some());
+            assert_eq!(draft(&h, 0).y, "3 mm", "closes: {closes}, computes: {computes}");
+        }
+    }
+
+    /// The handles sit on what the step places, with a part inside moved by the same step.
+    #[test]
+    fn handles_follow_parts_inside_that_the_same_capture_moves() {
+        let mut h = Harness::new();
+        let outer = h.app.run("component.create", json!({"name": "Outer", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+        let inner = h.app.run("component.create", json!({"name": "Inner", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        assert_ne!(h.app.session.doc.occurrences.iter().find(|o| o.id == inner).unwrap().parent, 0, "Inner is in Outer");
+        let moves = json!([{"occurrence": outer, "translate": [10, 0, 0]}, {"occurrence": inner, "translate": [100, 0, 0]}]);
+        let cp_id = h.app.run("component.capture_position", json!({"moves": moves})).unwrap()["feature"].as_u64().unwrap();
+        let placed_at = h.app.session.world_state().unwrap().body("Box").unwrap().mesh().bounds().center();
+        assert!(close(placed_at, Vec3::new(115.0, 5.0, 5.0)), "{placed_at:?}");
+        h.app.edit_feature(cp_id);
+        for handles in [0, 1] {
+            if let Some(Kind::CapturePosition(c)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+                c.handles = handles;
+            }
+            let center = shown_triad(&h).unwrap().center;
+            assert!(close(center, placed_at), "move {handles}: {center:?}");
+        }
+    }
+
+    /// The outer part's handles drag and turn what they are shown on when a part inside is moved in
+    /// world space later in the same step, which replays that move on top of the outer one.
+    #[test]
+    fn handles_move_the_part_inside_that_a_later_world_move_places() {
+        for inner_move in [json!({"translate": [100, 0, 0]}), json!({"translate": [40, 0, 0], "rotate_axis": [1, 0, 0], "angle": "90 deg"})] {
+            let mut h = Harness::new();
+            let outer = h.app.run("component.create", json!({"name": "Outer", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+            let inner = h.app.run("component.create", json!({"name": "Inner", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"})).unwrap();
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            let mut later = inner_move.clone();
+            later["occurrence"] = json!(inner);
+            later["space"] = json!("world");
+            let moves = json!([{"occurrence": outer, "translate": [10, 0, 0]}, later]);
+            let cp_id = h.app.run("component.capture_position", json!({"moves": moves})).unwrap()["feature"].as_u64().unwrap();
+            let center = |h: &Harness| h.app.session.world_state().unwrap().body("Box").unwrap().mesh().bounds().center();
+            let placed_at = center(&h);
+            look_at(&mut h, placed_at);
+            h.app.edit_feature(cp_id);
+            h.frames_after_preview(3);
+            assert!(close(shown_triad(&h).unwrap().center, placed_at), "{inner_move}");
+            turn_ring(&mut h, 2, 30.0);
+            assert!(draft(&h, 0).angle.is_some(), "the ring turned the outer part");
+            let t = shown_triad(&h).unwrap();
+            assert!(close(t.center, placed_at), "{inner_move}: turned about its centre, not to {:?}", t.center);
+            let along = t.frame[1];
+            let from = gizmo::handle_point("y", Vec3::ZERO, 0.0).unwrap();
+            pull(&mut h, from, from + along * 12.0);
+            let by = shown_triad(&h).unwrap().center - placed_at;
+            assert!(by.len() > 10.0 && close(by, along * by.dot(along)), "{inner_move}: {by:?} along the arrow {along:?}");
+            h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+            h.settle();
+            assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+            assert!(close(center(&h), placed_at + by), "OK keeps what the handles showed");
+        }
+    }
+
+    /// One part of several is moved in world space later in the step: a ring still turns them all with
+    /// the handles staying where they are.
+    #[test]
+    fn a_ring_keeps_its_centre_when_a_later_world_move_places_one_of_two_bodies() {
+        let mut h = Harness::new();
+        let cube = |name: &str| json!({"length": 10, "width": 10, "height": 10, "body_name": name});
+        let outer = h.app.run("component.create", json!({"name": "Outer", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("solid.box", cube("OuterBox")).unwrap();
+        let inner = h.app.run("component.create", json!({"name": "Inner", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("solid.box", cube("InnerBox")).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let moves = json!([{"occurrence": outer, "translate": [10, 0, 0]}, {"occurrence": inner, "space": "world", "translate": [40, 0, 0]}]);
+        let cp_id = h.app.run("component.capture_position", json!({"moves": moves})).unwrap()["feature"].as_u64().unwrap();
+        let center = Vec3::new(35.0, 5.0, 5.0);
+        look_at(&mut h, center);
+        h.app.edit_feature(cp_id);
+        h.frames_after_preview(3);
+        assert!(close(shown_triad(&h).unwrap().center, center), "between the two boxes");
+        turn_ring(&mut h, 2, 30.0);
+        assert!(draft(&h, 0).angle.is_some(), "the ring turned the outer part");
+        let now = shown_triad(&h).unwrap().center;
+        assert!(close(now, center), "{now:?}");
+    }
+
+    /// Nothing moves a grounded part for its joints, so the captured move places it and has handles.
+    #[test]
+    fn a_grounded_part_with_a_joint_goes_where_its_handles_put_it() {
+        let (mut h, o1, _) = two_part_harness();
+        h.app.run("occurrence.ground", json!({"occurrence": o1, "grounded": true})).unwrap();
+        h.app
+            .run("joint.create", json!({"type": "rigid", "a": {"occurrence": 0, "point": [0, 0, 0]}, "b": {"occurrence": o1, "point": [0, 0, 0]}}))
+            .unwrap();
+        let cp_id = h.app.run("component.capture_position", json!({"moves": [{"occurrence": o1, "translate": [30, 0, 0]}]})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        look_at(&mut h, Vec3::new(35.0, 5.0, 5.0));
+        h.app.edit_feature(cp_id);
+        h.frames_after_preview(3);
+        let from = gizmo::handle_point("y", Vec3::ZERO, 0.0).unwrap();
+        pull(&mut h, from, from + Vec3::Y * 12.0);
+        let center = shown_triad(&h).unwrap().center;
+        assert!(center.y > 10.0, "{center:?}");
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        let b = h.app.session.world_state().unwrap().body("BoxA").unwrap().mesh().bounds();
+        assert!(close(b.center(), center), "OK keeps what the handles showed: {b:?} {center:?}");
     }
 }

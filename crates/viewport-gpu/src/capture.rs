@@ -15,27 +15,48 @@ use std::sync::{Arc, Mutex};
 use cad_values::Vec3;
 use solidcraft_viewport::hatch::Hatch;
 use solidcraft_viewport::surface::{OpaqueSurface, is_brushed};
-use solidcraft_viewport::{AnalysisMode, Camera, Rgb, SECTION_CAP, Scene, SceneMesh, Turn, UpAxis};
+use solidcraft_viewport::{AnalysisMode, Camera, Cone, Rgb, SECTION_CAP, Scene, SceneMesh, Turn, UpAxis};
 
 use crate::view::{AccessMap, DrawStats, Frame, GpuScene, GpuTarget, Material, Palette, PaletteIndex, Renderer, analysis_colors, analysis_uniform};
 use crate::{GpuError, Result, caught, error_scopes};
 
 /// A finish's key: the parameters a palette entry's finish is matched by, so the same finish
 /// takes the same entry and another one takes an entry of its own.
-type FinishKey = ([u64; 3], Option<([u64; 6], bool)>);
+type FinishKey = (Option<[u64; 3]>, Option<([u64; 6], bool)>, Option<[u64; 4]>);
 
-/// A face's finish and, where it is brushed, the axis it is turned about.
-type Finish<'a> = (&'a OpaqueSurface, Option<Turn>);
+/// What the entry a face is drawn with is matched by: its colour, finish and motion slot.
+type EntryKey = ([u8; 4], Option<FinishKey>, u32);
+
+/// What a palette entry carries besides its colour: a face's finish, where it is brushed the axis
+/// it is turned about, and the cone it lies on.
+type Finish<'a> = (Option<&'a OpaqueSurface>, Option<Turn>, Option<Cone>);
 
 /// The key a finish is matched by.
-fn finish_key((surface, turn): Finish) -> FinishKey {
+fn finish_key((surface, turn, cone): Finish) -> FinishKey {
     let turn = turn.map(|t| ([t.at.x, t.at.y, t.at.z, t.along.x, t.along.y, t.along.z].map(f64::to_bits), t.sphere));
-    ([surface.metallic(), surface.roughness(), surface.dielectric_ior()].map(f64::to_bits), turn)
+    let surface = surface.map(|s| [s.metallic(), s.roughness(), s.dielectric_ior()].map(f64::to_bits));
+    (surface, turn, cone.map(|c| [c.along.x, c.along.y, c.along.z, c.half_angle].map(f64::to_bits)))
 }
 
 /// The finish as a palette entry carries it.
-fn material((surface, turn): Finish) -> Material {
-    Material { turn: turn.map(|t| [t.at.to_f32(), t.along.to_f32()]), sphere: turn.is_some_and(|t| t.sphere), ..Material::of(surface) }
+fn material((surface, turn, cone): Finish) -> Material {
+    Material {
+        turn: turn.map(|t| [t.at.to_f32(), t.along.to_f32()]),
+        sphere: turn.is_some_and(|t| t.sphere),
+        cone: cone.map(|c| (c.along.to_f32(), c.half_angle as f32)),
+        ..surface.map(Material::of).unwrap_or_default()
+    }
+}
+
+/// What the entry of a mesh's face `face` with finish `surface` carries: `None` for nothing.
+fn finish_of<'a>(
+    turns: &HashMap<u32, Turn>,
+    cones: &HashMap<u32, Cone>,
+    face: Option<u32>,
+    surface: Option<&'a OpaqueSurface>,
+) -> Option<Finish<'a>> {
+    let cone = face.and_then(|f| cones.get(&f).copied());
+    (surface.is_some() || cone.is_some()).then(|| (surface, surface.and_then(|s| turn_of(turns, face, s)), cone))
 }
 
 /// The axis `m`'s face `face` is turned about, when its finish `surface` is a brushed one.
@@ -755,14 +776,18 @@ fn palette_colour(m: &SceneMesh, c: Rgb) -> [u8; 4] {
 }
 
 /// The slots a body is drawn in: its own colour and finish, each of its faces' own, and each
-/// turned face's with its axis.
+/// turned or conical face's with its axis.
 fn slots<'a>(m: &'a SceneMesh) -> Vec<([u8; 4], Option<Finish<'a>>)> {
     let turns: HashMap<u32, Turn> = m.turns.iter().copied().collect();
     let own: HashMap<u32, (Rgb, Option<&OpaqueSurface>)> = m.face_colors.iter().map(|(f, c, s)| (*f, (*c, s.as_ref()))).collect();
-    let slot = |face: Option<u32>, c: Rgb, s: Option<&'a OpaqueSurface>| (palette_colour(m, c), s.map(|s| (s, turn_of(&turns, face, s))));
+    let cones: HashMap<u32, Cone> = m.cones.iter().copied().collect();
+    let slot = |face: Option<u32>, c: Rgb, s: Option<&'a OpaqueSurface>| (palette_colour(m, c), finish_of(&turns, &cones, face, s));
     std::iter::once(slot(None, m.color, m.finish.as_ref()))
         .chain(m.face_colors.iter().map(|(f, c, s)| slot(Some(*f), *c, s.as_ref())))
         .chain(m.turns.iter().filter(|(f, _)| !own.contains_key(f)).map(|(f, _)| slot(Some(*f), m.color, m.finish.as_ref())))
+        .chain(
+            m.cones.iter().filter(|(f, _)| !own.contains_key(f) && !turns.contains_key(f)).map(|(f, _)| slot(Some(*f), m.color, m.finish.as_ref())),
+        )
         .collect()
 }
 
@@ -849,6 +874,9 @@ pub fn frame_with_slot(
 /// colour with different finishes do not share one. At the palette's cap no entry of its own is
 /// made: the face is drawn with the entry its colour already has, and no entry's finish is
 /// written.
+///
+/// A face in a colour apart from its body's is drawn with an entry that also carries the body's
+/// colour, for a section's cut ([`Palette::set_cut`]).
 pub fn scene_geometry(scene: &Scene) -> GpuScene {
     let by_part = scene.part_hatch.is_some() && !scene.clip.is_empty();
     let slot_of = |slot: u32| if slot < crate::view::MAX_MOTIONS { slot } else { crate::view::UNMOVED_SLOT };
@@ -889,48 +917,65 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
         palette.set_material(i, material(surface));
     }
     let mut sc = GpuScene::with_palette(palette);
-    // The entries the colours with a finish take: the same colour and finish share one.
-    let mut finished: HashMap<([u8; 4], Option<FinishKey>, u32), PaletteIndex> = HashMap::new();
+    // The entries the colours with a finish or a cut colour of their own take: the same colour,
+    // finish and cut colour share one.
+    let mut finished: HashMap<(EntryKey, Option<[u8; 4]>), PaletteIndex> = HashMap::new();
     for (mi, m) in scene.meshes.iter().enumerate() {
         let slot = slot_of(m.motion_slot);
         // Each face with a look of its own: its colour and its finish (a face without one takes
         // the body's).
         let faces: HashMap<u32, (Rgb, Option<&OpaqueSurface>)> = m.face_colors.iter().map(|(f, c, s)| (*f, (*c, s.as_ref()))).collect();
         let turns: HashMap<u32, Turn> = m.turns.iter().copied().collect();
+        let cones: HashMap<u32, Cone> = m.cones.iter().copied().collect();
         let mesh = &m.mesh;
         for (ti, t) in mesh.triangles.iter().enumerate() {
             let face = mesh.tri_face.get(ti).copied();
             let (colour, finish) = face.and_then(|f| faces.get(&f).copied()).unwrap_or((m.color, m.finish.as_ref()));
-            let finish = finish.map(|s| (s, turn_of(&turns, face, s)));
+            let finish = finish_of(&turns, &cones, face, finish);
             let rgba = palette_colour(m, colour);
             let key = (rgba, finish.map(finish_key), slot);
+            let body = palette_colour(m, m.color);
+            let cut = (!scene.clip.is_empty() && m.closed && rgba != body).then_some(body);
             let col = match own.get(mi).and_then(|o| o.get(&key)) {
-                Some(i) => *i,
-                None => match finish {
-                    None if slot != crate::view::UNMOVED_SLOT => Arc::make_mut(&mut sc.palette).intern_moved(rgba, slot),
-                    None => sc.color(rgba),
-                    Some(surface) => match finished.get(&key) {
-                        Some(i) => *i,
-                        None => {
-                            let palette = Arc::make_mut(&mut sc.palette);
-                            let i = palette.own_entry(rgba);
-                            match i {
-                                Some(i) => {
+                Some(i) => {
+                    if let Some(cut) = cut {
+                        Arc::make_mut(&mut sc.palette).set_cut(*i, cut);
+                    }
+                    *i
+                }
+                None if finish.is_none() && cut.is_none() => {
+                    if slot != crate::view::UNMOVED_SLOT {
+                        Arc::make_mut(&mut sc.palette).intern_moved(rgba, slot)
+                    } else {
+                        sc.color(rgba)
+                    }
+                }
+                None => match finished.get(&(key, cut)) {
+                    Some(i) => *i,
+                    None => {
+                        let palette = Arc::make_mut(&mut sc.palette);
+                        match palette.own_entry(rgba) {
+                            Some(i) => {
+                                if let Some(surface) = finish {
                                     palette.set_material(i, material(surface));
-                                    if slot != crate::view::UNMOVED_SLOT {
-                                        palette.set_motion(i, slot);
-                                    }
-                                    finished.insert(key, i);
-                                    i
                                 }
-                                // The palette is full: the face is drawn with the entry its
-                                // colour already has, as `intern` does, and no other entry's
-                                // finish is written.
-                                None if slot != crate::view::UNMOVED_SLOT => palette.intern_moved(rgba, slot),
-                                None => sc.color(rgba),
+                                if let Some(cut) = cut {
+                                    palette.set_cut(i, cut);
+                                }
+                                if slot != crate::view::UNMOVED_SLOT {
+                                    palette.set_motion(i, slot);
+                                }
+                                finished.insert((key, cut), i);
+                                i
                             }
+                            // The palette is full (`MAX_PALETTE`): the face is drawn with the
+                            // entry its colour already has, or the first one where it has none,
+                            // as `intern` does. No other entry's finish or cut colour is written,
+                            // so a cut there keeps the painted colour.
+                            None if slot != crate::view::UNMOVED_SLOT => palette.intern_moved(rgba, slot),
+                            None => sc.color(rgba),
                         }
-                    },
+                    }
                 },
             };
             let [Some(a), Some(b), Some(c)] = t.map(|k| mesh.positions.get(k as usize).copied()) else { continue };
@@ -1140,6 +1185,7 @@ mod tests {
             face_colors: Vec::new(),
             finish: None,
             turns: Vec::new(),
+            cones: Vec::new(),
             opacity,
             shown: 1.0,
             closed: true,
@@ -1248,6 +1294,7 @@ mod tests {
                     face_colors: Vec::new(),
                     finish: None,
                     turns: Vec::new(),
+                    cones: Vec::new(),
                     opacity: 1.0,
                     shown: 1.0,
                     closed: false,
@@ -1267,6 +1314,59 @@ mod tests {
         let shades = |rgba: &[u8]| rgba.chunks(4).map(|p| (p[0], p[1], p[2])).collect::<std::collections::HashSet<_>>().len();
         assert_ne!(one, two, "supersampling changes the picture");
         assert!(shades(&two) >= shades(&one), "2x: {} shades, 1x: {}", shades(&two), shades(&one));
+    }
+
+    /// Screen-space stripes (a section's hatch, a draft face's) keep their spacing in the
+    /// picture's own pixels when it is drawn larger and filtered down: at 2x they came twice as
+    /// dense.
+    #[test]
+    fn supersampling_keeps_the_spacing_of_screen_stripes() {
+        let capturer = match Capturer::headless(crate::test_env::policy()) {
+            Ok(capturer) => capturer,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        // A square at height `z` filling the middle of a top view, facing up or down.
+        let square = |z: f64, up: bool| {
+            let corners = [(-4.0, -4.0), (4.0, -4.0), (4.0, 4.0), (-4.0, 4.0)].map(|(x, y)| Vec3::new(x, y, z));
+            Arc::new(Mesh {
+                positions: corners.to_vec(),
+                normals: vec![Vec3::new(0.0, 0.0, if up { 1.0 } else { -1.0 }); 4],
+                triangles: if up { vec![[0, 1, 2], [0, 2, 3]] } else { vec![[0, 2, 1], [0, 3, 2]] },
+                tri_face: vec![0, 0],
+                ..Default::default()
+            })
+        };
+        let mut cam = Camera { distance: 20.0, ..Camera::default() };
+        cam.set_view(solidcraft_viewport::StandardView::Top);
+        // The far wall of a body seen through its cut, and a face that fails a draft analysis.
+        let cap = Scene {
+            meshes: vec![SceneMesh::solid(square(-1.0, false), Rgb(150, 160, 175))],
+            radius: 8.0,
+            clip: vec![(Vec3::new(0.0, 0.0, 1.0), 0.0)],
+            ..Default::default()
+        };
+        let mut colors = solidcraft_color::AnalysisColors::DEFAULT;
+        colors.hatch = true;
+        let draft = Scene {
+            meshes: vec![SceneMesh::solid(square(0.0, true), Rgb(150, 160, 175))],
+            radius: 8.0,
+            analysis: Some(solidcraft_viewport::SceneAnalysis { mode: AnalysisMode::Draft { pull: Vec3::new(0.0, 0.0, -1.0), angle: 3.0 }, colors }),
+            ..Default::default()
+        };
+        for (name, mut scene) in [("section", cap), ("draft", draft)] {
+            // How often the middle row turns from light to dark and back.
+            let mut turns = |factor: u32| {
+                scene.supersample = Some(factor);
+                let rgba = capturer.rgba(&scene, &cam, 96, 96).unwrap();
+                let row: Vec<u32> = (32..64).map(|x| rgba[(48 * 96 + x) * 4..][..3].iter().map(|v| u32::from(*v)).sum()).collect();
+                let (lo, hi) = (*row.iter().min().unwrap(), *row.iter().max().unwrap());
+                assert!(hi - lo > 40, "{name} at {factor}x shows stripes: {lo}..{hi}");
+                row.windows(2).filter(|w| (w[0] * 2 < lo + hi) != (w[1] * 2 < lo + hi)).count()
+            };
+            let (one, two) = (turns(1), turns(2));
+            assert!(one.abs_diff(two) <= 2, "{name}: {one} light-dark turns at 1x, {two} at 2x");
+        }
     }
 
     /// A multisampled picture is resolved into a new texture nothing else writes. On some AMD
@@ -1406,6 +1506,68 @@ mod tests {
             let lifted = sample(&picture(face, &cam, level - 0.25), &cam, cam.target);
             assert!(unchanged(resting), "the face at bed height {level}: {resting:?}");
             assert!(warning(lifted), "the face 0.25 mm above bed height {level}: {lifted:?}");
+        }
+    }
+
+    /// A flat face lit by the studio and seen square on, from the top or from below, shows a smooth
+    /// gradient: on circles round the middle of the view, where its reflection points at a pole of
+    /// the studio's maps, the light evens out as they shrink. It used to differ as much right beside
+    /// the middle as far from it, a point with rays (#40301). The finishes read every specular mip.
+    #[test]
+    fn a_flat_face_seen_square_on_has_no_rays_in_the_middle_of_the_view() {
+        let Ok(capturer) = Capturer::headless_single_sample(crate::test_env::policy()) else {
+            assert!(crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter"));
+            return;
+        };
+        let size = [800u32, 600u32];
+        // The largest difference of a channel on the circle of `radius` pixels round the middle.
+        let ring = |rgba: &[u8], radius: f64| {
+            let pixels = (0..720).map(|i| {
+                let (sin, cos) = (f64::from(i) * std::f64::consts::PI / 360.0).sin_cos();
+                let (x, y) = ((399.5 + radius * cos).round() as usize, (299.5 + radius * sin).round() as usize);
+                let at = 4 * (y * size[0] as usize + x);
+                [rgba[at], rgba[at + 1], rgba[at + 2]]
+            });
+            let (mut lo, mut hi) = ([u8::MAX; 3], [0u8; 3]);
+            for p in pixels {
+                for c in 0..3 {
+                    lo[c] = lo[c].min(p[c]);
+                    hi[c] = hi[c].max(p[c]);
+                }
+            }
+            (0..3).map(|c| hi[c] - lo[c]).max().unwrap_or(0)
+        };
+        // Half metal takes no brushing; roughness 0.1 to 0.9 reads halfway between each two mips.
+        let finish = |roughness| OpaqueSurface::new(Vec3::new(0.35, 0.37, 0.4), 0.5, roughness, 1.5).unwrap();
+        let finishes = std::iter::once(None).chain([0.1, 0.3, 0.5, 0.7, 0.9].map(|r| Some(finish(r))));
+        let Ok(mut state) = capturer.state.lock() else { panic!("capturer state") };
+        let mut key = 0;
+        for finish in finishes {
+            for side in [1.0, -1.0] {
+                let corner = |x: f64, y: f64| Vec3::new(100.0 * x, 100.0 * y * side, 0.0);
+                let face = Mesh {
+                    positions: vec![corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)],
+                    normals: vec![Vec3::new(0.0, 0.0, side); 4],
+                    triangles: vec![[0, 1, 2], [0, 2, 3]],
+                    tri_face: vec![0, 0],
+                    ..Default::default()
+                };
+                let scene =
+                    Scene { meshes: vec![SceneMesh { finish, ..SceneMesh::solid(Arc::new(face), Rgb(160, 165, 172)) }], ..Default::default() };
+                for fov in [0.0, 0.6] {
+                    let cam = Camera { yaw: 0.0, pitch: side * std::f64::consts::FRAC_PI_2, distance: 80.0, fov, ..Camera::default() };
+                    key += 1;
+                    let mut f = frame(&scene, &cam, size, key, None);
+                    f.sky[3] = 2.0;
+                    let rgba = capturer.picture(&mut state, &f, BACKGROUND, None, false, size).unwrap().0;
+                    let rings = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0].map(|r| (r, ring(&rgba, r)));
+                    let far = f64::from(rings[6].1);
+                    for (r, got) in rings {
+                        // In step with the radius, and one level of rounding.
+                        assert!(f64::from(got) <= 1.5 * far * r / 64.0 + 1.0, "{finish:?} from side {side}, fov {fov}, {r} px: {got}, 64 px: {far}");
+                    }
+                }
+            }
         }
     }
 
@@ -1834,6 +1996,56 @@ mod tests {
         assert!(differ <= 4, "{differ} pixels differ from the one copy placed where its own motion moves it");
     }
 
+    /// #1468: a blunt cone seen from just inside its side's lean shows its whole side, so no
+    /// outline is drawn behind its tip; one seen from beyond it keeps the outline it had.
+    #[test]
+    fn a_cone_is_outlined_only_where_it_turns_away() {
+        let capturer = match Capturer::headless(crate::test_env::policy()) {
+            Ok(capturer) => capturer,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        const SIDES: u32 = 72;
+        let cone = |radius: f64, height: f64| {
+            let turn = |k: f64| {
+                let (sin, cos) = (std::f64::consts::TAU * k / f64::from(SIDES)).sin_cos();
+                Vec3::new(cos, sin, 0.0)
+            };
+            let normal = |k: f64| (turn(k) * height + Vec3::Z * radius).normalized().unwrap();
+            let (mut positions, mut normals) = (Vec::new(), Vec::new());
+            for k in 0..SIDES {
+                let (a, b) = (f64::from(k), f64::from(k + 1));
+                positions.extend([turn(a) * radius, turn(b) * radius, Vec3::Z * height]);
+                normals.extend([normal(a), normal(b), normal(0.5 * (a + b))]);
+            }
+            Arc::new(Mesh {
+                positions,
+                normals,
+                triangles: (0..SIDES).map(|k| [3 * k, 3 * k + 1, 3 * k + 2]).collect(),
+                tri_face: vec![0; SIDES as usize],
+                ..Default::default()
+            })
+        };
+        let mut cam = Camera { distance: 130.0, fov: 0.0, ..Camera::default() };
+        cam.set_view(solidcraft_viewport::StandardView::Iso);
+        // The outline's pixels in a picture of the cone, without and with its cone given.
+        let outlined = |radius: f64, height: f64| {
+            let mesh = cone(radius, height);
+            let cones = vec![(0, Cone { along: Vec3::Z, half_angle: (radius / height).atan() })];
+            [Vec::new(), cones].map(|cones| {
+                let body = SceneMesh { cones, ..SceneMesh::sheet(mesh.clone(), Rgb(200, 200, 200)) };
+                let scene = Scene { meshes: vec![body], radius: 60.0, ..Default::default() };
+                let picture = capturer.rgba(&scene, &cam, 600, 450).unwrap();
+                picture.chunks(4).filter(|p| p[0] < 90).count()
+            })
+        };
+        // The isometric view lies 54.74 degrees off the axis; the sides lean 54.77 and 50.2.
+        let [guessed, known] = outlined(36.0, 25.42);
+        assert!(guessed > 10 && known == 0, "nothing turns away: {guessed} pixels guessed, {known} drawn");
+        let [guessed, known] = outlined(36.0, 30.0);
+        assert!(guessed > 40 && known == guessed, "the far side turns away: {guessed} pixels guessed, {known} drawn");
+    }
+
     /// A face with a colour of its own is drawn in that colour, and takes its body's opacity:
     /// painting one face does not make the body solid again.
     #[test]
@@ -1844,6 +2056,7 @@ mod tests {
             face_colors: vec![(0, Rgb(0, 255, 0), None)],
             finish: None,
             turns: Vec::new(),
+            cones: Vec::new(),
             opacity: 0.5,
             shown: 1.0,
             closed: true,
