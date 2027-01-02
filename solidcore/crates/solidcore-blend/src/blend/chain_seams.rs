@@ -46,6 +46,7 @@
 //! | [`seam_turns_off_contacts`] | a face beyond the chain's own whose seam the ball's contacts cross, turned about its axis so the seam leaves them (solidcraft#41240) |
 //! | [`seam_turns_off_rolled_joins`] | a face of the chain whose seam splits it where the ball has rolled off the chain's faces, turned so that the pieces meet where it has not (solidcraft#41240) |
 //! | [`seam_turns_off_chain_ends`] | a cylinder the chain lies or ends on, turned so its seam is as far from the chain's ends as it goes (solidcraft#41231) |
+//! | [`seam_turns_out_of_band`] | a cylinder standing on a face beside a blend whose seam ends at the edge of the blend's band there (within the angular tolerance), turned so its seam is as far from its vertices as it goes (solidcraft#41015) |
 //! | [`turn_seams`]            | those turns made ([`turn_seam`])                           |
 //! | [`turn_seams_for_good`]   | those turns made on a body that keeps them                 |
 //! | [`seam_ends_at_a_corner`] | whether a cylinder's seam ends at a corner of the chain (solidcraft#14549) |
@@ -76,6 +77,15 @@
 //! of the chain's edges and vertices (their trim curves on the face are made again). No face is
 //! turned onto a surface another face already lies on, so [`seams_back`] finds only the turned faces.
 //!
+//! The turns of [`seam_turns_out_of_band`] wait for no failure: the blend beside a wall built from
+//! the part without it leaves the wall's foot where the band's edge crosses it, so a seam that ends
+//! there, within the kernel's angular tolerance about the wall's axis, is turned before the first
+//! step: the piece of the foot between the two is a sliver. A seam that ends anywhere else in the
+//! band stays: at a touch its end is the vertex the foot shares with the picked edge, which the
+//! plan of that blend reads the touch from, and between the touch and the band's edge it ends on
+//! the round the blend puts under the foot, a piece of the foot on either side of it, where the
+//! part builds as it is and the seam put back after a turn gave no valid solid.
+//!
 //! The gap's window reads an ellipse's (a circle's) arc from its vertices, and any other chain
 //! edge by its own interval on its curve: an edge across the start of a closed curve that is
 //! not periodic is read where it lies.
@@ -86,6 +96,7 @@
 //! Deviations: none (not a port). No recursion.
 
 use crate::blend::contact_crossings::RolledFace;
+use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::step_edge::{edge_interval, EdgeVertices};
 use crate::error::{Result, SolidError};
@@ -93,12 +104,15 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, PI};
+use crate::query::api_queries::edge_closest_point;
 use crate::surface::spline_seam::spline_seam_at;
 use crate::surface::step_seam::seam_into_widest_gap;
 use crate::surface::step_window::{has_exact_nurb, BoundaryEdge};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p3;
-use crate::topology::brep::seam_turn::{angle_about, turn_seam, turned_by, widest_gap};
+use crate::topology::brep::seam_turn::{
+    angle_about, cone_seam_in_vertex_gap, turn_seam, turned_by, widest_gap,
+};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p4 as face4;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
@@ -901,6 +915,205 @@ fn chain_seam_turns(
     Ok(turns)
 }
 
+/// (solidcraft#41015) The turns of the cylinders standing on a face beside the convex edges
+/// `picked` (their foot there concave: a hole's wall is not turned) whose seam ends on that face
+/// at the edge of the band a blend of `size` takes, where the foot leaves the face for the blend,
+/// within the kernel's angular tolerance about the cylinder's axis
+/// ([`SeamNear::at_band_edge`]): each seam to the middle of the widest gap between its cylinder's
+/// vertices ([`cone_seam_in_vertex_gap`]). For the blend
+/// beside a wall that solidcore-ops builds from the part without the wall, which puts the seams
+/// back on what it builds ([`turn_seams`], [`seams_back`]). None where one of `picked` is concave.
+///
+/// # Errors
+/// Those of the topology walks, the seam tests, the closest points and the placements.
+pub fn seam_turns_out_of_band(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    size: f64,
+) -> Result<Vec<(FaceId, TurnedSeam)>> {
+    for &e in picked {
+        if is_concave_edge(k, b, e)? {
+            return Ok(Vec::new());
+        }
+    }
+    let mut walls: Vec<FaceId> = Vec::new();
+    for near in seams_near(k, b, picked, size)? {
+        if !walls.contains(&near.wall)
+            && near.at_band_edge(size)
+            && edge::is_seam(k, b, near.seam)?
+            && is_concave_edge(k, b, near.foot)?
+        {
+            walls.push(near.wall);
+        }
+    }
+    let mut turns: Vec<(FaceId, TurnedSeam)> = Vec::new();
+    for w in walls {
+        let Some(was) = b.face(w)?.surface.clone() else {
+            continue;
+        };
+        let Some(turned) = cone_seam_in_vertex_gap(k, b, &[w], &was)? else {
+            continue;
+        };
+        // [`seams_back`] finds the turned faces by their turned surface: no other face, before
+        // or turned, may already lie on it
+        if !placement_taken(b, w, &turned, &turns)? {
+            turns.push((w, TurnedSeam { was, turned }));
+        }
+    }
+    Ok(turns)
+}
+
+/// Whether [`seam_turns_out_of_band`] may have a seam to turn, told without opening the body to
+/// change: `false` only where it has none.
+///
+/// # Errors
+/// Those of the topology walks and the closest points.
+pub fn seam_may_end_in_band(k: &Kernel, b: &Brep, picked: &[EdgeId], size: f64) -> Result<bool> {
+    Ok(seams_near(k, b, picked, size)?
+        .iter()
+        .any(|near| near.at_band_edge(size)))
+}
+
+/// Whether the seam of one of `walls`, the faces [`seam_turns_out_of_band`] has turned, ends in
+/// the band, anywhere across it: asked after the turns, it says whether one of them left its seam
+/// there, as on a post narrower than the band.
+///
+/// # Errors
+/// Those of the topology walks, the seam tests and the closest points.
+pub fn seam_ends_in_band(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    size: f64,
+    walls: &[FaceId],
+) -> Result<bool> {
+    for near in seams_near(k, b, picked, size)? {
+        if walls.contains(&near.wall)
+            && edge::is_seam(k, b, near.seam)?
+            && is_concave_edge(k, b, near.foot)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// An edge with both its sides on a cylinder, ending in a blend's band ([`seams_near`]).
+struct SeamNear {
+    /// The cylinder's face.
+    wall: FaceId,
+    /// The edge it shares with a face beside the blend, at whose end `seam` ends.
+    foot: EdgeId,
+    /// The edge with both its sides on `wall`.
+    seam: EdgeId,
+    /// How far from the nearest picked edge its end lies once turned about the cylinder's axis
+    /// by the kernel's angular tolerance, the farther of the two ways.
+    turned_off: f64,
+}
+
+impl SeamNear {
+    /// Whether the seam ends at the edge of the band of a blend of `size`, where the wall's foot
+    /// leaves the face for the blend: its end is in the band, and, turned about the wall's axis
+    /// by the kernel's angular tolerance, it is out of it. The band's edge then crosses the foot
+    /// less than that angle from the seam, which to the kernel is the seam's own ruling, and the
+    /// piece of the foot between the two is the sliver the boolean fails on (solidcraft#41015).
+    ///
+    /// Not so anywhere else in the band, at a touch or short of one: there the seam ends on the
+    /// round that the blend puts under the foot, a piece of the foot on either side of it, and the
+    /// part is built with the seam where it is. Turned and put back there, the seam is put across
+    /// the foot's edge on the round, and a post touching the picked edge, its seam 35 degrees
+    /// from the touch and 0.79 of the band from the edge, came back no valid solid.
+    fn at_band_edge(&self, size: f64) -> bool {
+        self.turned_off >= size
+    }
+}
+
+/// How far from the nearest of `picked` the point `at` lies once turned about the axis of
+/// `position` by the kernel's angular tolerance, the farther of the two ways
+/// ([`SeamNear::turned_off`]).
+///
+/// # Errors
+/// Those of the closest points.
+fn turned_off(
+    k: &Kernel,
+    b: &Brep,
+    picked: &[EdgeId],
+    position: &Axis2Placement,
+    at: Point3,
+) -> Result<f64> {
+    let axis = position.z_axis();
+    let from_axis = at - position.origin();
+    let along = axis * from_axis.dot(axis);
+    let out = from_axis - along;
+    let across = axis.cross(out);
+    let (sin, cos) = det::sin_cos(k.tolerances.ang_tol_deg.to_radians());
+    let mut farthest = 0.0_f64;
+    for side in [sin, -sin] {
+        let turned = position.origin() + along + out * cos + across * side;
+        farthest = farthest.max(distance(k, b, picked, turned)?);
+    }
+    Ok(farthest)
+}
+
+/// The edges with both their sides on a cylinder that meets a face beside `picked`, ending on that
+/// face within `size` of one of `picked`.
+///
+/// # Errors
+/// Those of the topology walks and the closest points.
+fn seams_near(k: &Kernel, b: &Brep, picked: &[EdgeId], size: f64) -> Result<Vec<SeamNear>> {
+    let mut beside: Vec<FaceId> = Vec::new();
+    for &e in picked {
+        for f in edge::faces(b, e, None)? {
+            if !beside.contains(&f) {
+                beside.push(f);
+            }
+        }
+    }
+    let near = size + vertex::corner::xsect_tol_3d_of_brep(k, b);
+    let mut out: Vec<SeamNear> = Vec::new();
+    for &f in &beside {
+        for foot in face4::edges(b, f, None, false, None)? {
+            for wall in edge::faces(b, foot, None)? {
+                let cylinder = b.face(wall)?.surface.as_ref().and_then(cylinder_placed);
+                let Some((position, _)) = cylinder.filter(|_| !beside.contains(&wall)) else {
+                    continue;
+                };
+                let (start, end) = edge::start_end_vertices(b, foot)?;
+                for v in [start, end].into_iter().flatten() {
+                    for seam in vertex::edges(b, v, None)? {
+                        if edge::faces(b, seam, None)?.as_slice() != [wall] {
+                            continue;
+                        }
+                        let at = vertex::point(b, v)?;
+                        if distance(k, b, picked, at)? <= near {
+                            out.push(SeamNear {
+                                wall,
+                                foot,
+                                seam,
+                                turned_off: turned_off(k, b, picked, &position, at)?,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// How far `p` lies from the nearest of `edges`: infinitely far from none.
+///
+/// # Errors
+/// Those of the closest points.
+fn distance(k: &Kernel, b: &Brep, edges: &[EdgeId], p: Point3) -> Result<f64> {
+    let mut least = f64::INFINITY;
+    for &e in edges {
+        least = least.min(edge_closest_point(k, b, e, p)?.closest.distance);
+    }
+    Ok(least)
+}
+
 /// The tolerance the gap's window measures the chain's edges `on` with (the largest of the
 /// body's and theirs), or `None` where one of them has no curve with an exact NURB, which the
 /// window reads each edge by ([`has_exact_nurb`]): that face is not turned.
@@ -977,36 +1190,51 @@ pub fn turn_seams_for_good(
 
 /// The seams `turned` put back once the blend has built: every face of `b` on a turned
 /// cylinder (the same placement and radius, to the bit: the face the turn was made on, or a
-/// piece of it) is given the surface it had ([`turn_seam`]), so the seam's ruling is the
-/// input's and the edges the turned seam split are whole again. A turn of another surface is
-/// left as it is.
+/// piece of it) is given the surface it has now turned back by the turn it took
+/// ([`turn_seam`]), so the seam's ruling is the input's and the edges the turned seam split are
+/// whole again. A turn of another surface is left as it is.
 ///
-/// The surface goes back facing the way the face faces now (solidcraft#40888): the blend's
-/// stitch reverses the face of a bore, whose surface then has U and V exchanged against the one
-/// kept from before the blend. Given that one as it was, the face would be read inside out, and
-/// its seam be made across the hole the blend opened in it, not on the face either side of it.
+/// The surface that goes back is the face's own, as the blend left it, under the rigid motion
+/// that takes the turned placement onto the one before the turn
+/// ([`Axis2Placement::from_to`]): the same point set, the seam on the input's ruling, and
+/// everything else the blend's. Two things the blend changes are kept that way.
+///
+/// - Its extent along the axis. A round under the foot of a post that touches the picked rim
+///   takes the post's wall down past the plane its foot stood on, and the blend extends the
+///   wall's cylinder that far. The surface kept from before the blend ends at the foot: on it
+///   the seam's ruling stops short of the wall's new lower edge, in the middle of the face,
+///   and is tied to the nearest vertex instead of to the point where it crosses that edge,
+///   and the lower edge's curve on the surface is cut off at the surface's end. A post of
+///   radius 42.516 whose wall a round of 10 took 10 down, its seam 0.0627 round the post from
+///   the vertex where the foot leaves the face, came back with the seam's end on that vertex
+///   and the wall's lower edge 11.43 off its surface: no valid solid.
+/// - The way it faces (solidcraft#40888): the blend's stitch reverses the face of a bore, whose
+///   surface then has U and V exchanged against the one kept from before the blend. Given
+///   that one as it was, the face would be read inside out, and its seam be made across the
+///   hole the blend opened in it, not on the face either side of it.
 ///
 /// # Errors
-/// Those of the face walk, of reversing the surface and of [`turn_seam`].
+/// Those of the face walk, of moving the surface and of [`turn_seam`].
 pub fn seams_back(k: &mut Kernel, b: &mut Brep, turned: &[TurnedSeam]) -> Result<()> {
     for t in turned {
-        let Some(placed) = cylinder_placed(&t.turned) else {
+        let (Some(placed), Some((before, _))) =
+            (cylinder_placed(&t.turned), cylinder_placed(&t.was))
+        else {
             continue;
         };
+        let back = Axis2Placement::from_to(&placed.0, &before);
         let mut on = Vec::new();
         for &f in b.face_list() {
             let Some(now) = b.face(f)?.surface.as_ref() else {
                 continue;
             };
             if cylinder_placed(now) == Some(placed) {
-                on.push((f, uv_exchanged(now) != uv_exchanged(&t.turned)));
+                let mut was = now.clone();
+                was.transform(k, &back, None)?;
+                on.push((f, was));
             }
         }
-        for (f, reversed) in on {
-            let mut was = t.was.clone();
-            if reversed {
-                was.swap_uv(k)?;
-            }
+        for (f, was) in on {
             turn_seam(k, b, f, was)?;
         }
     }

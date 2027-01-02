@@ -114,6 +114,19 @@
 //! off the chain too, but only for a blend refused with the seam left where it is
 //! ([`with_band_seams`]).
 //!
+//! **A seam at a corner of the chain.** A cylinder's seam can end just where the chain runs on
+//! smoothly from one edge into another, the face across changing there ([`seam_at_corner`],
+//! solidcraft#41015): the foot of a post beside a rounded rim runs on from the flat onto the
+//! round, and the post turned so that its seam stands on that point adds an edge to a corner
+//! that has three without it. The foot's round got one contact of its section from the corner
+//! and the other from the ball there, and no face closed. No piece is cut off, so none is
+//! joined: the seam is only moved away, as above, and only for a blend refused with it left
+//! ([`with_band_seams`]) whose chain has no seam inside its band. Another part may touch the
+//! cylinder along that seam's ruling and share the seam's edge there (the lower end of a mug's
+//! ear, solidcraft#14549, whose upper end's tips are such a corner): with the seam moved away
+//! for good, that edge is a loop of the cylinder's face that bounds nothing, and is taken off
+//! the face as [`crate::blend::chain_seams::turn_seams_for_good`] takes it off.
+//!
 //! The Roll-over's second pass does the same for its cylinders
 //! ([`crate::blend::blend_corner::rollover::chain_off_seams`], #19505). The seam is not put back
 //! after the blend: put back, it would split the blend's rail on the face at the old seam's
@@ -214,6 +227,7 @@ use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3, BIG_DOUBLE};
 use crate::query::api_queries::{edge_plane_crossings, PlaneCrossing};
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::brep::p3;
 use crate::topology::brep::seam_turn::{
     angle_about, cone_seam_in_vertex_gap, join_across_seam, join_split_ends, seam_split,
     sphere_placed, sphere_seam_split, swept_ruling_split, turn_seam, turned_by,
@@ -274,6 +288,7 @@ pub fn chain_off_short_seam_pieces(
 ) -> Result<Option<Vec<(usize, EdgeId)>>> {
     let Pieces {
         faces,
+        corners,
         splits,
         run_on,
         through,
@@ -358,6 +373,7 @@ pub fn chain_off_short_seam_pieces(
         }
     }
     for f in faces {
+        let at_corner = corners.contains(&f);
         let f = joined_into(&joined, f);
         let Some(surface) = b.face(f)?.surface.clone() else {
             continue;
@@ -392,6 +408,13 @@ pub fn chain_off_short_seam_pieces(
         };
         turn_seam(k, b, f, turned)?;
         moved = true;
+        // the whole seam left its ruling for good: an edge another part shared with it there
+        // now bounds nothing on this face (module docs, "A seam at a corner of the chain")
+        if at_corner {
+            p3::edit_brep(k, b, |k, b, scope| {
+                p3::remove_slit_loops_where_solids_touch(k, b, scope.env).map(|_| ())
+            })?;
+        }
     }
     for (f, placed) in poles {
         turn_seam(k, b, joined_into(&joined, f), placed)?;
@@ -658,8 +681,10 @@ pub fn short_seam_piece_faces(
 #[derive(Default)]
 struct Pieces {
     /// Each face whose seam edge (both its sides on the face) cuts off a short piece, or whose
-    /// seam touches the chain ([`seam_touch`]).
+    /// seam touches the chain ([`seam_touch`]) or stands on a corner of it ([`seam_at_corner`]).
     faces: Vec<FaceId>,
+    /// Those of `faces` taken for a seam that stands on a corner of the chain.
+    corners: Vec<FaceId>,
     /// Each seam split ([`seam_split`]) whose edge cuts off a short piece.
     splits: Vec<SeamSplit>,
     /// Each next piece past a touching seam that is not picked, one the session runs a picked
@@ -740,6 +765,10 @@ fn pieces(
     // at different sizes or along different sides, or a touch's next piece neither picked nor
     // run on into
     let mut apart: Vec<FaceId> = Vec::new();
+    // the faces whose seam stands on a corner of the chain ([`seam_at_corner`]), taken only where
+    // no seam inside the band is: a chain with both is built as with that one alone
+    let mut at_corners: Vec<FaceId> = Vec::new();
+    let mut band_taken = false;
     for (i, &e) in edges.iter().enumerate() {
         let Some(&eu) = edge::edgeuses(b, e, None, None)?.first() else {
             continue;
@@ -784,6 +813,20 @@ fn pieces(
                         && !out.splits.iter().any(|s| s.edge == split.edge)
                     {
                         out.splits.push(split);
+                    }
+                }
+            }
+            // a seam standing on a corner of the chain, for a blend refused with it left
+            if band_seams_asked() {
+                // a check that fails says no, as a band's does: this is asked of every blend, those
+                // that build too
+                let stands = match seam_at_corner(k, b, e, at, edges, tol_deg) {
+                    Err(c) if c.is_cancelled() => return Err(c),
+                    stands => stands.unwrap_or(None),
+                };
+                if let Some(f) = stands {
+                    if taken_where_refused() && !at_corners.contains(&f) {
+                        at_corners.push(f);
                     }
                 }
             }
@@ -939,8 +982,8 @@ fn pieces(
                     || (length == PieceLength::AnyConcave
                         && is_concave_edge(k, b, e)?
                         && is_concave_edge(k, b, n)?)
-                    || (along.is_empty()
-                        && seam_in_band_taken(
+                    || (along.is_empty() && {
+                        let taken = seam_in_band_taken(
                             k,
                             b,
                             [e, n],
@@ -948,7 +991,10 @@ fn pieces(
                             split.as_ref(),
                             &seam_faces,
                             reach,
-                        )?)
+                        )?;
+                        band_taken |= taken;
+                        taken
+                    })
                     || within_seam_end_reach(k, b, [e, n], at, edges, reach)?
             };
             if !short {
@@ -978,6 +1024,14 @@ fn pieces(
             // the one it leaves with the chain
             if !edges.contains(&n) && !out.run_on.contains(&n) {
                 out.run_on.push(n);
+            }
+        }
+    }
+    if !band_taken {
+        for f in at_corners {
+            if !out.faces.contains(&f) {
+                out.faces.push(f);
+                out.corners.push(f);
             }
         }
     }
@@ -1174,14 +1228,69 @@ fn seam_in_band_taken(
     if !inside {
         return Ok(false);
     }
-    Ok(match second_tries().band {
+    Ok(taken_where_refused())
+}
+
+/// Whether a seam that a blend may be refused for is taken off its chain now
+/// ([`with_band_seams`]' second try); in the first it is noted.
+fn taken_where_refused() -> bool {
+    match second_tries().band {
         BandSeams::Taken => true,
         BandSeams::Watching(_) => {
             set_band(BandSeams::Watching(true));
             false
         }
         BandSeams::Off => false,
-    })
+    }
+}
+
+/// The closed cylinder face of the chain's edge `e` whose own seam ends at `e`'s end `at`, where
+/// the chain `edges` runs on along that face into another edge, G1 with `e` within
+/// `ang_tol_deg`, and the face across changes (module docs, "A seam at a corner of the chain");
+/// `None` where there is none. Two pieces of one edge there have the same face across, and are
+/// [`side_edgeuse_across_seam_vertex`]'s.
+///
+/// # Errors
+/// Those of the topology walks, the seam test and an evaluation's cancellation.
+fn seam_at_corner(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    at: VertexId,
+    edges: &[EdgeId],
+    ang_tol_deg: f64,
+) -> Result<Option<FaceId>> {
+    let on_e = edge::faces(b, e, None)?;
+    let here = vertex::edges(b, at, None)?;
+    let along = det::cos(ang_tol_deg.to_radians());
+    for &f in &on_e {
+        if !b.face(f)?.surface.as_ref().is_some_and(is_cylinder) {
+            continue;
+        }
+        let mut seam = false;
+        for &x in &here {
+            seam |= edge::faces(b, x, None)?.as_slice() == [f] && edge::is_seam(k, b, x)?;
+        }
+        if !seam {
+            continue;
+        }
+        let Some(back) = leaving(k, b, e, at)? else {
+            continue;
+        };
+        for &n in &here {
+            if n == e || !edges.contains(&n) {
+                continue;
+            }
+            let on_n = edge::faces(b, n, None)?;
+            if !on_n.contains(&f) || on_n.iter().all(|g| on_e.contains(g)) {
+                continue;
+            }
+            if leaving(k, b, n, at)?.is_some_and(|on| back.dot(on) <= -along) {
+                return Ok(Some(f));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Exact closed-form check whether a straight cylinder seam edge (or cylinder [`SeamSplit`] edge)
@@ -2159,7 +2268,8 @@ pub fn with_poles_off<T>(f: impl FnOnce() -> T) -> T {
     poles_at(BallPoles::Off, f).0
 }
 
-/// What a chain is asked of a seam that lies inside its blend's band ([`seam_inside_band`]).
+/// What a chain is asked of a seam that lies inside its blend's band ([`seam_inside_band`]) or
+/// stands on a corner of the chain ([`seam_at_corner`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BandSeams {
     /// Outside [`with_band_seams`]: left where it is.
@@ -2210,8 +2320,9 @@ pub fn band_seams_asked() -> bool {
 }
 
 /// `f`, with the seams that lie inside the band of the chains it blends on this thread
-/// ([`seam_inside_band`], solidcraft#34107) taken off the chain where `take`, else left where they
-/// are; and whether one was left so.
+/// ([`seam_inside_band`], solidcraft#34107) or stand on a corner of them ([`seam_at_corner`],
+/// solidcraft#41015) taken off the chain where `take`, else left where they are; and whether one
+/// was left so.
 ///
 /// That a contact line passes such a seam by does not say that the Join at it fails: the contact
 /// may have rolled on past the seam's far end, onto the round over a pocket's rim. The pieces on
