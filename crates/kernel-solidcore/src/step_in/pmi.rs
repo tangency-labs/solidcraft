@@ -627,6 +627,7 @@ fn is_tolerance(e: &Entity) -> bool {
     e.records.iter().any(|r| {
         tolerance_kind(&r.name).is_some()
             || r.name.starts_with("GEOMETRIC_TOLERANCE_WITH_")
+            || r.name == "GROUP_GEOMETRIC_TOLERANCE_WITH_DATUM_SYSTEM_REFERENCE"
             || matches!(r.name.as_str(), "GEOMETRIC_TOLERANCE" | "MODIFIED_GEOMETRIC_TOLERANCE" | "UNEQUALLY_DISPOSED_GEOMETRIC_TOLERANCE")
     })
 }
@@ -716,6 +717,8 @@ fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
 struct About<'a> {
     /// The names of its zones' forms, each cut by [`form_start`].
     forms: BTreeSet<&'a str>,
+    /// Zone ids keep separate sets of frames apart even when their forms are alike.
+    shared: BTreeSet<u64>,
     /// What of it SolidCraft has no place for, in plain words.
     lost: BTreeSet<&'static str>,
 }
@@ -728,7 +731,7 @@ fn about_tolerances(ex: &Exchange) -> BTreeMap<u64, About<'_>> {
     let mut defined: BTreeMap<u64, BTreeSet<&'static str>> = BTreeMap::new();
     for (id, e) in &ex.entities {
         if let Some(p) = e.record("GEOMETRIC_TOLERANCE_RELATIONSHIP") {
-            let composite = p.first().and_then(Param::as_str) == Some("composite");
+            let composite = matches!(p.first().and_then(Param::as_str), Some("composite" | "composite tolerance"));
             let why = if composite { "a frame of several rows" } else { "a link to another tolerance" };
             for tolerance in p.iter().filter_map(Param::as_ref_id) {
                 about.entry(tolerance).or_default().lost.insert(why);
@@ -741,7 +744,9 @@ fn about_tolerances(ex: &Exchange) -> BTreeMap<u64, About<'_>> {
                 defined.entry(zone).or_default().insert(why);
             }
         } else {
-            let directed = ["DIRECTED_TOLERANCE_ZONE", "ORIENTED_TOLERANCE_ZONE", "TOLERANCE_ZONE_WITH_DATUM"].iter().any(|k| e.has(k));
+            let directed = ["DIRECTED_TOLERANCE_ZONE", "DIRECTION_FEATURE_TOLERANCE_ZONE", "ORIENTED_TOLERANCE_ZONE", "TOLERANCE_ZONE_WITH_DATUM"]
+                .iter()
+                .any(|k| e.has(k));
             if directed || e.has("TOLERANCE_ZONE") {
                 // Its own attributes, after the four every shape aspect has.
                 let own = if e.is_complex() { e.record("TOLERANCE_ZONE") } else { e.params().get(4..) };
@@ -749,19 +754,68 @@ fn about_tolerances(ex: &Exchange) -> BTreeMap<u64, About<'_>> {
             }
         }
     }
+    // AP242 tolerance_zone_target also admits dimensions and datum references. Classify
+    // each referenced entity once, even if many zones name the same complex record.
+    let mut kinds = BTreeMap::new();
     for (zone, own, directed) in zones {
         let form = own.get(1).and_then(Param::as_ref_id).and_then(|f| ex.get(f)).and_then(|f| f.params().first()).and_then(Param::as_str);
         let form = form_start(form.unwrap_or("missing"));
-        for tolerance in own.first().and_then(Param::as_list).unwrap_or(&[]).iter().filter_map(Param::as_ref_id) {
+        let Some(targets) = own.first() else { continue };
+        let mut incomplete = targets.as_list().is_none();
+        let mut members = BTreeSet::new();
+        for target in targets.as_list().unwrap_or(std::slice::from_ref(targets)) {
+            let Some((id, entity)) = target.as_ref_id().and_then(|id| Some((id, ex.get(id)?))) else {
+                incomplete = true;
+                continue;
+            };
+            match kinds.entry(id).or_insert_with(|| zone_target(entity)) {
+                ZoneTarget::Geometric => {
+                    members.insert(id);
+                }
+                ZoneTarget::Other => {}
+                ZoneTarget::Unknown => incomplete = true,
+            }
+        }
+        let shared = members.len() > 1;
+        for tolerance in members {
             let about = about.entry(tolerance).or_default();
             about.forms.insert(form);
             about.lost.extend(defined.get(&zone).into_iter().flatten());
+            if shared {
+                about.shared.insert(zone);
+            }
+            if incomplete {
+                about.lost.insert("a zone with an unresolved member");
+            }
             if directed {
                 about.lost.insert("a zone with a direction");
             }
         }
     }
     about
+}
+
+enum ZoneTarget {
+    Geometric,
+    Other,
+    Unknown,
+}
+
+fn zone_target(e: &Entity) -> ZoneTarget {
+    if is_tolerance(e) {
+        ZoneTarget::Geometric
+    } else if is_dimension(e)
+        || e.records.iter().any(|r| {
+            matches!(
+                r.name.as_str(),
+                "EXTERNALLY_DEFINED_DIMENSION_DEFINITION" | "GENERAL_DATUM_REFERENCE" | "DATUM_REFERENCE_COMPARTMENT" | "DATUM_REFERENCE_ELEMENT"
+            )
+        })
+    {
+        ZoneTarget::Other
+    } else {
+        ZoneTarget::Unknown
+    }
 }
 
 fn zone_definition(entity: &str) -> Option<&'static str> {
@@ -1062,7 +1116,14 @@ fn dimension(ex: &Exchange, id: u64, e: &Entity, aspects: &Aspects, datum: Optio
 
 /// A geometric tolerance, and the `DATUM` each of its datums is.
 fn tolerance(ex: &Exchange, e: &Entity, about: Option<&About>, aspects: &Aspects) -> std::result::Result<(PmiTolerance, Vec<u64>), String> {
-    let kind = e.records.iter().find_map(|r| tolerance_kind(&r.name)).ok_or("its characteristic is not one this reader knows")?;
+    let shared = about.into_iter().flat_map(|a| &a.shared).map(|id| format!("zone #{id} shared with another tolerance"));
+    let Some(kind) = e.records.iter().find_map(|r| tolerance_kind(&r.name)) else {
+        let mut why = "its characteristic is not one this reader knows".to_owned();
+        for zone in shared {
+            why.push_str(&format!(" ({zone})"));
+        }
+        return Err(why);
+    };
     let gt = e.record("GEOMETRIC_TOLERANCE").unwrap_or(e.params());
     // What it asks for beyond a characteristic, a value, a zone's shape, Ⓜ or Ⓛ and datums: a
     // tolerance without that would be another requirement.
@@ -1087,6 +1148,7 @@ fn tolerance(ex: &Exchange, e: &Entity, about: Option<&About>, aspects: &Aspects
     let mut zone = None;
     if let Some(about) = about {
         lost.extend(about.lost.iter().map(|w| (*w).to_owned()));
+        lost.extend(shared);
         for form in &about.forms {
             match zone_of(form) {
                 Some(z) if zone.is_none_or(|had| had == z) => zone = Some(z),

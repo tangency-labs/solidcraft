@@ -687,6 +687,217 @@ fn a_zone_reads_as_the_zone_its_form_stands_for() {
     }
 }
 
+/// P1 and P3 name the same face. P2 is a complex instance on another face.
+fn position_zones(zones: &str) -> (Vec<PmiTolerance>, Vec<String>) {
+    let text = format!(
+        "ISO-10303-21;DATA;
+#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#2=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.04),#1);
+#3=TOLERANCE_ZONE_FORM('within a cylinder');
+#4=DATUM_REFERENCE_COMPARTMENT('',$,#90,.F.,#5,$);
+#5=DATUM('',$,#90,.F.,'A');
+#6=DIMENSIONAL_SIZE(#21,'diameter');
+#7=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#6,#8);
+#8=SHAPE_DIMENSION_REPRESENTATION('',(#9),#91);
+#9=(LENGTH_MEASURE_WITH_UNIT()MEASURE_REPRESENTATION_ITEM()MEASURE_WITH_UNIT(LENGTH_MEASURE(5.),#1)REPRESENTATION_ITEM('nominal value'));
+#11=ADVANCED_FACE();
+#12=ADVANCED_FACE();
+#21=SHAPE_ASPECT('','',#90,.T.);
+#22=SHAPE_ASPECT('','',#90,.T.);
+#23=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#21,#91,#11);
+#24=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#22,#91,#12);
+{zones}
+#30=TOLERANCE_ZONE('','',#90,.F.,(#33),#3);
+#31=POSITION_TOLERANCE('P1','',#2,#21);
+#32=(GEOMETRIC_TOLERANCE('P2','',#2,#22)POSITION_TOLERANCE());
+#33=POSITION_TOLERANCE('P3','',#2,#21);
+ENDSEC;END-ISO-10303-21;"
+    );
+    let (pmi, _, not_read) = read_ids(&p21::parse(&text).unwrap());
+    assert_eq!(pmi.dimensions.len(), 1);
+    (pmi.tolerances, not_read)
+}
+
+/// Two position tolerances can use the same zone form without sharing a zone. Read the
+/// entity ids before matching faces to bodies so the case needs no geometry from a sample file.
+#[test]
+fn a_shared_zone_is_reported_only_for_the_tolerances_that_define_it() {
+    let (separate, notes) = position_zones("#40=TOLERANCE_ZONE('','',#90,.F.,(#31),#3);#41=TOLERANCE_ZONE('','',#90,.F.,(#32),#3);");
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(separate.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["P1", "P2", "P3"]);
+    assert!(separate.iter().all(|t| t.zone == PmiZone::Diameter));
+
+    for zone in [
+        "#40=TOLERANCE_ZONE('','',#90,.F.,(#31,#32),#3);",
+        "#40=(SHAPE_ASPECT('','',#90,.F.)TOLERANCE_ZONE((#32,#31),#3));",
+        "#40=TOLERANCE_ZONE('','',#90,.F.,(#31,#4,#32),#3);",
+    ] {
+        let (kept, notes) = position_zones(zone);
+        assert_eq!(kept, &separate[2..]);
+        let why = "SolidCraft can't keep this condition yet: zone #40 shared with another tolerance";
+        assert_eq!(notes, [format!("tolerance `P1` (#31): {why}"), format!("tolerance `P2` (#32): {why}")]);
+    }
+
+    // A repeated id, a datum reference and a size do not add a second geometric tolerance.
+    for targets in ["#31,#31", "#4,#31", "#31,#6"] {
+        let (kept, notes) = position_zones(&format!("#40=TOLERANCE_ZONE('','',#90,.F.,({targets}),#3);#41=TOLERANCE_ZONE('','',#90,.F.,(#32),#3);"));
+        assert!(notes.is_empty(), "{targets}: {notes:?}");
+        assert_eq!(kept, separate);
+    }
+}
+
+/// Four pad flatness controls and an independent one on the same face as B. The first
+/// pad can have two faces. Only the membership is read here.
+fn pad_zones(first: &str, zones: &str) -> (Vec<PmiTolerance>, Vec<String>) {
+    let text = format!(
+        "ISO-10303-21;DATA;
+#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#2=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.04),#1);
+#3=TOLERANCE_ZONE_FORM('between two equidistant surfaces');
+#11=ADVANCED_FACE();#12=ADVANCED_FACE();#13=ADVANCED_FACE();#14=ADVANCED_FACE();#15=ADVANCED_FACE();
+#21=SHAPE_ASPECT('','',#90,.T.);#22=SHAPE_ASPECT('','',#90,.T.);
+#23=SHAPE_ASPECT('','',#90,.T.);#24=SHAPE_ASPECT('','',#90,.T.);
+#25=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#21,#91,{first});
+#26=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#22,#91,#12);
+#27=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#23,#91,#13);
+#28=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#24,#91,#14);
+#34=FLATNESS_TOLERANCE('D','',#2,#24);
+#33=FLATNESS_TOLERANCE('C','',#2,#23);
+{zones}
+#32=(FLATNESS_TOLERANCE()GEOMETRIC_TOLERANCE('B','',#2,#22));
+#31=FLATNESS_TOLERANCE('A','',#2,#21);
+#35=FLATNESS_TOLERANCE('other','',#2,#22);
+#45=TOLERANCE_ZONE('','',#90,.F.,(#35),#3);
+ENDSEC;END-ISO-10303-21;"
+    );
+    let (pmi, ids, notes) = read_ids(&p21::parse(&text).unwrap());
+    assert_eq!(ids.tolerances.len(), pmi.tolerances.len());
+    (pmi.tolerances, notes)
+}
+
+#[test]
+fn four_pads_keep_their_zone_when_reordered_or_split() {
+    let separate: String = (1..=4).map(|i| format!("#4{i}=TOLERANCE_ZONE('','',#90,.F.,(#3{i}),#3);")).collect();
+    let (all, notes) = pad_zones("#11", &separate);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(all.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["A", "B", "C", "D", "other"]);
+    for (t, face) in all.iter().zip([11, 12, 13, 14, 12]) {
+        assert_eq!(t.items, [PmiItem::Face(PmiFace { body: 0, face })]);
+        assert_eq!(t.zone, PmiZone::Width);
+    }
+    let (split, notes) = pad_zones("(#11,#15)", &separate);
+    assert_eq!(split, &all[1..]);
+    assert_eq!(notes, ["tolerance `A` (#31): it is on 2 faces, and SolidCraft can't keep more than one yet"]);
+
+    let listed = |zones: [u64; 4]| {
+        ["A", "B", "C", "D"]
+            .into_iter()
+            .zip(zones)
+            .enumerate()
+            .map(|(i, (name, zone))| {
+                format!("tolerance `{name}` (#{}): SolidCraft can't keep this condition yet: zone #{zone} shared with another tolerance", 31 + i)
+            })
+            .collect::<Vec<_>>()
+    };
+    for first in ["#11", "(#15,#11)", "(#11,#15)"] {
+        for zone in [
+            "#40=TOLERANCE_ZONE('','',#90,.F.,(#31,#32,#33,#34),#3);",
+            "#40=(SHAPE_ASPECT('','',#90,.F.)TOLERANCE_ZONE((#34,#33,#32,#31),#3));",
+            "#40=TOLERANCE_ZONE('','',#90,.F.,(#32,#32,#34,#31,#33),#3);",
+        ] {
+            let (kept, notes) = pad_zones(first, zone);
+            assert_eq!(kept, &all[4..]);
+            assert_eq!(notes, listed([40; 4]));
+        }
+    }
+    let pairs = "#40=TOLERANCE_ZONE('','',#90,.F.,(#31,#33),#3);#41=TOLERANCE_ZONE('','',#90,.F.,(#34,#32),#3);";
+    let (kept, notes) = pad_zones("#11", pairs);
+    assert_eq!(kept, &all[4..]);
+    assert_eq!(notes, listed([40, 41, 40, 41]));
+}
+
+#[test]
+fn a_broken_zone_member_does_not_leave_an_independent_tolerance() {
+    for members in ["(#31,#999)", "($,#31)", "(#31,#11)", "#31"] {
+        let (kept, notes) = pad_zones("#11", &format!("#40=TOLERANCE_ZONE('','',#90,.F.,{members},#3);"));
+        assert_eq!(kept.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["B", "C", "D", "other"], "{members}");
+        assert_eq!(notes, ["tolerance `A` (#31): SolidCraft can't keep this condition yet: a zone with an unresolved member"]);
+    }
+}
+
+#[test]
+fn a_direction_or_an_unsupported_tolerance_does_not_hide_a_shared_zone() {
+    let (kept, notes) = pad_zones("#11", "#40=DIRECTION_FEATURE_TOLERANCE_ZONE('','',#90,.F.,(#31,#32),#3,#50,.PARALLEL.,$);");
+    assert_eq!(kept.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["C", "D", "other"]);
+    let why = "SolidCraft can't keep these conditions yet: a zone with a direction, zone #40 shared with another tolerance";
+    assert_eq!(notes, [format!("tolerance `A` (#31): {why}"), format!("tolerance `B` (#32): {why}")]);
+
+    let (kept, notes) = pad_zones(
+        "#11",
+        "#40=TOLERANCE_ZONE('','',#90,.F.,(#31,#39),#3);
+#39=GROUP_GEOMETRIC_TOLERANCE_WITH_DATUM_SYSTEM_REFERENCE('G','',#2,#50,(#51));",
+    );
+    assert_eq!(kept.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["B", "C", "D", "other"]);
+    assert_eq!(
+        notes,
+        [
+            "tolerance `A` (#31): SolidCraft can't keep this condition yet: zone #40 shared with another tolerance",
+            "tolerance `G` (#39): its characteristic is not one this reader knows (zone #40 shared with another tolerance)",
+        ]
+    );
+}
+
+/// A link between rows is not evidence that they share a TOLERANCE_ZONE.
+#[test]
+fn linked_rows_and_shared_zones_are_reported_separately() {
+    for name in ["composite", "composite tolerance"] {
+        let zones = format!(
+            "#40=TOLERANCE_ZONE('','',#90,.F.,(#31,#32),#3);
+#41=GEOMETRIC_TOLERANCE_RELATIONSHIP('{name}','',#31,#33);"
+        );
+        let (kept, notes) = position_zones(&zones);
+        assert!(kept.is_empty());
+        assert_eq!(
+            notes,
+            [
+                "tolerance `P1` (#31): SolidCraft can't keep these conditions yet: a frame of several rows, zone #40 shared with another tolerance",
+                "tolerance `P2` (#32): SolidCraft can't keep this condition yet: zone #40 shared with another tolerance",
+                "tolerance `P3` (#33): SolidCraft can't keep this condition yet: a frame of several rows",
+            ]
+        );
+    }
+}
+
+/// A bad third link cannot undo either known link or merge two overlapping zones.
+#[test]
+fn overlapping_zones_keep_their_ids_even_with_a_missing_member() {
+    let (kept, notes) = position_zones(
+        "#42=TOLERANCE_ZONE('','',#90,.F.,(#32,#33),#3);
+#40=TOLERANCE_ZONE('','',#90,.F.,(#31,#999,#32),#3);",
+    );
+    assert!(kept.is_empty());
+    let shared = |id| format!("zone #{id} shared with another tolerance");
+    let missing = "SolidCraft can't keep these conditions yet: a zone with an unresolved member";
+    assert_eq!(
+        notes,
+        [
+            format!("tolerance `P1` (#31): {missing}, {}", shared(40)),
+            format!("tolerance `P2` (#32): {missing}, {}, {}", shared(40), shared(42)),
+            format!("tolerance `P3` (#33): SolidCraft can't keep this condition yet: {}", shared(42)),
+        ]
+    );
+}
+
+/// Read the block's bodies too. Losing F3 must not move its two datum ids onto F4.
+#[test]
+fn a_shared_zone_on_import_keeps_other_frames_and_their_datums() {
+    let read = edited(&[("(#238),#239", "(#300,#238),#239"), (END, &format!("#300=POSITION_TOLERANCE('P','',#234,#226);\n{END}"))]);
+    assert_eq!(tolerance_names(&read), ["F1", "F2", "F4"]);
+    assert_eq!(read.datum_ids.tolerances, [vec![], vec![216], vec![216]]);
+    let why = "SolidCraft can't keep this condition yet: zone #240 shared with another tolerance";
+    assert_eq!(read.not_read, [format!("tolerance `F3` (#238): {why}"), format!("tolerance `P` (#300): {why}")]);
+}
+
 /// #38934: Ⓜ and Ⓛ still read, in a list or alone as the CAx-IF practice's examples have them.
 #[test]
 fn the_material_modifiers_read_with_and_without_their_list() {
