@@ -2872,6 +2872,32 @@ mod tests {
         assert!(rigid_predecessor(&made(feature, Some(missing))).is_none(), "an edge with no source is not a rigid move");
     }
 
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_lost_blend_edge_prepares_each_cold_solid_name_cell_once() {
+        let doc = crate::Document::new("Missing edge");
+        let lost = "Gone:face:1|Gone:face:4";
+        let feature: Feature = serde_json::from_value(serde_json::json!({
+            "id": 20, "name": "Round", "type": "fillet", "radius": "1",
+            "edges": [[0., 0., 0.5]], "edge_names": [lost]
+        }))
+        .unwrap();
+        let mut st = lookup_bodies();
+        let ready = names(&st.bodies[0]);
+        let cold = st.bodies.len() - 1;
+        st.bodies.push(st.bodies[1].clone());
+        let mesh = solidcraft_kernel::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], &[[0, 1, 2], [0, 1, 3], [1, 2, 3], [0, 2, 3]]).unwrap();
+        st.bodies.push(ModelBody::new("Mesh".into(), mesh, 18));
+        take_warm_jobs();
+        for expected in [cold, 0] {
+            let error = crate::lost_blend_picks(&doc, &st, &feature).unwrap_err();
+            assert!(matches!(error, crate::DocError::Reselect { reference, .. } if reference == lost));
+            assert_eq!(take_warm_jobs(), expected);
+            assert!(Arc::ptr_eq(&ready, &names(&st.bodies[0])));
+            assert!(st.bodies.last().unwrap().names.cached_names().is_none());
+        }
+    }
+
     #[test]
     fn cached_face_lookups_schedule_no_name_warmup() {
         let st = lookup_bodies();

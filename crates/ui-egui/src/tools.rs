@@ -129,6 +129,7 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "adds up the lengths a program gives it and changes nothing",
         })
     },
+    crate::dialogs_check_body::registration,
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "motion.motor_check",

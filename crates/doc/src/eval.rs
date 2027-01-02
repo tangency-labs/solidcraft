@@ -4954,19 +4954,19 @@ impl<V: Clone> Store<V> {
         let ms = cost_ms(ms);
         self.remove(key);
         let worth = self.worth(ms, bytes);
-        // The copies of a pattern share their definition's unit: the value holds it once.
-        let mut seen = Addresses::default();
-        let units = display
-            .iter()
-            .filter(|unit| seen.insert(unit.id()))
-            .map(|unit| {
-                let id = unit.id();
-                let held = self.units.entry(id).or_insert_with(|| HeldUnit::new(unit));
-                held.holders.push(key);
-                self.dirty.insert(id);
-                id
-            })
-            .collect();
+        // Removing the old value released all its holds. Only this key is appended during
+        // the loop, so even nonconsecutive copies of a pattern hold their shared unit once.
+        let mut units = Vec::new();
+        for unit in display {
+            let id = unit.id();
+            let held = self.units.entry(id).or_insert_with(|| HeldUnit::new(unit));
+            if held.holders.last() == Some(&key) {
+                continue;
+            }
+            held.holders.push(key);
+            self.dirty.insert(id);
+            units.push(id);
+        }
         self.map.insert(key, Stored { value, bytes, ms, worth, units, display_bytes: 0 });
         self.bytes = self.bytes.saturating_add(bytes);
         self.by_worth.insert((worth.to_bits(), key));
@@ -6678,6 +6678,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Those cut by a flared hole in a bend were cut by a plain one as wide as its wide end,
         // which is refused now (#37943): they rebuild once too.
         "sheet-unfolded-flare-in-bend-37943".hash(&mut h);
+        // Saved sheets with a hole cut while unfolded that touched a bend line, or ran over it by a
+        // hair, had a speck cut in the bend or a nick in the hole: they rebuild once too.
+        "sheet-unfolded-cut-touching-a-bend".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Mirror { .. }) {
         // Saved mirrors predating a mirrored body keeping its edges' curves on each face and the
@@ -24163,12 +24166,22 @@ fn named_body(st: &ModelState, name: &str, p: Vec3, names: &[&str]) -> Option<us
     // Names start with the feature that made the face: only bodies with such a face can hold it.
     let bare = crate::naming::legacy_name(name).unwrap_or(name);
     let token = bare.find(':').map(|k| &bare[..=k]);
+    let mut prepared = false;
     let mut hits: Vec<(usize, bool)> = Vec::new();
     for (i, b) in st.bodies.iter().enumerate() {
         // A face merged into another keeps its name as an alias (#37119). A face may also
         // answer to a synonym, including its old body-number name past the depth limit.
-        let held = |t: &str| {
-            let names = crate::naming::names(b);
+        let mut held = |t: &str| {
+            let names = b.names.cached_names().unwrap_or_else(|| {
+                // A token checks every solid, even after a hit, to distinguish copies.
+                // Only on the first cold cell, prepare the rest as face lookup does.
+                if !prepared {
+                    prepared = true;
+                    let mut seen = std::collections::HashSet::new();
+                    crate::naming::warm_names(st.bodies.iter().skip(i).filter(|b| !b.body.is_mesh() && seen.insert(b.names.id())));
+                }
+                crate::naming::names(b)
+            });
             names.faces.iter().chain(names.info.iter().flat_map(|i| i.aliases.iter().chain(&i.synonyms))).any(|n| n.contains(t))
         };
         if b.body.is_mesh() || token.is_some_and(|t| !held(t)) {
@@ -40283,7 +40296,7 @@ fn replay_planned(
         let mut buried: Vec<(usize, usize)> = Vec::new();
         let mut probe_boxes = Vec::new();
         let mut probe_rays = Vec::new();
-        if let FeatureKind::Hole { diameter, depth, hole, measure_from, far, .. } = &src.kind {
+        if let FeatureKind::Hole { diameter, depth, hole, measure_from, from_position: free_start, far, .. } = &src.kind {
             let from_position = *measure_from == crate::HoleMeasure::Position;
             let diameter = hole_diameter(doc, vals, src, diameter)?;
             let hole = &hole_recess(vals, src, hole)?;
@@ -40504,7 +40517,17 @@ fn replay_planned(
                     let mut reach_of = Vec::with_capacity(count);
                     let mut exit_of = Vec::with_capacity(count);
                     for (moved_spot, prefix) in moved.by_ref().take(count) {
-                        let at = starts.next().unwrap_or_else(|| hole_on_surface_in(st, moved_spot, d, hole_scope(src), from_inside));
+                        let on_surface = starts.next().unwrap_or_else(|| hole_on_surface_in(st, moved_spot, d, hole_scope(src), from_inside));
+                        // A hole with `from_position` starts at its position, off the surface, and
+                        // counts its depths from there: so does its copy. One whose spot lands on
+                        // a face starts on that face, as any hole there does.
+                        let on_a_face = |b: &ModelBody| {
+                            (cut.is_empty() || cut.contains(&b.name))
+                                && !b.body.is_mesh()
+                                && matches!(b.body.classify_point(moved_spot), Ok(kernel::PointClass::OnBoundary))
+                        };
+                        let free = *free_start && !st.bodies.iter().any(on_a_face);
+                        let at = if free { moved_spot } else { on_surface };
                         // A copy over the open mouth of a bore this hole already drilled (a mirror of
                         // the hole and its earlier mirror across the same plane) starts where the hole
                         // started, not on the floor of that bore, so it drills the same bore again.
@@ -40516,7 +40539,8 @@ fn replay_planned(
                         // on the floor: the re-probed start is taken only when the spot lies on a face
                         // in the model before the hole, or the start was found by going on along the
                         // drilling direction, that is, when the spot is on or above the hole's entry face.
-                        let at = if reprobe_own_bore
+                        let at = if !free
+                            && reprobe_own_bore
                             && kernel::affine::distance_along(moved_spot.into(), d.into(), at.into()) > own_bore_eps
                             && let named = on_own_bore(at)
                             && (named || inputs.drilled.borrow().iter().any(|(id, _, _)| *id == src.id))
@@ -40577,7 +40601,22 @@ fn replay_planned(
                         let shifted = hole_kind_shifted(vals, hole, shift)?;
                         let hole = &shifted;
                         reach_of.push(depth.as_ref().map_or(Ok(f64::INFINITY), |e| val(vals, e, Kind::Length))?);
-                        let reach = hole_reach(vals, st, &at, d, &diameter, &depth, hole, far, !from_inside, mesh_scope, None, false, bore, &cut)?;
+                        let reach = hole_reach(
+                            vals,
+                            st,
+                            &at,
+                            d,
+                            &diameter,
+                            &depth,
+                            hole,
+                            far,
+                            !from_inside,
+                            mesh_scope,
+                            free.then_some(cut.as_slice()),
+                            false,
+                            bore,
+                            &cut,
+                        )?;
                         exit_of.push(reach.exits);
                         let tools = match built.as_ref().filter(|b| movable && b.dir == d && b.depth == depth && b.reach.moves_to(&reach)) {
                             Some(b) => {
@@ -49743,6 +49782,20 @@ fn eval_sketch(
     Ok(())
 }
 
+/// The note for a sketch whose new values turned corners of its lines over: the sketch, the
+/// dimensions that changed and where the corners are (the first three). A value can turn a corner
+/// on purpose (a bevel made a bump), so it asks to check rather than says it is wrong.
+pub fn turned_corners_note(sketch: &str, dimensions: &[String], corners: &[Vec2]) -> String {
+    let shown: Vec<String> = corners.iter().take(3).map(|c| format!("({:.3}, {:.3})", c.x, c.y)).collect();
+    let more = if corners.len() > 3 { format!(" and {} more", corners.len() - 3) } else { String::new() };
+    let dims = dimensions.iter().map(|d| format!("`{d}`")).collect::<Vec<_>>().join(", ");
+    format!(
+        "sketch `{sketch}`: the new value of {dims} turned {} corner(s) of its lines the other way, at {}{more}; check that this is intended",
+        corners.len(),
+        shown.join("; ")
+    )
+}
+
 /// Edge `index`'s length and the point halfway along it, measured by the kernel on its exact curve
 /// ([`kernel::curves::length_and_midpoint`]) rather than on the polyline [`Body::edges`] samples
 /// ([`ModelBody::edge_measures`], #25739). `None` where the kernel gives no exact curve or no
@@ -54960,6 +55013,26 @@ mod cache_retention_tests {
         assert_eq!(store.map[&1].units.len(), 2, "each unit once: {:?}", store.map[&1].units);
         store.charge_display(|_| false, []);
         assert_eq!(store.bytes, 200 + mesh + lines, "the mesh once, both bodies' edge polylines");
+    }
+
+    #[test]
+    fn reinserting_a_key_holds_each_display_unit_once_in_first_seen_order() {
+        let block = |name: &str| ModelBody::new(name.into(), kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap(), 1);
+        let (a, b) = (units_of(&block("A")), units_of(&block("B")));
+        let mut store: Store<u32> = Store::new(usize::MAX);
+        store.put_with_display(1, 1, 100, 1.0, &a);
+        store.put_with_display(2, 2, 100, 1.0, &a);
+        let repeated: Vec<_> = a.iter().chain(&b).chain(&a).cloned().collect();
+        store.put_with_display(1, 3, 100, 1.0, &repeated);
+        assert_eq!(store.map[&1].units, a.iter().chain(&b).map(|u| u.id()).collect::<Vec<_>>());
+        for unit in &a {
+            assert_eq!(store.units[&unit.id()].holders, [2, 1]);
+        }
+        store.remove(1);
+        assert_eq!(store.units.len(), a.len());
+        for unit in &a {
+            assert_eq!(store.units[&unit.id()].holders, [2]);
+        }
     }
 
     /// The filled display units the kept results hold (read again now) that no state of `model`

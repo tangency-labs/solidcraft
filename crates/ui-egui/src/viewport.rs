@@ -487,6 +487,8 @@ pub struct ViewportState {
     tessellation_failures: std::collections::BTreeSet<String>,
     /// Model scenes built since the viewport started (a scene with levels filled in is not one).
     pub(crate) scenes_built: u64,
+    /// What was made for the scenes and what was kept from the one before.
+    pub(crate) work: crate::view_work::ViewWork,
     /// Sketch scenes built since the viewport started: one per change of what that scene shows.
     pub(crate) sketch_scenes_built: u64,
     /// The GPU target that last received this view's scene uploads.
@@ -1751,7 +1753,10 @@ fn view_keys(
     app.session.visibility.hidden_sketches.hash(&mut h);
     app.session.visibility.hidden_sketch_copies.hash(&mut h);
     app.session.visibility.shown_sketches.hash(&mut h);
-    app.session.visibility.hidden_folders.hash(&mut h);
+    // Not the annotation filter: annotations are drawn over the scene, not in it.
+    for key in app.session.visibility.hidden_folders.iter().filter(|key| !crate::model_annotations::is_annotations_key(key)) {
+        key.hash(&mut h);
+    }
     app.session.visibility.hidden_profiles.hash(&mut h);
     display_opacity_key(app).hash(&mut h);
     app.session.active_component.hash(&mut h);
@@ -4154,6 +4159,7 @@ pub(crate) fn vertex_ends<'a>(e: &'a [Vec3], ei: usize, running_on: &solidcraft_
 /// Add a block of bodies to the scene: the bytes built for the same bodies last time when
 /// there were any, else built now.
 fn push_block(
+    work: &crate::view_work::ViewWork,
     sc: &mut GpuScene,
     kept: &mut std::collections::HashMap<u64, CachedBlock>,
     made: &mut std::collections::HashMap<u64, CachedBlock>,
@@ -4167,11 +4173,16 @@ fn push_block(
         c.ranges.len() == draws.len()
             && c.ranges.iter().zip(draws).all(|(r, d)| std::sync::Arc::ptr_eq(&r.face_classes, &d.face_classes) || r.face_classes == d.face_classes)
     };
+    let mut built = false;
     let mut block = match kept.remove(&key).or_else(|| made.remove(&key)).filter(same) {
         Some(c) if classes_same(&c) => c,
         Some(c) => reindex_block(c, draws),
-        None => build_block(draws, shaded, &build),
+        None => {
+            built = true;
+            build_block(draws, shaded, &build)
+        }
     };
+    crate::view_work::add(if built { &work.bodies_built } else { &work.bodies_kept }, draws.len());
     // The body names are not part of a block's key (its bytes are the same whatever a body is
     // called): keep the ranges' names those of the bodies drawn from them this time.
     if block.ranges.len() == draws.len() {
@@ -4320,6 +4331,8 @@ struct Instances {
     shaded_edges: ShadedEdges,
     /// The parts the design being opened made ahead ([`WarmedParts`]).
     warmed: Option<WarmedParts>,
+    /// Parts whose triangles were packed for this scene, and those whose were at hand.
+    packed: (usize, usize),
 }
 
 impl Instances {
@@ -4370,6 +4383,7 @@ impl Instances {
             edges,
             shaded_edges,
             warmed: crate::open_meshing::warmed_parts(app),
+            packed: (0, 0),
         }
     }
 
@@ -4514,8 +4528,20 @@ impl Instances {
                     Some(made) => made,
                     None => (
                         match (self.kept.get(&key).filter(|(k, _)| std::sync::Arc::ptr_eq(k, &mesh)), &warmed) {
-                            (Some((_, t)), _) | (None, Some((_, t, _))) => t.clone(),
-                            (None, None) => taken_shared_tris(&mesh).unwrap_or_else(|| build_shared_tris(&mesh, body)),
+                            (Some((_, t)), _) | (None, Some((_, t, _))) => {
+                                self.packed.1 += 1;
+                                t.clone()
+                            }
+                            (None, None) => {
+                                // Made ahead as the file was opened, or packed now.
+                                if let Some(ahead) = taken_shared_tris(&mesh) {
+                                    self.packed.1 += 1;
+                                    ahead
+                                } else {
+                                    self.packed.0 += 1;
+                                    build_shared_tris(&mesh, body)
+                                }
+                            }
                         },
                         if levels { self.lods.levels(&mesh, body).map(|l| l.as_ref().clone()).unwrap_or_default() } else { Vec::new() },
                     ),
@@ -4560,6 +4586,8 @@ impl Instances {
         // Where each body's placement is, for a whole-body hover to name: the scene carries its
         // own (the renderer finds the hover in the scene it draws), and a whole scene's is kept
         // for the highlight to ask whether the model draws a body so.
+        crate::view_work::add(&app.viewport.work.parts_built, self.packed.0);
+        crate::view_work::add(&app.viewport.work.parts_kept, self.packed.1);
         let placed = std::sync::Arc::new(std::mem::take(&mut self.placed));
         if whole && let Ok(mut at) = app.viewport.instanced_at.lock() {
             *at = placed.clone();
@@ -4843,6 +4871,49 @@ fn follow_body_rename(app: &mut SolveApp) -> Option<()> {
     app.viewport.key_base = base;
     app.viewport.key = scene_key_with_lod(base, lod, thin);
     app.viewport.hl_key = 0;
+    drag_layer::whole_scene_built(app);
+    Some(())
+}
+
+/// An edit of only what is written on the model (a note, a plane of annotations hidden, a frame
+/// changed) keeps the published scene, which draws none of it, under the edited design's key.
+fn follow_callout_edit(app: &mut SolveApp) -> Option<()> {
+    let from = app.viewport.scene_world.as_ref()?;
+    let (before, before_world) = (from.doc.clone(), from.world.clone());
+    if std::sync::Arc::ptr_eq(&before, &app.session.doc)
+        || !app.session.only_callouts_changed_since(&std::sync::Arc::downgrade(&before))
+        || crate::dialogs_motion::preview_doc(app).is_some()
+    {
+        return None;
+    }
+    let world = crate::open_meshing::shown_world(app);
+    let (view, thin) = view_keys(app, &world, None);
+    let key_of = |doc: &std::sync::Arc<solidcraft_engine::doc::Document>| {
+        scene_key_for(app, std::sync::Arc::as_ptr(doc) as usize, std::sync::Arc::as_ptr(&world) as usize, view)
+    };
+    // Something else changed too: the scene is built, or patched, as for any change.
+    if !std::sync::Arc::ptr_eq(&world, &before_world) || app.viewport.key_base != key_of(&before) {
+        return None;
+    }
+    let lod = lod_generation(app);
+    let at_published = app.viewport.key == scene_key_with_lod(app.viewport.key_base, lod, thin);
+    let base = key_of(&app.session.doc);
+    app.viewport.key_base = base;
+    // Blocks a camera move left to rebuild are still to rebuild, for the scene under its new key.
+    app.viewport.key = if at_published { scene_key_with_lod(base, lod, thin) } else { 0 };
+    if let Ok(mut published) = app.viewport.published.lock()
+        && let Some(published) = published.as_mut().filter(|p| !p.pending.is_empty())
+    {
+        published.target = scene_key_with_lod(base, published.lod, published.thin);
+    }
+    // The looks are read from the design: the edited one has the same.
+    if let Ok(mut looks) = app.viewport.appearance.lock()
+        && let Some((doc, _)) = &mut looks.doc
+        && *doc == std::sync::Arc::as_ptr(&before) as usize
+    {
+        *doc = std::sync::Arc::as_ptr(&app.session.doc) as usize;
+    }
+    crate::view_work::add(&app.viewport.work.scenes_kept, 1);
     drag_layer::whole_scene_built(app);
     Some(())
 }
@@ -5622,6 +5693,10 @@ fn body_scene(
         };
         let col = if faded { at_display(faded_colour(c4(base)), display) } else { c4(base) };
         set_palette_color(&mut arena, &mut sc.palette, slots.body, col);
+        // A section cuts the body in this colour, whatever colours its faces have.
+        let palette = std::sync::Arc::make_mut(&mut sc.palette);
+        palette.set_cut(slots.body, col);
+        palette.set_cut(slots.instance, col);
         // Appearances: the body's opacity, and faces with looks of their own.
         let opacity = if ghosted { FRAME_GHOST_OPACITY } else { resolved.opacity };
         // PBR finishes (metallic, roughness) for opaque bodies and faces in their own colours
@@ -5695,6 +5770,7 @@ fn body_scene(
                     };
                     let slot = slots.face(f);
                     set_palette_color(&mut arena, &mut sc.palette, slot, rgba);
+                    std::sync::Arc::make_mut(&mut sc.palette).set_cut(slot, col);
                     let pbr = look.map_or(body_pbr, |l| l.pbr.filter(|_| finishes && opacity * display >= 0.999));
                     let mut material = finish(color, pbr);
                     if brushed(&material) {
@@ -5899,14 +5975,18 @@ fn body_scene(
         if key.is_multiple_of(16) || run.len() >= 64 {
             let draws = std::mem::take(&mut run);
             let block_key = std::mem::replace(&mut run_key, std::collections::hash_map::DefaultHasher::new()).finish();
-            push_block(&mut sc, kept, &mut made, block_key, &draws, shaded, |d, out| d.build(out, shaded, edges, hidden_edges, markers));
+            push_block(&app.viewport.work, &mut sc, kept, &mut made, block_key, &draws, shaded, |d, out| {
+                d.build(out, shaded, edges, hidden_edges, markers)
+            });
             if whole {
                 published.push(draws);
             }
         }
     }
     if !run.is_empty() {
-        push_block(&mut sc, kept, &mut made, run_key.finish(), &run, shaded, |d, out| d.build(out, shaded, edges, hidden_edges, markers));
+        push_block(&app.viewport.work, &mut sc, kept, &mut made, run_key.finish(), &run, shaded, |d, out| {
+            d.build(out, shaded, edges, hidden_edges, markers)
+        });
         if whole {
             published.push(run);
         }
@@ -8329,7 +8409,7 @@ fn snapping_mesh_corners(app: &SolveApp) -> bool {
 fn dialog_accepts_3d_curve_points(app: &SolveApp) -> bool {
     app.dialog.as_ref().is_none_or(|d| {
         matches!(d.kind, crate::dialogs::Kind::OffsetPlane { .. } | crate::dialogs::Kind::Construct { .. })
-            || d.active_input().is_some_and(|input| crate::dialogs_move::placement_input(input.accept))
+            || d.active_input().is_some_and(|input| input.is_move_point())
             || crate::dialogs_weld::takes_points(d)
     })
 }
@@ -9011,9 +9091,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     }
     // Sketch points of the active sketch (of every shown sketch while a command takes points,
     // while idle or projecting, and while 3D drawing snaps to points on other visible sketches).
-    let accept = app.dialog.as_ref().and_then(|d| d.active_input()).map_or(0, |i| i.accept);
+    let input = app.dialog.as_ref().and_then(|d| d.active_input());
+    let accept = input.map_or(0, |i| i.accept);
     let wants_points = accept & crate::selection::POINTS != 0;
-    let move_points = crate::dialogs_move::placement_input(accept);
+    let move_points = input.is_some_and(|i| i.is_move_point());
     let refuses_origins = app.dialog.as_ref().is_some_and(|d| d.refuses_sketch_origins());
     let wire_nodes = picking_3d_curve_points(app);
     // An input that takes only points of other sketches (Project, #13246) is offered those and
@@ -15254,6 +15335,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A drag drawn as a layer keeps the refinements it began with.
     if !layered {
         let _ = follow_body_rename(app);
+        let _ = follow_callout_edit(app);
         update_refinement(app, ui.ctx(), &proj, paint.union(rect));
     } else {
         // All but the plans of a part, which are for the view and the place the drag began in.
@@ -19112,7 +19194,7 @@ pub(crate) fn standalone_points(app: &SolveApp) -> Vec<Vec3> {
 pub(crate) fn standalone_sketch_points(app: &SolveApp) -> Vec<(u64, Vec3)> {
     let st = crate::open_meshing::shown_world(app);
     let own: std::collections::HashSet<u64> = visible_sketches(app).into_iter().collect();
-    let move_points = app.dialog.as_ref().is_some_and(|d| d.inputs.iter().any(|input| crate::dialogs_move::placement_input(input.accept)));
+    let move_points = app.dialog.as_ref().is_some_and(|d| d.inputs.iter().any(|input| input.is_move_point()));
     // Only the sketches shown now are kept for the next frame.
     let mut last = app.viewport.loose_points.lock().map(|mut kept| std::mem::take(&mut *kept)).unwrap_or_default();
     let mut kept = LoosePoints::new();
@@ -26344,6 +26426,8 @@ mod tests {
         assert_eq!(warmed.vertices.len() / crate::gpu::SHARED_SIZE, 161 * 161, "the grid's corners shared");
         assert_eq!(warmed.indices.as_slice(), body.flat_mesh_in_place().unwrap().1.as_flattened());
         let scene = build_scene(&app);
+        let parts = &crate::view_work::inspect(&app);
+        assert_eq!((&parts["parts_built"], &parts["parts_kept"]), (&serde_json::json!(0), &serde_json::json!(1)), "at hand, not packed");
         assert_eq!(scene.instanced.len(), 1, "a large mesh alone is drawn from shared vertices");
         assert!(std::sync::Arc::ptr_eq(&scene.instanced[0].tris, &warmed), "the ones made ahead");
         assert!(!WARMED.lock().unwrap().iter().any(|(m, _)| std::sync::Arc::ptr_eq(m, &mesh)), "taken");
