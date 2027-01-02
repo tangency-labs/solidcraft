@@ -43,7 +43,7 @@ pub struct Wrapped {
 }
 
 /// Why flat curves are not wrapped ([`Developables::wrap_curves`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WrapRefused {
     /// The curve refused, by its chain and its place in it; `None` for the surface, or the place on it
     /// ([`DevelopRefused::Apex`]: at a cone's apex or past it; [`DevelopRefused::NoDirection`]: on
@@ -54,7 +54,7 @@ pub struct WrapRefused {
 }
 
 /// Why a kernel does not lay a surface's parameters flat ([`Developables`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DevelopRefused {
     /// A cylinder's radius, or its radius at the depth, is not above 0.
     Radius,
@@ -76,7 +76,10 @@ pub enum DevelopRefused {
     /// spline surface.
     NoDirection,
     /// A spline surface that is curved both ways somewhere, so that it stretches when it is laid flat.
-    Stretches,
+    Stretches {
+        /// By about what share of a length, at most, over the whole surface.
+        share: f64,
+    },
     /// A spline surface with a sharp edge inside it, which doesn't unroll in one piece.
     Crease,
     /// A spline surface that isn't given by straight lines along one of its parameters.

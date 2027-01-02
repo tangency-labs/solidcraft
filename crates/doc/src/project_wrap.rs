@@ -1065,6 +1065,22 @@ fn wrapped_ids(ss: &SolvedSketch, listed: &[String]) -> Result<(Vec<String>, Vec
     Ok((ids, left_out))
 }
 
+/// A share in words, to two figures or so.
+fn percent(share: f64) -> String {
+    let p = 100.0 * share;
+    if !(p < 100.0) {
+        "100 % or more".into()
+    } else if p >= 10.0 {
+        format!("{p:.0} %")
+    } else if p >= 0.1 {
+        format!("{p:.1} %")
+    } else if p >= 0.0001 {
+        format!("{p:.4} %")
+    } else {
+        "0.0001 %".into()
+    }
+}
+
 /// What the kernel's refusal means for the sketch; `which` names the sketch curve a piece is of, and `tip`
 /// is where the face narrows to a point, in words.
 fn refusal(e: WrapRefused, which: impl Fn([usize; 2]) -> String, tip: &str) -> String {
@@ -1074,8 +1090,12 @@ fn refusal(e: WrapRefused, which: impl Fn([usize; 2]) -> String, tip: &str) -> S
             DevelopRefused::NoDirection => "the sketch would lie on the face's axis".into(),
             DevelopRefused::NoKernel => "this build has no kernel to wrap curves with".into(),
             DevelopRefused::NotFinite => "the sketch can't be laid there: a number of its place is out of range".into(),
-            DevelopRefused::Stretches | DevelopRefused::NoRulings => {
-                "the face stretches when it is laid flat, or isn't made along straight lines, so a sketch can't keep its size on it: pick a cylinder, a cone or the side of an extruded curve (the side of a spline extruded with a taper doesn't unroll exactly)".into()
+            DevelopRefused::Stretches { share } => format!(
+                "the face stretches by up to about {} when it is laid flat, so a sketch can't keep its size on it: pick a cylinder, a cone or the side of an extruded curve (the side of a spline extruded with a taper doesn't unroll exactly)",
+                percent(share)
+            ),
+            DevelopRefused::NoRulings => {
+                "the face isn't made along straight lines, so it can't be unrolled: pick a cylinder, a cone or the side of an extruded curve".into()
             }
             DevelopRefused::Crease => "the face has a sharp edge inside it, so it doesn't unroll in one piece: pick another face".into(),
             DevelopRefused::PastEnd => "the sketch would lie past the end of the face".into(),
@@ -1097,7 +1117,7 @@ fn refusal(e: WrapRefused, which: impl Fn([usize; 2]) -> String, tip: &str) -> S
         }
         DevelopRefused::NotFinite
         | DevelopRefused::Unreadable
-        | DevelopRefused::Stretches
+        | DevelopRefused::Stretches { .. }
         | DevelopRefused::Crease
         | DevelopRefused::NoRulings
         | DevelopRefused::Radius

@@ -33,11 +33,13 @@ use crate::develop::edge::{cross, dot};
 use crate::math::Vec3;
 
 /// The highest power a polynomial has.
-const TOP: usize = 8;
+const TOP: usize = 10;
 /// Most halvings of a knot span into cells.
 const HALVES: u32 = 7;
 /// A cell is small enough where its remainders are below this share of the wall's size.
-const FINE: f64 = 1e-11;
+const FINE: f64 = 1e-12;
+/// The same for what bends the fold, over the cell: a curve's derivatives are bounded by it.
+const BENT: f64 = 1e-10;
 /// A cell this many times finer than asked could be twice as wide.
 const WIDER: f64 = 1024.0;
 /// A cell's polynomials hold this share of its width past it.
@@ -248,6 +250,9 @@ pub(super) struct Cell {
     cos: Model,
     flat: [Model; 2],
     shape: [Model; 5],
+    /// How long the ruling is between the wall's two rows, and the rail's share of the way.
+    long: Model,
+    share: f64,
     pose: Pose,
 }
 
@@ -285,6 +290,30 @@ impl Cell {
         let wide = |x: Ivl| x.hi - x.lo;
         let [x, y] = self.pose.o.map(wide);
         x + y + size * wide(self.pose.phi)
+    }
+
+    /// Where the wall's two rows lie along the ruling at `x` from the middle, but for one at the tip.
+    pub(super) fn rows(&self, x: f64) -> impl Iterator<Item = f64> {
+        let [_, beta, omega, ..] = self.shape.each_ref().map(|f| f.near(x));
+        let long = self.long.near(x);
+        let rows = [-self.share * long, (1.0 - self.share) * long];
+        rows.into_iter()
+            .filter(move |s| beta + s * omega > NARROW * beta)
+    }
+
+    /// The most a length on the wall differs from its flat's, as a share of it (module docs), read at
+    /// [`READ`] rulings on the wall's two rows, where it is greatest. Next to where the rulings meet it isn't read.
+    pub(super) fn stretch(&self) -> f64 {
+        let [lo, hi] = self.ends;
+        let mut most: f64 = 0.0;
+        for i in 0..READ {
+            let x = lo + (hi - lo) * (f64::from(i) / f64::from(READ - 1));
+            let [_, beta, omega, _, delta] = self.shape.each_ref().map(|f| f.near(x));
+            for s in self.rows(x) {
+                most = most.max(0.5 * (s * delta / (beta + s * omega)).powi(2));
+            }
+        }
+        most
     }
 
     pub(super) fn ranges(&self) -> Ranges {
@@ -397,6 +426,12 @@ impl Cell {
         (p - v(&self.rail)).dot(v(&self.ruling))
     }
 }
+
+/// Rulings of a cell at which its stretch is read.
+const READ: u32 = 5;
+/// Narrower than this share of its width at the rail, the wall is as good as at its tip: what it stretches
+/// and creases by there each step proves for itself.
+const NARROW: f64 = 1e-3;
 
 /// Most steps of a place's solve: a bisection of a cell to its last bit.
 const STEPS: usize = 60;
@@ -560,6 +595,7 @@ struct Powers {
     cos: Two,
     flat: [Two; 2],
     shape: [Two; 5],
+    long: Two,
 }
 
 /// They from the two rows, the rail the share `rail` of the way from the first to the second, over `x`
@@ -637,6 +673,7 @@ fn powers([a, b]: [&Net; 2], rail: f64, x: Ivl) -> Option<Powers> {
         cos,
         flat: flat.map(|f| from(&f)),
         shape: [alpha, beta, omega, tau, delta],
+        long,
     })
 }
 
@@ -671,6 +708,8 @@ fn cell(net: &Nurbs, at: (usize, Span), u: [f64; 2], rail: f64, about: Vec3) -> 
             of(tau, top - 1),
             of(delta, top),
         ],
+        long: of(made.long, TOP),
+        share: rail,
         pose: Pose::HOME,
     })
 }
@@ -684,7 +723,8 @@ pub(super) fn unroll(
     size: f64,
     about: Vec3,
 ) -> Option<(Vec<Cell>, Pose)> {
-    // The rail along which the wall is widest where it is narrowest: a cone's far row, not its tip's.
+    // Half way up, from where the wall's two rows are nearest, unless the wall is much narrower there
+    // than along a row: near a cone's tip.
     let narrowest = |rail: f64| {
         let mut least = f64::INFINITY;
         for (i, span) in spans.iter().enumerate() {
@@ -694,9 +734,9 @@ pub(super) fn unroll(
         }
         least
     };
-    let tried = [0.0, 1.0, 0.5].map(|rail| (narrowest(rail), rail));
-    let best = tried.into_iter().max_by(|a, b| a.0.total_cmp(&b.0));
-    let (_, rail) = best?;
+    let tried = [0.5, 0.0, 1.0].map(|rail| (narrowest(rail), rail));
+    let most = tried.iter().map(|(wide, _)| *wide).fold(0.0, f64::max);
+    let (_, rail) = tried.into_iter().find(|(wide, _)| *wide >= 0.4 * most)?;
     let mut cells: Vec<Cell> = Vec::new();
     let mut pose = Pose::HOME;
     let mut before = 0;
@@ -718,7 +758,12 @@ pub(super) fn unroll(
                 let long = c.rail.iter().chain(&c.flat).map(|f| f.left(half) / size);
                 let turns = c.ruling.iter().chain([&c.turn, &c.sin, &c.cos]);
                 let turns = turns.map(|f| f.left(half));
-                long.chain(turns).fold(0.0, f64::max) / FINE
+                let most = long.chain(turns).fold(0.0, f64::max) / FINE;
+                let [alpha, beta, omega, tau, delta] = &c.shape;
+                let bends = [omega, tau, delta].map(|f| f.left(half) * half);
+                let speeds = [alpha, beta].map(|f| f.left(half) * half / size);
+                let bends = bends.into_iter().chain(speeds).fold(0.0, f64::max);
+                most.max(bends / BENT)
             });
             let (fine, room) = (left <= 1.0, left <= 1.0 / WIDER);
             let m = 0.5 * (u[0] + u[1]);
@@ -749,12 +794,47 @@ pub(super) fn unroll(
     (!cells.is_empty()).then_some((cells, pose))
 }
 
-/// How far the `side` direction jumps between the end of one cell and the start of the next.
-pub(super) fn jump(before: &Cell, after: &Cell) -> f64 {
-    let a = before.place(&Pose::HOME, before.end(true), 0.0).a;
-    let b = after.place(&Pose::HOME, after.end(false), 0.0).a;
-    let d = v_add(a, v_scale(b, iv(-1.0)));
-    dot(d, d).sqrt().hi
+/// How the wall's tangent planes differ over the line between two cells, where their rulings are one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Kink {
+    /// At most how far `a`, and so `n`, jumps.
+    turn: f64,
+    /// `β, ω, δ` on either side.
+    sides: [[Ivl; 3]; 2],
+}
+
+impl Kink {
+    /// Between the end of one cell and the start of the next.
+    pub(super) fn between(before: &Cell, after: &Cell) -> Kink {
+        let side = |cell: &Cell, up: bool| {
+            let at = iv(cell.end(up));
+            let [_, beta, omega, _, delta] = cell.shape.each_ref().map(|f| f.at(at));
+            let a = cell.place(&Pose::HOME, cell.end(up), 0.0).a;
+            (a, [beta, omega, delta])
+        };
+        let ((a, one), (b, two)) = (side(before, true), side(after, false));
+        let d = v_add(a, v_scale(b, iv(-1.0)));
+        Kink {
+            turn: dot(d, d).sqrt().hi,
+            sides: [one, two],
+        }
+    }
+
+    /// At most the angle between the tangent planes at `s` along the ruling: a unit rate across it goes
+    /// on along `a + (s δ / J) n`, whose jump is what `a` and `n` jump by, and the difference of
+    /// the two `s δ / J`. `None` where the wall isn't proved regular.
+    pub(super) fn at(&self, s: Ivl) -> Option<f64> {
+        let [[b0, w0, d0], [b1, w1, d1]] = self.sides;
+        let (wide0, wide1) = (b0 + s * w0, b1 + s * w1);
+        if !(wide0.lo > 0.0 && wide1.lo > 0.0) {
+            return None;
+        }
+        let differ = (d0 * b1 - d1 * b0) + s * (d0 * w1 - d1 * w0);
+        let apart = s * differ / (wide0 * wide1);
+        let tilt = (s * d1 / wide1).mag();
+        let all = (self.turn * (1.0 + tilt) + apart.mag()) * (1.0 + 1e-15);
+        all.is_finite().then_some(all)
+    }
 }
 
 /// The hull of the ranges of the cells `these`.

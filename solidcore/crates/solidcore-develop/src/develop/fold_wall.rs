@@ -1,6 +1,7 @@
 //! The fold onto a B-spline wall that unrolls: one with a straight line through every point, along
-//! one of its two parameters, the ruled developable of degree 1 there on two rows of controls (an
-//! extruded spline, a loft that unrolls, a cone's or a cylinder's spline form).
+//! one of its two parameters (an extruded spline, a loft that unrolls, a cone's or a cylinder's spline
+//! form). It is read on its first and last row of controls there; rows between them, from a higher degree or
+//! more knots, must lie on their straight lines.
 //!
 //! The parameter along the straight lines is taken as v; a surface with them along u is read with
 //! its parameters exchanged. In the flat, `x'` runs square to the ruling through the anchor and
@@ -37,7 +38,13 @@
 //!   `h/4`), so the piece is within `h²/4 max|f″| + 2 h β |c'|`. The same bound is taken inside one
 //!   piece where it is the smaller.
 //!
-//! The end of a round wall is a knot line like the others: the certificate tests it by the same rule.
+//! The end of a round wall is a knot line like the others, where it closes without a crease.
+//!
+//! **Nearly flat.** A wall read from a file has rounded coordinates, and is then curved both ways by a hair. It is
+//! held against what that does, not against none: `½ (s δ / J)²` of the whole way from the anchor, the
+//! creases' `2 h β |c'|`, how far its rows lie from their straight lines and its seam from closing are each
+//! added to the bound, and refused where one takes more than [`PART`] of the target
+//! ([`DevelopFailure::Stretches`] with the share, [`DevelopFailure::Crease`]).
 //!
 //! **Ends.** Across the rulings the wall ends with its first and last knot, up to a third of the
 //! target past them ([`DevelopFailure::OffSurface`]): what follows there is nobody's. Along the rulings it
@@ -67,9 +74,9 @@ use super::{iv, mid_rad, Flat as Read, Folded, Halve, FRAME, OP};
 use crate::blend::fillet_section::certificate::nurbs_partials_over_piece_about;
 use crate::blend::fillet_section::interval::{sin_cos_certified, Ivl};
 use crate::blend::fillet_section::series::{v_add, v_scale, V3};
-use crate::blend::fillet_section::station::Partials;
+use crate::blend::fillet_section::station::{Nurbs, Partials};
 use crate::develop::edge::{cross, dot, vdiv};
-use crate::develop::flat::{certify_round, Flat};
+use crate::develop::flat;
 use crate::develop::hermite::{self, Smooth, ROUNDING};
 use crate::develop::DevelopFailure;
 use crate::eval::vec::VecExt;
@@ -81,7 +88,7 @@ use crate::{Result, SolidError};
 #[path = "fold_rail.rs"]
 mod rail;
 
-use rail::{Cell, Found, Place, Pose, Ranges};
+use rail::{Cell, Found, Kink, Place, Pose, Ranges};
 
 /// Most Newton steps to the place nearest a point.
 const SEEKS: usize = 12;
@@ -100,8 +107,20 @@ const AS_NEAR: f64 = 1e-9;
 const BESIDE: f64 = 1e-5;
 /// Nearer to the wall's centre of bend than this share of its radius, a Newton step isn't one.
 const FLAT_OUT: f64 = 1e-3;
-/// The most a step may stretch, as a share of its length.
-const STRETCH: f64 = 1e-9;
+/// How much of the target the wall's stretch, its creases and its rows may use up each.
+const PART: f64 = 0.25;
+/// How near to its straight lines a wall of more than two rows must run, and its seam to closing, as shares of
+/// its size. What it is off is counted.
+const STRAIGHT: f64 = 1e-7;
+/// The target a wall is held against where none is given, as a share of its size.
+const AS_FLAT: f64 = 1e-6;
+/// The rounding of a sum of a few products in doubles, as a share of its size.
+const FRAME_ROOM: f64 = 1e-12;
+/// A surface that stretches less than this share, and still has no straight lines to read, isn't
+/// refused for stretching.
+const NO_STRETCH: f64 = 1e-9;
+/// About how many places along each parameter a surface's curvature is read at.
+const PLACED: usize = 24;
 
 fn fail(failure: DevelopFailure) -> SolidError {
     SolidError::develop(OP, failure)
@@ -114,12 +133,16 @@ struct Span {
     u: [f64; 2],
 }
 
-/// A B-spline wall with its straight lines along v, certified to unroll.
+/// A B-spline wall on two rows of controls, its straight lines along v.
 struct Read3 {
-    flat: Flat,
+    net: Nurbs,
     spans: Vec<Span>,
-    /// Whether the last span runs on into the first.
-    round: bool,
+    /// Whether the last span ends where the first begins.
+    meets: bool,
+    /// At most how far the surface given lies from these two rows' wall, and its seam from closing.
+    beside: f64,
+    /// At most how far two of its points are from each other.
+    long: f64,
     /// What its places are taken about: near the wall, so they are narrow far from the origin.
     about: Vec3,
 }
@@ -130,14 +153,16 @@ pub(super) struct Wall {
     about: Vec3,
     cells: Vec<Cell>,
     ranges: Vec<Ranges>,
-    /// How far the wall's pieces turn from each other at the end of each cell.
-    kinks: Vec<f64>,
+    /// How the wall's pieces turn from each other at the end of each cell.
+    kinks: Vec<Kink>,
     /// The pose of the flat one turn on, on a round wall.
     round: Option<Pose>,
     /// The parameters of its first and last ruling.
     ends: [f64; 2],
     /// At most what the flat's places on it are known to.
     known: f64,
+    /// [`Read3::beside`].
+    beside: f64,
     anchor: Node,
 }
 
@@ -193,6 +218,8 @@ struct Tube {
     across: Ivl,
     own: Ranges,
     beside: Option<Ranges>,
+    /// At most the share of a length the wall stretches by there.
+    stretch: f64,
 }
 
 /// The wall over a box: its tangents and their duals, the second fundamental form, the unit normal.
@@ -262,63 +289,115 @@ fn wider(x: Ivl) -> Ivl {
     x + within(0.1 * (x.hi - x.lo) + ROUNDING * x.mag())
 }
 
-/// The surface with its parameters exchanged.
-fn exchanged(surface: &Surface) -> Surface {
-    fn turned<T: Copy>(net: &[Vec<T>]) -> Vec<Vec<T>> {
-        let across = net.first().map_or(0, Vec::len);
-        (0..across)
-            .map(|j| net.iter().filter_map(|row| row.get(j).copied()).collect())
-            .collect()
-    }
-    match surface {
-        Surface::Spline {
-            u_knots,
-            v_knots,
-            points,
-        } => Surface::Spline {
-            u_knots: v_knots.clone(),
-            v_knots: u_knots.clone(),
-            points: turned(points),
-        },
-        Surface::RationalSpline {
-            u_knots,
-            v_knots,
-            homogeneous,
-        } => Surface::RationalSpline {
-            u_knots: v_knots.clone(),
-            v_knots: u_knots.clone(),
-            homogeneous: turned(homogeneous),
-        },
-        other => other.clone(),
-    }
+/// The control `[x w, y w, z w, w]` in row `i` along u and `j` along v.
+fn control(net: &Nurbs, i: usize, j: usize) -> Option<[f64; 4]> {
+    let from = i.checked_mul(net.nv)?.checked_add(j)?.checked_mul(4)?;
+    net.pw.get(from..)?.first_chunk::<4>().copied()
 }
 
-/// The numbers of the net's rows and columns, and of the knots along each.
-fn counts(surface: &Surface) -> Option<[[usize; 2]; 2]> {
-    let (rows, columns, u, v) = match surface {
-        Surface::Spline {
-            u_knots,
-            v_knots,
-            points,
-        } => (
-            points.len(),
-            points.first()?.len(),
-            u_knots.len(),
-            v_knots.len(),
-        ),
-        Surface::RationalSpline {
-            u_knots,
-            v_knots,
-            homogeneous,
-        } => (
-            homogeneous.len(),
-            homogeneous.first()?.len(),
-            u_knots.len(),
-            v_knots.len(),
-        ),
-        _ => return None,
+/// The net with its parameters exchanged.
+fn exchanged(net: &Nurbs) -> Option<Nurbs> {
+    let mut pw = Vec::new();
+    for j in 0..net.nv {
+        for i in 0..net.nu {
+            pw.extend(control(net, i, j)?);
+        }
+    }
+    Some(Nurbs {
+        p: net.q,
+        q: net.p,
+        nu: net.nv,
+        nv: net.nu,
+        u: net.v.clone(),
+        v: net.u.clone(),
+        pw,
+    })
+}
+
+/// Whether `knots` of degree `p` begin and end with `p + 1` equal ones, so that the net ends on its
+/// first and last control.
+fn clamped(knots: &[f64], p: usize) -> bool {
+    let same = |w: &[f64]| w.windows(2).all(|w| matches!(w, [a, b] if a == b));
+    let last = knots.len().checked_sub(p + 1);
+    let (first, last) = (knots.get(..=p), last.and_then(|i| knots.get(i..)));
+    first.zip(last).is_some_and(|(a, b)| same(a) && same(b))
+}
+
+/// The net on its first and its last row along v alone, and at most how far `net` lies from it. Rows
+/// that are raised from two (to a higher degree, or cut at more knots) each lie between them by the mean of
+/// their knots, and a surface is no further from another with its knots than their controls are.
+/// `far` is at most how far the wall is from `about`, `long` how long it is.
+fn two_rows(net: &Nurbs, about: Vec3, [far, long]: [f64; 2]) -> Option<(Nurbs, f64)> {
+    let last = net.nv.checked_sub(1).filter(|last| *last > 0)?;
+    if !clamped(&net.v, net.q) {
+        return None;
+    }
+    let (from, to) = (*net.v.first()?, *net.v.last()?);
+    let mut pw = Vec::new();
+    let mut off: f64 = 0.0;
+    for i in 0..net.nu {
+        let (a, b) = (control(net, i, 0)?, control(net, i, last)?);
+        pw.extend(a.into_iter().chain(b));
+        for j in 1..last {
+            let knots = net.v.get(j + 1..=j + net.q)?;
+            let mean = knots.iter().sum::<f64>() / net.q as f64;
+            let share = (mean - from) / (to - from);
+            let [x, y, z, w] = control(net, i, j)?;
+            let mut apart = [0.0; 4];
+            for (d, (h, (p, q))) in apart
+                .iter_mut()
+                .zip([x, y, z, w].iter().zip(a.iter().zip(&b)))
+            {
+                *d = h - (p + (q - p) * share);
+            }
+            let [dx, dy, dz, dw] = apart;
+            let beside = (Vec3::new(dx, dy, dz) - about * dw).length() + far * dw.abs();
+            // Over the least weight of the two rows here.
+            let least = a[3].min(b[3]);
+            off = off.max(beside / least);
+        }
+    }
+    let rows = Nurbs {
+        q: 1,
+        nv: 2,
+        v: vec![0.0, 0.0, 1.0, 1.0],
+        pw,
+        ..net.clone()
     };
-    Some([[rows, u], [columns, v]])
+    (off <= STRAIGHT * long).then_some((rows, off * (1.0 + FRAME_ROOM)))
+}
+
+/// The surface's own stretch where no straight lines are read off it: how far a disc as strongly curved
+/// in all, `Ω = ∫ |K| dA`, falls short of closing when it is laid flat with its radii kept, `Ω / 6π` of its
+/// length round (Bertrand, Diguet and Puiseux). In doubles, by the middles of about
+/// [`PLACED`]² cells.
+fn curved(net: &Nurbs, about: Vec3) -> f64 {
+    let cells = |knots: &[f64], p: usize, n: usize| {
+        let spans = flat::spans(knots, p, n);
+        let each = PLACED.div_ceil(spans.len().max(1));
+        let cut = move |(k, [lo, hi]): (usize, [f64; 2])| {
+            let step = (hi - lo) / each as f64;
+            (0..each).map(move |i| (k, lo + step * (i as f64 + 0.5), step))
+        };
+        spans.into_iter().flat_map(cut).collect::<Vec<_>>()
+    };
+    let (us, vs) = (cells(&net.u, net.p, net.nu), cells(&net.v, net.q, net.nv));
+    let mut sum = 0.0;
+    for &(ku, u, du) in &us {
+        for &(kv, v, dv) in &vs {
+            let about = about.to_array();
+            let pd = nurbs_partials_over_piece_about(net, ku, kv, u, u, v, v, 2, about);
+            let Some(here) = pd.ok().as_ref().and_then(Local::of) else {
+                continue;
+            };
+            let [l, m, n] = here.form.map(Ivl::mid);
+            let [a, b] = here.dual.map(mid);
+            // The duals' parallelogram is the tangents' turned inside out.
+            let area = a.cross(b).length();
+            sum += (l * n - m * m).abs() * area * du * dv;
+        }
+    }
+    sum / (6.0 * PI)
 }
 
 /// The point of the wall found for the anchor, or for the side the flat is read from.
@@ -329,47 +408,120 @@ pub(super) struct Foot {
     pub ruling: Vec3,
 }
 
-/// The wall's point nearest `near`, less `near`, its normal and its ruling.
+/// The wall's point nearest `near`, less `near`, its normal and its ruling. What the wall may be off being
+/// flat is held against [`AS_FLAT`] of its size.
 ///
 /// # Errors
-/// `NotSpline`, `NotFinite`, `CurvatureNotZero` and `Crease` of the certificate; `NoRulings` where no
-/// parameter runs along straight lines; `AtApex` where they meet there, and those of [`Read3::nearest`].
+/// `NotSpline`; `Stretches`, `Crease` and `NoRulings` where it doesn't unroll; `AtApex` where the rulings
+/// meet there, and those of [`Read3::nearest`].
 pub(super) fn foot(k: &Kernel, surface: &Surface, near: Vec3) -> Result<Foot> {
-    Read3::new(k, surface, near)?.foot(near)
+    let read = Read3::new(k, surface, near)?;
+    read.unrolled(AS_FLAT * read.long)?;
+    read.foot(near)
+}
+
+/// A wall unrolled from its first ruling on.
+struct Unrolled {
+    cells: Vec<Cell>,
+    kinks: Vec<Kink>,
+    /// The pose one turn on, where the last ruling runs on into the first.
+    round: Option<Pose>,
 }
 
 impl Read3 {
     fn new(k: &Kernel, surface: &Surface, near: Vec3) -> Result<Read3> {
+        k.check_cancelled(OP)?;
         let not_spline = || fail(DevelopFailure::NotSpline);
-        let [u, v] = counts(surface).ok_or_else(not_spline)?;
-        // Two controls on four knots: degree 1, one piece.
-        let turned;
-        let surface = if v == [2, 4] {
-            surface
-        } else if u == [2, 4] {
-            turned = exchanged(surface);
-            &turned
-        } else {
-            return Err(fail(DevelopFailure::NoRulings));
+        let net = flat::net(surface)?;
+        let (mut long, mut far): (f64, f64) = (0.0, 0.0);
+        let mut first: Option<Vec3> = None;
+        for c in net.pw.chunks_exact(4) {
+            let &[x, y, z, w] = c else { continue };
+            let p = Vec3::new(x, y, z) * (1.0 / w);
+            long = long.max((p - *first.get_or_insert(p)).length());
+            far = far.max((p - near).length());
+        }
+        let long = 2.0 * long;
+        let rows = two_rows(&net, near, [far, long]);
+        let rows = rows.or_else(|| two_rows(&exchanged(&net)?, near, [far, long]));
+        let Some((net, mut beside)) = rows else {
+            let share = curved(&net, near);
+            return Err(fail(if share > NO_STRETCH {
+                DevelopFailure::Stretches { share }
+            } else {
+                DevelopFailure::NoRulings
+            }));
         };
-        let (flat, round) = certify_round(k, surface)?;
-        let net = flat.nurbs();
-        let spans: Vec<Span> = flat
-            .cells()
-            .iter()
-            .filter_map(|&[ku, _]| {
-                let u = [*net.u.get(ku)?, *net.u.get(ku + 1)?];
-                Some(Span { ku, u })
-            })
-            .collect();
-        if spans.is_empty() {
-            return Err(not_spline());
+        let spans = flat::spans(&net.u, net.p, net.nu);
+        let spans: Vec<Span> = spans.into_iter().map(|(ku, u)| Span { ku, u }).collect();
+        let last = net.nu.checked_sub(1).filter(|_| !spans.is_empty());
+        let last = last.ok_or_else(not_spline)?;
+        let apart = |j: usize| {
+            let point =
+                |i: usize| control(&net, i, j).map(|[x, y, z, w]| Vec3::new(x, y, z) * (1.0 / w));
+            let apart = point(0).zip(point(last));
+            apart.map_or(f64::INFINITY, |(a, b)| (a - b).length())
+        };
+        let gap = apart(0).max(apart(1));
+        let meets = clamped(&net.u, net.p) && gap <= STRAIGHT * long;
+        if meets {
+            beside += gap * (1.0 + FRAME_ROOM);
         }
         Ok(Read3 {
-            flat,
+            net,
             spans,
-            round,
+            meets,
+            beside,
+            long,
             about: near,
+        })
+    }
+
+    /// The wall unrolled, flat and without a crease so far that it uses up no more than a [`PART`] of `target` each.
+    ///
+    /// # Errors
+    /// `Stretches`, `Crease`; `AtApex` where no rail is proved regular.
+    fn unrolled(&self, target: f64) -> Result<Unrolled> {
+        let Some((cells, turn)) = rail::unroll(&self.net, &self.spans, self.long, self.about)
+        else {
+            let share = curved(&self.net, self.about);
+            return Err(fail(if share * self.long > target {
+                DevelopFailure::Stretches { share }
+            } else {
+                DevelopFailure::AtApex
+            }));
+        };
+        let share = cells.iter().map(Cell::stretch).fold(0.0, f64::max);
+        if !(share * self.long <= PART * target) {
+            return Err(fail(DevelopFailure::Stretches { share }));
+        }
+        let after = cells.iter().skip(1).chain(cells.first());
+        let kinks: Vec<Kink> = cells
+            .iter()
+            .zip(after)
+            .map(|(a, b)| Kink::between(a, b))
+            .collect();
+        // At the rail and both rows; where the rulings meet there is no tangent plane.
+        let smooth = |(kink, cell): (&Kink, &Cell)| {
+            let rows = cell.rows(cell.end(true)).chain([0.0]);
+            let at = rows.map(|s| kink.at(iv(s)).unwrap_or(f64::INFINITY));
+            at.fold(0.0, f64::max) * self.long <= PART * target
+        };
+        let inner = cells.len().saturating_sub(1);
+        let creased = kinks
+            .iter()
+            .zip(&cells)
+            .take(inner)
+            .find(|one| !smooth(*one));
+        if let Some((_, cell)) = creased {
+            let knot = cell.mid + cell.end(true);
+            return Err(fail(DevelopFailure::Crease { direction: 0, knot }));
+        }
+        let round = self.meets && kinks.iter().zip(&cells).skip(inner).all(smooth);
+        Ok(Unrolled {
+            cells,
+            kinks,
+            round: round.then_some(turn),
         })
     }
 
@@ -387,7 +539,7 @@ impl Read3 {
     }
 
     fn partials(&self, span: Span, [u, v]: [f64; 2], order: usize) -> Option<Partials<Ivl>> {
-        let net = self.flat.nurbs();
+        let net = &self.net;
         let about = self.about.to_array();
         let read =
             || nurbs_partials_over_piece_about(net, span.ku, net.q, u, u, v, v, order, about);
@@ -403,7 +555,7 @@ impl Read3 {
     /// near; `OffSurface` where the nearest is an end of the wall and `p` lies beside it.
     fn nearest(&self, p: Vec3) -> Result<(usize, [f64; 2], f64)> {
         let unread = || fail(DevelopFailure::NotSpline);
-        let net = self.flat.nurbs();
+        let net = &self.net;
         let ends = net.v.first().zip(net.v.last());
         let ends = ends.map(|(a, b)| [*a, *b]).ok_or_else(unread)?;
         let mut tried: Vec<(f64, usize, [f64; 2])> = Vec::new();
@@ -549,6 +701,8 @@ pub(super) struct Ask<'a> {
     pub t: [f64; 2],
     pub ends: [&'a Read; 2],
     pub target: f64,
+    /// At most how far along the flat the whole curve gets from the anchor.
+    pub reach: f64,
     /// Whether the step only leads from the anchor to a curve: it is followed, with no cubic.
     pub lead: bool,
     /// The flat point at a parameter.
@@ -566,7 +720,7 @@ impl Wall {
     /// wall lies nearest `on`.
     ///
     /// # Errors
-    /// Those of [`foot`]; `AtApex` where no rail is proved regular.
+    /// Those of [`foot`], the wall held against `target`, or [`AS_FLAT`] of its size where that is less.
     pub(super) fn new(
         k: &Kernel,
         surface: &Surface,
@@ -574,17 +728,16 @@ impl Wall {
         on: Vec3,
     ) -> Result<(Wall, [Foot; 2])> {
         let read = Read3::new(k, surface, near)?;
+        let Unrolled {
+            cells,
+            kinks,
+            round,
+        } = read.unrolled(AS_FLAT * read.long)?;
         let at_apex = || fail(DevelopFailure::AtApex);
         let (span, uv, size) = read.nearest(near)?;
         let foot = Foot::of(&read.at(span, uv).ok_or_else(at_apex)?);
         let side = if on == near { foot } else { read.foot(on)? };
-        let net = read.flat.nurbs();
-        let made = rail::unroll(net, &read.spans, size, read.about);
-        let (cells, turn) = made.ok_or_else(at_apex)?;
         let ranges = cells.iter().map(Cell::ranges).collect();
-        let after = cells.iter().skip(1).chain(cells.first());
-        let kinks = cells.iter().zip(after).map(|(a, b)| rail::jump(a, b));
-        let kinks = kinks.collect();
         let [u, _] = uv;
         let held = |c: &Cell| {
             let [lo, hi] = c.ends;
@@ -620,7 +773,8 @@ impl Wall {
             ranges,
             kinks,
             known,
-            round: read.round.then_some(turn),
+            round,
+            beside: read.beside,
             ends: ends.ok_or_else(at_apex)?,
             cells,
             anchor,
@@ -666,8 +820,8 @@ impl Wall {
         next.and_then(span) != span(i)
     }
 
-    /// The angle between the pieces at the end `up` of the cell `i`.
-    fn kink(&self, i: usize, up: bool) -> Option<f64> {
+    /// How the pieces differ at the end `up` of the cell `i`.
+    fn kink(&self, i: usize, up: bool) -> Option<Kink> {
         let before = if up {
             i
         } else {
@@ -698,7 +852,7 @@ impl Wall {
         let turn = TWO_PI / (last - first);
         let folded = Folded {
             p,
-            p_rad: (p_rad + node.off) * FRAME,
+            p_rad: (p_rad + node.off + self.beside) * FRAME,
             d,
             d_rad: (d_rad + speed * node.bend * node.off) * FRAME,
             u: (cell.mid + node.x - first) * turn + node.turns * TWO_PI,
@@ -726,13 +880,15 @@ impl Wall {
         let h = (iv(t1) - iv(t0)).hi;
         let c = ask.piece.rates().map(|c| c * FRAME);
         let [c1, ..] = c;
-        let tube = self.tube(&here, ask, None).ok_or_else(apex)?;
+        let tube = self.tube(&here, ask, None)?;
         let lean = (tube.phi).mag();
         if !(lean < PI) {
             return Err(Halve::Unclear(DevelopFailure::BehindApexCut));
         }
         let [mut second, fourth] = sizes(&tube.own, &tube, c).ok_or_else(apex)?;
-        let mut remainder = hermite::remainder(h, fourth).min(0.25 * h * h * second);
+        // What the wall's stretch makes of the whole way from the anchor.
+        let stretched = tube.stretch * ask.reach;
+        let mut remainder = hermite::remainder(h, fourth).min(0.25 * h * h * second) + stretched;
         if ask.lead {
             remainder = 0.0;
         }
@@ -759,7 +915,7 @@ impl Wall {
         }
         // What reaches over the knot lines at the ends of the piece.
         let steady = tube.across.lo > 0.0 || tube.across.hi < 0.0;
-        let mut chord = 0.0;
+        let mut chord = stretched;
         let mut bend = tube.own.bend(tube.s).ok_or_else(apex)?;
         for (up, by) in self.reaches(&here, &tube).ok_or_else(apex)? {
             let Some(kink) = self
@@ -773,7 +929,8 @@ impl Wall {
                 let off = DevelopFailure::OffSurface { t: ask.t };
                 return Err(Halve::Unclear(off));
             };
-            let both = self.tube(&here, ask, Some(up)).ok_or_else(apex)?;
+            let both = self.tube(&here, ask, Some(up))?;
+            let kink = kink.at(both.s).ok_or_else(apex)?;
             let beside = both.beside.as_ref().ok_or_else(apex)?;
             let [there, _] = sizes(beside, &both, c).ok_or_else(apex)?;
             let [mine, _] = sizes(&both.own, &both, c).ok_or_else(apex)?;
@@ -783,7 +940,7 @@ impl Wall {
             let pad = here.off + end.off + 2.0 * snap + self.known;
             let time = (pad / both.across.mig()).min(h);
             let spilt = jump * time * time + 4.0 / 27.0 * h * jump * time + turned;
-            let by_chord = 0.25 * h * h * mine.max(there) + turned;
+            let by_chord = 0.25 * h * h * mine.max(there) + turned + both.stretch * ask.reach;
             second = second.max(mine).max(there);
             chord += turned;
             if ask.lead {
@@ -937,8 +1094,25 @@ impl Wall {
     }
 
     /// Where the step from `here` stays (module docs), on its own piece and, with `beside`, on the one past
-    /// that end of it too.
-    fn tube(&self, here: &Node, ask: &Ask<'_>, beside: Option<bool>) -> Option<Tube> {
+    /// that end of it too. Refused where the wall isn't proved regular there, or stretches by more than a
+    /// [`PART`] of the target.
+    fn tube(
+        &self,
+        here: &Node,
+        ask: &Ask<'_>,
+        beside: Option<bool>,
+    ) -> std::result::Result<Tube, Halve> {
+        let tube = self.boxed(here, ask, beside);
+        let tube = tube.ok_or(Halve::Unclear(DevelopFailure::AtApex))?;
+        let share = tube.stretch;
+        if share * ask.reach <= PART * ask.target {
+            Ok(tube)
+        } else {
+            Err(Halve::Unclear(DevelopFailure::Stretches { share }))
+        }
+    }
+
+    fn boxed(&self, here: &Node, ask: &Ask<'_>, beside: Option<bool>) -> Option<Tube> {
         let ([f0, _], [t0, t1]) = (ask.ends, ask.t);
         let whole = Ivl::new(0.0, (iv(t1) - iv(t0)).hi);
         let [_, c2, ..] = ask.piece.rates();
@@ -1007,8 +1181,9 @@ impl Wall {
             let to = (du, iv(here.s) + within(pad) + ds, place.phi + turn);
             let held = holds(u, to.0) && holds(s, to.1) && holds(phi, to.2) && reach <= far;
             if held {
-                let stretch = (r.off(s) / r.wide(s)).square().hi;
-                return (stretch <= STRETCH).then_some(Tube {
+                let share = |r: &Ranges| 0.5 * (r.off(s) / r.wide(s)).square().hi;
+                let stretch = other.iter().map(share).fold(share(&r), f64::max);
+                return Some(Tube {
                     u,
                     s,
                     phi,
@@ -1016,6 +1191,7 @@ impl Wall {
                     across,
                     own: r,
                     beside: other,
+                    stretch: stretch * (1.0 + ROUNDING),
                 });
             }
             (u, s, phi, far) = (wider(to.0), wider(to.1), wider(to.2), 1.1 * reach);

@@ -263,7 +263,7 @@ fn refusal(e: DevelopRefused) -> PanelRefusal {
         // A panel's chart is a plane's, a roll's or a cone's: a spline surface's refusals aren't met.
         DevelopRefused::Unreadable
         | DevelopRefused::NoDirection
-        | DevelopRefused::Stretches
+        | DevelopRefused::Stretches { .. }
         | DevelopRefused::Crease
         | DevelopRefused::NoRulings
         | DevelopRefused::PastEnd

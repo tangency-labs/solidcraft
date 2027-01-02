@@ -375,10 +375,12 @@ impl FlatAnchor {
     /// of its parameters, that unrolls ([`fold_wall`]). The wall's straight lines stand for the
     /// rulings, and the direction square to them for the parallel.
     ///
-    /// The certificate that the wall unrolls is made here, once for all curves folded from the anchor.
+    /// The wall is unrolled here, once for all curves folded from the anchor. One that is flat only nearly, as
+    /// one read from a file is, is taken where that changes a length by less than a curve's bound has
+    /// room for, and it is counted there.
     ///
     /// # Errors
-    /// `NotFinite`; `NotSpline`, `CurvatureNotZero` and `Crease` where the wall isn't proved to unroll;
+    /// `NotFinite`; `NotSpline`, `Stretches` and `Crease` where the wall doesn't unroll;
     /// `NoRulings` where its straight lines can't be read; `NoUnitDirection` for an outward
     /// direction along the surface, an `up` square to the ruling, or a point `near` with no one nearest place;
     /// `AtApex` where the rulings meet; `OffSurface` for a point beside an end of the wall.
@@ -737,6 +739,7 @@ fn fold_as(
         u: [f64::INFINITY, f64::NEG_INFINITY],
         here: None,
         lead: false,
+        reach: far + length,
         chord: 0.0,
     };
     if let Round::Wall(wall) = &anchor.round {
@@ -1189,6 +1192,8 @@ struct Follow<'a> {
     /// Where the flat has been rolled to on a wall, and whether only to get to the curve's start.
     here: Option<Node>,
     lead: bool,
+    /// At most how far along the flat the curve gets from the anchor.
+    reach: f64,
     /// How far the last step's chord may lie from the fold, on a wall.
     chord: f64,
 }
@@ -1263,6 +1268,7 @@ impl Follow<'_> {
                 ends: [f0, f1],
                 target: self.target,
                 lead: self.lead,
+                reach: self.reach,
                 flat: &flat,
             };
             let lift = match wall.step(here, &ask) {

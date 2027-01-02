@@ -31,7 +31,7 @@ fn failure(why: DevelopFailure) -> DevelopRefused {
         DevelopFailure::NotCertified { .. } => DevelopRefused::NotCertified,
         DevelopFailure::NotFinite => DevelopRefused::NotFinite,
         DevelopFailure::NoUnitDirection => DevelopRefused::NoDirection,
-        DevelopFailure::CurvatureNotZero { .. } => DevelopRefused::Stretches,
+        DevelopFailure::Stretches { share } => DevelopRefused::Stretches { share },
         DevelopFailure::Crease { .. } => DevelopRefused::Crease,
         DevelopFailure::NoRulings => DevelopRefused::NoRulings,
         DevelopFailure::OffSurface { .. } => DevelopRefused::PastEnd,
@@ -51,6 +51,7 @@ fn failure(why: DevelopFailure) -> DevelopRefused {
         | DevelopFailure::VertexGap { .. }
         | DevelopFailure::NoCertifiedInverse { .. }
         | DevelopFailure::NotSpline
+        | DevelopFailure::CurvatureNotZero { .. }
         | DevelopFailure::Singular { .. }
         | DevelopFailure::SegmentCrossesLoop { .. }
         | DevelopFailure::PastFocal { .. }

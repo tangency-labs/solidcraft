@@ -154,6 +154,11 @@ pub enum DevelopFailure {
     /// The surface's straight lines run along neither of its parameters as one straight piece each
     /// (degree 1 on two rows of controls), so they can't be read off it.
     NoRulings,
+    /// The surface is curved both ways, so that lengths on it change when it is laid flat.
+    Stretches {
+        /// By about what share of themselves, at most.
+        share: f64,
+    },
     /// A coefficient of the Gaussian curvature's numerator on one knot cell is not zero within its
     /// enclosure: the surface does not lie flat there.
     CurvatureNotZero {
@@ -260,6 +265,7 @@ impl DevelopFailure {
             | Self::NotRuling { .. }
             | Self::NotSpline
             | Self::NoRulings
+            | Self::Stretches { .. }
             | Self::CurvatureNotZero { .. }
             | Self::Crease { .. }
             | Self::OffFlat { .. }
@@ -358,6 +364,10 @@ impl core::fmt::Display for DevelopFailure {
             Self::NotSpline => f.write_str("the surface or curve has no B-spline form to read"),
             Self::NoRulings => f.write_str(
                 "the surface's straight lines run along neither of its parameters in one piece",
+            ),
+            Self::Stretches { share } => write!(
+                f,
+                "the surface does not lie flat: lengths on it change by up to {share} of themselves"
             ),
             Self::CurvatureNotZero {
                 cell,

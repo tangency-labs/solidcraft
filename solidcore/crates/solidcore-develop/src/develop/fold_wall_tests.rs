@@ -248,7 +248,8 @@ fn round_walls_as_splines_agree_with_their_closed_forms() {
                         );
                     }
                     let [ea, eb] = [ends(&a), ends(&b)];
-                    assert!((ea[1] - eb[1]).length() < 1e-8, "{:?}", ea[1] - eb[1]);
+                    let apart = (ea[1] - eb[1]).length();
+                    assert!(apart <= a.bound + b.bound + 1e-8, "{apart:e}");
                 }
             }
         }
@@ -399,11 +400,14 @@ fn walls_that_dont_unroll_are_refused() {
         let e = turned(s, [0.3, 0.2, 0.1], [0.3, 0.2, 1.0], 0.0, false).unwrap_err();
         *e.develop_failure().unwrap()
     };
-    assert_eq!(why(&sphere_octant()), DevelopFailure::NoRulings);
-    assert!(matches!(
-        why(&saddle()),
-        DevelopFailure::CurvatureNotZero { .. }
-    ));
+    let share = |s: &Surface| match why(s) {
+        DevelopFailure::Stretches { share } => share,
+        other => panic!("{other:?}"),
+    };
+    // An eighth of a sphere: a total curvature of π / 2, over 6π.
+    let octant = share(&sphere_octant());
+    assert!((octant - 1.0 / 12.0).abs() < 1e-3, "{octant}");
+    assert!(share(&saddle()) > 1e-3);
     assert!(matches!(
         why(&roof()),
         DevelopFailure::Crease { .. } | DevelopFailure::NoRulings
@@ -416,10 +420,7 @@ fn walls_that_dont_unroll_are_refused() {
     ];
     let knots = vec![0.0, 0.0, 1.0, 1.0];
     let twisted = plain(rows, knots.clone(), knots);
-    assert!(matches!(
-        why(&twisted),
-        DevelopFailure::CurvatureNotZero { .. }
-    ));
+    assert!(share(&twisted) > 1e-3);
 }
 
 /// The rulings of a tangent developable turn: a small figure on it closes and keeps its lengths.
@@ -527,4 +528,101 @@ fn a_hundred_curves_on_a_wall_timed() {
     }
     let all = from.elapsed();
     println!("anchor {ready:?}; 100 curves, {pieces} pieces: {all:?}");
+}
+
+/// The surface as a file gives it: its straight lines raised to degree 3 and cut once, turned by 37° about
+/// a skew axis, moved far off, and every coordinate cut to `digits` after the point.
+fn read_back(surface: &Surface, off: Vec3, digits: f64) -> (Surface, impl Fn(Vec3) -> Vec3) {
+    let Surface::Spline {
+        u_knots, points, ..
+    } = surface.clone()
+    else {
+        panic!("no weights here")
+    };
+    let axis = Vec3::new(1.0, 2.0, 2.0) * (1.0 / 3.0);
+    let (s, c) = det::sin_cos(37.0_f64.to_radians());
+    let moved = move |p: Vec3| p * c + axis.cross(p) * s + axis * (axis.dot(p) * (1.0 - c)) + off;
+    // Cubic on [0, 1] with a knot at 0.4: each control at the mean of its knots.
+    let shares = [0.0, 0.4 / 3.0, 1.4 / 3.0, 2.4 / 3.0, 1.0];
+    let cut = |x: f64| (x * digits).round() / digits;
+    let points = points.iter().map(|row| {
+        let (a, b) = (Vec3::from_array(row[0]), Vec3::from_array(row[1]));
+        let at = |s: &f64| moved(a + (b - a) * *s).to_array().map(cut);
+        shares.iter().map(at).collect()
+    });
+    let v_knots = vec![0.0, 0.0, 0.0, 0.0, 0.4, 1.0, 1.0, 1.0, 1.0];
+    (plain(points.collect(), u_knots, v_knots), moved)
+}
+
+/// A wall read from a file, its coordinates rounded and its straight lines of degree 3, is followed within
+/// the bound, the rounding in it.
+#[test]
+fn a_wall_read_from_a_file_is_followed() {
+    let k = Kernel::default();
+    let l = line([0.0, 0.0], [arc(20.0), 10.0]);
+    for xs in [vec![-40.0, 40.0], vec![-40.0, 7.0, 40.0]] {
+        for off in [Vec3::ZERO, Vec3::new(2000.0, -1000.0, 500.0)] {
+            let (wall, moved) = read_back(&parabola(&xs), off, 1e9);
+            let way = |d: [f64; 3]| moved(Vec3::from_array(d)) - moved(Vec3::ZERO);
+            let at = moved(Vec3::ZERO);
+            let side = (at, way([0.0, -1.0, 0.0]));
+            let up = way([0.0, 0.0, 1.0]);
+            let anchor =
+                FlatAnchor::on_wall(&k, &wall, at, side, up, (Vec2::ZERO, 0.0), false).unwrap();
+            let made = folded(&anchor, &l, [0.0, 1.0], 1e-5).unwrap();
+            let far = furthest(&made, &l, [0.0, 1.0], &|p| moved(on_parabola(p)), 1e-8);
+            assert!(
+                made.bound <= 1e-5 && far <= 1e-5,
+                "{far:e} {:e}",
+                made.bound
+            );
+            let long = arc(20.0).hypot(10.0);
+            assert!((length(&made) - long).abs() < 1e-4);
+        }
+    }
+}
+
+/// The wall through two lines that turn from each other, `y = lift x z / 100`. Along its middle it
+/// stretches most, by half the square of `lift / 20`.
+fn twisted(lift: f64) -> Surface {
+    let rows = vec![
+        vec![[0.0, 0.0, 0.0], [0.0, 0.0, 10.0]],
+        vec![[10.0, 0.0, 0.0], [10.0, lift, 10.0]],
+    ];
+    let knots = vec![0.0, 0.0, 1.0, 1.0];
+    plain(rows, knots.clone(), knots)
+}
+
+/// How far from flat a wall is, by hand: refused with that, and followed where it is next to nothing.
+#[test]
+fn a_twisted_walls_stretch_is_named_or_counted() {
+    let on = |lift: f64| {
+        turned(
+            &twisted(lift),
+            [5.0, 0.0, 5.0],
+            [0.0, -1.0, 0.0],
+            0.0,
+            false,
+        )
+    };
+    let e = on(4.0).unwrap_err();
+    let Some(DevelopFailure::Stretches { share }) = e.develop_failure() else {
+        panic!("{e}")
+    };
+    assert!((share - 0.02).abs() < 1e-9, "{share}");
+    // A share of 1.25e-9.
+    let anchor = on(1e-3).unwrap();
+    let l = line([-4.0, 0.0], [4.0, 0.0]);
+    let made = folded(&anchor, &l, [0.0, 1.0], 1e-6).unwrap();
+    assert!(
+        made.bound >= 1e-10 && made.bound <= 1e-6,
+        "{:e}",
+        made.bound
+    );
+    assert!((length(&made) - 8.0).abs() <= 2.0 * made.bound);
+    let why = folded(&anchor, &l, [0.0, 1.0], 1e-9).unwrap_err();
+    assert!(matches!(
+        why.develop_failure(),
+        Some(DevelopFailure::Stretches { .. })
+    ));
 }
