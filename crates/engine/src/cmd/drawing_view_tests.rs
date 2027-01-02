@@ -1849,6 +1849,195 @@ fn a_body_a_mesh_body_could_hide_is_drawn_from_the_mesh() {
     assert!(e.contains("bodies drawn from the mesh: 1 for mesh bodies, 1 for a mesh body in front"), "{e}");
 }
 
+/// The length in mm of all the strokes view `id` draws on its sheet.
+fn stroke_length(s: &Session, id: u64) -> f64 {
+    flat_strokes(s, id).0.iter().flat_map(|(path, _)| path).map(|seg| seg.length()).sum()
+}
+
+/// A view that follows Hide Edge Lines leaves out the lines of the bodies set to it, which still hide
+/// what is behind them (#37057); any other view keeps them. Lengths of the top view at 1:1 by hand: the
+/// plate's outline 2 x (40 + 30) = 140, and the label's 10 + 1 + 1 = 12 where its front side lies on the
+/// plate's. The chip lies under the label. A projected view follows its parent, `null` follows again.
+#[test]
+fn a_view_can_follow_the_designs_hidden_edge_lines() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 2, "body_name": "Plate"}));
+    for (size, corner, name) in [([10.0, 1.0, 0.5], [10.0, 0.0, 3.0], "Label"), ([4.0, 0.4, 0.3], [12.0, 0.3, 2.0], "Chip")] {
+        let [length, width, height] = size;
+        let made = json!({"length": length, "width": width, "height": height, "corner": corner, "operation": "new", "body_name": name});
+        run(&mut s, "solid.box", made);
+    }
+    run(&mut s, "drawing.create", json!({}));
+    let base = |s: &mut Session, at: [f64; 2], follow: Value| {
+        let mut p = json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": at});
+        if !follow.is_null() {
+            p["follow_edge_lines"] = follow;
+        }
+        ids::decode(run(s, "drawing.view.base", p)["view"].as_str().unwrap()).unwrap()
+    };
+    let plain = base(&mut s, [80.0, 200.0], Value::Null);
+    let follows = base(&mut s, [200.0, 200.0], json!(true));
+    let front = run(&mut s, "drawing.view.projected", json!({"parent": ids::encode(follows), "side": "below"}));
+    let front = ids::decode(front["view"].as_str().unwrap()).unwrap();
+    let lengths = |s: &Session| [plain, follows].map(|id| stroke_length(s, id));
+    let near = |got: [f64; 2], want: [f64; 2]| assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6), "{got:?}, not {want:?}");
+    near(lengths(&s), [152.0, 152.0]);
+    let front_before = stroke_length(&s, front);
+
+    run(&mut s, "body.edge_lines", json!({"body": "Label", "show": false}));
+    near(lengths(&s), [152.0, 140.0]);
+    // From the front the label is 10 x 0.5 mm, clear of the rest.
+    assert!((front_before - stroke_length(&s, front) - 21.0).abs() < 1e-6, "the projected view follows its parent");
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(reopened.drawings.iter().flat_map(|d| &d.views).filter(|v| v.settings.follow_edge_lines == Some(true)).count(), 1);
+
+    edit_view(&mut s, front, json!({"follow_edge_lines": false}));
+    assert!((front_before - stroke_length(&s, front)).abs() < 1e-6, "it sets its own");
+    let setting = run(&mut s, INSPECT, json!({"view": ids::encode(front)}))["settings"]["follow_edge_lines"].clone();
+    assert_eq!((&setting["value"], &setting["set"]), (&json!(false), &json!(false)), "{setting}");
+    edit_view(&mut s, front, json!({"follow_edge_lines": null}));
+    assert!((front_before - stroke_length(&s, front) - 21.0).abs() < 1e-6, "null follows the parent again");
+    edit_view(&mut s, follows, json!({"follow_edge_lines": false}));
+    near(lengths(&s), [152.0, 152.0]);
+}
+
+/// The same where the lines come from the mesh: a 20 mm mesh cube in front of the plate, whose outline
+/// is 80 mm. With its lines and the label's left out, the plate keeps its own 140 mm, except what the
+/// cube hides of them: nothing, as it stands inside them.
+#[test]
+fn a_mesh_body_leaves_its_hidden_edge_lines_out_of_a_view() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 2, "body_name": "Plate"}));
+    let label = json!({"length": 10, "width": 1, "height": 0.5, "corner": [10, 0, 3], "operation": "new", "body_name": "Label"});
+    run(&mut s, "solid.box", label);
+    with_mesh_cube(&mut s, [5.0, 5.0, 10.0], "edgeless");
+    let mesh = s.model.state().bodies.iter().find(|b| b.body.is_mesh()).unwrap().name.clone();
+    run(&mut s, "drawing.create", json!({}));
+    let made = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "follow_edge_lines": true}));
+    let id = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    for (hidden, want) in [(None, 232.0), (Some("Label"), 220.0), (Some(mesh.as_str()), 140.0)] {
+        if let Some(body) = hidden {
+            run(&mut s, "body.edge_lines", json!({"body": body, "show": false}));
+        }
+        let got = stroke_length(&s, id);
+        assert!((got - want).abs() < 1e-3, "{hidden:?}: {got}, not {want}");
+    }
+}
+
+/// A box `size` with its corner at `corner`, a body of its own.
+fn own_box(s: &mut Session, name: &str, size: [f64; 3], corner: [f64; 3]) {
+    let [length, width, height] = size;
+    let made = json!({"length": length, "width": width, "height": height, "corner": corner, "operation": "new", "body_name": name});
+    run(s, "solid.box", made);
+}
+
+/// The length of what a 1:1 `side` view of the design draws that follows hidden edge lines, visible
+/// lines only and with hidden ones.
+fn followed_lengths(s: &mut Session, side: &str) -> [f64; 2] {
+    if s.open_drawing.is_none() {
+        run(s, "drawing.create", json!({}));
+    }
+    ["visible", "visible_hidden"].map(|style| {
+        let view = json!({"sheet": "Sheet 1", "view": side, "scale": "1:1", "follow_edge_lines": true, "visual_style": style});
+        let made = run(s, "drawing.view.base", view);
+        stroke_length(s, ids::decode(made["view"].as_str().unwrap()).unwrap())
+    })
+}
+
+/// A line can lie partly under one left out and partly under one that is drawn (#37057). Two strips,
+/// `at` and 40 - `at` long, stand end to end over a 40 x 30 mm plate, their front sides level with
+/// its. With the lines of the second left out the plate keeps its whole outline, 140 mm, drawn once.
+/// The first strip adds its back and its inner end, `at` + 5; the rest of it lies on the outline.
+#[test]
+fn a_line_partly_under_one_left_out_is_drawn_whole_and_once() {
+    for at in [10.0, 20.0, 25.0, 30.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 2, "body_name": "Plate"}));
+        own_box(&mut s, "Drawn", [at, 5.0, 2.0], [0.0, 0.0, 3.0]);
+        own_box(&mut s, "Left out", [40.0 - at, 5.0, 2.0], [at, 0.0, 3.0]);
+        run(&mut s, "body.edge_lines", json!({"body": "Left out", "show": false}));
+        let want = 140.0 + at + 5.0;
+        for got in followed_lengths(&mut s, "top") {
+            assert!((got - want).abs() < 1e-6, "{at}: {got}, not {want}");
+        }
+    }
+}
+
+/// A line under one left out shows only when no body whose lines are drawn hides it (#37057). A box
+/// 10 mm square lies under a 40 mm plate, and over the plate, on the same place, another whose lines
+/// are left out: the top view shows the plate's 160 mm, and the lower box's 40 mm only as hidden
+/// lines. With the plate moved aside the lower box shows in the upper one's place.
+#[test]
+fn a_line_under_one_left_out_stays_hidden_behind_a_body_between() {
+    for (plate_x, want) in [(0.0, [160.0, 200.0]), (60.0, [200.0, 200.0])] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [15, 15, 0], "body_name": "Rear"}));
+        own_box(&mut s, "Mid", [40.0, 40.0, 5.0], [plate_x, 0.0, 10.0]);
+        own_box(&mut s, "Front", [10.0, 10.0, 5.0], [15.0, 15.0, 20.0]);
+        run(&mut s, "body.edge_lines", json!({"body": "Front", "show": false}));
+        let got = followed_lengths(&mut s, "top");
+        assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6), "plate at {plate_x}: {got:?}, not {want:?}");
+    }
+}
+
+/// The same where the lines come from the mesh, under a 20 mm mesh cube: 80 mm for the chip.
+#[test]
+fn a_line_under_a_mesh_bodys_left_out_one_stays_hidden_behind_a_body_between() {
+    for (plate, want) in [(true, [140.0, 220.0]), (false, [80.0, 80.0])] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 1, "corner": [5, 5, 0], "body_name": "Chip"}));
+        if plate {
+            own_box(&mut s, "Plate", [40.0, 30.0, 2.0], [0.0, 0.0, 2.0]);
+        }
+        with_mesh_cube(&mut s, [5.0, 5.0, 10.0], &format!("between-{plate}"));
+        let mesh = s.model.state().bodies.iter().find(|b| b.body.is_mesh()).unwrap().name.clone();
+        run(&mut s, "body.edge_lines", json!({"body": mesh, "show": false}));
+        let got = followed_lengths(&mut s, "top");
+        assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-3), "plate {plate}: {got:?}, not {want:?}");
+    }
+}
+
+/// Two like pins, one right behind the other in the front view (#37057): with the front one's lines
+/// left out the other's outline shows, its two sides 12 mm and the 7.4 mm of each round end, 38.8 mm.
+/// The sides are no edges but where the round wall turns away.
+#[test]
+fn a_round_bodys_sides_show_in_the_place_of_ones_left_out() {
+    let mut s = Session::default();
+    for (name, y) in [("Front", 1.7), ("Back", 21.3)] {
+        let pin = json!({"base": [3.1, y, 0.4], "radius": 3.7, "height": 12, "operation": "new", "body_name": name});
+        run(&mut s, "solid.cylinder", pin);
+    }
+    run(&mut s, "body.edge_lines", json!({"body": "Front", "show": false}));
+    for got in followed_lengths(&mut s, "front") {
+        assert!((got - 38.8).abs() < 1e-6, "{got}");
+    }
+}
+
+/// `null` lets a view follow its parent again, which a view of a linked design can't where the parent
+/// follows the hidden edge lines (#37057): the design they are read from is another one.
+#[test]
+fn a_view_of_a_linked_design_cannot_follow_its_parents_hidden_edge_lines() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 2, "body_name": "Plate"}));
+    run(&mut s, "drawing.create", json!({}));
+    let base = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "follow_edge_lines": true}));
+    let base = ids::decode(base["view"].as_str().unwrap()).unwrap();
+    let front = run(&mut s, "drawing.view.projected", json!({"parent": ids::encode(base), "side": "below"}));
+    let front = ids::decode(front["view"].as_str().unwrap()).unwrap();
+    edit_view(&mut s, front, json!({"follow_edge_lines": false}));
+    let mut drawing = (**s.drawing("test").unwrap()).clone();
+    drawing.sources[0].path = Some("other.sc".into());
+    s.doc_mut().put_drawing(std::sync::Arc::new(drawing));
+    let before = s.drawing("test").unwrap().clone();
+    for (view, set) in [(front, Value::Null), (front, json!(true)), (base, json!(true))] {
+        let e = edit_refused(&mut s, view, json!({"follow_edge_lines": set}));
+        assert!(e.contains("following the hidden edge lines of a linked design"), "{e}");
+    }
+    assert_eq!(*s.drawing("test").unwrap(), before);
+    edit_view(&mut s, base, json!({"follow_edge_lines": null}));
+    edit_view(&mut s, front, json!({"follow_edge_lines": null}));
+}
+
 /// A sheet's three views prepare the block for exact lines once between them (#13218). A mesh body
 /// beside it is drawn from its mesh in every view, not only in the view that met it first. Two
 /// copies of a part and a pin of their own: two bodies prepared, each drawn exact in every view by
@@ -5670,13 +5859,17 @@ fn a_flat_pattern_view_is_never_exploded_posed_or_configured() {
     let e = edit_refused(&mut s, id, json!({"shows": "design"}));
     assert!(e.contains("whatever the browser shows"), "{e}");
     assert_eq!((s.drawing("test").unwrap().clone(), s.undo.len()), (record.clone(), steps));
-    let cases: [(fn(&mut solidcraft_doc::drawing_view::ViewOverrides), &str); 4] = [
+    let cases: [(fn(&mut solidcraft_doc::drawing_view::ViewOverrides), &str); 5] = [
         (|o| o.exploded = Some(Exploded::View(1)), "a flat pattern view is never exploded: it draws one body's flat"),
         (|o| o.pose = Some(Pose::Study(StudyStep { id: 1, step: 0 })), "a flat pattern view has no position: it draws one body's flat"),
         (|o| o.configuration = Some(ViewConfiguration::Row(1)), configured),
         (
             |o| o.shows = Some(solidcraft_doc::drawing_view::Shows::Design),
             "a flat pattern view draws its body's flat whatever the browser shows: it can't show only what the design shows",
+        ),
+        (
+            |o| o.follow_edge_lines = Some(true),
+            "a flat pattern view draws its body's flat whatever the design hides: it can't follow its hidden edge lines",
         ),
     ];
     for (set, why) in cases {
@@ -7290,6 +7483,14 @@ fn a_cut_only_section_shows_its_cut_face_and_follows_the_part() {
         assert!(outline.iter().all(|(_, width)| (width - kind.width_mm(group)).abs() < 1e-12), "{only}: {outline:?}");
         assert!(hatching > 0, "{only}");
     }
+
+    // Following hidden edge lines leaves the face its hatching alone (#37057).
+    run(&mut s, "body.edge_lines", json!({"body": "Bar", "show": false}));
+    assert_eq!(outline_and_hatching(&s, removed).0.len(), 4, "off unless asked for");
+    edit_view(&mut s, removed, json!({"follow_edge_lines": true}));
+    let (outline, hatching) = outline_and_hatching(&s, removed);
+    assert!(outline.is_empty() && hatching > 0, "{outline:?}");
+    run(&mut s, "body.edge_lines", json!({"body": "Bar", "show": true}));
     assert!(inspect_view(&mut s, front).get("cut_only").is_none());
     assert_outline(&s, revolved, [222.0, 143.5], [238.0, 153.5]);
     assert_outline(&s, removed, [312.0, 95.0], [328.0, 105.0]);
