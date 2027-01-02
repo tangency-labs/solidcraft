@@ -1006,6 +1006,10 @@ pub struct TimelineEditResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// Why the feature fails to build, when the edit was kept with the feature in its failed
+    /// state (`Session::set_keep_failed_features`, #34504). Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Target blend type for `solid.convert_blend`.
@@ -2107,6 +2111,21 @@ pub struct TimelineRedefineParams {
     /// `timeline.inspect` prints it (in the component's coordinates) as saved.
     #[serde(default)]
     pub world: Option<bool>,
+    /// For a hole at a point of its own: what it keeps of its place exactly as saved, with the faces
+    /// it follows, whatever `params` say of it. `params` still give a place the hole can be made at.
+    /// Default: nothing.
+    #[serde(default)]
+    pub keep_place: Option<Vec<KeptPlace>>,
+}
+
+/// A part of a hole's place that `timeline.redefine` keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum KeptPlace {
+    /// Where the hole starts, and its direction.
+    Position,
+    /// The To Object point or reference it ends at.
+    To,
 }
 
 /// What `timeline.redefine` returns.
@@ -2318,7 +2337,7 @@ mod tests {
         );
         assert_keys(input_schema_for::<TimelineReorderParams>(), &["active", "after", "allow_errors", "before", "feature", "position"]);
         assert_keys(input_schema_for::<TimelineReorderManyParams>(), &["active", "after", "allow_errors", "before", "features", "position"]);
-        assert_keys(input_schema_for::<TimelineRedefineParams>(), &["command", "feature", "params", "world"]);
+        assert_keys(input_schema_for::<TimelineRedefineParams>(), &["command", "feature", "keep_place", "params", "world"]);
         assert_keys(input_schema_for::<SelectModeParams>(), &["mode"]);
     }
 

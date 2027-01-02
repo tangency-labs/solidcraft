@@ -8445,6 +8445,16 @@ impl Document {
         }
     }
 
+    /// The points of a hole at a point of its own (its position, then its To Object point) on the faces
+    /// they follow by name, where the faces are now. Empty for another feature, one that is not
+    /// built, or a hole that follows no face.
+    pub fn hole_points_on_faces_now<'a>(&self, st: &'a ModelState, f: &Feature) -> &'a [Vec3] {
+        match &f.kind {
+            FeatureKind::Hole { points: None, .. } => st.named_faces.get(&f.id).map_or(&[], Vec::as_slice),
+            _ => &[],
+        }
+    }
+
     /// An expression read with `vals` from [`Document::evaluation_values`], as the features read
     /// it: a bare number beside a parameter is in the design's length unit (#9015).
     pub fn eval_as_features(vals: &BTreeMap<String, Value>, e: &str, kind: Kind) -> Result<f64> {
@@ -36112,6 +36122,11 @@ fn frame_to_frame(p0: Vec3, r0: &crate::Mat, pk: Vec3, rk: &crate::Mat) -> crate
 /// `apply_traced` picks a cut's targets).
 fn hole_targets<'a>(st: &'a ModelState, f: &Feature) -> Vec<&'a ModelBody> {
     st.bodies.iter().filter(|b| is_hole_target(st, f, b)).collect()
+}
+
+/// The names of the bodies hole `f` cuts ([`hole_targets`]): those its saved position can lie on.
+pub fn hole_target_names(st: &ModelState, f: &Feature) -> Vec<String> {
+    hole_targets(st, f).into_iter().map(|b| b.name.clone()).collect()
 }
 
 /// The names of the bodies a hole's cut takes material from, read as the cut reads them

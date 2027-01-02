@@ -16,7 +16,7 @@ use super::CommandSpec;
 use crate::params::{bad, bool_, name_or_id_values, num, str_, string_list_or_default};
 use crate::schema::edit::{
     BlendTarget, BrokenFeature, ConvertBlendParams, ConvertBlendResult, FeatureInfo, FeatureInput, INSPECT_FEATURES_ALONE, InspectFeatures,
-    Inspected, ListedFeature, OmittedField, PickNames, SelectModeParams, SelectModeResult, SuppressChanged, TimelineComputeAllParams,
+    Inspected, KeptPlace, ListedFeature, OmittedField, PickNames, SelectModeParams, SelectModeResult, SuppressChanged, TimelineComputeAllParams,
     TimelineComputeAllResult, TimelineDeleteParams, TimelineDeleteResult, TimelineDependentsParams, TimelineDependentsResult, TimelineEditParams,
     TimelineEditResult, TimelineGroupMade, TimelineGroupParams, TimelineGroupRenamed, TimelineInspectParams, TimelineInspectResult,
     TimelineMarkerResult, TimelineMoveManyParams, TimelineMoveToGroupParams, TimelineMoved, TimelineMovedToGroup, TimelineRedefineParams,
@@ -4161,11 +4161,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 notice: None,
                 failing_joints: Vec::new(),
                 param_warnings: Vec::new(),
+                error: None,
             },
         );
     }
     s.finish_deferred_edits(None)?;
-    if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {
+    // A session that keeps failed features (#34504) keeps the edit that makes this one fail.
+    let error = s.model.result(id).and_then(|r| r.error.clone());
+    if let Some(e) = error.clone().filter(|_| !s.keep_failed_features) {
         return Err(EngineError::Other(e));
     }
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
@@ -4186,6 +4189,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             failing_joints: Vec::new(),
             notice: super::features::kept_separate_notice(s, id),
             param_warnings: Vec::new(),
+            error,
         },
     )
 }
@@ -7254,6 +7258,52 @@ fn keep_saved_values(old: &FeatureKind, new: &mut FeatureKind, kept: &Value) -> 
     Ok(())
 }
 
+/// Give hole `new` what `kept` names of the place of hole `old`, exactly as saved: the point with its
+/// expressions, its direction and frame, the To Object end, and the names of the faces those are on.
+fn keep_hole_place(old: &Feature, new: &mut Feature, kept: &[KeptPlace]) -> std::result::Result<(), &'static str> {
+    if kept.is_empty() {
+        return Ok(());
+    }
+    let (
+        FeatureKind::Hole { points: None, position, at, direction, mirror_outward, position_in_component, to, to_ref, .. },
+        FeatureKind::Hole {
+            points: None,
+            position: new_position,
+            at: new_at,
+            direction: new_direction,
+            mirror_outward: new_mirror,
+            position_in_component: new_in_component,
+            to: new_to,
+            to_ref: new_to_ref,
+            ..
+        },
+    ) = (&old.kind, &mut new.kind)
+    else {
+        return Err("`keep_place` is for a hole at a point of its own, not at sketch points");
+    };
+    let (position_kept, to_kept) = (kept.contains(&KeptPlace::Position), kept.contains(&KeptPlace::To));
+    if position_kept {
+        *new_position = *position;
+        new_at.clone_from(at);
+        new_direction.clone_from(direction);
+        *new_mirror = *mirror_outward;
+        *new_in_component = *position_in_component;
+        new.plain_face_names = old.plain_face_names;
+    }
+    if to_kept {
+        *new_to = *to;
+        new_to_ref.clone_from(to_ref);
+    }
+    // A hole's face points are its position, then its To Object point.
+    new.face_names.resize(new.kind.face_points().len(), String::new());
+    for (slot, name) in new.face_names.iter_mut().enumerate() {
+        if [position_kept, to_kept].get(slot) == Some(&true) {
+            *name = old.face_names.get(slot).cloned().unwrap_or_default();
+        }
+    }
+    Ok(())
+}
+
 /// `timeline.redefine`: [`redefine`], with what is kept under the names of the feature's bodies.
 fn redefine_keeping_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     // The selection follows a renamed body, and goes back when the edit is refused: the session
@@ -7282,6 +7332,10 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
     let id = feature_id(s, p.get("feature"), cmd)?;
     let cid = str_(p, "command").ok_or_else(|| bad(cmd, "`command` must name the feature's command"))?;
     let spec = super::find_command(cid).ok_or_else(|| bad(cmd, format!("no command `{cid}`")))?;
+    let keep_place: Vec<KeptPlace> = match p.get("keep_place") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(kept) => serde_json::from_value(kept.clone()).map_err(|_| bad(cmd, "`keep_place` must be a list of \"position\" and \"to\""))?,
+    };
     // Only modeling constructors may run here. In particular, a scratch session does not
     // isolate filesystem writes performed by export commands.
     let constructor = super::features::COMMANDS
@@ -8157,6 +8211,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
     if let Some(kept) = &kept_vectors {
         keep_saved_values(&old.kind, &mut new.kind, kept).map_err(|why| bad(cmd, why))?;
     }
+    keep_hole_place(&old, &mut new, &keep_place).map_err(|why| bad(cmd, why))?;
     super::features::check_changed_values(&s.doc, &old.kind, &new.kind, cmd)?;
     let shown_by_join = newly_shown_by_join(s, &trial, &model_before, idx);
     // A pattern of components redefined by component name (as scripts and older windows send it)

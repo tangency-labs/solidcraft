@@ -5325,7 +5325,12 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let r = super::find_command("timeline.edit").ok_or_else(|| bad(cmd, "timeline.edit"))?;
             let out = (r.run)(s, &json!({"feature": f.id, "set": set}))?;
-            return Ok(json!({"feature": f.id, "edited": f.name, key: new, "recomputed": out.get("recomputed"), "restored": out.get("restored")}));
+            let mut reply =
+                json!({"feature": f.id, "edited": f.name, key: new, "recomputed": out.get("recomputed"), "restored": out.get("restored")});
+            if let Some(error) = out.get("error") {
+                reply["error"] = error.clone();
+            }
+            return Ok(reply);
         }
         // Another curved face moves along its normal.
         if super::face::face_is_planar(s, fp, target_body) == Some(false) {

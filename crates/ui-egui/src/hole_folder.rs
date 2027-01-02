@@ -6,6 +6,7 @@
 
 use serde_json::{Value, json};
 use solidcraft_engine::doc::ids::ObjectId;
+use solidcraft_engine::doc::{Feature, FeatureKind, Mat};
 
 use crate::SolveApp;
 use crate::dialogs::Dialog;
@@ -134,14 +135,52 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
         let one = crate::dialogs::for_feature(app, id, None).ok_or("a hole in the folder can't be edited")?;
         let Some((cmd, mut redefine)) = crate::dialogs::apply_commands(app, &one)?.into_iter().next() else { continue };
         let Some(params) = redefine.get_mut("params").and_then(Value::as_object_mut) else { continue };
+        let mut keep: Option<Vec<&str>> = None;
         // A hole at a point keeps the point it was made at: its edit dialog finds the face there
         // in the model before the hole (History rolled back to it), which this one is not.
-        if let Some(solidcraft_engine::doc::FeatureKind::Hole { points: None, position, at, .. }) = app.session.doc.feature(id).map(|f| &f.kind) {
-            let place = match at {
-                Some(exprs) => json!(exprs.iter().map(|e| e.as_str()).collect::<Vec<_>>()),
-                None => json!([position.0.x, position.0.y, position.0.z]),
+        if let Some(f) = app.session.doc.feature(id)
+            && let FeatureKind::Hole { points: None, position, position_in_component, at, to, to_ref, .. } = &f.kind
+        {
+            // The edit needs a place where the model shows the hole now: on the body it was picked on
+            // and the face it follows, or in its component for a place in free space. The hole keeps
+            // the saved one.
+            let doc = &app.session.doc;
+            let st = app.session.model.state();
+            let on_faces = doc.hole_points_on_faces_now(&st, f);
+            let written = at.as_ref().and_then(|exprs| doc.eval_point(exprs).ok());
+            // One written off its face is not on it, and keeps the point it was made at there.
+            let on_face = on_faces.first().copied().filter(|p| written.is_none_or(|w| w == position.0 || *p != position.0));
+            let now = on_face.or(written).unwrap_or(position.0);
+            let on = if *position_in_component { None } else { picked_on(app, f, now) };
+            let frame = match &on {
+                Some((_, frame)) => *frame,
+                None if *position_in_component => crate::dialogs::feature_frame(&app.session, f.component),
+                None => solidcraft_engine::doc::IDENTITY,
             };
-            params.insert("position".into(), place);
+            let shown = |p: cad_values::Vec3| {
+                let p = solidcraft_engine::doc::apply_point(&frame, p);
+                json!([p.x, p.y, p.z])
+            };
+            params.insert("position".into(), shown(now));
+            let mut kept = vec!["position"];
+            // A To Object point the dialog changes, or takes away, is no longer the saved one.
+            if let (Some(to), None) = (to, to_ref) {
+                params.insert("to".into(), shown(on_faces.get(1).copied().unwrap_or(to.0)));
+                if !changed.iter().any(|(key, _)| key.as_str() == "to") {
+                    kept.push("to");
+                }
+            }
+            // Another body can be at that place, as the hole's mouth is open in this model: the one
+            // it was picked on is named.
+            params.remove("face_body");
+            if let Some((body, _)) = on {
+                // `body` comes first where both are named: it stays only for the same one.
+                if params.get("body").is_some_and(|named| *named != json!(body)) {
+                    params.remove("body");
+                }
+                params.insert("face_body".into(), json!(body));
+            }
+            keep = Some(kept);
         }
         for (key, value) in &changed {
             match value {
@@ -152,6 +191,22 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
                     params.remove(*key);
                 }
             }
+        }
+        // Sizes alone are set as they are: the hole's place is not read again. Those of a hole for sheet
+        // metal hardware are its hardware's, which its own command reads.
+        let hardware = matches!(app.session.doc.feature(id).map(|f| &f.kind), Some(FeatureKind::Hole { hardware: Some(_), .. }));
+        if keep.is_some()
+            && !hardware
+            && let Some(mut set) = sizes_alone(&app.session.doc, params, &changed)
+        {
+            // With nothing changed the hole stays as it is.
+            if changed.is_empty()
+                && let Some(FeatureKind::Hole { position_in_component, .. }) = app.session.doc.feature(id).map(|f| &f.kind)
+            {
+                set["position_in_component"] = json!(position_in_component);
+            }
+            out.push(("timeline.edit".into(), json!({"feature": id, "set": set})));
+            continue;
         }
         // A clearance hole's screw head sits only in its own recess (#17948). A folder opened
         // from numbers (a mixed one) that changes the Hole Type takes the head off: the folder's
@@ -184,9 +239,98 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
         if params.get("modeled").and_then(Value::as_bool) == Some(true) && params.contains_key("thread") {
             params.remove("allowance");
         }
+        // The edit works the place out again from where it is shown. That can be another one (on a
+        // second placement of the part at that spot, or on another body with a face there): the hole
+        // keeps its own.
+        if let Some(keep) = keep {
+            redefine["keep_place"] = json!(keep);
+        }
         out.push((cmd, redefine));
     }
     Ok(out)
+}
+
+/// What `timeline.edit` sets for the `changed` fields of a hole that is made with `params`, if they
+/// are only its diameter, depth and the sizes of its type. `None` for any other change, and where
+/// another field of the hole goes by them (a bolt, a screw head, a thread, To Object).
+fn sizes_alone(
+    doc: &solidcraft_engine::doc::Document,
+    params: &serde_json::Map<String, Value>,
+    changed: &[(&String, Option<&Value>)],
+) -> Option<Value> {
+    use solidcraft_engine::doc::expr::Kind;
+    const TYPE: [&str; 8] = ["type", "cb_diameter", "cb_depth", "cs_diameter", "cs_angle", "tip_angle", "bridge", "head_clearance"];
+    let is = |keys: &[&str]| changed.iter().any(|(key, _)| keys.contains(&key.as_str()));
+    let plain = changed.iter().all(|(key, _)| ["diameter", "depth"].contains(&key.as_str()) || TYPE.contains(&key.as_str()));
+    let others = ["clearance", "head", "thread"].iter().any(|key| params.contains_key(*key));
+    if !plain || params.contains_key("to") || (others && changed.iter().any(|(key, _)| key.as_str() != "depth")) {
+        return None;
+    }
+    // A bare number is in the design's unit, as the hole's own command reads it. A new parameter
+    // (`Name = 5`) is that command's too.
+    let text = |key: &str, kind: Kind| match params.get(key)? {
+        Value::String(text) if !text.contains('=') => Some(json!(doc.with_design_unit(text, kind))),
+        Value::Number(number) => Some(json!(doc.with_design_unit(&number.to_string(), kind))),
+        _ => None,
+    };
+    // One the hole does not have is set to none.
+    let optional = |key: &str, kind: Kind| if params.contains_key(key) { text(key, kind) } else { Some(Value::Null) };
+    let mut set = json!({});
+    if is(&["diameter"]) {
+        set["diameter"] = text("diameter", Kind::Length)?;
+    }
+    if is(&["depth"]) {
+        set["depth"] = optional("depth", Kind::Length)?;
+    }
+    if is(&TYPE) {
+        let tip = || optional("tip_angle", Kind::Angle);
+        set["hole"] = match params.get("type").and_then(Value::as_str)? {
+            // An angled bottom makes a simple blind hole a drilled one, as the hole's command does.
+            "simple" if params.contains_key("tip_angle") && params.contains_key("depth") => {
+                json!({"type": "drilled", "tip_angle": text("tip_angle", Kind::Angle)?})
+            }
+            "simple" => json!({"type": "simple"}),
+            "drilled" => json!({"type": "drilled", "tip_angle": text("tip_angle", Kind::Angle)?}),
+            "counterbore" => json!({
+                "type": "counterbore",
+                "cb_diameter": text("cb_diameter", Kind::Length)?,
+                "cb_depth": text("cb_depth", Kind::Length)?,
+                "tip_angle": tip()?,
+                "bridge": optional("bridge", Kind::Length)?,
+            }),
+            "countersink" => json!({
+                "type": "countersink",
+                "cs_diameter": text("cs_diameter", Kind::Length)?,
+                "cs_angle": text("cs_angle", Kind::Angle)?,
+                "tip_angle": tip()?,
+                "head_clearance": optional("head_clearance", Kind::Length)?,
+            }),
+            _ => return None,
+        };
+    }
+    Some(set)
+}
+
+/// The body hole `f` was picked on, whose frame its saved place `p` is in, as the model shows it, and
+/// that frame: the one with the face the hole was picked on, first of the bodies it cuts, else the
+/// body it cuts there.
+fn picked_on(app: &SolveApp, f: &Feature, p: cad_values::Vec3) -> Option<(String, Mat)> {
+    let s = &app.session;
+    let st = s.model.state();
+    let cut = solidcraft_engine::doc::hole_target_names(&st, f);
+    let world = crate::open_meshing::session_world(s);
+    let with_face = f.face_names.first().filter(|name| !name.is_empty()).and_then(|name| {
+        let (own, others): (Vec<_>, Vec<_>) = world.bodies.iter().partition(|b| cut.iter().any(|name| name == b.definition_name()));
+        own.into_iter().chain(others).find(|b| solidcraft_engine::doc::naming::face_names(b).contains(name)).map(|b| b.name.clone())
+    });
+    let body = with_face.or_else(|| crate::dialogs::hole_cut_body(s, f, p).map(|(shown, _)| shown))?;
+    let frame = s
+        .placed_document()
+        .body_frames(&st)
+        .into_iter()
+        .find(|(shown, ..)| *shown == body)
+        .map_or(solidcraft_engine::doc::IDENTITY, |(.., frame)| frame);
+    Some((body, frame))
 }
 
 /// The line the folder dialog shows over its fields.

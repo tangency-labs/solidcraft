@@ -20,7 +20,7 @@ use solidcraft_engine::io::{DxfExportProfile, DxfLinetype, DxfRole, DxfRoleStyle
 use solidcraft_ui_intent::form::{CardDelete, Quantity};
 
 use crate::SolveApp;
-use crate::dialogs::{Dialog, HOLE_FACES, Kind, edge_sel, edge_sel_on, face_sel, profile_indices};
+use crate::dialogs::{Dialog, HOLE_FACES, Kind, edge_sel, edge_sel_on, face_sel, face_sel_shown, profile_indices};
 use crate::selection::{AXES, BODIES, CURVES, EDGES, FACES, PLANAR_FACES, PROFILES, SelInput, SelectionExt as _, items, point_value as pt};
 use solidcraft_theme::Tokens;
 
@@ -31,7 +31,7 @@ const PERFORATION_LABELS: [&str; 2] = ["ui.perforate_staggered", "ui.perforate_s
 const HARDWARE_KINDS: [HardwareKind; 4] = [HardwareKind::Nut, HardwareKind::FlushNut, HardwareKind::Stud, HardwareKind::Standoff];
 const HARDWARE_LABELS: [&str; 4] = ["ui.hardware_kind_nut", "ui.hardware_kind_flush_nut", "ui.hardware_kind_stud", "ui.hardware_kind_standoff"];
 /// What the Hardware dialog passes on to the command's own keys, and the keys it keeps to itself.
-const HARDWARE_OWN_KEYS: [&str; 5] = ["single_point", "flip", "position_exprs", "all_points", "diameter_for"];
+const HARDWARE_OWN_KEYS: [&str; 6] = ["single_point", "flip", "position_exprs", "all_points", "diameter_for", "place_body"];
 
 const CORNER_KINDS: [CornerJoinKind; 3] = [CornerJoinKind::Butt, CornerJoinKind::PartialOverlap, CornerJoinKind::FullOverlap];
 
@@ -2477,9 +2477,13 @@ fn hardware_commands(
                     None => by_sketch.push((sketch, vec![point.to_string()])),
                 }
             }
-            Sel::Face { point, .. } => places.push(match crate::dialogs::single_point_at(app, extra, *point) {
+            Sel::Face { body, point, .. } => places.push(match crate::dialogs::single_point_at(app, extra, *point) {
                 Some((sketch, id)) => json!({"sketch": sketch, "points": [id], "single": true}),
-                None => json!({"position": pt(*point)}),
+                // Still at its saved place over an opening: read in the frame of the body it cuts.
+                None => match extra.get("place_body").filter(|place| body.is_empty() && place["point"] == pt(*point)) {
+                    Some(place) => json!({"position": pt(*point), "body": place["body"]}),
+                    None => json!({"position": pt(*point)}),
+                },
             }),
             _ => {}
         }
@@ -3130,7 +3134,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
                         st.sketch(sp.sketch.0).and_then(|ss| ss.sketch.point_by_ref(&id).map(|p| ss.plane.to_world(p.pos))).unwrap_or(position.0);
                     if let Some(i) = ins.first_mut() {
                         i.multi = false;
-                        i.items = vec![face_sel(s, at).unwrap_or(Sel::Face { body: String::new(), index: 0, point: at })];
+                        // Where the model shows it, as the Hole window's.
+                        i.items = vec![face_sel_shown(s, at).unwrap_or(Sel::Face { body: String::new(), index: 0, point: at })];
                     }
                     extra.insert("direction".into(), crate::dialogs::pt_expr(direction));
                     extra.insert("single_point".into(), json!({"point": pt(at), "sketch": sp.sketch.0, "id": id}));
