@@ -74,7 +74,8 @@ use solidcore::topology::brep::local_events::{
     Unclassified as LocalUnclassified,
 };
 use solidcore::topology::brep::local_operation::{
-    local_operation_moved, transformed_face_surface, FaceMotion,
+    flat_event, local_operation_moved, offset_flat_past_neighbours, transformed_face_surface,
+    FaceMotion, FlatEvent, FlatPast,
 };
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::p3::edit_brep;
@@ -90,6 +91,7 @@ use crate::session::{read_body, with_body, with_body_proof};
 use crate::trim::{cut_edges, KernelCutAt};
 use crate::{EdgeCloses, Error, OffsetRefusal, RecordEntity, Result, Unsoundness};
 
+use solidcore::error::offset::LoopCrossing;
 use solidcore::offset::draft::drafted_through;
 use solidcore::offset::flat_ends::rest_of_flat_ends;
 
@@ -817,6 +819,39 @@ fn room_answer(room: WallRoom, wall: f64) -> Result<()> {
     }
 }
 
+/// Why flat faces that pass `event` (#33705) were not moved past it: `answer`, what the layer's
+/// Booleans found, `room`, the room test's, for a move of `distance`. Where nothing of them is
+/// left, the largest move that leaves some, where known, else inward no room; no room behind
+/// them stays no room.
+fn event_refused(
+    event: FlatEvent,
+    answer: Option<FlatPast>,
+    room: Result<()>,
+    face: Option<usize>,
+    distance: f64,
+) -> Error {
+    if let Err(e) = room {
+        return e;
+    }
+    let why = match (answer, event) {
+        (Some(FlatPast::NothingLeft { largest: None }), _) if distance < 0.0 => {
+            return Error::NoRoom
+        }
+        (Some(FlatPast::NothingLeft { largest: None }), _) => {
+            return Error::Unsupported("a face moved so far that nothing of it is left on the body")
+        }
+        (Some(FlatPast::NothingLeft { largest: Some(l) }), _)
+        | (_, FlatEvent::WallEnds { largest: l }) => OffsetRefusal::PastSide { largest: l },
+        (_, FlatEvent::EdgesCross) => OffsetRefusal::LoopsCross {
+            crossing: LoopCrossing::Unmerged,
+        },
+        (_, FlatEvent::EdgeEnds | FlatEvent::NoRoom) => {
+            OffsetRefusal::EdgeVanishes { closes: None }
+        }
+    };
+    Error::OffsetRefused { face, why }
+}
+
 /// Puts `made` in `b`'s place once it meets `expect`, with the proof the result contract made
 /// on it put in `kept`, for the body to keep ([`with_body_proof`]).
 fn replace_keeping(
@@ -1075,6 +1110,25 @@ pub fn shell_noted(
     Ok(notes)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: 1, flat faces move the second way alone ([`offset_flat_past_neighbours`]), to
+    /// set it against the general move where both move a face; 2, by its cells alone.
+    pub(crate) static FLAT_PAST_ONLY: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// What a test asked of the second way ([`FLAT_PAST_ONLY`]; 0 outside tests).
+fn flat_past_only() -> u8 {
+    #[cfg(test)]
+    {
+        FLAT_PAST_ONLY.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        0
+    }
+}
+
 /// Heals the trims of a shell's result that turn too sharply for the check in a last step shorter
 /// than their edge's tolerance ([`heal_short_ended_trims`], solidcraft#40953): the walls cut each
 /// other along traces, and one can end a hair short of its corner. A trim that passes is left as
@@ -1185,8 +1239,10 @@ pub fn offset_faces_with(
                 Contract::Closed => replace_closed(k, b, moved, expect),
             };
         }
+        let only = flat_past_only();
         // faces moved in: the body must reach deeper than the move behind them
-        if distance < 0.0 {
+        let mut room = Ok(());
+        if distance < 0.0 && only == 0 {
             #[allow(
                 clippy::float_arithmetic,
                 reason = "the asked distance's size: a sign, not geometry"
@@ -1194,10 +1250,40 @@ pub fn offset_faces_with(
             let inward = -distance;
             // (Proved: the expect above proved the body, or read its proof, so it is not proved
             // again; Closed: its orientation is taken as given)
-            if let Err(e) = bare(room_answer(
+            room = bare(room_answer(
                 face_offset_room_of_proved(k, b, &picked, inward)?,
                 inward,
-            )) {
+            ));
+        }
+        // (#33705) Flat faces that pass a place where the faces of the body no longer meet as
+        // they did (one beside them ends, two of their edges meet) move by Booleans with the
+        // layer they sweep; all others move the general way, and so do those where a hole hides
+        // a wall that the layer's cells do not know (#33940). Which it is the shape says, before
+        // the body is changed: the general move is not tried after the layer's Booleans with it,
+        // nor they after it, and what they refuse with is the call's answer. (The ring below,
+        // #27064, still gives way to the general move where it fails once built, as it did
+        // before.)
+        let event = if only == 0 {
+            flat_event(k, b, &picked, distance, room.is_ok())?
+        } else {
+            Some(FlatEvent::EdgeEnds)
+        };
+        let mut past = event.is_some();
+        if let Some(event) = event {
+            match offset_flat_past_neighbours(k, b, &picked, distance, only != 2) {
+                Ok(Some(FlatPast::Moved)) => {}
+                // a wall the faces do not show there: only the layer, a solid of its own, has been
+                // cut so far, the body is as it was
+                Ok(Some(FlatPast::HidesAWall)) if only == 0 => past = false,
+                Ok(answer) => {
+                    let face = faces.first().copied();
+                    return Ok(Err(event_refused(event, answer, room, face, distance)));
+                }
+                Err(e) => return Ok(Err(status(e, &in_order(order)))),
+            }
+        }
+        if !past {
+            if let Err(e) = room {
                 return Ok(Err(e));
             }
         }
@@ -1223,8 +1309,14 @@ pub fn offset_faces_with(
         }
         // (solidcraft#38844) a closed hollow that touches another cut where the faces move: the
         // two corners part, so the hollow moves as a solid of its own
-        // (where that fails or is refused, `b` is as it was, and the general move has its turn)
-        match offset_faces_by_shell(k, b, &picked, distance) {
+        // (where that fails or is refused, `b` is as it was, and the general move has its turn;
+        // faces moved past their neighbours above are not moved again)
+        let by_shell = if past {
+            Ok(None)
+        } else {
+            offset_faces_by_shell(k, b, &picked, distance)
+        };
+        match by_shell {
             Ok(None) => {}
             Ok(Some(made)) => {
                 let placed = match contract {
@@ -1248,6 +1340,7 @@ pub fn offset_faces_with(
             Err(e) => return Ok(Err(status(e, &in_order(order)))),
         }
         let ring = match picked.as_slice() {
+            _ if past => false,
             [f] => match solidcore::topology::brep::local_operation::offset_complete_cylinder(
                 k, b, *f, distance,
             ) {
@@ -1259,7 +1352,7 @@ pub fn offset_faces_with(
             },
             _ => false,
         };
-        if !ring {
+        if !past && !ring {
             // (not upstream) a wall that holes on its rim cut into arcs, for the retry below; where
             // it cannot be read there is none, and only a stop ends the call
             let cut = match solidcore::topology::brep::local_operation::cut_cylinder_wall(

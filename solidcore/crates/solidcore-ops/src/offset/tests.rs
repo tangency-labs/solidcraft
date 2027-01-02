@@ -11221,7 +11221,9 @@ fn notched_cone(at: [f64; 3], base: f64, top: f64, floor: f64) -> (Body, usize) 
 /// (`a_cones_top_rises_past_its_rim_notch`), but not where the notch's floor is at z = 47: that
 /// cuts the window open, and any move of 4 or more is still refused.
 /// Moved down into the same cone upside down, where the notch is at the wide end (r 25, the notch's
-/// axis 25 out), the circles part where 10 + 0.3 z = 25 - 1.2, 4 below the top.
+/// axis 25 out), the circles part where 10 + 0.3 z = 25 - 1.2, 4 below the top: from there on the
+/// notch is gone and the top is the cone's whole circle (#33705: the body's own part of the layer
+/// behind the face is taken away), the frustum below it left.
 #[test]
 fn a_cones_top_moved_past_its_rim_notch_is_refused_with_the_room() {
     all_fixes();
@@ -11231,16 +11233,22 @@ fn a_cones_top_moved_past_its_rim_notch_is_refused_with_the_room() {
             (25.0, 10.0, 47.0, [4.0, 4.001, 8.0]),
             (10.0, 25.0, 40.0, [-4.0, -4.001, -8.0]),
         ] {
-            let (b, face) = notched_cone(at, base, top, floor);
-            let o = order(&b);
             for d in moves {
+                let (b, face) = notched_cone(at, base, top, floor);
+                let o = order(&b);
                 match offset_faces(&b, &o, &[face], d) {
                     Err(Error::OffsetRefused {
                         face: named,
                         why: crate::OffsetRefusal::PastSide { largest },
-                    }) => {
+                    }) if d > 0.0 => {
                         assert_eq!(named, Some(face));
                         assert!((largest - 4.0).abs() < 1e-9, "{largest}");
+                    }
+                    Ok(()) if d < 0.0 => {
+                        let (h, r) = (50.0 + d, top + 0.3 * d);
+                        let left = PI * h * (base * base + base * r + r * r) / 3.0;
+                        assert!(rel(volume(&b), left) < 1e-9, "{d}: {}", volume(&b));
+                        assert!(b.check(crate::CheckLevel::All).unwrap().is_valid());
                     }
                     other => panic!("{at:?}, top {top}, floor {floor}, {d}: {other:?}"),
                 }
@@ -29501,6 +29509,3415 @@ fn an_extruded_rounded_square_with_a_chamfered_rim_keeps_mains_shell() {
         (volume - 134_854.397_528_940_08).abs() <= 1e-9 * volume,
         "volume {volume}"
     );
+}
+
+/// The area of the disc of radius `r` on the far side of the line `h` from its centre (`h`
+/// negative: the line is past the centre, the area more than half; all of it from `-r` on).
+fn disc_beyond(r: f64, h: f64) -> f64 {
+    if h <= -r {
+        PI * r * r
+    } else {
+        disc_segment(r, h)
+    }
+}
+
+/// (#33705) A bolt along z, shaft r 5 from 0 to 30, head r 7.5 from -10 to 0, with a flat
+/// along its whole length at y = -2.1 (its outward normal -y), and with `bore` a hole of that
+/// radius along the axis, which cuts the flat in two.
+fn flat_bolt(bore: Option<f64>) -> Body {
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let shaft = make_cylinder([0.0, 0.0, 0.0], 5.0, 30.0).unwrap();
+    let head = make_cylinder([0.0, 0.0, -10.0], 7.5, 10.0).unwrap();
+    let mut b = op(shaft, head, crate::BooleanOp::Union);
+    if let Some(r) = bore {
+        let hole = make_cylinder([0.0, 0.0, -10.0], r, 40.0).unwrap();
+        b = op(b, hole, crate::BooleanOp::Subtract);
+    }
+    let under = make_box([-20.0, -40.0, -20.0], [40.0, 37.9, 60.0]).unwrap();
+    op(b, under, crate::BooleanOp::Subtract)
+}
+
+/// The record indices of the faces of `b` that lie in the plane y = `y`.
+fn faces_at_y(b: &Body, order: &Order, y: f64) -> Vec<usize> {
+    let k = Kernel::default();
+    let brep = b.lock();
+    (0..order.faces.len())
+        .filter(|&i| {
+            let e = face_bounding_box(&k, &brep, order.faces[i], true).unwrap();
+            (e.min().y - y).abs() < 1e-6 && (e.max().y - y).abs() < 1e-6
+        })
+        .collect()
+}
+
+/// The area of the regular hexagon of circumradius `r`, a corner toward -y, on the far side
+/// of the line y = `h` from its centre: below `-r / 2` all but the corner's triangle, between
+/// the upright sides the full width, above `r / 2` the far corner's triangle.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn hexagon_beyond(r: f64, h: f64) -> f64 {
+    let w = 3f64.sqrt();
+    let all = 1.5 * w * r * r;
+    if h <= -r {
+        all
+    } else if h <= -0.5 * r {
+        all - w * (h + r) * (h + r)
+    } else if h <= 0.5 * r {
+        all - 0.25 * w * r * r - w * r * (h + 0.5 * r)
+    } else if h < r {
+        w * (r - h) * (r - h)
+    } else {
+        0.0
+    }
+}
+
+/// The hexagonal bar of circumradius `r` along z from `z` to `z + height`, a corner toward
+/// -y: what three boxes across its flats, turned 60 degrees apart, share.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn hexagon_bar(r: f64, z: f64, height: f64) -> Body {
+    let a = 0.5 * 3f64.sqrt() * r;
+    let slab = |turn: f64| {
+        let b = make_box([-a, -2.0 * r, z], [2.0 * a, 4.0 * r, height]).unwrap();
+        b.transform(&crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], turn).unwrap())
+            .unwrap();
+        b
+    };
+    let both = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Intersect)
+            .unwrap()
+            .unwrap()
+    };
+    both(both(slab(0.0), slab(PI / 3.0)), slab(2.0 * PI / 3.0))
+}
+
+/// `b` with the plane faces at y = `y` moved `d`: its volume, checked at every level, or the
+/// refusal.
+fn flat_moved(b: &Body, y: f64, d: f64) -> Result<f64, Error> {
+    let o = order(b);
+    let faces = faces_at_y(b, &o, y);
+    assert!(!faces.is_empty(), "no face at y = {y}");
+    offset_faces(b, &o, &faces, d)?;
+    assert!(
+        b.check(crate::CheckLevel::All).unwrap().is_valid(),
+        "moved {d}: the body fails its check"
+    );
+    Ok(volume(b))
+}
+
+/// (#33705) The flat along a bolt moved along its normal goes on past the faces it leaves:
+/// outward the shaft closes to a full round once the flat is past it (2.9) and only the head
+/// keeps its flat, a bore along the axis closes to a round hole (0.85); inward the flat goes
+/// past the widest place, and past the shaft, which is then gone (7.1), to the last of the
+/// head. Each volume is its circle segments times their lengths. Once nothing of the flat is
+/// left (5.4 out, 9.6 in) the move is refused. The general move refused from where the flat
+/// first left a face beside it ("keep the distance below 2.9 mm").
+#[test]
+fn a_flat_on_a_bolt_moves_on_past_the_shaft_and_the_bore_it_leaves() {
+    all_fixes();
+    for bore in [None, Some(2.95)] {
+        for d in [
+            2.9, 3.5, 5.0, 5.39, 0.9, -4.0, -5.05, -6.0, -7.0, -7.1, -9.0, -9.59,
+        ] {
+            let h = -2.1 - d;
+            let want = 30.0 * disc_beyond(5.0, h) + 10.0 * disc_beyond(7.5, h)
+                - bore.map_or(0.0, |r| 40.0 * disc_beyond(r, h));
+            let got = flat_moved(&flat_bolt(bore), -2.1, d);
+            assert!(
+                got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9),
+                "bore {bore:?} moved {d}: {got:?}, expected {want}"
+            );
+        }
+        for d in [5.4, 6.0, -9.6, -12.0] {
+            let b = flat_bolt(bore);
+            let before = volume(&b);
+            let got = flat_moved(&b, -2.1, d);
+            // (out: the largest move that leaves some of the flat, to the head's far side; in:
+            // through the whole body, no room as before)
+            let refused = match got {
+                Err(Error::OffsetRefused {
+                    why: crate::OffsetRefusal::PastSide { largest },
+                    ..
+                }) => d > 0.0 && (largest - 5.4).abs() < 1e-9,
+                Err(Error::NoRoom) => d < 0.0,
+                _ => false,
+            };
+            assert!(refused, "bore {bore:?} moved {d}: {got:?}");
+            assert!(
+                rel(volume(&b), before) < 1e-12,
+                "moved {d}: the body changed"
+            );
+        }
+    }
+}
+
+/// (#33705) The same with flat sides: a hexagonal shaft (corner radius 5) and head (6.5) with a
+/// flat across their corners at y = -3.5, and with `hole` a hexagonal hole (4.5) along the
+/// axis, which the flat cuts across its corner. Outward the hole's corner closes (1), then
+/// the shaft's (1.5), inside the head, which keeps its flat; inward the flat passes the
+/// upright sides it never touched, and the shaft, to the last of the head. The same out past the
+/// side of a `round` head (6). (Inward past the hole's lower corners, where its upright sides begin, stays refused: the sides beside the
+/// flat do not bound the hole there.)
+#[test]
+fn a_flat_on_a_hexagonal_bolt_moves_on_past_the_sides_it_leaves() {
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let cases: [(bool, bool, &[f64]); 3] = [
+        (
+            false,
+            false,
+            &[0.5, 1.2, 2.0, 2.9, -2.0, -3.0, -6.5, -8.6, -9.5],
+        ),
+        (true, false, &[0.5, 1.2, 2.0, 2.9, -1.0]),
+        (true, true, &[0.5, 1.2, 2.0]),
+    ];
+    for (hole, round, moves) in cases {
+        for &d in moves {
+            let head = if round {
+                make_cylinder([0.0, 0.0, -10.0], 6.0, 10.0).unwrap()
+            } else {
+                hexagon_bar(6.5, -10.0, 10.0)
+            };
+            let mut b = op(hexagon_bar(5.0, 0.0, 30.0), head, crate::BooleanOp::Union);
+            if hole {
+                b = op(b, hexagon_bar(4.5, -10.0, 40.0), crate::BooleanOp::Subtract);
+            }
+            let under = make_box([-20.0, -40.0, -20.0], [40.0, 36.5, 60.0]).unwrap();
+            let b = op(b, under, crate::BooleanOp::Subtract);
+            let h = -3.5 - d;
+            let head = if round {
+                disc_beyond(6.0, h)
+            } else {
+                hexagon_beyond(6.5, h)
+            };
+            let want = 30.0 * hexagon_beyond(5.0, h) + 10.0 * head
+                - if hole {
+                    40.0 * hexagon_beyond(4.5, h)
+                } else {
+                    0.0
+                };
+            let got = flat_moved(&b, -3.5, d);
+            assert!(
+                got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9),
+                "hole {hole}, round {round}, moved {d}: {got:?}, expected {want}"
+            );
+        }
+    }
+}
+
+/// (#33705) A hexagonal shaft (corner radius 5) between two round heads (7.5), a flat along
+/// all three at y = -2.1: above the shaft's lower corners, so its upright sides are beside the
+/// flat. Moved out, the shaft goes on between its upright sides to the new plane, inside the
+/// heads' cylinder (to 4.02). Past that its lower corners would stand out of the heads, with
+/// a step toward each head that the body never had: refused, the body as it was. (It was
+/// built there with the shaft's underside round: the heads' cylinder, one surface, was
+/// listed once for each head, and the layer under it between the sides was left out.)
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_on_a_hexagonal_shaft_between_two_round_heads_keeps_the_shaft_flat_sided() {
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    for d in [1.0, 3.0, 5.0, 5.39] {
+        let b = op(
+            hexagon_bar(5.0, 0.0, 30.0),
+            make_cylinder([0.0, 0.0, -10.0], 7.5, 10.0).unwrap(),
+            crate::BooleanOp::Union,
+        );
+        let far = make_cylinder([0.0, 0.0, 30.0], 7.5, 10.0).unwrap();
+        let b = op(b, far, crate::BooleanOp::Union);
+        let under = make_box([-20.0, -40.0, -20.0], [40.0, 37.9, 70.0]).unwrap();
+        let b = op(b, under, crate::BooleanOp::Subtract);
+        let before = volume(&b);
+        let h = -2.1 - d;
+        let want =
+            30.0 * (hexagon_beyond(5.0, -2.1) + 5.0 * 3f64.sqrt() * d) + 20.0 * disc_beyond(7.5, h);
+        let got = flat_moved(&b, -2.1, d);
+        if d < 4.0 {
+            assert!(
+                got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9),
+                "moved {d}: {got:?}, expected {want}"
+            );
+        } else {
+            assert!(got.is_err(), "moved {d}: {got:?}");
+            assert!(
+                rel(volume(&b), before) < 1e-12,
+                "moved {d}: the body changed"
+            );
+        }
+    }
+}
+
+/// (#33705) A bar whose two sides run together (apex at y = -6, half as wide as high) beside
+/// a round shaft r 4.6 and a thinner one r 4.3, all cut flat at y = -2. Moved outward the flat
+/// passes the thin shaft's lowest place (-4.3) and the bar goes on between its own sides: the
+/// shafts' cylinders are not the bar's and do not bound it. Each volume is the bar's trapezium
+/// and the circle segments times their lengths. Once the bar's sides would stand out of the
+/// shaft beside it (-4.54), a step would face the other way there: refused, body unchanged.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_on_a_bar_beside_round_shafts_is_not_bounded_by_the_shafts_cylinders() {
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let turn = 0.5f64.atan();
+    let disc = |r: f64, h: f64| {
+        if h > -r {
+            disc_beyond(r, h)
+        } else {
+            PI * r * r
+        }
+    };
+    for d in [1.0, 2.45, 2.59, 3.0] {
+        let side = |x: f64, turn: f64| {
+            let b = make_box([x, -50.0, 0.0], [50.0, 100.0, 30.0]).unwrap();
+            b.transform(&crate::affine::rotation([0.0, -6.0, 0.0], [0.0, 0.0, 1.0], turn).unwrap())
+                .unwrap();
+            b
+        };
+        let bar = op(
+            side(-50.0, -turn),
+            side(0.0, turn),
+            crate::BooleanOp::Intersect,
+        );
+        let top = make_box([-20.0, -20.0, -1.0], [40.0, 23.0, 32.0]).unwrap();
+        let bar = op(bar, top, crate::BooleanOp::Intersect);
+        let shaft = make_cylinder([0.0, 0.0, 30.0], 4.6, 10.0).unwrap();
+        let thin = make_cylinder([0.0, 0.0, 40.0], 4.3, 5.0).unwrap();
+        let b = op(
+            op(bar, shaft, crate::BooleanOp::Union),
+            thin,
+            crate::BooleanOp::Union,
+        );
+        let under = make_box([-30.0, -40.0, -20.0], [60.0, 38.0, 90.0]).unwrap();
+        let b = op(b, under, crate::BooleanOp::Subtract);
+        let before = volume(&b);
+        let h = -2.0 - d;
+        let want = before
+            + 30.0 * 0.5 * (16.0 - (6.0 + h) * (6.0 + h))
+            + 10.0 * (disc(4.6, h) - disc(4.6, -2.0))
+            + 5.0 * (disc(4.3, h) - disc(4.3, -2.0));
+        let got = flat_moved(&b, -2.0, d);
+        if d < 2.5 {
+            assert!(
+                got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9),
+                "moved {d}: {got:?}, expected {want}"
+            );
+        } else {
+            assert!(
+                got.is_err(),
+                "moved {d}: {got:?}, the wrong body were not {want}"
+            );
+            assert!(
+                rel(volume(&b), before) < 1e-12,
+                "moved {d}: the body changed"
+            );
+        }
+    }
+}
+
+/// (#33705) A square bar on its corner (apex at y = -6) with a slot hole through it, cut flat
+/// at y = -2 through the hole: the flat is a piece on either side of the hole. The hole's
+/// sides go on as the body knows them, slanted (2 <= x - y <= 4, parallel to the bar's right
+/// side) or upright (0.5 <= x <= 2), and one piece closes between a side of the bar and one of
+/// the hole (-4). The bar's other side bounds the piece that is left too, though it is no
+/// neighbour of it: at the apex nothing of the flat is left, and the refusal names the 4 it
+/// could move. Each volume is the bar's trapezium less the slot's, times the length.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_in_two_pieces_beside_a_slot_hole_ends_where_the_bars_sides_meet() {
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let s = 2f64.sqrt();
+    let about_z = |turn: f64| crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], turn).unwrap();
+    for (slanted, d) in [
+        (true, 1.0),
+        (true, 2.5),
+        (true, 4.0),
+        (true, 4.5),
+        (false, 1.0),
+        (false, 2.5),
+        (false, 4.0),
+        (false, 4.5),
+    ] {
+        let bar = make_box([-3.0 * s, -3.0 * s, 0.0], [6.0 * s, 6.0 * s, 30.0]).unwrap();
+        bar.transform(&about_z(PI / 4.0)).unwrap();
+        let hole = if slanted {
+            // 2 <= x - y <= 4 and -5 <= x + y <= 2
+            let hole = make_box([s, -2.5 * s, -1.0], [s, 3.5 * s, 32.0]).unwrap();
+            hole.transform(&about_z(-PI / 4.0)).unwrap();
+            hole
+        } else {
+            make_box([0.5, -3.5, -1.0], [1.5, 3.5, 32.0]).unwrap()
+        };
+        let b = op(bar, hole, crate::BooleanOp::Subtract);
+        let under = make_box([-30.0, -40.0, -20.0], [60.0, 38.0, 90.0]).unwrap();
+        let b = op(b, under, crate::BooleanOp::Subtract);
+        let before = volume(&b);
+        let h = -2.0 - d;
+        // the slot between y = h and -2: whole down to -4, then cut off by a side of the bar
+        let slot = match (slanted, h >= -4.0) {
+            (true, true) => 2.0 * d,
+            (true, false) => -20.0 - 10.0 * h - h * h,
+            (false, true) => 1.5 * d,
+            (false, false) => -11.0 - 5.5 * h - 0.5 * h * h,
+        };
+        let want = before + 30.0 * (16.0 - (6.0 + h) * (6.0 + h) - slot);
+        let got = flat_moved(&b, -2.0, d);
+        if d < 4.0 {
+            assert!(
+                got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9),
+                "slanted {slanted}, moved {d}: {got:?}, expected {want}"
+            );
+        } else {
+            match got {
+                Err(Error::OffsetRefused {
+                    why: crate::OffsetRefusal::PastSide { largest },
+                    ..
+                }) => assert!((largest - 4.0).abs() < 1e-9, "moved {d}: {largest}"),
+                other => panic!("slanted {slanted}, moved {d}: {other:?}"),
+            }
+            assert!(
+                rel(volume(&b), before) < 1e-12,
+                "slanted {slanted}, moved {d}: the body changed"
+            );
+        }
+    }
+}
+
+/// (#33704, #33705) A round bar r 5 cut flat at y = -2.1, turned about its axis in steps of
+/// 15 degrees so that the cylinder's seam lies everywhere once: the flat moves inward past
+/// the middle (to y = 1.9) and outward (to -3.6) wherever the seam lies, also where the
+/// cylinder grows back over its seam. With a bore r 2.95 along the axis, which the flat cuts,
+/// the bore closes to a round hole on the way out. Each volume is the circle segments times
+/// the length.
+#[test]
+fn a_flat_on_a_round_bar_moves_past_its_middle_and_its_seam_wherever_the_seam_lies() {
+    all_fixes();
+    for step in 0..24 {
+        let turn = f64::from(step) * PI / 12.0;
+        for (bore, d) in [(false, -4.0), (false, 1.5), (true, 1.5)] {
+            let mut b = make_cylinder([0.0; 3], 5.0, 30.0).unwrap();
+            if bore {
+                let hole = make_cylinder([0.0, 0.0, -1.0], 2.95, 32.0).unwrap();
+                b = crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+            }
+            b.transform(&crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], turn).unwrap())
+                .unwrap();
+            let under = make_box([-20.0, -40.0, -20.0], [40.0, 37.9, 70.0]).unwrap();
+            let b = crate::boolean::boolean(b, under, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let hole = if bore { PI * 2.95 * 2.95 } else { 0.0 };
+            let want = 30.0 * (disc_beyond(5.0, -2.1 - d) - hole);
+            let got = flat_moved(&b, -2.1, d);
+            assert!(
+                got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9),
+                "turned {step} x 15 degrees, bore {bore}, moved {d}: {got:?}, expected {want}"
+            );
+        }
+    }
+}
+
+/// (#33705) A ball r 10 cut flat at y = -6: the flat moved outward closes toward the pole (the
+/// ball whole at 4, where nothing of the flat is left: refused), inward it passes the centre.
+/// Each volume is the ball's cap beyond the plane.
+#[test]
+fn a_flat_on_a_ball_moves_on_past_its_centre_and_out_to_its_pole() {
+    all_fixes();
+    for d in [2.0, 3.9, 4.0, 5.0, -3.0, -6.0, -10.0, -15.0] {
+        let ball = make_sphere([0.0; 3], 10.0).unwrap();
+        let under = make_box([-20.0, -40.0, -20.0], [40.0, 34.0, 40.0]).unwrap();
+        let b = crate::boolean::boolean(ball, under, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let h = -6.0 - d;
+        let want = PI * (10.0 - h) * (10.0 - h) * (20.0 + h) / 3.0;
+        let got = flat_moved(&b, -6.0, d);
+        if d >= 4.0 {
+            assert!(got.is_err(), "moved {d}: {got:?}");
+        } else {
+            assert!(
+                got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9),
+                "moved {d}: {got:?}, expected {want}"
+            );
+        }
+    }
+}
+
+/// (#33705) The bolt's flat moved out past the last of its head, the bolt turned about its
+/// flat's middle line: the largest move named is the one the flat could make (5.4), or none is.
+/// The limit is read off a box square to the axes: turned by 1e-6 the 40 long flat leans 4e-5
+/// along the way it moves, so that box does not say it; turned a quarter round it still does.
+/// Turned by 1e-8 the lean, 4e-7, is within the body's tolerance, but the box's far corner still
+/// lies 1e-7 past the head: the size named is that of the head's farthest point, not the box's.
+#[test]
+fn the_largest_move_named_for_a_leaning_flat_is_one_it_can_make() {
+    all_fixes();
+    for (turn, named) in [
+        (0.0, true),
+        (PI / 2.0, true),
+        (1e-8, true),
+        (1e-6, false),
+        (0.3, false),
+    ] {
+        let b = flat_bolt(None);
+        let faces = faces_at_y(&b, &order(&b), -2.1);
+        b.transform(&crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], turn).unwrap())
+            .unwrap();
+        let got = offset_faces(&b, &order(&b), &faces, 6.0);
+        let largest = match got {
+            Err(Error::OffsetRefused {
+                why: crate::OffsetRefusal::PastSide { largest },
+                ..
+            }) => Some(largest),
+            Err(_) => None,
+            Ok(()) => panic!("turned {turn}: moved past the whole bolt"),
+        };
+        assert_eq!(largest.is_some(), named, "turned {turn}: {got:?}");
+        assert!(
+            largest.is_none_or(|l| (l - 5.4).abs() < 1e-9),
+            "turned {turn}: {largest:?}"
+        );
+    }
+}
+
+/// The `ids::MARK` attributes of the faces of `b` in the plane y = `y`, those on the side
+/// x < 0 first. With `set` each is first given its own: 1 on that side, 2 on the other.
+fn side_marks(b: &Body, y: f64, set: bool) -> Vec<(bool, Vec<Option<i64>>)> {
+    use solidcore::geom::attribute::{ids, Attribute, Behavior};
+    use solidcore::EntityRef;
+    let o = order(b);
+    let k = Kernel::default();
+    let mut out = Vec::new();
+    for i in faces_at_y(b, &o, y) {
+        let mut brep = b.lock();
+        let e = EntityRef::Face(o.faces[i]);
+        let right = face_bounding_box(&k, &brep, o.faces[i], true)
+            .unwrap()
+            .min()
+            .x
+            > 0.0;
+        if set {
+            let own = Attribute::long(ids::MARK, 1 + i64::from(right), Behavior::Copy);
+            brep.add_attribute(e, own).unwrap();
+        }
+        let marks = brep.entity_attributes(e).into_iter();
+        let marks = marks.filter(|(_, a)| a.attribute_id() == ids::MARK);
+        out.push((right, marks.map(|(_, a)| a.long_value()).collect()));
+    }
+    out.sort();
+    out
+}
+
+/// (#33705) Two legs under one bridge, each leg's bottom (y = 0) with a mark of its own, both
+/// bottoms moved in 5: each leg's new end carries the mark of its own bottom, whichever is
+/// picked first. Once each leg has a dovetail foot (bottom 10 wide, its sides leaning out to 16
+/// at y = 3), which goes with the neck's first 2; once the legs are plain and a round rung
+/// joins them inside the layer, which is then one piece with two ends.
+#[test]
+fn each_of_two_flats_moved_in_keeps_its_own_attributes() {
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let leg = |at: f64, y: f64| make_box([at - 2.0, y, 0.0], [4.0, 6.0 - y, 10.0]).unwrap();
+    let on_neck = |at: f64| {
+        let mut foot = make_box([at - 8.0, 0.0, 0.0], [16.0, 3.0, 10.0]).unwrap();
+        for (side, turn) in [(5.0, -PI / 4.0), (-5.0, PI / 4.0)] {
+            let from = if side > 0.0 { side } else { side - 20.0 };
+            let cut = make_box([at + from, -10.0, -1.0], [20.0, 20.0, 12.0]).unwrap();
+            let hinge = [at + side, 0.0, 0.0];
+            cut.transform(&crate::affine::rotation(hinge, [0.0, 0.0, 1.0], turn).unwrap())
+                .unwrap();
+            foot = op(foot, cut, crate::BooleanOp::Subtract);
+        }
+        op(foot, leg(at, 3.0), crate::BooleanOp::Union)
+    };
+    let rung = || {
+        let r = make_cylinder([-5.0, 2.5, -14.0], 1.0, 28.0).unwrap();
+        r.transform(&crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], PI / 2.0).unwrap())
+            .unwrap();
+        r
+    };
+    for (joined, swapped) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut b = make_box([-30.0, 6.0, 0.0], [60.0, 5.0, 10.0]).unwrap();
+        for at in [-15.0, 15.0] {
+            let one = if joined { leg(at, 0.0) } else { on_neck(at) };
+            b = op(b, one, crate::BooleanOp::Union);
+        }
+        if joined {
+            b = op(b, rung(), crate::BooleanOp::Union);
+        }
+        let want = vec![(false, vec![Some(1)]), (true, vec![Some(2)])];
+        assert_eq!(side_marks(&b, 0.0, true), want, "the bottoms as made");
+        let o = order(&b);
+        let mut feet = faces_at_y(&b, &o, 0.0);
+        if swapped {
+            feet.reverse();
+        }
+        offset_faces(&b, &o, &feet, -5.0).unwrap();
+        assert!(b.check(crate::CheckLevel::All).unwrap().is_valid());
+        // (the bridge, and each leg's last 1)
+        assert!(rel(volume(&b), 3000.0 + 2.0 * 40.0) < 1e-9);
+        let got = side_marks(&b, 5.0, false);
+        assert_eq!(got, want, "joined {joined}, swapped {swapped}");
+    }
+}
+
+/// (#33705) Where the general move moves a flat, the second way alone gives the same body:
+/// the bolt's flat short of the shaft and the bore, a block's side.
+#[test]
+fn a_flat_moved_past_nothing_is_the_same_either_way() {
+    all_fixes();
+    let both = |make: &dyn Fn() -> Body, y: f64, d: f64| {
+        let general = flat_moved(&make(), y, d);
+        super::FLAT_PAST_ONLY.with(|only| only.set(1));
+        let second = flat_moved(&make(), y, d);
+        super::FLAT_PAST_ONLY.with(|only| only.set(0));
+        let (Ok(a), Ok(b)) = (&general, &second) else {
+            panic!("moved {d}: {general:?} the general way, {second:?} the second");
+        };
+        assert!(rel(*a, *b) < 1e-10, "moved {d}: {a} and {b}");
+    };
+    for d in [0.9, 2.0, -0.5] {
+        both(&|| flat_bolt(None), -2.1, d);
+    }
+    for d in [0.5, -0.5] {
+        both(&|| flat_bolt(Some(2.95)), -2.1, d);
+    }
+    for d in [3.0, -4.0] {
+        both(&block, 0.0, d);
+    }
+}
+
+/// (#33705) What the second way refuses, the body left as it was: a boss's top pushed below
+/// the plate it stands on (its wall would have to turn into a hole's), a pocket's floor
+/// raised above the plate (its walls into a boss's), and a slot's lower side raised into the
+/// jaw across it, and a post's top raised past a shelf its walls run into.
+#[test]
+fn a_flat_that_would_turn_a_wall_round_or_run_into_another_feature_is_refused() {
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    // (the faces lie in planes of y, as `faces_at_y` picks them)
+    let boss = || {
+        op(
+            make_box([-20.0, 0.0, -20.0], [40.0, 5.0, 40.0]).unwrap(),
+            make_box([-5.0, 5.0, -5.0], [10.0, 10.0, 10.0]).unwrap(),
+            crate::BooleanOp::Union,
+        )
+    };
+    let pocket = || {
+        op(
+            make_box([-20.0, 0.0, -20.0], [40.0, 10.0, 40.0]).unwrap(),
+            make_box([-5.0, 5.0, -5.0], [10.0, 5.0, 10.0]).unwrap(),
+            crate::BooleanOp::Subtract,
+        )
+    };
+    let slot = || {
+        op(
+            make_box([0.0, 0.0, 0.0], [30.0, 30.0, 20.0]).unwrap(),
+            make_box([10.0, 10.0, 0.0], [20.0, 10.0, 20.0]).unwrap(),
+            crate::BooleanOp::Subtract,
+        )
+    };
+    // a post on a back wall, a shelf across the space above it: the post's top raised past
+    // the shelf, which its walls then run into though its top stays clear of it
+    let shelf = || {
+        let wall = make_box([-10.0, 0.0, -5.0], [30.0, 20.0, 5.0]).unwrap();
+        let post = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        let across = make_box([-5.0, 12.0, 0.0], [20.0, 2.0, 15.0]).unwrap();
+        op(
+            op(wall, post, crate::BooleanOp::Union),
+            across,
+            crate::BooleanOp::Union,
+        )
+    };
+    let cases: [(&str, &dyn Fn() -> Body, f64, f64); 4] = [
+        ("boss", &boss, 15.0, -12.0),
+        ("pocket", &pocket, 5.0, 7.0),
+        ("slot", &slot, 10.0, 12.0),
+        ("shelf", &shelf, 10.0, 6.0),
+    ];
+    for (name, make, y, d) in cases {
+        let b = make();
+        let before = volume(&b);
+        let got = flat_moved(&b, y, d);
+        assert!(got.is_err(), "{name} moved {d}: {got:?}");
+        assert!(rel(volume(&b), before) < 1e-12, "{name}: the body changed");
+    }
+}
+
+/// (#33705) A dovetail foot under a neck (bottom 10 wide at y = 0, its sides leaning out to 16
+/// at y = 3), and beside the neck an arm hanging from the body above, down to y = 4. The
+/// foot's bottom moved in 5 takes the foot and the neck's first 2: the body's own part of the
+/// layer behind it. The arm's end lies in that layer too, between the leaning sides carried
+/// on, and stays: it does not stand on the moved face. By the cells of the sides alone, which
+/// hold the arm's end, the move is refused.
+#[test]
+fn a_flat_moved_in_takes_only_what_stands_on_it() {
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let make = || {
+        let mut foot = make_box([-8.0, 0.0, 0.0], [16.0, 3.0, 10.0]).unwrap();
+        for (x, turn) in [(5.0, -PI / 4.0), (-5.0, PI / 4.0)] {
+            let from = if x > 0.0 { x } else { x - 20.0 };
+            let cut = make_box([from, -10.0, -1.0], [20.0, 20.0, 12.0]).unwrap();
+            cut.transform(&crate::affine::rotation([x, 0.0, 0.0], [0.0, 0.0, 1.0], turn).unwrap())
+                .unwrap();
+            foot = op(foot, cut, crate::BooleanOp::Subtract);
+        }
+        let neck = make_box([-2.0, 3.0, 0.0], [4.0, 3.0, 10.0]).unwrap();
+        let above = make_box([-15.0, 6.0, 0.0], [30.0, 5.0, 10.0]).unwrap();
+        let arm = make_box([6.0, 4.0, 0.0], [1.5, 2.0, 10.0]).unwrap();
+        let b = op(foot, neck, crate::BooleanOp::Union);
+        let b = op(b, above, crate::BooleanOp::Union);
+        op(b, arm, crate::BooleanOp::Union)
+    };
+    let b = make();
+    let before = volume(&b);
+    assert!(
+        rel(before, 390.0 + 120.0 + 1500.0 + 30.0) < 1e-9,
+        "{before}"
+    );
+    let got = flat_moved(&b, 0.0, -5.0);
+    assert!(
+        got.as_ref()
+            .is_ok_and(|v| rel(*v, before - 390.0 - 80.0) < 1e-9),
+        "{got:?}, expected {}",
+        before - 470.0
+    );
+    let b = make();
+    super::FLAT_PAST_ONLY.with(|only| only.set(2));
+    let got = flat_moved(&b, 0.0, -5.0);
+    super::FLAT_PAST_ONLY.with(|only| only.set(0));
+    assert!(got.is_err(), "by the cells alone: {got:?}");
+    assert!(rel(volume(&b), before) < 1e-12, "the body changed");
+}
+
+/// What the flat faces of `b` at y = `y` pass when moved `d` (#33705), with the room test's word
+/// inward: what decides which of the two ways builds the move.
+fn flat_passes(
+    b: &Body,
+    y: f64,
+    d: f64,
+) -> Option<solidcore::topology::brep::local_operation::FlatEvent> {
+    let o = order(b);
+    let faces = faces_at_y(b, &o, y);
+    let faces: Vec<_> = faces.into_iter().map(|i| o.faces[i]).collect();
+    let mut k = Kernel::default();
+    let mut brep = b.lock();
+    let room = d > 0.0 || {
+        let room = super::face_offset_room_of_proved(&mut k, &mut brep, &faces, -d).unwrap();
+        super::room_answer(room, -d).is_ok()
+    };
+    super::flat_event(&k, &mut brep, &faces, d, room).unwrap()
+}
+
+/// A flat move: its name, the body, what lies beyond a height of it, the flat's height, the
+/// distance of the event.
+type FlatCase<'a> = (
+    &'a str,
+    &'a dyn Fn() -> Body,
+    &'a dyn Fn(f64) -> f64,
+    f64,
+    f64,
+);
+
+/// (#33705) Which way moves a flat is told by the shape, before either is begun: just short of
+/// each event the general way, just past it the layer's Booleans, and both give the volume of
+/// the closed form. Out, a bolt's shaft is round again at 2.9 and ends; the sides of a
+/// hexagonal one meet at 1.5. In, the
+/// bolt's cylinders have their seam at their widest place, 2.1 behind the flat, and end at 7.1
+/// and 9.6, and the hexagonal head's lower corners lie 0.25 behind it.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn the_way_a_flat_moves_is_told_by_what_it_passes() {
+    use solidcore::topology::brep::local_operation::FlatEvent;
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let bolt = || flat_bolt(None);
+    let round = |h: f64| 30.0 * disc_beyond(5.0, h) + 10.0 * disc_beyond(7.5, h);
+    let hexagonal = || {
+        let b = op(
+            hexagon_bar(5.0, 0.0, 30.0),
+            hexagon_bar(6.5, -10.0, 10.0),
+            crate::BooleanOp::Union,
+        );
+        let under = make_box([-20.0, -40.0, -20.0], [40.0, 36.5, 60.0]).unwrap();
+        op(b, under, crate::BooleanOp::Subtract)
+    };
+    let angled = |h: f64| 30.0 * hexagon_beyond(5.0, h) + 10.0 * hexagon_beyond(6.5, h);
+    let cases: [FlatCase<'_>; 4] = [
+        ("shaft ends", &bolt, &round, -2.1, 2.9),
+        ("sides meet", &hexagonal, &angled, -3.5, 1.5),
+        ("seam", &bolt, &round, -2.1, -2.1),
+        ("corner", &hexagonal, &angled, -3.5, -0.25),
+    ];
+    for (name, make, area, y, at) in cases {
+        for past in [false, true] {
+            let d = at + at.signum() * if past { 0.01 } else { -0.01 };
+            let event = flat_passes(&make(), y, d);
+            let told = match event {
+                None => !past,
+                Some(FlatEvent::WallEnds { largest }) => {
+                    past && name == "shaft ends" && (largest - at).abs() < 1e-9
+                }
+                Some(FlatEvent::EdgeEnds) => past && name != "shaft ends",
+                Some(_) => false,
+            };
+            assert!(told, "{name} moved {d}: {event:?}");
+            let (got, want) = (flat_moved(&make(), y, d), area(y - d));
+            assert!(
+                got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9),
+                "{name} moved {d}: {got:?}, expected {want}"
+            );
+        }
+    }
+    // in past the shaft; and, the bolt bored, where the room test finds the layer not filled
+    let event = flat_passes(&bolt(), -2.1, -7.11);
+    assert!(
+        matches!(event, Some(FlatEvent::WallEnds { largest }) if (largest - 7.1).abs() < 1e-9),
+        "{event:?}"
+    );
+    let bored = || flat_bolt(Some(2.95));
+    assert_eq!(flat_passes(&bored(), -2.1, -9.59), Some(FlatEvent::NoRoom));
+    for (b, d, want) in [
+        (bolt(), -7.11, 10.0 * disc_beyond(7.5, 5.01)),
+        (bored(), -9.59, 10.0 * disc_beyond(7.5, 7.49)),
+    ] {
+        let got = flat_moved(&b, -2.1, d);
+        assert!(got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9), "{got:?}");
+    }
+}
+
+/// (#33705) An upright hole beside a bar's slanted side: the top, raised, narrows until the
+/// side runs into the hole (r 2, at 8), which it did not touch before. Told as two edges that
+/// cross, and not moved the general way; a hole of r 0.5 that the side has passed whole (at
+/// 10.5) lies no more inside the top, and is told so too. Either way the body is the bar built
+/// from the new plane, with the same cuts; and a pocket's floor, or a flat on a bolt's head
+/// alone moved in past the top of the shaft, pass nothing the body ends at, and move the
+/// general way.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_passes_a_hole_at_its_side_but_not_a_shaft_it_is_not_on() {
+    use solidcore::topology::brep::local_operation::FlatEvent;
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    // (the moved face looks along -y; the side x = 10 leans in by one for one)
+    // (the bar from y = `from`, the hole of radius `r`)
+    let holed = |from: f64, r: f64| {
+        let bar = make_box([-10.0, from, 0.0], [40.0, 10.0 - from, 20.0]).unwrap();
+        let off = make_box([0.0, -40.0, -1.0], [40.0, 80.0, 22.0]).unwrap();
+        off.transform(&crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], -PI / 4.0).unwrap())
+            .unwrap();
+        off.transform(&crate::affine::translation([10.0, 0.0, 0.0]).unwrap())
+            .unwrap();
+        let hole = make_cylinder([0.0, 0.0, 10.0], r, 40.0).unwrap();
+        hole.transform(
+            &crate::affine::rotation([0.0, 0.0, 10.0], [1.0, 0.0, 0.0], PI / 2.0).unwrap(),
+        )
+        .unwrap();
+        hole.transform(&crate::affine::translation([0.0, 20.0, 0.0]).unwrap())
+            .unwrap();
+        let bar = op(bar, off, crate::BooleanOp::Subtract);
+        op(bar, hole, crate::BooleanOp::Subtract)
+    };
+    for (r, d, past) in [
+        (2.0, 7.99, false),
+        (2.0, 8.01, true),
+        (0.5, 9.0, false),
+        (0.5, 11.0, true),
+    ] {
+        let event = flat_passes(&holed(0.0, r), 0.0, d);
+        let told = event == past.then_some(FlatEvent::EdgesCross);
+        let (got, want) = (flat_moved(&holed(0.0, r), 0.0, d), volume(&holed(-d, r)));
+        assert!(
+            told && got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9),
+            "hole r {r} at the side, moved {d}: {event:?}, {got:?}, expected {want}"
+        );
+    }
+    let pocket = op(
+        make_box([-20.0, 0.0, -20.0], [40.0, 10.0, 40.0]).unwrap(),
+        make_box([-5.0, 0.0, -5.0], [10.0, 5.0, 10.0]).unwrap(),
+        crate::BooleanOp::Subtract,
+    );
+    assert_eq!(flat_passes(&pocket, 5.0, -3.0), None);
+    let want = 16000.0 - 800.0;
+    let got = flat_moved(&pocket, 5.0, -3.0);
+    assert!(got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9), "{got:?}");
+    let on_head = || {
+        let shaft = make_cylinder([0.0, 0.0, 0.0], 5.0, 30.0).unwrap();
+        let head = make_cylinder([0.0, 0.0, -10.0], 7.5, 10.0).unwrap();
+        let b = op(shaft, head, crate::BooleanOp::Union);
+        let under = make_box([-20.0, -40.0, -20.0], [40.0, 33.4, 60.0]).unwrap();
+        op(b, under, crate::BooleanOp::Subtract)
+    };
+    assert_eq!(flat_passes(&on_head(), -6.6, -9.1), None);
+    for d in [-1.0, -3.0] {
+        assert_eq!(
+            flat_passes(&on_head(), -6.6, d),
+            None,
+            "head alone, moved {d}"
+        );
+        let want = 30.0 * PI * 25.0 + 10.0 * disc_beyond(7.5, -6.6 - d);
+        let got = flat_moved(&on_head(), -6.6, d);
+        assert!(
+            got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9),
+            "head alone, moved {d}: {got:?}, expected {want}"
+        );
+    }
+}
+
+/// (#33705) A flat moved past an event keeps what names its edges: each edge of the result is
+/// one of the body's, or stands in for those it passed, and the flat's edge on each side of the
+/// bolt comes from its edge on that side (with what it passed, as the seam), never from the one
+/// on the other. The bolt's flat (y = -2.1) moved in short of the seam at the widest place (2),
+/// past it (4) and past the shaft's end (8, the head alone left): its edges with the shaft (r 5,
+/// at z = 15) and with the head (r 7.5, at z = -5) at x = ±sqrt(r² - y²) come from those at
+/// y = -2.1 on the same side, with a bore along the axis or without.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_moved_past_an_event_carries_the_edges_it_passed() {
+    all_fixes();
+    let at = |r: f64, y: f64, side: f64, z: f64| [side * (r * r - y * y).sqrt(), y, z];
+    for d in [-2.0, -4.0, -8.0] {
+        for bore in [None, Some(2.95)] {
+            let b = flat_bolt(bore);
+            let o = order(&b);
+            let faces = faces_at_y(&b, &o, -2.1);
+            let made = crate::history::Made::Local { moved: &faces };
+            let h =
+                crate::history::recorded(&b, &o, made, || offset_faces(&b, &o, &faces, d)).unwrap();
+            let bare = h.edges.iter().filter(|from| from.is_empty()).count();
+            assert_eq!(bare, 0, "bore {bore:?} moved {d}: {:?}", h.edges);
+            let before = flat_bolt(bore);
+            let new = order(&b);
+            let walls: &[(f64, f64)] = if d < -7.1 {
+                &[(7.5, -5.0)]
+            } else {
+                &[(5.0, 15.0), (7.5, -5.0)]
+            };
+            for &(r, z) in walls {
+                for side in [-1.0, 1.0] {
+                    let old = edge_through(&before, &o, at(r, -2.1, side, z));
+                    let now = edge_through(&b, &new, at(r, -2.1 - d, side, z));
+                    let other = edge_through(&before, &o, at(r, -2.1, -side, z));
+                    let from = &h.edges[now];
+                    assert!(
+                        from.contains(&old) && !from.contains(&other),
+                        "bore {bore:?} moved {d}, r {r} side {side}: {:?}",
+                        h.edges
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// (#33705) A ball bored through under a flat that the bore parts in two: moved in past the
+/// bore, the two close up into the one flat of the ball's cap, and its rim is named.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn two_flats_parted_by_a_bore_close_up_into_one_past_it() {
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let bored = |turn: f64| {
+        let ball = make_sphere([0.0; 3], 7.5).unwrap();
+        let bore = make_cylinder([0.0, 0.0, -20.0], 2.95, 40.0).unwrap();
+        bore.transform(&crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], turn).unwrap())
+            .unwrap();
+        let under = make_box([-20.0, -40.0, -20.0], [40.0, 37.9, 40.0]).unwrap();
+        let b = op(ball, bore, crate::BooleanOp::Subtract);
+        op(b, under, crate::BooleanOp::Subtract)
+    };
+    for (turn, d) in [
+        (0.0, -5.06),
+        (0.0, -8.0),
+        (PI / 2.0, -5.06),
+        (PI / 2.0, -8.0),
+    ] {
+        let h = -2.1 - d;
+        let want = PI * (7.5 - h) * (7.5 - h) * (15.0 + h) / 3.0;
+        let got = flat_moved(&bored(turn), -2.1, d);
+        assert!(
+            got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9),
+            "turned {turn}, moved {d}: {got:?}, expected {want}"
+        );
+        let b = bored(turn);
+        let o = order(&b);
+        let faces = faces_at_y(&b, &o, -2.1);
+        assert_eq!(faces.len(), 2);
+        let made = crate::history::Made::Local { moved: &faces };
+        let h = crate::history::recorded(&b, &o, made, || offset_faces(&b, &o, &faces, d)).unwrap();
+        let named = h.edges.iter().all(|from| !from.is_empty());
+        assert!(named, "turned {turn}, moved {d}: {:?}", h.edges);
+    }
+}
+
+/// (#33705, review) A box 20 x 10 x 20 with a round of 2 on its edge x = 20, y = 10, its top
+/// y = 10 moved in 3 and 5, and out 3: the round is tangent to the top and follows it, as the
+/// general move carries a tangent blend, so nothing of the body ends on the way. The section
+/// is 20 by the new height less (1 - pi/4) 2², along 20; the faces and edges stay.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_round_tangent_to_a_flat_follows_it_in_and_out() {
+    all_fixes();
+    let rounded = || {
+        let b = make_box([0.0; 3], [20.0, 10.0, 20.0]).unwrap();
+        let edge = edge_at(&b, [20.0, 10.0, 10.0]);
+        blend(&b, Blend::Round, &[edge], &[2.0], &[], Corners::Filled).unwrap();
+        b
+    };
+    let counts = rounded().counts().unwrap();
+    for d in [-3.0, -5.0, 3.0] {
+        let event = flat_passes(&rounded(), 10.0, d);
+        let want = 20.0 * (20.0 * (10.0 + d) - (1.0 - PI / 4.0) * 4.0);
+        let b = rounded();
+        let got = flat_moved(&b, 10.0, d);
+        assert!(
+            event.is_none() && got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9),
+            "moved {d}: {event:?}, {got:?}, expected {want}"
+        );
+        assert_eq!(b.counts().unwrap(), counts, "moved {d}");
+    }
+}
+
+/// (#33705, review) A plane face of the body in the new plane far from the layer does not
+/// change what the flat passes. The hexagonal bar of
+/// [`the_way_a_flat_moves_is_told_by_what_it_passes`], its flat y = -3.5 moved in 0.26 past
+/// the head's lower corners (0.25 behind it), with a lug 20 x 7.24 x 10 (z 41 to 51) whose
+/// underside lies at y = -3.24, in the new plane, held by an arm 2 x 4 x 11 off the shaft's
+/// end (y 0 to 4): the corners are passed as without the lug, and the volume is the bar's
+/// closed form plus the arm's and the lug's.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_face_in_the_new_plane_far_from_the_layer_leaves_the_event() {
+    use solidcore::topology::brep::local_operation::FlatEvent;
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let lugged = || {
+        let b = op(
+            hexagon_bar(5.0, 0.0, 30.0),
+            hexagon_bar(6.5, -10.0, 10.0),
+            crate::BooleanOp::Union,
+        );
+        let under = make_box([-20.0, -40.0, -20.0], [40.0, 36.5, 60.0]).unwrap();
+        let b = op(b, under, crate::BooleanOp::Subtract);
+        let arm = make_box([-1.0, 0.0, 30.0], [2.0, 4.0, 11.0]).unwrap();
+        let lug = make_box([-10.0, -3.24, 41.0], [20.0, 7.24, 10.0]).unwrap();
+        op(
+            op(b, arm, crate::BooleanOp::Union),
+            lug,
+            crate::BooleanOp::Union,
+        )
+    };
+    let (y, d) = (-3.5, -0.26);
+    let event = flat_passes(&lugged(), y, d);
+    let want = 30.0 * hexagon_beyond(5.0, y - d)
+        + 10.0 * hexagon_beyond(6.5, y - d)
+        + 2.0 * 4.0 * 11.0
+        + 20.0 * 7.24 * 10.0;
+    let got = flat_moved(&lugged(), y, d);
+    assert!(
+        event == Some(FlatEvent::EdgeEnds) && got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9),
+        "{event:?}, {got:?}, expected {want}"
+    );
+}
+
+/// (#33705, review) An edge of the flat that is gone stands only for what it passed, not for the
+/// flat's edge on the other side of the body. A cylinder r 5 along z, cut off at x = 4.8 and
+/// flat at y = -2.1, both its edges with the flat on the round (x = ±4.54); moved in 1.6, the
+/// flat (y = -0.5) meets the cut (x = 4.8, at |y| < 1.4) on the one side and the round (x =
+/// -4.97) on the other. That one comes from the round's edge on its side alone; the one on the
+/// cut from the round's edge on its side and the edge of round and cut it passed (y = -1.4).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_s_edge_that_is_gone_stays_on_its_own_side() {
+    all_fixes();
+    let op = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let cut = || {
+        let round = make_cylinder([0.0; 3], 5.0, 30.0).unwrap();
+        let side = make_box([4.8, -10.0, -1.0], [10.0, 20.0, 32.0]).unwrap();
+        let under = make_box([-20.0, -40.0, -1.0], [40.0, 37.9, 32.0]).unwrap();
+        op(op(round, side), under)
+    };
+    let x = |y: f64| (25.0 - y * y).sqrt();
+    let b = cut();
+    let o = order(&b);
+    let faces = faces_at_y(&b, &o, -2.1);
+    let made = crate::history::Made::Local { moved: &faces };
+    let h = crate::history::recorded(&b, &o, made, || offset_faces(&b, &o, &faces, -1.6)).unwrap();
+    let before = cut();
+    let new = order(&b);
+    let old = |side: f64| edge_through(&before, &o, [side * x(-2.1), -2.1, 15.0]);
+    let on_round = edge_through(&b, &new, [-x(-0.5), -0.5, 15.0]);
+    let on_cut = edge_through(&b, &new, [4.8, -0.5, 15.0]);
+    let mut passed = vec![old(1.0), edge_through(&before, &o, [4.8, -x(4.8), 15.0])];
+    passed.sort_unstable();
+    assert_eq!(
+        (&h.edges[on_round], &h.edges[on_cut]),
+        (&vec![old(-1.0)], &passed),
+        "{:?}",
+        h.edges
+    );
+}
+
+/// The record index (through `o`) of the edge of `b` through `p`.
+fn edge_through(b: &Body, o: &Order, p: [f64; 3]) -> usize {
+    let k = Kernel::default();
+    let brep = b.lock();
+    let p = Point3::new(p[0], p[1], p[2]);
+    let near =
+        |&e: &_| edge_closest_point(&k, &brep, e, p).is_ok_and(|c| c.closest.distance < 1e-6);
+    o.edges.iter().position(near).unwrap()
+}
+
+/// (#33705, review) What a flat move past an event is refused with where the layer's Booleans
+/// did not build it: two edges that cross, loops that cross and were not merged; an edge that
+/// ends, one that vanishes; a wall that ends, the side passed at its distance. Where nothing of
+/// the flats is left and no largest move is known, inward there is no room, outward the move is
+/// not supported; and the room test's refusal stands as it is.
+#[test]
+fn a_flat_move_past_an_event_not_built_says_why() {
+    use super::{FlatEvent, FlatPast, LoopCrossing};
+    use crate::OffsetRefusal;
+    let refused = |event, answer, d| super::event_refused(event, answer, Ok(()), Some(3), d);
+    let why = |why| Error::OffsetRefused { face: Some(3), why };
+    let crossing = LoopCrossing::Unmerged;
+    let cases = [
+        (
+            FlatEvent::EdgesCross,
+            why(OffsetRefusal::LoopsCross { crossing }),
+        ),
+        (
+            FlatEvent::EdgeEnds,
+            why(OffsetRefusal::EdgeVanishes { closes: None }),
+        ),
+        (
+            FlatEvent::WallEnds { largest: 2.9 },
+            why(OffsetRefusal::PastSide { largest: 2.9 }),
+        ),
+    ];
+    for (event, want) in cases {
+        assert_eq!(refused(event, None, 4.0), want, "{event:?}");
+    }
+    let nothing = Some(FlatPast::NothingLeft { largest: None });
+    assert_eq!(refused(FlatEvent::EdgeEnds, nothing, -12.0), Error::NoRoom);
+    let out = refused(FlatEvent::EdgeEnds, nothing, 12.0);
+    assert!(matches!(out, Error::Unsupported(_)), "{out:?}");
+    let room = super::event_refused(FlatEvent::NoRoom, None, Err(Error::NoRoom), None, -2.0);
+    assert_eq!(room, Error::NoRoom);
+}
+
+/// The prism of the closed polygon `pts` (y, z) along x from `x` to `x + length`.
+fn x_prism(pts: &[(f64, f64)], x: f64, length: f64) -> Body {
+    use crate::sweep::Curve as C;
+    let at = |&(y, z): &(f64, f64)| [x, y, z];
+    let curves: Vec<C> = pts
+        .iter()
+        .zip(pts.iter().cycle().skip(1))
+        .map(|(a, b)| C::Line {
+            start: at(a),
+            end: at(b),
+        })
+        .collect();
+    let corner = crate::sweep::DraftCorner::Curvature;
+    crate::sweep::extrude(&curves, [1.0, 0.0, 0.0], length, 0.0, corner, true).unwrap()
+}
+
+/// The cylinder of radius `r` about the line y = `y`, z = `z`, along x from `x` to
+/// `x + length`.
+fn x_cylinder(x: f64, y: f64, z: f64, r: f64, length: f64) -> Body {
+    let b = make_cylinder([-z, y, x], r, length).unwrap();
+    let turn = crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], PI / 2.0).unwrap();
+    b.transform(&turn).unwrap();
+    b
+}
+
+/// `b` with its one plane face at z = `z` whose box holds (`x`, `y`) moved `d`: its volume,
+/// checked at every level, or the refusal.
+fn face_at_z_moved(b: &Body, z: f64, at: (f64, f64), d: f64) -> Result<f64, Error> {
+    face_at_z_moved_with(b, z, at, d, Contract::Proved)
+}
+
+/// [`face_at_z_moved`] under `contract`.
+fn face_at_z_moved_with(
+    b: &Body,
+    z: f64,
+    (x, y): (f64, f64),
+    d: f64,
+    contract: Contract,
+) -> Result<f64, Error> {
+    let o = order(b);
+    let hits: Vec<usize> = {
+        let k = Kernel::default();
+        let brep = b.lock();
+        (0..o.faces.len())
+            .filter(|&i| {
+                let e = face_bounding_box(&k, &brep, o.faces[i], true).unwrap();
+                let (lo, hi) = (e.min(), e.max());
+                (lo.z - z).abs() < 1e-6
+                    && (hi.z - z).abs() < 1e-6
+                    && (lo.x..=hi.x).contains(&x)
+                    && (lo.y..=hi.y).contains(&y)
+            })
+            .collect()
+    };
+    assert_eq!(
+        hits.len(),
+        1,
+        "faces at z = {z} through ({x}, {y}): {hits:?}"
+    );
+    offset_faces_with(b, &o, &hits, d, contract)?;
+    assert!(
+        b.check(crate::CheckLevel::All).unwrap().is_valid(),
+        "moved {d}: the body fails its check"
+    );
+    Ok(volume(b))
+}
+
+/// (#33705, review) A flat moved exactly to where something of the body ends, to its
+/// tolerance, is built by the layer's Booleans like one moved past it. The flat cut at z = `h`
+/// across stepped bars along x, with a hole along them that parts it in two, one part moved in
+/// to the hole's top: a round hole (radius 3.48 at y 1.11, z -1.35, top 2.13) under round bars
+/// (3.96 and 7.49); a round hole (2.26 at y 2.03, top 2.26) under hexagonal bars with a round
+/// head (6.74); a hexagonal hole under a heptagonal bar, its top corner at 1.249928. The
+/// body's part of the layer is two pieces that touch only along the hole's top, and only the
+/// one behind the moved part is taken away (they were one piece, which stood on the part not
+/// moved too: refused). And a flat under a ball with a triangular bar out of it, moved out to
+/// the bar's lowest edge (z -7.899516): the cell inside the bar's sides and outside the ball
+/// is two pieces, the bar's and one far along the bar's line past the ball, which stands
+/// beside the flat and is not added (the cell was refused as standing on it in part only).
+/// Each volume is the body less what stands between the two planes beyond the hole (the
+/// circle segments and trapezoids of its section times the lengths), or out the body cut at
+/// the new plane at once.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_moved_just_to_where_a_face_beside_it_ends_takes_only_its_own_pieces() {
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let (union, cut) = (crate::BooleanOp::Union, crate::BooleanOp::Subtract);
+    let below = |h: f64| make_box([-100.0, -100.0, -200.0], [200.0, 200.0, 200.0 + h]).unwrap();
+    let joined = |parts: Vec<Body>| {
+        let mut parts = parts.into_iter();
+        let first = parts.next().unwrap();
+        parts.fold(first, |a, b| op(a, b, union))
+    };
+    // (the side of the line through `p` and `q` at the height z)
+    let side = |p: (f64, f64), q: (f64, f64), z: f64| p.0 + (q.0 - p.0) * (z - p.1) / (q.1 - p.1);
+    let wrong = std::cell::RefCell::new(Vec::new());
+    let check = |name: &str, got: Result<f64, Error>, want: f64| {
+        if !got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9) {
+            wrong
+                .borrow_mut()
+                .push(format!("{name}: {got:?}, expected {want}"));
+        }
+    };
+
+    // round bars and a round hole, the flat at 1.2 moved in 0.93
+    let bars = joined(vec![
+        x_cylinder(0.0, 0.0, 0.0, 3.96, 13.9),
+        x_cylinder(13.9, 0.0, 0.0, 7.49, 10.3),
+        x_cylinder(24.2, 0.0, 0.0, 3.96, 11.2),
+        x_cylinder(35.4, 0.0, 0.0, 7.49, 8.2),
+    ]);
+    let b = op(
+        op(bars, below(1.2), cut),
+        x_cylinder(-1.0, 1.11, -1.35, 3.48, 45.6),
+        cut,
+    );
+    let (h, top) = (1.2, 2.13);
+    let hole = 1.11 * (top - h) + 0.5 * disc_beyond(3.48, h + 1.35);
+    let beyond = |r: f64| 0.5 * (disc_beyond(r, h) - disc_beyond(r, top)) - hole;
+    let want = volume(&b) - 25.1 * beyond(3.96) - 18.5 * beyond(7.49);
+    check(
+        "round",
+        face_at_z_moved(&b, h, (19.05, 5.435674), h - top),
+        want,
+    );
+
+    // hexagonal bars with a round head, a square hole above the layer and a round one
+    let hexagon = [
+        (4.236956, 1.32733),
+        (0.968977, 4.332976),
+        (-3.267979, 3.005647),
+        (-4.236956, -1.32733),
+        (-0.968977, -4.332976),
+        (3.267979, -3.005647),
+    ];
+    let square = [
+        (0.502025, 3.498662),
+        (-0.458662, 3.542025),
+        (-0.502025, 2.581338),
+        (0.458662, 2.537975),
+    ];
+    let bars = joined(vec![
+        x_prism(&hexagon, 0.0, 11.0),
+        x_cylinder(11.0, 0.0, 0.0, 6.74, 7.9),
+        x_prism(&hexagon, 18.9, 10.4),
+        x_prism(&hexagon, 29.3, 12.2),
+    ]);
+    let b = op(bars, x_prism(&square, -1.0, 43.5), cut);
+    let b = op(
+        op(b, x_cylinder(-1.0, 2.03, 0.0, 2.26, 43.5), cut),
+        below(1.69),
+        cut,
+    );
+    let (h, top) = (1.69, 2.26);
+    let hole = 2.03 * (top - h) - 0.5 * disc_beyond(2.26, h);
+    let (p, q) = ((-3.267979, 3.005647), (-4.236956, -1.32733));
+    let hexagonal = hole - 0.5 * (top - h) * (side(p, q, h) + side(p, q, top));
+    let round = hole + 0.5 * (disc_beyond(6.74, h) - disc_beyond(6.74, top));
+    let want = volume(&b) - 33.6 * hexagonal - 7.9 * round;
+    check(
+        "hexagonal",
+        face_at_z_moved(&b, h, (14.95, -2.997592), h - top),
+        want,
+    );
+
+    // a heptagonal bar and a hexagonal hole, its top corner in the new plane
+    let heptagon = [
+        (3.206401, -6.65816),
+        (7.204717, -1.64443),
+        (5.777735, 4.60759),
+        (0.0, 7.39),
+        (-5.777735, 4.60759),
+        (-7.204717, -1.64443),
+        (-3.206401, -6.65816),
+    ];
+    let corner = (-0.274172, 1.249928);
+    let hole = [
+        corner,
+        (-1.494555, 0.863838),
+        (-1.770383, -0.38609),
+        (-0.825828, -1.249928),
+        (0.394555, -0.863838),
+        (0.670383, 0.38609),
+    ];
+    let bars = joined(vec![
+        x_prism(&heptagon, 0.0, 13.4),
+        x_prism(&heptagon, 13.4, 8.4),
+        x_prism(&heptagon, 21.8, 6.6),
+        x_prism(&heptagon, 28.4, 11.5),
+    ]);
+    let b = op(op(bars, below(1.01), cut), x_prism(&hole, -1.0, 41.9), cut);
+    let (h, top) = (1.01, corner.1);
+    let (p, q) = ((-5.777735, 4.60759), (-7.204717, -1.64443));
+    let width = |z: f64| side(corner, hole[1], z) - side(p, q, z);
+    let want = volume(&b) - 39.9 * 0.5 * (top - h) * (width(h) + width(top));
+    check(
+        "corner",
+        face_at_z_moved(&b, h, (6.7, -3.815708), h - top),
+        want,
+    );
+
+    // out: a ball with a triangular bar, the flat at -4.7 moved out to the bar's lower edge
+    let triangle = [
+        (-5.566896, 0.247618),
+        (5.123146, -7.899516),
+        (6.83375, 5.431899),
+    ];
+    let ball = || {
+        let b = make_sphere([0.0; 3], 12.22).unwrap();
+        op(b, x_prism(&triangle, 0.0, 18.7), union)
+    };
+    let want = volume(&op(ball(), below(-7.899516), cut));
+    let b = op(ball(), below(-4.7), cut);
+    check("out", face_at_z_moved(&b, -4.7, (0.0, 0.0), 3.199516), want);
+    assert!(wrong.borrow().is_empty(), "{:#?}", wrong.borrow());
+}
+
+/// (#33705, review) Out past where two side surfaces of the moved flat cross, the cell of the
+/// layer beyond the crossing does not reach the old plane, and has the sides of a piece far on
+/// the other side of the bars that stands beside the flat. Stepped round bars along x, cut flat
+/// at z = -1.59, with a hole along them that parts the flat in two, one part moved out
+/// 0.815660544 to just past where the two bars' cylinders cross (z -2.396). And a round bar and
+/// triangular bars cut flat at -0.36, the part moved out 0.731, past where the triangle's side
+/// crosses the round bar's cylinder (z -0.616). The other cells tell that the piece past the
+/// crossing stands, the far piece that it does not: the move is refused (the piece would end
+/// at the step in a face that is not beside the moved ones). It was built without that piece
+/// (a sliver of volume and a face missing).
+#[test]
+fn a_flat_moved_out_past_where_its_sides_cross_into_another_face_is_refused() {
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let (union, cut) = (crate::BooleanOp::Union, crate::BooleanOp::Subtract);
+    let below = |h: f64| make_box([-100.0, -100.0, -200.0], [200.0, 200.0, 200.0 + h]).unwrap();
+    let joined = |parts: Vec<Body>| {
+        let mut parts = parts.into_iter();
+        let first = parts.next().unwrap();
+        parts.fold(first, |a, b| op(a, b, union))
+    };
+    let mut wrong = Vec::new();
+
+    // round bars, the head's axis off the shaft's
+    let bars = joined(vec![
+        x_cylinder(20.6, 0.0, 0.0, 5.82, 8.1),
+        x_cylinder(7.9, 0.0, 0.0, 5.82, 12.7),
+        x_cylinder(3.9, 0.48, -1.75, 5.82, 4.0),
+        x_cylinder(0.0, 0.48, -1.75, 5.82, 3.9),
+    ]);
+    let hole = x_cylinder(-1.0, 1.65, -1.36, 1.43, 30.7);
+    let b = op(op(bars, below(-1.59), cut), hole, cut);
+    let got = face_at_z_moved(&b, -1.59, (14.25, -2.67999), 0.815660544);
+    if !matches!(got, Err(Error::OffsetRefused { .. })) {
+        wrong.push(format!("round: {got:?}"));
+    }
+
+    // a round bar and triangular bars
+    let triangle = [
+        (-6.164952, -0.897927),
+        (3.860103, -4.890041),
+        (2.304848, 5.787968),
+    ];
+    let bars = joined(vec![
+        x_cylinder(0.0, 0.0, 0.0, 5.84, 10.5),
+        x_prism(&triangle, 10.5, 10.3),
+        x_prism(&triangle, 20.8, 12.5),
+    ]);
+    let b = op(bars, below(-0.36), cut);
+    let b = op(b, x_cylinder(-1.0, 0.0, -1.2, 2.46, 35.3), cut);
+    let b = op(b, x_cylinder(-1.0, 0.48, 2.28, 0.58, 35.3), cut);
+    let got = face_at_z_moved(&b, -0.36, (27.05, -3.89782), 0.731);
+    if !matches!(got, Err(Error::OffsetRefused { .. })) {
+        wrong.push(format!("triangle: {got:?}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// (#33940, review) A flat moved past a bevel beside it leaves alone what is not behind it: the
+/// top of a 20 x 20 x 10 block, its edge at y = 20 chamfered 1.5 or not, moved in past
+/// - a rod of radius 3 along y at z = 4 that stands 8 out of the side under the chamfer, 5 in:
+///   20 20 5 + 9 pi 8;
+/// - a closed cylindrical cavity of radius 1 from z = 3 to 7, 2 in: 20 20 8 - 4 pi;
+/// - an arm 10 wide from z = 1 to 8 that stands 7 out of that side, 5 in: 20 20 5 + 10 7 7.
+///
+/// None of them depends on the chamfer, which the move takes away. Each body is moved as the
+/// application moves it: read back from its record, under `Contract::Closed`.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_moved_past_a_bevel_leaves_what_is_not_behind_it() {
+    all_fixes();
+    let (union, cut) = (crate::BooleanOp::Union, crate::BooleanOp::Subtract);
+    let block = |bevel: bool| {
+        let b = make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap();
+        if bevel {
+            let e = edge_through(&b, &order(&b), [10.0, 20.0, 10.0]);
+            blend(&b, Blend::Chamfer, &[e], &[1.5], &[], Corners::Filled).unwrap();
+        }
+        b
+    };
+    let y_cylinder = |x: f64, y: f64, z: f64, r: f64, length: f64| {
+        let b = make_cylinder([x, -z, y], r, length).unwrap();
+        let turn = crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], -PI / 2.0).unwrap();
+        b.transform(&turn).unwrap();
+        b
+    };
+    let mut wrong = Vec::new();
+    let mut check = |name: String, b: Body, other: Vec<(Body, crate::BooleanOp)>, d: f64, want| {
+        let b = other.into_iter().fold(b, |b, (tool, op)| {
+            crate::boolean::boolean(b, tool, op).unwrap().unwrap()
+        });
+        let (b, _) = Body::from_record(&b.to_record().unwrap().0, true).unwrap();
+        let got = face_at_z_moved_with(&b, 10.0, (10.0, 10.0), d, Contract::Closed);
+        if !got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9) {
+            wrong.push(format!("{name}: {got:?}, expected {want}"));
+        }
+    };
+    for bevel in [true, false] {
+        let rod = y_cylinder(10.0, 12.0, 4.0, 3.0, 16.0);
+        let want = 2000.0 + 72.0 * PI;
+        check(
+            format!("rod, bevel {bevel}"),
+            block(bevel),
+            vec![(rod, union)],
+            -5.0,
+            want,
+        );
+        let cavity = make_cylinder([12.0, 8.0, 3.0], 1.0, 4.0).unwrap();
+        let want = 3200.0 - 4.0 * PI;
+        check(
+            format!("cavity, bevel {bevel}"),
+            block(bevel),
+            vec![(cavity, cut)],
+            -2.0,
+            want,
+        );
+        let arm = make_box([5.0, 15.0, 1.0], [10.0, 12.0, 7.0]).unwrap();
+        check(
+            format!("arm, bevel {bevel}"),
+            block(bevel),
+            vec![(arm, union)],
+            -5.0,
+            2490.0,
+        );
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #33705: as above, a rod (radius 3, its axis at z = 4) that stands 8 out of a wall, the top
+/// moved 5 in; 72 pi of the rod is left beside the body below z = 5, whether or not
+///
+/// - the wall leans in 0.1 from the top down to the bottom, over the rod;
+/// - the wall is one of an L's inner corner, so that the top lies on both sides of its plane;
+/// - a hole of radius 2 below the top, its axis at z = 4, runs through the layer's end, so that
+///   the body is not filled there: below z = 5 it takes the circle less the segment above it.
+///
+/// A top with a pocket 3 deep in it is not moved past the pocket's floor: that stays refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_moved_in_leaves_a_rod_on_a_leaning_or_an_inner_wall() {
+    all_fixes();
+    let (union, cut) = (crate::BooleanOp::Union, crate::BooleanOp::Subtract);
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let rod = |x: f64, y: f64, length: f64| {
+        let b = make_cylinder([x, -4.0, y], 3.0, length).unwrap();
+        let turn = crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], -PI / 2.0).unwrap();
+        b.transform(&turn).unwrap();
+        b
+    };
+    let bevelled = |b: Body, bevel: bool, y: f64| {
+        if bevel {
+            let e = edge_through(&b, &order(&b), [10.0, y, 10.0]);
+            blend(&b, Blend::Chamfer, &[e], &[1.5], &[], Corners::Filled).unwrap();
+        }
+        b
+    };
+    let mut wrong = Vec::new();
+    for bevel in [true, false] {
+        // (y = 20 at the top, 19.9 at the bottom; the rod to y = 28)
+        let leaning = x_prism(
+            &[(0.0, 0.0), (19.9, 0.0), (20.0, 10.0), (0.0, 10.0)],
+            0.0,
+            20.0,
+        );
+        let leaning = op(bevelled(leaning, bevel, 20.0), rod(10.0, 12.0, 16.0), union);
+        // (the rod's part past the plane y = 19.9 + z / 100, its axis at 19.94)
+        let below = 20.0 * 5.0 * (19.9 + 19.95) / 2.0;
+        let lean = below + 9.0 * PI * (28.0 - 19.94);
+        let inner = || {
+            // (chamfered before the join: the record's edges of a Boolean's result are not in the
+            // order `blend` counts them in)
+            let b = make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap();
+            let rest = make_box([20.0, 0.0, 0.0], [20.0, 40.0, 10.0]).unwrap();
+            let b = op(bevelled(b, bevel, 20.0), rest, union);
+            op(b, rod(10.0, 12.0, 16.0), union)
+        };
+        let corner = 6000.0 + 72.0 * PI;
+        let bore = x_cylinder(-1.0, 5.0, 4.0, 2.0, 42.0);
+        let holed = 4.0 * PI - (4.0 * PI / 3.0 - 3.0_f64.sqrt());
+        let block = make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap();
+        let sink = make_box([12.0, 5.0, 7.0], [4.0, 6.0, 4.0]).unwrap();
+        let pocket = op(bevelled(block, bevel, 20.0), sink, cut);
+        let got = face_at_z_moved_with(&pocket, 10.0, (10.0, 10.0), -5.0, Contract::Closed);
+        if got.is_ok() {
+            wrong.push(format!(
+                "pocket, bevel {bevel}: {got:?}, expected a refusal"
+            ));
+        }
+        for (name, b, want) in [
+            ("leaning", leaning, lean),
+            ("inner corner", inner(), corner),
+            ("over a bore", op(inner(), bore, cut), corner - 40.0 * holed),
+        ] {
+            let (b, _) = Body::from_record(&b.to_record().unwrap().0, true).unwrap();
+            let got = face_at_z_moved_with(&b, 10.0, (10.0, 10.0), -5.0, Contract::Closed);
+            if !got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9) {
+                wrong.push(format!("{name}, bevel {bevel}: {got:?}, expected {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A 20 mm cube with a rod along y on its side y = 20, 8 long (`leg`), or a hole 8 deep in that
+/// side: of radius 3 about z = 10, its edge on the side rounded 1.
+fn rounded_on_a_side(leg: bool) -> Body {
+    let (from, op) = if leg {
+        (16.0, crate::BooleanOp::Union)
+    } else {
+        (12.0, crate::BooleanOp::Subtract)
+    };
+    let pin = make_cylinder([10.0, -10.0, from], 3.0, 12.0).unwrap();
+    let turn = crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], -PI / 2.0).unwrap();
+    pin.transform(&turn).unwrap();
+    let cube = make_box([0.0; 3], [20.0; 3]).unwrap();
+    let b = crate::boolean::boolean(cube, pin, op).unwrap().unwrap();
+    let edge = edge_at(&b, [10.0, 20.0, 13.0]);
+    blend(&b, Blend::Round, &[edge], &[1.0], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The volume below z = `h` of the leg or the hole of [`rounded_on_a_side`], its round with it.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn rounded_pin_below(h: f64) -> f64 {
+    let below = |r: f64| PI * r * r - disc_beyond(r, h - 10.0);
+    // (the round has the radius 4 - cos a at sin a along the axis)
+    let n = 20_000;
+    let step = PI / 2.0 / f64::from(n);
+    let round: f64 = (0..n)
+        .map(|i| (f64::from(i) + 0.5) * step)
+        .map(|a| below(4.0 - a.cos()) * a.cos() * step)
+        .sum();
+    7.0 * below(3.0) + round
+}
+
+/// The top of [`rounded_on_a_side`] moved `d`: it gives the volume `want`, where there is one, or
+/// is refused and leaves the body as it was. Whether it was built.
+fn top_beside_a_round_moved(leg: bool, d: f64, want: Option<f64>) -> bool {
+    let (record, _) = rounded_on_a_side(leg).to_record().unwrap();
+    let (b, _) = Body::from_record(&record, true).unwrap();
+    let before = volume(&b);
+    let got = face_at_z_moved_with(&b, 20.0, (10.0, 10.0), d, Contract::Closed);
+    if let Ok(v) = &got {
+        assert!(
+            want.is_some_and(|w| rel(*v, w) < 1e-9),
+            "moved {d}: {v}, expected {want:?} or a refusal"
+        );
+    } else {
+        assert!(rel(volume(&b), before) < 1e-12, "{d}: the body changed");
+    }
+    got.is_ok()
+}
+
+/// #33940: the top of a cube moved down past a leg on its side whose foot is rounded. Over the
+/// round the leg stays whole. Under the leg but across its round (z = 6.5) there is no such body;
+/// under both, the leg drawn there stands free, with no wall to round its foot on. Each is that
+/// body or refused.
+#[test]
+fn a_flat_moved_in_below_a_leg_with_a_rounded_foot_is_right_or_refused() {
+    all_fixes();
+    let whole = 6400.0 + rounded_pin_below(20.0);
+    assert!(top_beside_a_round_moved(true, -4.0, Some(whole)));
+    top_beside_a_round_moved(true, -13.5, None);
+    for d in [-15.0, -17.0] {
+        let drawn = 400.0 * (20.0 + d) + 72.0 * PI;
+        top_beside_a_round_moved(true, d, Some(drawn));
+    }
+}
+
+/// #33940: the top of a cube moved down past a hole in its side whose rim is rounded: to the
+/// hole's top, its middle, across the round below it, and past it all. Each is the body drawn that
+/// high, with what is left of the hole and its round, or refused.
+#[test]
+fn a_flat_moved_in_past_a_hole_with_a_rounded_rim_is_right_or_refused() {
+    all_fixes();
+    let drawn = |d: f64| 400.0 * (20.0 + d) - rounded_pin_below(20.0 + d);
+    assert!(top_beside_a_round_moved(false, -4.0, Some(drawn(-4.0))));
+    for d in [-7.0, -10.0, -13.5, -15.0] {
+        top_beside_a_round_moved(false, d, Some(drawn(d)));
+    }
+}
+
+/// #33940: the top of a post of radius 4, 12 high, with two notches in its rim and the rim between
+/// them rounded 0.3 on one side, moved in by less than the round, by the round and by more. The
+/// round goes down with the top, so the post loses its section between the notches times the move.
+/// By 0.3 and more the layer's Booleans took the round along and left the rim sharp where the
+/// post is an extruded circle, as SolidCraft draws it: its seam, at 0.6131, parts the rounded rim.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_moved_in_carries_the_round_on_a_piece_of_its_edge() {
+    all_fixes();
+    let notched = |both: bool| {
+        let mut b = crate::sweep::extrude(
+            &[crate::sweep::Curve::Arc {
+                center: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 4.0,
+                start: 0.6131,
+                end: 0.6131 + 2.0 * PI,
+            }],
+            [0.0, 0.0, 1.0],
+            12.0,
+            0.0,
+            crate::sweep::DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        for (at, size) in [
+            ([3.0, -0.7, 5.0], [3.0, 1.4, 10.0]),
+            ([-0.7, 3.0, 5.0], [1.4, 3.0, 10.0]),
+        ] {
+            let notch = make_box(at, size).unwrap();
+            let cut = crate::boolean::boolean(b, notch, crate::BooleanOp::Subtract);
+            b = cut.unwrap().unwrap();
+        }
+        let q = 8.0_f64.sqrt();
+        let short = edge_at(&b, [q, q, 12.0]);
+        let mut edges = vec![short];
+        if both {
+            edges.push(edge_at(&b, [-q, -q, 12.0]));
+        }
+        let sizes = vec![0.3; edges.len()];
+        blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap();
+        b
+    };
+    // (a notch: the circle's part past x = 3 that lies within 0.7 of the axis)
+    let notch = 0.7 * (16.0_f64 - 0.49).sqrt() + 16.0 * (0.7_f64 / 4.0).asin() - 4.2;
+    let section = 16.0 * PI - 2.0 * notch;
+    let mut wrong = Vec::new();
+    for both in [false, true] {
+        let (record, _) = notched(both).to_record().unwrap();
+        for d in [-0.2, -0.3, -0.5, -2.0] {
+            let (b, _) = Body::from_record(&record, true).unwrap();
+            let want = volume(&b) + d * section;
+            let got = face_at_z_moved_with(&b, 12.0, (0.0, 0.0), d, Contract::Closed);
+            if !got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9) {
+                wrong.push(format!("both {both}, moved {d}: {got:?}, expected {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #33940: a rod on a wall whose side is one face with a face of the body stands out of the wall
+/// all the same. A rod of radius 2 (its axis at z = 3.5, along y or against it) stands 2.5 out of
+/// an inner wall of an L, 10 high, and reaches 0.5 over the new top at z = 5. A groove from
+/// z = 1.5 to 5.5, 4 deep in the wall, takes the rod's one side, 1 from its axis, at the axis or
+/// past it; or the L's own side is flush with the rod's. The move keeps all of the rod that is
+/// there, or is refused: it does not take the rod's top away.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_moved_in_never_cuts_a_rod_whose_side_is_one_with_a_groove() {
+    all_fixes();
+    let (union, cut) = (crate::BooleanOp::Union, crate::BooleanOp::Subtract);
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let rod = |x: f64, along: bool| {
+        let (at, turn) = if along {
+            ([x, -3.5, 14.0], -PI / 2.0)
+        } else {
+            ([x, 3.5, -22.5], PI / 2.0)
+        };
+        let b = make_cylinder(at, 2.0, 8.5).unwrap();
+        let turn = crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], turn).unwrap();
+        b.transform(&turn).unwrap();
+        b
+    };
+    let with_rod = |x: f64, along: bool| {
+        let l = op(
+            make_box([0.0; 3], [40.0, 20.0, 10.0]).unwrap(),
+            make_box([0.0; 3], [20.0, 40.0, 10.0]).unwrap(),
+            union,
+        );
+        op(l, rod(x, along), union)
+    };
+    // (the rod outside the wall, less the segment of it past `c` from its axis)
+    let left = |c: f64| 2.5 * (4.0 * PI - (4.0 * (c / 2.0).acos() - c * (4.0 - c * c).sqrt()));
+    let mut wrong = Vec::new();
+    let mut check = |name: String, b: Body, want: f64| {
+        let (b, _) = Body::from_record(&b.to_record().unwrap().0, true).unwrap();
+        let got = face_at_z_moved_with(&b, 10.0, (10.0, 10.0), -5.0, Contract::Closed);
+        let right = match &got {
+            Ok(v) => rel(*v, want) < 1e-9,
+            Err(e) => matches!(e, Error::OffsetRefused { .. }),
+        };
+        if !right {
+            wrong.push(format!("{name}: {got:?}, expected {want} or a refusal"));
+        }
+    };
+    for along in [true, false] {
+        for c in [1.0, 0.0, -1.0] {
+            for (side, from) in [("right", 29.25 + c), ("left", 29.25 - c - 6.0)] {
+                let groove = make_box([from, 16.0, 1.5], [6.0, 9.0, 4.0]).unwrap();
+                let b = op(with_rod(29.25, along), groove, cut);
+                let want = 6000.0 - 6.0 * 4.0 * 3.5 + left(c);
+                check(format!("groove {side}, {c}, along {along}"), b, want);
+            }
+        }
+        let past = make_box([40.0, -1.0, -1.0], [9.0, 50.0, 30.0]).unwrap();
+        let flush = op(with_rod(39.0, along), past, cut);
+        check(format!("flush, along {along}"), flush, 6000.0 + left(1.0));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #33940: a rod in a block that shows only as a strip along its side, up to 0.5 wide, stands out
+/// of the side all the same. The strip reaches over the new top at z = 5, and the ends of its
+/// edges in the layer all lie on the side. The move keeps the whole strip.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_moved_in_leaves_the_strip_of_a_rod_along_the_side() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    // (the rod's axis from the side, its height, its radius)
+    for (y, z, r) in [(2.5, 4.0, 3.0), (2.5, 6.0, 3.0), (1.0, 4.5, 1.5)] {
+        let block = make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap();
+        let rod = x_cylinder(7.0, y, z, r, 11.5);
+        let b = crate::boolean::boolean(block, rod, crate::BooleanOp::Union);
+        let (b, _) = Body::from_record(&b.unwrap().unwrap().to_record().unwrap().0, true).unwrap();
+        let want = 2000.0 + 11.5 * (r * r * (y / r).acos() - y * (r * r - y * y).sqrt());
+        let got = face_at_z_moved_with(&b, 10.0, (10.0, 10.0), -5.0, Contract::Closed);
+        if !got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9) {
+            wrong.push(format!(
+                "axis {y}, {z}, radius {r}: {got:?}, expected {want}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #33705: the top of a 20 x 20 x 10 block, its edge at y = 20 chamfered 1.5, moved 6 in past
+/// closed cylindrical cavities. The layer from z = 4 up goes, so a cavity in it goes with it and
+/// 20 20 4 is left; one the new top cuts is left as a pocket below z = 4:
+///
+/// - radius 3 from z = 4.4 to 8.4, all in the layer;
+/// - radius 1 from z = 4 to 6, its floor on the new top;
+/// - radius 2 from z = 2.8 to 5.8 with radius 1 from z = 4.4 to 6.4 run into it: 1.2 of the
+///   wider one stays, less 1.2 4 pi.
+///
+/// The layer's Booleans took a cavity's floor for a step of the body's outside and refused the
+/// first and the last.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_moved_past_a_bevel_takes_the_cavities_in_the_layer() {
+    /// The middle of the floor, the radius and the height.
+    type Cavity = ([f64; 3], f64, f64);
+    all_fixes();
+    let cases: [(&[Cavity], f64); 3] = [
+        (&[([12.7, 5.2, 4.4], 3.0, 4.0)], 1600.0),
+        (&[([9.7, 10.3, 4.0], 1.0, 2.0)], 1600.0),
+        (
+            &[([5.2, 8.8, 4.4], 1.0, 2.0), ([4.3, 10.9, 2.8], 2.0, 3.0)],
+            1600.0 - 4.8 * PI,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (cavities, want) in cases {
+        let b = make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap();
+        let e = edge_through(&b, &order(&b), [10.0, 20.0, 10.0]);
+        blend(&b, Blend::Chamfer, &[e], &[1.5], &[], Corners::Filled).unwrap();
+        let b = cavities.iter().fold(b, |b, &(at, r, h)| {
+            let tool = make_cylinder(at, r, h).unwrap();
+            crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        });
+        let (b, _) = Body::from_record(&b.to_record().unwrap().0, true).unwrap();
+        let got = face_at_z_moved_with(&b, 10.0, (10.0, 10.0), -6.0, Contract::Closed);
+        if !got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9) {
+            wrong.push(format!("{cavities:?}: {got:?}, expected {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #33705: a 20 x 20 x 10 block with a boss 6 x 5 on it from y = 9 up to z = 15 and a groove of
+/// radius 2 along y about (4, 11), from the front to y = 11 or right through, as the application
+/// hands them over; one has its edge at x = 20 chamfered 1.5. The top right of the groove moves
+/// out to the groove's axis, or to a thousandth short of it. The top's edge along the front of
+/// the boss closes there, between the groove and the boss's side, which run on as one line: the
+/// general move builds it (0.70.0 did), and the layer's Booleans refused it.
+///
+/// The top out by d makes 400 (10 + d) and the boss 30 (5 - d) above it. The groove takes its
+/// circle's part below the top where the top is moved, and the whole circle in the boss. The
+/// smaller top left of the groove stays: missing is what lies over it, up to the groove.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_moved_out_to_a_grooves_axis_under_the_side_of_a_boss_builds() {
+    all_fixes();
+    let bodies: [(&str, &[u8], f64, f64, bool); 3] = [
+        (
+            "groove",
+            include_bytes!("../../tests/data/issue_33705_grooved_boss_from_the_app.smb"),
+            9.0,
+            2.0,
+            false,
+        ),
+        (
+            "groove, chamfer",
+            include_bytes!(
+                "../../tests/data/issue_33705_grooved_boss_with_chamfer_from_the_app.smb"
+            ),
+            9.0,
+            2.0,
+            true,
+        ),
+        (
+            "groove through",
+            include_bytes!("../../tests/data/issue_33705_boss_grooved_through_from_the_app.smb"),
+            15.0,
+            5.0,
+            false,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, bytes, open, inside, chamfer) in bodies {
+        for d in [0.5, 0.999, 1.0] {
+            let b = Body::from_smb(bytes.to_vec(), false).unwrap();
+            let below: f64 = 1.0 - d; // the moved top below the groove's axis
+            let part = 4.0 * (below / 2.0).acos() - below * (4.0 - below * below).sqrt();
+            let under = |u: f64| 0.5 * u * (4.0 - u * u).sqrt() + 2.0 * (0.5 * u).asin();
+            let left = 4.0 * d - (under(-below) - under(-1.0));
+            let taken = open * (part + left) + inside * 4.0 * PI;
+            let leg = if chamfer { 1.5 + d } else { 0.0 };
+            let want = 400.0 * (10.0 + d) + 30.0 * (5.0 - d) - taken - 10.0 * leg * leg;
+            let got = face_at_z_moved_with(&b, 10.0, (14.0, 5.0), d, Contract::Closed);
+            if !got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9) {
+                wrong.push(format!("{name}, out {d}: {got:?}, expected {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// (#33705, review) A block 17.92 x 22.9 x 12.11 with a blind hole into its side (radius 2.51,
+/// its axis 1.21 below the top, 4.35 deep) that breaks through the top, and a pocket in the top
+/// behind the hole, narrower than the opening. The top moved out past 1.3 closes the hole. The
+/// room over it between the pocket's two sides reaches the old top nowhere, and stands as the
+/// room beside it does: those sides are no wall there. It was told by nothing, and the move was
+/// refused at 1.3. With the reviewer's pocket and arm; with the pocket turned 2 degrees; and with
+/// a pocket whose end toward the hole leans over it, 3 out past the hole's end.
+///
+/// The hole is then its whole cylinder: the block at its new height less that and the pocket.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_moved_out_closes_a_side_hole_in_line_with_a_pocket() {
+    type Taken<'a> = &'a dyn Fn(f64) -> f64;
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let (union, cut) = (crate::BooleanOp::Union, crate::BooleanOp::Subtract);
+    let turned = |b: Body, about: [f64; 3], angle: f64| {
+        let turn = crate::affine::rotation(about, [0.0, 0.0, 1.0], angle).unwrap();
+        b.transform(&turn).unwrap();
+        b
+    };
+    let square = || make_box([6.37, 4.66, 11.87], [3.26, 3.26, 60.0]).unwrap();
+    // its end toward the hole at x = 6 - 0.6 (z - 12.11), the other at x = 9, its floor at 11.11
+    let leaning = [(-9.0, 11.11), (-6.6, 11.11), (-3.0, 17.11), (-9.0, 17.11)];
+    let leaning = turned(x_prism(&leaning, 4.66, 3.26), [0.0; 3], PI / 2.0);
+    let arm = make_box([13.12, 8.06, 8.45], [1.32, 20.84, 1.056]).unwrap();
+    let two_degrees = PI / 90.0;
+    let upright = |d: f64| 3.26 * 3.26 * (0.24 + d);
+    let widening = |d: f64| 3.26 * (3.0 * (1.0 + d) + 0.3 * (d * d - 1.0));
+    let bodies: [(&str, Body, Option<Body>, Taken); 3] = [
+        ("pocket and arm", square(), Some(arm), &upright),
+        (
+            "pocket turned",
+            turned(square(), [8.0, 6.29, 0.0], two_degrees),
+            None,
+            &upright,
+        ),
+        ("pocket with a leaning end", leaning, None, &widening),
+    ];
+    let mut wrong = Vec::new();
+    for (name, pocket, arm, taken) in bodies {
+        let mut b = op(
+            make_box([0.0; 3], [17.92, 22.9, 12.11]).unwrap(),
+            pocket,
+            cut,
+        );
+        let mut beside = 0.0;
+        if let Some(arm) = arm {
+            b = op(b, arm, union);
+            beside = 1.32 * 6.0 * 1.056; // what of it is out of the block
+        }
+        let b = op(b, x_cylinder(-60.0, 6.21, 10.9, 2.51, 64.35), cut);
+        for d in [1.31, 1.76, 3.0] {
+            let hole = PI * 2.51 * 2.51 * 4.35;
+            let want = 17.92 * 22.9 * (12.11 + d) - taken(d) - hole + beside;
+            let got = face_at_z_moved(&b.copy().unwrap(), 12.11, (15.5, 20.0), d);
+            if !got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9) {
+                wrong.push(format!("{name}, out {d}: {got:?}, expected {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// (#33705, review) A top moved out past a side hole that breaks through it closes the hole
+/// however many upright holes and pockets the top has besides: they are cut out of the layer
+/// whole, as their walls stand where they are at every height. A 60 x 30 x 12 plate with a
+/// blind hole (radius 2, 8 deep, its axis 1 below the top) was refused from 7 drilled holes on.
+/// And with two side holes in line, a pocket between them, the room over the holes stands or
+/// not without the pocket's sides. The same goes for a plate whose outline has many corners.
+///
+/// The side holes are then whole cylinders: the plate at its new height less those, the drilled
+/// holes, the pockets and the notches.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_moved_out_closes_a_side_hole_beside_any_number_of_holes_pockets_and_notches() {
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let mut wrong = Vec::new();
+    for (holes, pockets, notches) in [
+        (7_u8, 0_u8, 0_u8),
+        (20, 0, 0),
+        (0, 2, 0),
+        (3, 6, 0),
+        (0, 0, 10),
+        (0, 6, 5),
+    ] {
+        let mut b = make_box([0.0; 3], [60.0, 30.0, 12.0]).unwrap();
+        for i in 0..holes {
+            let (row, place) = (f64::from(i / 10), f64::from(i % 10));
+            let at = [12.0 + 4.5 * place, 27.0 - 4.5 * row, -1.0];
+            b = cut(b, make_cylinder(at, 1.5, 80.0).unwrap());
+        }
+        for i in 0..pockets {
+            let at = [14.0 + 7.0 * f64::from(i), 13.0, 9.0];
+            b = cut(b, make_box(at, [4.0, 5.0, 80.0]).unwrap());
+        }
+        for i in 0..notches {
+            let at = [5.0 + 5.5 * f64::from(i), 28.0, -1.0];
+            b = cut(b, make_box(at, [2.5, 10.0, 80.0]).unwrap());
+        }
+        let b = cut(b, x_cylinder(-60.0, 7.0, 11.0, 2.0, 68.0));
+        for d in [1.5, 4.0] {
+            let drilled = f64::from(holes) * PI * 2.25 * (12.0 + d);
+            let sunk = f64::from(pockets) * 20.0 * (3.0 + d);
+            let notched = f64::from(notches) * 5.0 * (12.0 + d);
+            let want = 1800.0 * (12.0 + d) - drilled - sunk - notched - PI * 32.0;
+            let got = face_at_z_moved(&b.copy().unwrap(), 12.0, (58.0, 2.0), d);
+            if !got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9) {
+                wrong.push(format!(
+                    "{holes} holes, {pockets} pockets, {notches} notches, out {d}: {got:?}, expected {want}"
+                ));
+            }
+        }
+    }
+    let (at, size) = ([8.472, 13.28, 10.49], [3.942, 2.93, 80.0]);
+    let b = make_box([0.0; 3], [33.4, 24.887, 12.36]).unwrap();
+    let b = cut(b, make_box(at, size).unwrap());
+    let b = cut(b, x_cylinder(-60.0, 14.407, 11.431, 2.175, 67.059));
+    let b = cut(b, x_cylinder(28.207, 14.407, 11.629, 1.894, 60.0));
+    let d = 2.544;
+    let bored = PI * (2.175 * 2.175 * 7.059 + 1.894 * 1.894 * 5.193);
+    let want = 33.4 * 24.887 * (12.36 + d) - 3.942 * 2.93 * (1.87 + d) - bored;
+    let got = face_at_z_moved(&b, 12.36, (33.0, 24.5), d);
+    if !got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9) {
+        wrong.push(format!("two side holes: {got:?}, expected {want}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// (#33705, review) A plate with a notch in its outline, and a side hole into the corner beside
+/// the notch that is wide enough to take all of the notch's short side at the top. Moved out past
+/// the hole, the top meets that side again: it is moved with it, or refused, and never built
+/// without it (the volume came out 17.7 too small). The same goes for a chamfer narrower than the
+/// hole drilled square into it (the corner was filled over the hole, 0.4 too much), also where the
+/// top stops just past the place where the hole is as wide as the chamfer, and only the two ends
+/// of the chamfer are back (0.0006 too much). And for a side of a six-sided pocket of which the hole
+/// has left only the two ends, on the pocket's floor (its corners ran on over the hole). And for a
+/// notch over whose foot a slot leans, flat-sided: the slot closes with its other side, not with
+/// the one the notch stands on. And for a rib over whose foot a post leans, the same the other way
+/// round. And for a hole along the side of a pocket, or along a side of the block, its axis on
+/// either side of that wall (the strip between the hole and the wall was missing, 0.07 too small),
+/// also where that side ends on something between it and the hole. A hole that is still open over
+/// such a side when the top gets there hides it as before: that is built.
+///
+/// The expected volume is that of the same plate drawn at the new height.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and placements, not ops geometry
+fn a_flat_moved_out_past_a_hole_that_took_a_whole_side_of_its_outline_keeps_that_side() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Side {
+        Plain,
+        Chamfer,
+        Ledge,
+        Square,
+        Leaning,
+    }
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let plate = |height: f64, turn: f64| {
+        let mut b = make_box([0.0; 3], [60.0, 37.0, height]).unwrap();
+        for x in [15.0, 45.0] {
+            b = cut(b, make_box([x, 35.4, -1.0], [15.0, 9.0, 80.0]).unwrap());
+        }
+        let bore = x_cylinder(-14.0, 0.0, 11.28, 2.016, 19.945);
+        let swing = crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], turn).unwrap();
+        bore.transform(&swing).unwrap();
+        let place = crate::affine::translation([30.0, 37.0, 0.0]).unwrap();
+        bore.transform(&place).unwrap();
+        cut(b, bore)
+    };
+    // a chamfer 2.5 wide, and a side hole square into it
+    let chamfered = |height: f64, depth: f64| {
+        let turned = |b: Body| {
+            let swing = crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], -0.25 * PI).unwrap();
+            b.transform(&swing).unwrap();
+            let place = crate::affine::translation([60.0, 0.0, 0.0]).unwrap();
+            b.transform(&place).unwrap();
+            b
+        };
+        let b = make_box([0.0; 3], [60.0, 37.0, height]).unwrap();
+        let b = cut(
+            b,
+            turned(make_box([-1.768, -10.0, -1.0], [20.0, 20.0, 80.0]).unwrap()),
+        );
+        let start = -1.768 - depth;
+        let b = cut(b, turned(x_cylinder(start, 0.0, 10.2, 2.9, 20.0)));
+        // the plate's other side has a hole that closes on the way
+        cut(b, x_cylinder(-5.0, 20.0, 10.6, 1.5, 10.0))
+    };
+    let mut wrong = Vec::new();
+    for turn in [0.0, -0.222, 0.222] {
+        for d in [0.9, 3.518] {
+            let want = volume(&plate(11.552 + d, turn));
+            match face_at_z_moved(&plate(11.552, turn), 11.552, (30.0, 5.0), d) {
+                Ok(v) if rel(v, want) > 1e-9 => {
+                    wrong.push(format!("turned {turn}, out {d}: {v}, expected {want}"));
+                }
+                _ => {}
+            }
+        }
+    }
+    // a pocket with sides 2 wide, and a side hole square into one of them, its seam below,
+    // to a side or above
+    let pocketed = |height: f64, seam: f64| {
+        let pocket = hexagon_bar(2.0, 10.0, 80.0);
+        let place = crate::affine::translation([20.0, 15.0, 0.0]).unwrap();
+        pocket.transform(&place).unwrap();
+        let b = cut(make_box([0.0; 3], [40.0, 30.0, height]).unwrap(), pocket);
+        let bore = x_cylinder(20.0, 15.0, 11.5, 1.6, 30.0);
+        let swing = crate::affine::rotation([0.0, 15.0, 11.5], [1.0, 0.0, 0.0], seam).unwrap();
+        bore.transform(&swing).unwrap();
+        cut(b, bore)
+    };
+    for seam in [0.0, 0.5 * PI, PI] {
+        for d in [1.7, 3.5] {
+            let want = volume(&pocketed(12.0 + d, seam));
+            match face_at_z_moved(&pocketed(12.0, seam), 12.0, (5.0, 5.0), d) {
+                Ok(v) if rel(v, want) > 1e-9 => {
+                    wrong.push(format!(
+                        "pocket, seam {seam}, out {d}: {v}, expected {want}"
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    // a notch 4 wide, x 10 to 14, and a slot from x = z - 12 to x = z - 2: over the notch's foot
+    // from z = 12, and past it from 22
+    let slotted = |height: f64| {
+        let b = make_box([0.0; 3], [40.0, 20.0, height]).unwrap();
+        let b = cut(b, make_box([10.0, -1.0, -1.0], [4.0, 3.0, 80.0]).unwrap());
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let slot = make_box([-12.0 * half, -1.0, -60.0], [10.0 * half, 11.0, 120.0]).unwrap();
+        let lean = crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], 0.25 * PI).unwrap();
+        slot.transform(&lean).unwrap();
+        // and, as above, a hole that closes on the way
+        cut(cut(b, slot), x_cylinder(-5.0, 15.0, 18.6, 1.5, 10.0))
+    };
+    for d in [1.0, 3.0, 5.0, 8.0] {
+        let want = volume(&slotted(20.0 + d));
+        match face_at_z_moved(&slotted(20.0), 20.0, (30.0, 15.0), d) {
+            Ok(v) if rel(v, want) > 1e-9 => {
+                wrong.push(format!("leaning slot, out {d}: {v}, expected {want}"));
+            }
+            _ => {}
+        }
+    }
+    // the same outside: a rib and a post on the side y = 0
+    let ribbed = |height: f64| {
+        let join = |a: Body, b: Body| {
+            crate::boolean::boolean(a, b, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap()
+        };
+        let b = make_box([0.0; 3], [40.0, 20.0, 80.0]).unwrap();
+        let b = join(b, make_box([10.0, -2.0, 0.0], [4.0, 3.0, 80.0]).unwrap());
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let post = make_box([-12.0 * half, -10.0, -60.0], [10.0 * half, 11.0, 120.0]).unwrap();
+        let lean = crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], 0.25 * PI).unwrap();
+        post.transform(&lean).unwrap();
+        let above = make_box([-80.0, -40.0, height], [200.0, 100.0, 100.0]).unwrap();
+        let b = cut(join(b, post), above);
+        cut(b, x_cylinder(-5.0, 15.0, 18.6, 1.5, 10.0))
+    };
+    for d in [1.0, 3.0, 5.0, 8.0] {
+        let want = volume(&ribbed(20.0 + d));
+        match face_at_z_moved(&ribbed(20.0), 20.0, (30.0, 15.0), d) {
+            Ok(v) if rel(v, want) > 1e-9 => {
+                wrong.push(format!("leaning post, out {d}: {v}, expected {want}"));
+            }
+            _ => {}
+        }
+    }
+    // a pocket, x 10 to 20, and a hole of radius 1 along its side x = 10, or along the block's
+    // side x = 30: 0.2 below the top, so that it closes 0.8 above it; its seam as above. Then the
+    // same where that side does not end on the hole: with a chamfer or a ledge between the two, on
+    // the lower sides of a square hole on its corner, and leaning by 3 degrees
+    // a bar along y, its middle at `x`, `z`
+    let bar = |[x, z]: [f64; 2], [w, h]: [f64; 2], turn: f64, [from, to]: [f64; 2]| {
+        let b = make_box([-0.5 * w, from, -0.5 * h], [w, to - from, h]).unwrap();
+        let turn = crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], turn).unwrap();
+        b.transform(&turn).unwrap();
+        b.transform(&crate::affine::translation([x, 0.0, z]).unwrap())
+            .unwrap();
+        b
+    };
+    let along = |height: f64, x: f64, radius: f64, seam: f64, side: Side| {
+        let b = make_box([0.0; 3], [30.0, 20.0, height]).unwrap();
+        let start = if side == Side::Leaning { 11.0 } else { 10.0 };
+        let b = cut(
+            b,
+            make_box([start, 5.0, 4.0], [20.0 - start, 10.0, 60.0]).unwrap(),
+        );
+        let bore = x_cylinder(-20.0, 0.0, 9.8, radius, 40.0);
+        let turn = crate::affine::rotation([0.0, 0.0, 9.8], [1.0, 0.0, 0.0], seam).unwrap();
+        bore.transform(&turn).unwrap();
+        let swing = crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], 0.5 * PI).unwrap();
+        bore.transform(&swing).unwrap();
+        let place = crate::affine::translation([x, 10.0, 0.0]).unwrap();
+        bore.transform(&place).unwrap();
+        let eighth = 0.25 * PI;
+        let b = match side {
+            Side::Plain => cut(b, bore),
+            Side::Chamfer => {
+                let foot = 9.8 - (radius * radius - (10.0 - x) * (10.0 - x)).sqrt();
+                cut(
+                    cut(b, bore),
+                    bar([10.0, foot], [0.3, 0.3], eighth, [5.0, 15.0]),
+                )
+            }
+            Side::Ledge => cut(
+                cut(b, bore),
+                make_box([7.0, 5.0, 9.2], [3.0, 3.0, 60.0]).unwrap(),
+            ),
+            Side::Square => {
+                let wide = radius * std::f64::consts::SQRT_2;
+                cut(b, bar([x, 9.8], [wide, wide], eighth, [-10.0, 30.0]))
+            }
+            Side::Leaning => {
+                // its side goes through x = 10 at z = 10
+                let lean = crate::affine::rotation([10.0, 0.0, 10.0], [0.0, 1.0, 0.0], -PI / 60.0);
+                let wedge = make_box([10.0, 5.0, 4.0], [5.0, 10.0, 60.0]).unwrap();
+                wedge.transform(&lean.unwrap()).unwrap();
+                cut(cut(b, wedge), bore)
+            }
+        };
+        // and, as above, a hole that closes on the way
+        cut(b, x_cylinder(-5.0, 17.5, 9.3, 1.0, 9.0))
+    };
+    let moved = |b: &Body, d: f64| {
+        let o = order(b);
+        let top: Vec<usize> = {
+            let k = Kernel::default();
+            let brep = b.lock();
+            (0..o.faces.len())
+                .filter(|&i| {
+                    let extent = face_bounding_box(&k, &brep, o.faces[i], true).unwrap();
+                    extent.min().z > 9.99
+                })
+                .collect()
+        };
+        offset_faces_with(b, &o, &top, d, Contract::Proved).map(|_| volume(b))
+    };
+    // 0.5 out the wall is still in the hole, all along: that is built; 0.75 out it is back
+    for x in [9.3, 9.5, 10.5, 29.3, 29.5, 30.5] {
+        for seam in [0.0, 0.5 * PI, PI] {
+            for d in [0.5, 0.75] {
+                let want = volume(&along(10.0 + d, x, 1.0, seam, Side::Plain));
+                let got = moved(&along(10.0, x, 1.0, seam, Side::Plain), d);
+                if got.as_ref().map_or(d < 0.6, |v| rel(*v, want) > 1e-9) {
+                    wrong.push(format!(
+                        "along a wall, {x}, seam {seam}, out {d}: {got:?}, expected {want}"
+                    ));
+                }
+            }
+        }
+    }
+    for side in [Side::Chamfer, Side::Ledge, Side::Square, Side::Leaning] {
+        for x in [9.3, 9.5, 10.5] {
+            let d = 0.75;
+            let want = volume(&along(10.0 + d, x, 1.0, 0.0, side));
+            let got = moved(&along(10.0, x, 1.0, 0.0, side), d);
+            if got.as_ref().is_ok_and(|v| rel(*v, want) > 1e-9) {
+                wrong.push(format!(
+                    "along a wall, {side:?}, {x}, out {d}: {got:?}, expected {want}"
+                ));
+            }
+        }
+    }
+    // a hole of radius 2 along the block's side, still open 1 out, and one across it that is not:
+    // that one ends long before that side, but a cylinder has no end
+    let want = volume(&along(11.0, 29.5, 2.0, 0.0, Side::Plain));
+    let got = moved(&along(10.0, 29.5, 2.0, 0.0, Side::Plain), 1.0);
+    if !got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9) {
+        wrong.push(format!("a hole still open: {got:?}, expected {want}"));
+    }
+    for depth in [4.0, 9.0] {
+        for d in [0.9, 1.7, 3.5] {
+            let want = volume(&chamfered(11.7 + d, depth));
+            match face_at_z_moved(&chamfered(11.7, depth), 11.7, (30.0, 5.0), d) {
+                Ok(v) if rel(v, want) > 1e-9 => wrong.push(format!(
+                    "chamfered, {depth} deep, out {d}: {v}, expected {want}"
+                )),
+                _ => {}
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A hole along a wall, closing on the way out, over what is between the two: the floor of a
+/// ledge right across the wall, a wall that leans back under the hole, or a thin round hole that
+/// it still covers. Nothing comes out from under the hole there, so the body is built. A slim rib
+/// or groove on the wall, a step cut into its end, the wall of a tilted pocket that comes out on the
+/// far side of the hole, a wall whose very edge the hole goes through, or one that the hole has
+/// taken whole, does come out: built right, or refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // the bodies' placement, not ops geometry
+fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
+    type Shape<'a> = &'a dyn Fn(f64) -> Body;
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let join = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    // a box turned by `turn` degrees about the line along y through `at`
+    let leaning = |corner: [f64; 3], size: [f64; 3], at: [f64; 2], turn: f64| {
+        let b = make_box(corner, size).unwrap();
+        let [x, z] = at;
+        let turn = crate::affine::rotation([x, 0.0, z], [0.0, 1.0, 0.0], turn.to_radians());
+        b.transform(&turn.unwrap()).unwrap();
+        b
+    };
+    // the cylinder of radius `r` along y from -5 to `end`
+    let y_cylinder = |[x, z]: [f64; 2], r: f64, end: f64| {
+        let b = x_cylinder(-5.0, 0.0, z, r, end + 5.0);
+        let swing = crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], 0.5 * PI).unwrap();
+        b.transform(&swing).unwrap();
+        b.transform(&crate::affine::translation([x, 0.0, 0.0]).unwrap())
+            .unwrap();
+        b
+    };
+    let block = |size: [f64; 3]| make_box([0.0; 3], size).unwrap();
+    let ledge = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap());
+        let b = cut(b, make_box([7.2, 5.0, 8.8], [3.0, 10.0, 60.0]).unwrap());
+        let b = cut(b, y_cylinder([11.08, 9.87], 1.58, 25.0));
+        cut(b, x_cylinder(-5.0, 17.5, 9.5, 1.0, 12.0))
+    };
+    let back = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([13.5, 5.0, 4.0], [6.5, 10.0, 60.0]).unwrap());
+        let wedge = leaning([10.0, 5.0, 4.0], [6.0, 10.0, 60.0], [10.0, 10.0], -20.0);
+        let b = cut(cut(b, wedge), y_cylinder([9.2, 9.7], 1.46, 25.0));
+        let b = cut(b, y_cylinder([9.2, 8.7], 1.46, 25.0));
+        let b = cut(b, make_box([7.74, -5.0, 8.7], [2.92, 30.0, 1.0]).unwrap());
+        cut(b, y_cylinder([4.0, 9.45], 1.0, 3.0))
+    };
+    // a pocket through the end of a hole along x
+    let tilted = |h: f64, turn: f64, end: f64| {
+        let b = cut(
+            block([23.25, 23.5, h]),
+            x_cylinder(-60.0, 13.3, 9.0, 2.86, 60.0 + end),
+        );
+        let pocket = [2.93, 3.03, 60.0];
+        cut(b, leaning([10.7, 11.15, 8.5], pocket, [12.16, 10.0], turn))
+    };
+    // a rib or a groove at x = 10, its foot at z = 6.2 and 8.06, and a hole that takes all of it
+    // there but not at its far side
+    let ribbed = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap());
+        let b = join(b, make_box([9.6, 5.0, 6.2], [0.97, 10.0, h - 6.2]).unwrap());
+        let b = cut(
+            b,
+            leaning([8.49, -5.0, 7.26], [2.95, 30.0, 2.95], [9.965, 8.735], 45.0),
+        );
+        cut(b, y_cylinder([4.0, 9.2], 1.0, 3.0))
+    };
+    // a wall at x = 10 with a step cut into its end, 1 deep and its floor at `floor`, and a hole
+    // along both that ends in the wall
+    let stepped = |h: f64, floor: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([10.0, -1.0, 4.0], [10.0, 22.0, 60.0]).unwrap());
+        let b = cut(b, make_box([9.0, -1.0, floor], [4.0, 4.0, 60.0]).unwrap());
+        let b = cut(b, y_cylinder([10.11, 9.56], 1.557, 13.0));
+        cut(b, y_cylinder([4.0, 9.6], 1.0, 3.0))
+    };
+    // a hole of radius 1.5 along a wall at x = 10, its axis 0.9 below the top and at `x`, up to `end`:
+    // past the wall's end at y = 8, or flush with it. At x = 11.2 it is through the wall's very edge
+    let along = |h: f64, x: f64, end: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([10.0, -1.0, 5.0], [10.0, 9.0, 60.0]).unwrap());
+        let b = cut(b, y_cylinder([x, 9.1], 1.5, end));
+        cut(b, y_cylinder([4.0, 9.3], 1.0, 3.0))
+    };
+    // a pocket with its side at x = 10, a shallow step beside its end with its own at x = 9.5, and a
+    // hole that takes all of the step's side
+    let taken = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([10.0, 5.0, 4.0], [8.0, 7.0, 60.0]).unwrap());
+        let b = cut(b, make_box([9.5, -1.0, 8.5], [4.5, 6.0, 60.0]).unwrap());
+        cut(b, y_cylinder([9.0, 9.0], 1.8, 10.0))
+    };
+    // a pocket under a ball, a hollow below it with its sides in line with the pocket's
+    let hollowed = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([10.0, 8.0, 3.0], [2.0, 2.0, 60.0]).unwrap());
+        let b = cut(b, make_box([10.0, 4.0, 3.0], [1.0, 4.0, 4.0]).unwrap());
+        let b = cut(b, make_box([12.0, 8.0, 3.0], [4.0, 1.0, 4.0]).unwrap());
+        let b = cut(b, make_box([11.0, 10.0, 3.0], [1.0, 4.0, 4.0]).unwrap());
+        let b = cut(b, make_box([6.0, 9.0, 3.0], [4.0, 1.0, 4.0]).unwrap());
+        let b = cut(b, make_sphere([11.0, 9.0, 9.6], 1.8).unwrap());
+        cut(b, x_cylinder(-5.0, 18.6, 9.3, 0.8, 7.0))
+    };
+    // a round pocket with leaning sides under a ball
+    let conical = |h: f64| {
+        let cone = crate::make_cone([15.0, 10.0, 5.0], 0.2, 2.2, 10.0).unwrap();
+        let b = cut(block([30.0, 20.0, h]), cone);
+        let b = cut(b, make_sphere([15.0, 10.0, 9.5], 1.5).unwrap());
+        cut(b, x_cylinder(-5.0, 18.6, 9.3, 0.8, 7.0))
+    };
+    // a thin round hole from above, a little narrower at its top, that ends at a side hole
+    let pin = |h: f64, foot: f64| {
+        let cone = crate::make_cone([15.0, 10.0, 5.0], foot, foot - 0.1, 10.0).unwrap();
+        let b = cut(block([30.0, 20.0, h]), cone);
+        let b = cut(b, y_cylinder([15.0, 9.2], 1.5, 16.0));
+        cut(b, x_cylinder(-5.0, 18.6, 9.3, 0.8, 7.0))
+    };
+    // a post in front of a step, leaning over its wall at x = 10 and clear of it `past` before
+    // the old plane
+    let post = |h: f64, past: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([-1.0, -1.0, 5.0], [11.0, 22.0, 60.0]).unwrap());
+        let at = 10.0 + past;
+        let b = join(
+            b,
+            leaning([at, 3.0, 0.0], [3.0, 5.0, 14.0], [at, 10.0], 45.0),
+        );
+        let b = cut(b, make_box([-20.0, -20.0, h], [80.0, 80.0, 40.0]).unwrap());
+        cut(b, x_cylinder(22.0, 16.0, 9.3, 0.8, 20.0))
+    };
+    // a post that goes on over the top and leans over a step's wall at x = 10, where `nose` stands
+    // out of it: gone under the post at the old plane, and clear of it before the wall is
+    let high = |h: f64, nose: Option<Body>| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([-1.0, -1.0, 5.0], [11.0, 22.0, 60.0]).unwrap());
+        let b = match nose {
+            Some(nose) => join(b, nose),
+            None => b,
+        };
+        let b = join(
+            b,
+            leaning([9.6, 3.0, 0.0], [3.0, 5.0, 14.0], [9.6, 10.0], 45.0),
+        );
+        cut(b, x_cylinder(22.0, 16.0, 9.3, 0.8, 20.0))
+    };
+    let nosed = |h: f64| {
+        high(
+            h,
+            Some(make_cylinder([10.0, 6.0, 2.0], 0.35, h - 2.0).unwrap()),
+        )
+    };
+    let coned = |h: f64| {
+        let end = 0.5 - 0.02 * (h - 2.0);
+        let cone = crate::make_cone([10.0, 6.0, 2.0], 0.5, end, h - 2.0).unwrap();
+        high(h, Some(cone))
+    };
+    // a pocket, a rib on its far side, and a hole that comes in through the near side and ends in
+    // line with the far one
+    let behind = |h: f64, rib: Body| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([5.0, 6.0, 4.0], [20.0, 8.0, 60.0]).unwrap());
+        cut(join(b, rib), y_cylinder([15.0, 9.5], 1.0, 14.0))
+    };
+    let square = |h: f64| behind(h, make_box([14.5, 13.0, 1.0], [1.0, 2.0, h - 1.0]).unwrap());
+    let round = |h: f64| behind(h, make_cylinder([15.0, 14.0, 1.0], 0.5, h - 1.0).unwrap());
+    // a round post on the far side, and a wider hole that ends in it
+    let ended = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([5.0, 6.0, 4.0], [20.0, 8.0, 60.0]).unwrap());
+        let b = join(b, make_cylinder([15.0, 14.0, 1.0], 2.0, h - 1.0).unwrap());
+        cut(b, y_cylinder([15.0, 9.5], 2.5, 13.0))
+    };
+    // a pocket, and a hole along its side at x = 5 that ends in line with it and has taken all of
+    // that side
+    let edged = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([5.0, 6.0, 7.0], [15.0, 8.0, 60.0]).unwrap());
+        let side = 2.4 * 2f64.sqrt();
+        let corner = [4.6 - 0.5 * side, -5.0, 8.5 - 0.5 * side];
+        cut(b, leaning(corner, [side, 19.0, side], [4.6, 8.5], 45.0))
+    };
+    // a pocket with a round rib, and a hole with a ridge that ends in line with the pocket's far side:
+    // at the old plane the rib shows one side of the hole only
+    let ridged = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([5.0, 6.0, 2.5], [13.0, 8.0, 60.0]).unwrap());
+        let b = join(b, make_cylinder([15.3, 14.0, 1.0], 0.5, h - 1.0).unwrap());
+        let side = 2.5 * 2f64.sqrt();
+        let corner = [15.0 - 0.5 * side, -5.0, 8.1 - 0.5 * side];
+        cut(b, leaning(corner, [side, 19.0, side], [15.0, 8.1], 45.0))
+    };
+    // the hole narrower from between the pocket's near side and a rib, or a post, on
+    let bored = |h: f64, rib: Body, end: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([5.0, 6.0, 4.0], [20.0, 8.0, 60.0]).unwrap());
+        let b = cut(join(b, rib), y_cylinder([15.0, 9.5], 1.0, 9.0));
+        cut(b, y_cylinder([15.0, 9.5], 0.8, end))
+    };
+    let bored_rib = |h: f64| {
+        let rib = make_box([14.5, 13.0, 1.0], [1.0, 2.0, h - 1.0]).unwrap();
+        bored(h, rib, 14.0)
+    };
+    let bored_post = |h: f64| {
+        let post = make_cylinder([15.0, 10.5, 1.0], 0.5, h - 1.0).unwrap();
+        bored(h, post, 25.0)
+    };
+    // the same hole over a rib that ends far below it: nothing comes out from under it
+    let bored_low = |h: f64| {
+        let rib = make_box([14.5, 13.0, 1.0], [1.0, 2.0, 4.0]).unwrap();
+        bored(h, rib, 25.0)
+    };
+    // the groove for a lid in the wall of an open pocket, a notch in the wall across from it, and
+    // away from both a blind hole that ends on the way out
+    let lidded = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([10.0, -1.0, 3.0], [5.0, 9.0, 60.0]).unwrap());
+        let b = cut(b, make_box([8.5, -1.0, 7.0], [2.0, 2.0, 60.0]).unwrap());
+        let b = cut(b, make_box([11.5, -5.0, 7.75], [4.0, 13.0, 2.0]).unwrap());
+        cut(b, y_cylinder([4.0, 9.6], 1.0, 3.0))
+    };
+    // a post half in the wall of the pocket, a hole that takes its tip and no more, and a blind
+    // hole away from both that ends on the way out
+    let tipped = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([5.0, 6.0, 4.0], [20.0, 8.0, 60.0]).unwrap());
+        let b = join(b, make_cylinder([15.0, 14.0, 1.0], 1.2, h - 1.0).unwrap());
+        let b = cut(b, y_cylinder([15.0, 10.4], 1.0, 13.0));
+        cut(b, x_cylinder(-5.0, 17.5, 9.3, 0.95, 9.0))
+    };
+    // the same in a pocket that is open in front, where the hole has no side on the moved face:
+    // a round post, and a nose with a flat front
+    let open_front = |h: f64, stands: Body| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([5.0, -1.0, 4.0], [20.0, 15.0, 60.0]).unwrap());
+        let b = cut(join(b, stands), y_cylinder([15.0, 10.4], 2.0, 13.0));
+        cut(b, x_cylinder(-5.0, 17.5, 9.3, 0.95, 9.0))
+    };
+    let tip_open = |h: f64| {
+        let post = make_cylinder([15.0, 14.0, 1.0], 1.2, h - 1.0).unwrap();
+        open_front(h, post)
+    };
+    let nose_open = |h: f64| {
+        let nose = make_box([13.5, 12.8, 1.0], [3.0, 2.0, h - 1.0]).unwrap();
+        open_front(h, nose)
+    };
+    // a hole that ends in the tip of a post, and a thinner one that goes on through the post and
+    // leaves two pieces of that end, one over the other
+    let end_in_two = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([5.0, 6.0, 4.0], [20.0, 8.0, 60.0]).unwrap());
+        let b = join(b, make_cylinder([15.0, 10.95, 1.0], 1.1, h - 1.0).unwrap());
+        let b = cut(b, y_cylinder([15.0, 9.0], 1.3, 10.0));
+        let b = cut(b, y_cylinder([15.0, 9.2], 0.6, 13.0));
+        cut(b, x_cylinder(-5.0, 17.5, 9.3, 0.95, 9.0))
+    };
+    // a wide hole that ends in the round tip of a nose, that end parted by a slot across it (one
+    // that ends in the nose, or one that goes on into the wall and parts the nose too) or by a hole
+    // across it
+    let end_parted = |h: f64, across: Body| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([5.0, 6.0, 4.0], [20.0, 8.0, 60.0]).unwrap());
+        let b = join(b, make_cylinder([15.0, 14.0, 1.0], 2.0, h - 1.0).unwrap());
+        cut(cut(b, y_cylinder([15.0, 9.5], 2.5, 13.0)), across)
+    };
+    let slot = |deep: f64| make_box([11.0, 12.0, 8.0], [8.0, deep, 0.6]).unwrap();
+    let end_slot = |h: f64| end_parted(h, slot(1.6));
+    let end_slot_through = |h: f64| end_parted(h, slot(3.0));
+    // (its seam in the middle of the half that is left of it)
+    let end_bore = |h: f64| {
+        let bore = x_cylinder(10.0, 0.0, 0.0, 0.3, 10.0);
+        let turn = crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], 0.5 * PI).unwrap();
+        bore.transform(&turn).unwrap();
+        bore.transform(&crate::affine::translation([0.0, 13.0, 8.5]).unwrap())
+            .unwrap();
+        end_parted(h, bore)
+    };
+    // the hole across takes all of the lower edge of that end
+    let end_edge = |h: f64| end_parted(h, x_cylinder(5.0, 13.4, 7.2, 1.0, 20.0));
+    // the tip of a drill over a thin pin in the pocket
+    let drilled = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([5.0, 6.0, 4.0], [20.0, 8.0, 60.0]).unwrap());
+        let b = join(b, make_cylinder([15.0, 9.65, 1.0], 0.25, h - 1.0).unwrap());
+        let b = cut(b, y_cylinder([15.0, 8.5], 3.0, 9.3));
+        let tip = crate::make_cone([0.0; 3], 3.0, 0.0, 1.8).unwrap();
+        let swing = crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], -0.5 * PI).unwrap();
+        tip.transform(&swing).unwrap();
+        tip.transform(&crate::affine::translation([15.0, 9.3, 8.5]).unwrap())
+            .unwrap();
+        cut(b, tip)
+    };
+    // the hole that ends in a post, and away from it a notch with a slope whose plane goes over the
+    // post, or a hole through the block's side that is in line with it
+    let sloped = |h: f64| {
+        let notch = leaning([-60.0, 16.0, 10.0], [180.0, 3.0, 60.0], [4.0, 10.0], -11.3);
+        cut(ended(h), notch)
+    };
+    let crossed = |h: f64| cut(ended(h), x_cylinder(-5.0, 13.0, 9.5, 2.0, 8.0));
+    // a pin in a pocket, and a blind hole in the block's side that ends before the pocket
+    let pinned = |h: f64| {
+        let b = make_box([0.0; 3], [30.0, 20.0, h]).unwrap();
+        let b = cut(b, make_box([5.0, 6.0, 4.0], [18.0, 8.0, 60.0]).unwrap());
+        let b = join(b, make_cylinder([15.0, 10.0, 1.0], 1.0, h - 1.0).unwrap());
+        cut(b, x_cylinder(-5.0, 9.7, 10.25, 0.7, 9.7))
+    };
+    // the edge between the hole and the wall below it rounded
+    let rounded = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap());
+        let b = cut(b, y_cylinder([9.66, 8.71], 1.81, 25.0));
+        let foot = 8.71 - (1.81_f64 * 1.81 - 0.34 * 0.34).sqrt();
+        let edge = edge_at(&b, [10.0, 10.0, foot]);
+        blend(&b, Blend::Round, &[edge], &[0.27], &[], Corners::Filled).unwrap();
+        cut(b, x_cylinder(-5.0, 17.5, 9.23, 1.0, 9.0))
+    };
+    let grooved = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap());
+        let b = cut(b, make_box([9.74, 5.0, 6.2], [0.26, 10.0, 60.0]).unwrap());
+        let b = cut(b, y_cylinder([10.84, 9.38], 2.18, 25.0));
+        cut(b, x_cylinder(-5.0, 17.5, 9.6, 1.0, 9.0))
+    };
+    let moved = |b: &Body, d: f64| {
+        let o = order(b);
+        let top: Vec<usize> = {
+            let k = Kernel::default();
+            let brep = b.lock();
+            (0..o.faces.len())
+                .filter(|&i| {
+                    let extent = face_bounding_box(&k, &brep, o.faces[i], true).unwrap();
+                    extent.min().z > 9.99 && extent.max().z < 10.01
+                })
+                .collect()
+        };
+        offset_faces_with(b, &o, &top, d, Contract::Proved).map(|_| volume(b))
+    };
+    let mut wrong = Vec::new();
+    let shapes: [(&str, Shape<'_>, &[f64], bool); 54] = [
+        ("ledge", &ledge, &[0.3, 1.0, 1.14, 1.4], true),
+        ("leaning back", &back, &[0.5, 0.997, 1.05], true),
+        ("tilted", &|h| tilted(h, 31.5, 5.7), &[3.3], true),
+        (
+            "tilted the other way",
+            &|h| tilted(h, -26.0, 5.7),
+            &[4.2],
+            false,
+        ),
+        ("rib", &ribbed, &[0.3, 0.8], false),
+        (
+            "rounded, still under the hole",
+            &rounded,
+            &[0.3, 0.45],
+            true,
+        ),
+        ("rounded", &rounded, &[0.51, 0.6], false),
+        ("groove", &grooved, &[0.5, 1.49], false),
+        ("step, low", &|h| stepped(h, 8.0), &[0.9, 1.56], false),
+        ("step", &|h| stepped(h, 8.3), &[0.9, 1.56], false),
+        ("flush", &|h| along(h, 11.1, 8.0), &[0.3, 0.5], false),
+        (
+            "flush, the edge",
+            &|h| along(h, 11.2, 8.0),
+            &[0.3, 0.5],
+            false,
+        ),
+        ("the edge", &|h| along(h, 11.2, 25.0), &[0.3, 0.5], false),
+        ("a step's side taken", &taken, &[1.0, 1.6], false),
+        ("over a hollow", &hollowed, &[0.8, 1.2], false),
+        ("a cone", &conical, &[0.45, 0.6], false),
+        ("a pin", &|h| pin(h, 0.3), &[0.15, 0.3, 0.6], true),
+        ("a pin past the hole", &|h| pin(h, 0.9), &[0.6], false),
+        ("a post past a wall", &|h| post(h, 0.05), &[0.3, 0.6], true),
+        ("a post at a wall", &|h| post(h, 0.0), &[0.3, 0.6], false),
+        ("a high post", &|h| high(h, None), &[0.15, 0.3], true),
+        ("a nose under a high post", &nosed, &[0.15, 0.3], false),
+        ("a cone under a high post", &coned, &[0.15, 0.3], false),
+        ("a rib behind a pocket", &square, &[0.8, 1.0], false),
+        ("a round rib behind a pocket", &round, &[0.8, 1.0], false),
+        ("a hole ends in a post", &ended, &[2.4, 3.0], false),
+        ("a hole ends in a post, under it", &ended, &[0.5, 1.2], true),
+        ("a pocket's side taken, flush", &edged, &[1.5, 2.5], false),
+        ("a stepped hole over a rib", &bored_rib, &[0.8, 1.0], false),
+        (
+            "a stepped hole over a post",
+            &bored_post,
+            &[0.8, 1.0],
+            false,
+        ),
+        (
+            "a stepped hole over a low rib",
+            &bored_low,
+            &[0.8, 1.0],
+            true,
+        ),
+        (
+            "a lid's groove, a blind hole",
+            &lidded,
+            &[0.5, 0.75, 2.0],
+            true,
+        ),
+        ("a hole takes a post's tip", &tipped, &[1.2, 2.4], false),
+        (
+            "a hole takes a post's tip, under it",
+            &tipped,
+            &[0.3, 1.0],
+            true,
+        ),
+        (
+            "an open pocket, a post's tip",
+            &tip_open,
+            &[2.2, 3.4],
+            false,
+        ),
+        (
+            "an open pocket, a post's tip, under it",
+            &tip_open,
+            &[0.3, 2.0],
+            true,
+        ),
+        (
+            "an open pocket, a nose's front",
+            &nose_open,
+            &[2.3, 3.4],
+            false,
+        ),
+        (
+            "an open pocket, a nose's front, under it",
+            &nose_open,
+            &[0.3, 1.0],
+            true,
+        ),
+        (
+            "a hole's end in two pieces",
+            &end_in_two,
+            &[0.3, 1.0],
+            false,
+        ),
+        (
+            "a hole's end in two pieces, under it",
+            &end_in_two,
+            &[0.1],
+            true,
+        ),
+        (
+            "a hole's end parted by a slot",
+            &end_slot,
+            &[2.2, 4.0],
+            false,
+        ),
+        (
+            "a hole's end parted by a slot into the wall",
+            &end_slot_through,
+            &[2.2, 4.0],
+            false,
+        ),
+        (
+            "a hole's end parted by a hole",
+            &end_bore,
+            &[2.2, 4.0],
+            false,
+        ),
+        (
+            "a hole's end, its edge taken by a hole",
+            &end_edge,
+            &[2.2, 4.0],
+            false,
+        ),
+        (
+            "a hole's end parted by a slot, under it",
+            &end_slot,
+            &[1.0],
+            true,
+        ),
+        (
+            "a hole's end parted by a slot into the wall, under it",
+            &end_slot_through,
+            &[1.0],
+            true,
+        ),
+        (
+            "a hole's end parted by a hole, under it",
+            &end_bore,
+            &[1.0],
+            true,
+        ),
+        (
+            "a hole's end, its edge taken by a hole, under it",
+            &end_edge,
+            &[1.0],
+            true,
+        ),
+        ("a drill's tip over a pin", &drilled, &[2.8, 4.0], false),
+        (
+            "a hole ends in a post, a slope beside",
+            &sloped,
+            &[2.4, 3.0],
+            false,
+        ),
+        (
+            "a hole ends in a post, a hole across",
+            &crossed,
+            &[2.4, 3.0],
+            false,
+        ),
+        (
+            "a pin, a blind hole across",
+            &pinned,
+            &[0.5, 1.0, 2.0],
+            true,
+        ),
+        (
+            "a hole's ridge over a rib",
+            &ridged,
+            &[0.7, 1.0, 3.0],
+            false,
+        ),
+        (
+            "tilted, a short way",
+            &|h| tilted(h, 31.5, 5.7),
+            &[0.5, 2.1],
+            false,
+        ),
+    ];
+    for (name, shape, moves, built) in shapes {
+        for &d in moves {
+            let want = volume(&shape(10.0 + d));
+            let got = moved(&shape(10.0), d);
+            if got.as_ref().map_or(built, |v| rel(*v, want) > 1e-9) {
+                wrong.push(format!("{name}, out {d}: {got:?}, expected {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// (#33705, review) An L-shaped plate, a side hole through its inner corner and a blind
+/// one that crosses it. At the old plane the first hole has taken all of the second one's
+/// room on one side of the corner, so no cell tells of it there: moved out past the first hole,
+/// the top is refused, or leaves that room empty (a wedge of 0.014 was filled).
+///
+/// The expected volume is that of the same plate drawn at the new height; the wedge is 4e-7 of
+/// it, and the curve the two holes cross in is good to 2e-8.
+#[test]
+fn a_flat_moved_out_past_one_side_hole_leaves_the_room_of_another_it_crosses_empty() {
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let bore = |z: f64, r: f64, length: f64, turn: f64, at: [f64; 3]| {
+        let b = x_cylinder(-30.0, 0.0, z, r, 30.0 + length);
+        let swing = crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], turn).unwrap();
+        b.transform(&swing).unwrap();
+        b.transform(&crate::affine::translation(at).unwrap())
+            .unwrap();
+        b
+    };
+    let plate = |height: f64| {
+        let b = make_box([-29.37, -19.552, 0.0], [58.74, 39.104, height]).unwrap();
+        let b = cut(
+            b,
+            make_box([12.6, 5.388, -1.0], [20.0, 20.0, 80.0]).unwrap(),
+        );
+        let b = cut(b, bore(13.959, 1.722, 90.0, 2.926516, [12.6, 5.388, 0.0]));
+        cut(b, bore(13.5, 2.606, 4.443, -2.604782, [12.6, 8.745, 0.0]))
+    };
+    let mut wrong = Vec::new();
+    for d in [2.0, 3.341] {
+        let want = volume(&plate(14.665 + d));
+        let b = plate(14.665);
+        let o = order(&b);
+        // both pieces the first hole leaves of the top
+        let top: Vec<usize> = {
+            let k = Kernel::default();
+            let brep = b.lock();
+            (0..o.faces.len())
+                .filter(|&i| {
+                    face_bounding_box(&k, &brep, o.faces[i], true)
+                        .unwrap()
+                        .min()
+                        .z
+                        > 14.66
+                })
+                .collect()
+        };
+        if offset_faces_with(&b, &o, &top, d, Contract::Proved).is_ok()
+            && rel(volume(&b), want) > 1e-7
+        {
+            wrong.push(format!("out {d}: {}, expected {want}", volume(&b)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// (#33705) A plate with a pocket, a side hole from end to end a fraction of a degree off the
+/// pocket's wall that parts its top in two, and a second one beside them. Both parts of the top
+/// moved out by 0.8 close the second hole. From the lowest line of the first one its wall goes up
+/// to both sides, and the place where it changes side was halved without end at some angles: the
+/// move took over 5 minutes.
+///
+/// The expected volume is that of the same plate drawn at the new height.
+#[test]
+fn a_flat_moved_out_past_a_hole_all_but_along_a_pocket_s_wall_comes_to_an_end() {
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let plate = |height: f64, degrees: f64| {
+        let b = cut(
+            make_box([0.0; 3], [30.0, 20.0, height]).unwrap(),
+            make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap(),
+        );
+        // from (10.025, 10), `degrees` off the y axis
+        let along = x_cylinder(-15.0, 0.0, 9.51265688, 1.3976, 30.0);
+        let angle = PI / 2.0 - degrees * PI / 180.0;
+        let turn = crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], angle).unwrap();
+        along.transform(&turn).unwrap();
+        let to = crate::affine::translation([10.025, 10.0, 0.0]).unwrap();
+        along.transform(&to).unwrap();
+        cut(cut(b, along), x_cylinder(-5.0, 17.5, 9.359505, 1.0, 9.0))
+    };
+    let mut wrong = Vec::new();
+    for degrees in [0.065, -0.1, 0.3] {
+        let b = plate(10.0, degrees);
+        let o = order(&b);
+        let top: Vec<usize> = {
+            let k = Kernel::default();
+            let brep = b.lock();
+            (0..o.faces.len())
+                .filter(|&i| {
+                    let e = face_bounding_box(&k, &brep, o.faces[i], true).unwrap();
+                    e.min().z > 10.0 - 1e-6
+                })
+                .collect()
+        };
+        assert_eq!(top.len(), 2, "{degrees} degrees: both parts of the top");
+        let want = volume(&plate(10.7989, degrees));
+        let moved = offset_faces_with(&b, &o, &top, 0.7989, Contract::Proved);
+        if moved.is_err()
+            || rel(volume(&b), want) > 1e-9
+            || !b.check(crate::CheckLevel::All).unwrap().is_valid()
+        {
+            wrong.push(format!(
+                "{degrees} degrees: {moved:?}, {}, expected {want}",
+                volume(&b)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// (#33705, review) Plates with a side hole over a wall that is still there at both sides of it,
+/// and a second hole beside them. The first hole takes the wall's top edge, so the wall ends in it.
+/// Moved out past both holes, the top comes back over the first one with the wall as it is beside
+/// the hole. The wall ends at an edge there, and does not come back past it: on a step at the
+/// step's floor, on a keyed groove at the groove's upper flank. In a pocket whose slanted end runs
+/// below its floor, the floor ends at the slanted end, and what comes free is behind it. Under a
+/// side that leans back, the walls round the corner end at that side in the open. A hole and a
+/// slot under it, over a pocket's leaning end, are one hole. Each was refused, though the general
+/// move builds it. A chamfer along the hole is cut off the wall's own edge and does not tell where
+/// the wall ends, and a step that ends inside the hole ends the wall no further than itself, also
+/// where its end wall is seen over the hole alone or its floor is drilled in two: those moves are
+/// refused, or right. So are those of a pocket's wall that ends at the floor of a closed groove
+/// under the hole, also of one with a step in it, or with a slot beside its roof or a roof over a
+/// part of it only: over the groove it goes on. A roof further along the hole, a slot or a drill's
+/// tip from below say nothing of such a wall, but the hole's rule is not sure of it: it leaves the
+/// move to the general one, which builds them. (The second hole of these is a groove in the top. Its
+/// seam lies over the top, not in the groove: that would make the groove's wall two faces, and the
+/// general move refuses to go past those.)
+///
+/// The expected volume is that of the same plate drawn at the new height.
+#[test]
+fn a_flat_moved_out_past_a_hole_over_a_wall_that_ends_beside_it_builds() {
+    type Cuts<'a> = &'a dyn Fn(Body) -> Body;
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let y_cylinder = |x: f64, z: f64, r: f64| {
+        let b = x_cylinder(-5.0, -x, z, r, 30.0);
+        let turn = crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], PI / 2.0).unwrap();
+        b.transform(&turn).unwrap();
+        b
+    };
+    // a box turned `degrees` about the line y through (`x`, `z`)
+    let turned = |low: [f64; 3], size: [f64; 3], [x, z]: [f64; 2], degrees: f64| {
+        let b = make_box(low, size).unwrap();
+        let turn = degrees * PI / 180.0;
+        b.transform(&crate::affine::rotation([x, 0.0, z], [0.0, 1.0, 0.0], turn).unwrap())
+            .unwrap();
+        b
+    };
+    let step = |plate: Body| {
+        let b = cut(
+            plate,
+            make_box([28.1999, 0.0, 9.1399], [6.0, 20.0, 60.0]).unwrap(),
+        );
+        let b = cut(b, y_cylinder(29.9624086, 9.88449188, 1.7087));
+        cut(b, x_cylinder(-5.0, 17.5, 9.6, 1.0, 9.0))
+    };
+    let groove = |plate: Body| {
+        let side = 3.2026280333501114;
+        let low = [29.579448423324944, -5.0, 7.045134563324944];
+        let key = turned(low, [side, 30.0, side], [31.18076244, 8.64644858], 45.0);
+        cut(cut(plate, key), x_cylinder(-5.0, 17.5, 9.534825, 1.0, 9.0))
+    };
+    let pocket = |plate: Body| {
+        let b = cut(
+            plate,
+            make_box([13.5, 5.0, 4.0], [6.5, 10.0, 60.0]).unwrap(),
+        );
+        let b = cut(
+            b,
+            turned([10.0, 5.0, 4.0], [6.0, 10.0, 60.0], [10.0, 10.0], 20.0),
+        );
+        let b = cut(b, y_cylinder(10.48855365, 9.7032191, 1.4365));
+        cut(b, x_cylinder(-5.0, 17.5, 9.42759, 1.0, 12.0))
+    };
+    let side = |plate: Body| {
+        let b = cut(
+            plate,
+            turned([30.0, -5.0, -20.0], [10.0, 30.0, 60.0], [30.0, 10.0], -20.0),
+        );
+        let b = cut(b, y_cylinder(29.5065948, 9.5716792, 1.818));
+        cut(b, x_cylinder(-5.0, 17.5, 9.6, 1.0, 12.0))
+    };
+    let slot = |plate: Body| {
+        let b = cut(
+            plate,
+            make_box([13.5, 5.0, 4.0], [6.5, 10.0, 60.0]).unwrap(),
+        );
+        let b = cut(
+            b,
+            turned([10.0, 5.0, 4.0], [6.0, 10.0, 60.0], [10.0, 10.0], 3.0),
+        );
+        let b = cut(b, y_cylinder(10.44498172, 9.52577959, 1.7301));
+        let b = cut(b, y_cylinder(10.44498172, 8.52577959, 1.7301));
+        let low = [8.71488172, -5.0, 8.52577959];
+        let b = cut(b, make_box(low, [3.4602, 30.0, 1.0]).unwrap());
+        cut(b, x_cylinder(-5.0, 17.5, 9.544995, 1.0, 9.0))
+    };
+    let chamfer = |plate: Body| {
+        let b = cut(
+            plate,
+            make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap(),
+        );
+        let b = cut(b, y_cylinder(9.5370474, 9.09639037, 1.4201));
+        let (z, half) = (7.753870761147586, 0.12327);
+        let low = [10.0 - half, 5.0, z - half];
+        let size = [2.0 * half, 10.0, 2.0 * half];
+        let b = cut(b, turned(low, size, [10.0, z], 45.0));
+        cut(b, x_cylinder(-5.0, 17.5, 9.208125, 1.0, 9.0))
+    };
+    // the channel's wall goes on past the step's end wall, all under a keyed hole
+    let step_that_ends = |plate: Body, left: f64, x: f64| {
+        let b = cut(
+            plate,
+            make_box([10.0, -1.0, 3.0], [3.0, 13.0, 60.0]).unwrap(),
+        );
+        let size = [11.5 - left, 13.0, 60.0];
+        let b = cut(b, make_box([left, 6.0, 9.0], size).unwrap());
+        let half = 2.5 * std::f64::consts::FRAC_1_SQRT_2;
+        let low = [x - half, -5.0, 8.0 - half];
+        let size = [2.0 * half, 16.0, 2.0 * half];
+        let b = cut(b, turned(low, size, [x, 8.0], 45.0));
+        cut(b, x_cylinder(-5.0, 17.5, 9.3375, 1.0, 9.0))
+    };
+    let short_step = |plate: Body| step_that_ends(plate, 8.5, 10.5);
+    let narrow_step = |plate: Body| step_that_ends(plate, 9.2, 10.3);
+    let drilled_step = |plate: Body| {
+        let bore = make_cylinder([8.4, 8.5, 5.0], 0.9, 60.0);
+        cut(step_that_ends(plate, 8.0, 10.3), bore.unwrap())
+    };
+    // a pocket's wall at x 10, a groove along it from z 8 to 9.7, and the hole over the groove
+    let closed_groove = |plate: Body, x: f64| {
+        let pocket = make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap();
+        let b = cut(cut(plate, pocket), y_cylinder(x, 9.8, 1.0));
+        let b = cut(b, x_cylinder(-5.0, 17.5, 9.3, 1.0, 9.0));
+        cut(b, make_box([9.4, 4.8, 8.0], [1.2, 10.4, 1.7]).unwrap())
+    };
+    let groove_hidden = |plate: Body| closed_groove(plate, 9.5);
+    let groove_seen = |plate: Body| closed_groove(plate, 10.5);
+    // the same wall, and a groove that is wider and longer over a step at z 8.2, where it is closed
+    let stepped_groove = |plate: Body| {
+        let pocket = make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap();
+        let b = cut(cut(plate, pocket), y_cylinder(9.5, 9.8, 1.0));
+        let b = cut(b, x_cylinder(-5.0, 17.5, 9.3, 1.0, 9.0));
+        let b = cut(b, make_box([9.6, 5.0, 7.5], [1.0, 10.0, 0.7]).unwrap());
+        cut(b, make_box([9.4, 3.0, 8.2], [3.6, 14.0, 1.5]).unwrap())
+    };
+    // the same wall, and a groove through the plate whose floor has a round at both its edges
+    let round_groove = |plate: Body| {
+        let pocket = make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap();
+        let b = cut(cut(plate, pocket), y_cylinder(9.5, 9.8, 1.0));
+        let b = cut(b, x_cylinder(-5.0, 17.5, 9.3, 1.0, 9.0));
+        let b = cut(b, make_box([9.4, -5.0, 8.2], [1.2, 30.0, 1.5]).unwrap());
+        let b = cut(b, make_box([9.6, -5.0, 8.0], [0.8, 30.0, 0.2]).unwrap());
+        cut(
+            cut(b, y_cylinder(9.6, 8.2, 0.2)),
+            y_cylinder(10.4, 8.2, 0.2),
+        )
+    };
+    let drilled_pocket = |plate: Body| {
+        let pocket = make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap();
+        let b = cut(cut(plate, pocket), y_cylinder(9.5, 9.8, 1.0));
+        cut(b, x_cylinder(-5.0, 17.5, 9.3, 1.0, 9.0))
+    };
+    // the same wall, and a groove through the plate with an undercut along its floor's edge
+    let undercut = |plate: Body, height: f64| {
+        let b = drilled_pocket(plate);
+        let b = cut(b, make_box([9.4, -1.0, 8.0], [3.6, 22.0, height]).unwrap());
+        cut(b, make_box([12.6, -1.0, 7.7], [0.4, 22.0, 0.8]).unwrap())
+    };
+    let undercut_groove = |plate: Body| undercut(plate, 1.7);
+    let undercut_step = |plate: Body| undercut(plate, 60.0);
+    // what an outline of points (x, z) sweeps from y `far` back over `long`
+    let prism = |outline: &[[f64; 2]], far: f64, long: f64| {
+        let at = |&[x, z]: &[f64; 2]| [x, far, z];
+        let ends = outline.iter().zip(outline.iter().cycle().skip(1));
+        let line = |(p, q)| crate::sweep::Curve::Line {
+            start: at(p),
+            end: at(q),
+        };
+        let lines: Vec<_> = ends.map(line).collect();
+        let corner = crate::sweep::DraftCorner::default();
+        crate::sweep::extrude(&lines, [0.0, -1.0, 0.0], long, 0.0, corner, true).unwrap()
+    };
+    // the same wall, and a groove through the plate whose roof comes down to its floor
+    let wedge_groove = |plate: Body| {
+        let wedge = prism(&[[9.4, 8.0], [13.0, 8.0], [9.4, 9.7]], 21.0, 22.0);
+        cut(drilled_pocket(plate), wedge)
+    };
+    // the same wall, and a groove that comes up beside its roof, or on both sides of it
+    let slotted_groove = |plate: Body| {
+        let b = drilled_pocket(plate);
+        let b = cut(b, make_box([9.4, 3.0, 8.0], [3.6, 14.0, 1.7]).unwrap());
+        cut(b, make_box([12.5, 3.0, 8.0], [0.5, 14.0, 60.0]).unwrap())
+    };
+    let bridge = |b: Body| {
+        let b = cut(b, make_box([8.0, -1.0, 8.0], [5.0, 22.0, 1.7]).unwrap());
+        let b = cut(b, make_box([8.0, -1.0, 8.0], [5.0, 9.0, 60.0]).unwrap());
+        cut(b, make_box([8.0, 12.0, 8.0], [5.0, 9.0, 60.0]).unwrap())
+    };
+    let bridged_groove = |plate: Body| bridge(drilled_pocket(plate));
+    // the same, where a groove's leaning sides come up behind upright ones beside the bridge
+    let bridged_valley = |plate: Body| {
+        let (low, wide) = ([[9.0, 8.0], [12.0, 8.0]], [[17.0, 13.0], [4.0, 13.0]]);
+        let under = [[13.0, 9.0], [13.0, 9.7], [8.0, 9.7], [8.0, 9.0]];
+        let b = cut(
+            drilled_pocket(plate),
+            prism(&[&low[..], &under[..]].concat(), 21.0, 22.0),
+        );
+        let open = [low, wide].concat();
+        let b = cut(cut(b, prism(&open, 6.0, 7.0)), prism(&open, 21.0, 7.0));
+        let b = cut(b, make_box([8.0, 6.0, 9.0], [5.0, 2.0, 60.0]).unwrap());
+        cut(b, make_box([8.0, 12.0, 9.0], [5.0, 2.0, 60.0]).unwrap())
+    };
+    // a hole along x from the plate's side, its seam at z 10.44
+    let top_groove = || {
+        let b = make_cylinder([9.64, 4.2, -4.0], 0.8, 9.0).unwrap();
+        let turn = crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], -PI / 2.0).unwrap();
+        b.transform(&turn).unwrap();
+        b
+    };
+    // no pocket, and the groove under a bridge goes through the plate's sides
+    let bridge_alone = |plate: Body| {
+        let b = cut(plate, y_cylinder(9.5, 9.8, 1.0));
+        bridge(cut(b, top_groove()))
+    };
+    // the same wall ends at a step's floor, and further along the hole is a closed groove
+    let step_before_groove = |plate: Body| {
+        let pocket = make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap();
+        let b = cut(cut(plate, pocket), y_cylinder(9.5, 9.8, 1.0));
+        let b = cut(b, top_groove());
+        let b = cut(b, make_box([9.4, 4.8, 8.0], [1.2, 10.4, 60.0]).unwrap());
+        cut(b, make_box([9.4, 16.0, 8.0], [3.6, 3.0, 1.7]).unwrap())
+    };
+    // a closed groove under the hole, and an undercut slot along x from below, under its floor
+    let slot_below_groove = |plate: Body| {
+        let b = cut(plate, y_cylinder(9.5, 9.8, 1.0));
+        let b = cut(b, top_groove());
+        let b = cut(b, make_box([8.0, 2.0, 8.0], [5.0, 16.0, 1.7]).unwrap());
+        let b = cut(b, make_box([-1.0, 9.0, -1.0], [32.0, 2.0, 3.0]).unwrap());
+        cut(b, make_box([-1.0, 7.5, 2.0], [32.0, 5.0, 2.0]).unwrap())
+    };
+    // the wall that ends at a step's floor, and further along the hole a tunnel with a gable
+    let step_before_gable = |plate: Body| {
+        let pocket = make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap();
+        let b = cut(cut(plate, pocket), y_cylinder(9.5, 9.8, 1.0));
+        let b = cut(b, top_groove());
+        let b = cut(b, make_box([9.4, 4.8, 8.0], [1.2, 10.4, 60.0]).unwrap());
+        let gable = prism(&[[16.0, 8.0], [19.0, 8.0], [17.5, 9.7]], 1.0, 32.0);
+        let turn = crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], PI / 2.0).unwrap();
+        gable.transform(&turn).unwrap();
+        cut(b, gable)
+    };
+    // a drill's tip comes up into the hole
+    let drill_tip = |plate: Body| {
+        let b = cut(plate, y_cylinder(9.5, 9.8, 1.0));
+        let b = cut(b, top_groove());
+        let b = cut(b, make_cylinder([9.5, 17.0, -1.0], 1.2, 8.0).unwrap());
+        cut(
+            b,
+            crate::make_cone([9.5, 17.0, 7.0], 1.2, 0.0, 2.3).unwrap(),
+        )
+    };
+    let cases: [(&str, Cuts<'_>, f64, f64); 24] = [
+        ("a step", &step, 30.0, 2.3646),
+        ("a keyed groove", &groove, 30.0, 1.1885),
+        ("a pocket", &pocket, 30.0, 0.9502),
+        ("a side leaning back", &side, 34.0, 1.3757),
+        ("a slot", &slot, 30.0, 1.2111),
+        ("a chamfer", &chamfer, 30.0, 0.4625),
+        ("a step that ends", &short_step, 30.0, 0.75),
+        ("a narrow step that ends", &narrow_step, 30.0, 0.35),
+        ("a drilled step that ends", &drilled_step, 30.0, 0.35),
+        (
+            "a wall that a closed groove ends",
+            &groove_hidden,
+            30.0,
+            0.7,
+        ),
+        (
+            "another wall that a closed groove ends",
+            &groove_seen,
+            30.0,
+            0.79,
+        ),
+        (
+            "a wall that a closed groove with a step ends",
+            &stepped_groove,
+            30.0,
+            0.75,
+        ),
+        (
+            "a wall that a closed groove with a round floor ends",
+            &round_groove,
+            30.0,
+            0.75,
+        ),
+        (
+            "a wall that a closed groove with an undercut ends",
+            &undercut_groove,
+            30.0,
+            0.75,
+        ),
+        (
+            "a wall that a groove shaped like a wedge ends",
+            &wedge_groove,
+            30.0,
+            0.75,
+        ),
+        (
+            "a wall that a groove with a slot beside its roof ends",
+            &slotted_groove,
+            30.0,
+            0.75,
+        ),
+        (
+            "a wall that a groove under a bridge ends",
+            &bridged_groove,
+            30.0,
+            0.75,
+        ),
+        (
+            "a wall that a groove with leaning sides under a bridge ends",
+            &bridged_valley,
+            30.0,
+            0.75,
+        ),
+        ("a step with an undercut", &undercut_step, 30.0, 0.75),
+        ("a bridge over a groove", &bridge_alone, 30.0, 0.5),
+        ("a step before a groove", &step_before_groove, 30.0, 0.75),
+        ("a slot below a groove", &slot_below_groove, 30.0, 0.75),
+        ("a step before a gable", &step_before_gable, 30.0, 0.75),
+        ("a drill's tip", &drill_tip, 30.0, 0.75),
+    ];
+    let mut wrong = Vec::new();
+    for (name, cuts, length, d) in cases {
+        let plate = |height: f64| cuts(make_box([0.0; 3], [length, 20.0, height]).unwrap());
+        let want = volume(&plate(10.0 + d));
+        let b = plate(10.0);
+        let o = order(&b);
+        // every piece of the top
+        let top: Vec<usize> = {
+            let k = Kernel::default();
+            let brep = b.lock();
+            (0..o.faces.len())
+                .filter(|&i| {
+                    let e = face_bounding_box(&k, &brep, o.faces[i], true).unwrap();
+                    e.min().z > 10.0 - 1e-6
+                })
+                .collect()
+        };
+        let moved = offset_faces_with(&b, &o, &top, d, Contract::Proved);
+        let may_refuse = name == "a chamfer" || name.ends_with("ends");
+        if moved.is_err() && may_refuse {
+            continue;
+        }
+        if moved.is_err()
+            || rel(volume(&b), want) > 1e-9
+            || !b.check(crate::CheckLevel::All).unwrap().is_valid()
+        {
+            wrong.push(format!(
+                "{name}: {moved:?}, {}, expected {want}",
+                volume(&b)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// (#33705, review) A cross-shaped plate, its corners rounded to six decimals. A side hole from
+/// end to end parts its top between two sides that are parallel but for that rounding, and a
+/// blind hole in a third side closes when the top moves out. The two sides were run on to where
+/// they meet, 2e9 away: the move took 50 s and was refused.
+///
+/// The expected volume is that of the same plate drawn at the new height.
+#[test]
+fn a_flat_moved_out_beside_a_hole_between_two_all_but_parallel_sides_closes_the_next_one() {
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let half = [
+        (-20.633504, -17.754397),
+        (14.852147, -22.811704),
+        (16.320612, -12.507914),
+        (31.804052, -14.714567),
+        (34.648479, 5.243954),
+        (19.16504, 7.450607),
+    ];
+    let corners: Vec<[f64; 3]> = half
+        .iter()
+        .map(|&(x, y)| [x, y, 0.0])
+        .chain(half.iter().map(|&(x, y)| [-x, -y, 0.0]))
+        .collect();
+    let outline: Vec<crate::sweep::Curve> = corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .map(|(&start, &end)| crate::sweep::Curve::Line { start, end })
+        .collect();
+    let swept = |profile: &[crate::sweep::Curve], way: [f64; 3], length: f64| {
+        let corner = crate::sweep::DraftCorner::default();
+        crate::sweep::extrude(profile, way, length, 0.0, corner, true).unwrap()
+    };
+    let plate = |height: f64| {
+        let b = swept(&outline, [0.0, 0.0, 1.0], height);
+        let along = [0.989_996_588_376_635_7, -0.141_091_300_237_194_07];
+        let blind = [62.926_163_150_395_72, -8.968_045_225_676_53, 14.62452];
+        let through = [-19.829_592_779_535_567, 43.311_138_171_444_11, 14.68952];
+        let bore = |center, axis, radius, length| {
+            let round = crate::sweep::Curve::Arc {
+                center,
+                axis,
+                reference: [0.0, 0.0, 1.0],
+                radius,
+                start: 0.0,
+                end: 2.0 * PI,
+            };
+            swept(&[round], axis, length)
+        };
+        let b = cut(b, bore(blind, [-along[0], -along[1], 0.0], 1.388, 33.798));
+        cut(b, bore(through, [along[1], -along[0], 0.0], 1.62, 120.0))
+    };
+    let b = plate(15.263);
+    let o = order(&b);
+    let top: Vec<usize> = {
+        let k = Kernel::default();
+        let brep = b.lock();
+        (0..o.faces.len())
+            .filter(|&i| {
+                face_bounding_box(&k, &brep, o.faces[i], true)
+                    .unwrap()
+                    .min()
+                    .z
+                    > 15.26
+            })
+            .collect()
+    };
+    assert_eq!(top.len(), 2, "both pieces of the top");
+    offset_faces_with(&b, &o, &top, 0.87, Contract::Proved).unwrap();
+    let (got, want) = (volume(&b), volume(&plate(16.133)));
+    assert!(rel(got, want) < 1e-9, "{got}, expected {want}");
+}
+
+/// (#33940, review) A cross-shaped plate whose two arms are 2e-6 out of line, and side holes that
+/// run through from one side of an arm to the other and part its top: through either arm, through
+/// both, and through the middle as well. The sides of the one arm were run on as whole planes to
+/// the other's, a hair beside its own, and the move was refused.
+///
+/// The expected volumes are those of the same plate drawn at the new height.
+#[test]
+fn a_flat_moved_out_beside_holes_from_side_to_side_of_its_arms_keeps_the_arms_apart() {
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let plate = |height: f64, holes: &[f64]| {
+        let mut b = make_box([0.0; 3], [60.0, 100.0, height]).unwrap();
+        for (x, y) in [
+            (-20.0, -40.0),
+            (40.0, -40.0),
+            (-19.999_998, 65.0),
+            (40.000_002, 65.0),
+        ] {
+            b = cut(b, make_box([x, y, -1.0], [40.0, 75.0, 80.0]).unwrap());
+        }
+        for &y in holes {
+            b = cut(b, x_cylinder(-10.0, y, 11.3, 2.0, 80.0));
+        }
+        b
+    };
+    let mut wrong = Vec::new();
+    for holes in [&[15.0][..], &[85.0], &[15.0, 85.0], &[15.0, 50.0, 85.0]] {
+        for d in [0.9, -0.5] {
+            let b = plate(12.0, holes);
+            let o = order(&b);
+            let top: Vec<usize> = {
+                let k = Kernel::default();
+                let brep = b.lock();
+                (0..o.faces.len())
+                    .filter(|&i| {
+                        let bound = face_bounding_box(&k, &brep, o.faces[i], true).unwrap();
+                        bound.min().z > 11.999
+                    })
+                    .collect()
+            };
+            assert_eq!(top.len(), holes.len() + 1, "the pieces of the top");
+            let moved = offset_faces_with(&b, &o, &top, d, Contract::Proved);
+            let (got, want) = (volume(&b), volume(&plate(12.0 + d, holes)));
+            if moved.is_err() || rel(got, want) > 1e-9 {
+                wrong.push(format!(
+                    "holes {holes:?}, by {d}: {got}, expected {want}, {:?}",
+                    moved.err()
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// (solidcraft#31522) A 60 x 40 x 20 block, its upright edges rounded R and its bottom r > R: the

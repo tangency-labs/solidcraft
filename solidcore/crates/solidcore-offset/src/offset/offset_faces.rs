@@ -221,6 +221,7 @@ mod split_rounds;
 mod through_holes;
 
 pub use crate::error::offset::OffsetFacesRefusal;
+pub(crate) use cut_rounds::holes_cut_a_round_beside;
 pub use edge_rests::{may_rest_on_edges, rounds_left_on_edges};
 pub use slide::{fillet_cut_free, slide_with_fillets};
 pub use through_holes::close_openings;

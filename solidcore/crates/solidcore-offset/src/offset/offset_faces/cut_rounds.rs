@@ -294,6 +294,42 @@ fn larger_end(
     Ok(false)
 }
 
+/// Whether a hole parts a round from one of the plane `faces` that the round touches, or several
+/// holes that run into each other do ([`cut_round_beside`] asks for one hole, and for the other
+/// plane beside it too).
+///
+/// # Errors
+///
+/// Those of the topology queries.
+pub(crate) fn holes_cut_a_round_beside(
+    k: &Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    tol: f64,
+) -> Result<bool> {
+    for &moved in faces {
+        let Some(plane) = consumed::plane(b, moved)? else {
+            continue;
+        };
+        let mut seen = vec![moved];
+        let mut walls = neighbours(b, moved)?;
+        let mut i = 0;
+        while let Some(&wall) = walls.get(i) {
+            i += 1;
+            if seen.contains(&wall) || !facing(k, b, wall, tol)?.is_some_and(|(_, way)| way < 0.0) {
+                continue;
+            }
+            let (rounds, _) = rounds_around_hole(k, b, wall, &plane, &mut Vec::new(), tol)?;
+            if rounds.iter().any(|round| !faces.contains(&round.face)) {
+                return Ok(true);
+            }
+            seen.push(wall);
+            walls.extend(neighbours(b, wall)?);
+        }
+    }
+    Ok(false)
+}
+
 impl OffsetFacesExecutive {
     /// (not in the fork, tangency-labs/solidcraft#41611) Refuses the move `how` of `faces` where a
     /// round beside one of them, none of those that `follow` it, would stay behind because a hole
