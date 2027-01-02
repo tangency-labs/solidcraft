@@ -27,6 +27,7 @@ pub use request::DesignGuard;
 pub use request::DocumentWatch;
 pub use request::FeatureChanges;
 pub use request::FeatureRef;
+pub use request::HomeGuard;
 pub use request::KeptFeature;
 pub use request::Subscriber;
 pub use request::cancelled_chat_response;

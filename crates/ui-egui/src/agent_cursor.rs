@@ -166,7 +166,7 @@ pub(crate) enum ExtractedChatJob {
     /// Already evaluating off-thread ahead of commit: moves into the tab's `chat_jobs.job`.
     Job(Box<crate::control_job::ControlJob>),
     /// Not yet evaluating off-thread: re-queued at the front of the tab's `chat_jobs.held`.
-    Held(crate::control::ControlRequest),
+    Held(Box<crate::control::ControlRequest>),
 }
 
 /// The pointer's state.
@@ -262,6 +262,7 @@ impl AgentCursor {
             started: Arc::new(std::sync::atomic::AtomicBool::new(job.ahead.is_some())),
             chat_turn: job.chat_turn,
             design_guard: None,
+            home_guard: None,
             // It goes on in the tab it leaves with.
             design: None,
             app_only: job.app_only,
@@ -273,7 +274,7 @@ impl AgentCursor {
             return Some(ExtractedChatJob::Job(Box::new(crate::control_job::ControlJob::from_ahead(req, ahead))));
         }
         if req.ticket.wait_again() {
-            Some(ExtractedChatJob::Held(req))
+            Some(ExtractedChatJob::Held(Box::new(req)))
         } else {
             let label = crate::agent_label::name(req.params.get("command").or(req.params.get("id")).and_then(Value::as_str).unwrap_or(&req.method))
                 .chars()
@@ -443,6 +444,7 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
         || app.agent.busy()
         || crate::control_job::is_read_only_request(req)
         || req.design_guard.is_some()
+        || req.home_guard.is_some()
         || params.get("animate").and_then(Value::as_bool) == Some(false)
         || crate::control::request_scope_for_control(&app.session, req).is_err()
     {

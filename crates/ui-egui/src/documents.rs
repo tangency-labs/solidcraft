@@ -859,7 +859,7 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
                         }
                     }
                     crate::agent_cursor::ExtractedChatJob::Held(req) => {
-                        app.chat_jobs.held.push_front(req);
+                        app.chat_jobs.held.push_front(*req);
                     }
                 }
             }
@@ -2705,6 +2705,7 @@ impl Beside {
     /// [`Beside::tell`] for a batch whose tab stays open: what it recovered needs its copy no more.
     pub(crate) fn stays(&self, app: &mut SolveApp, document_id: &str, reply: &mut Value) {
         self.tell(document_id, reply);
+        crate::agent_chat::opened_beside(app);
         let Some((held, session)) = self.held.zip(self.session(app)) else { return };
         let kept = session.drop_checkpoint(held);
         if !kept.is_empty() {
@@ -2763,6 +2764,7 @@ pub(crate) fn run_beside(app: &mut SolveApp, id: &str, mut params: Value) -> Res
     let warnings = crate::control::contract_check_before_run(id, &params, app.session.param_check)?;
     let beside = Beside { opened: 0, left: 0, kept: left_open(app), held: None };
     let mut reply = run_in_new_tab(app, id, params)?;
+    crate::agent_chat::opened_beside(app);
     beside.tell(&app.session.document_id, &mut reply);
     if !warnings.is_empty() {
         reply["param_warnings"] = json!(warnings);

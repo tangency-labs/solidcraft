@@ -1,0 +1,29 @@
+{
+  "en": {
+    "ui.agent_chat_stopped_new_tab": "The new design stays open in its own tab."
+  },
+  "de": {
+    "ui.agent_chat_stopped_new_tab": "Die neue Konstruktion bleibt in ihrem eigenen Tab geöffnet."
+  },
+  "es": {
+    "ui.agent_chat_stopped_new_tab": "El diseño nuevo sigue abierto en su propia pestaña."
+  },
+  "fr": {
+    "ui.agent_chat_stopped_new_tab": "La nouvelle conception reste ouverte dans son propre onglet."
+  },
+  "ar": {
+    "ui.agent_chat_stopped_new_tab": "يبقى التصميم الجديد مفتوحًا في علامة تبويب خاصة به."
+  },
+  "he": {
+    "ui.agent_chat_stopped_new_tab": "התכן החדש נשאר פתוח בלשונית משלו."
+  },
+  "ja": {
+    "ui.agent_chat_stopped_new_tab": "新しいデザインは専用のタブで開いたままです。"
+  },
+  "vi": {
+    "ui.agent_chat_stopped_new_tab": "Thiết kế mới vẫn mở trong thẻ riêng."
+  },
+  "zh": {
+    "ui.agent_chat_stopped_new_tab": "新设计仍在其自己的标签页中打开。"
+  }
+}

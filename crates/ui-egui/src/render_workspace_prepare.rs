@@ -108,7 +108,7 @@ mod native {
 
     enum Origin {
         Ui,
-        Control { request: ControlRequest, echo: Option<ParamCheck> },
+        Control { request: Box<ControlRequest>, echo: Option<ParamCheck> },
     }
     struct Pending {
         kind: Kind,
@@ -1390,9 +1390,9 @@ mod native {
         let batch = id == Some("render.batch");
         let result = crate::agent_chat::with_tool_request(app, chat_turn.as_ref(), |app| {
             if batch {
-                batches::begin(app, params, Origin::Control { request: req, echo }, scope, level)
+                batches::begin(app, params, Origin::Control { request: Box::new(req), echo }, scope, level)
             } else {
-                begin(app, kind, params, Origin::Control { request: req, echo }, scope, level)
+                begin(app, kind, params, Origin::Control { request: Box::new(req), echo }, scope, level)
             }
         });
         if let Err(error) = result {
