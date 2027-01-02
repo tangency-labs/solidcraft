@@ -77,6 +77,8 @@
 //!   refused for it either, except when two independently closed patches intersect. Their joint reconstruction checks the trimmed
 //!   intersection intervals on both faces and rejects isolated contacts with
 //!   retained faces away from the original rims.
+//! - **Planar caps.** Upstream bounds a planar cap by the loop edges' whole curves; the port
+//!   by the part of each on its edge (`cap_curves`, solidcraft#43175).
 //! - **Open base.** Upstream's `DoDefeature` returns success when a feature's base patch
 //!   could not be built, with the feature's faces cut out of the base and the hole open
 //!   (WR-656), for the caller to put back with `RestoreFeatures`.
@@ -111,6 +113,7 @@ use crate::geom::tol::{self, SmallTopoType};
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
+use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::face::p3::{FaceBreps, FaceIntersectOptions, FaceIntersection};
 use crate::topology::topology_traverser::{self as traverser, Entity, Marks};
@@ -2363,6 +2366,37 @@ fn edge_curves(b: &Brep, edges: &[EdgeId]) -> Result<Vec<LoopCurve>> {
     Ok(out)
 }
 
+/// The curves of `edges` that bound a planar cap, each no longer than its edge.
+///
+/// Not upstream (solidcraft#43175): upstream takes the edges' curves whole. An edge cut by a
+/// boolean keeps the curve it was cut from, and a straight one's curve is a line without ends,
+/// so the curves did not join up and no cap was made. A closed edge's curve is taken as it is.
+///
+/// # Errors
+/// [`DefeatureFailure::LoopNotPlanar`] with the cut's refusal as its cause, where an edge's
+/// curve cannot be cut to the edge (a Hermite, conic, iso or composite curve has no cut of its
+/// own): no cap is made from a curve that runs past its edge.
+fn cap_curves(k: &Kernel, b: &Brep, edges: &[EdgeId]) -> Result<Vec<LoopCurve>> {
+    let mut out = edge_curves(b, edges)?;
+    for (&e, (curve, interval)) in edges.iter().zip(&mut out) {
+        if curve.natural_interval() == *interval || edge::is_closed(b, e)? {
+            continue;
+        }
+        // (a line stays a line and an arc an arc, so that later steps still know the edge)
+        let (mut cut, mut part) = (curve.clone(), *interval);
+        cut.trim(k, &mut part, TrimMode::Notify).map_err(|e| {
+            if e.is_unported_or_cancelled() {
+                e
+            } else {
+                limit_error(DefeatureFailure::LoopNotPlanar, Some(e))
+            }
+        })?;
+        *interval = cut.natural_interval();
+        *curve = cut;
+    }
+    Ok(out)
+}
+
 /// Whether the mid point of `e`'s curve lies on one of the loop curves
 /// (`DropPoint(.., SM_SO_INTERSECT)` within `tol`).
 fn on_loop_curve(k: &Kernel, b: &Brep, e: EdgeId, curves: &[LoopCurve], tol: f64) -> Result<bool> {
@@ -2523,7 +2557,7 @@ fn rebuild_brep(
     };
     match rebuild_type {
         RebuildBrepType::PlanarCap => {
-            let curves = edge_curves(source, loop_edges)?;
+            let curves = cap_curves(k, source, loop_edges)?;
             // not upstream (#3218): a cap no plane takes is the loop's limit
             planar_cap_rebuild(k, patch, &curves).map_err(|e| {
                 if e.is_unported_or_cancelled() {
@@ -2542,7 +2576,7 @@ fn rebuild_brep(
 }
 
 /// `SmFeatureExecutive::PlanarCapRebuild`: a planar face for each chain of the loop
-/// curves.
+/// curves ([`cap_curves`]).
 fn planar_cap_rebuild(k: &mut Kernel, patch: &mut Brep, loop_curves: &[LoopCurve]) -> Result<()> {
     let tol = patch.tolerance();
     crate::topology::brep::p2::set_tolerance(k, patch, tol, true, true)?;
@@ -3371,6 +3405,44 @@ mod tests {
             limit_of(&error),
             Some(DefeatureFailure::PatchFaceNotCopied { face: sources[0] })
         );
+    }
+
+    /// A Hermite curve has no cut of its own (`SmCurve::Trim` of the base class refuses), so an
+    /// edge on a part of one gives no curve for a cap: the loop's limit with the cut's refusal
+    /// as its cause, and not the whole curve. The same curve over its whole interval is taken
+    /// as it is.
+    #[test]
+    fn a_cap_over_an_edge_whose_curve_cannot_be_cut_is_refused() {
+        use crate::curve::hermite_curve::HermiteCurve;
+
+        let k = &mut Kernel::default();
+        let mut b = create_box(k, Point3::ZERO, 1.0, 2.0, 3.0).unwrap();
+        let e = bp1::edges(&b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&e| !edge::is_closed(&b, e).unwrap())
+            .unwrap();
+        let curve = Curve::from(HermiteCurve::new(
+            Point3::ZERO,
+            Vec3::X,
+            Point3::new(1.0, 0.0, 0.0),
+            Vec3::X,
+            3,
+        ));
+        let whole = curve.natural_interval();
+        let half = Extent1d::from_min_max(whole.min(), whole.mid());
+        b.edge_mut(e).unwrap().curve = Some(curve);
+
+        b.edge_mut(e).unwrap().interval = whole;
+        let kept = cap_curves(k, &b, &[e]).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].1, whole);
+
+        b.edge_mut(e).unwrap().interval = half;
+        let error = cap_curves(k, &b, &[e]).unwrap_err();
+        assert_eq!(limit_of(&error), Some(DefeatureFailure::LoopNotPlanar));
+        assert!(error.cause().is_some(), "the cut's refusal is kept");
+        assert!(!error.is_unported_or_cancelled());
     }
 
     fn shares_vertex(b: &Brep, a: EdgeId, z: EdgeId) -> bool {

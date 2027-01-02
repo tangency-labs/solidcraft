@@ -8,6 +8,7 @@
 //! |---------------------------------------|--------------------------------------------|
 //! | [`calculate_bounding_box`]            | `SmEdge::CalculateBoundingBox`             |
 //! | [`calculate_tight_bounding_box`]      | `SmEdge::CalculateTightBoundingBox`        |
+//! | [`span_along`]                        | (none: the edge's reach along a direction) |
 //! | [`closest_point`], [`ClosestPoint`]   | `SmEdge::ClosestPoint`                     |
 //! | [`closest_point_to_ray`], [`RayClosestPoint`] | (none: the edge point nearest a ray, [`super::curve::closest_point_to_ray`] on the edge's curve) |
 //! | [`radial_sector_classify`], [`radial_sector_classify_between`], [`RadialSectorClass`] | `SmEdge::RadialSectorClassify` |
@@ -81,6 +82,7 @@ use crate::curve::curve::p2::euclidian_step_off;
 use crate::curve::curve::Curve;
 use crate::error::query::QueryFailure;
 use crate::error::{ignored, Result, SolidError};
+use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
@@ -369,6 +371,46 @@ pub fn calculate_tight_bounding_box(
     }
 
     Ok(Some(edge_bbox))
+}
+
+/// Not upstream: how far the edge's curve over the edge's interval reaches from `origin` along
+/// `direction` (any length, read as its unit direction), `[low, high]` in lengths.
+///
+/// A copy of the curve is moved into the frame at `origin` whose z axis is `direction`, and
+/// its tight box there ([`Curve::calculate_tight_bounding_box`]: the ends, the tangent
+/// breaks and the points where the curve turns back along an axis) is read along the image
+/// of `direction` ([`Extent3d::span_along`]). That image is the z axis, along which the box
+/// ends at the curve's own lowest and highest points, so the reach is the curve's and not a
+/// corner's of its box square to the outer axes.
+///
+/// `None` for an edge without curve, for a curve that is not moved by itself
+/// ([`Curve::transforms_by_itself`]: only a line, a conic section and a B-spline are), and
+/// for a curve whose box is empty.
+///
+/// # Errors
+///
+/// A `direction` of no length or not finite; those of [`Curve::transform`] and
+/// [`Curve::calculate_tight_bounding_box`].
+pub fn span_along(
+    k: &Kernel,
+    brep: &Brep,
+    edge: EdgeId,
+    origin: Point3,
+    direction: Vec3,
+) -> Result<Option<[f64; 2]>> {
+    let e = brep.edge(edge)?;
+    let Some(curve) = e.curve.as_ref().filter(|c| c.transforms_by_itself()) else {
+        return Ok(None);
+    };
+    let [unit, x, y] = direction.make_unit_ortho_vectors(None)?;
+    let into = Axis2Placement::new(origin, x, y).invert();
+    let mut moved = curve.clone();
+    moved.transform(k, &into, None)?;
+    let tight = moved.calculate_tight_bounding_box(k, &e.interval)?;
+    // (read along the images the placement itself gives: the z axis from 0, and still the
+    // direction asked should the axes above come back other than square)
+    let [low, high] = tight.span_along(into.transform_point(origin), into.transform_vector(unit));
+    Ok((low.is_finite() && high.is_finite() && low <= high).then_some([low, high]))
 }
 
 // ---- closest point ----------------------------------------------------------------------
@@ -2231,6 +2273,57 @@ mod tests {
                 Err(SolidError::InvalidInput { .. })
             ));
         }
+    }
+
+    /// A cylinder's bottom circle (radius 5 about the origin, in z = 0) reaches 5 either way
+    /// along any direction in its plane: along (1, 1, 0) too, where the corner of its box
+    /// square to the axes lies 5 * sqrt(2) out. From (0, 0, 4) along (0, 3, 3), a direction of
+    /// any length, a point (x, y, 0) of it lies (y - 4) / sqrt(2) along: from -9 / sqrt(2) to
+    /// 1 / sqrt(2). The seam, a line from z = 0 to z = 10 at one point of the circle, reaches
+    /// from 0 to 10 along z.
+    #[test]
+    fn an_edge_reaches_along_a_direction_as_far_as_its_curve_does() {
+        use std::f64::consts::FRAC_1_SQRT_2;
+
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0)
+            .unwrap();
+        let mid_z = |e: EdgeId| {
+            let edge = b.edge(e).unwrap();
+            let c = edge.curve.as_ref().unwrap();
+            c.evaluate_point(&k, edge.interval.mid()).unwrap().z
+        };
+        let edges = b.edge_list().to_vec();
+        let bottom = *edges.iter().find(|&&e| mid_z(e).abs() < 1e-9).unwrap();
+        let seam = *edges
+            .iter()
+            .find(|&&e| (mid_z(e) - 5.0).abs() < 1e-9)
+            .unwrap();
+
+        let [low, high] = span_along(&k, &b, bottom, Point3::ZERO, Vec3::new(1.0, 1.0, 0.0))
+            .unwrap()
+            .unwrap();
+        assert!(
+            (low + 5.0).abs() < 1e-6 && (high - 5.0).abs() < 1e-6,
+            "{low} {high}"
+        );
+
+        let from = Point3::new(0.0, 0.0, 4.0);
+        let [low, high] = span_along(&k, &b, bottom, from, Vec3::new(0.0, 3.0, 3.0))
+            .unwrap()
+            .unwrap();
+        assert!((low + 9.0 * FRAC_1_SQRT_2).abs() < 1e-6, "{low}");
+        assert!((high - FRAC_1_SQRT_2).abs() < 1e-6, "{high}");
+
+        let [low, high] = span_along(&k, &b, seam, Point3::ZERO, Vec3::new(0.0, 0.0, 1.0))
+            .unwrap()
+            .unwrap();
+        assert!(
+            low.abs() < 1e-9 && (high - 10.0).abs() < 1e-9,
+            "{low} {high}"
+        );
+
+        assert!(span_along(&k, &b, bottom, Point3::ZERO, Vec3::ZERO).is_err());
     }
 
     /// A cylinder's bottom circle (radius 5, at z = 0) and a ray down the line x = 20, y = 0:

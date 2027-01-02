@@ -1,0 +1,1 @@
+offset: a shell hollows a round boss that stands flush on a face and hangs over that face's edge, where it was left solid without a message or the shell was refused (#43175)

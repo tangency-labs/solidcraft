@@ -2,7 +2,9 @@
 //! over an edge, as one on a block's top that hangs over the edge of a pocket.
 //!
 //! The boss is a cylinder between two caps, and only two planes `A` and `B` (the block's top
-//! and the pocket's wall) cut it. Its hollow is the same cylinder a wall smaller, between the
+//! and the pocket's wall) cut it. Where it stands flush on `A` (solidcraft#43175), its lower cap
+//! lies in `A`'s plane and only that cap meets `B`; there it may hang over a corner too, past
+//! more than one plane `B`. Its hollow is the same cylinder a wall smaller, between the
 //! two caps moved in. Where that hollow comes no farther in behind `A` or behind `B` than the
 //! wall, it meets neither plane's offset: it is a void of its own. The faces of the boss then
 //! have offsets that close among themselves (the lower cap's offset is a whole disc, though
@@ -10,8 +12,8 @@
 //! pieces stay open. The merge drops them, and the shell is refused as not hollow there, or
 //! made with the boss left solid.
 //!
-//! [`shell_hollowing_bosses`] takes each such boss off, `A` and `B` run on to their common
-//! edge, shells what is left, joins the bosses back on, solid, and cuts their hollows out. A
+//! [`shell_hollowing_bosses`] takes each such boss off, the planes run on to their common
+//! edges, shells what is left, joins the bosses back on, solid, and cuts their hollows out. A
 //! boss no wider or no higher than two walls has no hollow of its own and stays solid.
 //!
 //! **Why the hollow is right.** The body's offset is mitred, as this kernel's is. Along each
@@ -21,7 +23,7 @@
 //! the whole cylinder is material, and its hollow is the wall or more from every face.
 //!
 //! **Where it declines** (`None`: the refusal stands). A cap or the side meets anything but
-//! `A`, `B` and each other; the boss has a part in the opening; its hollow reaches one of the
+//! its planes and each other; the boss has a part in the opening; its hollow reaches one of the
 //! two offsets (the hollows join, or touch), or is only a few tolerances wide or high; another
 //! face is not shown to stay out of its cylinder; the solid is in more than one piece; or a
 //! step does not build.
@@ -59,16 +61,19 @@ const CLEAR: f64 = 10.0;
 struct Boss {
     /// Its side and its two caps.
     faces: Vec<FaceId>,
-    /// The two faces it stands on.
-    beside: [FaceId; 2],
+    /// The faces it stands on or hangs past, two or, for a flush one, more, in id order.
+    beside: Vec<FaceId>,
     /// Their planes, facing out of the body.
-    on: [Plane; 2],
+    on: Vec<Plane>,
     /// The middle of its lower cap's circle.
     base: Point3,
     /// From the lower cap to the upper, a unit vector.
     axis: Vec3,
     radius: f64,
     height: f64,
+    /// Whether its lower cap lies in the plane of the faces it stands on, so that its whole rim
+    /// does (solidcraft#43175).
+    flush: bool,
 }
 
 /// The hollow of a [`Boss`]: `None` where the walls fill it.
@@ -93,6 +98,17 @@ impl Boss {
             && across.length() >= self.radius + other.radius + CLEAR * tolerance
     }
 
+    /// Whether the hollow of a flush boss, run on down to the offset of the face it stands on,
+    /// stays clear of the planes it hangs past: nothing of the body lies between the two there
+    /// but the boss's foot, so where it comes in behind them the hollows are one.
+    fn column_clear(&self, wall: f64, clear: f64) -> bool {
+        let foot = self.base - self.axis * wall;
+        self.on
+            .iter()
+            .filter(|p| !p.normal.is_parallel_to(self.axis, EFF_ZERO_DEG))
+            .all(|&p| self.depth(p, foot, self.radius - wall, self.height) < wall - clear)
+    }
+
     /// Its hollow for `wall`; the outer `None` where that reaches the offset of one of the
     /// planes the boss stands on, or is too thin to cut out ([`CLEAR`]). Two caps nearer than
     /// two walls change places: no hollow is left between them, but the body's own rises to the
@@ -112,14 +128,15 @@ impl Boss {
         let apart = self
             .on
             .iter()
-            .all(|&p| self.depth(p, base, radius, height) < wall - clear);
+            .all(|&p| self.depth(p, base, radius, height) < wall - clear)
+            && (!self.flush || self.column_clear(wall, clear));
         apart.then_some((height > tolerance).then_some((base, radius, height)))
     }
 }
 
-/// The two planes the edges between `faces` and the rest of `b` lie on, where those edges
-/// close up among themselves; `None` for any other rim.
-fn rim_planes(b: &Brep, faces: &[FaceId]) -> Result<Option<[FaceId; 2]>> {
+/// The faces of the rest of `b` that the edges between it and `faces` lie on, in id order, where
+/// those edges close up among themselves; `None` for any other rim.
+fn rim_faces(b: &Brep, faces: &[FaceId]) -> Result<Option<Vec<FaceId>>> {
     let mut on = BTreeSet::new();
     let mut ends = Vec::new();
     let mut seen: BTreeSet<EdgeId> = BTreeSet::new();
@@ -144,22 +161,27 @@ fn rim_planes(b: &Brep, faces: &[FaceId]) -> Result<Option<[FaceId; 2]>> {
     }
     ends.sort_unstable();
     let closed = ends.chunk_by(|a, z| a == z).all(|run| run.len() == 2);
-    Ok(match (on.first(), on.last()) {
-        (Some(&one), Some(&two)) if on.len() == 2 && closed => Some([one, two]),
-        _ => None,
-    })
+    Ok(closed.then(|| on.into_iter().collect()))
 }
 
-/// The boss whose side may be face `f` of `b`, read off the four planes beside it: two caps
-/// square to its axis, the outermost of those that face away along it, and the two it stands
-/// on. [`stands_over_an_edge`] tells whether it is one.
-fn candidate(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Boss>> {
-    let mut beside: BTreeSet<FaceId> = BTreeSet::new();
+/// The faces that share an edge with face `f` of `b`, without `f`.
+fn neighbours(b: &Brep, f: FaceId) -> Result<BTreeSet<FaceId>> {
+    let mut beside = BTreeSet::new();
     for e in face_edges(b, f)? {
         beside.extend(edge::faces(b, e, None)?);
     }
     beside.remove(&f);
-    if beside.len() != 4 {
+    Ok(beside)
+}
+
+/// The boss whose side may be face `f` of `b`, read off the planes beside it: two caps square to
+/// its axis, the outermost of those that face away along it, and the rest it stands on. Those are
+/// two, but for a flush boss (solidcraft#43175): the planes it hangs past meet only its lower cap,
+/// so they are read off the caps too, and may be more. [`stands_over_an_edge`] tells whether it is
+/// one.
+fn candidate(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Boss>> {
+    let beside = neighbours(b, f)?;
+    if beside.len() < 3 {
         return Ok(None);
     }
     let Some((origin, axis, radius)) = boss_cylinder(k, b, f)? else {
@@ -200,32 +222,61 @@ fn candidate(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Boss>> {
             on.push((g, p));
         }
     }
-    let (&[(one, p), (two, q)], true) = (on.as_slice(), to - from > b.tolerance()) else {
+    let mut past = BTreeSet::new();
+    for &cap in faces.iter().skip(1) {
+        past.extend(neighbours(b, cap)?);
+    }
+    for g in past {
+        if faces.contains(&g) || on.iter().any(|&(h, _)| h == g) {
+            continue;
+        }
+        let Some(p) = plane(b, g)? else {
+            return Ok(None);
+        };
+        on.push((g, p));
+    }
+    // whether a face it stands on faces the other way in the plane of the cap at `end`
+    let flush_at = |end: f64, way: f64| {
+        on.iter().any(|(_, p)| {
+            p.normal.is_parallel_to(axis, EFF_ZERO_DEG)
+                && p.normal.dot(axis) * way > 0.0
+                && (axis.dot(p.origin - origin) - end).abs() <= b.tolerance()
+        })
+    };
+    let flush = [flush_at(from, 1.0), flush_at(to, -1.0)];
+    let right = match flush {
+        [false, false] => on.len() == 2,
+        [true, true] => false,
+        _ => on.len() >= 2,
+    };
+    if !right || to - from <= b.tolerance() {
         return Ok(None);
+    }
+    // a flush one's axis starts at the cap in the plane it stands on
+    let (base, axis) = if flush == [false, true] {
+        (origin + axis * to, axis * -1.0)
+    } else {
+        (origin + axis * from, axis)
     };
     faces.sort_unstable();
+    on.sort_unstable_by_key(|&(g, _)| g);
+    let (beside, on) = on.into_iter().unzip();
     Ok(Some(Boss {
         faces,
-        beside: [one, two],
-        on: [p, q],
-        base: origin + axis * from,
+        beside,
+        on,
+        base,
         axis,
         radius,
         height: to - from,
+        flush: flush != [false, false],
     }))
 }
 
-/// Whether `boss` of `b` stands over an edge (module docs): its faces meet each other at convex
-/// edges and the two planes at concave ones, each cap has one loop, the edges on the planes
-/// close up, and every other face stays out of its cylinder. `probe` is a measurement copy of
-/// `b`; `all` are its bosses.
-fn stands_over_an_edge(
-    k: &Kernel,
-    b: &Brep,
-    probe: &mut Brep,
-    boss: &Boss,
-    all: &[Boss],
-) -> Result<bool> {
+/// Whether the faces of `boss` in `b` are a feature of their own: they meet each other at convex
+/// edges and its planes at concave ones, and each cap has one loop. `probe` is a measurement copy
+/// of `b`.
+fn is_a_feature(k: &Kernel, b: &Brep, probe: &mut Brep, boss: &Boss) -> Result<bool> {
     for &f in &boss.faces {
         let reached = match feature_from(k, probe, f)? {
             Some(reached) if !reached.tangent_rim => reached.faces,
@@ -238,9 +289,14 @@ fn stands_over_an_edge(
             return Ok(false);
         }
     }
-    let mut on = boss.beside;
-    on.sort_unstable();
-    if rim_planes(b, &boss.faces)? != Some(on) {
+    Ok(true)
+}
+
+/// Whether `boss` of `b` stands over an edge (module docs): the edges on its planes close up, and
+/// every other face stays out of its cylinder. `all` are the bosses of `b`, each a feature
+/// ([`is_a_feature`]).
+fn stands_over_an_edge(k: &Kernel, b: &Brep, boss: &Boss, all: &[Boss]) -> Result<bool> {
+    if rim_faces(b, &boss.faces)?.as_ref() != Some(&boss.beside) {
         return Ok(false);
     }
     for g in b.faces().ids() {
@@ -278,12 +334,8 @@ fn outside(k: &Kernel, b: &Brep, g: FaceId, boss: &Boss) -> Result<bool> {
         middle += q - first;
     }
     let middle = first + middle * (1.0 / hull.len() as f64) - boss.base;
-    let mut ways = vec![
-        boss.axis,
-        middle - boss.axis * boss.axis.dot(middle),
-        boss.on[0].normal,
-        boss.on[1].normal,
-    ];
+    let mut ways = vec![boss.axis, middle - boss.axis * boss.axis.dot(middle)];
+    ways.extend(boss.on.iter().map(|p| p.normal));
     ways.extend(plane(b, g)?.map(|p| p.normal));
     for way in ways {
         let Some((_, way)) = way.length_and_unit() else {
@@ -306,18 +358,21 @@ fn outside(k: &Kernel, b: &Brep, g: FaceId, boss: &Boss) -> Result<bool> {
     Ok(false)
 }
 
-/// `b` without the boss, the two planes it stands on run on to their common edge, and the boss
-/// closed by the same planes; `None` where the two do not come apart as solids.
+/// `b` without the boss, the planes it stands on run on to their common edges, and the boss
+/// closed by the same planes; `None` where the two do not come apart as solids. A flush boss's rim
+/// lies in one plane, so a flat cap closes both: the planes it hangs past only touch that cap.
 fn take_off(k: &mut Kernel, b: &Brep, boss: &Boss) -> Result<Option<(Brep, Brep)>> {
     let mut base = b.clone_standing_for_self_keeping_definitions()?;
-    let Some(mut feature) = defeature_and_rebuild(
-        k,
-        &mut base,
-        &boss.faces,
-        RebuildBrepType::ExtendSurface,
-        RebuildBrepType::FromOtherBrep,
-    )?
-    else {
+    let [for_base, for_feature] = if boss.flush {
+        [RebuildBrepType::PlanarCap, RebuildBrepType::PlanarCap]
+    } else {
+        [
+            RebuildBrepType::ExtendSurface,
+            RebuildBrepType::FromOtherBrep,
+        ]
+    };
+    let made = defeature_and_rebuild(k, &mut base, &boss.faces, for_base, for_feature)?;
+    let Some(mut feature) = made else {
         return Ok(None);
     };
     base.refresh_cached_topology();
@@ -330,17 +385,23 @@ fn take_off(k: &mut Kernel, b: &Brep, boss: &Boss) -> Result<Option<(Brep, Brep)
 /// its hollow for `wall`. None at all where one has a hollow this does not build
 /// ([`Boss::hollow`]): the shell of what is left could leave that one solid.
 fn bosses(k: &Kernel, b: &Brep, open: &[FaceId], wall: f64) -> Result<Vec<(Boss, Hollow)>> {
-    let mut all = Vec::new();
+    let mut read = Vec::new();
     for f in b.faces().ids() {
-        all.extend(candidate(k, b, f)?);
+        read.extend(candidate(k, b, f)?);
     }
-    if all.is_empty() {
+    if read.is_empty() {
         return Ok(Vec::new());
     }
     let mut probe = b.clone_standing_for_self()?;
+    let mut all = Vec::new();
+    for boss in read {
+        if is_a_feature(k, b, &mut probe, &boss)? {
+            all.push(boss);
+        }
+    }
     let mut stands = Vec::new();
     for boss in &all {
-        if !clear_of(b, &boss.faces, open)? || !stands_over_an_edge(k, b, &mut probe, boss, &all)? {
+        if !clear_of(b, &boss.faces, open)? || !stands_over_an_edge(k, b, boss, &all)? {
             stands.push(None);
             continue;
         }

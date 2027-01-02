@@ -69,7 +69,9 @@
 //!   overhanging the round, comes off first (the defeature, its footprint capped with the
 //!   plane on both sides), the faces move with their blends as without it, and it is joined
 //!   back on, its underside moved with the plane: the body as modelled with the round before
-//!   the feature ([`OffsetFacesExecutive::offset_faces`]). A move onto given surfaces
+//!   the feature ([`OffsetFacesExecutive::offset_faces`]). A feature with a hole that reaches
+//!   down to the plane, or to where the plane moves to (solidcraft#43175), is refused: the
+//!   body would fill it. A move onto given surfaces
 //!   ([`OffsetFacesExecutive::move_onto`], #24990) takes off the same way a boss or pad
 //!   standing on a plane that stays, across the contact line of a round between it and a
 //!   moved face (a boss on a block's rounded top edge, the sides drafted), and joins it back
@@ -173,6 +175,7 @@ use crate::geom::attribute::{
 use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::kernel::Kernel;
+use crate::mass::integrator::properties::{brep_area, brep_volume_default};
 use crate::math::det;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -6940,6 +6943,10 @@ impl OffsetFacesExecutive {
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Err(_) => Vec::new(),
         };
+        // (#43428) a reached feature whose hole the body would fill: that refusal stands if
+        // the move as without them is refused too (its blend then no longer fits, which says
+        // nothing of the hole)
+        let mut filled = None;
         if !reached.is_empty() {
             let mut all = features.clone();
             all.extend(reached);
@@ -6950,15 +6957,49 @@ impl OffsetFacesExecutive {
             match tried {
                 Ok(()) => return Ok(()),
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => {
+                Err(e) => {
+                    if self.refusal == OffsetFacesRefusal::Unsupported && self.reason == FILLED_HOLE
+                    {
+                        filled = Some((e, self.followed));
+                    }
                     self.refusal = OffsetFacesRefusal::None;
                     self.reason.clear();
                     self.followed = 0;
                 }
             }
         }
+        match (
+            self.move_onto_standing(k, b, faces, surfaces, &features, tol),
+            filled,
+        ) {
+            (Err(e), Some((first, followed))) if !e.is_unported_or_cancelled() => self.stand_by(
+                first,
+                OffsetFacesRefusal::Unsupported,
+                REACHED_FILLED_HOLE.to_owned(),
+                followed,
+            ),
+            (made, _) => made,
+        }
+    }
+
+    /// [`Self::move_onto`] from where the features the move passes or its blends reach are
+    /// dealt with: `features`, standing on a plane that stays across a blend that follows,
+    /// off first and back on after, and the blends that follow taken off and put back.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::move_onto`].
+    fn move_onto_standing(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        surfaces: Vec<Surface>,
+        features: &[(Vec<FaceId>, Standing)],
+        tol: f64,
+    ) -> Result<()> {
         if !features.is_empty() {
-            return self.move_onto_without(k, b, faces, &surfaces, &features, tol);
+            return self.move_onto_without(k, b, faces, &surfaces, features, tol);
         }
         // 1. The blends that follow.
         let blends = self.collect(k, b, faces, tol)?;
@@ -8226,6 +8267,18 @@ impl OffsetFacesExecutive {
 
 // ---- features standing on a followed blend ----------------------------------------------
 
+/// The accuracy of the volumes and the area compared where a feature is joined back on.
+const VOLUME_ACCURACY: f64 = 1e-10;
+
+/// Why a feature with a hole that the body would fill is not joined back on
+/// ([`OffsetFacesExecutive::move_without_features`]).
+const FILLED_HOLE: &str = "a feature standing on a blend on a moved face has a hole that reaches down to the face it stands on: joined back on, the hole would be filled";
+
+/// [`FILLED_HOLE`] for a feature that only the blend put back beside the moved face reaches
+/// ([`OffsetFacesExecutive::move_onto`]): it comes off for that blend alone, so a face moved
+/// less leaves it standing, and so does a hole made after the move.
+const REACHED_FILLED_HOLE: &str = "the round beside the moved face would reach a boss whose hole goes on into the body, and the hole would be filled; move the face less (a smaller draft angle), or make the hole after the move";
+
 /// (not in the fork, #22810) What a feature standing on a followed blend needs to come off
 /// and go back on: the plane of the face it stands on (with its outward normal).
 #[derive(Clone, Copy)]
@@ -8288,6 +8341,148 @@ fn is_underside(k: &Kernel, b: &mut Brep, f: FaceId, p: consumed::Plane, tol: f6
         return Ok(false);
     }
     lies_on(k, b, f, p, tol)
+}
+
+/// (not in the fork, solidcraft#43175) Whether the plane `p` a feature stands on, moved
+/// `distance` along its normal, reaches a face inside the feature `feature` (its faces on the
+/// body, before it comes off): a face that is no underside ([`is_underside`]), meets none along
+/// an edge and meets no face outside the feature (the moved face or its blend), whose lowest
+/// point above the plane ([`lowest_above`]) is at the plane's new height or under it. The
+/// feature's undersides move with the plane and the walls round its foot are cut short or run
+/// on by it; any other face the plane comes to is a hollow the body would fill or cut into
+/// once the feature is joined back on: a blind hole's floor in a rib (the rib's underside
+/// moved past it leaves the hole open below, and the body's top its floor), a hole down to
+/// the plane or past it, whose floor does not move with the face, or a hole along the plane
+/// that the plane comes into from below.
+///
+/// # Errors
+///
+/// Those of the topology queries and of the face's tight box.
+fn plane_reaches_inside(
+    k: &Kernel,
+    b: &mut Brep,
+    feature: &[FaceId],
+    p: consumed::Plane,
+    distance: f64,
+    tol: f64,
+) -> Result<bool> {
+    let mut undersides = Vec::new();
+    for &f in feature {
+        if is_underside(k, b, f, p, tol)? {
+            undersides.push(f);
+        }
+    }
+    for &f in feature {
+        if undersides.contains(&f) {
+            continue;
+        }
+        let mut at_foot = false;
+        for e in face_edges(b, f)? {
+            // (a seam has the face on both sides)
+            at_foot |= face_across(b, e, f)?
+                .is_some_and(|across| undersides.contains(&across) || !feature.contains(&across));
+        }
+        if at_foot {
+            continue;
+        }
+        let (lowest, allowed) = lowest_above(k, b, f, p)?;
+        if lowest <= distance + allowed.max(tol) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// (not in the fork, solidcraft#43175) The height above the plane `p` of the lowest point of
+/// face `f`, from its geometry, and what that height is allowed to be off by.
+///
+/// - A flat face bounded by lines has it at a vertex: the least of its vertices' heights
+///   ([`height`], with that vertex's tolerance and the rounding), exact however the body lies.
+/// - Any other flat face, and a face of a cylinder or a cone, has it on its boundary
+///   ([`lowest_on_boundary`]): exact however the body lies, where every edge's curve can be
+///   measured along the normal.
+/// - Any other face has it from its tight box (`SmFace::CalculateTightBoundingBox`: the
+///   vertices, each edge's own tight box, and the surface's own lowest and highest points
+///   inside the face's trim), as far as that box reaches down along the normal
+///   (`Extent3d::span_along`). A sphere, a torus, a surface of revolution, an extrusion, a
+///   blend or a spline can have its lowest point inside the face, and needs the face's own
+///   part of the box. The box is square to the axes: along a normal that runs with an axis
+///   this is the face's lowest point, and along any other it is a corner of the box, at the
+///   face's lowest point or under it, so a face is never passed that the plane reaches.
+///
+/// # Errors
+///
+/// Those of the topology queries, of the edges' reach along the normal and of the face's
+/// tight box.
+fn lowest_above(k: &Kernel, b: &Brep, f: FaceId, p: consumed::Plane) -> Result<(f64, f64)> {
+    if consumed::plane(b, f)?.is_some() {
+        let mut lines = true;
+        let mut least: Option<(f64, f64)> = None;
+        for e in face_edges(b, f)? {
+            lines &= edge::curve(b, e)?.is_some_and(|c| matches!(c.kind(), CurveKind::Line(_)));
+            let (s, t) = edge::start_end_vertices(b, e)?;
+            lines &= s.is_some() && t.is_some();
+            for v in [s, t].into_iter().flatten() {
+                let (h, allowed) = height(b, p, v)?;
+                if least.is_none_or(|(l, _)| h < l) {
+                    least = Some((h, allowed));
+                }
+            }
+        }
+        if let (true, Some(least)) = (lines, least) {
+            return Ok(least);
+        }
+    }
+    if let Some(low) = lowest_on_boundary(k, b, f, p)? {
+        return Ok((low, 0.0));
+    }
+    let tight = crate::query::api_queries::face_bounding_box(k, b, f, true)?;
+    let [low, _] = tight.span_along(p.origin, p.normal);
+    Ok((low, 0.0))
+}
+
+/// (not in the fork, solidcraft#43175) The height above the plane `p` of the lowest point of
+/// face `f` where that point lies on the face's boundary: the least of its vertices' heights
+/// and of how far down each of its edges reaches along the normal
+/// ([`crate::query::edge::span_along`]: the edge's curve measured in the plane's own frame, so
+/// a circle's lowest point is the circle's however the body lies).
+///
+/// A plane, a cylinder and a cone are made of straight lines (any line of a plane, the
+/// rulings of the other two), and the height changes evenly along a line. Each point of the
+/// face lies on such a line, and the piece of the line inside the face ends on the face's
+/// boundary both ways, so no point of the face is lower than the lower of those two ends.
+///
+/// `None` for a face on any other surface (as the kernel holds it: a cylinder kept as a
+/// surface of revolution, an extrusion or a spline is one), for a face without edges, and
+/// where an edge cannot be measured (no curve, or a curve that is not a line, a conic
+/// section or a B-spline).
+///
+/// # Errors
+///
+/// Those of the topology queries and of the edges' reach along the normal.
+fn lowest_on_boundary(k: &Kernel, b: &Brep, f: FaceId, p: consumed::Plane) -> Result<Option<f64>> {
+    if !matches!(
+        b.face(f)?.surface.as_ref().map(Surface::kind),
+        Some(SurfaceKind::Plane(_) | SurfaceKind::Cone(_))
+    ) {
+        return Ok(None);
+    }
+    let edges = face_edges(b, f)?;
+    if edges.is_empty() {
+        return Ok(None);
+    }
+    let mut least = f64::INFINITY;
+    for e in edges {
+        let Some([low, _]) = crate::query::edge::span_along(k, b, e, p.origin, p.normal)? else {
+            return Ok(None);
+        };
+        least = least.min(low);
+    }
+    // (a cone's tip is a vertex on no edge that has a curve to measure)
+    for v in crate::topology::face::p4::vertices(b, f, None, false, None)? {
+        least = least.min(p.normal.dot(vertex::point(b, v)? - p.origin));
+    }
+    Ok(least.is_finite().then_some(least))
 }
 
 impl OffsetFacesExecutive {
@@ -8492,8 +8687,11 @@ impl OffsetFacesExecutive {
     ///
     /// `SM_ERR` with [`OffsetFacesRefusal::Unsupported`] for a feature that does not come
     /// off, whose cap does not run into the face it stands on, whose underside does not move
-    /// or that does not join back on, or for picked rounds no longer found rounds with the
-    /// features off; the refusals and errors of the move.
+    /// or that does not join back on, or whose hole the body would fill (seen before anything
+    /// comes off where the moved plane comes to a face inside the feature,
+    /// [`plane_reaches_inside`], and by the volumes where the body is closed under a hole that
+    /// runs down into it), or for picked rounds no longer found rounds with the features off;
+    /// the refusals and errors of the move.
     fn move_without_features(
         &mut self,
         k: &mut Kernel,
@@ -8503,6 +8701,23 @@ impl OffsetFacesExecutive {
         rounds: Option<f64>,
         tol: f64,
     ) -> Result<()> {
+        // (solidcraft#43175) A hole in a feature that the moved plane comes to is seen before
+        // anything is taken off. The volumes below do not tell: the feature's underside moved
+        // past a blind hole's floor leaves the hole open below, and the two parts still share
+        // nothing, the body's top the hole's new floor.
+        if let Move::By { distance, .. } = how {
+            for (feature, standing) in features {
+                if standing.stays.is_none()
+                    && plane_reaches_inside(k, b, feature, standing.plane, distance, tol)?
+                {
+                    return Err(self.refuse(
+                        OffsetFacesRefusal::Unsupported,
+                        "a feature standing on a blend on a moved face has a hole whose floor the moved face would reach: joined back on, the hole would be filled",
+                        None,
+                    ));
+                }
+            }
+        }
         // the faces that stay with a feature on them, marked: taking a feature off can
         // replace the face by another piece of it
         for (_, standing) in features {
@@ -8610,6 +8825,10 @@ impl OffsetFacesExecutive {
                     ));
                 }
             }
+            // what the two hold together: the feature stands on the body, so they share nothing
+            let apart = brep_volume_default(k, b, VOLUME_ACCURACY)?
+                + brep_volume_default(k, &mut made, VOLUME_ACCURACY)?;
+            let film = tol * brep_area(k, &mut made, VOLUME_ACCURACY)?;
             let body = std::mem::take(b);
             *b = match boolean_union(k, body, made) {
                 Ok(joined) => joined,
@@ -8630,6 +8849,12 @@ impl OffsetFacesExecutive {
                     "a feature standing on a blend on a moved face, joined back on, left no closed solid",
                     None,
                 ));
+            }
+            // A hole in the feature down to the plane or past it is a hollow of the feature
+            // alone: the body, capped right across the footprint, fills it when they are joined.
+            let joined = brep_volume_default(k, b, VOLUME_ACCURACY)?;
+            if joined - apart > film + 1e-9 * apart.abs() {
+                return Err(self.refuse(OffsetFacesRefusal::Unsupported, FILLED_HOLE, None));
             }
         }
         Ok(())

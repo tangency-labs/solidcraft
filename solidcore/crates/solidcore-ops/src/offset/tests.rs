@@ -12234,6 +12234,175 @@ fn a_picked_fillet_moves_with_a_top_a_pad_stands_on_over_its_round() {
     );
 }
 
+/// solidcraft#43175: a block 60 x 40 x 20 with its front top edge (y = 0, z = 20) rounded 3, a
+/// rib 10 x 9, 8 high (x 20 to 30, y 1 to 10, z 20 to 28) standing on the top and hanging out
+/// over the round, and a hole r 1.5 about (25, 6) from the rib's top down to z = `floor`.
+/// With the top at `top` the part holds
+/// `2400 top - (1 - pi/4) 9 60 + 90 (28 - top) - 2.25 pi (28 - floor)`.
+fn block_with_a_bored_rib_over_its_round(floor: f64) -> Body {
+    let b = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+    let edge = edge_at(&b, [30.0, 0.0, 20.0]);
+    blend(&b, Blend::Round, &[edge], &[3.0], &[], Corners::Filled).unwrap();
+    let rib = make_box([20.0, 1.0, 20.0], [10.0, 9.0, 8.0]).unwrap();
+    let b = crate::boolean::boolean(b, rib, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let hole = make_cylinder([25.0, 6.0, floor], 1.5, 20.0).unwrap();
+    crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// solidcraft#43175: the top of [`block_with_a_bored_rib_over_its_round`] moved up. The rib
+/// comes off, the top moves with its round and the rib goes back on, its underside moved with
+/// the top; the hole's floor is no face of the top and stays. By hand, from the function's
+/// formula:
+/// - floor 24, by 2: the top at 22 is under the floor, the hole stays 4 deep:
+///   52800 - 115.884 992 + 540 - 9 pi = 53 195.840 674.
+/// - floor 24, by 5: the top at 25 would fill the hole's lowest millimetre. That was built
+///   without a word (60 132.909 3, the hole 3 deep): the rib's underside, moved past the
+///   floor, left the hole open below, and the block's top its floor. Refused, the part as it
+///   was: 48000 - 115.884 992 + 720 - 9 pi = 48 575.840 674.
+/// - floor 20, by 2: the hole ends on the top's plane, its floor a face of its own inside the
+///   rib's foot, and the top at 22 would fill 2 of it (53 181.703 5 without a word).
+///   Refused, the part as it was: 48000 - 115.884 992 + 720 - 18 pi = 48 547.566 340.
+#[test]
+fn a_top_under_a_bored_rib_over_its_round_does_not_fill_the_hole() {
+    all_fixes();
+    let part = |top: f64, floor: f64| {
+        2400.0 * top - (1.0 - PI / 4.0) * 9.0 * 60.0 + 90.0 * (28.0 - top)
+            - PI * 2.25 * (28.0 - floor)
+    };
+    for (floor, d, builds) in [(24.0, 2.0, true), (24.0, 5.0, false), (20.0, 2.0, false)] {
+        let b = block_with_a_bored_rib_over_its_round(floor);
+        let before = volume(&b);
+        assert!(
+            rel(before, part(20.0, floor)) < 1e-9,
+            "floor {floor}: {before}"
+        );
+        let o = order(&b);
+        let top = through(&b, &o, [5.0, 20.0, 20.0]);
+        let moved = offset_faces(&b, &o, &[top], d);
+        assert_eq!(moved.is_ok(), builds, "floor {floor} by {d}: {moved:?}");
+        let want = if builds {
+            part(20.0 + d, floor)
+        } else {
+            part(20.0, floor)
+        };
+        let got = volume(&b);
+        assert!(
+            rel(got, want) < 1e-9,
+            "floor {floor} by {d}: {got} against {want}"
+        );
+        assert!(b.is_manifold_solid().unwrap());
+        b.check_solid().unwrap();
+    }
+}
+
+/// solidcraft#43175: the block and rib of [`block_with_a_bored_rib_over_its_round`] with a hole
+/// r 1.2 along x through the rib (x 20 to 30) about y = 6, z = `z`, in place of the hole from
+/// the top. With the top at `top` the part holds
+/// `2400 top - (1 - pi/4) 9 60 + 90 (28 - top) - 1.44 pi 10` while the hole is whole.
+fn block_with_a_rib_bored_sideways_over_its_round(z: f64) -> Body {
+    let b = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+    let edge = edge_at(&b, [30.0, 0.0, 20.0]);
+    blend(&b, Blend::Round, &[edge], &[3.0], &[], Corners::Filled).unwrap();
+    let rib = make_box([20.0, 1.0, 20.0], [10.0, 9.0, 8.0]).unwrap();
+    let b = crate::boolean::boolean(b, rib, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let hole = make_cylinder([15.0, 6.0, z], 1.2, 20.0).unwrap();
+    let along_x = crate::affine::rotation([15.0, 6.0, z], [0.0, 1.0, 0.0], PI / 2.0).unwrap();
+    hole.transform(&along_x).unwrap();
+    crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// solidcraft#43175: the top of [`block_with_a_rib_bored_sideways_over_its_round`] moved. The
+/// hole's lowest line, 1.2 under its axis, is no vertex of the part and no end of an edge: it
+/// is read from the wall's own box. By hand, from the function's formula, the part before
+/// 48000 - 115.884 992 + 720 - 14.4 pi = 48 558.876 074:
+/// - z 21.5 (the hole from 20.3 to 22.7), by 0.5: the top at 20.5 would fill the hole's lowest
+///   0.2 (a segment of 0.1801 along 10; that was built, 49 715.677, without a word). Refused,
+///   the part as it was.
+/// - z 21.5, by -0.5: the top at 19.5, the rib 8.5 high:
+///   46800 - 115.884 992 + 765 - 14.4 pi = 47 403.876 074.
+/// - z 25 (from 23.8), by 2: the top at 22 is under the hole:
+///   52800 - 115.884 992 + 540 - 14.4 pi = 53 178.876 074.
+#[test]
+fn a_top_under_a_rib_bored_sideways_over_its_round_does_not_fill_the_hole() {
+    all_fixes();
+    let part =
+        |top: f64| 2400.0 * top - (1.0 - PI / 4.0) * 9.0 * 60.0 + 90.0 * (28.0 - top) - PI * 14.4;
+    for (z, d, builds) in [(21.5, 0.5, false), (21.5, -0.5, true), (25.0, 2.0, true)] {
+        let b = block_with_a_rib_bored_sideways_over_its_round(z);
+        let before = volume(&b);
+        assert!(rel(before, part(20.0)) < 1e-9, "hole at {z}: {before}");
+        let o = order(&b);
+        let top = through(&b, &o, [5.0, 30.0, 20.0]);
+        let moved = offset_faces(&b, &o, &[top], d);
+        assert_eq!(moved.is_ok(), builds, "hole at {z} by {d}: {moved:?}");
+        let want = if builds { part(20.0 + d) } else { part(20.0) };
+        let got = volume(&b);
+        assert!(
+            rel(got, want) < 1e-9,
+            "hole at {z} by {d}: {got} against {want}"
+        );
+        assert!(b.is_manifold_solid().unwrap());
+        b.check_solid().unwrap();
+    }
+}
+
+/// solidcraft#43175: [`block_with_a_rib_bored_sideways_over_its_round`] with the hole at z 25
+/// (from 23.8) moves the same turned 45 degrees about X as it does along the axes. A rigid
+/// turn changes no volume and no height above the top, so each move gives what it gives
+/// unturned:
+/// - by 3.5: the top at 23.5 is 0.3 under the hole. Built:
+///   56400 - 115.884 992 + 405 - 14.4 pi = 56 643.876 074. Turned, the hole's axis still runs
+///   along X and its round section fills a square of 2.4 square to Y and Z; the lowest corner
+///   of that square lies 1.2 sqrt(2) = 1.697 under the axis along the top's normal, 3.303 over
+///   the top, where the hole itself comes down to 3.8: read from the box, the move was refused.
+/// - by 4: the top at 24 would fill the hole's lowest 0.2. Refused, the part as it was.
+#[test]
+fn a_top_under_a_bored_rib_turned_off_the_axes_moves_as_it_does_along_them() {
+    all_fixes();
+    let part =
+        |top: f64| 2400.0 * top - (1.0 - PI / 4.0) * 9.0 * 60.0 + 90.0 * (28.0 - top) - PI * 14.4;
+    let turn = turned_by([1.0, 0.0, 0.0], 45.0);
+    let on_top = [5.0, 30.0, 20.0];
+    for (d, builds) in [(3.5, true), (4.0, false)] {
+        let want = if builds { part(20.0 + d) } else { part(20.0) };
+        let mut volumes = Vec::new();
+        for turned in [false, true] {
+            let b = block_with_a_rib_bored_sideways_over_its_round(25.0);
+            let at = if turned {
+                b.transform(&turn).unwrap();
+                turned_point(&turn, on_top)
+            } else {
+                on_top
+            };
+            assert!(rel(volume(&b), part(20.0)) < 1e-9, "turned {turned}");
+            let o = order(&b);
+            let top = through(&b, &o, at);
+            let moved = offset_faces(&b, &o, &[top], d);
+            assert_eq!(moved.is_ok(), builds, "turned {turned} by {d}: {moved:?}");
+            let got = volume(&b);
+            assert!(
+                rel(got, want) < 1e-9,
+                "turned {turned} by {d}: {got} against {want}"
+            );
+            assert!(b.is_manifold_solid().unwrap());
+            b.check_solid().unwrap();
+            volumes.push(got);
+        }
+        assert!(
+            rel(volumes[0], volumes[1]) < 1e-6,
+            "by {d}: {volumes:?} along the axes and turned"
+        );
+    }
+}
+
 /// A picked blend that is no clean round moves as a face, as it did before rounds were
 /// recognised (solidcraft#23043): Offset Face refuses no face it moved before. The step
 /// z = 20 of [`l_prism_with_a_concave_fillet`] split by the plane x = 50 leaves the fillet's
@@ -21128,6 +21297,233 @@ fn shell_does_not_fill_a_low_boss_the_blocks_hollow_rises_into() {
         let hollow = 56.0 * 38.0 * 16.0 - 24.0 * 14.0 * 12.0;
         let rises = 3.0 * (4.0 * det::acos(0.5) - 3.0_f64.sqrt());
         let want = outside - hollow - rises;
+        assert!(rel(volume(&b), want) < 1e-9, "{} vs {want}", volume(&b));
+    }
+}
+
+/// A 60 x 40 x 20 block less `pockets` (each its corner and its size in x and y, 12 deep), joined
+/// with a boss of radius `r` and height `h` for each of `at` that stands flush on the top, as `turn`
+/// places the whole part. Shelled `t` inward open at y = 0, against its volume by hand: the block
+/// less its pockets, the bosses whole, less the block's hollow, `kept` of it left by the pockets
+/// grown by a wall, and the hollow of each boss, a cylinder a wall smaller.
+fn check_flush_bosses(
+    what: &str,
+    pockets: &[[f64; 4]],
+    at: &[[f64; 2]],
+    [r, h, t]: [f64; 3],
+    kept: f64,
+    turn: &[[f64; 4]; 4],
+) {
+    let mut body = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+    for &[x, y, dx, dy] in pockets {
+        let pocket = make_box([x, y, 8.0], [dx, dy, 22.0]).unwrap();
+        body = crate::boolean::boolean(body, pocket, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+    }
+    let block = volume(&body);
+    for &[x, y] in at {
+        let boss = turned_cylinder([x, y, 20.0], r, h);
+        body = crate::boolean::union_copies(&body, &boss).unwrap().unwrap();
+    }
+    body.transform(turn).unwrap();
+    let (b, o) = Body::from_record(&body.to_record().unwrap().0, true).unwrap();
+    let n = at.len() as f64;
+    let outside = block + n * PI * r * r * h;
+    assert!(rel(volume(&b), outside) < 1e-9, "{what}: {}", volume(&b));
+    let p = [3.0, 0.0, 10.0];
+    let placed =
+        [0, 1, 2].map(|i| p[0] * turn[0][i] + p[1] * turn[1][i] + p[2] * turn[2][i] + turn[3][i]);
+    let open = through(&b, &o, placed);
+    shell(&b, &o, &[open], -t).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let inner = (r - t).max(0.0);
+    let own = n * PI * inner * inner * (h - 2.0 * t).max(0.0);
+    let v = volume(&b);
+    let want = outside - kept - own;
+    assert!(rel(v, want) < 1e-9, "{what}: {v} vs {want}");
+    assert!(b.is_manifold_solid().unwrap(), "{what}");
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{what}: {}", report.text);
+}
+
+/// As modelled, for [`check_flush_bosses`].
+const AS_MODELLED: [[f64; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+/// solidcraft#43175: a boss flush on the top was left solid without a word up to 0.75.0, then the
+/// shell was refused: the pocket's wall meets only the boss's lower cap, not its side.
+#[test]
+fn shell_hollows_a_boss_flush_on_the_top_over_a_pockets_edge() {
+    let hollow = |t: f64| {
+        (60.0 - 2.0 * t) * (40.0 - t) * (20.0 - 2.0 * t)
+            - (20.0 + 2.0 * t) * (10.0 + 2.0 * t) * 12.0
+    };
+    let pocket = [[20.0, 15.0, 20.0, 10.0]];
+    for (at, r, h, t) in [
+        ([30.0, 23.0], 2.5, 4.0, 1.5),
+        ([30.0, 17.0], 2.5, 4.0, 1.5),
+        ([30.0, 25.0], 2.0, 6.0, 1.2),
+        ([22.0, 20.0], 3.2, 8.0, 1.3),
+        // over the pocket's corner
+        ([39.0, 24.0], 2.5, 5.0, 1.5),
+        ([20.5, 15.5], 2.0, 5.0, 1.5),
+        // no hollow of its own: two walls high, a wall in radius
+        ([30.0, 23.0], 2.5, 3.0, 1.5),
+        ([30.0, 24.0], 1.5, 6.0, 1.5),
+    ] {
+        let what = format!("at {at:?}, r {r}, height {h}, wall {t}");
+        check_flush_bosses(&what, &pocket, &[at], [r, h, t], hollow(t), &AS_MODELLED);
+    }
+    let two = [[25.0, 23.0], [35.0, 17.0]];
+    check_flush_bosses(
+        "two bosses",
+        &pocket,
+        &two,
+        [2.5, 5.0, 1.5],
+        hollow(1.5),
+        &AS_MODELLED,
+    );
+}
+
+/// The same over other edges: across a narrow pocket and a narrow slot, whose two walls both pass
+/// under the boss, over the edge of a slot, over the block's own edge and over its corner.
+#[test]
+fn shell_hollows_a_flush_boss_across_a_slot_and_over_the_blocks_edge() {
+    let whole = 57.0 * 38.5 * 17.0;
+    let size = [3.0, 5.0, 1.5];
+    let narrow = [[15.0, 18.5, 30.0, 3.0]];
+    let middle = [[30.0, 20.0]];
+    let kept = whole - 33.0 * 6.0 * 12.0;
+    check_flush_bosses(
+        "across a pocket",
+        &narrow,
+        &middle,
+        size,
+        kept,
+        &AS_MODELLED,
+    );
+    let slot = [[-1.0, 18.5, 62.0, 3.0]];
+    let kept = whole - 57.0 * 6.0 * 12.0;
+    check_flush_bosses("across a slot", &slot, &middle, size, kept, &AS_MODELLED);
+    let slot = [[-1.0, 15.0, 62.0, 10.0]];
+    let kept = whole - 57.0 * 13.0 * 12.0;
+    let size = [2.5, 5.0, 1.5];
+    check_flush_bosses(
+        "over a slot's edge",
+        &slot,
+        &[[30.0, 23.5]],
+        size,
+        kept,
+        &AS_MODELLED,
+    );
+    check_flush_bosses(
+        "over the edge",
+        &[],
+        &[[30.0, 39.8]],
+        size,
+        whole,
+        &AS_MODELLED,
+    );
+    check_flush_bosses(
+        "over a corner",
+        &[],
+        &[[0.2, 39.8]],
+        size,
+        whole,
+        &AS_MODELLED,
+    );
+}
+
+/// The part of [`shell_hollows_a_boss_flush_on_the_top_over_a_pockets_edge`] upside down, on its
+/// side and at an angle to all three axes.
+#[test]
+#[allow(clippy::disallowed_methods)] // the part's placement, not ops geometry
+fn shell_hollows_a_flush_boss_whichever_way_the_part_is_turned() {
+    let (s, c) = det::sin_cos(0.7_f64);
+    let (u, w) = det::sin_cos(0.4_f64);
+    let turns = [
+        [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]],
+        [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
+        [[c, s, 0.0], [-s * w, c * w, u], [s * u, -c * u, w]],
+    ];
+    let pocket = [[20.0, 15.0, 20.0, 10.0]];
+    let kept = 57.0 * 38.5 * 17.0 - 23.0 * 13.0 * 12.0;
+    for (i, [x, y, z]) in turns.into_iter().enumerate() {
+        let row = |v: [f64; 3]| [v[0], v[1], v[2], 0.0];
+        let turn = [row(x), row(y), row(z), [5.0, -3.0, 2.0, 1.0]];
+        for at in [[30.0, 23.0], [39.0, 24.0]] {
+            let what = format!("turn {i}, at {at:?}");
+            check_flush_bosses(&what, &pocket, &[at], [2.5, 5.0, 1.5], kept, &turn);
+        }
+    }
+}
+
+/// The first part of [`shell_hollows_a_boss_flush_on_the_top_over_a_pockets_edge`] as the app
+/// hands it over (`data/issue_43175_flush_boss_over_a_pocket_from_the_app.record.json`): the pocket's
+/// edge below the boss is a piece of the longer line it was cut from. By hand: 45600 + π·2.5²·4 of
+/// block and boss, less the block's hollow, 33718.5, and the boss's own, π·1²·1.
+#[test]
+fn shell_hollows_a_flush_boss_over_a_pocket_on_the_apps_body() {
+    let record: solidcore_record::brep::Brep = serde_json::from_str(include_str!(
+        "../../tests/data/issue_43175_flush_boss_over_a_pocket_from_the_app.record.json"
+    ))
+    .unwrap();
+    let (b, o) = Body::from_record(&record, true).unwrap();
+    let open = through(&b, &o, [3.0, 0.0, 10.0]);
+    shell(&b, &o, &[open], -1.5).unwrap();
+    let want = 45_600.0 + 25.0 * PI - 33_718.5 - PI;
+    let v = volume(&b);
+    assert!(rel(v, want) < 1e-9, "{v} vs {want}");
+    assert!(b.is_manifold_solid().unwrap());
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    // the edges along the foot are still known as lines and arcs, as a fillet or a drawing needs
+    let made = serde_json::to_value(b.to_record().unwrap().0).unwrap();
+    let edges = made["edges"].as_array().unwrap();
+    assert!(!edges.is_empty());
+    for edge in edges {
+        let kind = &edge["curve"]["kind"];
+        assert!(kind == "line" || kind == "circle", "{edge}");
+    }
+}
+
+/// Where the hollow of a flush boss comes in behind the pocket's wall by more than a wall, the
+/// block's hollow runs up into it: the part of its circle past y = 26.5, from z = 18.5 to 21.5. Where
+/// only a sliver of it does, the shell may be refused, but the sliver is not left out in silence.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn shell_joins_the_hollow_of_a_flush_boss_to_the_blocks() {
+    let past = |d: f64| 2.25 * det::acos(d / 1.5) - d * (2.25 - d * d).sqrt();
+    let kept = 57.0 * 38.5 * 17.0 - 23.0 * 13.0 * 12.0;
+    for y in [27.0, 26.0] {
+        let kept = kept + 3.0 * past(26.5 - y);
+        let what = format!("at {y}");
+        let pocket = [[20.0, 15.0, 20.0, 10.0]];
+        check_flush_bosses(
+            &what,
+            &pocket,
+            &[[30.0, y]],
+            [3.0, 6.0, 1.5],
+            kept,
+            &AS_MODELLED,
+        );
+    }
+    let block = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+    let pocket = make_box([20.0, 15.0, 8.0], [20.0, 10.0, 22.0]).unwrap();
+    let cut = crate::boolean::boolean(block, pocket, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let boss = turned_cylinder([30.0, 25.5, 20.0], 3.0, 6.0);
+    let joined = crate::boolean::union_copies(&cut, &boss).unwrap().unwrap();
+    let (b, o) = Body::from_record(&joined.to_record().unwrap().0, true).unwrap();
+    let outside = volume(&b);
+    let open = through(&b, &o, [30.0, 0.0, 10.0]);
+    if shell(&b, &o, &[open], -1.5).is_ok() {
+        let want = outside - kept - PI * 2.25 * 3.0 - 3.0 * past(1.0);
         assert!(rel(volume(&b), want) < 1e-9, "{} vs {want}", volume(&b));
     }
 }

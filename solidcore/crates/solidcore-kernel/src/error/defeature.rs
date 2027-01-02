@@ -58,7 +58,8 @@ pub enum DefeatureFailure {
         sufficient: [f64; 2],
     },
     /// A planar cap was asked for a loop whose curves no plane holds (the planar face's own
-    /// refusal is the cause).
+    /// refusal is the cause), or for one with an edge whose curve cannot be cut to the edge
+    /// (the cut's refusal is the cause).
     LoopNotPlanar,
     /// The faces along the loop, extended by `extended_by`, do not enclose it: a piece of the
     /// patch on the loop runs on to the end of its extension with nothing to bound it. A
