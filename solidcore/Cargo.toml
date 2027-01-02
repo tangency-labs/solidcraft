@@ -18,6 +18,7 @@ flate2 = "1.1"
 libm = "0.2.16"
 miniz_oxide = "0.9"
 rayon = "1.12"
+robust = "1.2"
 serde = "1"
 # The app pins the same (root Cargo.toml).
 serde_json = { version = "1", features = ["float_roundtrip"] }

@@ -14,7 +14,7 @@ struct Camera {
     optical: array<OpticalVolume, 50>,
     film_window: vec4<u32>, // full sampled width/height, tile x/y
     aging: array<vec4<f32>,40>,
-    optical_upper: vec4<u32>, // high straight-shadow slots; remaining reserved
+    optical_upper: vec4<u32>, // high straight-shadow slots, shell precision, remaining reserved
 
 };
 const HDR_ENABLED: bool = false;
@@ -23,15 +23,15 @@ struct Triangle {
     a: vec4<f32>, b: vec4<f32>, c: vec4<f32>,
     color: vec4<f32>, // w is emitted radiance multiplier
     brush: vec4<f32>, // positive w: direction, negative w: turned center; abs(w) is cross roughness squared
-    na: vec4<f32>, nb: vec4<f32>, nc: vec4<f32>, // authored opaque corners; na.w holds dielectric F0, nb.w passive-stage, nc.w certified receiver-front
-    glass: vec4<f32>, // if w>0: RGB extinction and IOR. Else xyz stores an opaque coat
+    na: vec4<f32>, nb: vec4<f32>, nc: vec4<f32>, // authored opaque corners; na.w holds opaque dielectric F0 or exact sheet-plane marker −1, nb.w passive-stage, nc.w certified receiver-front
+    glass: vec4<f32>, // w>0: extinction/mm and IOR; w<0: sheet optical depth and -IOR; w==0: opaque coat
 };
 struct Node { lo: vec3<f32>, start: u32, hi: vec3<f32>, count: u32 };
 struct HdrDraw { direction: vec3<f32>, radiance: vec3<f32>, pdf: f32 };
 struct Ray {
     o: vec4<f32>, d: vec4<f32>, weight: vec4<f32>, value: vec4<f32>,
     hit: vec4<f32>, shadow: vec4<f32>,
-    shadow_segment: vec4<f32>, // shadow direction & limit, or certified origin lows when w=-1
+    shadow_segment: vec4<f32>, // shadow direction & limit, or origin residuals (-1 shell, -2 sheet)
     state: vec4<u32>, // RNG, intersected triangle, pending shadow, diagnostic
     medium: vec4<f32>, // RGB extinction per mm and occupied occurrence
 };
@@ -179,7 +179,7 @@ fn pupil_disk(uv:vec2<f32>) -> vec2<f32> {
     }
     return r*vec2(cos(angle),sin(angle));
 }
-fn box_hit(node: Node, o: vec3<f32>, d: vec3<f32>, end: f32, near_shell:bool, has_shell:bool) -> bool {
+fn box_hit(node: Node, o: vec3<f32>, d: vec3<f32>, end: f32, near_shell:bool, has_shell:bool, residual:vec3<f32>) -> bool {
     var near=select(EPS,0.0,near_shell); var far=end;
     // The projected shell predicate and the BVH slab test round
     // differently at grazing edges. Keep the candidate box conservative,
@@ -188,20 +188,20 @@ fn box_hit(node: Node, o: vec3<f32>, d: vec3<f32>, end: f32, near_shell:bool, ha
     let pad=select(0.0,8e-7*max(1.0,max(a.x,max(a.y,a.z))),has_shell);
     for (var k=0u;k<3u;k++) {
         if d[k] == 0.0 {
-            if o[k]<node.lo[k]-pad || o[k]>node.hi[k]+pad { return false; }
+            if o[k]-(node.lo[k]-pad) < -residual[k] || o[k]-(node.hi[k]+pad)>-residual[k] { return false; }
         } else {
-            let a=(node.lo[k]-pad-o[k])/d[k]; let b=(node.hi[k]+pad-o[k])/d[k];
+            let a=((node.lo[k]-pad-o[k])-residual[k])/d[k]; let b=((node.hi[k]+pad-o[k])-residual[k])/d[k];
             near=max(near,min(a,b));far=min(far,max(a,b));
             if far<near { return false; }
         }
     }
     return true;
 }
-fn triangle_hit(t: Triangle,o: vec3<f32>,d: vec3<f32>,end: f32) -> f32 {
+fn triangle_hit(t: Triangle,o: vec3<f32>,d: vec3<f32>,end: f32,residual:vec3<f32>) -> f32 {
     let a=t.b.xyz-t.a.xyz;let b=t.c.xyz-t.a.xyz;
     let p=cross(d,b); let det=dot(a,p);
     if abs(det)<1e-12 {return end;}
-    let v=o-t.a.xyz;let u=dot(v,p)/det;
+    let v=(o-t.a.xyz)+residual;let u=dot(v,p)/det;
     if u<0.0 || u>1.0 {return end;}
     let q=cross(v,a);let w=dot(d,q)/det;
     if w<0.0 || u+w>1.0 {return end;}
@@ -374,7 +374,7 @@ fn shell_triangle_hit(t:Triangle,o:vec3<f32>,d:vec3<f32>,end:f32,near_shell:bool
     let edge_margin=min(abs(u),min(abs(v),abs(w)));
     let carried=any(origin_low!=vec3(0.0));
     var dist=end;
-    if camera.optical_upper.y!=0u {
+    if camera.optical_upper.y!=0u || t.glass.w<0.0 {
         // The projected terms subtract two distant O(scene) terms. The edge
         // uncertainty is absolute in the centered coordinates, not only a
         // relative fraction of the small projected cross products.
@@ -411,7 +411,13 @@ fn shell_triangle_hit(t:Triangle,o:vec3<f32>,d:vec3<f32>,end:f32,near_shell:bool
 fn trace(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32, origin_low:vec3<f32>) -> Hit {
     return trace_filtered(o,d,end,any,medium,excluded,origin_low,0.0);
 }
+// Ordinary visibility and diagnostic paths keep the old API.
 fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, excluded:u32, origin_low:vec3<f32>, only:f32) -> Hit {
+    // Only a camera-path continuation can carry a sheet hit. Shell
+    // residuals have their own intersection path. Rebase before adding
+    // the low term, both in the slab test and in the triangle test.
+    let sheet_continuation=!any && only==0.0 && excluded<arrayLength(&triangles) && triangles[excluded].glass.w<0.0;
+    let residual=select(vec3(0.0),origin_low,sheet_continuation);
     var result=Hit(end,MISS,0u);
     for (var slot=0u; slot<camera.optical_meta.x; slot++) {
         if camera.optical[slot].hi.w<0.0 || (only!=0.0 && camera.optical[slot].lo.w!=only) {continue;}
@@ -443,7 +449,7 @@ fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, exclu
     while count>0u {
         count--; let node=nodes[stack[count]];
         let pad=select(0.0,4.8e-7*max(1.0,result.distance),best_shell>0.0);
-        if !box_hit(node,o,d,min(end,result.distance+pad),near_shell,mesh_scene) {continue;}
+        if !box_hit(node,o,d,min(end,result.distance+pad),near_shell,mesh_scene,residual) {continue;}
         if node.count>0u {
             for(var i=0u;i<node.count;i++) {
                 let index=node.start+i;
@@ -477,10 +483,25 @@ fn trace_filtered(o:vec3<f32>, d:vec3<f32>, end:f32, any:bool, medium:f32, exclu
                     // same triangle again without an intervening bounce.
                     // Reconstructing the hit from a distant F32 camera
                     // can put its origin behind the source despite EPS.
-                    // Exclude only the previous triangle, never its body
-                    // or adjacent surfaces; primary visibility passes MISS.
+                    // Primary visibility passes MISS. Adjacent distinct
+                    // planes remain eligible even on the same body.
                     if index==excluded || (t.color.w<0.0 && (medium>0.0 || camera.optical[0].planes[4].w>0.0)) {continue;}
-                    dist=triangle_hit(t,o,d,result.distance);
+                    // A transverse ray leaving an exactly certified plane cannot
+                    // intersect it a second time without another bounce.
+                    // Distinct plane/body/optics and uncertified curvature
+                    // remain visible; only camera continuation can veto.
+                    if sheet_continuation && t.glass.w<0.0 && t.na.w==-1.0 && excluded<arrayLength(&triangles) {
+                        let prev=triangles[excluded];
+                        if prev.glass.w<0.0 && prev.na.w==-1.0 && prev.a.w==t.a.w && all(prev.glass==t.glass) {continue;}
+                    }
+                    // A shared edge must not become a crack on the first
+                    // crossing either. Reuse the projected predicate and
+                    // its compensated near-edge test without shell state.
+                    if t.glass.w<0.0 {
+                        dist=shell_triangle_hit(t,o,d,result.distance,false,false,residual);
+                    } else {
+                        dist=triangle_hit(t,o,d,result.distance,residual);
+                    }
                     take=dist<result.distance;
                 }
                 if take {
@@ -810,16 +831,35 @@ fn intersect(@builtin(global_invocation_id) id: vec3<u32>) {
     let i=incoming.ids[id.x]; var ray=rays[i];
     let low=select(vec3(0.0),ray.shadow_segment.xyz,ray.shadow_segment.w<0.0);
     let h=trace(ray.o.xyz,ray.d.xyz,FAR,false,ray.medium.w,ray.state.y,low);
+    let sheet=ray.shadow_segment.w== -2.0;
     ray.state.y=h.index; ray.state.w|=h.error; ray.hit.w=h.distance;
-    if h.index!=MISS {ray.hit=vec4(ray.o.xyz+ray.d.xyz*h.distance,h.distance);}
+    if h.index!=MISS {
+        ray.hit=vec4(ray.o.xyz+ray.d.xyz*h.distance,h.distance);
+        if sheet {
+            for(var k=0u;k<3u;k++){
+                let travel=shell_precise_dp_mul(vec2(ray.d[k],0.0),vec2(h.distance,0.0));
+                ray.hit[k]=shell_precise_dp_add(vec2(ray.o[k],low[k]),travel).x;
+            }
+        }
+    }
     // The diffuse/rough continuations already account for directly visible
     // studio lights by NEE/MIS. Only delta continuations may see rectangles here.
     if ray.d.w>0.0 && ray.medium.w==0.0 {
         for (var k=0u;k<u32(camera.back.w);k++) {
             let light=studio.lights[k];
             if light.position.w<=0.0 {continue;}
-            let rect=hit_analytic_rect(ray.o.xyz,ray.d.xyz,light);
-            let d=dot(rect.xyz-ray.o.xyz,ray.d.xyz);
+            var rect=hit_analytic_rect(ray.o.xyz,ray.d.xyz,light);
+            var d=dot(rect.xyz-ray.o.xyz,ray.d.xyz);
+            if sheet {
+                // In the light's frame even an offset smaller than one
+                // world-coordinate ULP can decide visibility at a rim.
+                var local=light;
+                local.position=vec4(0.0,0.0,0.0,light.position.w);
+                let start=(ray.o.xyz-light.position.xyz)+low;
+                rect=hit_analytic_rect(start,ray.d.xyz,local);
+                d=dot(rect.xyz-start,ray.d.xyz);
+                rect=vec4(rect.xyz+light.position.xyz,rect.w);
+            }
             if rect.w>0.0 && d<ray.hit.w {
                 ray.state.y=EMITTER;
                 ray.hit=vec4(rect.xyz,d);
@@ -976,7 +1016,7 @@ fn shell_precise_triangle_distance(t:Triangle,o:vec3<f32>,d:vec3<f32>,origin_low
     return select(end,result,result>=0.0 && result<end);
 }
 struct ShellPoint { hi:vec3<f32>,lo:vec3<f32> }
-fn shell_precise_refine_origin(t:Triangle,o:vec3<f32>,d:vec3<f32>,distance:f32,snapped:vec3<f32>,origin_low:vec3<f32>)->ShellPoint{
+fn shell_precise_refine_origin(t:Triangle,o:vec3<f32>,d:vec3<f32>,distance:f32,snapped:vec3<f32>,origin_low:vec3<f32>,sheet:bool)->ShellPoint{
     let a=t.a.xyz;
     let b=t.b.xyz;
     let c=t.c.xyz;
@@ -988,7 +1028,7 @@ fn shell_precise_refine_origin(t:Triangle,o:vec3<f32>,d:vec3<f32>,distance:f32,s
     // rule out adjacent-facet self-intersection at F32 precision.
     let near_edge=3.2e-5*dot(face,face);
     let nearest_edge=min(sides.x,min(sides.y,sides.z));
-    if abs(nearest_edge)>near_edge {
+    if !sheet && abs(nearest_edge)>near_edge {
         return ShellPoint(shell_refine_origin(t,o,d,distance,snapped),vec3(0.0));
     }
     var ab:array<vec2<f32>,3>;
@@ -1086,6 +1126,102 @@ fn finite_slab_irradiance(p:vec3<f32>, rng:ptr<function,u32>)->vec3<f32> {
         sample_weight=area_to_solid*light.v.x*cone;
     }
     return light.rgb.xyz*(f32(n)*sample_weight)*surface_pass*homogeneous_attenuation(glass.attenuation_ior.xyz,thickness/cg);
+}
+
+// Explicit authored smooth thin sheet. glass.xyz is normal optical depth,
+// glass.w = -IOR; no closed boundary slot and no interior state.
+const SHEET_GEOMETRY_ERROR:u32=64u;
+const SHEET_UNSUPPORTED_ERROR:u32=128u;
+struct ThinSheetFrame { ng:vec3<f32>, n:vec3<f32> };
+fn thin_sheet_frame(t:Triangle,point:vec3<f32>,d:vec3<f32>)->ThinSheetFrame {
+    let a=t.b.xyz-t.a.xyz;
+    let b=t.c.xyz-t.a.xyz;
+    let face=cross(a,b);
+    let face2=dot(face,face);
+    if !(face2>0.0 && face2<3.402823e38) {return ThinSheetFrame(vec3(0.0),vec3(0.0));}
+    let unit=face/sqrt(face2);
+    let back=dot(unit,d)>=0.0;
+    let ng=select(unit,-unit,back);
+    var n=ng;
+    // The optical normal must agree with the geometric side. Select before
+    // calculating the slab response, not after sampling a forbidden reflection.
+    let margin=9.5367431640625e-7;
+    if dot(t.na.xyz,t.na.xyz)>0.0 && -dot(ng,d)>margin {
+        let q=point-t.a.xyz;
+        let ia=dot(cross(q,b),face)/face2;
+        let ib=dot(cross(a,q),face)/face2;
+        let w=max(vec3(1.0-ia-ib,ia,ib),vec3(0.0));
+        let m=t.na.xyz*w.x+t.nb.xyz*w.y+t.nc.xyz*w.z;
+        let m2=dot(m,m);
+        if m2>1e-12 && m2<3.402823e38 {
+            let ns=select(m/sqrt(m2),-m/sqrt(m2),back);
+            if -dot(ns,d)>margin && dot(ns,ng)>0.0 && dot(reflect(d,ns),ng)>margin {n=ns;}
+        }
+    }
+    return ThinSheetFrame(ng,n);
+}
+struct ThinSheetResponse { reflection:vec3<f32>, transmission:vec3<f32> };
+struct ThinSheetPol { r:f32, passage:f32 };
+fn thin_sheet_pol(x:f32,y:f32)->ThinSheetPol {
+    let sum=x+y;
+    let dx=(x-y)/sum;
+    // Compute interface passage directly (not 1-r, which cancels at grazing).
+    return ThinSheetPol(clamp(dx*dx,0.0,1.0),clamp(4.0*(x/sum)*(y/sum),0.0,1.0));
+}
+struct ThinSheetOptics { ct:f32, s:ThinSheetPol, p:ThinSheetPol };
+fn thin_sheet_optics(ci:f32,eta:f32)->ThinSheetOptics {
+    // eta >= 1; host admits no dispersion or advanced glass model.
+    let eta_ct=sqrt((eta-1.0)*(eta+1.0)+ci*ci);
+    let ct=eta_ct/eta;
+    return ThinSheetOptics(ct,thin_sheet_pol(ci,eta_ct),thin_sheet_pol(eta*ci,ct));
+}
+fn thin_sheet_pass_factor(pol:ThinSheetPol,a:vec3<f32>)->vec3<f32> {
+    if pol.passage<=0.0 {return vec3(0.0);}
+    // 1-(r*a)^2 = (passage+r*(1-a))*(1+r*a). Compute
+    // ratio before multiplying the very small passage a second time.
+    return (pol.passage/(vec3(pol.passage)+pol.r*(vec3(1.0)-a)))*(pol.passage/(vec3(1.0)+pol.r*a));
+}
+fn thin_sheet_response(ci:f32,eta:f32,tau:vec3<f32>)->ThinSheetResponse {
+    if eta==1.0 {
+        if ci==0.0 {return ThinSheetResponse(vec3(0.0),select(vec3(0.0),vec3(1.0),tau==vec3(0.0)));}
+        return ThinSheetResponse(vec3(0.0),exp(-tau/ci));
+    }
+    if ci==0.0 {return ThinSheetResponse(vec3(1.0),vec3(0.0));}
+    let optical=thin_sheet_optics(ci,eta);
+    let a=exp(-tau/optical.ct);
+    let ts=a*thin_sheet_pass_factor(optical.s,a);
+    let tp=a*thin_sheet_pass_factor(optical.p,a);
+    let t=clamp(0.5*(ts+tp),vec3(0.0),vec3(1.0));
+    // Average the complete s and p slab series, not the interface R first.
+    let r=0.5*((vec3(optical.s.r)+ts*optical.s.r*a)+(vec3(optical.p.r)+tp*optical.p.r*a));
+    // Do not use 1-t as a cap: a clear, nearly matched sheet can have a
+    // real small reflection while t rounds to one. Preserve both lobes.
+    // The energy bound holds analytically; independent rounding is within f32 error.
+    return ThinSheetResponse(clamp(r,vec3(0.0),vec3(1.0)),t);
+}
+fn thin_sheet_probability(response:ThinSheetResponse)->f32 {
+    let r=max(response.reflection.x,max(response.reflection.y,response.reflection.z));
+    let t=max(response.transmission.x,max(response.transmission.y,response.transmission.z));
+    if r==0.0 {return 0.0;}
+    if t==0.0 {return 1.0;}
+    // random() returns exact multiples of 2^-24; choose and divide by
+    // the same quantized mass, keeping both representable lobes reachable.
+    let q=1.0/16777216.0;
+    return clamp(round((r/(r+t))*16777216.0)*q,q,1.0-q);
+}
+// The departure primitive (or its certified plane) is excluded by
+// intersect. Keep the two tangential coordinates of the hit exactly and
+// reconstruct only the dominant component on the geometric plane. No
+// world-space offset is needed, even if an ULP is larger than EPS.
+fn thin_sheet_pivot(t:Triangle,hit:vec3<f32>,ng:vec3<f32>)->vec3<f32> {
+    let absolute=abs(ng);
+    let xy=select(0u,1u,absolute.y>absolute.x);
+    let k=select(xy,2u,absolute.z>absolute[xy]);
+    var delta=hit-t.a.xyz;
+    delta[k]=0.0;
+    var p=hit;
+    p[k]=t.a[k]-dot(delta,ng)/ng[k];
+    return p;
 }
 
 @compute @workgroup_size(64)
@@ -1201,6 +1337,56 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     let primary_hit=ray.value.w==0.0;
     if primary_hit {ray.o.w=occurrence;}
     ray.value.w=1.0;
+    if glass.w<0.0 {
+        // This is authored zero-geometry slab transport, not closed-volume
+        // refraction. Its transmitted ray keeps direction and medium.
+        if ray.medium.w!=0.0 {ray.state.w|=8u;rays[i]=ray;return;}
+        let t=triangles[ray.state.y];
+        // P1 supports smooth authored sheets but not marked straight shadows.
+        // Host refuses that option before dispatch. Invalid packed data is a
+        // diagnostic, not silent fallback to ordinary opaque visibility.
+        if t.brush.w!=0.0 {ray.state.w|=SHEET_UNSUPPORTED_ERROR;rays[i]=ray;return;}
+        let incident=ray.d.xyz;
+        let frame=thin_sheet_frame(t,ray.hit.xyz,incident);
+        if !(dot(frame.ng,frame.ng)>0.0 && -dot(frame.ng,ray.d.xyz)>0.0) {
+            ray.state.w|=SHEET_GEOMETRY_ERROR;rays[i]=ray;return;
+        }
+        let response=thin_sheet_response(clamp(-dot(frame.n,ray.d.xyz),0.0,1.0),-glass.w,glass.xyz);
+        let probability=thin_sheet_probability(response);
+        var rng=ray.state.x;
+        let reflected=random(&rng)<probability;
+        var weight=vec3(0.0);
+        if reflected {
+            weight=response.reflection/probability;
+            ray.d=vec4(normalize(reflect(ray.d.xyz,frame.n)),1.0);
+            ray.weight.w=1.0;
+        } else {
+            weight=response.transmission/(1.0-probability);
+            // P1 sheets block straight NEE visibility, so the sampled
+            // continuation may see the rectangle or HDR environment.
+            ray.d.w=1.0;
+            ray.weight.w=1.0;
+        }
+        ray.state.x=rng;
+        ray.weight=vec4(ray.weight.xyz*weight,ray.weight.w);
+        if any(ray.weight.xyz>vec3(0.0)) {
+            if reflected && !(dot(ray.d.xyz,frame.ng)>0.0) {
+                ray.state.w|=SHEET_GEOMETRY_ERROR;rays[i]=ray;return;
+            }
+            // Both branches depart from the same crossing on the incident
+            // line. Carry a residual through traversal, not an EPS offset.
+            let pivot=thin_sheet_pivot(t,ray.hit.xyz,frame.ng);
+            let origin=shell_precise_refine_origin(t,ray.o.xyz,incident,ray.hit.w,pivot,low,true);
+            if !all(abs(origin.hi)<=vec3(3.402823e38)) || !all(abs(origin.lo)<=vec3(3.402823e38)) {
+                ray.state.w|=SHEET_GEOMETRY_ERROR;rays[i]=ray;return;
+            }
+            ray.o=vec4(origin.hi,ray.o.w);
+            ray.shadow_segment=vec4(origin.lo,-2.0);
+            let q=atomicAdd(&outgoing.size,1u);
+            if q<arrayLength(&outgoing.ids){outgoing.ids[q]=i;} else {ray.state.w|=2u;}
+        }
+        rays[i]=ray;return;
+    }
     if glass.w>0.0 {
         let entering=select(dot(ray.d.xyz,n0)<0.0,ray.medium.w==0.0,analytic_hit);
         if (entering && ray.medium.w!=0.0) || (!entering && ray.medium.w!=occurrence) {
@@ -1257,7 +1443,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
             var delta=ray.hit.xyz-p0;
             delta[k]=0.0;
             delta[k]=-dot(delta,n0)/n0[k];
-            let origin=shell_precise_refine_origin(triangles[ray.state.y],ray.o.xyz,incident,ray.hit.w,p0+delta,low);
+            let origin=shell_precise_refine_origin(triangles[ray.state.y],ray.o.xyz,incident,ray.hit.w,p0+delta,low,false);
             ray.o=vec4(origin.hi,ray.o.w);
             ray.shadow_segment=vec4(origin.lo,-1.0);
         } else {
@@ -1627,6 +1813,10 @@ fn shadow(@builtin(global_invocation_id) id: vec3<u32>) {
     // Only opaque shade schedules a shadow ray. The same source
     // triangle cannot occlude its outward segment, but any other
     // triangle (even on the same captured body) still can.
+    if camera.optical_upper.w!=0u {
+        // Reserved in P1. Any unsupported dispatch fails closed.
+        ray.state.w|=SHEET_UNSUPPORTED_ERROR;rays[i]=ray;return;
+    }
     if (camera.optical_meta.w|camera.optical_upper.x)!=0u {
         let visibility=straight_shadow_visibility(ray.o.xyz,ray.shadow_segment.xyz,ray.shadow_segment.w,ray.state.y);
         ray.state.w|=visibility.error;
