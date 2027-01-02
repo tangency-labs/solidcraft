@@ -238,12 +238,23 @@ smoke_version() {
 MOUNTED_MNT=""
 cleanup_mount() {
   if [ -n "$MOUNTED_MNT" ]; then
-    hdiutil detach "$MOUNTED_MNT" >/dev/null 2>&1 || true
+    hdiutil detach -force "$MOUNTED_MNT" >/dev/null 2>&1 || true
     rmdir "$MOUNTED_MNT" 2>/dev/null || true
     MOUNTED_MNT=""
   fi
 }
 trap cleanup_mount EXIT
+# Unmount the disk image the checks opened. macOS can hold a fresh volume for some seconds (Spotlight, Gatekeeper)
+# and then answers "Resource busy". It is mounted read-only, so forcing it in the end loses nothing.
+detach_image() {
+  local try
+  for try in 1 2 3 4 5; do
+    if hdiutil detach "$1"; then return 0; fi
+    echo "unmount $1: try $try of 5 failed" >&2
+    sleep 5
+  done
+  hdiutil detach -force "$1"
+}
 
 rm -rf "$WORK"
 mkdir -p "$WORK/bin"
@@ -385,7 +396,7 @@ test -s "$MNT/SolidCraft.app/Contents/Resources/Licenses/THIRD-PARTY-LICENSES.tx
 # Not --strict: the mounted HFS volume adds Finder info, which strict verification rejects.
 codesign --verify --deep --verbose=2 "$MNT/SolidCraft.app"
 smoke_version "$MNT/SolidCraft.app/Contents/MacOS/SolidCraft"
-hdiutil detach "$MNT"
+detach_image "$MNT"
 rmdir "$MNT" 2>/dev/null || true
 MOUNTED_MNT=""
 
@@ -404,7 +415,7 @@ if [ "$NOTARIZE" = 1 ]; then
   hdiutil attach -readonly -nobrowse -mountpoint "$MNT" "$DMG"
   MOUNTED_MNT="$MNT"
   spctl --assess --type execute --verbose=4 "$MNT/SolidCraft.app"
-  hdiutil detach "$MNT"
+  detach_image "$MNT"
   rmdir "$MNT" 2>/dev/null || true
   MOUNTED_MNT=""
 fi
