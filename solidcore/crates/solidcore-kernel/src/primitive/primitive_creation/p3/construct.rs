@@ -666,6 +666,14 @@ impl SectionPlanes {
         }))
     }
 
+    /// Whether every two neighbouring planes are more than `tol` apart.
+    fn are_apart(&self, tol: f64) -> bool {
+        self.params
+            .iter()
+            .zip(self.params.iter().skip(1))
+            .all(|(below, above)| (above - below) * self.last.abs() > tol)
+    }
+
     /// Whether a control point of `surface` lies farther than `tol` outside the slab
     /// between the first and last planes. A non-rational skin lies in its control points'
     /// convex hull, so with none outside it stays in the slab (within `tol`); a rational
@@ -848,6 +856,7 @@ enum ThroughStack {
 /// as they are, is shown to ([`stack_skin_is_wrong`]) and none of the new ones is, or where `walls`
 /// asks for them whatever `surfaces` do ([`LoftWalls::BetweenSections`]). The walls lean at
 /// the sections as their neighbours have them, or, where that is wrong too, stand square there.
+/// Sections no more than `tol` apart are no stack.
 fn through_stack(
     a: &impl PrimitiveAccess,
     k: &crate::kernel::Kernel,
@@ -855,10 +864,11 @@ fn through_stack(
     surfaces: &[MappedSkin],
     layer_curves: &[Vec<BSplineCurve>],
     want_maps: bool,
-    walls: LoftWalls,
+    (walls, tol): (LoftWalls, f64),
 ) -> Result<ThroughStack> {
     let between = walls == LoftWalls::BetweenSections;
-    let Some(planes) = SectionPlanes::of(a, faces)? else {
+    // Sections in one plane (a ring's) come out in an order too, by the rounding of their heights.
+    let Some(planes) = SectionPlanes::of(a, faces)?.filter(|planes| planes.are_apart(tol)) else {
         return if between {
             Err(SolidError::invalid_input(OP, NOT_STACKED))
         } else {
@@ -1564,7 +1574,9 @@ impl PrimitiveCreation {
         // (tangency-labs/solidcraft#38194). Where that is wrong too the loft is refused; an error on
         // the way there keeps the skins as they are.
         // The caller may ask for the skins as they are, or for the refusal at once.
-        if between || (free_ends && degree >= 3 && walls != LoftWalls::AsTheyAre) {
+        // (a ruled skin has its own look at its walls; the app asks for degree 2 through three sections)
+        if between || (free_ends && degree >= 2 && walls != LoftWalls::AsTheyAre) {
+            let tol = a.brep(brep)?.tolerance();
             match through_stack(
                 &*a,
                 a.kernel(brep)?,
@@ -1572,7 +1584,7 @@ impl PrimitiveCreation {
                 &surfaces,
                 &layer_curves,
                 want_maps,
-                walls,
+                (walls, tol),
             ) {
                 Ok(ThroughStack::Again(again)) => {
                     surfaces = again;

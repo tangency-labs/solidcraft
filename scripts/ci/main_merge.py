@@ -33,6 +33,10 @@ passed already when any of these holds:
     itself only a merge of main (a run that carried, its shards skipped), the walk goes on down
     the first parents, through at most MAX_CHAIN merges, to the run where the shards ran.
 
+A passing run counts only while the main it was tested with (the base GitHub merged the head into)
+is at most MAX_MAIN_AGE old. The run's own start says too little: GitHub may have merged the head
+into an older main. What landed since was never tested with this change.
+
 Then the run needs only the repository checks: the change was tested, and main tests the merged
 result after it lands. Any doubt (an error, an API failure, an unexpected shape) prints
 `carried=` and nothing is carried.
@@ -43,12 +47,14 @@ which Clippy passed by itself, whose skipped tests then read as tests still due;
 prints `again=<url>`, the pass not used. Reads GH_TOKEN from the environment for the API.
 """
 import argparse
+import datetime
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 
@@ -56,6 +62,10 @@ API = "https://api.github.com"
 SHARD_PREFIX = "Native Linux tests"
 # The pull request's lint job, by its whole name: "Native Linux Clippy (queue and main)" is listed too, skipped.
 LINT_JOB = "Native Linux Clippy"
+# The job whose checkout says which main the run tested, and the line in its log.
+CHECKOUT_JOB = "Select checks"
+MERGED_INTO = re.compile(r"^\S+ HEAD is now at [0-9a-f]+ Merge ([0-9a-f]{40}) into ([0-9a-f]{40})\s*$", re.M)
+MAX_MAIN_AGE = 72 * 3600
 # Consecutive merges of main followed back to a run whose shards ran.
 MAX_CHAIN = 10
 
@@ -271,6 +281,37 @@ def get(url, token):
         return json.load(r)
 
 
+def get_text(url, token):
+    """A job's log. GitHub redirects to a storage host, which must not get the token."""
+    req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json"})
+    req.add_unredirected_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def landed_at(repo, sha, token):
+    """When commit `sha` of main was made, in seconds: from the local clone, or the API."""
+    try:
+        return int(git("show", "-s", "--format=%ct", sha))
+    except subprocess.CalledProcessError:
+        date = get(f"{API}/repos/{repo}/commits/{sha}", token)["commit"]["committer"]["date"]
+        return int(datetime.datetime.fromisoformat(date).timestamp())
+
+
+def recent_main(repo, run, jobs, token):
+    """Whether the main this run tested its head with is at most MAX_MAIN_AGE old. Not when the log doesn't say which main it was."""
+    job = next((j for j in jobs if j.get("name") == CHECKOUT_JOB), None)
+    said = MERGED_INTO.search(get_text(f"{API}/repos/{repo}/actions/jobs/{job['id']}/logs", token)) if job else None
+    if not said or said[1] != run.get("head_sha"):
+        print(f"{run.get('html_url', '')} passed, but its log doesn't say with which main: not counted", file=sys.stderr)
+        return False
+    age = time.time() - landed_at(repo, said[2], token)
+    if age > MAX_MAIN_AGE:
+        print(f"{run.get('html_url', '')} passed, but with main {said[2]}, {age / 3600:.0f} hours old: not counted", file=sys.stderr)
+        return False
+    return True
+
+
 def same_pull_request(run, pr, head_repo, head_ref):
     """Whether a workflow run belongs to this pull request, not another one with the same head."""
     numbers = [p.get("number") for p in run.get("pull_requests") or []]
@@ -281,14 +322,14 @@ def same_pull_request(run, pr, head_repo, head_ref):
 
 def passing_run(repo, sha, token, pr, head_repo, head_ref, job="", status="&status=success"):
     """URL of a successful ci.yml run of this pull request at `sha` whose test shards (or the job named `job`) all passed.
-    With status="" the run itself need not have passed."""
+    With status="" the run itself need not have passed. The tests count only with a recent main (recent_main)."""
     runs = get(f"{API}/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=pull_request{status}&per_page=10", token)
     for run in runs.get("workflow_runs", []):
         if not same_pull_request(run, pr, head_repo, head_ref):
             continue
         jobs = get(f"{API}/repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100", token).get("jobs", [])
         shards = [j for j in jobs if (j.get("name", "") == job if job else j.get("name", "").startswith(SHARD_PREFIX))]
-        if shards and all(j.get("conclusion") == "success" for j in shards):
+        if shards and all(j.get("conclusion") == "success" for j in shards) and (job or recent_main(repo, run, jobs, token)):
             return run.get("html_url", "")
     return ""
 
@@ -302,7 +343,7 @@ def previous_attempt(repo, run_id, attempt, token):
         return ""
     jobs = get(f"{API}/repos/{repo}/actions/runs/{run_id}/attempts/{attempt - 1}/jobs?per_page=100", token).get("jobs", [])
     shards = [j for j in jobs if j.get("name", "").startswith(SHARD_PREFIX)]
-    if shards and all(j.get("conclusion") == "success" for j in shards):
+    if shards and all(j.get("conclusion") == "success" for j in shards) and recent_main(repo, prev, jobs, token):
         return prev.get("html_url", "")
     return ""
 

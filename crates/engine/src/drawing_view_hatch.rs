@@ -1327,11 +1327,11 @@ mod tests {
             let telling = cut_faces(&raw, &section, std::slice::from_ref(&plane)).unwrap();
             let name = format!("Part {i}");
             model_bodies.push(ModelBody::new(name.clone(), section, i as u64 + 1));
-            shown_bodies.push(Shown { index: i, path: Vec::new(), body: name, reference: false });
+            shown_bodies.push(Shown { index: i, path: Vec::new(), body: name, reference: false, edgeless: false });
             cut_map.insert(i, telling);
         }
         let mut state = ModelState::default();
-        state.bodies = model_bodies;
+        state.bodies = model_bodies.into();
         let state = Arc::new(state);
         let set = ShownSet {
             state,

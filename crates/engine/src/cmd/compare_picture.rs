@@ -16,8 +16,8 @@ const CMD: &str = "inspect.compare_picture";
 const MAX_REFERENCE_BYTES: usize = 32 << 20;
 /// Decoded pixels are capped as well, so a small file cannot unfold into a huge raster.
 const MAX_DECODED_PIXELS: u64 = 16 << 20;
-/// The comparison grid each mask is fitted into at most — the picture's and the fitted
-/// model's alike; keeps the slide search and the memory it needs bounded.
+/// The comparison grid the picture and the fitted model are brought into together, both at
+/// one scale; keeps the slide search and the memory it needs bounded.
 const MAX_GRID: usize = 1024;
 /// Background grows from the border only through steps of at most this per channel, so a
 /// backdrop's gradual shading belongs to it and the step at the part's outline stops it.
@@ -92,7 +92,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     };
 
     // Fit the model outline to the picture's scale, then slide it to the best overlap.
-    let (mw, mh, mmpp_x, mmpp_y) = fit_model(&model, picture.width, picture.height, fit);
+    let (picture, (mw, mh, mmpp_x, mmpp_y)) = fit_both_to_grid(&model, picture, fit)?;
     let mut model_scaled = resample(&model.mask, model.width, model.height, mw, mh);
     // The same hole rule the picture side has: a through-hole in the model counts as its
     // outline, not as a hole the picture has to match.
@@ -485,8 +485,6 @@ fn resample(mask: &[Vec<bool>], w0: usize, h0: usize, w1: usize, h1: usize) -> V
 /// uniform scale, taken from the dimension the two share — the axes are never stretched
 /// apart, which would hide the very mismatch the tool is for. `both` claims both dimensions
 /// and scales by width; the result's `aspect_mismatch` says how far the shapes are apart.
-/// The fitted size takes the same MAX_GRID cap as the picture's: a narrow model fitted by
-/// width against a wide picture would otherwise ask for hundreds of megabytes of mask.
 fn fit_model(model: &Silhouette, pw: usize, ph: usize, fit: Fit) -> (usize, usize, f64, f64) {
     let s = match fit {
         Fit::Width | Fit::Both => pw as f64 / model.width as f64,
@@ -494,8 +492,33 @@ fn fit_model(model: &Silhouette, pw: usize, ph: usize, fit: Fit) -> (usize, usiz
     };
     let mw = ((model.width as f64 * s).round() as usize).max(2);
     let mh = ((model.height as f64 * s).round() as usize).max(2);
-    let (mw, mh) = fit_grid(mw, mh);
     (mw, mh, model.width as f64 * model.mm_per_px / mw as f64, model.height as f64 * model.mm_per_px / mh as f64)
+}
+
+/// The picture and the model's size beside it (`fit_model`), both within MAX_GRID. A model that
+/// reaches far past the picture in the other dimension would ask for hundreds of megabytes of
+/// mask, so then the picture gets smaller too: at two scales, a model too tall would come out as
+/// too narrow (#44864). Only a picture that gets down to 2 pixels one way leaves the model longer
+/// than the grid, and then no wider than those 2 pixels. A part too thin to be seen at the smaller
+/// size is refused.
+fn fit_both_to_grid(model: &Silhouette, picture: Part, fit: Fit) -> Result<(Part, (usize, usize, f64, f64))> {
+    let fitted = fit_model(model, picture.width, picture.height, fit);
+    let largest = fitted.0.max(fitted.1);
+    if largest <= MAX_GRID {
+        return Ok((picture, fitted));
+    }
+    let scaled = |n: usize| (n * MAX_GRID / largest).max(2);
+    let (width, height) = (scaled(picture.width), scaled(picture.height));
+    let mask = resample(&picture.mask, picture.width, picture.height, width, height);
+    if !mask.iter().flatten().any(|part| *part) {
+        return Err(bad(
+            CMD,
+            format!(
+                "the part in the picture is too thin to compare with this model: the model reaches so far past it that both are compared at {width} × {height} pixels of the picture, where none of the part is left; fit the other dimension, or compare a body of about the picture's proportions"
+            ),
+        ));
+    }
+    Ok((Part { width, height, mask }, fit_model(model, width, height, fit)))
 }
 
 struct Best {

@@ -253,6 +253,14 @@ pub fn fillet_setback(_body: &Body, _edges: &[Vec3], _radius: f64, _setbacks: &[
     refused("fillet setback")
 }
 
+/// A loft through closed loops (`sections`, in order), each segment a curve of its own.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft(_sections: &[(Plane, Loop2)]) -> Result<Body> {
+    refused("loft")
+}
+
 /// A loft through regions with matching hole counts: hole walls are built alongside the outline
 /// and share the end caps.
 ///
@@ -2765,6 +2773,14 @@ pub fn chamfer_max_why(_body: &Body, _edges: &[Vec3], _distance: f64, _hint: Opt
     refused("chamfer max why")
 }
 
+/// `fillet_max`, with what the search found when nothing builds.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_max_why(_body: &Body, _edges: &[Vec3], _radius: f64, _turn: FilletTurn, _hint: Option<f64>) -> Result<FitSearch> {
+    refused("fillet max why")
+}
+
 /// Whether the chamfer of a distance a refusal named and an angle builds: none does in the stub.
 pub fn chamfer_angle_builds(_body: &Body, _edges: &[Vec3], _distance: f64, _angle: f64, _first: impl Into<FirstFace>) -> bool {
     false
@@ -3308,6 +3324,38 @@ pub fn sewn_seams(_sewn: &Body) -> Result<Vec<Vec<usize>>> {
 /// Always, in the stub build.
 pub fn sewn_seam_changing_chamfer_side(_sewn: &Body, _seams: &[Vec<Vec3>], _first: impl Into<FirstFace>) -> Result<Option<usize>> {
     refused("chamfer sides")
+}
+
+/// Loft edge section.
+///
+/// # Errors
+/// Returns the kernel refusal for unsupported inputs or an unavailable backend.
+pub fn loft_edge_section(_body: &Body, _picks: &[Vec3]) -> Result<SpaceLoftSection> {
+    refused("loft edge section")
+}
+
+/// Loft sheet merge tangent.
+///
+/// # Errors
+/// Returns the kernel refusal for unsupported inputs or an unavailable backend.
+pub fn loft_sheet_merge_tangent(_sections: &[(Plane, Vec<Seg2>)], _joins: &[Vec<bool>], _faced: bool, _shape: &LoftShape) -> Result<Body> {
+    refused("loft sheet merge tangent")
+}
+
+/// Adapt boundary guide.
+///
+/// # Errors
+/// Returns the kernel refusal for unsupported inputs or an unavailable backend.
+pub fn adapt_boundary_guide(_path: &PointPath, _sections: &[BoundaryCurve]) -> Result<PointPath> {
+    refused("adapt boundary guide")
+}
+
+/// Align boundary guide.
+///
+/// # Errors
+/// Returns the kernel refusal for unsupported inputs or an unavailable backend.
+pub fn align_boundary_guide(_path: &PointPath, _sections: &[BoundaryCurve], _selected: [bool; 2]) -> Result<PointPath> {
+    refused("align boundary guide")
 }
 
 /// `f` as it is: the stub refuses every round before any size is named.

@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.weld.notice.angle_under_editions": "EN 1993-1-8:2005 counts a fillet weld at such an angle as a partial penetration butt weld. EN 1993-1-8:2024 no longer does: the weld's strength may be found by testing."
+  },
+  "ar": {
+    "ui.weld.notice.angle_under_editions": "يعدّ EN 1993-1-8:2005 لحام الزاوية عند زاوية كهذه لحامًا تناكبيًا باختراق جزئي. أما EN 1993-1-8:2024 فلم يعد يعدّه كذلك: يمكن تحديد مقاومة اللحام بالاختبار."
+  },
+  "he": {
+    "ui.weld.notice.angle_under_editions": "EN 1993-1-8:2005 מחשיב ריתוך פינה בזווית כזאת כריתוך השקה בחדירה חלקית. EN 1993-1-8:2024 כבר אינו מחשיב אותו כך: אפשר לקבוע את חוזק הריתוך בבדיקה."
+  },
+  "ja": {
+    "ui.weld.notice.angle_under_editions": "EN 1993-1-8:2005 では、このような角度のすみ肉溶接は部分溶込みの突合せ溶接とみなされます。EN 1993-1-8:2024 ではそうみなされず、溶接の強度は試験で求めることができます。"
+  },
+  "vi": {
+    "ui.weld.notice.angle_under_editions": "EN 1993-1-8:2005 coi mối hàn góc ở góc như vậy là mối hàn giáp mối ngấu một phần. EN 1993-1-8:2024 không còn coi như vậy: độ bền của mối hàn có thể được xác định bằng thử nghiệm."
+  },
+  "zh": {
+    "ui.weld.notice.angle_under_editions": "EN 1993-1-8:2005 将此类角度的角焊缝视为部分熔透的对接焊缝。EN 1993-1-8:2024 不再如此：焊缝的强度可通过试验确定。"
+  },
+  "de": {
+    "ui.weld.notice.angle_under_editions": "EN 1993-1-8:2005 zählt eine Kehlnaht in einem solchen Winkel als Stumpfnaht mit teilweisem Einbrand. EN 1993-1-8:2024 tut das nicht mehr: Die Festigkeit der Naht darf durch Versuche ermittelt werden."
+  },
+  "ko": {
+    "ui.weld.notice.angle_under_editions": "EN 1993-1-8:2005는 이러한 각도의 필렛 용접을 부분 용입 맞대기 용접으로 봅니다. EN 1993-1-8:2024는 더 이상 그렇게 보지 않으며, 용접의 강도는 시험으로 구할 수 있습니다."
+  }
+}

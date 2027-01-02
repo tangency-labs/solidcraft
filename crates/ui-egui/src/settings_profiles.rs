@@ -3,7 +3,8 @@
 //! Navigation and Sketch preference keys and the language, keyboard shortcuts, toolbar (with its
 //! quick-access bar), S box favourites, imported theme it uses, and the custom view navigator's
 //! texture, arrows and Home, and its body (when one is chosen; a profile without one leaves the
-//! current body alone). Page moves preserve that stored key set; device-specific 3D mouse keys,
+//! current body alone), and the personal weld presets, which a profile adds to the person's own.
+//! Page moves preserve that stored key set; device-specific 3D mouse keys,
 //! graphics, recent files and Assistant settings stay out.
 //! An enabled panel runtime contributes the selected layout workspace and every
 //! workspace's current arrangement, without its named library or native window geometry.
@@ -174,6 +175,7 @@ const PROFILE_KEYS: &[&str] = &[
     "viewport_status_details",
     "viewport_status_summary",
     "viewport_theme",
+    "weld_presets",
     "wheel_zoom_speed",
     "zoom_reverse",
     "zoom_stop_at_model",
@@ -487,6 +489,14 @@ fn apply(app: &mut SolveApp, doc: &Value) -> Vec<String> {
                 Ok(options) => {
                     app.preferences.theme_options = options;
                 }
+                Err(_) => skipped.push(key.clone()),
+            }
+            continue;
+        }
+        if key == "weld_presets" {
+            // The person's own library: a profile saved before their last presets must not take them away.
+            match serde_json::from_value(value.clone()) {
+                Ok(presets) => app.preferences.weld_presets.take_in(presets),
                 Err(_) => skipped.push(key.clone()),
             }
             continue;

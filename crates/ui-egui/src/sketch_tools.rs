@@ -108,6 +108,9 @@ thread_local! {
     /// They stand for no constraint, so they stay apart from `GLYPHS`, whose ids a click or a
     /// box selection picks as constraints.
     static FIXED_GLYPHS: RefCell<Vec<(String, Pos2)>> = const { RefCell::new(Vec::new()) };
+    /// `GLYPHS` and `FIXED_GLYPHS` of the other views ([`crate::per_view`]).
+    static GLYPHS_KEPT: RefCell<crate::per_view::Kept<(String, Pos2)>> = const { RefCell::new(crate::per_view::Kept::new()) };
+    static FIXED_GLYPHS_KEPT: RefCell<crate::per_view::Kept<(String, Pos2)>> = const { RefCell::new(crate::per_view::Kept::new()) };
     static GLYPH_PX: Cell<f32> = const { Cell::new(GLYPH) };
     /// The glyph centres (constraint and fixed) each view drew last, by window and canvas: a
     /// second Model window draws its own, at its own camera, and Automatic placement in one view
@@ -1752,6 +1755,12 @@ pub(crate) fn glyph_rects(glyph: f32) -> Vec<egui::Rect> {
     rects
 }
 
+/// The glyphs are those view `to` drew ([`crate::per_view`]).
+pub(crate) fn turn_view(from: crate::per_view::View, to: crate::per_view::View) {
+    crate::per_view::turn(&GLYPHS, &GLYPHS_KEPT, from, to);
+    crate::per_view::turn(&FIXED_GLYPHS, &FIXED_GLYPHS_KEPT, from, to);
+}
+
 /// A view the glyphs were drawn in: its window and canvas.
 pub(crate) type GlyphView = (egui::ViewportId, egui::Rect);
 
@@ -2040,7 +2049,7 @@ pub fn hint(id: &str) -> Option<String> {
             "sketch.slot.arc_center" => tr!("sketch.hint.slot.arc_center"),
             "sketch.spline.fit_point" => tr!("sketch.hint.spline.fit_point"),
             "sketch.spline.control_point" | "sketch.spline.control_point_5" => tr!("sketch.hint.spline.control_point"),
-            "sketch.text" => tr!("sketch.hint.text"),
+            "sketch.text" => tr!("sketch.hint.text_or_box"),
             "sketch.edit_text" => tr!("sketch.hint.edit_text"),
             "sketch.blend_curve" => tr!("sketch.hint.blend_curve"),
             "sketch.constraint.curvature" => tr!("sketch.hint.constraint.curvature"),
@@ -2886,6 +2895,14 @@ fn run_points(app: &mut SolveApp, t: &Tool) -> bool {
         _ => return false,
     };
     crate::tools::draw(app, t, params).is_ok()
+}
+
+/// The Text tool's drag from `from` was let go at the tool's hover: the text goes in the box
+/// between them. False: that is no box (see [`crate::sketch_text::place_box`]).
+pub(crate) fn end_text_box(app: &mut SolveApp, from: Vec2) -> bool {
+    let to = app.tool.as_ref().filter(|t| t.cmd == "sketch.text").and_then(|t| t.hover.as_ref()).map(|h| h.0);
+    let height = round_nice(app.cam.half_height() * 0.1);
+    to.is_some_and(|to| crate::sketch_text::place_box(app, from, to, height))
 }
 
 /// Drops the picks of a curve-picking tool that no longer name a curve or point of the active

@@ -150,6 +150,15 @@ thread_local! {
     /// The area round the section, the arrows and the arc whose presses the hot points took last
     /// frame (screen), for [`contains_pointer`].
     static OWNED: RefCell<Vec<egui::Rect>> = const { RefCell::new(Vec::new()) };
+    /// `DRAWN` and `OWNED` of the other views ([`crate::per_view`]).
+    static DRAWN_KEPT: RefCell<crate::per_view::Kept<Pos2>> = const { RefCell::new(crate::per_view::Kept::new()) };
+    static OWNED_KEPT: RefCell<crate::per_view::Kept<egui::Rect>> = const { RefCell::new(crate::per_view::Kept::new()) };
+}
+
+/// The handles and their area are those view `to` drew ([`crate::per_view`]).
+pub(super) fn turn_view(from: crate::per_view::View, to: crate::per_view::View) {
+    crate::per_view::turn(&DRAWN, &DRAWN_KEPT, from, to);
+    crate::per_view::turn(&OWNED, &OWNED_KEPT, from, to);
 }
 
 /// Is `p` on a handle of the open Frame Member dialog's section, or in the area round the section,
@@ -588,7 +597,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
     }
     let owned: Vec<egui::Rect> = owned.into_iter().map(|r| r.expand(OWN_MARGIN)).filter(|r| r.is_finite()).collect();
     for (k, r) in owned.iter().enumerate() {
-        ui.interact(*r, egui::Id::unique(("sc_frame_anchor_owned", k)), egui::Sense::click_and_drag());
+        motion::over_views(ui, *r, egui::Id::unique(("sc_frame_anchor_owned", k)), egui::Sense::click_and_drag());
     }
     OWNED.with(|o| *o.borrow_mut() = owned);
     let mut dot_hits: Vec<Option<egui::Response>> = vec![None; dots.len()];
@@ -599,7 +608,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
         match target {
             Target::Dot(i) => {
                 let Some((dot, _)) = dots.get(i) else { continue };
-                let r = ui.interact(press_area(at), egui::Id::unique(("sc_frame_anchor_dot", dot.name)), egui::Sense::click());
+                let r = motion::over_views(ui, press_area(at), egui::Id::unique(("sc_frame_anchor_dot", dot.name)), egui::Sense::click());
                 if r.clicked() {
                     let index = dot.index;
                     with_dialog(app, |_, d| set_anchor(d, index));

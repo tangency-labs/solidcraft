@@ -299,6 +299,9 @@ impl Entry {
     /// and how to install it again. `None` when nothing was seen wrong.
     pub fn problem_hint(&self) -> Option<String> {
         let problem = self.problem.as_deref()?;
+        if self.install.is_empty() {
+            return Some(problem.to_string());
+        }
         let program = self.argv.first().map(String::as_str).unwrap_or_default();
         Some(tr!("ui.agent_chat_reinstall", agent = &self.name, program = program, error = problem, install = self.install))
     }

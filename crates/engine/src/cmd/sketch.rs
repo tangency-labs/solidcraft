@@ -1654,13 +1654,25 @@ fn point_number_in(
             Ok((x, None))
         }
         Value::String(e) if !e.trim().is_empty() && e.len() <= 4096 => {
+            // A coordinate typed as `x = 5 mm` defines the parameter `x` (#4071), which can't read a
+            // point's coordinate. A drawing sheet defines no parameters of the design.
+            let defines = solidcraft_doc::expr::definition(e.trim());
+            if defines.is_some() && paper {
+                return Err(bad(cmd, format!("{key}: a sheet sketch cannot define source parameters; give the coordinate alone")));
+            }
+            if let Some((name, rhs)) = defines
+                && !solidcraft_doc::expr::point_members(rhs).is_empty()
+            {
+                return Err(bad(cmd, format!("{key}: a parameter cannot read a point's coordinate; give `{rhs}` without `{name} =`")));
+            }
             let e = if paper { e.trim().to_string() } else { doc.with_design_unit(e.trim(), Kind::Length) };
             match crate::cmd::features::typed(&e).and_then(|()| doc.eval_point_expr(sk, &e)) {
                 Ok(x) => {
                     let x = crate::params::finite(x).ok_or_else(|| bad(cmd, must))?;
-                    // The expression is kept when it names a parameter or a point, so the point
-                    // follows them.
-                    let follows = !solidcraft_doc::expr::references(&e).is_empty() || !solidcraft_doc::expr::point_members(&e).is_empty();
+                    // The expression is kept when it names a parameter or a point, or defines a
+                    // parameter, so the point follows them.
+                    let follows =
+                        defines.is_some() || !solidcraft_doc::expr::references(&e).is_empty() || !solidcraft_doc::expr::point_members(&e).is_empty();
                     Ok((x, follows.then_some(e)))
                 }
                 // Say what is wrong with it (an unknown parameter, a length where an angle goes).
@@ -2012,7 +2024,7 @@ fn new_sketch(s: &mut Session, p: &Value) -> Result<CreateResult> {
 
 /// The rest of `sketch.create` once the active component is settled: `flip`, the sketch, the reply's `frame`.
 fn create_sketch_on(s: &mut Session, p: &Value, mut plane: PlaneRef, frame: Option<&str>, cmd: &str) -> Result<CreateResult> {
-    if let Some(about_y) = flip_param(s, p, &plane, cmd)? {
+    if let Some(about_y) = flip_param(s, &s.model.state(), p, &plane, cmd)? {
         plane = PlaneRef::Flipped { base: Box::new(plane), about_y };
     }
     let mut out = sketch_on_plane(s, p, plane, None)?;
@@ -2020,26 +2032,26 @@ fn create_sketch_on(s: &mut Session, p: &Value, mut plane: PlaneRef, frame: Opti
     Ok(out)
 }
 
-/// Evaluate the local attachment in the same placement on create and redefine.
-pub(super) fn resolve_attached_frame(s: &Session, plane: &PlaneRef) -> Result<cad_values::Plane> {
-    let model = s.model.state();
+/// Evaluate the local attachment on the model `st` in the same placement on create and redefine.
+pub(super) fn resolve_attached_frame(s: &Session, st: &solidcraft_doc::ModelState, plane: &PlaneRef) -> Result<cad_values::Plane> {
     let doc = s.design_document();
     let frame = s.active_component_frame();
-    let mut state = solidcraft_doc::state_in_frame_at(&doc, &model, s.active_component, frame)?;
+    let mut state = solidcraft_doc::state_in_frame_at(&doc, st, s.active_component, frame)?;
     plane.frame_attachment(&doc, &mut state, s.active_component, &frame)?;
     Ok(doc.resolve_plane_in(&s.doc.evaluation_values(), plane, 0, s.active_component, Some(&state))?)
 }
 
 /// `flip` of `sketch.create`: `None` keeps the plane's own side, otherwise the axis to turn
 /// about (`true`: about y when the plane's y axis points upward, so it stays up, else about x).
-pub(super) fn flip_param(s: &Session, p: &Value, plane: &PlaneRef, cmd: &str) -> Result<Option<bool>> {
+/// The plane is found on the model `st`.
+pub(super) fn flip_param(s: &Session, st: &solidcraft_doc::ModelState, p: &Value, plane: &PlaneRef, cmd: &str) -> Result<Option<bool>> {
     let about_y = match p.get("flip") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => return Ok(None),
         Some(Value::String(a)) if a.eq_ignore_ascii_case("x") => false,
         Some(Value::String(a)) if a.eq_ignore_ascii_case("y") => true,
         Some(Value::Bool(true)) => {
             let vals = s.doc.evaluation_values();
-            let resolved = s.doc.resolve_plane_in(&vals, plane, 0, s.active_component, Some(&s.model.state()))?;
+            let resolved = s.doc.resolve_plane_in(&vals, plane, 0, s.active_component, Some(st))?;
             resolved.y.z > 1e-9
         }
         Some(_) => return Err(bad(cmd, "`flip` must be true, false, \"x\" or \"y\"")),
@@ -2100,7 +2112,7 @@ pub(super) fn sketch_on_plane_with_translation(
         && let FeatureKind::Sketch { plane, .. } = &mut kind
     {
         super::construct::attach(s, p, "sketch.create", plane)?;
-        resolve_attached_frame(s, plane)?;
+        resolve_attached_frame(s, &s.model.state(), plane)?;
     }
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     s.active_sketch = Some(id);
@@ -2214,7 +2226,11 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         let worked = continuing.map_or_else(|| super::working_features(s), |entry| (*entry.working_features).clone());
         let warned = continuing.map_or_else(|| Some(std::sync::Arc::new(WarnedFeature::before(&s.model.results))), |entry| entry.warned.clone());
         let model = continuing.map_or_else(|| restore_marker.map(|_| s.model.state()), |entry| entry.model.clone());
-        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, edit_redo_len: Some(s.redo.len()), warned, model, ..entry_point(s, worked) });
+        let mut entry = SketchEntry { sketch: id, restore_marker, edit_redo_len: Some(s.redo.len()), warned, model, ..entry_point(s, worked) };
+        if let Some(first) = continuing {
+            entry.name_marks = first.name_marks.clone();
+        }
+        s.sketch_entry = Some(entry);
         if restore_marker.is_some()
             && let Some(index) = s.doc.feature_index(id)
         {
@@ -2247,6 +2263,7 @@ fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -
         sketch: 0,
         doc: s.doc.clone(),
         working_features: std::sync::Arc::new(working_features),
+        name_marks: std::sync::Arc::new(s.name_marks()),
         warned: None,
         undo_len: s.undo.len(),
         undo_top: s.undo.last().map(|snap| snap.doc.clone()),
@@ -2311,12 +2328,20 @@ fn cancel_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // After a cancel or an undo the design's id counter is behind the ids given out, and
         // Create Sketch raises it before the entry is taken: that step then holds the entry's
-        // design with the older counter (#30199).
+        // design with the older counter (#30199). In an older design Create Sketch also marks the
+        // features whose bodies are named by pick or by face from then on (#42077, #46046).
         let entry_state = |doc: &std::sync::Arc<solidcraft_doc::Document>| {
             std::sync::Arc::ptr_eq(doc, &entry.doc)
-                || (doc.next_id < entry.doc.next_id && {
+                || (doc.next_id <= entry.doc.next_id && {
                     let mut raised = (**doc).clone();
                     raised.next_id = entry.doc.next_id;
+                    for f in &mut raised.features {
+                        let Some(marked) = entry.doc.feature(f.id) else { continue };
+                        f.names_by_pick |= marked.names_by_pick;
+                        if f.pieces_by_face.is_empty() {
+                            f.pieces_by_face.clone_from(&marked.pieces_by_face);
+                        }
+                    }
                     raised == *entry.doc
                 })
         };
@@ -2534,6 +2559,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             id: crate::StepId::next(),
             label: "Edit Sketch".into(),
             steps: folded_steps,
+            plugin_owner: None,
             doc: Arc::new(before),
             active_sketch: None,
             sketching_view: None,
@@ -3363,22 +3389,40 @@ pub(super) fn radius_arg(p: &Value, cmd: &str) -> Result<f64> {
 /// the design's parameters, which is then a driving dimension on the circle (the parameter
 /// `dN` holds the expression) so that the circle follows it. A bare number reads in the design's
 /// unit, and an expression naming no parameter is just the number it comes to. Returns the
-/// radius, and the expression with whether it is a diameter. `radius` wins over `diameter`.
+/// radius, and the expression with whether it is a diameter. `radius` wins over `diameter`, unless
+/// only the diameter follows or defines a parameter. A `diameter` that defines one (`d = 10 mm`) is
+/// never dropped: where the radius is to be used it is refused.
 fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String, bool)>)> {
     let radius_given = p.get("radius").is_some_and(|v| !v.is_null());
     let key = if radius_given { "radius" } else { "diameter" };
+    let defined = if radius_given { p.get("diameter").and_then(Value::as_str).and_then(solidcraft_doc::expr::definition) } else { None };
+    let dropped = |name: &str| {
+        bad(
+            cmd,
+            format!("give `radius` or `diameter`, not both: the shape can keep only one of them, and `{name}` in the `diameter` would not be made"),
+        )
+    };
     if !p.get(key).is_some_and(Value::is_string) {
+        if let Some((name, _)) = defined {
+            return Err(dropped(name));
+        }
         return Ok((radius_arg(p, cmd)?, None));
     }
     let (v, e) = length_expr(s, p, key, cmd)?;
     let r = if key == "diameter" { v / 2.0 } else { v };
-    // A `diameter` typed as an expression beside a `radius` typed as one is dropped: both read in
-    // the design's unit, so they must say the same size. (A number beside an expression has no
+    let mut size = e.map(|e| (e, key == "diameter"));
+    // A `diameter` typed as an expression beside a `radius` typed as one: both read in the
+    // design's unit, so they must say the same size. (A number beside an expression has no
     // common unit to compare in here.)
     if radius_given && p.get("diameter").is_some_and(Value::is_string) {
-        let d = length_expr(s, p, "diameter", cmd)?.0;
+        let (d, by_diameter) = length_expr(s, p, "diameter", cmd)?;
         if !radius_and_diameter_agree(r, d) {
             return Err(radius_and_diameter_differ(cmd, r, d));
+        }
+        match (&size, defined) {
+            (Some(_), Some((name, _))) => return Err(dropped(name)),
+            (None, _) => size = by_diameter.map(|e| (e, true)),
+            (Some(_), None) => {}
         }
     }
     if r >= 1e8 {
@@ -3387,7 +3431,7 @@ fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String
     if r.is_nan() || r <= 1e-9 {
         return Err(bad(cmd, "radius must be positive"));
     }
-    Ok((r, e.map(|e| (e, key == "diameter"))))
+    Ok((r, size))
 }
 
 /// What `e` comes to as the sketch reads it when the design is rebuilt: a bare number beside a
@@ -4249,7 +4293,7 @@ fn constrain(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&mut Sketch) 
             return Err(bad(cmd, PROJECTED_ONLY));
         }
         let rep = solve(&mut sk.clone());
-        before = Some(rep.dof);
+        before = Some(rep.clone());
         let order = entity_order(sk, p);
         let id = add_c(sk, k)?;
         residual = residual_of(sk, &id);
@@ -4387,6 +4431,12 @@ fn apply_in_order_with_size(
     new: &[String],
     keep_size_first: bool,
 ) -> Result<()> {
+    // An offset's curve that only this constraint asks to move goes with its source (#45177).
+    let mut freed = (!sk.offsets.is_empty()).then(|| rep.clone());
+    if let Some(report) = &mut freed {
+        sk.free_offsets_for(new, report)?;
+    }
+    let rep = freed.as_ref().unwrap_or(rep);
     let second_locked = ent_locked(sk, rep, second);
     // (held geometry, temporary size constraints) to try in turn.
     let mut tries: Vec<(Hold, Vec<ConstraintKind>)> = Vec::new();
@@ -4927,7 +4977,13 @@ fn direction_conflicts(sk: &Sketch, new: &[String]) -> Vec<String> {
 
 /// Degrees of freedom of a sketch as it is.
 pub(super) fn dof_now(sk: &Sketch) -> usize {
-    solve_with(&mut sk.clone(), &Hold::default(), None, Analysis::Freedom, None).dof
+    freedom_now(sk).dof
+}
+
+/// The solve report of a sketch as it is, with its freedoms counted: what [`redundancy`] compares
+/// an edit with.
+pub(super) fn freedom_now(sk: &Sketch) -> SolveReport {
+    solve_with(&mut sk.clone(), &Hold::default(), None, Analysis::Freedom, None)
 }
 
 /// A constraint just added that removes no degree of freedom (`before` → the edit's `info`) is
@@ -4940,7 +4996,7 @@ pub(super) fn redundancy(
     s: &Session,
     p: &Value,
     cmd: &str,
-    before: Option<usize>,
+    before: Option<SolveReport>,
     info: &Value,
     residual: Option<f64>,
     cid: &str,
@@ -4948,7 +5004,7 @@ pub(super) fn redundancy(
     // The planar sketch's freedoms, as `before` counts them (not its 3D curves', #10608).
     let after = info.get("planar_dof").or_else(|| info.get("dof")).and_then(Value::as_u64).map(|d| d as usize);
     let (Some(b), Some(a)) = (before, after) else { return Ok(None) };
-    if a < b || dof_without(s, p, cmd, cid).is_some_and(|b| a < b) {
+    if a < b.dof || dof_without(s, p, cmd, cid).is_some_and(|b| a < b) || firms_a_touch(s, p, cmd, &b) {
         return Ok(None);
     }
     if !residual.is_some_and(|r| r <= solidcraft_sketch::CONSISTENT) {
@@ -4964,6 +5020,20 @@ fn dof_without(s: &Session, p: &Value, cmd: &str, cid: &str) -> Option<usize> {
     let mut sk = sketch_store::read_for_command(s, p, cmd).ok().filter(|sk| sk.offsets.iter().any(|o| o.free_ends))?;
     sk.constraints.retain(|c| c.id != cid);
     Some(dof_now(&sk))
+}
+
+/// Whether the target sketch now holds firmly what it held only by a touch `before` the edit: the
+/// tangent at a line's end that just touches a circle takes away no degree of freedom, but without
+/// it the end drifts along the circle when a size changes (#43692). A constraint that was there
+/// already changes nothing.
+fn firms_a_touch(s: &Session, p: &Value, cmd: &str, before: &SolveReport) -> bool {
+    if before.touching == 0 {
+        return false;
+    }
+    sketch_store::read_for_command(s, p, cmd).is_ok_and(|sk| {
+        let now = freedom_now(&sk);
+        now.ok() && now.unheld() < before.unheld()
+    })
 }
 
 /// The constraints that already determine constraint `cid` of the target sketch, as
@@ -5288,12 +5358,12 @@ fn c_coincident(s: &mut Session, p: &Value) -> Result<Value> {
     };
 
     enum Outcome {
-        Added(String, Option<usize>, Option<f64>),
+        Added(String, Option<f64>),
         Existing(String),
         Merged(String),
     }
 
-    let mut before_dof = None;
+    let mut before_edit = None;
     let mut residual = None;
     let (outcome, info) = edit(s, p, cmd, true, |sk, _| {
         let k = pick(sk)?;
@@ -5323,7 +5393,7 @@ fn c_coincident(s: &mut Session, p: &Value) -> Result<Value> {
             return Ok(Outcome::Existing(existing.id.clone()));
         }
         let rep = solve(&mut sk.clone());
-        before_dof = Some(rep.dof);
+        before_edit = Some(rep.clone());
         let order = entity_order(sk, p);
         let used_by_curve = |sk: &Sketch, idx: usize| sk.curves.iter().any(|c| c.kind.uses(idx));
         let merge_pair = match k {
@@ -5343,13 +5413,13 @@ fn c_coincident(s: &mut Session, p: &Value) -> Result<Value> {
             // Solve once with the temporary constraint so `survive` sits at the solved position,
             // but keep an explicit Coincident constraint when it is redundant so callers see `redundant: true`.
             let after_rep = solve(sk);
-            let is_redundant = holds && before_dof == Some(after_rep.dof);
+            let is_redundant = holds && rep.dof == after_rep.dof;
             if !is_redundant && let Some(surviving) = merge_points(sk, survive, remove) {
                 let point_id = sk.points.get(surviving).map(|pt| pt.id.clone()).unwrap_or_default();
                 return Ok(Outcome::Merged(point_id));
             }
         }
-        Ok(Outcome::Added(id, before_dof, residual))
+        Ok(Outcome::Added(id, residual))
     })?;
 
     match outcome {
@@ -5359,8 +5429,8 @@ fn c_coincident(s: &mut Session, p: &Value) -> Result<Value> {
         Outcome::Existing(constraint) => {
             reply(cmd, CoincidentResult { made: CoincidentMade::Existing { constraint, existing: true, sketch: info }, param_warnings: Vec::new() })
         }
-        Outcome::Added(id, before, res) => {
-            let by = redundancy(s, p, cmd, before, &info, res, &id)?;
+        Outcome::Added(id, res) => {
+            let by = redundancy(s, p, cmd, before_edit, &info, res, &id)?;
             let made = constrained(p, cmd, id, info, by)?;
             reply(cmd, CoincidentResult { made: CoincidentMade::Added(made), param_warnings: Vec::new() })
         }
@@ -5437,6 +5507,9 @@ fn two_curves_or_axes(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<(usize, u
     Ok((line_or_axis_ref(sk, p.get("a"), cmd, "a")?, line_or_axis_ref(sk, p.get("b"), cmd, "b")?))
 }
 
+/// Tangent's refusal of two straight lines (#39496); the window shows it in its own language.
+pub const TANGENT_TWO_LINES: &str = "Tangent needs at least one circle, arc or other curve. For a circle that touches both lines use 2-Tangent Circle, for a rounded corner use Fillet.";
+
 fn c_tangent(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.tangent";
     if let Some(made) = super::sketch_3d::relation_3d(s, p, cmd)? {
@@ -5448,7 +5521,12 @@ fn c_tangent(s: &mut Session, p: &Value) -> Result<Value> {
         return tangent_at_end(s, p, cmd);
     }
     let made = constrain(s, p, cmd, |sk| {
-        two_curves_or_axes(sk, p, cmd).and_then(|ab| two_different(cmd, ab)).map(|(a, b)| ConstraintKind::Tangent { a, b })
+        let (a, b) = two_different(cmd, two_curves_or_axes(sk, p, cmd)?)?;
+        let is_line = |i: usize| matches!(sk.curves.get(i).map(|c| &c.kind), Some(CurveKind::Line { .. }));
+        if is_line(a) && is_line(b) {
+            return Err(bad(cmd, TANGENT_TWO_LINES));
+        }
+        Ok(ConstraintKind::Tangent { a, b })
     })?;
     reply(cmd, TangentResult { made: TangentMade::Curves(made), param_warnings: Vec::new() })
 }
@@ -5510,7 +5588,7 @@ fn tangent_at_end(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     let mut residual = None;
     let (out, info) = edit(s, p, cmd, true, |sk, _| {
         let rep = solve(&mut sk.clone());
-        before = Some(rep.dof);
+        before = Some(rep.clone());
         let (pa, pb) = (tangent_end(sk, p, "a"), tangent_end(sk, p, "b"));
         let ca = if pa.is_none() { Some(line_or_axis_ref(sk, p.get("a"), cmd, "a")?) } else { None };
         let cb = if pb.is_none() { Some(line_or_axis_ref(sk, p.get("b"), cmd, "b")?) } else { None };
@@ -5943,9 +6021,18 @@ fn c_symmetry(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(reply) = super::sketch_3d::symmetry_3d(s, p, cmd)? {
         return Ok(reply);
     }
+    let about_origin_axis = p.get("line").is_some_and(|line| line.get("axis").is_some());
     let p = &super::sketch_project::project_operands(s, p, cmd, &["a", "b", "line", "point"])?;
     let mut mirrored_lines_instead = false;
     let (ids, info) = edit(s, p, cmd, true, |sk, _| {
+        // The line an origin axis comes in as is reference geometry: it stays out of profiles, as
+        // the lines for the sketch's own axes and for Mirror's axis do (#45719).
+        if about_origin_axis
+            && let Some(line) = p.get("line").and_then(Value::as_str).and_then(|id| sk.curve_index(id))
+            && let Some(curve) = sk.curves.get_mut(line)
+        {
+            curve.construction = true;
+        }
         let center = symmetry_center(sk, p, cmd)?;
         if matches!(mode, SymmetryMode::Lines) {
             if center.is_some() {
@@ -6508,7 +6595,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     let start = s.doc.clone();
     let live_driven = (!s.model.results.is_empty()).then(|| s.model.state().driven_params());
     let ((param, kind_name, current), info) = edit(s, p, cmd, true, |sk, doc| {
-        before = Some(dof_now(sk));
+        before = Some(freedom_now(sk));
         let ents: Vec<String> = ents
             .iter()
             .map(|r| -> Result<String> {

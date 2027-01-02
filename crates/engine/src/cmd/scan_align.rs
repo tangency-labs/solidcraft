@@ -85,12 +85,12 @@ fn parse_origin(v: &Value, cmd: &str) -> Result<[f64; 3]> {
     solidcraft_doc::kernel::datum::centroid(&pts).map(to_arr).map_err(|e| bad(cmd, format!("`origin.points`: {e}")))
 }
 
-enum ResolvedPlane {
+pub(super) enum ResolvedPlane {
     Points(Vec<[f64; 3]>),
     Explicit { origin: [f64; 3], normal: [f64; 3] },
 }
 
-fn resolve_plane(s: &Session, v: &Value, cmd: &str) -> Result<ResolvedPlane> {
+pub(super) fn resolve_plane(s: &Session, v: &Value, cmd: &str) -> Result<ResolvedPlane> {
     if let Some(obj) = v.as_object() {
         if let Some(pts_val) = obj.get("points") {
             let arr = pts_val.as_array().ok_or_else(|| bad(cmd, "`plane.points` must be an array of at least 3 [x, y, z] points"))?;
@@ -140,7 +140,7 @@ fn resolve_plane(s: &Session, v: &Value, cmd: &str) -> Result<ResolvedPlane> {
     Ok(ResolvedPlane::Explicit { origin: to_arr(pl.origin), normal: to_arr(pl.normal()) })
 }
 
-fn resolve_direction(s: &Session, v: &Value, cmd: &str) -> Result<DirectionInput> {
+pub(super) fn resolve_direction(s: &Session, v: &Value, cmd: &str) -> Result<DirectionInput> {
     if let Some(name) = v.as_str() {
         let trimmed = name.trim();
         let axis = match trimmed.to_ascii_uppercase().as_str() {
