@@ -1,0 +1,1 @@
+make: a weld groove section on a degenerate cusped near-line spline edge reads as a line (#35509)

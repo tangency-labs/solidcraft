@@ -558,4 +558,332 @@ mod tests {
         assert_eq!(project_edges(&body, &Plane::XY, &[0], 1e-6), vec![None]);
         assert!(!has_parallel_projection(&body, &Plane::XY, 0, 1e-6));
     }
+
+    fn rational_edge_body(pts: [[f64; 3]; 3], w: [f64; 3], knots: Vec<f64>) -> Brep {
+        let homogeneous = pts
+            .iter()
+            .zip(w)
+            .map(|([x, y, z], wi)| [x * wi, y * wi, z * wi, wi])
+            .collect();
+        let interval = [knots[2], knots[3]];
+        Brep {
+            version: 1,
+            tolerance: 1e-6,
+            regions: Vec::new(),
+            shells: Vec::new(),
+            faces: Vec::new(),
+            edges: vec![Edge {
+                curve: Curve::RationalSpline { knots, homogeneous },
+                nurbs: None,
+                interval,
+                vertices: [0, 1],
+                tolerance: 1e-5,
+                uses: Vec::new(),
+            }],
+            vertices: vec![
+                Vertex {
+                    point: pts[0],
+                    tolerance: 1e-6,
+                },
+                Vertex {
+                    point: pts[2],
+                    tolerance: 1e-6,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn degenerate_cusped_near_line_nurbs_projects_as_a_line() {
+        use crate::conic_projection::Projection;
+
+        // Exact rational quadratic from #35509: P1 is 4.6e-7 mm from P0 and 1.435e-7 mm off
+        // the 1.262 mm chord P0->P2, creating a 5.3e-13 mm start cusp refused by Test #13/#14.
+        let p0_2d = [-22.205_897_827, 15.205_902_678];
+        let p1_2d = [-22.205_897_748, 15.205_902_226];
+        let p2_2d = [-21.610_643_950, 14.092_901_961];
+        let w = [1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0];
+        let knots = vec![4.0, 4.0, 4.0, 5.0, 5.0, 5.0];
+
+        // 1. Non-parallel 3D edge whose XY projection is the #35509 degenerate quadratic.
+        let tilted = rational_edge_body(
+            [
+                [p0_2d[0], p0_2d[1], 0.0],
+                [p1_2d[0], p1_2d[1], 0.5],
+                [p2_2d[0], p2_2d[1], 1.0],
+            ],
+            w,
+            knots.clone(),
+        );
+        let projected = projected_edge(&tilted, &Plane::XY, 0, 1e-5, 64, 1e6)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            projected,
+            vec![Projection::Line(
+                solidcore_record::Vec2::new(p0_2d[0], p0_2d[1]),
+                solidcore_record::Vec2::new(p2_2d[0], p2_2d[1]),
+            )],
+            "tilted degenerate #35509 edge must project as its straight line"
+        );
+
+        // 2. Coplanar edge with exact coincident start control point (P1 == P0).
+        let coincident = rational_edge_body(
+            [
+                [p0_2d[0], p0_2d[1], 0.0],
+                [p0_2d[0], p0_2d[1], 0.0],
+                [p2_2d[0], p2_2d[1], 0.0],
+            ],
+            w,
+            knots.clone(),
+        );
+        let projected = projected_edge(&coincident, &Plane::XY, 0, 1e-5, 64, 1e6)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            projected,
+            vec![Projection::Line(
+                solidcore_record::Vec2::new(p0_2d[0], p0_2d[1]),
+                solidcore_record::Vec2::new(p2_2d[0], p2_2d[1]),
+            )],
+            "coplanar edge with coincident P1 == P0 must project as a line"
+        );
+
+        // 3. Coplanar edge with a tiny 4.6e-7 mm backward hook at P0.
+        let hook_p1 = [2.0 * p0_2d[0] - p1_2d[0], 2.0 * p0_2d[1] - p1_2d[1], 0.0];
+        let hooked = rational_edge_body(
+            [
+                [p0_2d[0], p0_2d[1], 0.0],
+                hook_p1,
+                [p2_2d[0], p2_2d[1], 0.0],
+            ],
+            w,
+            knots,
+        );
+        let projected = projected_edge(&hooked, &Plane::XY, 0, 1e-5, 64, 1e6)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            projected,
+            vec![Projection::Line(
+                solidcore_record::Vec2::new(p0_2d[0], p0_2d[1]),
+                solidcore_record::Vec2::new(p2_2d[0], p2_2d[1]),
+            )],
+            "coplanar edge with micro-hook at P0 must project as a line"
+        );
+
+        // 4. Control: smooth near-straight non-parallel cubic (no cusp, ~7e-7 mm off chord)
+        // must stay a spline rather than flattening to a line.
+        let smooth_cubic = Brep {
+            version: 1,
+            tolerance: 1e-6,
+            regions: Vec::new(),
+            shells: Vec::new(),
+            faces: Vec::new(),
+            edges: vec![Edge {
+                curve: Curve::Spline {
+                    knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                    points: vec![
+                        [0.0, 0.0, 0.0],
+                        [0.3, 7e-7, 0.3],
+                        [0.6, 7e-7, 0.6],
+                        [0.9, 0.0, 0.9],
+                    ],
+                },
+                nurbs: None,
+                interval: [0.0, 1.0],
+                vertices: [0, 1],
+                tolerance: 1e-5,
+                uses: Vec::new(),
+            }],
+            vertices: vec![
+                Vertex {
+                    point: [0.0, 0.0, 0.0],
+                    tolerance: 1e-6,
+                },
+                Vertex {
+                    point: [0.9, 0.0, 0.9],
+                    tolerance: 1e-6,
+                },
+            ],
+        };
+        let smooth_proj = projected_edge(&smooth_cubic, &Plane::XY, 0, 1e-5, 64, 1e6)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(smooth_proj.as_slice(), [Projection::Spline { .. }]),
+            "smooth non-cusped cubic must stay a spline: {smooth_proj:?}"
+        );
+
+        // 5. Control: a retracing Z-foldback along the chord (t = 0 -> 0.8 -> 0.2 -> 1.0)
+        // must not silently flatten to a line.
+        let z_fold = Brep {
+            version: 1,
+            tolerance: 1e-6,
+            regions: Vec::new(),
+            shells: Vec::new(),
+            faces: Vec::new(),
+            edges: vec![Edge {
+                curve: Curve::Spline {
+                    knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                    points: vec![
+                        [0.0, 0.0, 0.0],
+                        [0.8, 1e-7, 0.3],
+                        [0.2, -1e-7, 0.6],
+                        [1.0, 0.0, 0.9],
+                    ],
+                },
+                nurbs: None,
+                interval: [0.0, 1.0],
+                vertices: [0, 1],
+                tolerance: 1e-5,
+                uses: Vec::new(),
+            }],
+            vertices: vec![
+                Vertex {
+                    point: [0.0, 0.0, 0.0],
+                    tolerance: 1e-6,
+                },
+                Vertex {
+                    point: [1.0, 0.0, 0.9],
+                    tolerance: 1e-6,
+                },
+            ],
+        };
+        let z_proj = projected_edge(&z_fold, &Plane::XY, 0, 1e-5, 64, 1e6)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(z_proj.as_slice(), [Projection::Spline { .. }]),
+            "retracing Z-foldback must not collapse to a line: {z_proj:?}"
+        );
+
+        // 6. End-to-end extrude: extruding the raw cusped #35509 spline fails Bad CurveCusp,
+        // whereas extruding a closed triangular profile using the projected edge builds a valid
+        // 90 mm solid passing full body validation.
+        let apex = [p0_2d[0] - 5.0, p2_2d[1], 0.0];
+        let raw_profile = vec![
+            crate::sweep::Curve::Nurbs {
+                degree: 2,
+                points: vec![
+                    [p0_2d[0], p0_2d[1], 0.0, w[0]],
+                    [p1_2d[0], p1_2d[1], 0.0, w[1]],
+                    [p2_2d[0], p2_2d[1], 0.0, w[2]],
+                ],
+                knots: vec![4.0, 4.0, 4.0, 5.0, 5.0, 5.0],
+            },
+            crate::sweep::Curve::Line {
+                start: [p2_2d[0], p2_2d[1], 0.0],
+                end: apex,
+            },
+            crate::sweep::Curve::Line {
+                start: apex,
+                end: [p0_2d[0], p0_2d[1], 0.0],
+            },
+        ];
+        let raw_solid = crate::sweep::extrude(
+            &raw_profile,
+            [0.0, 0.0, 1.0],
+            90.0,
+            0.0,
+            crate::sweep::DraftCorner::Round,
+            true,
+        )
+        .expect("raw profile builds before check");
+        let raw_check = raw_solid
+            .check(crate::check::CheckLevel::All)
+            .expect("check raw solid");
+        assert!(
+            !raw_check.is_valid() && raw_check.text.contains("Bad CurveCusp"),
+            "raw cusped #35509 spline must fail Bad CurveCusp: {}",
+            raw_check.text
+        );
+
+        let projected = projected_edge(&tilted, &Plane::XY, 0, 1e-5, 64, 1e6)
+            .unwrap()
+            .unwrap();
+        let [Projection::Line(a, b)] = projected.as_slice() else {
+            panic!("expected Line projection, got {projected:?}");
+        };
+        let fixed_profile = vec![
+            crate::sweep::Curve::Line {
+                start: [a.x, a.y, 0.0],
+                end: [b.x, b.y, 0.0],
+            },
+            crate::sweep::Curve::Line {
+                start: [b.x, b.y, 0.0],
+                end: apex,
+            },
+            crate::sweep::Curve::Line {
+                start: apex,
+                end: [a.x, a.y, 0.0],
+            },
+        ];
+        let fixed_solid = crate::sweep::extrude(
+            &fixed_profile,
+            [0.0, 0.0, 1.0],
+            90.0,
+            0.0,
+            crate::sweep::DraftCorner::Round,
+            true,
+        )
+        .expect("extrude with projected line");
+        let fixed_check = fixed_solid
+            .check(crate::check::CheckLevel::All)
+            .expect("check fixed solid");
+        assert!(
+            fixed_check.is_valid(),
+            "extruded solid must pass full check without Bad CurveCusp: {}",
+            fixed_check.text
+        );
+
+        // 7. Control: at large coordinates where rounding exceeds zone_tol_3d, straightness
+        // tolerance stays capped at min(tol, zone) and never widens to flatten a bent spline.
+        let far = 1.0e8_f64;
+        let far_plane = Plane {
+            origin: Vec3::new(far, 0.0, 0.0),
+            x: Vec3::X,
+            y: Vec3::Y,
+        };
+        let far_cubic = Brep {
+            version: 1,
+            tolerance: 1e-6,
+            regions: Vec::new(),
+            shells: Vec::new(),
+            faces: Vec::new(),
+            edges: vec![Edge {
+                curve: Curve::Spline {
+                    knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                    points: vec![
+                        [far, 0.0, 0.0],
+                        [far, 0.0, 0.5],
+                        [far + 0.5, 5e-5, 0.5],
+                        [far + 1.0, 0.0, 1.0],
+                    ],
+                },
+                nurbs: None,
+                interval: [0.0, 1.0],
+                vertices: [0, 1],
+                tolerance: 1e-3,
+                uses: Vec::new(),
+            }],
+            vertices: vec![
+                Vertex {
+                    point: [far, 0.0, 0.0],
+                    tolerance: 1e-6,
+                },
+                Vertex {
+                    point: [far + 1.0, 0.0, 1.0],
+                    tolerance: 1e-6,
+                },
+            ],
+        };
+        let far_proj = projected_edge(&far_cubic, &far_plane, 0, 1e-3, 64, 1e9)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(far_proj.as_slice(), [Projection::Spline { .. }]),
+            "large-coordinate bent spline must not widen past zone_tol_3d: {far_proj:?}"
+        );
+    }
 }
