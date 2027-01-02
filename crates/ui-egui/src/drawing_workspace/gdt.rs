@@ -14,12 +14,13 @@
 //! with the reason when the pick or the standard refuses it ([`choices`]).
 //!
 //! The model's own Datum Feature and Feature Control Frame tools (RFC 0025, `model_gdt`) show these
-//! same fields ([`fields`]) on a [`Draft`] of their own: one editor for both.
+//! same fields ([`fields`]) on a [`Draft`] of their own: one editor for both. Its lengths are typed
+//! and shown in the unit of the drawing or the design the frame goes on, and the commands take mm.
 
 use cad_geom::det::DetMath;
 use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
-use solidcraft_engine::doc::display_units::DecimalMarker;
+use solidcraft_engine::doc::display_units::{DecimalMarker, unit_scale};
 use solidcraft_engine::doc::drawing::dimension::{EdgePick, Reference, Status};
 use solidcraft_engine::doc::drawing::gdt::{Controls, axis_takes, choices};
 use solidcraft_engine::doc::ids;
@@ -35,6 +36,7 @@ use super::close_panel;
 use crate::{
     SolveApp,
     drawing_sheet_page::{Marks, OnScreen},
+    length_input,
     ui_kit::{self, BackingTooltipExt as _, Button},
 };
 
@@ -90,6 +92,12 @@ pub struct Draft {
     pub(crate) characteristic: Characteristic,
     /// Whether the user chose it in Type, so a pick leaves it.
     pub(crate) type_chosen: bool,
+    /// The length unit of its numbers: the drawing's on a sheet, the design's on the model.
+    units: &'static str,
+    /// The lengths of the frame being edited and those typed in another unit, in mm, each with the text
+    /// its field shows for it: one keeps its size to the last digit until its field is typed in.
+    saved_tolerance: Option<(String, f64)>,
+    saved_projected: Option<(String, f64)>,
     tolerance: String,
     /// Words or a mark beside the tolerance, on a drawing: empty for none.
     tolerance_text: String,
@@ -120,6 +128,9 @@ impl Draft {
             moving: false,
             characteristic: Characteristic::Flatness,
             type_chosen: false,
+            units: "mm",
+            saved_tolerance: None,
+            saved_projected: None,
             tolerance: "0.1".into(),
             tolerance_text: String::new(),
             diameter: false,
@@ -130,6 +141,30 @@ impl Draft {
             letters: String::new(),
             refused: None,
         }
+    }
+
+    /// A new one whose lengths are in `units`, starting with a round number of them.
+    pub(crate) fn in_units(kind: Kind, units: &str) -> Draft {
+        let (_, units) = unit_scale(units);
+        Draft { units, tolerance: length_input::starting(units, 0.1), ..Draft::new(kind) }
+    }
+
+    /// The drawing or the design is in `units` now: lengths typed or shown in another keep their size.
+    pub(crate) fn set_units(&mut self, units: &str) {
+        let (_, units) = unit_scale(units);
+        if units == self.units {
+            return;
+        }
+        for (text, saved) in [(&mut self.tolerance, &mut self.saved_tolerance), (&mut self.projected, &mut self.saved_projected)] {
+            match saved {
+                Some((shown, mm)) if *shown == *text => {
+                    *text = length_input::number(units, *mm);
+                    *shown = text.clone();
+                }
+                _ => *saved = length_input::converted(self.units, units, text).map(|mm| (text.clone(), mm)),
+            }
+        }
+        self.units = units;
     }
 
     /// Whether the next click on the sheet picks what it controls.
@@ -161,10 +196,15 @@ impl Draft {
     /// The fields of a placed frame: its type, zone and datums.
     pub(crate) fn set_frame(&mut self, characteristic: Characteristic, zone: &Zone, datums: &[DatumReference]) {
         self.characteristic = characteristic;
-        self.tolerance = drawing_scene::gdt::tolerance_text(zone.value_mm).map(|(t, _)| t).unwrap_or_default();
+        self.tolerance = match self.units {
+            "mm" => drawing_scene::gdt::tolerance_text(zone.value_mm).map(|(t, _)| t).unwrap_or_default(),
+            units => length_input::number(units, zone.value_mm),
+        };
+        self.saved_tolerance = Some((self.tolerance.clone(), zone.value_mm));
         self.diameter = zone.shape != ZoneShape::Width;
         self.material = zone.material;
-        self.projected = zone.projected_height_mm.map(|h| h.to_string()).unwrap_or_default();
+        self.projected = zone.projected_height_mm.map(|h| length_input::number(self.units, h)).unwrap_or_default();
+        self.saved_projected = zone.projected_height_mm.map(|h| (self.projected.clone(), h));
         self.datums = Default::default();
         self.datum_materials = [None; 3];
         for (i, datum) in datums.iter().take(3).enumerate() {
@@ -185,14 +225,28 @@ impl Draft {
         .or_else(|| self.refused.clone())
     }
 
-    /// The tolerance and the projected height as typed, none for an empty height.
+    /// The tolerance and the projected height in mm, none for an empty height.
     fn numbers(&self) -> Result<(f64, Option<f64>), String> {
-        let value = ui_kit::parse_number(&self.tolerance).ok_or_else(|| tr!("ui.drawing_gdt.tolerance_number").to_owned())?;
-        let projected = match self.projected.trim() {
-            "" => None,
-            text => Some(ui_kit::parse_number(text).ok_or_else(|| tr!("ui.drawing_gdt.projected_number").to_owned())?),
-        };
-        Ok((value, projected))
+        let kept = |saved: &Option<(String, f64)>, text: &str| saved.as_ref().filter(|(shown, _)| shown == text).map(|(_, mm)| *mm);
+        let value = kept(&self.saved_tolerance, &self.tolerance).or_else(|| length_input::typed(self.units, &self.tolerance));
+        let value = value.ok_or_else(|| match self.units {
+            "mm" => tr!("ui.drawing_gdt.tolerance_number").to_owned(),
+            units => tr!("ui.drawing_gdt.tolerance_length", example = &length_input::example(units, 0.1)),
+        })?;
+        if self.projected.trim().is_empty() {
+            return Ok((value, None));
+        }
+        let projected = kept(&self.saved_projected, &self.projected).or_else(|| length_input::typed(self.units, &self.projected));
+        let projected = projected.ok_or_else(|| match self.units {
+            "mm" => tr!("ui.drawing_gdt.projected_number").to_owned(),
+            units => tr!("ui.drawing_gdt.projected_length", example = &length_input::example(units, 10.0)),
+        })?;
+        Ok((value, Some(projected)))
+    }
+
+    /// The label of a length's row, which names the unit unless it is mm.
+    fn with_unit(&self, label: &str) -> String {
+        if self.units == "mm" { label.to_owned() } else { format!("{label} ({})", self.units) }
     }
 
     /// The frame the fields make, in `standard`: or why they make none yet.
@@ -377,7 +431,7 @@ fn sign_icon(c: char, standard: Standard) -> impl Fn(&egui::Painter, egui::Rect,
 
 /// Starts the tool, or the editor of placed frame or datum `editing`.
 pub(super) fn start(app: &mut SolveApp, kind: Kind, editing: Option<u64>) {
-    let mut draft = Draft::new(kind);
+    let mut draft = Draft::in_units(kind, &units_of(app));
     if let Some(id) = editing
         && let Ok(d) = app.session.drawing("drawing.inspect")
     {
@@ -587,6 +641,7 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     let letters: Vec<String> =
         app.session.drawing("drawing.inspect").map(|d| d.datum_features.iter().map(|x| x.letters.clone()).collect()).unwrap_or_default();
     let Some(mut draft) = app.drawing_workspace.gdt.take() else { return };
+    draft.set_units(&units_of(app));
     // A datum being edited: its own letters, and how many frames name them.
     let own = match draft.kind {
         Kind::Datum => draft.editing.and_then(|id| app.session.drawing("drawing.inspect").ok()?.datum_feature(id).map(|d| d.letters.clone())),
@@ -782,14 +837,19 @@ fn frame_fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) {
     }
     let open = choices(standard, draft.feature_for(draft.characteristic), draft.characteristic);
     // Tolerance, with ⌀ for a diameter zone.
-    ui_kit::row(ui, tr!("ui.drawing_gdt.tolerance"), |ui| {
+    let start = length_input::starting(draft.units, 0.1);
+    ui_kit::row(ui, &draft.with_unit(tr!("ui.drawing_gdt.tolerance")), |ui| {
         ui.horizontal(|ui| {
             let diameter_icon = sign_icon('⌀', standard);
             let (rect, _) = ui.allocate_exact_size(egui::vec2(Tokens::get().control_height, Tokens::get().control_height), egui::Sense::hover());
             if draft.diameter {
                 diameter_icon(ui.painter(), rect.shrink(4.0), Tokens::get().form_ink);
             }
-            if ui_kit::text_field(ui, &mut draft.tolerance, "0.1").0 {
+            let (entered, typed) = ui_kit::text_field(ui, &mut draft.tolerance, &start);
+            if typed {
+                draft.saved_tolerance = None;
+            }
+            if entered {
                 draft.refused = None;
             }
         });
@@ -866,15 +926,15 @@ fn frame_fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) {
         draft.refused = None;
     }
     // Ⓟ: a projected zone's height, where the rules allow it.
-    let projected = ui
-        .add_enabled_ui(open.projected.is_none(), |ui| {
-            ui_kit::row(ui, tr!("ui.drawing_gdt.projected"), |ui| {
-                ui_kit::text_field(ui, &mut draft.projected, tr!("ui.drawing_gdt.projected_hint")).0
-            })
-        })
-        .response;
+    let label = draft.with_unit(tr!("ui.drawing_gdt.projected"));
+    let hint = if draft.units == "mm" { tr!("ui.drawing_gdt.projected_hint") } else { tr!("ui.height") };
+    let projected =
+        ui.add_enabled_ui(open.projected.is_none(), |ui| ui_kit::row(ui, &label, |ui| ui_kit::text_field(ui, &mut draft.projected, hint).1));
+    if projected.inner {
+        draft.saved_projected = None;
+    }
     if let Some(why) = &open.projected {
-        projected.backing_on_disabled_hover_text(reason(why));
+        projected.response.backing_on_disabled_hover_text(reason(why));
     }
     // Datums: primary, secondary, tertiary, from the letters on the drawing.
     ui_kit::section_heading(ui, tr!("ui.drawing_gdt.datums"));
@@ -1258,6 +1318,72 @@ mod tests {
         draft.tolerance_text.clear();
         assert!(commit(&mut app, standard));
         assert_eq!(saved(&app), [(id, String::new())]);
+    }
+
+    /// #46383: on a sheet in inches the panel's lengths are inches, as the frame on the sheet reads,
+    /// and one typed with a unit keeps it. A frame opened and kept keeps its size to the last digit.
+    #[test]
+    fn a_sheet_in_inches_takes_its_tolerance_in_inches() {
+        crate::i18n::install();
+        let mut session = solidcraft_engine_app::session();
+        let mut run = |command: &str, params: Value| session.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        run("solid.box", json!({"length": 40, "width": 30, "height": 5}));
+        run("document.units", json!({"units": "in"}));
+        run("drawing.create", json!({}));
+        let view = run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "2:1"}))["view"].clone();
+        let view = ids::decode(view.as_str().unwrap()).unwrap();
+        let mut app = SolveApp::new(session, crate::Services::default());
+        let standard = standard_of(&app);
+        let saved = |app: &SolveApp| app.session.drawing("test").unwrap().feature_frames.iter().map(|f| (f.id, f.zone.value_mm)).collect::<Vec<_>>();
+        start(&mut app, Kind::Frame, None);
+        let draft = app.drawing_workspace.gdt.as_mut().unwrap();
+        assert!((draft.frame(standard).unwrap().zone.value_mm - 0.127).abs() < 1e-12, "it starts with 0.005 in: {}", draft.tolerance);
+        draft.picked = Some(Picked { view, controls: json!({"edge": [20, 0, 5]}), feature: Feature::Surface, round: false, end: None });
+        (draft.view, draft.at) = (Some(view), Some([0.0, 40.0]));
+        draft.tolerance = "0.01".into();
+        assert!(commit(&mut app, standard));
+        let [(id, size)] = saved(&app).try_into().unwrap();
+        assert!((size - 0.254).abs() < 1e-12, "0.01 in is {size} mm");
+        for (shown, typed) in [("0.01", "0.2 mm"), ("0.007874015748", "0.007874015748")] {
+            start(&mut app, Kind::Frame, Some(id));
+            let draft = app.drawing_workspace.gdt.as_mut().unwrap();
+            assert_eq!(draft.tolerance, shown);
+            draft.tolerance = typed.into();
+            assert!(commit(&mut app, standard));
+            assert_eq!(saved(&app), [(id, 0.2)], "{typed}");
+        }
+    }
+
+    /// #46383: lengths keep their size when the drawing or the design changes its unit with the panel
+    /// open, whether typed or the edited frame's. A refusal gives an example in the unit.
+    #[test]
+    fn lengths_keep_their_size_when_the_unit_changes() {
+        crate::i18n::install();
+        let mut draft = Draft::in_units(Kind::Frame, "in");
+        (draft.tolerance, draft.projected) = ("0.01".into(), "10 mm".into());
+        let typed = draft.numbers();
+        draft.set_units("mm");
+        assert_eq!((draft.tolerance.as_str(), draft.projected.as_str()), ("0.254", "10 mm"));
+        assert_eq!(draft.numbers(), typed);
+        // One typed in mm is the same number when the unit comes back, and one typed with a unit stays.
+        draft.tolerance = "0.2".into();
+        draft.set_units("in");
+        draft.set_units("mm");
+        assert_eq!((draft.tolerance.as_str(), draft.projected.as_str()), ("0.2", "10 mm"));
+        assert_eq!(draft.numbers(), typed.map(|(_, projected)| (0.2, projected)));
+        let zone = Zone { value_mm: 0.12345, shape: ZoneShape::Diameter, material: None, projected_height_mm: Some(12.7) };
+        for units in ["mm", "in", "cm", "in"] {
+            draft.set_units(units);
+            draft.set_frame(Characteristic::Position, &zone, &[]);
+            for other in ["in", "mm", "ft", units] {
+                draft.set_units(other);
+                assert_eq!(draft.numbers(), Ok((0.12345, Some(12.7))), "{units} to {other}: {}, {}", draft.tolerance, draft.projected);
+            }
+        }
+        draft.projected = "x".into();
+        assert_eq!(draft.numbers(), Err("Enter the projected height as a length, such as 0.5 in.".to_owned()));
+        draft.tolerance = "x".into();
+        assert_eq!(draft.numbers(), Err("Enter the tolerance as a length, such as 0.005 in.".to_owned()));
     }
 
     /// #30321: small letters typed into the panel's own field become the capitals the lettering has.

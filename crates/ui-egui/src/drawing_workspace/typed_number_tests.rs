@@ -1,5 +1,6 @@
 //! Every number field of the drawing panels takes a decimal comma as well as a point, as a numeric
-//! keypad types either: they all read what is typed with [`crate::ui_kit::parse_number`] (#22084).
+//! keypad types either: they all read what is typed with [`crate::ui_kit::parse_number`] (#22084), a
+//! length that takes a unit with [`crate::length_input::typed`], which reads a bare number with it.
 
 use super::{detail, gdt, margins, note, panels, parts_list, placed_symbol, placement};
 
@@ -67,7 +68,7 @@ fn every_drawing_number_field_is_in_the_list() {
             let other = ["parse::<f64>", "parse::<f32>", "parse::<Scale>", ".parse()"].iter().any(|way| line.contains(way));
             assert!(!other, "{name}:{}: read a typed number with ui_kit::parse_number, which takes a decimal comma: {}", at + 1, line.trim());
         }
-        let reads = shipped.matches("parse_number(").count();
+        let reads = shipped.matches("parse_number(").count() + shipped.matches("length_input::typed(").count();
         assert_eq!(reads, listed.get(name.as_str()).copied().unwrap_or(0), "{name}: list each number field in its typed_numbers");
         seen += reads;
     }

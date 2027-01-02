@@ -350,7 +350,7 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
             add(datum.id, Kind::Datum, identifier.layout(Style { text_height_mm: drawing_scene::gdt::TEXT_HEIGHT_MM }), datum.at, &datum.controls);
         }
         for f in &plane.frames {
-            add(f.id, Kind::Frame, drawing_scene::gdt::frame_items(&f.frame(standard)), f.at, &f.controls);
+            add(f.id, Kind::Frame, drawing_scene::gdt::frame_items(&f.frame(standard), &doc.units), f.at, &f.controls);
         }
         let view = PlaneView { id: plane.id, plane: frame, lost: plane_lost, now };
         let made = PlaneWork { source: plane.clone(), standard, placement, all, view };
@@ -860,7 +860,8 @@ pub(crate) fn browser_rows(
     // Marks come from every annotation, shown or not: a hidden plane's lost frame still reads lost.
     let worked = worked(app);
     let plane_lost = |id: u64| worked.planes.iter().any(|p| p.id == id && p.lost);
-    let standard = app.session.doc.annotations.standard_in_use(component, &app.session.doc.units);
+    let units = app.session.doc.units.clone();
+    let standard = app.session.doc.annotations.standard_in_use(component, &units);
     for plane in planes {
         let plane_key = format!("annotation_plane:{}", plane.id);
         let plane_open = is_open(app, &plane_key, true);
@@ -906,7 +907,7 @@ pub(crate) fn browser_rows(
             .datums
             .iter()
             .map(|d| (d.id, "drawing_datum", format!("[{}]", d.letters), DATUMS))
-            .chain(plane.frames.iter().map(|f| (f.id, "drawing_gdt", frame_label(f, standard), FRAMES)));
+            .chain(plane.frames.iter().map(|f| (f.id, "drawing_gdt", frame_label(f, standard, &units), FRAMES)));
         for (id, icon, label, kind) in children {
             // A kind the type filter hides reads faded, as a hidden plane's do.
             let kind_hidden = app.session.folder_hidden(&kind_key(component, kind));
@@ -1133,10 +1134,11 @@ fn note_label(text: &str) -> String {
     label
 }
 
-/// A frame's row: its characteristic's name, then its tolerance and datums as the frame reads
-/// them, with the circled modifiers written out, since the Browser's text has no such glyphs.
-fn frame_label(f: &solidcraft_engine::doc::annotations::ModelFrame, standard: gdt::Standard) -> String {
-    let cells = f.frame(standard).compartments().unwrap_or_default();
+/// A frame's row in a design in `units`: its characteristic's name, then its tolerance and datums as
+/// the frame reads them, with the circled modifiers written out, since the Browser's text has no such
+/// glyphs.
+fn frame_label(f: &solidcraft_engine::doc::annotations::ModelFrame, standard: gdt::Standard, units: &str) -> String {
+    let cells = drawing_scene::gdt::frame_cells(&f.frame(standard), units).unwrap_or_default();
     let rest = cells.get(1..).unwrap_or_default().join(" | ").replace('Ⓜ', " (M)").replace('Ⓛ', " (L)").replace('Ⓟ', " (P)");
     format!("{} {rest}", crate::drawing_workspace::gdt::name(f.characteristic))
 }
@@ -1170,6 +1172,68 @@ pub(crate) fn draw_dims(app: &SolveApp, painter: &egui::Painter, proj: &Proj, dr
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
+    use crate::scenario::Harness;
+
+    /// A box with a flatness frame of `mm` on its front. The frame's id.
+    fn frame_of(h: &mut Harness, mm: f64) -> u64 {
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1280, "height": 900}));
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
+        let add = json!({"plane": plane, "controls": {"face": [40, 0, 15]}, "at": [90, 20], "characteristic": "flatness", "tolerance_mm": mm});
+        h.app.run("annotation.frame.add", add).unwrap()["id"].as_u64().unwrap()
+    }
+
+    /// #46383: a frame on the model is drawn in the design's unit, as on a sheet. One too small for a
+    /// sheet's four decimals of an inch is still drawn.
+    #[test]
+    fn a_frame_on_the_model_is_drawn_in_the_designs_unit() {
+        use solidcraft_engine::doc::display_units::DecimalMarker;
+        for mm in [0.254, 0.001] {
+            let mut h = Harness::new();
+            let id = frame_of(&mut h, mm);
+            for units in ["mm", "in"] {
+                h.app.run("document.units", json!({"units": units})).unwrap();
+                let annotations = &h.app.session.doc.annotations;
+                let frame = annotations.frame(id).unwrap().1.frame(annotations.standard_in_use(0, units));
+                let worked = super::worked(&h.app);
+                let drawn = worked.all.iter().find(|p| p.id == id).map(|p| &p.layout);
+                assert!(drawn.is_some(), "{mm} mm in a design in {units}");
+                if let Ok(on_a_sheet) = super::drawing_scene::gdt::frame_items_in(&frame, units, DecimalMarker::Point) {
+                    assert!(drawn == Some(&on_a_sheet), "{mm} mm in a design in {units}");
+                }
+            }
+        }
+    }
+
+    /// #46383: a frame's row in the Browser reads in the design's unit.
+    #[test]
+    fn a_frames_row_in_the_browser_reads_in_the_designs_unit() {
+        let mut h = Harness::new();
+        frame_of(&mut h, 0.254);
+        let folder = super::folder_key(0);
+        if !crate::browser::is_open(&h.app, &folder, crate::browser::rows_start_open(&h.app)) {
+            crate::browser::toggle(&mut h.app, &folder, false);
+        }
+        for (units, wanted) in [("mm", "Flatness 0.254"), ("in", "Flatness 0.01")] {
+            h.app.run("document.units", json!({"units": units})).unwrap();
+            h.frames(4);
+            let mut rows = Vec::new();
+            for clipped in &h.shapes {
+                crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                    if let egui::Shape::Text(t) = shape
+                        && t.galley.text().starts_with("Flatness ")
+                    {
+                        rows.push(t.galley.text().to_owned());
+                    }
+                });
+            }
+            assert!(rows.iter().any(|row| row == wanted), "{units}: {rows:?}");
+        }
+    }
+
     #[test]
     fn a_datum_stands_on_its_base_and_a_frame_dots_a_face() {
         let (end, down) = (egui::pos2(50.0, 50.0), egui::vec2(0.0, 1.0));

@@ -18,6 +18,7 @@ use solidcraft_doc::annotations::{AnnotationId, AnnotationPlane, ModelControls, 
 use solidcraft_doc::drawing::dimension::{Reference, ReferencePart, Status};
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace};
 use solidcraft_doc::persistent_name::{EdgeName, FaceName, same_edge};
+use solidcraft_geom::gdt;
 use solidcraft_sketch::fit::fit_deviations;
 use solidcraft_sketch::{Constraint, ConstraintKind, DimensionTolerance};
 
@@ -504,7 +505,7 @@ fn requirement(s: &Session, row: Row<'_>, wrong: &mut Findings<'_>, members: boo
             used_by = frames(&annotations.frames_naming(plane.component, &d.letters));
         }
         Record::Frame(f) => {
-            text = f.frame(standard).text().ok();
+            text = frame_text(s, &f.frame(standard));
             tolerance = Some(ToleranceResult {
                 characteristic: f.characteristic,
                 tolerance_mm: f.zone.value_mm,
@@ -543,6 +544,11 @@ fn requirement(s: &Session, row: Row<'_>, wrong: &mut Findings<'_>, members: boo
         findings,
         targets,
     })
+}
+
+/// Frame `frame` as the window writes it, in the design's length unit.
+pub(super) fn frame_text(s: &Session, frame: &gdt::Frame) -> Option<String> {
+    crate::drawing_scene::gdt::frame_cells(frame, &s.doc.units).ok().map(|cells| cells.join(" | "))
 }
 
 /// Dimension `c` of `host` as it reads now, in words and in numbers.

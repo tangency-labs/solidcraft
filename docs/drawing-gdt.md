@@ -285,6 +285,21 @@ STEP export reports a filtered frame in `not_written` so that an unfiltered
 tolerance cannot stand in for it. Filter exchange and surface texture are
 separate from these native checks.
 
+## The unit of a frame's lengths
+
+A frame keeps its tolerance and its projected height in millimetres, and the commands take them so.
+The **Feature Control Frame** panel takes and shows them in the unit of the drawing on a sheet, and of
+the design on the model. A number alone is in that unit, which the row names unless it is mm, and a
+length typed with a unit (`0.2 mm`) keeps its own. A frame opened in the panel keeps its size to the
+last digit until one of these fields is typed in.
+
+The frame and its preview write the same unit, to four decimals, and so does the row in the Browser of
+a frame on the model. In a unit other than mm, a length under 0.001 gets on the model the decimals its
+first two digits need: 0.14 mm is 0.00014 in a design in metres. A sheet rounds such a length to its
+four decimals (0.0001). One that rounds to 0 there leaves the frame out, and the drawing's check says
+why. In a design in millimetres the frame on the model keeps to four decimals too, and the Browser's
+row has every digit.
+
 ## Geometry and text
 
 `Frame::compartments` returns reading-order cells. `Frame::text` joins them with

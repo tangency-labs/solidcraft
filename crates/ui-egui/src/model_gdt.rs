@@ -199,6 +199,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(DialogKind, Vec<SelInput>)> {
         _ => return None,
     };
     let mut tool = Tool::new(kind);
+    tool.fields = Draft::in_units(kind, &app.session.doc.units);
     tool.on = mode_plane(app);
     tool.component = component(app, &tool, &[]);
     if kind == Kind::Datum {
@@ -419,6 +420,7 @@ pub(crate) fn edit(app: &mut SolveApp, id: u64) {
     let mut tool;
     if let Some(f) = plane.frames.iter().find(|f| f.id == id) {
         tool = Tool::new(Kind::Frame);
+        tool.fields = Draft::in_units(Kind::Frame, &app.session.doc.units);
         tool.fields.set_frame(f.characteristic, &f.zone, &f.datums);
         tool.at = Some(f.at);
     } else if let Some(d) = plane.datums.iter().find(|d| d.id == id) {
@@ -693,6 +695,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
         .as_ref()
         .map_or(0, |old| app.session.doc.annotations.frames_of(component).filter(|f| f.datums.iter().any(|d| &d.identifier == old)).count());
     let given = Given { standard, letters: &letters, own, naming, on_model: true, old_zones: false };
+    k.fields.set_units(&app.session.doc.units);
     k.fields.refused = None;
     if let Some(chosen) = host.gdt_fields(&mut k.fields, &given)
         && let Err(error) = app.run("annotation.standard", json!({"component": component, "standard": chosen}))
@@ -1014,7 +1017,9 @@ fn own_box(app: &SolveApp, k: &Tool, inputs: &[SelInput], proj: &Proj, at: Vec3)
     let standard = standard(app, component(app, k, inputs));
     let style = Style { text_height_mm: drawing_scene::gdt::TEXT_HEIGHT_MM };
     let (layout, kind) = match k.fields.kind {
-        Kind::Frame => (drawing_scene::gdt::frame_items(&k.fields.frame(standard).ok()?).ok()?, model_annotations::Kind::Frame),
+        Kind::Frame => {
+            (drawing_scene::gdt::frame_items(&k.fields.frame(standard).ok()?, &app.session.doc.units).ok()?, model_annotations::Kind::Frame)
+        }
         Kind::Datum => (rules::DatumIdentifier { standard, letters: k.fields.letters.clone() }.layout(style).ok()?, model_annotations::Kind::Datum),
     };
     let scale = model_annotations::view_pixels_per_mm(app, proj);
@@ -1603,6 +1608,71 @@ mod tests {
         assert!(cmds[0].1["set"].get("controls").is_none(), "what it controls stays until picked again");
         run(&mut h.app, &k, &inputs).unwrap();
         assert_eq!(h.app.session.doc.annotations.planes[0].frames[0].at, [95.0, 25.0]);
+    }
+
+    /// A box in a design in inches, with annotation plane Front. The plane's id.
+    fn box_in_inches(h: &mut Harness) -> u64 {
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1280, "height": 900}));
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        h.app.run("document.units", json!({"units": "in"})).unwrap();
+        let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+        h.app.fit_view();
+        h.frames(2);
+        plane
+    }
+
+    /// The open tool and what it picked.
+    fn open_tool(h: &Harness) -> (Tool, Vec<SelInput>) {
+        let d = h.app.dialog.as_ref().expect("the tool is open");
+        let DialogKind::ModelGdt(k) = &d.kind else { panic!("the GD&T tool") };
+        ((**k).clone(), d.inputs.clone())
+    }
+
+    /// #46383: in a design in inches a new frame starts with a round number of inches, and a number
+    /// typed in Tolerance is inches.
+    #[test]
+    fn a_frame_in_a_design_in_inches_is_typed_in_inches() {
+        let mut h = Harness::new();
+        let plane = box_in_inches(&mut h);
+        let (mut k, mut inputs) = tool(&h, FRAME);
+        inputs[0].items = vec![face(40.0, 0.0, 15.0)];
+        (k.on, k.at) = (Some(On::Plane(plane)), Some([0.0, 20.0]));
+        run(&mut h.app, &k, &inputs).unwrap();
+        let frame = h.app.session.doc.annotations.planes[0].frames[0].clone();
+        assert!((frame.zone.value_mm - 0.127).abs() < 1e-12, "it starts with 0.005 in, not {} mm", frame.zone.value_mm);
+
+        edit(&mut h.app, frame.id);
+        h.frames(4);
+        h.step(&json!({"widget": "Tolerance (in)"})).unwrap();
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&json!({"text": "0.01"})).unwrap();
+        h.frames(2);
+        let (k, _) = open_tool(&h);
+        let typed = k.fields.frame(standard(&h.app, 0)).unwrap().zone.value_mm;
+        assert!((typed - 0.254).abs() < 1e-12, "0.01 in is {typed} mm");
+    }
+
+    /// #46383: the tool's preview of a frame reads in the design's unit, as on a sheet, and a placed
+    /// frame that is only moved keeps its size to the last digit.
+    #[test]
+    fn a_placed_frame_is_previewed_in_inches_and_keeps_its_size_when_it_is_moved() {
+        use solidcraft_engine::doc::display_units::DecimalMarker;
+        let mut h = Harness::new();
+        let plane = box_in_inches(&mut h);
+        let add = json!({"plane": plane, "controls": {"face": [40, 0, 15]}, "at": [0, 20], "characteristic": "flatness", "tolerance_mm": 0.12345});
+        let id = h.app.run("annotation.frame.add", add).unwrap()["id"].as_u64().unwrap();
+        edit(&mut h.app, id);
+        h.frames(4);
+        let (mut k, inputs) = open_tool(&h);
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let preview = own_box(&h.app, &k, &inputs, &proj, Vec3::new(0.0, 0.0, 20.0)).expect("the preview is drawn").layout;
+        let frame = h.app.session.doc.annotations.planes[0].frames[0].frame(standard(&h.app, 0));
+        assert!(preview == drawing_scene::gdt::frame_items_in(&frame, "in", DecimalMarker::Point).unwrap(), "it reads 0.0049, as on a sheet");
+        k.at = Some([5.0, 25.0]);
+        run(&mut h.app, &k, &inputs).unwrap();
+        let frame = &h.app.session.doc.annotations.planes[0].frames[0];
+        assert_eq!((frame.at, frame.zone.value_mm), ([5.0, 25.0], 0.12345));
     }
 
     /// #39601: a position frame needs a feature of size, a size dimension on an annotation plane.

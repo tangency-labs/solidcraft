@@ -103,8 +103,15 @@ impl Picture {
     }
 
     fn legend(&self, app: &SolveApp, host: &mut impl ToolBody, factor: u32) {
-        let width = self.zone.width_mm;
-        let total = tr!(app, "ui.model_zone.width", width = &width.to_string(), half = &(width * 0.5).to_string());
+        let (width, half) = (self.zone.width_mm, self.zone.width_mm * 0.5);
+        let total = match solidcraft_engine::doc::display_units::unit_scale(&app.session.doc.units) {
+            (_, "mm") => tr!(app, "ui.model_zone.width", width = &width.to_string(), half = &half.to_string()),
+            // As the frame beside it reads.
+            (_, unit) => {
+                let text = |mm| solidcraft_engine::drawing_scene::gdt::length_text(mm, unit).map(|(text, _)| text).unwrap_or_default();
+                tr!(app, "ui.model_zone.width_unit", width = &text(width), half = &text(half), unit = unit)
+            }
+        };
         host.show([Field::hint("model_zone_width", &total)]);
         if factor != 1 {
             host.show([Field::hint("model_zone_factor", &enlarged(app, factor))]);

@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use solidcraft_doc::display_units::{DecimalMarker, unit_scale};
+use solidcraft_doc::display_units::{DecimalMarker, first_digit_decimals, unit_scale};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::gdt::{Controls, DatumFeature, FeatureFrame};
@@ -46,19 +46,49 @@ const TRIANGLE_MM: f64 = 2.5;
 /// A tolerance as the frame writes it: up to four decimals with no trailing zeros, a point for the
 /// decimal sign, and the value it reads as.
 pub fn tolerance_text(value: f64) -> gdt::Result<(String, f64)> {
-    let text = format!("{value:.4}");
+    written(value, DECIMALS)
+}
+
+/// The decimals a tolerance is written with.
+const DECIMALS: u8 = 4;
+/// The last decimal looked at for the first digit of a small length on the model: enough for the
+/// smallest tolerance a frame takes (1e-9 mm) in feet.
+const MOST_DECIMALS: u8 = 12;
+
+fn written(value: f64, decimals: u8) -> gdt::Result<(String, f64)> {
+    let text = format!("{value:.*}", usize::from(decimals));
     let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_owned() } else { text };
     let read = text.parse().map_err(|_| gdt::Invalid("a tolerance is a number"))?;
     Ok((text, read))
 }
 
-/// The frame of `characteristic` and tolerance as #7362 draws it, at its paper size with its lower-left
-/// corner at the origin: for a preview, or a picker's symbol.
-pub fn frame_items(frame: &gdt::Frame) -> gdt::Result<gdt::Layout> {
-    frame.layout(Style { text_height_mm: TEXT_HEIGHT_MM }, tolerance_text)
+/// A tolerance or a projected height of `mm` as the model writes it in `units`, the design's length
+/// unit, and the value it reads as. In millimetres, and from 0.001 up in any other unit, it reads as on
+/// a sheet ([`tolerance_text`]). A smaller one gets the decimals its first two digits need, so 0.14 and
+/// 0.15 mm read apart in metres. A sheet rounds it, and leaves out a frame where it rounds to 0: the
+/// sheet's check says so, and the model has no such check.
+pub fn length_text(mm: f64, units: &str) -> gdt::Result<(String, f64)> {
+    let (per_mm, name) = unit_scale(units);
+    let value = mm * per_mm;
+    let first = if name == "mm" { None } else { first_digit_decimals(value, DECIMALS - 1, MOST_DECIMALS) };
+    written(value, first.map_or(DECIMALS, |place| place + 1))
 }
 
-/// [`frame_items`] with its numbers in `units`, a drawing's length unit: a tolerance and a projected
+/// A frame on the model as #7362 draws it, at its paper size with its lower-left corner at the
+/// origin, its numbers in `units`, the design's length unit ([`length_text`]). The view and the tool's
+/// preview both draw it so.
+pub fn frame_items(frame: &gdt::Frame, units: &str) -> gdt::Result<gdt::Layout> {
+    frame.layout(Style { text_height_mm: TEXT_HEIGHT_MM }, |value| length_text(value, units))
+}
+
+/// The compartments of a frame on the model as text, in `units`, the design's length unit: for its row
+/// in the Browser and for a command that says what the window shows. In millimetres each number has
+/// all its digits; in any other unit it reads as the frame does ([`length_text`]).
+pub fn frame_cells(frame: &gdt::Frame, units: &str) -> gdt::Result<Vec<String>> {
+    if unit_scale(units).1 == "mm" { frame.compartments() } else { frame.formatted_compartments(|value| length_text(value, units)) }
+}
+
+/// A frame on a sheet, with its numbers in `units`, a drawing's length unit: a tolerance and a projected
 /// height are kept in millimetres, and a sheet writes them in the units its dimensions read in, with
 /// its drawing's decimal `marker` ([`Drawing::decimal_marker`]). The sheet and the tool's preview of a
 /// frame on it both draw it so.
@@ -290,6 +320,21 @@ mod tests {
         assert_eq!(tolerance_text(1.0).unwrap(), ("1".into(), 1.0));
         assert_eq!(tolerance_text(0.0).unwrap(), ("0".into(), 0.0));
         assert_eq!(tolerance_text(0.00001).unwrap().1, 0.0, "below the fourth decimal it reads as 0, which the frame refuses");
+    }
+
+    /// #46383: on the model a length reads as on a sheet in the same unit, and one under 0.001 shows its
+    /// first two digits, where a sheet's four decimals round it. Millimetres stay as they were.
+    #[test]
+    fn a_length_on_the_model_reads_in_the_designs_unit() {
+        let text = |mm: f64, units: &str| length_text(mm, units).unwrap().0;
+        assert_eq!([text(0.254, "in"), text(0.1, "in"), text(12.7, "in"), text(0.0, "in")], ["0.01", "0.0039", "0.5", "0"]);
+        assert_eq!([text(0.1, "cm"), text(0.1, "m"), text(0.1, "ft")], ["0.01", "0.0001", "0.00033"]);
+        assert_eq!([text(0.14, "m"), text(0.15, "m"), text(0.25, "m")], ["0.00014", "0.00015", "0.00025"]);
+        assert_eq!([text(0.00635, "in"), text(0.002, "in"), text(0.001, "in")], ["0.00025", "0.000079", "0.000039"]);
+        assert_eq!(text(1e-9, "ft"), "0.0000000000033");
+        for mm in [0.1, 0.05, 0.12345, 0.00001] {
+            assert_eq!(length_text(mm, "mm").unwrap(), tolerance_text(mm).unwrap());
+        }
     }
 
     #[test]
