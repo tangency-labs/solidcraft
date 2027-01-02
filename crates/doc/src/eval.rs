@@ -2191,6 +2191,16 @@ fn narrow_chamfer_note(width: f64, asked: f64) -> String {
     format!("the chamfer is {} mm at its narrowest, {} mm asked", show_mm((width * 100.0).floor() / 100.0), show_mm(asked))
 }
 
+/// The warning for a carried-on round cut off at a sharp edge beside its face, naming `largest` mm
+/// (the largest size that fits without being cut off) when known.
+fn cut_off_round_note(size: &str, largest: f64) -> String {
+    if largest.is_finite() && largest > 0.0 {
+        format!("the round is cut off at an edge beside it; {}", kernel::largest_fit_note(size, largest))
+    } else {
+        "the round is cut off at an edge beside it".to_string()
+    }
+}
+
 /// The warning of a fillet whose radius `asked` was reduced to `used` (per edge).
 fn reduced_note(used: &[f64], asked: f64) -> String {
     let mut values: Vec<f64> = used.iter().copied().filter(|r| *r < asked).collect();
@@ -25352,6 +25362,10 @@ fn blend_raw(
     let (mut used, mut tapered) = (None, Vec::new());
     // The picks whose edges a larger round removed whole, whatever the section.
     let mut gone = Vec::new();
+    // what an earlier fillet on this thread noted is not this one's
+    if matches!(f.kind, FeatureKind::Fillet { .. }) {
+        let _ = kernel::take_cut_off_round();
+    }
     // The blended body, and the lineage of what the last blend started from.
     let (nb, from) = match &f.kind {
         FeatureKind::Fillet { style: crate::FilletStyle::TwoDistance { distance2, flip }, fit, corner, setbacks, .. } => {
@@ -25438,6 +25452,14 @@ fn blend_raw(
         }
         _ => return Err(DocError::Invalid("blend".into())),
     };
+    // A carried-on round that ran past a sharp edge beside its face is built cut off there and
+    // says so, naming the largest size that fits.
+    if let FeatureKind::Fillet { style, .. } = &f.kind
+        && let Some([largest, _asked]) = kernel::take_cut_off_round()
+    {
+        let size = if matches!(style, crate::FilletStyle::Chord) { "chord width" } else { "radius" };
+        append_warning(warning, cut_off_round_note(size, largest));
+    }
     // A chamfer wider than a face beside its edge that could not end on that face's far edge is
     // built cut past it, and says so.
     if overflow_scope.as_ref().is_some_and(kernel::FilletOverflowScope::cut_past) {

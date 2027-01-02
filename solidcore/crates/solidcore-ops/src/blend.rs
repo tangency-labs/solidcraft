@@ -15065,6 +15065,12 @@ pub struct CarriedFace {
     /// into a face that turns back behind its plane: how far from the edge's line, and from where
     /// to where along the edge, as far as the slab lies beside it.
     pub turn: Option<[f64; 3]>,
+    /// Where the face (or a coplanar piece it runs on into) has a sharp convex outer edge running
+    /// along the picked one, dropping behind its plane, closer than `contact[1]`:
+    /// `[d_max, from, to, d_min]` where `d_max` and `d_min` are the farthest and nearest distances
+    /// from the edge's line, and `[from, to]` is the span along the edge as far as the slab lies
+    /// beside it (solidcraft#43654).
+    pub sharp_drop: Option<[f64; 4]>,
 }
 
 impl CarriedFace {
@@ -15169,6 +15175,57 @@ impl CarriedFace {
             )
         })
     }
+
+    /// The space past a sharp convex outer edge along the picked one ([`CarriedFace::sharp_drop`])
+    /// where a rolling round cut off at the face's outline leaves a ridge along it
+    /// ([`solidcore::blend::carried_face::ledge_at_turn`], solidcraft#43654).
+    #[must_use]
+    pub fn ledge_at_sharp_drop(
+        &self,
+        room: f64,
+    ) -> Option<solidcore::blend::carried_face::BehindOther> {
+        let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+        self.sharp_drop.map(|[d, from, to, _]| {
+            solidcore::blend::carried_face::ledge_at_turn(
+                v(self.along),
+                v(self.across),
+                self.other_side,
+                [d, from, to],
+                room,
+            )
+        })
+    }
+    /// The fraction of the requested size that fits without passing [`CarriedFace::sharp_drop`].
+    #[must_use]
+    pub fn sharp_drop_fit_ratio(&self) -> Option<f64> {
+        solidcore::blend::carried_face::sharp_drop_fit_ratio(self.sharp_drop, self.contact)
+    }
+}
+
+/// The radius of the circular round of `body`'s edge at `edge` (indexed by `order`) whose chord
+/// is `chord` wide at the edge's middle ([`solidcore::blend::band_islands::chord_radius`]).
+///
+/// # Errors
+/// [`Error::Argument`] for an index past the edges or a chord width not finite, positive and at
+/// most [`MAX_SIZE`]; the kernel's refusals.
+pub fn chord_radius_ordered(
+    body: &Body,
+    order: &crate::Order,
+    edge: usize,
+    chord: f64,
+) -> Result<f64> {
+    if !size_ok(chord) {
+        return Err(Error::Argument);
+    }
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("chord_radius", &copy, |k, b| {
+        let Some(&e) = mapped.edges.get(edge) else {
+            return Ok(Err(Error::Argument));
+        };
+        Ok(Ok(solidcore::blend::band_islands::chord_radius(
+            k, b, e, chord,
+        )?))
+    })?
 }
 
 /// The flat faces of `body`'s edge at index `edge` that a round of radius `radius` can be
@@ -15365,6 +15422,7 @@ fn carried_face_indices(
             on_planes: c.on_planes,
             squared: c.squared,
             turn: c.turn,
+            sharp_drop: c.sharp_drop,
         });
     }
     Ok(Ok(out))
@@ -15441,6 +15499,7 @@ fn kernel_carried_face(
         on_planes: c.on_planes,
         squared: c.squared,
         turn: None,
+        sharp_drop: None,
     }
 }
 

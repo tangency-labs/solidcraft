@@ -674,7 +674,14 @@ pub(super) fn eval(
                     crate::SurfaceFilletType::Curvature => kernel::fillet_g2(body, &edges, r)?,
                 })
             };
-            round_seam_where_shown(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &round, sides)
+            // what an earlier fillet on this thread noted is not this one's
+            let _ = kernel::take_cut_off_round();
+            round_seam_where_shown(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &round, sides)?;
+            if let Some([largest, _asked]) = kernel::take_cut_off_round() {
+                let size = if matches!(section, crate::SurfaceFilletType::Chord) { "chord width" } else { "radius" };
+                append_warning(warning, cut_off_round_note(size, largest));
+            }
+            Ok(())
         }
         FeatureKind::SurfaceChamfer { a, b, distance, distance2, angle, reference, flip, trim, extend, picks_on_bodies, up } => {
             let d = val(vals, distance, Kind::Length)?;

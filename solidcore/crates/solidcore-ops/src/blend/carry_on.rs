@@ -29,14 +29,18 @@ pub enum CarryOnBool {
 }
 
 /// What becomes of a blend's section where its contact passes the end of a flat face that turns back
-/// smoothly there ([`CarriedFace::turn`]).
+/// smoothly there ([`CarriedFace::turn`]), or a sharp drop-off along the edge
+/// ([`CarriedFace::sharp_drop`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PastTurn {
-    /// It stays as it is over the slab, but for what lies past that end: a round of one radius, a
-    /// chamfer. Cut off there it lacks no more than the ledge.
+    /// A flat chamfer: keeps its section past a smooth turn (unless it leaves a ledge) and may be
+    /// clipped square at a sharp drop-off along the edge (a slot wall, solidcraft#20515).
     SameSection,
-    /// It is another one right from the wall: a curvature round takes the curvature of the face it
-    /// touches, which jumps there, and a chord round needs another radius for its width.
+    /// A constant circular round: keeps its section past a smooth turn (unless it leaves a ledge),
+    /// and notes when it is cut off at a sharp drop-off along the edge (solidcraft#43654).
+    Round,
+    /// A curvature or chord round: its section changes past a smooth turn, and it notes when it is
+    /// cut off at a sharp drop-off along the edge.
     OtherSection,
 }
 
@@ -221,14 +225,19 @@ fn nothing<E>(what: &'static str) -> impl FnOnce() -> StepFailure<E> {
     }
 }
 
-/// A blend carried on past its flat face: the body, and whether its history runs through the
-/// steps (`false` where the fallback route built it, whose history is not composed).
+/// A blend carried on past its flat face: the body, whether its history runs through the
+/// steps (`false` where the fallback route built it, whose history is not composed), and whether a
+/// round was cut off at a sharp drop-off beside its face.
 #[derive(Debug)]
 pub struct Carried<B> {
     /// The asked body with what the blend adds joined to it.
     pub body: B,
     /// Whether `body`'s history is the steps' own.
     pub history: bool,
+    /// When a carried-on round ran past a sharp drop-off edge beside its face and was cut off
+    /// there, the fraction `d / contact` of the requested size that fits without passing that edge
+    /// (or `0.0` when only the caller's own refusal names the fitting size). `None` otherwise.
+    pub cut_off_ratio: Option<f64>,
 }
 
 fn polygon(outline: &[[f64; 2]]) -> Loop2 {
@@ -381,6 +390,7 @@ pub fn roll_on_end<O: CarryOnOps>(
     Ok(round.is_added(before, after).then_some(Carried {
         body: joined,
         history: true,
+        cut_off_ratio: None,
     }))
 }
 
@@ -553,12 +563,14 @@ fn between_ends<O: CarryOnOps>(
         checked(join(body, &added)).map(|body| Carried {
             body,
             history: true,
+            cut_off_ratio: None,
         })
     };
     let in_parts = || {
         checked(join(&beyond, &rounded)).map(|body| Carried {
             body,
             history: false,
+            cut_off_ratio: None,
         })
     };
     let lost = match ops.boolean(&within, &rounded, CarryOnBool::Cut) {
@@ -699,7 +711,7 @@ pub fn blend_over_holes<O: CarryOnOps>(
         // open over all of the hole
         Err(e) if faces.iter().any(|(_, r)| !r.aside_feet.is_empty()) => Err(e),
         _ if whole.len() == faces.len() => Ok(OverHoles::No),
-        out => match carry_on(ops, body, &whole, size, PastTurn::SameSection, &blend) {
+        out => match carry_on(ops, body, &whole, size, PastTurn::Round, &blend) {
             Ok(Some(built)) => Ok(OverHoles::Built(built)),
             _ => out,
         },
@@ -924,6 +936,7 @@ fn opened<O: CarryOnOps>(
         Ok(OverHoles::Built(Carried {
             body: joined,
             history: true,
+            cut_off_ratio: None,
         }))
     } else {
         Err(StepFailure {
@@ -1030,6 +1043,13 @@ pub fn carry_on<O: CarryOnOps>(
             [bounds.max.x, bounds.max.y, bounds.max.z],
             size,
         );
+        let cut_off_ratio = if past_turn != PastTurn::SameSection
+            && runs_past_turn(ops, c, &fill, c.ledge_at_sharp_drop(room.room))
+        {
+            Some(c.sharp_drop_fit_ratio().unwrap_or(0.0))
+        } else {
+            None
+        };
         if runs_past_turn(ops, c, &fill, c.past_turn(room.room)) {
             if let Some(made) = between_ends(ops, body, c, (&fill, room.room), &blend) {
                 // `blend` may leave a hole in a boss to the caller, which this returns without the
@@ -1248,6 +1268,7 @@ pub fn carry_on<O: CarryOnOps>(
             Ok(Carried {
                 body: joined,
                 history,
+                cut_off_ratio,
             })
         } else {
             Err(Some(StepFailure {

@@ -348,6 +348,8 @@ pub use blend::paired_riser_rounds;
 pub use blend::scale_fit_note;
 pub use blend::sewn_seam_changing_chamfer_side;
 pub use blend::smooth_picks;
+/// `[largest, asked]` of a carried-on round this thread built cut off at a sharp edge, forgetting it.
+pub use blend::take_cut_off_round;
 pub use blend::tangent_chain;
 pub use blend::tangent_chain_beyond_points;
 pub use blend::tangent_chain_closes;
