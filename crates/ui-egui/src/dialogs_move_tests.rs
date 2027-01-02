@@ -965,6 +965,31 @@ fn a_body_moves_by_a_number_beside_a_parameter_as_shown() {
     }
 }
 
+/// A Translate after a turn in the same Move adds the turn's own shift to its lengths and keeps the
+/// parameter (#42374). `w + 1/8` is a quarter of an inch there too, along a picked direction and along
+/// the world's axes.
+#[test]
+fn a_body_moves_after_a_turn_by_a_number_beside_a_parameter_as_shown() {
+    for picked in [false, true] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+        h.app.run("document.units", json!({"units": "in"})).unwrap();
+        h.app.run("parameters.add", json!({"name": "w", "expression": "1/8"})).unwrap();
+        let world = |name: &str| Sel::Axis { name: name.into(), feature: None };
+        let mut d = rotate_dialog(&mut h, vec![body("Body1")], world("Z"), None, None, "90 deg");
+        switch_direction(&h.app, &mut d, picked);
+        if picked {
+            d.inputs[1].items = vec![world("Y")];
+            type_distance(&mut d, "w + 1/8");
+        } else if let Kind::Move { x, y, .. } = &mut d.kind {
+            (*x, *y) = ("1/4".into(), "w + 1/8".into());
+        }
+        // The turn puts the middle of the box at x = -10 mm, y = 10 mm.
+        near(triad(&h.app, &d).unwrap().center, Vec3::new(if picked { -10.0 } else { -3.65 }, 16.35, 10.0));
+        assert_shown_where_ok_puts_it(&mut h.app, &d);
+    }
+}
+
 /// An edited turn's saved point is read as the model reads it: in an inch design with `w` at 1/8 in,
 /// one through `w + 1/8` turns about 6.35 mm in the window too, and one through `w - 1/8` is about the
 /// origin, which Rotate leaves blank.
@@ -989,24 +1014,31 @@ fn an_edited_turns_saved_point_is_in_the_designs_unit() {
     }
 }
 
+/// An inch design with `w` at 1/8 in and a cube of 20 mm in a component, and what is picked to move: the
+/// component, or its cube in two places. With the component's placement.
+fn part_in_inches(twice: bool) -> (crate::scenario::Harness, u64, Vec<Sel>) {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let part = h.app.session.doc.occurrences[0].id;
+    let mut picks = vec![Sel::Occurrence { path: vec![part] }];
+    if twice {
+        let second = h.app.run("occurrence.copy", json!({"occurrence": part, "translate": [100, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+        picks = [part, second].map(|id| body(&h.app.session.occurrence_bodies(&[id], true).unwrap()[0])).to_vec();
+    }
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "w", "expression": "1/8"})).unwrap();
+    (h, part, picks)
+}
+
 /// A component, its copy and a part's bodies picked in two places are moved by the components' own
 /// commands, which read `w + 1/8` another way than a Move feature. The window reads it as they do:
 /// the part is drawn where OK puts it.
 #[test]
 fn components_move_by_a_number_beside_a_parameter_as_shown() {
     for (what, copy, twice) in [("a component", false, false), ("its copy", true, false), ("a part in two places", false, true)] {
-        let mut h = crate::scenario::Harness::new();
-        h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
-        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
-        h.app.run("component.activate", json!({"component": "root"})).unwrap();
-        let part = h.app.session.doc.occurrences[0].id;
-        let mut picks = vec![Sel::Occurrence { path: vec![part] }];
-        if twice {
-            let second = h.app.run("occurrence.copy", json!({"occurrence": part, "translate": [100, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
-            picks = [part, second].map(|id| body(&h.app.session.occurrence_bodies(&[id], true).unwrap()[0])).to_vec();
-        }
-        h.app.run("document.units", json!({"units": "in"})).unwrap();
-        h.app.run("parameters.add", json!({"name": "w", "expression": "1/8"})).unwrap();
+        let (mut h, part, picks) = part_in_inches(twice);
         h.app.start("solid.move");
         let mut d = h.app.dialog.take().unwrap();
         d.kind = kind(TRANSLATE, &h.app.session.doc);
@@ -1027,6 +1059,30 @@ fn components_move_by_a_number_beside_a_parameter_as_shown() {
         let made = placement_x(&h, moved);
         assert!(made > 1.0, "{what} moved {made} mm");
         assert!((read - made).abs() < 1e-4 && (drawn - made).abs() < 1e-4, "{what}: read as {read}, drawn at {drawn}, made at {made}");
+    }
+}
+
+/// The same for a Translate after a turn in the same Move (#42374), beside a parameter and where a
+/// length names none (`1 in + 1/8`).
+#[test]
+fn components_move_after_a_turn_by_a_number_beside_a_parameter_as_shown() {
+    use solidcraft_engine::geom::Aabb3;
+    for twice in [false, true] {
+        let (mut h, _, picks) = part_in_inches(twice);
+        let mut d = rotate_dialog(&mut h, picks, Sel::Axis { name: "Z".into(), feature: None }, None, None, "90 deg");
+        switch_direction(&h.app, &mut d, false);
+        let Kind::Move { x, y, .. } = &mut d.kind else { panic!("not a move") };
+        (*x, *y) = ("w + 1/8".into(), "1 in + 1/8".into());
+        let shown = triad(&h.app, &d).unwrap().center;
+        let cmds = crate::dialogs::preview_commands(&h.app, &d).unwrap();
+        let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::get());
+        let preview = crate::move_preview::MovePreview::default().compute(&h.app, &cmds, colors);
+        let drawn = preview.expect("the fast preview takes it").expect("drawn").bounds.center();
+        let names = bodies_of(&h.app, &d);
+        apply_rotate(&mut h, &d);
+        let world = h.app.session.world_state().unwrap();
+        let made = names.iter().fold(Aabb3::EMPTY, |bb, name| bb.union(&world.body(name).unwrap().mesh().bounds())).center();
+        assert!(shown.dist(made) < 1e-4 && drawn.dist(made) < 1e-4, "twice: {twice}: shown at {shown:?}, drawn at {drawn:?}, made at {made:?}");
     }
 }
 

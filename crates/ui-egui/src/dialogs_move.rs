@@ -588,7 +588,7 @@ fn picked_translation(app: &SolveApp, d: &Dialog) -> Option<[String; 3]> {
 /// type's move, OK would make that move alone and drop the distance without a word.
 fn check_direction_picked(app: &SolveApp, d: &Dialog) -> Result<(), String> {
     let Kind::Move { x, .. } = &d.kind else { return Ok(()) };
-    let typed = !x.trim().is_empty() && !(solidcraft_engine::doc::expr::references(x).is_empty() && len(app, x).is_ok_and(|v| v == 0.0));
+    let typed = !x.trim().is_empty() && !(solidcraft_engine::doc::expr::references(x).is_empty() && move_len(app, d, x).is_ok_and(|v| v == 0.0));
     if typed && along_picked(&d.kind, &d.inputs) && picked_direction(app, d).is_none() {
         return Err(solidcraft_ui_text::tr_by_id("move.translate_direction_needed").to_owned());
     }
@@ -2332,7 +2332,7 @@ pub fn params(app: &SolveApp, d: &Dialog) -> Result<Value, String> {
         (Step::Made(p), Some(c)) => {
             let made = transform(app, d, &p)?;
             let total = mat_mul(&made, &c);
-            let lengths = p.get("angle").is_none().then(|| moved_on(app, &c, p.get("translate")?)).flatten();
+            let lengths = p.get("angle").is_none().then(|| moved_on(app, d, &c, p.get("translate")?)).flatten();
             let mut result = with_transform(p, &total);
             if let Some(lengths) = lengths {
                 result["translate"] = lengths;
@@ -2481,7 +2481,7 @@ fn with_transform(mut p: Value, m: &Mat) -> Value {
 
 /// The lengths of a translation made after the earlier types' move `c`, `c`'s own translation
 /// included, when one names a parameter: the whole move then still follows it.
-fn moved_on(app: &SolveApp, c: &Mat, translate: &Value) -> Option<Value> {
+fn moved_on(app: &SolveApp, d: &Dialog, c: &Mat, translate: &Value) -> Option<Value> {
     if !has_param_ref(translate) {
         return None;
     }
@@ -2492,7 +2492,7 @@ fn moved_on(app: &SolveApp, c: &Mat, translate: &Value) -> Option<Value> {
         crate::length_input::no_definition(text, "Distance").ok()?;
         let follows = !solidcraft_engine::doc::expr::references(text).is_empty();
         // A number alone counts as millimetres here.
-        *length = solidcraft_engine::doc::Expr::new(if follows { text.clone() } else { len(app, text).ok()?.to_string() });
+        *length = solidcraft_engine::doc::Expr::new(if follows { text.clone() } else { move_len(app, d, text).ok()?.to_string() });
     }
     let shift = rigid(Vec3::new(c[3][0], c[3][1], c[3][2]), Vec3::ZERO, Vec3::Z, 0.0);
     solidcraft_engine::doc::map_point_expr(&shift, &mut lengths);
