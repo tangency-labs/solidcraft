@@ -1302,6 +1302,8 @@ fn placement_preview(app: &SolveApp) -> Option<(String, DimensionDraft)> {
 
 thread_local! {
     static DRAWN: RefCell<Vec<Drawn>> = const { RefCell::new(Vec::new()) };
+    /// `DRAWN` of the other views ([`crate::per_view`]).
+    static DRAWN_KEPT: RefCell<crate::per_view::Kept<Drawn>> = const { RefCell::new(crate::per_view::Kept::new()) };
     /// What each view (`View`: its window and canvas, and its tile) drew the last time it
     /// painted: with Model tiles side by side, or two windows, another view paints between a
     /// view's press and its own paint, so `DRAWN` then holds that view's values, not the pressed
@@ -1538,11 +1540,11 @@ pub(crate) fn set_model_drawn_in(window: egui::ViewportId, tile: Option<u64>, di
     MODEL_IN.with(|m| {
         let mut m = m.borrow_mut();
         m.retain(|(w, t, _)| *w != window || *t != tile);
-        // A handful of views at most; one no longer shown drops out first.
-        if m.len() >= 8 {
-            m.remove(0);
-        }
         if !dims.is_empty() {
+            // As many as can be shown; past that one no longer shown drops out first.
+            if m.len() >= solidcraft_views::MAX_VIEWS {
+                m.remove(0);
+            }
             m.push((window, tile, dims.clone()));
         }
     });
@@ -1657,6 +1659,11 @@ fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 /// A view: the window it is in and its canvas. Two windows can have canvases at the same place
 /// in their own coordinates, so the canvas alone does not tell them apart.
 pub(crate) type View = (egui::ViewportId, Rect);
+
+/// The sketch's dimensions are those view `to` drew ([`crate::per_view`]).
+pub(crate) fn turn_view(from: crate::per_view::View, to: crate::per_view::View) {
+    crate::per_view::turn(&DRAWN, &DRAWN_KEPT, from, to);
+}
 
 /// Remember what `view` drew this frame, for picking (see `DRAWN_IN`).
 #[cfg(test)]
@@ -4386,6 +4393,23 @@ pub fn drawn() -> Vec<(String, Pos2)> {
 
 #[cfg(test)]
 mod tests {
+    /// #41118: with as many views as a design can show, each picks the values it drew, also the one
+    /// that painted first, and a view that draws none takes no other's away.
+    #[test]
+    fn every_view_picks_the_values_it_drew() {
+        let views = u64::try_from(solidcraft_views::MAX_VIEWS).unwrap();
+        let text = Rect::from_center_size(Pos2::new(50.0, 50.0), vec2(20.0, 10.0));
+        let value = |n: u64| ModelDim { sketch: n, id: "d1".into(), param: None, driven: None, text, on_plane: None };
+        let (window, picked) = (egui::ViewportId::ROOT, |n: u64| model_hit_in(egui::ViewportId::ROOT, Some(n), text.center()).map(|d| d.sketch));
+        for n in 0..views {
+            set_model_drawn_in(window, Some(n), vec![value(n)]);
+        }
+        set_model_drawn_in(window, Some(views), Vec::new());
+        assert!((0..views).all(|n| picked(n) == Some(n)), "{:?}", (0..views).map(picked).collect::<Vec<_>>());
+        set_model_drawn_in(window, Some(0), Vec::new());
+        assert_eq!((picked(0), picked(1)), (None, Some(1)), "a view that draws none any more has none");
+    }
+
     /// #29997 review: switching Automatic placement off forgets the spot it chose, so Enter adds
     /// the value where the manual preview now shows it. On the old code the spot stayed and
     /// `apply_auto_spot` still sent it.

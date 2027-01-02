@@ -85,6 +85,7 @@ pub mod dialogs_appearance;
 pub mod dialogs_assembly;
 pub mod dialogs_capture;
 pub mod dialogs_cell_grid;
+pub mod dialogs_check_body;
 pub mod dialogs_clash;
 pub mod dialogs_combine;
 pub mod dialogs_constrain;
@@ -195,6 +196,7 @@ mod i18n_ui_tests;
 pub mod icon_svg;
 pub mod icons;
 pub mod import_options;
+mod inertia_about_row;
 pub mod inference;
 pub mod input_sources;
 mod insert_design_options;
@@ -398,6 +400,7 @@ pub mod pen_detection;
 pub mod pen_offer;
 pub(crate) mod pen_wheel;
 pub mod pencil;
+mod per_view;
 pub mod personal_sheet_rules;
 pub(crate) mod pick_frame;
 pub(crate) mod pick_index;
@@ -606,6 +609,7 @@ mod view_window_scale;
 pub mod view_windows;
 #[cfg(test)]
 mod view_windows_tests;
+mod view_work;
 pub mod viewport;
 mod viewport_details;
 mod viewport_layout;
@@ -2858,6 +2862,7 @@ impl SolveApp {
         solidcraft_engine::apps::set_targets(&self.preferences.app_targets);
         self.session.set_validation(self.preferences.validation);
         self.session.view_up_axis = self.cam.up;
+        plugin_events::note_camera(self);
         workspace::command_receiver(self, id, &params)?;
         print_face_ui::sync(&mut self.session, &self.preferences);
         dialogs_library::sync(&mut self.session, &self.preferences);
@@ -5238,7 +5243,7 @@ impl SolveApp {
     pub(crate) fn interactive(&self, id: &str) -> bool {
         matches!(id, "form.prototype.create" | "form.pipe" | "form.extrude" | "form.revolve" | "form.surface")
             || tools::Tool::for_command(id).is_some()
-            || dialogs::Dialog::for_command(self, id).is_some()
+            || dialogs::Dialog::opens_for(self, id)
     }
 
     /// Does `start` do something of its own with `id`, rather than run it with no values: open a
@@ -8734,7 +8739,7 @@ pub fn now_ms() -> f64 {
     use web_time::{SystemTime, UNIX_EPOCH};
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
     #[cfg(test)]
-    let ms = ms + test_support::wall_clock_skipped_ms();
+    let ms = test_support::wall_clock_stopped_at().unwrap_or(ms) + test_support::wall_clock_skipped_ms();
     ms
 }
 

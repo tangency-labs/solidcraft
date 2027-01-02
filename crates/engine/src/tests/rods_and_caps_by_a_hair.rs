@@ -46,3 +46,28 @@ fn the_common_part_of_cylinders_overlapping_by_a_hair_is_never_a_whole_one() {
         }
     }
 }
+
+/// #38726: a rod of radius 0.2 joined along the top of a 4 x 4 block, and a hole of radius 0.45 that
+/// crosses it at an angle and dips 1.5e-5 mm into its crown. The cut was refused.
+///
+/// The block is 2.9 high, its top 0.1 under the rod's axis. Over the length 4 the rod adds the part of
+/// its disc above that: 0.2^2 (2 pi/3 + sqrt(3)/4). The hole passes 0.3 above the block and
+/// takes a lens under 1e-8 mm³ from the rod, which adds one face to the part.
+#[test]
+fn a_slanted_hole_a_hair_into_a_rods_crown_cuts_it() {
+    for side in [7.0 / 25.0, -7.0 / 25.0] {
+        let (cos, sin) = (24.0 / 25.0, side);
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-2, -2, -3], "length": 4, "width": 4, "height": 2.9}));
+        run(&mut s, "solid.cylinder", json!({"base": [-2, 0, 0], "axis": [1, 0, 0], "radius": 0.2, "height": 4, "operation": "join"}));
+        let want = 16.0 * 2.9 + 4.0 * 0.04 * (2.0 * std::f64::consts::PI / 3.0 + 3.0_f64.sqrt() / 4.0);
+        let faces = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["faces"].as_u64().unwrap();
+        let before = faces(&mut s);
+        assert!(rel(volume(&mut s), want) < 1e-6, "{}", volume(&mut s));
+        let base = [-6.0 * cos, -6.0 * sin, 0.2 + 0.45 - 1.5e-5];
+        run(&mut s, "solid.cylinder", json!({"base": base, "axis": [cos, sin, 0.0], "radius": 0.45, "height": 12, "operation": "cut"}));
+        assert_eq!(s.model.state().bodies.len(), 1, "{side}");
+        assert!(rel(volume(&mut s), want) < 1e-6, "{side}: {}", volume(&mut s));
+        assert_eq!(faces(&mut s), before + 1, "{side}");
+    }
+}

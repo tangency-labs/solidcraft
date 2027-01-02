@@ -2378,17 +2378,18 @@ fn an_exploded_view_animates_apart_and_back_without_moving_the_design() {
     };
     let dir = out_dir("explode");
     let gif = dir.join("apart.gif");
-    let frames = |p: Value| {
+    let render = |p: Value, width: usize, height: usize| {
         let mut p = p;
         p["path"] = json!(gif.to_string_lossy());
-        p["width"] = json!(24);
-        p["height"] = json!(16);
+        p["width"] = json!(width);
+        p["height"] = json!(height);
         let r = super::animation::export_with(&s, &p, Some(&record)).unwrap();
         let seen = std::mem::take(&mut *seen.lock().unwrap());
         assert_eq!(r["frames"].as_u64(), Some(seen.len() as u64), "{r}");
-        assert_eq!(gif_frames(&std::fs::read(&gif).unwrap()), (24, 16, seen.len()));
+        assert_eq!(gif_frames(&std::fs::read(&gif).unwrap()), (width, height, seen.len()));
         seen
     };
+    let frames = |p| render(p, 24, 16);
     let lows = |seen: &[(Vec<[i64; 2]>, solidcraft_viewport::Camera)]| seen.iter().map(|(l, _)| l.clone()).collect::<Vec<_>>();
     // A at x 0, B at x 20: each moves 10 mm out, at a steady pace.
     let at = |x: i64| vec![[x * 1000, 0], [(20 - x) * 1000, 0]];
@@ -2402,6 +2403,16 @@ fn an_exploded_view_animates_apart_and_back_without_moving_the_design() {
     let mut framed = solidcraft_viewport::Camera::default();
     framed.fit(&solidcraft_render::view_bounds(&solidcraft_geom::Aabb3 { min: Vec3::new(-10.0, 0.0, 0.0), max: Vec3::new(40.0, 10.0, 10.0) }));
     assert!(round[0].1.target.dist(framed.target) < 1e-9 && (round[0].1.distance - framed.distance).abs() < 1e-9, "{:?}", round[0].1);
+    // A tall image must fit the horizontal excursion too, even on the way back.
+    let portrait = render(json!({"view":"Apart","back":true,"samples":5}), 16, 64);
+    assert_eq!(lows(&portrait), lows(&round));
+    assert!(portrait.iter().all(|(_, c)| *c == portrait[0].1));
+    assert!(portrait[0].1.target.dist(framed.target) < 1e-9);
+    assert!((portrait[0].1.distance - framed.distance * 4.0).abs() < 1e-9);
+    let partial = render(json!({"view":"Apart","samples":3,"camera":{"yaw":0.5}}), 16, 64);
+    assert!(partial.iter().all(|(_, c)| (c.distance - framed.distance).abs() < 1e-9 && (c.yaw - 0.5).abs() < 1e-9));
+    let keyed = render(json!({"view":"Apart","samples":3,"camera_keys":[{"at":0.0,"yaw":0.0},{"at":1.0,"yaw":1.0}]}), 16, 64);
+    assert!(keyed.iter().all(|(_, c)| (c.distance - framed.distance).abs() < 1e-9));
     // Without samples: 41 frames, or 81 with back (the middle one exploded).
     assert_eq!(frames(json!({"view": "Apart"})).len(), 41);
     let long = frames(json!({"view": "Up", "back": true}));

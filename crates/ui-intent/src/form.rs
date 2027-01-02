@@ -919,6 +919,16 @@ pub enum Control<'a> {
         /// Whether to scroll to the picked row, as one picked for the user; off once it is seen.
         reveal: Option<&'a mut bool>,
     },
+    /// [`Control::Results`] whose rows are clicked: each row is named by its group and its place in
+    /// it, both from 0. A list with another `answer` starts at its top.
+    PickedResults {
+        id: &'a str,
+        answer: u64,
+        columns: [&'a str; 2],
+        groups: Vec<ResultGroup>,
+        selected: Option<(usize, usize)>,
+        clicked: &'a mut Option<(usize, usize)>,
+    },
     FocusedExpression {
         id: &'a str,
         label: &'a str,

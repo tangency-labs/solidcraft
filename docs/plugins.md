@@ -127,8 +127,10 @@ A listener can also opt in to linked-file observations:
 "listeners": [{"entry": "refresh", "on": ["design.changed", "design.links_changed"]}]
 ```
 
-`on` must be a nonempty list of distinct events from `design.changed` and
-`design.links_changed`; either event can be declared alone. Both use the existing
+`on` must be a nonempty list of distinct events from `design.changed`,
+`design.links_changed` and `view.changed`; each can be declared alone. `view.changed`
+needs `view@0.1` instead and is described in [Reading the view](plugin-panels.md#reading-the-view).
+The two design events use the existing
 `design@0.1` capability and read-only command entries. No WIT world or interface
 changes are needed. The separate event preserves the exact payload and delivery
 conditions of existing `design.changed` listeners.
