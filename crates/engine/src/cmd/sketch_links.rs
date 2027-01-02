@@ -889,6 +889,7 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
         l.source = new.source;
         l.face_name = new.face_name;
+        l.face_name_at = new.face_name_at;
         l.edge_name = new.edge_name;
         l.read_planes = new.read_planes;
         l.numbered_piece = new.numbered_piece;

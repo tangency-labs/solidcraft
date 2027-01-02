@@ -1741,17 +1741,21 @@ fn build_to(
         };
         // One brought from outside reads nothing at a further placement.
         let linked = if brought.contains_key(&old.id) { None } else { tree.linked_bodies(old) };
-        f.remap_clone_with_frozen(
-            &features,
-            &names,
-            linked.as_ref().map_or(&bodies, |(all, _)| all),
-            &parameters,
-            Some(&placements),
-            &frozen_body_imports,
-            picked,
-        )
-        .map_err(|e| bad(CMD, format!("{}: {e}", old.name)))?;
+        let read = linked.as_ref().map_or(&bodies, |(all, _)| all);
+        // A curve on a face of a body outside the copy stays there: that face keeps its name, whatever was copied.
+        let mut outside_faces = Vec::new();
         if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
+            for link in &mut sketch.links {
+                let outside = link.source.on_one_face().is_some_and(|(body, _)| !read.contains_key(body));
+                outside_faces.push(if outside { link.face_name.take() } else { None });
+            }
+        }
+        f.remap_clone_with_frozen(&features, &names, read, &parameters, Some(&placements), &frozen_body_imports, picked)
+            .map_err(|e| bad(CMD, format!("{}: {e}", old.name)))?;
+        if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
+            for (link, name) in sketch.links.iter_mut().zip(outside_faces).filter(|(_, name)| name.is_some()) {
+                link.face_name = name;
+            }
             for placement in sketch.links.iter_mut().filter_map(|link| link.placement.as_mut()) {
                 tree.place_link(placement);
             }

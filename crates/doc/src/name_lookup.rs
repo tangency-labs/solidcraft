@@ -2301,6 +2301,19 @@ pub(crate) fn history_feature(b: &ModelBody, fid: u64) -> Option<&crate::Feature
     history_origin(b, fid).map(|o| &o.feature)
 }
 
+/// Whether the face name `name` holds the place a face has in the kernel's order (`F3:face:0`, a
+/// Midsurface's sheet), which an edit can change (#33935, #39192): as the whole name, or in it, as
+/// the face an offset was made from (`F4:inner(F3:face:0)`), a blended edge's or a neighbour's. The
+/// number an Import gives a face is its place in the file, which only another file changes.
+pub(crate) fn names_place_in_order(doc: &crate::Document, name: &str) -> bool {
+    name.match_indices(":face:").any(|(at, _)| {
+        let before = &name[..at];
+        let maker = before.trim_end_matches(|c: char| c.is_ascii_digit());
+        let id = maker.strip_suffix('F').filter(|rest| !rest.ends_with(|c: char| c.is_alphanumeric())).and(before[maker.len()..].parse().ok());
+        !id.and_then(|id| doc.feature(id)).is_some_and(|f| matches!(f.kind, FeatureKind::Import { .. }))
+    })
+}
+
 /// [`history_feature`] with the model just before the feature.
 fn history_origin(b: &ModelBody, fid: u64) -> Option<&naming::NamingOrigin> {
     let mut origin = b.names.origin.as_deref();
@@ -2950,17 +2963,24 @@ impl FaceHit {
 
 /// [`FaceHit::exact_pick`] for face `face` of body `b`.
 pub(crate) fn exact_pick_on(b: &ModelBody, face: usize, p: Vec3) -> Option<Vec3> {
+    place_on(b, face, p)?.or_else(|| b.body.point_inside_face(face).ok())
+}
+
+/// The place of pick `p` on the exact trimmed face `face` of body `b`: `p` itself while it lies on
+/// the face, else the face's point nearest `p`; `Some(None)` where that is on an edge of the face,
+/// `None` when the exact query refuses.
+pub(crate) fn place_on(b: &ModelBody, face: usize, p: Vec3) -> Option<Option<Vec3>> {
     use solidcraft_kernel::{Members, point_closest};
     let topology = b.body.topology();
     let tolerance = on_tolerance(b);
     let nearest = point_closest(p, &b.body, Members::Faces(&[face])).ok()??;
     if nearest.distance <= tolerance {
-        return Some(p);
+        return Some(Some(p));
     }
     let edges: Vec<usize> =
         (0..topology.edge_count()).filter(|&e| topology.edge_uses(e).is_some_and(|mut uses| uses.any(|u| u.face as usize == face))).collect();
     let clear = edges.is_empty() || point_closest(nearest.to, &b.body, Members::Edges(&edges)).ok()??.distance > tolerance;
-    if clear { Some(nearest.to) } else { b.body.point_inside_face(face).ok() }
+    Some(clear.then_some(nearest.to))
 }
 
 /// How near an exact face or edge of body `b` a pick lies for it to be on it: the body's own tolerance
@@ -6163,6 +6183,55 @@ mod tests {
         assert_eq!(rewritten("F1:+x|F1:+y").as_deref(), Some("F4:blend(F1:+x|F1:+z)|F1:+y"));
         assert_eq!(rewritten("F1:+y|F2:side#[F1:+x]").as_deref(), Some("F1:+y|F2:side#[F4:blend(F1:+x|F1:+z)]"));
         assert_eq!(rewritten("F1:+y|F2:side"), None);
+    }
+
+    /// #43569: a face name that is, or holds, a place in the kernel's order, in whatever part of
+    /// it, against names made from geometry and the numbers an Import gives.
+    #[test]
+    fn a_name_that_holds_a_place_in_the_kernels_order_is_told_apart() {
+        let mut doc = crate::Document::default();
+        let import = FeatureKind::Import {
+            file: "part.step".into(),
+            step: std::sync::Arc::from(""),
+            components: Vec::new(),
+            skip: Vec::new(),
+            records: None,
+            body_index: None,
+        };
+        let import = doc.add_feature(import, None).unwrap();
+        let block = FeatureKind::Box {
+            corner: crate::point_expr(Vec3::new(0., 0., 0.)),
+            length: "1".into(),
+            width: "1".into(),
+            height: "1".into(),
+            centred: false,
+            turn: None,
+            operation: Operation::NewBody,
+        };
+        let block = doc.add_feature(block, None).unwrap();
+        for name in [
+            format!("F{block}:face:0"),
+            format!("F9:inner(F{block}:face:0)"),
+            // One number of a file, one of the kernel's order.
+            format!("F9:between(F{import}:face:3,F{block}:face:0)"),
+            // No such feature, no feature at all, and a longer word that ends in the import's id.
+            "F99:face:0".to_string(),
+            "F:face:0".to_string(),
+            "face:face:0".to_string(),
+            format!("XF{import}:face:0"),
+        ] {
+            assert!(names_place_in_order(&doc, &name), "{name}");
+        }
+        for name in [
+            String::new(),
+            format!("F{block}:top"),
+            format!("F{block}:side@F9.3"),
+            format!("F{block}:surface:0"),
+            format!("F{import}:face:0"),
+            format!("F9:inner(F{import}:face:12)"),
+        ] {
+            assert!(!names_place_in_order(&doc, &name), "{name}");
+        }
     }
 
     /// Whether a saved pick still finds its face on a body is asked of every hole on a face, of
