@@ -1636,6 +1636,27 @@ fn blend_curve3d_tool_joins_two_clicked_curve_ends() {
     assert!(on(&h), "the tool stays for the next curve");
 }
 
+/// #42042: a curve end is taken from farther or nearer as the Selection distance says: 10 pixels
+/// where an edge reaches 6.
+#[test]
+fn blend_curve3d_tool_follows_the_selection_distance() {
+    let (mut h, _) = box_and_3d_sketch("Blend3dReach");
+    h.app.run("sketch.line3d", json!({"points": [[10, 0, 10], [20, 0, 10]]})).unwrap();
+    h.app.start("sketch.blend_curve3d");
+    h.frames(2);
+    let end = h.at(&json!({"world": [20, 0, 10]})).unwrap();
+    for distance in [1.0, 6.0, 12.0, 20.0] {
+        h.app.preferences.selection_distance = distance as f32;
+        let reach = distance * 10.0 / 6.0;
+        let taken = [reach - 0.3, reach + 0.3].map(|px| {
+            h.app.status = None;
+            h.step(&json!({"click": [end[0], end[1] + px]})).unwrap();
+            !h.app.status.as_ref().is_some_and(|s| s.0.contains("near an end"))
+        });
+        assert_eq!(taken, [true, false], "at {distance} pixels");
+    }
+}
+
 /// An end the tool took is let go when its curve is gone: after an undo removes the second line,
 /// a click on the first line's end takes that end first, instead of asking for a blend to a
 /// curve that is not there. Esc then lets go of it and the tool stays, as it does for a first end.

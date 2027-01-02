@@ -398,11 +398,12 @@ pub(crate) fn hash_picks(app: &SolveApp, h: &mut impl std::hash::Hasher) {
     }
 }
 
-/// The nearest centreline within [`TUBE_PX`] of `pos`.
+/// The nearest centreline within [`TUBE_PX`] of `pos`, at the usual selection distance.
 pub(crate) fn tube_near(app: &SolveApp, proj: &crate::viewport::Proj, pos: egui::Pos2) -> Option<Hit> {
+    let scale = crate::viewport::pick_scale(app);
     tubes(app)
         .iter()
-        .filter_map(|c| Some((crate::viewport::seg_dist(pos, proj.to_screen(c.a)?, proj.to_screen(c.b)?), c)))
+        .filter_map(|c| Some((crate::viewport::seg_dist(pos, proj.to_screen(c.a)?, proj.to_screen(c.b)?) / scale, c)))
         .filter(|(d, _)| *d < TUBE_PX)
         .min_by(|x, y| x.0.total_cmp(&y.0))
         .map(|(_, c)| Hit::Centreline { line: c.id.clone() })

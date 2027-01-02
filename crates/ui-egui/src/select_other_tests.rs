@@ -1351,6 +1351,63 @@ fn the_selection_distance_decides_how_near_a_pick_must_be() {
     assert_eq!(h.app.preferences.selection_distance, 3.0);
 }
 
+/// #42042: what the sketch tools and windows look for on their own follows the setting as the picks
+/// do: a corner to round, the preview handle of a spline, and the middle of a line or an edge.
+#[test]
+fn what_sketch_tools_pick_on_their_own_follows_the_selection_distance() {
+    use crate::viewport::projection;
+    let sketched = |command: &str, params: Value| {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.set_origin_shown(false);
+        h.app.run("solid.box", json!({"length":40,"width":40,"height":10,"corner":[0,-60,-10],"body_name":"Plate"})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let id = h.app.run(command, params).unwrap()["curves"][0].as_str().unwrap().to_owned();
+        h.app.run("sketch.options", json!({"snap":false,"show_dimensions":false,"show_constraints":false})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.view", json!({"view":"fit"}));
+        h.frames(2);
+        (h, id)
+    };
+    let at = |h: &Harness, x: f64, y: f64| {
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        (proj, proj.to_screen(Vec3::new(x, y, 0.0)).unwrap())
+    };
+    for distance in [1.0, 6.0, 12.0, 20.0_f32] {
+        // Each reaches 8 pixels where an edge reaches 6.
+        let inside = |what: &str, near: &mut dyn FnMut(f32) -> bool| {
+            let reach = distance * 8.0 / 6.0;
+            assert_eq!([reach - 0.3, reach + 0.3].map(near), [true, false], "{what} at {distance} pixels");
+        };
+        let (mut h, _) = sketched("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]}));
+        h.app.preferences.selection_distance = distance;
+        h.step(&json!({"start":"sketch.fillet"})).unwrap();
+        let (proj, corner) = at(&h, 40.0, 0.0);
+        inside("a corner", &mut |px| crate::sketch_modify_ui::corner_hit(&h.app, &proj, corner + egui::vec2(px, 0.0)).is_some());
+
+        let (mut h, spline) = sketched("sketch.spline.fit_point", json!({"points":[[0,0],[20,0],[40,0]]}));
+        h.app.preferences.selection_distance = distance;
+        h.app.session.selection = vec![Sel::SketchCurve { id: spline, sketch: None }];
+        h.frames(2);
+        let (proj, line) = at(&h, 1.0, 0.0);
+        inside("a handle", &mut |px| crate::viewport::preview_handle_line_at(&h.app, None, &proj, line + egui::vec2(0.0, px)).is_some());
+
+        // Coincident takes the middle there, and the whole line or edge farther along.
+        for (what, y) in [("a line's middle", 0.0), ("an edge's middle", -20.0)] {
+            inside(what, &mut |px| {
+                let (mut h, _) = sketched("sketch.line", json!({"points":[[0,0],[40,0]],"connect":false,"infer":false}));
+                h.app.preferences.selection_distance = distance;
+                h.app.start("sketch.constraint.coincident");
+                let (_, middle) = at(&h, 20.0, y);
+                h.step(&json!({"click":[middle.x + px, middle.y]})).unwrap();
+                let picks = h.app.tool.as_ref().unwrap().picks.clone();
+                assert_eq!(picks.len(), 1, "{what} at {distance}, {px} pixels off");
+                picks[0].contains("midpoint")
+            });
+        }
+    }
+}
+
 #[test]
 fn hidden_edge_mode_is_scoped_and_invalidates_hover_without_pointer_motion() {
     use crate::viewport::{Hit, pick_all, pick_cached, projection};

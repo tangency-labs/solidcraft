@@ -244,7 +244,8 @@ const AXIS_END_ON: f64 = 0.999;
 /// The 3D Blend Curve tool's command: it takes two curve ends, not points.
 const BLEND: &str = "sketch.blend_curve3d";
 
-/// How near the cursor a curve end is picked by the 3D Blend Curve tool (screen px).
+/// How near the cursor a curve end is picked by the 3D Blend Curve tool (screen px, at the usual
+/// selection distance).
 const END_REACH: f32 = 10.0;
 
 /// An end of a 3D curve of the sketch being edited: the sketch, the curve, which end, and where
@@ -641,6 +642,7 @@ fn end_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<CurveEnd> {
     let st = crate::open_meshing::session_world(&app.session);
     let sketch = app.session.active_sketch?;
     let ss = st.sketch(sketch)?;
+    let scale = crate::viewport::pick_scale(app);
     ss.sketch
         .wires
         .iter()
@@ -648,7 +650,7 @@ fn end_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<CurveEnd> {
         .flat_map(|w| [(w, WireEnd::Start, w.pts.first()), (w, WireEnd::End, w.pts.last())])
         .filter_map(|(w, end, at)| {
             let at = *at?;
-            let away = (proj.to_screen(at)? - pos).length();
+            let away = (proj.to_screen(at)? - pos).length() / scale;
             (away < END_REACH).then(|| (away, CurveEnd { sketch, curve: w.id.clone(), end, at }))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))

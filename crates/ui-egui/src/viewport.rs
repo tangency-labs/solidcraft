@@ -6827,6 +6827,7 @@ pub(crate) fn preview_handle_line_at(
     let st = crate::open_meshing::shown_world(app);
     let ss = st.sketch(sid)?;
     let (shown, _) = shown_spline_handles(tool.or(app.tool.as_ref()), &ss.sketch, &app.session.selection);
+    let scale = pick_scale(app);
     let mut best: Option<(f32, String, usize, Vec2, Vec2)> = None;
     for id in shown {
         let Some(curve) = ss.sketch.curve_index(&id) else { continue };
@@ -6837,7 +6838,7 @@ pub(crate) fn preview_handle_line_at(
             let (Some(a), Some(b)) = (proj.to_screen(ss.plane.to_world(guide.mirror)), proj.to_screen(ss.plane.to_world(guide.handle))) else {
                 continue;
             };
-            let dd = seg_dist(at, a, b) - 2.0;
+            let dd = seg_dist(at, a, b) / scale - 2.0;
             if dd < 6.0 && best.as_ref().is_none_or(|b| dd < b.0) {
                 best = Some((dd, id.clone(), k, guide.mirror, guide.handle));
             }
