@@ -2161,10 +2161,13 @@ fn status_is_no_answer<T>(r: Result<T>) -> Result<Option<T>> {
 /// given order: row `f` holds one entry per point, `None` where the face's shape or the solve
 /// answers with a status ([`SolidError::is_status_answer`]: no answer for that pair, which is no
 /// failure of the pass), and `None` where no point of face `f` comes within `reach` of that
-/// point. A cancellation, an unported stage and every other error fail the whole call.
+/// point. A cancellation, an unported stage and every other error but the one below fail the whole
+/// call.
 ///
 /// Not upstream. A face lies inside its own box ([`face_bounding_box`]), so a point that box does
-/// not hold within `reach` is further than `reach` from the face, and the face is not solved on.
+/// not hold within `reach` is further than `reach` from the face, and the face is not solved on. A
+/// face whose box answers with a status is solved on for every point, and a broken face that can't
+/// be boxed at all ([`SolidError::InvalidInput`]) has no answer for any.
 /// A caller that keeps only distances within `reach` therefore reads what
 /// [`face_closest_point_in_shape`] gives face by face, including the nearest face to each point
 /// whenever that distance is within `reach`. The box is the kernel's own, never an approximation
@@ -2192,13 +2195,20 @@ pub fn faces_closest_distances_within(
     // the solver's objects below hold it for the rest of the pass.
     let mut work = Vec::new();
     for (fi, face) in faces.iter().enumerate() {
-        let box3 = face_bounding_box(&*k, brep, *face, false)?;
-        let near: Vec<usize> = points
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| box3.contains_point(**p, reach))
-            .map(|(j, _)| j)
-            .collect();
+        let near: Vec<usize> = match face_bounding_box(&*k, brep, *face, false) {
+            Ok(box3) => points
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| box3.contains_point(**p, reach))
+                .map(|(j, _)| j)
+                .collect(),
+            // No box rules the face out: the solve decides, and a status from it costs this
+            // face's answers alone.
+            Err(e) if e.is_status_answer() => (0..points.len()).collect(),
+            // A broken face, such as one without a surface, has no distance to any point.
+            Err(SolidError::InvalidInput { .. }) => Vec::new(),
+            Err(e) => return Err(e),
+        };
         let shape = if near.is_empty() {
             None
         } else {
@@ -5312,6 +5322,36 @@ mod tests {
         let id = BrepId::from_index(0);
         let got = nearest_face_distances(&mut k, &mut b, id, &faces, &[top], 0.0).unwrap();
         assert!(got[0].is_some_and(|d| d.distance < 1e-6), "{got:?}");
+    }
+
+    /// A face that can't be boxed (here: without its surface) loses its own answers, and every
+    /// other face keeps the distance it had (#42291).
+    #[test]
+    fn a_face_without_a_box_loses_only_its_own_distances() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0)
+                .unwrap();
+        let faces = get_faces(&b).unwrap();
+        let points = [Point3::new(0.5, 1.0, 5.0), Point3::new(4.0, 1.0, 1.5)];
+        let id = BrepId::from_index(0);
+        let whole =
+            faces_closest_distances_within(&mut k, &mut b, id, &faces, &points, 1e3).unwrap();
+        assert!(whole.iter().flatten().all(Option::is_some), "{whole:?}");
+        for (broken, face) in faces.iter().enumerate() {
+            let surface = b.face_mut(*face).unwrap().surface.take();
+            assert!(face_bounding_box(&k, &b, *face, false).is_err());
+            let rows =
+                faces_closest_distances_within(&mut k, &mut b, id, &faces, &points, 1e3).unwrap();
+            for (f, (row, before)) in rows.iter().zip(&whole).enumerate() {
+                if f == broken {
+                    assert!(row.iter().all(Option::is_none), "{row:?}");
+                } else {
+                    assert_eq!(row, before, "face {f} beside the broken face {broken}");
+                }
+            }
+            b.face_mut(*face).unwrap().surface = surface;
+        }
     }
 
     /// Each pair of [`faces_closest_distances_within`] answers as
