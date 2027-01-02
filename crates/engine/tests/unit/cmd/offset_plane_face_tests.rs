@@ -137,6 +137,57 @@ fn offset_plane_redefined_on_itself_is_refused() {
     assert!((plane(&s, "Side").origin.y + 7.0).abs() < 1e-9, "{:?}", plane(&s, "Side"));
 }
 
+/// Editing a plane to stand on a plane or axis that was itself built on it failed with "plane
+/// offsets nested too deeply" or "construction axis `Ax` has no geometry". Both say why now, and
+/// the design is left as it was.
+#[test]
+fn plane_redefined_on_what_was_built_on_it_is_refused() {
+    let mut s = crate::session();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Pa"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "Pa", "offset": 5, "name": "Pb"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "Pb", "offset": 5, "name": "Pc"}));
+    run(&mut s, "construct.axis.two_planes", json!({"a": "Pb", "b": "XZ", "name": "Ax"}));
+    run(&mut s, "construct.point.three_planes", json!({"a": "Pb", "b": "XZ", "c": "YZ", "name": "Pt"}));
+    let saved = s.doc.to_json();
+    let redefine = |command: &str, params: Value| json!({"feature": "Pa", "command": command, "params": params});
+    for (p, used) in [
+        (redefine("construct.plane.offset", json!({"base": "Pc", "offset": 1})), "Pc"),
+        (redefine("construct.plane.midplane", json!({"a": "XY", "b": "Pb"})), "Pb"),
+        (redefine("construct.plane.at_angle", json!({"base": "XY", "axis": "Ax", "angle": 10})), "Ax"),
+        (redefine("construct.plane.square_to_line", json!({"line": {"axis": "X"}, "point": {"construct_point": "Pt"}})), "Pt"),
+    ] {
+        let e = s.execute("timeline.redefine", &p).unwrap_err().to_string();
+        assert!(e.contains(&format!("{used} is built on Pa, so Pa can't be built on {used}")), "{p}: {e}");
+        assert_eq!(s.doc.to_json(), saved, "{p}");
+    }
+    let pb = s.doc.features.iter().find(|f| f.name == "Pb").unwrap().id;
+    let e = s
+        .execute("timeline.edit", &json!({"feature": "Pa", "set": {"plane.base": {"type": "construction", "feature": pb}}}))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("Pb is built on Pa, so Pa can't be built on Pb"), "{e}");
+    assert_eq!(s.doc.to_json(), saved);
+    // A plane made after it that does not use it is still a base it can be moved to.
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Free"}));
+    run(&mut s, "timeline.redefine", redefine("construct.plane.offset", json!({"base": "Free", "offset": 1})));
+    assert!((plane(&s, "Pc").origin.z - 41.0).abs() < 1e-9, "{:?}", plane(&s, "Pc"));
+}
+
+/// The same for a plane that stands on a face, which answered that it "can't be built on itself"
+/// without saying which geometry brought it back to itself.
+#[test]
+fn face_plane_redefined_on_what_was_built_on_it_names_it() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [10, 0, 0]}));
+    run(&mut s, "construct.plane.offset", json!({"base": {"face": [30, 0, 10]}, "offset": 10, "name": "Side"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "Side", "offset": 5, "name": "Far"}));
+    let saved = s.doc.to_json();
+    let p = json!({"feature": "Side", "command": "construct.plane.offset", "params": {"base": "Far", "offset": 1}});
+    let e = s.execute("timeline.redefine", &p).unwrap_err().to_string();
+    assert!(e.contains("Far is built on Side, so Side can't be built on Far"), "{e}");
+    assert_eq!(s.doc.to_json(), saved);
+}
+
 /// A flat face of a sheet is kept by its name, as a sketch on it is (the model's name, after what
 /// made it, #7990): the plane follows the flange when the sheet changes (it stayed where the face
 /// was picked).

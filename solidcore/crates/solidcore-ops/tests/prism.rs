@@ -2206,23 +2206,31 @@ fn line_family_record_admission_bounds_conversion_before_geometry() {
         Err(Invalid("input piece budget exhausted")),
         "the exact ceiling remains inclusive"
     );
-    let circle = Loop2::circle(v(0.0, 0.0), 5.0);
+    let outer_circle = Loop2::circle(v(0.0, 0.0), 5.0);
     region = Region2 {
-        outer: circle.clone(),
-        holes: vec![circle.clone(), circle],
+        outer: outer_circle.clone(),
+        holes: vec![
+            Loop2::circle(v(-2.0, 0.0), 1.0),
+            Loop2::circle(v(2.0, 0.0), 1.0),
+        ],
+    };
+    assert!(
+        clip_line_family(&families, &region).is_ok_and(|marks| !marks.is_empty()),
+        "multiple disjoint circular holes inside a circular outer boundary must hatch"
+    );
+    region = Region2 {
+        outer: outer_circle,
+        holes: vec![Loop2::default(); solidcore::prism::profile::line_family::MAX_INPUT_PIECES + 1],
     };
     assert_eq!(
         clip_line_family(&families, &region),
-        Err(Invalid("not supported yet: multiple circular hatch holes"))
+        Err(Invalid("too many region holes"))
     );
     region = Region2 {
         outer: Loop2 {
             segs: vec![line; 3],
         },
-        holes: vec![
-            Loop2::default();
-            solidcore::prism::profile::line_family::MAX_INPUT_PIECES / 3 + 1
-        ],
+        holes: vec![Loop2::default(); solidcore::prism::profile::line_family::MAX_INPUT_PIECES + 1],
     };
     assert_eq!(
         clip_line_family(&families, &region),
@@ -4075,6 +4083,76 @@ fn a_section_keeps_its_area_at_a_coarse_tolerance_and_on_a_very_thin_strip() {
             (found - expected).abs() < 1e-6 * expected,
             "{name}: {found}"
         );
+    }
+}
+
+/// #44111: a face too narrow for a look beside its edges still tells by how the body turns at them
+/// where the material ends. A strip 3e-5 wide has 12.6 x 3e-5 = 0.000378 of top; a slot and a
+/// pocket that narrow leave 14 x 9 = 126 less their mouth at the top, and all of it at their floor.
+#[test]
+fn a_plane_on_a_face_of_almost_no_width_sections_the_body_there() {
+    all_fixes();
+    let narrow = 3e-5;
+    let cut = |at: [f64; 3], size: [f64; 3]| {
+        solidcore_ops::boolean::boolean(
+            make_box([0.0; 3], [14.0, 9.0, 6.0]).unwrap(),
+            make_box(at, size).unwrap(),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let strip = make_box([0.0; 3], [12.6, narrow, 7.0]).unwrap();
+    let slot = cut([-1.0, 4.0, 4.0], [16.0, narrow, 3.0]);
+    let pocket = cut([5.0, 4.0, 4.0], [3.5, narrow, 3.0]);
+    let cases = [
+        ("a strip's top", &strip, 7.0, 12.6 * narrow),
+        ("a strip's bottom", &strip, 0.0, 12.6 * narrow),
+        ("a slot's mouth", &slot, 6.0, 126.0 - 14.0 * narrow),
+        ("a slot's floor", &slot, 4.0, 126.0),
+        ("a pocket's mouth", &pocket, 6.0, 126.0 - 3.5 * narrow),
+        ("a pocket's floor", &pocket, 4.0, 126.0),
+    ];
+    for (name, body, z, expected) in cases {
+        let regions = plane_section_regions(body, &level(z), 1e-6)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let found = regions.iter().map(area).sum::<f64>();
+        assert!(
+            (found - expected).abs() < 1e-7 * expected,
+            "{name}: {found}, not {expected}"
+        );
+    }
+}
+
+/// #44111: only curves near each other are compared, and each hole of a plate still counts once:
+/// at its top, at its bottom and half way down, a plate 91 x 91 with 12 x 12 round holes of radius
+/// 2 has 91^2 - 144 x 4 pi, in one region with 144 holes.
+#[test]
+fn a_plane_on_the_top_of_a_plate_leaves_out_each_of_its_many_holes() {
+    all_fixes();
+    let mut plate = rectangle(v(0.0, 0.0), v(91.0, 91.0));
+    plate.holes = (0..144)
+        .map(|i| {
+            let (column, row) = (f64::from(i % 12 + 1), f64::from(i / 12 + 1));
+            Loop2 {
+                segs: vec![Seg2::Arc {
+                    center: v(7.0 * column, 7.0 * row),
+                    radius: 2.0,
+                    start: 0.0,
+                    sweep: -TAU,
+                }],
+            }
+        })
+        .collect();
+    let body = extrude_planar_regions(&Plane::XY, &[plate], 0.0, 5.0).unwrap();
+    let expected = 91.0 * 91.0 - 144.0 * 4.0 * PI;
+    for z in [0.0, 2.5, 5.0] {
+        let regions =
+            plane_section_regions(&body, &level(z), 1e-6).unwrap_or_else(|e| panic!("{z}: {e:?}"));
+        assert_eq!(regions.len(), 1, "{z}");
+        assert_eq!(regions[0].holes.len(), 144, "{z}");
+        let found = area(&regions[0]);
+        assert!((found - expected).abs() < 1e-6, "{z}: {found}");
     }
 }
 

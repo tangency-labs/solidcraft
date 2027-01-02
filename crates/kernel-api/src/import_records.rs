@@ -237,15 +237,34 @@ pub struct RecordBody {
     /// leaves this empty and keeps the original body's list. Older records omit it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unchecked_faces: Vec<usize>,
+    /// The body in the words of the kernel that holds it, for one solidcore did not make: it has no
+    /// [`RecordBody::brep`] then, and its `face_origin` counts that kernel's faces. Only that kernel
+    /// reads it back; elsewhere the body is left out by name, and stays in the design as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_form: Option<KernelForm>,
+}
+
+/// A body as its kernel writes it to be kept in a design ([`crate::HeldBody::write_form`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelForm {
+    /// The kernel's name.
+    pub kernel: String,
+    /// The version of the kernel that wrote it.
+    pub version: String,
+    pub text: String,
 }
 
 impl RecordBody {
     /// Whether its record is no solid: a sheet, or a body with an edge that bounds a face on one
     /// side only. A solid that lost faces can still list a closed region beside its open shells.
     /// The body made of it is then a surface body, with no volume. A copy
-    /// ([`RecordBody::copy_of`]) or a mesh has no record to ask.
+    /// ([`RecordBody::copy_of`]) or a mesh has no record to ask, and one in its kernel's own form
+    /// ([`RecordBody::own_form`]) says it with `sheet`.
     pub fn is_open(&self) -> bool {
-        self.brep.as_ref().is_some_and(|b| self.sheet || b.material_regions().is_empty() || b.edges.iter().any(|e| e.uses.len() == 1))
+        match &self.brep {
+            Some(b) => self.sheet || b.material_regions().is_empty() || b.edges.iter().any(|e| e.uses.len() == 1),
+            None => self.sheet && self.own_form.is_some(),
+        }
     }
 }
 
