@@ -20,6 +20,7 @@ mod plane_trim;
 #[path = "eval_step_solves.rs"]
 mod step_solves;
 
+use crate::file_hash::FileHasher;
 pub(crate) use placed_mesh::MeshCell;
 use placed_mesh::MeshRead;
 pub use placed_mesh::MissingReference;
@@ -1021,7 +1022,7 @@ impl ModelBody {
         if key == 0 {
             return None;
         }
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = FileHasher::default();
         key.hash(&mut h);
         self.source_transform.iter().flatten().for_each(|v| v.to_bits().hash(&mut h));
         Some(h.finish())
@@ -3419,7 +3420,7 @@ impl ModelState {
     fn digest_along(&self, along: &along::Along) -> u64 {
         #[cfg(test)]
         cost_tests::count_state_digest();
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = FileHasher::default();
         along.digests().hash(&mut h);
         for s in &self.sketches {
             s.feature.hash(&mut h);
@@ -3950,7 +3951,7 @@ fn parted_along_edges(split: &kernel::Body, from: &[usize], pieces: &[usize], al
 /// The key [`ModelState::stamp`] gives body `name` that a feature evaluated with cache key `key`
 /// made or changed.
 fn made_body_key(key: u64, name: &str) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     (key, name).hash(&mut h);
     h.finish()
 }
@@ -5468,7 +5469,7 @@ impl SolvedSketch {
     /// Its evaluation-cache key: a digest of its plane and its solved geometry to the quantum
     /// ([`fingerprint_sketch`]), and whether it solved.
     fn key(&self) -> u64 {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = FileHasher::default();
         serde_json::to_string(&self.plane).unwrap_or_default().hash(&mut h);
         let mut sketch = self.sketch.clone();
         fingerprint_sketch(&mut sketch);
@@ -6381,7 +6382,7 @@ fn splits_an_offset_body(doc: &Document, f: &Feature) -> bool {
 }
 
 fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, Value>, rolled_back: bool, steps: &ImportDigests) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     prev.hash(&mut h);
     rolled_back.hash(&mut h);
     vals.get(DESIGN_LEN).map(|v| v.v.to_bits()).hash(&mut h);
@@ -7879,7 +7880,7 @@ pub fn mesh_content_digest(mesh: &crate::MeshData) -> u64 {
     #[cfg(test)]
     cost_tests::count(|c| c.mesh_digested += 1);
     let canon = |v: f64| if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() };
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     mesh.positions.len().hash(&mut h);
     for &coordinate in mesh.positions.iter() {
         canon(coordinate).hash(&mut h);
@@ -7911,7 +7912,7 @@ fn records_digest(records: &kernel::ImportRecords) -> u64 {
 fn step_text_digest(text: &str) -> u64 {
     #[cfg(test)]
     cost_tests::count(|c| c.digested += 1);
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     text.hash(&mut h);
     h.finish()
 }
@@ -9162,7 +9163,7 @@ fn chain_fingerprint_unsalted(
             .filter_map(|sk| doc.feature(sk).map(|g| (sk, g.name.as_str())))
             .collect();
         if !missing.is_empty() {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let mut h = FileHasher::default();
             fp.hash(&mut h);
             missing.hash(&mut h);
             fp = h.finish();
@@ -9178,7 +9179,7 @@ fn chain_fingerprint_unsalted(
         && let FeatureKind::Extrude { sketch, .. } = &f.kind
         && let Some(st) = st
     {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = FileHasher::default();
         fp.hash(&mut h);
         if let Some(bodies) = finite_seed_body_reads(doc, f, st) {
             for body in bodies {
@@ -9197,7 +9198,7 @@ fn chain_fingerprint_unsalted(
     }
     // Sheet metal features also depend on the rules (and the parameters they use).
     if f.kind.is_sheet() {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = FileHasher::default();
         fp.hash(&mut h);
         serde_json::to_string(&doc.sheet).unwrap_or_default().hash(&mut h);
         for r in &doc.sheet.rules {
@@ -9207,7 +9208,7 @@ fn chain_fingerprint_unsalted(
     }
     // Plastic features take defaults from the plastic rules.
     if f.kind.is_plastic() && !doc.plastic.is_empty() {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = FileHasher::default();
         fp.hash(&mut h);
         serde_json::to_string(&doc.plastic).unwrap_or_default().hash(&mut h);
         for r in &doc.plastic.rules {
@@ -9218,13 +9219,13 @@ fn chain_fingerprint_unsalted(
     // A frame member is built turned by the Rotate steps after it, which the chain up to it
     // doesn't cover.
     if let Some(turns) = turns_digest(doc, vals, f) {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = FileHasher::default();
         fp.hash(&mut h);
         turns.hash(&mut h);
         fp = h.finish();
     }
     if let Some(suppressed) = blend_suppressed_makers_digest(doc, f) {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = FileHasher::default();
         fp.hash(&mut h);
         suppressed.hash(&mut h);
         fp = h.finish();
@@ -9236,7 +9237,7 @@ fn chain_fingerprint_unsalted(
         && bodies.is_empty()
         && !features.is_empty()
     {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = FileHasher::default();
         fp.hash(&mut h);
         // When frame members become patternable or mirrorable, fold `turns_digest` into the replay.
         let mut named_body_edit = false;
@@ -9273,7 +9274,7 @@ fn chain_fingerprint_unsalted(
 /// then as they were before Rotate steps.
 fn turns_digest(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature) -> Option<u64> {
     let FeatureKind::FrameMember { .. } = &f.kind else { return None };
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     let mut any = false;
     for step in frame_member::turn_steps(doc, crate::FeatureId(f.id)) {
         any = true;
@@ -9365,7 +9366,7 @@ fn construct_digest(
     if matches!(f.kind, FeatureKind::Import { .. }) || constructions.is_empty() {
         return 0;
     }
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     let mut todo: Vec<&Feature> = vec![f];
     if let FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } = &f.kind {
         todo.extend(features.iter().filter_map(|id| source_feature(doc, *id).ok()));
@@ -9452,7 +9453,7 @@ fn shared_context_digest(doc: &Document, vals: &BTreeMap<String, Value>) -> u64 
 }
 
 fn digest_context(doc: &Document, vals: &BTreeMap<String, Value>, body_components: bool) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     doc.units.hash(&mut h);
     serde_json::to_string(&doc.sheet).unwrap_or_default().hash(&mut h);
     serde_json::to_string(&doc.plastic).unwrap_or_default().hash(&mut h);
@@ -9509,13 +9510,13 @@ impl ComponentDigests {
         for c in &doc.components {
             by_id.entry(c.id).or_insert(c);
         }
-        let mut missing_h = std::collections::hash_map::DefaultHasher::new();
+        let mut missing_h = FileHasher::default();
         0u8.hash(&mut missing_h);
         let missing_chain = missing_h.finish();
 
         let mut chains: std::collections::HashMap<u64, u64> = std::collections::HashMap::with_capacity(by_id.len());
         for &id in by_id.keys() {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let mut h = FileHasher::default();
             let mut c = id;
             for _ in 0..=crate::MAX_PLACEMENT_DEPTH {
                 match by_id.get(&c) {
@@ -9571,7 +9572,7 @@ impl ComponentDigests {
                 ids.insert(comp);
             }
         }
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = FileHasher::default();
         for id in ids {
             (id, self.chain(id)).hash(&mut h);
         }
@@ -9603,7 +9604,7 @@ impl ComponentDigests {
                 ids.insert(c);
             }
         }
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = FileHasher::default();
         for id in ids {
             (id, self.chain(id)).hash(&mut h);
         }
@@ -9618,7 +9619,7 @@ fn validation_digest(validation: kernel::Validation) -> u64 {
     match validation {
         kernel::Validation::EachStep => 0,
         v => {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let mut h = FileHasher::default();
             ("validation", v.id()).hash(&mut h);
             h.finish()
         }
@@ -9653,7 +9654,7 @@ pub(crate) fn build_digest(rigor: kernel::rigor::Rigor) -> u64 {
     if made_by.is_solidcore() {
         return certify_digest(rigor);
     }
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     ("kernel route", certify_digest(rigor), made_by).hash(&mut h);
     h.finish()
 }
@@ -9892,7 +9893,7 @@ fn legacy_current(doc: &Document, f: &Feature, before: &ModelState, after: &Mode
 /// definitions (patterns and mirrors of features) also take the chain fingerprint, which covers
 /// every earlier definition.
 fn cache_key(f: &Feature, chain_fp: u64, local: u64, ctx: u64, state: u64) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     local.hash(&mut h);
     ctx.hash(&mut h);
     state.hash(&mut h);
@@ -10269,7 +10270,7 @@ struct Start<'a> {
 struct ReadsKey {
     read: Reads,
     /// The hash of the feature's own inputs, which what it reads goes after.
-    own: std::collections::hash_map::DefaultHasher,
+    own: FileHasher,
     key: std::cell::OnceCell<u64>,
 }
 
@@ -10352,7 +10353,7 @@ fn whole_extrude_sketch_key(f: &Feature, st: &ModelState) -> Option<(u64, u64)> 
     if !ss.sketch.curves.iter().any(|c| c.construction) {
         return None;
     }
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     "whole extrusion profile".hash(&mut h);
     serde_json::to_vec(&ss.plane).ok()?.hash(&mut h);
     ss.report.ok().hash(&mut h);
@@ -10408,7 +10409,7 @@ fn hash_thread_info(t: &crate::ThreadInfo, h: &mut impl Hasher) {
 }
 
 fn missing_sketches_digest(doc: &Document, f: &Feature, st: &ModelState) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     let mut any = false;
     for id in f.kind.input_sketches() {
         if st.sketch(id).is_none() {
@@ -10517,7 +10518,7 @@ impl EvalKey {
         let parts = (fp, local, reached, st_digest);
         let read = f.reads(doc, vals, st).or_else(|| hole_reads(doc, vals, f, st));
         let reads = read.map(|read| {
-            let mut own = std::collections::hash_map::DefaultHasher::new();
+            let mut own = FileHasher::default();
             if read.import {
                 "import-reads".hash(&mut own);
                 own_inputs(doc, vals, f, local, shared, steps, &mut own);
@@ -10530,7 +10531,7 @@ impl EvalKey {
         // An import's key of what it reads holds whatever bodies come before it already
         // ([`ImportChange`]): it has no relative form of its own.
         let relative = reads.as_ref().map(|reads| &reads.read).filter(|read| !read.import && !matches!(&f.kind, FeatureKind::Pattern { pattern: crate::PatternKind::Rectangular { distance1, distance2, .. }, .. } if *distance1 == crate::PatternDistance::CountTotal || *distance2 == crate::PatternDistance::CountTotal)).map(|read| {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let mut h = FileHasher::default();
             "relative".hash(&mut h);
             own_inputs(doc, vals, f, local, shared, steps, &mut h);
             // Its own component (and any component whose body or sketch it reads) with its
@@ -10728,7 +10729,7 @@ fn hole_cuts_in_its_frame(doc: &Document, f: &Feature, st: &ModelState) -> bool 
 /// reach (`size`, `reach`), which set its tolerances, whether it has bodies to cut, and whether the
 /// bodies it reads (`read`) are envelopes or meshes.
 fn hole_extra(st: &ModelState, f: &Feature, size: f64, reach: f64, read: &[usize]) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     "hole along its axis".hash(&mut h);
     size.to_bits().hash(&mut h);
     reach.to_bits().hash(&mut h);
@@ -12341,31 +12342,6 @@ fn path_frame(doc: &Document, path: &[u64]) -> Option<Mat> {
         c = o.component;
     }
     Some(m)
-}
-
-/// The hasher of what a design file keeps of placements ([`placement_digest`]): std's, with every
-/// length and count hashed as 8 bytes. A `usize` is 4 bytes in a browser, so a list's length made the
-/// digest of the same placements another one there, and the cables of a design saved on a desktop
-/// were made again at every open. On a 64-bit machine the digests are those of older files.
-#[derive(Debug, Default)]
-struct FileHasher(std::collections::hash_map::DefaultHasher);
-
-impl Hasher for FileHasher {
-    fn finish(&self) -> u64 {
-        self.0.finish()
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        self.0.write(bytes);
-    }
-
-    fn write_usize(&mut self, n: usize) {
-        self.0.write_u64(n as u64);
-    }
-
-    fn write_isize(&mut self, n: isize) {
-        self.0.write_i64(n as i64);
-    }
 }
 
 /// Hash a placement on a grid far finer than anything a design shows ([`QUANTUM`] mm, a
@@ -18739,7 +18715,7 @@ impl Model {
 /// A digest of the results' features and fingerprints, which proves they are still the ones
 /// [`Model::mark_fingerprinted`] saw (whatever changed them since).
 fn fingerprints_digest(results: &[FeatureResult]) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     results.len().hash(&mut h);
     for r in results {
         r.id.hash(&mut h);
@@ -24145,7 +24121,7 @@ fn blend_suppressed_makers_digest(doc: &Document, f: &Feature) -> Option<u64> {
         return None;
     }
     if let FeatureKind::Mirror { bodies, combine: false, .. } = &f.kind {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = FileHasher::default();
         "mirror-suppressed-makers".hash(&mut h);
         let mut any = false;
         for (k, n) in bodies.iter().enumerate() {
@@ -24160,7 +24136,7 @@ fn blend_suppressed_makers_digest(doc: &Document, f: &Feature) -> Option<u64> {
         return None;
     };
     let mut any = false;
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     "blend-suppressed-makers".hash(&mut h);
     if let Some(n) = body
         && let Some(maker) = suppressed_body_maker(doc, f, &n.0)
@@ -33907,7 +33883,7 @@ pub fn missing_copied_bodies(doc: &Document, st: &ModelState, f: &Feature) -> BT
 /// they are, and the pattern that skips each. The bodies of `st` are the same whether an instance
 /// is skipped or no longer made, and the one is left out where the other fails (#37850).
 fn skipped_sources_digest(doc: &Document, f: &Feature, st: &ModelState) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     let mut any = false;
     for (k, why) in missing_copied_bodies(doc, st, f) {
         if let MissingBody::Skipped(by) = why {
@@ -54386,7 +54362,7 @@ mod fingerprint_tests {
     /// count are 8 bytes each, as a 64-bit machine hashed them before, and not 4 as in a browser
     /// (#45882). A path of two occurrences is its length, 2, and its two ids.
     #[test]
-    fn what_a_file_keeps_of_placements_counts_lengths_in_eight_bytes_everywhere() {
+    fn what_a_file_keeps_counts_lengths_and_choices_in_eight_bytes_everywhere() {
         let digest = |write: &dyn Fn(&mut FileHasher)| {
             let mut h = FileHasher::default();
             write(&mut h);
@@ -54396,6 +54372,9 @@ mod fingerprint_tests {
         let words = digest(&|h| [2_u64, 7, 9].iter().for_each(|n| h.write_u64(*n)));
         assert_eq!(digest(&|h| path.hash(h)), words);
         assert_eq!(digest(&|h| 5_usize.hash(h)), digest(&|h| 5_u64.hash(h)));
+        // So is which one of a choice it is.
+        assert_eq!(digest(&|h| None::<u64>.hash(h)), digest(&|h| h.write_i64(0)));
+        assert_eq!(digest(&|h| Some(7_u64).hash(h)), digest(&|h| [1_i64, 7].iter().for_each(|n| h.write_i64(*n))));
         // The numbers in the files saved so far stay right.
         let mut std_hasher = std::collections::hash_map::DefaultHasher::new();
         [2_u64, 7, 9].iter().for_each(|n| std_hasher.write_u64(*n));
