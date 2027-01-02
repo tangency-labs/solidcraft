@@ -1,0 +1,24 @@
+{
+  "tr": {
+    "ui.weld.to_bodies": "G?vdelere D?n??t?r",
+    "ui.weld.to_body": "G?vdeye D?n??t?r",
+    "ui.weld.group_by_kind": "T?r ve Boyuta G?re Grupla",
+    "cmd.weld.suppress": "Kayna?? Bast?r",
+    "cmd.weld.symbol.delete": "Kaynak Sembol?n? Sil",
+    "ui.weld.add_symbol": "Sembol Ekle",
+    "ui.weld.notice.stops_past_fillet_angle": "Boncuk, borular?n y?zleri {degrees}? de?erini ge?ecek ?ekilde a??ld??? yerde duruyor: bunun ?tesinde oluk kayna?? gerekir ({source}).",
+    "ui.weld.notice.stops_where_leg_leaves_face": "Boncuk, bir baca??n y?z?nden ??kt??? yerde duruyor; y?zler {degrees}? ile bulu?uyor.",
+    "Size up to": "?u boyuta kadar",
+    "Weld picks": "Kaynak se?imleri",
+    "ui.weld.skip_instance": "{number} numaral? ?rne?i atla",
+    "ui.weld.section_next": "Sonraki",
+    "ui.weld.section_previous": "?nceki",
+    "cmd.view_wireframe": "Tel Kafesi A?/Kapat",
+    "parts.dimension.barrel_diameter": "G?vde ?ap?",
+    "parts.dimension.flange_diameter": "Flan? ?ap?",
+    "parts.dimension.flange_thickness": "Flan? kal?nl???",
+    "parts.dimension.lengths": "Uzunluklar",
+    "parts.family.tee_nut": "T somun (di?ler modellenmedi)",
+    "parts.family.wood_screw": "Hav?a ba?l? a?a? vidas?"
+  }
+}
