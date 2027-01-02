@@ -11,6 +11,8 @@
 //! are known, and [`simulation`] draws parts and counts how assemblies end. The worst case and the
 //! requirement check never read a process.
 //!
+//! [`solve`] turns the question round and finds one variable from the requirement.
+//!
 //! Every length is in mm. Variables are named by their index here; names are for messages.
 //!
 //! # Adding to a study
@@ -44,6 +46,7 @@ mod requirement;
 mod rounding;
 mod shared_effect;
 pub mod simulation;
+pub mod solve;
 mod spread;
 mod variable;
 

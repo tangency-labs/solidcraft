@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.tolerance.study.solve": "Solve Tolerance Study"
+  },
+  "ar": {
+    "cmd.tolerance.study.solve": "حل دراسة التفاوتات"
+  },
+  "de": {
+    "cmd.tolerance.study.solve": "Toleranzstudie auflösen"
+  },
+  "he": {
+    "cmd.tolerance.study.solve": "פתרון מחקר סיבולות"
+  },
+  "ja": {
+    "cmd.tolerance.study.solve": "公差スタディを解く"
+  },
+  "ko": {
+    "cmd.tolerance.study.solve": "공차 스터디 풀기"
+  },
+  "vi": {
+    "cmd.tolerance.study.solve": "Giải nghiên cứu dung sai"
+  },
+  "zh": {
+    "cmd.tolerance.study.solve": "求解公差研究"
+  }
+}

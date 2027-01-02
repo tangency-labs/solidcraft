@@ -201,6 +201,65 @@ The range covers chance only, not a wrong process. `min` and `max` are the value
 
 A cancelled run ends with an error and has no counts.
 
+## Solving for one variable
+
+`tolerance.study.solve` works the same study backwards: which spring length, shim or tolerance makes
+it fit in the worst case? It only answers. Nothing in a study or a design changes. The request adds the
+question and the variable's id:
+
+| `find` | Question | What counts of the variable itself |
+|---|---|---|
+| `setting` | Which one size fits every assembly? | its limits |
+| `travel` | How far must it adjust, if each assembly is set by itself? | its limits, as the setting error |
+| `tolerance` | How much tolerance can it have if all others stay? | nothing |
+
+A shim closes a gap of 0.40 to 0.60 mm, 0.15 to 0.35 mm must remain, and three shims are in stock:
+
+```json
+{
+  "definition": {
+    "variables": [
+      {"id": "gap", "nominal": {"expression": "0.5 mm"},
+       "limits": {"deviations": {"lower": "-0.1 mm", "upper": "0.1 mm"}}},
+      {"id": "shim", "name": "Shim", "nominal": {"expression": "0.25 mm"}, "limits": "exact",
+       "adjust": {"choices": ["0.20 mm", "0.25 mm", "0.30 mm"]}}
+    ],
+    "measures": [
+      {"id": "play", "name": "Remaining space",
+       "equation": {"linear": [{"variable": "gap", "factor": 1}, {"variable": "shim", "factor": -1}]},
+       "requirement": {"lower": "0.15 mm", "upper": "0.35 mm"}}
+    ]
+  },
+  "find": "setting",
+  "variable": "shim"
+}
+```
+
+Only exactly 0.25 mm works. Shims that vary by ±0.01 mm are `short_by` 0.02 mm. Picked after
+measuring each gap (`"find": "travel"`), they have to go from 0.24 to 0.26 mm.
+
+- **`adjust`** says which sizes the variable can be given: `choices`, or a travel such as
+  `{"from": "8.5 mm", "to": "10 mm", "step": "0.5 mm"}`, with or without `step`. The sizes need a
+  unit. An evaluation takes no notice of it.
+- **`short_by`** is how much wider the worst case is than the requirement allows. A gap of
+  0.50 ±0.40 mm that must stay in 0.20 to 0.80 mm is short by 0.20 mm: at the best nominal size,
+  `closest`, it still passes each limit by 0.10 mm.
+- **`missing_low`** and **`missing_high`** are what the available sizes lack at either end. A spring
+  that has to go from 8 to 10 mm and has 8.5 to 10 mm lacks 0.5 mm at its low end. `missing_between`
+  says that two sizes next to each other are too far apart for an assembly between them.
+- **`travel`** ends where the requirement is just met in the two extreme assemblies, and assumes a
+  perfect measurement. Add the uncertainty of the measurement to the limits of the variable to set,
+  divided by the size of its factor: a gap known to ±0.05 mm sets a shim of factor -2 to ±0.025 mm
+  at best. As a variable of its own it would count as a size that is measured and set right.
+- **`tolerance`** gives the remaining width and the nominal size that uses it best. In the example at
+  the top 0 to 1 mm is allowed and the insert uses 0.8 mm, so 0.2 mm is left: a housing of
+  30.1 ±0.1 mm.
+- **`decided_by`** lists the variables behind the answer, the widest first. **`kept_at_nominal`**
+  names the other variables of the equation with an `adjust`: only one is solved at a time.
+- With only one limit in the requirement the answer is open on the other side.
+- **`measure`** names the one to solve when the study has several. The others are not
+  checked.
+
 ## Refusals
 
 A refusal names the row, counted from 1, or the measure:

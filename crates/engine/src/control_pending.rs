@@ -70,6 +70,7 @@ pub fn command_reads_only(id: &str) -> bool {
                 | "engine.commands"
                 | "engine.describe"
                 | "browser.find"
+                | "tolerance.study.solve"
                 | "annotation.graphics.read"
                 | "component.links"
                 | "pointcloud.deviation"

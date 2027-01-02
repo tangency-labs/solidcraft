@@ -81,6 +81,16 @@ impl<'a> Lengths<'a> {
 
     /// The length in mm that `text` stands for, or why it is none.
     fn read(&mut self, text: &str) -> std::result::Result<f64, String> {
+        self.value(text).and_then(length)
+    }
+
+    /// As [`Self::read`], but a number without a unit is refused.
+    pub(super) fn read_with_unit(&mut self, text: &str) -> std::result::Result<f64, String> {
+        let value = self.value(text)?;
+        if value.kind() == Some(Kind::Unitless) { Err("needs a unit, such as \"0.25 mm\"".into()) } else { length(value) }
+    }
+
+    fn value(&mut self, text: &str) -> std::result::Result<ParameterValue, String> {
         let text = text.trim();
         if text.is_empty() || text.len() > MAX_EXPRESSION {
             return Err(format!("must be a length such as \"30 mm\", at most {MAX_EXPRESSION} bytes long"));
@@ -89,16 +99,20 @@ impl<'a> Lengths<'a> {
             let live_driven = self.session.model.state().driven_params();
             self.parameters = Some(self.session.doc.param_values_with(Some(&live_driven)));
         }
-        let value = expr::eval_with(text, &|name| {
+        expr::eval_with(text, &|name| {
             let (values, errors) = self.parameters.as_ref().ok_or_else(|| DocError::Expr(format!("unknown parameter `{name}`")))?;
             if let Some(why) = errors.get(name) {
                 return Err(DocError::Expr(format!("parameter `{name}` cannot be evaluated: {why}")));
             }
             values.get(name).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{name}`")))
-        });
-        let length = value.and_then(|v| v.to_kind(Kind::Length)).map_err(|e| e.to_string())?;
-        if length.is_finite() { Ok(length) } else { Err("must be finite".into()) }
+        })
+        .map_err(|e| e.to_string())
     }
+}
+
+fn length(value: ParameterValue) -> std::result::Result<f64, String> {
+    let length = value.to_kind(Kind::Length).map_err(|e| e.to_string())?;
+    if length.is_finite() { Ok(length) } else { Err("must be finite".into()) }
 }
 
 /// The name a row goes by: its own, or its id.

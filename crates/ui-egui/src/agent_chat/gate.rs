@@ -275,6 +275,7 @@ fn reads_only(id: &str) -> bool {
                 | "view.camera"
                 | "tolerance.study.evaluate"
                 | "tolerance.study.simulate"
+                | "tolerance.study.solve"
         )
 }
 

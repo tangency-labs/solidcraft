@@ -624,6 +624,7 @@ mod tab_layouts;
 mod tab_views;
 pub(crate) mod threads;
 mod tolerance_simulation;
+mod tolerance_solve;
 mod tolerance_stack;
 mod tolerance_study;
 mod undercuts;
@@ -1213,6 +1214,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(tolerance_simulation::COMMANDS.iter());
     v.extend(tolerance_stack::COMMANDS.iter());
     v.extend(tolerance_study::COMMANDS.iter());
+    v.extend(tolerance_solve::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());
     v.extend(motion_simulate::COMMANDS.iter());
     v.extend(motion_simulate::load_case::COMMANDS.iter());

@@ -132,6 +132,27 @@ pub enum StudyBoundedShape {
     Triangular,
 }
 
+/// The sizes a variable can be given, each a length expression with a unit: `choices`, or a travel
+/// `from` / `to` with or without `step`. `tolerance.study.solve` reads it.
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StudyAdjustInput {
+    /// 1 to 1000 single sizes, such as the shims in stock (`["0.20 mm", "0.25 mm"]`). Not together
+    /// with a travel.
+    #[serde(default)]
+    pub choices: Option<Vec<String>>,
+    /// Smallest size of the travel. Needs `to`.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// Largest size of the travel. Needs `from`.
+    #[serde(default)]
+    pub to: Option<String>,
+    /// Distance between two sizes of the travel, above 0: up to 1000 sizes. Default: any size of the
+    /// travel can be set. `to` counts only when a whole number of steps reaches it.
+    #[serde(default)]
+    pub step: Option<String>,
+}
+
 /// One physical size that differs from build to build. Two parts made to one drawing are two
 /// variables.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -156,6 +177,10 @@ pub struct StudyVariableInput {
     /// reads it.
     #[serde(default)]
     pub draw_number: Option<u32>,
+    /// The sizes it can be given, for `tolerance.study.solve`. An evaluation takes no notice of it
+    /// and uses `nominal`. Default: any size.
+    #[serde(default)]
+    pub adjust: Option<StudyAdjustInput>,
 }
 
 /// One row of a sum.

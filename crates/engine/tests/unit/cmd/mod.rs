@@ -334,6 +334,11 @@ pub(crate) mod tolerance_simulation {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod tolerance_solve {
+    #[path = "tolerance_solve_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod tolerance_stack {
     #[path = "tolerance_stack_tests.rs"]
     mod tests;
