@@ -1394,7 +1394,21 @@ impl ShellRayTarget {
         brep_id: crate::topology::BrepId,
         shell_id: ShellId,
     ) -> Result<Self> {
-        let faces = ray_faces(kernel, brep, brep_id, shell_id)?;
+        let faceuses = brep.shell(shell_id)?.get_faceuses()?;
+        Self::from_faceuses(kernel, brep, brep_id, shell_id, &faceuses)
+    }
+
+    /// Collect the distinct boundary faces of `faceuses` (a subset of `shell_id`, such as
+    /// the newly closed boundary of a split before undistributed pieces leave `old_shell`)
+    /// and their union bounding box once.
+    pub(crate) fn from_faceuses(
+        kernel: &mut Kernel,
+        brep: &mut Brep,
+        brep_id: crate::topology::BrepId,
+        shell_id: ShellId,
+        faceuses: &[FaceuseId],
+    ) -> Result<Self> {
+        let faces = ray_faces_of(kernel, brep, brep_id, shell_id, faceuses)?;
         let mut bbox = crate::geom::extent3d::Extent3d::new();
         let mut bbox_ok = true;
         for &(_, face) in &faces {
@@ -1493,12 +1507,24 @@ fn ray_faces(
     brep_id: crate::topology::BrepId,
     shell_id: ShellId,
 ) -> Result<Vec<crate::geom::object::FaceKey>> {
+    let faceuses = brep.shell(shell_id)?.get_faceuses()?;
+    ray_faces_of(kernel, brep, brep_id, shell_id, &faceuses)
+}
+
+/// Distinct boundary faces among `faceuses` (excluding faces whose mate also lies in `shell_id`).
+fn ray_faces_of(
+    kernel: &mut Kernel,
+    brep: &Brep,
+    brep_id: crate::topology::BrepId,
+    shell_id: ShellId,
+    faceuses: &[FaceuseId],
+) -> Result<Vec<crate::geom::object::FaceKey>> {
     const OP: &str = "topology::shell::ray_fire";
     // `SmNewMarkAndLock` with the default (all marks) mask, released on every path.
     with_mark_lock(kernel, ALL_MARKS, |kernel, mark| {
         let mut marks = Marks::default();
         let mut faces = Vec::new();
-        for id in brep.shell(shell_id)?.get_faceuses()? {
+        for &id in faceuses {
             let faceuse = brep.faceuse(id)?;
             let face = faceuse.face.ok_or_else(|| {
                 Failure::new(

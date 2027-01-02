@@ -3319,4 +3319,240 @@ mod tests {
         // halves sew cleanly.
         assert_eq!(run(true).0, 2);
     }
+
+    #[test]
+    fn overlapping_box_shells_stay_separate_solid_regions_in_both_orders() {
+        use crate::math::Point3;
+        let p = |x: f64, y: f64, z: f64| Point3::new(x, y, z);
+        let box_quads = |lo: [f64; 3], hi: [f64; 3]| {
+            let [x, y, z] = lo;
+            let [u, v, w] = hi;
+            vec![
+                vec![p(x, y, z), p(x, v, z), p(u, v, z), p(u, y, z)],
+                vec![p(x, y, w), p(u, y, w), p(u, v, w), p(x, v, w)],
+                vec![p(x, y, z), p(u, y, z), p(u, y, w), p(x, y, w)],
+                vec![p(x, v, z), p(x, v, w), p(u, v, w), p(u, v, z)],
+                vec![p(x, y, z), p(x, y, w), p(x, v, w), p(x, v, z)],
+                vec![p(u, y, z), p(u, v, z), p(u, v, w), p(u, y, w)],
+            ]
+        };
+        let cases: &[(&str, [f64; 3], [f64; 3])] = &[
+            ("one side flush", [8., 0., 15.], [32., 18., 35.]),
+            ("0.001 short of flush", [8., 0.001, 15.], [32., 18.001, 35.]),
+            ("from below", [8., 0., -15.], [32., 18., 5.]),
+            ("two sides flush", [0., 0., 15.], [24., 18., 35.]),
+            ("four sides flush", [0., 0., 15.], [40., 30., 35.]),
+            ("one deep", [8., 0., 19.], [32., 18., 39.]),
+            ("no side flush", [8., 6., 15.], [32., 24., 35.]),
+            ("beside P", [35., 0., 5.], [55., 18., 15.]),
+        ];
+        for &(name, q_lo, q_hi) in cases {
+            for rev in [false, true] {
+                let mut k = Kernel::default();
+                let mut b = crate::topology::brep::p3::new_brep(
+                    &mut k,
+                    crate::geom::tol::USE_DEFAULT,
+                    crate::geom::tol::USE_DEFAULT,
+                )
+                .unwrap();
+                let mut quads = box_quads([0., 0., 0.], [40., 30., 20.]);
+                quads.extend(box_quads(q_lo, q_hi));
+                if rev {
+                    quads.reverse();
+                }
+                for q in &quads {
+                    add_planar_face(&mut k, &mut b, &polygon(q));
+                }
+                let out =
+                    crate::topology::brep::p4::stitch_faces(&mut k, &mut b, 1e-6, None, false)
+                        .unwrap();
+                assert_eq!(out.lamina_edges, 0, "{name} rev={rev}");
+                let inf = b.infinite_region().unwrap();
+                let regions = bp1::regions(&b, None).unwrap();
+                assert_eq!(regions.len(), 3, "{name} rev={rev}: expected 3 regions");
+                let mut solids = 0usize;
+                for r in regions {
+                    let (is_void, shells) = {
+                        let rec = b.region(r).unwrap();
+                        (rec.is_void, rec.shells.clone())
+                    };
+                    if r == inf {
+                        assert_ne!(is_void, 0, "{name} rev={rev}: infinite region must be void");
+                    } else {
+                        assert_eq!(is_void, 0, "{name} rev={rev}: bounded region must be solid");
+                        assert_eq!(
+                            shells.len(),
+                            1,
+                            "{name} rev={rev}: solid has one inner shell"
+                        );
+                        let fus = b.shell(shells[0]).unwrap().get_faceuses().unwrap();
+                        assert_eq!(fus.len(), 6, "{name} rev={rev}: box shell has 6 faces");
+                        assert!(
+                            crate::topology::topology_traverser::is_inner_shell(
+                                &mut k, &mut b, &fus
+                            )
+                            .unwrap(),
+                            "{name} rev={rev}: solid's shell must enclose its interior"
+                        );
+                        solids += 1;
+                    }
+                }
+                assert_eq!(solids, 2, "{name} rev={rev}");
+            }
+        }
+
+        // A genuine inner cavity still nests as a void inside the outer solid in both orders.
+        for rev in [false, true] {
+            let mut k = Kernel::default();
+            let mut b = crate::topology::brep::p3::new_brep(
+                &mut k,
+                crate::geom::tol::USE_DEFAULT,
+                crate::geom::tol::USE_DEFAULT,
+            )
+            .unwrap();
+            let mut quads = box_quads([0., 0., 0.], [40., 30., 20.]);
+            quads.extend(box_quads([5., 5., 5.], [35., 25., 15.]));
+            if rev {
+                quads.reverse();
+            }
+            for q in &quads {
+                add_planar_face(&mut k, &mut b, &polygon(q));
+            }
+            let out =
+                crate::topology::brep::p4::stitch_faces(&mut k, &mut b, 1e-6, None, false).unwrap();
+            assert_eq!(out.lamina_edges, 0, "cavity rev={rev}");
+            let inf = b.infinite_region().unwrap();
+            let mut bounded: Vec<(bool, usize)> = bp1::regions(&b, None)
+                .unwrap()
+                .into_iter()
+                .filter(|&r| r != inf)
+                .map(|r| {
+                    let rec = b.region(r).unwrap();
+                    let n_faces: usize = rec
+                        .shells
+                        .iter()
+                        .map(|&s| b.shell(s).unwrap().get_faceuses().unwrap().len())
+                        .sum();
+                    (rec.is_void != 0, n_faces)
+                })
+                .collect();
+            bounded.sort_unstable();
+            assert_eq!(bounded, vec![(false, 12), (true, 6)], "cavity rev={rev}");
+        }
+
+        // Non-convex U-shaped solid and a bar bridging across its notch (staying inside the U's
+        // bounding box, with every long bar face starting on the x = 1 edge inside the left arm):
+        // ray-testing boundary midpoints detects the notch crossing in both face orders.
+        for rev in [false, true] {
+            let mut k = Kernel::default();
+            let mut b = crate::topology::brep::p3::new_brep(
+                &mut k,
+                crate::geom::tol::USE_DEFAULT,
+                crate::geom::tol::USE_DEFAULT,
+            )
+            .unwrap();
+            let u_ring = [
+                (0., 0.),
+                (12., 0.),
+                (12., 10.),
+                (9., 10.),
+                (9., 3.),
+                (3., 3.),
+                (3., 10.),
+                (0., 10.),
+            ];
+            let mut polys: Vec<Vec<Point3>> = Vec::new();
+            // U bottom (z=0, reversed for outward -z) and top (z=6, CCW for +z)
+            polys.push(
+                u_ring
+                    .iter()
+                    .rev()
+                    .map(|&(x, y)| Point3::new(x, y, 0.))
+                    .collect(),
+            );
+            polys.push(u_ring.iter().map(|&(x, y)| Point3::new(x, y, 6.)).collect());
+            for i in 0..u_ring.len() {
+                let (x0, y0) = u_ring[i];
+                let (x1, y1) = u_ring[(i + 1) % u_ring.len()];
+                polys.push(vec![
+                    Point3::new(x0, y0, 0.),
+                    Point3::new(x1, y1, 0.),
+                    Point3::new(x1, y1, 6.),
+                    Point3::new(x0, y0, 6.),
+                ]);
+            }
+            // Bar [1, 11] x [5, 8] x [1, 5], with every long face starting at its x = 1 edge
+            let bar_faces: Vec<Vec<Point3>> = vec![
+                // z = 1 (outward -z): first edge (1,5,1)->(1,8,1) lies inside left arm
+                vec![
+                    Point3::new(1., 5., 1.),
+                    Point3::new(1., 8., 1.),
+                    Point3::new(11., 8., 1.),
+                    Point3::new(11., 5., 1.),
+                ],
+                // z = 5 (outward +z): first edge (1,8,5)->(1,5,5) lies inside left arm
+                vec![
+                    Point3::new(1., 8., 5.),
+                    Point3::new(1., 5., 5.),
+                    Point3::new(11., 5., 5.),
+                    Point3::new(11., 8., 5.),
+                ],
+                // y = 5 (outward -y): first edge (1,5,5)->(1,5,1) lies inside left arm
+                vec![
+                    Point3::new(1., 5., 5.),
+                    Point3::new(1., 5., 1.),
+                    Point3::new(11., 5., 1.),
+                    Point3::new(11., 5., 5.),
+                ],
+                // y = 8 (outward +y): first edge (1,8,1)->(1,8,5) lies inside left arm
+                vec![
+                    Point3::new(1., 8., 1.),
+                    Point3::new(1., 8., 5.),
+                    Point3::new(11., 8., 5.),
+                    Point3::new(11., 8., 1.),
+                ],
+                // x = 1 end cap
+                vec![
+                    Point3::new(1., 5., 1.),
+                    Point3::new(1., 5., 5.),
+                    Point3::new(1., 8., 5.),
+                    Point3::new(1., 8., 1.),
+                ],
+                // x = 11 end cap
+                vec![
+                    Point3::new(11., 5., 1.),
+                    Point3::new(11., 8., 1.),
+                    Point3::new(11., 8., 5.),
+                    Point3::new(11., 5., 5.),
+                ],
+            ];
+            polys.extend(bar_faces);
+            if rev {
+                polys.reverse();
+            }
+            for poly in &polys {
+                add_planar_face(&mut k, &mut b, &polygon(poly));
+            }
+            let out =
+                crate::topology::brep::p4::stitch_faces(&mut k, &mut b, 1e-6, None, false).unwrap();
+            assert_eq!(out.lamina_edges, 0, "u+bar rev={rev}");
+            let inf = b.infinite_region().unwrap();
+            let mut bounded: Vec<(bool, usize)> = bp1::regions(&b, None)
+                .unwrap()
+                .into_iter()
+                .filter(|&r| r != inf)
+                .map(|r| {
+                    let rec = b.region(r).unwrap();
+                    let n_faces: usize = rec
+                        .shells
+                        .iter()
+                        .map(|&s| b.shell(s).unwrap().get_faceuses().unwrap().len())
+                        .sum();
+                    (rec.is_void != 0, n_faces)
+                })
+                .collect();
+            bounded.sort_unstable();
+            assert_eq!(bounded, vec![(false, 6), (false, 10)], "u+bar rev={rev}");
+        }
+    }
 }

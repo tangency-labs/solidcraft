@@ -1,0 +1,1 @@
+make: stitching surfaces of overlapping solids keeps both closed shells as separate solid regions instead of nesting one as a void (#44783)
