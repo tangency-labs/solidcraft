@@ -11,11 +11,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::curve::curve::CurveKind;
+use crate::curve::curve::p8::CurveIntersectOptions;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::offset::OffsetFailure;
 use crate::error::{ignored, EntityRef, Result, SolidError};
 use crate::geom::attribute::{ids, Attribute, Behavior};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
+use crate::geom::solution_array::SolutionType;
 use crate::geom::tol::within_contact_tol;
 use crate::geom::vector2d::Point2;
 use crate::intersect::point_class::PointClassType;
@@ -24,7 +27,8 @@ use crate::math::{Point3, Vec3, PI};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::api_queries::{
-    edge_bounding_box, edge_plane_crossings, face_bounding_box, face_classify_uv, PlaneCrossing,
+    edge_bounding_box, edge_plane_crossings, face_bounding_box, face_classify_uv,
+    face_internal_point, PlaneCrossing,
 };
 use crate::surface::implicit::{self, Implicit};
 use crate::surface::surface::p2::SurfaceKind;
@@ -36,7 +40,7 @@ use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face_p2;
 use crate::topology::topology_traverser::face_edges;
-use crate::topology::{Brep, FaceId, RegionId, ShellId};
+use crate::topology::{Brep, EdgeId, FaceId, RegionId, ShellId};
 
 use super::p1::OffsetExecutive;
 use super::p2::OffsetNotifications;
@@ -178,6 +182,313 @@ fn detect_breakthrough(
         }
     }
     Ok(false)
+}
+
+/// Whether any face of `moved` crosses the interior of a face of `b` it shares no edge with
+/// (the test of [`moved_breaks_through_non_neighbour`] on one body whose faces were moved in
+/// place), or is a plane face that lies on such a plane face and overlaps it or meets it along a
+/// length of their edges ([`plane_faces_touch`]): a pocket floor moved exactly onto the bottom
+/// leaves no thickness between the two. A pair whose intersection cannot be computed counts as
+/// neither. A curved face that lies on another, and faces that only touch where they are not on
+/// one plane, are not found.
+///
+/// # Errors
+/// Propagates cancellation, unported dependencies, and topology read errors.
+pub(in crate::offset) fn faces_break_through(
+    kernel: &Kernel,
+    b: &mut Brep,
+    moved: &[FaceId],
+) -> Result<bool> {
+    let tol = b.tolerance();
+    let all = bp1::faces(b, None)?;
+    // the classifications of `plane_faces_touch` may grow a tolerance on the body they run on,
+    // which the caller has accepted as it is: they run on a copy, made at the first such pair
+    let mut scratch: Option<Brep> = None;
+    for &m in moved {
+        kernel.check_cancelled(OP_DETECT)?;
+        let Some(s1) = b.face(m)?.surface.clone() else {
+            continue;
+        };
+        let Some(bm) = ignored(face_bounding_box(kernel, b, m, false))? else {
+            continue;
+        };
+        let mut beside = BTreeSet::from([m]);
+        for e in face_edges(b, m)? {
+            for u in edge::edgeuses(b, e, None, None)? {
+                beside.extend(eu::face(b, u)?);
+            }
+        }
+        for &u in &all {
+            kernel.check_cancelled(OP_DETECT)?;
+            if beside.contains(&u) {
+                continue;
+            }
+            let Some(s2) = b.face(u)?.surface.clone() else {
+                continue;
+            };
+            let can_cross = surfaces_can_cross_transversally(&s1, &s2, tol);
+            if !(can_cross || both_planes(&s1, &s2)) || !surface_can_meet_box(&s2, &bm, tol) {
+                continue;
+            }
+            let Some(bu) = ignored(face_bounding_box(kernel, b, u, false))? else {
+                continue;
+            };
+            if !boxes_overlap(&bm, &bu, tol) || !surface_can_meet_box(&s1, &bu, tol) {
+                continue;
+            }
+            // (the planes of two faces that lie on each other cannot cross transversally)
+            let through = if can_cross {
+                faces_cross_transversally_inside(
+                    kernel,
+                    b,
+                    m,
+                    &s1,
+                    &bm,
+                    u,
+                    &s2,
+                    &bu,
+                    tol,
+                    &CROSSING_AT,
+                )? == Some(true)
+            } else {
+                let copy = match &mut scratch {
+                    Some(copy) => copy,
+                    none => none.insert(b.clone_standing_for_self()?),
+                };
+                ignored(plane_faces_touch(
+                    kernel,
+                    copy,
+                    [(m, &s1, &bm), (u, &s2, &bu)],
+                    tol,
+                ))?
+                .unwrap_or(false)
+            };
+            if through {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn both_planes(a: &Surface, b: &Surface) -> bool {
+    matches!(
+        (a.kind(), b.kind()),
+        (SurfaceKind::Plane(_), SurfaceKind::Plane(_))
+    )
+}
+
+/// Whether two plane faces that share no edge, on planes within `tol` of each other, overlap
+/// (some point is inside both) or meet along a length of their edges, where the body has no
+/// thickness either. Between parallel planes this is exact, not sampled: each face's edges are
+/// cut where they meet the other's, so a piece lies wholly inside the other face, outside it or
+/// along its boundary, and its middle says which. Where no piece of either runs inside the
+/// other, each face is wholly inside the other or wholly outside it, and one point inside each
+/// says which (two faces of one outline, or one that fills the other's hole). Planes a little
+/// off parallel (`surfaces_can_cross_transversally` leaves out up to 1e-3 rad) are compared only
+/// at those points. Faces that meet at single points only do not count.
+///
+/// # Errors
+/// Those of the edge queries, the curve intersections and the classification.
+fn plane_faces_touch(
+    kernel: &Kernel,
+    b: &mut Brep,
+    faces: [(FaceId, &Surface, &Extent3d); 2],
+    tol: f64,
+) -> Result<bool> {
+    let [(m, s1, bm), (u, s2, bu)] = faces;
+    let (SurfaceKind::Plane(p1), SurfaceKind::Plane(p2)) = (s1.kind(), s2.kind()) else {
+        return Ok(false);
+    };
+    let (Some((_, n1)), Some((o2, n2))) = (plane_unit_normal(p1), plane_unit_normal(p2)) else {
+        return Ok(false);
+    };
+    let own = edge_curves(kernel, b, m, bu, tol)?;
+    let other = edge_curves(kernel, b, u, bm, tol)?;
+    // Over the face the distance to the other plane changes by no more than its size times the
+    // sine of the angle between the planes, so one point rejects every pair farther apart.
+    if let Some((c, ivl)) = own.first() {
+        let p = c.evaluate_point(kernel, ivl.min())?;
+        if (p - o2).dot(n2).abs() > tol + n1.cross(n2).length() * bm.size().length() {
+            return Ok(false);
+        }
+    }
+    for (curves, against, target, surface, n, o) in [
+        (&own, &other, u, s2, n2, o2),
+        (&other, &own, m, s1, n1, p1.position().origin()),
+    ] {
+        for (c, ivl) in curves {
+            kernel.check_cancelled(OP_DETECT)?;
+            let Some(middles) = piece_middles(kernel, c, ivl, against, tol)? else {
+                return Ok(true);
+            };
+            for p in middles {
+                if (p - o).dot(n).abs() <= tol && inside_face(kernel, b, target, surface, p)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    for (face, target, surface, n, o) in
+        [(m, u, s2, n2, o2), (u, m, s1, n1, p1.position().origin())]
+    {
+        let p = face_internal_point(kernel, b, face)?;
+        if (p - o).dot(n).abs() <= tol && inside_face(kernel, b, target, surface, p)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The curves of the edges of `f` whose boxes reach `near`, with their intervals: an edge that
+/// stays clear of the other face's box neither meets nor enters that face.
+fn edge_curves(
+    kernel: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    near: &Extent3d,
+    tol: f64,
+) -> Result<Vec<(Curve, Extent1d)>> {
+    let mut out = Vec::new();
+    for e in face_edges(b, f)? {
+        let reach = ignored(edge_bounding_box(kernel, b, e, false))?;
+        if reach.is_some_and(|reach| !boxes_overlap(&reach, near, tol)) {
+            continue;
+        }
+        if let Some(c) = edge::curve(b, e)? {
+            out.push((c.clone(), edge::interval(b, e)?));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether, on one of the faces `faces`, an edge of `changed` meets another edge of the face that
+/// it shares no vertex with. A boundary moved in place over something else on its own face (the
+/// root of a stub on a wall whose rim round comes down across it) crosses the outline of that
+/// face, not another face, so [`faces_break_through`] does not see it; nor does the validity
+/// check where both are parts of one loop. A pair that cannot be computed counts as meeting.
+///
+/// # Errors
+/// Propagates cancellation, unported dependencies, and topology read errors.
+pub(in crate::offset) fn outlines_cross(
+    kernel: &Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    changed: &[EdgeId],
+) -> Result<bool> {
+    let tol = b.tolerance();
+    for &f in faces {
+        kernel.check_cancelled(OP_DETECT)?;
+        let mut on = Vec::new();
+        for e in face_edges(b, f)? {
+            let Some(c) = edge::curve(b, e)? else {
+                continue;
+            };
+            let bx = ignored(edge_bounding_box(kernel, b, e, false))?;
+            let (s, t) = edge::start_end_vertices(b, e)?;
+            on.push((e, c.clone(), edge::interval(b, e)?, bx, [s, t]));
+        }
+        for (i, (e, c, ivl, bx, ends)) in on.iter().enumerate() {
+            if !changed.contains(e) {
+                continue;
+            }
+            for (j, (g, d, other, by, others)) in on.iter().enumerate() {
+                if i == j
+                    || (j < i && changed.contains(g))
+                    || ends.iter().flatten().any(|v| others.contains(&Some(*v)))
+                    || matches!((bx, by), (Some(x), Some(y)) if !boxes_overlap(x, y, tol))
+                {
+                    continue;
+                }
+                let met = ignored(c.global_curve_intersect::<NoObject>(
+                    kernel,
+                    ivl,
+                    d,
+                    other,
+                    tol,
+                    &CurveIntersectOptions {
+                        skip_global_coincidence_check: false,
+                        handles: [None, None],
+                        analytic_handles: [None, None],
+                    },
+                ))?;
+                if met.is_none_or(|roots| !roots.as_slice().is_empty()) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The middle of each piece of `c` over `ivl` between the places it meets the curves
+/// `against`, without the pieces no longer than `2 * tol`; `None` where a longer piece runs along
+/// one of them.
+fn piece_middles(
+    kernel: &Kernel,
+    c: &Curve,
+    ivl: &Extent1d,
+    against: &[(Curve, Extent1d)],
+    tol: f64,
+) -> Result<Option<Vec<Point3>>> {
+    let mut cuts = vec![ivl.min(), ivl.max()];
+    let mut along = Vec::new();
+    for (d, other) in against {
+        let roots = c.global_curve_intersect::<NoObject>(
+            kernel,
+            ivl,
+            d,
+            other,
+            tol,
+            &CurveIntersectOptions {
+                skip_global_coincidence_check: false,
+                handles: [None, None],
+                analytic_handles: [None, None],
+            },
+        )?;
+        for root in roots.as_slice() {
+            let from = root.start.param(0)?;
+            cuts.push(from);
+            if root.solution_type == SolutionType::RangeOfValues {
+                let to = root.end.param(0)?;
+                cuts.push(to);
+                along.push((from.min(to), from.max(to)));
+            }
+        }
+    }
+    cuts.sort_by(f64::total_cmp);
+    let mut out = Vec::new();
+    for (lo, hi) in cuts.iter().zip(cuts.iter().skip(1)) {
+        let t = 0.5 * (lo + hi);
+        let (a, p, z) = (
+            c.evaluate_point(kernel, *lo)?,
+            c.evaluate_point(kernel, t)?,
+            c.evaluate_point(kernel, *hi)?,
+        );
+        if a.distance(p) + p.distance(z) <= 2.0 * tol {
+            continue;
+        }
+        if along.iter().any(|&(from, to)| t > from && t < to) {
+            return Ok(None);
+        }
+        out.push(p);
+    }
+    Ok(Some(out))
+}
+
+/// Whether `p`, dropped onto `surface`, is inside `face`, not on its boundary.
+fn inside_face(
+    kernel: &Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    surface: &Surface,
+    p: Point3,
+) -> Result<bool> {
+    let domain = b.face(face)?.uv_domain;
+    let Some(uv) = curve_uv(kernel, None, surface, &domain, 0.0, p)? else {
+        return Ok(false);
+    };
+    Ok(face_classify_uv(kernel, b, face, uv)? == PointClassType::Face)
 }
 
 fn valid_box(a: &Extent3d) -> Option<(Point3, Point3)> {
@@ -696,7 +1007,7 @@ fn plane_plane_cross_inside(
 
 fn curve_uv(
     kernel: &Kernel,
-    uv_curve: Option<&crate::curve::curve::Curve>,
+    uv_curve: Option<&Curve>,
     surface: &Surface,
     domain: &crate::geom::extent2d::Extent2d,
     t: f64,
@@ -1042,7 +1353,7 @@ pub(super) fn material_past_swallowed_skins(
             return Ok(None);
         }
     }
-    let Some(touching) = skins_touching(kernel, result, sides)? else {
+    let Some(touching) = skins_touching(kernel, result, |f| sides.get(&f).map(|s| s.skin))? else {
         return Ok(None);
     };
     if !touching.is_empty() {
@@ -1057,6 +1368,49 @@ pub(super) fn material_past_swallowed_skins(
         }
     }
     Ok(Some(material(winding)))
+}
+
+/// Whether every closed skin of `b` still lies in the region it is recorded in, clear of the
+/// others, after faces of `b` were moved in place. A face moved past a separate piece or a
+/// hollow whole crosses none of its faces ([`faces_break_through`] finds nothing), and the piece
+/// would be left as a hollow in the block (#37378): [`p6::misplaced_skins`] names it. `false`
+/// where it cannot be told.
+///
+/// # Errors
+/// Those of the region query and of [`skins_touching`], cancellation and unported dependencies.
+pub(in crate::offset) fn skins_in_place(kernel: &mut Kernel, b: &mut Brep) -> Result<bool> {
+    if bp1::regions(b, None)?.len() <= 2 {
+        return Ok(true);
+    }
+    let Some(depth) = region_depths(b)? else {
+        return Ok(false);
+    };
+    // each face's skin, by the shell on the side nearer the infinite region
+    let mut skins: BTreeMap<FaceId, ShellId> = BTreeMap::new();
+    for f in bp1::faces(b, None)? {
+        let mut outer: Option<(usize, ShellId)> = None;
+        for fu in <[_; 2]>::from(face_p2::faceuses(b, f)?)
+            .into_iter()
+            .flatten()
+        {
+            let Some(shell) = b.faceuse(fu)?.shell else {
+                return Ok(false);
+            };
+            let Some(&deep) = b.shell(shell)?.region.and_then(|r| depth.get(&r)) else {
+                return Ok(false);
+            };
+            if outer.is_none_or(|(least, _)| deep < least) {
+                outer = Some((deep, shell));
+            }
+        }
+        let Some((_, shell)) = outer else {
+            return Ok(false);
+        };
+        skins.insert(f, shell);
+    }
+    let moves = ignored(p6::misplaced_skins(kernel, b, &depth))?.flatten();
+    Ok(moves.is_some_and(|m| m.is_empty())
+        && skins_touching(kernel, b, |f| skins.get(&f).copied())?.is_some_and(|t| t.is_empty()))
 }
 
 /// Puts each skin of `result` left outside the region it lies in into it
@@ -1082,7 +1436,7 @@ fn nest_loose_skins(
     if moves.as_ref().is_some_and(Vec::is_empty) {
         return Ok(true);
     }
-    let Some(touching) = skins_touching(kernel, result, sides)? else {
+    let Some(touching) = skins_touching(kernel, result, |f| sides.get(&f).map(|s| s.skin))? else {
         return Ok(false);
     };
     if !touching.is_empty() {
@@ -1117,13 +1471,14 @@ fn material(winding: BTreeMap<RegionId, i32>) -> Vec<RegionId> {
 /// The pairs of faces of different closed skins of `built` that lie on one plane where their boxes
 /// meet. `None` where two skins cross, touch another way or cannot be told apart: a face of one
 /// meets a face of the other at an angle inside both, or both lie on one sphere or cylinder.
+/// `skin_of` names the closed skin a face is of.
 ///
 /// # Errors
 /// Cancellation, unported dependencies, and those of the topology queries.
 fn skins_touching(
     kernel: &Kernel,
     built: &mut Brep,
-    sides: &BTreeMap<FaceId, VoidSide>,
+    skin_of: impl Fn(FaceId) -> Option<ShellId>,
 ) -> Result<Option<Vec<[FaceId; 2]>>> {
     let at: Vec<f64> = (0..32u8).map(|i| (f64::from(i) + 0.47) / 32.0).collect();
     let tol = built.tolerance();
@@ -1132,7 +1487,7 @@ fn skins_touching(
     let mut faces: Vec<(ShellId, FaceId, Surface, Extent3d, Option<Vec3>)> = Vec::new();
     for f in bp1::faces(built, None)? {
         kernel.check_cancelled(OP_WINDING)?;
-        let Some(skin) = sides.get(&f).map(|s| s.skin) else {
+        let Some(skin) = skin_of(f) else {
             return Ok(None);
         };
         let surface = built.face(f)?.surface.clone();

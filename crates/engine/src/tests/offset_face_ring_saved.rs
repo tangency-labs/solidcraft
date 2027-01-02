@@ -230,19 +230,30 @@ fn rounded_all_round(pocket: bool, side: f64, top: f64) -> Session {
     s
 }
 
+/// The volume of a 30 x 24 outline, its corners rounded by `side`, over a height `h`, less what a
+/// round of `top` along one of its rims takes: `(1 - pi / 4) top^2` along the straight parts and,
+/// by Pappus, round each corner on the radius of that section's centroid, which lies
+/// `(10 - 3 pi) / (12 - 3 pi) top` in from the side.
+fn rounded_prism(h: f64, side: f64, top: f64) -> f64 {
+    let area = 720.0 - (4.0 - PI) * side * side;
+    let section = (1.0 - PI / 4.0) * top * top;
+    let in_from_side = (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI) * top;
+    let rim = 2.0 * (54.0 - 4.0 * side) + 2.0 * PI * (side - in_from_side);
+    area * h - section * rim
+}
+
 /// #36429: Transform Face on a face with rounds all round it, whose corners are quarter tori
-/// tangent to it, is refused, as up to 0.69.1, and the part stays as it was. With the corners
-/// carried on round their tubes too it left them standing over the moved face, walled off
-/// (13022.707 for the block moved in by 1.5, where the top sliced off is 12978.987).
+/// tangent to it, takes the rounds along (#33987): the block drawn at its new height.
+/// With the corners carried on round their tubes it left them standing over the moved face,
+/// walled off (13022.707 for the block moved in by 1.5).
 #[test]
 fn a_face_with_rounds_all_round_it_is_not_moved_out_from_under_them() {
     for (side, top, moves) in [(4.5, 3.0, vec![-1.5, -0.3]), (1.5, 1.0, vec![-0.3])] {
         for d in moves {
             let mut s = rounded_all_round(false, side, top);
-            let before = volume(&mut s);
-            let e = s.execute("solid.transform_face", &json!({"face": [15.0, 12.0, 20.0], "translate": [0, 0, d]}));
-            assert!(e.is_err(), "rounds {side} and {top}, moved {d}: {}", volume(&mut s));
-            assert!(rel(volume(&mut s), before) < 1e-12, "rounds {side} and {top}, moved {d}");
+            run(&mut s, "solid.transform_face", json!({"face": [15.0, 12.0, 20.0], "translate": [0, 0, d]}));
+            let want = rounded_prism(20.0 + d, side, top);
+            assert!(rel(volume(&mut s), want) < 1e-9, "rounds {side} and {top}, moved {d}: {} against {want}", volume(&mut s));
         }
     }
 }

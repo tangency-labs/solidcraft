@@ -5582,6 +5582,12 @@ impl FaceMotion {
         })
     }
 
+    /// The motion's translation when it is one (no turn), else `None`.
+    #[must_use]
+    pub fn translation(&self) -> Option<Vec3> {
+        (self.angle == 0.0).then_some(self.translate)
+    }
+
     /// The motion's parts as given and checked: the translation, the point the axis passes
     /// through, the unit axis and the angle in radians. The rotation comes first.
     pub(crate) const fn parts(&self) -> (Vec3, Vec3, Vec3, f64) {
@@ -5598,7 +5604,7 @@ impl FaceMotion {
 }
 
 /// A face's support where a [`FaceMotion`] takes it ([`transformed_face_surface`]).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct MovedSupport {
     /// The support moved.
     pub surface: Surface,
@@ -5807,7 +5813,7 @@ pub fn transformed_face_surface(
                 None
             }
         }
-        SurfaceKind::Cone(c) if angle == 0.0 && c.cylinder => {
+        SurfaceKind::Cone(c) if angle == 0.0 && (c.cylinder || c.semi_angle_deg == 0.0) => {
             let p = &c.rev.position;
             exact::dot(p.x_axis(), translate)
                 .zip(exact::dot(p.y_axis(), translate))
@@ -6636,7 +6642,8 @@ pub(crate) fn curved_supports<'a>(
 /// extension adds round the axis are arcs at a parameter the analytic surface does not have. A
 /// net the kernel does not prove on the surface stays a B-spline, whole
 /// ([`AnalyticSupport::build_unless_found_stands`]), and so does one that closes on itself.
-/// For the end of an operation: the steps of one read the net they left.
+/// For the end of an operation: the steps of one read the net they left. (Offset Face's rounds go
+/// back on beside it in Transform Face, and in a move refused beside the net.)
 /// A cylinder the operation left as a cone of no angle is named a cylinder again.
 /// Returns the axes of the faces that got their surface back, each face's a point on it and its
 /// direction (of a sphere, its centre and its placement's axis).
@@ -6707,11 +6714,11 @@ fn analytic_again(
     let whole = net.natural_uv_domain();
     // (a point off the surface: the proof would refuse it, at more cost)
     let at = surface.evaluate_point(k, whole.evaluate(0.5, 0.5))?;
-    let mut near = analytic
+    let near: Vec<&AnalyticSupport> = analytic
         .iter()
         .filter(|support| passes_near(&support.implicit(), at, b.tolerance()))
-        .peekable();
-    if near.peek().is_none() {
+        .collect();
+    if near.is_empty() {
         return Ok(None);
     }
     // (a full turn is not extended round its axis, and its seam is read on the net)
@@ -6723,13 +6730,54 @@ fn analytic_again(
     let Some(used) = used_spans(k, b, f, net)? else {
         return Ok(None);
     };
-    for support in near {
+    let whole = used.natural_uv_domain();
+    for support in &near {
         if let Some(found) = support.build_unless_found_stands(k, &used, None)? {
-            let whole = used.natural_uv_domain();
             return Ok(surface.in_its_place(found).map(|placed| (placed, whole)));
         }
     }
+    // (tangency-labs/solidcraft#33987) none as it stands: one turned about its axis
+    for support in near {
+        for support in turned_to_ends(support, &used)? {
+            if let Some(found) = support.build_unless_found_stands(k, &used, None)? {
+                return Ok(surface.in_its_place(found).map(|placed| (placed, whole)));
+            }
+        }
+    }
     Ok(None)
+}
+
+/// The cylinder or cone `support` with its frame turned about its own axis onto the meridian
+/// `net` starts at, and onto the one it ends at; none for another kind, or where the net's end is
+/// on the axis. The rounds of a face come off with their cylinders joined again a little further
+/// round (#36806), so a net grown from one starts before the frame the cylinder had.
+///
+/// # Errors
+///
+/// Those of the net's evaluation.
+fn turned_to_ends(support: &AnalyticSupport, net: &BSplineSurface) -> Result<Vec<AnalyticSupport>> {
+    let (AnalyticSupport::Cylinder { placement, .. } | AnalyticSupport::Cone { placement, .. }) =
+        *support
+    else {
+        return Ok(Vec::new());
+    };
+    let domain = net.natural_uv_domain();
+    let axis = placement.z_axis();
+    let mut turned = Vec::new();
+    for corner in [domain.min(), domain.max()] {
+        let out = net.evaluate_point(corner)? - placement.origin();
+        let Ok(x) = (out - axis * out.dot(axis)).unitize() else {
+            continue;
+        };
+        let mut support = *support;
+        if let AnalyticSupport::Cylinder { placement: p, .. }
+        | AnalyticSupport::Cone { placement: p, .. } = &mut support
+        {
+            *p = Axis2Placement::new(placement.origin(), x, axis.cross(x));
+        }
+        turned.push(support);
+    }
+    Ok(turned)
 }
 
 /// The spans of `net`, face `f`'s surface, that the face's trims reach, on the same parameters

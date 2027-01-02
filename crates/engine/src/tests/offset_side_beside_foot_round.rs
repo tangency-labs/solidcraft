@@ -553,6 +553,159 @@ fn a_side_beside_a_hole_that_ends_the_corner_round_moves_with_the_round() {
     assert!(rel(got, want) < 1e-7, "{got}, want {want}");
 }
 
+/// #41440 by Transform Face: a notch starts on the corner round of a plate's right side, so a scrap
+/// of that round is left between the notch and the side, and no piece of it runs from side to side.
+/// Moved in, the side went without the corner: the scrap was cut off at the new side, and what
+/// lies below the notch stayed. It is refused, as a slot through the corner is, and the part stays
+/// as it was.
+#[test]
+fn a_side_moved_in_beside_a_corner_a_notch_or_a_slot_cuts_through_is_refused() {
+    let (l, w, t, c) = (75.0, 58.0, 7.0, 9.0);
+    // each cut's outline, open past the right side
+    let notch = [[71.75, 5.5], [87.0, 5.5], [87.0, 7.0], [71.75, 7.0]];
+    let slot = [[73.3, 7.4], [87.8, -0.8], [85.0, -5.7], [70.5, 2.5]];
+    let mut built = Vec::new();
+    for (what, cut, moves) in [("notch", notch, &[-0.5, -1.5][..]), ("slot", slot, &[-0.5][..])] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": l, "width": w, "height": t, "body_name": "P"}));
+        run(&mut s, "solid.fillet", json!({"body": "P", "radius": c, "edges": [[l, 0, t / 2.0], [l, w, t / 2.0]]}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 0, "name": "Cut"}));
+        run(&mut s, "sketch.line", json!({"points": cut, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Cut", "profiles": "all", "distance": t, "operation": "cut", "targets": ["P"]}));
+        let before = volume(&mut s);
+        for d in moves {
+            let side = json!({"body": "P", "face": [l, 0.55 * w, t / 2.0], "translate": [d, 0, 0]});
+            let said = s.execute("solid.transform_face", &side);
+            if said.is_ok() {
+                built.push(format!("a {what}, by {d}: {}", volume(&mut s)));
+                run(&mut s, "edit.undo", json!({}));
+            }
+            assert_eq!(volume(&mut s), before, "a {what}, by {d}");
+        }
+    }
+    assert!(built.is_empty(), "{built:?}");
+}
+
+/// #41440 under a rounded rim: a slot along the move cuts through the corner round of a block whose
+/// top is rounded too. The scrap of the round beside the side runs smoothly into the side and into
+/// the top's corner, as a whole round does, so the side moved with it and left the rest of the
+/// corner past the slot behind, by either command: the first block moved out 2 was short by
+/// 2 · ∫ (44 + √(144 - (y - 32)²)) dy for y from 38 to 44, 616.44 mm³. No piece of the round is
+/// left whole to follow, so the move is refused and the part stays as it was.
+#[test]
+fn a_side_under_a_rounded_rim_never_leaves_a_corner_cut_by_a_slot_behind() {
+    // (length, width, height, corner round, top round, whether the bottom is rounded too, slot across y)
+    let blocks = [(42.0, 44.0, 56.0, 12.0, 12.0, false, [36.0, 38.0]), (42.0, 44.0, 30.0, 8.0, 4.0, true, [38.0, 40.0])];
+    let mut built = Vec::new();
+    for (l, w, h, c, top, bottom, [y0, y1]) in blocks {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": l, "width": w, "height": h, "body_name": "P"}));
+        let upright = json!([[l, 0, h / 2.0], [l, w, h / 2.0], [0, 0, h / 2.0], [0, w, h / 2.0]]);
+        run(&mut s, "solid.fillet", json!({"body": "P", "radius": c, "edges": upright}));
+        run(&mut s, "solid.fillet", json!({"body": "P", "radius": top, "edges": [[l / 2.0, 0, h]]}));
+        if bottom {
+            run(&mut s, "solid.fillet", json!({"body": "P", "radius": top, "edges": [[l / 2.0, 0, 0]]}));
+        }
+        let slot = json!({"corner": [l / 2.0, y0, -1], "length": l, "width": y1 - y0, "height": h + 2.0, "operation": "cut", "targets": ["P"]});
+        run(&mut s, "solid.box", slot);
+        let before = volume(&mut s);
+        let at = [l, 0.4 * w, 0.45 * h];
+        for d in [2.0, 0.322, -0.4, -1.5] {
+            let offset = ("solid.offset_face", json!({"body": "P", "faces": [at], "distance": d}));
+            let transform = ("solid.transform_face", json!({"body": "P", "face": at, "translate": [d, 0, 0]}));
+            for (command, params) in [offset, transform] {
+                if s.execute(command, &params).is_ok() {
+                    built.push(format!("{command} by {d}: {:+.3}", volume(&mut s) - before));
+                    run(&mut s, "edit.undo", json!({}));
+                }
+                assert_eq!(volume(&mut s), before, "{command} by {d}");
+            }
+        }
+    }
+    assert!(built.is_empty(), "{built:#?}");
+}
+
+/// A slot cut up into the bottom of a block rounded all round, away from its corners: it parts the
+/// front and the back sides' bottom rounds, and no corner. The side moves with its rounds and
+/// corners, by either command. The section across the block is 30 x 20 with four quarter rounds of
+/// 2, so V = V0 + d (30 · 20 - (4 - π) · 2²).
+#[test]
+fn a_side_of_a_block_rounded_all_round_moves_beside_a_slot_that_spares_its_corners() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20, "body_name": "P"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10], [40, 0, 10], [40, 30, 10], [0, 30, 10]], "radius": 4}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 20]], "radius": 2}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 0]], "radius": 2}));
+    run(&mut s, "solid.box", json!({"corner": [30, -1, -1], "length": 4, "width": 40, "height": 7, "operation": "cut", "targets": ["P"]}));
+    let before = volume(&mut s);
+    for d in [-1.0, 1.0, 8.0] {
+        let offset = ("solid.offset_face", json!({"body": "P", "faces": [[40, 7, 5]], "distance": d}));
+        let transform = ("solid.transform_face", json!({"body": "P", "face": [40, 7, 5], "translate": [d, 0, 0]}));
+        for (command, params) in [offset, transform] {
+            run(&mut s, command, params);
+            let want = before + d * (600.0 - (4.0 - PI) * 4.0);
+            let got = volume(&mut s);
+            assert!(rel(got, want) < 1e-9, "{command} by {d}: {got}, want {want}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+}
+
+/// A stub on the back of a block rounded all round, its top at 4: level with the far side of the
+/// bottom rounds of 2. The side moves with its rounds, by either command, and the stub stays. The
+/// section across the block is as above, so V = V0 + d (30 · 20 - (4 - π) · 2²).
+#[test]
+fn a_side_moves_beside_a_stub_whose_top_only_lies_level_with_its_round() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20, "body_name": "P"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10], [40, 0, 10], [40, 30, 10], [0, 30, 10]], "radius": 4}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 20]], "radius": 2}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 0]], "radius": 2}));
+    run(&mut s, "solid.box", json!({"corner": [10, 29, 1], "length": 4, "width": 11, "height": 3, "operation": "join", "targets": ["P"]}));
+    moves_by(&mut s, [40.0, 7.0, 5.0], &[-1.0, 1.0, 8.0], 600.0 - (4.0 - PI) * 4.0);
+}
+
+/// Two equal bosses in a row on a plate, rounded at their corners and tops: the rounds of their
+/// tops lie on one cylinder. A side of the one moves with its rounds, by either command, and the
+/// other stays. The section across a boss is 20 x 15 with two quarter rounds of 2, so
+/// V = V0 + d (20 · 15 - 2 (1 - π / 4) · 2²).
+#[test]
+fn a_side_of_a_boss_moves_beside_an_equal_boss_in_line_with_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, -10], "length": 80, "width": 100, "height": 10, "body_name": "P"}));
+    for y in [0, 40] {
+        run(&mut s, "solid.box", json!({"corner": [0, y, 0], "length": 20, "width": 20, "height": 15, "operation": "join", "targets": ["P"]}));
+        run(&mut s, "solid.fillet", json!({"edges": [[0, y, 7], [20, y, 7], [20, y + 20, 7], [0, y + 20, 7]], "radius": 4}));
+        run(&mut s, "solid.fillet", json!({"edges": [[10, y, 15]], "radius": 2}));
+    }
+    moves_by(&mut s, [20.0, 10.0, 7.0], &[-1.0, 1.0, 8.0], 300.0 - 2.0 * (4.0 - PI));
+}
+
+/// Moves the side of the one body at `at` along x by each of `ds`, by either command: the volume
+/// grows by `section` for each millimetre.
+fn moves_by(s: &mut Session, at: [f64; 3], ds: &[f64], section: f64) {
+    let before = volume(s);
+    let mut wrong = Vec::new();
+    for &d in ds {
+        let offset = ("solid.offset_face", json!({"body": "P", "faces": [at], "distance": d}));
+        let transform = ("solid.transform_face", json!({"body": "P", "face": at, "translate": [d, 0, 0]}));
+        for (command, params) in [offset, transform] {
+            match s.execute(command, &params) {
+                Ok(_) => {
+                    let (got, want) = (volume(s), before + d * section);
+                    if rel(got, want) >= 1e-9 {
+                        wrong.push(format!("{command} by {d}: {got}, want {want}"));
+                    }
+                    run(s, "edit.undo", json!({}));
+                }
+                Err(e) => wrong.push(format!("{command} by {d}: {e}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A block with a slot in its front side, a rib 6 wide and 10 high 2 from the slot, and what a round
 /// of 3 at the rib's foot adds: the ball is wider than the strip, so it rests on the slot's edge.
 struct RibBySlot {
@@ -1086,6 +1239,298 @@ fn a_repeated_fillet_and_two_moves_are_refused_where_the_wall_that_holds_the_rou
     let want = 130.0 * 20.0 * 24.0 + 2.0 * 6.0 * 8.0 * 10.0 - 7.6 * 5.0 * (4.0 + 15.0) + (held + free) * 10.0;
     let got = volume(&mut s);
     assert!(rel(got, want) < 1e-9, "{got}, want {want}");
+}
+
+/// A corner round whole at the one end and cut right through further along: a slit from the front
+/// ends the round's face low down, and a slot behind the front parts the rest of the round from the
+/// side. The side takes all of its corner along or stays, by either command: V = V0 + d A, with A
+/// the section across the block past the cuts. The block is 42 x 44 x 30 with upright rounds of 8
+/// and top rounds of 4, the slit 4 deep and 2 high, the slot from y = 3 to 4 above the slit, under
+/// a top round that takes 4 - √(16 - (4 - y)²) off its height. Without the top rounds only Offset
+/// Face is asked: Transform Face moves such a side by itself.
+#[test]
+fn a_corner_whole_at_one_end_and_cut_through_at_the_other_is_not_left_behind() {
+    let under_rim = 4.0 - (15f64.sqrt() / 2.0 + 8.0 * 0.25f64.det_asin());
+    let rims = 2.0 * (4.0 - PI) * 4.0;
+    // (whether the top is rounded, whether the part lies upside down, the slot's first y)
+    let parts = [
+        (true, false, 3.0, 1320.0 - rims - 8.0 - (19.0 - under_rim)),
+        (false, false, 3.0, 1320.0 - 8.0 - 19.0),
+        (false, true, 3.0, 1320.0 - 8.0 - 19.0),
+        (false, false, 1.0, 1320.0 - 8.0 - 57.0),
+        (false, true, 1.0, 1320.0 - 8.0 - 57.0),
+    ];
+    let mut wrong = Vec::new();
+    for (rim, turned, y, section) in parts {
+        let z = |from: f64, high: f64| if turned { 30.0 - from - high } else { from };
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 42, "width": 44, "height": 30, "body_name": "P"}));
+        run(&mut s, "solid.fillet", json!({"body": "P", "radius": 8, "edges": [[42, 0, 15], [42, 44, 15], [0, 0, 15], [0, 44, 15]]}));
+        if rim {
+            run(&mut s, "solid.fillet", json!({"body": "P", "radius": 4, "edges": [[21, 0, 30]]}));
+        }
+        let slit = json!({"corner": [-1, -1, z(9.0, 2.0)], "length": 44, "width": 5, "height": 2, "operation": "cut", "targets": ["P"]});
+        run(&mut s, "solid.box", slit);
+        let slot = json!({"corner": [21, y, z(9.0, 22.0)], "length": 22, "width": 4.0 - y, "height": 22, "operation": "cut", "targets": ["P"]});
+        run(&mut s, "solid.box", slot);
+        let before = volume(&mut s);
+        let at = [42.0, 22.0, 15.0];
+        for d in [2.0, 0.322, -0.4] {
+            let offset = ("solid.offset_face", json!({"body": "P", "faces": [at], "distance": d}));
+            let transform = ("solid.transform_face", json!({"body": "P", "face": at, "translate": [d, 0, 0]}));
+            for (command, params) in [offset, transform].into_iter().take(if rim { 2 } else { 1 }) {
+                let label = format!("rim {rim}, turned {turned}, slot from {y}: {command} by {d}");
+                if s.execute(command, &params).is_ok() {
+                    let (got, want) = (volume(&mut s), before + d * section);
+                    if rel(got, want) >= 1e-9 {
+                        wrong.push(format!("{label}: {got}, want {want}"));
+                    }
+                    run(&mut s, "edit.undo", json!({}));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A slit that ends inside the block: the front stays one face beside the whole round low down and
+/// beside the rest of the round a slot has parted from the side above. The whole piece does not
+/// speak for that rest, so the side takes all of its corner along or stays: V = V0 + d A, with A the
+/// section of what the side ends. Without the top rounds only Offset Face is asked: Transform Face
+/// moves such a side by itself. The same goes for the patch where a corner meets the top rounds, and
+/// for the end of a pin that a groove round it parts from the corner. A side that a groove ends
+/// moves, and the side set back behind the groove stays with its round. One move is left out, as main
+/// builds it wrong too: the tab's side moved in goes without its round. The block is 42 x 44 x 30 with
+/// upright rounds of 8, and top rounds of 4 (or 2) in the parts that say so, the slit 4 deep and 2 high,
+/// the slot above it to y = 4.
+#[test]
+fn a_corner_whole_below_a_slit_does_not_clear_the_rest_of_it_above() {
+    let under_rim = 4.0 - (15f64.sqrt() / 2.0 + 8.0 * 0.25f64.det_asin());
+    let rims = 2.0 * (4.0 - PI) * 4.0;
+    let slit = ([21.0, -1.0, 9.0], [22.0, 5.0, 2.0]);
+    let slot = |y: f64| ([21.0, y, 9.0], [22.0, 4.0 - y, 22.0]);
+    // a slit from `low` to `high` and a slot above it, both within the height of the top round, and
+    // what they take of the section: the area under an arc of 4 from 0 to t is g(t)
+    let g = |t: f64| t / 2.0 * (16.0 - t * t).sqrt() + 8.0 * (t / 4.0).det_asin();
+    let g_2 = |t: f64| t / 2.0 * (4.0 - t * t).sqrt() + 2.0 * (t / 2.0).det_asin();
+    let in_rim = |low: f64, high: f64| vec![([21.0, -1.0, low], [22.0, 5.0, high - low]), ([21.0, 3.0, low], [22.0, 1.0, 31.0 - low])];
+    let taken = |low: f64, high: f64| g(high - 26.0) - g(low - 26.0) + g(1.0) - (high - 26.0);
+    // (the name, whether the top is rounded, the cuts, a point of the side, the section it ends)
+    let parts = [
+        ("patch, slit at 26.5", true, in_rim(26.5, 27.0), [42.0, 22.0, 15.0], 1320.0 - rims - taken(26.5, 27.0)),
+        ("patch, slit at 27", true, in_rim(27.0, 28.0), [42.0, 22.0, 15.0], 1320.0 - rims - taken(27.0, 28.0)),
+        // the same with a top round of 2
+        (
+            "patch of 2",
+            true,
+            vec![([21.0, -1.0, 28.5], [22.0, 5.0, 0.5]), ([21.0, 1.0, 28.5], [22.0, 1.0, 2.5])],
+            [42.0, 22.0, 15.0],
+            1320.0 - rims / 4.0 - (2.0 * g_2(1.0) - g_2(0.5)),
+        ),
+        // a groove round a pin along the side's normal, 6 deep, the pin's end a piece of the corner
+        ("pin of 1", true, vec![], [42.0, 22.0, 15.0], 1320.0 - rims - PI * 3.0),
+        ("pin of 2.5", true, vec![], [42.0, 22.0, 15.0], 1320.0 - rims - PI * 2.75),
+        ("slot from 3", false, vec![slit, slot(3.0)], [42.0, 22.0, 15.0], 1320.0 - 8.0 - 19.0),
+        ("slot from 1", false, vec![slit, slot(1.0)], [42.0, 22.0, 15.0], 1320.0 - 8.0 - 57.0),
+        ("rounded top", true, vec![slit, slot(3.0)], [42.0, 22.0, 15.0], 1320.0 - rims - 8.0 - (19.0 - under_rim)),
+        // a prong between the slot and a notch in the front, which touches neither side
+        ("prong", false, vec![slit, slot(3.0), ([21.0, -1.0, 9.0], [22.0, 2.0, 22.0])], [42.0, 22.0, 15.0], 1320.0 - 8.0 - 38.0),
+        // the side is cut away above the slit, and what is left of the corner there belongs to none
+        ("no side above", false, vec![slit, ([38.0, -1.0, 11.0], [5.0, 46.0, 20.0])], [42.0, 22.0, 5.0], 44.0 * 9.0 + 40.0 * 2.0),
+        ("no side above, no roof", false, vec![slit, ([38.0, -1.0, 10.0], [5.0, 46.0, 21.0])], [42.0, 22.0, 5.0], 44.0 * 9.0 + 40.0),
+        // the front stays one face over a neck between two slits, under a slot all along
+        (
+            "neck",
+            false,
+            vec![slit, ([-1.0, -1.0, 9.0], [16.0, 5.0, 2.0]), ([-1.0, 3.0, 11.0], [44.0, 1.0, 20.0])],
+            [42.0, 22.0, 15.0],
+            1320.0 - 8.0 - 19.0,
+        ),
+        // above the slit only a tab 16 wide is left, whose round end runs into both its sides
+        ("tab", false, vec![([30.0, -1.0, 9.0], [13.0, 5.0, 2.0]), ([30.0, 3.0, 9.0], [13.0, 1.0, 22.0])], [42.0, 22.0, 15.0], 1320.0 - 8.0 - 19.0),
+        // the side stops at a groove, and is set back by 1 behind it
+        (
+            "groove",
+            true,
+            vec![([36.0, 20.0, -1.0], [7.0, 2.0, 32.0]), ([41.0, 22.0, -1.0], [2.0, 23.0, 32.0])],
+            [42.0, 14.0, 15.0],
+            600.0 - rims / 2.0,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, rim, cuts, at, section) in parts {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 42, "width": 44, "height": 30, "body_name": "P"}));
+        run(&mut s, "solid.fillet", json!({"body": "P", "radius": 8, "edges": [[42, 0, 15], [42, 44, 15], [0, 0, 15], [0, 44, 15]]}));
+        if rim {
+            run(&mut s, "solid.fillet", json!({"body": "P", "radius": if name == "patch of 2" { 2 } else { 4 }, "edges": [[21, 0, 30]]}));
+        }
+        if name == "tab" {
+            for (corner, length, width) in [([-1.0, -1.0, 11.0], 27.0, 46.0), ([25.0, -1.0, 11.0], 18.0, 9.0)] {
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"corner": corner, "length": length, "width": width, "height": 20, "operation": "cut", "targets": ["P"]}),
+                );
+            }
+            let end = json!({"radius": 8, "height": 19, "base": [34, 8, 11], "axis": [0, 0, 1], "operation": "join", "targets": ["P"]});
+            run(&mut s, "solid.cylinder", end);
+        }
+        if let Some((inner, outer)) = [("pin of 1", (1.0, 2.0)), ("pin of 2.5", (2.5, 3.0))].into_iter().find_map(|(n, r)| (n == name).then_some(r)) {
+            run(&mut s, "solid.cylinder", json!({"radius": outer, "height": 7, "base": [36, 4, 15], "axis": [1, 0, 0], "body_name": "T"}));
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"radius": inner, "height": 9, "base": [35, 4, 15], "axis": [1, 0, 0], "operation": "cut", "targets": ["T"]}),
+            );
+            run(&mut s, "solid.combine", json!({"target": "P", "tools": ["T"], "operation": "cut"}));
+        }
+        for (corner, [length, width, height]) in cuts {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": corner, "length": length, "width": width, "height": height, "operation": "cut", "targets": ["P"]}),
+            );
+        }
+        let before = volume(&mut s);
+        for d in [2.0, 0.322, -0.4] {
+            let offset = ("solid.offset_face", json!({"body": "P", "faces": [at], "distance": d}));
+            let transform = ("solid.transform_face", json!({"body": "P", "face": at, "translate": [d, 0, 0]}));
+            for (command, params) in [offset, transform].into_iter().take(if rim { 2 } else { 1 }) {
+                let label = format!("{name}: {command} by {d}");
+                // (the tab moved in is built on main, by the edit that moves the side without its round)
+                if name == "tab" && d < 0.0 {
+                    continue;
+                }
+                let done = s.execute(command, &params);
+                if done.is_ok() {
+                    let (got, want) = (volume(&mut s), before + d * section);
+                    if rel(got, want) >= 1e-9 {
+                        wrong.push(format!("{label}: {got}, want {want}"));
+                    }
+                    run(&mut s, "edit.undo", json!({}));
+                } else if name == "groove" {
+                    wrong.push(format!("{label}: {done:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same slit, where what it cuts off does not touch the moved side's own round: a corner of two
+/// arcs that run into each other (8 beside the side, then 20), under top rounds of 4, and the patch
+/// where rounds of 8, 4 and 3 meet, on a surface with no name. Whole, both corners move with the side.
+/// The slot may also take the far arc's whole height beside the side's own arc, and the side may
+/// move along a front that leans to it. The arcs without the top rounds are left out, as main builds
+/// them wrong, cut or not. One half of a boss's top parted by a slot moves with its half of the rim,
+/// and the other half stays. The volumes are V = V0 + d A, with A the section of what the moved face ends.
+#[test]
+fn a_corner_whole_but_for_its_far_end_is_followed_to_there() {
+    let g = |t: f64| t / 2.0 * (16.0 - t * t).sqrt() + 8.0 * (t / 4.0).det_asin();
+    // the half of a disc of 15 past the chord at `a`
+    let past = |a: f64| 225.0 * (PI / 2.0 - (a / 15.0).det_asin()) - a * (225.0 - a * a).sqrt();
+    // the front's top round alone: neither corner at the back is rounded
+    let front = 1320.0 - (4.0 - PI) * 4.0;
+    let arcs_cut = vec![([15.0, -1.0, 9.0], [28.0, 5.0, 2.0]), ([15.0, 3.0, 9.0], [28.0, 1.0, 22.0])];
+    let patch_cut = vec![([21.0, -1.0, 26.5], [22.0, 5.0, 0.5]), ([21.0, 3.0, 26.5], [22.0, 1.0, 4.5])];
+    let slot = |y: f64, width: f64| vec![([-20.0, y, 22.0], [40.0, width, 10.0])];
+    // the front leans by atan(1/2), and what cuts it is turned as far
+    let lean = 1.25_f64.sqrt();
+    let lean_cut = vec![([17.0, -1.0, 26.5], [33.0, 5.0, 0.5]), ([17.0, 3.0, 26.5], [33.0, 1.0, 4.5])];
+    // (the name, whether the moves must build, the cuts, the section)
+    let parts = [
+        ("arcs", true, vec![], front),
+        ("arcs, cut", false, arcs_cut, front - 8.0 - 15.0 - g(1.0)),
+        (
+            "arcs, cut into the near one",
+            false,
+            vec![([15.0, -1.0, 9.0], [28.0, 7.0, 2.0]), ([15.0, 3.0, 9.0], [28.0, 3.0, 22.0])],
+            front - 12.0 - 45.0 - g(1.0) - 8.0,
+        ),
+        // the side ends above z = 15, and the far arc goes on below it past the slot
+        (
+            "arcs, side cut below",
+            false,
+            vec![([30.0, 10.5, -1.0], [13.0, 34.5, 16.0]), ([15.0, -1.0, 9.0], [28.0, 7.0, 2.0]), ([15.0, 3.0, -1.0], [28.0, 3.0, 10.0])],
+            front - 15.0 * 33.5 - 12.0 - 27.0,
+        ),
+        ("leaning", true, vec![], 1320.0 - lean * (4.0 - PI) * 4.0),
+        ("leaning, cut", false, lean_cut, 1320.0 - lean * ((4.0 - PI) * 4.0 + g(1.0) - g(0.5) + g(1.0) - 1.0)),
+        ("sizes", true, vec![], front),
+        ("sizes, cut", false, patch_cut, front - (g(1.0) - g(0.5) + g(1.0) - 1.0)),
+        ("boss", true, slot(-2.0, 4.0), past(2.0)),
+        ("boss, slot off centre", true, slot(-8.0, 4.0), past(-4.0)),
+        ("boss, slot near the edge", true, slot(-11.5, 2.5), past(-9.0)),
+    ];
+    let mut wrong = Vec::new();
+    for (name, builds, cuts, section) in parts {
+        let mut s = Session::default();
+        let boss = name.starts_with("boss");
+        if name.starts_with("arcs") {
+            let h = 0.5_f64.sqrt();
+            let (near, far) = ([34.0, 20.0 - 12.0 * h], [34.0 - 12.0 * h, 20.0]);
+            let (start, joint, end) = ([42.0, near[1]], [near[0] + 8.0 * h, near[1] - 8.0 * h], [far[0], 0.0]);
+            run(&mut s, "sketch.create", json!({"name": "S", "plane": "XY"}));
+            run(&mut s, "sketch.line", json!({"points": [end, [0, 0], [0, 44], [42, 44], start]}));
+            run(&mut s, "sketch.arc.center_point", json!({"center": near, "start": start, "end": joint, "clockwise": true}));
+            run(&mut s, "sketch.arc.center_point", json!({"center": far, "start": joint, "end": end, "clockwise": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 30, "body_name": "P"}));
+            run(&mut s, "solid.fillet", json!({"body": "P", "radius": 4, "edges": [[21, 0, 30]]}));
+        } else if name.starts_with("leaning") {
+            run(&mut s, "sketch.create", json!({"name": "S", "plane": "XY"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [42, 21], [42, 65], [0, 44], [0, 0]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 30, "body_name": "P"}));
+            run(&mut s, "solid.fillet", json!({"body": "P", "radius": 8, "edges": [[42, 21, 15]]}));
+            run(&mut s, "solid.fillet", json!({"body": "P", "radius": 4, "edges": [[20, 10, 30]]}));
+        } else if boss {
+            run(&mut s, "solid.cylinder", json!({"radius": 15, "height": 30, "base": [0, 0, 0], "axis": [0, 0, 1], "body_name": "P"}));
+            run(&mut s, "solid.fillet", json!({"body": "P", "radius": 3, "edges": [[15, 0, 30]]}));
+        } else {
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 42, "width": 44, "height": 30, "body_name": "P"}));
+            let edges = json!([[42, 0, 15], [21, 0, 30], [42, 22, 30]]);
+            run(&mut s, "solid.fillet", json!({"body": "P", "edges": edges, "radius": 4, "edge_radii": [8, 4, 3], "tangent_chain": false}));
+        }
+        for (corner, [length, width, height]) in cuts {
+            run(&mut s, "solid.box", json!({"corner": corner, "length": length, "width": width, "height": height, "body_name": "T"}));
+            if name.starts_with("leaning") {
+                let angle = format!("{} deg", 0.5_f64.det_atan().to_degrees());
+                run(&mut s, "solid.move", json!({"bodies": ["T"], "axis": [0, 0, 1], "origin": [0, 0, 0], "angle": angle}));
+            }
+            run(&mut s, "solid.combine", json!({"target": "P", "tools": ["T"], "operation": "cut"}));
+        }
+        let at = if boss { [0.0, 8.0, 30.0] } else { [42.0, 40.0, 20.0] };
+        let before = volume(&mut s);
+        for d in [2.0, 0.322, -0.4] {
+            let offset = ("solid.offset_face", json!({"body": "P", "faces": [at], "distance": d}));
+            let transform = |by: [f64; 3]| ("solid.transform_face", json!({"body": "P", "face": at, "translate": by}));
+            // along the leaning front, or straight out: the same body, but the front changes, so the
+            // second may be refused
+            let moves = if boss {
+                vec![(builds, offset), (builds, transform([0.0, 0.0, d]))]
+            } else if name.starts_with("leaning") {
+                vec![(false, offset), (builds, transform([d, d / 2.0, 0.0])), (false, transform([d, 0.0, 0.0]))]
+            } else {
+                vec![(builds, offset), (builds, transform([d, 0.0, 0.0]))]
+            };
+            for (builds, (command, params)) in moves {
+                let label = format!("{name}: {command} {params}");
+                let done = s.execute(command, &params);
+                if done.is_ok() {
+                    let (got, want) = (volume(&mut s), before + d * section);
+                    if rel(got, want) >= 1e-9 {
+                        wrong.push(format!("{label}: {got}, want {want}"));
+                    }
+                    run(&mut s, "edit.undo", json!({}));
+                } else if builds {
+                    wrong.push(format!("{label}: {done:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// #42854: so it does with a Delete Face, a Combine or a Split Body after it that doesn't touch it. Each
