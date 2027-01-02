@@ -1,0 +1,1 @@
+| assets/locales/pending/serbian-newer-messages.json | sarmasen | Original Serbian (ekavian, Cyrillic) translation of 125 newer messages (section box, deleting, STEP PMI, threads, measuring and more), written with Claude from the meaning of each English string and the existing Serbian catalog's terms; no commercial CAD text used | MIT OR Apache-2.0 |
