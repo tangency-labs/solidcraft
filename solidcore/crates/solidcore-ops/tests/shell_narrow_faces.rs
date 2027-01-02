@@ -17,6 +17,9 @@
 //!
 //! And a ball and a cone cut flat and opened there, with a wall so thick that the hollow closes
 //! before it reaches the opening (tangency-labs/solidcraft#13704).
+//!
+//! And plates whose upper edges are rounded, cut flat across the rounds and opened there, with a wall
+//! so thick that the rounds' insets end below the opening (tangency-labs/solidcraft#13910).
 
 #![allow(clippy::disallowed_methods)] // volumes in closed form, not ops geometry
 #![allow(
@@ -26,11 +29,15 @@
     clippy::indexing_slicing
 )] // test
 
+mod common;
+
 #[path = "../../solidcore/tests/support/solidcraft_fixes.rs"]
 mod solidcraft_fixes;
 
+use common::nearest_edge;
 use solidcore::math::det;
 use solidcore_ops::affine::rotation;
+use solidcore_ops::blend::{blend, Blend, Corners};
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::sweep::{loft, revolve, Curve};
 use solidcore_ops::{
@@ -620,5 +627,153 @@ fn a_cone_with_a_hole_across_it_keeps_its_hollow_below_the_opening() {
             (got - want).abs() < 1e-8 * want,
             "wall {wall}: {got} for {want}"
         );
+    }
+}
+
+/// A plate with the upper edges rounded: what lies `u` outside the rounds' axes has the area
+/// `flat + along * u + turn * u * u`, `u` the round's radius up to the axes.
+struct Rounded {
+    flat: f64,
+    along: f64,
+    turn: f64,
+}
+
+impl Rounded {
+    /// The volume from the axes up to the height `h` over them, within the radius `r` of them, and
+    /// from the radius up, where it is less than `h`, straight above the axes.
+    fn above(&self, r: f64, h: f64) -> f64 {
+        let q = h.min(r);
+        let half_chord = (r * r - q * q).max(0.0).sqrt();
+        // the integrals of `u` and `u * u`, `u = sqrt(r * r - z * z)`
+        let first = (q * half_chord + r * r * det::asin(q / r)) / 2.0;
+        let second = r * r * q - q * q * q / 3.0;
+        self.flat * h + self.along * first + self.turn * second
+    }
+
+    /// The volume of its shell with the wall `t`: the rounds of the radius `r` about axes `z` over
+    /// its bottom, opened flat `h` above them.
+    fn shell(&self, r: f64, z: f64, h: f64, t: f64) -> f64 {
+        let area = |u: f64| self.flat + self.along * u + self.turn * u * u;
+        let whole = area(r) * z + self.above(r, h);
+        whole - area(r - t) * (z - t) - self.above(r - t, h)
+    }
+}
+
+/// `body` with its edges at `at` rounded by `r`.
+fn rounded(body: Body, at: &[[f64; 3]], r: f64) -> Body {
+    let edges: Vec<usize> = at.iter().map(|&p| nearest_edge(&body, p)).collect();
+    blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+    body
+}
+
+/// solidcraft#13910: plates 20 high, the upper edges rounded by 6, cut flat 4 above the rounds'
+/// axes and opened there. A wall of 2 leaves the rounds' insets just touching the opening, a
+/// thicker one ends them below it, and the rim rises straight up from their highest lines: a round
+/// plate, a plate with sharp uprights and one with round ones.
+#[test]
+fn a_plate_opened_across_its_rounds_keeps_its_wall_where_their_insets_end_below() {
+    all_fixes();
+    let (r, z, h) = (6.0, 14.0, 4.0);
+    let above = || make_box([-100.0, -100.0, z + h], [300.0, 300.0, 50.0]).unwrap();
+    let block = || make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+    let sides = [
+        [30.0, 0.0, 20.0],
+        [30.0, 40.0, 20.0],
+        [0.0, 20.0, 20.0],
+        [60.0, 20.0, 20.0],
+    ];
+    let disc = make_cylinder([0.0; 3], 20.0, 20.0).unwrap();
+    let disc = rounded(disc, &[[0.0, 20.0, 20.0]], r);
+    let uprights = [
+        [0.0, 0.0, 10.0],
+        [60.0, 0.0, 10.0],
+        [0.0, 40.0, 10.0],
+        [60.0, 40.0, 10.0],
+    ];
+    // the corners' insets are parts of tori whose ring, of radius `g`, is narrower than their tube
+    // for the thinner walls (equal to it, the pieces of one stay apart)
+    let g = 3.25;
+    // the corner of a block, in from its side to the middle of a round upright's arc
+    let c = (r + g) * (1.0 - 0.5_f64.sqrt());
+    let mut all = sides.to_vec();
+    all.extend([
+        [c, c, 20.0],
+        [60.0 - c, c, 20.0],
+        [c, 40.0 - c, 20.0],
+        [60.0 - c, 40.0 - c, 20.0],
+    ]);
+    let round_uprights = rounded(rounded(block(), &uprights, r + g), &all, r);
+    let parts = [
+        (
+            "disc",
+            disc,
+            [1.0, 1.0],
+            Rounded {
+                flat: PI * 14.0 * 14.0,
+                along: TAU * 14.0,
+                turn: PI,
+            },
+            [7, 1],
+        ),
+        (
+            "sharp uprights",
+            rounded(block(), &sides, r),
+            [30.0, 20.0],
+            Rounded {
+                flat: 48.0 * 28.0,
+                along: 2.0 * (48.0 + 28.0),
+                turn: 4.0,
+            },
+            [19, 4],
+        ),
+        (
+            "round uprights",
+            round_uprights,
+            [30.0, 20.0],
+            Rounded {
+                flat: 48.0 * 28.0 - (4.0 - PI) * g * g,
+                along: 2.0 * (48.0 + 28.0) - 8.0 * g + TAU * g,
+                turn: PI,
+            },
+            [35, 8],
+        ),
+    ];
+    for (name, body, [x, y], shape, [faces, neighbours]) in parts {
+        let body = less(body, above());
+        for t in [1.0, 2.0, 2.5, 3.0, 4.0] {
+            let want = shape.shell(r, z, h, t);
+            let made = body.copy().unwrap();
+            shells_open_at(&made, &[[x, y, z + h]], t, want);
+            // each round's inset is one face, with a wall of its own over it where it ends below
+            let rises = if t > r - h { neighbours } else { 0 };
+            assert_eq!(made.counts().unwrap()[0], faces + rises, "{name}, t {t}");
+        }
+    }
+}
+
+/// The same with one upper edge rounded, the other sides upright: without the rim's rise the shell
+/// was made, its wall beside the rim 1.4 where 2.5 was asked for.
+#[test]
+fn a_plate_opened_across_one_round_keeps_its_wall_beside_the_rim() {
+    all_fixes();
+    let (r, z, h) = (6.0, 14.0, 4.0);
+    let block = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+    let above = make_box([-100.0, -100.0, z + h], [300.0, 300.0, 50.0]).unwrap();
+    let body = less(rounded(block, &[[30.0, 0.0, 20.0]], r), above);
+    for t in [2.5, 3.0, 4.0] {
+        let outer = Rounded {
+            flat: 60.0 * 34.0,
+            along: 60.0,
+            turn: 0.0,
+        };
+        let inner = Rounded {
+            flat: (60.0 - 2.0 * t) * (34.0 - t),
+            along: 60.0 - 2.0 * t,
+            turn: 0.0,
+        };
+        let floor = (inner.flat + inner.along * (r - t)) * (z - t);
+        let whole = (outer.flat + outer.along * r) * z + outer.above(r, h);
+        let want = whole - floor - inner.above(r - t, h);
+        shells_open_at(&body.copy().unwrap(), &[[30.0, 20.0, z + h]], t, want);
     }
 }
