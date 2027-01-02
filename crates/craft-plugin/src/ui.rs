@@ -11,10 +11,9 @@ use crate::{Effect, EntryKind, HostError, Result, RuntimeManifest, invalid, plai
 mod controls;
 pub use controls::{CONTROLS_SINCE, ControlsSpec, MAX_DEPTH as CONTROLS_MAX_DEPTH, event_prop};
 
-/// 2 adds the `controls` widget: a tree of the app's own UI kit controls. 3 is a tree of calls to the
-/// kit's functions. The app can draw it, but it isn't offered yet: `ui-provider.describe` can't return
-/// a `controls` widget, so none of such a panel's entries would run (#36013).
-pub const UI_VERSION: u32 = 2;
+/// 2 adds the `controls` widget: a tree of the app's own UI kit controls. 3 makes it a tree of calls to
+/// the kit's functions. A component returns either from `ui-provider-v3.describe`.
+pub const UI_VERSION: u32 = 3;
 pub const MAX_PANELS: usize = 8;
 pub const MAX_WIDGETS: usize = 512;
 pub const MAX_PANEL_BYTES: usize = 1024 * 1024;
@@ -541,6 +540,10 @@ impl Declarations {
             }
         }
         Ok(())
+    }
+    /// Whether a panel is a `controls` tree, which a component returns from `ui-provider-v3` only.
+    pub fn has_controls(&self) -> bool {
+        self.panels.iter().flat_map(|panel| &panel.layout.nodes).any(|node| matches!(node.widget, Widget::Controls(_)))
     }
     pub fn panel(&self, id: &str) -> Option<&PanelSpec> {
         self.panels.iter().find(|panel| panel.id == id)

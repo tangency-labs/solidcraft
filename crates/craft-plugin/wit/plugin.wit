@@ -604,6 +604,74 @@ world panel-dialog-plugin-v2 {
     export dialog-provider;
 }
 
+// Additive panel world whose `describe` can return a `controls` tree. The earlier UI interfaces stay frozen.
+interface ui-v3 {
+  use types.{json};
+  use ui-v2.{dock-zone, tab, split-spec, button-spec, form-spec, list-spec, tree-spec, table-spec, chart-spec, workspace-spec};
+
+  variant widget {
+    /// Children are indexes into layout.nodes.
+    group(list<u32>),
+    tabs(list<tab>),
+    split(split-spec),
+    toolbar(list<button-spec>),
+    button(button-spec),
+    form(form-spec),
+    item-list(list-spec),
+    item-tree(tree-spec),
+    table(table-spec),
+    chart(chart-spec),
+    text(string),
+    progress(string),
+    empty-state(string),
+    /// The `root` node of the manifest's `controls` widget, as JSON text.
+    controls(json),
+  }
+
+  record node { widget: widget }
+
+  record layout {
+    /// Index of the root node.
+    root: u32,
+    nodes: list<node>,
+  }
+
+  record panel-spec {
+    id: string,
+    title: string,
+    zones: list<dock-zone>,
+    layout: layout,
+  }
+
+  record declarations {
+    ui-version: u32,
+    panels: list<panel-spec>,
+    workspaces: list<workspace-spec>,
+  }
+}
+
+interface ui-provider-v3 {
+  use types.{plugin-error};
+  use ui-v2.{ui-event};
+  use ui-v3.{declarations};
+
+  describe: func() -> declarations;
+  on-event: func(event: ui-event) -> result<_, plugin-error>;
+  on-enter: func(workspace: string) -> result<_, plugin-error>;
+  on-exit: func(workspace: string) -> result<_, plugin-error>;
+}
+
+world panel-plugin-v3 {
+    include command-plugin;
+    import ui-v2;
+    export ui-provider-v3;
+}
+
+world panel-dialog-plugin-v3 {
+    include panel-plugin-v3;
+    export dialog-provider;
+}
+
 // Optional, additive capability dialog@0.1. Existing worlds retain their exports.
 interface dialog-provider {
     use types.{json, plugin-error};

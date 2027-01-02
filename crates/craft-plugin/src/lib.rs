@@ -243,7 +243,7 @@ pub const CAPABILITIES: &[CapabilityDefinition] = &[
     ("storage", (0, 1), &["storage"]),
     ("themes", (0, 1), &[]),
     ("timer", (0, 1), &["timer"]),
-    ("ui", (0, 1), &["ui", "ui-provider", "ui-v2", "ui-provider-v2"]),
+    ("ui", (0, 1), &["ui", "ui-provider", "ui-v2", "ui-provider-v2", "ui-v3", "ui-provider-v3"]),
     // Its command, `plugin.undo_own`, comes through `commands`.
     ("undo-own", (0, 1), &[]),
     ("user-storage", (0, 1), &["user-storage"]),

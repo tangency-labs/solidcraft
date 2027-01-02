@@ -102,9 +102,9 @@ pub fn dialog_fields<H: PluginHost + 'static>(
 /// Checks `component` against `manifest` the way a call would, without running any of its code:
 /// the runtime declaration, the component's size, that it is a component (not a core module) that
 /// compiles, imports nothing but this host's interfaces at its version (never WASI or the network),
-/// and exports the interfaces of its world (`command-plugin`, `panel-plugin`, `importer-plugin`, or
-/// the additive `importer-plugin-with-storage`). The error names what is wrong; `plugin check` adds
-/// how to fix it.
+/// and exports the interfaces of its world (`command-plugin`, `panel-plugin` or a later version of
+/// it, `importer-plugin`, or the additive `importer-plugin-with-storage`). The error names what is
+/// wrong; `plugin check` adds how to fix it.
 pub fn check_component(manifest: &Manifest, component: &[u8]) -> Result<()> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
@@ -114,6 +114,21 @@ pub fn check_component(manifest: &Manifest, component: &[u8]) -> Result<()> {
     {
         let _ = (manifest, component);
         Err(craft_plugin::HostError::Trap { reason: "checking a component requires an x86-64 or AArch64 native build".into() })
+    }
+}
+
+/// Whether `manifest` has a `controls` panel and `component` was built for a world before
+/// `panel-plugin-v3`. Such a panel draws, but the component can't return its tree, so every call of
+/// the plugin is refused. Runs none of the component's code.
+pub fn controls_need_newer_world(manifest: &Manifest, component: &[u8]) -> bool {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        native::controls_need_newer_world(manifest, component)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = (manifest, component);
+        false
     }
 }
 

@@ -7,9 +7,9 @@
 > `FnOnce(&mut Ui)` is `children`, and the function's doc comment is its description. The one
 > schema is generated from those signatures with schemars. Version 2 trees are rewritten into kit
 > calls by `plugin_ui/legacy.rs`, which never grows. Sections below that describe the marker list
-> and per-version schemas are kept for history. Version 3 is built but not offered to plugins yet
-> (`craft_plugin::ui::UI_VERSION` is 2): the component interface has no `controls` widget, so none of
-> such a panel's entries would run (#36013).
+> and per-version schemas are kept for history. A compiled plugin returns its tree, of version 2 or 3,
+> from `describe` in the panel world `panel-plugin-v3`: the `ui-v3` interface adds the widget case
+> `controls(json)`, the root node as JSON text (see [the plugin guide](../plugins.md#panels-from-the-ui-kits-own-controls-preview)).
 
 Status: asked for by the owner on 2026-11-28. This note replaces the hand-written widget list of
 [RFC 0015](../rfcs/0015-plugin-ui-workspaces.md) section 1 with a vocabulary generated from the UI
@@ -357,7 +357,10 @@ Stacked on this note, behind the plugin-panel path:
   tree.
 - An example plugin panel draws from a tree and receives the events, in a test.
 
-Not in the prototype: `repeat`, the WIT form and `set-controls`, the shared headless validator
+The WIT form has since been added: `controls(json)` in the interface `ui-v3`, declared once and compared
+with the manifest. Replacing a tree at run time (`set-controls`) is not part of it.
+
+Not in the prototype: `repeat`, `set-controls`, the shared headless validator
 crate, units on sliders, the v1 translation, and the dialog migration. They follow once the note is
 merged.
 

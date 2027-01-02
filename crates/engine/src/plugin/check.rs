@@ -493,10 +493,18 @@ pub fn check(session: &Session, path: &str) -> CheckResult {
         ));
     }
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
-    if let Some(module) = package.files.iter().find(|f| f.path == runtime.module)
-        && let Err(e) = craft_plugin_wasm::check_component(manifest, &module.bytes)
-    {
-        result.problems.push(host_problem(&e));
+    if let Some(module) = package.files.iter().find(|f| f.path == runtime.module) {
+        if let Err(e) = craft_plugin_wasm::check_component(manifest, &module.bytes) {
+            result.problems.push(host_problem(&e));
+        } else if craft_plugin_wasm::controls_need_newer_world(manifest, &module.bytes) {
+            // It installs and its panel draws, so this isn't an error.
+            result.problems.push(problem(
+                Severity::Warning,
+                "component",
+                "a panel is a `controls` tree, which this component can't return: the panel draws, but none of the plugin's entries run",
+                "Build the component for the world panel-plugin-v3 (panel-dialog-plugin-v3 with a dialog hook) from crates/craft-plugin/wit/plugin.wit, and return the tree's root from ui-provider-v3.describe.",
+            ));
+        }
     }
     #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     result.problems.push(problem(

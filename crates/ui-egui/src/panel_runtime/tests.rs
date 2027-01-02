@@ -15665,11 +15665,10 @@ fn plugin_panels_unknown_widgets_draw_a_newer_host_placeholder() {
     assert!(crate::test_support::text_shapes(&output).any(|shape| shape.galley.job.text == tr!("ui.plugin_panel_newer")));
 }
 
-/// `ui_version` 3 isn't offered yet: none of such a panel's entries would run (#36013). Its panel says
-/// it needs a newer app, as 0.69.1 says, and has nothing to press. The same button in a `ui_version` 2
-/// panel is drawn.
+/// Both controls vocabularies draw. A panel of a `ui_version` this app doesn't have says it needs a
+/// newer app and has nothing to press.
 #[test]
-fn a_version_3_controls_panel_says_it_needs_a_newer_app() {
+fn a_controls_panel_newer_than_the_app_says_it_needs_a_newer_app() {
     use solidcraft_engine::plugin::ui::*;
     let button = |version: u32, more: serde_json::Value| {
         let mut root = serde_json::json!({"control": "button", "id": "post", "label": "Post", "on_press": "show"});
@@ -15682,7 +15681,8 @@ fn a_version_3_controls_panel_says_it_needs_a_newer_app() {
         });
         crate::test_support::text_shapes(&output).map(|shape| shape.galley.job.text.clone()).collect::<Vec<_>>()
     };
-    assert_eq!(button(3, serde_json::json!({"options": "primary"})), [tr!("ui.plugin_panel_newer")]);
+    assert_eq!(button(UI_VERSION + 1, serde_json::json!({"options": "primary"})), [tr!("ui.plugin_panel_newer")]);
+    assert_eq!(button(3, serde_json::json!({"options": "primary"})), ["Post"]);
     assert_eq!(button(2, serde_json::json!({"tone": "primary"})), ["Post"]);
 }
 

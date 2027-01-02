@@ -1200,6 +1200,14 @@ fn a_controls_panel_is_a_bounded_tree_whose_events_name_declared_entries() {
         value["runtime"]["ui"]["ui_version"] = json!(3);
         assert_eq!(parse(&value).is_ok(), version_3, "{value}");
     }
+    // A component returns the same tree as JSON text: spacing and key order don't matter, a number's kind does.
+    let text = |json: &str| ui::ControlsSpec::from_json(json);
+    let spec = text(r#"{"control":"slider","id":"depth","min":1}"#).unwrap();
+    assert_eq!(text("{ \"min\": 1,\n \"id\": \"depth\", \"control\": \"slider\" }").unwrap(), spec);
+    assert_ne!(text(r#"{"control":"slider","id":"depth","min":1.0}"#).unwrap(), spec);
+    assert!(matches!(text("{"), Err(HostError::InvalidManifest { field, .. }) if field == "runtime.ui.controls"));
+    assert!(text(&"[".repeat(ui::MAX_PANEL_BYTES)).is_err());
+    assert!(matches!(text(&" ".repeat(ui::MAX_PANEL_BYTES + 1)), Err(HostError::LimitExceeded { .. })));
     let mut deep = json!({"control": "label", "id": "leaf", "text": "x"});
     for level in 0..ui::CONTROLS_MAX_DEPTH {
         deep = json!({"control": "column", "id": format!("c{level}"), "children": [deep]});
@@ -1329,6 +1337,14 @@ fn panel_wit_preserves_the_reviewed_interfaces() {
     }
     assert!(WIT.contains("world panel-plugin"));
     assert!(WIT.contains("world panel-dialog-plugin"));
+    // `ui-v3` is additive: only its `widget` has `controls`, and the host calls stay in `ui-v2`.
+    let (earlier, v3) = WIT.split_once("interface ui-v3 {").unwrap();
+    assert!(earlier.contains("interface ui-v2 {") && earlier.contains("interface ui-provider-v2 {") && !earlier.contains("controls(json)"));
+    let (v3, later) = v3.split_once("interface ui-provider-v3 {").unwrap();
+    assert!(v3.contains("controls(json),") && !v3.contains("func("));
+    for world in ["world panel-plugin-v3 {", "world panel-dialog-plugin-v3 {"] {
+        assert!(later.contains(world), "{world}");
+    }
     assert_eq!(serde_json::to_value(ui::ColorRole::Series1).unwrap(), "series-1");
 }
 
