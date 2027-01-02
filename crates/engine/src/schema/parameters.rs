@@ -397,7 +397,10 @@ pub struct ParamChangeKeys {
     pub value: Option<Value>,
     /// The unit: a unit expressions know (`mm`, `in`, `deg`, `kg`, `mm³`, `m²`…; each is listed in
     /// docs/book/src/guide/parameters.md), `""` (no unit) or `text`. Default: the parameter's own,
-    /// or for a new one its value's kind's unit, a length in the design's units.
+    /// or for a new one its value's kind's unit, a length in the design's units. A sketch
+    /// dimension keeps the one given, as a user parameter does. A feature's size has no unit of its
+    /// own: a plain number is read in the one given, and another expression that would change with
+    /// it is refused.
     #[serde(default, deserialize_with = "unit_text")]
     pub unit: Option<String>,
     /// A note to show with the parameter.
@@ -520,7 +523,7 @@ impl<'de> Deserialize<'de> for ParamChangeParams {
                 keys.remove("value");
             }
         }
-        serde_path_to_error::deserialize(&value).map(ParamChangeParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ParamChangeParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -654,6 +657,10 @@ pub enum ParamChangedBody {
         restored: usize,
         /// The features that failed to rebuild.
         errors: Vec<FailedFeature>,
+        /// Sketches whose corners of lines the new values turned the other way: the sketch, the
+        /// dimensions and where. A value can do it on purpose; check that it is intended.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sketch_notes: Vec<String>,
         /// The features whose warning the change gave, changed or ended, when there are any.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         warnings: Vec<WarnedFeature>,
@@ -696,6 +703,10 @@ pub struct ParamChangedOne {
     pub restored: usize,
     /// The features that failed to rebuild.
     pub errors: Vec<FailedFeature>,
+    /// Sketches whose corners of lines the new value turned the other way: the sketch, the
+    /// dimension and where. A value can do it on purpose; check that it is intended.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sketch_notes: Vec<String>,
     /// The features whose warning the change gave, changed or ended, when there are any.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<WarnedFeature>,
@@ -742,7 +753,7 @@ impl<'de> Deserialize<'de> for ParamListParams {
         if let Some(keys) = value.as_object_mut().filter(|o| o.get("favorites") == Some(&Value::Bool(true))) {
             keys.remove("filter");
         }
-        serde_path_to_error::deserialize(&value).map(ParamListParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ParamListParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -919,7 +930,8 @@ pub struct ParamGroupAssigned {
 }
 
 /// List what uses a parameter: other parameters, feature inputs, sketch dimensions,
-/// configurations, joints, rules and canvases, and the features it drives. Changes nothing.
+/// configurations, joints, rules, canvases and sketches on drawing sheets, and the features it
+/// drives. Changes nothing.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ParamUsersParams {
@@ -959,11 +971,22 @@ pub enum ParameterUser {
     Mirror { occurrence: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
     Occurrence { occurrence: u64, name: String, input: String },
+    /// A saved plane's distance from its support.
+    Section { section: u64, name: String, plane: u64 },
     /// A part number built from an expression (its `part_number_expression`): a component's, or
     /// the design's own (component 0).
     PartNumber { component: u64, name: String },
     /// A weld sized by an expression (`field` says which of its settings, e.g. `size.a`).
     Weld { weld: u64, name: String, field: String },
+    /// A sketch on a drawing's sheet or view, by a dimension or a point's coordinate.
+    SheetSketch {
+        /// The drawing's id.
+        drawing: String,
+        drawing_name: String,
+        /// The sketch's id.
+        sketch: String,
+        name: String,
+    },
 }
 
 impl From<ParamUser> for ParameterUser {
@@ -978,9 +1001,16 @@ impl From<ParamUser> for ParameterUser {
             ParamUser::Rule { kind, name, field } => ParameterUser::Rule { kind, name, field },
             ParamUser::Canvas { canvas, name, input } => ParameterUser::Canvas { canvas, name, input },
             ParamUser::Mirror { occurrence, name, input } => ParameterUser::Mirror { occurrence, name, input },
+            ParamUser::Section { section, name, plane } => ParameterUser::Section { section, name, plane },
             ParamUser::Occurrence { occurrence, name, input } => ParameterUser::Occurrence { occurrence, name, input },
             ParamUser::PartNumber { component, name } => ParameterUser::PartNumber { component, name },
             ParamUser::Weld { weld, name, field } => ParameterUser::Weld { weld, name, field },
+            ParamUser::SheetSketch { drawing, drawing_name, sketch, name } => ParameterUser::SheetSketch {
+                drawing: solidcraft_doc::ids::encode(drawing),
+                drawing_name,
+                sketch: solidcraft_doc::ids::encode(sketch),
+                name,
+            },
         }
     }
 }
@@ -1124,7 +1154,7 @@ impl<'de> Deserialize<'de> for ParamImportParams {
                 _ => {}
             }
         }
-        serde_path_to_error::deserialize(&value).map(ParamImportParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ParamImportParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1144,6 +1174,9 @@ pub struct ParamImportResult {
     pub imported: Vec<String>,
     /// The features that failed to rebuild with them.
     pub errors: Vec<FailedFeature>,
+    /// The features the configuration rules switched, when they did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub switched: Vec<SwitchedFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1231,7 +1264,7 @@ impl<'de> Deserialize<'de> for ExprEvaluateParams {
         {
             keys.remove("kind");
         }
-        serde_path_to_error::deserialize(&value).map(ExprEvaluateParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ExprEvaluateParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 

@@ -78,7 +78,7 @@ fn schemas_and_the_key_check_agree() {
         keys.sort_unstable();
         keys
     };
-    assert_keys(input_schema_for::<StitchParams>(), &with(&["allow_open", "bodies", "body_features", "stays_surface", "tolerance"]));
+    assert_keys(input_schema_for::<StitchParams>(), &with(&["allow_open", "bodies", "body_features", "faces_one_way", "stays_surface", "tolerance"]));
     assert_keys(
         input_schema_for::<PatchParams>(),
         &["body", "body_name", "body_names", "continuity", "crown", "edges", "name", "participants", "points", "profiles", "profiles_3d", "sketch"],
@@ -92,6 +92,7 @@ fn schemas_and_the_key_check_agree() {
             "bodies",
             "body_features",
             "component_name",
+            "faces",
             "keep_removed",
             "new_component",
             "operation",
@@ -103,7 +104,7 @@ fn schemas_and_the_key_check_agree() {
         ]),
     );
     assert_keys(input_schema_for::<OffsetParams>(), &with(&["body", "chain", "corners", "distance", "faces", "stays_surface", "tolerance"]));
-    assert_keys(input_schema_for::<UntrimParams>(), &with(&["face", "holes", "in_place", "outer"]));
+    assert_keys(input_schema_for::<UntrimParams>(), &with(&["face", "faces", "holes", "in_place", "outer"]));
     assert_keys(input_schema_for::<FairParams>(), &with(&["body", "faces", "iterations", "keep_edges", "strength", "tolerance"]));
 }
 
@@ -130,6 +131,9 @@ fn the_contracts_refuse_null_and_empty_where_the_handlers_do() {
         ("surface.thicken", json!({"bodies": [], "thickness": 1}), "`bodies` must list bodies"),
         ("surface.offset", json!({"faces": null, "distance": 1}), "`faces` must list points on the faces to offset"),
         ("surface.untrim", json!({"face": null}), "`face.body` must name a body"),
+        ("surface.untrim", json!({"faces": null}), "`faces` must list 1 to 1000 faces, each {body, point}: a body's name and [x, y, z] on the face"),
+        ("surface.untrim", json!({"faces": []}), "`faces` must list 1 to 1000 faces, each {body, point}: a body's name and [x, y, z] on the face"),
+        ("surface.untrim", json!({"face": [plate_top()]}), "`face` takes one {body, point}: give several faces as `faces`"),
     ] {
         let messages: Vec<String> = crate::schema::issues(id, &p).into_iter().map(|i| i.message).collect();
         assert_eq!(messages, [message], "{id} {p}");
@@ -197,6 +201,15 @@ fn strict_keeps_todays_errors() {
             ("surface.untrim", json!({"face": plate_top(), "holes": many})),
             // Nothing to untrim: no holes, and the outer boundary kept.
             ("surface.untrim", json!({"face": plate_top(), "holes": []})),
+            // Several faces (#34052): a list as `face`, a malformed `faces`, both, a body there
+            // isn't, hole points with several faces.
+            ("surface.untrim", json!({"face": [plate_top(), plate_top()]})),
+            ("surface.untrim", json!({"faces": []})),
+            ("surface.untrim", json!({"faces": [{"body": "Plate"}]})),
+            ("surface.untrim", json!({"faces": [plate_top(), 5]})),
+            ("surface.untrim", json!({"face": plate_top(), "faces": [plate_top()]})),
+            ("surface.untrim", json!({"faces": [plate_top(), {"body": "Nope", "point": [5, 5, 2]}]})),
+            ("surface.untrim", json!({"faces": [plate_top(), plate_top()], "holes": [[22, 10, 2]]})),
         ],
     );
     assert_strict_keeps_errors_on(
@@ -211,9 +224,9 @@ fn strict_keeps_todays_errors() {
     );
 }
 
-/// #12627: keys of the wrong type that the handlers ignore today (an item of `faces` that isn't
-/// a point is skipped; a `chain`, `outer` or `strength` that isn't the right type is read as left
-/// out) are refused by the contracts: in Warn the call still works, with a warning.
+/// #12627: keys of the wrong type that the handlers ignore today (a `chain`, `outer` or `strength`
+/// that isn't the right type is read as left out) are refused by the contracts: in Warn the call
+/// still works, with a warning.
 #[test]
 fn the_contracts_refuse_what_the_handlers_ignore() {
     let fair = |extra: Value| {
@@ -224,13 +237,9 @@ fn the_contracts_refuse_what_the_handlers_ignore() {
         p
     };
     let cases: Vec<(fn(ParamCheck) -> Session, &str, Value, &str)> = vec![
-        (cube, "surface.unstitch", json!({"body": "Box", "faces": [[5, 5, 10], "top"]}), "faces"),
-        (cube, "surface.unstitch", json!({"body": "Box", "faces": 5}), "faces"),
-        (sheet, "surface.reverse_normal", json!({"body": "Sheet", "faces": "all"}), "faces"),
         (sheet, "surface.stitch", json!({"bodies": ["Sheet"], "tolerance": true}), "tolerance"),
         (sheet, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 1, "symmetric": "yes"}), "symmetric"),
         (sheet, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 1, "operation": 5}), "operation"),
-        (cube, "surface.offset", json!({"faces": [[5, 5, 10], "top"], "distance": 1}), "faces"),
         (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "body": 5}), "body"),
         (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "chain": "yes"}), "chain"),
         (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "tolerance": true}), "tolerance"),
@@ -391,6 +400,7 @@ fn surface_extend_and_trim_contracts_and_replies() {
             "distance",
             "edges",
             "extend_target",
+            "face",
             "mode",
             "name",
             "neighbours",
@@ -578,6 +588,7 @@ fn surface_loft_contract_and_reply() {
     assert_keys(
         input_schema_for::<SurfaceLoftParams>(),
         &[
+            "adapt_guide",
             "body_name",
             "body_names",
             "centerline",
@@ -585,8 +596,10 @@ fn surface_loft_contract_and_reply() {
             "continuity",
             "crown",
             "faced",
+            "guide_alignment",
             "keep_between",
             "leave",
+            "merge_tangent",
             "name",
             "omit_construction",
             "participants",
@@ -729,6 +742,7 @@ fn solid_loft_contract_describes_sections_guides_and_operations() {
             "continuity",
             "exact_regions",
             "face_body",
+            "keep_circle_starts",
             "keep_removed",
             "leave",
             "name",
@@ -754,6 +768,7 @@ fn solid_loft_contract_describes_sections_guides_and_operations() {
         solid_loft(json!({"centerline": {"sketch": 4, "curves": "a1"}})),
         solid_loft(json!({"connectors": [[{"curve": "c", "at": 0}, {"curve": "c", "at": 1}]], "leave": [null, {"angle": 35, "strength": 1.5}]})),
         solid_loft(json!({"continuity": ["G1", "g3"], "leave": null, "connectors": null, "rails": null, "centerline": null})),
+        solid_loft(json!({"keep_circle_starts": true})),
         solid_loft(json!({"operation": "join", "touching": "one_body", "all_bodies_touched": true})),
         solid_loft(json!({"operation": "subtract", "targets": "Pin", "keep_removed": true, "participants": ["Pin"]})),
         solid_loft(json!({"operation": "intersect", "targets": ["Pin"], "body_names": "Stem"})),
@@ -1163,8 +1178,9 @@ mod stays_surface {
 
     /// Match rebuilds the top (z = 20, x and y from 0 to 20) of a closed surface body `stays_surface`
     /// kept, its side x = 20 moved to the edge x = 25 of a sheet in the same plane: the flat 25 x 20
-    /// = 500 mm². It keeps that face alone, and says that the other five are gone. The solid the same
-    /// surfaces make is refused.
+    /// = 500 mm². The other five faces stay (#36287): the bottom and four walls of 20 x 20, 2500 mm² in
+    /// all. The top has left the wall x = 20, which the reply says. Four edges are open: that wall's
+    /// top edge, and the top's three round its last 5 mm. The solid the same surfaces make is refused.
     #[test]
     fn a_stitch_kept_a_surface_is_matched_as_one() {
         for stays_surface in [true, false] {
@@ -1181,10 +1197,11 @@ mod stays_surface {
                 continue;
             }
             let reply = run(&mut s, "surface.match", to_next);
-            assert!(reply["warning"].as_str().is_some_and(|w| w.contains("loses its other faces (5)")), "{reply}");
-            assert!((area(&s, "W") - 500.0).abs() < 500.0 * 1e-6, "{}", area(&s, "W"));
+            let apart = "no longer joined to a face next to it all along the edge they shared: that face stays in the body";
+            assert!(reply["warning"].as_str().is_some_and(|w| w.contains(apart) && !w.contains("crosses")), "{reply}");
+            assert!((area(&s, "W") - 2500.0).abs() < 2500.0 * 1e-6, "{}", area(&s, "W"));
             let b = s.world_state().unwrap().body("W").unwrap().clone();
-            assert_eq!((b.is_surface(), b.is_closed_sheet(), b.body.face_count()), (true, false, 1));
+            assert_eq!((b.is_surface(), b.is_closed_sheet(), b.body.face_count(), b.body.open_edge_count().unwrap()), (true, false, 6, 4));
         }
     }
 

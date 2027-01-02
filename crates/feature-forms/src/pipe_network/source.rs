@@ -2,7 +2,7 @@
 //! Source identities are carried unchanged. Geometry and chain orientation come
 //! exclusively from the prepared source, including when a caller reorders branches.
 use super::{EndShape, PathEdge};
-use crate::profile_extrusion::SHARP;
+use crate::profile_cage::SHARP;
 use crate::{Cage, EdgeCrease, MAX_FACES, MAX_POINTS, SubdivisionError, VertexCrease};
 use cad_values::Vec3;
 use solidcraft_kernel_api::pipe::{JunctionPort, PipeEnd, PipeGeometry, PreparedPaths};

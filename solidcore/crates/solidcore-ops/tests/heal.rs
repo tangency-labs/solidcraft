@@ -105,7 +105,8 @@ fn polyhedron(corners: &[[f64; 3]], cycles: &[&[usize]], tols: Tols) -> Record {
                 pcurve: Curve2::Spline {
                     knots: vec![0.0, 0.0, 1.0, 1.0],
                     points: vec![uv(corners[s]), uv(corners[t])],
-                },
+                }
+                .into(),
             });
         }
         faces.push(Face {
@@ -394,7 +395,8 @@ fn box_with_a_short_spline_span(tols: Tols, dt: f64) -> Record {
         edges[u.position as usize].pcurve = Curve2::Spline {
             knots: knots.clone(),
             points: uv,
-        };
+        }
+        .into();
     }
     rec
 }
@@ -440,7 +442,7 @@ fn cube_with_a_short_trim(short: f64, tols: Tols) -> Record {
         edges[0].forward,
         "the top's first use runs from (0, 0, 10) to (10, 0, 10)"
     );
-    let Curve2::Spline { points, .. } = &mut edges[0].pcurve else {
+    let Curve2::Spline { points, .. } = &mut *edges[0].pcurve else {
         panic!("a straight spline pcurve");
     };
     assert_eq!(points[1], [10.0, 0.0]);
@@ -589,7 +591,8 @@ fn a_hair_step_heals_to_one_edge_between_its_two_tops() {
     assert!(report.refused.is_empty(), "{report:?}");
 
     // vertex tolerances below the step: no point lies within half a vertex's tolerance of both
-    // tops, so a squeeze would have to grow one; it is refused, with why, and nothing is kept
+    // tops, so a squeeze would have to grow one; it is refused, with why. The step is real by its
+    // own vertices, so its loose edges come down to what they are proved to be, and it stays
     let low = hair_step_box(
         3e-4,
         Tols {
@@ -599,8 +602,8 @@ fn a_hair_step_heals_to_one_edge_between_its_two_tops() {
         },
     );
     let (body, order) = Body::from_record(&low, true).unwrap();
+    assert_eq!(failed(&body), [7, 7, 11, 11, 11, 11, 34]);
     let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
-    assert!(healed.is_none() && !report.kept, "{report:?}");
     assert!(
         report
             .refused
@@ -608,6 +611,22 @@ fn a_hair_step_heals_to_one_edge_between_its_two_tops() {
             .any(|r| r.contains("off a face around it")),
         "{report:?}"
     );
+    assert_eq!(
+        (
+            report.squeezed_edges,
+            report.re_ended_edges,
+            report.collapsed_faces
+        ),
+        (0, 0, 0)
+    );
+    let healed = healed.unwrap().body;
+    assert!(healed.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(healed.counts().unwrap(), body.counts().unwrap());
+    let (v0, v1) = (body.volume(1e-12).unwrap(), healed.volume(1e-12).unwrap());
+    assert!((v1 - v0).abs() <= 1e-9, "{v0} {v1}");
+    let (before, _) = body.to_record().unwrap();
+    let (after, _) = healed.to_record().unwrap();
+    no_tolerance_grew(&before, &after, 0.0);
 }
 
 /// The hair step on a body whose stated tolerance covers a real gap elsewhere (a corner a
@@ -719,6 +738,49 @@ fn the_records_a_heal_copies_to_undo_its_edits_do_not_grow_with_edits_times_body
     assert_eq!(copied_large - copied, 2 * (large - small));
     // and the whole heal: three faces fewer, the check passes
     heals(&hair_steps_on_ridges(3e-4, 3, 8, TOLS), [24, 66, 44]);
+}
+
+/// Given the most changes its caller takes (#43399), a heal within them answers as without. One that
+/// passes them stops there: it squeezes the six end edges and collapses no riser where five edges
+/// may go, and in every case gives nothing and checks nothing. So does one that cuts a piece out of
+/// an edge.
+#[test]
+fn a_heal_stops_once_it_changes_more_than_its_caller_takes() {
+    use solidcore_ops::heal::{heal_tolerance_defects, heal_tolerance_defects_within, Most};
+    let (body, order) = Body::from_record(&hair_steps_on_ridges(3e-4, 3, 8, TOLS), true).unwrap();
+    let within = |squeezed, collapsed| {
+        let most = Most {
+            squeezed,
+            collapsed,
+        };
+        heal_tolerance_defects_within(&body, &order, most).unwrap()
+    };
+    let (whole, report) = heal_tolerance_defects(&body, &order).unwrap();
+    let (kept, same) = within(6, 3);
+    assert_eq!(same, report);
+    assert_eq!(
+        kept.map(|h| (h.record, h.face_source)),
+        whole.map(|h| (h.record, h.face_source))
+    );
+    for (squeezed, collapsed, done) in [(5, 3, 0), (6, 2, 3)] {
+        let (healed, report) = within(squeezed, collapsed);
+        assert!(healed.is_none() && !report.kept, "{report:?}");
+        assert_eq!((report.squeezed_edges, report.collapsed_faces), (6, done));
+        assert_eq!((&report.before, &report.after), (&None, &None));
+        assert_eq!(
+            report.why_not.as_deref(),
+            Some("the heal makes more changes than its caller takes")
+        );
+    }
+    let cut = box_with_a_collapsed_spline_span(TOLS);
+    let (body, order) = Body::from_record(&cut, true).unwrap();
+    let most = Most {
+        squeezed: 9,
+        collapsed: 9,
+    };
+    let (healed, report) = heal_tolerance_defects_within(&body, &order, most).unwrap();
+    assert!(healed.is_none() && !report.kept, "{report:?}");
+    assert_eq!((report.cut_pieces, &report.before), (1, &None));
 }
 
 /// The hair step ending in a 45° cap at the right face: four short edges squeezed (the cap's
@@ -1127,7 +1189,8 @@ fn box_with_two_short_spline_spans(tols: Tols, dt: f64) -> Record {
         edges[u.position as usize].pcurve = Curve2::Spline {
             knots: knots.clone(),
             points: uv,
-        };
+        }
+        .into();
     }
     rec
 }
@@ -1597,7 +1660,7 @@ fn spline_edge(
         let Loop::Edges { edges } = &mut face.loops[u.r#loop as usize] else {
             unreachable!()
         };
-        edges[u.position as usize].pcurve = pcurve;
+        edges[u.position as usize].pcurve = pcurve.into();
     }
 }
 
@@ -1784,7 +1847,7 @@ fn tightening_an_edge_keeps_a_vertex_that_still_covers_a_neighbours_trim() {
             else {
                 unreachable!()
             };
-            let Curve2::Spline { points, knots } = &mut edges[u.position as usize].pcurve else {
+            let Curve2::Spline { points, knots } = &mut *edges[u.position as usize].pcurve else {
                 unreachable!()
             };
             if longer_support {
@@ -2972,7 +3035,8 @@ fn heal_tolerance_defects_keeps_good_squeezes_when_another_edge_is_refused() {
             pcurve: Curve2::Spline {
                 knots: vec![0.0, 0.0, 1.0, 1.0],
                 points: vec![uv_left(start), uv_left(end)],
-            },
+            }
+            .into(),
         });
     }
     rec_late.faces[left_fi]
@@ -3120,7 +3184,8 @@ fn heal_curve_cusps_rebuilds_2d_uv_trim_spike_on_box_and_pole_surface() {
                                 oe.pcurve = Curve2::Spline {
                                     knots: knots.clone(),
                                     points: pts.clone(),
-                                };
+                                }
+                                .into();
                             }
                         }
                     }
@@ -3290,7 +3355,8 @@ fn heal_curve_cusps_heals_2d_uv_trim_near_collapsed_pole_without_dog_leg() {
                         pcurve: Curve2::Spline {
                             knots: vec![0.0, 0.0, 1.0, 1.0],
                             points: vec![[1.0, -1.0], [1.0, 0.0]],
-                        },
+                        }
+                        .into(),
                     },
                     OrientedEdge {
                         edge: 1,
@@ -3298,7 +3364,8 @@ fn heal_curve_cusps_heals_2d_uv_trim_near_collapsed_pole_without_dog_leg() {
                         pcurve: Curve2::Spline {
                             knots: vec![0.0, 0.0, 1.0, 1.0],
                             points: vec![[1.0, 0.0], [0.0, 0.0]],
-                        },
+                        }
+                        .into(),
                     },
                     OrientedEdge {
                         edge: 2,
@@ -3306,7 +3373,8 @@ fn heal_curve_cusps_heals_2d_uv_trim_near_collapsed_pole_without_dog_leg() {
                         pcurve: Curve2::Spline {
                             knots: pc2_knots,
                             points: pc2_pts,
-                        },
+                        }
+                        .into(),
                     },
                 ],
             }],
@@ -3409,7 +3477,8 @@ fn heal_curve_cusps_heals_3d_cusp_and_refuses_out_of_tolerance_cusp() {
                                 oe.pcurve = Curve2::Spline {
                                     knots: vec![0.0, 0.0, 1.0, 1.0],
                                     points: vec![uv(a), uv(b)],
-                                };
+                                }
+                                .into();
                             }
                         }
                     }
@@ -3504,7 +3573,8 @@ fn heal_curve_cusps_heals_3d_cusp_and_refuses_out_of_tolerance_cusp() {
                             oe.pcurve = Curve2::Spline {
                                 knots: vec![0.0, 0.0, 1.0, 1.0],
                                 points: vec![uv(ta), uv(tb)],
-                            };
+                            }
+                            .into();
                         }
                     }
                 }
@@ -3664,17 +3734,18 @@ fn heal_curve_cusps_keeps_smooth_compressed_domain_curve_and_trim() {
                         pcurve: Curve2::Spline {
                             knots: arc_knots,
                             points: arc_pts_2d,
-                        },
+                        }
+                        .into(),
                     },
                     OrientedEdge {
                         edge: 1,
                         forward: true,
-                        pcurve: line_uv(v1, v2),
+                        pcurve: line_uv(v1, v2).into(),
                     },
                     OrientedEdge {
                         edge: 2,
                         forward: true,
-                        pcurve: line_uv(v2, v0),
+                        pcurve: line_uv(v2, v0).into(),
                     },
                 ],
             }],
@@ -3706,11 +3777,10 @@ fn heal_curve_cusps_keeps_smooth_compressed_domain_curve_and_trim() {
     assert_eq!(after, before);
 }
 
-#[test]
-fn heal_curve_cusps_bridges_near_endpoint_foldback_hook_and_syncs_trim() {
-    // Closed unit cube where one bottom-front edge carries a short foldback hook near its end
-    // vertex (amplitude ~0.5 * solidcore edge_tol, shorter than edge_tol so splitting is invalid).
-    // Both the 3D spline and the matching planar 2D UV trim fail Test #14 / Test #13 initially.
+/// Closed unit cube where one bottom-front edge carries a short foldback hook near its end
+/// vertex (amplitude about half the edge tolerance: shorter than the tolerance, so splitting is
+/// invalid). Both the 3D spline and the matching planar 2D UV trim fail Test #14 / Test #13.
+fn cube_with_a_hooked_edge() -> Record {
     let tols = Tols {
         body: 1e-4,
         edge: 1e-2,
@@ -3725,7 +3795,7 @@ fn heal_curve_cusps_bridges_near_endpoint_foldback_hook_and_syncs_trim() {
                 if (start == [0.0, 0.0, 0.0] && end == [1.0, 0.0, 0.0])
                 || (start == [1.0, 0.0, 0.0] && end == [0.0, 0.0, 0.0]))
         })
-        .expect("bottom-front edge") as u32;
+        .unwrap() as u32;
     let Curve::Line { start: a, end: b } = rec.edges[ei as usize].curve else {
         unreachable!()
     };
@@ -3776,14 +3846,20 @@ fn heal_curve_cusps_bridges_near_endpoint_foldback_hook_and_syncs_trim() {
                             oe.pcurve = Curve2::Spline {
                                 knots: knots.clone(),
                                 points: pts2.clone(),
-                            };
+                            }
+                            .into();
                         }
                     }
                 }
             }
         }
     }
+    rec
+}
 
+#[test]
+fn heal_curve_cusps_bridges_near_endpoint_foldback_hook_and_syncs_trim() {
+    let rec = cube_with_a_hooked_edge();
     let (body, order) = Body::from_record(&rec, true).unwrap();
     let before_chk = body.check(CheckLevel::All).unwrap();
     assert!(
@@ -3909,7 +3985,7 @@ fn repair_bad_gaps_rebuilds_stale_uv_trim_on_failing_loop() {
     );
     // Corrupt one UV trim endpoint on face 0 while leaving all 3D curves and vertices exact.
     if let Loop::Edges { edges } = &mut rec.faces[0].loops[0] {
-        if let Curve2::Spline { points, .. } = &mut edges[0].pcurve {
+        if let Curve2::Spline { points, .. } = &mut *edges[0].pcurve {
             points[0][0] += 0.5;
         } else {
             panic!("expected spline pcurve");
@@ -4059,10 +4135,13 @@ fn a_closed_circle_with_a_hair_fifth_quarter_is_rebuilt_clean() {
         },
         radius,
     };
-    rec.edges[ei].nurbs = Some(Curve::RationalSpline {
-        knots: bad_knots,
-        homogeneous: bad_h,
-    });
+    rec.edges[ei].nurbs = Some(
+        (Curve::RationalSpline {
+            knots: bad_knots,
+            homogeneous: bad_h,
+        })
+        .into(),
+    );
     rec.edges[ei].tolerance = 1e-4;
     rec.vertices[v_idx].tolerance = 1e-4;
 
@@ -4167,7 +4246,8 @@ fn a_rational_bspline_and_end_span_degenerate_pieces_are_cut() {
         edges[u.position as usize].pcurve = Curve2::RationalSpline {
             knots: knots.clone(),
             homogeneous: uv_h,
-        };
+        }
+        .into();
     }
 
     let (body, order) = Body::from_record(&rec, true).unwrap();
@@ -4260,7 +4340,8 @@ fn a_non_c0_internal_pole_and_coincident_start_cpts_are_healed() {
         edges[u.position as usize].pcurve = Curve2::Spline {
             knots: knots_pole.clone(),
             points: uv,
-        };
+        }
+        .into();
     }
     let (body_pole, _) = Body::from_record(&rec_pole, true).unwrap();
     assert!(failed(&body_pole).contains(&15));
@@ -4310,7 +4391,8 @@ fn a_non_c0_internal_pole_and_coincident_start_cpts_are_healed() {
         edges[u.position as usize].pcurve = Curve2::Spline {
             knots: knots_end.clone(),
             points: uv,
-        };
+        }
+        .into();
     }
     let (body_end, _) = Body::from_record(&rec_end, true).unwrap();
     assert!(!failed(&body_end).is_empty());
@@ -4375,7 +4457,7 @@ fn a_degenerate_2d_uv_trim_is_cleaned_without_growing_tolerances() {
     let Loop::Edges { edges } = &mut face.loops[u.r#loop as usize] else {
         unreachable!()
     };
-    edges[u.position as usize].pcurve = Curve2::Spline { knots, points: pts };
+    edges[u.position as usize].pcurve = Curve2::Spline { knots, points: pts }.into();
 
     let (body, order) = Body::from_record(&rec, true).unwrap();
     assert_eq!(failed(&body), [15]);
@@ -4440,7 +4522,8 @@ fn a_degenerate_end_piece_longer_than_edge_tolerance_is_refused() {
         edges[u.position as usize].pcurve = Curve2::Spline {
             knots: knots.clone(),
             points: uv,
-        };
+        }
+        .into();
     }
 
     let (body, order) = Body::from_record(&rec, true).unwrap();
@@ -4514,7 +4597,7 @@ fn heal_periodic_seams_fixes_partial_and_full_cylinders_without_tolerance_growth
             u_knots,
             v_knots,
             homogeneous,
-        }) = &mut nurbs
+        }) = nurbs.as_deref_mut()
         {
             for row in homogeneous.iter_mut() {
                 for h in row.iter_mut() {
@@ -4565,7 +4648,8 @@ fn heal_periodic_seams_fixes_partial_and_full_cylinders_without_tolerance_growth
                 oe.pcurve = Curve2::Spline {
                     knots: vec![t0, t0, t1, t1],
                     points: vec![uv0, uv1],
-                };
+                }
+                .into();
             }
         }
     }
@@ -4878,7 +4962,8 @@ fn planar_sliver_with_opposite_surface_sense_and_bow_collapses() {
         edges[u.position as usize].pcurve = Curve2::Spline {
             knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
             points: uv_pts,
-        };
+        }
+        .into();
     }
 
     // Flip face 3's surface sense so adjacent faces of the sliver have opposite upward faceuses.
@@ -4890,7 +4975,7 @@ fn planar_sliver_with_opposite_surface_sense_and_bow_collapses() {
         unreachable!()
     };
     for oe in edges.iter_mut() {
-        let Curve2::Spline { points, .. } = &mut oe.pcurve else {
+        let Curve2::Spline { points, .. } = &mut *oe.pcurve else {
             unreachable!()
         };
         for p in points.iter_mut() {
@@ -4977,14 +5062,15 @@ fn zero_length_uv_trim_on_valid_edge_rebuilds_cleanly() {
     let mut rec = polyhedron(&corners, BOX_CYCLES, TOLS);
     let u0 = rec.edges[0].uses[0];
     if let Loop::Edges { edges } = &mut rec.faces[u0.face as usize].loops[u0.r#loop as usize] {
-        let Curve2::Spline { points, .. } = &edges[u0.position as usize].pcurve else {
+        let Curve2::Spline { points, .. } = &*edges[u0.position as usize].pcurve else {
             unreachable!()
         };
         let p = points[0];
         edges[u0.position as usize].pcurve = Curve2::Spline {
             knots: vec![0.0, 0.0, 1.0, 1.0],
             points: vec![p, p],
-        };
+        }
+        .into();
     }
     let (body, order) = Body::from_record(&rec, true).unwrap();
     let before = body.check(CheckLevel::All).unwrap();
@@ -5218,7 +5304,7 @@ fn two_edge_bowed_lens_box(bow: f64, tols: Tols) -> Record {
         edges[top_use_pos as usize] = OrientedEdge {
             edge: e_bow,
             forward: top_forward,
-            pcurve: top_pc,
+            pcurve: top_pc.into(),
         };
     }
     // Straight edge now used by front face (face 2) and sliver face instead of top face (face 1).
@@ -5285,12 +5371,12 @@ fn two_edge_bowed_lens_box(bow: f64, tols: Tols) -> Record {
                 OrientedEdge {
                     edge: e_straight as u32,
                     forward: straight_sliver_forward,
-                    pcurve: sliver_straight_pc,
+                    pcurve: sliver_straight_pc.into(),
                 },
                 OrientedEdge {
                     edge: e_bow,
                     forward: sliver_bow_forward,
-                    pcurve: sliver_bow_pc,
+                    pcurve: sliver_bow_pc.into(),
                 },
             ],
         }],
@@ -5434,7 +5520,8 @@ fn two_edge_coincident_sliver_with_wide_vertex_tolerance_heals() {
                     oe.pcurve = Curve2::Spline {
                         knots: knots.clone(),
                         points: cpts3.iter().map(|&p| uv_on(&face.surface, p)).collect(),
-                    };
+                    }
+                    .into();
                 }
             }
         }
@@ -5533,12 +5620,14 @@ fn two_edge_orthogonal_bowed_sliver_resolved_by_blended_midline_heals() {
                     oe.pcurve = Curve2::Spline {
                         knots: knots.clone(),
                         points: front_pts.iter().map(|&p| uv_on(&face.surface, p)).collect(),
-                    };
+                    }
+                    .into();
                 } else if oe.edge as usize == bow_edge_idx {
                     oe.pcurve = Curve2::Spline {
                         knots: knots.clone(),
                         points: bow_pts.iter().map(|&p| uv_on(&face.surface, p)).collect(),
-                    };
+                    }
+                    .into();
                 }
             }
         }
@@ -5595,7 +5684,7 @@ fn degenerate_boundary_trim_pole_span_heals() {
     // Give face 0's first edgeuse a quadratic 2D trim with a tiny 5e-8 leading Bézier span
     // whose control points collapse within 1e-6 (triggering SmBSplineCurve::Test #15).
     if let Loop::Edges { edges } = &mut rec.faces[0].loops[0] {
-        let Curve2::Spline { points, .. } = &edges[0].pcurve else {
+        let Curve2::Spline { points, .. } = &*edges[0].pcurve else {
             unreachable!()
         };
         let p0 = points[0];
@@ -5610,7 +5699,8 @@ fn degenerate_boundary_trim_pole_span_heals() {
         edges[0].pcurve = Curve2::Spline {
             knots: vec![0.0, 0.0, 0.0, eps, eps, 1.0, 1.0, 1.0],
             points: vec![p0, q1, q2, q3, p1],
-        };
+        }
+        .into();
     }
 
     let (body, order) = Body::from_record(&rec, true).unwrap();
@@ -5717,6 +5807,84 @@ fn oversized_tolerances_on_stepped_body_tighten_for_partial_and_loop() {
     no_tolerance_grew(&rec_before, &rec_after, 0.03);
     assert!(rec_after.tolerance < rec_before.tolerance);
     assert!((healed.volume(1e-6).unwrap() - v0).abs() < 1e-6);
+}
+
+/// A 40 x 20 x 5 block with a slot `width` wide cut 4 deep into its `x = 0` face over `z`, whose
+/// edges and corners alone are given the tolerance `loose`; the body's own stays `1e-5`.
+fn block_with_a_loose_slot(width: f64, z: [f64; 2], loose: f64) -> Record {
+    let tols = Tols {
+        body: 1.0e-5,
+        edge: 1.0e-5,
+        vertex: 1.0e-5,
+    };
+    let block = |lo: [f64; 3], hi: [f64; 3]| {
+        let corners = [
+            [lo[0], lo[1], lo[2]],
+            [hi[0], lo[1], lo[2]],
+            [hi[0], hi[1], lo[2]],
+            [lo[0], hi[1], lo[2]],
+            [lo[0], lo[1], hi[2]],
+            [hi[0], lo[1], hi[2]],
+            [hi[0], hi[1], hi[2]],
+            [lo[0], hi[1], hi[2]],
+        ];
+        let sides: [&[usize]; 6] = [
+            &[0, 3, 2, 1],
+            &[4, 5, 6, 7],
+            &[0, 1, 5, 4],
+            &[1, 2, 6, 5],
+            &[2, 3, 7, 6],
+            &[3, 0, 4, 7],
+        ];
+        Body::from_record(&polyhedron(&corners, &sides, tols), true)
+            .unwrap()
+            .0
+    };
+    let plate = block([0.0, 0.0, 0.0], [40.0, 20.0, 5.0]);
+    let slot = block([-1.0, 10.0, z[0]], [4.0, 10.0 + width, z[1]]);
+    let cut = solidcore_ops::boolean::boolean(plate, slot, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let (mut rec, _) = cut.to_record().unwrap();
+    let at_slot: Vec<bool> = rec
+        .vertices
+        .iter()
+        .map(|v| v.point[0] < 5.0 && (v.point[1] - 10.0).abs() < 0.1)
+        .collect();
+    for e in &mut rec.edges {
+        if e.vertices.iter().all(|&v| at_slot[v as usize]) {
+            e.tolerance = loose;
+        }
+    }
+    for (v, _) in rec.vertices.iter_mut().zip(&at_slot).filter(|(_, at)| **at) {
+        v.tolerance = loose;
+    }
+    rec
+}
+
+/// Edges looser than the slot they bound read as coincident (`SmFace` #34) and their trims as
+/// having no length (`SmEdgeuse` #11), though the body's own tolerance is fine: lowering them to
+/// their proved widths clears both, and no point, curve or volume changes.
+#[test]
+fn a_few_edges_looser_than_the_slot_they_bound_tighten() {
+    for (width, z) in [(1.0e-3, [1.0, 4.0]), (1.0e-3, [-1.0, 6.0])] {
+        let rec = block_with_a_loose_slot(width, z, 2.0e-3);
+        let (body, order) = Body::from_record(&rec, true).unwrap();
+        let before = body.check(CheckLevel::All).unwrap().failed_tests();
+        assert!(before.contains(&34) && before.contains(&11), "{before:?}");
+        let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+        assert!(report.kept, "{report:?}");
+        assert_eq!(report.after.as_ref().map(|a| a.failures), Some(0));
+        let healed = healed.unwrap().body;
+        healed.check_solid().unwrap();
+        let (after, _) = healed.to_record().unwrap();
+        no_tolerance_grew(&rec, &after, 0.0);
+        assert_eq!(after.tolerance, rec.tolerance);
+        assert_eq!(after.faces.len(), rec.faces.len());
+        let deep = z[1].min(5.0) - z[0].max(0.0);
+        let volume = 4000.0 - 4.0 * width * deep;
+        assert!((healed.volume(1e-6).unwrap() - volume).abs() < 1e-6);
+    }
 }
 
 #[test]
@@ -6026,7 +6194,8 @@ fn oversized_tolerances_preserve_cusp_edge_while_clearing_face34() {
                             oe.pcurve = Curve2::Spline {
                                 knots: knots.clone(),
                                 points: pts2.clone(),
-                            };
+                            }
+                            .into();
                         }
                     }
                 }
@@ -6070,4 +6239,144 @@ fn oversized_tolerances_preserve_cusp_edge_while_clearing_face34() {
         cusp_rec.edges.iter().any(|e| e.tolerance < 0.012),
         "expected at least one non-cusp edge to tighten below 0.012"
     );
+}
+
+/// A caller that runs a heal's work beside it on a thread of its own ([`solidcore_ops::heal::Join`]).
+struct OnAThread;
+
+impl solidcore_ops::heal::Join for OnAThread {
+    fn join(&self, here: &mut dyn FnMut(), there: &mut (dyn FnMut() + Send)) {
+        std::thread::scope(|s| {
+            let beside = s.spawn(there);
+            here();
+            beside.join().unwrap();
+        });
+    }
+}
+
+/// A caller that never runs the work beside: the heal works it out itself.
+struct NotBeside;
+
+impl solidcore_ops::heal::Join for NotBeside {
+    fn join(&self, here: &mut dyn FnMut(), _there: &mut (dyn FnMut() + Send)) {
+        here();
+    }
+}
+
+/// The tolerance heal and the cusp heal, given a caller that runs their check and the proof of
+/// their result beside their edit (or one that does not run it), answer as without: the same
+/// report, record and face sources, for a body they heal, one they heal nothing on (the work
+/// beside is then dropped), and one that passes.
+#[test]
+fn a_heal_whose_check_is_worked_out_beside_it_answers_as_without() {
+    let bodies = [
+        hair_step_box(3e-4, TOLS),
+        hair_step_box_with_cap(3e-4, TOLS),
+        polyhedron(&box_corners(10.0, 10.0, 10.0), BOX_CYCLES, TOLS),
+    ];
+    for rec in bodies {
+        let (body, order) = Body::from_record(&rec, true).unwrap();
+        let alone = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+        // With no work beside anywhere (a stop that counts its polls declines the kernel's
+        // workers too): the same answer.
+        let counted = solidcore_ops::cancel::CancelToken::after_polls(u64::MAX);
+        let serial = solidcore_ops::cancel::within(&counted, || {
+            solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap()
+        });
+        assert_eq!(serial.1, alone.1);
+        assert_eq!(
+            serial.0.as_ref().map(|h| (&h.record, &h.face_source)),
+            alone.0.as_ref().map(|h| (&h.record, &h.face_source))
+        );
+        for join in [&OnAThread as &dyn solidcore_ops::heal::Join, &NotBeside] {
+            let beside =
+                solidcore_ops::heal::heal_tolerance_defects_beside(&body, &order, Some(join))
+                    .unwrap();
+            assert_eq!(beside.1, alone.1);
+            assert_eq!(
+                beside.0.as_ref().map(|h| (&h.record, &h.face_source)),
+                alone.0.as_ref().map(|h| (&h.record, &h.face_source))
+            );
+        }
+        let alone = solidcore_ops::heal::heal_curve_cusps(&body, &order).unwrap();
+        for join in [&OnAThread as &dyn solidcore_ops::heal::Join, &NotBeside] {
+            let beside =
+                solidcore_ops::heal::heal_curve_cusps_beside(&body, &order, Some(join)).unwrap();
+            assert_eq!(beside.1, alone.1);
+            assert_eq!(
+                beside.0.as_ref().map(|h| (&h.record, &h.face_source)),
+                alone.0.as_ref().map(|h| (&h.record, &h.face_source))
+            );
+        }
+    }
+}
+
+/// [`OnAThread`], counting the times a heal asks for it.
+#[derive(Default)]
+struct Counted(std::sync::atomic::AtomicUsize);
+
+impl solidcore_ops::heal::Join for Counted {
+    fn join(&self, here: &mut dyn FnMut(), there: &mut (dyn FnMut() + Send)) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        OnAThread.join(here, there);
+    }
+}
+
+/// Work beside a heal would spend a fuel tank of its own, so under a fuel limit neither heal asks
+/// its caller for any: each answers as without a caller that runs it, and runs out of fuel at the
+/// same limit.
+#[test]
+fn a_heal_under_a_fuel_limit_asks_for_no_work_beside_it() {
+    use solidcore_ops::fuel::{within, Fuel};
+    use solidcore_ops::heal::{
+        heal_curve_cusps_beside, heal_tolerance_defects_beside, HealedBody, Join,
+    };
+    use solidcore_ops::Error;
+
+    type Told = Result<(bool, String), Error>;
+    fn told<R: std::fmt::Debug>(made: Result<(Option<HealedBody>, R), Error>) -> Told {
+        made.map(|(healed, report)| {
+            let healed = healed.map(|h| (h.record, h.face_source));
+            (healed.is_some(), format!("{healed:?} {report:?}"))
+        })
+    }
+    let (wide, wide_order) = Body::from_record(&hair_step_box(3e-4, TOLS), true).unwrap();
+    let (hooked, hooked_order) = Body::from_record(&cube_with_a_hooked_edge(), true).unwrap();
+    let tolerances =
+        |join: Option<&dyn Join>| told(heal_tolerance_defects_beside(&wide, &wide_order, join));
+    let cusps =
+        |join: Option<&dyn Join>| told(heal_curve_cusps_beside(&hooked, &hooked_order, join));
+
+    for heal in [&tolerances as &dyn Fn(Option<&dyn Join>) -> Told, &cusps] {
+        let beside = |fuel| {
+            let join = Counted::default();
+            let made = within(fuel, || heal(Some(&join)));
+            (made, join.0.into_inner())
+        };
+        let alone = |limit| within(Fuel::Limit(limit), || heal(None));
+        let runs_out = |limit| matches!(alone(limit), Err(Error::OutOfFuel { .. }));
+        // the least limit the heal fits in
+        let (mut short, mut fits) = (0, 1);
+        while runs_out(fits) {
+            (short, fits) = (fits, 2 * fits);
+        }
+        while fits - short > 1 {
+            let mid = (short + fits) / 2;
+            if runs_out(mid) {
+                short = mid;
+            } else {
+                fits = mid;
+            }
+        }
+        let whole = alone(fits);
+        assert!(whole.as_ref().unwrap().0, "healed at the limit {fits}");
+        for limit in [1, short / 2, short, fits, 2 * fits] {
+            assert_eq!(
+                beside(Fuel::Limit(limit)),
+                (alone(limit), 0),
+                "limit {limit}"
+            );
+        }
+        assert_eq!(beside(Fuel::Unlimited), (whole, 1));
+    }
 }

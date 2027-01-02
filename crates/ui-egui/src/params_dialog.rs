@@ -682,7 +682,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         resize = SIZE.edges(ui, side, panel.last_body_scrollbar(ui.ctx()));
     });
     if live_choice != live {
-        app.preferences.parameters_apply_live = live_choice;
+        crate::prefs::remember_send_choice(app, |p| p.parameters_apply_live = live_choice);
         if live_choice {
             apply_held(app, &mut d, &all);
         }
@@ -1143,6 +1143,10 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 if self.salt == "fav" {
                     crate::scenario::publish_handle(&format!("param:favorite:{}", r.name), response.rect.center());
                 }
+                // The open box shows it through `complete`.
+                if !editing {
+                    crate::parameter_hover::show(ui, response, self.expression(r), is_text_param(r));
+                }
             }
             COMMENT => crate::scenario::publish_handle(&format!("param:comment:{}", r.name), response.rect.center()),
             _ => {}
@@ -1403,9 +1407,19 @@ fn band_at(
 /// Mirror the edit being typed into the dialog's drafts, then apply one gesture's edits as one
 /// undo step: expressions in one `parameters.change` (or held for Apply), then units, comments,
 /// renames and pasted new rows.
-fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, rows: &[&Row], salt: &str, out: ui_kit::GridOutput) {
+fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, rows: &[&Row], salt: &str, mut out: ui_kit::GridOutput) {
     let find = |name: &str| rows.iter().copied().find(|r| r.name == name);
     let typing_here = d.typing.as_ref().is_some_and(|(s, ..)| s == salt);
+    // A draft refused before and typed again is no new edit: a save gives it to the design all the
+    // same, since only the change itself tells whether it is still refused (`width * 2` in `width`).
+    if out.editing.is_none()
+        && out.edits.is_empty()
+        && ui_kit::typed_left(ctx)
+        && let Some(r) = d.typing.as_ref().filter(|(s, _, col, _)| s == salt && *col == EXPRESSION).and_then(|(_, name, ..)| find(name))
+        && let Some(draft) = d.editing.get(&r.name).filter(|draft| **draft != r.expression && d.applying.get(&r.name) != Some(*draft))
+    {
+        out.edits.push(ui_kit::Edit::Set { row: ui_kit::RowRef::Existing(r.name.clone()), col: EXPRESSION, text: draft.clone() });
+    }
     match &out.editing {
         Some((name, col, _)) if matches!(*col, EXPRESSION | COMMENT) => {
             let same = d.typing.as_ref().is_some_and(|(s, n, c, _)| s == salt && n == name && c == col);
@@ -1524,6 +1538,9 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
                 }
             }
         }
+    }
+    if let Some(error) = &held_error {
+        ui_kit::refuse_typed(ctx, error);
     }
     let applied: Vec<String> = changes.keys().cloned().collect();
     // Expressions by their names as they are now, so they go before the renames.
@@ -1849,7 +1866,11 @@ fn apply_live_checkbox(ui: &mut egui::Ui, live: &mut bool, status: Option<&str>)
 /// "Group model parameters by component" (#20648), remembered across sessions; off lists the model
 /// parameters flat, in listing order.
 fn group_checkbox(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let response = ui_kit::checkbox(ui, tr!("parameters.group_by_component"), &mut app.preferences.params_group_by_component);
+    let mut grouped = app.preferences.params_group_by_component;
+    let response = ui_kit::checkbox(ui, tr!("parameters.group_by_component"), &mut grouped);
+    if grouped != app.preferences.params_group_by_component {
+        crate::prefs::remember_send_choice(app, |p| p.params_group_by_component = grouped);
+    }
     crate::scenario::publish_handle("params:group_by_component", response.rect.center());
 }
 
@@ -2041,6 +2062,15 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
         && !(egui::Popup::is_any_open(ui.ctx()) || crate::ui_kit::Menu::any_open(ui.ctx()))
         && (clicked_outside || (left && !ui.memory(|m| row_ids.iter().any(|id| m.has_focus(*id))) && !clicked.is_some_and(inside_row)));
     let abandoned = d.new_name.trim().is_empty() && clicked_outside;
+    if left_row
+        && !blank
+        && let Err(error) = &live
+    {
+        ui_kit::refuse_typed(ui.ctx(), error);
+    } else if left_row && has_draft(d) && (blank || d.new_name.trim().is_empty()) {
+        // Not a parameter yet: a save would leave out what is typed.
+        ui_kit::refuse_typed(ui.ctx(), tr!("parameters.grid_new_needs"));
+    }
     if discard || abandoned {
         d.clear_add();
     } else if submit || (left_row && valid) {
@@ -2073,6 +2103,7 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
                 d.focus_new = submit;
             }
             Err(error) => {
+                ui_kit::refuse_typed(ui.ctx(), &error);
                 refuse_add(app, d, error);
                 // Enter stays in the field that was submitted. A click into another cell
                 // has to keep that cell, or an invalid name cannot be corrected (#3965).
@@ -2098,6 +2129,8 @@ struct Cache {
     doc_revision: u64,
     state: std::sync::Weak<solidcraft_engine::doc::ModelState>,
     all: Arc<Vec<Suggestion>>,
+    /// The parameters in `all`, for the value of one ([`with_parameter`]).
+    rows: Arc<Vec<solidcraft_engine::doc::ParamRow>>,
     /// How many parameters Down arrow lists (`Prefs::parameter_list_rows`).
     every: usize,
 }
@@ -2215,7 +2248,8 @@ pub fn publish(app: &mut SolveApp, ctx: &egui::Context) {
     publish_count::record();
     use solidcraft_engine::schema::parameters::CompletionKind;
     let mut seen = std::collections::HashSet::new();
-    let all = solidcraft_engine::cmd::completion_catalog(&app.session)
+    let (catalog, rows) = solidcraft_engine::cmd::completion_catalog(&app.session);
+    let all = catalog
         .into_iter()
         .filter(|s| seen.insert(s.text.clone()))
         .map(|s| {
@@ -2230,7 +2264,7 @@ pub fn publish(app: &mut SolveApp, ctx: &egui::Context) {
         })
         .collect();
     ctx.data_mut(|d| {
-        d.insert_temp(cache_id(), Cache { doc: doc_weak, doc_revision, state: state_weak, all: Arc::new(all), every });
+        d.insert_temp(cache_id(), Cache { doc: doc_weak, doc_revision, state: state_weak, all: Arc::new(all), rows: Arc::new(rows), every });
     });
 }
 
@@ -2287,6 +2321,13 @@ pub(crate) fn suggestions_for(ctx: &egui::Context, word: &str, explicit: bool) -
 pub(crate) fn every_parameter(ctx: &egui::Context) -> Vec<Suggestion> {
     let Some(cache) = ctx.data(|d| d.get_temp::<Cache>(cache_id())) else { return Vec::new() };
     cache.all.iter().filter(|s| matches!(s.kind.as_str(), "parameter" | "group")).take(cache.every).cloned().collect()
+}
+
+/// What `read` makes of the parameter called `name`; nothing while there is none, or the list is
+/// not made yet (see [`request_completions`]).
+pub(crate) fn with_parameter<R>(ctx: &egui::Context, name: &str, read: impl FnOnce(&solidcraft_engine::doc::ParamRow) -> R) -> Option<R> {
+    let rows = ctx.data(|d| d.get_temp::<Cache>(cache_id())).map(|c| c.rows)?;
+    rows.iter().find(|r| r.name == name).map(read)
 }
 
 /// Is `word` itself one of the known tokens (a parameter or dimension name, a constant or a
@@ -2686,6 +2727,38 @@ mod tests {
         assert_eq!(redesign::other_uses(&users), vec!["Cable".to_string()]);
     }
 
+    /// #39397: a drawing whose sheet sketch reads a parameter is in its Used by list and opens
+    /// from there, and the parameter is not listed as unused.
+    #[test]
+    fn used_by_lists_and_opens_a_drawing_whose_sheet_sketch_reads_the_parameter() {
+        let mut h = redesign_model();
+        h.app.run("parameters.add", json!({"name":"line_w","expression":"40 mm"})).unwrap();
+        let made = h.app.run("drawing.create", json!({"name":"Plate"})).unwrap();
+        h.app.run("drawing.sketch.create", json!({"owner":made["sheets"][0]["id"]})).unwrap();
+        let line = h.app.run("sketch.line", json!({"points":[[60,150],[140,150]],"infer":false})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities":[line["curves"][0]],"value":"2 * line_w"})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        // Another drawing is the open one, and the window shows the model.
+        h.app.run("drawing.create", json!({"name":"Other"})).unwrap();
+        crate::drawing_workspace::enter(&mut h.app, false).unwrap();
+        h.app.start("parameters.change");
+        h.frames(4);
+        let mut d = h.app.params.take().unwrap();
+        let all = redesign::listed(&mut h.app, &mut d);
+        let row = all.iter().find(|r| r.name == "line_w").unwrap();
+        assert_eq!(row.readers, ["Drawing:Plate"]);
+        assert!(!redesign::unused(row));
+        h.app.params = Some(d);
+        assert!(!crate::drawing_workspace::active(&h.app));
+        h.step(&json!({"click":{"handle":"param:users:line_w"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"param:reader:line_w:Drawing:Plate"}})).unwrap();
+        h.frames(2);
+        assert!(crate::drawing_workspace::active(&h.app));
+        let plate = h.app.session.doc.drawings.iter().find(|d| d.name == "Plate").map(|d| d.id);
+        assert_eq!(h.app.session.open_drawing, plate);
+    }
+
     #[test]
     fn params_redesign_narrow_key_section_scrolls_to_its_last_control_above_the_footer() {
         let mut h = redesign_model();
@@ -2871,6 +2944,37 @@ mod tests {
         h.frames(3);
         assert!(crate::scenario::handle_at("param:width").is_some());
         assert!(crate::scenario::handle_at("param:d1").is_none());
+    }
+
+    /// #42085: the line a rename leaves under the table, with its Undo button, fits the window:
+    /// the window keeps its width, Undo shows its whole label and OK stays on a 1280x720 screen.
+    /// On a larger screen the line stays one row high instead of taking the height left below.
+    #[test]
+    fn a_rename_keeps_the_window_width_and_ok_on_a_small_screen() {
+        for (width, height) in [(1280.0_f32, 720.0_f32), (1920.0, 1080.0)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.resize", json!({"width": width, "height": height}));
+            h.app.run("parameters.add", json!({"name": "Depth", "expression": "10 mm"})).unwrap();
+            h.app.start("parameters.change");
+            h.frames(30);
+            let bounds = || crate::scenario::rect_of("dialog:header").unwrap().union(crate::scenario::rect_of("dialog:footer").unwrap());
+            let before = bounds();
+            h.run(&json!([{"click":{"handle":"param:name:Depth"},"double":true}, {"key":"A","cmd":true}, {"text":"y"}, {"key":"Enter"}])).unwrap();
+            h.frames(6);
+            assert!(h.app.session.doc.param("y").is_some(), "the rename ran at {width}x{height}");
+            let after = bounds();
+            assert!((after.width() - before.width()).abs() < 1.0, "the window keeps its width at {width}x{height}: {before:?} -> {after:?}");
+            assert!(after.right() <= width, "the window stays on screen: {after:?}");
+            let ok = crate::scenario::rect_of("dialog:ok").unwrap();
+            assert!(ok.right() <= width, "OK stays on screen: {ok:?}");
+            let undo = crate::scenario::rect_of("params:named_toast:undo").unwrap();
+            assert!(undo.right() <= after.right(), "Undo stays inside the window: {undo:?} in {after:?}");
+            let label = h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "Undo" && !t.galley.elided));
+            assert!(label, "Undo shows its whole label at {width}x{height}");
+            let key = crate::scenario::rect_of("params:key:toggle").unwrap();
+            assert!(key.top() - undo.bottom() < 24.0, "the line is one row high at {width}x{height}: {undo:?}, {key:?}");
+        }
     }
 
     #[test]
@@ -6134,5 +6238,32 @@ mod tests {
         assert_eq!(d.applying.get("c.note").map(String::as_str), Some("'Val ' + number(c.n, 0)"), "built applying draft must rewrite");
         assert_eq!(d.applying.get("span").map(String::as_str), Some("c.n * 3"), "numeric applying draft must rewrite");
         h.app.params = Some(d);
+    }
+
+    /// An expression typed and not yet applied names its parameter only. A program that opens another
+    /// design in the tab closes the window, so the text cannot go into that design's parameter.
+    #[test]
+    fn a_held_expression_does_not_reach_a_design_opened_in_the_tab() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.parameters_apply_live = false;
+        h.app.run("parameters.add", json!({"name": "width", "expression": "99 mm"})).unwrap();
+        let other = h.dir.join("other.sc").to_string_lossy().into_owned();
+        h.app.run("file.save_as", json!({"path": other})).unwrap();
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.run("parameters.add", json!({"name": "width", "expression": "10 mm"})).unwrap();
+        h.app.start("parameters.change");
+        h.frames(3);
+        h.app.params.as_mut().unwrap().editing.insert("width".into(), "50 mm".into());
+        h.frames(1);
+        assert_eq!(h.call("engine.execute", json!({"command": "doc.open", "params": {"path": other}}))["ok"], true);
+        h.frames(3);
+        // Press Apply, as the person would if the window had stayed.
+        let _ = h.step(&json!({"widget": "Apply"}));
+        h.frames(3);
+        h.settle();
+        let listed = h.app.run("parameters.list", json!({})).unwrap();
+        assert_eq!(listed["parameters"][0]["expression"], "99 mm", "the text typed for the design before");
+        assert!(h.app.params.is_none(), "the window went with its design");
     }
 }

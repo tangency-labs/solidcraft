@@ -20,8 +20,9 @@ the next normal start offers what it kept.
 - Linux: `solidcraft --safe-mode` (Flatpak: `flatpak run io.tangencylabs.solidcraft --safe-mode`)
 
 Setting `SOLIDCRAFT_SAFE_MODE=1` does the same. From 0.10.2, if two launches in a row stop
-before the window opens, the next one starts in safe mode by itself. `SOLIDCRAFT_RENDERER=cpu`
-uses only the software renderer and keeps your settings.
+before the window opens, the next one starts in safe mode by itself. A launch that is still
+loading when you start SolidCraft again is not counted, unless it has been loading for more than
+30 seconds. `SOLIDCRAFT_RENDERER=cpu` uses only the software renderer and keeps your settings.
 
 ## Safe graphics mode
 
@@ -71,7 +72,7 @@ so the kept result is tested again.
 - **Open the previous save.** Every save keeps the version it replaced next to it as
   `<file>.bak` (see [Files](files.md)). Copy it to a new name ending in `.sc`, for
   example `bracket-previous.sc`, and open that. Work saved after the previous save is
-  not in it.
+  not in it. A save over an empty or cut-short `.sc` leaves a good `<file>.bak` as it is.
 - **Check the crash reports.** If SolidCraft crashed while the design was open, the newest report
   in the `crashes` folder (see the table below) usually holds a `design.sc` with the
   design as it was. `solidcraft-cli crashes` lists the reports.
@@ -92,12 +93,19 @@ a design with hundreds of bodies.
 - **From 0.61.0, the app usually lets you work while it rebuilds.** It opens the model the
   other version saved and rebuilds it in the background once the app is idle. If a body comes
   out differently, SolidCraft keeps the saved one and tells you; Undo shows the rebuilt one.
+  If a feature failed when the design was saved and every feature works now, SolidCraft shows
+  the bodies that lacked it as rebuilt and tells you; Undo shows them as they were saved.
   A body you changed before the rebuild ended isn't kept: you see your edit, and SolidCraft
   says so. To see it as it was saved, open the file again before you save over it. Later edits
-  of earlier features don't change a kept body, and SolidCraft says so. To see them, click
+  of earlier features don't change a kept body, and SolidCraft says so, also when you delete or
+  suppress a step it couldn't rebuild, and each time you open the design again. To see them, click
   **Use Rebuilt Body** in the message,
   or right-click the feature named after the body (**Body1 Saved Model**) in the History.
   If it can't keep a body's saved shape, it shows that body as rebuilt and warns you.
+  A body of a linked component is shown as rebuilt, so it still follows its file. If it shows a
+  step that failed when the design was saved and works now, such as a Combine, the other bodies
+  that step changes or uses up are shown as rebuilt too, and SolidCraft says so. One that later
+  steps had worked on stays as it was saved.
   When it can't work from the saved model, it shows it view only until the rebuild is done.
   If there is no saved model it can read, you have to wait for the rebuild.
 - **`solidcraft-cli` and scripts wait for the rebuild.** Save the design with the new version
@@ -187,6 +195,22 @@ Some graphics drivers hang on the shader SolidCraft uses to build bodies on the 
 system then resets the GPU. SolidCraft already builds bodies on the CPU on the AMD FirePro
 D300/D500/D700 (Mac Pro 2013). On another GPU that does this, start SolidCraft with
 `SOLIDCRAFT_CPU_TESS=1` set to build bodies on the CPU, and open an issue with the GPU's name.
+
+## Section Analysis freezes an Intel Mac with an AMD graphics card
+
+On some Intel Macs with an AMD Radeon graphics card, showing a cut with **Section Analysis** can
+freeze SolidCraft or the whole Mac. macOS may then go back to the login window or restart, and
+unsaved work in every open app is lost. It has been reported with the Radeon Pro 455, 560 and 580,
+also with a design that is only a box. The cause isn't known yet.
+
+On such a Mac, save your work in every app before you use Section Analysis, or don't use it until
+this is fixed. To see every graphics card a Mac has, hold Option, choose Apple menu › System
+Information, then Graphics/Displays: a MacBook Pro can have two, and About This Mac may show only the
+one in use.
+
+The reports are [#36939](https://github.com/tangency-labs/solidcraft/issues/36939) and
+[#33869](https://github.com/tangency-labs/solidcraft/issues/33869). If it happens on your Mac, add
+the graphics card, the macOS version and the SolidCraft version there.
 
 ## The interface looks blurry on Linux with display scaling
 

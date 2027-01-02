@@ -7,6 +7,8 @@ use solidcraft_engine::doc::physical_material::{
 use solidcraft_engine::doc::{Document, UserMaterial, appearance::Look};
 
 use crate::SolveApp;
+use crate::dialogs::tool_body::desktop_fields;
+use crate::dialogs_appearance::{LookValues, hex, look_value_rows};
 use crate::tool_form::{Accessory, CatalogItem, Content, Field, Report, render};
 use solidcraft_ui_intent::form::CardDelete;
 use solidcraft_ui_text::tr_by_id;
@@ -25,6 +27,9 @@ const KINDS: [&str; 9] = [
 const FAMILIES: [Family; 5] = [Family::Other, Family::Metal, Family::Polymer, Family::Wood, Family::Glass];
 const SOURCE_KINDS: [SourceKind; 4] = [SourceKind::UserSupplied, SourceKind::Measurement, SourceKind::PublicReference, SourceKind::Illustrative];
 
+/// The colour a look starts with: the one bodies show without a look.
+const FIRST_COLOR: [u8; 3] = [176, 186, 198];
+
 #[derive(Clone, Debug, Default)]
 pub struct Editor {
     pub(crate) draft: Option<Draft>,
@@ -36,6 +41,10 @@ pub struct Editor {
     chosen_material: Option<String>,
     observed_index: Option<usize>,
     mixed_materials: bool,
+    /// The row that takes the bodies' own material off, when each has a frame, connector or
+    /// original to follow, and whether it is the one chosen: until the user picks, when they follow.
+    follow: Option<(String, bool)>,
+    follow_chosen: Option<bool>,
 }
 
 impl Editor {
@@ -50,6 +59,7 @@ impl Editor {
         if self.observed_index.is_some_and(|previous| previous != *index) {
             self.chosen_material = names.get(*index).cloned();
         }
+        self.follow = crate::material_picker::follow_row(doc, bodies);
         let materials: Vec<_> = bodies
             .iter()
             .map(|body| {
@@ -62,6 +72,11 @@ impl Editor {
         let selected = self.chosen_material.as_ref().or(common);
         *index = selected.and_then(|name| names.iter().position(|candidate| candidate == name)).unwrap_or(usize::MAX);
         self.observed_index = Some(*index);
+    }
+
+    /// Whether the bodies are to follow what they come from.
+    pub(crate) fn follows(&self) -> bool {
+        self.follow.as_ref().is_some_and(|(_, now)| self.follow_chosen.unwrap_or(*now && self.chosen_material.is_none()))
     }
 
     pub fn editing(&self) -> bool {
@@ -90,11 +105,16 @@ impl Editor {
     pub(crate) fn save(&mut self, app: &mut SolveApp, index: &mut usize) -> Result<(), String> {
         let draft = self.draft.as_ref().ok_or_else(|| tr!("material.editor.no_draft").to_string())?;
         let name = draft.name.trim().to_string();
+        let draft_is_new = draft.original.is_none();
         if let Some((command, params)) = draft.command(&app.session.doc)? {
             app.run(command, params)?;
         }
         *index = app.session.doc.material_names().iter().position(|n| n == &name).unwrap_or(*index);
-        self.chosen_material = Some(name);
+        // The material bodies have from their frame, edited: they still follow the frame.
+        if draft_is_new || !self.follows() {
+            self.chosen_material = Some(name);
+            self.follow_chosen = Some(false);
+        }
         self.observed_index = Some(*index);
         self.draft = None;
         self.error = None;
@@ -107,7 +127,11 @@ impl Editor {
 #[derive(Clone, Debug)]
 pub(crate) struct Draft {
     original: Option<UserMaterial>,
-    copied_appearance: Option<Look>,
+    /// The look the draft began with: the edited material's, or a copy of the duplicated one's.
+    first_look: Option<Look>,
+    /// Whether the material has a look of its own, which its bodies show.
+    pub(crate) look_enabled: bool,
+    pub(crate) look: LookValues,
     pub(crate) name: String,
     pub(crate) density: String,
     pub(crate) card_enabled: bool,
@@ -123,10 +147,13 @@ impl Draft {
             Some(name) => name.to_string(),
             None => String::new(),
         };
+        let first_look = source.and_then(|name| doc.material_look(name));
         let saved = user.as_ref().and_then(|m| m.physical_card.as_ref()).map(|card| card.card());
         Self {
             original,
-            copied_appearance: source.and_then(|name| doc.material_look(name)),
+            look_enabled: first_look.is_some(),
+            look: first_look.as_ref().map_or_else(|| LookValues::new(FIRST_COLOR, 1.0, None), |l| LookValues::new(l.color, l.opacity, l.pbr)),
+            first_look,
             density: source.and_then(|name| doc.material_density(name)).map(|n| n.to_string()).unwrap_or_default(),
             card_enabled: saved.is_some(),
             card: saved.map(CardDraft::from_card).unwrap_or_else(|| CardDraft::empty(&name)),
@@ -134,7 +161,26 @@ impl Draft {
         }
     }
 
-    /// Omit unchanged fields on edit. Appearance is never reconstructed or reset.
+    /// Whether the look is not the one the draft began with.
+    fn look_changed(&self) -> bool {
+        let now = self.look_enabled.then_some((self.look.color, self.look.opacity, self.look.pbr));
+        now != self.first_look.as_ref().map(|l| (l.color, l.opacity, l.pbr))
+    }
+
+    fn add_look(&self, params: &mut Value) {
+        if self.look_enabled {
+            params["color"] = json!(self.look.color);
+            params["opacity"] = json!(self.look.opacity);
+            if let Some(pbr) = self.look.pbr {
+                params["pbr"] = json!(pbr);
+            }
+        } else {
+            params["color"] = Value::Null;
+        }
+    }
+
+    /// Omit unchanged fields on edit: a look that wasn't changed keeps its name and its library
+    /// receipt.
     pub(crate) fn command(&self, doc: &Document) -> Result<Option<(&'static str, Value)>, String> {
         let name = self.name.trim();
         if name.is_empty() || name.chars().count() > 128 {
@@ -159,6 +205,9 @@ impl Draft {
             if card.as_ref() != original.physical_card.as_ref().map(|c| c.card()) {
                 params["physical_card"] = json!(card);
             }
+            if self.look_changed() {
+                self.add_look(&mut params);
+            }
             if params.as_object().is_some_and(|p| p.len() == 1) {
                 return Ok(None);
             }
@@ -168,13 +217,9 @@ impl Draft {
             if let Some(card) = card {
                 params["physical_card"] = json!(card);
             }
-            if let Some(look) = &self.copied_appearance {
+            if self.look_enabled {
                 // Duplicate optical values without retaining a live library link.
-                params["color"] = json!(look.color);
-                params["opacity"] = json!(look.opacity);
-                if let Some(pbr) = look.pbr {
-                    params["pbr"] = json!(pbr);
-                }
+                self.add_look(&mut params);
             }
             Ok(Some(("material.create", params)))
         }
@@ -599,19 +644,21 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, index: &mut usize, edi
     let names = app.session.doc.material_names();
     if editor.draft.is_none() {
         let placeholder = if editor.mixed_materials { "material.selection.mixed" } else { "material.selection.choose" };
-        let current = names.get(*index).map_or("", String::as_str);
-        let items = names
-            .iter()
-            .map(|name| CatalogItem {
-                key: name.clone(),
-                label: name.clone(),
-                tip: String::new(),
-                removable: false,
-                image: None,
-                color: None,
-                target: format!("dialog:Material:{name}"),
-            })
-            .collect();
+        let follows = editor.follows();
+        // No material's name: a name has no line break.
+        let follow_key = format!("\n{}", crate::material_picker::FOLLOW);
+        let current = if follows { follow_key.as_str() } else { names.get(*index).map_or("", String::as_str) };
+        let item = |key: &str, label: &str, target: String| CatalogItem {
+            key: key.into(),
+            label: label.into(),
+            tip: String::new(),
+            removable: false,
+            image: None,
+            color: None,
+            target,
+        };
+        let follow = editor.follow.iter().map(|(label, _)| item(&follow_key, label, "dialog:Material follow".into()));
+        let items = follow.chain(names.iter().map(|name| item(name, name, format!("dialog:Material:{name}")))).collect();
         let mut chosen = None;
         render(
             ui,
@@ -628,14 +675,19 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, index: &mut usize, edi
                 },
             )],
         );
-        if let Some(name) = chosen
+        if chosen.as_ref() == Some(&follow_key) {
+            editor.follow_chosen = Some(true);
+            editor.chosen_material = None;
+        } else if let Some(name) = chosen
             && let Some(i) = names.iter().position(|candidate| candidate == &name)
         {
             *index = i;
             editor.chosen_material = Some(name);
+            editor.follow_chosen = Some(false);
             editor.observed_index = Some(i);
         }
-        let selected = names.get(*index).map(String::as_str);
+        // Taken off by OK: the material the bodies still have is not the one chosen.
+        let selected = names.get(*index).map(String::as_str).filter(|_| !(editor.follow_chosen == Some(true) && editor.follows()));
         let mut new = false;
         let mut duplicate = false;
         let mut edit = false;
@@ -668,21 +720,24 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, index: &mut usize, edi
     let mut discard = false;
     if let Some(draft) = &mut editor.draft {
         let density_label = label_with_unit(tr!("material.editor.assigned_density"), "g/cm³");
-        let appearance = draft
-            .copied_appearance
-            .as_ref()
-            .map(|look| [Report::Note("physical_appearance".into(), format!("{}: {}", tr!("material.editor.preserved_appearance"), look.name))]);
         let card_was_enabled = draft.card_enabled;
-        let mut fields = vec![
-            Field::hint("physical_edit", tr!("material.editor.scope")),
-            material_text("material:field:name", tr!("Name"), &mut draft.name),
-            material_text("material:field:density", &density_label, &mut draft.density),
-        ];
-        if let Some(report) = &appearance {
-            fields.push(Field::content("physical_appearance", Content::Report(report)));
+        render(
+            ui,
+            [
+                Field::hint("physical_edit", tr!("material.editor.scope")),
+                material_text("material:field:name", tr!("Name"), &mut draft.name),
+                material_text("material:field:density", &density_label, &mut draft.density),
+                Field::toggle("material:look", tr!("material.editor.look"), &mut draft.look_enabled)
+                    .with_help(tr!("material.editor.look_help"))
+                    .target("material:look"),
+            ],
+        );
+        if draft.look_enabled {
+            let named = draft.first_look.as_ref().filter(|_| !draft.look_changed()).map(|look| look.name.clone());
+            let caption = named.unwrap_or_else(|| hex(draft.look.color));
+            desktop_fields(ui, |host| look_value_rows(host, &mut draft.look, &caption));
         }
-        fields.push(Field::toggle("physical:engineering_card", tr!("material.editor.engineering_card"), &mut draft.card_enabled));
-        render(ui, fields);
+        render(ui, [Field::toggle("physical:engineering_card", tr!("material.editor.engineering_card"), &mut draft.card_enabled)]);
         if !card_was_enabled && draft.card_enabled && draft.card.designation.is_empty() {
             draft.card.designation = draft.name.clone();
         }

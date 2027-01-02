@@ -136,6 +136,89 @@ fn a_loft_returning_to_its_start_plane_has_mass_properties() {
     );
 }
 
+/// The sections of #36268, each a fitted spline through these points closed by a straight line.
+const IRREGULAR: [&[[f64; 2]]; 4] = [
+    &[[0.0, 0.0], [51.0, -75.0], [82.0, -89.0], [109.0, -69.0], [164.0, -108.0], [187.0, -97.0], [276.0, -42.0], [300.0, 0.0]],
+    &[[30.0, 0.0], [83.0, -65.0], [114.0, -71.0], [137.0, -71.0], [161.0, -87.0], [186.0, -84.0], [242.0, -44.0], [270.0, 0.0]],
+    &[[60.0, 0.0], [84.0, -45.0], [111.0, -66.0], [132.0, -64.0], [193.0, -68.0], [210.0, -53.0], [240.0, 0.0]],
+    &[[90.0, 0.0], [124.0, -64.0], [139.0, -66.0], [161.0, -67.0], [166.0, -42.0], [191.0, -35.0], [210.0, 0.0]],
+];
+
+/// The volume of the loft through all four [`IRREGULAR`] sections at z = 0, 2, 4, 6, worked out
+/// apart from the kernel: each section is the natural cubic spline through its points at their
+/// chord lengths, closed by its line; the four are written on the union of their knots, and the
+/// wall is the cubic in u through them at u = 0, 0.38285523, 0.67991324, 1 (the chord lengths
+/// between their control points, averaged). The volume is the integral over u of the section's
+/// area times dz/du, by an 8-point Gauss rule on each span. The same sum gives what 0.69.1 builds
+/// through the first three sections, 58780.757083810226, and through all four 4 mm apart,
+/// 147697.32097434576, to ten figures.
+const IRREGULAR_VOLUME: f64 = 73836.7810526168;
+
+/// The loft through these of the [`IRREGULAR`] sections, each at its own height, 2 mm apart.
+fn irregular_loft(s: &mut Session, sections: &[usize]) {
+    let mut list = Vec::new();
+    for (i, &section) in sections.iter().enumerate() {
+        let points = IRREGULAR[section];
+        let name = format!("S{i}");
+        run(s, "sketch.create", json!({"plane": "XY", "offset": 2 * section, "name": name}));
+        run(s, "sketch.spline.fit_point", json!({"points": points}));
+        run(s, "sketch.line", json!({"points": [points[points.len() - 1], points[0]]}));
+        run(s, "sketch.finish", json!({}));
+        list.push(json!({"sketch": name}));
+    }
+    run(s, "solid.loft", json!({"sections": list}));
+}
+
+/// #36268: 2 mm apart, the four sections were refused with a gap of 0.296 between an edge and
+/// the wall it bounds: the drop onto the shallow wall stopped at a neighbouring stretch. Every
+/// three of them built, and build the same (the volumes are 0.69.1's).
+#[test]
+fn a_loft_through_four_irregular_sections_close_together_builds() {
+    let mut s = Session::default();
+    irregular_loft(&mut s, &[0, 1, 2, 3]);
+    let got = volume(&mut s);
+    assert!(rel(got, IRREGULAR_VOLUME) < 1e-9, "{got} vs {IRREGULAR_VOLUME}");
+    {
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let bad = state.bodies[0].body.validity();
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+    // the first and last sections close the body at their planes
+    let (lo, hi) = bounds(&mut s, "Body1");
+    assert!(lo[2].abs() < 1e-9 && (hi[2] - 6.0).abs() < 1e-9, "z from {} to {}", lo[2], hi[2]);
+    for (sections, want) in
+        [([1, 2, 3], 38923.99790265087), ([0, 2, 3], 74581.26397077666), ([0, 1, 3], 73705.68566525952), ([0, 1, 2], 58780.757083810226)]
+    {
+        let mut s = Session::default();
+        irregular_loft(&mut s, &sections);
+        let got = volume(&mut s);
+        assert!(rel(got, want) < 1e-10, "{sections:?}: {got} vs {want}");
+    }
+}
+
+/// `loft-four-irregular-sections-refused-0.69.1.sc`, saved by 0.69.1: a block of 100 x 40 x 5
+/// under z = 0, inside the first section of [`IRREGULAR`], and the loft through the four sections
+/// joined to it, built 4 mm apart and the spacing then set to 2 mm. 0.69.1 refused that loft, so
+/// the block was saved alone. This build makes it (`make-loft-edge-on-a-shallow-wall.txt`).
+/// Opened, the block is shown as saved until the rebuild, which shows it with the loft on it and
+/// says so (#37848): they share only the block's top. Undo shows the block as it was saved.
+#[test]
+fn a_loft_refused_by_0_69_1_builds_when_opened() {
+    let block = 100.0 * 40.0 * 5.0;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-four-irregular-sections-refused-0.69.1.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - block).abs() < 1e-7, "as 0.69.1 saved it: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Loft1 failed when this design was saved") && said.contains("Base is shown as rebuilt"), "{said}");
+    let want = block + IRREGULAR_VOLUME;
+    assert!(rel(volume(&mut opened), want) < 1e-9, "with the loft: {} against {want}", volume(&mut opened));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - block).abs() < 1e-7, "as it was saved: {}", volume(&mut opened));
+}
+
 /// Six elliptic spline sections on parallel planes, the first a small loop only 0.5 mm before the
 /// next (#15863). With that loop centred on the others the loft builds. Moved 3 mm or more off
 /// their centre line, it used to build a closed body of the wrong shape: its surface swung out
@@ -209,9 +292,131 @@ fn a_loft_angle_0_69_0_refused_between_circles_builds_when_opened() {
     run(&mut s, "doc.open", json!({"path": path}));
     assert!((volume(&mut s) - 8000.0).abs() < 1e-6, "shown as saved: {}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Block");
     assert!((volume(&mut s) - 8000.0).abs() < 1e-6, "kept as saved: {}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!((volume(&mut s) - (8000.0 + 2249.316941337)).abs() < 1e-3, "rebuilt: {}", volume(&mut s));
+}
+
+/// #38677: `loft-through-its-axis-0.72.0.sc`, saved by SolidCraft 0.72.0: circles of radius 8, 3 and 4
+/// about the z axis at 0, 10 and 12, lofted with a g3 end. The wall that meets that end runs its radius
+/// through 0 between the last two circles, so it passes through its own axis; 0.72.0 built it without a
+/// word, with 9861.150196 mm3 (its own number: no solid has this shape).
+///
+/// A new loft of these circles is refused. A saved one keeps its old end speeds, so the design opens
+/// as saved, nothing is said, and it rebuilds to the same body.
+#[test]
+fn a_loft_through_its_own_axis_saved_by_0_72_0_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-through-its-axis-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let saved = 9861.150196360668;
+    run(&mut s, "doc.open", json!({"path": path}));
+    let shown = volume(&mut s);
+    assert!(rel(shown, saved) < 1e-9, "shown as saved: {shown}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(s.kept_as_saved().is_empty(), "no saved body is kept in its place");
+    let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(again.model.results.iter().all(|r| r.error.is_none()), "{:?}", again.model.results);
+    let rebuilt = volume(&mut again);
+    assert!(rel(rebuilt, saved) < 1e-9, "rebuilt: {rebuilt}");
+}
+
+/// Both fixtures were written by the release CLI of the version in their name: the two
+/// cubic-Bezier sides in `a_single_rail_airfoil_loft_keeps_the_equal_sections_span`, 100 mm apart,
+/// followed by a section scaled by 0.8 and shifted over the last 20 mm: by 20 mm in 0.71.0's, and
+/// by 8 in 0.69.0's, where it stands over the others' middle. Shifted by 20 the old stations tip
+/// out of their planes and run backwards, and such a loft is made anew whichever way it is spaced.
+fn airfoil_loft_saved_by(version: &str) -> Session {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/loft-rails-airfoil-{version}.sc"));
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    s
+}
+
+/// 0.69.0 spaced its lofts another way, and a loft it saved keeps the shape it was made with,
+/// its stations between the sections included: it rebuilds to the saved volume and follows edits.
+/// A new loft of the same sketches does not pinch between its equal sections
+/// (`a_single_rail_airfoil_loft_keeps_the_equal_sections_span`).
+#[test]
+fn a_railed_loft_saved_by_0_69_0_rebuilds_as_it_was() {
+    let mut opened = airfoil_loft_saved_by("0.69.0");
+    let saved = volume(&mut opened);
+    assert!(saved < 100.0 * 162.0, "the old spacing pinches the equal sections' span: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(opened.kept_as_saved().is_empty(), "no saved body is kept in its place");
+    let mut again = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    let rebuilt = volume(&mut again);
+    assert!(rel(rebuilt, saved) < 1e-9, "rebuilt: {rebuilt}, saved {saved}");
+}
+
+/// 0.71.0 made the loft with today's spacing and pinched the span between the equal sections.
+/// Green's theorem gives the airfoil area as 162 mm². The equal span alone
+/// therefore contributes 16200 mm³. The full volume is at most the root area
+/// times the rail's chord-length bound used in the command regression.
+#[test]
+fn a_railed_loft_saved_by_0_71_0_says_it_came_out_differently() {
+    let mut opened = airfoil_loft_saved_by("0.71.0");
+    let saved = volume(&mut opened);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = volume(&mut opened);
+    let minimum = 100.0 * 162.0;
+    let maximum = 162.0 * (100.0 + 800.0_f64.sqrt());
+    assert!(rebuilt >= minimum && rebuilt <= maximum, "rebuilt volume {rebuilt} outside [{minimum}, {maximum}]");
+}
+
+/// `loft-quarter-turn-half-disc-0.75.0.sc` was saved by SolidCraft 0.75.0 (`solidcraft-cli run
+/// --save`): a half disc of radius 4 on a block 6 by 8, its flat side 40 from the z axis, lofted
+/// to itself a quarter turn round the axis. The release joined the arc to the block's back. It
+/// opens as saved, says that the loft came out differently, and Undo shows the sides joined to
+/// their own.
+///
+/// A point at the distance `r` from the axis sweeps a triangle of area `r²/2`, so the volume is
+/// the section's first moment about the axis: `48 (40 − 3)` for the block and
+/// `8π (40 + 16/(3π))` for the half disc.
+#[test]
+fn a_quarter_turn_loft_saved_by_0_75_0_is_said_and_made_again() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-quarter-turn-half-disc-0.75.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    assert!((saved - 931.8711).abs() < 1e-3, "as 0.75.0 saved it: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Elbow came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as 0.75.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    let expected = 48.0 * 37.0 + 8.0 * PI * 40.0 + 128.0 / 3.0;
+    let rebuilt = volume(&mut opened);
+    assert!((rebuilt - expected).abs() < 1e-4, "{rebuilt} against {expected}");
+}
+
+/// `loft-rails-pass-each-other-0.75.0.sc` was saved by SolidCraft 0.75.0 (`solidcraft-cli run --save`):
+/// two squares of 20, 40 apart, one guide rail up a corner and the other from the next corner to
+/// beyond the first. Two thirds of the way up both guide the same point of the section, whose scale
+/// has no value there; the release stepped past that height and made a solid of 306,521.936 mm³, where
+/// the plain loft has 16,000. It opens as saved, the loft says why it is refused, and the
+/// solid stays until Undo shows the rebuild.
+#[test]
+fn a_loft_whose_rails_pass_each_other_saved_by_0_75_0_reopens_to_its_refusal() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-rails-pass-each-other-0.75.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let error = |s: &Session| {
+        let id = s.doc.find_feature("Loft1").unwrap().id;
+        s.model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone())
+    };
+    let refused = |e: Option<String>| e.is_some_and(|e| e.contains("guide rails pass each other round the sections between sections 1 and 2"));
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(error(&s), None, "0.75.0 built it");
+    let saved = volume(&mut s);
+    assert!((saved - 306_521.936).abs() < 1e-2, "shown as 0.75.0 saved it: {saved}");
+    s.settle_recheck(true);
+    assert!(refused(error(&s)), "{:?}", error(&s));
+    assert!((volume(&mut s) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(refused(error(&s)), "{:?}", error(&s));
 }

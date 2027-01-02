@@ -2118,7 +2118,7 @@ fn prepare(i: &Inputs) -> Result<Prepared, Early> {
     // a B-rep the Rust kernel made has its own geometry: every face is exact
     let exact = |b: &Brep| vec![true; b.faces().len()];
     let exact_a = exact(&brep_a);
-    let exact_b = brep_b.as_ref().map(exact).unwrap_or_default();
+    let exact_b = brep_b.as_ref().map_or_default(exact);
     let count5 = |b: &Brep| {
         [
             b.vertices().len(),

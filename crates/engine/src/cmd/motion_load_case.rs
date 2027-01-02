@@ -29,7 +29,7 @@ use solidcraft_dynamics::{Force, Mat3, Model, STANDARD_GRAVITY, Settings};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::Vec3;
 
-use super::{MAX_DURATION, Placed, arr, frame_parts, inputs, model_of};
+use super::{MAX_DURATION, Placed, arr, frame_parts, inputs, model_of, run_document};
 use crate::cmd::CommandSpec;
 use crate::cmd::joints::occurrence_id;
 use crate::cmd::mass_properties::{MassBody, assembly};
@@ -45,6 +45,7 @@ use crate::{EngineError, Result, Session};
 
 #[path = "motion_load_case_export.rs"]
 mod export;
+pub(super) use export::field;
 #[path = "motion_load_case_math.rs"]
 mod math;
 #[cfg(test)]
@@ -80,9 +81,10 @@ pub(crate) static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Part Load 
     .output(output_schema_for::<LoadCaseResult>)
     .params(
         "occurrence: id|name (the part; it must be in a moving rigid group); \
-         simulation: {duration, step?, output_interval?, gravity?, integrator?, drives?, study?, forces?, use_joint_dynamics?, end_stops?, dampers?} (the run, \
+         simulation: {duration, step?, output_interval?, gravity?, integrator?, drives?, study?, forces?, use_joint_dynamics?, require_closure?, end_stops?, dampers?} (the run, \
          the inputs of motion.simulate; its output_path, summary_only and include_reactions are not accepted here; what the stops of joint limits, \
-         end-stops and dampers hold is not reported: a run where one acts gives balance.complete false with a warning); \
+         end-stops and dampers hold is not reported: a run where one acts gives balance.complete false with a warning; \
+         separated joints follow motion.simulate's closure check, diagnostic results are incomplete and cannot be exported as CSV); \
          rigid_joints?: [id|name] (rigid joints of the part's rigid group to cut, each touching the part (others are refused, a repeat is cut once), \
          default every one tying the part to a neighbour, [] none; a joint on a closed loop of rigid joints is statically indeterminate and is left \
          out with a warning; a part tied to its group by nesting, not a joint, gives balance.complete false with a warning); \
@@ -117,7 +119,7 @@ fn finite_positive(field: &str, v: f64) -> Result<f64> {
 }
 
 /// The solver's settings, the duration and the gravity a run asks for (as `motion.simulate` reads them).
-fn settings_of(sim: &SimulateParams) -> Result<(Settings, f64, Vec3)> {
+pub(super) fn settings_of(sim: &SimulateParams) -> Result<(Settings, f64, Vec3)> {
     let duration = finite_positive("duration", sim.duration)?;
     if duration > MAX_DURATION {
         return Err(bad(CMD, format!("`simulation.duration` is at most {MAX_DURATION} s")));
@@ -141,17 +143,6 @@ fn settings_of(sim: &SimulateParams) -> Result<(Settings, f64, Vec3)> {
     }
     settings.validate().map_err(|e| bad(CMD, e.to_string()))?;
     Ok((settings, duration, gravity))
-}
-
-/// The design with its pending moves applied, as `motion.simulate` sees it.
-fn moved_doc(s: &Session) -> Document {
-    let mut doc = s.doc.active_assembly().into_owned();
-    for occurrence in &mut doc.occurrences {
-        if let Some(transform) = s.pending_moves.get(&occurrence.id) {
-            occurrence.transform = *transform;
-        }
-    }
-    doc
 }
 
 fn v3(v: Vec3) -> [f64; 3] {
@@ -608,7 +599,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let target = occurrence_id(s, Some(&Value::String(params.occurrence.0.clone())), CMD)?;
 
     // The design as the simulation sees it.
-    let doc = moved_doc(s);
+    let doc = run_document(s);
     let state = s.model.state();
     let mass = assembly(&doc, &state, false)?;
     let (mut model, map) = model_of(s, gravity).map_err(rebrand)?;
@@ -808,7 +799,14 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, format!("the load case would hold more than {MAX_OUTPUT} numbers: take a longer output_interval")));
     }
 
-    let traj = dyn_::simulate(&model, &settings).map_err(|e| bad(CMD, e.to_string()))?;
+    let (traj, torn) = inputs::solve(&model, &settings, &map, &run_inputs, sim.require_closure).map_err(rebrand)?;
+    // A diagnostic replay may keep the samples, but a CSV cannot carry the
+    // warning or the incomplete balance flag that must accompany them.
+    if let Some(message) = &torn
+        && matches!(output, Some((_, ExportFormat::Csv)))
+    {
+        return Err(bad(CMD, format!("cannot export a separated mechanism as CSV: {message}")));
+    }
     // A stop at a joint limit (#9719), a compliant end-stop or a damper (#24243) that acted in the
     // run holds loads the interfaces leave out.
     let stopped = !traj.impacts.is_empty() || traj.samples.iter().any(|smp| smp.joints.iter().any(|j| j.at_stop.contains(&true)));
@@ -818,7 +816,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 .to_string(),
         );
     }
-    let complete = complete && !stopped;
+    let complete = complete && !stopped && torn.is_none();
+    warnings.extend(torn);
     let setup = Setup { model: &model, gravity, body: placed.index, placed, infos, owners };
     let result = load_case(&setup, &traj, &planned, &bolts, &part, &mass, (target, own.name.clone(), group), part_body0, (complete, &mut warnings))?;
     warnings.extend(inputs::limit_warnings(&map, &run_inputs, &traj.samples));

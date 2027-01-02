@@ -34,9 +34,32 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
                 _ => None,
             });
         }
-        let r = guard("SMLib boolean", || crate::smlib_boolean::smlib_boolean(a, b, op)).map(|made| made.map(|body| crease_flips_cut(body, a, b)));
+        let r = with_seams(&[a, b], |on| {
+            let [a, b] = on else { return Err(KernelError::Internal("a boolean of other than two bodies".into())) };
+            let made = guard("SMLib boolean", || crate::smlib_boolean::smlib_boolean(a, b, op))?;
+            Ok(made.map(|body| crease_flips_cut(body, a, b)))
+        });
         with_operand_roles(a, b, op, r)
     })
+}
+
+/// What `run` makes of `bodies`, each closed free-form face that lost its seam given one first
+/// ([`crate::tolerance_heal::with_missing_seams`]), its history over the bodies as they were given.
+fn with_seams(bodies: &[&Body], run: impl FnOnce(&[&Body]) -> Result<Option<Body>>) -> Result<Option<Body>> {
+    let seamed = bodies.iter().map(|b| crate::tolerance_heal::with_missing_seams(b)).collect::<Result<Vec<_>>>()?;
+    if seamed.iter().all(Option::is_none) {
+        return run(bodies);
+    }
+    let on: Vec<&Body> = seamed.iter().zip(bodies).map(|(s, b)| s.as_ref().unwrap_or(b)).collect();
+    let Some(mut made) = run(&on)? else { return Ok(None) };
+    let mut counts = crate::record::counts(&on);
+    for (k, s) in seamed.iter().enumerate() {
+        let (Some(s), Some(b), Some(count)) = (s, bodies.get(k), counts.get_mut(k)) else { continue };
+        *count = (b.face_count(), b.edge_count());
+        let h = crate::boolean_record::through(&made, k, s.history());
+        made = made.with_checked_history(h, &counts);
+    }
+    Ok(Some(made))
 }
 
 /// `body` cut by `tools` one after the other: what each left, up to the first that left nothing
@@ -79,7 +102,8 @@ pub fn union_all(bodies: &[&Body]) -> Result<Body> {
         if bodies.is_empty() {
             return Err(KernelError::Invalid("a union of no bodies".into()));
         }
-        let body = guard("SMLib union", || crate::smlib_boolean::smlib_union_all(bodies))?;
+        let body = with_seams(bodies, |on| guard("SMLib union", || crate::smlib_boolean::smlib_union_all(on)).map(Some))?
+            .ok_or_else(|| KernelError::Internal("a union left nothing".into()))?;
         with_union_roles(body, bodies)
     })
 }
@@ -165,7 +189,7 @@ pub(crate) fn with_operand_roles(a: &Body, b: &Body, op: BoolOp, r: Result<Optio
 /// exact B-rep [`Body::history`]: kept, modified or split faces keep their imported identity;
 /// generated faces, faces from disallowed operands (such as a `Cut` tool) and faces merged from
 /// differing sources stay `None`.
-fn carry_imported_sources(body: Body, operands: &[&Body], allowed: impl Fn(usize) -> bool) -> Body {
+pub(crate) fn carry_imported_sources(body: Body, operands: &[&Body], allowed: impl Fn(usize) -> bool) -> Body {
     let has_imported = operands.iter().enumerate().any(|(k, b)| {
         allowed(k) && b.face_sources().is_some_and(|sources| sources.iter().flatten().any(|s| matches!(s, crate::FaceSource::Imported { .. })))
     });
@@ -534,7 +558,8 @@ fn joined(bodies: &[Body]) -> Result<(Body, History)> {
 /// scalings). A rigid motion moves the record itself, every parameter and index as it was, and
 /// so does a scaling or shear of a body of planes, splines, lines and conics (its planes stay
 /// planes, a circle becomes an ellipse); any other matrix or body goes through SMLib's transform.
-/// Either way the result's faces and edges are the body's, in its history.
+/// Either way the result's faces and edges are the body's, in its history. A matrix that keeps
+/// lengths carries the body's rounds ([`crate::blend_corner::moved_rounds`]).
 pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
     let moved = transformed_by(body, m)?;
     // A sweep that may fold back through itself says so wherever it is used (#38767).
@@ -561,7 +586,8 @@ fn transformed_by(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
     if let Some(motion) = Rigid::of_matrix(&m)
         && let Some(lazy) = body.moved_lazily(motion, m)
     {
-        return Ok(lazy.with_face_sources(sources).with_split_lines(splits).inherit_regularization_protection(body));
+        let lazy = lazy.with_face_sources(sources).with_split_lines(splits).inherit_regularization_protection(body);
+        return Ok(crate::blend_corner::moved_rounds(body, lazy, m));
     }
     // Another kernel's body (not solidcore's own form behind the loopback): mapped by that
     // kernel, when it gives the result, so no record of it is made.
@@ -573,6 +599,14 @@ fn transformed_by(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
     } else {
         None
     };
+    // Work held to one kernel does not take the body over to solidcore by moving its record.
+    if held.is_none()
+        && body.own().is_none()
+        && let Some(h) = body.held_body()
+        && solidcraft_kernel_api::asked::held_to().is_some()
+    {
+        return Err(KernelError::Refused { op: "transform".into(), kernel: h.backend().0.into(), why: "does not take it".into() });
+    }
     let exact = match Rigid::of_matrix(&m) {
         _ if held.is_some() => None,
         // (a body with a blend by its definition is moved by the kernel, the definition with it)
@@ -617,7 +651,9 @@ fn transformed_by(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
             (placed, sources, paint)
         }
     };
-    Ok(placed.with_color(body.color()).with_paint(paint).with_face_sources(sources).with_split_lines(splits).inherit_regularization_protection(body))
+    let placed =
+        placed.with_color(body.color()).with_paint(paint).with_face_sources(sources).with_split_lines(splits).inherit_regularization_protection(body);
+    Ok(crate::blend_corner::moved_rounds(body, placed, m))
 }
 
 /// The face of the operand that face `f` of a moved body is, by the move's history.
@@ -854,11 +890,20 @@ pub fn intersect_prism(
     start: f64,
     end: f64,
 ) -> Result<Option<Body>> {
-    let tool = crate::build::extrude_whole_sides(plane, std::slice::from_ref(region), start, end, &|_, _| false)?
-        .pop()
-        .ok_or_else(|| KernelError::Failed("section prism".into()))?
-        .with_face_sources(None);
-    boolean(body, &tool, BoolOp::Intersect)
+    let prism = || crate::build::extrude_whole_sides(plane, std::slice::from_ref(region), start, end, &|_, _| false);
+    intersect_prism_with(body, prism, |body, tool| boolean(body, tool, BoolOp::Intersect))
+}
+
+/// [`intersect_prism`], the region's prism made by `prism` and the body's intersection with it by
+/// `intersect` (the router's extrusion and boolean, for a body another kernel holds: that kernel
+/// makes both).
+pub fn intersect_prism_with(
+    body: &Body,
+    prism: impl FnOnce() -> Result<Vec<Body>>,
+    intersect: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+) -> Result<Option<Body>> {
+    let tool = prism()?.pop().ok_or_else(|| KernelError::Failed("section prism".into()))?.with_face_sources(None);
+    intersect(body, &tool)
 }
 
 /// `body` cut by every one of `planes` at once, keeping what lies on the side each normal points away from (the

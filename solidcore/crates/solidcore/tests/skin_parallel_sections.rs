@@ -213,6 +213,57 @@ fn a_three_circle_loft_stays_above_its_first_section() {
     );
 }
 
+/// The sides of a five-cornered outline at height `z`, its corner in the notch `lift` higher.
+fn notched(z: f64, lift: f64) -> Vec<Curve> {
+    let corners = [
+        Point3::new(0.0, 0.0, z),
+        Point3::new(200.0, 0.0, z),
+        Point3::new(200.0, 100.0, z),
+        Point3::new(190.0, 90.0, z + lift),
+        Point3::new(0.0, 100.0, z),
+    ];
+    let ends = corners.iter().cycle().skip(1);
+    corners
+        .iter()
+        .zip(ends)
+        .map(|(&p, &q)| Curve::from(BSplineCurve::create_line_segment(3, p, q).unwrap()))
+        .collect()
+}
+
+/// A section between the ends may be off its plane by about the tolerance (SolidCraft #41951).
+///
+/// The middle section's notch corner is 0.018 above its other four. About the plane through
+/// those four, half the section's thickness is 0.009, inside the 0.01 a section may be off a
+/// plane, so the skin called it flat. The face builder measures from the mean plane of the
+/// corners and the sides' middles, 0.018 (1 + 1/2 + 1/2) / 10 = 0.0036 up at the middle of
+/// them and leaning a little towards the notch: the corner is 0.0114 from it, so no face was
+/// made and the skin was refused.
+///
+/// Lifting a corner along z leaves every wall in its upright plane, so the solid is the
+/// straight prism whatever the skin does with z between the ends: by the shoelace formula the
+/// outline's area is (200*100 + (200*90 - 190*100) + 190*100) / 2 = 19000, times the height
+/// 100.
+#[test]
+fn a_middle_section_a_hair_off_its_plane_is_skinned() {
+    let mut k = Kernel::default();
+    let skin = |k: &mut Kernel, lifts: [f64; 3]| {
+        let cs: Vec<Curve> = [0.0, 50.0, 100.0]
+            .into_iter()
+            .zip(lifts)
+            .flat_map(|(z, lift)| notched(z, lift))
+            .collect();
+        let refs: Vec<Option<&Curve>> = cs.iter().map(Some).collect();
+        create_skin_primitive(k, &[5, 5, 5], &refs, 3, true)
+    };
+    for lift in [0.0, 0.018, 0.05] {
+        let mut b = skin(&mut k, [0.0, lift, 0.0]).unwrap().brep;
+        let v = volume(&k, &mut b);
+        assert!((v - 1_900_000.0).abs() <= 1e-3, "lift {lift}: volume {v}");
+    }
+    // An end that gets a flat cap has to be flat.
+    assert!(skin(&mut k, [0.0, 0.0, 0.018]).is_err());
+}
+
 /// (x of the plane, half-width along y, half-height along z) of the six sections of
 /// SolidCraft #15863: elliptic loops whose centres are at z = 20 but the first's.
 const OFF_CENTRE: [(f64, f64, f64); 6] = [

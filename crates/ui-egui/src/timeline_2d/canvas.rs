@@ -7,7 +7,7 @@ use crate::ui_kit::Menu;
 use egui::{FontId, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::ids::ObjectId;
-use solidcraft_engine::doc::{Document, Feature, FeatureKind, Model, ModelBody, ModelState};
+use solidcraft_engine::doc::{BodySlice, Document, Feature, FeatureKind, Model, ModelState};
 use solidcraft_engine::geom::Vec3Geom;
 use solidcraft_theme::Tokens;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -70,7 +70,7 @@ impl ComponentTracks {
         let states = self
             .states
             .get(&f.id)
-            .map(|&(before, after)| (before.map_or(&[][..], |b| results[b].state.bodies.as_slice()), results[after].state.bodies.as_slice()));
+            .map(|&(before, after)| (before.map_or_else(Default::default, |b| &*results[b].state.bodies), &*results[after].state.bodies));
         let affected = affected_components(&session.doc, f, states, before_state, Some(final_state));
         for &cid in &affected {
             let first = self.first_use.entry(cid).or_insert(i);
@@ -638,7 +638,8 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                             let res = app.session.model.result(fid);
                             let err = res.and_then(|r| r.error.as_deref());
                             let warn = res.and_then(|r| r.warning.as_deref());
-                            let mut tip = crate::timeline::status_tip(&f.name, f.kind.type_name(), err, warn).plain();
+                            let mut tip =
+                                crate::timeline::status_tip(&f.name, &crate::timeline::type_label(f.kind.default_name_kind()), err, warn).plain();
                             if is_suppressed {
                                 tip.push_str("\nSuppressed (excluded from 3D solid geometry rebuild)");
                             }
@@ -703,9 +704,10 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                             } else {
                                 vec![fid]
                             };
-                            let is_adjacent = state.is_selection_adjacent(&dep_graph.features);
                             let sel_count = state.selected_features.len();
-                            let mut items = chip_menu_items(is_suppressed, is_adjacent, sel_count, &targets);
+                            let mut items = chip_menu_items(is_suppressed, sel_count, &targets);
+                            // The folder entries of the other History layouts, after Edit.
+                            items.splice(1..1, crate::timeline_folders::menu_items(app, &targets, &[]));
                             if targets.as_slice() == [fid]
                                 && let Some(feature) = app.session.doc.feature(fid)
                             {
@@ -725,11 +727,11 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                                     "edit" => {
                                         action_to_edit = Some(fid);
                                     }
-                                    "group" => {
-                                        let ordered_selected: Vec<u64> =
-                                            dep_graph.features.iter().copied().filter(|id| state.selected_features.contains(id)).collect();
+                                    "timeline.move_to_group" => crate::context_menu::run_item(app, &picked, chip_rect.left_top()),
+                                    "ui.groupFeatures" => {
                                         // As the 1D timeline groups: folded, with its name to type.
-                                        if let Some(gid) = crate::timeline_folders::group(app, &ordered_selected, None, chip_rect.left_top()) {
+                                        let parent = crate::timeline_folders::group_parent(&app.session.doc.timeline_groups, &targets, &[]);
+                                        if let Some(gid) = crate::timeline_folders::group(app, &targets, &[], parent, chip_rect.left_top()) {
                                             state.folded_groups.insert(gid);
                                         }
                                     }
@@ -2169,13 +2171,9 @@ fn paint_dotted_vertical_line(p: &egui::Painter, x: f32, y_start: f32, y_end: f3
 
 /// The right-click menu of a feature chip, acting on `targets` (the selection, or the chip alone).
 /// Find in Browser is the History menu's `ui.findBrowser`, so both find the same rows.
-fn chip_menu_items(is_suppressed: bool, is_adjacent: bool, sel_count: usize, targets: &[u64]) -> Vec<crate::ui_kit::Item> {
+fn chip_menu_items(is_suppressed: bool, sel_count: usize, targets: &[u64]) -> Vec<crate::ui_kit::Item> {
     use crate::ui_kit::Item;
     let mut items = vec![Item::action("edit", solidcraft_ui_text::tr_label("Edit Feature"), "edit")];
-    if is_adjacent && sel_count >= 2 {
-        let label = tr!("ui.timeline_2d_group_selection", count = &sel_count.to_string());
-        items.push(Item::action("group", &label, "folder"));
-    }
     if sel_count <= 1 {
         items.push(Item::action("rename", solidcraft_ui_text::tr_label("Rename"), "rename"));
     }
@@ -2199,7 +2197,7 @@ fn chip_menu_items(is_suppressed: bool, is_adjacent: bool, sel_count: usize, tar
 pub fn feature_affected_components(doc: &Document, model: Option<&Model>, f: &Feature) -> Vec<u64> {
     let before = model.map(|m| m.state_before(f.id));
     let after = model.and_then(|m| m.result(f.id));
-    let states = before.as_ref().zip(after).map(|(a, b)| (a.bodies.as_slice(), b.state.bodies.as_slice()));
+    let states = before.as_ref().zip(after).map(|(a, b)| (&*a.bodies, &*b.state.bodies));
     let final_state = model.map(Model::state);
     affected_components(doc, f, states, before.as_deref(), final_state.as_deref())
 }
@@ -2212,7 +2210,7 @@ thread_local! {
 fn affected_components(
     doc: &Document,
     f: &Feature,
-    states: Option<(&[ModelBody], &[ModelBody])>,
+    states: Option<(&BodySlice, &BodySlice)>,
     before_state: Option<&ModelState>,
     final_state: Option<&ModelState>,
 ) -> Vec<u64> {
@@ -2438,7 +2436,7 @@ mod tests {
         let made = h.app.run("solid.box", serde_json::json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Block"}));
         assert!(made.is_ok(), "{made:?}");
         let feature = h.app.session.doc.features.last().map(|f| f.id).unwrap();
-        let items = chip_menu_items(false, true, 1, &[feature]);
+        let items = chip_menu_items(false, 1, &[feature]);
         let find = items.iter().find(|item| item.id == "ui.findBrowser").unwrap();
         crate::context_menu::run_item(&mut h.app, find, pos2(0.0, 0.0));
         h.frames(2);

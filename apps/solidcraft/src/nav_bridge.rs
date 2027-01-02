@@ -772,7 +772,7 @@ mod tests {
 
     /// A focused app with a document open, the bridge on and a device app connected that reads `device`.
     fn connected_app(bridge: &NavBridge) -> (SolveApp, Context) {
-        let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default());
         app.home.open = false;
         app.preferences.nav_bridge_enabled = true;
         let ctx = Context::default();
@@ -983,7 +983,7 @@ mod tests {
 
     #[test]
     fn each_frame_hands_the_view_the_motion_and_passes_the_preferences_on() {
-        let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default());
         app.home.open = false;
         let ctx = Context::default();
         ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |_| {}).textures_delta.clear();
@@ -1423,7 +1423,7 @@ mod tests {
     fn a_view_message_shows_the_standard_view() {
         let mut bridge = NavBridge::inactive();
         let (mut app, ctx) = connected_app(&bridge);
-        app.preferences.look_at_anim = false;
+        app.preferences.navigation.look_at_anim = false;
         feed(&mut bridge.shared.lock().unwrap(), &mut Mode::default(), "{\"t\":\"view\",\"name\":\"top\"}\n");
         bridge.tick_at(&mut app, &ctx, Instant::now());
         let mut top = solidcraft_viewport::Camera::default();

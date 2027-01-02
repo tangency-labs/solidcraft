@@ -98,6 +98,11 @@
 //!   whose box diagonal exceeds twice the tolerance and that is not tangent,
 //!   coincident or touching; skipped below `2 tol / modelSize` radians; rejected
 //!   traces and their start points are remembered.
+//! - **One crossing, traced once** (not upstream, tangency-labs/solidcraft#38726). A start
+//!   point is also skipped, however far from the curves found, where the surfaces are two
+//!   cylinders proved to cross in one closed curve and a curve found goes all the way round
+//!   it; and such a curve replaces the parts of it traced before (`one_crossing`). A trace of
+//!   such a pair is not closed across the loop (`SurfaceIntersector::crosses_once`).
 //! - **Singular start direction** (not upstream, WR-512). A curve starting at a
 //!   singularity takes its first direction from the first singular direction that
 //!   points into both domains, whose angle is the search's `dAngleMin`, before the
@@ -143,7 +148,10 @@ use crate::surface::surface::p2::{
 use crate::surface::surface::Surface;
 use crate::surface::surface_cache::p1::{BezierPatch, SurfaceCache};
 
-mod side_arcs;
+use one_crossing::OneCrossing;
+
+mod one_crossing;
+pub(crate) mod side_arcs;
 mod tangent_contacts;
 
 const OP_SING: &str =
@@ -217,6 +225,23 @@ pub struct InteriorCurves {
     pub curve_types: Vec<TsectCurveType>,
     /// `rDeviations`: the deviation of each curve.
     pub deviations: Vec<f64>,
+}
+
+impl InteriorCurves {
+    /// Takes out the curves from the index `from` up to `to`.
+    fn remove(&mut self, from: usize, to: usize) {
+        fn cut<T>(list: &mut Vec<T>, from: usize, to: usize) {
+            let to = to.min(list.len());
+            if from < to {
+                list.drain(from..to);
+            }
+        }
+        cut(&mut self.curves_3d, from, to);
+        cut(&mut self.surface1_uv_curves, from, to);
+        cut(&mut self.surface2_uv_curves, from, to);
+        cut(&mut self.curve_types, from, to);
+        cut(&mut self.deviations, from, to);
+    }
 }
 
 /// The advanced surface/surface intersector (`SmAdvSurfaceIntersector`).
@@ -655,7 +680,8 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
     /// ([`AdvSurfaceIntersector::set_surface_caches`]) for one candidate start point
     /// per intersecting leaf pair, and traces a curve from each candidate whose
     /// normals are at least 5 degrees apart, whose local intersection succeeds with
-    /// normals at least 2 degrees apart and which is not on a curve found already.
+    /// normals at least 2 degrees apart and which is not on a curve found already (nor on
+    /// the only crossing of the two surfaces, found already: [`one_crossing`]).
     /// The curves are appended to `out`. A candidate below either angle (but at least
     /// `2 tol / modelSize` radians) is traced on probation and kept only as a closed
     /// transversal loop larger than twice the tolerance (see the module deviations), or as
@@ -707,6 +733,9 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
         // then rejected (and those start points), with their drop caches; later
         // low-angle start points on them are not traced again.
         let mut rejected_curves: Vec<Curve> = Vec::new();
+        // (a boolean's second try) where a crossing is proved to run, but could not be followed: the
+        // place it is known by, and points along its trace
+        let mut lost: Vec<(side_arcs::Place, Vec<Point3>)> = Vec::new();
         let mut rejected_caches = DropPointCaches::default();
         // The smallest normal angle worth tracing from: on a transversal loop of radius
         // r between surfaces of relative curvature radius R the normals differ by about
@@ -716,6 +745,12 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
         // (WR-75) seeds of the tangential curve pass, which does not run where a self
         // intersection's trivial solution lies in both domains (#18930)
         let collect_tangent_curve_seeds = !self.trivial_solution_in_both_domains();
+        // Not upstream (#38726): two cylinders proved to cross in one closed curve
+        let one_crossing = OneCrossing::of([
+            self.base.surface(SrfIndex::First),
+            self.base.surface(SrfIndex::Second),
+        ]);
+        let num_curves_in = out.curves_3d.len();
 
         // Now for each node pair do a test to see if produces a unique start point
         for sol in solutions.as_slice() {
@@ -819,6 +854,15 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
                 continue;
             }
 
+            // Not upstream (#38726): nor one further from the curve than that where the
+            // surfaces have one crossing and the curve goes all the way round it. At a small
+            // angle a trace runs many tolerances beside the crossing.
+            if let Some(one) = &one_crossing {
+                if one.is_among(k, &out.curves_3d, self.base.this_approx_tol_3d)? {
+                    continue;
+                }
+            }
+
             // make a SmTSectPnt for the intersection solution
             let uv_pts = [uv, Point2::new(start[2], start[3])];
             let start_tsp = self.base.alloc_point(TsectPnt::zeroed());
@@ -833,62 +877,54 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
             self.base.start_point = Some(start_tsp);
 
             // do the trace, and when appropriate in the other direction as well
-            trace_both_ways(k, &mut self.base, start_tsp, &out.curves_3d)?;
+            // (#38726: where the surfaces have one crossing, not closed across its loop)
+            self.base.crosses_once = one_crossing.is_some();
+            let traced = trace_both_ways(k, &mut self.base, start_tsp, &out.curves_3d);
+            self.base.crosses_once = false;
+            traced?;
 
             // a low-angle start point only yields output when it traced a closed
             // loop that is not a single point within tolerance, or an arc of a
             // crossing that is proved to be one ([`side_arcs`])
-            let mut proved_crossing = false;
+            let mut proved_crossing = None;
             let mut keep_curve = if !low_angle_start || self.probation_loop_is_large()? {
                 true
             } else {
-                // `Err`: not proved, so the trace is dropped, as without this
-                let mut proved_arc = || -> Result<Option<Vec<_>>> {
-                    let Some(side) = side_arcs::prove(k, &self.base)? else {
-                        return Ok(None);
-                    };
-                    let known = self.base.is_point_on_curve_cached(
-                        k,
-                        side.found_at(k)?,
-                        &out.curves_3d,
-                        None,
-                        &mut drop_caches,
-                    )?;
-                    if known {
-                        return Ok(None);
+                match side_arcs::find(k, &self.base, &out.curves_3d, &mut drop_caches)? {
+                    side_arcs::Found::Nothing => {}
+                    // (dropped, as a trace that is not proved)
+                    side_arcs::Found::Lost(_) if !k.caches.side_pieces.are_joined() => {}
+                    side_arcs::Found::Lost(place) => {
+                        lost.push((place, side_arcs::samples(&self.base)?));
                     }
-                    let Some(arc) = side.arc(k)? else {
-                        return Ok(None);
-                    };
-                    let known = side.is_among(k, &arc, &out.curves_3d, &mut drop_caches)?;
-                    Ok((!known).then_some(arc))
-                };
-                let arc = match proved_arc() {
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    Err(_) => None,
-                    Ok(arc) => arc,
-                };
-                if let Some(arc) = arc {
-                    side_arcs::take_as_trace(&mut self.base, arc);
-                    proved_crossing = true;
+                    side_arcs::Found::Arc(arc, place) => {
+                        side_arcs::take_as_trace(&mut self.base, arc);
+                        proved_crossing = Some((place, side_arcs::samples(&self.base)?));
+                    }
                 }
-                proved_crossing
+                proved_crossing.is_some()
             };
 
             // turn m_vCurvePoints into an intersection curve
             let num_curves = out.curves_3d.len();
             match flush_curve(k, &mut self.base, out) {
                 // an arc no curve can be made of is dropped like one that is not proved
-                Err(e) if proved_crossing && !e.is_unported_or_cancelled() => keep_curve = false,
+                Err(e) if proved_crossing.is_some() && !e.is_unported_or_cancelled() => {
+                    keep_curve = false;
+                }
                 flushed => flushed?,
             }
             self.base.start_point = None;
 
             // the surfaces change sides across a proved crossing, whatever the angle at its
             // first point says
-            if proved_crossing && keep_curve && out.curves_3d.len() > num_curves {
-                if let Some(t @ TsectCurveType::Tangent) = out.curve_types.last_mut() {
-                    *t = TsectCurveType::NearTangent;
+            if let Some(crossing) = proved_crossing {
+                if keep_curve && out.curves_3d.len() > num_curves {
+                    if let Some(t @ TsectCurveType::Tangent) = out.curve_types.last_mut() {
+                        *t = TsectCurveType::NearTangent;
+                    }
+                } else if k.caches.side_pieces.join(true) {
+                    lost.push(crossing);
                 }
             }
 
@@ -928,6 +964,22 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
                 rejected_curves.push(Curve::from(BSplineCurve::create_degenerate_curve(
                     3, surf_pnt,
                 )?));
+            } else if let Some(one) = &one_crossing {
+                // Not upstream (#38726): the one crossing traced whole takes the place of the
+                // parts of it traced here before
+                let traced = out.curves_3d.get(num_curves..).unwrap_or_default();
+                if num_curves > num_curves_in
+                    && one.is_among(k, traced, self.base.this_approx_tol_3d)?
+                {
+                    out.remove(num_curves_in, num_curves);
+                    drop_caches = DropPointCaches::default();
+                }
+            }
+        }
+
+        for (place, trace) in lost {
+            if !place.is_on(k, &out.curves_3d, &mut drop_caches)? {
+                k.caches.side_pieces.lose(trace);
             }
         }
 

@@ -1,1 +1,0 @@
-offset: a shell whose hollow was taken inside out, because the ray that looks for its outside ran almost along the curved wall it met, comes out hollow instead of nearly solid (#38764)

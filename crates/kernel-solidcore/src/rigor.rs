@@ -21,7 +21,8 @@
 //! open say.
 
 pub use solidcraft_kernel_api::rigor::{
-    CertifiedRetry, certified_retry_follows, follow_designs, following_designs, for_design, retry_follows, rigor, within_retry, worded_by_rigor,
+    CertifiedRetry, SizesLeft, certified_retry_follows, certified_retry_is_due, follow_designs, following_designs, for_design, leaves_sizes,
+    retry_follows, rigor, sizes_left_to_a_later_run, within_retry, worded_by_rigor,
 };
 use solidcraft_kernel_api::runtime::Runtime;
 pub use solidcraft_kernel_api::{Certainty, Rigor};
@@ -146,6 +147,17 @@ impl crate::Body {
         crate::Body { placing: std::sync::Arc::new(crate::body::Placing::unchecked(faces)), ..self }
     }
 
+    /// This body, just made from a record, with the faces unchecked that its history takes from
+    /// unchecked faces of `operands` ([`unchecked_from`]): an operation that copies faces proves
+    /// none of them. Without a history it stays as it is.
+    #[must_use]
+    pub(crate) fn unchecked_as_in(self, operands: &[&crate::Body]) -> crate::Body {
+        match self.history().map(|h| unchecked_from(h, operands)) {
+            Some(faces) => self.with_unchecked_faces(faces),
+            None => self,
+        }
+    }
+
     /// The body's SMLib form made from its record, its unchecked faces taken as built.
     pub(crate) fn smlib_import(&self) -> solidcraft_smlib::Result<solidcraft_smlib::Brep> {
         let fast = self.unchecked_faces();
@@ -170,7 +182,8 @@ impl crate::Body {
     /// answers ([`solidcraft_kernel_api::HeldBody::check`]); for solidcore's own, its proof. Each
     /// face looked at comes back [`Certainty::Proved`] (within its stated bound),
     /// [`Certainty::Checked`] (within a looser bound) or [`Certainty::Unchecked`] (not proved).
-    /// Nothing about the body changes and nothing is refused. A body with no unchecked face
+    /// Nothing about the body changes and nothing is refused. In work held to a kernel that proves
+    /// none of its faces, every one asked for is not proved. A body with no unchecked face
     /// answers at once.
     ///
     /// # Errors
@@ -194,6 +207,10 @@ impl crate::Body {
                 let faces = given.into_iter().filter_map(|(id, c)| canonical(id).map(|f| (f, c))).collect();
                 return Ok(Proved { faces });
             }
+        }
+        if self.its_kernels_alone() {
+            // SMLib has no say on it, and its kernel proves nothing: said so, not refused.
+            return Ok(Proved { faces: asked.into_iter().map(|f| (f, Certainty::Unchecked)).collect() });
         }
         crate::guard("prove unchecked faces", || {
             let fresh = solidcraft_smlib::Brep::from_record_unchecked(self.record(), true, &fast).map_err(|e| crate::smlib_error("SMLib", e))?;
@@ -241,6 +258,17 @@ mod tests {
         assert_eq!(for_design(false), Rigor::Certified, "nobody asked: certified");
         assert_eq!(following_designs(|| (for_design(false), for_design(true))), (Rigor::Fast, Rigor::Certified));
         assert_eq!(for_design(false), Rigor::Certified, "only inside the scope");
+    }
+
+    /// In work held to a kernel that proves no face, SMLib is not asked for one: it is not proved.
+    #[test]
+    fn a_face_only_its_own_kernel_may_prove_is_not_proved_by_smlib() {
+        use solidcraft_kernel_api::asked::WorkKernel;
+        let probe = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+        let block = solidcraft_kernel_probe::ProbeBox::new([0.0; 3], [1.0, 2.0, 3.0]).unwrap();
+        let body = crate::Body::held(std::sync::Arc::new(block)).with_unchecked_faces(vec![2, 4]);
+        let proof = probe.run(|| body.prove(Some(&[2]))).unwrap();
+        assert_eq!(proof, Proved { faces: vec![(2, Certainty::Unchecked)] });
     }
 
     /// A round of no exact class (two cylinders' quartic tee edge): built fast, its faces come
@@ -470,6 +498,42 @@ mod tests {
         taken(&open, unchecked.len(), "a proved face deleted");
         taken(&crate::surfaces::reverse_faces(&open, &[]).unwrap(), unchecked.len(), "turned over");
         taken(&crate::surfaces::as_surface(&fast).unwrap(), unchecked.len(), "as a surface");
+    }
+
+    /// A wall 4 mm thick along a control-point spline on a plate, built fast, the round at its foot
+    /// deleted again (#41736): the wall's second face, a fitted offset, stays unproved, and a
+    /// certifying thread, as Measure's is, takes the part. On either side of the wall, at two sizes;
+    /// the volume is that of the part before the round.
+    #[test]
+    fn a_round_deleted_from_a_fast_body_leaves_its_faces_unchecked() {
+        use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+        let line = Seg2::Cubic { p0: Vec2::new(0.0, 45.0), p1: Vec2::new(30.0, 45.0), p2: Vec2::new(60.0, 51.0), p3: Vec2::new(90.0, 51.0) };
+        let part = with_rigor(Rigor::Fast, || {
+            let sheet = crate::extrude_sheet(&Plane::XY, &[vec![line]], 0.0, 24.0).unwrap();
+            let wall = crate::thicken(&sheet, 4.0, false).unwrap();
+            let plate = crate::box_solid(Vec3::ZERO, Vec3::new(90.0, 90.0, 4.0)).unwrap();
+            crate::boolean(&plate, &wall, crate::BoolOp::Union).unwrap().unwrap()
+        });
+        let fitted = part.unchecked_faces().len();
+        assert_eq!(fitted, 1, "the offset side of the wall");
+        let want = part.volume_at(0.0).unwrap();
+        // the middle of the foot on either side: the spline's own, and 4 mm off it
+        let (own, off) = (Vec3::new(45.0, 48.0, 4.0), Vec3::new(45.0, 44.0, 4.0));
+        for (foot, radius) in [(own, 3.0), (own, 1.0), (off, 3.0)] {
+            let sharp = with_rigor(Rigor::Fast, || {
+                let rounded = crate::fillet(&part, &[foot], radius).unwrap();
+                let history = rounded.history().unwrap();
+                let copied = |f: usize| history.faces[f].origins.iter().any(|o| matches!(o, crate::history::FaceOrigin::Face { .. }));
+                let round: Vec<usize> = (0..rounded.face_count()).filter(|&f| !copied(f)).collect();
+                crate::delete_faces(&rounded, &round).unwrap()
+            });
+            let what = format!("{radius} mm at y {}", foot.y);
+            assert_eq!((sharp.face_count(), sharp.unchecked_faces().len()), (part.face_count(), fitted), "{what}");
+            let read = crate::Body::from_record(sharp.record().clone()).unwrap().with_unchecked_faces(sharp.unchecked_faces());
+            assert!(read.smlib().is_ok(), "{what}: {:?}", read.smlib_refusal());
+            let got = read.volume_at(0.0).unwrap();
+            assert!((got - want).abs() < 1e-6 * want, "{what}: {got} for {want}");
+        }
     }
 
     /// The same shell opened along the edges of one unproved wall (#34051). Opened along one of

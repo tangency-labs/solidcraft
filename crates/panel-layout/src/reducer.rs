@@ -59,6 +59,13 @@ pub enum Mutation {
         section: SectionId,
         size: Size,
     },
+    /// A sole side panel asks for its registered default height. Unlike SetSize this is
+    /// not the user's choice: the panel's `default_extent` records it, so a different
+    /// registered default can replace it while the user has not resized the panel.
+    ClaimDefaultHeight {
+        instance: InstanceId,
+        height: f32,
+    },
     SetColumnWidth {
         column: ColumnId,
         width: f32,
@@ -420,7 +427,7 @@ impl LayoutService {
         let content_only =
             matches!(&action, LayoutAction::Apply { mutations, .. } if matches!(mutations.as_slice(), [Mutation::HeaderAction { .. }]));
         let authors_priority = matches!(&action, LayoutAction::Apply { mutations, .. } if mutations.iter().any(|m|
-            matches!(m, Mutation::SetSize { .. } | Mutation::ResizeAllocatedPair { prefer_allocated: true, .. })));
+            matches!(m, Mutation::SetSize { .. } | Mutation::ClaimDefaultHeight { .. } | Mutation::ResizeAllocatedPair { prefer_allocated: true, .. })));
         if let Some(context) = full_context.filter(|_| !content_only) {
             context.extent_priorities.validate()?;
             if !context.extent_priorities.complete {
@@ -1367,6 +1374,7 @@ fn apply(
                         preferred_extent: s.preferred_extent,
                         extent_priority: s.extent_priority,
                     },
+                    default_extent: None,
                 });
             }
         }
@@ -1497,6 +1505,29 @@ fn apply(
                 target.preferred_extent = Some(extent);
                 target.extent_priority = priority.unwrap_or(0);
             }
+            forget_default_extents(layout, &[&section]);
+        }
+        Mutation::ClaimDefaultHeight { instance, height } => {
+            validate_preferred_extent(Some(height))?;
+            context.require_available(&instance)?;
+            if !layout.instance(&instance)?.requested_open {
+                return Err(error(Rule::Placement, "default height requires an open panel"));
+            }
+            let source = layout.containing(&instance)?;
+            if !source.location.zone().side() || source.tabs.len() != 1 {
+                return Err(error(Rule::Placement, "default height requires a side section of its own"));
+            }
+            let (min, max) = tab_bounds(layout, registry, source)?;
+            let height = height.clamp(min.height, max.height.max(min.height));
+            let (section, zone, column) = (source.id.clone(), source.location.zone(), source.column.clone());
+            let priority = next_extent_priority(layout, zone, &column)?;
+            let target = section_mut(layout, &section)?;
+            target.size.height = height;
+            target.preferred_extent = Some(height);
+            target.extent_priority = priority;
+            if let Some(panel) = layout.instances.iter_mut().find(|panel| panel.id == instance) {
+                panel.default_extent = Some(height);
+            }
         }
         Mutation::SetColumnWidth { column, width } => {
             set_column_width(layout, registry, &column, width)?;
@@ -1508,6 +1539,7 @@ fn apply(
             }
             target.preferred_extent = None;
             target.extent_priority = 0;
+            forget_default_extents(layout, &[&section]);
         }
         Mutation::SetBottomHeight { section, height } => {
             if layout.section(&section)?.location.zone() != Zone::Bottom {
@@ -1597,6 +1629,7 @@ fn apply(
             section_mut(layout, &second)?.weight = total_weight - first_weight;
             section_mut(layout, &second)?.preferred_extent = None;
             section_mut(layout, &second)?.extent_priority = 0;
+            forget_default_extents(layout, &[&first, &second]);
         }
         Mutation::ResizeAllocatedPair {
             first,
@@ -1664,6 +1697,7 @@ fn apply(
             target.weight = second_weight;
             target.preferred_extent = prefer_allocated.then_some(axis(second_size));
             target.extent_priority = priority;
+            forget_default_extents(layout, &[&first, &second]);
         }
         Mutation::ResetPair { first, second } => {
             let (a, b, zone) = pair(layout, &first, &second)?;
@@ -1698,6 +1732,7 @@ fn apply(
             section_mut(layout, &second)?.weight = total_weight * (extent - split) / extent;
             section_mut(layout, &second)?.preferred_extent = None;
             section_mut(layout, &second)?.extent_priority = 0;
+            forget_default_extents(layout, &[&first, &second]);
         }
         Mutation::NativeClose { host } => {
             valid_id(&host.0)?;
@@ -1771,6 +1806,16 @@ fn apply(
         return Err(error(Rule::Capability, "native host limit"));
     }
     Ok(())
+}
+
+/// The user sized these sections: none of their panels keeps a registered default height that a
+/// later default could replace.
+fn forget_default_extents(layout: &mut Layout, sections: &[&SectionId]) {
+    let members: Vec<InstanceId> =
+        layout.sections.iter().filter(|section| sections.contains(&&section.id)).flat_map(|section| section.tabs.iter().cloned()).collect();
+    for panel in layout.instances.iter_mut().filter(|panel| members.contains(&panel.id)) {
+        panel.default_extent = None;
+    }
 }
 
 fn normalize_fixed_bottom_rows(layout: &mut Layout, registry: &PanelRegistry) -> PanelResult<()> {

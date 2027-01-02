@@ -53,8 +53,9 @@ mod trim_tests;
 pub(crate) use convert::from_arrays;
 pub(crate) use convert::{MAX_VALUE, from_arrays_with_shell_order, plane_placement, to_arrays, to_arrays_sampled_trims};
 pub(crate) use measure::{
-    area, bounds, check, check_local, check_owned, check_scoped, classify_point, classify_points, clearly_encloses_volume, curve_face_gap_bound,
-    curve_face_side_gap_bound, edge_face_distance, face_flat_corners, has_trim_pole_at_middle, is_manifold_solid, mass_properties, solid_count,
+    area, bounds, check, check_local, check_owned, check_owned_scoped, check_scoped, classify_next, classify_point, classify_points,
+    clearly_encloses_volume, curve_face_gap_bound, curve_face_side_gap_bound, edge_face_distance, face_flat_corners, has_trim_pole_at_middle,
+    is_manifold_solid, mass_properties, solid_count,
 };
 
 /// A solidcore body: solidcore-ops' own, with its own lock (solidcore's operations take
@@ -245,6 +246,13 @@ fn call_on<T: dump::Answer>(
         log::warn!(target: "smlib", "{call}: refused, {MOST_RUNNING} kernel calls are still running");
         return Err(Error::Solidcore(format!("{call}: {MOST_RUNNING} kernel calls are still running")));
     };
+    // Work on memos of its own (`solidcore_ops::session::with_memos_of_its_own`) runs on a new kernel
+    // with those, as the session's calls do, and the pool's goes back to it unused below.
+    let pooled = solidcore_ops::session::memos_of_its_own().map(|own| {
+        let mut alone = fresh();
+        alone.share_memos(&own);
+        std::mem::replace(&mut k, alone)
+    });
     start_clean(&mut k);
     k.cancel = stop.clone();
     // "Certify geometry" as this thread's work names it (`crate::certifying`)
@@ -287,7 +295,7 @@ fn call_on<T: dump::Answer>(
     // No result either, even one solidcore finished first: the caller never has to ask whether
     // it came in time (as solidcore-ops' session answers).
     if stop.is_some_and(|s| s.is_cancelled()) {
-        put_kernel(None);
+        put_kernel(pooled);
         return match r {
             Err(Error::Internal(e)) => Err(Error::Internal(e)),
             _ => Err(Error::Cancelled(call)),
@@ -305,7 +313,7 @@ fn call_on<T: dump::Answer>(
         dump::failed(&k, call, &why, inputs);
     }
     k.cancel = None;
-    put_kernel(Some(k));
+    put_kernel(Some(pooled.unwrap_or(k)));
     r
 }
 

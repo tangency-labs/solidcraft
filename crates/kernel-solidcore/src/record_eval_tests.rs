@@ -42,14 +42,14 @@ fn on_forms(b: &mut Brep) {
         if f.nurbs.is_none()
             && let Some((n, d)) = form::surface(&f.surface, f.domain)
         {
-            (f.nurbs, f.domain) = (Some(n), d);
+            (f.nurbs, f.domain) = (Some(n.into()), d);
         }
     }
     for e in &mut b.edges {
         if e.nurbs.is_none()
             && let Some((label, _, Some((n, iv)))) = form::edge(&e.curve, e.interval, &frames, b.tolerance)
         {
-            (e.curve, e.nurbs, e.interval) = (label, Some(n), iv);
+            (e.curve, e.nurbs, e.interval) = (label, Some(n.into()), iv);
         }
     }
 }
@@ -82,7 +82,7 @@ fn fit_pcurves(b: &mut Brep) {
         for (l, pcs) in f.loops.iter_mut().zip(fitted) {
             if let Loop::Edges { edges } = l {
                 for (u, pc) in edges.iter_mut().zip(pcs) {
-                    u.pcurve = pc;
+                    u.pcurve = pc.into();
                 }
             }
         }
@@ -124,7 +124,7 @@ fn faceted(points: &[[f64; 3]], shells: &[&[&[usize]]], regions: Vec<Region>) ->
                         (e, true)
                     }
                 };
-                loop_.push(OrientedEdge { edge, forward, pcurve: segment(0., 1.) });
+                loop_.push(OrientedEdge { edge, forward, pcurve: segment(0., 1.).into() });
             }
             uses.push(OrientedFace { face: b.faces.len() as u32, forward: true });
             // The plane through the cycle's first three points: its natural normal is the cycle's.
@@ -180,10 +180,10 @@ fn tube() -> Brep {
             domain: [[0., TAU], [0., 5.]],
             loops: vec![Loop::Edges {
                 edges: vec![
-                    OrientedEdge { edge: 0, forward: true, pcurve: segment(0., TAU) },
-                    OrientedEdge { edge: 1, forward: true, pcurve: segment(0., 1.) },
-                    OrientedEdge { edge: 2, forward: false, pcurve: segment(0., TAU) },
-                    OrientedEdge { edge: 1, forward: false, pcurve: segment(0., 1.) },
+                    OrientedEdge { edge: 0, forward: true, pcurve: segment(0., TAU).into() },
+                    OrientedEdge { edge: 1, forward: true, pcurve: segment(0., 1.).into() },
+                    OrientedEdge { edge: 2, forward: false, pcurve: segment(0., TAU).into() },
+                    OrientedEdge { edge: 1, forward: false, pcurve: segment(0., 1.).into() },
                 ],
             }],
         }],
@@ -211,7 +211,9 @@ fn one_face(surface: Surface, domain: [[f64; 2]; 2], edges: Vec<(Curve, [f64; 2]
             nurbs: None,
             surface,
             domain,
-            loops: vec![Loop::Edges { edges: uses.iter().map(|&(edge, forward)| OrientedEdge { edge, forward, pcurve: segment(0., 1.) }).collect() }],
+            loops: vec![Loop::Edges {
+                edges: uses.iter().map(|&(edge, forward)| OrientedEdge { edge, forward, pcurve: segment(0., 1.).into() }).collect(),
+            }],
         }],
         edges: edges
             .into_iter()
@@ -311,7 +313,7 @@ fn one_defect_fixtures_on_forms_are_refused() {
         ("pcurve interval", "pcurve interval differs from its edge's", {
             let mut b = tube();
             if let Loop::Edges { edges } = &mut b.faces[0].loops[0] {
-                edges[0].pcurve = segment(0., TAU - 1e-3);
+                edges[0].pcurve = segment(0., TAU - 1e-3).into();
             }
             b
         }),
@@ -348,7 +350,7 @@ fn one_defect_fixtures_on_forms_are_refused() {
 fn formed(b: &mut Brep, surface: Surface, domain: [[f64; 2]; 2]) {
     let (nurbs, domain) = form::surface(&surface, domain).expect("a form");
     let f = &mut b.faces[0];
-    (f.surface, f.nurbs, f.domain) = (surface, Some(nurbs), domain);
+    (f.surface, f.nurbs, f.domain) = (surface, Some(nurbs.into()), domain);
 }
 fn pcurve_of(b: &mut Brep, face: usize, position: usize) -> &mut Curve2 {
     let Loop::Edges { edges } = &mut b.faces[face].loops[0] else { panic!("an edge loop") };
@@ -503,7 +505,7 @@ fn hostile_records_never_panic_the_geometry_check() {
     b.faces[0].loops[1] = Loop::Vertex { vertex: u32::MAX };
     cases.push(b);
     let mut b = tube();
-    if let Some(Surface::RationalSpline { homogeneous, .. }) = &mut b.faces[0].nurbs {
+    if let Some(Surface::RationalSpline { homogeneous, .. }) = b.faces[0].nurbs.as_deref_mut() {
         homogeneous[0][0][0] = f64::NAN;
     }
     cases.push(b);
@@ -775,7 +777,7 @@ fn the_flux_of_p_over_3_out_of_a_tetrahedron_is_its_volume() {
                 .loops
                 .iter()
                 .map(|l| match l {
-                    Loop::Edges { edges } => edges.iter().map(|e| (&e.pcurve, e.forward)).collect(),
+                    Loop::Edges { edges } => edges.iter().map(|e| (&*e.pcurve, e.forward)).collect(),
                     _ => Vec::new(),
                 })
                 .collect();
@@ -826,7 +828,7 @@ fn a_disc_scaled_and_sheared_is_a_plane_bounded_by_an_ellipse() {
     let edge = &mapped.edges[0];
     let Curve::Ellipse { frame, radii } = &edge.curve else { panic!("{:?}", edge.curve) };
     let (o, x, y) = (Vec3::from(frame.origin), Vec3::from(frame.x_axis), Vec3::from(frame.y_axis));
-    let form = eval::CurveEval::new(edge.nurbs.as_ref().unwrap()).unwrap();
+    let form = eval::CurveEval::new(edge.nurbs.as_deref().unwrap()).unwrap();
     for k in 0..12 {
         let t = edge.interval[0] + (edge.interval[1] - edge.interval[0]) * k as f64 / 12.0;
         let d = form.jet(t).unwrap().point - o;
@@ -897,7 +899,7 @@ mod native_ray {
                             OrientedEdge {
                                 edge: index,
                                 forward: true,
-                                pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![wire[i], wire[next]] },
+                                pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![wire[i], wire[next]] }.into(),
                             }
                         })
                         .collect();
@@ -983,11 +985,14 @@ mod native_ray {
                 chamfer: None,
             }))),
         };
-        context.faces[0].nurbs = Some(Surface::Spline {
-            u_knots: knots.clone(),
-            v_knots: knots,
-            points: vec![vec![[0.0, 0.0, 1.0], [0.0, 1.0, 1.0]], vec![[1.0, 0.0, 1.0], [1.0, 1.0, 1.0]]],
-        });
+        context.faces[0].nurbs = Some(
+            (Surface::Spline {
+                u_knots: knots.clone(),
+                v_knots: knots,
+                points: vec![vec![[0.0, 0.0, 1.0], [0.0, 1.0, 1.0]], vec![[1.0, 0.0, 1.0], [1.0, 1.0, 1.0]]],
+            })
+            .into(),
+        );
         let scene = Scene::prepare(&rear, &[Some(7)], &[&context], &mut 2_000_000).unwrap();
         assert_eq!(scene.front([-0.1, 0.4, 0.0], [0.0, 0.0, 1.0], [0.0, 10.0], &mut 2_000_000).unwrap(), Front::Unresolved);
     }
@@ -999,7 +1004,7 @@ mod native_ray {
         let shifted = |displacement: f64| {
             let mut context = exact.clone();
             let Loop::Edges { edges } = &mut context.faces[0].loops[0] else { return None };
-            let Curve2::Spline { points, .. } = &mut edges[0].pcurve else { return None };
+            let Curve2::Spline { points, .. } = &mut *edges[0].pcurve else { return None };
             let original = points[0];
             points[0][0] -= original[0].signum() * displacement;
             Some((context, original))
@@ -1036,7 +1041,7 @@ mod native_ray {
         let shifted = |x, y| {
             let mut result = exact.clone();
             let Loop::Edges { edges } = &mut result.faces[0].loops[0] else { panic!("one edge loop") };
-            let Curve2::Spline { points, .. } = &mut edges[0].pcurve else { panic!("a linear pcurve") };
+            let Curve2::Spline { points, .. } = &mut *edges[0].pcurve else { panic!("a linear pcurve") };
             assert_eq!(points[0], [0.0, 0.0]);
             points[0] = [x, y];
             result

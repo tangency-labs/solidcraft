@@ -1,8 +1,8 @@
 //! What a pick by points chose, as indices into the body's own lists: for the operations a trace
 //! records ([`crate::trace`]), so the corpus names its edges, faces and corners by topology
 //! index as well as by the points the operation was given. Each point is picked alone, by the
-//! picker the operation runs (solidcore-ops' [`solidcore_ops::pick`], and the nearest edge or
-//! face as the extend and untrim picks take them), on a copy of the body as the operation
+//! picker the operation runs (solidcore-ops' [`solidcore_ops::pick`], and the nearest edge as the
+//! extend picks take it), on a copy of the body as the operation
 //! received it: a pick builds query caches on the body it reads, and the body traced stays as an
 //! untraced run leaves it.
 
@@ -29,20 +29,15 @@ pub(crate) fn picks(body: &Body, kind: PickKind, points: &[[f64; 3]], tolerance:
         let pick = match kind {
             PickKind::Edge => picked(ops_on(CALL, &[], || solidcore_ops::pick::edges(&b, one, tolerance))?, |e| ends(&adjacency, e)),
             PickKind::NearestEdge => {
-                let mut distances = Vec::with_capacity(order.edges.len());
-                for e in 0..order.edges.len() {
+                // in the order the operation meets them: at a corner two edges are equally near
+                let candidates = super::trim::candidates(CALL, &b, &order, super::trim::extend_error)?;
+                let mut distances = Vec::with_capacity(candidates.len());
+                for &e in &candidates {
                     // a closest point the kernel does not find, however it fails, is no distance
                     distances.push(b.edge_closest_point(&order, e, *p).ok().flatten().map(|c| c.distance));
                 }
-                match super::trim::nearest_within(distances, tolerance) {
+                match super::trim::nearest_within(distances, tolerance).and_then(|i| candidates.get(i).copied()) {
                     Some(e) => Pick { index: Some(e), at: ends(&adjacency, e), miss: None },
-                    None => Pick::missed("none"),
-                }
-            }
-            PickKind::NearestFace => {
-                let rows = ops_on(CALL, &[], || b.face_distances_within(&order, one, tolerance))?;
-                match super::trim::nearest_within(rows.iter().map(|row| row.first().copied().flatten()), tolerance) {
-                    Some(f) => Pick { index: Some(f), at: Vec::new(), miss: None },
                     None => Pick::missed("none"),
                 }
             }
