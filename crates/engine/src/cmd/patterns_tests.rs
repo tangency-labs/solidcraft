@@ -3225,6 +3225,35 @@ fn a_duplicate_has_no_copy_that_a_row_left_out() {
     assert_eq!(run(&mut s, "inspect.measure", json!({}))["body_count"], 4);
 }
 
+/// #46573: a package without history, made while a row leaves out a copy, has neither that copy nor the joint on
+/// it: the pattern and the table that held it back are not in the package.
+#[test]
+fn a_package_without_history_has_no_copy_that_a_row_left_out() {
+    let (mut s, _, [near_peg, last], _) = pegs_with_a_short_row();
+    run(&mut s, "config.activate", json!({"row": "Short"}));
+    let dir = tempfile::tempdir().expect("folder");
+    let path = dir.path().join("flat.sc");
+    run(&mut s, "file.package", json!({"path": path, "keep_history": false}));
+    let mut flat = Session::default();
+    run(&mut flat, "doc.open", json!({"path": path}));
+    assert!(flat.doc.occurrences.iter().any(|o| o.id == near_peg) && !flat.doc.occurrences.iter().any(|o| o.id == last));
+    assert!(joint_ids(&flat).is_empty());
+    assert_eq!(run(&mut flat, "inspect.measure", json!({}))["body_count"], 3, "two pegs and the cap");
+}
+
+/// #46573: the one peg that shows deleted while a row leaves out every copy: it takes the component and its
+/// pattern along, as the last placement of a component does.
+#[test]
+fn deleting_the_only_placed_part_of_a_pattern_deletes_the_part() {
+    let (mut s, pattern, _, _) = pegs_with_a_short_row();
+    run(&mut s, "config.row", json!({"name": "One", "values": {"param:Count": "1"}}));
+    run(&mut s, "config.activate", json!({"row": "One"}));
+    run(&mut s, "selection.delete", json!({"occurrences": ["Peg:1"]}));
+    assert!(s.doc.feature(pattern).is_none());
+    assert!(!s.doc.components.iter().any(|c| c.name == "Peg"));
+    assert!(s.doc.configs.resting_copies.is_empty() && joint_ids(&s).is_empty());
+}
+
 /// #46573: the pattern edited by its picks while a row leaves a copy out: the first placement's copies stay,
 /// the one at rest too, and the placement added gets as many.
 #[test]

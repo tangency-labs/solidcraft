@@ -2738,7 +2738,7 @@ fn component_name(app: &SolveApp, id: u64) -> String {
     }
     let doc = &app.session.doc;
     let name = doc.components.iter().find(|c| c.id == id).map(|c| c.name.clone()).unwrap_or_default();
-    let n = doc.occurrences.iter().filter(|o| o.component == id).count();
+    let n = doc.occurrences.iter().filter(|o| o.component == id && !doc.configs.resting_copies.contains(&o.id)).count();
     let name = if n > 1 { format!("{name} ({n} instances)") } else { format!("{name}:1") };
     crate::dialogs_part_size::browser_label(app, id, &name)
 }

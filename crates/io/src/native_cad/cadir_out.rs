@@ -162,6 +162,8 @@ fn structure(
         placements: doc
             .occurrences
             .iter()
+            // A copy at rest past its pattern's count is no placement the walk left out.
+            .filter(|o| !doc.configs.resting_copies.contains(&o.id))
             .map(|o| ExportPlacement {
                 id: o.id,
                 component: o.component,

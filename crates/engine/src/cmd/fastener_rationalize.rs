@@ -91,7 +91,9 @@ fn rationalize(s: &mut Session, p: &Value) -> Result<Value> {
             thread,
             occurrences: Vec::new(),
         });
-        group.occurrences.extend(s.doc.occurrences.iter().filter(|o| o.component == *component).map(|o| o.id));
+        // (a copy at rest past the count of its pattern is not there)
+        let there = |o: &&solidcraft_doc::Occurrence| o.component == *component && !s.doc.configs.resting_copies.contains(&o.id);
+        group.occurrences.extend(s.doc.occurrences.iter().filter(there).map(|o| o.id));
     }
     let mut groups: Vec<Group> = by_sku.into_values().filter(|g| !g.occurrences.is_empty()).collect();
     for g in &mut groups {
