@@ -16,7 +16,7 @@
     "ui.save_mesh.threads_modeled": "Fitxategian modelatua",
     "ui.save_mesh.threads_note": "Fitxategirako modelatu beharreko diseinuko hari kosmetikoak: {count}. Diseinuak kosmetiko gisa mantentzen ditu.",
     "ui.save_mesh.threads_own_size": "{thread} bere tamainan idazten da, holgurarik gabe: {reason}",
-    "ui.save_mesh.threads_tapped": "ziri-zulo batek ez du holgurarik hartzen, beraz haria bere tamainan idazten da: {holes}",
+    "ui.save_mesh.threads_tapped": "zulo hariztatu batek ez du holgurarik hartzen, beraz haria bere tamainan idazten da: {holes}",
     "ui.save_mesh.threads_written": "Fitxategirako modelatutako diseinuko hariak: {count}",
     "ui.save_mesh.units": "Unitateak",
     "ui.save_mesh.units_cm": "Zentimetroak (cm)",
