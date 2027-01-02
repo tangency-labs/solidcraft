@@ -1370,13 +1370,22 @@ fn mark_sampled_sections(d: &mut Document, version: u32, applied: Option<&[Strin
 /// loop (#29898), which saved nothing and has no change of its own.
 const PROFILES_LISTED_AS_NOW: &str = "extrude-to-sketch-point";
 
+/// The format 0.79.0 saved, the last release that listed the cap where a circle rises a hair over a
+/// line as a profile (#45523 took it out of the list and has no change of its own here).
+const LAST_WITH_HAIRLINE_CAPS: u32 = 109;
+
 /// Give each profile that a feature of `d` picks by its number the number it has today, for a design
-/// just read from before then: profiles of equal size could stand in another order in the list
-/// ([`solidcraft_sketch::profile_numbers_up_to_0_61`]), and the feature took the other one (#16276).
+/// just read from before the list was as it is now, or the feature takes another one:
+/// - Up to 0.61 profiles of equal size could stand in another order
+///   ([`solidcraft_sketch::profile_numbers_up_to_0_61`], #16276).
+/// - Up to 0.79 a hairline cap was a profile too, and moved those after it up by one
+///   ([`solidcraft_sketch::profile_numbers_up_to_0_79`], #46902).
 fn renumber_profiles(d: &mut Document, version: u32, applied: Option<&[String]>) {
-    if !DESIGN.predates_change(version, applied, PROFILES_LISTED_AS_NOW) {
+    let other_order = DESIGN.predates_change(version, applied, PROFILES_LISTED_AS_NOW);
+    if !other_order && !(1..=LAST_WITH_HAIRLINE_CAPS).contains(&version) {
         return;
     }
+    let numbers_now = if other_order { solidcraft_sketch::profile_numbers_up_to_0_61 } else { solidcraft_sketch::profile_numbers_up_to_0_79 };
     fn by_number(pick: &crate::ProfileSel) -> bool {
         match pick {
             crate::ProfileSel::Indices { indices } => !indices.is_empty(),
@@ -1386,7 +1395,14 @@ fn renumber_profiles(d: &mut Document, version: u32, applied: Option<&[String]>)
     }
     fn renumber(pick: &mut crate::ProfileSel, now: &[usize]) {
         match pick {
-            crate::ProfileSel::Indices { indices } => indices.iter_mut().for_each(|n| *n = now.get(*n).copied().unwrap_or(*n)),
+            crate::ProfileSel::Indices { indices } => {
+                indices.iter_mut().for_each(|n| *n = now.get(*n).copied().unwrap_or(*n));
+                // A hairline cap picked with others is left out: it holds nothing. Alone it goes on
+                // failing, as it did, with a number no profile has.
+                if indices.iter().any(|n| *n < now.len()) {
+                    indices.retain(|n| *n != now.len());
+                }
+            }
             crate::ProfileSel::Mixed { picks } => picks.iter_mut().for_each(|pick| renumber(pick, now)),
             _ => {}
         }
@@ -1407,7 +1423,7 @@ fn renumber_profiles(d: &mut Document, version: u32, applied: Option<&[String]>)
         .iter()
         .filter(|f| picked.contains(&f.id))
         .filter_map(|f| match &f.kind {
-            crate::FeatureKind::Sketch { sketch, .. } => Some((f.id, solidcraft_sketch::profile_numbers_up_to_0_61(sketch))),
+            crate::FeatureKind::Sketch { sketch, .. } => Some((f.id, numbers_now(sketch))),
             _ => None,
         })
         .collect();
@@ -1415,6 +1431,9 @@ fn renumber_profiles(d: &mut Document, version: u32, applied: Option<&[String]>)
         if let Some(now) = numbers.get(&sketch) {
             renumber(pick, now);
         }
+    }
+    if !other_order {
+        return;
     }
     let runs = d
         .features

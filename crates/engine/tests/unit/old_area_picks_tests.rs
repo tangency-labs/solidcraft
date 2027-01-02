@@ -94,6 +94,63 @@ fn an_area_picked_by_number_in_an_older_design_stays_that_area() {
     }
 }
 
+/// The bodies of `hairline-area-<release>.sc` that aren't where their names say. That release's command line
+/// saved it, as steps only: each area but the hairline as its own body 2 mm high, named after where that
+/// release built it (`At 7.00 2.06 size 61.582`). The sketch has a circle of r 7 that rises 5e-7 mm over a
+/// line, then a line and a spline that weaves over it six times. All six pieces there have the same two
+/// curves, so they are picked by number.
+fn off_their_places(s: &Session) -> Vec<String> {
+    let state = s.model.state();
+    let off = |b: &&solidcraft_doc::ModelBody| {
+        let (x, rest) = b.name.strip_prefix("At ").unwrap().split_once(' ').unwrap();
+        let (y, size) = rest.split_once(" size ").unwrap();
+        let [x, y, size] = [x, y, size].map(|n| n.parse::<f64>().unwrap());
+        let m = solidcraft_kernel::measure(&b.body).unwrap();
+        (m.centroid.x - x).abs() > 0.01 || (m.centroid.y - y).abs() > 0.01 || (m.volume - size).abs() > 0.01
+    };
+    state.bodies.iter().filter(off).map(|b| b.name.clone()).collect()
+}
+
+/// #46902: 0.80.0 took the cap where a circle rises a hair over a line out of the list of areas, and each
+/// area after it got a number one lower. A design 0.79.0 saved then built five of its six areas picked by
+/// number as another one, and the last not at all. Now each is the area it was, also saved again, and so is
+/// one picked by its curves. What 0.80.0 saved has today's numbers and keeps them.
+#[test]
+fn an_area_picked_by_number_after_a_hairline_cap_stays_that_area() {
+    for (release, before, after) in [("0.79.0", 2..8, 1..7), ("0.80.0", 1..7, 1..7)] {
+        let path = fixture(&format!("hairline-area-{release}.sc"));
+        let picked = |design: &str| numbers(design).into_iter().map(|(_, n)| n).collect::<Vec<_>>();
+        let each = |places: std::ops::Range<usize>| places.map(|n| json!([n])).collect::<Vec<_>>();
+        assert_eq!(picked(&std::fs::read_to_string(&path).unwrap()), each(before), "{release}: as saved");
+        let (s, check, opened) = open(&path);
+        assert_eq!((s.model.state().bodies.len(), off_their_places(&s)), (7, Vec::new()), "{release}: {opened}");
+        assert_eq!(check, [""; 0], "{release}: nothing to check");
+        assert_eq!(picked(&s.doc.to_json_checked().unwrap()), each(after.clone()), "{release}");
+        // Once: saved again, it is one of today's.
+        let (_dir, again) = saved_again(&s);
+        let (s, _, opened) = open(&again);
+        assert_eq!((s.model.state().bodies.len(), off_their_places(&s)), (7, Vec::new()), "{release}, saved again: {opened}");
+        assert_eq!(picked(&s.doc.to_json_checked().unwrap()), each(after), "{release}, saved again");
+    }
+}
+
+/// The cap itself, which 0.79.0 could not extrude either, is no area now: picked with others it is left
+/// out, and alone its step goes on failing and does not take the area that has its number now.
+#[test]
+fn a_hairline_cap_picked_by_number_takes_no_other_area() {
+    let saved = std::fs::read_to_string(fixture("hairline-area-0.79.0.sc")).unwrap();
+    let pick = r#""indices":[7]"#;
+    assert_eq!(saved.matches(pick).count(), 1);
+    let now = |indices: &str| {
+        let d = solidcraft_doc::Document::from_json(&saved.replace(pick, &format!(r#""indices":{indices}"#))).unwrap();
+        numbers(&d.to_json_checked().unwrap()).pop().unwrap().1
+    };
+    assert_eq!(now("[1,7]"), json!([6]));
+    assert_eq!(now("[2,1,0]"), json!([1, 0]));
+    let alone = now("[1]");
+    assert!(alone[0].as_u64().unwrap() >= 7, "no area has the number {alone}");
+}
+
 /// A slab saved by 0.48.1 whose notch, picked by a point at (28, 0), has a twin at (-28, 0), and one lobe of
 /// three circles in a row, picked at (4, 0). Both were on the other side (the notch cut nothing).
 #[test]
