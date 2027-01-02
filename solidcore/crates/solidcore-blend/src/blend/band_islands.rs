@@ -90,7 +90,9 @@ fn radius_of_chord(chord: f64, wedge: f64) -> f64 {
 ///
 /// An island is found from each face across an edge of a face the round rolls on, and its rim
 /// is its whole boundary, wherever that lies in the face's loops: a hole drilled across the
-/// seam of a cylinder's side has its rim in the loop with the seam, not a loop of its own.
+/// seam of a cylinder's side has its rim in the loop with the seam, not a loop of its own, and
+/// one drilled across a smooth seam where a flat face meets a round has its rim across both
+/// faces of that smooth ground (solidcraft#43659).
 pub fn islands_in_band(
     k: &Kernel,
     b: &mut Brep,
@@ -111,6 +113,7 @@ pub fn islands_in_widths(
     b: &mut Brep,
     picked: &[(EdgeId, f64)],
 ) -> Result<Vec<BandIsland>> {
+    let picked_edges: BTreeSet<EdgeId> = picked.iter().map(|&(e, _)| e).collect();
     let supports: BTreeSet<FaceId> = picked
         .iter()
         .map(|&(e, _)| edge::faces(b, e, None))
@@ -118,34 +121,55 @@ pub fn islands_in_widths(
         .into_iter()
         .flatten()
         .collect();
-    let mut found: Vec<BandIsland> = Vec::new();
+    let mut picked_info: Vec<(EdgeId, f64, Vec<FaceId>)> = Vec::new();
     for &(e, raw_width) in picked {
         let width = raw_width * BAND_MARGIN;
         if !(width.is_finite() && width > 0.0) {
             continue;
         }
-        for face in edge::faces(b, e, None)? {
+        picked_info.push((e, width, edge::faces(b, e, None)?));
+    }
+    let mut found: Vec<BandIsland> = Vec::new();
+    for &(e, width, ref edge_faces) in &picked_info {
+        for &face in edge_faces {
+            let opposite = edge_faces.iter().copied().find(|&f| f != face);
+            let ground = smooth_ground(k, b, face, opposite, &picked_edges, &supports)?;
+            let mut band_edges: Vec<(EdgeId, f64)> = Vec::new();
+            for &(pe, pw, ref pfaces) in &picked_info {
+                if pfaces.iter().any(|f| ground.contains(f)) {
+                    if let Some(entry) = band_edges.iter_mut().find(|(be, _)| *be == pe) {
+                        entry.1 = entry.1.max(pw);
+                    } else {
+                        band_edges.push((pe, pw));
+                    }
+                }
+            }
+            if band_edges.is_empty() {
+                band_edges.push((e, width));
+            }
             let mut tried: BTreeSet<FaceId> = BTreeSet::new();
             for g in crate::topology::face::p4::edges(b, face, None, false, None)? {
                 for start in edge::faces(b, g, None)? {
-                    if start == face
+                    if ground.contains(&start)
                         || supports.contains(&start)
                         || tried.contains(&start)
                         || found.iter().any(|i| i.faces.contains(&start))
                     {
                         continue;
                     }
-                    let Some((faces, rim)) = island(b, &BTreeSet::from([face]), start, &supports)?
-                    else {
+                    let Some((faces, rim)) = island(b, &ground, start, &supports)? else {
                         tried.insert(start);
                         continue;
                     };
                     tried.extend(faces.iter().copied());
-                    if !rim_in_band(k, b, &rim, e, width)? {
+                    let reached = rim_in_band(k, b, &rim, &band_edges)?;
+                    if reached.is_empty() {
                         continue;
                     }
                     if let Some(mut island) = probe(k, b, faces, &rim)? {
-                        island.fills = fills(k, b, e)?;
+                        for reached in reached {
+                            island.fills |= fills(k, b, reached)?;
+                        }
                         found.push(island);
                     }
                 }
@@ -153,6 +177,70 @@ pub fn islands_in_widths(
         }
     }
     Ok(found)
+}
+
+/// Whether `a` and `other` share at least one edge of `b`.
+fn faces_share_edge(b: &Brep, a: FaceId, other: FaceId) -> Result<bool> {
+    for e in crate::topology::face::p4::edges(b, a, None, false, None)? {
+        if edge::faces(b, e, None)?.contains(&other) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Smooth (tangent) faces continuing `face` along the same side of the blended edges: reachable
+/// from `face` across smooth non-picked edges ([`edge::NotBlendable::Smooth`]) while staying on
+/// faces in `supports` or bordering `opposite` (the other face of the picked edge), never
+/// crossing into `opposite` (solidcraft#43659).
+fn smooth_ground(
+    k: &Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    opposite: Option<FaceId>,
+    picked_edges: &BTreeSet<EdgeId>,
+    supports: &BTreeSet<FaceId>,
+) -> Result<BTreeSet<FaceId>> {
+    let mut ground = BTreeSet::new();
+    ground.insert(face);
+    let mut visit = vec![face];
+    while let Some(f) = visit.pop() {
+        for g in crate::topology::face::p4::edges(b, f, None, false, None)? {
+            if picked_edges.contains(&g) {
+                continue;
+            }
+            let across = edge::faces(b, g, None)?;
+            if across.len() != 2 {
+                continue;
+            }
+            let Some(&next) = across.iter().find(|&&h| h != f) else {
+                continue;
+            };
+            if Some(next) == opposite || ground.contains(&next) {
+                continue;
+            }
+            let eligible = if supports.contains(&next) {
+                true
+            } else if let Some(opp) = opposite {
+                faces_share_edge(b, next, opp)?
+            } else {
+                false
+            };
+            if !eligible {
+                continue;
+            }
+            let smooth = match edge::blend_edgeuse_or_why(k, b, g) {
+                Ok(Err(edge::NotBlendable::Smooth)) => true,
+                Err(err) if err.is_cancelled() => return Err(err),
+                Ok(_) | Err(_) => false,
+            };
+            if smooth {
+                ground.insert(next);
+                visit.push(next);
+            }
+        }
+    }
+    Ok(ground)
 }
 
 /// Whether the edge `e` is concave, so that its round adds material. One that cannot be read is
@@ -248,7 +336,7 @@ pub fn islands_rolled_onto_widths(
                             continue;
                         };
                         tried.extend(faces.iter().copied());
-                        if !rim_in_band(k, b, &rim, e, width)? {
+                        if rim_in_band(k, b, &rim, &[(e, width)])?.is_empty() {
                             continue;
                         }
                         if let Some(mut island) = probe(k, b, faces, &rim)? {
@@ -358,7 +446,7 @@ pub fn passages_in_band(
                 let Some(wall) = across.into_iter().find(|f| *f != face) else {
                     continue;
                 };
-                if tried.contains(&wall) || !rim_in_band(k, b, &mouth, e, width)? {
+                if tried.contains(&wall) || rim_in_band(k, b, &mouth, &[(e, width)])?.is_empty() {
                     continue;
                 }
                 let Some(faces) = passage(k, b, wall, &supports)? else {
@@ -480,27 +568,41 @@ fn in_void(
 /// past a rim the round runs out over.
 const NEAR_BANDS: f64 = 4.0;
 
-/// Whether the edges `rim` reach into the band of width `width` along `e` (a point of them
-/// nearer `e` than `width`) and lie beside it (every point nearer than [`NEAR_BANDS`] widths).
-fn rim_in_band(k: &Kernel, b: &Brep, rim: &[EdgeId], e: EdgeId, width: f64) -> Result<bool> {
-    let mut reaches = false;
+/// The edges in `band_edges` (each paired with its own band width) whose band reaches `rim`
+/// (a point of `rim` nearer that edge than its width), when every point of `rim` lies beside some
+/// band edge (nearer than [`NEAR_BANDS`] of its width); empty otherwise.
+fn rim_in_band(
+    k: &Kernel,
+    b: &Brep,
+    rim: &[EdgeId],
+    band_edges: &[(EdgeId, f64)],
+) -> Result<Vec<EdgeId>> {
+    let mut reached = Vec::new();
     for &r in rim {
         let Some(curve) = b.edge(r)?.curve.as_ref() else {
-            return Ok(false);
+            return Ok(Vec::new());
         };
         let span = edge::interval(b, r)?;
         for i in 0..=RIM_SAMPLES {
             #[allow(clippy::cast_precision_loss)]
             let t = span.evaluate(i as f64 / RIM_SAMPLES as f64);
             let p = curve.evaluate_point(k, t)?;
-            let d = edge_closest_point(k, b, e, p)?.closest.distance;
-            if d >= NEAR_BANDS * width {
-                return Ok(false);
+            let mut near = false;
+            for &(be, bw) in band_edges {
+                let dist = edge_closest_point(k, b, be, p)?.closest.distance;
+                if dist < NEAR_BANDS * bw {
+                    near = true;
+                }
+                if dist < bw && !reached.contains(&be) {
+                    reached.push(be);
+                }
             }
-            reaches |= d < width;
+            if !near {
+                return Ok(Vec::new());
+            }
         }
     }
-    Ok(reaches)
+    Ok(reached)
 }
 
 /// Whether a face with boundary `loops` may hold an island's rim: more than one loop, or a

@@ -1,0 +1,1 @@
+blend: a fillet running over a small hole or pin across the smooth seam where a flat face meets a round keeps the feature or refuses with a message naming it instead of dropping it silently (#43659)
