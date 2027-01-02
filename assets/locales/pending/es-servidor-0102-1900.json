@@ -1,5 +1,6 @@
 {
   "es": {
+    "cmd.weld.part.place": "Soldar piezas",
     "ui.weld.notice.said_why_type_not_there": "las selecciones no indican ningún lugar para este tipo de soldadura",
     "ui.weld.notice.said_why_v_open_far": "esta V (o bisel, U o J) está abierta en la otra cara, así que no hay nada que rellenar desde este lado. Suéldala desde el lado de la flecha, o elige Ambos: así se obtiene la V más una pasada de respaldo",
     "ui.weld.notice.said_why_wall_off": "el extremo de una pared queda a {gap} de la otra pared; {what} salva como máximo {most} ({standard}): cierra la esquina",
