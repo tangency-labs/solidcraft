@@ -27114,21 +27114,25 @@ fn a_shell_names_a_round_dropped_beside_a_cylinder_or_past_a_neck() {
         assert!(off[0] < r && off[1] < r, "{case}: {c:?}");
     };
 
-    let half = || {
+    let half = |r: f64| {
         let rod = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
         let below = make_box([-20.0, -20.0, -10.0], [40.0, 20.0, 40.0]).unwrap();
         let half = crate::boolean::boolean(rod, below, crate::BooleanOp::Subtract)
             .unwrap()
             .unwrap();
         let upright = edge_at(&half, [10.0, 0.0, 10.0]);
-        let r = 1.0 + d;
         blend(&half, Blend::Round, &[upright], &[r], &[], Corners::Filled).unwrap();
         half
     };
-    let (shelled, notes) = noted_shell(&half(), [0.0, 5.0, 20.0], 1.0, "half, open");
+    let (shelled, notes) = noted_shell(&half(1.0 + d), [0.0, 5.0, 20.0], 1.0, "half, open");
     assert_eq!(shelled.counts().unwrap(), [8, 15, 10], "half, open");
     named(&notes, [10.0, 0.0], 1.1, "half, open");
-    let half = half();
+    // the plane and the cylinder meet in a second corner, 4 from the first inside a wall of 4.8:
+    // that one is sharp, and this one keeps its round, a face, 3 edges and 2 vertices more
+    let (shelled, notes) = noted_shell(&half(4.80004), [0.0, 8.0, 20.0], 4.8, "half, kept");
+    assert_eq!(shelled.counts().unwrap(), [9, 18, 12], "half, kept");
+    assert!(notes.sharp_inside.is_empty(), "half, kept: {notes:?}");
+    let half = half(1.0 + d);
     let (shelled, o) = half.copy_with_order(&order(&half)).unwrap();
     let notes =
         super::shell_noted(&shelled, &o, &[], -1.0, Contract::Closed, ShellRules::Usual).unwrap();

@@ -5,18 +5,17 @@
 
 use super::{
     face_across, face_edges, found, inside_round_supports, round_inset, sharp_corners, Inset,
-    SharpInside, OP,
+    InsideRound, SharpInside, OP,
 };
 use crate::blend::past_opening::same_implicit;
 use crate::error::Result;
-use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
 use crate::math::Point3;
 use crate::query::api_queries::edge_bounding_box;
-use crate::query::face::p1::proved_face_box;
+use crate::query::edge::closest_point;
 use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::topology::face::p2::surface;
-use crate::topology::{Brep, FaceId};
+use crate::topology::{edge, Brep, EdgeId, FaceId};
 use std::collections::BTreeMap;
 
 /// The inside corners of a shell under outer rounds that the wall leaves some radius of, but too
@@ -28,6 +27,8 @@ pub(in crate::offset) struct InsideCorners {
     /// Under the rounds that stayed on it. The offset drops the inside round where its ends merge,
     /// and keeps it where they do not.
     left: Vec<LeftCorner>,
+    /// A copy of that source, which holds the rounds of `left`.
+    source: Option<Brep>,
 }
 
 /// An inside corner under a round that stayed on the cavity's source.
@@ -36,49 +37,54 @@ struct LeftCorner {
     corner: SharpInside,
     /// The surfaces beside the round, moved in by the wall: a sharp corner is an edge between them.
     walls: [Implicit; 2],
-    /// A box that holds the round and its centre line, and with it that edge.
-    near: Extent3d,
+    /// The source's edge between the round and the first of them, before it moved.
+    rail: EdgeId,
+    /// The wall and the rail's box: the surfaces are compared over this length.
+    size: f64,
+    wall: f64,
 }
 
 impl LeftCorner {
-    /// The corner under the round `f` of `b`, between its faces `supports`; `None` where no point of
-    /// the round or no box round it is found, or a face beside it is neither plane nor cone.
+    /// The `corner` under `round` of `b`; `None` where no point of the round is found, or a face
+    /// beside it is neither plane nor cone.
     fn under(
         k: &Kernel,
         b: &Brep,
-        f: FaceId,
-        supports: [FaceId; 2],
+        round: &InsideRound,
         corner: SharpInside,
         wall: f64,
     ) -> Result<Option<Self>> {
         let Some(at) = corner.at else {
             return Ok(None);
         };
+        let [one, other] = round.supports;
         let [Some(one), Some(other)] = [
-            plane_or_cone(b, supports[0])?.and_then(|s| moved_towards(&s, at, wall)),
-            plane_or_cone(b, supports[1])?.and_then(|s| moved_towards(&s, at, wall)),
+            plane_or_cone(b, one)?.and_then(|s| moved_towards(&s, at, wall)),
+            plane_or_cone(b, other)?.and_then(|s| moved_towards(&s, at, wall)),
         ] else {
             return Ok(None);
         };
-        let Some(mut near) = proved_face_box(k, b, f, &mut None)? else {
-            return Ok(None);
-        };
-        near.expand_absolute(wall + corner.radius);
+        let rail = round.rails[0];
+        let size = wall + edge_bounding_box(k, b, rail, false)?.size().length();
         Ok(Some(Self {
             corner,
             walls: [one, other],
-            near,
+            rail,
+            size,
+            wall,
         }))
     }
 
-    /// Whether `shell` has an edge between the two walls here. `surfaces` are its planes and cones.
+    /// Whether `shell` has an edge between the two walls here, under the round of `source`.
+    /// `surfaces` are its planes and cones.
     fn is_sharp_in(
         &self,
         k: &Kernel,
+        source: &Brep,
         shell: &Brep,
         surfaces: &BTreeMap<FaceId, Implicit>,
     ) -> Result<bool> {
-        let (tol, size) = (shell.tolerance(), self.near.size().length());
+        let (tol, size) = (shell.tolerance(), self.size);
         let on = |f: FaceId, wall: &Implicit| {
             surfaces
                 .get(&f)
@@ -89,15 +95,36 @@ impl LeftCorner {
             for e in face_edges(shell, f)? {
                 k.check_cancelled(OP)?;
                 let across = face_across(shell, e, f)?;
-                if across.is_some_and(|g| on(g, other)) {
-                    let at = edge_bounding_box(k, shell, e, false)?;
-                    if !at.are_disjoint(&self.near, tol) {
-                        return Ok(true);
-                    }
+                if across.is_some_and(|g| on(g, other)) && self.is_along(k, source, shell, e)? {
+                    return Ok(true);
                 }
             }
         }
         Ok(false)
+    }
+
+    /// Whether the edge `e` of `shell` between the two walls lies under this round, and not where
+    /// the same walls meet elsewhere (a plane and a cylinder do in two lines, and a notch parts one).
+    ///
+    /// `e` is on the first wall, so no point of it is nearer the rail than the wall is thick. Under
+    /// the round it is that near, but for the little the wall leaves of the round. Where the two run
+    /// beside each other, an end of one of them lies along the other.
+    fn is_along(&self, k: &Kernel, source: &Brep, shell: &Brep, e: EdgeId) -> Result<bool> {
+        let reach = self.wall + self.corner.least;
+        let near = |b: &Brep, of: EdgeId, other: &Brep, to: EdgeId| -> Result<bool> {
+            let Some(curve) = edge::curve(b, of)? else {
+                return Ok(false);
+            };
+            let over = edge::interval(b, of)?;
+            for end in [over.min(), over.max()] {
+                let p = curve.evaluate_point(k, end)?;
+                if closest_point(k, other, to, p)?.is_some_and(|c| c.distance <= reach) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        Ok(near(shell, e, source, self.rail)? || near(source, self.rail, shell, e)?)
     }
 }
 
@@ -158,7 +185,7 @@ impl InsideCorners {
         wall: f64,
         taken: &[FaceId],
     ) -> Result<Self> {
-        let rounds = k.with_diagnostic_query(|k| {
+        let (rounds, source) = k.with_diagnostic_query(|k| {
             let mut hairs = Vec::new();
             for &f in b.face_list() {
                 k.check_cancelled(OP)?;
@@ -174,10 +201,10 @@ impl InsideCorners {
             }
             let mut rounds = BTreeMap::new();
             if hairs.is_empty() {
-                return Ok(rounds);
+                return Ok((rounds, None));
             }
             let Some(mut probe) = found(b.clone_standing_for_self_keeping_definitions())? else {
-                return Ok(rounds);
+                return Ok((rounds, None));
             };
             for f in hairs {
                 k.check_cancelled(OP)?;
@@ -186,7 +213,7 @@ impl InsideCorners {
                     rounds.insert(f, round);
                 }
             }
-            Ok(rounds)
+            Ok((rounds, Some(probe)))
         })?;
         let radii: Vec<_> = rounds.iter().map(|(&f, round)| (f, round.radius)).collect();
         let corners = sharp_corners(k, b, &radii, wall)?;
@@ -197,12 +224,13 @@ impl InsideCorners {
                 let Some(round) = rounds.get(&f) else {
                     continue;
                 };
-                let under = LeftCorner::under(k, b, f, round.supports, corner, wall);
+                let under = LeftCorner::under(k, b, round, corner, wall);
                 left.extend(found(under)?.flatten());
             }
             Ok(Self {
                 taken: Vec::new(),
                 left,
+                source,
             })
         })
     }
@@ -218,10 +246,14 @@ impl InsideCorners {
     /// # Errors
     /// A cancellation.
     pub(in crate::offset) fn sharp_in(self, k: &Kernel, shell: &Brep) -> Result<Vec<SharpInside>> {
-        let Self { mut taken, left } = self;
-        if left.is_empty() {
+        let Self {
+            mut taken,
+            left,
+            source,
+        } = self;
+        let Some(source) = source.filter(|_| !left.is_empty()) else {
             return Ok(taken);
-        }
+        };
         k.with_diagnostic_query(|k| {
             let mut surfaces = BTreeMap::new();
             for &f in shell.face_list() {
@@ -232,7 +264,7 @@ impl InsideCorners {
             }
             for corner in left {
                 k.check_cancelled(OP)?;
-                if found(corner.is_sharp_in(k, shell, &surfaces))? == Some(true) {
+                if found(corner.is_sharp_in(k, &source, shell, &surfaces))? == Some(true) {
                     taken.push(corner.corner);
                 }
             }
