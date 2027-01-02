@@ -2130,6 +2130,8 @@ fn edit_joint_names_a_lost_alignment_until_it_is_picked_again_or_cleared() {
         h.settle();
         h.app.dialog = edit_joint(&h.app, id);
         h.settle();
+        // It opens at its top and scrolls to the line, in a few frames.
+        h.frames(30);
         names_the_alignment(errors(h), "opened");
         let mut d = h.app.dialog.take().unwrap();
         let row = (2..4).find(|row| alignment_side(&d.kind, *row) == Some(0)).unwrap();
@@ -4265,15 +4267,19 @@ fn edit_feature_on_a_face_pattern_on_a_body_in_another_moved_component_selects_i
 /// body and rebuilds unchanged (#15903). Its points are stored in the component's frame: placed
 /// through the frame of a root body that stands at the component's own origin, they lie on that
 /// body too, and OK then sent a point on no face of the feature's body ("no face at …") or moved
-/// the feature onto the root body.
+/// the feature onto the root body: a Delete Face of the chamfer took the root body's (#44854).
 #[test]
 fn edit_face_features_in_a_moved_component_refill_on_their_own_body() {
     let cases = [
         ("solid.offset_face", json!({"faces": [[3, 43, 10]], "distance": 1, "body": "Inner"}), Vec3::new(3.0, 43.0, 10.0)),
         ("solid.replace_face", json!({"faces": [[3, 43, 10]], "target": "Lid", "body": "Inner"}), Vec3::new(3.0, 43.0, 10.0)),
+        ("face.delete", json!({"faces": [[11.8, 52.4, 5]], "body": "Inner"}), Vec3::new(11.8, 52.4, 5.0)),
+        // Flat, so the point is exactly as near to both bodies' faces and the first body made won.
+        ("face.delete", json!({"faces": [[18, 58, 2.5]], "body": "Inner"}), Vec3::new(18.0, 58.0, 2.5)),
     ];
     for (command, params, picked) in cases {
-        // The same holed box in the root and in component Part, which then moves 40 mm along Y.
+        // The same box, with a hole and a chamfer, in the root and in component Part, which then
+        // moves 40 mm along Y.
         let mut h = crate::scenario::Harness::new();
         for (component, body) in [("root", "Outer"), ("Part", "Inner")] {
             if component != "root" {
@@ -4282,6 +4288,7 @@ fn edit_face_features_in_a_moved_component_refill_on_their_own_body() {
             h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": body})).unwrap();
             h.app.run("solid.cylinder", json!({"base": [10, 10, -1], "radius": 3, "height": 12, "body_name": "Drill"})).unwrap();
             h.app.run("solid.combine", json!({"target": body, "tools": ["Drill"], "operation": "cut"})).unwrap();
+            h.app.run("solid.chamfer", json!({"edges": [[20, 20, 5]], "distance": 4, "body": body})).unwrap();
         }
         h.app.run("component.activate", json!({"component": "root"})).unwrap();
         let part = occ(&h.app, "Part");
@@ -4291,6 +4298,11 @@ fn edit_face_features_in_a_moved_component_refill_on_their_own_body() {
         // Replace Face's target: a plane that Edit Feature shows again as it was.
         h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 12, "name": "Lid"})).unwrap();
         let id = h.app.run(command, params).unwrap()["feature"].as_u64().unwrap();
+        let volumes = |h: &crate::scenario::Harness| {
+            let world = h.app.session.world_state().unwrap();
+            world.bodies.iter().map(|b| (b.name.clone(), b.volume().unwrap())).collect::<Vec<_>>()
+        };
+        let before = volumes(&h);
         h.app.edit_feature(id);
         h.frames(1);
         let items: Vec<Sel> = h.app.dialog.as_ref().unwrap().inputs.first().unwrap().items.clone();
@@ -4303,7 +4315,92 @@ fn edit_face_features_in_a_moved_component_refill_on_their_own_body() {
         let feature = h.app.session.execute("timeline.inspect", &json!({"feature": id})).unwrap();
         assert!(feature["error"].is_null(), "{command}: {feature}");
         assert_eq!(feature["definition"]["body"], "Inner", "{command}: the feature stays on its body");
+        for ((name, was), (_, now)) in before.iter().zip(volumes(&h)) {
+            assert!((was - now).abs() < 1e-6, "{command}: {name} was {was} mm³ and is {now} mm³");
+        }
     }
+}
+
+/// Edit Feature on a Delete Face, and OK with nothing changed, leaves every body as it was after an
+/// earlier feature changed the face: split in two while a tool kept beside the body has a face of
+/// the saved name, no longer reaching up to the saved point, or on a piece cut off its body (#44854).
+#[test]
+fn edit_delete_face_keeps_a_face_that_was_split_or_moved() {
+    let block = json!({"length": 40, "width": 40, "height": 20, "body_name": "Block"});
+    let split = [
+        ("solid.box", block.clone()),
+        ("solid.box", json!({"corner": [10, 10, -5], "length": 20, "width": 20, "height": 30, "operation": "new", "body_name": "Tool"})),
+        ("solid.chamfer", json!({"edges": [[10, 10, 10]], "distance": 5, "body": "Tool"})),
+        ("solid.combine", json!({"target": "Block", "tools": ["Tool"], "operation": "cut", "keep_tools": true})),
+        ("solid.box", json!({"corner": [-5, -5, 8], "length": 8, "width": 8, "height": 4, "operation": "new", "body_name": "Slot", "name": "Slot"})),
+        ("solid.combine", json!({"target": "Block", "tools": ["Slot"], "operation": "cut"})),
+        ("face.delete", json!({"faces": [[12.5, 12.5, 16]], "body": "Block"})),
+    ];
+    let mut block = block;
+    block["name"] = json!("Base");
+    let lower = [
+        ("solid.box", block),
+        ("solid.chamfer", json!({"edges": [[0, 0, 10]], "distance": 5, "body": "Block"})),
+        ("face.delete", json!({"faces": [[2.5, 2.5, 16]], "body": "Block"})),
+    ];
+    let apart = [
+        ("solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Block"})),
+        ("solid.chamfer", json!({"edges": [[40, 40, 10]], "distance": 5, "body": "Block"})),
+        ("solid.box", json!({"corner": [18, -5, -5], "length": 4, "width": 25, "height": 30, "operation": "new", "body_name": "Saw", "name": "Saw"})),
+        ("solid.combine", json!({"target": "Block", "tools": ["Saw"], "operation": "cut"})),
+        ("face.delete", json!({"faces": [[37.5, 37.5, 10]], "body": "Block"})),
+    ];
+    // The slot grows across the pocket's chamfer; the box gets lower than the pick on its chamfer;
+    // the saw cuts the block in two.
+    let cases = [
+        (split.as_slice(), "Slot", json!({"length": 25, "width": 25}), "Block"),
+        (lower.as_slice(), "Base", json!({"height": 10}), "Block"),
+        (apart.as_slice(), "Saw", json!({"width": 60}), "Block (1)"),
+    ];
+    for (design, feature, change, on) in cases {
+        let mut h = crate::scenario::Harness::new();
+        let mut last = Value::Null;
+        for (command, params) in design {
+            last = h.app.run(command, params.clone()).unwrap();
+        }
+        let id = last["feature"].as_u64().unwrap();
+        h.app.run("timeline.edit", json!({"feature": feature, "set": change})).unwrap();
+        let volumes = |h: &crate::scenario::Harness| {
+            let world = h.app.session.world_state().unwrap();
+            world.bodies.iter().map(|b| (b.name.clone(), b.volume().unwrap())).collect::<Vec<_>>()
+        };
+        let before = volumes(&h);
+        h.app.edit_feature(id);
+        h.frames(1);
+        let items: Vec<Sel> = h.app.dialog.as_ref().unwrap().inputs.first().unwrap().items.clone();
+        assert!(matches!(items.as_slice(), [Sel::Face { body, .. }] if body == on), "{feature}: {items:?}");
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "{feature}: OK rebuilds the unchanged feature: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        let after = volumes(&h);
+        assert_eq!(before.len(), after.len(), "{feature}: {before:?} {after:?}");
+        for ((name, was), (_, now)) in before.iter().zip(after) {
+            assert!((was - now).abs() < 1e-6, "{feature}: {name} was {was} mm³ and is {now} mm³");
+        }
+    }
+}
+
+/// A Delete Face whose body is gone opens with no face picked, not with a face of that name on
+/// another body, which OK then deleted (#44854).
+#[test]
+fn edit_delete_face_without_its_body_picks_no_other_bodys_face() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Block", "name": "Base"})).unwrap();
+    let tool = json!({"corner": [10, 10, -5], "length": 20, "width": 20, "height": 30, "operation": "new", "body_name": "Tool"});
+    h.app.run("solid.box", tool).unwrap();
+    h.app.run("solid.chamfer", json!({"edges": [[10, 10, 10]], "distance": 5, "body": "Tool"})).unwrap();
+    h.app.run("solid.combine", json!({"target": "Block", "tools": ["Tool"], "operation": "cut", "keep_tools": true})).unwrap();
+    let id = h.app.run("face.delete", json!({"faces": [[12.5, 12.5, 16]], "body": "Block"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("timeline.suppress", json!({"feature": "Base"})).unwrap();
+    h.app.edit_feature(id);
+    h.frames(1);
+    let items = &h.app.dialog.as_ref().unwrap().inputs.first().unwrap().items;
+    assert!(items.is_empty(), "{items:?}");
 }
 
 /// Edit Feature of a circular pattern about an edge, in a moved or turned component, finds the
@@ -6364,6 +6461,8 @@ fn measure_still_takes_sketch_curve_picks() {
 #[test]
 fn lateral_offset_controls_do_not_change_assembly_constraint_rules() {
     let mut harness = crate::scenario::Harness::new();
+    // Tall enough for the whole form with a message under it: a row scrolled out of view has no handle.
+    harness.call("ui.resize", json!({"width": 1280, "height": 1100}));
     *harness.app = two_boxes();
     harness.app.home.open = false;
     harness

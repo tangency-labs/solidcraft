@@ -3913,6 +3913,24 @@ fn boundary_fill_finds_the_cells_and_fills_the_ticked_ones() {
     assert!(vols.len() == 3 && vols.iter().any(|v| (v - 2000.0).abs() < 1.0), "{vols:?}");
 }
 
+/// #45357: a tool has grown over the point that picked the filled cell. The edit window ticks the
+/// cell that is filled, not the one the point is in by now.
+#[test]
+fn boundary_fill_edit_ticks_the_cell_that_was_picked() {
+    let mut app = app_with(json!([
+        {"command": "parameters.add", "params": {"name": "W", "expression": "40 mm"}},
+        {"command": "solid.box", "params": {"length": "W", "width": 30, "height": 10, "body_name": "Block"}},
+        {"command": "solid.box", "params": {"length": 50, "width": 10, "height": 20, "corner": [10, 5, 5], "operation": "new", "body_name": "Post"}},
+        {"command": "solid.boundary_fill", "params": {"tools": ["Block", "Post"], "cells": [[50, 10, 7]], "operation": "new", "body_name": "Fill", "name": "F"}}
+    ]));
+    app.run("parameters.change", json!({"name": "W", "expression": "52 mm"})).unwrap();
+    let id = app.session.doc.find_feature("F").unwrap().id;
+    app.edit_feature(id);
+    let Some(Kind::BoundaryFill { cells, .. }) = app.dialog.as_ref().map(|d| &d.kind) else { panic!("open") };
+    let ticked: Vec<&str> = cells.iter().filter(|c| c.2).map(|c| c.1.as_str()).collect();
+    assert_eq!(ticked, ["Inside Post"], "{cells:?}");
+}
+
 /// The tools move apart under the open dialog (a script, an agent, a parameter): the cells are
 /// found again, so OK never fills a cell of the tools as they were.
 #[test]
@@ -6678,6 +6696,72 @@ fn split_body_a_face_pick_replaces_all_plane_tools_and_a_plane_replaces_the_face
     d.prepare_add_pick(&app.session, &plane("XZ"));
     d.pick(&app.session, plane("XZ"));
     assert_eq!(d.inputs[1].items, [plane("XY"), plane("XZ")]);
+}
+
+/// #6422: a plain pick of the body to split is one body, as before. The add key and a box pick
+/// several, which one OK splits with the same plane.
+#[test]
+fn split_body_takes_several_bodies_with_the_add_key_or_a_box() {
+    let mut app = app_with(json!([
+        {"command":"solid.box","params":{"length":20,"width":10,"height":10,"body_name":"Left"}},
+        {"command":"solid.box","params":{"corner":[30,0,0],"length":20,"width":10,"height":10,"body_name":"Right"}},
+        {"command":"construct.plane.offset","params":{"base":"XY","offset":4,"name":"Cut"}}
+    ]));
+    let body = |name: &str| Sel::Body { name: name.into() };
+    let (left, right) = (body("Left"), body("Right"));
+    let mut d = start(&mut app, vec![], "solid.split_body");
+    d.active = 0;
+    d.pick(&app.session, left.clone());
+    assert_eq!((d.inputs[0].items.as_slice(), d.active), (std::slice::from_ref(&left), 1), "one body, then the tool");
+    d.active = 0;
+    d.pick(&app.session, right.clone());
+    assert_eq!(d.inputs[0].items, std::slice::from_ref(&right), "a plain pick replaces it");
+    d.active = 0;
+    d.take_box(&app.session, vec![left.clone(), right.clone()], false);
+    assert_eq!(d.inputs[0].items, [left.clone(), right.clone()]);
+
+    let mut d = start(&mut app, vec![], "solid.split_body");
+    d.active = 0;
+    for pick in [&left, &right] {
+        d.prepare_add_pick(&app.session, pick);
+        d.pick(&app.session, pick.clone());
+    }
+    assert_eq!((d.inputs[0].items.as_slice(), d.active), ([left.clone(), right.clone()].as_slice(), 0));
+    d.active = 1;
+    d.pick(&app.session, right.clone());
+    assert!(d.inputs[1].items.is_empty(), "a body it splits is no tool");
+    d.pick(&app.session, Sel::Plane { name: "Cut".into(), feature: None });
+    let (_, p) = crate::dialogs::apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!((&p["body"], &p["more_bodies"]), (&json!("Left"), &json!(["Right"])), "{p}");
+    // Keep One Piece is about one body: the switch keeps the first, a box or the add key takes no
+    // more, and a list that got there some other way is refused.
+    let mut one = d.clone();
+    crate::dialogs::split_trim::set_trim(&mut one, true);
+    assert_eq!(one.inputs[0].items, std::slice::from_ref(&left));
+    one.active = 0;
+    one.prepare_add_pick(&app.session, &right);
+    one.pick(&app.session, right.clone());
+    assert_eq!(one.inputs[0].items, std::slice::from_ref(&right), "the add key replaces it");
+    one.active = 0;
+    one.take_box(&app.session, vec![left.clone(), right.clone()], false);
+    assert_eq!(one.inputs[0].items.len(), 1, "{:?}", one.inputs[0].items);
+    one.inputs[0].items = vec![left.clone(), right.clone()];
+    one.inputs[1].items = vec![Sel::Plane { name: "Cut".into(), feature: None }];
+    let refused = crate::dialogs::apply_commands(&app, &one).unwrap_err();
+    assert_eq!(refused, crate::tr!("ui.split_body.trim.one_body"));
+    crate::dialogs::run_dialog(&mut app, &d).unwrap();
+    assert_eq!(app.session.model.state().bodies.len(), 4);
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(app.session.model.state().bodies.len(), 2);
+
+    // A saved split is one body's: the add key picks another body in its place.
+    let split = app.session.execute("solid.split_body", &json!({"body":"Left","plane":"Cut"})).unwrap();
+    app.edit_feature(split["feature"].as_u64().unwrap());
+    let mut d = app.dialog.take().unwrap();
+    d.active = 0;
+    d.prepare_add_pick(&app.session, &right);
+    d.pick(&app.session, right.clone());
+    assert_eq!(d.inputs[0].items, [right]);
 }
 
 #[test]
@@ -11072,6 +11156,100 @@ fn three_point_plane_dialog_takes_points_on_a_mesh_body() {
         h.app.run(&cmd, params).unwrap();
     }
     assert_eq!(solidcraft_engine::view::construction_planes(&h.app.session).len(), 1);
+}
+
+/// A mesh corner on no outline is found by whether it is in view itself, not by the face under the
+/// pointer: on a steep sheet the pointer beside it meets the sheet far in front of it, and an inactive
+/// part drawn over the mesh lets the pick through. A corner that an active part covers is not taken, also
+/// with the pointer on the mesh beside that part.
+#[test]
+fn a_mesh_corner_in_view_is_snapped_to_whatever_lies_beside_it() {
+    let sheet = |h: &mut crate::scenario::Harness, slope: f64| {
+        let path = h.dir.join("sheet.stl");
+        let at = |x: f64, y: f64| [x, y, slope * x];
+        let (rim, middle) = ([at(0., 0.), at(40., 0.), at(40., 30.), at(0., 30.)], at(20., 15.));
+        let mut stl = String::from("solid sheet\n");
+        for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 0)] {
+            stl += "facet normal 0 0 1\nouter loop\n";
+            for [x, y, z] in [rim[a], rim[b], middle] {
+                stl += &format!("vertex {x} {y} {z}\n");
+            }
+            stl += "endloop\nendfacet\n";
+        }
+        std::fs::write(&path, stl + "endsolid sheet\n").unwrap();
+        h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
+        Vec3::from(middle)
+    };
+    // Where Point at Vertex goes for a click `by` pixels from `corner` towards +X, seen from above.
+    let picked = |h: &mut crate::scenario::Harness, corner: Vec3, by: f32| {
+        h.app.cam = h.app.cam.looking_from(Vec3::Z);
+        h.app.cam.fov = 0.0;
+        h.app.fit_view();
+        // A small window, so a few pixels are some millimetres.
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(250.0, 200.0));
+        let proj = crate::viewport::projection(&h.app, rect);
+        h.app.start("construct.point.vertex");
+        let d = h.app.dialog.as_ref().unwrap();
+        let (at, along) = (proj.to_screen(corner).unwrap(), proj.to_screen(corner + Vec3::X).unwrap());
+        let hits = crate::viewport::pick(&h.app, &proj, at + (along - at).normalized() * by);
+        hits.iter()
+            .find_map(|hit| d.candidate(&h.app.session, hit))
+            .and_then(|sel| if let Sel::Vertex { point, .. } = sel { Some(point) } else { None })
+    };
+    let near = |p: Option<Vec3>, corner: Vec3| p.is_some_and(|p| p.dist(corner) < 1e-6);
+    let mut wrong = Vec::new();
+
+    let mut h = crate::scenario::Harness::new();
+    let middle = sheet(&mut h, -4.);
+    for by in [-6., 6.] {
+        let p = picked(&mut h, middle, by);
+        if !near(p, middle) {
+            wrong.push(format!("steep, {by}: {p:?}"));
+        }
+    }
+
+    let mut h = crate::scenario::Harness::new();
+    let middle = sheet(&mut h, 0.);
+    let made = h.app.run("component.create", json!({"name": "Plate", "grounded": false})).unwrap();
+    // Over the corner, with its side 0.2 mm past it.
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 2, "corner": [10.2, 10, 5]})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let p = picked(&mut h, middle, 5.);
+    if near(p, middle) {
+        wrong.push("taken under an active part".into());
+    }
+    h.app.run("occurrence.enable", json!({"paths": [[made["occurrence"]]], "enabled": false})).unwrap();
+    for by in [-4., 4.] {
+        let p = picked(&mut h, middle, by);
+        if !near(p, middle) {
+            wrong.push(format!("under an inactive part, {by}: {p:?}"));
+        }
+    }
+    // Cut through the inactive part, with the pointer beside it: its cut hides the corner no more than
+    // its faces do.
+    h.app.run("inspect.section", json!({"plane": "XY", "at": 6})).unwrap();
+    let p = picked(&mut h, middle, 4.);
+    if !near(p, middle) {
+        wrong.push(format!("under the cut of an inactive part: {p:?}"));
+    }
+
+    // A part drawn as its edges alone, among shaded ones, has no face to hide the corner.
+    let mut h = crate::scenario::Harness::new();
+    let middle = sheet(&mut h, 0.);
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 2, "corner": [10.2, 10, 5]})).unwrap();
+    let plate = h.app.session.model.state().bodies.last().unwrap().name.clone();
+    if near(picked(&mut h, middle, 5.), middle) {
+        wrong.push("taken under a shaded body".into());
+    }
+    h.app.ui.use_body_styles = true;
+    h.app.session.doc_mut().body_visual_styles.insert(plate, solidcraft_engine::doc::BodyVisualStyle::Wireframe);
+    for by in [-4., 4.] {
+        let p = picked(&mut h, middle, by);
+        if !near(p, middle) {
+            wrong.push(format!("under a wireframe body, {by}: {p:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// The point inputs of Point At Vertex, Axis Through Two Points and Plane Through Three Points snap

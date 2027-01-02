@@ -256,7 +256,7 @@ pub(crate) fn start_new_views(d: &mut solidcraft_doc::drawing::Drawing, views: &
     for &id in views {
         let Some(view) = d.view(id) else { continue };
         let readable = view.breaks.is_none()
-            && crate::drawing_view::no_model_edges(view).is_none()
+            && crate::drawing_view::no_model_edges(d, id).is_none()
             && d.resolve_view(id).is_ok()
             && crate::drawing_view::unsupported_centre_view(d, id).is_none();
         let Some(marks) = d.auto_marks_for_new(id).filter(|_| readable) else { continue };

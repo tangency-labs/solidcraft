@@ -31,6 +31,7 @@ pub(crate) fn records_of(
     shown: bool,
     externals: Option<&crate::creo::Externals>,
 ) -> Result<Read, ExchangeError> {
+    decode::name_freecad_bodies(&mut ir);
     decode::hide_unshown(&mut ir);
     decode::fold_freecad_bodies(&mut ir);
     crate::freecad_storeys::hide_storey_copies(&mut ir);

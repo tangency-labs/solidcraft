@@ -9,6 +9,7 @@
 #   DIST                    output directory for release artifacts (default: $ROOT/dist/release)
 #   SOLIDCRAFT_BUILD_DATE   UTC build date, YYYY-MM-DD
 #   CARGO_TARGET_DIR        cargo's target dir (default: $ROOT/target)
+#   CARGO_BUILD_RUSTFLAGS   the released programs' compiler flags
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export ROOT
@@ -35,6 +36,9 @@ export DIST
 
 export SOLIDCRAFT_BUILD_DATE="${SOLIDCRAFT_BUILD_DATE:-$(date -u +%Y-%m-%d)}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+# The released programs are built without one optimisation step. Cargo's build.rustflags is the weakest place for a
+# flag: a target's own flags replace it (packaging/windows/package.ps1 sets them for Windows, with this one too).
+export CARGO_BUILD_RUSTFLAGS="${CARGO_BUILD_RUSTFLAGS:+$CARGO_BUILD_RUSTFLAGS }-C no-vectorize-slp"
 # The reverse-DNS id: Flatpak app id, desktop, metainfo and MIME file names, icon name and the
 # window's Wayland app_id / X11 class. Earlier releases used ai.storyteller.solidcraft (0.8 until
 # the move to Tangency Labs); the Flatpak repository rebases it to this one (packaging/flatpak-site.sh, docs/compatibility.md).

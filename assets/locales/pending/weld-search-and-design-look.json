@@ -1,9 +1,0 @@
-{
-  "en": {
-    "ui.weld.look_all": "All welds of this design",
-    "ui.weld.look_all_reset": "Back to default",
-    "ui.weld.look_all_use": "Use this look",
-    "ui.weld.none_to_convert": "The selected welds have no bead left to convert",
-    "ui.weld.select_first": "Select a weld first, in the view or in the Welds folder"
-  }
-}

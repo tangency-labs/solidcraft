@@ -2688,7 +2688,8 @@ impl<O: ClassObject> CurveClassification<O> {
             let Some(target) = edge_curve(geometry, edge)? else {
                 continue;
             };
-            let Some(unclassified) = self.ends_on_edge(k, geometry, (edge, target), index, &ivl)?
+            let Some((unclassified, short_at_same_vertex)) =
+                self.ends_on_edge(k, geometry, (edge, target), index, &ivl)?
             else {
                 continue;
             };
@@ -2707,6 +2708,11 @@ impl<O: ClassObject> CurveClassification<O> {
             let on_edge = if straight {
                 let edge_ivl = edge_interval(geometry, edge)?;
                 straight_run_on_line(k, curve, &ivl.interval, target, &edge_ivl, xsect_tol_3d)?
+            } else if short_at_same_vertex {
+                // `ends_on_edge` already certified `piece_within_band` over the full piece
+                // for this short tangent stub leaving a vertex along an incident edge.
+                k.work_counters.add_curved_edge_run();
+                true
             } else if between_distinct_vertices {
                 // Both ends already match this boundary edge's two distinct vertices, so
                 // prove directly against the edge's full interval even when the edge is
@@ -2971,14 +2977,18 @@ impl<O: ClassObject> CurveClassification<O> {
 
     /// Whether both ends of interval `ivl` (at `index`) lie on `edge` (see
     /// [`Self::classify_edge_interval`]), and for each of them, start and end, that was
-    /// unclassified and lies on it its parameter on `edge`. `None` when an end is elsewhere,
-    /// when neither end is classified, when an unclassified end is within the intersection
-    /// tolerance of a vertex of `edge` (it would be on that vertex, not inside the edge), when
-    /// an unclassified curve end only stopped because it exited the classifying face's own UV
-    /// domain strictly past `edge` ([`Self::end_exits_face_domain`]), or when with an
-    /// unclassified end the curve is not tangent to `edge` at both ends of the interval
-    /// ([`tangent_to_edge_at_ends`]) or not proved within that tolerance of `edge` as a whole
-    /// ([`piece_within_band`]). `edge_crv` is the curve of `edge`.
+    /// unclassified and lies on it its parameter on `edge`, together with whether the
+    /// unclassified end lay within the intersection tolerance of the same vertex that
+    /// classified the opposite end of `ivl` (a short tangent stub at a free curve end whose
+    /// drop lands strictly inside an open `edge`, tangency-labs/solidcraft#45200). `None`
+    /// when an end is elsewhere, when neither end is classified, when an unclassified end is
+    /// within the intersection tolerance of any other vertex of `edge` (it would be on that
+    /// vertex, not inside the edge), when an unclassified curve end only stopped because it
+    /// exited the classifying face's own UV domain strictly past `edge`
+    /// ([`Self::end_exits_face_domain`]), or when with an unclassified end the curve is not
+    /// tangent to `edge` at both ends of the interval ([`tangent_to_edge_at_ends`]) or not
+    /// proved within that tolerance of `edge` as a whole ([`piece_within_band`]). `edge_crv`
+    /// is the curve of `edge`.
     fn ends_on_edge(
         &self,
         k: &Kernel,
@@ -2986,7 +2996,7 @@ impl<O: ClassObject> CurveClassification<O> {
         (edge, edge_crv): (O, &Curve),
         index: usize,
         ivl: &CurveInterval<O>,
-    ) -> Result<Option<[Option<f64>; 2]>> {
+    ) -> Result<Option<([Option<f64>; 2], bool)>> {
         let (eb, e) = edge_of(geometry, edge, "SmEdge::GetStartVertex")?;
         let vertex_handle = |v: Option<VertexId>| {
             v.and_then(|v| geometry.topology_handle_in(eb, EntityRef::Vertex(v)))
@@ -2996,6 +3006,20 @@ impl<O: ClassObject> CurveClassification<O> {
             topo_edge::end_vertex(eb, e)?,
         );
         let (start_vertex, end_vertex) = (vertex_handle(start_v), vertex_handle(end_v));
+        let classified_edge_vertex = |pc: &PointClassification<O>| -> Option<VertexId> {
+            (pc.point_class() == PointClassType::Vertex)
+                .then(|| pc.object())
+                .flatten()
+                .and_then(|o| {
+                    if Some(o) == start_vertex {
+                        start_v
+                    } else if Some(o) == end_vertex {
+                        end_v
+                    } else {
+                        None
+                    }
+                })
+        };
         let xsect_tol_3d = xsect_tol_3d_from_zones(
             k,
             src_zone_tol_3d_of(k, Some(self)),
@@ -3003,11 +3027,12 @@ impl<O: ClassObject> CurveClassification<O> {
         );
         let curve = cc_curve(self, geometry, OP_EDGE_INTERVAL)?;
         let mut unclassified = [None; 2];
+        let mut short_at_same_vertex = false;
         let ends = [
-            (&ivl.start, ivl.interval.min()),
-            (&ivl.end, ivl.interval.max()),
+            (&ivl.start, ivl.interval.min(), &ivl.end),
+            (&ivl.end, ivl.interval.max(), &ivl.start),
         ];
-        for ((end, t), flag) in ends.into_iter().zip(unclassified.iter_mut()) {
+        for ((end, t, opposite), flag) in ends.into_iter().zip(unclassified.iter_mut()) {
             let on_edge = (end.point_class() == PointClassType::Edge && end.object() == Some(edge))
                 || (end.point_class() == PointClassType::Vertex
                     && end.object().is_some()
@@ -3015,7 +3040,9 @@ impl<O: ClassObject> CurveClassification<O> {
             if on_edge {
                 continue;
             }
-            // (not upstream) an unclassified end on the edge, clear of its vertices
+            // (not upstream) an unclassified end on the edge, clear of its vertices — or, at
+            // a free end of a short tangent stub leaving one vertex of an open edge, strictly
+            // inside that edge past the same vertex (tangency-labs/solidcraft#45200).
             if end.point_class() != PointClassType::Unknown {
                 return Ok(None);
             }
@@ -3027,17 +3054,30 @@ impl<O: ClassObject> CurveClassification<O> {
             if d.is_nan() || d >= xsect_tol_3d {
                 return Ok(None);
             }
+            // The stub is the whole curve. The first or last piece of a longer one is part of a
+            // cut that runs on across the face, and stays one: rounds that cross close to a
+            // chamfer's edge leave their vertex along the edge like that.
+            let whole_curve = self.size() == 1;
+            let opposite_v = classified_edge_vertex(opposite);
             for v in [start_v, end_v].into_iter().flatten() {
                 let gap = topo_vertex::point(eb, v)?.distance(p);
-                if gap.is_nan() || gap <= xsect_tol_3d {
+                if gap.is_nan() {
                     return Ok(None);
+                }
+                if gap <= xsect_tol_3d {
+                    let same_vertex_stub =
+                        start_v != end_v && whole_curve && opposite_v == Some(v) && d < gap;
+                    if !same_vertex_stub {
+                        return Ok(None);
+                    }
+                    short_at_same_vertex = true;
                 }
             }
             *flag = Some(param);
         }
         let (t0, t1) = (ivl.interval.min(), ivl.interval.max());
         let (params, uncl_end) = match unclassified {
-            [None, None] => return Ok(Some(unclassified)),
+            [None, None] => return Ok(Some((unclassified, false))),
             [Some(_), Some(_)] => return Ok(None),
             // the classified end's parameter on the edge, for the proof over the interval
             [Some(s0), None] => {
@@ -3057,6 +3097,9 @@ impl<O: ClassObject> CurveClassification<O> {
                 ([s0, s1], (t1, s1, true))
             }
         };
+        if short_at_same_vertex && !(params[0] < params[1] || params[1] < params[0]) {
+            return Ok(None);
+        }
         let (t_uncl, s_uncl, at_max) = uncl_end;
         if self.end_exits_face_domain(
             k,
@@ -3073,7 +3116,7 @@ impl<O: ClassObject> CurveClassification<O> {
             return Ok(None);
         }
         let proved = piece_within_band(k, curve, &ivl.interval, edge_crv, params, xsect_tol_3d)?;
-        Ok(proved.then_some(unclassified))
+        Ok(proved.then_some((unclassified, short_at_same_vertex)))
     }
 
     /// Not upstream (#22137): whether the unclassified end `t_uncl` (`at_max` true at the upper
@@ -4804,7 +4847,7 @@ fn circle_arcs_within(
 /// # Errors
 ///
 /// Those of the evaluations and of the drops.
-fn run_along_gap_bound(
+pub(crate) fn run_along_gap_bound(
     k: &Kernel,
     curve: &Curve,
     interval: &Extent1d,
@@ -6873,6 +6916,97 @@ mod tests {
             assert_eq!(ivl.mid.point_class(), PointClassType::Unknown, "{from:?}");
             assert_eq!(ivl.start.point_class(), PointClassType::Unknown, "{from:?}");
         }
+    }
+
+    #[test]
+    fn a_short_tangent_stub_at_a_vertex_is_classified_on_the_edge() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        // SolidCraft #45200: a 5e-6 tangent curved stub leaving vertex (1, 0, 1) along the
+        // top edge (band 1e-5), 1e-11 off it at its free unclassified start. Because it is
+        // shorter than the band, range-collapse drops its curve/edge range, and the stub
+        // would fall through to face classification as a dangling interior slit if left
+        // unclassified.
+        let len = 5e-6;
+        let pw = vec![
+            CPoint::new(1.0 - len, 1e-11, 1.0, NOW),
+            CPoint::new(1.0 - 2.0 * len / 3.0, 1e-11, 1.0, NOW),
+            CPoint::new(1.0 - len / 3.0, 0.0, 1.0, NOW),
+            CPoint::new(1.0, 0.0, 1.0, NOW),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let bezier =
+            BSplineCurve::from_nurb(NurbCurve::new(pw, 3, knots).expect("curve"), 3, false);
+        let (k, geo, mut cc, edge) = along_top_edge_by(Curve::from(bezier));
+        cc.classify_edge_interval(&k, &geo, 0).expect("classify");
+        let ivl = cc.at(0).expect("interval");
+        assert_eq!(ivl.mid.point_class(), PointClassType::Edge);
+        assert_eq!(ivl.mid.object(), Some(edge));
+        assert_eq!(ivl.start.point_class(), PointClassType::Edge);
+        assert_eq!(ivl.start.object(), Some(edge));
+        assert_eq!(ivl.end.point_class(), PointClassType::Vertex);
+        assert_eq!(k.work_counters.curved_edge_runs(), 1);
+        let on_edge = edge_curve(&geo, edge)
+            .expect("edge")
+            .expect("curve")
+            .evaluate_point(&k, ivl.start.t_param())
+            .expect("point");
+        assert!(
+            on_edge.distance(Point3::new(1.0 - len, 0.0, 1.0)) < 1e-12,
+            "{on_edge:?}"
+        );
+    }
+
+    #[test]
+    fn a_short_stub_not_tangent_or_past_the_vertex_is_left_alone() {
+        // 5e-6 long (< band 1e-5) from vertex (1, 0, 1): leaving at 45 degrees is not
+        // tangent, and extending past (1, 0, 1) to x = 1 + 5e-6 clamps onto the vertex
+        // rather than projecting inside the edge.
+        for from in [
+            Point3::new(1.0 - 5e-6, 5e-6, 1.0),
+            Point3::new(1.0 + 5e-6, 0.0, 1.0),
+        ] {
+            let (k, geo, mut cc, _) = along_top_edge(from);
+            cc.classify_edge_interval(&k, &geo, 0).expect("classify");
+            let ivl = cc.at(0).expect("interval");
+            assert_eq!(ivl.mid.point_class(), PointClassType::Unknown, "{from:?}");
+            assert_eq!(ivl.start.point_class(), PointClassType::Unknown, "{from:?}");
+            assert_eq!(k.work_counters.curved_edge_runs(), 0, "{from:?}");
+        }
+    }
+
+    #[test]
+    fn a_short_tangent_piece_of_a_longer_curve_is_left_alone() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        // Same 5e-6 tangent piece leaving vertex (1, 0, 1), but split into two intervals so
+        // it is an end piece of a longer curve (`size() > 1`) rather than the whole curve.
+        // Putting that end piece on the edge would leave the continuing cut open.
+        let len = 5e-6;
+        let pw = vec![
+            CPoint::new(1.0 - len, 1e-11, 1.0, NOW),
+            CPoint::new(1.0 - 2.0 * len / 3.0, 1e-11, 1.0, NOW),
+            CPoint::new(1.0 - len / 3.0, 0.0, 1.0, NOW),
+            CPoint::new(1.0, 0.0, 1.0, NOW),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let bezier =
+            BSplineCurve::from_nurb(NurbCurve::new(pw, 3, knots).expect("curve"), 3, false);
+        let (k, geo, mut cc, _) = along_top_edge_by(Curve::from(bezier));
+        let end_pt = cc.at(0).expect("interval").end;
+        cc.set_size(&k, 2).expect("size");
+        cc.at_mut(0).expect("i0").interval = Extent1d::from_min_max(0.0, 0.5);
+        let i1 = cc.at_mut(1).expect("i1");
+        i1.interval = Extent1d::from_min_max(0.5, 1.0);
+        i1.end = end_pt;
+        assert_eq!(cc.size(), 2);
+        cc.classify_edge_interval(&k, &geo, 1).expect("classify");
+        let ivl = cc.at(1).expect("interval");
+        assert_eq!(ivl.mid.point_class(), PointClassType::Unknown);
+        assert_eq!(ivl.start.point_class(), PointClassType::Unknown);
+        assert_eq!(k.work_counters.curved_edge_runs(), 0);
     }
 
     /// The cubic Bézier from (0.5, y0, 1) to the corner (1, 0, 1) whose control points lie at

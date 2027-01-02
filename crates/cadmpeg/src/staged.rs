@@ -30,6 +30,7 @@ pub fn restate_as_step(name: &str, bytes: &[u8], max_bytes: u64) -> Result<(Stri
 
 fn restate(name: &str, bytes: &[u8], max_bytes: u64, format: &str, decoded: DecodeResult) -> Result<(String, Vec<String>), String> {
     let (mut ir, report, fidelity) = decoded.into_parts();
+    crate::decode::name_freecad_bodies(&mut ir);
     crate::decode::hide_unshown(&mut ir);
     crate::decode::fold_freecad_bodies(&mut ir);
     crate::freecad_storeys::hide_storey_copies(&mut ir);

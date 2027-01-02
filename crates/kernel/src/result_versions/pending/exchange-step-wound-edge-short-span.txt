@@ -1,1 +1,0 @@
-exchange: a STEP thread or coil whose edges end in a much shorter arc keeps the tolerance of its file on those edges: the line that places such an edge on its face follows the edge where its speed steps, instead of leaving it by up to 0.008 mm, and it is read in the time it takes without that arc (#41474)

@@ -15,6 +15,7 @@ use solidcraft_sketch::{
     intersections_within, touches_by_corner,
 };
 
+use super::optional_flag;
 use super::sketch::{add_c, coincident_points, dof_now, edit, ids_of, line_or_axis_ref, mark_construction, measured_now, solve_current, unsolved};
 use super::sketch_cut_notes as cut_notes;
 use super::sketch_store;
@@ -1051,13 +1052,14 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
             warnings = on_lines.follow(doc, whole.as_ref(), sk, &cuts);
         }
         follow_cut(doc, watch, sk);
-        if model_edit {
-            doc.prune_model_params();
-        }
         Ok(out.released(released))
     })?;
     if let Some(sketch) = sketch {
         super::sketch_project::follow_split_links(s, sketch, &cuts)?;
+    }
+    if model_edit {
+        // The edit has stored the sketch: only now are the parameters of its lost dimensions unused.
+        s.doc_mut().prune_model_params_without_users();
     }
     let follows = match &out {
         TrimOutcome::Trimmed { trimmed, .. } => source_of(s, p, cmd, trimmed),
@@ -1880,15 +1882,15 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
         }
         follow_cut(doc, watch, sk);
         followed = cuts;
-        if model_edit {
-            #[cfg(test)]
-            trim_path_counts::prune();
-            doc.prune_model_params();
-        }
         Ok(trims)
     })?;
     if let Some(sketch) = sketch {
         super::sketch_project::follow_split_links(s, sketch, &followed)?;
+    }
+    if model_edit {
+        #[cfg(test)]
+        trim_path_counts::prune();
+        s.doc_mut().prune_model_params_without_users();
     }
     let released_patterns = released_patterns(s, p, cmd, &patterns)?;
     Ok(TrimPathResult {
@@ -2128,9 +2130,6 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                 cuts.push((cut, pieces));
             }
             follow_cut(doc, watch, sk);
-            if model_edit {
-                doc.prune_model_params();
-            }
             return Ok(r["curves"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default());
         }
         // Its new ends would follow the source curves as trim's and extend's would: a broken
@@ -2267,6 +2266,9 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     if let Some(sketch) = sketch {
         super::sketch_project::follow_split_links(s, sketch, &cuts)?;
+    }
+    if model_edit {
+        s.doc_mut().prune_model_params_without_users();
     }
     let follows = out.iter().find_map(|id| source_of(s, p, cmd, id));
     let released_patterns = released_patterns(s, p, cmd, &patterns)?;
@@ -7191,7 +7193,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let expression = if value > 0.0 { expression } else { format!("-({})", solidcraft_doc::expr::without_formula_marker(&expression)) };
     let d0 = if bool_(p, "flip").unwrap_or(false) { -value } else { value };
     let side = p.get("side").and_then(vec2);
-    let use_chain = bool_(p, "chain").unwrap_or(true);
+    let use_chain = optional_flag(p, "chain", true, cmd)?;
     // Both sides at once: `symmetric` is
     // one distance applied each way, `distance2` is an independent distance the other way.
     let symmetric = match str_(p, "direction").map(str::to_ascii_lowercase).as_deref() {
@@ -8409,7 +8411,7 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
         None => 0.0,
         Some(v) => v.as_f64().filter(|z| z.is_finite() && z.abs() <= 1e6).ok_or_else(|| bad(cmd, "`z` must be a distance in mm"))?,
     };
-    let rotate_constraints = bool_(p, "rotate_constraints").unwrap_or(true);
+    let rotate_constraints = optional_flag(p, "rotate_constraints", true, cmd)?;
     let state = if s.sheet_sketching() {
         None
     } else {

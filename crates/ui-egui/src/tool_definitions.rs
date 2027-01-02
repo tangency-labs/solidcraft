@@ -222,6 +222,7 @@ pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Remove
         | Kind::ChatContext
         | Kind::PluginPick { .. }
+        | Kind::InertiaAbout
         | Kind::Construct { t: None, distance: None, .. } => Vec::new(),
         // Each controller listed here supplies its fields through its family module.
         // Classify new dialog kinds explicitly so they cannot inherit an empty form.
@@ -287,6 +288,7 @@ pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::RotateMember { .. }
         | Kind::FrameTrim { .. }
         | Kind::Gusset { .. }
+        | Kind::JointPlate(_)
         | Kind::FramePlate { .. }
         | Kind::CapturePosition { .. }
         | Kind::Appearance { .. }
@@ -294,6 +296,7 @@ pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Package(_)
         | Kind::Part { .. }
         | Kind::PartSize { .. }
+        | Kind::CheckBody { .. }
         | Kind::Pulley { .. }
         | Kind::Tspline { .. }
         | Kind::TsplineEdit { .. }
