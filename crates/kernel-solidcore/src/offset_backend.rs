@@ -30,6 +30,17 @@ fn failed(op: &str, what: &str, e: impl crate::Cause) -> KernelError {
     crate::smlib_error(format!("SMLib {op}: {what}"), e)
 }
 
+/// Refusal for `offset faces`: an outward move whose neighbouring face cannot follow must not
+/// report that the face moved inward too far, while keeping the RFC 0016 translated error code.
+fn refused_offset_faces(distance: f64, e: SmError) -> KernelError {
+    if distance > 0.0 && matches!(e, SmError::NoRoom) {
+        return crate::failure::translated(e, |_| {
+            KernelError::Invalid("offset faces: the face cannot move outward that far because a neighbouring face cannot follow; try a smaller distance".into())
+        });
+    }
+    refused("offset faces", None, e)
+}
+
 /// The error for SMLib's refusal of `op`, in the words of the operation; `wall` is its wall's
 /// thickness, where it has one.
 pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
@@ -1093,7 +1104,7 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
     };
     let run = tagged.offset_faces_by_index(&picked.smlib, distance);
     let past = run.as_ref().is_err_and(went_past);
-    let (r, extended) = match run.map_err(|e| refused(NAME, None, e)) {
+    let (r, extended) = match run.map_err(|e| refused_offset_faces(distance, e)) {
         Ok(r) => r,
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
         // (an open surface body sweeps no space to take from it or add to it)
@@ -1112,6 +1123,13 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
                 && crate::swept_face::corners_stay_on_faces(&healed, face, distance, &moved)?
             {
                 return Ok((record::after(moved, &healed, &record::counts(&[b])), picked.input));
+            }
+            if moved.is_none()
+                && distance > 0.0
+                && let &[face] = picked.input.as_slice()
+                && let Some(stretched) = crate::swept_face::split_merged_round_and_pull(b, face, distance)?
+            {
+                return Ok((stretched, picked.input));
             }
             let moved = moved.ok_or(e)?;
             one_meant(&moved)?;
