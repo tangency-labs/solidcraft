@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.sketch_link_source.sketch_curves": "Sketch curves {curves}"
+  },
+  "ar": {
+    "ui.sketch_link_source.sketch_curves": "منحنيات الرسم {curves}"
+  },
+  "de": {
+    "ui.sketch_link_source.sketch_curves": "Skizzenkurven {curves}"
+  },
+  "he": {
+    "ui.sketch_link_source.sketch_curves": "עקומות סקיצה {curves}"
+  },
+  "ja": {
+    "ui.sketch_link_source.sketch_curves": "スケッチ曲線 {curves}"
+  },
+  "ko": {
+    "ui.sketch_link_source.sketch_curves": "스케치 곡선 {curves}"
+  },
+  "vi": {
+    "ui.sketch_link_source.sketch_curves": "Các đường cong phác thảo {curves}"
+  },
+  "zh": {
+    "ui.sketch_link_source.sketch_curves": "草图曲线 {curves}"
+  }
+}

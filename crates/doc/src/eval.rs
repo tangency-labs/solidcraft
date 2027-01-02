@@ -10097,7 +10097,7 @@ impl PlacementReads {
                     self.all = true;
                 }
             }
-            L::SketchCurve { sketch, .. } | L::SketchPoint { sketch, .. } => {
+            L::SketchCurve { sketch, .. } | L::SketchCurves { sketch, .. } | L::SketchPoint { sketch, .. } => {
                 if pinned_sketches.contains(sketch) {
                     if doc.sketch(*sketch).is_ok_and(|sk| sk.wires.iter().any(|w| w.space == solidcraft_sketch::WireSpace::World)) {
                         self.components.insert(0);
@@ -10779,7 +10779,7 @@ fn link_reads(st: &ModelState, source: &solidcraft_sketch::LinkSource, read: &mu
         | L::Iso { body: b, .. }
         | L::Helix { body: b, .. }
         | L::Spun { body: b, .. } => body(b, read),
-        L::SketchCurve { sketch, .. } | L::SketchPoint { sketch, .. } => {
+        L::SketchCurve { sketch, .. } | L::SketchCurves { sketch, .. } | L::SketchPoint { sketch, .. } => {
             read.sketches.push(*sketch);
             Some(())
         }

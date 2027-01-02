@@ -742,6 +742,7 @@ fn check_link_copied(
     checked_link(source, depth)?;
     let features_copied = match source {
         L::SketchCurve { sketch: id, .. }
+        | L::SketchCurves { sketch: id, .. }
         | L::SketchPoint { sketch: id, .. }
         | L::OnSurface { sketch: id, .. }
         | L::ConstructionPoint { feature: id }
@@ -789,7 +790,7 @@ pub(crate) fn remap_link(source: &mut solidcraft_sketch::LinkSource, ids: &BTree
         | LinkSource::Iso { body, .. }
         | LinkSource::Helix { body, .. }
         | LinkSource::Spun { body, .. } => mapped_name(body, bodies),
-        LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchPoint { sketch, .. } => {
+        LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchCurves { sketch, .. } | LinkSource::SketchPoint { sketch, .. } => {
             if let Some(new) = ids.get(sketch) {
                 *sketch = *new;
             }
@@ -1744,6 +1745,27 @@ mod clone_tests {
             feature.remap_clone(&ids, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), None).unwrap();
             assert_eq!(serde_json::to_string(&feature).unwrap(), before.replace("\"feature\":5", "\"feature\":6"));
         }
+    }
+
+    /// An intersection curve of two views reads the copies of both sketches. With one of them not
+    /// copied it is refused, and left as it was.
+    #[test]
+    fn a_link_to_curves_of_two_sketches_is_copied_only_with_both_sketches() {
+        use solidcraft_sketch::{Link, LinkKind, LinkSource};
+
+        let views = |top, side| {
+            let a = Box::new(LinkSource::SketchCurves { sketch: top, curves: vec!["l1".into(), "a2".into()] });
+            let b = Box::new(LinkSource::SketchCurve { sketch: side, curve: "l1".into() });
+            Link::new("j1".into(), LinkKind::Include, LinkSource::Intersection { a, b })
+        };
+        let copied = |ids: &[(u64, u64)]| {
+            let mut link = views(5, 6);
+            let result = remap_link_clone(&mut link, &ids.iter().copied().collect(), &BTreeMap::new(), &BTreeMap::new());
+            (result.is_ok(), link.source)
+        };
+        assert_eq!(copied(&[(5, 6), (6, 9)]), (true, views(6, 9).source));
+        assert_eq!(copied(&[(6, 9)]), (false, views(5, 6).source), "the sketch of the listed curves was not copied");
+        assert_eq!(copied(&[(5, 6)]), (false, views(5, 6).source), "the sketch of the single curve was not copied");
     }
 
     #[test]
