@@ -1021,7 +1021,7 @@ struct Scope {
     /// Its features and its subcomponents', and the features outside that built its bodies, with the
     /// sketches drawn on those bodies: they all leave this design.
     inside: BTreeSet<u64>,
-    /// The other sketches outside that those features use, and the Import features of the linked
+    /// The other sketches outside that all of those features use, and the Import features of the linked
     /// parts that go along ([`Scope::along`]): copied to the new design, kept here.
     carried: BTreeSet<u64>,
     /// The features outside that built its bodies.
@@ -1351,7 +1351,8 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
     let pulled = if built_outside.is_empty() { BTreeSet::new() } else { history_from_outside(s, &inside, built_outside, &owned, &name, cmd)? };
     inside.extend(pulled.iter().copied());
     let mut carried = BTreeSet::new();
-    let mut todo: Vec<u64> = pulled.iter().flat_map(|id| source.feature(*id).map(|f| f.kind.input_sketches()).unwrap_or_default()).collect();
+    // Its own features can use a sketch drawn outside too, as one from before the component was made (#46663)
+    let mut todo: Vec<u64> = source.features.iter().filter(|f| inside.contains(&f.id)).flat_map(|f| f.kind.input_sketches()).collect();
     while let Some(id) = todo.pop() {
         if !inside.contains(&id) && carried.insert(id) {
             todo.extend(source.feature(id).map(|f| f.kind.input_sketches()).unwrap_or_default());
@@ -6318,6 +6319,39 @@ mod tests {
         run(&mut part, "doc.open", json!({"path": file}));
         assert!(part.model.results.iter().all(|r| r.error.is_none()));
         assert_eq!(volumes(&part).keys().collect::<Vec<_>>(), ["Block", "Own"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #46663: a sketch drawn before the component was made, used by a feature inside it, goes into the
+    /// new design and stays here too, where another feature uses it. A moved component keeps its place.
+    #[test]
+    fn a_sketch_drawn_outside_goes_along_with_the_feature_that_uses_it() {
+        let dir = folder("outside-sketch");
+        for (i, moved) in [false, true].into_iter().enumerate() {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [37, 23]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let post = run(&mut s, "component.create", json!({"name": "Post"}))["occurrence"].as_u64().unwrap();
+            if moved {
+                run(&mut s, "occurrence.move", json!({"occurrence": post, "translate": [50, 0, 0], "capture": true}));
+            }
+            run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 9, "operation": "new", "body_name": "Foot"}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": -4, "operation": "new", "body_name": "Stays"}));
+            let before = (volumes(&s), centroids(&s));
+            let file = dir.join(format!("post{i}.scprt"));
+            let out = run(&mut s, "component.save_part", json!({"component": "Post", "path": file}));
+            assert_eq!(out["bodies"], json!(["Foot"]), "{out}");
+            assert!(s.model.results.iter().all(|r| r.error.is_none()));
+            assert!(s.doc.features.iter().any(|f| f.name == "Sketch1"), "another feature here uses the sketch");
+            assert_eq!((volumes(&s), centroids(&s)), before, "moved: {moved}");
+            let mut part = Session::default();
+            run(&mut part, "doc.open", json!({"path": file}));
+            assert!(part.model.results.iter().all(|r| r.error.is_none()));
+            assert_eq!(part.doc.features.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Sketch1", "Extrude1"]);
+            assert_eq!(volumes(&part)["Foot"], 37 * 23 * 9 * 1000);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
