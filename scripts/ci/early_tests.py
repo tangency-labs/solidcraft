@@ -147,8 +147,11 @@ def nextest(what, name, data, args):
         config = f.read()
     with open(f"{base}.toml", "w", encoding="utf-8") as f:
         f.write(f'{config}\n[store]\ndir = "{base}"\n')
-    return ["cargo", "nextest", what, "--binaries-metadata", f"{base}.json", "--cargo-metadata", os.path.join(PARTS, "metadata.json"),
+    cmd = ["cargo", "nextest", what, "--binaries-metadata", f"{base}.json", "--cargo-metadata", os.path.join(PARTS, "metadata.json"),
            "--config-file", f"{base}.toml", "--profile", args.profile, "--ignore-default-filter", "-E", args.filter]
+    if getattr(args, "partition", None):
+        cmd += ["--partition", args.partition]
+    return cmd
 
 
 def processes():
@@ -386,6 +389,7 @@ def main():
     r.add_argument("--profile", required=True)
     r.add_argument("--filter", required=True)
     r.add_argument("--junit", required=True)
+    r.add_argument("--partition", default=None)
     r.add_argument("--list-limit", type=float, default=120)
     args = ap.parse_args()
     return save() if args.what == "save" else run(args)

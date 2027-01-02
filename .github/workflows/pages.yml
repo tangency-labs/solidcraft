@@ -35,27 +35,21 @@ env:
   TRUNK_VERSION: v0.21.14
 
 jobs:
-  build:
+  # Build the mdBook documentation (and its lavapipe snapshots) in parallel with the web app.
+  build-book:
     if: ${{ !github.event.repository.private }}
-    outputs:
-      web-size: ${{ steps.web-size.outcome }}
-    # Blacksmith, as CI: the web app's release build outgrew 60 minutes on GitHub's 4-core runner.
     runs-on: blacksmith-8vcpu-ubuntu-2404
-    timeout-minutes: 120
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@1.100.1
-        with:
-          targets: wasm32-unknown-unknown
       - if: env.USE_SHARED_CACHE_RELEASE == 'true'
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - name: Install mdbook and trunk
+      - name: Install mdbook
         run: |
           mkdir -p "$HOME/.local/bin"
           curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$RUNNER_TEMP/mdbook.tar.gz" "https://github.com/rust-lang/mdBook/releases/download/${MDBOOK_VERSION}/mdbook-${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
           tar -xzf "$RUNNER_TEMP/mdbook.tar.gz" -C "$HOME/.local/bin"
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$RUNNER_TEMP/trunk.tar.gz" "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz"
-          tar -xzf "$RUNNER_TEMP/trunk.tar.gz" -C "$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Install a software Vulkan driver (lavapipe)
         # The book's pictures are `solidcraft-cli snapshot`s, drawn on the GPU; the runner has none.
@@ -66,6 +60,34 @@ jobs:
         env:
           SOLIDCRAFT_GPU: software
         run: cargo xtask book
+      - name: Upload built book
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pages-book
+          path: target/book
+          retention-days: 1
+
+  # Build the web app in parallel with the book, UI kit gallery, and Flatpak repo, then run headless Chrome tests.
+  build-web:
+    if: ${{ !github.event.repository.private }}
+    outputs:
+      web-size: ${{ steps.web-size.outcome }}
+    # Blacksmith, as CI: the web app's release build outgrew 60 minutes on GitHub's 4-core runner.
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: wasm32-unknown-unknown
+      - if: env.USE_SHARED_CACHE_RELEASE == 'true'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Install trunk
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$RUNNER_TEMP/trunk.tar.gz" "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz"
+          tar -xzf "$RUNNER_TEMP/trunk.tar.gz" -C "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Build the web app
         working-directory: apps/solidcraft-web
         run: trunk build --release --public-url ./
@@ -75,13 +97,151 @@ jobs:
         # goes red in the web-size job below, while the site still deploys.
         continue-on-error: true
         run: cargo xtask web-size --site dist/web
+      - name: Upload built web app
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pages-web
+          path: dist/web
+          retention-days: 1
+      - name: Upload built xtask binary for browser tests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pages-xtask
+          path: target/debug/xtask
+          retention-days: 1
+
+  # Run headless Chrome API & offline-update verification in parallel with site assembly (`build`);
+  # `deploy` requires both `build` and `test-web`, so a broken web build still never deploys.
+  test-web:
+    if: ${{ !github.event.repository.private }}
+    needs: [build-web]
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: |
+            apps/solidcraft-web
+            xtask
+      - name: Download built web app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pages-web
+          path: dist/web
+      - name: Download built xtask binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pages-xtask
+          path: target/debug
+      - name: Test the browser command API and offline updates in parallel (headless Chrome)
+        run: |
+          set -euo pipefail
+          chmod +x target/debug/xtask
+          xtask="$PWD/target/debug/xtask"
+          CARGO_MANIFEST_DIR="$PWD/xtask" "$xtask" web-api-test --site dist/web &
+          p_api=$!
+          CARGO_MANIFEST_DIR="$PWD/xtask" "$xtask" web-offline-test --site dist/web &
+          p_off=$!
+          rc=0
+          wait "$p_api" || rc=$?
+          wait "$p_off" || rc=$?
+          exit "$rc"
+
+  # Build the UI kit's component gallery in parallel with the web app and book.
+  build-kit:
+    if: ${{ !github.event.repository.private }}
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: wasm32-unknown-unknown
+      - if: env.USE_SHARED_CACHE_RELEASE == 'true'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Install trunk
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$RUNNER_TEMP/trunk.tar.gz" "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz"
+          tar -xzf "$RUNNER_TEMP/trunk.tar.gz" -C "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Build the UI kit's component gallery
         working-directory: apps/ui-kit-gallery
         run: trunk build --release --public-url ./
-      - name: Test the browser command API (headless Chrome)
-        run: cargo xtask web-api-test --site dist/web
-      - name: Test the web app offline and across an update (headless Chrome)
-        run: cargo xtask web-offline-test --site dist/web
+      - name: Upload built UI kit gallery
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pages-kit
+          path: dist/kit
+          retention-days: 1
+
+  # Mirror and update the published Flatpak OSTree repository in parallel with the book and web builds.
+  build-flatpak:
+    if: ${{ !github.event.repository.private }}
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: |
+            packaging
+      - uses: actions/configure-pages@v5
+        id: pages
+      - name: Install Flatpak repository tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak ostree
+      - name: Build the published Flatpak repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag || '' }}
+          PAGES_BASE_URL: ${{ steps.pages.outputs.base_url }}
+          FLATPAK_STANDALONE: '1'
+        run: |
+          mkdir -p flatpak-stage
+          bash packaging/flatpak-site.sh flatpak-stage
+          touch flatpak-stage/.stage-ready
+      - name: Upload Flatpak repository stage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pages-flatpak
+          path: flatpak-stage
+          include-hidden-files: true
+          retention-days: 1
+
+  build:
+    if: ${{ !github.event.repository.private }}
+    needs: [build-book, build-web, build-kit, build-flatpak]
+    outputs:
+      web-size: ${{ needs.build-web.outputs.web-size }}
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: |
+            docs/book
+            packaging
+      - name: Download built book
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pages-book
+          path: target/book
+      - name: Download built web app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pages-web
+          path: dist/web
+      - name: Download built UI kit gallery
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pages-kit
+          path: dist/kit
+      - name: Download Flatpak repository stage
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pages-flatpak
+          path: flatpak-stage
       - name: Assemble the site
         run: |
           mkdir -p site
@@ -92,18 +252,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash packaging/web-channels.sh site dist/web
+      - name: Include the published Flatpak repository and verify site entrypoints
+        run: |
+          set -euo pipefail
+          test -s site/index.html
+          test -s site/app/index.html
+          if [ -d flatpak-stage/flatpak ]; then
+            cp -a flatpak-stage/flatpak site/
+            if [ -f flatpak-stage/.nojekyll ]; then
+              cp -a flatpak-stage/.nojekyll site/
+            fi
+          fi
       - uses: actions/configure-pages@v5
         id: pages
-      - name: Install Flatpak repository tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends flatpak ostree
-      - name: Include the published Flatpak repository
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag || '' }}
-          PAGES_BASE_URL: ${{ steps.pages.outputs.base_url }}
-        run: bash packaging/flatpak-site.sh site
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
@@ -112,8 +273,8 @@ jobs:
   # step names the file, the sizes and the table to put in xtask/web-size-budget.toml). It only
   # reports after the merge; it never blocks a pull request or the deploy.
   web-size:
-    needs: build
-    if: ${{ needs.build.outputs.web-size == 'failure' }}
+    needs: [build-web]
+    if: ${{ needs.build-web.outputs.web-size == 'failure' }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - name: A shipped wasm is over its size budget
@@ -122,7 +283,7 @@ jobs:
           exit 1
 
   deploy:
-    needs: build
+    needs: [build, test-web]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     environment:
       name: github-pages
