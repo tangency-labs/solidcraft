@@ -226,6 +226,52 @@ thread_local! {
     static FAILURES_SIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The `[width, asked]` of the narrowest chamfer noted ([`take_narrow_rim_chamfer`]).
     static NARROW_RIM_CHAMFER: std::cell::Cell<Option<[f64; 2]>> = const { std::cell::Cell::new(None) };
+    /// The corner noted for [`take_mitred_turn`].
+    static MITRED_TURN: std::cell::RefCell<Option<MitredTurn>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Not upstream: a corner whose turn was left to [`TurnChoice::Auto`] and is mitred, since the
+/// swept turn does not build there.
+///
+/// [`TurnChoice::Auto`]: crate::blend::blend_corner::TurnChoice::Auto
+#[derive(Debug, Clone, PartialEq)]
+pub struct MitredTurn {
+    /// The corner's vertex, in the body's frame; `None` where the turn is swept on its own and
+    /// the blend as a whole does not build with it.
+    pub at: Option<[f64; 3]>,
+    /// Why the swept turn does not build.
+    pub why: String,
+}
+
+/// The first corner this thread's blends mitred where the swept turn does not build, forgetting
+/// it. A caller forgets what an earlier blend noted before its own.
+#[must_use]
+pub fn take_mitred_turn() -> Option<MitredTurn> {
+    MITRED_TURN.with(|c| c.borrow_mut().take())
+}
+
+/// Note `turn` for [`take_mitred_turn`], where nothing is noted yet.
+pub fn note_mitred_turn(turn: MitredTurn) {
+    MITRED_TURN.with(|c| {
+        c.borrow_mut().get_or_insert(turn);
+    });
+}
+
+/// `f`, with what it notes for [`take_mitred_turn`] kept only where it succeeds: a failed blend's
+/// corners are not in the result, and another size can sweep them.
+///
+/// # Errors
+///
+/// Those of `f`.
+pub fn noting_mitred_turns<T, E>(
+    f: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    let earlier = take_mitred_turn();
+    let made = f();
+    if made.is_err() || earlier.is_some() {
+        MITRED_TURN.with(|c| *c.borrow_mut() = earlier);
+    }
+    made
 }
 
 /// `f`, with [`FilletSession::set_keep_features_in_fills`] on in every blend it makes from the
@@ -4201,7 +4247,20 @@ impl<'target> FilletSession<'target> {
                     match refusal {
                         None => blend.turn = crate::blend::blend_corner::BlendTurn::Swept,
                         // Auto: the Turn the Swept construction does not build is Mitred
-                        Some(_) if corner_turn == crate::blend::blend_corner::TurnChoice::Auto => {}
+                        Some(refusal)
+                            if corner_turn == crate::blend::blend_corner::TurnChoice::Auto =>
+                        {
+                            let at = crate::topology::vertex::point(target, vertex).ok();
+                            let why = refusal.comment.trim();
+                            let why = why
+                                .strip_prefix("Fillet Error:")
+                                .unwrap_or(why)
+                                .trim_start();
+                            note_mitred_turn(MitredTurn {
+                                at: at.map(|p| [p.x, p.y, p.z]),
+                                why: why.to_owned(),
+                            });
+                        }
                         Some(refusal) => {
                             let location = crate::topology::vertex::point(target, vertex).ok();
                             return Ok(CornerCreation::Refused {

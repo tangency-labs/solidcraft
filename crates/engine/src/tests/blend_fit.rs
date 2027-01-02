@@ -4137,6 +4137,26 @@ fn rounds_on_a_sheet_sweep_the_corners_a_ball_passes_and_name_the_one_it_does_no
     }
 }
 
+/// #46634: one wall 20 × 10 on a floor of 20 × 20 has a single straight edge to round and no
+/// corner. Asked for radius 12 with `fit: reduce` and `turn: swept` it is reduced to the wall's 10,
+/// and the warning says that alone: no corner is there to be mitred.
+#[test]
+fn a_sheets_round_without_a_corner_says_it_is_reduced_and_nothing_of_a_mitre() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"name": "S1", "plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[-10, 0], [10, 0]], "closed": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S1", "distance": 10, "body_name": "W", "curves": ["l1"]}));
+    run(&mut s, "sketch.create", json!({"name": "S2", "plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[-10, 0], [10, 0], [10, -20], [-10, -20]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "S2", "body_name": "F"}));
+    run(&mut s, "surface.stitch", json!({"bodies": ["W", "F"]}));
+    let reply = run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 0]], "radius": 12, "turn": "swept", "fit": "reduce"}));
+    let said = reply["warning"].as_str().unwrap_or_default();
+    assert!(said.contains("10 mm") && !said.contains("mitred"), "{said}");
+}
+
 /// #46634: two walls 10 × 10 that meet at 20° along an upright edge, sewn to a floor, rounded at
 /// r 2 on the outside. The mitre would end r / sin 10° = 11.5 from the edge, past the floor, so
 /// the default turn builds the corner swept, as it does on a solid. With T = 160° the turn: the
