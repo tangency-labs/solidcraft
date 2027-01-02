@@ -16525,7 +16525,7 @@ impl Model {
                     hit_relative = true;
                 }
                 let mut solid = if reused.is_none() && prefetched_use.is_none() && checks.refused_at(i).is_none() {
-                    primitive_wave.take(i, doc, &base_vals).filter(|s| s.reads_match(eval_doc, &state, f, relative.and(reads).map(|reads| &reads.read)))
+                    primitive_wave.take(i, doc, &base_vals).filter(|s| s.reads_match(eval_doc, &state, f, relative.and(reads).map(|r| &r.read)))
                 } else {
                     None
                 };
