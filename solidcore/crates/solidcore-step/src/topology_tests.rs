@@ -6548,6 +6548,165 @@ fn edges_written_twice_on_different_curve_records_are_not_merged() {
     );
 }
 
+/// #46589: each triangle of a folded sheet is a separate OPEN_SHELL. Neighbours
+/// share the STEP edge itself, or just its vertices in the independent control.
+fn triangle_shells(w: &mut W, n: usize, x: f64, shared: bool) -> (Vec<u64>, Vec<u64>) {
+    let mut vertices = Vec::new();
+    for j in 0..=n {
+        for i in 0..=n {
+            let p = [x + i as f64, j as f64, (i % 2) as f64 * 0.1];
+            vertices.push((w.vertex(p), p));
+        }
+    }
+    let mut edges = HashMap::new();
+    let mut faces = Vec::new();
+    let mut shells = Vec::new();
+    for j in 0..n {
+        for i in 0..n {
+            let a = j * (n + 1) + i;
+            let c = a + n + 2;
+            let dx = sub3(vertices[a + 1].1, vertices[a].1);
+            let plane = w.plane(vertices[a].1, [-dx[2], 0.0, 1.0], dx);
+            for [p, q, r] in [[a, a + 1, c], [a, c, c - 1]] {
+                if !shared {
+                    edges.clear();
+                }
+                let uses = [(p, q), (q, r), (r, p)].map(|(from, to)| {
+                    let key = (from.min(to), from.max(to));
+                    let edge = *edges.entry(key).or_insert_with(|| w.line_edge(vertices[key.0], vertices[key.1], true, 1.0));
+                    w.oe(edge, from < to)
+                });
+                let bound = w.bound(&uses, true, true);
+                let face = w.face(&[bound], plane, true);
+                faces.push(face);
+                // The second triangle has both its face and its shell reversed.
+                let reverse = q == c;
+                let listed = if reverse { w.add(format!("ORIENTED_FACE('',*,#{face},.F.)")) } else { face };
+                let shell = w.add(format!("OPEN_SHELL('',(#{listed}))"));
+                shells.push(if reverse { w.add(format!("ORIENTED_OPEN_SHELL('',*,#{shell},.F.)")) } else { shell });
+            }
+        }
+    }
+    (shells, faces)
+}
+
+#[test]
+fn shared_edges_make_one_sheet_on_either_side_of_the_shell_limit() {
+    for n in [23, 22] {
+        let mut w = W::default();
+        let (shells, faces) = triangle_shells(&mut w, n, 0.0, true);
+        let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('folds',({}))", list(&shells)));
+        let ex = w.file(&[model]);
+        let s = one_solid(&ex);
+        assert!(s.sheet);
+        assert_eq!(counts(&s.brep), [1, 1, 2 * n * n, 3 * n * n + 2 * n, (n + 1).pow(2)]);
+        assert_eq!(s.brep.edges.iter().filter(|e| e.uses.len() == 1).count(), 4 * n);
+        assert_eq!(s.face_origin, faces);
+        assert!(sides(&s.brep).iter().all(|(_, _, normal)| normal[2] > 0.0));
+        let short = read_solids_in(&ex, None, 1, faces.len() - 1);
+        assert!(short.solids.is_empty() && short.failures.len() == 1);
+        assert!(short.failures[0].message.contains("faces in one file"));
+    }
+}
+
+#[test]
+fn sharing_vertices_does_not_discount_independent_shells() {
+    let mut w = W::default();
+    let (shells, _) = triangle_shells(&mut w, 23, 0.0, false);
+    let (pair, _) = triangle_shells(&mut w, 1, 30.0, true);
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('',({}))", list(&shells)));
+    let mut ex = w.file(&[model]);
+    let r = read_solids(&ex);
+    assert!(r.solids.is_empty());
+    assert_eq!(r.failures.len(), 1);
+    assert!(r.failures[0].message.contains("1058 shells"), "{:?}", r.failures);
+    assert!(read_faces_with(&ex, model, units::Context::default(), &NoTrims).is_err());
+    let independent = &shells[..brep::MAX_SHELLS];
+    let set = |ex: &mut Exchange, ids: &[u64]| {
+        ex.entities.get_mut(&model).unwrap().records[0].params[1] = Param::List(ids.iter().copied().map(Param::Ref).collect());
+    };
+    set(&mut ex, &[independent, &pair].concat());
+    assert!(read_solid(&ex, model, units::Context::default()).unwrap_err().contains("1025 shells"));
+    set(&mut ex, independent);
+    assert_eq!(one_solid(&ex).brep.shells.len(), brep::MAX_SHELLS);
+}
+
+#[test]
+fn interleaved_sheets_keep_their_source_faces_and_file_order() {
+    let mut w = W::default();
+    let (a, fa) = triangle_shells(&mut w, 1, 0.0, true);
+    let (b, fb) = triangle_shells(&mut w, 1, 3.0, true);
+    // Turn the second sheet over, once by shell and once by face.
+    let first = w.add(format!("ORIENTED_OPEN_SHELL('',*,#{},.F.)", b[0]));
+    let turned = w.add(format!("ORIENTED_FACE('',*,#{},.F.)", fb[1]));
+    let second = w.add(format!("OPEN_SHELL('',(#{turned}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('',({}))", list(&[a[0], first, a[1], second])));
+    let ex = w.file(&[model]);
+    let s = one_solid(&ex);
+    assert_eq!(counts(&s.brep), [1, 2, 4, 10, 8]);
+    assert_eq!(s.face_origin, [fa[0], fa[1], fb[0], fb[1]]);
+    assert_eq!(s.shell_as_listed, [0, 2, 1, 3]);
+    assert!(sides(&s.brep).iter().all(|(i, _, normal)| (normal[2] > 0.0) == (*i == 0)));
+    let rest = read_solid_without(&ex, model, units::Context::default(), &NoTrims, &HashSet::from([turned])).unwrap();
+    assert_eq!(rest.brep.shells.len(), 2);
+    assert_eq!(rest.face_origin, [fa[0], fa[1], fb[0]]);
+    assert_eq!(rest.shell_as_listed, [0, 2, 1]);
+}
+
+#[test]
+fn three_faces_on_one_edge_do_not_pick_an_arbitrary_pair() {
+    let mut w = W::default();
+    let a = [0.0; 3];
+    let b = [1.0, 0.0, 0.0];
+    let (a, b) = ((w.vertex(a), a), (w.vertex(b), b));
+    let common = w.line_edge(a, b, true, 1.0);
+    let mut shells = Vec::new();
+    for p in [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]] {
+        let c = (w.vertex(p), p);
+        let bc = w.line_edge(b, c, true, 1.0);
+        let ca = w.line_edge(c, a, true, 1.0);
+        let uses = [common, bc, ca].map(|edge| w.oe(edge, true));
+        let bound = w.bound(&uses, true, true);
+        let plane = w.plane(a.1, [0.0, -p[2], p[1]], b.1);
+        let face = w.face(&[bound], plane, true);
+        shells.push(w.add(format!("OPEN_SHELL('',(#{face}))")));
+    }
+    let item = w.add(format!("SHELL_BASED_SURFACE_MODEL('',({}))", list(&shells)));
+    let s = one_solid(&w.file(&[item]));
+    assert_eq!(counts(&s.brep), [1, 3, 3, 7, 5]);
+    assert_eq!(s.brep.edges.iter().filter(|e| e.uses.len() == 3).count(), 1);
+}
+
+#[test]
+fn repeating_a_face_through_an_oriented_shell_cannot_join_it_to_itself() {
+    let mut w = W::default();
+    let (shells, faces) = triangle_shells(&mut w, 1, 0.0, true);
+    let again = w.add(format!("ORIENTED_OPEN_SHELL('',*,#{},.F.)", shells[0]));
+    let item = w.add(format!("SHELL_BASED_SURFACE_MODEL('',(#{},#{again}))", shells[0]));
+    let ex = w.file(&[item]);
+    let refusal = read_solid(&ex, item, units::Context::default()).unwrap_err();
+    assert!(refusal.contains(&format!("face #{} is used twice", faces[0])), "{refusal}");
+    let recovered = read_faces_with(&ex, item, units::Context::default(), &NoTrims).unwrap();
+    assert_eq!((recovered.len(), recovered[0].again), (1, 1));
+}
+
+#[test]
+fn omitting_a_bridge_face_separates_the_remaining_sheets() {
+    let mut w = W::default();
+    let (_, f) = triangle_shells(&mut w, 2, 0.0, true);
+    // Across the first row the four triangles meet in order 1, 0, 3, 2.
+    let a = w.add(format!("OPEN_SHELL('',(#{},#{}))", f[1], f[0]));
+    let b = w.add(format!("OPEN_SHELL('',(#{},#{}))", f[3], f[2]));
+    let item = w.add(format!("SHELL_BASED_SURFACE_MODEL('',(#{a},#{b}))"));
+    let ex = w.file(&[item]);
+    let whole = one_solid(&ex);
+    assert_eq!(whole.brep.shells.len(), 1);
+    let rest = read_solid_without(&ex, item, units::Context::default(), &NoTrims, &HashSet::from([f[0]])).unwrap();
+    assert_eq!(rest.brep.shells.len(), 2);
+    assert_eq!(rest.face_origin, [f[1], f[3], f[2]]);
+    assert!(rest.notes.iter().any(|n| n.contains(&format!("face #{} not imported:", f[0]))));
+}
+
 #[test]
 fn a_surface_model_of_open_shells_is_a_sheet() {
     let mut w = W::default();
