@@ -166,11 +166,20 @@ fn plate_of_570() -> (Vec<V3>, Vec<Tri>) {
     cuboid([0.0; 3], [19.0, 1.0, 30.0])
 }
 
-/// The 10 mm cube at `cell`, its sides `turned` (below, above, front, right, back, left) cut along
-/// their other diagonals.
+/// A 1 mm cube and, after it, the plate it touches along that edge.
+fn cube_on_a_plate() -> (Vec<V3>, Vec<Tri>) {
+    together(&[cuboid([19.0, 0.0, 30.0], [20.0, 1.0, 31.0]), plate_of_570()])
+}
+
+/// The 10 mm cube at `cell`, its sides `turned` cut along their other diagonals ([`recut`]).
 fn cube(cell: [i32; 3], turned: &[usize]) -> (Vec<V3>, Vec<Tri>) {
     let low = cell.map(|k| 10.0 * f64::from(k));
-    let (points, mut triangles) = cuboid(low, low.map(|x| x + 10.0));
+    recut(cuboid(low, low.map(|x| x + 10.0)), turned)
+}
+
+/// The box with its sides `turned` (below, above, front, right, back, left) cut along their other
+/// diagonals.
+fn recut((points, mut triangles): (Vec<V3>, Vec<Tri>), turned: &[usize]) -> (Vec<V3>, Vec<Tri>) {
     for side in turned {
         let (one, other) = (
             2 * side + usize::from(*side == 0),
@@ -346,10 +355,29 @@ fn solids_that_share_an_edge_are_not_closed_by_taking_facets_off_it() {
             0,
             true,
         ),
+        // One given inside out: 120 mm³ came back for 600 + 720, and 569 for 571.
+        (
+            "a box beside one inside out",
+            together(&[
+                recut(cuboid([0.0; 3], [10.0, 10.0, 6.0]), &[4]),
+                inside_out(cuboid([10.0, 10.0, 0.0], [25.0, 18.0, 6.0])),
+            ]),
+            0,
+            true,
+        ),
+        (
+            "a 1 mm cube, inside out, on an edge of a plate",
+            together(&[
+                inside_out(cuboid([19.0, 0.0, 30.0], [20.0, 1.0, 31.0])),
+                plate_of_570(),
+            ]),
+            0,
+            true,
+        ),
         // 476 mm³ came back for 571, as the plate lost a sixth; 570.833 if it is given first.
         (
             "a 1 mm cube on an edge of a plate",
-            together(&[cuboid([19.0, 0.0, 30.0], [20.0, 1.0, 31.0]), plate_of_570()]),
+            cube_on_a_plate(),
             0,
             true,
         ),
@@ -413,26 +441,52 @@ fn solids_that_share_an_edge_are_not_closed_by_taking_facets_off_it() {
     );
 
     // The same with one facet missing: one of the top, far from the edge, and one at the edge,
-    // which leaves it an odd number.
-    for (name, (points, triangles)) in [
-        ("top", together(&[low(), without(across(), 2)])),
-        ("at the edge", together(&[low(), without(across(), 5)])),
+    // which leaves it an odd number. Of the cube on the plate it can be any of the 24: 476,
+    // 574.167 or 576 mm³ came back for 571. So did 697.426 for the two bars, 715.468 by hand,
+    // and 873.333 for the cube with a blade standing half in it, 1020 by hand.
+    let mut lacking = vec![
+        ("top".into(), together(&[low(), without(across(), 2)])),
         (
-            "top, a hair apart",
+            "at the edge".into(),
+            together(&[low(), without(across(), 5)]),
+        ),
+        (
+            "top, a hair apart".into(),
             together(&[
                 low(),
                 without(cuboid([10.0005, 10.0005, 0.0], [20.0005, 20.0005, 10.0]), 2),
             ]),
         ),
         (
-            "one of three wedges, at the edge",
+            "one of three wedges, at the edge".into(),
             together(&[
                 wedge(edge, 0.0, 60.0),
                 wedge(edge, 120.0, 180.0),
                 without(wedge(edge, 240.0, 300.0), 2),
             ]),
         ),
-    ] {
+        (
+            "a bar of six sides, at the edge, beside one of 36".into(),
+            together(&[without(bar(6, 1.0, 0.0), 8), bar(36, -1.0, 0.0)]),
+        ),
+        (
+            "a cube, at the edge, and a blade half in it".into(),
+            together(&[
+                without(low(), 6),
+                tetra([
+                    [10.0, 10.0, 0.0],
+                    [10.0, 10.0, 10.0],
+                    [4.0, 8.0, 5.0],
+                    [4.0, 12.0, 5.0],
+                ]),
+            ]),
+        ),
+    ];
+    for gone in 0..24 {
+        let name = format!("the cube on the plate, facet {gone}");
+        lacking.push((name, without(cube_on_a_plate(), gone)));
+    }
+    for (name, (points, triangles)) in lacking {
         let r = repaired(&points, &triangles).report;
         assert!(!r.closed(), "{name}: {r:?}");
         assert_eq!(
@@ -692,6 +746,12 @@ fn round_solids_that_touch_along_a_line_are_still_closed() {
             vec![left(), without(bar(24, -1.0, 0.0), 26)],
             776.0897,
         ),
+        // 2.521 mm³ came back for 778.937: the whole bar was turned with its first facet.
+        (
+            "the first facet the other way round",
+            vec![with_turned(left(), 0), bar(36, -1.0, 0.0)],
+            778.5698,
+        ),
         (
             "bores",
             vec![block(), inside_out(left()), inside_out(bar(24, -1.0, 0.0))],
@@ -701,6 +761,26 @@ fn round_solids_that_touch_along_a_line_are_still_closed() {
         let r = repaired_parts(&parts);
         assert!(r.report.closed(), "{name}: {:?}", r.report);
         assert_solid(&r, volume, 1e-3);
+    }
+
+    // Three of 12 sides in a row: 0.7 % would go from the middle one at each of its two lines.
+    // And two, one of them inside out.
+    let twelve = |to: f64, at: f64| bar(12, to, at);
+    for (name, parts, edges) in [
+        (
+            "three of 12 sides",
+            vec![twelve(1.0, -10.0), twelve(1.0, 0.0), twelve(-1.0, 0.0)],
+            2,
+        ),
+        (
+            "one inside out",
+            vec![left(), inside_out(bar(24, -1.0, 0.0))],
+            1,
+        ),
+    ] {
+        let r = repaired_parts(&parts).report;
+        assert!(!r.closed(), "{name}: {r:?}");
+        assert_eq!((r.crowded_edges, r.open_edges), (edges, 0), "{name}: {r:?}");
     }
 }
 
