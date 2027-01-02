@@ -7,11 +7,19 @@ use cad_geom::plane_geom::PlaneGeom as _;
 use crate::native::refuse_mesh;
 use crate::{Body, brep_record};
 
+use solidcraft_kernel_api::validation::{LooseEdge, Measured, NarrowFace};
 pub use solidcraft_kernel_api::validation::{SmlibCheck, Validity};
+
+/// `body`'s record, to do `what` with it. Never the empty one that stands in for the record of a
+/// body another kernel holds and cannot export: nothing is wrong with that, and nothing narrow or
+/// loose is found on it.
+fn record_for(body: &Body, what: &str) -> Result<solidcore_record::brep::Brep, String> {
+    body.brep_query(what, || brep_record(body)).map_err(|e| e.to_string())
+}
 
 /// Runs every validity check this build has on `body`.
 pub fn validity(body: &Body) -> Validity {
-    let record = refuse_mesh(body).and_then(|()| body.try_record()).map_err(|e| e.to_string());
+    let record = refuse_mesh(body).and_then(|()| body.brep_query("checking the body", || body.try_record())).map_err(|e| e.to_string());
     let checked = record.as_ref().map_err(Clone::clone).and_then(|r| {
         solidcore_ops::record_check::validate_built(r).map_err(|e| format!("structure: {e}"))?;
         solidcore_ops::record_check::agreement(r).map_err(|e| format!("geometry: {e}"))
@@ -65,9 +73,98 @@ fn crossing_by(
     if body.is_mesh() {
         return Ok(None);
     }
-    let record = brep_record(body).map_err(|e| e.to_string())?;
+    let record = record_for(body, "looking for faces that cross")?;
     let (decoded, order) = solidcore_ops::Body::from_record(&record, true).map_err(|e| e.to_string())?;
     find(&decoded, &order).map_err(|e| e.to_string())
+}
+
+/// The faces of `body` narrower than `limit` mm ([`solidcore_ops::query::Query::face_narrower_than`]
+/// on each face of the body's record), each with its exact area over that width. Cancelled, those
+/// found until then.
+///
+/// # Errors
+/// The record cannot be made.
+pub(crate) fn narrow_faces(body: &Body, limit: f64) -> Result<Measured<NarrowFace>, String> {
+    let mut out = Measured::default();
+    // a mesh body has no B-rep faces to measure
+    if body.is_mesh() {
+        return Ok(out);
+    }
+    let record = record_for(body, "measuring the faces")?;
+    let query = solidcore_ops::query::Query::new(&record);
+    for face in 0..record.faces.len() {
+        if crate::watch::stopped() {
+            out.stopped = true;
+            break;
+        }
+        match crate::watch::under_stop(|| query.face_narrower_than(face, limit)) {
+            Ok(None) => {}
+            Ok(Some(found)) => {
+                let area = body.face_area(face).ok().flatten();
+                // The area may have been stopped: this face is then not measured either.
+                if crate::watch::stopped() {
+                    out.stopped = true;
+                    break;
+                }
+                out.found.push(NarrowFace { face, width: found.width, length: area.and_then(|a| found.length(a)), at: found.at });
+            }
+            // Stopped part way is no answer about this face.
+            Err(solidcore_ops::Error::Cancelled) => {
+                out.stopped = true;
+                break;
+            }
+            Err(e) => out.failed.push((face, e.to_string())),
+        }
+    }
+    Ok(out)
+}
+
+/// The edges of `body` with a point further than `limit` mm from a face they bound
+/// ([`solidcore_ops::Body::edge_face_gap_samples`], on the kernel's own form of the body), each
+/// with the face it lies furthest from. Cancelled, those found until then.
+///
+/// # Errors
+/// The record cannot be made or imported, or that was cancelled.
+pub(crate) fn loose_edges(body: &Body, limit: f64) -> Result<Measured<LooseEdge>, String> {
+    let mut out = Measured::default();
+    // a mesh body has no B-rep edges to measure
+    if body.is_mesh() {
+        return Ok(out);
+    }
+    let record = record_for(body, "measuring the edges")?;
+    let form = body.ops_body_result("measuring the edges", || crate::KernelError::Invalid(String::new())).map_err(|e| e.to_string())?;
+    let (held, order) = &*form;
+    'edges: for (edge, uses) in record.edges.iter().map(|e| &e.uses).enumerate() {
+        let mut faces: Vec<usize> = uses.iter().map(|u| u.face as usize).collect();
+        faces.sort_unstable();
+        faces.dedup();
+        let mut loose: Option<LooseEdge> = None;
+        for face in faces {
+            if crate::watch::stopped() {
+                out.stopped = true;
+                break 'edges;
+            }
+            match crate::watch::under_stop(|| held.edge_face_farthest_sample(order, edge, face, limit)) {
+                Ok(None) => {}
+                Ok(Some(far)) => {
+                    if loose.is_none_or(|l| far.distance.value > l.gap) {
+                        loose = Some(LooseEdge { edge, face, gap: far.distance.value, at: far.edge_point });
+                    }
+                }
+                // Stopped part way is no answer about this edge, on this face or another.
+                Err(solidcore_ops::Error::Cancelled) => {
+                    out.stopped = true;
+                    break 'edges;
+                }
+                Err(e) => {
+                    out.failed.push((edge, e.to_string()));
+                    break;
+                }
+            }
+        }
+        out.found.extend(loose);
+    }
+    Ok(out)
 }
 
 /// Whether `body` passes through itself at one of `count` planes between each two neighbours of
@@ -76,7 +173,7 @@ fn crossing_by(
 /// # Errors
 /// The record cannot be made or imported; the body could not be cut.
 pub(crate) fn crosses_between(body: &Body, planes: &[solidcore_record::Plane], count: u32) -> Result<bool, String> {
-    let record = brep_record(body).map_err(|e| e.to_string())?;
+    let record = record_for(body, "looking for where the body crosses itself")?;
     let (decoded, _) = solidcore_ops::Body::from_record(&record, true).map_err(|e| e.to_string())?;
     let planes: Vec<_> = planes.iter().map(|p| (p.origin.into(), p.normal().into())).collect();
     decoded.crosses_between(&planes, count).map_err(|e| e.to_string())

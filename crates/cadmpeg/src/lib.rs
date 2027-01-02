@@ -32,6 +32,7 @@ mod export_physics;
 mod export_tests;
 mod export_textures;
 mod export_write;
+mod fcstd_lists;
 mod freecad_history;
 mod freecad_storeys;
 mod records;
@@ -85,6 +86,12 @@ pub struct DesignHistory {
     pub faces: usize,
     /// The note that the file's drawings do not come in, when it holds any.
     pub drawings_note: Option<String>,
+    /// The sketches FreeCAD does not show, by feature id. A file saved with a window says it with
+    /// its views: a sketch switched off itself, or in a body, part or assembly that is. A file saved
+    /// without one has only each object's own `Visibility`, which does not tell a sketch that was
+    /// switched off from one that was never shown: there, only a hidden sketch that another object
+    /// was built from is among them.
+    pub hidden_sketches: std::collections::HashSet<String>,
     /// The shapes the file stores for the states of its design, read when asked for.
     pub stored: StoredShapes,
 }

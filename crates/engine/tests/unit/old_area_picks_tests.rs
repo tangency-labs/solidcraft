@@ -187,7 +187,8 @@ fn an_older_design_with_its_model_is_judged_by_that() {
     let (s, check, opened) = open(&fixture("equal-lobe-with-model-0.60.2.sc"));
     assert_eq!(check, [""; 0], "{opened}");
     assert!(!opened.to_string().contains("differently"), "{opened}");
-    let [body] = &s.model.state().bodies[..] else { panic!("one lobe") };
+    let state = s.model.state();
+    let [body] = state.bodies.as_slice() else { panic!("one lobe") };
     let bounds = solidcraft_kernel::measure(&body.body).unwrap().bbox;
     assert!(bounds.min.x > 100.0, "the lobe on the right of the middle at x = 100: {bounds:?}");
     assert_eq!(open(&fixture("equal-lobe-with-model-0.40.0.sc")).1, ["Lobe"]);

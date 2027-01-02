@@ -1,0 +1,1 @@
+sketch: a new or edited offset of an open free-form curve is cut where it comes nearer to the curve than its distance; an offset saved before keeps its shape (#36504)

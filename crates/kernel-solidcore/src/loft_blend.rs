@@ -213,7 +213,7 @@ fn section_curves(section: &SpaceLoftSection, chords: &[bool]) -> Result<(Vec<so
     let (mut spans, _) = crate::surfaces::space_section_spans(0, section, &[])?;
     crate::surfaces::close_round(&mut spans);
     let chords = match section {
-        SpaceLoftSection::Planar { .. } => chords.to_vec(),
+        SpaceLoftSection::Planar { .. } | SpaceLoftSection::Edges { .. } => chords.to_vec(),
         SpaceLoftSection::Space(path) => {
             let pieces: Vec<usize> = crate::point_path::path_segs_by_piece(path)?.into_iter().map(|(_, piece)| piece).collect();
             let by_points = |piece: &usize| matches!(path.pieces.get(*piece), Some(PointPiece::Polyline(_)));

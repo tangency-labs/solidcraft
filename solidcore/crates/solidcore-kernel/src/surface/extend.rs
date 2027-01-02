@@ -216,6 +216,21 @@ pub enum ExtendRefusal {
     /// ([`crate::topology::brep::trim_extend::curved`]). A shorter distance may not. Names no
     /// distance.
     CrossesOutline,
+    /// A face pulled back from its edge (a negative extension) as far as its far side or past
+    /// it: the moved edge passes a neighbouring edge's far end, the neighbours meet each other
+    /// before it, or it crosses the face's other edges
+    /// ([`crate::topology::brep::trim_extend::shrink`]). Names the longest distance that builds,
+    /// where one does.
+    PastFarSide,
+    /// A trimmed edge moved across its surface crosses itself, though nowhere past its radius of
+    /// curvature: it runs along both sides of a narrow place no wider than twice the distance
+    /// ([`crate::topology::brep::trim_extend::shrink`]). Names the longest distance that builds,
+    /// where one does.
+    CrossesItself,
+    /// Of several trimmed edges moved together, one has nothing left between the edges moved
+    /// beside it, which run along it to its other end. A shorter distance may leave some of it.
+    /// Names no distance.
+    EdgeGone,
 }
 
 /// An extended surface and its certified bounds.

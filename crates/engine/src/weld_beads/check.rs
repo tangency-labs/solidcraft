@@ -62,13 +62,18 @@ impl Session {
         self.checked_welds().1
     }
 
-    /// [`Session::weld_grades`], [`Session::weld_findings`] and [`Session::weld_vents`] as they stand together. Asked one after the other, a
-    /// reading of the holes that ended in between was told as done, without what it had found.
+    /// [`Session::weld_grades`], [`Session::weld_findings`] and [`Session::weld_vents`] as they stand together: never the holes told as read
+    /// without their findings.
     pub(crate) fn weld_checked(&self) -> (Checked, Option<WeldVents>) {
-        // (this looks at the parts anew: what was read of others is unread)
-        let _ = self.checked_welds();
-        let vents = self.weld_vents();
-        (self.checked_welds(), vents)
+        // How far the holes are read is looked at before and after the findings are taken, as both can change meanwhile. A
+        // reading that ends then is told as still going on, and beads built anew then leave the holes unread.
+        let looked = self.weld_vents();
+        let checked = self.checked_welds();
+        let vents = match self.weld_vents() {
+            Some(WeldVents::Read) => looked,
+            now => now,
+        };
+        (checked, vents)
     }
 
     fn checked_welds(&self) -> Checked {

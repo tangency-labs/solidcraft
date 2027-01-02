@@ -265,9 +265,9 @@ pub(super) fn trim_drawn(s: &mut Session, p: &Value, cmd: &str, wire: &str, pick
                 TrimOutcome::Trimmed { trimmed: kept, offset_released: Vec::new(), follows: None }
             }
         };
-        doc.prune_model_params();
         Ok((out, notes))
     })?;
+    s.doc_mut().prune_model_params_without_users();
     Ok((out, info, notes))
 }
 

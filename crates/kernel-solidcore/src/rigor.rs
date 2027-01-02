@@ -21,7 +21,8 @@
 //! open say.
 
 pub use solidcraft_kernel_api::rigor::{
-    CertifiedRetry, certified_retry_follows, follow_designs, following_designs, for_design, retry_follows, rigor, within_retry, worded_by_rigor,
+    CertifiedRetry, SizesLeft, certified_retry_follows, certified_retry_is_due, follow_designs, following_designs, for_design, leaves_sizes,
+    retry_follows, rigor, sizes_left_to_a_later_run, within_retry, worded_by_rigor,
 };
 use solidcraft_kernel_api::runtime::Runtime;
 pub use solidcraft_kernel_api::{Certainty, Rigor};
@@ -181,7 +182,8 @@ impl crate::Body {
     /// answers ([`solidcraft_kernel_api::HeldBody::check`]); for solidcore's own, its proof. Each
     /// face looked at comes back [`Certainty::Proved`] (within its stated bound),
     /// [`Certainty::Checked`] (within a looser bound) or [`Certainty::Unchecked`] (not proved).
-    /// Nothing about the body changes and nothing is refused. A body with no unchecked face
+    /// Nothing about the body changes and nothing is refused. In work held to a kernel that proves
+    /// none of its faces, every one asked for is not proved. A body with no unchecked face
     /// answers at once.
     ///
     /// # Errors
@@ -205,6 +207,10 @@ impl crate::Body {
                 let faces = given.into_iter().filter_map(|(id, c)| canonical(id).map(|f| (f, c))).collect();
                 return Ok(Proved { faces });
             }
+        }
+        if self.its_kernels_alone() {
+            // SMLib has no say on it, and its kernel proves nothing: said so, not refused.
+            return Ok(Proved { faces: asked.into_iter().map(|f| (f, Certainty::Unchecked)).collect() });
         }
         crate::guard("prove unchecked faces", || {
             let fresh = solidcraft_smlib::Brep::from_record_unchecked(self.record(), true, &fast).map_err(|e| crate::smlib_error("SMLib", e))?;
@@ -252,6 +258,17 @@ mod tests {
         assert_eq!(for_design(false), Rigor::Certified, "nobody asked: certified");
         assert_eq!(following_designs(|| (for_design(false), for_design(true))), (Rigor::Fast, Rigor::Certified));
         assert_eq!(for_design(false), Rigor::Certified, "only inside the scope");
+    }
+
+    /// In work held to a kernel that proves no face, SMLib is not asked for one: it is not proved.
+    #[test]
+    fn a_face_only_its_own_kernel_may_prove_is_not_proved_by_smlib() {
+        use solidcraft_kernel_api::asked::WorkKernel;
+        let probe = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+        let block = solidcraft_kernel_probe::ProbeBox::new([0.0; 3], [1.0, 2.0, 3.0]).unwrap();
+        let body = crate::Body::held(std::sync::Arc::new(block)).with_unchecked_faces(vec![2, 4]);
+        let proof = probe.run(|| body.prove(Some(&[2]))).unwrap();
+        assert_eq!(proof, Proved { faces: vec![(2, Certainty::Unchecked)] });
     }
 
     /// A round of no exact class (two cylinders' quartic tee edge): built fast, its faces come

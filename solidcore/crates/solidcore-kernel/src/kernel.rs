@@ -488,6 +488,7 @@ pub struct ContactReadings {
     /// Whether such a strip gets the edges it lacks ([`Self::with_strip_edges`]).
     strip_edges: bool,
     crossings: AddedCrossings,
+    far_planes: FarPlanes,
     /// Whether an end beside a corner is read as a crossing ([`Self::with_corner_ends`]).
     corner_ends: CornerEnds,
     /// What [`CornerEnds::Measured`] gave ([`Self::other_corner_ends`]), apart from `given`:
@@ -577,6 +578,45 @@ impl ContactReadings {
     #[must_use]
     pub const fn glue_corners(&self) -> &GlueCorners {
         &self.glue_corners
+    }
+}
+
+/// Whether two parallel planes a hair apart, of faces that are far from each other, are left out of
+/// the features a boolean's tolerance is to resolve (`boolean::operand_tolerances`, not upstream),
+/// and whether some such pair was met. They bound no thin piece, but most operations stand at the
+/// finer tolerance they give, so they count at first; an operation refused then is done again with
+/// them left out, at the operands' own tolerances. A clone notes into the same record.
+#[derive(Clone, Debug, Default)]
+pub struct FarPlanes {
+    left_out: bool,
+    met: Arc<AtomicBool>,
+}
+
+impl FarPlanes {
+    /// Such planes are left out.
+    #[must_use]
+    pub fn leaving_out() -> Self {
+        Self {
+            left_out: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether such planes are left out.
+    #[must_use]
+    pub const fn left_out(&self) -> bool {
+        self.left_out
+    }
+
+    /// Notes that some such pair was met.
+    pub fn note_met(&self) {
+        self.met.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether some such pair was met.
+    #[must_use]
+    pub fn any_met(&self) -> bool {
+        self.met.load(Ordering::Relaxed)
     }
 }
 
@@ -904,6 +944,21 @@ impl ContactReadings {
             crossings: crossings.clone(),
             ..self
         }
+    }
+
+    /// These readings, counting far planes or not as `far_planes` says and noting those met there.
+    #[must_use]
+    pub fn with_far_planes(self, far_planes: &FarPlanes) -> Self {
+        Self {
+            far_planes: far_planes.clone(),
+            ..self
+        }
+    }
+
+    /// What these do with parallel planes a hair apart of faces far from each other.
+    #[must_use]
+    pub const fn far_planes(&self) -> &FarPlanes {
+        &self.far_planes
     }
 
     /// These readings, with an edge's two crossings of a face it grazes held as `grazes` says and
@@ -1986,6 +2041,35 @@ impl ClosedLedges {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#36820): whether a shell takes the pieces of an open dome's
+/// rim that goes all the way round for one rim, and joins the pieces of the dome on a sphere made
+/// exact to its poles, and whether either changed what it did. Only a shell asks for it: one that is
+/// refused where one did is made again without them.
+#[derive(Debug, Default)]
+pub struct WholeRims {
+    taken: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl WholeRims {
+    /// Whether such rims are taken whole.
+    #[must_use]
+    pub fn taken(&self) -> bool {
+        self.taken.get()
+    }
+
+    /// Notes that one was, where it would not have been otherwise.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Takes them whole from here on, or not. Whether one was since this was last called.
+    pub fn take(&self, whole: bool) -> bool {
+        self.taken.set(whole);
+        self.met.replace(false)
+    }
+}
+
 /// Not upstream (tangency-labs/solidcraft#43041): whether the merge of a closed shell's inset left
 /// it open: a face at an edge of more than two faces with an edge of its own that no other face
 /// has. A shell made of such an inset can still close, and be refused by the body check only.
@@ -2111,6 +2195,27 @@ impl ZoneCrossings {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#46115): whether a shell ended a wall square where it runs
+/// smoothly into an open face, though the wall's inset is proved to cross that face further in: an
+/// edge of the face may run into the crossing. Only a shell asks for it: it then makes the hollow
+/// without the hole or cut in the way, and takes that out of it after.
+#[derive(Debug, Default)]
+pub struct FlatRims {
+    met: Cell<bool>,
+}
+
+impl FlatRims {
+    /// Notes that a wall was ended so.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Whether one was since this was last called.
+    pub fn take(&self) -> bool {
+        self.met.replace(false)
+    }
+}
+
 /// Not upstream (tangency-labs/solidcraft#38322): whether an inset takes out the chamfers beside
 /// curved faces that close up in it, and whether it took any out. Only a shell asks for it: one
 /// that was refused after such a chamfer was taken out is made again with them left in.
@@ -2184,6 +2289,7 @@ pub struct WorkCounters {
     ball_certified_roots: Cell<u64>,
     curved_edge_runs: Cell<u64>,
     blends_recertified: Cell<u64>,
+    blend_spans_recertified: Cell<u64>,
     vertex_drops: Cell<u64>,
     seam_tests: Cell<u64>,
     boundary_vertices_classified: Cell<u64>,
@@ -2677,6 +2783,15 @@ impl WorkCounters {
     #[must_use]
     pub fn blends_recertified(&self) -> u64 {
         self.blends_recertified.get()
+    }
+
+    /// Spans of procedural blends' nets certified again against their definitions
+    /// (`blend::fillet_section::recertify`): not one whose bound the round's build left
+    /// ([`crate::geom::certificates::Proof::BlendSpanWithRoom`]). Not the fork's (a test's witness
+    /// that a round read back is not proved whole once more, #11848).
+    #[must_use]
+    pub fn blend_spans_recertified(&self) -> u64 {
+        self.blend_spans_recertified.get()
     }
 
     /// Face vertices a curve being classified on a face is solved against (the drops of
@@ -3255,6 +3370,7 @@ impl WorkCounters {
         self.line_boxes_dropped_across.set(0);
         self.curved_edge_runs.set(0);
         self.blends_recertified.set(0);
+        self.blend_spans_recertified.set(0);
         self.vertex_drops.set(0);
         self.seam_tests.set(0);
         self.boundary_vertices_classified.set(0);
@@ -3866,6 +3982,7 @@ impl WorkCounters {
             ball_certified_roots,
             curved_edge_runs,
             blends_recertified,
+            blend_spans_recertified,
             vertex_drops,
             seam_tests,
             boundary_vertices_classified,
@@ -3982,6 +4099,7 @@ impl WorkCounters {
             ball_certified_roots,
             curved_edge_runs,
             blends_recertified,
+            blend_spans_recertified,
             vertex_drops,
             seam_tests,
             boundary_vertices_classified,
@@ -4261,6 +4379,12 @@ impl WorkCounters {
     pub(crate) fn add_curved_edge_run(&self) {
         self.curved_edge_runs
             .set(self.curved_edge_runs.get().saturating_add(1));
+    }
+
+    /// Counts one span of a procedural blend's net certified again.
+    pub(crate) fn add_blend_span_recertified(&self) {
+        self.blend_spans_recertified
+            .set(self.blend_spans_recertified.get().saturating_add(1));
     }
 
     /// Counts one procedural blend recertified as its record's face got it back.
@@ -4858,9 +4982,15 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#35983): how a shell's inset takes the faces through
     /// the end of a ball's zone that are not tangent to the ball.
     pub zone_crossings: ZoneCrossings,
+    /// Not upstream (tangency-labs/solidcraft#46115): whether a shell ended a wall square at an open
+    /// face that its inset crosses further in.
+    pub flat_rims: FlatRims,
     /// Not upstream (tangency-labs/solidcraft#40879): how a shell takes a flat beside an open face
     /// that is as wide as its wall is thick.
     pub closed_ledges: ClosedLedges,
+    /// Not upstream (tangency-labs/solidcraft#36820): how a shell takes the rim of an open dome that
+    /// seams and splits cut in pieces.
+    pub whole_rims: WholeRims,
     /// Not upstream (tangency-labs/solidcraft#43041): whether the merge left a closed shell's inset
     /// open.
     pub open_insets: OpenInsets,
@@ -5110,7 +5240,9 @@ impl Kernel {
             narrow_gaps: NarrowGaps::default(),
             parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
+            flat_rims: FlatRims::default(),
             closed_ledges: ClosedLedges::default(),
+            whole_rims: WholeRims::default(),
             open_insets: OpenInsets::default(),
             curved_strips: CurvedStrips::default(),
             // (building cache trees makes no blend faces)
@@ -5320,7 +5452,9 @@ impl Kernel {
             narrow_gaps: NarrowGaps::default(),
             parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
+            flat_rims: FlatRims::default(),
             closed_ledges: ClosedLedges::default(),
+            whole_rims: WholeRims::default(),
             open_insets: OpenInsets::default(),
             curved_strips: CurvedStrips::default(),
             blend_face_log: None,

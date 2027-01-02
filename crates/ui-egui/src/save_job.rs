@@ -419,6 +419,11 @@ fn take_up_control(
             Ok(v) => {
                 let previous = app.session.path.clone();
                 app.session.adopt_save(&copy);
+                // The rebuild the save waited for, as a save run here takes it: the agent's next
+                // save has none to wait for. Not under a feature editor, which holds the design.
+                if !crate::timeline::holds_the_design(app) {
+                    app.session.take_rebuilds_of(&copy);
+                }
                 crate::control::post_design_saved(app, &copy.document_id, previous);
                 // An agent's save follows the preference too, unless the save already wrote them.
                 if !exported_with_save {
@@ -783,6 +788,13 @@ fn report_save_all_status(
     app.set_localized_status(status, false);
 }
 
+/// The warnings of a save's `reply` that the window shows. Not that display meshes were left out:
+/// the window asks for them with every save, and the design is complete without them.
+fn save_warnings(reply: &Value) -> impl Iterator<Item = &str> {
+    let preview = reply.get("preview_not_saved").and_then(Value::as_str);
+    reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(move |w| Some(*w) != preview)
+}
+
 /// Report Save All, and say what each saved design's reply warned of, as a single Save does, with
 /// the design's name. A failed save stays on the status line.
 fn report_save_all(
@@ -804,7 +816,7 @@ fn report_save_all(
         }
     }
     for (name, reply) in saved {
-        for warning in reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        for warning in save_warnings(reply) {
             app.set_localized_status(format!("{name}: {}", crate::i18n::tr_diagnostic(warning)), true);
         }
     }
@@ -1280,7 +1292,8 @@ fn finish_result(app: &mut SolveApp, command: &str, result: &Result<Value, Strin
 }
 
 /// Show the save's first warning as an error. An incomplete link check is not one: the save
-/// already said it as a Design links notice. Print faces the file left out (#30189) are said
+/// already said it as a Design links notice. Nor are display meshes left out
+/// ([`save_warnings`]). Print faces the file left out (#30189) are said
 /// first, and on the status line only in place of the plain "Saved" status: a signed or
 /// earlier-signature save, a Design links notice and "saved earlier" keep it, as does a warning
 /// said after it.
@@ -1296,7 +1309,7 @@ pub(crate) fn show_warning(app: &mut SolveApp, result: &Result<Value, String>) {
         crate::print_face_ui::say_left_out(app, text, show);
     }
     let links = v.get("link_warning").and_then(Value::as_str);
-    if let Some(first) = v["warnings"].as_array().and_then(|w| w.iter().filter_map(Value::as_str).find(|w| Some(*w) != links)) {
+    if let Some(first) = save_warnings(v).find(|w| Some(*w) != links) {
         app.set_status(first, true);
     }
 }
@@ -2522,6 +2535,16 @@ mod tests {
         h.app.status = None;
         super::show_warning(&mut h.app, &Ok(json!({"warnings": [links], "link_warning": links})));
         assert!(h.app.status.is_none(), "{:?}", h.app.status);
+        let preview = "The 3D preview for file browsers was not saved: Body1 was not drawn yet.";
+        super::show_warning(&mut h.app, &Ok(json!({"warnings": [preview], "preview_not_saved": preview})));
+        assert!(h.app.status.is_none(), "{:?}", h.app.status);
+        // Nor does Save All show it, while it still shows what else a design's save warned of.
+        let saved = [("Plain".to_string(), json!({"warnings": [preview], "preview_not_saved": preview}))];
+        super::report_save_all(&mut h.app, &saved, &["Plain.sc".into()], &[], &[], 0);
+        assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| !error && !text.contains("preview")), "{:?}", h.app.status);
+        let saved = [("Plain".to_string(), json!({"warnings": ["Model cache not saved.", preview], "preview_not_saved": preview}))];
+        super::report_save_all(&mut h.app, &saved, &["Plain.sc".into()], &[], &[], 0);
+        assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.contains("cache")), "{:?}", h.app.status);
         super::show_warning(&mut h.app, &Ok(json!({"warnings": ["Model cache not saved.", links], "link_warning": links})));
         assert_eq!(h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some(("Model cache not saved.", true)));
     }
@@ -2661,6 +2684,91 @@ mod tests {
         assert!(!worker_left.3, "saved");
         assert_eq!(entries_differing(&worker_file, &here_file), Vec::<String>::new());
         assert!(h.app.home.recent.iter().any(|r| r.as_str() == worker_file.to_str().unwrap()), "{:?}", h.app.home.recent);
+    }
+
+    /// A design another version saved, opened and given one more box (#45861): its rebuild beside
+    /// the window has not started, so a save has to wait for it.
+    fn still_to_be_rebuilt() -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let old = h.dir.join("Old.sc");
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/pattern-splits-two-0.71.0.sc"), &old).unwrap();
+        h.app.open_path_async(&old.to_string_lossy());
+        // A moving pointer keeps the window from being idle, so the rebuild does not start.
+        let began = std::time::Instant::now();
+        while !h.app.file_load.idle() && began.elapsed() < std::time::Duration::from_secs(120) {
+            h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(640.0, 400.0))]);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.app.session.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1, "corner": [500, 0, 0]})).unwrap();
+        assert!(h.app.session.recheck_waiting(), "the rebuild has not started");
+        h
+    }
+
+    /// #45861: an agent's save that has to wait for the design's rebuild waits on the save worker,
+    /// alone or as the last step of a batch. The window goes on, and the file and the reply are
+    /// those of a save on the window thread.
+    #[test]
+    fn an_agents_save_waits_for_a_rebuild_on_the_save_worker() {
+        let [here, worker] = [false, true].map(|off_thread| {
+            let mut h = still_to_be_rebuilt();
+            let path = h.dir.join("Plate.sc");
+            let reply = agent_save(&mut h, "file.save", json!({"path": path}), off_thread);
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert!(!h.app.session.rechecking(), "the next save has no rebuild to wait for");
+            (left_by_save(&h, &reply, &path), path, h)
+        });
+        assert_eq!(worker.0, here.0);
+        assert!(!worker.0.3, "saved");
+        assert_eq!(worker.2.app.session.doc.to_json(), here.2.app.session.doc.to_json());
+        assert_eq!(entries_differing(&worker.1, &here.1), Vec::<String>::new());
+
+        let mut h = still_to_be_rebuilt();
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        let path = h.dir.join("Batch.sc");
+        let sphere = json!({"command": "solid.sphere", "params": {"diameter": 1, "center": [600, 0, 0]}});
+        let steps = json!({"commands": [sphere, {"command": "file.save", "params": {"path": path}}]});
+        let (request, reply) = crate::control::ControlRequest::new("engine.batch", steps);
+        h.app.run_control(&h.ctx, request);
+        assert_eq!(h.app.saving.as_ref().map(super::Saving::command), Some("file.save"));
+        super::tick(&mut h.app, true);
+        let reply = reply.try_recv().unwrap();
+        assert!(!h.app.session.rechecking());
+        assert!(reply["ok"] == true && path.exists() && !h.app.session.is_dirty(), "{reply}");
+    }
+
+    /// #45861: such a save is answered only once it has ended. One that fails or is cancelled says
+    /// so, writes nothing and leaves the design to save, also once the rebuild is taken. An edit
+    /// made meanwhile is not in the file, stays in the design and leaves it to save.
+    #[test]
+    fn an_agents_save_beside_a_rebuild_that_fails_is_cancelled_or_meets_an_edit_loses_nothing() {
+        for (ends, folder) in [("failed", "missing"), ("cancelled", "."), ("edited", ".")] {
+            let mut h = still_to_be_rebuilt();
+            h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+            let (old, path) = (h.app.session.path.clone(), h.dir.join(folder).join("Plate.sc"));
+            let steps = h.app.session.doc.features.len();
+            let (request, reply) = crate::control::ControlRequest::new("engine.execute", json!({"command": "file.save", "params": {"path": path}}));
+            h.app.run_control(&h.ctx, request);
+            match ends {
+                "cancelled" => drop(crate::operations::control(&mut h.app, &json!({"cancel": "save:file.save"})).unwrap()),
+                "edited" => drop(h.app.session.execute("solid.sphere", &json!({"diameter": 1, "center": [600, 0, 0]})).unwrap()),
+                _ => {}
+            }
+            assert!(h.app.saving.is_some() && reply.try_recv().is_err(), "{ends}: answered once the save is taken up");
+            super::tick(&mut h.app, true);
+            let reply = reply.try_recv().unwrap();
+            h.app.session.settle_recheck(true);
+            let edited = ends == "edited";
+            assert_eq!((&reply["ok"], path.exists()), (&json!(edited), edited), "{ends}: {reply}");
+            assert!(h.app.session.is_dirty(), "{ends}: there is something to save");
+            assert_eq!(h.app.session.doc.features.len(), steps + usize::from(edited), "{ends}");
+            if edited {
+                let written = solidcraft_engine::io::read_design(&std::fs::read(&path).unwrap()).unwrap();
+                assert_eq!(written.features.len(), steps, "the sphere is not in the file");
+            } else {
+                assert_eq!(h.app.session.path, old, "{ends}: still the file it was opened from");
+            }
+        }
     }
 
     /// #29137: an agent's save that fails says so as one written on the window thread does: the
