@@ -7,8 +7,8 @@
     "ui.weld.notice.said_no_room_for_face": "No hay sitio junto a la costura para la cara pedida: se dibuja su marca plana.",
     "ui.weld.notice.said_no_root_in_bore": "No se coloca cordón de raíz: el dorso de esta costura queda en el taladro entre las paredes, donde no se puede soldar. La soldadura se hace solo desde fuera.",
     "ui.weld.notice.said_no_root_in_section": "No se coloca cordón de raíz: el dorso de esta costura queda dentro del perfil, donde no se puede soldar. La soldadura se hace solo desde fuera.",
-    "ui.weld.notice.said_no_stagger_mitre": "la costura de esta inglete da la vuelta completa, así que ambos lados son un solo cordón y sus tramos no se pueden alternar: desactiva Alternado",
-    "ui.weld.notice.said_no_stagger_root": "esta ranura se talla desde un lado, y la soldadura de su otro lado es una pasada sobre la raíz de estos tramos, así que no se pueden alternar: desactiva Alternado, o dale al otro lado una soldadura propia",
+    "ui.weld.notice.said_no_stagger_mitre": "la costura de este inglete da la vuelta completa, así que ambos lados son un solo cordón y sus tramos no se pueden alternar: desactiva Al tresbolillo",
+    "ui.weld.notice.said_no_stagger_root": "esta ranura se talla desde un lado, y la soldadura de su otro lado es una pasada sobre la raíz de estos tramos, así que no se pueden alternar: desactiva Al tresbolillo, o dale al otro lado una soldadura propia",
     "ui.weld.notice.said_none_under": "Ninguna pieza queda bajo {width} por {length} del agujero, entre las piezas de allí ni junto a ellas: la soldadura se deja abierta ahí.",
     "ui.weld.notice.said_not_cut_off": "No se corta en todas partes en las otras piezas: {where}.",
     "ui.weld.notice.said_notch_filled": "El cordón rellena la muesca bajo el chaflán, a ras del lado de la pieza: no se usa el tamaño indicado. Para una soldadura en ángulo de ese tamaño, elige el lado de la pieza en lugar del chaflán.",
@@ -149,6 +149,6 @@
     "ui.weld.notice.said_spots_pitch": "Los puntos {a} y {b} están a {is} entre centros: las chapas de {metal} de {sheet} de grosor piden al menos {least} ({source}). Es solo un aviso, la soldadura no cambia por él.",
     "ui.weld.notice.said_square_gap": "bordes rectos a {gap} en placas de {thick} de grosor: ISO 9692-1:2004 tabla 1 da a los bordes rectos soldados desde un lado una separación solo hasta {up_to} de grosor (ref. 1.2.2). Biselar los bordes para placas más gruesas",
     "ui.weld.notice.said_stagger_drifts": "La trayectoria de la soldadura mide {arrow} en el lado de la flecha y {other} en el otro: con el mismo paso en ambos, los tramos alternados no quedan enfrentados a los huecos en todo el recorrido.",
-    "ui.weld.notice.said_stake_edge": "el tramo {piece} de la soldadura de ojal sobrepasa el borde de la cara de la chapa superior; como máximo cabe un ancho de {fits}"
+    "ui.weld.notice.said_stake_edge": "el tramo {piece} de la soldadura por recalcado sobrepasa el borde de la cara de la chapa superior; como máximo cabe un ancho de {fits}"
   }
 }
