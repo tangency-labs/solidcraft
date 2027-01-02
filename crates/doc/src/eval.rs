@@ -42629,6 +42629,8 @@ pub mod living_hinge;
 pub(crate) mod loft_shape;
 #[path = "eval_net_edit.rs"]
 mod net_edit;
+#[path = "eval_own_surface.rs"]
+mod own_surface;
 #[path = "eval_release.rs"]
 mod release;
 #[path = "eval_shaft_spline.rs"]
@@ -45492,6 +45494,7 @@ fn eval_feature_on_any(
     let before_keeping = keeping_edges.then(|| (st.clone(), warning.clone()));
     let before_slivers = LeftOutSlivers::needs_snapshot(st, &f.kind).then(|| (st.clone(), warning.clone()));
     let forced = keeping_edges && keep_edges_forced_to_fail();
+    let before_shrinking = own_surface::asked(&f.kind).then(|| st.bodies.clone());
     // A Surface Fillet or Chamfer extends a surface that stops short of the other at every side the
     // other is cut along. Whether the seams of them all can be blended is known only once they
     // are, so where that is refused the feature is evaluated with the side nearest the other
@@ -45528,6 +45531,9 @@ fn eval_feature_on_any(
             &sides,
         )
     };
+    if let Some(before) = before_shrinking.filter(|_| result.is_ok()) {
+        result = own_surface::eval(&f.kind, &before, st, warning);
+    }
     // Rolled past only where keeping the edges changed what the kernel did: where none of its
     // blends kept edges (a round of several edges rolls past whatever is asked), the blends
     // rolling past are the ones that just failed, step for step, and fail the same way.
@@ -55702,6 +55708,7 @@ mod blend_failing_edge_diagnostic_tests {
                     drawn_polylines: false,
                     whole_curves: false,
                     swept_through: false,
+                    shrink_surface: false,
                 },
                 Some("SplitFace1"),
             )

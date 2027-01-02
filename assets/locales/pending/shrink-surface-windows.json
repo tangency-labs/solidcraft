@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.shrink_surface": "Shrink the surface to the face",
+    "ui.shrink_surface_tip": "The surface under a cut face ends where the face does, so Edit Face, Rebuild Surface and Match Surface can take the face. For freeform faces cut along their surface's own lines.\nWhile this is on, Untrim can't bring back the part cut away."
+  },
+  "ar": {
+    "ui.shrink_surface": "تقليص السطح إلى حدود الوجه",
+    "ui.shrink_surface_tip": "ينتهي السطح تحت الوجه المقصوص حيث ينتهي الوجه، فيمكن استخدام الوجه في تحرير الوجه وإعادة بناء السطح ومطابقة سطح. للأوجه الحرة المقصوصة على امتداد خطوط سطحها.\nما دام هذا الخيار مفعّلًا، لا يستطيع إلغاء القص استعادة الجزء المقصوص."
+  },
+  "de": {
+    "ui.shrink_surface": "Oberfläche auf die Fläche verkleinern",
+    "ui.shrink_surface_tip": "Die Oberfläche unter einer geschnittenen Fläche endet dort, wo die Fläche endet. So können Fläche bearbeiten, Fläche neu aufbauen und Flächenanpassung die Fläche verwenden. Für Freiformflächen, die entlang der eigenen Linien ihrer Oberfläche geschnitten sind.\nSolange dies aktiv ist, kann Trimmen aufheben den abgeschnittenen Teil nicht zurückholen."
+  },
+  "he": {
+    "ui.shrink_surface": "צמצום המשטח לגבולות הפאה",
+    "ui.shrink_surface_tip": "המשטח שמתחת לפאה חתוכה נגמר היכן שהפאה נגמרת, וכך אפשר להשתמש בפאה בעריכת פאה, בבנייה מחדש של משטח ובהתאמת משטח. לפאות חופשיות שנחתכו לאורך הקווים של המשטח עצמו.\nכל עוד האפשרות פעילה, ביטול גיזום לא יכול להחזיר את החלק שנחתך."
+  },
+  "ja": {
+    "ui.shrink_surface": "サーフェスを面に合わせて縮める",
+    "ui.shrink_surface_tip": "切断した面の下のサーフェスが面の端で終わるので、面を編集、サーフェス再構築、サーフェス一致でその面を使えます。サーフェス自身の線に沿って切断した自由曲面が対象です。\nオンの間は、トリム解除で切り取った部分を戻せません。"
+  },
+  "ko": {
+    "ui.shrink_surface": "서피스를 면에 맞게 줄이기",
+    "ui.shrink_surface_tip": "잘린 면 아래의 서피스가 면이 끝나는 곳에서 끝나므로 면 편집, 서피스 재구성, 서피스 일치에서 그 면을 사용할 수 있습니다. 서피스 자체의 선을 따라 자른 자유 곡면에 적용됩니다.\n켜져 있는 동안에는 트림 해제로 잘린 부분을 되돌릴 수 없습니다."
+  },
+  "vi": {
+    "ui.shrink_surface": "Thu mặt cong về vừa mặt",
+    "ui.shrink_surface_tip": "Mặt cong bên dưới mặt đã cắt kết thúc đúng nơi mặt kết thúc, nên Sửa mặt, Dựng lại mặt cong và Khớp mặt cong (Match Surface) có thể dùng mặt đó. Dành cho mặt tự do được cắt dọc theo các đường của chính mặt cong.\nKhi đang bật, Hủy cắt tỉa mặt cong (Untrim) không thể đưa phần đã cắt trở lại."
+  },
+  "zh": {
+    "ui.shrink_surface": "将曲面缩小到面",
+    "ui.shrink_surface_tip": "被切割的面下方的曲面在面的边界处结束，因此编辑面、重建曲面和曲面匹配都可以使用该面。适用于沿曲面自身的线切割的自由曲面。\n开启时，取消修剪无法恢复被切掉的部分。"
+  }
+}

@@ -2980,7 +2980,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             let offset = crate::dialogs::length_default(&app.session, "5");
             enter |= match k {
                 crate::dialogs_surface::Surf::Untrim { .. } => crate::dialogs_surface::untrim_rows(app, host, k, &d.inputs),
-                _ => crate::dialogs_surface::rows(host, k, &mut d.inputs, &mut d.active, &mut d.mode_drafts, offset),
+                _ => {
+                    let cuts = !matches!(k, crate::dialogs_surface::Surf::Extend { .. }) && crate::dialogs_surface::cuts_a_spline(app, k, &d.inputs);
+                    crate::dialogs_surface::rows(host, k, &mut d.inputs, &mut d.active, &mut d.mode_drafts, offset, cuts)
+                }
             };
             if matches!(k, crate::dialogs_surface::Surf::Stitch { .. }) {
                 crate::dialogs_surface::stitch_warning(app, host);

@@ -5403,7 +5403,7 @@ fn trim_dialog_takes_curves_several_keep_points_and_another_surface() {
     let back = crate::dialogs::for_feature(&app, fid, None).unwrap();
     assert!(matches!(
         back.kind,
-        Kind::Surface(crate::dialogs_surface::Surf::Trim { stitch: true, extend: false, direction: None, face_normal: false })
+        Kind::Surface(crate::dialogs_surface::Surf::Trim { stitch: true, extend: false, direction: None, face_normal: false, .. })
     ));
     let counts: Vec<usize> = back.inputs.iter().map(|i| i.items.len()).collect();
     assert_eq!(counts, [1, 0, 1, 1, 1]);

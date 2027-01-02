@@ -237,7 +237,7 @@ fn a_saved_direction_is_kept_until_unticked() {
     edit(&mut h, "Slanted");
     let d = h.app.dialog.as_ref().unwrap();
     assert!(
-        matches!(d.kind, Kind::Surface(Surf::SplitFace { direction: Some(v), keep_direction: true }) if v == Vec3::new(0.0, 0.6, 0.8)),
+        matches!(d.kind, Kind::Surface(Surf::SplitFace { direction: Some(v), keep_direction: true, .. }) if v == Vec3::new(0.0, 0.6, 0.8)),
         "{:?}",
         d.kind
     );
@@ -625,7 +625,7 @@ fn card_shown(id: &str) -> bool {
 /// The dialog's values: the picks of each input and the saved direction with its tick.
 fn values(h: &Harness) -> (Vec<Vec<Sel>>, Option<Vec3>, bool) {
     let d = h.app.dialog.as_ref().expect("the dialog is open");
-    let Kind::Surface(Surf::SplitFace { direction, keep_direction }) = &d.kind else { panic!("{:?}", d.kind) };
+    let Kind::Surface(Surf::SplitFace { direction, keep_direction, .. }) = &d.kind else { panic!("{:?}", d.kind) };
     (d.inputs.iter().map(|i| i.items.clone()).collect(), *direction, *keep_direction)
 }
 

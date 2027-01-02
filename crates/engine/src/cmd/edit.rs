@@ -7692,6 +7692,17 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
     {
         parameters.entry("extend_target").or_insert_with(|| json!(true));
     }
+    // An edit that doesn't say whether the cut face gets a surface of its own (#36722) keeps what the
+    // feature had.
+    let shrinks = match &old.kind {
+        FeatureKind::SurfaceTrim { shrink_surface, .. } => *shrink_surface && cid == "surface.trim",
+        FeatureKind::SurfaceExtend { shrink_surface, .. } => *shrink_surface && cid == "surface.extend",
+        FeatureKind::SplitFace { shrink_surface, .. } => *shrink_surface && cid == "solid.split_face",
+        _ => false,
+    };
+    if shrinks && let Some(parameters) = params.as_object_mut() {
+        parameters.entry("shrink_surface").or_insert_with(|| json!(true));
+    }
     // The Surface Offset window has no choice of corners (#32027): an edit that names none keeps
     // the feature's, and one saved before it keeps moving each face on its own.
     if let FeatureKind::SurfaceOffset { corners, .. } = &old.kind
