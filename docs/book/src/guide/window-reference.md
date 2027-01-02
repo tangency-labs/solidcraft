@@ -27,7 +27,9 @@ view** row and F2 still work.
 **Duplicate** in a design tab's right-click menu
 opens a copy of the design in a new tab next to it, named "… copy" and not saved yet. **Save**
 and **Save As…** in the same menu save that tab's design (it is shown first), as the File menu's
-do. With a design's views shown as tabs inside its tab, the chevron right after its + folds them
+do. **Show in folder** opens the folder the design is saved in; it is greyed out for a design
+not saved yet, and the web app leaves it out.
+With a design's views shown as tabs inside its tab, the chevron right after its + folds them
 away to save room, leaving the design's name and how many views it has; the chevron brings them
 back.
 
