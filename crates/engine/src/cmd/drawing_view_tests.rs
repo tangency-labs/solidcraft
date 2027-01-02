@@ -9076,6 +9076,135 @@ fn an_overlay_draws_symbols_for_a_thread_the_active_configuration_suppresses() {
     assert!(volumes.iter().all(|volume| (volume - bare).abs() < 1e-3), "{volumes:?} for {bare}");
 }
 
+/// A plate and, beside it, the 8 mm shaft Shaft, 20 mm long, which slider Lift holds by the groove of its cut
+/// M8, T. The configuration Threaded has T and Lift. Blank, the active one, suppresses T, and Lift too where
+/// `suppressed`, else Lift is in error there. Motion study Slide slides the shaft 3 mm towards the plate by step
+/// 10, in Threaded from step 5. With `other`, a second part has a cut thread in both. And its front view, which
+/// is set to thread symbols.
+fn shaft_held_by_its_groove(suppressed: bool, other: bool) -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 2, "body_name": "Plate"}));
+    run(&mut s, "component.create", json!({"name": "Rod", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "base": [60, 10, 0], "body_name": "Shaft", "operation": "new"}));
+    let thread = json!({"name": "T", "face": [64, 10, 10], "designation": "M8", "length": 6, "from": [64, 10, 20], "modeled": true});
+    run(&mut s, "solid.thread", thread);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    if other {
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 5, "base": [30, 40, 0], "body_name": "Other", "operation": "new"}));
+        let thread = json!({"name": "U", "face": [33, 40, 2], "designation": "M6", "length": 2, "from": [33, 40, 5], "modeled": true});
+        run(&mut s, "solid.thread", thread);
+    }
+    let groove = json!({"occurrence": "Rod", "face": [60, 13.7404, 13.9027]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "name": "Lift", "a": 0, "b": "Rod", "at": groove}));
+    run(&mut s, "config.configure", if suppressed { json!({"features": ["T"], "joints": ["Lift"]}) } else { json!({"features": ["T"]}) });
+    for (name, blank) in [("Threaded", false), ("Blank", true)] {
+        let with_joint = json!({"suppress:T": blank, "suppress_joint:Lift": blank});
+        let values = if suppressed { with_joint } else { json!({"suppress:T": blank}) };
+        run(&mut s, "config.row", json!({"name": name, "values": values}));
+    }
+    let keys = json!([{"joint": "Lift", "points": [[0, 0], [10, 3]]}]);
+    run(&mut s, "motion.study", json!({"name": "Slide", "steps": 10, "keys": keys, "configs": [{"step": 5, "config": "Threaded"}]}));
+    run(&mut s, "config.activate", json!({"row": "Blank"}));
+    let (mut s, [front, ..]) = three_views_of(s);
+    edit_view(&mut s, front, json!({"thread_symbols": true}));
+    (s, front)
+}
+
+/// What a view of [`shaft_held_by_its_groove`] is set to for each way it shows Threaded, and how far each slides
+/// the shaft: the configuration, the same with Lift at 3, a step of Slide, and an overlay of that step.
+fn views_of_the_held_shaft() -> [(&'static str, Value, f64); 4] {
+    let step = json!({"study": "Slide", "step": 10});
+    let lifted = json!([{"joint": "Lift", "values": [3]}]);
+    [
+        ("the configuration", json!({"configuration": "Threaded"}), 0.0),
+        ("with a position", json!({"pose": lifted}), 3.0),
+        ("a step", json!({"configuration": "active", "pose": step}), 3.0),
+        ("an overlay", json!({"pose": "designed", "overlays": [step]}), 3.0),
+    ]
+}
+
+/// How far `view` of [`shaft_held_by_its_groove`] draws the shaft from where the design has it, the shaft's volume
+/// there, and how often its thread is listed as a symbol: in the view's overlay, where it has one.
+fn drawn_shaft(s: &Session, view: u64) -> (f64, f64, usize) {
+    let view = crate::drawing_view::drawn_view(s, s.drawing("test").unwrap(), view).unwrap();
+    let mut sessions = ViewSessions::new(s);
+    let own = crate::drawing_view::shown_by(&mut sessions, &view).unwrap();
+    let drawn = crate::drawing_view::overlays(&mut sessions, &view, &own);
+    let choice = match drawn.first() {
+        Some((choice, set)) => {
+            assert!(set.as_ref().is_ok_and(|moved| moved.bodies.len() == 1), "the overlay draws the shaft alone");
+            choice.clone()
+        }
+        None => sessions.choice(&view),
+    };
+    let from = sessions.drawing(&choice).unwrap().0;
+    let along = |s: &Session| s.doc.occurrences.first().unwrap().transform[3][0];
+    let state = from.model.state();
+    let volume = state.body("Shaft").unwrap().body.volume_at(1e-3).unwrap();
+    (along(s) - along(from), volume, state.threads.iter().filter(|thread| thread.body == "Shaft").count())
+}
+
+/// #46919: with thread symbols, a part is where its cut thread has it though its joint stands on the groove the
+/// symbol stands for. Neither is in the active Blank: its joint is suppressed there, or in error. The view is not
+/// refused, and its shaft doesn't stay behind.
+#[test]
+fn thread_symbols_leave_a_part_where_a_joint_on_the_groove_puts_it() {
+    for suppressed in [true, false] {
+        let (mut s, front) = shaft_held_by_its_groove(suppressed, false);
+        for (what, set, slid) in views_of_the_held_shaft() {
+            edit_view(&mut s, front, set);
+            assert_eq!(scene_entry(&mut s, front), (json!("drawn"), Value::Null), "{what}, Lift suppressed in Blank: {suppressed}");
+            let (by, ..) = drawn_shaft(&s, front);
+            assert!((by - slid).abs() < 1e-6, "{what}, Lift suppressed in Blank: {suppressed}: {by} mm for {slid}");
+        }
+    }
+}
+
+/// #46919: and its thread is drawn as the symbol, once and with no groove: the shaft is the bare 8 mm one. So it
+/// is where another part has a cut thread in the active Blank too, which refused these views before.
+#[test]
+fn a_thread_is_a_symbol_though_a_joint_stands_on_its_groove() {
+    let bare = std::f64::consts::PI * 16.0 * 20.0;
+    for (suppressed, other) in [(true, false), (false, false), (true, true)] {
+        let (mut s, front) = shaft_held_by_its_groove(suppressed, other);
+        for (what, set, slid) in views_of_the_held_shaft() {
+            edit_view(&mut s, front, set);
+            let what = format!("{what}, Lift suppressed in Blank: {suppressed}, another thread: {other}");
+            assert_eq!(scene_entry(&mut s, front), (json!("drawn"), Value::Null), "{what}");
+            let (by, volume, listed) = drawn_shaft(&s, front);
+            assert!((by - slid).abs() < 1e-6 && (volume - bare).abs() < 1e-3, "{what}: {by} mm for {slid}, {volume} for {bare}");
+            assert_eq!(listed, 1, "{what}");
+        }
+    }
+}
+
+/// #46919: a motion study's step in Threaded, where a round stands on the groove's edge, is drawn with the symbol
+/// while the active Blank suppresses both, and says what fails without the groove, as a view of Threaded does.
+#[test]
+fn a_step_with_a_round_on_the_groove_is_drawn_with_the_symbol() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "body_name": "Shaft"}));
+    let thread = json!({"name": "T", "face": [4, 0, 10], "designation": "M8", "length": 6, "from": [4, 0, 20], "modeled": true});
+    run(&mut s, "solid.thread", thread);
+    run(&mut s, "solid.fillet", json!({"name": "X", "edges": [[0, 4, 14]], "radius": 0.1}));
+    run(&mut s, "config.configure", json!({"features": ["T", "X"]}));
+    for (name, blank) in [("Threaded", false), ("Blank", true)] {
+        run(&mut s, "config.row", json!({"name": name, "values": {"suppress:T": blank, "suppress:X": blank}}));
+    }
+    run(&mut s, "motion.study", json!({"name": "Cut", "steps": 10, "configs": [{"step": 5, "config": "Threaded"}]}));
+    run(&mut s, "config.activate", json!({"row": "Blank"}));
+    let (mut s, [front, ..]) = three_views_of(s);
+    let says = [
+        (json!({"configuration": "Threaded"}), "its configuration `Threaded`, with its threads as symbols, rebuilds with 1 failing feature"),
+        (json!({"configuration": "active", "pose": {"study": "Cut", "step": 5}}), "with its threads as symbols it rebuilds with 1 failing feature"),
+    ];
+    edit_view(&mut s, front, json!({"thread_symbols": true}));
+    for (set, why) in says {
+        edit_view(&mut s, front, set);
+        assert_eq!(scene_entry(&mut s, front), (json!("drawn"), json!(why)));
+    }
+}
+
 /// A view's list of failing features is that of the copy it draws: the sphere that fails in its
 /// row, and that its motion study's step puts right, is not listed (#30710).
 #[test]
