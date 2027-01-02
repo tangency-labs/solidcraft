@@ -922,72 +922,95 @@ fn to_polyline(p: Point, line: &[Point], from: &mut usize) -> f64 {
     best
 }
 
-/// Asserts that `chain`, made for the curve `at` over `[from, to]`, is within `tolerance` of it
+/// Precomputed dense curve samples + sag/slack, shared across all tolerances checked on one curve.
+struct DenseCurve {
+    points: Vec<Point>,
+    sag: f64,
+    slack: f64,
+}
+
+impl DenseCurve {
+    fn of(at: &dyn Fn(f64) -> Point, from: f64, to: f64) -> Self {
+        let points: Vec<Point> = (0..=DENSE).map(|i| at(from + (to - from) * i as f64 / DENSE as f64)).collect();
+        let size = points.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
+        let slack = 1e-12 * (1.0 + size);
+        // A chord's sag is about an eighth of the second difference of its neighbours; a quarter is
+        // taken.
+        let sag =
+            points.windows(3).map(|w| (w[0][0] - 2.0 * w[1][0] + w[2][0]).det_hypot(w[0][1] - 2.0 * w[1][1] + w[2][1])).fold(0.0_f64, f64::max) / 4.0;
+        Self { points, sag, slack }
+    }
+}
+
+/// Asserts that `chain`, made for the curve sampled in `dense`, is within `tolerance` of it
 /// both ways, against `DENSE` points of the curve: each dense point within the tolerance of the
 /// chain, and the points at a quarter, a half and three quarters of each chord within the
 /// tolerance of the dense points' polyline plus that polyline's own sag; each allowing for the
 /// rounding of the points.
-fn assert_within(name: &str, chain: &[Point], at: &dyn Fn(f64) -> Point, from: f64, to: f64, tolerance: f64) {
-    let dense: Vec<Point> = (0..=DENSE).map(|i| at(from + (to - from) * i as f64 / DENSE as f64)).collect();
-    let size = dense.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
-    let slack = 1e-12 * (1.0 + size);
-    // A chord's sag is about an eighth of the second difference of its neighbours; a quarter is
-    // taken.
-    let sag =
-        dense.windows(3).map(|w| (w[0][0] - 2.0 * w[1][0] + w[2][0]).det_hypot(w[0][1] - 2.0 * w[1][1] + w[2][1])).fold(0.0_f64, f64::max) / 4.0;
+fn assert_within_dense(name: &str, chain: &[Point], dense: &DenseCurve, tolerance: f64) {
     let mut k = 0;
-    for (i, &p) in dense.iter().enumerate() {
+    for (i, &p) in dense.points.iter().enumerate() {
         let d = to_polyline(p, chain, &mut k);
-        assert!(d <= tolerance + slack, "{name}: the dense point {i} is {d} from the chain (tolerance {tolerance})");
+        assert!(d <= tolerance + dense.slack, "{name}: the dense point {i} is {d} from the chain (tolerance {tolerance})");
     }
     let mut k = 0;
     for (i, pair) in chain.windows(2).enumerate() {
         for s in [0.25, 0.5, 0.75] {
             let c = [pair[0][0] + s * (pair[1][0] - pair[0][0]), pair[0][1] + s * (pair[1][1] - pair[0][1])];
-            let d = to_polyline(c, &dense, &mut k);
-            assert!(d <= tolerance + sag + slack, "{name}: chord {i} at {s} is {d} from the curve (tolerance {tolerance}, sag {sag})");
+            let d = to_polyline(c, &dense.points, &mut k);
+            assert!(
+                d <= tolerance + dense.sag + dense.slack,
+                "{name}: chord {i} at {s} is {d} from the curve (tolerance {tolerance}, sag {})",
+                dense.sag
+            );
         }
     }
 }
 
-/// One curve of the chord oracle: the old sampling against the proved one, counted, and the proved
-/// chain checked against dense points of the curve.
-fn compare_chains(
+/// One curve of the chord oracle across `tolerances`: computes the 20,000-point dense curve once
+/// and checks every tolerance against it.
+#[allow(clippy::too_many_arguments)]
+fn compare_chains_multi(
     counts: &mut Chains,
-    name: &str,
+    label: &str,
     at: &dyn Fn(f64) -> Point,
     off: &dyn Fn(f64, Point) -> f64,
     bend: &dyn Fn(f64, f64) -> Bend,
     from: f64,
     to: f64,
-    tolerance: f64,
+    tolerances: &[f64],
 ) {
-    let Ok(old) = old_sampled(at, from, to, tolerance) else {
-        return;
-    };
-    counts.curves += 1;
-    let proved = match sampled(at, off, bend, from, to, tolerance) {
-        Ok(proved) => proved,
-        Err(e) => {
-            counts.refused += 1;
-            counts.first.get_or_insert_with(|| format!("{name}: refused, {e}"));
-            return;
+    let mut dense: Option<DenseCurve> = None;
+    for &tolerance in tolerances {
+        let Ok(old) = old_sampled(at, from, to, tolerance) else {
+            continue;
+        };
+        let name = format!("{label} at {tolerance}");
+        counts.curves += 1;
+        let proved = match sampled(at, off, bend, from, to, tolerance) {
+            Ok(proved) => proved,
+            Err(e) => {
+                counts.refused += 1;
+                counts.first.get_or_insert_with(|| format!("{name}: refused, {e}"));
+                continue;
+            }
+        };
+        let n = old.len();
+        if proved.len() < n {
+            counts.coarser += 1;
+            counts.first.get_or_insert_with(|| format!("{name}: {} points, old {n}", proved.len()));
         }
-    };
-    let n = old.len();
-    if proved.len() < n {
-        counts.coarser += 1;
-        counts.first.get_or_insert_with(|| format!("{name}: {} points, old {n}", proved.len()));
+        if proved.len() > 4 * n + 16 {
+            counts.too_many += 1;
+            counts.first.get_or_insert_with(|| format!("{name}: {} points, old {n}", proved.len()));
+        }
+        if proved != old {
+            counts.grew += 1;
+        }
+        counts.largest = counts.largest.max(proved.len() as f64 / n as f64);
+        let d = dense.get_or_insert_with(|| DenseCurve::of(at, from, to));
+        assert_within_dense(&name, &proved, d, tolerance);
     }
-    if proved.len() > 4 * n + 16 {
-        counts.too_many += 1;
-        counts.first.get_or_insert_with(|| format!("{name}: {} points, old {n}", proved.len()));
-    }
-    if proved != old {
-        counts.grew += 1;
-    }
-    counts.largest = counts.largest.max(proved.len() as f64 / n as f64);
-    assert_within(name, &proved, at, from, to, tolerance);
 }
 
 /// Every chord of an external tooth's fillet and flank and of a hub's flank is proved within the
@@ -998,7 +1021,7 @@ fn compare_chains(
 #[test]
 fn the_flank_and_fillet_chains_are_proved_and_never_coarser() -> crate::Result<()> {
     const TOLERANCES: [f64; 3] = [1e-3, 1e-5, 1e-7];
-    let mut counts = Chains::default();
+    let mut externals = Vec::new();
     let mut hubs = Vec::new();
     for e in corpus() {
         let Ok(flank) = e.flank() else { continue };
@@ -1006,47 +1029,81 @@ fn the_flank_and_fillet_chains_are_proved_and_never_coarser() -> crate::Result<(
         if hubs.len() < 40
             && let Ok(hub) = hub_for(&e, &fit())
         {
-            hubs.push(hub);
+            hubs.push((hub, lift(hub.flank())?));
         }
-        for tolerance in TOLERANCES {
-            compare_chains(
-                &mut counts,
-                &format!("the fillet of {e:?} at {tolerance}"),
-                &|phi| fillet.point(phi),
-                &|phi, p| fillet.off(phi, p),
-                &|lo, hi| fillet.bend(lo, hi),
-                fillet.phi_root,
-                fillet.phi_join,
-                tolerance,
-            );
-            compare_chains(
-                &mut counts,
-                &format!("the flank of {e:?} at {tolerance}"),
-                &|v| flank.point(v),
-                &|v, p| flank.off(v, p),
-                &|lo, hi| flank.bend(lo, hi),
-                flank.from,
-                flank.to,
-                tolerance,
-            );
-        }
+        externals.push((e, flank, fillet));
     }
     assert_eq!(hubs.len(), 40, "hubs of the corpus");
-    for hub in &hubs {
-        let flank = lift(hub.flank())?;
-        for tolerance in TOLERANCES {
-            compare_chains(
-                &mut counts,
-                &format!("the flank of {hub:?} at {tolerance}"),
-                &|roll| flank.point(roll),
-                &|roll, p| flank.off(roll, p),
-                &|lo, hi| flank.bend(lo, hi),
-                flank.from,
-                flank.to,
-                tolerance,
-            );
+    let total = externals.len() + hubs.len();
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(total).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let merged = std::sync::Mutex::new(Chains::default());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        let mut local = Chains::default();
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx < externals.len() {
+                                let (ref e, ref flank, ref fillet) = externals[idx];
+                                compare_chains_multi(
+                                    &mut local,
+                                    &format!("the fillet of {e:?}"),
+                                    &|phi| fillet.point(phi),
+                                    &|phi, p| fillet.off(phi, p),
+                                    &|lo, hi| fillet.bend(lo, hi),
+                                    fillet.phi_root,
+                                    fillet.phi_join,
+                                    &TOLERANCES,
+                                );
+                                compare_chains_multi(
+                                    &mut local,
+                                    &format!("the flank of {e:?}"),
+                                    &|v| flank.point(v),
+                                    &|v, p| flank.off(v, p),
+                                    &|lo, hi| flank.bend(lo, hi),
+                                    flank.from,
+                                    flank.to,
+                                    &TOLERANCES,
+                                );
+                            } else if idx < total {
+                                let (ref hub, ref flank) = hubs[idx - externals.len()];
+                                compare_chains_multi(
+                                    &mut local,
+                                    &format!("the flank of {hub:?}"),
+                                    &|roll| flank.point(roll),
+                                    &|roll, p| flank.off(roll, p),
+                                    &|lo, hi| flank.bend(lo, hi),
+                                    flank.from,
+                                    flank.to,
+                                    &TOLERANCES,
+                                );
+                            } else {
+                                break;
+                            }
+                        }
+                        let mut g = merged.lock().unwrap();
+                        g.curves += local.curves;
+                        g.coarser += local.coarser;
+                        g.too_many += local.too_many;
+                        g.refused += local.refused;
+                        g.grew += local.grew;
+                        g.largest = g.largest.max(local.largest);
+                        if g.first.is_none() {
+                            g.first = local.first;
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
+    let counts = merged.into_inner().unwrap();
     assert!(counts.curves > 0, "{counts:?}");
     assert_eq!((counts.coarser, counts.too_many, counts.refused), (0, 0, 0), "{counts:?}");
     Ok(())

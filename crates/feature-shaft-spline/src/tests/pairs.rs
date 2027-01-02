@@ -26,40 +26,88 @@ fn fit(side_clearance: f64) -> Fit {
     Fit { side_clearance, hub_addendum: 0.5, tip_clearance: 0.2, hub_fillet_radius: 0.3, form_clearance: 0.05 }
 }
 
-fn shaft_in_hub(side_clearance: f64, turned: f64) -> crate::Result<Option<Gap>> {
-    let shaft = shaft();
-    let hub = hub_for(&shaft, &fit(side_clearance))?;
-    let hub_body = Body::new(hub.outline(TOLERANCE)?.points(), Material::Outside)?;
-    gap(&body(&shaft)?.placed(turned, [0.0, 0.0]), &hub_body, 0.5)
-}
-
 #[test]
 fn a_shaft_sits_in_its_hub_with_the_clearance_asked_for() -> crate::Result<()> {
     // Between flanks the play asked for on the pitch circle appears turned by the pressure angle,
     // half on each side.
-    for side in [0.06, 0.02, 0.2] {
-        let each_side = side * (30f64.to_radians()).det_cos() / 2.0;
-        let found = shaft_in_hub(side, 0.0)?.expect("within reach");
-        assert!((found.distance - each_side).abs() < 2e-6, "gap {} for {each_side}", found.distance);
+    let s = shaft();
+    let (shaft_body, hubs) = std::thread::scope(|sc| {
+        let h_shaft = sc.spawn(|| body(&s));
+        let h_hubs: Vec<_> = [0.06, 0.02, 0.2, 0.0]
+            .into_iter()
+            .map(|side| {
+                sc.spawn(move || -> crate::Result<(f64, Body)> {
+                    let hub = hub_for(&s, &fit(side))?;
+                    let hub_body = Body::new(hub.outline(TOLERANCE)?.points(), Material::Outside)?;
+                    Ok((side, hub_body))
+                })
+            })
+            .collect();
+        let shaft_body = h_shaft.join().unwrap();
+        let hubs: crate::Result<Vec<_>> = h_hubs.into_iter().map(|h| h.join().unwrap()).collect();
+        (shaft_body, hubs)
+    });
+    let shaft_body = shaft_body?;
+    let hubs = hubs?;
+    let results: crate::Result<Vec<_>> = std::thread::scope(|sc| {
+        let handles: Vec<_> = hubs
+            .iter()
+            .map(|(side, hub_body)| {
+                let shaft_body = &shaft_body;
+                sc.spawn(move || -> crate::Result<(f64, Option<Gap>)> { Ok((*side, gap(&shaft_body.placed(0.0, [0.0, 0.0]), hub_body, 0.5)?)) })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for (side, found) in results? {
+        if side == 0.0 {
+            // No clearance: the flanks touch on both sides and nothing overlaps.
+            let tight = found.expect("touching");
+            assert!(tight.distance.abs() < 2e-6, "{}", tight.distance);
+        } else {
+            let each_side = side * (30f64.to_radians()).det_cos() / 2.0;
+            let found = found.expect("within reach");
+            assert!((found.distance - each_side).abs() < 2e-6, "gap {} for {each_side}", found.distance);
+        }
     }
-    // No clearance: the flanks touch on both sides and nothing overlaps.
-    let tight = shaft_in_hub(0.0, 0.0)?.expect("touching");
-    assert!(tight.distance.abs() < 2e-6, "{}", tight.distance);
     Ok(())
 }
 
 #[test]
 fn a_shaft_turns_in_its_hub_by_half_the_play_and_no_further() -> crate::Result<()> {
-    let (side, pitch_radius) = (0.06, shaft().pitch_radius()?);
+    let s = shaft();
+    let (side, pitch_radius) = (0.06, s.pitch_radius()?);
     let half_play = side / 2.0 / pitch_radius; // the angle
-    let touching = shaft_in_hub(side, half_play)?.expect("touching");
+    let (shaft_body, hub_body) = std::thread::scope(|sc| {
+        let h_hub = sc.spawn(|| -> crate::Result<Body> {
+            let hub = hub_for(&s, &fit(side))?;
+            Body::new(hub.outline(TOLERANCE)?.points(), Material::Outside)
+        });
+        let shaft_body = body(&s);
+        (shaft_body, h_hub.join().unwrap())
+    });
+    let (shaft_body, hub_body) = (shaft_body?, hub_body?);
+    let angles = [half_play, 0.5 * half_play, 1.5 * half_play, TAU / 20.0];
+    let gaps: crate::Result<Vec<Option<Gap>>> = std::thread::scope(|sc| {
+        let handles: Vec<_> = angles
+            .into_iter()
+            .map(|turned| {
+                let shaft_body = &shaft_body;
+                let hub_body = &hub_body;
+                sc.spawn(move || gap(&shaft_body.placed(turned, [0.0, 0.0]), hub_body, 0.5))
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let [touching, free, jammed, next] = gaps?.try_into().unwrap();
+    let touching = touching.expect("touching");
     assert!(touching.distance.abs() < 2e-6, "{}", touching.distance);
-    let free = shaft_in_hub(side, 0.5 * half_play)?.expect("within reach");
+    let free = free.expect("within reach");
     assert!(free.distance > 0.005);
-    let jammed = shaft_in_hub(side, 1.5 * half_play)?.expect("overlapping");
+    let jammed = jammed.expect("overlapping");
     assert!(jammed.distance < -0.005, "{}", jammed.distance);
     // Turned by a whole pitch it is the same fit again.
-    let next = shaft_in_hub(side, TAU / 20.0)?.expect("within reach");
+    let next = next.expect("within reach");
     assert!((next.distance - side * (30f64.to_radians()).det_cos() / 2.0).abs() < 2e-6);
     Ok(())
 }
