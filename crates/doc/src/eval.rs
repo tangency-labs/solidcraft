@@ -24673,7 +24673,7 @@ fn with_names_as_kept(doc: &Document, st: &ModelState, f: &Feature, warning: Opt
     let mut left = warning?;
     for note in [other_edge_by_name_note(&f.kind, edges.len()), only_by_place_note(&f.kind, edges.len())] {
         if !said.iter().any(|w| w.contains(&note)) {
-            left = without_notes(left, &note, "");
+            left = without_notes(left, &note, &note);
         }
     }
     (!left.is_empty()).then_some(left)
