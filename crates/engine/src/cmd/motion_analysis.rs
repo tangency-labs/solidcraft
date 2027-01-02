@@ -101,6 +101,69 @@ pub(in crate::cmd) fn play(
     play_rebuilding(s, raw, n, contact, false, cmd, each)
 }
 
+/// The exact study steps `motion.interference` evaluates: from `keyframes_only`, `step_stride`,
+/// or `samples` (default: every step up to `MAX_SAMPLES`).
+fn interference_steps(p: &Value, m: &MotionStudy, cmd: &str) -> Result<Vec<f64>> {
+    let has_samples = p.get("samples").is_some_and(|v| !v.is_null());
+    let stride = match p.get("step_stride") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let n =
+                v.as_u64().filter(|n| (1..=u64::from(u32::MAX)).contains(n)).ok_or_else(|| bad(cmd, "`step_stride` must be a whole number >= 1"))?;
+            Some(n as u32)
+        }
+    };
+    let keyframes_only = match p.get("keyframes_only") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`keyframes_only` must be true or false"))?,
+    };
+    let mode_count = usize::from(has_samples) + usize::from(stride.is_some()) + usize::from(keyframes_only);
+    if mode_count > 1 {
+        return Err(bad(cmd, "give at most one of `samples`, `step_stride`, or `keyframes_only`"));
+    }
+    if m.steps == 0 {
+        return Err(bad(cmd, "the study has no steps"));
+    }
+    if keyframes_only {
+        let max_step = f64::from(m.steps);
+        let mut steps: Vec<f64> = vec![0.0, max_step];
+        for track in &m.keys {
+            for &(s, _) in &track.points {
+                if s.is_finite() {
+                    steps.push(s.clamp(0.0, max_step));
+                }
+            }
+        }
+        for c in &m.configs {
+            steps.push(f64::from(c.step.min(m.steps)));
+        }
+        for mp in &m.params {
+            steps.push(f64::from(mp.step.min(m.steps)));
+        }
+        steps.sort_by(f64::total_cmp);
+        steps.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
+        if steps.len() > MAX_SAMPLES {
+            steps.truncate(MAX_SAMPLES);
+            if let Some(last) = steps.last_mut() {
+                *last = max_step;
+            }
+        }
+        return Ok(steps);
+    }
+    if let Some(stride) = stride {
+        let mut steps: Vec<f64> = Vec::new();
+        let mut cur: u32 = 0;
+        while cur < m.steps && steps.len() + 1 < MAX_SAMPLES {
+            steps.push(f64::from(cur));
+            cur = cur.saturating_add(stride);
+        }
+        steps.push(f64::from(m.steps));
+        return Ok(steps);
+    }
+    let n = samples(p, m, 2, cmd)?;
+    Ok((0..n).map(|k| step_of(m, k, n)).collect())
+}
+
 /// [`play`], with the copy's model rebuilt after each drive when `rebuild`: for a check that
 /// reads a body whose shape follows the joints (a cable's), which moving its mesh does not place.
 /// The rebuild solves no joints, so parts stand where the drive placed them.
@@ -108,6 +171,20 @@ pub(in crate::cmd) fn play_rebuilding(
     s: &Session,
     raw: &MotionStudy,
     n: usize,
+    contact: bool,
+    rebuild: bool,
+    cmd: &str,
+    each: impl FnMut(&Session, usize, bool) -> Result<bool>,
+) -> Result<Stopped> {
+    let steps: Vec<f64> = (0..n).map(|k| step_of(raw, k, n)).collect();
+    play_rebuilding_at(s, raw, &steps, contact, rebuild, cmd, each)
+}
+
+/// Like [`play_rebuilding`], evaluating the explicit study `steps` in order.
+fn play_rebuilding_at(
+    s: &Session,
+    raw: &MotionStudy,
+    steps: &[f64],
     contact: bool,
     rebuild: bool,
     cmd: &str,
@@ -123,8 +200,7 @@ pub(in crate::cmd) fn play_rebuilding(
     let mut m = if raw.has_model_keys() { raw.clone() } else { super::resolve_study(&t, raw, cmd)? };
     let given = keyed(raw);
     let mut unmoved = Vec::new();
-    for k in 0..n {
-        let step = step_of(raw, k, n);
+    for (k, &step) in steps.iter().enumerate() {
         let rebuilt = applier.apply(&mut t, raw, step, cmd)?;
         if rebuilt && !contact {
             t.doc_mut().assembly.contact_enabled = false;
@@ -372,7 +448,7 @@ impl Collision {
 }
 
 /// Contiguous runs of samples, as study step ranges.
-fn ranges(m: &MotionStudy, samples: &[usize], n: usize) -> Vec<[f64; 2]> {
+fn ranges(steps: &[f64], samples: &[usize]) -> Vec<[f64; 2]> {
     let mut out: Vec<(usize, usize)> = Vec::new();
     for &k in samples {
         match out.last_mut() {
@@ -380,7 +456,7 @@ fn ranges(m: &MotionStudy, samples: &[usize], n: usize) -> Vec<[f64; 2]> {
             _ => out.push((k, k)),
         }
     }
-    out.into_iter().map(|(a, b)| [step_of(m, a, n), step_of(m, b, n)]).collect()
+    out.into_iter().map(|(a, b)| [steps.get(a).copied().unwrap_or(0.0), steps.get(b).copied().unwrap_or(0.0)]).collect()
 }
 
 /// The pairs of parts a check looks at, as `motion.interference` and `joint.sweep` take them:
@@ -581,7 +657,8 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
     let budget = if deadline.is_some() { usize::MAX } else { budget };
     let m = s.doc.assembly.studies.get(study_index(s, p, cmd)?).cloned().ok_or_else(|| bad(cmd, "study"))?;
     let m = if m.has_model_keys() { m } else { super::resolve_study(s, &m, cmd)? };
-    let n = samples(p, &m, 2, cmd)?;
+    let sample_steps = interference_steps(p, &m, cmd)?;
+    let n = sample_steps.len();
     let mut geometry = checked_pairs(s, p, cmd)?;
     // Pairs declared intended, for the session or saved in the design (#32248), are not checked:
     // listed apart, with why.
@@ -601,7 +678,7 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
     let mut unbuilt: BTreeMap<u64, (String, Vec<usize>, String)> = BTreeMap::new();
     // Samples with a failed cable build, or a pair whose exact intersection failed, are not checked.
     let mut unchecked = std::collections::BTreeSet::new();
-    let stop = play_rebuilding(s, &m, n, false, follows, cmd, |t, k, rebuilt| {
+    let stop = play_rebuilding_at(s, &m, &sample_steps, false, follows, cmd, |t, k, rebuilt| {
         if deadline.is_some_and(|d| web_time::Instant::now() >= d) {
             truncated = true;
             return Ok(false);
@@ -690,17 +767,17 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
         .iter()
         .map(|(_, c)| {
             let (volume, deepest, not_measured) = match &c.most_volume {
-                Ok((v, at)) => (Some(*v), Some(step_of(&m, *at, n)), None),
+                Ok((v, at)) => (Some(*v), sample_steps.get(*at).copied(), None),
                 Err(why) => (None, None, Some(why.clone())),
             };
-            let first = c.samples.first().map(|k| step_of(&m, *k, n));
-            let last = c.samples.last().map(|k| step_of(&m, *k, n));
+            let first = c.samples.first().and_then(|k| sample_steps.get(*k).copied());
+            let last = c.samples.last().and_then(|k| sample_steps.get(*k).copied());
             CollidingPair {
                 a: c.names.0.clone(),
                 b: c.names.1.clone(),
                 first_step: first,
                 last_step: last,
-                steps: ranges(&m, &c.samples, n),
+                steps: ranges(&sample_steps, &c.samples),
                 depth_mm: c.depth,
                 deepest_step: deepest,
                 volume_mm3: volume,
@@ -712,12 +789,17 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
     let clear = collisions.is_empty() && !truncated && unchecked.is_empty();
     let unbuilt: Vec<UnbuiltCable> = unbuilt
         .into_values()
-        .map(|(cable, samples, reason)| UnbuiltCable { cable, first_step: step_of(&m, samples[0], n), steps: ranges(&m, &samples, n), reason })
+        .map(|(cable, samples, reason)| UnbuiltCable {
+            cable,
+            first_step: samples.first().and_then(|k| sample_steps.get(*k).copied()).unwrap_or(0.0),
+            steps: ranges(&sample_steps, &samples),
+            reason,
+        })
         .collect();
-    // Fewer samples than steps (the limit, or `samples`) leaves steps between them unchecked.
+    // Fewer samples than steps (the limit, `samples`, `step_stride`, or `keyframes_only`) leaves steps between them unchecked.
     let note = (n <= m.steps as usize).then(|| {
         format!(
-            "the study has {} steps and was to be checked at only {n} poses spread evenly along it, not at every step: an overlap that begins and ends between two of them is missed",
+            "the study has {} steps and was to be checked at only {n} poses along it, not at every step: an overlap that begins and ends between two of them is missed",
             m.steps
         )
     });
@@ -734,7 +816,7 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
         // `checked` are taken off.
         samples: checked - unchecked.range(..checked).count(),
         truncated,
-        checked_to: if truncated { last_checked.map(|k| step_of(&m, k, n)) } else { None },
+        checked_to: if truncated { last_checked.and_then(|k| sample_steps.get(k).copied()) } else { None },
         budget_s: seconds,
         stop: stop.stop,
         param_warnings: Vec::new(),
@@ -968,5 +1050,17 @@ mod tests {
         assert!((stopped_at - 6.0).abs() < 0.05, "expected stop near Rail = 6: {sweep}");
         let by = [sweep["stopped_by"]["a"].as_str().unwrap(), sweep["stopped_by"]["b"].as_str().unwrap()];
         assert!(by.contains(&"B:1") && by.contains(&"Stop"), "{sweep}");
+    }
+
+    #[test]
+    fn interference_step_stride_and_keyframes_only_limit_checked_samples() {
+        let mut s = touching();
+        run(&mut s, "motion.study", json!({"name": "Slide", "steps": 20, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 5], [20, 0]]}]}));
+        let strided = run(&mut s, "motion.interference", json!({"study": "Slide", "step_stride": 5}));
+        assert_eq!(strided["samples"], 5, "steps 0, 5, 10, 15, 20: {strided}");
+        let kf = run(&mut s, "motion.interference", json!({"study": "Slide", "keyframes_only": true}));
+        assert_eq!(kf["samples"], 3, "keyframes 0, 10, 20: {kf}");
+        assert!(s.execute("motion.interference", &json!({"study": "Slide", "step_stride": 5, "keyframes_only": true})).is_err());
+        assert!(s.execute("motion.interference", &json!({"study": "Slide", "step_stride": 0})).is_err());
     }
 }

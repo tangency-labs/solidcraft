@@ -110,10 +110,19 @@ pub struct InterferenceParams {
     pub exclude_pairs: Option<Vec<[ExcludeRef; 2]>>,
     /// How many samples, from 2 to 1000 (rounded). Default: the study's steps + 1, at most
     /// 1000. With fewer than the study's steps + 1, however long it is, not every step is
-    /// checked (the reply's `note`).
+    /// checked (the reply's `note`). Not with `step_stride` or `keyframes_only`.
     #[serde(default, deserialize_with = "interference_samples", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "interference_samples_schema")]
     pub samples: Option<f64>,
+    /// Check every `step_stride`-th step (plus the final step), as a fast first pass over long
+    /// studies (`>= 1`). Not with `samples` or `keyframes_only`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub step_stride: Option<u32>,
+    /// Check only the study's distinct keyframe steps (always including step 0 and the final step).
+    /// Not with `samples` or `step_stride`. Default: false.
+    #[serde(default)]
+    pub keyframes_only: Option<bool>,
     /// The seconds the check may take (above 0, at most 86400), looked at between samples, for
     /// a mechanism that needs longer than the fixed work budget. Default (or `null`): that
     /// budget.
