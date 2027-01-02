@@ -1825,7 +1825,9 @@ unsafe fn public_window_callback_inner(
                 let mouse_was_inside_window =
                     w.mouse.cursor_flags().contains(CursorFlags::IN_WINDOW);
 
-                match get_pointer_move_kind(window, mouse_was_inside_window, x, y) {
+                let kind = get_pointer_move_kind(window, mouse_was_inside_window, x, y);
+                let entered = matches!(kind, PointerMoveKind::Enter);
+                match kind {
                     PointerMoveKind::Enter => {
                         w.mouse
                             .set_cursor_flags(window, |f| f.set(CursorFlags::IN_WINDOW, true))
@@ -1865,8 +1867,7 @@ unsafe fn public_window_callback_inner(
                 // see https://devblogs.microsoft.com/oldnewthing/20031001-00/?p=42343
                 // and http://debugandconquer.blogspot.com/2015/08/the-cause-of-spurious-mouse-move.html
                 let mut w = userdata.window_state_lock();
-                cursor_moved = w.mouse.last_position != Some(position);
-                w.mouse.last_position = Some(position);
+                cursor_moved = w.mouse.moved_to(position, entered);
             }
 
             if cursor_moved {
