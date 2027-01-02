@@ -128,6 +128,9 @@ thread_local! {
     /// Project to Surface's Past Edge (#34823): a curve that runs past the face's edge goes on
     /// along the face's surface continued (true) or stops at the edge (false, the default).
     static SURFACE_PAST_EDGE: Cell<bool> = const { Cell::new(false) };
+    /// Intersection Curve's Past Edge (#40120): two surfaces that stop short of each other are
+    /// continued until they meet (true) or taken as they are (false, the default).
+    static INTERSECTION_PAST_EDGE: Cell<bool> = const { Cell::new(false) };
     /// The points that snap lined the cursor up with, and where it went (#7828).
     static LINED: RefCell<Option<(Vec2, Vec<Lined>)>> = const { RefCell::new(None) };
     /// The points so far of the tool whose click is running, whether it is the Line tool, and
@@ -703,6 +706,16 @@ pub(crate) fn surface_past_edge() -> bool {
 /// Set Project to Surface's Past Edge: continue curves past the face's edge (true) or stop there.
 pub(crate) fn set_surface_past_edge(past: bool) {
     SURFACE_PAST_EDGE.with(|c| c.set(past));
+}
+
+/// Whether Intersection Curve continues the two surfaces past their edges until they meet.
+pub(crate) fn intersection_past_edge() -> bool {
+    INTERSECTION_PAST_EDGE.with(Cell::get)
+}
+
+/// Set Intersection Curve's Past Edge: continue the surfaces (true) or take them as they are.
+pub(crate) fn set_intersection_past_edge(past: bool) {
+    INTERSECTION_PAST_EDGE.with(|c| c.set(past));
 }
 
 /// Curvature combs (`Session::comb`): teeth and the envelope through their tips.
@@ -2571,8 +2584,18 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                         let a: Value = serde_json::from_str(&tool.picks[0]).unwrap_or(Value::Null);
                         let b: Value = serde_json::from_str(&tool.picks[1]).unwrap_or(Value::Null);
                         // Done: the hint asks for the next pair again (a failure keeps its error).
-                        if app.run(cmd, json!({"a": a, "b": b})).is_ok() {
-                            app.set_tool_hint(crate::tools::hint(cmd));
+                        let mut params = json!({"a": a, "b": b});
+                        if intersection_past_edge() {
+                            params["past_edge"] = json!(true);
+                        }
+                        if let Ok(made) = app.run(cmd, params) {
+                            // A curve that may go on is said so; otherwise the hint asks again.
+                            if made.get("cut_at_edge").and_then(Value::as_array).is_some_and(|cut| !cut.is_empty()) {
+                                let text = tr!(app, "ui.intersection_curve_cut_at_edge").to_string();
+                                app.set_status(text, false);
+                            } else {
+                                app.set_tool_hint(crate::tools::hint(cmd));
+                            }
                         }
                         tool.picks.clear();
                     } else {
@@ -5037,6 +5060,60 @@ mod project_surface_tests {
         h.frames(2);
         assert!(!super::surface_past_edge());
         h.step(&json!({"key": "Escape"})).unwrap();
+    }
+
+    /// Intersection Curve's Continue past the edges (#40120): a wall at x = 0 that starts 5 above a
+    /// floor. As they are they don't meet, which is refused; ticked, they meet along the wall's line
+    /// on the floor, 40 long. The tick stays for the next pair, and a second click clears it.
+    #[test]
+    fn continue_past_the_edges_meets_two_surfaces_that_stop_short() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "F"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [-20, -20], "p1": [20, 20]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("surface.patch", json!({"sketch": "F", "body_name": "Floor"})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "W"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, -20], [0, 20]], "ids": ["w"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let wall = json!({"sketch": "W", "curves": ["w"], "distance": 20, "start_offset": 5, "body_name": "Wall"});
+        h.app.run("surface.extrude", wall).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "Curve"})).unwrap();
+        super::set_intersection_past_edge(false);
+        h.step(&json!({"start": "sketch.intersection_curve"})).unwrap();
+        h.settle();
+        h.frames(2);
+        let pick_both = |h: &mut crate::scenario::Harness| {
+            let pick = json!({"face": [0, 0, 15], "body": "Wall"}).to_string();
+            h.app.tool.as_mut().unwrap().picks.push(pick);
+            h.step(&json!({"click": {"world": [12, -12, 0]}})).unwrap();
+            h.settle();
+        };
+        let wires = |h: &crate::scenario::Harness| {
+            let state = crate::open_meshing::session_world(&h.app.session);
+            state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch.wires.clone()
+        };
+        pick_both(&mut h);
+        assert!(wires(&h).is_empty(), "as they are they don't meet");
+
+        let row = "sketch_palette:toggle:intersection_curve_past_edge";
+        let at = crate::scenario::handle_at(row).expect("the tool's options offer Continue past the edges");
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.frames(2);
+        assert!(super::intersection_past_edge());
+        pick_both(&mut h);
+        let made = wires(&h);
+        assert_eq!(made.len(), 1, "one line: {:?}", h.app.session.log);
+        assert!(made[0].pts.iter().all(|p| p.x.abs() < 1e-3 && p.z.abs() < 1e-3), "{:?}", made[0].pts);
+        let (low, high) = made[0].pts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), p| (low.min(p.y), high.max(p.y)));
+        assert!((low + 20.0).abs() < 1e-3 && (high - 20.0).abs() < 1e-3, "{low} to {high}");
+
+        let at = crate::scenario::handle_at(row).expect("still offered");
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.frames(2);
+        assert!(!super::intersection_past_edge());
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(2);
+        assert!(crate::scenario::handle_at(row).is_none(), "the choice goes with the tool");
     }
 
     /// Project to Surface without the right-click: with curves of another sketch picked, a click

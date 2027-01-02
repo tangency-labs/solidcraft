@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.intersection_curve_past_edge": "Continue past the edges",
+    "ui.intersection_curve_past_edge_tip": "Two surfaces that stop short of each other are continued past their edges until they meet, and the curve is the line they meet along. The bodies don't change. Pick faces: a curve of another sketch is not continued.",
+    "ui.intersection_curve_cut_at_edge": "Part of the curve may be missing: a surface could not be continued far enough."
+  },
+  "ar": {
+    "ui.intersection_curve_past_edge": "المتابعة بعد الحواف",
+    "ui.intersection_curve_past_edge_tip": "السطحان اللذان يتوقفان قبل أن يلتقيا يُمدَّدان بعد حوافهما حتى يلتقيا، والمنحنى هو الخط الذي يلتقيان عليه. لا تتغير الأجسام. حدد أوجهًا: منحنى من رسم تخطيطي آخر لا يُمدَّد.",
+    "ui.intersection_curve_cut_at_edge": "قد يكون جزء من المنحنى ناقصًا: لم يمكن مد أحد السطحين بما يكفي."
+  },
+  "de": {
+    "ui.intersection_curve_past_edge": "Über die Kanten hinaus fortsetzen",
+    "ui.intersection_curve_past_edge_tip": "Zwei Oberflächen, die voreinander enden, werden über ihre Kanten hinaus fortgesetzt, bis sie sich treffen. Die Kurve ist die Linie, an der sie sich treffen. Die Körper ändern sich nicht. Flächen wählen: Eine Kurve einer anderen Skizze wird nicht fortgesetzt.",
+    "ui.intersection_curve_cut_at_edge": "Ein Teil der Kurve fehlt möglicherweise: Eine Oberfläche ließ sich nicht weit genug fortsetzen."
+  },
+  "he": {
+    "ui.intersection_curve_past_edge": "המשך מעבר לקצוות",
+    "ui.intersection_curve_past_edge_tip": "שני משטחים שנעצרים לפני שהם נפגשים מורחבים מעבר לקצותיהם עד שייפגשו, והעקומה היא הקו שלאורכו הם נפגשים. הגופים אינם משתנים. יש לבחור פאות: עקומה של סקיצה אחרת אינה מורחבת.",
+    "ui.intersection_curve_cut_at_edge": "ייתכן שחלק מהעקומה חסר: לא ניתן היה להרחיב את אחד המשטחים מספיק."
+  },
+  "ja": {
+    "ui.intersection_curve_past_edge": "エッジを越えて続ける",
+    "ui.intersection_curve_past_edge_tip": "互いに届かない2つのサーフェスを、交わるまでエッジの先へ延長し、交わる線を曲線にします。ボディは変わりません。面を選択してください。別のスケッチの曲線は延長されません。",
+    "ui.intersection_curve_cut_at_edge": "曲線の一部が欠けている可能性があります：サーフェスを十分に延長できませんでした。"
+  },
+  "ko": {
+    "ui.intersection_curve_past_edge": "모서리를 지나 계속",
+    "ui.intersection_curve_past_edge_tip": "서로 닿지 않는 두 서피스를 만날 때까지 모서리 너머로 연장하고, 만나는 선을 곡선으로 만듭니다. 바디는 바뀌지 않습니다. 면을 선택하세요. 다른 스케치의 곡선은 연장되지 않습니다.",
+    "ui.intersection_curve_cut_at_edge": "곡선의 일부가 빠졌을 수 있습니다: 서피스를 충분히 연장할 수 없었습니다."
+  },
+  "vi": {
+    "ui.intersection_curve_past_edge": "Tiếp tục qua các cạnh",
+    "ui.intersection_curve_past_edge_tip": "Hai bề mặt dừng lại trước khi chạm nhau được kéo dài qua cạnh của chúng cho đến khi gặp nhau, và đường cong là đường mà chúng gặp nhau. Các khối không thay đổi. Hãy chọn mặt: đường cong của bản phác khác không được kéo dài.",
+    "ui.intersection_curve_cut_at_edge": "Có thể thiếu một phần đường cong: không thể kéo dài một bề mặt đủ xa."
+  },
+  "zh": {
+    "ui.intersection_curve_past_edge": "越过边继续",
+    "ui.intersection_curve_past_edge_tip": "两个未相接的曲面会越过各自的边延伸，直到相交，曲线就是它们的交线。实体不会改变。请选择面：其他草图的曲线不会延伸。",
+    "ui.intersection_curve_cut_at_edge": "曲线可能缺少一部分：有一个曲面无法延伸到足够远。"
+  }
+}

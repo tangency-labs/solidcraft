@@ -716,6 +716,11 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // on the face's surface. A mode of the tool, kept for the next time it runs.
     let surface_past_edge = crate::sketch_tools::surface_past_edge();
     let mut surface_past_edge_clicked = false;
+    // Intersection Curve's Past Edge (#40120): continue two surfaces that stop short of each other.
+    // A mode of the tool, kept for the next time it runs.
+    let intersection_past_edge =
+        app.tool.as_ref().filter(|t| t.cmd == "sketch.intersection_curve").map(|_| crate::sketch_tools::intersection_past_edge());
+    let mut intersection_past_edge_clicked = false;
     let framing = app.preferences.frame_images_in_sketch;
     let mut frame_image = false;
     let fixed_offered = image_tool && crate::sketch_tools::fixed_plane_offered(app);
@@ -884,6 +889,19 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                     tr!(app, "ui.project_surface_past_edge"),
                     surface_past_edge,
                     tr!(app, "ui.project_surface_past_edge_tip"),
+                );
+            });
+            section_alias("sketch_palette:feature_fold", "Feature Options");
+            ui.add_space(t.space_6);
+        }
+        if let Some(past) = intersection_past_edge {
+            crate::ui_kit::section(ui, "feature", "Feature Options", true, |ui| {
+                intersection_past_edge_clicked = crate::ui_kit::checkbox_row_with_help(
+                    ui,
+                    "intersection_curve_past_edge",
+                    tr!(app, "ui.intersection_curve_past_edge"),
+                    past,
+                    tr!(app, "ui.intersection_curve_past_edge_tip"),
                 );
             });
             section_alias("sketch_palette:feature_fold", "Feature Options");
@@ -1162,6 +1180,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if surface_past_edge_clicked {
         crate::sketch_tools::set_surface_past_edge(!surface_past_edge);
+    }
+    if let Some(past) = intersection_past_edge.filter(|_| intersection_past_edge_clicked) {
+        crate::sketch_tools::set_intersection_past_edge(!past);
     }
     if let Some(id) = start {
         app.start(id);
