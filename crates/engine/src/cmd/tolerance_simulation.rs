@@ -9,12 +9,12 @@ use solidcraft_feature_tolerance::study::Study;
 use solidcraft_feature_tolerance::study::simulation::{GENERATOR, Plan, Simulation, SimulationRefusal, TrialCounts, Values, simulate};
 
 use super::CommandSpec;
-use super::tolerance_study::{Lengths, PPM, Variables, read, refused};
+use super::tolerance_study::{Checked, Lengths, PPM, Variables, read, refused};
 use crate::params::bad;
 use crate::schema::tolerance_simulation::{
     SimulationCounts, SimulationMeasureReport, SimulationValues, ToleranceSimulationParams, ToleranceSimulationReply,
 };
-use crate::schema::tolerance_study::{StudyDefinition, StudySides};
+use crate::schema::tolerance_study::{StudyDefinition, StudySides, StudySourceReport};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -37,7 +37,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .output(output_schema_for::<ToleranceSimulationReply>)
 .params(
     "definition: as tolerance.study.evaluate takes it; a variable the measures use cannot be limits_only. trials?: 1..=500000 (default 10000), seed?: integer (default 42), confidence?: 0.8..=0.999999 (default 0.95). The same seed gives the same counts, in any order of the variables. Cancelled: no result. \
-     → name?, trials, completed, seed, generator, confidence, assembly: counts, measures: [{id, name, required: {lower?, upper?}, counts, below, above, values?: {mean, std_dev, min, max, p01, p05, p50, p95, p99}}], processes, in mm; counts: {good, outside, not_assembled, unsolved, good_percent_min, good_percent_max, good_percent_of_solved?, failed_ppm_min, failed_ppm_max, failed_ppm_at_least, failed_ppm_at_most, one_sided}",
+     → name?, trials, completed, seed, generator, confidence, assembly: counts, measures: [{id, name, required: {lower?, upper?}, counts, below, above, values?: {mean, std_dev, min, max, p01, p05, p50, p95, p99}}], processes, sources?, in mm; counts: {good, outside, not_assembled, unsolved, good_percent_min, good_percent_max, good_percent_of_solved?, failed_ppm_min, failed_ppm_max, failed_ppm_at_least, failed_ppm_at_most, one_sided}",
 )];
 
 /// `None` only without a single attempt or for a confidence without limits, which are both refused
@@ -69,7 +69,7 @@ fn values(values: &Values) -> SimulationValues {
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let ToleranceSimulationParams { definition, trials, seed, confidence } =
         serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
-    let (study, _) = read(&definition, &mut Lengths::of(s))?;
+    let Checked { study, sources, .. } = read(&definition, &mut Lengths::of(s))?;
     let mut plan = Plan::new(seed.unwrap_or(DEFAULT_SEED));
     plan.trials = trials.unwrap_or(plan.trials);
     plan.confidence = confidence.unwrap_or(plan.confidence);
@@ -79,12 +79,18 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         SimulationRefusal::Cancelled => EngineError::Cancelled(CMD.to_string()),
         why => bad(CMD, why.to_string()),
     })?;
-    let reply =
-        reply(&definition, &study, &plan, &result).ok_or_else(|| EngineError::Internal(CMD.to_string(), "a run without counts".to_string()))?;
+    let reply = reply(&definition, &study, sources, &plan, &result)
+        .ok_or_else(|| EngineError::Internal(CMD.to_string(), "a run without counts".to_string()))?;
     serde_json::to_value(reply).map_err(|e| EngineError::Internal(CMD.to_string(), e.to_string()))
 }
 
-fn reply(definition: &StudyDefinition, study: &Study, plan: &Plan, result: &Simulation) -> Option<ToleranceSimulationReply> {
+fn reply(
+    definition: &StudyDefinition,
+    study: &Study,
+    sources: Vec<StudySourceReport>,
+    plan: &Plan,
+    result: &Simulation,
+) -> Option<ToleranceSimulationReply> {
     Some(ToleranceSimulationReply {
         name: definition.name.clone(),
         trials: plan.trials,
@@ -111,5 +117,6 @@ fn reply(definition: &StudyDefinition, study: &Study, plan: &Plan, result: &Simu
             })
             .collect::<Option<Vec<_>>>()?,
         processes: Variables::of(definition, study).processes(),
+        sources,
     })
 }

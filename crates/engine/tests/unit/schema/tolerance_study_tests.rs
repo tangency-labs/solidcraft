@@ -94,3 +94,34 @@ fn an_unknown_field_is_refused_in_every_mode() {
         }
     }
 }
+
+/// A size and limits read from a drawing dimension, with and without limits of the study's own.
+#[test]
+fn a_link_to_a_drawing_dimension_keeps_to_the_schemas() {
+    let (input, output) = (input_schema_for::<ToleranceStudyParams>(), output_schema_for::<ToleranceStudyReply>());
+    let (input, output) = (input.as_value(), output.as_value());
+    let mut s = session_at(ParamCheck::Strict);
+    let mut exec = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    exec("solid.box", json!({"length": 10, "width": 20, "height": 30}));
+    let drawing = exec("drawing.create", json!({}))["id"].clone();
+    let view = exec("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1"}))["view"].clone();
+    let kind = json!({"length": {"edge": [5, 0, 30]}});
+    let added = exec("drawing.dimension.add", json!({"view": view, "kind": kind, "tolerance": {"plus": 0.03, "minus": 0}}));
+    let nominal = json!({"drawing_dimension": {"drawing": drawing, "dimension": added["dimension"]}});
+    for (tolerance, limits) in [
+        (json!({"plus": 0.03, "minus": 0}), json!("from_dimension")),
+        (json!({"upper": 10.03, "lower": 10}), json!("from_dimension")),
+        (json!({"upper": 10.03, "lower": 10}), json!("exact")),
+        (json!({"fit": "H7"}), json!("exact")),
+        (json!(null), json!("exact")),
+    ] {
+        exec("drawing.dimension.edit", json!({"dimension": added["dimension"], "set": {"tolerance": tolerance}}));
+        let mut p = request(&json!("exact"), &json!({"lower": "0 mm"}));
+        p["definition"]["variables"][0]["nominal"] = nominal.clone();
+        p["definition"]["variables"][0]["limits"] = limits;
+        assert!(conforms(input, input, &p), "{p} doesn't match {input}");
+        let r = exec("tolerance.study.evaluate", p);
+        assert_eq!(r["sources"].as_array().map(Vec::len), Some(1), "{r}");
+        assert!(conforms(output, output, &r), "{r} doesn't match {output}");
+    }
+}

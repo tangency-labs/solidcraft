@@ -6,6 +6,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::tolerance_stack::DrawingDimensionReference;
+
 /// Where a variable's nominal size comes from.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -13,6 +15,8 @@ pub enum StudyNominalInput {
     /// A length expression: a value with its unit (`"30 mm"`), a design parameter or a formula
     /// (`"span - 2 mm"`), evaluated now. A number without a unit is in mm.
     Expression(String),
+    /// A dimension of a saved drawing, measured now in model mm. The text on its sheet is never read.
+    DrawingDimension(DrawingDimensionReference),
 }
 
 /// Two lengths, the lower one first.
@@ -36,6 +40,10 @@ pub enum StudyLimitsInput {
     Sizes(StudyLimitPair),
     /// The size does not vary.
     Exact,
+    /// The tolerance written on the drawing dimension that gives the nominal size, read now: ±, two
+    /// deviations or two sizes. Refused when it has none that can be read as two limits, such as a fit
+    /// code; never taken for zero.
+    FromDimension,
 }
 
 /// How the production of a variable spreads. The limits say which parts are accepted, a process which
@@ -566,6 +574,63 @@ pub struct StudyMeasureReport {
     pub planning: Option<StudyPlanning>,
 }
 
+/// The tolerance written on a drawing dimension.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StudyWrittenTolerance {
+    /// Signed deviations from its size, in mm; ± is two of them.
+    Deviations(StudyRange),
+    /// The smallest and the largest size, in mm.
+    Sizes(StudyRange),
+    /// A fit code, whose limits are not known here.
+    Fit(String),
+    /// None.
+    None,
+    /// None: a reference dimension in parentheses.
+    Auxiliary,
+    /// None: an exact dimension in a box, which a geometric tolerance goes with.
+    Exact,
+    /// None: one member of a chain, baseline or ordinate dimension.
+    Member,
+}
+
+/// Where the limits of a variable linked to a dimension come from.
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StudyLimitsSource {
+    /// The dimension, as `from_dimension` asks.
+    Dimension,
+    /// The study's own `limits`.
+    Study,
+}
+
+/// What a variable linked to a drawing dimension took from it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StudySourceReport {
+    /// The variable's id.
+    pub variable: String,
+    /// The variable's name.
+    pub name: String,
+    /// The dimension it reads.
+    pub drawing_dimension: DrawingDimensionReference,
+    /// The dimension's size now, in mm: the variable's nominal size.
+    pub nominal: f64,
+    /// The tolerance written on the dimension.
+    pub written: StudyWrittenTolerance,
+    /// The limits used, as signed deviations from `nominal`, in mm.
+    pub limits: StudyRange,
+    /// Where these come from.
+    pub limits_from: StudyLimitsSource,
+    /// Whether the study's own limits differ from the ones written on the dimension. Absent when the
+    /// dimension gives them or has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub differs: Option<bool>,
+    /// The sheet shows typed text that leaves the size out, so a reader of the sheet may see other
+    /// numbers. Absent when it does not.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub text_overridden: bool,
+}
+
 /// `tolerance.study.evaluate`'s reply.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ToleranceStudyReply {
@@ -578,4 +643,8 @@ pub struct ToleranceStudyReply {
     pub measures: Vec<StudyMeasureReport>,
     /// The process used for each variable, in the definition's order.
     pub processes: Vec<StudyProcessReport>,
+    /// What each variable linked to a drawing dimension took from it, in the definition's order. Absent
+    /// when none is.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<StudySourceReport>,
 }

@@ -42,7 +42,49 @@ variables. Its nominal size is an expression: a value with its unit, a design pa
 - `{"sizes": {"lower": "9.9 mm", "upper": "10.2 mm"}}`: the smallest and the largest size.
 - `"exact"`: the size does not vary.
 
+- `"from_dimension"`: the tolerance written on the drawing dimension that gives the size, see below.
+
 A coating is a variable of its own. Two coated faces give it a factor of -2.
+
+### Sizes and limits from a drawing
+
+A variable can read its size, and with `"from_dimension"` also its limits, from a dimension of a saved
+drawing. The study then follows the drawing and the model, and nothing has to be typed twice:
+
+```json
+{"id": "bore", "name": "Bore",
+ "nominal": {"drawing_dimension": {"drawing": "DRAWING_ID", "dimension": "DIMENSION_ID"}},
+ "limits": "from_dimension"}
+```
+
+`drawing.create` and `drawing.inspect` report a drawing's id, `drawing.dimension.add` a dimension's. A
+chain, baseline or ordinate dimension needs a `member`, counted from 0. The drawing need not be open. The
+size is measured each time in the configuration of the dimension's view, in model millimetres.
+
+A bore of 20.000 to 20.021 mm and a shaft of 20 mm +0/-0.013 give a gap of 0 to 0.034 mm. If the upper size
+of the bore becomes 20.033 mm in the drawing, the same request gives 0 to 0.046 mm.
+
+| On the dimension | `"from_dimension"` |
+|---|---|
+| ±0.1, or +0.2/-0.1 | these deviations. They go with the size when the model changes |
+| two sizes, 20.021 and 20.000 | these sizes. They stay when the model changes |
+| a fit code such as H7 | refused: its limits are not known yet |
+| no tolerance | refused |
+| in parentheses, in a box, or a member of a chain | refused: it has no plus or minus of its own |
+
+A refusal names the variable and the reason, and no tolerance is ever taken for zero. The size of each of
+these dimensions can still be used, with limits given in the study.
+
+Limits given in the study replace the dimension's in this study alone, for example to try something. The
+drawing is not changed. `sources` in the reply lists each variable linked to a dimension with the tolerance
+`written` on it, the `limits` used and where these come from (`limits_from`). `differs` says whether the
+study's own limits are other ones than the drawing's.
+
+Text typed over a dimension is never read. `text_overridden` says that the sheet shows such a text, so its
+reader may see other numbers.
+
+Two variables linked to one dimension are two parts made to one drawing and vary independently. For one part
+that counts twice, name the same variable in both rows.
 
 ## Measures
 
@@ -207,5 +249,9 @@ A refusal names the row, counted from 1, or the measure:
 ``measure `Assembly gap`, row 2: variable `insrt` is not defined in this study``. An unknown field is
 refused, so that a misspelt limit cannot pass for a met one.
 
-[`inspect.tolerance_stack`](tolerance-stacks.md) remains for chains with statistics and links to drawing
-dimensions. It calls parts that can just touch binding, where a study calls them at the limit.
+A broken link is refused as well: a dimension that is deleted, lost, suppressed or ambiguous, or a view whose
+model fails. [Resolve a broken link](tolerance-stacks.md#resolve-a-broken-link) says how to repair it.
+
+[`inspect.tolerance_stack`](tolerance-stacks.md) remains for chains with a coating on each row. It reads the
+size of a drawing dimension and not its tolerance. It calls parts that can just touch binding, where a study
+calls them at the limit.

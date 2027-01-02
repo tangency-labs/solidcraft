@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::tolerance_study::{StudyDefinition, StudyProcessReport, StudySides};
+use super::tolerance_study::{StudyDefinition, StudyProcessReport, StudySides, StudySourceReport};
 
 /// `tolerance.study.simulate`: draws parts from their processes, builds the measures from them and counts how the attempts end. The same request gives the same reply.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -126,4 +126,8 @@ pub struct ToleranceSimulationReply {
     pub measures: Vec<SimulationMeasureReport>,
     /// The process used for each variable, in the definition's order.
     pub processes: Vec<StudyProcessReport>,
+    /// What each variable linked to a drawing dimension took from it, in the definition's order. Absent
+    /// when none is.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<StudySourceReport>,
 }
