@@ -28888,7 +28888,7 @@ fn undo_superseded_payload_budget_evicts_oldest_and_respects_sharing_and_min_ste
             solidcraft_doc::FeatureKind::Import {
                 file: format!("{label}.step"),
                 step,
-                components: Vec::new(),
+                components: Arc::default(),
                 skip: Vec::new(),
                 records: None,
                 body_index: None,
@@ -28904,7 +28904,7 @@ fn undo_superseded_payload_budget_evicts_oldest_and_respects_sharing_and_min_ste
             solidcraft_doc::FeatureKind::Import {
                 file: format!("{label}.rec"),
                 step: Arc::from(""),
-                components: Vec::new(),
+                components: Arc::default(),
                 skip: Vec::new(),
                 records: Some(records),
                 body_index: None,
@@ -28979,6 +28979,99 @@ fn undo_superseded_payload_budget_evicts_oldest_and_respects_sharing_and_min_ste
     assert_eq!(s.undo.last().unwrap().label, "rec-5");
 }
 
+#[test]
+fn undo_superseded_step_node_components_counted_and_deduplicated_by_arc() {
+    let make_tree = |tag: &str| -> Arc<[solidcraft_kernel::StepNode]> {
+        let mut metadata = solidcraft_kernel::StepMetadata {
+            part_number: format!("PN-{tag}"),
+            description: "D".repeat(256),
+            revision: "A".into(),
+            material: "Aluminium".into(),
+            finish: "Raw".into(),
+            properties: Default::default(),
+        };
+        metadata.properties.insert("drawing_number".into(), "N".repeat(128));
+        let child = solidcraft_kernel::StepNode {
+            name: format!("Child-{tag}"),
+            occurrence: Some("C1".into()),
+            transform: solidcraft_doc::IDENTITY,
+            metadata: Default::default(),
+            bodies: vec![1, 2],
+            items: vec![10, 20],
+            left_out: vec![solidcraft_kernel::LeftOut { at: 2, item: 30 }],
+            children: Vec::new(),
+        };
+        Arc::from([solidcraft_kernel::StepNode {
+            name: format!("Root-{tag}"),
+            occurrence: None,
+            transform: solidcraft_doc::IDENTITY,
+            metadata,
+            bodies: vec![0],
+            items: vec![1],
+            left_out: Vec::new(),
+            children: vec![child],
+        }])
+    };
+
+    let make_components_doc = |label: &str, components: Arc<[solidcraft_kernel::StepNode]>| -> Arc<Document> {
+        let mut doc = Document::new(label);
+        doc.add_feature(
+            solidcraft_doc::FeatureKind::Import {
+                file: format!("{label}.step"),
+                step: Arc::from(""),
+                components,
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
+            Some(label),
+        )
+        .unwrap();
+        Arc::new(doc)
+    };
+
+    let shared_tree = make_tree("shared");
+    let expected_bytes = step_nodes_bytes(&shared_tree);
+    assert!(expected_bytes > 2 * std::mem::size_of::<solidcraft_kernel::StepNode>() + 384);
+
+    // 1. Shared with `self.doc`: counted as 0 superseded bytes.
+    let mut s = Session { doc: make_components_doc("live", shared_tree.clone()), ..Default::default() };
+    for i in 0..3 {
+        let mut snap = Snapshot::with_doc(make_components_doc(&format!("shared-{i}"), shared_tree.clone()));
+        snap.label = format!("shared-{i}");
+        s.undo.push(snap);
+    }
+    assert_eq!(s.undo_superseded_payload_bytes(), 0);
+
+    // 2. Once superseded, two distinct undo snapshots pointing to the same `Arc<[StepNode]>` are
+    //    deduplicated and counted only once.
+    s.doc = Arc::new(Document::new("empty"));
+    assert_eq!(s.undo_superseded_payload_bytes(), expected_bytes);
+
+    // 3. Distinct superseded `Arc<[StepNode]>` trees across snapshots are summed and evicted
+    //    oldest-first when exceeding the byte budget while preserving `min_steps`.
+    s.undo.clear();
+    let mut expected_total = 0usize;
+    let mut per_step_bytes = Vec::new();
+    for i in 0..6 {
+        let tree = make_tree(&format!("t{i:02}"));
+        let bytes = step_nodes_bytes(&tree);
+        expected_total += bytes;
+        per_step_bytes.push(bytes);
+        let mut snap = Snapshot::with_doc(make_components_doc(&format!("tree-{i}"), tree));
+        snap.label = format!("tree-{i}");
+        s.undo.push(snap);
+    }
+    assert_eq!(s.undo_superseded_payload_bytes(), expected_total);
+    let cap = per_step_bytes[2..].iter().sum::<usize>();
+    let evicted = s.trim_undo_history_with(MAX_UNDO, cap, 4);
+    assert_eq!(evicted, 2);
+    assert_eq!(s.undo.len(), 4);
+    assert_eq!(s.undo.first().unwrap().label, "tree-2");
+    assert_eq!(s.undo.last().unwrap().label, "tree-5");
+    assert_eq!(s.undo_superseded_payload_bytes(), cap);
+}
+
 /// The undo history's byte budget, as it was worked out before each step's design was first
 /// compared with the one counted before it: what [`Session::trim_undo_history_with`] evicts.
 fn undo_evictions_counted_afresh(live: &Arc<Document>, undo: &[Snapshot], max_steps: usize, max_bytes: usize, min_steps: usize) -> usize {
@@ -28987,13 +29080,14 @@ fn undo_evictions_counted_afresh(live: &Arc<Document>, undo: &[Snapshot], max_st
     if remaining.len() > min_steps && remaining.iter().any(|step| doc_has_import_payload(&step.doc)) {
         let mut seen_docs = std::collections::HashSet::new();
         let mut seen_steps = std::collections::HashSet::new();
+        let mut seen_components = std::collections::HashSet::new();
         let mut seen_records = std::collections::HashSet::new();
         seen_docs.insert(Arc::as_ptr(live) as usize);
-        let _ = collect_doc_import_payloads(live, &mut seen_steps, &mut seen_records);
+        seed_doc_import_payloads(live, &mut seen_steps, &mut seen_components, &mut seen_records);
         let mut retained = 0usize;
         for (offset_from_end, step) in remaining.iter().rev().enumerate() {
             let added = if seen_docs.insert(Arc::as_ptr(&step.doc) as usize) {
-                collect_doc_import_payloads(&step.doc, &mut seen_steps, &mut seen_records)
+                collect_doc_import_payloads(&step.doc, &mut seen_steps, &mut seen_components, &mut seen_records)
             } else {
                 0
             };
@@ -29028,7 +29122,7 @@ fn undo_trim_keeps_the_steps_it_did_when_every_design_was_hashed() {
             solidcraft_doc::FeatureKind::Import {
                 file: format!("{name}.step"),
                 step,
-                components: Vec::new(),
+                components: Arc::default(),
                 skip: Vec::new(),
                 records,
                 body_index: None,

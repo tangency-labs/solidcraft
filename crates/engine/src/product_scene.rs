@@ -446,7 +446,7 @@ mod tests {
                 crate::doc::FeatureKind::Import {
                     file: "original-generated.step".into(),
                     step: step.into(),
-                    components: Vec::new(),
+                    components: std::sync::Arc::default(),
                     skip: Vec::new(),
                     records: None,
                     body_index: None,

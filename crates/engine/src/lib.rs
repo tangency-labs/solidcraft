@@ -3391,8 +3391,9 @@ pub fn waits_for_rebuild(id: &str) -> bool {
 pub const PROVISIONAL_REFUSAL: &str = "this design is still being rebuilt by this version of SolidCraft: it shows the model saved in its file, view only (no edits, picks, measurements or exports), until the rebuild is done";
 
 const MAX_UNDO: usize = 200;
-/// Maximum bytes of superseded STEP text and `SharedRecords` payloads retained across `Session::undo`
-/// (payloads no longer shared with `self.doc`, deduplicated by `Arc` pointer).
+/// Maximum bytes of superseded STEP text, product trees (`Arc<[StepNode]>`) and `SharedRecords`
+/// payloads retained across `Session::undo` (payloads no longer shared with `self.doc`,
+/// deduplicated by `Arc` pointer).
 const MAX_UNDO_SUPERSEDED_BYTES: usize = 512 * 1024 * 1024;
 /// Minimum number of newest undo steps always preserved even when their superseded payloads exceed
 /// [`MAX_UNDO_SUPERSEDED_BYTES`].
@@ -3412,19 +3413,77 @@ fn has_dropped_link(sketch: &solidcraft_sketch::Sketch) -> bool {
     sketch.links.iter().any(|l| l.name_dropped)
 }
 
+fn step_nodes_bytes(nodes: &[solidcraft_kernel::StepNode]) -> usize {
+    let mut total = 0usize;
+    let mut stack: Vec<&solidcraft_kernel::StepNode> = nodes.iter().collect();
+    while let Some(node) = stack.pop() {
+        total = total
+            .saturating_add(std::mem::size_of::<solidcraft_kernel::StepNode>())
+            .saturating_add(node.name.len())
+            .saturating_add(node.occurrence.as_ref().map_or(0, String::len))
+            .saturating_add(node.metadata.part_number.len())
+            .saturating_add(node.metadata.description.len())
+            .saturating_add(node.metadata.revision.len())
+            .saturating_add(node.metadata.material.len())
+            .saturating_add(node.metadata.finish.len())
+            .saturating_add(node.bodies.len().saturating_mul(std::mem::size_of::<usize>()))
+            .saturating_add(node.items.len().saturating_mul(std::mem::size_of::<u64>()))
+            .saturating_add(node.left_out.len().saturating_mul(std::mem::size_of::<solidcraft_kernel::LeftOut>()));
+        for (k, v) in &node.metadata.properties {
+            total = total.saturating_add(std::mem::size_of::<(String, String)>()).saturating_add(k.len()).saturating_add(v.len());
+        }
+        stack.extend(&node.children);
+    }
+    total
+}
+
 fn doc_has_import_payload(doc: &Document) -> bool {
-    doc.features.iter().any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Import { step, records, .. } if !step.is_empty() || records.is_some()))
+    doc.features.iter().any(|f| {
+        matches!(
+            &f.kind,
+            solidcraft_doc::FeatureKind::Import { step, components, records, .. }
+                if !step.is_empty() || !components.is_empty() || records.is_some()
+        )
+    })
 }
 
 /// The import payloads of `doc`, in its features' order, as [`collect_doc_import_payloads`]
-/// keys them: each STEP text by address and length (none when empty), each records by address.
-/// Two designs with the same keys add the same payloads.
-fn import_payload_keys(doc: &Document, out: &mut Vec<(Option<(usize, usize)>, Option<usize>)>) {
+/// keys them: each STEP text by address and length (none when empty), each `components` tree by
+/// address and length (none when empty), and each records by address. Two designs with the same
+/// keys add the same payloads.
+type ImportPayloadKey = (Option<(usize, usize)>, Option<(usize, usize)>, Option<usize>);
+
+fn import_payload_keys(doc: &Document, out: &mut Vec<ImportPayloadKey>) {
     out.clear();
     for feature in &doc.features {
-        if let solidcraft_doc::FeatureKind::Import { step, records, .. } = &feature.kind {
+        if let solidcraft_doc::FeatureKind::Import { step, components, records, .. } = &feature.kind {
             let step = (!step.is_empty()).then(|| (step.as_ptr() as usize, step.len()));
-            out.push((step, records.as_ref().map(|records| Arc::as_ptr(records.as_arc()) as usize)));
+            let components = (!components.is_empty()).then(|| (components.as_ptr() as usize, components.len()));
+            out.push((step, components, records.as_ref().map(|records| Arc::as_ptr(records.as_arc()) as usize)));
+        }
+    }
+}
+
+/// Registers the live document's import payload identities without traversing `StepNode` trees
+/// (`step_nodes_bytes`) or querying `records_digest`, so pruning/accounting skips live payloads
+/// in O(features) without per-node work on Show/Hide actions.
+fn seed_doc_import_payloads(
+    doc: &Document,
+    seen_steps: &mut std::collections::HashSet<(usize, usize)>,
+    seen_components: &mut std::collections::HashSet<(usize, usize)>,
+    seen_records: &mut std::collections::HashSet<usize>,
+) {
+    for feature in &doc.features {
+        if let solidcraft_doc::FeatureKind::Import { step, components, records, .. } = &feature.kind {
+            if !step.is_empty() {
+                seen_steps.insert((step.as_ptr() as usize, step.len()));
+            }
+            if !components.is_empty() {
+                seen_components.insert((components.as_ptr() as usize, components.len()));
+            }
+            if let Some(records) = records {
+                seen_records.insert(Arc::as_ptr(records.as_arc()) as usize);
+            }
         }
     }
 }
@@ -3432,13 +3491,17 @@ fn import_payload_keys(doc: &Document, out: &mut Vec<(Option<(usize, usize)>, Op
 fn collect_doc_import_payloads(
     doc: &Document,
     seen_steps: &mut std::collections::HashSet<(usize, usize)>,
+    seen_components: &mut std::collections::HashSet<(usize, usize)>,
     seen_records: &mut std::collections::HashSet<usize>,
 ) -> usize {
     let mut added = 0usize;
     for feature in &doc.features {
-        if let solidcraft_doc::FeatureKind::Import { step, records, .. } = &feature.kind {
+        if let solidcraft_doc::FeatureKind::Import { step, components, records, .. } = &feature.kind {
             if !step.is_empty() && seen_steps.insert((step.as_ptr() as usize, step.len())) {
                 added = added.saturating_add(step.len());
+            }
+            if !components.is_empty() && seen_components.insert((components.as_ptr() as usize, components.len())) {
+                added = added.saturating_add(step_nodes_bytes(components));
             }
             if let Some(records) = records
                 && seen_records.insert(Arc::as_ptr(records.as_arc()) as usize)
@@ -10369,22 +10432,23 @@ impl Session {
         }
     }
 
-    /// Total bytes of superseded `FeatureKind::Import` payloads (`Arc<str>` STEP text and
-    /// `SharedRecords`) retained in `self.undo` that are not shared with `self.doc`, deduplicated
-    /// by `Arc` pointer.
+    /// Total bytes of superseded `FeatureKind::Import` payloads (`Arc<str>` STEP text,
+    /// `Arc<[StepNode]>` product trees and `SharedRecords`) retained in `self.undo` that are not
+    /// shared with `self.doc`, deduplicated by `Arc` pointer.
     pub fn undo_superseded_payload_bytes(&self) -> usize {
         if !self.undo.iter().any(|step| doc_has_import_payload(&step.doc)) {
             return 0;
         }
         let mut seen_docs = std::collections::HashSet::new();
         let mut seen_steps = std::collections::HashSet::new();
+        let mut seen_components = std::collections::HashSet::new();
         let mut seen_records = std::collections::HashSet::new();
         seen_docs.insert(Arc::as_ptr(&self.doc) as usize);
-        let _ = collect_doc_import_payloads(&self.doc, &mut seen_steps, &mut seen_records);
+        seed_doc_import_payloads(&self.doc, &mut seen_steps, &mut seen_components, &mut seen_records);
         let mut total = 0usize;
         for step in &self.undo {
             if seen_docs.insert(Arc::as_ptr(&step.doc) as usize) {
-                total = total.saturating_add(collect_doc_import_payloads(&step.doc, &mut seen_steps, &mut seen_records));
+                total = total.saturating_add(collect_doc_import_payloads(&step.doc, &mut seen_steps, &mut seen_components, &mut seen_records));
             }
         }
         total
@@ -10408,8 +10472,9 @@ impl Session {
         };
         if remaining.len() > min_steps && remaining.iter().enumerate().any(has_payload) {
             let mut seen_steps = std::collections::HashSet::new();
+            let mut seen_components = std::collections::HashSet::new();
             let mut seen_records = std::collections::HashSet::new();
-            let _ = collect_doc_import_payloads(&self.doc, &mut seen_steps, &mut seen_records);
+            seed_doc_import_payloads(&self.doc, &mut seen_steps, &mut seen_components, &mut seen_records);
             // The keys of the design counted last (the live one first): all of them are counted
             // by then, so a step whose design has the same keys adds nothing and is not hashed
             // again. A design counted before (the live one, or one two steps share) adds nothing
@@ -10432,7 +10497,7 @@ impl Session {
                         0
                     } else {
                         std::mem::swap(&mut keys, &mut counted);
-                        collect_doc_import_payloads(&step.doc, &mut seen_steps, &mut seen_records)
+                        collect_doc_import_payloads(&step.doc, &mut seen_steps, &mut seen_components, &mut seen_records)
                     }
                 };
                 if kept_from_newest > min_steps && added > 0 && retained_bytes.saturating_add(added) > max_superseded_bytes {

@@ -968,7 +968,7 @@ fn freeze_body_snapshot(
         FeatureKind::Import {
             file: format!("{} independent base", base.name),
             step: "".into(),
-            components: Vec::new(),
+            components: std::sync::Arc::default(),
             skip: Vec::new(),
             records: Some(records),
             body_index: None,

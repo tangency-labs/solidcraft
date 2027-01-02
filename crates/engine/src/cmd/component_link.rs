@@ -1423,7 +1423,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
         // A STEP file that changed: what it made before, for its components to follow.
         let old_step = match doc.feature(link.feature).map(|f| &f.kind) {
             Some(FeatureKind::Import { components, skip, .. }) if step_file && changed => {
-                Some(super::file::import::OldStep { tree: components.clone(), names: names_before.clone(), skip: skip.clone() })
+                Some(super::file::import::OldStep { tree: components.to_vec(), names: names_before.clone(), skip: skip.clone() })
             }
             _ => None,
         };
@@ -6254,7 +6254,7 @@ fn apply_evaluated_link(
         && let Some(FeatureKind::Import { components, skip, .. }) = ctx.s.doc.feature(link.feature).map(|f| &f.kind)
         && let FeatureKind::Import { body_index, .. } = &eval.kind
     {
-        let old = super::file::import::OldStep { tree: components.clone(), names: old_names.clone(), skip: skip.clone() };
+        let old = super::file::import::OldStep { tree: components.to_vec(), names: old_names.clone(), skip: skip.clone() };
         ctx.step_queue.push(StepSync { slot, comp, feature: link.feature, old, import, selected: body_index.is_some() });
     }
     let built = built_link_bodies(ctx.s, link.feature);
@@ -7536,7 +7536,7 @@ impl OldLinkRead {
     fn of(f: &solidcraft_doc::Feature) -> Option<Self> {
         match &f.kind {
             FeatureKind::Import { body_index, components, .. } => {
-                Some(Self { body_index: *body_index, mode: f.step_read_mode(), tree: components.clone() })
+                Some(Self { body_index: *body_index, mode: f.step_read_mode(), tree: components.to_vec() })
             }
             _ => None,
         }
@@ -17449,7 +17449,7 @@ mod tests {
         let step_kind = FeatureKind::Import {
             file: "part.step".into(),
             step: "ISO-10303-21;\nEND-ISO-10303-21;".into(),
-            components: Vec::new(),
+            components: std::sync::Arc::default(),
             skip: Vec::new(),
             records: None,
             body_index: None,
@@ -17757,7 +17757,7 @@ mod tests {
                 FeatureKind::Import {
                     file: format!("{name}.step"),
                     step: step_payload.clone().into(),
-                    components: Vec::new(),
+                    components: std::sync::Arc::default(),
                     skip: Vec::new(),
                     records: None,
                     body_index: None,
@@ -17872,7 +17872,7 @@ mod tests {
         let kind = FeatureKind::Import {
             file: "mesh_part.sc".into(),
             step: "".into(),
-            components: Vec::new(),
+            components: std::sync::Arc::default(),
             skip: Vec::new(),
             records: None,
             body_index: None,

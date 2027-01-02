@@ -137,7 +137,7 @@ pub(crate) fn add_step_in_component(s: &mut Session, component: u64, file: &str,
     let kind = FeatureKind::Import {
         file: file.to_string(),
         step: step.into(),
-        components: imp.tree.clone(),
+        components: std::sync::Arc::from(imp.tree.as_slice()),
         skip: Vec::new(),
         records: None,
         body_index: None,
@@ -425,7 +425,7 @@ fn matched_bodies(stored: &[StepNode], imp: &StepImport, stored_names: &[String]
 /// matched.
 pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) -> bool {
     let FeatureKind::Import { components, skip, .. } = &f.kind else { return false };
-    if components.is_empty() || *components == imp.tree {
+    if components.is_empty() || components.as_ref() == imp.tree.as_slice() {
         return false;
     }
     let count = imp.bodies.len();
@@ -433,7 +433,7 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
     let stand_ins = stand_ins(&mut matched, imp);
     let stored_count = {
         let mut all = Vec::new();
-        for n in components {
+        for n in components.iter() {
             collect_bodies(n, &mut all, 0);
         }
         all.len()
@@ -482,7 +482,7 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
         && links.as_ref().is_none_or(|l| *l == *f.link_faces)
         && numbers.as_ref().is_none_or(|n| *n == f.link_face_numbers.bodies)
         && threads.as_ref().is_none_or(|t| *t == f.link_threads)
-        && matches!(&f.kind, FeatureKind::Import { components, skip: stored, .. } if *components == tree && *stored == skip);
+        && matches!(&f.kind, FeatureKind::Import { components, skip: stored, .. } if components.as_ref() == tree.as_slice() && *stored == skip);
     if unchanged {
         return false;
     }
@@ -497,7 +497,7 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
         f.link_threads = threads;
     }
     if let FeatureKind::Import { components, skip: stored, .. } = &mut f.kind {
-        *components = tree;
+        *components = std::sync::Arc::from(tree);
         *stored = skip;
     }
     true

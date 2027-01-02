@@ -2336,7 +2336,7 @@ fn add_kicad_component_steps(s: &mut Session, placed: &import::Placed, steps: st
         let kind = solidcraft_doc::FeatureKind::Import {
             file: name.clone(),
             step: step.into(),
-            components: imp.tree.clone(),
+            components: std::sync::Arc::from(imp.tree.as_slice()),
             skip: Vec::new(),
             records: None,
             body_index: None,

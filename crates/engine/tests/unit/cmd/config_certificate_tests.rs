@@ -82,7 +82,7 @@ fn imported(session: &mut Session, step: String, name: &str) -> u64 {
             FeatureKind::Import {
                 file: "fixture.step".into(),
                 step: step.into(),
-                components: vec![],
+                components: std::sync::Arc::default(),
                 skip: Vec::new(),
                 records: None,
                 body_index: None,

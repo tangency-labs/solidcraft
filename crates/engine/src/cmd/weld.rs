@@ -2124,7 +2124,14 @@ fn bead_base(bead: &solidcraft_doc::ModelBody) -> Result<solidcraft_doc::Feature
             (step, None)
         }
     };
-    Ok(solidcraft_doc::FeatureKind::Import { file: bead.name.clone(), step, components: Vec::new(), skip: Vec::new(), records, body_index: None })
+    Ok(solidcraft_doc::FeatureKind::Import {
+        file: bead.name.clone(),
+        step,
+        components: std::sync::Arc::default(),
+        skip: Vec::new(),
+        records,
+        body_index: None,
+    })
 }
 /// The name of the `k`-th design material made for the density of converted welds.
 fn weld_metal_name(k: usize) -> String {

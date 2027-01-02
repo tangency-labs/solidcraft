@@ -19345,7 +19345,7 @@ fn a_corner_of_a_kept_sheet_that_is_built_the_same_is_joined() {
     let saved = solidcraft_doc::FeatureKind::Import {
         file: body.clone(),
         step: "".into(),
-        components: Vec::new(),
+        components: std::sync::Arc::default(),
         skip: Vec::new(),
         records: Some(records),
         body_index: None,

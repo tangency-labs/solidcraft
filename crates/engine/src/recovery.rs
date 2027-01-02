@@ -2178,7 +2178,7 @@ mod tests {
         let kind = solidcraft_doc::FeatureKind::Import {
             file: "large.step".into(),
             step: step.to_owned().into(),
-            components: Vec::new(),
+            components: Arc::default(),
             skip: Vec::new(),
             records: None,
             body_index: None,

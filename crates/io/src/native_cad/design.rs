@@ -513,7 +513,7 @@ impl Builder {
         let kind = FeatureKind::Import {
             file: file.to_string(),
             step: "".into(),
-            components: Vec::new(),
+            components: std::sync::Arc::default(),
             skip: Vec::new(),
             records: Some(solidcraft_kernel::SharedRecords::new(records)),
             body_index: None,

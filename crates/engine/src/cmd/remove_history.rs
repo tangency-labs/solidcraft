@@ -605,7 +605,7 @@ fn trial(
         };
         f.closed_surface_models = records.is_none();
         f.complex_unit_factors = records.is_none();
-        f.kind = FeatureKind::Import { file, step, components: Vec::new(), skip: Vec::new(), records, body_index: None };
+        f.kind = FeatureKind::Import { file, step, components: std::sync::Arc::default(), skip: Vec::new(), records, body_index: None };
         f.body_names = vec![name.to_string()];
         f.requested_body_names.clear();
         // The names below give each face of the frozen body its place in it.
@@ -617,7 +617,7 @@ fn trial(
         let needs_remove = creator.is_some_and(|c| !gone.contains(&c));
         let base_name = free(&doc, format!("{name} Base"));
         let base = doc.add_feature(
-            FeatureKind::Import { file: name.to_string(), step, components: Vec::new(), skip: Vec::new(), records, body_index: None },
+            FeatureKind::Import { file: name.to_string(), step, components: std::sync::Arc::default(), skip: Vec::new(), records, body_index: None },
             Some(&base_name),
         )?;
         if let Some(f) = doc.feature_mut(base) {
