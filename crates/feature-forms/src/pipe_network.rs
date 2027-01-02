@@ -14,6 +14,9 @@ pub use source::{BranchSettings, Network, swept_path};
 pub struct PathEdge {
     pub key: String,
     pub points: Vec<Vec3>,
+    /// The curve's own direction at its first and last point, where the caller can read it: the
+    /// `directions` a flat end of a pipe hands to `PipeGeometry::sweep`.
+    pub tangents: [Option<Vec3>; 2],
 }
 #[derive(Clone, Debug)]
 pub struct Chain {

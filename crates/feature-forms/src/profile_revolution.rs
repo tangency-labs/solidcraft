@@ -172,7 +172,7 @@ mod tests {
 
     /// An edge in the plane of X and Z through the points `[radius, height]`.
     fn edge(key: &str, points: &[[f64; 2]]) -> PathEdge {
-        PathEdge { key: key.into(), points: points.iter().map(|&[r, z]| Vec3::new(r, 0.0, z)).collect() }
+        PathEdge { key: key.into(), points: points.iter().map(|&[r, z]| Vec3::new(r, 0.0, z)).collect(), tangents: [None; 2] }
     }
 
     /// No edge has pieces: each is a polyline.

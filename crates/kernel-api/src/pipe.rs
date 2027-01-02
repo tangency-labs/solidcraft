@@ -65,8 +65,19 @@ pub trait PipeGeometry {
     fn clearance(&self, chords: &[([Vec3; 2], f64)]) -> Result<f64, PipeRefused>;
     /// Trim the path by the specified distances from each end.
     fn trim(&self, points: &[Vec3], start: f64, end: f64) -> Result<Vec<Vec3>, PipeRefused>;
-    /// Sweep the path and finish each end of an open one as `ends` says.
-    fn sweep(&self, points: &[Vec3], radius: f64, density: usize, closed: bool, ends: [PipeEnd; 2]) -> Result<SweptCage, PipeRefused>;
+    /// Sweep the path and finish each end of an open one as `ends` says. An end with one of
+    /// `directions`, the curve's own direction there (either way round, any length), sits square
+    /// to it. One without sits square to the path's end piece, and so does one more than 60
+    /// degrees off that piece or that, turned, would cross the ring beside it.
+    fn sweep(
+        &self,
+        points: &[Vec3],
+        radius: f64,
+        density: usize,
+        closed: bool,
+        ends: [PipeEnd; 2],
+        directions: [Option<Vec3>; 2],
+    ) -> Result<SweptCage, PipeRefused>;
     /// Orient a terminal tangent away from its junction.
     fn outward_port(&self, tangent: Vec3, end: usize) -> Result<Vec3, PipeRefused>;
     /// Build the additional controls and faces joining a set of existing branch rings.

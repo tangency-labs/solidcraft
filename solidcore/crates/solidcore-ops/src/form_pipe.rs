@@ -124,15 +124,18 @@ pub struct Sweep {
     pub sharp_points: Vec<usize>,
 }
 
-/// Sweep a sampled path and finish each end of an open one as `ends` says.
+/// Sweep a sampled path and finish each end of an open one as `ends` says, square to its one of
+/// `directions` (the kernel's `form_pipe::sweep::tube`).
 pub fn sweep(
     points: &[Vec3],
     radius: f64,
     density: usize,
     closed: bool,
     ends: [End; 2],
+    directions: [Option<Vec3>; 2],
 ) -> solidcore::Result<Sweep> {
-    let sweep = kernel::sweep::tube(&path(points)?, radius, density, closed, ends)?;
+    let directions = directions.map(|along| along.map(vec3));
+    let sweep = kernel::sweep::tube(&path(points)?, radius, density, closed, ends, directions)?;
     Ok(Sweep {
         cage: record_cage(sweep.cage),
         ends: sweep.ends,

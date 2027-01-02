@@ -96,6 +96,13 @@ impl Network {
         let minimum = if chain.nodes[0] == chain.nodes[1] { 3 } else { 1 };
         geometry.sample(&paths, samples, minimum).map_err(|error| bad(&error.to_string()))
     }
+
+    /// The source curve's own direction where `chain` starts, or stops when `last`.
+    fn direction(&self, chain: &SourceChain, last: bool) -> Option<Vec3> {
+        let &(edge, forward) = if last { chain.edges.last()? } else { chain.edges.first()? };
+        // A chain that runs its curve forwards starts where the curve starts.
+        self.edges.get(edge)?.tangents[usize::from(last == forward)]
+    }
 }
 
 fn trace(
@@ -157,6 +164,8 @@ struct Branch {
     closed: bool,
     diameter: f64,
     path: Vec<Vec3>,
+    /// The source curve's direction at each end of the chain ([`Network::direction`]).
+    directions: [Option<Vec3>; 2],
 }
 
 pub struct BranchGeometry {
@@ -175,7 +184,8 @@ impl Network {
     /// and endpoint incidence always come from the same immutable graph. The
     /// free ends are finished as `ends` says: `ends[0]` where a chain starts,
     /// `ends[1]` where it ends. A free end is one that no other chain meets; a
-    /// closed chain has none.
+    /// closed chain has none. Only a flat end gets its source curve's direction
+    /// ([`PathEdge::tangents`]).
     pub fn build(&self, geometry: &dyn PipeGeometry, settings: &[BranchSettings], density: usize, ends: [EndShape; 2]) -> Result<BuiltNetwork> {
         let chains = order_chains(&self.chains, settings)?;
         let mut branches = Vec::with_capacity(settings.len());
@@ -185,6 +195,7 @@ impl Network {
                 closed: chain.closed,
                 diameter: setting.diameter,
                 path: self.sample(geometry, setting.chain, setting.samples)?,
+                directions: [false, true].map(|last| self.direction(chain, last)),
             });
         }
         let nodes = &self.nodes;
@@ -223,7 +234,10 @@ impl Network {
             if !chain.closed {
                 openings += shapes.iter().zip(chain.nodes).filter(|&(shape, node)| *shape == EndShape::Open && degree[node] == 1).count();
             }
-            let sweep = tube(geometry, &path, radius, density, chain.closed, shapes.map(EndShape::kernel))?;
+            // Round and pointed ends stay on the sampled piece: turned to the curve they can miss
+            // Finish's fit on the largest pipes.
+            let directions = [0, 1].map(|end| chain.directions[end].filter(|_| shapes[end] == EndShape::Flat));
+            let sweep = tube(geometry, &path, radius, density, chain.closed, shapes.map(EndShape::kernel), directions)?;
             let offset = cage.points.len();
             let first_face = cage.faces.len();
             cage.points.extend(sweep.cage.points);
@@ -280,7 +294,7 @@ struct Sweep {
 /// closes the others with soft ends.
 pub fn swept_path(geometry: &dyn PipeGeometry, points: &[Vec3], radius: f64, density: usize, closed: bool, caps: [bool; 2]) -> Result<Cage> {
     let ends = caps.map(|cap| if cap { PipeEnd::Soft } else { PipeEnd::Open });
-    Ok(tube(geometry, points, radius, density, closed, ends)?.cage)
+    Ok(tube(geometry, points, radius, density, closed, ends, [None; 2])?.cage)
 }
 
 /// How sharp a pointed end's tip stays: sharp for three subdivision levels, then smooth.
@@ -296,8 +310,16 @@ const TIP: f64 = 3.0;
 
 /// The swept cage with the kernel's sharp rims as creases that stay sharp at every level and
 /// its tips as [`TIP`] creases.
-fn tube(geometry: &dyn PipeGeometry, points: &[Vec3], radius: f64, density: usize, closed: bool, ends: [PipeEnd; 2]) -> Result<Sweep> {
-    let sweep = geometry.sweep(points, radius, density, closed, ends).map_err(|error| bad(&error.to_string()))?;
+fn tube(
+    geometry: &dyn PipeGeometry,
+    points: &[Vec3],
+    radius: f64,
+    density: usize,
+    closed: bool,
+    ends: [PipeEnd; 2],
+    directions: [Option<Vec3>; 2],
+) -> Result<Sweep> {
+    let sweep = geometry.sweep(points, radius, density, closed, ends, directions).map_err(|error| bad(&error.to_string()))?;
     let cage = Cage {
         points: sweep.cage.points,
         faces: sweep.cage.faces,
