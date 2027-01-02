@@ -279,11 +279,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         "component?: where it goes (default: the active one); component_path?: its placement (default: the active one, else its \
          only one); placement?: `world` (default) or `origin`, where copied components go: at the same world coordinates, or \
          with the first one's origin on the target's origin, the others kept where they are from it (bodies always keep \
-         their world coordinates). Pastes what was copied in another design: its bodies as imported bodies \
+         their world coordinates, and so do components cut together with bodies). Pastes what was copied in another design: its bodies as imported bodies \
          (no history) in one Import feature, or its components as independent copies with their history, appearances, \
-         joints and motion (as `component.paste_new`); the user parameters they use come along, renamed `w_2` when taken. \
+         joints and motion (as `component.paste_new`), or both when bodies and components were cut together; the user parameters they use come along, renamed `w_2` when taken. \
          A component that uses what isn't in it (another body, sketch or parameter) is refused, saying what. Returns \
-         `bodies` and `feature`, or the pasted components' `paths` (and `notices` naming what could not come across, such as a part's move typed in another design's units)",
+         `bodies` and `feature` for bodies, and the pasted components' `paths` (and `notices` naming what could not come across, such as a part's move typed in another design's units)",
     ),
     CommandSpec::new("component.move_sketches", "Move Sketches to Component", crate::checked!("component.move_sketches", move_sketches)).begins_edit()
         .icon("move")

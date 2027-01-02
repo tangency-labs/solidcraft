@@ -388,6 +388,7 @@ pub mod op_auto;
 pub mod opacity_menu;
 pub mod open_elsewhere;
 pub(crate) mod open_meshing;
+pub use open_meshing::framing as design_still_meshing;
 pub mod operations;
 pub mod panel_runtime;
 mod parameter_hover;
@@ -1362,6 +1363,8 @@ pub struct SolveApp {
     /// that starts nothing (refused with a parameter or status error) puts it back (#10540).
     pub(crate) command_tab_before_start: Option<String>,
     pub(crate) timeline_playback: Option<timeline::Playback>,
+    /// The history marker drag whose rolls are one undo step.
+    marker_drag: Option<timeline::MarkerDrag>,
     pub(crate) pick_history: Option<timeline_pick::Panel>,
     /// A delete's check of what it takes with it or breaks, computing off the window thread
     /// ([`deferred::DeleteCheck`], #2678).
@@ -1960,6 +1963,7 @@ impl SolveApp {
             start_after_roll: None,
             command_tab_before_start: None,
             timeline_playback: None,
+            marker_drag: None,
             pick_history: None,
             delete_check: None,
             apply_off_thread: None,
@@ -2905,6 +2909,9 @@ impl SolveApp {
             })
         };
         self.big_operation |= now_ms() - t0 >= recovery_ui::BIG_OPERATION_MS;
+        if id == "timeline.roll_to" && r.is_ok() {
+            timeline::fold_marker_drag(self);
+        }
         if let Some(picks) = sketch_picks
             && r.is_ok()
         {
@@ -7233,6 +7240,7 @@ impl SolveApp {
         agent_cursor::step(self, ctx);
         if fresh_input {
             browser::eye_drag_frame(self, ctx);
+            timeline::marker_drag_frame(self, ctx);
         } else {
             semantic_content::ensure_session(self, ctx);
         }
@@ -7741,6 +7749,7 @@ impl SolveApp {
         plugin_events::tick(self, ui.ctx());
         touch_keyboard::hold(self, ui.ctx());
         self.view_windows.opening_host(opening_host);
+        shortcut_box::read_schemas_ahead();
         // The frame ends last: a frame stuck after its panels is written down too (#32464).
         frame_watch::end(self);
     }

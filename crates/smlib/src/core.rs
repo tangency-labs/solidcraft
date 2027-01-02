@@ -406,7 +406,7 @@ pub(crate) fn make_cone(origin: [f64; 3], base_radius: f64, top_radius: f64, hei
     call::ops("create_cone", || solidcore_ops::make_cone(origin, base_radius, top_radius, height))
 }
 
-/// A ring torus about +Z, major radius > minor radius > 0 ([`solidcore_ops::make_torus`]).
+/// A torus about +Z, both radii positive ([`solidcore_ops::make_torus`]).
 pub(crate) fn make_torus(center: [f64; 3], major_radius: f64, minor_radius: f64) -> Result<Body> {
     call::ops("create_torus", || solidcore_ops::make_torus(center, major_radius, minor_radius))
 }

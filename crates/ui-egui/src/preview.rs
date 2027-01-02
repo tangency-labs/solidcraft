@@ -32,6 +32,7 @@ use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_engine::Session;
 use solidcraft_engine::cmd::MirrorContact;
+use solidcraft_engine::doc::display_quality::{self, DisplayQuality};
 use solidcraft_engine::doc::progress::Progress;
 use solidcraft_engine::doc::{IDENTITY, ModelBody, ModelState};
 use solidcraft_engine::geom::{Aabb3, Mesh, Ring};
@@ -305,6 +306,8 @@ fn ready_for_ok(cmds: &[(String, Value)]) -> bool {
 pub(crate) struct TrimPiece {
     pub name: String,
     pub piece: solidcraft_engine::doc::PlaneTrimPiece,
+    /// The edited split keeps this piece if its choice is left as it is.
+    pub kept: bool,
     bodies: Vec<TrimPieceBody>,
 }
 
@@ -651,11 +654,11 @@ impl PreviewState {
         self.evaluated.as_ref().filter(|e| e.cmds == cmds && e.revision == revision).map(|e| e.trim_pieces.as_slice())
     }
 
-    pub(crate) fn trim_piece_at_body(&self, cmds: &[(String, Value)], revision: u64, name: &str) -> Option<&solidcraft_engine::doc::PlaneTrimPiece> {
+    pub(crate) fn trim_piece_at_body(&self, cmds: &[(String, Value)], revision: u64, name: &str) -> Option<&TrimPiece> {
         if !self.active || self.rolled_back || self.error.is_some() {
             return None;
         }
-        self.trim_pieces_for(cmds, revision)?.iter().find(|piece| piece.bodies.iter().any(|body| body.name == name)).map(|piece| &piece.piece)
+        self.trim_pieces_for(cmds, revision)?.iter().find(|piece| piece.bodies.iter().any(|body| body.name == name))
     }
 
     /// A plugin dialog's preview run has been under way for `ms` or longer (#29076): its dialog
@@ -2291,15 +2294,18 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
         }
         if offers_trim_pieces(command, params)
             && let Some(evaluation) = evaluated.as_mut()
-            && let Some(pieces) = editing.into_iter().chain(features()).find_map(|id| result(id)?.plane_trim_pieces.get(&id))
+            && let Some((id, all)) = editing
+                .into_iter()
+                .chain(features())
+                .find_map(|id| Some((id, result(id)?)).filter(|(_, all)| all.plane_trim_pieces.contains_key(&id)))
         {
             // Each exact piece is listed once by definition name, but the preview draws its
             // mesh where every occurrence stands. Keep the world names for hover and picking.
+            let (pieces, kept) = crate::dialogs::split_trim::offered(s, cmds, all, id);
             evaluation.trim_pieces = pieces
-                .iter()
-                .map(|(name, piece)| TrimPiece {
-                    name: name.clone(),
-                    piece: piece.clone(),
+                .into_iter()
+                .enumerate()
+                .map(|(at, (name, piece))| TrimPiece {
                     bodies: p
                         .after
                         .bodies
@@ -2311,6 +2317,9 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
                             TrimPieceBody { name: body.name.clone(), mesh, bounds }
                         })
                         .collect(),
+                    kept: kept == Some(at),
+                    name,
+                    piece,
                 })
                 .collect();
         }
@@ -2967,7 +2976,7 @@ fn same(a: &Mesh, b: &Mesh) -> bool {
 pub(crate) fn build_motion(before: &ModelState, after: &ModelState, mut colors: Colors) -> Built {
     colors.tint_new = false;
     colors.cut_tint = false;
-    build_scene(before, after, colors, None, true, &HashMap::new())
+    build_scene(before, after, colors, None, true, &HashMap::new(), display_quality::current())
 }
 
 pub fn build(before: &ModelState, after: &ModelState, c: Colors) -> Built {
@@ -2991,7 +3000,7 @@ pub(crate) fn build_lit(before: &ModelState, after: &ModelState, c: Colors, lit:
 /// shows the joined body alone; a cut, its tools whole as red ghosts (a kept tool too, the
 /// preview standing in for it); an intersect, the tools' material it drops as yellow ghosts.
 fn build_as(before: &ModelState, after: &ModelState, c: Colors, combine: Option<&Combine>, looks: &HashMap<String, [u8; 4]>) -> Built {
-    build_scene(before, after, c, combine, false, looks)
+    build_scene(before, after, c, combine, false, looks, display_quality::current())
 }
 
 /// The colour and opacity each new body has once the previewed commands are applied (its look,
@@ -3053,9 +3062,20 @@ impl PosedStyle {
     }
 }
 
+/// The mesh the preview draws of `a`, a body the commands made or changed, in a view of quality `q`.
+/// At Normal quality the body's display plan is made first and kept with it: the mesh is made from
+/// that plan, and where OK takes the previewed body, the view draws it from the plan without making
+/// it again (#46478). A view of another quality draws another plan.
+fn drawn_mesh(a: &ModelBody, q: DisplayQuality) -> solidcraft_engine::kernel::Result<Arc<Mesh>> {
+    if q == DisplayQuality::Normal && !a.reference_ready() {
+        a.warm_plan_in_place(q);
+    }
+    a.try_mesh()
+}
+
 /// `looks`: a body's colour by name, in place of the New Body colour for a body the commands
 /// make, or of the body colour for one they change. A new body whose colour is not opaque is
-/// drawn see-through.
+/// drawn see-through. `q`: the quality the view draws at ([`drawn_mesh`]).
 fn build_scene(
     before: &ModelState,
     after: &ModelState,
@@ -3063,6 +3083,7 @@ fn build_scene(
     combine: Option<&Combine>,
     motion: bool,
     looks: &HashMap<String, [u8; 4]>,
+    q: DisplayQuality,
 ) -> Built {
     let mut sc = GpuScene::default();
     let added_color = sc.color(c.added);
@@ -3125,7 +3146,7 @@ fn build_scene(
             continue;
         }
         let moved = place.is_some();
-        let am = match a.try_mesh() {
+        let am = match drawn_mesh(a, q) {
             Ok(mesh) => mesh,
             Err(e) => return failed_mesh(a, &e),
         };
@@ -3848,6 +3869,139 @@ mod tests {
         assert_eq!(edit[0].1["params"]["trim_piece"], apply[0].1["trim_piece"]);
     }
 
+    /// A comb with three fins 4 mm wide and `L` long, `P` apart from y = 10 on, cut at x = 16 with the fin at y = `kept`
+    /// left alone, as Keep One Piece saves it. Past y = `R` the fins are cut off.
+    fn split_comb(kept: i32) -> (crate::scenario::Harness, u64) {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for (name, value) in [("L", "32 mm"), ("P", "10 mm"), ("R", "70 mm")] {
+            h.app.run("parameters.add", json!({"name": name, "expression": value})).unwrap();
+        }
+        h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 80, "height": 10, "body_name": "Comb"})).unwrap();
+        for y in ["10", "10+P", "10+2*P"] {
+            let fin = json!({"corner": [8, y, 0], "length": "L", "width": 4, "height": 10, "operation": "join", "targets": ["Comb"]});
+            h.app.run("solid.box", fin).unwrap();
+        }
+        let off = json!({"corner": [8, "R", -5], "length": 60, "width": 60, "height": 40, "operation": "cut", "targets": ["Comb"]});
+        h.app.run("solid.box", off).unwrap();
+        h.app.run("construct.plane.offset", json!({"base": "YZ", "offset": 16, "name": "Cut"})).unwrap();
+        let mut params = json!({"body": "Comb", "trim_planes": ["Cut"], "keep_name_at": null});
+        let all = [("solid.split_body".to_string(), params.clone())];
+        let (_, _, piece) = fins(&h.app, &all).into_iter().find(|(y, ..)| *y == kept).unwrap();
+        params["trim_piece"] = piece;
+        let id = h.app.run("solid.split_body", params).unwrap()["feature"].as_u64().unwrap();
+        (h, id)
+    }
+
+    /// The fins that the window offers for `commands`: the least y of each in mm, its name and its selector.
+    fn fins(app: &SolveApp, commands: &[(String, Value)]) -> Vec<(i32, String, Value)> {
+        let pieces = compute(&app.session, commands, super::colors(app)).unwrap().evaluated.unwrap().trim_pieces;
+        let fins = pieces.iter().filter(|p| p.piece.sides == [true]);
+        fins.map(|p| (p.bodies[0].bounds.min.y.round() as i32, p.name.clone(), json!(p.piece))).collect()
+    }
+
+    /// Open the split for editing. Returns the name of the fin at each y.
+    fn edit_comb(h: &mut crate::scenario::Harness, id: u64) -> HashMap<i32, String> {
+        h.app.edit_feature(id);
+        let commands = crate::dialogs::preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let names = fins(&h.app, &commands).into_iter().map(|(y, name, _)| (y, name)).collect();
+        h.frames_after_preview(6);
+        names
+    }
+
+    /// What the row Piece to Keep shows as chosen.
+    fn shown_piece(h: &crate::scenario::Harness) -> String {
+        let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
+        nodes.iter().filter(|(_, node)| node.label() == Some("Piece to Keep")).find_map(|(_, node)| node.value()).unwrap().to_string()
+    }
+
+    fn choose_piece(h: &mut crate::scenario::Harness, option: &str) {
+        h.step(&json!({"click": {"handle": "dialog:Piece to Keep"}})).unwrap();
+        h.step(&json!({"click": {"handle": format!("dialog:Piece to Keep:{option}")}})).unwrap();
+        h.frames_after_preview(6);
+        assert_eq!(shown_piece(h), option);
+    }
+
+    /// OK. Returns the least y of the fin that is left then.
+    fn finish_comb(h: &mut crate::scenario::Harness) -> i32 {
+        h.step(&json!({"widget": "OK"})).unwrap();
+        // An edit is applied off the UI thread.
+        let began = std::time::Instant::now();
+        while h.app.applying.is_some() && began.elapsed().as_secs() < 60 {
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "{:?} {:?}", h.app.preview.error, h.app.dialog.as_ref().map(|d| &d.error));
+        kept_fin(h)
+    }
+
+    /// The least y of the fin that is left, where nothing in the design fails.
+    fn kept_fin(h: &crate::scenario::Harness) -> i32 {
+        let failed: Vec<_> = h.app.session.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(failed.is_empty(), "{failed:?}");
+        let state = h.app.session.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        state.body("Comb").unwrap().body.exact_bounds().unwrap().min.y.round() as i32
+    }
+
+    /// The third fin is kept. At L = 40 the point it was picked by is no longer its middle, at P = 12 it is in no fin,
+    /// and at P = 20 it is the middle of the second one.
+    #[test]
+    fn split_body_edit_shows_the_piece_the_split_keeps() {
+        let (mut h, id) = split_comb(30);
+        for (name, value, third) in [("L", 40, 30), ("L", 32, 30), ("P", 12, 34), ("P", 20, 50), ("P", 10, 30)] {
+            h.app.run("parameters.change", json!({"name": name, "expression": format!("{value} mm")})).unwrap();
+            assert_eq!(kept_fin(&h), third, "{name} = {value}");
+            let saved = h.app.session.doc.feature(id).unwrap().kind.clone();
+            let names = edit_comb(&mut h, id);
+            assert_eq!(names.len(), 3);
+            assert_eq!(shown_piece(&h), names[&third], "{name} = {value}");
+            assert_eq!(finish_comb(&mut h), third, "{name} = {value}, OK");
+            assert_eq!(h.app.session.doc.feature(id).unwrap().kind, saved, "OK alone changes nothing");
+        }
+    }
+
+    /// At P = 20 the second fin is where the third one was when it was picked. Each of the two can be chosen, from the
+    /// list and in the view, after the other one or before it.
+    #[test]
+    fn split_body_edit_takes_the_piece_at_the_saved_point() {
+        for (in_view, order) in [(false, [30, 50]), (false, [50, 30]), (true, [30, 50]), (true, [50, 30])] {
+            let (mut h, id) = split_comb(30);
+            h.app.run("parameters.change", json!({"name": "P", "expression": "20 mm"})).unwrap();
+            for y in order {
+                let names = edit_comb(&mut h, id);
+                choose_piece(&mut h, "Select a piece");
+                if in_view {
+                    assert!(crate::dialogs::split_trim::pick_piece(&mut h.app, &names[&y]));
+                    h.frames_after_preview(6);
+                    assert_eq!(shown_piece(&h), names[&y]);
+                } else {
+                    choose_piece(&mut h, &names[&y]);
+                }
+                assert_eq!(finish_comb(&mut h), y, "in the view: {in_view}, {order:?}");
+            }
+        }
+    }
+
+    /// The kept fin is cut away, and one fin is left on its side of the plane. The split fails, and its window shows no
+    /// piece as chosen, so the one that is left can be picked.
+    #[test]
+    fn split_body_edit_shows_no_piece_where_the_kept_one_is_gone() {
+        let (mut h, id) = split_comb(20);
+        h.app.run("parameters.change", json!({"name": "R", "expression": "20 mm"})).unwrap();
+        assert!(h.app.session.model.result(id).unwrap().error.is_some());
+        let names = edit_comb(&mut h, id);
+        assert_eq!(names.keys().collect::<Vec<_>>(), [&10]);
+        assert_eq!(shown_piece(&h), "Select a piece");
+        let refused = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+        assert_eq!(refused, "Select the piece to keep.");
+        assert!(crate::dialogs::split_trim::pick_piece(&mut h.app, &names[&10]));
+        h.frames_after_preview(6);
+        assert_eq!(shown_piece(&h), names[&10]);
+        assert_eq!(finish_comb(&mut h), 10);
+    }
+
     #[test]
     fn tool_preview_follows_tab_without_recolouring_removal_or_idle_previews() {
         for dark in [false, true] {
@@ -3876,6 +4030,90 @@ mod tests {
 
     /// The Living Hinge dialog's report lines read the preview's reply, new and in Edit Feature;
     /// a later rule for Tab and Slot's report had replaced it, so the dialog showed none.
+    /// A post with a round on its top rim, and the commands that make the round 5 mm.
+    fn post_to_round() -> (Session, Vec<(String, Value)>) {
+        let mut s = Session::default();
+        s.execute("solid.cylinder", &json!({"radius": 20, "height": 30, "body_name": "Post"})).unwrap();
+        (s, vec![("solid.fillet".to_string(), json!({"edges": [[20, 0, 30]], "radius": 5}))])
+    }
+
+    /// Everything of a body's mesh and display plan the view draws.
+    fn drawn(b: &ModelBody) -> String {
+        format!("{:?} {:?}", b.mesh(), b.display_plan_at(DisplayQuality::Normal))
+    }
+
+    /// #46478: the display plan of a body is made once, for its preview. Where the session takes the
+    /// body the preview built, as OK does, it holds the preview's own plan and mesh before the view
+    /// asks for them, and both are what the same commands give without a preview.
+    #[test]
+    fn a_body_taken_from_the_preview_keeps_its_display_plan() {
+        if std::thread::available_parallelism().map_or(1, usize::from) < 2 {
+            // (with one core the checks run in line and the round is built again)
+            return;
+        }
+        let q = DisplayQuality::Normal;
+        let (mut s, cmds) = post_to_round();
+        let (p, evaluated) = s.preview_world_evaluated(&cmds).unwrap();
+        let previewed = p.after.body("Post").unwrap();
+        assert!(!previewed.display_plan_made(q) && !previewed.reference_ready(), "nothing drawn yet");
+        let mesh = drawn_mesh(previewed, q).unwrap();
+        assert!(previewed.display_plan_made(q), "the preview keeps the plan it draws from");
+        let plan = previewed.display_plan_at(q).unwrap();
+
+        s.prime_also(&evaluated);
+        for (id, params) in &cmds {
+            s.execute(id, params).unwrap();
+        }
+        s.unprime();
+        let state = s.world_state().unwrap();
+        let taken = state.body("Post").unwrap();
+        assert!(taken.display_plan_made(q) && taken.reference_ready(), "planned again after OK");
+        assert!(Arc::ptr_eq(&plan, &taken.display_plan_at(q).unwrap()) && Arc::ptr_eq(&mesh, &taken.mesh()));
+
+        let (mut alone, _) = post_to_round();
+        for (id, params) in &cmds {
+            alone.execute(id, params).unwrap();
+        }
+        let state = alone.world_state().unwrap();
+        let built = state.body("Post").unwrap();
+        // The mesh first: planned apart from the display plan, as a preview did before.
+        built.mesh();
+        assert!(!built.display_plan_made(q));
+        assert_eq!(drawn(taken), drawn(built));
+    }
+
+    /// #46478: the preview's whole scene leaves the plan with the bodies it drew, and only with them.
+    #[test]
+    fn the_preview_scene_keeps_the_plans_of_the_bodies_it_draws() {
+        let (mut s, cmds) = post_to_round();
+        s.execute("solid.box", &json!({"corner": [50, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Other"}))
+            .unwrap();
+        let (p, _) = s.preview_world_evaluated(&cmds).unwrap();
+        // (given here: another test's window may set the process's own quality at any moment)
+        build_scene(&p.before, &p.after, colors(), None, false, &HashMap::new(), DisplayQuality::Normal);
+        let made = |name: &str| p.after.body(name).unwrap().display_plan_made(DisplayQuality::Normal);
+        assert!(made("Post"));
+        assert!(!made("Other"), "a body the commands leave alone is not planned for the preview");
+    }
+
+    /// #46478: in a view of another quality the preview draws the same mesh and makes no plan the view
+    /// would not use.
+    #[test]
+    fn a_preview_in_another_display_quality_makes_no_plan() {
+        let (s, cmds) = post_to_round();
+        let normal = s.preview_world_evaluated(&cmds).unwrap().0;
+        let expected = drawn_mesh(normal.after.body("Post").unwrap(), DisplayQuality::Normal).unwrap();
+        for q in [DisplayQuality::Coarse, DisplayQuality::Fine, DisplayQuality::Ultra] {
+            // (a session of its own: the evaluation cache would hand out the body drawn before)
+            let (s, cmds) = post_to_round();
+            let p = s.preview_world_evaluated(&cmds).unwrap().0;
+            let b = p.after.body("Post").unwrap();
+            let mesh = drawn_mesh(b, q).unwrap();
+            assert_eq!(format!("{mesh:?}"), format!("{expected:?}"), "{q:?}");
+            assert!(DisplayQuality::ALL.iter().all(|q| !b.display_plan_made(*q)), "{q:?}");
+        }
+    }
+
     /// Three studs from x = -20, each 30 on, stand at -20, 10 and 40: the plate ends at 40, so the third is left out and told.
     #[test]
     fn a_weld_on_part_preview_tells_what_is_left_out_w913() {

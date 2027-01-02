@@ -13960,7 +13960,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 {
                     let m = drawn(b);
                     edge_normals_of(&m);
-                    let point = if carry(b).is_some() { crate::dialogs_move::shown_point(app, body, *point) } else { *point };
+                    // The point is where the design has the edge (`displayed_selection_in`): the whole
+                    // move carries it, as it carries the mesh.
+                    let point = carry(b).map_or(*point, |c| solidcraft_engine::doc::apply_point(&c, *point));
                     if let Some(e) = if (app.preview.active && !app.preview.rolled_back) && app.preview.interaction.is_some() {
                         m.edges.get(*index)
                     } else {
@@ -14450,13 +14452,17 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 } else {
                     (hover_edge, crate::prefs::hover_edge_width(&app.preferences))
                 };
+                // A pick whose row is under the pointer keeps its point where the current type's move
+                // starts from.
+                let on_row = app.dialog.as_ref().is_some_and(|d| d.list_hover.is_some());
+                let mid = if on_row && carry(b).is_some() { crate::dialogs_move::shown_point(app, body, *mid) } else { *mid };
                 let m = drawn(b);
                 edge_normals_of(&m);
                 // Measure measures the piece picked of an edge a seam splits: light that piece.
                 let pieces = if measuring_mesh_edges(app) { m.circular_rim(*index) } else { edge_pieces(b, &m, *index) };
                 for i in pieces {
                     let selected = sel.iter().any(|x| matches!(x, Sel::Edge { body: b, index: j, .. } if b == body && *j == i));
-                    if let Some(e) = if i == *index && app.preview.interaction.is_none() { edge_of(&m, i, *mid) } else { m.edges.get(i) } {
+                    if let Some(e) = if i == *index && app.preview.interaction.is_none() { edge_of(&m, i, mid) } else { m.edges.get(i) } {
                         // A hovered edge that is picked keeps its selection highlight and only
                         // thickens one step; redrawing it in the hover colour would read as if
                         // the pick had come off.
@@ -14729,6 +14735,9 @@ pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, 
     } else if ss.sketch.view.no_snap {
         // With Snap off (Sketch Palette) the point is where the cursor is.
         (lp, None)
+    } else if let Some(step) = crate::prefs::sketch_snap_step(&app.preferences) {
+        // On the user's own step, the same at every zoom (#2604).
+        (solidcraft_engine::view::sketch_grid_lattice(lp, step), None)
     } else if app.preferences.sketch_snap_to_visible_grid {
         // On the lines the grid draws. The lattice is that same step, so a point between crossings
         // lands on the nearest one (#7114).

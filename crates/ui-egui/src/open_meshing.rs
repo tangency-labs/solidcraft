@@ -345,7 +345,7 @@ pub(crate) fn active(app: &SolveApp) -> bool {
 }
 
 /// Whether the view is framed from outlines: bodies being meshed, or about to be.
-pub(crate) fn framing(app: &SolveApp) -> bool {
+pub fn framing(app: &SolveApp) -> bool {
     active(app) || app.open_meshing_next
 }
 

@@ -674,15 +674,16 @@ pub fn sphere(center: Vec3, radius: f64) -> Result<Body> {
     crate::smlib_sweeps::sphere(center, radius)
 }
 
-/// Torus about the Z axis through `center`.
+/// Torus about the Z axis through `center`. With `minor` at least `major` the tube reaches the axis
+/// and the solid has no hole (tangency-labs/solidcraft#15325).
 pub fn torus(center: Vec3, major: f64, minor: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "torus");
     let (major, minor) = (finite(major, "major radius")?, finite(minor, "minor radius")?);
     if !center.is_finite() {
         return Err(KernelError::Invalid("torus center must be finite".into()));
     }
-    if !(minor > 1e-6 && major > minor) {
-        return Err(KernelError::Invalid("torus needs major > minor > 0".into()));
+    if !(minor > 1e-6 && major > 1e-6) {
+        return Err(KernelError::Invalid("torus needs major > 0 and minor > 0".into()));
     }
     crate::smlib_sweeps::torus(center, major, minor)
 }

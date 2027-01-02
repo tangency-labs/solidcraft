@@ -709,6 +709,35 @@ fn sketch_move_box_follows_the_dragged_arrow_and_tab() {
     assert!((p.x - 10.0).abs() < 1e-6 && (p.y - 12.0).abs() < 1e-6, "moved along Y: {p:?}");
 }
 
+/// #2604: a sketch move's arrow writes the fixed snap step whole, though it has more decimals
+/// than Length decimals and the lines on screen are far wider apart.
+#[test]
+fn a_sketch_moves_arrow_writes_a_fine_snap_step_whole() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.point", json!({"point": [10, 5]})).unwrap();
+    h.step(&json!({"start": "sketch.move"})).unwrap();
+    h.app.cam.distance = 200.0;
+    h.app.preferences.length_decimals = 2;
+    let moved = |app: &SolveApp, by: f64| {
+        let mut d = app.dialog.clone().unwrap();
+        let arrow = crate::gizmo::Drag {
+            handle: crate::gizmo::Handle::Axis(1),
+            change: Change::Translate(Vec3::new(0.0, by, 0.0)),
+            started: true,
+            done: true,
+        };
+        let triad = crate::gizmo::Triad::world(Vec3::ZERO, true, true);
+        crate::canvas::sketch_move_drag(app, &mut d, &triad, arrow, solidcraft_engine::view::GridDrawContext::default());
+        let Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { y, .. }) = &d.kind else { panic!("not a sketch move") };
+        y.clone()
+    };
+    h.app.preferences.sketch_snap_step_mm = 0.025;
+    assert_eq!(moved(&h.app, 0.025), "0.025 mm");
+    h.app.preferences.sketch_snap_step_mm = 0.0;
+    assert_eq!(moved(&h.app, 20.0), "20 mm");
+}
+
 /// #39149: the picked geometry brings up "Type a distance or an angle to move by" while the
 /// distance is typed in the box in the view. In a low window the message takes the room X Distance
 /// was in, and the form scrolls just enough to show it. Without a message it stays at its top.
@@ -1527,6 +1556,186 @@ fn changing_move_types_keeps_an_off_origin_rotation() {
     }
     let after = h.app.session.world_state().unwrap().body("Body1").unwrap().mesh().bounds();
     assert!(after.min.dist(Vec3::new(5.0, 5.0, 7.0)) < 1e-6 && after.max.dist(Vec3::new(35.0, 25.0, 17.0)) < 1e-6, "{after:?}");
+}
+
+/// How many lines the view's highlight draws along the straight edge from `a` to `b`.
+fn lit_lines(h: &crate::scenario::Harness, [a, b]: [Vec3; 2]) -> usize {
+    let lines = crate::viewport::build_highlight(&h.app).merged().lines;
+    let along = |line: &&[u8; crate::gpu::LINE_SIZE]| {
+        let at = |i: usize| f64::from(f32::from_le_bytes(line[4 * i..4 * i + 4].try_into().unwrap()));
+        let ends = [Vec3::new(at(0), at(1), at(2)), Vec3::new(at(3), at(4), at(5))];
+        [[a, b], [b, a]].iter().any(|e| e[0].dist(ends[0]) < 1e-3 && e[1].dist(ends[1]) < 1e-3)
+    };
+    lines.as_chunks::<{ crate::gpu::LINE_SIZE }>().0.iter().filter(along).count()
+}
+
+/// Sets values of the open Move window, as typed.
+fn type_values(h: &mut crate::scenario::Harness, values: &[(&str, &str)]) {
+    let Some(Kind::Move { x, y, rx, angle, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no Move window") };
+    for (field, value) in values {
+        *match *field {
+            "x" => &mut *x,
+            "y" => &mut *y,
+            "rx" => &mut *rx,
+            "angle" => &mut *angle,
+            other => panic!("{other}"),
+        } = (*value).into();
+    }
+}
+
+/// Changes the open Move window as its rows do.
+fn change_move(h: &mut crate::scenario::Harness, change: impl FnOnce(&SolveApp, &mut Dialog)) {
+    let mut d = h.app.dialog.take().unwrap();
+    change(&h.app, &mut d);
+    h.app.dialog = Some(d);
+}
+
+/// Picks `sel`, whose point is where the view shows it, into input `input`, as a click in the view does.
+fn pick_shown(h: &mut crate::scenario::Harness, input: usize, sel: Sel) {
+    h.app.dialog.as_mut().unwrap().active = input;
+    let hit = crate::viewport::sel_hit(&h.app, &sel).unwrap();
+    crate::viewport::dialog_pick_with_add(&mut h.app, &hit, sel, false);
+    assert_eq!(items(h.app.dialog.as_ref().unwrap(), input).len(), 1, "input {input} took the pick");
+}
+
+/// #45987: with 15 mm typed in Free Move first, the edge picked as Rotate's axis is lit where the
+/// preview shows the plate, before and after the angle is typed.
+#[test]
+fn the_axis_edge_is_lit_after_a_distance_typed_in_free_move() {
+    for distance in ["", "15 mm"] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 70, "width": 36, "height": 6})).unwrap();
+        let edge = crate::dialogs::edge_sel(&h.app.session, Vec3::new(35.0, 36.0, 6.0)).unwrap();
+        h.app.start("solid.move");
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![body("Body1")];
+        type_values(&mut h, &[("y", distance)]);
+        change_move(&mut h, |app, d| switch_type(app, d, ROTATE));
+        let y = if distance.is_empty() { 36.0 } else { 51.0 };
+        let Sel::Edge { body, index, .. } = edge else { panic!("{edge:?}") };
+        pick_shown(&mut h, 1, Sel::Edge { body, index, point: Vec3::new(35.0, y, 6.0) });
+        for angle in ["", "20 deg"] {
+            type_values(&mut h, &[("angle", angle)]);
+            h.frames_after_preview(2);
+            assert!(lit_lines(&h, [Vec3::new(0.0, y, 6.0), Vec3::new(70.0, y, 6.0)]) > 0, "distance {distance:?}, angle {angle:?}");
+        }
+    }
+}
+
+/// #45987: after several changes of Move Type, an edge or face of the moved part picked into any
+/// input is lit where OK puts it, also on a part in a moved and turned component. The edge's row
+/// under the pointer lights it there too.
+#[test]
+fn picks_on_the_moved_part_are_lit_where_every_move_type_puts_them() {
+    fn along(app: &SolveApp, d: &mut Dialog) {
+        switch_type(app, d, TRANSLATE);
+        switch_direction(app, d, true);
+    }
+    fn turned_to_an_edge(app: &SolveApp, d: &mut Dialog) {
+        switch_type(app, d, ROTATE);
+        d.inputs[1].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
+        begin_directions(app, d);
+        d.inputs[4].items = vec![crate::dialogs::edge_sel(&app.session, Vec3::new(200.0, 5.0, 0.0)).unwrap()];
+    }
+    fn about_z(app: &SolveApp, d: &mut Dialog) {
+        switch_type(app, d, ROTATE);
+        d.inputs[1].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
+    }
+    fn to_a_point(app: &SolveApp, d: &mut Dialog) {
+        switch_type(app, d, POINT_TO_POINT);
+        d.inputs[2].items = vec![Sel::Vertex { body: "Post".into(), point: Vec3::new(200.0, 0.0, 0.0) }];
+    }
+    type Change = fn(&SolveApp, &mut Dialog);
+    // The change, the input that takes the pick, the value typed after it, and whether it takes a face.
+    let cases: [(&str, Change, usize, (&str, &str), bool); 7] = [
+        ("Free Move's Pivot", |app, d| switch_type(app, d, FREE), 1, ("rx", "25 deg"), true),
+        ("Translate's Along", along, 1, ("x", "7 mm"), true),
+        ("Rotate's Axis", |app, d| switch_type(app, d, ROTATE), 1, ("angle", "20 deg"), false),
+        ("Rotate's Pivot", about_z, 2, ("angle", "20 deg"), true),
+        ("Rotate's From edge", turned_to_an_edge, 3, ("x", ""), false),
+        ("Point to Point's From", to_a_point, 1, ("x", ""), true),
+        ("Point to Position's Point", |app, d| switch_type(app, d, POINT_TO_POSITION), 1, ("x", "40 mm"), true),
+    ];
+    let mut wrong = Vec::new();
+    for placed in [false, true] {
+        for (name, change, input, value, takes_face) in &cases {
+            for face in [false, true].into_iter().filter(|face| !face || *takes_face) {
+                let what = format!(
+                    "{name}, {} of a part {}",
+                    if face { "face" } else { "edge" },
+                    if placed { "in a placed component" } else { "in the design" }
+                );
+                let mut h = crate::scenario::Harness::new();
+                h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "body_name": "Post"})).unwrap();
+                let moved = if placed {
+                    let part = h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+                    h.app.run("solid.box", json!({"length": 70, "width": 36, "height": 6, "body_name": "Plate"})).unwrap();
+                    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+                    let at = json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "35 deg", "translate": [30, 20, 10]});
+                    h.app.run("occurrence.move", at).unwrap();
+                    occurrence(&[part])
+                } else {
+                    h.app.run("solid.box", json!({"length": 70, "width": 36, "height": 6, "body_name": "Plate"})).unwrap();
+                    body("Plate")
+                };
+                let plate = |s: &solidcraft_engine::Session| {
+                    let world = s.world_state().unwrap();
+                    let b = world.bodies.iter().find(|b| b.name.starts_with("Plate")).unwrap();
+                    (b.name.clone(), b.mesh())
+                };
+                let (on, mesh) = plate(&h.app.session);
+                let length = |e: &[Vec3]| e[0].dist(*e.last().unwrap());
+                let edge = mesh.edges.iter().position(|e| (length(e) - 70.0).abs() < 1e-6).unwrap();
+                let side = mesh.edge_faces[edge][0] as usize;
+                h.app.start("solid.move");
+                h.app.dialog.as_mut().unwrap().inputs[0].items = vec![moved];
+                type_values(&mut h, &[("y", "15 mm")]);
+                change_move(&mut h, about_z);
+                type_values(&mut h, &[("angle", "30 deg")]);
+                change_move(&mut h, |app, d| switch_type(app, d, TRANSLATE));
+                type_values(&mut h, &[("x", "5 mm")]);
+                change_move(&mut h, change);
+                let (_, so_far) = chained(&h.app).expect("the moves made so far");
+                let mid = apply_point(&so_far, (mesh.edges[edge][0] + *mesh.edges[edge].last().unwrap()) * 0.5);
+                let picked = if face { Sel::Face { body: on, index: side, point: mid } } else { Sel::Edge { body: on, index: edge, point: mid } };
+                pick_shown(&mut h, *input, picked);
+                if !value.1.is_empty() {
+                    type_values(&mut h, &[*value]);
+                }
+                h.frames_after_preview(2);
+                let d = h.app.dialog.clone().unwrap();
+                let (_, whole) = chained(&h.app).expect("the whole move");
+                assert!(whole != so_far, "{what}: the type makes a move of its own");
+                let mut ok = h.app.session.scratch();
+                for (command, params) in crate::dialogs::preview_commands(&h.app, &d).unwrap() {
+                    ok.execute(&command, &params).unwrap();
+                }
+                let (_, after) = plate(&ok);
+                if face {
+                    let tris = crate::viewport::build_highlight(&h.app).merged().tris;
+                    let at = |v: &[u8], i: usize| f64::from(f32::from_le_bytes(v[4 * i..4 * i + 4].try_into().unwrap()));
+                    let lit: Vec<Vec3> = tris.chunks(crate::gpu::TRI_SIZE).map(|v| Vec3::new(at(v, 0), at(v, 1), at(v, 2))).collect();
+                    let corners = after.triangles.iter().zip(&after.tri_face).filter(|(_, f)| **f as usize == side);
+                    let corners: Vec<Vec3> = corners.flat_map(|(t, _)| after.tri(t).unwrap()).collect();
+                    if corners.iter().any(|c| !lit.iter().any(|p| p.dist(*c) < 1e-3)) || lit.len() != corners.len() {
+                        wrong.push(what);
+                    }
+                    continue;
+                }
+                let line = [after.edges[edge][0], *after.edges[edge].last().unwrap()];
+                if lit_lines(&h, line) == 0 {
+                    wrong.push(format!("{what}: not lit"));
+                }
+                // Under the pointer, the row's own highlight stands in for that of the pick.
+                let kept = items(&d, *input)[0].clone();
+                h.app.viewport.hover = crate::viewport::sel_hit(&h.app, &kept);
+                h.app.dialog.as_mut().unwrap().list_hover = Some((*input, kept));
+                if lit_lines(&h, line) == 0 {
+                    wrong.push(format!("{what}: not lit from its row"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// #8746: a pick on the moving body is made where the preview draws it, and is kept where the

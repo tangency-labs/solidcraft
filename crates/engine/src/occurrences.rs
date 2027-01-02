@@ -1850,9 +1850,18 @@ impl Session {
     /// Nothing can hide a body: no body, placement or folder is hidden and no sketch is open
     /// (an open sketch's model leaves out bodies that later features remove).
     #[inline]
-    fn shows_every_body(&self) -> bool {
+    pub(crate) fn shows_every_body(&self) -> bool {
         let v = &self.visibility;
         v.hidden_bodies.is_empty() && v.hidden_occurrences.is_empty() && v.hidden_folders.is_empty() && self.active_sketch.is_none()
+    }
+
+    /// Before keeping a list of bodies across frames, check both hidden lists once.
+    /// The per-body check looks only at their ends and their buffer within one revision.
+    /// The host can replace an item in the middle without advancing the revision.
+    pub(crate) fn check_body_visibility_index(&self) {
+        if let Ok(mut index) = self.visibility_index_cache.lock() {
+            index.take_if(|c| c.bodies != self.visibility.hidden_bodies || c.folders != self.visibility.hidden_folders);
+        }
     }
 
     /// [`Session::body_visible`] when something may hide the body.
@@ -2028,6 +2037,11 @@ impl Session {
     /// placement cost the placements times the bodies, each time a design change or a joint
     /// drag frame found something hidden.
     fn bodies_hidden_by_parents(&self, st: &solidcraft_doc::ModelState) -> HiddenByParents {
+        // The viewport may ask about a body's parents before a command asks for targets.
+        // Keep the new parent list in sync with the folder keys it was built from.
+        if !self.visibility.hidden_folders.is_empty() {
+            self.check_body_visibility_index();
+        }
         let mut out = HiddenByParents::new();
         let mut by_component: std::collections::HashMap<u64, Vec<&str>> = std::collections::HashMap::new();
         for (b, component) in st.bodies.iter().zip(self.doc.model_body_components(st)) {
