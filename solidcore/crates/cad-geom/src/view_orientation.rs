@@ -115,6 +115,44 @@ pub fn eye_angles(eye: Vec3, target: Vec3, up: Option<Vec3>) -> Result<EyeAngles
     })
 }
 
+/// Screen up for the smallest turn to a face that squares its longest straight
+/// edge. Supply exact segment ends in world space. A round rim gives no direction.
+pub fn nearest_face_top(
+    right: Vec3,
+    up: Vec3,
+    normal: Vec3,
+    edges: impl IntoIterator<Item = [Vec3; 2]>,
+) -> Option<Vec3> {
+    let n = normal.normalized()?;
+    let mut longest = 0.0;
+    let mut along = Vec3::ZERO;
+    for [a, b] in edges {
+        let v = b - a;
+        let length = v.len();
+        if length.is_finite() && length > longest {
+            longest = length;
+            along = v;
+        }
+    }
+    let across = n.cross(along).normalized()?;
+    let edge = across.cross(n);
+    // Maximise the relative rotation's trace (1 + 2 cos angle). All four
+    // views have the same back. On a tie, especially a flip, keep up nearest.
+    let mut best = None;
+    let mut score = f64::NEG_INFINITY;
+    let mut upright = f64::NEG_INFINITY;
+    for top in [edge, across, -edge, -across] {
+        let keep = top.dot(up);
+        let trace = keep + top.cross(n).dot(right);
+        if trace > score + 1e-12 || ((trace - score).abs() <= 1e-12 && keep > upright) {
+            best = Some(top);
+            score = trace;
+            upright = keep;
+        }
+    }
+    best
+}
+
 /// Why a requested line alignment cannot be resolved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AlignmentRefused(pub &'static str);
@@ -184,6 +222,23 @@ mod tests {
         aligned_rotation, in_plane_degrees, longest_straight, paper_sight, same_sight,
         turned_looking,
     };
+
+    #[test]
+    fn a_long_sloping_edge_sets_the_nearest_top_in_either_direction() {
+        use super::nearest_face_top;
+        use crate::vec_geom::Vec3Geom;
+
+        let edge = Vec3::new(4.0, 3.0, 0.0);
+        let want = Vec3::new(-0.6, 0.8, 0.0);
+        let top = |back, lines| nearest_face_top(Vec3::X, Vec3::Y, back, lines);
+        for ends in [[Vec3::ZERO, edge], [edge, Vec3::ZERO]] {
+            let lines = [[Vec3::ZERO, Vec3::X], ends];
+            assert!(top(Vec3::Z, lines).unwrap().dist(want) < 1e-12);
+            assert!(top(-Vec3::Z, lines).unwrap().dist(want) < 1e-12);
+        }
+        assert_eq!(top(Vec3::Z, [[Vec3::ZERO; 2]; 2]), None);
+        assert_eq!(nearest_face_top(Vec3::X, Vec3::Y, Vec3::Z, []), None);
+    }
 
     #[test]
     fn a_quarter_turn_of_the_front_basis_looks_along_y_with_x_up() {

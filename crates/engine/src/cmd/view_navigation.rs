@@ -378,6 +378,18 @@ fn top_pick(s: &Session, faced: usize) -> Option<(cad_values::Vec3, bool)> {
     }
 }
 
+/// A flat face without an explicit top uses the nearest square view. Read only
+/// the picked face's exact edges, in the same placement as the picked normal.
+fn face_top(s: &Session, at: usize, cam: &Camera, normal: Vec3) -> Option<(Vec3, bool)> {
+    let Sel::Face { body, index, .. } = s.selection.get(at)? else { return None };
+    let state = s.world_state().ok()?;
+    let shape = &state.body(body)?.body;
+    let loops = shape.topology().face_edge_loops(*index)?;
+    let edges = loops.into_iter().flatten().filter_map(|(id, _)| shape.edge_line(id as usize).map(|line| [line.start, line.end]));
+    let (right, up, _) = cam.basis();
+    cad_geom::view_orientation::nearest_face_top(right, up, normal, edges).map(|top| (top, false))
+}
+
 /// `cam` seen from `direction`, with the top the second pick asks for, else as Look At turns
 /// for one pick. Of the two ways an edge runs, the one that the shortest turn from `cam` brings
 /// nearer the top.
@@ -501,11 +513,13 @@ fn normal_to(s: &mut Session, p: &Value) -> Result<Value> {
     });
     let (point, normal) = faced.or(picked.map(|(_, point, normal)| (point, normal))).ok_or_else(|| bad(cmd, NORMAL_TO_NEEDS))?;
     // A second pick that runs along the view says nothing about its top.
-    let top = picked.and_then(|(at, ..)| top_pick(s, at)).filter(|(up, _)| !directions_aligned(normal.into(), (*up).into(), ALONG_VIEW, true));
+    let explicit = picked.and_then(|(at, ..)| top_pick(s, at)).filter(|(up, _)| !directions_aligned(normal.into(), (*up).into(), ALONG_VIEW, true));
+    let top = explicit.or_else(|| picked.and_then(|(at, ..)| face_top(s, at, &cam, normal)));
     let mut to = facing(&cam, normal, top);
-    // Promoted from viewport::look_at_selection: asking again from the normal side flips it. Where
-    // only the top changes, because a second pick was added, it turns the picture first.
-    if cam.back().dot(normal) > 0.999 && (top.is_none() || directions_aligned(cam.basis().1.into(), to.basis().1.into(), 0.999, false)) {
+    // A small correction to square a face is still a turn, not a request to
+    // flip. Keep the existing repeat threshold for other picks and explicit tops.
+    let aligned = if explicit.is_none() && top.is_some() { ALONG_VIEW } else { 0.999 };
+    if cam.back().dot(normal) > aligned && (top.is_none() || directions_aligned(cam.basis().1.into(), to.basis().1.into(), aligned, false)) {
         to = facing(&cam, -normal, top);
     }
     to.target = point;
@@ -1225,7 +1239,13 @@ mod tests {
                     let to: Camera = serde_json::from_value(result["camera"].clone()).unwrap();
                     assert!(to.back().dist(face.plane_normal.unwrap()) < 2e-6);
                     assert_eq!(to.target, face.centroid);
-                    assert_eq!((to.distance, to.fov, to.up, to.roll), (cam.distance, cam.fov, cam.up, 0.0));
+                    assert_eq!((to.distance, to.fov, to.up), (cam.distance, cam.fov, cam.up));
+                    let (right, top, _) = to.basis();
+                    assert!([Vec3::X, Vec3::Y, Vec3::Z].iter().any(|axis| top.dot(*axis).abs() > 1.0 - 1e-9));
+                    let score = |up| cam.orientation().dot(cam.looking_from_with_top(to.back(), up).unwrap().orientation()).abs();
+                    for alternative in [right, -right, -top] {
+                        assert!(score(top) + 1e-9 >= score(alternative));
+                    }
                     assert_eq!(s.camera, Some(to));
                     assert_eq!(s.selection, selected);
                 }
@@ -1233,6 +1253,26 @@ mod tests {
         }
         assert_eq!(s.doc.to_json(), document);
         assert_eq!(s.undo.len(), undo);
+    }
+
+    #[test]
+    fn normal_to_keeps_the_nearest_quarter_turn_and_flips_without_spinning() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":40,"width":20,"height":10,"body_name":"Box"})).unwrap();
+        s.execute("select.set", &json!({"items":[{"type":"face","body":"Box","point":[20,0,5]}]})).unwrap();
+        for yaw in [0.1, 0.01] {
+            for (start, top) in [(0.0, Vec3::Z), (1.0, Vec3::Z), (10.0, Vec3::Z), (80.0, -Vec3::X), (170.0, -Vec3::Z), (-80.0, Vec3::X)] {
+                let cam = Camera { yaw, pitch: 0.0, roll: f64::to_radians(start), up: UpAxis::Z, ..Default::default() };
+                s.execute("view.normal_to", &json!({"camera":cam})).unwrap();
+                let first = s.camera.unwrap();
+                assert!(first.back().dist(-Vec3::Y) < 1e-9);
+                points_up(&first, top);
+                s.execute("view.normal_to", &json!({})).unwrap();
+                let flipped = s.camera.unwrap();
+                assert!(flipped.back().dist(Vec3::Y) < 1e-9);
+                points_up(&flipped, top);
+            }
+        }
     }
 
     /// A mark 5 mm along `along` from the target is straight above the target on the screen.
@@ -1564,6 +1604,11 @@ mod tests {
             let to: Camera = serde_json::from_value(result["camera"].clone()).unwrap();
             assert!(to.back().dist(face.plane_normal.unwrap()) < 2e-6);
             assert!(to.target.dist(face.centroid) < 1e-9);
+            let (right, top, _) = to.basis();
+            for id in solidcraft_kernel::face_edge_indices(&body.body, face.index) {
+                let edge = body.body.edge_line(id).unwrap().direction;
+                assert!(edge.dot(right).abs() < 1e-8 || edge.dot(top).abs() < 1e-8);
+            }
         }
     }
 
