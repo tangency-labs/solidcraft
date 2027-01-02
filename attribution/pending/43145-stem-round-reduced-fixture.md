@@ -1,1 +1,0 @@
-| `crates/engine/src/tests/fixtures/stem-round-reduced-0.75.0.sc` | SolidCraft | the shelled hub with a stem of issue #40184, made from its numbers in the test, its round reduced to fit, saved with SolidCraft 0.75.0 (#43145) | MIT OR Apache-2.0 |

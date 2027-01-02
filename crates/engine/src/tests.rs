@@ -2020,7 +2020,7 @@ mod weld_tests {
     fn one_bead(s: &Session) -> ([f64; 3], [f64; 3]) {
         let world = s.world_state().unwrap();
         let shown = s.with_weld_beads(world.clone());
-        let [bead] = &shown.bodies[world.bodies.len()..] else { panic!("{} beads", shown.bodies.len() - world.bodies.len()) };
+        let [bead] = &shown.bodies.as_slice()[world.bodies.len()..] else { panic!("{} beads", shown.bodies.len() - world.bodies.len()) };
         let b = bead.body.exact_bounds().unwrap();
         ([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z])
     }
@@ -4814,7 +4814,7 @@ mod weld_tests {
             // the bodies of the design and the live beads over them
             let metal = |s: &Session, count: usize, mm3: f64| -> Told {
                 let world = s.world_state().map_err(text)?;
-                let shown: Vec<solidcraft_doc::ModelBody> = s.with_weld_beads(world).bodies.clone();
+                let shown: Vec<solidcraft_doc::ModelBody> = s.with_weld_beads(world).bodies.to_vec();
                 let v = volume(&shown)?;
                 if shown.len() == count && (v - mm3).abs() < 1.0 { Ok(()) } else { Err(format!("{} bodies, {v} mm3", shown.len())) }
             };
@@ -5238,7 +5238,7 @@ mod weld_tests {
             s.execute("weld.create", &weld).unwrap();
         }
         // on webs 40 long: a² x 40 and five faces each, in the order of the design's welds
-        let check = |beads: &[solidcraft_doc::ModelBody]| {
+        let check = |beads: &solidcraft_doc::BodySlice| {
             assert_eq!(beads.len(), throats.len());
             for (n, (bead, a)) in (1..).zip(beads.iter().zip(throats)) {
                 assert_eq!(bead.name, format!("W{n} fillet 1"));
@@ -5246,9 +5246,9 @@ mod weld_tests {
                 assert!((volume - a * a * 40.0).abs() < 1e-3 && bead.body.face_count() == 5 && !bead.body.is_mesh(), "a{a}: {volume}");
             }
         };
-        check(&s.weld_beads());
+        check(&solidcraft_doc::BodyList::from(s.weld_beads()));
         *s.weld_beads.lock().unwrap() = Default::default();
-        check(&s.weld_beads());
+        check(&solidcraft_doc::BodyList::from(s.weld_beads()));
         // and in the background, as an opened design's: the window thread has nothing left to mesh
         *s.weld_beads.lock().unwrap() = Default::default();
         let world = s.world_state().unwrap();
@@ -7958,6 +7958,7 @@ mod native_cad_import;
 mod near_crossings_saved;
 mod needle_top_taper_saved;
 mod notch_rounds_ball_saved;
+mod notched_bar_import_saved;
 mod nudge_slivers;
 mod nut_chamfer_saved;
 mod offset_after_curvature_corner_saved;
@@ -8042,6 +8043,7 @@ mod shell_one_face_round;
 mod shell_outward_void_saved;
 mod shell_post_with_a_side_boss;
 mod shell_ring_open_end_saved;
+mod shell_ring_round_read_back_saved;
 mod shell_round_past_corner_saved;
 mod shell_strip_beside_hole_saved;
 mod shell_thin_rounds_saved;
@@ -8069,6 +8071,7 @@ mod square_bar_ball_corners_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
 mod step_loose_edge_saved;
+mod step_materials;
 mod steps_fixed_since_saved;
 mod stitch_face_history_saved;
 mod stitch_mirrored_nose_saved;
@@ -15887,6 +15890,103 @@ fn measuring_an_assembly_past_the_walks_limit_says_bodies_are_left_out() {
     }
     let named = run(&mut s, "inspect.measure", json!({"bodies": ["Base"]}));
     assert!(named.get("warnings").is_none(), "{named}");
+}
+
+/// Give the block a chain of parents without asking for geometry for each copy in the chain.
+fn repeated_block(widths: &[usize]) -> Session {
+    let mut s = Session::default();
+    let (part, first) = block_in_component(&mut s);
+    let doc = s.doc_mut();
+    let mut parent = 0;
+    for (level, &width) in widths.iter().enumerate() {
+        let component = if level + 1 == widths.len() {
+            doc.components.iter_mut().find(|c| c.id == part).unwrap().parent = parent;
+            doc.occurrences.iter_mut().find(|o| o.id == first).unwrap().parent = parent;
+            part
+        } else {
+            doc.add_component(Some(&format!("Group{level}")), parent).unwrap()
+        };
+        for _ in 1..width {
+            doc.add_occurrence(component, parent, solidcraft_doc::IDENTITY).unwrap();
+        }
+        parent = component;
+    }
+    s
+}
+
+#[test]
+fn measure_counts_and_pages_millions_of_placed_bodies() {
+    for first in [10usize, 20] {
+        let mut s = repeated_block(&[first, 10, 10, 10, 10, 10]);
+        let total = first * 100_000;
+        let count = run(&mut s, "inspect.measure", json!({"count_only": true}));
+        assert_eq!(count["body_count"], total);
+        assert!(count["warnings"][0].as_str().unwrap().contains("geometry measurements"));
+        // Parents expand last to first. Their final ten children are the first parent's
+        // ten blocks in document order, starting with the block that keeps its own name.
+        let tail = run(&mut s, "inspect.measure", json!({"names_only": true, "offset": total - 10, "limit": usize::MAX}));
+        assert_eq!(tail["body_count"], total);
+        assert_eq!(tail["warnings"], count["warnings"]);
+        assert_eq!(tail["truncated"], false);
+        assert_eq!(tail["bodies"].as_array().unwrap().len(), 10);
+        assert_eq!(tail["bodies"][0], json!({"name": "Block", "definition": "Block"}));
+        assert_eq!(tail["bodies"][9], json!({"name": "Block (Group0:1/Group1:1/Group2:1/Group3:1/Group4:1/Part:10)", "definition": "Block"}));
+        let beyond = run(&mut s, "inspect.measure", json!({"names_only": true, "offset": total + 1, "limit": 1}));
+        assert_eq!(beyond["offset"], total + 1);
+        assert_eq!(beyond["bodies"], json!([]));
+        assert_eq!(beyond["truncated"], false);
+    }
+}
+
+#[test]
+fn measure_name_pages_follow_the_world_across_siblings_and_nested_copies() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "Base"}));
+    let (part, _) = block_in_component(&mut s);
+    run(&mut s, "component.activate", json!({"component": part}));
+    let cap = run(&mut s, "component.create", json!({"name": "Cap"}))["component"].as_u64().unwrap();
+    for (i, name) in ["Left", "Right"].iter().enumerate() {
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [10 * i, 0, 0], "operation": "new", "body_name": name}));
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let doc = s.doc_mut();
+    doc.add_occurrence(part, 0, solidcraft_doc::IDENTITY).unwrap();
+    doc.add_occurrence(cap, part, solidcraft_doc::IDENTITY).unwrap();
+    // Duplicate occurrence labels exercise the world's disambiguated names.
+    for child in doc.occurrences.iter_mut().filter(|o| o.component == cap) {
+        child.name = "Cap".into();
+    }
+    let whole = run(&mut s, "inspect.measure", json!({"names_only": true}));
+    let expected = whole["bodies"].as_array().unwrap();
+    assert_eq!(expected.len(), 1 + 2 + 2 * 2 * 2);
+    assert_eq!(run(&mut s, "inspect.measure", json!({"count_only": true})), json!({"body_count": expected.len()}));
+    for offset in 0..=expected.len() {
+        let end = (offset + 3).min(expected.len());
+        let page = run(&mut s, "inspect.measure", json!({"names_only": true, "limit": 3, "offset": offset}));
+        assert_eq!(page["bodies"].as_array().unwrap(), &expected[offset..end]);
+        assert_eq!(page["truncated"], end < expected.len());
+        assert!(page.get("warnings").is_none());
+    }
+}
+
+#[test]
+fn measure_keeps_the_bounded_walk_on_a_cycle_or_body_count_overflow() {
+    let mut s = repeated_block(&[1]);
+    let doc = s.doc_mut();
+    let mut cycle = doc.occurrences[0].clone();
+    cycle.id += 100;
+    cycle.parent = cycle.component;
+    doc.occurrences.push(cycle);
+    let last = solidcraft_doc::MAX_PLACEMENT_DEPTH;
+    let page = run(&mut s, "inspect.measure", json!({"names_only": true, "offset": last, "limit": 1}));
+    assert_eq!(page["body_count"], last + 1);
+    assert_eq!(page["bodies"].as_array().unwrap().len(), 1);
+    assert!(page["warnings"][0].as_str().unwrap().contains("left out"));
+    // 10^20 exceeds even a 64-bit body count. Keep the original walk's partial count.
+    let mut overflow = repeated_block(&[10; 20]);
+    let count = run(&mut overflow, "inspect.measure", json!({"count_only": true}));
+    assert!(count["body_count"].as_u64().unwrap() < 100_000);
+    assert_eq!(count["warnings"], page["warnings"]);
 }
 
 /// The same for a body moved into a component after it was made.
@@ -28613,18 +28713,20 @@ fn step_evaluation_byte_budget_bounds_unshared_states_and_keeps_undo_exact() {
 
     // Renaming the first body rebuilds every downstream `Arc<ModelState>` while preserving
     // `NamingOrigin::before` links to the original states. A second rename replaces the first
-    // renamed states (which nothing in the live model points to any more), so all 8 of them
-    // (36 body slots) are charged as unshared containers.
+    // renamed states from the second on (which nothing in the live model points to any more). The
+    // states share the bodies a rename leaves alone (#27041), so beside the model those 7 hold
+    // themselves, their lists of bodies (35 slots) and two records of the second body: as its
+    // feature made it, and as the features after it see it.
     run(&mut s, "body.rename", json!({"body": "Box0", "name": "Box0Renamed"}));
     run(&mut s, "body.rename", json!({"body": "Box1", "name": "Box1Renamed"}));
     assert_eq!(s.undo.iter().filter(|step| step.evaluated.is_some()).count(), 2);
 
     let newest = s.undo.last().and_then(|step| step.evaluated.as_ref()).expect("second rename kept evaluation");
     let newest_bytes = s.model.step_evaluation_ledger().try_charge(newest, usize::MAX).expect("unbounded charge succeeds");
-    assert!(
-        newest_bytes >= 36 * std::mem::size_of::<solidcraft_doc::ModelBody>(),
-        "expected unshared container bytes for 8 rebuilt states (36 body slots), got {newest_bytes}"
-    );
+    let body = std::mem::size_of::<solidcraft_doc::ModelBody>();
+    let own = 7 * std::mem::size_of::<solidcraft_doc::ModelState>() + 35 * std::mem::size_of::<usize>() + 2 * body;
+    assert!(newest_bytes >= own, "expected the bytes of 7 rebuilt states, their 35 slots and 2 bodies ({own}), got {newest_bytes}");
+    assert!(newest_bytes < 35 * body, "Speed #27041 (S3): the step holds a body for each of its 35 slots again: {newest_bytes} bytes");
 
     // A budget sized for only the newest step keeps it and drops the older one, and a zero
     // budget drops both.

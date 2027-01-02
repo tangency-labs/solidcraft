@@ -398,6 +398,19 @@ pub struct CanvasToSketchParams {
     /// Keep small contours when tracing explicit regions. Omitted or false keeps existing filtering.
     #[serde(default)]
     pub keep_small_contours: Option<bool>,
+    /// `simple`: the shapes the picture was drawn with, for a light sketch: sharp corners, lines,
+    /// arcs and circles where the outline follows them within about a pixel, and as few splines as
+    /// it takes for the rest. Omitted: straight runs as lines and everything else as splines.
+    #[serde(default)]
+    pub shapes: Option<TraceShapes>,
+}
+
+/// `shapes` of `canvas.to_sketch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceShapes {
+    /// Lines, arcs, circles and few splines.
+    Simple,
 }
 
 fn trace_region_exclusivity(schema: &mut Schema) {

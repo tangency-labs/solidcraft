@@ -778,7 +778,7 @@ mod tests {
         assert_eq!(cut(&s), 0);
         let world = s.world_state().unwrap();
         let first = s.with_weld_beads_soon(world.clone());
-        is("at once", &drawn(&s, &first.bodies), &[2500.0, 2500.0, 2000.0]);
+        is("at once", &drawn(&s, &first.bodies.to_vec()), &[2500.0, 2500.0, 2000.0]);
         for _ in 0..12_000 {
             if !s.weld_beads_building() {
                 break;
@@ -787,7 +787,7 @@ mod tests {
         }
         let shown = s.with_weld_beads_soon(world.clone());
         let l = leg(5.0);
-        is("cut", &drawn(&s, &shown.bodies), &[2500.0, 2500.0 - two(l, l), 2000.0 - 2.0 * two(l, l) + l * l * l / 4.0]);
+        is("cut", &drawn(&s, &shown.bodies.to_vec()), &[2500.0, 2500.0 - two(l, l), 2000.0 - 2.0 * two(l, l) + l * l * l / 4.0]);
         assert!(!s.weld_beads_building() && cut(&s) == 2);
         assert!(Arc::ptr_eq(&s.with_weld_beads_soon(world), &shown));
     }

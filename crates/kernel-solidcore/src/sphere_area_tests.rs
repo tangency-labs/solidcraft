@@ -112,6 +112,26 @@ fn a_face_area_is_kept_for_the_body_its_clones_and_moved_copies() {
     assert_close(ok(other.face_area(face)).unwrap_or_default(), area);
 }
 
+/// A face measured by work told to stop has no area, and that is not kept: the next call gives the
+/// exact one (#46269). `face_area` runs to its end under the same stop.
+#[test]
+fn a_stopped_face_area_is_not_kept() {
+    let notched = || cut(&block([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]), &ball());
+    let (body, other) = (notched(), notched());
+    let face = (0..body.record().faces.len())
+        .find(|&f| matches!(face_surface(&body, f), Some(FaceSurface::Sphere { .. })))
+        .unwrap_or_else(|| panic!("no face on the ball"));
+    let stop = crate::Stop::new();
+    stop.stop();
+    let stopped = stop.within(|| body.face_area_until_stopped(face));
+    assert!(matches!(stopped, Err(crate::KernelError::Stopped(_))), "{stopped:?}");
+    assert!(!body.has_kept_face_area(face), "nothing is kept of it");
+    let whole = ok(stop.within(|| other.face_area(face)));
+    assert_close(whole.unwrap_or_default(), PI * R * R / 2.0);
+    assert_eq!(ok(body.face_area_until_stopped(face)), whole);
+    assert!(body.has_kept_face_area(face), "the measured area is kept");
+}
+
 /// A face's centroid is kept for the body and its clones; a moved copy's is where it moved to.
 #[test]
 fn a_moved_copy_finds_its_own_face_centroid() {
