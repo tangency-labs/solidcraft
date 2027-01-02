@@ -3297,13 +3297,26 @@ pub struct ReachParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub frame_checks: Option<u64>,
+    /// A frame of a drag: the direction in the world the view looks along. The point goes as near
+    /// as it can to the line through `point` that way, under the pointer, and how far along the
+    /// line it ends counts little. `error_mm` and `reached` are then measured to that line.
+    /// Default: the point itself is the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "WorldDirection")]
+    pub along: Option<[f64; 3]>,
+    /// With `along`, in a perspective view: how far in mm the eye is from `point`. The point then
+    /// goes where it shows nearest to the pointer; what is nearer the eye shows larger. Default: a
+    /// parallel view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("exclusiveMinimum" = 0))]
+    pub eye_distance: Option<f64>,
 }
 
 fn reach_required(schema: &mut Schema) {
     require(schema, "occurrence");
     require(schema, "point");
     // `axis` goes with `z`.
-    schema.insert("dependentRequired".into(), json!({"axis": ["z"]}));
+    schema.insert("dependentRequired".into(), json!({"axis": ["z"], "eye_distance": ["along"]}));
 }
 
 impl<'de> Deserialize<'de> for ReachParams {
@@ -3321,6 +3334,13 @@ impl<'de> Deserialize<'de> for ReachParams {
         let at = reach_vector(&m, "at", false)?;
         let z = reach_vector(&m, "z", true)?;
         let axis = reach_vector(&m, "axis", true)?;
+        let along = reach_vector(&m, "along", true)?;
+        let eye_distance = match m.get("eye_distance").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => Some(
+                v.as_f64().filter(|e| *e > 0.0 && *e < 1e9).ok_or_else(|| D::Error::custom(whole("`eye_distance` must be a length in mm over 0")))?,
+            ),
+        };
         let joints = given(&m, "joints", JointKeyList::read)?;
         let scope = match m.get("scope").filter(|v| !v.is_null()) {
             None => None,
@@ -3346,6 +3366,8 @@ impl<'de> Deserialize<'de> for ReachParams {
             quiet: flag(&m, "quiet")?,
             continuous: flag(&m, "continuous")?,
             frame_checks,
+            along,
+            eye_distance,
         })
     }
 }
@@ -3418,7 +3440,7 @@ pub struct ReachResult {
     pub occurrence: String,
     /// Where its point is now, in world coordinates (mm).
     pub point: [f64; 3],
-    /// How far that is from the target, in mm.
+    /// How far that is from the target, in mm (with `along`, from the line through it).
     pub error_mm: f64,
     /// With `z`: how far the axis points from where it was asked to, in degrees. Left out without.
     #[serde(default, skip_serializing_if = "Option::is_none")]

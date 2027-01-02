@@ -4457,7 +4457,13 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
             Some(_) => given(k).and_then(Vec3::normalized).map(Some).ok_or_else(|| bad(cmd, format!("`{k}` must be a direction [x, y, z]"))),
         }
     };
-    let (z, axis) = (unit("z")?, unit("axis")?);
+    let (z, axis, along) = (unit("z")?, unit("axis")?, unit("along")?);
+    let eye = match p.get("eye_distance").filter(|v| !v.is_null()) {
+        None => None,
+        Some(_) if along.is_none() => return Err(bad(cmd, "`eye_distance` goes with `along`, the way the view looks")),
+        Some(v) => Some(v.as_f64().filter(|e| *e > 0.0 && *e < 1e9).ok_or_else(|| bad(cmd, "`eye_distance` must be a length in mm over 0"))?),
+    };
+    let along = along.and_then(|v| cad_geom::sight_line::Sight::new(v, eye));
     if axis.is_some() && z.is_none() {
         return Err(bad(cmd, "`axis` goes with `z`, the way it points"));
     }
@@ -4521,7 +4527,7 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
     // document is the very one it left (every use still checks that it serves the design).
     let carried = s.carried_layout.take().filter(|(doc, _)| std::ptr::eq(doc.as_ptr(), std::sync::Arc::as_ptr(&s.doc))).map(|(_, c)| c);
     let mut layout = joints::SharedLayout::carried(&st, carried);
-    let asked = joints::Reach { occurrence: occ, point: at, to, axis, joints: only, path: path.clone(), scope };
+    let asked = joints::Reach { occurrence: occ, point: at, to, axis, joints: only, path: path.clone(), scope, along };
     let r = reach_on(&s.doc, &st, &asked, &mut layout);
     let mut stopped_by_contact = None;
     // Where a contact check ran out of its budget: the step stops at the last position checked clear.
@@ -4586,7 +4592,8 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
     let placed = if path.is_empty() { None } else { s.doc.path_placement(&path).map(|(_, m)| m) };
     let t = placed.unwrap_or_else(|| joints::occurrence_world(&s.doc, occ));
     let got = solidcraft_doc::apply_point(&t, at);
-    let mut there = got.dist(to) <= joints::REACH_TOL;
+    let error_mm = asked.miss(got);
+    let mut there = error_mm <= joints::REACH_TOL;
     let mut error_deg = None;
     if let Some((a, z)) = axis {
         // From the sine too: the cosine alone loses small angles to rounding.
@@ -4630,7 +4637,7 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         solved: solve_report(&sol, p),
         occurrence: occurrence_name(s, occ),
         point: [got.x, got.y, got.z],
-        error_mm: got.dist(to),
+        error_mm,
         error_deg,
         reached: there,
         values,
@@ -4686,7 +4693,7 @@ fn reach_on_past_a_contact(
 ) -> (Vec<u64>, Option<BudgetStop>, Option<joints::Solution>) {
     let miss = |s: &Session| {
         let placed = if asked.path.is_empty() { None } else { s.doc.path_placement(&asked.path).map(|(_, m)| m) };
-        solidcraft_doc::apply_point(&placed.unwrap_or_else(|| joints::occurrence_world(&s.doc, asked.occurrence)), asked.point).dist(asked.to)
+        asked.miss(solidcraft_doc::apply_point(&placed.unwrap_or_else(|| joints::occurrence_world(&s.doc, asked.occurrence)), asked.point))
     };
     // Where every copy of the two is, with all that is inside it: a set may hold a subassembly, and a
     // joint inside it moves part of what touches.
@@ -4714,6 +4721,7 @@ fn reach_on_past_a_contact(
             joints: Some(joints),
             path: asked.path.clone(),
             scope: asked.scope,
+            along: asked.along,
         };
         let found = if frame {
             reach_frame_on(&s.doc, &s.model.state(), &r, &mut joints::FrameCarry::default(), layout)

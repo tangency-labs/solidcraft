@@ -8468,6 +8468,7 @@ mod tests {
             joints: None,
             path: vec![],
             scope: ReachScope::Chain,
+            along: None,
         };
         let turn = 30f64.to_radians();
         let dragged = reach(&doc, &st, &ask).unwrap();
@@ -8785,6 +8786,7 @@ mod tests {
                     joints: None,
                     path: Vec::new(),
                     scope: ReachScope::Chain,
+                    along: None,
                 };
                 same_reach(&reach_on(&doc, &st, &r, &mut layout), &reach(&doc, &st, &r), &format!("{what}, reach"));
                 let (mut carry, mut own) = (FrameCarry::default(), FrameCarry::default());
@@ -9059,7 +9061,7 @@ mod tests {
                 same_solve(&shared, &solve_holding_with_analysis(&doc, &st, &Held::new(), analysis), &format!("turned {turn}, {analysis:?}"));
             }
             let (point, to) = (Vec3::new(5.0, 0.0, 0.0), Vec3::new(20.0, 25.0, 5.0));
-            let r = Reach { occurrence: cap, point, to, axis: None, joints: None, path: Vec::new(), scope: ReachScope::Chain };
+            let r = Reach { occurrence: cap, point, to, axis: None, joints: None, path: Vec::new(), scope: ReachScope::Chain, along: None };
             let found = reach_on(&doc, &st, &r, &mut layout);
             assert!(found.as_ref().is_ok_and(|x| x.values.contains_key(&1)), "the cap goes with the post's part: {found:?}");
             same_reach(&found, &reach(&doc, &st, &r), &format!("turned {turn}, reach"));
@@ -9103,6 +9105,7 @@ mod tests {
                     joints: None,
                     path: Vec::new(),
                     scope: ReachScope::Chain,
+                    along: None,
                 };
                 same_reach(&reach_on(&doc, &st, &r, &mut layout), &reach(&doc, &st, &r), &format!("{what}, reach"));
                 let moved = solve_holding_on(&doc, &st, &held, Analysis::Placement, &mut layout);
