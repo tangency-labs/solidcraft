@@ -1,1 +1,0 @@
-offset: Surface Offset joins flat faces that lean across a long straight edge, which came apart (#41894)

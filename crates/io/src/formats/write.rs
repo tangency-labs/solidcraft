@@ -31,6 +31,9 @@ pub struct WriteRequest<'a> {
     pub name: &'a str,
     pub meta: &'a Metadata,
     pub quality: MeshOptions,
+    /// Millimetres per output length unit (`1.0` for `mm`, `1000.0` for `m`). Writers whose
+    /// format does not take `units` ignore it.
+    pub mm_per_unit: f64,
     /// A PNG of the bodies.
     pub thumbnail: Option<&'a [u8]>,
 }
@@ -107,6 +110,7 @@ impl Format {
     pub const GLB: Format = Format(&super::GLB_KIND);
     pub const SDF: Format = Format(&super::SDF_KIND);
     pub const MJCF: Format = Format(&super::MJCF_KIND);
+    pub const SCAD: Format = Format(&super::SCAD_KIND);
     pub const USD: Format = Format(&super::usd::KIND);
     pub const RHINO: Format = Format(&super::rhino::KIND);
     /// Named so that `file.export` can say why it is not written yet.

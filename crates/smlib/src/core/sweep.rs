@@ -410,11 +410,11 @@ fn corner_refused(why: solidcore_ops::sweep::CornerRefusal, at: Option<[f64; 3]>
 }
 
 /// solidcore-ops' refusal of a sweep as the capi's: a draft corner as [`corner_refused`] words
-/// it, a result that is not a solid as [`Error::NotSolid`], the rest as solidcore-ops' blends
+/// it, a result that is not a solid as [`Error::no_solid`] does, the rest as solidcore-ops' blends
 /// and stitches are worded ([`super::blend::refused`]).
 fn sweep_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
-    if e.not_solid_test().is_some() {
-        return Error::NotSolid;
+    if let Some(no_solid) = Error::no_solid(&e) {
+        return no_solid;
     }
     match e {
         solidcore_ops::Error::DraftCornerRefused { why, at } => corner_refused(why, at, None),
@@ -817,6 +817,35 @@ pub(crate) fn project_curves(
         solidcore_ops::sweep::project_curves(body, &order, face, &given, direction, tolerance)
     })?;
     Ok(from_ops(made))
+}
+
+/// The path `curves` dropped square onto the surface of the face nearest `face_point`
+/// ([`solidcore_ops::sweep::drop_path`]: each point to its foot, over the face's
+/// parameter box, checked against the feet of points along it), as NURBS with their intervals;
+/// none landing is [`Error::Empty`].
+pub(crate) fn drop_path(
+    body: &Body,
+    face_point: [f64; 3],
+    pick_tolerance: f64,
+    curves: &[Profile],
+    tolerance: f64,
+) -> Result<crate::sweeps::DroppedPath> {
+    use crate::sweeps::DroppedPath as Made;
+    use solidcore_ops::sweep::{DroppedPath, drop_path};
+    if !face_point.iter().all(|x| x.is_finite()) || !tolerances_ok(pick_tolerance, tolerance) {
+        return Err(Error::Argument);
+    }
+    if curves.is_empty() || curves.len() > MAX_CURVES {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_drop_path";
+    let given = ops_curves(curves);
+    let (order, face) = picked_face(CALL, body, face_point, pick_tolerance)?;
+    Ok(match super::call::ops_as(CALL, &[("brep", body)], sweep_error, || drop_path(body, &order, face, &given, tolerance))? {
+        DroppedPath::Whole(made) => Made::Whole(from_ops(made)),
+        DroppedPath::RunsOff => Made::RunsOff,
+        _ => Made::Incomplete,
+    })
 }
 
 /// `smlib_project_curves_with_turns`: [`project_curves`], each curve with the parameters where it

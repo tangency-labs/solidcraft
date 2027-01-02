@@ -421,6 +421,39 @@ pub fn segment(p: usize, knots: &[f64], ctrl: &[HPoint], a: f64, b: f64) -> Spli
     Ok((out, points))
 }
 
+/// Whether the control points of a B-spline (degree `p`) on `[a, b]`, made a clamped piece of its own
+/// ([`segment`]), step back by more than `tol` along the line from the piece's first point to its
+/// last, from one they have passed. A straight curve that does can run past an end of the piece or
+/// over itself. Only that part of `[a, b]` that lies in the domain is looked at.
+///
+/// `false` where that can't be said: no valid spline, a weight that isn't positive, or a piece whose
+/// two ends are one point.
+#[must_use]
+pub fn piece_steps_back(p: usize, knots: &[f64], ctrl: &[HPoint], [a, b]: [f64; 2], tol: f64) -> bool {
+    use cad_geom::vec_geom::Vec3Geom as _;
+    let ends = knots.get(p).zip(knots.get(ctrl.len()));
+    let Some((&lo, &hi)) = ends else { return false };
+    // (a NaN is no interval)
+    if !(a < b) {
+        return false;
+    }
+    let Ok((_, piece)) = segment(p, knots, ctrl, a.max(lo), b.min(hi)) else { return false };
+    if !piece.iter().all(|h| h.w > 0.0) {
+        return false;
+    }
+    let Some(points) = piece.iter().map(|h| h.project()).collect::<Option<Vec<Vec3>>>() else { return false };
+    let (Some(&first), Some(&last)) = (points.first(), points.last()) else { return false };
+    let span = last - first;
+    let length = span.len();
+    let mut farthest = f64::NEG_INFINITY;
+    length > 0.0
+        && points.iter().any(|&q| {
+            let at = (q - first).dot(span) / length;
+            farthest = farthest.max(at);
+            farthest - at > tol
+        })
+}
+
 /// The most times [`strays`] halves a piece before it stops looking and answers that the curve
 /// strays.
 const MAX_STRAY_CUTS: usize = 256;
@@ -911,6 +944,27 @@ pub(crate) mod tests {
 
     fn samples() -> Vec<f64> {
         (0..=200).map(|k| k as f64 / 200.0).collect()
+    }
+
+    /// Only the piece asked about counts: poles that step back before it or after it, on a spline of
+    /// degree 1, say nothing of it. A cubic whose poles step back does so on its whole domain, and
+    /// not on its last tenth. A piece's end that lies outside the domain is the domain's.
+    #[test]
+    fn a_piece_steps_back_only_where_its_own_points_do() {
+        let on = |xs: &[f64]| -> Vec<HPoint> { xs.iter().map(|&x| HPoint::weighted(Vec3 { x, y: 0.0, z: 0.0 }, 2.0)).collect() };
+        let knots = [0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 5.0];
+        let line = on(&[0.0, -1.0, 1.0, 2.0, 3.0, 4.0]);
+        let back = |piece| piece_steps_back(1, &knots, &line, piece, 1e-3);
+        assert!(back([0.0, 5.0]) && back([-1.0, 9.0]));
+        assert!(!back([2.0, 4.0]) && !back([1.0, 5.0]) && !back([1.5, 3.5]));
+        // it starts at -0.5, falls to -1 and comes back to 0
+        assert!(back([0.5, 1.5]));
+        let ends = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let cubic = on(&[0.0, 1.8, -0.8, 1.0]);
+        assert!(piece_steps_back(3, &ends, &cubic, [0.0, 1.0], 1e-3));
+        assert!(!piece_steps_back(3, &ends, &cubic, [0.9, 1.0], 1e-3));
+        assert!(!piece_steps_back(3, &ends, &on(&[0.0, 0.2, 0.7, 1.0]), [0.0, 1.0], 1e-3));
+        assert!(!piece_steps_back(3, &ends, &cubic, [f64::NAN, 1.0], 1e-3) && !piece_steps_back(3, &[], &cubic, [0.0, 1.0], 1e-3));
     }
 
     /// #38273: the bilinear patch on (0, 0), (40, 0), (12, 12), (0, 40), which folds over itself at

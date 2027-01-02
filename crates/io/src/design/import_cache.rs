@@ -355,7 +355,7 @@ impl ImportCache {
 
     /// [`Self::write`], once `finish` has completed the model (SMLib's check of an import's parts,
     /// which runs on after the import shows): on a thread of its own, so the caller does not
-    /// wait. Nothing is written when `finish` says the model no longer stands. A later [`Self::read`] of the entry or [`Self::clear`] waits for it.
+    /// wait. The entry names the kernel of the caller's work. Nothing is written when `finish` says the model no longer stands. A later [`Self::read`] of the entry or [`Self::clear`] waits for it.
     pub fn write_after(
         &self,
         key: String,
@@ -394,7 +394,7 @@ impl ImportCache {
                 pending.retain(|(_, d)| !d.is_done());
                 pending.push((path, done));
             }
-            if let Err(e) = std::thread::Builder::new().name("import-cache".into()).spawn(write) {
+            if let Err(e) = std::thread::Builder::new().name("import-cache".into()).spawn(solidcraft_kernel::held_kernel::carrying(write)) {
                 log::info!("import was not cached: {e}");
             }
         }

@@ -382,6 +382,35 @@ fn one_document_is_one_shape_in_its_newest_version() {
     assert_eq!(of(&["d-1"]), (list(&["new.jt"]), vec![list(&["new.stp"])], None), "given by its version");
     assert_eq!(of(&["d-0"]), (list(&["old.stp"]), vec![], None), "an older one that is asked for");
     assert_eq!(of(&["d", "e"]), (list(&["new.jt", "new.stp", "more.stp"]), vec![], Some(1)));
+    assert_eq!(of(&["d-1", "e-0"]), (list(&["new.jt", "new.stp", "more.stp"]), vec![], None));
+}
+
+/// The top and the pin each get both shapes. The pin's first mandatory assignment counts even
+/// after an informative one, and its second adds no shape. Both placements still count.
+#[test]
+fn a_document_version_counts_once_per_view() {
+    let uses = usage("left", &matrix(NO_TURN, "0 0 0")) + &usage("right", &matrix(NO_TURN, "80 0 0"));
+    let top = part("top", &(conforms("d-0") + &uses));
+    let assigned = |id: &str, role: &str| {
+        format!(
+            r#"<DocumentAssignment uid="{id}"><AssignedDocument uidRef="d-0"/><Role><ClassString>{role}</ClassString></Role></DocumentAssignment>"#
+        )
+    };
+    let view = assigned("note", "informative") + &assigned("first", "mandatory") + &assigned("again", "mandatory");
+    let pin = part("pin", &(view + &occurrence("left") + &occurrence("right")));
+    let doc = document("d", &[&[&["a.stp"], &["b.stp"]]]);
+    let read = read_ok(&file(&[MM, &top, &pin, &doc, &stored("a.stp"), &stored("b.stp")].concat()));
+    assert_eq!(read.skipped.get("DocumentAssignment"), Some(&1));
+    let s = &read.structure;
+    assert_eq!(s.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["a.stp", "b.stp"]);
+    assert_eq!(s.parts.len(), 2);
+    for part in &s.parts {
+        assert_eq!(part.geometry, [0]);
+        assert_eq!(part.alternatives, [vec![1]]);
+    }
+    let children = &s.parts[0].children;
+    assert_eq!(children.iter().map(|u| (u.part, u.name.as_deref())).collect::<Vec<_>>(), [(1, Some("left")), (1, Some("right"))]);
+    assert_ne!(children[0].placement, children[1].placement);
 }
 
 /// Another shape of a part keeps its files together: those of a model split into two, those of one
@@ -1020,6 +1049,87 @@ fn inspection_binding_comes_from_the_namespace_and_not_a_location_hint() {
         xml.replace(">length<", ">time<"),
     ] {
         assert!(read_inspections(wrong.as_bytes()).is_err(), "{wrong}");
+    }
+}
+
+#[test]
+fn inspection_type_aliases_follow_the_namespace_in_scope_in_each_edition() {
+    let xsi = "http://www.w3.org/2001/XMLSchema-instance";
+    let linked = inspection_link("e", "m") + &inspection_reading("m", "8.006");
+    for (ns, records) in [(INSPECTION_E2, inspection_e2("e", "m", "8.006")), (ED3, linked.clone()), (INSPECTION_E4, linked)] {
+        let xml = file_in(ns, &format!("{MM}{records}"));
+        let alias = format!(r#"xmlns:i="{xsi}" xmlns:dm="{ns}""#);
+        let original = format!(r#"xmlns:xsi="{xsi}""#);
+        let typed = xml.replace(r#"xsi:type="n0:NumericalValue""#, r#"i:type="dm:NumericalValue""#);
+        for valid in [
+            xml.replace(&original, &format!("{original} {alias}")),
+            typed.replace(&original, &format!("{alias} {original}")),
+            typed.replace(r#"i:type="dm:NumericalValue""#, &format!(r#"i:type="dm:NumericalValue" {alias}"#)),
+            typed
+                .replace("<DataContainer ", &format!("<DataContainer {alias} "))
+                .replace(r#"<Unit uid="u-mm">"#, r#"<Unit uid="u-mm" i:type="dm:Unit" xmlns:type="urn:other">"#)
+                .replace("<ValueComponent>", r#"<ValueComponent i:nil="0">"#),
+        ] {
+            let data = read_inspections(valid.as_bytes()).unwrap();
+            assert_eq!(data.evaluations["e"], "m");
+            assert_eq!(data.measurements["m"], Measurement { value: 8.006, unit: LengthUnit::MILLIMETRE, unit_uid: "u-mm".into() });
+        }
+        for wrong in [
+            xml.replace("<ValueComponent>", r#"<ValueComponent uidRef="x">"#),
+            xml.replace("<ValueComponent>", r#"<ValueComponent xsi:nil="true">"#),
+            xml.replace(r#"<Unit uid="u-mm">"#, r#"<Unit uid="u-mm" xsi:type="n0:Part">"#),
+        ] {
+            assert!(matches!(read_inspections(wrong.as_bytes()), Err(Error::Inspection(_))), "{wrong}");
+        }
+    }
+}
+
+#[test]
+fn inspection_namespace_shadowing_stops_at_the_end_of_an_element() {
+    let records = inspection_link("e", "m") + &inspection_reading("m", "8.006");
+    let xml = file(&format!("{MM}{records}"));
+    let shadow = r#"<Other xmlns:n0="urn:foreign"><Child/></Other><Other xmlns:xsi="urn:other"/>"#;
+    let restored = xml.replace("<MeasuredCharacteristic ", &format!("{shadow}<MeasuredCharacteristic "));
+    assert_eq!(read_inspections(restored.as_bytes()).unwrap().measurements["m"].value, 8.006);
+    for wrong in [
+        xml.replace("<MeasuredCharacteristic ", r#"<MeasuredCharacteristic xmlns:n0="urn:foreign" "#),
+        xml.replace("<MeasuredCharacteristic ", r#"<MeasuredCharacteristic xmlns:xsi="urn:foreign" "#),
+        xml.replace("n0:NumericalValue\"", &format!("n0:NumericalValue\" xmlns:n0=\"{INSPECTION_E4}\"")),
+        xml.replace("n0:NumericalValue\"", r#"n0:NumericalValue" xmlns:xsi="urn:foreign""#),
+        xml.replace("<MeasuredCharacteristic ", &format!(r#"<Other xmlns:dm="{ED3}"/><MeasuredCharacteristic "#))
+            .replace("n0:NumericalValue", "dm:NumericalValue"),
+        xml.replace("<MeasuredCharacteristics ", r#"<MeasuredCharacteristics xmlns:i="http://www.w3.org/2001/XMLSchema-instance" i:type="n0:Part" "#),
+    ] {
+        assert!(matches!(read_inspections(wrong.as_bytes()), Err(Error::Inspection(_))), "{wrong}");
+    }
+}
+
+#[test]
+fn inspection_conflicting_numbers_and_unit_types_leave_the_assembly_intact() {
+    let parts = read_ok(&bracket()).structure;
+    let records = inspection_link("e", "m") + &inspection_reading("m", "8.006");
+    let xml = bracket().replace("</DataContainer>", &format!("{records}</DataContainer>"));
+    let component = |attrs: &str| xml.replace("<ValueComponent>", &format!("<ValueComponent {attrs}>"));
+    let valid = component(r#"xsi:nil="false""#);
+    let linked = read_ok(&valid);
+    assert_eq!(linked.structure, parts);
+    assert!(linked.warnings.iter().any(|w| w.contains("`e` uses `m` (8.006 mm)")), "{:?}", linked.warnings);
+    for (wrong, reason) in [
+        (component(r#"uidRef="x""#), "uidRef"),
+        (component(r#"uidRef="x" xsi:nil="true""#), "ValueComponent"),
+        (component(r#"xsi:nil="1""#), "ValueComponent"),
+        (component(r#"xsi:nil="unknown""#), "ValueComponent"),
+        (component(r#"xsi:nil="false" i:nil="0" xmlns:i="http://www.w3.org/2001/XMLSchema-instance""#), "ValueComponent"),
+        (component(r#"i:nil="true" xmlns:i="http://www.w3.org/2001/XMLSchema-instance""#), "ValueComponent"),
+        (component(r#"xsi:nil="false" xmlns:xsi="urn:other""#), "ValueComponent"),
+        (xml.replace(r#"<Unit uid="u-mm">"#, r#"<Unit uid="u-mm" xsi:type="n0:Part">"#), "wrong unit"),
+    ] {
+        let why = read_inspections(wrong.as_bytes()).unwrap_err().to_string();
+        assert!(why.contains(reason), "{why}");
+        let result = read_ok(&wrong);
+        assert_eq!(result.structure, parts);
+        assert!(result.warnings.iter().any(|w| w.contains(&why)), "{:?}", result.warnings);
+        assert!(!result.warnings.iter().any(|w| w.contains("8.006")));
     }
 }
 
