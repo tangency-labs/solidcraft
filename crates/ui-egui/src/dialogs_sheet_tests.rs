@@ -4533,3 +4533,27 @@ fn convert_edit_window_keeps_a_skipped_face_an_earlier_change_moved() {
     assert!(h.app.dialog.is_none(), "OK closes the window, {:?}", h.app.status);
     assert_eq!(volume(&mut h), before);
 }
+
+/// An edge flange picked near the right end of the front edge, on a sheet that then got shorter
+/// than the pick: the side edge is as near the stored point as the front edge. Edit takes the
+/// front edge, which the flange stands on, and its arrow starts on it (#46911).
+#[test]
+fn edit_flange_after_the_sheet_got_shorter_picks_the_edge_it_stands_on() {
+    let mut h = crate::scenario::Harness::new();
+    let run = |h: &mut crate::scenario::Harness, id: &str, params: serde_json::Value| h.app.run(id, params).unwrap();
+    run(&mut h, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut h, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 34]}));
+    let width = run(&mut h, "sketch.dimension", json!({"entities": ["l1"], "value": 60}))["param"].as_str().unwrap().to_string();
+    run(&mut h, "sketch.finish", json!({}));
+    run(&mut h, "sheet.flange", json!({"sketch": "Base"}));
+    let id = run(&mut h, "sheet.flange", json!({"edges": [[52, 0, 0]], "height": 15, "angle": "45 deg"}))["feature"].as_u64().unwrap();
+    run(&mut h, "parameters.change", json!({"name": width, "expression": "40 mm"}));
+    h.app.edit_feature(id);
+    h.frames(6);
+    let d = h.app.dialog.clone().expect("the dialog is open");
+    let at = crate::dialogs_sheet::handle_at(&h.app, &d).unwrap();
+    assert!(at.dist(cad_values::Vec3::new(40.0, 0.0, 0.0)) < 1e-6, "the handle is on the front edge: {at:?}");
+    // The flange leaves the front edge toward -Y, not the side edge toward +X.
+    let dir = crate::dialogs_sheet::arrow(&h.app, &d).unwrap();
+    assert!(dir.x.abs() < 1e-6 && dir.y < -0.5, "{dir:?}");
+}
