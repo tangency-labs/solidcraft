@@ -22,7 +22,7 @@ use crate::SolveApp;
 use crate::dialogs::{FROM_OBJECT, Kind, OPS, object_on, object_point, op_index};
 use crate::loft_sections::SurfaceSection;
 use crate::selection::{
-    BODIES, CURVES, EDGES, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES, items,
+    AXES, BODIES, CURVES, EDGES, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES, items,
     point_value as pt,
 };
 
