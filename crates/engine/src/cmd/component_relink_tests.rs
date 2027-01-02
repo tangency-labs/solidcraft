@@ -4925,8 +4925,8 @@ fn update_links_follows_a_collision_shape_and_keeps_the_assemblys_choice() {
     let file = dir.join("leg.solidcraft");
     let mut leg = robot_leg(&file);
     for structure in [false, true] {
-        let mut shape = |shape: &str| change_leg(&mut leg, "body.collision", json!({"body": "Shin", "shape": shape}));
-        shape("box");
+        let mut shape = |body: &str, shape: &str| change_leg(&mut leg, "body.collision", json!({"body": body, "shape": shape}));
+        shape("Shin", "box");
         let mut s = Session::default();
         insert(&mut s, &file, structure);
         run(&mut s, "component.activate", json!({"component": "root"}));
@@ -4937,7 +4937,7 @@ fn update_links_follows_a_collision_shape_and_keeps_the_assemblys_choice() {
         assert_eq!(shapes(&s), (Shape::Box, Shape::Box));
         for (says, is) in [("sphere", Shape::Sphere), ("auto", Shape::Auto), ("cylinder", Shape::Cylinder)] {
             let before = shapes(&s);
-            shape(says);
+            shape("Shin", says);
             let r = run(&mut s, "component.update_links", json!({}));
             assert_eq!(r["updated"].as_array().unwrap().len(), 1, "{r}");
             assert_eq!(shapes(&s), (is, is), "structure {structure}");
@@ -4952,12 +4952,13 @@ fn update_links_follows_a_collision_shape_and_keeps_the_assemblys_choice() {
         let mut s = Session::default();
         run(&mut s, "doc.open", json!({"path": assembly}));
         // Twice: what the first update records must not undo the choice at the next one.
-        for says in ["sphere", "none"] {
-            shape(says);
+        for (says, is) in [("sphere", Shape::Sphere), ("none", Shape::None)] {
+            shape("Shin", says);
+            shape("Screw", says);
             run(&mut s, "component.update_links", json!({}));
             assert_eq!(s.doc.collision_shape("Shin"), Shape::Cylinder, "structure {structure}, the design says {says}");
+            assert_eq!(s.doc.collision_shape("Screw"), is, "the other body still follows, structure {structure}");
         }
-        assert_eq!(s.doc.collision_shape("Screw"), Shape::None, "the other body still follows");
     }
     let _ = std::fs::remove_dir_all(dir);
 }

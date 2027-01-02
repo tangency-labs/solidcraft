@@ -225,8 +225,8 @@ the copies move together, which a URDF could only express with `<mimic>`.) The e
 The bounding box is the kernel's exact one, in the part's frame. An open surface collides only with a
 shape that gives it a volume. It still adds no mass.
 
-A linked design's bodies come with the shapes set there, and Update Links follows them until
-`body.collision` sets the body in the assembly.
+A linked design's solid bodies come with the shapes set there, and Update Links follows them until
+`body.collision` sets the body in the assembly. Its mesh bodies come without theirs.
 
 ## Linked sub-assemblies
 
