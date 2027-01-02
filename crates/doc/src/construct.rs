@@ -3055,13 +3055,16 @@ impl GeoRef {
     }
 
     /// Whether the faces this pick's name finds at its point on the bodies `on`
-    /// ([`Self::face_bodies`]) all face the same way there.
+    /// ([`Self::face_bodies`]) all face the same way there. A body whose face of the name lies
+    /// elsewhere is not one of them: the name finds the first placement's face too where two
+    /// further placements meet.
     pub fn faces_point_one_way(&self, st: &ModelState, on: &[String]) -> bool {
         match self {
             GeoRef::Face { at, name: Some(name), .. } => {
-                let mut normals = on.iter().map(|body| {
-                    let hit = crate::name_lookup::locate_face_on_body(st, Some(body), name, *at)?;
-                    st.bodies.get(hit.body)?.body.face_normal_at(hit.face, *at).ok().flatten()
+                let mut normals = on.iter().filter_map(|body| match crate::name_lookup::locate_face_on_body(st, Some(body), name, *at) {
+                    Some(hit) if !hit.on_point => None,
+                    Some(hit) => Some(st.bodies.get(hit.body).and_then(|b| b.body.face_normal_at(hit.face, *at).ok().flatten())),
+                    None => Some(None),
                 });
                 let Some(Some(first)) = normals.next() else { return false };
                 normals.all(|n| n.is_some_and(|n| kernel::points::same_direction(first.into(), n.into())))
