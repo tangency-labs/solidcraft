@@ -202,6 +202,8 @@ pub enum Purpose {
     JointOrigin,
     /// A position with a direction ([`SelInput::frame`]).
     Frame,
+    /// A plane, a flat face or a cylinder ([`SelInput::plane_or_cylinder`]).
+    PlaneOrCylinder,
 }
 
 /// One selection input of a command dialog ("Profiles", "Edges", "Plane", ...).
@@ -342,7 +344,7 @@ impl SelInput {
     /// faces and edges (Rotate's Pivot, From, To, Point)? They are still built by hand, so their
     /// kinds tell.
     pub(crate) fn is_move_point(&self) -> bool {
-        self.accept == crate::dialogs_move::PLACEMENT_POINTS
+        crate::dialogs_move::placement_input(self.accept)
     }
 
     /// Give this field the role of `role`, its label, purpose and kinds together, and keep its
@@ -351,6 +353,13 @@ impl SelInput {
         self.label = role.label;
         self.purpose = role.purpose;
         self.accept = role.accept;
+    }
+
+    /// A field for what a Tangent Plane is lined up with: a plane, a flat face, or the round face
+    /// of a second cylinder, which the plane then touches too. Of the curved faces it takes
+    /// cylinders only (`dialogs::takes_as_plane_or_cylinder`).
+    pub fn plane_or_cylinder(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::PlaneOrCylinder, ..SelInput::new(label, PLANES | FACES, false) }
     }
 
     /// A field for a position and a direction: it takes [`FRAME_PICKS`], and

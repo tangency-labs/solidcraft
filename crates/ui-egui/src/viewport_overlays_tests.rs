@@ -236,6 +236,72 @@ fn section_details_live_fields_reconstruct_arbitrary_plane_without_losing_compan
     assert!((plane(&h).1 - flipped.1).len() < 1e-9);
 }
 
+/// A saved section of two planes, XY at 10 and XZ at 15: its planes' ids and origins.
+fn saved_pair() -> (Harness, impl Fn(&Harness) -> Vec<(u64, [f64; 3])>) {
+    let mut h = Harness::new();
+    h.app.run("inspect.section", json!({"plane":"XY","at":10})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XZ","at":15,"add":true})).unwrap();
+    h.app.run("inspect.section.save", json!({"name":"Pair"})).unwrap();
+    (h, |h: &Harness| h.app.session.doc.saved_sections[0].planes.iter().map(|p| (p.id, [p.origin.x, p.origin.y, p.origin.z])).collect())
+}
+
+/// Editing one plane of a saved section in the Section card keeps its others.
+#[test]
+fn section_details_keep_the_other_planes_of_a_saved_section() {
+    use crate::ui_kit::DetailValue as V;
+    let (mut h, planes) = saved_pair();
+    let before = planes(&h);
+    let effect = h.app.session.status_items().remove(0);
+    let params =
+        crate::viewport_details::edit_params(&h.app, &effect, "offset", &V::Length { value: 12.0, units: "mm".into(), decimals: 2 }).unwrap();
+    h.app.run("inspect.section", params).unwrap();
+    let after = planes(&h);
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert_eq!(after[0].1, [0.0, 0.0, 12.0], "the plane edited");
+    assert_eq!(after[1], before[1], "the plane left alone");
+}
+
+/// So does the Section Analysis dialog, on the section as shown and on one that is not on show.
+#[test]
+fn section_dialog_keeps_the_other_planes_of_a_saved_section() {
+    for shown in [true, false] {
+        let (mut h, planes) = saved_pair();
+        let before = planes(&h);
+        if !shown {
+            h.app.run("inspect.section", json!({"clear":true})).unwrap();
+        }
+        crate::dialogs::edit_saved_section(&mut h.app, "Pair");
+        h.frames(2);
+        h.step(&json!({"widget":"Save"})).unwrap();
+        h.frames(3);
+        assert!(h.app.dialog.is_none(), "shown {shown}: Save closes the dialog");
+        let after = planes(&h);
+        assert_eq!(after, before, "shown {shown}");
+    }
+}
+
+/// While one plane of a saved section of two is edited, the view shows the cut as Save leaves it.
+#[test]
+fn the_dialog_previews_one_plane_of_a_saved_section_of_two() {
+    for shown in [true, false] {
+        let (mut h, _) = saved_pair();
+        let saved = h.app.session.doc.saved_sections[0].planes[0].clone();
+        if !shown {
+            h.app.run("inspect.section", json!({"clear":true})).unwrap();
+        }
+        crate::dialogs::edit_saved_section(&mut h.app, "Pair");
+        h.frames(2);
+        if let Some(crate::dialogs::Kind::Section { flip, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *flip = !*flip;
+        }
+        let planes = crate::viewport::section_preview(&h.app, h.app.dialog.as_ref().unwrap());
+        assert!(
+            planes.iter().any(|c| (c.origin - saved.origin).len() < 1e-9 && (c.normal + saved.normal).len() < 1e-9),
+            "shown {shown}: the plane turned round: {planes:?}"
+        );
+    }
+}
+
 /// The Section card saves its edit to the saved section on show, which stays on the plane it follows.
 #[test]
 fn section_details_keep_a_saved_section_on_the_plane_it_follows() {
@@ -1181,6 +1247,35 @@ fn status_toast_keeps_the_messages_handle_and_opens_the_message_history() {
             }
         }
     }
+}
+
+/// The running tool's own hint lies over the view it takes points in: a click on it places the
+/// Line's point there instead of opening Messages. Its × still closes it, and once no tool is
+/// running a click on it opens Messages as on any other status.
+#[test]
+fn a_click_on_the_running_tools_hint_goes_to_the_tool() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.settle(); // the turn to the sketch plane
+    h.app.start("sketch.line");
+    h.frames(2);
+    let points = |h: &Harness| h.app.tool.as_ref().map(|tool| tool.pts.len());
+    h.step(&json!({"click": {"handle": "toast:status:close"}})).unwrap();
+    h.frames(2);
+    assert!(h.app.status.is_none(), "the × closes the hint");
+    assert_eq!(points(&h), Some(0), "the × is not the tool's");
+    h.app.set_tool_hint(crate::tools::hint("sketch.line"));
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "status:chip"}})).unwrap();
+    h.frames(2);
+    assert_eq!(points(&h), Some(1), "the click placed the line's first point");
+    assert!(!h.app.messages.open, "the click is not the hint's");
+    h.app.tool = None;
+    h.app.set_tool_hint(crate::tools::hint("sketch.line"));
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "status:chip"}})).unwrap();
+    h.frames(2);
+    assert!(h.app.messages.open, "with no tool running the hint opens Messages");
 }
 
 /// An export refused for a design of a few hundred mesh bodies shows its refusal in the toast
@@ -3976,6 +4071,42 @@ fn a_note_callout_edits_deletes_and_hides_like_the_rest_of_the_model() {
     h.settle();
     assert!(listed_notes(&mut h)[0].3, "Hide keeps the note, hidden");
     assert!(h.at(&callout).is_err(), "a hidden note has no callout");
+}
+
+/// #36559: Part of the requirements, in Add Note's panel: off for a new note, which is personal;
+/// switched on, the note is added with it; a double-click on the note shows it as it is, and
+/// switching it off makes the note personal again, one undo step each. Typing goes on after a
+/// click on the switch.
+#[test]
+fn the_note_panels_switch_makes_a_note_part_of_the_requirements() {
+    let mut h = notes_block();
+    let flags = |h: &Harness| h.app.session.doc.notes.iter().map(|n| (n.text.clone(), n.requirement)).collect::<Vec<_>>();
+    let switch = json!({"handle": "dialog:note_requirement"});
+    let on = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(crate::dialogs::Kind::Note(k)) => k.requirement,
+        _ => panic!("the note tool is open"),
+    };
+    h.run(&json!([{"start": "note.add"}, {"click": {"world": [15, 10, 10]}}, {"text": "Personal"}, {"key": "Enter"}])).unwrap();
+    h.settle();
+    assert_eq!(flags(&h), [("Personal".to_string(), false)], "off unless switched on");
+
+    let undo = h.app.session.undo.len();
+    h.run(&json!([{"start": "note.add"}, {"click": {"world": [30, 20, 10]}}, {"text": "Ream after"}, {"click": switch.clone()}])).unwrap();
+    assert!(on(&h));
+    h.run(&json!([{"text": " plating"}, {"key": "Enter"}])).unwrap();
+    h.settle();
+    assert_eq!(flags(&h)[1], ("Ream after plating".to_string(), true));
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+
+    let callout = json!({"handle": format!("note:{}", h.app.session.doc.notes[1].id)});
+    h.run(&json!([{"click": callout.clone()}, {"click": callout, "double": true}])).unwrap();
+    assert!(on(&h), "the switch shows what the note is");
+    h.run(&json!([{"click": switch}, {"key": "Enter"}])).unwrap();
+    h.settle();
+    assert_eq!(flags(&h)[1], ("Ream after plating".to_string(), false), "a personal note again, its text as it was");
+    assert_eq!(h.app.session.undo.len(), undo + 2, "one undo step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(flags(&h)[1].1);
 }
 
 /// Add Note Here, in the view's right-click menu over the model, starts the tool with its point

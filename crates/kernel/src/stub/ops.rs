@@ -253,6 +253,14 @@ pub fn fillet_setback(_body: &Body, _edges: &[Vec3], _radius: f64, _setbacks: &[
     refused("fillet setback")
 }
 
+/// A loft through closed loops (`sections`, in order), each segment a curve of its own.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft(_sections: &[(Plane, Loop2)]) -> Result<Body> {
+    refused("loft")
+}
+
 /// A loft through regions with matching hole counts: hole walls are built alongside the outline
 /// and share the end caps.
 ///
@@ -1115,7 +1123,8 @@ pub fn profile_curve_point(_pieces: &[Seg2], _fraction: f64) -> Result<Vec2> {
 /// Rebuild the face of `body` picked by `faces` (points on it) so that its boundary nearest the
 /// chain of `target`'s edges picked by `target_pick` takes that chain's place and repeats the
 /// target's own shape along it up to `order` — position, tangent, curvature vector, and the
-/// change of that curvature vector along the direction the match leaves in. The boundary
+/// change of that curvature vector along the direction the match leaves in, or leaves the mirror
+/// plane that chain lies in square (`seam`). The boundary
 /// opposite keeps its place and the original surface's own frame, and the middle is shaped to
 /// stay as close to the original surface as the conditions allow. Its history is over
 /// `[body, target]`: the face is the body's face, modified; its edges are new. With it comes a
@@ -1129,7 +1138,7 @@ pub fn match_surface(
     _faces: &[Vec3],
     _target: &Body,
     _target_pick: &[Vec3],
-    _order: Continuity,
+    _seam: solidcraft_kernel_api::op_values::MatchSeam,
     _turned_side: bool,
     _keep_others: bool,
 ) -> Result<(Body, Option<String>)> {
@@ -2062,11 +2071,11 @@ pub fn shell(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<Body> {
     refused("shell")
 }
 
-/// [`shell`], with each place where it left the wall thicker than asked.
+/// [`shell`], with what it made otherwise than asked.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn shell_with_walls(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<(Body, Vec<crate::ThickWall>)> {
+pub fn shell_noted(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<(Body, crate::ShellNotes)> {
     refused("shell")
 }
 
@@ -2764,6 +2773,14 @@ pub fn chamfer_max_why(_body: &Body, _edges: &[Vec3], _distance: f64, _hint: Opt
     refused("chamfer max why")
 }
 
+/// `fillet_max`, with what the search found when nothing builds.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_max_why(_body: &Body, _edges: &[Vec3], _radius: f64, _turn: FilletTurn, _hint: Option<f64>) -> Result<FitSearch> {
+    refused("fillet max why")
+}
+
 /// Whether the chamfer of a distance a refusal named and an angle builds: none does in the stub.
 pub fn chamfer_angle_builds(_body: &Body, _edges: &[Vec3], _distance: f64, _angle: f64, _first: impl Into<FirstFace>) -> bool {
     false
@@ -2851,6 +2868,18 @@ pub fn patch_edges_across(
     _spec: &solidcraft_kernel_api::op_values::PatchSpec,
 ) -> Result<(Body, solidcraft_kernel_api::op_values::PatchReport)> {
     refused("patch edges across")
+}
+
+/// A patch on each closed loop of the edges at `at`, as `spec` asks, with what each fill achieved.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn patch_loops_across(
+    _bodies: &[&Body],
+    _at: &[Vec3],
+    _spec: &solidcraft_kernel_api::op_values::PatchSpec,
+) -> Result<Vec<(Body, solidcraft_kernel_api::op_values::PatchReport)>> {
+    refused("patch loops across")
 }
 
 /// A patch on the loop of edges at `at` as `spec` asks, with what the general fill achieved.

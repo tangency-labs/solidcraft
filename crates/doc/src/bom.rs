@@ -394,7 +394,7 @@ impl Bom {
         let mut members = Vec::with_capacity(path.len());
         let mut component = self.source;
         for id in path {
-            let placed = tree.contents(component).iter().find(|p| p.occurrence == *id).ok_or(Unlisted::NotFound)?;
+            let placed = tree.placement(component, *id).ok_or(Unlisted::NotFound)?;
             if placed.member.bom_type == BomType::Reference {
                 return Err(Unlisted::Reference);
             }
@@ -484,6 +484,8 @@ pub struct Tree<'a> {
     amounts: HashMap<u64, Option<Amount>>,
     /// The state's flat patterns of sheet metal bodies, which say what press-in hardware a part has.
     sheets: &'a crate::SurfaceSheets,
+    /// Only parents whose children aren't already in id order need a separate lookup.
+    unordered: HashMap<u64, std::sync::OnceLock<Vec<Placed>>>,
 }
 
 /// One occurrence: its id, and the component it places with the type it counts as there.
@@ -813,12 +815,17 @@ impl<'a> Tree<'a> {
     /// The structure of `doc` with the bodies of `state`, its evaluated model.
     pub fn new(doc: &'a Document, state: &'a ModelState) -> Tree<'a> {
         let mut children: HashMap<u64, Vec<Placed>> = HashMap::new();
+        let mut unordered = HashMap::new();
         let inactive = doc.inactive_pattern_occurrences();
         for (o, bom_type) in doc.occurrences.iter().zip(doc.occurrence_bom_types()) {
             if inactive.contains(&o.id) {
                 continue;
             }
-            children.entry(o.parent).or_default().push(Placed { occurrence: o.id, member: Member { component: o.component, bom_type } });
+            let siblings = children.entry(o.parent).or_default();
+            if siblings.last().is_some_and(|p| p.occurrence > o.id) {
+                unordered.entry(o.parent).or_default();
+            }
+            siblings.push(Placed { occurrence: o.id, member: Member { component: o.component, bom_type } });
         }
         let mut components: HashMap<u64, &Component> = HashMap::new();
         for c in &doc.components {
@@ -846,6 +853,7 @@ impl<'a> Tree<'a> {
             unmade: None,
             amounts,
             sheets: &state.surface_sheets,
+            unordered,
         }
     }
 
@@ -905,6 +913,22 @@ impl<'a> Tree<'a> {
         self.children.get(&id).map_or(&[], Vec::as_slice)
     }
 
+    /// Resolve a step of a parts-list path without scanning all the siblings for every
+    /// balloon or hardware count. Keep document order for the list itself. A stable sort
+    /// and the first equal id preserve the first match even in a file with duplicate ids.
+    fn placement(&self, parent: u64, id: u64) -> Option<&Placed> {
+        let siblings = self.contents(parent);
+        let ordered = match self.unordered.get(&parent) {
+            None => siblings,
+            Some(index) => index.get_or_init(|| {
+                let mut ordered = siblings.to_vec();
+                ordered.sort_by_key(|p| p.occurrence);
+                ordered
+            }),
+        };
+        ordered.get(ordered.partition_point(|p| p.occurrence < id)).filter(|p| p.occurrence == id)
+    }
+
     /// What of `path`, from the top of the design, runs below `source`'s first placement on it.
     fn below<'p>(&self, source: u64, path: &'p [u64]) -> Option<&'p [u64]> {
         if source == 0 {
@@ -912,7 +936,7 @@ impl<'a> Tree<'a> {
         }
         let mut component = 0;
         for (i, id) in path.iter().enumerate() {
-            component = self.contents(component).iter().find(|p| p.occurrence == *id)?.member.component;
+            component = self.placement(component, *id)?.member.component;
             if component == source {
                 return path.get(i + 1..);
             }
@@ -957,7 +981,7 @@ impl<'a> Tree<'a> {
         }
         let mut component = source;
         for id in path {
-            component = self.contents(component).iter().find(|p| p.occurrence == *id)?.member.component;
+            component = self.placement(component, *id)?.member.component;
         }
         Some(component)
     }
@@ -967,6 +991,10 @@ impl<'a> Tree<'a> {
     /// (each its typed number of pieces), gathered by kind, thread and length, in that order. A
     /// hole a later feature cut away is none.
     pub fn press_in_hardware(&self, list: &Bom) -> Vec<HardwareCount> {
+        // New parts lists ask for hardware even in assemblies with none.
+        if self.sheets.iter().all(|sheet| sheet.hardware.is_empty()) {
+            return Vec::new();
+        }
         let mut found: Vec<HardwareCount> = Vec::new();
         let mut per_part: HashMap<u64, Vec<HardwareCount>> = HashMap::new();
         for (_, row) in list.rows_deep() {
@@ -1016,13 +1044,23 @@ impl<'a> Tree<'a> {
         out
     }
 
-    /// What a row of `member` gathers by: its part number when `group` asks for that and it has
-    /// one, else its definition. `None` for a damaged file's occurrence of a component that isn't
+    /// The metal of a weld-on part, whose part number names its size alone: the same stud in two metals is two rows. Empty for
+    /// any other part.
+    fn metal(&self, id: u64) -> &'a str {
+        if !self.doc.weld_parts.contains_key(&id) {
+            return "";
+        }
+        let given = || self.own_bodies(id).first().and_then(|b| self.doc.materials.get(&b.name)).map(String::as_str);
+        self.static_material(id).or_else(given).unwrap_or_default()
+    }
+
+    /// What a row of `member` gathers by: its part number (a weld-on part's metal with it) when `group` asks for that and it
+    /// has one, else its definition. `None` for a damaged file's occurrence of a component that isn't
     /// there, which has no row.
     fn part(&self, member: Member, group: Group) -> Option<Part<'a>> {
         let c: &'a Component = self.components.get(&member.component)?;
         Some(match c.metadata.part_number() {
-            Some(pn) if group == Group::PartNumber => Part::Number(pn),
+            Some(pn) if group == Group::PartNumber => Part::Number(pn, self.metal(member.component)),
             _ => Part::Definition(member.component),
         })
     }
@@ -1355,10 +1393,10 @@ fn list_order(a: &Row, b: &Row) -> Ordering {
     ))
 }
 
-/// What a row gathers by: a part number, borrowed from its definition, or the definition.
+/// What a row gathers by: a part number, borrowed from its definition, with a weld-on part's metal, or the definition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Part<'a> {
-    Number(&'a str),
+    Number(&'a str, &'a str),
     Definition(u64),
 }
 
@@ -1545,17 +1583,23 @@ impl Tree<'_> {
     /// The bodies in component `id` (0: the design) that have no material to weigh them by: those its mass
     /// counts ([`Tree::component`]).
     pub fn unmade_in(&mut self, id: u64) -> Unmade {
-        self.unmade(&[id], Holds::All)
+        self.unmade(&[id], Holds::All, false)
+    }
+
+    /// Those of [`Tree::unmade_in`] that weigh something only by the default density: not one given a mass
+    /// (`body.mass`), nor one that weighs nothing or can't be measured, such as a surface body.
+    pub fn at_default_density_in(&mut self, id: u64) -> Unmade {
+        self.unmade(&[id], Holds::All, true)
     }
 
     /// The bodies `row` stands for that have no material to weigh them by.
     pub fn unmade_in_row(&mut self, row: &Row) -> Unmade {
-        self.unmade(&row.components, row.stands_for)
+        self.unmade(&row.components, row.stands_for, false)
     }
 
     /// The bodies the masses of `components` count as `holds` says that have no material, each once, a
-    /// component's own before those of what it holds.
-    fn unmade(&mut self, components: &[u64], holds: Holds) -> Unmade {
+    /// component's own before those of what it holds. `weighed`: only those weighed at the default density.
+    fn unmade(&mut self, components: &[u64], holds: Holds, weighed: bool) -> Unmade {
         let doc = self.doc;
         let all = self.bodies.values().flatten().map(|body| body.name.as_str());
         let unmade = self.unmade.take().unwrap_or_else(|| {
@@ -1575,6 +1619,9 @@ impl Tree<'_> {
             }
             for body in self.own_bodies(id) {
                 let Some(assigned) = unmade.get(body.name.as_str()) else { continue };
+                if weighed && (doc.body_mass(&body.name).is_some() || !self.measure(body).is_some_and(|(grams, _)| grams > 0.0)) {
+                    continue;
+                }
                 match (assigned, &mut out.materials) {
                     (Some(material), Some(materials)) => push_once(materials, (*material).to_string()),
                     (None, materials) => *materials = None,
