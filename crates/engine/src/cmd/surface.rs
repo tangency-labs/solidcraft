@@ -21187,6 +21187,121 @@ mod tests {
         assert!(st.body("WallA").is_some() && st.body("WallB").is_some());
     }
 
+    /// A session with the surfaces `made` in turn: each its name, the sketch command that draws its
+    /// curves and what that is given, the height it is extruded from and how far up. T is `height`.
+    fn standing_surfaces(height: &str, made: &[(&str, &str, Value, f64, Value)]) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "T", "expression": height}));
+        for (name, draw, drawn, z, up) in made {
+            let sketch = format!("S{name}");
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": sketch}));
+            let curves = run(&mut s, draw, drawn.clone())["created"]["curves"].clone();
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": sketch, "curves": curves, "distance": up, "body_name": name}));
+        }
+        s
+    }
+
+    /// The patch `asked` for is flat, of the area `want`, at the height `z`, and goes up to 25 with
+    /// the edges it is on when T is made 25.
+    fn a_lid_goes_up_to_25(s: &mut Session, what: &str, asked: Value, z: f64, want: f64) {
+        run(s, "surface.patch", asked);
+        let lid_at = |s: &mut Session, z: f64| {
+            let m = run(s, "inspect.measure", json!({"bodies": ["Lid"]}));
+            let bbox = &m["bodies"][0]["bbox"];
+            let (low, high) = (bbox["min"][2].as_f64().unwrap(), bbox["max"][2].as_f64().unwrap());
+            assert!((low - z).abs() < 1e-9 && (high - z).abs() < 1e-9, "{what}: {low} to {high}, not {z}");
+            assert!((area(s, "Lid") - want).abs() < 1e-6, "{what}, at {z}: {}", area(s, "Lid"));
+        };
+        lid_at(s, z);
+        let r = run(s, "parameters.change", json!({"name": "T", "expression": "25 mm"}));
+        assert_eq!(r["errors"], json!([]), "{what}: {r}");
+        lid_at(s, 25.0);
+    }
+
+    /// Four walls round 44 × 28 from the ground up to T, each a surface of its own.
+    fn walls_up_to_t() -> Vec<(&'static str, &'static str, Value, f64, Value)> {
+        let sides = [("A", [[0, 0], [44, 0]]), ("B", [[44, 0], [44, 28]]), ("C", [[44, 28], [0, 28]]), ("D", [[0, 28], [0, 0]])];
+        sides.map(|(name, points)| (name, "sketch.line", json!({"points": points}), 0.0, json!("T"))).to_vec()
+    }
+
+    /// A surface that stands on part of a wall's top edge has an edge as near the wall's pick (#46229).
+    /// The patch closes its loop along the four walls whichever was made first, found by its picks or
+    /// with a body named, and goes up with the walls when they are made higher while that surface
+    /// stays: 44 × 28 = 1232 mm² at 17, then at 25.
+    #[test]
+    fn a_patch_follows_its_walls_and_not_the_surface_standing_on_one() {
+        let flap = ("Flap", "sketch.line", json!({"points": [[0, 6], [0, 21]]}), 17.0, json!(9));
+        let in_order = json!([[22, 0, 17], [44, 14, 17], [22, 28, 17], [0, 14, 17]]);
+        let shared_first = json!([[0, 14, 17], [22, 0, 17], [44, 14, 17], [22, 28, 17]]);
+        for flap_first in [true, false] {
+            for (picks, body) in [(&in_order, None), (&in_order, Some("D")), (&shared_first, None), (&shared_first, Some("Flap"))] {
+                let mut made = walls_up_to_t();
+                made.insert(if flap_first { 0 } else { made.len() }, flap.clone());
+                let mut asked = json!({"edges": picks, "body_name": "Lid"});
+                if let Some(body) = body {
+                    asked["body"] = json!(body);
+                }
+                let what = format!("flap first: {flap_first}, body {body:?}, picks {picks}");
+                a_lid_goes_up_to_25(&mut standing_surfaces("17 mm", &made), &what, asked, 17.0, 1232.0);
+            }
+        }
+    }
+
+    /// A surface bent round a corner of the loop runs along the whole of one wall's top edge and
+    /// ends partway along the next wall's (#46229). Made before the walls, it is what the picks find
+    /// first, and the patch is still on the walls, stitched or not, and goes up with them: 1232 mm².
+    #[test]
+    fn a_patch_follows_its_walls_and_not_a_surface_bent_round_their_corner() {
+        let round_one = json!([[44, 0], [0, 0], [0, 21]]);
+        let round_two = json!([[36, 28], [0, 28], [0, 0], [16, 0]]);
+        let picks = json!([[22, 0, 17], [44, 14, 17], [22, 28, 17], [0, 14, 17]]);
+        for (points, body, stitched) in [
+            (&round_one, None, false),
+            (&round_one, Some("Bent"), false),
+            (&round_one, Some("D"), false),
+            (&round_one, None, true),
+            (&round_two, None, false),
+            (&round_two, Some("Bent"), true),
+        ] {
+            let what = format!("round {points}, body {body:?}, stitched: {stitched}");
+            let bent = ("Bent", "sketch.line", json!({"points": points}), 17.0, json!(9));
+            let mut s = standing_surfaces("17 mm", &[vec![bent], walls_up_to_t()].concat());
+            if stitched {
+                run(&mut s, "surface.stitch", json!({"bodies": ["A", "B", "C", "D"]}));
+            }
+            let mut asked = json!({"edges": picks, "body_name": "Lid"});
+            if let Some(body) = body {
+                asked["body"] = json!(body);
+            }
+            a_lid_goes_up_to_25(&mut s, &what, asked, 17.0, 1232.0);
+        }
+    }
+
+    /// Of arcs that lie together the one drawn nearest the pick is taken, so a patch on two half
+    /// tubes could be built on them and keep its pick as the edge of a collar made before them. It
+    /// was refused once the tubes were made higher. It keeps the edge it is built on, and goes up
+    /// with the tubes: 100π mm² (#46229).
+    #[test]
+    fn a_patch_keeps_the_edge_it_is_built_on_and_not_the_collars() {
+        let arc = |start: [f64; 2], sweep: f64| json!({"center": [0, 0], "start": start, "sweep": sweep});
+        let half = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+        // The collar starts at 60° and at 45°.
+        for start in [[5.0, 8.660_254_037_844_386], [half, half]] {
+            for collar_first in [true, false] {
+                for picks in [json!([[0, -10, 20], [0, 10, 20]]), json!([[0, 10, 20], [0, -10, 20]])] {
+                    let what = format!("collar from {start:?}, first: {collar_first}, picks {picks}");
+                    let tube = |name, x: f64| (name, "sketch.arc.center_point", arc([x, 0.0], 180.0), 0.0, json!("T"));
+                    let mut made = vec![tube("Front", -10.0), tube("Back", 10.0)];
+                    let collar = ("Collar", "sketch.arc.center_point", arc(start, 90.0), 20.0, json!(6));
+                    made.insert(if collar_first { 0 } else { made.len() }, collar);
+                    let asked = json!({"edges": picks, "body_name": "Lid"});
+                    a_lid_goes_up_to_25(&mut standing_surfaces("20 mm", &made), &what, asked, 20.0, 100.0 * std::f64::consts::PI);
+                }
+            }
+        }
+    }
+
     /// A 20000 square patch trimmed by a cylinder that reaches 0.00002 past its sides, the middle
     /// kept, thickens by 2000 (#32867). The patch carried 10⁻⁶ of its size as its tolerance
     /// (0.014), which took the 1.26 long straight pieces the circle leaves on the sides for

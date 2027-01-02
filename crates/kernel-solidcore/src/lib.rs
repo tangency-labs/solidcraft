@@ -556,6 +556,7 @@ pub use fill::patch_edges_with;
 pub use fill::patch_loops_across_with;
 pub use fill::patch_parts;
 pub use fill::patch_path;
+pub use fill::patched_bodies;
 pub use held::RecordReadSite;
 pub use held::RecordReads;
 pub use held::record_reads;

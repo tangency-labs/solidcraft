@@ -2776,6 +2776,17 @@ fn patch_pick_bodies(st: &ModelState, first: usize) -> Vec<&ModelBody> {
     st.bodies.get(first).into_iter().chain(others).collect()
 }
 
+/// [`patch_pick_bodies`] with those first that the patch on the loop picked at `edges` is filled on
+/// ([`kernel::patched_bodies`]). Where edges of several lie together at a pick, it is kept as the
+/// edge the patch is built on, and goes where that one goes (#46229).
+fn patch_bodies_filled_first<'a>(st: &'a ModelState, first: usize, edges: &[Vec3]) -> Vec<&'a ModelBody> {
+    let on = patch_pick_bodies(st, first);
+    let bodies: Vec<&kernel::Body> = on.iter().map(|b| &b.body).collect();
+    let filled = kernel::patched_bodies(&bodies, edges);
+    let (filled, rest): (Vec<_>, Vec<_>) = on.into_iter().enumerate().partition(|(k, _)| filled.contains(k));
+    filled.into_iter().chain(rest).map(|(_, b)| b).collect()
+}
+
 /// What a patch on a loop of edges, a boundary surface through edges or an extension keeps of the
 /// edges picked for it in `st` (the model before it), so they are found again when a change before
 /// it moves them (#33103): where each is (`Feature::edge_refs`, #37158) and its name
@@ -2810,7 +2821,7 @@ pub fn surface_edge_picks(
             let shown = if *shown_pick { crate::eval::state_in_frame(doc, st, component).ok() } else { None };
             let st = shown.as_deref().unwrap_or(st);
             let Ok(first) = body_at(st, body, &crate::plain(edges)) else { return Default::default() };
-            let on = patch_pick_bodies(st, first);
+            let on = patch_bodies_filled_first(st, first, &crate::plain(edges));
             let own: Vec<crate::Position> = continuity.edges.iter().map(|e| e.edge).collect();
             keep(&on, body.as_ref(), edges);
             keep(&on, body.as_ref(), &own);

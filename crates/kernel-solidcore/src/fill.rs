@@ -33,11 +33,14 @@ use crate::history::{Change, EdgeOrigin, EdgeProv, FaceProv, History};
 use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
 use crate::surfaces::nearest_rim_edge;
 use crate::{KernelError, Result};
+use closing::closing_patch_parts;
+pub use closing::patched_bodies;
 use solidcore_nurbs::fill_mirror::{corner_clash, square_to};
 use solidcore_nurbs::loop_bulge::{past_patches, past_sheet, turning_joints};
 use solidcore_nurbs::loop_dome::{dome_loop, opens_inward};
 pub use solidcraft_kernel_api::op_values::{PastHeights, PatchReport, PatchSpec};
 
+mod closing;
 mod path;
 mod rechart;
 
@@ -187,9 +190,33 @@ pub fn patch_parts<'a>(bodies: &[&'a Body], at: &[Vec3]) -> Result<Vec<&'a Body>
 /// `patch` fills one loop as [`patch_edges_across`] does and `sew` sews surfaces together: the
 /// caller's own, so that the kernel that holds the bodies makes each step.
 ///
+/// Where that is refused and the loop closes along others of `bodies`, as it can where a surface
+/// stands on the edge of another, it is filled on those ([`patched_bodies`]), whichever come first
+/// (#46229). What is filled on the nearest ones stays so.
+///
 /// # Errors
 /// Those of `patch` and `sew`, and points to pass through with several loops.
 pub fn patch_loops_across_with(
+    bodies: &[&Body],
+    at: &[Vec3],
+    spec: &PatchSpec,
+    patch: impl Fn(&[&Body], &[Vec3], &PatchSpec) -> Result<(Body, PatchReport)>,
+    sew: impl Fn(&[&Body]) -> Result<Body>,
+) -> Result<Vec<(Body, PatchReport)>> {
+    let refused = match patch_nearest_loops(bodies, at, spec, &patch, &sew) {
+        Err(refused) if !matches!(refused, KernelError::Stopped(_)) => refused,
+        made => return made,
+    };
+    let Some(parts) = closing_patch_parts(bodies, at) else { return Err(refused) };
+    let parts: Vec<&Body> = parts.iter().filter_map(|k| bodies.get(*k).copied()).collect();
+    match parts[..] {
+        [one] => patch_nearest_loops(&[one], at, spec, &patch, &sew),
+        _ => patch_nearest_loops(&[&sew(&parts)?], at, spec, &patch, &sew),
+    }
+}
+
+/// [`patch_loops_across_with`] on the bodies nearest the picks ([`patch_parts`]).
+fn patch_nearest_loops(
     bodies: &[&Body],
     at: &[Vec3],
     spec: &PatchSpec,
@@ -290,6 +317,11 @@ fn pick_reach(body: &Body) -> f64 {
     body.size() * 0.05 + 1e-6
 }
 
+/// How far the polyline of an edge of `body` may lie from the edge where a pick's body is looked for.
+fn pick_drawn(body: &Body) -> f64 {
+    (body.size() * 1e-4).max(1e-6)
+}
+
 /// The bodies (indices into `bodies`, the first among them) holding the edges picked at `at`,
 /// when some pick is on another body than the first; `None` when every pick is on the first, or
 /// one is on none (the fill then reports it).
@@ -299,25 +331,29 @@ fn pick_reach(body: &Body) -> f64 {
 /// ([`pick_reach`]), the first body among them: a loop across several surfaces follows its edges
 /// as far as a loop on one surface does when an earlier feature builds them a little elsewhere.
 fn loop_owners(bodies: &[&Body], at: &[Vec3]) -> Option<Vec<usize>> {
-    // The distance from `p` to the nearest edge's polyline, drawn within `tol`.
-    let nearest = |b: &Body, p: Vec3, tol: f64| b.nearest_edge(p, tol).ok().flatten().map(|(_, d)| d);
-    let drawn = |b: &Body| (b.size() * 1e-4).max(1e-6);
-    let first = bodies.first()?;
     let mut owners = vec![0];
     for p in at {
-        // A pick within ten times the drawing tolerance of an edge's polyline lies on that edge.
-        let tol = drawn(first);
-        if nearest(first, *p, tol).is_some_and(|d| d <= tol * 10.0) {
-            continue;
-        }
-        // The first of the nearest wins a tie, so the first body before any other.
-        let within = |(k, b): (usize, &&Body)| nearest(b, *p, drawn(b)).filter(|d| *d <= pick_reach(b)).map(|d| (k, d));
-        let (k, _) = bodies.iter().enumerate().filter_map(within).min_by(|a, b| a.1.total_cmp(&b.1))?;
+        let nearest = |k: usize| bodies.get(k).and_then(|b| b.nearest_edge(*p, pick_drawn(b)).ok().flatten()).map(|(_, d)| d);
+        let (k, _) = pick_owner(bodies, nearest)?;
         if !owners.contains(&k) {
             owners.push(k);
         }
     }
     (owners.len() > 1).then_some(owners)
+}
+
+/// The body (its index in `bodies`) a pick is on by [`loop_owners`]' rule, and the pick's distance
+/// from that body's nearest edge. `nearest` gives that distance for the body of an index, by
+/// polylines drawn within [`pick_drawn`].
+fn pick_owner(bodies: &[&Body], nearest: impl Fn(usize) -> Option<f64>) -> Option<(usize, f64)> {
+    // A pick within ten times the drawing tolerance of an edge's polyline lies on that edge.
+    let on_first = pick_drawn(bodies.first()?) * 10.0;
+    if let Some(d) = nearest(0).filter(|d| *d <= on_first) {
+        return Some((0, d));
+    }
+    // The first of the nearest wins a tie, so the first body before any other.
+    let within = |(k, b): (usize, &&Body)| nearest(k).filter(|d| *d <= pick_reach(b)).map(|d| (k, d));
+    bodies.iter().enumerate().filter_map(within).min_by(|a, b| a.1.total_cmp(&b.1))
 }
 
 /// [`patch_edges_with`] and what the fill achieved.
