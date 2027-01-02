@@ -523,6 +523,24 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
     }
 }
 
+/// An equal chamfer of each edge nearest `edges` at its own distance (`distances` in `edges`' order),
+/// in one blend.
+///
+/// # Errors
+/// As [`chamfer`].
+pub fn chamfer_each(body: &Body, edges: &[Vec3], distances: &[f64]) -> Result<Body> {
+    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer_each(h, edges, distances)) {
+        return made;
+    }
+    #[cfg(feature = "backend-occt")]
+    if let Some(made) = crate::foreign::asked(|| solidcraft_kernel_solidcore::occt_exchange::chamfer_each(body, edges, distances)) {
+        return made;
+    }
+    match which(OpKind::Chamfer) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Chamfer.name(), || Solidcore.chamfer_each(body, edges, distances)),
+    }
+}
+
 /// A chamfer with different setbacks on the two faces of each edge: `d1` along the first face
 /// (the one facing up most, the other with `flip`), the second side by distance or angle.
 ///

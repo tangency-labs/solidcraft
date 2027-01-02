@@ -13712,6 +13712,52 @@ fn press_pull_on_a_fillet_with_a_radius_per_edge_changes_it() {
     }
 }
 
+/// Press Pull on a face of a chamfer with a distance per edge changes that edge's distance only.
+#[test]
+fn press_pull_on_a_chamfer_with_a_distance_per_edge_changes_it() {
+    let faces: [fn(f64) -> [f64; 3]; 4] =
+        [|o| [20.0, o, 10.0 - o], |o| [40.0 - o, 15.0, 10.0 - o], |o| [20.0, 30.0 - o, 10.0 - o], |o| [o, 15.0, 10.0 - o]];
+    for (pressed, at) in faces.iter().enumerate() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+        let edges = json!([[20, 0, 10], [40, 15, 10], [20, 30, 10], [0, 15, 10]]);
+        run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": 1, "edge_distances": [1, 3, 2, 4], "tangent_chain": false}));
+        let mut want = vec![1.0, 3.0, 2.0, 4.0];
+        run(&mut s, "solid.press_pull", json!({"face": at(want[pressed] / 2.0), "distance": 0.5}));
+        want[pressed] += 0.5;
+        let solidcraft_doc::FeatureKind::Chamfer { distance, edge_distances, .. } = &s.doc.features[1].kind else { panic!("a chamfer") };
+        let mm = |e: &solidcraft_doc::Expr| Document::eval_as_features(&s.doc.evaluation_values(), e, solidcraft_doc::expr::Kind::Length).unwrap();
+        assert_eq!(edge_distances.iter().map(mm).collect::<Vec<_>>(), want, "pressed {pressed}");
+        assert_eq!(mm(distance), want[0], "pressed {pressed}");
+    }
+}
+
+/// Press Pull on the first of the edges with a size of their own leaves the one size of the picked
+/// face's edges as it is.
+#[test]
+fn press_pull_on_a_blend_with_faces_and_a_size_per_edge_keeps_the_faces_size() {
+    // how far in from the edge the pressed face's middle lies, over the size
+    for (command, size, list, inset) in
+        [("solid.chamfer", "distance", "edge_distances", 0.5), ("solid.fillet", "radius", "edge_radii", 1.0 - std::f64::consts::FRAC_1_SQRT_2)]
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+        let mut p = json!({"faces": [[20, 15, 0]], "edges": [[20, 0, 10], [40, 15, 10]], "tangent_chain": false});
+        p[size] = json!(1);
+        p[list] = json!([2, 3]);
+        run(&mut s, command, p);
+        run(&mut s, "solid.press_pull", json!({"face": [20.0, 2.0 * inset, 10.0 - 2.0 * inset], "distance": 0.5}));
+        let (one, own) = match &s.doc.features[1].kind {
+            solidcraft_doc::FeatureKind::Chamfer { distance, edge_distances, .. } => (distance, edge_distances),
+            solidcraft_doc::FeatureKind::Fillet { radius, edge_radii, .. } => (radius, edge_radii),
+            _ => panic!("{command}"),
+        };
+        let mm = |e: &solidcraft_doc::Expr| Document::eval_as_features(&s.doc.evaluation_values(), e, solidcraft_doc::expr::Kind::Length).unwrap();
+        assert_eq!(own.iter().map(mm).collect::<Vec<_>>(), [2.5, 3.0], "{command}");
+        assert_eq!(mm(one), 1.0, "{command}");
+    }
+}
+
 /// Press Pull on a vertex chamfer's face changes its distances. It was refused: "that face is not a
 /// fillet's or a chamfer's".
 #[test]

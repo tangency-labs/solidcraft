@@ -999,6 +999,8 @@ impl Builder {
                     _ => return Err(format!("{name}: this chamfer is not rebuilt yet")),
                 };
                 FeatureKind::Chamfer {
+                    faces: Vec::new(),
+                    edge_distances: Vec::new(),
                     edges,
                     distance,
                     distance2,

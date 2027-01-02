@@ -330,6 +330,10 @@ impl Modelling for Occt {
         body.chamfer_nearest(&points, distance).map_err(failed)
     }
 
+    fn chamfer_each(&self, _body: &Shape, _edges: &[Vec3], _distances: &[f64]) -> Result<Shape, BackendError> {
+        unsupported("a chamfer with a distance per edge")
+    }
+
     fn chamfer_carrying_face(&self, body: &Shape, edges: &[Vec3], distance: f64) -> Result<Shape, BackendError> {
         // The equal chamfer: where a concave chamfer runs off the flat face it rolls on, OCCT
         // fails, and solidcore runs it and carries that face on.

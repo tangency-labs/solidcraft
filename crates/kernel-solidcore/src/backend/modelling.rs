@@ -81,6 +81,10 @@ impl Modelling for Solidcore {
         crate::blend::chamfer(body, edges, distance)
     }
 
+    fn chamfer_each(&self, body: &Body, edges: &[Vec3], distances: &[f64]) -> Result<Body> {
+        crate::blend::chamfer_each(body, edges, distances)
+    }
+
     fn chamfer_carrying_face(&self, body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
         crate::blend::chamfer_carrying_face(body, edges, distance)
     }

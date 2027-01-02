@@ -120,6 +120,12 @@ pub fn chamfer(body: &Body, edges: &[solidcore_record::Vec3], distance: f64) -> 
     on_one(OpKind::Chamfer, body, |k, f| k.chamfer(f, edges, distance))
 }
 
+/// An equal chamfer of each of `body`'s `edges` at its own distance made by Open CASCADE ([`on_one`]).
+pub fn chamfer_each(body: &Body, edges: &[solidcore_record::Vec3], distances: &[f64]) -> Option<Result<Body>> {
+    use solidcraft_kernel_api::Modelling;
+    on_one(OpKind::Chamfer, body, |k, f| k.chamfer_each(f, edges, distances))
+}
+
 /// `body` hollowed to `thickness`, open at the faces nearest `open`, by Open CASCADE ([`on_one`]).
 pub fn shell(body: &Body, open: &[solidcore_record::Vec3], thickness: f64) -> Option<Result<Body>> {
     use solidcraft_kernel_api::Modelling;
