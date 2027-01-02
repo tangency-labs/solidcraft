@@ -77,35 +77,18 @@ pub(crate) fn step(app: &mut SolveApp, ctx: &egui::Context) -> bool {
     let window = ctx.viewport_id();
     // With another design shown meanwhile it waits for its own.
     let design = app.session.uid;
-    let Some(mut asked) = app.save_typed.take_if(|asked| asked.window == window && asked.design == design) else { return false };
-    match asked.stage {
-        Stage::Typing => {
-            // What is typed right behind the keys is still the box's, and no value is taken while
-            // a file is read or written.
-            let left = !typing(ctx) && !app.file_operation_runs();
-            if left {
-                let (status, serial) = (app.notice_frame.status_revision, crate::operations::serial());
-                asked.stage = Stage::Left { field: ui_kit::leave_typed(ctx), status, serial };
-            }
-            app.save_typed = Some(asked);
-            ctx.request_repaint();
-            return left;
-        }
-        Stage::Left { field, status, serial } => {
-            hand_back(ctx, field);
-            let (refused, expression) = ui_kit::take_typed(ctx);
-            let error = || {
-                let (text, _, error) = app.status.as_ref()?;
-                (*error && app.notice_frame.status_revision != status).then(|| text.clone())
-            };
-            let refused = refused.or_else(error).or_else(|| expression.and_then(|text| unreadable(app, &text)));
-            asked.refused = asked.refused.or(refused);
-            let running = app.deferred.as_ref().map(|job| job.serial);
-            let queued = app.deferred_queue.iter().map(|(_, _, serial)| *serial);
-            asked.changes.extend(running.into_iter().chain(queued).filter(|change| *change > serial));
-            asked.stage = Stage::Computing;
-        }
-        Stage::Computing => {}
+    // A box of the dialog's own window hands its value over there ([`in_dialog_window`]). The rest is
+    // done here, and all of it once the dialog has closed or docked (#34244 review).
+    let moved_out = app.dialog.as_ref().is_some_and(|d| crate::dialog_window::shows(&app.dialog_window, d));
+    let left_there = |asked: &SaveTyped| asked.window == crate::dialog_window::viewport() && (!moved_out || matches!(asked.stage, Stage::Computing));
+    let Some(mut asked) = app.save_typed.take_if(|asked| (asked.window == window || left_there(asked)) && asked.design == design) else {
+        return false;
+    };
+    let form = app.dialog.is_some() || app.tool.is_some();
+    if let Some(left) = hand_over(app, ctx, &mut asked, form) {
+        app.save_typed = Some(asked);
+        ctx.request_repaint();
+        return left;
     }
     if let Some(why) = asked.refused.take() {
         say_not_saved(app, &why);
@@ -122,6 +105,70 @@ pub(crate) fn step(app: &mut SolveApp, ctx: &egui::Context) -> bool {
     false
 }
 
+/// [`key`] and [`step`] for a box of the dialog's own window, before that window draws its card: its
+/// keyboard is known in its pass alone. The save itself is [`step`]'s, with the dialog back in the app.
+/// `free`: nothing else holds the app's input. With no box there the window queues the key with its
+/// others (#34244 review).
+pub(crate) fn in_dialog_window(app: &mut SolveApp, ctx: &egui::Context, free: bool) {
+    let (window, design) = (ctx.viewport_id(), app.session.uid);
+    if window != crate::dialog_window::viewport() {
+        return;
+    }
+    let waits = |asked: &mut SaveTyped| asked.window == window && asked.design == design && !matches!(asked.stage, Stage::Computing);
+    if let Some(mut asked) = app.save_typed.take_if(waits) {
+        hand_over(app, ctx, &mut asked, true);
+        app.save_typed = Some(asked);
+    }
+    if free && ctx.memory(|memory| memory.focused().is_some()) && !egui::Popup::is_any_open(ctx) && !ui_kit::Menu::any_open(ctx) {
+        key(app, ctx);
+    }
+    if app.save_typed.is_some() {
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+}
+
+/// The box of the dialog's own window that gave its value to a save in the frame before: it has the
+/// keyboard again before that window reads its keys, which are still the box's.
+pub(crate) fn box_left(app: &SolveApp) -> Option<egui::Id> {
+    match app.save_typed.as_ref()? {
+        SaveTyped { window, stage: Stage::Left { field, .. }, .. } if *window == crate::dialog_window::viewport() => *field,
+        _ => None,
+    }
+}
+
+/// Take the keyboard from the box, and on a later frame ask what became of its value, in an open
+/// command's `form` or not. Until the box has handed it over: whether this frame took the keyboard.
+fn hand_over(app: &mut SolveApp, ctx: &egui::Context, asked: &mut SaveTyped, form: bool) -> Option<bool> {
+    match asked.stage {
+        Stage::Typing => {
+            // What is typed right behind the keys is still the box's, and no value is taken while
+            // a file is read or written.
+            let left = !typing(ctx) && !app.file_operation_runs();
+            if left {
+                let (status, serial) = (app.notice_frame.status_revision, crate::operations::serial());
+                asked.stage = Stage::Left { field: ui_kit::leave_typed(ctx), status, serial };
+            }
+            return Some(left);
+        }
+        Stage::Left { field, status, serial } => {
+            hand_back(ctx, field);
+            let (refused, expression) = ui_kit::take_typed(ctx);
+            let error = || {
+                let (text, _, error) = app.status.as_ref()?;
+                (*error && app.notice_frame.status_revision != status).then(|| text.clone())
+            };
+            let refused = refused.or_else(error).or_else(|| expression.filter(|_| form).and_then(|text| unreadable(app, &text)));
+            asked.refused = asked.refused.take().or(refused);
+            let running = app.deferred.as_ref().map(|job| job.serial);
+            let queued = app.deferred_queue.iter().map(|(_, _, serial)| *serial);
+            asked.changes.extend(running.into_iter().chain(queued).filter(|change| *change > serial));
+            asked.stage = Stage::Computing;
+        }
+        Stage::Computing => {}
+    }
+    None
+}
+
 fn typing(ctx: &egui::Context) -> bool {
     ctx.input(|input| {
         input.events.iter().any(|event| match event {
@@ -134,7 +181,7 @@ fn typing(ctx: &egui::Context) -> bool {
 
 /// The keyboard goes back to the box the save took it from, its caret where it was, unless the box
 /// closed or something else has the keyboard by now.
-fn hand_back(ctx: &egui::Context, field: Option<egui::Id>) {
+pub(crate) fn hand_back(ctx: &egui::Context, field: Option<egui::Id>) {
     if let Some(field) = field
         && ctx.memory(|memory| memory.focused().is_none())
         && ctx.read_response(field).is_some()
@@ -148,7 +195,7 @@ fn hand_back(ctx: &egui::Context, field: Option<egui::Id>) {
 /// or a ratio (`1:16`) is not one expression: each of its values is read by itself.
 fn unreadable(app: &mut SolveApp, text: &str) -> Option<String> {
     let text = text.trim();
-    if (app.dialog.is_none() && app.tool.is_none()) || text.is_empty() {
+    if text.is_empty() {
         return None;
     }
     let why = no_value(app, text)?;

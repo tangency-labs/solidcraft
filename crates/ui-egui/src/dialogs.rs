@@ -10262,6 +10262,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     let mods = if back { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
                     tab_taken = Some(crate::keymap::key_name(egui::Key::Tab, mods));
                 }
+                // Ctrl+S in a field of the window takes the typed value first, as in the docked card.
+                if own_window {
+                    crate::save_typed::in_dialog_window(app, ctx, !under_modal && !keys_blocked);
+                }
             }
             // An Escape a popup or menu of the card takes closes that alone (#34244 review).
             // The key as the frame began: a list open in a window drawn after the form (Define weld) has

@@ -114,6 +114,7 @@ pub(crate) fn begin_frame(ctx: &egui::Context) {
     if ctx.input(|i| {
         i.raw.events.iter().any(|e| {
             matches!(e, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Key { key: Key::Backspace | Key::Delete, pressed: true, .. })
+                || matches!(e, egui::Event::Ime(egui::ImeEvent::Commit(text)) if !text.is_empty())
         })
     }) {
         return;
@@ -981,6 +982,27 @@ mod tests {
         assert_eq!(e.text, "width");
         assert!(!e.accepted);
         assert!(e.leaked.contains(&Key::Enter));
+    }
+
+    /// (#34244 review) The same for text an input method commits: with the list open on `pi*mm`, `pi mm`
+    /// committed over it and Enter in one batch submit `pi mm`, whose word and caret are those the list was
+    /// drawn for. Fails when the commit does not count as typing: the box read `pi mm_wall`.
+    #[test]
+    fn an_input_methods_commit_and_enter_in_one_batch_do_not_accept_the_old_list() {
+        let mut e = Editor::new("pi*");
+        e.app.run("parameters.add", json!({"name": "mm_wall", "expression": "3 mm"})).unwrap();
+        e.frame(vec![egui::Event::Text("mm".into())]);
+        e.frame(Vec::new());
+        assert!(stored(&e.ctx).is_some_and(|p| p.armed && p.count > 0), "the list is open and would take Enter");
+        let mut state = egui::TextEdit::load_state(&e.ctx, e.id).unwrap();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(5))));
+        state.store(&e.ctx, e.id);
+        e.frame(vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("pi mm".into())),
+            egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+        ]);
+        assert_eq!((e.text.as_str(), e.accepted), ("pi mm", false));
+        assert!(e.leaked.contains(&Key::Enter), "Enter submits what was typed");
     }
 
     #[test]

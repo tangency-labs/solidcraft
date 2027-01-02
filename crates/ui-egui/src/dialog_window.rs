@@ -145,6 +145,8 @@ pub(crate) struct Chords {
     /// The two-key shortcuts that key can complete, and those that one of the window's own commands
     /// ([`COMMANDS`]) has: a key that begins or completes one is the app's.
     pub pairs: Vec<String>,
+    /// The field that gave its value to a save in the frame before ([`crate::save_typed::box_left`]).
+    pub box_left: Option<egui::Id>,
 }
 
 /// The commands a key pressed in the window runs, besides Save and Save As, whose keys are fixed
@@ -348,19 +350,20 @@ pub(crate) fn drop_keys(app: &mut SolveApp) {
 
 /// [`run_keys`] where the dialog the app holds now is the window's (a design view's pass, with its
 /// own design selected): otherwise the keys stay queued for the pass of the design that holds it.
-/// A modal layer open in this window, as in the main window's, keeps them from running, and the
-/// command palette, while it holds the keys, drops them, as it does the main window's (#34244
-/// review), and so does the Shortcuts page while it waits for a key: that key is the one being
-/// bound, and must not run the command it had.
+/// A modal card of this window or of the main one drops them, as the main window's pass drops its
+/// own: an Undo that waits for a change must not run under the card, nor once it closes. So does the
+/// command palette, while it holds the keys (#34244 review), and the Shortcuts page while it waits
+/// for a key: that key is the one being bound, and must not run the command it had.
 pub(crate) fn run_keys_of_held(app: &mut SolveApp, ctx: &egui::Context) {
     if (crate::viewport_status::enabled(app) && app.ui.palette_open) || crate::keymap::capturing(app) {
         clear_keys(&mut app.dialog_window);
         return;
     }
-    if app.dialog_window.keys_out.is_empty()
-        || !app.dialog.as_ref().is_some_and(|d| shows(&app.dialog_window, d))
-        || ctx.memory(|m| m.top_modal_layer().is_some())
-    {
+    if app.dialog_window.keys_out.is_empty() || !app.dialog.as_ref().is_some_and(|d| shows(&app.dialog_window, d)) {
+        return;
+    }
+    if crate::ui_kit::Container::modal_input_blocked_here_or_root(ctx) {
+        clear_keys(&mut app.dialog_window);
         return;
     }
     run_keys(app, ctx);
@@ -732,6 +735,7 @@ pub(crate) fn show<R: Default>(
             select_field(&ctx, id, length);
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+        crate::save_typed::hand_back(&ctx, chords.box_left);
         // The window's fields take completion keys (Ctrl+Space, Enter on a suggestion) from its own
         // input, as the main window's fields do from theirs.
         crate::expression_complete::begin_frame(&ctx);
@@ -1670,6 +1674,59 @@ mod tests {
         assert_eq!(h.app.session.doc.features.len(), 3, "both boxes stay, and the dialog's is made");
     }
 
+    /// (#34244 review) An Undo pressed in the dialog's window waits for a change that is worked out, and a
+    /// modal card opens meanwhile, in the window of the dialog's design or in the main one. The key is dropped,
+    /// as the main window drops its own: the change stays, under the card and once it closes. Fails when the
+    /// key waits for the card too (undone when it closes), and when the main window's card is not seen (undone
+    /// under it).
+    #[test]
+    fn a_modal_card_drops_the_undo_that_waits_for_a_change() {
+        let view = egui::ViewportId::from_hash_of("a window of the dialog's design");
+        egui::Context::set_immediate_viewport_renderer(|ctx, mut viewport| {
+            let id = viewport.ids.this;
+            let raw = egui::RawInput { viewport_id: id, viewports: std::iter::once((id, Default::default())).collect(), ..Default::default() };
+            ctx.run_ui(raw, |ui| (viewport.viewport_ui_cb)(ui)).textures_delta.clear();
+        });
+        for window in [view, egui::ViewportId::ROOT] {
+            let mut h = box_dialog_out();
+            h.app.run("parameters.add", serde_json::json!({"name": "W", "expression": "40 mm"})).expect("a parameter");
+            let made = h.app.run("solid.box", serde_json::json!({"corner": [100, 0, 0], "length": "W", "width": 5, "height": 5}));
+            made.expect("a box as long as the parameter");
+            h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+            h.app.run_heavy("parameters.change", serde_json::json!({"name": "W", "expression": "50 mm"})).expect("it starts");
+            let serial = h.app.deferred.as_ref().expect("worked out beside the window").serial;
+            h.app.dialog_window.keys_out.push(crate::keymap::key_name(egui::Key::Z, egui::Modifiers::COMMAND));
+            let ctx = host();
+            let pass = |app: &mut SolveApp, open: bool| {
+                let card = |ctx: &egui::Context| {
+                    if open && ctx.viewport_id() == window {
+                        let card = crate::ui_kit::Container::new(ctx, crate::ui_kit::Surface::Window);
+                        card.modal(egui::Id::unique("a_card")).show(ctx, |ui| ui.label("Save changes?"));
+                    }
+                };
+                let frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    card(ui.ctx());
+                    ui.ctx().show_viewport_immediate(view, egui::ViewportBuilder::default(), |ui, _| {
+                        card(ui.ctx());
+                        run_keys_of_held(app, ui.ctx());
+                    });
+                });
+                { frame }.textures_delta.clear();
+            };
+            pass(&mut h.app, false);
+            assert_eq!(h.app.dialog_window.keys_out.len(), 1, "the key waits for the change");
+            pass(&mut h.app, true);
+            h.app.finish_heavy(serial);
+            h.app.apply_off_thread = None;
+            for open in [true, true, false, false] {
+                pass(&mut h.app, open);
+                let width = h.app.session.doc.params.iter().find(|p| p.name == "W").map(|p| p.expr.as_str());
+                assert_eq!((width, h.app.deferred.is_none()), (Some("50 mm"), true), "in the main window: {}, open: {open}", window != view);
+            }
+            assert!(h.app.dialog_window.keys_out.is_empty(), "the key is dropped");
+        }
+    }
+
     /// (#34244 review) The Edit menu offers Cut, Copy and Select All for the text of the dialog's window,
     /// which its items are sent to; without the system's focus the main window's own are offered. Fails
     /// when the menu reads the main window alone: with nothing selected in the design both were greyed,
@@ -1893,6 +1950,11 @@ mod tests {
     /// The events of the next frame of the dialog's window, which the app's frames then draw as the runner
     /// does: a viewport of its own that has the system's keyboard, no field of it focused.
     fn window_events() -> std::rc::Rc<std::cell::RefCell<Vec<egui::Event>>> {
+        window_events_in(false)
+    }
+
+    /// [`window_events`], with the keyboard left to the field that has it (`field`).
+    fn window_events_in(field: bool) -> std::rc::Rc<std::cell::RefCell<Vec<egui::Event>>> {
         let next = std::rc::Rc::<std::cell::RefCell<Vec<egui::Event>>>::default();
         let events = std::rc::Rc::clone(&next);
         egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
@@ -1906,8 +1968,8 @@ mod tests {
                 ..Default::default()
             };
             let pass = |ui: &mut egui::Ui| {
-                if let Some(field) = ui.ctx().memory(|m| m.focused()) {
-                    ui.ctx().memory_mut(|m| m.surrender_focus(field));
+                if let Some(focused) = ui.ctx().memory(|m| m.focused()).filter(|_| !field) {
+                    ui.ctx().memory_mut(|m| m.surrender_focus(focused));
                 }
                 (viewport.viewport_ui_cb)(ui);
             };
@@ -2314,6 +2376,68 @@ mod tests {
         }
         assert!(h.app.dialog.as_ref().is_some_and(|d| shows(&h.app.dialog_window, d)), "the dialog is left alone");
         std::fs::remove_dir_all(dir).expect("the folder goes");
+    }
+
+    /// (#34244 review) Ctrl+S and Ctrl+Shift+S with the keyboard in a value field of the dialog's window do what
+    /// they do in the docked card's (#42084): a value that can't be read is said so and nothing is saved, any
+    /// other stays in the open dialog while the design is saved, and the field keeps the keyboard. Fails when the
+    /// window leaves the keys to its field (nothing was saved, and nothing said so), and when the field gets the
+    /// keyboard back only after the window has read its keys (the next one ran Undo).
+    #[test]
+    fn save_in_a_field_of_the_window_takes_the_typed_value_first() {
+        use egui::{Key, Modifiers};
+        let mut h = box_dialog_out();
+        crate::keymap::bind(&mut h.app, "edit.undo", "F8", false).expect("F8 is free");
+        let next = window_events_in(true);
+        let path = h.dir.join("plate.sc");
+        h.app.run("file.save_as", serde_json::json!({"path": path})).expect("saved once");
+        h.frames(2);
+        let at = crate::scenario::rect_of("dialog:widget:ui.length").expect("the Length field").center();
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        // A key is let go in the frame it is pressed in: held, its next press would be a repeat.
+        let send = |h: &mut crate::scenario::Harness, event: egui::Event| {
+            let mut released = event.clone();
+            next.borrow_mut().push(event);
+            if let egui::Event::Key { pressed, .. } = &mut released {
+                *pressed = false;
+                next.borrow_mut().push(released);
+            }
+            h.frames(1);
+        };
+        for event in [egui::Event::PointerMoved(at), button(true), button(false)] {
+            send(&mut h, event);
+        }
+        for (typed, shift, saved) in [("12 +", false, false), ("12 +", true, false), ("12 mm", false, true), ("13 mm", true, true)] {
+            h.app.session.doc_mut().name.push('2');
+            let copy = h.dir.join(format!("{}.sc", h.app.session.doc.name));
+            h.app.status = None;
+            assert!(h.app.session.is_dirty(), "{typed}: changed since");
+            send(&mut h, press(Key::A, Modifiers::COMMAND));
+            send(&mut h, egui::Event::Text(typed.into()));
+            assert!(field_has_keyboard(&h.app), "{typed}: typed in the field");
+            send(&mut h, press(Key::S, Modifiers { shift, ..Modifiers::COMMAND }));
+            h.frames(1);
+            // The field was without the keyboard for that frame alone: the next key runs no command.
+            send(&mut h, press(Key::F8, Modifiers::NONE));
+            h.frames(6);
+            h.settle();
+            assert_eq!(h.app.session.doc.features.len(), 1, "{typed}: Undo's key was pressed in the field");
+            assert_eq!(h.app.session.is_dirty(), !saved, "{typed}, Shift {shift}: {:?}", h.app.status);
+            let refused = h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.starts_with("The design was not saved"));
+            assert_eq!(refused, !saved, "{typed}, Shift {shift}: {:?}", h.app.status);
+            assert!(h.app.dialog.as_ref().is_some_and(|d| shows(&h.app.dialog_window, d)), "the dialog stays in its window");
+            assert!(field_has_keyboard(&h.app) && h.app.save_typed.is_none(), "{typed}: typing goes on in the field");
+            assert_eq!(copy.exists(), saved && shift, "{typed}: Save As asks for a file of its own");
+        }
+        // The value is the dialog's still: OK makes the box with it.
+        h.app.start("ui.dialog_ok");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.app.dialog.is_some() {
+            assert!(std::time::Instant::now() < deadline, "the dialog did not close: {:?}", h.app.status);
+            h.frames(1);
+        }
+        let boxes: Vec<_> = h.app.session.doc.features.iter().map(|f| format!("{:?}", f.kind)).collect();
+        assert!(boxes.len() == 2 && boxes[1].contains("13"), "{boxes:?}");
     }
 
     /// (#34244 review) Save All pressed in the dialog's window saves every open design that has a file, as with the docked
