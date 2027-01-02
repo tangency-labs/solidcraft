@@ -17,54 +17,89 @@ fn paragraph_glyph(p: &egui::Painter, r: egui::Rect, align: usize, ink: egui::Co
     }
 }
 
-/// A table of grouped results that fold, whose rows are clicked ([`Control::PickedResults`]): a click
-/// is written to `picked` as the row's group and place in it, and the `selected` row is drawn so.
-fn picked_results(
-    ui: &mut egui::Ui,
-    id: &str,
-    [first, second]: [&str; 2],
-    groups: Vec<solidcraft_ui_intent::form::ResultGroup>,
-    selected: Option<(usize, usize)>,
-    picked: &mut Option<(usize, usize)>,
-) {
-    use solidcraft_ui_intent::form::ResultSeverity;
+/// A table of grouped results that fold ([`Control::Results`]).
+fn results(ui: &mut egui::Ui, list: solidcraft_ui_intent::form::ResultList<'_>) {
+    use solidcraft_ui_intent::form::{ResultList, ResultSeverity};
+    let ResultList { id, columns: [first, second], widths, groups, mut picked, mut clicked, mut reveal, .. } = list;
     let t = solidcraft_theme::Tokens::get();
-    // A picked row's name is a place on a body; what was found there is the longer text.
-    let columns = [ui_kit::Column::new(first, 1.0).flex(), ui_kit::Column::new(second, 1.7).flex()];
+    let columns = [ui_kit::Column::new(first, widths[0]).flex(), ui_kit::Column::new(second, widths[1]).flex()];
+    // Whether the row picked was drawn: not in a closed group.
+    let mut met = false;
     ui_kit::report_list(ui, id, ui_kit::table_row_height() * 10.0, &columns, "", |ui, table| {
-        for (g, group) in groups.into_iter().enumerate() {
+        for group in groups {
             let fold = ui.make_persistent_id((id, &group.key));
-            let mut open = ui.data(|data| data.get_temp(fold)).unwrap_or(true);
+            let mut open = ui.data(|data| data.get_temp(fold)).unwrap_or(!group.folded);
             table.group(ui, &group.key, &group.label, group.rows.len(), &mut open);
             ui.data_mut(|data| data.insert_temp(fold, open));
             if !open {
                 continue;
             }
-            let ink = match group.severity {
+            let ink = |severity| match severity {
                 ResultSeverity::Normal => t.text,
                 ResultSeverity::Warning => t.warning,
                 ResultSeverity::Error => t.error,
             };
             for (i, row) in group.rows.into_iter().enumerate() {
-                // Two rows may read the same: their place tells them apart.
-                let key = format!("{}:{i}", group.key);
-                // The text cells take the click over the row, so each counts.
-                let mut clicked = false;
-                let response = table.row(ui, &key, selected == Some((g, i)), |cells| {
+                // Two rows of a group can have one label, as two deleted bodies had one name.
+                let place = row.pick.map(|at| format!("{at}:")).unwrap_or_default();
+                let key = format!("{}:{place}{}", group.key, row.label);
+                let selected = row.pick.is_some() && picked.as_deref().is_some_and(|p| *p == row.pick);
+                let value_ink = ink(row.severity.unwrap_or(group.severity));
+                // The text of a cell can be marked, so it takes the click itself.
+                let mut hit = false;
+                let response = table.row_visible(ui, &key, selected, false, |cells| {
                     let label = cells.cell(|ui| ui_kit::text(ui, &row.label, ui_kit::Text::Cell));
-                    let value = cells
-                        .cell(|ui| ui.add(egui::Label::new(egui::RichText::new(&row.value).color(ink)).truncate()).backing_on_hover_text(&row.help));
-                    clicked = label.clicked() || value.clicked();
+                    let value = cells.cell(|ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(&row.value).color(value_ink)).truncate()).backing_on_hover_text(&row.help)
+                    });
+                    hit |= label.clicked() || value.clicked();
                     crate::scenario::publish_rect(&format!("dialog:label:{}", row.label), label.rect);
                     crate::scenario::publish_rect(&format!("dialog:control:{}", row.label), value.rect);
                 });
-                crate::scenario::publish_target(&format!("dialog:row:{key}"), response.rect);
-                if clicked || response.clicked() {
-                    *picked = Some((g, i));
+                crate::scenario::publish_target(&format!("dialog:row:{}", row.label), response.rect);
+                crate::scenario::publish_target(&format!("dialog:row:{}:{i}", group.key), response.rect);
+                hit |= response.clicked();
+                let mut lines = response.rect;
+                if let Some(note) = &row.note {
+                    let line = table.note(ui, &format!("{key}:note"), selected, |cells| {
+                        let text = egui::Label::new(egui::RichText::new(note).color(t.form_dim)).truncate();
+                        hit |= cells.span(|ui| ui.add(text).backing_on_hover_text(note)).clicked();
+                    });
+                    hit |= line.clicked();
+                    lines = lines.union(line.rect);
+                }
+                met |= selected;
+                // Until it is seen, not once: the first pass can be laid out in a card that is
+                // not as high yet. With the line under it, where the list is high enough.
+                if selected && let Some(reveal) = reveal.as_deref_mut().filter(|reveal| **reveal) {
+                    let view = ui.clip_rect();
+                    let seen = if lines.height() <= view.height() {
+                        let view = view.expand(1.0).y_range();
+                        view.contains(lines.top()) && view.contains(lines.bottom())
+                    } else {
+                        view.contains(response.rect.center())
+                    };
+                    if seen {
+                        *reveal = false;
+                    } else {
+                        table.reveal_row(lines);
+                    }
+                }
+                if hit && row.pick.is_some() {
+                    if let Some(picked) = picked.as_deref_mut() {
+                        *picked = row.pick;
+                    }
+                    if let Some(clicked) = clicked.as_deref_mut() {
+                        *clicked = true;
+                    }
                 }
             }
         }
     });
+    // Nothing to scroll to, and not later either, when that group is opened.
+    if let Some(reveal) = reveal.filter(|_| !met) {
+        *reveal = false;
+    }
 }
 
 /// The symbol of a vertical alignment: "Ag" with an accent line where the text's anchor is, at the
@@ -160,84 +195,8 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Control<'_>, scoped: Op
                 }
             });
         }
-        Control::PickedResults { id, answer, columns, groups, selected, clicked } => {
-            ui.push_id(answer, |ui| picked_results(ui, id, columns, groups, selected, clicked));
-        }
-        Control::Results { id, columns: [first, second], groups, mut picked, mut reveal } => {
-            use solidcraft_ui_intent::form::ResultSeverity;
-            let t = solidcraft_theme::Tokens::get();
-            let columns = [ui_kit::Column::new(first, 1.5).flex(), ui_kit::Column::new(second, 1.0).flex()];
-            // Whether the row picked was drawn: not in a closed group.
-            let mut met = false;
-            ui_kit::report_list(ui, id, ui_kit::table_row_height() * 10.0, &columns, "", |ui, table| {
-                for group in groups {
-                    let fold = ui.make_persistent_id((id, &group.key));
-                    let mut open = ui.data(|data| data.get_temp(fold)).unwrap_or(!group.folded);
-                    table.group(ui, &group.key, &group.label, group.rows.len(), &mut open);
-                    ui.data_mut(|data| data.insert_temp(fold, open));
-                    if !open {
-                        continue;
-                    }
-                    let ink = |severity| match severity {
-                        ResultSeverity::Normal => t.text,
-                        ResultSeverity::Warning => t.warning,
-                        ResultSeverity::Error => t.error,
-                    };
-                    for row in group.rows {
-                        // Two rows of a group can have one label, as two deleted bodies had one name.
-                        let place = row.pick.map(|at| format!("{at}:")).unwrap_or_default();
-                        let key = format!("{}:{place}{}", group.key, row.label);
-                        let selected = row.pick.is_some() && picked.as_deref().is_some_and(|p| *p == row.pick);
-                        let value_ink = ink(row.severity.unwrap_or(group.severity));
-                        // The text of a cell can be marked, so it takes the click itself.
-                        let mut clicked = false;
-                        let response = table.row_visible(ui, &key, selected, false, |cells| {
-                            let label = cells.cell(|ui| ui_kit::text(ui, &row.label, ui_kit::Text::Cell));
-                            let value = cells.cell(|ui| {
-                                ui.add(egui::Label::new(egui::RichText::new(&row.value).color(value_ink)).truncate()).backing_on_hover_text(&row.help)
-                            });
-                            clicked |= label.clicked() || value.clicked();
-                            crate::scenario::publish_rect(&format!("dialog:label:{}", row.label), label.rect);
-                            crate::scenario::publish_rect(&format!("dialog:control:{}", row.label), value.rect);
-                        });
-                        crate::scenario::publish_target(&format!("dialog:row:{}", row.label), response.rect);
-                        clicked |= response.clicked();
-                        let mut lines = response.rect;
-                        if let Some(note) = &row.note {
-                            let line = table.note(ui, &format!("{key}:note"), selected, |cells| {
-                                let text = egui::Label::new(egui::RichText::new(note).color(t.form_dim)).truncate();
-                                clicked |= cells.span(|ui| ui.add(text).backing_on_hover_text(note)).clicked();
-                            });
-                            clicked |= line.clicked();
-                            lines = lines.union(line.rect);
-                        }
-                        met |= selected;
-                        // Until it is seen, not once: the first pass can be laid out in a card that is
-                        // not as high yet. With the line under it, where the list is high enough.
-                        if selected && let Some(reveal) = reveal.as_deref_mut().filter(|reveal| **reveal) {
-                            let view = ui.clip_rect();
-                            let seen = if lines.height() <= view.height() {
-                                let view = view.expand(1.0).y_range();
-                                view.contains(lines.top()) && view.contains(lines.bottom())
-                            } else {
-                                view.contains(response.rect.center())
-                            };
-                            if seen {
-                                *reveal = false;
-                            } else {
-                                table.reveal_row(lines);
-                            }
-                        }
-                        if clicked && let (Some(_), Some(picked)) = (row.pick, picked.as_deref_mut()) {
-                            *picked = row.pick;
-                        }
-                    }
-                }
-            });
-            // Nothing to scroll to, and not later either, when that group is opened.
-            if let Some(reveal) = reveal.filter(|_| !met) {
-                *reveal = false;
-            }
+        Control::Results(list) => {
+            ui.push_id(list.answer, |ui| results(ui, list));
         }
         Control::FocusedExpression { id, label, value, select_all } => {
             return ui_kit::row(ui, label, |ui| {
