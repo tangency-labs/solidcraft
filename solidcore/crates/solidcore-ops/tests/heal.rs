@@ -591,7 +591,8 @@ fn a_hair_step_heals_to_one_edge_between_its_two_tops() {
     assert!(report.refused.is_empty(), "{report:?}");
 
     // vertex tolerances below the step: no point lies within half a vertex's tolerance of both
-    // tops, so a squeeze would have to grow one; it is refused, with why, and nothing is kept
+    // tops, so a squeeze would have to grow one; it is refused, with why. The step is real by its
+    // own vertices, so its loose edges come down to what they are proved to be, and it stays
     let low = hair_step_box(
         3e-4,
         Tols {
@@ -601,8 +602,8 @@ fn a_hair_step_heals_to_one_edge_between_its_two_tops() {
         },
     );
     let (body, order) = Body::from_record(&low, true).unwrap();
+    assert_eq!(failed(&body), [7, 7, 11, 11, 11, 11, 34]);
     let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
-    assert!(healed.is_none() && !report.kept, "{report:?}");
     assert!(
         report
             .refused
@@ -610,6 +611,22 @@ fn a_hair_step_heals_to_one_edge_between_its_two_tops() {
             .any(|r| r.contains("off a face around it")),
         "{report:?}"
     );
+    assert_eq!(
+        (
+            report.squeezed_edges,
+            report.re_ended_edges,
+            report.collapsed_faces
+        ),
+        (0, 0, 0)
+    );
+    let healed = healed.unwrap().body;
+    assert!(healed.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(healed.counts().unwrap(), body.counts().unwrap());
+    let (v0, v1) = (body.volume(1e-12).unwrap(), healed.volume(1e-12).unwrap());
+    assert!((v1 - v0).abs() <= 1e-9, "{v0} {v1}");
+    let (before, _) = body.to_record().unwrap();
+    let (after, _) = healed.to_record().unwrap();
+    no_tolerance_grew(&before, &after, 0.0);
 }
 
 /// The hair step on a body whose stated tolerance covers a real gap elsewhere (a corner a
@@ -5790,6 +5807,84 @@ fn oversized_tolerances_on_stepped_body_tighten_for_partial_and_loop() {
     no_tolerance_grew(&rec_before, &rec_after, 0.03);
     assert!(rec_after.tolerance < rec_before.tolerance);
     assert!((healed.volume(1e-6).unwrap() - v0).abs() < 1e-6);
+}
+
+/// A 40 x 20 x 5 block with a slot `width` wide cut 4 deep into its `x = 0` face over `z`, whose
+/// edges and corners alone are given the tolerance `loose`; the body's own stays `1e-5`.
+fn block_with_a_loose_slot(width: f64, z: [f64; 2], loose: f64) -> Record {
+    let tols = Tols {
+        body: 1.0e-5,
+        edge: 1.0e-5,
+        vertex: 1.0e-5,
+    };
+    let block = |lo: [f64; 3], hi: [f64; 3]| {
+        let corners = [
+            [lo[0], lo[1], lo[2]],
+            [hi[0], lo[1], lo[2]],
+            [hi[0], hi[1], lo[2]],
+            [lo[0], hi[1], lo[2]],
+            [lo[0], lo[1], hi[2]],
+            [hi[0], lo[1], hi[2]],
+            [hi[0], hi[1], hi[2]],
+            [lo[0], hi[1], hi[2]],
+        ];
+        let sides: [&[usize]; 6] = [
+            &[0, 3, 2, 1],
+            &[4, 5, 6, 7],
+            &[0, 1, 5, 4],
+            &[1, 2, 6, 5],
+            &[2, 3, 7, 6],
+            &[3, 0, 4, 7],
+        ];
+        Body::from_record(&polyhedron(&corners, &sides, tols), true)
+            .unwrap()
+            .0
+    };
+    let plate = block([0.0, 0.0, 0.0], [40.0, 20.0, 5.0]);
+    let slot = block([-1.0, 10.0, z[0]], [4.0, 10.0 + width, z[1]]);
+    let cut = solidcore_ops::boolean::boolean(plate, slot, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let (mut rec, _) = cut.to_record().unwrap();
+    let at_slot: Vec<bool> = rec
+        .vertices
+        .iter()
+        .map(|v| v.point[0] < 5.0 && (v.point[1] - 10.0).abs() < 0.1)
+        .collect();
+    for e in &mut rec.edges {
+        if e.vertices.iter().all(|&v| at_slot[v as usize]) {
+            e.tolerance = loose;
+        }
+    }
+    for (v, _) in rec.vertices.iter_mut().zip(&at_slot).filter(|(_, at)| **at) {
+        v.tolerance = loose;
+    }
+    rec
+}
+
+/// Edges looser than the slot they bound read as coincident (`SmFace` #34) and their trims as
+/// having no length (`SmEdgeuse` #11), though the body's own tolerance is fine: lowering them to
+/// their proved widths clears both, and no point, curve or volume changes.
+#[test]
+fn a_few_edges_looser_than_the_slot_they_bound_tighten() {
+    for (width, z) in [(1.0e-3, [1.0, 4.0]), (1.0e-3, [-1.0, 6.0])] {
+        let rec = block_with_a_loose_slot(width, z, 2.0e-3);
+        let (body, order) = Body::from_record(&rec, true).unwrap();
+        let before = body.check(CheckLevel::All).unwrap().failed_tests();
+        assert!(before.contains(&34) && before.contains(&11), "{before:?}");
+        let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+        assert!(report.kept, "{report:?}");
+        assert_eq!(report.after.as_ref().map(|a| a.failures), Some(0));
+        let healed = healed.unwrap().body;
+        healed.check_solid().unwrap();
+        let (after, _) = healed.to_record().unwrap();
+        no_tolerance_grew(&rec, &after, 0.0);
+        assert_eq!(after.tolerance, rec.tolerance);
+        assert_eq!(after.faces.len(), rec.faces.len());
+        let deep = z[1].min(5.0) - z[0].max(0.0);
+        let volume = 4000.0 - 4.0 * width * deep;
+        assert!((healed.volume(1e-6).unwrap() - volume).abs() < 1e-6);
+    }
 }
 
 #[test]

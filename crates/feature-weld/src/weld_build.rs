@@ -220,7 +220,8 @@ use crate::weld_edge::{
     EDGE_MELT, EdgeAsked, EdgeCorner, EdgeCorners, EdgeEnd, EdgeFace, EdgeNotice, EdgeRefusal, EdgeSide, edge_weld_found_as, proposed_height,
 };
 use crate::weld_fillet::{
-    FilletFace, FilletNotice, FilletPick, FilletSize, FilletWeld, OutsideCorner, OutsideCorners, Row as LengthRow, RowSection, fillet_weld, openings,
+    ANGLE_UNDER_EDITIONS, FilletFace, FilletNotice, FilletPick, FilletSize, FilletWeld, OutsideCorner, OutsideCorners, Row as LengthRow, RowSection,
+    fillet_weld, openings,
 };
 
 /// A fillet's corner as saved (`corners`): mitred, else wrapped (rounded is wrapped on a fillet,
@@ -1157,12 +1158,18 @@ impl std::fmt::Display for WeldNotice {
                     };
                     write!(f, "joint {joint}: {whose} meets the part at {degrees:.1}° at its toe, under the {least:.0}° {source} asks for")
                 }
-                FilletNotice::AngleOutsideStandard { joint, degrees, band, source, .. } => write!(
-                    f,
-                    "the faces of joint {joint} meet at {degrees:.1}°, outside the {:.0} to {:.0}° {source} gives for a fillet weld: \
-                     the bead builds on the real faces all the same",
-                    band[0], band[1]
-                ),
+                FilletNotice::AngleOutsideStandard { joint, degrees, band, source, .. } => {
+                    write!(
+                        f,
+                        "the faces of joint {joint} meet at {degrees:.1}°, outside the {:.0} to {:.0}° {source} gives for a fillet weld: \
+                         the bead builds on the real faces all the same",
+                        band[0], band[1]
+                    )?;
+                    if *degrees < band[0] {
+                        write!(f, ". {ANGLE_UNDER_EDITIONS}")?;
+                    }
+                    Ok(())
+                }
                 FilletNotice::AngleOutsidePreparation { joint, degrees, band, source, .. } => write!(
                     f,
                     "the faces of joint {joint} meet at {degrees:.1}°, outside the {:.0} to {:.0}° {source} recommends for a T welded \

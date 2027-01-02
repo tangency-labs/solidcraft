@@ -204,10 +204,12 @@ type M4 = [[f64; 4]; 4];
 const MEASURE_REACH_MM: f64 = 1.7321e6;
 
 /// Why `body` cannot be measured for its size, `None` when it can (or is plainly small enough).
-/// Only a body with a long enough box diagonal is measured here, so the usual import pays
-/// nothing. A part this large is nearly always a file whose length unit is larger than its part
-/// (miles or kilometres for a part drawn in millimetres): the measure, the check on its volume
-/// and every operation that reads it would fail with an error that names no cause.
+/// This asks the exact box of every part. The worker that read the part has measured it
+/// ([`parallel::prepare`]) and the body keeps it, so here it costs nothing; only a body with a long
+/// enough box diagonal has its mass integrated too. A part this large is nearly always a file whose
+/// length unit is larger than its part (miles or kilometres for a part drawn in millimetres): the
+/// measure, the check on its volume and every operation that reads it would fail with an error that
+/// names no cause.
 fn too_large_to_measure(body: &Body) -> Option<String> {
     let bounds = body.exact_bounds().ok()?;
     if bounds.diagonal().is_nan() || bounds.diagonal() <= MEASURE_REACH_MM {

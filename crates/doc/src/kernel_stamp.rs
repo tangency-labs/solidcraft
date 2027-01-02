@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use solidcraft_kernel::held_kernel::{WorkKernel, for_designs, held_to, on_the_programs, work};
 
-use crate::eval::{Model, ModelBody};
+use crate::eval::{BodyList, BodySlice, Model, ModelBody};
 use crate::{Feature, FeatureKind};
 
 /// The kernel an open design runs on, whatever the program is set to: its features, its commands
@@ -243,10 +243,10 @@ impl KernelKey {
 /// The bodies of a design that runs on one kernel which another kernel holds, as they are before a
 /// feature: what [`BodiesBefore::none_changed_hands`] compares the feature's bodies with. The
 /// design's own kernel's are left out, so an ordinary design copies and compares none.
-pub(crate) struct BodiesBefore(Option<(WorkKernel, Vec<ModelBody>)>);
+pub(crate) struct BodiesBefore(Option<(WorkKernel, BodyList)>);
 
 impl BodiesBefore {
-    pub(crate) fn of(bodies: &[ModelBody]) -> BodiesBefore {
+    pub(crate) fn of(bodies: &BodySlice) -> BodiesBefore {
         BodiesBefore(held_to().map(|kernel| {
             let others = bodies.iter().filter(|b| holder(b).is_some_and(|by| by != kernel.name())).cloned().collect();
             (kernel, others)
@@ -264,9 +264,9 @@ impl BodiesBefore {
     ///
     /// # Errors
     /// [`solidcraft_kernel::KernelError::Refused`], naming the body and whose it is.
-    pub(crate) fn none_changed_hands(&self, f: &Feature, after: &[ModelBody]) -> crate::Result<()> {
+    pub(crate) fn none_changed_hands(&self, f: &Feature, after: &BodySlice) -> crate::Result<()> {
         let Some((kernel, before)) = &self.0 else { return Ok(()) };
-        let has = |all: &[ModelBody], b: &ModelBody| all.iter().any(|other| other.body.same_shape(&b.body));
+        let has = |all: &BodySlice, b: &ModelBody| all.iter().any(|other| other.body.same_shape(&b.body));
         let inputs = f.kind.input_bodies();
         for made in after {
             let Some(by) = holder(made).filter(|by| *by != kernel.name()) else { continue };
@@ -570,18 +570,19 @@ mod tests {
         let probe = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
         let (one, two) = (bodies(&doc), bodies(&twice));
         let probes = bodies(&Document { runs_on: RunsOn::only(probe.clone()), ..doc.clone() });
-        let mut changed = vec![two[1].clone()];
+        let none = BodyList::new();
+        let mut changed = BodyList::from(vec![two[1].clone()]);
         changed[0].name.clone_from(&one[0].name);
         let f = &doc.features[0];
         probe.run(|| {
             assert!(BodiesBefore::of(&one).none_changed_hands(f, &changed).is_ok(), "worked on where it is held");
-            assert!(BodiesBefore::of(&[]).none_changed_hands(f, &probes).is_ok());
-            let refused = BodiesBefore::of(&[]).none_changed_hands(f, &one).unwrap_err().to_string();
+            assert!(BodiesBefore::of(&none).none_changed_hands(f, &probes).is_ok());
+            let refused = BodiesBefore::of(&none).none_changed_hands(f, &one).unwrap_err().to_string();
             assert!(refused.contains(&one[0].name) && refused.contains("solidcore's"), "{refused}");
             assert!(BodiesBefore::of(&probes).none_changed_hands(f, &changed).is_err(), "the probe's body, changed by solidcore");
         });
-        assert!(WorkKernel::solidcore().run(|| BodiesBefore::of(&[]).none_changed_hands(f, &probes)).is_err());
-        assert!(BodiesBefore::of(&[]).none_changed_hands(f, &probes).is_ok(), "no kernel of its own: the program's route decides");
+        assert!(WorkKernel::solidcore().run(|| BodiesBefore::of(&none).none_changed_hands(f, &probes)).is_err());
+        assert!(BodiesBefore::of(&none).none_changed_hands(f, &probes).is_ok(), "no kernel of its own: the program's route decides");
     }
 
     /// Whether two bodies meet decides what a Join or a pattern of faces makes: in a design that

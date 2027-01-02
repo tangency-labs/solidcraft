@@ -577,6 +577,16 @@ fn with_history(body: Body, same_order: bool, h: History, counts: &[(usize, usiz
     if same_order { body.with_history_counts(h, counts) } else { Ok(body.without_history()) }
 }
 
+/// `bodies` as one body, nothing sewn: each one's faces on its own edges, and for each face its
+/// place in the bodies' faces in a row. It has no history.
+pub(crate) fn unsewn(bodies: &[&Body]) -> Result<(Body, Vec<usize>)> {
+    let records: Vec<&Brep> = bodies.iter().map(|b| b.record()).collect();
+    let unchecked: Vec<Vec<usize>> = bodies.iter().map(|b| b.unchecked_faces()).collect();
+    let (parts, offsets) = Parts::joined(&records)?;
+    let c = parts.with_unchecked(&offsets, &unchecked).canonical()?;
+    Ok((c.body()?.without_history(), c.faces))
+}
+
 /// A surface body of the record `r` (faces another builder made) with no history.
 pub(crate) fn surface_body(r: &Brep) -> Result<Body> {
     record_body(r).map(|(body, _)| body.without_history())
@@ -2044,7 +2054,8 @@ pub(crate) fn faces_taken_away(body: &Body, faces: &[usize]) -> Result<Body> {
     if left.is_empty() {
         return Err(invalid("that would delete every face of the body: to remove the body, select the body itself (not its faces) and delete it"));
     }
-    taken(body, r, &left)
+    // The faces left are the body's own: those read from a file still name the file's face.
+    Ok(crate::ops::carry_imported_sources(taken(body, r, &left)?, &[body], |_| true))
 }
 
 /// `h`, a history over one record whose faces and edges came from the parts `c` numbers, carried

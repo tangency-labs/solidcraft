@@ -1,1 +1,0 @@
-| `crates/engine/src/tests/fixtures/box-side-at-a-chamfered-bore-0.73.0.sc` | SolidCraft | made for the test, not from anyone's model: a generated tube and box (#38419), saved with SolidCraft 0.73.0 | MIT OR Apache-2.0 |
