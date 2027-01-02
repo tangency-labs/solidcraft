@@ -17,7 +17,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ControlSpline3dParams>(), &["points", "sketch"]);
     assert_keys(input_schema_for::<Arc3dParams>(), &["end", "id", "sketch", "start", "through"]);
     assert_keys(input_schema_for::<Point3dParams>(), &["point", "sketch"]);
-    assert_keys(input_schema_for::<Move3dParams>(), &["by", "index", "point", "sketch", "to", "wire"]);
+    assert_keys(input_schema_for::<Move3dParams>(), &["by", "index", "nearest", "point", "sketch", "to", "wire"]);
 }
 
 #[test]
@@ -83,6 +83,8 @@ fn strict_keeps_todays_errors() {
         ("sketch.move3d", json!({"wire": "w1", "by": null})),
         ("sketch.move3d", json!({"wire": "w1", "to": [0, 0, 0], "by": [1]})),
         ("sketch.move3d", json!({"wire": "w1", "to": [0, 0, 0], "sketch": true})),
+        ("sketch.move3d", json!({"wire": "w1", "to": [0, 0, 0], "nearest": 1})),
+        ("sketch.move3d", json!({"wire": "w1", "to": [0, 0, 0], "nearest": null})),
     ]);
 }
 
@@ -132,6 +134,7 @@ fn the_types_read_each_key_as_the_handlers_do() {
         ("sketch.move3d", json!({"wire": wire, "index": 0, "to": [1, 2, 3], "by": [1, 0, 0]})),
         ("sketch.move3d", json!({"wire": wire, "by": {"x": 1, "y": 0, "z": 0}, "sketch": null})),
         ("sketch.move3d", json!({"wire": wire, "by": [1, 0, 0], "to": null})),
+        ("sketch.move3d", json!({"wire": wire, "to": [1, 2, 3], "nearest": true})),
         ("sketch.move3d", json!({"wire": wire})),
         ("sketch.move3d", json!({"wire": "no such wire", "to": [1, 2, 3]})),
         ("sketch.move3d", json!({"wire": wire, "index": 7, "to": [1, 2, 3]})),

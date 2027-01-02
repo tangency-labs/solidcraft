@@ -1225,13 +1225,54 @@ pub fn dragging() -> bool {
     DRAG.with(|d| d.borrow().is_some())
 }
 
+/// Most moves one pointer position makes of a held point.
+const DRAG_STEPS: usize = 4;
+
+/// The point goes under the pointer, or where its 3D constraints cannot hold it there, as near as
+/// they allow: one held on a line slides along it (#45716). Sliding changes its depth, and with it
+/// the plane the pointer is read in, so a held point is moved again until it stays. On a plane its
+/// second move is straight along the view, on a line every move is along the line: from the third
+/// on the pointer is read along the way it last slid, which ends right under it.
 pub fn drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
     let Some(Drag { axis, normal, start, grab }) = DRAG.with(|d| d.borrow().clone()) else { return };
-    let Some((w, i, p)) = selected(app) else { return };
-    let Some(to) = target(proj, pos, axis, normal, p).map(|t| t + grab) else { return };
-    if app.session.execute("sketch.move3d", &json!({"wire": w, "index": i, "to": [to.x, to.y, to.z]})).is_ok() {
+    let Some((w, i, mut p)) = selected(app) else { return };
+    // Where the pointer puts the point from `p`. What was grabbed beside it stays beside it.
+    let aim = |p: Vec3| target(proj, pos, axis, normal, p - grab).map(|t| t + grab);
+    // The same along the way it slid: none when it hardly moved, or slid so nearly along the pointer's
+    // ray that the pointer says nothing of how far.
+    let (eye, ray) = proj.ray(pos);
+    let ahead_of = |p: Vec3, way: Vec3| cad_geom::vec_geom::axis_line_nearest_ray(p - grab, way, eye, ray, AXIS_END_ON, AXIS_SPAN).map(|t| t + grab);
+    let mut way = None;
+    for step in 0..DRAG_STEPS {
+        let Some(under) = aim(p) else { return };
+        let ahead = way.filter(|_| step >= 2 && axis.is_none()).and_then(|way| ahead_of(p, way));
+        if !move_to(app, &w, i, ahead.unwrap_or(under), &start) {
+            return;
+        }
+        let Some((_, _, now)) = selected(app) else { return };
+        let Some(left) = aim(now).map(|t| t.dist(now)) else { return };
+        let off = under.dist(p);
+        if ahead.is_some() && left > off + 1e-9 {
+            // On a curve the way it slid leads off it: back to where it was nearer the pointer.
+            move_to(app, &w, i, p, &start);
+            return;
+        }
+        // Under the pointer, or as near as it gets.
+        if left < 1e-6 || now.dist(p) < 1e-3 * off {
+            return;
+        }
+        way = Some(now - p);
+        p = now;
+    }
+}
+
+/// One move of a drag, part of its one undo step (false: refused).
+fn move_to(app: &mut SolveApp, wire: &str, index: usize, to: Vec3, start: &crate::undo_merge::GestureStart) -> bool {
+    let moved = app.session.execute("sketch.move3d", &json!({"wire": wire, "index": index, "to": [to.x, to.y, to.z], "nearest": true})).is_ok();
+    if moved {
         start.fold(&mut app.session.undo);
     }
+    moved
 }
 
 pub fn drag_end() {

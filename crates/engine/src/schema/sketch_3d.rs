@@ -282,6 +282,12 @@ pub struct Move3dParams {
     #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MoveTarget")]
     pub by: Option<MoveTarget>,
+    /// With `wire`: where the 3D constraints cannot hold the point at the place given, move it as
+    /// near to it as they allow, such as along the line it is held on. Default: false, the move
+    /// is refused there.
+    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub nearest: Option<bool>,
     /// The sketch the curve is in: its feature id or its name. Default: the one being edited.
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
