@@ -177,8 +177,8 @@ mod wall_carried_down;
 pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
 pub use bore_cone::chamfer_size_estimate;
 pub use carry_on::{
-    blend_over_holes, carry_on, carry_on_loop, fill_past_rim, roll_on_end, Carried, CarryOnBool,
-    CarryOnOps, Lids, OverHoles, PastTurn, StepCause, StepFailure,
+    between_outlines, blend_over_holes, carry_on, carry_on_loop, fill_past_rim, roll_on_end,
+    Carried, CarryOnBool, CarryOnOps, Lids, OverHoles, PastTurn, StepCause, StepFailure,
 };
 pub use flared_mouths::{chamfer_reaches, flares_run_on, may_have_cones};
 pub use past_voids::with_voids_kept;
@@ -15042,6 +15042,9 @@ pub struct CarriedFace {
     /// How far from the edge's line a round of the radius asked touches the face's plane, and how far
     /// from it the round is as good as level with that plane.
     pub contact: [f64; 2],
+    /// How high over the face the blend stands at most, for a round of the radius asked.
+    /// [`carry_on()`] puts what the blend it made shows here.
+    pub high: f64,
     /// Which way along `across` from the edge's line the other face's material stands, in the
     /// face's plane: `1.0` or `-1.0`.
     pub other_side: f64,
@@ -15358,6 +15361,7 @@ fn carried_face_indices(
             depth: c.depth,
             reach: c.reach,
             contact: c.contact,
+            high: c.high,
             other_side: c.other_side,
             other: c.other,
             other_turns: c.other_turns,
@@ -15391,7 +15395,10 @@ pub struct Raised {
     pub open_aside: Vec<(solidcore_record::Plane, solidcore_record::Region2)>,
     /// The outlines on the face of what covers some of those: the blend is not open over them.
     pub aside_feet: Vec<solidcore_record::Region2>,
-    /// Whether a hole in the face is in neither: a blend that covers it can't be opened over it.
+    /// The holes in the face whose walls lean, each as its outlines on two planes along the face's
+    /// normal: a blend that covers one is open between them. Their edges are among `rims`.
+    pub leaning: Vec<[(solidcore_record::Plane, solidcore_record::Region2); 2]>,
+    /// Whether a hole in the face is in none of these: a blend that covers it can't be opened over it.
     pub unopened: bool,
     /// The lids of the holes that something standing beside them covers in part.
     pub covered: Vec<solidcore_record::Region2>,
@@ -15434,6 +15441,7 @@ fn kernel_carried_face(
         depth: c.depth,
         reach: c.reach,
         contact: c.contact,
+        high: c.high,
         other_side: c.other_side,
         other: None,
         other_turns: None,
@@ -15562,6 +15570,21 @@ pub fn raised_ordered(
                     .aside_feet
                     .iter()
                     .map(solidcore_convert::record_region2)
+                    .collect(),
+                leaning: raised
+                    .leaning
+                    .iter()
+                    .map(|ends| {
+                        ends.each_ref().map(|(origin, region)| {
+                            let r = |a: Vec3| solidcore_record::Vec3::new(a.x, a.y, a.z);
+                            let plane = solidcore_record::Plane {
+                                origin: r(*origin),
+                                x: r(carried.along),
+                                y: r(carried.across),
+                            };
+                            (plane, solidcore_convert::record_region2(region))
+                        })
+                    })
                     .collect(),
                 unopened: raised.unopened,
                 covered: raised

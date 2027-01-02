@@ -191,6 +191,7 @@ pub mod wall_scan;
 mod wall_scan_tests;
 
 pub use blend::band_room;
+pub use blend::between_outlines;
 pub use blend::blend;
 pub use blend::blend_ordered;
 pub use blend::blend_ordered_with_turns;

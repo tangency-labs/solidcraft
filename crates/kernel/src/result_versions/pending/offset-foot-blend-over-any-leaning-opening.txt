@@ -1,0 +1,1 @@
+offset: a Fillet or Chamfer at a step's foot over an L-shaped, round-cornered, shallow or wholly covered opening with leaning walls ends on those walls, not straight over the mouth (#44952)
