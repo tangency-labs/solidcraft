@@ -35,13 +35,15 @@ pub(super) fn shell_offset(
         open,
         recharted_shell_triangles,
         loop_gaps,
+        &[],
     )?;
     adopt(cavity, caller)
 }
 
 /// The cavity of `source` (`open` kept) under private notifications: it carries the
 /// source's attributes and names its geometry by its own private identities, and is not
-/// yet registered with any caller ([`adopt`]).
+/// yet registered with any caller ([`adopt`]). The caller takes the pieces of the holes past
+/// the sides beside the walls `cut_after` out of it (`past_side`).
 ///
 /// # Errors
 ///
@@ -53,6 +55,7 @@ pub(super) fn private_cavity(
     open: &[FaceId],
     recharted_shell_triangles: bool,
     loop_gaps: LoopGaps,
+    cut_after: &[FaceId],
 ) -> Result<Brep> {
     let source_owners: BTreeMap<_, _> = attributes::live_entities(source)
         .into_iter()
@@ -94,6 +97,7 @@ pub(super) fn private_cavity(
         let mut executive = configured_shell_executive(source, options, open);
         executive.recharted_shell_triangles = recharted_shell_triangles;
         executive.loop_gaps = loop_gaps;
+        executive.cut_after = cut_after.to_vec();
         executive.use_creator_tangency_tol(kernel);
         executive.do_solid_offset(
             kernel,

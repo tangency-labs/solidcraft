@@ -1,0 +1,1 @@
+offset: a shell keeps the whole wall beside a hole that comes back out past the side next to the one it runs into, where both go right through; it was refused, and before that the wall came out too thin (#37123)

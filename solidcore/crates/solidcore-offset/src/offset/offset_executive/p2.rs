@@ -3530,7 +3530,7 @@ impl OffsetExecutive {
                     lost = lost
                         || look
                             && super::cavity::solid_where_hollow(
-                                kernel, original, open, wall, fit, &result, tried,
+                                kernel, original, open, wall, fit, &result, tried, false,
                             )?
                             .is_some();
                 }
@@ -4967,6 +4967,7 @@ impl OffsetExecutive {
                 self.tangency_tol_degrees(),
                 &unmoved,
                 self.merge_results(),
+                &self.cut_after,
             )? {
                 self.collapsed_faces.push(id);
                 match eliminated {
@@ -7536,6 +7537,39 @@ fn run_shell_offset_closing(
         // Edges of the cavity may close on an opening's rim only; a closed shell has none,
         // so its cavity is built as that of a body drawn with planes.
         let rim_triangles = triangles && !open.is_empty();
+        // (not upstream, solidcraft#37123) a hole whose inset comes back out past the side next
+        // to the one it runs into. Trims made for the rim are for the ordinary cavity below
+        let parallel = crate::math::det::sin(
+            crate::offset::offset_geometry_creation::OffsetGeometryCreation::default_tangency_tol_radians(),
+        );
+        let past = if trims.is_none() {
+            super::past_side::pieces(kernel, &source, &open, t, parallel)?
+        } else {
+            Vec::new()
+        };
+        if !past.is_empty() {
+            if let Some(cavity) = super::past_side::cavity(
+                kernel,
+                &source,
+                options,
+                &open,
+                rim_triangles,
+                gaps,
+                past,
+                t,
+            )? {
+                // its own checks look only at the holes it was made for; what cannot be
+                // measured is not taken
+                match crate::offset::wall_room::wall_kept(kernel, &source, &cavity, &open, t) {
+                    Ok(true) => {
+                        let cavity = super::isolated::adopt(cavity, notifications)?;
+                        return Ok((cavity, corners));
+                    }
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Ok(false) | Err(_) => {}
+                }
+            }
+        }
         // (a second run is made apart from the caller's stores, which the first one wrote to)
         let again = gaps != LoopGaps::default();
         // (not upstream, solidcraft#41917) a hole that parts the opening's plane, whose wall
@@ -7582,7 +7616,7 @@ fn run_shell_offset_closing(
         return Ok((shell, corners));
     };
     let cavity =
-        super::isolated::private_cavity(kernel, &mut source, options, &open, triangles, gaps)?;
+        super::isolated::private_cavity(kernel, &mut source, options, &open, triangles, gaps, &[])?;
     let cavity = match trims {
         Some(trims) => trims.apply(kernel, cavity)?,
         None => cavity,
