@@ -548,10 +548,11 @@ impl Document {
         self.appearances.components.retain(|id, _| !ids.contains(id));
     }
 
-    /// Removing a placement also removes its suppression column, that column's cells and the
-    /// suppression the active row applied to it.
+    /// Removing a placement also removes its suppression column, that column's cells and what the
+    /// active row applied to it: its suppression, or its rest as a copy past a pattern's count.
     pub fn remove_configuration_occurrences(&mut self, ids: &std::collections::BTreeSet<u64>) {
         self.configs.suppressed_occurrences.retain(|id| !ids.contains(id));
+        self.configs.resting_copies.retain(|id| !ids.contains(id));
         let keep: Vec<bool> = self.configs.columns.iter().map(|c| !matches!(c, Column::SuppressOccurrence(id) if ids.contains(id))).collect();
         self.retain_configuration_columns(&keep);
     }

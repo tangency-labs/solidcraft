@@ -7316,11 +7316,13 @@ fn add_copy_of_features(
     reply
 }
 
+/// The copies the pattern in `reply` places: not those at rest past its count.
 fn pattern_occurrences_of(s: &Session, reply: &Value) -> Vec<u64> {
+    let resting = &s.doc.configs.resting_copies;
     s.doc
         .feature(reply["feature"].as_u64().unwrap_or(0))
         .and_then(|f| match &f.kind {
-            FeatureKind::Pattern { occurrences, .. } => Some(occurrences.clone()),
+            FeatureKind::Pattern { occurrences, .. } => Some(occurrences.iter().copied().filter(|id| !resting.contains(id)).collect()),
             _ => None,
         })
         .unwrap_or_default()

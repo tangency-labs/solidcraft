@@ -3062,6 +3062,193 @@ fn inactive_component_patterns_keep_their_occurrences_and_joints() {
     shown(&mut s, false);
 }
 
+/// A Peg patterned `Count` = 3 times, 30 mm apart along X, a Cap on a slider on the last one
+/// ("Cap on last peg"), and a configuration table with the column Count: Default (3) and Short (2).
+/// Returns the pattern, the copies at 30 and 60 mm, and the joint.
+fn pegs_with_a_short_row() -> (Session, u64, [u64; 2], u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "Count", "expression": "3", "unit": ""}));
+    run(&mut s, "component.create", json!({"name": "Peg"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 10, "body_name": "Peg"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Cap", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 50, 0], "radius": 5, "height": 4, "body_name": "Cap"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let pattern = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"components": ["Peg"], "dir1": [1, 0, 0], "count1": "Count", "spacing1": 30, "name": "Pegs"}),
+    );
+    let (feature, copies) = (pattern["feature"].as_u64().expect("pattern"), pattern_copies(&s.doc, pattern["feature"].as_u64().unwrap_or(0)));
+    let joint = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "slider", "a": {"occurrence": "Peg:3", "face": [60, 0, 10]}, "b": {"occurrence": "Cap", "face": [0, 50, 0]},
+               "name": "Cap on last peg"}),
+    );
+    run(&mut s, "config.configure", json!({"params": ["Count"]}));
+    run(&mut s, "config.row", json!({"name": "Short", "values": {"param:Count": "2"}}));
+    (s, feature, [copies[0], copies[1]], joint["joint"].as_u64().expect("joint"))
+}
+
+/// The placed copies of a pattern, each with where it stands along X.
+fn placed_copies(s: &Session, pattern: u64) -> Vec<(u64, f64)> {
+    let copies = pattern_copies(&s.doc, pattern);
+    s.doc.active_occurrences().filter(|o| copies.contains(&o.id)).map(|o| (o.id, o.transform[3][0])).collect()
+}
+
+fn joint_ids(s: &Session) -> Vec<u64> {
+    s.doc.assembly.joints.iter().map(|j| j.id).collect()
+}
+
+/// #46573: a row with fewer copies leaves the last one out, and the row with all of them has it back as
+/// it was: its id, name and bill of materials type, the joint on it with its motion key, its place
+/// in a contact set, its exploded move and the mirror image that follows it. Also when the design is
+/// saved and opened in between, and by undo. Before, the switch deleted all of that, with no message.
+#[test]
+fn a_row_with_fewer_pattern_copies_keeps_what_refers_to_the_others() {
+    let (mut s, pattern, [near_peg, last], joint) = pegs_with_a_short_row();
+    run(&mut s, "occurrence.rename", json!({"occurrence": last, "name": "End peg"}));
+    run(&mut s, "occurrence.bom_type", json!({"occurrence": last, "bom_type": "purchased"}));
+    let cap = s.doc.occurrences.iter().find(|o| o.name == "Cap:1").expect("cap").id;
+    run(&mut s, "contact.create", json!({"name": "Touching", "occurrences": [last, cap]}));
+    run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": last, "translate": [0, 0, 40]}]}));
+    run(&mut s, "motion.study", json!({"name": "Lift", "steps": 10, "keys": [{"joint": "Cap on last peg", "points": [[0, 0], [10, 5]]}]}));
+    run(&mut s, "component.mirror", json!({"components": [last.to_string()], "plane": "YZ"}));
+    assert_eq!(s.doc.mirror_occurrence_sources().values().copied().collect::<Vec<_>>(), [last]);
+    let refers = |s: &Session| {
+        let a = &s.doc.assembly;
+        (joint_ids(s), a.contact_sets.clone(), a.exploded.clone(), a.studies.clone(), a.mirrors.clone())
+    };
+    let all = refers(&s);
+    let peg = s.doc.occurrences.iter().find(|o| o.id == last).cloned();
+    assert_eq!(placed_copies(&s, pattern), [(near_peg, 30.0), (last, 60.0)]);
+
+    let activate = |s: &mut Session, row: &str| {
+        let reply = run(s, "config.activate", json!({"row": row}));
+        assert!(reply["errors"].as_array().is_none_or(Vec::is_empty), "{row}: {}", reply["errors"]);
+        assert_eq!(run(s, "joint.solve", json!({}))["errors"], json!([]), "{row}");
+    };
+    activate(&mut s, "Short");
+    assert_eq!(placed_copies(&s, pattern), [(near_peg, 30.0)]);
+    assert!(s.occurrence_placement(&[last]).is_err(), "the last peg is not placed");
+    assert!(s.doc.active_assembly().assembly.joints.is_empty(), "nor is the joint on it solved");
+    assert_eq!(refers(&s), all, "the design still has what refers to it");
+
+    let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).expect("saved design"));
+    assert_eq!(placed_copies(&opened, pattern), [(near_peg, 30.0)], "opened with the short row on");
+    for s in [&mut s, &mut opened] {
+        activate(s, "Default");
+        assert_eq!(placed_copies(s, pattern), [(near_peg, 30.0), (last, 60.0)]);
+        assert_eq!(refers(s), all);
+        assert_eq!(s.doc.occurrences.iter().find(|o| o.id == last).cloned(), peg, "the copy is the one it was");
+        assert_eq!(s.doc.mirror_occurrence_sources().values().copied().collect::<Vec<_>>(), [last], "its image follows it again");
+        assert_eq!(joint_ids(s), [joint]);
+        let configs = &s.doc.configs;
+        assert!(configs.resting_copies.is_empty() && configs.patterns_to_place.is_empty(), "nothing is left to save once all are placed");
+    }
+    run(&mut s, "config.activate", json!({"row": "Short"}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(placed_copies(&s, pattern), [(near_peg, 30.0), (last, 60.0)]);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(placed_copies(&s, pattern), [(near_peg, 30.0)]);
+    assert_eq!(refers(&s), all);
+}
+
+/// #46573: a count lowered by hand still removes the copies it placed with their joints (#21212), with
+/// a configuration table as without. While a row has fewer copies, it removes those past it that
+/// were placed, not the one the row left out: that one comes back with the other row, where it was.
+#[test]
+fn a_pattern_count_lowered_by_hand_removes_only_the_copies_it_placed() {
+    let (mut s, pattern, [near_peg, last], joint) = pegs_with_a_short_row();
+    run(&mut s, "parameters.change", json!({"name": "Count", "expression": "2"}));
+    assert_eq!(placed_copies(&s, pattern), [(near_peg, 30.0)]);
+    assert!(joint_ids(&s).is_empty() && !s.doc.occurrences.iter().any(|o| o.id == last), "the copy and its joint are gone");
+
+    let (mut s, pattern, [near_peg, last], _) = pegs_with_a_short_row();
+    let on_near = run(&mut s, "joint.as_built", json!({"type": "rigid", "a": 0, "b": near_peg}))["joint"].as_u64().expect("joint");
+    run(&mut s, "config.activate", json!({"row": "Short"}));
+    run(&mut s, "parameters.change", json!({"name": "Count", "expression": "1"}));
+    assert!(placed_copies(&s, pattern).is_empty());
+    assert!(!s.doc.occurrences.iter().any(|o| o.id == near_peg), "the placed copy is gone");
+    assert_eq!(joint_ids(&s), [joint], "with its joint {on_near}, and the one on the copy at rest is kept");
+    run(&mut s, "config.activate", json!({"row": "Default"}));
+    let placed = placed_copies(&s, pattern);
+    assert_eq!(placed.len(), 2, "{placed:?}");
+    assert!(placed.contains(&(last, 60.0)) && placed.iter().any(|(id, x)| *id != near_peg && *x == 30.0), "{placed:?}");
+    assert_eq!(joint_ids(&s), [joint]);
+
+    // Raised by hand while the short row is on, the count places the copy at rest again.
+    run(&mut s, "config.activate", json!({"row": "Short"}));
+    assert_eq!(placed_copies(&s, pattern).len(), 1);
+    run(&mut s, "parameters.change", json!({"name": "Count", "expression": "3"}));
+    assert!(placed_copies(&s, pattern).contains(&(last, 60.0)));
+    assert_eq!(joint_ids(&s), [joint]);
+}
+
+/// #46573: a row that suppresses the pattern and lowers its count: when the pattern is then unsuppressed
+/// by hand, the copies past the count are still the row's doing, and come back with the other row.
+#[test]
+fn a_row_that_suppresses_a_pattern_and_lowers_its_count_keeps_the_copies() {
+    let (mut s, pattern, [near_peg, last], joint) = pegs_with_a_short_row();
+    run(&mut s, "config.configure", json!({"features": ["Pegs"]}));
+    run(&mut s, "config.row", json!({"name": "Off", "values": {"param:Count": "2", "suppress:Pegs": true}}));
+    run(&mut s, "config.activate", json!({"row": "Off"}));
+    assert!(placed_copies(&s, pattern).is_empty());
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).expect("saved design"));
+    run(&mut s, "timeline.suppress", json!({"feature": pattern, "suppressed": false}));
+    assert_eq!(placed_copies(&s, pattern), [(near_peg, 30.0)]);
+    run(&mut s, "config.activate", json!({"row": "Default"}));
+    assert_eq!(placed_copies(&s, pattern), [(near_peg, 30.0), (last, 60.0)]);
+    assert_eq!(joint_ids(&s), [joint]);
+}
+
+/// #46573: a subassembly duplicated while a row leaves out a copy inside it, whose pattern stands outside: the
+/// duplicate has the pegs that show, not the one at rest, which nothing would hold back there.
+#[test]
+fn a_duplicate_has_no_copy_that_a_row_left_out() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "Count", "expression": "3", "unit": ""}));
+    let rack = run(&mut s, "component.create", json!({"name": "Rack"}))["component"].as_u64().expect("component");
+    run(&mut s, "component.create", json!({"name": "Peg", "parent": rack}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 10, "body_name": "Peg"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"components": ["Peg"], "dir1": [1, 0, 0], "count1": "Count", "spacing1": 30}));
+    run(&mut s, "config.configure", json!({"params": ["Count"]}));
+    run(&mut s, "config.row", json!({"name": "Short", "values": {"param:Count": "2"}}));
+    let inside = |s: &Session, component: u64| s.doc.active_occurrences().filter(|o| o.parent == component).count();
+    assert_eq!(inside(&s, rack), 3);
+    run(&mut s, "config.activate", json!({"row": "Short"}));
+    assert_eq!(inside(&s, rack), 2);
+    let copy = run(&mut s, "component.paste_new", json!({"component": rack, "translate": [0, 200, 0]}))["component"].as_u64().expect("component");
+    assert_eq!(inside(&s, copy), 2);
+    assert_eq!(run(&mut s, "inspect.measure", json!({}))["body_count"], 4);
+}
+
+/// #46573: the pattern edited by its picks while a row leaves a copy out: the first placement's copies stay,
+/// the one at rest too, and the placement added gets as many.
+#[test]
+fn a_placement_added_to_a_pattern_keeps_the_copies_a_row_left_out() {
+    let (mut s, _, component, first, second) = shaft_placed_twice_one_on_a_slider();
+    run(&mut s, "parameters.add", json!({"name": "Count", "expression": "3", "unit": ""}));
+    let picked = |picks: Value| json!({"occurrences": picks, "dir1": [1, 0, 0], "count1": "Count", "spacing1": 104, "name": "Shafts"});
+    // A placement that is not the part's first is named by the pattern, so that an edit can add one.
+    let pattern = run(&mut s, "solid.pattern.rectangular", picked(json!([[second]])))["feature"].as_u64().expect("pattern");
+    let copies = pattern_copies(&s.doc, pattern);
+    let joint = run(&mut s, "joint.as_built", json!({"type": "rigid", "a": first, "b": copies[1]}))["joint"].as_u64().expect("joint");
+    run(&mut s, "config.configure", json!({"params": ["Count"]}));
+    run(&mut s, "config.row", json!({"name": "Short", "values": {"param:Count": "2"}}));
+    run(&mut s, "config.activate", json!({"row": "Short"}));
+    let third = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [0, 300, 0]}))["occurrence"].as_u64().expect("copy");
+    let edit = json!({"feature": pattern, "command": "solid.pattern.rectangular", "params": picked(json!([[second], [third]]))});
+    run(&mut s, "timeline.redefine", edit);
+    assert_eq!(placed_copies(&s, pattern).len(), 2, "one copy of each");
+    run(&mut s, "config.activate", json!({"row": "Default"}));
+    assert_eq!(placed_copies(&s, pattern).len(), 4, "two copies of each");
+    assert_eq!(pattern_copies(&s.doc, pattern)[..2], copies[..], "the copies there before the edit stay");
+    assert!(joint_ids(&s).contains(&joint));
+}
+
 #[test]
 fn an_inactive_pattern_does_not_drive_an_active_joints_reported_value() {
     let mut s = Session::default();

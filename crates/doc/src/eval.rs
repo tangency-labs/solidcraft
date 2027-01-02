@@ -12324,7 +12324,8 @@ fn hash_object_faces_pinned(
 /// component a body it names belongs to (without it, every component is taken as read).
 ///
 /// The placements the active configuration suppresses are read too
-/// ([`crate::config::Column::SuppressOccurrence`]): what a feature reads from other components
+/// ([`crate::config::Column::SuppressOccurrence`]), and the copies of a pattern it leaves at rest
+/// ([`crate::config::ConfigTable::resting_copies`]): what a feature reads from other components
 /// is found in the model as it is placed now, without the bodies of a suppressed placement and
 /// with a component's sketches and construction geometry at its first placement still placed
 /// (`world_state_placed`). A row that suppresses other placements so evaluates such a feature
@@ -12334,7 +12335,8 @@ fn hash_object_faces_pinned(
 fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, components: &FeatureComponents) -> u64 {
     let digest = stored_placement_digest(doc, f, st, components) ^ crate::scan_points::clouds_digest(doc, f);
     let suppressed = &doc.configs.suppressed_occurrences;
-    if digest == 0 || suppressed.is_empty() {
+    let resting = &doc.configs.resting_copies;
+    if digest == 0 || (suppressed.is_empty() && resting.is_empty()) {
         return digest;
     }
     // Only a placement the table still has a column for is suppressed
@@ -12343,7 +12345,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         crate::config::Column::SuppressOccurrence(id) if suppressed.contains(id) => Some(*id),
         _ => None,
     });
-    let mut ids: Vec<u64> = columns.collect();
+    let mut ids: Vec<u64> = columns.chain(resting.iter().copied()).collect();
     if ids.is_empty() {
         return digest;
     }
@@ -13764,9 +13766,10 @@ pub struct UsedPart<'f> {
 /// Each tool `combine` uses up, tools not kept, that is a body of another part than its target's,
 /// with its part and how many placements the part has where the Combine stands in the timeline:
 /// its occurrences, but not the copies that a pattern of components later in the timeline, or a
-/// suppressed one, places. That is what the Combine command counts when the Combine is made. Every
-/// placement shows the part's one body, so using up a tool of a part placed more than once would
-/// take it from all of them: the Combine refuses that. `st` is the model just before it.
+/// suppressed one, places, nor those a configuration leaves at rest. That is what the Combine
+/// command counts when the Combine is made. Every placement shows the part's one body, so using up
+/// a tool of a part placed more than once would take it from all of them: the Combine refuses that.
+/// `st` is the model just before it.
 pub fn combine_used_parts<'f>(doc: &Document, st: &ModelState, combine: &'f Feature) -> Vec<UsedPart<'f>> {
     let FeatureKind::Combine { target, tools, keep_tools: false, .. } = &combine.kind else { return Vec::new() };
     let target_component = st.body(target).map(|b| b.component);
@@ -13786,7 +13789,7 @@ pub fn combine_used_parts<'f>(doc: &Document, st: &ModelState, combine: &'f Feat
                     FeatureKind::Pattern { occurrences, .. } => Some(occurrences),
                     _ => None,
                 });
-                patterns.flatten().copied().collect()
+                patterns.flatten().chain(&doc.configs.resting_copies).copied().collect()
             });
             placed().filter(|o| !later.contains(&o.id)).count()
         };
@@ -34127,6 +34130,13 @@ fn pattern_mats_in_parent<'a>(doc: &Document, feature_component: u64, src_parent
 /// Surviving copies keep their occurrence ids. Chained component patterns (`features: [...]`)
 /// place copies of all active occurrences belonging to their referenced pattern features.
 ///
+/// A count that a row of the configuration table lowers removes no copy: the ones past it rest
+/// ([`crate::config::ConfigTable::resting_copies`]) in the pattern's list, after the placed ones
+/// of their component, and are placed again when the count rises. Which it was, a row or the
+/// user, is what [`crate::config::ConfigTable::patterns_to_place`] tells. Where the user lowers
+/// the count, the copies it placed go with what refers to them, and those already at rest stay,
+/// each at its place in the list.
+///
 /// Copies whose original is gone stay where they stand (#41887), as do the copies a chained pattern
 /// made of them: a pattern never copies its own copies.
 ///
@@ -34220,13 +34230,20 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
             Some(FeatureKind::Pattern { occurrences, .. }) => occurrences.clone(),
             _ => Vec::new(),
         };
+        // Whether the copies past the count rest: a row was put on the design since the pattern was
+        // last placed.
+        let by_row = doc.configs.patterns_to_place.contains(&feature_id);
         if lost.contains(&true) {
             if previous.is_empty() {
                 failed.push((FeatureId(feature_id), DocError::Invalid("only copies made by a pattern are left to copy".into())));
             }
             // The copies are stored in blocks of one length for each component, so the other
-            // components are placed only while their number of copies stays.
-            if !lost.contains(&false) || mats.len().saturating_mul(lost.len()) != previous.len() {
+            // components are placed only while their number of copies stays, or is again the one
+            // the copies at rest make whole.
+            let per = previous.len().checked_div(lost.len()).unwrap_or(0);
+            let placed = previous.iter().take(per).filter(|id| !doc.configs.resting_copies.contains(*id)).count();
+            let whole = mats.len().saturating_mul(lost.len()) == previous.len();
+            if !lost.contains(&false) || !(whole || mats.len() == placed) {
                 continue;
             }
         }
@@ -34272,6 +34289,16 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                     0 => 0,
                     n => previous.len() / n,
                 };
+                // How many of each component's copies stay in the list: as many for each, so that the
+                // blocks keep one length.
+                let held = (0..listed)
+                    .map(|ci| {
+                        let start = ci.saturating_mul(old_per);
+                        let past = previous.get(start.saturating_add(mats.len())..start.saturating_add(old_per)).unwrap_or(&[]);
+                        mats.len().saturating_add(copies_held(doc, past, by_row))
+                    })
+                    .max()
+                    .unwrap_or(0);
                 let mut placed = Vec::new();
                 for (ci, &component) in components.iter().enumerate() {
                     let start = ci.saturating_mul(old_per);
@@ -34279,6 +34306,9 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                     if lost.get(ci) == Some(&true) {
                         placed.push(component);
                         made.extend(block.iter().copied());
+                        for id in block.iter().take(mats.len()) {
+                            doc.configs.resting_copies.remove(id);
+                        }
                         continue;
                     }
                     // A component no longer placed (its seed deleted in a design saved before
@@ -34310,6 +34340,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                                     o.parent = src.parent;
                                     o.transform = transform;
                                 }
+                                doc.configs.resting_copies.remove(&id);
                                 batch = None;
                                 id
                             }
@@ -34323,6 +34354,24 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                         if seen_full.insert(id) {
                             full.push(id);
                         }
+                    }
+                    for _ in mats.len()..held {
+                        let id = old.next();
+                        let kept = id.filter(|id| {
+                            (by_row || doc.configs.resting_copies.contains(id))
+                                && at.get(id).and_then(|i| doc.occurrences.get(*i)).is_some_and(|o| o.component == component)
+                        });
+                        let rests = match kept {
+                            Some(id) => id,
+                            // The user lowered the count past this one: it goes, and a new copy is at
+                            // its place in the list, so those behind it come back where they were.
+                            None => {
+                                leftover.extend(id);
+                                add_pattern_copy(&mut batch, doc, component, src.parent, src.transform)?
+                            }
+                        };
+                        doc.configs.resting_copies.insert(rests);
+                        made.push(rests);
                     }
                     leftover.extend(old);
                 }
@@ -34353,7 +34402,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                 made.reserve(source_occs.len().saturating_mul(mats.len()));
                 let src_snapshots: Vec<crate::Occurrence> =
                     source_occs.iter().filter_map(|id| at.get(id).and_then(|i| doc.occurrences.get(*i)).cloned()).collect();
-                let mut per_comp_old: std::collections::HashMap<u64, std::collections::VecDeque<u64>> = std::collections::HashMap::new();
+                let mut per_comp_old: std::collections::BTreeMap<u64, std::collections::VecDeque<u64>> = std::collections::BTreeMap::new();
                 for id in previous {
                     if let Some(o) = at.get(&id).and_then(|i| doc.occurrences.get(*i)) {
                         per_comp_old.entry(o.component).or_default().push_back(id);
@@ -34373,6 +34422,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                                 o.parent = src.parent;
                                 o.transform = transform;
                             }
+                            doc.configs.resting_copies.remove(&id);
                             batch = None;
                             id
                         } else {
@@ -34384,7 +34434,26 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                         }
                     }
                 }
-                leftover.extend(per_comp_old.into_values().flatten());
+                // The copies at rest come after all the placed ones, each component's in their order.
+                for past in per_comp_old.into_values().map(Vec::from) {
+                    let held = copies_held(doc, &past, by_row);
+                    for (n, id) in past.into_iter().enumerate() {
+                        if n >= held {
+                            leftover.insert(id);
+                            continue;
+                        }
+                        let rests = if by_row || doc.configs.resting_copies.contains(&id) {
+                            id
+                        } else {
+                            // As above: a new copy keeps the place of one the user's count took.
+                            leftover.insert(id);
+                            let Some(gone) = at.get(&id).and_then(|i| doc.occurrences.get(*i)).cloned() else { continue };
+                            add_pattern_copy(&mut batch, doc, gone.component, gone.parent, gone.transform)?
+                        };
+                        doc.configs.resting_copies.insert(rests);
+                        made.push(rests);
+                    }
+                }
             }
         }
         if !leftover.is_empty() {
@@ -34396,6 +34465,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                 *components = placed;
             }
         }
+        doc.configs.patterns_to_place.remove(&feature_id);
         pattern_all_occurrences.insert(feature_id, full);
     }
     Ok(failed)
@@ -34404,6 +34474,16 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
 /// Said of a Pattern of components that has no placement left to copy.
 const LOST_PATTERN_SEED: &str = "the placement this pattern copied is gone, so its copies stay where they are and do not follow its count and \
      spacing: edit it and pick a placement that is not a pattern's copy, or delete it with its copies";
+
+/// How many of a component's copies past a pattern's count (`past`, in the order they are listed)
+/// stay in its list, at rest: all of them when a row lowered the count (`by_row`), else those up
+/// to the last one already at rest.
+fn copies_held(doc: &Document, past: &[u64], by_row: bool) -> usize {
+    if by_row {
+        return past.len();
+    }
+    past.iter().rposition(|id| doc.configs.resting_copies.contains(id)).map_or(0, |last| last.saturating_add(1))
+}
 
 /// [`Document::add_occurrence`] for a component pattern's new copy, through `batch`, gathered
 /// from the design for the first copy placed through it.

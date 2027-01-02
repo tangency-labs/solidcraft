@@ -9546,7 +9546,7 @@ pub struct Document {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub linked_bodies_left_out: bool,
     /// Configurations (rows of parameter values and suppressions).
-    #[serde(default, skip_serializing_if = "crate::config::ConfigTable::is_empty")]
+    #[serde(default, skip_serializing_if = "crate::config::ConfigTable::saves_nothing")]
     pub configs: crate::config::ConfigTable,
     /// Favourite parameters (by name).
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -12628,6 +12628,7 @@ impl Document {
         if !patterned.is_empty() {
             self.remove_occurrences(&patterned);
         }
+        self.configs.patterns_to_place.retain(|id| !gone.contains(id));
         self.configs
             .rules
             .retain(|rule| !rule.references_features(&gone) && !rule.parameter_references().iter().any(|name| gone_params.contains(name)));

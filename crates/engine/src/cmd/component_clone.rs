@@ -1202,7 +1202,10 @@ fn build_to(
     if component == 0 && into.is_some() {
         occurrences.insert(0, root_occurrence);
     }
-    let comes = |o: &&Occurrence| selected.contains(&o.parent) && !staying.placements.contains(&o.id) && !staying.unseen.contains(&o.id);
+    let at_rest = source.resting_copies_without(|id| feats.iter().any(|f| f.id == id));
+    let comes = |o: &&Occurrence| {
+        selected.contains(&o.parent) && !staying.placements.contains(&o.id) && !staying.unseen.contains(&o.id) && !at_rest.contains(&o.id)
+    };
     for old in source.occurrences.iter().filter(comes) {
         let child = *components.get(&old.component).ok_or_else(|| bad(CMD, "missing child definition"))?;
         let owner = *components.get(&old.parent).ok_or_else(|| bad(CMD, "missing parent definition"))?;

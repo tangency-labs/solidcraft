@@ -74,6 +74,19 @@ pub struct ConfigTable {
     /// Applied state, independent of edits to the row until the next activation.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub suppressed_occurrences: BTreeSet<u64>,
+    /// Applied state: the copies of component patterns that are past their pattern's count since a
+    /// row lowered it. They place nothing, and stay in the pattern's list of copies with all that
+    /// refers to them (joints, contact sets, exploded moves, motion keys), so they are the same
+    /// copies when a row, or the user, raises the count again. A count the user lowers removes its
+    /// copies instead ([`crate::reconcile_component_patterns`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub resting_copies: BTreeSet<u64>,
+    /// Applied state: the component patterns that have not placed their copies since a row was last
+    /// put on the design. The copies past the count are then the row's doing, and come to rest. A
+    /// pattern places its copies as the design rebuilds, or later, when it is suppressed, rolled
+    /// back or failing.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub patterns_to_place: BTreeSet<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<ConfigRule>,
 }
@@ -160,6 +173,11 @@ fn identities_empty(map: &std::sync::Arc<BTreeMap<u64, u64>>) -> bool {
 impl ConfigTable {
     pub fn is_empty(&self) -> bool {
         self.columns.is_empty() && self.rows.is_empty() && self.rules.is_empty()
+    }
+
+    /// Nothing of it to save: no table, and no copies at rest from one that was deleted.
+    pub(crate) fn saves_nothing(&self) -> bool {
+        self.is_empty() && self.resting_copies.is_empty() && self.patterns_to_place.is_empty()
     }
 
     /// The row `key` names: the one with that id, or with that name.
@@ -699,6 +717,8 @@ impl Document {
             }
         }
         next.configs.active = Some(row.to_string());
+        let patterns = next.features.iter().filter(|f| matches!(&f.kind, crate::FeatureKind::Pattern { occurrences, .. } if !occurrences.is_empty()));
+        next.configs.patterns_to_place = patterns.map(|f| f.id).collect();
         let trace = next.evaluate_configuration_rules()?;
         next.restore_active_configuration_body_names(None);
         // A pattern's, mirror's or moved copy's body follows its seed's new appearance, as when

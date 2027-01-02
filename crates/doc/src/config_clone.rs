@@ -226,8 +226,9 @@ impl Document {
     /// the copy as they drive the original. A feature or a joint takes the cell of the last column, in
     /// table order, that sets the original, whether its own or a folder column holding it, as
     /// activation applies them; the copy isn't in the folder, so it takes a column of its own. A
-    /// placement takes its own column's cells, and is suppressed now if the original is. The copies
-    /// get their ids only as they are made, so this comes after [`ConfigTable::clone_targets`].
+    /// placement takes its own column's cells, and is suppressed, or at rest, now if the original is.
+    /// The copies get their ids only as they are made, so this comes after
+    /// [`ConfigTable::clone_targets`].
     pub fn clone_suppression_configs(
         &mut self,
         features: &BTreeMap<u64, u64>,
@@ -256,8 +257,10 @@ impl Document {
         }
         for (&original, &copy) in occurrences {
             self.configs.clone_driven_column(Column::SuppressOccurrence(copy), |column| *column == Column::SuppressOccurrence(original))?;
-            if self.configs.suppressed_occurrences.contains(&original) {
-                self.configs.suppressed_occurrences.insert(copy);
+            for applied in [&mut self.configs.suppressed_occurrences, &mut self.configs.resting_copies] {
+                if applied.contains(&original) {
+                    applied.insert(copy);
+                }
             }
         }
         for (&original, &copy) in joints {

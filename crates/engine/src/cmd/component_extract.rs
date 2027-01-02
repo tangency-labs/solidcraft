@@ -1502,7 +1502,8 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     for c in &mut part.components {
         c.parent = to_root(c.parent);
     }
-    part.occurrences.retain(|o| sc.inner.contains(&o.id));
+    let at_rest = source.resting_copies_without(|f| sc.inside.contains(&f));
+    part.occurrences.retain(|o| sc.inner.contains(&o.id) && !at_rest.contains(&o.id));
     for o in &mut part.occurrences {
         o.parent = to_root(o.parent);
     }
@@ -1580,7 +1581,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
         bodies.iter().map(String::as_str).chain(removed.keys().map(|(_, name)| *name)).map(|b| (b.to_owned(), b.to_owned())).collect();
     // Joints from the component to the rest of the design stay here, so they are not copied
     let mut scope = Document { assembly: source.assembly.clone(), ..Document::default() };
-    let mapped = |o: &u64| sc.occurrences.contains_key(o);
+    let mapped = |o: &u64| sc.occurrences.contains_key(o) && !at_rest.contains(o);
     scope.assembly.joints.retain(|j| j.a.occurrences().chain(j.b.occurrences()).all(|o| mapped(&o)));
     scope.assembly.origins.retain(|o| o.origin.occurrences().all(|o| mapped(&o)));
     scope.assembly.contact_sets.retain(|c| c.occurrences.iter().all(mapped));

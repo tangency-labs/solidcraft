@@ -399,6 +399,78 @@ fn copies_stay_where_they_stand_once_their_original_is_gone() {
     }
 }
 
+/// #46573: two components patterned four times and a pattern of that pattern three times, on rows with
+/// fewer: each row places its own number of copies, and the first row has every copy back, the same one at the
+/// same place. The lineage of the placed copies leaves out those at rest. Also once the original
+/// of one component is gone, whose copies then stand where they stood.
+#[test]
+fn rows_with_fewer_copies_bring_each_copy_back_at_its_place() {
+    let place =
+        |doc: &mut Document| assert!(crate::reconcile_component_patterns(doc, &ModelState::default()).unwrap_or_else(|e| panic!("{e}")).is_empty());
+    let stands = |doc: &Document| doc.active_occurrences().map(|o| (o.id, o.component, o.transform)).collect::<Vec<_>>();
+    let mut doc = component_pattern(2, 4);
+    let parts = [doc.occurrences[0].clone(), doc.occurrences[1].clone()];
+    let counted = |doc: &mut Document, at: usize, by: &str| {
+        if let FeatureKind::Pattern { pattern: PatternKind::Rectangular { count1, .. }, .. } = &mut doc.features[at].kind {
+            *count1 = by.into();
+        }
+    };
+    let mut again = doc.features[0].kind.clone();
+    if let FeatureKind::Pattern { features, components, pattern: PatternKind::Rectangular { dir1, .. }, .. } = &mut again {
+        (*features, *components, *dir1) = (vec![FeatureId(doc.features[0].id)], Vec::new(), Dir(cad_values::Vec3::Y));
+    }
+    doc.add_feature(again, Some("Again")).unwrap_or_else(|e| panic!("{e}"));
+    for (at, name, value) in [(0, "along", "4"), (1, "across", "3")] {
+        doc.set_param(name, value, Some(""), None).unwrap_or_else(|e| panic!("{e}"));
+        counted(&mut doc, at, name);
+    }
+    doc.configs.columns = vec![crate::config::Column::Param("along".into()), crate::config::Column::Param("across".into())];
+    for (name, cells) in [("All", ["4", "3"]), ("Few", ["2", "3"]), ("Fewer", ["3", "2"]), ("One", ["1", "1"])] {
+        doc.add_configuration_row(name.into(), cells.map(String::from).to_vec()).unwrap_or_else(|e| panic!("{e}"));
+    }
+    place(&mut doc);
+    let all = stands(&doc);
+    assert_eq!(all.len(), 2 * 4 * 3);
+    for (row, n, m) in [("Few", 2, 3), ("Fewer", 3, 2), ("One", 1, 1), ("Few", 2, 3)] {
+        doc.apply_configuration(row).unwrap_or_else(|e| panic!("{e}"));
+        place(&mut doc);
+        assert_eq!(stands(&doc).len(), 2 * n * m, "{row}");
+        assert_eq!(doc.occurrences.len(), all.len(), "{row}: none is removed or made");
+        let lineage = doc.pattern_occurrence_seeds();
+        assert_eq!(lineage.len(), 2 * n * m - 2, "{row}: {lineage:?}");
+        let of = |id: u64| doc.occurrences.iter().find(|o| o.id == id).map(|o| o.component);
+        assert!(lineage.iter().all(|(copy, seed)| of(*copy) == of(*seed) && parts.iter().any(|p| p.id == *seed)), "{row}: {lineage:?}");
+        let settled = doc.clone();
+        place(&mut doc);
+        assert_eq!(doc, settled, "{row}: placing again changes nothing");
+        doc = Document::from_json(&doc.to_json()).unwrap_or_else(|e| panic!("{e}"));
+    }
+    doc.apply_configuration("All").unwrap_or_else(|e| panic!("{e}"));
+    place(&mut doc);
+    assert_eq!(stands(&doc), all);
+    assert!(doc.configs.resting_copies.is_empty() && doc.configs.patterns_to_place.is_empty());
+
+    // The original of the first component goes while copies rest.
+    let mut doc = component_pattern(2, 3);
+    doc.set_param("along", "3", Some(""), None).unwrap_or_else(|e| panic!("{e}"));
+    counted(&mut doc, 0, "along");
+    doc.configs.columns = vec![crate::config::Column::Param("along".into())];
+    for (name, cell) in [("All", "3"), ("Few", "2")] {
+        doc.add_configuration_row(name.into(), vec![cell.into()]).unwrap_or_else(|e| panic!("{e}"));
+    }
+    place(&mut doc);
+    let original = doc.occurrences[0].id;
+    let all: Vec<_> = stands(&doc).into_iter().filter(|(id, ..)| *id != original).collect();
+    doc.apply_configuration("Few").unwrap_or_else(|e| panic!("{e}"));
+    place(&mut doc);
+    doc.remove_occurrences(&std::collections::BTreeSet::from([original]));
+    place(&mut doc);
+    assert_eq!(stands(&doc).len(), 3, "a copy of each and the other original");
+    doc.apply_configuration("All").unwrap_or_else(|e| panic!("{e}"));
+    place(&mut doc);
+    assert_eq!(stands(&doc), all);
+}
+
 /// A pattern can copy a copy that another pattern placed, named in its `seeds` (an edit of the
 /// feature can put it there): it follows that copy when the other pattern's spacing changes, also in the
 /// design saved and opened, as before #41887.
