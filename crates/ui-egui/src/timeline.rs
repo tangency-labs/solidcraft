@@ -5467,9 +5467,16 @@ mod tests {
         assert!(handle_at("timeline:A").is_some());
         // The whole folder at once, and back with one Undo (#45179).
         let off = |h: &Harness| ["A", "B", "C"].map(|name| h.app.session.doc.find_feature(name).unwrap().suppressed);
-        menu(&mut h, "Pair", "Suppress Features");
+        let modify = |h: &mut Harness, item: &str| {
+            h.step(&json!({"click": {"handle": "timeline-folder-chip:Pair"}, "button": "right"})).unwrap();
+            assert!(handle_at("menu:ui.history.suppressFolders").is_none(), "not in the first list");
+            h.step(&json!({"move": {"handle": "menu:ui.menu.modify"}})).unwrap();
+            h.frames(2);
+            h.step(&json!({"widget": item})).unwrap();
+        };
+        modify(&mut h, "Suppress Features");
         assert_eq!(off(&h), [true, true, false]);
-        menu(&mut h, "Pair", "Unsuppress Features");
+        modify(&mut h, "Unsuppress Features");
         assert_eq!(off(&h), [false; 3]);
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(off(&h), [true, true, false], "one step for the folder");

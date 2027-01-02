@@ -892,7 +892,7 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                 let items = vec![
                     crate::ui_kit::Item::action("fold", tr!("ui.timeline_2d_open_group"), "folder"),
                     crate::ui_kit::Item::action("rename", tr!("ui.timeline_2d_rename_group"), "rename"),
-                    crate::timeline_left::suppress_folders_item(app, &[gid], false),
+                    crate::timeline_left::suppress_folders_submenu(app, &[gid], false),
                     crate::ui_kit::Item::action("ungroup", tr!("ui.timeline_2d_delete_group_expand"), "folder"),
                     crate::ui_kit::Item::action("delete", tr!("ui.timeline_2d_delete_group_all"), "delete"),
                 ];
@@ -1531,7 +1531,7 @@ fn paint_two_tier_header(
                     let items = vec![
                         crate::ui_kit::Item::action("fold", tr!("ui.timeline_2d_close_group"), "folder"),
                         crate::ui_kit::Item::action("rename", tr!("ui.timeline_2d_rename_group"), "rename"),
-                        crate::timeline_left::suppress_folders_item(app, &[gid], false),
+                        crate::timeline_left::suppress_folders_submenu(app, &[gid], false),
                         crate::ui_kit::Item::action("ungroup", tr!("ui.timeline_2d_delete_group_expand"), "folder"),
                         crate::ui_kit::Item::action("delete", tr!("ui.timeline_2d_delete_group_all"), "delete"),
                     ];

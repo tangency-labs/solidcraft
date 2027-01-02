@@ -412,10 +412,10 @@ fn folder_menu(app: &mut SolveApp, response: &egui::Response, folder: &Folder, v
     } else {
         menu_items(app, &[], &[folder.id])
     });
-    let suppress = if picked.len() > 1 && picked.contains(&folder.id) {
-        crate::timeline_left::suppress_folders_item(app, picked, true)
+    let modify = if picked.len() > 1 && picked.contains(&folder.id) {
+        crate::timeline_left::suppress_folders_submenu(app, picked, true)
     } else {
-        crate::timeline_left::suppress_folders_item(app, &[folder.id], false)
+        crate::timeline_left::suppress_folders_submenu(app, &[folder.id], false)
     };
     let mut ungroup = Item::action("ungroup", "Ungroup", "feature_group");
     ungroup.tip = Some(tr!(app, "timeline.ungroup_tip").into());
@@ -423,7 +423,7 @@ fn folder_menu(app: &mut SolveApp, response: &egui::Response, folder: &Folder, v
         ungroup,
         Item::sep(),
         Item::action("select", "Select Features", "select"),
-        suppress,
+        modify,
         Item::action("roll", "Roll History Marker Here", "rollback"),
     ]);
     if let Some(picked) = crate::ui_kit::Menu::context_items(response, &items) {

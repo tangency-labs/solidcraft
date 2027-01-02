@@ -1486,6 +1486,8 @@ mod tests {
             for (entry, want) in [("Suppress Features", true), ("Unsuppress Features", false)] {
                 h.frames(30);
                 h.step(&json!({"click": {"handle": handle}, "button": "right"})).unwrap();
+                h.step(&json!({"move": {"handle": "menu:ui.menu.modify"}})).unwrap();
+                h.frames(2);
                 h.step(&json!({"widget": entry})).unwrap();
                 h.frames(3);
                 assert_eq!(off(&h), [want; 2], "{handle}: {entry}");
@@ -1497,6 +1499,8 @@ mod tests {
         for (entry, want) in [("Suppress Features", true), ("Unsuppress Features", false)] {
             h.frames(30);
             h.step(&json!({"click": {"handle": "group_pill:Pair"}, "button": "right"})).unwrap();
+            h.step(&json!({"move": {"handle": "menu:ui.menu.modify"}})).unwrap();
+            h.frames(2);
             h.step(&json!({"widget": entry})).unwrap();
             for _ in 0..500 {
                 if h.app.deferred.is_none() && h.app.deferred_queue.is_empty() {
