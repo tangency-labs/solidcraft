@@ -6950,6 +6950,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
         "emboss-newell-local".hash(&mut h);
+        // Saved embosses predating the warning that a profile runs past the picked side (#34357)
+        // rebuild once, so that a design that holds one says so.
+        "emboss-past-picked-side-34357".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SheetFlange { .. } | FeatureKind::SheetPath { .. }) {
         // Saved flanges on an edge that ends at a rounded inside corner ran on under the panel
@@ -42949,7 +42952,7 @@ mod more;
 pub use cable_body::{cable_centreline_now, cable_part_frame_salt, installation_now, part_frame, solved_shape, swept_cable_body};
 pub use model_cache::{PendingChecks, SavedModel};
 pub(crate) use more::edge_sheet;
-pub use more::{align_motion, edge_flange_cut_salt, emboss_apart, new_setback_from, refold_cut_salt};
+pub use more::{align_motion, edge_flange_cut_salt, emboss_apart, emboss_past_picked_side, new_setback_from, refold_cut_salt};
 #[path = "eval_along.rs"]
 mod along;
 #[path = "eval_ancestry.rs"]
