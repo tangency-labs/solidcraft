@@ -78,6 +78,8 @@ struct Roles {
     /// The kind (`Length`, `Angle`, `Unitless`) and the label.
     expr: Option<(&'static str, Expr)>,
     expr_when: Option<Expr>,
+    /// The expression is a formula worked out for each copy, not one input value.
+    per_copy: bool,
     after: Option<Ident>,
     /// The positions inside this (nested) value pick faces here.
     picks_faces: bool,
@@ -109,6 +111,7 @@ fn roles(field: &syn::Field) -> syn::Result<Roles> {
                 "unitless" => r.expr = Some(("Unitless", meta.value()?.parse()?)),
                 "after" => r.after = Some(meta.value()?.parse()?),
                 "picks_faces" => r.picks_faces = true,
+                "per_copy" => r.per_copy = true,
                 _ => return Err(meta.error("unknown walk role")),
             }
             Ok(())
@@ -160,8 +163,9 @@ fn walk_field(b: &Ident, r: &Roles, which: Which, mutable: bool) -> Tokens {
             match (&r.expr, &r.geo) {
                 (Some((kind, _)), _) => {
                     let kind = Ident::new(kind, Span::call_site());
+                    let role = if r.per_copy { quote!(PerCopy) } else { quote!(Input) };
                     let visit = quote! {
-                        #w::ExprField::#each(#b, &mut |i, n, e| f((#w::Label::at(&#label, i, n), e, #w::Kind::#kind, #w::ExprRole::Input)));
+                        #w::ExprField::#each(#b, &mut |i, n, e| f((#w::Label::at(&#label, i, n), e, #w::Kind::#kind, #w::ExprRole::#role)));
                     };
                     if r.expr_when.is_some() {
                         let wh = pre(b, "when");

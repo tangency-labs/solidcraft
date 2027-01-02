@@ -2654,6 +2654,46 @@ fn path_pattern_window_switches_between_spacing_and_extent() {
     );
 }
 
+/// #20415: at Spacing, a switch places each copy by a formula of its number. It starts with the
+/// pitch as it is, so nothing moves until it is edited; off, or at Extent, the pattern gets its
+/// lengths back, and a second visit finds the formula typed. OK saves it and Edit Feature shows it.
+#[test]
+fn path_pattern_window_places_the_copies_by_a_formula() {
+    let mut h = path_pattern_editor(json!({"bodies":["Pin"],"spacing":"pitch","spacing_measured":"straight"}));
+    let id = h.app.session.doc.find_feature("Copies").unwrap().id;
+    h.app.edit_feature(id);
+    h.frames(4);
+    let sent = |h: &crate::scenario::Harness| crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"].clone();
+    let choose = |h: &mut crate::scenario::Harness, label: &str| {
+        h.step(&json!({"widget": label})).unwrap();
+        h.frames(3);
+        let p = sent(h);
+        (p["spacing"].clone(), p["distance_formula"].clone(), p["spacing_measured"].clone())
+    };
+    let none = serde_json::Value::Null;
+    let switch = "Uneven, by a formula";
+    assert_eq!(choose(&mut h, switch), (none.clone(), json!("(pitch) * n"), json!("along_path")));
+    assert!(h.app.dialog.as_mut().unwrap().primary().is_none(), "no one step to type on the canvas");
+    h.app.dialog.as_mut().unwrap().extra.insert("distance_formula".into(), json!("6 mm * n^2"));
+    assert_eq!(choose(&mut h, switch), (json!("pitch"), none.clone(), json!("straight")));
+    assert_eq!(choose(&mut h, switch), (none.clone(), json!("6 mm * n^2"), json!("along_path")));
+    assert_eq!(choose(&mut h, "Extent"), (none.clone(), none.clone(), json!("straight")));
+    assert_eq!(choose(&mut h, "Spacing"), (json!("pitch"), none.clone(), json!("straight")));
+    assert_eq!(choose(&mut h, switch), (none.clone(), json!("6 mm * n^2"), json!("along_path")));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    // Three 4 mm pins, 6 and 24 mm on from the first.
+    let world = crate::open_meshing::session_world(&h.app.session);
+    let mut ends: Vec<f64> = world.bodies.iter().map(|b| b.mesh().bounds().max.x).collect();
+    ends.sort_by(f64::total_cmp);
+    let first = ends[0];
+    assert!(ends.len() == 3 && (ends[1] - first - 6.0).abs() < 1e-6 && (ends[2] - first - 24.0).abs() < 1e-6, "{ends:?}");
+    h.app.edit_feature(id);
+    h.frames(4);
+    assert_eq!(sent(&h)["distance_formula"], "6 mm * n^2");
+}
+
 /// #42920: Even in the Distance Type choice spreads the copies over the path, without a length to
 /// type. Spacing and Extent each get their own length back, and Straight, which Even has no use
 /// for, is not in its way.

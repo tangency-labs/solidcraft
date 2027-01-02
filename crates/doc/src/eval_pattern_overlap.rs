@@ -87,9 +87,10 @@ fn shared_points(a: &(Body, Aabb3), b: &(Body, Aabb3), target: &Aabb3) -> Vec<Ve
     points.into_iter().step_by(every).collect()
 }
 
-/// The distance along the path from one instance to the next.
+/// The distance along the path from one instance to the next; `None` where it differs from copy to
+/// copy (a distance formula), which this warning does not cover.
 fn spacing_of(pattern: &PatternKind, vals: &BTreeMap<String, Value>) -> Option<f64> {
-    let PatternKind::Path { count, spacing, extent, .. } = pattern else { return None };
+    let PatternKind::Path { count, spacing, extent, distance_formula: None, .. } = pattern else { return None };
     let length = val(vals, spacing, Kind::Length).ok()?.abs();
     if !*extent {
         return Some(length);
