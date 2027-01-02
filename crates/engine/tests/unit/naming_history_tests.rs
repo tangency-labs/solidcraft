@@ -5725,7 +5725,8 @@ fn blended_humps(s: &Session, humps: &[i64]) -> Vec<i64> {
 /// that the fillet's name finds another edge, as in 0.80.0, and keeps its name.
 #[test]
 fn a_blend_a_release_saved_on_a_numbered_piece_opens_where_it_was() {
-    let fixtures = [("fillet-on-a-numbered-hump-0.80.0.sc", vec![40, 70, 100], false), ("fillet-past-a-new-hump-0.80.0.sc", vec![10, 40, 70, 100], true)];
+    let fixtures =
+        [("fillet-on-a-numbered-hump-0.80.0.sc", vec![40, 70, 100], false), ("fillet-past-a-new-hump-0.80.0.sc", vec![10, 40, 70, 100], true)];
     for (fixture, humps, says) in fixtures {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
         let mut s = crate::session();
@@ -5734,7 +5735,12 @@ fn a_blend_a_release_saved_on_a_numbered_piece_opens_where_it_was() {
         assert_eq!(name(&s), ["F1:+z#2|F1:-y"]);
         for when in ["opened", "built again"] {
             assert_eq!((error(&s, "Blend"), blended_humps(&s, &humps)), (None, vec![70]), "{fixture}, {when}");
-            assert_eq!(warning(&s, "Blend").unwrap_or_default().contains(NAME_FINDS_ANOTHER_EDGE), says, "{fixture}, {when}: {:?}", warning(&s, "Blend"));
+            assert_eq!(
+                warning(&s, "Blend").unwrap_or_default().contains(NAME_FINDS_ANOTHER_EDGE),
+                says,
+                "{fixture}, {when}: {:?}",
+                warning(&s, "Blend")
+            );
             run(&mut s, "timeline.compute_all", json!({}));
         }
         assert_eq!(name(&s), ["F1:+z#2|F1:-y"]);

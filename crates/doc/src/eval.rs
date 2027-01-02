@@ -24669,7 +24669,7 @@ fn with_names_as_kept(doc: &Document, st: &ModelState, f: &Feature, warning: Opt
         FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } => (edges, body),
         _ => return warning,
     };
-    let said = resolve_saved_picks(doc, st, f, edges, body).map(|picks| picks.said).unwrap_or_default();
+    let Ok(SavedPicks { said, .. }) = resolve_saved_picks(doc, st, f, edges, body) else { return warning };
     let mut left = warning?;
     for note in [other_edge_by_name_note(&f.kind, edges.len()), only_by_place_note(&f.kind, edges.len())] {
         if !said.iter().any(|w| w.contains(&note)) {
