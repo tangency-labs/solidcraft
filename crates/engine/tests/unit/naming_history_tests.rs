@@ -5596,11 +5596,10 @@ fn wavy_sketch(s: &mut Session, name: &str, humps: &[i64]) {
 /// of the humps `picked`, then the pocket cut by the sketch of `after` instead.
 fn wavy_pocket(before: &[i64], after: &[i64], blend: (&str, Value), picked: &[i64]) -> Session {
     let mut s = crate::session();
-    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 120, "width": 40, "height": 10, "body_name": "Part"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 120, "width": 40, "height": 10, "body_name": "Part", "name": "Plate"}));
     wavy_sketch(&mut s, "Before", before);
     wavy_sketch(&mut s, "After", after);
-    let cut = |sketch: &str| json!({"sketch": sketch, "distance": 5, "start_offset": 7, "operation": "cut"});
-    let mut first = cut("Before");
+    let mut first = wavy_cut("Before");
     first["name"] = json!("Pocket");
     run(&mut s, "solid.extrude", first);
     let mut params = blend.1;
@@ -5609,8 +5608,99 @@ fn wavy_pocket(before: &[i64], after: &[i64], blend: (&str, Value), picked: &[i6
     params["name"] = json!("Blend");
     run(&mut s, blend.0, params);
     assert_eq!((error(&s, "Blend"), warning(&s, "Blend")), (None, None));
-    run(&mut s, "timeline.redefine", json!({"feature": "Pocket", "command": "solid.extrude", "params": cut("After")}));
+    pocket_by(&mut s, "After");
     s
+}
+
+fn wavy_cut(sketch: &str) -> Value {
+    json!({"sketch": sketch, "distance": 5, "start_offset": 7, "operation": "cut"})
+}
+
+/// Cut the pocket by `sketch` instead.
+fn pocket_by(s: &mut Session, sketch: &str) {
+    run(s, "timeline.redefine", json!({"feature": "Pocket", "command": "solid.extrude", "params": wavy_cut(sketch)}));
+}
+
+/// Make the plate `by` mm thicker than 10 mm, downwards: its top and the humps' front edges stay.
+fn plate_thicker(s: &mut Session, by: i64) {
+    let plate = json!({"corner": [0, 0, -by], "length": 120, "width": 40, "height": 10 + by});
+    run(s, "timeline.redefine", json!({"feature": "Plate", "command": "solid.box", "params": plate}));
+}
+
+/// The design of `s` saved and opened again; `before`: as a release before #45115 saved it, without
+/// the numbers the blend keeps.
+fn saved_and_opened(s: &Session, before: bool) -> Session {
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    if before {
+        for f in doc["features"].as_array_mut().unwrap() {
+            f.as_object_mut().unwrap().remove("edge_numbers");
+        }
+    }
+    crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap())
+}
+
+const WAVY_BLENDS: [(&str, &str, f64); 2] = [("solid.fillet", "radius", 1.0), ("solid.chamfer", "distance", 1.0)];
+
+/// #45115: a cut leaves humps of a plate that only a number along them tells apart, and comes to leave
+/// one more or one less, which shifts the numbers. The blend stays on the humps it was put on: at
+/// once, after opening again, when the plate gets thicker, and when the old humps come back then.
+#[test]
+fn a_blend_on_a_numbered_piece_stays_on_it_as_pieces_come_and_go() {
+    let cases: [(&[i64], &[i64], &[i64]); 5] = [
+        (&[40, 70, 100], &[10, 40, 70, 100], &[70]),
+        (&[10, 40, 70], &[40, 70], &[70]),
+        (&[10, 40, 70], &[40, 70], &[40]),
+        (&[10, 70], &[10, 40, 70], &[10, 70]),
+        (&[40, 70, 100], &[40, 70], &[40]),
+    ];
+    for (command, size, by) in WAVY_BLENDS {
+        for (before, after, picked) in cases {
+            let what = format!("{command} {before:?} {after:?} {picked:?}");
+            let state = |s: &Session, humps: &[i64]| (error(s, "Blend"), warning(s, "Blend"), blended_humps(s, humps));
+            let stays = (None, None, picked.to_vec());
+            let mut s = wavy_pocket(before, after, (command, json!({size: by})), picked);
+            assert_eq!(state(&s, after), stays, "{what}");
+            s = saved_and_opened(&s, false);
+            assert_eq!(state(&s, after), stays, "{what}, opened");
+            plate_thicker(&mut s, 2);
+            assert_eq!(state(&s, after), stays, "{what}, thicker");
+            pocket_by(&mut s, "Before");
+            assert_eq!(state(&s, before), stays, "{what}, thicker with the old humps");
+            plate_thicker(&mut s, 0);
+            assert_eq!(state(&s, before), stays, "{what}, as it was");
+        }
+    }
+}
+
+/// The same with one hump after another: the numbers go by the humps there are now, not by those of
+/// an earlier edit that left as many.
+#[test]
+fn a_blend_on_a_numbered_piece_goes_by_the_pieces_there_are_now() {
+    for (command, size, by) in WAVY_BLENDS {
+        let mut s = wavy_pocket(&[40, 70], &[10, 40, 70], (command, json!({size: by})), &[70]);
+        pocket_by(&mut s, "Before");
+        wavy_sketch(&mut s, "Behind", &[40, 70, 100]);
+        pocket_by(&mut s, "Behind");
+        plate_thicker(&mut s, 2);
+        assert_eq!((error(&s, "Blend"), warning(&s, "Blend"), blended_humps(&s, &[40, 70, 100])), (None, None, vec![70]), "{command}");
+    }
+}
+
+/// The picked hump itself goes: the blend doesn't take another one without a word. With as many humps
+/// as before, all of them moved on, no piece came or went: nothing tells which one was meant, and the
+/// blend says that its name and its place disagree.
+#[test]
+fn a_blend_whose_numbered_piece_is_gone_or_moved_says_so() {
+    for (command, size, by) in WAVY_BLENDS {
+        let blend = || (command, json!({size: by}));
+        let gone = wavy_pocket(&[40, 70, 100], &[40, 100], blend(), &[70]);
+        assert!(warning(&gone, "Blend").unwrap_or_default().contains("was found by geometry, not exact history"), "{:?}", warning(&gone, "Blend"));
+        let last = wavy_pocket(&[40, 70, 100], &[40, 70], blend(), &[100]);
+        assert!(reselect(&last, "Blend").is_some(), "{:?}", error(&last, "Blend"));
+        let moved = wavy_pocket(&[10, 40, 70], &[40, 70, 100], blend(), &[70]);
+        assert_eq!(blended_humps(&moved, &[40, 70, 100]), [70], "{command}");
+        assert!(warning(&moved, "Blend").unwrap_or_default().contains(NAME_FINDS_ANOTHER_EDGE), "{:?}", warning(&moved, "Blend"));
+    }
 }
 
 /// Which of the humps at `humps` have their front edge taken off by a blend of 1 mm: a corner
@@ -5619,14 +5709,13 @@ fn blended_humps(s: &Session, humps: &[i64]) -> Vec<i64> {
     humps.iter().copied().filter(|x| !solid_at(s, [*x as f64, 0.05, 9.95])).collect()
 }
 
-/// #45115: the humps a wavy pocket leaves are told apart only by a number along them. A hump more
-/// before the picked one shifts the numbers: the fillet stays where it was picked while the part
-/// keeps its size, and its name finds the hump before. It says so at once, and at every rebuild,
-/// until the edge is picked again.
+/// A design a release before #45115 saved after a hump more before the picked one shifted the numbers:
+/// the fillet is where it was picked while the part keeps its size, and its name finds the hump
+/// before. It says so as it opens, and at every rebuild, until the edge is picked again.
 #[test]
 fn a_blend_whose_name_finds_another_edge_than_its_pick_says_so() {
     for (command, size, word) in [("solid.fillet", json!({"radius": 1}), "fillet"), ("solid.chamfer", json!({"distance": 1}), "chamfer")] {
-        let mut s = wavy_pocket(&[40, 70], &[10, 40, 70], (command, size.clone()), &[40]);
+        let mut s = saved_and_opened(&wavy_pocket(&[40, 70], &[10, 40, 70], (command, size.clone()), &[40]), true);
         assert_eq!((error(&s, "Blend"), blended_humps(&s, &[10, 40, 70])), (None, vec![40]), "{word}");
         let says = warning(&s, "Blend").unwrap_or_default();
         assert_eq!(
@@ -5635,7 +5724,7 @@ fn a_blend_whose_name_finds_another_edge_than_its_pick_says_so() {
                 "This {word} is at the place where its edge was picked, but the edge's saved name {NAME_FINDS_ANOTHER_EDGE} Edit the {word} and pick the edge again."
             )
         );
-        let opened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let opened = saved_and_opened(&s, false);
         assert_eq!(warning(&opened, "Blend").as_deref(), Some(says.as_str()), "{word}");
         // Picked again, it has the name the edge has now.
         let mut again = size;
@@ -5645,12 +5734,12 @@ fn a_blend_whose_name_finds_another_edge_than_its_pick_says_so() {
     }
 }
 
-/// The same pocket with a hump less before the picked one, the last of them: no edge has its number
-/// now, so only the pick finds it.
+/// The same with a hump less before the picked one, the last of them: no edge has its number now, so
+/// only the pick finds it.
 #[test]
 fn a_blend_whose_name_finds_no_edge_says_that_only_its_pick_does() {
     for (command, size, word) in [("solid.fillet", json!({"radius": 1}), "fillet"), ("solid.chamfer", json!({"distance": 1}), "chamfer")] {
-        let s = wavy_pocket(&[10, 40, 70], &[40, 70], (command, size), &[70]);
+        let s = saved_and_opened(&wavy_pocket(&[10, 40, 70], &[40, 70], (command, size), &[70]), true);
         assert_eq!((error(&s, "Blend"), blended_humps(&s, &[40, 70])), (None, vec![70]), "{word}");
         assert_eq!(
             warning(&s, "Blend").unwrap_or_default(),
