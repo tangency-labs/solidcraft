@@ -101,8 +101,8 @@ name. For a name the design uses that no face of the body has or answers to any 
 looks on the same body for the one face that lies on the same surface, is bounded by the same edges
 and covers a point inside the old face, facing the same way there (a face whose box does not meet
 the old face's, or on another kind of surface, is turned away first); when there is exactly one,
-and the body had no face of its name before, the design's features, named selections and drawings
-that name the old face take the new name (`Document::follow_renamed_linked_faces`). In a feature,
+and the body had no face of its name before, the design's features, named selections, drawings
+and welds that name the old face take the new name (`Document::follow_renamed_linked_faces`). In a feature,
 only what a copy of it would remap as a face or edge name changes, never a name a person gave a
 feature, a body or anything else. A face that moved, grew, shrank or was split is not the same
 face: what names it still says it is lost. Joints and sketches on a linked

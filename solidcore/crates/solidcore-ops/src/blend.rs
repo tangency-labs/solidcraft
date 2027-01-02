@@ -76,7 +76,7 @@ use solidcore::blend::contact_crossings::{
     may_cross_seams, rolled_faces, split_at_contact_crossings, split_at_junction_crossings,
     SeamSplit as Split,
 };
-use solidcore::blend::cut_apart::{only_cut_apart, takes_too_much};
+use solidcore::blend::cut_apart::{only_cut_apart, strip_by_angle, takes_too_much};
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
 use solidcore::blend::fillet_exact::{BlendQuadric, QuadricKind};
 use solidcore::blend::fillet_executive::api::fillet_edges;
@@ -7854,6 +7854,31 @@ fn blend_routes(
     } else {
         None
     };
+    // A band overlap on a planar wall can be a dependency, rather than a lack of room:
+    // the smaller round rolls on the larger one. Decide this before tracing both on the
+    // original wall; a hole crossing a rail must not be needed to trigger overflow-first.
+    if in_turn == InTurn::No
+        && kind == Blend::Round
+        && edges.len() == 2
+        && each.first() != each.last()
+        && edge_turns.is_empty()
+        && corners == Corners::Filled
+        && setbacks.is_empty()
+        && !any_swept(turn, edge_turns)
+    {
+        let asked = Asked {
+            order,
+            edges,
+            each: &each,
+            edge_turns,
+            split,
+        };
+        if let Some(made) = crate::attempts::run_opt("ops.blend.rolling_wall_rounds", || {
+            rolling_wall_rounds(body, asked, options)
+        })? {
+            return Ok(made);
+        }
+    }
     if in_turn == InTurn::No
         && corners == Corners::Filled
         && setbacks.is_empty()
@@ -12601,6 +12626,78 @@ fn full_round_in_turns(
     }
 }
 
+/// Unequal rounds consuming a planar wall, in the kernel's dependency order. Both picks
+/// keep their identity through the passes; the second rolls on the first round's face.
+/// A planned join is built once, without trying the opposite order or changing sizes.
+///
+/// # Errors
+/// The planned passes' refusals, or a picked edge lost between them; cancellation, running
+/// out of fuel, and a concurrent edit. No result is installed until both passes finish.
+fn rolling_wall_rounds(
+    body: &Body,
+    asked: Asked<'_>,
+    options: BlendOptions,
+) -> Result<Option<Blended>> {
+    let (snapshot, order, seen) = if let Some(order) = asked.order {
+        let (copy, mapped, seen) = body.copy_counted_with_order(order)?;
+        (copy, Some(mapped), seen)
+    } else {
+        let (copy, seen) = body.copy_counted()?;
+        (copy, None, seen)
+    };
+    let Some(places) = native_places(&snapshot, order.as_ref(), asked.edges)? else {
+        return Ok(None);
+    };
+    let sequence = with_body("rolling_wall_rounds", &snapshot, |k, b| {
+        let picked: Option<Vec<EdgeId>> = places
+            .iter()
+            .map(|&place| b.edge_list().get(place).copied())
+            .collect();
+        let Some(picked) = picked else {
+            return Ok(None);
+        };
+        exact_round::rolling_order_on(k, b, &picked, asked.each)
+    })?;
+    let Some(sequence) = sequence else {
+        return Ok(None);
+    };
+    let turned = Turned {
+        places: &places,
+        turn_of: &[Some(0), Some(1)],
+        build: TurnBuild::Blend {
+            kind: Blend::Round,
+            each: asked.each,
+            edge_turns: asked.edge_turns,
+            options,
+            split: asked.split,
+        },
+        caps: None,
+        whole: true,
+        strips: 0,
+        measured: false,
+        tag: PICKED_ID,
+        alone: false,
+        later_contact: LaterContact::Allow,
+        onto_earlier: OntoEarlier::Allowed,
+        feet: TurnFeet::AsMade,
+    };
+    let mut refused = None;
+    let Some((out, made, _)) = in_turns_noting(&snapshot, turned, &sequence, &mut refused)? else {
+        return Err(refused.map_or(
+            Error::Unsupported("a round consuming a planar wall lost a picked edge"),
+            |turn| turn.refusal,
+        ));
+    };
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(Blended {
+        dropped: vec![false; asked.edges.len()],
+        holes: Vec::new(),
+        made,
+    }))
+}
+
 /// The blend `kind` of `asked`, refused as running into walls all square to its face, cut off by
 /// them ([`round_into_wall::blend_into_walls`]). Edges in more than one run of joined edges (a
 /// window's top and bottom edges) are blended a run at a time on a copy of `body`, each run as a
@@ -12748,7 +12845,14 @@ fn blend_session(
                 if let Some(picked) = asked_edges_on(asked, order, edges) {
                     apart = only_cut_apart(k, asked, b, &picked, each)?;
                     strip = !apart
-                        && keeps_the_strip(k, asked, b, &picked, each, held_chamfers() != held)?;
+                        && keeps_the_strip(
+                            k,
+                            (asked, &*b),
+                            &picked,
+                            each,
+                            None,
+                            held_chamfers() != held,
+                        )?;
                 }
                 if apart {
                     return Ok(Err(cut_apart()));
@@ -13004,20 +13108,27 @@ fn held_chamfers() -> (u64, u64) {
 /// `sizes`, kept the strip beside it instead of the body ([`takes_too_much`]). One that was `held` can
 /// be built another way, so taking too much is enough; another has to have lost most of the body. The
 /// volume of a body of many faces is measured only for one held, or that lost half of its faces: a
-/// strip has few.
+/// strip has few. `by_angle` is the first face of each edge and the angle to it, where the second size
+/// is one.
 fn keeps_the_strip(
     k: &Kernel,
-    before: &Brep,
-    after: &Brep,
+    (before, after): (&Brep, &Brep),
     picked: &[EdgeId],
     sizes: &[f64],
+    by_angle: Option<(&[FaceId], f64)>,
     held: bool,
 ) -> solidcore::Result<bool> {
     let (was, now) = (before.face_list().len(), after.face_list().len());
     if !held && was > FEW_FACES && 2 * now >= was {
         return Ok(false);
     }
-    let taken = takes_too_much(k, before, after, picked, sizes)?;
+    let strip = match (by_angle, sizes) {
+        (Some((first, angle)), &[distance, ..]) => {
+            strip_by_angle(k, before, picked, first, distance, angle)?
+        }
+        _ => None,
+    };
+    let taken = takes_too_much(k, before, after, picked, sizes, strip)?;
     Ok(taken.is_some_and(|share| held || share > 0.5))
 }
 
@@ -19441,12 +19552,13 @@ fn chamfer_sides_session(
             let made = done(k, b, expect, contract)?;
             // (not upstream, solidcraft#43332) refused, so the body is put back
             if let (Some(asked), Ok(())) = (&asked, &made) {
-                let most = match second {
-                    ChamferSecond::Distance(other) => distance.max(other),
-                    ChamferSecond::Angle(_) => distance,
+                let (most, by_angle) = match second {
+                    ChamferSecond::Distance(other) => (distance.max(other), None),
+                    ChamferSecond::Angle(angle) => (distance, Some((faces.as_slice(), angle))),
                 };
                 let sizes = vec![most; picked.len()];
-                if keeps_the_strip(k, asked, b, &picked, &sizes, held_chamfers() != held)? {
+                let held = held_chamfers() != held;
+                if keeps_the_strip(k, (asked, &*b), &picked, &sizes, by_angle, held)? {
                     return Ok(Err(strip_kept()));
                 }
             }

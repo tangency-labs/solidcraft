@@ -21,7 +21,7 @@
 //! | [`edge_crossing_on_face`] | not upstream: where a curve meets an edge, solved on one of the edge's faces |
 //! | [`vertex_on_edge`] | not upstream: whether a vertex lies on an edge within the two's tolerances |
 //! | [`closest_to_members`], [`closest_to_points`], [`edge_curve_copy`] | not upstream: `ShapeCurveSolve`/`ShapePointSolve` minimum of a curve or points against faces and edges |
-//! | [`closest_between_faces`] | not upstream: selected-shape minimum on trimmed faces and their boundaries |
+//! | [`closest_between_faces`], [`faces_within`] | not upstream: selected-shape minimum on trimmed faces and their boundaries, and whether it is within a reach |
 //! | [`point_distance`], [`vertex_distance`], [`edge_face_gap_samples`], [`edgeuse_face_frame`] | not upstream: certified distances (the last on `SmCrvSrfGapFunction`'s samples) |
 //! | [`FacePointCandidates`] | not upstream: cached kernel face boxes for narrowing point queries |
 //! | [`face_normal_at_point`], [`face_parameters_at_point`], [`face_normal_at_uv`], [`face_normal_at_clamped_uv`], [`face_normal_at_vertex`] | not upstream: trimmed-face membership and the normal in the chosen use's sense |
@@ -1984,10 +1984,7 @@ pub fn closest_between_faces(
     first: &[FaceId],
     second: &[FaceId],
 ) -> Result<MembersClosest> {
-    let first: Vec<FaceKey> = first.iter().map(|f| (id, *f)).collect();
-    let second: Vec<FaceKey> = second.iter().map(|f| (id, *f)).collect();
-    let first = Shape::new(k, &(id, &*brep), &[], &first, &[], &[])?;
-    let second = Shape::new(k, &(id, &*brep), &[], &second, &[], &[])?;
+    let (first, second) = face_shapes(k, brep, id, first, second)?;
     let query = qbrep::BrepQuery::of_brep(brep);
     let identity = query.effective_identity();
     let objects = qbrep::LiveBrepObjects::new(brep, &identity, None)?;
@@ -2019,6 +2016,58 @@ pub fn closest_between_faces(
         on_members,
         unproved: 0.0,
     })
+}
+
+/// The shapes of two selections of faces of one B-rep, for a solve between them.
+fn face_shapes(
+    k: &mut Kernel,
+    brep: &Brep,
+    id: BrepId,
+    first: &[FaceId],
+    second: &[FaceId],
+) -> Result<(Shape, Shape)> {
+    let first: Vec<FaceKey> = first.iter().map(|f| (id, *f)).collect();
+    let second: Vec<FaceKey> = second.iter().map(|f| (id, *f)).collect();
+    Ok((
+        Shape::new(k, &(id, brep), &[], &first, &[], &[])?,
+        Shape::new(k, &(id, brep), &[], &second, &[], &[])?,
+    ))
+}
+
+/// Whether two sets of trimmed faces of one B-rep, with their boundary edges and vertices, come
+/// within `reach` of each other: whether the distance of [`closest_between_faces`] is at most
+/// `reach`, on the same exact geometry.
+///
+/// The answer costs less than the distance does. The solve starts from `reach`, so that every
+/// part of the faces farther apart than that is culled at once, and it stops at the first two
+/// points within it ([`SolutionRequested::AnyWithin`]). The nearest distance has to be told
+/// from every other near one: where two faces run beside each other at an almost even gap, that
+/// refines both along their whole length.
+///
+/// # Errors
+/// [`QueryFailure::InvalidReach`] for a `reach` that is not finite and at least zero; those of
+/// shape construction and the topology solver.
+pub fn faces_within(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    id: BrepId,
+    first: &[FaceId],
+    second: &[FaceId],
+    reach: f64,
+) -> Result<bool> {
+    if !reach.is_finite() || reach < 0.0 {
+        return Err(SolidError::query(OP, QueryFailure::InvalidReach));
+    }
+    let (first, second) = face_shapes(k, brep, id, first, second)?;
+    let query = qbrep::BrepQuery::of_brep(brep);
+    let identity = query.effective_identity();
+    let objects = qbrep::LiveBrepObjects::new(brep, &identity, None)?;
+    let options = TopologySolveOptions {
+        best_answer_so_far_sq: reach * reach,
+        ..solve_options(k, SolutionRequested::AnyWithin)
+    };
+    let solutions = TopologySolver::shape_shape_solve(k, &objects, &first, &second, options)?;
+    Ok(!solutions.as_slice().is_empty())
 }
 
 /// A forced failure of one step of [`faces_closest_distances_within`], for its own tests: the
@@ -4332,6 +4381,163 @@ pub fn edgeuse_binormal_away_from(
     Ok(Some(part))
 }
 
+/// Whether the unit vectors in `dirs` span a right angle or more (`a · b <= 1e-6` for some pair).
+fn directions_span_right_angle(dirs: &[Vec3]) -> bool {
+    const RIGHT_ANGLE_COS: f64 = 1e-6;
+    let Some(&first) = dirs.first() else {
+        return true;
+    };
+    let mut sum = Vec3::ZERO;
+    for &v in dirs {
+        if first.dot(v) <= RIGHT_ANGLE_COS {
+            return true;
+        }
+        sum += v;
+    }
+    if let Ok(mean) = unit_direction(sum) {
+        if dirs
+            .iter()
+            .all(|v| mean.dot(*v) > std::f64::consts::FRAC_1_SQRT_2 + RIGHT_ANGLE_COS)
+        {
+            return false;
+        }
+    }
+    for (i, a) in dirs.iter().enumerate() {
+        for b in dirs.iter().skip(i + 1) {
+            if a.dot(*b) <= RIGHT_ANGLE_COS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether the surfaces of `faces` in `brep` may turn back by a right angle or more over their
+/// trimmed domains (not upstream: guards the topological wrap-around check of `stop_extension`).
+///
+/// - When every face in `faces` is planar (within its face tolerance) and all lie on one plane,
+///   returns `Ok(false)`: a plane never turns back.
+/// - Otherwise, when `single_surface` is `false` (faces came from more than one source face of
+///   the extension), returns `Ok(true)` conservatively.
+/// - When `single_surface` is `true`, samples unit `u`-tangents, `v`-tangents and surface normals
+///   on a grid across each face's trimmed UV domain and returns `Ok(true)` if any family spans 90°
+///   or more (`dot <= 0`), or if any surface or derivative is degenerate.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling face id; those of face tolerance or domain queries.
+pub fn faces_turn_back(
+    k: &Kernel,
+    brep: &mut Brep,
+    faces: &[FaceId],
+    single_surface: bool,
+) -> Result<bool> {
+    const STATIONS: usize = 17;
+    if faces.is_empty() {
+        return Ok(true);
+    }
+    let mut plane_ref: Option<(Point3, Vec3, f64)> = None;
+    let mut all_coplanar = true;
+    for &f in faces {
+        let tol = face::tolerance(brep, f)?.max(1e-6);
+        let Some(surface) = face::surface(brep, f)? else {
+            return Ok(true);
+        };
+        let Ok(planar) = surface.is_planar(k, tol) else {
+            all_coplanar = false;
+            break;
+        };
+        if !planar.is_planar {
+            all_coplanar = false;
+            break;
+        }
+        let Ok(n) = unit_direction(planar.normal) else {
+            all_coplanar = false;
+            break;
+        };
+        match plane_ref {
+            None => plane_ref = Some((planar.point, n, tol)),
+            Some((p0, n0, tol0)) => {
+                let d_tol = tol.max(tol0);
+                if n0.dot(n).abs() < 1.0 - 1e-6 || (planar.point - p0).dot(n0).abs() > d_tol {
+                    all_coplanar = false;
+                    break;
+                }
+            }
+        }
+    }
+    if all_coplanar && plane_ref.is_some() {
+        return Ok(false);
+    }
+    if !single_surface {
+        return Ok(true);
+    }
+    let mut us = Vec::new();
+    let mut vs = Vec::new();
+    let mut ns = Vec::new();
+    let flags = crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags::default();
+    for &f in faces {
+        let mut dom = face::uv_domain(brep, f)?;
+        if !dom.is_init() {
+            let Ok(calc) = crate::topology::face::p1::calculate_uv_domain_from_uv_trim_curves(
+                k, brep, f, true, false, false,
+            ) else {
+                return Ok(true);
+            };
+            dom = calc.domain;
+        }
+        let Some(surface) = face::surface(brep, f)? else {
+            return Ok(true);
+        };
+        let Ok(nat) = surface.natural_uv_domain_with_nurb(k) else {
+            return Ok(true);
+        };
+        let u0 = dom.min.x.max(nat.min.x);
+        let u1 = dom.max.x.min(nat.max.x);
+        let v0 = dom.min.y.max(nat.min.y);
+        let v1 = dom.max.y.min(nat.max.y);
+        if !(u0.is_finite()
+            && u1.is_finite()
+            && v0.is_finite()
+            && v1.is_finite()
+            && u0 < u1
+            && v0 < v1)
+        {
+            return Ok(true);
+        }
+        for i in 0..STATIONS {
+            let fu = i as f64 / (STATIONS - 1) as f64;
+            let u = u0 + (u1 - u0) * fu;
+            for j in 0..STATIONS {
+                let fv = j as f64 / (STATIONS - 1) as f64;
+                let v = v0 + (v1 - v0) * fv;
+                let Ok(d) = surface.evaluate(k, Point2::new(u, v), 1, 1, flags) else {
+                    return Ok(true);
+                };
+                let (Some(du), Some(dv)) = (
+                    d.get(1).and_then(|row| row.first()).copied(),
+                    d.first().and_then(|row| row.get(1)).copied(),
+                ) else {
+                    return Ok(true);
+                };
+                let (Ok(eu), Ok(ev), Ok(n)) = (
+                    unit_direction(du),
+                    unit_direction(dv),
+                    unit_direction(du.cross(dv)),
+                ) else {
+                    return Ok(true);
+                };
+                us.push(eu);
+                vs.push(ev);
+                ns.push(n);
+            }
+        }
+    }
+    Ok(directions_span_right_angle(&us)
+        || directions_span_right_angle(&vs)
+        || directions_span_right_angle(&ns))
+}
+
 #[cfg(test)]
 mod unit_direction_tests {
     use super::*;
@@ -4350,6 +4556,24 @@ mod unit_direction_tests {
         assert!(!is_unit_direction(Vec3::new(0.0, 0.0, 2.0)));
         assert!((vertex_match_tolerance(1e-6, 10.0) - 1e-5).abs() < 1e-18);
         assert!((vertex_match_tolerance(0.0, 1e3) - 1e-5).abs() < 1e-18);
+    }
+
+    #[test]
+    fn directions_span_right_angle_checks_exact_threshold() {
+        assert!(directions_span_right_angle(&[]));
+        let at = |deg: f64| {
+            let r = deg.to_radians();
+            Vec3::new(cad_geom::det::cos(r), cad_geom::det::sin(r), 0.0)
+        };
+        assert!(!directions_span_right_angle(&[at(0.0), at(30.0)]));
+        assert!(!directions_span_right_angle(&[
+            at(-40.0),
+            at(0.0),
+            at(40.0)
+        ]));
+        assert!(directions_span_right_angle(&[at(0.0), at(90.0)]));
+        assert!(directions_span_right_angle(&[at(-50.0), at(0.0), at(50.0)]));
+        assert!(directions_span_right_angle(&[at(0.0), at(60.0), at(120.0)]));
     }
 }
 
@@ -4571,6 +4795,12 @@ mod tests {
                 (c.on_probe.distance(c.on_members) - distance).abs() <= 1e-9,
                 "{c:?}"
             );
+            for (reach, near) in [(distance + 1e-6, true), (distance - 1e-6, false)] {
+                if reach >= 0.0 {
+                    let found = faces_within(&mut k, &mut b, id, &[first], &[second], reach);
+                    assert_eq!(found.unwrap(), near, "{distance} apart, within {reach}");
+                }
+            }
             for (f, p) in [(first, c.on_probe), (second, c.on_members)] {
                 let near =
                     closest_to_members(&mut k, &mut b, id, &[f], &[], Probe::Point(p)).unwrap();
@@ -4709,6 +4939,10 @@ mod tests {
         for reach in [-1.0, f64::NAN, f64::INFINITY] {
             let e =
                 faces_closest_distances_within(&mut k, &mut b, id, &faces, &[], reach).unwrap_err();
+            named(e, QueryFailure::InvalidReach, SM_ERR);
+        }
+        for reach in [-1.0, f64::NAN, f64::INFINITY] {
+            let e = faces_within(&mut k, &mut b, id, &faces, &faces, reach).unwrap_err();
             named(e, QueryFailure::InvalidReach, SM_ERR);
         }
         let edge = get_edges(&b).unwrap()[0];

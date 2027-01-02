@@ -2733,6 +2733,38 @@ fn parallel_body_preparation_reports_errors_in_place_and_preserves_placement() {
     }
 }
 
+/// The worker that reads a part measures its exact box too, and the body keeps it: the reading
+/// thread, which asks every part's box, measured them one after another (#46028). The box is the
+/// one the body gives when it is measured afresh.
+#[test]
+fn a_part_comes_from_its_worker_with_its_box_measured() {
+    let bodies: Vec<_> = (0..4).map(|i| cylinder(Vec3::new(f64::from(i) * 20.0, 0.0, 0.0), Vec3::Z, 5.0, 12.0).unwrap()).collect();
+    let text = step_export(&bodies.iter().collect::<Vec<_>>(), "boxes").unwrap();
+    let ex = p21::parse(&text).unwrap();
+    let mut items: Vec<_> = ex.entities.iter().filter(|(_, e)| e.name() == "MANIFOLD_SOLID_BREP").map(|(id, _)| *id).collect();
+    items.sort_unstable();
+    let units = Units::default();
+    for placement in [IDENTITY, translation([10.0, 20.0, 30.0])] {
+        let jobs: Vec<_> = items
+            .iter()
+            .map(|&item| parallel::Job { source: parallel::Source::Item { item, units }, placement, check_mesh: true, alone: false })
+            .collect();
+        for workers in [1, 4] {
+            for made in parallel::bodies(&ex, &jobs, workers) {
+                let Ok(made) = made else { panic!("a part was not read") };
+                assert!(made.body.has_cached_exact_bounds(), "{workers} workers");
+                let kept = made.body.exact_bounds().unwrap();
+                let afresh = Body::from_record(made.body.record().clone()).unwrap().exact_bounds().unwrap();
+                // (a moved part's box is its part's box moved: the last digit can differ)
+                assert!(kept.min.dist(afresh.min) < 1e-9 && kept.max.dist(afresh.max) < 1e-9, "{kept:?} {afresh:?}");
+            }
+        }
+    }
+    let serial = step_import_with_workers(&text, 1).unwrap();
+    assert!(serial.bodies.iter().all(|b| b.body.has_cached_exact_bounds()));
+    assert_same_import(&serial, &step_import_with_workers(&text, 4).unwrap());
+}
+
 #[test]
 fn parallel_curved_import_keeps_face_colours_and_exact_display_meshes() {
     let bodies: Vec<_> = (0..8)
@@ -3493,6 +3525,18 @@ fn a_blend_that_fails_beside_a_loose_imported_edge_names_that_edge() {
     let want = 6000.0 - 20.0 * (1.0 - std::f64::consts::FRAC_PI_4);
     // The bow adds at most its height over the 20 × 30 mm top.
     assert!((measure(&rounded).unwrap().volume - want).abs() < 600.0 * 2e-4, "{want}");
+}
+
+/// #42020: after Delete Face takes the bottom away, the faces at the loose edge are still the
+/// file's, so a fillet refused there still names that edge.
+#[test]
+fn a_blend_refused_after_delete_face_still_names_the_loose_imported_edge() {
+    let part = accepted_part(&block_with_an_edge_bowed_off_its_top(2e-4));
+    let bottom = crate::surfaces::nearest_face(&part, Vec3::new(10.0, 15.0, 0.0)).unwrap();
+    let open = crate::remove_faces(&part, &[bottom]).unwrap();
+    assert!(open.is_surface() && open.face_count() == 5);
+    let said = fillet(&open, &[Vec3::new(10.0, 0.0, 10.0)], 1.0).unwrap_err().to_string();
+    assert!(said.contains("the edge at (10.000, 0.000, 10.000) meets its faces only to within "), "{said}");
 }
 
 /// #39712: the fillet of an edge 300 times the file's accuracy off its face is built, and the
@@ -17980,6 +18024,80 @@ fn a_shallow_cone_stays_a_cone_whatever_accuracy_its_file_states() {
             }
         }
     }
+}
+
+/// A torus (major radius 10, minor 2) written as one rational B-spline surface closed on
+/// itself both ways, as Open CASCADE writes one (periodic knots, three spans a circle, twelve
+/// decimals): its
+/// only face either without bounds (as SolidWorks writes it) or between its two seams used
+/// both ways.
+fn bspline_torus_step(bounded: bool) -> String {
+    let s = 3.0_f64.sqrt();
+    let circle = [(1., 0.), (1., s), (-0.5, s / 2.), (-2., 0.), (-0.5, -s / 2.), (1., -s), (1., 0.)];
+    let weight = |k: usize| if k.is_multiple_of(2) { 1. } else { 0.5 };
+    let (mut entities, mut points, mut weights) = (String::new(), Vec::new(), Vec::new());
+    for (i, (x, y)) in circle.iter().enumerate() {
+        let (mut row, mut row_weights) = (Vec::new(), Vec::new());
+        for (j, (a, b)) in circle.iter().enumerate() {
+            let id = 100 + 7 * i + j;
+            let r = 10. + 2. * a;
+            entities += &format!("#{id}=CARTESIAN_POINT('',({:.12},{:.12},{:.12}));\n", r * x, r * y, 2. * b);
+            row.push(format!("#{id}"));
+            row_weights.push(format!("{:.16}", weight(i) * weight(j)));
+        }
+        points.push(format!("({})", row.join(",")));
+        weights.push(format!("({})", row_weights.join(",")));
+    }
+    let t = std::f64::consts::TAU / 3.;
+    let knots = format!("({:.12},0.,{t:.12},{:.12},{:.12},{:.12})", -t, 2. * t, 3. * t, 4. * t);
+    entities += &format!(
+        "#1=(BOUNDED_SURFACE() B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,.T.,.T.,.F.) B_SPLINE_SURFACE_WITH_KNOTS((1,2,2,2,2,1),(1,2,2,2,2,1),{knots},{knots},.UNSPECIFIED.) GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_SURFACE(({})) REPRESENTATION_ITEM('') SURFACE());\n",
+        points.join(","),
+        weights.join(","),
+    );
+    let bounds = if bounded {
+        // The two seams are the net's first column (round the axis) and first row (round the tube).
+        for (id, step) in [(2, 7), (3, 1)] {
+            let ids = (0..7).map(|k| format!("#{}", 100 + step * k)).collect::<Vec<_>>().join(",");
+            entities += &format!(
+                "#{id}=(BOUNDED_CURVE() B_SPLINE_CURVE(2,({ids}),.UNSPECIFIED.,.T.,.F.) B_SPLINE_CURVE_WITH_KNOTS((1,2,2,2,2,1),{knots},.UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE((1.,0.5,1.,0.5,1.,0.5,1.)) REPRESENTATION_ITEM(''));\n"
+            );
+        }
+        entities += "#4=VERTEX_POINT('',#100);\n#5=EDGE_CURVE('',#4,#4,#2,.T.);\n#6=EDGE_CURVE('',#4,#4,#3,.T.);\n\
+            #7=ORIENTED_EDGE('',*,*,#5,.F.);\n#8=ORIENTED_EDGE('',*,*,#6,.F.);\n#9=ORIENTED_EDGE('',*,*,#5,.T.);\n\
+            #10=ORIENTED_EDGE('',*,*,#6,.T.);\n#11=EDGE_LOOP('',(#7,#8,#9,#10));\n#12=FACE_BOUND('',#11,.T.);\n";
+        "#12"
+    } else {
+        ""
+    };
+    format!(
+        "{HEAD}{entities}#13=ADVANCED_FACE('',({bounds}),#1,.T.);\n#14=CLOSED_SHELL('',(#13));\n#15=MANIFOLD_SOLID_BREP('Ring',#14);\n#16=SHAPE_REPRESENTATION('',(#15),$);\n{TAIL}"
+    )
+}
+
+fn assert_whole_torus(text: &str) {
+    let imp = step_import(text).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    let body = &imp.bodies[0];
+    assert!(body.closed);
+    let m = measure(&body.body).unwrap();
+    let pi = std::f64::consts::PI;
+    let (volume, area) = (2. * pi * pi * 10. * 4., 4. * pi * pi * 10. * 2.);
+    assert!(rel(m.volume, volume) < 1e-6, "volume {} vs {volume}", m.volume);
+    assert!(rel(m.area, area) < 1e-6, "area {} vs {area}", m.area);
+    let mesh = body.body.mesh(&crate::MeshTolerance::chord(2e-3)).unwrap();
+    assert!(!mesh.positions.is_empty() && !mesh.triangles.is_empty());
+}
+
+#[test]
+fn a_spline_torus_without_face_bounds_imports_as_a_whole_ring() {
+    assert_whole_torus(&bspline_torus_step(false));
+}
+
+#[test]
+fn a_spline_torus_bounded_by_its_seams_imports_as_a_whole_ring() {
+    assert_whole_torus(&bspline_torus_step(true));
 }
 
 /// #38224, `issue_38224.step`: a 45 x 58.504805 x 41.5471 mm block whose twelve edges bow

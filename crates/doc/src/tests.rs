@@ -8195,6 +8195,17 @@ fn a_surface_tool_face_is_a_pick_on_its_own_body() {
             vec![tool],
             [Some("T"), None],
         ),
+        // The reference face of an Angle extension comes first, on the body that is extended (#35407).
+        (
+            serde_json::json!({"type": "surface_extend", "body": "B", "edges": [[0, 0, 0]], "distance": "0 mm", "face": [1, 2, 3], "up_to": {"face": at}}),
+            vec![face, tool],
+            [Some("B"), Some("T")],
+        ),
+        (
+            serde_json::json!({"type": "surface_extend", "body": "B", "edges": [[0, 0, 0]], "distance": "1 mm", "face": [1, 2, 3]}),
+            vec![face],
+            [Some("B"), None],
+        ),
         (
             serde_json::json!({"type": "split_face", "body": "B", "faces": [[1, 2, 3]], "plane": plane, "tool": at}),
             vec![face, tool],

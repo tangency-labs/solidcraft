@@ -647,6 +647,38 @@ fn dialog_ok_finishes_the_drawing_and_not_the_tool_under_it() {
     assert_eq!(tool(&h), before);
 }
 
+/// Ctrl+S while words are typed on the picture saves the design. The words, and the Extrude under
+/// them, go on.
+#[test]
+fn a_save_from_the_words_being_typed_leaves_them_open() {
+    let mut h = extruding();
+    h.app.home.open = false;
+    let path = h.dir.join("block.sc");
+    h.app.run("file.save_as", json!({"path": path})).unwrap();
+    h.app.session.doc_mut().name.push('2');
+    assert!(h.app.session.is_dirty());
+    opened(&mut h, COMMAND);
+    click(&mut h, "annotate:text");
+    h.frames(2);
+    let at = picture_rect().lerp_inside(vec2(0.4, 0.4));
+    h.call("ui.click", json!({"x": at.x, "y": at.y}));
+    h.frames(3);
+    h.call("ui.text", json!({"text": "too"}));
+    h.frames(2);
+    h.call("ui.key", json!({"key": "S", "cmd": true}));
+    h.frames(6);
+    h.settle();
+    assert!(!h.app.session.is_dirty(), "{:?}", h.app.status);
+    h.call("ui.text", json!({"text": " thin"}));
+    h.frames(2);
+    h.call("ui.key", json!({"key": "Enter"}));
+    h.frames(3);
+    let said = markup::open(&h.app).unwrap().marks().first().and_then(|mark| mark.text.clone());
+    assert_eq!(said.as_deref(), Some("too thin"));
+    close(&mut h.app);
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Extrude { distance, .. } if distance == "37.5"));
+}
+
 /// While the picture is awaited the compass is in it and turns nothing, and a trackpad gesture that was
 /// under way is over when the drawing closes.
 #[test]
