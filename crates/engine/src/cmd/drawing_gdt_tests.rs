@@ -6038,6 +6038,46 @@ fn a_rounded_corners_radius_and_a_shelled_rounds_inner_rim_are_in_step() {
     assert_eq!(faces, &["CYLINDRICAL_SURFACE 18"], "{reply}");
 }
 
+/// A groove cut later parts the hole's wall in two, and its name then finds no single face (#46904). A Ø
+/// on the edge it shares with its chamfer or round was written on both, and is on the wall's piece there.
+#[test]
+fn a_diameter_beside_a_chamfer_stays_on_the_wall_that_a_later_groove_parts() {
+    for (command, size) in [("solid.chamfer", "distance"), ("solid.fillet", "radius")] {
+        let mut s = model_fixture();
+        run(&mut s, command, json!({"edges": [[34, 0, 15]], size: 1}));
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        let rim = json!([{"edge": [34, 1, 15], "body": "Box"}]);
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": rim, "type": "diameter", "text_at": [60, 30]}));
+        let groove = json!({"radius": 9, "height": 4, "base": [40, 15, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]});
+        run(&mut s, "solid.cylinder", groove);
+        let (reply, written, _) = pmi_written(&mut s, json!({}));
+        let [(_, faces)] = written.as_slice() else { panic!("{command}, one size: {reply}") };
+        assert_eq!(faces, &["CYLINDRICAL_SURFACE 6"], "{command}: {reply}");
+    }
+}
+
+/// A tolerance of 0, as one at maximum material can be, isn't written yet: it is listed in `not_written`,
+/// and the file is written with the Ø it is on. The kernel refused the whole file for it.
+#[test]
+fn a_tolerance_of_0_is_left_out_of_step_and_the_rest_is_written() {
+    for (chamfered, rim) in [(false, [34, 0, 15]), (true, [33, 0, 15])] {
+        let mut s = model_fixture();
+        if chamfered {
+            run(&mut s, "solid.chamfer", json!({"edges": [[34, 0, 15]], "distance": 1}));
+        }
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        let rim = json!([{"edge": rim, "body": "Box"}]);
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": rim, "type": "diameter", "text_at": [60, 30]}));
+        let mut frame = json!({"plane": plane, "controls": {"dimension": "k1"}, "at": [70, 10], "characteristic": "straightness"});
+        frame.as_object_mut().unwrap().extend(json!({"tolerance_mm": 0, "diameter": true, "material": "maximum"}).as_object().unwrap().clone());
+        run(&mut s, "annotation.frame.add", frame);
+        let (reply, written, _) = pmi_written(&mut s, json!({}));
+        assert!(written.len() == 1 && reply["dimensions"] == 1 && reply["tolerances"] == 0, "chamfered {chamfered}: {reply}");
+        let left_out = reply["not_written"].as_array().unwrap();
+        assert!(left_out.len() == 1 && left_out[0].as_str().unwrap().contains("a tolerance of 0"), "chamfered {chamfered}: {reply}");
+    }
+}
+
 /// A distance from the centre of a circle on a chamfer, a round or a cone isn't written, as only a
 /// cylinder's axis is: it is listed in `not_written`, and the file is written with the circle's Ø. The
 /// kernel refused the whole file for a hole cut as a cone.
@@ -6045,9 +6085,9 @@ fn a_rounded_corners_radius_and_a_shelled_rounds_inner_rim_are_in_step() {
 fn a_distance_from_a_centre_on_no_cylinder_is_left_out_of_step_and_the_rest_is_written() {
     let cone = json!({"radius": 10, "top_radius": 7, "height": 40, "base": [40, 0, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]});
     let cases = [
+        ("solid.cone", cone, [30, 0, 15], "CONICAL_SURFACE"),
         ("solid.chamfer", json!({"edges": [[34, 0, 15]], "distance": 1}), [33, 0, 15], "CONICAL_SURFACE"),
         ("solid.fillet", json!({"edges": [[34, 0, 15]], "radius": 1}), [33, 0, 15], "TOROIDAL_SURFACE"),
-        ("solid.cone", cone, [30, 0, 15], "CONICAL_SURFACE"),
     ];
     for (command, params, rim, surface) in cases {
         let mut s = model_fixture();
