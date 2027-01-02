@@ -43,7 +43,7 @@ fn schemas_and_the_key_check_agree() {
         "units",
     ];
     assert_keys(input_schema_for::<DrawingCreateParams>(), &create);
-    assert_keys(input_schema_for::<DrawingOpenParams>(), &["drawing", "reply"]);
+    assert_keys(input_schema_for::<DrawingOpenParams>(), &["drawing", "reply", "sheet"]);
     let set = [
         "alternate_unit",
         "dates",
