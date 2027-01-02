@@ -1665,6 +1665,9 @@ struct ConcaveTrim {
     keep_edges: std::cell::Cell<bool>,
     /// The pieces of the chain taken off the seams between them ([`off_short_seam_pieces`]).
     pieces: PieceLength,
+    /// Whether the blend is a turn of another: its overflowing rounds are then not built one after
+    /// the other ([`groups_in_turns`]).
+    in_turn: InTurn,
     /// Its concave rounds ride a sharp edge partway ([`EdgeOverflow::RideEdges`]).
     ride_edges: bool,
     /// Its sessions' sides at a joint of the blend (#20018).
@@ -1788,6 +1791,7 @@ impl ConcaveTrim {
             dropped_input: std::cell::RefCell::new(None),
             keep_edges: std::cell::Cell::new(true),
             pieces: PieceLength::Short,
+            in_turn: InTurn::No,
             ride_edges: false,
             at_joints: JointSides::Kept,
             kept_at_a_joint: std::cell::Cell::new(false),
@@ -1815,6 +1819,12 @@ impl ConcaveTrim {
     /// This trim, its blend's concave edges each one edge across the seams that split them.
     fn off_seams(mut self) -> Self {
         self.pieces = PieceLength::AnyConcave;
+        self
+    }
+
+    /// This trim, its blend a turn of another as `in_turn` says.
+    fn turning(mut self, in_turn: InTurn) -> Self {
+        self.in_turn = in_turn;
         self
     }
 
@@ -4052,6 +4062,50 @@ fn overflow_first_split(
             rest.push(i);
         }
     }
+    // overflowing rounds whose edges share nothing, one group after the other, on a copy. Not in a
+    // turn of another blend: on a part healed over a consumed face the new corner can lie far
+    // outside the part, where its round takes nearly all of it
+    let mut groups = groups_apart(&mut fresh, &again, &goes_first, &pairs)?;
+    if groups.len() > 1 && trim.in_turn == InTurn::No {
+        if !rest.is_empty() {
+            groups.push(rest.clone());
+        }
+        let copy = brep_copy(k, &fresh)?;
+        let mut ended = None;
+        let kept = kept_or_put_back(k, &mut Stopped::default(), trim, |k, _| {
+            let (made, gone) = match groups_in_turns(
+                k, copy, &groups, sizes, section, turn, edge_turns, expect, contract, trim,
+            )? {
+                Ok(made) => made,
+                Err(e) => {
+                    if matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) {
+                        ended = Some(e);
+                    }
+                    return Ok(Err(()));
+                }
+            };
+            // a pick with nothing left is dropped only where the passes below would drop it too
+            if gone.contains(&true) {
+                let run_on = rounds_run_into(k, &mut fresh, &again, sizes, &goes_first)?;
+                let lost = |i: usize| gone.get(i) == Some(&true);
+                if run_on.into_iter().any(lost)
+                    || solidcore::blend::run_out::leaves_sharp(k, b, edges, sizes, &gone)?.is_some()
+                {
+                    return Ok(Err(()));
+                }
+            }
+            Ok(Ok((made, gone)))
+        })?;
+        if let Some((made, gone)) = kept {
+            for (to, from) in dropped.iter_mut().zip(gone) {
+                *to = from;
+            }
+            return Ok(Ok(made));
+        }
+        if let Some(e) = ended {
+            return Ok(Err(e));
+        }
+    }
     if lead.is_empty() || rest.is_empty() {
         // a single pass: its rounds go together
         let sizes: Vec<f64> = sizes.to_vec();
@@ -4307,6 +4361,124 @@ fn overflow_first_split(
     }
     untagged_under(&mut fresh, PASS_PICKED_ID)?;
     Ok(Ok(fresh))
+}
+
+/// The picks that go first (`goes_first`, by their places in `edges`), in groups whose edges share
+/// no vertex and no face with another group's and are in no pair of `coupled` with them, the groups
+/// in the order of the body's edges. Bands on a face that two edges share are
+/// judged there in one pass, which refuses those that overlap.
+///
+/// # Errors
+/// Those of the topology lookups.
+fn groups_apart(
+    b: &mut Brep,
+    edges: &[EdgeId],
+    goes_first: &[bool],
+    coupled: &[(usize, usize)],
+) -> solidcore::Result<Vec<Vec<usize>>> {
+    let mut groups: Vec<(Vec<usize>, Vec<EntityRef>)> = Vec::new();
+    for (i, (&e, &first)) in edges.iter().zip(goes_first).enumerate() {
+        if !first {
+            continue;
+        }
+        let (start, end) = edge::start_end_vertices(b, e)?;
+        let mut picks = vec![i];
+        let mut touched: Vec<EntityRef> = start
+            .into_iter()
+            .chain(end)
+            .map(EntityRef::Vertex)
+            .chain(edge::faces(b, e, None)?.into_iter().map(EntityRef::Face))
+            .collect();
+        let (joined, apart): (Vec<_>, Vec<_>) = groups.into_iter().partition(|(others, at)| {
+            at.iter().any(|t| touched.contains(t))
+                || coupled.iter().any(|&(a, z)| {
+                    (a == i && others.contains(&z)) || (z == i && others.contains(&a))
+                })
+        });
+        for (others, at) in joined {
+            picks.extend(others);
+            touched.extend(at);
+        }
+        picks.sort_unstable();
+        groups = apart;
+        groups.push((picks, touched));
+    }
+    // the body's own edge order, so that the turns do not depend on the order of selection
+    let place = |picks: &Vec<usize>| {
+        let is_one = |e: &EdgeId| picks.iter().any(|&i| edges.get(i) == Some(e));
+        b.edge_list().iter().position(is_one)
+    };
+    groups.sort_by_cached_key(|(picks, _)| place(picks));
+    Ok(groups.into_iter().map(|(picks, _)| picks).collect())
+}
+
+/// The rounds of `groups` ([`groups_apart`], and last the picks that do not go first) on `b`, a copy
+/// of the input whose edges carry their picks' tags ([`Picked`]), one group after the other. In one
+/// pass no corner and no common face trims two rounds of two groups, so where both run on past
+/// their faces and cross, each is left whole and the body crosses itself. A later group is handed
+/// the faces of the earlier ones and is trimmed by them. The result is untagged and has passed the
+/// operation's own check; with it, which picks had nothing left to round. A refusal where a group is
+/// refused or that check fails.
+///
+/// # Errors
+/// Those of the passes and of the check.
+#[allow(clippy::too_many_arguments)] // as overflow_first
+fn groups_in_turns(
+    k: &mut Kernel,
+    mut b: Brep,
+    groups: &[Vec<usize>],
+    sizes: &[f64],
+    section: fn(&[f64]) -> Section<'_>,
+    turn: Turn,
+    edge_turns: &[EdgeEndTurns],
+    expect: Expect,
+    contract: Contract,
+    trim: &ConcaveTrim,
+) -> solidcore::Result<Result<(Brep, Vec<bool>)>> {
+    let proved = proved_as_given(k, &b, expect, contract)?;
+    let mut gone = vec![false; sizes.len()];
+    let mut made: Vec<FaceId> = Vec::new();
+    for group in groups {
+        let (mut left, mut left_sizes, mut left_turns) = (Vec::new(), Vec::new(), Vec::new());
+        for &i in group {
+            let pieces: Vec<EdgeId> = b
+                .edge_list()
+                .iter()
+                .copied()
+                .filter(|&e| picked_under(&b, e, PASS_PICKED_ID).is_some_and(|(_, p)| p == i))
+                .collect();
+            if let Some(flag) = gone.get_mut(i) {
+                *flag = pieces.is_empty();
+            }
+            let size = sizes.get(i).copied().unwrap_or(0.0);
+            left_sizes.extend(pieces.iter().map(|_| size));
+            if let Some(&et) = edge_turns.get(i) {
+                left_turns.extend(pieces.iter().map(|&e| (e, et)));
+            }
+            left.extend(pieces);
+        }
+        if left.is_empty() {
+            continue;
+        }
+        let pass = together(
+            &left,
+            section(&left_sizes),
+            turn,
+            &left_turns,
+            &made,
+            contract,
+            trim,
+        );
+        let faces = match pass_or_refuse(k, &mut b, pass)? {
+            Ok(done) => done.faces,
+            Err(e) => return Ok(Err(e)),
+        };
+        // a later group may have taken a face of an earlier one whole
+        made.retain(|f| b.face_list().contains(f));
+        made.extend(faces);
+    }
+    untagged_under(&mut b, PASS_PICKED_ID)?;
+    Ok(finish(k, b, proved)?.map(|b| (b, gone)))
 }
 
 /// What a step beside a blend already made gave; none where it failed, so that the blend stands.
@@ -6246,6 +6418,7 @@ fn chords_as_balls(
                 &std::cell::Cell::new(false),
                 &std::cell::Cell::new(false),
                 &std::cell::Cell::new(PolygonLimit::default()),
+                InTurn::No,
             )
         })?;
         let found = read_body("rounds_beside", &copy, |_, b| {
@@ -7077,7 +7250,8 @@ pub fn edge_rides_left() -> u64 {
 }
 
 /// Whether [`blend_impl_in`] builds one turn of [`crossing_in_turns`] or
-/// [`turned_over_in_turns`] (or [`chamfer_sides_impl`] one of [`sides_turned_over_in_turns`]),
+/// [`turned_over_in_turns`], or the healed part of [`consume::blend_consuming_faces`] (or
+/// [`chamfer_sides_impl`] one of [`sides_turned_over_in_turns`]),
 /// which is never itself built in turns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InTurn {
@@ -8215,6 +8389,7 @@ fn blend_routes(
             &met_a_turn,
             &unmapped_edge,
             &limit,
+            in_turn,
         )
     });
     // (not upstream) a narrow strip's two long edges rounded with an end edge of it, which the
@@ -8301,6 +8476,7 @@ fn blend_routes(
                     &met_a_turn,
                     &unmapped_edge,
                     &limit,
+                    in_turn,
                 )
             }) {
                 Ok(made) => Ok(made),
@@ -8387,6 +8563,7 @@ fn blend_routes(
                     &std::cell::Cell::new(false),
                     &unmapped_edge,
                     &limit,
+                    in_turn,
                 );
                 tried.end(&session);
                 match session {
@@ -12703,6 +12880,7 @@ fn blend_session(
     met_a_turn: &std::cell::Cell<bool>,
     unmapped_edge: &std::cell::Cell<bool>,
     limit: &std::cell::Cell<PolygonLimit>,
+    in_turn: InTurn,
 ) -> Result<Blended> {
     let run = |crossing: &mut Vec<[usize; 2]>, trim: &ConcaveTrim| {
         // (not upstream, solidcraft#45899) what is no result without another edge's blend is kept
@@ -12886,6 +13064,7 @@ fn blend_session(
     let whole_blend = |sides: JointSides, crossing: &mut Vec<[usize; 2]>| -> Result<Blended> {
         let trim = ConcaveTrim::on()
             .overflowing(overflow)
+            .turning(in_turn)
             .riding(options.edge_overflow)
             .joining(sides);
         let tried = crate::attempts::begin("ops.session.run");
@@ -12910,6 +13089,7 @@ fn blend_session(
                 let mut crossed = Vec::new();
                 let trim = ConcaveTrim::on()
                     .overflowing(overflow)
+                    .turning(in_turn)
                     .off_seams()
                     .joining(sides);
                 match crate::attempts::run("ops.session.edge_whole", || run(&mut crossed, &trim)) {
@@ -12938,6 +13118,7 @@ fn blend_session(
                         crossing,
                         &ConcaveTrim::with(false)
                             .overflowing(overflow)
+                            .turning(in_turn)
                             .joining(sides),
                     )
                 })

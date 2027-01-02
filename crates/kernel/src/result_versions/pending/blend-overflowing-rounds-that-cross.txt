@@ -1,0 +1,1 @@
+blend: two rounds on edges that do not touch, each wider than the wall beside it, are trimmed by each other where they cross past a corner of the body; a flap of one of them stuck out there, and the volume was wrong (#44575)

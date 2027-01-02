@@ -1413,6 +1413,16 @@ blend is built on its faces continued past the rim and trimmed along its crease 
 S ∩ X. For a plane X the crease is exact (a line on a cylinder, a conic on a cone); otherwise it is
 certified. This replaces building a blend and subtracting the overflow afterwards.
 
+Several blends that overflow are built before those that fit. Where their edges share no vertex and
+no face, and none is coupled to another at a mitre or an end, they are built one after the other: no
+corner trims two such blends, which can still cross past a corner of the body. Each is
+handed the faces of the earlier ones and is trimmed by them. Blends whose edges do share something
+are built together. Where a turn is refused, all are built in one pass. A blend that is itself a turn,
+or that is built on a part healed over a consumed face, is never built this way: the healed corner can
+lie far outside the part, and its round would take nearly all of it. Tests: `blend_overflow_first.rs`
+`two_overflowing_rounds_that_cross_past_a_corner_are_trimmed_by_each_other` and
+`two_uprights_that_consume_their_wall_beside_a_top_edge_are_refused`.
+
 ![Cross-section of a round whose rail would land past a narrow top face, trimmed where it meets the cliff wall.](generic-blend/overflow-crease.svg)
 
 *Figure 7. Keep the blend: the round keeps its radius and is trimmed in place at its crease with the

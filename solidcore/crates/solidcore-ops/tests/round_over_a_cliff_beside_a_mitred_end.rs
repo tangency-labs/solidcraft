@@ -309,13 +309,19 @@ fn section(r: f64) -> f64 {
 
 /// The front and rear blends of one side, of their own sizes and rounds too, run on past the narrow
 /// face between them (tangency-labs/solidcore#3497). While they stay apart, each takes what it
-/// takes alone. Once they reach each other they are refused: built, what both take would be
-/// taken off twice, in a body the full check passes. The left and right blends never meet.
+/// takes alone. Once two chamfers reach each other they are refused: built, what both take would be
+/// taken off twice, in a body the full check passes. Two rounds that reach each other are built one
+/// after the other, and what both take is taken off once. The left and right blends never meet.
 ///
 /// Each volume of a pair of chamfers is integrated as in `blend_chamfer_corner.rs`
-/// `separate_chamfers_run_past_narrow_end_faces_together`.
+/// `separate_chamfers_run_past_narrow_end_faces_together`. A round takes, at each (x, y), what lies
+/// above its cylinder: with d1 and d2 the depths below the side and the top, whose normals are at
+/// cosine c, and p = r - d1, q = r - d2, the cylinder is p^2 + q^2 - 2 c p q = (1 - c^2) r^2, so
+/// q = c p + sqrt((1 - c^2) (r^2 - p^2)). The rear round is the front one mirrored in y = 5. Both
+/// take the smaller of the two heights. Gauss's rule over x and y, between the profile's breaks:
+/// the overlap is 0.0000486 at 1.2, 0.0051490 at 1.5 and 0.0298597 at 1.8.
 #[test]
-fn blends_that_reach_each_other_past_narrow_end_faces_are_refused() {
+fn blends_that_reach_each_other_past_narrow_end_faces_take_what_both_take_once() {
     all_fixes();
     let blended = |kind: Blend, picked: &[usize], sizes: &[f64]| {
         let (body, picks) = sloped_edges_with_narrow_ends();
@@ -361,10 +367,18 @@ fn blends_that_reach_each_other_past_narrow_end_faces_are_refused() {
         (whole - two - 2.0 * (whole - one)).abs() < 1e-8,
         "{whole} {one} {two}"
     );
-    for r in [1.2, 1.5, 1.8] {
-        assert!(blended(Blend::Round, &[0], &[r]).is_some(), "{r}");
-        let got = blended(Blend::Round, &[0, 1], &[r]);
-        assert!(got.is_none(), "{r}: {got:?}");
+    for (r, one, both) in [
+        (1.2, 101.587_291_3, 100.493_387_2),
+        (1.5, 100.925_902_9, 99.175_710_8),
+        (1.8, 100.087_264_5, 97.523_144_7),
+    ] {
+        for (picked, want) in [(&[0][..], one), (&[0, 1], both), (&[1, 0], both)] {
+            let got = blended(Blend::Round, picked, &[r]);
+            assert!(
+                got.is_some_and(|v| (v - want).abs() < 5e-7),
+                "{picked:?} {r}: {got:?} vs {want}"
+            );
+        }
     }
 }
 

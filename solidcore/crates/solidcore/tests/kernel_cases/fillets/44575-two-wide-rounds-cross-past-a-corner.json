@@ -1,0 +1,199 @@
+{
+ "area": "fillets",
+ "bodies": {
+  "b2": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 12.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        4.0,
+        8.0,
+        0.0
+       ],
+       "start": [
+        25.0,
+        0.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -5.0,
+        9.0,
+        0.0
+       ],
+       "start": [
+        4.0,
+        8.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -16.0,
+        -2.0,
+        0.0
+       ],
+       "start": [
+        -5.0,
+        9.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        8.0,
+        -9.0,
+        0.0
+       ],
+       "start": [
+        -16.0,
+        -2.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        25.0,
+        0.0,
+        0.0
+       ],
+       "start": [
+        8.0,
+        -9.0,
+        0.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b2"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b3"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b8"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [],
+       "index": 1
+      },
+      {
+       "at": [],
+       "index": 5
+      }
+     ]
+    },
+    "kind": "round",
+    "sizes": [
+     11.0,
+     11.0
+    ],
+    "turn": "mitre_first"
+   }
+  }
+ ],
+ "case": "44575-two-wide-rounds-cross-past-a-corner",
+ "expected": {
+  "body_count": 1,
+  "method": "The prism of 407.5 mm2 by 12 mm, 4890 mm3, less what the fillet takes off: the outline's area less its area without the strip of the top round and without the corner past the upright round, integrated over the height by Gauss-Legendre quadrature.",
+  "source": "analytic",
+  "sources": [
+   "https://github.com/tangency-labs/solidcraft/issues/44575"
+  ],
+  "tolerance": {
+   "abs_mm": 0.0002
+  },
+  "volume_mm3": 3268.966154,
+  "what": "an 11 mm fillet of a top edge and an upright edge that do not touch, whose rounds cross past a corner"
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "outcome": {
+  "ran": true,
+  "raw_counts": {
+   "edges": 18,
+   "faces": 8,
+   "vertices": 12
+  }
+ },
+ "records": "44575-two-wide-rounds-cross-past-a-corner.bodies.json.gz",
+ "result": [
+  {
+   "body": "P",
+   "made": "b8"
+  }
+ ],
+ "rig": {
+  "error": null,
+  "known_failing": null,
+  "measured": {
+   "area_mm2": 1385.1630424695315,
+   "body_count": 1,
+   "edges": 18,
+   "faces": 8,
+   "vertices": 12,
+   "volume_mm3": 3268.9661537913935
+  },
+  "refused_with": null,
+  "status": "pass"
+ },
+ "sources": [
+  "https://github.com/tangency-labs/solidcraft/issues/44575"
+ ],
+ "traced_ops": [
+  "extrude",
+  "tagged",
+  "blend_dropping"
+ ],
+ "ungraded": [],
+ "what": "an 11 mm fillet of a top edge and an upright edge that do not touch, whose rounds cross past a corner",
+ "why_not": []
+}
