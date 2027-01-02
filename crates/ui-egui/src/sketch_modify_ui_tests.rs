@@ -1530,7 +1530,8 @@ fn a_sketch_size_sent_as_text_is_shown_as_its_command_reads_it() {
         for (command, picks) in [("sketch.offset", 1), ("sketch.fillet", 2)] {
             let mut h = Harness::new();
             inches(&mut h);
-            h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [200, 150]})).unwrap();
+            // Small enough that a quarter of an inch is longer on screen than the shortest arrow.
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 45]})).unwrap();
             h.call("ui.view", json!({"view": "top"}));
             h.call("ui.view", json!({"view": "fit"}));
             h.settle();
@@ -1544,8 +1545,8 @@ fn a_sketch_size_sent_as_text_is_shown_as_its_command_reads_it() {
                 made.execute(&id, &params).unwrap();
             }
             let (radii, away) = sizes(&made);
-            // Besides the rectangle's own lines at 0 and 150: one each way of the bottom one.
-            let made: Vec<f64> = if picks == 2 { radii } else { away.into_iter().filter(|y| *y > 1e-6 && *y < 149.0).collect() };
+            // Besides the rectangle's own lines at 0 and 45: one each way of the bottom one.
+            let made: Vec<f64> = if picks == 2 { radii } else { away.into_iter().filter(|y| *y > 1e-6 && *y < 44.0).collect() };
             assert!(made.len() == 3 - picks && made.iter().all(|v| (v - made[0]).abs() < 1e-6), "{command}, {text}: {made:?}");
             assert!(text != "1/4" || (made[0] - 6.35).abs() < 1e-6, "{command}: {text} made {made:?}");
             let (want, twice) = (tips(&mut h, &format!("{} mm", made[0])), tips(&mut h, &format!("{} mm", 2.0 * made[0])));
