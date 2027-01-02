@@ -51,7 +51,7 @@ use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
     AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, DifferencedSpans,
     Dip, GapClosing, Grazes, HookTurns, KeptShort, Kernel, KernelOptions, Meetings, NodeEnds,
-    PoleReading, PoleReadings, UpstreamFixes,
+    PoleReading, PoleReadings, RayWidth, UpstreamFixes,
 };
 pub use solidcore::surface::sphere::BallTurn;
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
@@ -290,6 +290,39 @@ pub fn trying_sizes<R>(f: impl FnOnce() -> R) -> R {
 #[must_use]
 pub fn tries_sizes() -> bool {
     TRYING_SIZES.with(Cell::get)
+}
+
+/// Runs `f` with this thread's calls asking which solid of a body a point is in by rays no wider
+/// than the point's own tolerance (solidcore's `Kernel::ray_width`): a second try of a face's
+/// move on a body of several solids that lie on each other (tangency-labs/solidcraft#44810).
+pub fn with_rays_as_asked<R>(f: impl FnOnce() -> R) -> R {
+    asking_rays(true, f)
+}
+
+/// Runs `f` with [`with_rays_as_asked`]'s setting `on` or off for this thread's calls: work handed to
+/// another thread runs under its caller's ([`rays_as_asked`]).
+pub fn asking_rays<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RAYS_AS_ASKED.with(|t| t.set(self.0));
+        }
+    }
+    let _restore = Restore(RAYS_AS_ASKED.with(|t| t.replace(on)));
+    f()
+}
+
+/// Whether this thread's calls run so ([`with_rays_as_asked`]).
+#[must_use]
+pub fn rays_as_asked() -> bool {
+    RAYS_AS_ASKED.with(Cell::get)
+}
+
+/// How many calls this thread has made so far that ran so ([`with_rays_as_asked`]). Compared
+/// before and after a piece of work, it says whether any of its calls did.
+#[must_use]
+pub fn calls_with_rays_as_asked() -> u64 {
+    CALLS_WITH_RAYS_AS_ASKED.with(Cell::get)
 }
 
 /// How many chamfers this thread has held station by station so far
@@ -1536,8 +1569,8 @@ fn most_idle() -> usize {
 
 /// `work` on each of `items` (ops calls of its own, on bodies), the answers in the items' order:
 /// on up to [`most_idle`] threads, each running its calls as this thread's run (its fixes, its
-/// "Certify geometry", its fuel and its stop token). On one item, in the browser build (no
-/// threads), while a call profile is being collected ([`profiled`] reads this thread's) or when
+/// "Certify geometry", its rays ([`rays_as_asked`]), its fuel and its stop token). On one item,
+/// in the browser build (no threads), while a call profile is being collected ([`profiled`] reads this thread's) or when
 /// the system refuses a thread, the items run here in turn. On an error the items not yet
 /// started are skipped and the first error in the items' order is returned.
 ///
@@ -1574,7 +1607,7 @@ where
     let outputs: Vec<Mutex<Option<Result<R>>>> = (0..n).map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
-    let (fixes, certify) = (current_fixes(), certifies());
+    let (fixes, certify, rays) = (current_fixes(), certifies(), rays_as_asked());
     let (contacts, grazes) = (CONTACTS.with(|c| c.borrow().clone()), grazes());
     let (fuel, token) = (crate::fuel::current(), crate::cancel::current());
     let run_loop = || loop {
@@ -1603,9 +1636,11 @@ where
                 with_readings(ContactReadings::default().with_meetings(meetings), || {
                     reading_contacts(contacts.clone(), || {
                         holding_grazes(grazes.clone(), || {
-                            crate::fuel::within(fuel, || match &token {
-                                Some(t) => crate::cancel::within(t, run_loop),
-                                None => run_loop(),
+                            asking_rays(rays, || {
+                                crate::fuel::within(fuel, || match &token {
+                                    Some(t) => crate::cancel::within(t, run_loop),
+                                    None => run_loop(),
+                                });
                             });
                         });
                     });
@@ -1746,6 +1781,7 @@ where
         let memoize = k.memoize_curve_caches;
         let certify = k.certify_geometry;
         let trying = k.trying_size;
+        let rays = k.ray_width;
         let at_vertex = k.trims_meet_at_vertex();
         let sunk_apart = k.sunk_cylinders_apart();
         let contacts = k.contact_readings().clone();
@@ -1797,6 +1833,7 @@ where
                     wk.memoize_curve_caches = memoize;
                     wk.certify_geometry = certify;
                     wk.trying_size = trying;
+                    wk.ray_width = rays;
                     wk.set_trims_meet_at_vertex(at_vertex);
                     wk.set_sunk_cylinders_apart(sunk_apart);
                     wk.set_contact_readings(contacts);
@@ -1884,6 +1921,10 @@ thread_local! {
     static THREAD_FIXES: Cell<Option<UpstreamFixes>> = const { Cell::new(None) };
     /// Whether this thread's calls only try sizes ([`trying_sizes`]).
     static TRYING_SIZES: Cell<bool> = const { Cell::new(false) };
+    /// [`with_rays_as_asked`].
+    static RAYS_AS_ASKED: Cell<bool> = const { Cell::new(false) };
+    /// [`calls_with_rays_as_asked`].
+    static CALLS_WITH_RAYS_AS_ASKED: Cell<u64> = const { Cell::new(0) };
     /// This thread's "Certify geometry" ([`certifying`]).
     static CERTIFY: Cell<bool> = const { Cell::new(true) };
     /// Whether this thread's calls try work the body check refused again ([`second_try`]).
@@ -2412,6 +2453,11 @@ fn run_work(
     k.fixes = current_fixes();
     k.certify_geometry = certifies();
     k.trying_size = TRYING_SIZES.with(Cell::get);
+    k.ray_width = RayWidth::OfBody;
+    if rays_as_asked() {
+        k.ray_width = RayWidth::AsAsked;
+        CALLS_WITH_RAYS_AS_ASKED.with(|n| n.set(n.get() + 1));
+    }
     k.set_trims_meet_at_vertex(crate::blend::in_looser_try());
     k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone().with_grazes(&grazes())));
     k.set_sunk_cylinders_apart(SUNK_APART.with(Cell::get));

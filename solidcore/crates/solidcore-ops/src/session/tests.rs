@@ -2105,6 +2105,47 @@ fn a_try_with_a_ball_turned_starts_no_second_try_for_poles_or_splits() {
     assert!(!again());
 }
 
+/// The narrow rays of a face's second try reach the helpers its work is shared with, and a helper
+/// kernel that ran so keeps nothing of it for the next call (tangency-labs/solidcraft#44810).
+#[test]
+fn helpers_ask_with_the_callers_rays_and_keep_nothing_of_it() {
+    if most_idle() < 2 {
+        return;
+    }
+    // Two items that wait for each other: one of them always runs on a helper.
+    let both = std::sync::Barrier::new(2);
+    let mut k = fresh();
+    for on in [true, false, true, false] {
+        let width = if on {
+            RayWidth::AsAsked
+        } else {
+            RayWidth::OfBody
+        };
+        k.ray_width = width;
+        let on_kernels = run_parallel(&mut k, vec![(), ()], |k, ()| {
+            both.wait();
+            Ok((std::thread::current().id(), k.ray_width))
+        })
+        .unwrap();
+        assert_ne!(on_kernels[0].0, on_kernels[1].0);
+        assert_eq!(
+            on_kernels.iter().map(|x| x.1).collect::<Vec<_>>(),
+            [width; 2]
+        );
+
+        let on_threads = asking_rays(on, || {
+            map_parallel(vec![(), ()], |()| {
+                both.wait();
+                Ok((std::thread::current().id(), rays_as_asked()))
+            })
+        })
+        .unwrap();
+        assert_ne!(on_threads[0].0, on_threads[1].0);
+        assert_eq!(on_threads.iter().map(|x| x.1).collect::<Vec<_>>(), [on, on]);
+    }
+    assert!(!rays_as_asked());
+}
+
 /// tangency-labs/solidcraft#21194: the try with a sunk cylinder told apart from its flat face comes
 /// only after an answer that does not stand, once, and as a later try. A line in doubt starts no try
 /// of its own in it. It is not made inside a later try, and its answer counts only where it stands.

@@ -4749,6 +4749,17 @@ pub struct MemoKeyText(
     #[allow(dead_code)] pub(crate) RefCell<Option<(Box<dyn core::any::Any + Send>, String)>>,
 );
 
+/// How wide the rays are that ask which solid of a body a point is in ([`Kernel::ray_width`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RayWidth {
+    /// As wide as the body's own zone tolerance (solidcraft#42727).
+    #[default]
+    OfBody,
+    /// No wider than the tolerance the point is asked with: a point on an edge where two solids of
+    /// a body lie on each other can only be told so (solidcraft#44810).
+    AsAsked,
+}
+
 /// Per-session kernel state passed to operations (upstream `SmContext`).
 ///
 /// A `Kernel` is `Send` (it can move between threads) and holds no global state, so
@@ -4793,6 +4804,9 @@ pub struct Kernel {
     /// away (`false` by default). A chamfer's distance and angle held at every station, proved
     /// whatever [`Self::certify_geometry`], is sampled then. A caller sets it per call.
     pub trying_size: bool,
+    /// Not upstream: how wide the rays are that ask which solid of a body a point is in. A caller
+    /// sets it per call, for a second try.
+    pub ray_width: RayWidth,
     /// Opt-in fixes of upstream defects (all off: upstream behaviour).
     pub fixes: UpstreamFixes,
     /// Optional cooperative cancellation token polled at outer solver, trace, cache,
@@ -5128,6 +5142,7 @@ impl Kernel {
             memoize_curve_caches: k.memoize_curve_caches,
             certify_geometry: k.certify_geometry,
             trying_size: k.trying_size,
+            ray_width: k.ray_width,
             fixes: k.fixes,
             cancel: k.cancel.clone(),
             notify_records: crate::topology::topology::NotifyRecords::new(),
@@ -5213,7 +5228,7 @@ impl Kernel {
     /// doubt into records of its own: the operation's say which tries may help it, and a doubt
     /// about how two faces of one operand meet is none of the operation's
     /// (tangency-labs/solidcraft#42712).
-    pub(crate) fn asking_of_one_body(&self) -> (Self, f64, [bool; 17]) {
+    pub(crate) fn asking_of_one_body(&self) -> (Self, f64, [bool; 18]) {
         let mut view = self.metadata_view(&self.context);
         let own = &self.caches;
         view.caches.contacts = ContactReadings::by(ContactReading::Exact);
@@ -5257,6 +5272,7 @@ impl Kernel {
             own.closing_hairs.carried_on,
             self.certify_geometry,
             self.trying_size,
+            self.ray_width == RayWidth::AsAsked,
         ];
         (view, shift, on)
     }
@@ -5351,6 +5367,7 @@ impl Kernel {
             memoize_curve_caches: true,
             certify_geometry: true,
             trying_size: false,
+            ray_width: RayWidth::OfBody,
             fixes: UpstreamFixes::default(),
             cancel: None,
             notify_records: crate::topology::topology::NotifyRecords::new(),

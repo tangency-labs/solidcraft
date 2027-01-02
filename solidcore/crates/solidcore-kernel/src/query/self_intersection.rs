@@ -243,7 +243,7 @@ fn answer_key(
     k: &Kernel,
     brep: &Brep,
     options: &SelfIntersectionProbeOptions,
-    (shift, on): (f64, [bool; 17]),
+    (shift, on): (f64, [bool; 18]),
 ) -> Option<ContentId> {
     let SelfIntersectionProbeOptions {
         max_pair_tests,
