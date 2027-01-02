@@ -6,6 +6,7 @@
 //! | Rust | Upstream |
 //! |------|----------|
 //! | [`cavity`] | none |
+//! | [`wall_deep_cavity`] | none |
 //! | `passes_opening` (private) | none |
 //! | `sides` (private) | none |
 //! | `side_cavity` (private) | none |
@@ -69,11 +70,12 @@ use crate::boolean::api_brep::{boolean_difference, boolean_intersection, boolean
 use crate::error::{ignored, Result};
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
-use crate::math::Point3;
+use crate::math::{Point3, Vec3, EFF_ZERO};
 use crate::nurbs::math::gamma;
 use crate::offset::shell_seams::{seams_clear_of_loops, Clearance};
 use crate::offset::thin_features::TANGENT_DEG;
 use crate::query::api_queries::face_normal_at_vertex;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p2::is_manifold_solid;
 use crate::topology::edge;
@@ -403,6 +405,173 @@ pub(super) fn side_cavity(k: &mut Kernel, side: Side, options: ShellOptions) -> 
     as_it_came(k, |k| {
         isolated::private_cavity(k, &mut part, options, &open, false, LoopGaps::default())
     })
+}
+
+/// Whether face `f` of `b` stands square to the plane whose unit normal is `n`: a plane
+/// containing `n`, or a cylinder whose axis runs along it.
+fn square_to(b: &Brep, f: FaceId, n: Vec3) -> Result<bool> {
+    if let Some(q) = plane(b, f)? {
+        return Ok(q.normal.dot(n).abs() <= gamma(64));
+    }
+    Ok(match b.face(f)?.surface.as_ref().map(Surface::kind) {
+        // a cylinder is a cone of no angle
+        Some(SurfaceKind::Cone(c)) => {
+            c.semi_angle_deg() == 0.0 && c.rev().position().z_axis().cross(n).length() <= EFF_ZERO
+        }
+        _ => false,
+    })
+}
+
+/// Whether face `f` of `b` is a convex round that ends `wall` past `p` on a plane there: a
+/// torus about `p`'s normal, its tube no wider than the wall, its tube's centre at or past
+/// `p` and its far side `wall` past it, material inside the tube. Every point it cuts off
+/// lies within the wall of it, so it changes nothing in the cavity.
+fn far_round(k: &Kernel, b: &Brep, f: FaceId, p: Plane, wall: f64) -> Result<bool> {
+    let Some(SurfaceKind::Torus(torus)) = b.face(f)?.surface.as_ref().map(Surface::kind) else {
+        return Ok(false);
+    };
+    let tolerance = b.tolerance();
+    let frame = torus.base.position;
+    let (centre, axis) = (frame.origin(), frame.z_axis().unitize()?);
+    let depth = p.normal.dot(centre - p.origin);
+    if axis.cross(p.normal).length() > EFF_ZERO
+        || depth < -tolerance
+        || (depth + torus.minor_radius() - wall).abs() > tolerance
+    {
+        return Ok(false);
+    }
+    // convex: the face's normal leads away from the tube's centre circle. Read on a copy, as
+    // a normal may build UV points, which the offset must not inherit where this declines
+    let mut probe = b.clone_standing_for_self_keeping_definitions()?;
+    let Some(outer) = face2::outer_faceuse(&probe, f)? else {
+        return Ok(false);
+    };
+    let Some(&e) = face4::edges(&probe, f, None, false, None)?.first() else {
+        return Ok(false);
+    };
+    let Some(v) = edge::start_vertex(&probe, e)? else {
+        return Ok(false);
+    };
+    let at = probe.vertex(v)?.point;
+    let outward = face_normal_at_vertex(k, &mut probe, v, f, outer)?.value;
+    let radial = at - centre;
+    let radial = (radial - axis * axis.dot(radial)).unitize()?;
+    Ok(outward.dot(at - (centre + radial * torus.major_radius())) > 0.0)
+}
+
+/// The opening's plane where the open face is the floor of a recess exactly `wall` deep:
+/// one open face with one loop, every face round it standing square to it and reaching past
+/// its plane, the body reaching `wall` past that plane and no further, and each face that
+/// reaches past it square to it, a plane facing as the opening does at that depth, or a
+/// convex round ending on such a plane (`far_round`).
+fn wall_deep_floor(k: &Kernel, b: &Brep, open: &[FaceId], wall: f64) -> Result<Option<Plane>> {
+    let &[floor] = open else {
+        return Ok(None);
+    };
+    if face2::loops(b, floor, false, None)?.len() != 1 {
+        return Ok(None);
+    }
+    let Some(p) = opening_plane(k, b, open)? else {
+        return Ok(None);
+    };
+    let tolerance = b.tolerance();
+    let mut beside: Vec<FaceId> = Vec::new();
+    for e in face4::edges(b, floor, None, false, None)? {
+        beside.extend(edge::faces(b, e, None)?.into_iter().filter(|&f| f != floor));
+    }
+    let mut deep = false;
+    for f in bp1::faces(b, None)? {
+        k.check_cancelled(OP)?;
+        if f == floor {
+            continue;
+        }
+        let mut top = f64::NEG_INFINITY;
+        let bounded = face_hull(k, b, f, &mut |q| {
+            let (_, upper) = projection(q, p.origin, p.normal);
+            top = top.max(upper);
+            upper.is_finite()
+        })?;
+        if !bounded || top > wall + tolerance {
+            return Ok(None);
+        }
+        let past = top > tolerance;
+        if beside.contains(&f) && !(past && square_to(b, f, p.normal)?) {
+            return Ok(None);
+        }
+        if !past || square_to(b, f, p.normal)? || far_round(k, b, f, p, wall)? {
+            continue;
+        }
+        let Some(q) = plane(b, f)? else {
+            return Ok(None);
+        };
+        let (lower, upper) = projection(q.origin, p.origin, p.normal);
+        if q.normal.cross(p.normal).length() > gamma(64)
+            || q.normal.dot(p.normal) < 0.0
+            || lower < wall - tolerance
+            || upper > wall + tolerance
+        {
+            return Ok(None);
+        }
+        deep = true;
+    }
+    Ok(deep.then_some(p))
+}
+
+/// Whether the part of `b` past `p` is one ring round the recess: the cut at `p` gives it one
+/// face there, with an outline and the recess' rim. A second piece past the plane (a leg
+/// beside the recess) is to keep its root, which opening the whole cut would take away.
+fn one_ring_past(k: &mut Kernel, b: &Brep, p: Plane) -> Result<bool> {
+    let Some(far) = side(k, b, p, true)? else {
+        return Ok(false);
+    };
+    let &[cut] = far.open.as_slice() else {
+        return Ok(false);
+    };
+    Ok(face2::loops(&far.part, cut, false, None)?.len() == 2)
+}
+
+/// The cavity of the inset shell of `source` whose one open face is the floor of a recess
+/// exactly one wall deep (`wall_deep_floor`, `one_ring_past`). Everything past the floor's plane lies within
+/// the wall of the faces at that depth, so it keeps no hollow, and the inset of the recess'
+/// side faces has no height left. The cavity is that of the body cut at the plane, open on
+/// the whole cut. `None` where `source` has no such floor, or the cut or its inset is not
+/// made.
+///
+/// # Errors
+///
+/// A cancellation, or an unported step, of any call made; those of the attribute
+/// stores.
+pub(super) fn wall_deep_cavity(
+    k: &mut Kernel,
+    source: &Brep,
+    open: &[FaceId],
+    options: ShellOptions,
+    caller: &mut OffsetNotifications<'_>,
+) -> Result<Option<Brep>> {
+    let wall = -options.offset.distance;
+    let decided = match wall_deep_floor(k, source, open, wall) {
+        Ok(decided) => decided,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => None,
+    };
+    let Some(p) = decided else {
+        return Ok(None);
+    };
+    if !one_ring_past(k, source, p)? {
+        return Ok(None);
+    }
+    let Some(near) = side(k, source, p, false)? else {
+        return Ok(None);
+    };
+    let Some(mut made) = declined(side_cavity(k, near, options))? else {
+        return Ok(None);
+    };
+    made.refresh_cached_topology();
+    if !is_manifold_solid(&made)? {
+        return Ok(None);
+    }
+    k.check_cancelled(OP)?;
+    isolated::adopt(made, caller).map(Some)
 }
 
 /// The cavity of the inset shell of `source` (`open` kept, `options` inward) where an
