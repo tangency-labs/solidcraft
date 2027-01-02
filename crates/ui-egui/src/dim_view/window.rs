@@ -484,6 +484,14 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     Some(true)
                 } else if super::MENU_OVER_PLACEMENT.get() || (in_row && !left_click_outside) {
                     None
+                } else if crate::ui_kit::typed_left(ui.ctx()) {
+                    // A save takes what was typed, as a click outside does.
+                    if e.live.is_none() && (e.owned || !e.params.is_empty()) {
+                        Some(true)
+                    } else {
+                        r.request_focus();
+                        None
+                    }
                 } else if e.fresh > 0
                     || on_window
                     || grabbed

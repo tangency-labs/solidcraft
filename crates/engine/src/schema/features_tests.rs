@@ -856,7 +856,7 @@ fn sweep_strict_keeps_todays_errors() {
         json!({"twist": [10]}),
         json!({"twist": 1e9}),
         json!({"twist": "no_such_parameter"}),
-        json!({"twist": "1441 deg"}),
+        json!({"twist": "18001 deg"}),
         json!({"scale": true}),
         json!({"scale": 1e9}),
         json!({"scale": "x".repeat(4097)}),
@@ -1119,6 +1119,11 @@ fn sweep_values_match_the_handler_readers() {
         (json!([{"curves": []}]), false),
         (json!([{"curves": [1]}]), false),
         (json!([{"sketch": true, "curves": ["a"]}]), false),
+        (json!([{"curves": [{"edge": [1, 2, 3]}, {"edge": [4, 5, 6], "body": "Block"}]}]), true),
+        (json!([{"sketch": "R", "curves": ["a", {"edge": [1, 2, 3], "body": null}, {"sketch": "S", "curve": "b"}]}]), true),
+        (json!([{"curves": [{"edge": [1, 2]}]}]), false),
+        (json!([{"curves": [{"edge": [1, 2, 3], "body": 7}]}]), false),
+        (json!([{"curves": [{"edge": [1, 2, 3], "curve": "a"}]}]), false),
         (json!([{"curves": ["a"], "skecth": "R"}]), false),
         (json!(["a"]), false),
         (json!({"curves": ["a"]}), false),
@@ -1153,6 +1158,8 @@ fn feature_result_serializes_like_the_old_reply() {
             sides: vec![],
             broken: None,
             error: None,
+            material: None,
+            entry: None,
         };
         assert_eq!(serde_json::to_value(&new).ok(), Some(old));
     }

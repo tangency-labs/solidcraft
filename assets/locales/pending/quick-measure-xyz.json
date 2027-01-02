@@ -1,9 +1,0 @@
-{
-  "en": { "measure.quick_copy_xyz": "Click to copy the measurement and show or hide its X, Y and Z distances" },
-  "ar": { "measure.quick_copy_xyz": "انقر لنسخ القياس وإظهار مسافات X وY وZ الخاصة به أو إخفائها" },
-  "de": { "measure.quick_copy_xyz": "Klicken, um die Messung zu kopieren und ihre X-, Y- und Z-Abstände ein- oder auszublenden" },
-  "he": { "measure.quick_copy_xyz": "לחץ כדי להעתיק את המדידה ולהציג או להסתיר את מרחקי X,‏ Y ו-Z שלה" },
-  "ja": { "measure.quick_copy_xyz": "クリックで測定値をコピーし、X・Y・Z 方向の距離を表示または非表示にします" },
-  "vi": { "measure.quick_copy_xyz": "Nhấp để sao chép số đo và hiện hoặc ẩn các khoảng cách X, Y và Z của nó" },
-  "zh": { "measure.quick_copy_xyz": "点击复制测量值，并显示或隐藏其 X、Y、Z 距离" }
-}

@@ -1,11 +1,15 @@
 # Test harnesses
 
-`cargo xtask ci` runs everything a pull request must pass: fmt, `xtask assets`,
+`cargo xtask ci` is the check to run before you push. It runs fmt, `xtask assets`,
 `xtask licences --check`, `xtask layers`, clippy with `-D warnings`, the tests with the `ci`
 profile and the wasm build check. Like a pull request, it leaves the heavy tests and the action
 matrix sample to the merge queue (`SOLIDCRAFT_TEST_HEAVY=1` runs them), and it builds each
 shared crate on its own only when the change can affect it, without running its tests there
 (the workspace's test run runs them; `cargo xtask shared` runs them on their own).
+
+It does not lint or test the kernel's own workspace, `solidcore/`. When you change code there, also
+run `cargo xtask fast` (below). A kernel change also needs the comparison with `main`'s results that
+solidcore/AGENTS.md §4 asks for, which `cargo xtask fast` does not make.
 
 It numbers each step as it starts and times it as it ends (`ci: [7/17] clippy -D warnings: ok in
 3m12s`), counting only the steps this run makes, and a failure names its step.
@@ -16,9 +20,9 @@ It numbers each step as it starts and times it as it ends (`ci: [7/17] clippy -D
 Clippy builds in a target directory of its own (`target/clippy`), so it and the test build don't
 rebuild each other's crates.
 
-`cargo xtask fast` is the check before a commit and a push: it checks only what your change
-touches. It compares your branch with `origin/main` (`--base REF` for another), counting
-committed, uncommitted and untracked files, and:
+`cargo xtask fast` is a narrower check for while you work: it tests only the packages your change
+touches, and it doesn't replace `cargo xtask ci` before a push. It compares your branch with
+`origin/main` (`--base REF` for another), counting committed, uncommitted and untracked files, and:
 
 - formats the code;
 - runs the quick checks of `cargo xtask ci` (assets, lists, skills, layers, ui-containers,
@@ -46,8 +50,11 @@ does: without the heavy tests and the action matrix sample. Without it the tests
 first (`cargo install --locked cargo-nextest`, https://nexte.st).
 
 CI checks the rest. On the pull request it tests the packages and solidcore crates you changed,
-compiles what depends on them and runs web-offline-test; the merge batch adds the tests of what
-depends on them, the wasm build of the application crates,
+compiles what depends on them and runs web-offline-test. A kernel change also runs the engine tests
+of its kind of operation (fillets, booleans and so on), and a few files run a test of another package
+that depends on them (`NAMED_TESTS` in `scripts/ci/affected.py`), unless the change is only in `solidcore/`.
+A run that passed counts for 72 hours from the landing of the `main` it was tested with. The merge
+batch adds the tests of what depends on them, the wasm build of the application crates,
 the doc tests, the heavy tests and the action matrix sample, so a green pull request run does
 not show that those pass.
 
@@ -169,7 +176,9 @@ or without nextest):
   (these run only in the nightly "Property tests" job: their inputs are random, so main skips them too)
 - `solidcraft-kernel-solidcore`: `step_export_bytes::step_export_keeps_its_bytes_and_reads_back`
   (about half a minute; in the merge queue so a change of the exported STEP text is seen before it lands,
-  and on a pull request that touches STEP code or STEP test files)
+  and on a pull request that touches STEP code, STEP test files or an `exchange-` entry in
+  `result_versions/pending/`, or the kernel's curve and surface evaluation together with a crate this
+  job tests)
 - `solidcraft-ui-egui` scenarios: `acceptance_sensor_enclosure`
 - the tests that take over a minute on a CI runner (#25666):
   - `solidcraft-engine`: `cmd::drawing_revision::tests::hostile_revision_calls_are_refused`,
