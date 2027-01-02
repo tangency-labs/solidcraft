@@ -6469,23 +6469,44 @@ fn part_open(r: f64, t: f64, part: f64) -> (f64, f64) {
 /// What is wrong with the pin `b` of radius `r` shelled `t` inward and open at its dome between
 /// the angles `from` and `to` ([`part_open`]); `None` where it keeps its rim.
 fn wrong_part_of_a_rim(b: &Body, r: f64, t: f64, between: (f64, f64)) -> Option<String> {
-    wrong_part_of_a_laid_rim(b, None, r, t, between)
+    wrong_part_of_a_laid_rim(b, None, r, t, between, None)
 }
 
-/// [`wrong_part_of_a_rim`] of the pin moved by `laid` first, its faces picked before.
+/// What a round hole of radius `q` straight across a pin of radius `r` takes of it, the hole's axis
+/// `off` beside the pin's: over the hole's width, its own chord times the pin's, summed over the
+/// angle round the hole.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn hole_across(q: f64, r: f64, off: f64) -> f64 {
+    let step = PI / 48.0;
+    let chords = (1..48).map(|i| {
+        let (s, c) = det::sin_cos(f64::from(i) * step);
+        let beside = off + q * c;
+        4.0 * (q * s) * (q * s) * (r * r - beside * beside).sqrt()
+    });
+    chords.sum::<f64>() * step
+}
+
+/// [`wrong_part_of_a_rim`] of the pin moved by `laid` first, its faces picked before. With `hole`, a
+/// radius and how far beside the axis, a hole goes across the pin below the dome ([`hole_across`]):
+/// it is gone from the pin, and the wall round it stands in the hollow.
 fn wrong_part_of_a_laid_rim(
     b: &Body,
     laid: Option<&[[f64; 4]; 4]>,
     r: f64,
     t: f64,
     (from, to): (f64, f64),
+    hole: Option<(f64, f64)>,
 ) -> Option<String> {
     let open = dome_between(b, &order(b), r, from, to);
     if let Some(motion) = laid {
         b.transform(motion).unwrap();
     }
     let o = order(b);
+    let walled = hole.map_or(0.0, |(q, off)| {
+        hole_across(q + t, r - t, off) - hole_across(q, r, off)
+    });
     let (want, flat) = part_open(r, t, (to - from) * PI / 180.0);
+    let (want, flat) = (want + walled, flat + walled);
     if let Err(e) = shell(b, &o, &open, -t) {
         return Some(format!("{} faces, refused: {e:?}", open.len()));
     }
@@ -6552,6 +6573,28 @@ fn one_open_half_of_a_split_dome_keeps_its_rim() {
     );
 }
 
+/// The motion that lays an upright pin down, its Z going along `along` and its X along `beside`, and
+/// the one that turns a ball about the origin back by it and then lifts it by 10, to the pin's end:
+/// laid down with the pin, the ball has its poles along Z again.
+fn lying(along: [f64; 3], beside: [f64; 3]) -> ([[f64; 4]; 4], [[f64; 4]; 4]) {
+    let [[a, b, c], [d, e, f]] = [beside, along];
+    let [p, q, s] = [e * c - f * b, f * a - d * c, d * b - e * a];
+    // (a row each for where X, Y and Z go, and one for how far)
+    let laid = [
+        [a, b, c, 0.0],
+        [p, q, s, 0.0],
+        [d, e, f, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let raised = [
+        [a, p, d, 0.0],
+        [b, q, e, 0.0],
+        [c, s, f, 0.0],
+        [0.0, 0.0, 10.0, 1.0],
+    ];
+    (laid, raised)
+}
+
 /// [`one_open_half_of_a_split_dome_keeps_its_rim`] on pins that lie along X or Y or lean. A ball's
 /// poles are along Z wherever the pin points, so here they are on the rim of its dome or near it,
 /// where on an upright pin they are as far from it as can be: the steps beside the open half then
@@ -6570,22 +6613,7 @@ fn one_open_half_of_a_dome_keeps_its_rim_on_a_pin_that_lies_or_leans() {
         ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0]),
         ([0.6, 0.0, 0.8], [0.0, 1.0, 0.0]),
     ] {
-        // where X, Y and Z of the upright pin come to lie, and the way back
-        let [[a, b, c], [d, e, f]] = [beside, along];
-        let across = [e * c - f * b, f * a - d * c, d * b - e * a];
-        let [p, q, s] = across;
-        let laid = [
-            [a, b, c, 0.0],
-            [p, q, s, 0.0],
-            [d, e, f, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ];
-        let raised = [
-            [a, p, d, 0.0],
-            [b, q, e, 0.0],
-            [c, s, f, 0.0],
-            [0.0, 0.0, 10.0, 1.0],
-        ];
+        let (laid, raised) = lying(along, beside);
         for (from, t) in [
             (0.0, 1.0),
             (20.0, 1.0),
@@ -6605,8 +6633,8 @@ fn one_open_half_of_a_dome_keeps_its_rim_on_a_pin_that_lies_or_leans() {
             let pin = dome_split(pin_closed_by(ball, r, 0.0), upright_plane(from, 0.0));
             tried += 1;
             let part = (from, from + 180.0);
-            if let Some(what) = wrong_part_of_a_laid_rim(&read_back(&pin), Some(&laid), r, t, part)
-            {
+            let pin = read_back(&pin);
+            if let Some(what) = wrong_part_of_a_laid_rim(&pin, Some(&laid), r, t, part, None) {
                 wrong.push(format!(
                     "along {along:?}, open from {from}, wall {t}: {what}"
                 ));
@@ -6619,6 +6647,51 @@ fn one_open_half_of_a_dome_keeps_its_rim_on_a_pin_that_lies_or_leans() {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// Two neighbouring quarters of a dome open, on a pin that lies along X or leans to +Y and has a hole
+/// across it below the dome (#46125). The quarters are made one face, whose seam goes to a split,
+/// and the seams can then be turned clear of the hole for another try at the shell. The rim the join
+/// kept is kept in that try too, or a flat one in its place is refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own input, not ops geometry
+fn open_quarters_of_a_dome_keep_their_rim_above_a_hole_across_a_pin_that_lies_or_leans() {
+    all_fixes();
+    let (r, q, off) = (4.0, 0.288, -1.474);
+    let (s, c) = det::sin_cos(3.16 * PI / 180.0);
+    let (x, y) = (-s * off - 10.0 * c, c * off - 10.0 * s);
+    let across = [
+        [0.0, 0.0, 1.0, 0.0],
+        [s, -c, 0.0, 0.0],
+        [c, s, 0.0, 0.0],
+        [x, y, 7.595, 1.0],
+    ];
+    let mut wrong = Vec::new();
+    for (along, beside) in [
+        ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ([0.8, 0.6, 0.0], [0.0, 0.0, 1.0]),
+    ] {
+        let (laid, raised) = lying(along, beside);
+        for from in [20.0, 248.0] {
+            for t in [0.4, 1.0] {
+                let ball = make_sphere([0.0; 3], r).unwrap();
+                ball.transform(&raised).unwrap();
+                let hole = make_cylinder([0.0; 3], q, 20.0).unwrap();
+                hole.transform(&across).unwrap();
+                let pin = less(pin_closed_by(ball, r, 0.0), hole);
+                let pin = dome_split(pin, upright_plane(from, 0.0));
+                let pin = read_back(&dome_split(pin, upright_plane(from + 90.0, 0.0)));
+                let (part, hole) = ((from, from + 180.0), Some((q, off)));
+                let what = wrong_part_of_a_laid_rim(&pin, Some(&laid), r, t, part, hole);
+                if let Some(what) = what {
+                    wrong.push(format!(
+                        "along {along:?}, open from {from}, wall {t}: {what}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Half of a dome open, with a flat or a hole beside the open half that cuts its rim short (#46125,
