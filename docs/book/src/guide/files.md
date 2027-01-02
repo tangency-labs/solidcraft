@@ -1137,6 +1137,9 @@ starts at 0.5. The same window flips the image and, unless the canvas follows a 
 its centre, width and angle. If **Edit Canvas** is greyed out, the canvas is locked: right-click it
 and choose **Unlock**.
 
+**To see all of an image that is larger than its face**, tick **Show the whole picture** in the same
+window. Without it, an image on a face shows only on that face.
+
 **To see an image that is behind a body**, make the body see-through instead: right-click the body,
 open **Modify › Opacity** and choose a percentage. To do it with one key, give the command **Toggle
 See-Through** a key in Preferences → Keyboard Shortcuts: it draws the selected bodies and components
