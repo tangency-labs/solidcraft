@@ -2177,7 +2177,7 @@ impl OffsetExecutive {
         options: ShellOptions,
         faces: &[FaceId],
         notifications: &mut OffsetNotifications<'_>,
-        splits: OpenSplits,
+        splits: OpenSplits<'_>,
     ) -> ShellOutcome {
         let original_key = original.key();
         // the input while the shell holds it: put in place first, so no step finds it gone
@@ -5881,7 +5881,7 @@ fn api_shell_brep_full_as(
     faces: &[Option<FaceKey>],
     copy: &ShellCopyIdentities<'_>,
     notifications: &mut OffsetNotifications<'_>,
-    splits: OpenSplits,
+    splits: OpenSplits<'_>,
 ) -> Result<(Brep, Vec<SharpInside>)> {
     crate::profile::profile_scope!(kernel, "offset::shell");
     let original = given(original, OP_API_SHELL, SM_ERR_INVALID_INPUT)?;
@@ -6854,6 +6854,16 @@ fn taking_rims_whole(
 }
 
 /// [`shell_trying_splits`], with the rims of open domes taken as the kernel says.
+///
+/// (not upstream, solidcraft#46240) Where an inward shell open at pieces of one surface is refused,
+/// its cavity is made of the body with those made one face first, so that its seams are turned
+/// clear as on a body never split. Turned on the pieces, they come to stand elsewhere, and the
+/// joined face can be refused. The cavity is taken from the body as given, which keeps its split.
+/// Only then are the pieces taken apart, which can leave out the rim of a dome.
+///
+/// # Errors
+///
+/// Those of finding and joining the pieces and of the shells; a cancellation.
 fn shell_joined_or_apart(
     kernel: &mut Kernel,
     original: &Brep,
@@ -6874,20 +6884,56 @@ fn shell_joined_or_apart(
         // where even finding them fails, it fails the join too
         Ok(true) | Err(_) => {}
     }
+    if let Some((whole, open)) = with_open_pieces_joined(kernel, original, options, faces)? {
+        let of_whole = OpenSplits::Of(original, faces);
+        match shell_trying_clearances(kernel, &whole, options, &open, of_whole) {
+            Err(e) if !e.is_cancelled() => {}
+            r => return r,
+        }
+    }
     match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Apart) {
         Err(e) if !e.is_cancelled() => Err(refused),
         r => r,
     }
 }
 
+/// A copy of `original` with the pieces of one surface among its open faces `faces` made one
+/// ([`super::open_splits::join`]), and the faces open there; `None` for an outward offset, and
+/// where there is nothing to join or it fails.
+///
+/// # Errors
+///
+/// That of copying `original`; a cancellation.
+fn with_open_pieces_joined(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<Option<(Brep, Vec<FaceId>)>> {
+    let wall = -options.offset.distance;
+    if wall <= 0.0 || faces.len() < 2 {
+        return Ok(None);
+    }
+    let mut whole = original.clone_standing_for_self_keeping_definitions()?;
+    let mut open = faces.to_vec();
+    match super::open_splits::join(kernel, &mut whole, &mut open, wall) {
+        Ok(true) => Ok(Some((whole, open))),
+        Err(e) if e.is_cancelled() => Err(e),
+        // the shell of the pieces says what is wrong with them
+        Ok(false) | Err(_) => Ok(None),
+    }
+}
+
 /// [`shell_brep_simple_reporting`] with the open faces' pieces as `splits` says: the shell,
-/// and where it is refused the retries with the seams turned clear.
+/// and where it is refused the retries with the seams turned clear. With [`OpenSplits::Of`] the
+/// seams turned are those of the cavity's body, `original`, and the cavity is taken from the body
+/// and the open faces `splits` names.
 fn shell_trying_clearances(
     kernel: &mut Kernel,
     original: &Brep,
     options: ShellOptions,
     faces: &[FaceId],
-    splits: OpenSplits,
+    splits: OpenSplits<'_>,
 ) -> Result<SimpleShell> {
     use crate::offset::shell_seams::Clearance;
     let _ = kernel.open_insets.take();
@@ -6957,7 +7003,7 @@ fn shell_with_rim_clearance(
     original: &Brep,
     options: ShellOptions,
     faces: &[FaceId],
-    splits: OpenSplits,
+    splits: OpenSplits<'_>,
 ) -> Result<core::result::Result<SimpleShell, Option<SolidError>>> {
     use crate::offset::shell_seams::{seams_clear_of_loops, Clearance};
     let tori = Clearance::TorusRims(options.offset.distance);
@@ -7055,11 +7101,21 @@ fn shell_of_cleared(
     cleared: &mut crate::offset::shell_seams::SeamsCleared,
     options: ShellOptions,
     faces: &[FaceId],
-    splits: OpenSplits,
+    splits: OpenSplits<'_>,
 ) -> Result<SimpleShell> {
+    // the body the cavity is taken from, its open faces, and how the cavity is made
+    let mut given = match splits {
+        OpenSplits::Of(body, _) => Some(body.clone_standing_for_self_keeping_definitions()?),
+        _ => None,
+    };
+    let of_given = given.is_some();
+    let (hollowed, faces, splits) = match (given.as_mut(), splits) {
+        (Some(body), OpenSplits::Of(_, open)) => (body, open, OpenSplits::Of(source, faces)),
+        (_, splits) => (source, faces, splits),
+    };
     let source_id = BrepId::from_index(0);
-    source.set_key(attributes::original_key(EntityRef::Brep(source_id)).key);
-    let mut records = attributes::simple_records(source);
+    hollowed.set_key(attributes::original_key(EntityRef::Brep(source_id)).key);
+    let mut records = attributes::simple_records(hollowed);
     let mut store = AttributeStore::default();
     let mut notifications = OffsetNotifications {
         records: &mut records,
@@ -7076,7 +7132,7 @@ fn shell_of_cleared(
     let (mut shell, sharp_inside) = api_shell_brep_full_as(
         kernel,
         Some(BrepRef {
-            brep: source,
+            brep: hollowed,
             handle: source_id,
         }),
         options,
@@ -7089,7 +7145,9 @@ fn shell_of_cleared(
         &mut notifications,
         splits,
     )?;
-    let not_restored = crate::offset::shell_seams::seams_back(kernel, &mut shell, &cleared.turned)?;
+    // (the body given was never turned)
+    let turned = if of_given { &[][..] } else { &cleared.turned };
+    let not_restored = crate::offset::shell_seams::seams_back(kernel, &mut shell, turned)?;
     Ok(SimpleShell {
         shell,
         seams: SeamReport {
@@ -7325,7 +7383,7 @@ fn run_shell_offset(
     options: ShellOptions,
     faces: &[FaceId],
     notifications: &mut OffsetNotifications<'_>,
-    splits: OpenSplits,
+    splits: OpenSplits<'_>,
 ) -> Result<(Brep, Vec<SharpInside>)> {
     let mut run = |kernel: &mut Kernel, original: &mut Brep, gaps| {
         run_shell_offset_closing(
@@ -7379,7 +7437,7 @@ fn run_shell_offset_closing(
     options: ShellOptions,
     faces: &[FaceId],
     notifications: &mut OffsetNotifications<'_>,
-    splits: OpenSplits,
+    splits: OpenSplits<'_>,
     gaps: LoopGaps,
 ) -> Result<(Brep, Vec<SharpInside>)> {
     let mut corners = Vec::new();
@@ -7390,12 +7448,21 @@ fn run_shell_offset_closing(
         && brep_is_manifold_solid(original)?
     {
         let t = -options.offset.distance;
-        let mut attributed = original.clone_standing_for_self_keeping_definitions()?;
-        attributes::write_back_attributes(
-            &mut attributed,
-            notifications.original_key_of,
-            notifications.attributes,
-        )?;
+        let (from, faces) = match splits {
+            OpenSplits::Of(whole, open) => (whole, open),
+            _ => (&*original, faces),
+        };
+        let mut attributed = from.clone_standing_for_self_keeping_definitions()?;
+        let key_of = notifications.original_key_of;
+        if matches!(splits, OpenSplits::Of(..)) {
+            // (its attributes are its own still, not in the caller's stores as the input's are)
+            let mut own = AttributeStore::default();
+            attributes::seed_attributes(from, key_of, &mut own)?;
+            attributes::clear_offset_roles_in_store(from, key_of, &mut own)?;
+            attributes::write_back_attributes(&mut attributed, key_of, &own)?;
+        } else {
+            attributes::write_back_attributes(&mut attributed, key_of, notifications.attributes)?;
+        }
         // (not upstream, solidcore#3454) an edge whose inset passes the opening's plane:
         // the source is cut at that plane and each side's cavity made on its own
         if let Some(cavity) =
@@ -7411,7 +7478,7 @@ fn run_shell_offset_closing(
             return Ok((cavity, corners));
         }
         // (not upstream, solidcraft#13704) a hollow that closes before it reaches an opening
-        if splits == OpenSplits::Completed {
+        if matches!(splits, OpenSplits::Completed) {
             if let Some(cavity) =
                 super::closed_short::cavity(kernel, &attributed, faces, options, notifications)?
             {
@@ -7443,8 +7510,13 @@ fn run_shell_offset_closing(
         }
         // (not upstream, solidcraft#33991) an open face that ends before a wall's offset meets
         // its surface, at a split from the next open face on that surface
-        let joined = splits != OpenSplits::Apart
-            && super::open_splits::join(kernel, &mut source, &mut open, t)?;
+        let joined = match splits {
+            OpenSplits::Of(..) => true,
+            OpenSplits::Apart => false,
+            OpenSplits::Joined | OpenSplits::Completed => {
+                super::open_splits::join(kernel, &mut source, &mut open, t)?
+            }
+        };
         let trims = super::cap_trims::defer(kernel, &mut source, &mut open, t)?;
         let sharpened = super::cancel::privately(kernel, |kernel| {
             crate::offset::offset_faces::sharpen_inside_rounds(kernel, &mut source, &open, t)

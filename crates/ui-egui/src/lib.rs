@@ -85,6 +85,7 @@ pub mod dialogs_appearance;
 pub mod dialogs_assembly;
 pub mod dialogs_capture;
 pub mod dialogs_cell_grid;
+pub mod dialogs_check_body;
 pub mod dialogs_clash;
 pub mod dialogs_combine;
 pub mod dialogs_constrain;
@@ -195,6 +196,7 @@ mod i18n_ui_tests;
 pub mod icon_svg;
 pub mod icons;
 pub mod import_options;
+mod inertia_about_row;
 pub mod inference;
 pub mod input_sources;
 mod insert_design_options;
@@ -234,6 +236,7 @@ mod look_at_tests;
 mod manage_dialogs_tests;
 mod material_card_review;
 mod material_editor;
+mod material_picker;
 #[cfg(test)]
 mod patch_dialog_tests;
 
@@ -398,6 +401,7 @@ pub mod pen_detection;
 pub mod pen_offer;
 pub(crate) mod pen_wheel;
 pub mod pencil;
+mod per_view;
 pub mod personal_sheet_rules;
 pub(crate) mod pick_frame;
 pub(crate) mod pick_index;
@@ -606,6 +610,7 @@ mod view_window_scale;
 pub mod view_windows;
 #[cfg(test)]
 mod view_windows_tests;
+mod view_work;
 pub mod viewport;
 mod viewport_details;
 mod viewport_layout;
@@ -2858,6 +2863,7 @@ impl SolveApp {
         solidcraft_engine::apps::set_targets(&self.preferences.app_targets);
         self.session.set_validation(self.preferences.validation);
         self.session.view_up_axis = self.cam.up;
+        plugin_events::note_camera(self);
         workspace::command_receiver(self, id, &params)?;
         print_face_ui::sync(&mut self.session, &self.preferences);
         dialogs_library::sync(&mut self.session, &self.preferences);
@@ -3136,6 +3142,11 @@ impl SolveApp {
                 }
             }
             match id {
+                "parameters.change" => {
+                    for note in v.get("sketch_notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        self.set_status(note.to_string(), false);
+                    }
+                }
                 "ui.appBarReset" => self.toolbar_custom.reset_app_bar(),
                 "plugin.screen_run" => plugin_screens::run_command(self, v),
                 "sketch.create" | "sketch.edit" => {
@@ -3591,7 +3602,9 @@ impl SolveApp {
         let r = match r {
             Ok(v) if id.starts_with("settings.profile.") => settings_profiles::command(self, id, &v),
             // So do the library places.
-            Ok(v) if id.starts_with("library.places.") => library_places::command(self, id, &v),
+            Ok(v) if id.starts_with("library.places.") => {
+                library_places::command(&mut self.session, &mut self.preferences, &mut self.library_places, id, &v)
+            }
             // A library write read its library again: the app keeps that.
             Ok(v) if library_places::writes(id) => {
                 library_places::adopt(&self.session, &mut self.library_places);
@@ -5236,7 +5249,7 @@ impl SolveApp {
     pub(crate) fn interactive(&self, id: &str) -> bool {
         matches!(id, "form.prototype.create" | "form.pipe" | "form.extrude" | "form.revolve" | "form.surface")
             || tools::Tool::for_command(id).is_some()
-            || dialogs::Dialog::for_command(self, id).is_some()
+            || dialogs::Dialog::opens_for(self, id)
     }
 
     /// Does `start` do something of its own with `id`, rather than run it with no values: open a
@@ -5869,7 +5882,12 @@ impl SolveApp {
         if let Some(lit) = kept_measurements::lit(self) {
             v.extend(lit.iter().cloned());
         } else if let Some(d) = &self.dialog {
-            v.extend(d.highlighted(&self.session));
+            if dialogs_surface::loft_guides(self).is_empty() {
+                v.extend(d.highlighted(&self.session));
+            } else if let Some(sections) = d.inputs.first() {
+                // The viewport draws the adapted guide in place of its source curve's highlight.
+                v.extend(sections.items.iter().cloned());
+            }
         }
         v.extend(agent_chat::hovered_chip(self).iter().cloned());
         v.extend(agent_chat::model_changes_targets(self));
@@ -8732,7 +8750,7 @@ pub fn now_ms() -> f64 {
     use web_time::{SystemTime, UNIX_EPOCH};
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
     #[cfg(test)]
-    let ms = ms + test_support::wall_clock_skipped_ms();
+    let ms = test_support::wall_clock_stopped_at().unwrap_or(ms) + test_support::wall_clock_skipped_ms();
     ms
 }
 

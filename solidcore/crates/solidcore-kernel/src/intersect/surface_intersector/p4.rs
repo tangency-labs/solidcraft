@@ -1928,6 +1928,67 @@ fn note_broken_off(si: &mut SurfaceIntersector<'_>, at: TsectId) -> Result<()> {
     Ok(())
 }
 
+/// Not upstream (SolidCraft #42941): the outcome of a trace that made `traced`, its extension ended
+/// where it could not go on ([`end_short_of_break`]). `from` is the curve parameter the extension
+/// began at, `None` where the trace still had a point to reach: it is then left as it is, a trace
+/// that stalled failed.
+fn end_extension(
+    si: &mut SurfaceIntersector<'_>,
+    traced: Result<()>,
+    from: Option<f64>,
+) -> Result<()> {
+    let Some(from) = from else {
+        return traced;
+    };
+    let stalled = match &traced {
+        Ok(()) if si.trace_broke_off => 0,
+        Ok(()) => return Ok(()),
+        Err(e) => match e.intersect_failure() {
+            Some(IntersectFailure::TraceStalled { points }) => *points,
+            _ => return traced,
+        },
+    };
+    si.trace_broke_off = true;
+    end_short_of_break(si, from, stalled)
+}
+
+/// Not upstream (SolidCraft #42941): an extension that could not go on ends at its last point
+/// farther than the trace's tolerance from where it came to.
+///
+/// An extension runs on past the last point the trace was asked through. Where the curve itself
+/// ends there (a chamfer's ball comes onto the cone's axis), the trace closes in on that end by
+/// ever smaller steps, down to 1e-10, and breaks off or stalls: which of the two is down to the
+/// last bits. Either way every point asked for is traced, and the crowd of points at the end
+/// stands for one point within the tolerance. Left in the curve each is a station of the blend's
+/// section, and the spans between them, where the curve's derivatives grow without bound, are
+/// halved for as long as the certificate takes: 2,240 spans proved for one chamfer, 92 for its
+/// mirror image.
+///
+/// `stalled` is how many points the trace went back and forth over before it stopped; they are
+/// dropped first. `from` is the curve parameter the extension began at: no point up to it is
+/// dropped.
+fn end_short_of_break(
+    si: &mut SurfaceIntersector<'_>,
+    from: f64,
+    mut stalled: usize,
+) -> Result<()> {
+    let Some(&last) = si.curve_points.last() else {
+        return Ok(());
+    };
+    let end = si.point(last)?.crv_pos();
+    while let Some(&id) = si.curve_points.last() {
+        let point = si.point(id)?;
+        let apart = point.crv_pos().distance(end) > si.this_approx_tol_3d;
+        if point.curve_parameter <= from || (apart && stalled == 0) {
+            break;
+        }
+        si.curve_points.pop();
+        stalled = stalled.saturating_sub(1);
+    }
+    drop_unturned_corner(si);
+    Ok(())
+}
+
 /// Not upstream (#18488): a trace that stopped right after turning a corner
 /// (`turn_corner_at_stall`), with no point beyond it, does not turn it: the corner's
 /// second point (both, for two lines turned at one point) is dropped and the curve ends at
@@ -2603,7 +2664,12 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     let mut final_tsp = None;
 
     let input_trace_direction = v.intersector().curve_trace_direction;
-    let traced = match trace_curve_with(v, k, tsp_id, &out.curves_3d) {
+    let forward = trace_curve_with(v, k, tsp_id, &out.curves_3d);
+    let past_the_end = v
+        .intersector()
+        .traced_end_parameter
+        .filter(|_| v.intersector().on_extension());
+    let traced = match end_extension(v.intersector_mut(), forward, past_the_end) {
         Ok(()) => true,
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Err(_) => {
@@ -2671,9 +2737,12 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                     }
                 }
             }
+            let forward_broke_off = core::mem::take(&mut v.intersector_mut().trace_broke_off);
             v.intersector_mut().extending_back = true;
             let backward = trace_curve_with(v, k, tsp_id, &out.curves_3d);
             v.intersector_mut().extending_back = false;
+            let backward = end_extension(v.intersector_mut(), backward, Some(start_param));
+            v.intersector_mut().trace_broke_off |= forward_broke_off;
             v.intersector_mut().extension_closes_at = None;
             v.intersector_mut().last_through_parameter = forward_last_through;
             backward?;
@@ -3154,6 +3223,49 @@ mod tests {
         let (mut si, through) = closed_extensions(&a, &b, -1.0);
         keep_halves_of_closed_extensions(&mut si, 4.875, Some(through)).unwrap();
         assert_eq!(kept(&si), (0.0, 6.0));
+    }
+
+    /// SolidCraft #42941: an extension from 1 that closed in on 3 by ever smaller steps ends at
+    /// its last point farther than the tolerance from 3. One that did not go farther than that
+    /// past the point it began at keeps that point, and nothing beyond.
+    #[test]
+    fn an_extension_that_broke_off_ends_short_of_its_crowded_points() {
+        let (a, b) = two_planes();
+        let k = &Kernel::default();
+        let tol = 1e-3;
+        let ended_at = |from: f64, stalled: usize, at: &[f64]| {
+            let mut si = SurfaceIntersector::new(k, &a, &unit(), &b, &unit(), false).unwrap();
+            si.this_approx_tol_3d = tol;
+            for (i, &x) in at.iter().enumerate() {
+                let mut p = TsectPnt::zeroed();
+                p.curve_parameter = i as f64;
+                p.curve_pv[0] = Point3::new(x, 0.0, 0.0);
+                let id = si.alloc_point(p);
+                si.add_point_to_curve(id).unwrap();
+            }
+            end_short_of_break(&mut si, from, stalled).unwrap();
+            si.curve_points.len()
+        };
+        let crowded = [
+            0.0,
+            1.0,
+            2.0,
+            2.99,
+            3.0 - 0.9 * tol,
+            3.0 - 1e-6,
+            3.0 - 1e-9,
+            3.0,
+        ];
+        assert_eq!(ended_at(1.0, 0, &crowded), 4);
+        // it began within the tolerance of where it broke off
+        let barely = [0.0, 1.0, 1.0 + 0.5 * tol, 1.0 + 0.9 * tol];
+        assert_eq!(ended_at(1.0, 0, &barely), 2);
+        // nothing past the point it began at
+        assert_eq!(ended_at(7.0, 0, &crowded), 8);
+        // the last four points, back and forth over more than the tolerance
+        let stalled = [0.0, 1.0, 2.0, 2.99, 3.0, 3.01, 3.0, 3.01, 3.0];
+        assert_eq!(ended_at(1.0, 4, &stalled), 4);
+        assert_eq!(ended_at(7.0, 4, &stalled), 8);
     }
 
     #[test]

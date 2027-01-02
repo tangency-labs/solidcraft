@@ -3200,31 +3200,14 @@ fn a_3d_point_held_to_a_later_placement_stays_held_when_a_link_starts_or_stops_k
     }
 }
 
-/// A sketch on one plate that projects an edge of the other one can't be given both: it fails, the
-/// switch names it, and it is right again once the link is switched back. It never reads the plate it
-/// is on instead. One that projects from another part of the unit stays.
+/// A sketch on one plate that projects an edge of the other one keeps reading that one: never the plate
+/// it is on instead, though both are one body once the components are kept. So does one that projects
+/// from another part of the unit.
 #[test]
-fn a_sketch_that_reads_another_placement_fails_rather_than_read_its_own_when_a_link_starts_to_keep_components() {
+fn a_sketch_on_one_placement_keeps_reading_another_when_a_link_starts_or_stops_keeping_components() {
     let dir = scratch("on-faces-other");
     let unit = dir.join("unit.sc");
     save_plates(&unit, [0, 0, 0], Some([100, 0, 0]));
-    // On the first plate from the second, and on the second from the first.
-    for (on, edge) in [([20, 15, 10], [100, 20, 10]), ([80, 15, 10], [20, 0, 10])] {
-        let mut s = Session::default();
-        let top = run(&mut s, "component.insert_design", json!({"path": unit, "structure": false}))["component"].clone();
-        run(&mut s, "sketch.create", json!({"name": "Edge", "plane": {"face": on}, "project_edges": false}));
-        run(&mut s, "sketch.project", json!({"refs": [{"edge": edge}]}));
-        run(&mut s, "sketch.finish", json!({}));
-        let before = projected(&mut s);
-        assert_eq!(before.len(), 1);
-        let switched = run(&mut s, "component.link_mode", json!({"component": top, "structure": true}));
-        let warnings = switched["warnings"].to_string();
-        assert!(warnings.contains("feature Edge now fails"), "on {on:?}: {warnings}");
-        let back = run(&mut s, "component.link_mode", json!({"component": top, "structure": false}));
-        assert_eq!((failures(&s), &back["warnings"]), (vec![], &json!([])), "on {on:?}");
-        assert_eq!(projected(&mut s), before, "on {on:?}");
-    }
-
     let parts = dir.join("parts.sc");
     let mut source = Session::default();
     for (name, corner, size) in [("Plate", [0, 0, 0], [40, 30, 10]), ("Rail", [0, 50, 0], [40, 5, 20])] {
@@ -3233,18 +3216,254 @@ fn a_sketch_that_reads_another_placement_fails_rather_than_read_its_own_when_a_l
         run(&mut source, "component.activate", json!({"component": 0}));
     }
     run(&mut source, "file.save", json!({"path": parts}));
+    // On the first plate from the second, on the second from the first, and on the plate from the rail.
+    let cases = [(&unit, [20, 15, 10], [100, 20, 10]), (&unit, [80, 15, 10], [20, 0, 10]), (&parts, [20, 15, 10], [20, 50, 20])];
+    for (path, on, edge) in cases {
+        for keeps in [false, true] {
+            // With the components kept, a sketch on the second plate finds no edge of the first by a point.
+            if keeps && on[0] == 80 {
+                continue;
+            }
+            let mut s = Session::default();
+            let top = run(&mut s, "component.insert_design", json!({"path": path, "structure": keeps}))["component"].clone();
+            run(&mut s, "sketch.create", json!({"name": "Edge", "plane": {"face": on}, "project_edges": false}));
+            run(&mut s, "sketch.project", json!({"refs": [{"edge": edge}]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let before = projected(&mut s);
+            assert_eq!(before.len(), 1);
+            for structure in [!keeps, keeps, !keeps] {
+                let switched = run(&mut s, "component.link_mode", json!({"component": top, "structure": structure}));
+                assert_eq!((said(&s), &switched["warnings"]), (vec![], &json!([])), "on {on:?}, kept {keeps}, now {structure}");
+                assert_eq!(projected(&mut s), before, "on {on:?}, kept {keeps}, now {structure}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A 3D constraint holds to a face by its body's name alone, which means the plate the sketch is on once
+/// both are one body. Held to the other plate, the sketch fails, the switch names it, and it is right
+/// again once the link is switched back.
+#[test]
+fn a_sketch_held_to_another_placement_fails_rather_than_read_its_own_when_a_link_starts_to_keep_components() {
+    let dir = scratch("on-faces-held");
+    let unit = dir.join("unit.sc");
+    save_plates(&unit, [0, 0, 0], Some([100, 0, 0]));
     let mut s = Session::default();
-    let top = run(&mut s, "component.insert_design", json!({"path": parts, "structure": false}))["component"].clone();
-    run(&mut s, "sketch.create", json!({"name": "Edge", "plane": {"face": [20, 15, 10]}, "project_edges": false}));
-    run(&mut s, "sketch.project", json!({"refs": [{"edge": [20, 50, 20]}]}));
+    let top = run(&mut s, "component.insert_design", json!({"path": unit, "structure": false}))["component"].clone();
+    run(&mut s, "sketch.create", json!({"name": "Held", "plane": {"face": [80, 15, 10]}, "project_edges": false}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let point = run(&mut s, "sketch.point3d", json!({"point": [5, 5, 20]}))["point"].clone();
+    run(&mut s, "sketch.constraint.on_plane", json!({"point": point, "plane": {"face": [20, 15, 10], "body": "Block"}}));
     run(&mut s, "sketch.finish", json!({}));
-    let before = projected(&mut s);
-    assert_eq!(before.len(), 1);
+    assert_eq!(said(&s), Vec::<String>::new());
+    let switched = run(&mut s, "component.link_mode", json!({"component": top, "structure": true}));
+    let warnings = switched["warnings"].to_string();
+    assert!(warnings.contains("feature Held now fails"), "{warnings}");
+    let back = run(&mut s, "component.link_mode", json!({"component": top, "structure": false}));
+    assert_eq!((said(&s), &back["warnings"]), (vec![], &json!([])));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The errors and the warnings of the features.
+fn said(s: &Session) -> Vec<String> {
+    s.model.results.iter().filter_map(|r| r.error.clone().or_else(|| r.warning.clone())).collect()
+}
+
+/// #45635: a sketch on the design's own plane that projects the outline of a part's second placement
+/// keeps it, and the foot made from it stays under that plate, whichever form the link had. It follows
+/// the unit it was read from, and no other.
+#[test]
+fn what_is_projected_from_a_later_placement_stays_there_when_a_link_starts_or_stops_keeping_components() {
+    let dir = scratch("projected-copy");
+    let unit = dir.join("unit.sc");
+    save_plates(&unit, [0, 0, 0], Some([100, 0, 0]));
+    // The second plate of the only unit, the first and the second plate of the second of two.
+    let one = ([[70, 20, 10], [100, 20, 10], [85, 0, 10], [85, 40, 10]], [85, 20], [70, 0, -5, 100, 40, 0]);
+    let first = ([[-30, 220, 10], [0, 220, 10], [-15, 200, 10], [-15, 240, 10]], [-15, 220], [-30, 200, -5, 0, 240, 0]);
+    let second = ([[-40, 285, 10], [0, 285, 10], [-20, 270, 10], [-20, 300, 10]], [-20, 285], [-40, 270, -5, 0, 300, 0]);
+    for (units, (edges, inside, foot)) in [(1, one), (2, one), (2, first), (2, second)] {
+        for keeps in [false, true] {
+            let case = format!("{units} units, {foot:?}, kept {keeps}");
+            let mut s = Session::default();
+            let inserted = run(&mut s, "component.insert_design", json!({"path": unit, "structure": keeps}));
+            let (top, mut moved) = (inserted["component"].clone(), inserted["occurrence"].clone());
+            let mut shown = vec![[0, 0, 0, 40, 30, 10], [70, 0, 0, 100, 40, 10], foot];
+            if units == 2 {
+                let turned = json!({"path": unit, "reuse": true, "translate": [0, 200, 0], "axis": [0, 0, 1], "angle": "90 deg"});
+                let again = run(&mut s, "component.insert_design", turned)["occurrence"].clone();
+                shown.extend([[-30, 200, 0, 0, 240, 10], [-40, 270, 0, 0, 300, 10]]);
+                if foot != one.2 {
+                    moved = again;
+                }
+            }
+            run(&mut s, "sketch.create", json!({"name": "Outline", "plane": "XY"}));
+            run(&mut s, "sketch.project", json!({"refs": edges.map(|edge| json!({"edge": edge}))}));
+            run(&mut s, "sketch.finish", json!({}));
+            let extrude = json!({"sketch": "Outline", "profiles": [{"point": inside}], "distance": 5, "direction": "negative", "operation": "new", "body_name": "Foot"});
+            run(&mut s, "solid.extrude", extrude);
+            assert_eq!((said(&s), boxes(&s)), (vec![], mm(&shown)), "{case}, as made");
+            for structure in [!keeps, keeps, !keeps] {
+                let switched = run(&mut s, "component.link_mode", json!({"component": top, "structure": structure}));
+                assert_eq!((said(&s), &switched["warnings"]), (vec![], &json!([])), "{case}, now {structure}");
+                assert_eq!(boxes(&s), mm(&shown), "{case}, now {structure}");
+            }
+            // Still read from there, not only left where it was.
+            run(&mut s, "occurrence.ground", json!({"occurrence": moved, "grounded": false}));
+            run(&mut s, "occurrence.move", json!({"occurrence": moved, "translate": [7, 0, 0]}));
+            let mine = |b: &[i64; 6]| (b[1] >= 200) == (foot[1] >= 200);
+            let shown: Vec<[i64; 6]> = shown.iter().map(|b| if mine(b) { [b[0] + 7, b[1], b[2], b[3] + 7, b[4], b[5]] } else { *b }).collect();
+            assert_eq!((said(&s), boxes(&s)), (vec![], mm(&shown)), "{case}, its unit moved");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// So does a Combine whose tool is the second placement, which it names as the world does. (With a
+/// placement as its tool it says that it can't tell where its faces came from, switched or made so.)
+#[test]
+fn a_combine_keeps_a_later_placement_as_its_tool_when_a_link_starts_or_stops_keeping_components() {
+    for keeps in [false, true] {
+        let dir = scratch(&format!("combine-copy-{keeps}"));
+        let unit = dir.join("unit.sc");
+        save_plates(&unit, [0, 0, 0], Some([100, 0, 0]));
+        let mut s = Session::default();
+        let top = run(&mut s, "component.insert_design", json!({"path": unit, "name": "Unit", "structure": keeps}))["component"].clone();
+        // 10 mm of it in the second plate's end, over the plate's whole height.
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [90, 5, 0], "body_name": "Host"}));
+        let tool = if keeps { "Block (Unit:1/Plate:2)" } else { "Block (Plate:2)" };
+        run(&mut s, "solid.combine", json!({"target": "Host", "tools": [tool], "operation": "cut", "keep_tools": true}));
+        let shown = mm(&[[0, 0, 0, 40, 30, 10], [70, 0, 0, 100, 40, 10], [100, 5, 0, 110, 15, 10]]);
+        assert_eq!((failures(&s), boxes(&s)), (vec![], shown.clone()), "kept {keeps}, as made");
+        for structure in [!keeps, keeps] {
+            run(&mut s, "component.link_mode", json!({"component": top, "structure": structure}));
+            assert_eq!((failures(&s), boxes(&s)), (vec![], shown.clone()), "kept {keeps}, now {structure}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Copies of a part in the very same place are told apart too: what names one of them names that one
+/// after the switch, and still does once it is switched back.
+#[test]
+fn a_switch_tells_apart_the_placements_of_a_part_that_are_in_one_place() {
+    let dir = scratch("copies-in-one-place");
+    let unit = dir.join("unit.sc");
+    let mut source = Session::default();
+    run(&mut source, "component.create", json!({"name": "Plate", "grounded": false}));
+    run(&mut source, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+    run(&mut source, "component.activate", json!({"component": 0}));
+    for _ in 0..2 {
+        run(&mut source, "occurrence.copy", json!({"component": "Plate"}));
+    }
+    run(&mut source, "file.save", json!({"path": unit}));
+    for copy in ["Plate:2", "Plate:3"] {
+        let mut s = Session::default();
+        let top = run(&mut s, "component.insert_design", json!({"path": unit, "name": "Unit", "structure": false}))["component"].clone();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [30, 5, 0], "body_name": "Host"}));
+        let name = format!("Block ({copy})");
+        run(&mut s, "solid.combine", json!({"target": "Host", "tools": [name], "operation": "cut", "keep_tools": true, "name": "Notch"}));
+        for (structure, named) in [(true, format!("Block (Unit:1/{copy})")), (false, name.clone())] {
+            run(&mut s, "component.link_mode", json!({"component": top, "structure": structure}));
+            assert_eq!(failures(&s), Vec::<String>::new(), "{copy}, now {structure}");
+            let notch = s.doc.features.iter().find(|f| f.name == "Notch").unwrap();
+            let solidcraft_doc::FeatureKind::Combine { tools, .. } = &notch.kind else { panic!("{copy}: a Combine") };
+            assert_eq!(tools.iter().map(|tool| tool.0.as_str()).collect::<Vec<_>>(), [named.as_str()], "{copy}, now {structure}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Combine that uses its tool up can't use up one placement of a part: it keeps it, as it does when it
+/// is made on one, and the switch says so. The tool is a round pin here, which has closed edges only.
+#[test]
+fn a_switch_says_when_a_combine_no_longer_uses_its_tool_up() {
+    let dir = scratch("combine-used-copy");
+    let unit = dir.join("unit.sc");
+    let mut source = Session::default();
+    run(&mut source, "component.create", json!({"name": "Pin", "grounded": false}));
+    run(&mut source, "solid.cylinder", json!({"radius": 5, "height": 10, "body_name": "Pin"}));
+    run(&mut source, "component.activate", json!({"component": 0}));
+    run(&mut source, "occurrence.copy", json!({"component": "Pin", "translate": [60, 0, 0]}));
+    run(&mut source, "file.save", json!({"path": unit}));
+    let mut s = Session::default();
+    let top = run(&mut s, "component.insert_design", json!({"path": unit, "name": "Unit", "structure": false}))["component"].clone();
+    // Half of the second pin is in it.
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [60, -10, 0], "body_name": "Host"}));
+    run(&mut s, "solid.combine", json!({"target": "Host", "tools": ["Pin (Pin:2)"], "operation": "cut", "name": "Notch"}));
+    let pin = std::f64::consts::PI * 250.0;
+    let notched = 4000.0 - pin / 2.0;
+    assert_eq!(said(&s), Vec::<String>::new());
+    assert!((volume(&mut s) - (notched + pin)).abs() < 1e-3, "{}", volume(&mut s));
+    let switched = run(&mut s, "component.link_mode", json!({"component": top, "structure": true}));
+    assert_eq!(failures(&s), Vec::<String>::new());
+    let warnings = switched["warnings"].to_string();
+    assert!(warnings.contains("Unit: feature Notch now warns: `Pin (Unit:1/Pin:2)` is kept"), "{warnings}");
+    assert!((volume(&mut s) - (notched + 2.0 * pin)).abs() < 1e-3, "{}", volume(&mut s));
+    run(&mut s, "component.link_mode", json!({"component": top, "structure": false}));
+    assert_eq!(said(&s), Vec::<String>::new());
+    assert!((volume(&mut s) - (notched + pin)).abs() < 1e-3, "{}", volume(&mut s));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A sketch made inside the second of two units reads that unit's plates, never the first one's: on one
+/// plate it projects an edge of the other, and the line stays where it is in the sketch. So does a 3D
+/// point held to the second plate by a sketch on the design's own plane.
+#[test]
+fn a_sketch_inside_a_later_unit_keeps_reading_that_unit_when_a_link_starts_or_stops_keeping_components() {
+    let dir = scratch("inside-later-unit");
+    let unit = dir.join("unit.sc");
+    save_plates(&unit, [0, 0, 0], Some([100, 0, 0]));
+    // On its first plate from its second, and the other way round; the second unit stands at Y 200.
+    for (on, edge) in [([20, 215, 10], [100, 220, 10]), ([80, 215, 10], [20, 200, 10])] {
+        let mut s = Session::default();
+        let top = run(&mut s, "component.insert_design", json!({"path": unit, "structure": false}))["component"].clone();
+        let second = run(&mut s, "component.insert_design", json!({"path": unit, "reuse": true, "translate": [0, 200, 0]}))["occurrence"].clone();
+        run(&mut s, "component.activate", json!({"component": top, "occurrence": second}));
+        run(&mut s, "sketch.create", json!({"name": "Edge", "plane": {"face": on}, "project_edges": false}));
+        run(&mut s, "sketch.project", json!({"refs": [{"edge": edge}]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let before = projected(&mut s);
+        assert_eq!((said(&s), before.len()), (vec![], 1), "on {on:?}, as made");
+        for structure in [true, false, true] {
+            let switched = run(&mut s, "component.link_mode", json!({"component": top, "structure": structure}));
+            assert_eq!((said(&s), &switched["warnings"]), (vec![], &json!([])), "on {on:?}, now {structure}");
+            assert_eq!(projected(&mut s), before, "on {on:?}, now {structure}");
+        }
+    }
+
+    let mut s = Session::default();
+    let top = run(&mut s, "component.insert_design", json!({"path": unit, "structure": false}))["component"].clone();
+    run(&mut s, "sketch.create", json!({"name": "Held", "plane": "XY"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let point = run(&mut s, "sketch.point3d", json!({"point": [85, 20, 20]}))["point"].clone();
+    run(&mut s, "sketch.constraint.on_plane", json!({"point": point, "plane": {"face": [80, 15, 10], "body": "Block (Plate:2)"}}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(said(&s), Vec::<String>::new());
     for structure in [true, false] {
         let switched = run(&mut s, "component.link_mode", json!({"component": top, "structure": structure}));
-        assert_eq!((failures(&s), &switched["warnings"]), (vec![], &json!([])), "kept {structure}");
-        assert_eq!(projected(&mut s), before, "kept {structure}");
+        assert_eq!((said(&s), &switched["warnings"]), (vec![], &json!([])), "held, now {structure}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Where the design has moved the plate since, what was projected from it can't be told apart from the
+/// other one: the switch says so.
+#[test]
+fn a_switch_names_the_sketch_that_reads_a_plate_which_is_not_where_it_was() {
+    let dir = scratch("projected-gone");
+    let unit = dir.join("unit.sc");
+    save_plates(&unit, [0, 0, 0], Some([100, 0, 0]));
+    let mut s = Session::default();
+    let top = run(&mut s, "component.insert_design", json!({"path": unit, "name": "Unit", "structure": false}))["component"].clone();
+    run(&mut s, "sketch.create", json!({"name": "Edge", "plane": "XY"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"edge": [100, 20, 10]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    save_plates(&unit, [0, 0, 0], Some([150, 0, 0]));
+    let switched = run(&mut s, "component.link_mode", json!({"component": top, "structure": true}));
+    let warnings = switched["warnings"].to_string();
+    assert!(warnings.contains("Unit: Edge reads `Block (Plate:2)`"), "{warnings}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
