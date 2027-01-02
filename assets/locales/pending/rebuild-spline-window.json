@@ -13,7 +13,8 @@
     "ui.rebuild_spline_tolerance_tip": "How far the new spline may be from the old one anywhere. Leave it empty to choose the number of points instead.",
     "ui.rebuild_spline_within": "{points} control points; the curve moves by at most {distance}",
     "ui.rebuild_spline_removes": "Constraints and dimensions removed with the old points: {count}",
-    "ui.rebuild_spline_done_removed": "Rebuild Spline: {points} control points, the curve moved by at most {distance}. Constraints and dimensions removed: {count}."
+    "ui.rebuild_spline_done_removed": "Rebuild Spline: {points} control points, the curve moved by at most {distance}. Constraints and dimensions removed: {count}.",
+    "ui.rebuild_spline_releases": "Circular patterns released, their copies stay as ordinary geometry: {count}"
   },
   "de": {
     "Select the spline to rebuild first": "Zuerst den neu aufzubauenden Spline auswählen",
@@ -29,7 +30,8 @@
     "ui.rebuild_spline_tolerance_tip": "Wie weit der neue Spline an jeder Stelle vom alten entfernt sein darf. Leer lassen, um stattdessen die Anzahl der Punkte zu wählen.",
     "ui.rebuild_spline_within": "{points} Kontrollpunkte; die Kurve verschiebt sich um höchstens {distance}",
     "ui.rebuild_spline_removes": "Mit den alten Punkten entfernte Abhängigkeiten und Bemaßungen: {count}",
-    "ui.rebuild_spline_done_removed": "Spline neu aufbauen: {points} Kontrollpunkte, die Kurve hat sich um höchstens {distance} verschoben. Entfernte Abhängigkeiten und Bemaßungen: {count}."
+    "ui.rebuild_spline_done_removed": "Spline neu aufbauen: {points} Kontrollpunkte, die Kurve hat sich um höchstens {distance} verschoben. Entfernte Abhängigkeiten und Bemaßungen: {count}.",
+    "ui.rebuild_spline_releases": "Aufgelöste Kreismuster, deren Kopien als normale Geometrie bleiben: {count}"
   },
   "ar": {
     "Select the spline to rebuild first": "حدّد أولًا المنحنى الشريحي المراد إعادة بنائه",
@@ -45,7 +47,8 @@
     "ui.rebuild_spline_tolerance_tip": "أقصى بُعد مسموح به للمنحنى الشريحي الجديد عن القديم في أي موضع. اتركه فارغًا لاختيار عدد النقاط بدلًا من ذلك.",
     "ui.rebuild_spline_within": "عدد نقاط التحكم {points}؛ يتحرك المنحنى بمقدار {distance} على الأكثر",
     "ui.rebuild_spline_removes": "القيود والأبعاد التي تُزال مع النقاط القديمة: {count}",
-    "ui.rebuild_spline_done_removed": "إعادة بناء المنحنى الشريحي: عدد نقاط التحكم {points}، وتحرك المنحنى بمقدار {distance} على الأكثر. القيود والأبعاد المُزالة: {count}."
+    "ui.rebuild_spline_done_removed": "إعادة بناء المنحنى الشريحي: عدد نقاط التحكم {points}، وتحرك المنحنى بمقدار {distance} على الأكثر. القيود والأبعاد المُزالة: {count}.",
+    "ui.rebuild_spline_releases": "الأنماط الدائرية التي فُكّت وتبقى نسخها هندسة عادية: {count}"
   },
   "he": {
     "Select the spline to rebuild first": "יש לבחור תחילה את הספליין לבנייה מחדש",
@@ -61,7 +64,8 @@
     "ui.rebuild_spline_tolerance_tip": "המרחק המותר בין הספליין החדש לישן בכל מקום. יש להשאיר ריק כדי לבחור במקום זאת את מספר הנקודות.",
     "ui.rebuild_spline_within": "{points} נקודות בקרה; העקומה זזה לכל היותר {distance}",
     "ui.rebuild_spline_removes": "אילוצים ומידות שיוסרו עם הנקודות הישנות: {count}",
-    "ui.rebuild_spline_done_removed": "בנייה מחדש של ספליין: {points} נקודות בקרה, העקומה זזה לכל היותר {distance}. אילוצים ומידות שהוסרו: {count}."
+    "ui.rebuild_spline_done_removed": "בנייה מחדש של ספליין: {points} נקודות בקרה, העקומה זזה לכל היותר {distance}. אילוצים ומידות שהוסרו: {count}.",
+    "ui.rebuild_spline_releases": "מערכים מעגליים ששוחררו, והעותקים שלהם נשארים גאומטריה רגילה: {count}"
   },
   "ja": {
     "Select the spline to rebuild first": "再構築するスプラインを先に選択してください",
@@ -77,7 +81,8 @@
     "ui.rebuild_spline_tolerance_tip": "新しいスプラインが元のスプラインから離れてよい距離です（曲線全体）。空欄にすると、代わりに点の数で指定できます。",
     "ui.rebuild_spline_within": "制御点 {points} 個、曲線の移動量は最大 {distance} です",
     "ui.rebuild_spline_removes": "元の点と一緒に削除される拘束と寸法: {count} 個",
-    "ui.rebuild_spline_done_removed": "スプラインを再構築: 制御点 {points} 個、曲線の移動量は最大 {distance} です。削除した拘束と寸法: {count} 個。"
+    "ui.rebuild_spline_done_removed": "スプラインを再構築: 制御点 {points} 個、曲線の移動量は最大 {distance} です。削除した拘束と寸法: {count} 個。",
+    "ui.rebuild_spline_releases": "解除される円形パターン（コピーは通常のジオメトリとして残ります）: {count}"
   },
   "ko": {
     "Select the spline to rebuild first": "재구성할 스플라인을 먼저 선택하세요",
@@ -93,7 +98,8 @@
     "ui.rebuild_spline_tolerance_tip": "새 스플라인이 원래 스플라인에서 떨어질 수 있는 거리입니다(곡선 전체). 비워 두면 대신 점 개수로 정합니다.",
     "ui.rebuild_spline_within": "제어점 {points}개, 곡선이 최대 {distance} 이동합니다",
     "ui.rebuild_spline_removes": "이전 점과 함께 제거되는 구속 조건과 치수: {count}개",
-    "ui.rebuild_spline_done_removed": "스플라인 재구성: 제어점 {points}개, 곡선이 최대 {distance} 이동했습니다. 제거된 구속 조건과 치수: {count}개."
+    "ui.rebuild_spline_done_removed": "스플라인 재구성: 제어점 {points}개, 곡선이 최대 {distance} 이동했습니다. 제거된 구속 조건과 치수: {count}개.",
+    "ui.rebuild_spline_releases": "해제되는 원형 패턴(복사본은 일반 형상으로 남음): {count}"
   },
   "vi": {
     "Select the spline to rebuild first": "Hãy chọn spline cần dựng lại trước",
@@ -109,7 +115,8 @@
     "ui.rebuild_spline_tolerance_tip": "Spline mới được cách spline cũ bao xa ở mọi vị trí. Để trống để chọn số điểm thay thế.",
     "ui.rebuild_spline_within": "{points} điểm điều khiển; đường cong dịch chuyển tối đa {distance}",
     "ui.rebuild_spline_removes": "Ràng buộc và kích thước bị xóa cùng các điểm cũ: {count}",
-    "ui.rebuild_spline_done_removed": "Dựng lại spline: {points} điểm điều khiển, đường cong đã dịch chuyển tối đa {distance}. Ràng buộc và kích thước đã xóa: {count}."
+    "ui.rebuild_spline_done_removed": "Dựng lại spline: {points} điểm điều khiển, đường cong đã dịch chuyển tối đa {distance}. Ràng buộc và kích thước đã xóa: {count}.",
+    "ui.rebuild_spline_releases": "Mẫu xoay tròn được giải phóng, các bản sao vẫn là hình học thường: {count}"
   },
   "zh": {
     "Select the spline to rebuild first": "请先选择要重建的样条",
@@ -125,6 +132,7 @@
     "ui.rebuild_spline_tolerance_tip": "新样条在任何位置允许偏离原样条多远。留空则改为指定点数。",
     "ui.rebuild_spline_within": "{points} 个控制点；曲线最多移动 {distance}",
     "ui.rebuild_spline_removes": "随旧点一起移除的约束和尺寸：{count} 个",
-    "ui.rebuild_spline_done_removed": "重建样条：{points} 个控制点，曲线最多移动了 {distance}。已移除的约束和尺寸：{count} 个。"
+    "ui.rebuild_spline_done_removed": "重建样条：{points} 个控制点，曲线最多移动了 {distance}。已移除的约束和尺寸：{count} 个。",
+    "ui.rebuild_spline_releases": "解除的圆形阵列（其副本保留为普通几何图形）：{count}"
   }
 }

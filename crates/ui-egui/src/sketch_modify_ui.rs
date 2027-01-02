@@ -38,7 +38,9 @@ use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::Continuity;
 use solidcraft_engine::sketch::{Coordinates, CurveKind, PatternAlignment, PatternDistance, VariableUnit};
-use solidcraft_ui_intent::form::Quantity;
+use solidcraft_ui_intent::NodeId;
+use solidcraft_ui_intent::form::registration::{Input, Mode, Route, Visit};
+use solidcraft_ui_intent::form::{Accessory, GeometryPick, PickOutcome, Quantity};
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
@@ -987,24 +989,42 @@ pub(crate) fn rebuild_loss(app: &SolveApp, d: &Dialog) -> Option<String> {
     Some(tr!("ui.rebuild_spline_removes", count = &count.to_string()))
 }
 
-/// After Rebuild Spline: the status line says how far the curve moved and, when constraints or
-/// dimensions went with the old points, how many, with an Undo button that brings them back.
+/// How many circular patterns about one of the old points the previewed rebuild releases, as the
+/// window says it; `None` when it releases none.
+pub(crate) fn rebuild_released(app: &SolveApp, d: &Dialog) -> Option<String> {
+    let count = released_patterns(rebuild_reply(app, d)?)?;
+    Some(tr!("ui.rebuild_spline_releases", count = &count.to_string()))
+}
+
+/// After Rebuild Spline: the status line says how far the curve moved and, when constraints,
+/// dimensions or patterns went with the old points, how many, with an Undo button that brings
+/// them back.
 pub(crate) fn rebuild_status(app: &mut SolveApp, language: solidcraft_ui_text::Locale, reply: &Value) {
     let Some((points, distance)) = rebuilt(&app.session.doc, reply) else { return };
-    let removed = removed_constraints(reply);
-    let msg = match removed {
+    let (removed, released) = (removed_constraints(reply), released_patterns(reply));
+    let mut msg = match removed {
         Some(count) => {
             language.format("ui.rebuild_spline_done_removed", &[("points", &points), ("distance", &distance), ("count", &count.to_string())])
         }
         None => language.format("ui.rebuild_spline_done", &[("points", &points), ("distance", &distance)]),
     };
+    if let Some(count) = released {
+        // The pattern's own constraints go with it, so the sentence before this one has ended.
+        msg.push(' ');
+        msg.push_str(&language.format("ui.rebuild_spline_releases", &[("count", &count.to_string())]));
+    }
     app.set_localized_status(msg, false);
-    app.status_undo = removed.is_some();
+    app.status_undo = removed.is_some() || released.is_some();
 }
 
 /// How many constraints and dimensions a Rebuild Spline reply says went, or `None` for none.
 fn removed_constraints(reply: &Value) -> Option<usize> {
     reply.get("removed_constraints").and_then(Value::as_array).map(Vec::len).filter(|n| *n > 0)
+}
+
+/// How many circular patterns a Rebuild Spline reply says were released, or `None` for none.
+fn released_patterns(reply: &Value) -> Option<usize> {
+    reply.get("released_patterns").and_then(Value::as_array).map(Vec::len).filter(|n| *n > 0)
 }
 
 /// A Rebuild Spline reply's number of control points and its bound, as shown: the command
@@ -1022,6 +1042,60 @@ pub(crate) fn rebuild_guidance(app: &SolveApp, d: &Dialog, error: &str) -> bool 
     matches!(d.kind, Kind::SketchModify(Mod::RebuildSpline { .. }))
         && (error.contains(&format!("invalid parameters for `{REBUILD_COMMAND}`: "))
             || crate::dialogs::apply_commands(app, d).is_err_and(|refusal| refusal == error))
+}
+
+/// The Rebuild Spline window's rows, as it shows them and as its definition names them.
+fn rebuild_rows<'a>(tolerance: &'a mut String, points: &'a mut String, degree: &'a mut usize) -> [Field<'a>; 3] {
+    [
+        Field::positive("tolerance", "Tolerance", tolerance, tr!("ui.rebuild_spline_any")).with_help(tr!("ui.rebuild_spline_tolerance_tip")),
+        Field::positive("points", "ui.points", points, tr!("ui.rebuild_spline_fewest"))
+            .with_quantity(Quantity::Count)
+            .with_help(tr!("ui.rebuild_spline_points_tip")),
+        Field::advanced(
+            "rebuild_spline_advanced",
+            vec![Field::choice("degree", "ui.spline_degree", degree, &REBUILD_DEGREES).with_help(tr!("ui.rebuild_spline_degree_tip"))],
+        ),
+    ]
+}
+
+/// What the Rebuild Spline window takes from the user, for the registry test of the commands that
+/// open a tool ([`crate::tools::REGISTRATIONS`]): every input of `sketch.spline.rebuild`, by the
+/// row it is set in.
+pub(crate) fn rebuild_definition() -> Result<(NodeId, Vec<Mode>), String> {
+    const WINDOW: &str = "rebuild_spline";
+    let node = |path: &str| NodeId::new(path).map_err(|e| format!("{path}: {e}"));
+    let row = |name: &str| node(&format!("{WINDOW}/{name}"));
+    let (mut tolerance, mut points, mut degree) = (String::new(), String::new(), 0);
+    let fields = rebuild_rows(&mut tolerance, &mut points, &mut degree);
+    let spline = GeometryPick {
+        label: "ui.spline",
+        prompt: "",
+        help: "",
+        active: false,
+        filled: false,
+        available: true,
+        clearable: true,
+        expanded: None,
+        chain: None,
+        listed: None,
+        colour: None,
+    };
+    let mut picked = PickOutcome::default();
+    let inputs = [
+        Input { parameter: Some("sketch"), route: Route::System { reason: "always the sketch being edited" } },
+        Input { parameter: Some("curve"), route: Route::Pick(row("spline")?) },
+        Input {
+            parameter: Some("tolerance"),
+            route: Route::NonSpatial { field: row("tolerance")?, reason: "a limit on how far the curve may move: nothing in the view has that size" },
+        },
+        Input { parameter: Some("points"), route: Route::Panel(row("points")?) },
+        Input { parameter: Some("degree"), route: Route::Panel(row("rebuild_spline_advanced/degree")?) },
+    ];
+    let mode = Visit::new(node(WINDOW)?)
+        .batch(&fields)?
+        .resolved_pick(row("spline")?, &Field::accessory("spline", Accessory::GeometryPick(&spline, &mut picked)))?
+        .finish(node("rebuild")?, &inputs, None)?;
+    Ok((node(WINDOW)?, vec![mode]))
 }
 
 fn quantity<'a>(id: &'a str, label: &'a str, value: &'a mut String, min: i64, max: i64, evaluate: &'a dyn Fn(&str) -> Option<f64>) -> Field<'a> {
@@ -1298,19 +1372,7 @@ pub fn rows(
         Mod::Divide { count } => {
             render(host, [quantity("segments", "Segments", count, 2, DIVIDE_MAX, &evaluate), Field::hint("divide", tr!("sketch.divide_hint"))])
         }
-        Mod::RebuildSpline { tolerance, points, degree } => render(
-            host,
-            [
-                Field::positive("tolerance", "Tolerance", tolerance, tr!("ui.rebuild_spline_any")).with_help(tr!("ui.rebuild_spline_tolerance_tip")),
-                Field::positive("points", "ui.points", points, tr!("ui.rebuild_spline_fewest"))
-                    .with_quantity(Quantity::Count)
-                    .with_help(tr!("ui.rebuild_spline_points_tip")),
-                Field::advanced(
-                    "rebuild_spline_advanced",
-                    vec![Field::choice("degree", "ui.spline_degree", degree, &REBUILD_DEGREES).with_help(tr!("ui.rebuild_spline_degree_tip"))],
-                ),
-            ],
-        ),
+        Mod::RebuildSpline { tolerance, points, degree } => render(host, rebuild_rows(tolerance, points, degree)),
         Mod::Group { name, free, show, .. } => {
             let mut scale = usize::from(*free);
             let options = [tr!("ui.group_scale_fixed"), tr!("ui.group_scale_free")];

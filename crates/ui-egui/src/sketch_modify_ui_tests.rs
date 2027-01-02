@@ -3309,6 +3309,42 @@ fn rebuild_spline_says_how_many_constraints_and_dimensions_go() {
     assert_eq!((constraints(&h), control_points(&h, &spline)), (free + 1, None), "Undo brings both back");
 }
 
+/// #34065: a circular pattern about an inner fit point is released when that point goes. The
+/// window says so before OK, the status line says it after, and Undo brings the pattern back.
+#[test]
+fn rebuild_spline_says_when_a_pattern_is_released() {
+    let (mut h, _, spline) = line_and_spline("mm", traced_wave());
+    let patterns = |h: &Harness| {
+        let state = crate::open_meshing::session_world(&h.app.session);
+        state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch.patterns.len()
+    };
+    let inner = {
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        match &sk.curves[sk.curve_index(&spline).unwrap()].kind {
+            solidcraft_engine::sketch::CurveKind::Spline { pts, .. } => sk.points[pts[100]].id.clone(),
+            other => panic!("not a spline: {other:?}"),
+        }
+    };
+    let seed = h.app.run("sketch.circle.center", json!({"center": [25, -30], "radius": 1})).unwrap()["curves"][0].clone();
+    h.app.run("sketch.pattern.circular", json!({"entities": [seed], "center": inner, "count": 3})).unwrap();
+    assert_eq!(patterns(&h), 1);
+    h.app.session.selection = vec![Sel::SketchCurve { id: spline, sketch: None }];
+    h.app.start("sketch.spline.rebuild");
+    h.frames_after_preview(4);
+    let released = "Circular patterns released, their copies stay as ordinary geometry: 1";
+    assert!(h.widget(released).is_some(), "the window says the pattern is released");
+
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert_eq!(patterns(&h), 0);
+    let (said, _, error) = h.app.status.clone().expect("a status");
+    assert!(said.ends_with(&format!(". {released}")) && !error, "{said}");
+    assert!(h.app.offers_undo(), "the message offers Undo");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(patterns(&h), 1, "Undo brings the pattern back");
+}
+
 /// #34065: the window says how many control points the new spline has and how far the curve
 /// moves at most, before anything is changed; the status line says the same once it is done. The
 /// spline keeps its id, and one Undo brings the old one back.
@@ -3325,6 +3361,7 @@ fn rebuild_spline_says_how_far_the_curve_moves_and_replaces_it_in_place() {
     let note = format!("27 control points; the curve moves by at most {distance}");
     assert!(h.widget(&note).is_some(), "the window says: {note}");
     assert_eq!(crate::sketch_modify_ui::rebuild_loss(&h.app, h.app.dialog.as_ref().unwrap()), None, "nothing else goes");
+    assert_eq!(crate::sketch_modify_ui::rebuild_released(&h.app, h.app.dialog.as_ref().unwrap()), None, "no pattern is about its points");
     assert_eq!(h.app.session.doc.to_json(), before, "the preview changes nothing");
     assert_eq!(control_points(&h, &spline), None);
 

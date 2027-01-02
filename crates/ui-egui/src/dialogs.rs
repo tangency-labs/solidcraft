@@ -8271,6 +8271,9 @@ pub(crate) fn note_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
     if let Some(note) = crate::sketch_modify_ui::rebuild_loss(app, d) {
         render_region(ui, [Field::status("rebuild_spline_removes", &note)]);
     }
+    if let Some(note) = crate::sketch_modify_ui::rebuild_released(app, d) {
+        render_region(ui, [Field::status("rebuild_spline_releases", &note)]);
+    }
     // A click the waiting pick field does not take: what that field is for, plainly (#10428).
     // Under the fold in a short window, a new note scrolls into view once, as a refusal does.
     let note_shown_id = egui::Id::unique("sc_dialog_pick_refused_shown");

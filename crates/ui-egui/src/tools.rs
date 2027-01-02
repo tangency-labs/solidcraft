@@ -220,10 +220,8 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
         })
     },
     || {
-        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
-            command: "sketch.spline.rebuild",
-            reason: "it has no window: the spline and its counts come with the call",
-        })
+        let (boundary, modes) = crate::sketch_modify_ui::rebuild_definition()?;
+        Ok(solidcraft_ui_intent::form::registration::Registration::Interactive { command: "sketch.spline.rebuild", boundary, modes, inventory: None })
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
