@@ -1572,17 +1572,28 @@ fn beyond_a_post(
                     let beside = straight(k, b, other)?
                         && run.cross(along).length() <= LEANS * run.length().max(tolerance);
                     let sideways = if beside { 0.0 } else { DEEPEST * size };
-                    for i in 0..=2 * SAMPLES {
-                        let p = edge_point(k, b, other, f64::from(i) / f64::from(2 * SAMPLES))?;
-                        let into = (v - p).dot(up);
-                        if ahead(p) + sideways > tolerance
-                            && ahead(p) - sideways < until - tolerance
-                            && into > -tolerance
-                            && into - DEEPEST * size < depth
-                            && other != q
-                        {
-                            return Ok(Beyond::NotEnded);
+                    if other == q {
+                        continue;
+                    }
+                    // the edge lies in the hull of its control points: clear where they all lie
+                    // past one same side of what is given back
+                    let clear = match nurbs_of(k, b, other, false)? {
+                        Some(WallPiece::Nurbs { points, .. }) => {
+                            let all = |past: &dyn Fn(f64, f64) -> bool| {
+                                points.iter().all(|&[x, y, z, w]| {
+                                    let p = Point3::new(x, y, z);
+                                    w > 0.0 && past(ahead(p), (v - p).dot(up))
+                                })
+                            };
+                            all(&|on, _| on + sideways <= tolerance)
+                                || all(&|on, _| on - sideways >= until - tolerance)
+                                || all(&|_, into| into <= -tolerance)
+                                || all(&|_, into| into - DEEPEST * size >= depth)
                         }
+                        _ => false,
+                    };
+                    if !clear {
+                        return Ok(Beyond::NotEnded);
                     }
                 }
                 kept.from.push(BeyondFrom {
