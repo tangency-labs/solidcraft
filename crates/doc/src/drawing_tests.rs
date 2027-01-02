@@ -2606,6 +2606,25 @@ fn sheet_fill_source_refresh_uses_prospective_source_and_preserves_latest_region
     assert_eq!(retained.region, reopened.fills[0].last_region);
 }
 
+/// A file may hold a parameter name on a constraint that is no dimension, which no edit makes.
+/// The sketch still counts as a user of what its dimensions name (#39397).
+#[test]
+fn a_sheet_sketch_names_its_parameters_beside_an_odd_constraint() {
+    let (doc, id, _) = w38d_record_fixture(false);
+    let mut record = (**doc.drawing(id).unwrap()).clone();
+    let sketch = &mut Arc::make_mut(&mut record.sketches[0]).sketch;
+    let line = sketch.curves.iter().position(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Line { .. })).unwrap();
+    let mut odd = sketch.constraints.iter().find(|c| c.param.as_deref() == Some("Width")).unwrap().clone();
+    odd.id = "odd".into();
+    odd.param = Some("Angle".into());
+    odd.kind = solidcraft_sketch::ConstraintKind::Horizontal { l: line };
+    sketch.constraints.push(odd);
+    let drawing = read(&file(&record)).unwrap();
+    assert!(drawing.sketches[0].sketch.constraints.iter().any(|c| c.id == "odd"), "the file opens with it");
+    let named = drawing.sketches[0].parameters();
+    assert!(["Width", "Inset"].iter().all(|name| named.contains(*name)), "{named:?}");
+}
+
 #[test]
 fn sheet_fill_source_failure_is_an_error_while_storage_keeps_the_retention_snapshot() {
     let (mut doc, id, _) = w38d_record_fixture(false);
