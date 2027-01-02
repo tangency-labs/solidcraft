@@ -497,6 +497,31 @@ fn side(
     }))
 }
 
+/// Whether the vertices `v` and `w` lie on different sides of the wall's offset of `section`, each
+/// more than `tolerance` from it. An edge on the open face's surface from the one, on the rim, to
+/// the other then meets the crossing, which is where that surface and the offset meet.
+///
+/// # Errors
+///
+/// Those of the vertices.
+pub(super) fn parted_by_the_offset(
+    b: &Brep,
+    section: &Section,
+    v: VertexId,
+    w: VertexId,
+    tolerance: f64,
+) -> Result<bool> {
+    let (Some(one), Some(other)) = (
+        height(section.moved(), Dv::constant(vertex::point(b, v)?)),
+        height(section.moved(), Dv::constant(vertex::point(b, w)?)),
+    ) else {
+        return Ok(false);
+    };
+    let (one, other) = (one.v, other.v);
+    Ok((one.lo > tolerance && other.hi < -tolerance)
+        || (one.hi < -tolerance && other.lo > tolerance))
+}
+
 /// The signed distance of `x` from a plane, cone, cylinder or sphere: along the plane's normal
 /// as its label gives it, else away from the axis or centre. `None` for another class.
 fn height(surface: &Exact, x: Dv) -> Option<Di> {

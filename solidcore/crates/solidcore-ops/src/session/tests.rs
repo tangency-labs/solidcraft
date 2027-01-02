@@ -34,6 +34,95 @@ fn a_panic_is_an_error_and_the_kernel_is_fresh_after() {
     assert!(inside);
 }
 
+/// A shell with a dome's rim that ends at splits is made first as it was before such rims were kept,
+/// where a try at it holds every rim so; one that does not stand is made by the next way the kernel
+/// names, at last by the one from before, and that is the answer, a refusal too. Where no try needed
+/// such a rim that is the first answer, and only a dome that lies otherwise than its wall is placed
+/// and the shell made once more. No other shell is made twice (tangency-labs/solidcraft#46125).
+#[test]
+fn a_shell_with_a_split_rim_is_made_again_only_where_it_does_not_stand() {
+    use SplitRim::{AsItLies, InTheWay, Placed, PlacedLast, Unneeded};
+    // the ways asked for, and the answer, for a shell that comes out by `builds` alone, on a body
+    // whose rim needs its splits to be held or not, on a dome placed about its wall's axis or not
+    let tries = |needs: bool, leans: bool, builds: Option<SplitRim>| {
+        let mut asked = Vec::new();
+        let answer = settling_split_rims(
+            || {
+                let way = split_rim_way();
+                asked.push(way);
+                let rims = solidcore::kernel::SplitRims::default();
+                rims.begin(way);
+                if rims.sought() && needs {
+                    rims.keep();
+                }
+                if rims.sought() && leans {
+                    rims.lean();
+                }
+                if let Some(next) = rims.next_way() {
+                    note_split_rim(next);
+                }
+                if builds == Some(way) {
+                    Ok(way)
+                } else {
+                    Err(way)
+                }
+            },
+            std::result::Result::is_ok,
+        );
+        assert_eq!(split_rim_way(), InTheWay, "left on");
+        (asked, answer)
+    };
+    for (needs, leans, ways, refusal) in [
+        // no such rim: the one try, whatever comes of it
+        (false, false, vec![Unneeded], Unneeded),
+        (false, true, vec![Unneeded, PlacedLast], Unneeded),
+        (true, false, vec![Unneeded, AsItLies, InTheWay], InTheWay),
+        (
+            true,
+            true,
+            vec![Unneeded, AsItLies, Placed, InTheWay],
+            InTheWay,
+        ),
+    ] {
+        for (i, &way) in ways.iter().enumerate() {
+            assert_eq!(
+                tries(needs, leans, Some(way)),
+                (ways[..=i].to_vec(), Ok(way)),
+                "{needs} {leans}"
+            );
+        }
+        assert_eq!(
+            tries(needs, leans, None),
+            (ways, Err(refusal)),
+            "{needs} {leans}"
+        );
+    }
+}
+
+/// The open pieces of a dome are joined once before the tries at the joined body
+/// (tangency-labs/solidcraft#46240). A rim that join kept goes for kept in each of them, so that none
+/// is given up for want of it, and in no try after them (tangency-labs/solidcraft#46125).
+#[test]
+fn a_rim_kept_by_a_join_is_kept_in_each_try_at_the_joined_body() {
+    let rims = solidcore::kernel::SplitRims::default();
+    rims.begin(SplitRim::AsItLies);
+    for kept in [true, false] {
+        rims.next_try();
+        if kept {
+            rims.keep();
+        }
+        rims.joined_first(true);
+        for _ in 0..2 {
+            rims.next_try();
+            assert_eq!(rims.given_up(), !kept);
+            assert_eq!(rims.kept_by_join(), kept);
+        }
+        rims.joined_first(false);
+        rims.next_try();
+        assert!(rims.given_up() && !rims.kept_by_join());
+    }
+}
+
 /// After a panic the kernel is replaced (a mark the panicking call left on it is gone, and the
 /// tolerance it changed is the default again) and its fixes are the application's.
 #[test]

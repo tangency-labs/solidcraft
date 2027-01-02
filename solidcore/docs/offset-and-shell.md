@@ -1776,6 +1776,54 @@ the answer, its refusal too: the ways tried next in `thin_features.rs` hang on t
 `a_bore_on_the_split_of_a_dome_is_shelled_as_with_its_halves_apart`,
 `solidcore-ops/src/offset/tests.rs`).
 
+Where only some of a split dome's pieces are open, the split is a side of the open piece's strip,
+beside which the dome goes on as a wall. The open piece holds the strip where that side runs from
+the rim to past the crossing, which is asked of the wall's offset: the side's two ends lie on
+different sides of it (`parted_by_the_offset`, `reach/opening_sides.rs`). The straight distance says
+less. The top of a half ball is r from its rim and the crossing sqrt(2 r t), so from t = r / 2 on the
+top reads as nearer, though it lies above. The side may start at any piece of the rim, as a seam of
+the wall parts it too (`one_open_half_of_a_split_dome_keeps_its_rim`). Open pieces that were not
+joined, as the two on either side of the ball's own seam, are such sides to each other, and each is
+mated over its own part of the rim. They keep their rims together or not at all
+(`open_splits::kept_to_splits`): where a flat or a hole in one of them is in the way of its crossing,
+the rim is cut off beside the others too, as a rim kept beside one and cut off beside the next do not
+close. A flat or a round hole beside the open piece is then filled and the shell made again
+(`FlatRims`, above), and the filled body's open half keeps its rim up to the splits
+(`an_open_half_of_a_dome_beside_a_cut_keeps_its_rim`).
+
+Splits are taken so only where the rim ends at one at both its ends, and only where they run square
+to it (`SplitAt::ends`, `reach/opening.rs`). One beside the dome's axis runs past the end of the
+side's offset, and the shell has no face to close that gap (solidcraft#46154). Nor is one where the
+wall below is split there too and the next piece of each is open: nothing past it bounds the dome
+(`a_split_that_ends_no_rim_is_shelled_as_before`).
+
+The shell with such a rim is asked for by the caller that checks it (`session::settling_split_rims`),
+and made in up to four ways (`kernel::SplitRim`), the next where one is refused, by the kernel, by
+that check, or for want of the rim once the seams are turned. Each way is all of the tries above: with
+the pieces joined, joined before the seams are turned, and apart, but that the tries stop at the first
+one that shows the next way places the dome:
+
+1. without, where a try at the shell holds every rim as before any was kept: the seams of the side and
+   of the dome, and which pieces are joined, differ from try to try, and with them what is in a rim's
+   way. A try that would cut a rim off for a split is refused before anything is built. What the others
+   make was made so before, and keeps its faces and their names, which a saved design's later steps
+   refer to (`a_fillet_in_a_shell_below_half_a_dome_saved_by_0_80_0_keeps_its_edge`);
+2. on the dome as it lies;
+3. with the dome's pieces placed about the wall's axis on the shell's own copy
+   (`open_splits::place`), where they are not about it yet. A ball's poles are along Z, on the rim of
+   a pin that lies, and at some angles of the split the steps beside the open piece then fail the body
+   check (`one_open_half_of_a_dome_keeps_its_rim_on_a_pin_that_lies_or_leans`). The seam goes to a
+   split: one inside an open piece parts it in two, and only one of them would be open. Behind a thin
+   wall the rim is held by the distance, and the first way is the shell as before; where that is
+   refused, this way follows at once, and the first refusal stands where it does not help;
+4. without the rim, as before any was kept. That is the answer then, a refusal too, so what was built
+   before still is, with the same faces.
+
+In the second and third ways, a try at the pieces joined before the seams are turned is refused where a
+seam turned then cuts off the rim that the join kept: the ball's poles can have been moved
+(`open_splits::keep_to_splits`). No such try is made where the join kept none and the joined dome ends
+at no split, as the shell would be built only to be dropped.
+
 `shell_brep_simple` (`offset_executive/p2.rs`), the entry every caller's shell goes through, first
 turns the seam of each cone or cylinder face whose loops are a band and holes about its axis to
 the middle of the widest angle the holes leave free (`offset/shell_seams.rs`): the offset keeps

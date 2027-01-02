@@ -479,18 +479,23 @@ fn shell_noted_as_read(b: &Body, open: &[Vec3], thickness: f64, thinner: Thinner
     // wall the refusal names does build. The kernel's shell gives its result by the topology test
     // alone (the plain call's contract), so this check is the one the result gets.
     // A refusal comes with the kernel's own, where the shell itself was refused.
+    let stands = |done: &std::result::Result<_, ShellRefusal>| done.as_ref().err().is_none_or(|refusal| crate::smlib_boolean::stopped(&refusal.0));
+    // A shell that kept the rim of a dome of which a part is open, and is refused, by that check
+    // too, is made by the next way, at last as it was before such rims were kept (#46125).
     let once_open_at = |opened: &[usize], t: f64, rules: ShellRules| {
-        crate::validation::validating(crate::Validation::EachStep, || {
-            let (result, notes) =
-                tagged.shell_faces_noted(opened, -t, rules).map_err(|e| Box::new((refused("shell", Some(t), e.clone()), Some(e))))?;
-            finish_run("shell", b, &sb, order.clone(), result).map(|made| (made, notes)).map_err(|e| Box::new((e, None)))
-        })
-        .0
+        let made = || {
+            crate::validation::validating(crate::Validation::EachStep, || {
+                let (result, notes) =
+                    tagged.shell_faces_noted(opened, -t, rules).map_err(|e| Box::new((refused("shell", Some(t), e.clone()), Some(e))))?;
+                finish_run("shell", b, &sb, order.clone(), result).map(|made| (made, notes)).map_err(|e| Box::new((e, None)))
+            })
+            .0
+        };
+        solidcore_ops::session::settling_split_rims(made, stands)
     };
     let once = |t: f64, rules: ShellRules| once_open_at(&opened, t, rules);
     // A refused wall whose intersections could be drawn otherwise where two faces touch is tried
     // with that drawing (#36869); the refusal shown is the first.
-    let stands = |done: &std::result::Result<_, ShellRefusal>| done.as_ref().err().is_none_or(|refusal| crate::smlib_boolean::stopped(&refusal.0));
     // Closing the narrow gaps in the offset faces' loops is a whole shell more, so it comes after
     // that (#37182).
     let by = |t: f64, rules: ShellRules| {

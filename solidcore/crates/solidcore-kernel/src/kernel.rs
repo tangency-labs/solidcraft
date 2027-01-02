@@ -2070,6 +2070,152 @@ impl WholeRims {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#46125): how an inward shell takes the rim of an open dome
+/// where a split ends it, past which the dome goes on, closed or open. In the order they are tried,
+/// the last first.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SplitRim {
+    /// The split is an edge in the rim's way, as before any such rim was kept.
+    #[default]
+    InTheWay,
+    /// As [`Self::Placed`], after a shell that met no split in a rim's way: that one was made as
+    /// before any such rim was kept, and what came of it stands where this does not.
+    PlacedLast,
+    /// The rim is kept up to its splits, and the dome's pieces are placed about the axis of the
+    /// wall below first: on a pin that does not stand along Z the ball's poles are elsewhere.
+    Placed,
+    /// The rim is kept up to its splits, on the dome as it lies.
+    AsItLies,
+    /// The split is in the rim's way, and a try at the shell that would cut the rim off for it is
+    /// refused. What another try makes, with its seams elsewhere, was made so before any such rim
+    /// was kept, and has the same faces and names.
+    Unneeded,
+}
+
+/// How this kernel's shells take such rims ([`SplitRim`]), and how to make the last one where it
+/// does not stand. Only a caller that makes the shell again so asks for anything but
+/// [`SplitRim::InTheWay`] (`solidcore_ops::session::settling_split_rims`): what was made before such
+/// rims were kept is then made as it was.
+#[derive(Debug, Default)]
+pub struct SplitRims {
+    way: Cell<SplitRim>,
+    met: Cell<bool>,
+    kept: Cell<bool>,
+    joined: Cell<bool>,
+    leans: Cell<bool>,
+    next: Cell<Option<SplitRim>>,
+}
+
+impl SplitRims {
+    /// How they are taken.
+    #[must_use]
+    pub fn way(&self) -> SplitRim {
+        self.way.get()
+    }
+
+    /// Whether they are looked for, kept or not.
+    #[must_use]
+    pub fn sought(&self) -> bool {
+        self.way.get() != SplitRim::InTheWay
+    }
+
+    /// Whether they are kept up to their splits.
+    #[must_use]
+    pub fn taken(&self) -> bool {
+        self.sought() && self.way.get() != SplitRim::Unneeded
+    }
+
+    /// Whether the dome's pieces are placed about the axis of the wall below.
+    #[must_use]
+    pub fn placed(&self) -> bool {
+        matches!(self.way.get(), SplitRim::Placed | SplitRim::PlacedLast)
+    }
+
+    /// Takes them by `way` from here on, in a shell begun now.
+    pub fn begin(&self, way: SplitRim) {
+        self.way.set(way);
+        self.met.set(false);
+        self.kept.set(false);
+        self.joined.set(false);
+        self.leans.set(false);
+    }
+
+    /// Notes that the body has one that the way the shell is made hangs on, whatever becomes of it.
+    pub fn meet(&self) {
+        self.met.set(true);
+    }
+
+    /// Whether it has one.
+    #[must_use]
+    pub fn met(&self) -> bool {
+        self.met.get()
+    }
+
+    /// Notes that one is kept, in the try at hand.
+    pub fn keep(&self) {
+        self.met.set(true);
+        self.kept.set(true);
+    }
+
+    /// Notes that the body has a rim beside splits, one of these or one that no split is in the way
+    /// of, on a dome that is not placed about its wall's axis.
+    pub fn lean(&self) {
+        self.leans.set(true);
+    }
+
+    /// Starts the next try at the shell.
+    pub fn next_try(&self) {
+        self.kept.set(self.joined.get());
+    }
+
+    /// Whether the tries from here on are at a body whose open pieces were made one face before its
+    /// seams were turned (solidcraft#46240). The rim that join kept, noted just before this
+    /// ([`Self::keep`]), then goes for kept in each of them, as no try joins the pieces again: see
+    /// [`Self::kept_by_join`].
+    pub fn joined_first(&self, joined: bool) {
+        self.joined.set(joined && self.kept.get());
+    }
+
+    /// Whether the try at hand goes for one that keeps a rim only as a join before it kept one
+    /// ([`Self::joined_first`]). The seams turned since can have cut that rim off.
+    #[must_use]
+    pub fn kept_by_join(&self) -> bool {
+        self.taken() && self.joined.get()
+    }
+
+    /// Whether the try at hand keeps none, where the shell is made to keep one. What it makes is no
+    /// answer: without the rim the shell is made by the ways that keep none.
+    #[must_use]
+    pub fn given_up(&self) -> bool {
+        self.taken() && !self.kept.get()
+    }
+
+    /// The way to make the shell begun last by, where it does not stand; `None` where no other way
+    /// makes another shell. It is always a later one than the shell's own.
+    #[must_use]
+    pub fn next_way(&self) -> Option<SplitRim> {
+        match self.way.get() {
+            SplitRim::Unneeded if self.met.get() => Some(SplitRim::AsItLies),
+            SplitRim::Unneeded => self.leans.get().then_some(SplitRim::PlacedLast),
+            SplitRim::AsItLies if self.leans.get() => Some(SplitRim::Placed),
+            SplitRim::AsItLies | SplitRim::Placed => Some(SplitRim::InTheWay),
+            SplitRim::PlacedLast | SplitRim::InTheWay => None,
+        }
+    }
+
+    /// Ends a shell that `next` is the next way of; the shells after it are taken by `way`.
+    pub fn end(&self, way: SplitRim, next: Option<SplitRim>) {
+        self.begin(way);
+        self.next.set(self.next.get().max(next));
+    }
+
+    /// The next way to make the shells that ended since this was last called by, the first to try
+    /// where they have several.
+    pub fn take_next(&self) -> Option<SplitRim> {
+        self.next.take()
+    }
+}
+
 /// Not upstream (tangency-labs/solidcraft#43041): whether the merge of a closed shell's inset left
 /// it open: a face at an edge of more than two faces with an edge of its own that no other face
 /// has. A shell made of such an inset can still close, and be refused by the body check only.
@@ -4972,6 +5118,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#36820): how a shell takes the rim of an open dome that
     /// seams and splits cut in pieces.
     pub whole_rims: WholeRims,
+    /// Not upstream (tangency-labs/solidcraft#46125): how a shell takes the rim of an open dome that
+    /// ends at a split past which the dome goes on.
+    pub split_rims: SplitRims,
     /// Not upstream (tangency-labs/solidcraft#43041): whether the merge left a closed shell's inset
     /// open.
     pub open_insets: OpenInsets,
@@ -5224,6 +5373,7 @@ impl Kernel {
             flat_rims: FlatRims::default(),
             closed_ledges: ClosedLedges::default(),
             whole_rims: WholeRims::default(),
+            split_rims: SplitRims::default(),
             open_insets: OpenInsets::default(),
             curved_strips: CurvedStrips::default(),
             // (building cache trees makes no blend faces)
@@ -5436,6 +5586,7 @@ impl Kernel {
             flat_rims: FlatRims::default(),
             closed_ledges: ClosedLedges::default(),
             whole_rims: WholeRims::default(),
+            split_rims: SplitRims::default(),
             open_insets: OpenInsets::default(),
             curved_strips: CurvedStrips::default(),
             blend_face_log: None,

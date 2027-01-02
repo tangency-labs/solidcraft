@@ -51,7 +51,7 @@ use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
     AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, DifferencedSpans,
     Dip, FarPlanes, GapClosing, Grazes, HookTurns, KeptShort, Kernel, KernelOptions, Meetings,
-    NodeEnds, PoleReading, PoleReadings, UpstreamFixes,
+    NodeEnds, PoleReading, PoleReadings, SplitRim, UpstreamFixes,
 };
 pub use solidcore::surface::sphere::BallTurn;
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
@@ -1052,6 +1052,59 @@ pub(crate) fn note_narrow_gaps() {
     GAPS.with(|g| g.set((g.get().0, true)));
 }
 
+/// `attempt`, an operation that makes one shell, with the rim of an open dome kept up to the splits
+/// past which the dome goes on, closed or open ([`solidcore::kernel::SplitRim`],
+/// tangency-labs/solidcraft#46125). First the shell is made without, where one of the tries at it
+/// needs none. Where it has such a rim and the answer does not stand (`stands`), the shell is made by
+/// the next way the kernel names, at last by the one from before such rims were kept. That answer is
+/// the operation's, a refusal too, with its failure's words: what was built then still is, and
+/// with the same faces and names where it had its rims. Where no split was in a rim's way, the first
+/// answer is that one, and the shell is made once more at most ([`SplitRim::PlacedLast`]).
+///
+/// `stands` is to be `true` for stopped work, which is then passed on and not tried again. Outside
+/// this no shell keeps such a rim.
+///
+/// Bounds: each round takes a later way.
+pub fn settling_split_rims<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    struct Restore((SplitRim, Option<SplitRim>));
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SPLIT_RIMS.with(|r| r.set(self.0));
+        }
+    }
+    let mut by = |way| {
+        let _restore = Restore(SPLIT_RIMS.with(|r| r.replace((way, None))));
+        let answer = attempt();
+        (answer, SPLIT_RIMS.with(Cell::get).1)
+    };
+    let (mut answer, mut next) = by(SplitRim::Unneeded);
+    while let Some(way) = next {
+        if stands(&answer) {
+            break;
+        }
+        if way == SplitRim::PlacedLast {
+            return settling_by(answer, || by(way).0, stands);
+        }
+        // (its failure's words and code are not the next answer's)
+        let _ = (take_failure_detail(), take_failure_code());
+        (answer, next) = by(way);
+    }
+    answer
+}
+
+/// How this thread's shells take such rims ([`settling_split_rims`]).
+pub(crate) fn split_rim_way() -> SplitRim {
+    SPLIT_RIMS.with(Cell::get).0
+}
+
+/// Notes that a shell of this thread has such a rim, and the next way to make it by.
+pub(crate) fn note_split_rim(next: SplitRim) {
+    SPLIT_RIMS.with(|r| {
+        let (way, noted) = r.get();
+        r.set((way, noted.max(Some(next))));
+    });
+}
+
 /// `first`, an operation's answer, or where it does not stand (`stands`) the answer of `second`,
 /// the same operation made another way, where that one does. Where neither stands it is `first`,
 /// with its failure's words and code for [`take_failure_detail`] and [`take_failure_code`].
@@ -1986,6 +2039,10 @@ thread_local! {
     /// When this thread's shells close their narrow gaps, and whether one was refused with them
     /// left open ([`settling_narrow_gaps`]).
     static GAPS: Cell<(GapClosing, bool)> = const { Cell::new((GapClosing::AfterRefusal, false)) };
+    /// How this thread's shells take the rim of an open dome where a split ends it, and the next way
+    /// to make one that has such a rim ([`settling_split_rims`]).
+    static SPLIT_RIMS: Cell<(SplitRim, Option<SplitRim>)> =
+        const { Cell::new((SplitRim::InTheWay, None)) };
     /// Whether the booleans of this thread's calls tell a cylinder from the flat face it is sunk
     /// a hair into ([`telling_sunk_cylinders`]).
     static SUNK_APART: Cell<bool> = const { Cell::new(false) };

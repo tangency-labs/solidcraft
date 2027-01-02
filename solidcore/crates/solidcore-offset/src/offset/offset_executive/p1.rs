@@ -1575,7 +1575,9 @@ impl OffsetExecutive {
     /// bridge unless the crossing is certified and the open face's other boundary edges
     /// are clear of it, or the walls beyond the edge's ends cut it off there on every such edge
     /// of the open face; an edge not decided keeps the bridge. The case is decided here,
-    /// from the input's geometry, before any edge is built.
+    /// from the input's geometry, before any edge is built. Where the kernel asks for it, an edge
+    /// whose rim ends at splits of a dome is mated too, with all of that dome's
+    /// ([`super::open_splits::keep_to_splits`], solidcraft#46125).
     ///
     /// Run once every face has its offset (the walls' offset surfaces are read from the
     /// offset body) and before any edge is mated.
@@ -1583,8 +1585,8 @@ impl OffsetExecutive {
     /// # Errors
     ///
     /// A cancellation or an unported step of [`super::reach::opening_crossing`] (any other
-    /// failure of it leaves its edge bridged); those of the tangency test;
-    /// [`SolidError::NotFound`] for a dangling id.
+    /// failure of it leaves its edge bridged); those of the tangency test and of
+    /// [`super::open_splits::keep_to_splits`]; [`SolidError::NotFound`] for a dangling id.
     pub(super) fn record_open_face_crossings(
         &mut self,
         kernel: &Kernel,
@@ -1619,6 +1621,10 @@ impl OffsetExecutive {
         // the crossings held only by the walls beyond the edge's ends, and the open faces with
         // a crossing not held: such a face's edges are all mated, or all bridged
         let mut cut_off: Vec<(FaceId, (EdgeId, FaceId, f64))> = Vec::new();
+        // the same of those held by the splits at the rim's ends, and how each open face beside a
+        // wall holds its crossing
+        let mut by_splits: Vec<(FaceId, (EdgeId, FaceId, f64))> = Vec::new();
+        let mut held: Vec<(FaceId, Held)> = Vec::new();
         let mut unheld: BTreeSet<FaceId> = BTreeSet::new();
         for at in super::reach::smooth_openings(kernel, original, &self.shell_faces, tangency)? {
             let Some(moved) = inset(original, at.wall)? else {
@@ -1626,23 +1632,39 @@ impl OffsetExecutive {
             };
             // an edge whose decision fails is not decided: it keeps the
             // bridge, and the shell is refused for nothing the bridge needs
-            let met =
-                match super::reach::opening_crossing(kernel, original, at.open_use, &moved, &inset)
-                {
-                    Ok(met) => met,
-                    Err(e) if e.is_cancelled() || e.is_unported() => return Err(e),
-                    Err(_) => None,
-                };
+            let met = match super::reach::opening_crossing(
+                kernel,
+                original,
+                at.open_use,
+                &moved,
+                &self.shell_faces,
+                &inset,
+            ) {
+                Ok(met) => met,
+                Err(e) if e.is_cancelled() || e.is_unported() => return Err(e),
+                Err(_) => None,
+            };
             let Some(met) = met else {
                 continue;
             };
             let found_at = (at.edge, at.wall, met.reach);
+            held.push((at.open, met.held));
             match met.held {
                 Held::Clear => found.push(found_at),
                 Held::CutOff => cut_off.push((at.open, found_at)),
+                Held::BySplits => by_splits.push((at.open, found_at)),
                 Held::No => {
                     unheld.insert(at.open);
                 }
+            }
+        }
+        // (solidcraft#46125) a rim kept up to its splits, or all of that dome's as before
+        let kept = super::open_splits::keep_to_splits(kernel, original, &self.shell_faces, &held)?;
+        for (open, met) in by_splits {
+            if kept.contains(&open) {
+                found.push(met);
+            } else {
+                unheld.insert(open);
             }
         }
         if !unheld.is_empty() {

@@ -52,7 +52,7 @@
 
 use std::collections::BTreeSet;
 
-use super::opening_sides::{cut_off_at_both_ends, one_surface, InsetOf};
+use super::opening_sides::{cut_off_at_both_ends, one_surface, parted_by_the_offset, InsetOf};
 use super::{
     along_line, edge_nurbs, edge_pieces, euclidean, exact_class, interval_maximum, mean_value,
     plan_of, plane_trace, point_and_tangent, quadric, roots, round_up, sqrt, Di, Dv, Exact,
@@ -67,7 +67,9 @@ use crate::nurbs::curve_enclosure::NurbsCurve;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::{p1 as eu, p2 as eu2, p3 as eu3};
 use crate::topology::face::p2 as face2;
-use crate::topology::{edge, loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId};
+use crate::topology::{
+    edge, loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId,
+};
 
 const OP: &str = "offset::offset_executive::reach::opening_crossing";
 
@@ -155,8 +157,8 @@ fn box_gap(a: &([f64; 3], [f64; 3]), b: &([f64; 3], [f64; 3])) -> f64 {
 enum Strip {
     /// Every other edge of the open face is clear of it.
     Clear,
-    /// Edges may run into it: the faces beyond them.
-    Near(BTreeSet<FaceId>),
+    /// Edges may run into it: the faces beyond them, and the edges.
+    Near(BTreeSet<FaceId>, BTreeSet<EdgeId>),
     /// An edge may run into it that has no face beyond it, or no enclosure.
     Cut,
 }
@@ -182,7 +184,8 @@ enum Strip {
 ///
 /// [`Strip::Cut`] where an edge has no box, so the edge is bridged. An edge that is not clear
 /// but has a face beyond it is [`Strip::Near`] with that face: where it is a wall whose inset
-/// cuts the crossing off, the edge is no hindrance ([`super::opening_sides`]).
+/// cuts the crossing off, the edge is no hindrance ([`super::opening_sides`]), nor where it is a
+/// split that ends the rim ([`SplitAt::end_the_rim`]).
 fn holds(
     k: &Kernel,
     b: &Brep,
@@ -203,7 +206,7 @@ fn holds(
         Some(wall) if k.whole_rims.taken() => rim_pieces(k, b, faceuse, e, face, wall)?,
         _ => BTreeSet::new(),
     };
-    let mut near = BTreeSet::new();
+    let (mut near, mut in_the_way) = (BTreeSet::new(), BTreeSet::new());
     let (e0, e1) = edge::start_end_vertices(b, e)?;
     let clear = reach + tolerance;
     for lu in eu::faceuse_loopuses(b, faceuse, false, None)? {
@@ -223,7 +226,7 @@ fn holds(
             }
             let mut clear_of_it = true;
             let ends = edge::start_end_vertices(b, g)?;
-            let on_e = |v: Option<crate::topology::VertexId>| v.is_some() && (v == e0 || v == e1);
+            let on_e = |v: Option<VertexId>| v.is_some() && (v == e0 || v == e1);
             if on_e(ends.0) || on_e(ends.1) {
                 for v in [ends.0, ends.1] {
                     if on_e(v) {
@@ -258,13 +261,14 @@ fn holds(
                     Some(beyond) => near.insert(beyond),
                     None => return Ok(Strip::Cut),
                 };
+                in_the_way.insert(g);
             }
         }
     }
     Ok(if near.is_empty() {
         Strip::Clear
     } else {
-        Strip::Near(near)
+        Strip::Near(near, in_the_way)
     })
 }
 
@@ -276,11 +280,9 @@ fn holds(
 /// notch, a flat, the next open face): the rim ends there, and the pieces past it would be
 /// reached the long way round.
 ///
-/// Bounds: no recursion; each round takes an edge of the face or is the last.
-///
 /// # Errors
 ///
-/// Those of the topology and of the surfaces' comparison.
+/// Those of [`follow_rim`].
 fn rim_pieces(
     k: &Kernel,
     b: &Brep,
@@ -288,6 +290,31 @@ fn rim_pieces(
     e: EdgeId,
     face: FaceId,
     wall: FaceId,
+) -> Result<BTreeSet<EdgeId>> {
+    follow_rim(k, b, faceuse, e, [face, wall], &mut |_, _, _| Ok(false))
+}
+
+/// Whether a rim may end at a vertex, asked with the piece of it that leads there, the vertex and
+/// its edges.
+type RimEnds<'a> = dyn FnMut(EdgeId, VertexId, &[EdgeId]) -> Result<bool> + 'a;
+
+/// The edges between the open face `face`, of face use `faceuse`, and `wall`, or another face on
+/// the wall's surface, that `e` leads to from vertex to vertex. Where an edge of another face comes
+/// in at one of those vertices, `ends` says whether the rim may end there, asked with the piece
+/// that leads to it, the vertex and its edges: none where it may not.
+///
+/// Bounds: no recursion; each round takes an edge of the face or is the last.
+///
+/// # Errors
+///
+/// Those of the topology, of the surfaces' comparison and of `ends`.
+fn follow_rim(
+    k: &Kernel,
+    b: &Brep,
+    faceuse: FaceuseId,
+    e: EdgeId,
+    [face, wall]: [FaceId; 2],
+    ends: &mut RimEnds<'_>,
 ) -> Result<BTreeSet<EdgeId>> {
     let mut walls = BTreeSet::from([wall]);
     let mut beside = Vec::new();
@@ -321,7 +348,7 @@ fn rim_pieces(
                     .iter()
                     .all(|f| *f == face || walls.contains(f));
             }
-            if !leads_on {
+            if !leads_on && !ends(from, v, &at)? {
                 return Ok(BTreeSet::new());
             }
             for x in at {
@@ -332,6 +359,164 @@ fn rim_pieces(
         }
     }
     Ok(pieces)
+}
+
+/// What is asked of a split that ends the rim between an open face and a wall
+/// (solidcraft#46125).
+struct SplitAt<'a> {
+    /// The open face.
+    face: FaceId,
+    /// The open faces that may go on past a split.
+    open: &'a [FaceId],
+    /// The sections along the rim, or a piece of it.
+    section: &'a Section,
+    inset: InsetOf<'a>,
+    tolerance: f64,
+}
+
+impl SplitAt<'_> {
+    /// Whether nothing is in the way of the strip along `e`, the edge of `open_use`, but the ends of
+    /// its rim: every edge of `in_the_way` ([`Strip::Near`]) is a split of the open face that the
+    /// rim ends at ([`Self::ends`]), or another piece of that rim.
+    ///
+    /// A split that ends the rim is a side of the strip. How far its other end is from `e` in a
+    /// straight line says less: the top of a half ball is as far from the rim as the ball's radius,
+    /// and for a wall of half that the crossing is too, though it lies well below
+    /// (solidcraft#46125).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`follow_rim`] and of [`Self::ends`].
+    fn end_the_rim(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        open_use: EdgeuseId,
+        e: EdgeId,
+        in_the_way: &BTreeSet<EdgeId>,
+    ) -> Result<bool> {
+        let wall = match eu::radial(b, open_use)? {
+            Some(r) if r != open_use => eu::face(b, r)?,
+            _ => None,
+        };
+        let (Some(faceuse), Some(wall)) = (eu::faceuse(b, open_use)?, wall) else {
+            return Ok(false);
+        };
+        let mut splits: BTreeSet<EdgeId> = BTreeSet::new();
+        let mut ends = |piece: EdgeId, v: VertexId, edges: &[EdgeId]| -> Result<bool> {
+            let found = self.ends(k, b, wall, piece, v, edges)?;
+            splits.extend(&found);
+            Ok(!found.is_empty())
+        };
+        let rim = follow_rim(k, b, faceuse, e, [self.face, wall], &mut ends)?;
+        // (a rim with no end goes all the way round, and one that ends otherwise has no pieces)
+        Ok(!rim.is_empty()
+            && !splits.is_empty()
+            && in_the_way
+                .iter()
+                .all(|g| splits.contains(g) || rim.contains(g)))
+    }
+
+    /// The splits of the open face that end its rim with `wall` at the vertex `v` of `piece`, a
+    /// piece of it; `edges` are those at the vertex. None unless all of this holds there:
+    ///
+    /// - only the open face's surface and the wall's come to the vertex, and every other face on
+    ///   the open face's surface is in `open` or a wall with an inset of its own;
+    /// - beside the split no edge lies between two open faces. Where the wall ends at the split as
+    ///   the open face does, and both go on open, nothing past it bounds the strip;
+    /// - the split runs to the other side of the wall's offset ([`parted_by_the_offset`]), so it
+    ///   meets the crossing, and it runs square to the rim ([`square_to`]), so it does where the
+    ///   wall's offset ends. A dome split beside its axis runs past that point
+    ///   (solidcraft#46154).
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology, of the surfaces' comparison, of the insets and of the edges'
+    /// enclosures.
+    fn ends(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        wall: FaceId,
+        piece: EdgeId,
+        v: VertexId,
+        edges: &[EdgeId],
+    ) -> Result<Vec<EdgeId>> {
+        let none = Ok(Vec::new());
+        let mut splits = Vec::new();
+        for &x in edges {
+            let faces = edge::faces(b, x, None)?;
+            let mut goes_on = false;
+            for &f in &faces {
+                if f == self.face || one_surface(k, b, f, wall)? {
+                    continue;
+                }
+                let bounded = self.open.contains(&f) || (self.inset)(b, f)?.is_some();
+                if !(bounded && one_surface(k, b, f, self.face)?) {
+                    return none;
+                }
+                goes_on = true;
+            }
+            if goes_on && faces.contains(&self.face) {
+                splits.push(x);
+            } else if faces.len() > 1 && faces.iter().all(|f| self.open.contains(f)) {
+                return none;
+            }
+        }
+        for &split in &splits {
+            let end = match edge::start_end_vertices(b, split)? {
+                (Some(s), Some(z)) if s == v && z != v => z,
+                (Some(s), Some(z)) if z == v && s != v => s,
+                _ => return none,
+            };
+            if !(parted_by_the_offset(b, self.section, v, end, self.tolerance)?
+                && square_to(b, piece, v, split, self.tolerance)?)
+            {
+                return none;
+            }
+        }
+        Ok(splits)
+    }
+}
+
+/// Whether the edge `split` from the vertex `v` lies in the plane square there to the edge `piece`,
+/// which ends at `v` too: every control point of it within `tolerance` of that plane, and so the
+/// whole edge (the convex hull property). `false` where either has no enclosure.
+///
+/// # Errors
+///
+/// Those of the edges' curves and of the vertex.
+fn square_to(b: &Brep, piece: EdgeId, v: VertexId, split: EdgeId, tolerance: f64) -> Result<bool> {
+    let interval = edge::interval(b, piece)?;
+    let at = if edge::start_end_vertices(b, piece)?.0 == Some(v) {
+        interval.min()
+    } else {
+        interval.max()
+    };
+    let (Some(curve), Some(pieces)) = (edge_nurbs(b, piece)?, edge_pieces(b, split)?) else {
+        return Ok(false);
+    };
+    let Some((_, along)) = point_and_tangent(&curve, Ivl::from(at))? else {
+        return Ok(false);
+    };
+    let pace = along.dot(along).v.lo;
+    if !(pace.is_finite() && pace > 0.0) {
+        return Ok(false);
+    }
+    let foot = Dv::constant(vertex::point(b, v)?);
+    for points in &pieces {
+        let Some(points) = euclidean(points) else {
+            return Ok(false);
+        };
+        for (p, err) in points {
+            let off = Dv::constant(p).sub(foot).dot(along).v;
+            let most = (tolerance - err) * sqrt(pace);
+            if !(off.hi <= most && off.lo >= -most) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// One piece of the edge ([`opening_crossing`]): the line `trace` gives through each of its
@@ -622,6 +807,10 @@ pub(in crate::offset) enum Held {
     /// The walls beyond the tangent edge's ends cut it off there
     /// ([`super::opening_sides::cut_off_at_both_ends`]).
     CutOff,
+    /// Nothing but the splits at the rim's ends and the rim's other pieces is in the way of that
+    /// strip ([`SplitAt::end_the_rim`]). Said only where the kernel asks for such rims
+    /// ([`crate::kernel::SplitRims`]).
+    BySplits,
     /// Not proved either way: the edge is bridged.
     No,
 }
@@ -637,6 +826,10 @@ pub(in crate::offset) enum Held {
 /// edge's ends do not cut the crossing off, [`cut_off_at_both_ends`]). The last is a crossing
 /// that is not [`Crossing::held`].
 ///
+/// `open` are the open faces that may take the crossing on from this one past a split
+/// ([`Held::BySplits`]), each holding the strip of its own pieces of the rim: all the shell keeps
+/// open, or none where the question is whether this face holds it alone.
+///
 /// # Errors
 ///
 /// Those of the surfaces' exact classes ([`exact_class`]), of the edge use's binormal, of
@@ -647,6 +840,7 @@ pub(in crate::offset) fn opening_crossing(
     b: &mut Brep,
     open_use: EdgeuseId,
     moved: &Surface,
+    open: &[FaceId],
     inset: InsetOf<'_>,
 ) -> Result<Option<Crossing>> {
     let tolerance = b.tolerance();
@@ -684,10 +878,23 @@ pub(in crate::offset) fn opening_crossing(
     };
     let held = match holds(k, b, open_use, e, face, reach, tolerance)? {
         Strip::Clear => Held::Clear,
-        Strip::Near(near) if cut_off_at_both_ends(k, b, open_use, moved, &near, inset)? => {
+        Strip::Near(near, _) if cut_off_at_both_ends(k, b, open_use, moved, &near, inset)? => {
             Held::CutOff
         }
-        Strip::Near(_) | Strip::Cut => Held::No,
+        Strip::Near(_, in_the_way) if k.split_rims.sought() => {
+            let at = SplitAt {
+                face,
+                open,
+                section: &section,
+                inset,
+                tolerance,
+            };
+            match crate::error::ignored(at.end_the_rim(k, b, open_use, e, &in_the_way))? {
+                Some(true) => Held::BySplits,
+                _ => Held::No,
+            }
+        }
+        Strip::Near(..) | Strip::Cut => Held::No,
     };
     Ok(Some(Crossing { reach, held }))
 }
