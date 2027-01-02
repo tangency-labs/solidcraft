@@ -1,0 +1,1 @@
+blend: a fillet or chamfer larger than a step whose side has a line drawn on it ends at the step's foot as it does without the line, instead of cutting into the plate (#46755)

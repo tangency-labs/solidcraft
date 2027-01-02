@@ -1543,6 +1543,16 @@ such faces that was asked to keep the edges and moves one all the same, curved e
 is counted (`solidcore_ops::rounds_rolled_past`), so that a caller can say so. Test: `blend.rs`
 `rounds_rolled_past_counts_a_round_wider_than_both_its_faces`.
 
+**Lines on a side that the blend takes off whole.** Lines drawn on the side of a step cut that flat
+side in pieces, and the far edge of the piece beside the blended edge is then a line and not the
+step's foot. Where the blend is wider than the whole side, and the side lies between the ends of the
+blended edge, the blend takes off the side with its lines. So the lines come out of a copy first,
+with those that lie in the band on the edge's other face, and the blend is the one of the same part
+without them (`blend::swallowed_lines`, `solidcore-ops/src/blend/swallowed_lines.rs`). Picked pieces
+of one edge, cut by a line across it, are read as one edge. Any refusal is then also the one of the
+part without the lines. A line that the blend would leave a part of stays, and the blend goes on as
+before. Test: `blend_room.rs` `a_blend_wider_than_a_step_takes_its_side_with_the_lines_on_it`.
+
 A round or chamfer of a whole circular rim between a plane square to its axis and a coaxial
 cylinder, wider than one of the two faces whose far side is a concave coaxial circle (a short
 boss's top rim, a shallow counterbore's rim), is the straight edge's case in the rim's half plane:

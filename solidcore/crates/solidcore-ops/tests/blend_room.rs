@@ -8330,3 +8330,97 @@ fn a_corner_keeps_its_ball_when_a_round_runs_past_a_narrow_wall_at_its_other_end
         );
     }
 }
+
+/// SolidCraft #46755: lines drawn on the side of a low step, and a blend of the step's top edge wider
+/// than that side. The blend takes off the side with its lines, so it is the one of the same step
+/// without them. It used to be refused, or to cut into the plate at the step's foot.
+///
+/// The step is `h` high and `l` long, and the blend's section is measured from its top edge, `y` down
+/// the side and `x` in along the top. A chamfer `d` that keeps the foot takes the triangle `h d / 2`,
+/// rolled past it `d^2 / 2`. A round takes `x < c - sqrt(r^2 - (r - y)^2)` at each depth `y` down to
+/// `h`, `c` how far in its centre lies: `r` rolled past the foot, and `s = sqrt(r^2 - (r - h)^2)` where
+/// it passes through the foot. With `I` the integral of the root over `y` from 0 to `h`,
+/// `I = r^2 acos((r - h) / r) / 2 - (r - h) s / 2`, that is the area `c h - I`.
+#[test]
+fn a_blend_wider_than_a_step_takes_its_side_with_the_lines_on_it() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::Curve as Line;
+    use solidcore_ops::trim::split_face_by_curves;
+    all_fixes();
+    let (l, h) = (40.0, 3.0);
+    let side = |x: f64, up: f64| [x, 10.0, 10.0 + up];
+    let top = |x: f64, y: f64| [x, 10.0 + y, 13.0];
+    let along = |up: f64| [side(0.0, up), side(l, up)];
+    let part = |lines: &[[[f64; 3]; 2]]| {
+        let plate = make_box([0.0; 3], [l, 30.0, 10.0]).unwrap();
+        let step = make_box([0.0, 10.0, 10.0], [l, 10.0, h]).unwrap();
+        let mut part = boolean(plate, step, BooleanOp::Union).unwrap().unwrap();
+        for &[start, end] in lines {
+            let (record, order) = part.to_record().unwrap();
+            let line = [Line::Line { start, end }];
+            part = (0..record.faces.len())
+                .find_map(|f| split_face_by_curves(&part, &order, f, &line, 1e-6).ok())
+                .unwrap()
+                .0;
+        }
+        part
+    };
+    let round = |r: f64, keeps: bool| {
+        let s = (r * r - (r - h) * (r - h)).sqrt();
+        let under = (r * r * det::acos((r - h) / r) - (r - h) * s) / 2.0;
+        if keeps {
+            s * h - under
+        } else {
+            r * h - under
+        }
+    };
+    let layouts: [(&str, Vec<[[f64; 3]; 2]>); 6] = [
+        ("no line", vec![]),
+        ("one line", vec![along(1.5)]),
+        ("two lines", vec![along(1.5), along(2.25)]),
+        ("a slanted line", vec![[side(0.0, 0.6), side(l, 2.4)]]),
+        // (this one cuts the picked edge in two, and both pieces are picked)
+        (
+            "a line across",
+            vec![along(1.5), [side(15.0, 1.5), side(15.0, h)]],
+        ),
+        (
+            "a line on the top too",
+            vec![along(1.5), [top(0.0, 1.0), top(l, 1.0)]],
+        ),
+    ];
+    for (name, lines) in &layouts {
+        for (keeps, edge_overflow) in [
+            (true, EdgeOverflow::KeepEdges),
+            (false, EdgeOverflow::RollPast),
+        ] {
+            let chamfer = |d: f64| if keeps { h * d / 2.0 } else { d * d / 2.0 };
+            for (kind, size, area) in [
+                (Blend::Chamfer, 3.3, chamfer(3.3)),
+                (Blend::Chamfer, 4.0, chamfer(4.0)),
+                (Blend::Round, 3.3, round(3.3, keeps)),
+                (Blend::Round, 4.0, round(4.0, keeps)),
+            ] {
+                let what = format!("{name}, {kind:?} {size}, {edge_overflow:?}");
+                let part = part(lines);
+                let before = part.volume(1e-12).unwrap();
+                let mut edges = vec![edge_at(&part, side(7.0, h)), edge_at(&part, side(30.0, h))];
+                edges.dedup();
+                let options = BlendOptions {
+                    edge_overflow,
+                    ..BlendOptions::default()
+                };
+                let corners = Corners::Filled;
+                let made = blend_with(&part, kind, &edges, &[size], &[], corners, options)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert_eq!(made.dropped, vec![false; edges.len()], "{what}");
+                assert!(part.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+                let (took, want) = (before - part.volume(1e-12).unwrap(), area * l);
+                assert!(
+                    (took - want).abs() < 1e-6 * want,
+                    "{what}: {took} vs {want}"
+                );
+            }
+        }
+    }
+}
