@@ -190,7 +190,7 @@ fn find<'a>(s: &Session, scene: &'a Scene, item: &MeasuredItem) -> std::result::
     let at = match found {
         Found::Hidden { why, .. } => return Err((State::NotNow, why)),
         Found::Gone { why, .. } => return Err((State::Lost, why)),
-        Found::Unchecked { why } => return Err((State::Unchecked, why)),
+        Found::Unchecked { why } | Found::Uncertain { why, .. } => return Err((State::Unchecked, why)),
         Found::Anchored { at } => at,
         Found::Moved { at, .. } => Some(at),
     };
@@ -306,8 +306,8 @@ fn anchor(item: &MeasuredItem, body: &str, maker: u64) -> Option<Anchor> {
     let at = item.at.filter(|p| p.iter().all(|c| c.is_finite() && c.abs() <= MAX_COORD));
     let (body, config) = (body.to_string(), item.config.clone());
     match item.kind.as_str() {
-        "face" => Some(Anchor::Face { body, maker, face: item.name.clone(), at: at?, config }),
-        "edge" => Some(Anchor::Edge { body, maker, edge: item.name.clone(), at: at?, config }),
+        "face" => Some(Anchor::Face { body, maker, face: item.name.clone(), at: at?, config, geometry: None }),
+        "edge" => Some(Anchor::Edge { body, maker, edge: item.name.clone(), at: at?, config, geometry: None, samples: Vec::new() }),
         "body" => Some(Anchor::Body { body, maker, at: None, config }),
         _ => None,
     }

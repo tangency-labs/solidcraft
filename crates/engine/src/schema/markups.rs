@@ -51,6 +51,9 @@ pub struct MarkupListParams {
     /// Only the markups with this status: `open`, `resolved` or `rejected`. Default: all.
     #[serde(default)]
     pub status: Option<String>,
+    /// Include saved display points for freeform edges, including past targets. Default: false.
+    #[serde(default)]
+    pub include_samples: bool,
 }
 
 /// Mark a place in the design with a note. Say what it is on with one of `face`, `edge`,
@@ -61,6 +64,9 @@ pub struct MarkupListParams {
 pub struct MarkupAddParams {
     /// The note (1 to 4,000 characters).
     pub text: String,
+    /// A selection of faces, edges or vertices, as in select.set. The first pick places the pin.
+    #[serde(default)]
+    pub targets: Option<Vec<super::select::SelectItem>>,
     /// A face by its lasting name, as `model.faces` lists it. With `at`, the point marked on it,
     /// which must lie on the face. Without `body`, the one body with a face of that name.
     #[serde(default)]
@@ -107,6 +113,15 @@ pub struct MarkupEditParams {
     /// Pin it again on this face, as in `markup.add`.
     #[serde(default)]
     pub face: Option<String>,
+    /// Replace all the references with these face, edge or vertex picks, as in select.set.
+    #[serde(default)]
+    pub targets: Option<Vec<super::select::SelectItem>>,
+    /// Only reattach if the current target_revision from markup.list still matches.
+    #[serde(default)]
+    pub if_target_revision: Option<u64>,
+    /// Why the targets changed (1 to 280 characters). Stored in the pin history.
+    #[serde(default)]
+    pub reason: Option<String>,
     /// Pin it again on this edge, as in `markup.add`.
     #[serde(default)]
     pub edge: Option<String>,
@@ -221,6 +236,29 @@ pub struct MarkupDeleteParams {
     pub set: Option<String>,
 }
 
+/// Measurements saved with the original picks. Distances in mm and cone angles in radians.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MarkupGeometry {
+    Cylinder { center: [f64; 3], axis: [f64; 3], radius: f64, area: f64, inward: bool },
+    Plane { normal: [f64; 3] },
+    Cone { apex: [f64; 3], axis: [f64; 3], angle: f64 },
+    Circle { center: [f64; 3], axis: [f64; 3], radius: f64, full: bool },
+    Arc { center: [f64; 3], axis: [f64; 3], start: [f64; 3], sweep: f64 },
+    Line { start: [f64; 3], end: [f64; 3] },
+}
+
+/// The previous target group. Its replacement is the next history entry's previous group,
+/// or the active anchors for the most recent change.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MarkupReattachment {
+    pub by: String,
+    pub at: u64,
+    pub previous: Vec<MarkupAnchor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// What a markup is on, as the set keeps it. `kind` says which: `face` (`body`, `maker`: the
 /// feature that made the body, `face`: its lasting name, `at`, `config`?), `edge` (`body`,
 /// `maker`, `edge`, `at`, `config`?), `body` (`body`, `maker`, `at`?, `config`?), `feature`
@@ -228,6 +266,11 @@ pub struct MarkupDeleteParams {
 /// `view` (nothing: the markup's view) or `unanchored` (`why`, `given`?).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MarkupAnchor {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<MarkupGeometry>,
+    /// Historical outline in mm, for display only. Present only with include_samples.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub samples: Option<Vec<[f64; 3]>>,
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
@@ -237,6 +280,8 @@ pub struct MarkupAnchor {
     pub face: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vertex: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feature: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -258,7 +303,7 @@ pub struct MarkupAnchor {
 /// Where a markup's anchor stands in the model now. `state`: `anchored` (there, at `at`),
 /// `moved` (there, now at `at`, `moved_by` mm from `was`), `hidden` (the history marker, a
 /// suppression or another configuration leaves it out of the model; still in the design),
-/// `gone` (deleted or replaced: `why` says what it was, in words) or `unchecked` (it could not be
+/// `uncertain` (no unique safe match, no selectable item), `gone` (deleted or replaced: `why` says what it was, in words) or `unchecked` (it could not be
 /// measured: `why`).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MarkupFound {
@@ -305,6 +350,16 @@ pub struct MarkupOutcome {
     pub at: u64,
 }
 
+/// A target, its current location and the exact pick to select if available.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MarkupTarget {
+    pub anchor: MarkupAnchor,
+    pub found: MarkupFound,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<super::select::SelectItem>")]
+    pub item: Option<Value>,
+}
+
 /// One markup as `markup.list` gives it.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MarkupRow {
@@ -318,6 +373,14 @@ pub struct MarkupRow {
     #[schemars(with = "MarkupAnchor")]
     pub anchor: Value,
     pub found: MarkupFound,
+    /// Includes the primary target. Missing for non-geometric markups.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<MarkupTarget>>,
+    /// Pass this to markup.edit as if_target_revision when replacing the targets.
+    pub target_revision: u64,
+    /// Explicit pin changes only, oldest first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history: Option<Vec<MarkupReattachment>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub view: Option<MarkupView>,
     pub images: Vec<MarkupImage>,
