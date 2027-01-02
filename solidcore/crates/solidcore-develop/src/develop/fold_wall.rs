@@ -71,19 +71,19 @@
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing comparisons, kept as written
 
-use super::{FRAME, Flat as Read, Folded, Halve, OP, iv, mid_rad};
+use super::{iv, mid_rad, Flat as Read, Folded, Halve, FRAME, OP};
 use crate::blend::fillet_section::certificate::nurbs_partials_over_piece_about;
-use crate::blend::fillet_section::interval::{Ivl, sin_cos_certified};
-use crate::blend::fillet_section::series::{V3, v_add, v_scale};
+use crate::blend::fillet_section::interval::{sin_cos_certified, Ivl};
+use crate::blend::fillet_section::series::{v_add, v_scale, V3};
 use crate::blend::fillet_section::station::{Nurbs, Partials};
-use crate::develop::DevelopFailure;
 use crate::develop::edge::{cross, dot, vdiv};
 use crate::develop::flat;
-use crate::develop::hermite::{self, ROUNDING, Smooth};
-use crate::eval::Surface;
+use crate::develop::hermite::{self, Smooth, ROUNDING};
+use crate::develop::DevelopFailure;
 use crate::eval::vec::VecExt;
+use crate::eval::Surface;
 use crate::kernel::Kernel;
-use crate::math::{PI, TWO_PI, Vec2, Vec3, det};
+use crate::math::{det, Vec2, Vec3, PI, TWO_PI};
 use crate::{Result, SolidError};
 
 #[path = "fold_rail.rs"]
@@ -761,7 +761,11 @@ impl Read3 {
         }
         let (left, near) = best.ok_or(lost)?;
         let there = left <= AS_NEAR * (wide + near.far);
-        if there { Ok(near) } else { Err(lost) }
+        if there {
+            Ok(near)
+        } else {
+            Err(lost)
+        }
     }
 }
 
