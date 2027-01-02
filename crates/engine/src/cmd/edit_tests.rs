@@ -8597,7 +8597,8 @@ fn a_pasted_body_passes_over_the_name_of_a_removed_body_with_a_visual_style() {
     let mut source = Session::default();
     small_box(&mut source, "Pad (2)", 0.0);
     let copy = std::sync::Arc::new(crate::ForeignCopy::of(&source, vec!["Pad (2)".into()], Vec::new()).unwrap());
-    for from_design in [false, true] {
+    // A copy of `Pad` takes the next number, and one of `Pad (2)` a number after the brackets.
+    for (from_design, pasted) in [(false, "Pad (3)"), (true, "Pad (2)(2)")] {
         let mut s = Session::default();
         let first = small_box(&mut s, "Pad", 0.0)["feature"].clone();
         small_box(&mut s, "Pad (2)", 30.0);
@@ -8610,8 +8611,8 @@ fn a_pasted_body_passes_over_the_name_of_a_removed_body_with_a_visual_style() {
             run(&mut s, "timeline.copy", json!({"features": [first]}));
             run(&mut s, "timeline.paste", json!({"translate": [0, 50, 0]}));
         }
-        assert_eq!(live_names(&s), ["Pad", "Pad (3)"], "from another design {from_design}");
-        assert!(!s.doc.body_visual_styles.contains_key("Pad (3)"), "from another design {from_design}");
+        assert_eq!(live_names(&s), ["Pad", pasted], "from another design {from_design}");
+        assert!(!s.doc.body_visual_styles.contains_key(pasted), "from another design {from_design}");
         run(&mut s, "timeline.roll_to", json!({"position": 2}));
         assert_eq!(live_names(&s), ["Pad", "Pad (2)"], "from another design {from_design}");
         let style = s.doc.body_visual_styles.get("Pad (2)").copied();
