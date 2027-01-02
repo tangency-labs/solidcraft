@@ -125,7 +125,7 @@ pub(crate) fn bent_groove_by_faces(picks: [&BentPick<'_>; 2], options: &FillOpti
                 s.to - s.from
             ));
         }
-        built.notes.extend(told.into_iter().map(|text| WeldNote { text, warning: false }));
+        built.notes.extend(told.into_iter().map(WeldNote::plain));
     }
     let mut told: Vec<WeldNote> = Vec::new();
     for note in built.notes.drain(..) {

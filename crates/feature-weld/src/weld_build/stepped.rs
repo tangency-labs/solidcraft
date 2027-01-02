@@ -72,8 +72,8 @@ fn along(
         }
         // ([`crate::weld_groove::groove_weld_over_step`])
         if slopes > 0 && steps.iter().any(|step| step.to - step.at > TOUCH) {
-            let text = "the weld is drawn in one piece over the step: no passes and no backing run there".to_owned();
-            built.notices.push(WeldNotice::Groove(WeldNote { text, warning: false }));
+            let text = "the weld is drawn in one piece over the step: no passes and no backing run there";
+            built.notices.push(WeldNotice::Groove(WeldNote::plain(text)));
         }
         if let Some(ends) = ends {
             // (no hole or notch takes the rest: a plate ends there)
@@ -274,5 +274,5 @@ fn told(s: &WeldSettings, parts: &[(&str, &Body)], pair: [usize; 2], picks: [&Gr
     if back {
         places.reverse();
     }
-    Ok(WeldNote { text: format!("the groove steps along the joint, at {}: the weld follows it", places.join(" and at ")), warning: false })
+    Ok(WeldNote::plain(format!("the groove steps along the joint, at {}: the weld follows it", places.join(" and at "))))
 }

@@ -197,3 +197,112 @@ const SAME: f64 = 1e-9;
 pub fn same_motion(a: &Mat, b: &Mat) -> bool {
     a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= SAME * (1.0 + x.abs()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::weld::WeldSettings;
+    use crate::weld_groove::{HighLow, WeldNote};
+    use solidcraft_feature_weld::weld_grade::Grade;
+
+    /// Shows what v0.80.0 does when opening a design and saved weld bead carrying `WeldNote::high_low`:
+    /// 1. In v0.80.0, `BeadRecord`, `WeldNotice` and `WeldNote` derive `Deserialize` without
+    ///    `deny_unknown_fields`, so serde ignores the new optional `high_low` field while keeping
+    ///    `text`, `warning` and the cached bead intact (it does not drop the `BeadRecord`).
+    /// 2. v0.80.0's `counts` guard passes cleanly on float values in `high_low`.
+    /// 3. Grading the note v0.80.0 recovered (`high_low: None`) uses the text fallback (`Notice`),
+    ///    whereas this build preserves `high_low` and grades the 3.004 mm / 0.884 mm joint as `Fault`.
+    /// 4. Plain groove notes without `high_low` serialize identically to v0.80.0.
+    /// 5. The design JSON itself carries no new fields on `Document::welds`, so an older reader opens
+    ///    the design with only the newer-format warning and zero unreadable welds or fields.
+    #[test]
+    fn v0_80_0_opens_design_and_saved_bead_with_high_low() {
+        /// Exact `WeldNote` schema from tag `v0.80.0` (`crates/feature-weld/src/weld_groove.rs`).
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct V080WeldNote {
+            text: String,
+            warning: bool,
+        }
+
+        /// Exact `WeldNotice` groove variant schema from tag `v0.80.0` (`crates/feature-weld/src/weld_build.rs`).
+        #[derive(Debug, PartialEq, Deserialize)]
+        enum V080WeldNotice {
+            Groove(V080WeldNote),
+        }
+
+        /// Exact `BeadRecord` schema from tag `v0.80.0` (`crates/doc/src/weld_beads.rs`).
+        #[derive(Deserialize)]
+        struct V080BeadRecord {
+            weld: u64,
+            bodies: Vec<usize>,
+            notices: Vec<V080WeldNotice>,
+            region: Vec<Aabb3>,
+            touches: BTreeSet<String>,
+            #[serde(default)]
+            as_saved: bool,
+        }
+
+        let text = "the plates are offset by 0.88 mm on the arrow side: linear misalignment (ISO 6520-1 no. 507) \
+                    past ISO 5817:2023 Table 1 row 3.1, level C, 0.45 mm for plates 3.00 mm thick";
+        let hl = HighLow { by: 0.884, thickness: 3.004, tube: false };
+        let bead_body = solidcraft_kernel::box_solid([0.0, 0.0, 0.0].into(), [10.0, 3.004, 1.0].into()).unwrap();
+        let saved = SavedModel { records: serde_json::json!({}), bodies: Vec::new() }.with_weld_beads(vec![SavedBeads {
+            weld: 7,
+            bodies: vec![bead_body],
+            notices: vec![WeldNotice::Groove(WeldNote::high_low(text, hl)), WeldNotice::Groove(WeldNote::plain("the root is filled through"))],
+            region: Vec::new(),
+            touches: BTreeSet::new(),
+            as_saved: false,
+        }]);
+
+        // Verify the new field is written on the misalignment note and omitted on the plain note.
+        let raw_record = &saved.records[RECORDS][0];
+        let raw_notices = raw_record["notices"].as_array().unwrap();
+        assert_eq!(raw_notices[0]["Groove"]["high_low"], serde_json::json!({"by": 0.884, "thickness": 3.004}));
+        assert!(raw_notices[1]["Groove"].get("high_low").is_none(), "plain note stays byte-compatible with v0.80.0");
+
+        // v0.80.0's `counts` filter and `BeadRecord::deserialize` both accept the record.
+        assert!(counts(&raw_record["notices"]) < u64::from(u32::MAX));
+        let v80: V080BeadRecord = V080BeadRecord::deserialize(raw_record).expect("v0.80.0 must read BeadRecord ignoring unknown high_low");
+        assert_eq!((v80.weld, v80.bodies.as_slice(), v80.region.len(), v80.touches.len(), v80.as_saved), (7, &[0][..], 0, 0, false));
+        assert_eq!(
+            v80.notices,
+            vec![
+                V080WeldNotice::Groove(V080WeldNote { text: text.into(), warning: false }),
+                V080WeldNotice::Groove(V080WeldNote { text: "the root is filled through".into(), warning: false }),
+            ]
+        );
+
+        // Compare grading: v0.80.0 only sees `text` (falls back to rounded 3.00 mm -> Notice),
+        // while this build reads `high_low` (3.004 mm / 0.884 mm -> Fault).
+        let settings = WeldSettings { symbol_standard: "iso2553_2019_a".into(), quality: Some("ISO 5817-C".into()), ..WeldSettings::default() };
+        let V080WeldNotice::Groove(v80_note) = &v80.notices[0];
+        let as_v80_sees_it = WeldNotice::Groove(WeldNote { text: v80_note.text.clone(), warning: v80_note.warning, ..WeldNote::default() });
+        assert_eq!(as_v80_sees_it.grade(&settings), Grade::Notice);
+        let current = saved.weld_beads();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].notices[0].grade(&settings), Grade::Fault);
+
+        // Document JSON: an older reader sees only the newer format / pending name, with every weld intact.
+        let mut doc = crate::Document::new("Butt");
+        doc.welds.push(crate::weld::WeldRecord {
+            id: 7,
+            number: 1,
+            label: None,
+            settings: WeldSettings { weld_type: "butt".into(), ..settings },
+            symbol: None,
+            symbol_place: None,
+            suppressed: false,
+            symbol_deleted: false,
+            tests: Vec::new(),
+            review: None,
+        });
+        assert_eq!(doc.format_pending, crate::format::pending_names());
+        let mut newer_json: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+        newer_json["format"] = serde_json::json!(crate::format::format_string(crate::format::FORMAT + 1));
+        let opened = crate::Document::from_json(&newer_json.to_string()).unwrap();
+        let report = opened.newer_file.as_ref().unwrap();
+        assert!(report.not_understood.is_empty(), "{:?}", report.not_understood);
+        assert_eq!(opened.welds, doc.welds);
+    }
+}

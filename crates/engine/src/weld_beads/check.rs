@@ -417,3 +417,80 @@ fn a_spot_hidden_with_its_lower_sheet_is_no_fault_w69() {
     s.execute("timeline.edit", &json!({"feature":"Right","set":{"corner":[2.0, -20.0, -16.5]}})).unwrap();
     assert_eq!(grade(&mut s), Some(WeldGrade::Fault), "really lost");
 }
+
+/// #46543: a 3.004 mm butt joint offset by 0.884 mm agrees across `weld.status` and `inspect.weld_check`
+/// after creation, quality edit, unit change, container save/reopen and rebuild, with findings staying in
+/// mm and `weld.export` QA v1 unchanged.
+#[test]
+fn butt_misalignment_agrees_in_status_and_weld_check() {
+    use serde_json::json;
+
+    let mut s = Session::default();
+    for (name, corner) in [("Left", [-40.0, 0.0, 0.0]), ("Right", [0.0, 0.0, 0.884])] {
+        let p = json!({"length":40.0,"width":80.0,"height":3.004,"corner":corner,"operation":"new","name":name,"body_name":name});
+        s.execute("solid.box", &p).unwrap();
+    }
+    let world = s.world_state().unwrap();
+    let pick = |name: &str, at: [f64; 3]| {
+        let index = world.body(name).unwrap().body.nearest_face(at.into()).unwrap().1;
+        json!({"body":name,"index":index,"face":at})
+    };
+    let picks = json!({"groove":[pick("Left", [0.0, 40.0, 1.5]), pick("Right", [0.0, 40.0, 2.3])]});
+    s.execute(
+        "weld.create",
+        &json!({"weld_type":"butt","symbol_standard":"iso2553_2019_a","quality":"ISO 5817-C","face":"flat","size":{"h":1},"picks":picks}),
+    )
+    .unwrap();
+    let id = s.doc.welds[0].id;
+
+    let check_agrees = |s: &mut Session, want_grade: &str, want_limit: f64, label: &str| {
+        let checked = s.execute("inspect.weld_check", &json!({"enabled": true})).unwrap();
+        let status = s.execute("weld.status", &json!({"id": id})).unwrap()["welds"][0].clone();
+        assert_eq!(status["grade"], json!(want_grade), "{label}: status={status}");
+        assert_eq!(checked[want_grade], json!(1), "{label}: checked={checked}");
+        let row =
+            checked["findings"].as_array().unwrap().iter().find(|f| f["rule"] == "misalignment").unwrap_or_else(|| panic!("{label}: {checked}"));
+        assert_eq!(row["grade"], json!(want_grade), "{label}: {row}");
+        assert_eq!(row["unit"], json!("mm"), "{label}: {row}");
+        assert!((row["value"].as_f64().unwrap() - 0.884).abs() < 1e-6, "{label}: {row}");
+        assert!((row["limit"].as_f64().unwrap() - want_limit).abs() < 1e-6, "{label}: {row}");
+    };
+
+    // Initial creation: ISO 5817-C on 3.004 mm plates -> fault, limit = 0.15 * 3.004 = 0.4506 mm.
+    check_agrees(&mut s, "fault", 0.4506, "created ISO 5817-C");
+
+    // Quality edit to ISO 10042-B (aluminium): silent = 0.2 * 3.004 = 0.6008, outside = 0.4 * 3.004 = 1.2016 -> notice.
+    s.execute("weld.edit", &json!({"ids": [id], "set": {"quality": "ISO 10042-B"}})).unwrap();
+    check_agrees(&mut s, "notice", 0.6008, "edited ISO 10042-B");
+
+    // Back to ISO 5817-C -> fault again.
+    s.execute("weld.edit", &json!({"ids": [id], "set": {"quality": "ISO 5817-C"}})).unwrap();
+    check_agrees(&mut s, "fault", 0.4506, "back to ISO 5817-C");
+
+    // Unit change to inches: numeric finding stays in mm and grade stays fault.
+    s.execute("document.units", &json!({"units": "in"})).unwrap();
+    check_agrees(&mut s, "fault", 0.4506, "units in");
+    s.execute("document.units", &json!({"units": "mm"})).unwrap();
+
+    // Save and reopen container: saved bead keeps exact numbers and agrees across status and check.
+    let bytes = s.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap();
+    let (doc, model) = solidcraft_io::read_design_with_model(&bytes).unwrap();
+    let mut reopened = Session::opened(doc, model.as_ref());
+    check_agrees(&mut reopened, "fault", 0.4506, "reopened with saved beads");
+
+    // Rebuilt from scratch (no saved model): agrees identically.
+    let (doc_only, _) = solidcraft_io::read_design_with_model(&bytes).unwrap();
+    let mut rebuilt = Session::opened(doc_only, None);
+    let _ = rebuilt.weld_beads();
+    check_agrees(&mut rebuilt, "fault", 0.4506, "rebuilt without saved beads");
+
+    // `weld.export` QA v1 JSON version stays 1 and CSV header stays unchanged.
+    let exported = reopened.execute("weld.export", &json!({"with_status": true})).unwrap();
+    let qa: serde_json::Value = serde_json::from_str(exported["text"].as_str().unwrap()).unwrap();
+    assert_eq!(qa["version"], json!(1), "{qa}");
+    let csv = reopened.execute("weld.export", &json!({"format": "csv"})).unwrap();
+    assert!(
+        csv["text"].as_str().unwrap().lines().next().unwrap().starts_with("\"id\",\"number\",\"label\",\"side\",\"side_count\",\"weld_type\","),
+        "{csv}"
+    );
+}

@@ -91,7 +91,7 @@ pub(super) fn read(picks: [&BentPick<'_>; 2], zone: f64, tol: f64) -> Result<Opt
         if before + after + more > 0.0 {
             let joint = own.long + more;
             let text = format!("a part ends before the other along the joint: the weld stops there, {built:.2} mm of the joint's {joint:.2} mm");
-            told = Some(WeldNote { text, warning: false });
+            told = Some(WeldNote::plain(text));
         }
         if before + after > 0.0 {
             run = held(before, own.long - after)?;

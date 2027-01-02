@@ -632,7 +632,7 @@ fn alongside(toe: Vec<Toe>, right: &BentPick<'_>, tol: f64) -> Result<(Vec<Toe>,
     }
     let joint = whole + reach - shared;
     let text = format!("a part ends before the other along the joint: the weld stops there, {shared:.2} mm of the joint's {joint:.2} mm");
-    Ok((held, Some(WeldNote { text, warning: false })))
+    Ok((held, Some(WeldNote::plain(text))))
 }
 
 /// Why a hollow section standing on a plate with no gap gets no butt weld.
@@ -945,7 +945,7 @@ fn filled_over(picks: [&BentPick<'_>; 2], read: &ToeSection, options: &FillOptio
         } else {
             under.face = face;
         }
-        notes.extend(told.map(|text| WeldNote { text, warning: false }));
+        notes.extend(told.map(WeldNote::plain));
     }
     let mut fill = filled(read, &under)?;
     for (toes, out, second) in laid {

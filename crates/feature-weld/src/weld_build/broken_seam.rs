@@ -133,5 +133,5 @@ pub(super) fn told(asked: &[Stretch], laid: &[Stretch]) -> Result<Vec<WeldNotice
         n => format!("{n} beads"),
     };
     let text = format!("a hole or a notch interrupts the seam: the weld stops at it and starts again after it, {beads}, {length:.2} mm in all");
-    Ok(vec![WeldNotice::Groove(WeldNote { text, warning: false }), WeldNotice::BeadsLaid { beads: laid.len(), length }])
+    Ok(vec![WeldNotice::Groove(WeldNote::plain(text)), WeldNotice::BeadsLaid { beads: laid.len(), length }])
 }

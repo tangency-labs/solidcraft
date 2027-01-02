@@ -5697,3 +5697,82 @@ fn builder_words_turn_to_the_design_unit() {
     // a place, each of its three numbers with its unit (W586: x and y stayed in mm beside z in inches)
     assert_eq!(in_unit("Look at x 60.5 mm, y -35.8 mm, z 0.0 mm.", "in", 25.4), "Look at x 2.38 in, y -1.41 in, z 0.00 in.");
 }
+
+/// #46543: a misaligned butt weld (t = 3.004 mm, offset = 0.884 mm) keeps its exact `high_low`
+/// measurements across container save/reopen, falls back cleanly for legacy text-only saved beads,
+/// and refuses malformed `high_low` cache entries for only the affected weld.
+#[test]
+fn saved_butt_misalignment_keeps_measurements_and_legacy_grades() {
+    use serde_json::json;
+    use solidcraft_doc::weld_groove::WeldNote;
+    use solidcraft_feature_weld::weld_grade::Grade;
+
+    let mut s = Session::default();
+    // Weld 1: two 3.004 mm butt plates offset by 0.884 mm on Z (arrow side).
+    let p_a = json!({"length":40.0,"width":80.0,"height":3.004,"corner":[-40.0, 0.0, 0.0],"operation":"new","body_name":"Left"});
+    let p_b = json!({"length":40.0,"width":80.0,"height":3.004,"corner":[0.0, 0.0, 0.884],"operation":"new","body_name":"Right"});
+    s.execute("solid.box", &p_a).unwrap();
+    s.execute("solid.box", &p_b).unwrap();
+    let world = s.world_state().unwrap();
+    let face_pick = |name: &str, at: [f64; 3]| {
+        let index = world.body(name).unwrap().body.nearest_face(at.into()).unwrap().1;
+        json!({"body":name,"index":index,"face":at})
+    };
+    let picks = json!({"groove":[face_pick("Left", [0.0, 40.0, 1.5]), face_pick("Right", [0.0, 40.0, 2.3])]});
+    s.execute(
+        "weld.create",
+        &json!({"weld_type":"butt","symbol_standard":"iso2553_2019_a","quality":"ISO 5817-C","face":"flat","size":{"h":1},"picks":picks}),
+    )
+    .unwrap();
+    // Weld 2: an unrelated fillet weld so we can verify malformed cache data only drops Weld 1.
+    let fillet = crate::tests::tee_weld(&mut s, 1, json!({"face":"flat","size":{"a":3}}));
+    s.execute("weld.create", &fillet).unwrap();
+    let _ = s.weld_beads();
+    let (butt_id, fillet_id) = (s.doc.welds[0].id, s.doc.welds[1].id);
+    let butt_settings = s.doc.welds[0].settings.clone();
+
+    // Full design container round-trip keeps `high_low` and grades as Fault (value ≈ 0.884, limit ≈ 0.4506).
+    let bytes = s.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap();
+    let (doc, model) = solidcraft_io::read_design_with_model(&bytes).unwrap();
+    let model = model.unwrap();
+    let opened = Session::opened(doc, Some(&model));
+    let saved_notices = opened.weld_beads.lock().unwrap().built[&butt_id].notices.clone();
+    let hl_notice =
+        saved_notices.iter().find(|n| matches!(n, WeldNotice::Groove(WeldNote { high_low: Some(_), .. }))).expect("structured high_low preserved");
+    let finding = hl_notice.finding(&butt_settings).unwrap();
+    assert_eq!(finding.grade, Grade::Fault, "{finding:?}");
+    assert!((finding.value.unwrap() - 0.884).abs() < 1e-6 && (finding.limit.unwrap() - 0.4506).abs() < 1e-6, "{finding:?}");
+
+    // Legacy v0.80.0 saved bead (same text, no `high_low` field): loads and grades via `out_of_line` fallback.
+    let mut legacy_model = solidcraft_doc::SavedModel { records: model.records.clone(), bodies: model.bodies.clone() };
+    let butt_idx = legacy_model.records["weld_beads"].as_array().unwrap().iter().position(|r| r["weld"] == json!(butt_id)).unwrap();
+    for notice in legacy_model.records["weld_beads"][butt_idx]["notices"].as_array_mut().unwrap() {
+        if let Some(groove) = notice.get_mut("Groove").and_then(serde_json::Value::as_object_mut) {
+            groove.remove("high_low");
+        }
+    }
+    let legacy_beads = legacy_model.weld_beads();
+    let legacy_butt = legacy_beads.iter().find(|b| b.weld == butt_id).unwrap();
+    let legacy_finding = legacy_butt.notices.iter().find_map(|n| n.finding(&butt_settings).filter(|f| f.rule == "misalignment")).unwrap();
+    assert_eq!(legacy_finding.grade, Grade::Notice, "{legacy_finding:?}");
+    assert!((legacy_finding.value.unwrap() - 0.88).abs() < 1e-12 && (legacy_finding.limit.unwrap() - 0.65).abs() < 1e-12, "{legacy_finding:?}");
+
+    // Malformed `high_low` cache entries drop only Weld 1's saved bead, keeping Weld 2 intact.
+    for bad in [
+        json!({"by": -1.0, "thickness": 3.004}),
+        json!({"by": 0.0, "thickness": 3.004}),
+        json!({"by": 0.884, "thickness": 0.0}),
+        json!({"by": 0.884, "thickness": -3.0}),
+    ] {
+        let mut corrupt = solidcraft_doc::SavedModel { records: model.records.clone(), bodies: model.bodies.clone() };
+        for notice in corrupt.records["weld_beads"][butt_idx]["notices"].as_array_mut().unwrap() {
+            if let Some(groove) = notice.get_mut("Groove").and_then(serde_json::Value::as_object_mut)
+                && groove.contains_key("high_low")
+            {
+                groove["high_low"] = bad.clone();
+            }
+        }
+        let ids: Vec<u64> = corrupt.weld_beads().into_iter().map(|b| b.weld).collect();
+        assert_eq!(ids, [fillet_id], "malformed high_low {bad} must affect only weld {butt_id}");
+    }
+}

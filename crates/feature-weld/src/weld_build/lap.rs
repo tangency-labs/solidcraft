@@ -305,7 +305,7 @@ pub(super) fn turned(
         if open > 0 {
             let (lie, are) = if open == 1 { ("length lies", "it is") } else { ("lengths lie", "they are") };
             let text = format!("{open} of the seam's {lie} all over a hole or a notch in its sheets: {are} left out");
-            all.notices.push(WeldNotice::Groove(WeldNote { text, warning: false }));
+            all.notices.push(WeldNotice::Groove(WeldNote::plain(text)));
         }
         all.notices.extend(some_taken.then_some(WeldNotice::BeadsLaid { beads, length }));
         for one in laid.into_iter().flatten() {

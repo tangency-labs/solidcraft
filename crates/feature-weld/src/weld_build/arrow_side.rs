@@ -17,7 +17,7 @@ const NO_LEVEL_BACK: &str =
     "The two parts have no common other side at this joint, one is solid or much deeper there: the weld is laid on the arrow side.";
 
 fn no_level_back() -> WeldNote {
-    WeldNote { text: NO_LEVEL_BACK.to_owned(), warning: false }
+    WeldNote::plain(NO_LEVEL_BACK)
 }
 
 /// Whether the notices `told` of a weld asked on the other side say that it is laid on the arrow side instead.
@@ -80,11 +80,10 @@ pub(super) fn settled(
     });
     let too_deep = |way: [f64; 3]| Some(reach(&reads, way)).filter(|&depth| opening.is_none() && !partial && depth > SQUARE_DEEPEST);
     let deep = |way: [f64; 3]| {
-        too_deep(way).map(|depth| WeldNote {
-            text: format!(
+        too_deep(way).map(|depth| {
+            WeldNote::plain(format!(
                 "The gap is {depth:.2} mm deep from the side welded, past the {SQUARE_DEEPEST:.0} mm of the thickest square butt weld in AWS D1.1:2025 Figure 5.1 (B-L1a-S): cut a groove (V, U, X)."
-            ),
-            warning: false,
+            ))
         })
     };
     // (a V is closed on its other side, which is refused as such)
@@ -102,12 +101,9 @@ pub(super) fn settled(
         match too_deep(way) {
             Some(depth) if too_deep(above).is_none() && short_end(bodies[k], face, way, &reads[k], depth) => {
                 let thickness = reach(&reads, above);
-                note = Some(WeldNote {
-                    text: format!(
-                        "The face or edge clicked is at the plates' end, where the gap is {depth:.2} mm deep: the weld runs along the gap instead, through the plates' {thickness:.2} mm."
-                    ),
-                    warning: false,
-                });
+                note = Some(WeldNote::plain(format!(
+                    "The face or edge clicked is at the plates' end, where the gap is {depth:.2} mm deep: the weld runs along the gap instead, through the plates' {thickness:.2} mm."
+                )));
             }
             _ => up = way,
         }

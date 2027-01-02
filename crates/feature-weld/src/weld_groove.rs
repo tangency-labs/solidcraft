@@ -784,7 +784,7 @@ fn whole_joint(
 /// What the user is told of a weld `built` long that stops where a part of a joint `length` long ends.
 fn to_part_end_note(built: f64, length: f64) -> WeldNote {
     let text = format!("a part ends before the other along the joint: the weld stops there, {built:.2} mm of the joint's {length:.2} mm");
-    WeldNote { text, warning: false }
+    WeldNote::plain(text)
 }
 
 /// [`groove_weld`] over `over` only: a stretch of the joint, or a part of one, that keeps one
@@ -863,10 +863,8 @@ pub(crate) fn groove_weld_on_wall(
 /// `built`, a weld (or the mark of a joint with no groove) `length` long, with the note that it stops
 /// where a plate's outline rounds off.
 fn rounded_off(built: Result<GrooveWeld>, length: f64) -> Result<GrooveWeld> {
-    let note = WeldNote {
-        text: format!("a plate is rounded off at the end of the joint: the weld stops where its straight edge ends, {length:.2} mm long"),
-        warning: false,
-    };
+    let note =
+        WeldNote::plain(format!("a plate is rounded off at the end of the joint: the weld stops where its straight edge ends, {length:.2} mm long"));
     match built {
         Ok(mut weld) => {
             weld.own.push(note);
@@ -1257,7 +1255,7 @@ pub(crate) fn depth_under_fillet(asked: Option<f64>, deep: f64, tol: f64) -> Opt
         return Some(weld_note(&FillNote::DeeperThanChannel { asked, channel: deep }, tol));
     }
     let text = format!("the added fillet lies on the groove's face, so the groove is filled whole under it, deeper than the {asked:.2} mm asked");
-    Some(WeldNote { text, warning: false })
+    Some(WeldNote::plain(text))
 }
 
 /// A backing strip under a groove (T50): the strip and its face that the groove's root lies on,
@@ -2286,7 +2284,7 @@ fn build(
         let offset = stepped.zip(right_thickness).and_then(|(s, t)| HighLow::of(s.abs(), [thickness, t], tol));
         // (silent up to the accuracy of a built bead, as a fillet's overlap: W129)
         if let Some(lap) = lap.filter(|&d| d > crate::weld_tolerance::ACCURACY + tol) {
-            notes.push(WeldNote { text: format!("the plates run {lap:.2} mm into each other: welded as if their ends touched"), warning: false });
+            notes.push(WeldNote::plain(format!("the plates run {lap:.2} mm into each other: welded as if their ends touched")));
         }
         return Err(GrooveRefusal::NoGroove(Box::new(NoGroove { frame, along, arrow, other, round: seam_radius(picks, tol)?, notes, offset })));
     }
@@ -2334,7 +2332,7 @@ fn build(
     }
     if holed {
         let text = "a plate has a hole in the edge welded: the weld closes its mouth, and the hole behind it stays empty";
-        own.push(WeldNote { text: text.to_owned(), warning: false });
+        own.push(WeldNote::plain(text));
     }
     if let Some(asked) = overlap {
         let corner = toes::groove_corner(left_wall, right_wall)?;
@@ -2401,18 +2399,15 @@ fn build(
                         let text = format!(
                             "the root gap of {asked:.2} mm asked is kept from end to end: up to {shifted:.2} mm off each plate, or into it, at the joint's ends"
                         );
-                        own.push(WeldNote { text, warning: false });
+                        own.push(WeldNote::plain(text));
                     }
                 }
                 // an end opening past the cap still builds, as a saved design did, and says so (#35749)
                 for (opening, limit) in whole.gaps.into_iter().filter(|_| butt).filter_map(past_cap) {
-                    own.push(WeldNote {
-                        text: format!(
-                            "an end section opens {opening:.2} mm at the root, past the {limit:.2} mm a groove weld can bridge \
-                             (AWS D1.1:2025 7.21.4.2: twice the thinner plate, at most 20 mm)"
-                        ),
-                        warning: true,
-                    });
+                    own.push(WeldNote::warning(format!(
+                        "an end section opens {opening:.2} mm at the root, past the {limit:.2} mm a groove weld can bridge \
+                         (AWS D1.1:2025 7.21.4.2: twice the thinner plate, at most 20 mm)"
+                    )));
                 }
                 followed = Some(whole.body);
                 (drifting, flat) = (whole.sections, whole.flat);
@@ -2945,13 +2940,14 @@ fn underside_at_root(pick: &GroovePick<'_>, toe: Vec2, into: f64, x: f64, piece:
 /// Butt plates of one thickness standing off each other on the arrow side: linear misalignment (ISO
 /// 6520-1 no. 507; T202). How much of it is told is the weld tolerance's
 /// ([`crate::weld_tolerance`], a butt's misalignment), which the weld's build applies.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HighLow {
     /// How far apart the outer faces are (mm).
     pub by: f64,
     /// The plates' thickness (mm).
     pub thickness: f64,
     /// Whether they are walls of a tube or a hollow section, welded round it (ISO 6520-1 no. 5072).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tube: bool,
 }
 
@@ -2968,6 +2964,25 @@ impl HighLow {
     pub(crate) fn round(self) -> Self {
         Self { tube: true, ..self }
     }
+
+    /// Whether the offset and thickness are finite and positive, so they can safely select and
+    /// compare against a tolerance band.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.by.is_finite() && self.by > 0.0 && self.thickness.is_finite() && self.thickness > 0.0
+    }
+}
+
+/// Reads an optional [`HighLow`] from a saved notice, refusing non-finite or non-positive sizes so a
+/// malformed cache entry costs only its own weld a rebuild.
+fn read_high_low<'de, D: serde::Deserializer<'de>>(from: D) -> std::result::Result<Option<HighLow>, D::Error> {
+    let read = <Option<HighLow> as serde::Deserialize>::deserialize(from)?;
+    if let Some(hl) = read
+        && !hl.is_valid()
+    {
+        return Err(serde::de::Error::custom("high_low offset and thickness must be finite and positive"));
+    }
+    Ok(read)
 }
 
 /// How far above the root's level `pick`'s part has a flat underside beside `root`, `side` along the
@@ -3225,7 +3240,7 @@ fn stretches_text(stretches: &[Stretch]) -> String {
 }
 
 /// What the weld tool tells the user about a groove weld that built ([`GrooveWeld::notes`]).
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WeldNote {
     /// The note in weld words, sizes in mm.
     pub text: String,
@@ -3233,6 +3248,30 @@ pub struct WeldNote {
     /// the weld: on the weld face an incompletely filled groove, on the root side root concavity, see
     /// [`weld_note`]): the weld's grade is a fault ([`crate::weld_grade::Grade::Fault`]).
     pub warning: bool,
+    /// Butt plates or hollow-section walls standing off each other (linear misalignment, ISO 6520-1 no. 507):
+    /// carried alongside `text` so grading uses the unrounded model numbers instead of reading them back from `text`.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_high_low")]
+    pub high_low: Option<HighLow>,
+}
+
+impl WeldNote {
+    /// A groove note in words alone, with no warning or structured deviation numbers.
+    #[must_use]
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self { text: text.into(), ..Self::default() }
+    }
+
+    /// A groove note that is a fault at any quality level ([`Self::warning`]).
+    #[must_use]
+    pub fn warning(text: impl Into<String>) -> Self {
+        Self { text: text.into(), warning: true, ..Self::default() }
+    }
+
+    /// A linear-misalignment groove note carrying the measured offset and thickness beside `text`.
+    #[must_use]
+    pub fn high_low(text: impl Into<String>, high_low: HighLow) -> Self {
+        Self { text: text.into(), high_low: Some(high_low), ..Self::default() }
+    }
 }
 
 impl GrooveWeld {
@@ -3405,7 +3444,7 @@ pub(crate) fn weld_note(note: &FillNote, zone: f64) -> WeldNote {
         // shortcut: a note the kernel adds later shows in its own words until it gets weld words
         _ => (format!("{note:?}"), false),
     };
-    WeldNote { text, warning }
+    WeldNote { text, warning, ..WeldNote::default() }
 }
 
 /// Why a fill is refused, in weld words, with the size that builds where there is one.
@@ -3465,7 +3504,7 @@ fn follows(part: JointPart, drift: f64, gaps: &str) -> WeldNote {
         "{part}: one of its faces at the groove drifts {drift:.2} mm across the joint{gaps}, past the {DRIFT:.2} mm of \
          AWS D1.1:2025 Figure 7.3: the weld follows it from end to end"
     );
-    WeldNote { text, warning: false }
+    WeldNote::plain(text)
 }
 
 /// The note of a weld that does not follow the face it drifts along (a root gap asked, a fillet over the groove, a gap that
@@ -3473,12 +3512,11 @@ fn follows(part: JointPart, drift: f64, gaps: &str) -> WeldNote {
 /// how far a root gap asked moves it off there too. None within the accuracy of a built bead.
 fn laid_straight(part: JointPart, drift: f64, shifted: f64) -> Option<WeldNote> {
     let off = drift / 2.0 + shifted;
-    (off > crate::weld_tolerance::ACCURACY).then(|| WeldNote {
-        text: format!(
+    (off > crate::weld_tolerance::ACCURACY).then(|| {
+        WeldNote::plain(format!(
             "{part}: one of its faces at the groove drifts {drift:.2} mm across the joint and the weld is laid straight, as read in the middle: \
              up to {off:.2} mm off that face at the joint's ends"
-        ),
-        warning: false,
+        ))
     })
 }
 
