@@ -1269,6 +1269,97 @@ fn an_operation_refused_with_an_added_crossing_is_done_again_without() {
     ));
 }
 
+/// #39943: an operation refused after two branches that nearly cross were taken for crossing is done
+/// again with all such branches kept apart, and one refused after two were kept apart with all taken
+/// for crossing. The first answer that stands is taken, else the first of all. A result, stopped
+/// work, a refusal with no such branches, and an attempt inside another that has them its own way
+/// are final.
+#[test]
+fn an_operation_refused_with_branches_that_nearly_cross_is_done_again_the_other_way() {
+    use NearCrossings::{Apart, ByGap, Through};
+    let runs_by = |ways: &[NearCrossings], noted: &[bool], answers: [Result<u8>; 3]| {
+        let mut answers = answers.into_iter();
+        let mut ran = Vec::new();
+        let answer = settling_near_crossings(
+            ways,
+            || {
+                let readings = CONTACTS.with(|c| c.borrow().clone());
+                ran.push(readings.near_crossings());
+                // (the other ways are later tries: what only a first one is given stays out)
+                assert_eq!(later_try(), readings.near_crossings() != ByGap);
+                if ran.len() == 1 {
+                    for through in noted {
+                        readings.note_near_crossing(*through);
+                    }
+                }
+                answers.next().unwrap()
+            },
+            |r| matches!(r, Ok(_) | Err(Error::Cancelled)),
+        );
+        (answer, ran)
+    };
+    let runs = |noted: &[bool], answers| runs_by(&[Apart, Through], noted, answers);
+    let refused = || Err(Error::Empty);
+    // (where only taking them for crossing is asked for, keeping them apart is not tried)
+    let (answer, ran) = runs_by(&[Through], &[true], [refused(), Ok(2), Ok(3)]);
+    assert!(matches!(answer, Err(Error::Empty)) && ran == [ByGap]);
+    let (answer, ran) = runs_by(&[Through], &[true, false], [refused(), Ok(2), Ok(3)]);
+    assert!(matches!(answer, Ok(2)) && ran == [ByGap, Through]);
+    let (answer, ran) = runs(&[false], [refused(), Ok(2), Ok(3)]);
+    assert!(matches!(answer, Ok(2)) && ran == [ByGap, Through]);
+    // (what the thread's record holds now is not the next operation's)
+    let (answer, ran) = runs(&[], [refused(), Ok(2), Ok(3)]);
+    assert!(matches!(answer, Err(Error::Empty)) && ran == [ByGap]);
+    let (answer, ran) = runs(&[true], [refused(), Ok(2), Ok(3)]);
+    assert!(matches!(answer, Ok(2)) && ran == [ByGap, Apart]);
+    let (answer, ran) = runs(&[true, false], [refused(), refused(), Ok(3)]);
+    assert!(matches!(answer, Ok(3)) && ran == [ByGap, Apart, Through]);
+    let (answer, ran) = runs(&[false], [refused(), Err(Error::Argument), Ok(3)]);
+    assert!(matches!(answer, Err(Error::Empty)) && ran == [ByGap, Through]);
+    let (answer, ran) = runs(&[true, false], [Ok(1), Ok(2), Ok(3)]);
+    assert!(matches!(answer, Ok(1)) && ran == [ByGap]);
+    let (answer, ran) = runs(&[true, false], [Err(Error::Cancelled), Ok(2), Ok(3)]);
+    assert!(matches!(answer, Err(Error::Cancelled)) && ran == [ByGap]);
+    let apart = CONTACTS.with(|c| c.borrow().with_near_crossings(Apart));
+    let (answer, ran) = reading_contacts(apart, || runs(&[true, false], [refused(), Ok(2), Ok(3)]));
+    assert!(matches!(answer, Err(Error::Empty)) && ran == [Apart]);
+}
+
+/// #39943: a further try of another kind runs an operation once, however many branches in it nearly
+/// cross: the tries of each kind add up and do not multiply. After it both ways are tried again.
+#[test]
+fn a_second_try_of_another_kind_does_not_try_near_crossings_both_ways() {
+    use NearCrossings::{Apart, ByGap, Through};
+    let ran = std::cell::RefCell::new(Vec::new());
+    let stands = |r: &Result<u8>| r.is_ok();
+    // (refused every time, with a branch of each kind in doubt and a face kept short of a pole)
+    let near = || {
+        settling_near_crossings(
+            &[Apart, Through],
+            || {
+                CONTACTS.with(|c| {
+                    let readings = c.borrow();
+                    ran.borrow_mut().push(readings.near_crossings());
+                    readings.note_near_crossing(true);
+                    readings.note_near_crossing(false);
+                    readings.kept_short().note();
+                });
+                Err(Error::Empty)
+            },
+            stands,
+        )
+    };
+    assert!(near().is_err());
+    assert_eq!(ran.take(), [ByGap, Apart, Through]);
+    // (the usual reading of a sphere tries all three, and each of the three others one)
+    assert!(settling_latitudes(near, stands).is_err());
+    assert_eq!(ran.take(), [ByGap, Apart, Through, ByGap, ByGap, ByGap]);
+    assert!(near_once(near).is_err());
+    assert_eq!(ran.take(), [ByGap]);
+    assert!(near().is_err());
+    assert_eq!(ran.take(), [ByGap, Apart, Through]);
+}
+
 /// #38047, review: with a crossing added to where a wall and a plane meet, the answer without it is
 /// taken where it is not wrong at a dip deeper than 30 tolerances, and else the one with it. Where
 /// both are wrong the refusal is as before, and where nothing tells whether an answer is wrong the
@@ -1487,6 +1578,12 @@ fn an_operation_with_a_short_line_in_doubt_is_tried_with_it_crossing() {
     assert_eq!(run(true, [false, false]), (1, 2));
     assert_eq!(run(true, [true, true]), (1, 1));
     assert_eq!(run(false, [false, true]), (1, 1));
+    // inside a try with the branches that nearly cross read another way it runs once
+    let through = CONTACTS.with(|c| c.borrow().with_near_crossings(NearCrossings::Through));
+    assert_eq!(
+        reading_contacts(through, || run(true, [false, true])),
+        (1, 1)
+    );
 }
 
 /// solidcraft#29806: an answer that stands but keeps apart what the short line would join is given

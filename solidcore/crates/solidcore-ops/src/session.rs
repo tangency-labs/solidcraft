@@ -78,7 +78,7 @@ static FIXES: Mutex<Option<UpstreamFixes>> = Mutex::new(None);
 /// kernels then each keep their own, as before.
 /// Their type, at the seam: the application's wrapper names it through this crate, not
 /// through solidcore's internals (`cargo xtask layers`).
-pub use solidcore::kernel::SharedMemos;
+pub use solidcore::kernel::{NearCrossings, SharedMemos};
 
 static SHARED_MEMOS: Mutex<Option<SharedMemos>> = Mutex::new(None);
 
@@ -367,10 +367,28 @@ pub(crate) fn combines() -> bool {
     COMBINING.with(Cell::get)
 }
 
-/// Whether this thread is in a later try of an operation: one of [`trying_again`], or the second
-/// of [`settling_grazes`].
+/// Runs `f`, a later try of any kind, so that branches in it that nearly cross are not tried the
+/// other way too ([`settling_near_crossings`], tangency-labs/solidcraft#39943). It says nothing of
+/// the tries [`trying_again`] ends, which start in most later tries. Puts the thread's own state
+/// back after it, also when `f` panics.
+fn near_once<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NEAR_ONCE.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(NEAR_ONCE.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether this thread is in a later try of an operation: one of [`trying_again`], the second of
+/// [`settling_grazes`], or one with the branches that nearly cross read another way
+/// ([`settling_near_crossings`]).
 pub(crate) fn later_try() -> bool {
-    TRYING_AGAIN.with(Cell::get) || grazes().are_shared()
+    TRYING_AGAIN.with(Cell::get)
+        || grazes().are_shared()
+        || CONTACTS.with(|c| c.borrow().near_crossings()) != NearCrossings::ByGap
 }
 
 /// Runs `f` with this thread's calls reading contacts by `readings` ([`ContactReadings`]), and
@@ -535,7 +553,7 @@ fn settling_crossed<T>(
         return answer;
     }
     for more in [AddedCrossings::with_thin(), AddedCrossings::with_touches()] {
-        let other = settled(&more, &mut attempt, &stands).0;
+        let other = near_once(|| settled(&more, &mut attempt, &stands).0);
         let mut dips = more.dips();
         dips.extend_from_slice(&withheld);
         let right = || {
@@ -592,7 +610,7 @@ fn settled_crossed<T>(
     }
     // (its failure's words and code are not the next answer's)
     let _ = (take_failure_detail(), take_failure_code());
-    let without = settled(&AddedCrossings::left_out(), attempt, stands).0;
+    let without = near_once(|| settled(&AddedCrossings::left_out(), attempt, stands).0);
     if right && !(stands(&without) && refuted(&without, &deeper(HELD_BEFORE)).is_none()) {
         let _ = (take_failure_detail(), take_failure_code());
         return first;
@@ -619,7 +637,8 @@ fn settled<T>(
     }
     // (its failure's words and code are not the next answer's)
     let _ = (take_failure_detail(), take_failure_code());
-    let (sectors, stood, _) = settled_by(|reading| by(reading).by_sectors(), attempt, stands);
+    let (sectors, stood, _) =
+        near_once(|| settled_by(|reading| by(reading).by_sectors(), attempt, stands));
     (sectors, stood)
 }
 
@@ -640,7 +659,7 @@ fn settled_by<T>(
         // (its failure's words and code are not the next answer's)
         let _ = (take_failure_detail(), take_failure_code());
         readings = by(ContactReading::default());
-        first = reading_contacts(readings.clone(), &mut *attempt);
+        first = near_once(|| reading_contacts(readings.clone(), &mut *attempt));
         proved |= readings.proved_a_band_piece();
     }
     let thin = readings
@@ -657,7 +676,8 @@ fn settled_by<T>(
 /// tangency-labs/solidcraft#29806). Two boxes whose edges cross just past the tolerance may need
 /// it. The second answer is returned only where it stands, and else the first, with its failure's
 /// words and code for [`take_failure_detail`] and [`take_failure_code`]. It may be the attempt of
-/// [`settling_contacts`]: each reading of the contacts is then tried both ways.
+/// [`settling_contacts`]: each reading of the contacts is then tried both ways. Inside a further
+/// way of [`settling_near_crossings`] it runs once, as it is.
 ///
 /// `stands` is asked only where there was such a line. It is to be `true` for stopped work, which
 /// is then passed on and not tried again. In the try of [`telling_sunk_cylinders`] `attempt` runs
@@ -681,7 +701,12 @@ pub fn settling_short_lines_that_join<T>(
     // (an operation before this one may have noted into the same record)
     readings.forget_short_lines();
     let first = reading_contacts(readings.clone(), &mut attempt);
-    if !readings.had_short_line() || readings.crosses_short_lines() {
+    // (nor inside a try with the branches that nearly cross read another way: one later try starts
+    // no other)
+    if !readings.had_short_line()
+        || readings.crosses_short_lines()
+        || readings.near_crossings() != NearCrossings::ByGap
+    {
         return first;
     }
     let first_stands = stands(&first);
@@ -734,7 +759,7 @@ pub fn settling_node_ends<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T)
     }
     // (its failure's words and code are not the next answer's)
     let _ = (take_failure_detail(), take_failure_code());
-    round(HookTurns::ByCurve, None).0
+    near_once(|| round(HookTurns::ByCurve, None).0)
 }
 
 /// One round of [`settling_node_ends`]: `attempt` with the ends of cut curves turned by `turns`,
@@ -801,7 +826,7 @@ fn settling<T>(
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
     for other in others {
-        let answer = reading_contacts(other, &mut attempt);
+        let answer = near_once(|| reading_contacts(other, &mut attempt));
         if stands(&answer) {
             return (answer, Some(true));
         }
@@ -886,7 +911,7 @@ pub fn settling_poles<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> 
     }
     drop(first);
     let _ = (take_failure_detail(), take_failure_code());
-    trying_again(|| reading_poles(on_pole(), attempt))
+    trying_again(|| near_once(|| reading_poles(on_pole(), attempt)))
 }
 
 /// How this thread's booleans read the spheres of their operands ([`settling_latitudes`]).
@@ -975,7 +1000,7 @@ pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T)
         }
         let (answer, short) = {
             let _restore = Restore(BALLS.with(|b| b.replace(reading)));
-            trying_again(&mut watched)
+            trying_again(|| near_once(&mut watched))
         };
         *kept = short;
         if stands(&answer) {
@@ -1066,7 +1091,7 @@ pub fn settling_turned_balls<T>(
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
     for turn in BallTurn::ALL {
-        let answer = trying_again(|| attempt(turn));
+        let answer = trying_again(|| near_once(|| attempt(turn)));
         if stands(&answer) {
             return answer;
         }
@@ -1092,7 +1117,7 @@ pub fn telling_sunk_cylinders<R>(f: impl FnOnce() -> R) -> R {
         }
     }
     let _restore = Restore(SUNK_APART.with(|s| s.replace(true)));
-    trying_again(f)
+    trying_again(|| near_once(f))
 }
 
 /// `first`, a boolean's answer after every other way it is tried, or where it does not stand
@@ -1108,6 +1133,45 @@ pub fn settling_sunk_cylinders<T>(
         return first;
     }
     settling_by(first, || telling_sunk_cylinders(second), stands)
+}
+
+/// Runs `attempt`, and again where its answer does not stand (`stands`) and two branches of an
+/// intersection nearly crossed: with all such branches kept apart where some were taken for
+/// crossing, and with all taken for crossing where some were kept apart, each only where `ways`
+/// has it ([`NearCrossings`], tangency-labs/solidcraft#39943). Which answer is returned, and what
+/// `stands` is to be, are as for [`settling_contacts`].
+///
+/// Every step was taken before #37154, so [`NearCrossings::Through`] is what keeps an operation
+/// building that did then. [`NearCrossings::Apart`] can only build what never did; it is for a
+/// boolean, whose refusal is quick, and not for a blend, which can take a minute to be refused.
+///
+/// Inside a further try of another kind (contacts, splits, poles, spheres or a curve's ends read
+/// another way) `attempt` runs once, as it is: a second try starts no other, so that a refusal
+/// takes the sum of their times and not the product.
+pub fn settling_near_crossings<T>(
+    ways: &[NearCrossings],
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+) -> T {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    // (an attempt this one is part of has them its own way)
+    if own.near_crossings() != NearCrossings::ByGap {
+        return attempt();
+    }
+    // (nor does a further try of another kind start this one)
+    if NEAR_ONCE.with(Cell::get) {
+        return attempt();
+    }
+    // (a record of its own: the thread's keeps what earlier operations noted)
+    let watched = own.watched();
+    let first = reading_contacts(watched.clone(), &mut attempt);
+    own.note_as(&watched);
+    let others = watched
+        .other_near_crossings()
+        .filter(|near| ways.contains(near))
+        .map(|near| own.with_near_crossings(near))
+        .collect();
+    settling(first, others, attempt, stands).0
 }
 
 /// How this thread's booleans read the spheres of their operands ([`settling_latitudes`]).
@@ -1167,7 +1231,7 @@ pub fn settling_grazes<T>(
         }
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
-    let second = holding_grazes(Grazes::shared(), &mut attempt);
+    let second = near_once(|| holding_grazes(Grazes::shared(), &mut attempt));
     if stands(&second) && holds(&second) {
         return second;
     }
@@ -1200,7 +1264,9 @@ pub fn noting_meetings<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
 /// ([`settling_by`]), so nothing that builds without it changes.
 pub fn stepping_over_meetings<T>(attempt: impl FnOnce() -> T) -> T {
     let own = CONTACTS.with(|c| c.borrow().clone());
-    trying_again(|| with_readings(own.with_meetings(Meetings::stepped_over()), attempt))
+    trying_again(|| {
+        near_once(|| with_readings(own.with_meetings(Meetings::stepped_over()), attempt))
+    })
 }
 
 /// What `attempt` gives, and whether an edge's two crossings of a face were kept apart in it that
@@ -1326,15 +1392,11 @@ pub fn settling_splits_held<T>(
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
     let mut again = |readings: fn(&ContactReadings) -> ContactReadings| {
-        let answer = settling_contacts_held(
-            || {
-                let readings = CONTACTS.with(|c| readings(&c.borrow()));
-                reading_contacts(readings, &mut attempt)
-            },
-            &stands,
-            &refuted,
-            &shown,
-        );
+        let attempt = || {
+            let readings = CONTACTS.with(|c| readings(&c.borrow()));
+            reading_contacts(readings, &mut attempt)
+        };
+        let answer = near_once(|| settling_contacts_held(attempt, &stands, &refuted, &shown));
         let stood = stands(&answer);
         (answer, stood)
     };
@@ -1890,6 +1952,8 @@ thread_local! {
     static SECOND_TRY: Cell<bool> = const { Cell::new(false) };
     /// Whether this thread is in a later try of an operation ([`trying_again`]).
     static TRYING_AGAIN: Cell<bool> = const { Cell::new(false) };
+    /// Whether this thread is in a later try of any kind ([`near_once`]).
+    static NEAR_ONCE: Cell<bool> = const { Cell::new(false) };
     /// Whether this thread's booleans are of two bodies the user combines ([`combining`]).
     static COMBINING: Cell<bool> = const { Cell::new(false) };
     /// How this thread's booleans read spheres ([`settling_latitudes`]).

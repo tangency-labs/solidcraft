@@ -86,3 +86,28 @@ fn a_rounded_post_with_a_side_boss_shells() {
         near(volume_of(&mut s, 1), whole - cavity, 1e-4);
     }
 }
+
+/// A post of height 22.819 with a side boss, its foot rounded by 3.331: the bottom rim is rounded by
+/// 3.322. What that takes off is a fillet's section, turned round the axis: the corner's square less
+/// a quarter disc, each with its centroid.
+#[test]
+fn the_bottom_rim_of_a_post_with_a_side_boss_is_rounded() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 10, "height": 22.819, "operation": "new", "body_name": "A"}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0, 0, 11.4095], "axis": [0, -1, 0], "radius": 4.91, "height": 20, "operation": "join", "targets": ["A"]}),
+    );
+    run(&mut s, "solid.fillet", json!({"edges": [[0, -10, 16.3195]], "radius": 3.331}));
+    let before = volume_of(&mut s, 1);
+    run(&mut s, "solid.fillet", json!({"edges": [[-8, 6, 0]], "radius": 3.322}));
+    let (pi, r): (f64, f64) = (std::f64::consts::PI, 3.322);
+    let square = r * r * (10.0 - r / 2.0);
+    let disc = pi * r * r / 4.0 * (10.0 - r + 4.0 * r / (3.0 * pi));
+    near(before - volume_of(&mut s, 1), 2.0 * pi * (square - disc), 1e-4);
+}

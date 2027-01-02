@@ -42,14 +42,21 @@ pub(crate) fn ops_on<T>(call: &'static str, inputs: super::dump::Inputs<'_>, f: 
 /// [`ops_on`] for a family whose refusals this crate has kinds of its own for: `kind` gives
 /// solidcore-ops' error as this crate's (the family's kinds, then [`error`] for the rest).
 /// Refused with a crossing the kernel added, `f` is run once more without
-/// ([`solidcore_ops::session::settling_crossings`]).
+/// ([`solidcore_ops::session::settling_crossings`]), and where two curves its faces meet along
+/// were kept apart that nearly cross, once more with the two taken for crossing
+/// ([`solidcore_ops::session::settling_near_crossings`], #37671's losses).
 pub(crate) fn ops_as<T>(
     call: &'static str,
     inputs: super::dump::Inputs<'_>,
     kind: fn(&'static str, solidcore_ops::Error, Option<String>) -> Error,
-    f: impl FnMut() -> solidcore_ops::Result<T>,
+    mut f: impl FnMut() -> solidcore_ops::Result<T>,
 ) -> Result<T> {
-    ops_once(call, inputs, kind, || solidcore_ops::session::settling_crossings(f))
+    use solidcore_ops::Error as Ops;
+    let stands = |r: &solidcore_ops::Result<T>| matches!(r, Ok(_) | Err(Ops::Cancelled | Ops::OutOfFuel { .. }));
+    let settled = || solidcore_ops::session::settling_crossings(&mut f);
+    // (the other way for branches that nearly cross is a boolean's: `settling_near_crossings`)
+    let ways = [solidcore_ops::session::NearCrossings::Through];
+    ops_once(call, inputs, kind, || solidcore_ops::session::settling_near_crossings(&ways, settled, stands))
 }
 
 /// [`ops_as`] for a call that takes its bodies, so cannot be run again.
