@@ -12,7 +12,9 @@
 //! extension, which slicers use for multi-part projects); those parts are read too. A body's
 //! colour comes from base materials or from a colour group (the Materials extension). Only the root
 //! model's build counts (readers must ignore the others), and a part that can't be read fails
-//! only the placements that need it. Bodies are named after their objects; a slicer project whose
+//! only the placements that need it. Meshes of type `other` are not part of what is built (slicers
+//! keep modifiers, negative parts and support blockers as such) and are left out with a warning.
+//! Bodies are named after their objects; a slicer project whose
 //! objects have no name in the model names them in its settings (Bambu Studio's
 //! `Metadata/model_settings.config`), and those names are used. Packages are untrusted: sizes,
 //! entry counts, model parts, mesh sizes and component nesting are capped.
@@ -1162,6 +1164,8 @@ struct Object {
     shown: Option<[u8; 4]>,
     /// The triangles show more than one colour, which one body cannot keep.
     painted: bool,
+    /// Its `type` is `other`: a mesh that is not part of what is built.
+    other: bool,
 }
 
 /// One model part. Positions and translations are in millimetres (converted with the part's
@@ -1375,6 +1379,7 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
                 let o = Object {
                     name: a.get("name").cloned().unwrap_or_default(),
                     material: id("pid").map(|p| (p, a.get("pindex").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0))),
+                    other: a.get("type").is_some_and(|t| t.trim() == "other"),
                     ..Default::default()
                 };
                 if empty {
@@ -1539,7 +1544,8 @@ fn triangles_colour(m: &Model, o: &Object, props: &BTreeSet<Props>) -> std::resu
 struct Painted;
 
 /// Append object `id` of model part `part` (and its components) placed by `xf` to `out`. `true`
-/// when one of them has triangles of more than one colour.
+/// when one of them has triangles of more than one colour. Meshes of type `other` are not appended
+/// but named in `left_out`.
 fn flatten<'a>(
     pkg: &'a Package,
     part: &'a str,
@@ -1548,6 +1554,7 @@ fn flatten<'a>(
     out: &mut MeshObject,
     stack: &mut Vec<(&'a str, u32)>,
     total: &mut usize,
+    left_out: &mut BTreeSet<(&'a str, u32)>,
 ) -> Result<bool> {
     // Loops are keyed by (part, object): parts number their objects on their own, so object 1 of
     // the root placing object 1 of another part is no loop.
@@ -1572,6 +1579,12 @@ fn flatten<'a>(
     *total = total.saturating_add(o.triangles.len().max(1));
     if *total > MAX_ELEMENTS {
         return bad("too many triangles or placements after placing components");
+    }
+    // An object made of components has the types of the objects it places, whatever its own says
+    // (Core specification, chapter 4).
+    if o.other && o.components.is_empty() {
+        left_out.insert((part, id));
+        return Ok(false);
     }
     let n = o.positions.len();
     // One object can be placed by thousands of build items and components, and each placement
@@ -1625,7 +1638,7 @@ fn flatten<'a>(
     let mut painted = o.painted;
     for c in &o.components {
         // Without `p:path` a component is in the part that names it, not in the root.
-        painted |= flatten(pkg, c.part.as_ref().map_or(part, |p| p.key.as_str()), c.id, &compose(&c.xf, xf), out, stack, total)?;
+        painted |= flatten(pkg, c.part.as_ref().map_or(part, |p| p.key.as_str()), c.id, &compose(&c.xf, xf), out, stack, total, left_out)?;
     }
     stack.pop();
     Ok(painted)
@@ -1729,15 +1742,17 @@ pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
     if beam_lattices > 0 {
         warnings.push(format!("{beam_lattices} beam lattice(s) of the 3MF beam lattice extension are not read: only triangle meshes are imported"));
     }
-    let leading_notes = warnings.len();
+    let mut leading_notes = warnings.len();
     let mut total = 0usize;
     // Bodies of root model objects without a name of their own: (index in `out`, object id).
     let mut unnamed = Vec::new();
     let mut painted_bodies = 0usize;
+    let mut left_out = BTreeSet::new();
     for (k, item) in model.build.iter().enumerate() {
         let part = item.part.as_ref().map_or(pkg.root.as_str(), |p| p.key.as_str());
         let mut mo = MeshObject::default();
-        match flatten(&pkg, part, item.id, &item.xf, &mut mo, &mut Vec::new(), &mut total) {
+        let mut others = BTreeSet::new();
+        match flatten(&pkg, part, item.id, &item.xf, &mut mo, &mut Vec::new(), &mut total, &mut others) {
             Ok(painted) if !mo.triangles.is_empty() => {
                 painted_bodies += usize::from(painted);
                 let name = pkg.parts.get(part).and_then(|m| m.objects.get(&item.id)).map(|o| o.name.trim().to_string()).filter(|n| !n.is_empty());
@@ -1747,9 +1762,20 @@ pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
                 mo.name = name.unwrap_or_else(|| format!("Mesh{}", k + 1));
                 out.push(mo);
             }
+            // Nothing but objects that are left out, which the note below says.
+            Ok(_) if !others.is_empty() => {}
             Ok(_) => warnings.push(format!("build item {} has no triangles", k + 1)),
             Err(e) => warnings.push(format!("build item {}: {e}", k + 1)),
         }
+        left_out.extend(others);
+    }
+    if !left_out.is_empty() {
+        let note = format!(
+            "{} object(s) of type `other` are left out: a slicer's modifiers, negative parts and support blockers are not part of what is built",
+            left_out.len()
+        );
+        warnings.insert(leading_notes, note);
+        leading_notes += 1;
     }
     if painted_bodies > 0 {
         warnings.push(format!("{painted_bodies} body(ies) have faces of more than one colour, which are left out: a mesh body has one colour"));
@@ -2399,8 +2425,8 @@ pub(crate) mod tests {
     /// A package shaped like a slicer project (Bambu Studio, OrcaSlicer): object UUIDs, printable
     /// build items, thumbnails, slicer configs, and the meshes in a part of their own with an empty
     /// build (T3). Each object on the plate is one body with all its volumes, named as in the
-    /// slicer's config (#3858). The rest of the config (which volumes are modifiers) isn't read, so
-    /// the modifier comes in as solid.
+    /// slicer's config (#3858). The bracket's modifier, an object of type `other`, is left out with a
+    /// warning (#46554).
     #[test]
     fn slicer_project_package() {
         let ns = r#"xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" requiredextensions="p""#;
@@ -2444,7 +2470,7 @@ pub(crate) mod tests {
 </model>"#,
             mesh(1, 10.0),
             mesh(3, 20.0),
-            mesh(5, 4.0)
+            mesh(5, 4.0).replace(r#"type="model""#, r#"type="other""#)
         );
         let settings = r#"<?xml version="1.0" encoding="UTF-8"?>
 <config>
@@ -2472,13 +2498,53 @@ pub(crate) mod tests {
             ("Metadata/plate_1_small.png", png),
         ]);
         let (objs, warnings) = read_3mf(&package).unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(warnings.len() == 1 && warnings[0].starts_with("1 object(s) of type `other` are left out"), "{warnings:?}");
         let names: Vec<&str> = objs.iter().map(|o| o.name.as_str()).collect();
         assert_eq!(names, ["Cube", "Bracket"]);
-        assert_eq!((objs[0].triangles.len(), objs[1].triangles.len()), (4, 8));
+        assert_eq!((objs[0].triangles.len(), objs[1].triangles.len()), (4, 4));
         assert!((volume(&objs[0]) - 1000.0 / 6.0).abs() < 1e-6, "{}", volume(&objs[0]));
-        assert!((volume(&objs[1]) - (8000.0 + 64.0) / 6.0).abs() < 1e-6, "{}", volume(&objs[1]));
+        assert!((volume(&objs[1]) - 8000.0 / 6.0).abs() < 1e-6, "{}", volume(&objs[1]));
         assert!(objs[0].positions.iter().all(|p| p.x >= 128.0 - 1e-9 && p.y >= 128.0 - 1e-9));
+    }
+
+    /// The 3MF core specification keeps objects of type `other` out of what is built, placed by a
+    /// build item or as a component: they are left out with one warning that counts each object
+    /// once (#46554). The other types come in, and an object made of components has the types of
+    /// the objects it places, whatever its own says.
+    #[test]
+    fn objects_of_type_other_are_left_out_and_said() {
+        let typed = |id: u32, kind: &str, s: f64| tet_object(id, "", s).replace(r#"type="model""#, &format!(r#"type="{kind}""#));
+        let read = |objects: &str, items: &str| read_3mf(&package(&root_model(objects, items), None));
+        let note = |n: usize| format!("{n} object(s) of type `other` are left out");
+
+        // A part of 8/6 mm3 with a red modifier placed twice, and the modifier as a build item too.
+        // The part's own mesh names no colour, and the modifier's is not taken for it.
+        let red = r##"<basematerials id="9"><base name="Red" displaycolor="#FF0000"/></basematerials>"##;
+        let modifier = typed(2, "other", 3.0).replace(" type=", r#" pid="9" pindex="0" type="#);
+        let objects = format!("{red}{modifier}{}{}", tet_object(1, "", 2.0), assembly(3, &[("", 2), ("", 1), ("", 2)]));
+        let (objs, warnings) = read(&objects, r#"<item objectid="3"/><item objectid="2"/>"#).unwrap();
+        assert_eq!((objs.len(), objs[0].triangles.len(), objs[0].color), (1, 4, None));
+        assert!((volume(&objs[0]) - 8.0 / 6.0).abs() < 1e-9, "{}", volume(&objs[0]));
+        assert!(warnings.len() == 1 && warnings[0].starts_with(&note(1)), "{warnings:?}");
+
+        // Every other type is read as before, and so is one that isn't in the specification.
+        for kind in ["model", "solidsupport", "support", "surface", "Other"] {
+            let (objs, warnings) = read(&typed(1, kind, 1.0), r#"<item objectid="1"/>"#).unwrap();
+            assert!(objs.len() == 1 && warnings.is_empty(), "{kind}: {warnings:?}");
+        }
+
+        // The type of an object made of components is not looked at.
+        let group = assembly(3, &[("", 1)]).replace(r#"type="model""#, r#"type="other""#);
+        let (objs, warnings) = read(&format!("{}{group}", tet_object(1, "", 1.0)), r#"<item objectid="3"/>"#).unwrap();
+        assert!(objs.len() == 1 && warnings.is_empty(), "{warnings:?}");
+
+        // A file with nothing else gives no body, and the error says why, beside the cause of a
+        // build item that failed.
+        let others = format!("{}{}", typed(1, "other", 1.0), typed(2, "other", 1.0));
+        let error = read(&others, r#"<item objectid="1"/><item objectid="2"/>"#).unwrap_err().to_string();
+        assert!(error.contains(&note(2)) && !error.contains("has no triangles"), "{error}");
+        let error = read(&others, r#"<item objectid="1"/><item objectid="7"/>"#).unwrap_err().to_string();
+        assert!(error.contains("missing object 7") && error.contains(&note(1)), "{error}");
     }
 
     /// The body names and warnings of a package with slicer settings `settings` (or none): root
