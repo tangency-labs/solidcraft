@@ -70,7 +70,7 @@ pub(super) fn brep(
     }
 
     // Old style checks: ValidatePointers() and ValidateAndUpdateTolerances().
-    let (pointer_check, exclusion_failed) = if pointers {
+    let (pointer_check, checks_failed) = if pointers {
         super::validate_pointers_excluding(
             k,
             b,
@@ -87,9 +87,11 @@ pub(super) fn brep(
     if !pointer_check.is_passed() {
         return Ok(false);
     }
+    // Count a vertex off its edge here. A later walk can build its own trims
+    // and need not observe the same gap. The same rule applies where
     // Test #82 refused a vertex whose ball reaches other topology: reported above, and the
-    // body is not valid (the walk below still runs, so its reports are not cut short).
-    rtn &= !exclusion_failed;
+    // walk still runs to collect the remaining reports.
+    rtn &= !checks_failed;
 
     // old style ValidateAndUpdateTolerances check (no updating is done)
     let tolerances_ok = tolerances(k, b, cx)?;

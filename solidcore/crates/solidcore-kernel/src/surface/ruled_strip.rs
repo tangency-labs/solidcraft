@@ -18,12 +18,27 @@
 //! - The widest strip: how wide a strip may be before it folds ([`fold_limit`]), and whether a
 //!   flat one runs into itself further along ([`flat_strip_crosses`]).
 //! - A straight strip whose corners leave no length along its edge ([`cut_away`]).
+//! - A copy: a strip whose rulings lie on a face beside its edge wherever they are beside it
+//!   ([`ruling_copies_face`]: read at points of a ruling by [`ruling_on_face`], and proved
+//!   between them).
+//! - The face a strip leaves: along a chain, the one that carries on from the edge before it
+//!   ([`nearest_normal`]); its directions are made unit by [`unit_direction`].
+//! - The axis a round corner between two strips off two different faces turns about
+//!   ([`corner_axis`]).
+//! - Two strips that overlap at a corner ([`overlap`]) may both end where their rulings' ends meet
+//!   ([`curves_meeting`]): exactly the strips cut there when they lie in one plane ([`in_one_plane`]), and
+//!   otherwise as far off the strips their rulings sweep as [`tilt`] measures.
 //!
 //! Not upstream: no counterpart in SMLib. Deviations: none. No recursion.
 
 use crate::eval::query::{bezier_spans, halves};
 use crate::eval::vec::VecExt;
 use crate::geom::vector3d::Vec3;
+use crate::math::det;
+
+mod face;
+
+pub use face::{ruling_copies_face, Look, MOST_READS};
 
 /// The largest law-extension angle (radians, either way): a right angle, where the strip stands
 /// along the surface's normal (a perpendicular extension). An angle past it within
@@ -482,6 +497,127 @@ pub fn strays(tol: f64, mut at: impl FnMut(f64) -> Option<(Vec3, Vec3)>) -> Opti
     Some(false)
 }
 
+/// Whether two strips overlap at a corner, the one ending there with its edge along `along_a` and
+/// its last ruling `ruling_a`, the other starting there along `along_b` with `ruling_b` (all unit):
+/// each ruling leans over the other's edge, not away from it.
+#[must_use]
+pub fn overlap(along_a: Vec3, ruling_a: Vec3, along_b: Vec3, ruling_b: Vec3) -> bool {
+    ruling_b.dot(along_a) - ruling_a.dot(along_b) < -1e-9
+}
+
+/// Whether four unit directions lie in one plane, that of the first two (which must not be
+/// parallel).
+#[must_use]
+pub fn in_one_plane(dirs: [Vec3; 4]) -> bool {
+    let [a, b, c, d] = dirs;
+    a.cross(b)
+        .unitize()
+        .is_ok_and(|n| n.dot(c).abs() <= 1e-9 && n.dot(d).abs() <= 1e-9)
+}
+
+/// Most steps [`curves_meeting`] takes.
+pub const MEETING_STEPS: usize = 50;
+/// The step of a curve's parameter its slope is read over ([`curves_meeting`]).
+const SLOPE_STEP: f64 = 1e-4;
+
+/// Where the curve `first` (its parameter from 0 to 1), followed back from its end, meets
+/// `second`, followed on from its start: both parameters and the point, midway between the two
+/// where curves in space pass each other. Each step goes along both tangents to where they come
+/// nearest, until neither parameter moves by more than 1e-9. Two curves that all but run along one
+/// another meet as sharply as any, since nothing is held to a distance.
+///
+/// `None` where they don't meet so within their ends, run parallel, or can't be evaluated.
+pub fn curves_meeting(
+    mut first: impl FnMut(f64) -> Option<Vec3>,
+    mut second: impl FnMut(f64) -> Option<Vec3>,
+) -> Option<(f64, f64, Vec3)> {
+    let (mut s, mut t) = (1.0_f64, 0.0_f64);
+    for _ in 0..MEETING_STEPS {
+        let (p, u) = point_and_slope(&mut first, s)?;
+        let (q, v) = point_and_slope(&mut second, t)?;
+        let w = p - q;
+        let (uu, uv, vv) = (u.dot(u), u.dot(v), v.dot(v));
+        let (uw, vw) = (u.dot(w), v.dot(w));
+        let den = uu * vv - uv * uv;
+        if den.partial_cmp(&(1e-14 * uu * vv)) != Some(std::cmp::Ordering::Greater) {
+            return None;
+        }
+        let (ds, dt) = ((uv * vw - vv * uw) / den, (uu * vw - uv * uw) / den);
+        (s, t) = (s + ds, t + dt);
+        if !((0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&t)) {
+            return None;
+        }
+        if ds.abs().max(dt.abs()) <= 1e-9 {
+            return Some((s, t, (first(s)? + second(t)?) * 0.5));
+        }
+    }
+    None
+}
+
+/// A curve's point at `f` and its slope there, read over [`SLOPE_STEP`] towards its middle.
+fn point_and_slope(at: &mut impl FnMut(f64) -> Option<Vec3>, f: f64) -> Option<(Vec3, Vec3)> {
+    let h = if f > 0.5 { -SLOPE_STEP } else { SLOPE_STEP };
+    let (p, q, r) = (at(f)?, at(f + h)?, at(f + 2.0 * h)?);
+    Some((p, (q * 4.0 - p * 3.0 - r) * (0.5 / h)))
+}
+
+/// Parameters along a strip, ends included, where [`tilt`] measures it.
+pub const TILT_SAMPLES: usize = 32;
+
+/// How far a strip lies off the one its rulings sweep, `at(f)` giving the edge's point and the
+/// ruling's end at the parameter `f` from 0 to 1, when its far edge runs over the rulings' ends from
+/// the parameter `from` to `to` only, the edge's whole length still under it: every straight line
+/// across it then leans a little from its ruling. `a` and `b` are the far edge's own ends.
+///
+/// The largest distance of its points to the swept strip, at [`TILT_SAMPLES`] + 1 lines across it
+/// and four places on each: measured there only, not bounded between. `None` where `at` can't
+/// evaluate one or a distance is not a number.
+pub fn tilt(
+    mut at: impl FnMut(f64) -> Option<(Vec3, Vec3)>,
+    [from, to]: [f64; 2],
+    [a, b]: [Vec3; 2],
+) -> Option<f64> {
+    let mut worst = 0.0_f64;
+    for i in 0..=TILT_SAMPLES {
+        let f = i as f64 / TILT_SAMPLES as f64;
+        let over = from + (to - from) * f;
+        let edge = at(f)?.0;
+        let far = match i {
+            0 => a,
+            TILT_SAMPLES => b,
+            _ => at(over)?.1,
+        };
+        for v in [0.25, 0.5, 0.75, 1.0] {
+            let point = edge + (far - edge) * v;
+            // The swept strip's nearest point, from the one as far across, a few steps along both
+            // of its directions.
+            let (mut s, mut t) = (f + (over - f) * v, v);
+            for _ in 0..4 {
+                let h = if s > 0.5 { -1e-6 } else { 1e-6 };
+                let ((p, q), (p1, q1)) = (at(s)?, at(s + h)?);
+                let on = p + (q - p) * t;
+                let (u, w) = ((p1 + (q1 - p1) * t - on) * (1.0 / h), q - p);
+                let r = point - on;
+                let (uu, uw, ww) = (u.dot(u), u.dot(w), w.dot(w));
+                let den = uu * ww - uw * uw;
+                if den.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+                    return None;
+                }
+                let (ur, wr) = (u.dot(r), w.dot(r));
+                s = (s + (ww * ur - uw * wr) / den).clamp(0.0, 1.0);
+                t = (t + (uu * wr - uw * ur) / den).clamp(0.0, 1.0);
+            }
+            let (p, q) = at(s)?;
+            let off = (point - (p + (q - p) * t)).length();
+            if !off.is_finite() {
+                return None;
+            }
+            worst = worst.max(off);
+        }
+    }
+    Some(worst)
+}
+
 /// Most halvings of one Bézier piece of an edge in [`turns_back`]: past them a piece is as good as
 /// its two ends.
 const TURN_HALVINGS: u32 = 48;
@@ -599,10 +735,171 @@ pub fn cut_away(step: Vec3, direction: Vec3, eps: f64) -> bool {
     step.dot(direction) <= eps
 }
 
+/// `v` made unit, for a strip's fixed direction or the direction its angle is measured from.
+/// `None` where it has no length, or one that is not finite.
+#[must_use]
+pub fn unit_direction(v: Vec3) -> Option<Vec3> {
+    v.normalized().filter(|u| VecExt::is_finite(*u))
+}
+
+/// Which of `normals`, the unit normals of the faces beside an edge at its vertex, is nearest
+/// `want`, that of the face the strip before it leaves there: the last of equal ones, a face with
+/// no normal behind every other. `None` for no faces.
+#[must_use]
+pub fn nearest_normal(want: Vec3, normals: impl Iterator<Item = Option<Vec3>>) -> Option<usize> {
+    normals
+        .map(|n| n.map_or(f64::NEG_INFINITY, |n| n.dot(want)))
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(k, _)| k)
+}
+
+/// How many equal steps of the length asked for [`ruling_on_face`] reads a face at.
+pub const LOOK_STEPS: usize = 8;
+
+/// How many times [`ruling_on_face`] halves its first step toward the edge, for a face that ends
+/// short of it.
+pub const LOOK_HALVINGS: usize = 8;
+
+/// A face beside a ruling, read at the foot of one of the ruling's points on it, measured along
+/// the face's normal there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceBeside {
+    /// The point's height over the face.
+    pub height: f64,
+    /// How fast the ruling climbs from the face's tangent plane: its unit direction along the
+    /// normal.
+    pub slope: f64,
+    /// The face's normal curvature along the ruling, positive toward the normal.
+    pub curvature: f64,
+}
+
+impl FaceBeside {
+    /// Whether the face, to second order here, parts from the ruling by more than `tol` within
+    /// `reach`. The parting `slope · x − curvature · x² / 2` is read at `reach` and at half of
+    /// it, so a slope and a bend that cancel at the one do not at the other.
+    fn parts(&self, reach: f64, tol: f64) -> bool {
+        [0.5 * reach, reach]
+            .into_iter()
+            .any(|x| (x * (self.slope - 0.5 * self.curvature * x)).abs() > tol)
+    }
+}
+
+/// Whether a ruling lies on a face beside the edge it leaves, at points of it up to `length` from
+/// the edge. `at(s)` reads the face at the ruling's point `s` out, `Ok(None)` where the point is
+/// not beside it (past its end, over a hole in it). `Some(false)`: the ruling leaves the face;
+/// `Some(true)`: no point read shows it leaving; `None`: no point read is beside the face.
+///
+/// It leaves the face where the face bends or turns away from it by more than `tol` within
+/// `reach`, to second order at a point read, or where such a point is off the face by more than
+/// `tol` at `reach` (past `reach`, by the same angle).
+///
+/// The first point read is `clear` out, whatever the length. It settles a plane, a cylinder, a
+/// cone and a sphere: along a line their equations are polynomials of degree 2 at most, so a line
+/// that touches one with no slope and no curvature there lies on it whole. A torus or a spline
+/// can touch a line closer than that and leave it later, so it is read again at [`LOOK_STEPS`]
+/// steps of `length` and at halvings of the first ([`LOOK_HALVINGS`]). Those are samples: what
+/// lies between them is [`ruling_copies_face`]'s to prove. At `length` itself only the height
+/// counts, since the face may start to bend right there.
+///
+/// # Errors
+/// Those of `at`.
+pub fn ruling_on_face<E>(
+    clear: f64,
+    length: f64,
+    [reach, tol]: [f64; 2],
+    mut at: impl FnMut(f64) -> Result<Option<FaceBeside>, E>,
+) -> Result<Option<bool>, E> {
+    let step = length / LOOK_STEPS as f64;
+    let steps = (1..=LOOK_STEPS).map(|k| (step * k as f64, k == LOOK_STEPS));
+    let halvings = (0..LOOK_HALVINGS).scan(step, |s, _| {
+        *s *= 0.5;
+        Some((*s, false))
+    });
+    let further = steps.chain(halvings).filter(|(s, _)| *s > clear);
+    let mut on = None;
+    for (s, last) in std::iter::once((clear, false)).chain(further) {
+        let Some(face) = at(s)? else { continue };
+        let off = tol * (s / reach).max(1.0);
+        if face.height.abs() > off || (!last && face.parts(reach, tol)) {
+            return Ok(Some(false));
+        }
+        on = Some(true);
+    }
+    Ok(on)
+}
+
+/// How far apart two faces' unit normals must be for the faces to have a direction square to both
+/// ([`corner_axis`]).
+const TWO_NORMALS: f64 = 1e-6;
+
+/// One strip at a corner: the unit normal of the face its rulings are measured from, and its unit
+/// ruling there.
+#[derive(Clone, Copy, Debug)]
+pub struct AtCorner {
+    /// The face's normal.
+    pub normal: Vec3,
+    /// The ruling.
+    pub ruling: Vec3,
+}
+
+/// The direction square to the normals of two different faces, where a round corner between a strip
+/// off each turns its ruling about that one (two upright walls: the upright direction). `None` where
+/// it turns about the bisector of the two normals, or about neither.
+///
+/// Both strips must keep the same angle to the direction. A strip off a face between the two,
+/// facing halfway, would lean from that face's normal as the two lean from theirs: so of the two
+/// axes the one is taken whose corner leans most nearly so at its middle. For walls with level
+/// tops that is the direction square to the normals, and the corner leans as the strips do all the
+/// way: rulings at the angle `α` to the normals of walls that turn by `T` sweep
+/// `w² / 2 · cos α · T`. About the bisector the same rulings go up and over instead, by nearly
+/// half a turn where `α` is small. For two almost level faces it is the bisector, as for one flat
+/// face its normal.
+#[must_use]
+pub fn corner_axis(a: AtCorner, b: AtCorner) -> Option<Vec3> {
+    let across = a.normal.cross(b.normal);
+    if across.length() <= TWO_NORMALS {
+        return None;
+    }
+    let square = across.unitize().ok()?;
+    let Ok(halfway) = (a.normal + b.normal).unitize() else {
+        return halfway_ruling(a.ruling, b.ruling, square).map(|_| square);
+    };
+    let lean = 0.5 * (angle(a.ruling, a.normal) + angle(b.ruling, b.normal));
+    let off = |axis: Vec3| {
+        halfway_ruling(a.ruling, b.ruling, axis).map(|r| (angle(r, halfway) - lean).abs())
+    };
+    let about_square = off(square)?;
+    off(halfway)
+        .is_none_or(|other| about_square <= other + 1e-9)
+        .then_some(square)
+}
+
+/// The angle between two directions, from 0 to π.
+fn angle(a: Vec3, b: Vec3) -> f64 {
+    det::atan2(a.cross(b).length(), a.dot(b))
+}
+
+/// The unit ruling halfway from `a` to `b` turned about the unit direction `axis`, the shorter way
+/// round. `None` where the two are at different angles to the axis, run along it, or lie half a
+/// turn apart about it.
+fn halfway_ruling(a: Vec3, b: Vec3, axis: Vec3) -> Option<Vec3> {
+    let along = a.dot(axis);
+    if (along - b.dot(axis)).abs() > 1e-9 {
+        return None;
+    }
+    let (from, to) = (a - axis * along, b - axis * b.dot(axis));
+    let known = from.length() > 1e-6 && to.length() > 1e-6;
+    if !known || angle(from, to) > std::f64::consts::PI - 1e-6 {
+        return None;
+    }
+    let out = (from + to).unitize().ok()?;
+    Some(out * from.length() + axis * along)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::det;
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_6};
 
     #[test]
@@ -629,6 +926,103 @@ mod tests {
     fn the_far_tolerance_grows_with_size_and_length() {
         assert_eq!(far_tolerance(10.0, 5.0), FAR_TOLERANCE * 15.0);
         assert!((far_tolerance(10.0, 5.0) - 1.5e-4).abs() < 1e-18);
+    }
+
+    /// Reads a face given by its height over the ruling, `z(s)`, with its slope and second
+    /// derivative there; beside the ruling up to `end`.
+    fn read(
+        end: f64,
+        z: impl Fn(f64) -> [f64; 3],
+    ) -> impl FnMut(f64) -> Result<Option<FaceBeside>, ()> {
+        move |s| {
+            let [h, d, dd] = z(s);
+            Ok((s <= end).then_some(FaceBeside {
+                height: -h,
+                slope: -d,
+                curvature: dd,
+            }))
+        }
+    }
+
+    /// Off a body of size 50 (reach 2.5, tolerance 5e-4, first read 0.004 out). A face that
+    /// falls away as a round of radius 20 does, `z = −s² / 40`, has left the ruling: within the
+    /// reach by 2.5² / 40 = 0.156. So even for a strip 0.1 long, which is only 2.5e-4 off it at
+    /// its end. A flat one has not, however long the strip, nor where it ends at 3. One turned
+    /// 0.5° has: 2.5 · 0.0087 = 0.022.
+    #[test]
+    fn a_ruling_leaves_a_face_that_bends_or_turns_away() {
+        let look = |length: f64, end: f64, z: fn(f64) -> [f64; 3]| {
+            ruling_on_face(0.004, length, [2.5, 5e-4], read(end, z)).unwrap()
+        };
+        let round = |s: f64| [-s * s / 40.0, -s / 20.0, -1.0 / 20.0];
+        let flat = |_: f64| [0.0; 3];
+        let turned = |s: f64| [0.0087 * s, 0.0087, 0.0];
+        for length in [0.0, 0.1, 15.0, 1000.0] {
+            assert_eq!(look(length, 19.0, round), Some(false), "{length}");
+            assert_eq!(look(length, 3.0, flat), Some(true), "{length}");
+            assert_eq!(look(length, 19.0, turned), Some(false), "{length}");
+            assert_eq!(look(length, 0.0, flat), None, "never beside the face");
+        }
+        let fails = ruling_on_face(0.004, 1.0, [2.5, 5e-4], |_| {
+            Err::<Option<FaceBeside>, _>("no")
+        });
+        assert_eq!(fails, Err("no"));
+    }
+
+    /// A face flat to 10 and bending from there, `z = −(s − 10)² / 40`: a strip 10 long lies on
+    /// it whole, its end where the bend starts; one 18 long has left it. One that starts with no
+    /// curvature, `z = −s³ / 1000`, touches the ruling to second order at the edge and has left
+    /// it 15 out (3.4). One 0.02 long has not: its curvature there, 1.2e-4, would part them by
+    /// 1.2e-4 · 2.5² / 2 = 3.8e-4 within the reach.
+    #[test]
+    fn a_ruling_is_followed_to_the_length_asked_for() {
+        let look = |length: f64, z: fn(f64) -> [f64; 3]| {
+            ruling_on_face(0.004, length, [2.5, 5e-4], read(20.0, z)).unwrap()
+        };
+        let later = |s: f64| match s - 10.0 {
+            x if x >= 0.0 => [-x * x / 40.0, -x / 20.0, -1.0 / 20.0],
+            _ => [0.0; 3],
+        };
+        assert_eq!(look(10.0, later), Some(true));
+        assert_eq!(look(18.0, later), Some(false));
+        let cubic = |s: f64| {
+            [
+                -s * s * s / 1000.0,
+                -3.0 * s * s / 1000.0,
+                -6.0 * s / 1000.0,
+            ]
+        };
+        assert_eq!(look(15.0, cubic), Some(false));
+        assert_eq!(look(0.02, cubic), Some(true));
+    }
+
+    /// A direction is made unit whatever its length; none, or one not finite, has no unit.
+    #[test]
+    fn a_direction_is_made_unit() {
+        let unit = unit_direction(Vec3::new(3.0, 0.0, -4.0)).unwrap();
+        assert!((unit - Vec3::new(0.6, 0.0, -0.8)).length() < 1e-15);
+        for none in [
+            Vec3::ZERO,
+            Vec3::new(f64::NAN, 1.0, 0.0),
+            Vec3::new(f64::INFINITY, 0.0, 0.0),
+        ] {
+            assert_eq!(unit_direction(none), None, "{none:?}");
+        }
+    }
+
+    /// The nearest of the normals wins, the last of two alike; a face with none only where no
+    /// other has one.
+    #[test]
+    fn the_nearest_normal_is_carried_on() {
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let (level, tilted) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.6, 0.0, 0.8));
+        let nearest = |n: &[Option<Vec3>]| nearest_normal(up, n.iter().copied());
+        assert_eq!(nearest(&[Some(level), Some(tilted)]), Some(1));
+        assert_eq!(nearest(&[Some(tilted), Some(level), Some(-up)]), Some(0));
+        assert_eq!(nearest(&[Some(tilted), Some(tilted)]), Some(1));
+        assert_eq!(nearest(&[Some(-up), None]), Some(0));
+        assert_eq!(nearest(&[None]), Some(0));
+        assert_eq!(nearest(&[]), None);
     }
 
     /// Whether an arc of radius 10 from 0 to `end` degrees in the plane z = 3, in six exact pieces,
@@ -947,6 +1341,149 @@ mod tests {
         assert_eq!(halved_length(2000.0), 1000.0);
         assert_eq!(length_between(7.8125, 15.625), 11.71875);
         assert!((length_between(1e308, 1.6e308) / 1.3e308 - 1.0).abs() < 1e-15);
+    }
+
+    /// A strip off a wall that faces `face` (degrees round z), whose top edge climbs by `climb`,
+    /// leaning by `lean` from the wall's normal, up along the wall.
+    fn off_a_wall(face: f64, climb: f64, lean: f64) -> AtCorner {
+        let (c, s) = (det::cos(face.to_radians()), det::sin(face.to_radians()));
+        let (cc, sc) = (det::cos(climb.to_radians()), det::sin(climb.to_radians()));
+        let (cl, sl) = (det::cos(lean.to_radians()), det::sin(lean.to_radians()));
+        let normal = Vec3::new(c, s, 0.0);
+        let level = Vec3::new(-s, c, 0.0);
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        AtCorner {
+            normal,
+            ruling: normal * cl + (up * cc - level * sc) * sl,
+        }
+    }
+
+    /// Two walls 50° apart with level tops: the upright direction at every lean but straight up,
+    /// where the two rulings are one, and halfway round the corner leans as the strips do (#41463).
+    #[test]
+    fn a_corner_between_two_level_topped_walls_turns_about_the_upright() {
+        for lean in [0.0, 0.1, 1.0, 5.0, 20.0, 54.3, 80.0, -30.0] {
+            let (a, b) = (off_a_wall(0.0, 0.0, lean), off_a_wall(50.0, 0.0, lean));
+            let axis = corner_axis(a, b).unwrap_or_else(|| panic!("{lean}: no axis"));
+            let up = Vec3::new(0.0, 0.0, 1.0);
+            assert!((axis - up).length() < 1e-12, "{lean}: {axis:?}");
+            let middle = halfway_ruling(a.ruling, b.ruling, axis).unwrap();
+            let want = off_a_wall(25.0, 0.0, lean).ruling;
+            assert!((middle - want).length() < 1e-12, "{lean}: {middle:?}");
+        }
+        assert!(corner_axis(off_a_wall(0.0, 0.0, 90.0), off_a_wall(50.0, 0.0, 90.0)).is_none());
+    }
+
+    /// Tops that climb by 5° to the corner and fall from it, or climb on past it: the upright still
+    /// keeps the lean best, to within 0.4° at 60° where the bisector is 5° off. Climbing by 5° and
+    /// then by 9° the rulings are at different angles to it, except straight out from the walls.
+    #[test]
+    fn a_corner_between_two_sloping_topped_walls_turns_about_the_upright() {
+        for lean in [2.0, 30.0, 60.0] {
+            let a = off_a_wall(0.0, 5.0, lean);
+            assert!(corner_axis(a, off_a_wall(50.0, -5.0, lean)).is_some());
+        }
+        let a = off_a_wall(0.0, 5.0, 2.0);
+        assert!(corner_axis(a, off_a_wall(50.0, 5.0, 2.0)).is_some());
+        assert!(corner_axis(a, off_a_wall(50.0, 9.0, 2.0)).is_none());
+        assert!(corner_axis(off_a_wall(0.0, 5.0, 0.0), off_a_wall(50.0, 9.0, 0.0)).is_some());
+    }
+
+    /// Strips off two roof slopes over their eaves at a square corner, from standing steeply on the
+    /// slope (30° from its normal) to carrying it on (90°): shallow slopes turn about the bisector,
+    /// as a flat top, whose normals are one, does about its normal. About the hip between the two
+    /// the corner of slopes of 0.01° would lean by 22° more than its strips at 60°.
+    #[test]
+    fn a_corner_between_two_shallow_slopes_or_on_one_face_does_not_turn_about_the_hip() {
+        for slope in [0.0, 0.01, 1.0, 10.0] {
+            for lean in [30.0, 40.0, 60.0, 90.0, -60.0] {
+                let (c, s) = (
+                    det::cos(f64::to_radians(slope)),
+                    det::sin(f64::to_radians(slope)),
+                );
+                let (cl, sl) = (
+                    det::cos(f64::to_radians(lean)),
+                    det::sin(f64::to_radians(lean)),
+                );
+                let strip = |normal: Vec3, down: Vec3| AtCorner {
+                    normal,
+                    ruling: normal * cl + down * sl,
+                };
+                let a = strip(Vec3::new(s, 0.0, c), Vec3::new(c, 0.0, -s));
+                let b = strip(Vec3::new(0.0, s, c), Vec3::new(0.0, c, -s));
+                assert!(corner_axis(a, b).is_none(), "{slope}° at {lean}°");
+            }
+        }
+    }
+
+    /// Two edges along X and, turned by `a` to the left, on from there; rulings to the left overlap,
+    /// to the right they don't, and rulings that agree do neither.
+    #[test]
+    fn strips_overlap_on_the_inside_of_a_corner() {
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        for a in [1e-6_f64, 0.1, 1.5] {
+            let along = Vec3::new(det::cos(a), det::sin(a), 0.0);
+            let left = Vec3::new(-det::sin(a), det::cos(a), 0.0);
+            assert!(overlap(x, y, along, left), "{a}");
+            assert!(!overlap(x, y * -1.0, along, left * -1.0), "{a}");
+        }
+        assert!(!overlap(x, y, x, y));
+        assert!(in_one_plane([x, y, x + y, x - y]));
+        assert!(!in_one_plane([x, y, x, Vec3::new(0.0, 1.0, 1e-6)]));
+        assert!(!in_one_plane([x, x, x, y]));
+    }
+
+    /// The line y = 1 to (0, 1), 10 long, and the line that starts at (-a, 1), where a = sin(turn),
+    /// 1 to the left of an edge turned by `turn`: they cross at x = -tan(turn / 2), at every turn
+    /// from a hundred-thousandth of a radian up. A line beside the first crosses it nowhere, nor
+    /// does one that starts past it.
+    #[test]
+    fn far_edges_meet_at_the_bisector_however_blunt_the_corner() {
+        let first = |f: f64| Some(Vec3::new(10.0 * f - 10.0, 1.0, 0.0));
+        for turn in [1e-5_f64, 1e-3, 0.02, 0.5, 1.5] {
+            let (c, s) = (det::cos(turn), det::sin(turn));
+            let second = |f: f64| Some(Vec3::new(10.0 * f * c - s, 10.0 * f * s + c, 0.0));
+            let back = det::tan(turn / 2.0);
+            let (f, g, p) = curves_meeting(first, second).unwrap();
+            assert!(
+                (p - Vec3::new(-back, 1.0, 0.0)).length() < 1e-8,
+                "{turn}: {p:?}"
+            );
+            assert!((10.0 * (1.0 - f) - back).abs() < 1e-8, "{turn}: {f}");
+            assert!((10.0 * g - back).abs() < 1e-8, "{turn}: {g}");
+        }
+        let beside = |f: f64| Some(Vec3::new(10.0 * f, 2.0, 0.0));
+        assert_eq!(curves_meeting(first, beside), None);
+        let past = |f: f64| Some(Vec3::new(1.0 + f, 1.0 + f, 0.0));
+        assert_eq!(curves_meeting(first, past), None);
+        assert_eq!(curves_meeting(first, |_| None), None);
+    }
+
+    /// The edge (t, 0, 0) with rulings to (t, 1, t) sweeps z = x y. With its far edge over the first
+    /// nine tenths only, the line across it at t runs from (t, 0, 0) to (0.9 t, 1, 0.9 t), 0.1 t v
+    /// (1 - v) under that surface: most at its last line's middle, 0.025 along z and
+    /// 0.025 / √(1 + 0.95² + 0.5²) = 0.017038 square to it. Over all of it, it lies on it.
+    #[test]
+    fn a_strip_over_part_of_its_rulings_is_as_far_off_as_its_lines_lean() {
+        let at = |t: f64| Some((Vec3::new(t, 0.0, 0.0), Vec3::new(t, 1.0, t)));
+        let off = tilt(
+            at,
+            [0.0, 0.9],
+            [Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.9, 1.0, 0.9)],
+        )
+        .unwrap();
+        assert!((off - 0.017038).abs() < 2e-4, "{off}");
+        let on = tilt(
+            at,
+            [0.0, 1.0],
+            [Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 1.0)],
+        )
+        .unwrap();
+        assert!(on < 1e-12, "{on}");
+        assert_eq!(
+            tilt(|_| None, [0.0, 1.0], [Vec3::new(0.0, 0.0, 0.0); 2]),
+            None
+        );
     }
 
     #[test]

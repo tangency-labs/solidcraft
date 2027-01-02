@@ -18,12 +18,12 @@
 //!
 //! Deviations: none.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cad_geom::disjoint::{join_least, root};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::query::api_queries::{
-    edgeuse_binormal_away_from, unit_direction, vertex_match_tolerance,
+    edgeuse_binormal_away_from, faces_turn_back, unit_direction, vertex_match_tolerance,
 };
 use solidcore::query::tangent_edge::{side_along, SideAlong};
 use solidcore::topology::edgeuse::p1 as eu1;
@@ -184,9 +184,11 @@ pub fn stop_at_bodies(
 ///
 /// Each kept piece must lie on the surface's side of every cut edge bounding it: the kernel's
 /// binormal of the edge use, into the piece, never leads away from the original surface's point
-/// nearest the edge there (sampled along the edge). A piece that runs on past a side of the body
-/// is refused, as [`stop_at_bodies`] refuses it, and so is a body that cuts the original surface
-/// itself. The bodies are unchanged.
+/// nearest the edge there (sampled along the edge). How far that direction leans along the start
+/// edge is not counted: it leans from a rounded edge, and beyond the end of any edge, straight ones
+/// too, where the sheet widens. So a rib that runs straight on to a wall is passed on either side.
+/// A piece that runs on past a side of the body is refused, as [`stop_at_bodies`] refuses it, and
+/// so is a body that cuts the original surface itself. The bodies are unchanged.
 /// With one extended start edge and a far boundary, every discarded component must reach that
 /// boundary without crossing the kept surface: the surface must not go around a bounded
 /// contact and continue behind it, even where a fold turns its binormal toward the start.
@@ -246,7 +248,7 @@ pub fn stop_extension(
     // A single growth front has one discarded tail. With opposing growth fronts a
     // discarded band between them can instead be a valid stop for both fronts.
     if starts.all.len() == 1 && far.iter().any(|f| *f) {
-        runs_around(&record, &kept, &cut, &far)?;
+        runs_around(&cur, &record, &rorder, &kept, &cut, &far, &starts)?;
     }
     let feet = face_cut_feet(
         &cur,
@@ -425,7 +427,7 @@ pub fn crosses_body_interior(surface: &Body, order: &Order, body: &Body) -> Resu
 fn facing_back(cur: &Body, feet: &[FaceFeet]) -> Result<Vec<EdgeId>> {
     with_body("faces_met_first", cur, |k, b| {
         let mut out: Vec<EdgeId> = Vec::new();
-        for &(f, e, ref at) in feet {
+        for &(f, e, ref at, _) in feet {
             if out.contains(&e) {
                 continue;
             }
@@ -485,7 +487,12 @@ fn listed(flags: &[bool], want: bool) -> Vec<usize> {
 struct Starts {
     all: Vec<usize>,
     by_long_face: Vec<Vec<usize>>,
+    /// The two ends of each edge of `all` that is not closed.
+    ends: BTreeMap<usize, Ends>,
 }
+
+/// The two ends of an edge.
+type Ends = [Point3; 2];
 
 /// The far end of an extension `long` (in order `mapped`) of `original` (record `before`, order
 /// `border`) and the boundary edges of `original` that were extended ([`Starts`]).
@@ -600,9 +607,21 @@ fn far_and_starts(
             }
         }
     }
+    let point = |v: u32| {
+        let vertex = before.vertices.get(v as usize)?;
+        Some(Point3::from_array(vertex.point))
+    };
+    let ends = extended
+        .iter()
+        .filter_map(|&(ei, _)| {
+            let [a, b] = before.edges.get(ei)?.vertices;
+            (a != b).then_some((ei, [point(a)?, point(b)?]))
+        })
+        .collect();
     let starts = Starts {
         all: extended.into_iter().map(|(ei, _)| ei).collect(),
         by_long_face,
+        ends,
     };
     Ok((far, starts))
 }
@@ -812,14 +831,27 @@ fn regions_at(
 }
 
 /// For one growth front with a far boundary, a discarded region must lead to that boundary
-/// without passing through the kept surface.
-/// Otherwise the surface goes around a bounded contact with the body and continues behind it.
+/// without passing through the kept surface — unless it exits through the extension's own side
+/// boundary on a surface that never turns back by a right angle or more (`faces_turn_back`).
+///
+/// A narrowing sheet running past a side rib pinches its discarded corner off on its own side
+/// before the wall at the far end; because the surface does not turn back, [`runs_away`] catches
+/// any cut edge across which the kept surface actually resumes behind the rib. On a surface that
+/// turns back (where a 3D chord to the start can point against the continuation) or for a
+/// discarded island enclosed by `kept` (touching no open side edge), the topological check refuses
+/// it here.
+///
 /// Join discarded faces across cut edges too: several contacts beyond a complete stop may
 /// divide the discarded tail, and all of those pieces still lead to the far end.
-///
-/// This is a topological check. A chord back to the start cannot identify the far side of a
-/// contact when the surface folds back toward its start.
-fn runs_around(record: &Record, kept: &[bool], cut: &[bool], far: &[bool]) -> Result<()> {
+fn runs_around(
+    cur: &Body,
+    record: &Record,
+    rorder: &Order,
+    kept: &[bool],
+    cut: &[bool],
+    far: &[bool],
+    starts: &Starts,
+) -> Result<()> {
     let touches_kept: Vec<bool> = record
         .edges
         .iter()
@@ -831,13 +863,23 @@ fn runs_around(record: &Record, kept: &[bool], cut: &[bool], far: &[bool]) -> Re
         .collect();
     let mut parent = joined(record, &touches_kept);
     let mut tails = BTreeSet::new();
-    for (edge, far) in record.edges.iter().zip(far) {
-        if *far {
+    let mut side_roots = BTreeSet::new();
+    for (i, edge) in record.edges.iter().enumerate() {
+        let is_far = far.get(i).copied().unwrap_or(false);
+        if is_far {
             for u in &edge.uses {
                 tails.insert(root(&mut parent, u.face as usize));
             }
+        } else if edge.uses.len() == 1 {
+            for u in &edge.uses {
+                let f = u.face as usize;
+                if !kept.get(f).copied().unwrap_or(false) {
+                    side_roots.insert(root(&mut parent, f));
+                }
+            }
         }
     }
+    let mut isolated = BTreeSet::new();
     for (i, edge) in record.edges.iter().enumerate() {
         if !(cut.get(i).copied().unwrap_or(false) && touches_kept.get(i).copied().unwrap_or(false))
         {
@@ -845,11 +887,67 @@ fn runs_around(record: &Record, kept: &[bool], cut: &[bool], far: &[bool]) -> Re
         }
         for u in &edge.uses {
             let f = u.face as usize;
-            if !kept.get(f).copied().unwrap_or(false) && !tails.contains(&root(&mut parent, f)) {
-                return Err(Error::Unsupported(
-                    "part of the extension runs on past the side of the body it would stop at",
-                ));
+            if !kept.get(f).copied().unwrap_or(false) {
+                let r = root(&mut parent, f);
+                if !tails.contains(&r) {
+                    isolated.insert(r);
+                }
             }
+        }
+    }
+    if isolated.is_empty() {
+        return Ok(());
+    }
+    let refused = || {
+        Error::Unsupported(
+            "part of the extension runs on past the side of the body it would stop at",
+        )
+    };
+    for &r in &isolated {
+        if !side_roots.contains(&r) {
+            return Err(refused());
+        }
+    }
+    // Every isolated discarded region meets an open side edge. Gather the source faces of `long`
+    // that hold those regions and any kept faces that grew from the extended edge, then ask the
+    // kernel whether those surfaces can turn back by 90° or more.
+    let face_sources: Vec<BTreeSet<usize>> = {
+        let b = cur.lock();
+        rorder
+            .faces
+            .iter()
+            .map(|&fid| {
+                provenance::read::<Piece>(&b, EntityRef::Face(fid))
+                    .map(|p| p.faces)
+                    .unwrap_or_default()
+            })
+            .collect()
+    };
+    for r in isolated {
+        let mut sources = BTreeSet::new();
+        for (fi, srcs) in face_sources.iter().enumerate() {
+            let in_region = !kept.get(fi).copied().unwrap_or(false) && root(&mut parent, fi) == r;
+            let in_extended_kept = kept.get(fi).copied().unwrap_or(false)
+                && srcs
+                    .iter()
+                    .any(|&g| starts.by_long_face.get(g).is_some_and(|e| !e.is_empty()));
+            if in_region || in_extended_kept {
+                sources.extend(srcs.iter().copied());
+            }
+        }
+        let mut check_faces = Vec::new();
+        for (fi, srcs) in face_sources.iter().enumerate() {
+            let relevant = kept.get(fi).copied().unwrap_or(false) || root(&mut parent, fi) == r;
+            if relevant && srcs.iter().any(|g| sources.contains(g)) {
+                check_faces.push(order::face(rorder, fi)?);
+            }
+        }
+        let single_surface = sources.len() == 1;
+        let turns_back = with_body("stop_extension", cur, |k, b| {
+            faces_turn_back(k, b, &check_faces, single_surface)
+        })?;
+        if turns_back {
+            return Err(refused());
         }
     }
     Ok(())
@@ -867,8 +965,14 @@ struct CutEdge {
 /// Foot points on `original` for each sample of a cut edge (`None` for samples on `original`).
 type SampleFeet = Vec<Option<[f64; 3]>>;
 
-/// One `(kept_face, cut_edge)` pair with the start-edge foot nearest each sample ([`face_cut_feet`]).
-type FaceFeet = (solidcore::topology::FaceId, EdgeId, SampleFeet);
+/// One `(kept_face, cut_edge)` pair with the start-edge foot nearest each sample, and the ends of
+/// the start edge where the face grew from just one, not closed ([`face_cut_feet`]).
+type FaceFeet = (
+    solidcore::topology::FaceId,
+    EdgeId,
+    SampleFeet,
+    Option<Ends>,
+);
 
 /// For each kernel edge the body cut (`cut`, of the imprinted extension `cur`), samples
 /// [`SIDE_SAMPLES`] along it and verifies none cuts through `original` itself (a cut through
@@ -952,10 +1056,13 @@ fn face_cut_feet(
     }
     // Cache `(start_edges, cut_edge_index)` -> feet so shared faces or repeated calls never
     // re-solve the same closest-point query.
-    let mut cache: std::collections::BTreeMap<(Vec<usize>, usize), SampleFeet> =
-        std::collections::BTreeMap::new();
+    let mut cache: BTreeMap<(Vec<usize>, usize), SampleFeet> = BTreeMap::new();
     let mut out = Vec::new();
     for (fi, fid, start_edges) in kept_starts {
+        let ends = match start_edges.as_slice() {
+            [one] => starts.ends.get(one).copied(),
+            _ => None,
+        };
         for c in cuts {
             let on_face = record
                 .edges
@@ -984,7 +1091,7 @@ fn face_cut_feet(
                 cache.insert(key, computed.clone());
                 computed
             };
-            out.push((fid, c.edge, feet));
+            out.push((fid, c.edge, feet, ends));
         }
     }
     Ok(out)
@@ -996,11 +1103,18 @@ fn face_cut_feet(
 /// face is checked (a slit imprinted by a fin ending inside the face has one on either side). A
 /// sample on the original surface decides nothing.
 ///
+/// The direction away from the nearest point leans along the start edge where that is rounded, more
+/// the rounder it is, and, on a sheet that widens, where the sample lies beyond an end of the edge,
+/// straight or not, which is then the nearest point. The extension runs on as from inside a straight
+/// edge all the same: along the side of a rib that runs straight on to a wall it would lead away on
+/// one side of the rib. So that lean is left out where the face grew from one edge with two ends
+/// ([`edgeuse_binormal_away_from_edge`](solidcore::query::api_queries::edgeuse_binormal_away_from_edge)).
+///
 /// # Errors
 /// The kernel's, for a sample it cannot evaluate: the side there is not known.
 fn runs_away(cur: &Body, feet: &[FaceFeet]) -> Result<()> {
     with_body("stop_extension", cur, |k, b| {
-        for &(f, e, ref at) in feet {
+        for &(f, e, ref at, ends) in feet {
             for eu in edge::edgeuses(b, e, None, None)? {
                 if eu1::face(b, eu)? != Some(f) {
                     continue;
@@ -1010,7 +1124,15 @@ fn runs_away(cur: &Body, feet: &[FaceFeet]) -> Result<()> {
                         continue;
                     };
                     let foot = Point3::new(x, y, z);
-                    let Some(part) = edgeuse_binormal_away_from(k, b, eu, s, foot)? else {
+                    let part = match ends {
+                        Some(ends) => {
+                            solidcore::query::api_queries::edgeuse_binormal_away_from_edge(
+                                k, b, eu, s, foot, ends,
+                            )?
+                        }
+                        None => edgeuse_binormal_away_from(k, b, eu, s, foot)?,
+                    };
+                    let Some(part) = part else {
                         continue;
                     };
                     if part > ON_PAST {
@@ -2044,6 +2166,140 @@ mod tests {
         }
     }
 
+    /// SolidCraft #44304: a flat sheet narrowing from 12 mm wide at x = 0 to 10 mm at x = 10
+    /// (y = +/-(6 - 0.1 x)), extended past a wall at x = 40 with a side rib at y = 3..5.5
+    /// starting at x = 18, 24 or 27: the piece inside the rib pinches off on the sheet's own
+    /// narrowing side at x = 30 before reaching the wall, while the sheet passes beside the rib
+    /// to the wall without ever resuming behind it. A short block ending at x = 25 (behind which
+    /// the sheet resumes) and an interior post at y = -1..1 (enclosed by kept) are still refused.
+    #[test]
+    fn a_narrowing_sheet_passes_beside_a_side_rib_to_the_wall() {
+        all_fixes();
+        let line =
+            |start: [f64; 3], end: [f64; 3]| solidcore_record::brep::Curve::Line { start, end };
+        let trapezoid = |end_x: f64| -> Body {
+            let half = 6.0 - 0.1 * end_x;
+            let rec = crate::surface::ruled(
+                &line([0.0, -6.0, 0.0], [end_x, -half, 0.0]),
+                &line([0.0, 6.0, 0.0], [end_x, half, 0.0]),
+                false,
+            )
+            .unwrap();
+            Body::from_record(&rec, true).unwrap().0
+        };
+        let short = trapezoid(10.0);
+        let long = trapezoid(50.0);
+        let (_, order) = long.to_record().unwrap();
+        let inside = [[5.0, 0.0, 0.0]];
+
+        for (rib_x, want_area) in [(18.0, 312.8), (24.0, 318.2), (27.0, 319.55)] {
+            for sign in [1.0, -1.0] {
+                let y0 = if sign > 0.0 { 3.0 } else { -5.5 };
+                let target = union_all(vec![
+                    make_box([rib_x, y0, -5.0], [42.0 - rib_x, 2.5, 10.0]).unwrap(),
+                    make_box([40.0, -90.0, -5.0], [5.0, 180.0, 10.0]).unwrap(),
+                ])
+                .unwrap();
+                let stopped =
+                    stop_extension(&long, &order, &BTreeSet::new(), &short, &inside, &target)
+                        .unwrap_or_else(|e| panic!("rib_x={rib_x} sign={sign}: {e}"))
+                        .expect("wall at x = 40 stops the narrowing sheet");
+                let (kept, _) = Body::from_record(&stopped.record, false).unwrap();
+                let area = kept.mass_properties(1e-6).unwrap().area;
+                assert!(
+                    (area - want_area).abs() < 1e-4,
+                    "rib_x={rib_x} sign={sign}: got {area}, want {want_area}"
+                );
+                let (_, hi) = kept.bounds().unwrap();
+                assert!(
+                    (hi[0] - 40.0).abs() < 1e-6,
+                    "rib_x={rib_x} sign={sign}: {hi:?}"
+                );
+            }
+        }
+
+        // A short side block ending at x = 25 (before the narrowing side clears y = 3 at x = 30)
+        // lets the sheet resume behind it: must still be refused.
+        let short_block = union_all(vec![
+            make_box([18.0, 3.0, -5.0], [7.0, 2.5, 10.0]).unwrap(),
+            make_box([40.0, -90.0, -5.0], [5.0, 180.0, 10.0]).unwrap(),
+        ])
+        .unwrap();
+        let err = stop_extension(
+            &long,
+            &order,
+            &BTreeSet::new(),
+            &short,
+            &inside,
+            &short_block,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, Error::Unsupported(m) if m.contains("runs on past the side")),
+            "short block should be refused, got {err:?}"
+        );
+
+        // An interior post at y = -1..1 enclosed by the kept sheet must still be refused.
+        let post = union_all(vec![
+            make_box([18.0, -1.0, -5.0], [7.0, 2.0, 10.0]).unwrap(),
+            make_box([40.0, -90.0, -5.0], [5.0, 180.0, 10.0]).unwrap(),
+        ])
+        .unwrap();
+        let err =
+            stop_extension(&long, &order, &BTreeSet::new(), &short, &inside, &post).unwrap_err();
+        assert!(
+            matches!(&err, Error::Unsupported(m) if m.contains("runs on past the side")),
+            "interior post should be refused, got {err:?}"
+        );
+
+        // A 200-degree cylinder turns past 90 degrees so the 3D chord check alone would be fooled
+        // at its exit from a half-height block (theta = 170..200 deg): runs_around must still
+        // refuse it because the curved surface turns back.
+        let arc_cyl = |sweep_deg: f64| -> Body {
+            extrude(
+                &[Curve::Arc {
+                    center: [0.0, 0.0, 0.0],
+                    axis: [0.0, 0.0, 1.0],
+                    reference: [1.0, 0.0, 0.0],
+                    radius: 10.0,
+                    start: 0.0,
+                    end: sweep_deg * std::f64::consts::PI / 180.0,
+                }],
+                [0.0, 0.0, 1.0],
+                20.0,
+                0.0,
+                DraftCorner::Curvature,
+                false,
+            )
+            .unwrap()
+        };
+        let short_cyl = arc_cyl(10.0);
+        let long_cyl = arc_cyl(270.0);
+        let (_, cyl_order) = long_cyl.to_record().unwrap();
+        let cyl_inside = short_cyl
+            .face_internal_points(&short_cyl.to_record().unwrap().1)
+            .unwrap();
+        let cyl_target = union_all(vec![
+            make_box([-15.0, -3.42, -5.0], [10.0, 5.16, 15.0]).unwrap(),
+            make_box([-4.0, -15.0, -5.0], [2.0, 10.0, 30.0]).unwrap(),
+            make_box([-15.0, -15.0, -5.0], [13.0, 20.0, 4.0]).unwrap(),
+        ])
+        .unwrap();
+        let err = stop_extension(
+            &long_cyl,
+            &cyl_order,
+            &BTreeSet::new(),
+            &short_cyl,
+            &cyl_inside,
+            &cyl_target,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, Error::Unsupported(m) if m.contains("runs on past the side")),
+            "200-deg cylinder past half-height block must be refused, got {err:?}"
+        );
+    }
+
     /// SolidCraft #41759: a hooked sheet `(16, 3) -> (16, 20) -> (-10, 20) -> (-10, 0) -> (0, 0)`,
     /// 20 high, extended from `(0, 0)` in +X past a half-height block at `x = 7..9` to a full-height
     /// wall at `x = 20`: the hook's unrelated far end at `(16, 3)` is closer in 3D to `x = 9` than
@@ -2218,6 +2474,93 @@ mod tests {
             matches!(&err, Error::Unsupported(m) if m.contains("runs on past the side")),
             "stop_at_bodies: expected runs-on-past refusal across fin slit, got {err:?}"
         );
+    }
+
+    /// SolidCraft #44888: the flat sheet x = 0..10, y = -6..6, its end rounded through x = 10.3, 11
+    /// or 14 or inward through 9.95, extended past a wall at x = 40 with a rib in front of it. It
+    /// stops as the sheet with a straight end does: on the wall beside the rib, 12 * 40 less the
+    /// rib's width times its length to the wall, wherever the rib is across the sheet. A post, a rib
+    /// with a wider head and a rib that slants 4 in 24 leave sheet behind them and are refused.
+    #[test]
+    fn an_extension_from_a_rounded_end_runs_beside_a_rib_to_the_wall() {
+        use solidcore_record::brep;
+
+        all_fixes();
+        let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+        let side = |start: [f64; 3], end: [f64; 3]| brep::Curve::Line { start, end };
+        let start = side([0.0, -6.0, 0.0], [0.0, 6.0, 0.0]);
+        let wall = || make_box([40.0, -90.0, -5.0], [5.0, 180.0, 10.0]).unwrap();
+        let rib = |x: f64, y0: f64, y1: f64, to: f64| {
+            make_box([x, y0, -5.0], [to - x, y1 - y0, 10.0]).unwrap()
+        };
+        let slant = || {
+            let at = [[18.0, -1.0], [42.0, 3.0], [42.0, 5.0], [18.0, 1.0]];
+            let sides: Vec<Curve> = at
+                .iter()
+                .zip(at.iter().cycle().skip(1))
+                .map(|(a, b)| line([a[0], a[1], -5.0], [b[0], b[1], -5.0]))
+                .collect();
+            let up = [0.0, 0.0, 1.0];
+            extrude(&sides, up, 10.0, 0.0, DraftCorner::Curvature, true).unwrap()
+        };
+        let long = {
+            let end = side([50.0, -6.0, 0.0], [50.0, 6.0, 0.0]);
+            let sheet = crate::surface::ruled(&start, &end, false).unwrap();
+            Body::from_record(&sheet, true).unwrap().0
+        };
+        let (_, order) = long.to_record().unwrap();
+        let inside = [[5.0, 0.0, 0.0]];
+        for middle in [10.0, 10.3, 11.0, 14.0, 9.95] {
+            // The arc through (10, -6), (middle, 0) and (10, 6) as a rational quadratic: its
+            // middle weight is the cosine of half its angle, and 1, a straight line, at 10.
+            let bulge: f64 = middle - 10.0;
+            let weight = (36.0 - bulge * bulge) / (36.0 + bulge * bulge);
+            let corner = (middle * (1.0 + weight) - 10.0) / weight;
+            let end = brep::Curve::RationalSpline {
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                homogeneous: vec![
+                    [10.0, -6.0, 0.0, 1.0],
+                    [corner * weight, 0.0, 0.0, weight],
+                    [10.0, 6.0, 0.0, 1.0],
+                ],
+            };
+            let short = crate::surface::ruled(&start, &end, false).unwrap();
+            let short = Body::from_record(&short, true).unwrap().0;
+            let stop = |body: &Body| {
+                stop_extension(&long, &order, &BTreeSet::new(), &short, &inside, body)
+            };
+            for (x, y0, y1) in [
+                (18.0, -1.0, 1.0),
+                (30.0, -1.25, 1.25),
+                (18.0, 3.0, 5.5),
+                (18.0, -5.5, -3.0),
+                (18.0, -0.05, 0.05),
+            ] {
+                let body = union_all(vec![rib(x, y0, y1, 42.0), wall()]).unwrap();
+                let at = format!("end through {middle}, rib {y0}..{y1} from {x}");
+                let stopped = stop(&body)
+                    .unwrap_or_else(|e| panic!("{at}: {e}"))
+                    .unwrap_or_else(|| panic!("{at}: missed"));
+                let (kept, _) = Body::from_record(&stopped.record, false).unwrap();
+                let area = kept.mass_properties(1e-6).unwrap().area;
+                let want = 12.0 * 40.0 - (y1 - y0) * (40.0 - x);
+                assert!((area - want).abs() < 1e-4, "{at}: {area} vs {want}");
+            }
+            let post = vec![rib(18.0, -1.0, 1.0, 25.0), wall()];
+            let head = vec![
+                rib(20.0, -1.0, 1.0, 42.0),
+                rib(18.0, -3.0, 3.0, 21.0),
+                wall(),
+            ];
+            let slanted = vec![slant(), wall()];
+            for (what, parts) in [("post", post), ("head", head), ("slant", slanted)] {
+                let got = stop(&union_all(parts).unwrap());
+                assert!(
+                    matches!(&got, Err(Error::Unsupported(m)) if m.contains("runs on past the side")),
+                    "end through {middle}, {what}: {got:?}"
+                );
+            }
+        }
     }
 
     /// Hostile input is refused, not a crash.
