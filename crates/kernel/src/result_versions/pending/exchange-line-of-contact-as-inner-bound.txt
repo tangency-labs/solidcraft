@@ -1,0 +1,1 @@
+exchange: a STEP face that another part of the solid touches along a line keeps its place when the file writes that line as an inner bound of it, where the face was left out and the solid came in open (#46925)

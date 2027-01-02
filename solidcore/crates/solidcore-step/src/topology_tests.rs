@@ -796,15 +796,20 @@ struct Cyl {
 }
 
 fn cylinder(w: &mut W, c: [f64; 2], r: f64, z: [f64; 2]) -> Cyl {
-    let p = |h: f64| [c[0] + r, c[1], h];
+    cylinder_from(w, c, r, z, 1.0)
+}
+
+/// [`cylinder`] with its seam, where its angle 0 is, towards +x (`x` 1) or -x (`x` -1).
+fn cylinder_from(w: &mut W, c: [f64; 2], r: f64, z: [f64; 2], x: f64) -> Cyl {
+    let p = |h: f64| [c[0] + x * r, c[1], h];
     let (v0, v1) = (w.vertex(p(z[0])), w.vertex(p(z[1])));
     let circle = |w: &mut W, v: u64, h: f64| {
-        let k = w.circle([c[0], c[1], h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r);
+        let k = w.circle([c[0], c[1], h], [0.0, 0.0, 1.0], [x, 0.0, 0.0], r);
         w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"))
     };
     let circles = [circle(w, v0, z[0]), circle(w, v1, z[1])];
     let seam = w.line_edge((v0, p(z[0])), (v1, p(z[1])), true, 1.0);
-    let a = w.axis([c[0], c[1], 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let a = w.axis([c[0], c[1], 0.0], [0.0, 0.0, 1.0], [x, 0.0, 0.0]);
     let surface = w.add(format!("CYLINDRICAL_SURFACE('',#{a},{})", real(r)));
     Cyl { circles, seam, surface }
 }
@@ -18183,6 +18188,56 @@ fn a_branched_slit_in_a_face_takes_nothing_from_it() {
         let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{label}: {report}");
         assert!((volume - 4000.0).abs() < 1e-6, "{label}: {volume}");
+    }
+}
+
+/// The flat ends of `c`, a cylinder about `at` from `z[0]` to `z[1]`, facing away from it
+/// (`outward`) or into it.
+fn ends(w: &mut W, c: &Cyl, at: [f64; 2], z: [f64; 2], outward: bool) -> [u64; 2] {
+    [0, 1].map(|i| {
+        let up = i == 1;
+        let rim = w.oe(c.circles[i], up == outward);
+        let bound = w.bound(&[rim], true, true);
+        let plane = w.plane([at[0], at[1], z[i]], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        w.face(&[bound], plane, up == outward)
+    })
+}
+
+/// #46925: a small round part (a rod beside the large one, or a round cavity inside it) touches the
+/// wall of a rod along a line. The file writes the line as an inner bound of the wall, out and back
+/// on the edge that is the small part's own seam, so the edge has four uses in the solid. The bound
+/// encloses nothing: the solid is the one read from the file without it, with every face, and its
+/// volume is that of the two cylinders, added or taken away.
+#[test]
+fn a_line_of_contact_written_as_an_inner_bound_keeps_the_face() {
+    // The rod's radius and height, then the small part's radius, its two heights and if it is a rod.
+    for (r, h, small, z, rod) in
+        [(20.0, 60.0, 5.0, [25.0, 35.0], true), (18.0, 50.0, 6.0, [18.0, 32.0], true), (20.0, 60.0, 5.0, [25.0, 35.0], false)]
+    {
+        let case = format!("radius {r} and {small}, {}", if rod { "a rod" } else { "a cavity" });
+        let [with, without] = [true, false].map(|written| {
+            let mut w = W::default();
+            let wall = cylinder(&mut w, [0.0; 2], r, [0.0, h]);
+            // The line of contact is the small part's seam, opposite the wall's own.
+            let (at, x) = if rod { ([-r - small, 0.0], 1.0) } else { ([small - r, 0.0], -1.0) };
+            let part = cylinder_from(&mut w, at, small, z, x);
+            let ring = [(wall.circles[0], true), (wall.seam, true), (wall.circles[1], false), (wall.seam, false)].map(|(e, o)| w.oe(e, o));
+            let mut bounds = vec![w.bound(&ring, true, true)];
+            if written {
+                let slit = [w.oe(part.seam, true), w.oe(part.seam, false)];
+                bounds.push(w.bound(&slit, false, true));
+            }
+            let mut faces = vec![w.face(&bounds, wall.surface, true), side(&mut w, &part, rod)];
+            faces.extend(ends(&mut w, &wall, [0.0; 2], [0.0, h], true));
+            faces.extend(ends(&mut w, &part, at, z, rod));
+            read_shell(w, &faces)
+        });
+        let of_part = PI * small * small * (z[1] - z[0]);
+        let volume = PI * r * r * h + if rod { of_part } else { -of_part };
+        for (written, (_, count, measured)) in [("with", &with), ("without", &without)] {
+            assert_eq!(*count, 6, "{case}, {written} the bound");
+            assert!((measured - volume).abs() < 1e-9 * volume, "{case}, {written} the bound: {measured}, not {volume}");
+        }
     }
 }
 

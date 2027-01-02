@@ -1815,12 +1815,15 @@ impl Assembly<'_> {
     }
 
     /// Leave out of each face its bounds that are slits when the face has a bound that is not one,
-    /// and no other face uses the slit's edges. A slit is a loop out along edges and straight
-    /// back, or out and back along edges that branch like a tree (#37222), of no (u, v) area: it
-    /// lies inside the face and takes nothing from it, but the portable B-rep refuses a loop of no
-    /// area, and with it the face and the solid. A branched one stays on a surface closed at both
-    /// poles, where a part of it can be the surface's seam ([`Assembly::mark_seam_outer`]).
-    /// Returns how many bounds were left out.
+    /// and the slit's edges have an even number of uses in the solid, so that what else uses them
+    /// still closes on itself: nothing, or the part of the solid that touches the face along the
+    /// slit (a rod lying against a wall, its seam or two of its faces meeting there, #46925). An
+    /// edge with an odd number of uses would be left open. A slit is a loop out along edges and
+    /// straight back, or out and back along edges that branch like a tree (#37222), of no (u, v)
+    /// area: it lies inside the face and takes nothing from it, but the portable B-rep refuses a
+    /// loop of no area, and with it the face and the solid. A branched one stays on a surface
+    /// closed at both poles, where a part of it can be the surface's seam
+    /// ([`Assembly::mark_seam_outer`]). Returns how many bounds were left out.
     pub(crate) fn drop_inner_slits(&mut self) -> R<usize> {
         let mut uses: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
         for face in &self.faces {
@@ -1837,7 +1840,7 @@ impl Assembly<'_> {
             let mut of_face = Vec::new();
             for (i, l) in face.loops.iter().enumerate() {
                 of_face.push(match l {
-                    Bound::Edges(es) if face.outer != Some(i) && es.iter().all(|(e, _)| uses.get(e).copied() == Some(2)) => {
+                    Bound::Edges(es) if face.outer != Some(i) && es.iter().all(|(e, _)| uses.get(e).is_some_and(|n| n.is_multiple_of(2))) => {
                         slit_path(es).is_some() || (self.walks_a_tree(es)? && !closed_at_both_poles(&face.surface)?)
                     }
                     _ => false,
