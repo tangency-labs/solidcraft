@@ -1390,6 +1390,74 @@ pub fn settling_splits_held<T>(
     first
 }
 
+/// `attempt`, an operation on bodies read with a cylinder written on a face where the cylinder
+/// found in the face's NURBS form differs from it by rounding (tangency-labs/solidcraft#38997):
+/// far from the origin, some operations build only on the written cylinder (#29904) and others
+/// only on the found one, which every face was read on before. Where a body was read so in the
+/// operation ([`note_written_cylinder`]) or had been before (`kept_written`, for the bodies whose
+/// form was kept), and the first answer does not stand (`stands`), the operation runs once more
+/// with every such face read on the found cylinder ([`cylinders_as_found`]), and the second
+/// answer, `stands` asked of it in that reading too, is returned only where it stands; else the
+/// first, with its failure's words and code for [`take_failure_detail`] and
+/// [`take_failure_code`]. The tries that only a first try is given do not start again in the
+/// second ([`trying_again`]).
+///
+/// `stands` can cost a full check, so it is asked only of an operation with such a body.
+/// `stands` is to be `true` for stopped work, which is then passed on and not tried again.
+pub fn settling_cylinders<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+    kept_written: impl FnOnce() -> bool,
+) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CYLINDERS_AS_FOUND.with(|c| c.set(self.0));
+        }
+    }
+    let noted = READ_WRITTEN.with(|c| c.replace(false));
+    let first = attempt();
+    let read_written = READ_WRITTEN.with(|c| c.replace(noted || c.get()));
+    if cylinders_as_found() || !(read_written || kept_written()) || stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let (second, second_stands) = {
+        let _restore = Restore(CYLINDERS_AS_FOUND.with(|c| c.replace(true)));
+        let second = trying_again(&mut attempt);
+        let second_stands = stands(&second);
+        (second, second_stands)
+    };
+    if second_stands {
+        return second;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
+/// Says that a body was read on this thread with a face on its written cylinder where the one found
+/// in the face's NURBS form differs, for the operation it was read for ([`settling_cylinders`]).
+pub fn note_written_cylinder() {
+    READ_WRITTEN.with(|c| c.set(true));
+}
+
+/// What `attempt` gives, and whether a body was read on a written cylinder in it
+/// ([`note_written_cylinder`]): for a first try made before [`settling_cylinders`], which is to be
+/// told of it.
+pub fn noting_written_cylinders<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
+    let noted = READ_WRITTEN.with(|c| c.replace(false));
+    let made = attempt();
+    let written = READ_WRITTEN.with(|c| c.replace(noted || c.get()));
+    (made, written)
+}
+
+/// Whether this thread reads a face written as a cylinder on the cylinder found in its NURBS
+/// form, as every face was read before #29904 ([`settling_cylinders`]).
+pub fn cylinders_as_found() -> bool {
+    CYLINDERS_AS_FOUND.with(Cell::get)
+}
+
 /// The names of the fixes the kernel runs with now.
 #[must_use]
 pub fn fixes() -> Vec<&'static str> {
@@ -1826,6 +1894,10 @@ thread_local! {
     static COMBINING: Cell<bool> = const { Cell::new(false) };
     /// How this thread's booleans read spheres ([`settling_latitudes`]).
     static BALLS: Cell<BallReading> = const { Cell::new(BallReading::USUAL) };
+    /// Whether this thread reads written cylinders as found ([`settling_cylinders`]).
+    static CYLINDERS_AS_FOUND: Cell<bool> = const { Cell::new(false) };
+    /// Whether this thread read a body on a written cylinder ([`note_written_cylinder`]).
+    static READ_WRITTEN: Cell<bool> = const { Cell::new(false) };
     /// When this thread's shells close their narrow gaps, and whether one was refused with them
     /// left open ([`settling_narrow_gaps`]).
     static GAPS: Cell<(GapClosing, bool)> = const { Cell::new((GapClosing::AfterRefusal, false)) };
