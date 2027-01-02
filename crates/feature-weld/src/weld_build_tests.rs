@@ -24604,6 +24604,63 @@ fn tacks_lie_along_a_spline_foot_freecurve() {
     assert!((middles[2] - middles[0]).abs() > 30.0, "{middles:?}");
 }
 
+/// A formed panel, 120 long (x) and 80 wide (y), 8 thick under a free-form top: the cubic that rises to `rise` and falls
+/// as far along x in its sections at y = -40, 0 and 40, each its own `rise`.
+fn formed_panel(rises: [f64; 3]) -> Body {
+    use solidcraft_kernel::api::{Loop2, Plane, Seg2, Vec2, Vec3};
+    let section = |y: f64, rise: f64| {
+        let v = Vec2::new;
+        let top = [v(60.0, 0.0), v(20.0, -rise), v(-20.0, rise), v(-60.0, 0.0)];
+        let segs = vec![
+            Seg2::Line { a: v(-60.0, 0.0), b: v(-60.0, -8.0) },
+            Seg2::Line { a: v(-60.0, -8.0), b: v(60.0, -8.0) },
+            Seg2::Line { a: v(60.0, -8.0), b: v(60.0, 0.0) },
+            Seg2::Cubic { p0: top[0], p1: top[1], p2: top[2], p3: top[3] },
+        ];
+        let plane = Plane { origin: Vec3::new(0.0, y, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+        (plane, Loop2 { segs })
+    };
+    let [front, middle, back] = rises;
+    solidcraft_kernel::loft(&[section(-40.0, front), section(0.0, middle), section(40.0, back)]).unwrap()
+}
+
+/// W28: a fillet a3 along the foot of a 4 thick rib on a formed panel that bends both ways (a free-form wall), the rib short
+/// of the panel's ends and right up to them, builds with a flat, a convex and a concave face, one valid bead each. The flat one is its
+/// triangle, a^2 = 9 mm2 at the right angle, along the joint, to 1 %: the panel leans a few degrees across the rib. The convex
+/// one is built convex, not flat, and holds more; the concave one more too, as its legs grow to keep the throat.
+#[test]
+fn a_fillet_on_a_free_form_panel_builds_flat_convex_and_concave() {
+    use cad_geom::vec_geom::Vec3Geom as _;
+    let panel = formed_panel([8.0, 4.0, -6.0]);
+    for half in [40.0, 60.0] {
+        let stock = block([-half, -2.0, -4.0], [half, 2.0, 40.0]);
+        let rib = solidcraft_kernel::boolean(&stock, &panel, BoolOp::Cut).unwrap().unwrap();
+        // the joint on the rib's side y = 2: its one long edge at the panel's height
+        let edges = rib.edge_faces_and_points();
+        let along = |q: &[solidcraft_kernel::api::Vec3]| {
+            let reach = q.iter().map(|q| q.x.abs()).fold(0.0, f64::max);
+            q.iter().all(|q| (q.y - 2.0).abs() < 1e-3 && q.z.abs() < 6.0) && reach > half - 1.0 && q.len() > 2
+        };
+        let foot = (0..edges.len()).find(|&i| along(&edges[i].1)).expect("the rib's foot edge");
+        let points = &edges[foot].1;
+        let length: f64 = points.windows(2).map(|w| w[0].dist(w[1])).sum();
+        let volume = |face: &str| {
+            let q = points[1];
+            let pick = edge_pick("rib", foot, [q.x, q.y, q.z]);
+            let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![pick])], |s| s.face = face.into());
+            let got = build_weld(&s, &[("rib", &rib), ("panel", &panel)]).unwrap_or_else(|e| panic!("{half} {face}: {e}"));
+            let flat = crate::weld_fillet::FilletNotice::ConvexBuiltFlat;
+            assert!(!got.notices.contains(&WeldNotice::Fillet(flat)), "{half} {face}: built flat");
+            let [bead] = &got.bodies[..] else { panic!("{half} {face}: {} bodies", got.bodies.len()) };
+            assert!(solidcraft_kernel::validity(bead).record.is_ok(), "{half} {face}");
+            bead.volume_at(1e-6).unwrap()
+        };
+        let (flat, convex, concave) = (volume("flat"), volume("convex"), volume("concave"));
+        assert!((flat - 9.0 * length).abs() <= 0.09 * length, "{half}: {flat} along {length}");
+        assert!(convex > 1.1 * flat && concave > 1.1 * flat, "{half}: {flat}, {convex}, {concave}");
+    }
+}
+
 /// F6 (19 Dec, the app: "the blend could not be certified … (318 spans halved, 322 stations)"
 /// after a long freeze): a fillet a3 along TA20's free-curve (one cubic) web foot builds one bead,
 /// at the origin and laid out at (650, -550) (T348 was refused only away from the origin), each with
