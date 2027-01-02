@@ -79,7 +79,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
-use crate::kernel::Kernel;
+use crate::kernel::{Counted, Kernel};
 use crate::math::det;
 use crate::math::EFF_ZERO_RAD;
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -6024,6 +6024,8 @@ impl FootBlend {
         // a zone's stations nearer its tip than the proof reaches are searched (sampled, not
         // proved)
         let forms = self.proof_forms(k)?;
+        // what the series of every span read, made once
+        let read = self.series_forms(&forms)?;
         let [proved_lo, proved_hi] = law.proved([a, b]);
         let mut breaks = vec![a];
         breaks.extend(
@@ -6093,8 +6095,8 @@ impl FootBlend {
             // else the net through the rows, sampled
             let certified = match ramp {
                 Some(_) => Chord::NotEnclosed,
-                None if is_chord(face) => self.chord_net(k, legs, &solved, tol)?,
-                None => self.arc_net(k, legs, &solved, face, tol)?,
+                None if is_chord(face) => self.chord_net(k, legs, &solved, tol, &read)?,
+                None => self.arc_net(k, legs, &solved, face, tol, &read)?,
             };
             let (net, feet, bound) = match certified {
                 Chord::Net(net, feet, bound) => (net, feet, Some(bound)),
@@ -6122,6 +6124,11 @@ impl FootBlend {
                 let &[lo, hi] = pair else { continue };
                 let u = 0.5 * (lo + hi);
                 let t = station_of(u);
+                // a certified net is proved between its stations: its root alone is asked
+                if bound.is_some() {
+                    worst = worst.max(root.evaluate_point(t)?.distance(self.root_at(k, t)?.0));
+                    continue;
+                }
                 let (z, h) = scaled(t);
                 let proved = (t >= proved_lo && t <= proved_hi).then_some((&forms, &proof.sides));
                 let made = self.section_rows(k, t, z, h, solved.get(j), proved)?;
@@ -6138,19 +6145,17 @@ impl FootBlend {
                     continue;
                 };
                 let middle = section_middle(&row.0, h);
-                if bound.is_none() {
-                    let mut wants = vec![(0.0, first), (0.5, middle), (1.0, last)];
-                    // and each half's apex, where its bulge stands
-                    if let BeadFace::Halves(_) = h {
-                        let section = section_curve(&row.0, &row.1, h)?;
-                        for v in [0.25, 0.75] {
-                            wants.push((v, section.evaluate_point(v)?));
-                        }
+                let mut wants = vec![(0.0, first), (0.5, middle), (1.0, last)];
+                // and each half's apex, where its bulge stands
+                if let BeadFace::Halves(_) = h {
+                    let section = section_curve(&row.0, &row.1, h)?;
+                    for v in [0.25, 0.75] {
+                        wants.push((v, section.evaluate_point(v)?));
                     }
-                    for (v, want) in wants {
-                        let got = net.evaluate_point(Point2::new(u, v))?;
-                        worst = worst.max(got.distance(want));
-                    }
+                }
+                for (v, want) in wants {
+                    let got = net.evaluate_point(Point2::new(u, v))?;
+                    worst = worst.max(got.distance(want));
                 }
                 worst = worst.max(root.evaluate_point(t)?.distance(s.root));
             }
@@ -6546,6 +6551,7 @@ impl FootBlend {
         near: Option<&FootStation>,
         proved: Option<ProvedFeet<'_>>,
     ) -> Result<std::result::Result<(SectionRow, FootStation), Miss>> {
+        crate::profile::profile_scope!(k, "weld::foot::section_rows");
         use crate::surface::procedural_blend::bead::{half_rows, BeadArc};
         let made = match proved {
             Some(proved) => self.proved_station(k, t, legs, proved, near)?,
@@ -9118,6 +9124,173 @@ mod tests {
         (blend, [lo, hi])
     }
 
+    /// A wall standing on the plane z = 0 along the plane cubic with the control points `path`, as a
+    /// foot blend on the side the cubic bends to, its supports and sides, and the leader's interval:
+    /// short of the wall's own ends, past which a foot's box is not enclosed on its net.
+    #[allow(clippy::type_complexity)]
+    fn wall_along(
+        k: &crate::kernel::Kernel,
+        path: [[f64; 2]; 4],
+    ) -> (
+        super::FootBlend,
+        ([crate::surface::surface::Surface; 2], [f64; 2]),
+        [f64; 2],
+    ) {
+        use super::{normal_at, FootBlend};
+        use crate::geom::extent1d::Extent1d;
+        use crate::geom::vector3d::{Point3, Vec3};
+        use crate::nurbs::b_spline_curve::{
+            BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+        };
+        use crate::nurbs::b_spline_surface::p1::{
+            BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+        };
+        use crate::surface::plane::Plane;
+        use crate::surface::surface::Surface;
+        let at = |z: f64| path.map(|[x, y]| Point3::new(x, y, z));
+        let leader = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 3,
+            control_points: &at(0.0),
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[4, 4],
+            knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        let points: Vec<Point3> = at(0.0)
+            .into_iter()
+            .zip(at(20.0))
+            .flat_map(|(p, q)| [p, q])
+            .collect();
+        let wall = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 3,
+            v_degree: 1,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[4, 4],
+            v_multiplicities: &[2, 2],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            uv_domain: None,
+        })
+        .unwrap();
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let supports = [
+            Surface::from(Plane::from_normal(Point3::ZERO, up)),
+            Surface::from(wall),
+        ];
+        // the joint starts along x and bends towards y
+        let tangent = Vec3::new(1.0, 0.0, 0.0);
+        let sides = [(0, Vec3::new(0.0, 1.0, 0.0)), (1, up)].map(|(i, into)| {
+            let n = normal_at(k, &supports[i], Point2::new(0.0, 0.0))
+                .unwrap()
+                .unwrap();
+            if n.cross(tangent).dot(into) < 0.0 {
+                -1.0
+            } else {
+                1.0
+            }
+        });
+        let own = supports.clone().map(Some);
+        let joint = [0.02, 0.98];
+        let interval = Extent1d::from_min_max(joint[0], joint[1]);
+        let blend = FootBlend::from_parts(leader, interval, own, sides).unwrap();
+        (blend, (supports, sides), joint)
+    }
+
+    /// W29 (#24180): the net of a joint about 350 mm long, evenly bent or with one tight part
+    /// (radius about 60), is certified over all of it, a flat face and a convex one, and is the same
+    /// to the last bit whether its proofs run on one thread or beside each other; the stations and
+    /// both times are printed. Another definition's net is refused, its own is not.
+    #[test]
+    fn a_long_joint_s_net_is_certified_all_along() {
+        use super::{BeadEnd, BeadFace, FootBlendDefinition, FootBlendParts, WELD_FIT_TOLERANCE};
+        use crate::surface::surface::Surface;
+        use crate::{Kernel, KernelOptions};
+        let k = Kernel::new(&KernelOptions::default());
+        let (tol, legs) = (WELD_FIT_TOLERANCE, [3.0; 2]);
+        let joints = [
+            (
+                "even bend",
+                [[0.0, 0.0], [110.0, 0.0], [200.0, 90.0], [200.0, 200.0]],
+            ),
+            (
+                "one tight part",
+                [[0.0, 0.0], [190.0, 0.0], [200.0, 10.0], [200.0, 200.0]],
+            ),
+        ];
+        for (what, path) in joints {
+            let (blend, (supports, sides), [a, b]) = wall_along(&k, path);
+            for face in [BeadFace::Arc(0.0), BeadFace::Arc(0.3)] {
+                let build = || blend.segment(&k, legs, face, tol, a, b, None).unwrap();
+                let alone = || crate::beside::among_workers(build);
+                let time = |build: &dyn Fn() -> super::Segment| {
+                    let once = |_| {
+                        let from = std::time::Instant::now();
+                        let _ = build();
+                        from.elapsed().as_secs_f64()
+                    };
+                    (0..3).map(once).fold(f64::INFINITY, f64::min)
+                };
+                let (one, best) = (time(&alone), time(&build));
+                let segment = build();
+                let (net, same) = (
+                    segment.face.canonical().unwrap(),
+                    alone().face.canonical().unwrap(),
+                );
+                assert!(
+                    net.control_points == same.control_points
+                        && net.weights == same.weights
+                        && net.u_knots == same.u_knots,
+                    "{what} {face:?}: the net depends on the threads"
+                );
+                let bound = segment.bound.unwrap();
+                println!(
+                    "W29 {what}, {face:?}: {} stations, {:.1} ms on one thread, {:.1} ms on all, within {bound:.1e}",
+                    net.u_knots.len(),
+                    1e3 * one,
+                    1e3 * best
+                );
+                assert!(bound <= tol, "{what}: {bound}");
+                // (with the feature on: where the time goes, by scope, over the four builds)
+                #[cfg(feature = "profile")]
+                {
+                    let mut lines = Vec::new();
+                    k.take_profile().write_jsonl(&mut lines).unwrap();
+                    for line in String::from_utf8(lines).unwrap().lines() {
+                        if line.contains("\"summary\"") {
+                            println!("W29 scope {what}, {face:?}: {line}");
+                        }
+                    }
+                }
+                let net = Surface::from(segment.face);
+                let definition = |legs: [f64; 2]| {
+                    FootBlendDefinition::from_parts(FootBlendParts {
+                        supports: supports.clone(),
+                        sides,
+                        leader: blend.leader().clone(),
+                        interval: [a, b],
+                        legs,
+                        face,
+                        spans: vec![[a, b]],
+                        ends: [BeadEnd::Square; 2],
+                        ramp: None,
+                        half: None,
+                        tol,
+                        motions: Vec::new(),
+                    })
+                };
+                assert_eq!(definition(legs).recertify(&k, &net).unwrap(), tol, "{what}");
+                assert!(definition([3.1; 2]).recertify(&k, &net).is_err());
+            }
+        }
+    }
+
     /// A web standing on a round of radius 2 mm, square to it at the middle of its section: how far
     /// the round's section turns round the foot is read on its net only where the net lies within
     /// the bead's fit tolerance of the round (0.01 mm). Stated within 1 micrometre or just at the
@@ -10939,6 +11112,19 @@ enum SideMiss {
 /// leader; and the stations the side started from.
 type SideWork = (Vec<(FootStation, FootStation, usize)>, usize);
 
+/// The pieces of a side's proof worked out on other threads before their turn, in order
+/// ([`FootBlend::chains_ahead`]): the work each one's feet counted, its path where its chain is
+/// proved with the work that counted, and the guess its feet leave for the next piece.
+type ChainsAhead = std::collections::VecDeque<(
+    Counted,
+    (Result<Option<PiecePath>>, Counted),
+    Option<Point2>,
+)>;
+
+/// The fewest pieces or spans worth working out beside each other: below, handing them over costs
+/// about what it saves (a chain takes about a millisecond, a piece's series a fifth of one).
+const AHEAD_FROM: usize = 8;
+
 impl FootBlend {
     /// Proves the feet at the legs `legs` over the segment `segment` of the leader (a piece
     /// the bead is built in, [`FootBlend::segments_of`]): each side on its own
@@ -11300,6 +11486,7 @@ impl FootBlend {
         let leader = NurbsCurve::of(&self.leader)?;
         // the last foot on the form: the next piece's start, to place it near
         let mut guess: Option<Point2> = None;
+        let (mut ahead, mut beside) = (ChainsAhead::default(), true);
         while let Some((a, b, depth)) = work.pop() {
             k.check_cancelled(OP)?;
             let (Some(&fa), Some(&fb)) = (a.feet.get(i), b.feet.get(i)) else {
@@ -11307,6 +11494,13 @@ impl FootBlend {
                     "a station lacked the foot of a support it is proved on, though every station is built with both",
                 ));
             };
+            if beside && ahead.is_empty() {
+                let piece = (a, b, depth);
+                match self.chains_ahead(k, &support, &leader, i, law, &piece, &work, guess)? {
+                    Some(made) => ahead = made,
+                    None => beside = false,
+                }
+            }
             // (a piece after a halving starts where its guess does not: place it afresh)
             if depth > 0 {
                 guess = None;
@@ -11318,7 +11512,14 @@ impl FootBlend {
                 ));
             };
             let z = Ivl::new(za.min(zb), za.max(zb));
-            let proved =
+            // (worked out ahead: taken with the work it counted and the guess it left)
+            let proved = if let Some((feet, chain, left)) = ahead.pop_front() {
+                guess = left;
+                let (chained, counted) = chain;
+                k.work_counters.add_counted(&feet);
+                k.work_counters.add_counted(&counted);
+                chained?
+            } else {
                 match Self::prove_piece(k, &support, &leader, a.t, b.t, z, fa, fb, &mut guess)? {
                     // the chain where the leg holds over the piece; in a shaped end's zone,
                     // where it changes, the feet alone are proved
@@ -11327,7 +11528,8 @@ impl FootBlend {
                         .map(|_| path),
                     Some((.., path)) => Some(path),
                     None => None,
-                };
+                }
+            };
             if let Some(path) = proved {
                 proof.pieces.push(SidePiece {
                     from: a.t.min(b.t),
@@ -11336,6 +11538,8 @@ impl FootBlend {
                 });
                 continue;
             }
+            // what was worked out past it was placed from a guess it no longer leaves
+            ahead.clear();
             // a long piece not proved: its stretch cut as it would have been, each piece
             // proved and halved as before
             if depth == LONG_PIECE {
@@ -11369,6 +11573,84 @@ impl FootBlend {
             work.push((a, mid, depth + 1));
         }
         Ok(Ok(proof))
+    }
+
+    /// The chains ([`FootBlend::prove_chain`]) of the piece `first` and of those next in the work
+    /// list `work` (the last first), worked out on the kept workers
+    /// ([`crate::beside::work_beside`]), up to a round of them. Their feet are proved here one after
+    /// another, each placed as in its own turn (from the guess the one before leaves, or afresh); a
+    /// piece whose feet are not proved, a halved one and one in a shaped end's zone end the round.
+    /// So each answer is the one its turn would give, and the work it counted is added only when it
+    /// is taken. Empty where too few pieces follow here; `None` where nothing is worked out beside
+    /// in this call (no workers, or another call holds them), not to be asked again.
+    ///
+    /// # Errors
+    ///
+    /// A cancelled proof; any other is left to the piece's own turn.
+    #[allow(clippy::too_many_arguments)]
+    fn chains_ahead(
+        &self,
+        k: &Kernel,
+        support: &ProofSupport,
+        leader: &crate::blend::fillet_section::certificate::NurbsCurve,
+        i: usize,
+        law: LegLaw,
+        first: &CutPiece,
+        work: &[CutPiece],
+        mut guess: Option<Point2>,
+    ) -> Result<Option<ChainsAhead>> {
+        let fresh = |piece: &&CutPiece| piece.2 == 0 || piece.2 == LONG_PIECE;
+        let round = || {
+            std::iter::once(first)
+                .chain(work.iter().rev())
+                .take(crate::beside::one_round())
+                .take_while(fresh)
+        };
+        let Some(z) = law.leg(i, first.0.t).filter(|_| law.ramp.is_none()) else {
+            return Ok(None);
+        };
+        if crate::beside::declines(k) {
+            return Ok(None);
+        }
+        if round().count() < AHEAD_FROM {
+            return Ok(Some(ChainsAhead::default()));
+        }
+        // (on a kernel of its own, as a worker's: its counts are each piece's)
+        let own = k.metadata_view(&k.context);
+        let mut pieces = Vec::new();
+        for &(a, b, depth) in round() {
+            // (a long piece is placed afresh, as in its own turn)
+            if depth > 0 {
+                guess = None;
+            }
+            let (Some(&fa), Some(&fb)) = (a.feet.get(i), b.feet.get(i)) else {
+                break;
+            };
+            let leg = Ivl::from(z);
+            let made = Self::prove_piece(&own, support, leader, a.t, b.t, leg, fa, fb, &mut guess);
+            match made {
+                Ok(Some((.., path))) => {
+                    pieces.push((a, b, path, own.work_counters.take_counted(), guess));
+                }
+                Err(e) if e.is_cancelled() => return Err(e),
+                Ok(None) | Err(_) => break,
+            }
+        }
+        if pieces.len() < 2 {
+            return Ok(Some(ChainsAhead::default()));
+        }
+        let made = crate::beside::work_beside(k, pieces.len(), |wk, j| match pieces.get(j) {
+            Some((a, b, path, ..)) => self
+                .prove_chain(wk, support, leader, i, a, b, z, *path, None)
+                .map(|proved| proved.map(|_| *path)),
+            None => Ok(None),
+        });
+        Ok(made.map(|made| {
+            made.into_iter()
+                .zip(pieces)
+                .map(|(chain, (.., feet, left))| (feet, chain, left))
+                .collect()
+        }))
     }
 
     /// The leader's parameter of the end of the piece from `a` to `b` (side `i`'s stations)
@@ -11675,6 +11957,7 @@ impl FootBlend {
         fb: Point3,
         guess: &mut Option<Point2>,
     ) -> Result<Option<ProvedPiece>> {
+        crate::profile::profile_scope!(k, "weld::foot::prove_piece");
         use crate::blend::fillet_section::certificate::curve_derivs_over_about;
         use crate::blend::fillet_section::series::V3;
         // the feet on the form, the second placed near the first (one side of a seam)
@@ -12256,7 +12539,120 @@ pub const FEET_SERIES_ORDER: usize = 4;
 /// `k <= FEET_SERIES_ORDER`, each enclosed over a piece.
 pub type FootSeries = [crate::blend::fillet_section::series::V3<Ivl>; FEET_SERIES_ORDER + 1];
 
+/// What [`FootBlend::feet_series`] makes of one piece of its span.
+enum PieceSeries {
+    /// Both feet's series.
+    Made(Box<[FootSeries; 2]>),
+    /// A foot not proved, or its series not enclosed.
+    NotEnclosed,
+    /// A foot's box across a knot line of a support that is not analytic.
+    CrossesKnot,
+}
+
+/// The series one span of a net is certified from ([`FootBlend::span_series`]): over all of it,
+/// and over a sliver at its start and at its end; `None` where they are not enclosed.
+type SpanSeries = Option<[[FootSeries; 2]; 3]>;
+
+/// The series of the spans between stations, worked out a round of spans at a time beside each
+/// other ([`crate::beside::work_beside`]) and taken in order.
+#[derive(Default)]
+struct SpansAhead(std::collections::VecDeque<(Result<SpanSeries>, Counted)>);
+
+/// What [`FootBlend::feet_series`] reads of a joint whatever the span: the leader, and each
+/// support's form with whether it is analytic; `None` for a support with no form.
+struct SeriesForms<'a> {
+    leader: crate::blend::fillet_section::certificate::NurbsCurve,
+    supports: Option<[(&'a ProofSupport, bool); 2]>,
+}
+
 impl FootBlend {
+    /// The [`SeriesForms`] of the joint, from its supports' forms ([`FootBlend::proof_forms`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of the leader's form.
+    fn series_forms<'a>(&self, forms: &'a [Option<ProofSupport>; 2]) -> Result<SeriesForms<'a>> {
+        use crate::surface::surface::p2::SurfaceKind;
+        let [one, two] = &self.sides;
+        let analytic = |side: &FootSide| {
+            matches!(
+                side.surface.kind(),
+                SurfaceKind::Plane(_)
+                    | SurfaceKind::Cone(_)
+                    | SurfaceKind::Sphere(_)
+                    | SurfaceKind::Torus(_)
+            )
+        };
+        Ok(SeriesForms {
+            leader: crate::blend::fillet_section::certificate::NurbsCurve::of(&self.leader)?,
+            supports: match forms {
+                [Some(first), Some(second)] => {
+                    Some([(first, analytic(one)), (second, analytic(two))])
+                }
+                _ => None,
+            },
+        })
+    }
+
+    /// The [`SpanSeries`] from the station at `ta` to the one at `tb`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FootBlend::feet_series`].
+    fn span_series(
+        &self,
+        k: &Kernel,
+        legs: [f64; 2],
+        ta: f64,
+        tb: f64,
+        read: &SeriesForms<'_>,
+    ) -> Result<SpanSeries> {
+        let sliver = RATE_PIECE * (tb - ta);
+        let mut made = Vec::new();
+        for (lo, hi) in [(ta, tb), (ta, ta + sliver), (tb - sliver, tb)] {
+            match self.feet_series_of(k, legs, lo, hi, read)? {
+                Some(series) => made.push(series),
+                None => return Ok(None),
+            }
+        }
+        Ok(<[[FootSeries; 2]; 3]>::try_from(made).ok())
+    }
+
+    /// The [`SpanSeries`] from the `j`-th of the stations `solved` to the next, asked in order:
+    /// from `ahead`, which takes a round of the spans left when it has run out and there are enough
+    /// of them, else worked out here (a span's own pieces then beside each other).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FootBlend::feet_series`].
+    fn next_span(
+        &self,
+        k: &Kernel,
+        legs: [f64; 2],
+        solved: &[FootStation],
+        j: usize,
+        read: &SeriesForms<'_>,
+        ahead: &mut SpansAhead,
+    ) -> Result<SpanSeries> {
+        let of = |k: &Kernel, j: usize| match (solved.get(j), solved.get(j + 1)) {
+            (Some(a), Some(b)) => self.span_series(k, legs, a.t, b.t, read),
+            _ => Ok(None),
+        };
+        let left = solved.len().saturating_sub(j + 1);
+        if ahead.0.is_empty() && left >= AHEAD_FROM {
+            let round = left.min(crate::beside::one_round());
+            let made = crate::beside::work_beside(k, round, |wk, x| of(wk, j + x));
+            ahead.0.extend(made.unwrap_or_default());
+        }
+        match ahead.0.pop_front() {
+            Some((made, counted)) => {
+                k.work_counters.add_counted(&counted);
+                made
+            }
+            None => of(k, j),
+        }
+    }
+
     /// Each foot's Taylor coefficients in the leader's parameter `t` ([`FootSeries`]) for
     /// every `t` in `[ta, tb]`, with the legs `legs`: the span cut into pieces as
     /// [`FootBlend::prove_side`] cuts it (no longer than a share of the smaller leg, a piece
@@ -12281,9 +12677,25 @@ impl FootBlend {
         ta: f64,
         tb: f64,
     ) -> Result<Option<[FootSeries; 2]>> {
-        use crate::blend::fillet_section::certificate::NurbsCurve;
+        let forms = self.proof_forms(k)?;
+        self.feet_series_of(k, legs, ta, tb, &self.series_forms(&forms)?)
+    }
+
+    /// [`FootBlend::feet_series`] with the joint's forms read already.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FootBlend::feet_series`].
+    fn feet_series_of(
+        &self,
+        k: &Kernel,
+        legs: [f64; 2],
+        ta: f64,
+        tb: f64,
+        read: &SeriesForms<'_>,
+    ) -> Result<Option<[FootSeries; 2]>> {
+        crate::profile::profile_scope!(k, "weld::foot::feet_series");
         use crate::blend::fillet_section::series::v_hull;
-        use crate::surface::surface::p2::SurfaceKind;
         check_legs(legs)?;
         let (lo, hi) = (ta.min(tb), ta.max(tb));
         if hi - lo <= 0.0
@@ -12292,21 +12704,9 @@ impl FootBlend {
         {
             return Ok(None);
         }
-        let leader = NurbsCurve::of(&self.leader)?;
-        let mut supports = Vec::new();
-        for side in &self.sides {
-            let Some(support) = ProofSupport::of(k, &side.surface)? else {
-                return Ok(None);
-            };
-            let analytic = matches!(
-                side.surface.kind(),
-                SurfaceKind::Plane(_)
-                    | SurfaceKind::Cone(_)
-                    | SurfaceKind::Sphere(_)
-                    | SurfaceKind::Torus(_)
-            );
-            supports.push((support, analytic));
-        }
+        let (leader, Some(supports)) = (&read.leader, &read.supports) else {
+            return Ok(None);
+        };
         let Ok(first) = self.try_station(k, lo, legs, None)? else {
             return Ok(None);
         };
@@ -12327,10 +12727,11 @@ impl FootBlend {
                 None => return Ok(None),
             }
         };
-        let mut hull: [Option<FootSeries>; 2] = [None, None];
-        while let Some((a, b, depth)) = work.pop() {
+        // one piece's two series: none where one is not made, and whether its foot's box crosses a
+        // knot line of a support that is not analytic
+        let of_piece = |k: &Kernel, a: &FootStation, b: &FootStation| -> Result<PieceSeries> {
             let mut made: Vec<FootSeries> = Vec::new();
-            for (i, (support, analytic)) in supports.iter().enumerate() {
+            for (i, &(support, analytic)) in supports.iter().enumerate() {
                 let (Some(&z), Some(&fa), Some(&fb)) = (legs.get(i), a.feet.get(i), b.feet.get(i))
                 else {
                     return Err(defect(
@@ -12340,7 +12741,7 @@ impl FootBlend {
                 let proved = Self::prove_piece(
                     k,
                     support,
-                    &leader,
+                    leader,
                     a.t,
                     b.t,
                     Ivl::from(z),
@@ -12355,20 +12756,53 @@ impl FootBlend {
                         if !analytic
                             && (crosses(xu, &support.cn.u) || crosses(xv, &support.cn.v)) =>
                     {
-                        return Ok(None);
+                        return Ok(PieceSeries::CrossesKnot);
                     }
                     Some((x, w0, _)) => {
-                        foot_series_over(support, &leader, Ivl::new(a.t, b.t), x, w0)?
+                        crate::profile::profile_scope!(k, "weld::foot::foot_series_over");
+                        foot_series_over(support, leader, Ivl::new(a.t, b.t), x, w0)?
                     }
                     None => None,
                 };
                 match series {
                     Some(s) => made.push(s),
-                    None => break,
+                    None => return Ok(PieceSeries::NotEnclosed),
                 }
             }
-            if let [s1, s2] = made.as_slice() {
-                for (h, s) in hull.iter_mut().zip([*s1, *s2]) {
+            match made.as_slice() {
+                [s1, s2] => Ok(PieceSeries::Made(Box::new([*s1, *s2]))),
+                _ => Ok(PieceSeries::NotEnclosed),
+            }
+        };
+        // the pieces as first cut, worked out beside each other; each taken in its turn
+        let mut ahead = if work.len() >= AHEAD_FROM {
+            crate::beside::work_beside(k, work.len(), |wk, j| match work.get(j) {
+                Some((a, b, _)) => of_piece(wk, a, b),
+                None => Ok(PieceSeries::NotEnclosed),
+            })
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut hull: [Option<FootSeries>; 2] = [None, None];
+        while let Some((a, b, depth)) = work.pop() {
+            // (the pieces a halving puts on the list stand past those worked out)
+            let made = if ahead.len() == work.len() + 1 {
+                match ahead.pop() {
+                    Some((made, counted)) => {
+                        k.work_counters.add_counted(&counted);
+                        made?
+                    }
+                    None => of_piece(k, &a, &b)?,
+                }
+            } else {
+                of_piece(k, &a, &b)?
+            };
+            if let PieceSeries::CrossesKnot = made {
+                return Ok(None);
+            }
+            if let PieceSeries::Made(series) = made {
+                for (h, s) in hull.iter_mut().zip(*series) {
                     *h = Some(match h.take() {
                         None => s,
                         Some(old) => {
@@ -12422,6 +12856,7 @@ impl FootBlend {
         first: FootStation,
         last: FootStation,
     ) -> Result<Option<Vec<CutPiece>>> {
+        crate::profile::profile_scope!(k, "weld::foot::cut_span");
         let reach = legs.iter().fold(f64::INFINITY, |m, z| m.min(*z)) * PIECE_OF_LEG;
         let count = (first.root.distance(last.root) / reach)
             .ceil()
@@ -12532,6 +12967,7 @@ impl FootBlend {
         legs: [f64; 2],
         solved: &[FootStation],
         tol: f64,
+        read: &SeriesForms<'_>,
     ) -> Result<Chord> {
         crate::profile::profile_scope!(k, "weld::foot::chord_net");
         use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
@@ -12541,15 +12977,12 @@ impl FootBlend {
         let mut mults = Vec::new();
         let mut bound = 0.0_f64;
         let mut size = 0.0_f64;
-        for pair in solved.windows(2) {
+        let mut ahead = SpansAhead::default();
+        for (j, pair) in solved.windows(2).enumerate() {
             let &[a, b] = pair else { continue };
             let h = b.t - a.t;
-            let sliver = RATE_PIECE * h;
-            let (Some(whole), Some(start), Some(end)) = (
-                self.feet_series(k, legs, a.t, b.t)?,
-                self.feet_series(k, legs, a.t, a.t + sliver)?,
-                self.feet_series(k, legs, b.t - sliver, b.t)?,
-            ) else {
+            let Some([whole, start, end]) = self.next_span(k, legs, solved, j, read, &mut ahead)?
+            else {
                 return Ok(Chord::NotEnclosed);
             };
             if knots.is_empty() {
@@ -12856,19 +13289,20 @@ impl FootBlend {
         solved: &[FootStation],
         face: BeadFace,
         tol: f64,
+        read: &SeriesForms<'_>,
     ) -> Result<Chord> {
         crate::profile::profile_scope!(k, "weld::foot::arc_net");
-        use crate::blend::fillet_section::certificate::{curve_derivs_over_about, NurbsCurve};
+        use crate::blend::fillet_section::certificate::curve_derivs_over_about;
         use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
         use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceData};
-        let leader = NurbsCurve::of(&self.leader)?;
         // per row: the net's control points (in model space) and weights along u
         let mut rows: [(Vec<Point3>, Vec<f64>); 5] = Default::default();
         let mut knots = Vec::new();
         let mut mults = Vec::new();
         let mut bound = 0.0_f64;
         let mut size = 0.0_f64;
-        for pair in solved.windows(2) {
+        let mut ahead = SpansAhead::default();
+        for (j, pair) in solved.windows(2).enumerate() {
             let &[a, b] = pair else { continue };
             let h = b.t - a.t;
             let sliver = RATE_PIECE * h;
@@ -12884,14 +13318,15 @@ impl FootBlend {
             }
             let about = a.root;
             let mut series = Vec::new();
-            for (lo, hi) in [(a.t, b.t), (a.t, a.t + sliver), (b.t - sliver, b.t)] {
-                let Some(feet) = self.feet_series(k, legs, lo, hi)? else {
-                    return Ok(Chord::NotEnclosed);
-                };
+            let Some(feet) = self.next_span(k, legs, solved, j, read, &mut ahead)? else {
+                return Ok(Chord::NotEnclosed);
+            };
+            let over = [(a.t, b.t), (a.t, a.t + sliver), (b.t - sliver, b.t)];
+            for ((lo, hi), feet) in over.into_iter().zip(feet) {
                 // the leader's rates alone are read: enclosed about c₀ (T348), as narrow far
                 // from the origin as near it
                 let d = curve_derivs_over_about(
-                    &leader,
+                    &read.leader,
                     Ivl::new(lo, hi),
                     FEET_SERIES_ORDER + 1,
                     None,
