@@ -26,11 +26,12 @@
 use crate::blend::fillet_section::certificate::no_part_of_the_box;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::{v_hull, MAX_K, V3, VZ};
-use crate::blend::fillet_section::station::{knot, span, Nurbs, Partials};
+use crate::blend::fillet_section::station::{
+    ders_basis_ivl_into_slice, knot, span, Nurbs, Partials,
+};
 use crate::error::blend::{BlendFailure, SectionProof};
 use crate::error::geom::GeomFailure;
 use crate::error::{Result, SolidError};
-use crate::nurbs::curve_enclosure::ders_basis_ivl_into_slice;
 
 /// The operation the errors name: where these functions were, kept so that no message
 /// changes with the move.

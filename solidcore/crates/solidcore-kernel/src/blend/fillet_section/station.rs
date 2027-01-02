@@ -32,7 +32,9 @@ use crate::nurbs::b_spline_surface::p1::{NurbCell, SurfParamType};
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 pub use crate::nurbs::curve_enclosure::{ders_basis_flat, knot, span, Mat};
-pub(crate) use crate::nurbs::curve_enclosure::{ders_basis_into, MAX_STACK_DEG};
+pub(crate) use crate::nurbs::curve_enclosure::{
+    ders_basis_into, ders_basis_ivl_into_slice, MAX_STACK_DEG,
+};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::NOW;
 use crate::nurbs::nurbs_crv::MAX_DERIV;
