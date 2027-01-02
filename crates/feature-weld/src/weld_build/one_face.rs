@@ -6,7 +6,6 @@
 use std::collections::BTreeSet;
 
 use solidcraft_kernel::Body;
-use solidcraft_kernel::api::Vec3;
 
 use super::{
     EdgeCurveKind, NEIGHBOUR_REACH, OFF_JOINT, PICK_SNAP, Picked, TOUCH, arr, bar_beside, box_beyond, boxes_beyond, crossing, distance, dot,
@@ -197,7 +196,6 @@ fn nearest(
         return None;
     }
     let body = parts[part].1;
-    let edges = body.edge_faces_and_points();
     let mut found: Vec<(usize, bool, f64, [Picked; 2])> = Vec::new();
     let mut others: Vec<usize> = (0..parts.len()).filter(|&o| o != part && !boxes_beyond(body, parts[o].1, DEFAULT_REACH_MM)).collect();
     // (the parts by the click first: a joint that touches there is nearer than any with a part farther off)
@@ -226,24 +224,31 @@ fn nearest(
             let pair = [(part, mine, p), (o, theirs, r)].map(|(part, index, at)| Picked { part, index, at: Some(at), edge: false });
             found.push((o, gap > TOUCH, to_segment(at, joint.path), pair));
         }
-        // a curved foot edge (a round post's, a web's on a shell), which that search does not read
-        for (index, (of, points)) in edges.iter().enumerate() {
-            if points.len() < 3 || !of.iter().any(|&f| faces.contains(&(f as usize))) {
-                continue;
+        // a curved foot edge (a round post's, a web's on a shell), which that search does not read: one of this part's,
+        // or of the part that stands on it (a branch on a pipe, #46197)
+        for (from, to) in [(part, o), (o, part)] {
+            let (standing, floor) = (parts[from].1, parts[to].1);
+            for (index, (of, points)) in standing.edge_faces_and_points().iter().enumerate() {
+                if points.len() < 3 || (from == part && !of.iter().any(|&f| faces.contains(&(f as usize)))) {
+                    continue;
+                }
+                if points.iter().any(|&q| box_beyond(floor, arr(q), DEFAULT_REACH_MM)) {
+                    continue;
+                }
+                let gap = floor.nearest_distances(points).into_iter().fold(0.0, f64::max);
+                if gap > DEFAULT_REACH_MM {
+                    continue;
+                }
+                let Some(near) = standing.closest_to_point(&[], &[index], at).ok().flatten() else { continue };
+                let Some(ends) = edge_as_faces(&Picked { part: from, index, at: Some(near.to), edge: true }, parts) else { continue };
+                let [p, r] = if from == part { ends } else { [ends[1], ends[0]] };
+                let (Some((i, mine, _)), Some((k, theirs, _))) = (face_at(parts, p), face_at(parts, r)) else { continue };
+                if i != part || k != o || !faces.contains(&mine) || !takes(from, (o, theirs)) {
+                    continue;
+                }
+                let pair = [(part, mine, p), (o, theirs, r)].map(|(part, index, at)| Picked { part, index, at: Some(at), edge: false });
+                found.push((o, gap > TOUCH, near.distance, pair));
             }
-            let gap = other.nearest_distances(points).into_iter().fold(0.0, f64::max);
-            if gap > DEFAULT_REACH_MM {
-                continue;
-            }
-            let far = |v: &Vec3| to_segment(at, [arr(*v); 2]);
-            let Some(q) = points.iter().min_by(|x, y| far(x).total_cmp(&far(y))) else { continue };
-            let Some([p, r]) = edge_as_faces(&Picked { part, index, at: Some(arr(*q)), edge: true }, parts) else { continue };
-            let (Some((i, mine, _)), Some((k, theirs, _))) = (face_at(parts, p), face_at(parts, r)) else { continue };
-            if i != part || k != o || !faces.contains(&mine) || !takes(part, (o, theirs)) {
-                continue;
-            }
-            let pair = [(part, mine, p), (o, theirs, r)].map(|(part, index, at)| Picked { part, index, at: Some(at), edge: false });
-            found.push((o, gap > TOUCH, far(q), pair));
         }
     }
     // (of two as near, the one with the part listed first)
