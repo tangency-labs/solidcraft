@@ -4,7 +4,8 @@
     clippy::expect_used,
     clippy::panic,
     clippy::indexing_slicing,
-    clippy::float_arithmetic
+    clippy::float_arithmetic,
+    clippy::disallowed_methods // closed-form oracles, not ops geometry
 )]
 
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
