@@ -563,7 +563,7 @@ fn shell_noted_as_read(b: &Body, open: &[Vec3], thickness: f64, thinner: Thinner
     };
     let whole_ends = || match whole_ends() {
         Err(e) if matches!(e, KernelError::Stopped(_)) => Err(e),
-        Err(_) | Ok(None) if crate::watch::stopped() => Err(KernelError::Stopped("shell: stopped".into())),
+        _ if crate::watch::stopped() => Err(KernelError::Stopped("shell: stopped".into())),
         tried => Ok(tried.unwrap_or_default()),
     };
     // No wall this thick can close those parts, however its bounds are proved: the answer is final
