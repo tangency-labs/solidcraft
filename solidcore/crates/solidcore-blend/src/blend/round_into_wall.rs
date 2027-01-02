@@ -2659,6 +2659,10 @@ fn linked_groups(
 /// blend alone stops on the corner they make. Where more picked edges meet in those corners than a
 /// mitre's two (the whole end of the plate), the sets share edges instead ([`sets_shared`]).
 ///
+/// A side of a hole leans over the next one where they meet at less than a right angle. So a ring
+/// with a triangular hole comes here too, and its outer rim is blended apart from the hole's: right
+/// also where the two blends cross, which one blend of them all refuses.
+///
 /// `None` where no column reaches another set's edge, and where one is of another kind than a wall
 /// loop or an open run of planes with a leaning one ([`WallColumn::told_apart`]).
 ///
