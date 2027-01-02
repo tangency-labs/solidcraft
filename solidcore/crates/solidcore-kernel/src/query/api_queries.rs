@@ -21,7 +21,7 @@
 //! | [`edge_crossing_on_face`] | not upstream: where a curve meets an edge, solved on one of the edge's faces |
 //! | [`vertex_on_edge`] | not upstream: whether a vertex lies on an edge within the two's tolerances |
 //! | [`closest_to_members`], [`closest_to_points`], [`edge_curve_copy`] | not upstream: `ShapeCurveSolve`/`ShapePointSolve` minimum of a curve or points against faces and edges |
-//! | [`closest_between_faces`] | not upstream: selected-shape minimum on trimmed faces and their boundaries |
+//! | [`closest_between_faces`], [`faces_within`] | not upstream: selected-shape minimum on trimmed faces and their boundaries, and whether it is within a reach |
 //! | [`point_distance`], [`vertex_distance`], [`edge_face_gap_samples`], [`edgeuse_face_frame`] | not upstream: certified distances (the last on `SmCrvSrfGapFunction`'s samples) |
 //! | [`FacePointCandidates`] | not upstream: cached kernel face boxes for narrowing point queries |
 //! | [`face_normal_at_point`], [`face_parameters_at_point`], [`face_normal_at_uv`], [`face_normal_at_clamped_uv`], [`face_normal_at_vertex`] | not upstream: trimmed-face membership and the normal in the chosen use's sense |
@@ -1984,10 +1984,7 @@ pub fn closest_between_faces(
     first: &[FaceId],
     second: &[FaceId],
 ) -> Result<MembersClosest> {
-    let first: Vec<FaceKey> = first.iter().map(|f| (id, *f)).collect();
-    let second: Vec<FaceKey> = second.iter().map(|f| (id, *f)).collect();
-    let first = Shape::new(k, &(id, &*brep), &[], &first, &[], &[])?;
-    let second = Shape::new(k, &(id, &*brep), &[], &second, &[], &[])?;
+    let (first, second) = face_shapes(k, brep, id, first, second)?;
     let query = qbrep::BrepQuery::of_brep(brep);
     let identity = query.effective_identity();
     let objects = qbrep::LiveBrepObjects::new(brep, &identity, None)?;
@@ -2019,6 +2016,58 @@ pub fn closest_between_faces(
         on_members,
         unproved: 0.0,
     })
+}
+
+/// The shapes of two selections of faces of one B-rep, for a solve between them.
+fn face_shapes(
+    k: &mut Kernel,
+    brep: &Brep,
+    id: BrepId,
+    first: &[FaceId],
+    second: &[FaceId],
+) -> Result<(Shape, Shape)> {
+    let first: Vec<FaceKey> = first.iter().map(|f| (id, *f)).collect();
+    let second: Vec<FaceKey> = second.iter().map(|f| (id, *f)).collect();
+    Ok((
+        Shape::new(k, &(id, brep), &[], &first, &[], &[])?,
+        Shape::new(k, &(id, brep), &[], &second, &[], &[])?,
+    ))
+}
+
+/// Whether two sets of trimmed faces of one B-rep, with their boundary edges and vertices, come
+/// within `reach` of each other: whether the distance of [`closest_between_faces`] is at most
+/// `reach`, on the same exact geometry.
+///
+/// The answer costs less than the distance does. The solve starts from `reach`, so that every
+/// part of the faces farther apart than that is culled at once, and it stops at the first two
+/// points within it ([`SolutionRequested::AnyWithin`]). The nearest distance has to be told
+/// from every other near one: where two faces run beside each other at an almost even gap, that
+/// refines both along their whole length.
+///
+/// # Errors
+/// [`QueryFailure::InvalidReach`] for a `reach` that is not finite and at least zero; those of
+/// shape construction and the topology solver.
+pub fn faces_within(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    id: BrepId,
+    first: &[FaceId],
+    second: &[FaceId],
+    reach: f64,
+) -> Result<bool> {
+    if !reach.is_finite() || reach < 0.0 {
+        return Err(SolidError::query(OP, QueryFailure::InvalidReach));
+    }
+    let (first, second) = face_shapes(k, brep, id, first, second)?;
+    let query = qbrep::BrepQuery::of_brep(brep);
+    let identity = query.effective_identity();
+    let objects = qbrep::LiveBrepObjects::new(brep, &identity, None)?;
+    let options = TopologySolveOptions {
+        best_answer_so_far_sq: reach * reach,
+        ..solve_options(k, SolutionRequested::AnyWithin)
+    };
+    let solutions = TopologySolver::shape_shape_solve(k, &objects, &first, &second, options)?;
+    Ok(!solutions.as_slice().is_empty())
 }
 
 /// A forced failure of one step of [`faces_closest_distances_within`], for its own tests: the
@@ -4239,6 +4288,60 @@ pub fn vertex_match_tolerance(largest_tolerance: f64, size: f64) -> f64 {
     largest_tolerance.max(size * 1e-9) * 10.0
 }
 
+/// [`edgeuse_binormal_away_from`] for a `foot` that is the nearest point of an edge from one of
+/// `ends` to the other, where the direction's lean along that edge is not counted as leading away.
+/// The direction leans where the edge is rounded, whose nearest point lies a little to one side,
+/// and where the point lies beyond an end of the edge, straight or not: that end is then nearest. A
+/// line running straight on from the edge would seem to lead away on one of its sides. The lean is
+/// the part of the direction along the line between the `ends`, laid in the face's tangent plane at
+/// the point; the lesser of the binormal's part with it and without it is given. From inside a
+/// straight edge on a flat face there is none.
+///
+/// A direction that leads more along that line than across it (over 45 degrees) is no lean: the
+/// face has turned since, as round a bent tube. It is taken as it is, and so is one where the
+/// line stands square to the face. Not upstream.
+///
+/// # Errors
+///
+/// Those of [`edgeuse_binormal_away_from`].
+pub fn edgeuse_binormal_away_from_edge(
+    k: &Kernel,
+    brep: &mut Brep,
+    eu: EdgeuseId,
+    fraction: f64,
+    foot: Point3,
+    ends: [Point3; 2],
+) -> Result<Option<f64>> {
+    let Some(part) = edgeuse_binormal_away_from(k, brep, eu, fraction, foot)? else {
+        return Ok(None);
+    };
+    if part <= 0.0 {
+        return Ok(Some(part));
+    }
+    let e = brep
+        .edgeuse(eu)?
+        .edge
+        .ok_or_else(|| SolidError::invalid_input(OP, "edge use without an edge"))?;
+    let t = brep.edge(e)?.interval.evaluate(fraction);
+    let at = evaluate_binormal(k, brep, eu, t, true, &BinormalOptions::default())?;
+    let [from, to] = ends;
+    let (Ok(away), Ok(normal)) = (
+        unit_direction(at.point - foot),
+        unit_direction(at.face_normal),
+    ) else {
+        return Ok(Some(part));
+    };
+    let Ok(across) = unit_direction((to - from).project_to_plane(normal)) else {
+        return Ok(Some(part));
+    };
+    let lean = away.dot(across);
+    if lean * lean > 0.5 {
+        return Ok(Some(part));
+    }
+    let straight = unit_direction(away - across * lean)?;
+    Ok(Some(part.min(at.binormal.dot(straight))))
+}
+
 /// The part of edge use `eu`'s binormal (pointing into its face) that leads away from `foot`, at
 /// the fraction `fraction` of its edge's interval: along the unit direction from `foot` to the
 /// edge's point there ([`evaluate_binormal`], 3D only). `None` where that point is `foot`, so
@@ -4517,6 +4620,12 @@ mod tests {
                 (c.on_probe.distance(c.on_members) - distance).abs() <= 1e-9,
                 "{c:?}"
             );
+            for (reach, near) in [(distance + 1e-6, true), (distance - 1e-6, false)] {
+                if reach >= 0.0 {
+                    let found = faces_within(&mut k, &mut b, id, &[first], &[second], reach);
+                    assert_eq!(found.unwrap(), near, "{distance} apart, within {reach}");
+                }
+            }
             for (f, p) in [(first, c.on_probe), (second, c.on_members)] {
                 let near =
                     closest_to_members(&mut k, &mut b, id, &[f], &[], Probe::Point(p)).unwrap();
@@ -4655,6 +4764,10 @@ mod tests {
         for reach in [-1.0, f64::NAN, f64::INFINITY] {
             let e =
                 faces_closest_distances_within(&mut k, &mut b, id, &faces, &[], reach).unwrap_err();
+            named(e, QueryFailure::InvalidReach, SM_ERR);
+        }
+        for reach in [-1.0, f64::NAN, f64::INFINITY] {
+            let e = faces_within(&mut k, &mut b, id, &faces, &faces, reach).unwrap_err();
             named(e, QueryFailure::InvalidReach, SM_ERR);
         }
         let edge = get_edges(&b).unwrap()[0];

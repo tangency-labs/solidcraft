@@ -307,6 +307,8 @@ thread_local! {
     pub(crate) static HIDDEN_BY_PARENTS_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many times [`Session::design_hidden`] has worked its set out on this thread (tests).
     pub(crate) static DESIGN_HIDDEN_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times [`Session::feature_placement_visible`] was asked on this thread (tests).
+    pub(crate) static PLACEMENTS_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The bodies the browser's eyes hide, as a drawing view that shows only what the design shows
@@ -602,6 +604,22 @@ impl Session {
         // A name another body took over is there now, but what it marked is not that body.
         gone.extend(moved.values().cloned());
         self.follow_display_of(&gone, moved);
+    }
+
+    /// Whether a body named in `names` is hidden, locked or see-through, or was hidden or shown
+    /// before Isolate: what [`Session::forget_deleted_bodies`] would forget of it.
+    pub(crate) fn has_display_of(&self, names: &std::collections::BTreeSet<String>) -> bool {
+        let visibility = &self.visibility;
+        let listed = |list: &[String]| list.iter().any(|n| names.contains(n));
+        if listed(&visibility.hidden_bodies)
+            || listed(&visibility.locked_bodies)
+            || visibility.before_isolate.as_ref().is_some_and(|before| listed(&before.hidden_bodies) || !before.shown_bodies.is_disjoint(names))
+        {
+            return true;
+        }
+        let mut opacity = (*visibility.opacity).clone();
+        opacity.rename_bodies(&Default::default(), names);
+        opacity != *visibility.opacity
     }
 
     /// Forget how the bodies shown under the names `gone` were shown, whoever has the names now.
@@ -1053,12 +1071,18 @@ impl Session {
         }
     }
 
+    /// Whether an exploded view shows a part elsewhere than the design has it: not one whose parts were all moved
+    /// since, whose placements stay in [`Session::exploded`] until the view is left.
+    pub fn shown_apart(&self) -> bool {
+        self.pending_moves.iter().any(|(id, m)| self.exploded.get(id) == Some(m))
+    }
+
     /// The occurrence moves of the design not captured yet: `pending_moves` without the
     /// placements the exploded view shows ([`Session::exploded`]), which are display only. An
     /// entry the exploded view put there and nothing has moved since is left out; one moved since
     /// (dragged, played) is a move like any other.
     pub fn uncaptured_moves(&self) -> std::borrow::Cow<'_, std::collections::BTreeMap<u64, Mat>> {
-        if !self.pending_moves.iter().any(|(id, m)| self.exploded.get(id) == Some(m)) {
+        if !self.shown_apart() {
             return std::borrow::Cow::Borrowed(&self.pending_moves);
         }
         std::borrow::Cow::Owned(self.pending_moves.iter().filter(|(id, m)| self.exploded.get(id) != Some(*m)).map(|(id, m)| (*id, *m)).collect())
@@ -1765,6 +1789,8 @@ impl Session {
 
     /// Is the placement a sketch or construction feature is drawn at shown?
     pub fn feature_placement_visible(&self, id: u64) -> bool {
+        #[cfg(test)]
+        PLACEMENTS_ASKED.with(|n| n.set(n.get() + 1));
         if self.visibility.hidden_occurrences.is_empty() && self.visibility.hidden_folders.is_empty() {
             return true;
         }
