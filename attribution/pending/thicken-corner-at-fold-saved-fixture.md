@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/thicken-corner-at-fold-0.77.0.sc` | SolidCraft | made for the test, not from anyone's model: a folded sheet with a slight turn and a slanted trim, thickened to one side, saved by SolidCraft 0.77.0 | MIT OR Apache-2.0 |

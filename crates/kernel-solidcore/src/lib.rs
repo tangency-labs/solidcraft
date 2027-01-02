@@ -1007,6 +1007,7 @@ pub use surfaces::sweep_sheet_points;
 pub use surfaces::sweep_sheet_points_with;
 pub use surfaces::sweep_sheet_whole_curves;
 pub use surfaces::sweep_sheet_with;
+pub use surfaces::thicken_cuts_a_corner;
 pub use surfaces::thicken_opposite_sides;
 pub use surfaces::thicken_opposite_sides_with;
 pub use surfaces::unstitch;

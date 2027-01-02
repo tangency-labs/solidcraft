@@ -1,0 +1,1 @@
+offset: thickening a sheet of flat walls to one side keeps the whole corner where a fold ends on a slanted edge, also beside a wall that turns by a fraction of a degree (#45140)
