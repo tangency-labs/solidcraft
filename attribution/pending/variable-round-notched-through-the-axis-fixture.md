@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/variable-round-notched-through-the-axis-0.73.0.sc` | SolidCraft | made for the test, not from anyone's model: a cylinder with a variable round of its rim, a notch through it and a chamfer (#37207), saved with SolidCraft 0.73.0 | MIT OR Apache-2.0 |

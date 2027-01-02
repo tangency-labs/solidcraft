@@ -220,6 +220,8 @@ thread_local! {
     /// How many chains (or single edges) this thread has chamfered station by station that
     /// may be tried again with one offset ([`open_chains_held_stationwise`]).
     static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many chains this thread has held to their size ([`chains_held_to_their_size`]).
+    static CHAINS_HELD_TO_SIZE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// [`with_features_kept_in_fills`] is running on this thread.
     static FEATURES_KEPT_IN_FILLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// [`with_failures_sized`] is running on this thread.
@@ -335,7 +337,9 @@ pub fn open_chains_held_stationwise() -> u64 {
 }
 
 /// `f`, with the chains and single edges [`open_chains_held_stationwise`] counts chamfered with
-/// one offset for the chain, as before T-7073 and #30528, not station by station.
+/// one offset for the chain, as before T-7073 and #30528, not station by station. Not where that
+/// takes a straight edge beside a curved face, one of `own_offset_chamfers`, to another size than
+/// the two distances asked (#37207).
 pub fn with_open_chains_one_offset<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
@@ -477,6 +481,19 @@ pub(crate) fn note_ends_elsewhere(met: bool) {
 /// Count one chain taken station by station ([`open_chains_held_stationwise`]).
 fn note_open_chain_stationwise() {
     OPEN_CHAINS_STATIONWISE.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+/// How many chains this thread has chamfered so that an edge of theirs beside a curved face keeps
+/// its size, where one offset for the chain would make it another (#38782), a count that only
+/// grows. A caller whose blend failed with the count moved can say what it was held to.
+#[must_use]
+pub fn chains_held_to_their_size() -> u64 {
+    CHAINS_HELD_TO_SIZE.with(std::cell::Cell::get)
+}
+
+/// Count one such chain ([`chains_held_to_their_size`]).
+fn note_chain_held_to_its_size() {
+    CHAINS_HELD_TO_SIZE.with(|c| c.set(c.get().wrapping_add(1)));
 }
 pub use original_trim::{OriginalSurfaceDeletion, OriginalSurfaceSelection};
 
