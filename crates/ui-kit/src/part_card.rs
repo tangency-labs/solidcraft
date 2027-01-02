@@ -168,14 +168,23 @@ pub fn part_row(ui: &mut Ui, name: &str, icon: &str, badge: Option<&str>, select
     response.on_hover_text(name)
 }
 
+/// How wide [`folder_button`] is around its name.
+fn folder_button_chrome(t: &Tokens) -> f32 {
+    t.space_8 + t.space_14 + t.space_6 + t.space_6 + t.space_10 + t.space_8
+}
+
+/// The width of a [`folder_button`] that shows the whole of `name`.
+pub fn folder_button_width(ui: &Ui, name: &str) -> f32 {
+    let t = Tokens::get();
+    ui.painter().layout_no_wrap(name.to_owned(), egui::FontId::proportional(t.font_small), t.form_ink).size().x + folder_button_chrome(&t)
+}
+
 /// The breadcrumb's first segment: the folder's icon, its name (cut short) and a chevron; it
 /// opens the choose-folder action. Tokens: control fill, border and radius; the icon in the host's `accent`.
 pub fn folder_button(ui: &mut Ui, name: &str, max_width: f32, accent: TabAccent) -> Response {
     let t = Tokens::get();
     let font = egui::FontId::proportional(t.font_small);
-    let text = ui.painter().layout_no_wrap(name.to_owned(), font.clone(), t.form_ink).size().x;
-    let chrome = t.space_8 + t.space_14 + t.space_6 + t.space_6 + t.space_10 + t.space_8;
-    let width = (text + chrome).min(max_width.max(chrome + t.space_24));
+    let width = folder_button_width(ui, name).min(max_width.max(folder_button_chrome(&t) + t.space_24));
     let (rect, response) = ui.allocate_exact_size(vec2(width, t.control_height), Sense::click());
     let painter = ui.painter_at(rect);
     painter.rect(
