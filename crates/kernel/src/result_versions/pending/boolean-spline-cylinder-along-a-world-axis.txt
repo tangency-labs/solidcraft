@@ -1,0 +1,1 @@
+boolean: a spline cylinder along a world axis is recognised as its cylinder (#41831)

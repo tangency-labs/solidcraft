@@ -125,6 +125,84 @@ fn a_cylinder_form_is_its_cylinder_far_from_the_origin() {
     }
 }
 
+/// Cylinders along the world axes, walls of 20 to 160 degrees: each is recognised as its own. Every
+/// normal of a cylinder is square to its axis, so the normals' line complex has two vectors of
+/// eigenvalue zero, and only one of them holds the axis (solidcraft#41831). Where the other one came
+/// first, the wall was taken for no cylinder: 12 of these 30.
+#[test]
+fn a_cylinder_form_along_a_world_axis_is_its_cylinder() {
+    let k = Kernel::default();
+    let origin = Vec3::new(3.0, -4.0, 5.0);
+    let mut missed = Vec::new();
+    for (name, x, y, z) in [
+        ("X", Vec3::Y, Vec3::Z, Vec3::X),
+        ("Y", Vec3::Z, Vec3::X, Vec3::Y),
+        ("Z", Vec3::X, Vec3::Y, Vec3::Z),
+    ] {
+        for (radius, height) in [(14.0, 10.0), (5.0, 40.0)] {
+            for turn in [20.0_f64, 50.0, 90.0, 120.0, 160.0] {
+                // the arc from 10 degrees on, its middle point where the end tangents meet
+                let at = |degrees: f64, r: f64| {
+                    let a = degrees.to_radians();
+                    x * (r * det::cos(a)) + y * (r * det::sin(a))
+                };
+                let half = det::cos((0.5 * turn).to_radians());
+                let circle = [
+                    (at(10.0, radius), 1.0),
+                    (at(10.0 + 0.5 * turn, radius / half), half),
+                    (at(10.0 + turn, radius), 1.0),
+                ];
+                let rows = [0.0, height]
+                    .map(|h| {
+                        circle
+                            .map(|(p, w)| {
+                                let p = (origin + p + z * h) * w;
+                                CPoint::new(p.x, p.y, p.z, w)
+                            })
+                            .to_vec()
+                    })
+                    .to_vec();
+                let form = BSplineSurface::from_nurb(
+                    solidcore::nurbs::srf_basic::Surface::new(
+                        rows,
+                        1,
+                        2,
+                        vec![0.0, 0.0, 1.0, 1.0],
+                        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                    )
+                    .unwrap(),
+                    true,
+                );
+                let found = analytic_of_form(&k, &form, 0.0).unwrap();
+                let Some(Implicit::Cone {
+                    origin: o,
+                    axis,
+                    radius: r,
+                    tan_angle,
+                }) = found.map(|r| r.implicit)
+                else {
+                    missed.push((name, radius, turn));
+                    continue;
+                };
+                let d = o - origin;
+                assert!(
+                    tan_angle == 0.0 && close(r, radius, 40.0),
+                    "{name} {radius} {turn}: {r}"
+                );
+                assert!(
+                    (axis.dot(z).abs() - 1.0).abs() <= 1e-9,
+                    "{name} {radius} {turn}: {axis:?}"
+                );
+                assert!(
+                    (d - z * d.dot(z)).length() <= 1e-7,
+                    "{name} {radius} {turn}: {o:?}"
+                );
+            }
+        }
+    }
+    assert!(missed.is_empty(), "no cylinder: {missed:?}");
+}
+
 #[test]
 fn a_cone_form_is_its_cone() {
     let k = Kernel::default();

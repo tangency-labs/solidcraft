@@ -662,10 +662,25 @@ impl Samples {
         let Ok(eig) = Matrix::from_row_major(6, 6, m.to_vec())?.eigen_system_jacobi() else {
             return Ok(None);
         };
-        // the eigenvalues ascend: column 0 is the least's
-        let v = |r| eig.vectors.at(r, 0);
-        let a = Vec3::new(v(0)?, v(1)?, v(2)?);
-        let b = Vec3::new(v(3)?, v(4)?, v(5)?);
+        // the eigenvalues ascend: column 0 is the least's; a cylinder also has `(0, axis)` in
+        // the nullspace (every normal is square to `axis`), so when the second eigenvalue is
+        // near zero too, take the column with the larger `a`.
+        let pair = |col: usize| -> Result<(Vec3, Vec3)> {
+            let v = |r| eig.vectors.at(r, col);
+            Ok((
+                Vec3::new(v(0)?, v(1)?, v(2)?),
+                Vec3::new(v(3)?, v(4)?, v(5)?),
+            ))
+        };
+        let (mut a, mut b) = pair(0)?;
+        let scale = eig.values.last().copied().unwrap_or(0.0).max(1.0);
+        if eig.values.get(1).is_some_and(|&v| v <= 1.0e-10 * scale) {
+            let (a1, b1) = pair(1)?;
+            if a1.length() > a.length() {
+                a = a1;
+                b = b1;
+            }
+        }
         let Some((len, axis)) = a.length_and_unit() else {
             return Ok(None);
         };
