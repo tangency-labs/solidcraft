@@ -1772,9 +1772,6 @@ fn different_rational_sections_with_three_rails() {
     }
 }
 
-/// Independent 23-piece profiles with interior rail hits and degree-six rational
-/// partners (degree twelve after the common-denominator conversion). The upper
-/// profile turns ninety degrees and tilts; the rails join corresponding points.
 /// The diamond with its corners on the axes, 1 from the middle, at the height `z`: its first
 /// side a conic towards (1, 1) of middle weight `w`, the others straight.
 fn diamond(z: f64, w: f64) -> Vec<Curve> {
@@ -1819,7 +1816,7 @@ fn diamonds_along_three_rails(k: &mut Kernel, weights: &[f64]) -> RailedLoft {
 /// Nine sections whose conics all have weights of their own, which one denominator would take to
 /// degree 18, past the kernel's 17 (#46883). The weight grows evenly with the height, so half
 /// way between two sections the loft runs through the conic of the weight between theirs. With
-/// the first section's weights there it would be up to 5e-3 off that.
+/// the first section's weights there it would be up to 8e-5 off that.
 #[test]
 fn nine_conics_of_their_own_weights_loft_along_three_rails() {
     let mut k = Kernel::default();
@@ -1833,20 +1830,23 @@ fn nine_conics_of_their_own_weights_loft_along_three_rails() {
 }
 
 /// The same where two neighbouring sections are equal, so the loft holds their shape
-/// (`HeldSections`) and takes the weights it goes through from there. Half way between the last
-/// two, conics of the weights 0.85 and 0.86 and 2e-3 apart, it is within 1e-3 of the conic of
-/// 0.855; with the first section's weights it would be 4.6e-3 off.
+/// (`HeldSections`) and takes the weights it goes through from there. From the second section on
+/// the weight grows evenly again. Half way between two sections, at the heights 22.5 and 32.5,
+/// the loft would be 5e-5 and 7e-5 off the conic between theirs with the first section's weights.
 #[test]
 fn ten_conics_two_of_them_equal_loft_along_three_rails() {
     let mut k = Kernel::default();
-    let weights = [0.5, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.86];
+    let weights = [0.5, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9];
     let made = diamonds_along_three_rails(&mut k, &weights);
-    for (z, w, most) in [(2.5, 0.5, 1e-6), (42.5, 0.855, 1e-3), (45.0, 0.86, 1e-6)] {
+    for (z, w) in [(2.5, 0.5), (22.5, 0.675), (32.5, 0.775), (45.0, 0.9)] {
         let off = sampled_off(&k, &made, &diamond(z, w)[0], 16);
-        assert!(off <= most, "z = {z}: {off}");
+        assert!(off <= 1e-5, "z = {z}: {off}");
     }
 }
 
+/// Independent 23-piece profiles with interior rail hits and degree-six rational
+/// partners (degree twelve after the common-denominator conversion). The upper
+/// profile turns ninety degrees and tilts; the rails join corresponding points.
 #[test]
 fn tilted_rational_sections_with_three_interior_rails() {
     let transform = |p: Point3| {
