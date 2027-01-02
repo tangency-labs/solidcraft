@@ -172,7 +172,6 @@ impl PointerHandler for WinitState {
                     );
                 },
                 PointerEventKind::Axis { horizontal, vertical, source, .. } => {
-                    // Get the current phase.
                     let mut pointer_data = pointer.winit_data().inner.lock().unwrap();
 
                     let has_discrete_scroll = horizontal.discrete != 0 || vertical.discrete != 0;
@@ -181,14 +180,11 @@ impl PointerHandler for WinitState {
                         Some(wl_pointer::AxisSource::Wheel | wl_pointer::AxisSource::WheelTilt)
                     );
                     let phase = axis_phase(
-                        pointer_data.phase,
+                        &mut pointer_data.phase,
                         horizontal.stop || vertical.stop,
                         has_discrete_scroll,
                         wheel,
                     );
-
-                    // Update the phase.
-                    pointer_data.phase = phase;
 
                     // Mice events have both pixel and discrete delta's at the same time. So prefer
                     // the discrete values if they are present.
@@ -216,23 +212,28 @@ impl PointerHandler for WinitState {
     }
 }
 
-/// The phase of one axis frame, after `previous`.
+/// SolidCraft: the phase of one axis frame. `scroll` is the phase the next finger frame follows,
+/// and is kept up to date here.
 ///
 /// A scroll that a finger drives (a touchpad) opens with `Started` and closes with the
 /// compositor's `axis_stop` as `Ended`. A mouse wheel never sends `axis_stop`, so its frames are
 /// only ever `Moved`: a hi-res wheel's frames between two whole notches carry no discrete step,
 /// and treating one of them as `Started` opened a gesture that nothing ever closed (#17871).
-fn axis_phase(previous: TouchPhase, stop: bool, discrete: bool, wheel: bool) -> TouchPhase {
-    if stop {
+/// They leave `scroll` alone, or the next finger scroll would go on from the wheel's `Moved`
+/// without a `Started` (#46187). A notch whose source is not named does set it: the frame after
+/// it can be the wheel's too, and must not open a gesture.
+fn axis_phase(scroll: &mut TouchPhase, stop: bool, discrete: bool, wheel: bool) -> TouchPhase {
+    if wheel && !stop {
+        return TouchPhase::Moved;
+    }
+    *scroll = if stop {
         TouchPhase::Ended
-    } else if discrete || wheel {
+    } else if discrete || matches!(*scroll, TouchPhase::Started | TouchPhase::Moved) {
         TouchPhase::Moved
     } else {
-        match previous {
-            TouchPhase::Started | TouchPhase::Moved => TouchPhase::Moved,
-            _ => TouchPhase::Started,
-        }
-    }
+        TouchPhase::Started
+    };
+    *scroll
 }
 
 #[derive(Debug)]
@@ -367,7 +368,7 @@ pub struct WinitPointerDataInner {
     /// Currently focused window.
     surface: Option<WindowId>,
 
-    /// Current axis phase.
+    /// The axis phase the next finger frame follows (`axis_phase`).
     phase: TouchPhase,
 }
 
@@ -520,22 +521,56 @@ delegate_dispatch!(WinitState: [ZwpConfinedPointerV1: GlobalData] => PointerCons
 #[cfg(test)]
 mod axis_phase_tests {
     use super::axis_phase;
-    use crate::event::TouchPhase;
+    use crate::event::TouchPhase::{self, Ended, Moved, Started};
+
+    /// One axis frame, as `(stop, discrete, wheel)`.
+    type Frame = (bool, bool, bool);
+    const FINGER: Frame = (false, false, false);
+    const STOP: Frame = (true, false, false);
+    const NOTCH: Frame = (false, true, true);
+    /// A hi-res wheel's frame between two notches.
+    const BETWEEN: Frame = (false, false, true);
+    /// A notch from a compositor that does not name the source.
+    const UNNAMED_NOTCH: Frame = (false, true, false);
+
+    /// The phases a new pointer reports for `frames`.
+    fn phases(frames: &[Frame]) -> Vec<TouchPhase> {
+        let mut scroll = Ended;
+        frames
+            .iter()
+            .map(|(stop, discrete, wheel)| axis_phase(&mut scroll, *stop, *discrete, *wheel))
+            .collect()
+    }
 
     #[test]
     fn a_finger_scroll_starts_and_its_stop_ends_it() {
-        let start = axis_phase(TouchPhase::Ended, false, false, false);
-        assert_eq!(start, TouchPhase::Started);
-        assert_eq!(axis_phase(start, false, false, false), TouchPhase::Moved);
-        assert_eq!(axis_phase(TouchPhase::Moved, true, false, false), TouchPhase::Ended);
+        let scroll = [FINGER, FINGER, FINGER, STOP];
+        assert_eq!(phases(&scroll), [Started, Moved, Moved, Ended]);
+        assert_eq!(phases(&scroll.repeat(2)), [Started, Moved, Moved, Ended].repeat(2));
     }
 
     /// #17871: a wheel's frame between two notches has no discrete step, and no stop ever follows.
     #[test]
     fn a_wheel_never_starts_a_scroll() {
-        for previous in [TouchPhase::Ended, TouchPhase::Started, TouchPhase::Moved] {
-            assert_eq!(axis_phase(previous, false, false, true), TouchPhase::Moved);
-            assert_eq!(axis_phase(previous, false, true, true), TouchPhase::Moved);
+        assert_eq!(phases(&[BETWEEN, NOTCH, BETWEEN, BETWEEN, NOTCH]), [Moved; 5]);
+        // Without a source, the frame after a notch looks like a finger's.
+        assert_eq!(phases(&[UNNAMED_NOTCH, FINGER, UNNAMED_NOTCH, FINGER]), [Moved; 4]);
+    }
+
+    /// #46187: the wheel's `Moved` was kept as the finger's, whose scroll then had no start.
+    #[test]
+    fn a_finger_scroll_after_a_wheel_starts() {
+        for wheel in [NOTCH, BETWEEN] {
+            assert_eq!(phases(&[wheel, FINGER, FINGER, STOP]), [Moved, Started, Moved, Ended]);
         }
+    }
+
+    /// The wheel turned while the fingers scroll leaves that scroll with one start and one end.
+    #[test]
+    fn a_wheel_during_a_finger_scroll_does_not_start_it_again() {
+        assert_eq!(
+            phases(&[FINGER, NOTCH, BETWEEN, FINGER, STOP, NOTCH]),
+            [Started, Moved, Moved, Moved, Ended, Moved]
+        );
     }
 }
