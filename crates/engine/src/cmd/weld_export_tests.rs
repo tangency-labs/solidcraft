@@ -2202,6 +2202,80 @@ fn as_built_groove_and_root_overrides_are_reflected_in_export() {
     assert_eq!(dropped_other.sides.len(), 1);
     assert_eq!(dropped_other.root.as_deref(), Some("as_welded"));
     assert_eq!(dropped_other.back_run_after, None);
+
+    // Mixed fillet-arrow / butt-other whose arrow side could not build: weld_type stays "fillet",
+    // so weld-level root and gap fields stay None even though `as_built` holds the surviving butt other side.
+    weld(
+        &mut s,
+        6,
+        6,
+        WeldSettings {
+            weld_type: "fillet".into(),
+            both_sides: true,
+            size: [("a".into(), 5.0)].into(),
+            other_side: Some(solidcraft_doc::weld::WeldOtherSide {
+                weld_type: "butt".into(),
+                groove: "v".into(),
+                penetration: "full".into(),
+                size: [("h".into(), 1.0)].into(),
+                ..solidcraft_doc::weld::WeldOtherSide::default()
+            }),
+            ..WeldSettings::default()
+        },
+    );
+    let fillet_dropped_arrow = entry(
+        &s.doc.welds[5],
+        Some(&BuiltWeld { bodies: Vec::new(), notices: vec![WeldNotice::ArrowSideNotBuilt { why: "no room".into() }] }),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(fillet_dropped_arrow.weld_type, "fillet");
+    assert_eq!(fillet_dropped_arrow.sides.len(), 1);
+    assert_eq!(fillet_dropped_arrow.sides[0].side, "other");
+    assert_eq!(fillet_dropped_arrow.sides[0].groove.as_deref(), Some("v"));
+    assert_eq!(fillet_dropped_arrow.sides[0].penetration.as_deref(), Some("full"));
+    assert_eq!(fillet_dropped_arrow.root, None);
+    assert_eq!(fillet_dropped_arrow.back_run_after, None);
+    assert_eq!(fillet_dropped_arrow.root_gap_mm, None);
+    assert_eq!(fillet_dropped_arrow.root_height_mm, None);
+
+    // Mixed butt-arrow / fillet-other whose arrow side could not build: weld_type stays "butt",
+    // so weld-level root and gap fields are preserved from `as_built` instead of dropped.
+    weld(
+        &mut s,
+        7,
+        7,
+        WeldSettings {
+            both_sides: true,
+            groove: "v".into(),
+            penetration: "full".into(),
+            root: "backing_permanent".into(),
+            root_gap: Some(2.0),
+            other_side: Some(solidcraft_doc::weld::WeldOtherSide {
+                weld_type: "fillet".into(),
+                size: [("a".into(), 4.0)].into(),
+                ..solidcraft_doc::weld::WeldOtherSide::default()
+            }),
+            ..butt()
+        },
+    );
+    let butt_dropped_arrow = entry(
+        &s.doc.welds[6],
+        Some(&BuiltWeld { bodies: Vec::new(), notices: vec![WeldNotice::ArrowSideNotBuilt { why: "no room".into() }] }),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(butt_dropped_arrow.weld_type, "butt");
+    assert_eq!(butt_dropped_arrow.sides.len(), 1);
+    assert_eq!(butt_dropped_arrow.sides[0].side, "other");
+    assert_eq!(butt_dropped_arrow.sides[0].groove, None);
+    assert_eq!(butt_dropped_arrow.sides[0].penetration, None);
+    assert_eq!(butt_dropped_arrow.root.as_deref(), Some("backing_permanent"));
+    assert_eq!(butt_dropped_arrow.back_run_after, None);
+    assert_eq!(butt_dropped_arrow.root_gap_mm, Some(2.0));
+    assert_eq!(butt_dropped_arrow.root_height_mm, None);
 }
 
 /// Double-sided welds export each side's own groove and penetration in JSON and CSV, while weld-level

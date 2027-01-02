@@ -345,7 +345,7 @@ fn entry(
         let added = if volume - melted > 1e-6 * volume { volume - melted } else { 0.0 };
         Some(added * 1e-9 * density)
     });
-    let butt = is.weld_type == "butt";
+    let butt = s.weld_type == "butt";
     // When welded from both sides (including a double groove on a sketch path, or even where the
     // other side could not build), the other side's weld takes the place of a backing run or
     // melt-through root bead (matching `WeldSettings::sides_apart`, `cmd/weld.rs` and the symbol).
