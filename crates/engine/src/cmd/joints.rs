@@ -744,6 +744,12 @@ pub(super) fn drive_solution(s: &Session, held: &joints::Held) -> joints::Soluti
     solution(s, held, joints::Analysis::Placement).grounded_placements()
 }
 
+/// [`drive_solution`] on the joint graph `layout` laid out for a study's steps, where it serves the
+/// design ([`joints::SharedLayout`]).
+pub(super) fn drive_solution_laid(s: &Session, st: &ModelState, held: &joints::Held, layout: &mut joints::SharedLayout) -> joints::Solution {
+    solution_on(&s.doc, st, held, joints::Analysis::Placement, layout).grounded_placements()
+}
+
 /// [`drive_solution`] for a session whose design is the one `prepared` was laid out on with
 /// `stored` as the values of those joints: solved on that layout ([`joints::Prepared`]), not laid
 /// out again. Where the layout does not serve these values the design is solved as before.
@@ -1086,10 +1092,18 @@ pub(crate) fn named_value_list(j: &Joint, q: &[f64]) -> Vec<NamedValue> {
         .collect()
 }
 
-/// A joint's values as the solver places it (after motion links, so a screw's travel follows its
-/// turn), named as `joint.list` gives them.
-pub(crate) fn effective_values(s: &Session, id: u64) -> Option<Vec<Value>> {
-    effective_value_list(s, id).map(|list| list.into_iter().map(|v| serde_json::to_value(v).unwrap_or_default()).collect())
+/// The values of each of the joints `ids` as the solver places it (after motion links, so a screw's
+/// travel follows its turn), named as `joint.list` gives them; `None` for one the design does not have.
+/// Every joint's value is worked out once for all of them: a study step asks for each joint it drives.
+pub(crate) fn effective_values(s: &Session, ids: impl IntoIterator<Item = u64>) -> Vec<Option<Vec<Value>>> {
+    let vals = active_joint_values(&s.doc);
+    let by_id: HashMap<u64, &Joint> = s.doc.assembly.joints.iter().rev().map(|j| (j.id, j)).collect();
+    let named = |id: u64| {
+        let j = by_id.get(&id)?;
+        let list = named_value_list(j, vals.get(&id).map(Vec::as_slice).unwrap_or(&j.values));
+        Some(list.into_iter().map(|v| serde_json::to_value(v).unwrap_or_default()).collect())
+    };
+    ids.into_iter().map(named).collect()
 }
 
 /// The design's active assembly, also without the parts in a component that nothing places now
@@ -1115,7 +1129,7 @@ pub(super) fn active_joint_values(doc: &Document) -> BTreeMap<u64, Vec<f64>> {
     joints::joint_values(&doc.active_assembly().assembly)
 }
 
-/// [`effective_values`], typed.
+/// [`effective_values`] of one joint, typed.
 fn effective_value_list(s: &Session, id: u64) -> Option<Vec<NamedValue>> {
     let j = s.doc.assembly.joints.iter().find(|j| j.id == id)?;
     let vals = active_joint_values(&s.doc);

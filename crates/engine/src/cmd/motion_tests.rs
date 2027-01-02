@@ -1200,6 +1200,29 @@ fn a_study_leaves_a_suppressed_joint_as_it_was() {
     assert!((b_x(&s) - 40.0).abs() < 1e-6, "{}", b_x(&s));
 }
 
+/// A study's steps are solved on one joint graph, laid out at the first of them and again once the
+/// design has changed: a plot and a trace of a sliding part, which moves as its key says. (Every test
+/// checks each solve on a kept graph is the one of the design laid out afresh, to the last bit.)
+#[test]
+fn a_study_lays_its_joints_out_once() {
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 30]]}]}));
+    let counted = |s: &mut Session, id: &str, p: Value| {
+        super::STEP_LAYOUTS.with(|n| n.set((0, 0)));
+        let r = run(s, id, p);
+        (r, super::STEP_LAYOUTS.with(std::cell::Cell::get))
+    };
+    let plot = json!({"study": "Push", "joints": ["Rail"], "samples": 11});
+    let (r, layouts) = counted(&mut s, "motion.plot", plot.clone());
+    let values: Vec<f64> = r["joints"][0]["value"].as_array().unwrap().iter().filter_map(Value::as_f64).collect();
+    assert!(values.len() == 11 && values.iter().enumerate().all(|(k, v)| (v - (10.0 + 2.0 * k as f64)).abs() < 1e-9), "{r}");
+    assert_eq!(layouts, (1, 10), "laid out once, kept for the other steps");
+    let (r, layouts) = counted(&mut s, "motion.trace", json!({"study": "Push", "occurrence": "B", "point": [0, 0, 0], "samples": 11}));
+    assert_eq!((r["points"].as_array().map(Vec::len), layouts), (Some(11), (1, 10)), "{r}");
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "offset": 3}));
+    assert_eq!(counted(&mut s, "motion.plot", plot).1, (1, 10), "the next run starts afresh");
+}
+
 /// A plot of a study that keys a suppressed joint names the joint, as playing it does: its series
 /// stand still, and nothing said why.
 #[test]

@@ -12,7 +12,9 @@ use solidcraft_doc::motion::MotionStudy;
 use solidcraft_doc::{Document, FeatureKind, apply_point};
 
 use super::contact_sweep::{ContactGeometry, Exclude, MemberKey, TOO_FINELY_MESHED};
-use super::{drive_with_contact, joint_id, keyed, occurrences_with_root, path_world, study_index, traced_point, unmoved_joints, values_at};
+use super::{
+    StepLayout, drive_step_with_contact, joint_id, keyed, occurrences_with_root, path_world, study_index, traced_point, unmoved_joints, values_at,
+};
 use crate::cmd::joints::{active_joint_values, occurrence_id};
 use crate::params::{bad, bool_, num};
 use crate::schema::motion::PartPlace;
@@ -123,9 +125,14 @@ pub(in crate::cmd) fn play_rebuilding(
     let mut m = if raw.has_model_keys() { raw.clone() } else { super::resolve_study(&t, raw, cmd)? };
     let given = keyed(raw);
     let mut unmoved = Vec::new();
+    let mut layout = StepLayout::default();
     for k in 0..n {
         let step = step_of(raw, k, n);
         let rebuilt = applier.apply(&mut t, raw, step, cmd)?;
+        // The features and the model a layout was found on are others now.
+        if rebuilt || rebuild {
+            layout = StepLayout::default();
+        }
         if rebuilt && !contact {
             t.doc_mut().assembly.contact_enabled = false;
         }
@@ -136,7 +143,7 @@ pub(in crate::cmd) fn play_rebuilding(
         let r = if want.is_empty() {
             Value::Null
         } else {
-            let (r, sol) = drive_with_contact(&mut t, &want, &given)?;
+            let (r, sol) = drive_step_with_contact(&mut t, &want, &given, &mut layout)?;
             // The keyed joints that can move nothing, as `motion.play` names them.
             if k == 0 {
                 unmoved = unmoved_joints(&t, &sol, &given);
