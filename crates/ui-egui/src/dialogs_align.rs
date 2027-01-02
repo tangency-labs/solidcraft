@@ -364,18 +364,18 @@ pub(crate) fn faces_over_snaps(app: &SolveApp) -> bool {
         .is_some_and(|i| i.accept & crate::selection::FACES != 0)
 }
 
-/// Whether the snap point at `at` (where it shows) is picked as `face`, the face under the
+/// Whether the snap point of `owner` at `at` (where it shows) is picked as `face`, the face under the
 /// pointer: in Align's From or To, a face's centre woken by that face, or the middle of an edge of
 /// the same body that bounds that face. A point there would only slide the part, never turn it to
 /// the face. A vertex, a hole's centre, an edge's end and a sketch curve's points
 /// stay points, as does a centre or middle that another face or body woke.
-pub(crate) fn snap_as_face(app: &SolveApp, at: Vec3, kind: solidcraft_engine::snap::SnapKind, face: &crate::viewport::Hit) -> bool {
+pub(crate) fn snap_as_face(app: &SolveApp, owner: &str, at: Vec3, kind: solidcraft_engine::snap::SnapKind, face: &crate::viewport::Hit) -> bool {
     use solidcraft_engine::snap::SnapKind;
     let crate::viewport::Hit::Face { body, index, .. } = face else { return false };
     if !matches!(kind, SnapKind::FaceCentre | SnapKind::Middle) || !faces_over_snaps(app) {
         return false;
     }
-    match crate::snap_wake::snapped(app, at).map(|(item, _)| item) {
+    match crate::snap_wake::snapped(app, owner, at).map(|(item, _)| item) {
         Some(Sel::Face { body: b, index: i, .. }) => kind == SnapKind::FaceCentre && b == body && i == index,
         Some(Sel::Edge { body: b, index: edge, .. }) if kind == SnapKind::Middle && b == body => {
             let st = crate::open_meshing::session_world(&app.session);

@@ -9797,7 +9797,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // middle of one of its edges, snaps there (`dialogs_align::snap_as_face`).
     let face_under = bestf.as_ref().map(|(_, h)| h);
     let woken = woken.into_iter().map(|(_, h, kind)| match (face_under, &h) {
-        (Some(face), Hit::Vertex { point, .. }) if crate::dialogs_align::snap_as_face(app, *point, kind, face) => face.clone(),
+        (Some(face), Hit::Vertex { body, point }) if crate::dialogs_align::snap_as_face(app, body, *point, kind, face) => face.clone(),
         _ => h,
     });
     hits.splice(0..0, woken);

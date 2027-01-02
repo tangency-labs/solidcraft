@@ -729,7 +729,7 @@ pub(crate) fn alternatives(s: &Session, hit: &Hit) -> Vec<(Hit, Sel)> {
 
 fn point_type(app: &SolveApp, hit: &Hit, sel: &Sel) -> Option<&'static str> {
     use solidcraft_engine::snap::SnapKind;
-    let Sel::Vertex { point, .. } = sel else { return None };
+    let Sel::Vertex { body: owner, point } = sel else { return None };
     if let Hit::Edge { body, index, .. } = hit {
         let world = crate::open_meshing::session_world(&app.session);
         let b = world.body(body)?;
@@ -739,7 +739,7 @@ fn point_type(app: &SolveApp, hit: &Hit, sel: &Sel) -> Option<&'static str> {
             "section.refs_at"
         });
     }
-    Some(match crate::snap_wake::snapped(app, *point).map(|(_, p)| p.kind) {
+    Some(match crate::snap_wake::snapped(app, owner, *point).map(|(_, p)| p.kind) {
         Some(SnapKind::Centre | SnapKind::FaceCentre) => "section.refs_centre",
         Some(SnapKind::Middle) => "section.refs_middle",
         _ => "ui.point",
