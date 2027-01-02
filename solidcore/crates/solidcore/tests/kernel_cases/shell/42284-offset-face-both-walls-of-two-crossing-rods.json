@@ -1,0 +1,92 @@
+{
+  "area": "shell",
+  "bodies": {
+    "b11": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b11"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b12"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b12"
+      ],
+      "op": "offset_faces",
+      "outputs": [
+        "b13"
+      ],
+      "params": {
+        "distance": -0.5,
+        "faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "at": [],
+              "index": 0
+            },
+            {
+              "at": [],
+              "index": 3
+            },
+            {
+              "at": [],
+              "index": 4
+            },
+            {
+              "at": [],
+              "index": 6
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "case": "42284-offset-face-both-walls-of-two-crossing-rods",
+  "expected": {
+    "area_mm2": 1893.1591146372125,
+    "body_count": 1,
+    "center_of_mass": [
+      0,
+      22,
+      30
+    ],
+    "faces": 8,
+    "method": "two rods R4 x 44, one along Y and one along X, their axes crossing at right angles at (0,22,30), the middle of both; the crossing splits each wall into two faces, and Offset Face moves all four in by 0.5, leaving two cylinders R3.5 x 44 with their caps where they were; the part the two cylinders share is the Steinmetz solid, volume 16*r^3/3 and surface 16*r^2, so V = 2*pi*r^2*L - 16*r^3/3 and A = 4*pi*r*L - 16*r^2 + 4*pi*r^2 (the four caps), with r = 3.5 and L = 44; faces 8 (four wall pieces, four caps); centroid (0,22,30) by symmetry",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#42284"
+    ],
+    "tolerance": {
+      "rel": 1e-06
+    },
+    "volume_mm3": 3157.97021390313,
+    "what": "Offset Face on both walls of two rods of one radius that cross at right angles (the edge where the two moved walls meet had no certified reach, so the move was refused)"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "42284-offset-face-both-walls-of-two-crossing-rods.bodies.json.gz",
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b13"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#42284"
+  ],
+  "ungraded": [],
+  "what": "Offset Face on both walls of two rods of one radius that cross at right angles (the edge where the two moved walls meet had no certified reach, so the move was refused)",
+  "why_not": []
+}
