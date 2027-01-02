@@ -25817,32 +25817,51 @@ fn ray_face(b: &ModelBody, o: Vec3, d: Vec3) -> Option<(f64, usize)> {
 /// so a sketch on a plate's face drills that plate rather than one across an air gap: `-n` (away
 /// from the plane's normal) if any spot touches material that way, else `+n` if any spot touches
 /// material that way. With no touching on either side it goes by the bodies ahead: `-n` if any
-/// spot has a body ahead that way, else `+n` if any has, else `-n`.
+/// spot has a body ahead that way, else `+n` if any has, else `-n`. A spot inside a body, its
+/// material on both sides of the plane, is drilled whichever way the holes go, so it chooses
+/// nothing, whatever faces of other bodies it touches: a point a hair under the face of a leaning
+/// sketch would turn the holes away from the points on the face or over it, which would then drill
+/// nothing. With every spot inside, `-n`. With `inside_chooses` (a hole that keeps the older choice,
+/// [`crate::SketchPoints::legacy_inside_points`]), a spot inside a body chooses too, as one that
+/// touches material on the `-n` side.
 /// The way holes at these points of a sketch drill (see [`sketch_hole_dir`]), flipped or not.
 /// None when the sketch or a point is not there.
 pub fn sketch_hole_direction(st: &ModelState, sketch: u64, ids: &[String], flip: bool) -> Option<Vec3> {
     let ss = st.sketch(sketch)?;
     let spots: Vec<Vec3> = ids.iter().map(|id| ss.sketch.point_by_ref(id).map(|p| ss.plane.to_world(p.pos))).collect::<Option<_>>()?;
-    let dir = sketch_hole_dir(st, spots.iter().copied(), ss.plane.normal(), &[]);
+    let dir = sketch_hole_dir(st, spots.iter().copied(), ss.plane.normal(), &[], false);
     Some(if flip { -dir } else { dir })
 }
 
-fn sketch_hole_dir(st: &ModelState, spots: impl Iterator<Item = Vec3> + Clone, n: Vec3, scope: &[String]) -> Vec3 {
+fn sketch_hole_dir(st: &ModelState, spots: impl Iterator<Item = Vec3>, n: Vec3, scope: &[String], inside_chooses: bool) -> Vec3 {
     let down = -n;
     let mut any_touch_up = false;
-    for p in spots.clone() {
+    // The spots inside no body: only they choose (every spot, with `inside_chooses`).
+    let mut not_inside = Vec::new();
+    for p in spots {
+        let (mut inside, mut touch_down, mut touch_up) = (false, false, false);
         for b in st.bodies.iter().filter(|b| in_hole_scope(scope, b)) {
             let sides = spot_touch_sides(b, p, n);
-            if sides.negative {
-                return down;
+            if sides.negative && sides.positive && !inside_chooses {
+                inside = true;
+                break;
             }
-            any_touch_up |= sides.positive;
+            touch_down |= sides.negative;
+            touch_up |= sides.positive;
         }
+        if inside {
+            continue;
+        }
+        if touch_down {
+            return down;
+        }
+        any_touch_up |= touch_up;
+        not_inside.push(p);
     }
     if any_touch_up {
         return n;
     }
-    let any_ahead = |d: Vec3| spots.clone().any(|p| spot_has_body_ahead(st, p, d, scope));
+    let any_ahead = |d: Vec3| not_inside.iter().any(|&p| spot_has_body_ahead(st, p, d, scope));
     if any_ahead(down) || !any_ahead(n) { down } else { n }
 }
 
@@ -25854,6 +25873,12 @@ fn hole_scope(f: &Feature) -> &[String] {
         FeatureKind::Hole { points: Some(sp), .. } if !sp.single && !f.participants.iter().any(|b| b == "*") => &f.participants,
         _ => &[],
     }
+}
+
+/// Whether the spots inside a body of a hole at sketch points choose its side, as they did before:
+/// a hole that keeps the older choice ([`crate::SketchPoints::legacy_inside_points`]).
+fn hole_inside_points_choose(f: &Feature) -> bool {
+    matches!(&f.kind, FeatureKind::Hole { points: Some(sp), .. } if sp.legacy_inside_points)
 }
 
 /// The bodies whose faces decide which way a hole placed at a position drills, where they pass
@@ -26414,7 +26439,7 @@ pub(crate) fn hole_spots<'a>(
             if v.is_empty() && !sp.ids.is_empty() {
                 return Err(DocError::Unknown(format!("sketch point(s) {} (none of the hole's points is left in its sketch)", backticked(&sp.ids))));
             }
-            let dir = sketch_hole_dir(st, v.iter().map(|spot| spot.at), ss.plane.normal(), hole_scope(f));
+            let dir = sketch_hole_dir(st, v.iter().map(|spot| spot.at), ss.plane.normal(), hole_scope(f), sp.legacy_inside_points);
             let dir = if sp.flip { -dir } else { dir };
             (v, dir)
         }
@@ -26697,7 +26722,7 @@ fn hole_spots_raw<'a>(
         Some(sp) if !sp.single => {
             let ss = require_sketch(doc, st, sp.sketch.0, "sketch")?;
             let v = sketch_hole_spots(sp, ss, 10_000);
-            let dir = sketch_hole_dir(st, v.iter().map(|spot| spot.at), ss.plane.normal(), hole_scope(f));
+            let dir = sketch_hole_dir(st, v.iter().map(|spot| spot.at), ss.plane.normal(), hole_scope(f), sp.legacy_inside_points);
             let dir = if sp.flip { -dir } else { dir };
             Ok((v, dir))
         }
@@ -39042,7 +39067,7 @@ fn pattern_hole_direction(
     let moved_dir = |n| crate::unit_direction(crate::apply_vector(transform, n)).ok_or_else(|| DocError::Invalid("hole direction".into()));
     let Some((normal, flip)) = sketch_side else { return moved_dir(dir) };
     let moved = spots.iter().map(|p| crate::apply_point(transform, p.at));
-    let side = sketch_hole_dir(st, moved, moved_dir(normal)?, hole_scope(src));
+    let side = sketch_hole_dir(st, moved, moved_dir(normal)?, hole_scope(src), hole_inside_points_choose(src));
     Ok(if flip { -side } else { side })
 }
 
@@ -40654,7 +40679,7 @@ fn replay_planned(
                         if record_probes {
                             probe_rays.extend(moved.clone().map(|q| (q, n)));
                         }
-                        let side = sketch_hole_dir(st, moved, n, hole_scope(src));
+                        let side = sketch_hole_dir(st, moved, n, hole_scope(src), hole_inside_points_choose(src));
                         if flip { -side } else { side }
                     }
                     None => crate::apply_vector(m, dir).normalized().ok_or_else(|| DocError::Invalid("hole direction".into()))?,

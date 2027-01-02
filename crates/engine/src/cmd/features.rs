@@ -10438,7 +10438,19 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             // With a `position` on a face as well, the point may lie off that face (#34771): the
             // hole is drilled where the point, moved along the hole's axis, meets the face.
             let onto_face = single && p.get("position").is_some_and(|v| !v.is_null());
-            Some((solidcraft_doc::SketchPoints { sketch: SketchId(sketch), ids, flip, single, onto_face, legacy_face_roles: false }, first, -n))
+            Some((
+                solidcraft_doc::SketchPoints {
+                    sketch: SketchId(sketch),
+                    ids,
+                    flip,
+                    single,
+                    onto_face,
+                    legacy_face_roles: false,
+                    legacy_inside_points: false,
+                },
+                first,
+                -n,
+            ))
         }
         _ => None,
     };
