@@ -1006,6 +1006,14 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         crate::dialogs_sheet::remember_profile_sketch(app, ctx, sheet, true);
     }
     note_rows(app, d, ui);
+    // The least wall to leave round a hole, checked on every rebuild; empty for none. Below the
+    // notes too: the Hole window scrolls to a new one, and a row more above it would push the sizes
+    // and the presets out of view.
+    if let Kind::Hole { opts, .. } = &mut d.kind {
+        let mut host =
+            super::tool_body::DesktopToolBody::new(ui, app.preferences.origin_plane_names.facing(&app.cam), app.issue_report.draft.is_none());
+        enter |= render(&mut host, [Field::expr("min_wall", "ui.hole_min_wall", &mut opts.min_wall, tr!("None"))]) | host.enter;
+    }
     enter
 }
 
@@ -1825,7 +1833,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 enter |= render(host, [Field::expr("allowance", "ui.hole_allowance", &mut opts.allowance, tr!("None"))]);
             }
             // A blind hole deeper than its body goes right through: said here while the depth is set, not on the
-            // finished hole.
+            // finished hole. A wall thinner than the least one asked for is said here too, before OK.
             if let Some(note) = app.preview.hole_past_body.as_deref() {
                 render(host, [Field::hint("hole_past_body", note)]);
             }

@@ -2916,6 +2916,40 @@ mod tests {
         assert!((area(&cold, "A") - got).abs() < 1e-6);
     }
 
+    /// #36093: a Surface Fillet too large for its sheets is refused for good in the first pass of a live
+    /// preview, as it is by OK, with "Certify geometry" on and off. The kernel sizes these itself, so
+    /// the radius that builds is named at once, also during a drag, with no search to leave for later.
+    /// The pass at rest says the same too: it runs as OK does, and builds no round OK refuses. Sheet A
+    /// is a strip 3 mm wide along the seam, plain and with a wider end.
+    #[test]
+    fn a_surface_fillet_too_large_says_in_both_previews_what_ok_says() {
+        let strip = json!([[0, 0], [40, 0], [40, 3], [0, 3]]);
+        let ending_wider = json!([[0, 0], [40, 0], [40, 6], [36, 6], [36, 3], [0, 3]]);
+        for (outline, certify) in [(&strip, true), (&strip, false), (&ending_wider, true), (&ending_wider, false)] {
+            solidcraft_kernel::rigor::following_designs(|| {
+                let mut s = Session::default();
+                s.doc_mut().certify_geometry = certify;
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Strip"}));
+                run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": "Strip", "body_name": "A"}));
+                sheet(&mut s, "XZ", "B", [0.0, 0.0], [40.0, 30.0]);
+                let fillet = json!({"a": {"body": "A", "point": [20, 1, 0]}, "b": {"body": "B", "point": [20, 0, 1]}, "radius": "5.5 mm"});
+                let cmds = [("surface.fillet".to_string(), fillet.clone())];
+                let Err(first) = s.preview_world_evaluated(&cmds) else { panic!("5.5 mm is past the strip") };
+                assert!(!first.is_unretried(), "{outline} {certify}: {first}");
+                assert!(!first.is_size_unsearched(), "{outline} {certify}: {first}");
+                let mut rested = s.scratch();
+                rested.model.set_preview_at_rest(true);
+                let Err(shown) = rested.preview_world_evaluated(&cmds) else { panic!("5.5 mm is past the strip") };
+                let said = s.execute("surface.fillet", &fillet).unwrap_err().to_string();
+                assert!(said.contains("it builds at a radius of 2.99"), "{outline} {certify}: {said}");
+                assert_eq!(first.to_string(), said, "{outline} {certify}: in the drag");
+                assert_eq!(shown.to_string(), said, "{outline} {certify}: at rest");
+            });
+        }
+    }
+
     /// SolidCraft #44305: Surface Fillet between a leaning flat sheet and a 5 mm trough near the
     /// largest radius that fits must decrease smoothly in area across `0.885..=0.920 mm`, without
     /// jumping at radii where the rational spine subdivides a segment to unfold its control net.
@@ -9921,6 +9955,209 @@ mod tests {
         assert!((thick - 600.0).abs() < 1e-6, "{thick}");
     }
 
+    /// A block of 60 x 30 x 10 mm with a round boss for each of `bosses` (x, radius, height), taken apart.
+    fn unstitched_bosses(bosses: &[(f64, f64, f64)]) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 30, "height": 10, "body_name": "Part", "name": "Block"}));
+        for (k, (x, radius, height)) in bosses.iter().enumerate() {
+            run(&mut s, "solid.cylinder", boss(&format!("Boss{}", k + 1), *x, *radius, *height));
+        }
+        run(&mut s, "surface.unstitch", json!({"body": "Part", "name": "Apart"}));
+        s
+    }
+
+    fn boss(name: &str, x: f64, radius: f64, height: f64) -> Value {
+        json!({"base": [x, 15, 10], "radius": radius, "height": height, "operation": "join", "targets": ["Part"], "name": name})
+    }
+
+    /// The area and the middle of body `name`, or `None` when it isn't there.
+    fn piece(s: &Session, name: &str) -> Option<(f64, solidcraft_kernel::api::Vec3)> {
+        let state = s.world_state().unwrap();
+        let body = &state.body(name)?.body;
+        Some((solidcraft_kernel::measure(body).unwrap().area, body.exact_bounds().unwrap().center()))
+    }
+
+    /// The name of the body with a middle at x = `x` and the area `area`.
+    fn piece_at(s: &Session, x: f64, area: f64) -> String {
+        let state = s.world_state().unwrap();
+        let found: Vec<String> = state
+            .bodies
+            .iter()
+            .map(|b| b.name.clone())
+            .filter(|n| piece(s, n).is_some_and(|(a, c)| (a - area).abs() < 1e-3 && (c.x - x).abs() < 1e-6))
+            .collect();
+        assert_eq!(found.len(), 1, "one piece of {area} mm² at x = {x}: {found:?}");
+        found[0].clone()
+    }
+
+    /// Whether body `name` is the side of a boss at `x` with this `radius` and `height`, moved up by 50 mm.
+    fn is_moved_side(s: &Session, name: &str, x: f64, radius: f64, height: f64) -> bool {
+        let area = 2.0 * std::f64::consts::PI * radius * height;
+        piece(s, name).is_some_and(|(a, c)| (a - area).abs() < 1e-6 && (c.x - x).abs() < 1e-6 && (c.z - (60.0 + height / 2.0)).abs() < 1e-6)
+    }
+
+    fn step_error(s: &Session, name: &str) -> Option<String> {
+        let f = s.doc.features.iter().find(|f| f.name == name).unwrap();
+        s.model.result(f.id).unwrap().error.clone()
+    }
+
+    const THREE_BOSSES: [(f64, f64, f64); 3] = [(15.0, 5.0, 6.0), (45.0, 4.0, 10.0), (30.0, 3.0, 14.0)];
+
+    /// #46046: a Move of the side of Boss2 (2π x 4 x 10 = 251.33 mm²) stays on it when Boss1, before the
+    /// Unstitch, is switched off, back on or deleted, when a boss is added before the others and when
+    /// two are put in another order. It went to the side of Boss3 (2π x 3 x 14 = 263.89 mm²).
+    #[test]
+    fn a_step_on_an_unstitched_piece_stays_on_it_when_a_feature_before_goes_or_comes() {
+        let mut s = unstitched_bosses(&THREE_BOSSES);
+        let side = piece_at(&s, 45.0, 80.0 * std::f64::consts::PI);
+        assert_eq!(side, "Body9");
+        run(&mut s, "solid.move", json!({"bodies": [side], "translate": [0, 0, 50], "name": "Up"}));
+        let stays = |s: &Session, when: &str| assert!(is_moved_side(s, "Body9", 45.0, 4.0, 10.0), "{when}: {:?}", piece(s, "Body9"));
+        stays(&s, "before");
+        let all: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        run(&mut s, "timeline.suppress", json!({"feature": "Boss1", "suppressed": true}));
+        stays(&s, "Boss1 off");
+        assert_eq!(s.world_state().unwrap().bodies.len(), 10);
+        run(&mut s, "timeline.suppress", json!({"feature": "Boss1", "suppressed": false}));
+        stays(&s, "Boss1 on again");
+        let again: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(all, again, "every piece has its name again");
+        run(&mut s, "timeline.rollback", json!({"feature": "Block"}));
+        run(&mut s, "solid.cylinder", boss("Early", 7.0, 2.0, 3.0));
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        stays(&s, "a boss added before the others");
+        assert!(!all.contains(&piece_at(&s, 7.0, 12.0 * std::f64::consts::PI)), "its side has a name of its own");
+        run(&mut s, "timeline.reorder", json!({"feature": "Boss3", "position": 2}));
+        stays(&s, "Boss3 before Boss1");
+        run(&mut s, "timeline.delete", json!({"feature": "Boss1"}));
+        stays(&s, "Boss1 deleted");
+        run(&mut s, "edit.undo", json!({}));
+        stays(&s, "and back");
+    }
+
+    /// #46046: the pieces of a boss added before the Unstitch don't take the name of a body a later
+    /// feature makes, and a step on that body stays on it.
+    #[test]
+    fn a_new_unstitched_piece_never_has_the_name_of_a_later_body() {
+        let mut s = unstitched_bosses(&THREE_BOSSES);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Aside"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 0], "p1": [110, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Aside", "distance": 5, "operation": "new", "name": "Later"}));
+        let later = piece_at(&s, 105.0, 400.0);
+        assert_eq!(later, "Body13");
+        run(&mut s, "solid.move", json!({"bodies": [later], "translate": [0, 0, 50], "name": "Up"}));
+        run(&mut s, "timeline.rollback", json!({"feature": "Block"}));
+        run(&mut s, "solid.cylinder", boss("Early", 7.0, 2.0, 3.0));
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        assert_eq!(step_error(&s, "Up"), None);
+        assert_eq!(piece_at(&s, 105.0, 400.0), "Body13");
+        assert!(piece(&s, "Body13").is_some_and(|(_, c)| (c.z - 52.5).abs() < 1e-6), "{:?}", piece(&s, "Body13"));
+        let side = piece_at(&s, 7.0, 12.0 * std::f64::consts::PI);
+        assert!(piece(&s, &side).is_some_and(|(_, c)| (c.z - 11.5).abs() < 1e-6), "{side} went up");
+    }
+
+    /// #46046: two bosses of one size are told apart by the features that made them.
+    #[test]
+    fn steps_on_unstitched_pieces_of_one_size_stay_apart() {
+        let mut s = unstitched_bosses(&[(10.0, 4.0, 10.0), (30.0, 4.0, 10.0), (50.0, 4.0, 10.0)]);
+        let side = |s: &Session, x| piece_at(s, x, 80.0 * std::f64::consts::PI);
+        let (second, third) = (side(&s, 30.0), side(&s, 50.0));
+        run(&mut s, "solid.move", json!({"bodies": [second], "translate": [0, 0, 50]}));
+        run(&mut s, "timeline.suppress", json!({"feature": "Boss1", "suppressed": true}));
+        assert!(is_moved_side(&s, &second, 30.0, 4.0, 10.0), "{:?}", piece(&s, &second));
+        assert_eq!(side(&s, 50.0), third);
+    }
+
+    /// #46046: a step on a piece whose face is gone, or cut in two, says so, and acts on no other piece.
+    #[test]
+    fn a_step_on_an_unstitched_piece_that_is_gone_says_so() {
+        let mut s = unstitched_bosses(&THREE_BOSSES);
+        run(&mut s, "solid.move", json!({"bodies": ["Body9"], "translate": [0, 0, 50], "name": "Up"}));
+        run(&mut s, "timeline.suppress", json!({"feature": "Boss2", "suppressed": true}));
+        assert_eq!(step_error(&s, "Up").as_deref(), Some("Body9 is not there: the face it was made from is gone"));
+        assert!(piece(&s, "Body9").is_none());
+        assert!(s.world_state().unwrap().bodies.iter().all(|b| b.body.exact_bounds().unwrap().max.z < 30.0), "nothing else went up");
+
+        // The top of the block, cut in two by a slot along y at x = 20..25 past the bosses.
+        let mut s = unstitched_bosses(&[(45.0, 4.0, 10.0)]);
+        let top = piece_at(&s, 30.0, 1800.0 - 16.0 * std::f64::consts::PI);
+        let before: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        run(&mut s, "solid.move", json!({"bodies": [top], "translate": [0, 0, 50], "name": "Up"}));
+        run(&mut s, "timeline.rollback", json!({"feature": "Boss1"}));
+        let slot = json!({"corner": [20, -1, 5], "length": 5, "width": 32, "height": 10, "operation": "cut", "targets": ["Part"], "name": "Slot"});
+        run(&mut s, "solid.box", slot);
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        assert_eq!(step_error(&s, "Up"), Some(format!("{top} is not there: the face it was made from is cut into several")));
+        let (left, right) = (piece_at(&s, 10.0, 600.0), piece_at(&s, 42.5, 1050.0 - 16.0 * std::f64::consts::PI));
+        assert!(!before.contains(&left) && !before.contains(&right), "{left}, {right}: neither half has an old name");
+        run(&mut s, "timeline.delete", json!({"feature": "Slot"}));
+        assert_eq!(step_error(&s, "Up"), None);
+        assert!(piece(&s, &top).is_some_and(|(_, c)| (c.z - 60.0).abs() < 1e-6));
+    }
+
+    /// #46046: a design saved without the faces of its pieces opens with the names it has, and its first
+    /// edit here stores them, in that edit's own undo step.
+    #[test]
+    fn an_older_designs_unstitched_pieces_keep_their_names_from_the_first_edit_on() {
+        let mut s = unstitched_bosses(&THREE_BOSSES);
+        run(&mut s, "solid.move", json!({"bodies": ["Body9"], "translate": [0, 0, 50]}));
+        let mut doc = (*s.doc).clone();
+        for f in &mut doc.features {
+            f.pieces_by_face.clear();
+        }
+        let mut opened = Session::opened(doc.clone(), None);
+        assert_eq!(*opened.doc, doc, "opening stores nothing");
+        assert!(!opened.is_dirty());
+        run(&mut opened, "timeline.suppress", json!({"feature": "Boss1", "suppressed": true}));
+        assert!(is_moved_side(&opened, "Body9", 45.0, 4.0, 10.0), "{:?}", piece(&opened, "Body9"));
+        run(&mut opened, "edit.undo", json!({}));
+        assert_eq!(*opened.doc, doc, "undo takes it back");
+    }
+
+    /// #46046: a version that counts the pieces opens a design that names them by their faces, switches
+    /// Boss1 off and moves the new Body9, the side of Boss3 there. Opened here, that Move stays where
+    /// that version had it, and from the next edit on the pieces go by their faces again.
+    #[test]
+    fn unstitched_pieces_counted_in_between_by_an_older_version_stay_as_it_saved_them() {
+        let mut s = unstitched_bosses(&THREE_BOSSES);
+        run(&mut s, "timeline.suppress", json!({"feature": "Boss3", "suppressed": true}));
+        run(&mut s, "timeline.suppress", json!({"feature": "Boss3", "suppressed": false}));
+        let kept = s.doc.features.iter().find(|f| f.name == "Apart").unwrap().pieces_by_face.clone();
+        assert_eq!(kept.len(), 12);
+        // What the older version does: it counts, and keeps the field it doesn't know.
+        let mut doc = (*s.doc).clone();
+        doc.features.iter_mut().for_each(|f| f.pieces_by_face.clear());
+        let mut older = Session::opened(doc, None);
+        let boss1 = older.doc.features.iter().find(|f| f.name == "Boss1").unwrap().id;
+        let mut doc = (*older.doc).clone();
+        doc.feature_mut(boss1).unwrap().suppressed = true;
+        older.set_doc(doc);
+        older.refresh();
+        run(&mut older, "solid.move", json!({"bodies": ["Body9"], "translate": [0, 0, 50]}));
+        let saved = |s: &Session| is_moved_side(s, "Body9", 30.0, 3.0, 14.0);
+        assert!(saved(&older), "{:?}", piece(&older, "Body9"));
+        let mut doc = (*older.doc).clone();
+        doc.features.iter_mut().filter(|f| f.name == "Apart").for_each(|f| f.pieces_by_face.clone_from(&kept));
+
+        let mut opened = Session::opened(doc, None);
+        assert!(saved(&opened), "{:?}", piece(&opened, "Body9"));
+        run(&mut opened, "timeline.suppress", json!({"feature": "Boss2", "suppressed": true}));
+        assert!(saved(&opened), "Boss2 off: {:?}", piece(&opened, "Body9"));
+    }
+
+    /// #46046: a renamed piece keeps its new name, and so does one renamed while its face was gone and back.
+    #[test]
+    fn a_renamed_unstitched_piece_keeps_its_name() {
+        let mut s = unstitched_bosses(&THREE_BOSSES);
+        run(&mut s, "body.rename", json!({"body": "Body9", "name": "Skin"}));
+        run(&mut s, "solid.move", json!({"bodies": ["Skin"], "translate": [0, 0, 50]}));
+        for (boss, off) in [("Boss1", true), ("Boss2", true), ("Boss2", false)] {
+            run(&mut s, "timeline.suppress", json!({"feature": boss, "suppressed": off}));
+        }
+        assert!(is_moved_side(&s, "Skin", 45.0, 4.0, 10.0), "{:?}", piece(&s, "Skin"));
+    }
+
     /// #42831: opening a design saved before deterministic Unstitch ordering whose saved `Body1`
     /// and `Body2` are in the opposite order keeps later steps (`Thicken` on `Body2`) on the exact
     /// piece they were made on, with no stale-body warning, and keeps following subsequent edits.
@@ -9944,7 +10181,10 @@ mod tests {
         let unstitch_id = s.doc.features.last().unwrap().id;
         {
             let mut doc = (*s.doc).clone();
-            doc.feature_mut(unstitch_id).unwrap().body_names = vec!["Body2".into(), "Body1".into()];
+            let f = doc.feature_mut(unstitch_id).unwrap();
+            f.body_names = vec!["Body2".into(), "Body1".into()];
+            // Saved before the pieces' faces were kept.
+            f.pieces_by_face.clear();
             s.set_doc(doc);
             s.refresh();
         }

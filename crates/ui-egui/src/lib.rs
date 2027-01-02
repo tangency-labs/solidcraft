@@ -3591,7 +3591,9 @@ impl SolveApp {
         let r = match r {
             Ok(v) if id.starts_with("settings.profile.") => settings_profiles::command(self, id, &v),
             // So do the library places.
-            Ok(v) if id.starts_with("library.places.") => library_places::command(self, id, &v),
+            Ok(v) if id.starts_with("library.places.") => {
+                library_places::command(&mut self.session, &mut self.preferences, &mut self.library_places, id, &v)
+            }
             // A library write read its library again: the app keeps that.
             Ok(v) if library_places::writes(id) => {
                 library_places::adopt(&self.session, &mut self.library_places);
@@ -5236,7 +5238,7 @@ impl SolveApp {
     pub(crate) fn interactive(&self, id: &str) -> bool {
         matches!(id, "form.prototype.create" | "form.pipe" | "form.extrude" | "form.revolve" | "form.surface")
             || tools::Tool::for_command(id).is_some()
-            || dialogs::Dialog::for_command(self, id).is_some()
+            || dialogs::Dialog::opens_for(self, id)
     }
 
     /// Does `start` do something of its own with `id`, rather than run it with no values: open a
@@ -8732,7 +8734,7 @@ pub fn now_ms() -> f64 {
     use web_time::{SystemTime, UNIX_EPOCH};
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
     #[cfg(test)]
-    let ms = ms + test_support::wall_clock_skipped_ms();
+    let ms = test_support::wall_clock_stopped_at().unwrap_or(ms) + test_support::wall_clock_skipped_ms();
     ms
 }
 

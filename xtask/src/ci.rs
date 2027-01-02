@@ -56,6 +56,7 @@ pub const PATH_GATES: &[Gate] = &[
             "crates/doc/src/drawing/format/**",
             "crates/doc/build.rs",
             "scripts/fold-format-pending.sh",
+            "scripts/format-names-in-tests.py",
             "scripts/test-format-pending.sh",
         ],
         what: "design-format change files",

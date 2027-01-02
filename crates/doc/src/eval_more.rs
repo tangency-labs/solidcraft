@@ -422,15 +422,29 @@ pub(super) fn eval(
                         );
                     }
                 }
-            } else if let Some(floors) = floors {
+            } else {
+                // A deboss sunk from a sketch inside the material opens on no face: a closed
+                // cavity, which nothing shows. Said as a Cut says its own (`note_cut_cavity`). Where
+                // the cut also left a body in pieces, what is missing from one of them is not what
+                // the cut took, so no figure is given.
+                let whole = st.bodies.len() == before.len();
                 for (name, old) in &named {
-                    if st.body(name).is_some_and(|b| old.same(&b.body)) {
-                        continue;
+                    if let Some(now) = st.body(name).filter(|now| gained_void(old, &now.body)) {
+                        let taken = if whole { taken_note(old, &now.body) } else { String::new() };
+                        append_warning(warning, DEBOSS_CAVITY.on(name, &taken));
                     }
-                    // Every body the cut left of this one, its separate pieces among them.
-                    let left: Vec<_> = st.bodies.iter().map(|b| b.traced().lineage).filter(|l| l.as_ref().is_none_or(|l| is_of(l, name))).collect();
-                    if floor_left(&left.iter().map(Option::as_ref).collect::<Vec<_>>(), &floors) == Some(false) {
-                        append_warning(warning, deboss_through_note(name, d));
+                }
+                if let Some(floors) = floors {
+                    for (name, old) in &named {
+                        if st.body(name).is_some_and(|b| old.same(&b.body)) {
+                            continue;
+                        }
+                        // Every body the cut left of this one, its separate pieces among them.
+                        let left: Vec<_> =
+                            st.bodies.iter().map(|b| b.traced().lineage).filter(|l| l.as_ref().is_none_or(|l| is_of(l, name))).collect();
+                        if floor_left(&left.iter().map(Option::as_ref).collect::<Vec<_>>(), &floors) == Some(false) {
+                            append_warning(warning, deboss_through_note(name, d));
+                        }
                     }
                 }
             }
@@ -5822,7 +5836,7 @@ pub(super) fn surface_prism_cut(
                 }
             }
         }
-        crate::sheet_surface_cuts::keep_overhangs(sk, &mut out).map_err(|e| DocError::Invalid(e.to_string()))?;
+        crate::sheet_surface_cuts::keep_overhangs(sk, &mut out, tol).map_err(|e| DocError::Invalid(e.to_string()))?;
         plans.push((i, out));
     }
     let letters = cut.letters();
