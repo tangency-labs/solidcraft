@@ -97,7 +97,8 @@ a design with hundreds of bodies.
   the bodies that lacked it as rebuilt and tells you; Undo shows them as they were saved.
   A body you changed before the rebuild ended isn't kept: you see your edit, and SolidCraft
   says so. To see it as it was saved, open the file again before you save over it. Later edits
-  of earlier features don't change a kept body, and SolidCraft says so. To see them, click
+  of earlier features don't change a kept body, and SolidCraft says so, also when you delete or
+  suppress a step it couldn't rebuild, and each time you open the design again. To see them, click
   **Use Rebuilt Body** in the message,
   or right-click the feature named after the body (**Body1 Saved Model**) in the History.
   If it can't keep a body's saved shape, it shows that body as rebuilt and warns you.

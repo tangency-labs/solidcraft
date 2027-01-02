@@ -2785,6 +2785,42 @@ fn a_join_in_the_flat_is_kept_like_a_cut() {
     }
 }
 
+/// A plate joined one sheet thick in the plane of a panel and drawn over the sheet's edge is in the
+/// flat pattern as one that only touches the edge is: the two leave the same part (#15191). One that
+/// also fills a pocket in the panel is not, and says so.
+#[test]
+fn a_plate_joined_over_the_sheets_edge_is_in_the_flat() {
+    let t = 2.5;
+    let plate = |s: &mut Session, name: &str, corners: [[f64; 2]; 2], height: f64, operation: &str| {
+        let [[x0, y0], [x1, y1]] = corners;
+        run(s, "sketch.create", json!({"plane": "XY", "name": name}));
+        run(s, "sketch.line", json!({"points": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], "closed": true}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": name, "distance": height, "operation": operation}))
+    };
+    // x from: on the edge at 80, over it by 1 and by 10, and right across the sheet; what is new.
+    for (x0, new) in [(80.0, 200.0), (79.0, 200.0), (70.0, 200.0), (-5.0, 250.0)] {
+        let mut s = Session::default();
+        base(&mut s, 80.0, 50.0);
+        // A flange on the edge beside it: the sheet has a bend, and stays folded.
+        run(&mut s, "sheet.flange", json!({"edges": [[40, 50, t]], "height": 20}));
+        let folded = volume(&mut s);
+        let out = plate(&mut s, "Plate", [[x0, 10.0], [100.0, 20.0]], t, "join");
+        assert!(out["warning"].is_null(), "{x0}: {out}");
+        assert!(rel(volume(&mut s), folded + new * t) < 1e-9, "{x0}: {}", volume(&mut s));
+        let wide = flat(&mut s)["flat_size_mm"][0].as_f64().unwrap_or(0.0);
+        assert!((wide - (100.0 - x0.min(0.0))).abs() < 1e-9, "{x0}: {wide}");
+    }
+    // A pocket 1 mm deep under it: joined, the plate fills what the outline doesn't show.
+    let mut s = Session::default();
+    base(&mut s, 80.0, 50.0);
+    plate(&mut s, "Pocket", [[72.0, 12.0], [76.0, 16.0]], 1.0, "cut");
+    let pocketed = volume(&mut s);
+    let out = plate(&mut s, "Plate", [[70.0, 10.0], [100.0, 20.0]], t, "join");
+    assert!(rel(volume(&mut s), pocketed + 200.0 * t + 16.0) < 1e-9, "{}", volume(&mut s));
+    assert!(out["warning"].as_str().is_some_and(|w| w.contains("can't include this change")), "{out}");
+}
+
 /// A plate (15, -20) (0, 0) (-100, 0) (-100, -20) with a 20 mm inside flange on its slanted edge
 /// (2 mm sheet, R 2, K 0.5: the folded sheet holds its flat area times the thickness), unfolded,
 /// and a triangle cut out with a corner on the bend line: where the line ends on the plate's
@@ -18540,6 +18576,57 @@ fn a_hole_beside_a_sharply_folded_bend_cuts_no_slit_in_it() {
             run(&mut s, "sheet.refold", json!({}));
             let refolded = exact_volume(&s);
             assert!((folded - refolded - hole).abs() < 0.01, "{case}: folded again it lost {}", folded - refolded);
+        }
+    }
+}
+
+/// A 100 x 60 base with an edge flange, unfolded, and one hole cut in the flat that touches a bend
+/// line from its panel, or runs over the line by a hair: a round one of radius 12, and a square one
+/// with a corner on the line. It is one hole of the drawn shape in the flat, with no speck of its
+/// own in the bend and no nick where it crosses the line. The bend starts (R + t) tan(angle / 2)
+/// short of the base's edge and is angle (R + K t) wide in the flat. The flat loses the hole's area
+/// times the thickness, π 12² t or 100 t, and so does the sheet folded again if the hole only
+/// touches the line.
+#[test]
+fn a_hole_that_touches_a_bend_line_cuts_no_speck_in_the_bend() {
+    let half_diagonal = 50.0_f64.sqrt();
+    for (t, radius, k, degrees) in [(0.8, 0.4, 0.31, 15.0_f64), (1.5, 0.825, 0.44, 60.0), (1.0, 1.0, 0.31, 95.0)] {
+        let turn = degrees.to_radians();
+        let start = 100.0 - (radius + t) * (turn / 2.0).det_tan();
+        let end = start + turn * (radius + k * t);
+        for (round, reach, hole) in [(true, 12.0, PI * 144.0 * t), (false, half_diagonal, 100.0 * t)] {
+            for over in [0.0, 0.003, 0.01] {
+                for x in [start - reach + over, end + reach - over] {
+                    let case = format!("{degrees}°, round {round}, {over} over, at x {x}");
+                    let mut s = Session::default();
+                    run(&mut s, "sheet.manage_rules", json!({"name": "r", "thickness": t, "k_factor": k, "bend_radius": radius, "active": true}));
+                    base(&mut s, 100.0, 60.0);
+                    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 0]], "height": 60, "angle": format!("{degrees} deg")}));
+                    let folded = exact_volume(&s);
+                    run(&mut s, "sheet.unfold", json!({"fixed": [1, 30, t]}));
+                    let flat = exact_volume(&s);
+                    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+                    if round {
+                        run(&mut s, "sketch.circle.center", json!({"center": [x, 30], "radius": reach}));
+                    } else {
+                        let corners = json!([[x - reach, 30], [x, 30.0 - reach], [x + reach, 30], [x, 30.0 + reach]]);
+                        run(&mut s, "sketch.line", json!({"points": corners, "closed": true}));
+                    }
+                    run(&mut s, "sketch.finish", json!({}));
+                    run(&mut s, "solid.extrude", json!({"sketch": "Hole", "distance": 4, "direction": "symmetric", "operation": "cut"}));
+                    let cut = exact_volume(&s);
+                    run(&mut s, "sheet.refold", json!({}));
+                    let refolded = exact_volume(&s);
+                    assert!((flat - cut - hole).abs() < 1e-5, "{case}: the flat lost {}, not {hole}", flat - cut);
+                    if over == 0.0 {
+                        assert!((folded - refolded - hole).abs() < 1e-5, "{case}: folded again it lost {}, not {hole}", folded - refolded);
+                    }
+                    let pattern = run(&mut s, "sheet.flat_pattern", json!({"summary": true}));
+                    let shapes = pattern["cutout_shapes"].as_array().unwrap();
+                    assert_eq!(shapes.len(), 1, "{case}: {shapes:?}");
+                    assert_eq!(shapes[0]["circle"].is_object(), round, "{case}: {shapes:?}");
+                }
+            }
         }
     }
 }

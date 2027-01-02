@@ -906,6 +906,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             drilled_then_sized: _,
             far: _,
             clearance: _,
+            min_wall: _,
             allowance: _,
         } => {
             no_edge_attachments(f)
@@ -1646,6 +1647,7 @@ pub(super) fn same_feature(a: &Feature, b: &Feature) -> bool {
         pattern_names_in_order,
         pattern_names_by_place,
         names_by_pick,
+        pieces_by_face,
         copy_places,
         inactive_pattern_pieces: _, // Only used to settle names after rebuilding.
         made_component,
@@ -1702,6 +1704,7 @@ pub(super) fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place
         && *names_by_pick == b.names_by_pick
+        && *pieces_by_face == b.pieces_by_face
         && *copy_places == b.copy_places
         && *made_component == b.made_component
         && *link_faces == b.link_faces

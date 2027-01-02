@@ -5,7 +5,8 @@
 use solidcraft_kernel::{Body, PointClass};
 
 use super::{
-    DEFAULT_REACH_MM, FilletPick, OFF_JOINT, Picked, TOUCH, box_beyond, dot, faces_meet, joint_faces, on_face, picked, vadd, vscale, vsub, vunit,
+    DEFAULT_REACH_MM, FilletPick, OFF_JOINT, Picked, TOUCH, box_beyond, distance_within, dot, faces_meet, joint_faces, on_face, picked, vadd, vscale,
+    vsub, vunit,
 };
 use crate::weld::{WeldPick, WeldSettings};
 
@@ -157,7 +158,7 @@ pub(super) fn across_a_gap(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<
 }
 
 /// A fillet clicked on the outer edges or the outer faces of two plates at an open corner, as picked on
-/// their ends, whose corner it fills. `None` for every other weld.
+/// their ends, whose corner it fills. `None` for every other weld, and for edges that lie on another part.
 pub(super) fn by_outer_picks(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<WeldSettings> {
     if s.weld_type != "fillet" {
         return None;
@@ -166,6 +167,11 @@ pub(super) fn by_outer_picks(s: &WeldSettings, parts: &[(&str, &Body)]) -> Optio
     let [a, b] = line[..] else { return None };
     let (p, q) = (a.at?, b.at?);
     if a.part == b.part || a.edge != b.edge {
+        return None;
+    }
+    // (nor an edge that lies on another part, which it names the joint with: two stiffeners on their plate, W238)
+    let other = |i: usize| i != a.part && i != b.part;
+    if a.edge && parts.iter().enumerate().any(|(i, (_, body))| other(i) && [p, q].iter().any(|&at| distance_within(body, at, TOUCH) <= TOUCH)) {
         return None;
     }
     let ends: Vec<[usize; 2]> = if a.edge {

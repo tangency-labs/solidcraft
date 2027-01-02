@@ -6659,6 +6659,33 @@ fn a_cut_that_splits_a_body_says_so_in_its_result() {
     }
 }
 
+/// #45011: a join that leaves an extra body beside its target warns of it, which `run` prints, and
+/// still says it in `note`. The cube is 20³ = 8000 mm³ on z from -10 to 10. The first rod, radius 4 and
+/// 10 long with its axis at z = 14, touches its top along a line: π·16·10 = 503 mm³ of its own. The
+/// second, radius 3 and 3 long on the same axis, stands on the first one's end, 1 mm over the cube:
+/// π·9·3 = 85 mm³. One that reaches into the cube makes one body, and a cut's pieces stay a note.
+#[test]
+fn a_join_that_leaves_an_extra_body_warns_of_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"center": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "Cube"}));
+    let mut rod = |x: i32, height: i32, radius: i32, z: i32| {
+        let p = json!({"base": [x, 0, z], "axis": "X", "height": height, "radius": radius, "operation": "join", "targets": ["Cube"]});
+        run(&mut s, "solid.cylinder", p)
+    };
+    for (r, extra) in [(rod(-5, 10, 4, 14), "`Cube (1)` (503 mm³)"), (rod(5, 3, 3, 14), "`Cube (2)` (85 mm³)")] {
+        let note = format!("`Cube` was split into 2 bodies: `Cube` (8,000 mm³) and {extra}.");
+        assert_eq!(r["note"], json!(note), "{r}");
+        assert_eq!(r["warning"], json!(format!("the join left more than one body. {note}")), "{r}");
+    }
+    let one = rod(8, 10, 3, 0);
+    assert!(one["warning"].is_null() && one.get("note").is_none(), "one body: {one}");
+    let slot = json!({"corner": [-1, -15, -15], "length": 2, "width": 30, "height": 24, "operation": "cut", "targets": ["Cube"]});
+    run(&mut s, "solid.box", slot);
+    let through = json!({"corner": [-1, -15, 8], "length": 2, "width": 30, "height": 3, "operation": "cut", "targets": ["Cube"]});
+    let cut = run(&mut s, "solid.box", through);
+    assert!(cut["note"].as_str().is_some_and(|n| n.contains("was split into 2 bodies")) && cut["warning"].is_null(), "a cut: {cut}");
+}
+
 /// #38045: a 50 × 50 × 10 block with a 16 × 12 pocket 4 deep whose floor is a freeform face, one
 /// corner of it 0.4 mm up, shelled 1 mm with its top open. A tray and a loose cup round the
 /// pocket come out, and with "Certify geometry" off, as in the app, the cup keeps that its
@@ -7854,12 +7881,14 @@ mod countersink_seat_saved;
 mod cove_round_past_strip_saved;
 mod crossed_rods_saved;
 mod crossing_cylinders_touching_saved;
+mod crossing_rods_saved;
 mod crowned_patch_walls;
 mod cube_hair_notch_saved;
 mod curvature_mitre_saved;
 mod curvature_radius;
 mod curved_seam_round;
 mod cut_a_hair_off_two_ways;
+mod cut_hole_clips_rod_saved;
 mod cut_join_copies;
 mod cut_round_press_pull_saved;
 mod cylinder_join_lost_saved;
@@ -7902,6 +7931,7 @@ mod graze_side_saved;
 mod groove_a_hair_beside_a_disc;
 mod grown_dome_flat_cap_saved;
 mod hair_offset_cut_saved;
+mod half_ball_inside_out_import_saved;
 mod hole_across_two_breaks_saved;
 mod hole_touches_bore_saved;
 mod hole_wider_than_pocket_saved;
@@ -7964,6 +7994,7 @@ mod nut_chamfer_saved;
 mod offset_after_curvature_corner_saved;
 mod offset_behind_bend_saved;
 mod offset_blunt_rounds_saved;
+mod offset_curve_past_a_seam_saved;
 mod offset_face_keeps_bends_saved;
 mod offset_face_ring_saved;
 mod offset_face_round_past_corner;
@@ -8043,6 +8074,7 @@ mod shell_one_face_round;
 mod shell_outward_void_saved;
 mod shell_post_with_a_side_boss;
 mod shell_ring_open_end_saved;
+mod shell_ring_round_read_back_saved;
 mod shell_round_past_corner_saved;
 mod shell_strip_beside_hole_saved;
 mod shell_thin_rounds_saved;
@@ -8106,6 +8138,7 @@ mod trim_further_side;
 mod trim_past_a_sharp_corner_saved;
 mod trim_three_kept_end_saved;
 mod tspline_sheets_saved;
+mod tube_trim_extended_saved;
 mod tube_under_a_fillet;
 mod turned_pocket_wall_lost_saved;
 mod uprights_between_unequal_rims_saved;
@@ -9206,6 +9239,7 @@ fn hostile_params_never_panic() {
         "measure",
         "members",
         "mid",
+        "min_wall",
         "minor",
         "minor_radius",
         "mode",
@@ -15889,6 +15923,103 @@ fn measuring_an_assembly_past_the_walks_limit_says_bodies_are_left_out() {
     }
     let named = run(&mut s, "inspect.measure", json!({"bodies": ["Base"]}));
     assert!(named.get("warnings").is_none(), "{named}");
+}
+
+/// Give the block a chain of parents without asking for geometry for each copy in the chain.
+fn repeated_block(widths: &[usize]) -> Session {
+    let mut s = Session::default();
+    let (part, first) = block_in_component(&mut s);
+    let doc = s.doc_mut();
+    let mut parent = 0;
+    for (level, &width) in widths.iter().enumerate() {
+        let component = if level + 1 == widths.len() {
+            doc.components.iter_mut().find(|c| c.id == part).unwrap().parent = parent;
+            doc.occurrences.iter_mut().find(|o| o.id == first).unwrap().parent = parent;
+            part
+        } else {
+            doc.add_component(Some(&format!("Group{level}")), parent).unwrap()
+        };
+        for _ in 1..width {
+            doc.add_occurrence(component, parent, solidcraft_doc::IDENTITY).unwrap();
+        }
+        parent = component;
+    }
+    s
+}
+
+#[test]
+fn measure_counts_and_pages_millions_of_placed_bodies() {
+    for first in [10usize, 20] {
+        let mut s = repeated_block(&[first, 10, 10, 10, 10, 10]);
+        let total = first * 100_000;
+        let count = run(&mut s, "inspect.measure", json!({"count_only": true}));
+        assert_eq!(count["body_count"], total);
+        assert!(count["warnings"][0].as_str().unwrap().contains("geometry measurements"));
+        // Parents expand last to first. Their final ten children are the first parent's
+        // ten blocks in document order, starting with the block that keeps its own name.
+        let tail = run(&mut s, "inspect.measure", json!({"names_only": true, "offset": total - 10, "limit": usize::MAX}));
+        assert_eq!(tail["body_count"], total);
+        assert_eq!(tail["warnings"], count["warnings"]);
+        assert_eq!(tail["truncated"], false);
+        assert_eq!(tail["bodies"].as_array().unwrap().len(), 10);
+        assert_eq!(tail["bodies"][0], json!({"name": "Block", "definition": "Block"}));
+        assert_eq!(tail["bodies"][9], json!({"name": "Block (Group0:1/Group1:1/Group2:1/Group3:1/Group4:1/Part:10)", "definition": "Block"}));
+        let beyond = run(&mut s, "inspect.measure", json!({"names_only": true, "offset": total + 1, "limit": 1}));
+        assert_eq!(beyond["offset"], total + 1);
+        assert_eq!(beyond["bodies"], json!([]));
+        assert_eq!(beyond["truncated"], false);
+    }
+}
+
+#[test]
+fn measure_name_pages_follow_the_world_across_siblings_and_nested_copies() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "Base"}));
+    let (part, _) = block_in_component(&mut s);
+    run(&mut s, "component.activate", json!({"component": part}));
+    let cap = run(&mut s, "component.create", json!({"name": "Cap"}))["component"].as_u64().unwrap();
+    for (i, name) in ["Left", "Right"].iter().enumerate() {
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [10 * i, 0, 0], "operation": "new", "body_name": name}));
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let doc = s.doc_mut();
+    doc.add_occurrence(part, 0, solidcraft_doc::IDENTITY).unwrap();
+    doc.add_occurrence(cap, part, solidcraft_doc::IDENTITY).unwrap();
+    // Duplicate occurrence labels exercise the world's disambiguated names.
+    for child in doc.occurrences.iter_mut().filter(|o| o.component == cap) {
+        child.name = "Cap".into();
+    }
+    let whole = run(&mut s, "inspect.measure", json!({"names_only": true}));
+    let expected = whole["bodies"].as_array().unwrap();
+    assert_eq!(expected.len(), 1 + 2 + 2 * 2 * 2);
+    assert_eq!(run(&mut s, "inspect.measure", json!({"count_only": true})), json!({"body_count": expected.len()}));
+    for offset in 0..=expected.len() {
+        let end = (offset + 3).min(expected.len());
+        let page = run(&mut s, "inspect.measure", json!({"names_only": true, "limit": 3, "offset": offset}));
+        assert_eq!(page["bodies"].as_array().unwrap(), &expected[offset..end]);
+        assert_eq!(page["truncated"], end < expected.len());
+        assert!(page.get("warnings").is_none());
+    }
+}
+
+#[test]
+fn measure_keeps_the_bounded_walk_on_a_cycle_or_body_count_overflow() {
+    let mut s = repeated_block(&[1]);
+    let doc = s.doc_mut();
+    let mut cycle = doc.occurrences[0].clone();
+    cycle.id += 100;
+    cycle.parent = cycle.component;
+    doc.occurrences.push(cycle);
+    let last = solidcraft_doc::MAX_PLACEMENT_DEPTH;
+    let page = run(&mut s, "inspect.measure", json!({"names_only": true, "offset": last, "limit": 1}));
+    assert_eq!(page["body_count"], last + 1);
+    assert_eq!(page["bodies"].as_array().unwrap().len(), 1);
+    assert!(page["warnings"][0].as_str().unwrap().contains("left out"));
+    // 10^20 exceeds even a 64-bit body count. Keep the original walk's partial count.
+    let mut overflow = repeated_block(&[10; 20]);
+    let count = run(&mut overflow, "inspect.measure", json!({"count_only": true}));
+    assert!(count["body_count"].as_u64().unwrap() < 100_000);
+    assert_eq!(count["warnings"], page["warnings"]);
 }
 
 /// The same for a body moved into a component after it was made.
@@ -29417,4 +29548,45 @@ fn a_set_screw_in_a_hole_into_a_cross_bore_follows_the_plate() {
     assert_eq!(joint["a"]["snap"]["type"], "circle_center", "{joint}");
     let z = joint["a"]["frame"]["origin"][2].as_f64().unwrap_or(f64::NAN);
     assert!((z - 8.0).abs() < 1e-6, "the screw stays at z = {z}");
+}
+
+/// A true/false option that is on when left out is refused when it is neither: read as left out,
+/// `"false"` switched the option on.
+#[test]
+fn a_flag_that_is_neither_true_nor_false_is_refused_not_read_as_on() {
+    let mut s = Session::default();
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "7 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": "10 mm"}));
+    let refused = |s: &mut Session, id: &str, p: Value, key: &str| {
+        let before = (*s.doc).clone();
+        let error = s.execute(id, &p).expect_err(id).to_string();
+        assert!(error.contains(&format!("`{key}` must be true or false")), "{id}: {error}");
+        assert!(*s.doc == before, "{id} changed the design");
+    };
+    refused(&mut s, "contact.enable_sets", json!({"enabled": "false"}), "enabled");
+    refused(&mut s, "parameters.favorite", json!({"name": "w", "favorite": "false"}), "favorite");
+    refused(&mut s, "component.capture_position", json!({"timeline": 0}), "timeline");
+    // `"false"` kept the history the caller wanted left out of the package.
+    let package = std::env::temp_dir().join(format!("solidcraft-flag-{}.sczip", std::process::id()));
+    refused(&mut s, "file.package", json!({"path": package.to_string_lossy(), "keep_history": "false"}), "keep_history");
+    assert!(!package.exists());
+    refused(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 1, "tangent_chain": "false"}), "tangent_chain");
+    refused(&mut s, "solid.chamfer", json!({"edges": [[20, 0, 10]], "distance": 1, "tangent_chain": "false"}), "tangent_chain");
+    // Faces picked in place of edges read the flag on another path.
+    refused(&mut s, "solid.fillet", json!({"faces": [[20, 10, 10]], "radius": 1, "tangent_chain": "false"}), "tangent_chain");
+    // `"false"` made the capturing move the caller asked not to make.
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].clone();
+    let until = json!({"occurrence": part, "translate": [1, 0, 0], "until_contact": {}, "capture": "false"});
+    refused(&mut s, "occurrence.move", until, "capture");
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 40], [30, 40]]}))["created"]["curves"][0].clone();
+    refused(&mut s, "sketch.offset", json!({"curves": [line.clone()], "distance": 3, "chain": "false"}), "chain");
+    refused(&mut s, "sketch.move", json!({"curves": [line], "translate": [1, 0], "rotate_constraints": "false"}), "rotate_constraints");
+    // Left out or given as null, the option is on, as before.
+    assert_eq!(run(&mut s, "contact.enable_sets", json!({"enabled": null}))["enabled"], true);
+    assert_eq!(run(&mut s, "contact.enable_sets", json!({"enabled": false}))["enabled"], false);
 }

@@ -1240,6 +1240,9 @@ fn timeline_steps(
                         o.insert("length".into(), json!(length));
                     }
                     o.insert("name".into(), json!(c.name));
+                    if let Some(body) = part_body_name(doc, c.id) {
+                        o.insert("body_name".into(), json!(body));
+                    }
                     out.push(step("parts.insert", Value::Object(o)));
                     comp_map.insert(c.id, c.id);
                     occ_map.insert(c.id.saturating_add(1), c.id.saturating_add(1));
@@ -1886,6 +1889,18 @@ fn place_occurrence(doc: &Document, id: u64, name: &str, out: &mut Vec<Value>) {
     }
 }
 
+/// The name a standard part's body was given (`parts.insert`'s `body_name`); `None` for one the
+/// design's counter named, which the replay counts again. The name asked for comes first: it can
+/// look like a counted one, or have been taken, and then the body's own differs.
+fn part_body_name(doc: &Document, comp: u64) -> Option<&str> {
+    fn given(names: &[String]) -> Option<&str> {
+        names.iter().map(String::as_str).find(|name| !name.trim().is_empty())
+    }
+    let mut features = doc.features.iter().filter(|f| f.component == comp);
+    let (asked, name) = features.find_map(|f| given(&f.body_names).map(|name| (given(&f.requested_body_names), name)))?;
+    asked.or_else(|| Some(name).filter(|name| !solidcraft_doc::is_counted_body_name(name)))
+}
+
 /// A standard part rebuilt at the part's own ids by `parts.insert`, in a
 /// scratch session whose next id is the component's and whose names are the
 /// ones the replay will have taken by then (the surviving features below the
@@ -1916,15 +1931,24 @@ fn rebuilt_part(doc: &Document, comp: u64, part: &solidcraft_doc::StandardPart, 
         o.insert("length".into(), json!(length));
     }
     o.insert("name".into(), json!(name));
+    if let Some(body) = part_body_name(doc, comp) {
+        o.insert("body_name".into(), json!(body));
+    }
     scratch.execute("parts.insert", &Value::Object(o)).map_err(|_| what("not rebuildable from its library entry"))?;
     // The export runs nested inside its own command, where a command pins no
     // body names; the replay's parts.insert is outermost and pins them, as the
     // design's own insert did.
     scratch.pin_body_names();
-    let fresh: Vec<Feature> = scratch.doc.features.iter().filter(|f| f.id > comp.saturating_add(1)).cloned().collect();
-    for f in &fresh {
-        match doc.features.iter().find(|g| g.id == f.id) {
-            Some(g) if g == f => {}
+    let mut fresh: Vec<Feature> = scratch.doc.features.iter().filter(|f| f.id > comp.saturating_add(1)).cloned().collect();
+    for f in &mut fresh {
+        let own = doc.features.iter().find(|g| g.id == f.id);
+        // A name asked for is numbered beside a body that has it (`Nut (2)`). The scratch session
+        // has no other bodies; the replay has them, and numbers it again.
+        if let Some(own) = own.filter(|own| !own.requested_body_names.is_empty() && own.requested_body_names == f.requested_body_names) {
+            f.body_names.clone_from(&own.body_names);
+        }
+        match own {
+            Some(g) if *g == *f => {}
             Some(g) if g.suppressed => return Err(what("suppressed")),
             Some(_) => return Err(what("hand-edited")),
             None => return Err(what("deleted")),
