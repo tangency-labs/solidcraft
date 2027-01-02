@@ -7982,7 +7982,7 @@ mod fillet_leaves_narrow_round_sharp_saved;
 mod fillet_of_a_taken_edge_saved;
 mod fillet_post_on_rounded_rim_saved;
 mod fillet_recess_corner_saved;
-mod fillet_reduce_failed;
+pub(crate) mod fillet_reduce_failed;
 mod fillet_rib_top_and_foot_saved;
 mod fillet_rim_touching_a_foot_saved;
 mod fillet_slit_past_a_stepped_wall_saved;

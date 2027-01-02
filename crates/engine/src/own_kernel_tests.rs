@@ -754,39 +754,36 @@ fn a_shell_that_would_leave_a_wall_thin_is_refused_on_another_kernel() {
 
 /// A round that does not fit with the fit Reduce is reduced on the design's own kernel as in a design
 /// on solidcore. One is refused as too large: 10 along both upright edges of an end 15 wide, where 7.5
-/// is the full round. The other fails, as it would swallow a boss 2.5 from the step's foot it runs
-/// along (`fillet_reduce_failed.rs`). The loopback, which builds solidcore's rounds, stands in for the
-/// other kernel, so both designs come to one radius; this runs only in a build with it.
+/// is the full round. The other fails without being refused as too large: 1 on an edge between a stem
+/// and the shell round it, which takes 0.502 at most (`fillet_reduce_failed.rs`). The loopback, which
+/// builds solidcore's rounds, stands in for the other kernel, so both designs come to one radius; this
+/// runs only in a build with it.
 #[cfg(feature = "kernel-loopback")]
 #[test]
 fn a_fillet_is_reduced_on_the_designs_own_kernel() {
-    let rounded = |runs_on: RunsOn, commands: &[(&str, Value)], round: &Value| {
+    use crate::tests::fillet_reduce_failed::{STEM_EDGE, build_stem_in_a_shell};
+    let rounded = |runs_on: RunsOn, build: fn(&mut Session), round: &Value| {
         let mut s = Session::default();
         std::sync::Arc::make_mut(&mut s.doc).runs_on = runs_on;
-        for (id, params) in commands {
-            run(&mut s, id, params.clone());
-        }
+        build(&mut s);
         let out = run(&mut s, "solid.fillet", round.clone());
         let bodies = &s.model.state().bodies;
         assert_eq!(bodies.len(), 1);
         let kernel = bodies[0].body.held_body().map(|held| held.backend().0);
         (out["radius_applied"].as_f64(), kernel)
     };
-    let end = [("solid.box", json!({"length": 80, "width": 15, "height": 20}))];
-    let boss = [
-        ("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "A"})),
-        ("solid.box", json!({"corner": [0, 0, 20], "length": 40, "width": 10, "height": 10, "operation": "join", "targets": ["A"]})),
-        ("solid.cylinder", json!({"base": [20, 12, 20], "axis": [0, 0, 1], "radius": 0.5, "height": 2, "operation": "join", "targets": ["A"]})),
-    ];
+    let end: fn(&mut Session) = |s| {
+        run(s, "solid.box", json!({"length": 80, "width": 15, "height": 20}));
+    };
     let cases = [
-        (&end[..], json!({"edges": [[80, 0, 10], [80, 15, 10]], "radius": 10, "fit": "reduce"}), 7.49..7.51),
-        (&boss[..], json!({"edges": [[5, 10, 20]], "radius": 3, "fit": "reduce"}), 2.49..2.5),
+        (end, json!({"edges": [[80, 0, 10], [80, 15, 10]], "radius": 10, "fit": "reduce"}), 7.49..7.51),
+        (build_stem_in_a_shell, json!({"edges": [STEM_EDGE], "radius": 1, "fit": "reduce"}), 0.5015..0.5025),
     ];
-    for (commands, round, fits) in cases {
-        let (own, _) = rounded(RunsOn::default(), commands, &round);
+    for (build, round, fits) in cases {
+        let (own, _) = rounded(RunsOn::default(), build, &round);
         assert!(own.is_some_and(|r| fits.contains(&r)), "{own:?}");
         let loopback = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel::loopback::LoopbackKernel));
         let name = loopback.name();
-        assert_eq!(rounded(RunsOn::only(loopback), commands, &round), (own, Some(name)));
+        assert_eq!(rounded(RunsOn::only(loopback), build, &round), (own, Some(name)));
     }
 }
