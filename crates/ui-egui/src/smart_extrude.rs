@@ -15,7 +15,8 @@
 //!   so is a body shown or hidden while the window is open (#9919). With no body shown it is a
 //!   New Body: there is nothing to join or cut. A zero
 //!   distance changes nothing. Choosing an operation by hand ends the automatic choice for
-//!   the rest of the extrude. Choosing Cut by hand also turns the direction into the body when it
+//!   the rest of the extrude; Reverse, Direction and Extent are not such a choice, and the result
+//!   decides again for them (#27060). Choosing Cut by hand also turns the direction into the body when it
 //!   points away from it and the user has not set the direction (#18243).
 
 use cad_values::Vec3;
@@ -40,6 +41,9 @@ pub struct Smart {
     pub taper_radii: Option<(Vec<cad_values::Region2>, (f64, f64))>,
     /// Where the extrude starts (its From Object and start offset) when the latch was decided.
     pub start: serde_json::Value,
+    /// The direction and extent (All, To Next, To Object, a second side and the way each of Two
+    /// Sides goes) the latch was decided for: a change of either asks again, as a flip does (#27060).
+    pub mode: serde_json::Value,
     /// The bodies shown when the latch was decided (None: every one), as `shown_scope` gives them.
     pub shown: Option<Vec<String>>,
     /// Picks off the profile plane become the To Object target (Preferences › Design).
