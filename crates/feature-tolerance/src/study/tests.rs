@@ -248,6 +248,31 @@ fn limits_only_is_at_one_end_at_a_time() {
     assert!(!spread.all_normal, "an upper bound, not an exact rate");
 }
 
+#[test]
+fn one_measured_population_with_cancelled_or_fixed_terms() {
+    let mut d = Variable::new("Measured", 10.0, Limits::symmetric(1.0));
+    d.distribution = Some(cad_geom::production::Distribution::empirical(vec![9.0, 10.0, 11.0]).unwrap());
+    let mut y = Variable::new("Reference", 1.0, Limits::default());
+    let rates = |reference: &Variable, factors: &[f64], max| {
+        let mut s = study(vec![d.clone(), reference.clone()], &[], Some(Requirement { min: None, max: Some(max) }));
+        let terms = std::iter::once(Term { variable: 0, coefficient: 1.0 })
+            .chain(factors.iter().map(|&coefficient| Term { variable: 1, coefficient }))
+            .collect();
+        s.closing_dimensions[0].equation = Equation::Linear(Linear { terms, constant: 0.0 });
+        only(&s).spread.unwrap().failures.unwrap().above
+    };
+    assert_eq!(rates(&y, &[1.0], 11.5), 1.0 / 3.0);
+    y.limits = Limits::symmetric(1.0);
+    y.process = Process::LimitsOnly;
+    assert_eq!(rates(&y, &[1.0, -1.0], 10.5), 1.0 / 3.0);
+    assert!(rates(&y, &[1.0], 11.5) > 0.5);
+    // The reference is always 1.25. Subtracting it twice gives 6.5, 7.5, 8.5.
+    y.process = Process::Normal { mean_offset: 0.25, width: NormalWidth::StdDev(0.0) };
+    assert_eq!(rates(&y, &[-2.0], 7.5), 1.0 / 3.0);
+    y.drift = Drift::Limit(0.25);
+    assert!(rates(&y, &[-2.0], 7.5) > 0.5);
+}
+
 /// `x - x + y` is `y`, whatever is known of `x`: it stays among the influences and moves nothing.
 #[test]
 fn a_variable_that_cancels_changes_no_prediction() {

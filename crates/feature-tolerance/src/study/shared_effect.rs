@@ -154,7 +154,7 @@ fn check(effect: &SharedEffect, variables: &[Variable]) -> Result<(), SharedEffe
         if !acts.factor.is_finite() || acts.factor == 0.0 {
             return Err(SharedEffectRefusal::Factor { item });
         }
-        if !variable.spread().is_ok_and(|s| s.is_some_and(|s| s.kind == ProcessKind::Normal)) {
+        if !variable.spread().is_ok_and(|s| s.is_some_and(|s| s.kind == Some(ProcessKind::Normal))) {
             return Err(SharedEffectRefusal::NotNormal { item, variable: name() });
         }
     }

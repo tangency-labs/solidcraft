@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_geom::process_spread::{Draws, ProcessKind};
+use cad_geom::production::Distribution;
 use cad_geom::scatter::{mean_and_std_dev, quantile};
 pub use cad_geom::trial_counts::{FailureLimits, RateRange, TrialCounts};
 use thiserror::Error;
@@ -65,6 +66,8 @@ impl Plan {
 /// Why a simulation is refused.
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum SimulationRefusal {
+    #[error("could not draw a finite production size")]
+    InvalidDraw,
     #[error(transparent)]
     Study(#[from] StudyRefusal),
     #[error("`trials` must be 1 to {MAX_TRIALS}")]
@@ -156,10 +159,8 @@ pub fn simulate(study: &Study, plan: &Plan, stop: &dyn Fn() -> bool) -> Result<S
     let causes = causes(study, &drawn)?;
 
     let build_steps: u64 = study.closing_dimensions.iter().map(|d| d.equation.steps() as u64).sum();
-    let steps = (drawn.len() as u64 * DRAW_STEPS)
-        .saturating_add(causes.iter().map(|c| DRAW_STEPS + c.moves.len() as u64).sum())
-        .saturating_add(build_steps)
-        .max(1);
+    let draw_steps: u64 = drawn.iter().map(|one| one.distribution.as_ref().map_or(DRAW_STEPS, Distribution::draw_steps)).sum();
+    let steps = draw_steps.saturating_add(causes.iter().map(|c| DRAW_STEPS + c.moves.len() as u64).sum()).saturating_add(build_steps).max(1);
     // Counts are bounded by the study's own limits, so there is always at least one.
     let most = (MAX_STEPS / steps).min(MAX_VALUES / closings.len().max(1) as u64);
     if plan.trials > most {
@@ -193,6 +194,7 @@ struct Drawn {
     variable: usize,
     column: u32,
     spread: Spread,
+    distribution: Option<Distribution>,
     /// The absolute values of what the mean is added up from.
     addends: f64,
 }
@@ -218,7 +220,7 @@ fn drawn(study: &Study, closings: &[Closing]) -> Result<Vec<Drawn>, SimulationRe
         }
         let spread = Spread { sigma: shared.own(index, spread.sigma), ..spread };
         let addends = spread.ends.map_or(spread.mean.abs(), |ends| 0.5 * ends.min.abs() + 0.5 * ends.max.abs());
-        drawn.push(Drawn { variable: index, column, spread, addends });
+        drawn.push(Drawn { variable: index, column, spread, distribution: variable.distribution.clone(), addends });
     }
     Ok(drawn)
 }
@@ -307,7 +309,16 @@ fn run(
         // At most `batch`, so it fits a usize.
         let count = (plan.trials - first).min(batch as u64) as usize;
         for (one, column) in drawn.iter().zip(&mut columns) {
-            draws.fill(one.spread.kind, one.column, first, column);
+            if let Some(law) = &one.distribution {
+                for (i, value) in column.iter_mut().take(count).enumerate() {
+                    let p = draws.probability(one.column, first + i as u64);
+                    *value = law.quantile(p).ok_or(SimulationRefusal::InvalidDraw)?;
+                }
+            } else if let Some(kind) = one.spread.kind {
+                draws.fill(kind, one.column, first, column);
+            } else {
+                return Err(SimulationRefusal::InvalidDraw);
+            }
         }
         for (cause, column) in causes.iter().zip(&mut cause_columns) {
             draws.fill(ProcessKind::Normal, cause.column, first, column);
@@ -315,6 +326,11 @@ fn run(
         for trial in 0..count {
             for (one, column) in drawn.iter().zip(&columns) {
                 if let (Some((size, addends)), Some(draw)) = (parts.of(one.variable), column.get(trial)) {
+                    if one.distribution.is_some() {
+                        *size = *draw;
+                        *addends = draw.abs();
+                        continue;
+                    }
                     let own = one.spread.sigma * draw;
                     *size = one.spread.mean + own;
                     *addends = one.addends + own.abs();

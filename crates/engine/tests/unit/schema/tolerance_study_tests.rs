@@ -23,7 +23,7 @@ fn request(limits: &Value, requirement: &Value) -> Value {
 
 #[test]
 fn schema_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ToleranceStudyParams>(), &["definition"]);
+    assert_keys(input_schema_for::<ToleranceStudyParams>(), &["definition", "mating_preview", "measurement_preview"]);
 }
 
 #[test]
@@ -92,5 +92,40 @@ fn an_unknown_field_is_refused_in_every_mode() {
             let e = session_at(level).execute("tolerance.study.evaluate", &p).unwrap_err().to_string();
             assert!(e.contains("max_clearance"), "{pointer}: {e}");
         }
+    }
+}
+
+#[test]
+fn measurement_preview_keeps_to_both_schemas() {
+    let (input, output) = (input_schema_for::<ToleranceStudyParams>(), output_schema_for::<ToleranceStudyReply>());
+    let (input, output) = (input.as_value(), output.as_value());
+    let mut p = request(&json!("exact"), &json!(null));
+    for csv in ["d\n10", "d\n9\nbad\n11"] {
+        p["measurement_preview"] = json!({"variable": "bore", "column": "d", "unit": "mm", "kind": "size", "csv": csv});
+        assert!(conforms(input, input, &p), "{p}");
+        let r = session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &p).unwrap();
+        assert!(r["measurement_preview"].is_object(), "{r}");
+        assert!(conforms(output, output, &r), "{r}");
+    }
+    p["measurement_preview"]["fit"] = json!(true);
+    for level in ParamCheck::ALL {
+        assert!(session_at(level).execute("tolerance.study.evaluate", &p).is_err());
+    }
+}
+
+#[test]
+fn explicit_laws_have_strict_input_and_output_contracts() {
+    let (input, output) = (input_schema_for::<ToleranceStudyParams>(), output_schema_for::<ToleranceStudyReply>());
+    for model in [
+        json!({"triangle":{"lower":"9","mode":"9.5","upper":"11"}}),
+        json!({"empirical":{"variable":"bore","csv":"x\n9\n10\n11","column":"x","kind":"size","unit":"mm"}}),
+        json!({"fit_normal":{"variable":"bore","csv":"x\n9\n10\n11","column":"x","kind":"size","unit":"mm"}}),
+        json!({"histogram":{"breaks":["9","10","11"],"weights":[1,2]}}),
+    ] {
+        let mut p = request(&json!({"sizes":{"lower":"9.7","upper":"10.3"}}), &json!(null));
+        p["definition"]["variables"][0]["process"] = json!({"production":model});
+        assert!(conforms(input.as_value(), input.as_value(), &p), "{p}");
+        let r = session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &p).unwrap();
+        assert!(conforms(output.as_value(), output.as_value(), &r), "{r}");
     }
 }

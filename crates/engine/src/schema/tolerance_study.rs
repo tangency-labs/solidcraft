@@ -49,6 +49,8 @@ pub enum StudyProcessInput {
     Normal(StudyNormalInput),
     /// Never outside two ends of its own: bought or sorted parts.
     Bounded(StudyBoundedInput),
+    /// A fully specified distribution or a portable dataset.
+    Production(Box<ProductionInput>),
     /// Only the limits are known. It counts in full, as in the worst case.
     LimitsOnly,
 }
@@ -137,6 +139,12 @@ pub enum StudyBoundedShape {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StudyVariableInput {
+    /// Optional part supplying a default process.
+    #[serde(default)]
+    pub part: Option<String>,
+    /// Signed scalar by default. Radial magnitudes must be explicit.
+    #[serde(default)]
+    pub quantity: Option<StudyQuantity>,
     /// Unique id, by which equations and the reply refer to this variable (at most 200 characters).
     pub id: String,
     /// Unique name for messages and the reply (at most 200 characters). Default: the id.
@@ -257,6 +265,9 @@ pub struct StudySharedEffectInput {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StudyDefinition {
+    /// Named part defaults. Explicit variable settings take precedence.
+    #[serde(default)]
+    pub parts: Vec<StudyPartInput>,
     /// The study's name, returned with the result. Default: none.
     #[serde(default)]
     pub name: Option<String>,
@@ -279,6 +290,268 @@ pub struct StudyDefinition {
     pub planning_factor: Option<f64>,
 }
 
+/// A named part supplies a process to its variable rows without their own process.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StudyPartInput {
+    pub id: String,
+    pub process: StudyProcessInput,
+}
+
+/// The physical meaning of a scalar. Joint coordinates need a joint model.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StudyQuantity {
+    Signed,
+    Magnitude,
+}
+
+/// Size expressions have the same units as the rest of the study. For a histogram
+/// weights are masses, not density heights. A measured series must choose its use.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProductionInput {
+    Triangle {
+        lower: String,
+        mode: String,
+        upper: String,
+    },
+    Trapezoid {
+        lower: String,
+        upper: String,
+        plateau: f64,
+    },
+    Beta {
+        lower: String,
+        upper: String,
+        alpha: f64,
+        beta: f64,
+    },
+    HalfCosine {
+        lower: String,
+        upper: String,
+    },
+    SemiEllipse {
+        lower: String,
+        upper: String,
+    },
+    Histogram {
+        breaks: Vec<String>,
+        weights: Vec<f64>,
+    },
+    FoldedNormal {
+        component_mean: String,
+        component_std_dev: String,
+    },
+    Rayleigh {
+        component_std_dev: String,
+    },
+    /// A separate selection step. Never implied by the drawing limits.
+    InspectedNormal {
+        mean: String,
+        std_dev: String,
+        lower: String,
+        upper: String,
+    },
+    Empirical(MeasurementInput),
+    FitNormal(MeasurementInput),
+    /// An observed signed clearance as one variable in the equation.
+    Mating(MatingInput),
+}
+
+/// Observations to join. Keep the report id on replay and use a new acquisition
+/// id for each physical repeat. Values are absolute sizes in the stated unit.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StudyAcquisition {
+    pub report: String,
+    pub acquisition: String,
+    pub assembly: String,
+    pub component: String,
+    pub revision: String,
+    pub operation: String,
+    pub value: f64,
+}
+
+/// A realized assembly link. Changing a reference never changes the source record.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StudyMembership {
+    pub assembly: String,
+    pub bore: String,
+    pub pin: String,
+}
+
+/// Only complete observed assemblies, or the Cartesian product of their members.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StudyMatingPolicy {
+    Paired,
+    Independent,
+}
+
+/// Either portable records or a pasted CSV with identity columns and a size column.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum StudyReadings {
+    Records(Vec<StudyAcquisition>),
+    Csv { csv: String, column: String },
+}
+
+/// A portable finite population at one revision and operation.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MatingInput {
+    pub policy: StudyMatingPolicy,
+    pub revision: String,
+    pub operation: String,
+    pub unit: String,
+    pub links: Vec<StudyMembership>,
+    pub bores: StudyReadings,
+    pub pins: StudyReadings,
+}
+
+/// An observed pair or an explicitly hypothetical mating. The acquisition ids
+/// point back to both reports. Broken links are displayed but have zero weight.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StudyMating {
+    pub assembly: String,
+    pub pin_assembly: String,
+    pub bore_component: String,
+    pub pin_component: String,
+    pub bore: String,
+    pub pin: String,
+    pub clearance_mm: f64,
+    pub weight: f64,
+}
+
+/// Every eligible assembly has equal weight regardless of repeat count.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StudyPopulation {
+    pub policy: StudyMatingPolicy,
+    pub eligible: Vec<String>,
+    pub excluded: Vec<String>,
+    pub pairs: Vec<StudyMating>,
+    /// Absent for an empty selection. Zero means all eligible pairs cleared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interference: Option<f64>,
+}
+
+/// Model and observation masses in the same equal-width bins, with both tails
+/// included in the outer bins. A point mass has one bin.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StudyPlot {
+    pub lower_mm: f64,
+    pub upper_mm: f64,
+    pub model: Vec<f64>,
+    pub bars: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual: Option<Vec<f64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_bars: Option<String>,
+}
+
+/// Process diagnostics. The plot is centred at zero drift.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StudyProduction {
+    pub quantity: StudyQuantity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean_offset_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assumed_cp: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub implied_cpk: Option<f64>,
+    pub support: StudySides,
+    /// 5th, 50th and 95th percentiles in mm.
+    pub quantiles_mm: [f64; 3],
+    pub plot: StudyPlot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observations: Option<MeasurementPreview>,
+    /// Standard error of the fitted mean assuming independent readings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean_standard_error_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub population: Option<StudyPopulation>,
+}
+
+/// What each entry in the selected column means.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MeasurementKind {
+    /// An absolute size.
+    Size,
+    /// A signed difference from the variable's evaluated nominal size.
+    Deviation,
+}
+
+/// A single column of pasted measurements, used only for this evaluation.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MeasurementInput {
+    /// Id of the physical variable in the study.
+    pub variable: String,
+    /// CSV text with a header, at most 256 KiB and 4096 data rows.
+    pub csv: String,
+    /// Unique heading of the column to read.
+    pub column: String,
+    /// Length unit of every number in that column.
+    pub unit: String,
+    /// Whether to add the nominal size.
+    pub kind: MeasurementKind,
+    /// Optional source label, without a directory.
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+/// A measured size, including any that fall outside the drawing limits.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeasuredSize {
+    /// Physical line in the input, counting the header as line 1.
+    pub line: usize,
+    /// Absolute size in mm.
+    pub size_mm: f64,
+}
+
+/// A row left out of the statistics.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RejectedMeasurement {
+    /// Physical line in the input, counting the header as line 1.
+    pub line: usize,
+    /// Why the selected value could not be used.
+    pub reason: String,
+}
+
+/// Equal weights over the accepted rows. No process is inferred from them.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeasurementPreview {
+    /// Id of the variable.
+    pub variable: String,
+    /// Selected heading.
+    pub column: String,
+    /// Original unit of the column.
+    pub unit: String,
+    /// How the column was read.
+    pub kind: MeasurementKind,
+    /// Source label, when given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Number of accepted rows.
+    pub count: usize,
+    /// Sizes in input order.
+    pub accepted: Vec<MeasuredSize>,
+    /// Rows excluded from the count and both variances.
+    pub rejected: Vec<RejectedMeasurement>,
+    /// Mean absolute size in mm.
+    pub mean_mm: f64,
+    /// Sum of squared differences from the mean divided by the count.
+    pub population_variance_mm2: f64,
+    /// The same sum divided by the count less one. Absent for one value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_variance_mm2: Option<f64>,
+}
+
 /// `tolerance.study.evaluate`: nominal value and worst case of the gaps a study describes, checked
 /// against both limits of their requirements.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -286,6 +559,12 @@ pub struct StudyDefinition {
 pub struct ToleranceStudyParams {
     /// The study to evaluate. Nothing is saved.
     pub definition: StudyDefinition,
+    /// Inspect measured sizes without changing any process or study result.
+    #[serde(default)]
+    pub measurement_preview: Option<MeasurementInput>,
+    /// Audit even an empty population before choosing it as a process.
+    #[serde(default)]
+    pub mating_preview: Option<MatingInput>,
 }
 
 /// A lower or an upper limit.
@@ -400,6 +679,8 @@ pub struct StudyViolation {
 #[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StudyProcessSource {
+    /// The named part supplied the process.
+    Part,
     /// The variable's own `process`.
     Variable,
     /// The study's `default_process`.
@@ -432,7 +713,10 @@ pub struct StudyProcessReport {
     pub from_limits: bool,
     /// How sizes are distributed.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub distribution: Option<StudyProcessShape>,
+    pub distribution: Option<String>,
+    /// Assumptions, source data and quantiles of the effective law.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub production: Option<StudyProduction>,
     /// Mean size in mm.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mean: Option<f64>,
@@ -578,4 +862,10 @@ pub struct ToleranceStudyReply {
     pub measures: Vec<StudyMeasureReport>,
     /// The process used for each variable, in the definition's order.
     pub processes: Vec<StudyProcessReport>,
+    /// Present only when requested, separate from the processes used for prediction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measurement_preview: Option<MeasurementPreview>,
+    /// Candidate pairs and exclusions. Does not change the study.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mating_preview: Option<StudyPopulation>,
 }
