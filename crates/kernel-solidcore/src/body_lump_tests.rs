@@ -512,6 +512,15 @@ fn face_principal_curvatures_are_signed_by_the_outward_normal() {
     let inner = at(&ring, Vec3::new(-15.0, 0.0, 0.0));
     assert!(inner.len() == 1 && near(inner.first().copied(), [0.2, -1.0 / 15.0]), "{inner:?}");
     assert!(at(&ring, Vec3::new(26.0, 0.0, 0.0)).is_empty());
+    // Asked together, each as it answers alone: on a face, off it, past the faces, not a number.
+    let places = [Vec3::new(0.0, 5.0, 0.0), Vec3::new(10.0, 8.0, 3.0), Vec3::new(11.0, 0.0, 0.0), Vec3::new(f64::NAN, 0.0, 0.0)];
+    let faces = bored.record().faces.len();
+    let queries: Vec<(usize, Vec3)> = places.iter().flat_map(|p| (0..=faces).map(|f| (f, *p))).collect();
+    let together = bored.face_principal_curvatures_at_points(&queries).unwrap();
+    let alone: Vec<_> = queries.iter().map(|&(f, p)| bored.face_principal_curvatures_at(f, p).unwrap()).collect();
+    assert_eq!(together, alone);
+    assert_eq!(together.iter().flatten().count(), 2, "{together:?}");
+    assert_eq!(bored.face_principal_curvatures_at_points(&[]).unwrap(), []);
 }
 
 /// A ball of radius 5 less everything above z = 3: its sphere faces end at the circle of radius 4

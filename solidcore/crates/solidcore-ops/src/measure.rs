@@ -3659,30 +3659,36 @@ impl Body {
         let (f, p) = (order::face(order, face)?, point(p)?);
         with_body("face_principal_curvatures_at", self, |k, b| {
             let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
-            let within = match face_point_tol(k, b, f, tol) {
-                Ok(within) => within,
-                Err(e) => return Ok(Err(e)),
-            };
-            if q::face_parameters_at_point(k, b, f, p, within)?.is_none() {
-                return Ok(Ok(None));
+            Ok(face_principal_curvatures_in_body(k, b, f, p, tol))
+        })?
+    }
+
+    /// [`Body::face_principal_curvatures_at`] for each `(face, point)` of `queries`, in their
+    /// order, under one lock and one rollback snapshot of the body: asked one by one, each copies
+    /// the whole body again.
+    ///
+    /// # Errors
+    /// Those of [`Body::face_principal_curvatures_at`], for the first query that has one.
+    pub fn face_principal_curvatures_at_points(
+        &self,
+        order: &Order,
+        queries: &[(usize, [f64; 3])],
+    ) -> Result<Vec<Option<crate::continuity::Principal>>> {
+        let queries = queries
+            .iter()
+            .map(|&(face, p)| Ok((order::face(order, face)?, point(p)?)))
+            .collect::<Result<Vec<_>>>()?;
+        with_body("face_principal_curvatures_at_points", self, |k, b| {
+            let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+            let mut out = Vec::new();
+            for &(f, p) in &queries {
+                k.check_cancelled("face_principal_curvatures_at_points")?;
+                match face_principal_curvatures_in_body(k, b, f, p, tol) {
+                    Ok(found) => out.push(found),
+                    Err(e) => return Ok(Err(e)),
+                }
             }
-            let outer = match outer_faceuse(b, f)? {
-                Ok(fu) => fu,
-                Err(e) => return Ok(Err(e)),
-            };
-            let Some(pr) =
-                solidcore::query::continuity::principal_curvatures_on_use(k, b, f, outer, p)?
-            else {
-                return Ok(Ok(None));
-            };
-            Ok(Ok(Some(crate::continuity::Principal {
-                k1: pr.k1,
-                k2: pr.k2,
-                gaussian: pr.gaussian,
-                mean: pr.mean,
-                d1: array(pr.d1),
-                d2: array(pr.d2),
-            })))
+            Ok(Ok(out))
         })?
     }
 
@@ -4836,6 +4842,35 @@ fn face_uv_normal_in_body(
         bound: n.bound,
     };
     Ok(Some((uv, normal)))
+}
+
+/// The principal curvatures of face `f` at `p` on its outer use, or `None` off the face
+/// ([`face_point_tol`]) and where the surface has none.
+fn face_principal_curvatures_in_body(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    p: Point3,
+    tol: f64,
+) -> Result<Option<crate::continuity::Principal>> {
+    let within = face_point_tol(k, b, f, tol)?;
+    if q::face_parameters_at_point(k, b, f, p, within)
+        .map_err(status)?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let outer = outer_faceuse(b, f).map_err(status)??;
+    let found = solidcore::query::continuity::principal_curvatures_on_use(k, b, f, outer, p)
+        .map_err(status)?;
+    Ok(found.map(|pr| crate::continuity::Principal {
+        k1: pr.k1,
+        k2: pr.k2,
+        gaussian: pr.gaussian,
+        mean: pr.mean,
+        d1: array(pr.d1),
+        d2: array(pr.d2),
+    }))
 }
 
 /// First exact containing face, after rejecting points outside the faces' kernel boxes
