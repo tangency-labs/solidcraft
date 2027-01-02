@@ -5,6 +5,8 @@
 
 #[path = "bracket_example.rs"]
 mod bracket_example;
+#[path = "bundle_launcher.rs"]
+mod bundle_launcher;
 #[path = "check_drawing.rs"]
 mod check_drawing;
 #[path = "cli_ergonomics.rs"]
