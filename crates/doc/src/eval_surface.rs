@@ -1815,8 +1815,20 @@ pub(super) fn eval(
                         "an end angle or strength needs both ends of the surface loft at g0, and the {which} end is above it: set it to g0, or set both ends back to angle 0 and strength 1"
                     )));
                 }
-                if !connectors.is_empty() && *continuity != [G0, G0] {
-                    return Err(DocError::Invalid("not supported yet: loft connectors on a surface loft whose ends are above g0".into()));
+                // The ends square to their sections (below) take connectors; sampled ones and a
+                // loft along rails have no match to pin.
+                if !connectors.is_empty() && *continuity != [G0, G0] && centerline.is_none() {
+                    if !rails.is_empty() {
+                        return Err(DocError::Invalid(
+                            "not supported yet: loft connectors on a surface loft along guide rails whose ends are above g0".into(),
+                        ));
+                    }
+                    if *sampled_ends {
+                        return Err(DocError::Invalid(
+                            "a surface loft whose ends above g0 are sampled (`sampled_ends`) takes no connectors: remove them, or set `sampled_ends` to false"
+                                .into(),
+                        ));
+                    }
                 }
                 if leaving && !rails.is_empty() {
                     return Err(DocError::Invalid(
@@ -1882,16 +1894,16 @@ pub(super) fn eval(
                     sketches.push(ss);
                 }
                 if secs.iter().all(|(_, chain)| kernel::loft_section_spans_plane(chain)) {
-                    let body = kernel::loft_sheet_square_ends(
-                        &secs,
-                        &joins,
-                        *faced,
-                        *continuity,
-                        *crown,
+                    let shaped: Vec<super::loft_shape::ShapeSection> =
+                        sketches.iter().zip(&secs).map(|(ss, (_, chain))| super::loft_shape::ShapeSection { ss, segs: chain.as_slice() }).collect();
+                    let shape = kernel::LoftShape {
+                        continuity: *continuity,
                         homogeneous_spacing,
-                        !*measured_ends,
-                        *steady_halves,
-                    )?;
+                        control_point_ends: !*measured_ends,
+                        steady_halves: *steady_halves,
+                        ..super::loft_shape::kernel_shape(connectors, leave, &shaped)?
+                    };
+                    let body = kernel::loft_sheet_square_ends(&secs, &joins, *faced, *crown, &shape)?;
                     let body = planar_loft_kept_between(body, keep_between, &secs)?;
                     let loops: Vec<cad_values::Loop2> = secs.iter().map(|(_, c)| cad_values::Loop2 { segs: c.clone() }).collect();
                     let traced = crate::lineage::SectionRoles {
@@ -1901,6 +1913,12 @@ pub(super) fn eval(
                     push_sheet(st, f, traced);
                     stays_a_surface(st, *stays_surface);
                     return Ok(());
+                }
+                if !connectors.is_empty() {
+                    return Err(DocError::Invalid(
+                        "not supported yet: loft connectors on a surface loft with an end above g0 and a section that is one straight line: remove the connectors, or set both ends to g0"
+                            .into(),
+                    ));
                 }
             }
             // Sections drawn in a 3D sketch, both ends g0: the loft runs through their own curves,

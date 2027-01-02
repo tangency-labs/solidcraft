@@ -1939,7 +1939,8 @@ pub fn loft_sheet_relimited(_body: &Body, _sections: &[SpaceLoftSection], _keep:
 /// `solidcore_ops::sweep::loft_sheet_with_ends`). `crown[e]` (−0.9 to 3) scales how fast a square
 /// end leaves, as the sampled blend's crown does: 0 at the speed of the straight way to the next
 /// section. The sections are planar sketch chains, joined as `loft_sheet_shaped` takes them, with
-/// no rails, connectors or end angles; at least one end is above `g0`.
+/// no rails; at least one end is above `g0`. `shape`'s connectors pair the sections as they do in
+/// `loft_sheet_shaped`; it has no end angle or strength.
 ///
 /// # Errors
 /// Always, in the stub build.
@@ -1947,11 +1948,8 @@ pub fn loft_sheet_square_ends(
     _sections: &[(Plane, Vec<Seg2>)],
     _joins: &[Vec<bool>],
     _faced: bool,
-    _continuity: [Continuity; 2],
     _crown: [f64; 2],
-    _homogeneous_spacing: bool,
-    _control_point_ends: bool,
-    _steady: bool,
+    _shape: &LoftShape,
 ) -> Result<Body> {
     refused("loft sheet square ends")
 }

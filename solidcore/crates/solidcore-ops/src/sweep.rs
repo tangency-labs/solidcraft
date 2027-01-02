@@ -2888,7 +2888,9 @@ fn leave_refused(e: &SolidError) -> Option<Error> {
         SweepFailure::LoftEndFolds { first: true, .. } => {
             "the loft's walls may fold with the angle and strength at the first section: lower the strength or the angle"
         }
-        SweepFailure::LoftEndAngleWithHoles { .. } => "an angle at a loft end whose sections have holes",
+        SweepFailure::LoftEndAngleWithHoles { .. } => {
+            "an angle at a loft end whose sections have holes"
+        }
         SweepFailure::LoftEndDegree { .. } => {
             "an angle or strength at a loft end needs the cubic loft across its sections"
         }
@@ -3744,6 +3746,38 @@ pub fn loft_with_ends(
     ends: [LoftEnd; 2],
     homogeneous_spacing: bool,
 ) -> Result<Body> {
+    let starts = SkinStarts {
+        homogeneous_spacing,
+        ..SkinStarts::default()
+    };
+    ended_loft(sections, cap, ends, starts)
+}
+
+/// [`loft_with_ends`] through sections matched and started alike
+/// ([`match_loft_section_runs`]), each keeping its start as given, as [`loft_leaving`] keeps
+/// it: curve `i` of every section bounds wall `i`. [`loft_with_ends`] starts a full circle where
+/// the circle before it starts, and a section whose plane turns from the one before at the start
+/// nearest that one's, which undoes a pairing the caller chose.
+///
+/// # Errors
+/// As [`loft_with_ends`].
+pub fn loft_matched_with_ends(
+    sections: &[Vec<Curve>],
+    cap: bool,
+    ends: [LoftEnd; 2],
+    homogeneous_spacing: bool,
+) -> Result<Body> {
+    ended_loft(sections, cap, ends, matched(homogeneous_spacing))
+}
+
+/// The loft of [`loft_with_ends`] and [`loft_matched_with_ends`], its sections started as
+/// `starts` says.
+fn ended_loft(
+    sections: &[Vec<Curve>],
+    cap: bool,
+    ends: [LoftEnd; 2],
+    starts: SkinStarts,
+) -> Result<Body> {
     if sections.len() < 2 || sections.len() > MAX_CURVES {
         return Err(Error::Argument);
     }
@@ -3757,7 +3791,7 @@ pub fn loft_with_ends(
             return Ok(Err(Error::Argument));
         }
         let counts: Vec<usize> = sections.iter().map(Vec::len).collect();
-        match skin_with_ends(k, &counts, &made.refs(), cap, ends, homogeneous_spacing) {
+        match skin_ended(k, &counts, &made.refs(), cap, ends, starts) {
             Ok(Ok(b)) => finish_strengthened_loft(k, b, cap, ends),
             Ok(Err(e)) => Ok(Err(e)),
             Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
@@ -3819,9 +3853,15 @@ pub(crate) fn finish_strengthened_loft(
         }
     }
     let reason = match changed {
-        [true, true] => "the strengths at the first section and last section make the loft's walls pass through a cap or themselves: lower the strengths, or move the sections farther apart",
-        [true, false] => "the strength at the first section makes the loft's walls pass through a cap or themselves: lower the strength, or move the sections farther apart",
-        _ => "the strength at the last section makes the loft's walls pass through a cap or themselves: lower the strength, or move the sections farther apart",
+        [true, true] => {
+            "the strengths at the first section and last section make the loft's walls pass through a cap or themselves: lower the strengths, or move the sections farther apart"
+        }
+        [true, false] => {
+            "the strength at the first section makes the loft's walls pass through a cap or themselves: lower the strength, or move the sections farther apart"
+        }
+        _ => {
+            "the strength at the last section makes the loft's walls pass through a cap or themselves: lower the strength, or move the sections farther apart"
+        }
     };
     Ok(Err(Error::Refused {
         operation: "loft",
@@ -3847,23 +3887,27 @@ pub fn skin_with_ends(
     ends: [LoftEnd; 2],
     homogeneous_spacing: bool,
 ) -> solidcore::Result<std::result::Result<Brep, Error>> {
+    let starts = SkinStarts {
+        homogeneous_spacing,
+        ..SkinStarts::default()
+    };
+    skin_ended(k, counts, curves, cap, ends, starts)
+}
+
+/// [`skin_with_ends`], its sections started as `starts` says.
+fn skin_ended(
+    k: &mut Kernel,
+    counts: &[usize],
+    curves: &[Option<&KCurve>],
+    cap: bool,
+    ends: [LoftEnd; 2],
+    starts: SkinStarts,
+) -> solidcore::Result<std::result::Result<Brep, Error>> {
     let kernel_ends = match square_ends(ends) {
         Ok(e) => e,
         Err(e) => return Ok(Err(e)),
     };
-    create_loft_primitive(
-        k,
-        counts,
-        curves,
-        3,
-        cap,
-        kernel_ends,
-        SkinStarts {
-            homogeneous_spacing,
-            ..SkinStarts::default()
-        },
-    )
-    .map(|r| Ok(r.brep))
+    create_loft_primitive(k, counts, curves, 3, cap, kernel_ends, starts).map(|r| Ok(r.brep))
 }
 
 /// How near its section's plane (mm) an apex lies in it, for [`apex_above`]: a distance, the
@@ -4875,7 +4919,7 @@ fn past_face_pieces(
         Ok(p) => p,
         Err(e) if e.is_cancelled() => return Err(e),
         Err(SolidError::InvalidInput { operation, .. }) if operation == past_face::OP => {
-            return Ok(Err(Error::Argument))
+            return Ok(Err(Error::Argument));
         }
         Err(e) => return Ok(Err(status(e))),
     };

@@ -103,6 +103,7 @@ pub(crate) mod features {
     mod lineage_face_tests;
     mod loft_ball_cut_tests;
     mod loft_centerline_tests;
+    mod loft_connector_ends_tests;
     mod loft_halves_tests;
     mod loft_rails_tests;
     mod loft_shell_tests;

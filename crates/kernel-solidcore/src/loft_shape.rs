@@ -30,8 +30,9 @@ fn leave_ops(leave: LoftLeave) -> OpsLeave {
 /// A loft's ends' continuity as solidcore takes it, in the order the loft is built (as
 /// [`leaves`]): `g0` free, `g1` to `g3` square to the section's plane (or along its extrusion
 /// drafted by the shape's `draft`) with that many derivatives across it, at the straight row's
-/// speed times the end's strength. Refused past `g3`, and beside an end angle, a strength at the
-/// end that is at `g0`, or connectors, which measure against the free loft.
+/// speed times the end's strength. Refused past `g3`, and beside an end angle or a strength at the
+/// end that is at `g0`, which measure against the free loft. Connectors only choose the points
+/// that pair, so they go with any end.
 pub(crate) fn ends(shape: &LoftShape, reversed: bool) -> Result<[OpsEnd; 2]> {
     let mut ends = [OpsEnd::Free; 2];
     for (((end, g), angle), leave) in ends.iter_mut().zip(shape.continuity).zip(shape.draft).zip(shape.leave) {
@@ -57,9 +58,6 @@ pub(crate) fn ends(shape: &LoftShape, reversed: bool) -> Result<[OpsEnd; 2]> {
             return Err(KernelError::Invalid(format!(
                 "the loft's {which} section is at g0 and its {other} above it: only the {other} takes a strength then; set the {which} section's strength back to 1, or its continuity above g0"
             )));
-        }
-        if !shape.connectors.is_empty() {
-            return Err(KernelError::Invalid("not supported yet: loft connectors on a loft whose ends are above g0".into()));
         }
     }
     let [a, b] = ends;
