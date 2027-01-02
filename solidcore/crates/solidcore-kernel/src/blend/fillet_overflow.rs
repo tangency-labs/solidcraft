@@ -1870,8 +1870,8 @@ pub fn extend(
     let mut face_edges = face::p4::edges(target, f, None, false, None)?;
     for &g in beside {
         for e in face::p4::edges(target, g, None, false, None)? {
-            if let Some(at) = face_edges.iter().position(|&x| x == e) {
-                face_edges.remove(at);
+            if face_edges.contains(&e) {
+                face_edges.retain(|&x| x != e);
             } else {
                 face_edges.push(e);
             }
