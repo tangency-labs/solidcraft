@@ -24,7 +24,7 @@ use solidcraft_doc::{ModelState, ids};
 use solidcraft_geom::cell::{Part, Source, Warning};
 use solidcraft_geom::paper::text::Font;
 use solidcraft_geom::paper::{Group, Item, MAX_RECORDS, ObjectKind, Scene};
-use solidcraft_geom::table::Column;
+use solidcraft_geom::table::{Column, Table};
 use solidcraft_geom::{Aabb2, EPS};
 use solidcraft_sketch::PaperFonts;
 
@@ -729,7 +729,8 @@ fn printed(from: &Session, d: &Drawing, at: usize) -> Vec<Printed> {
 /// What [`other_configuration`] finds on `sheets`, the pages `drawing.export` or `drawing.print`
 /// writes: as `drawing.check` lists it, in page order, then by the record each names. Only a sheet
 /// whose every view shows another configuration makes copies of the design to compare with, one for
-/// each; a sheet of the active configuration evaluates nothing here.
+/// each and, where views show one only with thread symbols, one of the design itself; a sheet of the
+/// active configuration evaluates nothing here.
 pub(super) fn other_configuration_on(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
     let mut found = other_configuration(s, &mut ViewSessions::new(s), d, sheets);
     in_order(&mut found, sheets);
@@ -754,6 +755,12 @@ fn found_in(now: &[Printed], there: &[Printed]) -> Vec<Option<usize>> {
     found
 }
 
+/// Whether `table` picks its rows by the text of a column with a mass in it.
+fn filters_by_mass(table: &Table) -> bool {
+    let reads = |column: &&Column| column.content.0.iter().any(|part| matches!(part, Part::Field { key, .. } if key == "mass"));
+    table.columns.iter().filter(reads).any(|column| table.filter.text.iter().any(|filter| filter.column == column.name))
+}
+
 /// What the title blocks and parts lists on `sheets` print of the design as it is while every view on
 /// the sheet shows another configuration (#43638), where the number is none of those the views show:
 /// each cell, and each list once, by its first such row. A sheet with no view, or with one of the active
@@ -762,7 +769,8 @@ fn found_in(now: &[Printed], there: &[Printed]) -> Vec<Option<usize>> {
 /// A configuration whose views all draw its modelled threads as symbols is read as they draw it, with no
 /// thread cut: cutting them can take a hundred times as long as the sheet does. Its masses are those of
 /// uncut threads, so they are compared with the design's own read the same way, and are told to be
-/// different, not given. Threads change no quantity and no material.
+/// different, not given. Threads change no quantity and no material. A configuration that suppresses
+/// every modelled thread has nothing uncut: its masses are the ones it prints, and are given.
 fn other_configuration(s: &Session, sessions: &mut ViewSessions, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
     let mut out = Vec::new();
     for (at, sheet) in d.sheets.iter().enumerate().filter(|(_, sheet)| sheets.contains(&sheet.id)) {
@@ -778,23 +786,31 @@ fn other_configuration(s: &Session, sessions: &mut ViewSessions, d: &Drawing, sh
             .collect();
         let Some(shown) = shown.filter(|shown| !shown.is_empty()) else { continue };
         let rows: BTreeSet<u64> = shown.iter().map(|(row, _)| *row).collect();
-        let now = printed(s, d, at);
+        let mut now = printed(s, d, at);
         if now.is_empty() && !d.tables.iter().any(|table| table.sheet == sheet.id) {
             continue;
         }
-        // What the sheet prints in each, and whether that is with no thread cut: where a view has them
-        // cut they are read so, unless that copy can't be made, whichever view is first.
-        let there: Vec<(Vec<Printed>, bool)> = rows
+        // What the sheet prints in each, and whether that is with threads left uncut: where a view has
+        // them cut they are read so, unless that copy can't be made, whichever view is first.
+        let mut there: Vec<(Vec<Printed>, bool)> = rows
             .iter()
             .map_while(|row| {
                 [false, true].into_iter().filter(|symbols| shown.contains(&(*row, *symbols))).find_map(|symbols| {
                     let (from, _) = sessions.drawing(&Choice::placed(Some(*row), symbols)).ok()?;
-                    Some((printed(from, d, at), symbols))
+                    Some((printed(from, d, at), symbols && from.doc.has_modelled_threads()))
                 })
             })
             .collect();
         if there.len() < rows.len() {
             continue;
+        }
+        // A list that picks its rows by their mass has others with the threads uncut: it isn't compared.
+        if there.iter().any(|(_, symbols)| *symbols) {
+            let tables = d.tables.iter().filter(|table| table.sheet == sheet.id && filters_by_mass(&table.table));
+            let picked: HashSet<String> = tables.map(|table| ids::encode(table.id)).collect();
+            for places in there.iter_mut().map(|(there, _)| there).chain([&mut now]) {
+                places.retain(|place| !picked.contains(&place.object.id));
+            }
         }
         let found: Vec<Vec<Option<usize>>> = there.iter().map(|(there, _)| found_in(&now, there)).collect();
         // The design's own with no thread cut either, for the masses read so.
