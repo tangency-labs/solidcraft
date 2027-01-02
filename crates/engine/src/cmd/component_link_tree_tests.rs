@@ -247,6 +247,14 @@ fn a_cable_on_linked_parts_stays_when_their_links_are_broken() {
         assert!((sound(&mut packed, "packaged") - before).abs() < 1e-6);
         assert!((volume(&mut packed) - whole).abs() < 1e-6);
 
+        let saved = dir.join(format!("assembly-{structure}.sc"));
+        run(&mut host, "file.save", json!({"path": saved}));
+        let mut unlinked = open(&saved);
+        run(&mut unlinked, "component.break_link", json!({"component": link}));
+        assert!(!unlinked.doc.links.contains_key(&link));
+        assert!((sound(&mut unlinked, "link broken") - before).abs() < 1e-6);
+        assert!((volume(&mut unlinked) - whole).abs() < 1e-6);
+
         // A re-read source had broken the cable before its link goes: breaking the link does not
         // take the changed part for the one the cable was attached to.
         let mut stale = Session::default();
