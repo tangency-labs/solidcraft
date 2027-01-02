@@ -75,8 +75,8 @@ use solidcore::blend::blend_refusal::chain_continuation;
 use solidcore::blend::fillet_executive::session::BAND_CHAIN_TANGENCY;
 use solidcore::blend::round_into_wall::{
     any_on_an_edge, edge_samples, end_points, join_pieces, on_feet, on_picked, picked_points, plan,
-    plan_bores, plan_on_spheres, run_no_further, sphere_faces, turns, SphereWall, WallColumn,
-    WallPiece,
+    plan_bores, plan_on_spheres, run_no_further, sets_apart, sphere_faces, turns, SphereWall,
+    WallColumn, WallPiece,
 };
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::kernel::Kernel;
@@ -711,6 +711,7 @@ fn into_planned_walls(
     let square_runs = matches!(last, LastWalls::SquareRuns { .. });
     let square_only = last == LastWalls::SquareRuns { only: true };
     let round_walls = last == LastWalls::Round;
+    let mut apart = None;
     let planned = with_body("blend_into_walls", snapshot, |k, b| {
         let Some(picked) = convex_edges(k, b, copied_order, edges)? else {
             return Ok(Ok(None));
@@ -775,6 +776,8 @@ fn into_planned_walls(
                 }
             }
         }
+        // (#46312) a wall at one edge counts for that edge only
+        apart = sets_apart(k, b, &picked, &columns, size)?;
         // the loops' columns on the faces whose every foot closes into a loop, alone, and their
         // order (see below)
         let closed: Vec<WallColumn> = if !no_room && columns.iter().any(WallColumn::open) {
@@ -812,9 +815,32 @@ fn into_planned_walls(
     let Some((columns, spheres, picked, mids, order, closed, ends, expect)) = planned else {
         return Ok(None);
     };
+    // where one of those sets alone is refused, all the edges are tried in the order below for the
+    // refusal that gives, which may name an edge: no body built so is taken, as a wall may have
+    // given back what another edge's blend took off
+    let mut for_refusal_only = false;
+    if let Some(sets) = apart {
+        let sets: Vec<Vec<usize>> = sets
+            .iter()
+            .map(|set| set.iter().filter_map(|&i| edges.get(i).copied()).collect())
+            .collect();
+        let made = crate::attempts::run_opt("ops.blend.sets_apart", || {
+            super::taken_whole::sets_apart(snapshot, copied_order, kind, &sets, size, options)
+        })?;
+        if let Some((out, made)) = made {
+            return if body.take_from_unchanged(&out, seen) {
+                Ok(Some(IntoWalls::Made(made)))
+            } else {
+                Err(Error::ChangedMeanwhile)
+            };
+        }
+        for_refusal_only = true;
+    }
     let ends = ends.as_deref();
     let take = |out: &Body, made: Vec<usize>| {
-        if body.take_from_unchanged(out, seen) {
+        if for_refusal_only {
+            Ok(None)
+        } else if body.take_from_unchanged(out, seen) {
             Ok(Some(IntoWalls::Made(made)))
         } else {
             Err(Error::ChangedMeanwhile)

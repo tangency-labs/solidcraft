@@ -48,9 +48,18 @@ pub fn built_scale_note(scale: f64) -> String {
 /// The note on a blend's refusal as too large that names a smaller `size` (radius, distance) the
 /// blend was built at (solidcore's refusal of a blend of one size: it builds the size it names):
 /// "it builds at a radius of 2.5 mm". Not "the largest": building is not monotone in the size, so
-/// a larger size than the one named may build too.
+/// a larger size than the one named may build too. Never more than was built: it can be the limit
+/// itself, and 4.834611 said for 4.8346107 was refused when asked (#46312).
 pub fn built_fit_note(size: &str, built: f64) -> String {
-    format!("{BUILDS_AT}{size} of {} mm", trimmed_mm(built))
+    format!("{BUILDS_AT}{size} of {} mm", trimmed_mm(shown_below(built)))
+}
+
+/// `size` rounded down to the six decimals [`trimmed_mm`] shows, but for the rounding it was computed
+/// with (9.999999999999998 is 10). `size` itself where less than that is left of it.
+fn shown_below(size: f64) -> f64 {
+    let nearest = (size * 1e6).round() / 1e6;
+    let shown = if nearest - size > 1e-9 { (size * 1e6).floor() / 1e6 } else { nearest };
+    if shown > 0.0 { shown } else { size }
 }
 
 /// The words before the size [`built_fit_note`] names.
@@ -293,6 +302,12 @@ mod tests {
         assert_eq!(trimmed_mm(2.5e-7), "0");
         assert_eq!(largest_fit_note("radius", 3.0), "the largest radius that fits is 3 mm");
         assert_eq!(scale_fit_note(0.6), "the largest that fits is 0.6 times the distances given");
+        // a size that was built is never shown larger than it was
+        for (built, shown) in
+            [(4.834_610_754_786_998, "4.83461"), (1.904_762_3, "1.904762"), (9.999_999_999_999_998, "10"), (0.5, "0.5"), (4.834_611, "4.834611")]
+        {
+            assert_eq!(built_fit_note("radius", built), format!("it builds at a radius of {shown} mm"));
+        }
         let why = format!("the round leaves the face; {}", largest_fit_note("radius", 34.99));
         assert!(names_largest_fit(&why));
         assert_eq!(named_fit(&why), Some(34.99));

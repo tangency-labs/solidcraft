@@ -108,6 +108,7 @@
 //! | [`plan`]      | each wall loop a picked edge's blend can run into, as a column       |
 //! | [`plan_bores`] | each bore beside a picked edge carried on below its floor, as a column |
 //! | [`turns`]     | the picked edges blended without the walls, and those blended after  |
+//! | [`sets_apart`] | the picked edges blended apart, where a column holds another's blend |
 //! | [`WallColumn`] | the loop's pieces and the column's reach either side of the face    |
 //! | [`WallPiece`] | one piece of a loop: a line, a circular arc, or an edge's own NURBS  |
 //! | [`HalfSpace`] | one wall of an open run, carried on along its slope or its axis      |
@@ -358,6 +359,71 @@ impl WallColumn {
         Ok(false)
     }
 
+    /// Whether a blend of `size` along the edge `e` can take off material under the column's face
+    /// that the column gives back: part of `e` lies under the face, no further than [`REACH`] sizes
+    /// from the column's depth and `by` from its outline. Asked of the whole of a straight edge, and
+    /// of a curved one along the chords between its samples: a small boss lies between two samples
+    /// of a long edge.
+    ///
+    /// A column of half-spaces gives back no more than what lies behind its walls carried on along
+    /// their slopes: part of `e` has to lie there too, or no further than `size + by` in front of
+    /// them (the outline is the walls' grown by one size already).
+    ///
+    /// # Errors
+    /// The kernel's errors reading the edge.
+    fn reaches_under(&self, k: &Kernel, b: &Brep, e: EdgeId, size: f64, by: f64) -> Result<bool> {
+        let [c0, c1, _, c3] = self.box_corners;
+        let sides = [c1 - c0, c3 - c0].map(|side| (side / side.length(), side.length()));
+        let depths = [-(self.above + REACH * size), -self.tolerance];
+        // what of a point has to lie between two values: its place along either side of the
+        // outline, and its height over the face
+        let places = |p: Point3| {
+            let [x, y] = sides.map(|(along, long)| ((p - c0).dot(along), [-by, long + by]));
+            [x, y, ((p - self.at).dot(self.up), depths)]
+        };
+        // and, of the walls carried on, how far behind each: behind all of them where the walls'
+        // material is their common part, behind one where it is their union
+        let behind = [-(size + by), f64::INFINITY];
+        let walls = |p: Point3| -> Vec<f64> {
+            self.half_spaces
+                .iter()
+                .filter_map(|h| h.behind(p))
+                .collect()
+        };
+        let first = edge_point(k, b, e, 0.0)?;
+        let (mut from, mut from_walls) = (places(first), walls(first));
+        for i in 1..=2 * SAMPLES {
+            let p = edge_point(k, b, e, f64::from(i) / f64::from(2 * SAMPLES))?;
+            let (to, to_walls) = (places(p), walls(p));
+            let values = || {
+                let ends = from.iter().zip(&to);
+                ends.map(|(&(a, range), &(z, _))| (a, z, range))
+            };
+            let mut held = from_walls
+                .iter()
+                .zip(&to_walls)
+                .map(|(&a, &z)| (a, z, behind));
+            let passes = if self.convex || to_walls.is_empty() {
+                passes_between(values().chain(held))
+            } else {
+                held.any(|wall| passes_between(values().chain([wall])))
+            };
+            if passes {
+                return Ok(true);
+            }
+            (from, from_walls) = (to, to_walls);
+        }
+        Ok(false)
+    }
+
+    /// Whether [`sets_apart`] can read what the column gives back: a wall loop's, and an open run
+    /// of planes with one leaning over the face. [`turns`] orders a bore and a foot left open on a
+    /// cylinder, a round wall runs on past the face, and an open run of square walls is planned
+    /// only where it holds no other edge ([`Self::holds_another`]).
+    fn told_apart(&self) -> bool {
+        self.bore.is_none() && (!self.open() || (self.leans() && !self.round()))
+    }
+
     /// Whether every point of `points` (a picked edge's) lies in the plane of the column's face:
     /// the edges that run into the column's walls do.
     fn in_plane(&self, points: &[Point3]) -> bool {
@@ -461,6 +527,18 @@ impl HalfSpace {
                 (p - *a).dot(into) >= -by * into.length()
             }
             _ => true,
+        }
+    }
+
+    /// How far `p` lies behind the wall's plane, on its material side; less than nothing in front of
+    /// it. `None` for a round wall.
+    fn behind(&self, p: Point3) -> Option<f64> {
+        match self.pieces.get(1) {
+            Some(WallPiece::Line { a, b }) => {
+                let into = *b - *a;
+                Some((p - *a).dot(into) / into.length())
+            }
+            _ => None,
         }
     }
 }
@@ -1296,6 +1374,27 @@ fn within(corners: &[Point3; 4], p: Point3, by: f64) -> bool {
         let along = (p - c0).dot(*side) / long;
         !(along < -by || along > long + by)
     })
+}
+
+/// Whether, on a straight way, all of `values` lie in their ranges at one place: each goes evenly
+/// from its first number to its second, and has to lie between the two of its range. A NaN counts as
+/// within.
+fn passes_between(values: impl Iterator<Item = (f64, f64, [f64; 2])>) -> bool {
+    let (mut enters, mut leaves) = (0.0_f64, 1.0_f64);
+    for (from, to, [least, most]) in values {
+        let run = to - from;
+        if run == 0.0 {
+            if from < least || from > most {
+                return false;
+            }
+            continue;
+        }
+        let (a, z) = ((least - from) / run, (most - from) / run);
+        // (the smaller and the larger of the two; a NaN leaves the other number)
+        enters = enters.max(a.min(z));
+        leaves = leaves.min(a.max(z));
+    }
+    enters <= leaves
 }
 
 /// Whether edge `e` may come within `by` of the rectangle `corners`, seen square to it: not where
@@ -2498,6 +2597,236 @@ pub struct Turns {
     /// picked edges are all blended after, and each no deeper than its walls' blends need where
     /// edges linked to them lie past those ([`turns`]).
     pub columns: Vec<WallColumn>,
+}
+
+/// The edges whose ends are `ends_of` in groups linked through shared vertices that are not
+/// `parted`: each edge's group is the least place among the edges it is linked to. An edge without
+/// ends is linked to none.
+fn linked_groups(
+    ends_of: &[Option<[VertexId; 2]>],
+    parted: impl Fn(VertexId) -> bool,
+) -> Vec<usize> {
+    let mut group: Vec<usize> = (0..ends_of.len()).collect();
+    let linked = |i: usize, j: usize| {
+        let (Some(Some(a)), Some(Some(z))) = (ends_of.get(i), ends_of.get(j)) else {
+            return false;
+        };
+        a.iter().any(|v| z.contains(v) && !parted(*v))
+    };
+    // each pass lowers a group or is the last: at most one pass per edge and one more
+    for _ in 0..=ends_of.len() {
+        let mut moved = false;
+        for i in 0..ends_of.len() {
+            for j in 0..i {
+                if !linked(i, j) {
+                    continue;
+                }
+                let (Some(&gi), Some(&gj)) = (group.get(i), group.get(j)) else {
+                    continue;
+                };
+                let least = gi.min(gj);
+                for g in &mut group {
+                    if *g == gi || *g == gj {
+                        moved |= *g != least;
+                        *g = least;
+                    }
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    group
+}
+
+/// Not the fork's (tangency-labs/solidcraft#46312): the picked edges in sets to blend apart, each on
+/// the part as it is, the bodies intersected. What a column gives back is the part's material, all
+/// of it: within its outline it also undoes the blend of an edge under [`WallColumn::face`], such as
+/// the lower edge of a plate under a boss that stands at an upper one. So each set of linked edges on
+/// the face of such a column is one of its own, and all others are one together.
+///
+/// Edges that meet in a corner are one set, blended together. Only where a column reaches another
+/// edge of its own set (the lower edge of a plate's side, all four edges round that side picked) are
+/// they parted too, at the corners that are mitres ([`mitres`]): there each blend alone runs on to
+/// where the other's surface crosses it, which is what the intersection keeps.
+///
+/// So with a block whose end leans, standing at the end of an upper edge: its walls carried on reach
+/// [`ABOVE`] sizes down, into the round of the lower edge that runs on under the block. Beside such
+/// walls edges that do not meet are parted wherever the other lies, also where a third one picked
+/// between them (the upright at the plate's corner) meets both in mitres: the walls are then carried
+/// on for the lower edge, and would count at the upper one's end too, each on its own, where the
+/// blend alone stops on the corner they make. Where more picked edges meet in those corners than a
+/// mitre's two (the whole end of the plate), the sets share edges instead ([`sets_shared`]).
+///
+/// A side of a hole leans over the next one where they meet at less than a right angle. So a ring
+/// with a triangular hole comes here too, and its outer rim is blended apart from the hole's: right
+/// also where the two blends cross, which one blend of them all refuses.
+///
+/// `None` where no column reaches another set's edge, and where one is of another kind than a wall
+/// loop or an open run of planes with a leaning one ([`WallColumn::told_apart`]).
+///
+/// # Errors
+/// The kernel's errors reading the edges.
+pub fn sets_apart(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    columns: &[WallColumn],
+    size: f64,
+) -> Result<Option<Vec<Vec<usize>>>> {
+    if !columns.iter().all(WallColumn::told_apart) {
+        return Ok(None);
+    }
+    let mut ends_of = Vec::new();
+    for &e in picked {
+        ends_of.push(ends(b, e)?);
+    }
+    let whole = linked_groups(&ends_of, |_| false);
+    if let Some(sets) = sets_of(k, b, picked, columns, size, &ends_of, &whole)? {
+        return Ok(Some(sets));
+    }
+    let corners = mitres(k, b, picked, &ends_of)?;
+    if !corners.is_empty() {
+        let parted = linked_groups(&ends_of, |v| corners.contains(&v));
+        if let Some(sets) = sets_of(k, b, picked, columns, size, &ends_of, &parted)? {
+            return Ok(Some(sets));
+        }
+    }
+    sets_shared(k, b, picked, columns, &ends_of)
+}
+
+/// [`sets_apart`] in two sets that share edges, beside an open run of walls: the edges on its face
+/// with every picked edge that meets one of them, and all but the edges on its face. Each corner is
+/// whole in one of the two, and what the other blends there is part of it, all edges being convex.
+/// Only where every edge at a corner of the edges on the face is straight, and none concave.
+///
+/// # Errors
+/// The kernel's errors reading the edges.
+fn sets_shared(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    columns: &[WallColumn],
+    ends_of: &[Option<[VertexId; 2]>],
+) -> Result<Option<Vec<Vec<usize>>>> {
+    'columns: for column in columns.iter().filter(|c| c.open()) {
+        let (mut near, mut others, mut corners) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, (&e, vs)) in picked.iter().zip(ends_of).enumerate() {
+            if edge::faces(b, e, None)?.contains(&column.face) {
+                near.push(i);
+                corners.extend(vs.iter().flatten().copied());
+            } else {
+                others.push(i);
+            }
+        }
+        let meets = |&i: &usize| {
+            let vs = ends_of.get(i).copied().flatten();
+            vs.iter().flatten().any(|v| corners.contains(v))
+        };
+        let meeting: Vec<usize> = others.iter().copied().filter(meets).collect();
+        if near.is_empty() || meeting.len() == others.len() {
+            continue;
+        }
+        near.extend(meeting);
+        for &v in &corners {
+            let at = vertex::edges(b, v, None)?;
+            if !at
+                .iter()
+                .any(|e| others.iter().any(|&i| picked.get(i) == Some(e)))
+            {
+                continue;
+            }
+            for &e in &at {
+                if !straight(k, b, e)? || (!picked.contains(&e) && is_concave_edge(k, b, e)?) {
+                    continue 'columns;
+                }
+            }
+        }
+        near.sort_unstable();
+        return Ok(Some(vec![near, others]));
+    }
+    Ok(None)
+}
+
+/// [`sets_apart`] for the edges in the groups `group`.
+fn sets_of(
+    k: &Kernel,
+    b: &Brep,
+    picked: &[EdgeId],
+    columns: &[WallColumn],
+    size: f64,
+    ends_of: &[Option<[VertexId; 2]>],
+    group: &[usize],
+) -> Result<Option<Vec<Vec<usize>>>> {
+    let mut alone: Vec<usize> = Vec::new();
+    for column in columns {
+        let (mut own, mut corners) = (Vec::new(), Vec::new());
+        for ((&e, &g), vs) in picked.iter().zip(group).zip(ends_of) {
+            if edge::faces(b, e, None)?.contains(&column.face) {
+                own.push(g);
+                corners.extend(vs.iter().flatten());
+            }
+        }
+        for ((&e, g), vs) in picked.iter().zip(group).zip(ends_of) {
+            if own.contains(g) {
+                continue;
+            }
+            // an edge that runs down from the column's own is always near it: only what the
+            // column itself can hold of its blend counts (the outline is the loop's grown by one
+            // size already)
+            let meets = vs.iter().flatten().any(|v| corners.contains(&v));
+            let by = if meets { 0.0 } else { (REACH - 1.0) * size };
+            if (!meets && column.open()) || column.reaches_under(k, b, e, size, by)? {
+                alone.append(&mut own);
+                break;
+            }
+        }
+    }
+    if alone.is_empty() {
+        return Ok(None);
+    }
+    alone.sort_unstable();
+    alone.dedup();
+    let of = |keep: &dyn Fn(usize) -> bool| -> Vec<usize> {
+        let places = group.iter().enumerate();
+        places.filter(|&(_, &g)| keep(g)).map(|(i, _)| i).collect()
+    };
+    let mut sets: Vec<Vec<usize>> = alone.iter().map(|&a| of(&|g| g == a)).collect();
+    let rest = of(&|g| !alone.contains(&g));
+    if !rest.is_empty() {
+        sets.push(rest);
+    }
+    Ok((sets.len() > 1).then_some(sets))
+}
+
+/// The corners of two picked edges whose blends are a mitre: three edges meet there, all straight,
+/// and the third, not picked, is not concave.
+///
+/// # Errors
+/// The kernel's errors reading the edges.
+fn mitres(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    ends_of: &[Option<[VertexId; 2]>],
+) -> Result<Vec<VertexId>> {
+    let mut found = Vec::new();
+    for &v in ends_of.iter().flatten().flatten() {
+        if found.contains(&v) {
+            continue;
+        }
+        let at = vertex::edges(b, v, None)?;
+        let mut mitre = at.len() == 3 && at.iter().filter(|e| picked.contains(e)).count() == 2;
+        for &e in &at {
+            mitre = mitre && straight(k, b, e)?;
+            mitre = mitre && (picked.contains(&e) || !is_concave_edge(k, b, e)?);
+        }
+        if mitre {
+            found.push(v);
+        }
+    }
+    Ok(found)
 }
 
 /// Not the fork's (SolidCraft #18424): when each of the edges `picked` is blended, for the

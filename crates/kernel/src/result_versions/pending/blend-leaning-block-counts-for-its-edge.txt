@@ -1,0 +1,1 @@
+blend: several edges chamfered or rounded in one feature, a block with a leaning end standing at one of them: its walls carried on through the part no longer fill in the round or chamfer of another edge

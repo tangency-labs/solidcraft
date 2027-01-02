@@ -235,17 +235,51 @@ fn overlapping_rounds_are_refused_and_rounds_that_fit_close() {
     }
 }
 
+/// What chamfers of `d` on the outer circle and the triangle's three edges take off the ring of
+/// [`chamfers_crossing_at_a_ring_corner_build_until_it_reaches_the_outer_wall`]: at each place of
+/// its top the deeper of the two, `d` less the way to the outer circle and `d` less the way to the
+/// farther of the triangle's lines (its chamfers meet in mitres). Over a sixth of the ring, `p` the
+/// angle from a corner, in polar coordinates: between its kinks the depth is linear in the radius,
+/// so Simpson's rule is exact along it.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn taken_by_the_rings_chamfers(d: f64) -> f64 {
+    let (outer, inner) = (14.5, 10.5 / 3.0_f64.sqrt());
+    let n = 20_000;
+    let step = std::f64::consts::FRAC_PI_3 / f64::from(n);
+    let sixth: f64 = (0..n)
+        .map(|i| {
+            let c = det::cos(std::f64::consts::FRAC_PI_3 - (f64::from(i) + 0.5) * step);
+            let wall = inner / c;
+            let taken = |r: f64| (d - (r * c - inner)).max(d - (outer - r)).max(0.0) * r;
+            let kink = |r: f64| r.clamp(wall, outer);
+            let mut at = [
+                wall,
+                kink((inner + d) / c),
+                kink(outer - d),
+                kink((inner + outer) / (1.0 + c)),
+                outer,
+            ];
+            at.sort_by(f64::total_cmp);
+            at.windows(2)
+                .map(|w| {
+                    let (a, b) = (w[0], w[1]);
+                    (b - a) / 6.0 * (taken(a) + 4.0 * taken(0.5 * (a + b)) + taken(b))
+                })
+                .sum::<f64>()
+        })
+        .sum();
+    6.0 * sixth * step
+}
+
 /// The ring of SolidCraft #18178: a 40 high disc of radius 14.5 less an equilateral triangle of
 /// side 21 about its axis (corners at radius 12.124), whose top ring is 2.376 wide at the
-/// triangle's corners. Chamfered 0.8 on the outer circle and the triangle's three top edges,
-/// the triangle's chamfers meet 0.8 / sin 30 = 1.6 out from each 60 degree corner, at radius
-/// 13.724, past the outer chamfer's contact line at 13.7: the lines cross there for a few
-/// hundredths, which the band check's samples step over, and the chamfer is refused as too
-/// large for the faces (the pieces between the crossings judged too). At 0.5 the corners reach
-/// 13.124 and the outer line lies at 14.0: the four chamfers on the one face stay apart and
-/// build a valid body a little smaller than the part.
+/// triangle's corners. Its outer circle and the triangle's three top edges chamfered: the
+/// triangle's chamfers meet 2 `d` out from each 60 degree corner, so from `d` = 0.792 they cross
+/// the outer one there and the top is left in three pieces. Each size takes off what
+/// [`taken_by_the_rings_chamfers`] says: 19.349 at 0.5, 49.665 at 0.8 and 77.691 at 1.0. From
+/// `d` = 2.376 / 2 = 1.188 a corner of the triangle's chamfers reaches the outer wall: refused.
 #[test]
-fn chamfers_crossing_at_a_ring_corner_are_refused_and_apart_build() {
+fn chamfers_crossing_at_a_ring_corner_build_until_it_reaches_the_outer_wall() {
     const C: [[f64; 3]; 3] = [
         [12.124_355_652_982_143, 0.0, -1.0],
         [-6.062_177_826_491_071, 10.5, -1.0],
@@ -278,8 +312,17 @@ fn chamfers_crossing_at_a_ring_corner_are_refused_and_apart_build() {
         .unwrap()
         .unwrap();
     let edges: Vec<usize> = EDGES.iter().map(|&p| edge_at(&ring, p)).collect();
+    let whole = volume(&ring);
+    for d in [0.5, 0.8, 1.0] {
+        let c = ring.copy().unwrap();
+        blend(&c, Blend::Chamfer, &edges, &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{d}: {e:?}"));
+        let (off, want) = (whole - volume(&c), taken_by_the_rings_chamfers(d));
+        assert!((off - want).abs() < 1e-4, "{d}: {off}, not {want}");
+        assert!(c.check(CheckLevel::All).unwrap().is_valid(), "{d}");
+    }
     let c = ring.copy().unwrap();
-    match blend(&c, Blend::Chamfer, &edges, &[0.8], &[], Corners::Filled) {
+    match blend(&c, Blend::Chamfer, &edges, &[1.3], &[], Corners::Filled) {
         Err(
             Error::NoRoomBecause {
                 why: RoomReason::BandsOverlap,
@@ -292,12 +335,6 @@ fn chamfers_crossing_at_a_ring_corner_are_refused_and_apart_build() {
         ) => {}
         other => panic!("{other:?}"),
     }
-    let whole = volume(&ring);
-    let c = ring.copy().unwrap();
-    blend(&c, Blend::Chamfer, &edges, &[0.5], &[], Corners::Filled).unwrap();
-    let v = volume(&c);
-    assert!(v > 0.99 * whole && v < whole, "{v} of {whole}");
-    assert!(c.check(CheckLevel::All).unwrap().is_valid());
 }
 
 /// tan 4 degrees: the slope of the creased wall's turned piece.
