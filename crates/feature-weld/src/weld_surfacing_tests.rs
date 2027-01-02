@@ -7,6 +7,7 @@ use std::f64::consts::PI;
 
 use crate::weld_tolerance::Level;
 use cad_values::{Loop2, Vec2};
+use solidcraft_kernel::profiles::ProfileCurve as Curve;
 use solidcraft_kernel::{SmlibCheck, box_solid, cylinder, validity};
 
 use super::*;
@@ -376,7 +377,7 @@ fn in_lengths(count: u32, length: f64, pitch: f64) -> Row {
 }
 
 /// W89: rows 40 long in three lengths of 8 at a pitch of 16 (0 to 8, 16 to 24, 32 to 40) keep 24/40 of
-/// their metal, in three pieces of one body, however the rows are made; the smooth layer below stays
+/// their metal, in three pieces of one body; the smooth layer below stays
 /// whole, 40 x 25 x 3. Lengths with no gap between them are refused. On the block turned 30° about z the
 /// rows still start at the face's own end.
 #[test]
@@ -385,18 +386,14 @@ fn bead_rows_on_a_flat_face_are_laid_in_lengths_f089() {
     let style = in_rows(3.0, 2);
     let lay = |part: &Body, at: [f64; 3], row: Option<&Row>| surfacing_in_lengths(part, &[at], None, &style, row, &WeldSettings::default(), Level::C);
     let row = in_lengths(3, 8.0, 16.0);
-    for prism in [false, true] {
-        PRISM.set(prism);
-        let whole = lay(&part, TOP, None).unwrap();
-        assert!(whole.rows.len() == 1 && (whole.rows[0].length - 40.0).abs() < 1e-6 && !whole.rows[0].closed, "{:?}", whole.rows);
-        let got = lay(&part, TOP, Some(&row)).unwrap();
-        assert!(got.notices.is_empty() && got.rows[0].told.is_empty(), "{:?} {:?}", got.notices, got.rows);
-        check(&got.layers[1], "lengths");
-        close(volume(&got.layers[0]), 3000.0, 1e-9, "the layer below");
-        close(volume(&got.layers[1]), volume(&whole.layers[1]) * 0.6, 1e-6, "lengths");
-        assert_eq!(got.layers[1].lumps().unwrap().len(), 3);
-    }
-    PRISM.set(ONE_PRISM);
+    let whole = lay(&part, TOP, None).unwrap();
+    assert!(whole.rows.len() == 1 && (whole.rows[0].length - 40.0).abs() < 1e-6 && !whole.rows[0].closed, "{:?}", whole.rows);
+    let got = lay(&part, TOP, Some(&row)).unwrap();
+    assert!(got.notices.is_empty() && got.rows[0].told.is_empty(), "{:?} {:?}", got.notices, got.rows);
+    check(&got.layers[1], "lengths");
+    close(volume(&got.layers[0]), 3000.0, 1e-9, "the layer below");
+    close(volume(&got.layers[1]), volume(&whole.layers[1]) * 0.6, 1e-6, "lengths");
+    assert_eq!(got.layers[1].lumps().unwrap().len(), 3);
     assert!(matches!(lay(&part, TOP, Some(&in_lengths(3, 8.0, 8.0))), Err(SurfacingRefusal::Lengths(_))), "no gap");
     let turn = affine::rotation([0.0; 3], [0.0, 0.0, 1.0], PI / 6.0).unwrap();
     let turned = solidcraft_kernel::transform_matrix(&part, turn).unwrap();
@@ -483,38 +480,50 @@ fn a_from_to_round_a_shaft_runs_on_over_the_ring_s_start_n1() {
     }
 }
 
-thread_local! {
-    /// Which way this test's straight rows are built ([`one_prism`]).
-    pub(super) static PRISM: std::cell::Cell<bool> = const { std::cell::Cell::new(ONE_PRISM) };
-}
-
-/// W204: rows on the block's 40 x 25 top as a union of beads and as one prism are the same solid.
+/// W204: rows on the block's 40 x 25 top are one prism.
 /// Beads 10 wide and 3 high every 5 along the 40, a middle on each side edge: five whole pitches
 /// across. Over a pitch the top is an arc of radius r = (5² + 3²) / (2 · 3) within 2.5 of a middle,
 /// its height √(r² - x²) - (r - 3), so its area is 2.5 √(r² - 2.5²) + r² asin(2.5 / r) - 5 (r - 3).
 /// The prism stands on one flat face.
 #[test]
-fn bead_rows_as_one_prism_are_the_united_beads_w526() {
+fn bead_rows_on_a_flat_face_are_one_prism_w526() {
     use cad_geom::det::DetMath;
     let rows = Rows { width: 10.0, overlap: 0.5, along: None };
     let style = SurfacingStyle { rows: Some(rows), ..style(3.0, 1, LayerEdges::Square) };
     let r = 34.0_f64 / 6.0;
     let top = 2.5 * (r * r - 6.25).sqrt() + r * r * (2.5 / r).det_asin() - 5.0 * (r - 3.0);
-    for prism in [false, true] {
-        PRISM.set(prism);
-        let s = surfacing(&block(), &[TOP], None, &style, &WeldSettings::default(), Level::C).unwrap();
-        check(&s.layers[0], "rows");
-        close(volume(&s.layers[0]), 40.0 * 5.0 * top, 1e-6, "rows");
-        if prism {
-            let down = |f: &usize| s.layers[0].face_plane_normal(*f).unwrap().is_some_and(|n| n.value[2] < -0.99);
-            assert_eq!((0..s.layers[0].face_count()).filter(down).count(), 1, "one flat underside");
-        }
+    let s = surfacing(&block(), &[TOP], None, &style, &WeldSettings::default(), Level::C).unwrap();
+    check(&s.layers[0], "rows");
+    close(volume(&s.layers[0]), 40.0 * 5.0 * top, 1e-6, "rows");
+    let down = |f: &usize| s.layers[0].face_plane_normal(*f).unwrap().is_some_and(|n| n.value[2] < -0.99);
+    assert_eq!((0..s.layers[0].face_count()).filter(down).count(), 1, "one flat underside");
+}
+
+/// W212: rows on a plate of 150 x 100 cost the kernel as much at every height: 4,624 to 4,672 polls for 21 rows, 6,816 to 7,072 for 41. As a
+/// solid a row, united, they took 27,904 to 32,256 and 60,928 to 62,976, and at some heights the faces the unions had cut were slow to box
+/// afterwards. The kernel's own count of its work, not a time, which a loaded machine stretches; of a second build, for it keeps some of what
+/// it has proved in the first.
+#[test]
+fn rows_on_a_flat_face_cost_as_much_at_every_height_w212() {
+    use cad_geom::det::DetMath;
+    let plate = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(150.0, 100.0, 10.0)).unwrap();
+    for (t, width, most) in [(1.6, 10.0, 6_000), (1.58, 10.0, 6_000), (1.0, 10.0, 6_000), (1.5, 5.0, 9_000), (0.75, 5.0, 9_000)] {
+        let style = SurfacingStyle { rows: Some(Rows { width, overlap: 0.5, along: None }), ..style(t, 1, LayerEdges::Square) };
+        let build = || surfacing(&plate, &[[75.0, 50.0, 10.0]], None, &style, &WeldSettings::default(), Level::C);
+        build().unwrap();
+        let (got, stopped) = solidcraft_kernel::within_polls(most, build);
+        assert!(!stopped, "rows {width} wide, {t} high: more than {most} polls");
+        // over a pitch the top is an arc of radius r over half the width each way ([`bead_rows_on_a_flat_face_are_one_prism_w526`])
+        let (half, step) = (0.5 * width, 0.25 * width);
+        let r = (half * half + t * t) / (2.0 * t);
+        let over = 2.0 * (0.5 * step * (r * r - step * step).sqrt() + 0.5 * r * r * (step / r).det_asin()) - 2.0 * step * (r - t);
+        close(volume(&got.unwrap().layers[0]), 150.0 * (100.0 / (2.0 * step)) * over, 1e-6, "rows");
     }
 }
 
 /// Beads 12 wide and 1 high that only touch, on a face 101.02 and one 102.02 across: middles every 12
 /// from one side to 96, so eight beads and a half end at 102, 0.98 past the first face and 0.02 short of
-/// the second. Both ways lay whole beads and cut them at the face. A bead's area is that of a segment 12
+/// the second. Whole beads are laid and cut at the face. A bead's area is that of a segment 12
 /// wide and 1 high, r = (6² + 1²) / 2 = 18.5: r² asin(6 / r) - 6 (r - 1) = 8.0443 mm². The 0.98 missing
 /// is 0.2 % of the eight and a half, the 0.01 the prism is joined by 0.5 %.
 #[test]
@@ -523,12 +532,9 @@ fn touching_beads_on_a_face_a_little_off_whole_rows_build_w526() {
     let style = SurfacingStyle { rows: Some(rows), ..style(1.0, 1, LayerEdges::Square) };
     for across in [101.02, 102.02] {
         let part = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(150.0, across, 10.0)).unwrap();
-        for prism in [false, true] {
-            PRISM.set(prism);
-            let s = surfacing(&part, &[[75.0, 50.0, 10.0]], None, &style, &WeldSettings::default(), Level::C).unwrap();
-            assert!(s.notices.is_empty(), "{:?}", s.notices);
-            close(volume(&s.layers[0]), 150.0 * 8.5 * 8.0443, 1e-2, "touching beads");
-        }
+        let s = surfacing(&part, &[[75.0, 50.0, 10.0]], None, &style, &WeldSettings::default(), Level::C).unwrap();
+        assert!(s.notices.is_empty(), "{:?}", s.notices);
+        close(volume(&s.layers[0]), 150.0 * 8.5 * 8.0443, 1e-2, "touching beads");
     }
 }
 
@@ -550,47 +556,6 @@ fn a_rest_too_narrow_for_a_bead_round_a_shaft_is_left_bare_rowsround_w526() {
         let bb = s.layers[0].exact_bounds().unwrap();
         assert!((bb.max.z - bb.min.z - end).abs() < 1e-6, "{length}: {bb:?}");
         close(volume(&s.layers[0]), rings(20.0, 1.0, [1.0, 12.0, 12.0], 8.5), 1e-2, "touching rings");
-    }
-}
-
-/// What a surfacing weld with bead rows costs built both ways, the faster to be kept (W204): the
-/// playground's plate of 150 x 100 with SU07's rows (12 wide lapping 4, 2 high) and with the panel's
-/// first sizes. Each number is the middle one of three whole builds, then its picture. Run by name
-/// with `--ignored --nocapture`.
-#[test]
-#[ignore = "a timing, run on its own"]
-fn time_bead_rows_both_ways_w526() {
-    use std::time::Instant;
-    let plate = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(150.0, 100.0, 20.0)).unwrap();
-    let middle = |mut times: [f64; 3]| {
-        times.sort_by(f64::total_cmp);
-        times[1]
-    };
-    for (what, t, width, overlap) in [("SU07", 2.0, 12.0, 4.0 / 12.0), ("panel sizes", FIRST_THICKNESS, FIRST_ROW_WIDTH, FIRST_ROW_OVERLAP)] {
-        let style = SurfacingStyle { rows: Some(Rows { width, overlap, along: None }), ..style(t, 1, LayerEdges::Square) };
-        for (way, prism) in [("united beads", false), ("one prism", true)] {
-            PRISM.set(prism);
-            let (mut built, mut drawn) = ([0.0; 3], [0.0; 3]);
-            let mut made = None;
-            for i in 0..3 {
-                let from = Instant::now();
-                let s = surfacing(&plate, &[[75.0, 50.0, 20.0]], None, &style, &WeldSettings::default(), Level::C).unwrap();
-                built[i] = from.elapsed().as_secs_f64() * 1e3;
-                let from = Instant::now();
-                let mesh = s.layers[0].mesh(&solidcraft_kernel::MeshTolerance::chord(0.02)).unwrap();
-                drawn[i] = from.elapsed().as_secs_f64() * 1e3;
-                assert!(!mesh.triangles.is_empty());
-                made = Some(s);
-            }
-            let body = &made.unwrap().layers[0];
-            eprintln!(
-                "TIME rows, {what}, {way}: built {:.1} ms, drawn {:.1} ms, {} faces, {:.3} mm3",
-                middle(built),
-                middle(drawn),
-                body.face_count(),
-                volume(body)
-            );
-        }
     }
 }
 

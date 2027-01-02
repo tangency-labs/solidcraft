@@ -39,7 +39,7 @@ use cad_values::{Plane, Region2, Seg2, Vec3};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::api::record::brep::Curve as RecordCurve;
 use solidcraft_kernel::curves as curve;
-use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
+use solidcraft_kernel::profiles;
 use solidcraft_kernel::{Body, BoolOp, FilletTurn, KernelError, affine};
 
 use crate::weld::WeldSettings;
@@ -88,21 +88,6 @@ pub enum SurfacingRefusal {
 }
 
 type Result<T> = std::result::Result<T, SurfacingRefusal>;
-
-/// Whether straight bead rows are one prism ([`round::straight`]) or a union of one solid a bead.
-/// shortcut: both ways are here until they are timed (`time_bead_rows_both_ways_w526`); then the
-/// slower one goes, and this with it.
-const ONE_PRISM: bool = false;
-
-#[cfg(not(test))]
-fn one_prism() -> bool {
-    ONE_PRISM
-}
-
-#[cfg(test)]
-fn one_prism() -> bool {
-    tests::PRISM.get()
-}
 
 fn bad<T>(why: &'static str) -> Result<T> {
     Err(SurfacingRefusal::Invalid(why))
@@ -602,7 +587,9 @@ fn over(beads: Body, own: &Body) -> Result<Body> {
 }
 
 /// Bead rows along `along` lying on the plane through `o` square to `n`, `t` high, over the reach of `room`
-/// (the smooth layer they replace), within the footprint of `whole`.
+/// (the smooth layer they replace), within the footprint of `whole`. One prism of all of them: a solid a bead,
+/// united, took twice as long, and many times as long at the heights where the kernel was slow to box a face
+/// that a union had cut (W212).
 fn rows_on(o: [f64; 3], n: [f64; 3], along: [f64; 3], [room, whole]: [&Body; 2], t: f64, rows: Rows) -> Result<Body> {
     let [_, a] = affine::orthonormal_axes(n, along)?;
     let quarter = affine::rotation([0.0; 3], n, std::f64::consts::FRAC_PI_2)?;
@@ -612,35 +599,15 @@ fn rows_on(o: [f64; 3], n: [f64; 3], along: [f64; 3], [room, whole]: [&Body; 2],
     let level = affine::inverse(&crate::weld_repeat::frame([a, s, n], o))?;
     let bb = solidcraft_kernel::transform_matrix(room, level)?.exact_bounds()?;
     let ([a0, a1], [s0, s1]) = ([bb.min.x, bb.max.x], [bb.min.y, bb.max.y]);
-    let w = rows.width;
-    let pitch = w * (1.0 - rows.overlap);
+    let pitch = rows.width * (1.0 - rows.overlap);
     let count = ((s1 - s0) / pitch - 1e-9).ceil() + 1.0;
     if !count.is_finite() || count > 10_000.0 {
         return bad("bead rows so narrow that the face has too many");
     }
     let length = a1 - a0 + 2.0;
     // (beads that only touch meet in a line, no body between them: the prism joins them, as the rings are)
-    if one_prism() || rows.overlap <= 0.0 {
-        let from = add(add(o, scale(a, a0 - 1.0)), scale(s, s0));
-        return within(&round::straight(from, [a, s, n], [s1 - s0, length], t, rows)?, whole, n, t);
-    }
-    let mut beads = Vec::new();
-    for i in 0..count as usize {
-        // the rows after the first are that one, moved over
-        if let Some(first) = beads.first() {
-            let next = solidcraft_kernel::transform_matrix(first, translation(scale(s, i as f64 * pitch)))?;
-            beads.push(next);
-            continue;
-        }
-        let mid = s0 + i as f64 * pitch;
-        let p = |off: f64, z: f64| add(add(add(o, scale(a, a0 - 1.0)), scale(s, mid + off)), scale(n, z));
-        let arc = curve::arc_through([p(-w / 2.0, 0.0), p(0.0, t), p(w / 2.0, 0.0)])?;
-        let mut profile = profiles::curve_pieces(&arc, [0.0, 1.0])?;
-        profile.push(Curve::Line { start: p(w / 2.0, 0.0), end: p(-w / 2.0, 0.0) });
-        beads.push(profiles::extrude_curves(&profile, a, length, true)?);
-    }
-    let rows = solidcraft_kernel::union_all(&beads.iter().collect::<Vec<_>>())?;
-    within(&rows, whole, n, t)
+    let from = add(add(o, scale(a, a0 - 1.0)), scale(s, s0));
+    within(&round::straight(from, [a, s, n], [s1 - s0, length], t, rows)?, whole, n, t)
 }
 
 /// `rows`, `t` high along `n`, within the footprint of the smooth layer `room`, however high the beads
