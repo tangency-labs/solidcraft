@@ -7557,6 +7557,181 @@ fn a_round_wider_than_a_step_rolls_on_the_step_s_sharp_rim() {
     );
 }
 
+/// #39873: a floor `deep` before a wall, its front edge chamfered `cut` or sharp (0), and a round of
+/// the wall's foot wider than the `a = deep - cut` left flat: the ball rests on the sharp edge where the
+/// flat ends, and the round ends in that edge. Its centre lies `r` off the wall and
+/// `h = sqrt(r^2 - (r - a)^2)` over the floor, so its section adds the integral over the flat of
+/// `h - sqrt(r^2 - (r - x)^2)`: `a h - (F(a) - F(0))`, `F(x) = ((x - r) sqrt(r^2 - (x - r)^2) + r^2
+/// asin((x - r) / r)) / 2`.
+#[test]
+fn a_round_past_a_narrow_floor_s_flat_ends_on_its_sharp_edge() {
+    fixes();
+    // from corner to corner, swept up: the strip is then the first of the two faces of the foot
+    let block = |[x0, y0, z0]: [f64; 3], [x1, y1, z1]: [f64; 3]| {
+        let plane = Plane {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 1.0, 0.0),
+        };
+        let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        let profile = Region2 {
+            outer: Loop2::polygon(&corners.map(|[x, y]| Vec2::new(x, y))),
+            holes: vec![],
+        };
+        extrude_planar_regions(&plane, &[profile], z0, z1).unwrap()
+    };
+    for (deep, cut, r) in [
+        (8.0, 5.0, 6.0),
+        (10.0, 6.0, 7.0),
+        (6.07, 3.63, 4.51),
+        (8.0, 0.0, 9.0),
+        (8.0, 0.0, 20.0),
+    ] {
+        let a: f64 = deep - cut;
+        let area = |x: f64| {
+            let d = x - r;
+            (d * (r * r - d * d).sqrt() + r * r * det::asin(d / r)) / 2.0
+        };
+        let section = a * (r * r - (r - a) * (r - a)).sqrt() - (area(a) - area(0.0));
+        for length in [6.2, 20.0, 30.0] {
+            let what = format!("{r} on {deep} less {cut}, {length} long");
+            let floor = block([0.0; 3], [length, deep + 8.0, 12.0]);
+            let wall = block([0.0, deep, 12.0], [length, deep + 8.0, 57.0]);
+            let b = boolean(floor, wall, BooleanOp::Union).unwrap().unwrap();
+            if cut > 0.0 {
+                let e = edge_at(&b, [length / 2.0, 0.0, 12.0]);
+                blend(&b, Blend::Chamfer, &[e], &[cut], &[], Corners::Filled).unwrap();
+            }
+            let before = b.volume(1e-9).unwrap();
+            let e = edge_at(&b, [length / 2.0, deep, 12.0]);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("{what}: {err:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}: {report}");
+            let (added, expected) = (b.volume(1e-9).unwrap() - before, section * length);
+            assert!(
+                (added - expected).abs() < 1e-4,
+                "{what}: adds {added}, expected {expected}"
+            );
+        }
+    }
+}
+
+/// #39873: a floor `deep` before a wall, its front edge rounded `front`, and a round or a chamfer
+/// `size` at the wall's foot wider than the flat left: it rolls on over the front's round at every
+/// length, by the closed forms above. The floor is the first of the foot's two faces here, so its
+/// contact is the one that lies on the front's round.
+#[test]
+fn a_blend_past_a_floor_s_flat_rolls_onto_its_rounded_front_at_every_length() {
+    fixes();
+    // swept up, as the app's boxes are: the floor is then the first of the foot's two faces
+    let block = |y: [f64; 2], z: [f64; 2], length: f64| {
+        let plane = Plane {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 1.0, 0.0),
+        };
+        let corners = [[0.0, y[0]], [length, y[0]], [length, y[1]], [0.0, y[1]]];
+        let profile = Region2 {
+            outer: Loop2::polygon(&corners.map(|[x, y]| Vec2::new(x, y))),
+            holes: vec![],
+        };
+        extrude_planar_regions(&plane, &[profile], z[0], z[1]).unwrap()
+    };
+    for (deep, front, size) in [(8.0, 3.0, 6.0), (10.0, 4.0, 8.0), (7.35, 2.77, 6.99)] {
+        for length in [6.2, 20.0, 30.0, 31.95] {
+            for kind in [Blend::Round, Blend::Chamfer] {
+                let what = format!("{kind:?} {size} on {deep} rounded {front}, {length} long");
+                let floor = block([0.0, deep + 20.0], [0.0, 16.0], length);
+                let wall = block([deep, deep + 20.0], [16.0, 76.0], length);
+                let b = boolean(floor, wall, BooleanOp::Union).unwrap().unwrap();
+                let e = edge_at(&b, [length / 2.0, 0.0, 16.0]);
+                blend(&b, Blend::Round, &[e], &[front], &[], Corners::Filled).unwrap();
+                let before = b.volume(1e-9).unwrap();
+                let e = edge_at(&b, [length / 2.0, deep, 16.0]);
+                blend(&b, kind, &[e], &[size], &[], Corners::Filled)
+                    .unwrap_or_else(|err| panic!("{what}: {err:?}"));
+                let report = b.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{what}: {report}");
+                let section = if kind == Blend::Round {
+                    added_area(deep - front, front, size)
+                } else {
+                    chamfer_added_area(deep - front, front, size)
+                };
+                let added = b.volume(1e-9).unwrap() - before;
+                assert!(
+                    (added - section * length).abs() < 1e-4,
+                    "{what}: adds {added}, expected {}",
+                    section * length
+                );
+            }
+        }
+    }
+}
+
+/// #39873: the round at the foot of a whole round boss (radius `big`, its wall `flat` high, its rim
+/// rounded `q`) wider than that wall is high rolls on over the rim's round. The foot is a closed
+/// edge, which has no ends to put in order (the trim curve is closed on the plate and open on the wall).
+///
+/// By Pappus: from the wall outwards, the ball's centre lies `c = sqrt((r + q)^2 - (r - flat)^2) - q`
+/// out and `r` up, and it touches the rim's circle, whose middle is `q` in and `flat` up, at
+/// `x0 = q (c + q) / (r + q) - q`. The fill is `2 pi` times the integral from `x0` to `c` of `big + x`
+/// times the height from the plate, or from the rim's circle where `x < 0`, up to the ball: summed here.
+#[test]
+fn a_whole_boss_s_foot_round_rolls_on_over_its_rounded_rim() {
+    fixes();
+    for (big, flat, q, r) in [
+        (8.0_f64, 3.0_f64, 2.0_f64, 3.3_f64),
+        (8.0, 3.0, 2.0, 5.0),
+        (12.0, 5.0, 3.0, 6.75),
+    ] {
+        let c = ((r + q) * (r + q) - (r - flat) * (r - flat)).sqrt() - q;
+        let x0 = q * (c + q) / (r + q) - q;
+        let sum = |from: f64, to: f64, height: &dyn Fn(f64) -> f64| -> f64 {
+            // the points crowd towards both ends, where the circles stand upright
+            let n = 20_000_u32;
+            (0..n)
+                .map(|i| {
+                    let t = (f64::from(i) + 0.5) / f64::from(n);
+                    let x = from + (to - from) * t * t * (3.0 - 2.0 * t);
+                    let step = (to - from) * 6.0 * t * (1.0 - t) / f64::from(n);
+                    2.0 * PI * (big + x) * height(x) * step
+                })
+                .sum()
+        };
+        let ball = |x: f64| r - (r * r - (c - x) * (c - x)).sqrt();
+        let fill = sum(0.0, c, &ball)
+            + sum(x0, 0.0, &|x| {
+                ball(x) - flat - (q * q - (x + q) * (x + q)).max(0.0).sqrt()
+            });
+        for boss_first in [false, true] {
+            let what =
+                format!("boss {big}, wall {flat}, rim {q}, round {r}, boss first {boss_first}");
+            let plate = make_box([-30.0, -30.0, -12.0], [60.0, 60.0, 12.0]).unwrap();
+            let boss = make_cylinder([0.0, 0.0, 0.0], big, flat + q).unwrap();
+            let (one, two) = if boss_first {
+                (boss, plate)
+            } else {
+                (plate, boss)
+            };
+            let b = boolean(one, two, BooleanOp::Union).unwrap().unwrap();
+            let rim = edge_at(&b, [0.0, big, flat + q]);
+            blend(&b, Blend::Round, &[rim], &[q], &[], Corners::Filled).unwrap();
+            let before = b.volume(1e-9).unwrap();
+            let foot = edge_at(&b, [0.0, big, 0.0]);
+            blend(&b, Blend::Round, &[foot], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("{what}: {err:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}: {report}");
+            let added = b.volume(1e-9).unwrap() - before;
+            assert!(
+                (added - fill).abs() < 1e-4,
+                "{what}: adds {added}, expected {fill}"
+            );
+        }
+    }
+}
+
 /// A disc (radius 5, height 5) with a boss (radius 2.5, height 10) on it: a ledge `w` = 2.5 wide.
 fn boss_on_a_disc() -> Body {
     boolean(
