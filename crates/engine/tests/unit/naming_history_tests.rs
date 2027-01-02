@@ -5709,6 +5709,34 @@ fn blended_humps(s: &Session, humps: &[i64]) -> Vec<i64> {
     humps.iter().copied().filter(|x| !solid_at(s, [*x as f64, 0.05, 9.95])).collect()
 }
 
+/// Two designs SolidCraft 0.80.0 saved, which keeps no count of the humps: the plate above with its
+/// fillet on the hump at x 70 of 40, 70 and 100, and the same after its pocket was cut by the sketch
+/// with a hump at x 10 too. Both open with the fillet where it was, also when built again. The first
+/// gets its count as it opens, so the hump that comes after doesn't move the fillet. The second says
+/// that the fillet's name finds another edge, as in 0.80.0, and keeps its name.
+#[test]
+fn a_blend_a_release_saved_on_a_numbered_piece_opens_where_it_was() {
+    let fixtures = [("fillet-on-a-numbered-hump-0.80.0.sc", vec![40, 70, 100], false), ("fillet-past-a-new-hump-0.80.0.sc", vec![10, 40, 70, 100], true)];
+    for (fixture, humps, says) in fixtures {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+        let mut s = crate::session();
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let name = |s: &Session| s.doc.features.iter().find(|f| f.name == "Blend").unwrap().edge_names.clone();
+        assert_eq!(name(&s), ["F1:+z#2|F1:-y"]);
+        for when in ["opened", "built again"] {
+            assert_eq!((error(&s, "Blend"), blended_humps(&s, &humps)), (None, vec![70]), "{fixture}, {when}");
+            assert_eq!(warning(&s, "Blend").unwrap_or_default().contains(NAME_FINDS_ANOTHER_EDGE), says, "{fixture}, {when}: {:?}", warning(&s, "Blend"));
+            run(&mut s, "timeline.compute_all", json!({}));
+        }
+        assert_eq!(name(&s), ["F1:+z#2|F1:-y"]);
+        if !says {
+            pocket_by(&mut s, "After");
+            plate_thicker(&mut s, 2);
+            assert_eq!((error(&s, "Blend"), warning(&s, "Blend"), blended_humps(&s, &[10, 40, 70, 100])), (None, None, vec![70]), "{fixture}");
+        }
+    }
+}
+
 /// A design a release before #45115 saved after a hump more before the picked one shifted the numbers:
 /// the fillet is where it was picked while the part keeps its size, and its name finds the hump
 /// before. It says so as it opens, and at every rebuild, until the edge is picked again.
