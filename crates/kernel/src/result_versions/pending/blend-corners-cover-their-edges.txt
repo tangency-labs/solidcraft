@@ -1,1 +1,0 @@
-blend: a face moved out behind a blend that runs out at an edge's end is kept where its vertices need no more than twice their tolerance (#8916)

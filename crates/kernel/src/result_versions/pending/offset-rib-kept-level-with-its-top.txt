@@ -1,1 +1,0 @@
-offset: Offset Face and Move Face refuse a move that lost a rib where the face stops level with its top, instead of taking the step under the rib out first (#46612)

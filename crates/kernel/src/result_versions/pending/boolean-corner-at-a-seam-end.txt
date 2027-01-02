@@ -1,1 +1,0 @@
-boolean: a cut whose corner lies a hair from the end of the tool's seam builds where it was refused (#43995)

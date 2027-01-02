@@ -1,1 +1,0 @@
-exchange: a face read as a sphere or torus that nothing proves on its NURBS form keeps that form where the kernel's check of the sphere or torus fails, so a shelled ring's inner round read back from STEP no longer needs repair (#44571)

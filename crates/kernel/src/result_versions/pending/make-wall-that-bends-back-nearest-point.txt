@@ -1,1 +1,0 @@
-make: an extruded spline that bends back within one span is built, instead of refused for a gap between an edge and its own wall (#42820)

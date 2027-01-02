@@ -1,1 +1,0 @@
-offset: an offset whose vertices need no more than twice their tolerance to cover their edges is kept as first made (#8916)

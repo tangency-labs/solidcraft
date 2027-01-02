@@ -1,1 +1,0 @@
-offset: a corner of three rounded edges keeps its ball where one of the rounds runs past a narrow face at its other end (#44355)
