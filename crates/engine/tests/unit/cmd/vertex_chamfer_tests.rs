@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use cad_geom::vec_geom::Vec3Geom;
 use serde_json::{Value, json};
 
 use crate::Session;
