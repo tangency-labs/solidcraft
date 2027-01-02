@@ -1375,12 +1375,14 @@ fn the_from_u_edge_and_arrows_go_with_the_part_the_preview_moves() {
         if let (true, Some(pose)) = h.app.preview.align_ease() {
             assert!(lit(LATCH_U.map(|p| apply_point(&pose, p)), h), "the edge is where the part shows: {pose:?}");
             part_way += usize::from(!lit(LATCH_U, h) && !lit(LANDED_U, h));
-            poses.push(pose);
-            keys.insert(crate::viewport::highlight_key(&h.app));
+            // A preview that took long to come began its move ahead of the clock `until_shown` sets: the part stands still until then.
+            if poses.last() != Some(&pose) {
+                poses.push(pose);
+                keys.insert(crate::viewport::highlight_key(&h.app));
+            }
         }
     });
     assert!(part_way > 0, "the edge was seen on its way");
-    poses.dedup();
     assert_eq!(keys.len(), poses.len(), "the view draws the edge again at each step");
     let landed = |h: &Harness, why: &str| {
         assert!(lit(LANDED_U, h) && !lit(LATCH_U, h), "{why}: the edge is on the moved part");
