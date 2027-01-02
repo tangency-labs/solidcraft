@@ -27,6 +27,7 @@ cad-values = { workspace = true }
 # The sketch solver's dual numbers and constraint residuals, the same code solidcore runs, in
 # every build (docs/design/kernel-layer.md §3): neutral, no kernel.
 cad-geom = { workspace = true }
+solidcore-numerics = { workspace = true }
 solidcraft-kernel = { workspace = true }
 harfrust = { workspace = true }
 solidcraft-geom = { workspace = true }

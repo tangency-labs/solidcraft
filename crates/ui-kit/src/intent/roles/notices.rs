@@ -127,6 +127,7 @@ pub fn stack<'a>(
         "wheel_hint",
         "placement",
         "status",
+        "drag_limit",
         "computing",
     ] {
         if only.is_some_and(|one| one != name) {
@@ -158,7 +159,13 @@ pub fn stack<'a>(
             Lifetime::Timed { ms } => remaining(name).map(|left| (left, *ms as f64 / 1000.0)),
             Lifetime::Persistent => None,
         };
-        let lead = if name == "computing" { toast::Lead::Spinner } else { toast::Lead::Dot(*severity == Severity::Error) };
+        let lead = if name == "computing" {
+            toast::Lead::Spinner
+        } else if *severity == Severity::Warning {
+            toast::Lead::Warning
+        } else {
+            toast::Lead::Dot(*severity == Severity::Error)
+        };
         cards.push(Card {
             node,
             name,

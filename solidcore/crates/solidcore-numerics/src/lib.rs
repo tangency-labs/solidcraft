@@ -1,10 +1,13 @@
 //! solidcore's lowest maths (docs/layers.md §1): plain-number functions every crate above may
 //! call, with no kernel type and no dependency. Applications may depend on it directly.
 //!
-//! Today it holds the one-ulp steps certified bounds round outward with (`next_up`,
+//! It holds small dense linear algebra, the one-ulp steps certified bounds round outward with (`next_up`,
 //! `next_down`) and `powi`, moved here unchanged from `solidcore-nurbs`, which re-exports them,
 //! and scale factors stepped from one ([`quantise_factors`]).
 #![forbid(unsafe_code)]
+
+pub mod linalg;
+pub mod tangent;
 
 /// The next double above `x` (`f64::next_up` needs Rust 1.86; the MSRV is 1.85). The
 /// sign branches prevent integer wrap: positive finite bits are below +infinity's, and

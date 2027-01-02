@@ -39,7 +39,7 @@ mod corner_walk;
 pub use corner_walk::{turned_corners, turns_a_corner};
 #[path = "cursor.rs"]
 mod cursor;
-pub use cursor::{move_line_towards, move_point_towards};
+pub use cursor::{LinkageGrip, move_line_towards, move_linkage_towards, move_point_towards};
 
 #[path = "lm_memo.rs"]
 mod lm_memo;
@@ -1928,6 +1928,43 @@ fn distance_opening_slope(s: &State, b: &Block, v: usize, numerical: f64) -> Opt
     }
 }
 
+fn add_derivative(grad: &mut Vec<(usize, f64)>, var: usize, val: f64) {
+    if val == 0.0 {
+        return;
+    }
+    if let Some((_, existing)) = grad.iter_mut().find(|(v, _)| *v == var) {
+        *existing += val;
+    } else {
+        grad.push((var, val));
+    }
+}
+
+/// A coordinate-sized difference on a short line far from the origin can
+/// make perpendicularity look independent of a point-on-line constraint
+/// imposing the same direction. Differentiate the normalized dot product
+/// directly. Keep the residual's clamped case on the difference path.
+fn analytic_gradient(s: &State<'_>, block: &Block<'_>) -> Option<(f64, Vec<(usize, f64)>)> {
+    let Block::User(_, ConstraintKind::Perpendicular { a, b }) = block else {
+        return point_on_bspline_gradient(s, block);
+    };
+    let line = |i: usize| {
+        let CurveKind::Line { a, b } = s.sk.curves.get(i)?.kind else { return None };
+        Some((a, b, s.p(b) - s.p(a)))
+    };
+    let (a0, a1, u) = line(*a)?;
+    let (b0, b1, v) = line(*b)?;
+    let (cos, du, dv) = cad_geom::vec_geom::cosine_with_gradient(u, v, 1e-12)?;
+    let mut grad: Vec<(usize, f64)> = Vec::with_capacity(8);
+    for (p, g) in [(a0, -du), (a1, du), (b0, -dv), (b1, dv)] {
+        if let Some(x) = s.lay.pvar.get(p).copied().flatten() {
+            for (i, d) in [(x, g.x), (x + 1, g.y)] {
+                add_derivative(&mut grad, i, d);
+            }
+        }
+    }
+    Some((cos, grad))
+}
+
 /// Analytic envelope-theorem residual and gradient `(var, derivative)` for a `PointOnCurve`
 /// constraint on a non-rational control B-spline, when the closest point is interior,
 /// non-degenerate, and unambiguous. Returns `None` at open endpoints, near branch ties, or for
@@ -1955,27 +1992,17 @@ fn point_on_bspline_gradient(s: &State<'_>, b: &Block<'_>) -> Option<(f64, Vec<(
         return None;
     }
     let mut grad: Vec<(usize, f64)> = Vec::with_capacity(2 * (hit.degree + 2));
-    let mut add = |var: usize, val: f64| {
-        if val == 0.0 {
-            return;
-        }
-        if let Some((_, existing)) = grad.iter_mut().find(|(v, _)| *v == var) {
-            *existing += val;
-        } else {
-            grad.push((var, val));
-        }
-    };
     if let Some(vx) = s.lay.pvar.get(*p).copied().flatten() {
-        add(vx, hit.normal.x);
-        add(vx + 1, hit.normal.y);
+        add_derivative(&mut grad, vx, hit.normal.x);
+        add_derivative(&mut grad, vx + 1, hit.normal.y);
     }
     for r in 0..=hit.degree {
         let &cp_local = hit.cp_indices.get(r)?;
         let &pt_idx = pts.get(cp_local)?;
         let &weight = hit.basis.get(r)?;
         if let Some(vx) = s.lay.pvar.get(pt_idx).copied().flatten() {
-            add(vx, -weight * hit.normal.x);
-            add(vx + 1, -weight * hit.normal.y);
+            add_derivative(&mut grad, vx, -weight * hit.normal.x);
+            add_derivative(&mut grad, vx + 1, -weight * hit.normal.y);
         }
     }
     Some((hit.signed_dist, grad))
@@ -2011,7 +2038,7 @@ fn system(sk: &Sketch, lay: &Layout, blocks: &[(Block, Vec<usize>)], x: &mut [f6
     let mut plus = Vec::new();
     let mut minus = Vec::new();
     for (b, vars) in blocks {
-        if let Some((_, grad)) = point_on_bspline_gradient(&State { sk, lay, x }, b) {
+        if let Some((_, grad)) = analytic_gradient(&State { sk, lay, x }, b) {
             for (v, d) in grad {
                 if vars.contains(&v) {
                     j.set(row, v, d);
@@ -2060,6 +2087,21 @@ fn local_system(
     col: &[usize],
     ncols: usize,
 ) -> (Vec<f64>, Mat, Vec<usize>) {
+    local_system_with(sk, lay, blocks, x, col, ncols, analytic_gradient)
+}
+
+// The exact perpendicular derivative keeps a short link's tangent independent of its
+// position. For LM keep the original differences: a different step can solve a new
+// coincidence by collapsing a rectangle instead of reporting the conflicting constraints.
+fn local_system_with(
+    sk: &Sketch,
+    lay: &Layout,
+    blocks: &[(Block, Vec<usize>)],
+    x: &mut [f64],
+    col: &[usize],
+    ncols: usize,
+    gradient: impl Fn(&State, &Block) -> Option<(f64, Vec<(usize, f64)>)>,
+) -> (Vec<f64>, Mat, Vec<usize>) {
     #[cfg(feature = "solver-profiling")]
     let _timer = profiling::timer(Phase::Jacobian);
     #[cfg(feature = "solver-profiling")]
@@ -2072,7 +2114,7 @@ fn local_system(
     let mut plus = Vec::new();
     let mut minus = Vec::new();
     for (b, vars) in blocks {
-        if let Some((_, grad)) = point_on_bspline_gradient(&State { sk, lay, x }, b) {
+        if let Some((_, grad)) = gradient(&State { sk, lay, x }, b) {
             for (v, d) in grad {
                 if let Some(c) = col.get(v).copied().filter(|c| *c < ncols) {
                     j.set(row, c, d);
@@ -2572,8 +2614,9 @@ fn lm_compute(
         profiling::count(|c| c.outer_iterations = c.outer_iterations.saturating_add(1));
         #[cfg(test)]
         lm_work::add(n);
+        let lm_jacobian = |x: &mut [f64]| local_system_with(sk, lay, blocks, x, col, n, point_on_bspline_gradient).1;
         #[cfg(feature = "solver-profiling")]
-        let (_, j, _) = local_system(sk, lay, blocks, x, col, n);
+        let j = lm_jacobian(x);
         // Normal equations of this component.
         #[cfg(feature = "solver-profiling")]
         let normal_timer = profiling::timer(Phase::NormalEquations);
@@ -2585,7 +2628,7 @@ fn lm_compute(
         let filled = sparse.as_mut().is_some_and(|sys| sys.fill(sk, lay, blocks, x, &r, &mut g));
         if !filled {
             g.fill(0.0);
-            dense_a = Some(normal_equations(&local_system(sk, lay, blocks, x, col, n).1, &r, n, &mut g));
+            dense_a = Some(normal_equations(&lm_jacobian(x), &r, n, &mut g));
         }
         #[cfg(feature = "solver-profiling")]
         drop(normal_timer);
@@ -3056,7 +3099,7 @@ fn pinned(
 /// the block's largest residual.
 fn accumulate(sk: &Sketch, lay: &Layout, b: &Block, unit: &[usize], x: &mut [f64], gram: &mut [f64; 3]) -> f64 {
     let _memo = spline_memo::open();
-    if let Some((res, grad)) = point_on_bspline_gradient(&State { sk, lay, x }, b) {
+    if let Some((res, grad)) = analytic_gradient(&State { sk, lay, x }, b) {
         let at = |v: usize| grad.iter().find(|(gv, _)| *gv == v).map_or(0.0, |(_, d)| *d);
         let a = unit.first().copied().map_or(0.0, at);
         let b_val = unit.get(1).copied().map_or(0.0, at);
