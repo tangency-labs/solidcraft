@@ -535,7 +535,9 @@ fn gost_later_sheets_take_form_2a_and_share_typed_fields() {
     assert_eq!(frame.len(), 8);
     let automatic = frame.iter().find(|field| field["name"] == "identification_number").unwrap()["value"].clone();
     assert!(automatic.is_string(), "the typed designation hides the automatic drawing number");
-    run(&mut s, "drawing.sheet.add", json!({}));
+    let same = sheets(&s)[0].documents.expect("the first sheet documents the design");
+    let docs = json!({"source": ids::encode(same.source), "component": same.component});
+    run(&mut s, "drawing.sheet.add", json!({"documents": docs}));
     let all = sheets(&s);
     assert_eq!(all[1].border, Some(gost::border()));
     assert_eq!(all[1].title_block, Some(gost::form_2a()), "the later sheet defaults to Form 2a");
@@ -572,12 +574,7 @@ fn gost_later_sheets_take_form_2a_and_share_typed_fields() {
     assert_eq!(all[1].title_block_overrides.get("sheet"), None);
 
     // Component fields such as the name travel only between sheets documenting the same part.
-    let same = sheets(&s)[0].documents.expect("the first sheet documents the design");
-    run(
-        &mut s,
-        "drawing.sheet.set",
-        json!({"sheet": "Sheet 2", "documents": {"source": ids::encode(same.source), "component": same.component}, "title_block": "gost-form-1"}),
-    );
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 2", "title_block": "gost-form-1"}));
     assert_eq!(
         sheets(&s)[1].title_block_overrides.get("title"),
         Some(&PaperText::typed("Деталь")),
@@ -617,15 +614,13 @@ fn gost_shared_overrides_respect_sheet_and_component_scope() {
         }}),
     );
 
-    // A new sheet on another component gets drawing-wide and frame entries, not part or sheet ones.
+    // A new sheet on another component gets none of its typed entries, drawing-wide or frame ones.
     run(&mut s, "drawing.sheet.add", json!({"title_block": "gost-form-1", "documents": docs_b.clone(), "scale": "1:2"}));
     let all = sheets(&s);
     assert_eq!(all[1].documents, Some(SheetComponent { source: ids::decode(&source).unwrap(), component: part_b }));
-    for local in ["scale", "sheet_count", "title", "material", "mass"] {
-        assert_eq!(all[1].title_block_overrides.get(local), None, "{local} stays off the other sheet");
+    for local in ["scale", "sheet_count", "title", "material", "mass", "identification_number", "frame_first_used"] {
+        assert_eq!(all[1].title_block_overrides.get(local), None, "{local} stays off the other component's sheet");
     }
-    assert_eq!(all[1].title_block_overrides.get("identification_number"), Some(&PaperText::typed("DRAW-1")));
-    assert_eq!(all[1].title_block_overrides.get("frame_first_used"), Some(&PaperText::typed("INV-1")));
 
     // The same component gets its part fields and the shared entries, but still not sheet-only ones.
     run(&mut s, "drawing.sheet.add", json!({"title_block": "gost-form-1", "documents": docs_a.clone(), "scale": "1:1"}));
@@ -660,7 +655,8 @@ fn gost_shared_overrides_respect_sheet_and_component_scope() {
     assert_eq!(all[1].title_block_overrides.get("title"), Some(&PaperText::typed("Part B title")));
     assert_eq!(all[1].title_block_overrides.get("material"), Some(&PaperText::typed("Material B")));
     assert_eq!(all[1].title_block_overrides.get("scale"), Some(&PaperText::typed("1:2 typed")));
-    assert_eq!(all[1].title_block_overrides.get("identification_number"), Some(&PaperText::typed("DRAW-2")));
+    assert_eq!(all[1].title_block_overrides.get("identification_number"), None, "Part B keeps its own designation");
+    assert_eq!(all[1].title_block_overrides.get("frame_first_used"), None);
     assert_eq!(all[0].title_block_overrides.get("title"), Some(&PaperText::typed("Part A revised")));
     assert_eq!(all[0].title_block_overrides.get("scale"), Some(&PaperText::typed("1:1 revised")));
 
@@ -689,6 +685,64 @@ fn gost_shared_overrides_respect_sheet_and_component_scope() {
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 5", "title_block_overrides": {"material": null}}));
     let all = sheets(&s);
     assert_eq!(all[0].title_block_overrides.get("material"), Some(&PaperText::typed("Material A kept")));
+}
+
+/// Two Form 1 sheets documenting different parts keep their own designations, whichever is typed
+/// last; typed entries do not cross sheets of different components.
+#[test]
+fn gost_sheets_of_different_parts_keep_their_designations() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+    let part_a = run(&mut s, "component.create", json!({"name": "Part A"}))["component"].as_u64().unwrap();
+    let part_b = run(&mut s, "component.create", json!({"name": "Part B"}))["component"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "drawing.create", json!({"template": "gost-a3-part"}));
+    let source = ids::encode(s.drawing("test").unwrap().sources[0].id);
+    let docs_a = json!({"source": source, "component": part_a});
+    let docs_b = json!({"source": source, "component": part_b});
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "documents": docs_a, "title_block": "gost-form-1"}));
+    run(&mut s, "drawing.sheet.add", json!({"title_block": "gost-form-1", "documents": docs_b}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": {"identification_number": "DRAW-A"}}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 2", "title_block_overrides": {"identification_number": "DRAW-B"}}));
+    let ids = |s: &Session| -> Vec<Option<PaperText>> {
+        sheets(s).iter().map(|sheet| sheet.title_block_overrides.get("identification_number").cloned()).collect()
+    };
+    assert_eq!(ids(&s), [Some(PaperText::typed("DRAW-A")), Some(PaperText::typed("DRAW-B"))]);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": {"identification_number": "DRAW-A2"}}));
+    assert_eq!(ids(&s), [Some(PaperText::typed("DRAW-A2")), Some(PaperText::typed("DRAW-B"))]);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 2", "title_block_overrides": {"identification_number": "DRAW-B2"}}));
+    assert_eq!(ids(&s), [Some(PaperText::typed("DRAW-A2")), Some(PaperText::typed("DRAW-B2"))]);
+}
+
+/// Two sheets of one part with different texts in a cell keep both when one is edited or cleared;
+/// when both hold the same text, an edit follows to the other sheet.
+#[test]
+fn gost_sheets_of_one_part_keep_different_dates_until_they_agree() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+    run(&mut s, "drawing.create", json!({"template": "gost-a3-part"}));
+    let source = ids::encode(s.drawing("test").unwrap().sources[0].id);
+    let docs = json!({"source": source, "component": 0});
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "documents": docs, "title_block": "gost-form-1"}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": {"developed_date": "2026-01-01"}}));
+    run(
+        &mut s,
+        "drawing.sheet.add",
+        json!({"title_block": "gost-form-1", "documents": docs, "title_block_overrides": {"developed_date": "2026-02-02"}}),
+    );
+    let date = |s: &Session, at: usize| sheets(s)[at].title_block_overrides.get("developed_date").cloned();
+    assert_eq!((date(&s, 0), date(&s, 1)), (Some(PaperText::typed("2026-01-01")), Some(PaperText::typed("2026-02-02"))));
+
+    // Editing Sheet 1 does not replace Sheet 2's different date; clearing Sheet 2 keeps Sheet 1's.
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": {"developed_date": "2026-03-03"}}));
+    assert_eq!((date(&s, 0), date(&s, 1)), (Some(PaperText::typed("2026-03-03")), Some(PaperText::typed("2026-02-02"))));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 2", "title_block_overrides": {"developed_date": null}}));
+    assert_eq!((date(&s, 0), date(&s, 1)), (Some(PaperText::typed("2026-03-03")), None));
+
+    // Once both hold the same date, editing one follows on the other.
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 2", "title_block_overrides": {"developed_date": "2026-03-03"}}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": {"developed_date": "2026-04-04"}}));
+    assert_eq!((date(&s, 0), date(&s, 1)), (Some(PaperText::typed("2026-04-04")), Some(PaperText::typed("2026-04-04"))));
 }
 
 /// Frame overrides follow the final block and border, not the settings halfway through an edit:

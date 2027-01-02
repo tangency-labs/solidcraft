@@ -350,31 +350,29 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let before = s.drawing(cmd)?.clone();
     let (id, room, lost) = s.edit_drawing(cmd, |d| {
         let at = sheet_at(cmd, d, p, "sheet")?;
-        let cleared: Vec<String> = if p.get("title_block_overrides").is_some_and(Value::is_null) {
-            d.sheets
-                .get(at)
-                .map(|sheet| sheet.title_block_overrides.keys().filter(|cell| cell.as_str() != "sheet").cloned().collect())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
         let sheet = Arc::make_mut(d.sheets.get_mut(at).ok_or_else(|| bad(cmd, "no such sheet"))?);
+        let previous = sheet.title_block_overrides.clone();
         let room = |s: &Sheet| (s.sheet, s.title_block.clone(), s.border.map(|b| b.laid_out_margins()));
         let was = room(sheet);
         let was_scale = sheet.scale;
         let mut lost = apply(cmd, sheet, p)?;
         lost.extend(drop_unsupported_frame_fields(sheet));
-        let synced: Vec<(String, Option<PaperText>)> = if gost::is_gost_block(sheet.title_block.as_ref()) || sheet.gost_frame() {
+        let synced: Vec<(String, Option<PaperText>, Option<PaperText>)> = if gost::is_gost_block(sheet.title_block.as_ref()) || sheet.gost_frame() {
             match p.get("title_block_overrides") {
-                Some(Value::Null) => cleared.into_iter().map(|cell| (cell, None)).collect(),
+                Some(Value::Null) => previous
+                    .iter()
+                    .filter(|(cell, _)| cell.as_str() != "sheet")
+                    .map(|(cell, before)| (cell.clone(), None, Some(before.clone())))
+                    .collect(),
                 Some(Value::Object(cells)) => cells
                     .iter()
                     .filter(|(cell, _)| cell.as_str() != "sheet")
                     .filter_map(|(cell, text)| {
+                        let before = previous.get(cell).cloned();
                         if text.is_null() {
-                            Some((cell.clone(), None))
+                            Some((cell.clone(), None, before))
                         } else {
-                            sheet.title_block_overrides.get(cell).cloned().map(|value| (cell.clone(), Some(value)))
+                            sheet.title_block_overrides.get(cell).cloned().map(|now| (cell.clone(), Some(now), before))
                         }
                     })
                     .collect(),
@@ -409,45 +407,26 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     answer(s, cmd, None, outside, lost)
 }
 
-/// How far a title-block or frame override can be shared: a sheet's own setting, one documented
-/// component's value, or a drawing-wide (or plain typed frame) entry.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OverrideScope {
-    Sheet,
-    Component,
-    Shared,
-}
-
-fn override_scope(sheet: &Sheet, cell: &str) -> OverrideScope {
+/// Whether `cell` is one of `sheet`'s own cells (scale, sheet number or count), which never
+/// travel to another sheet.
+fn sheet_only_cell(sheet: &Sheet, cell: &str) -> bool {
     let Some(text) = sheet.title_block.as_ref().and_then(|block| {
         block.cells.iter().find(|entry| entry.name == cell).and_then(|entry| match &entry.kind {
             CellKind::Text(text) => Some(text),
             _ => None,
         })
     }) else {
-        return OverrideScope::Shared;
+        return false;
     };
-    let reads = |source: CellSource| {
-        text.content.0.iter().any(|part| match part {
-            Part::Field { source: found, .. } => *found == source,
-            Part::Text(_) => false,
-        })
-    };
-    if reads(CellSource::Sheet) {
-        OverrideScope::Sheet
-    } else if reads(CellSource::Component) {
-        OverrideScope::Component
-    } else {
-        OverrideScope::Shared
-    }
+    text.content.0.iter().any(|part| matches!(part, Part::Field { source: CellSource::Sheet, .. }))
 }
 
 /// Whether `cell` typed on `source` can be shown by `target` and mean the same thing there:
 /// compatible GOST title-block forms or a GOST frame field both borders lay out, never a
-/// sheet-only cell such as its scale or sheet count, and a component-specific cell only when both
-/// sheets document the same component.
+/// sheet-only cell such as its scale or sheet count, and only between sheets documenting the same
+/// component.
 fn shares_override(source: &Sheet, target: &Sheet, cell: &str) -> bool {
-    if cell == "sheet" {
+    if cell == "sheet" || source.documents != target.documents {
         return false;
     }
     let frame = solidcraft_geom::drawing_sheet::is_gost_frame_field(cell);
@@ -456,24 +435,19 @@ fn shares_override(source: &Sheet, target: &Sheet, cell: &str) -> bool {
     if (!same_forms && !shared_frame)
         || !fields::overridable(source.title_block.as_ref(), source.gost_frame(), cell)
         || !fields::overridable(target.title_block.as_ref(), target.gost_frame(), cell)
+        || sheet_only_cell(source, cell)
+        || sheet_only_cell(target, cell)
     {
         return false;
-    }
-    let source_scope = override_scope(source, cell);
-    let target_scope = override_scope(target, cell);
-    if source_scope == OverrideScope::Sheet || target_scope == OverrideScope::Sheet {
-        return false;
-    }
-    if source_scope == OverrideScope::Component || target_scope == OverrideScope::Component {
-        return source.documents == target.documents;
     }
     true
 }
 
 /// Copies each entry of `edits` to the other GOST sheets that can share its meaning: compatible
-/// forms or a laid-out frame field, never sheet-only cells, and component-specific cells only
-/// between sheets documenting the same component. A `None` value removes the typed entry there.
-fn sync_gost_overrides(d: &mut Drawing, from: usize, edits: &[(String, Option<PaperText>)]) {
+/// forms or a laid-out frame field, never sheet-only cells, and only between sheets documenting the
+/// same component. An edit or a clear reaches a sheet only when that sheet has no text in the cell
+/// or has the same text the edited sheet had before.
+fn sync_gost_overrides(d: &mut Drawing, from: usize, edits: &[(String, Option<PaperText>, Option<PaperText>)]) {
     if edits.is_empty() {
         return;
     }
@@ -497,11 +471,15 @@ fn sync_gost_overrides(d: &mut Drawing, from: usize, edits: &[(String, Option<Pa
             continue;
         }
         let sheet = Arc::make_mut(&mut d.sheets[at]);
-        for (cell, value) in edits {
+        for (cell, now, before) in edits {
             if !shares_override(&source, sheet, cell) {
                 continue;
             }
-            match value {
+            let target_now = sheet.title_block_overrides.get(cell);
+            if target_now.is_some() && target_now != before.as_ref() {
+                continue;
+            }
+            match now {
                 Some(text) => {
                     sheet.title_block_overrides.insert(cell.clone(), text.clone());
                 }

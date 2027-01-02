@@ -20,12 +20,17 @@
 //! repeated upside down at the upper left inside the frame, and the sheet's format under the frame;
 //! the "Копировал" field under the block is not drawn yet.
 
+use std::sync::LazyLock;
+
 use solidcraft_geom::cell::{Content, Fit, Format, HAlign, Part, Source};
 use solidcraft_geom::drawing_sheet::{CentringMarkStart, DrawingBorderProfile, GridRule, LabelSides, Margins};
 use solidcraft_geom::title_block::{Cell, CellKind, TextCell, TitleBlock};
 use solidcraft_kernel::api::Vec2;
 
 use super::Sheet;
+
+/// The built-in forms, built once: recognition compares every cell of a block against them.
+static BUILT_FORMS: LazyLock<[TitleBlock; 4]> = LazyLock::new(|| [form_1(false), form_1(true), form_2(), form_2a()]);
 
 /// The frame's line and the blocks' outlines: GOST 2.303's thinnest main line.
 const MAIN_LINE_MM: f64 = 0.5;
@@ -118,19 +123,17 @@ pub fn border() -> DrawingBorderProfile {
 
 /// Whether `block` is one of GOST 2.104's built-in forms.
 pub fn is_gost_block(block: Option<&TitleBlock>) -> bool {
-    block.is_some_and(|block| {
-        same_form(block, &form_1(false)) || same_form(block, &form_1(true)) || same_form(block, &form_2()) || same_form(block, &form_2a())
-    })
+    block.is_some_and(|block| BUILT_FORMS.iter().any(|built| same_form(block, built)))
 }
 
 /// Whether `block` is GOST 2.104's Form 1, a part's or an assembly's.
 pub fn is_form_1(block: &TitleBlock) -> bool {
-    same_form(block, &form_1(false)) || same_form(block, &form_1(true))
+    BUILT_FORMS[..2].iter().any(|built| same_form(block, built))
 }
 
 /// Whether `block` is GOST 2.104's Form 2, for a text document's first or title sheet.
 pub fn is_form_2(block: &TitleBlock) -> bool {
-    same_form(block, &form_2())
+    same_form(block, &BUILT_FORMS[2])
 }
 
 /// A built-in form with cell contents, positions, labels and kinds unchanged: a logo or other
@@ -164,7 +167,7 @@ fn same_form(block: &TitleBlock, built: &TitleBlock) -> bool {
 pub fn following_block(after: &Sheet) -> Option<TitleBlock> {
     let first = after.title_block.as_ref()?;
     let on_gost = after.border.as_ref().is_some_and(|profile| profile.gost_2_104);
-    (on_gost && (is_form_1(first) || is_form_2(first))).then(form_2a)
+    (on_gost && (is_form_1(first) || is_form_2(first))).then(|| BUILT_FORMS[3].clone())
 }
 
 fn field(source: Source, key: &str) -> Part {

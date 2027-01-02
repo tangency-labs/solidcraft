@@ -413,6 +413,7 @@ pub fn lay(
     let mut out = Laid::default();
     let right_to_left = right_to_left(language);
     let shown_in = |name: &str| shown.iter().find(|shown| shown.name == name).map(|shown| shown.text.as_str());
+    let gost_block = solidcraft_doc::drawing::gost::is_gost_block(Some(block));
     for (cell, placed) in block.cells.iter().zip(&layout.cells) {
         let mut notes = Vec::new();
         let label = cell.label.as_ref().zip(placed.label_at);
@@ -443,7 +444,7 @@ pub fn lay(
         let mut value = match (&cell.kind, shown_in(&cell.name)) {
             (CellKind::Text(text), Some(value)) => {
                 let built_in_caption = cell.label.is_none()
-                    && solidcraft_doc::drawing::gost::is_gost_block(Some(block))
+                    && gost_block
                     && solidcraft_doc::drawing::gost::caption_message(&cell.name).is_some()
                     && shown.iter().find(|shown| shown.name == cell.name).is_some_and(|shown| shown.replaced.is_none());
                 Some(value_lines(text, value_box, fonts, value, right_to_left, as_saved, built_in_caption, &mut notes))
