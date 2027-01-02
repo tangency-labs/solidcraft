@@ -1,0 +1,1 @@
+sketch: Project To Surface keeps the whole near side of a curve where only a part of it, cut off at the curve's start or at the face's seam, lies behind another wall of the body (#41363)

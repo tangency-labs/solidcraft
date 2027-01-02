@@ -1394,6 +1394,34 @@ pub fn projection_hidden(
     refused("projection hidden")
 }
 
+/// Whether another face of the body than the one it lies on hides the middle of a projected curve.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn projection_behind_another_face(
+    _body: &Body,
+    _face: usize,
+    _source: &Plane,
+    _piece: &(solidcraft_kernel_api::record::brep::Curve, [f64; 2]),
+    _direction: Vec3,
+    _on_source: f64,
+) -> Result<bool> {
+    refused("projection behind another face")
+}
+
+/// Whether a projection meets the face at the middle of its curve from inside the body.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn projection_leaves_body(
+    _body: &Body,
+    _face: usize,
+    _piece: &(solidcraft_kernel_api::record::brep::Curve, [f64; 2]),
+    _direction: Vec3,
+) -> Result<Option<bool>> {
+    refused("projection leaves body")
+}
+
 /// The parameters inside `interval` where the record curve `curve` (a curve
 /// [`project_onto_face`] made), seen along `direction`, turns back on itself: where it crosses
 /// the outline of the face it lies on, seen that way.

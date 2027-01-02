@@ -1,0 +1,32 @@
+{
+  "en": {
+    "ui.project_surface_part_hidden": "Part of a curve was left out: another face of the body lies in front of it."
+  },
+  "ar": {
+    "ui.project_surface_part_hidden": "حُذف جزء من منحنى: يقع أمامه وجه آخر من الجسم."
+  },
+  "de": {
+    "ui.project_surface_part_hidden": "Ein Teil einer Kurve wurde ausgelassen: Eine andere Fläche des Körpers liegt davor."
+  },
+  "es": {
+    "ui.project_surface_part_hidden": "Se ha omitido parte de una curva: otra cara del cuerpo queda delante."
+  },
+  "fr": {
+    "ui.project_surface_part_hidden": "Une partie d'une courbe a été omise : une autre face du corps se trouve devant."
+  },
+  "he": {
+    "ui.project_surface_part_hidden": "חלק מעקומה הושמט: פאה אחרת של הגוף נמצאת לפניו."
+  },
+  "ja": {
+    "ui.project_surface_part_hidden": "曲線の一部を省きました：ボディの別の面が手前にあります。"
+  },
+  "ko": {
+    "ui.project_surface_part_hidden": "곡선의 일부를 제외했습니다: 바디의 다른 면이 그 앞에 있습니다."
+  },
+  "vi": {
+    "ui.project_surface_part_hidden": "Một phần của đường cong đã bị bỏ qua: một mặt khác của khối nằm phía trước."
+  },
+  "zh": {
+    "ui.project_surface_part_hidden": "曲线的一部分已省略：实体的另一个面位于其前方。"
+  }
+}
