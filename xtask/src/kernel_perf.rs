@@ -38,8 +38,9 @@
 //! The thresholds are wide on purpose. The gate on one build against itself saw the ladder's cases
 //! of 0.25 s or more differ by at most 1.07× on a quiet machine, and 1.45× on a busy one (#26304,
 //! 170 cases). So a failure is a real regression, never noise. The gate does not catch smaller
-//! slowdowns, which add up over many changes: a nightly comparison with the best version is a
-//! planned follow-up of #26304.
+//! slowdowns, which add up over many changes: once a week the nightly workflow also compares
+//! tonight's main with its build of a week before, and once a month with that of four weeks before,
+//! at a lower limit ([`Options::slower_than`], #46303).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -174,18 +175,42 @@ pub(crate) fn compare_recorded(case: &str, pr: &Value, base: &Value, pr_runs: &[
     finding
 }
 
+/// What follows `--slower-than` in `rest`. Given without its number it is refused: the run would
+/// otherwise go on at the gate's own limit without a word.
+pub(crate) fn slower_than_arg<'a>(rest: &[&'a str]) -> Result<Option<&'a str>, String> {
+    match rest.iter().position(|a| *a == "--slower-than") {
+        Some(i) => rest.get(i + 1).copied().map(Some).ok_or_else(|| "--slower-than needs a number: --slower-than 1.5".into()),
+        None => Ok(None),
+    }
+}
+
+/// The limit `--slower-than` gives ([`Options::slower_than`]): a number over [`WARN_FACTOR`], as a
+/// limit at or under it would fail what is a warning by design.
+pub(crate) fn slowdown_factor(text: &str) -> Result<f64, String> {
+    match text.trim().parse::<f64>() {
+        Ok(factor) if factor.is_finite() && factor > WARN_FACTOR => Ok(factor),
+        _ => Err(format!("--slower-than must be a number over {WARN_FACTOR}, not `{text}`")),
+    }
+}
+
+/// Whether a case's first run is over the gate's own limit ([`needs_confirming_at`]).
+#[cfg(test)]
 pub(crate) fn needs_confirming(pr: &Value, base: &Value) -> bool {
+    needs_confirming_at(SLOWDOWN_FACTOR, pr, base)
+}
+
+/// Whether a case's first run is more than `limit` times (and [`SLOWDOWN_MIN_S`]) slower than its
+/// base's, so that it gets the confirming runs.
+fn needs_confirming_at(limit: f64, pr: &Value, base: &Value) -> bool {
     if !comparable(pr, base) {
         return false;
     }
     match (f(pr, "seconds"), f(base, "seconds")) {
-        (Some(now), Some(then)) => grew(now, then, SLOWDOWN_FACTOR, SLOWDOWN_MIN_S),
+        (Some(now), Some(then)) => grew(now, then, limit, SLOWDOWN_MIN_S),
         _ => false,
     }
 }
 
-/// Compare one case's result with its base's. `pr_runs` and `base_runs` are its times, the first
-/// run's and the confirming runs' (only the first when it needed no confirming).
 /// The result-version check: a feature whose result this build makes otherwise than main, with the
 /// same inputs, must carry a raised result number (`RESULT_VERSIONS` in
 /// crates/kernel/src/result_versions.rs, raised by a file in its `result_versions/pending/`). A model saved by one build is taken by another up to the
@@ -237,7 +262,14 @@ pub(crate) fn unversioned(pr: &Value, base: &Value) -> Option<String> {
     None
 }
 
+/// Compare one case's result with its base's. `pr_runs` and `base_runs` are its times, the first
+/// run's and the confirming runs' (only the first when it needed no confirming).
 pub(crate) fn compare(case: &str, pr: &Value, base: &Value, pr_runs: &[f64], base_runs: &[f64]) -> Finding {
+    compare_at(SLOWDOWN_FACTOR, case, pr, base, pr_runs, base_runs)
+}
+
+/// [`compare`], with a slowdown failing from `limit` times ([`Options::slower_than`]).
+fn compare_at(limit: f64, case: &str, pr: &Value, base: &Value, pr_runs: &[f64], base_runs: &[f64]) -> Finding {
     let mut out = Finding { case: case.to_string(), unversioned: unversioned(pr, base), ..Finding::default() };
     // A case that does not run to its end on both builds, or whose status changed, has no time or
     // output to compare: its status is the rig's gate's to grade (KNOWN_FAILING, the ladder's
@@ -262,14 +294,14 @@ pub(crate) fn compare(case: &str, pr: &Value, base: &Value, pr_runs: &[f64], bas
         // builds: a confirming run that crashed, hung or ended otherwise gives no time, and then the
         // slowdown is not proven, so it is a warning (the outputs are still graded below).
         let confirmed = pr_runs.len() > CONFIRM_RUNS && base_runs.len() > CONFIRM_RUNS;
-        if grew(now, then, SLOWDOWN_FACTOR, SLOWDOWN_MIN_S) && confirmed {
+        if grew(now, then, limit, SLOWDOWN_MIN_S) && confirmed {
             out.fails.push(format!(
                 "slower: {}, fastest of {} runs each{}",
                 times(now, then),
                 pr_runs.len().min(base_runs.len()),
                 time_went(pr, base)
             ));
-        } else if grew(now, then, SLOWDOWN_FACTOR, SLOWDOWN_MIN_S) {
+        } else if grew(now, then, limit, SLOWDOWN_MIN_S) {
             out.warns.push(format!(
                 "slower: {}{}, not confirmed: {} of {} runs on this build and {} on main completed",
                 times(now, then),
@@ -773,7 +805,7 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
     let mut runs = Vec::new();
     for ((case, pr), b) in list.iter().zip(results).zip(&base_owned) {
         let (mut pr_runs, mut base_runs): (Vec<f64>, Vec<f64>) = (f(pr, "seconds").into_iter().collect(), f(b, "seconds").into_iter().collect());
-        if needs_confirming(pr, b) && o.cli.is_some() {
+        if needs_confirming_at(o.slower_than, pr, b) && o.cli.is_some() {
             println!("speed and quality: {} looks slower, confirming", rel(case));
             for _ in 0..CONFIRM_RUNS {
                 if let Some(base_one) = &base_one {
@@ -782,7 +814,8 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
                 pr_runs.extend(confirming_time(&crate::kernel_cases::run_case_once(&pr_one, case), pr));
             }
         }
-        let mut finding = if recorded { compare_recorded(&rel(case), pr, b, &pr_runs) } else { compare(&rel(case), pr, b, &pr_runs, &base_runs) };
+        let mut finding =
+            if recorded { compare_recorded(&rel(case), pr, b, &pr_runs) } else { compare_at(o.slower_than, &rel(case), pr, b, &pr_runs, &base_runs) };
         finding.case = rel(case);
         runs.push(json!({"case": rel(case), "pr_seconds": pr_runs, "base_seconds": base_runs, "pr_work": pr["work"]["calls"], "base_work": b["work"]["calls"],
             "pr_mesh": pr["mesh"], "base_mesh": b["mesh"], "fails": finding.fails, "warns": finding.warns, "better": finding.better, "unversioned": finding.unversioned}));
@@ -799,6 +832,7 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
     if !unknown_acceptances(&mut md, &unknown, blocks(mode.as_deref())) {
         pass = false;
     }
+    md = at_limit(md, o.slower_than);
     // Whether an acceptance covers each case's failures: the nightly report leaves those out.
     for (run, finding) in runs.iter_mut().zip(&findings) {
         run["accepted"] = json!(!finding.fails.is_empty() && covered(finding, &accepted));
@@ -808,10 +842,21 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
     // name, without opening the log.
     if std::env::var_os("GITHUB_ACTIONS").is_some() {
         for line in annotations_against(&findings, &accepted, mode.as_deref(), nightly_base) {
-            println!("{line}");
+            println!("{}", at_limit(line, o.slower_than));
         }
     }
     summarise(enforce(md, pass, mode.as_deref()))
+}
+
+/// The nightly's `text` for a run with another limit ([`Options::slower_than`]): it names that limit,
+/// its local command asks for it too, and its base is a build of weeks before, not of last night.
+fn at_limit(text: String, limit: f64) -> String {
+    if limit == SLOWDOWN_FACTOR {
+        return text;
+    }
+    text.replace(&format!("takes more than {SLOWDOWN_FACTOR}×"), &format!("takes more than {limit}×"))
+        .replace("last night's main (", "the older main (")
+        .replace("cargo xtask perf ", &format!("cargo xtask perf --slower-than {limit} "))
 }
 
 /// The verdict `enforced`, also added to the GitHub job summary when there is one: after
@@ -938,6 +983,9 @@ pub(crate) fn enforce(md: String, pass: bool, mode: Option<&str>) -> Result<Stri
 /// in the areas (the ladder runs one at a time). Output in `target/perf/<area>/`.
 pub fn run_local(rest: &[&str]) -> Result<(), String> {
     let arg = |name: &str| rest.iter().position(|a| *a == name).and_then(|i| rest.get(i + 1)).map(|s| s.to_string());
+    // Read before the two builds, which take minutes.
+    let slower_than = slower_than_arg(rest)?;
+    slower_than.map(slowdown_factor).transpose()?;
     let (base_ref, exact) = match base_arg(rest) {
         Some(r) => r,
         None => (
@@ -990,6 +1038,9 @@ pub fn run_local(rest: &[&str]) -> Result<(), String> {
         let jobs = arg("--jobs");
         if let Some(j) = &jobs {
             args.extend(["--jobs", j]);
+        }
+        if let Some(factor) = slower_than {
+            args.extend(["--slower-than", factor]);
         }
         let run = if area == "ladder" {
             args.insert(0, "--ladder");
@@ -1351,6 +1402,37 @@ echo 'RESULT'
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `--slower-than 1.5`, the comparison with a build weeks older (#46303): a case 1.8 times slower
+    /// is run again on both builds and fails, which the gate's own limit only warns of after one
+    /// run; one that was slow by chance still passes; and the report names the limit it used.
+    #[cfg(unix)]
+    #[test]
+    fn a_lower_limit_confirms_and_fails_a_smaller_slowdown() {
+        let dir = std::env::temp_dir().join(format!("kernel-perf-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("case")).unwrap();
+        let list = vec![dir.join("case")];
+        let run = |limit: &[&str], pr: &[f64], tag: &str| {
+            let (pr, base) = (fake_cli(&dir, &format!("pr-{tag}"), pr, &json!({})), fake_cli(&dir, &format!("base-{tag}"), &[1.0], &json!({})));
+            let args = [&["--cli", &pr, "--base-cli", &base, "--accepted-base", "/nonexistent", "--jobs", "1"], limit].concat();
+            let o = crate::kernel_cases::options(&args, "x").unwrap().with_cli(&pr, dir.join(format!("out-{tag}")));
+            let results = crate::kernel_cases::run_all(&o, &list);
+            let verdict = gate(&o, &list, &results);
+            let runs = |cli: &str| std::fs::read_to_string(format!("{cli}.runs")).unwrap_or_default().trim().to_string();
+            (verdict, runs(&pr), runs(&base))
+        };
+        let (slow, pr_runs, base_runs) = run(&["--slower-than", "1.5"], &[1.8], "lower");
+        let slow = slow.unwrap_err();
+        assert!(slow.contains("slower: 1.80 s vs 1.00 s (1.8×), fastest of 4 runs each"), "{slow}");
+        assert!(slow.contains("takes more than 1.5× as long") && !slow.contains("more than 2×"), "{slow}");
+        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("4", "4"));
+        let (chance, pr_runs, _) = run(&["--slower-than", "1.5"], &[1.8, 1.1, 1.0, 1.2], "chance");
+        assert!(chance.is_ok() && pr_runs == "4", "{chance:?} {pr_runs}");
+        let (default, pr_runs, _) = run(&[], &[1.8], "default");
+        assert!(default.is_ok_and(|md| md.contains("slower: 1.80 s vs 1.00 s")) && pr_runs == "1", "{pr_runs}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The gate against main's recorded run (CI, no base build): a case slower on every run of this
     /// build fails after its confirming runs, which run this build only; a first run that was slow
     /// by chance passes; a case main never recorded is not compared; and the author reads that
@@ -1590,6 +1672,55 @@ echo 'RESULT'
         assert_eq!(cmp(&case(1.31, 10, 100, 6), &case(1.0, 10, 100, 6)).warns.len(), 1);
         assert!(cmp(&case(1.3, 10, 100, 6), &case(1.0, 10, 100, 6)).warns.is_empty());
         assert!(cmp(&case(0.39, 10, 100, 6), &case(0.15, 10, 100, 6)).warns.is_empty());
+    }
+
+    /// The report and the annotations of a comparison over weeks name its own limit, its older
+    /// build and a local command that asks for the same; the nightly's stay as they are.
+    #[test]
+    fn a_lower_limit_names_itself_and_its_older_base() {
+        let finding = Finding { case: "ladder/3-heatsink".into(), fails: vec!["slower: 3.00 s vs 1.50 s".into()], ..Finding::default() };
+        let of = |base| {
+            let (report, _) = verdict_against("ladder", std::slice::from_ref(&finding), &BTreeMap::new(), 1, false, true, base);
+            [report, annotations_against(std::slice::from_ref(&finding), &BTreeMap::new(), None, base).join("\n")]
+        };
+        for text in of(Some("0123abcd")) {
+            assert_eq!(at_limit(text.clone(), SLOWDOWN_FACTOR), text, "the nightly's own text stays");
+            let weekly = at_limit(text, 1.5);
+            assert!(weekly.contains("the older main (0123abcd)"), "{weekly}");
+            assert!(weekly.contains("cargo xtask perf --slower-than 1.5 --base-commit 0123abcd --ladder"), "{weekly}");
+            assert!(!weekly.contains("last night") && !weekly.contains("than 2×"), "{weekly}");
+        }
+        // A run by hand has no nightly's commit to name, and its command asks for the limit too.
+        for text in of(None) {
+            let local = at_limit(text, 1.5);
+            assert!(local.contains("cargo xtask perf --slower-than 1.5 --ladder"), "{local}");
+            assert!(!local.contains("cargo xtask perf --ladder"), "{local}");
+        }
+    }
+
+    /// `--slower-than` is a number over the warnings' factor, and only a comparison of two builds
+    /// reads it.
+    #[test]
+    fn a_limit_is_a_number_over_the_warnings_and_needs_two_builds() {
+        assert_eq!((slowdown_factor("1.5"), slowdown_factor(" 2 ")), (Ok(1.5), Ok(2.0)));
+        for wrong in ["", "x", "1.3", "1", "0", "-2", "NaN", "inf"] {
+            assert!(slowdown_factor(wrong).is_err_and(|e| e.contains("--slower-than must be a number over 1.3")), "{wrong}");
+        }
+        let options = |rest: &[&str]| crate::kernel_cases::options(rest, "x").map(|o| o.slower_than);
+        let two = ["--cli", "a", "--base-cli", "b", "--accepted-base", "/nonexistent"];
+        assert_eq!(options(&two), Ok(SLOWDOWN_FACTOR));
+        assert_eq!(options(&[&two[..], &["--slower-than", "1.5"]].concat()), Ok(1.5));
+        assert!(options(&[&two[..], &["--slower-than", "1"]].concat()).is_err());
+        assert!(options(&["--slower-than", "1.5"]).is_err_and(|e| e.contains("give --base-cli")));
+        // Without its number it is refused, by `cargo xtask perf` before it builds anything.
+        assert!(options(&[&two[..], &["--slower-than"]].concat()).is_err_and(|e| e.contains("needs a number")));
+        assert!(run_local(&["--ladder", "--slower-than"]).is_err_and(|e| e.contains("needs a number")));
+        assert!(run_local(&["--slower-than", "--ladder"]).is_err_and(|e| e.contains("must be a number over 1.3, not `--ladder`")));
+        // At the edges of the lower limit, as at the gate's own: past the factor and the seconds both.
+        let base = case(1.0, 10, 100, 6);
+        let at = |limit, seconds| needs_confirming_at(limit, &case(seconds, 10, 100, 6), &base);
+        assert!(at(1.5, 1.51) && !at(1.5, 1.5) && !at(SLOWDOWN_FACTOR, 1.99));
+        assert!(!needs_confirming_at(1.5, &case(0.34, 10, 100, 6), &case(0.1, 10, 100, 6)));
     }
 
     /// Main before this change has no `work` or `mesh` in its results: until it does, only times

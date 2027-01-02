@@ -49,6 +49,10 @@ pub(crate) struct Options {
     /// `--accepted-base FILE`: the base's `SLOWDOWNS_ACCEPTED`, whose lines are history, not this
     /// change's acceptances (required with `--base-cli` or `--base-results`; a missing file has none).
     pub(crate) accepted_base: Option<String>,
+    /// `--slower-than FACTOR` (with `--base-cli`): how many times as long as on the base fails a
+    /// case, instead of [`crate::kernel_perf::SLOWDOWN_FACTOR`]. The comparison with a build weeks
+    /// older sets it lower, as the small steps of many changes stand together there (#46303).
+    pub(crate) slower_than: f64,
     /// `--versions-only` (with `--base-results`): compare only the features' results with main's
     /// (the result-number check), no times and no repeated runs. Pull requests and merge groups run
     /// this; the speed comparison runs nightly and locally (`cargo xtask perf`).
@@ -133,6 +137,11 @@ pub(crate) fn options(rest: &[&str], out: &str) -> Result<Options, String> {
         return Err("--base-cli needs --cli (the gate compares two builds, both given) and --accepted-base FILE (the base's                     tests/kernel-cases/SLOWDOWNS_ACCEPTED, a missing file for none), so that only this change's lines accept a slowdown"
             .into());
     }
+    let slower_than = match crate::kernel_perf::slower_than_arg(rest)? {
+        Some(_) if base_cli.is_none() => return Err("--slower-than sets the limit of a comparison of two builds: give --base-cli".into()),
+        Some(factor) => crate::kernel_perf::slowdown_factor(factor)?,
+        None => crate::kernel_perf::SLOWDOWN_FACTOR,
+    };
     let accepted_base = arg("--accepted-base")
         .map(|p| match std::fs::read_to_string(&p) {
             Ok(t) => Ok(t),
@@ -153,6 +162,7 @@ pub(crate) fn options(rest: &[&str], out: &str) -> Result<Options, String> {
         base_cli,
         base_results,
         accepted_base,
+        slower_than,
         versions_only,
         ladder: rest.contains(&"--ladder"),
         accepted: root().join(crate::kernel_perf::ACCEPTED),

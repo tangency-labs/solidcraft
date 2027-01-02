@@ -14,6 +14,12 @@
 # nothing the rig grades (kernel-rig.yml's push paths) builds and runs nothing; the next night
 # compares with the last run that kept a CLI. A run by hand may name the run to compare with
 # (base_run); on a branch other than main it writes the issue text to the job summary only.
+#
+# Slowdowns under that limit add up over many changes, as each night's main is the next night's base.
+# So on Sundays the same cases also run on tonight's main beside its build of a week before, and on a
+# month's first Sunday beside that of four weeks before, at a lower limit (1.5x and 0.25 s). What
+# they find goes to an issue of its own, which names the night each case's time jumped
+# (scripts/ci/kernel_speed_long_term.py, #46303). A Sunday's CLI is kept 35 days for that.
 name: Kernel speed nightly
 
 on:
@@ -24,6 +30,10 @@ on:
     inputs:
       base_run:
         description: "Compare with this Kernel speed nightly run (its id) instead of the last one on this branch (main for the nightly)"
+        required: false
+        default: ""
+      spans:
+        description: "Also compare over weeks: week, month or both (on a schedule the date decides)"
         required: false
         default: ""
 
@@ -42,6 +52,8 @@ env:
   # The runner the cases run on, the same type as the rig's shards. Both builds run on it, side by
   # side; last night's CLI is compared only when it was recorded for the same type.
   RUNNER_TYPE: blacksmith-4vcpu-ubuntu-2404
+  # How many times slower than a week or four weeks before a case may get without being reported.
+  LONG_TERM_LIMIT: "1.5"
 
 jobs:
   build:
@@ -58,6 +70,8 @@ jobs:
       # Last night's commit, when its CLI was found ('' on the first night).
       base_sha: ${{ steps.base.outputs.sha }}
       groups: ${{ steps.groups.outputs.groups }}
+      # The older commits tonight is also compared with, as `week=<sha> month=<sha>` ('' on most nights).
+      bases: ${{ steps.weeks.outputs.bases }}
     env:
       CARGO_INCREMENTAL: "0"
     steps:
@@ -102,7 +116,9 @@ jobs:
               echo "Comparing with run $found, main at $sha"
               # The paths whose change makes main run the rig: kernel-rig.yml's push filter.
               mapfile -t paths < <(sed -n '/^  push:/,/^  workflow_call:/p' .github/workflows/kernel-rig.yml | sed -n 's/^      - "\(.*\)"$/:(glob)\1/p')
-              if [ "$EVENT_NAME" = schedule ] && [ "${#paths[@]}" -gt 0 ] && git diff --quiet "$sha" HEAD -- "${paths[@]}"; then
+              # A Sunday runs all the same: it is compared with the weeks before, and its CLI is the
+              # one a later Sunday is compared with.
+              if [ "$EVENT_NAME" = schedule ] && [ "$(date -u +%u)" != 7 ] && [ "${#paths[@]}" -gt 0 ] && git diff --quiet "$sha" HEAD -- "${paths[@]}"; then
                 echo "::notice::Nothing the kernel rig grades changed since last night ($sha): nothing to run."
                 run=false
               fi
@@ -118,19 +134,59 @@ jobs:
           if [ -z "$sha" ]; then rm -rf "$out"; fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "run=$run" >> "$GITHUB_OUTPUT"
+      # Never fails the nightly: a span whose build can't be had is left out with a notice.
+      - id: weeks
+        name: Fetch the builds of a week and of four weeks before, when due
+        if: steps.base.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SPANS: ${{ inputs.spans }}
+        run: |
+          # A Sunday's CLI is what the monthly comparison reads four weeks later.
+          if [ "$(date -u +%u)" = 7 ]; then echo "keep_days=35" >> "$GITHUB_OUTPUT"; else echo "keep_days=14" >> "$GITHUB_OUTPUT"; fi
+          scripts/ci/kernel_speed_runs.sh > "$RUNNER_TEMP/runs.json"
+          python3 -I scripts/ci/kernel_speed_long_term.py pick --runs "$RUNNER_TEMP/runs.json" --today "$(date -u +%F)" --spans "$SPANS" > "$RUNNER_TEMP/due"
+          bases=''
+          while read -r span ids; do
+            out="$RUNNER_TEMP/bin/$span"
+            sha=''
+            for id in $ids; do
+              rm -rf "$out" "$RUNNER_TEMP/$span-download"
+              mkdir -p "$out"
+              gh run download "$id" -R "$GITHUB_REPOSITORY" -n kernel-speed-cli -D "$RUNNER_TEMP/$span-download" 2>/dev/null || continue
+              tar -xf "$RUNNER_TEMP/$span-download/kernel-speed-cli.tar" -C "$out" || continue
+              sha=$(cat "$out/SHA")
+              if [ "$(cat "$out/RUNNER")" = "$RUNNER_TYPE" ] && git cat-file -e "$sha^{commit}" 2>/dev/null; then break; fi
+              sha=''
+            done
+            if [ -z "$sha" ]; then
+              echo "::notice::No run about a $span old kept a CLI for $RUNNER_TYPE: no comparison over a $span tonight."
+              rm -rf "$out"
+              continue
+            fi
+            echo "Comparing over a $span with run $id, main at $sha"
+            git show "$sha:tests/kernel-cases/SLOWDOWNS_ACCEPTED" > "$out/SLOWDOWNS_ACCEPTED" 2>/dev/null || : > "$out/SLOWDOWNS_ACCEPTED"
+            bases="$bases $span=$sha"
+          done < "$RUNNER_TEMP/due"
+          echo "bases=${bases# }" >> "$GITHUB_OUTPUT"
       - id: groups
         name: Group the areas into shards
         if: steps.base.outputs.run == 'true'
+        env:
+          BASES: ${{ steps.weeks.outputs.bases }}
         run: |
           python3 -I scripts/ci/kernel_rig_plan.py --all --github-output "$RUNNER_TEMP/plan"
           shards=$(sed -n 's/^shards=//p' "$RUNNER_TEMP/plan")
           # Two builds per case take twice the rig's time: the ladder alone, the areas in four groups.
-          groups=$(jq -c '
+          # Each group runs once beside last night's build ("base") and once beside each older one.
+          groups=$(jq -c --arg bases "$BASES" '
             ([.[] | select(. != "ladder")]) as $areas
             | ([$areas | length, 4] | min) as $n
-            | (if index("ladder") then [{name: "ladder", areas: "ladder"}] else [] end)
+            | ((if index("ladder") then [{name: "ladder", areas: "ladder"}] else [] end)
               + [range(0; $n) as $i | {name: "areas \($i + 1)/\($n)",
-                  areas: ([$areas | to_entries[] | select(.key % $n == $i) | .value] | join(" "))}]' <<<"$shards")
+                  areas: ([$areas | to_entries[] | select(.key % $n == $i) | .value] | join(" "))}]) as $groups
+            | [$groups[] + {base: "base"}]
+              + [$bases | split(" ")[] | split("=")[0] as $span | $groups[] | {name: "\(.name), \($span)", areas, base: $span}]' <<<"$shards")
           echo "groups=$groups" | tee -a "$GITHUB_OUTPUT"
       - name: Size parallel compiles to the job's memory
         if: steps.base.outputs.run == 'true'
@@ -170,15 +226,18 @@ jobs:
           git rev-parse HEAD > "$RUNNER_TEMP/keep/SHA"
           echo "$RUNNER_TYPE" > "$RUNNER_TEMP/keep/RUNNER"
           tar -cf "$RUNNER_TEMP/kernel-speed-cli.tar" -C "$RUNNER_TEMP/keep" profiling SHA RUNNER
-          # The shards' binaries: tonight's CLI and the runner, and last night's in base/ when found.
+          # The shards' binaries: tonight's CLI and the runner, and the older ones when found: last
+          # night's in base/, a week's in week/ and four weeks' in month/.
           tar -cf "$RUNNER_TEMP/kernel-speed-bin.tar" -C target profiling/solidcraft-cli debug/xtask
-          if [ -d "$RUNNER_TEMP/bin/base" ]; then tar -rf "$RUNNER_TEMP/kernel-speed-bin.tar" -C "$RUNNER_TEMP/bin" base; fi
+          for base in base week month; do
+            if [ -d "$RUNNER_TEMP/bin/$base" ]; then tar -rf "$RUNNER_TEMP/kernel-speed-bin.tar" -C "$RUNNER_TEMP/bin" "$base"; fi
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.base.outputs.run == 'true'
         with:
           name: kernel-speed-cli
           path: ${{ runner.temp }}/kernel-speed-cli.tar
-          retention-days: 14
+          retention-days: ${{ steps.weeks.outputs.keep_days }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.base.outputs.run == 'true'
         with:
@@ -207,18 +266,25 @@ jobs:
       # Every area of the group runs, even after one fails. The speed verdict never fails the job
       # (KERNEL_PERF_GATE=warn): it goes to perf.json and the report job; a case main now fails
       # against its known-failing list (or the ladder's golden) does.
-      - name: Run tonight's and last night's builds side by side
+      # Beside an older build than last night's the limit is lower, and main's own failures are the
+      # nightly groups' to report.
+      - name: Run tonight's and the older build side by side
         env:
           AREAS: ${{ matrix.group.areas }}
+          BASE: ${{ matrix.group.base }}
           KERNEL_PERF_GATE: warn
         run: |
           failed=
           perf=()
-          if [ -x target/base/profiling/solidcraft-cli ]; then
-            perf=(--base-cli target/base/profiling/solidcraft-cli --accepted-base target/base/SLOWDOWNS_ACCEPTED)
-            # last night's main commit: a finding's annotation says how to compare with it locally
-            KERNEL_PERF_BASE_SHA=$(cat target/base/SHA 2>/dev/null || true)
+          if [ -x "target/$BASE/profiling/solidcraft-cli" ]; then
+            perf=(--base-cli "target/$BASE/profiling/solidcraft-cli" --accepted-base "target/$BASE/SLOWDOWNS_ACCEPTED")
+            if [ "$BASE" != base ]; then perf+=(--slower-than "$LONG_TERM_LIMIT"); fi
+            # the older main commit: a finding's annotation says how to compare with it locally
+            KERNEL_PERF_BASE_SHA=$(cat "target/$BASE/SHA" 2>/dev/null || true)
             export KERNEL_PERF_BASE_SHA
+            # kept with the results: the weekly report lists what was merged since that commit
+            mkdir -p "$RUNNER_TEMP/kernel-speed"
+            echo "$KERNEL_PERF_BASE_SHA" > "$RUNNER_TEMP/kernel-speed/BASE_SHA"
           else
             echo "::notice::No CLI from last night: the cases run on tonight's build only."
           fi
@@ -230,7 +296,7 @@ jobs:
               set -- --area "$area" --known-failing "tests/kernel-cases/$area/KNOWN_FAILING"
             fi
             target/debug/xtask kernel-cases "$@" --cli target/profiling/solidcraft-cli "${perf[@]}" --out "$RUNNER_TEMP/kernel-speed/$area" \
-              || failed="$failed $area"
+              || { [ "$BASE" != base ] || failed="$failed $area"; }
             echo "::endgroup::"
           done
           if [ -n "$failed" ]; then
@@ -241,10 +307,12 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: kernel-speed-results-${{ strategy.job-index }}
+          # kernel-speed-results-N, or kernel-speed-week-results-N and kernel-speed-month-results-N
+          name: kernel-speed-${{ matrix.group.base != 'base' && format('{0}-', matrix.group.base) || '' }}results-${{ strategy.job-index }}
           path: |
             ${{ runner.temp }}/kernel-speed/**/results.json
             ${{ runner.temp }}/kernel-speed/**/perf.json
+            ${{ runner.temp }}/kernel-speed/BASE_SHA
           if-no-files-found: ignore
 
   report:
@@ -290,5 +358,61 @@ jobs:
             gh issue comment "$issue" -R "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/issue.md"
           else
             printf '\nThis issue is opened and updated by the nightly speed gate (.github/workflows/kernel-speed-nightly.yml). Close it once the cases are fixed or accepted; the next finding opens a new one.\n' >> "$RUNNER_TEMP/issue.md"
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body-file "$RUNNER_TEMP/issue.md"
+          fi
+
+  long-term:
+    name: Open or update the issue for slowdowns over weeks
+    needs: [build, shard]
+    if: always() && needs.build.outputs.bases != ''
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      # The nights' recorded results are other runs' artifacts.
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - name: Self-test the report
+        run: python3 -I scripts/ci/test_kernel_speed_long_term.py
+      - id: report
+        name: The cases slower or worse than weeks ago, and the night each jumped
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASES: ${{ needs.build.outputs.bases }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          for part in $BASES; do
+            span=${part%%=*}
+            mkdir -p "$RUNNER_TEMP/results/$span"
+            gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -p "kernel-speed-$span-results-*" -D "$RUNNER_TEMP/results/$span" \
+              || echo "::warning::The comparison over a $span recorded no results: the report leaves it out."
+          done
+          scripts/ci/kernel_speed_runs.sh > "$RUNNER_TEMP/runs.json"
+          long_term() { python3 -I scripts/ci/kernel_speed_long_term.py "$1" --runs "$RUNNER_TEMP/runs.json" --run-id "$GITHUB_RUN_ID" --bases "$BASES" "${@:2}"; }
+          # What each night since recorded; a night that ran nothing has no results.
+          for id in $(long_term nights); do
+            gh run download "$id" -R "$GITHUB_REPOSITORY" -p 'kernel-speed-results-*' -D "$RUNNER_TEMP/nights/$id" || echo "::notice::Run $id recorded no results."
+          done
+          long_term report --results "$RUNNER_TEMP/results" --nights "$RUNNER_TEMP/nights" --limit "$LONG_TERM_LIMIT" \
+            --repo "$GITHUB_REPOSITORY" --run-url "$RUN_URL" --out "$RUNNER_TEMP/issue.md"
+          cat "$RUNNER_TEMP/issue.md" >> "$GITHUB_STEP_SUMMARY"
+      # Main only: a run by hand on another branch shows the text in the job summary above.
+      - name: Open the issue, or comment on the open one
+        if: steps.report.outputs.findings != '0' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="Weekly speed gate: main got slower over a week or a month"
+          issue=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number,title \
+            --jq ".[] | select(.title == \"$title\") | .number" | head -n 1)
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" -R "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/issue.md"
+          else
+            printf '\nThis issue is opened and updated by the speed gate (.github/workflows/kernel-speed-nightly.yml). Close it once the cases are fixed or accepted; the next finding opens a new one.\n' >> "$RUNNER_TEMP/issue.md"
             gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body-file "$RUNNER_TEMP/issue.md"
           fi

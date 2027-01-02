@@ -111,7 +111,7 @@ commands:
                   replay the reference tests (tests/oracle/*/recipe.json), compare with each
                   case's expected.json and write docs/oracle.md (--cli: a solidcraft-cli
                   already built, instead of cargo run --release)
-  kernel-cases [--area AREA] [--cli BIN] [--timeout S] [--jobs N] [--out DIR] [--known-failing FILE] [--validation MODE] [--coverage] [--export DIR] [--base-cli BIN [--accepted-base FILE]] [--base-results FILE [--versions-only]] [--kernel NAME [--strict]]
+  kernel-cases [--area AREA] [--cli BIN] [--timeout S] [--jobs N] [--out DIR] [--known-failing FILE] [--validation MODE] [--coverage] [--export DIR] [--base-cli BIN [--accepted-base FILE] [--slower-than N]] [--base-results FILE [--versions-only]] [--kernel NAME [--strict]]
                   the kernel regression rig: run every case in tests/kernel-cases/<area>/<id>/ on
                   solidcore (one process each, killed after --timeout, default 180 s), grade it against
                   the case's own answer and write docs/kernel-cases.md; DIR (default
@@ -141,7 +141,9 @@ commands:
                   dramatically slower (over 2x and 0.25 s, confirmed by more runs) or worse (2x the
                   kernel calls, an open or 2x denser mesh, 2x the faces); results in DIR/perf.json;
                   --accepted-base FILE: the base's tests/kernel-cases/SLOWDOWNS_ACCEPTED, whose
-                  lines are history (only this change's new lines accept a slowdown); with --ladder too
+                  lines are history (only this change's new lines accept a slowdown); with --ladder too;
+                  --slower-than N: a case fails from N times slower instead of 2 (over 1.3), as the
+                  weekly and monthly comparisons with an older main run it
                   --base-results FILE --versions-only: the result-number check alone, against main's
                   recorded results.json (pull requests and merge groups): a feature whose bodies
                   differ from main's with the same inputs and result numbers fails; no time compared
@@ -160,7 +162,7 @@ commands:
                   one table: per area and kernel, pass / refused / failed / fell back and the median
                   seconds of the passes, then the cases whose status differs from the reference's;
                   into target/kernel-compare/table.md and table.json
-  perf [--base REF | --base-commit REF] [--cli BIN] [--base-cli BIN] [--area AREA]... [--ladder] [--all] [--jobs N]
+  perf [--base REF | --base-commit REF] [--cli BIN] [--base-cli BIN] [--area AREA]... [--ladder] [--all] [--jobs N] [--slower-than N]
                   the speed and quality gate before pushing, as the nightly runs it: the rig areas this change
                   reaches (CI's plan, from the files changed since REF's merge-base with HEAD, default
                   upstream/main; --base-commit REF: since REF itself, as a nightly finding names it), and the
