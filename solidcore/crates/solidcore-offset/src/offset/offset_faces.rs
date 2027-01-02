@@ -301,6 +301,9 @@ const MARK_STANDS: i64 = -4;
 /// ([`OffsetFacesExecutive::picked_rounds`]), while the features standing beside the moved
 /// faces are off.
 const MARK_PICKED: i64 = -5;
+/// Not in the fork: a face of a thread with a rounded end that moves, while the thread's seam is turned
+/// or joined, which can replace the face ([`OffsetFacesExecutive::offset_across_rounded_seam`]).
+const MARK_THREAD_END: i64 = -8;
 
 /// The mark of a moved face that goes onto the caller's surface `index`.
 const fn onto_code(index: usize) -> i64 {
@@ -5277,12 +5280,11 @@ impl OffsetFacesExecutive {
         distance: f64,
         tol: f64,
     ) -> Result<bool> {
-        const PICKED: i64 = -6;
         let Some(&first_moved) = moved.first() else {
             return Ok(false);
         };
         for &face in moved {
-            FollowedBlendMark::add(body, Some(EntityRef::Face(face)), PICKED)?;
+            FollowedBlendMark::add(body, Some(EntityRef::Face(face)), MARK_THREAD_END)?;
         }
         let joined = seam.joins_charts();
         if !seam.rechart(k, body)? {
@@ -5294,9 +5296,9 @@ impl OffsetFacesExecutive {
             let Some((handle, mark)) = FollowedBlendMark::on(body, id) else {
                 continue;
             };
-            if mark.codes.contains(&PICKED) {
+            if mark.codes.contains(&MARK_THREAD_END) {
                 let mut codes = mark.codes.clone();
-                codes.retain(|&code| code != PICKED);
+                codes.retain(|&code| code != MARK_THREAD_END);
                 body.remove_attribute(id, handle)?;
                 if !codes.is_empty() {
                     body.add_attribute(id, FollowedBlendMark::attribute(codes))?;
@@ -9271,6 +9273,32 @@ mod tests {
             .application_value::<FollowedBlendMark>()
             .unwrap();
         assert_eq!(m.codes, [1, 2, 3]);
+    }
+
+    /// No two marks share a code: a face can carry several at once, and one must not be read as
+    /// another.
+    #[test]
+    fn every_mark_has_a_code_of_its_own() {
+        let mut own = [
+            MARK_TARGET,
+            MARK_MOVED,
+            MARK_BEFORE,
+            MARK_STANDS,
+            MARK_PICKED,
+            MARK_THREAD_END,
+        ];
+        own.sort_unstable();
+        assert!(own.windows(2).all(|w| w[0] < w[1]), "{own:?}");
+        // between the marks of the caller's surfaces, which run down from MARK_ONTO, and those of the
+        // followed blends, which run up from 0 in strides
+        assert!(own.iter().all(|&m| MARK_ONTO < m && m < 0), "{own:?}");
+        assert_eq!([onto_code(0), onto_code(1)], [MARK_ONTO, MARK_ONTO - 1]);
+        let roles = [MARK_SUPPORT, MARK_SHARP, MARK_END, MARK_STRIDE];
+        assert_eq!(
+            roles,
+            [0, 2, 3, 64],
+            "0 and 1 the supports, 2 the edge, 3 on the ends"
+        );
     }
 
     #[test]
