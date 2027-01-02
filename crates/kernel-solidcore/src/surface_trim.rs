@@ -649,19 +649,17 @@ pub(crate) struct StraightWall {
 }
 
 /// The solid `wall` describes, run on by `travel` and `thickness` across. With `draft`, a pull and an
-/// angle, its two long sides lean about the plane through the middle of the wall's line, square to
-/// the pull ([`DirectedWall::draft_section`]), as [`crate::draft_faces`] leans them; sides that meet
-/// before the travel ends close the wall in an edge there.
+/// angle, its two long sides lean about the plane square to the pull through the middle of the wall's
+/// line, or through the point it has its thickness at ([`DirectedWall::draft_plane`]), as
+/// [`crate::draft_faces`] leans them; sides that meet before the travel ends close the wall in an
+/// edge there.
 ///
 /// # Errors
 /// A pull without a direction, a draft the kernel cannot lean the sides by, or one that closes the
 /// wall on the segment it starts from.
 pub(crate) fn straight_wall(wall: &DirectedWall, travel: f64, thickness: f64, draft: Option<(Vec3, f64)>) -> Result<StraightWall> {
     let neutral = |(pull, angle): (Vec3, f64)| {
-        let (neutral, pull) = wall
-            .draft_section()
-            .draft_plane(&wall.plane, Some(pull))
-            .ok_or_else(|| KernelError::Invalid("the draft needs a pull direction".into()))?;
+        let (neutral, pull) = wall.draft_plane(pull).ok_or_else(|| KernelError::Invalid("the draft needs a pull direction".into()))?;
         Ok::<_, KernelError>((neutral, pull, angle))
     };
     let draft = draft.map(neutral).transpose()?;
@@ -2023,7 +2021,12 @@ fn end_grown(
         return Ok(None);
     }
     at.extend(edges().map(|((mid, _), _)| *mid));
-    let body = target.extended(x, &at).map_err(|e| match e {
+    // Extended alone, it is of use only where it comes down on the other itself ([`lands_on`]).
+    let body = match grown {
+        None if target.one => crate::surface_extend::extend_surface_onto(x, &at, &natural(target.limit()), target.sheet),
+        _ => target.extended(x, &at),
+    };
+    let body = body.map_err(|e| match e {
         KernelError::Invalid(why) => KernelError::Invalid(format!("it can't be continued to the other: {why}")),
         e => e,
     })?;
@@ -2157,7 +2160,7 @@ pub(crate) fn grown_on_for(x: &Body, grown: &Grown, face: &Body, other: &Body, k
 
 /// A natural extension of the edges picked, with their neighbours, up to `limit`.
 fn natural(limit: ExtendLimit<'_>) -> ExtendOptions<'_> {
-    ExtendOptions { mode: ExtendMode::Natural, limit, neighbours: true, angle: 0.0 }
+    ExtendOptions { mode: ExtendMode::Natural, limit, neighbours: true, angle: 0.0, face: None }
 }
 
 /// How far out across a boundary edge, in sizes of its surface, [`heads_toward`] steps to see
@@ -3745,7 +3748,7 @@ mod tests {
     /// the floor keeps x = 0…15, 150 in two faces, the wall its top half, 100; 250 stitched.
     #[test]
     fn a_law_extended_floor_and_a_wall_trim_each_other() {
-        let law = ExtendOptions { mode: ExtendMode::Law, limit: ExtendLimit::Distance(5.0), neighbours: true, angle: 0.0 };
+        let law = ExtendOptions { mode: ExtendMode::Law, limit: ExtendLimit::Distance(5.0), neighbours: true, angle: 0.0, face: None };
         let floor = crate::extend_surface(&rect(&Plane::XY, -10.0, 0.0, 10.0, 10.0), &[Vec3::new(10.0, 5.0, 0.0)], &law).unwrap();
         assert!(floor.face_count() == 2 && rel(area(&floor), 250.0) < 1e-9, "{}", area(&floor));
         let (tf, tw) =

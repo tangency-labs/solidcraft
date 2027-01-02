@@ -1,1 +1,0 @@
-| `crates/engine/src/tests/fixtures/sheet-unfold-held-lip-0.75.0.sc` | SolidCraft | made for the test, not from anyone's model: a C-shaped sheet with two lips in one plane, unfolded with the narrower one fixed, saved with SolidCraft 0.75.0 | MIT OR Apache-2.0 |

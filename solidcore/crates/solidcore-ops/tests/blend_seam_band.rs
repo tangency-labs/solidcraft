@@ -2338,6 +2338,81 @@ fn a_round_of_a_boss_on_a_rounded_edge_equals_its_twin() {
     }
 }
 
+/// The mug of solidcraft#14549, a cup r 35 with its seam at `seam` degrees, and the upper half of its
+/// ear: a bar 10 wide and 4.8 high, its edges rounded with 2, that leaves the cup level at z = 59.35
+/// to 64.15 and bends down from x = 35 on. There its flat top and bottom end in a line that touches
+/// the cup at y = 0, so each is two slivers that run out to a tip on the cup. With the edges of the
+/// ear's foot on the cup.
+fn mug(seam: f64) -> (Body, Vec<usize>) {
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let bend = |r: f64, z: f64, long: f64| {
+        let b = make_cylinder([35.0, 0.0, z], r, long).unwrap();
+        b.transform(&rotation([35.0, 0.0, 41.75], [1.0, 0.0, 0.0], quarter).unwrap())
+            .unwrap();
+        b
+    };
+    let made = |a, b, op| boolean(a, b, op).unwrap().unwrap();
+    let ring = made(
+        bend(22.4, 36.75, 10.0),
+        bend(17.6, 30.0, 30.0),
+        BooleanOp::Subtract,
+    );
+    let inside = make_box([-40.0, -20.0, 0.0], [75.0, 40.0, 83.0]).unwrap();
+    let ear = made(ring, inside, BooleanOp::Subtract);
+    let level = make_box([32.0, -5.0, 59.35], [3.0, 10.0, 4.8]).unwrap();
+    let ear = made(ear, level, BooleanOp::Union);
+    let mut edges = Vec::new();
+    for y in [-5.0, 5.0] {
+        for (r, z) in [(17.6, 59.35), (22.4, 64.15)] {
+            edges.push(edge_near(&ear, [33.0, y, z]));
+            for up in [-0.6, 0.6] {
+                let e = edge_near(&ear, [35.0 + 0.8 * r, y, 41.75 + up * r]);
+                if !edges.contains(&e) {
+                    edges.push(e);
+                }
+            }
+        }
+    }
+    blend(&ear, Blend::Round, &edges, &[2.0], &[], Corners::Filled).unwrap();
+    let cup = seam_at(make_cylinder([0.0; 3], 35.0, 83.5).unwrap(), seam);
+    let mug = made(cup, ear, BooleanOp::Union);
+    let round = 2.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let mut edges = Vec::new();
+    for side in [-1.0, 1.0] {
+        for (y, z) in [
+            (1.5, 64.15),
+            (3.0 + round, 62.15 + round),
+            (5.0, 61.75),
+            (3.0 + round, 61.35 - round),
+            (1.5, 59.35),
+        ] {
+            edges.push(edge_within(
+                &mug,
+                [(1225.0 - y * y).sqrt(), side * y, z],
+                1e-5,
+            ));
+        }
+    }
+    (mug, edges)
+}
+
+/// solidcraft#14549: the round of the ear's foot is one solid wherever the cup's seam is. At 0
+/// degrees the seam ran into the tips of the ear's slivers, and the corner there was refused.
+#[test]
+fn a_round_of_a_mugs_ear_with_the_seam_at_its_tips_equals_its_twin() {
+    all_fixes();
+    let (twin, edges) = mug(180.0);
+    let sizes = [0.3, 1.0, 2.8];
+    let want =
+        sizes.map(|r| blended_counts(&twin.copy().unwrap(), Blend::Round, r, &edges).unwrap());
+    let (b, edges) = mug(0.0);
+    for (r, (want, _)) in sizes.into_iter().zip(want) {
+        let (got, _) = blended_counts(&b.copy().unwrap(), Blend::Round, r, &edges)
+            .unwrap_or_else(|e| panic!("r {r}: {e}"));
+        assert!(rel(got, want) < 1e-9, "r {r}: volume {got}, not {want}");
+    }
+}
+
 /// A 60 x 40 x 20 floor with a block 30 deep and 10 higher at its back edge, and a boss r 10, 10
 /// higher still, whose axis is 2 behind the block's face, its seam at `seam` degrees: less than
 /// half of its foot is free. With the edges of that arc, from its left end to its right.

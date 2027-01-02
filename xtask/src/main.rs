@@ -55,6 +55,7 @@ mod typescript;
 mod ui_containers;
 mod ui_modules;
 mod ui_text_ids;
+mod wasm_compiler;
 mod web_offline;
 mod web_offline_test;
 mod web_size;
@@ -202,14 +203,14 @@ commands:
   licences [--check]
                   write THIRD-PARTY-LICENSES.txt (the licences of every shipped crate, embedded
                   in the programs); --check only reports when it is out of date: pull requests
-                  leave it to the Generated files workflow on main
+                  leave it alone, it is rewritten for each release
   symbols BIN --out FILE
                   write the gzip symbol index the macOS app bundle carries for crash reports
                   (docs/crash-reports.md): the stripped app's text symbols, by offset from its
                   image base; BIN is one architecture's binary, not the universal one
   fold-pending    fold assets/locales/pending/*.json into the catalogs and attribution/pending/*.md
-                  into ATTRIBUTION.md, and delete them (the Generated files workflow runs this on
-                  main; pull requests add the pending files instead of editing the shared ones)
+                  into ATTRIBUTION.md, and delete them (run for each release; other pull requests add
+                  the pending files instead of editing the shared ones)
   fmt [--check]   rustfmt over the workspace and its path dependencies (what `cargo fmt --all`
                   formats), a few files at a time: `cargo fmt --all` itself cannot start on
                   Windows, where its one command line is too long; --check only reports
@@ -851,6 +852,7 @@ fn wasm_check() -> Result<(Command, usize), String> {
     for p in &set {
         c.args(["-p", p]);
     }
+    wasm_compiler::set(&mut c)?;
     Ok((c, set.len()))
 }
 

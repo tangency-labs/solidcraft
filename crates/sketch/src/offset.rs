@@ -50,6 +50,78 @@ impl OffsetChain {
     }
 }
 
+/// The points and curves of one offset, by index: what it draws, and what it follows.
+struct OwnGeometry {
+    outputs: Owned,
+    sources: Owned,
+}
+
+#[derive(Default)]
+struct Owned {
+    points: std::collections::BTreeSet<usize>,
+    curves: std::collections::BTreeSet<usize>,
+}
+
+impl OwnGeometry {
+    fn of(sk: &Sketch, offset: &OffsetChain) -> Self {
+        let outputs: std::collections::HashSet<&str> = offset.outputs.iter().map(String::as_str).collect();
+        let sources: std::collections::HashSet<&str> = offset.sources.iter().map(|(id, _)| id.as_str()).collect();
+        let mut own = Self { outputs: Owned::default(), sources: Owned::default() };
+        for (i, curve) in sk.curves.iter().enumerate() {
+            for (ids, owned) in [(&outputs, &mut own.outputs), (&sources, &mut own.sources)] {
+                if ids.contains(curve.id.as_str()) {
+                    owned.curves.insert(i);
+                    if let CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } = curve.kind {
+                        owned.points.extend([a, b]);
+                    }
+                }
+            }
+        }
+        own
+    }
+
+    /// Whether the constraint is a dimension of the offset's own curves alone (a diameter). A circle
+    /// has its centre from its source, so nothing else needs the offset freed.
+    fn sizes_itself(&self, kind: &ConstraintKind) -> bool {
+        let (points, curves) = kind.indices();
+        kind.is_dimension() && points.is_empty() && curves.iter().all(|c| self.outputs.curves.contains(c) || self.sources.curves.contains(c))
+    }
+
+    /// Whether the constraint reads what the offset draws, and nothing else that can move to meet
+    /// it: the rest is the offset's too, or fixed. One that reads other free geometry (a point
+    /// dimensioned to an offset side) moves that against the outputs held in place, and leaves
+    /// the sources as drawn. A constraint between a source and its own offset, other than a
+    /// dimension, says how the two lie to each other, which the offset decides.
+    fn alone_meets(&self, sk: &Sketch, kind: &ConstraintKind) -> bool {
+        // Holding a corner where the offset puts it asks nothing of the outline.
+        if matches!(kind, ConstraintKind::Fix { .. } | ConstraintKind::Pierce { .. }) {
+            return false;
+        }
+        let (points, curves) = kind.indices();
+        if !(points.iter().any(|p| self.outputs.points.contains(p)) || curves.iter().any(|c| self.outputs.curves.contains(c))) {
+            return false;
+        }
+        let from_sources = kind.is_dimension();
+        points.iter().all(|p| self.outputs.points.contains(p) || (from_sources && self.sources.points.contains(p)) || point_is_fixed(sk, *p))
+            && curves.iter().all(|c| self.outputs.curves.contains(c) || (from_sources && self.sources.curves.contains(c)) || curve_is_fixed(sk, *c))
+    }
+}
+
+/// Whether point `p` is fixed or projected, not only held where an offset puts it.
+fn point_is_fixed(sk: &Sketch, p: usize) -> bool {
+    sk.point_locked(p) && !sk.curves.iter().any(|c| c.kind.uses(p) && sk.is_any_offset_output(&c.id))
+}
+
+/// Whether curve `c` is fixed or projected as a whole, not only held where an offset puts it.
+fn curve_is_fixed(sk: &Sketch, c: usize) -> bool {
+    let Some(curve) = sk.curves.get(c) else { return false };
+    if sk.is_any_offset_output(&curve.id) {
+        return false;
+    }
+    let line = matches!(curve.kind, CurveKind::Line { .. });
+    sk.curve_locked(c) || (line && curve.kind.point_ids().iter().all(|p| point_is_fixed(sk, *p)))
+}
+
 /// An end of an offset's line or arc that nothing but the offset keeps from sliding along it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OffsetEnd {
@@ -325,36 +397,70 @@ impl Sketch {
         self.constraints.iter().any(|c| c.driven && matches!(&c.kind, ConstraintKind::OffsetDistance { output, .. } if offset.owns_output(output)))
     }
 
-    /// Open offsets with free ends and offsets dimensioned on their own geometry
-    /// (such as the length of a side, #32863, or the size of a circle, #6335) need the solver
-    /// to position their outputs while holding the offset distance.
+    /// Open offsets with free ends, and offsets with a dimension or a constraint that only their
+    /// own geometry can meet (the length of a side, #32863; the size of a circle, #6335; a corner
+    /// on the origin, #45177), need the solver to position their outputs while holding the offset
+    /// distance.
     fn offset_needs_held_distance(&self, index: usize) -> bool {
         let Some(offset) = self.offsets.get(index).filter(|o| o.topology.is_none()) else { return false };
-        // The dimension is the offset's own: it reads an output, and everything it reads is an
-        // output or a source of this offset (a side's length, the gap between two sides). One
-        // that reads other geometry too (a free point to an offset side) moves that geometry
-        // against the outputs held in place, as before, and leaves the sources as drawn.
-        let ends = |curve: &crate::Curve, p: usize| matches!(curve.kind, CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } if a == p || b == p);
-        let is_output = |curve: &crate::Curve| offset.outputs.contains(&curve.id);
-        let is_source = |curve: &crate::Curve| offset.sources.iter().any(|(id, _)| *id == curve.id);
-        let reads = |c: &crate::Constraint| {
-            let (points, curves) = c.kind.indices();
-            let on = |own: &dyn Fn(&crate::Curve) -> bool| {
-                curves.iter().any(|k| self.curves.get(*k).is_some_and(own))
-                    || points.iter().any(|p| self.curves.iter().any(|curve| own(curve) && ends(curve, *p)))
-            };
-            let within = curves.iter().all(|k| self.curves.get(*k).is_some_and(|curve| is_output(curve) || is_source(curve)))
-                && points.iter().all(|p| self.curves.iter().any(|curve| (is_output(curve) || is_source(curve)) && ends(curve, *p)));
-            on(&is_output) && within
-        };
-        let needs_solve = offset.has_free_ends()
-            || self.constraints.iter().any(|c| {
+        let needs_solve = offset.has_free_ends() || {
+            let own = OwnGeometry::of(self, offset);
+            let circle = own.outputs.curves.iter().any(|i| self.curves.get(*i).is_some_and(|c| matches!(c.kind, CurveKind::Circle { .. })));
+            self.constraints.iter().any(|c| {
                 !c.driven
-                    && c.kind.is_dimension()
                     && !matches!(c.kind, ConstraintKind::OffsetDistance { .. } | ConstraintKind::PatternSpacing { .. })
-                    && reads(c)
-            });
+                    && own.alone_meets(self, &c.kind)
+                    && (!circle || own.sizes_itself(&c.kind))
+                    && !self.follows_its_source(&c.kind)
+            })
+        };
         needs_solve && self.offset_as_solved(index).is_some()
+    }
+
+    /// Whether some offset's output is curve `id`, or a curve drawn by it: held where the offset
+    /// puts it, which is not fixed geometry.
+    fn is_any_offset_output(&self, id: &str) -> bool {
+        self.offsets.iter().any(|o| o.owns_output(id))
+            || self.freeform_offsets.iter().any(|o| o.output == id)
+            || self.freeform_chain_offsets.iter().any(|o| o.outputs.iter().any(|output| output == id))
+    }
+
+    /// Frees the offset the constraints `new`, just added, are for the solver to position: its
+    /// curves are no longer held where they were, and `report`, the solve before them, says of
+    /// each what it says of its source. A corner follows the direction of its source curves too, so
+    /// it is determined only when they are.
+    pub fn free_offsets_for(&mut self, new: &[String], report: &mut crate::SolveReport) -> Result<(), SketchError> {
+        let solved = |sk: &Sketch| -> Vec<bool> { (0..sk.offsets.len()).map(|i| sk.offset_is_solved(i)).collect() };
+        let now = solved(self);
+        if !now.contains(&true) {
+            return Ok(());
+        }
+        let mut before = self.clone();
+        before.constraints.retain(|c| !new.contains(&c.id));
+        let freed: Vec<usize> = solved(&before).iter().zip(&now).enumerate().filter(|(_, (was, is))| !**was && **is).map(|(i, _)| i).collect();
+        if freed.is_empty() {
+            return Ok(());
+        }
+        self.refresh_offsets()?;
+        for offset in freed.into_iter().filter_map(|i| self.offset_as_solved(i)) {
+            let mut corners = std::collections::BTreeMap::new();
+            for piece in offset.pieces.iter() {
+                let curve = report.curve_determined.get(piece.source).copied().unwrap_or(false);
+                for (from, to) in [(piece.from, piece.start), (piece.to, piece.end)] {
+                    let point = report.point_determined.get(from).copied().unwrap_or(false);
+                    *corners.entry(to).or_insert(true) &= curve && point;
+                }
+                if let Some(slot) = report.curve_determined.get_mut(piece.output) {
+                    *slot = curve;
+                }
+            }
+            for (corner, determined) in corners {
+                if let Some(slot) = report.point_determined.get_mut(corner) {
+                    *slot = determined;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Frees the ends of the open offsets that never come to rest in this solved sketch, and
@@ -914,8 +1020,50 @@ impl Sketch {
         // it would put the joined line back on its exact parallel.
         candidate.refresh_freeform_offsets()?;
         candidate.refresh_freeform_chain_offsets()?;
+        candidate.carry_offset_end_arcs();
         *self = candidate;
         Ok(())
+    }
+
+    /// Put the centre of each half circle that closes an offset's end between its ends again
+    /// (#14925). The refresh above moved only the offset's own points. Left to the solve, the
+    /// half circle would pull the source along with its centre, although nothing asked the
+    /// source to move.
+    ///
+    /// The ends and the tangency at one of them settle the centre: it is on the curve's normal
+    /// there, as far from one end as from the other. An arc that would not be a half circle is
+    /// left to the solve as it was.
+    fn carry_offset_end_arcs(&mut self) {
+        /// A fitted spline's end stands across from its source's only nearly: how far off the
+        /// middle the centre may be, by the distance between the ends.
+        const ACROSS: f64 = 0.01;
+        let output = |curve: &crate::Curve| self.offsets.iter().any(|o| o.owns_output(&curve.id)) || self.is_freeform_offset_output(&curve.id);
+        let centred = |curve: usize, arc: usize| -> Option<(usize, Vec2)> {
+            let (made, closing) = (self.curves.get(curve)?, self.curves.get(arc)?);
+            let ((p, q), CurveKind::Arc { c, a, b }) = (made.kind.ends()?, &closing.kind) else { return None };
+            let (shared, other) = if [p, q].contains(a) { (*a, *b) } else { (*b, *a) };
+            if ![p, q].contains(&shared) || !output(made) || output(closing) || self.points.get(*c)?.fixed {
+                return None;
+            }
+            let (from, to) = (self.point(shared)?, self.point(other)?);
+            let normal = crate::solver::direction_at(self, curve, shared)?.perp();
+            let middle = from.lerp(to, 0.5);
+            let centre = crate::intersect_infinite_lines(from, normal, middle, (to - from).perp())?;
+            (centre.dist(middle) <= ACROSS * from.dist(to)).then_some((*c, centre))
+        };
+        let centres: Vec<(usize, Vec2)> = self
+            .constraints
+            .iter()
+            .filter_map(|constraint| match constraint.kind {
+                ConstraintKind::Tangent { a, b } if !constraint.driven => centred(a, b).or_else(|| centred(b, a)),
+                _ => None,
+            })
+            .collect();
+        for (c, at) in centres {
+            if let Some(centre) = self.points.get_mut(c) {
+                centre.pos = at;
+            }
+        }
     }
 
     /// Pull a tangent line's offset onto the offset of the curve it ends on.
