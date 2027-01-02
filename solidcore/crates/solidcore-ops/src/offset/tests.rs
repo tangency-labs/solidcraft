@@ -36736,6 +36736,7 @@ fn another_turned_wall_moved_less_than_its_groove_is_deep_keeps_its_crest_or_is_
 /// `4.0°`/`5.0°` still follow the tip, and narrowing a concave half-round slot outwards still cuts
 /// its round end cleanly.
 #[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_nearly_parallel_lug_side_moved_out_is_refused_without_leaving_a_step() {
     use crate::sweep::{extrude, Curve, DraftCorner};
     all_fixes();
@@ -36893,7 +36894,7 @@ fn a_nearly_parallel_lug_side_moved_out_is_refused_without_leaving_a_step() {
     // Outward move at 5° (issue table: 8423.680491 mm³) and 4° (reproducer table: 21659.173 mm³)
     // still lets the tip follow cleanly.
     for (l, r, height, degrees, d, want) in [
-        (56.0, 5.0, 8.0, 5.0, 1.5, 8423.680_491),
+        (56.0, 5.0, 8.0, 5.0, 1.5, 8_423.680_491),
         (78.0, 7.0, 11.0, 4.0, 2.0, 21_659.173),
     ] {
         let (b, at) = lug(l, r, height, degrees, 0.0);

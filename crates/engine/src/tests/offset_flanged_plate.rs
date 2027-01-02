@@ -446,7 +446,7 @@ fn a_nearly_parallel_lug_side_moved_out_is_refused() {
     let (mut s, on) = lug(56.0, 5.0, 8.0, 5.0, false, 0.0);
     run(&mut s, "solid.offset_face", json!({"faces": on, "distance": 1.5}));
     let (volume, _) = sheet(&mut s);
-    assert!(rel(volume, 8423.680_491) < 1e-6, "5° follow: {volume}");
+    assert!(rel(volume, 8_423.680_491) < 1e-6, "5° follow: {volume}");
 }
 
 /// A lug cut from `outline` (its first point again last), `height` high, with a round tip and a round

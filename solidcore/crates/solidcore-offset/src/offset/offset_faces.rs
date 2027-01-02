@@ -1903,15 +1903,14 @@ impl OffsetFacesExecutive {
             }
             let cos = normals[0].dot(normals[1]) / (normals[0].length() * normals[1].length());
             let limit = det::cos(TANGENCY_TOL_DEG * (crate::math::PI / 180.0));
-            // (`!(cos < limit)`: a NaN cosine skips too)
-            if !(cos < limit) {
+            if cos.is_nan() || cos >= limit {
                 return Ok(Recognised::NoEdge);
             }
             // across the section the surface's normals turn away from each other where
             // they point away from the centre of the section's circle
             let (n0, n1) = (normals[0].unitize()?, normals[1].unitize()?);
             let bulge = (on1 - on0).dot(n1 - n0);
-            if !(cos > -limit) {
+            if cos <= -limit {
                 return Ok(Recognised::HalfRound(bulge));
             }
             // (not in the fork, tangency-labs/solidcraft#37278) Nor does a round of more than
