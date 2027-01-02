@@ -2317,7 +2317,13 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     let st = s.model.state();
     let bodies: Vec<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
     // The bodies this feature made (#374), changed and removed since `before`.
-    let changes = Session::body_changes(id, before, &st, existing);
+    let mut changes = Session::body_changes(id, before, &st, existing);
+    if !existing {
+        // A new feature can have earlier ones built again: the first feature copy after a Move
+        // does, and so does the first sheet after a Hole. Their bodies are other records than in
+        // `before`, and no change of this feature's (#46242) unless they came out differently.
+        changes.keep_changed_since(before, &s.model.state_before(id), &st);
+    }
     let old: std::collections::HashSet<&str> = before.bodies.iter().map(|b| b.name.as_str()).collect();
     let pieces: Vec<(String, String)> =
         st.bodies.iter().filter(|b| !old.contains(b.name.as_str())).filter_map(|b| b.split_from.clone().map(|from| (b.name.clone(), from))).collect();

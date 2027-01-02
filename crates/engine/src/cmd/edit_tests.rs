@@ -2509,6 +2509,79 @@ fn inspect_gives_the_same_bodies_once_an_earlier_feature_is_built_again_on_openi
     assert_eq!(again, fresh);
 }
 
+/// A new feature's reply names only the bodies that feature changed, as `timeline.inspect` does,
+/// where it has earlier features built again (#46242): the first sheet flange builds every Hole
+/// before it again, and the first copy of features every Move before it, each with the features
+/// after it.
+#[test]
+fn a_new_features_reply_leaves_out_bodies_that_were_only_built_again() {
+    let plate = |s: &mut Session, name: &str, sketch: &str, x: f64| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": sketch}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 20.0, 90]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": sketch, "distance": 10, "body_name": name}));
+    };
+    let lists = |v: &Value| [&v["created_bodies"], &v["changed_bodies"], &v["removed_bodies"]].map(Clone::clone);
+    // The record of `body` in the design now.
+    let record = |s: &Session, body: &str| s.model.state().body(body).unwrap().body.clone();
+
+    // A hole, then the design's first sheet, in a later component.
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "One"}));
+    plate(&mut s, "A", "SA", 0.0);
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "body": "A", "diameter": 3, "depth": 5}));
+    run(&mut s, "component.create", json!({"name": "Two"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 0], "p1": [160, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let was = record(&s, "A");
+    let sheet = run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Blank", "name": "Sheet"}));
+    assert!(!was.same(&record(&s, "A")), "the hole is built again, or this test shows nothing");
+    assert_eq!(sheet["changed_bodies"], json!([]), "{sheet}");
+    assert_eq!(sheet["created_bodies"].as_array().map(Vec::len), Some(1), "{sheet}");
+    assert_eq!(lists(&sheet), lists(&run(&mut s, "timeline.inspect", json!({"feature": "Sheet"}))));
+
+    // A move and a round, then the design's first copy of a feature, in a later component: the
+    // copy changes the body it cuts, and only that one.
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "One"}));
+    plate(&mut s, "A", "SA", 0.0);
+    run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [7, 0, 0]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[27, 10, 10]], "radius": 1, "body": "A"}));
+    run(&mut s, "component.create", json!({"name": "Two"}));
+    plate(&mut s, "W", "SW", 100.0);
+    run(&mut s, "solid.box", json!({"corner": [105, 5, 0], "length": 5, "width": 5, "height": 20, "body_name": "T"}));
+    run(&mut s, "solid.combine", json!({"target": "W", "tools": ["T"], "operation": "cut", "name": "Cut"}));
+    let was = record(&s, "A");
+    let params = json!({"features": ["Cut"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30, "name": "Copy"});
+    let copy = run(&mut s, "solid.pattern.rectangular", params);
+    assert!(!was.same(&record(&s, "A")), "the move is built again, or this test shows nothing");
+    assert_eq!(copy["changed_bodies"], json!(["W"]), "{copy}");
+    assert_eq!(lists(&copy), lists(&run(&mut s, "timeline.inspect", json!({"feature": "Copy"}))));
+}
+
+/// A body an earlier feature built again stays in a new feature's reply when it came out
+/// differently, though the new feature only passed it on (#46242).
+#[test]
+fn a_new_features_reply_keeps_a_body_that_came_out_differently_when_built_again() {
+    let built = |height: f64| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"body_name": "A", "corner": [0, 0, 0], "length": 20, "width": 20, "height": height}));
+        s.model.state()
+    };
+    let (before, same, other) = (built(10.0), built(10.0), built(12.0));
+    let listed = |before: &solidcraft_doc::ModelState, step: &solidcraft_doc::ModelState, after: &solidcraft_doc::ModelState| {
+        // No feature has the id 999: the box counts as an earlier one's.
+        let mut changes = Session::body_changes(999, before, after, false);
+        assert_eq!(changes.changed, ["A"], "another record than before");
+        changes.keep_changed_since(before, step, after);
+        changes.changed
+    };
+    assert!(listed(&before, &same, &same).is_empty(), "built again, the same: not listed");
+    assert_eq!(listed(&before, &other, &other), ["A"], "built again, another height: listed");
+    assert_eq!(listed(&before, &same, &other), ["A"], "changed by the feature itself: listed");
+}
+
 /// `timeline.inspect {features}` reads several features at one state of the design (#33000): each
 /// item is what the read of that one feature gives, plus its component (0 for the root), and the
 /// reply carries `document.revision`'s identity and revision. An id that names no feature goes
