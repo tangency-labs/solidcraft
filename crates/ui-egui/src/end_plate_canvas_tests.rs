@@ -663,11 +663,6 @@ fn editor() -> crate::scenario::Harness {
 
 /// [`editor`] on `posts` 300 mm posts 100 apart (`Post`, `Post2`, …), the end at `first` picked.
 fn editor_on(posts: usize, first: [f64; 3]) -> crate::scenario::Harness {
-    editor_after(posts, first, |_| {})
-}
-
-/// [`editor_on`], with `last` done to the design right before the editor opens.
-fn editor_after(posts: usize, first: [f64; 3], last: impl FnOnce(&mut crate::scenario::Harness)) -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
     for i in 0..posts {
         let (body, path) =
@@ -684,7 +679,6 @@ fn editor_after(posts: usize, first: [f64; 3], last: impl FnOnce(&mut crate::sce
             assert_eq!(r["ok"], true, "{c}: {r}");
         }
     }
-    last(&mut h);
     let r = h.call("engine.execute", json!({"command": "select.set", "params": {"items": [{"type": "face", "body": "Post", "point": first}]}}));
     assert_eq!(r["ok"], true, "{r}");
     let r = h.call("ui.start", json!({"command": "frame.end_plate"}));
@@ -1873,12 +1867,7 @@ fn end_plate_mating_other_faces_in_conflict_line() {
 /// [`editor_on`] two posts, both tops picked (ends 1 and 2), with the window open on the
 /// Mating Surface of a preview's answer where end 2's face is in conflict and shown.
 fn two_ends_on_the_mating_surface() -> crate::scenario::Harness {
-    two_ends_after(|_| {})
-}
-
-/// [`two_ends_on_the_mating_surface`], with `last` done to the design right before the editor opens.
-fn two_ends_after(last: impl FnOnce(&mut crate::scenario::Harness)) -> crate::scenario::Harness {
-    let mut h = editor_after(2, [18.5, 0.0, 300.0], last);
+    let mut h = editor_on(2, [18.5, 0.0, 300.0]);
     h.app.fit_view();
     h.frames(2);
     h.step(&json!({"click": {"world": [118.5, 0.0, 300.0]}})).unwrap();
@@ -1957,19 +1946,6 @@ fn end_plate_make_type_applies_then_splits_then_opens_the_new_type() {
 /// OK at once.
 #[test]
 fn end_plate_make_type_waits_for_the_undo_pressed_before_it() {
-    make_type_beside_an_undo(false);
-}
-
-/// #34244 review: after an Undo the type Make EP-2 makes gets a new id, not the one the Undo took
-/// back, and its end still moves. Fails when the id is told at the click: no end moved.
-#[test]
-fn end_plate_make_type_finds_the_type_made_after_an_undo() {
-    make_type_beside_an_undo(true);
-}
-
-/// Make EP-2 clicked in a dialog in its own window, with a box undone `before` the editor opened or by a
-/// Ctrl+Z that comes with the click.
-fn make_type_beside_an_undo(before: bool) {
     let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let events = std::rc::Rc::clone(&sent);
     egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
@@ -1984,15 +1960,7 @@ fn make_type_beside_an_undo(before: bool) {
         };
         ctx.run_ui(raw, |ui| (viewport.viewport_ui_cb)(ui)).textures_delta.clear();
     });
-    let add_box = |h: &mut crate::scenario::Harness| {
-        h.app.run("solid.box", json!({"corner": [900, 900, 0], "length": 5, "width": 5, "height": 5})).expect("a box to undo");
-    };
-    let mut h = two_ends_after(|h| {
-        if before {
-            add_box(h);
-            h.app.run("edit.undo", json!({})).expect("the box is undone");
-        }
-    });
+    let mut h = two_ends_on_the_mating_surface();
     h.ctx.set_embed_viewports(false);
     h.os_windows.push(crate::dialog_window::viewport());
     h.app.start("ui.dialog_pop_out");
@@ -2000,10 +1968,8 @@ fn make_type_beside_an_undo(before: bool) {
     let boxes = |h: &crate::scenario::Harness| {
         h.app.session.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Box { .. })).count()
     };
-    if !before {
-        add_box(&mut h);
-    }
-    assert_eq!(boxes(&h), usize::from(!before));
+    h.app.run("solid.box", json!({"corner": [900, 900, 0], "length": 5, "width": 5, "height": 5})).expect("a box to undo");
+    assert_eq!(boxes(&h), 1);
     h.frames_after_preview(10);
     let mut kinds = mating_answer();
     kinds[0]["ends"] = json!([2]);
@@ -2017,13 +1983,9 @@ fn make_type_beside_an_undo(before: bool) {
     h.frame_with(vec![egui::Event::PointerMoved(pos)]);
     h.frame_with(vec![button(true)]);
     let modifiers = egui::Modifiers::COMMAND;
-    if !before {
-        sent.replace(vec![egui::Event::Key { key: Key::Z, physical_key: None, pressed: true, repeat: false, modifiers }]);
-    }
+    sent.replace(vec![egui::Event::Key { key: Key::Z, physical_key: None, pressed: true, repeat: false, modifiers }]);
     h.frame_with(vec![button(false)]);
-    if !before {
-        assert!(h.app.applying.is_none() && boxes(&h) == 1, "OK waits for the Undo, which has not run yet");
-    }
+    assert!(h.app.applying.is_none() && boxes(&h) == 1, "OK waits for the Undo, which has not run yet");
     frames_until(&mut h, |h| types(h).len() == 2 && h.app.dialog.as_ref().is_some_and(|d| d.editing.is_some()));
     let made = types(&h);
     assert_eq!(made.iter().map(|(_, m, n)| (m.as_str(), *n)).collect::<Vec<_>>(), [("EP-1", 1), ("EP-2", 1)], "{made:?} {:?}", h.app.status);

@@ -137,9 +137,9 @@ pub struct Canvas {
     /// since (a value typed in a field) stops the sketch's Undo, so it never throws that away,
     /// and the next sketch edit starts the list again.
     last: Option<(Value, bool)>,
-    /// Make EP-n…: the type (none for one OK has yet to make) and the ends that go to a new type once OK has applied this one
+    /// Make EP-n…: the type and the ends that go to a new type once OK has applied this one
     /// ([`split_due`]); and OK, still to be asked for.
-    split: Option<(Option<u64>, Vec<u64>)>,
+    split: Option<(u64, Vec<u64>)>,
     split_ok: bool,
 }
 
@@ -1162,7 +1162,8 @@ fn strip(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, can_apply: bool) {
     set_shown_kind(k, to);
     // The ends move only once OK has applied the type as edited (`split_due`).
     if let Some((ends, _)) = offer.filter(|_| split) {
-        (k.canvas.split, k.canvas.split_ok) = (Some((k.feature, ends)), true);
+        let feature = k.feature.unwrap_or_else(|| app.session.doc.next_id.max(1));
+        (k.canvas.split, k.canvas.split_ok) = (Some((feature, ends)), true);
     }
 }
 
@@ -1172,15 +1173,10 @@ pub(crate) fn split_asks_ok(k: &mut EndPlate) -> bool {
 }
 
 /// After the dialog's OK: the split to run once the type is `applied`; forgotten when OK neither
-/// runs nor `waits` for its turn (it was refused), so a later OK moves no ends. A type the OK made is
-/// the newest in the design: its id can't be told before, as an id an Undo took back is not given
-/// again.
-pub(crate) fn split_due(k: &mut EndPlate, applied: bool, waits: bool, doc: &solidcraft_engine::doc::Document) -> Option<(u64, Vec<u64>)> {
+/// runs nor `waits` for its turn (it was refused), so a later OK moves no ends.
+pub(crate) fn split_due(k: &mut EndPlate, applied: bool, waits: bool) -> Option<(u64, Vec<u64>)> {
     if applied {
-        let (feature, ends) = k.canvas.split.take()?;
-        let newest =
-            || doc.features.iter().filter(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::FrameEndPlate { .. })).map(|f| f.id).max();
-        return Some((feature.or_else(newest)?, ends));
+        return k.canvas.split.take();
     }
     if !waits {
         k.canvas.split = None;

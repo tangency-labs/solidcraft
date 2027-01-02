@@ -11055,7 +11055,7 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
     let split = match &mut d.kind {
         Kind::EndPlate(k) => {
             let waits = app.applying.is_some() || crate::dialog_window::ok_waits(&app.dialog_window);
-            crate::end_plate_canvas::split_due(k, applied, waits, &app.session.doc)
+            crate::end_plate_canvas::split_due(k, applied, waits)
         }
         _ => None,
     };
