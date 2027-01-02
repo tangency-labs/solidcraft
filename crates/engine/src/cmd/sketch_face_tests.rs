@@ -1863,7 +1863,12 @@ fn the_wall_at_a_rounds_end_and_the_face_over_a_hole_answer_to_the_names_older_d
         assert!(want.is_none_or(|want| (volume - want).abs() < 1e-6 * want), "{old}: {volume} vs {want:?}");
         let saved = s.doc.to_json();
         assert!(saved.contains(&name), "a feature holds the name {name}");
-        let reopened = Session::new(solidcraft_doc::Document::from_json(&saved.replace(&name, &old)).unwrap());
+        // (those builds had no exact face there, so a sketch on it holds no anchor)
+        let mut older: serde_json::Value = serde_json::from_str(&saved.replace(&name, &old)).unwrap();
+        for plane in older["features"].as_array_mut().unwrap().iter_mut().filter_map(|f| f.get_mut("plane")?.as_object_mut()) {
+            plane.remove("anchor");
+        }
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&older.to_string()).unwrap());
         assert!(timeline_errors(&reopened).is_empty(), "{old}: {:?}", timeline_errors(&reopened));
         assert!(reopened.doc.to_json().contains(&old), "{old} is still what the feature holds");
         let found = exact_volume(&reopened, "Body1");
