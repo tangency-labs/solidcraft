@@ -33166,6 +33166,60 @@ impl HoledCone {
             .unwrap()
     }
 
+    /// The same part as SolidCraft's commands make it (`solid.cone`, then `solid.cylinder` along x
+    /// as a cut), which puts the seams elsewhere than [`Self::body`]:
+    ///
+    /// - the cone is its half section in the xz plane, the edge on the axis with it, turned once
+    ///   about -z (the side of the axis the section lies on turns the axis over), not
+    ///   [`make_cone`](crate::make_cone);
+    /// - the drill is a circle in the yz plane starting 0.6131 radians from +y toward +z (the
+    ///   app's `SEAM_ANGLE`), extruded along +x from x = -4 `low` over 8 `low`, not
+    ///   [`make_cylinder`] turned over, whose seam comes to lie under the hole;
+    /// - each body goes through its record between the steps, as the app keeps bodies.
+    fn app_body(&self) -> Body {
+        use crate::sweep::{extrude, revolve, Curve, DraftCorner};
+        let [low, high, h] = self.cone;
+        let [y, z, r] = self.hole;
+        let through_record = |b: Body| {
+            Body::from_record(&b.to_record().unwrap().0, true)
+                .unwrap()
+                .0
+        };
+        let section = [[0.0; 3], [low, 0.0, 0.0], [high, 0.0, h], [0.0, 0.0, h]];
+        let section: Vec<Curve> = section
+            .iter()
+            .zip(section.iter().cycle().skip(1))
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect();
+        let cone = revolve(&section, [0.0; 3], [0.0, 0.0, -1.0], 2.0 * PI, true).unwrap();
+        let circle = Curve::Arc {
+            center: [-4.0 * low, y, z],
+            axis: [1.0, 0.0, 0.0],
+            reference: [0.0, 1.0, 0.0],
+            radius: r,
+            start: 0.6131,
+            end: 0.6131 + 2.0 * PI,
+        };
+        let along = [1.0, 0.0, 0.0];
+        let drill = extrude(
+            &[circle],
+            along,
+            8.0 * low,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let cut = crate::boolean::boolean(
+            through_record(cone),
+            through_record(drill),
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        through_record(cut)
+    }
+
     /// The volume between the heights `from` and `to` of what lies `t` or more inside the cone's
     /// side and `t` or more outside the hole: at each height a disc less a strip across it. Every
     /// stretch between two heights where a slice starts or ends is summed by midpoints over
@@ -33208,13 +33262,32 @@ impl HoledCone {
     }
 }
 
-/// A cone with a hole across it, open at the top, whose hole's inset ends 0.002 under the
-/// opening: 141.68281731893487 + 16.458210406760475 + 49.17959033995042 = 207.32061806564577,
-/// under the top at 207.32262749821172. The hollow passes over the hole's wall in a sheet that
-/// thin, and the kernel's point inside a face of the hole's inset lay on its surface 37.5 past
-/// the face, in the cone's wall, 15.5 from its outside: the look for a hollow that runs into a
-/// wall took it for one and refused a shell that is right. What is right is the sum over thin
-/// slices of the cones next to this.
+/// solidcraft#43193: a cone with a hole across it, open at the top, whose hole's inset ends 0.002
+/// under the opening: 141.68281731893487 + 16.458210406760475 + 49.17959033995042 =
+/// 207.32061806564577, under the top at 207.32262749821172. The part is built and shelled as
+/// SolidCraft does it ([`HoledCone::app_body`], then a copy in the body's own order shelled once
+/// by the usual rules under [`Contract::Closed`]), since the fault depends on where the hole's
+/// seam lies.
+///
+/// The hole's inset in the hollow is one face round the hole, ending on the cone's inset in a
+/// closed curve on either side, each farthest out under the hole, at (-+130.0003, 0, 76.0450).
+/// The kernel's point inside a face is taken on lines of one parameter over the face's box of
+/// parameters, the first of them along the box's own edge, here the line round the hole at
+/// x = -130.0003, which only touches the face at that tip. With the seam where SolidCraft puts
+/// it (at y 53.683, z 179.451 on the inset), the tip lies part way along that line, and a
+/// stretch of the line beside it read as inside the face: the point taken, (-130.0003,
+/// -50.0810, 184.1117), lay on the inset's surface 37.48 from the face, in the cone's wall
+/// 15.55 from its outside. The look for a hollow that runs into a wall took the hollow to
+/// reach there and refused a shell that is right ("the body built is not a manifold solid").
+/// The point is now one the trimmed face holds.
+///
+/// The same part from [`make_cone`](crate::make_cone) and [`make_cylinder`]
+/// ([`HoledCone::body`]) has the hole's seam under the hole, through both tips, so the first
+/// line starts and ends on the tip: it was shelled right before, and is kept to show that the
+/// new choice of point leaves it so.
+///
+/// What is right is the sum over thin slices of the cones next to this: 15 596 920.58 left of
+/// 19 578 502.04. SolidCraft 0.76.0 and main build the part with 15 596 920.25, 2e-8 from it.
 #[test]
 fn a_cone_whose_hole_s_wall_ends_just_under_the_opening_is_hollowed() {
     all_fixes();
@@ -33230,13 +33303,30 @@ fn a_cone_whose_hole_s_wall_ends_just_under_the_opening_is_hollowed() {
     let h = holed.cone[2];
     let crest = holed.hole[1] + holed.hole[2] + t;
     assert!(h - crest > 0.002 && h - crest < 0.0021, "{crest}");
-    let b = holed.body();
     let solid = holed.inside(0.0, 0.0, h);
+    let hollow = holed.inside(t, t, h);
+    let is_top = |x: &Extent3d| (x.min.z - h).abs() < 1e-6;
+
+    // as SolidCraft hands it to the kernel and asks for the shell
+    let b = holed.app_body();
+    assert!(rel(volume(&b), solid) < 1e-6, "{solid}");
+    let (b, o) = b.copy_with_order(&b.own_order()).unwrap();
+    let top = face(&b, &o, is_top);
+    super::shell_with_walls(&b, &o, &[top], -t, Contract::Closed, ShellRules::Usual)
+        .unwrap_or_else(|e| panic!("as SolidCraft builds it: {e}"));
+    assert!(b.is_manifold_solid().unwrap());
+    let got = volume(&b);
+    assert!(
+        rel(got, solid - hollow) < 1e-6,
+        "as SolidCraft builds it: {got}, hollow {hollow}"
+    );
+
+    // from the kernel's own cone and cylinder: the seam through the tips
+    let b = holed.body();
     assert!(rel(volume(&b), solid) < 1e-6, "{solid}");
     let o = order(&b);
-    let top = face(&b, &o, |x| (x.min.z - h).abs() < 1e-6);
+    let top = face(&b, &o, is_top);
     shell(&b, &o, &[top], -t).unwrap_or_else(|e| panic!("{e}"));
-    let hollow = holed.inside(t, t, h);
     let got = volume(&b);
     assert!(rel(got, solid - hollow) < 1e-6, "{got}, hollow {hollow}");
 }
