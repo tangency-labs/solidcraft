@@ -11,6 +11,7 @@
 //! through a small depth-buffered raster (drawn on the CPU, shown as a texture): hidden faces
 //! stay hidden and each sample knows its triangle, so hover and click name the face actually
 //! seen. Edges stay crisp vector lines, cut where the raster says something nearer covers them.
+use super::navigator::{Chosen, Navigator};
 use super::*;
 use crate::prefs::NavigatorTexture;
 use crate::view_gizmo::Shape;
@@ -29,14 +30,14 @@ const MAX_PIXELS: usize = 512;
 const NONE: u32 = u32::MAX;
 
 /// Centre, radius (points) of the disc the body fills, and the navigator's design scale.
-fn disc(app: &SolveApp, rect: Rect) -> (Pos2, f32, f32) {
-    let scale = axis_rect(app, rect).width() / navigator_controls::DESIGN_SIZE;
-    (axis_center(app, rect), scale * RADIUS, scale)
+fn disc(nav: &Navigator) -> (Pos2, f32, f32) {
+    let scale = nav.place.width() / navigator_controls::DESIGN_SIZE;
+    (nav.centre, scale * RADIUS, scale)
 }
 
 /// A press anywhere on the body's disc orbits, as a press on the axes does.
-pub(super) fn drag_origin(app: &SolveApp, rect: Rect, p: Pos2) -> bool {
-    let (c, r, _) = disc(app, rect);
+pub(super) fn drag_origin(nav: &Navigator, p: Pos2) -> bool {
+    let (c, r, _) = disc(nav);
     c.distance(p) <= r
 }
 
@@ -321,23 +322,13 @@ struct Cache {
 /// One cache per egui context, kept in its memory.
 type Shared = Arc<Mutex<Option<Cache>>>;
 
-/// Draw the custom navigator as `shown` says (the panel's choices while it is open).
-pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: crate::view_gizmo::Shown, focused_view: bool) {
-    let Some(shape) = shown.shape else { return };
-    let outer = axis_rect(app, rect);
-    if !outer.is_positive() {
-        app.viewport.axis_drag = None;
-        crate::scenario::publish_count("axis_view_highlights", 0.0);
-        return;
-    }
-    crate::scenario::publish_rect("axis_view:outer", outer);
-    let (c, radius, scale) = disc(app, rect);
-    // Held from the frame it is pressed to the frame it is let go, which has already cleared the drag.
-    let was_held = app.viewport.axis_drag.is_some();
-    let orbiting = axis_view_orbit(app, ui, rect, true);
-    let held = was_held || app.viewport.axis_drag.is_some();
+/// Draw the custom navigator as `nav.shown` says (the panel's choices while it is open).
+pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, nav: &Navigator, orbit: &crate::view_compass::Orbit) -> Option<Chosen> {
+    let (shown, outer) = (&nav.shown, nav.place);
+    let shape = shown.shape.as_ref()?;
+    let (c, radius, scale) = disc(nav);
     let dragging = ui.ctx().dragged_id().is_some() || ui.ctx().drag_stopped_id().is_some();
-    let active = held || (!dragging && ui.rect_contains_pointer(outer));
+    let active = orbit.held || (!dragging && ui.rect_contains_pointer(outer));
     // Only the controls around the body fade while idle. The body keeps its colours, so text on it
     // stays readable and it doesn't flash as the pointer comes and goes (#38820).
     let theme = Tokens::get();
@@ -352,10 +343,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
     let hover = (!dragging)
         .then(|| ui.input(|i| i.pointer.hover_pos()))
         .flatten()
-        .filter(|p| ui.is_enabled() && ui.rect_contains_pointer(rect) && !crate::shell::covered(app, *p));
+        .filter(|p| ui.is_enabled() && ui.rect_contains_pointer(nav.within) && !crate::shell::covered(app, *p));
     let mesh = &shape.mesh;
-    let key = (shape.id, app.cam.basis());
-    let cam = app.cam;
+    let key = (shape.id, nav.camera.basis());
     let texture = shown.texture;
     // The model's own look: its body colour and its edge colour, as the view draws them.
     let view = Tokens::view();
@@ -368,12 +358,12 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
         .and_then(|mut cell| {
             if !cell.as_ref().is_some_and(|k| (k.shape, k.basis) == key && k.side == side) {
                 let texture = cell.take().and_then(|k| k.texture);
-                let raster = raster(mesh, &cam, side);
+                let raster = raster(mesh, &nav.camera, side);
                 let faces = face_samples(&raster, mesh);
                 *cell = Some(Cache { shape: key.0, basis: key.1, side, raster, faces, look: None, texture });
             }
             let cache = cell.as_mut()?;
-            let tri = hover.filter(|_| !orbiting).and_then(|p| {
+            let tri = hover.filter(|_| !orbit.orbiting).and_then(|p| {
                 let s = (p - image.min) / step;
                 (s.x >= 0.0 && s.y >= 0.0).then(|| cache.raster.at(s.x as usize, s.y as usize)).flatten()
             });
@@ -381,7 +371,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
             let hover_outline = hover_outline(texture, &theme, &view);
             let look = Look { hovered: face, texture, colours: [theme.navigator_face, theme.navigator_hover, view.body], lift: view.hover_face_lift };
             if cache.look != Some(look) || cache.texture.is_none() {
-                let img = compose(&cache.raster, &shape, &look);
+                let img = compose(&cache.raster, shape, &look);
                 match cache.texture.as_mut() {
                     Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
                     None => cache.texture = Some(ui.ctx().load_texture("body_gizmo", img, egui::TextureOptions::LINEAR)),
@@ -412,24 +402,27 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
     }
     crate::scenario::publish_count("body_gizmo:faces", handles.len() as f64);
     crate::scenario::publish_count("axis_view_highlights", f64::from(u8::from(hovered.is_some())));
+    // A control stands over the body, so a click on both is the control's.
+    let mut chosen = None;
     if let Some(tri) = hovered {
         crate::scenario::publish_count("body_gizmo:hovered", f64::from(mesh.tri_face.get(tri).copied().unwrap_or_default()));
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         if ui.input(|i| i.pointer.primary_clicked())
             && let Some(normal) = shape.face_normal(tri)
         {
-            navigator_controls::navigate(app, None, Some(app.cam.to_frame(normal)), None, navigator_controls::custom_pivot(app));
+            chosen = Some(Chosen::Face(normal));
         }
     }
     if shown.arrows {
-        navigator_controls::arrows(app, ui, &painter, c, scale, active, t);
+        navigator_controls::arrows(app, ui, &painter, c, scale, active, t, &mut chosen);
     }
     if shown.home {
-        navigator_controls::home(app, ui, &painter, c, scale, active, t);
+        navigator_controls::home(ui, &painter, c, scale, active, t, &mut chosen);
     }
-    if focused_view && app.preferences.navigation.navigator_turn_around {
-        navigator_controls::turn_around(app, ui, &painter, c, scale, active, t);
+    if nav.turn_around {
+        navigator_controls::turn_around(app, ui, &painter, c, scale, active, t, &mut chosen);
     }
+    chosen
 }
 
 #[cfg(test)]
@@ -554,6 +547,34 @@ mod tests {
         h.call("ui.click", json!({"x": p.x, "y": p.y}));
         assert!(h.app.cam.back().dist(Camera::default().back()) < 1e-6, "Home turns to the home view");
         assert!(crate::scenario::handle_at("navigator:control:fit").is_none(), "Fit is not offered");
+    }
+
+    /// A long body reaches under the arrows beside it. A click there is the arrow's: it turns the
+    /// view one step and doesn't look at the face behind it as well (#38701).
+    #[test]
+    fn a_click_on_an_arrow_over_the_body_turns_the_view_and_leaves_the_face_alone() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.navigation.look_at_anim = false;
+        h.app.run("solid.box", json!({"length": 100, "width": 4, "height": 4})).unwrap();
+        h.frames(2);
+        custom(&mut h);
+        // The bar lies across the screen, seen from the front and a little from above.
+        h.app.cam = Camera { yaw: 0.0, pitch: 0.6, roll: 0.0, ..h.app.cam };
+        h.frames(2);
+        let from = h.app.cam;
+        let centre = axis_center(&h.app, h.app.viewport.rect.unwrap());
+        let arrow = crate::scenario::handle_at("navigator:control:right").expect("the arrow is there");
+        // The arrow is 74 units from the centre and its button starts at 66. The bar ends at 69.
+        let at = centre + (arrow - centre) * (67.5 / 74.0);
+        h.call("ui.move", json!({"x": at.x, "y": at.y}));
+        assert!(crate::scenario::count_of("body_gizmo:hovered").is_some(), "the bar is under the pointer there");
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        let step = navigator::request(&from, Chosen::Turn { action: "right", degrees: None }).unwrap();
+        let turned = h.app.session.execute("view.navigate", &step).unwrap();
+        let turned: Camera = serde_json::from_value(turned["camera"].clone()).unwrap();
+        assert!(turned.back().dist(from.back()) > 0.1, "the step turns the view");
+        assert!(h.app.cam.back().dist(turned.back()) < 1e-6, "one step from {:?}, not {:?}", from.back(), h.app.cam.back());
+        assert!((h.app.cam.roll - turned.roll).abs() < 1e-6, "and nothing else");
     }
 
     /// The custom navigator's Home goes to the design's own Home view, as the axis view's house

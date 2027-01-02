@@ -1,4 +1,5 @@
 //! The orbit and roll arrows, Home button and view command shared by the custom body navigator.
+use super::navigator::Chosen;
 use super::*;
 use crate::icons::navigation::{arrow, curved_arrow};
 
@@ -25,50 +26,19 @@ pub(super) fn custom_pivot(app: &SolveApp) -> Option<Vec3> {
     (!bounds.is_empty() && bounds.min.is_finite() && bounds.max.is_finite()).then(|| bounds.center())
 }
 
-pub(super) fn navigate(app: &mut SolveApp, action: Option<&str>, dir: Option<Vec3>, degrees: Option<f64>, pivot: Option<Vec3>) {
-    // Same as arrow-key steps (#8912): turn from where a glide in flight is going, so rapid
-    // clicks add full turns instead of restarting from a mid-animation camera.
-    let from = app.cam_anim.map_or(app.cam, |a| a.end());
-    let mut params = json!({"camera": from});
-    if let Some(action) = action {
-        params["action"] = json!(action);
-    }
-    if let Some(d) = dir {
-        params["direction"] = json!([d.x, d.y, d.z]);
-    }
-    if let Some(deg) = degrees {
-        params["degrees"] = json!(deg);
-    }
-    // Preferences › Navigation: a view chosen on the navigator also frames the whole model (#10091).
-    if app.preferences.navigation.navigator_fit {
-        params["fit"] = json!(true);
-    } else if let Some(p) = pivot {
-        params["pivot"] = json!([p.x, p.y, p.z]);
-    }
-    let _ = app.run("view.navigate", params);
-}
-
-fn control(app: &mut SolveApp, ui: &mut egui::Ui, bounds: Rect, action: &str, degrees: Option<f64>, tooltip: &str) -> bool {
+/// One control: `action` is its `view.navigate` name, or `home`. True while the pointer is over it.
+fn control(ui: &mut egui::Ui, bounds: Rect, action: &'static str, degrees: Option<f64>, tooltip: &str, chosen: &mut Option<Chosen>) -> bool {
     crate::scenario::publish_handle(&format!("navigator:control:{action}"), bounds.center());
     let response = ui.interact(bounds, ui.scope_id().with(("navigator", action)), Sense::click()).backing_on_hover_text(tooltip);
     let hover = response.hovered();
     if response.clicked() {
-        match action {
-            // Home is not a turn from the camera as it is: it goes to the design's own Home view
-            // when the design keeps one (#19972), else to the iso view framing the model. The axis
-            // view's house, the navigation bar and the keyboard all go through `view.home` for
-            // that; a `view.navigate` turn only knows the iso view, so the custom navigator's Home
-            // button ignored a Home view the person had set (#25913).
-            "home" => app.animate_view("home"),
-            _ => navigate(app, Some(action), None, degrees, custom_pivot(app)),
-        }
+        *chosen = Some(if action == "home" { Chosen::Home } else { Chosen::Turn { action, degrees } });
     }
-    // The control takes the right-click from the viewport under it: open the gizmo's menu.
+    // The control takes the right-click from the viewport under it: ask for the gizmo's menu.
     if response.secondary_clicked()
-        && app.dialog.is_none()
         && let Some(at) = response.interact_pointer_pos()
     {
-        crate::context_menu::open_for(app, at, crate::context_menu::Target::ViewGizmo);
+        *chosen = Some(Chosen::Menu(at));
     }
     hover
 }
@@ -120,7 +90,6 @@ fn arrow_tooltip(action: &str, fine: bool) -> &'static str {
 
 #[allow(clippy::too_many_arguments)]
 fn corner_button(
-    app: &mut SolveApp,
     ui: &mut egui::Ui,
     painter: &egui::Painter,
     center: Pos2,
@@ -128,24 +97,23 @@ fn corner_button(
     active: bool,
     t: Tokens,
     target: &str,
-    action: &str,
-    icon: &str,
+    action: &'static str,
     tooltip: &str,
+    chosen: &mut Option<Chosen>,
 ) {
     let bounds = Rect::from_center_size(center, vec2(26.0, 26.0) * scale);
     crate::scenario::publish_target(target, bounds);
-    let hover = control(app, ui, bounds, action, None, tooltip);
+    let hover = control(ui, bounds, action, None, tooltip, chosen);
     if active {
-        icons::paint_icon(painter, bounds.shrink(4.0 * scale), icon, f32::from((if hover { t.accent } else { t.navigator_face }).a()) / 255.0);
+        icons::paint_icon(painter, bounds.shrink(4.0 * scale), action, f32::from((if hover { t.accent } else { t.navigator_face }).a()) / 255.0);
     }
 }
 
 /// The Home button at the top left of a gizmo centred at `c`, painted while it is `active`.
-pub(super) fn home(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, c: Pos2, scale: f32, active: bool, t: Tokens) {
+pub(super) fn home(ui: &mut egui::Ui, painter: &egui::Painter, c: Pos2, scale: f32, active: bool, t: Tokens, chosen: &mut Option<Chosen>) {
     // The same words as the axis view's Home: this button goes to the design's Home view when the
     // design keeps one, so it does not always show the isometric view (#25913).
     corner_button(
-        app,
         ui,
         painter,
         c + vec2(-65.0, -65.0) * scale,
@@ -154,16 +122,25 @@ pub(super) fn home(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
         t,
         "axis_view:home",
         "home",
-        "home",
         solidcraft_ui_text::tr_label("Home view"),
+        chosen,
     );
 }
 
 /// The Turn Around button at the bottom right of the custom navigator centred at `c`, flipping
 /// 180° around screen-up to the opposite side (#26173).
-pub(super) fn turn_around(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, c: Pos2, scale: f32, active: bool, t: Tokens) {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn turn_around(
+    app: &SolveApp,
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    c: Pos2,
+    scale: f32,
+    active: bool,
+    t: Tokens,
+    chosen: &mut Option<Chosen>,
+) {
     corner_button(
-        app,
         ui,
         painter,
         c + vec2(65.0, 65.0) * scale,
@@ -172,14 +149,23 @@ pub(super) fn turn_around(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui:
         t,
         "axis_view:turn_around",
         "turn_around",
-        "turn_around",
         tr!(app, "ui.navigator_turn_around"),
+        chosen,
     );
 }
 
 /// The four orbit arrows and the two roll arrows around a gizmo centred at `c`: painted while the gizmo is `active`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn arrows(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, c: Pos2, scale: f32, active: bool, t: Tokens) {
+pub(super) fn arrows(
+    app: &SolveApp,
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    c: Pos2,
+    scale: f32,
+    active: bool,
+    t: Tokens,
+    chosen: &mut Option<Chosen>,
+) {
     let fine = ui.input(|i| i.modifiers.shift);
     let degrees = fine.then_some(FINE_DEGREES);
     let (distance, button_size) = (74.0, 16.0);
@@ -192,7 +178,7 @@ pub(super) fn arrows(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Pain
         let action = app.preferences.navigation.invert_navigator_arrows.then(|| inverted_arrow(action)).flatten().unwrap_or(action);
         let at = c + offset * scale;
         let hovered =
-            control(app, ui, Rect::from_center_size(at, vec2(button_size, button_size) * scale), action, degrees, arrow_tooltip(action, fine));
+            control(ui, Rect::from_center_size(at, vec2(button_size, button_size) * scale), action, degrees, arrow_tooltip(action, fine), chosen);
         if active {
             arrow(painter, at, direction * scale, hovered, t);
         }
@@ -201,7 +187,7 @@ pub(super) fn arrows(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Pain
         [("counterclockwise", vec2(42.0, -72.0), vec2(40.0, 20.0), false), ("clockwise", vec2(72.0, -42.0), vec2(20.0, 40.0), true)]
     {
         let action = app.preferences.navigation.invert_curved_roll_arrows.then(|| inverted_roll(action)).flatten().unwrap_or(action);
-        let hovered = control(app, ui, Rect::from_center_size(c + offset * scale, size * scale), action, degrees, arrow_tooltip(action, fine));
+        let hovered = control(ui, Rect::from_center_size(c + offset * scale, size * scale), action, degrees, arrow_tooltip(action, fine), chosen);
         if active {
             curved_arrow(painter, c + vec2(42.0, -42.0) * scale, clockwise, hovered, t, scale);
         }
