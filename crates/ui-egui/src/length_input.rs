@@ -345,6 +345,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         D::PathPattern { spacing, start, fraction: false, .. } => vec![spacing, start],
         D::PathPattern { spacing, .. } => vec![spacing],
         D::Pipe { diameter, wall, .. } => vec![diameter, wall],
+        D::PipeRoute(route) => route.lengths(),
         D::Stock { margin } => vec![margin],
         // A size not typed keeps the bodies' own and stays so.
         D::Scale { size, .. } => size.iter_mut().filter(|v| !v.trim().is_empty()).collect(),

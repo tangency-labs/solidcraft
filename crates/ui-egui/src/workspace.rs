@@ -2391,6 +2391,7 @@ mod tests {
         assert_eq!(panels("WELDMENTS"), ["SKETCH", "CREATE", "MODIFY", "CONFIGURE"]);
         let (create, n) = layout("WELDMENTS", "CREATE", &specs).unwrap();
         assert_eq!(create.iter().take(n).map(|c| c.id).collect::<Vec<_>>(), ["frame.member", "weld.create", "frame.end_cap", "frame.plate"]);
+        assert!(create.iter().skip(n).any(|c| c.id == "pipe_route.create"), "Pipe Route is in the Weldments Create menu");
         assert_eq!(create.get(n).map(|c| c.id), Some("weld.part.place"), "Weld-on Parts is in the menu, first after the buttons");
         assert!(!panel_ids("MODEL", &specs).contains(&"frame.member"), "Frame Member's home is Weldments");
 

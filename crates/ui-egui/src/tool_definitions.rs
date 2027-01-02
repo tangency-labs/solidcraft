@@ -278,6 +278,7 @@ pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::EndCap { .. }
         | Kind::EndPlate { .. }
         | Kind::Weld { .. }
+        | Kind::PipeRoute(_)
         | Kind::WeldLibrary { .. }
         | Kind::Dogbone { .. }
         | Kind::WeldPart { .. }

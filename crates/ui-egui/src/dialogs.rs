@@ -850,6 +850,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             EndPlate(crate::dialogs_end_plate::EndPlate),
             /// Weld tool (`dialogs_weld`).
             Weld(Box<crate::dialogs_weld::WeldDialog>),
+            /// Pipe Route: a new pipe route and the design's routes (`dialogs_pipe_route`).
+            PipeRoute(Box<crate::dialogs_pipe_route::PipeRoute>),
             /// An entry of the user's own weld library (`dialogs_weld_library`).
             WeldLibrary(Box<crate::dialogs_weld_library::Form>),
             /// Dogbone reliefs in inside corners (`dialogs_dogbone`).
@@ -2386,6 +2388,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_end_cap::start(app, id))
                     .or_else(|| crate::dialogs_end_plate::start(app, id))
                     .or_else(|| crate::dialogs_weld::start(app, id))
+                    .or_else(|| crate::dialogs_pipe_route::start(app, id))
                     .or_else(|| crate::dialogs_weld_part::start(app, id))
                     .or_else(|| crate::dialogs_weld_library::start(app, id))
                     .or_else(|| crate::dialogs_dogbone::start(app, id))
@@ -6354,6 +6357,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::EndCap(_) => "ui.end_cap_title",
         Kind::EndPlate(_) => "ui.end_plate_title",
         Kind::Weld(_) => "cmd.weld.create",
+        Kind::PipeRoute(_) => "cmd.pipe_route.create",
         Kind::WeldLibrary(k) => crate::dialogs_weld_library::title(k),
         Kind::Dogbone(_) => "ui.dogbone_title",
         Kind::WeldPart(_) => "cmd.weld.part.place",
@@ -6404,7 +6408,7 @@ fn repeatable(d: &Dialog) -> bool {
         // Paste opens Move/Copy just to place the component it made.
         Kind::Move { .. } => !crate::dialogs_move::pasted(d),
         // One hole or round of an imported part after another (#36916).
-        Kind::Revolve { .. } | Kind::Fillet { .. } | Kind::Hole { .. } | Kind::Weld(_) | Kind::DeleteFaces { .. } => true,
+        Kind::Revolve { .. } | Kind::Fillet { .. } | Kind::Hole { .. } | Kind::Weld(_) | Kind::PipeRoute(_) | Kind::DeleteFaces { .. } => true,
         Kind::WeldPart(k) => k.editing.is_none(),
         // A new section: Apply keeps it and leaves the dialog open, its plane cleared, for the next one.
         // A box leaves no plane for a next one.
@@ -9809,8 +9813,9 @@ pub(crate) fn card_width(d: &Dialog) -> f32 {
     } else if matches!(d.kind, Kind::Measure { dual_units: true, .. }) {
         // Room for the second unit column beside Name, Value and Copy.
         t.form_card_width + 2.0 * (t.space_24 + t.space_16)
-    } else if matches!(d.kind, Kind::Frame(_)) {
-        // Room for a corner override's type, Flip and bin on one row.
+    } else if matches!(d.kind, Kind::Frame(_) | Kind::PipeRoute(_)) {
+        // Room for a corner override's type, Flip and bin on one row; for a pipe route's line in
+        // its routes list and its cut list's three columns.
         t.form_card_width + 2.0 * t.space_24
     } else if matches!(d.kind, Kind::ShaftSpline(_)) {
         // Room for a chamfer's type ("Distance and Angle") beside the dialog's long labels.
@@ -10136,6 +10141,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // Nothing picked is an answer too: OK adds no pill.
         Kind::ChatContext => true,
         Kind::ScaleInk { .. } | Kind::EditInk(_) => apply_commands(app, &d).is_ok(),
+        // Done and Apply wait for points they can build; the panel says which line is wrong.
+        Kind::PipeRoute(_) => apply_commands(app, &d).is_ok(),
         Kind::Material { editor, .. } => !editor.editing() && apply_commands(app, &d).is_ok(),
         Kind::SaveMesh(k) => crate::dialogs_save_mesh::ready_for(k, &d.inputs),
         // A study with nothing keyed has nothing to save: OK waits, and the study's rows say why
@@ -10786,6 +10793,9 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
         }
         if let Kind::Weld(state) = &mut d.kind {
             crate::dialogs_weld::applied_again(app, state);
+        }
+        if let Kind::PipeRoute(route) = &mut d.kind {
+            crate::dialogs_pipe_route::applied_again(app, route);
         }
         if let Kind::Text(k) = &mut d.kind {
             crate::sketch_text::place_next(app, k);
@@ -15933,6 +15943,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::EndPlate(k) => return crate::dialogs_end_plate::commands(app, k, &d.inputs, &d.extra),
         // with the picks in the view and the weld it replaces: OK places what the preview shows
         Kind::Weld(_) => return crate::dialogs_weld::request(d).map(|p| vec![("weld.create".into(), solidcraft_engine::schema::weld::grouped(p))]),
+        Kind::PipeRoute(k) => return crate::dialogs_pipe_route::commands(app, k),
         Kind::WeldLibrary(k) => return crate::dialogs_weld_library::commands(app, k),
         Kind::Dogbone(k) => return crate::dialogs_dogbone::commands(app, k, &d.inputs, &d.extra),
         Kind::WeldPart(k) => return crate::dialogs_weld_part::commands(app, k, &d.inputs),

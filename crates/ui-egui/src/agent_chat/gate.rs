@@ -270,6 +270,8 @@ fn reads_only(id: &str) -> bool {
                 | "mesh.check"
                 | "motion.load_case"
                 | "motion.motor_check"
+                | "pipe_route.get"
+                | "pipe_route.fittings"
                 | "canvas.check_dimensions"
                 | "scan.mesh_source"
                 | "view.camera"
