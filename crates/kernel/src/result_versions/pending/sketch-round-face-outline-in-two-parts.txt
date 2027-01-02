@@ -1,0 +1,1 @@
+sketch: a round face's outline that comes in two parts, a dome's arc or a cone's sides, closes its projected edges (#46138)
