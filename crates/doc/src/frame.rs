@@ -1029,6 +1029,15 @@ const GL5: [(f64, f64); 5] = [
 fn loop_moments(l: &Loop2) -> [f64; 6] {
     let mut m = [0.0; 6];
     for seg in &l.segs {
+        if let Seg2::Rational { .. } = seg {
+            // Weights far apart crowd the curve into slivers of its parameter that even pieces miss.
+            // One that does not settle has no figures, never wrong ones.
+            let share = cad_geom::profile::rational_moments(seg).unwrap_or([f64::NAN; 6]);
+            for (acc, v) in m.iter_mut().zip(share) {
+                *acc += v;
+            }
+            continue;
+        }
         let seg = match *seg {
             Seg2::Conic { a, apex, b, w } => {
                 for (acc, v) in m.iter_mut().zip(cad_geom::conic_segment::moments(a, apex, b, w)) {
@@ -1158,6 +1167,7 @@ pub fn mirrored(region: &Region2) -> Region2 {
         Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: m(p0), p1: m(p1), p2: m(p2), p3: m(p3) },
         Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: m(a), apex: m(apex), b: m(b), w },
         Seg2::Bezier { n, p } => Seg2::Bezier { n, p: p.map(m) },
+        Seg2::Rational { n, p, w } => Seg2::Rational { n, p: p.map(m), w },
     };
     let lp = |l: &Loop2| Loop2 { segs: l.segs.iter().map(seg).collect() }.reversed();
     Region2 { outer: lp(&region.outer), holes: region.holes.iter().map(lp).collect() }
@@ -1218,6 +1228,7 @@ pub fn placed(region: &Region2, anchor: Vec2, at: Vec2, angle: f64) -> Region2 {
         Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: map(p0), p1: map(p1), p2: map(p2), p3: map(p3) },
         Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: map(a), apex: map(apex), b: map(b), w },
         Seg2::Bezier { n, p } => Seg2::Bezier { n, p: p.map(map) },
+        Seg2::Rational { n, p, w } => Seg2::Rational { n, p: p.map(map), w },
     };
     let lp = |l: &Loop2| Loop2 { segs: l.segs.iter().map(seg).collect() };
     Region2 { outer: lp(&region.outer), holes: region.holes.iter().map(lp).collect() }

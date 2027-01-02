@@ -1721,6 +1721,33 @@ fn bend_zone_on_a_diagonal_uses_crossings_and_arc_extremes() {
     }
 }
 
+/// Material under a weighted cubic (#34064): (0,0), (1,4), (3,4), (4,0) with weights 1, 2, 2, 1. Its
+/// height is 24u/(1 + 3u) with u = t(1 - t), so the zone's edge y = 3 cuts it where u = 1/5, at
+/// t = (1 - 1/√5)/2 and as far from the other end, and its top is 24/7 (the controls reach 4). The
+/// reply mirrors y.
+#[test]
+fn bend_zone_follows_a_weighted_curve_to_its_own_top() {
+    let mut sheet = Flanged::new().sheet;
+    let bend = &mut sheet.bends[0];
+    let v = Vec2::new;
+    bend.zone.outer = Loop2::polygon(&[v(-1.0, 3.0), v(6.0, 3.0), v(6.0, 10.0), v(-1.0, 10.0)]).ccw();
+    bend.start = v(-1.0, 3.25);
+    bend.end = v(6.0, 3.25);
+    let (mut p, mut w) = ([Vec2::ZERO; cad_values::MAX_BEZIER_CTRL], [1.0; cad_values::MAX_BEZIER_CTRL]);
+    p[..4].copy_from_slice(&[v(4.0, 0.0), v(3.0, 4.0), v(1.0, 4.0), v(0.0, 0.0)]);
+    w[1..3].copy_from_slice(&[2.0, 2.0]);
+    let segs = vec![Seg2::Line { a: v(0.0, 0.0), b: v(4.0, 0.0) }, Seg2::Rational { n: 3, p, w }];
+    sheet.regions = vec![Region2 { outer: Loop2 { segs }, holes: Vec::new() }];
+    let flat = super::super::surface_flat_json(&sheet).unwrap();
+    let zones: Vec<[f64; 4]> = serde_json::from_value(flat["bend_zones"].clone()).unwrap();
+    assert_eq!(zones.len(), 1);
+    let r = 1.0 / 5f64.sqrt();
+    let left = (0.6 * (1.0 + r) + 1.8 * (1.0 - r) + 0.5 * (1.0 - r) * (1.0 - r) * (1.0 - r)) / 1.6;
+    for (got, want) in zones[0].into_iter().zip([left, 4.0 - left, -24.0 / 7.0, -3.0]) {
+        assert!((got - want).abs() < 1e-7, "{got} vs {want}: {zones:?}");
+    }
+}
+
 /// The reply mirrors y, so the shown strip ends 2e-6 mm above the x axis.
 /// There the upper semicircle has run only asin(2e-9)/π of its sweep.
 /// Extending that interval to the minimum split would reach π·1e-6 mm.

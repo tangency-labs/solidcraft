@@ -4,6 +4,7 @@
 
 use cad_geom::det::DetMath;
 use cad_geom::loop_corner::{arc_between, circles_cross, moved_corner, opening_corner};
+use cad_geom::rational_piece::{chord_points, even_chord_points};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::ArcMap;
 use solidcraft_geom::prelude::*;
@@ -13,7 +14,7 @@ pub use solidcore_ops::prism::symmetric_offset_probe_points;
 use crate::body::Body;
 use crate::draft_corners::DraftCorner;
 use crate::loft_shape::{self, LoftShape, LoftShown, Pins};
-use crate::numbered::{self, NumberedLoop, NumberedRegion};
+use crate::numbered::{self, Chords, NumberedLoop, NumberedRegion};
 use crate::sweep_path::RailFit;
 use crate::{KernelError, Result};
 
@@ -38,19 +39,53 @@ fn oriented(r: &Region2) -> Result<NumberedRegion> {
     numbered_region(r).map(|n| n.oriented())
 }
 
-/// The outer loop a tapered extrusion takes: counterclockwise, its curves end to end, collinear
-/// lines merged.
-pub(crate) fn oriented_outer(r: &Region2) -> Result<Loop2> {
-    Ok(oriented_to_taper(r)?.outer.lp)
+/// `build` with a profile's weighted pieces in chords that keep to their bound, and where that is
+/// refused and there is such a piece (`weighted`) in the coarser ones a sketch curve is drawn in:
+/// many short sides closing at once can stop a wall that fewer of them build. Stopped work is passed
+/// on, not tried again.
+pub(crate) fn in_either_chords<T>(weighted: bool, build: impl Fn(Chords) -> Result<T>) -> Result<T> {
+    match build(chord_points) {
+        Err(e) if weighted && !matches!(e, KernelError::Stopped(_)) => build(even_chord_points),
+        made => made,
+    }
 }
 
-/// [`oriented`] for a tapered extrusion: its curves end to end, collinear lines merged.
-fn oriented_to_taper(r: &Region2) -> Result<NumberedRegion> {
-    Ok(oriented(r)?.map_loops(|l| l.end_to_end(TAPER_GAP, JOINT_MOVE).merged_lines(continues_straight)))
+/// Whether `lp` has a weighted spline piece.
+fn weighted(lp: &Loop2) -> bool {
+    lp.segs.iter().any(|s| matches!(s, Seg2::Rational { .. }))
+}
+
+/// The outer loop a tapered extrusion takes ([`oriented_to_taper`]).
+pub(crate) fn oriented_outer(r: &Region2) -> Result<Loop2> {
+    Ok(oriented_to_taper(r, chord_points)?.outer.lp)
+}
+
+/// [`oriented`] for a tapered extrusion: its curves end to end, each weighted spline piece in
+/// `chords` ([`NumberedLoop::in_chords`]) numbered as the piece, collinear lines merged.
+///
+/// SMLib drafts a line exactly, whatever the corner. A free curve's wall it does not: beside a
+/// corner that is cut back the wall strays from the true one, and past the curve's bend it is
+/// refused. The chords lean as the curve does to within their bound, and build in both cases.
+///
+/// The ends are put together before the chords are taken. The piece's end control point moves, so
+/// no point of it moves further than that end, and the chords are those of the curve that meets its
+/// neighbours. Of chords already taken only the one at the gap would move, turned by the gap over
+/// its own short length.
+///
+/// A loop with a weighted piece is closed whatever its gap, not only from [`TAPER_GAP`] on. Two
+/// chords meet at a small angle, so the walls of two that miss each other by a gap cross that gap
+/// over the angle's sine away from the corner, and the kernel refuses the seam: for 5e-7 mm and the
+/// 4° between the chords of a quarter circle, 8e-6 mm away. Two smooth curves have no such seam.
+pub(crate) fn oriented_to_taper(r: &Region2, chords: Chords) -> Result<NumberedRegion> {
+    Ok(oriented(r)?.map_loops(|l| {
+        let open = if weighted(&l.lp) { 0.0 } else { TAPER_GAP };
+        l.end_to_end(open, JOINT_MOVE).in_chords(chords).merged_lines(continues_straight)
+    }))
 }
 
 /// How far apart (mm) the ends of a tapered extrusion's curves are left: a little under the 1e-6
-/// the kernel's draft takes for one closed loop, for the rounding of the ends.
+/// the kernel's draft takes for one closed loop, for the rounding of the ends. A loop with a
+/// weighted piece is closed all the way ([`oriented_to_taper`]).
 const TAPER_GAP: f64 = 0.9e-6;
 
 /// How far apart the ends of a straight extrusion's curves are left, as a part of the kernel's
@@ -85,6 +120,11 @@ fn seg_ok(s: &Seg2) -> bool {
         Seg2::Cubic { p0, p1, p2, p3 } => p0.is_finite() && p1.is_finite() && p2.is_finite() && p3.is_finite(),
         Seg2::Conic { a, apex, b, w } => a.is_finite() && apex.is_finite() && b.is_finite() && w.is_finite() && w > 1e-9,
         Seg2::Bezier { n, p } => (4..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(&n) && p.iter().all(|q| q.is_finite()),
+        Seg2::Rational { n, p, w } => {
+            (3..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(&n)
+                && p.iter().all(|q| q.is_finite())
+                && w.iter().take(usize::from(n) + 1).all(|k| k.is_finite() && *k > 1e-9)
+        }
     }
 }
 
@@ -121,7 +161,7 @@ pub(crate) fn free_form_degree(s: &Seg2) -> Option<u8> {
     match *s {
         Seg2::Conic { .. } => Some(2),
         Seg2::Cubic { .. } => Some(3),
-        Seg2::Bezier { n, .. } => Some(n),
+        Seg2::Bezier { n, .. } | Seg2::Rational { n, .. } => Some(n),
         Seg2::Line { .. } | Seg2::Arc { .. } => None,
     }
 }
@@ -161,7 +201,7 @@ impl ExtrusionPlan<'_> {
             Seg2::Arc { center, radius, start, .. } => at(center) && radius < most && start.abs() <= 1e6,
             Seg2::Cubic { p0, p1, p2, p3 } => [p0, p1, p2, p3].into_iter().all(at),
             Seg2::Conic { a, apex, b, .. } => [a, apex, b].into_iter().all(at),
-            Seg2::Bezier { n, p } => p.iter().take(usize::from(n) + 1).copied().all(at),
+            Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => p.iter().take(usize::from(n) + 1).copied().all(at),
         };
         self.distance.is_finite()
             && self.distance < most
@@ -689,9 +729,10 @@ pub fn torus(center: Vec3, major: f64, minor: f64) -> Result<Body> {
 
 /// Offset every segment of a loop to its right by `d` (outward for a region's outer loop and
 /// holes alike), each segment as one of the same kind (`None`: a line the offset swallows, whose
-/// neighbours now meet at one point). Loops of arcs on one circle, and loops of lines, arcs and
-/// free curves (spline and conic pieces, such as the outlines of text) where the arcs meet their
-/// neighbours tangentially are supported.
+/// neighbours now meet at one point), but a weighted spline piece ([`Seg2::Rational`]) as the
+/// moved lines of its chords ([`chord_points`]), so there can be more segments than the loop has.
+/// Loops of arcs on one circle, and loops of lines, arcs and free curves (spline and conic pieces,
+/// such as the outlines of text) where the arcs meet their neighbours tangentially are supported.
 pub fn offset_loop(lp: &Loop2, d: f64) -> Result<Vec<Option<Seg2>>> {
     if d == 0.0 {
         return Ok(lp.segs.iter().copied().map(Some).collect());
@@ -715,7 +756,7 @@ pub fn offset_loop(lp: &Loop2, d: f64) -> Result<Vec<Option<Seg2>>> {
             .collect::<Result<Vec<_>>>()?;
         return arc_corners(lp, moved).map(|arcs| arcs.into_iter().map(Some).collect());
     }
-    offset_segments(lp, d, None, &mut Vec::new())
+    in_either_chords(weighted(lp), |chords| offset_segments(&numbered::in_chords(lp, chords), d, None, &mut Vec::new()))
 }
 
 /// A loop's section where its walls have moved `d` (to the right), for checks of where the walls
@@ -739,7 +780,7 @@ pub(crate) fn section_loop(lp: &Loop2, d: f64, corner: DraftCorner) -> Result<Ve
         return Ok(offset_loop(lp, d)?.into_iter().flatten().collect());
     }
     let mut extra = Vec::new();
-    let pieces = offset_segments(lp, d, Some(corner), &mut extra)?;
+    let pieces = offset_segments(&numbered::in_chords(lp, chord_points), d, Some(corner), &mut extra)?;
     let mut out = Vec::with_capacity(pieces.len() + extra.len());
     for (i, piece) in pieces.into_iter().enumerate() {
         out.extend(piece);
@@ -921,7 +962,9 @@ fn offset_curve(s: &Seg2, a: Vec2, b: Vec2, d: f64) -> Option<Seg2> {
             }
             q
         }
-        Seg2::Line { .. } | Seg2::Arc { .. } => return None,
+        // A rational piece is offset in chords ([`offset_loop`]): one curve with its weights has no
+        // bound on how far it strays.
+        Seg2::Line { .. } | Seg2::Arc { .. } | Seg2::Rational { .. } => return None,
     };
     // The ends to where the neighbours meet; a handle the move would turn round goes with it.
     let last = ctrl.len().checked_sub(1)?;
@@ -1171,6 +1214,13 @@ fn with_end(s: &Seg2, x: Vec2) -> Seg2 {
             }
             Seg2::Bezier { n, p: q }
         }
+        Seg2::Rational { n, p, w } => {
+            let mut q = p;
+            if let Some(last) = q.get_mut((n as usize).clamp(1, solidcore_record::MAX_BEZIER_DEGREE)) {
+                *last = x;
+            }
+            Seg2::Rational { n, p: q, w }
+        }
         Seg2::Arc { .. } => *s,
     }
 }
@@ -1187,6 +1237,13 @@ fn with_start(s: &Seg2, x: Vec2) -> Seg2 {
                 *first = x;
             }
             Seg2::Bezier { n, p: q }
+        }
+        Seg2::Rational { n, p, w } => {
+            let mut q = p;
+            if let Some(first) = q.first_mut() {
+                *first = x;
+            }
+            Seg2::Rational { n, p: q, w }
         }
         Seg2::Arc { .. } => *s,
     }
@@ -1232,24 +1289,41 @@ pub fn extrude_tapered_between(
         return Err(KernelError::Invalid("taper must be between −90° and 90°".into()));
     }
     region_ok(region)?;
-    smlib_tapered(plane, region, from, to, foot, dir_sign.signum(), taper, corner)
+    in_either_chords(region.loops().any(weighted), |chords| {
+        smlib_tapered(plane, region, &oriented_to_taper(region, chords)?, from, to, foot, dir_sign.signum(), taper, corner)
+    })
 }
 
 /// [`extrude_tapered_between`] through SMLib's draft extrusion, its section at `from` the
-/// profile offset by the taper, after any straight foot. SMLib's draft extrusion takes one loop:
+/// profile offset by the taper, after any straight foot. `joined` is `region` as it is drafted
+/// ([`oriented_to_taper`]). SMLib's draft extrusion takes one loop:
 /// a region with holes is its outer loop drafted, less each hole drafted the other way (every
 /// wall leaning by the taper on the material's side). A hole that meets the outer wall, meets
 /// another hole, or pinches shut partway up is still cut away: the solid is whatever remains
 /// (#33460). A loop the offset closes at the start is refused, and so is a cut that leaves
 /// nothing.
 #[allow(clippy::too_many_arguments)]
-fn smlib_tapered(plane: &Plane, region: &Region2, from: f64, to: f64, foot: f64, sign: f64, taper: f64, corner: DraftCorner) -> Result<Body> {
-    let joined = oriented_to_taper(region)?;
+fn smlib_tapered(
+    plane: &Plane,
+    region: &Region2,
+    joined: &NumberedRegion,
+    from: f64,
+    to: f64,
+    foot: f64,
+    sign: f64,
+    taper: f64,
+    corner: DraftCorner,
+) -> Result<Body> {
+    if taper == 0.0 {
+        // Straight walls, for the side of a two-sided extrusion that has no taper.
+        let pieces = crate::smlib_sweeps::pieces(joined.loops());
+        return crate::smlib_sweeps::extrude(plane, &pieces, Some(&joined.region()), from * sign, to - from, sign, None);
+    }
     // A loop's section `at` along the extrusion: counter-clockwise, grown by `taper` (a hole's
     // the other way, as the wall of the material round it leans).
     let section = |l: &NumberedLoop, at: f64, taper: f64| -> Result<NumberedLoop> {
         let ccw = l.oriented(false);
-        if at == 0.0 || taper == 0.0 {
+        if at == 0.0 {
             return Ok(ccw);
         }
         let segs: Option<Vec<Seg2>> = offset_loop(&ccw.lp, at * taper.det_tan())?.into_iter().collect();
@@ -1257,13 +1331,10 @@ fn smlib_tapered(plane: &Plane, region: &Region2, from: f64, to: f64, foot: f64,
         Ok(NumberedLoop { lp: Loop2 { segs }, from: ccw.from })
     };
     let outer = section(&joined.outer, from, taper)?;
-    let draft = (taper != 0.0).then_some(crate::smlib_sweeps::Draft { taper, foot, corner });
+    let draft = crate::smlib_sweeps::Draft { taper, foot, corner };
     if joined.holes.is_empty() {
-        return crate::smlib_sweeps::extrude(plane, &crate::smlib_sweeps::pieces([&outer]), Some(region), from * sign, to - from, sign, draft);
+        return crate::smlib_sweeps::extrude(plane, &crate::smlib_sweeps::pieces([&outer]), Some(region), from * sign, to - from, sign, Some(draft));
     }
-    let Some(draft) = draft else {
-        return Err(KernelError::Invalid("a tapered extrusion needs a taper".into()));
-    };
     let holes: Vec<NumberedLoop> = joined.holes.iter().map(|h| section(h, from, -taper)).collect::<Result<_>>()?;
     let all: Vec<NumberedLoop> = std::iter::once(outer.clone()).chain(holes.iter().map(|h| h.oriented(true))).collect();
     crate::smlib_sweeps::extrude_drafted_with_holes(

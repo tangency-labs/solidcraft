@@ -148,6 +148,12 @@ fn moved(s: &Seg2, d: Vec2) -> Seg2 {
             }
             Seg2::Bezier { n, p }
         }
+        Seg2::Rational { n, mut p, w } => {
+            for q in &mut p {
+                *q += d;
+            }
+            Seg2::Rational { n, p, w }
+        }
     }
 }
 

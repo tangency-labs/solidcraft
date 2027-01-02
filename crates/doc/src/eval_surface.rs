@@ -7167,7 +7167,7 @@ mod tests {
     fn only_a_section_s_own_curves_have_chords() {
         use solidcraft_sketch::CurveKind;
         let mut sketch = solidcraft_sketch::Sketch::default();
-        // a weighted cubic that is no conic has no exact pieces
+        // a weighted cubic that is no conic has no exact pieces where a saved design draws it in chords
         let pts: Vec<usize> = (0..4)
             .map(|i| {
                 let a = f64::from(i);
@@ -7178,6 +7178,7 @@ mod tests {
         let nurbs = solidcraft_sketch::Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: vec![1.0, 2.0, 0.5, 1.0] };
         let kind = CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: Some(nurbs), handles: Vec::new() };
         let spline = sketch.add_curve(kind, Some("spline")).unwrap();
+        sketch.curves[spline].chords = true;
         sketch.add_line_pts(ends.1, ends.0, Some("base")).unwrap();
         let count = sketch.segs(spline).len();
         assert!(sketch.exact_segs(spline).is_none() && count > 12, "{count} chords");

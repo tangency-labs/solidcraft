@@ -60,7 +60,7 @@ fn control_points(contour: &[Seg2]) -> Option<Vec<Moved>> {
                 add(p1, false);
                 add(p2, false);
             }
-            Seg2::Arc { .. } | Seg2::Bezier { .. } => return None,
+            Seg2::Arc { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. } => return None,
         }
         add(segment.end(), true);
     }
@@ -130,7 +130,7 @@ fn moved(contour: &[Seg2], by: f64) -> Option<Vec<Seg2>> {
                 p2: follow(p2)?[0],
                 p3: follow(p3)?[0],
             },
-            Seg2::Arc { .. } | Seg2::Bezier { .. } => return None,
+            Seg2::Arc { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. } => return None,
         };
         across_to(&mut out, a);
         out.push(segment);
@@ -262,7 +262,7 @@ fn between(s: &Seg2, a: Vec2, b: Vec2) -> Seg2 {
             p2,
             p3: b,
         },
-        Seg2::Arc { .. } | Seg2::Bezier { .. } => *s,
+        Seg2::Arc { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. } => *s,
     }
 }
 

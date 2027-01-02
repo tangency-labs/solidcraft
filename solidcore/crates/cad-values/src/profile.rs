@@ -45,6 +45,14 @@ pub enum Seg2 {
         n: u8,
         p: [Vec2; MAX_BEZIER_CTRL],
     },
+    /// Rational Bézier of degree `n` (3…[`MAX_BEZIER_DEGREE`]) over `p[0..=n]` with positive
+    /// weights `w[0..=n]` (the rest unused): a knot span of a weighted spline that is not a
+    /// conic (a degree-2 span is a [`Seg2::Conic`]).
+    Rational {
+        n: u8,
+        p: [Vec2; MAX_BEZIER_CTRL],
+        w: [f64; MAX_BEZIER_CTRL],
+    },
 }
 
 /// Highest degree of [`Seg2::Bezier`]: a degree-9 piece is the single Bézier a G4 blend curve

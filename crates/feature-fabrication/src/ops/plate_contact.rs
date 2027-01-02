@@ -555,6 +555,7 @@ fn flip_y(r: &Region2) -> Region2 {
                     Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: pt(p0), p1: pt(p1), p2: pt(p2), p3: pt(p3) },
                     Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: pt(a), apex: pt(apex), b: pt(b), w },
                     Seg2::Bezier { n, p } => Seg2::Bezier { n, p: p.map(pt) },
+                    Seg2::Rational { n, p, w } => Seg2::Rational { n, p: p.map(pt), w },
                 })
                 .collect(),
         }

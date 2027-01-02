@@ -23,13 +23,15 @@ use super::placement::{nesting, LoopPlacement, Nesting};
 use super::profile::rational_curve;
 use super::profile::{
     check_regions, curve_on_frame, largest_arc_sweep, smallest_arc_sweep, Loop2, ProfileRefusal,
-    Region2, Seg2,
+    Region2, Seg2, MAX_BEZIER_CTRL,
 };
 use super::read::{
     arc_before_line, circular_boundary, planar_curves, planar_curves_within, planar_pieces,
     PlanarPiece, Run, NET_WORK,
 };
-use super::sheet::{parallel_faces, region_loops, sheet_regions, weld_lines};
+use super::sheet::{
+    close_short_steps, parallel_faces, region_loops, sheet_regions, weld_lines, LoopWithData,
+};
 use crate::boolean::api_brep::{boolean_2d, Boolean2dOutcome};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::eval::Frame;
@@ -1153,6 +1155,68 @@ fn a_short_piece_of_a_circle_or_an_ellipse_is_not_a_line() {
     assert!(arc_before_line(&[span], 1e-5));
 }
 
+/// SolidCraft #34064: a weighted cubic edge reads back as the rational piece of its points and
+/// weights, either way round, so a flat face it bounds can be read, as one a plain cubic bounds.
+/// Read, its weights 1, 2, 2, 1 are over the largest: 0.5, 1, 1, 0.5. Two spans joined at a triple
+/// knot are a piece each. Weights 0.01, 1, 1, 0.01 come back as they are.
+#[test]
+fn a_weighted_cubic_edge_reads_back_as_its_rational_piece() {
+    let k = Kernel::default();
+    let bezier = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let at = [p(0.0, 0.0), p(10.0, 10.0), p(20.0, 10.0), p(30.0, 0.0)];
+    let net = |w: [f64; 4]| -> Vec<[f64; 4]> {
+        at.iter()
+            .zip(w)
+            .map(|(q, w)| [q.x * w, q.y * w, 0.0, w])
+            .collect()
+    };
+    for (given, want) in [
+        ([1.0, 2.0, 2.0, 1.0], [0.5, 1.0, 1.0, 0.5]),
+        ([0.01, 1.0, 1.0, 0.01], [0.01, 1.0, 1.0, 0.01]),
+    ] {
+        let (c, iv) = spline(&k, bezier.clone(), net(given));
+        for forward in [true, false] {
+            let got = read(&k, &c, iv, forward, &xy(), 1e-6).unwrap();
+            let [Seg2::Rational {
+                n: 3,
+                p: points,
+                w: weights,
+            }] = got[..]
+            else {
+                panic!("{got:?}")
+            };
+            for i in 0..4 {
+                let j = if forward { i } else { 3 - i };
+                assert!(points[i].distance(at[j]) < 1e-12, "{got:?}");
+                assert!((weights[i] - want[j]).abs() < 1e-12 * want[j], "{got:?}");
+            }
+        }
+    }
+    let mut two = net([1.0, 2.0, 2.0, 1.0]);
+    // the same curve again, 30 further along
+    two.extend(
+        net([1.0, 2.0, 2.0, 1.0])
+            .into_iter()
+            .skip(1)
+            .map(|[x, y, z, w]| [x + 30.0 * w, y, z, w]),
+    );
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+    let (c, iv) = spline(&k, knots, two);
+    let got = planar_pieces(
+        &k,
+        &run(&k, &c, iv, true),
+        &xy(),
+        1e-6,
+        &mut 2_000_000,
+        true,
+    )
+    .unwrap();
+    assert!(
+        matches!(got[..], [Seg2::Rational { .. }, Seg2::Rational { .. }]),
+        "{got:?}"
+    );
+}
+
 /// #22818: a 2.9 mm trimmed piece at the flattest spot `(0, 720)` of a 2400 mm polynomial cubic
 /// spline bends ~1e-4 to ~4e-4 mm off its chord — well above the 1e-5 zone tolerance, yet under
 /// the body-scaled tolerances used by `planar_edges` (~2.88e-3) and `sheet_regions` (~2.88e-4).
@@ -1929,6 +1993,124 @@ fn a_plain_plate_has_two_parallel_faces_and_four_walls() {
     // sheet_regions reads the same face the same way
     let sheet = sheet_regions(&k, &b, &xy(), 1e-7);
     assert!(sheet.is_err(), "the walls are not in the plane");
+}
+
+/// SolidCraft #34064: a plate under a weighted cubic (weights 1, 2, 2, 1) and its chord has both
+/// its flat faces read, as under a plain cubic: each the rational piece and the line, of the
+/// closed-form area `900 (8/21 + (2/7) J)`, `J = (2/√21) ln((5 − √21)/2)`.
+#[test]
+fn a_plate_bounded_by_a_weighted_cubic_has_its_flat_faces_read() {
+    let mut k = Kernel::default();
+    let (mut points, mut weights) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+    let given = [
+        (p(0.0, 0.0), 1.0),
+        (p(10.0, 10.0), 2.0),
+        (p(20.0, 10.0), 2.0),
+        (p(30.0, 0.0), 1.0),
+    ];
+    for ((q, w), (at, weight)) in points.iter_mut().zip(weights.iter_mut()).zip(given) {
+        (*q, *w) = (at, weight);
+    }
+    let curve = Seg2::Rational {
+        n: 3,
+        p: points,
+        w: weights,
+    };
+    let chord = Seg2::Line {
+        a: p(0.0, 0.0),
+        b: p(30.0, 0.0),
+    };
+    let region = Region2 {
+        outer: Loop2 {
+            segs: vec![chord, curve.reversed()],
+        },
+        holes: vec![],
+    };
+    let b = extrude_region(&mut k, &xy(), &region, 0.0, 3.0).unwrap();
+    let got = parallel_faces(&k, &b, &xy(), 1e-7).unwrap();
+    assert_eq!(got.faces.len(), 2, "{got:?}");
+    let r = 21f64.sqrt();
+    let want = 900.0 * (8.0 / 21.0 + 2.0 / 7.0 * (2.0 / r * det::ln((5.0 - r) / 2.0)));
+    for f in &got.faces {
+        let segs = &f.regions[0].outer.segs;
+        assert!(
+            segs.len() == 2 && segs.iter().any(|s| matches!(s, Seg2::Rational { .. })),
+            "{segs:?}"
+        );
+        let area = f.regions[0].outer.signed_area().unwrap().value;
+        assert!((area - want).abs() < 1e-9, "{area}, closed form {want}");
+    }
+}
+
+/// A step shorter than the tolerance (`d` = 2⁻¹⁷ mm, under 1e-5) closed beside a rational cubic of
+/// weights 1, 2, 4, 8. Its end at the step is carried across and the control next to it goes the
+/// same way, so it leaves along the same leg at the same speed, `3 (w₁ / w₀) (p₁ − p₀)`; the other
+/// two controls and every weight stay. With the step from (8, 0) up to its start (8, d), the start
+/// goes to (8, 0) and (9, 2) to (9, 2 − d), and its middle, where the controls weigh 1, 6, 12 and 8
+/// of 27, goes down by 7 d / 27. Run the other way the loop has the step at the piece's end, and
+/// closes to the same loop run the other way. Between two rational pieces each comes halfway.
+/// All coordinates are sums of small integers and powers of two, so exact.
+#[test]
+fn a_short_step_beside_a_rational_piece_is_closed_along_its_tangent() {
+    let d = 1.0 / 131_072.0;
+    let rational = |c: [(f64, f64); 4], weights: [f64; 4]| {
+        let (mut q, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+        for ((slot, (x, y)), (weight, k)) in q.iter_mut().zip(c).zip(w.iter_mut().zip(weights)) {
+            (*slot, *weight) = (p(x, y), k);
+        }
+        Seg2::Rational { n: 3, p: q, w }
+    };
+    let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line {
+        a: p(a.0, a.1),
+        b: p(b.0, b.1),
+    };
+    let weights = [1.0, 2.0, 4.0, 8.0];
+    let (bottom, step) = (line((0.0, 0.0), (8.0, 0.0)), line((8.0, 0.0), (8.0, d)));
+    let (top, left) = (line((8.0, 6.0), (0.0, 6.0)), line((0.0, 6.0), (0.0, 0.0)));
+    let given = rational([(8.0, d), (9.0, 2.0), (7.0, 4.0), (8.0, 6.0)], weights);
+    let want = rational(
+        [(8.0, 0.0), (9.0, 2.0 - d), (7.0, 4.0), (8.0, 6.0)],
+        weights,
+    );
+    let closed = |segs: Vec<Seg2>| {
+        let data = (0..segs.len()).collect();
+        let mut lp = LoopWithData {
+            boundary: Loop2 { segs },
+            data,
+        };
+        close_short_steps(&mut lp, 1e-5);
+        lp
+    };
+
+    let at_start = closed(vec![bottom, step, given, top, left]);
+    assert_eq!(at_start.boundary.segs, [bottom, want, top, left]);
+    assert_eq!(at_start.data, [0, 2, 3, 4]);
+    let moved = given.point_at(0.5) - want.point_at(0.5);
+    assert!(
+        moved.x.abs() < 1e-13 && (moved.y - 7.0 * d / 27.0).abs() < 1e-13,
+        "{moved:?}"
+    );
+
+    let round = Loop2 {
+        segs: vec![bottom, step, given, top, left],
+    };
+    let at_end = closed(round.reversed().segs);
+    assert_eq!(at_end.boundary, at_start.boundary.reversed());
+    assert_eq!(at_end.data, [0, 1, 2, 4]);
+
+    let before = [(0.0, 0.0), (2.0, -2.0), (5.0, -1.0), (8.0, 0.0)];
+    let between = closed(vec![rational(before, weights), step, given, top, left]);
+    let h = 0.5 * d;
+    let carried = [(0.0, 0.0), (2.0, -2.0), (5.0, h - 1.0), (8.0, h)];
+    assert_eq!(
+        between.boundary.segs,
+        [
+            rational(carried, weights),
+            rational([(8.0, h), (9.0, 2.0 - h), (7.0, 4.0), (8.0, 6.0)], weights),
+            top,
+            left,
+        ]
+    );
 }
 
 #[test]

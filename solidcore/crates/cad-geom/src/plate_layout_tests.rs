@@ -1328,6 +1328,21 @@ fn loop_boxes_and_their_overlap() {
             max: v(6.0, 1.0)
         })
     );
+    // a weighted piece: the box of its own control points, not of the slots past its degree
+    let mut p = [v(0.0, 0.0); cad_values::MAX_BEZIER_CTRL];
+    p[..4].copy_from_slice(&[v(1.0, 2.0), v(4.0, 7.0), v(6.0, -1.0), v(9.0, 3.0)]);
+    let mut w = [0.0; cad_values::MAX_BEZIER_CTRL];
+    w[..4].copy_from_slice(&[1.0, 2.0, 5.0, 1.0]);
+    let weighted = Loop2 {
+        segs: vec![Seg2::Rational { n: 3, p, w }],
+    };
+    assert_eq!(
+        loop_box(&weighted),
+        Some(crate::Aabb2 {
+            min: v(1.0, -1.0),
+            max: v(9.0, 7.0)
+        })
+    );
     assert_eq!(loop_box(&Loop2 { segs: Vec::new() }), None);
     let near = loop_box(&square(2.5, 3.0));
     let (a, n) = (b.unwrap_or_default(), near.unwrap_or_default());

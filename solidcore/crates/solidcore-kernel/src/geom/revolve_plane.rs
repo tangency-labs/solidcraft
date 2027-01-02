@@ -63,6 +63,16 @@ pub enum ProfileSeg {
         /// Controls; entries past `n` are unused.
         p: [[f64; 2]; 10],
     },
+    /// Rational Bézier of degree `n` (at most 9) over `p[0..=n]` with positive weights
+    /// `w[0..=n]` (the rest unused).
+    Rational {
+        /// Degree.
+        n: u8,
+        /// Controls; entries past `n` are unused.
+        p: [[f64; 2]; 10],
+        /// Their weights; entries past `n` are unused.
+        w: [f64; 10],
+    },
 }
 
 /// Sketch frame: world point `origin + u axis_x + v axis_y`.
@@ -517,7 +527,26 @@ fn eval_scalar(seg: &ProfileSeg, aff: Aff, t: f64) -> f64 {
             }
             de_casteljau(c.get(..=degree).unwrap_or(c.as_slice()), t)
         }
+        ProfileSeg::Rational { n, p, w } => {
+            let (a, k) = rational_controls(aff, n, &p, &w);
+            let d = de_casteljau(&k, t);
+            if d > 0.0 && d.is_finite() {
+                de_casteljau(&a, t) / d
+            } else {
+                f64::NAN
+            }
+        }
     }
+}
+
+/// A rational piece's scalar `s = A / W` in homogeneous Bernstein form: `A_i = w_i s_i` and
+/// `W_i = w_i`, `i` in `0..=n` (`n` at most 9).
+fn rational_controls(aff: Aff, n: u8, p: &[[f64; 2]; 10], w: &[f64; 10]) -> (Vec<f64>, Vec<f64>) {
+    p.iter()
+        .zip(w)
+        .take(bezier_degree(n) + 1)
+        .map(|(q, k)| (aff.at_pt(*q) * k, *k))
+        .unzip()
 }
 
 fn eval_conic(sa: f64, sapex: f64, sb: f64, w: f64, t: f64) -> f64 {
@@ -561,6 +590,11 @@ fn critical_times(seg: &ProfileSeg, aff: Aff) -> Vec<f64> {
                 &derivative_controls(b.get(..=degree).unwrap_or(b.as_slice())),
                 &mut ts,
             );
+        }
+        // positive weights: no pole, the extremes are the derivative numerator's roots
+        ProfileSeg::Rational { n, p, w } => {
+            let (a, k) = rational_controls(aff, n, &p, &w);
+            push_roots(&cad_geom::rational_piece::quotient_slope(&a, &k).0, &mut ts);
         }
     }
     ts.retain(|t| t.is_finite() && (0.0..=1.0).contains(t));

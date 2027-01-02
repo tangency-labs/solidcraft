@@ -177,7 +177,8 @@ fn controls(seg: &Seg2) -> Vec<Vec2> {
         Seg2::Line { a, b } => vec![a, b],
         Seg2::Cubic { p0, p1, p2, p3 } => vec![p0, p1, p2, p3],
         Seg2::Conic { a, apex, b, .. } => vec![a, apex, b],
-        Seg2::Bezier { n, ref p } => p.iter().take(usize::from(n) + 1).copied().collect(),
+        // a rational piece's weights are positive: it lies within its controls too
+        Seg2::Bezier { n, ref p } | Seg2::Rational { n, ref p, .. } => p.iter().take(usize::from(n) + 1).copied().collect(),
         // Never halved: cut where its equation says.
         Seg2::Arc { .. } => Vec::new(),
     }

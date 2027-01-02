@@ -1233,7 +1233,7 @@ pub fn loop_box(lp: &Loop2) -> Option<Aabb2> {
                     include(p);
                 }
             }
-            Seg2::Bezier { n, p } => {
+            Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => {
                 for q in p.iter().take(usize::from(n) + 1) {
                     include(*q);
                 }

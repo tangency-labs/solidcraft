@@ -40,7 +40,7 @@ impl Side {
     }
 
     /// A segment as it is: an arc as rational quadratics of a quarter turn at most, a line, a conic or
-    /// a Bézier piece on its own points.
+    /// a Bézier piece, weighted or not, on its own points.
     fn of(seg: &Seg2) -> Option<Side> {
         match *seg {
             Seg2::Line { a, b } => Some(Side { controls: vec![(a, 1.0), (b, 1.0)], knots: vec![0.0, 0.0, 1.0, 1.0], end: 1.0, round: false }),
@@ -63,6 +63,10 @@ impl Side {
             Seg2::Conic { a, apex, b, w } => Some(Side::bezier(vec![(a, 1.0), (apex, w), (b, 1.0)], true)),
             Seg2::Cubic { p0, p1, p2, p3 } => Some(Side::bezier([p0, p1, p2, p3].map(|p| (p, 1.0)).to_vec(), false)),
             Seg2::Bezier { n, p } => Some(Side::bezier(p.get(..=usize::from(n))?.iter().map(|q| (*q, 1.0)).collect(), false)),
+            Seg2::Rational { n, p, w } => {
+                let (p, w) = (p.get(..=usize::from(n))?, w.get(..=usize::from(n))?);
+                Some(Side::bezier(p.iter().copied().zip(w.iter().copied()).collect(), true))
+            }
         }
     }
 
@@ -125,8 +129,16 @@ pub fn sweep_smooth(plane: &Plane, region: &Region2, path: &[PathSeg], tolerance
         return Ok(None);
     }
     // each side's start and middle: an arc reaches further than its ends, and a cubic may on either side of its middle
-    let read = |s: &Seg2| if matches!(s, Seg2::Cubic { .. } | Seg2::Bezier { .. }) { 16 } else { 2 };
-    let points: Vec<Vec2> = outer.segs.iter().flat_map(|s| (0..read(s)).map(move |k| s.point_at(f64::from(k) / f64::from(read(s))))).collect();
+    let read = |s: &Seg2| -> Vec<Vec2> {
+        let steps = match *s {
+            // its control points, whose hull holds it: weights can crowd the curve between any steps
+            Seg2::Rational { n, p, .. } => return p.iter().take(usize::from(n)).copied().collect(),
+            Seg2::Cubic { .. } | Seg2::Bezier { .. } => 16,
+            Seg2::Line { .. } | Seg2::Arc { .. } | Seg2::Conic { .. } => 2,
+        };
+        (0..steps).map(|k| s.point_at(f64::from(k) / f64::from(steps))).collect()
+    };
+    let points: Vec<Vec2> = outer.segs.iter().flat_map(read).collect();
     let Some(along) = stations(path, plane.x, plane.y, &points, tolerance, ends) else { return Ok(None) };
     let record = record(&sides, &along.stretches, along.closed)?;
     Body::from_record(record).map(Some)
@@ -299,6 +311,17 @@ mod tests {
         let shaped = sweep_smooth(&start, &oval, &within, 1e-3, [end; 2]).unwrap().expect("a conic side");
         let (got, want) = (checked(&shaped, 5, "a conic side"), 6.0 * PI * (50.0 - 2.0 * 6.0 / 3.0));
         assert!((got - want).abs() < 1e-3 * want, "a conic side: {got} for {want}");
+        // the same quarter raised to degree 3, as a weighted spline's piece has it: the same solid
+        let k = std::f64::consts::SQRT_2; // twice the conic's weight
+        let mut p = [Vec2::new(0.0, 0.0); solidcore_record::MAX_BEZIER_CTRL];
+        let mut w = [1.0; solidcore_record::MAX_BEZIER_CTRL];
+        p[..4].copy_from_slice(&[a, Vec2::new(6.0, 4.0 * k / (1.0 + k)), Vec2::new(6.0 * k / (1.0 + k), 4.0), b]);
+        w[..4].copy_from_slice(&[1.0, (1.0 + k) / 3.0, (1.0 + k) / 3.0, 1.0]);
+        let raised = Seg2::Rational { n: 3, p, w };
+        let oval = Region2 { outer: Loop2 { segs: vec![Seg2::Line { a: o, b: a }, raised, Seg2::Line { a: b, b: o }] }, holes: Vec::new() };
+        let shaped = sweep_smooth(&start, &oval, &within, 1e-3, [end; 2]).unwrap().expect("a weighted side");
+        let raised = checked(&shaped, 5, "a weighted side");
+        assert!((raised - got).abs() < 1e-6 * want, "a weighted side: {raised} for {got}");
         // a corner, an arc tighter than the section, and a hole are for the exact sweep
         let aside = PathSeg::Line { a: v(50.0, 0.0, 0.0), b: v(50.0, 50.0, 0.0) };
         assert!(sweep_smooth(&start, &section(false), &[path[0], aside], 5e-3, SQUARE).unwrap().is_none());

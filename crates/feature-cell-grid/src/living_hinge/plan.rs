@@ -75,7 +75,7 @@ pub fn frame_loop(lp: &Loop2, angle: f64) -> Option<Vec<NearEdge>> {
         match *seg {
             Seg2::Line { a, b } => out.push(NearEdge::Line(at(a), at(b))),
             Seg2::Arc { center, radius, start, sweep } => out.push(NearEdge::Arc { center: at(center), radius, start: start - angle, sweep }),
-            Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
+            Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. } => {
                 let points = crate::flatten(seg, CHORD)?;
                 out.extend(points.iter().zip(points.iter().skip(1)).map(|(&p, &q)| NearEdge::Chord(at(p), at(q))));
             }

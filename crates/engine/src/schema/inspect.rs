@@ -2478,8 +2478,9 @@ pub struct ProfilePiece {
     /// Normalized parameter range `[t_start, t_end]` on the curve:
     /// lines, arcs and conics run in `[0.0, 1.0]` along the curve's stored direction; circles start
     /// at angle `0` (`center + [radius, 0]`) and run counter-clockwise to `1.0`; ellipses and
-    /// multi-span splines use `(segment + u) / segment_count`; free-form curves without exact spans
-    /// use arc-length fraction in `[0.0, 1.0]`. A piece crossing the seam of a closed curve continues
+    /// multi-span splines use `(segment + u) / segment_count` (a weighted span that ends where it
+    /// starts is two segments, or more where it crosses itself there); free-form curves without exact
+    /// spans use arc-length fraction in `[0.0, 1.0]`. A piece crossing the seam of a closed curve continues
     /// past `1.0`; `t_start > t_end` means the loop traverses the curve backwards.
     pub params: [f64; 2],
 }

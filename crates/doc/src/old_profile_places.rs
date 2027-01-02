@@ -39,7 +39,7 @@ fn arcs_meet(profile: &Profile) -> bool {
 /// Whether a build that saved format `version` may have given `profile` another area than this one does.
 fn area_differed(profile: &Profile, version: u32) -> bool {
     let region = &profile.region;
-    let free = |s: &Seg2| matches!(s, Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. });
+    let free = |s: &Seg2| matches!(s, Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. });
     version <= LAST_CUT_CURVES_ENDED_IN_CHORDS && std::iter::once(&region.outer).chain(&region.holes).any(|l| l.segs.iter().any(free))
         || version <= LAST_ARCS_MET_WHERE_CIRCLES_CROSS && arcs_meet(profile)
 }

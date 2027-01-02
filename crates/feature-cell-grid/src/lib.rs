@@ -493,6 +493,13 @@ fn check_seg(seg: &Seg2, max_abs: f64) -> Result<(), &'static str> {
             coordinates(&mut p.iter().flat_map(|q| [q.x, q.y]))?;
             controls(p.get(..=usize::from(n)).ok_or("Bezier degree")?)?;
         }
+        Seg2::Rational { n, ref p, ref w } => {
+            require((1..=MAX_BEZIER_DEGREE).contains(&usize::from(n)), "Bezier degree")?;
+            coordinates(&mut p.iter().flat_map(|q| [q.x, q.y]))?;
+            controls(p.get(..=usize::from(n)).ok_or("Bezier degree")?)?;
+            let weights = w.get(..=usize::from(n)).ok_or("Bezier degree")?;
+            require(weights.iter().all(|k| k.is_finite() && (MIN_POSITIVE..=MAX_WEIGHT).contains(k)), "rational weight")?;
+        }
     }
     require(seg.start().is_finite() && seg.end().is_finite(), "non-finite curve endpoint")
 }
@@ -525,6 +532,11 @@ fn flatten(seg: &Seg2, tol: f64) -> Option<Vec<Vec2>> {
                 _ => 0.0,
             });
             pieces(d2.fold(0.0, f64::max) * f64::from(n) * (f64::from(n) - 1.0))?
+        }
+        // the profile maths' chord count for a weighted piece (its second derivative's bound)
+        Seg2::Rational { n, ref p, ref w } => {
+            let k = cad_geom::rational_piece::chords(n, p, w, tol).ceil();
+            if k.is_finite() && k <= MAX_FLATTEN_PIECES as f64 { (k as usize).max(2) } else { return None }
         }
         Seg2::Line { a, b } => return Some(vec![a, b]),
         Seg2::Arc { .. } => 8,

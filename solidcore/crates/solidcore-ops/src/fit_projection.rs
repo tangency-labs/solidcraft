@@ -138,7 +138,10 @@ pub fn seg_ctrl_aabb_dist2(seg: &Seg2, q: Vec2) -> f64 {
         Seg2::Cubic { p0, p1, p2, p3 } => {
             kernel::points_aabb_dist2(&[vec2(p0), vec2(p1), vec2(p2), vec2(p3)], q)
         }
-        Seg2::Bezier { n, ref p } => {
+        // positive weights keep a rational piece inside its controls' hull too
+        Seg2::Bezier { n, ref p } | Seg2::Rational { n, ref p, .. }
+            if seg_weights_positive(seg) =>
+        {
             let mut pts = [solidcore::math::Vec2::ZERO; kernel::MAX_BSPLINE_COLS];
             let count = (usize::from(n) + 1).min(p.len()).min(pts.len());
             for (dst, src) in pts.iter_mut().zip(p.iter()).take(count) {
@@ -150,6 +153,14 @@ pub fn seg_ctrl_aabb_dist2(seg: &Seg2, q: Vec2) -> f64 {
         Seg2::Conic { a, apex, b, w } if w > 0.0 => {
             kernel::points_aabb_dist2(&[vec2(a), vec2(apex), vec2(b)], q)
         }
-        Seg2::Arc { .. } | Seg2::Conic { .. } => 0.0,
+        Seg2::Arc { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. } => 0.0,
+    }
+}
+
+/// Whether a piece's weights are all positive (a polynomial piece's are all one).
+fn seg_weights_positive(seg: &Seg2) -> bool {
+    match *seg {
+        Seg2::Rational { n, ref w, .. } => w.iter().take(usize::from(n) + 1).all(|k| *k > 0.0),
+        _ => true,
     }
 }

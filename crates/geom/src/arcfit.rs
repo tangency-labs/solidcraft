@@ -340,13 +340,14 @@ impl<T: Copy + Default> std::ops::DerefMut for Few<T> {
 }
 
 /// The homogeneous Bernstein controls of a free-form segment: a cubic's and a Bézier's with
-/// weight 1, a conic's with its apex weight. `None` for a line or an arc (never fitted).
+/// weight 1, a conic's with its apex weight, a rational piece's with its weights. `None` for a line or an arc (never fitted).
 fn homogeneous(s: &Seg2) -> Option<Few<H>> {
     let one = |p: Vec2| [p.x, p.y, 1.0];
     match *s {
         Seg2::Cubic { p0, p1, p2, p3 } => Some(Few::of([one(p0), one(p1), one(p2), one(p3)])),
         Seg2::Conic { a, apex, b, w } => Some(Few::of([one(a), [apex.x * w, apex.y * w, w], one(b)])),
         Seg2::Bezier { n, ref p } => Some(Few::of(p[..usize::from(n).clamp(1, MAX_BEZIER_DEGREE) + 1].iter().map(|q| one(*q)))),
+        Seg2::Rational { n, ref p, ref w } => Some(Few::of(cad_geom::rational_piece::homogeneous(n, p, w))),
         Seg2::Line { .. } | Seg2::Arc { .. } => None,
     }
 }

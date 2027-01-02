@@ -1143,6 +1143,25 @@ fn a_wall_along_its_chain_keeps_its_side_when_the_bend_turns() {
     }
 }
 
+/// A weighted spline keeps its side too. A quarter circle of radius 10 as one weighted piece (weights
+/// 1, √½, 1), run anticlockwise, has its centre to the left: 2 thick to the left is the ring from 8
+/// to 10, π/4 · (100 - 64) = 9π, and to the right the one from 10 to 12, π/4 · (144 - 100) = 11π. Run
+/// the other way the two change places.
+#[test]
+fn a_wall_along_a_weighted_spline_keeps_its_side() {
+    use cad_values::MAX_BEZIER_CTRL;
+    let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+    p[..3].copy_from_slice(&[Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)]);
+    w[..3].copy_from_slice(&[1.0, 0.5f64.sqrt(), 1.0]);
+    let quarter = Seg2::Rational { n: 2, p, w };
+    let wall =
+        |s: Seg2, left: f64, right: f64| -> f64 { crate::thin_wall_regions_along(&[vec![s]], left, right).unwrap().iter().map(|r| r.area()).sum() };
+    for (s, left, right) in [(quarter, 9.0 * PI, 11.0 * PI), (quarter.reversed(), 11.0 * PI, 9.0 * PI)] {
+        let (l, r) = (wall(s, 2.0, 0.0), wall(s, 0.0, 2.0));
+        assert!((l - left).abs() < 0.01 && (r - right).abs() < 0.01, "{l} left, {r} right");
+    }
+}
+
 /// The two sides of a one-sided spline wall are two walls: the piece on the curve itself counts as
 /// the side without thickness, not as whichever side rounding puts it on.
 #[test]

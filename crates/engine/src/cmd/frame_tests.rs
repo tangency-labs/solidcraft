@@ -17659,6 +17659,34 @@ fn frame_profile_file_hostile_params_never_panic() {
     assert_eq!(inspected["sketches"].as_array().map(Vec::len), Some(1));
 }
 
+/// A custom section with a weighted spline (#34064) is built from its exact piece: one wall for the
+/// curve, so 4 faces, and 100 times the area under it, 70.8034364 mm² by the trapezium rule taken to
+/// its limit. A weight of 0 is refused.
+#[test]
+fn a_custom_section_with_a_weighted_curve_is_exact() {
+    use cad_values::{Loop2, MAX_BEZIER_CTRL, Region2, Seg2, Vec2};
+    let v = Vec2::new;
+    let section = |inner: f64| {
+        let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [1.0; MAX_BEZIER_CTRL]);
+        p[..4].copy_from_slice(&[v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0), v(0.0, 0.0)]);
+        w[1..3].copy_from_slice(&[inner, inner]);
+        let segs = vec![Seg2::Line { a: v(0.0, 0.0), b: v(10.0, 0.0) }, Seg2::Rational { n: 3, p, w }];
+        let region = Region2 { outer: Loop2 { segs }, holes: Vec::new() };
+        json!({"sketch": "Path", "profile_custom": {"label": "Dome", "regions": [region]}})
+    };
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let refused = s.execute("frame.member", &section(0.0)).unwrap_err().to_string();
+    assert!(refused.contains("out-of-range"), "{refused}");
+    run(&mut s, "frame.member", section(2.0));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["bodies"][0]["faces"], 4, "{m}");
+    let got = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    assert!((got - 7080.34364).abs() < 1e-3, "{got}");
+}
+
 /// Each body's name, volume and face names (sorted), by name.
 fn faces_and_volumes(s: &Session) -> Vec<(String, f64, Vec<String>)> {
     let st = s.model.state();

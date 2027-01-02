@@ -433,3 +433,21 @@ fn a_cancelled_call_stops_before_its_next_cut() {
     let r = stop.within(|| super::section_curves(&mut s, &p));
     assert!(matches!(r, Err(crate::EngineError::Cancelled(_))), "{r:?}");
 }
+
+/// A weighted spline's piece is told with its weights. Weights 1, 2, 2, 1 on (0, 0), (10, 10),
+/// (20, 10), (30, 0): halfway it is at (15, 60/7).
+#[test]
+fn a_weighted_piece_is_told_with_its_weights() {
+    use cad_values::{MAX_BEZIER_CTRL, Seg2, Vec2};
+    let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+    p[..4].copy_from_slice(&[Vec2::ZERO, Vec2::new(10.0, 10.0), Vec2::new(20.0, 10.0), Vec2::new(30.0, 0.0)]);
+    w[..4].copy_from_slice(&[1.0, 2.0, 2.0, 1.0]);
+    let got = serde_json::to_value(super::segment(&Seg2::Rational { n: 3, p, w }, 0.01)).unwrap();
+    assert_eq!((&got["type"], &got["degree"]), (&json!("rational"), &json!(3)), "{got}");
+    assert_eq!(got["points"], json!([[0.0, 0.0], [10.0, 10.0], [20.0, 10.0], [30.0, 0.0]]));
+    assert_eq!(got["weights"], json!([1.0, 2.0, 2.0, 1.0]));
+    let line: Vec<[f64; 2]> = serde_json::from_value(got["polyline"].clone()).unwrap();
+    assert_eq!((line[0], line[line.len() - 1]), ([0.0, 0.0], [30.0, 0.0]));
+    let top = line.iter().map(|q| q[1]).fold(0.0, f64::max);
+    assert!((top - 60.0 / 7.0).abs() <= 0.01, "{top}");
+}

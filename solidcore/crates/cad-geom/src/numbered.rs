@@ -53,6 +53,21 @@ pub fn number_loops<'a>(loops: impl IntoIterator<Item = &'a Loop2>) -> Vec<Numbe
         .collect()
 }
 
+/// The corners of a rational piece's chords, or `None` for any other segment:
+/// [`crate::rational_piece::chord_points`] or [`crate::rational_piece::even_chord_points`].
+pub type Chords = fn(&Seg2) -> Option<Vec<Vec2>>;
+
+/// `lp` with each rational piece as its `chords` ([`NumberedLoop::in_chords`]).
+#[must_use]
+pub fn in_chords(lp: &Loop2, chords: Chords) -> Loop2 {
+    NumberedLoop {
+        lp: lp.clone(),
+        from: Vec::new(),
+    }
+    .in_chords(chords)
+    .lp
+}
+
 /// `regions` numbered in profile order ([`profile_loops`]), as given (not yet oriented).
 pub fn number_regions(regions: &[Region2]) -> Vec<NumberedRegion> {
     let mut loops = number_loops(profile_loops(regions)).into_iter();
@@ -103,6 +118,28 @@ impl NumberedLoop {
             },
             from: self.from.clone(),
         }
+    }
+
+    /// Each rational piece ([`Seg2::Rational`]) as the lines of its `chords`, each over what the
+    /// piece ran over; every other segment as it is.
+    #[must_use]
+    pub fn in_chords(&self, chords: Chords) -> NumberedLoop {
+        let mut out = NumberedLoop {
+            lp: Loop2 { segs: Vec::new() },
+            from: Vec::new(),
+        };
+        for (i, s) in self.lp.segs.iter().enumerate() {
+            let Some(points) = chords(s) else {
+                out.lp.segs.push(*s);
+                out.from.push(self.numbers(i).to_vec());
+                continue;
+            };
+            for (a, b) in points.iter().zip(points.iter().skip(1)) {
+                out.lp.segs.push(Seg2::Line { a: *a, b: *b });
+                out.from.push(self.numbers(i).to_vec());
+            }
+        }
+        out
     }
 
     /// The closed loop with its ends put together: at each joint whose two ends are more than
@@ -604,7 +641,6 @@ pub fn continues_smoothly(s: &Seg2, t: &Seg2) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cad_values::Vec2;
 
     /// #23836: arcs, a line and a cubic that miss each other by a hair are put end to end: the
     /// line or the cubic moves its end, and of two arcs the later is turned and scaled about its
@@ -718,6 +754,85 @@ mod tests {
         assert!(!continues_smoothly(&s, &from(end, v(1.0, 0.9))));
         assert!(!continues_smoothly(&s, &from(end, v(-1.0, -1.0))));
         assert!(!continues_smoothly(&s, &from(v(3.1, 0.0), v(1.0, 1.0))));
+    }
+
+    /// A loop of a line and a rational piece in chords: the line as it was, every chord numbered
+    /// as the piece, one after the other round the same corners.
+    #[test]
+    fn a_loop_in_chords_numbers_each_chord_as_its_piece() {
+        let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
+        let mut w = [0.0; cad_values::MAX_BEZIER_CTRL];
+        let corners = [(10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)];
+        for (i, (x, y)) in corners.into_iter().enumerate() {
+            p[i] = Vec2::new(x, y);
+            w[i] = [1.0, 2.0, 2.0, 1.0][i];
+        }
+        let line = Seg2::Line {
+            a: Vec2::ZERO,
+            b: Vec2::new(10.0, 0.0),
+        };
+        let lp = NumberedLoop {
+            lp: Loop2 {
+                segs: vec![line, Seg2::Rational { n: 3, p, w }],
+            },
+            from: vec![vec![4], vec![5]],
+        };
+        let out = lp.in_chords(crate::rational_piece::even_chord_points);
+        let segs = &out.lp.segs;
+        assert_eq!((segs.len(), segs[0]), (25, line));
+        assert_eq!(out.numbers(0), &[4]);
+        assert!((1..25).all(|i| out.numbers(i) == [5]));
+        assert!(segs.iter().all(|s| matches!(s, Seg2::Line { .. })));
+        assert!(segs.windows(2).all(|e| e[0].end() == e[1].start()));
+        assert_eq!(segs[24].end(), Vec2::ZERO);
+    }
+
+    /// #23836 with #34064: where a rational piece starts a hair from the line before it, its first
+    /// control point goes to the line's end, its weights and the other points as they were. Its
+    /// chords taken after that start and end on the line, and none of their corners moves further
+    /// than the gap. In chords first, the chord at the gap would close it alone.
+    #[test]
+    fn a_rational_piece_is_put_end_to_end_before_it_is_taken_in_chords() {
+        let e = 9e-5;
+        let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
+        let mut w = [0.0; cad_values::MAX_BEZIER_CTRL];
+        for (i, (x, y)) in [(10.0, e), (10.0, 10.0), (0.0, 10.0), (0.0, e)]
+            .into_iter()
+            .enumerate()
+        {
+            p[i] = Vec2::new(x, y);
+            w[i] = [1.0, 2.0, 2.0, 1.0][i];
+        }
+        let line = Seg2::Line {
+            a: Vec2::ZERO,
+            b: Vec2::new(10.0, 0.0),
+        };
+        let drawn = number_loops([&Loop2 {
+            segs: vec![line, Seg2::Rational { n: 3, p, w }],
+        }])
+        .remove(0);
+        let even = crate::rational_piece::even_chord_points;
+        let met = drawn.end_to_end(1e-6, 1e-3);
+        let segs = &met.lp.segs;
+        for i in 0..2 {
+            assert_eq!(segs[i].end(), segs[1 - i].start());
+        }
+        let Seg2::Rational { n: 3, p: q, w: v } = segs[1] else {
+            panic!("{:?}", segs[1]);
+        };
+        assert_eq!((q[1], q[2], v), (p[1], p[2], w));
+        assert_eq!(met.from, drawn.from);
+
+        let (chords, apart) = (met.in_chords(even), drawn.in_chords(even));
+        let (chords, apart) = (&chords.lp.segs, &apart.lp.segs);
+        assert_eq!((chords.len(), apart.len()), (25, 25));
+        let next = chords.iter().cycle().skip(1);
+        for (i, ((c, next), apart)) in chords.iter().zip(next).zip(apart).enumerate() {
+            assert_eq!(c.end(), next.start(), "{i}");
+            assert!(c.end().dist(apart.end()) <= e * (1.0 + 1e-9), "{i}");
+        }
+        // The corner next to the end goes most of the way with it.
+        assert!(chords[1].end().dist(apart[1].end()) > 0.5 * e);
     }
 
     #[test]

@@ -750,6 +750,7 @@ impl Sketch {
                         spline_handle_of: cu.spline_handle_of,
                         spline_control_polygon_of: cu.spline_control_polygon_of,
                         cut_from: None,
+                        chords: cu.chords,
                     },
                 ));
             }
@@ -882,6 +883,7 @@ impl Sketch {
                         spline_handle_of: cu.spline_handle_of,
                         spline_control_polygon_of: cu.spline_control_polygon_of,
                         cut_from: None,
+                        chords: cu.chords,
                     },
                 ));
             }
@@ -2129,6 +2131,7 @@ fn copy_through(
             spline_handle_of: cu.spline_handle_of,
             spline_control_polygon_of: cu.spline_control_polygon_of,
             cut_from: None,
+            chords: cu.chords,
         });
     }
     let mut made = Vec::with_capacity(clones.len());

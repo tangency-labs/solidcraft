@@ -129,6 +129,7 @@ fn turned_seg(seg: &Seg2, s: f64, c: f64) -> Seg2 {
         Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: t(p0), p1: t(p1), p2: t(p2), p3: t(p3) },
         Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: t(a), apex: t(apex), b: t(b), w },
         Seg2::Bezier { n, p } => Seg2::Bezier { n, p: p.map(t) },
+        Seg2::Rational { n, p, w } => Seg2::Rational { n, p: p.map(t), w },
     }
 }
 
@@ -137,7 +138,7 @@ fn seg_start(s: &Seg2) -> Option<Vec2> {
     match *s {
         Seg2::Cubic { p0, .. } => Some(p0),
         Seg2::Conic { a, .. } => Some(a),
-        Seg2::Bezier { p, .. } => p.first().copied(),
+        Seg2::Bezier { p, .. } | Seg2::Rational { p, .. } => p.first().copied(),
         Seg2::Line { .. } | Seg2::Arc { .. } => None,
     }
 }

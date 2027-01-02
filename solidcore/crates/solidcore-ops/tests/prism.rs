@@ -69,7 +69,7 @@ fn start(s: &Seg2) -> Vec2 {
             center.y + radius * det::sin(start),
         ),
         Seg2::Cubic { p0, .. } => p0,
-        Seg2::Bezier { p, .. } => p[0],
+        Seg2::Bezier { p, .. } | Seg2::Rational { p, .. } => p[0],
     }
 }
 
@@ -86,7 +86,7 @@ fn end(s: &Seg2) -> Vec2 {
             center.y + radius * det::sin(start + sweep),
         ),
         Seg2::Cubic { p3, .. } => p3,
-        Seg2::Bezier { n, p } => p[usize::from(n)],
+        Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => p[usize::from(n)],
     }
 }
 
@@ -5059,6 +5059,79 @@ fn a_step_shorter_than_the_tolerance_does_not_open_an_outline() {
                 assert!(
                     (made - exact).abs() < 3.0 * d,
                     "{op:?} step {d}, curved {curved}: {made} vs {exact}"
+                );
+            }
+        }
+    }
+}
+
+/// The same beside weighted curves (SolidCraft #34064): the sides below and above the step are
+/// the cubic over (0, 0), (1/3, 1/3), (1/3, 2/3), (0, 1) with weights 1, 2, 2, 1, or a line. Either
+/// curve takes `S = 8/21 + (2/7) J` more than a line, `J = (2/√21) ln((5 − √21)/2)`:
+/// the area between that cubic and its chord, that of the 30 mm one (900 of it) worked out in
+/// `rational_area`'s tests. So the outline takes 6 mm² and `S` for each curve, to within 3 `d`.
+#[test]
+fn a_step_beside_a_weighted_curve_does_not_open_an_outline() {
+    let panel = rectangle(v(0.0, 0.0), v(100.0, 4.7));
+    let r = 21f64.sqrt();
+    let bulge = 8.0 / 21.0 + 2.0 / 7.0 * (2.0 / r * det::ln((5.0 - r) / 2.0));
+    let curve = |a: Vec2| {
+        let (mut p, mut w) = ([Vec2::ZERO; 10], [0.0; 10]);
+        let given = [
+            (0.0, 0.0, 1.0),
+            (1.0, 1.0, 2.0),
+            (1.0, 2.0, 2.0),
+            (0.0, 3.0, 1.0),
+        ];
+        for ((q, k), (x, y, weight)) in p.iter_mut().zip(w.iter_mut()).zip(given) {
+            (*q, *k) = (v(a.x + x / 3.0, a.y + y / 3.0), weight);
+        }
+        // its end exactly where the next segment starts
+        p[3] = v(a.x, a.y + 1.0);
+        Seg2::Rational { n: 3, p, w }
+    };
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let side = |a: Vec2, curved: bool| {
+        if curved {
+            curve(a)
+        } else {
+            line(a, v(a.x, a.y + 1.0))
+        }
+    };
+    for d in [2e-7, 3e-6, 9e-6] {
+        for (below, above) in [(true, true), (true, false), (false, true)] {
+            let hole = Region2 {
+                outer: Loop2 {
+                    segs: vec![
+                        line(v(50.0, 1.0), v(53.0, 1.0)),
+                        side(v(53.0, 1.0), below),
+                        line(v(53.0, 2.0), v(53.0 + d, 2.0)),
+                        side(v(53.0 + d, 2.0), above),
+                        line(v(53.0 + d, 3.0), v(50.0, 3.0)),
+                        line(v(50.0, 3.0), v(50.0, 1.0)),
+                    ],
+                },
+                holes: vec![],
+            };
+            let taken = 6.0 + bulge * f64::from(u8::from(below) + u8::from(above));
+            for (op, exact) in [
+                (BooleanOp::Subtract, 470.0 - taken),
+                (BooleanOp::Intersect, taken),
+                (BooleanOp::Union, 470.0),
+            ] {
+                let made = planar_regions_boolean(
+                    std::slice::from_ref(&panel),
+                    std::slice::from_ref(&hole),
+                    op,
+                    1e-7,
+                )
+                .unwrap_or_else(|e| panic!("{op:?} step {d}, {below} {above}: {e:?}"))
+                .iter()
+                .map(area)
+                .sum::<f64>();
+                assert!(
+                    (made - exact).abs() < 3.0 * d,
+                    "{op:?} step {d}, {below} {above}: {made} vs {exact}"
                 );
             }
         }

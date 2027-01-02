@@ -377,6 +377,7 @@ fn detach_linked(sk: &mut Sketch, ci: usize, cmd: &str) -> Result<usize> {
         spline_handle_of: None,
         spline_control_polygon_of: None,
         cut_from: Some(src.id.clone()),
+        chords: false,
     });
     let copy = sk.curves.len() - 1;
     for (p, q) in joins {
@@ -548,6 +549,7 @@ fn split_at(sk: &mut Sketch, ci: usize, ts: &[f64], cmd: &str) -> Result<(Vec<us
             spline_handle_of: None,
             spline_control_polygon_of: None,
             cut_from: cut_from.clone(),
+            chords: false,
         });
         pieces.push(sk.curves.len() - 1);
         Ok(())
@@ -7807,6 +7809,7 @@ fn copy_onto(
             spline_handle_of: cu.spline_handle_of,
             spline_control_polygon_of: cu.spline_control_polygon_of,
             cut_from: None,
+            chords: cu.chords,
         };
         curve_map.insert(cu.id, clone.id.clone());
         clones.push(clone);

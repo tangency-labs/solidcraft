@@ -966,6 +966,12 @@ pub fn remap_loops(loops: &[Loop2], from: &Plane, to: &Plane) -> Vec<Loop2> {
                         }
                         Seg2::Bezier { n, p }
                     }
+                    Seg2::Rational { n, mut p, w } => {
+                        for q in p.iter_mut().take(usize::from(n) + 1) {
+                            *q = map(*q);
+                        }
+                        Seg2::Rational { n, p, w }
+                    }
                 })
                 .collect(),
         })
@@ -1265,6 +1271,20 @@ mod remap_tests {
                 start: 0.3 - FRAC_PI_2,
                 sweep: 1.0
             }
+        );
+        // a weighted piece: its points move and its weights stay, and the slots past its degree are as they were
+        let mut p = [v(0.0, 0.0); cad_values::MAX_BEZIER_CTRL];
+        p[..4].copy_from_slice(&[v(1.0, 0.0), v(2.0, 0.0), v(0.0, 3.0), v(1.0, 1.0)]);
+        let mut w = [0.0; cad_values::MAX_BEZIER_CTRL];
+        w[..4].copy_from_slice(&[1.0, 2.0, 5.0, 1.0]);
+        let mut moved = p;
+        moved[..4].copy_from_slice(&[v(0.0, -1.0), v(0.0, -2.0), v(3.0, 0.0), v(1.0, -1.0)]);
+        let weighted = [Loop2 {
+            segs: vec![Seg2::Rational { n: 3, p, w }],
+        }];
+        assert_eq!(
+            remap_loops(&weighted, &from, &to)[0].segs[0],
+            Seg2::Rational { n: 3, p: moved, w }
         );
         assert!(remap_loops(&[], &from, &to).is_empty());
         let flat = Plane {

@@ -39,6 +39,13 @@ pub fn sketch_record_curve(plane: &Plane, s: &solidcore_record::Seg2) -> Option<
                 [0.0, 1.0],
             )
         }
+        Seg2::Rational { n, p, w: weights } => {
+            let k = usize::from(n);
+            let homogeneous: Vec<[f64; 4]> =
+                p.iter().zip(&weights).take(k + 1).map(|(q, wt)| cad_geom::sketch::plane_to_world_weighted(plane, *q, *wt)).collect();
+            let knots = std::iter::repeat_n(0.0, k + 1).chain(std::iter::repeat_n(1.0, k + 1)).collect();
+            (brep::Curve::RationalSpline { knots, homogeneous }, [0.0, 1.0])
+        }
     };
     let finite = |q: &[f64]| q.iter().all(|x| x.is_finite());
     let ok = match &out.0 {

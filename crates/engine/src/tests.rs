@@ -8215,6 +8215,7 @@ mod variable_round_on_a_closed_rim;
 mod variable_round_one_face_saved;
 mod varying_round_curved_side_saved;
 mod weaving_blend_saved;
+mod weighted_profile_chords_saved;
 mod window_round_saved;
 mod xz_plane;
 

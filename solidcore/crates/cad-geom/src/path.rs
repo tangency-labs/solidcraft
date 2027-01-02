@@ -12,9 +12,9 @@ use cad_values::{MAX_BEZIER_CTRL, Plane, Seg2, Vec2, Vec3};
 use crate::bezier::{HPoint, SpaceBezier};
 use crate::profile::Seg2Geom as _;
 use crate::sketch::{
-    cross3, len3, plane_dir_to_world, plane_new, plane_normal, plane_to_world, seg_end,
-    seg_end_tangent, seg_point_at, seg_polyline, seg_polyline_steps, seg_reversed, seg_start,
-    seg_start_tangent, unit3,
+    cross3, len3, plane_dir_to_world, plane_new, plane_normal, plane_to_world, rational_steps,
+    seg_end, seg_end_tangent, seg_point_at, seg_polyline, seg_polyline_steps, seg_reversed,
+    seg_start, seg_start_tangent, unit3,
 };
 use crate::vec_geom::Vec2Geom as _;
 
@@ -337,6 +337,15 @@ impl PathSpan {
                 b,
                 w: weight,
             } => SpaceBezier::new(&[w(a, 1.0), w(apex, weight), w(b, 1.0)]),
+            Seg2::Rational { n, p, w: weights } => {
+                let ctrl: Vec<HPoint> = p
+                    .get(..=usize::from(n))?
+                    .iter()
+                    .zip(weights.get(..=usize::from(n))?)
+                    .map(|(q, k)| w(*q, *k))
+                    .collect();
+                SpaceBezier::new(&ctrl)
+            }
             Seg2::Line { .. } | Seg2::Arc { .. } => None,
         }
     }
@@ -408,8 +417,9 @@ impl PathSpan {
     }
 
     /// The segment's length: a line's and an arc's in closed form, a free-form span's by its
-    /// arc-length integral ([`SpaceBezier::length`]). `None` for a segment that does not
-    /// evaluate.
+    /// arc-length integral ([`SpaceBezier::length`]; a sketch's rational piece's by its own,
+    /// [`crate::profile::Seg2Geom::length`], as its weights may crowd it in its parameter,
+    /// #34064). `None` for a segment that does not evaluate.
     #[must_use]
     pub fn length(&self) -> Option<f64> {
         let l = match *self {
@@ -423,6 +433,10 @@ impl PathSpan {
             } => {
                 return PathSpan::of_sketch(&plane, &seg).length();
             }
+            PathSpan::Curve {
+                seg: seg @ Seg2::Rational { .. },
+                ..
+            } => seg.length(),
             PathSpan::Curve { .. } | PathSpan::Bezier(_) => self.space_bezier()?.length()?,
         };
         l.is_finite().then_some(l)
@@ -431,8 +445,8 @@ impl PathSpan {
     /// The point a fraction `f` (0…1) of the way along the segment by arc length, and the unit
     /// direction of travel there: a line's and an arc's in closed form (an arc's length grows
     /// with its angle), a free-form span's at the parameter where its arc-length integral reaches
-    /// that fraction ([`SpaceBezier::along`]). `None` for a segment that does not evaluate or has
-    /// no direction.
+    /// that fraction ([`SpaceBezier::along`], [`crate::rational_piece::along`]). `None` for a
+    /// segment that does not evaluate or has no direction.
     #[must_use]
     pub fn along(&self, f: f64) -> Option<(Vec3, Vec3)> {
         let f = f.clamp(0.0, 1.0);
@@ -452,6 +466,16 @@ impl PathSpan {
                 plane,
                 seg: seg @ (Seg2::Line { .. } | Seg2::Arc { .. }),
             } => PathSpan::of_sketch(&plane, &seg).along(f),
+            PathSpan::Curve {
+                plane,
+                seg: seg @ Seg2::Rational { .. },
+            } => {
+                let (at, way) = crate::rational_piece::along(&seg, f)?;
+                Some((
+                    plane_to_world(&plane, at),
+                    unit3(plane_dir_to_world(&plane, way))?,
+                ))
+            }
             PathSpan::Curve { .. } | PathSpan::Bezier(_) => self.space_bezier()?.along(f),
         }
     }
@@ -822,7 +846,10 @@ impl PathSpan {
                 axis: plane_normal(plane) * sweep.signum(),
                 angle: sweep.abs(),
             },
-            Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => PathSpan::Curve {
+            Seg2::Cubic { .. }
+            | Seg2::Conic { .. }
+            | Seg2::Bezier { .. }
+            | Seg2::Rational { .. } => PathSpan::Curve {
                 plane: *plane,
                 seg: *s,
             },
@@ -1034,6 +1061,20 @@ impl PathSpan {
     /// same points as [`PathSpan::points_after_start`].
     #[must_use]
     pub fn points_after_start_at_planes(&self, tol: f64, planes: &[(Vec3, Vec3)]) -> Vec<Vec3> {
+        if let PathSpan::Curve { plane, seg } = *self
+            && let Some(parts) = rational_steps(&seg, tol)
+        {
+            // Its polyline takes equal steps in each part, not over the whole. The crossings are
+            // found part by part too: weights far apart crowd the whole's into slivers of its
+            // parameter (#34064).
+            return parts
+                .into_iter()
+                .flat_map(|(seg, steps, _)| {
+                    let part = PathSpan::Curve { plane, seg };
+                    part.samples_with(steps, &part.crossings(planes), planes)
+                })
+                .collect();
+        }
         let straight = matches!(
             *self,
             PathSpan::Line { .. }
@@ -1083,11 +1124,7 @@ impl PathSpan {
         tol: f64,
         planes: &[(Vec3, Vec3)],
     ) -> Vec<Vec3> {
-        let mut crossings = Vec::new();
-        for &(origin, normal) in planes {
-            crossings.extend(self.plane_crossings(origin, normal));
-        }
-        dedup_params(&mut crossings, 1e-9);
+        let crossings = self.crossings(planes);
         if crossings.is_empty() {
             return if steps == 0 {
                 self.points_after_start(tol)
@@ -1097,6 +1134,22 @@ impl PathSpan {
                     .collect()
             };
         }
+        self.samples_with(steps, &crossings, planes)
+    }
+
+    /// The interior parameters at which the span crosses any of `planes`, in order.
+    fn crossings(&self, planes: &[(Vec3, Vec3)]) -> Vec<f64> {
+        let mut crossings = Vec::new();
+        for &(origin, normal) in planes {
+            crossings.extend(self.plane_crossings(origin, normal));
+        }
+        dedup_params(&mut crossings, 1e-9);
+        crossings
+    }
+
+    /// The points at `steps` equal steps of the parameter, without the start, and at the
+    /// `crossings` of `planes` between them, the last one the span's end.
+    fn samples_with(&self, steps: usize, crossings: &[f64], planes: &[(Vec3, Vec3)]) -> Vec<Vec3> {
         let steps = steps.max(1);
         let unit_planes: Vec<(Vec3, Vec3)> = planes
             .iter()
@@ -1121,7 +1174,7 @@ impl PathSpan {
             let mut has_near = false;
             let mut uniform_better = true;
             let mut dt_cache: Option<f64> = None;
-            for &c in &crossings {
+            for &c in crossings {
                 if (t - c).abs() <= 1e-6 {
                     has_near = true;
                     let dt = *dt_cache.get_or_insert_with(|| min_plane_dist(t));
@@ -1489,7 +1542,11 @@ pub fn folding_bend(path: &[PathSpan], plane: &Plane, segs: &[Seg2]) -> Option<F
     let curve = |s: &PathSpan| match s.flat().unwrap_or(*s) {
         PathSpan::Curve {
             plane,
-            seg: seg @ (Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. }),
+            seg:
+                seg @ (Seg2::Cubic { .. }
+                | Seg2::Conic { .. }
+                | Seg2::Bezier { .. }
+                | Seg2::Rational { .. }),
         } => Some((plane, seg)),
         PathSpan::Curve { .. }
         | PathSpan::Line { .. }
@@ -1628,7 +1685,8 @@ fn section_reach(plane: &Plane, segs: &[Seg2], start: Vec3, d: Vec3) -> f64 {
                 Some(_) | None => ends,
             }
         }
-        Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => (0..=64)
+        Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. } => (0
+            ..=64)
             .map(|i| along(seg.point_at(f64::from(i) / 64.0)))
             .fold(most, f64::max),
     })
@@ -2232,6 +2290,170 @@ mod tests {
         let square = rect(Vec3::new(0.0, 1.0, 0.0));
         assert!((square.reach - 4.0).abs() < 1e-9, "{square:?}");
         assert!((square.allowed - radius).abs() < 1e-9, "{square:?}");
+    }
+
+    /// #34064: the conic (0, 0), (5, 0), (5, 5) of weight 2 raised to a rational quartic is the
+    /// same curve at the same parameter, so a section folds at the same place with the same reach
+    /// and limit along either, and the same curve closing the section reaches as far either way.
+    #[test]
+    fn a_rational_piece_folds_a_section_as_the_conic_it_was_raised_from() {
+        let v = Vec2::new;
+        let (a, apex, b) = (v(0.0, 0.0), v(5.0, 0.0), v(5.0, 5.0));
+        let conic = Seg2::Conic { a, apex, b, w: 2.0 };
+        let (p, w) = crate::rational_piece::raised(&[a, apex, b], &[1.0, 2.0, 1.0], 4).unwrap();
+        let h: Vec<_> = p
+            .iter()
+            .zip(&w)
+            .map(|(q, k)| [q.x * k, q.y * k, *k])
+            .collect();
+        let quartic = crate::rational_piece::from_homogeneous(&h).unwrap();
+        assert!(
+            matches!(quartic, Seg2::Rational { n: 4, .. }),
+            "{quartic:?}"
+        );
+        let section = Plane {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            x: Vec3::new(0.0, 1.0, 0.0),
+            y: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let bend = |path: Seg2, side: Seg2| {
+            let path = [PathSpan::Curve {
+                plane: Plane::XY,
+                seg: path,
+            }];
+            let close = Seg2::Line { a: b, b: a };
+            folding_bend(&path, &section, &[side, close]).unwrap()
+        };
+        let want = bend(conic, conic);
+        assert!(
+            want.radius < 5.0 && (want.reach - 5.0).abs() < 1e-9,
+            "{want:?}"
+        );
+        for got in [
+            bend(quartic, conic),
+            bend(conic, quartic),
+            bend(quartic, quartic),
+        ] {
+            assert!(len3(got.at - want.at) < 1e-9, "{got:?} for {want:?}");
+            assert!(
+                (got.radius - want.radius).abs() < 1e-9,
+                "{got:?} for {want:?}"
+            );
+            assert!(
+                (got.reach - want.reach).abs() < 1e-9,
+                "{got:?} for {want:?}"
+            );
+            assert!(
+                (got.allowed - want.allowed).abs() < 1e-9,
+                "{got:?} for {want:?}"
+            );
+        }
+    }
+
+    /// #34064: weights 1, 0.002, 4e-6, 8e-9 crowd the cubic of controls (0, 0), (10, 0), (20, 0),
+    /// (30, 30) into the end of its parameter and leave its curve as it is without them
+    /// (`profile`'s `crowded`). A path along it on a tilted plane has the plain cubic's length
+    /// (16 pieces of the parameter gave 38.26, less than the 42.43 between its ends) and the same
+    /// point and direction a share of the way along.
+    #[test]
+    fn a_crowded_rational_path_is_as_long_as_its_curve() {
+        let plane = plane_new(
+            Vec3::new(3.0, -4.0, 5.0),
+            Vec3::new(1.0, 2.0, 2.0),
+            Vec3::new(-2.0, 1.0, 0.5),
+        )
+        .unwrap();
+        let seg = crate::profile::tests::crowded();
+        let q = Vec2::new;
+        let plain = Seg2::Cubic {
+            p0: q(0.0, 0.0),
+            p1: q(10.0, 0.0),
+            p2: q(20.0, 0.0),
+            p3: q(30.0, 30.0),
+        };
+        let (path, plain) = (
+            PathSpan::Curve { plane, seg },
+            PathSpan::Curve { plane, seg: plain },
+        );
+        let (got, want) = (path.length().unwrap(), plain.length().unwrap());
+        assert!((got - want).abs() < 1e-8, "{got} {want}");
+        for f in [0.0, 0.3, 0.5, 0.9, 1.0] {
+            let ((p, d), (a, b)) = (path.along(f).unwrap(), plain.along(f).unwrap());
+            assert!(len3(p - a) < 1e-7 && len3(d - b) < 1e-7, "{f}: {p:?} {a:?}");
+        }
+    }
+
+    /// #34064: a quarter circle as a rational cubic, from (0, 0) up over and down to (r √2, 0),
+    /// with its weights even and 1e9 apart either way (the same curve, crowded to one end of its
+    /// parameter). Its polyline is not in equal steps of the whole, and past 64 chords (radius
+    /// 100) it comes in parts. The planes it crosses add the circle's own points, where Pythagoras
+    /// puts them, and leave every other point as it was: 0.01 mm at most from the circle to a
+    /// chord, which equal steps of the crowded piece miss by ten times.
+    #[test]
+    fn a_weighted_rail_meets_a_plane_where_its_circle_does() {
+        for (radius, ratio) in [
+            (10.0, 1.0),
+            (10.0, 1e-3),
+            (10.0, 1e3),
+            (100.0, 1.0),
+            (100.0, 1e-3),
+        ] {
+            let half = radius * std::f64::consts::FRAC_1_SQRT_2;
+            let conic = [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(half, half),
+                Vec2::new(2.0 * half, 0.0),
+            ];
+            let weights = [1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0];
+            let (p, w) = crate::rational_piece::raised(&conic, &weights, 3).unwrap();
+            let mut factor = 1.0;
+            let mut h = Vec::new();
+            for (q, k) in p.iter().zip(&w) {
+                let k = k * factor;
+                h.push([q.x * k, q.y * k, k]);
+                factor *= ratio;
+            }
+            let seg = crate::rational_piece::from_homogeneous(&h).unwrap();
+            assert!(matches!(seg, Seg2::Rational { n: 3, .. }), "{seg:?}");
+            let rail = PathSpan::Curve {
+                plane: Plane::XY,
+                seg,
+            };
+            let what = format!("radius {radius}, ratio {ratio}");
+            let plain = rail.points_after_start(1e-2);
+            // (planes it misses, and none)
+            let beyond = (Vec3::new(2.0 * radius, 0.0, 0.0), Vec3::X);
+            for planes in [&[][..], &[beyond][..]] {
+                let same = rail.points_after_start_at_planes(1e-2, planes);
+                assert_eq!(same, plain, "{what}");
+            }
+            let mut got = rail.points_after_start_at_planes(
+                1e-2,
+                &[
+                    (Vec3::new(0.6 * radius, 0.0, 0.0), Vec3::X),
+                    beyond,
+                    (Vec3::new(0.1 * radius, 0.0, 0.0), Vec3::X),
+                ],
+            );
+            let center = Vec3::new(half, -half, 0.0);
+            for pair in got.windows(2) {
+                let middle = (pair[0] + pair[1]) * 0.5;
+                let off = radius - len3(middle - center);
+                assert!(off < 1e-2, "{what}: {off} at {middle:?}");
+            }
+            for x in [0.1 * radius, 0.6 * radius] {
+                let y = (radius * radius - (x - half) * (x - half)).sqrt() - half;
+                let want = Vec3::new(x, y, 0.0);
+                let at = got.iter().position(|q| len3(*q - want) < 1e-10);
+                let at = at.unwrap_or_else(|| panic!("{what}: no point at {want:?}: {got:?}"));
+                assert!(
+                    at == 0 || got[at - 1].x < x,
+                    "{what}: out of order at {want:?}"
+                );
+                got.remove(at);
+            }
+            assert_eq!(got, plain, "{what}");
+        }
     }
 
     /// #29057: a circle and a line on XY run square to Z; a line that rises does not; nothing

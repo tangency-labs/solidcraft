@@ -25,7 +25,8 @@ use crate::model::{Curve, CurveKind, Sketch};
 use crate::shape::{Shape, intersections, intersections_within};
 use crate::union_find::{find, union};
 
-const MERGE_TOL: f64 = 1e-6;
+/// Curve ends within this of each other are one corner.
+pub(crate) const MERGE_TOL: f64 = 1e-6;
 /// How near a curve an end must lie for the search to cut the curve there, and how near each
 /// other the corners of its graph are one.
 pub(crate) const NODE_TOL: f64 = MERGE_TOL * 10.0;
@@ -81,6 +82,7 @@ pub struct ProfilePiece {
     /// Lines, arcs and conics run in `[0.0, 1.0]` along the curve's stored direction.
     /// Circles start at angle `0` (`center + [radius, 0]`) and run counter-clockwise to `1.0`.
     /// Ellipses and multi-span splines use `(segment + u) / segment_count`.
+    /// A weighted span that ends where it starts is two segments, or more where it crosses itself there.
     /// Free-form curves without exact spans use arc-length fraction in `[0.0, 1.0]`.
     /// A piece crossing the seam of a closed curve continues past `1.0`; `t_start > t_end` means
     /// the loop traverses the curve backwards.
@@ -109,6 +111,19 @@ struct LoopSegSource {
 }
 
 impl LoopSegSource {
+    /// The source of the part of the segment between two of the segment's own parameters.
+    fn between(&self, from: f64, to: f64) -> LoopSegSource {
+        let at = |t0: f64, t1: f64| (t0 + (t1 - t0) * from, t0 + (t1 - t0) * to);
+        let span = self.span.map(|span| match span {
+            LoopParamSpan::Range([t0, t1]) => LoopParamSpan::Range(at(t0, t1).into()),
+            LoopParamSpan::Exact { seg_index, seg_count, u0, u1 } => {
+                let (u0, u1) = at(u0, u1);
+                LoopParamSpan::Exact { seg_index, seg_count, u0, u1 }
+            }
+        });
+        LoopSegSource { span, ..self.clone() }
+    }
+
     fn reversed(&self) -> LoopSegSource {
         LoopSegSource {
             curve: self.curve,
@@ -750,6 +765,8 @@ struct Walk {
     alts: Vec<Vec<String>>,
     ptags: Vec<Option<(Piece, bool)>>,
     coverage_tags: Vec<Option<(Piece, bool)>>,
+    /// Whether a lobe of no area was left out before the piece ([`without_lobes_of_no_area`]).
+    lobes: Vec<bool>,
 }
 
 /// The segment (curve and place in it) the loop `w` runs along all the way, past one of its own
@@ -769,18 +786,35 @@ type Places = std::collections::HashMap<(usize, usize), Vec<f64>>;
 
 /// The parameter of the point of `seg` nearest `p`, which lies on the chord sampled between the
 /// parameters `lo` and `hi`: a segment that crosses itself, or ends where it starts, passes `p`
-/// twice, and the nearest point can be the other one (#41751).
+/// twice, and the nearest point can be the other one (#41751). Weights can crowd much of a curve
+/// into little of its parameter, so a weighted piece is asked for the place within the stretch
+/// itself, by a measure of the stretch's own.
 fn place_on(seg: &Seg2, p: Vec2, (lo, hi): (f64, f64)) -> f64 {
+    if matches!(seg, Seg2::Rational { .. }) {
+        return seg.closest_param_between(p, lo, hi);
+    }
     let t = seg.closest_param(p);
     if (lo - 1e-6..=hi + 1e-6).contains(&t) { t } else { lo + (hi - lo) * seg.part(lo, hi).closest_param(p) }
 }
 
+/// The exact segment a piece of the graph was sampled from and the parameters to look for the
+/// piece's points between: for a weighted segment those of the piece's own chord ([`Places`]). For
+/// any other the whole segment, as before there were weighted ones: which crossings count
+/// ([`chord_crossing_from_sampling`]), and so which regions saved designs have, hangs on it.
+fn piece_on<'a>(exact: &'a std::collections::HashMap<usize, Vec<Seg2>>, places: &Places, (ci, k, j, _): Piece) -> Option<(&'a Seg2, (f64, f64))> {
+    let seg = exact.get(&ci)?.get(k)?;
+    let at = places.get(&(ci, k)).filter(|_| matches!(seg, Seg2::Rational { .. }));
+    let stretch = at.and_then(|at| Some((*at.get(j)?, *at.get(j + 1)?))).unwrap_or((0.0, 1.0));
+    Some((seg, stretch))
+}
+
 /// Put exact free-form segments back. A loop that runs over all the pieces of one, in order,
-/// gets the whole segment; one that runs over part of it (cut by a crossing) gets the exact
-/// sub-segment, its ends moved to the true crossing with the neighbouring segment. Where that
-/// crossing cannot be found the loop keeps the polyline pieces. Where a segment crosses itself,
+/// gets the whole segment; one that runs over part of it (cut by a crossing, also with itself) gets
+/// the exact sub-segment, its ends moved to the true crossing with the neighbouring segment. Where
+/// that crossing cannot be found the loop keeps the polyline pieces. Where a segment crosses itself,
 /// or ends where it starts, a loop can go from one part of it straight on to another: `exact` has
-/// the segments with their [`Places`], which tell where one part ends and the next begins.
+/// the segments with their [`Places`], which tell where one part ends and the next begins. Past a
+/// lobe of no area that was left out ([`without_lobes_of_no_area`]) the segment goes on.
 ///
 /// Given `corners`, so do all the loops that meet there ([`Turns::ByPieces`]): a piece two regions
 /// share has to be the same in both. The corners in the set stay where the pieces meet (nodes,
@@ -793,7 +827,7 @@ fn restore_exact(
     straight_conics: &std::collections::HashMap<usize, Seg2>,
     corners: Option<(&HashSet<usize>, &[Vec2])>,
 ) -> (Vec<Seg2>, Vec<LoopSegSource>, Vec<usize>) {
-    let Walk { segs, ids, curves, param_ranges, ptags: tags, nodes, .. } = walk;
+    let Walk { segs, ids, curves, param_ranges, ptags: tags, nodes, lobes, .. } = walk;
     let source = |x: usize| {
         let span = param_ranges.get(x).copied().flatten().map(LoopParamSpan::Range);
         Some(LoopSegSource { curve: curves.get(x).copied()?, id: ids.get(x).cloned()?, span, closed: false })
@@ -802,48 +836,50 @@ fn restore_exact(
     if n == 0 || tags.len() != n || tags.iter().all(Option::is_none) {
         return (segs.clone(), (0..n).filter_map(source).collect(), Vec::new());
     }
-    let key = |i: usize| tags.get(i % n).copied().flatten().map(|((ci, k, _, _), fwd)| (ci, k, fwd));
+    let tag = |i: usize| tags.get(i % n).copied().flatten();
     // The parameters the piece `i`'s chord starts and ends at, on its segment the way the loop runs.
     let chord = |i: usize| -> Option<(f64, f64)> {
-        let ((ci, k, j, _), fwd) = tags.get(i % n).copied().flatten()?;
+        let ((ci, k, j, _), fwd) = tag(i)?;
         let at = places.get(&(ci, k))?;
         let (a, b) = (*at.get(j)?, *at.get(j + 1)?);
         Some(if fwd { (a, b) } else { (1.0 - b, 1.0 - a) })
     };
-    let directed = |(ci, k, fwd): (usize, usize, bool)| exact.get(&ci).and_then(|e| e.get(k)).map(|s| if fwd { *s } else { s.reversed() });
-    // Whether the piece `i + 1` carries the segment on from the piece `i`: it is of the same chord
-    // or of the next one. A chord too short to be a piece may lie between them.
+    // Whether the piece `i` carries the segment on from the piece before it: it is of the same chord
+    // or of the next one. Between them may lie chords too short to be pieces, no point of which is
+    // further than a join away, or a lobe of no area.
     let carries_on = |i: usize| -> bool {
-        let k = key(i);
-        if k != key(i + 1) {
+        let (Some(((ci, k, j0, _), fwd)), Some(((c2, k2, j1, _), f2))) = (tag(i + n - 1), tag(i)) else { return false };
+        if (ci, k, fwd) != (c2, k2, f2) {
             return false;
         }
-        let (Some(a), Some(b)) = (chord(i), chord(i + 1)) else { return true };
-        a == b
-            || a.1 == b.0
-            || (b.0 > a.1 && k.and_then(directed).is_none_or(|seg| seg.point_at(0.5 * (a.1 + b.0)).dist(seg.point_at(a.1)) <= ENDPOINT_JOIN_TOL))
+        let (from, to) = if fwd { (j0, j1) } else { (j1, j0) };
+        if lobes.get(i % n) == Some(&true) || to == from || to == from + 1 {
+            return true;
+        }
+        let seg = exact.get(&ci).and_then(|e| e.get(k));
+        let (Some(joint), Some(seg), Some(at)) = (segs.get(i % n).map(Seg2::start), seg, places.get(&(ci, k))) else { return true };
+        from < to && at.get(from + 1..=to).is_some_and(|at| cad_geom::passes::stays_by(seg, at, joint, TANGENT_JOIN_TOL))
     };
     // Start where a run begins so no run wraps around.
-    let r = (0..n).find(|i| !carries_on(*i + n - 1)).unwrap_or(0);
+    let r = (0..n).find(|&i| !(carries_on(i) || (tag(i).is_none() && tag(i + n - 1).is_none()))).unwrap_or(0);
     let mut runs: Vec<Run> = Vec::new();
     // The node each run ends at.
     let mut ends_at: Vec<Option<usize>> = Vec::new();
-    // The parameters of the chords each run starts and ends on.
-    let mut chords_at: Vec<[(f64, f64); 2]> = Vec::new();
     let mut i = 0;
     while i < n {
-        let k0 = key(r + i);
         let mut j = i + 1;
-        while j < n && k0.is_some() && carries_on(r + j - 1) {
+        while j < n && carries_on(r + j) {
             j += 1;
         }
         let run: Vec<usize> = (i..j).map(|x| (r + x) % n).collect();
         let plain: Vec<(Seg2, LoopSegSource)> = run.iter().filter_map(|&x| Some((segs.get(x).copied()?, source(x)?))).collect();
         ends_at.push(run.last().and_then(|x| nodes.get(*x)).map(|e| e.1));
-        let full = k0.and_then(directed);
+        let full = tag(r + i).and_then(|((ci, k, _, _), fwd)| {
+            let seg = exact.get(&ci)?.get(k)?;
+            Some(if fwd { *seg } else { seg.reversed() })
+        });
         let on = [r + i, r + j - 1].map(|x| chord(x).unwrap_or((0.0, 1.0)));
-        chords_at.push(on);
-        let meta = k0.and_then(|(ci, k, fwd)| {
+        let meta = tag(r + i).and_then(|((ci, k, _, _), fwd)| {
             let id = plain.first().map(|(_, s)| s.id.clone())?;
             let seg_count = exact.get(&ci)?.len();
             (seg_count > 0).then_some(ExactSpanMeta { curve: ci, id, seg_index: k, seg_count, forward: fwd })
@@ -865,7 +901,7 @@ fn restore_exact(
         };
         runs.push(match (full, meta) {
             (Some(seg), Some(meta)) if whole => {
-                Run::Exact { seg: Box::new(seg), t0: 0.0, t1: 1.0, fixed: (true, true), plain, chords: (false, false), meta }
+                Run::Exact { seg: Box::new(seg), t0: 0.0, t1: 1.0, fixed: (true, true), on, plain, chords: (false, false), meta }
             }
             (Some(seg), Some(meta)) => {
                 let a = plain.first().map(|(s, _)| s.start()).unwrap_or_default();
@@ -875,7 +911,11 @@ fn restore_exact(
                 let snap = |t: f64, p: Vec2, at: f64| (t - at).abs() < 1e-6 && seg.point_at(at).dist(p) < 1e-6;
                 let fixed = (snap(t0, a, 0.0), snap(t1, b, 1.0));
                 let (t0, t1) = (if fixed.0 { 0.0 } else { t0 }, if fixed.1 { 1.0 } else { t1 });
-                if t1 - t0 > 1e-9 { Run::Exact { seg: Box::new(seg), t0, t1, fixed, plain, chords: (false, false), meta } } else { Run::Plain(plain) }
+                if t1 - t0 > 1e-9 {
+                    Run::Exact { seg: Box::new(seg), t0, t1, fixed, on, plain, chords: (false, false), meta }
+                } else {
+                    Run::Plain(plain)
+                }
             }
             _ => Run::Plain(plain),
         });
@@ -923,11 +963,11 @@ fn restore_exact(
             // The chords' crossing isn't the curves': only the piece holding it stays a chord.
             _ => {
                 without.push(a);
-                if let (Some(x), Some(on)) = (runs.get_mut(a), chords_at.get(a)) {
-                    x.give_up_end(on[1]);
+                if let Some(x) = runs.get_mut(a) {
+                    x.give_up_end();
                 }
-                if let (Some(x), Some(on)) = (runs.get_mut(b), chords_at.get(b)) {
-                    x.give_up_start(on[0]);
+                if let Some(x) = runs.get_mut(b) {
+                    x.give_up_start();
                 }
             }
         }
@@ -937,6 +977,12 @@ fn restore_exact(
     let into_loop = |runs: Vec<Run>, together: bool| -> (Vec<Seg2>, Vec<LoopSegSource>) {
         let (mut segs, mut sources) = (Vec::new(), Vec::new());
         runs.into_iter().for_each(|r| r.push_into(together, &mut segs, &mut sources));
+        // A weighted piece ends apart from its start, as `Nurbs::segs` gives them: one round of a
+        // curve is two or more, each with its part of the round's parameters.
+        if let ([round @ Seg2::Rational { .. }], [source]) = (&segs[..], &sources[..]) {
+            let parts = cad_geom::rational_piece::opened_between(round, MERGE_TOL);
+            return parts.into_iter().map(|(part, (from, to))| (part, source.between(from, to))).unzip();
+        }
         if part_of_one { cut_where_narrow(segs, sources) } else { (segs, sources) }
     };
     let Some((by_chords, at)) = corners else {
@@ -979,19 +1025,21 @@ struct ExactSpanMeta {
 /// went on past the end of a curve, that end, if the other one passes through it.
 fn on_the_curves(a: &Run, b: &Run, (p, ta, tb): (Vec2, f64, f64)) -> Option<(Vec2, f64, f64)> {
     let exact = |r: &Run| match r {
-        Run::Exact { seg, .. } => Some(**seg),
+        Run::Exact { seg, on, .. } => Some((**seg, *on)),
         Run::Plain(_) => None,
     };
-    // Where `p` is on the other run; the end of a plain one is moved there.
-    let on = |r: &Run, t: f64, p: Vec2| match exact(r) {
-        Some(seg) => Some(seg.closest_param(p)).filter(|t| seg.point_at(*t).dist(p) <= MERGE_TOL),
-        None => Some(t),
+    // Where `p` is on the curve. A weighted one can pass by `p` again elsewhere: there it is on the
+    // chord of the piece at the joint, else a chord further.
+    let place = |seg: Seg2, on: (f64, f64), p: Vec2| match seg {
+        Seg2::Rational { .. } => cad_geom::passes::pass_beside(&seg, p, on, MERGE_TOL),
+        _ => Some(seg.closest_param(p)).filter(|t| seg.point_at(*t).dist(p) <= MERGE_TOL),
     };
-    if let Some(end) = exact(a).filter(|_| ta > 1.0).map(|s| s.end()) {
-        return on(b, tb, end).map(|tb| (end, 1.0, tb));
+    // The end of a plain run is moved to `p`.
+    if let Some(end) = exact(a).filter(|_| ta > 1.0).map(|(s, _)| s.end()) {
+        return exact(b).map_or(Some(tb), |(seg, on)| place(seg, on[0], end)).map(|tb| (end, 1.0, tb));
     }
-    if let Some(start) = exact(b).filter(|_| tb < 0.0).map(|s| s.start()) {
-        return on(a, ta, start).map(|ta| (start, ta, 0.0));
+    if let Some(start) = exact(b).filter(|_| tb < 0.0).map(|(s, _)| s.start()) {
+        return exact(a).map_or(Some(ta), |(seg, on)| place(seg, on[1], start)).map(|ta| (start, ta, 0.0));
     }
     Some((p, ta, tb))
 }
@@ -1012,13 +1060,15 @@ enum Cut {
 /// A stretch of a profile loop: plain segments, or (part of) an exact free-form segment.
 enum Run {
     Plain(Vec<(Seg2, LoopSegSource)>),
-    /// `seg` (in loop direction) between parameters `t0` and `t1`; `fixed` ends are exact;
-    /// `plain` is the polyline fallback; `chords` keep its first or last piece at an end given up.
+    /// `seg` (in loop direction) between parameters `t0` and `t1`; `fixed` ends are exact; `on`
+    /// has the parameters of the chords its first and its last piece lie on; `plain` is the
+    /// polyline fallback; `chords` keep its first or last piece at an end given up.
     Exact {
         seg: Box<Seg2>,
         t0: f64,
         t1: f64,
         fixed: (bool, bool),
+        on: [(f64, f64); 2],
         plain: Vec<(Seg2, LoopSegSource)>,
         chords: (bool, bool),
         meta: ExactSpanMeta,
@@ -1095,13 +1145,13 @@ impl Run {
         }
     }
     /// No exact crossing at the end: the exact curve stops at the last piece's start, a chord after.
-    /// That piece lies on the chord between the parameters `on`.
-    fn give_up_end(&mut self, on: (f64, f64)) {
-        if let Run::Exact { seg, t0, t1, fixed, plain, chords, .. } = self
+    /// That piece lies on the last chord of `on`.
+    fn give_up_end(&mut self) {
+        if let Run::Exact { seg, t0, t1, fixed, on, plain, chords, .. } = self
             && !fixed.1
         {
             let t = match plain.as_slice() {
-                [_, .., (last, _)] => place_on(seg, last.start(), on),
+                [_, .., (last, _)] => place_on(seg, last.start(), on[1]),
                 _ => *t0,
             };
             if t - *t0 > 1e-9 {
@@ -1112,13 +1162,13 @@ impl Run {
         }
     }
     /// No exact crossing at the start: a chord, then the exact curve from the first piece's end.
-    /// That piece lies on the chord between the parameters `on`.
-    fn give_up_start(&mut self, on: (f64, f64)) {
-        if let Run::Exact { seg, t0, t1, fixed, plain, chords, .. } = self
+    /// That piece lies on the first chord of `on`.
+    fn give_up_start(&mut self) {
+        if let Run::Exact { seg, t0, t1, fixed, on, plain, chords, .. } = self
             && !fixed.0
         {
             let t = match plain.as_slice() {
-                [(first, _), .., _] => place_on(seg, first.end(), on),
+                [(first, _), .., _] => place_on(seg, first.end(), on[0]),
                 _ => *t1,
             };
             if *t1 - t > 1e-9 {
@@ -1246,6 +1296,10 @@ fn moved_range_param(old_anchor: Vec2, old_moving: Vec2, p: Vec2, t_anchor: f64,
 
 /// The part of `seg` between parameters `t0` and `t1`.
 fn exact_part(seg: Seg2, t0: f64, t1: f64) -> Seg2 {
+    // Next to its ends a weighted piece can still hold much of its curve.
+    if matches!(seg, Seg2::Rational { .. }) && t0 < t1 {
+        return seg.part(t0, t1);
+    }
     if t0 <= 1e-12 && t1 >= 1.0 - 1e-12 {
         return seg;
     }
@@ -1826,6 +1880,9 @@ fn curvature(s: &Seg2) -> f64 {
     match *s {
         Seg2::Line { .. } => 0.0,
         Seg2::Arc { radius, sweep, .. } => sweep.signum() / radius.max(1e-12),
+        // a weighted piece's exact first and second derivatives at its start: a difference over
+        // a fixed step misjudges the turn where the weights crowd the parameter (#34064)
+        Seg2::Rational { .. } => cad_geom::rational_piece::start_curvature(s),
         Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
             let (d1, h) = (s.derivative(0.0), 1e-5);
             let d2 = (s.derivative(h) - d1) / h;
@@ -2759,7 +2816,8 @@ fn part_between(seg: &Seg2, (t0, t1): (f64, f64), (from, to): (Vec2, Vec2), tol:
 /// [`part_between`] for a chord, or a part of one, with the two ends looked for on the stretch of
 /// the segment the chord was sampled from: where the segment crosses itself, its nearest point to
 /// an end can be on the other pass (#43806). Half a sample either side allows for a crossing that
-/// lies just past the chord's own samples.
+/// lies just past the chord's own samples. The samples of a weighted segment are not evenly spaced,
+/// so there it is half of the chord before and of the one after.
 fn exact_under(
     exact: &std::collections::HashMap<usize, Vec<Seg2>>,
     places: &Places,
@@ -2770,21 +2828,27 @@ fn exact_under(
     let seg = exact.get(&ci)?.get(k)?;
     let at = places.get(&(ci, k))?;
     let (lo, hi) = (*at.get(j)?, *at.get(j + 1)?);
-    let half = (hi - lo) / 2.0;
-    let range = ((lo - half).max(0.0), (hi + half).min(1.0));
+    let range = if matches!(seg, Seg2::Rational { .. }) {
+        let before = j.checked_sub(1).and_then(|i| at.get(i)).copied().unwrap_or(lo);
+        let after = at.get(j + 2).copied().unwrap_or(hi);
+        ((before + lo) / 2.0, (hi + after) / 2.0)
+    } else {
+        let half = (hi - lo) / 2.0;
+        ((lo - half).max(0.0), (hi + half).min(1.0))
+    };
     part_between(seg, (place_on(seg, from, range), place_on(seg, to, range)), (from, to), tol)
 }
 
 /// Samples of the free-form curve between a chord's ends that a crossing check looks at.
 const CHORD_SIDE_SAMPLES: usize = 16;
 
-/// Whether `chord`, a straight piece sampled from the free-form segment `seg`, crosses `other`
-/// only because it is straight: one end of the chord lies on `other` (within `tol`), the other
-/// end lies off it, and the segment itself, between the two ends, never gets more than `tol`
+/// Whether `chord`, a straight piece sampled from the `stretch` of the free-form segment `seg`,
+/// crosses `other` only because it is straight: one end of the chord lies on `other` (within `tol`),
+/// the other end lies off it, and the segment itself, between the two ends, never gets more than `tol`
 /// to the far side of `other`. The chord then cuts across a bulge of `other` the curve only
 /// touches (a spline tangent to an arc where both end). Gives the chord's end on `other`: a
 /// crossing there is the touch itself, one further along the chord is sampling.
-fn chord_crossing_from_sampling(chord: &Shape, seg: &Seg2, other: &Shape, tol: f64) -> Option<Vec2> {
+fn chord_crossing_from_sampling(chord: &Shape, seg: &Seg2, stretch: (f64, f64), other: &Shape, tol: f64) -> Option<Vec2> {
     let Shape::Line { a, b } = *chord else { return None };
     let (sa, sb) = (side_of(other, a), side_of(other, b));
     let (on, off, s_off) = match (sa.abs() <= tol, sb.abs() <= tol) {
@@ -2795,7 +2859,7 @@ fn chord_crossing_from_sampling(chord: &Shape, seg: &Seg2, other: &Shape, tol: f
     if !s_off.is_finite() {
         return None;
     }
-    let (t0, t1) = (seg.closest_param(on), seg.closest_param(off));
+    let [t0, t1] = [on, off].map(|p| seg.closest_param_between(p, stretch.0, stretch.1));
     (1..CHORD_SIDE_SAMPLES)
         .all(|n| {
             let t = t0 + (t1 - t0) * n as f64 / CHORD_SIDE_SAMPLES as f64;
@@ -2966,6 +3030,10 @@ fn seg_boxes(s: &Seg2, cell: f64, out: &mut Vec<solidcraft_geom::Aabb2>) {
         Seg2::Bezier { n, ref p } if (1..=cad_values::MAX_BEZIER_DEGREE).contains(&(n as usize)) => {
             out.push(hull(p.get(..=n as usize).unwrap_or(p)));
         }
+        Seg2::Rational { .. } => out.push(match cad_geom::sketch::seg_hull(s) {
+            Some((low, high)) => hull(&[low, high]),
+            None => hull(&s.polyline(1e-3)),
+        }),
         // Anything else: the very points the search samples.
         _ => out.push(hull(&s.polyline(1e-3))),
     }
@@ -3055,6 +3123,12 @@ pub(crate) fn hash_seg(s: &Seg2, x: &mut impl std::hash::Hasher) {
             4u8.hash(x);
             n.hash(x);
             p.iter().for_each(|q| v(x, *q));
+        }
+        Seg2::Rational { n, ref p, ref w } => {
+            5u8.hash(x);
+            n.hash(x);
+            p.iter().for_each(|q| v(x, *q));
+            w.iter().for_each(|k| x.write_u64(k.to_bits()));
         }
     }
 }
@@ -3259,7 +3333,8 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     let mut whole_graph_complete = true;
     let mut expected = std::collections::HashMap::<usize, Vec<usize>>::new();
     // End points of the profile curves, by x: free-form polylines pass through those lying on
-    // them ([`polyline_through`]).
+    // them ([`polyline_through`]), a weighted piece's at every pass by them
+    // ([`cad_geom::passes::polyline_through`]).
     let mut curve_ends: Vec<Vec2> = curves
         .iter()
         .filter_map(|ci| sk.curves.get(*ci))
@@ -3588,8 +3663,8 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                     let chord = shapes.get(c).map(|s| s.1);
                     let tag = tags.get(c).copied().flatten();
                     match (chord, tag) {
-                        (Some(chord), Some((ci, k, _, _))) => {
-                            exact.get(&ci).and_then(|ex| ex.get(k)).and_then(|seg| chord_crossing_from_sampling(&chord, seg, other, tol))
+                        (Some(chord), Some(piece)) => {
+                            piece_on(&exact, &places, piece).and_then(|(seg, stretch)| chord_crossing_from_sampling(&chord, seg, stretch, other, tol))
                         }
                         _ => None,
                     }
@@ -4124,6 +4199,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                 edge_analytic.push(e.analytic);
             }
             let keep = without_lobes_of_no_area(&segs, &edge_nodes, |q| curve_end_index.contains(q));
+            let mut lobes: Vec<bool> = (0..keep.len()).map(|i| keep.get((i + keep.len() - 1) % keep.len()) == Some(&false)).collect();
             // The lobe traced from its other side is a loop of its own: no region either (below).
             lobe_twins.extend(hs.iter().zip(&keep).filter(|(_, k)| !**k).map(|(h, _)| h ^ 1));
             if keep.iter().any(|k| !k) {
@@ -4141,9 +4217,10 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                 kept(&mut alts, &keep);
                 kept(&mut ptags, &keep);
                 kept(&mut coverage_tags, &keep);
+                kept(&mut lobes, &keep);
             }
             let segs = close_graph_joints(segs, &edge_nodes, &edge_analytic, &joints, TANGENT_JOIN_TOL);
-            traces.push(Walk { start, segs, hs, nodes: edge_nodes, ids, curves: edge_curves, param_ranges, alts, ptags, coverage_tags });
+            traces.push(Walk { start, segs, hs, nodes: edge_nodes, ids, curves: edge_curves, param_ranges, alts, ptags, coverage_tags, lobes });
         }
         // A segment a loop runs along past its own crossing stays chords, in every loop that has it.
         let tangled: HashSet<(usize, usize)> = traces.iter().filter_map(runs_past_itself).collect();
@@ -4423,8 +4500,13 @@ const SAMPLE_TOL: f64 = 1e-3;
 /// the side away from the chord, ended short of the polyline and never met it, so the regions
 /// it closes were not found (#12324). Each such end is a sample of the polyline instead.
 ///
-/// With the parameter of each point on the segment.
+/// With the parameter of each point on the segment. A weighted piece's own polyline
+/// ([`cad_geom::passes::polyline_through`]) brings its parameters, which are not evenly spaced,
+/// and goes through an end at every pass by it.
 fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64) -> (Vec<Vec2>, Vec<f64>) {
+    if matches!(seg, Seg2::Rational { .. }) {
+        return cad_geom::passes::polyline_through(seg, ends, SAMPLE_TOL, tol);
+    }
     let poly = seg.polyline(SAMPLE_TOL);
     // The points of a piece from `lo` to `hi` are evenly spaced in its own parameter, which a
     // conic's split renormalises: a conic passes no point twice, so there the nearest place is it.
@@ -4927,6 +5009,11 @@ fn hull_box(l: &Loop2) -> Option<Aabb2> {
                     put(*q)?;
                 }
             }
+            Seg2::Rational { .. } => {
+                let (low, high) = cad_geom::sketch::seg_hull(s)?;
+                put(low)?;
+                put(high)?;
+            }
         }
     }
     (!out.is_empty()).then_some(out)
@@ -5352,6 +5439,12 @@ fn started_at(s: Seg2, p: Vec2) -> Seg2 {
             }
             Seg2::Bezier { n, p: ctrl }
         }
+        Seg2::Rational { n, p: mut ctrl, w } => {
+            if let Some(c) = ctrl.first_mut() {
+                *c = p;
+            }
+            Seg2::Rational { n, p: ctrl, w }
+        }
     }
 }
 
@@ -5435,7 +5528,10 @@ fn partial_overlap(a: Seg2, b: Seg2, end_tol: f64, carrier_tol: f64) -> Option<(
         (a, b),
         (Seg2::Line { .. }, Seg2::Line { .. })
             | (Seg2::Arc { .. }, Seg2::Arc { .. })
-            | (Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. }, Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. })
+            | (
+                Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. },
+                Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. }
+            )
     );
     if !same_family {
         return None;
@@ -6061,6 +6157,19 @@ mod tests {
     use cad_geom::det::DetMath;
     use solidcraft_geom::Aabb2;
 
+    /// #34064: the start curvature of a rational cubic is the closed form `(n − 1)/n · w0 w2 /
+    /// w1² · (p1 − p0) × (p2 − p1) / |p1 − p0|³`, here 2/3 for controls (0, 0), (1, 0), (2, 1),
+    /// (3, −1) whatever the last weight (10⁸ here, where a difference over a fixed step gave
+    /// −332.7, the wrong way round).
+    #[test]
+    fn a_rational_piece_starts_with_its_exact_curvature() {
+        let (mut p, mut w) = ([Vec2::ZERO; cad_values::MAX_BEZIER_CTRL], [0.0; cad_values::MAX_BEZIER_CTRL]);
+        p[..4].copy_from_slice(&[Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(2.0, 1.0), Vec2::new(3.0, -1.0)]);
+        w[..4].copy_from_slice(&[1.0, 1.0, 1.0, 1e8]);
+        let k = curvature(&Seg2::Rational { n: 3, p, w });
+        assert!((k - 2.0 / 3.0).abs() < 1e-9, "{k}");
+    }
+
     /// The end joins' hasher is fixed (the same key hashes the same in every process), keys
     /// differing in order differ, and neighbouring cells and indices spread over the low bits a
     /// table takes its bucket from.
@@ -6290,15 +6399,23 @@ mod tests {
     /// The chords of this cubic cross within the tolerance of both its passes there, so the point
     /// nearest a chord's end can be on the other pass: the walk turned by the wrong one and gave the
     /// loop as the whole outline, short by the region under the crossing (#43806). The areas are the
-    /// curve's integrals.
+    /// curve's integrals. Weights 1, r, r², r³ keep the curve and move its parameter (#34064).
     #[test]
     fn a_chord_at_a_splines_own_crossing_is_turned_by_its_own_pass() {
         let spline = vec![(56.668, -44.786), (84.977, 35.59), (29.954, 29.862), (70.141, -61.971)];
-        let sk = with_double_points(&[spline], &[vec![(70.141, -61.971), (56.668, -44.786)]]);
-        let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
-        areas.sort_by(f64::total_cmp);
-        let [under, above] = areas[..] else { panic!("{areas:?}") };
-        assert!((under - 88.4978).abs() < 1e-3 && (above - 328.1489).abs() < 1e-3, "{areas:?}");
+        for ratio in [1.0_f64, 2.0, 0.4] {
+            let mut sk = with_double_points(std::slice::from_ref(&spline), &[vec![(70.141, -61.971), (56.668, -44.786)]]);
+            if ratio != 1.0
+                && let Some(CurveKind::Spline { nurbs, .. }) = sk.curves.first_mut().map(|c| &mut c.kind)
+            {
+                let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+                *nurbs = Some(crate::Nurbs { knots, weights: vec![1.0, ratio, ratio * ratio, ratio * ratio * ratio] });
+            }
+            let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+            areas.sort_by(f64::total_cmp);
+            let [under, above] = areas[..] else { panic!("{ratio}: {areas:?}") };
+            assert!((under - 88.4978).abs() < 1e-3 && (above - 328.1489).abs() < 1e-3, "{ratio}: {areas:?}");
+        }
     }
 
     /// A second such curve, from the review of the fix: there the loop came out as an empty body
@@ -6370,14 +6487,64 @@ mod tests {
         assert!(areas.len() == want.len() && areas.iter().zip(want).all(|(a, w)| (a - w).abs() < 1e-5), "an ellipse: {areas:?}, wanted {want:?}");
     }
 
+    /// #34064 with #41751: weights 1, r, r², r³ take a cubic along itself without moving a point of
+    /// it, only its parameter, so a spline that crosses itself bounds the regions the plain one does:
+    /// the loop and the region under the crossing, also cut in halves by its mirror line x = 15
+    /// through the crossing; and a loop that closes at 5°, of 8/15 of 40 k as above. Each region is
+    /// bounded by the curve itself, a whole loop in two pieces, as weighted ones end apart from
+    /// their start.
+    #[test]
+    fn a_weighted_spline_that_crosses_itself_bounds_the_regions_of_the_plain_one() {
+        let spline = vec![(0.0, 0.0), (80.0, 40.0), (-50.0, 40.0), (30.0, 0.0)];
+        let closing = vec![(30.0, 0.0), (0.0, 0.0)];
+        let (low, high) = (122.208_966_312_221, 362.208_966_312_221);
+        let k = 40.0 / 2.5_f64.to_radians().det_tan();
+        let (end, edge) = (40.0 * (1.331 - 1.1), k * (0.25 - 1.21));
+        let (inner, top) = (end - 2.2 / 3.0 * 40.0 * (3.0 * 1.21 - 1.0), edge + 2.2 / 3.0 * k * 2.2);
+        let narrow = vec![(-end, edge), (-inner, top), (inner, top), (end, edge)];
+        let narrow_closing = vec![narrow[3], narrow[0]];
+        for ratio in [2.0_f64, 0.4] {
+            for turned in [false, true] {
+                let weighted = |points: &[(f64, f64)], lines: &[Vec<(f64, f64)>]| {
+                    let mut points = points.to_vec();
+                    if turned {
+                        points.reverse();
+                    }
+                    let mut sk = with_double_points(&[points], lines);
+                    if let Some(CurveKind::Spline { nurbs, .. }) = sk.curves.first_mut().map(|c| &mut c.kind) {
+                        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+                        *nurbs = Some(crate::Nurbs { knots, weights: vec![1.0, ratio, ratio * ratio, ratio * ratio * ratio] });
+                    }
+                    assert!(matches!(sk.exact_segs(0).as_deref(), Some([Seg2::Rational { .. }])), "{:?}", sk.exact_segs(0));
+                    sk
+                };
+                let what = format!("weights {ratio}^i, turned {turned}");
+                check_regions(&what, &weighted(&spline, std::slice::from_ref(&closing)), &[(low, 3), (high, 2)]);
+
+                let halved = weighted(&spline, &[closing.clone(), vec![(15.0, -10.0), (15.0, 40.0)]]);
+                let (low, high) = (0.5 * low, 0.5 * high);
+                check_regions(&format!("{what}, halved"), &halved, &[(low, 3), (low, 3), (high, 2), (high, 2)]);
+
+                let found = find_profiles(&weighted(&narrow, std::slice::from_ref(&narrow_closing)));
+                let area = 64.0 / 3.0 * k;
+                let of_loop: Vec<usize> = found.iter().filter(|p| (p.area - area).abs() < 1e-6 * area).map(|p| p.region.outer.segs.len()).collect();
+                assert_eq!((found.len(), of_loop), (2, vec![2]), "{what}, narrow: {:?}", found.iter().map(|p| p.area).collect::<Vec<_>>());
+            }
+        }
+    }
+
     /// The parameters given with a free-form segment's samples are where they lie on it, also
-    /// where ends of other curves on it split it, on a conic too.
+    /// where ends of other curves on it split it, on a conic and on a weighted cubic too.
     #[test]
     fn the_samples_of_a_segment_come_with_their_parameters() {
         let p = Vec2::new;
         let cubic = Seg2::Cubic { p0: p(0.0, 0.0), p1: p(80.0, 40.0), p2: p(-50.0, 40.0), p3: p(30.0, 0.0) };
         let conic = Seg2::Conic { a: p(0.0, 0.0), apex: p(10.0, 20.0), b: p(20.0, 0.0), w: 0.7 };
-        for seg in [cubic, conic, cubic.reversed()] {
+        let (mut ctrl, mut w) = ([Vec2::ZERO; cad_values::MAX_BEZIER_CTRL], [0.0; cad_values::MAX_BEZIER_CTRL]);
+        ctrl[..4].copy_from_slice(&[p(0.0, 0.0), p(80.0, 40.0), p(-50.0, 40.0), p(30.0, 0.0)]);
+        w[..4].copy_from_slice(&[1.0, 2.0, 4.0, 8.0]);
+        let weighted = Seg2::Rational { n: 3, p: ctrl, w };
+        for seg in [cubic, conic, cubic.reversed(), weighted] {
             for on in [vec![], vec![0.4], vec![0.3, 0.55, 0.8]] {
                 let mut ends: Vec<Vec2> = on.iter().map(|t| seg.point_at(*t)).collect();
                 ends.sort_by(|a, b| a.x.total_cmp(&b.x));
@@ -6389,6 +6556,25 @@ mod tests {
                     assert!(seg.point_at(*t).dist(*q) < 1e-7, "{on:?}: {t} is {:?}, not {q:?}", seg.point_at(*t));
                 }
             }
+        }
+    }
+
+    /// #34064 (review): the cubic (0, 0), (1000, 0), (1000, 1000), (0, 1000) with weights 1, 10³, 10⁶,
+    /// 10⁹ is at x = 0.0003 at t = 10⁻¹⁰: the part of it up to there ends there, by its points and by
+    /// its parameters, not at x = 0.003.
+    #[test]
+    fn a_weighted_part_next_to_an_end_ends_at_its_given_point() {
+        let (mut p, mut w) = ([Vec2::ZERO; cad_values::MAX_BEZIER_CTRL], [0.0; cad_values::MAX_BEZIER_CTRL]);
+        p[..4].copy_from_slice(&[Vec2::ZERO, Vec2::new(1000.0, 0.0), Vec2::new(1000.0, 1000.0), Vec2::new(0.0, 1000.0)]);
+        w[..4].copy_from_slice(&[1.0, 1e3, 1e6, 1e9]);
+        let seg = Seg2::Rational { n: 3, p, w };
+        let to = seg.point_at(1e-10);
+        assert!((to.x - 3e-4).abs() < 1e-9, "{to:?}");
+        let [t0, t1] = [Vec2::ZERO, to].map(|p| place_on(&seg, p, (0.0, 2e-10)));
+        let part = part_between(&seg, (t0, t1), (Vec2::ZERO, to), MERGE_TOL).expect("both points lie on it");
+        let back = part_between(&seg, (t1, t0), (to, Vec2::ZERO), MERGE_TOL).expect("both points lie on it");
+        for (got, end) in [(part.end(), to), (part.start(), Vec2::ZERO), (back.start(), to), (exact_part(seg, 0.0, 1e-10).end(), to)] {
+            assert!(got.dist(end) < MERGE_TOL, "{got:?} against {end:?}");
         }
     }
 
@@ -6626,6 +6812,47 @@ mod tests {
         }
         assert!(lost.is_empty(), "{} of {} lost area:\n{}", lost.len(), cases.len(), lost.join("\n"));
         islands_match_whole(&box_under(&cases[0]));
+    }
+
+    /// #38165 with weighted splines (#34064): the report's tops with weights 1, 2, 4, 8, which a cubic takes
+    /// along itself without moving a point of it, only its parameter. So the area is the one the plain tops
+    /// close, whether one of the two is weighted or both.
+    #[test]
+    fn a_side_drawn_twice_in_weighted_splines_keeps_the_area_it_closes() {
+        let tops = [
+            vec![
+                [(5.0, 11.0), (8.364, 18.153), (12.428, 23.16), (16.752, 25.329)],
+                [(16.752, 25.329), (22.74, 28.306), (29.21, 25.854), (35.0, 16.0)],
+            ],
+            vec![
+                [(5.0, 11.0), (9.87, 21.359), (16.243, 27.284), (22.743, 26.445)],
+                [(22.743, 26.445), (26.887, 25.916), (31.104, 22.626), (35.0, 16.0)],
+            ],
+        ];
+        let (inner, outer) = areas_under(&tops);
+        for weighted in [&[0, 1][..], &[2, 3], &[0, 1, 2, 3]] {
+            let mut sk = box_under(&tops);
+            let splines = sk.curves.iter_mut().filter_map(|c| match &mut c.kind {
+                CurveKind::Spline { nurbs, .. } => Some(nurbs),
+                _ => None,
+            });
+            for (i, nurbs) in splines.enumerate() {
+                if weighted.contains(&i) {
+                    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+                    *nurbs = Some(crate::Nurbs { knots, weights: vec![1.0, 2.0, 4.0, 8.0] });
+                }
+            }
+            let pieces: Vec<Seg2> = (0..sk.curves.len()).filter_map(|ci| sk.exact_segs(ci)).flatten().collect();
+            assert_eq!(pieces.iter().filter(|s| matches!(s, Seg2::Rational { .. })).count(), weighted.len(), "{weighted:?}: {pieces:?}");
+            let profiles = find_profiles(&sk);
+            let largest = profiles.iter().map(|p| p.area).fold(0.0, f64::max);
+            let all: f64 = profiles.iter().map(|p| p.area).sum();
+            assert!(
+                largest > inner - 0.07 && all > outer - 0.07 && all < outer + 0.07,
+                "{weighted:?}: largest {largest:.4}, all {all:.4} of {}, drawn {inner:.4} to {outer:.4}",
+                profiles.len()
+            );
+        }
     }
 
     #[test]
@@ -7689,6 +7916,36 @@ mod tests {
         let wavy = solidcraft_geom::bezier(&pts).unwrap();
         assert!(wavy.point_at(0.125).y.abs() > 5.0 * MERGE_TOL, "bulge at 0.125: {:?}", wavy.point_at(0.125));
         assert!(partial_overlap(straight, wavy.reversed(), ENDPOINT_JOIN_TOL, MERGE_TOL).is_none());
+    }
+
+    /// #34064: two regions side by side along one weighted cubic (the issue's: weights 1, 2, 2, 1),
+    /// the upper one from its start to t = 0.7 and the lower one from its end back to t = 0.3, merge
+    /// into one: the stretch they share cancels, as on a plain cubic, and the areas add up.
+    #[test]
+    fn merging_regions_cancels_a_staggered_overlap_of_a_rational_piece() {
+        let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
+        let mut w = [0.0; cad_values::MAX_BEZIER_CTRL];
+        let given = [((0.0, 0.0), 1.0), ((10.0, 10.0), 2.0), ((20.0, 10.0), 2.0), ((30.0, 0.0), 1.0)];
+        for ((slot, weight), ((x, y), k)) in p.iter_mut().zip(w.iter_mut()).zip(given) {
+            (*slot, *weight) = (Vec2::new(x, y), k);
+        }
+        let c = Seg2::Rational { n: 3, p, w };
+        // Beside `along`, from its end out to the level `y` and back to its start.
+        let beside = |along: Seg2, y: f64| {
+            let (a, b) = (along.start(), along.end());
+            let corners = [b, Vec2::new(b.x, y), Vec2::new(a.x, y), a];
+            let lines = corners.windows(2).map(|q| Seg2::Line { a: q[0], b: q[1] });
+            Region2 { outer: Loop2 { segs: std::iter::once(along).chain(lines).collect() }, holes: Vec::new() }
+        };
+        let above = beside(exact_part(c, 0.0, 0.7), 20.0);
+        let below = beside(exact_part(c, 0.3, 1.0).reversed(), -10.0);
+        let want = above.area() + below.area();
+        let merged = merge_regions(&[above, below]);
+        assert_eq!(merged.len(), 1, "{merged:?}");
+        assert!((merged[0].area() - want).abs() < 1e-6, "got {}, want {want}", merged[0].area());
+        assert!(merged[0].outer.joints().all(|(a, b)| a.end().dist(b.start()) < 1e-6));
+        let left = merged[0].outer.segs.iter().filter(|s| matches!(s, Seg2::Rational { .. })).count();
+        assert_eq!(left, 2, "the two ends of the curve, not the stretch between: {merged:?}");
     }
 
     /// #11924: the reporter's sketch: a circle and an arc drawn almost on it (its centre 1.4 micron

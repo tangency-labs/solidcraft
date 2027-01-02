@@ -1121,7 +1121,7 @@ fn seg_distance(seg: &Seg2, q: Vec2) -> f64 {
         }
         Seg2::Cubic { p0, p3, .. } => d(p0).min(d(p3)),
         Seg2::Conic { a, b, .. } => d(a).min(d(b)),
-        Seg2::Bezier { n, p } => p
+        Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => p
             .iter()
             .take(usize::from(n) + 1)
             .enumerate()

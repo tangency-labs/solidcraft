@@ -313,6 +313,13 @@ fn mirror_seg(s: &Seg2) -> Seg2 {
             }
             Seg2::Bezier { n: *n, p: q }
         }
+        Seg2::Rational { n, p, w } => {
+            let mut q = *p;
+            for x in q.iter_mut().take(usize::from(*n) + 1) {
+                *x = flip(*x);
+            }
+            Seg2::Rational { n: *n, p: q, w: *w }
+        }
     }
 }
 

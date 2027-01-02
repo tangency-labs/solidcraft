@@ -1,0 +1,1 @@
+split: a split or surface trim by a sketch with a weighted control spline above degree 2 cuts along its exact rational pieces instead of 24 chords a span (#34064)

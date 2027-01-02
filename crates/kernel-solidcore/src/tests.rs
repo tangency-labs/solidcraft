@@ -9059,3 +9059,175 @@ fn boxes_whose_edges_cross_by_a_hair_join_to_one_body() {
         }
     }
 }
+
+/// #34064 (review): the offset of a loop with a weighted spline keeps its distance. The loop is the
+/// line (0, 0) to (10, 0) and the cubic back over (10, 10) and (0, 10), whose ends stand square on
+/// the line, so an offset by d is the area between the line y = -d and the cubic's own offset: by
+/// the trapezium rule over 60 000 steps of the exact offset curve, 106.5775 and 42.1831 for weights
+/// 1, 2, 2, 1 moved 1 out and in (the tightest bend is 4.13), and 101.8283 and 49.2616 for
+/// 1, 1, 8, 1 moved 1 out and 0.5 in (0.65). Every corner of it that is not on that line lies that
+/// far from the cubic. The cubic through the moved control polygon was up to 0.17 and 0.69 off,
+/// and its areas by 2 to 8.
+#[test]
+fn a_weighted_spline_loop_offsets_to_its_distance() {
+    for (weights, d, area) in [
+        ([1.0, 2.0, 2.0, 1.0], 1.0, 106.5775),
+        ([1.0, 2.0, 2.0, 1.0], -1.0, 42.1831),
+        ([1.0, 1.0, 8.0, 1.0], 1.0, 101.8283),
+        ([1.0, 1.0, 8.0, 1.0], -0.5, 49.2616),
+    ] {
+        let mut p = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+        let mut w = [0.0; solidcore_record::MAX_BEZIER_CTRL];
+        for (i, (x, y)) in [(10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)].into_iter().enumerate() {
+            p[i] = Vec2::new(x, y);
+            // the weights as they run from (0, 0)
+            w[i] = weights[3 - i];
+        }
+        let curve = Seg2::Rational { n: 3, p, w };
+        let lp = Loop2 { segs: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(10.0, 0.0) }, curve] };
+        let moved: Vec<Seg2> = crate::offset_loop(&lp, d).unwrap().into_iter().flatten().collect();
+        let mut got = 0.0;
+        for (i, s) in moved.iter().enumerate() {
+            let next = moved[(i + 1) % moved.len()];
+            assert!(s.end().dist(next.start()) < 1e-9, "{weights:?} {d}: closed at {i}");
+            // the area under each segment, 200 chords to a curve
+            let steps = if matches!(s, Seg2::Line { .. }) { 1 } else { 200 };
+            for k in 0..steps {
+                let (a, b) = (s.point_at(f64::from(k) / f64::from(steps)), s.point_at(f64::from(k + 1) / f64::from(steps)));
+                got += 0.5 * a.cross(b);
+            }
+            let q = s.point_at(0.0);
+            if (q.y + d).abs() > 1e-6 {
+                let from = (0..=4000).map(|k| curve.point_at(f64::from(k) / 4000.0).dist(q)).fold(f64::INFINITY, f64::min);
+                assert!((from - d.abs()).abs() < 0.01, "{weights:?} {d}: {q:?} is {from} from the curve");
+            }
+        }
+        assert!((got - area).abs() < 0.05, "{weights:?} {d}: {got} for {area}");
+    }
+}
+
+/// The quarter of the circle of radius `r` about `c` that starts at `turn` quarter turns, as one
+/// weighted cubic: the conic of middle weight `k / 2`, `k = √2`, raised in degree.
+fn weighted_quarter(c: Vec2, r: f64, turn: i32) -> Seg2 {
+    let k = std::f64::consts::SQRT_2;
+    let (from, along) = match turn.rem_euclid(4) {
+        0 => (Vec2::new(r, 0.0), Vec2::new(0.0, r)),
+        1 => (Vec2::new(0.0, r), Vec2::new(-r, 0.0)),
+        2 => (Vec2::new(-r, 0.0), Vec2::new(0.0, -r)),
+        _ => (Vec2::new(0.0, -r), Vec2::new(r, 0.0)),
+    };
+    let mut p = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+    let mut w = [0.0; solidcore_record::MAX_BEZIER_CTRL];
+    let apex = from + along;
+    p[..4].copy_from_slice(&[c + from, c + (from + apex * k) / (1.0 + k), c + (along + apex * k) / (1.0 + k), c + along]);
+    w[..4].copy_from_slice(&[1.0, (1.0 + k) / 3.0, (1.0 + k) / 3.0, 1.0]);
+    Seg2::Rational { n: 3, p, w }
+}
+
+/// A slot's end: the lines y = -5 and y = 5 from x = 0, closed at x = 0 by a line and round
+/// (20, 0) by two weighted quarters, all counter-clockwise. The upper quarter starts `gap` from the
+/// lower one's end, the line y = 5 `gap` from that quarter's end, and the line y = -5 ends `gap`
+/// from the lower one's start.
+fn weighted_slot(gap: f64) -> Loop2 {
+    let (r, l) = (5.0, 20.0);
+    let upper = Vec2::new(l, 0.0) + Vec2::new(0.6, 0.8) * gap;
+    let after = upper + Vec2::new(-0.8 * gap, r + 0.6 * gap);
+    Loop2 {
+        segs: vec![
+            Seg2::Line { a: Vec2::new(0.0, -r), b: Vec2::new(l - 0.6 * gap, -r - 0.8 * gap) },
+            weighted_quarter(Vec2::new(l, 0.0), r, 3),
+            weighted_quarter(upper, r, 0),
+            Seg2::Line { a: after, b: Vec2::new(0.0, r) },
+            Seg2::Line { a: Vec2::new(0.0, r), b: Vec2::new(0.0, -r) },
+        ],
+    }
+}
+
+/// #23836 with #34064: a weighted spline whose ends miss their neighbours by a hair, as the sketch
+/// takes them for one corner, tapered as the outline and as a hole in a plate, and without a taper,
+/// as the straight side of a two-sided extrusion is built.
+///
+/// By hand: `d` inside the slot of length L = 20 and radius R = 5 lies the rectangle L - d by
+/// 2 (R - d) and half a circle of radius R - d, also for `d` below 0, where the corners at x = 0
+/// are closed by the lines run on. With d = z·tan(taper) over the height H = 3 the volume is the
+/// integral of `2 (L - d)(R - d) + π (R - d)² / 2`, a cubic in H that Simpson's rule has exactly.
+/// The plate is 45 by 30, `d` inside it (45 - 2 d)(30 - 2 d). Its hole leans the other way.
+///
+/// The chords lie within 0.01 mm of the curve, 5π long, so a volume is at most 0.01·5π·3 = 0.48
+/// off, and the ends, moved by `gap` on an outline of 66 mm, add 66·3·gap.
+#[test]
+fn tapers_of_weighted_splines_that_miss_their_neighbours_by_a_hair() {
+    let h = 3.0;
+    let simpson = |area: &dyn Fn(f64) -> f64, taper: f64| {
+        let d = -h * taper.det_tan();
+        h / 6.0 * (area(0.0) + 4.0 * area(0.5 * d) + area(d))
+    };
+    let slot = |d: f64| 2.0 * (20.0 - d) * (5.0 - d) + 0.5 * PI * (5.0 - d) * (5.0 - d);
+    let plate = |d: f64| (45.0 - 2.0 * d) * (30.0 - 2.0 * d);
+    let edge = Loop2::polygon(&[Vec2::new(-10.0, -15.0), Vec2::new(35.0, -15.0), Vec2::new(35.0, 15.0), Vec2::new(-10.0, 15.0)]);
+    let mut wrong = Vec::new();
+    for gap in [0.0, 5e-8, 5e-7, 2.5e-6, 1.1e-5, 9e-5, 2.4e-4] {
+        let outline = Region2 { outer: weighted_slot(gap), holes: vec![] };
+        let hole = Region2 { outer: edge.clone(), holes: vec![weighted_slot(gap).reversed()] };
+        for taper in [0.0, -0.1, 0.1] {
+            let cases = [("outline", &outline, simpson(&slot, taper)), ("hole", &hole, simpson(&plate, taper) - simpson(&slot, -taper))];
+            for (what, region, want) in cases {
+                let made = extrude_tapered(&Plane::XY, region, h, 1.0, taper, crate::DraftCorner::default());
+                match made.and_then(|body| measure(&body)) {
+                    Ok(got) if (got.volume - want).abs() < 0.48 + 198.0 * gap => {}
+                    Ok(got) => wrong.push(format!("{what}, taper {taper}, gap {gap:e}: {} for {want}", got.volume)),
+                    Err(e) => wrong.push(format!("{what}, taper {taper}, gap {gap:e}: {e}")),
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #23836 with #34064: whichever chords a tapered extrusion takes a weighted piece in, the finer
+/// ones or the coarser of its second try, they start and end where its neighbours do, and every
+/// corner of them lies as near the curve's own as the gap that was closed, also where the kernel
+/// takes ends that far apart for one.
+#[test]
+fn the_chords_of_a_weighted_piece_meet_the_neighbours_it_missed() {
+    use cad_geom::rational_piece::{chord_points, even_chord_points};
+    for gap in [5e-7, 9e-5] {
+        for chords in [chord_points, even_chord_points] {
+            let plate = Loop2::polygon(&[Vec2::new(-10.0, -15.0), Vec2::new(35.0, -15.0), Vec2::new(35.0, 15.0), Vec2::new(-10.0, 15.0)]);
+            for (outer, holes) in [(weighted_slot(gap), vec![]), (plate, vec![weighted_slot(gap).reversed()])] {
+                let region = Region2 { outer, holes };
+                let taken = crate::build::oriented_to_taper(&region, chords).unwrap();
+                for l in taken.loops() {
+                    let segs = &l.lp.segs;
+                    assert!(segs.iter().all(|s| matches!(s, Seg2::Line { .. })));
+                    for (i, s) in segs.iter().enumerate() {
+                        let next = &segs[(i + 1) % segs.len()];
+                        assert!(s.end().dist(next.start()) <= 1e-12, "gap {gap:e}, {i}: {s:?} then {next:?}");
+                        let q = s.start();
+                        if q.x > 20.01 && q.y.abs() < 5.01 {
+                            assert!((q.dist(Vec2::new(20.0, 0.0)) - 5.0).abs() <= 2.0 * gap, "{q:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A weighted profile whose finer chords are refused is built from the coarser ones, and one whose
+/// build was stopped is not built again (the review).
+#[test]
+fn stopped_work_is_not_tried_again_in_other_chords() {
+    let tries = |weighted: bool, error: KernelError| {
+        let tried = Cell::new(0);
+        let made: Result<()> = crate::build::in_either_chords(weighted, |_| {
+            tried.set(tried.get() + 1);
+            Err(error.clone())
+        });
+        assert_eq!(made.unwrap_err().to_string(), error.to_string());
+        tried.get()
+    };
+    assert_eq!(tries(true, KernelError::Failed("walls".into())), 2);
+    assert_eq!(tries(false, KernelError::Failed("walls".into())), 1);
+    assert_eq!(tries(true, KernelError::Stopped("walls: cancelled".into())), 1);
+}

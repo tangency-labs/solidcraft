@@ -181,6 +181,7 @@ fn wall_regions(curves: &[Vec<Seg2>], inside: f64, outside: f64, stray: f64, alo
     if segs.is_empty() {
         return Err(bad("a thin wall needs at least one curve"));
     }
+    let segs = weighted_in_chords(segs, inside, outside, along)?;
     let chains = chains(&segs, along)?;
     // Every segment's offsets, both sides: a wall thicker than a free-form curve bends is
     // refused here, whichever way its chain is then built.
@@ -228,6 +229,34 @@ fn wall_regions(curves: &[Vec<Seg2>], inside: f64, outside: f64, stray: f64, alo
         regions.sort_by_key(|(first, _, _)| *first);
     }
     Ok(regions.into_iter().map(|(_, region, closed)| (region, closed)).collect())
+}
+
+/// `segs` with each weighted spline piece in chords where the wall is thicker than its tightest
+/// bend: it has no offset of its own there, but its chords still have a wall, as a curve the sketch
+/// draws in chords does. Which side is inside is the way its chain runs, so the chains say it.
+fn weighted_in_chords(segs: Vec<(usize, Seg2)>, inside: f64, outside: f64, along: bool) -> Result<Vec<(usize, Seg2)>> {
+    let weighted = |s: &Seg2| matches!(s, Seg2::Rational { .. });
+    if !segs.iter().any(|(_, s)| weighted(s)) {
+        return Ok(segs);
+    }
+    let bent: Vec<Seg2> = chains(&segs, along)?
+        .iter()
+        .flat_map(|c| &c.segs)
+        .filter(|s| weighted(s) && (offset_seg(s, inside).is_err() || offset_seg(s, -outside).is_err()))
+        .copied()
+        .collect();
+    let mut out = Vec::with_capacity(segs.len());
+    for (k, s) in segs {
+        let is_bent = bent.contains(&s) || bent.contains(&s.reversed());
+        match is_bent.then(|| cad_geom::rational_piece::even_chord_points(&s)).flatten() {
+            Some(points) => out.extend(points.iter().zip(points.iter().skip(1)).map(|(a, b)| (k, Seg2::Line { a: *a, b: *b }))),
+            None => out.push((k, s)),
+        }
+        if out.len() > MAX_THIN_SEGMENTS {
+            return Err(SketchError::TooLarge);
+        }
+    }
+    Ok(out)
 }
 
 /// A thin wall with the space it goes round, for closing that space at an end of an extrude.

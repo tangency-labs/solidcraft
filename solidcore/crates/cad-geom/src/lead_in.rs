@@ -167,8 +167,8 @@ impl LeadIn {
         Some((corner + out * (radius / det::sin(self.half)), radius))
     }
 
-    /// The round that ends at `a` and `b` as polynomial Béziers, for what has no weighted curve of
-    /// its degree (a profile's segments). Piece `i` covers `i` to `i + 1` of the [`PIECES`] equal
+    /// The round that ends at `a` and `b` as polynomial Béziers, for what takes no weighted curve of
+    /// its degree, and for a profile's segments. Piece `i` covers `i` to `i + 1` of the [`PIECES`] equal
     /// parts of the round's own parameter. It has the round's place and first four derivatives at
     /// both its ends, so the pieces join as smoothly as the round runs, and between them, on corners
     /// of 10 to 170 degrees, it stays within 6e-9 radii of the round for lead-ins a third to twice

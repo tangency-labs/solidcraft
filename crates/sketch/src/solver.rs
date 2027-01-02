@@ -599,8 +599,9 @@ impl State<'_> {
                     return q.dist(p.first().copied().unwrap_or_default());
                 }
                 let nurbs = self.nurbs(c);
-                // A general weighted spline has no Seg2 form. Its display chords pull an
-                // on-curve point off the spline, including points used as Break/Trim boundaries.
+                // A weighted spline is read from its record: one drawn in chords has no Seg2 form, and
+                // its display chords pull an on-curve point off the spline, including points used as
+                // Break/Trim boundaries.
                 if let Some(record) =
                     nurbs.as_ref().and_then(|n| self.memoized(c, |m| &mut m.records, spline_memo::record_size, || n.rational_record(&p, *degree)))
                 {
@@ -702,7 +703,12 @@ impl State<'_> {
                     return Vec::new();
                 }
                 if let Some(nurbs) = self.nurbs(c) {
-                    nurbs.segs(&p, *degree).unwrap_or_default()
+                    // A lead-in round has none here: it is read from its record, or from the
+                    // pieces that stand for it ([`State::pieces`]).
+                    match self.sk.curves.get(c) {
+                        Some(curve) if curve.kind.lead_in().is_none() => nurbs.segs_as(&p, *degree, curve.chords).unwrap_or_default(),
+                        _ => Vec::new(),
+                    }
                 } else if *control && *periodic {
                     let pieces = crate::nurbs::closed_control_beziers(&p, *degree).unwrap_or_default();
                     pieces.iter().filter_map(|span| solidcraft_geom::bezier(span)).collect()
@@ -747,7 +753,8 @@ impl State<'_> {
             let at = |i: usize, t: f64| segs.get(i).map(|seg| (seg.point_at(t), seg.derivative(t)));
             return turning_gap(segs.len(), &at, &|i| segs.get(i).map_or(f64::INFINITY, piece_reach), other);
         }
-        // A general weighted spline has no exact pieces: its record, from knot to knot.
+        // A weighted spline drawn in chords ([`crate::Curve::chords`]) gives no exact pieces, and
+        // neither does a lead-in round of a corner: its record, from knot to knot.
         let CurveKind::Spline { pts, control, periodic, degree, .. } = &self.sk.curves.get(f)?.kind else { return None };
         let nurbs = self.nurbs(f)?;
         let p = self.spline_points(pts, *periodic && !*control);
@@ -875,8 +882,8 @@ impl State<'_> {
         }
     }
     /// Direction of curve `c` where it passes nearest `q` (not of unit length), read from its
-    /// exact pieces, or for a general weighted spline (no `Seg2` form) from its rational curve,
-    /// as [`State::freeform_dist`] reads it.
+    /// exact pieces, or for a weighted spline from its rational curve, as
+    /// [`State::freeform_dist`] reads it.
     fn direction_nearest(&self, c: usize, q: Vec2) -> Option<Vec2> {
         if let (Some(CurveKind::Spline { pts, control, periodic, degree, .. }), Some(n)) = (self.sk.curves.get(c).map(|c| &c.kind), self.nurbs(c)) {
             let p = self.spline_points(pts, *periodic && !*control);

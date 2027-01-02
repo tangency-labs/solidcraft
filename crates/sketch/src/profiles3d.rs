@@ -279,6 +279,7 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
                         spline_handle_of: None,
                         spline_control_polygon_of: None,
                         cut_from: None,
+                        chords: false,
                     });
                 }
                 continue;
@@ -319,6 +320,7 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
                 spline_handle_of: None,
                 spline_control_polygon_of: None,
                 cut_from: None,
+                chords: false,
             });
         }
         if bad {

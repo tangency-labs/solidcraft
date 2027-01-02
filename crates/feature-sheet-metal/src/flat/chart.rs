@@ -203,6 +203,12 @@ impl Labels {
                 }
                 Seg2::Bezier { n, p }
             }
+            (Labels::Roll, Seg2::Rational { n, mut p, w }) => {
+                for q in p.iter_mut().take(usize::from(n) + 1) {
+                    *q = swap(*q);
+                }
+                Seg2::Rational { n, p, w }
+            }
         }
     }
 }
@@ -248,6 +254,14 @@ fn rebuilt(s: &Seg2, curve: &Curve2) -> Option<Seg2> {
             }
             Some(Seg2::Bezier { n, p })
         }
+        // a rational piece keeps its weights: the homogeneous points' own, mapped with them
+        (Seg2::Rational { n, mut p, mut w }, _) if h.len() == usize::from(n) + 1 && h.len() <= p.len() => {
+            for ((q, k), c) in p.iter_mut().zip(w.iter_mut()).zip(&h) {
+                *q = point(c);
+                *k = c[2];
+            }
+            Some(Seg2::Rational { n, p, w })
+        }
         _ => None,
     }
 }
@@ -271,6 +285,22 @@ mod tests {
     use cad_geom::det;
     use cad_geom::det::DetMath;
     use solidcraft_math::prelude::*;
+
+    /// #34064: a rational piece laid flat by a linear chart comes back a rational piece with
+    /// the chart's points and the homogeneous weights, not refused.
+    #[test]
+    fn a_rational_span_is_rebuilt_with_its_weights() {
+        let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
+        let mut w = [0.0; cad_values::MAX_BEZIER_CTRL];
+        let h = [[0.0, 0.0, 1.0], [20.0, 20.0, 2.0], [40.0, 20.0, 2.0], [30.0, 0.0, 1.0]];
+        for (i, c) in h.iter().enumerate() {
+            p[i] = Vec2::new(c[0] / c[2], c[1] / c[2]);
+            w[i] = c[2];
+        }
+        let source = Seg2::Rational { n: 3, p, w };
+        let got = super::rebuilt(&source, &super::bezier(&h)).unwrap();
+        assert_eq!(got, source);
+    }
 
     fn from_angle(a: f64) -> Vec2 {
         Vec2::from_angle(a)

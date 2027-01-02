@@ -342,6 +342,12 @@ pub fn validate_custom_regions(cmd: &str, regions: &[Region2]) -> Result<()> {
                         let count = usize::from(n).saturating_add(1);
                         count <= p.len() && p.iter().take(count).all(|pt| point_ok(*pt))
                     }
+                    Seg2::Rational { n, p, w } => {
+                        let count = usize::from(n).saturating_add(1);
+                        count <= p.len()
+                            && p.iter().take(count).all(|pt| point_ok(*pt))
+                            && w.iter().take(count).all(|weight| weight.is_finite() && *weight > 0.0)
+                    }
                 };
                 if !valid {
                     return Err(bad(cmd, "custom section contains non-finite or out-of-range coordinates"));

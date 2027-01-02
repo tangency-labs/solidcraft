@@ -41,6 +41,7 @@ use crate::nurbs::crv_basic::CONIC_ANGLE_TOL_DEG;
 use crate::nurbs::crv_common::DEFAULT_ANGLE_TOL;
 
 mod crossing;
+mod rational_area;
 
 pub use crossing::{loop_crosses, loops_meet, near_miss};
 pub use crossing::{on_arc, on_seg};
@@ -211,6 +212,16 @@ pub enum Seg2 {
         n: u8,
         /// Its control points (the tail past `n` unused).
         p: [Point2; MAX_BEZIER_CTRL],
+    },
+    /// The rational Bézier of degree `n` (3 ..= [`MAX_BEZIER_DEGREE`]) over `p[0..=n]` with
+    /// positive weights `w[0..=n]`: a knot span of a weighted spline of any degree.
+    Rational {
+        /// Its degree.
+        n: u8,
+        /// Its control points (the tail past `n` unused).
+        p: [Point2; MAX_BEZIER_CTRL],
+        /// Their weights (the tail past `n` unused).
+        w: [f64; MAX_BEZIER_CTRL],
     },
 }
 
@@ -553,7 +564,7 @@ impl Seg2 {
                 ..
             } => center + unit(start) * radius,
             Seg2::Cubic { p0, .. } => p0,
-            Seg2::Bezier { p, .. } => p[0],
+            Seg2::Bezier { p, .. } | Seg2::Rational { p, .. } => p[0],
         }
     }
 
@@ -569,7 +580,9 @@ impl Seg2 {
                 sweep,
             } => center + unit(start + sweep) * radius,
             Seg2::Cubic { p3, .. } => p3,
-            Seg2::Bezier { n, p } => p.get(usize::from(n)).copied().unwrap_or(Vec2::UNDEF),
+            Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => {
+                p.get(usize::from(n)).copied().unwrap_or(Vec2::UNDEF)
+            }
         }
     }
 
@@ -591,7 +604,7 @@ impl Seg2 {
                     *p += shift;
                 }
             }
-            Self::Bezier { p, .. } => {
+            Self::Bezier { p, .. } | Self::Rational { p, .. } => {
                 for q in p {
                     *q += shift;
                 }
@@ -627,7 +640,7 @@ impl Seg2 {
                     *p = at(*p);
                 }
             }
-            Self::Bezier { p, .. } => {
+            Self::Bezier { p, .. } | Self::Rational { p, .. } => {
                 for q in p {
                     *q = at(*q);
                 }
@@ -668,6 +681,15 @@ impl Seg2 {
                     used.reverse();
                 }
                 Seg2::Bezier { n, p }
+            }
+            Seg2::Rational { n, mut p, mut w } => {
+                if let Some(used) = p.get_mut(..=usize::from(n)) {
+                    used.reverse();
+                }
+                if let Some(used) = w.get_mut(..=usize::from(n)) {
+                    used.reverse();
+                }
+                Seg2::Rational { n, p, w }
             }
         }
     }
@@ -721,6 +743,11 @@ impl Seg2 {
             Seg2::Bezier { n, ref p } => {
                 vec![bezier_points(n, p)?.iter().map(|q| h(*q, 1.0)).collect()]
             }
+            Seg2::Rational { n, ref p, ref w } => vec![bezier_points(n, p)?
+                .iter()
+                .zip(w)
+                .map(|(q, k)| h(*q, *k))
+                .collect()],
         })
     }
 
@@ -834,6 +861,15 @@ impl Seg2 {
                 let size = (p.abs() + q.abs()) * 0.5 + tri.abs() * f;
                 let tri_err = gamma(6) * (u.x * v.y).abs().max((u.y * v.x).abs());
                 Some((value, gamma(8) * size + tri.abs() * fb + tri_err * f))
+            }
+            Seg2::Rational { n, ref p, ref w } => {
+                let controls: Vec<[f64; 3]> = p
+                    .iter()
+                    .zip(w)
+                    .take(usize::from(n) + 1)
+                    .map(|(q, k)| [q.x, q.y, *k])
+                    .collect();
+                rational_area::green(&controls)
             }
             Seg2::Cubic { .. } | Seg2::Bezier { .. } => {
                 let span = self.spans()?.pop()?;
@@ -1806,6 +1842,15 @@ pub fn check_regions<'a>(
                 }
                 Seg2::Bezier { n, ref p } => bezier_points(n, p)
                     .is_some_and(|q| q.iter().copied().all(finite) && apart(s.start(), s.end())),
+                Seg2::Rational { n, ref p, ref w } => {
+                    n >= 3
+                        && bezier_points(n, p).is_some_and(|q| {
+                            q.iter().copied().all(finite) && apart(s.start(), s.end())
+                        })
+                        && w.iter()
+                            .take(usize::from(n) + 1)
+                            .all(|k| k.is_finite() && *k > 1e-9 && *k < 1e9)
+                }
             };
             if !ok {
                 return Err(if s.is_line_or_arc() {
@@ -2196,6 +2241,21 @@ pub fn seg_on_frame(frame: &Frame, level: f64, seg: &Seg2) -> Option<PlacedSeg> 
                     p.iter()
                         .take(degree + 1)
                         .map(|&q| weighted(q, 1.0))
+                        .collect(),
+                )
+            })
+        }
+        Seg2::Rational { n, p, w } => {
+            let degree = usize::from(n);
+            ((1..=MAX_BEZIER_DEGREE).contains(&degree)
+                && w.iter().take(degree + 1).all(|k| k.is_finite() && *k > 0.0))
+            .then(|| {
+                nurbs(
+                    degree,
+                    p.iter()
+                        .zip(w)
+                        .take(degree + 1)
+                        .map(|(&q, k)| weighted(q, k))
                         .collect(),
                 )
             })

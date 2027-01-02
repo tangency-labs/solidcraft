@@ -1661,6 +1661,56 @@ fn a_spline_guide_rail_builds_when_a_section_meets_it_between_fit_points() {
     }
 }
 
+/// A weighted spline as a guide rail (#34064) meets a section between its samples as an arc does
+/// (#35852). The rail is a quarter circle of radius 10 from (0, 0) over to (10 √2, 0), a cubic
+/// whose weights are even or 1e6 apart (the same curve): it crosses x = 6 at
+/// y = √(100 − (6 − 5√2)²) − 5√2 = 2.8714, its samples 0.0024 mm under that, three times what the
+/// loft allows. The loft builds, with its corner there.
+///
+/// Its volume by hand: the outline (area 2) keeps its corner on the rail while its centroid, 4/3
+/// above the corner at both ends, runs straight from one section to the other. So at x it is
+/// scaled by 1 - (rail(x) - 2.8714 x / 6) / (4/3), and the integral of 2 scale² from 0 to 6 is
+/// 5.8284. The samples of either rail are within 0.01 mm of the circle; a rail 0.01 mm higher
+/// halfway gives 5.7582.
+#[test]
+fn a_weighted_spline_guide_rail_builds_when_a_section_meets_it_between_samples() {
+    let half = 50f64.sqrt();
+    let height = (100.0 - (6.0 - half) * (6.0 - half)).sqrt() - half;
+    let loft = |command: &str, curve: Value, id: &str| {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail"}));
+        run(&mut s, command, curve);
+        run(&mut s, "sketch.finish", json!({}));
+        for (name, x, y) in [("Start", 0.0, 0.0), ("Middle", 6.0, height)] {
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": x, "name": name}));
+            run(&mut s, "sketch.line", json!({"points": [[y, 0], [y + 2.0, 1], [y + 2.0, -1]], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let sections = json!([{"sketch": "Start"}, {"sketch": "Middle"}]);
+        run(&mut s, "solid.loft", json!({"sections": sections, "rails": [{"sketch": "Rail", "curves": [id]}], "body_name": "B"}));
+        let world = s.world_state().unwrap();
+        let body = &world.body("B").unwrap().body;
+        assert_eq!(solidcraft_kernel::failing_check(body).unwrap(), solidcraft_kernel::Checked::Passed);
+        let crossing = Vec3::new(6.0, height, 0.0);
+        let corners: Vec<_> = body.try_record().unwrap().vertices.iter().map(|v| Vec3::from(v.point)).collect();
+        assert!(corners.iter().any(|c| (*c - crossing).length() < 1e-6), "no corner at {crossing:?}: {corners:?}");
+        measure(&s, "B").volume
+    };
+    let by_hand = |what: &str, volume: f64| assert!((volume - 5.8284).abs() < 0.0703, "{what}: {volume}");
+    let along_arc = loft("sketch.arc.three_point", json!({"start": [0, 0], "through": [half, 10.0 - half], "end": [2.0 * half, 0], "id": "a"}), "a");
+    by_hand("arc", along_arc);
+    // The conic (0, 0), (5√2, 5√2), (10√2, 0) of weight 1/√2, raised to a cubic.
+    let root = std::f64::consts::SQRT_2;
+    let (near, inner) = (root * half / (1.0 + root), (1.0 + root) / 3.0);
+    let points = json!([[0, 0], [near, near], [2.0 * half - near, near], [2.0 * half, 0]]);
+    for ratio in [1.0, 0.01] {
+        let weights = [1.0, inner * ratio, inner * ratio * ratio, ratio * ratio * ratio];
+        let spline = json!({"points": points, "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1, 1], "weights": weights});
+        let volume = loft("sketch.spline.control_knots", spline, "s1");
+        by_hand(&format!("weights {ratio} apart"), volume);
+    }
+}
+
 /// The connector dots of a loft along a rail lie on the body's seam: they are paired by the rail as
 /// the body took it. Circles of radius 48 at z = 0 and 100 and one between them at z = 20.165, along
 /// an arc that leans 40 degrees round the axis and bulges 6 mm. A rail meets a section within 1e-4 of

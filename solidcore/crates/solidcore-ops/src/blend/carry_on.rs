@@ -294,6 +294,16 @@ fn region_bounds_2d(region: &Region2) -> Option<([f64; 2], [f64; 2])> {
                     include(pt);
                 }
             }
+            Seg2::Rational { n, p, w } => {
+                let count = usize::from(n) + 1;
+                // Within its control points' box only where every weight is positive.
+                if !w.get(..count)?.iter().all(|w| w.is_finite() && *w > 0.0) {
+                    return None;
+                }
+                for &pt in p.get(..count)? {
+                    include(pt);
+                }
+            }
         }
     }
     any.then_some((min, max))

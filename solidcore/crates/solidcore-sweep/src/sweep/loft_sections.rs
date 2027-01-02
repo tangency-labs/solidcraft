@@ -123,6 +123,9 @@ const MIN_SWEEP: f64 = 1e-9;
 /// The least step between two cuts of one segment, and between a cut and the segment's ends,
 /// when lone vertices land on the same point of it.
 const CUT_GAP: f64 = 1e-9;
+/// The least and the greatest parameter of a cut of a rational piece ([`cut_gap`]), just inside its
+/// ends: the greatest is the number next to 1.
+const RATIONAL_CUTS: (f64, f64) = (f64::EPSILON * f64::EPSILON, 1.0 - 0.5 * f64::EPSILON);
 /// A first derivative is one across a joint where its two sides differ by no more than this
 /// fraction of the longer one ([`runs`]). It is the measure the drop's knot-line rule
 /// reads a surface as `C1` by ([`EFF_ZERO_SQRT`], the `JUMP` of
@@ -400,6 +403,12 @@ fn derivative(s: &Seg2, t: f64) -> Vec2 {
         Seg2::Bezier { .. } => {
             span(s).map_or(Vec2::new(f64::NAN, f64::NAN), |sp| span_derivative(&sp, t))
         }
+        Seg2::Rational { n, p, w } => {
+            let p = p.map(|q| cad_values::Vec2::new(q.x, q.y));
+            cad_geom::rational_piece::derivatives(n, &p, &w, t, 1)
+                .and_then(|d| d.first().copied())
+                .map_or(Vec2::new(f64::NAN, f64::NAN), |d| Vec2::new(d.x, d.y))
+        }
     }
 }
 
@@ -410,7 +419,9 @@ fn controls(s: &Seg2) -> Vec<Point2> {
         Seg2::Arc { .. } => Vec::new(),
         Seg2::Cubic { p0, p1, p2, p3 } => vec![p0, p1, p2, p3],
         Seg2::Conic { a, apex, b, .. } => vec![a, apex, b],
-        Seg2::Bezier { n, p } => p.get(..=usize::from(n)).unwrap_or(p.as_slice()).to_vec(),
+        Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => {
+            p.get(..=usize::from(n)).unwrap_or(p.as_slice()).to_vec()
+        }
     }
 }
 
@@ -447,17 +458,36 @@ fn integrate(f: impl Fn(f64) -> f64) -> f64 {
     sum
 }
 
+/// A rational piece as `cad_geom`'s segment, whose integrals settle wherever its weights crowd the
+/// curve in its parameter, where [`integrate`]'s fixed pieces do not (#34064). `None` for the
+/// other kinds.
+fn rational(s: &Seg2) -> Option<cad_values::Seg2> {
+    let Seg2::Rational { n, p, w } = *s else {
+        return None;
+    };
+    let p = p.map(|q| cad_values::Vec2::new(q.x, q.y));
+    Some(cad_values::Seg2::Rational { n, p, w })
+}
+
+/// [`rational`] the other way.
+fn from_rational(s: &cad_values::Seg2) -> Option<Seg2> {
+    let cad_values::Seg2::Rational { n, p, w } = *s else {
+        return None;
+    };
+    let p = p.map(|q| Vec2::new(q.x, q.y));
+    Some(Seg2::Rational { n, p, w })
+}
+
 /// A segment's length.
 fn length(s: &Seg2) -> f64 {
-    match *s {
-        Seg2::Line { a, b } => dist(a, b),
-        Seg2::Arc { radius, sweep, .. } => (radius * sweep).abs(),
-        _ => integrate(|t| len(derivative(s, t))),
-    }
+    length_to(s, 1.0)
 }
 
 /// The length of a segment from its start to its parameter `t` (in [0, 1]); at 1, [`length`].
 fn length_to(s: &Seg2, t: f64) -> f64 {
+    if let Some(l) = rational(s).and_then(|r| cad_geom::rational_piece::length_to(&r, t)) {
+        return l;
+    }
     match *s {
         Seg2::Line { a, b } => dist(a, b) * t,
         Seg2::Arc { radius, sweep, .. } => (radius * sweep).abs() * t,
@@ -499,6 +529,24 @@ fn param_at(s: &Seg2, d: f64, l: f64) -> f64 {
         };
     }
     t
+}
+
+/// How near its ends a parameter of `s` is its end: [`CUT_GAP`], and for a rational piece only at
+/// them, as weights far apart crowd nearly all of its length into less than that (#34064). Whether
+/// its point there is as good as a vertex is then said by lengths alone ([`MIN_EDGE`]).
+fn cut_gap(s: &Seg2) -> f64 {
+    match s {
+        Seg2::Rational { .. } => 0.0,
+        _ => CUT_GAP,
+    }
+}
+
+/// `t` held inside `s` for a cut: [`cut_gap`] from its ends, and never at them. `None` where that
+/// leaves no room, or `t` is not a number.
+fn held_inside(s: &Seg2, t: f64) -> Option<f64> {
+    let (gap, (least, most)) = (cut_gap(s), RATIONAL_CUTS);
+    let (low, high) = (least.max(gap), most.min(1.0 - gap));
+    (low <= high && !t.is_nan()).then(|| t.max(low).min(high))
 }
 
 /// A homogeneous span split at `t` by de Casteljau: its left and right control points.
@@ -600,7 +648,15 @@ fn split_at(s: &Seg2, t: f64) -> Option<(Seg2, Seg2)> {
             let (l, r) = split_span(&span(s)?, t);
             Some((bezier(s, &l)?, bezier(s, &r)?))
         }
+        Seg2::Rational { .. } => Some((rational_between(s, 0.0, t)?, rational_between(s, t, 1.0)?)),
     }
+}
+
+/// The piece of a rational segment between two of its parameters. It is mixed as `(1 − t) a + t b`,
+/// which keeps its digits where the weights crowd the curve into the last 1e-13 of `t`;
+/// `a + (b − a) t` does not.
+fn rational_between(s: &Seg2, from: f64, to: f64) -> Option<Seg2> {
+    from_rational(&cad_geom::rational_piece::between(&rational(s)?, from, to)?)
 }
 
 /// How many times its own length a loop must lie from the plane's origin before its area and
@@ -614,7 +670,8 @@ fn reach(s: &Seg2) -> f64 {
         Seg2::Arc { radius, sweep, .. } => (radius * sweep).abs(),
         Seg2::Cubic { p0, p1, p2, p3 } => dist(p0, p1) + dist(p1, p2) + dist(p2, p3),
         Seg2::Conic { a, apex, b, .. } => dist(a, apex) + dist(apex, b),
-        Seg2::Bezier { n, p } => p
+        // a rational piece's too: with positive weights its de Casteljau steps cut corners
+        Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => p
             .windows(2)
             .take(usize::from(n))
             .map(|w| match *w {
@@ -687,6 +744,12 @@ pub(super) fn centroid(segs: &[Seg2]) -> Point2 {
             sy += y;
         } else if let Some((x, y)) = conic_moments(s, &chord) {
             // Exact: a high weight crowds the arc into a sliver of its parameter range.
+            sx += x;
+            sy += y;
+        } else if let Some([x, y]) =
+            rational(s).and_then(|r| cad_geom::profile::rational_first_moments(&r))
+        {
+            // Settled as its [`length`] is (else the caller's own sum, below).
             sx += x;
             sy += y;
         } else {
@@ -888,6 +951,11 @@ impl Traced {
                         let pieces = (conic(&l)?, conic(&r)?);
                         rest_h = Some(r);
                         pieces
+                    }
+                    // by the segment's own parameters: `u` rounds to 1 for two cuts close to its
+                    // end, where weights far apart can still hold much of its length
+                    None if matches!(s, Seg2::Rational { .. }) => {
+                        (rational_between(s, done, t)?, rational_between(s, t, 1.0)?)
                     }
                     None => split_at(&rest, u)?,
                 };
@@ -1248,8 +1316,8 @@ impl Cursor<'_, '_> {
             let l = *self.side.len.get(self.seg)?;
             let next = wrap(self.seg + 1, n);
             if d < self.before + l || next == wrap(self.end, n) {
-                let t = param_at(self.side.segs.get(self.seg)?, d - self.before, l);
-                return Some((self.seg, t.clamp(1e-9, 1.0 - 1e-9)));
+                let s = self.side.segs.get(self.seg)?;
+                return Some((self.seg, held_inside(s, param_at(s, d - self.before, l))?));
             }
             self.before += l;
             self.seg = next;
@@ -4532,11 +4600,12 @@ fn started_at(l: &Traced, e: usize, t: f64) -> Option<Traced> {
     } else {
         t
     };
-    let mut out = if t <= CUT_GAP {
+    let gap = cut_gap(seg);
+    let mut out = if t <= gap {
         let mut c = l.clone();
         c.rotate_left(e);
         c
-    } else if t >= 1.0 - CUT_GAP {
+    } else if t >= 1.0 - gap {
         let mut c = l.clone();
         c.rotate_left(wrap(e + 1, n));
         c
@@ -5820,6 +5889,139 @@ mod tests {
         });
     }
 
+    /// #34064: the cubic of `a_cut_carried_to_a_cubic_lands_at_its_share_of_the_length` with
+    /// weights 1, r, r², r³, r = 0.002: the same curve, crowded into the end of its parameter
+    /// (`t = u / (r (1 − u) + u)` for the cubic's u). A cut carried to it lands at half its length
+    /// too, and a section of it has the same length, length to a point and centroid as with the
+    /// plain cubic. Summed over fixed pieces of the parameter, the length is short of the chord's 40.
+    #[test]
+    fn a_cut_carried_to_a_crowded_rational_piece_lands_at_its_share_of_the_length() {
+        let ctrl = [p(0.0, 0.0), p(5.0, -8.0), p(12.0, -3.0), p(40.0, 0.0)];
+        let [p0, p1, p2, p3] = ctrl;
+        let plain = Seg2::Cubic { p0, p1, p2, p3 };
+        let n = crate::prism::profile::MAX_BEZIER_CTRL;
+        let (mut q, mut w) = (vec![p(0.0, 0.0); n], vec![0.0; n]);
+        q[..4].copy_from_slice(&ctrl);
+        w[..4].copy_from_slice(&[1.0, 0.002, 4e-6, 8e-9]);
+        let crowded = Seg2::Rational {
+            n: 3,
+            p: q.try_into().unwrap(),
+            w: w.try_into().unwrap(),
+        };
+        assert!((length(&crowded) - length(&plain)).abs() < 1e-9);
+        for u in [0.2, 0.5, 0.9] {
+            let t = u / (0.002 * (1.0 - u) + u);
+            assert!((length_to(&crowded, t) - length_to(&plain, u)).abs() < 1e-8);
+        }
+        let section = |bottom: Seg2| {
+            centroid(&[
+                bottom,
+                line((40.0, 0.0), (40.0, 20.0)),
+                line((40.0, 20.0), (0.0, 20.0)),
+                line((0.0, 20.0), (0.0, 0.0)),
+            ])
+        };
+        assert!(dist(section(crowded), section(plain)) < 1e-9);
+        carried_cut_lands_at_half_the_length(crowded);
+    }
+
+    /// A straight bottom from (0, 0) to (40, 0), a rational cubic whose weights 10⁻⁶, 10⁶, 10⁶, 10⁻⁶ hold
+    /// it by its inner points 1 and 2 (or 38 and 39) for nearly all of its parameter: half its
+    /// length, x = 20, is 3.7·10⁻¹³ from the parameter's end (or start). A vertex carried there by
+    /// length, and a loop started there, are at x = 20, not a parameter gap of 10⁻⁹ from the end
+    /// (x = 2.013) or at the end itself.
+    #[test]
+    fn a_cut_at_half_the_length_of_a_piece_crowded_at_an_end_lands_there() {
+        let n = crate::prism::profile::MAX_BEZIER_CTRL;
+        for inner in [[1.0, 2.0], [38.0, 39.0]] {
+            let (mut q, mut w) = (vec![p(0.0, 0.0); n], vec![0.0; n]);
+            q[..4].copy_from_slice(&[0.0, inner[0], inner[1], 40.0].map(|x| p(x, 0.0)));
+            w[..4].copy_from_slice(&[1e-6, 1e6, 1e6, 1e-6]);
+            let bottom = Seg2::Rational {
+                n: 3,
+                p: q.try_into().unwrap(),
+                w: w.try_into().unwrap(),
+            };
+            let whole = length(&bottom);
+            assert!((whole - 40.0).abs() < 1e-6, "{whole}");
+            let first = vec![
+                bottom,
+                line((40.0, 0.0), (40.0, 20.0)),
+                line((40.0, 20.0), (0.0, 20.0)),
+                line((0.0, 20.0), (0.0, 0.0)),
+            ];
+            let middle = |c: Vec2| dist(c, p(20.0, 0.0)) < 1e-3;
+
+            let halves = poly(&[
+                (0.0, 0.0),
+                (20.0, 0.0),
+                (40.0, 0.0),
+                (40.0, 20.0),
+                (0.0, 20.0),
+            ]);
+            let m = match_loft_sections(&[at(0.0, first.clone()), at(10.0, halves)], 100).unwrap();
+            sound(&m);
+            assert_eq!((m[0].segs.len(), m[1].segs.len()), (5, 5));
+            let k = starts(&m[1])
+                .iter()
+                .position(|q| dist(*q, p(20.0, 0.0)) < 1e-12)
+                .unwrap();
+            let q = starts(&m[0])[k];
+            assert!(middle(q), "{inner:?}: (20, 0) runs to {q:?}");
+
+            let l = Traced {
+                segs: first,
+                from: (0..4).map(|i| vec![i]).collect(),
+                hard: Vec::new(),
+                marks: Vec::new(),
+            };
+            let from_middle = started_at(&l, 0, param_at(&bottom, 20.0, whole)).unwrap();
+            assert_eq!(from_middle.segs.len(), 5, "{inner:?}");
+            let q = from_middle.segs[0].start();
+            assert!(middle(q), "{inner:?}: started at {q:?}");
+        }
+    }
+
+    /// The same straight bottom cut twice or more, the last cuts within 2.3·10⁻¹⁶ of the parameter's
+    /// end (the review): each vertex is the bottom's own point there, by exact arithmetic, and the
+    /// pieces meet and have its length. Taken from what the cut before left, 1 − 1.1·10⁻¹⁶ after 0.3
+    /// rounds to the end itself, 0.013 further on.
+    #[test]
+    fn cuts_one_after_another_in_a_crowded_piece_land_at_their_own_parameters() {
+        let n = crate::prism::profile::MAX_BEZIER_CTRL;
+        let (mut q, mut w) = (vec![p(0.0, 0.0); n], vec![0.0; n]);
+        q[..4].copy_from_slice(&[0.0, 1.0, 2.0, 40.0].map(|x| p(x, 0.0)));
+        w[..4].copy_from_slice(&[1e-6, 1e6, 1e6, 1e-6]);
+        let bottom = Seg2::Rational {
+            n: 3,
+            p: q.try_into().unwrap(),
+            w: w.try_into().unwrap(),
+        };
+        let l = Traced {
+            segs: vec![bottom],
+            from: vec![vec![0]],
+            hard: Vec::new(),
+            marks: Vec::new(),
+        };
+        let first = (0.3, 1.3000000000009508);
+        let before = (1.0 - f64::EPSILON, 39.97470376571559);
+        let last = (0.9999999999999999, 39.987347671591166);
+        for cuts in [vec![first, last], vec![first, before, last]] {
+            let out = l
+                .cut(&[cuts.iter().map(|(t, _)| *t).collect()], &[])
+                .unwrap();
+            assert_eq!(out.segs.len(), cuts.len() + 1);
+            for (pair, (t, x)) in out.segs.windows(2).zip(&cuts) {
+                assert_eq!(pair[0].end(), pair[1].start(), "{t}");
+                let q = pair[1].start();
+                assert!(dist(q, p(*x, 0.0)) < 1e-9, "at {t}: {q:?} against {x}");
+            }
+            let long: Vec<f64> = out.segs.iter().map(length).collect();
+            assert!(long.iter().all(|l| *l > 0.01), "{long:?}");
+            assert!((long.iter().sum::<f64>() - 40.0).abs() < 1e-5, "{long:?}");
+        }
+    }
+
     /// A [`Seg2::Bezier`] whose first two control points coincide leaves towards the first one
     /// apart (the review), not along the chord, and one whose last two coincide arrives from the
     /// last one apart. The unused tail after `p[n]` is filled with a far point it must not reach.
@@ -5847,6 +6049,32 @@ mod tests {
         let arriving = bezier(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (10.0, 10.0)]);
         let t = tangent(&arriving, 1.0);
         assert!(dist(t, p(0.0, 1.0)) < 1e-12, "{t:?}");
+    }
+
+    /// A rational piece whose first two control points coincide has no derivative at its start,
+    /// and leaves towards the first one apart (the review): controls (493, 0) twice, (493, 10),
+    /// (503, 10) with weights 2e-6, 1e6, 1e6, 2e-6, so along +y. Read the other way it arrives
+    /// along -y.
+    #[test]
+    fn a_rational_piece_with_repeated_end_control_points_has_its_limiting_tangent() {
+        let piece = |q: [(f64, f64); 4]| {
+            let mut c = [p(0.0, 0.0); crate::prism::profile::MAX_BEZIER_CTRL];
+            let mut w = [0.0; crate::prism::profile::MAX_BEZIER_CTRL];
+            for (i, (x, y)) in q.into_iter().enumerate() {
+                c[i] = p(x, y);
+                w[i] = [2e-6, 1e6, 1e6, 2e-6][i];
+            }
+            Seg2::Rational { n: 3, p: c, w }
+        };
+        let q = [(493.0, 0.0), (493.0, 0.0), (493.0, 10.0), (503.0, 10.0)];
+        let leaving = piece(q);
+        assert_eq!(derivative(&leaving, 0.0), p(0.0, 0.0));
+        let t = tangent(&leaving, 0.0);
+        assert!(dist(t, p(0.0, 1.0)) < 1e-12, "{t:?}");
+        let arriving = piece([q[3], q[2], q[1], q[0]]);
+        assert_eq!(derivative(&arriving, 1.0), p(0.0, 0.0));
+        let t = tangent(&arriving, 1.0);
+        assert!(dist(t, p(0.0, -1.0)) < 1e-12, "{t:?}");
     }
 
     /// Two cuts of one conic land on the conic at their own parameters: the conic from (0, 0)

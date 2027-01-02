@@ -40,9 +40,10 @@ pub static COMMANDS: &[CommandSpec] =
              (mm). A loop is {signed_area, segments}: the outer loop runs counter-clockwise (area > 0), holes clockwise (area < 0), area of a \
              region = outer less holes, in mm2. Coordinates are in the plane's own frame (world = origin + u*x_dir + v*y_dir). Each segment is \
              exact and has a `polyline` of sampled points: line {a, b}; arc {center, radius, start_angle, end_angle, sweep, direction: ccw|cw} \
-             (radians); cubic {p0..p3}; conic {a, apex, b, w} (end weights 1); bezier {degree, points}. A plane that misses the body gives no \
-             regions ([]); a cut that can't be read exactly, or of a mesh or open body, has regions null and its reason in unmeasured. Read \
-             only: the section view and the design are unchanged",
+             (radians); cubic {p0..p3}; conic {a, apex, b, w} (end weights 1); bezier {degree, points}; rational {degree, points, weights}, a \
+             Bezier with a weight for each point. A plane that misses the body gives no regions ([]); a cut that can't be read exactly, or \
+             of a mesh or open body, has regions null and its reason in unmeasured. Read only: the section view and the design are \
+             unchanged",
         )];
 
 fn point(v: Vec2) -> Point2 {
@@ -53,7 +54,7 @@ fn polyline(s: &Seg2, tol: f64) -> Vec<Point2> {
     s.polyline(tol).into_iter().map(point).collect()
 }
 
-fn segment(s: &Seg2, tol: f64) -> SectionSegment {
+pub(super) fn segment(s: &Seg2, tol: f64) -> SectionSegment {
     let polyline = polyline(s, tol);
     match *s {
         Seg2::Line { a, b } => SectionSegment::Line { a: point(a), b: point(b), polyline },
@@ -71,6 +72,12 @@ fn segment(s: &Seg2, tol: f64) -> SectionSegment {
         Seg2::Bezier { n, p } => {
             SectionSegment::Bezier { degree: n, points: p.iter().take(usize::from(n) + 1).copied().map(point).collect(), polyline }
         }
+        Seg2::Rational { n, p, w } => SectionSegment::Rational {
+            degree: n,
+            points: p.iter().take(usize::from(n) + 1).copied().map(point).collect(),
+            weights: w.iter().take(usize::from(n) + 1).copied().collect(),
+            polyline,
+        },
     }
 }
 

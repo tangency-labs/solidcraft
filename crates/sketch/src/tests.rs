@@ -698,9 +698,9 @@ fn a_circle_tangent_to_a_spline_touches_it_at_any_size() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The same beside every kind of free-form curve, a weighted cubic spline (no exact pieces) among
-/// them, and within the last of the solver's steps before a spline's end; the tangent takes one
-/// freedom each time (#39671).
+/// The same beside every kind of free-form curve, a weighted cubic spline among them, by its exact
+/// piece and as an older design draws it (in chords, so without one), and within the last of the
+/// solver's steps before a spline's end; the tangent takes one freedom each time (#39671).
 #[test]
 fn a_small_circle_touches_every_kind_of_freeform_curve() {
     let arch = [v(0.0, 0.0), v(20.0, 40.0), v(60.0, 40.0), v(80.0, 0.0)];
@@ -710,12 +710,14 @@ fn a_small_circle_touches_every_kind_of_freeform_curve() {
         ("near the end", v(81.5, 2.2)),
         ("fit spline", v(12.0, 26.0)),
         ("weighted spline", v(12.0, 30.0)),
+        ("weighted spline in chords", v(12.0, 30.0)),
         ("closed control spline", v(12.0, 26.0)),
         ("conic", v(12.0, 26.0)),
         ("ellipse", v(12.0, 26.0)),
     ] {
         let mut sk = Sketch::new();
         let pts: Vec<usize> = arch.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+        let weighted = kind.starts_with("weighted spline");
         let curve = match kind {
             "conic" => CurveKind::Conic { a: pts[0], apex: pts[1], b: pts[3], rho: 0.5 },
             "ellipse" => CurveKind::Ellipse { c: pts[0], m: pts[3], r: 15.0 },
@@ -724,7 +726,7 @@ fn a_small_circle_touches_every_kind_of_freeform_curve() {
                 control: kind != "fit spline",
                 degree: 3,
                 periodic: kind == "closed control spline",
-                nurbs: (kind == "weighted spline").then(|| Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: weights.to_vec() }),
+                nurbs: weighted.then(|| Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: weights.to_vec() }),
                 handles: Vec::new(),
             },
         };
@@ -733,6 +735,8 @@ fn a_small_circle_touches_every_kind_of_freeform_curve() {
             p.fixed = true;
         }
         sk.curves[s].fixed = true;
+        sk.curves[s].chords = kind.ends_with("in chords");
+        assert_eq!(sk.exact_segs(s).is_none(), kind.ends_with("in chords"), "{kind}");
         let c = sk.add_circle(at, 2.0, None, None).unwrap();
         sk.add_constraint(ConstraintKind::Radius { c, value: 2.0 }, None).unwrap();
         let free = solve(&mut sk).dof;
@@ -741,7 +745,7 @@ fn a_small_circle_touches_every_kind_of_freeform_curve() {
         assert!(rep.ok(), "{kind}: {rep:?}");
         assert_eq!(rep.dof + 1, free, "{kind}: the tangent takes one freedom");
         let center = sk.center(c).unwrap();
-        let miss = if kind == "weighted spline" {
+        let miss = if weighted {
             (rational_bezier_tangent_nearest(arch, weights, center).1 - 2.0).abs()
         } else {
             touch_miss(&sk, s, |q| q.dist(center) - 2.0, |q, u| (q - center).normalized().unwrap_or(Vec2::X).dot(u))
@@ -3657,7 +3661,7 @@ fn a_spline_with_its_own_knots_is_its_spans_exactly() {
 /// T-4688: a projected rim the kernel carries as a rational cubic (an ellipse's quarters raised
 /// from conics, each joint knot three times) is its conics exactly, one a span, not 24 chords a
 /// span: an extrusion of the chords had a flat wall each (11,522 faces, 144 s). A rational cubic
-/// that is not a raised conic still has no exact pieces.
+/// that is not a raised conic is its rational cubic spans (#34064).
 #[test]
 fn a_rational_cubic_raised_from_conics_is_its_conics() {
     let mut sk = Sketch::new();
@@ -3702,10 +3706,672 @@ fn a_rational_cubic_raised_from_conics_is_its_conics() {
         let q = nurbs.point(&ctrl, 3, k as f64 / 40.0).unwrap() - c;
         assert!(((q.x / 5.0).det_powi(2) + (q.y / 2.0).det_powi(2) - 1.0).abs() < 1e-12, "{k}");
     }
-    // One weight moved: a cubic no conic was raised to, which keeps no exact pieces.
+    // One weight moved: a cubic no conic was raised to. Its first span is a rational cubic and
+    // its second, untouched, still the raised conic; each piece's point at t is the spline's at
+    // (k + t) / 2, the knot 0.5 between the spans.
     let mut bent = nurbs.clone();
     bent.weights[1] *= 1.01;
-    assert!(bent.segs(&ctrl, 3).is_none());
+    let pieces = bent.segs(&ctrl, 3).unwrap();
+    assert!(matches!(pieces.as_slice(), [Seg2::Rational { n: 3, .. }, Seg2::Conic { .. }]), "{pieces:?}");
+    for (k, piece) in pieces.iter().enumerate() {
+        for i in 0..=8 {
+            let t = i as f64 / 8.0;
+            let want = bent.point(&ctrl, 3, (k as f64 + t) / 2.0).unwrap();
+            assert!(piece.point_at(t).dist(want) < 1e-12, "{k} {t}");
+        }
+    }
+}
+
+/// #34064 (review): a span is read as the conic it was raised from only where each of its points
+/// is, against that point's own weight. The first span here, controls (0, 0), (10, 10),
+/// (10, 10), (1, 0) with weights 2·10⁻¹², 1, 1, 2·10⁻¹², misses the conic its first three
+/// points give by 2·10⁻¹² in x at its last point (the lowered `Q₂ = 3 P₂ − 2 Q₁` has x
+/// `30 − 2 · 15 = 0` and weight `3 − 2 · (3 − 2·10⁻¹²) / 2 = 2·10⁻¹²`, P₃ has x 2·10⁻¹²): all of
+/// that point's weight, so read as the conic it ended at (0, 0), not (1, 0). Both spans are
+/// rational cubics, meeting at (1, 0), each piece's point at t the spline's at (k + t) / 2.
+#[test]
+fn a_span_is_its_conic_only_where_each_of_its_points_is() {
+    let ctrl = [v(0.0, 0.0), v(10.0, 10.0), v(10.0, 10.0), v(1.0, 0.0), v(2.0, 2.0), v(3.0, 2.0), v(4.0, 0.0)];
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0];
+    let nurbs = Nurbs { knots, weights: vec![2e-12, 1.0, 1.0, 2e-12, 1.0, 0.5, 1.0] };
+    let pieces = nurbs.segs(&ctrl, 3).unwrap();
+    assert!(matches!(pieces[..], [Seg2::Rational { n: 3, .. }, Seg2::Rational { n: 3, .. }]), "{pieces:?}");
+    assert!(pieces[0].end().dist(v(1.0, 0.0)) < 1e-12 && pieces[1].start().dist(v(1.0, 0.0)) < 1e-12, "{pieces:?}");
+    for (k, piece) in pieces.iter().enumerate() {
+        for i in 0..=8 {
+            let t = f64::from(i) / 8.0;
+            let want = nurbs.point(&ctrl, 3, (k as f64 + t) / 2.0).unwrap();
+            assert!(piece.point_at(t).dist(want) < 1e-9, "{k} {t}: {:?} {want:?}", piece.point_at(t));
+        }
+    }
+}
+
+/// #34064 (review): half an ellipse is a conic whose middle weight is 0 (its end tangents are
+/// parallel and meet nowhere), so raised to a cubic it stays the rational cubic it is: controls
+/// (1, 0), (1, 2), (−1, 2), (−1, 0) with weights 1, 1/3, 1/3, 1 are the upper unit half circle. So
+/// does one whose middle weight, 10⁻¹⁰, is below what a profile's conic holds: apex (0, 10¹⁰),
+/// raised to inner weights (1 + 2·10⁻¹⁰)/3 and points (±1, 2)/(1 + 2·10⁻¹⁰), within 10⁻⁹ of that
+/// circle. A saved spline's stays chords. A quarter circle is still its conic.
+#[test]
+fn a_raised_half_circle_is_its_rational_cubic() {
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    for middle in [0.0, 1e-10] {
+        let (w, k) = ((1.0 + 2.0 * middle) / 3.0, 1.0 / (1.0 + 2.0 * middle));
+        let ctrl = [v(1.0, 0.0), v(k, 2.0 * k), v(-k, 2.0 * k), v(-1.0, 0.0)];
+        let half = Nurbs { knots: knots.clone(), weights: vec![1.0, w, w, 1.0] };
+        let pieces = half.segs(&ctrl, 3).unwrap();
+        let [piece @ Seg2::Rational { n: 3, .. }] = pieces[..] else { panic!("{pieces:?}") };
+        for i in 0..=16 {
+            let q = piece.point_at(f64::from(i) / 16.0);
+            assert!((q.len() - 1.0).abs() < 1e-9 && q.y > -1e-12, "{middle} {i}: {q:?}");
+        }
+    }
+    let half = Nurbs { knots: knots.clone(), weights: vec![1.0, 1.0 / 3.0, 1.0 / 3.0, 1.0] };
+    assert_eq!(half.segs_as(&[v(1.0, 0.0), v(1.0, 2.0), v(-1.0, 2.0), v(-1.0, 0.0)], 3, true), None);
+    let m = 2.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let quarter = Nurbs { knots, weights: vec![1.0, (1.0 + m) / 3.0, (1.0 + m) / 3.0, 1.0] };
+    let ctrl = [v(1.0, 0.0), v(1.0, m / (1.0 + m)), v(m / (1.0 + m), 1.0), v(0.0, 1.0)];
+    let pieces = quarter.segs(&ctrl, 3).unwrap();
+    assert!(matches!(pieces[..], [Seg2::Conic { .. }]), "{pieces:?}");
+}
+
+/// #34064 (review): a weighted spline of one span that ends where it starts is two rational
+/// pieces, as a segment of a profile ends apart from its start: controls (0, 0), (20, 20),
+/// (−20, 20), (0, 0) with weights 1, 2, 2, 1 split at t = ½, the point (0, 120/7), each half's point
+/// at t the spline's at (k + t) / 2. Its one region has the area `(4800/7)(3 − 4J)`, `J = (2/√21)
+/// ln((5 + √21)/2)`: `k = 1 + 3v`, `v = t(1 − t)`, `y = 120 v / k` and `x = (1 − 2t) y`, so
+/// `½ ∮ (x y′ − y x′) dt = ∫ y² dt = 1600 ∫ (1 − 1/k)² dt = 1600 (1 − 2J + 2(1 + J)/7)`.
+#[test]
+fn a_closed_weighted_span_is_two_pieces() {
+    let ctrl = [v(0.0, 0.0), v(20.0, 20.0), v(-20.0, 20.0), v(0.0, 0.0)];
+    let drop = Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: vec![1.0, 2.0, 2.0, 1.0] };
+    let pieces = drop.segs(&ctrl, 3).unwrap();
+    let [a @ Seg2::Rational { n: 3, .. }, b @ Seg2::Rational { n: 3, .. }] = pieces[..] else { panic!("{pieces:?}") };
+    assert_eq!(a.end(), b.start());
+    assert!(a.end().dist(v(0.0, 120.0 / 7.0)) < 1e-12, "{a:?}");
+    for (k, piece) in pieces.iter().enumerate() {
+        for i in 0..=8 {
+            let t = f64::from(i) / 8.0;
+            let want = drop.point(&ctrl, 3, (k as f64 + t) / 2.0).unwrap();
+            assert!(piece.point_at(t).dist(want) < 1e-12, "{k} {t}");
+        }
+    }
+    let mut sk = Sketch::new();
+    let start = sk.add_point(ctrl[0], None).unwrap();
+    let inner: Vec<usize> = ctrl[1..3].iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+    let pts = vec![start, inner[0], inner[1], start];
+    sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: Some(drop), handles: Vec::new() }, None).unwrap();
+    let profiles = find_profiles(&sk);
+    let [profile] = &profiles[..] else { panic!("{} profiles", profiles.len()) };
+    assert_eq!(profile.region.outer.segs.len(), 2);
+    let r = 21f64.sqrt();
+    let want = 4800.0 / 7.0 * (3.0 - 8.0 / r * ((5.0 + r) / 2.0).det_ln());
+    assert!((profile.region.area() - want).abs() < 1e-9 * want, "{} {want}", profile.region.area());
+}
+
+/// #34064 (review): a weighted spline of one span that also passes its own end in the middle, a
+/// figure of eight: the quintic over (0, 0), (10, 10), (10, −10), (−10, 10), (−10, −10), (0, 0) with
+/// weights 1, 2, 1, 1, 2, 1, which turns into itself about (0, 0), so t = ½ is there. Split there
+/// alone, each half still ended where it starts. It is four pieces, two a round, joined end to end,
+/// the first and the last end the spline's own.
+#[test]
+fn a_weighted_span_through_its_own_end_is_two_pieces_a_round() {
+    let ctrl = [v(0.0, 0.0), v(10.0, 10.0), v(10.0, -10.0), v(-10.0, 10.0), v(-10.0, -10.0), v(0.0, 0.0)];
+    let eight = Nurbs { knots: [[0.0; 6], [1.0; 6]].concat(), weights: vec![1.0, 2.0, 1.0, 1.0, 2.0, 1.0] };
+    let pieces = eight.segs(&ctrl, 5).unwrap();
+    assert_eq!(pieces.len(), 4, "{pieces:?}");
+    assert!(pieces.iter().all(|s| matches!(s, Seg2::Rational { n: 5, .. }) && s.start().dist(s.end()) > 1.0), "{pieces:?}");
+    assert!(pieces.windows(2).all(|w| w[0].end().dist(w[1].start()) < 1e-14), "{pieces:?}");
+    assert!(pieces[1].end().dist(v(0.0, 0.0)) < 1e-14, "{pieces:?}");
+    assert_eq!((pieces[0].start(), pieces[3].end()), (ctrl[0], ctrl[5]));
+}
+
+/// #34064, with the pieces `sketch.inspect` gives of a profile (#27924): the cubic of
+/// `a_weighted_span_that_crosses_itself_bounds_its_loop_and_the_region_beside_it`, its ends joined by a
+/// line, passes (15, 8) at `t = (1 ∓ √(23/27)) / 2`. Its round is one piece from the one parameter to the
+/// other, though it is two segments of the region, and the region beside it has the spline's two
+/// ends. A closed drop whose end weights are 1 and 8, two pieces split at t = 1/3, is one piece from 0 to 1.
+#[test]
+fn the_pieces_of_a_weighted_spline_have_its_own_parameters() {
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let drawn = |ctrl: [Vec2; 4], weights: Vec<f64>| {
+        let mut sk = Sketch::new();
+        let pts: Vec<usize> = ctrl.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+        let (first, last) = (pts[0], pts[3]);
+        let nurbs = Some(Nurbs { knots: knots.clone(), weights });
+        sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs, handles: Vec::new() }, Some("s1")).unwrap();
+        if ctrl[0] != ctrl[3] {
+            sk.add_line_pts(last, first, Some("l1")).unwrap();
+        }
+        sk
+    };
+    let of_the_spline = |sk: &Sketch, p: &Profile| -> Vec<(Vec2, Vec2, [f64; 2])> {
+        let mut all: Vec<_> = p.outer_pieces(sk).unwrap().into_iter().filter(|q| q.curve == "s1").map(|q| (q.start, q.end, q.params)).collect();
+        // the way the spline runs
+        for q in all.iter_mut().filter(|q| q.2[0] > q.2[1]) {
+            *q = (q.1, q.0, [q.2[1], q.2[0]]);
+        }
+        all.sort_by(|a, b| a.2[0].total_cmp(&b.2[0]));
+        all
+    };
+
+    let eye = drawn([v(0.0, 0.0), v(80.0, 40.0), v(-50.0, 40.0), v(30.0, 0.0)], vec![1.0, 2.0, 2.0, 1.0]);
+    let (s, at) = (0.5 * (1.0 - (23.0f64 / 27.0).sqrt()), v(15.0, 8.0));
+    let profiles = by_area(&eye);
+    let [beside, round] = &profiles[..] else { panic!("{} profiles", profiles.len()) };
+    let is = |got: &[(Vec2, Vec2, [f64; 2])], want: &[(Vec2, Vec2, [f64; 2])]| {
+        assert_eq!(got.len(), want.len(), "{got:?}");
+        for (g, w) in got.iter().zip(want) {
+            assert!(g.0.dist(w.0) < 1e-5 && g.1.dist(w.1) < 1e-5, "{got:?}");
+            assert!((g.2[0] - w.2[0]).abs() < 1e-6 && (g.2[1] - w.2[1]).abs() < 1e-6, "{got:?}");
+        }
+    };
+    is(&of_the_spline(&eye, round), &[(at, at, [s, 1.0 - s])]);
+    is(&of_the_spline(&eye, beside), &[(v(0.0, 0.0), at, [0.0, s]), (at, v(30.0, 0.0), [1.0 - s, 1.0])]);
+
+    let o = v(0.0, 0.0);
+    let drop = drawn([o, v(20.0, 20.0), v(-20.0, 20.0), o], vec![1.0, 2.0, 4.0, 8.0]);
+    let profiles = find_profiles(&drop);
+    let [whole] = &profiles[..] else { panic!("{} profiles", profiles.len()) };
+    assert_eq!(whole.region.outer.segs.len(), 2);
+    is(&of_the_spline(&drop, whole), &[(o, o, [0.0, 1.0])]);
+}
+
+/// The product of two polynomials given by their coefficients, lowest first.
+fn times(a: &[f64], b: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0; a.len() + b.len() - 1];
+    for (i, x) in a.iter().enumerate() {
+        for (j, y) in b.iter().enumerate() {
+            out[i + j] += x * y;
+        }
+    }
+    out
+}
+
+/// `k` times the product of the polynomials `factors`.
+fn product(k: f64, factors: &[&[f64]]) -> Vec<f64> {
+    factors.iter().fold(vec![k], |out, f| times(&out, f))
+}
+
+/// The control points of the polynomial curve of degree `n` with these coefficients:
+/// `c_i = Σ_j C(i, j) / C(n, j) a_j`.
+fn controls_of(n: usize, x: &[f64], y: &[f64]) -> Vec<Vec2> {
+    let choose = |n: usize, k: usize| (0..k).fold(1.0, |c, i| c * (n - i) as f64 / (i + 1) as f64);
+    let at = |a: &[f64], i: usize| (0..=i).map(|j| choose(i, j) / choose(n, j) * a.get(j).copied().unwrap_or(0.0)).sum::<f64>();
+    (0..=n).map(|i| v(at(x, i), at(y, i))).collect()
+}
+
+/// A spline of `ctrl` in spans of the `degree`, each full: its inner knots have the multiplicity
+/// `degree`. Its weights are `ratioⁱ`, which draw the same curve as weights 1 (each span's parameter
+/// runs along it unevenly), so its areas are the plain curve's.
+fn spans_of(ctrl: &[Vec2], degree: usize, ratio: f64) -> Nurbs {
+    let spans = (ctrl.len() - 1) / degree;
+    let mut knots = vec![0.0; degree + 1];
+    (1..spans).for_each(|k| knots.extend(vec![k as f64; degree]));
+    knots.extend(vec![spans as f64; degree + 1]);
+    Nurbs { knots, weights: (0..ctrl.len()).map(|i| ratio.det_powi(i as i32)).collect() }
+}
+
+/// Adds a spline of these control points (plain without `nurbs`), and a line from its end to its
+/// start where these lie apart.
+fn add_spline(sk: &mut Sketch, ctrl: &[Vec2], degree: usize, nurbs: Option<Nurbs>) {
+    let mut pts: Vec<usize> = Vec::new();
+    let closed = ctrl[0].dist(ctrl[ctrl.len() - 1]) < 1e-9;
+    let count = ctrl.len() - usize::from(closed);
+    pts.extend(ctrl[..count].iter().map(|p| sk.add_point(*p, None).unwrap()));
+    let (start, end) = (pts[0], pts[count - 1]);
+    if closed {
+        pts.push(start);
+    }
+    sk.add_curve(CurveKind::Spline { pts, control: true, degree: degree as u8, periodic: false, nurbs, handles: Vec::new() }, None).unwrap();
+    if !closed {
+        sk.add_curve(CurveKind::Line { a: end, b: start }, None).unwrap();
+    }
+}
+
+/// The profiles of a sketch with that spline alone, by area.
+fn regions_of_spline(ctrl: &[Vec2], degree: usize, nurbs: Nurbs) -> Vec<Profile> {
+    let mut sk = Sketch::new();
+    add_spline(&mut sk, ctrl, degree, Some(nurbs));
+    by_area(&sk)
+}
+
+fn by_area(sk: &Sketch) -> Vec<Profile> {
+    let mut profiles = find_profiles(sk);
+    profiles.sort_by(|a, b| a.region.area().total_cmp(&b.region.area()));
+    profiles
+}
+
+/// Checks the regions of the curve with those controls against `areas` (rising): with weights `2ⁱ`
+/// and `0.4ⁱ`, drawn both ways, as given, and turned by 37° at a tenth of the size, ten times it
+/// and a hundred times it. Each is bounded by the curve itself, not by chords of it: the only
+/// lines are the `lines` drawn, and each segment ends apart from its start.
+fn check_regions_of_spline(ctrl: &[Vec2], degree: usize, areas: &[f64], lines: usize) {
+    let (sin, cos) = (37f64.to_radians().det_sin(), 37f64.to_radians().det_cos());
+    for (size, turned) in [(1.0, false), (0.1, true), (10.0, true), (100.0, true)] {
+        for backwards in [false, true] {
+            let mut placed: Vec<Vec2> =
+                ctrl.iter().map(|p| if turned { v(cos * p.x - sin * p.y, sin * p.x + cos * p.y) } else { *p } * size).collect();
+            if backwards {
+                placed.reverse();
+            }
+            for ratio in [2.0, 0.4] {
+                let case = format!("size {size}, backwards {backwards}, weights {ratio}^i");
+                let profiles = regions_of_spline(&placed, degree, spans_of(&placed, degree, ratio));
+                let got: Vec<f64> = profiles.iter().map(|p| p.region.area() / (size * size)).collect();
+                assert_eq!(got.len(), areas.len(), "{case}: {got:?}");
+                for (g, want) in got.iter().zip(areas) {
+                    assert!((g - want).abs() < 1e-6 * want, "{case}: {got:?} against {areas:?}");
+                }
+                assert!(profiles.iter().all(|p| p.region.holes.is_empty()), "{case}");
+                let segs = || profiles.iter().flat_map(|p| &p.region.outer.segs);
+                assert_eq!(segs().filter(|s| matches!(s, Seg2::Line { .. })).count(), lines, "{case}: chords");
+                assert!(segs().count() <= 4 * areas.len(), "{case}: {} segments", segs().count());
+                assert!(segs().all(|s| s.start().dist(s.end()) > 1e-3 * size), "{case}: a closed segment");
+            }
+        }
+    }
+}
+
+/// The curve `(1, 0.2) b + (−0.6, 2.2) t b`, `b = k t (t − r₁) (t − r₂) …`, is at the origin at each
+/// root and nowhere else, and its direction from there turns one way by less than half a turn, so it
+/// has no other crossing. Between two roots it closes a round of the area
+/// `½ |∫ (x y′ − y x′) dt| = ½ (1 · 2.2 + 0.2 · 0.6) ∫ b² dt`, as `x y′ − y x′` of `f b` and `g b` is
+/// `(f g′ − g f′) b²`. Gives the control points and the rounds' areas, rising; the integral is
+/// the difference of the antiderivative of `b²`.
+fn rounds(k: f64, roots: &[f64], closed: bool) -> (Vec<Vec2>, Vec<f64>) {
+    let mut b = product(k, &[&[0.0, 1.0]]);
+    roots.iter().for_each(|r| b = times(&b, &[-r, 1.0]));
+    if closed {
+        b = times(&b, &[-1.0, 1.0]);
+    }
+    let ctrl = {
+        let mut ctrl = controls_of(b.len(), &times(&b, &[1.0, -0.6]), &times(&b, &[0.2, 2.2]));
+        let last = ctrl.len() - 1;
+        if closed {
+            assert!(ctrl[last].len() < 1e-9 * k, "{ctrl:?}");
+            ctrl[last] = ctrl[0];
+        }
+        ctrl
+    };
+    let square = times(&b, &b);
+    let upto = |t: f64| square.iter().rev().enumerate().fold(0.0, |s, (i, a)| s * t + a / (square.len() - i) as f64) * t;
+    let mut at = vec![0.0];
+    at.extend(roots);
+    if closed {
+        at.push(1.0);
+    }
+    let mut areas: Vec<f64> = at.windows(2).map(|w| 0.5 * 2.32 * (upto(w[1]) - upto(w[0]))).collect();
+    areas.sort_by(f64::total_cmp);
+    (ctrl, areas)
+}
+
+/// #34064 (review): a closed weighted span that passes its own end inside itself bounds one region
+/// a round, wherever on it that is. Its parameter there was looked for along the whole
+/// span, which names one pass only: of the quintic through its end at t = ¼ and 0.7 a sketch
+/// lost two of three regions. The areas ([`rounds`], `1.16 k² ∫ Π (t − rᵢ)² dt`) in numbers: 22.0971,
+/// 57.1147 and 94.2704 for that one with k = 1500.
+#[test]
+fn a_span_through_its_own_end_bounds_a_region_a_round() {
+    let (ctrl, areas) = rounds(1500.0, &[0.25, 0.7], true);
+    for (got, want) in areas.iter().zip([22.0971, 57.1147, 94.2704]) {
+        assert!((got - want).abs() < 1e-3, "{areas:?}");
+    }
+    check_regions_of_spline(&ctrl, 5, &areas, 0);
+    for (k, roots) in [(300.0, vec![0.3]), (300.0, vec![0.35]), (300.0, vec![0.5]), (1500.0, vec![0.3, 0.5])] {
+        let (ctrl, areas) = rounds(k, &roots, true);
+        check_regions_of_spline(&ctrl, ctrl.len() - 1, &areas, 0);
+    }
+}
+
+/// #34064 (review): a closed weighted span with no such pass is one region, bounded by the span
+/// itself and not by chords of it, drawn either way round: `b = 300 t (1 − t)` closes `1.16 · 300² / 30 =
+/// 3480`. So is a spline whose start lies on it further along, a loop with a tail: `b = 100 t (t −
+/// 0.6)` closes `1.16 · 100² · 0.6⁵ / 30 = 30.06720`, and the tail bounds nothing.
+#[test]
+fn a_loop_that_ends_on_itself_is_drawn_exactly_both_ways_round() {
+    let (ctrl, areas) = rounds(300.0, &[], true);
+    assert!((areas[0] - 3480.0).abs() < 1e-8, "{areas:?}");
+    check_regions_of_spline(&ctrl, 3, &areas, 0);
+
+    let (ctrl, areas) = rounds(100.0, &[0.6], false);
+    assert!((areas[0] - 30.0672).abs() < 1e-8, "{areas:?}");
+    for backwards in [false, true] {
+        let mut ctrl = ctrl.clone();
+        if backwards {
+            ctrl.reverse();
+        }
+        for ratio in [2.0, 0.4] {
+            let mut sk = Sketch::new();
+            let pts = ctrl.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+            let nurbs = Some(spans_of(&ctrl, 3, ratio));
+            sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs, handles: Vec::new() }, None).unwrap();
+            let profiles = find_profiles(&sk);
+            let [profile] = &profiles[..] else { panic!("{backwards} {ratio}: {} profiles", profiles.len()) };
+            assert!((profile.region.area() - areas[0]).abs() < 1e-6 * areas[0], "{backwards} {ratio}: {}", profile.region.area());
+            assert!(profile.region.outer.segs.len() <= 2, "{backwards} {ratio}: chords");
+        }
+    }
+}
+
+/// #34064 (review): an open weighted span that crosses itself, closed by a line, bounds its loop and the
+/// region between its two tails and the line. The cubic (0, 0), (80, 40), (−50, 40), (30, 0) has,
+/// with `u = 1 − 2t`, `y = 30 (1 − u²)` and `x = 15 + u (37.5 − 52.5 u²)`, so it crosses itself at
+/// `u² = 5/7`, the point (15, 60/7). The integral of `y dx` from `−u` to `u` is `F(u) = 60 (37.5 u −
+/// 65 u³ + 31.5 u⁵)`: the loop is `F(√(5/7)) = (3000/7) √(5/7) = 362.20897` and the other region that
+/// less `F(1) = 240`: 122.20897. As two spans cut at t = ½ (the points of de Casteljau's halves),
+/// the crossing lies between the two.
+#[test]
+fn an_open_span_that_crosses_itself_bounds_its_loop_and_the_region_beside_it() {
+    let ctrl = [v(0.0, 0.0), v(80.0, 40.0), v(-50.0, 40.0), v(30.0, 0.0)];
+    let round = 3000.0 / 7.0 * (5.0f64 / 7.0).sqrt();
+    let areas = [round - 240.0, round];
+    check_regions_of_spline(&ctrl, 3, &areas, 1);
+    let halves = [v(0.0, 0.0), v(40.0, 20.0), v(27.5, 30.0), v(15.0, 30.0), v(2.5, 30.0), v(-10.0, 20.0), v(30.0, 0.0)];
+    check_regions_of_spline(&halves, 3, &areas, 1);
+}
+
+/// #34064 (review): two crossings in one weighted span. The quintic `x = 100 u (u² − 0.2)(u² − 0.6)`, `y = 40 (1
+/// − u²)`, `u = 1 − 2t`, is the same height at `±u` only, so it crosses itself at `u² = 0.2` and at
+/// `u² = 0.6`, both on `x = 0`, and nowhere else. A line along `y = 0` joins its ends. The two sides
+/// lie `2 |x|` apart, so with `G(u) = u⁷/7 − 0.16 u⁵ + 0.04 u³` the regions between the heights are
+/// `2 ∫ |x y′| du = 16000 |G(u₂) − G(u₁)|`: its loop, the lens between the crossings, and the region at
+/// the line.
+#[test]
+fn a_span_that_crosses_itself_twice_bounds_three_regions() {
+    let u = [1.0, -2.0];
+    let square = times(&u, &u);
+    let less = |a: f64| vec![square[0] - a, square[1], square[2]];
+    let x = product(100.0, &[&u, &less(0.2), &less(0.6)]);
+    let y: Vec<f64> = less(1.0).iter().map(|c| -40.0 * c).collect();
+    let ctrl = controls_of(5, &x, &y);
+    let g = |u2: f64| u2 * u2.sqrt() * (u2 * u2 / 7.0 - 0.16 * u2 + 0.04);
+    let mut areas = [16000.0 * g(0.2), 16000.0 * (g(0.2) - g(0.6)), 16000.0 * (g(1.0) - g(0.6))];
+    assert!(areas.iter().all(|a| *a > 1.0), "{areas:?}");
+    areas.sort_by(f64::total_cmp);
+    check_regions_of_spline(&ctrl, 5, &areas, 1);
+}
+
+/// #34064 (review): a plain spline across a weighted one that crosses itself. The weighted cubic is the
+/// one above ([`an_open_span_that_crosses_itself_bounds_its_loop_and_the_region_beside_it`]), the
+/// plain one the parabola `y = a − 0.02 X²`, `X = x − 15` from −40 to 40, raised to a cubic, through the points of
+/// the loop at `u² = r² = 0.3`: `y = 21`, `X = ±q`, `q = r (37.5 − 52.5 · 0.3) = 21.75 r`, so `a = 21 + 0.02 q²`. It
+/// meets the curve nowhere else: with `w = u²` the curve lies `30 (1 − w) − a + 0.02 w (37.5 − 52.5 w)²` above it,
+/// which falls from `w = 0` on and only rises again past 5/7, to −19.3 at `w = 1`. And it passes `y = 0` at
+/// `|X| > 34`, off the line. So it cuts the loop in two, the upper part `F(r) − 2 (a q − 0.02 q³ / 3)`, and the region
+/// beside the loop stays whole. The plain one's two loose ends bound nothing.
+#[test]
+fn a_plain_spline_across_a_weighted_one_that_crosses_itself_cuts_its_loop() {
+    let ctrl = [v(0.0, 0.0), v(80.0, 40.0), v(-50.0, 40.0), v(30.0, 0.0)];
+    let (r, round) = (0.3f64.sqrt(), 3000.0 / 7.0 * (5.0f64 / 7.0).sqrt());
+    let q = 21.75 * r;
+    let a = 21.0 + 0.02 * q * q;
+    let upper = 60.0 * r * (37.5 - 65.0 * 0.3 + 31.5 * 0.09) - 2.0 * (a * q - 0.02 * q * q * q / 3.0);
+    let mut areas = [round - 240.0, upper, round - upper];
+    assert!(areas.iter().all(|a| *a > 1.0), "{areas:?}");
+    areas.sort_by(f64::total_cmp);
+    // y = (a − 32) + 128 t − 128 t² from X = −40 to 40, as t runs from 0 to 1.
+    let across = controls_of(3, &[-25.0, 80.0], &[a - 32.0, 128.0, -128.0]);
+    for ratio in [2.0, 0.4] {
+        for plain_first in [false, true] {
+            let mut sk = Sketch::new();
+            let plain = |sk: &mut Sketch| {
+                let pts = across.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+                sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+            };
+            if plain_first {
+                plain(&mut sk);
+            }
+            add_spline(&mut sk, &ctrl, 3, Some(spans_of(&ctrl, 3, ratio)));
+            if !plain_first {
+                plain(&mut sk);
+            }
+            let case = format!("weights {ratio}^i, plain first {plain_first}");
+            let profiles = by_area(&sk);
+            let got: Vec<f64> = profiles.iter().map(|p| p.region.area()).collect();
+            assert_eq!(got.len(), 3, "{case}: {got:?}");
+            for (g, want) in got.iter().zip(areas) {
+                assert!((g - want).abs() < 1e-6 * want, "{case}: {got:?} against {areas:?}");
+            }
+            let lines = profiles.iter().flat_map(|p| &p.region.outer.segs).filter(|s| matches!(s, Seg2::Line { .. })).count();
+            assert_eq!(lines, 1, "{case}: chords");
+        }
+    }
+}
+
+/// #34064 (review), #41751: the cubic above drawn without weights bounds its loop, one piece of the
+/// curve, and the region between the crossing and the line. A weighted spline in the same sketch
+/// leaves both as they are to the bit, and has its own two regions of the same areas, its loop in
+/// two pieces as a weighted one ends apart from its start.
+#[test]
+fn a_plain_spline_that_crosses_itself_is_as_it_was_beside_a_weighted_one() {
+    let ctrl = [v(0.0, 0.0), v(80.0, 40.0), v(-50.0, 40.0), v(30.0, 0.0)];
+    let moved = ctrl.map(|p| p + v(200.0, 0.0));
+    let round = 3000.0 / 7.0 * (5.0f64 / 7.0).sqrt();
+    let mut sk = Sketch::new();
+    add_spline(&mut sk, &ctrl, 3, None);
+    let alone = by_area(&sk);
+    let [beside, inside] = &alone[..] else { panic!("{} profiles", alone.len()) };
+    for (got, area, pieces) in [(beside, round - 240.0, 3), (inside, round, 1)] {
+        assert!((got.region.area() - area).abs() < 1e-6 * area, "{} against {area}", got.region.area());
+        assert_eq!(got.region.outer.segs.len(), pieces, "{area}");
+    }
+
+    add_spline(&mut sk, &moved, 3, Some(spans_of(&moved, 3, 2.0)));
+    let both = by_area(&sk);
+    assert_eq!(both.len(), 4);
+    let near = |p: &&Profile| p.region.outer.segs.iter().all(|s| s.start().x < 100.0);
+    let (plain, weighted): (Vec<&Profile>, Vec<&Profile>) = both.iter().partition(near);
+    assert_eq!(plain.len(), 2);
+    for (now, was) in plain.iter().zip(&alone) {
+        assert_eq!(format!("{:?}", now.region), format!("{:?}", was.region));
+        assert_eq!(now.outer_curves, was.outer_curves);
+    }
+    for (got, area, pieces) in [(weighted[0], round - 240.0, 3), (weighted[1], round, 2)] {
+        assert!((got.region.area() - area).abs() < 1e-6 * area, "{} against {area}", got.region.area());
+        assert_eq!(got.region.outer.segs.len(), pieces, "{area}");
+    }
+}
+
+/// #34064 (review): the same with weights that bend the curve: the cubic (0, 0), (80, 40), (−50, 40),
+/// (30, 0) with weights 1, 2, 2, 1. With `v = t (1 − t)`, `k = 1 + 3v` it is `y = 240 v / k`, `x = 15 +
+/// (1 − 2t)(405 v − 15) / k`, so it crosses itself at `v = 1/27`, the point (15, 8). Its areas are
+/// `∫ y dx` between the two passes and that less the integral from end to end, here by Simpson's
+/// rule from these formulas.
+#[test]
+fn a_weighted_span_that_crosses_itself_bounds_its_loop_and_the_region_beside_it() {
+    let ctrl = [v(0.0, 0.0), v(80.0, 40.0), v(-50.0, 40.0), v(30.0, 0.0)];
+    // y dx/dt: with v' = 1 − 2t = u, x' = (405 u² − 2 (405 v − 15)) / k − 3 u² (405 v − 15) / k²
+    let slice = |t: f64| {
+        let (v, u) = (t * (1.0 - t), 1.0 - 2.0 * t);
+        let (k, p) = (1.0 + 3.0 * v, 405.0 * v - 15.0);
+        240.0 * v / k * ((405.0 * u * u - 2.0 * p) / k - 3.0 * u * u * p / (k * k))
+    };
+    let simpson = |a: f64, b: f64| {
+        let n = 2000;
+        let at = |i: usize| slice(a + (b - a) * i as f64 / n as f64);
+        let inner: f64 = (1..n).map(|i| if i % 2 == 1 { 4.0 } else { 2.0 } * at(i)).sum();
+        (at(0) + inner + at(n)) * (b - a) / (3 * n) as f64
+    };
+    // v = 1/27 at t = (1 ± √(1 − 4/27)) / 2
+    let s = 0.5 * (1.0 - (23.0f64 / 27.0).sqrt());
+    let (round, all) = (simpson(s, 1.0 - s).abs(), simpson(0.0, 1.0).abs());
+    let nurbs = Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: vec![1.0, 2.0, 2.0, 1.0] };
+    for backwards in [false, true] {
+        let mut ctrl = ctrl;
+        if backwards {
+            ctrl.reverse();
+        }
+        let profiles = regions_of_spline(&ctrl, 3, nurbs.clone());
+        let [beside, inside] = &profiles[..] else { panic!("{backwards}: {} profiles", profiles.len()) };
+        for (got, want) in [(beside.region.area(), round - all), (inside.region.area(), round)] {
+            assert!((got - want).abs() < 1e-6 * want, "{backwards}: {got} against {want}");
+        }
+        assert!(beside.region.outer.segs.len() == 3 && inside.region.outer.segs.len() == 2, "{backwards}: chords");
+    }
+}
+
+/// #34064 (review): a spline's record carries its weights as given where they lie within the
+/// kernel's 10⁻⁹…10⁹ (1, 2, 2, 1), and otherwise each over the largest times the scale making the
+/// least and largest reciprocal: for 10⁻³¹⁰, 2·10⁻³¹⁰, 2·10⁻³¹⁰, 10⁻³¹⁰ (subnormal, ratio 2, which
+/// the spline check takes) that is 0.5, 1, 1, 0.5 times √2. The factor `√2 / 2·10⁻³¹⁰` taking
+/// them there in one step overflows, which gave no record. (Subnormals keep about 44 bits, so
+/// the ratio is 2 to about 10⁻¹⁴.)
+#[test]
+fn a_record_keeps_its_weights_or_brings_tiny_ones_into_range() {
+    let ctrl = [v(0.0, 0.0), v(10.0, 10.0), v(20.0, 10.0), v(30.0, 0.0)];
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let r = std::f64::consts::SQRT_2;
+    for (given, want) in [([1.0, 2.0, 2.0, 1.0], [1.0, 2.0, 2.0, 1.0]), ([1e-310, 2e-310, 2e-310, 1e-310], [r / 2.0, r, r, r / 2.0])] {
+        let spline = Nurbs { knots: knots.clone(), weights: given.to_vec() };
+        let Some(solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. }) = spline.rational_record(&ctrl, 3) else {
+            panic!("{given:?}: no record")
+        };
+        for ((h, p), w) in homogeneous.iter().zip(&ctrl).zip(want) {
+            assert!((h[3] - w).abs() <= 1e-12 * w, "{given:?}: {homogeneous:?}");
+            assert!((h[0] - p.x * h[3]).abs() <= 1e-12 * p.x.abs() && (h[1] - p.y * h[3]).abs() <= 1e-12 * p.y.abs(), "{homogeneous:?}");
+        }
+    }
+}
+
+/// #34064: a spline of every degree from 3 with weights 1 has exactly the pieces of the same
+/// spline without weights (the polynomial path, bit for bit); with unequal weights each span is
+/// a rational Bézier of the spline's degree, and a degree-1 weighted spline is its sides.
+#[test]
+fn weights_at_any_degree_give_rational_pieces_and_weight_one_changes_nothing() {
+    for degree in 3u8..=5 {
+        // three spans (inner knots 1 and 2) need the degree plus three control points
+        let n = usize::from(degree) + 3;
+        let ctrl: Vec<Vec2> = (0..n).map(|i| v(i as f64 * 10.0, if i % 2 == 0 { 0.0 } else { 7.0 })).collect();
+        let mut knots = vec![0.0; usize::from(degree) + 1];
+        knots.extend([1.0, 2.0]);
+        knots.extend(vec![3.0; usize::from(degree) + 1]);
+        let plain = Nurbs { knots: knots.clone(), weights: Vec::new() }.segs(&ctrl, degree).unwrap();
+        let ones = Nurbs { knots: knots.clone(), weights: vec![1.0; n] }.segs(&ctrl, degree).unwrap();
+        assert_eq!(plain, ones, "degree {degree}");
+        let mut weights = vec![1.0; n];
+        weights[1] = 3.0;
+        let weighted = Nurbs { knots, weights };
+        let pieces = weighted.segs(&ctrl, degree).unwrap();
+        assert_eq!(pieces.len(), 3);
+        for (k, piece) in pieces.iter().enumerate() {
+            assert!(matches!(piece, Seg2::Rational { n, .. } if *n == degree), "{piece:?}");
+            for i in 0..=4 {
+                let t = i as f64 / 4.0;
+                let want = weighted.point(&ctrl, degree, (k as f64 + t) / 3.0).unwrap();
+                assert!(piece.point_at(t).dist(want) < 1e-11, "{degree} {k} {t}");
+            }
+        }
+    }
+    let ctrl = [v(0.0, 0.0), v(4.0, 3.0), v(9.0, 3.0)];
+    let lines = Nurbs { knots: vec![0.0, 0.0, 1.0, 2.0, 2.0], weights: vec![1.0, 5.0, 2.0] }.segs(&ctrl, 1).unwrap();
+    let [Seg2::Line { a: a0, b: b0 }, Seg2::Line { a: a1, b: b1 }] = lines[..] else { panic!("{lines:?}") };
+    for (got, want) in [(a0, ctrl[0]), (b0, ctrl[1]), (a1, ctrl[1]), (b1, ctrl[2])] {
+        assert!(got.dist(want) < 1e-12, "{got:?} {want:?}");
+    }
+}
+
+/// #34064: a spline marked [`Curve::chords`], one of a design saved before the rational pieces, is
+/// drawn as it was then, so the walls named after its chords stay: no exact pieces and 24 chords
+/// a knot span, each corner the spline's point at k / 24 of its span. That holds at degree 1
+/// too, and for a span that is a conic beside one that is not. Unmarked, each span is one piece.
+/// The mark changes nothing where there were exact pieces: weights all equal, none, or every span
+/// a conic.
+#[test]
+fn a_spline_marked_chords_is_drawn_as_before_it_had_rational_pieces() {
+    let open = |degree: usize, inner: &[f64], end: f64| [vec![0.0; degree + 1], inner.to_vec(), vec![end; degree + 1]].concat();
+    // The conic (0, 0), (0, 12), (12, 12) with weights 1, 2, 1 as a cubic: inner weights
+    // (1 + 2 * 2) / 3 and inner points (end + 4 apex) / 5.
+    let conic = [v(0.0, 0.0), v(0.0, 9.6), v(2.4, 12.0), v(12.0, 12.0)];
+    let raised = [1.0, 5.0 / 3.0, 5.0 / 3.0, 1.0];
+    let both = [&conic[..], &[v(22.0, 12.0), v(32.0, 16.0), v(40.0, 0.0)]].concat();
+    let cases = [
+        (3, conic.to_vec(), vec![1.0, 2.0, 2.5, 1.0], open(3, &[], 1.0), 1, 24),
+        (3, both, [&raised[..], &[2.0, 2.5, 1.0]].concat(), open(3, &[1.0, 1.0, 1.0], 2.0), 2, 48),
+        (1, vec![v(0.0, 0.0), v(4.0, 3.0), v(9.0, 3.0)], vec![1.0, 5.0, 2.0], open(1, &[1.0], 2.0), 2, 48),
+        (3, conic.to_vec(), raised.to_vec(), open(3, &[], 1.0), 1, 1),
+        (3, conic.to_vec(), vec![2.0; 4], open(3, &[], 1.0), 1, 1),
+        (3, conic.to_vec(), Vec::new(), open(3, &[], 1.0), 1, 1),
+    ];
+    for (degree, ctrl, weights, knots, spans, drawn) in cases {
+        let nurbs = Nurbs { knots, weights };
+        let mut sk = Sketch::new();
+        let pts: Vec<usize> = ctrl.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+        let kind = CurveKind::Spline { pts, control: true, degree, periodic: false, nurbs: Some(nurbs.clone()), handles: Vec::new() };
+        let ci = sk.add_curve(kind, None).unwrap();
+        assert!(!sk.curves[ci].chords, "a curve made now is not marked");
+        let exact = sk.exact_segs(ci).unwrap();
+        assert_eq!(exact.len(), spans, "{nurbs:?}");
+        sk.curves[ci].chords = true;
+        if drawn == spans {
+            // the marked conic ends within rounding of the span's last point, the other on it
+            let marked = sk.exact_segs(ci).unwrap();
+            assert_eq!(marked.len(), spans, "{nurbs:?}");
+            for (m, e) in marked.iter().zip(&exact) {
+                assert_eq!(std::mem::discriminant(m), std::mem::discriminant(e), "{nurbs:?}");
+                assert!((0..=8).map(|i| f64::from(i) / 8.0).all(|t| m.point_at(t).dist(e.point_at(t)) < 1e-12), "{m:?} {e:?}");
+            }
+            continue;
+        }
+        assert_eq!(sk.exact_segs(ci), None, "{nurbs:?}");
+        let segs = sk.segs(ci);
+        assert_eq!(segs.len(), drawn, "{nurbs:?}");
+        for (k, seg) in segs.iter().enumerate() {
+            let Seg2::Line { a, b } = *seg else { panic!("{seg:?}") };
+            let at = |k: usize| nurbs.point(&ctrl, degree, k as f64 / drawn as f64).unwrap();
+            assert!(a.dist(at(k)) < 1e-12 && b.dist(at(k + 1)) < 1e-12, "{nurbs:?} {k}: {a:?} {b:?}");
+        }
+    }
+}
+
+/// #34064: a marked spline is also held to being a conic as before, against the whole span's
+/// largest point and weight. The span (0, 0), (10, 10), (10, 10), (1, 0) with weights 2·10⁻¹², 1, 1,
+/// 2·10⁻¹² (see `a_span_is_its_conic_only_where_each_of_its_points_is`) misses the conic its
+/// first three points give by 2·10⁻¹² against 10, so it is that conic, which ends at (0, 0).
+#[test]
+fn a_spline_marked_chords_is_a_conic_where_it_was_one() {
+    let ctrl = [v(0.0, 0.0), v(10.0, 10.0), v(10.0, 10.0), v(1.0, 0.0)];
+    let nurbs = Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: vec![2e-12, 1.0, 1.0, 2e-12] };
+    let before = nurbs.segs_as(&ctrl, 3, true).unwrap();
+    let [Seg2::Conic { b, .. }] = before[..] else { panic!("{before:?}") };
+    assert!(b.dist(v(0.0, 0.0)) < 1e-2, "{b:?}");
+    let now = nurbs.segs(&ctrl, 3).unwrap();
+    assert!(matches!(now[..], [Seg2::Rational { n: 3, .. }]) && now[0].end().dist(v(1.0, 0.0)) < 1e-12, "{now:?}");
+}
+
+/// #34064: the mark is saved with the curve, and only where it is set.
+#[test]
+fn the_chords_mark_is_saved_only_where_it_is_set() {
+    let mut sk = Sketch::new();
+    let (a, b) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(1.0, 0.0), None).unwrap());
+    let line = sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+    assert!(!serde_json::to_string(&sk).unwrap().contains("chords"));
+    sk.curves[line].chords = true;
+    let back: Sketch = serde_json::from_str(&serde_json::to_string(&sk).unwrap()).unwrap();
+    assert!(back.curves[line].chords);
+}
+
+/// #34064: a rational piece keeps its spline's weights where they lie within the kernel's
+/// 10⁻⁹…10⁹ (1, 2, 2, 1 as given), and brings weights reaching outside it (1, 10¹⁰, 10¹⁰, 1, a
+/// ratio the spline check takes) within 10⁻⁶…10⁶ by a common factor, which leaves the curve: 1/√10¹⁰
+/// and √10¹⁰ here, the piece's points still the spline's.
+#[test]
+fn rational_pieces_keep_their_weights_within_the_kernels_range() {
+    let ctrl = [v(0.0, 0.0), v(10.0, 10.0), v(20.0, 10.0), v(30.0, 0.0)];
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    for (given, want) in [([1.0, 2.0, 2.0, 1.0], [1.0, 2.0, 2.0, 1.0]), ([1.0, 1e10, 1e10, 1.0], [1e-5, 1e5, 1e5, 1e-5])] {
+        let spline = Nurbs { knots: knots.clone(), weights: given.to_vec() };
+        let pieces = spline.segs(&ctrl, 3).unwrap();
+        let [Seg2::Rational { n: 3, w, .. }] = pieces[..] else { panic!("{pieces:?}") };
+        for (got, want) in w.iter().zip(want) {
+            assert!((got - want).abs() <= 1e-12 * want, "{w:?}");
+        }
+        for i in 0..=8 {
+            let t = f64::from(i) / 8.0;
+            let at = spline.point(&ctrl, 3, t).unwrap();
+            assert!(pieces[0].point_at(t).dist(at) < 1e-9, "{t}");
+        }
+    }
 }
 
 /// #8639: two rounded rectangles drawn as closed control-point splines with the same straight
@@ -8155,6 +8821,7 @@ mod chain_adjacency {
             spline_handle_of: None,
             spline_control_polygon_of: None,
             cut_from: None,
+            chords: false,
         });
         sk.curves.len() - 1
     }

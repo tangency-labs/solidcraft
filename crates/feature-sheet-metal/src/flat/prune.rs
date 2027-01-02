@@ -67,6 +67,13 @@ pub(super) fn seg_box(s: &Seg2) -> Option<Bx> {
             }
         }
         Seg2::Bezier { n, p } => Bx::of(p.iter().take(usize::from(n) + 1).copied()),
+        Seg2::Rational { n, p, w } => {
+            if w.iter().take(usize::from(n) + 1).all(|k| k.is_finite() && *k > 0.0) {
+                Bx::of(p.iter().take(usize::from(n) + 1).copied())
+            } else {
+                None
+            }
+        }
     }
 }
 

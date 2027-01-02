@@ -247,7 +247,7 @@ fn seg_start(s: &Seg2) -> Option<Vec2> {
     match *s {
         Seg2::Cubic { p0, .. } => Some(p0),
         Seg2::Conic { a, .. } => Some(a),
-        Seg2::Bezier { p, .. } => p.first().copied(),
+        Seg2::Bezier { p, .. } | Seg2::Rational { p, .. } => p.first().copied(),
         Seg2::Line { .. } | Seg2::Arc { .. } => None,
     }
 }
@@ -257,7 +257,7 @@ fn seg_end(s: &Seg2) -> Option<Vec2> {
     match *s {
         Seg2::Cubic { p3, .. } => Some(p3),
         Seg2::Conic { b, .. } => Some(b),
-        Seg2::Bezier { n, p } => p.get(usize::from(n)).copied(),
+        Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => p.get(usize::from(n)).copied(),
         Seg2::Line { .. } | Seg2::Arc { .. } => None,
     }
 }

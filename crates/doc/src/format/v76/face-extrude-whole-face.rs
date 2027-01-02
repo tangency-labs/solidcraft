@@ -80,7 +80,12 @@ fn face_only_sketch(raw: &Value) -> Option<(String, BTreeSet<String>)> {
     if raw.get("curves").and_then(Value::as_array).is_none_or(|curves| curves.len() > solidcraft_sketch::MAX_LINK_ENTITIES) {
         return None;
     }
-    let sketch: Sketch = serde_json::from_value(raw.clone()).ok()?;
+    let mut sketch: Sketch = serde_json::from_value(raw.clone()).ok()?;
+    // Weighted splines drawn in chords, as they were when this step was written: a later step
+    // marks the design's own (`rational-profile-pieces.rs`).
+    for curve in &mut sketch.curves {
+        curve.chords = true;
+    }
     // A whole number past the range reaches a point as written: refuse it before profiles are found.
     sketch.validate_point_positions().ok()?;
     let mut links = sketch.links.iter().filter(|link| link.auto_face);
@@ -155,6 +160,26 @@ mod tests {
             let before = v.clone();
             super::step(&mut v).unwrap();
             assert_eq!(v, before, "{far}");
+        }
+    }
+
+    /// A weighted cubic has exact pieces now, but had none when this step was released: an outline
+    /// with one was no whole-curve profile, and its extrude keeps its pick of curve ids. With its
+    /// weights equal it had them, and the same outline becomes the whole face. (The left edge as a
+    /// cubic from (-10, 10) to (-10, -10) bulging out through (-15, 5) and (-15, -5).)
+    #[test]
+    fn a_face_with_a_weighted_cubic_edge_keeps_its_picked_curves() {
+        for (weights, whole) in [([1.0, 2.0, 2.5, 1.0], false), ([1.0, 1.0, 1.0, 1.0], true)] {
+            let mut sketch = face_sketch(None);
+            let points = sketch["sketch"]["points"].as_array_mut().unwrap();
+            points.push(json!({"fixed": true, "id": "p5", "link": "j1", "pos": [-15.0, 5.0]}));
+            points.push(json!({"fixed": true, "id": "p6", "link": "j1", "pos": [-15.0, -5.0]}));
+            sketch["sketch"]["curves"][3] = json!({"construction": false, "id": "l4", "link": "j1", "type": "spline", "control": true,
+                "degree": 3, "pts": [4, 5, 6, 1], "nurbs": {"knots": [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], "weights": weights}});
+            let mut v = json!({"features": [sketch, extrude(json!([["l1", "l2", "l3", "l4"]]))]});
+            super::step(&mut v).unwrap();
+            let want = if whole { "linked_faces" } else { "curves" };
+            assert_eq!(v["features"][1]["profiles"]["type"], want, "{weights:?}");
         }
     }
 

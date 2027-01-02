@@ -7,6 +7,7 @@ use std::f64::consts::TAU;
 #[cfg(test)]
 use std::f64::consts::{FRAC_PI_2, PI};
 
+use crate::rational_piece::{Along, Homogeneous};
 use crate::sketch::{MIN_POSITIVE, bezier_controls as bez, casteljau};
 use cad_values::{Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Region2, Seg2, Vec2};
 
@@ -623,9 +624,11 @@ pub trait Seg2Geom {
     /// by up to its chord error, #34336): a line's ends; an arc's ends and the quarter points it
     /// passes; a cubic's and a conic's ends and the points where x or y turns, the roots of their
     /// derivatives (a quadratic in t for both, a conic's being the numerator of its quotient rule),
-    /// exact to round-off. A higher-degree Bézier's is never smaller than it and larger by at most
-    /// a billionth of its largest coordinate: the union of its parts' control boxes, halved until
-    /// each lies within the box of the points reached on the curve grown by that much.
+    /// exact to round-off; a rational piece's the same, the roots of its derivative's numerator in
+    /// the Bernstein form ([`crate::rational_piece::bounds`]). A higher-degree Bézier's is never
+    /// smaller than it and larger by at most a billionth of its largest coordinate: the union of
+    /// its parts' control boxes, halved until each lies within the box of the points reached on
+    /// the curve grown by that much.
     fn bounds(&self) -> Aabb2;
     /// As [`Seg2Geom::bounds`] on the parameter interval `0 <= t0 < t1 <= 1`.
     /// Measuring a span keeps both parameters, even closer to an end than
@@ -642,12 +645,20 @@ pub trait Seg2Geom {
     /// starts at `point_at(t0)` and ends at `point_at(t1)`, exactly as [`Seg2Geom::split_at`] there
     /// puts them. A conic's tail after the first split is re-normalised, which moves its parameter:
     /// `t1` is carried into it (its end weights scaled to 1 by the factor `c`, a point at `u` of the
-    /// tail is at `u / (u + c (1 - u))`).
+    /// tail is at `u / (u + c (1 - u))`). A rational piece's part is cut at the parameters
+    /// themselves ([`crate::rational_piece::between`]), however near its ends they are: weights far
+    /// apart hold much of the curve there, nearer than [`Seg2Geom::split_at`] splits.
     fn part(&self, t0: f64, t1: f64) -> Seg2;
     /// Parameter of the closest point: exact for lines and arcs. The remaining curves are sampled and
     /// refined from every dip in the sampled distance, since the lowest sample can sit on the wrong
     /// part of the curve; the ends count, so a closed segment is searched from both.
     fn closest_param(&self, p: Vec2) -> f64;
+    /// Parameter of the closest point between `from` and `to` (0 <= from <= to <= 1), a stretch
+    /// short enough to pass `p` once, as a chord of [`Seg2Geom::polyline`] spans: a segment that
+    /// crosses itself passes a point twice, and this tells the passes apart. It is
+    /// [`Seg2Geom::closest_param`] to the bit wherever that lies in the stretch, or beside it by
+    /// a rounding (a thousandth of the stretch).
+    fn closest_param_between(&self, p: Vec2, from: f64, to: f64) -> f64;
     /// How far `p` is from the segment as drawn, not from the rest of its line or circle: the
     /// distance to its closest point ([`Seg2Geom::closest_param`]).
     fn distance_to(&self, p: Vec2) -> f64 {
@@ -736,6 +747,24 @@ impl Seg2Geom for Seg2 {
                 coordinates(p.iter().flat_map(|q| [q.x, q.y]), max_abs)?;
                 controls(p.get(..=usize::from(n)).ok_or("Bezier degree")?, max_abs)?;
             }
+            Seg2::Rational { n, ref p, ref w } => {
+                require(
+                    (3..=MAX_BEZIER_DEGREE).contains(&usize::from(n)),
+                    "rational Bezier degree",
+                )?;
+                coordinates(p.iter().flat_map(|q| [q.x, q.y]), max_abs)?;
+                controls(
+                    p.get(..=usize::from(n)).ok_or("rational Bezier degree")?,
+                    max_abs,
+                )?;
+                require(
+                    w.iter()
+                        .take(usize::from(n) + 1)
+                        .all(|k| k.is_finite() && (MIN_POSITIVE..=MAX_WEIGHT).contains(k))
+                        && w.iter().skip(usize::from(n) + 1).all(|k| k.is_finite()),
+                    "rational Bezier weight",
+                )?;
+            }
         }
         require(
             self.start().is_finite() && self.end().is_finite(),
@@ -776,6 +805,9 @@ impl Seg2Geom for Seg2 {
                     .collect();
                 casteljau(&diffs, t).0
             }
+            Seg2::Rational { n, ref p, ref w } => crate::rational_piece::derivatives(n, p, w, t, 1)
+                .and_then(|d| d.first().copied())
+                .unwrap_or(Vec2::ZERO),
         }
     }
     fn derivatives(&self, t: f64, order: usize) -> Option<Vec<Vec2>> {
@@ -819,6 +851,9 @@ impl Seg2Geom for Seg2 {
                 bezier_derivatives(&[p0, p1, p2, p3], t, MAX_DERIVATIVE_ORDER)?
             }
             Seg2::Bezier { n, ref p } => bezier_derivatives(bez(n, p), t, MAX_DERIVATIVE_ORDER)?,
+            Seg2::Rational { n, ref p, ref w } => {
+                crate::rational_piece::derivatives(n, p, w, t, MAX_DERIVATIVE_ORDER)?
+            }
             Seg2::Conic { a, apex, b, w } => {
                 if !a.is_finite() || !apex.is_finite() || !b.is_finite() || !w.is_finite() {
                     return None;
@@ -904,6 +939,14 @@ impl Seg2Geom for Seg2 {
                     .for_each(|q| *q = f(*q));
                 Seg2::Bezier { n, p }
             }
+            // An affine map of the plane maps a rational piece's control points and keeps its
+            // weights, as it does a conic's.
+            Seg2::Rational { n, mut p, w } => {
+                p.iter_mut()
+                    .take(usize::from(n) + 1)
+                    .for_each(|q| *q = f(*q));
+                Seg2::Rational { n, p, w }
+            }
             arc @ Seg2::Arc { .. } => arc,
         }
     }
@@ -987,6 +1030,19 @@ impl Seg2Geom for Seg2 {
                     halved_box(controls)
                 }
             }
+            Seg2::Rational { n, ref p, ref w } => {
+                // Its own points between the two, read off the whole piece. A part whose weights
+                // do not hold keeps to the box of the whole.
+                let part = (t0 > 0.0 || t1 < 1.0)
+                    .then(|| crate::rational_piece::between(self, t0, t1))
+                    .flatten();
+                match part {
+                    Some(Seg2::Rational { n, ref p, ref w }) => {
+                        crate::rational_piece::bounds(n, p, w)
+                    }
+                    _ => crate::rational_piece::bounds(n, p, w),
+                }
+            }
         }
     }
     fn length(&self) -> f64 {
@@ -996,6 +1052,7 @@ impl Seg2Geom for Seg2 {
             Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
                 integrate(self, |s, t| s.derivative(t).len())
             }
+            Seg2::Rational { .. } => rational_integral(self, false, INTEGRAL_BUDGET),
         }
     }
     const MIN_SPLIT: f64 = 1e-9;
@@ -1050,9 +1107,20 @@ impl Seg2Geom for Seg2 {
                 let mk = |c: &[Vec2]| bezier(c).unwrap_or(*self);
                 (mk(&l), mk(&r))
             }
+            Seg2::Rational { n, ref p, ref w } => {
+                crate::rational_piece::split_at(n, p, w, t).unwrap_or((*self, *self))
+            }
         }
     }
     fn part(&self, t0: f64, t1: f64) -> Seg2 {
+        if matches!(self, Seg2::Rational { .. }) {
+            if t0 <= 0.0 && t1 >= 1.0 {
+                return *self;
+            }
+            if let Some(part) = crate::rational_piece::between(self, t0.max(0.0), t1.min(1.0)) {
+                return part;
+            }
+        }
         let tail = if t0 > 0.0 { self.split_at(t0).1 } else { *self };
         if t1 >= 1.0 {
             return tail;
@@ -1132,6 +1200,25 @@ impl Seg2Geom for Seg2 {
         }
         t
     }
+    fn closest_param_between(&self, p: Vec2, from: f64, to: f64) -> f64 {
+        const N: usize = 8;
+        let (t, slack) = (self.closest_param(p), 1e-3 * (to - from));
+        if t >= from - slack && t <= to + slack {
+            return t;
+        }
+        let at = |i: usize| from + (to - from) * i as f64 / N as f64;
+        let off = |i: usize| self.point_at(at(i)).dist(p);
+        let lowest = (0..=N)
+            .min_by(|&i, &j| off(i).total_cmp(&off(j)))
+            .unwrap_or(0);
+        newton_closest(
+            self,
+            p,
+            at(lowest),
+            at(lowest.saturating_sub(1)),
+            at((lowest + 1).min(N)),
+        )
+    }
     fn shared_with(&self, other: &Seg2, tol: f64) -> Option<Seg2> {
         let (Seg2::Line { .. }, Seg2::Line { .. }) = (self, other) else {
             return None;
@@ -1208,7 +1295,7 @@ impl Seg2Geom for Seg2 {
                     },
                 )
             }
-            Seg2::Bezier { .. } => self.split_at(0.5),
+            Seg2::Bezier { .. } | Seg2::Rational { .. } => self.split_at(0.5),
         }
     }
     fn area_term(&self) -> f64 {
@@ -1222,6 +1309,7 @@ impl Seg2Geom for Seg2 {
             Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
                 integrate(self, |s, t| 0.5 * s.point_at(t).cross(s.derivative(t)))
             }
+            Seg2::Rational { .. } => rational_integral(self, true, INTEGRAL_BUDGET),
         }
     }
     fn chords(&self, tol: f64) -> f64 {
@@ -1695,6 +1783,389 @@ fn integrate(seg: &Seg2, f: impl Fn(&Seg2, f64) -> f64) -> f64 {
         }
     }
     sum
+}
+
+/// The largest distance of a rational piece's control points from its start (0 for other kinds):
+/// the scale of its length, and its square that of its area term about its start. Wherever the
+/// piece lies, it is the same: measured from the origin, the reach of a small piece far away would
+/// settle its integrals before they are (#34064).
+fn reach(seg: &Seg2) -> f64 {
+    about_start(seg).map_or(0.0, |(_, near)| match near {
+        Seg2::Rational { n, ref p, .. } => p
+            .iter()
+            .take(usize::from(n) + 1)
+            .map(|q| q.len())
+            .fold(0.0, f64::max),
+        _ => 0.0,
+    })
+}
+
+/// A rational piece's start and the piece moved to start at the origin; `None` for other kinds.
+fn about_start(seg: &Seg2) -> Option<(Vec2, Seg2)> {
+    let Seg2::Rational { n, mut p, w } = *seg else {
+        return None;
+    };
+    let start = p.first().copied()?;
+    for q in p.iter_mut().take(usize::from(n) + 1) {
+        *q -= start;
+    }
+    Some((start, Seg2::Rational { n, p, w }))
+}
+
+/// A rational piece's length, or with `area` its area term, by [`integrate_pieces`] within
+/// `budget`; where that sum is not trusted, from [`polyline_bounds`] at a millionth of its reach:
+/// the middle of its length bounds, or its shoelace sum, each within the bounds' half-width
+/// (`length.1 − length.0` halved, or `area_slack`) of the true value, whether or not the polyline
+/// ran out of its 4096 chords. Both are read about the piece's start `o`, so the length is the same
+/// wherever it lies; the area term `½ ∫ (o + u) × u′` is `½ o × u` at its end and the one about `o`.
+fn rational_integral(seg: &Seg2, area: bool, budget: usize) -> f64 {
+    let Some((o, near)) = about_start(seg) else {
+        return 0.0;
+    };
+    let r = reach(&near);
+    let sum = if area {
+        integrate_pieces(&near, r * r, budget, |s, t| {
+            0.5 * s.point_at(t).cross(s.derivative(t))
+        })
+    } else {
+        integrate_pieces(&near, r, budget, |s, t| s.derivative(t).len())
+    };
+    let about = sum.unwrap_or_else(|| {
+        let b = polyline_bounds(&near, 1e-6 * r);
+        if area {
+            b.area
+        } else {
+            0.5 * (b.length.0 + b.length.1)
+        }
+    });
+    if area {
+        0.5 * o.cross(near.end()) + about
+    } else {
+        about
+    }
+}
+
+/// What [`polyline_bounds`] proves of a rational piece from its polyline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PolylineBounds {
+    /// The length lies in `length.0 ..= length.1`.
+    pub length: (f64, f64),
+    /// The polyline's shoelace sum (`Σ ½ a × b` over its chords).
+    pub area: f64,
+    /// The area term lies within `area_slack` of `area`.
+    pub area_slack: f64,
+    /// The polyline ran out of its 4096 chords, so its chords need not be within the tolerance
+    /// (the bounds hold all the same).
+    pub capped: bool,
+}
+
+/// Bounds on a rational piece's length and area term from its polyline at `tol`: the parts of
+/// [`crate::sketch::rational_parts`], each in its chords evenly in its own parameter. The bounds
+/// hold whether or not the polyline met the tolerance (#34064), and include their rounding.
+///
+/// Each chord's arc is the part of the curve between its ends, a rational piece of its own, of
+/// weights > 0, so each step of its subdivision moves every control point onto its leg of the
+/// control polygon (cuts a corner), and the curve is the limit of the polygons, inside the hull of
+/// their controls:
+/// - the arc is no shorter than its chord and no longer than its control polygon (corner cuts
+///   never lengthen a polygon, and length can only drop in the limit), so the length lies between
+///   the chords' sum and the sum of the arcs' control polygons;
+/// - the area term less the chord's `½ a × b` is `½ ∫ (C − a) × C′`. With `u` along a unit `e` and
+///   `v` across it from `a`, that is `½ [u v] − ∫ v u′` (by parts; `u` is 0 at `a`), so at most
+///   `½ |u(z) v(z)| + max |v| · ∫ |u′|` in size. For `e` along the chord, `v(z)` is 0; `max |v|` is
+///   at most the farthest control's distance from the chord's line, and `∫ |u′|` (the swing of
+///   `u`) at most the swing `Σ |Δu|` of the controls' `u` (corner cuts never add to it), the
+///   chord's length when they run in order along it.
+///
+/// Rounding. The piece is read about its first control `o` (its area term is `½ o × z` of its
+/// ends plus the area term about `o`), so `R`, the controls' largest distance from `o`, bounds
+/// every point the bounds read. Each arc's controls are blossom values: `n` de Casteljau steps on
+/// the homogeneous controls with the arc's end parameters, so the arcs of a part share their ends
+/// exactly and tile the part's exact curve. Every step is a mix of weights > 0 and rounds the
+/// homogeneous point by at most 3ε of its own size (a plane coordinate's error at most `3ε · R`
+/// times the weight). The parts come from at most 48 balanced halvings, each `n` steps at ½ plus a
+/// division, a product and a rescaling of the weights (each weight's relative error growing by at
+/// most `(n + 6)ε`, which moves the curve's points by at most that times `2R`). So each arc's
+/// control lies within `δ = 2 · (49 (2n + 6) + 3n + 4) · ε · R` of the exact arc's, ε being
+/// [`f64::EPSILON`] (twice the unit rounding, which covers the second-order terms). Moved by `δ`,
+/// a chord shrinks by at most `2δ` and a control polygon grows by at most `2nδ`; the shoelace term
+/// moves by at most `R δ` plus its products' rounding; `max |v|` grows by at most `3δ`, the swing by
+/// at most `3nδ`, and `v(z)` with `e` along the computed chord is at most `3δ`. The sums of `N`
+/// terms round by at most `N ε` of the sum of their sizes.
+pub(crate) fn polyline_bounds(seg: &Seg2, tol: f64) -> PolylineBounds {
+    let mut b = PolylineBounds {
+        length: (0.0, 0.0),
+        area: 0.0,
+        area_slack: 0.0,
+        capped: false,
+    };
+    let Seg2::Rational { n, ref p, ref w } = *seg else {
+        return b;
+    };
+    let degree = usize::from(n).clamp(1, MAX_BEZIER_DEGREE);
+    let (o, z) = (p.first().copied(), p.get(degree).copied());
+    let (Some(o), Some(z)) = (o, z) else {
+        return b;
+    };
+    let mut local = *p;
+    for q in local.iter_mut().take(degree + 1) {
+        *q -= o;
+    }
+    let r = local
+        .iter()
+        .take(degree + 1)
+        .map(|q| q.len())
+        .fold(0.0, f64::max);
+    let eps = f64::EPSILON;
+    let nf = degree as f64;
+    let delta = 2.0 * (49.0 * (2.0 * nf + 6.0) + 3.0 * nf + 4.0) * eps * r;
+    let (parts, capped) = crate::sketch::rational_parts(
+        &crate::rational_piece::balanced(n, &local, w),
+        Along::WHOLE,
+        tol,
+    );
+    b.capped = capped;
+    let (mut chords, mut polygons, mut shoelace, mut sizes, mut slack) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    let mut count = 0.0;
+    for (piece, k, _) in parts {
+        let Seg2::Rational { n, ref p, ref w } = piece else {
+            continue;
+        };
+        let h = crate::rational_piece::homogeneous(n, p, w);
+        for i in 0..k {
+            let (t0, t1) = (i as f64 / k as f64, (i + 1) as f64 / k as f64);
+            let q: Vec<Vec2> = (0..h.len())
+                .map(|j| {
+                    let [x, y, weight] = blossom(&h, t0, t1, j);
+                    Vec2::new(x / weight, y / weight)
+                })
+                .collect();
+            let (Some(&a), Some(&last)) = (q.first(), q.last()) else {
+                continue;
+            };
+            let chord = a.dist(last);
+            let e = if chord > 0.0 {
+                (last - a) * (1.0 / chord)
+            } else {
+                Vec2::new(1.0, 0.0)
+            };
+            let (mut polygon, mut swing, mut across) = (0.0, 0.0, 0.0f64);
+            for pair in q.windows(2) {
+                if let [x, y] = pair {
+                    polygon += x.dist(*y);
+                    swing += (*y - *x).dot(e).abs();
+                }
+            }
+            for x in &q {
+                across = across.max(e.cross(*x - a).abs());
+            }
+            let term = 0.5 * a.cross(last);
+            chords += chord - 2.0 * delta;
+            polygons += polygon + 2.0 * nf * delta;
+            shoelace += term;
+            sizes += term.abs();
+            slack += (across + 3.0 * delta) * (swing + 3.0 * nf * delta)
+                + (chord + 3.0 * delta) * 2.0 * delta
+                + r * delta
+                + eps * (a.x * last.y).abs()
+                + eps * (a.y * last.x).abs();
+            count += 1.0;
+        }
+    }
+    let ends = 0.5 * o.cross(z);
+    let ends_rounding = eps * ((o.x * z.y).abs() + (o.y * z.x).abs());
+    b.length = (
+        chords.max(0.0) * (1.0 - (count + 3.0) * eps),
+        polygons * (1.0 + (count * nf + 3.0) * eps),
+    );
+    b.area = ends + shoelace;
+    b.area_slack = (slack + ends_rounding) * (1.0 + (count + 3.0) * eps)
+        + (count + 3.0) * eps * (sizes + b.area.abs());
+    b
+}
+
+/// The blossom of the homogeneous controls `h` at `a` (`n − j` times) and `b` (`j` times): the
+/// `j`-th homogeneous control of the piece's part from `a` to `b`. De Casteljau's steps, at `a`
+/// first and then at `b`, so the part's first control (all at `a`) is the point at `a` exactly as
+/// the part before it ends there.
+fn blossom(h: &[Homogeneous], a: f64, b: f64, j: usize) -> Homogeneous {
+    let steps = h.len().saturating_sub(1);
+    let mut row = h.to_vec();
+    for step in 0..steps {
+        let t = if step + j < steps { a } else { b };
+        let u = 1.0 - t;
+        row = row
+            .windows(2)
+            .map(|x| match x {
+                [[x0, y0, w0], [x1, y1, w1]] => [x0 * u + x1 * t, y0 * u + y1 * t, w0 * u + w1 * t],
+                _ => [0.0; 3],
+            })
+            .collect();
+    }
+    row.first().copied().unwrap_or([0.0; 3])
+}
+
+/// How many 5-point rules [`integrate_pieces`] may spend on one piece: past it the integral is
+/// not trusted. Weights anywhere in the range a profile allows (1e-12 to 1e12, degree 3 to 9)
+/// have needed under two thousand (the test `the_piece_integral_converges_across_the_weight_range`).
+const INTEGRAL_BUDGET: usize = 1 << 16;
+
+/// ∫ f over rational piece `seg` for any `f(piece, t)` that does not change when a piece's parameter
+/// is moved (a moment's `½ x² y′`, as a length's `|C′|`), settled wherever the piece's weights crowd
+/// the curve in its parameter: over parts, each in its own parameter, to `1e-13 · scale` (the
+/// integral's size) a part. `None` where it does not settle.
+pub fn piece_integral(seg: &Seg2, scale: f64, f: impl Fn(&Seg2, f64) -> f64) -> Option<f64> {
+    integrate_pieces(seg, scale, INTEGRAL_BUDGET, f)
+}
+
+/// The first moments ∫x dA = ∫ ½ x² dy and ∫y dA = −∫ ½ y² dx of [`rational_moments`] alone, for a
+/// caller the others are nothing to: one of them that does not settle refuses these too. `None` for
+/// another kind of segment, or where one of these does not settle.
+pub fn rational_first_moments(seg: &Seg2) -> Option<[f64; 2]> {
+    let m = AboutStart::of(seg)?;
+    Some(m.first_moments())
+}
+
+/// A rational piece's boundary integrals about its start `o`, its points `o + (u, v)`: each is
+/// settled at the piece's own size, however far from the origin it lies (#34064).
+struct AboutStart {
+    o: Vec2,
+    /// The piece, moved to start at the origin.
+    near: Seg2,
+    reach: f64,
+    /// Its end, less `o`.
+    end: Vec2,
+    /// ∫ u dv
+    u_dv: f64,
+    /// ∫ ½ u² dv
+    half_uu_dv: f64,
+    /// ∫ ½ v² du
+    half_vv_du: f64,
+}
+
+impl AboutStart {
+    /// `None` for another kind of segment, or where one integral does not settle.
+    fn of(seg: &Seg2) -> Option<AboutStart> {
+        let (o, near) = about_start(seg)?;
+        let r = reach(&near);
+        let mut about = AboutStart {
+            o,
+            near,
+            reach: r,
+            end: near.end(),
+            u_dv: 0.0,
+            half_uu_dv: 0.0,
+            half_vv_du: 0.0,
+        };
+        about.u_dv = about.term(r * r, |p, d| p.x * d.y)?;
+        about.half_uu_dv = about.term(r * r * r, |p, d| 0.5 * p.x * p.x * d.y)?;
+        about.half_vv_du = about.term(r * r * r, |p, d| 0.5 * p.y * p.y * d.x)?;
+        Some(about)
+    }
+
+    fn term(&self, scale: f64, f: fn(Vec2, Vec2) -> f64) -> Option<f64> {
+        piece_integral(&self.near, scale, |s, t| f(s.point_at(t), s.derivative(t)))
+    }
+
+    /// ∫ v du, which with ∫ u dv is `u v` at the end.
+    fn v_du(&self) -> f64 {
+        self.end.x * self.end.y - self.u_dv
+    }
+
+    /// ∫ ½ x² dy and −∫ ½ y² dx, the squares of `o.x + u` and `o.y + v` multiplied out.
+    fn first_moments(&self) -> [f64; 2] {
+        let (o, end) = (self.o, self.end);
+        [
+            0.5 * o.x * o.x * end.y + o.x * self.u_dv + self.half_uu_dv,
+            -(0.5 * o.y * o.y * end.x + o.y * self.v_du() + self.half_vv_du),
+        ]
+    }
+}
+
+/// A rational piece's share of its loop's boundary integrals (counter-clockwise positive): area,
+/// ∫x dA, ∫y dA, ∫x² dA, ∫y² dA, ∫xy dA by Green's theorem, each settled as [`piece_integral`]
+/// does however far apart the weights are. `None` for another kind of segment, or where one does
+/// not settle.
+pub fn rational_moments(seg: &Seg2) -> Option<[f64; 6]> {
+    let m = AboutStart::of(seg)?;
+    let [x, y] = m.first_moments();
+    let (o, end) = (m.o, m.end);
+    let r3 = m.reach * m.reach * m.reach;
+    let r4 = r3 * m.reach;
+    let uv_dv = m.term(r3, |p, d| p.x * p.y * d.y)?;
+    let uuu_dv = m.term(r4, |p, d| p.x * p.x * p.x * d.y)?;
+    let vvv_du = m.term(r4, |p, d| p.y * p.y * p.y * d.x)?;
+    let half_uuv_dv = m.term(r4, |p, d| 0.5 * p.x * p.x * p.y * d.y)?;
+    // ∫ x dy, ∫ ⅓ x³ dy, −∫ ⅓ y³ dx and ∫ ½ x² y dy, with x = o.x + u and y = o.y + v
+    // multiplied out; ∫ v dv is ½ v² at the end.
+    Some([
+        o.x * end.y + m.u_dv,
+        x,
+        y,
+        o.x * o.x * (o.x * end.y / 3.0 + m.u_dv) + 2.0 * o.x * m.half_uu_dv + uuu_dv / 3.0,
+        -(o.y * o.y * (o.y * end.x / 3.0 + m.v_du()) + 2.0 * o.y * m.half_vv_du + vvv_du / 3.0),
+        0.5 * o.x * o.x * (o.y * end.y + 0.5 * end.y * end.y)
+            + o.x * (o.y * m.u_dv + uv_dv)
+            + o.y * m.half_uu_dv
+            + half_uuv_dv,
+    ])
+}
+
+/// ∫ f over rational piece `seg`, `f(piece, t)` an integrand that does not change when a piece's
+/// parameter is moved (a length's `|C′|`, an area term's `½ C × C′`), so it can be summed over
+/// parts of the curve, each in its own parameter. The parts are [`rational_piece::halves`]:
+/// halved and each half balanced, which carries weights that crowd the curve into a sliver of its
+/// parameter into the middle of a part, where the next halving reaches it (#34064), where halving
+/// the parameter alone needs ever finer steps at the ends. A part's 5-point Gauss–Legendre rule and
+/// its halves' agree when they are within `1e-13 · scale` plus `1e-12` of their size (`scale` that
+/// of the integral: the reach for a length, its square for an area term). That is an estimate, no
+/// bound, so it is trusted only where
+///
+/// - the part's weights lie within a factor of 4 of each other
+///   ([`rational_piece::uneven`]): with weights far apart the curve can run a long way between
+///   the points of a rule, and the rules of the part and of its halves all miss it;
+/// - they agreed for the part it is a half of, too: two rules can share an error by chance (a
+///   piece of degree 9 can be made so), and here two pairs in a row would have to.
+///
+/// Such a part is kept, with the sum of its halves' rules. `None`
+/// when a part is still unsettled 100 halvings down or would take the rules spent past `budget`:
+/// the sum is not trusted then, and the caller says what to do.
+///
+/// [`rational_piece::halves`]: crate::rational_piece::halves
+/// [`rational_piece::uneven`]: crate::rational_piece::uneven
+fn integrate_pieces(
+    seg: &Seg2,
+    scale: f64,
+    budget: usize,
+    f: impl Fn(&Seg2, f64) -> f64,
+) -> Option<f64> {
+    let rule = |s: &Seg2| GL5.iter().map(|(x, w)| w * f(s, *x)).sum::<f64>();
+    let start = match *seg {
+        Seg2::Rational { n, ref p, ref w } => crate::rational_piece::balanced(n, p, w),
+        _ => *seg,
+    };
+    // With each part, whether the part it is a half of agreed with its halves.
+    let mut stack = vec![(start, rule(&start), 0u8, false)];
+    let (mut sum, mut spent) = (0.0, 1usize);
+    while let Some((piece, whole, depth, before)) = stack.pop() {
+        if spent + 2 > budget {
+            return None;
+        }
+        let (a, b) = crate::rational_piece::halves(&piece)?;
+        let (left, right) = (rule(&a), rule(&b));
+        spent += 2;
+        let agree = !crate::rational_piece::uneven(&piece)
+            && (left + right - whole).abs() <= 1e-13 * scale + 1e-12 * (left.abs() + right.abs());
+        if agree && before {
+            sum += left + right;
+        } else if depth >= 100 {
+            return None;
+        } else {
+            stack.push((a, left, depth + 1, agree));
+            stack.push((b, right, depth + 1, agree));
+        }
+    }
+    sum.is_finite().then_some(sum)
 }
 
 // The distance-to-segment neighborhood is convex. De Casteljau control hulls
@@ -2667,8 +3138,426 @@ pub fn trim_open_path(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The review's rational cubic: controls (0, 0), (10, 0), (20, 0), (30, 30) with weights
+    /// 1, 0.002, 4e-6, 8e-9 (geometric, ratio r = 0.002) are the cubic Bézier of those controls
+    /// reparametrised by u = r t / (1 − t + r t): the curve (30u, 30u³), crowded into the last
+    /// sliver of t. Its area term is ½∫(x y′ − y x′) du = ½∫1800u³ du = 225 and its length
+    /// 30∫√(1 + 9u⁴) du (Simpson's rule on 20 000 steps in u, where the curve is smooth), to
+    /// 1e-9 and 1e-8, where a fixed 16 × 5-point grid gave 36.6 and 26.1.
+    pub(crate) fn crowded() -> Seg2 {
+        let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+        p[..4].copy_from_slice(&[
+            Vec2::new(0.0, 0.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::new(20.0, 0.0),
+            Vec2::new(30.0, 30.0),
+        ]);
+        w[..4].copy_from_slice(&[1.0, 0.002, 4e-6, 8e-9]);
+        Seg2::Rational { n: 3, p, w }
+    }
+
+    #[test]
+    fn a_crowded_rational_piece_has_its_area_term_and_length() {
+        let s = crowded();
+        assert!((s.area_term() - 225.0).abs() < 1e-9, "{}", s.area_term());
+        let steps = 20_000;
+        let g = |u: f64| 30.0 * (1.0 + 9.0 * u * u * u * u).sqrt();
+        let h = 1.0 / f64::from(steps);
+        let simpson: f64 = (0..steps)
+            .map(|i| {
+                let a = f64::from(i) * h;
+                h / 6.0 * (g(a) + 4.0 * g(a + 0.5 * h) + g(a + h))
+            })
+            .sum();
+        assert!(
+            (s.length() - simpson).abs() < 1e-8,
+            "{} {simpson}",
+            s.length()
+        );
+    }
+
+    /// The review's piece of degree 9, weights 2ⁱ: the curve (u⁸, u⁹ + a u⁷), whose area term is
+    /// ½∫(u⁸ (9u⁸ + 7a u⁶) − 8u⁷ (u⁹ + a u⁷)) du = ½(1/17 − a/15). For this `a` the 5-point rule over
+    /// the whole and over its halves agree to 7e-18, and both are 2.2e-7 off: at 1000 times the
+    /// size, 0.22 of 60 476.
+    #[test]
+    fn two_rules_that_share_an_error_do_not_settle_an_area() {
+        let a = 2.696_631_380_946_059_6;
+        for size in [1.0, 1000.0] {
+            let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+            p[7] = Vec2::new(0.0, a / 36.0) * size;
+            p[8] = Vec2::new(1.0 / 9.0, 2.0 * a / 9.0) * size;
+            p[9] = Vec2::new(1.0, 1.0 + a) * size;
+            w.iter_mut()
+                .enumerate()
+                .for_each(|(i, w)| *w = det::powi(2.0, i as i32));
+            let got = Seg2::Rational { n: 9, p, w }.area_term();
+            let want = 0.5 * (1.0 / 17.0 - a / 15.0) * size * size;
+            assert!((got - want).abs() < 1e-12 * size * size, "{got} {want}");
+        }
+    }
+
+    /// Weights far apart hold the curve by the control points of the largest ones and take it from
+    /// one to the next in slivers of its parameter, so its area term is that of the polygon through
+    /// those points: ½ (0, 30) × (−20, 120) = 300 for the cubic, and ½ (−100, −60) × (10, 20) +
+    /// ½ (10, 20) × (−70, 70) = 350 for the piece of degree 8. The rules of a part and of its halves
+    /// miss such a sliver together: agreement alone gave 0 for the first and −700 for the second,
+    /// that one also where it was asked for twice in a row.
+    #[test]
+    fn rules_that_all_miss_a_sliver_do_not_settle_an_area() {
+        let piece = |of: &[(f64, f64, i32)]| {
+            let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+            for (i, &(x, y, e)) in of.iter().enumerate() {
+                (p[i], w[i]) = (Vec2::new(x, y), det::powi(10.0, e));
+            }
+            let n = (of.len() - 1) as u8;
+            Seg2::Rational { n, p, w }
+        };
+        let cubic = piece(&[
+            (0.0, 0.0, -11),
+            (0.0, 10.0, 8),
+            (0.0, 30.0, 11),
+            (-20.0, 120.0, -9),
+        ]);
+        let eighth = piece(&[
+            (0.0, 0.0, 0),
+            (-100.0, -60.0, 6),
+            (-20.0, -20.0, -11),
+            (-60.0, -50.0, -12),
+            (0.0, 70.0, -3),
+            (-50.0, -100.0, 0),
+            (-90.0, -60.0, -8),
+            (10.0, 20.0, 11),
+            (-70.0, 70.0, -12),
+        ]);
+        for (s, area) in [(cubic, 300.0), (eighth, 350.0)] {
+            assert!((s.area_term() - area).abs() < 0.01, "{}", s.area_term());
+        }
+    }
+
+    /// The review's second piece: controls (0, 10), (10, 0), (20, 0), (30, 30) with weights 1e-6,
+    /// 1e6, 1e-6, 1e-6. The middle weight holds the curve at (10, 0) for all but slivers of its
+    /// parameter at each end, so it runs from (0, 10) to about (10, 0) and on to (30, 30): its
+    /// length is past √200 + √1300 = 50.1976… less a hair, where halving the parameter ran out of
+    /// budget at 36.06. Checked against the length and the shoelace sum of its polyline at 1e-5
+    /// (under 4096 chords, each within 1e-5 of the curve: a chord is no longer than its arc, to
+    /// rounding, and the area between them is at most ⅔ · 1e-5 times the chord's length, 3.4e-4
+    /// in all).
+    pub(crate) fn spiked() -> Seg2 {
+        let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+        p[..4].copy_from_slice(&[
+            Vec2::new(0.0, 10.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::new(20.0, 0.0),
+            Vec2::new(30.0, 30.0),
+        ]);
+        w[..4].copy_from_slice(&[1e-6, 1e6, 1e-6, 1e-6]);
+        Seg2::Rational { n: 3, p, w }
+    }
+
+    #[test]
+    fn a_spiked_rational_piece_has_its_length_and_area_term() {
+        let s = spiked();
+        let r = reach(&s);
+        let length = integrate_pieces(&s, r, INTEGRAL_BUDGET, |s, t| s.derivative(t).len());
+        let length = length.expect("the integral settles");
+        assert!(
+            length > 50.19 && length < 200f64.sqrt() + 1300f64.sqrt() + 1e-6,
+            "{length}"
+        );
+        let pts = s.polyline(1e-5);
+        assert!(pts.len() < 4096, "{}", pts.len());
+        let chordal: f64 = pts.windows(2).map(|x| x[0].dist(x[1])).sum();
+        let shoelace: f64 = pts.windows(2).map(|x| 0.5 * x[0].cross(x[1])).sum();
+        assert!(
+            (-1e-9..1e-4).contains(&(s.length() - chordal)),
+            "{} {chordal}",
+            s.length()
+        );
+        assert!(
+            (s.area_term() - shoelace).abs() < 5e-4,
+            "{} {shoelace}",
+            s.area_term()
+        );
+    }
+
+    /// Pieces of degree 3 to 9 with controls in ±100 and weights anywhere in 1e-12…1e12 (200 of
+    /// them, drawn by a fixed linear congruential sequence) each settle their length and area
+    /// term within a sixteenth of the budget, and the length is at least that of the polyline at
+    /// 1e-5 of the reach (inscribed in the curve, so no longer) and at most 1e-4 of the reach
+    /// more (each chord within 1e-5 of the reach of its arc). With a budget of 8 rules a piece
+    /// that needs more is not trusted: `None`, not a sum, and no more than 8 rules are spent.
+    #[test]
+    fn the_piece_integral_converges_across_the_weight_range() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for case in 0..200 {
+            let n = 3 + (next() * 7.0) as u8;
+            let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+            for (q, k) in p.iter_mut().zip(w.iter_mut()).take(usize::from(n) + 1) {
+                *q = Vec2::new(200.0 * next() - 100.0, 200.0 * next() - 100.0);
+                *k = det::powf(10.0, 24.0 * next() - 12.0);
+            }
+            let s = Seg2::Rational { n, p, w };
+            let r = reach(&s);
+            let length =
+                integrate_pieces(&s, r, INTEGRAL_BUDGET / 16, |s, t| s.derivative(t).len());
+            let area = integrate_pieces(&s, r * r, INTEGRAL_BUDGET / 16, |s, t| {
+                0.5 * s.point_at(t).cross(s.derivative(t))
+            });
+            let (Some(length), Some(_)) = (length, area) else {
+                panic!("case {case}: {s:?}");
+            };
+            let chordal: f64 = s
+                .polyline(1e-5 * r)
+                .windows(2)
+                .map(|x| x[0].dist(x[1]))
+                .sum();
+            assert!(
+                (-1e-9 * r..1e-4 * r).contains(&(length - chordal)),
+                "case {case}: {length} {chordal} {s:?}"
+            );
+        }
+        let calls = std::cell::Cell::new(0usize);
+        let counted = integrate_pieces(&spiked(), 1.0, 8, |s, t| {
+            calls.set(calls.get() + 1);
+            s.derivative(t).len()
+        });
+        assert_eq!(counted, None);
+        assert!(calls.get() <= 8 * GL5.len(), "{}", calls.get());
+    }
+
+    /// Where the integral is not trusted (a budget of 8 rules, which the spiked piece outruns),
+    /// the length and area term come from the polyline's bounds at a millionth of the reach
+    /// (3.6e-5 here, under 4096 chords): the length is the middle of its bounds, so between the
+    /// chord from end to end and the control polygon's (positive weights cut its corners, which
+    /// only shortens it), and within half their width of the integral; the area term is the
+    /// shoelace sum, within the bounds' area slack of the integral.
+    #[test]
+    fn an_untrusted_integral_falls_back_to_the_polyline() {
+        let s = spiked();
+        let (length, area) = (s.length(), s.area_term());
+        let b = polyline_bounds(&s, 1e-6 * reach(&s));
+        assert!(!b.capped, "{b:?}");
+        let fallback = rational_integral(&s, false, 8);
+        let polygon = 200f64.sqrt() + 10.0 + 1000f64.sqrt();
+        assert!(
+            (s.start().dist(s.end())..=polygon).contains(&fallback),
+            "{fallback}"
+        );
+        let half = 0.5 * (b.length.1 - b.length.0);
+        assert!(
+            (length - fallback).abs() <= half + 1e-9 && half < 1e-4,
+            "{length} {fallback} {b:?}"
+        );
+        let fallback = rational_integral(&s, true, 8);
+        assert!(
+            (area - fallback).abs() <= b.area_slack + 1e-9 && b.area_slack < 1e-2,
+            "{area} {fallback} {b:?}"
+        );
+    }
+
+    /// A quarter of the circle of radius 10 about `c = (3, −2)`: the rational quadratic of
+    /// controls `c + (10, 0)`, `c + (10, 10)`, `c + (0, 10)` and weights 1, √½, 1 raised to a cubic
+    /// (homogeneous controls mixed ⅓ : ⅔: controls `c + (10, 10(2 − √2))`, `c + (10(2 − √2), 10)`
+    /// inside, weights `(1 + √2) / 3` inside), its parameter then moved by the Möbius map with
+    /// `r = 1e-3` (weight `i` times `rⁱ`, down to 1e-9), which keeps the curve.
+    fn crowded_quarter_circle() -> Seg2 {
+        let (c, s) = (Vec2::new(3.0, -2.0), 2.0 - 2f64.sqrt());
+        let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+        p[..4].copy_from_slice(&[
+            c + Vec2::new(10.0, 0.0),
+            c + Vec2::new(10.0, 10.0 * s),
+            c + Vec2::new(10.0 * s, 10.0),
+            c + Vec2::new(0.0, 10.0),
+        ]);
+        let inner = (1.0 + 2f64.sqrt()) / 3.0;
+        w[..4].copy_from_slice(&[1.0, inner * 1e-3, inner * 1e-6, 1e-9]);
+        Seg2::Rational { n: 3, p, w }
+    }
+
+    /// The review's cubic: controls (0, 0), (1000, 0), (1000, 1000), (0, 1000) with weights 1, 10³,
+    /// 10⁶, 10⁹ are the plain cubic at `u = 1000 t / (1 − t + 1000 t)`, where `x = 3000 u (1 − u)`. Its
+    /// part from 0 to `t = 10⁻¹⁰` ends at `u = 10⁻⁷`, `x = 0.0003`; cut at the nearest split it was
+    /// 0.003. Turned, the same from the other end, where `1 − 10⁻¹⁰` is itself rounded by 10⁻⁶ of it.
+    #[test]
+    fn a_rational_part_ends_where_it_is_cut_next_to_an_end() {
+        let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+        p[..4].copy_from_slice(&[
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1000.0, 0.0),
+            Vec2::new(1000.0, 1000.0),
+            Vec2::new(0.0, 1000.0),
+        ]);
+        w[..4].copy_from_slice(&[1.0, 1e3, 1e6, 1e9]);
+        let s = Seg2::Rational { n: 3, p, w };
+        let first = s.part(0.0, 1e-10);
+        assert!(first.start().len() < 1e-15, "{first:?}");
+        assert!((first.end().x - 3e-4).abs() < 1e-9, "{first:?}");
+        let last = s.reversed().part(1.0 - 1e-10, 1.0);
+        assert!((last.start().x - 3e-4).abs() < 1e-9, "{last:?}");
+        assert!(last.end().len() < 1e-15, "{last:?}");
+        assert_eq!(s.part(0.0, 1.0), s);
+    }
+
+    /// The review's degree-8 piece, weights 1e-12 of each other: moved by 1e7 along both axes its
+    /// controls stay whole numbers, so about its start it is the same piece and its length the
+    /// same to the bit (476.43; settled by its distance from the origin it was 362.41). Its area
+    /// term moves by `½ (1e7, 1e7) × (z − a)`, `a` and `z` its ends: `½ · 1e7 · (100 + 10)`.
+    #[test]
+    fn a_piece_far_from_the_origin_has_its_own_length() {
+        let controls = [
+            (-80.0, 0.0),
+            (-10.0, -90.0),
+            (0.0, 10.0),
+            (-40.0, -60.0),
+            (90.0, 70.0),
+            (-70.0, 90.0),
+            (100.0, -60.0),
+            (-80.0, -100.0),
+            (-90.0, 100.0),
+        ];
+        let weights = [1e-2, 1e12, 1e-4, 1e-1, 1e-6, 10.0, 1e12, 1e-10, 1e-6];
+        let moved = |by: f64| {
+            let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+            for ((q, k), ((x, y), weight)) in
+                p.iter_mut().zip(&mut w).zip(controls.iter().zip(weights))
+            {
+                (*q, *k) = (Vec2::new(x + by, y + by), weight);
+            }
+            Seg2::Rational { n: 8, p, w }
+        };
+        let (here, far) = (moved(0.0), moved(1e7));
+        assert_eq!(here.length(), far.length());
+        assert!(
+            (here.length() - 476.429_932).abs() < 1e-5,
+            "{}",
+            here.length()
+        );
+        let shift = far.area_term() - here.area_term();
+        assert!((shift - 0.5e7 * 110.0).abs() < 1e-5, "{shift}");
+    }
+
+    /// The moments of the crowded quarter circle where it is and with its centre moved to
+    /// (−700, 400), against Simpson's rule on 2000 steps of the angle in
+    /// `c + 10 (cos θ, sin θ)`.
+    #[test]
+    fn a_crowded_quarter_circle_has_its_moments_wherever_it_lies() {
+        for by in [Vec2::ZERO, Vec2::new(-703.0, 402.0)] {
+            let Seg2::Rational { n, mut p, w } = crowded_quarter_circle() else {
+                panic!("a rational piece");
+            };
+            p.iter_mut().take(4).for_each(|q| *q += by);
+            let s = Seg2::Rational { n, p, w };
+            let c = Vec2::new(3.0, -2.0) + by;
+            let simpson = |f: fn(Vec2, Vec2) -> f64| {
+                let steps = 2000;
+                let h = FRAC_PI_2 / f64::from(steps);
+                let at = |i: i32| {
+                    let d = Vec2::new(det::cos(f64::from(i) * h), det::sin(f64::from(i) * h));
+                    f(c + d * 10.0, d.perp() * 10.0)
+                };
+                let inner: f64 = (1..steps)
+                    .map(|i| if i % 2 == 1 { 4.0 } else { 2.0 } * at(i))
+                    .sum();
+                (at(0) + inner + at(steps)) * h / 3.0
+            };
+            let want = [
+                simpson(|p, d| p.x * d.y),
+                simpson(|p, d| 0.5 * p.x * p.x * d.y),
+                simpson(|p, d| -0.5 * p.y * p.y * d.x),
+                simpson(|p, d| p.x * p.x * p.x * d.y / 3.0),
+                simpson(|p, d| -p.y * p.y * p.y * d.x / 3.0),
+                simpson(|p, d| 0.5 * p.x * p.x * p.y * d.y),
+            ];
+            let got = rational_moments(&s).expect("they settle");
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 1e-10 * w.abs(), "{by:?}: {got:?} {want:?}");
+            }
+            assert_eq!(rational_first_moments(&s), Some([got[1], got[2]]));
+        }
+    }
+
+    /// The polyline's bounds hold where its 4096 chords run out. At 1e-9 a quarter of a circle of
+    /// radius 10 needs about 5π / √(8 · 10 · 1e-9) ≈ 55 500 chords (a chord of length `h` strays
+    /// `h² / 8R`), so the polyline is capped; its bounds still hold the closed forms: length
+    /// `10 · π/2 = 5π`, and area term `½ c × (D₁ − D₀) + ½ · 10² · π/2 = 5 + 25π` (with `D` the
+    /// point less `c`, `C × C′ = c × D′ + D × D′`, and `D × D′ = 10²θ′` on the circle;
+    /// `c × ((0, 10) − (10, 0)) = 3 · 10 − (−2)(−10) = 10`). With chords about 5π / 4096 long the
+    /// bounds are tight: an arc's control polygon outruns it by `O(h³/R²)` and its area slack is
+    /// `O(h³/R)`, so both widths stay under 1e-5. The bounds carry their own rounding. The spiked
+    /// piece is checked against its converged integral, which is good to about 1e-13 of its scale
+    /// (the slack of 1e-9).
+    #[test]
+    fn the_polyline_bounds_hold_where_the_chords_run_out() {
+        let s = crowded_quarter_circle();
+        let b = polyline_bounds(&s, 1e-9);
+        assert!(b.capped, "{b:?}");
+        let (length, area) = (5.0 * PI, 5.0 + 25.0 * PI);
+        assert!(b.length.0 <= length && length <= b.length.1, "{b:?}");
+        assert!((area - b.area).abs() <= b.area_slack, "{b:?}");
+        assert!(
+            b.length.1 - b.length.0 < 1e-5 && b.area_slack < 1e-5,
+            "{b:?}"
+        );
+        let s = spiked();
+        let b = polyline_bounds(&s, 1e-9);
+        assert!(b.capped, "{b:?}");
+        let r = reach(&s);
+        let length = integrate_pieces(&s, r, INTEGRAL_BUDGET, |s, t| s.derivative(t).len());
+        let area = integrate_pieces(&s, r * r, INTEGRAL_BUDGET, |s, t| {
+            0.5 * s.point_at(t).cross(s.derivative(t))
+        });
+        let (length, area) = (length.expect("settles"), area.expect("settles"));
+        assert!(
+            b.length.0 - 1e-9 <= length && length <= b.length.1 + 1e-9,
+            "{length} {b:?}"
+        );
+        assert!((area - b.area).abs() <= b.area_slack + 1e-9, "{area} {b:?}");
+        assert!(
+            b.length.1 - b.length.0 < 1e-3 && b.area_slack < 1e-2,
+            "{b:?}"
+        );
+    }
+
+    /// The review's straight cubic far from the origin: controls `(F + i, F + i + 1)` for `i` in
+    /// 0…3, weights 1, 2, 2, 1, `F = 1e8`, at a tolerance of 1000 (two chords). The curve is the
+    /// segment from `(F, F + 1)` to `(F + 3, F + 4)`, so its length is `3√2` and its area term
+    /// `½ a × b = ½ (F (F + 4) − (F + 1)(F + 3)) = −1.5` for every `F`. Read in absolute
+    /// coordinates, each product is about 1e16, where a double's step is 2, and the shoelace sum
+    /// came out −2 with no slack. About the first control, only `½ a × b` of the ends meets those
+    /// products, and its rounding is in the slack: both intervals hold the true values, and at
+    /// `F = 0` they are tight.
+    #[test]
+    fn the_polyline_bounds_hold_far_from_the_origin() {
+        for f in [1e8, 0.0] {
+            let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+            for (i, q) in p.iter_mut().take(4).enumerate() {
+                let i = i as f64;
+                *q = Vec2::new(f + i, f + i + 1.0);
+            }
+            w[..4].copy_from_slice(&[1.0, 2.0, 2.0, 1.0]);
+            let s = Seg2::Rational { n: 3, p, w };
+            let b = polyline_bounds(&s, 1000.0);
+            let length = 3.0 * 2f64.sqrt();
+            assert!(b.length.0 <= length && length <= b.length.1, "{f}: {b:?}");
+            assert!((b.area + 1.5).abs() <= b.area_slack, "{f}: {b:?}");
+            if f == 0.0 {
+                assert!(
+                    b.length.1 - b.length.0 < 1e-9 && b.area_slack < 1e-9,
+                    "{b:?}"
+                );
+            }
+        }
+    }
 
     /// The loop of an ellipse with half axes 5 and 3, in four pieces, encloses 15π either way round
     /// and wherever it is in the plane; its probes are just inside it and above the plane.
@@ -3431,6 +4320,38 @@ mod tests {
                 "{s:?} {middle:?}"
             );
             assert!((middle.max.y - peak).abs() < 1e-12, "{s:?} {middle:?}");
+        }
+    }
+
+    /// The same for a rational piece (#34064): the cubic (0,0), (1,4), (3,4), (4,0) with weights
+    /// 1, 2, 2, 1 has the height 24u/(1 + 3u), u = t(1 - t), so its top, at t = 1/2, is 24/7; the
+    /// controls reach 4. Short parts at either end keep to their own two ends.
+    #[test]
+    fn interval_bounds_of_a_rational_piece_are_its_own() {
+        let v = Vec2::new;
+        let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [1.0; MAX_BEZIER_CTRL]);
+        p[1..4].copy_from_slice(&[v(1.0, 4.0), v(3.0, 4.0), v(4.0, 0.0)]);
+        w[1..3].copy_from_slice(&[2.0, 2.0]);
+        let s = Seg2::Rational { n: 3, p, w };
+        let d = Seg2::MIN_SPLIT / 4.0;
+        let quarter = s.point_at(0.25);
+        for (lo, hi, min, max) in [
+            (0.0, d, Vec2::ZERO, s.point_at(d)),
+            (
+                1.0 - d,
+                1.0,
+                v(s.point_at(1.0 - d).x, 0.0),
+                v(4.0, s.point_at(1.0 - d).y),
+            ),
+            (0.0, 0.25, Vec2::ZERO, quarter),
+            (0.25, 0.75, quarter, v(4.0 - quarter.x, 24.0 / 7.0)),
+            (0.0, 1.0, Vec2::ZERO, v(4.0, 24.0 / 7.0)),
+        ] {
+            let span = s.bounds_between(lo, hi);
+            assert!(
+                span.min.dist(min) < 1e-12 && span.max.dist(max) < 1e-12,
+                "{lo} to {hi}: {span:?}"
+            );
         }
     }
 

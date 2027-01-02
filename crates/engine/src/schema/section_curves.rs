@@ -90,6 +90,13 @@ pub enum SectionSegment {
         points: Vec<Point2>,
         polyline: Vec<Point2>,
     },
+    /// Rational Bezier of degree `degree`, its `degree + 1` control points with their weights.
+    Rational {
+        degree: u8,
+        points: Vec<Point2>,
+        weights: Vec<f64>,
+        polyline: Vec<Point2>,
+    },
 }
 
 /// A closed loop.

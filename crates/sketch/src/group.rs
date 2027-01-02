@@ -2707,6 +2707,7 @@ impl Sketch {
                                     spline_handle_of: sc.spline_handle_of,
                                     spline_control_polygon_of: sc.spline_control_polygon_of,
                                     cut_from: None,
+                                    chords: sc.chords,
                                 },
                             ));
                         } else {
@@ -2736,6 +2737,7 @@ impl Sketch {
                                 spline_handle_of: sc.spline_handle_of,
                                 spline_control_polygon_of: sc.spline_control_polygon_of,
                                 cut_from: None,
+                                chords: sc.chords,
                             });
                         }
                     }

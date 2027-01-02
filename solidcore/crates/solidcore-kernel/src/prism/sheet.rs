@@ -426,12 +426,16 @@ fn looseness(s: &Seg2) -> u8 {
     match s {
         Seg2::Arc { .. } => 0,
         Seg2::Line { .. } | Seg2::Conic { .. } => 1,
-        Seg2::Cubic { .. } | Seg2::Bezier { .. } => 2,
+        Seg2::Cubic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. } => 2,
     }
 }
 
 /// `s` with its start carried to `at`, a free-form segment keeping its tangent there. An arc stays
 /// as it is.
+///
+/// A free-form segment's first two controls move by the same `d`. A rational one keeps its weights,
+/// so its start velocity `n (w_1 / w_0) (p_1 - p_0)` stays as it was, and its point at `t` moves by
+/// `d (w_0 B_0 + w_1 B_1) / Σ w_i B_i`: by no more than `d`, and at its other end not at all.
 fn carried(s: &Seg2, at: Point2) -> Seg2 {
     let by = at - s.start();
     let mut s = *s;
@@ -441,7 +445,7 @@ fn carried(s: &Seg2, at: Point2) -> Seg2 {
             *p0 = at;
             *p1 += by;
         }
-        Seg2::Bezier { n, p } => {
+        Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => {
             let inner = *n > 2;
             if let Some(q) = p.first_mut() {
                 *q = at;
@@ -505,6 +509,10 @@ fn short_seg(s: &Seg2, near: f64) -> bool {
         Seg2::Cubic { p1, p2, p3, .. } => [p1, p2, p3].into_iter().all(within),
         Seg2::Conic { apex, b, w, .. } => w > 0.0 && within(apex) && within(b),
         Seg2::Bezier { n, p } => p.iter().take(usize::from(n) + 1).all(|q| within(*q)),
+        Seg2::Rational { n, p, w } => {
+            w.iter().take(usize::from(n) + 1).all(|k| *k > 0.0)
+                && p.iter().take(usize::from(n) + 1).all(|q| within(*q))
+        }
     }
 }
 
