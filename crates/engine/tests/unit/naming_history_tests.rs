@@ -5595,10 +5595,19 @@ fn wavy_sketch(s: &mut Session, name: &str, humps: &[i64]) {
 /// A plate cut by the wavy pocket of `before`, with `blend` (its command and size) on the front edge
 /// of the humps `picked`, then the pocket cut by the sketch of `after` instead.
 fn wavy_pocket(before: &[i64], after: &[i64], blend: (&str, Value), picked: &[i64]) -> Session {
+    let mut s = wavy_pocket_before(before, &[("After", after)], blend, picked);
+    pocket_by(&mut s, "After");
+    s
+}
+
+/// The plate cut by the pocket of `before`, and its blend, with sketches `others` to cut it by instead.
+fn wavy_pocket_before(before: &[i64], others: &[(&str, &[i64])], blend: (&str, Value), picked: &[i64]) -> Session {
     let mut s = crate::session();
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 120, "width": 40, "height": 10, "body_name": "Part", "name": "Plate"}));
     wavy_sketch(&mut s, "Before", before);
-    wavy_sketch(&mut s, "After", after);
+    for (name, humps) in others {
+        wavy_sketch(&mut s, name, humps);
+    }
     let mut first = wavy_cut("Before");
     first["name"] = json!("Pocket");
     run(&mut s, "solid.extrude", first);
@@ -5608,7 +5617,6 @@ fn wavy_pocket(before: &[i64], after: &[i64], blend: (&str, Value), picked: &[i6
     params["name"] = json!("Blend");
     run(&mut s, blend.0, params);
     assert_eq!((error(&s, "Blend"), warning(&s, "Blend")), (None, None));
-    pocket_by(&mut s, "After");
     s
 }
 
@@ -5677,10 +5685,11 @@ fn a_blend_on_a_numbered_piece_stays_on_it_as_pieces_come_and_go() {
 #[test]
 fn a_blend_on_a_numbered_piece_goes_by_the_pieces_there_are_now() {
     for (command, size, by) in WAVY_BLENDS {
-        let mut s = wavy_pocket(&[40, 70], &[10, 40, 70], (command, json!({size: by})), &[70]);
-        pocket_by(&mut s, "Before");
-        wavy_sketch(&mut s, "Behind", &[40, 70, 100]);
-        pocket_by(&mut s, "Behind");
+        let others: [(&str, &[i64]); 2] = [("Left", &[10, 40, 70]), ("Right", &[40, 70, 100])];
+        let mut s = wavy_pocket_before(&[40, 70], &others, (command, json!({size: by})), &[70]);
+        for sketch in ["Left", "Before", "Right"] {
+            pocket_by(&mut s, sketch);
+        }
         plate_thicker(&mut s, 2);
         assert_eq!((error(&s, "Blend"), warning(&s, "Blend"), blended_humps(&s, &[40, 70, 100])), (None, None, vec![70]), "{command}");
     }
