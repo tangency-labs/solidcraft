@@ -126,6 +126,7 @@ fn try_restore(app: &mut SolveApp) {
         || app.home.open
         || app.file_load.busy()
         || crate::panel_runtime::preferences_pending(app)
+        || !switchable(app)
     {
         return;
     }

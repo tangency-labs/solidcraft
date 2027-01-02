@@ -183,6 +183,9 @@ pub(crate) fn apply_focused_view(app: &mut crate::SolveApp, view: &solidcraft_vi
     } else {
         "MODEL"
     };
+    if current_workspace != home {
+        crate::plugin_workspaces::clear_pending_restore(app);
+    }
     let remembered = app.view_ribbons.get(&(app.session.uid, view.id)).cloned();
     if let Some((tab, context, back)) = remembered.filter(|(tab, _, _)| match view.kind {
         ViewKind::Sheet => drawing_tab(tab),
@@ -1399,7 +1402,7 @@ mod tests {
         legacy_json.as_object_mut().unwrap().remove("plugin_workspace");
         legacy_json["panel_layout"]["selected"] = json!("plugin:manufacture/cam");
         let mut upgraded = crate::scenario::Harness::new();
-        upgraded.use_plugins_dir(plugins_dir);
+        upgraded.use_plugins_dir(plugins_dir.clone());
         upgraded.app.disable_panel_runtime().unwrap();
         upgraded.app.load_prefs(&legacy_json.to_string());
         crate::panel_runtime::ensure_production(&mut upgraded.app).unwrap();
@@ -1408,12 +1411,49 @@ mod tests {
         upgraded.frames(2);
         assert_eq!(crate::plugin_workspaces::active_id(&upgraded.app), Some("plugin:manufacture/cam"));
 
-        // 8. Leaving the plugin workspace before quitting clears `plugin_workspace` on disk.
+        // 8. A transient command dialog open when discovery finishes defers restoration until it closes.
+        let mut blocked = crate::scenario::Harness::new();
+        blocked.use_plugins_dir(plugins_dir.clone());
+        blocked.app.disable_panel_runtime().unwrap();
+        blocked.app.load_prefs(&saved_str);
+        crate::panel_runtime::ensure_production(&mut blocked.app).unwrap();
+        blocked.app.start("solid.box");
+        assert!(blocked.app.dialog.is_some());
+        blocked.frames(1);
+        crate::plugin_slots::wait_for_discovery(&mut blocked.app);
+        blocked.frames(2);
+        assert!(crate::plugin_workspaces::active_id(&blocked.app).is_none());
+        let pending_save: serde_json::Value = serde_json::from_str(&blocked.app.prefs()).unwrap();
+        assert_eq!(pending_save["plugin_workspace"], "plugin:manufacture/cam");
+        blocked.app.dialog = None;
+        blocked.frames(2);
+        assert_eq!(crate::plugin_workspaces::active_id(&blocked.app), Some("plugin:manufacture/cam"));
+
+        // 9. Activating a Render view under `workspace_follows_view` before discovery completes
+        //    cancels pending restoration so discovery does not override the chosen workspace.
+        let mut view_switched = crate::scenario::Harness::new();
+        view_switched.use_plugins_dir(plugins_dir);
+        view_switched.app.disable_panel_runtime().unwrap();
+        view_switched.app.load_prefs(&saved_str);
+        view_switched.app.preferences.workspace_follows_view = true;
+        crate::panel_runtime::ensure_production(&mut view_switched.app).unwrap();
+        let mut render_view = view_switched.app.docs.views.active().clone();
+        render_view.id = 99;
+        render_view.kind = solidcraft_views::ViewKind::Render;
+        apply_focused_view(&mut view_switched.app, &render_view).unwrap();
+        assert_eq!(view_switched.app.ui.tab, "RENDER");
+        crate::plugin_slots::refresh(&mut view_switched.app);
+        crate::plugin_slots::wait_for_discovery(&mut view_switched.app);
+        view_switched.frames(2);
+        assert!(crate::plugin_workspaces::active_id(&view_switched.app).is_none());
+        assert_eq!(view_switched.app.ui.tab, "RENDER");
+
+        // 10. Leaving the plugin workspace before quitting clears `plugin_workspace` on disk.
         enter(&mut h.app, "design").unwrap();
         let after_leave: serde_json::Value = serde_json::from_str(&h.app.prefs()).unwrap();
         assert!(after_leave.get("plugin_workspace").is_none());
 
-        // 9. Hostile `plugin_workspace` values are ignored and not preserved on disk.
+        // 11. Hostile `plugin_workspace` values are ignored and not preserved on disk.
         for bad in [json!(123), json!(""), json!("design"), json!(format!("plugin:{}", "a".repeat(300)))] {
             let mut hostile = crate::scenario::Harness::new();
             hostile.app.load_prefs(&json!({"plugin_workspace": bad}).to_string());
