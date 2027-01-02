@@ -127,6 +127,46 @@ fn a_curvature_round_between_two_sloped_ends_saved_by_0_79_0_opens_as_saved() {
     assert!(rebuilt.abs() < 1e-4, "rebuilt: {rebuilt}");
 }
 
+/// #46081: `curvature-round-in-a-valley-then-moved-0.80.0.sc`, saved by SolidCraft 0.80.0, is a block
+/// cut off above the higher of two sloped planes that cross at the top of its inner edge at
+/// x = y = 0. That edge has a curvature-continuous fillet of 0.3 mm, and Offset Face then moves one
+/// of the two sloped ends out by 0.4 mm. 0.80.0 closed the fillet on one plane only, and the move
+/// built on it. The fillet now ends on both planes, on an edge shorter than the move, which Offset
+/// Face refuses.
+///
+/// The design opens with the body it was saved with, and the open names the step that can't be
+/// rebuilt. The body stays through Compute All and a change of the fillet. Undo shows the part
+/// without the move, its step marked as failed.
+#[test]
+fn a_moved_end_of_a_curvature_round_saved_by_0_80_0_keeps_its_body() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/curvature-round-in-a-valley-then-moved-0.80.0.sc");
+    let open = || {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        s
+    };
+    let failed = |s: &Session| -> Vec<String> { s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.name.clone()).collect() };
+    let saved = [("P", 18_194.176_566_268, 10)];
+
+    let mut s = open();
+    holds(&mut s, "shown as saved", &saved);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("OffsetFace1 can't be rebuilt in this version") && said.contains("P came out differently"), "{said}");
+    holds(&mut s, "kept as saved", &saved);
+    run(&mut s, "timeline.compute_all", json!({}));
+    holds(&mut s, "computed again", &saved);
+    assert_eq!(failed(&s), ["OffsetFace1"], "the step that can't be rebuilt is marked");
+    run(&mut s, "timeline.edit", json!({"feature": "Fillet1", "set": {"radius": "0.31"}}));
+    holds(&mut s, "the fillet changed", &saved);
+
+    let mut s = open();
+    s.settle_recheck(true);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(failed(&s), ["OffsetFace1"], "shown as rebuilt, the step is marked");
+    let rebuilt = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(rebuilt < saved[0].1 - 100.0, "without the move: {rebuilt}");
+}
+
 /// #15082: `chamfer-under-round-wall-refused-0.69.0.sc`, saved by SolidCraft 0.69.0: a plate 4 thick,
 /// x 0 to 30 and y 5 to 40, its corner at (0, 5) rounded 8, and on it a wall 8 high from y = 10, its
 /// corner rounded 5. The plate's top edge is chamfered 1 from x = 30 round the 8 to (0, 15), where

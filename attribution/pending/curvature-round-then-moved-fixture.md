@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/curvature-round-in-a-valley-then-moved-0.80.0.sc` | SolidCraft | made for the test, not from anyone's model: a generated block cut by two sloped planes, one curvature-continuous fillet and an Offset Face, saved with SolidCraft 0.80.0 | MIT OR Apache-2.0 |
