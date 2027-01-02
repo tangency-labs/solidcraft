@@ -8123,6 +8123,38 @@ fn held_point_refusal(x: &solidcraft_sketch::SPoint, cmd: &str) -> crate::Engine
     }
 }
 
+/// Every offset's original curves and the curves offset from them, by id.
+fn offset_pairs(sk: &Sketch) -> Vec<(Vec<&String>, Vec<&String>)> {
+    let chains = sk.offsets.iter().map(|o| (o.sources.iter().map(|(id, _)| id).collect::<Vec<_>>(), o.outputs.iter().collect::<Vec<_>>()));
+    let splines = sk.freeform_offsets.iter().map(|o| (vec![&o.source], vec![&o.output]));
+    let freeform = sk.freeform_chain_offsets.iter().map(|o| (o.sources.iter().map(|(id, _)| id).collect(), o.outputs.iter().collect()));
+    chains.chain(splines).chain(freeform).collect()
+}
+
+/// The points of offsets whose originals are all among `moving`: the move takes the originals
+/// and the offset follows them, so it may be picked with them.
+fn carried_by_offsets(sk: &Sketch, moving: &[usize]) -> Vec<usize> {
+    let offsets = offset_pairs(sk);
+    let points = |id: &str| sk.curve_index(id).and_then(|c| sk.curves.get(c)).map(|c| c.kind.point_ids()).unwrap_or_default();
+    let mut carried = Vec::new();
+    // An offset of an offset follows once the one before it does.
+    loop {
+        let before = carried.len();
+        for (sources, outputs) in &offsets {
+            if sources.iter().all(|id| points(id).iter().all(|p| moving.contains(p) || carried.contains(p))) {
+                for p in outputs.iter().flat_map(|id| points(id)) {
+                    if !carried.contains(&p) {
+                        carried.push(p);
+                    }
+                }
+            }
+        }
+        if carried.len() == before {
+            return carried;
+        }
+    }
+}
+
 /// Move the points of the entities (in place) through `f`; circle radii scale by `k`. `picked`
 /// is what the caller named: a pattern copy among them that the pattern puts straight back, its
 /// originals left where they are, is not reported as moved. When nothing else picked moves (and
@@ -8160,9 +8192,12 @@ fn transform_in_place(
     // its source: it cannot move by itself. The refusal names the point and says which of the
     // two it is, so the user knows what to move instead (#16164). One the transform takes onto
     // itself, as a turn or scale about the origin takes the origin, is left where it is (#24823).
+    // An offset's own points are marked fixed where the offset puts them; they are not held
+    // when their originals move too.
+    let carried = carried_by_offsets(sk, &pts);
     let held = |q: usize, x: &solidcraft_sketch::SPoint| match x.link.as_deref() {
         Some(_) => !sk.is_closed_group_text_point(q),
-        None => x.fixed,
+        None => x.fixed && !carried.contains(&q),
     };
     if let Some(x) = pts.iter().find_map(|q| sk.points.get(*q).filter(|&x| held(*q, x) && (f(x.pos) - x.pos).len() > TOL)) {
         return Err(held_point_refusal(x, cmd));
@@ -8965,6 +9000,15 @@ fn scale_dimensions(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, curves:
                         && pat.instances.iter().all(|inst| {
                             inst.curves.iter().all(|id| sk.curve_index(id).is_some_and(|ci| curves.contains(&ci)))
                                 && inst.points.iter().all(|(_, q)| sk.point_index(q).is_some_and(|pi| points.contains(&pi)))
+                        })
+                });
+            }
+            // An offset's distance names no points: it scales when the originals and the copy do.
+            if let ConstraintKind::OffsetDistance { output, .. } = &c.kind {
+                return offset_pairs(sk).iter().any(|(sources, outputs)| {
+                    outputs.contains(&output)
+                        && sources.iter().chain(outputs).all(|id| {
+                            sk.curve_index(id).and_then(|ci| sk.curves.get(ci)).is_some_and(|c| c.kind.point_ids().iter().all(|p| points.contains(p)))
                         })
                 });
             }
