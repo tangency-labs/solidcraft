@@ -20,6 +20,7 @@ mod share;
 pub use crate::history;
 pub use crate::shared::Shared;
 pub mod part;
+pub use share::HeldGeometry;
 pub mod sweep;
 mod topology;
 pub use curve2::Curve2;

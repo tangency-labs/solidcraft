@@ -3,6 +3,9 @@
 use crate::{Body, KernelError, Result, guard};
 use cad_geom::det::DetMath;
 use solidcore_record::native::{self as file, Runtime, Saved};
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
 mod metadata;
 mod preview;
@@ -345,6 +348,107 @@ pub(crate) fn decode_record_body(bytes: &[u8], make: fn(solidcore_record::brep::
     })
 }
 
+/// Most histories, or lists of face sources, with one hash that [`HeldParts`] compares one with
+/// (as solidcore's `HeldGeometry` bounds it): a file made to give them all one hash is read as
+/// fast, and shares less.
+const SAME_HASH: usize = 8;
+
+/// Values held once each, by a hash of each.
+type ByHash<T> = HashMap<u64, Vec<Arc<T>>>;
+
+/// What bodies read one by one from a file have in common, held once ([`HeldParts::hold`]).
+///
+/// The copies of a part placed in a design share its pcurves, its history and its faces' import
+/// sources, as a rigid move leaves all three as they are. Each copy is stored whole, so each came
+/// back with its own. No body changes: only values equal to the bit are shared, each body keeps
+/// the record it was read with, and its geometry in space is its own.
+#[derive(Debug, Default)]
+pub struct HeldParts {
+    geometry: solidcore_record::brep::HeldGeometry,
+    histories: ByHash<crate::history::History>,
+    sources: ByHash<Vec<Option<crate::FaceSource>>>,
+    let_go: usize,
+}
+
+impl HeldParts {
+    /// `body`, holding what it has in common with the bodies given before it once with them. For
+    /// a body just read: a record something else holds too is left as it is.
+    #[must_use]
+    pub fn hold(&mut self, mut body: Body) -> Body {
+        if let crate::body::RecordCell::Ready(record) = &mut body.record
+            && let Some(record) = Arc::get_mut(record)
+        {
+            self.let_go += self.geometry.hold(record);
+        }
+        if let Some(history) = &mut body.history {
+            let hash = history_hash(history);
+            self.let_go += usize::from(held_once(&mut self.histories, hash, history));
+        }
+        if let Some(sources) = &mut body.face_sources
+            && let Some(hash) = imported_hash(sources)
+        {
+            self.let_go += usize::from(held_once(&mut self.sources, hash, sources));
+        }
+        body
+    }
+
+    /// How many copies the bodies let go of so far: pcurves, spline forms, histories and lists of
+    /// face sources, each counted once.
+    #[must_use]
+    pub fn let_go(&self) -> usize {
+        self.let_go
+    }
+}
+
+/// Puts the value of `held` equal to `value` in its place and says so, or holds `value`. Only for
+/// values whose `==` is equality to the bit (no floating point number in them).
+fn held_once<T: PartialEq>(held: &mut ByHash<T>, hash: u64, value: &mut Arc<T>) -> bool {
+    let held = held.entry(hash).or_default();
+    if held.iter().any(|h| Arc::ptr_eq(h, value)) {
+        return false;
+    }
+    if let Some(same) = held.iter().find(|h| ***h == **value) {
+        *value = Arc::clone(same);
+        return true;
+    }
+    if held.len() < SAME_HASH {
+        held.push(Arc::clone(value));
+    }
+    false
+}
+
+/// A hash of a history, to find its equals by. A history is whole numbers and kinds only.
+fn history_hash(history: &crate::history::History) -> u64 {
+    let mut hash = DefaultHasher::new();
+    history.operands.hash(&mut hash);
+    for face in &history.faces {
+        face.origins.hash(&mut hash);
+        std::mem::discriminant(&face.change).hash(&mut hash);
+    }
+    for edge in &history.edges {
+        edge.faces.hash(&mut hash);
+        edge.origins.hash(&mut hash);
+    }
+    hash.finish()
+}
+
+/// A hash of the faces' sources, when each is an import's or unknown: those are text and whole
+/// numbers. `None` when one has geometry (a plane, a sketch's segment), which moves with the body
+/// and whose `==` does not tell the sign of a zero the encoder writes.
+fn imported_hash(sources: &[Option<crate::FaceSource>]) -> Option<u64> {
+    let mut hash = DefaultHasher::new();
+    for source in sources {
+        match source {
+            None => false.hash(&mut hash),
+            Some(crate::FaceSource::Imported { item, face, payload_sha256, producer }) => {
+                (true, item, face, payload_sha256, producer).hash(&mut hash);
+            }
+            Some(_) => return None,
+        }
+    }
+    Some(hash.finish())
+}
+
 /// An SMLib body as a kernel body: SMLib's export mapped by `solidcraft_smlib` (canonical order,
 /// radians, pcurves) is the body's record ([`Body::from_smlib_record`]).
 pub fn body_from_smlib(brep: &solidcraft_smlib::Brep) -> Result<Body> {
@@ -674,7 +778,6 @@ mod tests {
     use serde_json::Value;
     use solidcore_record::Vec3;
     use solidcraft_geom::prelude::*;
-    use std::sync::Arc;
 
     /// A 4 x 3 x 2 mm box stored with an edge tolerance over 1 mm, as 0.70.0 stored some imported
     /// parts: read back at 1 mm, it measures 24 mm³. With a corner really 1.2 mm off its edges it
@@ -843,6 +946,29 @@ mod tests {
                 equal(&body, &restored);
             }
         }
+    }
+
+    /// Three blocks 1 mm apart, read back. As an import's, their six faces' sources are text and
+    /// whole numbers, equal in all three, and held once. A block's own sources say where its faces
+    /// lie, which differs or, for the sign of a zero, may differ unseen by `==`: each keeps its own.
+    #[test]
+    fn read_bodies_hold_an_imports_face_sources_once_and_planes_apart() {
+        let read = |imported: bool| {
+            let mut held = HeldParts::default();
+            [0.0, 1.0, 1.0].map(|x| {
+                let body = crate::box_solid(Vec3::new(x, 0., 0.), Vec3::new(x + 4., 3., 2.)).unwrap();
+                let source = |face| crate::FaceSource::Imported { item: 7, face, payload_sha256: Some("a".repeat(64)), producer: Some(5) };
+                let body = if imported { body.with_face_sources(Some(Arc::new((0..6).map(|f| Some(source(f))).collect()))) } else { body };
+                let bytes = encode_native_body(&body).unwrap();
+                let read = held.hold(decode_native_body(&bytes).unwrap());
+                assert_eq!(encode_native_body(&read).unwrap(), bytes);
+                read.face_sources.unwrap()
+            })
+        };
+        let [a, b, c] = read(true);
+        assert!(Arc::ptr_eq(&a, &b) && Arc::ptr_eq(&b, &c));
+        let [_, b, c] = read(false);
+        assert!(b == c && !Arc::ptr_eq(&b, &c));
     }
 
     /// The encoding as it was made before the encoder wrote as it serialized: the whole record as

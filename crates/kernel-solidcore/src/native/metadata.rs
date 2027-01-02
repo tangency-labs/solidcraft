@@ -281,11 +281,13 @@ pub(super) fn apply(body: &mut Body, saved: w::Metadata) -> Result<()> {
         })
     });
     body.splits = saved.boundaries.map(|s| std::sync::Arc::new(s.into_iter().map(|line| line.into_iter().map(p).collect()).collect()));
-    body.face_sources = saved
-        .face_sources
-        .map(|s| s.into_iter().map(|s| s.map(|s| load_source(s, 0)).transpose()).collect::<Result<Vec<_>>>())
-        .transpose()?
-        .map(std::sync::Arc::new);
+    let mut sources =
+        saved.face_sources.map(|s| s.into_iter().map(|s| s.map(|s| load_source(s, 0)).transpose()).collect::<Result<Vec<_>>>()).transpose()?;
+    if let Some(sources) = &mut sources {
+        // Collected through a `Result`, so the list has room for up to twice its faces.
+        sources.shrink_to_fit();
+    }
+    body.face_sources = sources.map(std::sync::Arc::new);
     body.history = saved.history.map(load_history).transpose()?.map(std::sync::Arc::new);
     body.regularization_protected = saved.preserve_boundaries;
     Ok(())
