@@ -385,8 +385,9 @@ fn open_ready(app: &mut SolveApp, id: u64) {
     }
 }
 
-/// Both kinds of import dialog share the same queue so a mixed drop asks in file order.
+/// Import dialogs share the same queue so a mixed drop asks in file order.
 pub(crate) enum Prompt {
+    Gerber(Box<file_load::Request>),
     Mesh(crate::mesh_units::Ask),
     Options(Ask),
 }
@@ -398,10 +399,11 @@ pub(crate) fn enqueue(app: &mut SolveApp, prompt: Prompt) {
 
 /// Show the next file only when neither dialog is active.
 fn next_prompt(app: &mut SolveApp) {
-    if app.import_options.is_some() || app.mesh_units.is_some() {
+    if app.import_options.is_some() || app.gerber_options.is_some() || app.mesh_units.is_some() {
         return;
     }
     match app.import_options_waiting.pop_front() {
+        Some(Prompt::Gerber(request)) => app.gerber_options = Some(crate::gerber_options::Review::new(*request)),
         Some(Prompt::Mesh(ask)) => app.mesh_units = Some(ask),
         Some(Prompt::Options(ask)) => app.import_options = Some(ask),
         None => {}
@@ -474,6 +476,10 @@ fn request(app: &SolveApp, ask: &Ask) -> file_load::Request {
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // Advance at the start of a frame so the next dialog cannot see this one's answer.
     next_prompt(app);
+    if let Some(review) = app.gerber_options.take() {
+        review.show(app, ctx);
+        return;
+    }
     let Some(mut ask) = app.import_options.take() else { return };
     let file = std::path::Path::new(&ask.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| ask.path.clone());
     let format = formats::find(ask.values.format).map_or("", |f| solidcraft_ui_text::tr_label(f.label));

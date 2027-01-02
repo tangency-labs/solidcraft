@@ -128,6 +128,9 @@ pub struct Request {
     /// or any file in the folder: `file.insert_gerber` with the file as its `set`), or a KiCad
     /// board, which that command inserts and links to its file.
     pub pcb: bool,
+    /// The design that asked to review a fabrication set. New can reuse its tab,
+    /// and an insert can wait or retry after the review has closed.
+    gerber_uid: Option<u64>,
     /// The level the caller's own `param_check` named and the warnings it found before the run:
     /// the reply says both (#9184).
     pub(crate) param_check: Option<(solidcraft_engine::schema::ParamCheck, Vec<String>)>,
@@ -202,6 +205,7 @@ impl Request {
             app_only: false,
             mesh: false,
             pcb: false,
+            gerber_uid: None,
             param_check: None,
             note: None,
             serial: crate::operations::serial(),
@@ -248,6 +252,9 @@ impl Request {
     fn reads_again(&self) -> bool {
         matches!(self.kind, Kind::UpdateLinks | Kind::ReloadCloud | Kind::ChangeConfiguration)
     }
+    pub(crate) fn gerber_target_gone(&self, app: &SolveApp) -> bool {
+        self.gerber_uid.is_some_and(|uid| crate::documents::tab_for_uid(app, uid) != self.tab)
+    }
     pub(crate) fn configuration_is_current(&self, app: &SolveApp) -> bool {
         self.configuration_document
             .as_ref()
@@ -278,7 +285,7 @@ impl Request {
         }
         Value::Object(params)
     }
-    fn command(&self) -> (&'static str, Value) {
+    pub(crate) fn command(&self) -> (&'static str, Value) {
         match &self.kind {
             Kind::Open if self.plugin_import => ("file.import", self.params()),
             Kind::Open => ("doc.open", self.open_params()),
@@ -1018,6 +1025,12 @@ pub(crate) fn insert_board(app: &mut SolveApp, path: &str, web: bool) {
     }
     let mut request = Request::new(path, Kind::Insert);
     request.pcb = true;
+    if !board {
+        request.tab = Some(app.docs.active_tab());
+        request.gerber_uid = Some(app.session.uid);
+        crate::import_options::enqueue(app, crate::import_options::Prompt::Gerber(Box::new(request)));
+        return;
+    }
     if let Err(e) = begin_request(app, request) {
         app.set_status(e, true);
     }
@@ -1570,6 +1583,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         app_only: req.app_only,
         mesh: false,
         pcb: false,
+        gerber_uid: None,
         param_check,
         note: None,
         serial: crate::operations::serial(),
@@ -1955,13 +1969,12 @@ fn start(app: &mut SolveApp) {
     }
 }
 
-/// Answer the queued requests whose design's tab was closed: each has nowhere to land, and it
-/// would wait for a tab number that never matches again and hold the queue.
+/// Drop requests for closed tabs and Gerber inserts whose design was replaced in place.
 fn answer_orphaned(app: &mut SolveApp) {
     let mut at = 0;
     while at < app.file_load.queued.len() {
-        let orphan = !app.file_load.queued[at].opens_own_tab() && app.file_load.queued[at].tab.is_some_and(|tab| !app.docs.tab_open(tab));
-        if orphan {
+        let request = &app.file_load.queued[at];
+        if request.gerber_target_gone(app) || (!request.opens_own_tab() && request.tab.is_some_and(|tab| !app.docs.tab_open(tab))) {
             if let Some(request) = app.file_load.queued.remove(at) {
                 orphaned_request(app, request);
             }
@@ -3051,6 +3064,10 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
     // at once, whatever was done meanwhile: it is the design as it was asked for.
     if r.cancelled() || job.is_err() || r.request.kind.exports() {
         return Land::Now;
+    }
+    // A worker for a replaced design must not retry the insertion on its successor.
+    if r.request.gerber_target_gone(app) {
+        return Land::Gone;
     }
     if agent_background_open(app, r) {
         return if app.docs.save_prompt_busy() { Land::Wait } else { Land::Behind };
@@ -4309,11 +4326,7 @@ mod tests {
         assert!(h.app.messages.iter().any(|message| message.text == text));
     }
 
-    /// Insert PCB inserts the board the picked file belongs to straight away, beside the window:
-    /// each file's layer is found from what it says, and one undo removes the board (#12797).
-    #[test]
-    fn insert_pcb_inserts_the_picked_files_board_in_one_undo_step() {
-        const OUTLINE: &str = "%FSLAX46Y46*%
+    const PCB_OUTLINE: &str = "%FSLAX46Y46*%
 %MOMM*%
 %ADD10C,0.1*%
 D10*
@@ -4324,7 +4337,7 @@ X0Y20000000D01*
 X0Y0D01*
 M02*
 ";
-        const DRILLS: &str = "M48
+    const PCB_DRILLS: &str = "M48
 METRIC
 T1C3.0
 %
@@ -4333,9 +4346,176 @@ X5.0Y5.0
 X25.0Y5.0
 M30
 ";
+    const PCB_TRACE: &str = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.4*%\nD10*\nX5000000Y5000000D02*\nX20000000Y5000000D01*\nM02*\n";
+
+    fn pcb_choice(h: &mut crate::scenario::Harness, file: &str, role: &str) {
+        h.step(&json!({"click":{"handle":format!("dialog:pcb:file:{file}")}})).unwrap();
+        // Only the open dropdown publishes option handles. Folder enumeration order varies.
+        let (handle, _) = crate::scenario::handles("dialog:")
+            .into_iter()
+            .find(|(name, _)| name.ends_with(&format!(":{role}")))
+            .unwrap_or_else(|| panic!("no {role} for {file}"));
+        h.step(&json!({"click":{"handle":handle}})).unwrap();
+        h.settle();
+    }
+
+    #[test]
+    fn insert_pcb_requires_one_outline_and_cancel_discards_the_trial() {
+        let mut h = crate::scenario::Harness::new();
+        let before = h.app.session.doc.components.len();
+        let path = h.dir.join("shape.gbr");
+        std::fs::write(&path, PCB_OUTLINE).unwrap();
+        std::fs::write(h.dir.join("trace.gbr"), PCB_TRACE).unwrap();
+        insert_board(&mut h.app, path.to_str().unwrap(), false);
+        h.settle();
+        assert_eq!(crate::scenario::count_of("dialog:ok:enabled"), Some(0.0), "missing outline");
+        pcb_choice(&mut h, "shape.gbr", "Board outline");
+        assert_eq!(crate::scenario::count_of("dialog:ok:enabled"), Some(1.0));
+        pcb_choice(&mut h, "trace.gbr", "Board outline");
+        assert_eq!(crate::scenario::count_of("dialog:ok:enabled"), Some(0.0), "two outlines");
+        assert!(h.app.gerber_options.as_ref().unwrap().trial().is_none(), "discard the previous preview");
+        pcb_choice(&mut h, "trace.gbr", "Top copper");
+        assert_eq!(crate::scenario::count_of("dialog:ok:enabled"), Some(1.0));
+        assert_eq!(h.app.session.doc.components.len(), before, "the preview has its own document");
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+        h.settle();
+        assert!(h.app.gerber_options.is_none() && h.app.file_load.idle());
+        assert_eq!(h.app.session.doc.components.len(), before);
+    }
+
+    #[test]
+    fn insert_pcb_new_in_the_same_tab_discards_only_that_designs_reviews() {
+        let mut h = crate::scenario::Harness::new();
+        let path = h.dir.join("shape.gbr");
+        std::fs::write(&path, PCB_OUTLINE).unwrap();
+        let path = path.to_str().unwrap();
+        let first = h.app.docs.active_tab();
+        let owner = h.app.session.uid;
+        insert_board(&mut h.app, path, false);
+        h.settle();
+        pcb_choice(&mut h, "shape.gbr", "Board outline");
+        assert!(h.app.gerber_options.as_ref().unwrap().trial().is_some());
+        insert_board(&mut h.app, path, false);
+
+        h.app.run("file.new", json!({"new_tab": true})).unwrap();
+        let other = h.app.docs.active_tab();
+        assert_ne!(other, first);
+        h.settle();
+        assert!(h.app.gerber_options.as_ref().unwrap().trial().is_some(), "a parked design still owns its preview");
+        insert_board(&mut h.app, path, false);
+        assert_eq!(h.app.import_options_waiting.len(), 2);
+
+        assert!(crate::documents::select_tab(&mut h.app, first));
+        h.app.run("file.new", json!({})).unwrap();
+        assert_eq!(h.app.docs.current_tab(), first);
+        assert_ne!(h.app.session.uid, owner);
+        assert!(h.app.gerber_options.is_none(), "the previous preview cannot be accepted");
+        assert_eq!(h.app.import_options_waiting.len(), 1);
+        assert!(matches!(h.app.import_options_waiting.front(), Some(crate::import_options::Prompt::Gerber(r)) if r.tab == Some(other)));
+        assert!(crate::documents::select_tab(&mut h.app, other));
+        h.settle();
+        assert!(h.app.gerber_options.is_some() && h.app.file_load.idle());
+    }
+
+    #[test]
+    fn insert_pcb_automatic_detection_cannot_insert_after_an_engine_replacement() {
+        let mut h = crate::scenario::Harness::new();
+        let path = h.dir.join("board.gko");
+        std::fs::write(&path, PCB_OUTLINE).unwrap();
+        insert_board(&mut h.app, path.to_str().unwrap(), false);
+        // Bypass the window's command cleanup before the first automatic read.
+        assert!(h.app.gerber_options.is_some());
+        h.app.session.execute("file.new", &json!({})).unwrap();
+        let before = h.app.session.doc.components.len();
+        h.settle();
+        assert!(h.app.gerber_options.is_none() && h.app.file_load.idle());
+        assert_eq!(h.app.session.doc.components.len(), before);
+    }
+
+    #[test]
+    fn insert_pcb_does_not_retry_a_reviewed_set_on_a_replacement_design() {
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let mut request = Request::new("board.gko", Kind::Insert);
+        request.pcb = true;
+        request.tab = Some(app.docs.active_tab());
+        request.gerber_uid = Some(app.session.uid);
+        completed_open(&mut app, request, Session::default());
+        let mut running = app.file_load.running.take().unwrap();
+        running.ready = Some(running.rx.try_recv().unwrap());
+        app.run("file.new", json!({})).unwrap();
+        assert!(matches!(landing(&app, &running), Land::Gone));
+        // The same replacement must also stop a retry already in the queue.
+        again(&mut app, running);
+        answer_orphaned(&mut app);
+        assert!(app.file_load.idle() && app.file_load.warm.is_none());
+    }
+
+    #[test]
+    fn insert_pcb_reviews_both_file_notices_and_inserts_the_chosen_layers_in_one_undo() {
+        let mut h = crate::scenario::Harness::new();
+        let before = h.app.session.doc.components.len();
+        let path = h.dir.join("shape.gbr");
+        std::fs::write(&path, PCB_OUTLINE).unwrap();
+        std::fs::write(h.dir.join("trace.gbr"), PCB_TRACE).unwrap();
+        let picked = path.to_string_lossy().into_owned();
+        h.app.services.pick_open = Some(Box::new(move |_| Box::pin(std::future::ready(Some(picked.clone())))));
+        h.app.start("file.insert_gerber");
+        h.settle();
+        pcb_choice(&mut h, "shape.gbr", "Board outline");
+        pcb_choice(&mut h, "trace.gbr", "Top copper");
+        let preview = h.app.gerber_options.as_ref().unwrap().trial().unwrap();
+        assert_eq!(preview["thickness"], 1.6);
+        assert_eq!(preview["skipped"], 0);
+        assert_eq!(preview["layer_sketches"].as_array().unwrap().len(), 1);
+        let warnings = preview["warnings"].as_array().unwrap();
+        for file in ["shape.gbr", "trace.gbr"] {
+            let i = warnings.iter().position(|w| w.as_str().is_some_and(|s| s.starts_with(file) && s.contains("interpolation"))).unwrap();
+            assert!(crate::scenario::rect_of(&format!("dialog:note:pcb:notice:{i}")).is_some(), "{file} notice drawn");
+        }
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.components.len(), before + 1);
+        let board = h.app.session.doc.components.iter().find(|c| c.properties.contains_key("pcb.outline")).unwrap();
+        assert_eq!(board.properties["pcb.outline"], "shape.gbr");
+        assert_eq!(board.properties["pcb.top_copper"], "trace.gbr");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.components.len(), before);
+    }
+
+    #[test]
+    fn insert_pcb_keeps_the_skipped_file_notice_and_does_not_restore_excluded_files() {
+        let mut h = crate::scenario::Harness::new();
+        let path = h.dir.join("board.gko");
+        std::fs::write(&path, PCB_OUTLINE).unwrap();
+        std::fs::write(h.dir.join("holes.drl"), PCB_DRILLS).unwrap();
+        std::fs::write(h.dir.join("track.gtl"), PCB_TRACE).unwrap();
+        // A sparse file beyond the reader's limit triggers the skipped-file notice (#34419).
+        std::fs::File::create(h.dir.join("missing.gbl")).unwrap().set_len(solidcraft_engine::io::MAX_DRAWING_BYTES as u64 + 1).unwrap();
+        insert_board(&mut h.app, path.to_str().unwrap(), false);
+        h.settle();
+        assert_eq!(h.app.gerber_options.as_ref().unwrap().trial().unwrap()["holes"], 2);
+        pcb_choice(&mut h, "holes.drl", "Leave out");
+        pcb_choice(&mut h, "track.gtl", "Leave out");
+        let preview = h.app.gerber_options.as_ref().unwrap().trial().unwrap();
+        assert_eq!(preview["holes"], 0);
+        assert!(preview["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|s| s.contains("missing.gbl"))));
+        assert!(crate::scenario::rect_of("dialog:note:detection:0").is_some());
+        assert!(crate::scenario::rect_of("dialog:note:pcb:notice:0").is_some(), "outline notice");
+        assert!(crate::scenario::rect_of("dialog:note:pcb:notice:1").is_none(), "no repeated detection notice");
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.settle();
+        let board = h.app.session.doc.components.iter().find(|c| c.properties.contains_key("pcb.outline")).unwrap();
+        assert!(!board.properties.contains_key("pcb.drills") && !board.properties.contains_key("pcb.top_copper"));
+    }
+
+    /// Insert PCB inserts the board the picked file belongs to straight away, beside the window:
+    /// each file's layer is found from what it says, and one undo removes the board (#12797).
+    #[test]
+    fn insert_pcb_inserts_the_picked_files_board_in_one_undo_step() {
         let dir = std::env::temp_dir().join(format!("solidcraft-insert-pcb-{}", std::process::id())).join("Picked");
         let _ = std::fs::create_dir_all(&dir);
-        for (file, text) in [("board.GKO", OUTLINE), ("board.DRL", DRILLS), ("notes.txt", "hello")] {
+        for (file, text) in [("board.GKO", PCB_OUTLINE), ("board.DRL", PCB_DRILLS), ("notes.txt", "hello")] {
             std::fs::write(dir.join(file), text).unwrap();
         }
         let picked = dir.join("board.DRL").to_string_lossy().into_owned();
