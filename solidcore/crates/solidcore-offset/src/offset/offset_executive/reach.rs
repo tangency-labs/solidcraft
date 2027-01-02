@@ -2324,6 +2324,23 @@ fn tangent_spread(r: Ivl, g: Ivl) -> f64 {
     round_up(((Ivl::from(2.0) * r * g).sqrt() + g).hi)
 }
 
+/// How far from the circle where they touch a torus of tube radius `r`, its points at most `far`
+/// from its axis, and the cylinder that carries its tube on can cross, parted by `g` there, rounded
+/// up.
+///
+/// A point of the cylinder `s` along it from the circle's plane, over the outer half of the tube,
+/// is `A ≤ far` from the torus's axis within that plane, so `δ = √(A² + s²) − A` further from it
+/// than the circle is. That moves it off the torus by at least `√(r² + δ²) − r`. Where the two
+/// cross that is at most `g`, hence `δ² ≤ g (2 r + g)` and `s ≤ √(δ (2 far + δ))`: at the tube's top
+/// and bottom they part with the fourth power of `s` only. Over the inner half they also cross
+/// along another curve, which leaves the circle at the tube's top and bottom; a crossing next to
+/// the circle is within the same length.
+fn bend_spread(r: Ivl, far: Ivl, g: Ivl) -> f64 {
+    let (g, two) = (Ivl::from(g.hi), Ivl::from(2.0));
+    let out = (g * (two * r + g)).sqrt();
+    round_up(((out * (two * far + out)).sqrt() + g).hi)
+}
+
 /// (solidcraft#45631) The circle of its tube the torus `bend` touches the cylinder `flat` along
 /// where the one carries the other on round a corner (the round along a top's edge beside the one
 /// over the upright round at its end): the cylinder as wide as the tube, its axis a tangent of the
@@ -2333,9 +2350,8 @@ fn tangent_spread(r: Ivl, g: Ivl) -> f64 {
 /// The circle is about the point `c` of the centre circle nearest the cylinder's axis, square to
 /// that axis. A point of it is at the cylinder's radius but for the difference of the radii, the
 /// distance from `c` to the axis, and on the torus but for how far the axis leans out of the
-/// plane square to the torus's: each surface passes it within their sum `g`. Two tubes of one width
-/// that part by `g` cross within `√(2 r g)` of the circle, so every meeting near it is within
-/// `√(2 r g) + g` of it, as in [`tangent_circle`].
+/// plane square to the torus's: each surface passes it within their sum `g`, and [`bend_spread`] is
+/// how far from it they can cross.
 fn end_circle(bend: &Implicit, flat: &Exact, tolerance: f64) -> Option<TangentCircle> {
     let (
         Implicit::Torus {
@@ -2395,14 +2411,14 @@ fn end_circle(bend: &Implicit, flat: &Exact, tolerance: f64) -> Option<TangentCi
         radius: Ivl::from(minor),
         height: Ivl::from(0.0),
         side: 1.0,
-        spread: tangent_spread(far, gap),
+        spread: bend_spread(Ivl::from(minor), far, gap),
     })
 }
 
 /// (solidcraft#45631) The circle a sphere and a cylinder, `a` and `c` in either order, touch along:
 /// a ball as wide as the cylinder with its centre on the axis, the corner of three equal rounds
 /// beside one of them. `None` for any other pair, and where the two are not proved within
-/// `tolerance` of that. Every meeting near the circle is within `spread` of it, as in [`end_circle`].
+/// `tolerance` of that. Two tubes that part by `g` there cross within [`tangent_spread`] of it.
 fn ball_circle(a: &Implicit, c: &Implicit, tolerance: f64) -> Option<TangentCircle> {
     let (Implicit::Sphere { centre, radius }, cylinder) = (match a {
         Implicit::Sphere { .. } => (*a, c),
@@ -8555,7 +8571,8 @@ struct Corner {
 /// surfaces that touch at a point cross nowhere there, which no crossing's proof decides. The
 /// point is the foot of `p` on one of them that is no torus; every one of them must pass it
 /// within the tolerance ([`point_distance`]) and have one tangent plane there. Where they pass it
-/// by a gap, they cross within [`tangent_spread`] of it. `None` otherwise.
+/// by a gap, they cross within [`tangent_spread`] of it, and with a torus among them within
+/// [`bend_spread`]. `None` otherwise.
 fn touch_again(
     p: Vec3,
     were: [Option<Implicit>; 3],
@@ -8602,7 +8619,14 @@ fn touch_again(
     // (a NaN fails the test)
     let met = gap <= at.tolerance;
     (met && one_plane(normals([equation(x)?, equation(y)?, equation(z)?], foot)?)).then(|| {
-        let spread = tangent_spread(Ivl::from(wide), Ivl::from(gap));
+        // (each passes the point on either side of it, so two of them part by twice the gap)
+        let (wide, gap) = (Ivl::from(wide), Ivl::from(2.0) * Ivl::from(gap));
+        let bends = three.iter().any(|c| matches!(c, Exact::Torus(_)));
+        let spread = if bends {
+            bend_spread(wide, wide, gap)
+        } else {
+            tangent_spread(wide, gap)
+        };
         round_up(round_up(far + spread) + at.tolerance)
     })
 }
@@ -11663,12 +11687,51 @@ mod tests {
                 "{end:?}"
             );
             assert!(end.axis.cross(Vec3::Y).length() < 1e-12, "{end:?}");
-            // (the root of a rounding)
-            assert!(end.spread < 1e-6, "{end:?}");
+            // (the fourth root of a rounding)
+            assert!(end.spread < 1e-2, "{end:?}");
+            // a tube narrower by 1e-7 crosses the torus at its top, z = 3 - 1e-7, where the torus
+            // is √(9 - z²) further from the axis than its centre circle
+            let z: f64 = 3.0 - 1e-7;
+            let past = (9.0 - z * z).sqrt();
+            let crossing = (past * (2.0 * major + past)).sqrt();
+            let spread = beside(z, out, Vec3::Y).unwrap().spread;
+            assert!(
+                crossing > 0.05 && (crossing..2.0 * crossing).contains(&spread),
+                "{spread}, {crossing}"
+            );
             assert!(beside(3.001, out, Vec3::Y).is_none());
             assert!(beside(3.0, out + Vec3::new(0.0, 0.0, 0.001), Vec3::Y).is_none());
             assert!(beside(3.0, out, leaning).is_none());
         }
+        // the corner where the plane on top, the round and the torus touch: the plane and the round
+        // both lower by 1e-7, the three cross 0.088 from it
+        let z: f64 = 3.0 - 1e-7;
+        let plane = |origin: Vec3| Implicit::Plane {
+            origin,
+            normal: Vec3::Z,
+        };
+        let out = Vec3::new(5.0, 0.0, 0.0);
+        let top = Vec3::new(5.0, 0.0, 3.0);
+        let were = [bend(5.0), tube(3.0, out, Vec3::Y), plane(top)].map(Some);
+        let lowered = Exact::Plane(Tangent {
+            point: Vec3::new(5.0, 0.0, z),
+            normal: Vec3::Z,
+            raw: Vec3::Z,
+        });
+        let (round, torus) = (
+            Exact::Quadric(tube(z, out, Vec3::Y)),
+            Exact::Torus(bend(5.0)),
+        );
+        let at = Corner {
+            vertex: crate::topology::VertexId::from_index(0),
+            own: None,
+            tangent_sine: 1e-3,
+            tolerance: 1e-5,
+        };
+        let past = (9.0 - z * z).sqrt();
+        let crossing = (past * (10.0 + past)).sqrt();
+        let reach = touch_again(top, were, [&torus, &round, &lowered], &at).unwrap();
+        assert!((crossing..0.3).contains(&reach), "{reach}, {crossing}");
         let ball = Implicit::Sphere {
             centre: Point3::ZERO,
             radius: 3.0,

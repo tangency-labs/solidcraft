@@ -1042,8 +1042,7 @@ round as the edge beside it is a piece of a ball, and its circle is found in the
 (`ball_circle`). The round over an upright edge narrower than itself is a torus whose tube passes
 its axis. How far such a torus moves a point, and how near it is from outside its tube, are bounded as
 for a ring (`torus_move`, `tube_slack`). A ball without its label is carried on round itself, not
-straight along its ends (`turned_ball`), in the attempt that reads nets as tori
-(solidcraft#45631).
+straight along its ends (`turned_ball`), in the attempt that reads nets as tori.
 
 **Tangent edges.** An edge whose faces were tangent in the input is extended and trimmed along its
 old line, unless the reach proves that the new surfaces, a plane and a quadric, cross in every
