@@ -107,8 +107,8 @@ fn build_dialog(target_cloud: Option<ObjectId>) -> Dialog {
     if target_cloud.is_none() {
         inputs.push(SelInput::new(MESH_OCCURRENCES, BODIES, true).tip("scan_align.mesh_occurrences_tip").follows_control());
     }
-    inputs.push(SelInput::new("Primary plane", PLANE_PICKS, true).tip("scan_align.primary_plane_tip"));
-    inputs.push(SelInput::new("Direction", DIR_PICKS, true).tip("scan_align.direction_tip"));
+    inputs.push(SelInput { accept: PLANE_PICKS, multi: true, ..SelInput::plane("Primary plane") }.tip("scan_align.primary_plane_tip"));
+    inputs.push(SelInput { accept: DIR_PICKS, multi: true, ..SelInput::direction("Direction") }.tip("scan_align.direction_tip"));
     inputs.push(SelInput::new("Origin", ORIGIN_PICKS, true).tip("scan_align.origin_tip"));
     Dialog::new(Kind::ScanAlign(Box::new(form)), inputs)
 }

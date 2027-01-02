@@ -1307,6 +1307,37 @@ fn removing_a_mirrored_piece_never_removes_the_body_it_merged_into() {
     assert!(s.model.state().body("Block").is_some());
 }
 
+/// The Combine of #19104: a cut whose tool is a joined mirror's piece. Once the piece has merged with
+/// its source, and an earlier Combine joined that to the target, the refusal says where the piece
+/// went; with the pieces apart again the cut builds.
+#[test]
+fn a_cut_by_a_mirrored_piece_says_what_the_piece_merged_into() {
+    let refusal = |s: &Session| s.model.result(s.doc.find_feature("Hole").unwrap().id).unwrap().error.clone().unwrap_or_default();
+    let mut s = Session::default();
+    two_piece_mirror(&mut s);
+    // 20 x 4 x 1 mm from z = -0.5: the block and its image each stand 0.5 mm deep in it.
+    run(&mut s, "solid.box", json!({"corner": [-10, 0, -0.5], "length": 20, "width": 4, "height": 1, "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Block"], "operation": "join", "name": "Peg"}));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Block (2)"], "operation": "cut", "name": "Hole"}));
+    // 80 for the plate, 2 x 4 x 2.5 more for the peg, 2 x 4 x 0.5 less for the hole.
+    assert_builds(&s, "Plate", 80.0 + 20.0 - 4.0);
+    merge_the_pieces(&mut s);
+    let said = refusal(&s);
+    for part in ["`Block (2)`", "it touches `Block`", "is part of `Plate` now", "can't be combined with a part of itself"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    run(&mut s, "timeline.edit", json!({"feature": "Seed", "set": {"corner": [2, 0, 0], "length": "2"}}));
+    assert_builds(&s, "Plate", 96.0);
+
+    // The piece's own source as the target: it went nowhere further.
+    let mut s = Session::default();
+    two_piece_mirror(&mut s);
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Block (2)"], "operation": "cut", "name": "Hole"}));
+    merge_the_pieces(&mut s);
+    let said = refusal(&s);
+    assert!(said.contains("it touches `Block`") && !said.contains("is part of"), "{said}");
+}
+
 /// The order of steps in #19104: a joined mirror, Offset Face on the piece, a sketch on a cap
 /// of the source, and an extrude from it. Offset Face now works on the source, and moves another
 /// face than the sketch's.

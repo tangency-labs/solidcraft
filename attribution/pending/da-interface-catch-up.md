@@ -1,1 +1,0 @@
-| assets/locales/pending/da-interface-catch-up.json | SolidCraft contributors | Original Danish translations of SolidCraft English interface messages, including shared UI strings | MIT OR Apache-2.0 |

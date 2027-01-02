@@ -118,12 +118,15 @@ impl Document {
         out
     }
 
-    /// The rigid joints the solver takes besides the design's own: its rigid groups' and its
-    /// welds' ([`Document::weld_joints`]), ids counting down from `u64::MAX` past the design's.
+    /// The rigid joints the solver takes besides the design's own: its rigid groups', its welds'
+    /// ([`Document::weld_joints`]) and those that hold parts in their components
+    /// ([`Document::component_ties`]), ids counting down from `u64::MAX` past the design's.
     pub fn held_joints(&self, st: &crate::ModelState) -> Vec<Joint> {
         let mut held = self.rigid_group_joints();
         let welded = self.weld_joints(st, &held);
         held.extend(welded);
+        let ties = self.component_ties(&held);
+        held.extend(ties);
         held
     }
 
@@ -152,6 +155,7 @@ pub(super) fn rigid_joint(id: u64, name: String, a: u64, m: &crate::Mat, b: u64)
         values: Vec::new(),
         limits: Vec::new(),
         dynamics: Vec::new(),
+        reverse: false,
         flip: true,
         offset: 0.0,
         angle: 0.0,
