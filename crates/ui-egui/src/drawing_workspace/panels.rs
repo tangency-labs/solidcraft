@@ -799,7 +799,8 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             ui_kit::checkbox(ui, tr!("ui.drawing_panel.tangent"), &mut shown);
             edit.tangent = if shown { TangentEdges::Show } else { TangentEdges::Hide };
         }
-        // Only a design with modeled threads (or a view that draws them as symbols) has a choice to make.
+        // Only a view with modeled threads in the configuration it shows, or in one an overlay of it switches
+        // to, has a choice to make (or one already set to draw them as symbols).
         if !flat && (has_threads || thread_symbols) {
             ui_kit::checkbox(ui, tr!("ui.drawing_panel.thread_symbols"), &mut edit.thread_symbols)
                 .backing_on_hover_text(tr!("ui.drawing_panel.thread_symbols_tip"));
