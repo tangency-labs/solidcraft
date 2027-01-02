@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/fillet-past-step-bar-0.77.0.sc` | SolidCraft | made for the test, not from anyone's model: a block with a step, a bar on the wall of the step, and the top edge of the step rounded wider than the wall is high, saved with SolidCraft 0.77.0 | MIT OR Apache-2.0 |

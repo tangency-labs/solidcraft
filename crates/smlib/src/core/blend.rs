@@ -187,6 +187,7 @@ pub(super) fn refused(call: &'static str, e: solidcore_ops::Error, detail: Optio
         | Ops::StripEdgeLeftSharp { .. }
         | Ops::StripEndLeftOver { .. }
         | Ops::ChamferUnderBoss { .. }
+        | Ops::GapUnderBoss { .. }
         | Ops::LawCornerWhereItCloses { .. }
         | Ops::ChamferAngleTooLarge { .. }
         | Ops::SetbackUncertified { .. }
@@ -368,6 +369,14 @@ pub(crate) fn blend_dropping_into_square_walls(body: &Body, kind: Blend, turn: T
     let mut dropped = vec![false; edges.len()];
     let (b, _) = blend_call(body, kind, turn, &[], edges, sizes, tolerance, &[], &[], Corners::Filled, &mut dropped, true)?;
     Ok((b, dropped))
+}
+
+/// [`solidcore_ops::carry_bosses_down`] on a copy of `body`, with its answer.
+pub(crate) fn carry_bosses_down(body: &Body, left: &solidcore_ops::LeftBosses) -> Result<(Body, bool)> {
+    const CALL: &str = "carry_bosses_down";
+    let w = copy(CALL, body)?;
+    let carried = ops(CALL, &w, || solidcore_ops::carry_bosses_down(&w, left))?;
+    Ok((w, carried))
 }
 
 /// [`blend_dropping`] taking SMLib edge indices directly instead of picking by 3D points.

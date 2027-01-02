@@ -154,6 +154,7 @@ mod attempt_features;
 mod ball_filled;
 mod band_features;
 mod bore_cone;
+mod bosses;
 mod carry_on;
 mod consume;
 mod exact_round;
@@ -175,6 +176,7 @@ mod taken_whole;
 mod wall_carried_down;
 pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
 pub use bore_cone::chamfer_size_estimate;
+pub use bosses::{carry_bosses_down, leaving_bosses, LeftBosses};
 pub use carry_on::{
     blend_over_holes, carry_on, carry_on_loop, fill_past_rim, roll_on_end, Carried, CarryOnBool,
     CarryOnOps, Lids, OverHoles, PastTurn, StepCause, StepFailure,
@@ -1979,14 +1981,33 @@ fn pass(
     p: Pass<'_>,
     stopped: &mut Stopped,
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
-    as_this_try_asks(k, |k| {
-        Ok(match pass_as_asked(k, b, p, stopped)? {
-            Ok(made) => Ok(Made {
-                faces: solidcore::blend::end_past_corner::carry_on_past_corners(k, b, &made.faces)?,
-                ..made
-            }),
-            refused => refused,
-        })
+    if k.blend_face_log.is_some() || !crate::boolean::has_material_contacts(b) {
+        return as_this_try_asks(k, |k| pass_carried_on(k, b, p, stopped));
+    }
+    // Sided chamfers and variable rounds also call this pass without with_made_faces.
+    // Keep their changed-region seeds without making face reporting a prerequisite.
+    k.blend_face_log = Some(BlendFaceLog::default());
+    let ran = as_this_try_asks(k, |k| pass_carried_on(k, b, p, stopped));
+    let made = k.blend_face_log.take();
+    if matches!(&ran, Ok(Ok(_))) {
+        tag_pass_faces(b, made.as_ref(), UNITED_FACE_ID)?;
+    }
+    ran
+}
+
+/// [`pass_as_asked`], a blend that ends past a corner carried on to the face across it.
+fn pass_carried_on(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: Pass<'_>,
+    stopped: &mut Stopped,
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    Ok(match pass_as_asked(k, b, p, stopped)? {
+        Ok(made) => Ok(Made {
+            faces: solidcore::blend::end_past_corner::carry_on_past_corners(k, b, &made.faces)?,
+            ..made
+        }),
+        refused => refused,
     })
 }
 
@@ -3487,6 +3508,11 @@ impl AttributeHandlers for FirstPassFace {}
 
 /// Attach [`FirstPassFace`] attributes for every face recorded in `log` that is live on `b`.
 fn tag_first_pass_faces(b: &mut Brep, log: Option<&BlendFaceLog>) -> solidcore::Result<()> {
+    tag_pass_faces(b, log, FIRST_PASS_FACE_ID)
+}
+
+/// [`tag_first_pass_faces`] under a caller's private mark, so nested passes keep their marks.
+fn tag_pass_faces(b: &mut Brep, log: Option<&BlendFaceLog>, id: u64) -> solidcore::Result<()> {
     let Some(log) = log else {
         return Ok(());
     };
@@ -3495,7 +3521,7 @@ fn tag_first_pass_faces(b: &mut Brep, log: Option<&BlendFaceLog>) -> solidcore::
         if tagged.insert(m.face) && b.face(m.face).is_ok() {
             b.add_attribute(
                 EntityRef::Face(m.face),
-                Attribute::application(FIRST_PASS_FACE_ID, Behavior::Copy, FirstPassFace(m.kind)),
+                Attribute::application(id, Behavior::Copy, FirstPassFace(m.kind)),
             )?;
         }
     }
@@ -3505,12 +3531,17 @@ fn tag_first_pass_faces(b: &mut Brep, log: Option<&BlendFaceLog>) -> solidcore::
 /// Remove every [`FirstPassFace`] attribute from `b` and return the surviving faces in `b`'s
 /// face order.
 fn take_first_pass_faces(b: &mut Brep) -> solidcore::Result<Vec<MadeBlendFace>> {
+    take_pass_faces(b, FIRST_PASS_FACE_ID)
+}
+
+/// [`take_first_pass_faces`] for the mark of [`tag_pass_faces`].
+fn take_pass_faces(b: &mut Brep, id: u64) -> solidcore::Result<Vec<MadeBlendFace>> {
     let mut found = Vec::new();
     let mut handles = Vec::new();
     for &face in b.face_list() {
         let mut kind = None;
         for (handle, attr) in b.entity_attributes(EntityRef::Face(face)) {
-            if attr.attribute_id() != FIRST_PASS_FACE_ID {
+            if attr.attribute_id() != id {
                 continue;
             }
             if let Some(FirstPassFace(k)) = attr.application_value::<FirstPassFace>() {
@@ -5176,6 +5207,44 @@ pub fn blend_with_turns(
 /// (size 0). [`with_estimated_sizes`] skips that build.
 #[allow(clippy::too_many_arguments)]
 fn blend_impl(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    sizes: &[f64],
+    edge_turns: &[EdgeTurn],
+    setbacks: &[SetBack],
+    corners: Corners,
+    options: BlendOptions,
+) -> Result<Blended> {
+    // what stands on a wall that rounds take away goes on down to them
+    if setbacks.is_empty() && corners == Corners::Filled {
+        let down =
+            bosses::blended_down_to(body, order, kind, edges, sizes, options, |on, order| {
+                blend_as_built(
+                    on,
+                    Some(order),
+                    kind,
+                    edges,
+                    sizes,
+                    edge_turns,
+                    setbacks,
+                    corners,
+                    options,
+                )
+            })?;
+        if let Some(made) = down {
+            return Ok(made);
+        }
+    }
+    blend_as_built(
+        body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+    )
+}
+
+/// [`blend_impl`] with a boss left as the rounds leave it ([`bosses`]).
+#[allow(clippy::too_many_arguments)]
+fn blend_as_built(
     body: &Body,
     order: Option<&crate::Order>,
     kind: Blend,
@@ -9749,6 +9818,7 @@ fn paired_riser(
                 let Some(picked) = asked_edges_on(b, order, edges) else {
                     return Ok(Err(Error::Argument));
                 };
+                remember_picked_material_contacts(k, b, &picked)?;
                 let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
                 {
                     let mut session = FilletSession::new(k, b)?;
@@ -9764,18 +9834,11 @@ fn paired_riser(
                         return Ok(Err(Error::NoRoom));
                     }
                 }
-                Ok(
-                    finish_under(k, std::mem::take(b), expect, options.contract)?.map(
-                        |(made, _)| {
-                            *b = made;
-                            Blended {
-                                dropped: vec![false; edges.len()],
-                                holes: Vec::new(),
-                                made: Vec::new(),
-                            }
-                        },
-                    ),
-                )
+                Ok(done(k, b, expect, options.contract)?.map(|()| Blended {
+                    dropped: vec![false; edges.len()],
+                    holes: Vec::new(),
+                    made: Vec::new(),
+                }))
             })
         })
     })?
@@ -13248,6 +13311,9 @@ fn blend_session_on(
     crossing: &mut Vec<[usize; 2]>,
     trim: &ConcaveTrim,
 ) -> solidcore::Result<Result<Blended>> {
+    if let Some(picked) = asked_edges_on(b, order, edges) {
+        remember_picked_material_contacts(k, b, &picked)?;
+    }
     with_made_faces(k, b, |k, b| {
         blend_on_body(
             k, b, order, kind, edges, each, edge_turns, setbacks, corners, options, crossing, trim,
@@ -13349,6 +13415,7 @@ fn curved_rim_in_passes(
                 let Some(picked) = asked_edges_on(b, order, edges) else {
                     return Ok(Err(Error::Argument));
                 };
+                remember_picked_material_contacts(k, b, &picked)?;
                 let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
                 let mut dropped = vec![false; edges.len()];
                 // as the single pass's session trims these rounds: several edges roll past
@@ -14641,6 +14708,34 @@ fn spread_dropped(picks: &[bool], places: &[usize], dropped: &mut [bool]) {
     }
 }
 
+/// Record the pre-blend contacts only beside regions containing the picked edges.
+fn remember_picked_material_contacts(
+    k: &mut Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+) -> solidcore::Result<()> {
+    if b.regions().iter().filter(|(_, r)| r.is_void() == 0).count() < 2 {
+        return Ok(());
+    }
+    let checked = EntryChecked::is(b);
+    let mut faces = HashSet::new();
+    for &edge in picked {
+        faces.extend(edge::faces(b, edge, None)?);
+    }
+    let selected: Vec<_> = b
+        .face_list()
+        .iter()
+        .filter(|&&f| faces.contains(&f))
+        .copied()
+        .collect();
+    crate::boolean::remember_material_contacts_at(k, b, &selected)?;
+    if checked {
+        // Only private attributes were added; the caller's geometric check still stands.
+        ENTRY_CHECKED.with(|e| *e.borrow_mut() = Some(b.write_stamps()));
+    }
+    Ok(())
+}
+
 /// What a blend's result must be, as its input `b` says, under `contract`
 /// ([`Expect::under`]), and valid at level 2 where `b` is ([`Expect::with_valid`]).
 ///
@@ -14651,9 +14746,12 @@ fn blend_expect(k: &mut Kernel, b: &mut Brep, contract: Contract) -> solidcore::
     let expect = Expect::under(k, b, Proof::default(), contract)?;
     // the entry body its caller checked ([`BlendOptions::input_checked`]), still as it came in
     if checked && EntryChecked::take(b) {
+        crate::boolean::remember_material_contacts(k, b)?;
         return Ok(expect.checked_valid());
     }
-    expect.with_valid(k, b)
+    let expect = expect.with_valid(k, b)?;
+    crate::boolean::remember_material_contacts(k, b)?;
+    Ok(expect)
 }
 
 thread_local! {
@@ -14690,6 +14788,9 @@ impl Drop for EntryChecked {
     }
 }
 
+/// Blend faces carried through the selective region union, also for passes without a public log.
+const UNITED_FACE_ID: u64 = ids::USER_1 - 15;
+
 /// Whether a closed solid blend result encloses non-positive volume (turned inside out).
 fn turned_inside_out(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<bool> {
     if !is_manifold_solid(b)? {
@@ -14717,6 +14818,44 @@ fn done(
     expect: Expect,
     contract: Contract,
 ) -> solidcore::Result<Result<()>> {
+    // An inside blend adds material. Regions that were separate before it may now overlap:
+    // Proved contacts must be united before the result contract, which checks closure,
+    // not their union. The finalizer keeps an unproved pair if its optional union fails.
+    // Open corners are sheets and keep their native hole indices, so they do not enter here.
+    if expect.solid() && crate::boolean::has_material_contacts(b) {
+        tag_pass_faces(b, k.blend_face_log.as_ref(), UNITED_FACE_ID)?;
+        let changed: Vec<_> = b
+            .face_list()
+            .iter()
+            .copied()
+            .filter(|&face| {
+                b.entity_attributes(EntityRef::Face(face))
+                    .iter()
+                    .any(|(_, a)| a.attribute_id() == UNITED_FACE_ID)
+            })
+            .collect();
+        let united = match crate::boolean::unite_material_regions(k, b, &changed) {
+            Ok(united) => united,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(e) => {
+                return Ok(Err(crate::session::noted(
+                    &e,
+                    Error::Refused {
+                        operation: "blend",
+                        reason: "could not unite the pieces reached by the blend",
+                    },
+                )));
+            }
+        };
+        if united {
+            let made = take_pass_faces(b, UNITED_FACE_ID)?;
+            if let Some(log) = k.blend_face_log.as_mut() {
+                log.sessions = vec![made];
+            }
+        }
+    }
+    take_pass_faces(b, UNITED_FACE_ID)?;
+    crate::boolean::forget_material_contacts(b)?;
     let made = std::mem::take(b);
     Ok(match finish_under(k, made, expect, contract)? {
         Ok((r, _)) => {

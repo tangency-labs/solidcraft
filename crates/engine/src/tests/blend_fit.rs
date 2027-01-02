@@ -3230,11 +3230,14 @@ fn a_boss_cut_loose_by_rounds_saved_by_0_69_0_is_said_and_rebuilds_joined() {
 /// 0.2 high on a 20 x 10 x 20 block, a peg 0.6 x 1 x 0.1 through its side wall, 0.05 clear of the
 /// floor, and the step's top edge rounded 1, rolled past the foot. The round's tool also took a
 /// notch out of the peg's foot past the wall. Opened now, Body1 is said to have come out
-/// differently and is kept as saved; Undo shows the rebuilt one, with the peg whole past the wall.
+/// differently and is kept as saved; Undo shows the rebuilt one, with the peg whole past the wall and
+/// carried on down to the round (#40639).
 ///
 /// The volume: the block, the step and the 0.5 of the peg past the wall make 4020.05, less what
 /// the round takes off a bare step, `(int_0^0.6 + 0.4 x 0.2) x 10` where `int` is of the drop
-/// `1 - sqrt(1 - u^2)`: 4018.867506. The notch was the triangle past the wall between the floor's
+/// `1 - sqrt(1 - u^2)`: 4018.867506. Under the peg, 1 along the edge, the part keeps what lies
+/// between the old wall and the round: `int_0.85^0.95` of the same drop, by the depth under the
+/// step's top (the round's centre is 1 under the top and 1 behind the wall). The notch was the triangle past the wall between the floor's
 /// 0.05 clearance and the line at 45 degrees out 0.1 from the foot, and up: 0.007678 more.
 #[test]
 fn a_round_saved_by_0_70_0_that_notched_a_peg_is_said_and_rebuilds_whole() {
@@ -3248,32 +3251,313 @@ fn a_round_saved_by_0_70_0_that_notched_a_peg_is_said_and_rebuilds_whole() {
     assert!(said.contains("Body1 came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
     run(&mut opened, "edit.undo", json!({}));
     let dropped = |u: f64| u - 0.5 * (u * (1.0 - u * u).sqrt() + u.det_asin());
-    let want = 4020.05 - 10.0 * (dropped(0.6) + 0.4 * 0.2);
+    let want = 4020.05 - 10.0 * (dropped(0.6) + 0.4 * 0.2) + dropped(0.95) - dropped(0.85);
     let got = volume(&mut opened);
     assert!((got - want).abs() < 1e-6, "{got}, not {want}");
 }
 
-/// #36291: a peg on the side of a step 0.2 high, 0.05 clear of the floor, is held by nothing but
-/// the side wall. A round of 1 on the step's top edge takes that whole wall, so the peg comes
-/// loose whatever is kept: the round is built, and its reply says Body1 is in two pieces. The same
-/// round without the peg leaves one piece and says nothing of it.
+/// `fillet-past-step-bar-0.77.0.sc` was saved by SolidCraft 0.77.0 (#40639): a step 10 x 10 and 2
+/// high on a 20 x 10 x 20 block, a bar 4 long, 1.2 wide and 0.6 high standing on its side wall
+/// alone, 0.7 clear of the floor, and the step's top edge rounded 3, which takes the whole wall. The
+/// bar was left loose, a second piece, a gap behind it. Opened now, Body1 is said to have come out
+/// differently and is kept as saved; Undo shows the rebuilt one, the bar on the round.
+///
+/// The volume: the round keeps the step's foot, so with its centre 3 under the top it is `sqrt(8)`
+/// behind the wall. With `A(t)` the area under a circle of radius 3 from 0 to `t`, it takes
+/// `3 sqrt(8) - A(sqrt(8))` along the step's 10 off the `4000 + 200 + 4 x 1.2 x 0.6`. That was
+/// saved: 4187.562496. Under the bar, `t` from 1.7 to 2.3 over the centre, the part keeps
+/// `sqrt(8) - sqrt(9 - t^2)` along its 1.2.
 #[test]
-fn a_round_that_cuts_a_peg_loose_is_built_and_says_so() {
-    for (peg, pieces) in [(true, 2), (false, 1)] {
+fn a_bar_left_loose_by_a_round_saved_by_0_77_0_is_said_and_rebuilds_joined() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-past-step-bar-0.77.0.sc");
+    let pieces = |s: &Session| s.model.state().bodies.iter().find(|b| b.name == "Body1").map(|b| b.body.material_region_count());
+    let under = |t: f64| 0.5 * (t * (9.0 - t * t).sqrt() + 9.0 * (t / 3.0).det_asin());
+    let behind = 8.0_f64.sqrt();
+    let loose = 4202.88 - 10.0 * (3.0 * behind - under(behind));
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    assert!((saved - loose).abs() < 1e-6, "shown as 0.77.0 saved it: {saved}, not {loose}");
+    assert_eq!(pieces(&opened), Some(2), "shown as 0.77.0 saved it");
+    assert!(opened.rechecking(), "the saved round must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert_eq!(pieces(&opened), Some(2), "kept as 0.77.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(pieces(&opened), Some(1), "the bar stands on the round");
+    let want = loose + 1.2 * (0.6 * behind - (under(2.3) - under(1.7)));
+    let got = volume(&mut opened);
+    assert!((got - want).abs() < 1e-6, "{got}, not {want}");
+}
+
+/// The first part of #40639: a step 3.647 high along x, a round boss of 0.158 on its wall 2.045 out,
+/// its top edge and foot to be rounded 3.758. `lean` tilts the boss (its axis' part along x), and
+/// `bore` is a hole of 0.09 down its middle, that far past the wall.
+fn boss_on_a_low_step(lean: f64, bore: Option<f64>, rounds_first: bool, edges: &[[f64; 3]]) -> (Session, Result<String, String>) {
+    let (wall, out, at) = (8.445, 2.045, [2.554, 10.7848]);
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "A"}));
+    let outline = json!([[0, 0], [20, 0], [20, 13.647], [wall, 13.647], [wall, 10], [0, 10]]);
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "A", "distance": 30, "operation": "new", "body_name": "P"}));
+    let fillet = json!({"body": "P", "edges": edges, "radius": 3.758});
+    if rounds_first {
+        run(&mut s, "solid.fillet", fillet.clone());
+    }
+    let boss = json!({"base": [at[0] - lean * out, wall - out, at[1]], "axis": [lean, 1, 0], "radius": 0.158, "height": out + 6.0, "operation": "join", "targets": ["P"]});
+    run(&mut s, "solid.cylinder", boss);
+    if let Some(past) = bore {
+        let hole = json!({"base": [at[0], wall - out - 1.0, at[1]], "axis": [0, 1, 0], "radius": 0.09, "height": out + 1.0 + past, "operation": "cut", "targets": ["P"]});
+        run(&mut s, "solid.cylinder", hole);
+    }
+    let made = if rounds_first {
+        Ok(String::new())
+    } else {
+        s.execute("solid.fillet", &fillet).map(|made| made["warning"].as_str().unwrap_or_default().to_owned()).map_err(|e| e.to_string())
+    };
+    (s, made)
+}
+
+/// #40639: a step's top edge, or that and its foot, rounded wider than the step is high with a small
+/// boss on the wall between them. The rounds are those of the step without the boss, and the boss
+/// stays joined, its sides run on to them: the same part as with the boss joined to the rounded
+/// step. It came loose, and then the two edges together were refused. A blind hole down the boss
+/// ends where it did, 0.02 past the wall; with the foot rounded too, whose round would run into that
+/// hole, the rounds are refused and name the boss.
+#[test]
+fn rounds_wider_than_a_low_step_keep_the_boss_on_its_wall() {
+    let (top, foot) = ([0.31, 8.445, 13.647], [0.31, 8.445, 10.0]);
+    for bore in [None, Some(0.02)] {
+        for edges in [vec![top], vec![top, foot]] {
+            let (mut before, _) = boss_on_a_low_step(0.0, bore, true, &edges);
+            let (mut s, made) = boss_on_a_low_step(0.0, bore, false, &edges);
+            if bore.is_some() && edges.len() == 2 {
+                let refused = made.expect_err("the foot's round runs into the hole");
+                assert!(refused.contains("take away the wall under the boss at (2."), "{refused}");
+                continue;
+            }
+            made.unwrap_or_else(|e| panic!("{edges:?} {bore:?}: {e}"));
+            assert_eq!(s.model.state().body("P").unwrap().body.material_region_count(), 1, "{edges:?} {bore:?}");
+            let (got, want) = (volume(&mut s), volume(&mut before));
+            assert!((got - want).abs() < 1e-4, "{edges:?} {bore:?}: {got}, not {want}");
+            if edges.len() == 2 {
+                assert!((got - 7205.8806).abs() < 1e-3, "the issue's volume: {got}");
+            }
+        }
+    }
+}
+
+/// #40639: a boss leaning 5 degrees on that wall runs on to the rounds along its own lean: the same
+/// part as with the boss joined to the rounded step, with the top edge rounded, and with the foot too.
+///
+/// By hand: at `z` the round stands at `s(z)` along y, so the boss is as long as `(s(z) - 6.4)` over
+/// its axis' part along y at each line down it, and its flat end's tilt evens out over its width.
+#[test]
+fn rounds_wider_than_a_low_step_keep_a_leaning_boss_along_its_own_lean() {
+    let (top, foot) = ([0.31, 8.445, 13.647], [0.31, 8.445, 10.0]);
+    for (edges, by_hand) in [(vec![top], 7173.661386), (vec![top, foot], 7205.881122)] {
+        let (mut before, _) = boss_on_a_low_step(0.0875, None, true, &edges);
+        let (mut s, made) = boss_on_a_low_step(0.0875, None, false, &edges);
+        let warning = made.unwrap_or_else(|e| panic!("{edges:?}: {e}"));
+        assert!(!warning.contains("separate pieces"), "{edges:?}: {warning}");
+        assert_eq!(s.model.state().body("P").unwrap().body.material_region_count(), 1, "{edges:?}");
+        let (got, want) = (volume(&mut s), volume(&mut before));
+        assert!((got - want).abs() < 1e-5 && (got - by_hand).abs() < 1e-5, "{edges:?}: {got}, not {want} or {by_hand}");
+    }
+}
+
+/// A ball of radius 9.13 cut flat, its rim rounded 1.71, and a pin on the flat that stands 0.0073 over
+/// the round's edge. There the round lies no more than 2e-5 under the flat, too little to count as a
+/// gap (#40639). By the edge, a line down from the pin's end misses the round and meets the far side of
+/// the ball: the round was refused for a gap there. The part is the rounded ball and the whole pin.
+#[test]
+fn a_pin_a_hair_over_the_edge_of_a_round_on_a_cut_ball_leaves_no_gap() {
+    let flat = 2.459906435739332;
+    let rounded = |pin: bool| {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 9.129913615696168, "operation": "new", "body_name": "P"}));
+        let above = json!({"corner": [-20, -20, flat], "length": 40, "width": 40, "height": 30, "operation": "cut", "targets": ["P"]});
+        run(&mut s, "solid.box", above);
+        if pin {
+            let pin = json!({"base": [-5.8228602, 0.0, 2.4599064], "radius": 1.5665477, "height": 3.4237176, "operation": "join", "targets": ["P"]});
+            run(&mut s, "solid.cylinder", pin);
+        }
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[8.792279736079971, 0.0, flat]], "radius": 1.7098417}));
+        assert_eq!(s.model.state().body("P").unwrap().body.material_region_count(), 1);
+        volume(&mut s)
+    };
+    let want = rounded(false) + PI * 1.5665477 * 1.5665477 * 3.4237176;
+    let got = rounded(true);
+    assert!((got - want).abs() < 1e-5, "{got}, not {want}");
+}
+
+/// #40639: both edges of a wall 2.944 mm high rounded 3.324 mm, with a boss on it that leans 8.8
+/// degrees. The outside round took the wall under the boss, and the inside round's fill ran through
+/// it. The boss stands on the rounds: the same part as with the boss joined to the rounded step. By
+/// hand the rounded step and the lines down the boss from its end to the rounds make 6693.436458.
+#[test]
+fn a_leaning_boss_that_the_inside_round_runs_through_stands_on_the_rounds() {
+    let made = |rounds_first: bool| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "A"}));
+        let outline = json!([[0, 0], [20, 0], [20, 12.9441], [11.6613, 12.9441], [11.6613, 10], [0, 10]]);
+        run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "A", "distance": 30, "operation": "new", "body_name": "P"}));
+        let boss = json!({"base": [21.4594, 8.7931, 11.1103], "axis": [-0.15008, 0.98826, -0.02861], "radius": 0.7087, "height": 10.4, "operation": "join", "targets": ["P"]});
+        let rounds = json!({"body": "P", "edges": [[0.31, 11.6613, 12.9441], [0.31, 11.6613, 10]], "radius": 3.3236});
+        let steps = [("solid.cylinder", boss), ("solid.fillet", rounds)];
+        let order = if rounds_first { [1, 0] } else { [0, 1] };
+        for i in order {
+            run(&mut s, steps[i].0, steps[i].1.clone());
+        }
+        assert_eq!(s.model.state().body("P").unwrap().body.material_region_count(), 1, "rounds first: {rounds_first}");
+        volume(&mut s)
+    };
+    let (got, want) = (made(false), made(true));
+    assert!((got - want).abs() < 1e-5 && (got - 6693.436458).abs() < 1e-5, "{got}, not {want}");
+}
+
+/// #40639: the rim of a flat rounded beside a post that stands out over the round, its foot where the
+/// flat is but for a rounding: a pin 0.001 mm past the round's edge on a ball, and a square bar with a
+/// corner 0.7 mm past it on a rod. Each stands on the round without a gap: the same part as with the
+/// post, its foot sunk in, joined to the round. The booleans can't cut out what is missing under it,
+/// and that was refused as a gap.
+#[test]
+fn a_round_that_leaves_no_gap_under_a_post_is_not_refused_for_one() {
+    let ball = [
+        ("solid.sphere", json!({"center": [0, 0, 0], "radius": 21.78561504314391, "operation": "new", "body_name": "P"})),
+        (
+            "solid.box",
+            json!({"corner": [-44, -44, 10.042311415308387], "length": 88, "width": 88, "height": 66, "operation": "cut", "targets": ["P"]}),
+        ),
+    ];
+    let rod = [(
+        "solid.cylinder",
+        json!({"base": [0, 0, 0], "radius": 26.32160157313568, "height": 21.934667977613067, "operation": "new", "body_name": "P"}),
+    )];
+    let pin = |sunk: f64| {
+        let base = [14.1663731, 0.0, 10.0423114 - sunk];
+        vec![("solid.cylinder", json!({"base": base, "radius": 3.5768212, "height": 8.1696056 + sunk, "operation": "join", "targets": ["P"]}))]
+    };
+    let bar = |sunk: f64| {
+        let foot = json!({"origin": [0.0, 0.0, 21.934668 - sunk], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+        let square = json!([[23.8812906, 0], [12.3900222, -5.5101436], [6.8798785, 5.9811248], [18.371147, 11.4912684]]);
+        vec![
+            ("sketch.create", json!({"plane": foot, "name": "T"})),
+            ("sketch.line", json!({"points": square, "closed": true})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "T", "distance": 13.1608008 + sunk, "operation": "join", "targets": ["P"]})),
+        ]
+    };
+    type Post<'a> = &'a dyn Fn(f64) -> Vec<(&'static str, serde_json::Value)>;
+    let parts: [(&[(&str, serde_json::Value)], Post<'_>, [f64; 3], f64); 2] = [
+        (&ball, &pin, [-19.333002980551807, 0.0, 10.042311415308387], 2.5115332),
+        (&rod, &bar, [-26.32160157313568, 0.0, 21.934667977613067], 3.1747257),
+    ];
+    for (plain, post, rim, r) in parts {
+        let round = [("solid.fillet", json!({"body": "P", "edges": [rim], "radius": r}))];
+        let made = |after: &[(&str, serde_json::Value)]| {
+            let mut s = Session::default();
+            for (command, params) in plain.iter().chain(after) {
+                run(&mut s, command, params.clone());
+            }
+            assert_eq!(s.model.state().body("P").unwrap().body.material_region_count(), 1, "{r}");
+            volume(&mut s)
+        };
+        let got = made(&[post(0.0), round.to_vec()].concat());
+        let want = made(&[round.to_vec(), post(2.0 * r)].concat());
+        assert!((got - want).abs() < 1e-4, "{r}: {got}, not {want}");
+    }
+}
+
+/// A pin 1.19 mm past the edge of a round on a cut ball, turned so that it stands out between the
+/// corners and the middles of its own outline: the gap under it is a sliver up to 0.046 mm high and
+/// holds 0.14 mm^3, more than a round may leave. It is refused, or filled: never left there.
+#[test]
+fn a_gap_under_a_turned_pin_is_never_left() {
+    let z = -20.58274409734585;
+    let ball = json!({"center": [0, 0, 0], "radius": 122.50777878774589, "operation": "new", "body_name": "P"});
+    let cap = json!({"corner": [-250, -250, z], "length": 500, "width": 500, "height": 400, "operation": "cut", "targets": ["P"]});
+    let round = json!({"body": "P", "edges": [[111.50107282442237, -46.38984013696657, z]], "radius": 15.4657638});
+    let pin = |sunk: f64| {
+        let base = [-71.7587887, 29.8551274, z - sunk];
+        json!({"base": base, "radius": 24.2577803, "height": 45.940417 + sunk, "operation": "join", "targets": ["P"]})
+    };
+    let cut_ball = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", ball.clone());
+        run(&mut s, "solid.box", cap.clone());
+        s
+    };
+    let mut s = cut_ball();
+    run(&mut s, "solid.cylinder", pin(0.0));
+    if let Err(e) = s.execute("solid.fillet", &round) {
+        assert!(e.to_string().contains("would take away the wall under the boss"), "{e}");
+        return;
+    }
+    let mut first = cut_ball();
+    run(&mut first, "solid.fillet", round);
+    run(&mut first, "solid.cylinder", pin(30.0));
+    let (got, want) = (volume(&mut s), volume(&mut first));
+    assert!((got - want).abs() < 1e-2, "{got}, not {want}");
+}
+
+/// `fillet-boss-on-low-step-0.73.0.sc` was saved by SolidCraft 0.73.0 (#40639): the part of
+/// [`boss_on_a_low_step`] with its top edge alone rounded, the boss loose beside the round. Opened
+/// now, P is said to have come out differently and is kept as saved, in two pieces; Undo shows the
+/// rebuilt one, in one piece, with the volume of the boss joined to the rounded step.
+#[test]
+fn a_boss_left_loose_by_a_round_saved_by_0_73_0_is_said_and_rebuilds_joined() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-boss-on-low-step-0.73.0.sc");
+    let pieces = |s: &Session| s.model.state().body("P").unwrap().body.material_region_count();
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(pieces(&opened), 2, "shown as 0.73.0 saved it");
+    assert!(opened.rechecking(), "the saved round must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert_eq!(pieces(&opened), 2, "kept as 0.73.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(pieces(&opened), 1, "the boss is joined to the round");
+    let (mut joined, _) = boss_on_a_low_step(0.0, None, true, &[[0.31, 8.445, 13.647]]);
+    let (got, want) = (volume(&mut opened), volume(&mut joined));
+    assert!((got - want).abs() < 1e-4, "{got}, not {want}");
+}
+
+/// #36291: a peg on the side of a step 0.2 high, 0.05 clear of the floor, is held by nothing but
+/// the side wall. A round of 1 on the step's top edge takes that whole wall, and the peg goes on
+/// down to the round (#40639): one piece, as without the peg, and nothing is said of it. A tapered
+/// peg with a hole down its middle can't be carried on, as its sides lean: it comes loose, the round
+/// is built, and its reply says Body1 is in two pieces.
+#[test]
+fn a_peg_whose_wall_a_blend_takes_stands_on_the_round_or_is_said_to_come_loose() {
+    for (peg, pieces) in [("none", 1), ("bar", 1), ("tapered tube", 2)] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 20, "corner": [0, 0, 0]}));
         run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 0.2, "corner": [0, 0, 20]}));
         let mut tools = vec!["Body2"];
-        if peg {
-            run(&mut s, "solid.box", json!({"length": 2, "width": 0.4, "height": 0.1, "corner": [10, 5, 20.05]}));
+        match peg {
+            "bar" => run(&mut s, "solid.box", json!({"length": 2, "width": 0.4, "height": 0.1, "corner": [10, 5, 20.05]})),
+            "tapered tube" => {
+                run(&mut s, "solid.cone", json!({"base": [10, 5, 20.1], "radius": 0.07, "top_radius": 0.05, "height": 1, "axis": [1, 0, 0]}))
+            }
+            _ => json!(null),
+        };
+        if peg != "none" {
             tools.push("Body3");
         }
         run(&mut s, "solid.combine", json!({"target": "Body1", "tools": tools, "operation": "join"}));
+        if peg == "tapered tube" {
+            let hole = json!({"base": [9.99, 5, 20.1], "radius": 0.02, "height": 2, "axis": [1, 0, 0], "operation": "cut", "targets": ["Body1"]});
+            run(&mut s, "solid.cylinder", hole);
+        }
         let reply = run(&mut s, "solid.fillet", json!({"edges": [[10, 2, 20.2]], "radius": 1}));
         let state = s.model.state();
-        assert_eq!(state.body("Body1").unwrap().body.material_region_count(), pieces, "{reply}");
+        assert_eq!(state.body("Body1").unwrap().body.material_region_count(), pieces, "{peg}: {reply}");
         let warning = reply["warning"].as_str().unwrap_or_default();
-        assert_eq!(warning.contains("Body1 is now 2 separate pieces"), peg, "{reply}");
+        assert_eq!(warning.contains("Body1 is now 2 separate pieces"), pieces == 2, "{peg}: {reply}");
     }
 }
 
