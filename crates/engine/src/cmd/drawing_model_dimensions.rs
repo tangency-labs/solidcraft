@@ -220,6 +220,7 @@ fn place_one(
         alternate_unit: None,
         first_end: None,
         second_end: None,
+        jogged: false,
         tolerance: None,
         role: None,
         tolerance_from,
