@@ -371,6 +371,7 @@ fn plate_with(tool: Body, op: BooleanOp) -> Body {
 
 /// The places the plate is blended in: the images of x, y and z, and of the origin. Askew no
 /// direction of the plate is near an axis, and a traced round goes on farther past its end.
+#[allow(clippy::disallowed_methods)] // the test's own axes, not ops computing geometry
 fn upright_and_askew() -> [(&'static str, [[f64; 4]; 4]); 2] {
     let unit = |[x, y, z]: [f64; 3]| {
         let long = (x * x + y * y + z * z).sqrt();
