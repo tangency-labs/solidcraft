@@ -11,7 +11,7 @@
     "weld_presets.confirm_delete": "Berretsi ezabatzea",
     "weld_presets.delete": "Ezabatu",
     "weld_presets.delete_prompt": "Ezabatu aurrezarpen pertsonal hau? Lehendik dauden soldadurak ez dira aldatuko.",
-    "weld_presets.invalid_settings": "Bete lehenik soldaduraren ezarpenak. Tarteko luzerek kopuru bat behar dute, edo haien juntura hautatu behar da.",
+    "weld_presets.invalid_settings": "Bete lehenik soldaduraren ezarpenak. Luzera etenek kopuru bat behar dute, edo haien juntura hautatu behar da.",
     "weld_presets.overwrite": "Gorde aldaketak hautatutako aurrezarpenean",
     "weld_presets.preset": "Aurrezarpena",
     "weld_presets.rename": "Aldatu izena",
