@@ -156,7 +156,8 @@ fn a_block_on_parts_0_72_0_left_apart_for_a_shared_edge_stays_on_its_face() {
 /// `2000 - 500 / 3 = 1833.333` mm3, less the round's `10 (1 - PI / 4)`.
 ///
 /// Now the mesh is refused, so both steps fail, and the open says so. The body stays as it was saved, also when every
-/// step is worked out again. Undo gives the mesh as it was inserted, 24 triangles and 2000 mm3.
+/// step is worked out again. Undo gives the mesh as it was inserted, 24 triangles of 1200 mm2 together. That mesh
+/// measures no volume: an edge with four triangles is not closed.
 #[test]
 fn cubes_0_80_0_joined_at_an_edge_open_as_saved_and_undo_gives_the_mesh() {
     let saved = 2000.0 - 500.0 / 3.0 - 10.0 * (1.0 - PI / 4.0);
@@ -176,7 +177,7 @@ fn cubes_0_80_0_joined_at_an_edge_open_as_saved_and_undo_gives_the_mesh() {
     let m = run(&mut s, "inspect.measure", json!({}));
     let mesh = &m["bodies"][0];
     assert!(m["body_count"] == 1 && mesh["measured_by"] == "mesh" && mesh["faces"] == 24, "the mesh as inserted: {m}");
-    assert!(rel(mesh["volume_mm3"].as_f64().unwrap(), 2000.0) < 1e-9, "{m}");
+    assert!(mesh["closed"] == false && rel(mesh["area_mm2"].as_f64().unwrap(), 1200.0) < 1e-9, "the mesh as inserted: {m}");
     assert!(convert_error(&s).contains("share edges"), "{:?}", s.model.results);
 }
 
