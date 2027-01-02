@@ -46,7 +46,7 @@ fn caveats_for(doc: &Document, before: &ModelState, after: &ModelState, feature:
         FeatureKind::Pattern { join: true, bodies, pattern, .. } => {
             pattern_join(doc, before, feature.id, bodies, pattern)
         }
-        FeatureKind::Mirror { combine: true, bodies, .. } if *combine => mirror_combine(doc, before, feature.id, bodies),
+        FeatureKind::Mirror { combine: true, bodies, .. } => mirror_combine(doc, feature.id, bodies),
         FeatureKind::Split { body, .. } => split_body(doc, before, after, feature.id, &body.0),
         _ => Vec::new(),
     }
@@ -59,7 +59,7 @@ fn combine_join(
     feature: u64,
     target: &str,
     tools: &[solidcraft_doc::BodyName],
-    tool_features: &[solidcraft_doc::FeatureBodyRef],
+    tool_features: &[solidcraft_doc::FeatureId],
 ) -> Vec<BodyMassCaveat> {
     let mut tool_names: Vec<String> = tools.iter().map(|b| b.0.clone()).collect();
     for r in tool_features {
@@ -130,7 +130,7 @@ fn pattern_join(
     out
 }
 
-fn mirror_combine(doc: &Document, before: &ModelState, feature: u64, bodies: &[solidcraft_doc::BodyName]) -> Vec<BodyMassCaveat> {
+fn mirror_combine(doc: &Document, feature: u64, bodies: &[solidcraft_doc::BodyName]) -> Vec<BodyMassCaveat> {
     let mut out = Vec::new();
     for seed in bodies {
         let name = &seed.0;
