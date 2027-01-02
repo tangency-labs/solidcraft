@@ -1,7 +1,8 @@
 //! scx (<https://github.com/tangency-labs/scx>, Apache-2.0) behind the kernel interface: scx's
 //! bodies held for SolidCraft, and scx's operations handed to the router.
 //!
-//! [`ScxKernel`] makes a box, a cylinder, a sphere and a torus so far; the operations come one
+//! [`ScxKernel`] makes a box, a cylinder, a sphere and a torus, reads another kernel's body from the
+//! neutral model, and joins, cuts and intersects solids so far; the other operations come one
 //! family at a time (<https://github.com/tangency-labs/solidcraft/issues/42580>), and what it does
 //! not make it declines, so the router counts it or refuses it. A body stays scx's own
 //! ([`ScxBody`]). Nothing here makes a record: solidcore reads one from the neutral model where
@@ -16,7 +17,10 @@
 #![forbid(unsafe_code)]
 
 mod body;
+mod boolean;
+mod history;
 mod primitive;
+mod read;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -25,7 +29,8 @@ use std::sync::Arc;
 
 use scx_brep::Document;
 use scx_brep::op::{Cx, PlainCx};
-use solidcraft_kernel_api::{BackendError, BackendId, HeldBody, HeldKernel, Primitive, StoredBody, watch};
+use scx_num::budget::Stop;
+use solidcraft_kernel_api::{BackendError, BackendId, BoolOp, HandedOver, HeldBody, HeldKernel, NeutralBody, Primitive, StoredBody, watch};
 
 pub use body::ScxBody;
 
@@ -34,7 +39,7 @@ pub const NAME: &str = "scx";
 
 /// The scx release this is built with, which the workspace manifest pins (a test holds the two
 /// together).
-const RELEASE: &str = "0.5.0";
+const RELEASE: &str = "0.7.1";
 
 /// The most work one call of scx may do, in scx's units: a call that runs away ends in an error.
 const WORK_BUDGET: u64 = 1 << 30;
@@ -56,6 +61,15 @@ impl HeldKernel for ScxKernel {
         primitive::make(p).map(held)
     }
 
+    fn boolean(&self, a: &dyn HeldBody, b: &dyn HeldBody, op: BoolOp) -> Option<Result<Option<Arc<dyn HeldBody>>, BackendError>> {
+        let made = ours(a).and_then(|a| boolean::make(a, ours(b)?, op));
+        Some(made.map(|left| left.map(|body| Arc::new(body) as Arc<dyn HeldBody>)))
+    }
+
+    fn from_neutral(&self, given: &NeutralBody) -> Option<Result<HandedOver, BackendError>> {
+        Some(read::from_neutral(given).map(|read| read.map(|body| Arc::new(body) as Arc<dyn HeldBody>)))
+    }
+
     fn restore(&self, stored: &StoredBody) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Some(held(store::read(stored)))
     }
@@ -66,13 +80,30 @@ fn held(made: Result<ScxBody, BackendError>) -> Result<Arc<dyn HeldBody>, Backen
     made.map(|body| Arc::new(body) as Arc<dyn HeldBody>)
 }
 
+/// `body` as scx holds it.
+fn ours(body: &dyn HeldBody) -> Result<&ScxBody, BackendError> {
+    body.as_any().downcast_ref().ok_or_else(|| BackendError::Invalid(format!("a body {} holds, given to scx", body.backend().0)))
+}
+
 /// `call` run with a context for one call of scx over `doc`, unless the work it is for was
-/// cancelled.
+/// cancelled. A cancel while it runs sets the flag scx asks as it works, so the call ends at scx's
+/// next look at it. Whatever a cancelled call still gives is not used: a read of the neutral model
+/// comes back whole, with the stop as one body's error.
 fn with_cx<T>(what: &str, doc: &Document, call: impl FnOnce(&mut Cx<'_>) -> Result<T, BackendError>) -> Result<T, BackendError> {
-    if watch::cancelled() {
+    let stop = Arc::new(Stop::new());
+    // Kept to the end of the call: the watch holds the hook weakly.
+    let _hook = watch::current().map(|watch| {
+        let flag = stop.clone();
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || flag.set());
+        watch.on_cancel(&hook);
+        hook
+    });
+    let cancelled = || stop.is_set() || watch::cancelled();
+    if cancelled() {
         return Err(BackendError::Cancelled(what.to_owned()));
     }
-    call(&mut PlainCx::with_budget(WORK_BUDGET).cx(doc))
+    let made = call(&mut PlainCx::with_budget(WORK_BUDGET).cx_stopping(doc, &stop));
+    if cancelled() { Err(BackendError::Cancelled(what.to_owned())) } else { made }
 }
 
 /// scx's error `e` at `what`, for a reason that is neither the input nor a cancel.

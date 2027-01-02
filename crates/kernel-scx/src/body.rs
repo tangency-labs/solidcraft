@@ -8,7 +8,7 @@ use scx_num::math::{Affine, det3};
 use scx_num::vector3d::{Point3, Vec3};
 use solidcraft_kernel_api::history::{Change, FaceOrigin, FaceProv};
 use solidcraft_kernel_api::{
-    BackendError, BackendId, Exported, HeldBody, HeldEdge, HeldFace, HeldHistory, HeldLoop, HeldRegion, HeldShell, HeldTopology, NeutralBody,
+    BackendError, BackendId, Exported, HeldBody, HeldEdge, HeldFace, HeldHistory, HeldLoop, HeldRegion, HeldShell, HeldTopology, NeutralBody, Note,
     StoredBody,
 };
 
@@ -25,6 +25,8 @@ pub struct ScxBody {
     body: Brep,
     ids: Ids,
     history: Option<HeldHistory>,
+    /// What scx has to say about the operation that made it.
+    notes: Vec<Note>,
 }
 
 /// A body's faces, edges and vertices in scx's id order.
@@ -33,9 +35,9 @@ pub struct ScxBody {
 /// pole. That is how scx holds the loop and no edge of the shape, so it is left out here, and with it
 /// from everything the interface is told of the body.
 #[derive(Debug, PartialEq, Eq)]
-struct Ids {
-    faces: Vec<FaceId>,
-    edges: Vec<EdgeId>,
+pub(crate) struct Ids {
+    pub(crate) faces: Vec<FaceId>,
+    pub(crate) edges: Vec<EdgeId>,
     vertices: Vec<VertexId>,
 }
 
@@ -48,11 +50,11 @@ impl Ids {
         }
     }
 
-    fn face(&self, id: FaceId) -> Result<u64, BackendError> {
+    pub(crate) fn face(&self, id: FaceId) -> Result<u64, BackendError> {
         place(&self.faces, id, "face")
     }
 
-    fn edge(&self, id: EdgeId) -> Result<u64, BackendError> {
+    pub(crate) fn edge(&self, id: EdgeId) -> Result<u64, BackendError> {
         place(&self.edges, id, "edge")
     }
 
@@ -70,7 +72,7 @@ fn place<T: Ord>(ids: &[T], id: T, what: &str) -> Result<u64, BackendError> {
 impl ScxBody {
     /// `body` with no history.
     pub(crate) fn hold(body: Brep) -> ScxBody {
-        ScxBody { ids: Ids::of(&body), body, history: None }
+        ScxBody { ids: Ids::of(&body), body, history: None, notes: Vec::new() }
     }
 
     /// `body` made from no other: every edge new, and each face with its one role in `roles`.
@@ -85,6 +87,23 @@ impl ScxBody {
         let edges = (0..).zip(&made.ids.edges).map(|(place, _)| (place, Vec::new())).collect();
         made.history = Some(HeldHistory { operands: 0, faces, edges });
         Ok(made)
+    }
+
+    /// `body` made from others: `of` reads its history over them.
+    pub(crate) fn from_operands(body: Brep, of: impl FnOnce(&ScxBody) -> Result<HeldHistory, BackendError>) -> Result<ScxBody, BackendError> {
+        let mut made = ScxBody::hold(body);
+        made.history = Some(of(&made)?);
+        Ok(made)
+    }
+
+    /// The body with what scx says of the operation that made it.
+    pub(crate) fn with_notes(self, notes: Vec<Note>) -> ScxBody {
+        ScxBody { notes, ..self }
+    }
+
+    /// Where the body's faces and edges are in scx's id order.
+    pub(crate) fn ids(&self) -> &Ids {
+        &self.ids
     }
 
     /// The body as scx has it.
@@ -197,6 +216,10 @@ impl HeldBody for ScxBody {
 
     fn history(&self) -> Option<Result<HeldHistory, BackendError>> {
         self.history.clone().map(Ok)
+    }
+
+    fn notes(&self) -> Vec<Note> {
+        self.notes.clone()
     }
 
     fn store(&self) -> Option<Result<StoredBody, BackendError>> {

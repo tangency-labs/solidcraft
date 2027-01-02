@@ -1,6 +1,6 @@
 [package]
 name = "solidcraft-kernel-scx"
-description = "scx's adapter to SolidCraft's kernel interface (work in progress: it holds boxes, cylinders, spheres and tori)"
+description = "scx's adapter to SolidCraft's kernel interface (work in progress: boxes, cylinders, spheres and tori, bodies read from the neutral model, and booleans of solids)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,15 +14,27 @@ workspace = true
 # ordinary member, with `default = []` it is empty until something turns `scx` on (solidcraft-cli's
 # `kernel-scx` does).
 default = []
-scx = ["dep:scx-brep", "dep:scx-cadir", "dep:scx-make", "dep:scx-num", "dep:scx-record"]
+scx = [
+    "dep:scx-bodyq",
+    "dep:scx-boolean",
+    "dep:scx-brep",
+    "dep:scx-cadir",
+    "dep:scx-make",
+    "dep:scx-num",
+    "dep:scx-record",
+    "dep:scx-repair",
+]
 
 [dependencies]
 # The kernel interface, and the open maths any crate may use: no other SolidCraft crate.
 solidcraft-kernel-api = { workspace = true }
 cad-geom = { workspace = true }
 # scx, one exact version for all of it (the workspace manifest).
+scx-bodyq = { workspace = true, optional = true }
+scx-boolean = { workspace = true, optional = true }
 scx-brep = { workspace = true, optional = true }
 scx-cadir = { workspace = true, optional = true }
 scx-make = { workspace = true, optional = true }
 scx-num = { workspace = true, optional = true }
 scx-record = { workspace = true, optional = true }
+scx-repair = { workspace = true, optional = true }
