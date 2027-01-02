@@ -20,8 +20,8 @@ use super::drawing_dimension::status_words;
 use super::drawing_note::{anchor, check_on_view, fields};
 use super::drawing_view::drawn_warning;
 use crate::params::bad;
-use crate::schema::drawing_balloon::AtEdge;
 use crate::schema::drawing_note::FieldResult;
+use crate::schema::drawing_note::LeaderAtEdge;
 use crate::schema::drawing_symbol::{
     DefineParams, DeleteParams, DeleteResult, EditParams, EditResult, PlaceParams, PlacedDeleteParams, PlacedDeleteResult, PlacedEditParams,
     PlacedEditResult, PlacedInspectParams, PlacedInspectResult, PlacedResult, SymbolResult,
@@ -180,7 +180,7 @@ fn place(s: &mut Session, p: &Value) -> Result<Value> {
     let request: PlaceParams = crate::schema::read(PLACE, p)?;
     let record = s.drawing(PLACE)?.clone();
     record.symbols.by_id(request.symbol.0).ok_or_else(|| missing(PLACE, request.symbol.0))?;
-    let anchor = anchor(s, &record, request.anchor, AtEdge::Middle, PLACE)?;
+    let anchor = anchor(s, &record, request.anchor, LeaderAtEdge::Middle, PLACE)?;
     check_on_view(s, &record, &anchor, anchor.references(), PLACE)?;
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(PLACE, e.to_string()))?;
     let placed = PlacedSymbol {

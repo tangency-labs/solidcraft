@@ -126,7 +126,7 @@ fn every_kind_of_reference_gives_its_body_and_its_path() {
         d.dimensions.push(Arc::new(made));
     }
     let on_edge = || Controls::Edge { edge: edge("e"), along: None };
-    let anchors = || [Anchor::Edge { view, edge: edge("e"), along: None }, Anchor::Corner { view, point: point("e") }];
+    let anchors = || [Anchor::Edge { view, edge: edge("e"), along: None, nearest: false }, Anchor::Corner { view, point: point("e") }];
     let at = [0.0, 0.0];
     Arc::make_mut(&mut d.views[0]).centre_marks = Some(AutoMarks { exclude: vec![edge("e")], kinds: None });
     d.balloons.add([Arc::new(Balloon { id: id(), view, edge: edge("e"), at, parts_list: None, along: None, tip: None })]);

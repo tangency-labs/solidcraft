@@ -418,6 +418,17 @@ pub fn closest_over(
     capped(e, range, x, SPLIT_CAP, cancelled)
 }
 
+/// [`closest_over`] stopped after `splits` splits of the search: then the nearest point found on the
+/// ellipse so far, the range's ends among those looked at, and not [`Closest::certified`].
+pub(crate) fn closest_within(
+    e: &Ellipse,
+    range: [f64; 2],
+    x: &Target,
+    splits: usize,
+) -> Option<Closest> {
+    capped(e, range, x, splits, &|| false).unwrap_or(None)
+}
+
 /// `t` as a parameter in `[lo, hi]` (by whole turns), if it is one: within rounding of an end
 /// counts.
 fn within(t: f64, lo: f64, hi: f64) -> Option<f64> {
