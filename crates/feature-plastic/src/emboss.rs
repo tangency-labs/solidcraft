@@ -123,6 +123,8 @@ impl NotBand {
 }
 /// Why an emboss onto a picked face is refused when a profile lies off it, and what to do.
 const NOT_ON_FACE: &str = "a profile does not lie on the cylindrical face it is tangent to (it is off the face, or in a cut or hole of it)";
+/// Why a profile that runs over an edge of a picked face with a cut in it is refused.
+const CROSSES_AN_EDGE: &str = "profile crosses an edge of the cylindrical face (a cut's, a seam's or an endcap's)";
 /// Why a wall whose boundary has a curve the wrap cannot follow is refused: its outline is read
 /// only as boxes round such curves, and a profile reaches one.
 const REACHES_CURVED_CUT: &str =
@@ -1570,7 +1572,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                             }
                         }
                         if outline.is_some() {
-                            return Err(fail("profile crosses an edge of the cylindrical face (a cut's, a seam's or an endcap's)"));
+                            return Err(fail(CROSSES_AN_EDGE));
                         }
                         // Which boundary it is: an end face the profile runs past, else a side.
                         let within = |a: Vec2, b: Vec2| region.loops().flat_map(|l| &l.segs).all(|t| clear_within(*t, a, b, tol, &mut 256));
@@ -1619,6 +1621,12 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 // A sunk one over a cut is cut from the body; whether it takes anything of it is
                 // checked there.
                 if depth < 0.0 && (reseamed.is_some() || over_cut(edges, region, (lo, hi), tol)) {
+                    // Above a cut that opens an end, a side of the profile can run past that end and
+                    // meet no edge: asked of every side, not only of those that met one.
+                    let (from, to) = (Vec2::new(f64::NEG_INFINITY, lo - tol), Vec2::new(f64::INFINITY, hi + tol));
+                    if !region.loops().flat_map(|l| &l.segs).all(|s| clear_within(*s, from, to, tol, &mut 256)) {
+                        return Err(fail(CROSSES_AN_EDGE));
+                    }
                     opens = true;
                     continue;
                 }
@@ -5817,7 +5825,7 @@ mod tests {
             assert!((change - slice(area, depth)).abs() < 1e-6 * area, "{case}, depth {depth}: {change} vs {}", slice(area, depth));
         };
         let refused = |body: &Body, region: Region2, depth: f64| emboss_cylinder(body, &sketch, &[region], depth).unwrap_err().to_string();
-        let crosses = "profile crosses an edge of the cylindrical face (a cut's, a seam's or an endcap's)";
+        let crosses = CROSSES_AN_EDGE;
         for depth in [1., -1.] {
             // As before: on the tube without a cut, to its top and to its bottom; on the walls
             // with a cut, short of the end.
@@ -6024,6 +6032,24 @@ mod tests {
         assert!(e.contains("sketch must be tangent to one cylindrical wall"), "in the hole: {e}");
         let e = refused(&holed, [0., 20., 25., 45.], 1.);
         assert!(e.contains(REACHES_CURVED_CUT), "raised: {e}");
+        // Past the end through the notch, where no edge of the wall is met: refused like one beside
+        // it, as one rectangle and with its sides split at a height in the notch. So is one round
+        // the whole notch.
+        for (label, place) in [([-2., 2., 35., 55.], "in the notch"), ([-15., 15., 35., 55.], "round it"), ([15., 30., 35., 55.], "beside it")] {
+            let e = refused(&notched, label, -1.);
+            assert!(e.contains(CROSSES_AN_EDGE), "past the end, {place}: {e}");
+            let [x0, x1, y0, y1] = label;
+            let corners = [(x0, y0), (x1, y0), (x1, 45.), (x1, y1), (x0, y1), (x0, 45.)].map(|(x, y)| Vec2::new(x, y));
+            let split = Region2 { outer: Loop2::polygon(&corners), holes: vec![] };
+            let e = emboss_cylinder(&notched, &sketch, std::slice::from_ref(&split), -1.).map(|_| ()).unwrap_err().to_string();
+            assert!(e.contains(CROSSES_AN_EDGE), "past the end with split sides, {place}: {e}");
+        }
+        // Up to the end, with the same split sides, it takes what is under the notch.
+        let corners = [(-2., 35.), (2., 35.), (2., 45.), (2., 50.), (-2., 50.), (-2., 45.)].map(|(x, y)| Vec2::new(x, y));
+        let split = Region2 { outer: Loop2::polygon(&corners), holes: vec![] };
+        let result = emboss_cylinder(&notched, &sketch, &[split], -1.).unwrap();
+        let (want, change) = (taken([-2., 2., 35., 50.], r, (r - 1., r), &notch), volume(&notched) - volume(&result));
+        assert!((change - want).abs() < 2e-5 * want, "to the end with split sides: took {change}, not {want}");
         // A boss on the wall: sunk over its foot, the label would hollow it out from below.
         let peg = solidcraft_kernel::cylinder(Vec3::new(0., -48., 20.), Vec3::new(0., -1., 0.), 6., 20.).unwrap();
         let bossed = boolean(&tube, &peg, solidcraft_kernel::BoolOp::Union).unwrap().unwrap();
