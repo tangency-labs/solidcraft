@@ -1207,6 +1207,57 @@ fn extrudes_of_arcs_that_miss_each_other_by_a_hair() {
     }
 }
 
+/// #46910: three quarter circles drawn as conics and two lines, the middle quarter missing both of
+/// its neighbours by a hair, closer than the taper puts ends together: tapered each way, as a hole
+/// in a plate, to both sides of the sketch and cut from a plate, it has the volume of the outline
+/// without the gaps. With a gap every one was refused ("not a closed solid"). Each section is the
+/// outline grown or shrunk by z · tan 5°, three quarters of a circle and a square, in the plate's
+/// square grown or shrunk by as much.
+#[test]
+fn tapered_extrude_of_smooth_curves_that_miss_each_other_by_a_hair() {
+    let (r, h, a) = (5.0, 2.0, 5f64.to_radians());
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let p = |x: f64, y: f64| Vec2::new(x, y);
+    let outline = |gap: f64| {
+        let far = r + gap;
+        Loop2 {
+            segs: vec![
+                Seg2::Conic { a: p(0.0, -r), apex: p(r, -r), b: p(r, 0.0), w },
+                Seg2::Conic { a: p(far, gap), apex: p(far, far), b: p(gap, far), w },
+                Seg2::Conic { a: p(0.0, r), apex: p(-r, r), b: p(-r, 0.0), w },
+                Seg2::Line { a: p(-r, 0.0), b: p(-r, -r) },
+                Seg2::Line { a: p(-r, -r), b: p(0.0, -r) },
+            ],
+        }
+    };
+    let plate = Loop2::polygon(&[p(-10.0, -10.0), p(10.0, -10.0), p(10.0, 10.0), p(-10.0, 10.0)]);
+    // The volume over `h` of a section whose area is `k` times the square of a length that starts
+    // at `from` and grows by `by` over `h`.
+    let grown = |k: f64, from: f64, by: f64| k * h * (from * from + from * by + by * by / 3.0);
+    let d = h * a.det_tan();
+    let part = |way: f64| grown(0.75 * PI + 1.0, r, way * d);
+    let holed = |way: f64| grown(1.0, 20.0, 2.0 * way * d) - part(-way);
+    let tapered = |region: &Region2, side: f64, way: f64| extrude_tapered(&Plane::XY, region, h, side, way * a, crate::DraftCorner::Tangent);
+    for gap in [0.0, 1.5e-7, 4e-7, 6e-7] {
+        let solid = Region2 { outer: outline(gap), holes: vec![] };
+        let ring = Region2 { outer: plate.clone(), holes: vec![outline(gap).reversed()] };
+        for way in [-1.0, 1.0] {
+            let same = |what: &str, body: Result<Body>, want: f64| {
+                let body = body.unwrap_or_else(|e| panic!("{what}, way {way}, gap {gap}: {e}"));
+                assert!(body.validity().is_empty(), "{what}, way {way}, gap {gap}: {:?}", body.validity());
+                let v = measure(&body).unwrap().volume;
+                assert!((v - want).abs() < 1e-6 + 80.0 * h * gap, "{what}, way {way}, gap {gap}: {v} vs {want}");
+            };
+            same("outline", tapered(&solid, 1.0, way), part(way));
+            same("hole", tapered(&ring, 1.0, way), holed(way));
+            let (up, down) = (tapered(&solid, 1.0, way).unwrap(), tapered(&solid, -1.0, way).unwrap());
+            same("both sides", boolean(&up, &down, BoolOp::Union).map(Option::unwrap), 2.0 * part(way));
+            let block = extrude(&Plane::XY, &[Region2 { outer: plate.clone(), holes: vec![] }], 0.0, h).unwrap().pop().unwrap();
+            same("cut", boolean(&block, &up, BoolOp::Cut).map(Option::unwrap), 400.0 * h - part(way));
+        }
+    }
+}
+
 /// A circle with a lobe on each side (four arcs of three circles, meeting at corners: the outline of
 /// a scale pocket with finger notches) tapered inward: every circle shrinks by d = z · tan 45°,
 /// and the corners go to where the shrunk circles cross, so each section is the union of the

@@ -624,6 +624,121 @@ mod tests {
         }
     }
 
+    /// #46910: three quarters of a ring about the origin and the two lines of the square corner
+    /// left, counterclockwise, `moved[i]` added to both coordinates of curve `i`: at each joint
+    /// the two curves miss each other by less than the tolerance one closed loop is taken
+    /// within, and by more than the one the draft takes two ends for one point. With two such
+    /// joints or more, the draft built walls on the curves between two of them only, and no closed
+    /// solid. The quarters are circular arcs as conics, or the quadratics on the same control
+    /// points.
+    ///
+    /// The outline turns smoothly but at the square corner, whose walls meet square, so the
+    /// section grown by `s` has the area `A + P s + (3π/4 + 1) s²`, `A` and `P` its own area and
+    /// length. An arc's sector has the area `π r²/4` and the length `π r/2`, a quadratic's
+    /// `5 r²/6` and `r (1 + asinh(1)/√2)`.
+    #[test]
+    fn a_draft_closes_smooth_curves_that_miss_each_other_by_a_hair() {
+        use crate::mass::integrator::properties::brep_volume_default;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+        use crate::topology::brep::outward_solid_failure;
+        use std::f64::consts::{FRAC_1_SQRT_2, PI};
+        let (r, h) = (5.0, 2.0);
+        let profile = |conics: bool, moved: [f64; 5]| -> Vec<Curve> {
+            let at = |i: usize, x: f64, y: f64| Point3::new(x + moved[i], y + moved[i], 0.0);
+            let quarter = |p: [Point3; 3]| {
+                let point = |q: Point3, w: f64| {
+                    if conics {
+                        CPoint::weighted(q, w)
+                    } else {
+                        CPoint::from_point(q)
+                    }
+                };
+                let points = vec![
+                    point(p[0], 1.0),
+                    point(p[1], FRAC_1_SQRT_2),
+                    point(p[2], 1.0),
+                ];
+                let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+                Curve::from(BSplineCurve::from_nurb(
+                    NurbCurve::new(points, 2, knots).unwrap(),
+                    3,
+                    false,
+                ))
+            };
+            let line = |p: Point3, q: Point3| {
+                Curve::from(Line::create_line_segment(3, p, q, None).unwrap())
+            };
+            vec![
+                quarter([at(0, 0.0, -r), at(0, r, -r), at(0, r, 0.0)]),
+                quarter([at(1, r, 0.0), at(1, r, r), at(1, 0.0, r)]),
+                quarter([at(2, 0.0, r), at(2, -r, r), at(2, -r, 0.0)]),
+                line(at(3, -r, 0.0), at(3, -r, -r)),
+                line(at(4, -r, -r), at(4, 0.0, -r)),
+            ]
+        };
+        let asinh_1 = 0.881_373_587_019_543;
+        let mut wrong = Vec::new();
+        for conics in [true, false] {
+            let (sector, length) = if conics {
+                (PI / 4.0 * r * r, PI / 2.0 * r)
+            } else {
+                (5.0 / 6.0 * r * r, r * (1.0 + asinh_1 * FRAC_1_SQRT_2))
+            };
+            let (area, around) = (3.0 * sector + r * r, 3.0 * length + 2.0 * r);
+            // (inward, then outward, where the square corner's two walls get a piece each)
+            for (angle_deg, counts) in [(5.0, (7, 15, 10)), (-5.0, (9, 19, 12))] {
+                let g = -det::tan(angle_deg * PI / 180.0);
+                let exact = area * h
+                    + around * g * h * h / 2.0
+                    + (0.75 * PI + 1.0) * g * g * h * h * h / 3.0;
+                for gap in [0.0, 5e-8, 1.5e-7, 4e-7, 6e-7] {
+                    // two joints apart, two others, and four, the square corner's with them
+                    for moved in [
+                        [gap, gap, 0.0, 0.0, 0.0],
+                        [0.0, gap, 0.0, 0.0, 0.0],
+                        [0.0, gap, 0.0, gap, 0.0],
+                    ] {
+                        let what = format!("conics {conics}, {angle_deg}°, moved {moved:?}");
+                        let mut k = Kernel::default();
+                        let draft = Some(Draft {
+                            angle_deg,
+                            corner: OffsetCornerType::LinearExtension,
+                        });
+                        let curves = profile(conics, moved);
+                        let mut body = match extrude(&mut k, &curves, Vec3::Z, h, draft, true, &TOL)
+                        {
+                            Ok(TaperExtrude::Solid(body)) => body,
+                            other => {
+                                wrong.push(format!("{what}: {:?}", other.map(|_| ())));
+                                continue;
+                            }
+                        };
+                        let got = (
+                            body.face_list().len(),
+                            body.edge_list().len(),
+                            body.vertex_list().len(),
+                        );
+                        if got != counts || !is_manifold_solid(&body).unwrap() {
+                            wrong.push(format!("{what}: not a closed solid of its walls, {got:?}"));
+                            continue;
+                        }
+                        if let Some(failure) = outward_solid_failure(&mut k, &mut body).unwrap() {
+                            wrong.push(format!("{what}: {failure:?}"));
+                        }
+                        let volume = brep_volume_default(&k, &mut body, 1e-9).unwrap();
+                        // (a joint's gap moves a wall by no more than itself)
+                        if (volume - exact).abs() > 1e-6 + around * h * 2.0 * gap {
+                            wrong.push(format!("{what}: volume {volume} against {exact}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// #30493: an `a` × `b` rectangle with corners of radius `r`, centred on `o` in the plane of
     /// the unit, square `u` and `v`, run counterclockwise about `u` × `v`: four lines and four
     /// quarter circles.
