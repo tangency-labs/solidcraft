@@ -49070,6 +49070,63 @@ fn a_size_key_of_another_type_is_named() {
     assert!(why.starts_with("`size.z` is not a size of a plug weld: give "), "{why}");
 }
 
+/// #44344: a fillet picked on its standing plate's edge right over a hole in the joint is the weld
+/// picked beside it. It was refused over the middle of a hole, and elsewhere over one built as
+/// across a gap. A web 120 x 10 on a plate, four 10 mm holes on the joint line, legs 6: the holes
+/// take 40 of the 120.
+#[test]
+fn a_fillet_picked_over_a_hole_in_its_joint_is_the_one_picked_beside_it_44344() {
+    let web = block([0.0, 40.0, 0.0], [120.0, 50.0, 50.0]);
+    for [from, to] in [[0.0, 90.0], [27.5, 52.5]] {
+        let mut plate = block([0.0, from, -10.0], [120.0, to, 0.0]);
+        for x in [15.0, 40.0, 65.0, 90.0] {
+            let hole = solidcraft_kernel::cylinder([x, 40.0, -11.0].into(), UP.into(), 5.0, 12.0).unwrap();
+            plate = solidcraft_kernel::boolean(&plate, &hole, BoolOp::Cut).unwrap().unwrap();
+        }
+        let picked = |x: f64| {
+            let p = [x, 40.0, 0.0];
+            let line = vec![edge_pick("web", web.nearest_edge(p.into(), 1e-3).unwrap().unwrap().0, p)];
+            let s = saved("fillet", &[("z", 6.0)], vec![("line", line)], |s| (s.face, s.size_by_leg) = ("flat".into(), true));
+            let got = build_weld(&s, &[("web", &web), ("plate", &plate)]).unwrap_or_else(|e| panic!("plate {from}..{to}, x {x}: {e}"));
+            let lumps: Vec<usize> = got.bodies.iter().map(|b| b.lumps().unwrap().len()).collect();
+            (volume_of(&got.bodies), lumps, format!("{:?}", got.notices))
+        };
+        let (volume, lumps, told) = picked(27.5);
+        assert!((volume - 18.0 * 80.0).abs() < 0.5, "{volume}");
+        for x in [15.0, 40.0, 41.0, 44.9, 65.0, 90.0] {
+            let (over, pieces, said) = picked(x);
+            assert!((over - volume).abs() < 1e-3, "plate {from}..{to}, x {x}: {over}, not {volume}");
+            assert_eq!(pieces, lumps, "plate {from}..{to}, x {x}");
+            assert_eq!(said.contains("StopsAtGap"), told.contains("StopsAtGap"), "plate {from}..{to}, x {x}: {said}");
+        }
+    }
+}
+
+/// #44344: a stiffener 2 mm above the floor of a U channel touches the channel's walls with one
+/// point at each end of its lower edge. Those are no stretches it stands on: the weld picked in
+/// the middle, where the half-millimetre places land on both ends, is the one picked off them.
+#[test]
+fn an_edge_touching_a_part_at_its_two_ends_is_read_where_it_is_picked_44344() {
+    let web = block([0.0, 40.0, 2.0], [120.0, 50.0, 52.0]);
+    let mut channel = block([-10.0, 0.0, -10.0], [130.0, 90.0, 50.0]);
+    let inside = block([0.0, -1.0, 0.0], [120.0, 91.0, 51.0]);
+    channel = solidcraft_kernel::boolean(&channel, &inside, BoolOp::Cut).unwrap().unwrap();
+    let picked = |x: f64| {
+        let p = [x, 40.0, 2.0];
+        let line = vec![edge_pick("web", web.nearest_edge(p.into(), 1e-3).unwrap().unwrap().0, p)];
+        let s = saved("fillet", &[("z", 6.0)], vec![("line", line)], |s| (s.face, s.size_by_leg) = ("flat".into(), true));
+        build_weld(&s, &[("web", &web), ("channel", &channel)]).map(|got| (volume_of(&got.bodies), format!("{:?}", got.notices)))
+    };
+    let (middle, beside) = (picked(60.0), picked(57.3));
+    match (middle, beside) {
+        (Ok((a, told)), Ok((b, said))) => {
+            assert!((a - b).abs() < 1e-3, "{a}, not {b}");
+            assert_eq!(told, said);
+        }
+        (a, b) => assert_eq!(format!("{a:?}"), format!("{b:?}")),
+    }
+}
+
 /// A row of 40 holes of radius 2, 8 apart, on the joint's own line (#44336): the bead stops at each and
 /// goes on after it, 41 stretches of about 4 mm, as one body.
 #[test]
