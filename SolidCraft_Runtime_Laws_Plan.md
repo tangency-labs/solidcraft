@@ -378,8 +378,9 @@ unit normal    N = (−g, 1) / √(1 + g²)
 upper, lower     = c ((q, f) ± d N)
 ```
 
-Reuse the existing scalar reciprocal square root for the positive
-normalisation factor. Check one-sided derivatives at p because the
+Use `exp(-0.5*ln(1+g*g))` for the positive normalisation factor in
+`curve.v1`. This keeps division out of the language and the logarithm
+argument at least one. Check one-sided derivatives at p because the
 mean line changes second derivative there. Preserve each branch's true
 end conditions. Avoid assuming a single smooth spline across that join.
 

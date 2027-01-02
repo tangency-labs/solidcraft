@@ -447,10 +447,12 @@ impl Sketch {
 
     /// The equation curves' formulas, each with the name hidden from it: the curve's variable for
     /// x, y and z (a rename of a parameter of that name must not touch them), and none for the
-    /// range's start and end, which are read without it.
+    /// range's start and end, which are read without it. A law binds all its
+    /// names locally, so a design parameter rename must skip it entirely.
     pub fn equation_exprs_mut(&mut self) -> Vec<(&'static str, &mut String)> {
         self.equations
             .iter_mut()
+            .filter(|e| e.law.is_none())
             .flat_map(|e| {
                 let variable = e.variable();
                 let formulas = e.x.iter_mut().chain([&mut e.y]).chain(e.z.iter_mut()).map(move |s| (variable, s));

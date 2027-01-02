@@ -13,9 +13,9 @@ reusable findings in Learnings. Update these records with each increment.
 | R2 / R2a | Implemented and tested | `runtime-bounds.log` records 19 passes. Tests cover both mixed derivatives and domain checks across parameter edits. `runtime-face.log` includes fourth-order interval coefficients. |
 | R2b | Square root passed geometry, curve, CLI and headless UI checks | Shared function table, real value at zero, strictly positive arguments for derivatives and smooth surfaces. See the square root checks below. |
 | C1 / C2 | Core tests passed | `runtime-all-final.log` includes analytic line, circle, helix, spiral, stationary point, nose curvature, gap, area and chord scaling checks. |
-| C3 | Native implementation under test | Added curve.v1 to Equation Curve, checked the stored cubics against their own t intervals and added editable bindings to the UI and Python commands. |
-| C4 | Planned | Cambered sections with verified joins. |
-| C5 | Under test | Spatial curve and helix sweep. A tapered section loft remains to be checked. |
+| C3 | Desktop and Python passed | Equation Curve accepts curve.v1. Both NACA 0012 variants extrude and rebuild after chord and thickness edits. The circle exercises rename, undo, redo and rollback. |
+| C4 | NACA 2412 example passed | Four explicit branches meet at the published normal-offset stations. Editable camber location and automatic branch changes remain outside this example. |
+| C5 | Passed | Tapered wing loft and helical sweep reopened and passed STEP, IGES and STL checks. |
 | P1 | Core tests passed | Checked the lid, zero Jacobian, orientation reversal and a nonperiodic endpoint at 2π. A bound for the lid before stitching was 3.574 × 10⁻¹² mm, rounded up. Integrated volume 13,600 mm³. |
 | P2 / P3 | Sheet, stitching, pocket and trimmed tops passed | Tested flat net neighbours by sewing and native planes and cylinder by splitting stock. Independent sheet trimming, sections, gap rejection and general validity checks remain open. |
 | R3 | Optional | Symbolic comparison and bounded derivative display. |
@@ -33,6 +33,82 @@ headless UI harness. Creating a default sheet, editing both equation
 formats and refusing ln(0) while preserving the feature and body
 passed. See `../law-d983-run/law_dialog.rs` and `law_dialog_test.log`.
 Full workspace CI remains outstanding.
+
+## Editable law curves
+
+The [Python examples](examples/compiled-laws/runtime_curves.py) use
+the native `curve.v1` command and store the source in the sketch. Open
+**Sketch → Create → Equation Curve → Form → Law Curve**. Enable
+**3D Sketch** to see the optional z field. Right-click a saved curve
+while editing its sketch and choose **Edit Equation Curve**. For a dense
+spline, zoom in and click between fit points to get the curve menu.
+
+The release `cad-geom` run passed 1,347 library tests and eight law
+integration tests with one benchmark ignored (`curve-geom.log`). Strict
+Clippy passed (`curve-clippy.log`). Two document tests exercised saved
+resolution, closure and both sides of the NACA 2412 join. The wave
+in the dialog took 65 points with a position bound below 0.002768 mm
+for 0.005 mm requested. The 3D helix used 129 points with a bound
+below 0.003390 mm. These bounds refer to the native cubic curves.
+
+The desktop and CLI build passed (`curve-build.log`). A standalone
+test runner linked the built libraries and ran the 39 Equation Curve
+tests, including 37 existing cases. It installed the command families
+and used public session constructors. All passed after fixing the local
+coefficient rename collision (`curve_equations.tests.log`). The three
+dialog checks passed too (`curve_ui_tests.tests.log`). These focused
+runs do not cover the full workspace. Lists, layers, application geometry,
+mesh decisions, UI containers and localization passed with existing
+warnings. No new crate dependency was required.
+
+In the desktop app at 1280 × 720, changing A from 5 to 8 updated the
+preview. At 12 the preview cleared and OK was disabled. Reopening
+at 900 × 600 retained 8. Scrolling to the coefficient and changing
+it to 4 worked. In a 3D sketch, the z field accepted `18*t` for
+`(A*cos(12*t), A*sin(12*t), 18*t)`. See `../law-d983-run/curve-ui/review/`
+and `curve-ui/Wave-and-Helix.sc`. The generated Python create and edit
+methods kept the wave's curve ID as the fit changed from 65 to 129 points.
+
+The six cases in `../law-d983-run/curves-audit/` used `--audit`.
+Each design reopened in a fresh process as one closed shell. Separate
+STEP and IGES imports retained the native topology counts and volume
+within one part per million. Each STL passed orientation, paired-edge,
+vertex-link and connectivity checks. The largest STL volume error
+was 0.414% on the coil, rounded up. The native target was 0.1%.
+
+| Case | Design | Expected mm³ | Measured mm³ |
+|---|---|---:|---:|
+| ring | Ring.sc | 1,570.79633 | 1,570.68870 |
+| foil | NACA0012.sc | 8,221.00000 | 8,220.99606 |
+| sharp | NACA0012Sharp.sc | 8,170.60000 | 8,170.59579 |
+| camber | NACA2412.sc | 8,228.20916 | 8,228.20286 |
+| wing | Wing.sc | 161,131.60000 | 161,131.52283 |
+| helix | Coil.sc | 201.30122 | 201.24272 |
+
+Five invalid edits left the circular extrusion unchanged. A radius
+edit from 10 to 8 mm gave 1,005.24077 mm³, restored by redo after
+undo. Changing the standard section to 80 mm chord and 15% thickness
+gave 6,576.79685 mm³ against 6,576.8 mm³ expected.
+
+To reuse the Windows build cache for these checks, run from the repository
+root with the local toolchain and a fresh output directory.
+
+```powershell
+$work = (Resolve-Path ../law-d983-run).Path
+$env:RUSTUP_HOME = "$work/rustup"
+$env:CARGO_TARGET_DIR = "$work/appcheck"
+$env:CARGO_BUILD_JOBS = '5'
+$env:PYTHONPATH = (Resolve-Path python/src).Path
+$overrides = @()
+foreach ($name in 'solidcraft-engine','solidcraft-ui-egui','solidcraft','solidcraft-cli') {
+    $overrides += @('--config',"profile.dev.package.$name.incremental=false",
+                    '--config',"profile.dev.package.$name.debug=0")
+}
+cargo +1.100.1 build --locked -p solidcraft-cli -p solidcraft --bin solidcraft-cli --bin solidcraft --no-default-features --features solidcore --config 'profile.dev.package."*".opt-level=0' @overrides
+$cli = "$work/appcheck/debug/solidcraft-cli.exe"
+cargo +1.100.1 xtask python --cli $cli
+python -B examples/compiled-laws/runtime_curves.py "$work/curves-new" --cli $cli --audit
+```
 
 ## Square root checks
 
@@ -314,4 +390,4 @@ errors were 0.036% for the box and 0.150% for the aerofoil, rounded up.
 No slicer or physical print was tested.
 
 Run logs are in the sibling `../law-d983-run/` folder. Use the pinned
-toolchain, one build job and an external Cargo target directory.
+toolchain and an external Cargo target directory.

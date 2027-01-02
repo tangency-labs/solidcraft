@@ -20,8 +20,16 @@
   differentiable fit there. Use `x = t*t` and `y = t` for a square-root
   nose. The native NACA example uses this substitution on both branches.
 - Keep the law form and standard sketch form in separate draft fields.
-  Otherwise switching forms can reinterpret degrees as radians or capture
-  local coefficients when an unrelated design parameter is renamed.
+  Otherwise switching forms can reinterpret degrees as radians.
+- The parameter browser and the rename command walk different lists of
+  sketch expressions. The first regression run caught a design parameter
+  rename rewriting a local `R` in `R*cos(t)`. Exclude law curves from
+  `Sketch::equation_exprs_mut` as well as the two equation list methods.
+  Test the collision by reopening the design and measuring the extrusion.
+- The sharp NACA 0012 trailing edge leaves a 16.21° corner. Requiring
+  25° minimum triangles on that cap produces an STL export warning.
+  Compact planar caps and fine chord-based curved faces preserved the
+  edge and passed the independent mesh checks without changing the solid.
 
 ## Starting observations
 

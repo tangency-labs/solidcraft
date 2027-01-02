@@ -31,7 +31,7 @@ impl JsonSchema for Formula {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "An expression in the design's expression language and parameters, such as \"r * cos(t)\" or \"2 * pi\", or a number.",
+            "description": "A number or formula. With law, use local coefficients and numeric range limits. Otherwise use the design's expressions and parameters.",
             "anyOf": [
                 {"type": "number", "exclusiveMinimum": -1e9, "exclusiveMaximum": 1e9},
                 {"type": "string", "minLength": 1, "maxLength": 1024, "pattern": "\\S"}
@@ -60,7 +60,7 @@ impl JsonSchema for Tolerance {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "How far (mm) the curve may stray from its formulas: 0.0001 to 10. Default 0.01.",
+            "description": "Maximum deviation in mm from 0.0001 to 10. Defaults to 0.005 for Law Curve and 0.01 otherwise.",
             "type": "number",
             "minimum": 0.0001,
             "maximum": 10.0
@@ -162,17 +162,17 @@ fn edit_law_schema(generator: &mut SchemaGenerator) -> Schema {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct EquationCurveParams {
-    /// Bounded Cartesian law in mm, angles in radians. Omit to keep the current language.
+    /// Cartesian equations in mm and radians with local coefficients and numeric start < end.
+    /// Supports sin, cos, exp, ln and sqrt. Omit for ordinary sketch formulas.
     #[serde(default)]
     #[schemars(schema_with = "curve_law_schema")]
     pub law: Option<solidcraft_sketch::CurveLaw>,
-    /// x(t), a formula of t. Leave it out with `explicit: true`. Bare trig arguments read
-    /// degrees; use `cos(t rad)` and `sin(t rad)` for a radian parameter.
+    /// x(t), a formula of t. Leave it out with `explicit: true`. For radians use
+    /// `cos(t)` with law or `cos(t rad)` in ordinary sketch formulas.
     #[serde(default)]
     pub x: Option<Formula>,
     /// y(t), a formula of t; or f(x), a formula of x, with `explicit: true`. Required.
-    /// Bare trig arguments read degrees; use `sin(t rad)` (or `sin(x rad)` in the
-    /// explicit form) for a radian parameter.
+    /// Bare trig arguments use radians with law and degrees otherwise.
     #[serde(default)]
     pub y: Option<Formula>,
     /// z(t), a formula of t: the curve leaves the sketch plane and becomes a 3D curve, which
@@ -193,7 +193,7 @@ pub struct EquationCurveParams {
     /// Where the variable ends, as `start`. Required.
     #[serde(default)]
     pub end: Option<Formula>,
-    /// How far (mm) the curve may stray from its formulas. Default 0.01.
+    /// Maximum deviation in mm. Defaults to 0.005 for Law Curve and 0.01 otherwise.
     #[serde(default)]
     pub tolerance: Option<Tolerance>,
     /// What the variable is in the formulas. Default "number".
@@ -212,7 +212,7 @@ pub struct EquationCurveParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct EquationEditParams {
-    /// Bounded Cartesian law in mm, angles in radians. Omit to keep the current language.
+    /// Replace the curve.v1 coefficients. Omit to keep the current law or pass null for ordinary sketch formulas.
     #[serde(default)]
     #[schemars(schema_with = "edit_law_schema")]
     pub law: Option<solidcraft_sketch::CurveLaw>,

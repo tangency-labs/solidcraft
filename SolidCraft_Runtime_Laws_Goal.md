@@ -49,8 +49,10 @@ over [0, 6.283185307179586]. A third equation `2*t` gives a helix.
 
 The shared language includes `sin`, `cos`, `ln`, `exp` and `sqrt`.
 Reserve each function name. Allow a zero square root for point values,
-including a sampled curve endpoint. Explain why a smooth Law Patch
-needs a positive argument across all allowed edits.
+including a sampled curve endpoint. Both Law Curve and Law Patch need
+derivatives to check a fit, so keep square root and logarithm inputs
+strictly positive over the full domain and coefficient ranges. For a
+square-root nose starting at zero use `x = t*t`, `y = t` with t ≥ 0.
 
 1. Create a planar NACA 0012 profile from two curve laws, extrude it,
    change the chord and reopen the design. Use a space curve as a sweep path.
