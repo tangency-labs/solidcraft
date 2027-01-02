@@ -1084,6 +1084,64 @@ fn a_fillet_survives_deleting_an_unrelated_cut_listed_only_in_its_edge_qualifier
     assert!(err.contains("no longer exists as it was picked; reselect it"), "{err}");
 }
 
+/// A saved whole top edge follows both survivors when the R4 bore breaks through it, for
+/// Fillet and Chamfer and at either side of the plate. The bore at x=38 cuts x=40 at
+/// y=20 +/- sqrt(16-4), leaving two edges each 20-2*sqrt(3) mm long (reflected at x=0).
+#[test]
+fn a_blend_on_a_whole_edge_follows_both_sides_of_a_hole_breakthrough() {
+    for (command, size_key, corner_gap, initial_volume) in [
+        ("solid.fillet", "radius", 18.0_f64.sqrt() - 3.0, 18840.0 - 102.0 * PI),
+        ("solid.chamfer", "distance", 3.0 / 2.0_f64.sqrt(), 19020.0 - 192.0 * PI),
+    ] {
+        for (side, moved, touching) in [(40.0, "38", "44"), (0.0, "2", "-4")] {
+            let mut s = crate::session();
+            run(&mut s, "parameters.add", json!({"name":"v", "expression":"20"}));
+            run(&mut s, "solid.box", json!({"corner":[0,0,0], "length":40, "width":40, "height":12, "body_name":"Plate"}));
+            run(&mut s, "solid.cylinder", json!({"base":["v",20,-5], "radius":4, "height":30, "operation":"cut"}));
+            let id = run(&mut s, command, json!({"edges":[[side,20,12]], size_key:3, "name":"Blend"}))["feature"].as_u64().unwrap();
+            let stored = s.doc.feature(id).unwrap().edge_names.clone();
+            assert_eq!(stored.len(), 1);
+            assert!(!stored[0].contains('~'), "the pick names a whole edge: {stored:?}");
+            // Initially the bore is clear of the blended corner. Its volume is 192*pi.
+            // R3 removes 40*(9-9*pi/4); a 3 mm chamfer removes 40*9/2.
+            assert!((volume(&mut s, "Plate") - initial_volume).abs() < 0.01);
+
+            run(&mut s, "parameters.change", json!({"name":"v", "expression":moved}));
+            let result = s.model.result(id).unwrap();
+            assert_eq!(result.error, None, "{command} at x={side}: {:?}", result.error);
+            assert!(result.warning.as_deref().is_some_and(|w| w.contains("now exists as 2 pieces; every piece is blended")), "{:?}", result.warning);
+            assert_eq!(s.doc.feature(id).unwrap().edge_names, stored, "keep the whole-edge intent");
+            let state = s.model.state();
+            let body = state.body("Plate").unwrap();
+            let faces: Vec<usize> = (0..body.body.topology().face_count()).collect();
+            // Far from the hole, each surviving half has the original corner removed.
+            // Its distance to an R3 round is sqrt(3^2+3^2)-3; to the bevel, 3/sqrt(2).
+            for y in [8.0, 32.0] {
+                let distance = solidcraft_kernel::point_closest(Vec3::new(side, y, 12.0), &body.body, solidcraft_kernel::Members::Faces(&faces))
+                    .unwrap()
+                    .unwrap()
+                    .distance;
+                assert!((distance - corner_gap).abs() < 1e-6, "{command}, x={side}, y={y}: {distance} vs {corner_gap}");
+            }
+            let reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+            assert_eq!(shell_error(&reopened, id), None, "the same saved whole-edge pick reopens");
+
+            // At exterior tangency the bore removes no volume. This boundary case already
+            // builds: its round volume is 18840+90*pi, its chamfer volume is 19020.
+            run(&mut s, "parameters.change", json!({"name":"v", "expression":touching}));
+            assert_eq!(shell_error(&s, id), None);
+            assert!((volume(&mut s, "Plate") - (initial_volume + 192.0 * PI)).abs() < 0.01);
+
+            // The neighbouring case that already builds: moving the hole back inside leaves
+            // one edge and recovers the original part, without the split-edge warning.
+            run(&mut s, "parameters.change", json!({"name":"v", "expression":"20"}));
+            assert_eq!(shell_error(&s, id), None);
+            assert!(s.model.result(id).unwrap().warning.as_deref().is_none_or(|w| !w.contains("every piece is blended")));
+            assert!((volume(&mut s, "Plate") - initial_volume).abs() < 0.01);
+        }
+    }
+}
+
 /// An upstream sketch edit that removes a splitting neighbour from a pocket wall's qualifier
 /// (`F3:side:l1|F3:side:l2#[F3:side:l1,F5:side:l1]`) must not break a fillet on that vertical
 /// pocket corner — both when the corner stays in place and when a parametric sketch edit shifts
