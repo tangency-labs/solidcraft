@@ -186,7 +186,8 @@ impl Session {
         if !places.is_empty() {
             let keep = self.model.pinned_prefix(&self.doc, &[]);
             self.forget_document_caches();
-            store_places(&mut self.doc, &mut self.model, places, keep);
+            store_places(&mut self.doc, places);
+            self.keep_results(keep);
         }
     }
 }
@@ -203,14 +204,13 @@ pub(crate) fn places_to_keep(doc: &Document, model: &Model) -> CopyPlaces {
     solidcraft_doc::copy_places_to_keep(doc, model)
 }
 
-/// Store `places` in `doc`. The copies have these numbers already, so no fingerprint changes and
-/// nothing is evaluated.
-pub(crate) fn store_places(doc: &mut Arc<Document>, model: &mut Model, places: CopyPlaces, keep: usize) {
+/// Store `places` in `doc`. The copies have these numbers already, so no result changes: the
+/// caller gives the results the fingerprints of `doc` and nothing is evaluated.
+pub(crate) fn store_places(doc: &mut Arc<Document>, places: CopyPlaces) {
     let changed = Arc::make_mut(doc);
     for (id, places) in places {
         if let Some(f) = changed.feature_mut(id) {
             f.copy_places = places;
         }
     }
-    model.refingerprint_shared(doc, keep);
 }

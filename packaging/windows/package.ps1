@@ -78,9 +78,9 @@ Write-Output "SolidCraft $Version for Windows $Arch ($Target)"
 
 if (-not $SkipBuild -and $Phase -ne 'package') {
   # Static CRT: no VC++ redistributable needed. Scoped to the target so host build scripts and
-  # proc-macros are unaffected.
+  # proc-macros are unaffected. One optimisation step is off, as in packaging/env.sh.
   $flagVar = 'CARGO_TARGET_' + ($Target.ToUpper() -replace '-', '_') + '_RUSTFLAGS'
-  [Environment]::SetEnvironmentVariable($flagVar, '-C target-feature=+crt-static')
+  [Environment]::SetEnvironmentVariable($flagVar, '-C target-feature=+crt-static -C no-vectorize-slp')
   # One invocation for the app, the real CLI and its launcher (solidcraft-cli-bundle). Cargo unifies
   # features per invocation, so the app's eframe turns on wgpu's GL backend in the CLI too; both
   # delay-load opengl32.dll (their build.rs), which the import check below holds them to. Building

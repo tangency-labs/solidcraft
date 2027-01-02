@@ -405,6 +405,11 @@ pub struct JointForm {
     pub value_names: ValueNames,
     /// Edit Joint: open the Parameters section when the dialog first draws.
     pub show_value_names: bool,
+    /// Edit Joint on a joint that a flexible subassembly has from its linked design: the commands
+    /// OK had when the window opened. That design keeps the joint's settings, so they are refused
+    /// here; while they are still the same nothing was changed, and none is sent (#45568). `None`
+    /// for any other joint.
+    linked_as_opened: Option<Vec<(String, Value)>>,
 }
 
 /// See [`JointForm::lost_sides`]. Both `None` for a side that is found.
@@ -480,6 +485,7 @@ impl JointForm {
             whole_components: Vec::new(),
             value_names: Default::default(),
             show_value_names: false,
+            linked_as_opened: None,
         }
     }
 
@@ -1246,6 +1252,13 @@ pub(crate) fn joint_window_open(app: &SolveApp) -> bool {
     matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Assembly(Asm::Joint(_))))
 }
 
+/// A loose part can move while a new Joint still needs an origin.
+pub(crate) fn can_drag_part(app: &SolveApp, d: &Dialog) -> bool {
+    app.session.assembling()
+        && crate::drag_scope::moves_parts(app)
+        && matches!(&d.kind, Kind::Assembly(Asm::Joint(f)) if f.editing.is_none() && f.awaits_required_pick(&d.inputs))
+}
+
 /// A right-click in the 3D view while the Joint window is open: a menu to hide or isolate the part
 /// under the pointer, or beside the parts to show everything again (#40808). False when no such
 /// window is open, or when a right-click confirms the dialog's input instead (Preferences).
@@ -1343,6 +1356,16 @@ pub fn edit_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
     }
     let mut dialog = Dialog::new(Kind::Assembly(Asm::Joint(Box::new(f))), inputs);
     resolve_alignment_order(&app.session, &mut dialog, None);
+    if linked_joints(&app.session.doc).any(|joint| joint == id) {
+        let keep = |dialog: &mut Dialog, opened| {
+            if let Kind::Assembly(Asm::Joint(f)) = &mut dialog.kind {
+                f.linked_as_opened = Some(opened);
+            }
+        };
+        keep(&mut dialog, Vec::new());
+        let opened = crate::dialogs::apply_commands(app, &dialog).unwrap_or_default();
+        keep(&mut dialog, opened);
+    }
     Some(dialog)
 }
 
@@ -1592,7 +1615,8 @@ pub(crate) fn run_new_component(app: &mut SolveApp, k: &Asm, inputs: &[SelInput]
     if moves.is_empty() {
         return None;
     }
-    Some((|| {
+    // (at once: it reads each answer. OK waited for the weld beads, [`crate::weld_wait::holds_ok`])
+    Some(app.at_once(|app| {
         // What a refused move puts back: the create drops redo steps (and at the undo limit the
         // oldest undo step), and taking the component out again leaves the root active.
         let s = &app.session;
@@ -1633,7 +1657,7 @@ pub(crate) fn run_new_component(app: &mut SolveApp, k: &Asm, inputs: &[SelInput]
         }
         app.session.undo = history;
         Ok(())
-    })())
+    }))
 }
 
 /// The occurrence placing a world body (0: the root design), the instance its name says.
@@ -3118,6 +3142,8 @@ fn edit_commands(app: &SolveApp, f: &JointForm, inputs: &[SelInput]) -> Result<V
     // must not stop it.
     let mut f = f.clone();
     f.dynamics.clear();
+    // The limits it finds are for the joint to keep: on a linked design's joint they are refused.
+    f.linked_as_opened = f.linked_as_opened.map(|_| Vec::new());
     let edit = Dialog::new(Kind::Assembly(Asm::Joint(Box::new(f))), inputs.to_vec());
     Ok(crate::dialogs::apply_commands(app, &edit)?
         .into_iter()
@@ -4058,6 +4084,27 @@ pub(crate) fn body_of(sel: &Sel) -> Option<&str> {
     }
 }
 
+/// The placement carrying a Joint pick. Browser origins keep the full path, including
+/// which copy of a subassembly was picked. A snap's occurrence alone loses that detail.
+pub(crate) fn joint_pick_path(s: &Session, pick: &Sel) -> Option<Vec<u64>> {
+    if let Some(body) = body_of(pick) {
+        return placement_of_body(s, body);
+    }
+    if let Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. } = pick
+        && let Some(datum) = solidcraft_engine::origins::datum(name)
+    {
+        return Some(datum.path);
+    }
+    if let Sel::ExternalSketchCurve { sketch, .. } = pick {
+        return s.doc.occurrence_path(feature_occurrence(s, *sketch)?);
+    }
+    let snap = snap_of(s, pick)?;
+    if let Some(path) = snap.param.get("path") {
+        return path.as_array()?.iter().map(Value::as_u64).collect();
+    }
+    s.doc.occurrence_path(snap.param.get("occurrence")?.as_u64()?)
+}
+
 /// Why the Joint dialog's picks, all in, make no joint: without it the preview and OK just go
 /// quiet, and no option seems to do anything (#1239). With it, the bodies Create Components from
 /// Bodies would part (none when that would not help). The usual case is every pick on one
@@ -4499,8 +4546,13 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                         || f.flip != old.flip
                         || f.joint_kind() != old.kind;
                     if turns || [&f.offset[0], &f.offset[1]] != [&shown[0], &shown[1]] {
-                        let m = offset_map(&solved_a_frame(s, "joint.edit", &p, Some(id))?, 1.0)?;
-                        let [ox, oy] = frame_offsets(&m, [&f.offset[0], &f.offset[1]], [x, y]);
+                        let [ox, oy] = if f.linked_as_opened.is_some() {
+                            // `joint.edit` refuses this joint and says why: there is no frame to solve.
+                            [json!(f.offset[0]), json!(f.offset[1])]
+                        } else {
+                            let m = offset_map(&solved_a_frame(s, "joint.edit", &p, Some(id))?, 1.0)?;
+                            frame_offsets(&m, [&f.offset[0], &f.offset[1]], [x, y])
+                        };
                         (p["offset_x"], p["offset_y"]) = (ox, oy);
                     }
                 }
@@ -4545,6 +4597,10 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                 // Names belong to the type the joint has: with the type changed here, they wait.
                 if f.joint_kind() == old.kind {
                     out.extend(value_names::commands(&s.doc, &f.value_names));
+                }
+                // Nothing changed on a linked design's joint: its motion plays, and OK closes.
+                if f.linked_as_opened.as_ref() == Some(&out) {
+                    return Ok(Vec::new());
                 }
                 return Ok(out);
             }
@@ -4839,6 +4895,7 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
                 to_document,
             });
         }
+        built.align_moves = crate::dialogs_align::shown_moves(s, &preview, cmds, &built.replaced);
         built.stopped = stopped;
         built.placed = placed;
         built.report = contact.and_then(|stop| serde_json::to_value(stop).ok());
@@ -6502,6 +6559,12 @@ pub(crate) fn owner_name(doc: &std::sync::Arc<solidcraft_engine::doc::Document>,
     with_joint_index(doc, |index| index.owner_names.get(&owner).cloned()).unwrap_or_default()
 }
 
+/// The flexible occurrences' own joints (`LinkTree::flexible`), which they have from their linked
+/// designs.
+fn linked_joints(doc: &solidcraft_engine::doc::Document) -> impl Iterator<Item = u64> + '_ {
+    doc.links.values().filter_map(|l| l.tree.as_ref()).flat_map(|t| t.flexible.values().flat_map(|joints| joints.values().copied()))
+}
+
 /// Where each joint is listed, in the design's joint order, in one pass over the joints. Which
 /// placement owns a joint is the design's to say ([`solidcraft_engine::doc::joints::Joint::owner`]);
 /// this only groups the joints for the Browser.
@@ -6511,10 +6574,8 @@ fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> JointIndex {
     let name_of = |o: u64| names.get(&o).map(|n| (*n).to_string()).unwrap_or_default();
     let component_of: HashMap<u64, u64> = doc.occurrences.iter().map(|o| (o.id, o.component)).collect();
     let component_names: HashMap<u64, &str> = doc.components.iter().map(|c| (c.id, c.name.as_str())).collect();
-    // The flexible occurrences' own joints (`LinkTree::flexible`): owned by that occurrence,
-    // not by every placement of the linked component.
-    let linked: HashSet<u64> =
-        doc.links.values().filter_map(|l| l.tree.as_ref()).flat_map(|t| t.flexible.values().flat_map(|joints| joints.values().copied())).collect();
+    // Owned by that occurrence, not by every placement of the linked component.
+    let linked: HashSet<u64> = linked_joints(doc).collect();
     let mut index = JointIndex::default();
     let mut attach: HashMap<u64, Vec<PlacementJoint>> = HashMap::new();
     for (order, j) in doc.assembly.joints.iter().enumerate() {

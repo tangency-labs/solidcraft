@@ -45,6 +45,116 @@ use solidcore_ops::*;
 const A: f64 = 12.744_373_655_385_26;
 const B: f64 = 22.692_759_633_669_36;
 
+/// A 40 mm cube's bottom R26 and top R16 on one wall (SolidCraft #43203).
+/// In the XZ section the large centre is (14,26), the small one (14+4 sqrt(6),24).
+/// Their distance is 10 = 26-16; the common contact is (14+52 sqrt(6)/5,104/5).
+/// Integrating the two tangent arcs gives area
+/// 560 + 60 sqrt(6) + 233 pi - 210 asin(1/5), extruded 40 mm: 55867.01238 mm^3.
+/// Mirroring the wall and reversing selection must preserve both the join and its volume.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed form, not ops geometry
+fn unequal_rounds_consuming_a_wall_join_smoothly_in_either_orientation() {
+    all_fixes();
+    let want = 22_400.0 + 2400.0 * 6.0_f64.sqrt() + 9320.0 * std::f64::consts::PI
+        - 8400.0 * 0.2_f64.asin();
+    for mirror in [false, true] {
+        for reverse in [false, true] {
+            let row = format!("mirror={mirror}, reverse={reverse}");
+            let (corner, wall, sign) = if mirror {
+                ([-40.0, 0.0, 0.0], -40.0, -1.0)
+            } else {
+                ([0.0; 3], 40.0, 1.0)
+            };
+            let b = make_box(corner, [40.0; 3]).unwrap_or_else(|e| panic!("{row}: {e:?}"));
+            let bottom = edge_at(&b, [wall, 20.0, 0.0]);
+            let top = edge_at(&b, [wall, 20.0, 40.0]);
+            let (picks, radii) = if reverse {
+                ([top, bottom], [16.0, 26.0])
+            } else {
+                ([bottom, top], [26.0, 16.0])
+            };
+            blend(&b, Blend::Round, &picks, &radii, &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{row}: {e:?}"));
+            let check = b
+                .check(CheckLevel::All)
+                .unwrap_or_else(|e| panic!("{row}: {e:?}"));
+            assert!(check.is_valid(), "{row}: {check:?}");
+            let got = b.volume(1e-12).unwrap_or_else(|e| panic!("{row}: {e:?}"));
+            assert!((got - want).abs() < 0.002, "{row}: {got} vs {want}");
+            // At the smooth join z=20.8 the boundary is x=39.4746933, with its mirror.
+            for (x, side) in [(39.47, PointClass::Inside), (39.49, PointClass::Outside)] {
+                let got = b
+                    .classify_point([sign * x, 20.0, 20.8])
+                    .unwrap_or_else(|e| panic!("{row}, x={x}: {e:?}"));
+                assert_eq!(got, side, "{row}, x={x}");
+            }
+        }
+    }
+}
+
+/// The neighbouring R26/R12 pair leaves 2 mm of the original wall. Its two disjoint
+/// quarter-round cuts remove (1-pi/4)(26^2+12^2)*40, leaving 31200+8200 pi mm^3.
+#[test]
+fn unequal_rounds_that_leave_a_wall_keep_their_separate_quarter_arcs() {
+    all_fixes();
+    let b = make_box([0.0; 3], [40.0; 3]).unwrap();
+    let picks = [
+        edge_at(&b, [40.0, 20.0, 0.0]),
+        edge_at(&b, [40.0, 20.0, 40.0]),
+    ];
+    blend(
+        &b,
+        Blend::Round,
+        &picks,
+        &[26.0, 12.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let (got, want) = (
+        b.volume(1e-12).unwrap(),
+        31_200.0 + 8200.0 * std::f64::consts::PI,
+    );
+    assert!((got - want).abs() < 0.002, "{got} vs {want}");
+    assert_eq!(
+        b.classify_point([40.0, 20.0, 27.0]).unwrap(),
+        PointClass::OnBoundary
+    );
+}
+
+/// A radius-3 Z hole at (15,20) crosses only the larger round. Its removed volume is
+/// 360 pi less the already removed piece below that round. Integrating the first two
+/// terms of 26-sqrt(676-u^2) over the hole, 0<=u<=4, encloses the result in
+/// [54737.65799,54737.65806] mm^3 (the remaining Taylor terms total <0.000061).
+#[test]
+fn unequal_rounds_over_a_hole_keep_the_smooth_join_and_the_hole() {
+    all_fixes();
+    let block = make_box([0.0; 3], [40.0; 3]).unwrap();
+    let hole = make_cylinder([15.0, 20.0, 0.0], 3.0, 40.0).unwrap();
+    let b = boolean(block, hole, BooleanOp::Subtract).unwrap().unwrap();
+    let picks = [
+        edge_at(&b, [40.0, 20.0, 0.0]),
+        edge_at(&b, [40.0, 20.0, 40.0]),
+    ];
+    blend(
+        &b,
+        Blend::Round,
+        &picks,
+        &[26.0, 16.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let got = b.volume(1e-12).unwrap();
+    assert!((got - 54_737.658_02).abs() < 0.002, "{got}");
+    assert_eq!(
+        b.classify_point([15.0, 20.0, 20.0]).unwrap(),
+        PointClass::Outside
+    );
+}
+
 /// The part from #871.
 fn part() -> Body {
     built(|k| {
@@ -1079,43 +1189,32 @@ fn rounds_either_side_of_a_notch_in_one_chamfered_edge_build() {
 /// SolidCraft #25137: the lower edge of the notch's -X side chamfer in [`chamfered_notch`]
 /// (gap 4.8, so the notch is 2.4 deep), at x = -2.4, z = 23, y from 17.6 to 20, rounded alone.
 ///
-/// At the notch's inner corner (y = 17.6) the top face's corner is reflex: the side and back
-/// chamfers meet on a diagonal mitre, so the side chamfer runs 2.4 along the edge at every
-/// height. The round ends there along the back chamfer's plane, y = 17.6 - 2 (z - 23), carried
-/// on below the edge across the wall; at the outer end along the outer chamfer, y = 20 - 2 (z -
-/// 23), above the edge and the block's side, y = 20, below it. In the section (`w = z - 23`,
-/// the ball's centre at depth `c = r (sqrt 5 - 1) / 2` below the edge, `r` in from the wall)
-/// the round keeps the edge's 2.4 at `w > 0`, and `2.4 - 2 |w|` at `w < 0`. So it takes off
-/// its section over 2.4, less `D = 2 int_0^c (c - s) (r - sqrt(r^2 - s^2)) ds` (`s = w + c`):
-/// `D = 2 (r c^2 / 2 - c (c q / 2 + r^2 asin(c / r) / 2) - (q^3 - r^3) / 3)`, `q = sqrt(r^2 -
-/// c^2)`. At R1.8 that is 0.4272955 (0.0739426 short of the full section), at R1 0.1420243,
-/// at R0.5 0.0370909.
+/// At the notch's inner corner (y = 17.6) the side runs into the notch's back: above the edge
+/// into the back chamfer, y = 17.6 - 2 (z - 23), and below it into the back wall, y = 17.6,
+/// square to the edge. The round ends on both, each on its own side of the edge, as the side
+/// it is taken from does. At the outer end it ends on the outer chamfer, y = 20 - 2 (z - 23),
+/// above the edge and on the block's side, y = 20, below it. So with `w = z - 23` the round is
+/// `(20 - 2 w) - (17.6 - 2 w) = 2.4` long at every height `w > 0` and `20 - 17.6 = 2.4` at
+/// every `w < 0`: it takes off its whole section, `r^2 (tan(phi / 2) - phi / 2)` with
+/// `phi = atan 2`, over 2.4. That is 0.0386758 at R0.5, 0.1547031 at R1 and 0.5012381 at R1.8.
 ///
-/// The wall's rail keeps `2.4 - 2c` of the edge, none from r = 2.4 / (sqrt 5 - 1) = 1.9416408
-/// on: past that the corners take the whole edge, and R2 and R2.1 are refused by name
-/// (`RoomReason::CornersTakeWholeEdge`) with the largest radius that fits, just under 1.9416408
-/// (the fit margin off, 1000 times the edge's tolerance: 0.04 here), which builds. (They failed
-/// before with "Unable to Trim Rail Curve".)
+/// (It was closed on the back chamfer's plane alone before, carried on below the edge across
+/// the wall, which left a wedge standing in the corner, 0.0739426 at R1.8. That plane cut the
+/// wall's rail back by `r (sqrt 5 - 1)`, all of it from R1.9416408 on, so R1.95, R2 and R2.1
+/// were refused. The back wall doesn't cut it back, and they build.)
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
-fn a_round_on_a_notch_sides_chamfered_lower_edge_alone_builds_or_names_the_largest_radius() {
+fn a_round_on_a_notch_sides_chamfered_lower_edge_alone_ends_on_the_notchs_back() {
     all_fixes();
     let part = chamfered_notch(4.8);
     let before = volume(&part);
     let edge = edge_at(&part, [-2.4, 18.8, 23.0]);
-    let s5 = 5.0_f64.sqrt();
     let takes = |r: f64| {
-        let section = round_off_chamfer_lower_edge(r, 2.0) - round_off_chamfer_lower_edge(r, 1.0);
-        let c = r * (s5 - 1.0) / 2.0;
-        let q = (r * r - c * c).sqrt();
-        let d = 2.0
-            * (r * c * c / 2.0
-                - (c * (c * q / 2.0 + r * r * det::asin(c / r) / 2.0)
-                    + (det::powi(q, 3) - det::powi(r, 3)) / 3.0));
-        2.4 * section - d
+        let half = (5.0_f64.sqrt() - 1.0) / 2.0; // tan(atan(2) / 2)
+        2.4 * r * r * (half - det::atan(2.0) / 2.0)
     };
-    assert!((takes(1.8) - 0.427_295_455).abs() < 1e-8, "{}", takes(1.8));
-    for r in [0.5, 1.0, 1.8] {
+    assert!((takes(1.8) - 0.501_238_082).abs() < 1e-8, "{}", takes(1.8));
+    for r in [0.5, 1.0, 1.8, 1.95, 2.0, 2.1] {
         let c = part.copy().unwrap();
         blend(&c, Blend::Round, &[edge], &[r], &[], Corners::Filled)
             .unwrap_or_else(|e| panic!("R{r}: {e:?}"));
@@ -1125,36 +1224,6 @@ fn a_round_on_a_notch_sides_chamfered_lower_edge_alone_builds_or_names_the_large
             (took - takes(r)).abs() < 1e-6,
             "R{r}: took {took}, want {}",
             takes(r)
-        );
-    }
-    let limit = 2.4 / (s5 - 1.0);
-    for r in [2.0, 2.1] {
-        let c = part.copy().unwrap();
-        let refused = blend(&c, Blend::Round, &[edge], &[r], &[], Corners::Filled);
-        let Err(Error::TooLarge {
-            size,
-            kind: FitKind::Radius,
-            why: Some(RoomReason::CornersTakeWholeEdge),
-            ..
-        }) = refused
-        else {
-            panic!("R{r}: {refused:?}");
-        };
-        assert!(
-            size < limit && size > limit - 0.05,
-            "R{r}: {size} vs {limit}"
-        );
-        assert!(rel(volume(&c), before) < 1e-12, "R{r}: the part changed");
-        // the size named builds
-        let fits = part.copy().unwrap();
-        blend(&fits, Blend::Round, &[edge], &[size], &[], Corners::Filled)
-            .unwrap_or_else(|e| panic!("R{size}: {e:?}"));
-        assert!(fits.check(CheckLevel::All).unwrap().is_valid(), "R{size}");
-        let took = before - volume(&fits);
-        assert!(
-            (took - takes(size)).abs() < 1e-6,
-            "R{size}: took {took}, want {}",
-            takes(size)
         );
     }
 }

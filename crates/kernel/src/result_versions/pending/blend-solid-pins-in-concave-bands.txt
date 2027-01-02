@@ -1,1 +1,0 @@
-blend: concave rounds trim on solid bosses' sides and caps, preserving pins within their bands (#38756)

@@ -2130,6 +2130,8 @@ fn edit_joint_names_a_lost_alignment_until_it_is_picked_again_or_cleared() {
         h.settle();
         h.app.dialog = edit_joint(&h.app, id);
         h.settle();
+        // It opens at its top and scrolls to the line, in a few frames.
+        h.frames(30);
         names_the_alignment(errors(h), "opened");
         let mut d = h.app.dialog.take().unwrap();
         let row = (2..4).find(|row| alignment_side(&d.kind, *row) == Some(0)).unwrap();
@@ -4265,15 +4267,19 @@ fn edit_feature_on_a_face_pattern_on_a_body_in_another_moved_component_selects_i
 /// body and rebuilds unchanged (#15903). Its points are stored in the component's frame: placed
 /// through the frame of a root body that stands at the component's own origin, they lie on that
 /// body too, and OK then sent a point on no face of the feature's body ("no face at …") or moved
-/// the feature onto the root body.
+/// the feature onto the root body: a Delete Face of the chamfer took the root body's (#44854).
 #[test]
 fn edit_face_features_in_a_moved_component_refill_on_their_own_body() {
     let cases = [
         ("solid.offset_face", json!({"faces": [[3, 43, 10]], "distance": 1, "body": "Inner"}), Vec3::new(3.0, 43.0, 10.0)),
         ("solid.replace_face", json!({"faces": [[3, 43, 10]], "target": "Lid", "body": "Inner"}), Vec3::new(3.0, 43.0, 10.0)),
+        ("face.delete", json!({"faces": [[11.8, 52.4, 5]], "body": "Inner"}), Vec3::new(11.8, 52.4, 5.0)),
+        // Flat, so the point is exactly as near to both bodies' faces and the first body made won.
+        ("face.delete", json!({"faces": [[18, 58, 2.5]], "body": "Inner"}), Vec3::new(18.0, 58.0, 2.5)),
     ];
     for (command, params, picked) in cases {
-        // The same holed box in the root and in component Part, which then moves 40 mm along Y.
+        // The same box, with a hole and a chamfer, in the root and in component Part, which then
+        // moves 40 mm along Y.
         let mut h = crate::scenario::Harness::new();
         for (component, body) in [("root", "Outer"), ("Part", "Inner")] {
             if component != "root" {
@@ -4282,6 +4288,7 @@ fn edit_face_features_in_a_moved_component_refill_on_their_own_body() {
             h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": body})).unwrap();
             h.app.run("solid.cylinder", json!({"base": [10, 10, -1], "radius": 3, "height": 12, "body_name": "Drill"})).unwrap();
             h.app.run("solid.combine", json!({"target": body, "tools": ["Drill"], "operation": "cut"})).unwrap();
+            h.app.run("solid.chamfer", json!({"edges": [[20, 20, 5]], "distance": 4, "body": body})).unwrap();
         }
         h.app.run("component.activate", json!({"component": "root"})).unwrap();
         let part = occ(&h.app, "Part");
@@ -4291,6 +4298,11 @@ fn edit_face_features_in_a_moved_component_refill_on_their_own_body() {
         // Replace Face's target: a plane that Edit Feature shows again as it was.
         h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 12, "name": "Lid"})).unwrap();
         let id = h.app.run(command, params).unwrap()["feature"].as_u64().unwrap();
+        let volumes = |h: &crate::scenario::Harness| {
+            let world = h.app.session.world_state().unwrap();
+            world.bodies.iter().map(|b| (b.name.clone(), b.volume().unwrap())).collect::<Vec<_>>()
+        };
+        let before = volumes(&h);
         h.app.edit_feature(id);
         h.frames(1);
         let items: Vec<Sel> = h.app.dialog.as_ref().unwrap().inputs.first().unwrap().items.clone();
@@ -4303,7 +4315,92 @@ fn edit_face_features_in_a_moved_component_refill_on_their_own_body() {
         let feature = h.app.session.execute("timeline.inspect", &json!({"feature": id})).unwrap();
         assert!(feature["error"].is_null(), "{command}: {feature}");
         assert_eq!(feature["definition"]["body"], "Inner", "{command}: the feature stays on its body");
+        for ((name, was), (_, now)) in before.iter().zip(volumes(&h)) {
+            assert!((was - now).abs() < 1e-6, "{command}: {name} was {was} mm³ and is {now} mm³");
+        }
     }
+}
+
+/// Edit Feature on a Delete Face, and OK with nothing changed, leaves every body as it was after an
+/// earlier feature changed the face: split in two while a tool kept beside the body has a face of
+/// the saved name, no longer reaching up to the saved point, or on a piece cut off its body (#44854).
+#[test]
+fn edit_delete_face_keeps_a_face_that_was_split_or_moved() {
+    let block = json!({"length": 40, "width": 40, "height": 20, "body_name": "Block"});
+    let split = [
+        ("solid.box", block.clone()),
+        ("solid.box", json!({"corner": [10, 10, -5], "length": 20, "width": 20, "height": 30, "operation": "new", "body_name": "Tool"})),
+        ("solid.chamfer", json!({"edges": [[10, 10, 10]], "distance": 5, "body": "Tool"})),
+        ("solid.combine", json!({"target": "Block", "tools": ["Tool"], "operation": "cut", "keep_tools": true})),
+        ("solid.box", json!({"corner": [-5, -5, 8], "length": 8, "width": 8, "height": 4, "operation": "new", "body_name": "Slot", "name": "Slot"})),
+        ("solid.combine", json!({"target": "Block", "tools": ["Slot"], "operation": "cut"})),
+        ("face.delete", json!({"faces": [[12.5, 12.5, 16]], "body": "Block"})),
+    ];
+    let mut block = block;
+    block["name"] = json!("Base");
+    let lower = [
+        ("solid.box", block),
+        ("solid.chamfer", json!({"edges": [[0, 0, 10]], "distance": 5, "body": "Block"})),
+        ("face.delete", json!({"faces": [[2.5, 2.5, 16]], "body": "Block"})),
+    ];
+    let apart = [
+        ("solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Block"})),
+        ("solid.chamfer", json!({"edges": [[40, 40, 10]], "distance": 5, "body": "Block"})),
+        ("solid.box", json!({"corner": [18, -5, -5], "length": 4, "width": 25, "height": 30, "operation": "new", "body_name": "Saw", "name": "Saw"})),
+        ("solid.combine", json!({"target": "Block", "tools": ["Saw"], "operation": "cut"})),
+        ("face.delete", json!({"faces": [[37.5, 37.5, 10]], "body": "Block"})),
+    ];
+    // The slot grows across the pocket's chamfer; the box gets lower than the pick on its chamfer;
+    // the saw cuts the block in two.
+    let cases = [
+        (split.as_slice(), "Slot", json!({"length": 25, "width": 25}), "Block"),
+        (lower.as_slice(), "Base", json!({"height": 10}), "Block"),
+        (apart.as_slice(), "Saw", json!({"width": 60}), "Block (1)"),
+    ];
+    for (design, feature, change, on) in cases {
+        let mut h = crate::scenario::Harness::new();
+        let mut last = Value::Null;
+        for (command, params) in design {
+            last = h.app.run(command, params.clone()).unwrap();
+        }
+        let id = last["feature"].as_u64().unwrap();
+        h.app.run("timeline.edit", json!({"feature": feature, "set": change})).unwrap();
+        let volumes = |h: &crate::scenario::Harness| {
+            let world = h.app.session.world_state().unwrap();
+            world.bodies.iter().map(|b| (b.name.clone(), b.volume().unwrap())).collect::<Vec<_>>()
+        };
+        let before = volumes(&h);
+        h.app.edit_feature(id);
+        h.frames(1);
+        let items: Vec<Sel> = h.app.dialog.as_ref().unwrap().inputs.first().unwrap().items.clone();
+        assert!(matches!(items.as_slice(), [Sel::Face { body, .. }] if body == on), "{feature}: {items:?}");
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "{feature}: OK rebuilds the unchanged feature: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        let after = volumes(&h);
+        assert_eq!(before.len(), after.len(), "{feature}: {before:?} {after:?}");
+        for ((name, was), (_, now)) in before.iter().zip(after) {
+            assert!((was - now).abs() < 1e-6, "{feature}: {name} was {was} mm³ and is {now} mm³");
+        }
+    }
+}
+
+/// A Delete Face whose body is gone opens with no face picked, not with a face of that name on
+/// another body, which OK then deleted (#44854).
+#[test]
+fn edit_delete_face_without_its_body_picks_no_other_bodys_face() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Block", "name": "Base"})).unwrap();
+    let tool = json!({"corner": [10, 10, -5], "length": 20, "width": 20, "height": 30, "operation": "new", "body_name": "Tool"});
+    h.app.run("solid.box", tool).unwrap();
+    h.app.run("solid.chamfer", json!({"edges": [[10, 10, 10]], "distance": 5, "body": "Tool"})).unwrap();
+    h.app.run("solid.combine", json!({"target": "Block", "tools": ["Tool"], "operation": "cut", "keep_tools": true})).unwrap();
+    let id = h.app.run("face.delete", json!({"faces": [[12.5, 12.5, 16]], "body": "Block"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("timeline.suppress", json!({"feature": "Base"})).unwrap();
+    h.app.edit_feature(id);
+    h.frames(1);
+    let items = &h.app.dialog.as_ref().unwrap().inputs.first().unwrap().items;
+    assert!(items.is_empty(), "{items:?}");
 }
 
 /// Edit Feature of a circular pattern about an edge, in a moved or turned component, finds the
@@ -4879,6 +4976,115 @@ fn drive_lists_a_joint_inside_a_flexible_subassembly() {
     let text = harness_text(&h);
     assert!(!text.iter().any(|t| t.contains("fully constrained")), "{text:?}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A window on a design with `unit.sc` inserted flexible: a slider "Slide" from a grounded Base to
+/// a Block, limits 0 to 40 mm. Gives the joint's id too.
+fn flexible_slider(name: &str) -> (crate::scenario::Harness, u64) {
+    let dir = std::env::temp_dir().join(format!("solidcraft-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let unit = dir.join("unit.sc");
+    let mut s = solidcraft_engine_app::session();
+    for (part, size, z) in [("Base", [60, 20, 10], 0), ("Block", [20, 20, 10], 10)] {
+        s.execute("component.create", &json!({"name": part})).unwrap();
+        s.execute("solid.box", &json!({"length": size[0], "width": size[1], "height": size[2], "corner": [0, 0, z]})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    }
+    s.execute("occurrence.ground", &json!({"occurrence": "Base:1", "grounded": true})).unwrap();
+    let at = |part: &str| json!({"occurrence": part, "point": [10, 10, 10], "z": [1, 0, 0]});
+    let joint = json!({"type": "slider", "name": "Slide", "limits": [[0, 40]], "flip": false, "a": at("Base:1"), "b": at("Block:1")});
+    s.execute("joint.create", &joint).unwrap();
+    s.execute("file.save", &json!({"path": unit})).unwrap();
+
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.insert_design", json!({"path": unit, "flexible": true})).unwrap();
+    let id = h.app.session.doc.assembly.joints[0].id;
+    let _ = std::fs::remove_dir_all(&dir);
+    (h, id)
+}
+
+/// The open Edit Joint window's form.
+fn joint_form(h: &mut crate::scenario::Harness) -> &mut JointForm {
+    match &mut h.app.dialog.as_mut().unwrap().kind {
+        Kind::Assembly(Asm::Joint(f)) => f,
+        other => panic!("expected a joint dialog, not {other:?}"),
+    }
+}
+
+/// #45568: Animate Joint plays a joint that a flexible subassembly has from its linked design, as
+/// `joint.drive` moves it. It showed the refusal of `joint.edit` instead, and nothing moved. Stop
+/// puts the part back, and OK with nothing changed closes the window and leaves the design as it was.
+#[test]
+fn animate_joint_plays_a_joint_of_a_flexible_linked_subassembly() {
+    let (mut h, id) = flexible_slider("animate-linked");
+    let (before, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Joint { id });
+    let animate = items.iter().find(|i| i.id == "ui.animateJoint").unwrap();
+    crate::context_menu::run_item(&mut h.app, animate, Pos2::ZERO);
+    assert!(joint_form(&mut h).animate);
+    let mut steps = std::collections::BTreeSet::new();
+    for _ in 0..60 {
+        h.frames_after_preview(1);
+        assert_eq!(h.app.preview.error, None);
+        steps.insert((joint_form(&mut h).phase * 48.0).round() as i64);
+    }
+    assert!(steps.len() > 10, "it plays: {} steps", steps.len());
+
+    // A round starts at the joint's minimum and is at its maximum halfway: the Block goes there.
+    let at = |s: &Session| {
+        let world = s.world_state().unwrap();
+        world.bodies.iter().map(|b| b.mesh_bounds().min.x).collect::<Vec<_>>()
+    };
+    let rest = at(&h.app.session);
+    for (phase, along) in [(0.0, 0.0), (0.5, 40.0)] {
+        joint_form(&mut h).phase = phase;
+        let cmds = preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(cmds.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>(), ["joint.drive"], "{cmds:?}");
+        let mut played = h.app.session.scratch();
+        played.execute(&cmds[0].0, &cmds[0].1).unwrap();
+        let moved = at(&played);
+        assert!((moved[0] - rest[0]).abs() < 1e-6 && (moved[1] - rest[1] - along).abs() < 1e-6, "{phase}: {rest:?} {moved:?}");
+    }
+
+    joint_form(&mut h).animate = false;
+    h.frames_after_preview(3);
+    assert!(h.app.preview.error.is_none() && !h.app.preview.active, "stopped: the part is back, nothing is refused");
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.frames_after_preview(4);
+    assert!(h.app.dialog.is_none(), "OK closes it");
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (before, undo), "nothing was changed");
+}
+
+/// The linked design keeps the joint's own settings: one changed in Edit Joint is refused with the
+/// way to change it, also while the motion plays, and put back the joint plays on.
+#[test]
+fn a_setting_changed_on_a_linked_designs_joint_is_still_refused() {
+    let (mut h, id) = flexible_slider("edit-linked");
+    h.app.dialog = animate_joint(&h.app, id);
+    h.frames_after_preview(4);
+    assert_eq!(h.app.preview.error, None);
+    let changes: [(&str, fn(&mut JointForm) -> &mut String, &str); 4] = [
+        ("Maximum", |f| &mut f.limits[0].2, "30 mm"),
+        ("Offset X", |f| &mut f.offset[0], "5 mm"),
+        ("Offset Z", |f| &mut f.offset[2], "5 mm"),
+        ("Name", |f| &mut f.name, "Rail"),
+    ];
+    for (what, field, value) in changes {
+        let was = std::mem::replace(field(joint_form(&mut h)), value.into());
+        h.frames_after_preview(6);
+        let error = h.app.preview.error.clone().unwrap_or_default();
+        assert!(error.contains("change it in that design"), "{what}: {error}");
+        *field(joint_form(&mut h)) = was;
+        h.frames_after_preview(6);
+        assert_eq!(h.app.preview.error, None, "{what} put back");
+    }
+    // Find Limits fills in limits for the joint to keep, so it is refused as well.
+    let inputs = h.app.dialog.as_ref().unwrap().inputs.clone();
+    let mut form = joint_form(&mut h).clone();
+    find_limits(&h.app, &mut form, id, &inputs);
+    let note = form.found_note.unwrap_or_default();
+    assert!(note.contains("change it in that design"), "{note}");
 }
 
 /// When every joint is fully constrained (and none is picked), Drive Joints reports that nothing
@@ -6255,6 +6461,8 @@ fn measure_still_takes_sketch_curve_picks() {
 #[test]
 fn lateral_offset_controls_do_not_change_assembly_constraint_rules() {
     let mut harness = crate::scenario::Harness::new();
+    // Tall enough for the whole form with a message under it: a row scrolled out of view has no handle.
+    harness.call("ui.resize", json!({"width": 1280, "height": 1100}));
     *harness.app = two_boxes();
     harness.app.home.open = false;
     harness

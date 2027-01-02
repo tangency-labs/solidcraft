@@ -101,15 +101,14 @@ fn wanted(prefs: &Prefs) -> (Option<PlaceRow>, &[PlaceRow]) {
 }
 
 /// Give the session the places the preferences hold now, without starting a scan: the echo hook
-/// calls it, so the next command in the same batch sees the change.
-pub fn sync_rows(app: &mut SolveApp) {
-    let (mine, rows) = wanted(&app.preferences);
-    let places = &mut app.library_places;
+/// calls it, so the next command in the same batch sees the change, and a dry run that put them back.
+pub(crate) fn sync_rows(session: &mut Session, prefs: &Prefs, places: &mut Places) {
+    let (mine, rows) = wanted(prefs);
     // Compared in place: the rows are copied only when they changed, not every frame.
     if !places.current.as_ref().is_some_and(|c| c.my_library() == mine.as_ref() && c.rows() == rows) {
         places.rebuild(mine, rows.to_vec());
     }
-    give(&mut app.session, places);
+    give(session, places);
 }
 
 /// Give `session` the libraries as they are now. A design in a background tab is given them
@@ -125,7 +124,7 @@ pub fn give(session: &mut Session, places: &Places) {
 /// Once per frame: follow the preferences, take the scans that finished and start one for each
 /// place that has none.
 pub fn sync(app: &mut SolveApp, ctx: &egui::Context) {
-    sync_rows(app);
+    sync_rows(&mut app.session, &app.preferences, &mut app.library_places);
     let places = &mut app.library_places;
     let Some(current) = places.current.clone() else { return };
     let mut changed = false;
@@ -194,7 +193,7 @@ pub fn sync(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if changed {
         places.rebuild_same();
-        sync_rows(app);
+        sync_rows(&mut app.session, &app.preferences, places);
     }
 }
 
@@ -227,12 +226,13 @@ fn start_check(scan: Arc<Scanned>, ctx: &egui::Context) -> std::io::Result<crate
 }
 
 /// The rest of a `library.places.*` command, after the engine checked it (`v`, its echo): the
-/// change is applied to the preferences by the same rule the engine checked it with.
-pub fn command(app: &mut SolveApp, id: &str, v: &Value) -> Result<Value, String> {
+/// change is applied to the preferences by the same rule the engine checked it with. The places are
+/// the user's, not a design's: `session` may be in a background tab.
+pub fn command(session: &mut Session, prefs: &mut Prefs, places: &mut Places, id: &str, v: &Value) -> Result<Value, String> {
     let text = |key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
     let at = v.get("at").and_then(Value::as_u64).and_then(|at| usize::try_from(at).ok());
     let read_only = v.get("read_only").and_then(Value::as_bool);
-    sync_rows(app);
+    sync_rows(session, prefs, places);
     let edit = match (id, text("path")) {
         ("library.places.add", Some(path)) => {
             let place = if text("kind").as_deref() == Some("folder") { Place::Folder(path) } else { Place::Library(path) };
@@ -244,23 +244,23 @@ pub fn command(app: &mut SolveApp, id: &str, v: &Value) -> Result<Value, String>
             let place = match path {
                 None => None,
                 Some(path) => {
-                    Some(app.session.libraries.listed(&path).map(|row| row.place.clone()).ok_or_else(|| format!("no place is listed at {path}"))?)
+                    Some(session.libraries.listed(&path).map(|row| row.place.clone()).ok_or_else(|| format!("no place is listed at {path}"))?)
                 }
             };
             // Window open and focus ask for changed places only; the Refresh button scans in full.
             if v.get("changed_only").and_then(Value::as_bool) == Some(true) {
-                app.library_places.check(place.as_ref());
+                places.check(place.as_ref());
                 return Ok(v.clone());
             }
-            app.library_places.forget(place.as_ref());
-            app.library_places.rebuild_same();
-            sync_rows(app);
+            places.forget(place.as_ref());
+            places.rebuild_same();
+            sync_rows(session, prefs, places);
             return Ok(v.clone());
         }
         _ => return Ok(v.clone()),
     };
-    app.preferences.library_places = app.session.libraries.edit(&edit)?;
-    sync_rows(app);
+    prefs.library_places = session.libraries.edit(&edit)?;
+    sync_rows(session, prefs, places);
     Ok(v.clone())
 }
 
