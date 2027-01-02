@@ -26950,6 +26950,166 @@ fn a_shell_of_a_body_with_a_cavity_names_the_sharp_corner_of_its_outer_shell() {
     assert!(rel(got, want) < 1e-12, "{got:.13} want {want:.13}");
 }
 
+/// A bar 20 long along z: its section runs from x = -8 to 8 and up from y = 0, its top flat at
+/// y = 8 as far as x = 0.7925 and bent up from there to (8, 11) by a parabola. `turned`, it is
+/// turned about z by the angle of cosine 0.6. With the points `at` of it, turned with it.
+fn bar_under_a_curved_top(turned: bool, at: &[[f64; 3]]) -> (Body, Vec<[f64; 3]>) {
+    let place = |[x, y, z]: [f64; 3]| {
+        if turned {
+            [0.6 * x - 0.8 * y, 0.8 * x + 0.6 * y, z]
+        } else {
+            [x, y, z]
+        }
+    };
+    let line = |a: [f64; 2], b: [f64; 2]| crate::sweep::Curve::Line {
+        start: place([a[0], a[1], 0.0]),
+        end: place([b[0], b[1], 0.0]),
+    };
+    let profile = [
+        line([-8.0, 8.0], [-8.0, 0.0]),
+        line([-8.0, 0.0], [8.0, 0.0]),
+        line([8.0, 0.0], [8.0, 11.0]),
+        crate::sweep::Curve::Nurbs {
+            degree: 2,
+            points: [[8.0, 11.0, 0.0], [5.271, 8.0, 0.0], [0.7925, 8.0, 0.0]]
+                .map(|p| {
+                    let [x, y, z] = place(p);
+                    [x, y, z, 1.0]
+                })
+                .to_vec(),
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        },
+        line([0.7925, 8.0], [-8.0, 8.0]),
+    ];
+    let bar = crate::sweep::extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        20.0,
+        0.0,
+        crate::sweep::DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    (bar, at.iter().copied().map(place).collect())
+}
+
+/// solidcraft#37994: a round that ends at a curved top cannot be taken off the cavity's source, as
+/// that top has no exact extension. The offset drops its inside round where that is a hair wide and
+/// keeps it where it is wider, and the shell names it in the first case only. The bar open at its
+/// bottom, one or both of its upright edges at x = 8 rounded `wall + d`.
+///
+/// Sharp inside, the bar with one round has 14 faces (4 sides, the top's 2 and the round outside,
+/// the rim, and 6 inside) with 33 edges and 22 vertices. An inside round adds 1, 3 and 2, and a
+/// second outer round as much.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_shell_names_a_round_the_offset_drops_under_a_curved_top() {
+    crate::test_corpus::rig_fixes();
+    let near = [8.0, 5.0, 0.0];
+    let far = [8.0, 5.0, 20.0];
+    for (turned, edges, wall, d, left, kept) in [
+        (false, &[near][..], 0.25, 0.0, false, false),
+        (false, &[near][..], 0.25, 1e-5, true, false),
+        (false, &[near][..], 0.25, 2e-5, true, false),
+        (false, &[near][..], 0.25, 5e-5, false, true),
+        (false, &[near][..], 0.1, 2e-5, true, false),
+        (false, &[near][..], 0.1, 1e-4, false, true),
+        (true, &[near][..], 0.25, 2e-5, true, false),
+        (true, &[near][..], 0.25, 5e-5, false, true),
+        (false, &[near, far][..], 0.25, 2e-5, true, false),
+    ] {
+        let case = format!("turned {turned}, {edges:?}, wall {wall}, round {d} over it");
+        let (bar, at) = bar_under_a_curved_top(turned, edges);
+        let (open, axis) = {
+            let (_, p) = bar_under_a_curved_top(turned, &[[0.0, 0.0, 10.0], [8.0, 0.0, 0.0]]);
+            (p[0], p[1])
+        };
+        let r = wall + d;
+        let uprights: Vec<_> = at.iter().map(|&p| edge_at(&bar, p)).collect();
+        blend(&bar, Blend::Round, &uprights, &[r], &[], Corners::Filled).unwrap();
+        let (shelled, notes) = noted_shell(&bar, open, wall, &case);
+        let rounds = edges.len() + usize::from(kept);
+        let want = [13 + rounds, 30 + 3 * rounds, 20 + 2 * rounds];
+        assert_eq!(shelled.counts().unwrap(), want, "{case}");
+        let named = if left { edges.len() } else { 0 };
+        assert_eq!(notes.sharp_inside.len(), named, "{case}: {notes:?}");
+        let mut ends = [0; 2];
+        for c in &notes.sharp_inside {
+            assert!((c.radius - d).abs() < 1e-14, "{case}: {c:?}");
+            assert!((c.least - 8e-5).abs() < 1e-15, "{case}: {c:?}");
+            // the round's own axis is r in from the side x = 8 and from the end
+            let [x, y, z] = c.at.unwrap();
+            let across = if turned { [0.6, 0.8] } else { [1.0, 0.0] };
+            let out = (x - axis[0]) * across[0] + (y - axis[1]) * across[1] + r;
+            let along = r - z.min(20.0 - z);
+            assert!(out > 0.0 && along > 0.0, "{case}: {c:?}");
+            assert!((det::hypot(out, along) - r).abs() < 1e-9, "{case}: {c:?}");
+            ends[usize::from(z > 10.0)] += 1;
+        }
+        let each = [usize::from(left), usize::from(left && edges.len() > 1)];
+        assert_eq!(ends, each, "{case}: {notes:?}");
+    }
+}
+
+/// solidcraft#37994: a closed shell takes no round off its cavity's source either, and names the one
+/// the offset drops. The 60 x 40 x 25 block with one upright rounded `3 + d`, shelled 3, and the
+/// same block as a cavity in one of 80 x 60 x 45 that is shelled 3 to the outside, open at its top:
+/// its skin is then the closed shell of the cavity, beside the outer block's own wall.
+///
+/// Sharp inside, the closed block has 13 faces, 27 edges and 18 vertices, and an inside round adds
+/// 1, 3 and 2. It weighs 60 x 40 x 25 less 54 x 34 x 19 and the two rounds' corners; the outer wall,
+/// 86 x 66 x 48 less 80 x 60 x 45, has 11, 24 and 16.
+#[test]
+fn a_closed_shell_names_a_round_the_offset_drops() {
+    crate::test_corpus::rig_fixes();
+    let corner = |r: f64| (1.0 - PI / 4.0) * r * r;
+    for (d, left) in [(0.0, false), (1e-5, true), (5e-5, false), (1e-4, false)] {
+        let block = make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap();
+        let upright = edge_at(&block, [60.0, 40.0, 12.5]);
+        let r = 3.0 + d;
+        blend(&block, Blend::Round, &[upright], &[r], &[], Corners::Filled).unwrap();
+        let kept = d > 2e-5;
+        let inner = if kept { d } else { 0.0 };
+        let skin = 60_000.0 - 25.0 * corner(r) - (54.0 * 34.0 - corner(inner)) * 19.0;
+        let more = if kept { [1, 3, 2] } else { [0; 3] };
+        let named = |notes: &super::ShellNotes, case: &str| {
+            assert_eq!(notes.sharp_inside.len(), usize::from(left), "{case}");
+            for c in &notes.sharp_inside {
+                assert!((c.radius - d).abs() < 1e-14, "{case}: {c:?}");
+                let [x, y, _] = c.at.unwrap();
+                assert!(x > 57.0 && y > 37.0, "{case}: {c:?}");
+            }
+        };
+
+        let case = format!("closed, {d} over the wall");
+        let (shelled, o) = block.copy_with_order(&order(&block)).unwrap();
+        let notes =
+            super::shell_noted(&shelled, &o, &[], -3.0, Contract::Closed, ShellRules::Usual)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert!(shelled.check(crate::CheckLevel::All).unwrap().is_valid());
+        let want = [13 + more[0], 27 + more[1], 18 + more[2]];
+        assert_eq!(shelled.counts().unwrap(), want, "{case}");
+        let got = volume(&shelled);
+        assert!(rel(got, skin) < 1e-12, "{case}: {got:.13} want {skin:.13}");
+        named(&notes, &case);
+
+        if d == 0.0 {
+            continue;
+        }
+        let case = format!("a cavity, {d} over the wall");
+        let outer = make_box([-10.0; 3], [80.0, 60.0, 45.0]).unwrap();
+        let hollow = crate::boolean::boolean(outer, block, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let (shelled, notes) = noted_shell(&hollow, [30.0, 20.0, 35.0], -3.0, &case);
+        let want = [24 + more[0], 51 + more[1], 34 + more[2]];
+        assert_eq!(shelled.counts().unwrap(), want, "{case}");
+        let (got, want) = (volume(&shelled), skin + 86.0 * 66.0 * 48.0 - 216_000.0);
+        assert!(rel(got, want) < 1e-12, "{case}: {got:.13} want {want:.13}");
+        named(&notes, &case);
+    }
+}
+
 /// A boss of [`footed_boss`]: its outline, counter-clockwise, and which of its corners are
 /// rounded.
 struct Boss {

@@ -1854,6 +1854,59 @@ fn a_shell_says_which_inside_corners_it_left_sharp() {
     }
 }
 
+/// The bar of #37182: 16 wide along x = -20, its top flat to y = 0.7925 and bent up from there, its
+/// other end cut off 1 degree from square. `reported`, that end's top edge is rounded 2 and the
+/// straight top edge at y = -8 chamfered 0.4 on round it. Its upright edge at y = 8, x = -20 is
+/// rounded `round`, up to the curved top. Shelled `wall`, open at the bottom; with the round's face
+/// before the shell.
+fn shelled_bar(reported: bool, round: f64, wall: f64) -> (Session, usize) {
+    let mut s = crate::session();
+    let t = cad_geom::det::tan(1f64.to_radians());
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [-20, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "S0"}));
+    run(&mut s, "sketch.line", json!({"points": [[-8, 8], [0.7925, 8]]}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0.7925, 8], [5.271, 8], [8, 11]], "degree": 2}));
+    run(&mut s, "sketch.line", json!({"points": [[8, 11], [8, 0], [-8, 0], [-8, 8]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S0", "distance": 40, "operation": "new", "body_name": "B"}));
+    let past = json!([[-30.0 * t, -30], [60, -30], [60, 30], [30.0 * t, 30], [-30.0 * t, -30]]);
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, -5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "E"}));
+    run(&mut s, "sketch.line", json!({"points": past}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "E", "distance": 40, "operation": "cut"}));
+    if reported {
+        run(&mut s, "solid.fillet", json!({"edges": [[-3.644875 * t, -3.644875, 8]], "radius": 2.0}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[-12, -8, 8]], "distance": 0.4, "tangent_chain": true}));
+    }
+    run(&mut s, "solid.fillet", json!({"edges": [[-20, 8, 5]], "radius": round}));
+    let face = s.model.state().bodies[0].body.nearest_face(cad_values::Vec3::new(-20.0, 8.0, 5.0)).unwrap().1;
+    run(&mut s, "solid.shell", json!({"faces": [[-10, 0, 0]], "thickness": wall}));
+    sound(&s);
+    (s, face)
+}
+
+/// #37994: the note of [`a_shell_says_which_inside_corners_it_left_sharp`], for a round that ends at a
+/// curved top, which cannot be extended exactly for the round to be taken off: the shell's offset
+/// drops the inside round itself. The reported bar is made only on the shell's second try. Where the
+/// inside round is built, 0.00005 over the wall, and where the round is as large as the wall, nothing
+/// is said.
+///
+/// The bar has 14 faces sharp inside (8 outside with the rim, 6 inside), and the reported one 10 more,
+/// the end's rounds and the chamfer's flats outside and in; an inside round is one more.
+#[test]
+fn a_shell_says_that_it_left_a_corner_sharp_under_a_curved_top() {
+    for (reported, over, faces) in [(false, 0.0, 14), (false, 0.00002, 14), (false, 0.00005, 15), (true, 0.00002, 24)] {
+        let case = format!("reported {reported}, {over} over the wall");
+        let (s, round) = shelled_bar(reported, 0.25 + over, 0.25);
+        assert_eq!(s.model.state().bodies[0].body.face_count(), faces, "{case}");
+        let want = (over == 0.00002).then(|| {
+            let why = "their remaining round radius (0.00002 mm) is below the supported limit (0.00008 mm)";
+            let remedy = "Make the outer round equal to the wall, or larger than it by at least the limit.";
+            format!("Some inside corners were left sharp because {why}. {remedy} Outer rounds: face {round} of the body before the shell.")
+        });
+        assert_eq!(said(&s), want, "{case}");
+    }
+}
+
 /// The part of #35793: uprights rounded 4 and the loop round the top 2, all thinner than the wall
 /// (or as thick), so every inside round is gone in the ordinary way. The sharp cavity is what was
 /// asked for, and the shell says nothing. Its faces are 5 planes and 12 rounds outside, the rim
