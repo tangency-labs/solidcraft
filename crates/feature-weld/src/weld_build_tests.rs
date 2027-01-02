@@ -12373,6 +12373,54 @@ fn a_bead_carried_over_a_round_joins_beads_that_cross() {
     }
 }
 
+/// #46272: two blocks 4 apart on a plate, an a2.5 bead (leg 3.5355) along each of the two edges that face each other.
+/// Nothing cuts the beads, and the leg is shorter than the gap, so they only run into each other: 2 x 6.25 less the
+/// triangle both fill, (2 x 3.5355 - 4)^2 / 4 = 2.3579, over 20 mm is 202.843: one body with that metal once;
+/// not merged, two of 125. With each block's front edge in the weld too, mitred, the metal of a weld on each block, or not
+/// merged two bodies. With a bead all round each block, its leg longer than the gap, it is one body either way, as it has
+/// always been.
+#[test]
+fn beads_in_a_narrow_gap_hold_the_metal_they_share_once() {
+    let round = |name: &'static str, b: &Body, x: [f64; 2]| {
+        let middle = (x[0] + x[1]) / 2.0;
+        [[middle, 0.0], [middle, 20.0], [x[0], 9.0], [x[1], 9.0]]
+            .map(|[x, y]| edge_pick(name, b.nearest_edge([x, y, 10.0].into(), 1e-3).unwrap().unwrap().0, [x, y, 10.0]))
+    };
+    let base = block([-50.0, -50.0, 0.0], [50.0, 50.0, 10.0]);
+    let (left, right) = (block([-22.0, 0.0, 10.0], [-2.0, 20.0, 30.0]), block([2.0, 0.0, 10.0], [22.0, 20.0, 30.0]));
+    let parts = [("base", &base), ("left", &left), ("right", &right)];
+    let foot = |name: &str, b: &Body, q: [f64; 3]| edge_pick(name, b.nearest_edge(q.into(), 1e-3).unwrap().unwrap().0, q);
+    let facing = [foot("left", &left, [-2.0, 9.0, 10.0]), foot("right", &right, [2.0, 9.0, 10.0])];
+    let front = [foot("left", &left, [-11.0, 0.0, 10.0]), foot("right", &right, [11.0, 0.0, 10.0])];
+    let sized = |line: Vec<WeldPick>, merge: bool, (throat, face): (f64, &str)| {
+        let edit = |s: &mut WeldSettings| (s.face, s.corners, s.merge_crossing) = (face.into(), "mitred".into(), merge);
+        built(&saved("fillet", &[("a", throat)], vec![("line", line)], edit), &parts)
+    };
+    let laid = |line: Vec<WeldPick>, merge: bool| sized(line, merge, (2.5, "flat"));
+    let one = laid(facing.to_vec(), true);
+    assert!(one.len() == 1 && (volume_of(&one) - 202.843).abs() < 0.01, "{} in {}", volume_of(&one), one.len());
+    let apart = laid(facing.to_vec(), false);
+    assert!(apart.len() == 2 && (volume_of(&apart) - 250.0).abs() < 0.01, "{} in {}", volume_of(&apart), apart.len());
+
+    let each: Vec<Body> = (0..2).flat_map(|i| laid(vec![facing[i].clone(), front[i].clone()], true)).collect();
+    let want = solidcraft_kernel::union_all(&each.iter().collect::<Vec<_>>()).unwrap().volume_at(1e-9).unwrap();
+    assert!(want < volume_of(&each) - 40.0, "{want} of {}", volume_of(&each));
+    let all = laid(facing.iter().chain(&front).cloned().collect(), true);
+    assert!(all.len() == 1 && (volume_of(&all) - want).abs() < 0.01, "{} in {} for {want}", volume_of(&all), all.len());
+    let all = laid(facing.iter().chain(&front).cloned().collect(), false);
+    assert!(all.len() == 2 && (volume_of(&all) - volume_of(&each)).abs() < 0.01, "{} in {}", volume_of(&all), all.len());
+
+    let rings = [round("left", &left, [-22.0, -2.0]), round("right", &right, [2.0, 22.0])].map(|ring| ring.to_vec());
+    let long = (2.96, "concave");
+    let each: Vec<Body> = rings.iter().flat_map(|ring| sized(ring.clone(), true, long)).collect();
+    let want = solidcraft_kernel::union_all(&each.iter().collect::<Vec<_>>()).unwrap().volume_at(1e-9).unwrap();
+    assert!(want < volume_of(&each) - 100.0, "{want} of {}", volume_of(&each));
+    for merge in [true, false] {
+        let all = sized(rings.concat(), merge, long);
+        assert!(all.len() == 1 && (volume_of(&all) - want).abs() < 0.01, "{} in {} for {want}, {merge}", volume_of(&all), all.len());
+    }
+}
+
 /// W561 (B18-1): one foot edge of each of the ribs above: 2 x 9 x 152 less the 25.456 the two beads share in the one
 /// corner they meet in, 2710.54, the far stretch of rib z with it (cut at rib z, x's bead took it away as a crumb).
 /// With 0.25 mm play in the slots, all four edges: x's beads less what lies in rib z, which ends 0.25 behind x's

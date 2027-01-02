@@ -2769,11 +2769,12 @@ fn beads_that_run_into_each_other_stay_solids_of_their_own() {
     }
 }
 
-/// The crossing beads above (w = 8, a = 3: 5616) in one weld with others that are joined to them by
-/// a union. Either a bead whose leg of 6 runs on over a round ([`section_over_the_round`], 60 long),
-/// beside a web clear of the ribs, or the two beads that wrap round a corner of a bar: two of 9 x 20
-/// and, round the corner, a quarter cone of pi / 12 of the leg cubed. The union keeps each crossing
-/// bead, whichever joints come first.
+/// The crossing beads above (w = 8, a = 3: 5616) in one weld with others that are joined to them.
+/// Either a bead whose leg of 6 runs on over a round ([`section_over_the_round`], 60 long), beside a
+/// web clear of the ribs, or the two beads that wrap round a corner of a bar: two of 9 x 20 and,
+/// round the corner, a quarter cone of pi / 12 of the leg cubed. Each crossing bead is kept,
+/// whichever joints come first, and the corner beads' flat faces are stored as planes, as a union
+/// stores those of a body it adds.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn beads_that_cross_are_kept_beside_one_over_a_round_and_two_at_a_corner() {
@@ -2840,16 +2841,24 @@ fn beads_that_cross_are_kept_beside_one_over_a_round_and_two_at_a_corner() {
     ]
     .map(|(on, end)| between(3, on, [corner, end], leg));
     let quarter = std::f64::consts::PI / 12.0 * leg.powi(3);
-    for (name, more, want) in [
+    // the middle of each corner bead's own face, sloped and flat
+    let out = leg / 2.0;
+    let slopes = vec![
+        [-50.0, -60.0 - out, 10.0 + out],
+        [-60.0 - out, -50.0, 10.0 + out],
+    ];
+    for (name, more, want, flat) in [
         (
             "over a round",
             vec![over_the_round],
             60.0 * section_over_the_round(),
+            vec![],
         ),
         (
             "at a corner",
             round_the_corner.to_vec(),
             2.0 * 9.0 * 20.0 + quarter,
+            slopes,
         ),
     ] {
         for first in [false, true] {
@@ -2868,6 +2877,14 @@ fn beads_that_cross_are_kept_beside_one_over_a_round_and_two_at_a_corner() {
                 5616.0 + want
             );
             assert_eq!(solids, 7, "{name}, first {first}");
+            let record = made.to_record().unwrap().0;
+            for &p in &flat {
+                let face = &record.faces[record_face_at(&made, p).0].surface;
+                assert!(
+                    matches!(face, solidcore_record::brep::Surface::Plane { .. }),
+                    "{name}, first {first}: {face:?} at {p:?}"
+                );
+            }
         }
     }
 }
