@@ -246,8 +246,9 @@ pub const BUDGET: Duration = Duration::from_secs(2);
 /// The CPU time the calling thread spends from [`CpuClock::start`], for a test that bounds how
 /// long work takes. A machine busy with other tests stretches wall-clock time many times over
 /// (a 2.5 s bound saw 10 s, a 10 s one 70 s, with every test binary running at once), but not the
-/// time the work itself spends on a CPU. Work handed to other threads is not counted. Where the
-/// thread's CPU time can't be read (Windows, wasm) it is wall-clock time.
+/// time the work itself spends on a CPU. Work handed to other threads is not counted. Windows counts
+/// a thread's CPU time in steps, so there this is the wall-clock time, but at most the CPU time and
+/// one step. Where the thread's CPU time can't be read (wasm) it is wall-clock time.
 pub struct CpuClock(Mark);
 
 impl CpuClock {
@@ -275,15 +276,37 @@ fn since(start: &Mark) -> Duration {
     mark().saturating_sub(*start)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+/// The step Windows counts a thread's CPU time in: its timer's default period, 1/64 s. Work
+/// shorter than a step reads as no CPU time at all, or as a whole step.
+#[cfg(windows)]
+const CPU_TIME_STEP: Duration = Duration::from_micros(15_625);
+
+#[cfg(windows)]
+type Mark = (std::time::Instant, Option<cpu_time::ThreadTime>);
+
+#[cfg(windows)]
+fn mark() -> Mark {
+    (std::time::Instant::now(), cpu_time::ThreadTime::try_now().ok())
+}
+
+#[cfg(windows)]
+fn since((wall, cpu): &Mark) -> Duration {
+    let wall = wall.elapsed();
+    match cpu.and_then(|cpu| cpu.try_elapsed().ok()) {
+        Some(cpu) => wall.min(cpu + CPU_TIME_STEP),
+        None => wall,
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows)))]
 type Mark = std::time::Instant;
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows)))]
 fn mark() -> Mark {
     std::time::Instant::now()
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows)))]
 fn since(start: &Mark) -> Duration {
     start.elapsed()
 }
@@ -357,6 +380,21 @@ pub fn named_font(font: &[u8], names: &[(u16, &str)], bold: bool, italic: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Time the thread doesn't work, here asleep, is not the work's: a busy machine, where the
+    /// thread waits for its turn, can't run a bound out. Work does count.
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows))]
+    #[test]
+    fn the_cpu_clock_counts_work_and_not_waiting() {
+        let t = CpuClock::start();
+        std::thread::sleep(Duration::from_millis(300));
+        let asleep = t.elapsed();
+        assert!(asleep < Duration::from_millis(150), "{asleep:?} counted while asleep for 300 ms");
+        let (t, wall) = (CpuClock::start(), std::time::Instant::now());
+        while t.elapsed() < Duration::from_millis(100) {
+            assert!(wall.elapsed() < Duration::from_secs(60), "{:?} counted in a minute of work", t.elapsed());
+        }
+    }
 
     #[test]
     fn mutations_are_deterministic_and_cover_the_file() {

@@ -11,3 +11,6 @@ workspace = true
 # The CPU time of the calling thread (CpuClock), which a busy machine doesn't stretch.
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
 rustix = { workspace = true, default-features = false, features = ["std", "time"] }
+
+[target.'cfg(windows)'.dependencies]
+cpu-time = { workspace = true }
