@@ -1,0 +1,32 @@
+{
+  "ar": {
+    "ui.drawing_check.cell": "{context} · الخلية: {cell}",
+    "ui.drawing_check.item": "{context} · العنصر: {item}",
+    "ui.drawing_check.location": "الورقة: {sheet} · الكائن: {object}"
+  },
+  "en": {
+    "ui.drawing_check.cell": "{context} · Cell: {cell}",
+    "ui.drawing_check.item": "{context} · Item: {item}",
+    "ui.drawing_check.location": "Sheet: {sheet} · Object: {object}"
+  },
+  "he": {
+    "ui.drawing_check.cell": "{context} · תא: {cell}",
+    "ui.drawing_check.item": "{context} · פריט: {item}",
+    "ui.drawing_check.location": "גיליון: {sheet} · אובייקט: {object}"
+  },
+  "ja": {
+    "ui.drawing_check.cell": "{context} · セル: {cell}",
+    "ui.drawing_check.item": "{context} · 項目: {item}",
+    "ui.drawing_check.location": "シート: {sheet} · オブジェクト: {object}"
+  },
+  "vi": {
+    "ui.drawing_check.cell": "{context} · Ô: {cell}",
+    "ui.drawing_check.item": "{context} · Mục: {item}",
+    "ui.drawing_check.location": "Trang: {sheet} · Đối tượng: {object}"
+  },
+  "zh": {
+    "ui.drawing_check.cell": "{context} · 单元格: {cell}",
+    "ui.drawing_check.item": "{context} · 项目: {item}",
+    "ui.drawing_check.location": "图纸: {sheet} · 对象: {object}"
+  }
+}
