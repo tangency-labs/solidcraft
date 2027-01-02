@@ -116,6 +116,83 @@ fn a_refusal_beside_a_ball_s_pole_keeps_its_own_words() {
     }
 }
 
+/// A ball of radius 10, its axis on Z, cut flat 8 from its centre square to a line leaning 45
+/// degrees, and cut again along that line: by a bore of radius 5.2 (a ring of 0.8 left of the
+/// flat), or, `sliced`, by a second flat 7 from the centre (a band of the ball left). And its two
+/// rims, which lie between two faces.
+#[allow(clippy::disallowed_methods)] // finds the edges the test picks, not ops computing geometry
+fn leaning_ball_with_two_rims(sliced: bool) -> (Body, Vec<usize>) {
+    let lean = crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], std::f64::consts::FRAC_PI_4);
+    let lean = lean.unwrap();
+    let mut part = crate::make_sphere([0.0; 3], 10.0).unwrap();
+    let second = if sliced { (-33.0, 20.0) } else { (-20.0, 5.2) };
+    for (from, radius) in [(8.0, 20.0), second] {
+        let tool = crate::make_cylinder([0.0, 0.0, from], radius, 40.0).unwrap();
+        tool.transform(&lean).unwrap();
+        let cut = crate::boolean::boolean(part, tool, crate::BooleanOp::Subtract);
+        part = cut.unwrap().unwrap();
+    }
+    let heights = if sliced { [8.0, 7.0] } else { [8.0, 8.0] };
+    let rims = measure_body("rims", &part, |k, b| {
+        let mut rims = Vec::new();
+        for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+            let along = edge::interval(b, e)?;
+            let Some(curve) = edge::curve(b, e)? else {
+                continue;
+            };
+            let at = curve.evaluate_point(k, along.evaluate(0.5))?;
+            let height = (at.x + at.z) * std::f64::consts::FRAC_1_SQRT_2;
+            if edge::faces(b, e, None)?.len() == 2
+                && heights.iter().any(|h| (height - h).abs() < 1e-6)
+            {
+                rims.push(i);
+            }
+        }
+        Ok(rims)
+    })
+    .unwrap();
+    assert!(rims.len() >= 2);
+    (part, rims)
+}
+
+/// #44874: two rounds beside a ball whose bands overlap on the flat between them overlap wherever
+/// the ball's poles lie, so the blend refused for it is not run again on the ball placed another
+/// way. A refusal for anything else, here on the band of the ball between the rims, leaves the
+/// second run.
+#[test]
+fn rounds_that_overlap_on_a_flat_are_refused_without_turning_the_ball_beside_them() {
+    let (overlap, off_its_face) = (RoomReason::BandsOverlap, RoomReason::RailLeavesFace);
+    for (sliced, reason, want) in [(false, overlap, 1), (true, off_its_face, 2)] {
+        let (body, rims) = leaning_ball_with_two_rims(sliced);
+        let runs = std::cell::Cell::new(0);
+        let asked = SecondRun::Edges(&body, &rims, picked_ends(&body, &rims));
+        let made = or_with_poles_off(
+            &asked,
+            |_| Ok(false),
+            || {
+                runs.set(runs.get() + 1);
+                blend_routes(
+                    &body,
+                    None,
+                    Blend::Round,
+                    &rims,
+                    &[0.6],
+                    &[],
+                    &[],
+                    Corners::Filled,
+                    BlendOptions::default(),
+                    InTurn::No,
+                )
+            },
+        );
+        let Err(Error::TooLarge { why, .. }) = made else {
+            panic!("sliced {sliced}: {made:?}");
+        };
+        assert_eq!(why, Some(reason), "sliced {sliced}");
+        assert_eq!(runs.get(), want, "sliced {sliced}");
+    }
+}
+
 /// Another call that changes the body between the two runs beside a ball's pole: the picks may
 /// name other edges now, so the second run doesn't start.
 #[test]
