@@ -5,9 +5,10 @@
 //! The edge is read in a frame of the direction: its plan (the two coordinates square to it) and
 //! its height. Its Bézier pieces, gathered two by two into a tree, and their halves are compared
 //! pair by pair. A pair is dropped where the control points' boxes prove it apart, in plan or by
-//! more than the strip's length in height, or where the edge runs forward in one way of the plan
-//! from one part through to the other, so that it never comes back. What is left is halved until a
-//! pair is so small that it is one place.
+//! more than the strip's length in height, as the axes lie or along one of the two; where the edge
+//! runs forward in one way of the plan from one part through to the other, so that it never comes
+//! back; and where too little of the edge lies between them. What is left is halved until a pair is
+//! so small that it is one place.
 //!
 //! Not upstream: no counterpart in SMLib. Deviations: none. No recursion.
 
@@ -15,8 +16,9 @@ use crate::eval::query::{bezier_spans, halves};
 use crate::eval::vec::VecExt;
 use crate::geom::vector3d::Vec3;
 
-/// Most pairs of parts of the edge [`passes_over_itself`] looks at. An edge that runs beside
-/// itself about a tolerance away would take far more: what is not shown by then is not reported.
+/// Most pairs of parts of the edge [`passes_over_itself`] looks at. Two stretches beside each other
+/// take few, however near: what takes more is an edge with hundreds of strokes across each other's
+/// boxes. What it found by then is not [`Passes::settled`].
 pub const MOST_PAIRS: usize = 1 << 17;
 
 /// How much of the edge must lie between two places, in tolerances across the plan, for
@@ -48,6 +50,11 @@ struct Shape {
     ways: u8,
 }
 
+/// Where a homogeneous control point lies.
+fn place([x, y, z, w]: &[f64; 4]) -> Vec3 {
+    Vec3::new(x / w, y / w, z / w)
+}
+
 impl Shape {
     /// Of a Bézier piece with homogeneous control points of positive weights: it lies in their
     /// hull, and crosses no line of the plan more often than the line through them does.
@@ -59,8 +66,7 @@ impl Shape {
             ways: u8::MAX,
         };
         let mut before: Option<Vec3> = None;
-        for [x, y, z, w] in points {
-            let p = Vec3::new(x / w, y / w, z / w);
+        for p in points.iter().map(place) {
             shape.low = lower(shape.low, p);
             shape.high = upper(shape.high, p);
             let step = p - before.unwrap_or(p);
@@ -102,6 +108,36 @@ fn lower(a: Vec3, b: Vec3) -> Vec3 {
 
 fn upper(a: Vec3, b: Vec3) -> Vec3 {
     Vec3::new(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z))
+}
+
+/// Whether the control points of two parts of the edge prove them apart as seen along `part`, from
+/// its first to its last: more than half of `tol` beside each other in the plan, or no two places
+/// that near in it less than `length - tol` from each other in height. Parts beside each other at
+/// any slant, or over each other on the rise, overlap in their boxes down to the smallest. No proof
+/// for a part of several pieces, which has no points.
+fn apart_along(part: &[[f64; 4]], other: &[[f64; 4]], length: f64, tol: f64) -> bool {
+    let (Some(from), Some(to), false) = (part.first(), part.last(), other.is_empty()) else {
+        return false;
+    };
+    let step = place(to) - place(from);
+    let run = Vec3::new(step.x, step.y, 0.0).length();
+    if run == 0.0 {
+        return false;
+    }
+    let way = Vec3::new(step.x / run, step.y / run, 0.0);
+    let rise = step.z / run;
+    let gap = |of: &dyn Fn(Vec3) -> f64| {
+        let reach = |points: &[[f64; 4]]| {
+            let all = points.iter().map(|p| of(place(p)));
+            all.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), x| {
+                (low.min(x), high.max(x))
+            })
+        };
+        let ((low, high), (least, most)) = (reach(part), reach(other));
+        (least - high).max(low - most)
+    };
+    gap(&|p| way.x * p.y - way.y * p.x) > 0.5 * tol
+        || gap(&|p| p.z - rise * way.dot(p)) > length - tol + 0.5 * tol * rise.abs()
 }
 
 /// Two stretches of the edge as one, either of them none.
@@ -163,6 +199,11 @@ impl Parts {
         self.0.get(i).map(|p| p.shape)
     }
 
+    /// The control points of part `i`: none of several pieces.
+    fn points(&self, i: usize) -> Option<&[[f64; 4]]> {
+        self.0.get(i).map(|p| &p.points[..])
+    }
+
     /// The two halves of part `i`, each with its shape.
     fn halves(&mut self, i: usize) -> Option<[(usize, Shape); 2]> {
         let [a, b] = if let Some(made) = self.0.get(i)?.halves {
@@ -189,6 +230,16 @@ struct Pair {
     around: Option<Shape>,
 }
 
+/// What [`passes_over_itself`] found.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Passes {
+    /// Two points of the edge for each place, the one the strip starts lower at first.
+    pub places: Vec<[Vec3; 2]>,
+    /// Whether the search came to its end: every pair looked at, or as many places found as asked
+    /// for. Where not, [`MOST_PAIRS`] were looked at, and there may be more places than these.
+    pub settled: bool,
+}
+
 /// Where the strip along `direction`, `length` long (infinite: however long), off the edge with
 /// homogeneous control points `ctrl` on `knots` crosses or covers itself: two points of the edge,
 /// the one the strip starts lower at first, that are one place seen along the direction within
@@ -197,8 +248,8 @@ struct Pair {
 /// for each two of the edge's pieces. `None` for an edge that is no positive-weight spline, a
 /// direction of no length, or a length or tolerance that is not positive.
 ///
-/// What it returns is there. None returned is proof that there is none but where two stretches of
-/// the edge pass within a tolerance of touching, and where [`MOST_PAIRS`] did not settle it.
+/// What it returns is there. No place, [`Passes::settled`], is proof that there is none but where
+/// two stretches of the edge pass within a tolerance of touching.
 #[must_use]
 pub fn passes_over_itself(
     knots: &[f64],
@@ -207,7 +258,7 @@ pub fn passes_over_itself(
     length: f64,
     tol: f64,
     most: usize,
-) -> Option<Vec<[Vec3; 2]>> {
+) -> Option<Passes> {
     let along = direction.normalized()?;
     let [x, y, z] = [along.x.abs(), along.y.abs(), along.z.abs()];
     let least = if x <= y && x <= z {
@@ -223,7 +274,6 @@ pub fn passes_over_itself(
         return None;
     }
     let spans = bezier_spans(knots, ctrl, [f64::NEG_INFINITY, f64::INFINITY])?;
-    let place = |h: &[f64; 4]| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
     let start = place(spans.first()?.1.first()?);
     let end = place(spans.last()?.1.last()?);
     let closed = (end - start).length() <= tol;
@@ -262,7 +312,7 @@ pub fn passes_over_itself(
         }
         let first = parts.shape(a)?;
         let Some(b) = b else {
-            if first.ways == 0 {
+            if first.ways == 0 && first.across() > FAR_APART * tol {
                 let [(x, sx), (y, sy)] = parts.halves(a)?;
                 let pair = |a, b, around| Pair {
                     a,
@@ -284,23 +334,30 @@ pub fn passes_over_itself(
         if forward(between) || closed && forward(around) {
             continue;
         }
+        // A corner, or the edge itself: between parts of these two lies less still.
+        let far =
+            |rest: Option<Shape>| rest.map_or(both, |r| both.with(r)).across() > FAR_APART * tol;
+        if !far(between) || closed && !far(around) {
+            continue;
+        }
         let gap = upper(first.low - second.high, second.low - first.high);
         let beside = Vec3::new(gap.x.max(0.0), gap.y.max(0.0), 0.0).length();
         if beside > 0.5 * tol || gap.z > length - tol {
             continue;
         }
+        let (p, q) = (parts.points(a)?, parts.points(b)?);
+        if apart_along(p, q, length, tol) || apart_along(q, p, length, tol) {
+            continue;
+        }
         let over = (first.high.z - second.low.z).max(second.high.z - first.low.z);
         if both.across() <= tol && over < length {
-            let run = |rest: Option<Shape>| rest.map_or(both, |r| both.with(r)).across();
-            if run(between) > FAR_APART * tol && !(closed && run(around) <= FAR_APART * tol) {
-                let (p, q) = (first.middle(), second.middle());
-                let (p, q) = if p.z <= q.z { (p, q) } else { (q, p) };
-                found.push([back(p), back(q)]);
-                if found.len() >= most {
-                    break;
-                }
-                left.truncate(others);
+            let (p, q) = (first.middle(), second.middle());
+            let (p, q) = if p.z <= q.z { (p, q) } else { (q, p) };
+            found.push([back(p), back(q)]);
+            if found.len() >= most {
+                break;
             }
+            left.truncate(others);
             continue;
         }
         let size = |s: Shape| s.across() + (s.high.z - s.low.z);
@@ -324,7 +381,10 @@ pub fn passes_over_itself(
             ]);
         }
     }
-    Some(found)
+    Some(Passes {
+        settled: left.is_empty() || found.len() >= most,
+        places: found,
+    })
 }
 
 /// The point [`BELOW`] tolerances below `high` on the way up from `low`, two places
@@ -367,6 +427,13 @@ mod tests {
         (knots, ctrl.to_vec())
     }
 
+    /// The places of a search that came to its end.
+    fn all(found: Option<Passes>) -> Vec<[Vec3; 2]> {
+        let found = found.unwrap();
+        assert!(found.settled, "{} places", found.places.len());
+        found.places
+    }
+
     /// A strip along z off the loop crosses itself once it is longer than the 2 between the two
     /// passes, either way along z, near the origin and far from it. Along x, seen along which y and
     /// z = t never come back together, it does at no length.
@@ -374,9 +441,8 @@ mod tests {
     fn a_strip_crosses_itself_where_it_is_longer_than_the_edge_is_high() {
         for by in [0.0, 1e4] {
             let (knots, ctrl) = loop_edge(by);
-            let at = |d: Vec3, length: f64| {
-                passes_over_itself(&knots, &ctrl, d, length, 1e-6, 1).unwrap()
-            };
+            let at =
+                |d: Vec3, length: f64| all(passes_over_itself(&knots, &ctrl, d, length, 1e-6, 1));
             for length in [0.1, 1.0, 1.99] {
                 assert!(at(Z, length).is_empty(), "{length}");
             }
@@ -408,7 +474,7 @@ mod tests {
             ]
         };
         let (knots, ctrl) = lines(&(0..=40).map(turn).collect::<Vec<_>>());
-        let at = |length, most| passes_over_itself(&knots, &ctrl, Z, length, 1e-6, most).unwrap();
+        let at = |length, most| all(passes_over_itself(&knots, &ctrl, Z, length, 1e-6, most));
         assert!(at(3.9, 1).is_empty());
         assert_eq!(at(4.1, 1).len(), 1);
         for [low, high] in at(4.1, 5) {
@@ -418,7 +484,7 @@ mod tests {
         assert!(at(4.1, 1000).len() < 40);
         // A single turn ends over its start, 4 up: reached from 4 long.
         let (knots, ctrl) = lines(&(0..=32).map(turn).collect::<Vec<_>>());
-        let at = |length| passes_over_itself(&knots, &ctrl, Z, length, 1e-6, 1).unwrap();
+        let at = |length| all(passes_over_itself(&knots, &ctrl, Z, length, 1e-6, 1));
         assert!(at(3.9).is_empty());
         assert_eq!(at(4.1).len(), 1);
     }
@@ -450,7 +516,7 @@ mod tests {
                 })
                 .collect();
             let found = passes_over_itself(&knots, &ctrl, Z, f64::INFINITY, 1e-6, 1);
-            assert_eq!(found, Some(Vec::new()), "{rise}");
+            assert!(all(found).is_empty(), "{rise}");
         }
         for points in [
             vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.5, 0.0]],
@@ -463,7 +529,75 @@ mod tests {
         ] {
             let (knots, ctrl) = lines(&points);
             let found = passes_over_itself(&knots, &ctrl, Z, f64::INFINITY, 1e-6, 1);
-            assert_eq!(found, Some(Vec::new()));
+            assert!(all(found).is_empty());
+        }
+    }
+
+    /// Ten turns of 32 chords, 10 higher every turn, and a strip exactly as long as that, and 2
+    /// tolerances shorter: it ends at the edge's next turn and crosses nothing, and the search comes
+    /// to its end, though the chords' boxes overlap in height until they are a tolerance high. Two
+    /// tolerances longer it is over the next turn.
+    #[test]
+    fn a_strip_as_long_as_its_edge_rises_in_a_turn_is_settled() {
+        let turn = |i: u32| {
+            let a = f64::from(i) * std::f64::consts::TAU / 32.0;
+            let z = 10.0 * f64::from(i) / 32.0;
+            [10.0 * det::cos(a), 10.0 * det::sin(a), z]
+        };
+        let (knots, ctrl) = lines(&(0..=320).map(turn).collect::<Vec<_>>());
+        let tol = 2e-4;
+        for (longer, places) in [(0.0, 0), (-2.0 * tol, 0), (2.0 * tol, 1)] {
+            let found = passes_over_itself(&knots, &ctrl, Z, 10.0 + longer, tol, 1);
+            assert_eq!(all(found).len(), places, "{longer}");
+        }
+    }
+
+    /// Two legs of over 50, 3 tolerances apart and askew to the axes, after a lead-in that crosses
+    /// itself: from (−5, −5, 0) to (3, 3, 1) and from (0, −4, 1) to (−2, 4, 2), both through
+    /// (−0.8, −0.8), at heights 4.2 / 8 = 0.525 and 1 + 3.2 / 8 = 1.4. That one place is found,
+    /// whichever end the edge starts at.
+    #[test]
+    fn close_legs_do_not_hide_a_crossing() {
+        let tol = 1e-4;
+        let mut points = [
+            [-5.0, -5.0, 0.0],
+            [3.0, 3.0, 1.0],
+            [5.0, -5.0, 1.0],
+            [0.0, -4.0, 1.0],
+            [-2.0, 4.0, 2.0],
+            [60.0, 4.0, 2.0],
+            [60.0, 4.0 + 3.0 * tol, 2.0],
+            [0.0, 4.0 + 3.0 * tol, 2.0],
+        ]
+        .map(|[x, y, z]| [0.8 * x - 0.6 * y, 0.6 * x + 0.8 * y, z]);
+        for _ in 0..2 {
+            let (knots, ctrl) = lines(&points);
+            let found = all(passes_over_itself(&knots, &ctrl, Z, f64::INFINITY, tol, 5));
+            let [[low, high]] = found[..] else {
+                panic!("not one place: {found:?}");
+            };
+            let want = |z: f64| Vec3::new(-0.16, -1.12, z);
+            assert!((low - want(0.525)).length() < 2.0 * tol, "{low:?}");
+            assert!((high - want(1.4)).length() < 2.0 * tol, "{high:?}");
+            points.reverse();
+        }
+    }
+
+    /// A zigzag of strokes 100 long, 0.1 apart and askew to the axes, never comes back. The boxes
+    /// of all its strokes overlap, so there is a pair to look at for every two of them: of 100 strokes
+    /// all are looked at, and 1,000 make about 500,000, more than [`MOST_PAIRS`]. No place is found
+    /// either time, and the second is not told as none.
+    #[test]
+    fn a_search_that_runs_out_of_pairs_says_so() {
+        for (strokes, settled) in [(100, true), (1000, false)] {
+            let at = |i: u32| {
+                let (x, y) = (f64::from(i % 2) * 100.0, f64::from(i) * 0.1);
+                [0.8 * x - 0.6 * y, 0.6 * x + 0.8 * y, 0.0]
+            };
+            let (knots, ctrl) = lines(&(0..=strokes).map(at).collect::<Vec<_>>());
+            let found = passes_over_itself(&knots, &ctrl, Z, f64::INFINITY, 1e-4, 1);
+            let places = Vec::new();
+            assert_eq!(found, Some(Passes { places, settled }), "{strokes}");
         }
     }
 

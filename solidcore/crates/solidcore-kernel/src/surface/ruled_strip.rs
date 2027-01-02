@@ -54,7 +54,7 @@ mod itself;
 use cut::{spans, Cut};
 
 pub use face::{ruling_copies_face, Look, MOST_READS};
-pub use itself::{below_the_return, passes_over_itself, BELOW, FAR_APART, MOST_PAIRS};
+pub use itself::{below_the_return, passes_over_itself, Passes, BELOW, FAR_APART, MOST_PAIRS};
 
 /// The largest law-extension angle (radians, either way): a right angle, where the strip stands
 /// along the surface's normal (a perpendicular extension). An angle past it within

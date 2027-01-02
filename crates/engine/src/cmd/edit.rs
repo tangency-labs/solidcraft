@@ -2980,9 +2980,11 @@ fn refuse_strip_angle_and_direction(set: &Value, before: &Value, kind: &FeatureK
     let some = |v: &&Value| !v.is_null();
     let had = |key: &str| before.get(key).filter(some);
     let stands = |key: &str| set.get(key).or_else(|| before.get(key)).filter(some);
-    let changed = |key: &str| stands(key) != had(key);
-    let (Some(_), Some(_)) = (stands("angle"), stands("direction")) else { return Ok(()) };
-    if changed("direction") || had("angle").is_none() {
+    let (Some(_), Some(direction)) = (stands("angle"), stands("direction")) else { return Ok(()) };
+    // By its numbers: sent back as [0, 0, 1], the saved [0.0, 0.0, 1.0] is the same direction.
+    let numbers = |v: &Value| v.as_array().and_then(|a| a.iter().map(Value::as_f64).collect::<Option<Vec<_>>>());
+    let kept = had("direction").is_some_and(|was| was == direction || numbers(was).is_some_and(|n| numbers(direction) == Some(n)));
+    if !kept || had("angle").is_none() {
         return Err(bad(
             cmd,
             "an Angle extension takes `angle` or `direction`, not both: to change from one to the other, give the old one as null (`angle: null` with the new `direction`)",
