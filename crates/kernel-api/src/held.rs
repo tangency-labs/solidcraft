@@ -819,6 +819,14 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The body's volume, area and box, each with how far off it can be, or without what the kernel
+    /// can't bound. They are kept with [`HeldBody::write_form`]'s text and asked again of the body read
+    /// back: a difference beyond both errors is a warning that names the body. `None`: nothing is
+    /// compared.
+    fn measures(&self) -> Option<Result<crate::FormMeasures, BackendError>> {
+        None
+    }
+
     /// The surface face `face` (its id in [`HeldBody::topology`]) lies on, exactly, in the
     /// exchange form. `None`: the router reads the record's.
     fn face_exact(&self, _face: u64) -> Option<Result<FaceExact, BackendError>> {
@@ -1895,11 +1903,12 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// The solid `wall` describes, run on by `travel`, and `thickness` across, half to each side.
-    /// With `draft` (pull, angle) its two long sides lean about the plane through the middle of the
-    /// wall's line, square to the pull, as [`HeldKernel::draft`] leans faces. The start may be oblique
-    /// to the travel. Leaning sides may meet before the far end: they close the wall in an edge, and
-    /// it has no `Far` face. Sides that already meet on the start are an error. Held by this kernel,
-    /// without a history: [`HeldWall`] says what each face is. `None`: the router runs solidcore's.
+    /// With `draft` (pull, angle) its two long sides lean about the plane `DirectedWall::draft_plane`
+    /// gives: square to the pull, through the middle of the wall's line or through the point the wall
+    /// has its thickness at, as [`HeldKernel::draft`] leans faces. The start may be oblique to the
+    /// travel. Leaning sides may meet before the far end: they close the wall in an edge, and it has
+    /// no `Far` face. Sides that already meet on the start are an error. Held by this kernel, without
+    /// a history: [`HeldWall`] says what each face is. `None`: the router runs solidcore's.
     fn straight_wall(
         &self,
         _wall: &cad_geom::plane_geom::DirectedWall,

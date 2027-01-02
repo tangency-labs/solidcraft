@@ -35,7 +35,12 @@ use super::{CacheEntry, EvalCache, FeatureResult, KeptSlot, ModelBody, ModelStat
 #[derive(Default)]
 pub(super) struct Saved {
     pub state: Arc<ModelState>,
-    pub reserved: std::collections::BTreeSet<String>,
+    /// The whole state the next cached one is charged beyond (#27041): the one charged last
+    /// before the feature, which may lie before `state` when the features between cached none.
+    /// Put back with `state`, so the bodies between are charged once the pass caches a state
+    /// again (#34422 review).
+    pub charged: Arc<ModelState>,
+    pub reserved: crate::ReservedBodyNames,
     pub out_len: usize,
     pub reuse: bool,
     pub prev_fp: u64,
@@ -639,7 +644,7 @@ impl Pending {
             Arc::new(Pending { state: Mutex::new(PendingState::Settling), settled: std::sync::Condvar::new(), retry: true, cancel: cancel.clone() });
         let ended = pending.clone();
         kernel::kernel_thread("feature-retry")
-            .spawn(kernel::held_kernel::carrying(move || {
+            .spawn(kernel::held_kernel::carrying(crate::worker_scope::carrying(move || {
                 let made = kernel::guard("the second try", || Ok(cancel.stop.within(made)));
                 cancel.finished();
                 let outcome = match made {
@@ -648,7 +653,7 @@ impl Pending {
                 };
                 *ended.state.lock().unwrap_or_else(|e| e.into_inner()) = PendingState::Ended(outcome);
                 ended.settled.notify_all();
-            }))
+            })))
             .ok()?;
         Some(pending)
     }
@@ -736,6 +741,7 @@ mod tests {
     fn saved() -> Saved {
         Saved {
             state: Arc::new(ModelState::default()),
+            charged: Arc::new(ModelState::default()),
             reserved: Default::default(),
             out_len: 0,
             reuse: false,
@@ -764,6 +770,7 @@ mod tests {
         let whole = CachedEval {
             error: None,
             error_code: None,
+            failed_itself: false,
             warning: None,
             import_report: None,
             repair: None,
@@ -775,7 +782,7 @@ mod tests {
             unchecked: None,
             results: None,
         };
-        CacheEntry { key, feature: 0, whole, bytes: 1, cache_whole: true, change: None }
+        CacheEntry { key, feature: 0, whole, bytes: 1, charged_from: std::sync::Weak::new(), kept_bytes: 1, cache_whole: true, change: None }
     }
 
     fn checks() -> Checks {
@@ -798,7 +805,7 @@ mod tests {
         let body = kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(2.0, 2.0, 2.0)).unwrap();
         let equal_geometry = kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(2.0, 2.0, 2.0)).unwrap();
         let after = ModelState {
-            bodies: vec![ModelBody::new("Checked".into(), body.clone(), 1), ModelBody::new("Other".into(), equal_geometry, 1)],
+            bodies: vec![ModelBody::new("Checked".into(), body.clone(), 1), ModelBody::new("Other".into(), equal_geometry, 1)].into(),
             ..ModelState::default()
         };
         let _scope = EvalValidationGuard::new(kernel::Validation::EachFeature);
@@ -820,7 +827,7 @@ mod tests {
         use super::super::{EvalValidationGuard, cost_tests, remember_checked_thread_output};
         let body = kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(2.0, 2.0, 2.0)).unwrap();
         let changed = kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(3.0, 2.0, 2.0)).unwrap();
-        let after = ModelState { bodies: vec![ModelBody::new("Part".into(), changed, 1)], ..ModelState::default() };
+        let after = ModelState { bodies: vec![ModelBody::new("Part".into(), changed, 1)].into(), ..ModelState::default() };
         let _scope = EvalValidationGuard::new(kernel::Validation::EachFeature);
         kernel::check_kept(&body).unwrap();
         remember_checked_thread_output("Part", &body);
@@ -1207,7 +1214,7 @@ mod tests {
     fn a_refusal_stops_the_checks_after_it() {
         let (cache, kept) = (Mutex::new(EvalCache::default()), KeptSlot(None));
         let body = kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(2.0, 2.0, 2.0)).unwrap();
-        let after = ModelState { bodies: vec![ModelBody::new("Part".into(), body, 1)], ..ModelState::default() };
+        let after = ModelState { bodies: vec![ModelBody::new("Part".into(), body, 1)].into(), ..ModelState::default() };
         let _scope = super::super::EvalValidationGuard::new(kernel::Validation::EachFeature);
         let mut c = checks();
         assert!(c.start(0, 100, 10, saved(), failure(), later(Err(KernelError::Failed("refused".into())))).is_ok());
@@ -1244,7 +1251,7 @@ mod tests {
     fn a_check_detached_under_the_evaluations_token_stops_with_the_batch() {
         let (cache, kept) = (Mutex::new(EvalCache::default()), KeptSlot(None));
         let body = kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(2.0, 2.0, 2.0)).unwrap();
-        let after = ModelState { bodies: vec![ModelBody::new("Part".into(), body, 1)], ..ModelState::default() };
+        let after = ModelState { bodies: vec![ModelBody::new("Part".into(), body, 1)].into(), ..ModelState::default() };
         let _scope = super::super::EvalValidationGuard::new(kernel::Validation::EachFeature);
         for by_batch in [true, false] {
             let mut c = checks();

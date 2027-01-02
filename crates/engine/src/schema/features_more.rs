@@ -77,6 +77,20 @@ pub enum RibEndParam {
     Support,
 }
 
+/// Where a drafted wall has its thickness: where it is drawn (sketch), or on the face it grows onto
+/// (support), which must be flat and square to the pull. Without a draft both are the same.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RibThicknessAtParam {
+    Sketch,
+    Support,
+}
+
+fn rib_thickness_at<'de, D: Deserializer<'de>>(d: D) -> Result<Option<RibThicknessAtParam>, D::Error> {
+    let Some(keyword) = Option::<String>::deserialize(d)? else { return Ok(None) };
+    RibThicknessAtParam::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(keyword)).map(Some)
+}
+
 // Limit the wire format to a keyword. Serde also accepts objects for enum variants.
 fn rib_end_mode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<RibEndParam>, D::Error> {
     let keyword = String::deserialize(d)?;
@@ -138,6 +152,9 @@ pub struct RibParams {
     #[serde(default, deserialize_with = "rib_pull")]
     #[schemars(with = "Option<AxisDir>")]
     pub pull: Option<AxisDir>,
+    /// Default: sketch.
+    #[serde(default, deserialize_with = "rib_thickness_at")]
+    pub thickness_at: Option<RibThicknessAtParam>,
     /// True: the wall grows to the other side of the curves. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,
@@ -150,7 +167,8 @@ pub struct RibParams {
     #[schemars(with = "RibGrowthParam")]
     pub growth: Option<RibGrowthParam>,
     /// True: the curves' open ends run on in their own direction until they meet the part, so
-    /// the wall reaches the face beyond them. Default: false.
+    /// the wall reaches the face beyond them. Only with `direction: in_plane`: not used with
+    /// `normal`, which the reply's `warning` then says, and refused with `custom`. Default: false.
     #[serde(default)]
     pub extend: Option<bool>,
     /// Start of the chain (each Web curve). Default: auto.

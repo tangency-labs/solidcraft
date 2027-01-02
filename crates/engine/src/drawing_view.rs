@@ -11,7 +11,7 @@
 //! when model parts are there too ([`measure`]).
 
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::{Arc, Weak};
@@ -19,7 +19,7 @@ use std::sync::{Arc, Weak};
 use cad_values::{Plane, Vec2};
 use solidcraft_doc::config::RowKey;
 use solidcraft_doc::drawing::cutting_line::SectionKind;
-use solidcraft_doc::drawing::view::{Cut, ResolvedView, SetBy, View, ViewKind};
+use solidcraft_doc::drawing::view::{Cut, ResolvedView, SetBy};
 use solidcraft_doc::drawing::{Drawing, Sheet};
 use solidcraft_doc::drawing_view::{Exploded, HiddenBody, Pose, Shows, StudyStep, ViewConfiguration};
 use solidcraft_doc::sheet::BendWords;
@@ -65,7 +65,7 @@ pub use threads::ThreadLine;
 mod flat;
 
 pub use flat::{Flat, bend_dashes_mm, bend_note_items, flat, flat_from, flat_group};
-pub(crate) use flat::{HOLE_RECORDS, hole_items, holes_fit, holes_left_out};
+pub(crate) use flat::{hole_items, holes_fit, holes_left_out, holes_near};
 
 /// The paper millimetres each way of a view's boundary when there's nothing to measure, round its
 /// centre, so it can still be picked, moved and deleted.
@@ -182,6 +182,9 @@ pub struct Shown {
     pub body: String,
     /// It is placed through a reference occurrence ([`solidcraft_doc::Document::reference_occurrences`]).
     pub reference: bool,
+    /// The view leaves its lines out, as the design hides its edge lines ([`DrawnView::edgeless`]):
+    /// it still hides what is behind it.
+    pub edgeless: bool,
 }
 
 /// How a view draws its two kinds of part.
@@ -395,9 +398,15 @@ impl ShownSet {
     /// What saved view `view` shows of the set: [`ShownSet::keep`] by its [`Filter`], which a view
     /// that leaves nothing out skips. Paths no occurrence makes any more, and bodies no part has any
     /// more, match no body. A view that shows only what the design shows leaves out what the
-    /// browser hides too ([`DrawnView`]).
+    /// browser hides too ([`DrawnView`]), and one that follows the design's edge lines marks the
+    /// bodies it draws none of ([`Shown::edgeless`]).
     pub fn of_view(&self, view: &DrawnView) -> Cow<'_, ShownSet> {
-        self.kept_by(&Filter::of_view(view))
+        let mut set = self.kept_by(&Filter::of_view(view));
+        let edgeless = |shown: &Shown| view.edgeless.contains(&shown.body);
+        if !view.edgeless.is_empty() && set.bodies.iter().any(edgeless) {
+            set.to_mut().bodies.iter_mut().for_each(|shown| shown.edgeless = edgeless(shown));
+        }
+        set
     }
 
     /// What saved view `view`'s own choices keep of the set (its source, hide and hide_bodies),
@@ -516,6 +525,9 @@ enum Why<'p> {
 pub struct DrawnView {
     pub view: ResolvedView,
     pub design: Option<Arc<DesignHidden>>,
+    /// The bodies whose edge lines the design hides, by their definitions' names, for a view that
+    /// follows them (#37057); none for any other view, so a change to them draws only those that do.
+    pub edgeless: BTreeSet<String>,
     /// A flat pattern view's bend notes, with the drawing's lettering ([`FlatNotes`]); none for any
     /// other view, or a flat whose bends have no notes.
     pub bend_notes: Option<Arc<FlatNotes>>,
@@ -552,7 +564,8 @@ impl DrawnView {
     /// that shows only what the design shows takes what `s`'s browser hides.
     pub fn new(s: &Session, view: ResolvedView) -> DrawnView {
         let design = (view.shows.value == Shows::Design).then(|| s.design_hidden());
-        DrawnView { view, design, bend_notes: None, perforations: Vec::new() }
+        let edgeless = if view.follow_edge_lines.value { s.doc.edgeless_bodies.clone() } else { BTreeSet::new() };
+        DrawnView { view, design, edgeless, bend_notes: None, perforations: Vec::new() }
     }
 
     /// [`DrawnView::new`] for a view of `d`: a flat pattern view takes the bend notes its body has in
@@ -570,7 +583,7 @@ impl DrawnView {
     /// `view` with its own choices alone, whatever the design hides: what a view is refused for
     /// leaving nothing to draw by (hiding everything in the browser gives its placeholder instead).
     pub fn own(view: ResolvedView) -> DrawnView {
-        DrawnView { view, design: None, bend_notes: None, perforations: Vec::new() }
+        DrawnView { view, design: None, edgeless: BTreeSet::new(), bend_notes: None, perforations: Vec::new() }
     }
 }
 
@@ -631,17 +644,36 @@ pub enum LeftOut {
     InDesign { set_by: SetBy },
 }
 
-/// [`left_out`] for a body a pick or a saved reference names in the design of `s`. An empty `path`
-/// there means the placement the design gives the body's component, its first one, so the view is
-/// asked about that occurrence: its `hide` and `source` name a component's body by its occurrences
-/// (#44553, #44554).
-pub fn left_out_named(s: &Session, view: &DrawnView, path: &[u64], body: &str) -> Option<LeftOut> {
-    if path.is_empty()
-        && let Some(placed) = s.model.state().body(body)
-    {
-        return left_out(view, &s.doc.first_path(s.doc.model_body_component(placed)), body);
+/// [`left_out`] for the bodies that picks and saved references name in a design. An empty path there
+/// means the placement the design gives the body's component, its first one, so the view is asked
+/// about that occurrence: its `hide` and `source` name a component's body by its occurrences
+/// (#44553, #44554). The placement is the one in the configuration the view draws, which can keep
+/// the body in another component; a body that configuration leaves out keeps its place in the design.
+/// That session is made once, when the first such body needs it.
+pub struct NamedBodies<'a> {
+    pub view: &'a DrawnView,
+    placed: &'a Session,
+    sessions: RefCell<ViewSessions<'a>>,
+}
+
+impl<'a> NamedBodies<'a> {
+    /// The bodies the design of `s` names, on saved view `view`.
+    pub fn new(s: &'a Session, view: &'a DrawnView) -> NamedBodies<'a> {
+        NamedBodies { view, placed: s, sessions: RefCell::new(ViewSessions::new(s)) }
     }
-    left_out(view, path, body)
+
+    /// Why the view doesn't draw body `body` named through occurrence path `path`, if it doesn't.
+    pub fn left_out(&self, path: &[u64], body: &str) -> Option<LeftOut> {
+        if !path.is_empty() || Filter::of_view(self.view).keeps_all() {
+            return left_out(self.view, path, body);
+        }
+        let mut sessions = self.sessions.borrow_mut();
+        let from = sessions.of(self.view).unwrap_or(self.placed);
+        let first = [from, self.placed]
+            .into_iter()
+            .find_map(|s| s.model.state().body(body).map(|placed| s.doc.first_path(s.doc.model_body_component(placed))));
+        left_out(self.view, first.as_deref().unwrap_or_default(), body)
+    }
 }
 
 /// Why saved view `view` doesn't draw body `body` (its definition's body name) placed by occurrence
@@ -860,6 +892,10 @@ pub fn copy_for(placed: &Session, choice: &Choice) -> std::result::Result<ViewCo
     // From where the design places its parts: an occurrence move not captured yet is left out.
     let mut copy = placed.scratch();
     copy.clear_pending_moves();
+    // (another model's weld beads are built apart from the design's, which stay)
+    if choice.evaluates() {
+        copy.on_own_beads(&mut None);
+    }
     // The configuration first: the position and the explode start from the geometry it builds.
     if choice.thread_symbols {
         copy.doc_mut().threads_as_symbols = true;
@@ -894,6 +930,10 @@ pub fn copy_for(placed: &Session, choice: &Choice) -> std::result::Result<ViewCo
     let joints = &copy.doc.assembly.joints;
     let want: Vec<(u64, Vec<f64>)> = want.into_iter().filter(|(joint, _)| joints.iter().any(|j| j.id == *joint)).collect();
     if !want.is_empty() {
+        // (a weld holds there what its beads touch there: H71)
+        if choice.evaluates() {
+            copy.tie_welds_to_step();
+        }
         drive_with_contact(&mut copy, &want, &given).map_err(|_| Unmeasured::NotPosed)?;
     }
     if let Exploded::View(id) = choice.exploded {
@@ -1044,7 +1084,7 @@ pub fn shown(s: &Session) -> std::result::Result<ShownSet, Unmeasured> {
         .map(|(index, b)| {
             let (path, body) = placed.remove(&b.name).unwrap_or_else(|| (Vec::new(), b.definition_name().to_string()));
             let reference = path.iter().any(|occurrence| references.contains(occurrence));
-            Shown { index, path, body, reference }
+            Shown { index, path, body, reference, edgeless: false }
         })
         .collect();
     if bodies.is_empty() {
@@ -1082,7 +1122,7 @@ pub fn unsupported_centre_view(d: &Drawing, id: u64) -> Option<&'static str> {
     let view = d.resolve_view(id).ok()?;
     if d.own_source() != Some(view.source) {
         Some("a view of another design")
-    } else if d.view(id).and_then(no_model_edges).is_some() {
+    } else if no_model_edges(d, id).is_some() {
         Some("a flat pattern view")
     } else if view.exploded.value != Exploded::Assembled {
         Some("an exploded view")
@@ -1215,17 +1255,19 @@ pub fn not_drawable_flat(view: &ResolvedView) -> Option<&'static str> {
         Some("a flat pattern view draws its body's flat, which shows no threads")
     } else if view.shows.value == Shows::Design {
         Some("a flat pattern view draws its body's flat whatever the browser shows: it can't show only what the design shows")
+    } else if view.follow_edge_lines.value {
+        Some("a flat pattern view draws its body's flat whatever the design hides: it can't follow its hidden edge lines")
     } else {
         None
     }
 }
 
-/// Why nothing on saved view `view` can point at the model, if nothing can (#13030): a flat pattern
-/// view draws its body's flat, whose edges aren't the model's, so no dimension, balloon or note
-/// leader has a place on it. A note on it that points at nothing is drawn.
-pub fn no_model_edges(view: &View) -> Option<&'static str> {
+/// Why nothing on saved view `id` of `d` can point at the model, if nothing can (#13030): a flat pattern
+/// view, or a detail of one, draws its body's flat, whose edges aren't the model's, so no dimension,
+/// balloon or note leader has a place on it. A note on it that points at nothing is drawn.
+pub fn no_model_edges(d: &Drawing, id: u64) -> Option<&'static str> {
     let why = "a flat pattern view draws its body's flat, not the model's edges: nothing on it points at the model";
-    matches!(view.kind, ViewKind::Flat { .. }).then_some(why)
+    d.flat_body_of(id).map(|_| why)
 }
 
 /// What saved view `view` shows of `shown`, with its extents on its plane, or why there's nothing to
@@ -1717,7 +1759,7 @@ pub(crate) fn view_on_sheet(s: &Session, d: &Drawing, id: u64, points_at_model: 
     let copy = (!s.pending_moves.is_empty()).then(|| designed(s));
     let s = copy.as_ref().unwrap_or(s);
     let view = d.resolve_view(id).map_err(|_| NOT_DRAWN)?;
-    if points_at_model && d.view(id).and_then(no_model_edges).is_some() {
+    if points_at_model && no_model_edges(d, id).is_some() {
         return Err(NO_PLACE);
     }
     if not_drawable_apart(&view).is_some() || not_cut_yet(&view).is_some() {
@@ -1780,7 +1822,7 @@ pub fn flat_on_sheet(drawing: &Drawing, id: u64, flat: &Result<Flat>, cmd: &str)
 /// A flat pattern view's extents and what it shows, from its [`flat`]: [`placed`]'s input.
 pub fn flat_measured(flat: &Result<Flat>) -> std::result::Result<(Extents, Aabb2), Unmeasured> {
     let flat = flat.as_ref().map_err(|_| Unmeasured::NoFlat)?;
-    Ok((Extents { model: flat.model, error_mm: 0.0, bodies: 1, about: None }, flat.model))
+    Ok((flat.extents(), flat.model))
 }
 
 /// A view drawing as `view` does on its sheet, from what [`measure`] and [`shows`] said of it, with the
@@ -2121,6 +2163,49 @@ mod tests {
         assert!((kept.volume().unwrap() - 12_000.0).abs() < 1e-6, "{:?}", kept.volume());
         let bounds = kept.body.exact_bounds().unwrap();
         assert!((bounds.max.x - 40.0).abs() < 1e-9 && (bounds.max.z - 20.0).abs() < 1e-9, "{bounds:?}");
+    }
+
+    /// H71: a spot picked on Top holds Under, the sheet below it, but not in the configuration that has Under 5 mm
+    /// lower. A view with Top slid 5 mm along x draws Under slid along with it in the design, and where it is in the other
+    /// configuration. The design keeps its own ties.
+    #[test]
+    fn a_view_of_another_configuration_holds_parts_by_its_own_welds_h71() {
+        use serde_json::json;
+        let mut s = Session::default();
+        s.execute("parameters.add", &json!({"name":"gap","expression":"0 mm"})).unwrap();
+        for (name, height, z) in [("Under", 1.5, "-1.5 mm - gap"), ("Top", 1.0, "0 mm")] {
+            s.execute("component.activate", &json!({"component":"root"})).unwrap();
+            s.execute("component.create", &json!({"name":name,"grounded":false})).unwrap();
+            s.execute("solid.box", &json!({"length":60,"width":40,"height":height,"corner":[-30, -20, z],"body_name":name})).unwrap();
+        }
+        s.execute("component.activate", &json!({"component":"root"})).unwrap();
+        s.execute("config.configure", &json!({"params":["gap"]})).unwrap();
+        for (row, gap) in [("Far", "5 mm"), ("Near", "0 mm")] {
+            s.execute("config.row", &json!({"name":row,"values":{"param:gap":gap}})).unwrap();
+        }
+        s.execute("config.activate", &json!({"row":"Near"})).unwrap();
+        let (_, face) = s.world_state().unwrap().body("Top").unwrap().body.nearest_face([0.0, 0.0, 1.0].into()).unwrap();
+        let picks = json!({"point":[{"body":"Top","index":face,"face":[0.0,0.0,1.0]}]});
+        s.execute("weld.create", &json!({"weld_type":"spot","size":{"d":5},"picks":picks})).unwrap();
+        let _ = s.with_weld_beads(s.world_state().unwrap());
+        let at = json!({"point":[0,0,0],"z":[1,0,0]});
+        s.execute("joint.as_built", &json!({"type":"slider","name":"Slide","a":0,"b":"Top","at":at})).unwrap();
+
+        let (joint, far) = (s.doc.assembly.joints[0].id, s.doc.configs.rows.iter().find(|row| row.name == "Far").unwrap().id);
+        let ties = s.doc.weld_touches.lock().unwrap().clone();
+        let corner = |configuration: Option<u64>, slid: Option<f64>, name: &str| {
+            let pose = slid.map(|by| (joint, vec![by.to_bits()])).into_iter().collect();
+            let copy = copy_for(&s, &Choice { configuration, pose, ..Choice::default() }).unwrap_or_else(|_| panic!("{configuration:?} {slid:?}"));
+            copy.session.world_state().unwrap().body(name).unwrap().body.exact_bounds().unwrap().min
+        };
+        for (configuration, along, z) in [(None, true, -1.5), (Some(far), false, -6.5)] {
+            let slid = |name: &str| corner(configuration, Some(5.0), name).x - corner(configuration, None, name).x;
+            let (top, under) = (slid("Top"), slid("Under"));
+            assert!((top.abs() - 5.0).abs() < 1e-6, "{configuration:?}: Top slid {top}");
+            assert!((under - if along { top } else { 0.0 }).abs() < 1e-6, "{configuration:?}: Under slid {under}");
+            assert!((corner(configuration, Some(5.0), "Under").z - z).abs() < 1e-6, "{configuration:?}");
+        }
+        assert_eq!(*s.doc.weld_touches.lock().unwrap(), ties, "the design's own ties stay");
     }
 
     #[test]

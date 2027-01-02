@@ -280,6 +280,28 @@ fn section_dialog_keeps_the_other_planes_of_a_saved_section() {
     }
 }
 
+/// While one plane of a saved section of two is edited, the view shows the cut as Save leaves it.
+#[test]
+fn the_dialog_previews_one_plane_of_a_saved_section_of_two() {
+    for shown in [true, false] {
+        let (mut h, _) = saved_pair();
+        let saved = h.app.session.doc.saved_sections[0].planes[0].clone();
+        if !shown {
+            h.app.run("inspect.section", json!({"clear":true})).unwrap();
+        }
+        crate::dialogs::edit_saved_section(&mut h.app, "Pair");
+        h.frames(2);
+        if let Some(crate::dialogs::Kind::Section { flip, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *flip = !*flip;
+        }
+        let planes = crate::viewport::section_preview(&h.app, h.app.dialog.as_ref().unwrap());
+        assert!(
+            planes.iter().any(|c| (c.origin - saved.origin).len() < 1e-9 && (c.normal + saved.normal).len() < 1e-9),
+            "shown {shown}: the plane turned round: {planes:?}"
+        );
+    }
+}
+
 /// The Section card saves its edit to the saved section on show, which stays on the plane it follows.
 #[test]
 fn section_details_keep_a_saved_section_on_the_plane_it_follows() {
@@ -1225,6 +1247,35 @@ fn status_toast_keeps_the_messages_handle_and_opens_the_message_history() {
             }
         }
     }
+}
+
+/// The running tool's own hint lies over the view it takes points in: a click on it places the
+/// Line's point there instead of opening Messages. Its × still closes it, and once no tool is
+/// running a click on it opens Messages as on any other status.
+#[test]
+fn a_click_on_the_running_tools_hint_goes_to_the_tool() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.settle(); // the turn to the sketch plane
+    h.app.start("sketch.line");
+    h.frames(2);
+    let points = |h: &Harness| h.app.tool.as_ref().map(|tool| tool.pts.len());
+    h.step(&json!({"click": {"handle": "toast:status:close"}})).unwrap();
+    h.frames(2);
+    assert!(h.app.status.is_none(), "the × closes the hint");
+    assert_eq!(points(&h), Some(0), "the × is not the tool's");
+    h.app.set_tool_hint(crate::tools::hint("sketch.line"));
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "status:chip"}})).unwrap();
+    h.frames(2);
+    assert_eq!(points(&h), Some(1), "the click placed the line's first point");
+    assert!(!h.app.messages.open, "the click is not the hint's");
+    h.app.tool = None;
+    h.app.set_tool_hint(crate::tools::hint("sketch.line"));
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "status:chip"}})).unwrap();
+    h.frames(2);
+    assert!(h.app.messages.open, "with no tool running the hint opens Messages");
 }
 
 /// An export refused for a design of a few hundred mesh bodies shows its refusal in the toast

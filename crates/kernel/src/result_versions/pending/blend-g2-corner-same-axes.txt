@@ -1,1 +1,0 @@
-blend: a G2 corner where rounds meet is fitted on axes that rounding no longer chooses, so some of its sizes change by about a millionth of a mm (#44258)

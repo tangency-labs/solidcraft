@@ -45,21 +45,11 @@ pub(crate) fn pieces<'a>(loops: impl IntoIterator<Item = &'a NumberedLoop>) -> V
         .collect()
 }
 
-/// The pieces of `joined` (`drawn` with collinear lines joined): outer loop, then holes, each
-/// joined line named by the first line drawn under it.
+/// The pieces of `joined` (`drawn` with its ends put together and collinear lines joined): outer
+/// loop, then holes, each named by the segment as drawn that it stands for, a joined line by the
+/// first line drawn under it.
 pub(crate) fn region_pieces(joined: &NumberedRegion, drawn: &NumberedRegion) -> Vec<Piece> {
-    let firsts: Vec<Seg2> = drawn.loops().flat_map(|l| l.lp.segs.iter().copied()).collect();
-    pieces(joined.loops())
-        .into_iter()
-        .map(|mut x| {
-            if x.numbers.len() > 1
-                && let Some(first) = firsts.iter().find(|d| d.start() == x.seg.start())
-            {
-                x.drawn = *first;
-            }
-            x
-        })
-        .collect()
+    pieces(joined.loops()).into_iter().zip(drawn.firsts(joined)).map(|(x, first)| Piece { drawn: first.unwrap_or(x.seg), ..x }).collect()
 }
 
 fn not_supported(what: &str) -> KernelError {
@@ -91,13 +81,13 @@ pub(crate) use imp::{
 
 pub(crate) use imp::extrude_box;
 
+#[cfg(test)]
+pub(crate) use imp::{at_path_start, loft_joined_turns_back, loft_piece_by_piece};
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
     cylinder_circle, extrusion_curves, loft_curves_of, name_extrusion, name_loft, name_loft_to_point, name_revolution, revolution_curves,
     section_curves,
 };
-#[cfg(test)]
-pub(crate) use imp::{loft_joined_turns_back, loft_piece_by_piece};
 pub(crate) use imp::{name_cylinder, name_revolved_primitive};
 
 /// `parts` joined in order in a balanced tree: each part with its neighbour, then each pair with
@@ -377,16 +367,24 @@ mod imp {
     /// checks each step, left with the body for the feature's end when it checks each feature,
     /// and not checked otherwise (`crate::validation`).
     fn body_of(brep: Brep, what: &str) -> Result<Body> {
+        body_of_ordered(brep, what).map(|(body, _)| body)
+    }
+
+    /// [`body_of`], with where each of the SMLib result's faces and edges is in the body's order.
+    fn body_of_ordered(brep: Brep, what: &str) -> Result<(Body, Option<solidcraft_smlib::history::Order>)> {
         use crate::validation::Step;
         let step = crate::validation::step();
-        let body = crate::native::body_from_smlib(&brep)?;
+        let (body, order) = {
+            let _span = solidcraft_profile::span("kernel", "body_from_smlib");
+            crate::native::body_from_smlib_ordered(&brep)?
+        };
         drop(brep);
         if step == Step::Check
             && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), body.record())?
         {
             return Err(failed(what, format!("SMLib's check refuses the result: {detail}")));
         }
-        Ok(if step == Step::Defer { body.left_unchecked(&format!("SMLib {what}"), &[]) } else { body })
+        Ok((if step == Step::Defer { body.left_unchecked(&format!("SMLib {what}"), &[]) } else { body }, order))
     }
 
     /// [`body_of`] for a result valid by construction (a straight prism over a region proven
@@ -416,6 +414,24 @@ mod imp {
     pub(crate) fn body_from_record(record: &solidcore_record::brep::Brep, what: &str) -> Result<Body> {
         let brep = Brep::from_record(record, true).map_err(|e| failed(what, e))?;
         body_of(brep, what)
+    }
+
+    /// [`body_from_record`], with the record face each face of the body was built from. SMLib's
+    /// face `i` is record face `i`, and the order says where in the body each of its faces is;
+    /// `None` where the import kept another number of faces.
+    fn body_from_record_ordered(record: &solidcore_record::brep::Brep, what: &str) -> Result<(Body, Option<Vec<usize>>)> {
+        let brep = Brep::from_record(record, true).map_err(|e| failed(what, e))?;
+        let [kept, ..] = brep.counts().map_err(|e| failed(what, e))?;
+        let (body, order) = body_of_ordered(brep, what)?;
+        let from = order.filter(|_| kept == record.faces.len()).and_then(|o| {
+            let mut from = vec![None; body.face_count()];
+            for face in 0..kept {
+                let at = if o.faces.is_empty() { face } else { *o.faces.get(face)? };
+                *from.get_mut(at)? = Some(face);
+            }
+            from.into_iter().collect()
+        });
+        Ok((body, from))
     }
 
     /// The sketch segments `segs` on `plane` projected along `direction` onto the face of
@@ -2766,7 +2782,7 @@ mod imp {
     }
 
     /// The profile's `plane` where the sweep along `path` starts. A profile drawn part way along
-    /// the path (its plane missing the path's start but crossing the path) is carried back from
+    /// the path (even when the path's start also lies in the profile's plane) is carried back from
     /// the crossing nearest it to the start, the way the sweep would carry it forward (moved
     /// only, when `translate`), so the swept body follows the whole path and passes through the
     /// profile where it lies. SMLib sweeps from the path's start only. A profile whose plane misses
@@ -2820,12 +2836,72 @@ mod imp {
         let start = path.first().map(crate::PathSeg::start)?;
         let lens: Vec<f64> = path.iter().map(seg_len).collect();
         let total: f64 = lens.iter().sum();
-        if !(total > 0.0 && total.is_finite()) || plane.height(start).abs() <= (total * 1e-9).max(1e-9) {
+        if !(total > 0.0 && total.is_finite()) {
             return None;
+        }
+        let tol = (total * 1e-9).max(1e-9);
+        let start_on_plane = plane.height(start).abs() <= tol;
+        if start_on_plane {
+            let start_tangent = path.iter().find_map(|s| s.tangents().map(|(t0, _)| t0));
+            if start_tangent.is_some_and(|t0| cad_geom::plane_geom::direction_in_plane(plane, t0, 1e-6)) {
+                return None;
+            }
+            let profile_segs: Vec<Seg2> = segs.copied().collect();
+            if profile_segs.is_empty() {
+                return None;
+            }
+            let centre = middle_of(plane, profile_segs.iter());
+            let start_dist = cad_geom::profile::distance_to_segments(&profile_segs, plane.to_local(start));
+            // Round a closed path only a crossing within the profile, or within a hole of it, says where
+            // it belongs: one clear of them all stays at the path's start (#38472).
+            let closed = is_closed(path);
+            let within = |q: Vec3| {
+                let mut rings = profile_segs.chunk_by(|a, b| a.end().dist(b.start()) <= 1e-5);
+                rings.any(|ring| cad_geom::profile::distance_to_segments(ring, plane.to_local(q)) <= tol)
+            };
+            if closed && within(start) {
+                return None;
+            }
+            let (at, along, at_pdist) = crossings(plane, path, &lens)
+                .into_iter()
+                .filter(|(q, _)| !closed || within(*q))
+                .map(|(q, along)| (q, along, cad_geom::profile::distance_to_segments(&profile_segs, plane.to_local(q))))
+                .min_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.dist(centre).total_cmp(&b.0.dist(centre))))?;
+            if along == 0.0 || (!closed && at_pdist + tol >= start_dist) {
+                return None;
+            }
+            // Which side of a closed path's corner it belongs to is [`profile_at_path_start`]'s to say,
+            // and a side along the profile's plane crosses nothing.
+            if on_a_closed_paths_corner(path, &lens, along) || on_a_closed_paths_side_in(plane, path, &lens, along) {
+                return None;
+            }
+            return Some((at, along));
         }
         let centre = middle_of(plane, segs);
         let nearest = crossings(plane, path, &lens).into_iter().min_by(|a, b| a.0.dist(centre).total_cmp(&b.0.dist(centre)));
         nearest.or_else(|| nearest_on_path(path, &lens, centre))
+    }
+
+    fn is_closed(path: &[crate::PathSeg]) -> bool {
+        path.first().zip(path.last()).is_some_and(|(first, last)| last.end().dist(first.start()) <= 1e-6)
+    }
+
+    /// Whether `path` (its segments `lens` long) is closed and runs along `plane` at the length `along`
+    /// of it: it does not cross the plane there, so no section can be carried back from there.
+    fn on_a_closed_paths_side_in(plane: &Plane, path: &[crate::PathSeg], lens: &[f64], along: f64) -> bool {
+        let mut before = 0.0;
+        is_closed(path)
+            && path.iter().zip(lens).any(|(s, len)| {
+                let into = along - before;
+                before += len;
+                (0.0..=*len).contains(&into) && seg_at(s, into / len).is_some_and(|(_, t)| cad_geom::plane_geom::direction_in_plane(plane, t, 1e-6))
+            })
+    }
+
+    /// Whether `path` (its segments `lens` long) is closed and has a sharp corner `along` its length.
+    fn on_a_closed_paths_corner(path: &[crate::PathSeg], lens: &[f64], along: f64) -> bool {
+        let at = |run: &std::ops::Range<usize>| (lens.iter().take(run.start).sum::<f64>() - along).abs() <= 1e-6;
+        is_closed(path) && smooth_runs(path).is_ok_and(|(runs, _)| runs.iter().skip(1).any(at))
     }
 
     /// The segments of a profile's `pieces`.
@@ -2840,11 +2916,19 @@ mod imp {
     }
 
     /// Where `path` (its segments `lens` long) crosses or touches `plane`: each crossing as (its
-    /// point, the length along the path to it).
+    /// point, the length along the path to it). Endpoints within tolerance are recorded explicitly
+    /// because floating-point rounding can leave an endpoint slightly on one side of the plane
+    /// without a sign change.
     fn crossings(plane: &Plane, path: &[crate::PathSeg], lens: &[f64]) -> Vec<(Vec3, f64)> {
+        let total: f64 = lens.iter().sum();
+        let tol = if total > 0.0 && total.is_finite() { (total * 1e-9).max(1e-9) } else { 1e-9 };
         let mut crossings: Vec<(Vec3, f64)> = Vec::new();
         let mut before = 0.0;
         for (s, len) in path.iter().zip(lens) {
+            let seg_start = s.start();
+            if plane.height(seg_start).abs() <= tol {
+                crossings.push((seg_start, before));
+            }
             let height = |f: f64| seg_at(s, f).map(|(q, _)| plane.height(q));
             for i in 0..CROSSING_SAMPLES {
                 let (mut lo, mut hi) = (i as f64 / CROSSING_SAMPLES as f64, (i + 1) as f64 / CROSSING_SAMPLES as f64);
@@ -2865,6 +2949,10 @@ mod imp {
                 if let Some((q, _)) = seg_at(s, f) {
                     crossings.push((q, before + f * len));
                 }
+            }
+            let seg_end = s.end();
+            if plane.height(seg_end).abs() <= tol {
+                crossings.push((seg_end, before + len));
             }
             before += len;
         }
@@ -4096,7 +4184,7 @@ mod imp {
                     let cross = solidcore_ops::sweep::is_walls_cross(&e);
                     let said = match e {
                         solidcore_ops::Error::Argument => KernelError::Invalid("loft: a section or an end refused".into()),
-                        e => crate::loft_shape::leave_refused(&e, first != 0).unwrap_or_else(|| KernelError::Failed(format!("loft: {e}"))),
+                        e => crate::loft_shape::ends_refused(e, ends, first != 0),
                     };
                     LoftFailed::of(cross, said)
                 })?;
@@ -4162,6 +4250,38 @@ mod imp {
         with_history(body, &roles, &columns)
     }
 
+    /// [`loft_roles`] of a loft whose skin says which columns of its rows each face runs along
+    /// (`faces`, in the body's order; none for a cap). A wall comes from its columns' segments in
+    /// every section (`numbers`, by column), also a part of one that reaches no section. The caps
+    /// are told as [`loft_roles`] tells them.
+    fn loft_roles_by_column(
+        body: Body,
+        sections: &[(Plane, Vec<Piece>)],
+        first: usize,
+        faces: &[&Vec<usize>],
+        numbers: &[Vec<usize>],
+    ) -> Result<Body> {
+        let (Some((start, lead)), Some(last)) = (sections.get(first), sections.get(if first == 0 { sections.len().saturating_sub(1) } else { 0 }))
+        else {
+            return Err(KernelError::Invalid("loft sections".into()));
+        };
+        let roles = roles(&body, start, Some(&last.0), &seeds(start, lead, |q| q), &[], false)?;
+        if roles.len() != faces.len() {
+            return Err(KernelError::Failed(format!("loft history: {} faces, {} of the skin", roles.len(), faces.len())));
+        }
+        let named = roles
+            .iter()
+            .zip(faces)
+            .map(|(role, columns)| match role {
+                _ if !columns.is_empty() => record::profile(columns.iter().filter_map(|k| numbers.get(*k)).flatten()),
+                Role::Start => record::cap(false),
+                Role::End => record::cap(true),
+                Role::Wall(_) | Role::Unknown => record::generated(Vec::new()),
+            })
+            .collect();
+        Ok(record::attach(body, &[], Some(named), &[]))
+    }
+
     /// The curves of a loft through `sections` (as [`loft`] takes them) guided by one or two
     /// `rails` (polylines from the first section to the last, through every section's curve), each
     /// section's and each station's in loft order, for [`loft_curves`] to skin. Stations follow the
@@ -4176,13 +4296,12 @@ mod imp {
         fit: crate::RailFit,
         runs: bool,
         homogeneous_spacing: bool,
-    ) -> Result<Vec<Vec<Curve>>> {
+    ) -> Result<crate::loft_rails::RailedRows> {
         if rails.is_empty() || rails.len() > 2 {
             return Err(KernelError::Invalid("a loft takes one or two guide rails".into()));
         }
         let secs = rail_sections(sections, runs)?;
-        let all = crate::loft_rails::railed(&secs, true, reversed, rails, fit, homogeneous_spacing)?;
-        Ok(all.iter().map(|section| section.iter().map(rows_curve).collect()).collect())
+        crate::loft_rails::railed_with_contacts(&secs, true, reversed, rails, fit, homogeneous_spacing)
     }
 
     /// A railed loft's row curve (homogeneous control points `[x w, y w, z w, w]`) as SMLib takes
@@ -4199,13 +4318,46 @@ mod imp {
     pub(crate) fn loft_curves(
         sections: &[(Plane, Vec<Piece>)],
         first: usize,
-        all: &[Vec<Curve>],
+        all: &crate::loft_rails::RailedRows,
         connected: bool,
         ends: [solidcore_ops::sweep::LoftEnd; 2],
         homogeneous_spacing: bool,
     ) -> Result<Body> {
+        all.refuse_crossed(loft_through_rows(sections, first, all, connected, ends, homogeneous_spacing), false)
+    }
+
+    /// [`loft_curves`], not asked whether its walls run through each other.
+    fn loft_through_rows(
+        sections: &[(Plane, Vec<Piece>)],
+        first: usize,
+        all: &crate::loft_rails::RailedRows,
+        connected: bool,
+        ends: [solidcore_ops::sweep::LoftEnd; 2],
+        homogeneous_spacing: bool,
+    ) -> Result<Body> {
+        if !all.contacts.is_empty() {
+            let rows: Vec<Vec<_>> = all.curves.iter().map(|row| row.iter().map(crate::loft_rails::loft_curve).collect()).collect();
+            let how = RailLoft { cap: true, ends, homogeneous_spacing, ..RailLoft::relative(1e-4) };
+            let (skin, columns) =
+                crate::watch::under_stop(|| solidcore_ops::sweep::railed::skin_rail_stations(&rows, &all.contacts, &how, PLAIN_ENDS.0))
+                    .map_err(|e| crate::body::ops_failure("loft", e))?;
+            let (record, _) = skin.to_record().map_err(|e| crate::body::ops_failure("loft", e))?;
+            let (body, from) = body_from_record_ordered(&record, "loft")?;
+            // Each face's columns, in the body's order.
+            let faces: Option<Vec<&Vec<usize>>> =
+                columns.as_ref().zip(from).and_then(|(columns, from)| from.into_iter().map(|face| columns.get(face)).collect());
+            return match faces {
+                Some(faces) => loft_roles_by_column(body, sections, first, &faces, &all.numbers),
+                // A skin the kernel did not trace: only the walls on the first section are told.
+                None => {
+                    log::warn!(target: "smlib", "loft history: the skin does not say its walls' columns, so those past a contact have no name");
+                    loft_roles(body, sections, first)
+                }
+            };
+        }
+        let curves: Vec<Vec<_>> = all.curves.iter().map(|row| row.iter().map(rows_curve).collect()).collect();
         let options = solidcore_ops::sweep::LoftOptions { homogeneous_spacing, ..Default::default() };
-        loft_through(sections, first, all, 3, (PLAIN_ENDS.0, ends), connected, options)
+        loft_through(sections, first, &curves, 3, (PLAIN_ENDS.0, ends), connected, options)
     }
 
     /// The loft through `sections` (as [`loft`] takes them) guided by 3…16 `rails`: solidcore's

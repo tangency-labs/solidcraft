@@ -54,6 +54,12 @@ impl BodySlots {
         }
         PaletteIndex(self.faces.saturating_add(face as u32))
     }
+
+    /// Whether the faces have slots of their own, and not the body's (the arena is full): only
+    /// then can a slot hold what is one face's alone.
+    pub fn own_faces(&self) -> bool {
+        self.faces != u32::MAX
+    }
 }
 
 #[derive(Default)]
@@ -301,12 +307,12 @@ impl PaletteArena {
         }
     }
 
-    /// Set a slot's PBR finish (`Material::default()`: none). The list grows only for a real
-    /// finish, so a design without one keeps it empty.
+    /// Set a slot's PBR finish and cone (`Material::default()`: none). The list grows only for a
+    /// real one, so a design without any keeps it empty.
     pub fn set_material(&mut self, slot: PaletteIndex, m: Material) {
         let at = slot.0 as usize;
         if at >= self.materials.len() {
-            if !m.pbr || at >= self.entries.len() {
+            if (!m.pbr && m.cone.is_none()) || at >= self.entries.len() {
                 return;
             }
             self.materials.resize(at + 1, Material::default());
@@ -449,6 +455,7 @@ mod tests {
         let slots = arena.body("Big", 10);
         assert_eq!(slots.faces, u32::MAX);
         assert_eq!(slots.face(3), slots.body);
+        assert!(!slots.own_faces() && PaletteArena::default().body("Small", 10).own_faces());
         // Every push after the cap is index 0, never an out-of-range write.
         assert_eq!(arena.push(), PaletteIndex(0));
     }

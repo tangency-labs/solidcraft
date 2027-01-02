@@ -21,7 +21,7 @@ use std::collections::HashMap;
 
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::Value;
-use solidcraft_doc::sketch::{ConstraintKind, CurveKind, Sketch};
+use solidcraft_doc::sketch::{ConstraintKind, CurveKind, Sketch, SolveReport};
 use solidcraft_doc::{
     AxisRef, Dir, Direction, Document, Expr, Extent, ExtrudeConvention, FeatureKind, Operation, PlaneRef, Position, ProfileSel, RevolveConvention,
     SketchId,
@@ -44,6 +44,8 @@ pub struct NativeDesign {
     pub doc: Document,
     /// What came over only in part (constraints that were left out, for one).
     pub warnings: Vec<String>,
+    /// The sketches (feature ids in `doc`) that FreeCAD does not show.
+    pub hidden_sketches: Vec<u64>,
 }
 
 pub(super) use solidcraft_cadmpeg::DesignHistory as Arenas;
@@ -322,6 +324,9 @@ pub(super) fn rebuild(arenas: &Arenas, file: &str) -> Result<NativeDesign, Strin
         };
         if let Some(fid) = made {
             b.made.insert(id.to_string(), fid);
+            if arenas.hidden_sketches.contains(id) {
+                b.hidden_sketches.push(fid);
+            }
         }
         if let (Some(fid), true) = (made, suppressed)
             && let Some(f) = b.doc.feature_mut(fid)
@@ -335,13 +340,14 @@ pub(super) fn rebuild(arenas: &Arenas, file: &str) -> Result<NativeDesign, Strin
     if b.bodies.is_empty() {
         return Err("no solid is built by its history".into());
     }
-    Ok(NativeDesign { doc: b.doc, warnings: b.warnings })
+    Ok(NativeDesign { doc: b.doc, warnings: b.warnings, hidden_sketches: b.hidden_sketches })
 }
 
 /// The design's sketches alone, for a file whose history is not rebuilt: each comes in as
 /// [`rebuild`] makes it (on its placed plane, with the constraints that keep its geometry), so
 /// the file's solids can come in with its sketches beside them. A sketch that cannot be made is
-/// left out with a warning saying why. An error when no sketch can be made.
+/// left out with a warning saying why, and one that FreeCAD does not show is named in
+/// [`NativeDesign::hidden_sketches`]. An error when no sketch can be made.
 pub(super) fn sketches(arenas: &Arenas) -> Result<NativeDesign, String> {
     if arenas.features.len() > MAX_FEATURES {
         return Err(format!("{} features (at most {MAX_FEATURES} are read)", arenas.features.len()));
@@ -354,19 +360,26 @@ pub(super) fn sketches(arenas: &Arenas) -> Result<NativeDesign, String> {
         let name = s(feature, "name").map_or_else(|| short(id).to_string(), str::to_string);
         b.frame = arenas.bodies.get(id).and_then(|(_, key)| arenas.placements.get(key)).copied().unwrap_or(IDENTITY);
         match b.sketch(arenas, v.as_str().unwrap_or_default(), &name) {
-            Ok(_) => made += 1,
+            Ok(fid) => {
+                made += 1;
+                if arenas.hidden_sketches.contains(id) {
+                    b.hidden_sketches.push(fid);
+                }
+            }
             Err(e) => b.warnings.push(format!("{e}; the sketch was left out")),
         }
     }
     if made == 0 {
         return Err("no sketch could be read".into());
     }
-    Ok(NativeDesign { doc: b.doc, warnings: b.warnings })
+    Ok(NativeDesign { doc: b.doc, warnings: b.warnings, hidden_sketches: b.hidden_sketches })
 }
 
 struct Builder {
     doc: Document,
     warnings: Vec<String>,
+    /// Our sketch features that FreeCAD does not show.
+    hidden_sketches: Vec<u64>,
     /// cadmpeg sketch id → (our sketch feature, its plane).
     sketches: HashMap<String, (u64, Plane)>,
     /// FreeCAD body name → whether a feature has made it yet.
@@ -395,6 +408,7 @@ impl Builder {
         Builder {
             doc: Document::new("FreeCAD"),
             warnings: Vec::new(),
+            hidden_sketches: Vec::new(),
             sketches: HashMap::new(),
             bodies: HashMap::new(),
             frame: IDENTITY,
@@ -1337,7 +1351,7 @@ fn build_sketch(arenas: &Arenas, values: &HashMap<String, f64>, sid: &str, doc: 
     // Two points made one are kept already; an equality of several members is one constraint a
     // pair.
     let solved = sk.clone();
-    let mut dof = solidcraft_doc::sketch::solve(&mut sk.clone()).dof;
+    let mut held = solidcraft_doc::sketch::solve(&mut sk.clone());
     let ctx = Ctx { pt: &pt, alias: &alias, curve_of: &curve_of, sk: &solved };
     let mut relations: Vec<(&str, Value)> = Vec::new();
     for c in &constraints {
@@ -1376,8 +1390,8 @@ fn build_sketch(arenas: &Arenas, values: &HashMap<String, f64>, sid: &str, doc: 
             }
         };
         for candidate in ctx.candidates(kind, v, value("value")) {
-            if let Some(d) = try_add(&mut sk, doc, candidate, dof, &solved)? {
-                dof = d;
+            if let Some(rep) = try_add(&mut sk, doc, candidate, &held, &solved)? {
+                held = rep;
                 kept += 1;
                 break;
             }
@@ -1386,9 +1400,15 @@ fn build_sketch(arenas: &Arenas, values: &HashMap<String, f64>, sid: &str, doc: 
     Ok((sk, kept, total))
 }
 
-/// Add `k` when the sketch still solves, loses a degree of freedom, and keeps every point where
-/// FreeCAD put it.
-fn try_add(sk: &mut Sketch, doc: &mut Document, k: ConstraintKind, dof: usize, geometry: &Sketch) -> Result<Option<usize>, String> {
+/// Add `k` when the sketch still solves, loses a degree of freedom (or gets one held firmly that
+/// `held`, the solve before, holds only by a touch), and keeps every point where FreeCAD put it.
+pub(super) fn try_add(
+    sk: &mut Sketch,
+    doc: &mut Document,
+    k: ConstraintKind,
+    held: &SolveReport,
+    geometry: &Sketch,
+) -> Result<Option<SolveReport>, String> {
     let param = match k.value() {
         Some(v) => {
             let (e, unit) = if k.is_angle() { (format!("{} deg", round(v.to_degrees())), "deg") } else { (format!("{} mm", round(v)), "mm") };
@@ -1408,9 +1428,9 @@ fn try_add(sk: &mut Sketch, doc: &mut Document, k: ConstraintKind, dof: usize, g
     }
     let rep = solidcraft_doc::sketch::solve(&mut trial);
     let moved = trial.points.iter().zip(&geometry.points).any(|(a, b)| a.pos.dist(b.pos) > KEPT);
-    if rep.ok() && rep.dof < dof && !moved {
+    if rep.ok() && (rep.dof < held.dof || rep.unheld() < held.unheld()) && !moved {
         *sk = trial;
-        return Ok(Some(rep.dof));
+        return Ok(Some(rep));
     }
     undo(doc, &param);
     Ok(None)

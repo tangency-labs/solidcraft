@@ -27,7 +27,7 @@ use solidcraft_doc::{DesignLink, Document, FeatureKind, LinkedBodyProperties, Me
 use super::CommandSpec;
 use super::design_link::{
     CycleWalkCache, LinkState, absolute, check_component_cycles, check_component_cycles_cached, component_cycle_error, inside_design_folder,
-    link_presence, link_stat, link_target, read_linked_file, real_file, resolve, same_file, same_link_target, stored,
+    link_presence, link_stat, link_target, may_be_asked, read_linked_file, real_file, resolve, same_file, same_link_target, stored,
 };
 use crate::params::{bad, move3, str_};
 use crate::schema::component_link::{
@@ -48,10 +48,15 @@ mod link_reads_cache;
 pub(super) use extract::extract as extract_component;
 pub(super) use extract::extract_for_split;
 pub(super) use extract::file_in_use;
+pub(super) use extract::opened_for_welds;
 pub(super) use extract::references;
 pub(super) use extract::same_shape;
 pub(super) use extract::touched;
 pub(crate) use extract::unlinked;
+#[path = "component_link_copies.rs"]
+mod copies;
+#[path = "component_link_faces.rs"]
+mod faces;
 #[path = "component_link_tree.rs"]
 mod tree;
 use link_parameters::{LinkParameters, link_parameters, parameters_json, parameters_map, with_parameters};
@@ -154,7 +159,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     .contract(&SET_LINK_PARAMETERS_CONTRACT)
     .output(output_schema_for::<SetLinkParametersResult>)
     .params(
-        "component: id or name of a component linked to a design; parameters: the design's parameter names to expressions ({\"length\": \"800 mm\"}; null or {} clears them); merge?: bool (default false: the given parameters replace the link's; true: change only these) → component, parameters, updated. Replaces the link's parameters and builds the part again with them on top of its configuration row, as one undo step; a value outside the limits the design declares (a parameter_range or allowed-values configuration rule) is refused naming the rule and nothing changes",
+        "component: id or name of a component linked to a design; parameters: the design's parameter names to expressions ({\"length\": \"800 mm\"}; null or {} clears them); merge?: bool (default false: the given parameters replace the link's; true: change only these) → component, parameters, updated. Replaces the link's parameters and builds the part again with them on top of its configuration row, as one undo step; a value outside the limits the design declares (a parameter_range or allowed-values configuration rule) is refused naming the rule and nothing changes; refused too, with nothing changed, when the design's file changed since the link last read it (component.update_links takes those changes, then set the values)",
     ),
     CommandSpec::new("component.link_mode", "Change Link Mode", crate::checked!("component.link_mode", link_mode))
         .icon("chain")
@@ -3054,6 +3059,9 @@ fn importer_file_refusal_for(
     linked_files: &std::collections::BTreeSet<PathBuf>,
     file: &Path,
 ) -> Option<String> {
+    if !may_be_asked(file) {
+        return Some(format!("{}: this linked file can't be read under the folder limit.", file.display()));
+    }
     let target = link_target(file);
     // The file the read opens, every link in its path followed, must be in a consented place too.
     let real = real_file(file).unwrap_or_else(|| target.clone());
@@ -3922,7 +3930,7 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
     Ok(((name, feature, faces, metadata, properties, meshes, Vec::new()), source))
 }
 
-fn material_fingerprint(doc: &Document, material: &str) -> Result<Option<String>> {
+pub(super) fn material_fingerprint(doc: &Document, material: &str) -> Result<Option<String>> {
     if solidcraft_doc::material_density(material).is_some() {
         return Ok(None);
     }
@@ -3984,7 +3992,9 @@ fn forget_contacts(doc: &mut Document, gone: &[String]) {
 }
 
 fn referenced_materials(doc: &Document) -> std::collections::HashSet<String> {
-    let mut referenced: std::collections::HashSet<String> = doc.materials.values().map(|m| m.to_ascii_lowercase()).collect();
+    let steps = doc.features.iter().filter_map(|f| f.material.as_ref()?.named());
+    let mut referenced: std::collections::HashSet<String> =
+        doc.materials.values().map(String::as_str).chain(steps).map(str::to_ascii_lowercase).collect();
     for link in doc.links.values() {
         for snap in &link.inherited {
             if !snap.material.is_empty() {
@@ -4165,6 +4175,13 @@ fn consolidate_and_prune_linked_materials(doc: &mut Document, prune_candidates: 
     if !remap.is_empty() {
         for mat in doc.materials.values_mut() {
             if let Some((canon, ..)) = remap.get(&mat.to_ascii_lowercase()) {
+                mat.clone_from(canon);
+            }
+        }
+        for f in &mut doc.features {
+            if let Some(solidcraft_doc::FeatureMaterial::Named(mat)) = &mut f.material
+                && let Some((canon, ..)) = remap.get(&mat.to_ascii_lowercase())
+            {
                 mat.clone_from(canon);
             }
         }
@@ -4387,7 +4404,7 @@ fn inherit_faces(
 
 /// The bodies the link feature `feature` made that are still in the model, each with the slot of
 /// the linked body it came from.
-fn linked_body_slots(s: &Session, feature: u64) -> Vec<(String, usize)> {
+pub(super) fn linked_body_slots(s: &Session, feature: u64) -> Vec<(String, usize)> {
     let state = s.model.state();
     let alive: std::collections::HashSet<&str> = state.bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.as_str()).collect();
     made_body_slots(s, feature).into_iter().filter(|(name, _)| alive.contains(name.as_str())).collect()
@@ -5528,7 +5545,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     // The design's own components, as components inside the new one.
-    let kept = if structure { tree::sync(s, comp, id, &source_tree, keep, None, &mut warnings)? } else { tree::Synced::default() };
+    let kept = if structure { tree::sync(s, comp, id, &source_tree, keep, None, None, &mut warnings)? } else { tree::Synced::default() };
     if keep.flexible == Some(true) && flexible_occurrences(s, comp).is_empty() {
         warnings.push("the linked design has no joints to carry: the occurrence is rigid".to_string());
     }
@@ -5538,15 +5555,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         hide_hidden_source_placements(s, comp, id, &properties, &source_tree.hidden, None);
     }
-    let on_faces = images_on_faces(&images);
-    let brought = add_design_images(s, comp, &name, images)?;
-    if let Some(kept) = s.doc_mut().links.get_mut(&comp) {
-        kept.canvases = Some(brought);
-    }
-    let mut attached = (*s.doc).clone();
-    if attach_design_images(s, &mut attached, comp, &on_faces) {
-        s.set_doc(attached);
-    }
+    bring_design_images(s, comp, &name, images)?;
     s.refresh();
     let st = s.model.state();
     let bodies: Vec<String> = st.bodies.iter().filter(|b| b.feature == id || Some(b.feature) == mesh_feature).map(|b| b.name.clone()).collect();
@@ -5769,6 +5778,23 @@ pub(super) fn flexible_inside_refusal(s: &Session, subtree: &std::collections::B
         "{} is a flexible occurrence of a linked subassembly: make it rigid (component.link_mode) first, since its joints and its pose stay in this design",
         inside.name
     ))
+}
+
+/// The linked design's canvases and decals ([`design_images`]) as its new link `comp`, whose bodies
+/// the model has, brings them in: added to the component, on their faces, and kept by the link.
+fn bring_design_images(s: &mut Session, comp: u64, component: &str, images: Vec<LinkedImage>) -> Result<()> {
+    let on_faces = images_on_faces(&images);
+    let brought = add_design_images(s, comp, component, images)?;
+    if let Some(link) = s.doc_mut().links.get_mut(&comp) {
+        link.canvases = Some(brought);
+    }
+    if !on_faces.is_empty() {
+        let mut attached = (*s.doc).clone();
+        if attach_design_images(s, &mut attached, comp, &on_faces) {
+            s.set_doc(attached);
+        }
+    }
+    Ok(())
 }
 
 /// The linked design's canvases and decals ([`design_images`]) added to its component `comp`, so
@@ -6585,8 +6611,9 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, faile
         let units_anew = !keep_units && reads_units_anew(&s.doc, link, &old.0);
         let cacheable = !units_anew
             && (link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(LinkedBodyProperties::is_recorded)));
-        // An older link may have the same bodies without a record of the source's suppressions.
-        let reuse_tree = link.tree.as_ref().is_none_or(|tree| same_bytes && !tree.missing_suppressions());
+        // An older link may have the same bodies without a record of the source's suppressions
+        // or component folders.
+        let reuse_tree = link.tree.as_ref().is_none_or(|tree| same_bytes && !tree.missing_suppressions() && !tree.missing_folders());
         let kept_faces = s
             .doc
             .feature(link.feature)
@@ -9622,6 +9649,9 @@ fn take_design(
     // link starts to keep components was found on these bodies ([`tree::sync`]).
     let as_it_was = s.model.state();
     let bodies_before = bodies_to_rebind(s, link.feature);
+    // What is on the faces of these bodies or reads them by name, where the link starts or stops
+    // keeping components.
+    let on_faces = (structure != link.tree.is_some()).then(|| faces::LinkFaces::of(s, comp, link.feature));
     let previous_world_names: std::collections::HashMap<String, Vec<String>> = {
         let names = solidcraft_doc::WorldNames::new(&s.doc, &as_it_was);
         let mut placements_by_component: std::collections::HashMap<u64, Vec<Vec<u64>>> = std::collections::HashMap::new();
@@ -9737,7 +9767,7 @@ fn take_design(
     // The components and joints the link keeps follow the new design; a link told to keep
     // none gives up the ones it had (the read gave no structure then).
     let kept = if structure || link.tree.is_some() {
-        tree::sync(s, comp, link.feature, &source, keep, Some(as_it_was.as_ref()), &mut warnings)?
+        tree::sync(s, comp, link.feature, &source, keep, Some(as_it_was.as_ref()), on_faces.as_ref(), &mut warnings)?
     } else {
         tree::Synced::default()
     };
@@ -10320,6 +10350,55 @@ fn list_links(s: &mut Session, p: &Value) -> Result<Value> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// Under a folder limit, a file an importer reads is not asked about behind a link to a network
+    /// share the limit doesn't include: it is refused as one that isn't allowed, also when it was
+    /// named for a link before. A link that stays on this computer is followed as without a limit.
+    #[cfg(windows)]
+    #[test]
+    fn an_importers_file_behind_a_link_to_a_share_is_refused_under_a_scope() {
+        use std::os::windows::fs::symlink_dir;
+        let temp = tempfile::tempdir_in(solidcraft_io::vfs::temp_dir()).unwrap();
+        let dir = temp.path();
+        std::fs::create_dir(dir.join("parts")).unwrap();
+        std::fs::write(dir.join("parts").join("board.smp"), b"board").unwrap();
+        // Links need rights this account may lack (Windows without Developer Mode).
+        if symlink_dir(dir.join("parts"), dir.join("near")).is_err() {
+            eprintln!("skipped: this account may not make symbolic links");
+            return;
+        }
+        symlink_dir(r"\\files.invalid\cad", dir.join("far")).unwrap();
+        let own = dir.join("own.sc").to_string_lossy().into_owned();
+        let (near, far) = (dir.join("near").join("board.smp"), dir.join("far").join("board.smp"));
+        let named: std::collections::BTreeSet<PathBuf> = [link_target(&far)].into();
+        let refusal = |file: &Path| importer_file_refusal_for(Some(&own), &[], &named, file);
+        assert_eq!((may_be_asked(&far), refusal(&near)), (true, None), "no limit");
+        solidcraft_io::vfs::scoped(Some(solidcraft_io::vfs::PathScope::new([dir.to_path_buf()])), || {
+            assert_eq!(refusal(&near), None, "a link that stays on this computer");
+            assert!(refusal(&far).is_some_and(|why| why.ends_with("can't be read under the folder limit.")), "a link to a share");
+        });
+    }
+
+    /// Without a folder limit, an importer's file is allowed as ever: in the design's folder, or
+    /// elsewhere once it was named for a link or its folder was allowed.
+    #[test]
+    fn without_a_folder_limit_an_importers_file_is_allowed_as_before() {
+        let temp = tempfile::tempdir_in(solidcraft_io::vfs::temp_dir()).unwrap();
+        let (project, other) = (temp.path().join("project"), temp.path().join("other"));
+        for folder in [&project, &other] {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("board.smp"), b"board").unwrap();
+        }
+        let own = project.join("own.sc").to_string_lossy().into_owned();
+        let (inside, outside) = (project.join("board.smp"), other.join("board.smp"));
+        let named: std::collections::BTreeSet<PathBuf> = [link_target(&outside)].into();
+        let none = std::collections::BTreeSet::new();
+        assert_eq!(importer_file_refusal_for(Some(&own), &[], &none, &inside), None);
+        assert_eq!(importer_file_refusal_for(Some(&own), &[], &named, &outside), None);
+        assert_eq!(importer_file_refusal_for(Some(&own), std::slice::from_ref(&other), &none, &outside), None);
+        let asks = importer_file_refusal_for(Some(&own), &[], &none, &outside);
+        assert!(asks.is_some_and(|why| why.contains("its folder is not allowed yet")), "neither named nor allowed");
+    }
 
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
         s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
@@ -12461,6 +12540,79 @@ mod tests {
             run(&mut opened, "doc.open", json!({"path": saved}));
             stays(&opened, "opened again");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A weld on a linked part stays when the feature that makes its face is deleted and made again as
+    /// it was (#43684): a stud picked on the rib's side, and a fillet picked along the rib's foot. The
+    /// saved names are the new ones, so the welds are there when the design is opened again. The rib
+    /// made again 5 mm taller is another face: both welds are lost then, as before, and Undo brings
+    /// them back.
+    #[test]
+    fn welds_stay_on_a_linked_feature_made_again_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-remade-welds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("base.sc");
+        let rib = |s: &mut Session, height: f64| {
+            let rib = json!({"length": 60, "width": 4, "height": height, "corner": [0, 18, 10], "operation": "join", "name": "Rib"});
+            run(s, "solid.box", rib);
+        };
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        rib(&mut part, 20.0);
+        run(&mut part, "file.save", json!({"path": path}));
+
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": path, "name": "Base"}));
+        let index = |s: &mut Session, command: &str, list: &str, middle: &str, at: [f64; 3]| {
+            let all = run(s, command, json!({"body": "Plate"}));
+            let near = |v: &serde_json::Value| (0..3).all(|k| (v[middle][k].as_f64().unwrap() - at[k]).abs() < 1e-6);
+            all[list].as_array().unwrap().iter().find(|v| near(v)).unwrap()["index"].clone()
+        };
+        let side = index(&mut s, "model.faces", "faces", "centroid", [30.0, 18.0, 20.0]);
+        let foot = index(&mut s, "model.edges", "edges", "mid", [30.0, 18.0, 10.0]);
+        let stud = json!({"weld_type": "stud", "size": {"d": 4}, "picks": {"ring": [{"body": "Plate", "index": side, "face": [50, 18, 25]}]}});
+        run(&mut s, "weld.create", stud);
+        let fillet = json!({"weld_type": "fillet", "size": {"a": 3}, "picks": {"line": [{"body": "Plate", "index": foot, "edge": [30, 18, 10]}]}});
+        run(&mut s, "weld.create", fillet);
+        let stand = |s: &mut Session| -> Vec<String> {
+            let all = run(s, "weld.status", json!({}));
+            all["welds"].as_array().unwrap().iter().map(|w| w["status"].as_str().unwrap().to_owned()).collect()
+        };
+        let picks = |s: &Session| {
+            let all = s.doc.welds.iter().flat_map(|w| w.settings.picks.values().flatten());
+            all.map(|p| (p.name.clone().unwrap(), p.face.or(p.edge).unwrap())).collect::<Vec<_>>()
+        };
+        assert_eq!(stand(&mut s), ["built", "built"]);
+        let was = picks(&s);
+
+        run(&mut part, "timeline.delete", json!({"feature": "Rib"}));
+        rib(&mut part, 20.0);
+        run(&mut part, "file.save", json!({}));
+        let update = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(update["updated"], json!(["Base"]), "{update}");
+        assert_eq!(stand(&mut s), ["built", "built"], "made again as it was: {update}");
+        let now = picks(&s);
+        for ((name, at), (old, there)) in now.iter().zip(&was) {
+            assert_ne!(name, old, "the rib made again has the old face names: this tests nothing");
+            assert!((0..3).all(|k| (at[k] - there[k]).abs() < 1e-9), "the weld moved from {there:?} to {at:?}");
+        }
+        let saved = dir.join("asm.sc");
+        run(&mut s, "file.save", json!({"path": saved}));
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": saved}));
+        assert_eq!(stand(&mut opened), ["built", "built"], "opened again");
+        assert_eq!(picks(&opened), now, "opened again");
+
+        run(&mut part, "timeline.delete", json!({"feature": "Rib"}));
+        rib(&mut part, 25.0);
+        run(&mut part, "file.save", json!({}));
+        run(&mut s, "component.update_links", json!({}));
+        assert_eq!(stand(&mut s), ["lost", "lost"], "taller");
+        assert_eq!(picks(&s), now, "taller");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(stand(&mut s), ["built", "built"], "undone");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -17166,7 +17318,7 @@ mod tests {
         let run_sequential = |s: &mut Session, meta: &[(u64, u64, tree::Keep)], sources: &[tree::SourceTree]| -> Vec<String> {
             let mut warnings = Vec::new();
             for (&(comp, feature, keep), source) in meta.iter().zip(sources) {
-                tree::sync(s, comp, feature, source, keep, None, &mut warnings).unwrap();
+                tree::sync(s, comp, feature, source, keep, None, None, &mut warnings).unwrap();
             }
             warnings
         };

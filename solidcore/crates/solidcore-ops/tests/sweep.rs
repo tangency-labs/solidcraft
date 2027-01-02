@@ -3981,6 +3981,135 @@ fn lofted(sections: &[Vec<Curve>], ends: [LoftEnd; 2]) -> Body {
     b
 }
 
+/// With the small end tangent, r = 20 + 10u² and z = a u + (40-a)u²,
+/// a = w sqrt(1700). The second root of z=40 is u=40/(a-40), strictly
+/// inside the wall exactly when a>80; its radius is inside the cap of radius 30.
+/// V = pi int(r² z') du = pi (76000/3 - 80a), or 60934.52 at w=1.8.
+#[test]
+fn a_strengthened_loft_is_refused_when_its_wall_passes_through_its_cap() {
+    rig_fixes();
+    let ring = |z, r| vec![circle([0.0, 0.0, z], Z, [1.0, 0.0, 0.0], r)];
+    for last in [false, true] {
+        let mut sections = vec![ring(0.0, 20.0), ring(40.0, 30.0)];
+        if last {
+            sections.reverse();
+        }
+        let ends = |weight| {
+            if last {
+                [LoftEnd::Free, square_end(weight)]
+            } else {
+                [square_end(weight), LoftEnd::Free]
+            }
+        };
+        let body = loft_with_ends(&sections, true, ends(1.8), false).unwrap();
+        let want = PI * (76000.0 / 3.0 - 80.0 * 1.8 * 1700.0_f64.sqrt());
+        assert!(rel(body.volume(1e-8).unwrap(), want) < 1e-6);
+        // At 1.95 the wall/cap crossing is less than two degrees: still a crossing.
+        for weight in [1.95, 2.0, 2.2, 2.95] {
+            let error = loft_with_ends(&sections, true, ends(weight), false).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    Error::Refused {
+                        operation: "loft",
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains(if last {
+                    "last section"
+                } else {
+                    "first section"
+                }),
+                "{message}"
+            );
+            assert!(
+                message.contains("lower the strength") && message.contains("farther apart"),
+                "{message}"
+            );
+        }
+    }
+}
+
+/// Moving the upper centre to (25,0,40) gives squared point chords
+/// 2325 + 500 cos(theta). For quarters starting on +x, `end_speeds` takes
+/// A=sqrt(2325+250sqrt(2)) and B=sqrt(2325-250sqrt(2)) at their midpoints,
+/// and averages adjacent values at the joints. The positive rational basis bounds
+/// the resulting speed field by A, attained at theta=0. Thus the wall first passes
+/// through the upper cap at w>80/A, about 1.546, not 1.8. On that meridian
+/// x=20+35u² and z=w A u+(40-w A)u²; the interior root is inside the cap.
+#[test]
+fn a_strengthened_offset_loft_is_checked_against_the_cap_interior() {
+    rig_fixes();
+    let sections = [
+        vec![circle([0.0, 0.0, 0.0], Z, [1.0, 0.0, 0.0], 20.0)],
+        vec![circle([25.0, 0.0, 40.0], Z, [1.0, 0.0, 0.0], 30.0)],
+    ];
+    let valid = loft_with_ends(&sections, true, [square_end(1.4), LoftEnd::Free], false).unwrap();
+    assert!(valid.is_manifold_solid().unwrap());
+    assert!(valid.volume(1e-8).unwrap() > 0.0);
+    for weight in [1.7, 1.8, 1.9, 2.0, 2.2, 2.95] {
+        let error = loft_with_ends(&sections, true, [square_end(weight), LoftEnd::Free], false)
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::Refused {
+                    operation: "loft",
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+}
+
+/// With the LARGE end tangent, measured from that end, r=30-10u² and
+/// z=40-a u-(40-a)u². At a>80 the wall passes z=0 at u=40/(a-40)<1,
+/// where r>20: outside the small cap. This is a valid flare, not a crossing.
+/// Its signed integral, also its volume, is pi (76000/3 + 260a/3).
+#[test]
+fn a_strengthened_loft_can_flare_past_the_cap_plane_outside_the_cap() {
+    rig_fixes();
+    let sections = [
+        vec![circle([0.0, 0.0, 0.0], Z, [1.0, 0.0, 0.0], 20.0)],
+        vec![circle([0.0, 0.0, 40.0], Z, [1.0, 0.0, 0.0], 30.0)],
+    ];
+    let weight = 2.2;
+    let body = loft_with_ends(&sections, true, [LoftEnd::Free, square_end(weight)], false).unwrap();
+    let want = PI * (76000.0 / 3.0 + 260.0 / 3.0 * weight * 1700.0_f64.sqrt());
+    assert!(rel(body.volume(1e-8).unwrap(), want) < 1e-6);
+}
+
+#[test]
+fn strengthened_lofts_keep_holes_tilted_sections_and_intermediate_sections() {
+    rig_fixes();
+    let ring = |z, r| {
+        vec![
+            circle([0.0, 0.0, z], Z, [1.0, 0.0, 0.0], r),
+            circle([0.0, 0.0, z], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], r / 2.0),
+        ]
+    };
+    let ends = [square_end(0.5), square_end(0.5)];
+    let holes = loft_with_ends(&[ring(0.0, 20.0), ring(40.0, 30.0)], true, ends, false).unwrap();
+    assert!(holes.is_manifold_solid().unwrap());
+    let tilted = [
+        vec![circle([0.0, 0.0, 0.0], Z, [1.0, 0.0, 0.0], 20.0)],
+        vec![circle([0.0, 0.0, 20.0], Z, [1.0, 0.0, 0.0], 25.0)],
+        vec![circle(
+            [0.0, 0.0, 40.0],
+            [0.0, 0.6, 0.8],
+            [1.0, 0.0, 0.0],
+            30.0,
+        )],
+    ];
+    let valid = loft_with_ends(&tilted, true, ends, false).unwrap();
+    assert!(valid.is_manifold_solid().unwrap());
+}
+
 /// A circle-to-slot loft has exact, mixed-degree rims. The match splits the circle
 /// over the four original slot segments; it must close with independent planar caps.
 #[test]
@@ -5771,6 +5900,72 @@ fn a_loft_between_close_circles_of_very_different_size_does_not_fold_back() {
             );
         }
     }
+}
+
+/// tangency-labs/solidcraft#46555: the app lofts through three sections by degree 2, and only cubic
+/// skins were looked at. The wall through these squares and circles left the first section toward
+/// the second and turned back below it, through the end face. The wall made again keeps between
+/// the end planes, and its volume is that of [`hermite_revolution`], with `4 h^2` for a square's
+/// area in place of `PI r^2` (every slice is a square, its half side the same cubic).
+#[test]
+fn a_loft_through_three_close_sections_by_degree_2_does_not_fold_back() {
+    rig_fixes();
+    for (z, r) in [
+        ([0.0, 1.0, 40.0], [30.0, 3.0, 10.0]),
+        ([0.0, 1.5, 36.0], [25.0, 4.0, 12.0]),
+        ([0.0, 39.0, 40.0], [10.0, 3.0, 30.0]),
+    ] {
+        for round in [false, true] {
+            let sections: Vec<Vec<Curve>> = z
+                .iter()
+                .zip(r)
+                .map(|(&z, r)| {
+                    if round {
+                        vec![circle([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r)]
+                    } else {
+                        square(-r, -r, 2.0 * r, z)
+                    }
+                })
+                .collect();
+            let b = loft(&sections, 2, true).unwrap();
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{}", report.text);
+            let truth = hermite_revolution(&z, &r) * if round { 1.0 } else { 4.0 / PI };
+            let v = b.volume(1e-9).unwrap();
+            assert!(
+                (v - truth).abs() < 1e-6 * truth,
+                "{z:?} {r:?} round {round}: {v} against {truth}"
+            );
+            for at in [-0.01, z[2] + 0.01] {
+                for i in 0..20 {
+                    let x = 1.5 * f64::from(i);
+                    let class = b.classify_point([x, 0.0, at]).unwrap();
+                    assert_eq!(
+                        class,
+                        solidcore_ops::PointClass::Outside,
+                        "{z:?} at {x}, {at}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Three squares whose plain skin dips past the first plane, and whose skin that leaves the first
+/// section straight toward the second neither folds nor passes a plane, keep that one. It is a
+/// quadratic over the sections' chord parameters with one knot half way between the first two;
+/// the volume is the integral of `4 h(t)^2 z'(t)` over it, solved apart from the kernel.
+#[test]
+fn a_loft_through_three_squares_that_stays_between_them_is_as_it_was() {
+    rig_fixes();
+    let sections: Vec<Vec<Curve>> = [(0.0, 5.0), (2.0, 20.0), (40.0, 5.0)]
+        .iter()
+        .map(|&(z, h)| square(-h, -h, 2.0 * h, z))
+        .collect();
+    let b = loft(&sections, 2, true).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let (v, truth) = (b.volume(1e-9).unwrap(), 48346.8089);
+    assert!((v - truth).abs() < 1e-3, "{v} against {truth}");
 }
 
 /// Between the second and third of these circles the radius of the skin spaced by the sections'

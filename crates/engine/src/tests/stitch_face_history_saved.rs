@@ -87,6 +87,13 @@ fn a_saved_stitch_of_multi_facet_3d_patch_keeps_its_shell_and_fillet_names() {
     assert_eq!(info["profiles_3d"].as_array().unwrap().len(), 6, "{info}");
 
     run(&mut s, "surface.patch", json!({"sketch": sk, "profiles_3d": [0, 1, 2, 3, 4, 5], "name": "Facets"}));
+    // A Patch of format 105 has no curves saved for the names of its faces (#45098).
+    let patch_id = s.doc.find_feature("Facets").unwrap().id;
+    if let solidcraft_doc::FeatureKind::Patch { facets, .. } = &mut s.doc_mut().feature_mut(patch_id).unwrap().kind {
+        assert_eq!(facets.len(), 6);
+        facets.clear();
+    }
+    s.refresh();
     let mut sheets: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
     assert_eq!(sheets.len(), 6, "{sheets:?}");
     sheets.reverse();

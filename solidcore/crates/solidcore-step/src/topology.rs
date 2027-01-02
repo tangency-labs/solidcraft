@@ -47,8 +47,8 @@ use std::sync::OnceLock;
 
 pub use crate::assembly::Solid;
 use crate::assembly::{
-    Assembly, Bound, EdgeB, Kind, MAX_SPLINE_DEGREE, MAX_SPLINE_POINTS, MAX_TOLERANCE, VERTEX_GAP_MARGIN, index, reverse, spline_curve,
-    spline_surface, transposed, unsupported, v3,
+    Assembly, Bound, EdgeB, Kind, MAX_SPLINE_DEGREE, MAX_SPLINE_POINTS, MAX_TOLERANCE, VERTEX_GAP_MARGIN, index, is_circle_seams, reverse,
+    spline_curve, spline_surface, transposed, unsupported, v3,
 };
 use crate::kernel::{CurveEval, SurfaceEval};
 use solidcore_ops::pcurve::{KernelTrims, TrimFace, Trims};
@@ -638,9 +638,10 @@ fn shortest_face_edge(ex: &Exchange, reader: &Reader<'_>, face: u64) -> Option<f
 }
 
 /// A solid's smallest feature, and what it is for its notes: its shortest edge
-/// ([`shortest_edge`]) or its narrowest strip ([`narrowest_strip`]), whichever is smaller.
+/// ([`shortest_edge`]) or its narrowest strip ([`narrowest_strip`], [`narrowest_ruled_strip`]),
+/// whichever is smaller.
 fn smallest_feature(brep: &Brep) -> (f64, &'static str) {
-    let (shortest, narrowest) = (shortest_edge(brep), narrowest_strip(brep));
+    let (shortest, narrowest) = (shortest_edge(brep), narrowest_strip(brep).min(narrowest_ruled_strip(brep)));
     if narrowest < shortest { (narrowest, "faces as narrow as") } else { (shortest, "edges as short as") }
 }
 
@@ -724,6 +725,66 @@ fn narrowest_strip(brep: &Brep) -> f64 {
                 let turn = norm(sub(na, nb)).min(norm(sub(na, scale(nb, -1.0))));
                 let apart = norm(sub(fa.origin, fb.origin)) + (ra - rb).abs() + ra.max(rb) * turn;
                 if apart > 0.0 && apart < narrowest {
+                    narrowest = apart;
+                }
+            }
+        }
+    }
+    narrowest
+}
+
+/// The narrowest strip any face has between two straight edges, measured at its widest: the
+/// distance of one line from the other where they run side by side, over every two line edges with
+/// one edge between them in a loop (a narrow round's two long sides and its end). The ends of such
+/// a strip may be cut on a slant and be far longer than it is wide, so its edges do not tell its
+/// width (issue #40245: a round 0.0105 mm wide whose shortest edge is 0.0844 mm). The two sides run
+/// side by side over more than their distance, and the edge between them runs from one to the
+/// other across the strip: its middle lies no further from either line than they lie apart, and
+/// between its own ends along them, which the rim of a nearly whole cylinder or disc, its two
+/// rulings or radii as near each other, does not. Infinite when
+/// no loop has such a pair; one no wider than [`MIN_TOLERANCE`], which no read tells apart, is none.
+fn narrowest_ruled_strip(brep: &Brep) -> f64 {
+    // A line edge's ends.
+    let line = |u: &brep::OrientedEdge| -> Option<(Vec3, Vec3)> {
+        let e = brep.edges.get(u.edge as usize).filter(|e| matches!(e.curve, BCurve::Line { .. }))?;
+        let [a, b] = e.vertices.map(|v| brep.vertices.get(v as usize).map(|v| v3(v.point)));
+        Some((a?, b?))
+    };
+    let mut narrowest = f64::INFINITY;
+    for f in &brep.faces {
+        for l in &f.loops {
+            let brep::Loop::Edges { edges: uses } = l else { continue };
+            for ((a, end), b) in uses.iter().zip(uses.iter().cycle().skip(1)).zip(uses.iter().cycle().skip(2)) {
+                // (a seam is one edge, used twice)
+                if a.edge == b.edge {
+                    continue;
+                }
+                let (Some((p, q)), Some((from, to))) = (line(a), line(b)) else { continue };
+                let (Some(along), Some(own)) = ((to - from).normalized(), (q - p).normalized()) else { continue };
+                // The stretch of `a` beside `b`, by their places along `b`.
+                let (s, t) = ((p - from).dot(along), (q - from).dot(along));
+                let (lo, hi) = (s.min(t).max(0.0), s.max(t).min((to - from).len()));
+                if !(hi > lo) {
+                    continue;
+                }
+                let off = |x: Vec3, on: Vec3, along: Vec3| (x - on).cross(along).len();
+                let at = |x: f64| p + (q - p) * ((x - s) / (t - s));
+                let apart = off(at(lo), from, along).max(off(at(hi), from, along));
+                if !(apart > MIN_TOLERANCE && apart < narrowest && hi - lo > apart) {
+                    continue;
+                }
+                let Some(end) = brep.edges.get(end.edge as usize) else { continue };
+                // Square across the strip, its end is as long as the strip is wide: a short edge.
+                let [Some(v), Some(z)] = end.vertices.map(|v| brep.vertices.get(v as usize)) else { continue };
+                if !(apart < v3(v.point).dist(v3(z.point)) * (1.0 - 1e-9)) {
+                    continue;
+                }
+                let middle =
+                    CurveEval::new(end.nurbs.as_deref().unwrap_or(&end.curve)).ok().and_then(|c| c.point(0.5 * (end.interval[0] + end.interval[1])));
+                let Some(m) = middle else { continue };
+                let [v, m_at, z] = [v3(v.point), m, v3(z.point)].map(|x| (x - from).dot(along));
+                let between = m_at >= v.min(z) - apart && m_at <= v.max(z) + apart;
+                if between && off(m, from, along).max(off(m, p, own)) <= apart * (1.0 + 1e-6) {
                     narrowest = apart;
                 }
             }
@@ -2129,6 +2190,17 @@ impl<'b, 'a> Builder<'b, 'a> {
             let s = self.reader.surface(rid(p.get(2), "face geometry")?).map_err(|m| format!("face #{id}: {m}"))?;
             (s, flag(p.get(3), "face same_sense")?)
         };
+        // A spline torus, with no bounds or bounded by its two circles alone, takes its own seams
+        // and their pcurves (#45099): circles have no closed form on a closed spline.
+        if let crate::geom::Surface::BSpline(b) = &*step_surface
+            && (loops.is_empty() || is_circle_seams(&loops, &self.asm))
+        {
+            let surface = map_bspline_surface(b)?;
+            if let Some((seams, pcurves)) = self.asm.ring_spline(&surface)? {
+                let i = self.asm.add_face_with_pcurves(id, surface, seams, None, same_sense, pcurves)?;
+                return Ok((i, same_sense));
+            }
+        }
         let has_edge_loop = loops.iter().any(|l| matches!(l, Bound::Edges(_)));
         let repaired = if has_edge_loop {
             None
@@ -2393,7 +2465,7 @@ fn resolvable(curve: BCurve) -> R<BCurve> {
     let n = points.len();
     let Some(degree) = knots.len().checked_sub(n + 1) else { return Ok(curve) };
     let p = degree as f64;
-    // The rational bound's factor `D_i / min w` over the points `i + 1 − p ..= i + p` (weights
+    // The rational bound's `D_i` and `min w` over the points `i + 1 − p ..= i + p` (weights
     // are positive, `check_values`).
     let spread = |h: &[[f64; 4]], i: usize| -> Option<(f64, f64)> {
         let (from, to) = ((i + 1).saturating_sub(degree), (i + degree).min(n.saturating_sub(1)));
@@ -3152,9 +3224,9 @@ pub(crate) fn unfolded_curve(c: &BCurve, tol: f64) -> Option<(BCurve, usize)> {
 /// A side is made a pole only where the surface narrows to it: some control line parallel to
 /// the side has a point more than `10 tol` from that line's centroid. A surface no wider than
 /// that anywhere (a sliver) is thin, not collapsed, and stays as it is. So does a side the
-/// kernel already takes as a pole (its points one to their rounding), and a surface with a
-/// weight that is not positive. `None` when
-/// no side is made a pole.
+/// kernel already takes as a pole when every one of its points lies within `EFF_ZERO` of its
+/// first point (the check's exact pole bound is at least `EFF_ZERO`), and a surface with a
+/// weight that is not positive. `None` when no side is made a pole.
 pub(crate) fn poles_within(s: &BSurface, tol: f64, vertices: &[Vec3]) -> Option<(BSurface, usize)> {
     let (u_knots, v_knots, mut rows, rational): (&Vec<f64>, &Vec<f64>, Vec<Vec<[f64; 4]>>, bool) = match s {
         BSurface::Spline { u_knots, v_knots, points } => {
@@ -3223,13 +3295,20 @@ pub(crate) fn poles_within(s: &BSurface, tol: f64, vertices: &[Vec3]) -> Option<
             if !ends.get(d).and_then(|e| e.get(end)).copied().unwrap_or(false) {
                 continue;
             }
-            if is_pole(d, end) {
+            let side = line(&rows, d, i);
+            let Some(first) = side.first() else { continue };
+            let first = point(first);
+            // A side the kernel already takes as a pole stays where every point is within rounding
+            // (`EFF_ZERO`) of the first point: the check's exact pole tolerance is at least this,
+            // either through its clamped boundary check or its boundary length. Any side collapsed
+            // further but not exactly is snapped below, which is the "tightened to exactly singular"
+            // the check asks of it.
+            if is_pole(d, end) && side.iter().all(|h| point(h).dist(first) <= EFF_ZERO) {
                 continue;
             }
-            let side = line(&rows, d, i);
+            let (centroid, _) = spread(&side);
             // The farthest of the side's control points from `p`.
             let farthest = |p: Vec3| side.iter().map(|h| point(h).dist(p)).fold(0.0, f64::max);
-            let (centroid, _) = spread(&side);
             let at_vertex = vertices.iter().map(|&v| (v, farthest(v))).min_by(|a, b| a.1.total_cmp(&b.1));
             let (c, far) = match at_vertex {
                 Some((v, far)) if far <= tol => (v, far),
@@ -3757,6 +3836,17 @@ fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool,
     let ts = project(&eval, a, b, &knots, v3(ps), curve_closed).ok_or("no parameter for the edge's start")?;
     let te = project(&eval, a, b, &knots, v3(pe), curve_closed).ok_or("no parameter for the edge's end")?;
     let eps = 1e-9 * (b - a);
+    // A spline shorter than the file's tolerance, between two vertices whose projections give it
+    // no run the edge's way (both on one of its ends, or a hair inside it): within that
+    // tolerance it is the chord between its vertices, and its seam says nothing.
+    if !(if same_sense { ts + eps < te } else { te + eps < ts }) && short_open_spline(&curve, pa, pb, tol) {
+        let (vf, vt) = if same_sense { (ps, pe) } else { (pe, ps) };
+        let chord = sub(pe, ps);
+        let length = dot(chord, chord).sqrt();
+        if v3(vf).dist(pa) <= tol && v3(vt).dist(pb) <= tol && length > 0.0 {
+            return map_line(ps, scale(chord, 1.0 / length), length, ps, pe, true, false);
+        }
+    }
     if !curve_closed {
         if !((te - ts).abs() > eps) {
             // Projection onto a bounded spline may snap two separated vertices to one end.
@@ -3828,6 +3918,14 @@ fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool,
         return Ok(Mapped { curve, interval: [from, to + (b - a)], with_step: same_sense, sense_mismatch: false });
     }
     Ok(Mapped { curve, interval: [from, to], with_step: same_sense, sense_mismatch: false })
+}
+
+/// Whether `c`, a B-spline running from `pa` to `pb`, is shorter than the file's tolerance with
+/// its ends apart: every control point, and so every point of it, lies within `tol` of `pa`, and
+/// `pb` is not `pa` to rounding. Between two vertices such a curve is a short open edge, though
+/// its ends are close enough to look like a closed curve's seam.
+fn short_open_spline(c: &BCurve, pa: Vec3, pb: Vec3, tol: f64) -> bool {
+    pa.dist(pb) > 1e-9 * (1.0 + pa.len()) && control_points(c).is_some_and(|points| points.iter().all(|&p| pa.dist(p) <= tol))
 }
 
 /// A closed spline or polyline (its ends within the tolerance of each other, as

@@ -17,7 +17,8 @@
 
 use crate::i18n::LocaleNames as _;
 use crate::ui_kit::BackingTooltipExt as _;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -55,8 +56,9 @@ impl SketchOpenView {
 }
 
 thread_local! {
-    /// The drawing line type (0 normal, 1 construction, 2 centerline) and the sketch it is for.
-    static MODE: Cell<(u8, Option<u64>)> = const { Cell::new((0, None)) };
+    /// The drawing line type (0 normal, 1 construction, 2 centerline) and the sketch it is for,
+    /// by design ([`solidcraft_engine::Session::uid`]): sketch ids repeat across designs.
+    static MODE: RefCell<BTreeMap<u64, (u8, Option<u64>)>> = const { RefCell::new(BTreeMap::new()) };
     /// The line new curves are mirrored about, as `sketch.mirror` names it, with the design
     /// ([`solidcraft_engine::Session::uid`]) and the sketch it is in; `None` while Mirror while
     /// drawing is off.
@@ -116,13 +118,13 @@ pub fn dof_text(dof: usize, ok: bool, has_geometry: bool) -> String {
 /// The line type new curves get in the sketch being edited (0 normal, 1 construction,
 /// 2 centerline, 3 infinite); a new sketch starts normal.
 pub fn mode(app: &SolveApp) -> u8 {
-    let (m, sk) = MODE.with(Cell::get);
+    let (m, sk) = MODE.with(|c| c.borrow().get(&app.session.uid).copied()).unwrap_or_default();
     if sk.is_some() && sk == app.session.active_sketch { m } else { 0 }
 }
 
 /// Switch the drawing line type (with a status hint).
 pub fn set_mode(app: &mut SolveApp, m: u8) {
-    MODE.with(|c| c.set((m, app.session.active_sketch)));
+    MODE.with(|c| c.borrow_mut().insert(app.session.uid, (m, app.session.active_sketch)));
     if let Some(d) = app.dialog.as_mut()
         && let crate::dialogs::Kind::SketchProject { construction, .. } | crate::dialogs::Kind::SketchIntersect { construction, .. } = &mut d.kind
     {
@@ -777,6 +779,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut cloud_snap_clicked = false;
     let selected_only = app.ui.constraint_glyphs_selected_only;
     let mut toggle_selected_only = false;
+    let grid_on_faces = app.ui.sketch_grid_on_faces;
+    let mut toggle_grid_on_faces = false;
     // Pick only this sketch (#29459): kept for the next sketch, like the snap modes above.
     let picks_inside = app.preferences.sketch_picks_inside_only;
     let mut picks_inside_clicked = false;
@@ -1217,6 +1221,16 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 {
                     set = Some((key.to_string(), !shown(key)));
                 }
+                // Under Sketch Grid, and only while that grid is shown.
+                if key == "grid" && shown(key) {
+                    toggle_grid_on_faces = crate::ui_kit::checkbox_row_with_help(
+                        ui,
+                        "sketch_grid_on_faces",
+                        tr!("ui.palette_sketch_grid_on_faces"),
+                        grid_on_faces,
+                        tr!("ui.palette_sketch_grid_on_faces_tip"),
+                    );
+                }
             }
             // A tool option, not a Preferences row. Face preserves the existing
             // reopen behaviour; remembered cameras are only kept while the design is open.
@@ -1318,6 +1332,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if toggle_hide_design_unit {
         // A view-only palette choice; never modify the sketch or its undo history.
         app.ui.dimension_hide_design_unit = !hide_design_unit;
+    }
+    if toggle_grid_on_faces {
+        app.ui.sketch_grid_on_faces = !grid_on_faces;
     }
     if toggle_selected_only {
         app.ui.constraint_glyphs_selected_only = !selected_only;
@@ -1681,6 +1698,30 @@ mod tests {
             assert_eq!(h.app.ui.constraint_glyphs_selected_only, selected);
             assert_eq!(h.app.session.undo.len(), undo);
         }
+    }
+
+    /// #6799: the grid on the face sketched on is a choice under Sketch Grid, there while the grid is, and
+    /// changes nothing in the design.
+    #[test]
+    fn the_sketch_grid_on_faces_is_a_palette_option() {
+        const ROW: &str = "sketch_palette:toggle:sketch_grid_on_faces";
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.settle();
+        assert!(!h.app.ui.sketch_grid_on_faces);
+        let more = crate::scenario::handle_at("sketch_palette:options_fold").expect("more sketch options");
+        h.call("ui.click", json!({"x":more.x,"y":more.y}));
+        let undo = h.app.session.undo.len();
+        for on in [true, false] {
+            // Further down than the palette's visible part shows: scrolled to, as a person would.
+            let at = scroll_into_options(&mut h, ROW);
+            h.call("ui.click", json!({"x":at.x,"y":at.y}));
+            assert_eq!(h.app.ui.sketch_grid_on_faces, on);
+            assert_eq!(h.app.session.undo.len(), undo);
+        }
+        let grid = scroll_into_options(&mut h, "sketch_palette:toggle:grid");
+        h.call("ui.click", json!({"x":grid.x,"y":grid.y}));
+        assert!(crate::scenario::handle_at(ROW).is_none(), "no row for a grid that isn't shown");
     }
 
     /// Whether a placed image follows a frame in the sketch is the Canvas and Decal tools' own
@@ -2801,6 +2842,31 @@ mod tests {
         let idx = sk.curve_index(&circle).unwrap();
         assert!(!sk.curves[idx].construction, "the previously selected circle stays a normal curve");
         set_mode(&mut h.app, 0);
+    }
+
+    /// Construction mode belongs to one design's sketch: another design's sketch with the same id
+    /// draws normal lines, and the first design's sketch is as it was left.
+    #[test]
+    fn construction_mode_does_not_reach_another_design() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.settle();
+        let tab = h.app.docs.active_tab();
+        let first = h.app.session.active_sketch;
+        h.step(&json!({"key": "X"})).unwrap();
+        assert_eq!(mode(&h.app), 1, "X with nothing selected switches construction mode on");
+        h.app.start("file.new");
+        h.settle();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.active_sketch, first, "both designs give their first sketch the same id");
+        assert_eq!(mode(&h.app), 0, "the new design's sketch draws normal lines");
+        h.step(&json!({"key": "X"})).unwrap();
+        h.step(&json!({"key": "X"})).unwrap();
+        assert_eq!(mode(&h.app), 0, "switched on and off again here");
+        assert!(crate::documents::select_tab(&mut h.app, tab));
+        h.settle();
+        assert_eq!(mode(&h.app), 1, "the first design's sketch is still in construction mode");
     }
 
     #[test]

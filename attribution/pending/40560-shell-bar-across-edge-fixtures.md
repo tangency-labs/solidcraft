@@ -1,1 +1,0 @@
-| `crates/engine/src/tests/fixtures/shell-bar-across-edge-0.73.0.sc`, `crates/engine/src/tests/fixtures/shell-bar-across-edge-then-offset-face-0.73.0.sc` | SolidCraft | the block and bar of issue #40560, made from its numbers and shelled, one with an Offset Face after it, saved with SolidCraft 0.73.0 (#40560) | MIT OR Apache-2.0 |

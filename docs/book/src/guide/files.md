@@ -202,9 +202,10 @@ for projection and tolerance settings.
 Opening a STEP, IGES, FreeCAD, Rhino or Creo file creates a design with the file's bodies as a base feature, and
 inserting one adds them to the current design. Later features build on them. A FreeCAD file's
 sketches and features are rebuilt as SolidCraft features instead, so its dimensions can be edited;
-when one cannot be, its bodies come in as a base feature with its sketches beside them, and a
-warning says why, naming every feature type that is not rebuilt (Preferences ›
-General › FreeCAD files turns the rebuild off). A FreeCAD body that starts from a copy of another
+when one cannot be, its bodies come in as a base feature with its sketches beside them (those
+hidden in FreeCAD start hidden; in a file saved without a window, only those of them that another
+object was built from), and a warning says why, naming every feature type that is not
+rebuilt (Preferences › General › FreeCAD files turns the rebuild off). A FreeCAD body that starts from a copy of another
 object's shape (its BaseFeature) keeps that shape as a base feature when the file stores it as one
 solid, and the features after it are rebuilt on it. A copied object outside a PartDesign body is
 left out, with a warning, when FreeCAD hides it, whatever its type. A copied object that FreeCAD
@@ -529,6 +530,16 @@ body; a mesh of several separate bodies is refused. The painting and fitting com
 runs: holes filled over their own corners, doubled, flipped and stray facets put right. A mesh
 the repair cannot close is refused, naming the edges left.
 
+Before converting, scripts can run `mesh.check` with `{"body":"Scan"}` or omit `body` for
+the selected mesh. The reply names the source in its component, its triangle count and
+whether it is closed. The `repair` section shows what **Repair mesh first** would do.
+For example, `repair.triangles_added` counts estimated triangles filling holes.
+`repair.open_edges` and `repair.crowded_edges` count edges still meeting one or more
+than two triangles respectively. A sheet can stay open. When a pinched edge is found,
+`repair.first_pinched_edge` gives both endpoints in the owning component's coordinates
+in mm. A closed result alone does not prove that the shape is unchanged or that conversion
+will succeed. The check discards the trial mesh and leaves the timeline unchanged.
+
 **Replace source mesh** is on by default: the solid takes the mesh body's place and name. Untick
 it (`replace_source: false`) to keep the mesh and add the solid beside it as `<mesh> Solid`, where
 the mesh shows: a placement of the mesh is built into the new solid.
@@ -852,8 +863,8 @@ flat faces; `file.export` and `file.save_mesh` take `flat_faces: compact`.
 
 ## Default folders
 
-**Preferences → Design → Folders** sets where the save dialogs open. Both settings are empty by
-default. An empty setting keeps the old behaviour: the dialog opens in the folder you used last, or
+**Preferences → Design → Folders** sets where the save and insert dialogs open. The settings are
+empty by default. An empty setting keeps the old behaviour: the dialog opens in the folder you used last, or
 in the folder of the open design.
 
 - **Designs folder**: **Save** and **Save As** open here for a design that has never been saved.
@@ -861,11 +872,15 @@ in the folder of the open design.
 - **Exports folder**: **File → Export**, **Save As Mesh**, drawings and the other files SolidCraft
   saves open here. When you choose another folder in one of these dialogs, the next one opens in
   that folder until you quit or change the setting.
+- **Insert Design folder**, **Insert STEP folder** and **Insert Mesh folder**: the file window of that
+  command always opens here, for example in your own library of parts. You can still go anywhere else
+  in it.
 
 Type a folder or choose one with **Browse…**. **Clear** empties the setting. A folder that no longer
 exists is ignored, and the dialog opens in the folder you used last. The web app saves through the
 browser, so it has no folder settings. The control channel sets them with
-`ui.prefs {"designs_folder": "/home/sam/Designs", "exports_folder": "/home/sam/Prints"}`.
+`ui.prefs {"designs_folder": "/home/sam/Designs", "exports_folder": "/home/sam/Prints"}`, and the
+others as `insert_design_folder`, `insert_step_folder` and `insert_mesh_folder`.
 
 When **Save As** can't write to the folder you chose, the message names another one to try: your
 Designs folder, or your home folder. SolidCraft doesn't remember the folder that refused the save.
@@ -1168,6 +1183,14 @@ is saved normally.
 Programmatic callers can supply separate tolerances through the additive `regions`
 input to `canvas.to_sketch`. Independent adjustment in the interactive card is
 reserved for a future optional extension; it is not available in this version.
+
+### Lines, arcs and circles
+
+With **Lines, arcs and circles** on, the trace is a light sketch of the shapes the picture
+was drawn with: straight sides that meet in sharp corners, arcs that run smoothly into them,
+and a circle for a round hole. A free curve still becomes splines, as few as it takes to
+stay within about a pixel. The switch is off at first; then every curve and rounded corner
+is a chain of splines. The sizes are read from the picture, so check the ones that matter.
 
 ### Resolution and preview load
 

@@ -1,1 +1,0 @@
-blend: a three-edge corner fillet or chord round whose adjacent edges cross holes keeps its corner patch instead of omitting it across a split pass (#43975)

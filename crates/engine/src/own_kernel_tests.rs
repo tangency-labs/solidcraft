@@ -373,7 +373,11 @@ fn a_new_design_and_an_import_run_on_the_designs_kernel() {
         assert_eq!((mesh.doc.runs_on.name(), mesh.model.state().bodies.len()), (Some("probe"), 1));
         let mut step = Session::default();
         match step.execute("doc.open", &json!({"path": path("block.step")})) {
-            Ok(_) => assert_eq!((step.doc.runs_on.name(), step.model.state().bodies.len()), (Some("probe"), 0), "{:?}", step.model.results),
+            Ok(_) => {
+                assert_eq!((step.doc.runs_on.name(), step.model.state().bodies.len()), (Some("probe"), 0), "{:?}", step.model.results);
+                let refused = |r: &solidcraft_doc::FeatureResult| r.error.as_ref().is_some_and(|e| e.to_string().contains("probe"));
+                assert!(step.model.results.iter().any(refused), "the import is refused, not passed over: {:?}", step.model.results);
+            }
             Err(e) => assert!(e.to_string().contains("probe"), "{e}"),
         }
     });
@@ -468,6 +472,35 @@ fn a_kept_body_its_kernel_cant_read_is_left_out_by_name() {
     });
 }
 
+/// A kept body its kernel reads back otherwise than it was saved comes in with a warning that names it
+/// and says what differs. A form without measures says nothing.
+#[test]
+fn a_kept_body_that_reads_back_otherwise_warns() {
+    let probe = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+    probe.run(|| {
+        let mut s = on_the_probe();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Block"}));
+        let state = s.model.state();
+        let entry = [solidcraft_kernel::NativeRecordBody { name: "Block".into(), body: &state.bodies[0].body, issues: Vec::new() }];
+        let mut kept = (*solidcraft_kernel::records_from_bodies("Kept", &entry).unwrap().0).clone();
+        let warned = |kept: &solidcraft_kernel::ImportRecords| {
+            let read = solidcraft_kernel::records_import(kept).unwrap();
+            assert_eq!(read.bodies.len(), 1);
+            read.warnings.clone()
+        };
+        assert_eq!(warned(&kept), Vec::<String>::new());
+        // 1 mm higher: 150 mm³ for 125, and 170 mm² for 150.
+        kept.bodies[0].own_form.as_mut().unwrap().text = "0 0 0 5 5 6".into();
+        let words = warned(&kept);
+        assert_eq!(
+            words,
+            ["Block: kept by probe (probe 1), it now reads with volume 150 mm³, saved with 125 mm³; area 170 mm², saved with 150 mm²; another extent than it was saved with"]
+        );
+        kept.bodies[0].own_form.as_mut().unwrap().measured = None;
+        assert_eq!(warned(&kept), Vec::<String>::new());
+    });
+}
+
 /// A design on solidcore that links one with a body kept in another kernel's form can't take that body:
 /// it takes the others and names the one it lacks, when it is linked and when the link is updated.
 #[test]
@@ -556,6 +589,22 @@ fn a_recovered_design_opens_on_the_kernel_it_ran_on() {
         assert_eq!((kept.doc.runs_on.name(), kept.doc.runs_on.instead_of().map(|of| of.known)), (Some("solidcore"), Some(false)));
         let back = crate::recovery::restore_bytes(&crate::recovery::capture_bytes(&kept).unwrap(), None).unwrap();
         assert_eq!((back.doc.runs_on.name(), back.doc.runs_on.instead_of().map(|of| of.known)), (Some("solidcore"), Some(true)));
+    });
+}
+
+/// A linked design is built on the kernels of the design that asks for it: the program's, where that one
+/// runs on them, though designs opened by themselves have a kernel of their own.
+#[test]
+fn a_linked_design_goes_with_the_program_where_its_assembly_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("part.sc").to_string_lossy().into_owned();
+    let mut part = Session::default();
+    run(&mut part, "solid.box", a_block());
+    run(&mut part, "file.save", json!({"path": path}));
+    solidcraft_kernel::held_kernel::with_for_designs(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel), || {
+        let mut assembly = Session::default();
+        run(&mut assembly, "component.insert_design", json!({"path": path}));
+        assert_eq!((assembly.doc.runs_on.name(), assembly.model.state().bodies.len(), not_the_probes(&assembly).len()), (None, 1, 1));
     });
 }
 

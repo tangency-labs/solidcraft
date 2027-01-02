@@ -9,6 +9,9 @@
 //! clearance test `nearer(u)`: whether the offset's point at `u` is nearer to the source than the
 //! distance (`None` when the caller could not tell). The caller owns the curves and the test.
 
+use crate::prelude::*;
+use cad_values::Vec2;
+
 /// Halvings [`cut_back_free_ends`] narrows each cut down by, at most.
 pub const BISECTIONS: usize = 64;
 
@@ -77,6 +80,271 @@ pub fn cut_back_free_ends(
         .zip(&judged)
         .all(|(u, kept)| !(*u > lo && *u < hi) || *kept);
     between_kept.then_some((lo, hi))
+}
+
+/// The stretches of `lo..hi` an open offset keeps where it runs nearer to its source than the
+/// distance along the way, in order: each end of a stretch that is not `lo` or `hi` is on the kept
+/// side of its boundary, narrowed by bisection. `samples` are increasing parameters; those within
+/// `margin` of `lo` or `hi` are not judged, so an end may be a crossing, where the test is a tie.
+///
+/// `nearer` judges a point exactly. `deep` says whether it is nearer by more than a fit's error:
+/// a run of nearer samples none of which is deep is kept (a joint of two curves that is smooth
+/// but for a fraction of a degree makes one), unless it is all there is.
+///
+/// A sample `nearer` cannot judge counts as nearer and deep. Empty when nothing is kept.
+pub fn clear_stretches(
+    (lo, hi): (f64, f64),
+    samples: &[f64],
+    margin: f64,
+    nearer: impl Fn(f64) -> Option<bool>,
+    deep: impl Fn(f64) -> Option<bool>,
+) -> Vec<(f64, f64)> {
+    if lo.is_nan() || hi.is_nan() || hi <= lo {
+        return Vec::new();
+    }
+    let inside = |u: &f64| *u > lo + margin && *u < hi - margin;
+    let mut judged: Vec<(f64, bool)> = samples
+        .iter()
+        .copied()
+        .filter(inside)
+        .map(|u| (u, nearer(u).unwrap_or(true)))
+        .collect();
+    if judged.is_empty() {
+        let mid = (lo + hi) / 2.0;
+        judged.push((mid, nearer(mid).unwrap_or(true)));
+    }
+    if judged.iter().all(|(_, near)| *near) {
+        return Vec::new();
+    }
+    // Runs of samples judged alike; a shallow nearer run joins the kept ones round it.
+    let mut runs: Vec<(f64, f64, bool)> = Vec::new();
+    for run in judged.chunk_by(|a, b| a.1 == b.1) {
+        let (Some(first), Some(last)) = (run.first(), run.last()) else {
+            continue;
+        };
+        let near = first.1 && run.iter().any(|(u, _)| deep(*u).unwrap_or(true));
+        match runs.last_mut() {
+            Some(previous) if previous.2 == near => previous.1 = last.0,
+            _ => runs.push((first.0, last.0, near)),
+        }
+    }
+    let boundary = |mut kept: f64, mut near: f64| {
+        for _ in 0..BISECTIONS {
+            let mid = (kept + near) / 2.0;
+            if mid == kept || mid == near {
+                break;
+            }
+            if nearer(mid).unwrap_or(true) {
+                near = mid;
+            } else {
+                kept = mid;
+            }
+        }
+        kept
+    };
+    let mut out = Vec::new();
+    for (k, run) in runs.iter().enumerate().filter(|(_, run)| !run.2) {
+        let before = k.checked_sub(1).and_then(|k| runs.get(k));
+        let a = before.map_or(lo, |near| boundary(run.0, near.1));
+        let b = runs.get(k + 1).map_or(hi, |near| boundary(run.1, near.0));
+        if b > a {
+            out.push((a, b));
+        }
+    }
+    out
+}
+
+/// Parameters where an offset comes closest to a part of its source other than the point it is
+/// offset from, for every such approach that ends nearer than `distance`: a stretch that is too
+/// close but lies between two samples has its deepest point here.
+///
+/// `samples` are increasing parameters, `offset` and `source` the points of both curves at them,
+/// and `at` gives both at any parameter. The source within half a turn of a circle of radius
+/// `distance` from the offset's own foot is left out: a curve that nowhere bends tighter than that
+/// circle stays outside it for that long, and where it does bend tighter the offset folds, which
+/// the samples of a fold show.
+pub fn close_approaches(
+    distance: f64,
+    samples: &[f64],
+    offset: &[Vec2],
+    source: &[Vec2],
+    at: impl Fn(f64) -> Option<(Vec2, Vec2)>,
+) -> Vec<f64> {
+    const CHUNK: usize = 32;
+    const MOST: usize = 256;
+    // An arc between two samples is little longer than its chord.
+    const CHORD_TO_ARC: f64 = 1.1;
+    let n = samples.len();
+    if n < 3 || offset.len() != n || source.len() != n || !distance.is_finite() || distance <= 0.0 {
+        return Vec::new();
+    }
+    let step = |points: &[Vec2]| {
+        points
+            .iter()
+            .zip(points.iter().skip(1))
+            .map(|(p, q)| p.dist(*q))
+            .fold(0.0_f64, f64::max)
+    };
+    let reach = distance + step(offset) + step(source);
+    if !reach.is_finite() {
+        return Vec::new();
+    }
+    let mut run = 0.0;
+    let mut along = vec![0.0];
+    for (p, q) in source.iter().zip(source.iter().skip(1)) {
+        run += p.dist(*q);
+        along.push(run);
+    }
+    let boxes: Vec<(Vec2, Vec2)> = source
+        .chunks(CHUNK)
+        .map(|c| {
+            let first = c.first().copied().unwrap_or(Vec2::ZERO);
+            c.iter().fold((first, first), |(lo, hi), p| {
+                (
+                    Vec2::new(lo.x.min(p.x), lo.y.min(p.y)),
+                    Vec2::new(hi.x.max(p.x), hi.y.max(p.y)),
+                )
+            })
+        })
+        .collect();
+    let own = std::f64::consts::PI * distance;
+    // Each sample's nearest other part of the source: its distance and place in `source`.
+    let nearest: Vec<(f64, usize)> = offset
+        .iter()
+        .zip(&along)
+        .map(|(q, foot)| {
+            let mut best = (f64::INFINITY, 0);
+            for (c, (lo, hi)) in boxes.iter().enumerate() {
+                if q.x < lo.x - reach
+                    || q.x > hi.x + reach
+                    || q.y < lo.y - reach
+                    || q.y > hi.y + reach
+                {
+                    continue;
+                }
+                let first = c * CHUNK;
+                for j in first..(first + CHUNK).min(n) {
+                    let (Some(p), Some(s)) = (source.get(j), along.get(j)) else {
+                        continue;
+                    };
+                    let gap = p.dist(*q);
+                    if (s - foot).abs() > own && gap < best.0 && gap < reach {
+                        best = (gap, j);
+                    }
+                }
+            }
+            best
+        })
+        .collect();
+    let range = |lo: usize, hi: usize| {
+        samples
+            .get(lo)
+            .copied()
+            .zip(samples.get(hi.min(n - 1)).copied())
+    };
+    // The lowest gap from `q` to the source round its sample `j`.
+    let to_source = |q: Vec2, j: usize| {
+        range(j.saturating_sub(2), j + 2).map_or(f64::INFINITY, |vs| {
+            lowest(vs, |v| at(v).map_or(f64::INFINITY, |p| p.1.dist(q))).1
+        })
+    };
+    let approach = |us: (f64, f64), j: usize| {
+        lowest(us, |u| at(u).map_or(f64::INFINITY, |p| to_source(p.0, j)))
+    };
+    let mut out = Vec::new();
+    // Round a sample that is nearer than the ones beside it.
+    let mut searched = vec![false; n];
+    for (i, &(gap, j)) in nearest.iter().enumerate() {
+        let side = |k: Option<usize>| {
+            k.and_then(|k| nearest.get(k))
+                .map_or(f64::INFINITY, |s| s.0)
+        };
+        if !gap.is_finite() || gap > side(i.checked_sub(1)) || gap > side(Some(i + 1)) {
+            continue;
+        }
+        let first = i.saturating_sub(1);
+        searched
+            .iter_mut()
+            .skip(first)
+            .take(i + 1 - first)
+            .for_each(|s| *s = true);
+        let Some(us) = range(first, i + 1) else {
+            continue;
+        };
+        let (u, found) = approach(us, j);
+        if found < distance {
+            out.push(u);
+            if out.len() >= MOST {
+                return out;
+            }
+        }
+    }
+    // Between two samples that are both far enough, wherever the offset is long enough there to
+    // come too near and leave again: its gap changes by no more than the length it runs.
+    let mut between: Vec<(f64, usize)> = Vec::new();
+    for (i, (((a, ja), (b, jb)), (p, q))) in nearest
+        .iter()
+        .zip(nearest.iter().skip(1))
+        .zip(offset.iter().zip(offset.iter().skip(1)))
+        .enumerate()
+    {
+        let length = CHORD_TO_ARC * p.dist(*q);
+        if searched.get(i) != Some(&false) || !(a.is_finite() && b.is_finite()) {
+            continue;
+        }
+        let (a, b) = (a.min(to_source(*p, *ja)), b.min(to_source(*q, *jb)));
+        let lowest_possible = (a + b - length) / 2.0;
+        if a >= distance && b >= distance && lowest_possible < distance {
+            between.push((lowest_possible, i));
+        }
+    }
+    between.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, i) in between.into_iter().take(MOST) {
+        let (Some(us), Some((_, ja)), Some((_, jb))) =
+            (range(i, i + 1), nearest.get(i), nearest.get(i + 1))
+        else {
+            continue;
+        };
+        let mut found = approach(us, *ja);
+        if ja != jb {
+            let other = approach(us, *jb);
+            if other.1 < found.1 {
+                found = other;
+            }
+        }
+        if found.1 < distance && out.len() < MOST {
+            out.push(found.0);
+        }
+    }
+    out
+}
+
+/// The lowest value of `f` on a range where it has one valley, and where: golden section search,
+/// the ends included.
+fn lowest((mut a, mut b): (f64, f64), f: impl Fn(f64) -> f64) -> (f64, f64) {
+    const RATIO: f64 = 0.618_033_988_749_894_9;
+    let mut best = (a, f(a));
+    let mut take = |x: f64, y: f64| {
+        if y < best.1 {
+            best = (x, y);
+        }
+        y
+    };
+    take(b, f(b));
+    let (mut x, mut y) = (b - RATIO * (b - a), a + RATIO * (b - a));
+    let (mut fx, mut fy) = (take(x, f(x)), take(y, f(y)));
+    for _ in 0..40 {
+        if fx <= fy {
+            (b, y, fy) = (y, x, fx);
+            x = b - RATIO * (b - a);
+            fx = take(x, f(x));
+        } else {
+            (a, x, fx) = (x, y, fy);
+            y = a + RATIO * (b - a);
+            fy = take(y, f(y));
+        }
+    }
+    best
 }
 
 #[cfg(test)]
@@ -272,5 +540,93 @@ mod tests {
         .unwrap();
         assert!(lo >= 1.0 && lo - 1.0 < 1e-12, "{lo}");
         assert!(hi <= 6.0 && 6.0 - hi < 1e-12, "{hi}");
+    }
+
+    /// Two nearer stretches are cut out, one that only grazes the distance is not, and samples at
+    /// the ends are not judged.
+    #[test]
+    fn stretches_nearer_along_the_way_are_cut_out() {
+        let samples: Vec<f64> = (0..=100).map(|k| f64::from(k) / 10.0).collect();
+        let near = |u: f64| (2.05..=3.05).contains(&u) || (6.02..=6.13).contains(&u);
+        let graze = |u: f64| (8.0..=8.2).contains(&u);
+        let judge = |u: f64| Some(near(u) || graze(u) || u == 0.0 || u == 10.0);
+        let kept = clear_stretches((0.0, 10.0), &samples, 1e-5, judge, |u| Some(near(u)));
+        let expected = [(0.0, 2.05), (3.05, 6.02), (6.13, 10.0)];
+        assert_eq!(kept.len(), expected.len(), "{kept:?}");
+        for (k, e) in kept.iter().zip(expected) {
+            assert!(
+                (k.0 - e.0).abs() < 1e-9 && (k.1 - e.1).abs() < 1e-9,
+                "{kept:?}"
+            );
+        }
+        assert!(
+            clear_stretches((0.0, 1.0), &samples, 1e-5, |_| Some(true), |_| Some(false)).is_empty()
+        );
+        assert!(clear_stretches((1.0, 0.0), &samples, 1e-5, |_| None, |_| None).is_empty());
+        assert_eq!(
+            clear_stretches((0.0, 1.0), &[], 1e-5, |_| Some(false), |_| None),
+            [(0.0, 1.0)]
+        );
+    }
+
+    /// A source along the x axis whose far end comes back over the middle, 1.99 above it: the
+    /// offset at 1 above the axis is 0.99 from that end at one point only, between two samples.
+    #[test]
+    fn an_approach_between_samples_is_found() {
+        let source = |u: f64| match u {
+            u if u <= 20.0 => Vec2::new(u, 0.0),
+            u if u <= 24.0 => Vec2::new(20.0, u - 20.0),
+            u if u <= 34.03 => Vec2::new(44.0 - u, 4.0),
+            u => Vec2::new(9.97, 4.0 - (u - 34.03)),
+        };
+        let end = 34.03 + 2.01;
+        let at = |u: f64| {
+            let p = source(u);
+            Some((
+                if u <= 20.0 {
+                    Vec2::new(u, 1.0)
+                } else {
+                    Vec2::new(200.0 + u, 0.0)
+                },
+                p,
+            ))
+        };
+        let samples: Vec<f64> = (0..=180).map(|k| end * f64::from(k) / 180.0).collect();
+        let (offset, points): (Vec<_>, Vec<_>) = samples.iter().filter_map(|u| at(*u)).unzip();
+        let found = close_approaches(1.0, &samples, &offset, &points, at);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!((found[0] - 9.97).abs() < 1e-4, "{found:?}");
+        assert!(close_approaches(0.98, &samples, &offset, &points, at).is_empty());
+        assert!(close_approaches(f64::NAN, &samples, &offset, &points, at).is_empty());
+    }
+    /// The far part of the source comes down to 0.96 above the offset between two samples, while
+    /// the gaps at the samples themselves only shrink along the way: none is lower than both beside it.
+    #[test]
+    fn an_approach_between_samples_whose_gaps_only_shrink_is_found() {
+        let height = |x: f64| {
+            let across = 1.0 - 4.0 * (x - 4.5) * (x - 4.5);
+            let bump = 0.25 * across.max(0.0) * across.max(0.0);
+            1.3 - 0.02 * x - bump
+        };
+        let source = |u: f64| match u {
+            u if u <= 20.0 => Vec2::new(u, -1.0),
+            u if u <= 23.0 => Vec2::new(20.0, u - 21.0),
+            u if u < 33.0 => Vec2::new(43.0 - u, 2.0),
+            u => Vec2::new(43.0 - u, height(43.0 - u)),
+        };
+        let at = |u: f64| {
+            let q = if u <= 10.0 {
+                Vec2::new(u, 0.0)
+            } else {
+                Vec2::new(200.0 + u, 0.0)
+            };
+            Some((q, source(u)))
+        };
+        let samples: Vec<f64> = (0..=43).map(f64::from).collect();
+        let (offset, points): (Vec<_>, Vec<_>) = samples.iter().filter_map(|u| at(*u)).unzip();
+        let found = close_approaches(1.0, &samples, &offset, &points, at);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!((found[0] - 4.5).abs() < 0.05, "{found:?}");
+        assert!(close_approaches(0.95, &samples, &offset, &points, at).is_empty());
     }
 }

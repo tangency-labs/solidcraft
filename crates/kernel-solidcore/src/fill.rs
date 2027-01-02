@@ -18,8 +18,8 @@ use cad_geom::det::DetMath;
 use cad_geom::flat_loop::{FlatLoop, LoopOutline, draw, holed_outlines};
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::{ExactSurface, Starts};
-use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Curve2};
+use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::bspline::{HPoint, SplineError};
 use solidcraft_geom::fill_general::{Across, Station};
 use solidcraft_geom::fill_iso::{IsoEdge, IsoFill, IsoSpec};
@@ -33,6 +33,7 @@ use crate::history::{Change, EdgeOrigin, EdgeProv, FaceProv, History};
 use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
 use crate::surfaces::nearest_rim_edge;
 use crate::{KernelError, Result};
+use solidcore_nurbs::fill_mirror::{corner_clash, square_to};
 use solidcore_nurbs::loop_bulge::{past_patches, past_sheet, turning_joints};
 use solidcore_nurbs::loop_dome::{dome_loop, opens_inward};
 pub use solidcraft_kernel_api::op_values::{PastHeights, PatchReport, PatchSpec};
@@ -181,10 +182,10 @@ pub fn patch_parts<'a>(bodies: &[&'a Body], at: &[Vec3]) -> Result<Vec<&'a Body>
 
 /// [`patch_edges_across`] on picks that may lie on several closed loops apart from each other: one
 /// patch for each loop, in the order of the loops' first picks (#15922). `spec`'s edges with a
-/// continuity of their own go to the loop they are on, and its crown is each loop's own; points to
-/// pass through name no loop, so with several loops they are refused. `patch` fills one loop as
-/// [`patch_edges_across`] does and `sew` sews surfaces together: the caller's own, so that the
-/// kernel that holds the bodies makes each step.
+/// continuity of their own or in a mirror plane go to the loop they are on, and its crown is each
+/// loop's own; points to pass through name no loop, so with several loops they are refused.
+/// `patch` fills one loop as [`patch_edges_across`] does and `sew` sews surfaces together: the
+/// caller's own, so that the kernel that holds the bodies makes each step.
 ///
 /// # Errors
 /// Those of `patch` and `sew`, and points to pass through with several loops.
@@ -200,26 +201,23 @@ pub fn patch_loops_across_with(
         Ok(made) => return Ok(vec![made]),
         Err(refused) => refused,
     };
-    let Some(groups) = separate_loops(bodies, at, &spec.edges, sew)? else { return Err(refused) };
+    let Some(groups) = separate_loops(bodies, at, spec, sew)? else { return Err(refused) };
     if !spec.points.is_empty() {
         return Err(KernelError::Invalid("points to pass through need a patch on one loop of edges: patch the other loops on their own".into()));
     }
-    groups.into_iter().map(|(at, edges)| patch(bodies, &at, &PatchSpec { edges, ..spec.clone() })).collect()
+    groups.into_iter().map(|(at, edges, mirrors)| patch(bodies, &at, &PatchSpec { edges, mirrors, ..spec.clone() })).collect()
 }
 
-/// The picks of one loop, and its edges with a continuity of their own.
-type LoopPicks = (Vec<Vec3>, Vec<(Vec3, Continuity)>);
+/// The picks of one loop, its edges with a continuity of their own and those in a mirror plane.
+type LoopPicks = (Vec<Vec3>, Vec<(Vec3, Continuity)>, Vec<(Vec3, Option<Plane>)>);
 
-/// The picks `at` and the edges `own`, parted where their edges have no vertex in common, in the
-/// order of `at`; `None` where they are all of one piece, or a pick is on no edge (the fill then
-/// says so). An edge of `own` that no part holds goes to the first, where the fill refuses it.
-fn separate_loops(
-    bodies: &[&Body],
-    at: &[Vec3],
-    own: &[(Vec3, Continuity)],
-    sew: impl Fn(&[&Body]) -> Result<Body>,
-) -> Result<Option<Vec<LoopPicks>>> {
-    let Some(&first) = bodies.first().filter(|_| (2..=10_000).contains(&at.len()) && own.len() <= 10_000) else { return Ok(None) };
+/// The picks `at` and the edges `spec` names, parted where their edges have no vertex in common, in
+/// the order of `at`; `None` where they are all of one piece, or a pick is on no edge (the fill
+/// then says so). An edge of `spec` that no part holds goes to the first, where the fill refuses it.
+fn separate_loops(bodies: &[&Body], at: &[Vec3], spec: &PatchSpec, sew: impl Fn(&[&Body]) -> Result<Body>) -> Result<Option<Vec<LoopPicks>>> {
+    let Some(&first) = bodies.first().filter(|_| (2..=10_000).contains(&at.len()) && spec.edges.len().max(spec.mirrors.len()) <= 10_000) else {
+        return Ok(None);
+    };
     let sewn = match loop_owners(bodies, at) {
         Some(owners) => {
             let parts: Vec<&Body> = owners.iter().filter_map(|k| bodies.get(*k).copied()).collect();
@@ -249,8 +247,8 @@ fn separate_loops(
                     k += 1;
                 }
                 Some(to) => {
-                    let (v, (picks, _)) = parts.remove(k);
-                    if let Some((kept, (at, _))) = parts.get_mut(to) {
+                    let (v, (picks, ..)) = parts.remove(k);
+                    if let Some((kept, (at, ..))) = parts.get_mut(to) {
                         kept.extend(v);
                         at.extend(picks);
                     }
@@ -258,20 +256,29 @@ fn separate_loops(
             }
         }
         match joined.and_then(|k| parts.get_mut(k)) {
-            Some((v, (picks, _))) => {
+            Some((v, (picks, ..))) => {
                 v.extend(vertices);
                 picks.push(*p);
             }
-            None => parts.push((vertices.to_vec(), (vec![*p], Vec::new()))),
+            None => parts.push((vertices.to_vec(), (vec![*p], Vec::new(), Vec::new()))),
         }
     }
     if parts.len() < 2 {
         return Ok(None);
     }
-    for (p, g) in own {
-        let k = ends(*p).and_then(|ends| parts.iter().position(|(v, _)| ends.iter().any(|x| v.contains(x)))).unwrap_or(0);
-        if let Some((_, (_, edges))) = parts.get_mut(k) {
+    let part_of = |parts: &[(Vec<u32>, LoopPicks)], p: Vec3| {
+        ends(p).and_then(|ends| parts.iter().position(|(v, _)| ends.iter().any(|x| v.contains(x)))).unwrap_or(0)
+    };
+    for (p, g) in &spec.edges {
+        let k = part_of(&parts, *p);
+        if let Some((_, (_, edges, _))) = parts.get_mut(k) {
             edges.push((*p, *g));
+        }
+    }
+    for (p, plane) in &spec.mirrors {
+        let k = part_of(&parts, *p);
+        if let Some((_, (.., mirrors))) = parts.get_mut(k) {
+            mirrors.push((*p, *plane));
         }
     }
     Ok(Some(parts.into_iter().map(|(_, picks)| picks).collect()))
@@ -326,26 +333,106 @@ pub fn patch_edges_report(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<
     let record = crate::native::shared_brep_record(body)?;
     let chain = picked_loop(&record, at, pick_reach(body))?;
     let mut orders = vec![spec.continuity; chain.len()];
-    for (p, g) in &spec.edges {
+    let place = |p: &Vec3| -> Result<usize> {
         let (_, e) = nearest_rim_edge(&record, *p, pick_reach(body)).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
-        let k = chain.iter().position(|c| c.0 == e).ok_or_else(|| KernelError::Invalid("a continuity pick is not on an edge of the loop".into()))?;
-        if let Some(slot) = orders.get_mut(k) {
+        chain.iter().position(|c| c.0 == e).ok_or_else(|| KernelError::Invalid("a continuity pick is not on an edge of the loop".into()))
+    };
+    for (p, g) in &spec.edges {
+        if let Some(slot) = orders.get_mut(place(p)?) {
             *slot = *g;
+        }
+    }
+    let mut mirrors = vec![None; chain.len()];
+    for (p, plane) in &spec.mirrors {
+        let k = place(p)?;
+        if let (Some(slot), Some(order)) = (mirrors.get_mut(k), orders.get_mut(k)) {
+            *slot = Some(leaves_mirror(&record, &chain, k, *plane)?);
+            *order = Continuity::G1;
         }
     }
     if spec.crown != 0.0 && orders.iter().all(|g| *g == Continuity::G0) {
         return Err(KernelError::Invalid("not supported yet: a crown on a patch through points with no g1 or higher edge".into()));
     }
-    general_fill(body, &record, &chain, &orders, &spec.points, spec.crown, 1)
+    general_fill(body, &record, &chain, (&orders, &mirrors), &spec.points, spec.crown, 1)
 }
 
+/// The unit direction the patch leaves the mirror plane of the loop's edge `k` in: square to
+/// `plane`, or with none to the plane the edge lies in, to the side of it the loop's other edges
+/// are on.
+fn leaves_mirror(record: &b::Brep, chain: &[(usize, bool)], k: usize, plane: Option<Plane>) -> Result<Vec3> {
+    /// Points of an edge its plane is found from.
+    const SPANS: u32 = 256;
+    let mut own = None;
+    let mut others = Vec::new();
+    for (i, (side, edge)) in loop_sides(record, chain)?.iter_mut().zip(chain).enumerate() {
+        let points = (0..=SPANS).map(|j| side.point(f64::from(j) / f64::from(SPANS))).collect::<Option<Vec<_>>>();
+        let points = points.ok_or_else(|| KernelError::Invalid("an edge of the loop has no point there".into()))?;
+        let edge = crate::boundary_network::mirror_edge(record, std::slice::from_ref(edge), points)?;
+        if i == k { own = Some(edge) } else { others.push(edge) }
+    }
+    let own = own.ok_or_else(|| KernelError::Failed("patch: the mirrored edge".into()))?;
+    crate::boundary_network::mirror_direction("the patch's mirrored edge", &own, &others, plane)
+}
+
+/// Refuses a loop whose edges at a corner of a mirrored edge can't have what they ask both: the
+/// patch leaves the mirror plane square, so the edge that meets the mirrored one must reach the
+/// plane in the patch's tangent plane there, and a face beside that edge must share that plane.
+fn refuse_mirror_corners(record: &b::Brep, chain: &[(usize, bool)], beside: &[Option<Neighbour>]) -> Result<()> {
+    let sides = loop_sides(record, chain)?;
+    let n = chain.len();
+    let mirrored = |k: usize| matches!(beside.get(k), Some(Some(Neighbour::Mirror(_))));
+    // What the edge `k` asks at an end of its interval, `last` its end in the loop's direction.
+    let asks = |k: usize, last: bool| -> Result<Option<Across>> {
+        let (Some(&(e, _)), Some(Some(side))) = (chain.get(k), beside.get(k)) else { return Ok(None) };
+        let [a, z] = record.edges.get(e).ok_or_else(|| KernelError::Failed("patch: edge reference".into()))?.interval;
+        side.across(record, if last { z } else { a })
+    };
+    for k in 0..n {
+        let before = (k + n - 1) % n;
+        if !(mirrored(k) || mirrored(before)) {
+            continue;
+        }
+        let (Some(one), Some(two)) = (sides.get(before), sides.get(k)) else { continue };
+        let (Some(arrive), Some(leave)) = (one.direction(1.0), two.direction(0.0)) else { continue };
+        let clash = corner_clash([(arrive, asks(before, true)?), (leave, asks(k, false)?)]);
+        // The edge that meets a mirrored one, and all else that keeps the corner from both.
+        let [first, second] = clash.leans;
+        let edge = if mirrored(k) { first } else { 0.0 }.max(if mirrored(before) { second } else { 0.0 }).to_degrees();
+        let all = first.max(second).max(clash.apart).to_degrees();
+        if all <= MIRROR_CORNER_TOL_DEG {
+            continue;
+        }
+        let mm = |v: f64| (v * 1000.0).round() / 1000.0 + 0.0;
+        let at = format!("({:.3}, {:.3}, {:.3})", mm(two.start.x), mm(two.start.y), mm(two.start.z));
+        return Err(KernelError::Invalid(if edge > MIRROR_CORNER_TOL_DEG {
+            format!(
+                "patch: at the corner {at} an edge of the loop reaches the mirror plane {edge:.3}° off a right angle, so the patch can't both follow that edge and leave the plane square: change the edge there"
+            )
+        } else {
+            format!(
+                "patch: at the corner {at} the face beside an edge of the loop reaches the mirror plane {all:.3}° off a right angle, so the patch can't both be tangent to that face and leave the plane square: change the face there, or give that edge g0"
+            )
+        }));
+    }
+    Ok(())
+}
+
+/// How far (degrees) the edges at a corner of a mirrored edge may be from what they ask there: half
+/// the 0.01° that the patch and its mirror image may meet at.
+const MIRROR_CORNER_TOL_DEG: f64 = 0.005;
+
+/// How far (degrees) the normal of a patch with a mirrored edge may be from what its loop asks. The
+/// patch and its mirror image meet at twice this.
+const MIRROR_ANGLE_TOL_DEG: f64 = 0.0025;
+
 /// The general fill of the loop `chain` of the record's edges, edge `k` meeting the face beside it
-/// with `orders[k]` (module docs), its patches of degree `least_degree` or more.
+/// with `orders[k]` (module docs), or leaving its mirror plane in the direction `mirrors[k]`, its
+/// patches of degree `least_degree` or more.
 fn general_fill(
     body: &Body,
     record: &b::Brep,
     chain: &[(usize, bool)],
-    orders: &[Continuity],
+    (orders, mirrors): (&[Continuity], &[Option<Vec3>]),
     points: &[Vec3],
     crown: f64,
     least_degree: usize,
@@ -369,10 +456,18 @@ fn general_fill(
         .collect::<Result<_>>()?;
     let edges: Vec<IsoEdge> = pieces.iter().map(|p| iso_edge(record, p)).collect::<Result<_>>()?;
     let size = body.size().max(solidcraft_geom::LINEAR_TOL);
-    let mut beside: Vec<Option<Beside>> = Vec::with_capacity(pieces.len());
-    for p in &pieces {
-        let order = chain.iter().position(|&(e, _)| e == p.edge).and_then(|k| orders.get(k)).copied().unwrap_or(Continuity::G0);
-        beside.push(if order == Continuity::G0 { None } else { Some(Beside::new(record, p.edge, p.forward, order, size)?) });
+    let mut beside: Vec<Option<Neighbour>> = Vec::with_capacity(pieces.len());
+    for (k, p) in pieces.iter().enumerate() {
+        let order = orders.get(k).copied().unwrap_or(Continuity::G0);
+        beside.push(match mirrors.get(k).copied().flatten() {
+            Some(toward) => Some(Neighbour::Mirror(MirrorEdge { edge: p.edge, forward: p.forward, toward })),
+            None if order == Continuity::G0 => None,
+            None => Some(Neighbour::Face(Box::new(Beside::new(record, p.edge, p.forward, order, size)?))),
+        });
+    }
+    let mirrored = mirrors.iter().any(Option::is_some);
+    if mirrored {
+        refuse_mirror_corners(record, chain, &beside)?;
     }
     let mut across = |k: usize, ts: &[f64]| -> std::result::Result<Vec<Option<Across>>, String> {
         match beside.get(k) {
@@ -383,7 +478,7 @@ fn general_fill(
     };
     let spec = IsoSpec {
         tol: face_tolerance(body),
-        angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(),
+        angle_tol: if mirrored { MIRROR_ANGLE_TOL_DEG } else { PATCH_ANGLE_TOL_DEG }.to_radians(),
         crown,
         crease_free: false,
         corner_turn: CORNER_TURN_DEG.to_radians(),
@@ -733,6 +828,39 @@ fn iso_edge(record: &b::Brep, piece: &Piece) -> Result<IsoEdge> {
     Ok(IsoEdge { degree, knots, points, weights })
 }
 
+/// What the patch meets across an edge of its loop with G1 or more.
+enum Neighbour {
+    Face(Box<Beside>),
+    Mirror(MirrorEdge),
+}
+
+impl Neighbour {
+    /// The neighbour's conditions at parameter `t` of the loop's edge ([`Beside::across`]).
+    fn across(&self, record: &b::Brep, t: f64) -> Result<Option<Across>> {
+        match self {
+            Neighbour::Face(face) => face.across(record, t),
+            Neighbour::Mirror(edge) => Ok(edge_run(record, edge.edge, edge.forward, t)?.and_then(|(_, along)| square_to(edge.toward, along))),
+        }
+    }
+}
+
+/// An edge of the loop in a mirror plane, which the patch leaves in the unit direction `toward`.
+struct MirrorEdge {
+    edge: usize,
+    forward: bool,
+    toward: Vec3,
+}
+
+/// The point of edge `e` at parameter `t` of the loop's edge (its `IsoEdge`, whose parameter is the
+/// edge's reversed where the loop runs against it), and the edge's derivative there, run the loop's
+/// way. `None` where the edge has none there.
+fn edge_run(record: &b::Brep, e: usize, forward: bool, t: f64) -> Result<Option<(Vec3, Vec3)>> {
+    let edge = record.edges.get(e).ok_or_else(|| KernelError::Failed("patch: edge reference".into()))?;
+    let [a, z] = edge.interval;
+    let curve = ExactCurve::read(edge.parameters()).map_err(|e| KernelError::Invalid(e.to_string()))?;
+    Ok(curve.derivs(if forward { t } else { a + z - t }).map(|(p, d)| (p, d * if forward { 1.0 } else { -1.0 })))
+}
+
 /// The face beside a G1 … G4 edge, read at points of the edge: its record surface, which side of
 /// it is outward, whether its boundary runs the edge the loop's way, and how much of it is read
 /// (`order`: its tangent plane for G1, and its jet to that order above). `starts` keeps the
@@ -793,12 +921,8 @@ impl Beside {
     /// (`solidcraft_geom::linkage::surface_jet`, on the frame of the boundary and the leave
     /// direction). `None` where the edge has no tangent there.
     fn across(&self, record: &b::Brep, t: f64) -> Result<Option<Across>> {
-        let edge = record.edges.get(self.edge).ok_or_else(|| KernelError::Failed("patch: edge reference".into()))?;
-        let [a, z] = edge.interval;
-        let tau = if self.forward { t } else { a + z - t };
-        let curve = ExactCurve::read(edge.parameters()).map_err(|e| KernelError::Invalid(e.to_string()))?;
-        let Some((p, d)) = curve.derivs(tau) else { return Ok(None) };
-        let Some(tangent) = (d * if self.forward { 1.0 } else { -1.0 }).normalized() else { return Ok(None) };
+        let Some((p, run)) = edge_run(record, self.edge, self.forward, t)? else { return Ok(None) };
+        let Some(tangent) = run.normalized() else { return Ok(None) };
         let uv = self
             .surface
             .project_with(&self.starts, p, None, self.reach)
@@ -830,7 +954,7 @@ fn continuity_order(g: Continuity) -> usize {
 
 /// The normal curvature of a surface at `uv` along the unit tangent `w`: `n·r''` of the unit-speed
 /// curve on it leaving that way (the second fundamental form, exact second derivatives).
-fn normal_curvature(s: &ExactSurface, uv: [f64; 2], n: Vec3, w: Vec3) -> Result<f64> {
+pub(crate) fn normal_curvature(s: &ExactSurface, uv: [f64; 2], n: Vec3, w: Vec3) -> Result<f64> {
     let fail = || KernelError::Failed("patch: the face beside an edge has no curvature there".into());
     let (_, ru, rv) = s.derivs(uv[0], uv[1]).ok_or_else(fail)?;
     let (ruu, ruv, rvv) = s.second(uv[0], uv[1]).ok_or_else(fail)?;
@@ -981,7 +1105,7 @@ fn fill_chain_report(body: &Body, record: &b::Brep, chain: &[(usize, bool)], cro
         }
         None => {
             let tol = face_tolerance(body);
-            let general = |least_degree| general_fill(body, record, chain, &vec![Continuity::G0; chain.len()], &[], 0.0, least_degree);
+            let general = |least_degree| general_fill(body, record, chain, (&vec![Continuity::G0; chain.len()], &[]), &[], 0.0, least_degree);
             let mut point = |k: usize, t: f64| sides.get_mut(k).and_then(|s| s.point(t));
             let dome = sheet.map(|s| dome_loop(chain.len(), &mut point, tol, crown, s.contact));
             if let Some(Ok(dome)) = &dome {

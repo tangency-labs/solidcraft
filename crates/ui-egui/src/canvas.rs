@@ -29,6 +29,7 @@ mod main_size;
 mod main_size_tests;
 pub(crate) mod pattern_handles;
 pub(crate) mod size_arrows;
+mod weld_sizes;
 
 /// The offset handle's exact normal, kept for the one face and model currently drawn.
 struct OffsetHandleNormal {
@@ -743,18 +744,36 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     }
     // While OK computes, the inputs hold what it computes: no arrow to drag, no box to type in.
     let sketch_move_id = egui::Id::unique(crate::sketch_move_ui::TRIAD_ID);
+    let cancel_triads = |ctx: &egui::Context| {
+        crate::gizmo::cancel(ctx, sketch_move_id);
+        for id in ["sc_move_triad", crate::dialogs_capture::TRIAD_ID] {
+            crate::gizmo::cancel(ctx, egui::Id::unique(id));
+        }
+    };
     if app.applying.is_some() {
-        crate::gizmo::cancel(ui.ctx(), sketch_move_id);
+        cancel_triads(ui.ctx());
+        // The dialog comes back when OK fails: a drag that was under way must not go on then.
+        if let Some(d) = app.dialog.as_mut() {
+            if matches!(d.kind, Kind::Move { .. }) {
+                crate::dialogs_move::end_drag(d);
+            }
+            crate::dialogs_capture::end_drag(d);
+        }
         return;
     }
     quick_measure_paths(app, ui, painter, proj);
     let Some(mut d) = app.dialog.take() else {
-        crate::gizmo::cancel(ui.ctx(), sketch_move_id);
+        cancel_triads(ui.ctx());
         return;
     };
     own_box_drag(ui.ctx(), d.opened);
     if matches!(d.kind, Kind::Assembly(_)) {
         crate::dialogs_assembly::overlay(app, painter, proj, &mut d);
+        app.dialog = Some(d);
+        return;
+    }
+    if let Kind::CheckBody(k) = &d.kind {
+        crate::dialogs_check_body::overlay(app, painter, proj, k);
         app.dialog = Some(d);
         return;
     }
@@ -813,17 +832,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     }
     // Capture Position: Move/Copy's triad on the part, where the feature puts it.
     if matches!(d.kind, Kind::CapturePosition(_)) {
-        if let Some(t) = crate::dialogs_capture::triad(app, &d)
-            && let Some(g) = crate::gizmo::show(
-                ui,
-                painter,
-                proj,
-                egui::Id::unique(crate::dialogs_capture::TRIAD_ID),
-                &t,
-                snap_step(app.cam.half_height(), grid_ctx),
-            )
-        {
-            crate::dialogs_capture::drag(app, &mut d, g, grid_ctx);
+        let id = egui::Id::unique(crate::dialogs_capture::TRIAD_ID);
+        if let Some(t) = crate::dialogs_capture::triad(app, &d) {
+            if let Some(g) = crate::gizmo::show(ui, painter, proj, id, &t, snap_step(app.cam.half_height(), grid_ctx)) {
+                crate::dialogs_capture::drag(app, &mut d, g, grid_ctx);
+            }
+        } else {
+            crate::gizmo::cancel(ui.ctx(), id);
+            crate::dialogs_capture::end_drag(&mut d);
         }
         app.dialog = Some(d);
         return;
@@ -852,6 +868,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
                 // A click on a handle, with no drag, still shows the value it drives.
                 released = crate::dialogs_move::show_handle_value(app, &mut d, handle);
             }
+        } else {
+            crate::gizmo::cancel(ui.ctx(), triad_id);
+            crate::dialogs_move::end_drag(&mut d);
         }
         // Read the triad again after the drag, so the box follows it in the same frame. Move
         // types with no triad put the box on the picked bodies, or beside Rotate's handle
@@ -1024,6 +1043,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         }
     }
     weld_extent_arrows(app, ui, painter, proj, &mut d);
+    weld_sizes::show(app, ui, painter, proj, &mut d);
     weld_sections_view(app, ui, painter, proj, &mut d);
     weld_corners_view(ui, painter, proj, &mut d);
     if let Some((base, dir)) = anchor(app, &d)
@@ -2426,6 +2446,17 @@ fn value_box_noted(
     value_box_full(ui, ids, label, value, (at, egui::Align2::LEFT_TOP), (select_all, false), (hint, note), place);
 }
 
+fn typed_box_id() -> egui::Id {
+    egui::Id::unique("sc_canvas_typed_box")
+}
+
+/// The label of the value box in the view that has the keyboard, untranslated. The form's row for the
+/// same value mostly has it too (`dialogs::row_of_box`).
+pub(crate) fn typed_box(ctx: &egui::Context) -> Option<String> {
+    let (id, label) = ctx.data(|d| d.get_temp::<(egui::Id, String)>(typed_box_id()))?;
+    ctx.memory(|m| m.has_focus(id)).then_some(label)
+}
+
 fn box_dropped_id() -> egui::Id {
     egui::Id::unique("sc_canvas_box_dropped")
 }
@@ -2732,6 +2763,9 @@ fn value_box_full(
                     let mut st = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
                     st.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
                     st.store(ui.ctx(), id);
+                }
+                if ui.memory(|m| m.has_focus(id)) {
+                    ui.data_mut(|d| d.insert_temp(typed_box_id(), (id, label.to_owned())));
                 }
                 if let Some(note) = note {
                     ui.label(egui::RichText::new(note).color(t.text_dim).size(solidcraft_theme::Tokens::get().font_caption));
@@ -3356,7 +3390,10 @@ fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
     // an empty start is the run's end, as the panel saves it
     let length_of =
         |v: &str| crate::length_input::eval(doc, if v.trim().is_empty() { "0" } else { v }, ValueKind::Length).ok().filter(|v| v.is_finite());
-    if let Some(start) = length_of(&p.extent_start) {
+    // (an end between limits has no arrow: what was picked there gives it, W32)
+    if p.limits.from.picked.is_none()
+        && let Some(start) = length_of(&p.extent_start)
+    {
         let id = egui::Id::unique("sc_weld_extent_start");
         drag_arrow_looked(
             doc,
@@ -3376,7 +3413,9 @@ fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
         }
     }
     let base = a + n * length_of(&p.extent_start).unwrap_or(0.0).max(0.0);
-    if let (Some(length), Some(ls)) = (length_of(&p.extent_length), proj.to_screen(base)) {
+    if p.limits.to.picked.is_none()
+        && let (Some(length), Some(ls)) = (length_of(&p.extent_length), proj.to_screen(base))
+    {
         let line = ArrowLine {
             base,
             bs: ls,
@@ -3394,7 +3433,11 @@ fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
             wall: None,
         };
         let id = egui::Id::unique("sc_weld_extent_length");
-        drag_arrow_to(doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, &mut p.extent_length, second_inks());
+        let drawn = drag_arrow_to(doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, &mut p.extent_length, second_inks());
+        // (the size's arrow takes the shared name after this)
+        if let Some((head, ..)) = drawn {
+            crate::scenario::publish_handle("sc_weld_extent_length", head);
+        }
     }
 }
 
@@ -3526,14 +3569,16 @@ fn weld_extent_on_path(
     };
     let worded = |v: f64, free: bool| if free { format_len(doc, v) } else { format_len_drag(doc, v, step, decimals) };
     let t = Tokens::get();
-    if let Some(start) = length_of(&p.extent_start)
+    if p.limits.from.picked.is_none()
+        && let Some(start) = length_of(&p.extent_start)
         && let Some((to, free)) = arrow("sc_weld_extent_start", start, [t.manipulator, t.accent])
     {
         // something of the path is left to weld
         p.extent_start = worded(to.min(total - step).max(0.0), free);
     }
     let start = length_of(&p.extent_start).unwrap_or(0.0).max(0.0);
-    if let Some(length) = length_of(&p.extent_length)
+    if p.limits.to.picked.is_none()
+        && let Some(length) = length_of(&p.extent_length)
         && let Some((to, free)) = arrow("sc_weld_extent_length", start + length, second_inks())
     {
         p.extent_length = worded((to - start).max(if free { 1e-3 } else { step }), free);
@@ -3544,7 +3589,7 @@ fn weld_extent_on_path(
 /// How far along the screen path `screen` the pointer drags an arrow now `at`: the path's nearest
 /// point, of the part within `reach` of it. Where a closed path's ends meet, or a path passes
 /// itself, the arrow then goes on along its own stretch and does not jump to the other.
-fn path_drag_to(screen: &[(f64, Option<Pos2>)], at: f64, reach: f64, pointer: Pos2) -> Option<f64> {
+pub(crate) fn path_drag_to(screen: &[(f64, Option<Pos2>)], at: f64, reach: f64, pointer: Pos2) -> Option<f64> {
     let near: Vec<(f64, Option<Pos2>)> = screen.iter().copied().filter(|(s, _)| (s - at).abs() <= reach).collect();
     path_position_near(&near, pointer)
 }
@@ -3675,6 +3720,8 @@ fn weld_sections_view(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
             let [a, b] = run.map(|q| proj.to_screen(Vec3::new(q[0], q[1], q[2])));
             a.zip(b).is_none_or(|(a, b)| to_segment(c, a, b) <= RUN_REACH)
         })
+        // (tacks round a ring lie off the line from the first to the last: a box ticked there ended the ticking)
+        && lines.iter().all(|&(_, a, b, _)| to_segment(c, a, b) > RUN_REACH)
     {
         (p.section_picked, p.skipping) = (None, false);
     }
@@ -4185,7 +4232,8 @@ fn radius_spline_handles(
     });
     if let Some((p, u)) = near {
         crate::scenario::publish_handle("fillet_curve", p);
-        if ui.interact(egui::Rect::from_center_size(p, vec2(12.0, 12.0)), egui::Id::unique("sc_fillet_curve"), egui::Sense::click()).double_clicked()
+        if crate::motion::over_views(ui, egui::Rect::from_center_size(p, vec2(12.0, 12.0)), egui::Id::unique("sc_fillet_curve"), egui::Sense::click())
+            .double_clicked()
         {
             edit = Some(Edit::Insert(u));
         }
@@ -4958,7 +5006,7 @@ fn draw_revolve(
     } else if let Kind::Revolve { angle, .. } = &mut d.kind {
         let dragging = *angle != angle_before;
         let place = BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) };
-        value_box(ui, solidcraft_ui_text::tr_label("Angle"), angle, box_at, focus || dragging, place);
+        value_box(ui, "Angle", angle, box_at, focus || dragging, place);
     }
 }
 
@@ -5576,7 +5624,10 @@ pub(crate) fn normal_arrows(app: &SolveApp, d: &Dialog) -> Vec<(Vec3, Vec3)> {
     };
     let st = crate::open_meshing::session_world(&app.session);
     let mut out = Vec::new();
-    for item in d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default() {
+    // Thicken's surfaces, and the faces of solids beside them.
+    let faces =
+        d.inputs.iter().skip(1).filter(|i| matches!(d.kind, Kind::Surface(Surf::Thicken { .. })) && i.label == crate::dialogs_surface::THICKEN_FACES);
+    for item in d.inputs.first().into_iter().chain(faces).flat_map(|i| i.items.iter()) {
         let (name, picks) = match item {
             Sel::Face { body, index, point } => (body, vec![(*index, *point)]),
             Sel::Body { name } => (name, st.body(name).map(|b| face_spots(&b.body)).unwrap_or_default()),
@@ -6612,6 +6663,10 @@ mod tests {
         let seam = egui::pos2(0.0, 0.0);
         assert_eq!(path_drag_to(&square, 390.0, 100.0, seam), Some(400.0));
         assert_eq!(path_drag_to(&square, 10.0, 100.0, seam), Some(0.0));
+        // The box to skip a tack is on the weld: 18 + 7 up and 7 across is 26 from the tack's middle.
+        let tack = egui::pos2(50.0, 50.0);
+        let tick = section_checkbox(tack, tack);
+        assert!([tick.left_top(), tick.right_top()].into_iter().all(|c| to_segment(c, tack, tack) <= RUN_REACH));
     }
 }
 
