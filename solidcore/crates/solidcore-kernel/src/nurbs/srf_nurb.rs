@@ -511,11 +511,29 @@ impl<const N: usize> SpanKnots<N> {
         t: f64,
         side: Side,
         op: &'static str,
+        hint: Option<&SpanHint>,
     ) -> Result<(usize, Self)> {
         if degree >= N {
             return Err(oob(op));
         }
-        let span = KnotVector::new(uk, m)?.find_span(degree, t, side)?;
+        let vector = KnotVector::new(uk, m)?;
+        // A knot vector with exactly one span always returns the degree,
+        // including either endpoint. No search or mutable hint is required.
+        let one_span = degree.checked_mul(2).and_then(|n| n.checked_add(1)) == Some(m);
+        let known = if one_span {
+            Some(degree)
+        } else {
+            hint.and_then(|h| h.interior(uk, m, degree, t))
+        };
+        let span = if let Some(span) = known {
+            span
+        } else {
+            let span = vector.find_span(degree, t, side)?;
+            if let Some(h) = hint {
+                h.index.store(span, std::sync::atomic::Ordering::Relaxed);
+            }
+            span
+        };
         let at = |i: usize| uk.get(i).copied();
         let (mut low, mut high) = ([0.0_f64; N], [0.0_f64; N]);
         for (j, (lo, hi)) in low.iter_mut().zip(&mut high).enumerate().take(degree + 1) {
@@ -925,31 +943,127 @@ fn derivative_matrix<const N: usize, R: AsMut<[Vec3]>, A: Fn(usize) -> Result<f6
     Ok(())
 }
 
+/// A last-span hint for a validated, nondecreasing knot vector.
+#[derive(Debug)]
+struct SpanHint {
+    valid: bool,
+    index: std::sync::atomic::AtomicUsize,
+}
+
+impl SpanHint {
+    fn new(knots: &[f64], m: usize, degree: usize) -> Self {
+        let valid = knots.get(..=m).is_some_and(|k| {
+            m.checked_sub(degree).is_some_and(|end| end > degree)
+                && k.iter().all(|x| x.is_finite())
+                && k.iter().zip(k.iter().skip(1)).all(|(a, b)| a <= b)
+        });
+        Self {
+            valid,
+            index: std::sync::atomic::AtomicUsize::new(usize::MAX),
+        }
+    }
+}
+
+impl Clone for SpanHint {
+    fn clone(&self) -> Self {
+        Self {
+            valid: self.valid,
+            index: std::sync::atomic::AtomicUsize::new(usize::MAX),
+        }
+    }
+}
+
+impl PartialEq for SpanHint {
+    fn eq(&self, _other: &Self) -> bool {
+        // An evaluation hint is unrelated to the value of the Euclidean control net.
+        true
+    }
+}
+
+impl SpanHint {
+    fn interior(&self, knots: &[f64], m: usize, degree: usize, t: f64) -> Option<usize> {
+        if !self.valid {
+            return None;
+        }
+        let index = self.index.load(std::sync::atomic::Ordering::Relaxed);
+        if index < degree || index >= m.checked_sub(degree)? {
+            return None;
+        }
+        let lo = *knots.get(index)?;
+        let hi = *knots.get(index + 1)?;
+        (lo < t && t < hi).then_some(index)
+    }
+}
+
 /// A surface's control points divided by their weights, with the weights, row by row
 /// ([`Surface::euclid_net`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct EuclidNet {
     points: Vec<Vec<Vec3>>,
     weights: Vec<Vec<f64>>,
+    hints: [SpanHint; 2],
+}
+
+type SpanRows<'a, const NU: usize> = ([&'a [f64]; NU], [&'a [Vec3]; NU]);
+
+impl EuclidNet {
+    /// The control rows of a span are immutable and already divided by their
+    /// weights. Borrow the slices instead of copying each point at every UV.
+    fn span_rows<const NU: usize>(
+        &self,
+        first_u: usize,
+        first_v: usize,
+        pu: usize,
+        qu: usize,
+        op: &'static str,
+    ) -> Result<SpanRows<'_, NU>> {
+        let mut weights: [&[f64]; NU] = [&[]; NU];
+        let mut points: [&[Vec3]; NU] = [&[]; NU];
+        for (i, (w, p)) in weights.iter_mut().zip(&mut points).take(pu + 1).enumerate() {
+            *w = self
+                .weights
+                .get(first_u + i)
+                .and_then(|r| r.get(first_v..=first_v + qu))
+                .ok_or_else(|| oob(op))?;
+            *p = self
+                .points
+                .get(first_u + i)
+                .and_then(|r| r.get(first_v..=first_v + qu))
+                .ok_or_else(|| oob(op))?;
+        }
+        Ok((weights, points))
+    }
 }
 
 /// What a surface's first derivatives read of it along the line at one `u`, over one v knot
-/// span: the basis functions of the u span at that `u` and their derivatives, the v span's
-/// knots, and the span's control points. The degrees are below `NU` and `NV`.
+/// span: the basis functions of the u span at that `u` and their derivatives, and the
+/// v span's knots. The degrees are below `NU` and `NV`.
 #[derive(Debug, Clone, Copy)]
-struct SpanNet<const NU: usize, const NV: usize> {
+struct SpanBasis<const NU: usize, const NV: usize> {
     pu: usize,
     du0: [f64; NU],
     du1: [f64; NU],
     v_knots: SpanKnots<NV>,
     no_w: bool,
     no_z: bool,
-    /// the weights and the Euclidean points
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SpanNet<const NU: usize, const NV: usize> {
+    basis: SpanBasis<NU, NV>,
+    /// The owned control rows used when an iso-parameter line outlives the call.
     w: [[f64; NV]; NU],
     pe: [[Vec3; NV]; NU],
 }
 
 impl<const NU: usize, const NV: usize> SpanNet<NU, NV> {
+    #[inline]
+    fn first_derivs(&self, v: f64, upper: bool, bd_op: &'static str) -> Result<[[Vec3; 2]; 2]> {
+        self.basis.first_derivs(v, upper, bd_op, &self.w, &self.pe)
+    }
+}
+
+impl<const NU: usize, const NV: usize> SpanBasis<NU, NV> {
     /// [`Surface::first_derivs_into`] at `v` of the span: the arithmetic of
     /// [`Surface::basis_derivs_n`] (its rational recurrence for orders `k, l <= 1`, each
     /// product and sum in its order) and of `derivative_matrix`, fused into one pass over
@@ -957,7 +1071,14 @@ impl<const NU: usize, const NV: usize> SpanNet<NU, NV> {
     /// (`first_derivs_into_matches_derivs_bit_for_bit`) without the per-entry checked
     /// tables.
     #[inline]
-    fn first_derivs(&self, v: f64, upper: bool, bd_op: &'static str) -> Result<[[Vec3; 2]; 2]> {
+    fn first_derivs<W: AsRef<[f64]>, P: AsRef<[Vec3]>>(
+        &self,
+        v: f64,
+        upper: bool,
+        bd_op: &'static str,
+        w: &[W; NU],
+        pe: &[P; NU],
+    ) -> Result<[[Vec3; 2]; 2]> {
         let Self {
             pu,
             du0,
@@ -965,8 +1086,6 @@ impl<const NU: usize, const NV: usize> SpanNet<NU, NV> {
             v_knots,
             no_w,
             no_z,
-            w,
-            pe,
         } = self;
         let (pu, qu, no_w, no_z) = (*pu, v_knots.degree, *no_w, *no_z);
         let (dv0, dv1) = v_knots.first(v);
@@ -984,7 +1103,7 @@ impl<const NU: usize, const NV: usize> SpanNet<NU, NV> {
                     du0.get(i).copied().unwrap_or(0.0),
                     du1.get(i).copied().unwrap_or(0.0),
                 );
-                for ((pt, b0), b1) in p_row.iter().zip(&dv0).zip(&dv1).take(qu + 1) {
+                for ((pt, b0), b1) in p_row.as_ref().iter().zip(&dv0).zip(&dv1).take(qu + 1) {
                     let [[s00, s01], [s10, s11]] = &mut s;
                     add(s00, a0 * b0, *pt);
                     add(s01, a0 * b1, *pt);
@@ -1000,7 +1119,7 @@ impl<const NU: usize, const NV: usize> SpanNet<NU, NV> {
             for (l, dvl) in [&dv0, &dv1].into_iter().enumerate() {
                 let mut tu = [0.0_f64; NU];
                 for (t, w_row) in tu.iter_mut().zip(w).take(pu + 1) {
-                    for (wij, dvlj) in w_row.iter().zip(dvl).take(qu + 1) {
+                    for (wij, dvlj) in w_row.as_ref().iter().zip(dvl).take(qu + 1) {
                         *t += wij * dvlj;
                     }
                 }
@@ -1026,8 +1145,13 @@ impl<const NU: usize, const NV: usize> SpanNet<NU, NV> {
                     du0.get(i).copied().unwrap_or(0.0),
                     du1.get(i).copied().unwrap_or(0.0),
                 );
-                for (((wnm, pt), b0), b1) in
-                    w_row.iter().zip(p_row).zip(&dv0).zip(&dv1).take(qu + 1)
+                for (((wnm, pt), b0), b1) in w_row
+                    .as_ref()
+                    .iter()
+                    .zip(p_row.as_ref())
+                    .zip(&dv0)
+                    .zip(&dv1)
+                    .take(qu + 1)
                 {
                     // The rational basis function's derivatives, upstream's recurrence.
                     let r00 = (wnm * a0 * b0) * inv_w00;
@@ -1520,7 +1644,17 @@ impl Surface {
             points.push(row.iter().map(|c| to_euclid_spec(no_z, no_w, *c)).collect());
             weights.push(row.iter().map(|c| c.w).collect());
         }
-        Ok(EuclidNet { points, weights })
+        let (_, _, mu, mv) = self.array_sizes();
+        let (pu, pv) = self.degrees();
+        let hints = [
+            SpanHint::new(self.u_knots(), mu, pu),
+            SpanHint::new(self.v_knots(), mv, pv),
+        ];
+        Ok(EuclidNet {
+            points,
+            weights,
+            hints,
+        })
     }
 
     /// [`Surface::first_derivs_into`] reading the control points from `euclid`, this
@@ -1996,16 +2130,25 @@ impl Surface {
         op: &'static str,
         bd_op: &'static str,
     ) -> Result<()> {
-        let (_, net) = self.span_net::<NU, NV>(u, v, ufl, vfl, euclid, op, bd_op)?;
-        *sd = net.first_derivs(v, upper, bd_op)?;
+        if let Some(euclid) = euclid {
+            let (ku, kv, basis) =
+                self.span_basis::<NU, NV>(u, v, ufl, vfl, Some(euclid), op, bd_op)?;
+            let first_u = ku.checked_sub(basis.pu).ok_or_else(|| oob(op))?;
+            let qu = basis.v_knots.degree;
+            let first_v = kv.checked_sub(qu).ok_or_else(|| oob(op))?;
+            let (w, pe) = euclid.span_rows::<NU>(first_u, first_v, basis.pu, qu, op)?;
+            *sd = basis.first_derivs(v, upper, bd_op, &w, &pe)?;
+        } else {
+            let (_, net) = self.span_net::<NU, NV>(u, v, ufl, vfl, op, bd_op)?;
+            *sd = net.first_derivs(v, upper, bd_op)?;
+        }
         Ok(())
     }
 
-    /// What the surface's first derivatives at `u` read of it over the v knot span that
-    /// holds `v`, with that span's index.
-    #[allow(clippy::too_many_arguments)] // the evaluation arguments plus both names
+    /// The basis of the two knot spans containing (u, v).
+    #[allow(clippy::too_many_arguments)]
     #[inline]
-    fn span_net<const NU: usize, const NV: usize>(
+    fn span_basis<const NU: usize, const NV: usize>(
         &self,
         u: f64,
         v: f64,
@@ -2014,57 +2157,71 @@ impl Surface {
         euclid: Option<&EuclidNet>,
         op: &'static str,
         bd_op: &'static str,
-    ) -> Result<(usize, SpanNet<NU, NV>)> {
+    ) -> Result<(usize, usize, SpanBasis<NU, NV>)> {
         let (pu, qu) = self.degrees();
         if pu >= NU || qu >= NV {
             return Err(oob(op));
         }
         let (_, _, s1u, s2u) = self.array_sizes();
-        let (ku, u_knots) = SpanKnots::<NU>::find(self.u_knots(), s1u, pu, u, ufl, bd_op)?;
-        let (kv, v_knots) = SpanKnots::<NV>::find(self.v_knots(), s2u, qu, v, vfl, bd_op)?;
+        let (ku, u_knots) = SpanKnots::<NU>::find(
+            self.u_knots(),
+            s1u,
+            pu,
+            u,
+            ufl,
+            bd_op,
+            euclid.map(|n| &n.hints[0]),
+        )?;
+        let (kv, v_knots) = SpanKnots::<NV>::find(
+            self.v_knots(),
+            s2u,
+            qu,
+            v,
+            vfl,
+            bd_op,
+            euclid.map(|n| &n.hints[1]),
+        )?;
         let (du0, du1) = u_knots.first(u);
         let p00 = self.cpt(0, 0)?;
         let no_w = p00.w == NOW;
         let no_z = p00.z == NOZ;
+        Ok((
+            ku,
+            kv,
+            SpanBasis {
+                pu,
+                du0,
+                du1,
+                v_knots,
+                no_w,
+                no_z,
+            },
+        ))
+    }
+
+    /// An owned span net for evaluation without a Euclidean net, or for an iso line.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn span_net<const NU: usize, const NV: usize>(
+        &self,
+        u: f64,
+        v: f64,
+        ufl: Side,
+        vfl: Side,
+        op: &'static str,
+        bd_op: &'static str,
+    ) -> Result<(usize, SpanNet<NU, NV>)> {
+        let (ku, kv, basis) = self.span_basis::<NU, NV>(u, v, ufl, vfl, None, op, bd_op)?;
+        let (pu, qu, no_w, no_z) = (basis.pu, basis.v_knots.degree, basis.no_w, basis.no_z);
         let first_u = ku.checked_sub(pu).ok_or_else(|| oob(op))?;
         let first_v = kv.checked_sub(qu).ok_or_else(|| oob(op))?;
-
-        // The span's (p+1) x (q+1) control points: weights and Euclidean points.
         let mut net = SpanNet {
-            pu,
-            du0,
-            du1,
-            v_knots,
-            no_w,
-            no_z,
+            basis,
             w: [[0.0_f64; NV]; NU],
             pe: [[Vec3::ZERO; NV]; NU],
         };
         let rows = net.w.iter_mut().zip(net.pe.iter_mut());
         for (i, (w_row, p_row)) in rows.take(pu + 1).enumerate() {
-            if let Some(euclid) = euclid {
-                // (made by `to_euclid_spec` on these points: the same values)
-                let (points, weights) = euclid
-                    .points
-                    .get(first_u + i)
-                    .zip(euclid.weights.get(first_u + i))
-                    .and_then(|(p, w)| {
-                        Some((
-                            p.get(first_v..=first_v + qu)?,
-                            w.get(first_v..=first_v + qu)?,
-                        ))
-                    })
-                    .ok_or_else(|| oob(op))?;
-                for ((wij, pij), (p, wt)) in w_row
-                    .iter_mut()
-                    .zip(p_row.iter_mut())
-                    .zip(points.iter().zip(weights))
-                {
-                    *wij = *wt;
-                    *pij = *p;
-                }
-                continue;
-            }
             let net_row = self
                 .row(first_u + i)?
                 .get(first_v..=first_v + qu)
@@ -2089,7 +2246,7 @@ impl Surface {
         const BD_OP: &str = "nurbs::srf_nurb::Surface::basis_derivs";
         macro_rules! span {
             ($nu:expr, $nv:expr) => {
-                self.span_net::<{ $nu }, { $nv }>(u, v, ufl, Side::Left, None, OP, BD_OP)
+                self.span_net::<{ $nu }, { $nv }>(u, v, ufl, Side::Left, OP, BD_OP)
                     .ok()?
             };
         }
@@ -3983,6 +4140,7 @@ mod tests {
         let params = [-0.2, 0.0, 0.25, 1.0 / 3.0, 0.5, 0.75, 1.0, 1.3];
         let sides = [Side::Left, Side::Right];
         for s in &surfaces {
+            let net = s.euclid_net().unwrap();
             for &u in &params {
                 for &v in &params {
                     for &ufl in &sides {
@@ -3993,7 +4151,6 @@ mod tests {
                                 let full = s.derivs_general(u, v, ufl, vfl, upper, 1, 1);
                                 let mut block = [[Vec3::new(9.0, 9.0, 9.0); 2]; 2];
                                 let r = s.first_derivs_into(u, v, ufl, vfl, upper, &mut block);
-                                let net = s.euclid_net().unwrap();
                                 let mut by_net = [[Vec3::new(7.0, 7.0, 7.0); 2]; 2];
                                 let rn = s.first_derivs_net_into(
                                     Some(&net),

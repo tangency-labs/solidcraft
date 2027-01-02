@@ -741,6 +741,7 @@ fn merge_shells(
     b: &mut Brep,
     mut del: ShellId,
     mut keep: ShellId,
+    no_wire_edges: bool,
     env: &mut ed::NotifyEnv<'_>,
 ) -> Result<()> {
     // m_pInfiniteRegion (NULL when unset; pointer equality, NULL == NULL)
@@ -757,7 +758,17 @@ fn merge_shells(
         core::mem::swap(&mut del, &mut keep);
     }
 
-    tt::remove_shell(k, b, del, keep)?;
+    // A stitch pass of face-bounded edges has already established that
+    // no wire can need transferring. Keep the ordinary path for other
+    // shell types and detached shells, with their original checks.
+    if no_wire_edges
+        && b.shell(del)?.is_faceuse_shell()
+        && crate::topology::shell::shell_brep(b, del).is_ok_and(|owner| owner.is_some())
+    {
+        crate::topology::shell::transfer_children(k, b, del, keep, Some(&[]))?;
+    } else {
+        tt::remove_shell(k, b, del, keep)?;
+    }
 
     // remove it from its region, then the region when empty
     let reg = eu1::shell_region(b, del)?.ok_or_else(|| null("shell without region"))?;
@@ -2139,6 +2150,7 @@ pub fn glue_edges_general(
         p6::InfiniteHalf::Searched,
         to_delete,
         inside_faceuses,
+        false,
         env,
     )
 }
@@ -2160,7 +2172,8 @@ fn trim_curve_spans(b: &Brep, eu: EdgeuseId, edge: EdgeId) -> Result<bool> {
 /// its infinite half: by the search (`InfiniteHalf::Searched`, upstream's behaviour), or
 /// from a face use the caller knows to lie outside the solid whose shell the glue closes
 /// (`InfiniteHalf::Of`, not upstream). Without `do_region_nesting` nothing is split and
-/// the argument is not read.
+/// the argument is not read. `no_wire_edges` is the stitch pass's proof that every
+/// listed edge use belongs to a loop; a glue does not create a wire from those edges.
 ///
 /// # Errors
 ///
@@ -2176,6 +2189,7 @@ pub(crate) fn glue_edges_general_searching(
     infinite_half: p6::InfiniteHalf,
     to_delete: Option<EdgeId>,
     inside_faceuses: Option<&[FaceuseId]>,
+    no_wire_edges: bool,
     env: &mut ed::NotifyEnv<'_>,
 ) -> Result<()> {
     let (Some(surv), Some(del)) = (surviving, to_delete) else {
@@ -2489,7 +2503,7 @@ pub(crate) fn glue_edges_general_searching(
         let del_shell = eu1::shell(b, eu)?.ok_or_else(|| null("edge use without shell"))?;
         let keep_shell = eu1::shell(b, radial)?.ok_or_else(|| null("edge use without shell"))?;
         if del_shell != keep_shell {
-            merge_shells(k, b, del_shell, keep_shell, env)?;
+            merge_shells(k, b, del_shell, keep_shell, no_wire_edges, env)?;
         }
     }
 

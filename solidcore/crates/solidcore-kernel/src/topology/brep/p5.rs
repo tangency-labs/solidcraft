@@ -2499,6 +2499,43 @@ pub fn make_edge_in_face_with_uv_curve(
     output: &mut EdgeInFace,
     notifications: Option<&mut EditNotifyEnv<'_>>,
 ) -> Result<()> {
+    make_edge_in_face_with_boundary_cache(
+        k,
+        b,
+        editing_enabled,
+        face,
+        start,
+        end,
+        curve,
+        uv_curve,
+        interval,
+        orientation,
+        max_gap_3d,
+        output,
+        notifications,
+        None,
+    )
+}
+
+/// The curve-loop builder supplies the number of already inserted boundary edges
+/// while extending an isolated, unclosed loop. No public edge edit defers its cache.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_edge_in_face_with_boundary_cache(
+    k: &mut Kernel,
+    b: &mut Brep,
+    editing_enabled: bool,
+    face: Option<FaceId>,
+    start: Option<VertexId>,
+    end: Option<VertexId>,
+    curve: Curve,
+    uv_curve: Option<Curve>,
+    interval: Extent1d,
+    orientation: OrientType,
+    max_gap_3d: f64,
+    output: &mut EdgeInFace,
+    notifications: Option<&mut EditNotifyEnv<'_>>,
+    boundary_edges: Option<usize>,
+) -> Result<()> {
     with_p3_notifications(k, b, notifications, |k, b, env| {
         make_edge_with_backend(
             &mut ArenaFaceEdge {
@@ -2506,6 +2543,7 @@ pub fn make_edge_in_face_with_uv_curve(
                 b,
                 env,
                 curve_ref: &edge_curve_identity,
+                boundary_edges,
             },
             editing_enabled,
             face,
@@ -2551,6 +2589,7 @@ pub fn make_edge_in_face_in(
             b,
             env,
             curve_ref,
+            boundary_edges: None,
         },
         editing_enabled,
         face,
@@ -2678,6 +2717,7 @@ struct ArenaFaceEdge<'a, 'e> {
     b: &'a mut Brep,
     env: &'a mut EditNotifyEnv<'e>,
     curve_ref: &'a dyn Fn(EdgeId, i64) -> ObjectRef,
+    boundary_edges: Option<usize>,
 }
 impl FaceEdgeBackend for ArenaFaceEdge<'_, '_> {
     type Face = FaceId;
@@ -2744,6 +2784,7 @@ impl FaceEdgeBackend for ArenaFaceEdge<'_, '_> {
             gap,
             out,
             self.curve_ref,
+            self.boundary_edges,
         )
     }
 }
@@ -2805,8 +2846,9 @@ fn make_edge_in_face_with_vu(
     max_gap_3d: f64,
     output: &mut EdgeInFace,
     curve_ref: &dyn Fn(EdgeId, i64) -> ObjectRef,
+    boundary_edges: Option<usize>,
 ) -> Result<()> {
-    let made = super::p9::make_edge_in_face_with_vu(
+    let made = super::p9::make_edge_in_face_with_boundary_cache(
         k,
         b,
         super::p9::EdgeInFaceInput {
@@ -2820,7 +2862,8 @@ fn make_edge_in_face_with_vu(
             curve_zone_tol_3d: crate::geom::tol::zone_tol3d(k, max_gap_3d),
         },
         env,
-        curve_ref,
+        super::p9::CurveIdentity::Legacy(curve_ref),
+        boundary_edges,
     )?;
     *output = EdgeInFace {
         edge: Some(made.edge),

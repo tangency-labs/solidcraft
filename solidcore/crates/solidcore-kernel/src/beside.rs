@@ -256,6 +256,20 @@ pub(crate) fn work_beside<T: Send>(
     n: usize,
     work: impl Fn(&Kernel, usize) -> T + Sync,
 ) -> Option<Vec<(T, Counted)>> {
+    share(k, n, &work, false).ok().flatten()
+}
+
+/// A temporary contention for the kept pool, as distinct from an unavailable parallel execution.
+#[derive(Debug)]
+pub(crate) struct PoolBusy;
+
+/// The same work, distinguishing temporary pool contention for a long computation that can
+/// continue on its own and try sharing its later items when the pool becomes free.
+pub(crate) fn work_beside_or_busy<T: Send>(
+    k: &Kernel,
+    n: usize,
+    work: impl Fn(&Kernel, usize) -> T + Sync,
+) -> Result<Option<Vec<(T, Counted)>>, PoolBusy> {
     share(k, n, &work, false)
 }
 
@@ -267,7 +281,7 @@ pub(crate) fn work_beside_nesting<T: Send>(
     n: usize,
     work: impl Fn(&Kernel, usize) -> T + Sync,
 ) -> Option<Vec<(T, Counted)>> {
-    share(k, n, &work, true)
+    share(k, n, &work, true).ok().flatten()
 }
 
 /// [`declines`] for a call made by an item that may be one of a [`work_beside_nesting`]
@@ -322,17 +336,17 @@ fn share<T: Send>(
     n: usize,
     work: &(impl Fn(&Kernel, usize) -> T + Sync),
     nesting: bool,
-) -> Option<Vec<(T, Counted)>> {
+) -> Result<Option<Vec<(T, Counted)>>, PoolBusy> {
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Mutex, PoisonError};
     #[cfg(target_arch = "wasm32")]
     let _ = nesting;
     if declines(k) {
-        return None;
+        return Ok(None);
     }
     let workers = cores().min(n);
     if workers < 2 {
-        return None;
+        return Ok(None);
     }
     let next = AtomicUsize::new(0);
     let made: Vec<Mutex<Option<(T, Counted)>>> = (0..n).map(|_| Mutex::new(None)).collect();
@@ -344,11 +358,11 @@ fn share<T: Send>(
     let all_done = if rayon::current_thread_index().is_some() {
         on_threads_started_now(k, workers, next, made, work)
     } else {
-        let pool = pool()?;
+        let Some(pool) = pool() else { return Ok(None) };
         // (one call at a time: a call from another thread while the pool is busy works its
         // items itself, as its calls are already beside each other, rather than wait for
         // the pool's workers behind the other call's items)
-        let _held = PoolHeld::take()?;
+        let _held = PoolHeld::take().ok_or(PoolBusy)?;
         let helpers = (workers - 1).min(pool.current_num_threads());
         let caller = k.metadata_view(&k.context);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -371,11 +385,12 @@ fn share<T: Send>(
         .is_ok()
     };
     if !all_done {
-        return None;
+        return Ok(None);
     }
-    made.iter()
+    Ok(made
+        .iter()
         .map(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).take())
-        .collect()
+        .collect())
 }
 
 /// The items of a [`work_beside_within`] call made by an item of a [`work_beside_nesting`]
@@ -642,6 +657,38 @@ mod tests {
             assert!(panicked.is_none());
         }
         assert!(!A_WORKER.with(core::cell::Cell::get));
+    }
+
+    /// A temporarily occupied pool is reported distinctly, and permanent serial conditions
+    /// remain unavailable. Releasing the pool lets the next request work in item order.
+    #[test]
+    fn temporary_pool_contention_is_not_a_permanent_parallel_refusal() {
+        let k = Kernel::default();
+        if declines(&k) {
+            return;
+        }
+        assert!(pool().is_some());
+        let held = loop {
+            if let Some(held) = PoolHeld::take() {
+                break held;
+            }
+            std::thread::yield_now();
+        };
+        assert!(matches!(
+            work_beside_or_busy(&k, 4, |_, i| i),
+            Err(PoolBusy)
+        ));
+        assert!(work_beside(&k, 4, |_, i| i).is_none());
+        drop(held);
+        assert!(matches!(
+            among_workers(|| work_beside_or_busy(&k, 4, |_, i| i)),
+            Ok(None)
+        ));
+        let made = beside_when_free(&k, 4, |_, i| i);
+        assert_eq!(
+            made.into_iter().map(|(a, _)| a).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
     }
 
     /// A nesting call's items (a body's faces) share their own items (a face's pieces) over
