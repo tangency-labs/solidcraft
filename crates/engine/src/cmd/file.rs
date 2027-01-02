@@ -4406,7 +4406,7 @@ fn write_bytes(
     // No rebuild settled the names of the pieces its joins split bodies into (it was dropped): the
     // file would pass for one whose names are.
     if !s.rechecking() && super::piece_names::unsettled(&s.doc) {
-        s.recheck = super::open_saved_model::Recheck::start_named(s.doc.clone(), None, s.model.state(), s.validation());
+        s.recheck = s.rebuilding_within(|| super::open_saved_model::Recheck::start_named(s.doc.clone(), None, s.model.state(), s.validation()));
         notes.extend(s.settle_recheck(true));
     }
     // Finalize pending document normalizations (body-name pinning and dropped sketch link names)
@@ -14842,6 +14842,108 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = accepted.settle_recheck(true);
         assert!(!accepted.rechecking());
         assert!(close(&volumes(&accepted), &volumes(&s)), "this build's model: {:?}", volumes(&accepted));
+    }
+
+    /// The rebuild beside the window reads files within the folders that whoever opened or last
+    /// changed the design may read, also where the window starts it, or starts it again, later.
+    #[test]
+    fn the_rebuild_beside_the_window_keeps_the_folders_of_the_open_or_the_last_change() {
+        use solidcraft_io::vfs::{PathScope, current_scope, scoped, temp_dir};
+        let base = tempfile::tempdir_in(temp_dir()).unwrap();
+        let (root, out) = (base.path().join("root"), base.path().join("out"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let font = out.join("f.ttf");
+        std::fs::copy(concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf"), &font).unwrap();
+        let mut s = Session::default();
+        s.execute("parameters.add", &json!({"name": "h", "expression": "10", "unit": "mm"})).unwrap();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let sketch = s.active_sketch.unwrap();
+        s.execute("sketch.text", &json!({"text": "I", "at": [0, 0], "height": "h", "font": font.to_string_lossy()})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"sketch": sketch, "distance": 2})).unwrap();
+        // The file has the text at 10 mm and its height at 20 mm, so that a rebuild sets it again in its font.
+        let mut doc = (*s.doc).clone();
+        doc.params.iter_mut().find(|p| p.name == "h").unwrap().expr = "20".into();
+        let built = Session::with_model(std::sync::Arc::new(doc.clone()), solidcraft_doc::Visibility::default(), {
+            let mut model = solidcraft_doc::Model::default();
+            model.evaluate_shared(&std::sync::Arc::new(doc.clone()));
+            model
+        });
+        let mut stale = built.model.saved(&built.doc).unwrap();
+        bump_result_numbers(&mut stale);
+        let path = with_stale_model(&root, "text.sc", &doc, &stale);
+
+        let agent = || Some(PathScope::new([root.clone()]));
+        let opened = |by: Option<PathScope>| {
+            let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+            scoped(by, || s.execute("doc.open", &json!({"path": path}))).unwrap();
+            assert!(s.rechecking(), "shown as saved, rebuilt beside the window");
+            s
+        };
+        let change = |s: &mut Session| s.execute("parameters.add", &json!({"name": "w", "expression": "3", "unit": "mm"})).map(drop).unwrap();
+        let limited =
+            |s: &Session| s.model.results.iter().filter_map(|r| r.warning.as_deref()).any(|w| w.contains("outside the folders this agent may use"));
+        // The window takes the rebuild from its own frame, which no folder limit holds.
+        let refused = |mut s: Session| {
+            assert!(current_scope().is_none());
+            let _ = s.settle_recheck(true);
+            assert!(!s.rechecking());
+            limited(&s)
+        };
+
+        for by in [None, agent()] {
+            assert_eq!(opened(by.clone()).changed_within, by, "the folders of whoever opened it");
+            // Also for a design that its open changes nothing in, in a blank window.
+            let mut made = Session::default();
+            made.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1})).unwrap();
+            let plain = root.join("plain.sc");
+            made.execute("file.save_as", &json!({"path": plain})).unwrap();
+            let mut blank = Session::default();
+            scoped(by.clone(), || blank.execute("doc.open", &json!({"path": plain}))).unwrap();
+            assert_eq!(blank.changed_within, by, "the folders of whoever opened it");
+        }
+        assert!(!refused(opened(None)), "a person's open reads the font");
+        assert!(refused(opened(agent())), "an agent's does not");
+        let mut s = opened(None);
+        scoped(agent(), || change(&mut s));
+        assert!(refused(s), "nor does the rebuild of what an agent changed");
+        let mut s = opened(agent());
+        change(&mut s);
+        assert!(!refused(s), "a person's change has no limit");
+        // An agent's command that ran on a copy and is taken in by the window.
+        let mut s = opened(None);
+        let mut copy = s.scratch();
+        scoped(agent(), || change(&mut copy));
+        s.accept_computed(copy).unwrap();
+        assert!(refused(s), "nor of what an agent changed on a copy");
+        // A save on a copy rebuilds what was changed since the open. The window takes that rebuild
+        // only where it ran within the folders of the window's own design.
+        for (by, own) in [(None, true), (agent(), false)] {
+            let mut s = opened(None);
+            change(&mut s);
+            let mut copy = s.scratch();
+            scoped(by.clone(), || copy.execute("file.save_as", &json!({"path": root.join("saved.sc")}))).unwrap();
+            assert_eq!(limited(&copy), !own, "the save's own rebuild");
+            // As the window takes a save up: within the folders of whoever saved.
+            scoped(by, || {
+                s.adopt_save(&copy);
+                s.take_rebuilds_of(&copy);
+            });
+            assert_eq!(s.rechecking(), !own, "another's is not taken");
+            assert!(!refused(s), "a person's design keeps its font when an agent saves it");
+        }
+        // A refused command, and one that only looks, change nothing.
+        let twice = |s: &mut Session| assert!(s.execute("parameters.add", &json!({"name": "h", "expression": "1", "unit": "mm"})).is_err());
+        let look = |s: &mut Session| s.execute("parameters.list", &json!({})).map(drop).unwrap();
+        for idle in [&twice as &dyn Fn(&mut Session), &look] {
+            let mut s = opened(None);
+            scoped(agent(), || idle(&mut s));
+            assert!(!refused(s), "a person's design stays without a limit");
+            let mut s = opened(agent());
+            idle(&mut s);
+            assert!(refused(s), "an agent's keeps its folders");
+        }
     }
 
     /// A window opening a signed design shows the final state its file keeps at once, view-only

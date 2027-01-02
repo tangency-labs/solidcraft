@@ -12343,6 +12343,31 @@ fn path_frame(doc: &Document, path: &[u64]) -> Option<Mat> {
     Some(m)
 }
 
+/// The hasher of what a design file keeps of placements ([`placement_digest`]): std's, with every
+/// length and count hashed as 8 bytes. A `usize` is 4 bytes in a browser, so a list's length made the
+/// digest of the same placements another one there, and the cables of a design saved on a desktop
+/// were made again at every open. On a 64-bit machine the digests are those of older files.
+#[derive(Debug, Default)]
+struct FileHasher(std::collections::hash_map::DefaultHasher);
+
+impl Hasher for FileHasher {
+    fn finish(&self) -> u64 {
+        self.0.finish()
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.write(bytes);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.0.write_u64(n as u64);
+    }
+
+    fn write_isize(&mut self, n: isize) {
+        self.0.write_i64(n as i64);
+    }
+}
+
 /// Hash a placement on a grid far finer than anything a design shows ([`QUANTUM`] mm, a
 /// thousandth of that for the rotation), so the same relative placement reached through
 /// different whole-assembly motions (each rounding a little differently) reads the same.
@@ -12486,7 +12511,7 @@ fn mirror_placements_digest(
     placements: &[Vec<u64>],
     bodies: &[crate::BodyName],
 ) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     if !placement_reuse::local_plane(plane, 0) {
         doc.component_transform(f.component).iter().flatten().for_each(|x| x.to_bits().hash(&mut h));
     }
@@ -12512,7 +12537,7 @@ fn mirror_placements_digest(
 /// What a body pattern's picked placements read: each placement's frame and the component its
 /// copies join, both in the feature's component, and each body's offset.
 fn pattern_placements_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, placements: &[Vec<u64>], bodies: &[crate::BodyName]) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     for (i, path) in placements.iter().enumerate() {
         let placed = resolve_migrated_placement(doc, st, bodies.get(i), path).and_then(|effective| mirror_copy_frame(doc, f.component, &effective));
         placed.is_some().hash(&mut h);
@@ -12691,7 +12716,7 @@ fn datum_paths_digest(doc: &Document, f: &Feature, datums: &[Vec<u64>], componen
         return 0;
     }
     let Some(inverse) = crate::mat_inverse(&doc.component_transform(f.component)) else { return placements_hash(doc, components) };
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     for path in datums {
         path.hash(&mut h);
         match path_frame(doc, path) {
@@ -12867,7 +12892,7 @@ fn gusset_placements_digest(
 ) -> u64 {
     let [first, second] = supports else { return 0 };
     let Some(st) = st else { return placements_hash(doc, components) };
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     for support in [first, second] {
         let PlaneRef::Face { anchor: Some(anchor), .. } = &support.plane else { return 0 };
         let Some(body) = st.body(&anchor.target.body) else {
@@ -13060,7 +13085,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
     if ids.is_empty() {
         return digest;
     }
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     (digest, ids, placements_hash(doc, components)).hash(&mut h);
     h.finish() | 1
 }
@@ -13104,7 +13129,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
     let mut reads = PlacementReads::default();
     let mut frame = None;
     let mut copied = false;
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     let mut has_captured_profile = false;
     let mut has_captured_anchor = false;
     if let FeatureKind::Mirror { plane, .. } = &f.kind
@@ -14460,7 +14485,7 @@ fn bounded_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, componen
 
 /// The bodies `placed` lists by name, and each one's placement. Never 0.
 fn bodies_digest(placed: Result<Vec<(&ModelBody, Mat)>>) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     match placed {
         Ok(placed) => {
             for (b, m) in placed {
@@ -14546,7 +14571,7 @@ pub fn combine_used_parts<'f>(doc: &Document, st: &ModelState, combine: &'f Feat
 /// Every occurrence's placement and every body offset (a feature read from a frame that cannot
 /// be inverted).
 fn placements_hash(doc: &Document, components: &FeatureComponents) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = FileHasher::default();
     for o in &doc.occurrences {
         o.id.hash(&mut h);
         o.transform.iter().flatten().for_each(|x| x.to_bits().hash(&mut h));
@@ -27907,7 +27932,8 @@ enum FarExit {
 
 /// Where along `dir` from `position` a hole leaves the material it cuts (`cut`, every body when
 /// empty) for the last time within `reach` (#17908): of the faces the axis meets there, the
-/// farthest with material of those bodies just before it and none just past it. A face the axis
+/// farthest with material of those bodies just before it and none just past it, or, for an axis
+/// that runs along their sides, the farthest where it leaves them. A face the axis
 /// only touches (tangent) has material on neither side and is passed over. Exact: the ray meets the
 /// faces' own surfaces ([`solidcraft_kernel::Body::face_hits_by_ray`]) and the bodies classify the
 /// points. A body the hole leaves alone, such as one of another component further along, is not
@@ -27928,7 +27954,7 @@ fn hole_last_exit(st: &ModelState, position: &Vec3, dir: Vec3, reach: f64, cut: 
             continue;
         }
         let Ok(hits) = b.body.face_hits_by_ray(origin, along) else { continue };
-        candidates.extend(hits.into_iter().map(|h| h.distance).filter(|t| *t > eps && *t <= reach));
+        candidates.extend(hits.into_iter().map(|h| h.distance).filter(|t| *t > eps && *t <= reach + size * HOLE_ROUNDING));
     }
     let classes = |t: f64| {
         let p = *position + dir * t;
@@ -27939,6 +27965,14 @@ fn hole_last_exit(st: &ModelState, position: &Vec3, dir: Vec3, reach: f64, cut: 
     candidates.sort_by(|a, b| b.total_cmp(a));
     candidates.dedup();
     if let Some(t) = candidates.iter().copied().find(|t| inside(t - probe) && outside(t + probe)) {
+        return FarExit::At(t);
+    }
+    // An axis on the seam of two bodies, or on an edge of the part, runs along their sides: it is
+    // inside none of them, and leaves the material where it leaves those sides. Not where the hole
+    // goes on from there and ends in or beside more material: that hole is blind.
+    let beside = |t: f64| classes(t).is_ok_and(|c| c.contains(&kernel::PointClass::OnBoundary));
+    let comes_out = |t: f64| outside(t + probe) && (t + probe >= reach || outside(reach));
+    if let Some(t) = candidates.iter().copied().find(|t| beside(t - probe) && comes_out(*t)) {
         return FarExit::At(t);
     }
     if candidates.is_empty() && !inside(probe) { FarExit::NoMaterial } else { FarExit::Blind }
@@ -28117,9 +28151,18 @@ fn hole_tools_reaching(
                 // Through all, `bottom` is the tool's reach, not the material's: the second layer
                 // must end inside a body (exact classification), short of the exit face.
                 if depth.is_none() {
-                    let past = *position + dir * (dc + 2.0 * layer + size * 1e-6);
-                    let classes = hole_point_classes(st, past, &[]).collect::<std::result::Result<Vec<_>, _>>()?;
-                    if !classes.contains(&kernel::PointClass::Inside) {
+                    let past = size * 1e-6;
+                    let end = dc + 2.0 * layer + past;
+                    let classes = |t: f64| hole_point_classes(st, *position + dir * t, &[]).collect::<std::result::Result<Vec<_>, _>>();
+                    // On the seam of two bodies, or on an edge of the part, the axis is inside
+                    // neither: the layers fit where they have material beside them from the
+                    // counterbore's floor on, and the hole comes out past them.
+                    let held = |t: f64| classes(t).is_ok_and(|c| c.iter().any(|c| *c != kernel::PointClass::Outside));
+                    let beside = || {
+                        [dc + past, dc + layer, end].into_iter().all(held)
+                            && matches!(hole_last_exit(st, position, dir, -bottom, &[]), FarExit::At(exit) if exit > end)
+                    };
+                    if !classes(end)?.contains(&kernel::PointClass::Inside) && !beside() {
                         return Err(bridge_too_deep(layer, "make the counterbore shallower or the bridge thinner"));
                     }
                 }
@@ -42766,6 +42809,7 @@ pub use surface::BoundarySide;
 mod sweep_faces;
 #[path = "eval_sweep_tools.rs"]
 mod sweep_tools;
+pub use surface::adapted_loft_guide;
 pub(crate) use surface::blended_loft_wall_turned;
 pub use surface::{boundary_notice, keep_ruled_chain_side, plane_in_component};
 pub use surface::{patch_picks_kept, surface_edge_picks};
@@ -54336,6 +54380,26 @@ mod fingerprint_tests {
             feature_json(f, &steps).hash(&mut old);
             assert_eq!(fingerprint(&doc, 0, f, &BTreeMap::new(), false, &steps) != old.finish(), to.len() > 1);
         }
+    }
+
+    /// What a design file keeps of placements is the same number on every platform: a length and a
+    /// count are 8 bytes each, as a 64-bit machine hashed them before, and not 4 as in a browser
+    /// (#45882). A path of two occurrences is its length, 2, and its two ids.
+    #[test]
+    fn what_a_file_keeps_of_placements_counts_lengths_in_eight_bytes_everywhere() {
+        let digest = |write: &dyn Fn(&mut FileHasher)| {
+            let mut h = FileHasher::default();
+            write(&mut h);
+            h.finish()
+        };
+        let path = vec![7_u64, 9];
+        let words = digest(&|h| [2_u64, 7, 9].iter().for_each(|n| h.write_u64(*n)));
+        assert_eq!(digest(&|h| path.hash(h)), words);
+        assert_eq!(digest(&|h| 5_usize.hash(h)), digest(&|h| 5_u64.hash(h)));
+        // The numbers in the files saved so far stay right.
+        let mut std_hasher = std::collections::hash_map::DefaultHasher::new();
+        [2_u64, 7, 9].iter().for_each(|n| std_hasher.write_u64(*n));
+        assert_eq!(words, std_hasher.finish());
     }
 
     #[test]

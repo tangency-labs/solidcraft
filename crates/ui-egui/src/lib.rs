@@ -236,6 +236,7 @@ mod look_at_tests;
 mod manage_dialogs_tests;
 mod material_card_review;
 mod material_editor;
+mod material_picker;
 #[cfg(test)]
 mod patch_dialog_tests;
 
@@ -5881,7 +5882,12 @@ impl SolveApp {
         if let Some(lit) = kept_measurements::lit(self) {
             v.extend(lit.iter().cloned());
         } else if let Some(d) = &self.dialog {
-            v.extend(d.highlighted(&self.session));
+            if dialogs_surface::loft_guides(self).is_empty() {
+                v.extend(d.highlighted(&self.session));
+            } else if let Some(sections) = d.inputs.first() {
+                // The viewport draws the adapted guide in place of its source curve's highlight.
+                v.extend(sections.items.iter().cloned());
+            }
         }
         v.extend(agent_chat::hovered_chip(self).iter().cloned());
         v.extend(agent_chat::model_changes_targets(self));
