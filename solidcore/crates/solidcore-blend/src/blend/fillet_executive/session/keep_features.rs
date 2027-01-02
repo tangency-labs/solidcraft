@@ -127,6 +127,13 @@
 //!   its edge, the round rests on their far edges and covers them whole. Its rails name the faces
 //!   beyond, so the covered faces are taken as faces it rolls on too: a hole in a boss standing on
 //!   one goes on up through the round as it does under a smaller one.
+//! - **A face the round rolled off (solidcraft#45355).** A round or chamfer longer than a smooth
+//!   strip beside its edge takes the strip whole, and its rail names the face beyond. The strip is
+//!   taken as a face it rolls on too: a pocket in it that goes deeper than the chamfer was closed
+//!   over and filled.
+//! - **A pocket that ends within the round (solidcraft#45355).** The round can cross a pocket's floor as
+//!   well as its walls, and its creases with the walls alone do not close: every face of a blind
+//!   pocket is a wall (`blind_pocket`).
 //! - **The trace.** The fork's `SM_ERR_MESSAGE` naming a reached feature isn't kept: the
 //!   port's kernel has no message channel for a step that goes on.
 //! - **Merging on a face.** The fork's `MergeCurvesOnSurface` takes the face's surface; the
@@ -1256,6 +1263,39 @@ fn feature_faces(b: &Brep, support: FaceId, walls: &[FaceId]) -> Result<Vec<Face
     Ok(found)
 }
 
+/// Not the fork's: every face of the pocket in `support` of rim `rim` and the faces `walls` at it, its
+/// floor among them; `walls` alone where it has more than [`MOST_FEATURE_FACES`], or is no blind one:
+/// its faces run on into the rest of the body, as a through hole's do round its far rim, and so come
+/// back to `support` at another edge, or to a face of `rolled_on`.
+fn blind_pocket(
+    k: &Kernel,
+    b: &Brep,
+    support: FaceId,
+    rim: &[EdgeId],
+    walls: &[FaceId],
+    rolled_on: &BTreeSet<FaceId>,
+) -> Result<Vec<FaceId>> {
+    let mut found = walls.to_vec();
+    let mut next = 0;
+    while let Some(&f) = found.get(next) {
+        k.check_cancelled(OP)?;
+        next += 1;
+        for e in face::p4::edges(b, f, None, false, None)? {
+            for other in edge::faces(b, e, None)? {
+                if found.contains(&other) || other == support && rim.contains(&e) {
+                    continue;
+                }
+                let on = other == support || rolled_on.contains(&other);
+                if on || found.len() >= MOST_FEATURE_FACES {
+                    return Ok(walls.to_vec());
+                }
+                found.push(other);
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// Not the fork's: a loop of a face judged as a feature's footprint.
 #[derive(Clone)]
 struct Site {
@@ -1794,6 +1834,22 @@ impl FilletSession<'_> {
                     }
                 }
             }
+            // not the fork's: a face it rolled off is in its band whole, with what is cut into it
+            // (a round with no rail known is judged against every feature, `round_supports`)
+            for (onto, edgeuse) in base.rolled_faces.iter().zip(&base.edgeuses) {
+                let (Some(_), Some(eu), false) = (onto, *edgeuse, rolls_on.is_empty()) else {
+                    continue;
+                };
+                let Some(f) = eu1::face(self.objects.target, eu)? else {
+                    continue;
+                };
+                if !supports.contains(&f) {
+                    supports.push(f);
+                }
+                if !rolls_on.contains(&f) {
+                    rolls_on.push(f);
+                }
+            }
             tangents.push((own.clone(), tangent_to));
             rounds.push((own, rolls_on));
             on_two_edges.push(base.rolled_edges.iter().all(Option::is_some));
@@ -2136,6 +2192,10 @@ impl FilletSession<'_> {
                 rim_curves.push(edge_curve(k, self.objects.target, e)?);
             }
             if !continued {
+                if !boss {
+                    walls =
+                        blind_pocket(k, self.objects.target, support, &rim, &walls, &rolled_on)?;
+                }
                 features.push(Feature {
                     support,
                     ground,

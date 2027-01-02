@@ -15994,6 +15994,415 @@ mod round_consumes_small_arc {
         }
     }
 
+    /// The plate's block with a pocket: the wall `x = 0` from `y = 10` up to the picked edge at
+    /// (0, 33.768), a round wall of radius 1.544 and length 0.55 on from there, a wall sloping up to
+    /// (6, 35.84) and the back wall `y = 35.84` to `x = 30`.
+    fn pocket_beside_a_slope() -> Body {
+        let outer = Region2 {
+            outer: Loop2::polygon(
+                &[[-10.0, 0.0], [40.0, 0.0], [40.0, 55.0], [-10.0, 55.0]]
+                    .map(|[x, y]| Vec2::new(x, y)),
+            ),
+            holes: vec![],
+        };
+        let plane = Plane {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 1.0, 0.0),
+        };
+        let block = extrude_planar_regions(&plane, &[outer], 0.0, 15.0).unwrap();
+        let pocket = common::built(|k| {
+            let p = |x: f64, y: f64| Point3::new(x, y, 0.0);
+            let line = |a, b| create_line_segment(a, b).map(KCurve::from);
+            let (c, r) = slope_arc();
+            let angle = |x: f64, y: f64| det::atan2(y - c[1], x - c[0]).to_degrees();
+            let curves = [
+                line(p(0.0, 10.0), p(30.0, 10.0))?,
+                line(p(30.0, 10.0), p(30.0, 35.84))?,
+                line(p(30.0, 35.84), p(6.0, 35.84))?,
+                line(p(6.0, 35.84), p(0.4808, 34.0327))?,
+                KCurve::from(create_arc(
+                    p(c[0], c[1]),
+                    r,
+                    angle(0.4808, 34.0327),
+                    angle(0.0, 33.768),
+                )?),
+                line(p(0.0, 33.768), p(0.0, 10.0))?,
+            ];
+            let refs: Vec<Option<&KCurve>> = curves.iter().map(Some).collect();
+            create_linear_sweep(k, &refs, solidcore::Vec3::Z, 15.0, true)
+        });
+        boolean(block, pocket, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Centre and radius of the circle through (0, 33.768), (0.2264, 33.9207) and (0.4808, 34.0327):
+    /// the point as far from the first as from the other two.
+    fn slope_arc() -> ([f64; 2], f64) {
+        let (a, b) = ([0.2264, 33.9207 - 33.768], [0.4808, 34.0327 - 33.768]);
+        let half = |v: [f64; 2]| (v[0] * v[0] + v[1] * v[1]) / 2.0;
+        let turn = a[0] * b[1] - a[1] * b[0];
+        let x = (half(a) * b[1] - half(b) * a[1]) / turn;
+        let y = (a[0] * half(b) - b[0] * half(a)) / turn;
+        ([x, 33.768 + y], x.hypot(y))
+    }
+
+    /// A chamfer of 1.098 down the wall and 2.196 along the round wall passes under the whole slope:
+    /// its flat meets the outline again on the back wall only, at (8.057, 35.84), and would add
+    /// 102.883. It was rolled onto the slope by its offsets, as a ball, and added 5.247. The
+    /// other way round its flat ends on the slope and is the size asked.
+    #[test]
+    fn a_chamfer_whose_flat_passes_under_the_next_face_is_refused() {
+        use solidcore_ops::{chamfer_sides_facing, ChamferSecond};
+        fixes();
+        let b = pocket_beside_a_slope();
+        let before = b.volume(1e-9).unwrap();
+        let e = edge_at(&b, [0.0, 33.768, 7.5]);
+        let wall = [1.0, 0.0, 0.0];
+        let refused = chamfer_sides_facing(&b, &[e], 1.098, ChamferSecond::Distance(2.196), wall);
+        let Err(Error::TooLarge { why, .. }) = refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(why, Some(RoomReason::TooLargeForRoundFace));
+        check(&b, before);
+
+        chamfer_sides_facing(&b, &[e], 2.196, ChamferSecond::Distance(1.098), wall).unwrap();
+        // from (0, 31.572) through the foot a chord of 1.098 round the arc, to the slope
+        let (c, r) = slope_arc();
+        let t = det::atan2(33.768 - c[1], -c[0]) - 2.0 * (1.098 / (2.0 * r)).asin();
+        let low = 33.768 - 2.196;
+        let rise = (c[1] + r * det::sin(t) - low) / (c[0] + r * det::cos(t));
+        let slope = (35.84 - 34.0327) / (6.0 - 0.4808);
+        let x = (34.0327 - slope * 0.4808 - low) / (rise - slope);
+        let meets = [x, low + rise * x];
+        // the wall, the arc's chord, the slope and the flat, and the arc's bulge past its chord
+        let corners = [[0.0, low], meets, [0.4808, 34.0327], [0.0, 33.768]];
+        let twice: f64 = (0..4)
+            .map(|i| {
+                let ([x, y], [u, v]) = (corners[i], corners[(i + 1) % 4]);
+                x * v - u * y
+            })
+            .sum();
+        let round = 2.0 * (0.4808_f64.hypot(34.0327 - 33.768) / (2.0 * r)).asin();
+        let bulge = r * r * (round - round.sin()) / 2.0;
+        check(&b, before + 15.0 * (twice / 2.0 + bulge));
+    }
+
+    /// The plate with a slot cut down through the small arc's face, over x in 0.2..0.6 and z in 2..4,
+    /// to y = `floor`: inside that face, whose far edge is at x = 0.8235.
+    fn slotted(floor: f64) -> Body {
+        let slot = make_box([0.2, floor, 2.0], [0.4, 20.0 - floor, 2.0]).unwrap();
+        let b = boolean(part(1.0), slot, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        // the slot up to the small arc: y = h + sqrt(9 - (x - 2.5)^2), its integral in closed form
+        let under = |x: f64| {
+            let u = x - 2.5;
+            small_height() * x + (u * (9.0 - u * u).sqrt() + 9.0 * (u / 3.0).asin()) / 2.0
+        };
+        let cut = 2.0 * (under(0.6) - under(0.2) - 0.4 * floor);
+        check(&b, initial_volume() - cut);
+        b
+    }
+
+    /// The faces and edges of `b`, a solid of one shell.
+    fn faces_and_edges(b: &Body) -> (usize, usize) {
+        let (_, brep) = common::kernel_copy(b);
+        (brep.face_list().len(), brep.edge_list().len())
+    }
+
+    /// A pocket's corner between the wall `x = 0` and a round wall of radius 3.6 that leaves it at 80
+    /// degrees, 3.3 long, with a flat wall of 4.2 on from there. Seven from the edge the foot on the
+    /// round wall, carried on, lies inside the block, and the flat passes under the flat wall too: by hand
+    /// it would add 336.08. It was built as far as that foot, adding 0.32.
+    #[test]
+    fn a_chamfer_whose_foot_lies_inside_the_part_is_refused() {
+        use solidcore_record::Seg2;
+        fixes();
+        let (r, start) = (3.6, 80.0_f64.to_radians());
+        let c = [-r * start.cos(), -r * start.sin()];
+        let end = start - 3.3 / r;
+        let far = [c[0] + r * end.cos(), c[1] + r * end.sin()];
+        let on = [far[0] + 4.2 * end.sin(), far[1] - 4.2 * end.cos()];
+        let v = |q: [f64; 2]| Vec2::new(q[0], q[1]);
+        let line = |a, b| Seg2::Line { a: v(a), b: v(b) };
+        let segs = vec![
+            line([0.0, 0.0], [0.0, -33.0]),
+            line([0.0, -33.0], [6.5, -33.0]),
+            line([6.5, -33.0], on),
+            line(on, far),
+            Seg2::Arc {
+                center: v(c),
+                radius: r,
+                start: end,
+                sweep: 3.3 / r,
+            },
+        ];
+        let plane = Plane {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 1.0, 0.0),
+        };
+        let outline = Region2 {
+            outer: Loop2 { segs },
+            holes: vec![],
+        };
+        let pocket = extrude_planar_regions(&plane, &[outline], 0.0, 15.0).unwrap();
+        let block = make_box([-10.0, -43.0, 0.0], [26.5, 53.0, 15.0]).unwrap();
+        let b = boolean(block, pocket, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let before = b.volume(1e-10).unwrap();
+        let e = edge_at(&b, [0.0, 0.0, 7.5]);
+        let refused = blend(&b, Blend::Chamfer, &[e], &[7.0], &[], Corners::Filled);
+        assert!(refused.is_err(), "{:?}", b.volume(1e-10).unwrap() - before);
+        check(&b, before);
+    }
+
+    /// A wall in two pieces of one plane, 10 and 5 down from the edge, beside a hollow side of radius 34
+    /// that leaves it at 120 degrees. The foot 28 down the wall lies past both pieces, on their plane:
+    /// the flat meets the bottom instead, and the chamfer is the one asked for.
+    #[test]
+    fn a_chamfer_past_a_wall_in_two_pieces_of_one_plane_ends_on_the_bottom() {
+        use solidcore_ops::{chamfer_sides_facing, ChamferSecond};
+        use solidcore_record::Seg2;
+        fixes();
+        let (r, out) = (34.0, 30.0_f64.to_radians());
+        let c = [-r * out.sin(), r * out.cos()];
+        let at = |turned: f64| {
+            let t = out + turned;
+            [c[0] + r * t.sin(), c[1] - r * t.cos()]
+        };
+        let turn = 15.0 / r;
+        let far = at(turn);
+        let (rise, run) = ((out + turn).sin(), (out + turn).cos());
+        let end = [far[0] + 30.0 * run, far[1] + 30.0 * rise];
+        let v = |q: [f64; 2]| Vec2::new(q[0], q[1]);
+        let line = |a, b| Seg2::Line { a: v(a), b: v(b) };
+        let right = end[0] + 10.0;
+        let segs = vec![
+            line([0.0, 0.0], [0.0, -10.0]),
+            line([0.0, -10.0], [0.0, -15.0]),
+            line([0.0, -15.0], [right, -15.0]),
+            line([right, -15.0], [right, end[1]]),
+            line([right, end[1]], end),
+            line(end, far),
+            Seg2::Arc {
+                center: v(c),
+                radius: r,
+                start: out + turn - PI / 2.0,
+                sweep: -turn,
+            },
+        ];
+        let plane = Plane {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 1.0, 0.0),
+        };
+        let outline = Region2 {
+            outer: Loop2 { segs },
+            holes: vec![],
+        };
+        let b = extrude_planar_regions(&plane, &[outline], 0.0, 12.0).unwrap();
+        let before = b.volume(1e-10).unwrap();
+        // the foot a chord of 14 from the edge on the hollow side, and where the flat's line from
+        // (0, -28) to it meets the bottom y = -15
+        let round = 2.0 * (7.0_f64 / r).asin();
+        let foot = at(round);
+        let low = foot[0] * 13.0 / (foot[1] + 28.0);
+        // the edge, the wall's foot, the bottom and the chamfer's end, less the hollow under the chord
+        let twice = 15.0 * low + low * foot[1] + 15.0 * foot[0];
+        let taken = (twice - r * r * (round - round.sin())) / 2.0;
+        let e = edge_at(&b, [0.0, 0.0, 6.0]);
+        let wall = [-1.0, 0.0, 0.0];
+        chamfer_sides_facing(&b, &[e], 28.0, ChamferSecond::Distance(14.0), wall).unwrap();
+        check(&b, before - 12.0 * taken);
+    }
+
+    /// A slot in the small arc's face, deeper than the chamfer that takes that face whole, stays open
+    /// in the chamfer's flat: the slot's walls and floor cut it. Such a chamfer was refused, or the slot
+    /// closed over and what was left of it under the flat filled. A slot shallower than the flat
+    /// goes with the face.
+    #[test]
+    fn a_chamfer_past_a_short_arc_keeps_a_slot_in_that_arc_open() {
+        fixes();
+        for size in [1.5, 2.0, 4.0] {
+            let plain = volume_after_flat(size, size);
+            // the flat's line y = low + rise x, through the foot on the small arc carried on
+            let low = wall_end() - size;
+            let t = det::atan2(wall_end() - small_height(), -2.5) - 2.0 * (size / 6.0).asin();
+            let rise = (small_height() + 3.0 * det::sin(t) - low) / (2.5 + 3.0 * det::cos(t));
+            for (floor, open) in [(5.0, true), (low + 0.6 * rise + 0.2, false)] {
+                let b = slotted(floor);
+                let e = edge_at(&b, [0.0, wall_end(), 1.0]);
+                blend(&b, Blend::Chamfer, &[e], &[size], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{size}, slot to {floor}: {e}"));
+                let left = if open {
+                    2.0 * 0.4 * (low + 0.4 * rise - floor)
+                } else {
+                    0.0
+                };
+                check(&b, plain - left);
+                // the plate: the two ends, the bottom, the large arc, the wall and the flat; an
+                // open slot has four walls and a floor more, with four edges at each and between
+                let want = if open { (11, 24) } else { (6, 12) };
+                assert_eq!(faces_and_edges(&b), want, "{size}, slot to {floor}");
+            }
+            // the flat crosses the slot's floor halfway, at x = 0.4: a triangle of the slot is left
+            let b = slotted(low + 0.4 * rise);
+            let e = edge_at(&b, [0.0, wall_end(), 1.0]);
+            blend(&b, Blend::Chamfer, &[e], &[size], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{size}, across the floor: {e}"));
+            check(&b, plain - 2.0 * 0.2 * (0.2 * rise) / 2.0);
+            assert_eq!(faces_and_edges(&b), (10, 21), "{size}, across the floor");
+        }
+    }
+
+    /// A round hole in the large arc's face, where the chamfer's flat takes that face: the hole stays
+    /// open in the flat.
+    #[test]
+    fn a_chamfer_past_a_short_arc_keeps_a_hole_in_the_next_arc_open() {
+        fixes();
+        // down from above at x = 1.5, past the small arc's end at 0.8235, to y = 5
+        let (x, r, floor) = (1.5, 0.5, 5.0);
+        for size in [3.0, 4.0] {
+            let hole = make_cylinder([0.0; 3], r, 20.0 - floor).unwrap();
+            hole.transform(&[
+                [0.0, 0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [x, floor, 3.0, 1.0],
+            ])
+            .unwrap();
+            let b = boolean(part(1.0), hole, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let e = edge_at(&b, [0.0, wall_end(), 1.0]);
+            blend(&b, Blend::Chamfer, &[e], &[size], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{size}: {e}"));
+            let low = wall_end() - size;
+            let t = det::atan2(wall_end() - small_height(), -2.5) - 2.0 * (size / 6.0).asin();
+            let rise = (small_height() + 3.0 * det::sin(t) - low) / (2.5 + 3.0 * det::cos(t));
+            // a cylinder cut off at a slant holds its section times its height at the axis
+            let left = PI * r * r * (low + rise * x - floor);
+            check(&b, volume_after_flat(size, size) - left);
+        }
+    }
+
+    /// A slot's edge rounded beside a hole right through the block: the hole is no blind pocket, and
+    /// the faces it leads to, the block's own, do not cut the round.
+    #[test]
+    fn a_round_beside_a_through_hole_is_not_cut_by_the_block_s_own_faces() {
+        fixes();
+        let block = make_box([0.0; 3], [30.0, 20.0, 10.0]).unwrap();
+        let slot = make_box([10.0, -1.0, 6.0], [5.0, 22.0, 5.0]).unwrap();
+        let hole = make_cylinder([22.0, 10.0, -1.0], 2.0, 12.0).unwrap();
+        let b = boolean(block, slot, BooleanOp::Subtract).unwrap().unwrap();
+        let b = boolean(b, hole, BooleanOp::Subtract).unwrap().unwrap();
+        let before = 6000.0 - 400.0 - 40.0 * PI;
+        check(&b, before);
+        let e = edge_at(&b, [15.0, 10.0, 10.0]);
+        blend(&b, Blend::Round, &[e], &[1.0], &[], Corners::Filled).unwrap();
+        check(&b, before - 20.0 * (1.0 - PI / 4.0));
+        // the block's four sides and bottom, two tops, the slot's three, the hole and the round
+        assert_eq!(faces_and_edges(&b).0, 12);
+    }
+
+    /// The same slot under a fillet that takes the small arc's face whole.
+    #[test]
+    fn a_round_past_a_short_arc_keeps_a_slot_in_that_arc_open() {
+        fixes();
+        for r in [2.74_f64, 4.0] {
+            let b = slotted(5.0);
+            let e = edge_at(&b, [0.0, wall_end(), 1.0]);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{r}: {e}"));
+            // the slot from y = 5 up to the round, y = c + sqrt(r^2 - (x - r)^2)
+            let c = ((20.0 - r).powi(2) - (12.0 - r).powi(2)).sqrt();
+            let under = |x: f64| {
+                let u = x - r;
+                c * x + (u * (r * r - u * u).sqrt() + r * r * (u / r).asin()) / 2.0
+            };
+            check(
+                &b,
+                volume_after(r) - 2.0 * (under(0.6) - under(0.2) - 0.4 * 5.0),
+            );
+            assert_eq!(faces_and_edges(&b), (11, 24), "{r}");
+        }
+    }
+
+    /// The edge between a wall `x = 0` and a hollow side at 95 degrees to it: radius 18.6 for 17.5,
+    /// then radius 152 for 60. The plane through the two points 22.705 from the edge, the one on the
+    /// hollow side carried on, meets that side on the smaller radius already, and the chamfer ends
+    /// there. It took 4642 off the plate where that flat takes 1597.
+    #[test]
+    fn a_chamfer_beside_a_hollow_round_ends_where_its_flat_meets_the_round() {
+        use solidcore_record::Seg2;
+        fixes();
+        let size = 22.705;
+        // the hollow side leaves the edge at 5 degrees above the x axis and turns up
+        let (r, big) = (18.6, 152.0);
+        let out = 5.0_f64.to_radians();
+        let c = [-r * out.sin(), r * out.cos()];
+        let at = |c: [f64; 2], r: f64, turned: f64| {
+            let t = out + turned;
+            [c[0] + r * t.sin(), c[1] - r * t.cos()]
+        };
+        let (small_turn, big_turn) = (17.5 / r, 60.0 / big);
+        let join = at(c, r, small_turn);
+        let t = out + small_turn;
+        let far = [join[0] - big * t.sin(), join[1] + big * t.cos()];
+        let end = at(far, big, small_turn + big_turn);
+        let v = |q: [f64; 2]| Vec2::new(q[0], q[1]);
+        let line = |a, b| Seg2::Line { a: v(a), b: v(b) };
+        let arc = |c, radius, from: f64, sweep| Seg2::Arc {
+            center: v(c),
+            radius,
+            start: out + from - PI / 2.0,
+            sweep,
+        };
+        let right = end[0] + 10.0;
+        let segs = vec![
+            line([0.0, 0.0], [0.0, -50.0]),
+            line([0.0, -50.0], [right, -50.0]),
+            line([right, -50.0], [right, end[1]]),
+            line([right, end[1]], end),
+            arc(far, big, small_turn + big_turn, -big_turn),
+            arc(c, r, small_turn, -small_turn),
+        ];
+        let plane = Plane {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 1.0, 0.0),
+        };
+        let outline = Region2 {
+            outer: Loop2 { segs },
+            holes: vec![],
+        };
+        let b = extrude_planar_regions(&plane, &[outline], 0.0, 12.0).unwrap();
+        let before = b.volume(1e-10).unwrap();
+        // the flat's line from (0, -size) through the foot on the radius 18.6 carried on, and where
+        // it meets that circle first
+        let foot = at(c, r, 2.0 * (size / (2.0 * r)).asin());
+        let d = [foot[0], foot[1] + size];
+        let w = [-c[0], -size - c[1]];
+        let (dd, dw) = (d[0] * d[0] + d[1] * d[1], d[0] * w[0] + d[1] * w[1]);
+        let ww = w[0] * w[0] + w[1] * w[1] - r * r;
+        let s = (-dw - (dw * dw - dd * ww).sqrt()) / dd;
+        let meets = [s * d[0], s * d[1] - size];
+        let round = 2.0 * (meets[0].hypot(meets[1]) / (2.0 * r)).asin();
+        assert!(
+            s < 0.99 && round < small_turn,
+            "on the smaller radius, first"
+        );
+        // the triangle under the chord from the edge, less what the hollow side takes of it
+        let taken = (size * meets[0] - r * r * (round - round.sin())) / 2.0;
+        let e = edge_at(&b, [0.0, 0.0, 6.0]);
+        blend(&b, Blend::Chamfer, &[e], &[size], &[], Corners::Filled).unwrap();
+        check(&b, before - 12.0 * taken);
+    }
+
     #[test]
     fn nearest_existing_round_and_round_on_small_arc_keep_their_volume() {
         fixes();

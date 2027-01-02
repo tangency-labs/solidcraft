@@ -41,11 +41,13 @@ type V = [f64; 2];
 const LONGER_THAN_ACROSS: SectionFailure =
     SectionFailure::MissingFoot("a setback is longer than the face's curve is across");
 
-/// Whether a section lacks a foot or its two feet give no usable offsets.
+/// Whether a section lacks a foot, its two feet give no usable offsets, or its flat ends nowhere on
+/// the faces beyond.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum SectionFailure {
     MissingFoot(&'static str),
     Offsets(&'static str),
+    OffItsFlat(&'static str),
 }
 
 fn invalid(why: &'static str) -> SolidError {

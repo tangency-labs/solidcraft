@@ -62,3 +62,26 @@ fn a_chamfer_0_78_0_made_wrong_on_a_round_and_refused_now_opens_as_saved() {
     assert!(why.contains("): it is too large for the round face beside the edge; it builds at a distance of "), "{why}");
     holds(&mut s, "rebuilt without the chamfer", 60_619.029_935_867);
 }
+
+/// #45355: `chamfer-under-the-next-face-0.79.0.sc`, saved by SolidCraft 0.79.0, is the part of the
+/// issue, a pocket's corner beside a round wall 0.55 long, with its chamfer of 2.196 along the round wall and
+/// 1.098 down the other, and a hole of radius 2 after it. 0.79.0 added 5.247 where a flat of that size
+/// passes under the whole next wall. It is refused now.
+///
+/// The design opens as saved and the note says so. After Undo the chamfer says why it isn't built, and
+/// the part is the one without it: the block less the outline (its polygon and the arc's segment,
+/// 20.47 degrees of radius 1.5441) and the hole.
+#[test]
+fn a_chamfer_0_79_0_made_too_small_under_the_next_face_opens_as_saved() {
+    let mut s = opened("chamfer-under-the-next-face-0.79.0.sc");
+    let saved = 29_527.416_599_676;
+    holds(&mut s, "shown as saved", saved);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("B came out differently"), "{said}");
+    holds(&mut s, "kept as saved", saved);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(failed(&s), ["Chamfer1"], "{:?}", s.model.results);
+    let why = s.model.results.iter().find_map(|r| r.error.as_ref()).map(|e| format!("{e:?}")).unwrap_or_default();
+    assert!(why.contains("): it is too large for the round face beside the edge; it builds at "), "{why}");
+    holds(&mut s, "rebuilt without the chamfer", 29_710.665_004_297 - 60.0 * PI);
+}
