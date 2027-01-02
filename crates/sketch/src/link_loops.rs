@@ -441,6 +441,13 @@ fn one_chain(curves: &[LCurve], points: usize) -> bool {
 pub(super) fn valid(curves: &[LCurve], points: &[Vec2]) -> bool {
     boundaries(curves, points).is_some()
 }
+
+/// How many of the loops lie in no other: a face has one, pieces of a face have one each. `None`
+/// for curves that are no closed loops, or that this module does not read.
+pub(super) fn outlines(curves: &[LCurve], points: &[Vec2]) -> Option<usize> {
+    Some(boundaries(curves, points)?.iter().filter(|b| b.depth == 0).count())
+}
+
 /// Which loop of the boundary each point is on, before and now, and where on it. `now` says for each
 /// old curve which fresh one it is, where that is known: a loop with all its curves known is told by
 /// them, any other by where it lies in the outline and how large it is there.
