@@ -1903,9 +1903,10 @@ const IMPORT_CHECK_WAIT_STOPPED: &str = "stopped waiting for SMLib's check of th
 
 /// Warning added there when the check itself was cancelled (the operations panel's Cancel, maybe
 /// another window's): it says nothing of the parts, so the reply does not pass them as sound
-/// (#46277).
+/// (#46277). The evaluations that follow take the import as kept, unchecked: only a new read of the
+/// file checks its parts.
 const IMPORT_CHECK_CANCELLED: &str =
-    "SMLib's check of the imported parts was cancelled, so none that needs repair is named; the parts are checked when the import is next evaluated";
+    "SMLib's check of the imported parts was cancelled, so none that needs repair is named; Compute All, or opening the design again, checks them";
 
 #[cfg(test)]
 thread_local! {
@@ -2037,26 +2038,28 @@ pub(super) fn settle_opened_imports(opened: &mut Session, stop: &solidcraft_kern
 /// [`settle_opened_imports`], with what the open's reply says of a check it does not answer with:
 /// one left running, or one that was cancelled.
 fn opened_imports_note(opened: &mut Session, stop: &solidcraft_kernel::Stop) -> Option<&'static str> {
-    let mut cancelled = false;
+    let mut cancelled: Vec<u64> = Vec::new();
     loop {
         // All of them, not only those that still run: one may have been cancelled before this wait.
-        let reports = opened.model.results.iter().filter_map(|r| r.import_report.as_ref());
-        let checks: Vec<_> = reports.map(|report| report.checks.clone()).collect();
-        let ended = checks.iter().all(|checks| {
+        let reports = opened.model.results.iter().filter_map(|r| Some((r.id, r.import_report.as_ref()?)));
+        let checks: Vec<_> = reports.map(|(id, report)| (id, report.checks.clone())).collect();
+        let ended = checks.iter().all(|(id, checks)| {
             let end = checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled());
-            cancelled |= matches!(end, solidcraft_kernel::ImportCheckWait::Cancelled);
+            if matches!(end, solidcraft_kernel::ImportCheckWait::Cancelled) {
+                cancelled.push(*id);
+            }
             !matches!(end, solidcraft_kernel::ImportCheckWait::Stopped)
         });
         if !ended {
             return Some(IMPORT_CHECK_WAIT_STOPPED);
         }
         if opened.model.settle_import_checks() {
-            // An import whose check was cancelled is checked again here.
-            cancelled = false;
             opened.model.evaluate_shared(&opened.doc);
+            // One whose file was read again is checked again; one taken as kept is still stale.
+            cancelled.retain(|id| opened.model.result(*id).is_some_and(|r| r.stale));
         }
         if !opened.model.checking_imports() {
-            return cancelled.then_some(IMPORT_CHECK_CANCELLED);
+            return (!cancelled.is_empty()).then_some(IMPORT_CHECK_CANCELLED);
         }
     }
 }
@@ -14263,7 +14266,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let step = step_export_bodies(&[ExportBody { name: "Block".into(), body: &block, color: None }], &Default::default()).unwrap();
         let mut doc = Document::new("Holder");
         let id = doc.add_feature(solidcraft_io::step_import_feature(step.as_bytes(), "part.step").unwrap().kind, None).unwrap();
-        let note = "SMLib's check of the imported parts was cancelled, so none that needs repair is named; the parts are checked when the import is next evaluated";
+        let note = "SMLib's check of the imported parts was cancelled, so none that needs repair is named; Compute All, or opening the design again, checks them";
         let cancelled = || {
             let mut s = Session::opened(doc.clone(), None);
             s.settle_import_checks();
@@ -14282,6 +14285,26 @@ Shape { geometry Box { size 2 2 2 } }",
         let stop = s.stop_token();
         assert_eq!(opened_imports_note(&mut s, &stop), Some(note));
         assert!(!s.model.checking_imports());
+
+        // Beside an import whose check heals its part: taking the healed part evaluates the design
+        // again, with the cancelled import as it is kept. Compute All reads its file again.
+        let block = step_export_bodies(&[ExportBody { name: "Beside".into(), body: &block, color: None }], &Default::default()).unwrap();
+        let wavy = include_str!("../../../../tests/step-regressions/wavy_wall_breaks_close_together.step");
+        let mut doc = Document::new("Holder");
+        let id = doc.add_feature(solidcraft_io::step_import_feature(block.as_bytes(), "beside.step").unwrap().kind, None).unwrap();
+        let healed = doc.add_feature(solidcraft_io::step_import_feature(wavy.as_bytes(), "wavy.step").unwrap().kind, None).unwrap();
+        solidcraft_kernel::forget_recent_step_imports();
+        let open = solidcraft_kernel::ImportChecks::hold_open_for_tests();
+        let mut s = Session::opened(doc, None);
+        assert!(s.model.cancel_import_check(id), "the check waits");
+        drop(open);
+        let stop = s.stop_token();
+        assert_eq!(opened_imports_note(&mut s, &stop), Some(note));
+        assert!(s.model.import_heal_digest(healed).is_some(), "the healed part is taken");
+        assert!(s.model.result(id).unwrap().stale);
+        s.execute("timeline.compute_all", &json!({})).unwrap();
+        assert_eq!(opened_imports_note(&mut s, &stop), None, "checked");
+        assert!(!s.model.result(id).unwrap().stale);
     }
 
     #[cfg(feature = "solidcore")]
