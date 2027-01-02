@@ -305,7 +305,7 @@ fn an_area_with_no_other_of_its_size_opens_quietly_from_an_old_design() {
     assert!((bounds.min.x - 4.0).abs() < 1e-6 && (bounds.max.x - 10.0).abs() < 1e-6, "{bounds:?}");
 }
 
-/// 0.80.0 and before missed an area beside another where a side of it is drawn twice, here a plate's rounded
+/// 0.81.0 and before missed an area beside another where a side of it is drawn twice, here a plate's rounded
 /// corner (#44824). Since it is found (#44941), each area after it has a number one higher. A design saved
 /// then, by either release, still builds each area it picks by number, also saved again. The steps are
 /// named as in [`off_their_places`]. The plate's right part is picked by its curves, and the six pieces

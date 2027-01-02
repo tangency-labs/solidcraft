@@ -1391,7 +1391,7 @@ const FOUND_BESIDE_A_DOUBLED_SIDE: &str = "areas-beside-a-doubled-side";
 /// - Up to 0.79 a hairline cap was a profile too, and moved those after it up by one
 ///   ([`solidcraft_sketch::profile_numbers_up_to_0_79`], #46902).
 /// - Up to 0.81 a profile beside another was missing where a side of it is drawn twice, and those after
-///   it stood one lower ([`solidcraft_sketch::profile_numbers_up_to_0_80`]).
+///   it stood one lower ([`solidcraft_sketch::profile_numbers_up_to_0_81`]).
 ///
 /// What changes the list again needs a line here, or saved designs take other areas.
 fn renumber_profiles(d: &mut Document, version: u32, applied: Option<&[String]>) {
@@ -1402,7 +1402,7 @@ fn renumber_profiles(d: &mut Document, version: u32, applied: Option<&[String]>)
     } else if (1..=LAST_WITH_HAIRLINE_CAPS).contains(&version) {
         solidcraft_sketch::profile_numbers_up_to_0_79
     } else if missing_beside && DESIGN.predates_change(version, applied, FOUND_BESIDE_A_DOUBLED_SIDE) {
-        solidcraft_sketch::profile_numbers_up_to_0_80
+        solidcraft_sketch::profile_numbers_up_to_0_81
     } else {
         return;
     };

@@ -2370,7 +2370,7 @@ pub fn profile_numbers_up_to_0_79(sk: &Sketch) -> ProfileNumbers {
 /// For each number a profile had in the list of 0.80 and 0.81, its number in the list of [`find_profiles`]. A
 /// profile beside another was not found there where one of its sides is a line or an arc drawn twice
 /// (#44824), and those after it had a lower number (#44941).
-pub fn profile_numbers_up_to_0_80(sk: &Sketch) -> ProfileNumbers {
+pub fn profile_numbers_up_to_0_81(sk: &Sketch) -> ProfileNumbers {
     numbers_now(sk, Listing { area: shown_area, caps: HairlineCaps::LeftOut, beside_doubled: false })
 }
 
@@ -7665,7 +7665,7 @@ mod tests {
         }
     }
 
-    /// The area round that plate had the missing left part in it up to 0.80, and its middle can lie there. It
+    /// The area round that plate had the missing left part in it up to 0.81, and its middle can lie there. It
     /// is found again as the area round the plate, not as the left part.
     #[test]
     fn the_number_of_an_area_round_one_that_was_missing_stays_with_it() {
@@ -7690,7 +7690,7 @@ mod tests {
                 let case = format!("split at {split}, outline first {first}");
                 assert_eq!((then.len(), now.len()), (2, 3), "{case}");
                 let round = |p: &Profile| p.region.bounds().max.x > 80.0;
-                let numbers = profile_numbers_up_to_0_80(&sk).now;
+                let numbers = profile_numbers_up_to_0_81(&sk).now;
                 let was = then.iter().position(round).unwrap();
                 assert_eq!(Some(numbers[was]), now.iter().position(round), "{case}");
                 // And the right part, the only other one, keeps to the right part.
@@ -7701,7 +7701,7 @@ mod tests {
     }
 
     /// #44941: a plate's left part, whose corner arc is drawn a second time, a tenth of a micrometre off,
-    /// was not found beside the right part up to 0.80. The right part, and the circles drawn after the
+    /// was not found beside the right part up to 0.81. The right part, and the circles drawn after the
     /// plate, are found again by the numbers they had then. With the arc drawn once the numbers stay.
     #[test]
     fn numbers_after_an_area_beside_a_doubled_arc_up_to_0_80_are_found_again() {
@@ -7726,8 +7726,8 @@ mod tests {
                 (true, false) => &[1, 2, 3, 4],
                 (false, _) => &[0, 1, 2, 3, 4],
             };
-            assert_eq!(profile_numbers_up_to_0_80(&sk).same(), !twice, "{case}");
-            assert_eq!(profile_numbers_up_to_0_80(&sk).now, want, "{case}");
+            assert_eq!(profile_numbers_up_to_0_81(&sk).same(), !twice, "{case}");
+            assert_eq!(profile_numbers_up_to_0_81(&sk).now, want, "{case}");
             assert_eq!(profile_numbers_up_to_0_79(&sk).now, want, "{case}: up to 0.79");
         }
     }
