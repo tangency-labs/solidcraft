@@ -511,6 +511,27 @@ pub fn shown(app: &SolveApp) -> Vec<(Vec3, &SnapPoint)> {
         .collect()
 }
 
+/// Match the marker where hit testing put it, before undoing any Move steps.
+/// Its stored point is in the design. Inverting the move on the hit instead
+/// can lose the exact identity of an axis midpoint.
+pub(crate) fn move_marker_source(app: &SolveApp, sel: &Sel) -> Option<(SnapKind, solidcraft_engine::snap::SnapSource)> {
+    let Sel::Vertex { body, point } = sel else { return None };
+    let (_, marker) = shown(app).into_iter().find(|(at, p)| at == point && &p.body == body)?;
+    let woken = &app.viewport.woken;
+    let item = match marker.kind {
+        SnapKind::AxisMiddle => woken.face.as_ref().or(woken.item.as_ref()),
+        SnapKind::End | SnapKind::Middle | SnapKind::Centre => woken.item.as_ref(),
+        _ => None,
+    }?;
+    if !matches!(item, Sel::Face { body: owner, .. } if owner == body) {
+        return None;
+    }
+    solidcraft_engine::snap::placement_points_from(&app.session, &in_model(app, item))
+        .into_iter()
+        .find(|(p, source)| p.kind == marker.kind && p.at == marker.at && p.body == marker.body && source.normal.is_some())
+        .map(|(p, source)| (p.kind, source))
+}
+
 /// The hint, the drawing and hit testing must agree when a filter changes or an
 /// item is hidden since it woke. The tool body draws with its dialog apart from app.
 fn visible_markers<'a>(app: &'a SolveApp, dialog: Option<&Dialog>) -> impl Iterator<Item = &'a SnapPoint> {
