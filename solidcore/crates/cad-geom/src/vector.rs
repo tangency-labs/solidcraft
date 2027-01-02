@@ -81,6 +81,13 @@ pub fn scaled(v: [f64; 3], d: f64) -> [f64; 3] {
 /// A squared length within this of zero is no length: [`unit`] refuses it.
 pub const EFF_ZERO_SQ: f64 = 1.0e-24;
 
+/// Two angles within this many degrees of each other are one angle: the numeric zero of angles,
+/// a ten-thousandth of a degree.
+pub const EFF_ZERO_DEG: f64 = 1.0e-4;
+
+/// [`EFF_ZERO_DEG`] in radians.
+pub const EFF_ZERO_RAD: f64 = EFF_ZERO_DEG * std::f64::consts::PI / 180.0;
+
 /// The square root, with every input not above zero giving `0.0`.
 #[must_use]
 #[inline]

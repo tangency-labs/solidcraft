@@ -356,6 +356,58 @@ fn a_chain_stops_where_it_would_turn_over() {
     assert!(!chain.members.contains(&front), "{chain:?}");
 }
 
+/// A prism of the regular `n`-gon of circumradius 20, `H` high, its first vertex on the x axis:
+/// its outline turns 360 / n degrees at every vertex.
+#[allow(clippy::disallowed_methods)] // the test's inputs, not ops computing geometry
+fn polygon_prism(n: usize) -> Body {
+    let tau = 2.0 * PI;
+    let at = |k: usize| {
+        let (sin, cos) = cad_geom::det::sin_cos(tau * k as f64 / n as f64);
+        [20.0 * cos, 20.0 * sin, 0.0]
+    };
+    let profile: Vec<Curve> = (0..n)
+        .map(|k| Curve::Line {
+            start: at(k),
+            end: at((k + 1) % n),
+        })
+        .collect();
+    extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        H,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap()
+}
+
+/// A chain at 2 degrees runs on through a turn of exactly 2 degrees, whichever way the turn's
+/// rounding falls: a 180-gon's outline turns 360 / 180 = 2 degrees at every vertex, and one pick
+/// of a top edge chains all 180 top edges. A 179-gon's outline turns 360 / 179 = 2.011
+/// degrees, a hundredth of a degree past it, at every vertex: the pick's edge chains alone.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's inputs, not ops computing geometry
+fn a_chain_runs_on_through_a_turn_of_exactly_its_angle() {
+    // 2 degrees in radians
+    let angle = 0.034_906_585_039_886_59;
+    for (n, whole) in [(180, 180), (179, 1)] {
+        let b = polygon_prism(n);
+        let (r, order) = b.to_record().unwrap();
+        let first = edge(&r, [20.0, 0.0, H], {
+            let (sin, cos) = cad_geom::det::sin_cos(2.0 * PI / n as f64);
+            [20.0 * cos, 20.0 * sin, H]
+        });
+        let chain = tangent_chain(&b, Some(&order), &[first], &[], angle).unwrap();
+        assert!(chain.undecided.is_empty(), "{n}-gon: {chain:?}");
+        assert_eq!(chain.members.len(), whole, "{n}-gon: {chain:?}");
+        assert!(
+            chain.members.iter().all(|&e| on_top(&r, e)),
+            "{n}-gon: {chain:?}"
+        );
+    }
+}
+
 /// Curve chains (`curve_chain_ordered`): the stadium's top outline is one chain as a blend's
 /// is, and a box's edge chains alone.
 #[test]

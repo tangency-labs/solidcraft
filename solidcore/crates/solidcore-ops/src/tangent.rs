@@ -4,9 +4,11 @@
 //! ([`solidcore::query::tangent_edge`]), how far one edge turns from running straight on into
 //! another at a vertex and whether an edge is convex there ([`solidcore::query::edge_turn`]).
 //!
-//! The caller's `angle` (radians) is the one tolerance: edges meeting at less than it continue
-//! one another, and faces meeting at less than it all along an edge make it smooth. Nothing
-//! here picks one (SolidCraft passes its shaded view's half a degree).
+//! The caller's `angle` (radians) is the one tolerance: edges meeting within it continue one
+//! another, and faces meeting at less than it all along an edge make it smooth. Nothing here
+//! picks one (SolidCraft passes its shaded view's half a degree). The blend's walk takes a
+//! turn of exactly its angle, whichever way the turn's rounding falls
+//! ([`cad_geom::chain::turn_within`]); the curve walk takes a turn less than it.
 //!
 //! - [`crate::blend::tangent_chain`] (its walk is here): the picked edges, then every edge
 //!   that continues one of them
@@ -32,6 +34,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_geom::chain::turn_within;
 use solidcore::query::edge_turn::{convex_at, crease_closings, turn_at};
 use solidcore::query::tangent_edge::{tangent_all_along, Tangency};
 use solidcore::topology::edgeuse::{p1 as eu1, p3 as eu3};
@@ -57,7 +60,8 @@ pub struct Chain {
 /// The tolerances of a tangent chain walk ([`crate::blend::tangent_chain_with`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChainAngles {
-    /// Edges meeting at less than this (radians) at a shared vertex continue one another.
+    /// Edges turning by at most this (radians) at a shared vertex continue one another, the
+    /// turn read to its rounding ([`cad_geom::chain::turn_within`]).
     pub join: f64,
     /// Faces meeting at less than this (radians) all along an edge make it smooth, with
     /// nothing to round; it also decides each edge's convexity at the vertex. SolidCraft
@@ -218,7 +222,7 @@ pub(crate) fn edge_walk(
                 }
                 // the cheap questions first: does it continue this edge, and on the same
                 // side; only then is its smoothness certified
-                if !turn_at(k, b, e, f, v)?.is_some_and(|turn| turn < angles.join) {
+                if !turn_at(k, b, e, f, v)?.is_some_and(|turn| turn_within(turn, angles.join)) {
                     continue;
                 }
                 // the same two faces past a point where they touch: the crease closes there
