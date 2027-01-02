@@ -26,7 +26,7 @@ use solidcraft_doc::{DesignLink, Document, FeatureKind, LinkedBodyProperties, Me
 
 use super::CommandSpec;
 use super::design_link::{
-    CycleWalkCache, LinkState, absolute, check_component_cycles, check_component_cycles_cached, component_cycle_error, found_beside,
+    CycleWalkCache, LinkProblem, LinkState, absolute, check_component_cycles, check_component_cycles_cached, component_cycle_error, found_beside,
     inside_design_folder, link_presence, link_stat, link_target, may_be_asked, read_linked_file, real_file, resolve, same_file, same_link_target,
     stored,
 };
@@ -282,7 +282,8 @@ fn take_files_beside(doc: &mut Document, from: Option<&str>) {
         let Some(kept) = link.file_sha256.clone() else { continue };
         let found = looked.entry((link.path.clone(), kept)).or_insert_with_key(|(path, kept)| {
             let same = |file: &Path| file_sha256_against(file, from, false, kept).as_deref() == Some(kept.as_str());
-            found_beside(from, Path::new(path), same).map(|file| link_target(&file).to_string_lossy().into_owned())
+            let missing = matches!(link_presence(Path::new(path), from), Some(LinkProblem { state: LinkState::Missing, .. }));
+            missing.then(|| found_beside(from, Path::new(path), same)).flatten().map(|file| link_target(&file).to_string_lossy().into_owned())
         });
         if let Some(found) = found {
             log::info!("{} is not there: {found} holds the same and is used", link.path);
@@ -10680,7 +10681,7 @@ mod tests {
                 assert_eq!((&link["found"], &link["path"]), (&json!(true), &json!(kept)), "{case}, {bodies}: {link}");
                 assert_eq!(link["changed"], false, "{case}, {bodies}: {link}");
                 assert!(link.get("beside").is_none(), "{link}");
-                let volume = run(&mut s, "inspect.measure", json!({"bodies": ["Plate"]}))["volume_mm3"].as_f64().unwrap();
+                let volume = run(&mut s, "inspect.measure", json!({"bodies": ["Plate"]}))["total"]["volume_mm3"].as_f64().unwrap();
                 assert!((volume - 6000.0).abs() < 1e-6, "{case}, {bodies}: {volume}");
                 assert_eq!(std::fs::read(&shown).unwrap(), asm, "the file is not written by opening it");
                 run(&mut s, "file.save", json!({}));
@@ -10713,7 +10714,7 @@ mod tests {
         assert_eq!((&link["found"], &link["state"]), (&json!(false), &json!("missing")), "{link}");
         let beside = link["beside"].as_str().expect("the file of that name is offered").to_string();
         assert!(same_file(Path::new(&beside), &other), "{beside}");
-        let volume = |s: &mut Session| run(s, "inspect.measure", json!({"bodies": ["Plate"]}))["volume_mm3"].as_f64().unwrap();
+        let volume = |s: &mut Session| run(s, "inspect.measure", json!({"bodies": ["Plate"]}))["total"]["volume_mm3"].as_f64().unwrap();
         assert!((volume(&mut s) - 6000.0).abs() < 1e-6, "its own bodies stay");
         run(&mut s, "component.relink", json!({"component": link["component"], "path": beside}));
         assert!((volume(&mut s) - 9000.0).abs() < 1e-6);
@@ -17091,7 +17092,14 @@ mod tests {
         FILE_HASH_COMPUTED.with(|n| n.replace(0));
         let listed = run(&mut opened, "component.links", json!({}));
         assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 0, "left-out links must not read or hash files: {listed}");
-        assert_eq!(solidcraft_io::vfs::file_calls() - calls_before, 2, "one stat per unique left-out link");
+        // The missing one is looked for in the assembly's folder too, each place once.
+        let places = super::super::design_link::beside(assembly.to_str(), &part_gone).len();
+        assert!(places > 0);
+        assert_eq!(
+            solidcraft_io::vfs::file_calls() - calls_before,
+            2 + places,
+            "one stat per unique left-out link, and per place for the missing one"
+        );
         let rows = listed["links"].as_array().unwrap();
         assert_eq!(rows.len(), 2, "{listed}");
         assert_eq!(

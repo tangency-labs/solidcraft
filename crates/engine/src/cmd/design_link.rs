@@ -236,7 +236,7 @@ const MAX_BESIDE_FOLDERS: usize = 8;
 /// The files that may be the missing `file` of a design saved at `design` whose folder moved or
 /// was taken apart: the end of its path below the design's own folder, with the most folders
 /// first (`build/section/part.sc`), down to its name alone. Nothing outside that folder is named.
-fn beside(design: Option<&str>, file: &Path) -> Vec<PathBuf> {
+pub(super) fn beside(design: Option<&str>, file: &Path) -> Vec<PathBuf> {
     let Some(base) = base_dir(design) else { return Vec::new() };
     let shown = file.to_string_lossy();
     // A path written on Windows, met on another system, keeps its `\`.
@@ -252,12 +252,9 @@ fn beside(design: Option<&str>, file: &Path) -> Vec<PathBuf> {
 }
 
 /// The first file [`beside`] names that is there, may be read and is not the design itself, and
-/// that `wanted` takes. `None` at once when `file` is there or is refused: only a missing file is
-/// looked for elsewhere.
+/// that `wanted` takes. Only for a `file` known to be missing: one that is there is used, and one
+/// that is refused is not looked for elsewhere.
 pub(super) fn found_beside(design: Option<&str>, file: &Path, wanted: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-    if !matches!(link_presence(file, design), Some(LinkProblem { state: LinkState::Missing, .. })) {
-        return None;
-    }
     beside(design, file).into_iter().find(|path| {
         matches!(link_stat(path, design), (Some(true), None, _)) && !design.is_some_and(|own| same_file(path, Path::new(own))) && wanted(path)
     })
