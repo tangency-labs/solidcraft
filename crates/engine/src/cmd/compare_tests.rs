@@ -207,6 +207,42 @@ fn a_part_and_its_step_round_trips_are_identical() {
     }
 }
 
+/// A wall 40 high of a cylinder of radius 2500, read from STEP: its left side stands upright at
+/// y = 0.04 up to z = 10, leans over to y = -0.04 at z = 20 and steps out to y = -3, its right
+/// side stands at y = 3. Read across in one strip, the line its points lie on runs at y = 0:
+/// beside the upright side (0.04 off the wall) up to z = 15, where it crosses the leaning side.
+/// The points below that crossing are no points of the wall: the body is identical to itself,
+/// however fine the tolerance. Moved by 0.1, it is not.
+#[test]
+fn a_curved_wall_read_beside_its_upright_side_is_identical_to_itself() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 5000, "height": 40, "base": [0, 0, 0], "axis": "Z", "body_name": "Wall"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Outline"}));
+    let outline = json!([[0.04, 0], [3, 0], [3, 40], [-3, 40], [-3, 20], [-0.04, 20], [0.04, 10]]);
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "start_offset": 2495, "distance": 10, "operation": "intersect", "targets": ["Wall"]}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-compare-wall-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("wall.step");
+    run(&mut s, "file.export", json!({"path": path, "bodies": ["Wall"]}));
+    let mut inserted = Vec::new();
+    for _ in 0..2 {
+        let r = run(&mut s, "file.insert_step", json!({"path": path}));
+        inserted.push(r["created_bodies"][0].as_str().unwrap().to_string());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let compare = json!({"a": inserted[0], "b": inserted[1], "tolerance": 0.01, "spacing": 8});
+    let r = run(&mut s, "inspect.compare", compare.clone());
+    assert_eq!(r["identical"], true, "{r}");
+    assert!(f(&r["deviation"]["max_mm"]) < 1e-6, "{}", r["deviation"]);
+
+    run(&mut s, "solid.move", json!({"bodies": [inserted[1]], "translate": [0.1, 0, 0]}));
+    let r = run(&mut s, "inspect.compare", compare);
+    assert_eq!(r["identical"], false, "{r}");
+    assert!(close(f(&r["deviation"]["max_mm"]), 0.1, 1e-3), "{}", r["deviation"]);
+}
+
 /// With a body that encloses no volume (an open tube of four walls) the exact cut can't be made:
 /// every region says so and gives no volume or centre, never an estimate, while the deviation,
 /// which needs no cut, is still measured.
