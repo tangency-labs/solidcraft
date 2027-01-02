@@ -127,6 +127,7 @@ use crate::math::det;
 use crate::math::{
     max2, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_RAD, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI, UNDEF_DOUBLE,
 };
+use crate::nurbs::b_spline_curve::p2::runs_evenly;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm, SurfParamType};
@@ -2951,7 +2952,7 @@ impl Surface {
     /// The intersections of `curve` over `interval` with the surface over `uv_domain`
     /// within `tol_3d` (`GlobalCurveIntersect`), sorted along the curve: solutions are
     /// `[curve t, surface u, surface v]`, naming `handles` (the curve, the surface).
-    /// A degenerate curve is a point solve; a straight B-spline is a line
+    /// A degenerate curve is a point solve; a straight B-spline of even pace is a line
     /// intersection; a curve coincident with the surface becomes the range(s) of its
     /// drop onto it; otherwise the curve and surface cache trees are solved and the
     /// solutions combined ([`super::p10::global_curve_intersect_combine_solutions`]).
@@ -3130,11 +3131,16 @@ impl Surface {
         }
 
         // Special case Line/Surface intersections
-        if b_spline_part(curve).is_some() {
+        if let Some(spline) = b_spline_part(curve) {
             // Note: cannot use IsLinear() here: for GlobalLineIntersect(), we also
             // require constant speed. Use IsLine(). [B196] Tolerance: whatever we use
             // here can result in errors of that magnitude, so use a very tight one.
-            if curve.is_line(k, 10, EFF_ZERO)?.is_some() {
+            // (not upstream) IsLine() looks at ten points and misses an uneven part between two of
+            // them. The line below is drawn from the derivative at the start, so the control
+            // points must show an even pace over the whole length too.
+            if curve.is_line(k, 10, EFF_ZERO)?.is_some()
+                && (matches!(curve.kind(), CurveKind::Line(_)) || runs_evenly(spline, EFF_ZERO)?)
+            {
                 // get Line value at param=0.0 avoiding interval boundary problems
                 let pv = curve.evaluate(k, interval.min(), 1, true, false)?;
                 let (Some(&p0), Some(&d1)) = (pv.first(), pv.get(1)) else {
@@ -6552,6 +6558,50 @@ mod tests {
                 on_curve.closer_than(1e-6, on_surface),
                 "{on_curve:?} {on_surface:?}"
             );
+        }
+    }
+
+    /// A cubic along x from 0 to 10 on the knots 0, 1/10 (twice) and 1. An even line's control
+    /// points are at 10 times the means of three neighbouring knots: 0, 1/3, 2/3, 4, 7 and 10.
+    /// With the second moved on by 0.02 the curve is ahead by `0.06 s (1 - s)^2` for `s` from 0 to
+    /// 1 over the first tenth, and even after it, so the line test's ten points, every ninth, see
+    /// nothing. Its speed at the start is 3 (1/3 + 0.02) / (1/10) = 10.6 and not 10: a line drawn
+    /// from there would meet the patch in x = 8 at t = 0.755. The curve is there at t = 0.8.
+    #[test]
+    fn a_straight_curve_with_an_uneven_start_crosses_a_surface_where_it_is() {
+        use crate::nurbs::math::CPoint;
+        let k = Kernel::default();
+        let s = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(8.0, -1.0, -1.0),
+                Vec3::new(8.0, 1.0, -1.0),
+                Vec3::new(8.0, -1.0, 1.0),
+                Vec3::new(8.0, 1.0, 1.0),
+            )
+            .unwrap(),
+        );
+        for ahead in [0.0, 0.02] {
+            let xs = [0.0, 1.0 / 3.0 + ahead, 2.0 / 3.0, 4.0, 7.0, 10.0];
+            let points = xs.map(|x| CPoint::new(x, 0.0, 0.0, NOW)).to_vec();
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 0.1, 0.1, 1.0, 1.0, 1.0, 1.0];
+            let nurb = crate::nurbs::crv_basic::Curve::new(points, 3, knots).unwrap();
+            let c = Curve::from(BSplineCurve::from_nurb(nurb, 3, false));
+            assert!(c.is_line(&k, 10, EFF_ZERO).unwrap().is_some(), "{ahead}");
+            let sols = s
+                .global_curve_intersect(
+                    &k,
+                    [Opaque::Curve, Opaque::Surface],
+                    &s.natural_uv_domain_if_built(),
+                    &c,
+                    &c.natural_interval(),
+                    1e-6,
+                )
+                .unwrap();
+            let [sol] = sols.as_slice() else {
+                panic!("{ahead}: {sols:?}");
+            };
+            let t = sol.start.parameters[0];
+            assert!((t - 0.8).abs() < 1e-7, "{ahead}: {t}");
         }
     }
 
