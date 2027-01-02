@@ -2932,6 +2932,55 @@ fn corners_marked_where_a_window_runs_on_smoothly_turn_its_o_grid() {
     );
 }
 
+/// Four corners marked on a round rim hold the O-grid's four split points wherever they lie. A
+/// round pocket of radius 10, 5 deep in a plate 40 × 40 × 10, its rim marked at four angles of
+/// which the one nearest half way round from the first leaves the others unfit on one side (the
+/// layout's module notes, Marked turns): each time the split points are on the marks, and the fill
+/// is the flat lid: it covers the disc once, `100π`, and closes the plate, 16000.
+#[test]
+fn four_corners_marked_anywhere_on_a_round_rim_turn_its_o_grid() {
+    crate::test_corpus::rig_fixes();
+    let plate = make_box([-20.0, -20.0, -10.0], [40.0, 40.0, 10.0]).unwrap();
+    let drill = make_cylinder([0.0, 0.0, -5.0], 10.0, 10.0).unwrap();
+    let body = boolean(plate, drill, BooleanOp::Subtract).unwrap().unwrap();
+    let rec = body.to_record().unwrap().0;
+    let picked = edges_where(&rec, |p| {
+        p[2].abs() < 1e-9 && p[0] * p[0] + p[1] * p[1] < 101.0
+    });
+    let chain = rim_loops(&rec, &picked).unwrap().rim;
+    for degrees in [[0.0, 60.0, 120.0, 180.0], [0.0, 200.0, 240.0, 300.0]] {
+        let points = degrees.map(|d: f64| {
+            let (s, c) = det::sin_cos(d.to_radians());
+            [10.0 * c, 10.0 * s, 0.0]
+        });
+        let marks = points
+            .map(|p| mark(&body, &chain, p, Class::Corner))
+            .to_vec();
+        let made = fill(
+            &FillRim {
+                marks,
+                ..rim(&body, &chain)
+            },
+            true,
+        )
+        .unwrap_or_else(|e| panic!("{degrees:?}: {e:?}"));
+        let s = &made.filled.start;
+        assert_eq!(s.layout().family, Family::OGrid);
+        for p in &points {
+            let on = s.layout().splits.iter().filter(|sp| {
+                sp.vertex.is_some_and(|v| {
+                    let (e, along) = s.links[v];
+                    let q = vertex_of_link(&s.record, e, along);
+                    (0..3).all(|i| (p[i] - q[i]).abs() < 1e-9)
+                })
+            });
+            assert_eq!(on.count(), 1, "{degrees:?}: a split point on {p:?}");
+        }
+        assert_covers(&made, body.tolerance().unwrap(), 100.0 * PI);
+        assert_closes(&made, &body, &picked, 16000.0);
+    }
+}
+
 /// Marks that make a layout. At vertices: a regular hexagon of radius 10
 /// (six corners of 120°, a fan of six round a star of valence 6) with its vertices at (±10, 0)
 /// marked straight has four corners, one chart and no star point, on its own loop (no cut).

@@ -91,14 +91,19 @@
 //!
 //! **Marked turns** ([`Class::Turn`]; Fill: a corner the user marks where the rim runs on smoothly
 //! or turns back, where a region corner would be flat or folded). A split point placed at the
-//! middle of its interval goes, before any reflex vertex, on the unused marked turn inside its
-//! interval nearest that middle by arc length (the first along the run on a tie); a ring takes
-//! marked turns as fixed ends, as it takes corners. So on a loop with no corner, the O-grid turns
-//! where the marks are: with four, its four split points are on them (from the first, the one
-//! nearest the loop's half, then one in each half), with fewer the rest at the middles of the
+//! middle of its interval goes, before any reflex vertex, on an unused marked turn inside its
+//! interval: of those that leave no more marked turns on either side than split points are still to
+//! come there, the nearest that middle by arc length (the first along the run on a tie). Such a one
+//! exists whenever the interval's marked turns are no more than its split points, and then each
+//! gets one (where the interval's ends are on vertices: a seam end left to the layout moves with
+//! the points placed round it, and Fill leaves one only on a loop of one vertex, with no other to
+//! mark); with more it is the nearest of all. A ring takes marked turns as fixed ends, as it takes
+//! corners. So on a loop with no corner, the O-grid turns where the marks are: with four, its four
+//! split points are on them in order, wherever they lie, with fewer the rest at the middles of the
 //! stretches left. Every marked turn must hold a split point: one that none lands on (a fifth on
-//! a loop with no corner, a second between two corners, any on a lens's or a corner ring's sides,
-//! which place theirs by count) is refused naming its vertex, with a tip (`Unsupported`).
+//! a loop with no corner, a second on a side with one split point, any on a lens's or a corner
+//! ring's sides, which place theirs by count) is refused naming its vertex, with a tip
+//! (`Unsupported`).
 //!
 //! **Positions are the attachment's.** A split point on a vertex is a stop of its run: the
 //! attachment pins it there. Every other split point lies where the attachment's
@@ -761,14 +766,27 @@ fn place_run(
             continue;
         };
         let (lo, hi) = (nominal(&fixed, l), nominal(&fixed, r));
-        // a marked turn first: the unused one nearest the interval's middle (module notes)
+        // a marked turn first: the unused one nearest the interval's middle, of those that leave no
+        // more on either side than split points are still to come there (module notes)
         let middle = lo + (hi - lo) / 2.0;
+        let marks: Vec<(usize, f64)> = span
+            .inside
+            .iter()
+            .filter(|&&(v, rv)| {
+                vertices.get(v).is_some_and(|x| x.class == Class::Turn)
+                    && lo < rv
+                    && rv < hi
+                    && !used(&fixed, v)
+            })
+            .copied()
+            .collect();
+        // every run point between the interval's ends was made after this one, in its halves
+        let (before, after) = ((l + 1..i).len(), (i + 1..r).len());
+        // (more marks than points: one is left over whichever is taken, and refused by the caller)
+        let crowded = marks.len() > before + 1 + after;
         let mut turn: Option<(usize, f64, f64)> = None;
-        for &(v, rv) in &span.inside {
-            if vertices.get(v).is_none_or(|x| x.class != Class::Turn)
-                || !(lo < rv && rv < hi)
-                || used(&fixed, v)
-            {
+        for (k, &(v, rv)) in marks.iter().enumerate() {
+            if !crowded && (k > before || marks.len() > k + 1 + after) {
                 continue;
             }
             let off = (rv - middle).abs();
