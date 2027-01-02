@@ -192,6 +192,7 @@ use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::brep::{BrepFaceServices, FaceCaches};
+use crate::query::curve_surface_gap::curve_surface_gap_bound_within;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::plane::Plane;
 use crate::surface::procedural_blend::corner::CornerDefinition;
@@ -3330,8 +3331,15 @@ impl FilletCorner {
                 None,
                 SolverOperation::Minimize,
             )?;
+            // (W at an end of the edge is not inside it: the drop's parameter can lie past the
+            // end by rounding, and the piece cut off there would have no length)
+            let mut at_end = false;
+            for t in [ivl.min(), ivl.max()] {
+                at_end |= c.evaluate_point(env.k, t)?.distance(cap.seam_point) <= tol;
+            }
             let inside = d.success
                 && d.distance <= tol
+                && !at_end
                 && d.parameter > ivl.min()
                 && d.parameter < ivl.max();
             if inside {
@@ -3393,14 +3401,13 @@ impl FilletCorner {
             }
         }
         // the seam's two sides, with their NURBS forms: the End's definition keeps them
-        let seam_side = |from: Point3, to: Point3| -> Result<Curve> {
-            let mut line = Line::from_points(from, to, 3);
-            line.make_nurb()?;
-            Ok(Curve::from(line))
-        };
+        let seam = seam_between(env.k, [end_surface, wall_surface], s_point, w_point, tol)?;
+        let mut back = seam.copy(env.k)?;
+        let run = back.natural_interval();
+        back.reverse_parameterization(env.k, &run)?;
         first.push(head.copy(env.k)?);
-        first.push(seam_side(w_point, s_point)?);
-        let mut second: Vec<Curve> = vec![seam_side(s_point, w_point)?];
+        first.push(back);
+        let mut second: Vec<Curve> = vec![seam];
         second.extend(tail);
         second.extend(rest);
         let first_on_end = first_faces.contains(&cap.end_face);
@@ -3463,6 +3470,97 @@ impl FilletCorner {
         }
         Ok(())
     }
+}
+
+/// Whether the whole segment from `a` to `b` is shown to lie within `tol` of `surface`. Three
+/// points between its ends turn most others away at once; what shows it is the enclosure of the
+/// segment's gap over its whole length ([`curve_surface_gap_bound_within`]). `false` where that
+/// gives no bound.
+///
+/// # Errors
+/// Those of the drops and the enclosure.
+fn segment_lies_on(k: &Kernel, surface: &Surface, a: Point3, b: Point3, tol: f64) -> Result<bool> {
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    for share in [0.25, 0.5, 0.75] {
+        let at = a + (b - a) * share;
+        let drop = surface.drop_point::<NoObject>(k, at, &domain, &DropPointOptions::default())?;
+        if !drop.success || drop.gap > tol {
+            return Ok(false);
+        }
+    }
+    let segment = BSplineCurve::create_line_segment(3, a, b)?;
+    let run = segment.natural_interval();
+    let gap = curve_surface_gap_bound_within(
+        k,
+        surface,
+        &domain,
+        &segment,
+        [run.min(), run.max()],
+        0.01 * tol,
+        [tol, tol],
+        true,
+    )?;
+    Ok(gap.is_some_and(|gap| gap <= tol))
+}
+
+/// The seam of a cap on the two `surfaces` ([`FilletCorner::make_seam_cap_faces`]), from `s` to
+/// `w`, both on both: the segment where all of it is shown to lie on them, else the stretch of the surfaces'
+/// intersection between the two points.
+///
+/// # Errors
+/// [`CornerPatchMiss::SeamPointOffSideEdges`] where no intersection curve runs through both
+/// points; those of the drops, the intersection and the trim.
+fn seam_between(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    s: Point3,
+    w: Point3,
+    tol: f64,
+) -> Result<Curve> {
+    // (a seam that is straight to a tenth of the tolerance is as good a side)
+    let straight = segment_lies_on(k, surfaces[0], s, w, 0.1 * tol)?
+        && segment_lies_on(k, surfaces[1], s, w, 0.1 * tol)?;
+    if straight {
+        let mut line = Line::from_points(s, w, 3);
+        line.make_nurb()?;
+        return Ok(Curve::from(line));
+    }
+    let [end, wall] = surfaces;
+    let (curves, status) = crate::intersect::api_intersectors::intersect_surfaces_within(
+        k,
+        end,
+        wall,
+        Some(0.1 * tol),
+    );
+    for mut curve in curves {
+        let run = curve.natural_interval();
+        let mut ends = [0.0; 2];
+        let mut through = true;
+        for (t, p) in ends.iter_mut().zip([s, w]) {
+            let d = curve.drop_point(k, &run, p, None, tol, None, SolverOperation::Minimize)?;
+            through &= d.success && d.distance <= tol;
+            *t = d.parameter;
+        }
+        let [t0, t1] = ends;
+        if !through || (t1 - t0).abs() <= EFF_ZERO {
+            continue;
+        }
+        curve.trim(
+            k,
+            &mut Extent1d::from_min_max(t0.min(t1), t0.max(t1)),
+            TrimMode::Notify,
+        )?;
+        if t1 < t0 {
+            let run = curve.natural_interval();
+            curve.reverse_parameterization(k, &run)?;
+        }
+        return Ok(curve);
+    }
+    status?;
+    Err(patch_miss(
+        OP_END_PATCH,
+        CornerPatchMiss::SeamPointOffSideEdges,
+    ))
 }
 
 /// Not upstream (WR-659; the fork's `sm_FaceCurveHalfAlong`, tangency-labs/smlib
@@ -4292,6 +4390,54 @@ pub enum EndRibDrop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nurbs::math::{CPoint, NOW};
+
+    /// #43472 review: a cap's seam is straight only where its whole segment lies on both faces.
+    /// `z = y - x (x - 1/4) (x - 1/2) (x - 3/4) (x - 1)` holds the ends of the segment from the
+    /// origin to (1, 0, 0) and the three points tried between them, and leaves it by up to
+    /// 0.0035 between those; the plane `z = y` holds all of it.
+    #[test]
+    fn a_segment_on_a_surface_only_at_the_points_tried_does_not_lie_on_it() {
+        let k = Kernel::default();
+        // the control heights of the product, and of 0: x^i of the product's expansion, each
+        // over the Bernstein basis of degree 5
+        let powers = [0.0, 0.093_75, -0.781_25, 2.1875, -2.5, 1.0];
+        let choose =
+            |n: usize, r: usize| (0..r).fold(1.0, |c, i| c * (n - i) as f64 / (i + 1) as f64);
+        let graph = |scale: f64| {
+            let net: Vec<Vec<CPoint>> = (0..=5)
+                .map(|i| {
+                    let h: f64 = (0..=i)
+                        .map(|j| choose(i, j) / choose(5, j) * powers[j])
+                        .sum();
+                    [-1.0, 1.0]
+                        .map(|y| CPoint {
+                            x: i as f64 / 5.0,
+                            y,
+                            z: y - scale * h,
+                            w: NOW,
+                        })
+                        .to_vec()
+                })
+                .collect();
+            let knots = |d: usize| [vec![0.0; d + 1], vec![1.0; d + 1]].concat();
+            Surface::from(
+                BSplineSurface::from_data(5, 1, 5, 1, 11, 3, &net, &knots(5), &knots(1)).unwrap(),
+            )
+        };
+        let (a, b) = (Point3::ZERO, Point3::new(1.0, 0.0, 0.0));
+        assert!(segment_lies_on(&k, &graph(0.0), a, b, 1e-6).unwrap());
+        let waved = graph(1.0);
+        let domain = waved.natural_uv_domain_with_nurb(&k).unwrap();
+        for share in [0.25, 0.5, 0.75] {
+            let at = Point3::new(share, 0.0, 0.0);
+            let drop = waved
+                .drop_point::<NoObject>(&k, at, &domain, &DropPointOptions::default())
+                .unwrap();
+            assert!(drop.success && drop.gap < 1e-9, "{share}: {}", drop.gap);
+        }
+        assert!(!segment_lies_on(&k, &waved, a, b, 1e-6).unwrap());
+    }
 
     /// tangency-labs/scx#79, krev: an End's patch is built on its face's analytic only where
     /// its face builds there; a face that does not build on it (forced here) is built on the

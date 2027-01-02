@@ -2900,6 +2900,49 @@ mod tests {
         assert_eq!((made.len(), made.last().unwrap().is_none(), tries), (3, true, 3));
     }
 
+    /// #38997: a cut far from the origin that is refused on the cylinder written and builds on the one
+    /// found, on a part with a ball face and among other cuts in turn: its first try is made before
+    /// the search for another, which is told of the cylinder. The answers are those of the cuts one
+    /// by one. A 6.63 x 8.44 x 3.52 block with a round of 0.74 and a dimple of radius 0.5; a hole of
+    /// radius 0.58 whose rim runs 0.002 onto the round, then two corners of 0.4 off.
+    #[test]
+    fn a_cut_in_turn_refused_on_a_far_written_cylinder_builds_on_the_found_one() {
+        use solidcore_record::Vec3;
+        let at = |x: f64, y: f64, z: f64| Vec3::new(100_000.0 + x, -200_000.0 + y, 50_000.0 + z);
+        let block = crate::box_solid(at(0.0, 0.0, 0.0), at(6.63, 8.44, 3.52)).unwrap();
+        let round = crate::fillet(&block, &[at(6.63, 0.0, 1.76)], 0.74).unwrap();
+        let cut = |a: &Body, b: &Body| crate::boolean(a, b, crate::BoolOp::Cut);
+        let part = cut(&round, &crate::sphere(at(1.2, 7.24, 3.52), 0.5).unwrap()).unwrap().unwrap();
+        let hole = crate::cylinder(at(5.312, 0.0, 1.76), Vec3::Y, 0.58, 8.44).unwrap();
+        let corner = |z: f64| crate::box_solid(at(-0.1, -0.1, z), at(0.4, 0.4, z + 0.5)).unwrap();
+        let tools = [hole, corner(-0.1), corner(3.12)];
+        let forms = || part.release_kernel_form();
+        let (one_by_one, _) = validating(Validation::EachFeature, || {
+            forms();
+            let mut left = vec![part.clone()];
+            for tool in &tools {
+                let next = cut(left.last().unwrap(), tool).unwrap().unwrap();
+                left.push(next);
+            }
+            left.split_off(1)
+        });
+        let (made, _) = validating(Validation::EachFeature, || {
+            forms();
+            tools.iter().for_each(Body::release_kernel_form);
+            crate::cut_in_turn(&part, &tools.iter().collect::<Vec<_>>(), &cut).unwrap()
+        });
+        assert_eq!(made.len(), 3);
+        for (i, (made, one)) in made.iter().zip(&one_by_one).enumerate() {
+            assert_eq!(format!("{:?}", made.as_ref().unwrap().record()), format!("{:?}", one.record()), "cut {i}");
+        }
+        // By hand, the hole as if it ended at the flat side: where its rim is on the round that is
+        // 3e-6 further in, on a sliver 0.002 wide.
+        let pi = std::f64::consts::PI;
+        let want = 6.63 * 8.44 * 3.52 - (1.0 - pi / 4.0) * 0.74 * 0.74 * 3.52 - 2.0 / 3.0 * pi * 0.125 - pi * 0.58 * 0.58 * 8.44 - 2.0 * 0.064;
+        let volume = crate::measure(made.last().unwrap().as_ref().unwrap()).unwrap().volume;
+        assert!((volume - want).abs() < 1e-7, "{volume}, by hand {want}");
+    }
+
     /// #37283: a boolean of a part with a ball face runs a second time only where the feature would
     /// refuse the first answer. A part that comes in with curve warnings fails the check before
     /// and after every cut, and the feature takes the cut, so each cut runs once.

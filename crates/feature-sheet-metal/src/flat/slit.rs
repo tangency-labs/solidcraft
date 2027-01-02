@@ -339,6 +339,32 @@ pub fn stretch_through(outer: &Loop2, holes: &[Loop2], a: Vec2, b: Vec2) -> Opti
     })
 }
 
+/// The stretches of a straight edge `len` long that `taken` leaves free, each `(from, to)` along it:
+/// the bends standing on the edge, each with whether its two ends were set back from the edge's.
+/// A rest counts only beside an end that was, and only where it is longer than `least`, the width a
+/// bend relief takes beside the bend: a shorter one has no material to bend. Any other rest (at a
+/// corner another bend closes) is no edge of its own. In order along the edge.
+#[must_use]
+pub fn free_stretches(len: f64, taken: &[((f64, f64), (bool, bool))], least: f64) -> Vec<(f64, f64)> {
+    let mut taken: Vec<_> = taken.iter().filter(|((lo, hi), _)| hi > lo && *hi > 0.0 && *lo < len).copied().collect();
+    taken.sort_by(|a, b| a.0.0.total_cmp(&b.0.0));
+    let mut free = Vec::new();
+    // Where the bends so far end, and whether the one that ends there was set back.
+    let (mut covered, mut set_back) = (0.0_f64, false);
+    for ((lo, hi), (start, end)) in taken {
+        if lo - covered > least && (start || set_back) {
+            free.push((covered, lo));
+        }
+        if hi > covered {
+            (covered, set_back) = (hi, end);
+        }
+    }
+    if len - covered > least && set_back {
+        free.push((covered, len));
+    }
+    free
+}
+
 /// The straight edge of a panel's outline `outer` or one of its `holes` that runs along the line
 /// from `a` to `b`, over some of the way between them: the lines of one loop lying on that line,
 /// within `near`, joined where one runs on from where another ends, so that a straight edge split
@@ -383,6 +409,21 @@ mod tests {
 
     fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Loop2 {
         Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]).ccw()
+    }
+
+    #[test]
+    fn what_set_back_bends_leave_of_an_edge_is_free_where_it_is_longer_than_a_relief() {
+        let (kept, closed) = ((true, true), (false, false));
+        let free = |taken: &[((f64, f64), (bool, bool))]| free_stretches(200.0, taken, 2.0);
+        assert_eq!(free(&[((0.0, 40.0), kept)]), [(40.0, 200.0)]);
+        assert_eq!(free(&[((160.0, 200.0), kept)]), [(0.0, 160.0)]);
+        // In either order, and between two.
+        assert_eq!(free(&[((150.0, 200.0), kept), ((0.0, 40.0), kept)]), [(40.0, 150.0)]);
+        assert_eq!(free(&[((80.0, 120.0), kept)]), [(0.0, 80.0), (120.0, 200.0)]);
+        // A rest the relief takes, and one beside an end that was not set back, are no edges.
+        assert!(free(&[((0.0, 198.5), kept)]).is_empty());
+        assert!(free(&[((3.0, 197.0), closed)]).is_empty());
+        assert!(free(&[]).is_empty());
     }
 
     /// A flange 30 long along its anchor (its chart's x) and 20 out from it (its chart's y),

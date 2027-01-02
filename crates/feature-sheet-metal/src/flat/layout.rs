@@ -1527,13 +1527,15 @@ fn add_zone(
     };
     let relieved = |r: &Relief| matches!(r, Relief::Notch | Relief::Outline | Relief::Taper | Relief::Lean { .. } | Relief::Tear { .. });
     // A panel that runs on past an end by less than the bend relief's width keeps none of it in
-    // its band: left, it would lie against the zone's end, face on face.
+    // its band: left, it would lie against the zone's end, face on face. Only what a relief left
+    // stays, where a cut took the panel beyond it and the relief with it: the bend keeps that.
     let narrow = |r: &Relief, run_on: f64| match *r {
         Relief::Slot { width, .. } | Relief::Obround { width, .. } => width > 0.0 && run_on < width + EDGE_TOL,
         _ => false,
     };
     for (side_no, (panel, place, (u0, u1), line, depth, tail)) in bands.into_iter().enumerate() {
         let keeps = bend.keeps_overhang.get(side_no).copied().unwrap_or_default();
+        let goes = |end: usize, r: &Relief, run_on: f64| narrow(r, run_on) && !keeps.get(end).copied().unwrap_or_default();
         // The band's ends run on past the panel wherever nothing of the panel lies beyond them
         // in the band: always for a trimmed tail, which goes the same way, and for a kept one
         // where the panel ends with the zone. Either way the cut is the same, and an end left
@@ -1649,13 +1651,22 @@ fn add_zone(
         };
         let sides = (side(&bend.relief.0, u0, -1.0), side(&bend.relief.1, u1, 1.0));
         if let (Tail::Keep, Some((lo, hi))) = (tail, extent) {
-            for (relief, u, end, run_on) in [(&bend.relief.0, u0, lo, u0 - lo), (&bend.relief.1, u1, hi, hi - u1)] {
+            for (end, relief, run_on) in [(0, &bend.relief.0, u0 - lo), (1, &bend.relief.1, hi - u1)] {
+                if run_on > EDGE_TOL && narrow(relief, run_on) {
+                    out.narrow.push((j, side_no, end));
+                }
+            }
+            for (end_no, relief, u, end, run_on) in [(0, &bend.relief.0, u0, lo, u0 - lo), (1, &bend.relief.1, u1, hi, hi - u1)] {
                 let width = match *relief {
                     Relief::Slot { width, .. } | Relief::Obround { width, .. } => width,
                     Relief::Lean { width, .. } if depth > 0.0 => width,
                     _ => continue,
                 };
                 if !(run_on > EDGE_TOL && width > 0.0 && run_on < width + EDGE_TOL) {
+                    continue;
+                }
+                // What the bend keeps beside a relief stays material: no corner that it takes.
+                if narrow(relief, run_on) && !goes(end_no, relief, run_on) {
                     continue;
                 }
                 let stretch = |from: f64, to: f64| {
@@ -1697,14 +1708,15 @@ fn add_zone(
             (Tail::Keep, Some((lo, hi))) => (
                 if let Some((x, y)) = sides.0 {
                     x.min(y)
-                } else if lo >= u0 - EDGE_TOL || relieved(&bend.relief.0) || narrow(&bend.relief.0, u0 - lo) || !supported(&bend.relief.0, u0, -1.0) {
+                } else if lo >= u0 - EDGE_TOL || relieved(&bend.relief.0) || goes(0, &bend.relief.0, u0 - lo) || !supported(&bend.relief.0, u0, -1.0)
+                {
                     u0 - reach
                 } else {
                     u0
                 },
                 if let Some((x, y)) = sides.1 {
                     x.max(y)
-                } else if hi <= u1 + EDGE_TOL || relieved(&bend.relief.1) || narrow(&bend.relief.1, hi - u1) || !supported(&bend.relief.1, u1, 1.0) {
+                } else if hi <= u1 + EDGE_TOL || relieved(&bend.relief.1) || goes(1, &bend.relief.1, hi - u1) || !supported(&bend.relief.1, u1, 1.0) {
                     u1 + reach
                 } else {
                     u1

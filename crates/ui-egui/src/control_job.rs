@@ -2222,6 +2222,7 @@ impl SolveApp {
             }
             // Frame discovery must not add inert panel state after the worker's source snapshot.
             solidcraft_engine::plugin::sync_panels(&mut self.session);
+            crate::plugin_events::note_camera(self);
             let mut copy = self.session.scratch();
             copy.plugin_forms_interactive = crate::plugin_menu::take_interactive_run(self, req.serial);
             copy.plugin_state.user.dialog_folders = crate::plugin_menu::take_folder_consent(self, req.serial);
@@ -2545,6 +2546,7 @@ impl SolveApp {
     fn answer_batch_on_a_copy_into(&mut self, req: ControlRequest, q: crate::control_params::Batch, target: JobTarget) -> Option<ControlRequest> {
         let Ok(scope) = crate::control::request_scope_for_control(&self.session, &req) else { return Some(req) };
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
+        crate::plugin_events::note_camera(self);
         let mut copy = self.session.scratch();
         copy.cut_as(&self.session);
         copy.analysis = self.session.analysis;
@@ -3130,6 +3132,9 @@ impl SolveApp {
         revoked_plugins: Vec<String>,
         starred_look: bool,
     ) {
+        // A request that runs on a copy of the shown design in this frame reads the libraries as
+        // the background tabs left them.
+        crate::library_places::give(&mut self.session, &self.library_places);
         if starred_look {
             crate::render_workspace::library::favorites_changed(self);
         }
@@ -4122,6 +4127,7 @@ fn offload_background_chat_control(
             return Some(req);
         }
         solidcraft_engine::plugin::sync_panels(&mut slot.session);
+        slot.session.plugin_state.view_camera = Some(solidcraft_viewport::Camera { fov: bg.view_fov, ..slot.cam });
         let mut copy = slot.session.scratch();
         if let Some(level) = level {
             copy.param_check = level;
@@ -4489,7 +4495,7 @@ fn start_extract_component_worker(
                         return Err(format!("file operation cancelled; {file_note} may already have been written"));
                     }
                     let world = crate::open_meshing::session_world(session);
-                    solidcraft_engine::kernel::for_each_on_threads(&world.bodies, 16, |b| {
+                    solidcraft_engine::kernel::for_each_on_threads(world.bodies.as_slice(), 16, |b| {
                         let _ = b.outline_bounds();
                     });
                     drop(world);
@@ -5763,7 +5769,7 @@ fn finish_background_sketch_batch_slot(
             to.up = slot.cam.up;
             slot.cam = to;
         }
-        slot.session.plugin_state.view_camera = Some(slot.cam);
+        slot.session.plugin_state.view_camera = Some(solidcraft_viewport::Camera { fov: bg.view_fov, ..slot.cam });
     }
     let _ = req.reply.send(format_batch_reply(&result, level));
     false

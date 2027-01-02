@@ -1610,6 +1610,22 @@ impl FlangeEdge {
     }
 }
 
+/// Where an edge flange's set-back is measured from on an edge part of which an earlier flange
+/// stands on. With either of the last two, the flange takes the free part of the edge it was
+/// picked on and never starts inside the other flange.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(rename_all = "snake_case")]
+pub enum SetbackFrom {
+    /// As the edge was read before this was saved (#46502): from the end of the whole edge where
+    /// the earlier flange leaves it one line, from that of the free part where it parts it.
+    #[default]
+    AsSaved,
+    /// The end of the whole edge, past the earlier flange.
+    WholeEdge,
+    /// The end of the free part the flange is on.
+    FreePart,
+}
+
 /// One segment of an edge flange's edge: a stretch of the edge as fractions of the stretch the
 /// sheet still has (`from`, `to`, 0…1), with its own angle, height and side where given (the
 /// edge's, then the feature's, where left out). See `eval_more::segment_runs`.
@@ -2454,6 +2470,12 @@ pub enum FeatureKind {
         /// (every hole of an older design).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         clearance: Option<HoleClearance>,
+        /// The least material the hole is to leave beside it, under it and between its own holes
+        /// (#12378), measured on every rebuild: the feature warns when there is less. It never
+        /// changes the hole. None: nothing is measured.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Least wall")]
+        min_wall: Option<Expr>,
         /// A print allowance on the hole's diameter (#36051), a length expression, negative to drill
         /// it smaller: the hole is drilled at the size it has without it (its `diameter`, the ISO
         /// 273 size of a bolt given as a text parameter, or its thread's drill) plus the allowance,
@@ -4091,6 +4113,11 @@ pub enum FeatureKind {
         /// designs saved before had it, some with the flange built on that other wall.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         open_picks: Vec<bool>,
+        /// For each of `edges`, by place, where its start's and its end's set-back are measured
+        /// from when an earlier flange stands on part of the same edge (#46502). Empty, or twice
+        /// `as_saved`: the edge is read as designs saved before had it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        setback_from: Vec<[SetbackFrom; 2]>,
     },
     /// A corner shared by two bends, saved by their source-edge identities.
     SheetCornerJoin {
@@ -5036,6 +5063,8 @@ pub enum FeatureKind {
     /// are lengthened to meet it (else the extension's sides run square to the edge).
     /// `extend_target`: up to a whole body smaller than the extension, the faces of that body it
     /// stops on grow to meet it too (#31077; else only their surfaces are extended for the cut).
+    /// Law off edges between two faces (a solid's edges, a sheet's seams) makes the strip alone a
+    /// new body and leaves `body` as it is (#35407); `face` picks the face it leaves.
     SurfaceExtend {
         body: BodyName,
         edges: Vec<Position>,
@@ -5047,6 +5076,12 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(angle = "Angle")]
         angle: Option<Expr>,
+        /// Law mode only: a point on the face beside the edges the strip leaves and its angle is
+        /// measured from (#35407), named as the edges are, so it follows its face as they follow
+        /// theirs. Unset: the face beside the most picked edges, as Ruled Surface takes it; a
+        /// boundary edge has only the one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        face: Option<FacePick>,
         // A face it goes up to is picked (and named), so the extension follows it (#38548).
         #[walk(picks_faces)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8407,6 +8442,13 @@ pub struct Feature {
     /// that makes no body of its own since the start) the bodies are counted as they come out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub names_by_pick: bool,
+    /// The face each piece of this Unstitch of a whole body was made from, by its name, with the name the
+    /// piece got (`piece_faces`, #46046): a piece has the name of its face, whatever comes and goes before.
+    /// Pieces that are not there now stay in the list, so they have their names when they are back. The
+    /// session keeps it from the first edit on, in the order the pieces are made; `body_names` stays what
+    /// it was, the names of the pieces there are. Empty (saved before then): the pieces are counted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pieces_by_face: Vec<crate::PieceOfFace>,
     /// The grids a Pattern or Mirror of features laid its copies out in, in the order they added
     /// places (#39109). A copy's number, which names its faces and edges (`F2:side@F4.3`), is
     /// the one its place got first, so a pick on it stays there when a count changes. Each grid
@@ -8589,9 +8631,11 @@ impl Feature {
     }
 
     /// Every body name stored in the feature: of the bodies it makes, of the material a cut kept
-    /// and of the pieces a join split off. An empty one stands for a body with no name stored.
+    /// and of the pieces a join split off, and of the pieces of an Unstitch whose face is gone for now.
+    /// An empty one stands for a body with no name stored.
     pub fn stored_body_names(&self) -> impl Iterator<Item = &String> {
-        self.body_names.iter().chain(&self.kept_names).chain(&self.split_names)
+        let pieces = self.pieces_by_face.iter().map(|(_, body)| body);
+        self.body_names.iter().chain(&self.kept_names).chain(&self.split_names).chain(pieces)
     }
 
     /// Record an explicit rename; an empty name clears the request.
@@ -9126,12 +9170,40 @@ pub struct LinkTree {
     /// link is flexible.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub nested: std::collections::BTreeSet<u64>,
+    /// The linked design's folders of placements, each with the folder kept for it here
+    /// ([`LinkFolder`]). An empty list records that it had none. Older links have no record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folders: Option<Vec<LinkFolder>>,
+}
+
+/// A folder of placements in the linked design, as it was at the last read, and the browser
+/// group kept for it here. Update Links applies only what the design has changed since, so
+/// what was changed here stays.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LinkFolder {
+    /// The group's id in the linked design.
+    pub source: ObjectId,
+    /// The group here.
+    pub group: ObjectId,
+    /// Its name in the linked design.
+    pub name: String,
+    /// The group that holds it in the linked design.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ObjectId>,
+    /// The placements directly in it, in its order, by their ids in the linked design.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<u64>,
 }
 
 impl LinkTree {
     /// Update Links must read the source to learn which of these parts were switched off.
     pub fn missing_suppressions(&self) -> bool {
         !self.components.is_empty() && self.suppressing.is_none()
+    }
+
+    /// Update Links must read the source to learn which folders it keeps its parts in.
+    pub fn missing_folders(&self) -> bool {
+        !self.components.is_empty() && self.folders.is_none()
     }
 }
 
@@ -10540,6 +10612,11 @@ impl Document {
                 self.reserved_body_names.insert(old.to_string());
             }
         }
+        for (_, body) in self.features.iter_mut().flat_map(|f| &mut f.pieces_by_face) {
+            if let Some((_, new)) = pairs.iter().find(|(old, _)| old == body) {
+                *body = (*new).to_string();
+            }
+        }
         remap_body_map(&mut self.materials, pairs);
         remap_body_map(&mut self.file_materials, pairs);
         remap_body_map(&mut self.collision_shapes, pairs);
@@ -11270,7 +11347,8 @@ impl Document {
         let owners = self.model_body_components(state);
         let face_overrides = authored_faces.then(|| self.face_overrides_by_body());
         let creators = BodyCreators::indexed(self);
-        for (b, owner) in st.bodies.iter_mut().zip(owners) {
+        for (i, owner) in owners.into_iter().enumerate() {
+            let Some(b) = state.bodies.get(i) else { break };
             let look = self.model_body_look_in(b, owner, &creators);
             let c = look.as_ref().map(|l| l.rgb()).or_else(|| b.body.color()).or_else(|| b.imported.as_ref().and_then(|i| i.color));
             let face_colors = match &face_overrides {
@@ -11290,9 +11368,7 @@ impl Document {
             // The browser folder it sits in goes as its layer (a STEP layer), so it comes back as a folder.
             let layer = self.model_body_folder(b);
             let paint = solidcraft_kernel::Paint { opacity, faces, name, layer };
-            if c != b.body.color() || b.body.paint() != Some(&paint) {
-                b.body = b.body.clone().with_color(c).with_paint(Some(paint));
-            }
+            let mut painted = (c != b.body.color() || b.body.paint() != Some(&paint)).then(|| b.body.clone().with_color(c).with_paint(Some(paint)));
             // Its physical material, unless it is the default, goes as a STEP material property, so
             // it comes back on import and another program can weigh the part (#25169). A body with
             // an assignment (or a copy's inherited one) under its own name has that; a placed copy
@@ -11304,7 +11380,12 @@ impl Document {
                 .then(|| self.material_density(&material).map(|density| solidcraft_kernel::PhysicalMaterial { name: material, density }))
                 .flatten();
             if b.body.material() != material.as_ref() {
-                b.body = b.body.clone().with_material(material);
+                painted = Some(painted.unwrap_or_else(|| b.body.clone()).with_material(material));
+            }
+            if let Some(body) = painted
+                && let Some(b) = st.bodies.get_mut(i)
+            {
+                b.body = body;
             }
         }
         st
@@ -12422,6 +12503,7 @@ impl Document {
             pattern_names_in_order: false,
             pattern_names_by_place: false,
             names_by_pick: false,
+            pieces_by_face: Vec::new(),
             copy_places: Vec::new(),
             inactive_pattern_pieces: None,
             made_component: None,

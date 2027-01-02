@@ -1234,6 +1234,13 @@ pub(crate) fn joint_window_open(app: &SolveApp) -> bool {
     matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Assembly(Asm::Joint(_))))
 }
 
+/// A loose part can move while a new Joint still needs an origin.
+pub(crate) fn can_drag_part(app: &SolveApp, d: &Dialog) -> bool {
+    app.session.assembling()
+        && crate::drag_scope::moves_parts(app)
+        && matches!(&d.kind, Kind::Assembly(Asm::Joint(f)) if f.editing.is_none() && f.awaits_required_pick(&d.inputs))
+}
+
 /// A right-click in the 3D view while the Joint window is open: a menu to hide or isolate the part
 /// under the pointer, or beside the parts to show everything again (#40808). False when no such
 /// window is open, or when a right-click confirms the dialog's input instead (Preferences).
@@ -3966,6 +3973,27 @@ pub(crate) fn body_of(sel: &Sel) -> Option<&str> {
         Sel::Body { name } => Some(name),
         _ => None,
     }
+}
+
+/// The placement carrying a Joint pick. Browser origins keep the full path, including
+/// which copy of a subassembly was picked. A snap's occurrence alone loses that detail.
+pub(crate) fn joint_pick_path(s: &Session, pick: &Sel) -> Option<Vec<u64>> {
+    if let Some(body) = body_of(pick) {
+        return placement_of_body(s, body);
+    }
+    if let Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. } = pick
+        && let Some(datum) = solidcraft_engine::origins::datum(name)
+    {
+        return Some(datum.path);
+    }
+    if let Sel::ExternalSketchCurve { sketch, .. } = pick {
+        return s.doc.occurrence_path(feature_occurrence(s, *sketch)?);
+    }
+    let snap = snap_of(s, pick)?;
+    if let Some(path) = snap.param.get("path") {
+        return path.as_array()?.iter().map(Value::as_u64).collect();
+    }
+    s.doc.occurrence_path(snap.param.get("occurrence")?.as_u64()?)
 }
 
 /// Why the Joint dialog's picks, all in, make no joint: without it the preview and OK just go

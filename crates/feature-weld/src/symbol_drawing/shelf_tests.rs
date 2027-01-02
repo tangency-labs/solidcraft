@@ -5,7 +5,7 @@ use solidcraft_geom::paper::Item;
 const GOST: Convention = Convention::Gost2_312_72 { three_sides: false };
 
 fn side(kind: Kind, size: Option<Size>) -> WeldSide {
-    WeldSide { kind, size, length_mm: None, intermittent: None, contour: None, gap_mm: None, angle_deg: None, fillet: None }
+    WeldSide { kind, size, groove_depth_mm: None, length_mm: None, intermittent: None, contour: None, gap_mm: None, angle_deg: None, fillet: None }
 }
 
 /// `side` laid in lengths of 50 at a pitch of 100.
