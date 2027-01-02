@@ -1801,6 +1801,9 @@ pub const ELEMENTS: &[Element] = &[
     element!("text_area", |ui, s| {
         text_area(ui, "Gallery", ui.scope_id().with("area"), &mut s.value, 5, 1024);
     }),
+    element!("file", |ui, s| {
+        file(ui, "File", &mut s.value, None, None);
+    }),
     element!("color_swatch", |ui, _| {
         color_swatch(ui, ui.scope_id().with("swatch"), Tokens::get().accent, true, "Sample", 1);
     }),

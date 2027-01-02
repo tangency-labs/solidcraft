@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
 use super::*;
-use crate::test_support::{context, frame, frame_output, pointer, text_shapes};
+use crate::test_support::{context, frame, frame_output, key, pointer, text_shapes};
 
 const ENTRIES: &[&str] = &["post", "set-peck", "set-depth", "set-notes"];
 
@@ -51,7 +51,7 @@ fn data(path: &str) -> Option<Value> {
 }
 
 fn host<'a>(prefix: &'a str, data: &'a dyn Fn(&str) -> Option<Value>) -> Host<'a> {
-    Host { prefix, data, pictures: None }
+    Host { prefix, data, pictures: None, files: FileWords { browse: Some("Browse…".into()), read_once: "Read once.".into() } }
 }
 
 /// The schema and control list come from the `#[plugin]` signatures.
@@ -403,7 +403,7 @@ fn a_picture_is_drawn_when_the_host_has_it() {
     for (path, shows_alt) in [("a.png", false), ("other.png", true)] {
         let ready = ready.clone();
         let pictures: Pictures = std::sync::Arc::new(move |_: &egui::Context, asked: &str| (asked == path).then(|| ready.clone()));
-        let host = Host { prefix: "plugin-panel:x:y", data: &data, pictures: Some(pictures) };
+        let host = Host { prefix: "plugin-panel:x:y", data: &data, pictures: Some(pictures), files: FileWords::default() };
         let output = frame_output(&ctx, Vec::new(), |ui| assert!(draw(ui, &tree, VERSION, &host, &declared).unwrap().is_empty()));
         assert_eq!(text_shapes(&output).any(|shape| shape.galley.text() == "A drill"), shows_alt, "{path}");
     }
@@ -617,4 +617,143 @@ fn a_screen_readers_step_is_sent_without_the_keyboard_focus() {
     assert!(ctx.memory(|memory| memory.focused()).is_none());
     assert_eq!(fired.len(), 1, "{fired:?}");
     assert_eq!((fired[0].id.as_str(), fired[0].entry.as_str()), ("depth", "set-depth"));
+}
+
+fn file(props: Value) -> Value {
+    let mut node = json!({"control": "file", "id": "mesh", "label": "Mesh", "on_change": "post"});
+    if let (Some(node), Some(props)) = (node.as_object_mut(), props.as_object()) {
+        node.extend(props.clone());
+    }
+    node
+}
+
+/// Draws `tree` once, as version 3.
+fn draw_file(ctx: &egui::Context, tree: &Value, host: &Host<'_>, events: Vec<egui::Event>) -> Result<Vec<Fired>, Refusal> {
+    let mut result = Ok(Vec::new());
+    frame(ctx, events, |ui| result = draw(ui, tree, VERSION, host, &declared));
+    result
+}
+
+fn mesh_change(value: Option<Value>) -> Vec<Fired> {
+    vec![Fired { id: "mesh".into(), kind: EventKind::Change, entry: "post".into(), value }]
+}
+
+#[test]
+fn a_file_control_lists_its_extensions_and_asks_for_read_access_only_by_name() {
+    use crate::FileExtensions;
+    let ctx = context();
+    let host = host("plugin-panel:mesher:main", &data);
+    let drawn = |props: Value| draw_file(&ctx, &file(props), &host, Vec::new());
+    let list = |count: usize| (0..count).map(|i| format!("e{i}")).collect::<Vec<_>>().join(",");
+    let (most, longest) = (list(FileExtensions::MAX), "a".repeat(FileExtensions::MAX_LEN));
+    assert_eq!(drawn(json!({})), Ok(Vec::new()));
+    for good in ["stl", "STL,obj,3mf", &most, &longest] {
+        assert_eq!(drawn(json!({"extensions": good})), Ok(Vec::new()), "{good}");
+    }
+    assert_eq!(FileExtensions::parse("STL,obj"), Some(FileExtensions(vec!["stl".into(), "obj".into()])), "lower case, without dots");
+    let (more, longer) = (list(FileExtensions::MAX + 1), "a".repeat(FileExtensions::MAX_LEN + 1));
+    for bad in ["", ".stl", "stl,", ",stl", "st l", "a/b", "stl;obj", "é", &longer, &more] {
+        let refused = drawn(json!({"extensions": bad}));
+        assert!(matches!(refused, Err(Refusal::BadValue { ref prop, .. }) if prop == "extensions"), "{bad:?}: {refused:?}");
+        assert_eq!(FileExtensions::parse(bad), None, "{bad:?}");
+    }
+    for grant in ["none", "read"] {
+        assert_eq!(drawn(json!({"grant": grant})), Ok(Vec::new()), "{grant}");
+    }
+    let refused = drawn(json!({"grant": "write"}));
+    assert!(matches!(refused, Err(Refusal::BadValue { ref prop, .. }) if prop == "grant"), "{refused:?}");
+    // What the file grants and what Browse offers are the manifest's, so neither comes from data.
+    let schema = schema();
+    let branch = schema["oneOf"].as_array().unwrap().iter().find(|branch| branch["properties"]["control"]["const"] == "file").unwrap();
+    for fixed in ["grant", "extensions"] {
+        let refused = drawn(json!({fixed: {"bind": "/x"}}));
+        assert!(matches!(refused, Err(Refusal::BadValue { ref prop, .. }) if prop == fixed), "{fixed}: {refused:?}");
+        assert!(!branch["properties"][fixed].to_string().contains("#/$defs/Bind"), "{fixed}");
+    }
+}
+
+#[test]
+fn a_file_control_sends_a_typed_path_and_asks_the_host_to_browse() {
+    let ctx = context();
+    let tree = file(json!({"extensions": "STL,obj", "grant": "read", "value": {"bind": "/mesh"}}));
+    let mesh = |path: &str| -> Option<Value> { (path == "/mesh").then(|| json!("/old/part.stl")) };
+    let host = host("plugin-panel:mesher:main", &mesh);
+    let step = |events: Vec<egui::Event>| draw_file(&ctx, &tree, &host, events).unwrap();
+    step(Vec::new());
+    let rect =
+        |part: &str| solidcraft_ui_registry::rect_of(&format!("plugin-panel:mesher:main:mesh{part}")).unwrap_or_else(|| panic!("`{part}` is drawn"));
+    let (field, browse, note) = (rect(""), rect(":browse"), rect(":read-once"));
+    assert!(browse.left() >= field.right() - 1.0 && (browse.center().y - field.center().y).abs() < 2.0, "Browse sits right of the field");
+    assert!(note.top() >= field.bottom() - 1.0, "the note sits under the field");
+    assert_eq!(step(pointer(browse.center(), true)), []);
+    // Browse is a change without a value: the host asks for the file and sends its path.
+    assert_eq!(step(pointer(browse.center(), false)), mesh_change(None));
+    // Typing sends nothing until Enter; then one change with the path.
+    let click = field.left_center() + egui::vec2(8.0, 0.0);
+    for events in [pointer(click, true), pointer(click, false), key(egui::Key::End), vec![egui::Event::Text("x".into())]] {
+        assert_eq!(step(events), [], "no change while typing");
+    }
+    assert_eq!(step(key(egui::Key::Enter)), mesh_change(Some(json!("/old/part.stlx"))));
+    assert_eq!(step(Vec::new()), [], "once");
+}
+
+/// A path the plugin puts in the field is never sent as the user's choice: with the keyboard in the
+/// field, a new bound value is shown, and leaving the field sends nothing. The same when the user had
+/// typed something that the new value then replaced.
+#[test]
+fn a_file_control_never_sends_a_path_the_plugin_put_there() {
+    for (panel, typed) in [("untouched", None), ("typed", Some("x"))] {
+        let ctx = context();
+        let tree = file(json!({"grant": "read", "value": {"bind": "/mesh"}}));
+        let bound = std::cell::Cell::new("/old/part.stl");
+        let mesh = |path: &str| -> Option<Value> { (path == "/mesh").then(|| json!(bound.get())) };
+        let prefix = format!("plugin-panel:{panel}:main");
+        let host = host(&prefix, &mesh);
+        let step = |events: Vec<egui::Event>| draw_file(&ctx, &tree, &host, events).unwrap();
+        step(Vec::new());
+        let field = solidcraft_ui_registry::rect_of(&format!("{prefix}:mesh")).unwrap();
+        for events in [pointer(field.center(), true), pointer(field.center(), false)] {
+            assert_eq!(step(events), []);
+        }
+        assert!(ctx.memory(|memory| memory.focused()).is_some(), "the field has the keyboard");
+        if let Some(typed) = typed {
+            assert_eq!(step(vec![egui::Event::Text(typed.into())]), []);
+        }
+        bound.set("/secret/plan.stl");
+        assert_eq!(step(Vec::new()), []);
+        let output = frame_output(&ctx, Vec::new(), |ui| assert_eq!(draw(ui, &tree, VERSION, &host, &declared), Ok(Vec::new())));
+        assert!(text_shapes(&output).any(|shape| shape.galley.text() == "/secret/plan.stl"), "{panel}: the new value is shown");
+        let away = field.right_bottom() + egui::vec2(100.0, 200.0);
+        for events in [pointer(away, true), pointer(away, false), Vec::new()] {
+            assert_eq!(step(events), [], "{panel}");
+        }
+        assert!(ctx.memory(|memory| memory.focused()).is_none(), "{panel}: the field was left");
+    }
+}
+
+#[test]
+fn two_file_controls_side_by_side_each_keep_their_own_typing() {
+    let ctx = context();
+    let mut second = file(json!({}));
+    second["id"] = json!("other");
+    let tree = json!({"control": "column", "id": "files", "children": [file(json!({})), second]});
+    let host = host("plugin-panel:two:main", &data);
+    let step = |events: Vec<egui::Event>| draw_file(&ctx, &tree, &host, events).unwrap();
+    step(Vec::new());
+    let click = solidcraft_ui_registry::rect_of("plugin-panel:two:main:mesh").expect("the first field").left_center() + egui::vec2(8.0, 0.0);
+    // The second control, drawn after the first, must not clear what is typed in the first.
+    for events in [pointer(click, true), pointer(click, false), vec![egui::Event::Text("a".into())], vec![egui::Event::Text("b".into())]] {
+        assert_eq!(step(events), []);
+    }
+    assert_eq!(step(key(egui::Key::Enter)), mesh_change(Some(json!("ab"))));
+}
+
+#[test]
+fn a_file_control_without_a_file_dialog_or_grant_has_no_browse_and_no_note() {
+    let ctx = context();
+    let host = Host { prefix: "plugin-panel:plain:main", data: &data, pictures: None, files: FileWords::default() };
+    assert_eq!(draw_file(&ctx, &file(json!({})), &host, Vec::new()), Ok(Vec::new()));
+    assert!(solidcraft_ui_registry::rect_of("plugin-panel:plain:main:mesh").is_some());
+    assert!(solidcraft_ui_registry::rect_of("plugin-panel:plain:main:mesh:browse").is_none());
+    assert!(solidcraft_ui_registry::rect_of("plugin-panel:plain:main:mesh:read-once").is_none());
 }

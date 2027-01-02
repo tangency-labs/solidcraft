@@ -220,12 +220,28 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
             current.panels.values().find(|panel| panel.plugin == plugin && panel.panel.id == event.panel && panel.approval == approval).cloned();
         drop(current);
         if let Some(panel) = panel {
+            let file = file_control(&panel.panel, &event.path);
+            // A change without a value asks the host to choose one: a file for a file control, a
+            // selection otherwise.
             if event.event == model::EventKind::Change && event.value.is_none() {
-                crate::plugin_menu::start_panel_picking(app, plugin, approval, entry, event);
+                match file {
+                    Some(file) => browse_file(app, plugin, approval, entry, event, file),
+                    None => crate::plugin_menu::start_panel_picking(app, plugin, approval, entry, event),
+                }
                 continue;
             }
+            let consent = match file.filter(|file| file.read) {
+                Some(_) => match file_consent(&plugin, &approval, &entry, &event) {
+                    Ok(consent) => consent,
+                    Err(reason) => {
+                        app.set_status(reason, true);
+                        continue;
+                    }
+                },
+                None => None,
+            };
             let params = json!({"approval":panel.approval,"params":event,"ui_event":event});
-            if let Err(reason) = crate::plugin_menu::run_panel(app, format!("{plugin}.{entry}"), params) {
+            if let Err(reason) = crate::plugin_menu::run_panel(app, format!("{plugin}.{entry}"), params, consent) {
                 app.set_status(reason, true);
             }
         }
@@ -386,6 +402,58 @@ fn stale_default_height(instance: &PanelInstance, section: &Section, height: f32
     instance.default_extent.is_some() && instance.default_extent == section.preferred_extent && section.preferred_extent != Some(height)
 }
 
+/// A declared `file` control: what its file dialog shows, and whether it grants the chosen file.
+#[derive(Debug, PartialEq)]
+pub(super) struct FileControl {
+    pub(super) label: String,
+    pub(super) extensions: Vec<String>,
+    pub(super) read: bool,
+}
+
+pub(super) fn file_control(panel: &model::PanelSpec, id: &str) -> Option<FileControl> {
+    let node = panel.control_node(id).filter(|node| node.get("control").and_then(serde_json::Value::as_str) == Some("file"))?;
+    let text = |name: &str| node.get(name).and_then(serde_json::Value::as_str).unwrap_or_default();
+    Some(FileControl {
+        label: text("label").into(),
+        extensions: crate::ui_kit::FileExtensions::parse(text("extensions")).map(|list| list.0).unwrap_or_default(),
+        read: text("grant") == "read",
+    })
+}
+
+/// Open the file dialog for a file control; the chosen path goes back as its change.
+fn browse_file(app: &mut crate::SolveApp, plugin: String, approval: String, entry: String, event: model::UiEvent, file: FileControl) {
+    let extensions: Vec<&str> = file.extensions.iter().map(String::as_str).collect();
+    app.pick_file(&file.label, &extensions, move |app, path| {
+        if let Some(path) = path {
+            queue_selection(app, plugin, approval, entry, model::UiEvent { value: Some(model::UiValue::Text(path)), ..event });
+        }
+    });
+}
+
+/// The user chose or pasted this file in a file control with `grant: read`: consent to read it,
+/// for this one run of its entry. The engine checks the control again in the approved manifest.
+pub(super) fn file_consent(
+    plugin: &str,
+    approval: &str,
+    entry: &str,
+    event: &model::UiEvent,
+) -> Result<Option<solidcraft_engine::plugin::folders::DialogFolders>, String> {
+    use solidcraft_engine::plugin::folders;
+    let Some(model::UiValue::Text(path)) = event.value.as_ref().filter(|value| !matches!(value, model::UiValue::Text(path) if path.is_empty()))
+    else {
+        return Ok(None);
+    };
+    let file = folders::chosen(std::path::Path::new(path), folders::Chosen::File).map_err(|error| error.to_string())?;
+    Ok(Some(folders::DialogFolders {
+        plugin: plugin.into(),
+        approval: approval.into(),
+        entry: entry.into(),
+        folders: Vec::new(),
+        files: vec![solidcraft_engine::plugin::FileGrant { name: event.path.clone(), folder: file, read: true, write: false }],
+    }))
+}
+
+/// Queue an event that the host completed (a selection picked, a file chosen) as a panel action.
 pub(crate) fn queue_selection(app: &crate::SolveApp, plugin: String, approval: String, entry: String, event: model::UiEvent) {
     if let Some(integration) = app.panel_runtime.as_ref()
         && let Ok(mut state) = integration.plugins.0.try_borrow_mut()
@@ -793,7 +861,7 @@ fn above(ui: &mut egui::Ui, below: f32, add: impl FnOnce(&mut egui::Ui)) {
 
 /// A tree of kit controls (docs/design/plugin-ui.md): the kit checks it against its vocabulary and
 /// draws each node with the kit's own control; presses and changes come back by node id.
-fn kit_controls(ui: &mut egui::Ui, panel: &PanelSnapshot, controls: &model::ControlsSpec, actions: &mut Actions) {
+pub(super) fn kit_controls(ui: &mut egui::Ui, panel: &PanelSnapshot, controls: &model::ControlsSpec, actions: &mut Actions) {
     use crate::ui_kit::plugin_ui;
     let prefix = format!("plugin-panel:{}:{}", panel.plugin, panel.panel.id);
     let data = |path: &str| panel.data.get(path).map(ui_value_json);
@@ -803,7 +871,10 @@ fn kit_controls(ui: &mut egui::Ui, panel: &PanelSnapshot, controls: &model::Cont
         let read = move |ctx: &egui::Context, path: &str| crate::plugin_images::panel_picture(ctx, &folder, &approval, path);
         std::sync::Arc::new(read) as plugin_ui::Pictures
     });
-    let host = plugin_ui::Host { prefix: &prefix, data: &data, pictures };
+    // The browser build has no file dialog.
+    let browse = (!cfg!(target_arch = "wasm32")).then(|| tr!("ui.plugin_dialog_browse").to_owned());
+    let files = plugin_ui::FileWords { browse, read_once: tr!("ui.plugin_panel_file_read_once").to_owned() };
+    let host = plugin_ui::Host { prefix: &prefix, data: &data, pictures, files };
     // Every `on_*` prop was checked against the manifest's command entries at install.
     match plugin_ui::draw(ui, &controls.root, panel.ui_version, &host, &|_| true) {
         Ok(fired) => {

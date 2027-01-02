@@ -3362,6 +3362,83 @@ pub fn text_area(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String, row
     response
 }
 
+/// The extensions a `file` control's dialog offers, lower case without dots. Written as one text,
+/// comma-separated: `stl,obj`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(try_from = "String")]
+#[schemars(extend("pattern" = "^[A-Za-z0-9]{1,16}(,[A-Za-z0-9]{1,16}){0,31}$"))]
+pub struct FileExtensions(pub Vec<String>);
+
+impl FileExtensions {
+    pub const MAX: usize = 32;
+    pub const MAX_LEN: usize = 16;
+
+    /// 1 to [`Self::MAX`] names of 1 to [`Self::MAX_LEN`] letters or digits.
+    pub fn parse(text: &str) -> Option<Self> {
+        let list: Vec<String> = text.split(',').map(str::to_ascii_lowercase).collect();
+        let name = |name: &String| (1..=Self::MAX_LEN).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric());
+        (list.len() <= Self::MAX && list.iter().all(name)).then_some(Self(list))
+    }
+}
+
+impl TryFrom<String> for FileExtensions {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        Self::parse(&text).ok_or("1 to 32 extensions of 1 to 16 letters or digits, comma-separated")
+    }
+}
+
+/// What choosing a file in a `file` control lets the entry its change runs do with it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FileGrant {
+    #[default]
+    None,
+    /// Read that one file, for that run only.
+    Read,
+}
+
+/// What a [`file`] control drew.
+pub struct FileField {
+    pub field: Response,
+    /// The Browse… button, when the host has a file dialog.
+    pub browse: Option<Response>,
+    /// The note that the file is read once, with `grant: "read"`.
+    pub read_once: Option<Response>,
+}
+
+impl crate::plugin_ui::IntoOutcome for FileField {
+    fn outcome(&self) -> crate::plugin_ui::Outcome {
+        crate::plugin_ui::Outcome {
+            browse: self.browse.as_ref().map(|browse| (browse.rect, browse.clicked())),
+            read_once: self.read_once.as_ref().map(|note| note.rect),
+            ..self.field.outcome()
+        }
+    }
+}
+
+/// A file's path in a labelled row, with Browse… for the system's file dialog. The path is sent when
+/// one is chosen, or typed and confirmed with Enter or by leaving the field. `extensions` is what
+/// Browse offers, comma-separated without dots (`stl,obj`); any file when left out, and a typed path
+/// of another kind is still sent. `grant` is `none` or `read`: `read` lets the entry its change runs
+/// read the chosen file, and only that file, for that run (capability `folders@0.1`). Nothing is
+/// remembered. Neither can be bound to data. Tokens: the row's, `text_field`'s and `button`'s.
+#[crate::plugin]
+pub fn file(ui: &mut Ui, label: &str, value: &mut String, _extensions: Option<FileExtensions>, grant: Option<FileGrant>) -> FileField {
+    let words = crate::plugin_ui::file_words(ui);
+    let (field, browse) = super::layout::row(ui, label, |ui| {
+        let Some(words) = words.browse else { return (text_field_reserving(ui, value, "", 0.0).1, None) };
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let browse = crate::button(ui, words, crate::Button::Normal);
+            (text_field_reserving(ui, value, "", 0.0).1, Some(browse))
+        })
+        .inner
+    });
+    let read_once = (grant == Some(FileGrant::Read)).then(|| crate::text(ui, &words.read_once, crate::Text::Note(label)));
+    FileField { field, browse, read_once }
+}
+
 /// Secret input with a stable ID. Never publishes its value in accessibility/scenario metadata.
 /// Tokens: cell_editor tokens.
 pub fn password_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str) -> Response {

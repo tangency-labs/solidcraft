@@ -2992,6 +2992,7 @@ impl EntryDialog {
             approval: self.plugin.approval.clone(),
             entry: self.entry.clone(),
             folders,
+            files: Vec::new(),
         })
     }
 }
@@ -3247,14 +3248,15 @@ fn queue(app: &mut SolveApp, id: u64, request: Value, consent: Option<solidcraft
 /// Give a panel field's newer change to the run still waiting for its last one (#33497): the
 /// latest value wins, so quick changes do not line up a run each. Only when that run is the last
 /// thing queued, so nothing queued after it, such as a button press, sees a value set later.
-fn replace_waiting_change(app: &mut SolveApp, command: &str, params: &Value) -> bool {
+/// Returns that run's serial.
+fn replace_waiting_change(app: &mut SolveApp, command: &str, params: &Value) -> Option<u64> {
     let is_change = |params: &Value| params["ui_event"]["event"] == "change";
     let field = |params: &Value| {
         let event = &params["ui_event"];
         [&params["approval"], &event["panel"], &event["path"], &event["row"]].map(Value::clone)
     };
     let SolveApp { control_held, chat_jobs, plugin_menu, session, .. } = app;
-    let Some(waiting) = control_held.back_mut() else { return false };
+    let waiting = control_held.back_mut()?;
     let same = plugin_menu.panel_runs.iter().any(|run| run.serial == waiting.serial && run.session == session.uid)
         && !waiting.ticket.is_cancelled()
         && chat_jobs.held.iter().all(|held| held.serial < waiting.serial)
@@ -3265,12 +3267,22 @@ fn replace_waiting_change(app: &mut SolveApp, command: &str, params: &Value) -> 
     if same {
         waiting.params["params"] = params.clone();
     }
-    same
+    same.then_some(waiting.serial)
 }
 
 /// Panel actions enter the same namespaced command queue as the control channel.
-pub(crate) fn run_panel(app: &mut SolveApp, command: String, params: Value) -> Result<(), String> {
-    if replace_waiting_change(app, &command, &params) {
+pub(crate) fn run_panel(
+    app: &mut SolveApp,
+    command: String,
+    params: Value,
+    consent: Option<solidcraft_engine::plugin::folders::DialogFolders>,
+) -> Result<(), String> {
+    if let Some(serial) = replace_waiting_change(app, &command, &params) {
+        // The waiting run now has the newer file, so it needs the consent for that file, not the last one's.
+        match consent {
+            Some(consent) => app.plugin_menu.folder_consents.insert(serial, consent),
+            None => app.plugin_menu.folder_consents.remove(&serial),
+        };
         return Ok(());
     }
     if app.plugin_menu.panel_runs.len() >= 16 {
@@ -3278,6 +3290,9 @@ pub(crate) fn run_panel(app: &mut SolveApp, command: String, params: Value) -> R
     }
     let (request, reply) = solidcraft_control::ControlRequest::new("engine.execute", json!({"command":command,"params":params}));
     app.plugin_menu.pending.push((request.serial, app.session.uid));
+    if let Some(consent) = consent {
+        app.plugin_menu.folder_consents.insert(request.serial, consent);
+    }
     app.plugin_menu.panel_runs.push(PanelRun {
         serial: request.serial,
         asked: web_time::Instant::now(),

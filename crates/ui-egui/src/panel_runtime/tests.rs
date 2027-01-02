@@ -18804,6 +18804,97 @@ fn plugin_controls_panel_sends_presses_and_changes_by_node_id() {
     );
 }
 
+#[test]
+fn plugin_file_control_browses_through_the_host_and_grants_only_a_chosen_file() {
+    use solidcraft_engine::plugin::ui::*;
+    let mut panel = plugin_table_snapshot();
+    panel.ui_version = crate::ui_kit::plugin_ui::VERSION;
+    let root = serde_json::json!({"control": "column", "id": "setup", "children": [
+        {"control": "file", "id": "mesh", "label": "Mesh", "extensions": "STL,obj", "grant": "read", "value": {"bind": "/mesh"}, "on_change": "choose"},
+        {"control": "file", "id": "notes", "label": "Notes", "on_change": "choose"},
+        {"control": "checkbox", "id": "coolant", "label": "Coolant", "on_change": "choose"}
+    ]});
+    panel.panel.layout = Layout { root: 0, nodes: vec![Node { widget: Widget::Controls(ControlsSpec { root: root.clone() }) }] };
+    let controls = ControlsSpec { root };
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    {
+        let mut frame = |events: Vec<egui::Event>| {
+            crate::test_support::frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 300.0))),
+                    events,
+                    ..Default::default()
+                },
+                // Version 3 is not offered to plugins yet (#36013), so the tree is drawn without the
+                // panel's version check.
+                |ui| super::plugin::kit_controls(ui, &panel, &controls, &mut actions),
+            )
+        };
+        frame(Vec::new());
+        let field = crate::scenario::rect_of("plugin-panel:machining:tools:mesh").expect("the file field is drawn");
+        let browse = crate::scenario::rect_of("plugin-panel:machining:tools:mesh:browse").expect("Browse is offered on the desktop");
+        assert!(browse.left() >= field.right() - 1.0, "Browse sits right of the field");
+        let note = crate::scenario::rect_of("plugin-panel:machining:tools:mesh:read-once").expect("the read-once note is shown");
+        assert!(note.top() >= field.bottom() - 1.0 && note.top() < field.bottom() + 40.0, "the note sits just under its field");
+        assert!(crate::scenario::rect_of("plugin-panel:machining:tools:notes:read-once").is_none(), "no note without the grant");
+        frame(crate::test_support::pointer(browse.center(), true));
+        frame(crate::test_support::pointer(browse.center(), false));
+    }
+    // Browse is a change without a value: the host chooses the file, as it picks a selection.
+    assert_eq!(
+        actions,
+        vec![("choose".into(), UiEvent { panel: "tools".into(), event: EventKind::Change, path: "mesh".into(), row: None, value: None })]
+    );
+    // The plugin changes the path while the field has the keyboard, and nobody types: leaving the
+    // field sends nothing, so the plugin's own path is never taken as the user's choice.
+    actions.clear();
+    for (path, events) in [
+        ("/old.stl", crate::test_support::pointer(crate::scenario::rect_of("plugin-panel:machining:tools:mesh").unwrap().center(), true)),
+        ("/old.stl", crate::test_support::pointer(crate::scenario::rect_of("plugin-panel:machining:tools:mesh").unwrap().center(), false)),
+        ("/secret.stl", Vec::new()),
+        ("/secret.stl", crate::test_support::pointer(egui::pos2(490.0, 290.0), true)),
+        ("/secret.stl", crate::test_support::pointer(egui::pos2(490.0, 290.0), false)),
+        ("/secret.stl", Vec::new()),
+    ] {
+        panel.data.set_data(&[Datum { path: "/mesh".into(), value: UiValue::Text(path.into()) }]).unwrap();
+        panel.data.merge_frame();
+        let input =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 300.0))), events, ..Default::default() };
+        crate::test_support::frame(&ctx, input, |ui| super::plugin::kit_controls(ui, &panel, &controls, &mut actions));
+    }
+    assert_eq!(actions, Vec::new(), "no change, so no file is granted");
+    let mesh = super::plugin::file_control(&panel.panel, "mesh").unwrap();
+    assert_eq!(mesh, super::plugin::FileControl { label: "Mesh".into(), extensions: vec!["stl".into(), "obj".into()], read: true });
+    assert!(!super::plugin::file_control(&panel.panel, "notes").unwrap().read);
+    assert!(super::plugin::file_control(&panel.panel, "coolant").is_none(), "a checkbox is not a file control");
+    assert!(super::plugin::file_control(&panel.panel, "missing").is_none());
+
+    // Consent names the one chosen file, as its real path, for this plugin, approval and entry.
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-panel-file-consent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("part.stl"), b"solid").unwrap();
+    let part = std::fs::canonicalize(root.join("part.stl")).unwrap();
+    let chose = |value: Option<UiValue>| UiEvent { panel: "tools".into(), event: EventKind::Change, path: "mesh".into(), row: None, value };
+    let text = |path: &std::path::Path| Some(UiValue::Text(path.to_string_lossy().into()));
+    let consent = super::plugin::file_consent("machining", "approved", "choose", &chose(text(&part))).unwrap().unwrap();
+    assert_eq!((consent.plugin.as_str(), consent.approval.as_str(), consent.entry.as_str()), ("machining", "approved", "choose"));
+    assert!(consent.folders.is_empty());
+    assert_eq!(consent.files, vec![solidcraft_engine::plugin::FileGrant { name: "mesh".into(), folder: part, read: true, write: false }]);
+    // An empty path chooses nothing; a folder, a missing file or a relative path is refused before
+    // the run, with the reason on the status line.
+    assert_eq!(super::plugin::file_consent("machining", "approved", "choose", &chose(Some(UiValue::Text(String::new())))).unwrap(), None);
+    assert_eq!(super::plugin::file_consent("machining", "approved", "choose", &chose(None)).unwrap(), None);
+    let refused = super::plugin::file_consent("machining", "approved", "choose", &chose(text(&root))).unwrap_err();
+    assert!(refused.contains("not a file"), "{refused}");
+    for path in [root.join("missing.stl"), std::path::PathBuf::from("relative.stl")] {
+        assert!(super::plugin::file_consent("machining", "approved", "choose", &chose(text(&path))).is_err(), "{}", path.display());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Old plugins keep working: a `ui_version` 2 package (crates/ui-kit/plugin-ui/v2-plugin.json, every
 /// version 2 control), a `ui_version` 1 package (RFC 0015 widgets) and a package with no UI all
 /// install from disk as before, and the version 2 panel draws and sends the same events, with the

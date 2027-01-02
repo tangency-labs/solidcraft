@@ -5398,7 +5398,7 @@ mod native {
         };
         let recent = |h: &mut crate::scenario::Harness| asked(h, web_time::Instant::now() + std::time::Duration::from_secs(600));
         let age = |h: &mut crate::scenario::Harness| asked(h, web_time::Instant::now().checked_sub(PANEL_RUN_SHOWN_AFTER).unwrap());
-        run_panel(&mut h.app, "sample.make".into(), json!({"approval":inspected["approval"],"params":{}})).unwrap();
+        run_panel(&mut h.app, "sample.make".into(), json!({"approval":inspected["approval"],"params":{}}), None).unwrap();
         recent(&mut h);
         let (other, _reply) = solidcraft_control::ControlRequest::new("engine.execute", json!({"command":"solid.box","params":{}}));
         let others = format!("agent:held:{}", other.serial);
@@ -5430,7 +5430,7 @@ mod native {
         let asks = json!({"ok":true,"result":{"forms":[{"plugin":"boxes","entry":"make","params":{"length":7}}],"result":{}}});
         let opened = |h: &crate::scenario::Harness| h.app.plugin_menu.dialogs.iter().find(|d| d.entry == "make").map(|d| d.form_guard.clone());
         // The action is dispatched on this design: its reply opens the form.
-        run_panel(&mut h.app, "sample.make".into(), json!({})).unwrap();
+        run_panel(&mut h.app, "sample.make".into(), json!({}), None).unwrap();
         let request = h.app.control_held.pop_back().unwrap();
         check_dispatch(&mut h.app, &request).unwrap();
         request.reply.send(asks.clone()).unwrap();
@@ -5444,7 +5444,7 @@ mod native {
         h.app.plugin_menu.dialogs.clear();
         // Another design comes to the front before the reply: the form waits for its own design.
         let first = h.app.docs.current_tab();
-        run_panel(&mut h.app, "sample.make".into(), json!({})).unwrap();
+        run_panel(&mut h.app, "sample.make".into(), json!({}), None).unwrap();
         let request = h.app.control_held.pop_back().unwrap();
         check_dispatch(&mut h.app, &request).unwrap();
         crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
@@ -5494,7 +5494,8 @@ mod native {
             progress: Default::default(),
             quality: Default::default(),
         });
-        run_panel(&mut h.app, "boxes.make".into(), json!({"approval":inspected["approval"],"params":{"length":2,"width":3,"height":4}})).unwrap();
+        run_panel(&mut h.app, "boxes.make".into(), json!({"approval":inspected["approval"],"params":{"length":2,"width":3,"height":4}}), None)
+            .unwrap();
         h.frames(1);
         assert_eq!(h.app.control_held.len(), 1, "the press waits before taking its source snapshot");
         assert!(h.app.plugin_menu.panel_runs[0].source_guard.is_none());
@@ -5542,7 +5543,7 @@ mod native {
     fn quick_changes_of_a_panel_field_wait_as_one_run_for_the_latest_value() {
         let mut h = crate::scenario::Harness::new();
         for step in 0..40 {
-            run_panel(&mut h.app, "sample.set".into(), panel_call("change", "/depth", json!(step))).expect("the queue never fills");
+            run_panel(&mut h.app, "sample.set".into(), panel_call("change", "/depth", json!(step)), None).expect("the queue never fills");
         }
         assert_eq!(waiting_panel_calls(&h), [("/depth".to_owned(), json!(39))]);
         assert_eq!((h.app.plugin_menu.panel_runs.len(), h.app.plugin_menu.pending.len()), (1, 1));
@@ -5550,10 +5551,32 @@ mod native {
         assert_eq!(request.params["params"]["ui_event"], request.params["params"]["params"], "the run and its event agree");
         // Once the run has left the queue, the next change waits as a run of its own.
         let started = h.app.control_held.pop_front().unwrap();
-        run_panel(&mut h.app, "sample.set".into(), panel_call("change", "/depth", json!(40))).unwrap();
+        run_panel(&mut h.app, "sample.set".into(), panel_call("change", "/depth", json!(40)), None).unwrap();
         assert_eq!(started.params["params"]["params"]["value"], json!(39));
         assert_eq!(waiting_panel_calls(&h), [("/depth".to_owned(), json!(40))]);
         assert_eq!(h.app.plugin_menu.panel_runs.len(), 2);
+    }
+
+    /// A newer file chosen while the last one still waits (#24816, #33497): the waiting run gets the
+    /// newer file together with the consent for it, and a change without consent takes the old away.
+    #[test]
+    fn a_waiting_change_that_takes_a_newer_file_takes_its_consent_too() {
+        let mut h = crate::scenario::Harness::new();
+        let consent = |file: &str| solidcraft_engine::plugin::folders::DialogFolders {
+            plugin: "sample".into(),
+            approval: "reviewed".into(),
+            entry: "set".into(),
+            folders: Vec::new(),
+            files: vec![solidcraft_engine::plugin::FileGrant { name: "mesh".into(), folder: file.into(), read: true, write: false }],
+        };
+        let mut send = |path: &str, consent| run_panel(&mut h.app, "sample.set".into(), panel_call("change", "mesh", json!(path)), consent).unwrap();
+        send("/a.stl", Some(consent("/a.stl")));
+        send("/b.stl", Some(consent("/b.stl")));
+        assert_eq!(waiting_panel_calls(&h), [("mesh".to_owned(), json!("/b.stl"))]);
+        assert_eq!(h.app.plugin_menu.folder_consents.values().collect::<Vec<_>>(), [&consent("/b.stl")]);
+        run_panel(&mut h.app, "sample.set".into(), panel_call("change", "mesh", json!("")), None).unwrap();
+        assert_eq!(waiting_panel_calls(&h), [("mesh".to_owned(), json!(""))]);
+        assert!(h.app.plugin_menu.folder_consents.is_empty());
     }
 
     /// #33497: only a change waiting last in the queue is replaced, by a change of the same
@@ -5562,7 +5585,7 @@ mod native {
     #[test]
     fn a_panel_change_replaces_no_other_waiting_run() {
         let mut h = crate::scenario::Harness::new();
-        let send = |h: &mut crate::scenario::Harness, command: &str, params: Value| run_panel(&mut h.app, command.into(), params).unwrap();
+        let send = |h: &mut crate::scenario::Harness, command: &str, params: Value| run_panel(&mut h.app, command.into(), params, None).unwrap();
         let depth = |value: i32| panel_call("change", "/depth", json!(value));
         send(&mut h, "sample.set", depth(1));
         send(&mut h, "sample.go", panel_call("press", "go", Value::Null));
@@ -5719,7 +5742,7 @@ mod native {
 
         // A real plugin trap from a panel action still raises an error toast offering Report….
         h.app.status = None;
-        run_panel(&mut h.app, "sample.crash".into(), json!({"approval": inspected["approval"], "params": {}})).unwrap();
+        run_panel(&mut h.app, "sample.crash".into(), json!({"approval": inspected["approval"], "params": {}}), None).unwrap();
         settle(&mut h);
         let (msg, _, is_error) = h.app.status.clone().expect("error toast for plugin trap");
         assert!(is_error, "plugin trap must remain an error toast: {msg}");
@@ -5935,7 +5958,7 @@ mod native {
             if panel {
                 let plugin = &h.app.plugin_menu.listed[0];
                 let params = json!({"path":plugin.path,"approval":plugin.approval,"entry":"make","params":{"length":20,"width":10,"height":3}});
-                run_panel(&mut h.app, "plugin.run".into(), params).unwrap();
+                run_panel(&mut h.app, "plugin.run".into(), params, None).unwrap();
             } else {
                 open_entry(&mut h.app, 0, 0);
                 run(&mut h.app).unwrap();
@@ -5968,7 +5991,7 @@ mod native {
             h.app.home.open = false;
             h.app.plugin_menu.listed = list(&h.app, Some(&root));
             h.app.plugin_menu.loaded = true;
-            run_panel(&mut h.app, "sample.make".into(), json!({})).unwrap();
+            run_panel(&mut h.app, "sample.make".into(), json!({}), None).unwrap();
             let request = h.app.control_held.pop_back().unwrap();
             check_dispatch(&mut h.app, &request).unwrap();
             if edited_before {

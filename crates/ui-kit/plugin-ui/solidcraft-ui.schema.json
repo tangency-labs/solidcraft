@@ -41,6 +41,27 @@
         }
       ]
     },
+    "FileExtensions": {
+      "description": "The extensions a `file` control's dialog offers, lower case without dots. Written as one text,\ncomma-separated: `stl,obj`.",
+      "pattern": "^[A-Za-z0-9]{1,16}(,[A-Za-z0-9]{1,16}){0,31}$",
+      "type": "string"
+    },
+    "FileGrant": {
+      "description": "What choosing a file in a `file` control lets the entry its change runs do with it.",
+      "oneOf": [
+        {
+          "enum": [
+            "none"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "read",
+          "description": "Read that one file, for that run only.",
+          "type": "string"
+        }
+      ]
+    },
     "Range_of_double": {
       "properties": {
         "end": {
@@ -794,6 +815,83 @@
         "label",
         "rows",
         "limit"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "A file's path in a labelled row, with Browse… for the system's file dialog. The path is sent when one is chosen, or typed and confirmed with Enter or by leaving the field. `extensions` is what Browse offers, comma-separated without dots (`stl,obj`); any file when left out, and a typed path of another kind is still sent. `grant` is `none` or `read`: `read` lets the entry its change runs read the chosen file, and only that file, for that run (capability `folders@0.1`). Nothing is remembered. Neither can be bound to data. Tokens: the row's, `text_field`'s and `button`'s.",
+      "properties": {
+        "control": {
+          "const": "file"
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        },
+        "extensions": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FileExtensions"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "grant": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FileGrant"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
+          "type": "string"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        },
+        "on_change": {
+          "description": "The entry run with the new value, once per change.",
+          "type": "string"
+        },
+        "on_press": {
+          "description": "The entry run when it is pressed.",
+          "type": "string"
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        }
+      },
+      "required": [
+        "control",
+        "id",
+        "label"
       ],
       "type": "object"
     }

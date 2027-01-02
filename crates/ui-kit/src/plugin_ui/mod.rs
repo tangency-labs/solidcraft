@@ -41,6 +41,7 @@ pub static KIT: &[&Export] = &[
     &crate::checks::__plugin_checkbox,
     &crate::fields::__plugin_slider,
     &crate::fields::__plugin_text_area,
+    &crate::fields::__plugin_file,
 ];
 
 /// What a parameter of a kit function is to a node.
@@ -143,6 +144,14 @@ impl std::fmt::Display for Refusal {
     }
 }
 
+/// Args a node gives as written, never as a `{"bind"}`: what a control may read isn't the plugin's
+/// data to change, and the app grants it from the approved manifest.
+const FIXED: &[(&str, &str)] = &[("file", "extensions"), ("file", "grant")];
+
+fn fixed(control: &str, prop: &str) -> bool {
+    FIXED.contains(&(control, prop))
+}
+
 /// Props every node may have, whatever its control.
 const NODE_KEYS: &[&str] = &["control", "id", "children", "enabled"];
 
@@ -191,6 +200,9 @@ fn check_node<'a>(node: &'a Value, ids: &mut std::collections::BTreeSet<&'a str>
                 if !entry(named) {
                     return Err(Refusal::UnknownEntry { id: id.into(), entry: format!("{key}={named}") });
                 }
+            }
+            key if fixed(name, key) && bind_path(value).is_some() => {
+                return Err(Refusal::BadValue { control: name.into(), prop: key.into(), why: "written in the node, not bound to data".into() });
             }
             key if export.param(key).is_some() => {}
             key => return Err(Refusal::UnknownProp { control: name.into(), prop: key.into() }),
@@ -266,6 +278,10 @@ pub struct Outcome {
     /// The control has the keyboard. Typed text is held as a draft until it is left; any other
     /// value (a checkbox, a slider's step) is a whole edit at each key.
     pub focused: bool,
+    /// A Browse… button beside the value, and whether it was pressed.
+    pub browse: Option<(egui::Rect, bool)>,
+    /// The note that the chosen file is read once.
+    pub read_once: Option<egui::Rect>,
 }
 
 /// Turns a kit function's return into an [`Outcome`].
@@ -293,6 +309,7 @@ impl IntoOutcome for egui::Response {
             changed: self.changed() && used(),
             dragging: self.dragged(),
             focused: self.has_focus() && !self.lost_focus(),
+            ..Outcome::default()
         }
     }
 }
@@ -326,6 +343,15 @@ impl<T: IntoOutcome> IntoOutcome for Option<T> {
 /// thread: the host reads and decodes elsewhere, and checks the path.
 pub type Pictures = std::sync::Arc<dyn Fn(&egui::Context, &str) -> Option<egui::TextureHandle> + Send + Sync>;
 
+/// The words a `file` control shows, from the host's catalogs.
+#[derive(Clone, Debug, Default)]
+pub struct FileWords {
+    /// The Browse… button. `None` when the host has no file dialog (the browser build): no button.
+    pub browse: Option<String>,
+    /// The note under a control with `grant: "read"`.
+    pub read_once: String,
+}
+
 /// What the host gives a drawn tree.
 pub struct Host<'a> {
     /// Handles are `<prefix>:<id>`, for example `plugin-panel:<plugin>:<panel>`.
@@ -334,9 +360,12 @@ pub struct Host<'a> {
     pub data: &'a dyn Fn(&str) -> Option<Value>,
     /// The plugin package's pictures, for kit controls that show one (`image`).
     pub pictures: Option<Pictures>,
+    pub files: FileWords,
 }
 
 /// An event a drawn tree sent: the node, the kind, the entry its prop names and the new value.
+/// A `file` control's Browse… is a change without a value: the host asks the user for the file and
+/// sends its path as the change.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fired {
     pub id: String,
@@ -424,6 +453,14 @@ impl Call<'_, '_> {
     pub fn finish(&mut self, ui: &egui::Ui, outcome: &Outcome, value: Option<Value>) {
         if let Some(rect) = outcome.rect {
             solidcraft_ui_registry::publish_rect(&format!("{}:{}", self.out.host.prefix, self.id), rect);
+        }
+        for (part, rect) in [("browse", outcome.browse.map(|(rect, _)| rect)), ("read-once", outcome.read_once)] {
+            if let Some(rect) = rect {
+                solidcraft_ui_registry::publish_rect(&format!("{}:{}:{part}", self.out.host.prefix, self.id), rect);
+            }
+        }
+        if outcome.browse.is_some_and(|(_, clicked)| clicked) {
+            self.fire(EventKind::Change, "on_change", None);
         }
         if outcome.pressed && self.value.is_none() {
             self.fire(EventKind::Press, "on_press", None);
@@ -553,6 +590,13 @@ pub fn package_picture(ui: &egui::Ui, path: &str) -> Option<egui::TextureHandle>
     pictures(ui.ctx(), path)
 }
 
+/// The words of the plugin panel being drawn, for the kit's `file` control. Outside a plugin panel
+/// there are none: no Browse… and an empty note.
+pub fn file_words(ui: &egui::Ui) -> FileWords {
+    let key = egui::Id::unique(("plugin-ui-files", self_prefix(ui)));
+    ui.ctx().data(|data| data.get_temp::<FileWords>(key)).unwrap_or_default()
+}
+
 /// The tree [`draw`] draws for `root`. A panel of UI version 2 is checked against version 2's own
 /// vocabulary and then rewritten by [`legacy`]. The size is that of the tree the plugin wrote.
 pub fn checked<'a>(root: &'a Value, version: u32, prefix: &str, entry: &dyn Fn(&str) -> bool) -> Result<Cow<'a, Value>, Refusal> {
@@ -575,6 +619,7 @@ pub fn draw(ui: &mut egui::Ui, root: &Value, version: u32, host: &Host<'_>, entr
     let panel = egui::Id::unique(("plugin-ui-panel", host.prefix));
     ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("plugin-ui-panel"), panel));
     ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique(("plugin-ui-pictures", panel)), host.pictures.clone()));
+    ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique(("plugin-ui-files", panel)), host.files.clone()));
     let mut out = Out { host, fired: Vec::new(), refused: None };
     draw_node(ui, root, &mut out);
     match out.refused {
@@ -604,7 +649,9 @@ pub fn schema() -> Value {
                     Kind::Id => {}
                     Kind::Prop | Kind::Value => {
                         let schema = param.schema.map(|schema| schema(&mut generator).to_value()).unwrap_or(Value::Bool(true));
-                        properties.insert(param.name.into(), serde_json::json!({"anyOf": [schema, {"$ref": "#/$defs/Bind"}]}));
+                        let schema =
+                            if fixed(export.name, param.name) { schema } else { serde_json::json!({"anyOf": [schema, {"$ref": "#/$defs/Bind"}]}) };
+                        properties.insert(param.name.into(), schema);
                         if param.kind == Kind::Prop && !(param.optional)() {
                             required.push(param.name.into());
                         }
