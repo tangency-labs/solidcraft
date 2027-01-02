@@ -365,6 +365,10 @@ impl WallColumn {
     /// of a curved one along the chords between its samples: a small boss lies between two samples
     /// of a long edge.
     ///
+    /// A column of half-spaces gives back no more than what lies behind its walls carried on along
+    /// their slopes: part of `e` has to lie there too, or no further than `size + by` in front of
+    /// them (the outline is the walls' grown by one size already).
+    ///
     /// # Errors
     /// The kernel's errors reading the edge.
     fn reaches_under(&self, k: &Kernel, b: &Brep, e: EdgeId, size: f64, by: f64) -> Result<bool> {
@@ -377,19 +381,47 @@ impl WallColumn {
             let [x, y] = sides.map(|(along, long)| ((p - c0).dot(along), [-by, long + by]));
             [x, y, ((p - self.at).dot(self.up), depths)]
         };
-        let mut from = places(edge_point(k, b, e, 0.0)?);
-        for i in 1..=2 * SAMPLES {
-            let to = places(edge_point(k, b, e, f64::from(i) / f64::from(2 * SAMPLES))?);
-            let values = from
+        // and, of the walls carried on, how far behind each: behind all of them where the walls'
+        // material is their common part, behind one where it is their union
+        let behind = [-(size + by), f64::INFINITY];
+        let walls = |p: Point3| -> Vec<f64> {
+            self.half_spaces
                 .iter()
-                .zip(&to)
-                .map(|(&(a, range), &(z, _))| (a, z, range));
-            if passes_between(values) {
+                .filter_map(|h| h.behind(p))
+                .collect()
+        };
+        let first = edge_point(k, b, e, 0.0)?;
+        let (mut from, mut from_walls) = (places(first), walls(first));
+        for i in 1..=2 * SAMPLES {
+            let p = edge_point(k, b, e, f64::from(i) / f64::from(2 * SAMPLES))?;
+            let (to, to_walls) = (places(p), walls(p));
+            let values = || {
+                let ends = from.iter().zip(&to);
+                ends.map(|(&(a, range), &(z, _))| (a, z, range))
+            };
+            let mut held = from_walls
+                .iter()
+                .zip(&to_walls)
+                .map(|(&a, &z)| (a, z, behind));
+            let passes = if self.convex || to_walls.is_empty() {
+                passes_between(values().chain(held))
+            } else {
+                held.any(|wall| passes_between(values().chain([wall])))
+            };
+            if passes {
                 return Ok(true);
             }
-            from = to;
+            (from, from_walls) = (to, to_walls);
         }
         Ok(false)
+    }
+
+    /// Whether [`sets_apart`] can read what the column gives back: a wall loop's, and an open run
+    /// of planes with one leaning over the face. [`turns`] orders a bore and a foot left open on a
+    /// cylinder, a round wall runs on past the face, and an open run of square walls is planned
+    /// only where it holds no other edge ([`Self::holds_another`]).
+    fn told_apart(&self) -> bool {
+        self.bore.is_none() && (!self.open() || (self.leans() && !self.round()))
     }
 
     /// Whether every point of `points` (a picked edge's) lies in the plane of the column's face:
@@ -495,6 +527,18 @@ impl HalfSpace {
                 (p - *a).dot(into) >= -by * into.length()
             }
             _ => true,
+        }
+    }
+
+    /// How far `p` lies behind the wall's plane, on its material side; less than nothing in front of
+    /// it. `None` for a round wall.
+    fn behind(&self, p: Point3) -> Option<f64> {
+        match self.pieces.get(1) {
+            Some(WallPiece::Line { a, b }) => {
+                let into = *b - *a;
+                Some((p - *a).dot(into) / into.length())
+            }
+            _ => None,
         }
     }
 }
@@ -2607,8 +2651,11 @@ fn linked_groups(
 /// they parted too, at the corners that are mitres ([`mitres`]): there each blend alone runs on to
 /// where the other's surface crosses it, which is what the intersection keeps.
 ///
-/// `None` where no column reaches another set's edge, and where a column is not of a wall loop
-/// ([`WallColumn::open`], [`WallColumn::bore`]: [`turns`] orders those).
+/// So with a block whose end leans, standing at the end of an upper edge: its walls carried on reach
+/// [`ABOVE`] sizes down, into the round of the lower edge that runs on under the block.
+///
+/// `None` where no column reaches another set's edge, and where one is of another kind than a wall
+/// loop or an open run of planes with a leaning one ([`WallColumn::told_apart`]).
 ///
 /// # Errors
 /// The kernel's errors reading the edges.
@@ -2619,7 +2666,7 @@ pub fn sets_apart(
     columns: &[WallColumn],
     size: f64,
 ) -> Result<Option<Vec<Vec<usize>>>> {
-    if columns.iter().any(|c| c.open() || c.bore.is_some()) {
+    if !columns.iter().all(WallColumn::told_apart) {
         return Ok(None);
     }
     let mut ends_of = Vec::new();

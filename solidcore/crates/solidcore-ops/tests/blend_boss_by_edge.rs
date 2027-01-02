@@ -7,6 +7,7 @@ mod common;
 use common::*;
 use solidcore::math::det;
 use solidcore_ops::boolean::boolean;
+use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
 use solidcore_ops::*;
 
 /// The plate 20 x 20 x 10 with a boss of radius `r`, 10 high, on its top at (`x`, 10).
@@ -157,4 +158,95 @@ fn a_boss_at_the_top_edge_of_a_side_blended_all_round() {
             "{kind:?} {size}: {with_boss}, not {want}"
         );
     }
+}
+
+/// The plate `length` x 20 x `height` from x = -60, its top at z = 0, with a block over its right
+/// half that stands out 30 in front of it, `wall` above the plate's bottom, the block's end leaning
+/// by 10 degrees in height and in plan, through the plate's upper edge at x = 0.
+fn plate_with_leaning_block(length: f64, height: f64, wall: f64) -> Body {
+    let (right, below) = (length - 60.0, wall - height);
+    let plate = make_box([-60.0, 0.0, -height], [length, 20.0, height]).unwrap();
+    let block = make_box([-50.0, -30.0, below], [right + 50.0, 45.0, 10.0 - below]).unwrap();
+    // in front of the end's two planes, x = z / 5.67 and x = -y / 5.67 (tan 10 degrees), nothing of
+    // the block stays
+    let lean = 0.176_326_980_708_464_98_f64;
+    let far = 400.0;
+    let mut part = block;
+    for outline in [
+        [
+            [lean * far, 0.0, far],
+            [-lean * far, 0.0, -far],
+            [-far, 0.0, -far],
+            [-far, 0.0, far],
+        ],
+        [
+            [lean * far, -far, 0.0],
+            [-lean * far, far, 0.0],
+            [-far, far, 0.0],
+            [-far, -far, 0.0],
+        ],
+    ] {
+        let (start, along) = if outline[0][1] == 0.0 {
+            ([0.0, -far, 0.0], [0.0, 1.0, 0.0])
+        } else {
+            ([0.0, 0.0, -far], [0.0, 0.0, 1.0])
+        };
+        let at = |i: usize| -> [f64; 3] { std::array::from_fn(|c| outline[i % 4][c] + start[c]) };
+        let sides: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: at(i),
+                end: at(i + 1),
+            })
+            .collect();
+        let away = extrude(&sides, along, 2.0 * far, 0.0, DraftCorner::default(), true).unwrap();
+        part = boolean(part, away, BooleanOp::Difference).unwrap().unwrap();
+    }
+    boolean(plate, part, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// What a round of 6 takes off the plate's lower edge, `length` long: its section, less what of it
+/// lies over the `wall` where the block stands out, from x = 0 on.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn lower_round(length: f64, wall: f64) -> f64 {
+    let r = 6.0_f64;
+    let section = r * r * (1.0 - std::f64::consts::FRAC_PI_4);
+    // over the wall the round stands h below its top: the strip between the face and the arc
+    let h = (r - wall).max(0.0);
+    let strip = r * h - 0.5 * (h * (r * r - h * h).sqrt() + r * r * det::asin(h / r));
+    length * section - (length - 60.0) * strip
+}
+
+/// One round on a plate's upper edge, which ends at a block with a leaning end, and on its lower
+/// edge, which runs on under the block (#46312): the block's material stays out of the lower round.
+/// It is carried on three sizes deep, so a plate of 20 had it in the lower round and one of 30 not.
+#[test]
+fn a_leaning_block_at_the_top_edge_leaves_nothing_at_the_bottom_edge() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for (length, height, wall) in [
+        (120.0, 20.0, 5.0),
+        (120.0, 20.0, 3.0),
+        (200.0, 20.0, 5.0),
+        (120.0, 30.0, 5.0),
+    ] {
+        let what = format!("length {length}, height {height}, wall {wall}");
+        let part = || plate_with_leaning_block(length, height, wall);
+        let off = |at: &[[f64; 3]]| {
+            let part = part();
+            let before = volume(&part);
+            let picks: Vec<usize> = at.iter().map(|&p| edge_at(&part, p)).collect();
+            blend(&part, Blend::Round, &picks, &[6.0], &[], Corners::Filled)
+                .map(|_| before - volume(&part))
+        };
+        let (upper, lower) = ([-55.0, 0.0, 0.0], [-55.0, 0.0, -height]);
+        // the upper round ends on the leaning walls: no closed form, so what it takes alone
+        let want = off(&[upper]).unwrap() + lower_round(length, wall);
+        for picks in [[upper, lower], [lower, upper]] {
+            match off(&picks) {
+                Ok(off) if (off - want).abs() < 1e-3 => {}
+                other => wrong.push(format!("{what}: {other:?}, not {want}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
