@@ -193,12 +193,8 @@ fn round(weld: &ProjectionWeld, at: [f64; 3], d1: f64) -> std::result::Result<Ve
         Some(SpotSide::Lower) => (MARKS, dent),
         Some(SpotSide::Through) | None => return spot_weld(&spot(MARKS)),
     };
-    let spots = [spot(SpotMarks { faces: MarkFaces::Upper, ..upper }), spot(SpotMarks { faces: MarkFaces::Lower, ..lower })];
-    let mut pieces = Vec::new();
-    for res in solidcraft_kernel::map_on_threads(&spots, 2, spot_weld) {
-        let res = res.ok_or(SpotRefusal::Invalid("round projection worker panicked"))?;
-        pieces.extend(res?);
-    }
+    let mut pieces = spot_weld(&spot(SpotMarks { faces: MarkFaces::Upper, ..upper }))?;
+    pieces.extend(spot_weld(&spot(SpotMarks { faces: MarkFaces::Lower, ..lower }))?);
     Ok(pieces)
 }
 

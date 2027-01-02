@@ -30,7 +30,9 @@ const IRRADIANCE_WIDTH: usize = 32;
 const SAMPLES: u32 = 128;
 
 /// Run `fill_row(y, row)` for every `row` of length `row_len` in `out`, parallelized on native
-/// targets when `rows` is large enough to amortize spawning worker threads.
+/// targets when `rows` is large enough to amortize spawning worker threads. Worker threads are
+/// started fallibly via `Builder::spawn_scoped`; if the OS refuses to start helpers, the calling
+/// thread drains all remaining row blocks without panicking.
 fn fill_rows<T: Send>(out: &mut [T], row_len: usize, parallel_min_rows: usize, fill_row: impl Fn(usize, &mut [T]) + Sync) {
     if row_len == 0 {
         return;
@@ -40,17 +42,26 @@ fn fill_rows<T: Send>(out: &mut [T], row_len: usize, parallel_min_rows: usize, f
     {
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(rows);
         if workers > 1 && rows >= parallel_min_rows {
-            let chunk_rows = rows.div_ceil(workers);
-            std::thread::scope(|scope| {
-                for (chunk_idx, chunk) in out.chunks_mut(chunk_rows * row_len).enumerate() {
-                    let y0 = chunk_idx * chunk_rows;
-                    let fill = &fill_row;
-                    scope.spawn(move || {
-                        for (dy, row) in chunk.chunks_mut(row_len).enumerate() {
-                            fill(y0 + dy, row);
-                        }
-                    });
+            let chunk_rows = rows.div_ceil(workers * 4).max(1);
+            let blocks: Vec<(usize, &mut [T])> = out.chunks_mut(chunk_rows * row_len).enumerate().map(|(i, chunk)| (i * chunk_rows, chunk)).collect();
+            let queue = std::sync::Mutex::new(blocks.into_iter());
+            let drain = || {
+                loop {
+                    let next = match queue.lock() {
+                        Ok(mut q) => q.next(),
+                        Err(poisoned) => poisoned.into_inner().next(),
+                    };
+                    let Some((y0, chunk)) = next else { break };
+                    for (dy, row) in chunk.chunks_mut(row_len).enumerate() {
+                        fill_row(y0 + dy, row);
+                    }
                 }
+            };
+            std::thread::scope(|scope| {
+                for _ in 1..workers {
+                    let _ = std::thread::Builder::new().name("viewport studio".into()).spawn_scoped(scope, drain);
+                }
+                drain();
             });
             return;
         }
@@ -1082,7 +1093,21 @@ mod tests {
             let got = dfg_at(nv, r, DFG_SAMPLES);
             assert!((got[0] - want[0]).abs() < 0.01 && (got[1] - want[1]).abs() < 0.01, "({nv}, {r}): {got:?} want {want:?}");
         }
-        assert!(dfg().iter().all(|p| p.iter().all(|c| c.is_finite() && *c >= 0.0) && p[0] + p[1] <= 1.001));
+        let table = dfg();
+        assert_eq!(table.len(), DFG_SIZE * DFG_SIZE);
+        for y in 0..DFG_SIZE {
+            let r = (y as f32 + 0.5) / DFG_SIZE as f32;
+            for x in 0..DFG_SIZE {
+                let nv = (x as f32 + 0.5) / DFG_SIZE as f32;
+                let got = table[y * DFG_SIZE + x];
+                assert!(got.iter().all(|c| c.is_finite() && *c >= 0.0) && got[0] + got[1] <= 1.001 && got[2] == 0.0, "({x}, {y}): {got:?}");
+                let want = dfg_at(nv, r, DFG_SAMPLES);
+                assert!(
+                    (got[0] - want[0]).abs() < 1e-4 && (got[1] - want[1]).abs() < 1e-4,
+                    "dfg vs dfg_at at ({x}, {y}) nv={nv} r={r}: got {got:?}, want {want:?}"
+                );
+            }
+        }
     }
 
     #[test]
