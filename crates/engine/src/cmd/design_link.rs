@@ -230,6 +230,36 @@ pub(super) fn inside_design_folder(design: Option<&str>, file: &Path) -> bool {
     base_dir(design).is_some_and(|base| below(&base) || real_file(&base).is_some_and(|real| real != base && below(&real)))
 }
 
+/// How many folders of a missing file's path [`beside`] looks for below the design's folder.
+const MAX_BESIDE_FOLDERS: usize = 8;
+
+/// The files that may be the missing `file` of a design saved at `design` whose folder moved or
+/// was taken apart: the end of its path below the design's own folder, with the most folders
+/// first (`build/section/part.sc`), down to its name alone. Nothing outside that folder is named.
+pub(super) fn beside(design: Option<&str>, file: &Path) -> Vec<PathBuf> {
+    let Some(base) = base_dir(design) else { return Vec::new() };
+    let shown = file.to_string_lossy();
+    // A path written on Windows, met on another system, keeps its `\`.
+    let names: Vec<&str> = shown.split(['/', '\\']).filter(|name| !name.is_empty()).collect();
+    let longest = names.iter().rev().take_while(|name| win32_name(name)).take(MAX_BESIDE_FOLDERS + 1).count();
+    let missing = absolute(file);
+    (1..=longest)
+        .rev()
+        .filter_map(|n| names.get(names.len().saturating_sub(n)..))
+        .map(|end| end.iter().fold(base.clone(), |path, name| path.join(name)))
+        .filter(|path| *path != missing)
+        .collect()
+}
+
+/// The first file [`beside`] names that is there, may be read and is not the design itself, and
+/// that `wanted` takes. Only for a `file` known to be missing: one that is there is used, and one
+/// that is refused is not looked for elsewhere.
+pub(super) fn found_beside(design: Option<&str>, file: &Path, wanted: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    beside(design, file).into_iter().find(|path| {
+        matches!(link_stat(path, design), (Some(true), None, _)) && !design.is_some_and(|own| same_file(path, Path::new(own))) && wanted(path)
+    })
+}
+
 /// One link's path, kept for a design saved at `from`, as a design saved at `to` keeps it: the
 /// one Save As rule every kind of link follows.
 pub(super) fn rebase(link: &str, from: Option<&str>, to: &str) -> String {
@@ -947,6 +977,24 @@ pub(super) fn read_linked_file(file: &Path, design: Option<&str>, any: bool) -> 
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// Every place looked at for a missing file lies in the design's folder, the longest end of its
+    /// path first; a Windows path is taken apart on every system, and a drive letter is no folder.
+    #[test]
+    fn a_missing_file_is_looked_for_below_the_designs_folder_only() {
+        let root = absolute(Path::new("beside-places"));
+        let design = root.join("case.sc").to_string_lossy().into_owned();
+        let places = |file: &str| {
+            let base = base_dir(Some(&design)).unwrap();
+            let found = beside(Some(&design), Path::new(file));
+            assert!(found.iter().all(|path| inside_design_folder(Some(&design), path)), "{found:?}");
+            found.iter().map(|path| path.strip_prefix(&base).unwrap().to_string_lossy().replace('\\', "/")).collect::<Vec<_>>()
+        };
+        assert_eq!(places("C:\\work\\build\\part.sc"), ["work/build/part.sc", "build/part.sc", "part.sc"]);
+        assert_eq!(places("../build/part.sc"), ["build/part.sc", "part.sc"], "nothing above the folder");
+        assert_eq!(places("/1/2/3/4/5/6/7/8/9/10/part.sc").len(), MAX_BESIDE_FOLDERS + 1);
+        assert!(beside(None, Path::new("/work/part.sc")).is_empty(), "a design not saved yet has no folder");
+    }
 
     #[test]
     fn link_paths_are_kept_relative_to_the_design_and_follow_save_as() {

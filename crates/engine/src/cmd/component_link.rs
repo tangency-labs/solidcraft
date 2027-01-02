@@ -26,8 +26,9 @@ use solidcraft_doc::{DesignLink, Document, FeatureKind, LinkedBodyProperties, Me
 
 use super::CommandSpec;
 use super::design_link::{
-    CycleWalkCache, LinkState, absolute, check_component_cycles, check_component_cycles_cached, component_cycle_error, inside_design_folder,
-    link_presence, link_stat, link_target, may_be_asked, read_linked_file, real_file, resolve, same_file, same_link_target, stored,
+    CycleWalkCache, LinkProblem, LinkState, absolute, check_component_cycles, check_component_cycles_cached, component_cycle_error, found_beside,
+    inside_design_folder, link_presence, link_stat, link_target, may_be_asked, read_linked_file, real_file, resolve, same_file, same_link_target,
+    stored,
 };
 use crate::params::{bad, move3, str_};
 use crate::schema::component_link::{
@@ -238,7 +239,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          reads it again; null when not found or the link is older than this record), structure (whether the link keeps the linked \
          design's components as components inside the linked one), flexible (its flexible occurrences, by id), then host (the \
          network location); state (missing, unreadable, not_allowed: a network location not allowed or outside the folders this \
-         agent may use) and reason when the file can't be reached",
+         agent may use) and reason when the file can't be reached; beside (for a missing design: a file of its name in this design's \
+         folder, which component.relink takes)",
     ),
 ];
 
@@ -269,6 +271,27 @@ fn same_link_source(s: &Session, link: &DesignLink, file: &Path) -> bool {
 /// in session history.
 pub fn resolve_design_links(doc: &mut Document, from: Option<&str>) {
     super::design_link::located(doc, from);
+    take_files_beside(doc, from);
+}
+
+/// Each link of `doc`, just read from the file at `from`, whose file is missing takes the same
+/// file where it lies in the design's own folder ([`found_beside`]): a design and its parts that
+/// were downloaded or unpacked into one folder, or moved apart from each other. Only a file that
+/// still holds what the link last read is taken; the next save writes where it is.
+fn take_files_beside(doc: &mut Document, from: Option<&str>) {
+    let mut looked: std::collections::HashMap<(String, String), Option<String>> = std::collections::HashMap::new();
+    for link in doc.links.values_mut().filter(|link| link.importer.is_none() && !link.path.is_empty()) {
+        let Some(kept) = link.file_sha256.clone() else { continue };
+        let found = looked.entry((link.path.clone(), kept)).or_insert_with_key(|(path, kept)| {
+            let same = |file: &Path| file_sha256_against(file, from, false, kept).as_deref() == Some(kept.as_str());
+            let missing = matches!(link_presence(Path::new(path), from), Some(LinkProblem { state: LinkState::Missing, .. }));
+            missing.then(|| found_beside(from, Path::new(path), same)).flatten().map(|file| link_target(&file).to_string_lossy().into_owned())
+        });
+        if let Some(found) = found {
+            log::info!("{} is not there: {found} holds the same and is used", link.path);
+            link.path.clone_from(found);
+        }
+    }
 }
 
 /// Whether `link`, of the component `comp`, has no bodies in `doc`: its Import feature holds
@@ -10032,6 +10055,7 @@ fn nested_link(s: &Session, component: u64, keeper: u64) -> Result<LinkInfo> {
                 flexible: Vec::new(),
                 state,
                 reason,
+                beside: None,
             }
         }
     })
@@ -10229,6 +10253,7 @@ fn list_links(s: &mut Session, p: &Value) -> Result<Value> {
                     flexible,
                     state: None,
                     reason: None,
+                    beside: None,
                 }
             }
             ListEntry::ImporterNotAllowed { c, name, configuration, importer, path, shown, reason } => {
@@ -10247,6 +10272,7 @@ fn list_links(s: &mut Session, p: &Value) -> Result<Value> {
                     flexible,
                     state: Some(LinkState::NotAllowed),
                     reason: Some(reason),
+                    beside: None,
                 }
             }
             ListEntry::Network { c, name, configuration, importer, path, shown, host } => {
@@ -10317,6 +10343,12 @@ fn list_links(s: &mut Session, p: &Value) -> Result<Value> {
                     Some((state, reason)) => (Some(state), Some(reason)),
                     None => (None, None),
                 };
+                // A missing design with a file of its name in this design's folder: the user is offered
+                // that one, which `component.relink` takes.
+                let beside = (state == Some(LinkState::Missing) && s.doc.links.get(&c).is_some_and(DesignLink::is_design))
+                    .then(|| found_beside(own, Path::new(&shown), |file| solidcraft_io::is_design_path(&file.to_string_lossy())))
+                    .flatten()
+                    .map(|file| file.to_string_lossy().into_owned());
                 let (structure, flexible) = keeping(c);
                 LinkInfo::Looked {
                     component: c,
@@ -10331,6 +10363,7 @@ fn list_links(s: &mut Session, p: &Value) -> Result<Value> {
                     flexible,
                     state,
                     reason,
+                    beside,
                 }
             }
         })
@@ -10600,6 +10633,117 @@ mod tests {
         let mut part = Session::default();
         run(&mut part, "solid.box", json!({"length": 10, "width": 20, "height": height, "body_name": "Plate"}));
         run(&mut part, "file.save", json!({"path": path}));
+    }
+
+    /// An assembly in `old/asm` linking `old/build/section/plate.sc` (30 mm high), saved with
+    /// `save`, whose folder is then gone: the assembly's bytes and the part's.
+    fn taken_apart(dir: &Path, save: Value) -> (Vec<u8>, Vec<u8>) {
+        let old = dir.join("old");
+        std::fs::create_dir_all(old.join("build/section")).unwrap();
+        std::fs::create_dir_all(old.join("asm")).unwrap();
+        let (part, case) = (old.join("build/section/plate.sc"), old.join("asm/case.sc"));
+        save_box(&part, 30.0);
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": part}));
+        let mut save = save;
+        save["path"] = json!(case);
+        run(&mut s, "file.save", save);
+        let disk = solidcraft_io::read_design(&std::fs::read(&case).unwrap()).unwrap();
+        assert_eq!(disk.links.values().next().unwrap().path, "../build/section/plate.sc");
+        let bytes = (std::fs::read(&case).unwrap(), std::fs::read(&part).unwrap());
+        std::fs::remove_dir_all(&old).unwrap();
+        bytes
+    }
+
+    /// #46683: an assembly and its part downloaded into one folder, or moved so that the part lies
+    /// below the assembly, finds the part again as it opens. Nothing is changed by opening it, and
+    /// the next save writes where the part is. The end of the old path goes before the name alone.
+    #[test]
+    fn a_missing_linked_design_is_found_in_the_assemblys_folder() {
+        for (case, place, kept) in [
+            ("flat", "plate.sc", "plate.sc"),
+            ("below", "build/section/plate.sc", "build/section/plate.sc"),
+            ("part-folder", "section/plate.sc", "section/plate.sc"),
+        ] {
+            for bodies in [true, false] {
+                let dir = std::env::temp_dir().join(format!("solidcraft-link-beside-{}-{case}-{bodies}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                let (asm, part) = taken_apart(&dir, json!({"linked_bodies": bodies}));
+                let new = dir.join("new");
+                std::fs::create_dir_all(new.join(place).parent().unwrap()).unwrap();
+                if case != "flat" {
+                    // Another design of the same name right beside the assembly is not taken for it.
+                    save_box(&new.join("plate.sc"), 7.0);
+                }
+                std::fs::write(new.join(place), &part).unwrap();
+                let shown = new.join("case.sc");
+                std::fs::write(&shown, &asm).unwrap();
+                let mut s = Session::default();
+                run(&mut s, "doc.open", json!({"path": shown}));
+                assert!(!s.is_dirty(), "{case}, {bodies}: opening changes nothing");
+                let link = run(&mut s, "component.links", json!({}))["links"][0].clone();
+                assert_eq!((&link["found"], &link["path"]), (&json!(true), &json!(kept)), "{case}, {bodies}: {link}");
+                assert_eq!(link["changed"], false, "{case}, {bodies}: {link}");
+                assert!(link.get("beside").is_none(), "{link}");
+                let volume = run(&mut s, "inspect.measure", json!({"bodies": ["Plate"]}))["total"]["volume_mm3"].as_f64().unwrap();
+                assert!((volume - 6000.0).abs() < 1e-6, "{case}, {bodies}: {volume}");
+                assert_eq!(std::fs::read(&shown).unwrap(), asm, "the file is not written by opening it");
+                run(&mut s, "file.save", json!({}));
+                let disk = solidcraft_io::read_design(&std::fs::read(&shown).unwrap()).unwrap();
+                assert_eq!(disk.links.values().next().unwrap().path, kept);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// A file of the missing design's name with other contents is offered, never taken: the
+    /// component keeps its bodies and its link until Relink Source takes that file.
+    #[test]
+    fn another_version_beside_the_assembly_is_only_offered() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-beside-other-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (asm, _) = taken_apart(&dir, json!({}));
+        let new = dir.join("new");
+        std::fs::create_dir_all(&new).unwrap();
+        let (shown, other) = (new.join("case.sc"), new.join("plate.sc"));
+        std::fs::write(&shown, &asm).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": shown}));
+        let link = run(&mut s, "component.links", json!({}))["links"][0].clone();
+        assert_eq!((&link["found"], &link["state"]), (&json!(false), &json!("missing")), "{link}");
+        assert!(link.get("beside").is_none(), "nothing of that name is there: {link}");
+        save_box(&other, 45.0);
+        run(&mut s, "doc.open", json!({"path": shown}));
+        let link = run(&mut s, "component.links", json!({}))["links"][0].clone();
+        assert_eq!((&link["found"], &link["state"]), (&json!(false), &json!("missing")), "{link}");
+        let beside = link["beside"].as_str().expect("the file of that name is offered").to_string();
+        assert!(same_file(Path::new(&beside), &other), "{beside}");
+        let volume = |s: &mut Session| run(s, "inspect.measure", json!({"bodies": ["Plate"]}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume(&mut s) - 6000.0).abs() < 1e-6, "its own bodies stay");
+        run(&mut s, "component.relink", json!({"component": link["component"], "path": beside}));
+        assert!((volume(&mut s) - 9000.0).abs() < 1e-6);
+        let link = run(&mut s, "component.links", json!({}))["links"][0].clone();
+        assert_eq!((&link["found"], &link["path"]), (&json!(true), &json!("plate.sc")), "{link}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A part that is where the link says is used, whatever lies in the assembly's folder.
+    #[test]
+    fn a_linked_design_in_its_place_goes_before_a_copy_beside_the_assembly() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-beside-both-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("parts")).unwrap();
+        std::fs::create_dir_all(dir.join("asm")).unwrap();
+        let (part, case) = (dir.join("parts/plate.sc"), dir.join("asm/case.sc"));
+        save_box(&part, 30.0);
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": part}));
+        run(&mut s, "file.save", json!({"path": case}));
+        std::fs::copy(&part, dir.join("asm/plate.sc")).unwrap();
+        run(&mut s, "doc.open", json!({"path": case}));
+        let link = run(&mut s, "component.links", json!({}))["links"][0].clone();
+        assert_eq!((&link["found"], &link["path"]), (&json!(true), &json!("../parts/plate.sc")), "{link}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Relink Source: a linked body the new design lacks takes its hidden, locked and see-through
@@ -17025,7 +17169,14 @@ mod tests {
         FILE_HASH_COMPUTED.with(|n| n.replace(0));
         let listed = run(&mut opened, "component.links", json!({}));
         assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 0, "left-out links must not read or hash files: {listed}");
-        assert_eq!(solidcraft_io::vfs::file_calls() - calls_before, 2, "one stat per unique left-out link");
+        // The missing one is looked for in the assembly's folder too, each place once.
+        let places = super::super::design_link::beside(assembly.to_str(), &part_gone).len();
+        assert!(places > 0);
+        assert_eq!(
+            solidcraft_io::vfs::file_calls() - calls_before,
+            2 + places,
+            "one stat per unique left-out link, and per place for the missing one"
+        );
         let rows = listed["links"].as_array().unwrap();
         assert_eq!(rows.len(), 2, "{listed}");
         assert_eq!(

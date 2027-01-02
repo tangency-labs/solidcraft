@@ -2990,6 +2990,13 @@ fn component_items(app: &SolveApp, id: u64, path: Option<&[u64]>) -> Vec<Item> {
     if app.tree.links.get(id).is_some_and(|link| link.state == crate::browser_links::LinkState::Changed) {
         own.push(cmd(app, "component.update_links", "Update Links").with(json!({"component": id})));
     }
+    if let Some(link) = app.tree.links.get(id)
+        && let (Some(path), Some(name)) = (&link.beside, link.beside_name())
+    {
+        let mut item = act("ui.useFileBeside", "ui.link_use_beside", "update").with(json!({"component": id, "path": path}));
+        item.label = tr!("ui.link_use_beside", name = name);
+        own.push(item);
+    }
     own.extend(own_design);
     if id == 0 {
         own.push(cmd(app, "component.from_bodies", "Create Components from Bodies").with(json!({ "bodies": names })).on(!bodies.is_empty()));

@@ -120,28 +120,34 @@ pub(crate) fn start_with(app: &mut SolveApp, component: u64, occurrence: Option<
             app.set_status(app.tr_label("ui.relink_design_changed").to_string(), true);
             return;
         }
-        // Picked in the file dialog: its server is the user's choice.
-        let hosts: Vec<String> = solidcraft_engine::io::vfs::network_host(&path).into_iter().collect();
-        let mut params = json!({"component": component, "path": path});
-        if let Some(occurrence) = occurrence {
-            params["occurrence"] = json!(occurrence);
-        }
-        if sync {
-            params["names"] = json!("sync");
-        }
-        let relinked = solidcraft_engine::io::vfs::allowing_hosts(&hosts, || app.run("component.relink", params));
-        if let Ok(result) = relinked {
-            let done = if occurrence.is_some() { app.tr_label("ui.relink_one_done") } else { app.tr_label("ui.relink_done") }.to_string();
-            let warnings: Vec<&str> = result["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()).collect();
-            if warnings.is_empty() {
-                app.set_status(done, false);
-            } else {
-                let text = format!("{done} {}", warnings.join("; "));
-                app.session.echo(text.clone());
-                app.set_status(text, true);
-            }
-        }
+        relink(app, component, occurrence, sync, &path);
     });
+}
+
+/// Show the design at `path`, which the user chose, in the linked component: in all its
+/// placements, or with `occurrence` in that one only; with `sync` the bodies take its names.
+pub(crate) fn relink(app: &mut SolveApp, component: u64, occurrence: Option<u64>, sync: bool, path: &str) {
+    // The user chose this file: its server is their choice.
+    let hosts: Vec<String> = solidcraft_engine::io::vfs::network_host(path).into_iter().collect();
+    let mut params = json!({"component": component, "path": path});
+    if let Some(occurrence) = occurrence {
+        params["occurrence"] = json!(occurrence);
+    }
+    if sync {
+        params["names"] = json!("sync");
+    }
+    let relinked = solidcraft_engine::io::vfs::allowing_hosts(&hosts, || app.run("component.relink", params));
+    if let Ok(result) = relinked {
+        let done = if occurrence.is_some() { app.tr_label("ui.relink_one_done") } else { app.tr_label("ui.relink_done") }.to_string();
+        let warnings: Vec<&str> = result["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()).collect();
+        if warnings.is_empty() {
+            app.set_status(done, false);
+        } else {
+            let text = format!("{done} {}", warnings.join("; "));
+            app.session.echo(text.clone());
+            app.set_status(text, true);
+        }
+    }
 }
 
 /// Ask where the component's design goes, then move its history there and link it.
@@ -885,6 +891,47 @@ mod tests {
         assert_eq!(kept(&app, own), Some(0));
         assert!(switch(&app, own).is_none(), "asked once: the link keeps what its design has from now on");
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// #46683: a missing part with a file of its name in the assembly's folder offers that file in
+    /// its menu, and its badge says so; picking it relinks the component, in one undo step.
+    #[test]
+    fn a_missing_part_offers_the_file_of_its_name_beside_the_assembly() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.clone();
+        let save = |path: &std::path::Path, height: i32| {
+            let mut part = solidcraft_engine_app::session();
+            part.execute("solid.box", &json!({"length": 10, "width": 20, "height": height})).unwrap();
+            part.execute("file.save", &json!({"path": path})).unwrap();
+        };
+        std::fs::create_dir_all(dir.join("parts")).unwrap();
+        std::fs::create_dir_all(dir.join("asm")).unwrap();
+        let part = dir.join("parts/plate.sc");
+        save(&part, 30);
+        let component = h.app.run("component.insert_design", json!({"path": part})).unwrap()["component"].as_u64().unwrap();
+        h.app.run("file.save", json!({"path": dir.join("asm/case.sc")})).unwrap();
+        std::fs::remove_file(&part).unwrap();
+        save(&dir.join("asm/plate.sc"), 45);
+        h.app.synthetic.push(egui::Event::WindowFocused(true));
+        h.frames(2);
+        let began = std::time::Instant::now();
+        while h.app.tree.links.get(component).is_none_or(|link| link.beside.is_none()) {
+            assert!(began.elapsed() < std::time::Duration::from_secs(60), "the file beside the assembly is never offered");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.frames(1);
+        }
+        let link = h.app.tree.links.get(component).unwrap();
+        assert_eq!(link.state, crate::browser_links::LinkState::Missing);
+        assert!(link.tooltip().contains("A file named plate.sc is in this design’s folder"), "{}", link.tooltip());
+        let item = context_menu::entries(&h.app, &Target::Component { id: component }).into_iter().find(|i| i.id == "ui.useFileBeside").unwrap();
+        assert_eq!(&*item.label, "Use “plate.sc” from This Folder");
+        let before = h.app.session.doc.clone();
+        context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+        assert!(h.app.session.doc.links[&component].path.ends_with("plate.sc"));
+        assert!(!h.app.session.doc.links[&component].path.contains("parts"));
+        assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| !error));
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.links, before.links);
     }
 
     #[test]
