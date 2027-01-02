@@ -3607,7 +3607,7 @@ pub(super) fn flange_source(doc: &Document, vals: &BTreeMap<String, Value>, befo
         .zip(gaps)
         .map(|((e, edge), gaps)| {
             let (pick, way) = sheet.free_edge_run(edge, e.point.0)?;
-            let own = ends.at(edge, &picked).from_outside(gaps);
+            let own = ends.at(edge, &picked).measured_from_outside(gaps);
             let [start, end] = sheet.free_edge_ends(edge)?;
             let end_of =
                 |(at, bent_back): (Vec3, f64), setback: f64, extension: f64| FlangeSourceEnd { at, setback, extension, inside: setback + bent_back };
@@ -4713,7 +4713,7 @@ fn sheet_eval_ending(
             let picked: Vec<crate::sheet_surface_features::FreeEdge> = picks.iter().map(|(edge, _)| *edge).collect();
             let own_ends: Vec<crate::sheet_surface_features::FlangeEnds> = match copied {
                 Some(copied) => place.iter().map(|&k| copied.get(k).copied().unwrap_or(ends)).collect(),
-                None => picked.iter().zip(&gaps).map(|(edge, gaps)| ends.at(edge, &picked).from_outside(*gaps)).collect(),
+                None => picked.iter().zip(&gaps).map(|(edge, gaps)| ends.at(edge, &picked).measured_from_outside(*gaps)).collect(),
             };
             // Where two of the edges meet at an inside corner (a hole's, or one the outline turns
             // in at), their flanges laid flat would run into each other: a slit along the corner's

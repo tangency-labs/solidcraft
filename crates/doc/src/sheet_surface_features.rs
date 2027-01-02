@@ -996,7 +996,7 @@ impl SurfaceSheet {
         let t = self.sheet.thickness;
         self.sheet.joints.iter().enumerate().flat_map(move |(j, joint)| {
             let bend = match &joint.kind {
-                JointKind::Bend(bend) => Some((bend.length, (bend.radius + t) * (0.5 * bend.angle).tan())),
+                JointKind::Bend(bend) => Some((bend.length, (bend.radius + t) * (0.5 * bend.angle).det_tan())),
                 _ => None,
             };
             let sides = [(&joint.a, &joint.b, 1.0), (&joint.b, &joint.a, -1.0)];
@@ -5881,7 +5881,7 @@ impl FlangeEnds {
     /// These ends, their set-backs measured from `gaps` outside the edge (the start's and the
     /// end's), measured from the edge's own ends. One that stops short of the edge is none; one
     /// that stops at its end ends square there, as it was asked to.
-    pub(crate) fn from_outside(self, gaps: (f64, f64)) -> FlangeEnds {
+    pub(crate) fn measured_from_outside(self, gaps: (f64, f64)) -> FlangeEnds {
         let inside = |setback: f64, gap: f64| match setback - gap {
             _ if gap <= 0.0 || setback <= 0.0 => setback,
             left if left.abs() <= ON_EDGE => f64::MIN_POSITIVE,
