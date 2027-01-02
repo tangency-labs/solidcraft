@@ -1883,6 +1883,72 @@ fn sewn(foot: &Foot, plan: &Plan, ask: &Ask) -> Result<Body> {
     laid(foot, faces(foot, plan, ask).ok_or(APART)?, plan.depth)
 }
 
+/// The corner `piece` between two beads of unlike sizes, its skin in the one smooth face of a leaning foot's corner ([`Corner::smoothed`]),
+/// between the same two ends (W244): the kernel's turns the section as it grows, and leaves both beads with a crease. `None` for
+/// any other piece: between beads as large, whose skin is a cone, beads with an arched face, and walls that lean.
+pub(super) fn between_sizes(piece: &Body) -> Option<Body> {
+    let mut places: Vec<P3> = Vec::new();
+    let mut lines: Vec<[usize; 2]> = Vec::new();
+    for (_, points) in piece.edge_faces_and_points() {
+        let ends = [points.first()?, points.last()?].map(|p| {
+            let p = arr(*p);
+            places.iter().position(|q| dot(vsub(*q, p), vsub(*q, p)).sqrt() <= TOUCH).unwrap_or_else(|| {
+                places.push(p);
+                places.len() - 1
+            })
+        });
+        // (a straight edge may be written as a curve)
+        let [from, to] = ends.map(|k| places[k]);
+        if points.iter().all(|p| to_segment(arr(*p), [from, to]) <= TOUCH) {
+            lines.push(ends);
+        }
+    }
+    // the two toes, each joined to its own end on the edge over the corner: the corner, two toes and two ends in all
+    let over = |root: P3, m: P3, p: P3| {
+        let high = dot(vsub(p, root), m);
+        let aside = vsub(vsub(p, root), vscale(m, high));
+        (high > TOUCH && dot(aside, aside).sqrt() <= TOUCH).then_some(high)
+    };
+    let joined = |a: usize, b: usize| lines.iter().any(|line| *line == [a, b] || *line == [b, a]);
+    let read = |root: usize, m: P3| -> Option<[(P3, f64); 2]> {
+        let tops: Vec<(usize, f64)> = (0..places.len()).filter_map(|k| Some((k, over(places[root], m, places[k])?))).collect();
+        let toe = |(top, high): (usize, f64)| {
+            let level = |k: &usize| *k != root && dot(vsub(places[*k], places[root]), m).abs() <= TOUCH;
+            (0..places.len()).filter(level).find(|&k| joined(k, top)).map(|k| (places[k], high))
+        };
+        let [one, other] = tops[..] else { return None };
+        Some([toe(one)?, toe(other)?])
+    };
+    if places.len() != 5 {
+        return None;
+    }
+    // (up the edge from the corner: the one place with two others over it on a line, each square over a toe)
+    let (root, m, ends) = lines.iter().flat_map(|[a, b]| [[*a, *b], [*b, *a]]).find_map(|[root, top]| {
+        let m = vunit(vsub(places[top], places[root]))?;
+        Some((places[root], m, read(root, m)?))
+    })?;
+    let foot = |toe: P3| dot(vsub(toe, root), vsub(toe, root)).sqrt();
+    let [(one, high), (other, higher)] = ends;
+    if (high - higher).abs() <= TOUCH && (foot(one) - foot(other)).abs() <= TOUCH {
+        return None;
+    }
+    let outs = [vunit(vsub(one, root))?, vunit(vsub(other, root))?];
+    let round = dot(cross(outs[0], outs[1]), m).signum();
+    let sections = ends.map(|(toe, high)| Section { foot: foot(toe), top: [0.0, high], nodes: vec![[foot(toe), 0.0], [0.0, high]] });
+    let side = |k: usize| Side { out: outs[k], along: vscale(cross(m, outs[k]), round), normal: outs[k], section: &sections[k] };
+    let sides = [side(0), side(1)];
+    let corner = Corner::new(root, m, sides, 0.0, false, true)?.smoothed(m, sides);
+    let [floor, face] = corner.face()?.faces()?;
+    // (the higher end's own face runs on over the lower one's)
+    let end = |(toe, high): (P3, f64)| {
+        let tip = vadd(root, vscale(m, high));
+        let low = Some(corner.low).filter(|low| !same(*low, tip));
+        let climb: Vec<SpaceBezier> = corner.face().and_then(CornerFace::climb).into_iter().collect();
+        outline_along(&[Some(root), Some(toe), Some(tip), low].into_iter().flatten().collect::<Vec<P3>>(), &climb)
+    };
+    closed(vec![ring_skin(floor), ring_skin(face), end(ends[0]), end(ends[1])], m).ok()
+}
+
 /// The closed skin `skin` round `foot`, its first face on the floor, as one body; cut to the floor's part
 /// where it runs on `depth` under it.
 fn laid(foot: &Foot, skin: Vec<Skin>, depth: f64) -> Result<Body> {

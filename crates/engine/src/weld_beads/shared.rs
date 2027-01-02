@@ -857,7 +857,7 @@ mod tests {
     /// B42-4b: a stem 100 x 8 welded along its front and at its end, a weld each. Alike (a5, legs L 7.0711) the later one
     /// runs on round the corner to the first, a quarter cone, pi L^3 / 12 = 92.56 mm3: 25 x 100 and 25 x 8 + 92.56, drawn,
     /// opened again and weighed. An a3 (9 mm2) after an a5, and an a5 after an a3: the later one's corner grows from the one
-    /// size to the other, 47.657741 mm3 (k031, two integrals that agree), and no step is told. The first one a body, the
+    /// size to the other, 44.428829 mm3 (W244, two integrals that agree, derived at the corner's own test), and no step is told. The first one a body, the
     /// corner stays; gone, it is bare.
     #[test]
     fn welds_that_meet_at_an_outside_corner_run_round_it_w622() {
@@ -871,7 +871,7 @@ mod tests {
                 let weld = fillet(&s, "Stem", at, a);
                 s.execute("weld.create", &weld).unwrap();
             }
-            let corner = if first == then { cone(then) } else { 47.657_741 };
+            let corner = if first == then { cone(then) } else { 44.428_829 };
             let want = [first * first * 100.0, then * then * 8.0 + corner];
             is(&what("drawn"), &drawn(&s, &s.weld_beads()), &want);
             let ids: Vec<u64> = s.doc.welds.iter().map(|w| w.id).collect();
@@ -892,7 +892,7 @@ mod tests {
     }
 
     /// The a5 along the stem's front and the a3 at its end, 72 mm3, with a post whose corner stands 2 mm off the stem's both
-    /// ways: the corner between them, 47.657741 mm3, without the 6.105112 that lie in the post (integrated apart), no step.
+    /// ways: the corner between them, 44.428829 mm3, without the 4.556817 that lie in the post (integrated apart), no step.
     #[test]
     fn a_corner_between_two_sizes_stays_out_of_a_post_w622c() {
         let mut s = Session::default();
@@ -903,7 +903,7 @@ mod tests {
             let weld = fillet(&s, "Stem", at, a);
             s.execute("weld.create", &weld).unwrap();
         }
-        is("drawn", &drawn(&s, &s.weld_beads()), &[2500.0, 72.0 + 47.657_741 - 6.105_112]);
+        is("drawn", &drawn(&s, &s.weld_beads()), &[2500.0, 72.0 + 44.428_829 - 4.556_817]);
         let later = s.doc.welds[1].id;
         assert!(!s.weld_notices(later).unwrap().iter().any(|n| n.text().is_some_and(|t| t.contains("with a step"))));
     }

@@ -3342,17 +3342,22 @@ mod tests {
         assert!(!laid.is_empty() && laid.iter().all(|one| matches!(one.joint, Placed::Run { part: 0, run } if run.edge == edge)));
     }
 
-    /// W622c: an a5 along a bar's front and an a3 at its end, 9 mm2 x 10: the corner between them is 47.657741 mm3 (k031).
-    /// A post whose corner stands 2 mm off the bar's both ways keeps its place: 6.105112 of that lie in it (integrated apart,
-    /// the height h (1 - r / R) over the post's foot). The joint of an a4 is not the a3's: no piece is laid with it.
+    /// W622c, W244: an a5 along a bar's front and an a3 at its end, 9 mm2 x 10: the corner between them is 44.428829 mm3, one ruled face
+    /// tangent to both beads. Its toe on the floor is the rational cubic that leaves the one bead's toe, 5 √2 out, along it and comes in along the
+    /// other's, 3 √2 out (the quarter ellipse between them), and over the corner the height h goes from 5 √2 to 3 √2 in the same steps, at rest at
+    /// both ends. Over the foot the height is h (1 - r / R), R the way out to the toe: the integral of h R² / 6 over the quarter turn, and the
+    /// volume from the corner to the face, agree. (The section turned as it grew gave 47.657741, with a crease of 10 degrees at both beads.)
+    /// A post whose corner stands 2 mm off the bar's both ways keeps its place: 4.556817 of that lie in it (the same height over the post's
+    /// foot). The joint of an a4 is not the a3's: no piece is laid with it.
     #[test]
     fn a_corner_between_two_sizes_fits_the_beads_and_stays_out_of_a_post_w622c() {
+        use solidcraft_geom::Vec3Geom as _;
         let block = |lo: [f64; 3], hi: [f64; 3]| box_solid(Vec3::from(lo), Vec3::from(hi)).unwrap();
         let (plate, bar) = (block([-50.0, -50.0, -10.0], [50.0, 50.0, 0.0]), block([-20.0, -5.0, 0.0], [20.0, 5.0, 30.0]));
         let post = block([22.0, -17.0, 0.0], [32.0, -7.0, 30.0]);
         let all = [("Bar", &bar), ("Plate", &plate), ("Post", &post)];
         for (what, parts, noted, corner) in
-            [("alone", &all[..2], 3.0, 47.657_741), ("beside a post", &all[..], 3.0, 47.657_741 - 6.105_112), ("of an a4", &all[..2], 4.0, 0.0)]
+            [("alone", &all[..2], 3.0, 44.428_829), ("beside a post", &all[..], 3.0, 44.428_829 - 4.556_817), ("of an a4", &all[..2], 4.0, 0.0)]
         {
             let (first, theirs) = laid_alone(parts, "Bar", [0.0, -5.0, 0.0], 5.0);
             let (mut drawn, _) = laid_alone(parts, "Bar", [20.0, 0.0, 0.0], 3.0);
@@ -3361,6 +3366,22 @@ mod tests {
             let volume = drawn[0].volume_at(1e-9).unwrap();
             assert!((volume - 90.0 - corner).abs() < 1e-3, "{what}: {volume}, by hand {}", 90.0 + corner);
             assert_eq!(pieces.is_empty(), corner == 0.0, "{what}");
+            // along the two lines up from the toes where the corner starts and ends: every face that looks up there looks the same way
+            let (long, short) = (5.0 * std::f64::consts::SQRT_2, 3.0 * std::f64::consts::SQRT_2);
+            let lines = [([20.0, -5.0 - long, 0.0], long, &first[0]), ([20.0 + short, -5.0, 0.0], short, &drawn[0])];
+            for (toe, high, bead) in lines.into_iter().filter(|_| what == "alone") {
+                for k in 1..10 {
+                    let t = f64::from(k) / 10.0;
+                    let p = Vec3::new(toe[0] + (20.0 - toe[0]) * t, toe[1] + (-5.0 - toe[1]) * t, high * t);
+                    let looks = [bead, &drawn[0]].into_iter().flat_map(|body| {
+                        let on = (0..body.face_count()).filter(move |&f| body.point_lies_on_face(f, p, 1e-6).unwrap().is_some());
+                        on.filter_map(move |f| body.face_normal_at(f, p).unwrap()).filter(|n| n.z > 0.1)
+                    });
+                    let looks: Vec<Vec3> = looks.collect();
+                    let off = looks.iter().map(|n| (*n - looks[0]).len()).fold(0.0, f64::max);
+                    assert!(looks.len() > 1 && off < 1e-4, "a crease at {p:?}: {looks:?}");
+                }
+            }
         }
     }
 
