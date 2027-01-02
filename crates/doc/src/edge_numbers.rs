@@ -79,22 +79,28 @@ fn kept(f: &Feature, i: usize, p: Vec3) -> Option<&EdgeNumbers> {
     f.edge_numbers.iter().find(|kept| kept.at == p && kept.name == *name)
 }
 
-/// Blend `f` with the names its edges have among the pieces there are in `st`, the model before it.
-/// `None` where those are the saved ones.
-pub(crate) fn named_now(st: &ModelState, f: &Feature) -> Option<Feature> {
+/// The names the edges of blend `f` have among the pieces there are in `st`, the model before it: an
+/// edit dialog finds the edges by them, as evaluating the blend does. `None` where those are the saved
+/// ones.
+pub fn blend_names_now(st: &ModelState, f: &Feature) -> Option<Vec<String>> {
     if f.edge_numbers.is_empty() {
         return None;
     }
-    let mut now: Option<Feature> = None;
+    let mut now: Option<Vec<String>> = None;
     for (i, p) in picked_edges(f)?.iter().enumerate() {
         let Some(kept) = kept(f, i, p.0).filter(|kept| !kept.others.is_empty()) else { continue };
         let pieces = pieces_now(st, &kept.name);
         let Some(other) = kept.others.iter().find(|other| other.pieces == pieces) else { continue };
-        if let Some(name) = now.get_or_insert_with(|| f.clone()).edge_names.get_mut(i) {
+        if let Some(name) = now.get_or_insert_with(|| f.edge_names.clone()).get_mut(i) {
             name.clone_from(&other.name);
         }
     }
     now
+}
+
+/// Blend `f` with those names.
+pub(crate) fn named_now(st: &ModelState, f: &Feature) -> Option<Feature> {
+    blend_names_now(st, f).map(|edge_names| Feature { edge_names, ..f.clone() })
 }
 
 /// The name now of the edge of `st` that `p`, picked on the edge called `saved`, lies on: where the

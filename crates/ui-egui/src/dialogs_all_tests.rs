@@ -3625,6 +3625,42 @@ fn blend_editor_shows_the_edge_beside_a_round_named_after_pieces_since() {
     assert!(naming::face_names(state.bodies.first().unwrap()).contains(&round), "{round}");
 }
 
+/// A fillet on one of several humps of a plate that only a number tells apart, a cut having left one
+/// more before it since (#45115): the editor shows the hump the fillet is on, before and after the plate
+/// gets thicker, not the one that has the saved number now, and OK without a change leaves it there.
+#[test]
+fn blend_editor_shows_the_numbered_piece_the_blend_is_on() {
+    let wave = |humps: &[i64]| -> Value { json!((-1..=13).map(|k| [10 * k, if humps.contains(&(10 * k)) { 12 } else { -8 }]).collect::<Vec<_>>()) };
+    let cut = |sketch: &str| json!({"sketch": sketch, "distance": 5, "start_offset": 7, "operation": "cut"});
+    let mut h = Harness::new();
+    let plate = json!({"corner": [0, 0, 0], "length": 120, "width": 40, "height": 10, "body_name": "Part", "name": "Plate"});
+    h.app.run("solid.box", plate).unwrap();
+    for (name, humps) in [("Three", vec![40, 70, 100]), ("Four", vec![10, 40, 70, 100])] {
+        h.app.run("sketch.create", json!({"plane": "XY", "name": name})).unwrap();
+        h.app.run("sketch.spline.fit_point", json!({"sketch": name, "points": wave(&humps)})).unwrap();
+        h.app.run("sketch.line", json!({"sketch": name, "points": [[130, -8], [130, 60], [-10, 60], [-10, -8]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    let pocket = h.app.run("solid.extrude", cut("Three")).unwrap()["feature"].clone();
+    let id = h.app.run("solid.fillet", json!({"edges": [[70, 0, 10]], "radius": 1, "body": "Part"})).unwrap()["feature"].as_u64().unwrap();
+    let thicker = json!({"corner": [0, 0, -2], "length": 120, "width": 40, "height": 12});
+    for (feature, command, params) in [(pocket, "solid.extrude", cut("Four")), (json!("Plate"), "solid.box", thicker)] {
+        h.app.run("timeline.redefine", json!({"feature": feature, "command": command, "params": params})).unwrap();
+        h.app.edit_feature(id);
+        let d = h.app.dialog.as_ref().unwrap();
+        let [Sel::Edge { point, .. }] = d.inputs[0].items.as_slice() else { panic!("{:?}", d.inputs[0].items) };
+        assert!((point.x - 70.0).abs() < 10.0, "{command}: {point:?}");
+        let commands = apply_commands(&h.app, d).unwrap();
+        crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+        for (command, params) in commands {
+            h.app.run(&command, params).unwrap();
+        }
+        let state = h.app.session.model.state();
+        let inside = |x: f64| state.bodies[0].body.classify_point(Vec3::new(x, 0.05, 9.95)).unwrap() == solidcraft_kernel::PointClass::Inside;
+        assert_eq!([10.0, 40.0, 70.0, 100.0].map(inside), [true, true, false, true], "{command}");
+    }
+}
+
 /// A surface lies on a solid's face: Edit Feature of a feature on the surface keeps it there, not
 /// on the solid under the same point.
 #[test]
