@@ -248,6 +248,82 @@ pub struct Revolve {
     #[serde(default)]
     pub regenerate: bool,
 }
+/// Two to 32 closed, flat sections of sketch curves or CAD edges, one after another, lofted into
+/// a Form that passes through each of them. Every section has as many sharp corners as the
+/// first, and corners pair with corners; a section without corners starts where it lies nearest
+/// to the one before it.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Loft {
+    /// The sections in loft order, 2..32. Without them, the open Form keeps the ones it has.
+    pub sections: Option<Vec<LoftSection>>,
+    /// Segments around every section, 3..256 (16). Closed ends raise an odd number by one.
+    pub segments: Option<usize>,
+    /// Segments along the loft, 1..64 (16) and at least one between two sections, shared out by
+    /// how far apart the sections lie. The cage has at most 1875 faces, those of closed ends
+    /// included: with open ends, `segments` times `layers`.
+    pub layers: Option<usize>,
+    /// The change of direction in degrees above which a section has a sharp corner, 1..180 (30).
+    pub corner_angle: Option<f64>,
+    /// Close the first and the last section (true).
+    pub caps: Option<bool>,
+    #[serde(default)]
+    pub regenerate: bool,
+}
+/// One section of a loft: a sketch with optional curves, or a body with optional edges.
+#[derive(Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LoftSection {
+    pub sketch: Option<u64>,
+    pub curves: Option<Vec<String>>,
+    pub body: Option<String>,
+    pub edges: Option<Vec<usize>>,
+}
+/// One profile of sketch curves or CAD edges, open or closed, carried along one path of sketch
+/// curves or CAD edges, open or closed, without branches. The profile stays where it is drawn:
+/// the path is the motion it makes from the path's start, the end of an open path nearer the
+/// profile or the point of a closed path nearest it. Each source takes at most 128 curves or
+/// edges.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Sweep {
+    pub sketch: Option<u64>,
+    pub curves: Option<Vec<String>>,
+    pub body: Option<String>,
+    pub edges: Option<Vec<usize>>,
+    /// The sketch of the path (a 3D sketch too): all its curves, or `path_curves`. Without a
+    /// path, the open Form keeps the one it has.
+    pub path_sketch: Option<u64>,
+    /// The ids of the path's curves, in the profile's sketch when `path_sketch` is left out.
+    pub path_curves: Option<Vec<String>>,
+    /// The body whose edges are the path: all of them, or `path_edges`.
+    pub path_body: Option<String>,
+    /// The path's edges by index, of the profile's body when `path_body` is left out.
+    pub path_edges: Option<Vec<usize>>,
+    /// Segments around the profile, 1..256 (16), and at least 3 for a closed profile. Closed
+    /// ends raise an odd number by one.
+    pub segments: Option<usize>,
+    /// Segments along the path, 1..256 (16), and at least 3 for a closed path. The cage has at
+    /// most 1875 faces.
+    pub along: Option<usize>,
+    /// The change of direction in degrees above which the profile or the path has a sharp
+    /// corner, 1..180 (30). A sharp corner of the path is a mitre.
+    pub corner_angle: Option<f64>,
+    /// Degrees the profile turns about the path from its start to its end, in proportion to the
+    /// length travelled, at most 1440 either way (0): right-handed about the direction of travel
+    /// when positive. A closed path takes whole turns. Each segment along the path twists the
+    /// profile by less than a half turn, so four turns take at least 9 segments along a straight
+    /// path; out of one plane the path turns the profile of itself too, which counts with the
+    /// twist one way or the other.
+    pub twist: Option<f64>,
+    /// The size of the profile at the end of the path relative to its start, across the path
+    /// and in proportion to the length travelled, 0.01..100 (1). A closed path takes 1.
+    pub scale: Option<f64>,
+    /// Close both ends of a closed profile on an open path (true).
+    pub caps: Option<bool>,
+    #[serde(default)]
+    pub regenerate: bool,
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PipeOverride {
@@ -862,6 +938,8 @@ fn half() -> f64 {
 pub struct ToolPreview {
     pub extrude: Option<Extrude>,
     pub revolve: Option<Revolve>,
+    pub loft: Option<Loft>,
+    pub sweep: Option<Sweep>,
     pub pipe: Option<Pipe>,
     pub surface: Option<Surface>,
     pub matching: Option<Match>,

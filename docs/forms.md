@@ -14,6 +14,8 @@ with other workbenches or of general downstream kernel robustness.
 In the **Surface** tab, choose **Forms** to create a primitive, **Form Pipe**
 for a sketch/edge path, **Form Extrude** for a closed sketch or edge profile,
 **Form Revolve** for a sketch or edge profile turned about an axis,
+**Form Loft** for closed sketch or edge sections joined in their order,
+**Form Sweep** for a sketch or edge profile carried along a path,
 or **Form Surface** for an existing CAD face. The
 primitive selector offers Box, Cylinder, Quadball, Sphere, Pipe, Plane, Torus
 and Tube.
@@ -1412,6 +1414,137 @@ the profile, with 48 and with 64 segments around the axis, and passed it with
 the axis makes the tip sharp, which finishes: for that cone, whose side leaves
 at 14 degrees, below 28; 13 and 10 finished with 64 segments around.
 
+Form Loft starts a Form from 2 to 32 sections, each one closed loop of sketch
+curves or CAD edges in a plane of its own, and joins them in their
+order. The first section is the Form's source and the others are saved beside
+it. **Around** sets the segments around every section: each section takes the
+same number between its corners, shared out by the lengths of its sides added
+up over all sections, so that a point of one section joins the same point of
+the next and a corner a corner. **Along** sets the segments along the loft,
+shared out by how far apart the middles of the sections lie, at least one
+between two sections. The points are set on every section as for Form Extrude,
+and the cage is solved so that the Form's surface passes through them: between
+two of its points a curved section, such as a circle, is followed only as
+closely as the segments around it allow. Between the sections the surface
+follows the natural cubic spline through those points, so two sections are
+joined in straight lines, as a frustum of two squares is. Every section has as
+many sharp corners, and each stays a sharp edge along the loft. Each section
+starts where it lies nearest to the one before, so the loft does not twist:
+seen from the middles of the two, at the corner, or for a section without
+corners such as a circle at the point, from which its corners or points lie
+least far from those of the one before, summed as squares. A section drawn the
+other way round, or the list of sections in the other order, still makes a
+Form that faces outward and closes. **Close ends** closes the first and
+the last section flat in their own planes, so that the Form finishes to a
+solid. In the panel each section has rows of its own that choose its source
+the way Form Pipe's do: a whole sketch, or a body with **All edges** or the
+edges clicked in the view while the section's **Pick section edges in view**
+is on. The choice between a sketch and CAD edges is offered while the design
+has both. A loft opened without sketches offers the bodies, and each section
+waits for its edges. **Add section** and **Remove last** change the number of
+sections. The command also takes a list of curves for a section. A reopened
+panel keeps each of the Form's sections, its CAD edges and chosen curves
+included, until its own rows are changed: changing one section leaves the
+others as they are saved, and a section added and removed again changes
+nothing. Like a pipe, the cage
+follows all its sections until it is sculpted, and regenerating replaces the
+sculpted cage.
+
+Form Loft refuses a section that Form Extrude refuses as a profile, sections
+with different numbers of sharp corners, two neighbouring sections whose
+middles lie at one place or a section between two whose middles do, and a
+section that lies within 5 degrees of the way from the section before it to
+the one after it. It refuses a section at which the loft turns back, so that
+it would run through the section's plane to the other side than the way from
+the section before it to the one after it leads, as at the second of three
+sections at heights 0, 10 and 5 mm: give the sections in the order in which
+the loft passes them. A loft that turns without turning back, as through the
+sections of a bent tube that each lie square to it, is not refused. It refuses
+two sections that meet where the loft joins them, such as two squares hinged
+on a common side or two circles that touch where one is tilted about their
+common tangent, and sections that lie so unevenly for the segments along the
+loft that the cage would run back along it: take more segments along the loft
+or space the sections more evenly. It refuses sections between two of which
+the loft would fold through itself: where the spline swings so far past narrow
+sections that two points of the cage's rings meet or pass one another between
+those rings, so that the Form narrows to nothing and comes out inside out, or
+its walls pass through each other. Circles of radius 10, 1, 1 and 10 mm that
+lie 10 mm apart do so between the two small ones, where the spline through 10,
+1, 1 and 10 comes to -0.35; with a third small circle half way between those
+two, or with radii 10, 6, 6 and 10, which narrow to 5.4 mm there, they are
+lofted. Add a section where the loft folds, or make the sections beside it
+less different. An arch through level sections, of which one faces up and the
+next down, would be flat between those two and is refused the same way: turn
+each section square to the loft.
+Form Loft does not look for sections that cross each other elsewhere.
+Closed ends are refused for an end section with a sharp corner that turns
+inward, as for Form Extrude. The cage's 1875 faces are Form Extrude's: with
+open ends 125 segments around the sections take 15 along the loft.
+
+Form Sweep starts a Form from one profile of sketch curves or CAD edges and
+carries it along a path of sketch curves or CAD edges. The profile is one
+chain of curves, open or closed; the path is one chain of curves without
+branches, open or closed, at most 128 curves like the profile. The profile
+stays where it is drawn, and the path carries it from its start: the end of an
+open path nearer the profile, or the point of a closed path nearest it. The
+profile need not touch the path: one beside a straight path makes the same
+cage as one on it. On its way the profile turns only as the path bends; about
+the path it turns no further, except that round a closed path that does not
+lie in one plane it turns as much as it needs to meet itself again, spread
+evenly along the way. So along a straight path the cage is a Form Extrude's of
+the same profile, and along the polygon of a circle's chords a Form Revolve's
+of it about the circle's centre: the same controls where the rings fall on the
+polygon's corners, and otherwise within 0.001 % of its volume in the cases
+checked. A corner of the path that turns by more than the **Corner angle** is
+a mitre: the ring there lies in the plane that halves the corner and stays a
+sharp edge, and the legs on either side stay straight. A profile drawn up the
+path from its start, or slanted across it, keeps where it is drawn at an open
+end, and its points run straight from there into the mitre. Where the point of
+a closed path nearest the profile is a corner, the profile is the section of
+the leg beside it that it lies across more squarely, and that leg runs into
+the mitre there as any other. A corner of the profile that turns by more than the
+corner angle stays a sharp edge along the path. **Around** sets the segments
+around the profile, as for Form Extrude, and **Along path** those along the
+path, set at equal lengths between the path's corners. **Twist** turns each
+ring right-handed about the direction of travel, in proportion to the length
+travelled, by the twist in degrees at the end, and **End scale** grows or
+shrinks each ring about the path in the same proportion, to the end scale at
+the end. A closed path makes a ring of the profile that closes on itself,
+which takes only whole turns of twist and an end scale of 1. **Close ends**
+fills both ends of a closed profile on an open path as Form Extrude does, so
+that the Form finishes to a solid; an open profile makes a sheet. Like a pipe,
+the cage follows its profile and its path, with the sketches and edges that
+give them, until it is sculpted, and regenerating replaces the sculpted cage.
+In the panel the **Path** is a sketch other than the profile's, all its curves;
+a path of CAD edges, or one drawn in the profile's sketch, is given by command
+(`path_body` and `path_edges`, or `path_sketch` with `path_curves`).
+
+Form Sweep refuses a profile as Form Extrude does, but for one that is open,
+and a path that branches, makes more than one run, does not join end to end or
+turns straight back on itself. It refuses a profile that lies along the path
+where the path starts, a profile and a path that share curves, and a profile
+that reaches further into a bend or corner of the path than the path is long
+there, since the Form would fold: the refusal says how far the profile reaches
+and how much room the path leaves, the length between its corners and ends or
+the radius of its bend. A twist other than whole turns, or an end scale other
+than 1, is refused on a closed path. A closed profile takes at least 3
+segments around it, a closed path at least 3 along it, and each leg between
+two corners of the path at least one; the point a closed path starts at cuts
+it too, unless that point is a corner. Twist is at most 1440 degrees
+either way, as for a Sweep, and the end scale 0.01 to 100. The cage's 1875
+faces are Form Extrude's. From one ring to the next the profile turns about
+the path by less than a half turn: at a half turn the Form would pinch onto the
+path between two rings, and beyond it the rings would lie where a smaller
+twist puts them. A larger twist takes more segments along the path, four turns
+at least 9. On a path that does not lie in one plane the rings turn about it of
+themselves as they follow it, and round a closed one by as much more as makes
+the last ring meet the first: that turn counts with the twist, so a twist one
+way can take more segments than the same twist the other way. An open profile
+is refused too when two neighbouring points of the swept profile lie along the
+path where the path starts, since the strip of the Form between them would have
+no width: draw the profile across the path there, or use another number of
+segments around it.
+
 Preferences on the Design page control greedy selection, mesh feedback while
 dragging, the interactive fit tolerance, adjacent-face matching and the
 editable Surface face grid. Saved features retain their own source data.
@@ -1450,7 +1583,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.freeze` | Freeze or unfreeze points so that edits leave them where they are |
 | `form.prototype.merge_edge` | Merge two open rims into one, on one Form or with another Form |
 | `form.edit_face.move` | Move points of an open Edit Face by expressions that the feature keeps |
-| `form.surface`, `form.pipe`, `form.extrude`, `form.revolve` | Start source-driven Forms |
+| `form.surface`, `form.pipe`, `form.extrude`, `form.revolve`, `form.loft`, `form.sweep` | Start source-driven Forms |
 | `form.prototype.commit`, `form.prototype.close` | Finish or discard editing |
 | `form.prototype.finish_options` | Stage the CAD tolerance and output operation |
 | `form.edit` | Reopen a saved Form feature |

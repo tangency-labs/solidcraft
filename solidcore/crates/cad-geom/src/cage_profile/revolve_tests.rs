@@ -43,7 +43,7 @@ fn sides(corners: &[Vec3]) -> Vec<Vec<Vec3>> {
 
 /// The cells beside a pointed tip that Forms take: a lean of 0.005, cells of 0.0025 in a grid
 /// deeper than 4 cells, and rings whose spacing doubles.
-const TIPS: TipCells = TipCells {
+pub(super) const TIPS: TipCells = TipCells {
     lean: 0.005,
     coarse_depth: 4,
     fine_cell: 0.0025,
@@ -79,7 +79,7 @@ fn poles(cage: &ProfileCage) -> usize {
 }
 
 /// The point on the surface of every vertex of `cage`.
-fn limit_points(cage: &ProfileCage) -> Vec<Vec3> {
+pub(super) fn limit_points(cage: &ProfileCage) -> Vec<Vec3> {
     let count = cage.points.len();
     let stencils = limit::stencils(count, &cage.faces, &cage.creases, &cage.corners);
     limit::limits(&cage.points, &stencils.unwrap())

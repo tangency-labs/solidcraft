@@ -636,6 +636,25 @@ Extrude, which makes an exact solid from a profile; a Form Extrude makes a cage 
 - **Elsewhere:** extrude in a freeform or subdivision workspace.
 - **For translators:** not Extrude, and not the drag that extrudes faces or edges of a Form's cage.
 
+### Form Loft
+
+A command that starts a Form from two or more closed, flat sections by joining them in their
+order.
+
+The Form's surface passes through points set on every section, as a Form Extrude's passes through
+points set on its profile, so more segments around follow a curved section more closely. Every
+section has as many sharp corners, and the corners of one pair with those of the next. The
+Form's cage follows its sections until it is sculpted, as a Form Pipe follows its path. Compare
+Loft, which makes an exact solid through profiles; a Form Loft makes a cage to sculpt.
+
+- **In SolidCraft:** `form.loft` with `sections` (2 to 32, each `{sketch, curves?}` or `{body,
+  edges?}`), `segments`, `layers`, `corner_angle` and `caps`; a Form's saved `pipe` record keeps
+  the first section as its source and carries `generator: {loft: {sections, settings}}` with the
+  others.
+- **Don't use:** Form blend, Form skin, cage loft (for this command).
+- **Elsewhere:** loft in a freeform or subdivision workspace.
+- **For translators:** not Loft and not Surface Loft.
+
 ### Form Revolve
 
 A command that starts a Form from one profile by turning the profile about an axis in its plane.
@@ -653,6 +672,23 @@ makes a cage to sculpt.
 - **Don't use:** Form lathe, Form spin, cage revolve (for this command).
 - **Elsewhere:** revolve in a freeform or subdivision workspace.
 - **For translators:** not Revolve and not Surface Revolve.
+
+### Form Sweep
+
+A command that starts a Form from one profile by carrying the profile along a path.
+
+The profile stays where it is drawn and the path carries it from its start, turning it as the path
+bends; sharp corners of the path are mitred. The Form's cage follows the profile and the path until
+it is sculpted, as a Form Pipe follows its path. Compare Sweep, which makes an exact solid from a
+profile; a Form Sweep makes a cage to sculpt.
+
+- **In SolidCraft:** `form.sweep` with the profile (`sketch` and `curves`, or `body` and `edges`),
+  the path (`path_sketch` and `path_curves`, or `path_body` and `path_edges`), `segments`,
+  `along`, `corner_angle`, `twist`, `scale` and `caps`; a Form's saved `pipe` record carries
+  `generator: {sweep: {path, settings}}` beside its source.
+- **Don't use:** Form Pipe (which runs a round section along a path), cage sweep (for this command).
+- **Elsewhere:** sweep in a freeform or subdivision workspace.
+- **For translators:** not Sweep and not Form Pipe.
 
 ### frozen point
 

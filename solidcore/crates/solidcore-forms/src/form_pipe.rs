@@ -8,8 +8,9 @@ pub mod junction;
 pub mod sweep;
 pub use sweep::JOIN_TOLERANCE;
 
-/// Maximum number of source samples in a pipe network.
-pub const MAX_PATH_SAMPLES: usize = 32_768;
+/// Maximum number of source samples in a pipe network: as many as the frames of a closed path
+/// are measured over.
+pub const MAX_PATH_SAMPLES: usize = cad_geom::frame::MAX_CLOSED_POINTS;
 /// Maximum number of named source paths in a pipe network.
 pub const MAX_PATHS: usize = 128;
 

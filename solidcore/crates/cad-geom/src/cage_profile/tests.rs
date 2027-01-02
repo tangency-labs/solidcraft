@@ -11,7 +11,7 @@ fn near(a: Vec3, b: Vec3) -> bool {
 }
 
 /// The sides of the polygon through `corners`, one path each.
-fn sides(corners: &[Vec3]) -> Vec<Vec<Vec3>> {
+pub(super) fn sides(corners: &[Vec3]) -> Vec<Vec<Vec3>> {
     Ring::new(corners.to_vec())
         .edges()
         .map(|(a, b)| vec![*a, *b])
@@ -29,7 +29,7 @@ fn polylines(paths: &[Vec<Vec3>], forward: bool) -> Vec<Path<'_>> {
     paths.iter().map(|path| polyline(path)).collect()
 }
 
-fn forward(paths: &[Vec<Vec3>]) -> Vec<Path<'_>> {
+pub(super) fn forward(paths: &[Vec<Vec3>]) -> Vec<Path<'_>> {
     polylines(paths, true)
 }
 
@@ -1079,6 +1079,34 @@ fn a_profile_with_too_many_sides_close_together_is_refused_and_not_searched() {
     assert_eq!(around(&comb), Err(Refused::Corners(8003)));
     let turned: Vec<Vec3> = comb.iter().map(|corner| p(corner.y, corner.x)).collect();
     assert_eq!(around(&turned), Err(Refused::Corners(8003)));
+}
+
+#[test]
+fn the_sides_passed_beside_one_another_are_counted_on_from_one_chain_to_the_next() {
+    // About +Z the sides are swept along Y. A comb of 100 sides between y = 0 and y = 1, each
+    // 0.001 mm further along x than the last, returns through (1, 40) and (-1, 40). Its 100
+    // sides and the two that leave and reach it all start at y = 0 and lie beside one another
+    // along Y: 102 * 101 / 2 = 5151 pairs. The side at y = 40 lies beside those two: 5153.
+    // No box meets another but its neighbours', so no distance is measured.
+    let mut comb: Vec<Vec3> = (0..=100)
+        .map(|step| p(f64::from(step) * 1e-3, f64::from(step % 2)))
+        .collect();
+    comb.extend([p(1.0, 40.0), p(-1.0, 40.0)]);
+    let searched = |passed: usize| {
+        let mut search = Search {
+            passed,
+            measured: 0,
+        };
+        let meets = meets_itself(&comb, true, Vec3::Z, 0.0, &mut search);
+        (meets, search.passed, search.measured)
+    };
+    assert_eq!(searched(0), (Ok(false), 5153, 0));
+    // One chain of the most source points has 32768 * 32767 / 2 pairs of sides, and as many
+    // are passed: chains that share a search, as the sections of a loft do, are refused past
+    // that.
+    assert_eq!(PASSING_BUDGET, 536_854_528);
+    assert_eq!(searched(536_854_528 - 5153), (Ok(false), 536_854_528, 0));
+    assert_eq!(searched(536_854_528 - 5152).0, Err(Refused::Tangled));
 }
 
 #[test]

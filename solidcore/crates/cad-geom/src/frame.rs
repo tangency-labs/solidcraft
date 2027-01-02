@@ -1,8 +1,8 @@
 //! Proper orthonormal frames from a first axis and a second direction, the check that three
-//! axes form one, and the parallel transport of a perpendicular from one tangent to the next, on
-//! plain `[x, y, z]` numbers. The arithmetic is solidcore's (`geom::affine_fit`,
-//! `geom::form_pipe::sweep`) operation for operation, and those modules call these, so the two
-//! give the same bits.
+//! axes form one, the parallel transport of a perpendicular from one tangent to the next, and
+//! the rotation-minimising frames along a polyline, on plain `[x, y, z]` numbers. The arithmetic
+//! is solidcore's (`geom::affine_fit`, `geom::form_pipe::sweep`) operation for operation, and
+//! those modules call these, so the two give the same bits.
 
 use crate::vector::{add, cross, dot, length, length_and_unit, length_squared, scaled, sub};
 
@@ -110,6 +110,118 @@ pub fn transport(u: [f64; 3], a: [f64; 3], b: [f64; 3]) -> Result<[f64; 3], Tran
         [turned[0] / k, turned[1] / k, turned[2] / k],
     );
     unit(sub(rotated, scaled(b, dot(rotated, b)))).ok_or(TransportRefused::LostPerpendicular)
+}
+
+/// The most points of a closed polyline that [`minimal_frames`] measures.
+pub const MAX_CLOSED_POINTS: usize = 32_768;
+
+/// Why [`minimal_frames`] gives no frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FramesRefused {
+    /// The polyline has no segment.
+    Empty,
+    /// Two neighbouring points are one.
+    Repeated,
+    /// The polyline turns straight back at a point.
+    Reverses,
+    /// The first tangent has no perpendicular.
+    NoPerpendicular,
+    /// A perpendicular could not be carried from one point to the next.
+    Transport(TransportRefused),
+    /// A closed polyline has fewer than two points or more than [`MAX_CLOSED_POINTS`].
+    Samples,
+    /// The length of a closed polyline is not finite.
+    Length,
+}
+
+/// The rotation-minimising frame `[up, side, tangent]` at every point of the polyline `points`,
+/// with `side = tangent × up`. A `closed` polyline has a segment from its last point back to
+/// its first, which is not repeated.
+///
+/// The tangent at a point is the bisector of the directions of the two segments that meet
+/// there, and at an end of an open polyline the direction of its one segment. The first `up` is
+/// the first tangent crossed with X, or with Y where the tangent is near X, and each next one
+/// is the one before carried by [`transport`]. Round a closed polyline the carried `up` comes
+/// back turned about the first tangent: that angle is taken out again in proportion to the
+/// length walked, so that the frames close.
+///
+/// # Errors
+///
+/// A [`FramesRefused`]: what the polyline lacks.
+pub fn minimal_frames(
+    points: &[[f64; 3]],
+    closed: bool,
+) -> Result<Vec<[[f64; 3]; 3]>, FramesRefused> {
+    let count = if closed {
+        points.len()
+    } else {
+        points.len().saturating_sub(1)
+    };
+    let segments = points.iter().zip(points.iter().cycle().skip(1));
+    let directions = segments
+        .take(count)
+        .map(|(a, b)| unit(sub(*b, *a)).ok_or(FramesRefused::Repeated))
+        .collect::<Result<Vec<_>, _>>()?;
+    let first = *directions.first().ok_or(FramesRefused::Empty)?;
+    let last = *directions.last().ok_or(FramesRefused::Empty)?;
+    let bisect = |a, b| unit(add(a, b)).ok_or(FramesRefused::Reverses);
+    let mut tangents = Vec::with_capacity(points.len());
+    tangents.push(if closed { bisect(last, first)? } else { first });
+    for (&a, &b) in directions.iter().zip(directions.iter().skip(1)) {
+        tangents.push(bisect(a, b)?);
+    }
+    if !closed {
+        tangents.push(last);
+    }
+    let start = *tangents.first().ok_or(FramesRefused::Empty)?;
+    let axis = if start[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let mut up = unit(unit(cross(start, axis)).unwrap_or([0.0, 0.0, 1.0]))
+        .ok_or(FramesRefused::NoPerpendicular)?;
+    let mut out = Vec::with_capacity(points.len());
+    let mut previous = start;
+    for (index, tangent) in tangents.into_iter().enumerate() {
+        if index > 0 {
+            up = transport(up, previous, tangent).map_err(FramesRefused::Transport)?;
+        }
+        out.push([up, cross(tangent, up), tangent]);
+        previous = tangent;
+    }
+    if closed {
+        let arrived = transport(up, previous, start).map_err(FramesRefused::Transport)?;
+        let first_up = out.first().ok_or(FramesRefused::Empty)?[0];
+        let correction =
+            crate::det::atan2(dot(start, cross(arrived, first_up)), dot(arrived, first_up));
+        let (first, last) = points
+            .first()
+            .zip(points.last())
+            .ok_or(FramesRefused::Empty)?;
+        if !(2..=MAX_CLOSED_POINTS).contains(&points.len()) {
+            return Err(FramesRefused::Samples);
+        }
+        let steps = points.iter().zip(points.iter().skip(1));
+        let open = steps.clone().map(|(a, b)| length(sub(*b, *a))).sum::<f64>();
+        if !open.is_finite() {
+            return Err(FramesRefused::Length);
+        }
+        let total = open + length(sub(*first, *last));
+        let mut walked = 0.0;
+        let distances = std::iter::once(0.0).chain(steps.map(|(a, b)| length(sub(*a, *b))));
+        for (frame, distance) in out.iter_mut().zip(distances) {
+            walked += distance;
+            let angle = correction * walked / total;
+            let [u, v, tangent] = *frame;
+            let up = add(
+                scaled(u, crate::det::cos(angle)),
+                scaled(v, crate::det::sin(angle)),
+            );
+            *frame = [up, cross(tangent, up), tangent];
+        }
+    }
+    Ok(out)
 }
 
 /// Why [`z_frame`] has no frame.

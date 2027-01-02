@@ -1134,7 +1134,9 @@ impl crate::Feature {
             }
             K::Form { definition, .. } => {
                 if let Some(pipe) = &mut definition.pipe {
-                    pipe.source.remap_names(ids, bodies);
+                    for source in pipe.sources_mut() {
+                        source.remap_names(ids, bodies);
+                    }
                     if let Some(crate::AxisRef::Model { geo }) = pipe.axis_mut() {
                         remap_geo(geo, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
                     }
@@ -1445,12 +1447,14 @@ impl crate::FeatureKind {
                 };
             }
         });
-        // The CAD edges a Form pipe, extrusion or revolve is made of are kept by their names
-        // beside their picks, as a copy into a new component remaps them.
+        // The CAD edges a Form pipe, extrusion, revolve or loft is made of are kept by their
+        // names beside their picks, as a copy into a new component remaps them.
         if let Self::Form { definition, .. } = self
             && let Some(pipe) = &mut definition.pipe
         {
-            pipe.source.remap_names(ids, bodies);
+            for source in pipe.sources_mut() {
+                source.remap_names(ids, bodies);
+            }
         }
         // A T-spline's edges and faces are kept by name on the bodies it stands on, which paste has
         // already pointed at their copies: named as the copies' are. On a body the paste left

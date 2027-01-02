@@ -27,8 +27,8 @@
 //! short and how fast is the caller's choice ([`TipCells`]), which goes with the tolerance it
 //! finishes the cage to.
 use super::{
-    Chain, JOIN_TOLERANCE, MAX_SEGMENTS, Path, ProfileCage, REACH, Refused, Section, enclosed,
-    joined, length, limit, meets_itself, stack,
+    Chain, JOIN_TOLERANCE, MAX_SEGMENTS, Path, ProfileCage, REACH, Refused, Search, Section,
+    enclosed, joined, length, limit, meets_itself, stack,
 };
 use crate::det;
 use crate::path::rotate_about;
@@ -780,7 +780,8 @@ pub fn revolved(paths: &[Path], toward: Option<Vec3>, turn: &Turn) -> Result<Pro
     let outline = drawn.as_deref().unwrap_or(&profile.chain);
     let normal = profile.side.cross(axis.direction);
     let tolerance = paths.iter().map(|path| path.tolerance).fold(0.0, f64::max);
-    if meets_itself(outline, drawn.is_some(), normal, tolerance)? {
+    let mut search = Search::default();
+    if meets_itself(outline, drawn.is_some(), normal, tolerance, &mut search)? {
         return Err(Refused::MeetsItself);
     }
     oriented(&mut profile, axis)?;
@@ -895,6 +896,7 @@ pub fn revolved(paths: &[Path], toward: Option<Vec3>, turn: &Turn) -> Result<Pro
             .map(|ring| carried(&controls, ring))
             .collect(),
         sharp: &sharp,
+        creased: &[],
         columns: if closed {
             stack::Columns::Closed
         } else {

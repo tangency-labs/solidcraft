@@ -3745,19 +3745,19 @@ mod tests {
         assert!((alone.min.z - 30.0).abs() < 1e-6 && (alone.max.z - 50.0).abs() < 1e-6 && (alone.min.x - first.min.x).abs() < 1e-6, "{alone:?}");
     }
 
-    /// A Form pipe, extrusion or revolve of a sketch is rebuilt from that sketch where it reads it
-    /// and then placed. Pasted with its sketch 100 mm along Y, it is moved once, not twice. Pasted
-    /// with its sketch, or alone, into a component standing away and turned 37 degrees about a
-    /// slanted axis, it stays where the original is in the world: with its sketch it is rebuilt in
-    /// the turned copy, alone it reads the first sketch in that component's frame. A pipe rebuilt
-    /// in the turned frame comes out turned slightly about its own path (its bounds then differ
-    /// by some hundredths of a millimetre), so a move of one is refused and left out here; extrusions
-    /// and revolves are exact. A Form with no
-    /// placement of its own pasted with its sketch still has none, to the bit; one placed a quarter
-    /// turn about Y and 5 mm along X goes along with it. Moved into that component, an extrusion or
-    /// revolve stays where it is too.
+    /// A Form pipe, extrusion, revolve, loft or sweep of sketches is rebuilt from them where it
+    /// reads them and then placed. Pasted with its sketches 100 mm along Y, it is moved once, not
+    /// twice. Pasted with its sketches, or alone, into a component standing away and turned 37
+    /// degrees about a slanted axis, it stays where the original is in the world: with its
+    /// sketches it is rebuilt in the turned copies, alone it reads the first sketches in that
+    /// component's frame. A pipe rebuilt in the turned frame comes out turned slightly about its
+    /// own path (its bounds then differ by some hundredths of a millimetre), so a move of one is
+    /// refused and left out here; extrusions, revolves, lofts and sweeps are exact. A Form with no
+    /// placement of its own pasted with its sketches still has none, to the bit; one placed a
+    /// quarter turn about Y and 5 mm along X goes along with it. Moved into that component with
+    /// its sketches, an extrusion, revolve, loft or sweep stays where it is too.
     #[test]
-    fn pasted_form_pipes_extrusions_and_revolves_are_moved_once() {
+    fn pasted_following_forms_are_moved_once() {
         use solidcraft_doc::FeatureKind;
         use solidcraft_kernel::api::Vec3;
         let line = [("sketch.line", json!({"points": [[10, 0], [20, 20]]}))];
@@ -3771,7 +3771,17 @@ mod tests {
             ("form.pipe", &line[..], json!({"diameter": 4})),
             ("form.extrude", &rectangle[..], json!({"distance": 20})),
             ("form.revolve", &beside_axis[..], json!({"axis": "axis"})),
+            ("form.loft", &rectangle[..], json!({"segments": 8, "layers": 2})),
+            ("form.sweep", &rectangle[..], json!({"segments": 4, "along": 4})),
         ] {
+            // A loft goes from the rectangle to a smaller one 30 mm along the normal of XZ, in
+            // "Upper"; a sweep carries it along a bent path in "Path" on XY. Either sketch is
+            // copied with the first wherever that is.
+            let sketches: &[&str] = match command {
+                "form.loft" => &["Section", "Upper"],
+                "form.sweep" => &["Section", "Path"],
+                _ => &["Section"],
+            };
             for placement in &placements {
                 let what = format!("{command} placed at {:?}", placement.origin);
                 let mut s = Session::default();
@@ -3781,7 +3791,18 @@ mod tests {
                 }
                 run(&mut s, "sketch.finish", json!({}));
                 let mut request = request.clone();
-                request["sketch"] = json!(s.doc.find_feature("Section").unwrap().id);
+                let section = s.doc.find_feature("Section").unwrap().id;
+                if command == "form.loft" {
+                    run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 30, "name": "Upper"}));
+                    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [12, 2], "p1": [18, 18]}));
+                    run(&mut s, "sketch.finish", json!({}));
+                    request["sections"] = json!([{"sketch": section}, {"sketch": s.doc.find_feature("Upper").unwrap().id}]);
+                } else {
+                    request["sketch"] = json!(section);
+                }
+                if command == "form.sweep" {
+                    request["path_sketch"] = json!(sweep_path(&mut s));
+                }
                 run(&mut s, command, request);
                 let form = run(&mut s, "form.prototype.commit", json!({"name": "Form", "tolerance": 0.01}))["feature"].as_u64().unwrap();
                 if let Some(FeatureKind::Form { definition, .. }) = s.doc_mut().feature_mut(form).map(|f| &mut f.kind) {
@@ -3797,9 +3818,10 @@ mod tests {
                     json!({"occurrence": at, "translate": [100, 20, 30], "axis": [1, 1, 1], "angle": "37 deg", "capture": true}),
                 );
                 let mut pasted = Vec::new();
+                let with_sketches: Vec<&str> = sketches.iter().copied().chain(["Form"]).collect();
                 for (features, into) in [
-                    (json!(["Section", "Form"]), json!({"translate": [0, 100, 0]})),
-                    (json!(["Section", "Form"]), json!({"component": turned, "component_path": [at]})),
+                    (json!(with_sketches), json!({"translate": [0, 100, 0]})),
+                    (json!(with_sketches), json!({"component": turned, "component_path": [at]})),
                     (json!(["Form"]), json!({"component": turned, "component_path": [at]})),
                 ] {
                     run(&mut s, "timeline.copy", json!({"features": features}));
@@ -3824,7 +3846,7 @@ mod tests {
                     assert!(definition.placement.is_identity(), "{what}: {:?}", definition.placement);
                 }
                 if command != "form.pipe" {
-                    run(&mut s, "component.move_features", json!({"features": ["Section", "Form"], "component": turned}));
+                    run(&mut s, "component.move_features", json!({"features": with_sketches, "component": turned}));
                     let state = s.world_state().unwrap();
                     let there = state.bodies.iter().find(|b| b.feature == form).unwrap().body.exact_bounds().unwrap();
                     assert!(there.min.dist(first.min) < 1e-6 && there.max.dist(first.max) < 1e-6, "{what} moved: {first:?} {there:?}");
@@ -3923,6 +3945,191 @@ mod tests {
             };
             assert_eq!(pipe(&mut s, pasted), pipe(&mut s, form), "{what}");
         }
+    }
+
+    /// A Form Loft pasted without one of its sections reads both as its original does and is
+    /// moved once, by the paste's shift. The 20 mm square about the origin of XY ("Base") lofted
+    /// to the 40 mm square 30 mm up ("Top") spans x, y in -20..20 and z in 0..30. Pasted with
+    /// "Base" alone, the copy read the pasted "Base" and the first "Top": its foot moved, its top
+    /// stayed, and the placement moved nothing, so it spanned -20..20 across the shift too.
+    #[test]
+    fn a_pasted_form_loft_that_reads_a_section_the_paste_leaves_behind_moves_once() {
+        use solidcraft_kernel::api::Vec3;
+        let cases: [(&[&str], [f64; 3]); 3] =
+            [(&["Base", "Form"], [0.0, 7.0, 0.0]), (&["Top", "Form"], [-5.0, 0.0, 0.0]), (&["Form"], [0.0, 0.0, 5.0])];
+        for (copied, shift) in cases {
+            let what = format!("{copied:?} pasted by {shift:?}");
+            let mut s = Session::default();
+            for (name, offset, half) in [("Base", 0, 10), ("Top", 30, 20)] {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "offset": offset, "name": name}));
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-half, -half], "p1": [half, half]}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            let section = |s: &Session, name: &str| json!({"sketch": s.doc.find_feature(name).unwrap().id});
+            let sections = json!([section(&s, "Base"), section(&s, "Top")]);
+            run(&mut s, "form.loft", json!({"sections": sections, "segments": 8, "layers": 2}));
+            let form = run(&mut s, "form.prototype.commit", json!({"name": "Form", "tolerance": 0.01}))["feature"].as_u64().unwrap();
+            run(&mut s, "timeline.copy", json!({"features": copied}));
+            let r = run(&mut s, "timeline.paste", json!({"translate": shift}));
+            assert_eq!(r["errors"].as_array().map(Vec::len), Some(0), "{what}: {r}");
+            let pasted = r["pasted"].as_array().unwrap().last().unwrap()["id"].as_u64().unwrap();
+            let state = s.world_state().unwrap();
+            let bounds = |feature: u64| state.bodies.iter().find(|b| b.feature == feature).unwrap().body.exact_bounds().unwrap();
+            let (first, there) = (bounds(form), bounds(pasted));
+            assert!(first.min.dist(Vec3::new(-20.0, -20.0, 0.0)) < 0.1 && first.max.dist(Vec3::new(20.0, 20.0, 30.0)) < 0.1, "{what}: {first:?}");
+            let moved = Vec3::new(shift[0], shift[1], shift[2]);
+            assert!(there.min.dist(first.min + moved) < 1e-6 && there.max.dist(first.max + moved) < 1e-6, "{what}: {first:?} {there:?}");
+            let pipe = |s: &mut Session, feature: u64| {
+                let inspected = run(s, "timeline.inspect", json!({"feature": feature}));
+                inspected["definition"]["definition"]["pipe"].clone()
+            };
+            assert_eq!(pipe(&mut s, pasted), pipe(&mut s, form), "{what}");
+        }
+    }
+
+    /// A Form Loft from a square 30 mm above a 20 mm cube down to the cube's top rim, pasted 50
+    /// mm along X with the cube and the square, names its second section, the rim, on the pasted
+    /// cube, picked where it was moved to, and stands 50 mm beside the first: x 50..70, y 0..20,
+    /// z 20..50. Only the first section's edges were named on the copy, and the paste failed.
+    #[test]
+    fn a_pasted_form_loft_names_its_edge_section_on_the_pasted_body() {
+        use solidcraft_kernel::api::Vec3;
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "name": "Cube", "body_name": "Support"}));
+        let mesh = s.model.state().body("Support").unwrap().mesh();
+        let rim: Vec<usize> = (0..mesh.edges.len()).filter(|&i| mesh.edges[i].iter().all(|p| (p.z - 20.0).abs() < 1e-8)).collect();
+        assert_eq!(rim.len(), 4);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 50, "name": "Lid"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let lid = s.doc.find_feature("Lid").unwrap().id;
+        run(&mut s, "form.loft", json!({"sections": [{"sketch": lid}, {"body": "Support", "edges": rim}], "segments": 8, "layers": 2}));
+        let form = run(&mut s, "form.prototype.commit", json!({"name": "Form", "tolerance": 0.01}))["feature"].as_u64().unwrap();
+        run(&mut s, "timeline.copy", json!({"features": ["Cube", "Lid", "Form"]}));
+        let r = run(&mut s, "timeline.paste", json!({"translate": [50, 0, 0]}));
+        assert_eq!(r["errors"].as_array().map(Vec::len), Some(0), "{r}");
+        let id = |k: usize| r["pasted"][k]["id"].as_u64().unwrap();
+        let def = run(&mut s, "timeline.inspect", json!({"feature": id(2)}));
+        let section = &def["definition"]["definition"]["pipe"]["generator"]["loft"]["sections"][0];
+        let cube = format!("F{}:", id(0));
+        for edge in section["edges"].as_array().unwrap() {
+            let (name, pick) = (edge["name"].as_str().unwrap(), &edge["pick"]);
+            assert!(name.split('|').all(|face| face.starts_with(&cube)), "{name} is not on the pasted cube: {section}");
+            assert!((pick[0].as_f64().unwrap() - 50.0) > -1e-9 && pick[0].as_f64().unwrap() < 70.0 + 1e-9, "{section}");
+        }
+        let state = s.world_state().unwrap();
+        let bounds = |feature: u64| state.bodies.iter().find(|b| b.feature == feature).unwrap().body.exact_bounds().unwrap();
+        let (first, there) = (bounds(form), bounds(id(2)));
+        assert!(first.min.dist(Vec3::new(0.0, 0.0, 20.0)) < 0.1 && first.max.dist(Vec3::new(20.0, 20.0, 50.0)) < 0.1, "{first:?}");
+        let moved = Vec3::new(50.0, 0.0, 0.0);
+        assert!(there.min.dist(first.min + moved) < 1e-6 && there.max.dist(first.max + moved) < 1e-6, "{first:?} {there:?}");
+    }
+
+    /// Draws the path "Path" on XY: 30 mm up Y from (15, 0), then 30 mm along X. Its sketch.
+    fn sweep_path(s: &mut Session) -> u64 {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        run(s, "sketch.line", json!({"points": [[15, 0], [15, 30], [45, 30]]}));
+        run(s, "sketch.finish", json!({}));
+        s.doc.find_feature("Path").unwrap().id
+    }
+
+    /// The 10 by 20 mm rectangle at x 10..20, z -20..0 of the XZ plane ("Section") swept along
+    /// "Path" ([`sweep_path`]) and committed as "Form", copied as `copied` and pasted by `shift`.
+    /// The sweep runs up Y, mitres at (15, 30), where its outer side x = 10 reaches y = 35 and its
+    /// inner side x = 20 y = 25, and runs on to x = 45: it spans x 10..45, y 0..35, z -20..0.
+    /// Pasted without some of what it reads, it reads that as its original does, keeps its
+    /// original's record and is moved once, by the shift.
+    fn pasted_sweep_moves_once(copied: &[&str], shift: [f64; 3]) {
+        use solidcraft_kernel::api::Vec3;
+        let what = format!("{copied:?} pasted by {shift:?}");
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Section"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [20, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let section = s.doc.find_feature("Section").unwrap().id;
+        let path = sweep_path(&mut s);
+        run(&mut s, "form.sweep", json!({"sketch": section, "path_sketch": path, "segments": 4, "along": 4}));
+        let form = run(&mut s, "form.prototype.commit", json!({"name": "Form", "tolerance": 0.01}))["feature"].as_u64().unwrap();
+        run(&mut s, "timeline.copy", json!({"features": copied}));
+        let r = run(&mut s, "timeline.paste", json!({"translate": shift}));
+        assert_eq!(r["errors"].as_array().map(Vec::len), Some(0), "{what}: {r}");
+        let pasted = r["pasted"].as_array().unwrap().last().unwrap()["id"].as_u64().unwrap();
+        let state = s.world_state().unwrap();
+        let bounds = |feature: u64| state.bodies.iter().find(|b| b.feature == feature).unwrap().body.exact_bounds().unwrap();
+        let (first, there) = (bounds(form), bounds(pasted));
+        assert!(first.min.dist(Vec3::new(10.0, 0.0, -20.0)) < 0.1 && first.max.dist(Vec3::new(45.0, 35.0, 0.0)) < 0.1, "{what}: {first:?}");
+        let moved = Vec3::new(shift[0], shift[1], shift[2]);
+        assert!(there.min.dist(first.min + moved) < 1e-6 && there.max.dist(first.max + moved) < 1e-6, "{what}: {first:?} {there:?}");
+        let pipe = |s: &mut Session, feature: u64| {
+            let inspected = run(s, "timeline.inspect", json!({"feature": feature}));
+            inspected["definition"]["definition"]["pipe"].clone()
+        };
+        assert_eq!(pipe(&mut s, pasted), pipe(&mut s, form), "{what}");
+    }
+
+    /// A Form Sweep pasted with its profile but not its path reads the first path and is moved
+    /// once. Rebuilt from the pasted profile and the first path, the profile 7 mm up Y came out
+    /// at x 10..52, y 7..35 instead of x 10..45, y 7..42: the path carried the moved profile from
+    /// the same start round the same corner.
+    #[test]
+    fn a_pasted_form_sweep_that_reads_a_path_the_paste_leaves_behind_moves_once() {
+        pasted_sweep_moves_once(&["Section", "Form"], [0.0, 7.0, 0.0]);
+        pasted_sweep_moves_once(&["Section", "Form"], [-5.0, 0.0, 0.0]);
+    }
+
+    /// A Form Sweep pasted with its path but not its profile reads the first profile and is moved
+    /// once. Rebuilt from the first profile and the path pasted 5 mm back along X, it would come
+    /// out at x 10..40, y 0..30 instead of x 5..40, y 0..35: the profile left where it is drawn
+    /// lies all on the inner side of the moved path's corner.
+    #[test]
+    fn a_pasted_form_sweep_that_reads_a_profile_the_paste_leaves_behind_moves_once() {
+        pasted_sweep_moves_once(&["Path", "Form"], [-5.0, 0.0, 0.0]);
+        pasted_sweep_moves_once(&["Path", "Form"], [0.0, 0.0, 5.0]);
+    }
+
+    /// A Form Sweep of the square 4 mm wide about (0, 0, 20) of the YZ plane ("End") along two
+    /// top edges of a 20 mm cube, from (0, 0, 20) along X and round the corner up Y, pasted 50 mm
+    /// along X with the cube and the square, names its path on the pasted cube, picked where it
+    /// was moved to, and stands 50 mm beside the first. The first runs x 0..22 (the outer side
+    /// y = -2 mitres at x = 22), y -2..20, z 18..22. Only the profile's names were moved onto the
+    /// copy: the path kept the first cube's edge names, picked 50 mm from them, and the paste
+    /// failed.
+    #[test]
+    fn a_pasted_form_sweep_names_its_edge_path_on_the_pasted_body() {
+        use solidcraft_kernel::api::Vec3;
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "name": "Cube", "body_name": "Support"}));
+        let mesh = s.model.state().body("Support").unwrap().mesh();
+        let along = |on: &dyn Fn(&Vec3) -> bool| (0..mesh.edges.len()).find(|&i| mesh.edges[i].iter().all(on)).unwrap();
+        let front = along(&|p| p.y.abs() < 1e-8 && (p.z - 20.0).abs() < 1e-8);
+        let side = along(&|p| (p.x - 20.0).abs() < 1e-8 && (p.z - 20.0).abs() < 1e-8);
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "End"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-2, 18], "p1": [2, 22]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let end = s.doc.find_feature("End").unwrap().id;
+        let request = json!({"sketch": end, "path_body": "Support", "path_edges": [front, side], "segments": 4, "along": 4});
+        run(&mut s, "form.sweep", request);
+        let form = run(&mut s, "form.prototype.commit", json!({"name": "Form", "tolerance": 0.01}))["feature"].as_u64().unwrap();
+        run(&mut s, "timeline.copy", json!({"features": ["Cube", "End", "Form"]}));
+        let r = run(&mut s, "timeline.paste", json!({"translate": [50, 0, 0]}));
+        assert_eq!(r["errors"].as_array().map(Vec::len), Some(0), "{r}");
+        let id = |k: usize| r["pasted"][k]["id"].as_u64().unwrap();
+        let def = run(&mut s, "timeline.inspect", json!({"feature": id(2)}));
+        let path = &def["definition"]["definition"]["pipe"]["generator"]["sweep"]["path"];
+        let cube = format!("F{}:", id(0));
+        let edges = path["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 2, "{path}");
+        for edge in edges {
+            let (name, pick) = (edge["name"].as_str().unwrap(), &edge["pick"]);
+            assert!(name.split('|').all(|face| face.starts_with(&cube)), "{name} is not on the pasted cube: {path}");
+            assert!((pick[0].as_f64().unwrap() - 50.0) > -1e-9 && pick[0].as_f64().unwrap() < 70.0 + 1e-9, "{path}");
+        }
+        let state = s.world_state().unwrap();
+        let bounds = |feature: u64| state.bodies.iter().find(|b| b.feature == feature).unwrap().body.exact_bounds().unwrap();
+        let (first, there) = (bounds(form), bounds(id(2)));
+        assert!(first.min.dist(Vec3::new(0.0, -2.0, 18.0)) < 0.1 && first.max.dist(Vec3::new(22.0, 20.0, 22.0)) < 0.1, "{first:?}");
+        let moved = Vec3::new(50.0, 0.0, 0.0);
+        assert!(there.min.dist(first.min + moved) < 1e-6 && there.max.dist(first.max + moved) < 1e-6, "{first:?} {there:?}");
     }
 
     /// A paste that moves nothing moves nothing twice: a Form pasted in place with its section,

@@ -13797,9 +13797,11 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 reads.placed_body(st, support.body().as_ref());
             }
             if let Some(pipe) = definition.pipe.as_ref().filter(|pipe| pipe.follow_path) {
-                match &pipe.source {
-                    crate::forms::PipeSource::Edges { body, .. } => reads.placed_body(st, body.as_ref()),
-                    crate::forms::PipeSource::Sketch { sketch, .. } => reads.sketch(doc, sketch.0),
+                for source in pipe.sources() {
+                    match source {
+                        crate::forms::PipeSource::Edges { body, .. } => reads.placed_body(st, body.as_ref()),
+                        crate::forms::PipeSource::Sketch { sketch, .. } => reads.sketch(doc, sketch.0),
+                    }
                 }
                 // An edge or face a Form Revolve turns about is found in the world, as a Coil's
                 // is: wherever its body is placed, by a move or a joint, and in any copy of it.

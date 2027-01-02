@@ -1,6 +1,6 @@
 //! Rotation-minimizing quad sweeps and closed-loop frame correction.
 
-use super::{bad, length};
+use super::bad;
 use crate::form_cage::{CageGeometry, MAX_FACES, MAX_POINTS};
 use solidcore_kernel::eval::vec::VecExt;
 use solidcore_kernel::math::det;
@@ -275,83 +275,35 @@ pub(crate) fn transport(u: Vec3, a: Vec3, b: Vec3) -> Result<Vec3> {
 
 type Frame = (Vec3, Vec3, Vec3);
 
+/// [`cad_geom::frame::minimal_frames`]: the rotation-minimising frame `(up, side, tangent)` at
+/// every point of the path.
 fn frames(points: &[Vec3], closed: bool) -> Result<Vec<Frame>> {
-    let segments = points
-        .iter()
-        .copied()
-        .zip(points.iter().copied().cycle().skip(1));
-    let directions = segments
-        .take(if closed {
-            points.len()
-        } else {
-            points.len() - 1
+    use cad_geom::frame::{FramesRefused, TransportRefused};
+    let plain: Vec<[f64; 3]> = points.iter().map(|point| point.to_array()).collect();
+    let frames = cad_geom::frame::minimal_frames(&plain, closed).map_err(|refused| {
+        bad(match refused {
+            FramesRefused::Empty => "empty pipe path",
+            FramesRefused::Repeated => "pipe path has repeated samples",
+            FramesRefused::Reverses => "pipe path reverses direction at a sample",
+            FramesRefused::NoPerpendicular => "pipe frame has no first perpendicular",
+            FramesRefused::Transport(TransportRefused::Reverses) => "pipe path reverses direction",
+            FramesRefused::Transport(TransportRefused::LostPerpendicular) => {
+                "pipe frame lost a perpendicular direction"
+            }
+            FramesRefused::Samples => "a path requires at least two bounded samples",
+            FramesRefused::Length => "pipe chain has no finite length",
         })
-        .map(|(a, b)| {
-            (b - a)
-                .normalized()
-                .ok_or_else(|| bad("pipe path has repeated samples"))
+    })?;
+    Ok(frames
+        .into_iter()
+        .map(|[up, side, tangent]| {
+            (
+                Vec3::from_array(up),
+                Vec3::from_array(side),
+                Vec3::from_array(tangent),
+            )
         })
-        .collect::<Result<Vec<_>>>()?;
-    let first = *directions.first().ok_or_else(|| bad("empty pipe path"))?;
-    let last = *directions.last().ok_or_else(|| bad("empty pipe path"))?;
-    let mut tangents = Vec::with_capacity(points.len());
-    let bisect = |a, b| {
-        <Vec3 as VecExt>::normalized(a + b)
-            .ok_or_else(|| bad("pipe path reverses direction at a sample"))
-    };
-    tangents.push(if closed { bisect(last, first)? } else { first });
-    for (&a, &b) in directions.iter().zip(directions.iter().skip(1)) {
-        tangents.push(bisect(a, b)?);
-    }
-    if !closed {
-        tangents.push(last);
-    }
-    let start = *tangents.first().ok_or_else(|| bad("empty pipe path"))?;
-    let axis = if start.x.abs() < 0.9 {
-        Vec3::X
-    } else {
-        Vec3::Y
-    };
-    let mut up = start
-        .cross(axis)
-        .normalized()
-        .unwrap_or(Vec3::Z)
-        .normalized()
-        .ok_or_else(|| bad("pipe frame has no first perpendicular"))?;
-    let mut out = Vec::with_capacity(points.len());
-    let mut previous = start;
-    for (i, tangent) in tangents.into_iter().enumerate() {
-        if i > 0 {
-            up = transport(up, previous, tangent)?;
-        }
-        out.push((up, tangent.cross(up), tangent));
-        previous = tangent;
-    }
-    if closed {
-        let arrived = transport(up, previous, start)?;
-        let first_up = out.first().ok_or_else(|| bad("empty pipe frame"))?.0;
-        let correction = det::atan2(start.dot(arrived.cross(first_up)), arrived.dot(first_up));
-        let (first, last) = points
-            .first()
-            .zip(points.last())
-            .ok_or_else(|| bad("empty pipe path"))?;
-        let total = length(points)? + first.dist(*last);
-        let mut walked = 0.0;
-        let distances = std::iter::once(0.0).chain(
-            points
-                .iter()
-                .zip(points.iter().skip(1))
-                .map(|(&a, &b)| a.dist(b)),
-        );
-        for (frame, distance) in out.iter_mut().zip(distances) {
-            walked += distance;
-            let angle = correction * walked / total;
-            let (u, v, tangent) = *frame;
-            let up = u * det::cos(angle) + v * det::sin(angle);
-            *frame = (up, tangent.cross(up), tangent);
-        }
-    }
-    Ok(out)
+        .collect())
 }
 
 #[cfg(test)]
@@ -425,6 +377,153 @@ mod transport_pin {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod frames_pin {
+    use super::super::length;
+    use super::*;
+
+    /// The frames before they moved to `cad-geom`, kept verbatim as the oracle.
+    fn oracle(points: &[Vec3], closed: bool) -> Result<Vec<Frame>> {
+        let segments = points
+            .iter()
+            .copied()
+            .zip(points.iter().copied().cycle().skip(1));
+        let directions = segments
+            .take(if closed {
+                points.len()
+            } else {
+                points.len() - 1
+            })
+            .map(|(a, b)| {
+                (b - a)
+                    .normalized()
+                    .ok_or_else(|| bad("pipe path has repeated samples"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let first = *directions.first().ok_or_else(|| bad("empty pipe path"))?;
+        let last = *directions.last().ok_or_else(|| bad("empty pipe path"))?;
+        let mut tangents = Vec::with_capacity(points.len());
+        let bisect = |a, b| {
+            <Vec3 as VecExt>::normalized(a + b)
+                .ok_or_else(|| bad("pipe path reverses direction at a sample"))
+        };
+        tangents.push(if closed { bisect(last, first)? } else { first });
+        for (&a, &b) in directions.iter().zip(directions.iter().skip(1)) {
+            tangents.push(bisect(a, b)?);
+        }
+        if !closed {
+            tangents.push(last);
+        }
+        let start = *tangents.first().ok_or_else(|| bad("empty pipe path"))?;
+        let axis = if start.x.abs() < 0.9 {
+            Vec3::X
+        } else {
+            Vec3::Y
+        };
+        let mut up = start
+            .cross(axis)
+            .normalized()
+            .unwrap_or(Vec3::Z)
+            .normalized()
+            .ok_or_else(|| bad("pipe frame has no first perpendicular"))?;
+        let mut out = Vec::with_capacity(points.len());
+        let mut previous = start;
+        for (i, tangent) in tangents.into_iter().enumerate() {
+            if i > 0 {
+                up = transport(up, previous, tangent)?;
+            }
+            out.push((up, tangent.cross(up), tangent));
+            previous = tangent;
+        }
+        if closed {
+            let arrived = transport(up, previous, start)?;
+            let first_up = out.first().ok_or_else(|| bad("empty pipe frame"))?.0;
+            let correction = det::atan2(start.dot(arrived.cross(first_up)), arrived.dot(first_up));
+            let (first, last) = points
+                .first()
+                .zip(points.last())
+                .ok_or_else(|| bad("empty pipe path"))?;
+            let total = length(points)? + first.dist(*last);
+            let mut walked = 0.0;
+            let distances = std::iter::once(0.0).chain(
+                points
+                    .iter()
+                    .zip(points.iter().skip(1))
+                    .map(|(&a, &b)| a.dist(b)),
+            );
+            for (frame, distance) in out.iter_mut().zip(distances) {
+                walked += distance;
+                let angle = correction * walked / total;
+                let (u, v, tangent) = *frame;
+                let up = u * det::cos(angle) + v * det::sin(angle);
+                *frame = (up, tangent.cross(up), tangent);
+            }
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn frames_match_the_kernel_code_they_came_from_bit_for_bit() {
+        let mut seed = 0x0f1e_2d3c_4b5a_6978_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+        };
+        let bits = |frames: Result<Vec<Frame>>| {
+            frames
+                .map(|frames| {
+                    frames
+                        .into_iter()
+                        .flat_map(|(up, side, tangent)| [up, side, tangent])
+                        .flat_map(|v| v.to_array().map(f64::to_bits))
+                        .collect::<Vec<_>>()
+                })
+                .map_err(|e| e.to_string())
+        };
+        let (mut built, mut refused) = (0, 0);
+        for case in 0..4000 {
+            // A walk of 2 to 41 points whose steps keep some of the direction of the one
+            // before: straight runs, gentle bends and sharp corners, at sizes from a
+            // thousandth to a thousand, anywhere within reach.
+            let count = 2 + case % 40;
+            let size = [1e-3, 1.0, 37.5, 1e3][case % 4];
+            let keep = [0.0, 0.5, 0.9, 0.999][(case / 4) % 4];
+            let mut at = Vec3::new(next(), next(), next()) * 5e4;
+            let mut step = Vec3::new(next(), next(), next());
+            let mut points = vec![at];
+            for _ in 1..count {
+                step = step * keep + Vec3::new(next(), next(), next()) * (1.0 - keep);
+                at += step * size;
+                points.push(at);
+            }
+            // What a path may not be: a point twice, a turn straight back, a point that is
+            // none, and a start along X, where the first perpendicular is taken from Y.
+            match case % 53 {
+                0 => points[count / 2] = points[count / 2 - 1],
+                1 if count > 2 => points[count - 1] = points[count - 3],
+                2 => points[count - 1].y = f64::NAN,
+                3 => points[1] = points[0] + Vec3::X * size,
+                _ => {}
+            }
+            let closed = case % 2 == 1;
+            let ours = bits(frames(&points, closed));
+            assert_eq!(
+                ours,
+                bits(oracle(&points, closed)),
+                "{case} {closed} {points:?}"
+            );
+            match ours {
+                Ok(_) => built += 1,
+                Err(_) => refused += 1,
+            }
+        }
+        // Both ways out are compared: most walks have frames, and the spoiled ones have none.
+        assert!(built > 3000 && refused > 100, "{built} {refused}");
     }
 }
 

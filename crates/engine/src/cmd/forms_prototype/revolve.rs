@@ -18,7 +18,7 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let to_author = crate::kernel::affine::inverse(&authoring.frame).map_err(|_| error("the pipe author frame is not invertible"))?;
     let current = s.forms_prototype.as_ref();
     let existing = current.and_then(|f| f.pipe.as_deref());
-    let source = pick_source(&authoring, &WORDING, args.sketch, args.curves, args.body, args.edges)?;
+    let source = pick_source(authoring.source(), &WORDING, args.sketch, args.curves, args.body, args.edges)?;
     // The open Form's turn as it is saved, in the author's frame as `authoring` has its source.
     let old = existing.and_then(|pipe| {
         let mut saved = pipe.clone();

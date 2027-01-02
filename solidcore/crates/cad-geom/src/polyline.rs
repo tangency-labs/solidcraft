@@ -42,6 +42,11 @@ impl<'a> Measured<'a> {
         self.marks.last().copied().unwrap_or(0.0)
     }
 
+    /// How far along the polyline each of its points lies, in order.
+    pub(crate) fn marks(&self) -> &[f64] {
+        &self.marks
+    }
+
     /// The point at the arc length `length` from the first point: an end beyond either of
     /// them. `None` without points.
     pub(crate) fn along(&self, length: f64) -> Option<Vec3> {
