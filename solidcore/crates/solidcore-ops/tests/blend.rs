@@ -4899,6 +4899,82 @@ fn a_chord_round_runs_through_arcs_given_to_four_decimals() {
     }
 }
 
+/// The plate and boss of [`rounds_turn_round_a_boss_edge_mitred_or_swept`] as a sheet, the
+/// plate's bottom and the boss's top taken off: 2700 of faces (the plate's top 1200 - 100, its
+/// sides 1400, the boss's 200). Rounds of r on the boss's four base edges take r off each side of
+/// its 40 of foot and give 10 pi r / 2 for each edge. At each corner, where no material says which
+/// edge is concave, the rounds turn round the upright edge as they do on the solid:
+/// - mitred, the floor loses r^2 more and the two rounds run on for 2 r^2 (pi/2 - 1);
+/// - swept, the floor loses a quarter disc, pi r^2 / 4, and the corner is a quarter circle turned
+///   a right angle about the upright edge: pi/2 r^2 (pi/2 - 1), a horn torus.
+///
+/// Auto sweeps all four, and so gives the swept sheet.
+#[test]
+fn rounds_turn_round_a_boss_edge_of_an_open_sheet() {
+    all_fixes();
+    let sheet = || {
+        let solid = built(|k| {
+            let plate = create_box(k, Vec3::new(0.0, 0.0, 0.0), 40.0, 30.0, 10.0)?;
+            let boss = create_box(k, Vec3::new(15.0, 10.0, 10.0), 10.0, 10.0, 5.0)?;
+            boolean_union(k, plate, boss)
+        });
+        let (_, order) = solid.to_record().unwrap();
+        let ends: Vec<usize> = (0..order.faces.len())
+            .filter(|&f| {
+                let corners = solid.face_flat_corners(&order, f).unwrap();
+                [0.0, 15.0]
+                    .iter()
+                    .any(|z| corners.iter().all(|c| (c[2] - z).abs() < 1e-9))
+            })
+            .collect();
+        assert_eq!(ends.len(), 2);
+        solidcore_ops::trim::remove_faces(&solid, &order, &ends).unwrap()
+    };
+    let base = [[15.0, 10.0], [25.0, 10.0], [25.0, 20.0], [15.0, 20.0]];
+    let arc = PI / 2.0 - 1.0;
+    for r in [1.0, 2.0] {
+        let straight = 2700.0 - 80.0 * r + 20.0 * PI * r;
+        let mitred = straight - 4.0 * r * r + 8.0 * r * r * arc;
+        let swept = straight - PI * r * r + 2.0 * PI * r * r * arc;
+        for (turn, want, corners) in [
+            (Turn::Mitre, mitred, 0),
+            (Turn::Swept, swept, 4),
+            (Turn::Auto, swept, 4),
+        ] {
+            let b = sheet();
+            let (order, edges) = loop_edges(&b, base, 10.0);
+            blend_ordered(
+                &b,
+                &order,
+                Blend::Round,
+                &edges,
+                &[r],
+                &[],
+                Corners::Filled,
+                BlendOptions {
+                    turn,
+                    ..BlendOptions::default()
+                },
+            )
+            .unwrap();
+            tube_level2_clean(&b);
+            assert_eq!(b.counts().unwrap()[0], 13 + corners, "{turn:?} {r}");
+            let area = b.area(1e-10).unwrap();
+            assert!(rel(area, want) < 1e-9, "{turn:?} {r}: {area}, not {want}");
+            let (_, made) = kernel_copy(&b);
+            let tori: Vec<(f64, f64)> = made
+                .face_list()
+                .iter()
+                .filter_map(|&f| match made.face(f).unwrap().surface.as_ref()?.kind() {
+                    SurfaceKind::Torus(t) => Some((t.major_radius(), t.minor_radius())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(tori, vec![(r, r); corners], "{turn:?} {r}");
+        }
+    }
+}
+
 /// A 40 x 30 x 10 plate with a 10 x 10 x 5 boss on it (x 15..25, y 10..20), the boss's four
 /// base edges rounded r 1: at each upright boss edge two concave rounds turn round the sharp
 /// convex edge. Each base edge gains the spandrel A = (1 - pi/4) r^2 along its 10, and each

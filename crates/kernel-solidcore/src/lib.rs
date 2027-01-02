@@ -715,6 +715,8 @@ pub use sew::sew_touching_traced;
 pub use solidcore_ops::ChamfersAsBeforeScope;
 /// `[width, asked]` of a chamfer this thread built narrower than asked, forgetting it.
 pub use solidcore_ops::blend::take_narrow_rim_chamfer;
+/// The first corner this thread's rounds mitred where a swept turn does not build, forgetting it.
+pub use solidcore_ops::blend::{MitredTurn, take_mitred_turn};
 pub use solidcore_ops::boolean::trim_and_union;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};

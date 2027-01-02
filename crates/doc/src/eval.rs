@@ -1718,6 +1718,24 @@ fn fillet_fitted(
     }
 }
 
+/// `build`, the constant rounds of `body` with `turn`, and for swept turns on a surface body the
+/// note of a corner that is mitred all the same: where, and why it is not swept.
+pub(crate) fn noting_unswept<T, E>(
+    body: &kernel::Body,
+    turn: crate::FilletTurn,
+    build: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<(T, Option<String>), E> {
+    // what an earlier blend on this thread noted is not this one's
+    let _ = kernel::take_mitred_turn();
+    let made = build()?;
+    let mitred = kernel::take_mitred_turn().filter(|_| turn == crate::FilletTurn::Swept && body.is_surface());
+    let note = mitred.map(|kernel::MitredTurn { at, why }| {
+        let at = at.map(|[x, y, z]| format!(" at ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();
+        format!("Not every corner is swept, and one that is not is mitred: the fillet's swept corner{at} is not built: {why}")
+    });
+    Ok((made, note))
+}
+
 /// [`fillet_fitted`]'s work.
 fn fillet_as_fitted(
     body: &kernel::Body,
@@ -25336,9 +25354,12 @@ fn blend_raw(
             (b, input)
         }
         FeatureKind::Fillet { fit, turn, .. } => {
-            let (b, u, removed) = fillet_fitted(&mb.body, edges, r, *fit, turn.kernel())?;
+            let ((b, u, removed), unswept) = noting_unswept(&mb.body, *turn, || fillet_fitted(&mb.body, edges, r, *fit, turn.kernel()))?;
             if let Some(u) = &u {
                 append_warning(warning, reduced_note(u, r));
+            }
+            if let Some(note) = unswept {
+                append_warning(warning, note);
             }
             gone = removed;
             used = u;

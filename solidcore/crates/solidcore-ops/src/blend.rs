@@ -84,11 +84,11 @@ use solidcore::blend::fillet_executive::p3::{
     ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
 };
 use solidcore::blend::fillet_executive::session::{
-    is_lone_round, not_noting_narrow_rims, runs_on_across_seams, FilletObject, FilletSession,
-    SizedFailure, BAND_CHAIN_TANGENCY,
+    is_lone_round, not_noting_narrow_rims, note_mitred_turn, noting_mitred_turns,
+    runs_on_across_seams, FilletObject, FilletSession, SizedFailure, BAND_CHAIN_TANGENCY,
 };
 pub use solidcore::blend::fillet_executive::session::{
-    take_narrow_rim_chamfer, with_failures_sized,
+    take_mitred_turn, take_narrow_rim_chamfer, with_failures_sized, MitredTurn,
 };
 use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
@@ -7562,11 +7562,11 @@ fn blend_impl_in(
         }
     };
     if band_seams_asked() {
-        return every_way(body, order, sizes);
+        return noting_mitred_turns(|| every_way(body, order, sizes));
     }
     let asked = SecondRun::Edges(body, edges, picked_ends(body, edges));
     let builds = |size| builds_at(body, order, sizes, size, every_way);
-    or_with_poles_off(&asked, builds, || every_way(body, order, sizes))
+    noting_mitred_turns(|| or_with_poles_off(&asked, builds, || every_way(body, order, sizes)))
 }
 
 /// Whether `e` ends a blend at once: no other way is tried after it.
@@ -8346,6 +8346,7 @@ fn blend_routes(
                 }
             }
             cutoffs.push(None);
+            let why = e.to_string();
             let mut last = Err(e);
             for cutoff in cutoffs {
                 let mitred = BlendOptions {
@@ -8391,6 +8392,8 @@ fn blend_routes(
                 tried.end(&session);
                 match session {
                     ok @ Ok(_) => {
+                        // the corners are mitred, those that sweep on their own too
+                        note_mitred_turn(MitredTurn { at: None, why });
                         last = ok;
                         break;
                     }

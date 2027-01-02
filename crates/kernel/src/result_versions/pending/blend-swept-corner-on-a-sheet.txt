@@ -1,0 +1,1 @@
+blend: a swept corner of a surface body's rounds is swept, where it was silently mitred, and is built by the default turn where the mitre does not fit (#46634)

@@ -1155,7 +1155,7 @@ keyword_param!(
     "What a round bigger than a face beside its edge does at that face's far edge: keep_edges (the default for a new fillet) ends the round on that edge, so the edge and the face beyond it stay where they are; roll_past rolls the round past the edge on the face continued and swallows it, as fillets were built before the option (and as a fillet in a design saved without it rebuilds). Applies to a lone constant round; other fillets roll past. Matching ignores case."
 );
 keyword_param!(
-    /// `solid.fillet`'s `turn`.
+    /// `solid.fillet`'s and `surface.fillet`'s `turn`.
     FilletTurnParam,
     "turn",
     &["auto", "mitre", "swept"],

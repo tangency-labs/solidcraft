@@ -4487,7 +4487,7 @@ fn surface_fillet_and_chamfer_sizes_are_lengths_in_the_design_unit() {
 #[test]
 fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
     use crate::dialogs_surface::Surf;
-    use solidcraft_engine::doc::{BodyName, ChamferReference, FaceAt, FeatureKind, FilletTrim, IDENTITY, Position};
+    use solidcraft_engine::doc::{BodyName, ChamferReference, FaceAt, FeatureKind, FilletTrim, FilletTurn, IDENTITY, Position, SurfaceFilletType};
     let mut app = app_with(json!([
         {"command":"solid.box", "params":{"length":10,"width":10,"height":10,"body_name":"A"}},
         {"command":"solid.box", "params":{"length":10,"width":10,"height":10,"corner":[20,0,0],"body_name":"B"}},
@@ -4528,6 +4528,7 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
         extend: true,
         hold: None,
         section: Default::default(),
+        turn: FilletTurn::Mitre,
         picks_on_bodies: true,
     };
     let (k, (id, p)) = edit(&fillet);
@@ -4535,8 +4536,21 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
     assert_eq!(id, "surface.fillet");
     assert_eq!(
         p,
-        json!({"a":{"body":"A", "point":[5.0,5.0,10.0]}, "b":{"body":"B", "point":[20.0,5.0,5.0]}, "radius":"3 mm", "trim":"first", "extend":true})
+        json!({"a":{"body":"A", "point":[5.0,5.0,10.0]}, "b":{"body":"B", "point":[20.0,5.0,5.0]}, "radius":"3 mm", "trim":"first", "extend":true, "turn":"mitre"})
     );
+    // An edit sends the turn saved, or nothing for the default,
+    // and none with a round that takes none (#32435).
+    for (saved, kind, sent) in [
+        (FilletTurn::Swept, SurfaceFilletType::Constant, json!("swept")),
+        (FilletTurn::Auto, SurfaceFilletType::Constant, json!(null)),
+        (FilletTurn::Mitre, SurfaceFilletType::Chord, json!(null)),
+    ] {
+        let mut fillet = fillet.clone();
+        if let FeatureKind::SurfaceFillet { turn, section, .. } = &mut fillet {
+            (*turn, *section) = (saved, kind);
+        }
+        assert_eq!(edit(&fillet).1.1.get("turn").cloned().unwrap_or_default(), sent, "{saved:?}");
+    }
     let mut chamfer = FeatureKind::SurfaceChamfer {
         a,
         b,
@@ -4629,6 +4643,7 @@ fn surface_fillet_dialog_picks_a_hold_line() {
         extend: false,
         hold: Some(saved),
         section: Default::default(),
+        turn: solidcraft_engine::doc::FilletTurn::Mitre,
         picks_on_bodies: true,
     };
     let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &fillet, 0, &IDENTITY, &[]).unwrap();

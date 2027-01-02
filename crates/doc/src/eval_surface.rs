@@ -602,9 +602,12 @@ pub(super) fn eval(
             }
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, tools, *operation, &resolved_targets))
         }
-        FeatureKind::SurfaceFillet { a, b, trim, extend, hold: Some(line), section, picks_on_bodies, .. } => {
+        FeatureKind::SurfaceFillet { a, b, trim, extend, hold: Some(line), section, turn, picks_on_bodies, .. } => {
             if *section != crate::SurfaceFilletType::Constant {
                 return Err(DocError::Invalid("Surface Fillet: a round along a hold line is circular: leave its type constant".into()));
+            }
+            if *turn == crate::FilletTurn::Swept {
+                return Err(DocError::Invalid("Surface Fillet: a round along a hold line has no swept corners: leave its turn out".into()));
             }
             // The surface the two are sewn onto, `a` or, where `a` is a solid, `b` (`round_seam`):
             // `a`'s face is sewn first or second, and the round is made in that body's own frame.
@@ -649,25 +652,40 @@ pub(super) fn eval(
             };
             round_seam_where_shown(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &round, sides)
         }
-        FeatureKind::SurfaceFillet { a, b, radius, trim, extend, hold: None, section, picks_on_bodies } => {
+        FeatureKind::SurfaceFillet { a, b, radius, trim, extend, hold: None, section, turn, picks_on_bodies } => {
             let r = val(vals, radius, Kind::Length)?;
             if !(r.is_finite() && r > 0.0) {
                 return Err(DocError::Invalid("Surface Fillet: the radius must be positive".into()));
             }
             // As Fillet builds it, so the round's face is named after the two faces it replaces.
-            // Where a seam turns at a sharp edge of one surface, the rounds run on and meet in a
-            // mitre, which carries that edge on through them: the edge is not rounded.
-            // A chord or curvature-continuous round is Fillet's own of that type.
-            let section = *section;
+            // Where a seam turns at a sharp edge of one surface, the rounds turn as Fillet's do
+            // (`turn`): they run on and meet in a mitre, which carries that edge on through them,
+            // or the corner is swept about it. The edge itself is not rounded.
+            // A chord or curvature-continuous round is Fillet's own of that type, always mitred.
+            let (section, turn) = (*section, *turn);
+            if section != crate::SurfaceFilletType::Constant && turn == crate::FilletTurn::Swept {
+                return Err(DocError::Invalid("Surface Fillet: only a round of type constant has swept corners: leave its turn out".into()));
+            }
+            // What the rounds last built leave unswept.
+            let unswept = std::cell::Cell::new(None);
             let round = |body: &kernel::Body, seams: &[Vec<Vec3>], _whole: bool| -> Result<kernel::Body> {
                 let edges = seams.concat();
                 Ok(match section {
-                    crate::SurfaceFilletType::Constant => kernel::fillet_removing(body, &edges, r, kernel::FilletTurn::Mitre)?.0,
+                    crate::SurfaceFilletType::Constant => {
+                        let built = || kernel::fillet_removing(body, &edges, r, turn.kernel());
+                        let ((rounded, _), note) = super::noting_unswept(body, turn, built)?;
+                        unswept.set(note);
+                        rounded
+                    }
                     crate::SurfaceFilletType::Chord => kernel::fillet_chord(body, &edges, r)?,
                     crate::SurfaceFilletType::Curvature => kernel::fillet_g2(body, &edges, r)?,
                 })
             };
-            round_seam_where_shown(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &round, sides)
+            round_seam_where_shown(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &round, sides)?;
+            if let Some(note) = unswept.take() {
+                append_warning(warning, note);
+            }
+            Ok(())
         }
         FeatureKind::SurfaceChamfer { a, b, distance, distance2, angle, reference, flip, trim, extend, picks_on_bodies, up } => {
             let d = val(vals, distance, Kind::Length)?;
@@ -6096,6 +6114,7 @@ mod tests {
             extend: true,
             hold: None,
             section: crate::SurfaceFilletType::Constant,
+            turn: crate::FilletTurn::Mitre,
             picks_on_bodies: true,
         };
         let (made, warning, blends) = blended_shelf_in_a_vee([-1.0, 8.0], [2.0, 8.0], round, fails);
@@ -6311,6 +6330,7 @@ mod tests {
                     extend: false,
                     hold: None,
                     section: crate::SurfaceFilletType::Constant,
+                    turn: crate::FilletTurn::Mitre,
                     picks_on_bodies: true,
                 },
                 None,
