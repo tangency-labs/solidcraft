@@ -203,6 +203,7 @@ pub mod install;
 pub mod issue_report;
 pub mod joint_drag;
 pub(crate) mod joint_handles;
+pub(crate) mod joint_offsets;
 pub(crate) mod joint_references;
 pub mod joint_rule_sets;
 pub(crate) mod joint_symbols;

@@ -16001,6 +16001,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                     app.dialog = Some(dialog);
                 }
+            } else if crate::joint_offsets::click(app, &proj, p) {
+                // A picked joint's offset handle or value: the box to type the value in opens,
+                // and the joint stays picked.
             } else if !add && crate::feature_dims::click(app, p) {
                 // Edit Dimensions: a feature's value, its arrowhead or one of its sketch's
                 // dimensions opens the box to type the value in; the selection stays.
@@ -16807,6 +16810,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !axes.contains(a)
             && !crate::joint_drag::refuse(app, &proj, a)
             && !crate::joint_handles::start_drag(app, &proj, a)
+            && !crate::joint_offsets::drag_start(app, &proj, a)
             && !crate::feature_dims::drag_start(app, &proj, a)
             && !crate::plane_resize::drag_start(app, &proj, a)
             && !crate::occurrence_drag::start(app, &proj, a)
@@ -16824,6 +16828,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && let Some(p) = drag_at
         {
             crate::plane_resize::drag_to(&proj, p, mods.shift);
+        }
+        if crate::joint_offsets::dragging_in(app.viewport.tile)
+            && resp.dragged_by(egui::PointerButton::Primary)
+            && let Some(p) = drag_at
+        {
+            crate::joint_offsets::drag_to(&proj, p, mods.alt);
         }
         if crate::feature_dims::dragging()
             && resp.dragged_by(egui::PointerButton::Primary)
@@ -16916,6 +16926,19 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         crate::feature_dims::drag_end(app);
     }
+    if crate::joint_offsets::dragging_in(app.viewport.tile) && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
+        // As for a plane's handle: a release in the frame of the last move lands where it was let go.
+        let released = ui.input(|i| {
+            i.events.iter().rev().find_map(|e| match e {
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, pos, .. } => Some(*pos),
+                _ => None,
+            })
+        });
+        if let Some(p) = released.filter(|p| p.is_finite()) {
+            crate::joint_offsets::drag_to(&proj, p, ui.input(|i| i.modifiers.alt));
+        }
+        crate::joint_offsets::drag_end(app);
+    }
     // Box selection also follows a pen or finger moved on after a hold, including in a tool.
     // Placing the anchor never adds or removes entity picks.
     if app.viewport.pen_sketch_stroke.is_none()
@@ -16936,6 +16959,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::sketch3d::dragging()
         && !crate::sketch_text_handles::dragging(app)
         && !crate::plane_resize::dragging()
+        && !crate::joint_offsets::dragging()
         && !crate::feature_dims::dragging()
     {
         // The release frame (#26394) moves a running box to where the button went up, from the
@@ -17010,6 +17034,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::sketch_text_handles::show_box(app, &painter, &proj);
     crate::sketch_text_handles::show(app, ui, &painter, &proj, hover);
     crate::plane_resize::show(app, ui, &painter, &proj, hover);
+    crate::joint_offsets::show(app, ui, &painter, &proj, hover);
     crate::feature_dims::show(app, ui, &painter, &proj, hover);
     crate::sketch3d::show(app, &painter, &proj);
     let tracking_cursor = hover.filter(|_| inside && !navigating && !app.esc_handled && !ui.input(|i| i.key_pressed(egui::Key::Escape)));
