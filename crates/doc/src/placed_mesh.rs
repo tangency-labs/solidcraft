@@ -9,7 +9,7 @@ use solidcraft_geom::Mesh;
 use solidcraft_kernel::api::TessPlan;
 use solidcraft_kernel::{self as kernel, Body};
 
-use super::ModelBody;
+use super::{BodySlice, ModelBody};
 
 /// Pick indices use the mesh address as a key. Keep it stable across failed
 /// display reads without publishing a successful mesh in the definition.
@@ -481,29 +481,43 @@ fn each_hand_unit<'a>(cell: &'a OnceLock<OppositeHand>, f: &mut impl FnMut(UnitO
     }
 }
 
-/// A [`DisplayUnit`] borrowed from the body that holds it.
-enum UnitOf<'a> {
+/// A [`DisplayUnit`] borrowed from a body or an already collected unit.
+#[derive(Clone, Copy)]
+pub(super) enum UnitOf<'a> {
     Own(&'a ModelBody),
     Lines(&'a Arc<OnceLock<kernel::EdgeLines>>),
     Placed(&'a Arc<PlacedMesh>),
+    Held(&'a DisplayUnit),
+}
+
+/// Borrow the units in body order. Every body contributes its own mesh and edge lines,
+/// and may also keep the units of placed or mirrored definitions.
+pub(super) fn borrowed_display_units(bodies: &BodySlice) -> Vec<UnitOf<'_>> {
+    let mut display = Vec::with_capacity(bodies.len().saturating_mul(2));
+    for body in bodies {
+        body.each_display_unit(&mut |unit| display.push(unit));
+    }
+    display
 }
 
 impl UnitOf<'_> {
-    fn id(&self) -> usize {
+    pub(super) fn id(&self) -> usize {
         match self {
             UnitOf::Own(b) => b.mesh_cell_id(),
             UnitOf::Lines(lines) => Arc::as_ptr(lines) as usize,
             UnitOf::Placed(placed) => Arc::as_ptr(&placed.mesh) as usize,
+            UnitOf::Held(unit) => unit.id(),
         }
     }
 
-    fn held(&self) -> DisplayUnit {
+    pub(super) fn held(&self) -> DisplayUnit {
         match self {
             UnitOf::Own(b) => {
                 DisplayUnit::Own { mesh: b.mesh.clone(), plan: b.plan.clone(), plan_mesh: b.plan_mesh.clone(), hand: b.opposite_hand.clone() }
             }
             UnitOf::Lines(lines) => DisplayUnit::Lines(Arc::clone(lines)),
             UnitOf::Placed(placed) => DisplayUnit::Placed(Arc::clone(placed)),
+            UnitOf::Held(unit) => (*unit).clone(),
         }
     }
 }
