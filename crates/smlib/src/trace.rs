@@ -372,14 +372,49 @@ mod tests {
         );
     }
 
+    /// A pick at a corner is equally near two edges: the trace names the one that moved, the first in
+    /// the face's loop order, not the first in the body's list. A square with a corner cut off lists
+    /// the cut's own edge last, though it lies between two others. The edge moves off both its
+    /// corners, so neither end recorded for it is left.
+    #[test]
+    fn a_pull_back_picked_at_a_corner_names_the_edge_moved() {
+        let square = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]];
+        let lines: Vec<Curve> = (0..4).map(|i| Curve::Line { start: square[i], end: square[(i + 1) % 4] }).collect();
+        let cut = Curve::Line { start: [12.0, 4.0, 0.0], end: [4.0, 12.0, 0.0] };
+        let sheet = Brep::planar_faces(&lines).unwrap().trim_by_dropped_curves(&[vec![cut]], &[[3.0, 3.0, 0.0]], 1e-3).unwrap();
+        let along = sheet.core().face_loops(&sheet.core().own_order(), 0).unwrap().concat();
+        assert_eq!(along.len(), 5);
+        assert!(!along.is_sorted(), "the list runs along the loop: {along:?}");
+        let corners: Vec<[f64; 3]> = sheet.to_native().unwrap().vertices.iter().map(|v| v.point).collect();
+        assert_eq!(corners.len(), 5);
+        for corner in corners {
+            let run = Run::new();
+            let out = run.within(|| sheet.shrink_sheet(&[corner], 1e-3, 1.0)).unwrap();
+            let left = out.to_native().unwrap().vertices;
+            let events = run.take();
+            let params = events
+                .iter()
+                .find_map(|e| match e {
+                    Event::Call { op: "shrink_sheet", params, .. } => Some(params),
+                    _ => None,
+                })
+                .unwrap();
+            let ends: Vec<[f64; 3]> = serde_json::from_value(params["edges"]["picked"][0]["at"].clone()).unwrap();
+            assert_eq!(ends.len(), 2, "{params}");
+            for end in ends {
+                assert!(!left.iter().any(|v| v.point.iter().zip(end).all(|(a, b)| (a - b).abs() < 1e-6)), "{corner:?}: {params}");
+            }
+        }
+    }
+
     /// Several edges of a flat sheet moved at once are traced as the edges that moved, also where
-    /// a pick at a corner is as near to the edge beside it and a pick of its own takes that one.
+    /// a pick at a corner is as near to the edge beside it. A pick of its own takes the same one:
+    /// of two as near, the first in the face's loop order, as the extension picks.
     #[test]
     fn extend_flat_sheet_records_the_edges_it_moved() {
         let at = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [14.0, 6.0, 0.0], [5.0, 12.0, 0.0], [-4.0, 6.0, 0.0]];
         let side = |i: usize| crate::sweeps::Curve::Line { start: at[i], end: at[(i + 1) % 5] };
         let sheet = Brep::planar_faces(&[2, 0, 3, 1, 4].map(side)).unwrap();
-        let mut another = 0;
         for i in 0..5 {
             let (a, b) = (at[(i + 2) % 5], at[(i + 3) % 5]);
             let points = [at[i], [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, 0.0]];
@@ -394,9 +429,9 @@ mod tests {
             let picked: Vec<Value> = moved.iter().map(|i| json!({"index": i, "at": []})).collect();
             assert_eq!(recorded, Some(json!({"kind": "edge", "points": points, "tolerance": 0.01, "picked": picked})));
             let again = picks(&sheet, PickKind::NearestEdge, &points, 0.01);
-            another += usize::from(again["picked"][0]["index"] != json!(moved[0]));
+            let indices: Vec<&Value> = again["picked"].as_array().unwrap().iter().map(|p| &p["index"]).collect();
+            assert_eq!(json!(indices), json!(moved));
         }
-        assert!(another > 0, "a corner where a second pick takes the other edge");
     }
 
     /// Two runs traced side by side on two threads keep their own events: each has its own

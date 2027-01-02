@@ -308,6 +308,30 @@ fn stop_and_the_wall_time_cancel() {
 
 /// What a run printed before it was ended (the wall time, Stop, the output limit, its own throw)
 /// is left where the host asked for it, never more than the output limit.
+/// JSON writes an error as `{}`, NaN as `null` and a function as nothing, and refuses a BigInt:
+/// none of that tells a script's author what they printed.
+#[test]
+fn printing_says_what_json_would_hide() {
+    let (r, _) = cad();
+    let out = |src: &str| match r.run(src, &Run::new()) {
+        Ok(o) => o.output,
+        Err(e) => panic!("{src}\nfailed: {e}"),
+    };
+    assert_eq!(
+        out("console.log(new Error('boom'), [new RangeError('far')], { why: new TypeError('no') })"),
+        "Error: boom [\"RangeError: far\"] {\"why\":\"TypeError: no\"}\n"
+    );
+    let caught = out("try { solid.box({}) } catch (e) { console.log(e) }");
+    assert!(caught.starts_with("CommandError: solid.box") && caught.contains("positive length"), "{caught}");
+    assert_eq!(out("console.log(NaN, -Infinity, [1 / 0], 10n, { big: 2n })"), "NaN -Infinity [\"Infinity\"] 10 {\"big\":\"2\"}\n");
+    assert_eq!(out("console.log(() => 1, Symbol('s'), undefined, null, { a: 1 })"), "[function] Symbol(s) undefined null {\"a\":1}\n");
+    // What printed before still prints: a proxy that refuses to say its prototype, and a `toJSON`
+    // that gives nothing on an object with no words of its own.
+    let odd = "const p = new Proxy({ a: 1 }, { getPrototypeOf() { throw new Error('no'); } });\n\
+               const bare = Object.create(null);\nbare.toJSON = () => undefined;\nconsole.log(p, bare)";
+    assert_eq!(out(odd), "{\"a\":1} undefined\n");
+}
+
 #[test]
 fn a_run_that_is_ended_leaves_what_it_printed() {
     let r = rt(TsProfile::new(TsLimits { wall_ms: 50, output_bytes: 64, ..limits() }));

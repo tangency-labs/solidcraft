@@ -647,7 +647,7 @@ fn eval_component_chain(
                     IMPORT_LAST.with(|l| *l.borrow_mut() = import_digests.last.get(&f.id).cloned());
                     // Only relative-key features reach this path. Replays that read an
                     // object-relative seed have no relative key and use the full timeline.
-                    let history = ReplayHistory { doc, results: &[], empty };
+                    let history = ReplayHistory { doc, results: &[], empty, read_slots: &[] };
                     let r = eval_feature(
                         doc,
                         vals,

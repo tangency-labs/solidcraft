@@ -77,21 +77,19 @@ struct Frame {
 #[derive(Default)]
 struct Run {
     curves: Vec<(NewCurve, bool)>,
-    carrying: Vec<usize>,
-    /// The edge each of `carrying` carries on.
-    of: Vec<EdgeId>,
+    /// Each moved edge with the place in `curves` of a curve that carries it on.
+    carrying: Vec<(EdgeId, usize)>,
 }
 
 /// Face `f` of `b` with its edges `picks`, two or more, moved `distance` together (module docs): the
-/// grown trim's curves and the plane that holds them, and the picked edge that each of its curves
-/// in `run_on` carries on. `b` is only read.
+/// grown trim's curves and the plane that holds them. `b` is only read.
 pub(super) fn grown(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
     picks: &BTreeSet<EdgeId>,
     distance: f64,
-) -> Result<(Grown, Vec<EdgeId>)> {
+) -> Result<Grown> {
     if !(distance.is_finite() && distance > 0.0) {
         return Err(SolidError::invalid_input(
             OP,
@@ -189,8 +187,7 @@ pub(super) fn grown(
         corners,
         run_on: run.carrying,
     };
-    let g = widened(k, &surface, &plane, loops, outline, distance, tol)?;
-    Ok((g, run.of))
+    widened(k, &surface, &plane, loops, outline, distance, tol)
 }
 
 fn no_corner() -> SolidError {
@@ -354,8 +351,7 @@ fn push_moved(
     let mut span = Extent1d::from_raw(start.t.min(end.t), start.t.max(end.t));
     curve.trim(k, &mut span, TrimMode::Silent)?;
     if let Some(from) = start.carried_from {
-        to.carrying.push(to.curves.len());
-        to.of.push(m.was.edge);
+        to.carrying.push((m.was.edge, to.curves.len()));
         to.curves.push((segment(w0, from)?, true));
     }
     let moved = NewCurve {
@@ -365,8 +361,7 @@ fn push_moved(
     };
     to.curves.push((moved, true));
     if let Some(from) = end.carried_from {
-        to.carrying.push(to.curves.len());
-        to.of.push(m.was.edge);
+        to.carrying.push((m.was.edge, to.curves.len()));
         to.curves.push((segment(from, w1)?, true));
     }
     Ok(())
