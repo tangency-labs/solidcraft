@@ -6796,7 +6796,7 @@
   "render.aging_empty": "没有老化层：保留原始表面。",
   "render.aging_fading": "褪色涂层",
   "render.aging_grime": "污垢与污渍",
-  "render.aging_help": "按顺序组合最多8层光学外观。锈蚀和铜绿是艺术表现，不是老化或腐蚀模拟。尺度使用世界坐标毫米。不改变几何、质量或工程属性；排除玻璃和被动舞台。",
+  "render.aging_help": "按顺序组合最多8层光学外观。锈蚀和铜绿是艺术表现，不是老化或腐蚀模拟。不改变几何、质量或工程属性；排除玻璃和被动舞台。",
   "render.aging_metallic": "层金属比例",
   "render.aging_origin": "场原点 · 世界坐标 mm",
   "render.aging_patina": "铜绿",

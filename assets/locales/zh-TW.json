@@ -3716,7 +3716,7 @@
   "render.aging_empty": "沒有老化層：保留原始表面。",
   "render.aging_fading": "褪色塗層",
   "render.aging_grime": "污垢與污漬",
-  "render.aging_help": "按順序組合最多8層光學外觀。銹蝕和銅綠是藝術表現，不是老化或腐蝕模擬。尺度使用世界座標毫米。不改變幾何、質量或工程屬性；排除玻璃和被動舞台。",
+  "render.aging_help": "按順序組合最多8層光學外觀。銹蝕和銅綠是藝術表現，不是老化或腐蝕模擬。不改變幾何、質量或工程屬性；排除玻璃和被動舞台。",
   "render.aging_metallic": "層金屬比例",
   "render.aging_origin": "場原點 · 世界座標 mm",
   "render.aging_patina": "銅綠",

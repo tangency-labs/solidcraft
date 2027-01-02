@@ -5874,7 +5874,7 @@
   "render.aging_empty": "Žádné vrstvy stárnutí: původní povrchy zůstávají beze změny.",
   "render.aging_fading": "Vybledlý nátěr",
   "render.aging_grime": "Špína a skvrny",
-  "render.aging_help": "Kombinujte až osm optických vrstev v daném pořadí. Rez a patina jsou navržené vzhledy, nikoli simulace stárnutí či koroze. Měřítko je ve světových milimetrech. Nemění se žádná geometrie, hmotnost ani inženýrská vlastnost; sklo a pasivní scénografie jsou vyloučeny.",
+  "render.aging_help": "Kombinujte až osm optických vrstev v daném pořadí. Rez a patina jsou navržené vzhledy, nikoli simulace stárnutí či koroze. Nemění se žádná geometrie, hmotnost ani inženýrská vlastnost; sklo a pasivní scénografie jsou vyloučeny.",
   "render.aging_metallic": "Kovový podíl vrstvy",
   "render.aging_origin": "Počátek pole · svět, mm",
   "render.aging_patina": "Zelená patina mědi",

@@ -6796,7 +6796,7 @@
   "render.aging_empty": "層なし：元の表面を保持します。",
   "render.aging_fading": "色あせた塗膜",
   "render.aging_grime": "汚れ・染み",
-  "render.aging_help": "最大8層の光学的外観を順番に組み合わせます。さび・緑青は表現であり、経年や腐食の解析ではありません。スケールはワールド mm。形状・質量・工学物性を変更せず、ガラスとステージは対象外です。",
+  "render.aging_help": "最大8層の光学的外観を順番に組み合わせます。さび・緑青は表現であり、経年や腐食の解析ではありません。形状・質量・工学物性を変更せず、ガラスとステージは対象外です。",
   "render.aging_metallic": "層の金属比率",
   "render.aging_origin": "フィールド原点 · ワールド mm",
   "render.aging_patina": "緑青",

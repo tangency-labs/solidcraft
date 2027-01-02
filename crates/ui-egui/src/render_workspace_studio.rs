@@ -213,10 +213,11 @@ pub(super) fn lens_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     let lens = tr!(app, "render.studio_lens").to_string();
     ui_kit::checkbox(ui, &lens, &mut app.render_workspace.view.studio.lens_enabled);
     if app.render_workspace.view.studio.lens_enabled {
+        let unit = crate::length_input::number_unit(app);
         ui.label(tr!(app, "render.studio_aperture"));
-        ui_kit::number_field(ui, &mut app.render_workspace.view.studio.lens.aperture_radius_mm, 0.0..=1e7, 0.1, " mm");
+        ui_kit::number_length_field(ui, &mut app.render_workspace.view.studio.lens.aperture_radius_mm, 0.0..=1e7, 0.1, unit);
         ui.label(tr!(app, "render.studio_focus"));
-        ui_kit::number_field(ui, &mut app.render_workspace.view.studio.lens.focus_distance_mm, 1e-6..=1e9, 1.0, " mm");
+        ui_kit::number_length_field(ui, &mut app.render_workspace.view.studio.lens.focus_distance_mm, 1e-6..=1e9, 1.0, unit);
     }
 }
 

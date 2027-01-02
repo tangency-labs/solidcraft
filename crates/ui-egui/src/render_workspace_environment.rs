@@ -862,13 +862,12 @@ fn ground(app: &mut SolveApp, ui: &mut egui::Ui) {
             replace: false,
         });
         let supported = app.render_workspace.view.method != ImageMethod::Raster;
+        let unit = crate::length_input::number_unit(app);
         ui.add_enabled_ui(supported, |ui| {
-            for (key, value, range, speed, unit) in [
-                ("render.environment.margin", &mut form.value.margin, 0.0..=10.0, 0.05, "×"),
-                ("render.environment.gap", &mut form.value.gap, 0.0001..=1000.0, 0.01, " mm"),
-            ] {
-                ui_kit::row(ui, app.tr_by_id(key), |ui| ui_kit::number_field(ui, value, range, speed, unit));
-            }
+            ui_kit::row(ui, tr!(app, "render.environment.margin"), |ui| ui_kit::number_field(ui, &mut form.value.margin, 0.0..=10.0, 0.05, "×"));
+            ui_kit::row(ui, tr!(app, "render.environment.gap"), |ui| {
+                ui_kit::number_length_field(ui, &mut form.value.gap, 0.0001..=1000.0, 0.01, unit)
+            });
             vector_row(ui, tr!(app, "render.environment.reflectance"), &mut form.value.color, 0.0..=1.0, 0.01, "");
             ui_kit::checkbox(ui, tr!(app, "render.environment.replace"), &mut form.replace);
             let ready = snapshot.as_ref().is_ok_and(|set| set.stage.is_empty() || form.replace);

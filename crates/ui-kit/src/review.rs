@@ -33,10 +33,20 @@ impl ReviewAndApply<'_> {
 
     #[inline(never)]
     fn show_dyn(&self, ctx: &egui::Context, valid: bool, acknowledged: &mut bool, content: &mut dyn FnMut(&mut egui::Ui)) -> (bool, Action) {
+        let valid = valid && *acknowledged;
+        // Enter answers before the fields are drawn. The one in use gives up the keyboard first, so a
+        // length whose unit could still go on (`20 m`) is in the answer.
+        if valid && !super::input_blocked() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            ctx.memory_mut(|memory| {
+                if let Some(field) = memory.focused() {
+                    memory.surrender_focus(field);
+                }
+            });
+        }
         Confirm::new(egui::Id::unique("render_review_apply"), "inspect", self.title)
             .actions(self.apply, tr_by_id("ui.cancel"), self.secondary)
             .secondary_left()
-            .show(ctx, valid && *acknowledged, |ui| self.content_dyn(ui, acknowledged, content))
+            .show(ctx, valid, |ui| self.content_dyn(ui, acknowledged, content))
     }
 
     pub fn content(&self, ui: &mut egui::Ui, acknowledged: &mut bool, content: impl FnOnce(&mut egui::Ui)) {

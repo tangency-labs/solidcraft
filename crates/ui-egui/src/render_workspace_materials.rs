@@ -626,8 +626,10 @@ pub(super) fn params(app: &SolveApp, params: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
-fn vector(app: &SolveApp, ui: &mut egui::Ui, key: &str, values: &mut [f64; 3], range: std::ops::RangeInclusive<f64>, suffix: &str) -> bool {
-    ui_kit::row(ui, app.tr_by_id(key), |ui| ui_kit::vector3_field(ui, values, range, suffix))
+/// A point or a direction in millimetres, shown and typed in the design's unit.
+fn vector(app: &SolveApp, ui: &mut egui::Ui, key: &str, values: &mut [f64; 3], range: std::ops::RangeInclusive<f64>) -> bool {
+    let unit = crate::length_input::number_unit(app);
+    ui_kit::row(ui, app.tr_by_id(key), |ui| ui_kit::vector3_length_field(ui, values, range, unit))
 }
 
 #[cfg(test)]
@@ -769,6 +771,7 @@ fn glass_controls(app: &mut SolveApp, ui: &mut egui::Ui, binding: &mut Binding) 
         });
     });
     let glass = &mut binding.glass;
+    let unit = crate::length_input::number_unit(app);
     let mut changed = false;
     ui.add_enabled_ui(binding.glass_enabled, |ui| {
         changed |= advanced_glass_controls(app, ui, glass);
@@ -800,7 +803,7 @@ fn glass_controls(app: &mut SolveApp, ui: &mut egui::Ui, binding: &mut Binding) 
         .changed();
         ui.add_enabled_ui(glass.boundary == Boundary::Thin, |ui| {
             changed |= ui_kit::row(ui, tr!(app, "render.appearance_editor.thickness"), |ui| {
-                let response = ui_kit::number_field_preserving(ui, &mut glass.thickness, 0.0..=10000.0, 0.1, " mm");
+                let response = ui_kit::number_length_field_preserving(ui, &mut glass.thickness, 0.0..=10000.0, 0.1, unit);
                 crate::scenario::publish_target("render:glass:thickness-field", response.rect);
                 response
             })
@@ -951,6 +954,7 @@ fn coat_controls(app: &mut SolveApp, ui: &mut egui::Ui, binding: &mut Binding) -
 fn flake_controls(app: &mut SolveApp, ui: &mut egui::Ui, coat: &mut Coat) -> bool {
     let enabled = ui_kit::checkbox(ui, tr!(app, "render.flakes.enable"), &mut coat.flakes_enabled);
     crate::scenario::publish_target("render:flakes:enable", enabled.rect);
+    let unit = crate::length_input::number_unit(app);
     let mut changed = enabled.changed();
     ui.add_enabled_ui(coat.flakes_enabled, |ui| {
         let flakes = &mut coat.flakes;
@@ -969,7 +973,12 @@ fn flake_controls(app: &mut SolveApp, ui: &mut egui::Ui, coat: &mut Coat) -> boo
             .changed();
         }
         changed |= ui_kit::row(ui, tr!(app, "render.flakes.size"), |ui| {
-            let response = ui_kit::number_field_preserving(ui, &mut flakes.size_mm, 0.005..=10.0, 0.005, "mm");
+            let (size, range, speed) = (&mut flakes.size_mm, 0.005..=10.0, 0.005);
+            // In millimetres this field writes "0.05mm", without a space.
+            let response = match unit.name {
+                "mm" => ui_kit::number_field_preserving(ui, size, range, speed, "mm"),
+                _ => ui_kit::number_length_field_preserving(ui, size, range, speed, unit),
+            };
             crate::scenario::publish_target("render:flakes:size", response.rect);
             response
         })
@@ -1119,9 +1128,9 @@ fn map_controls(app: &mut SolveApp, ui: &mut egui::Ui, binding: &mut Binding) {
                 }
             });
         }
-        vector(app, ui, "render.appearance_editor.origin", &mut binding.maps.frame.origin, -1e9..=1e9, " mm");
-        vector(app, ui, "render.appearance_editor.u_repeat", &mut binding.maps.frame.u, -1e6..=1e6, " mm");
-        vector(app, ui, "render.appearance_editor.v_repeat", &mut binding.maps.frame.v, -1e6..=1e6, " mm");
+        vector(app, ui, "render.appearance_editor.origin", &mut binding.maps.frame.origin, -1e9..=1e9);
+        vector(app, ui, "render.appearance_editor.u_repeat", &mut binding.maps.frame.u, -1e6..=1e6);
+        vector(app, ui, "render.appearance_editor.v_repeat", &mut binding.maps.frame.v, -1e6..=1e6);
         ui_kit::row(ui, tr!(app, "render.appearance_editor.normal_strength"), |ui| {
             ui_kit::mixed_slider(ui, &mut binding.maps.strength, 0.0..=1.0, None)
         });

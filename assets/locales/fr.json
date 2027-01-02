@@ -6518,7 +6518,7 @@
   "render.aging_empty": "Aucune couche de vieillissement : les surfaces d’origine restent inchangées.",
   "render.aging_fading": "Revêtement délavé",
   "render.aging_grime": "Crasse et taches",
-  "render.aging_help": "Combinez jusqu’à huit couches optiques, dans l’ordre. La rouille et la patine sont des apparences conçues, pas des simulations de vieillissement ou de corrosion. L’échelle est en millimètres du monde. Aucune géométrie, masse ou propriété technique n’est modifiée ; le verre et les éléments de décor passifs sont exclus.",
+  "render.aging_help": "Combinez jusqu’à huit couches optiques, dans l’ordre. La rouille et la patine sont des apparences conçues, pas des simulations de vieillissement ou de corrosion. Aucune géométrie, masse ou propriété technique n’est modifiée ; le verre et les éléments de décor passifs sont exclus.",
   "render.aging_metallic": "Fraction métallique de la couche",
   "render.aging_origin": "Origine du champ · mm monde",
   "render.aging_patina": "Patine vert-de-gris",

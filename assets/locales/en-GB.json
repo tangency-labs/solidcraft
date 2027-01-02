@@ -345,7 +345,6 @@
   "render.aging_empty": "No aging layers: the original surfaces remain unchanged.",
   "render.aging_fading": "Faded coating",
   "render.aging_grime": "Grime & staining",
-  "render.aging_help": "Combine up to eight optical layers, in order. Rust and patina are authored appearances, not age/corrosion simulations. Scale is in world millimetres. No geometry, mass or engineering property is changed; glass and passive stages are excluded.",
   "render.aging_metallic": "Layer metallic fraction",
   "render.aging_origin": "Field origin · world mm",
   "render.aging_patina": "Copper-green patina",

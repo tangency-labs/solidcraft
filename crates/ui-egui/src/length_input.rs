@@ -11,6 +11,11 @@ pub(crate) fn unit(doc: &Document) -> &str {
     solidcraft_engine::doc::expr::length_unit_or_mm(&doc.units)
 }
 
+/// The design's unit and the length decimals, for a number field that keeps its length in mm.
+pub(crate) fn number_unit(app: &crate::SolveApp) -> crate::ui_kit::LengthUnit {
+    crate::ui_kit::LengthUnit { name: crate::prefs::unit_scale(&app.session.doc.units).1, decimals: app.preferences.length_decimals }
+}
+
 /// The starting distance a new Extrude dialog opens with, whose number is millimetres: a bare
 /// `10` used to become `10 in` in an imperial design, an extrude 10 in deep instead of 10 mm
 /// (#7407). Converting gives `0.394 in`, which is right but reads like a measured size, so the

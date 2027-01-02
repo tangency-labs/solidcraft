@@ -1054,8 +1054,8 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, id: &str) {
             }
             let title = tr!(app, "render.light_position").to_string();
             ui_kit::section(ui, "render:light:position", &title, true, |ui| {
-                field(app, ui, id, "render.light_azimuth", "azimuth_deg", &mut draft.azimuth, -360.0..=360.0, 1.0, "°", true);
-                field(app, ui, id, "render.light_elevation", "elevation_deg", &mut draft.elevation, -90.0..=90.0, 1.0, "°", true);
+                field(app, ui, id, "render.light_azimuth", "azimuth_deg", &mut draft.azimuth, -360.0..=360.0, 1.0, Some("°"), true);
+                field(app, ui, id, "render.light_elevation", "elevation_deg", &mut draft.elevation, -90.0..=90.0, 1.0, Some("°"), true);
                 let distance_unit = tr!(app, "render.lighting_distance_unit").to_string();
                 field(
                     app,
@@ -1066,7 +1066,7 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, id: &str) {
                     &mut draft.distance,
                     0.001 / subject_size..=1e6 / subject_size,
                     0.1,
-                    &distance_unit,
+                    Some(distance_unit.as_str()),
                     !sun,
                 );
                 if sun {
@@ -1099,7 +1099,7 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, id: &str) {
                             }
                         });
                     });
-                    vector_field(app, ui, id, "render.lighting_aim_point", "aim_at", &mut draft.aim, -1e9..=1e9, " mm");
+                    vector_field(app, ui, id, "render.lighting_aim_point", "aim_at", &mut draft.aim, -1e9..=1e9, None);
                 });
                 let response = ui_kit::button(ui, tr!(app, "render.light_place_highlight"), ui_kit::Button::Enabled(false));
                 crate::scenario::publish_target("render:light:place-highlight", response.rect);
@@ -1108,7 +1108,7 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, id: &str) {
                 if sun {
                     let tip = tr!(app, "render.lighting_direction_help").to_string();
                     with_help(ui, tip, |ui| {
-                        vector_field(app, ui, id, "render.lighting_direction", "direction", &mut draft.direction, -1e6..=1e6, "");
+                        vector_field(app, ui, id, "render.lighting_direction", "direction", &mut draft.direction, -1e6..=1e6, Some(""));
                     });
                 } else {
                     vector_field(
@@ -1119,7 +1119,7 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, id: &str) {
                         "position_mm",
                         &mut draft.position,
                         if gpu || matches!(kind, "point" | "spot") { -1e9..=1e9 } else { -1e12..=1e12 },
-                        " mm",
+                        None,
                     );
                 }
             });
@@ -1135,7 +1135,7 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, id: &str) {
                         &mut draft.size,
                         if gpu { 0.0002..=2e6 } else { 0.000002..=1e6 },
                         1.0,
-                        " mm",
+                        None,
                         true,
                     );
                     field(
@@ -1147,20 +1147,29 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, id: &str) {
                         &mut draft.height,
                         if gpu { 0.0002..=2e6 } else { 0.000002..=1e6 },
                         1.0,
-                        " mm",
+                        None,
                         true,
                     );
-                    vector_field(app, ui, id, "render.lighting_radiance", "radiance", &mut draft.radiance, 0.0..=if gpu { 1e6 } else { 64.0 }, "");
-                    vector_field(app, ui, id, "render.lighting_edge_u", "edge_u_mm", &mut draft.u, if gpu { -2e6..=2e6 } else { -1e6..=1e6 }, " mm");
-                    vector_field(app, ui, id, "render.lighting_edge_v", "edge_v_mm", &mut draft.v, if gpu { -2e6..=2e6 } else { -1e6..=1e6 }, " mm");
+                    vector_field(
+                        app,
+                        ui,
+                        id,
+                        "render.lighting_radiance",
+                        "radiance",
+                        &mut draft.radiance,
+                        0.0..=if gpu { 1e6 } else { 64.0 },
+                        Some(""),
+                    );
+                    vector_field(app, ui, id, "render.lighting_edge_u", "edge_u_mm", &mut draft.u, if gpu { -2e6..=2e6 } else { -1e6..=1e6 }, None);
+                    vector_field(app, ui, id, "render.lighting_edge_v", "edge_v_mm", &mut draft.v, if gpu { -2e6..=2e6 } else { -1e6..=1e6 }, None);
                 });
             }
             if kind == "spot" {
                 let title = tr!(app, "render.spot_cone").to_string();
                 ui_kit::section(ui, "render:light:cone", &title, true, |ui| {
-                    vector_field(app, ui, id, "render.spot_axis", "emitted_axis", &mut draft.emitted_axis, -1e9..=1e9, "");
-                    field(app, ui, id, "render.spot_inner", "inner_half_angle_radians", &mut draft.inner_angle, 0.0..=90.0, 0.1, "°", true);
-                    field(app, ui, id, "render.spot_outer", "outer_half_angle_radians", &mut draft.outer_angle, 0.0..=90.0, 0.1, "°", true);
+                    vector_field(app, ui, id, "render.spot_axis", "emitted_axis", &mut draft.emitted_axis, -1e9..=1e9, Some(""));
+                    field(app, ui, id, "render.spot_inner", "inner_half_angle_radians", &mut draft.inner_angle, 0.0..=90.0, 0.1, Some("°"), true);
+                    field(app, ui, id, "render.spot_outer", "outer_half_angle_radians", &mut draft.outer_angle, 0.0..=90.0, 0.1, Some("°"), true);
                     note(app, ui, if gpu { "render.spot_gpu_help" } else { "render.spot_help" });
                 });
             }
@@ -1178,7 +1187,7 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, id: &str) {
                             &mut draft.reference,
                             draft.minimum..=1e6,
                             1.0,
-                            " mm",
+                            None,
                             true,
                         );
                         field(
@@ -1190,7 +1199,7 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, id: &str) {
                             &mut draft.minimum,
                             0.001..=draft.reference,
                             1.0,
-                            " mm",
+                            None,
                             true,
                         );
                     });
@@ -1286,6 +1295,8 @@ fn slider_field(
     });
 }
 
+/// Three coordinates with `suffix` behind them. None is for lengths: they stay in millimetres here
+/// and in the command, and the fields show and take them in the design's unit.
 #[allow(clippy::too_many_arguments)]
 fn vector_field(
     app: &mut SolveApp,
@@ -1295,16 +1306,20 @@ fn vector_field(
     key: &str,
     value: &mut [f64; 3],
     range: std::ops::RangeInclusive<f64>,
-    suffix: &str,
+    suffix: Option<&str>,
 ) {
     let label = app.tr_by_id(label).to_string();
+    let unit = crate::length_input::number_unit(app);
     // Each coordinate needs the full control column: three content-sized
     // DragValues can extend beyond a narrow inspector as their text grows.
     // Separate axis rows retain the standard parser, focus and accessible label.
     let mut changed = false;
     for ((index, component), axis) in value.iter_mut().enumerate().zip(["X", "Y", "Z"]) {
         ui_kit::row(ui, &format!("{label} {axis}"), |ui| {
-            let response = ui_kit::compact_number_field(ui, component, range.clone(), 0.1, suffix);
+            let response = match suffix {
+                Some(suffix) => ui_kit::compact_number_field(ui, component, range.clone(), 0.1, suffix),
+                None => ui_kit::compact_length_field(ui, component, range.clone(), 0.1, unit),
+            };
             crate::scenario::publish_target(&format!("render:light:{key}:{index}"), response.rect);
             changed |= accepted(&response);
         });
@@ -1322,6 +1337,7 @@ fn dispatch(app: &mut SolveApp, command: &str, id: Option<&str>, set: Option<Val
     }
 }
 
+/// One number with `suffix` behind it, or None for a length, as in [`vector_field`].
 #[allow(clippy::too_many_arguments)]
 fn field(
     app: &mut SolveApp,
@@ -1332,13 +1348,17 @@ fn field(
     value: &mut f64,
     range: std::ops::RangeInclusive<f64>,
     speed: f64,
-    suffix: &str,
+    suffix: Option<&str>,
     enabled: bool,
 ) {
     let label = app.tr_by_id(label).to_string();
+    let unit = crate::length_input::number_unit(app);
     ui.add_enabled_ui(enabled, |ui| {
         ui_kit::row(ui, &label, |ui| {
-            let response = ui_kit::number_field(ui, value, range.clone(), speed, suffix);
+            let response = match suffix {
+                Some(suffix) => ui_kit::number_field(ui, value, range.clone(), speed, suffix),
+                None => ui_kit::number_length_field(ui, value, range.clone(), speed, unit),
+            };
             crate::scenario::publish_target(&format!("render:light:{key}"), response.rect);
             if accepted(&response) && value.is_finite() && range.contains(value) {
                 let patch = if key == "distance_size" {

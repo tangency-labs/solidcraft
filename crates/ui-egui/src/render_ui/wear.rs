@@ -1,7 +1,7 @@
 //! The scene's wear stack. Edits retain the existing render draft and save path.
 use super::{
     ImageMethod,
-    effects::{failure, layer_actions, note, number},
+    effects::{failure, layer_actions, length, note, number},
     materials, studio,
 };
 use crate::{SolveApp, ui_kit};
@@ -85,7 +85,7 @@ fn layer_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::scenario::publish_target("render:aging-enabled", response.rect);
             number(app, ui, "render.layer_strength", &mut layer.strength, 0.0..=1.0, 0.01, "");
             number(app, ui, "render.aging_coverage", &mut layer.coverage, 0.0..=1.0, 0.01, "");
-            number(app, ui, "render.aging_scale", &mut layer.scale_mm, 0.01..=100000.0, 0.1, " mm");
+            length(app, ui, "render.aging_scale", &mut layer.scale_mm, 0.01..=100000.0, 0.1);
             let response = ui_kit::row(ui, tr!(app, "render.effects_seed"), |ui| ui_kit::number_field(ui, &mut layer.seed, 0..=65535, 1.0, ""));
             crate::scenario::publish_target("render:aging-seed", response.rect);
             let response = ui_kit::row(ui, tr!(app, "render.aging_color"), |ui| ui_kit::color_field(ui, &mut layer.color_srgb));

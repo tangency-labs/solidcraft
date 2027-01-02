@@ -6610,7 +6610,7 @@
   "render.aging_empty": "Ez dago zahartze-geruzarik: jatorrizko gainazalak ez dira aldatzen.",
   "render.aging_fading": "Koloregabetutako estaldura",
   "render.aging_grime": "Zikinkeria eta orbanak",
-  "render.aging_help": "Konbinatu zortzi geruza optiko arte, ordenan. Herdoila eta patina egindako itxurak dira, ez zahartze/korrosio-simulazioak. Eskala munduko milimetrotan dago. Ez da geometria, masa edo ingeniaritza-propietaterik aldatzen; beira eta agertoki pasiboak kanpoan geratzen dira.",
+  "render.aging_help": "Konbinatu zortzi geruza optiko arte, ordenan. Herdoila eta patina egindako itxurak dira, ez zahartze/korrosio-simulazioak. Ez da geometria, masa edo ingeniaritza-propietaterik aldatzen; beira eta agertoki pasiboak kanpoan geratzen dira.",
   "render.aging_metallic": "Geruzaren frakzio metalikoa",
   "render.aging_origin": "Eremuaren jatorria · munduko mm",
   "render.aging_patina": "Kobre-berde patina",

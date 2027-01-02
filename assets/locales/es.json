@@ -6608,7 +6608,7 @@
   "render.aging_empty": "Sin capas: se conservan las superficies originales.",
   "render.aging_fading": "Recubrimiento descolorido",
   "render.aging_grime": "Suciedad y manchas",
-  "render.aging_help": "Combina hasta ocho capas ópticas, en orden. Óxido y pátina son apariencias, no simulaciones de edad o corrosión. La escala usa milímetros globales. No cambian geometría, masa ni propiedades de ingeniería; vidrio y escenario quedan excluidos.",
+  "render.aging_help": "Combina hasta ocho capas ópticas, en orden. Óxido y pátina son apariencias, no simulaciones de edad o corrosión. No cambian geometría, masa ni propiedades de ingeniería; vidrio y escenario quedan excluidos.",
   "render.aging_metallic": "Fracción metálica de capa",
   "render.aging_origin": "Origen del campo · mm globales",
   "render.aging_patina": "Pátina verde de cobre",

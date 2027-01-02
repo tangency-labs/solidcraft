@@ -2635,7 +2635,7 @@ impl Expressions for DisplayUnits {
     }
 }
 
-/// Click a number field, do `edit` to it (text, `<end>`, `<back>`, `<up>` or `<down>`), then leave it with Enter. Returns the value after
+/// Click a number field, do `edit` to it (text, `<end>`, `<back>`, `<up>`, `<down>` or `<tab>`), then leave it with Enter. Returns the value after
 /// and whether any frame reported it changed.
 fn edit_number(value: f64, add: impl Fn(&mut Ui, &mut f64) -> egui::Response, handle: &str, edit: &[&str]) -> (f64, bool) {
     edit_number_in(crate::test_support::context(), value, add, handle, edit)
@@ -2661,6 +2661,7 @@ fn edit_number_in(ctx: egui::Context, value: f64, add: impl Fn(&mut Ui, &mut f64
             "<back>" => key(egui::Key::Backspace),
             "<up>" => key(egui::Key::ArrowUp),
             "<down>" => key(egui::Key::ArrowDown),
+            "<tab>" => key(egui::Key::Tab),
             text => vec![egui::Event::Text(text.into())],
         };
         frame(&ctx, events, &mut draw);
@@ -2722,6 +2723,183 @@ fn selecting_any_number_field_keeps_a_value_its_display_rounds() {
     for (name, handle, add) in cases {
         assert_eq!(edit_number(exact, add, handle, &[]), (exact, false), "{name}");
     }
+}
+
+/// #46405: a compact field shows 10.123456 as 10.123 until it has the keyboard. The click selected
+/// those six characters of the nine, and 1.5 typed over them became 1.5456.
+#[test]
+fn a_number_typed_over_a_compact_field_replaces_every_digit() {
+    let add = |ui: &mut Ui, value: &mut f64| compact_number_field(ui, value, -1e9..=1e9, 0.1, " mm");
+    for value in [10.0, 10.123456, -0.000123, 1234567.891, -999999999.125] {
+        assert_eq!(edit_number(value, add, "dialog:widget:Value", &["1.5"]).0, 1.5, "{value}");
+        assert_eq!(edit_number(value, add, "dialog:widget:Value", &[]), (value, false), "{value}: select and leave");
+    }
+}
+
+/// A click in a compact field that already has the keyboard puts the caret there and selects nothing.
+#[test]
+fn a_second_click_in_a_compact_field_keeps_its_digits() {
+    let ctx = context();
+    let mut value = 10.123456;
+    let mut draw = |ui: &mut Ui| {
+        row(ui, "Value", |ui| compact_number_field(ui, &mut value, -1e9..=1e9, 0.1, " mm"));
+    };
+    frame(&ctx, vec![], &mut draw);
+    let at = registry::rect_of("dialog:widget:Value").unwrap().center();
+    for _ in 0..2 {
+        frame(&ctx, pointer(at, true), &mut draw);
+        frame(&ctx, pointer(at, false), &mut draw);
+        // Half a second, so that the next click is not a double click.
+        for _ in 0..30 {
+            frame(&ctx, vec![], &mut draw);
+        }
+    }
+    frame(&ctx, vec![egui::Event::Text("7".into())], &mut draw);
+    assert_eq!(value.to_string().replacen('7', "", 1), "10.123456");
+}
+
+/// The text a field shows for `value` without the keyboard, with its unit.
+fn number_text(ctx: &egui::Context, value: f64, add: &dyn Fn(&mut Ui, &mut f64) -> egui::Response) -> String {
+    let mut value = value;
+    let output = frame_output(ctx, vec![], |ui| {
+        row(ui, "Value", |ui| add(ui, &mut value));
+    });
+    let field = registry::rect_of("dialog:widget:Value").unwrap();
+    let mut texts: Vec<_> = text_shapes(&output).filter(|text| field.contains(text.galley.rect.translate(text.pos.to_vec2()).center())).collect();
+    texts.sort_by(|a, b| a.pos.x.total_cmp(&b.pos.x));
+    texts.iter().map(|text| text.galley.text()).collect()
+}
+
+/// #46405: a length field of a design in millimetres looks as the number field with " mm" behind it.
+#[test]
+fn a_length_in_millimetres_looks_as_a_number_with_mm_behind_it() {
+    let mm = LengthUnit { name: "mm", decimals: 2 };
+    let cases: [(&str, &dyn Fn(&mut Ui, &mut f64) -> egui::Response, &dyn Fn(&mut Ui, &mut f64) -> egui::Response); 3] = [
+        ("number", &|ui, v| number_length_field(ui, v, -1e9..=1e9, 0.1, mm), &|ui, v| number_field(ui, v, -1e9..=1e9, 0.1, " mm")),
+        ("preserving", &|ui, v| number_length_field_preserving(ui, v, 0.0..=5.0, 0.01, mm), &|ui, v| {
+            number_field_preserving(ui, v, 0.0..=5.0, 0.01, " mm")
+        }),
+        ("compact", &|ui, v| compact_length_field(ui, v, -1e9..=1e9, 0.1, mm), &|ui, v| compact_number_field(ui, v, -1e9..=1e9, 0.1, " mm")),
+    ];
+    for (name, length, number) in cases {
+        for value in [0.0, 0.1, 0.0001, 10.0, 10.123456, -1234.5, 1234567.891] {
+            let plain = number_text(&context(), value, number);
+            assert!(plain.ends_with(" mm"), "{name}: {plain}");
+            assert_eq!(number_text(&units_context(1.0, "mm"), value, length), plain, "{name} {value}");
+            assert_eq!(number_text(&context(), value, length), plain, "{name} {value} without a host");
+        }
+    }
+}
+
+/// #46405: in a design in inches the field shows and takes inches, and its value stays millimetres.
+#[test]
+fn a_length_kept_in_millimetres_is_shown_and_typed_in_the_designs_unit() {
+    let inch = LengthUnit { name: "in", decimals: 4 };
+    let cases: [(&str, &dyn Fn(&mut Ui, &mut f64) -> egui::Response); 3] = [
+        ("number", &|ui, v| number_length_field(ui, v, -1e6..=1e6, 0.1, inch)),
+        ("preserving", &|ui, v| number_length_field_preserving(ui, v, -1e6..=1e6, 0.1, inch)),
+        ("compact", &|ui, v| compact_length_field(ui, v, -1e6..=1e6, 0.1, inch)),
+    ];
+    for (name, add) in cases {
+        let ctx = || units_context(1.0 / 25.4, "in");
+        assert_eq!(number_text(&ctx(), 10.0, add), "0.3937 in", "{name}");
+        let run = |edit: &[&str]| edit_number_in(ctx(), 10.0, add, "dialog:widget:Value", edit);
+        assert_eq!(run(&[]), (10.0, false), "{name}: select and leave");
+        let (typed, changed) = run(&["0.5"]);
+        assert!((typed - 12.7).abs() < 1e-9 && changed, "{name}: {typed}");
+    }
+}
+
+/// #46405: `20 mm` typed a key at a time is `20 m` on the way. An owner that saves at every key does
+/// not get 20 m then, and `20 m` is taken when the field is left. A number alone counts at every key.
+#[test]
+fn a_length_waits_for_a_unit_that_may_go_on_until_the_field_is_left() {
+    let mm = LengthUnit { name: "mm", decimals: 2 };
+    let cases: [(&str, &dyn Fn(&mut Ui, &mut f64) -> egui::Response); 3] = [
+        ("number", &|ui, v| number_length_field(ui, v, -1e6..=1e6, 0.1, mm)),
+        ("preserving", &|ui, v| number_length_field_preserving(ui, v, -1e6..=1e6, 0.1, mm)),
+        ("compact", &|ui, v| compact_length_field(ui, v, -1e6..=1e6, 0.1, mm)),
+    ];
+    for (name, add) in cases {
+        // Every value the owner of the field sees while `edit` is typed and after it is left.
+        let values = |edit: &[&str]| {
+            let ctx = context();
+            install_expressions(&ctx, std::sync::Arc::new(UnitExpressions));
+            let seen = RefCell::new(Vec::new());
+            let record = |ui: &mut Ui, value: &mut f64| {
+                let response = add(ui, value);
+                seen.borrow_mut().push(*value);
+                response
+            };
+            edit_number_in(ctx, 5.0, record, "dialog:widget:Value", edit);
+            let mut seen = seen.into_inner();
+            seen.dedup();
+            seen
+        };
+        assert_eq!(values(&["2", "0", " ", "m", "m"]), [5.0, 2.0, 20.0], "{name}");
+        assert_eq!(values(&["2", "0", " ", "m"]), [5.0, 2.0, 20.0, 20000.0], "{name}: Enter");
+        assert_eq!(values(&["2", "0", " ", "m", "<tab>"]), [5.0, 2.0, 20.0, 20000.0], "{name}: Tab");
+        assert_eq!(values(&["1", ".", "5"]), [5.0, 1.0, 1.5], "{name}");
+    }
+}
+
+/// #46405: Enter answers a review before its fields are drawn. `20 m` in the field in use is in the answer.
+#[test]
+fn enter_in_a_review_takes_the_length_being_typed() {
+    let ctx = context();
+    install_expressions(&ctx, std::sync::Arc::new(UnitExpressions));
+    let (extent, answer) = (Cell::new(5.0), Cell::new(Action::None));
+    let draw = |events: Vec<egui::Event>| {
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0)));
+        let _ = raw_frame(&ctx, egui::RawInput { screen_rect, events, focused: true, ..Default::default() }, |ui| {
+            registry::clear_handles();
+            let review = ReviewAndApply {
+                title: "Review light rig",
+                name: "Soft rig",
+                subtitle: "Whole scene",
+                replaces_label: "Replaces",
+                replaces: "Lighting",
+                kept_label: "Keeps",
+                kept: "Camera",
+                acknowledgement: "Replace the lighting",
+                acknowledge_handle: "review:acknowledge",
+                apply: "Apply",
+                secondary: None,
+                notice: None,
+            };
+            let (_, action) = review.show(ui.ctx(), true, &mut true, |ui| {
+                let mut value = extent.get();
+                row(ui, "Value", |ui| number_length_field(ui, &mut value, 0.0..=1e6, 1.0, LengthUnit { name: "mm", decimals: 2 }));
+                extent.set(value);
+            });
+            answer.set(action);
+        });
+    };
+    for _ in 0..5 {
+        draw(vec![]);
+    }
+    let at = registry::rect_of("dialog:widget:Value").unwrap().center();
+    draw(pointer(at, true));
+    draw(pointer(at, false));
+    draw(vec![]);
+    for text in ["2", "0", " ", "m"] {
+        draw(vec![egui::Event::Text(text.into())]);
+    }
+    assert_eq!(extent.get(), 20.0);
+    assert!(answer.get() == Action::None);
+    draw(key(egui::Key::Enter));
+    assert_eq!(extent.get(), 20000.0);
+    assert!(answer.get() == Action::Ok);
+}
+
+/// A caustic of 3.5 mm in a design in metres with two decimals is not 0.00 m.
+#[test]
+fn a_length_too_small_for_the_designs_decimals_keeps_three_digits() {
+    let metre = LengthUnit { name: "m", decimals: 2 };
+    let text = |mm: f64| number_text(&units_context(0.001, "m"), mm, &|ui, v| number_length_field(ui, v, 0.0..=1e6, 0.1, metre));
+    assert_eq!(text(3.5), "0.0035 m");
+    assert_eq!(text(0.0), "0.00 m");
+    assert_eq!(text(1250.0), "1.25 m");
 }
 
 /// An arrow-key step is kept when the field is left, even where its text is the text the field

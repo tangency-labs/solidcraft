@@ -2544,7 +2544,7 @@
   "render.aging_empty": "Nincs öregítési réteg: az eredeti felületek változatlanok maradnak.",
   "render.aging_fading": "Kifakult bevonat",
   "render.aging_grime": "Szennyeződés és foltosodás",
-  "render.aging_help": "Legfeljebb nyolc optikai réteg kombinálható, sorrendben. A rozsda és a patina szerkesztett megjelenések, nem kor- vagy korróziószimulációk. A léptéket világ-milliméterben kell megadni. A program nem módosít geometriát, tömeget vagy mérnöki tulajdonságot; az üveg és a passzív díszletek ki vannak zárva.",
+  "render.aging_help": "Legfeljebb nyolc optikai réteg kombinálható, sorrendben. A rozsda és a patina szerkesztett megjelenések, nem kor- vagy korróziószimulációk. A program nem módosít geometriát, tömeget vagy mérnöki tulajdonságot; az üveg és a passzív díszletek ki vannak zárva.",
   "render.aging_metallic": "Réteg fémes hányada",
   "render.aging_origin": "Mező origója · világ mm",
   "render.aging_patina": "Rézzöld patina",

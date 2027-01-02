@@ -8784,6 +8784,230 @@ fn render_lighting_hostile_numeric_edits_refuse_without_panics_or_partial_state(
     assert!(crate::scenario::rect_of("render:light:editor").is_some());
 }
 
+/// What the number field published as `target` reads among `shapes`: its number and the unit behind it.
+fn field_text(shapes: &[egui::epaint::ClippedShape], target: &str) -> String {
+    let field = crate::scenario::rect_of(target).unwrap_or_else(|| panic!("{target} is not drawn"));
+    let mut texts: Vec<_> = shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if field.contains(text.galley.rect.translate(text.pos.to_vec2()).center()) => Some(text),
+            _ => None,
+        })
+        .collect();
+    texts.sort_by(|a, b| a.pos.x.total_cmp(&b.pos.x));
+    texts.iter().map(|text| text.galley.text()).collect()
+}
+
+/// #46405: a light's lengths are shown and typed in the design's unit and stay millimetres in the
+/// document. A number typed over a position replaces all of it, also the digits the field had not shown.
+#[test]
+fn a_lights_lengths_follow_the_designs_unit() {
+    use solidcraft_engine::schema::render_lights::Geometry;
+    for (units, mm) in [("mm", 1.0), ("in", 25.4)] {
+        let mut h = render_lights_fixture();
+        h.call("ui.resize", json!({"width":1440,"height":3000}));
+        h.app.run("document.units", json!({"units":units})).unwrap();
+        setups::load(&mut h.app);
+        light::edit(&mut h.app, "render.lights.add", None, Some(json!({"kind":"point"}))).unwrap();
+        let set = json!({"position_mm":[10,25.4,123.456789],"reference_distance_mm":254});
+        light::edit(&mut h.app, "render.lights.set", Some("point:0"), Some(set)).unwrap();
+        h.frames(3);
+        let shown = ["position_mm:0", "position_mm:1", "reference_distance_mm"].map(|key| field_text(&h.shapes, &format!("render:light:{key}")));
+        if units == "in" {
+            assert_eq!(shown, ["0.3937 in", "1.000 in", "10.000 in"]);
+        } else {
+            assert!(shown.iter().all(|text| text.ends_with(" mm")), "{shown:?}");
+        }
+        let type_over = |h: &mut Harness, key: &str, text: Option<&str>| {
+            h.step(&json!({"click":{"handle":format!("render:light:{key}")}})).unwrap();
+            if let Some(text) = text {
+                h.step(&json!({"text":text})).unwrap();
+            }
+            h.step(&json!({"key":"Enter"})).unwrap();
+            h.frames(3);
+        };
+        let before = h.app.session.doc.clone();
+        type_over(&mut h, "position_mm:0", None);
+        type_over(&mut h, "reference_distance_mm", None);
+        assert!(Arc::ptr_eq(&before, &h.app.session.doc), "{units}: selecting a length and leaving it edits nothing");
+        type_over(&mut h, "position_mm:2", Some("1.5"));
+        type_over(&mut h, "position_mm:0", Some("20 mm"));
+        type_over(&mut h, "reference_distance_mm", Some("3"));
+        let source = light::rows(&h.app).unwrap().into_iter().find(|light| light.id == "point:0").unwrap();
+        let Geometry::Point { position_mm, reference_distance_mm, .. } = source.geometry else { panic!("point") };
+        for (value, expected) in position_mm.into_iter().zip([20.0, 25.4, 1.5 * mm]).chain([(reference_distance_mm, 3.0 * mm)]) {
+            assert!((value - expected).abs() < 1e-9, "{units}: {position_mm:?} {reference_distance_mm}");
+        }
+    }
+}
+
+/// #46405: a light is saved at every key, and `20 mm` typed a key at a time is `20 m` on the way.
+/// That is never saved, nor an undo step. `20 m` is taken when the field is left.
+#[test]
+fn a_unit_being_typed_does_not_move_a_light() {
+    use solidcraft_engine::schema::render_lights::Geometry;
+    let mut h = render_lights_fixture();
+    h.call("ui.resize", json!({"width":1440,"height":3000}));
+    h.app.run("document.units", json!({"units":"mm"})).unwrap();
+    setups::load(&mut h.app);
+    light::edit(&mut h.app, "render.lights.add", None, Some(json!({"kind":"point"}))).unwrap();
+    light::edit(&mut h.app, "render.lights.set", Some("point:0"), Some(json!({"position_mm":[10,0,0]}))).unwrap();
+    h.frames(3);
+    // The light's position in every undo step that has it, then in the design.
+    let positions = |h: &Harness| -> Vec<[f64; 3]> {
+        let designs = h.app.session.undo.iter().map(|step| &step.doc).chain([&h.app.session.doc]);
+        designs
+            .filter_map(|doc| doc.render.setups.get("Studio"))
+            .flat_map(|setup| solidcraft_engine::render_lights::inspect(setup).unwrap())
+            .filter_map(|light| match light.geometry {
+                Geometry::Point { position_mm, .. } => Some(position_mm),
+                _ => None,
+            })
+            .collect()
+    };
+    let type_keys = |h: &mut Harness, axis: usize, keys: &[&str]| {
+        h.step(&json!({"click":{"handle":format!("render:light:position_mm:{axis}")}})).unwrap();
+        for key in keys {
+            h.step(&json!({"text":key})).unwrap();
+            h.frames(2);
+            let seen = positions(h);
+            assert!(seen.iter().all(|position| position[axis] != 20000.0), "{key:?}: {seen:?}");
+        }
+    };
+    type_keys(&mut h, 0, &["2", "0", " ", "m", "m"]);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    let seen = positions(&h);
+    assert!(seen.iter().all(|position| position[0] != 20000.0), "{seen:?}");
+    assert_eq!(seen.last(), Some(&[20.0, 0.0, 0.0]));
+    type_keys(&mut h, 1, &["2", "0", " ", "m"]);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert_eq!(positions(&h).last(), Some(&[20.0, 20000.0, 0.0]), "Enter");
+    type_keys(&mut h, 2, &["2", "0", " ", "m"]);
+    h.step(&json!({"click":{"handle":"render:light:position_mm:0"}})).unwrap();
+    h.frames(3);
+    assert_eq!(positions(&h).last(), Some(&[20.0, 20000.0, 20000.0]), "a click on another field");
+}
+
+/// A frame of one editor alone.
+fn editor_frame(h: &mut Harness, events: Vec<egui::Event>, editor: fn(&mut SolveApp, &mut egui::Ui)) -> Vec<egui::epaint::ClippedShape> {
+    crate::scenario::clear_handles();
+    let mut output = h.ctx.run_ui(
+        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 3000.0))), events, ..Default::default() },
+        |ui| editor(&mut h.app, ui),
+    );
+    output.textures_delta.clear();
+    output.shapes
+}
+
+fn editor_click(h: &mut Harness, target: &str, editor: fn(&mut SolveApp, &mut egui::Ui)) {
+    let at = crate::scenario::rect_of(target).unwrap_or_else(|| panic!("{target} is not drawn")).center();
+    editor_frame(h, crate::test_support::pointer(at, true), editor);
+    editor_frame(h, crate::test_support::pointer(at, false), editor);
+    for _ in 0..30 {
+        editor_frame(h, vec![], editor);
+    }
+}
+
+/// #46405: the other length fields of the Render workspace, all kept in millimetres.
+#[test]
+fn render_lengths_outside_the_light_editor_follow_the_designs_unit() {
+    use solidcraft_engine::render::job::aging::{AgingKind, AgingLayer};
+    type Editor = fn(&mut SolveApp, &mut egui::Ui);
+    fn bind(app: &mut SolveApp, edit: fn(&mut materials::Binding)) {
+        let target = materials::read_targets(app).unwrap().remove(0);
+        let mut binding = materials::Binding::new(target, app);
+        edit(&mut binding);
+        app.render_workspace.view.materials.enabled = true;
+        app.render_workspace.view.materials.bindings = vec![binding];
+    }
+    let material: Editor = |app, ui| materials::selection_controls(app, ui, Some("Board"));
+    let review: Editor = |app, ui| library::review::dialog(app, ui.ctx());
+    for units in ["in", "mm"] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":20,"width":10,"height":5,"body_name":"Board"})).unwrap();
+        h.app.run("document.units", json!({"units":units})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        select_image_method(&mut h.app, ImageMethod::GpuRaytrace);
+        h.frames(3);
+        let gap = format!("dialog:widget:{}", h.app.tr_by_id("render.environment.gap"));
+        let origin = format!("dialog:vector:{}:0", h.app.tr_by_id("render.appearance_editor.origin"));
+        // The editor, the section to open in it, what it needs to show the field, and the field.
+        let cases: [(Editor, Option<&str>, fn(&mut SolveApp), &str); 8] = [
+            (
+                review,
+                None,
+                |app| {
+                    let mut view = library::View::default();
+                    library::choose(app, &mut view, "rigs", "RIG-002").unwrap();
+                    library::review::light(app, &view, "RIG-002").unwrap();
+                },
+                "render:review:center:1",
+            ),
+            (review, None, |_| {}, "render:review:extent"),
+            (environment::editor, None, |app| app.render_workspace.view.library.review = None, &gap),
+            (transport::glass_controls, None, |app| app.render_workspace.view.studio.caustics = Some(Default::default()), "render:caustics:radius"),
+            (
+                wear::controls,
+                None,
+                |app| app.render_workspace.view.studio.aging.push(AgingLayer::preset(AgingKind::Dust)).unwrap(),
+                "render.aging_scale",
+            ),
+            (
+                material,
+                Some("render.appearance_editor.glass"),
+                |app| {
+                    bind(app, |binding| {
+                        binding.glass_enabled = true;
+                        binding.glass.boundary = materials::Boundary::Thin;
+                    })
+                },
+                "render:glass:thickness-field",
+            ),
+            (
+                material,
+                Some("render.appearance_editor.coat"),
+                |app| {
+                    bind(app, |binding| {
+                        binding.coat_enabled = true;
+                        binding.coat.flakes_enabled = true;
+                    })
+                },
+                "render:flakes:size",
+            ),
+            (material, Some("render.appearance_editor.maps"), |app| bind(app, |binding| binding.maps_enabled = true), &origin),
+        ];
+        for (editor, section, prepare, target) in cases {
+            prepare(&mut h.app);
+            for _ in 0..30 {
+                editor_frame(&mut h, vec![], editor);
+            }
+            if let Some(section) = section {
+                let section = format!("dialog:section:{}", h.app.tr_by_id(section));
+                editor_click(&mut h, &section, editor);
+            }
+            let shown = field_text(&editor_frame(&mut h, vec![], editor), target);
+            assert!(shown.ends_with(if units == "in" { " in" } else { "mm" }), "{units}, {target}: {shown}");
+            editor_click(&mut h, target, editor);
+            let typed = if units == "in" { "10 mm" } else { "10" };
+            editor_frame(&mut h, vec![egui::Event::Text(typed.into())], editor);
+            h.ctx.memory_mut(|memory| {
+                if let Some(field) = memory.focused() {
+                    memory.surrender_focus(field);
+                }
+            });
+            editor_frame(&mut h, vec![], editor);
+            let shown = field_text(&editor_frame(&mut h, vec![], editor), target);
+            if units == "in" {
+                assert_eq!(shown, "0.3937 in", "{target}");
+            } else {
+                assert_eq!(shown.trim_end_matches("mm").trim().parse::<f64>(), Ok(10.0), "{target}: {shown}");
+            }
+        }
+    }
+}
+
 #[test]
 fn render_lighting_shadow_edits_are_undoable_and_preset_reviews_reject_changed_drafts() {
     let mut h = render_lights_fixture();

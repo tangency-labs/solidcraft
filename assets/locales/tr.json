@@ -5644,7 +5644,7 @@
   "render.aging_empty": "Yaşlanma katmanı yok: orijinal yüzeyler değişmeden kalır.",
   "render.aging_fading": "Solmuş kaplama",
   "render.aging_grime": "Kir ve lekelenme",
-  "render.aging_help": "Sırayla en fazla sekiz optik katman birleştirin. Pas ve patina oluşturulmuş görünümlerdir, yaş/korozyon simülasyonu değildir. Ölçek dünya milimetresidir. Geometri, kütle veya mühendislik özelliği değiştirilmez; cam ve pasif aşamalar hariçtir.",
+  "render.aging_help": "Sırayla en fazla sekiz optik katman birleştirin. Pas ve patina oluşturulmuş görünümlerdir, yaş/korozyon simülasyonu değildir. Geometri, kütle veya mühendislik özelliği değiştirilmez; cam ve pasif aşamalar hariçtir.",
   "render.aging_metallic": "Katman metalik oranı",
   "render.aging_origin": "Alan başlangıcı · dünya mm",
   "render.aging_patina": "Bakır yeşili patina",

@@ -237,18 +237,19 @@ pub(in crate::render_workspace) fn dialog(app: &mut SolveApp, ctx: &egui::Contex
         }
         match draft.variant {
             "rig" => {
+                let unit = crate::length_input::number_unit(app);
                 let mut changed = false;
                 ui_kit::row(ui, tr!(app, "render.stage_panels.centre"), |ui| {
                     ui.horizontal(|ui| {
                         for (axis, coordinate) in draft.center.iter_mut().enumerate() {
-                            let field = ui_kit::number_field(ui, coordinate, -1e12..=1e12, 1.0, " mm");
+                            let field = ui_kit::number_length_field(ui, coordinate, -1e12..=1e12, 1.0, unit);
                             changed |= field.changed();
                             crate::scenario::publish_target(&format!("render:review:center:{axis}"), field.rect);
                         }
                     });
                 });
                 ui_kit::row(ui, tr!(app, "render.stage_panels.extent"), |ui| {
-                    let field = ui_kit::number_field(ui, &mut draft.extent, 0.001..=1e6, 1.0, " mm");
+                    let field = ui_kit::number_length_field(ui, &mut draft.extent, 0.001..=1e6, 1.0, unit);
                     changed |= field.changed();
                     crate::scenario::publish_target("render:review:extent", field.rect);
                 });

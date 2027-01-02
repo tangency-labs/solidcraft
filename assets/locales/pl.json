@@ -6161,7 +6161,7 @@
   "render.aging_empty": "Brak warstw postarzenia: oryginalne powierzchnie pozostają bez zmian.",
   "render.aging_fading": "Wyblakła powłoka",
   "render.aging_grime": "Brud i plamy",
-  "render.aging_help": "Połącz do ośmiu warstw optycznych, w kolejności. Rdza i patyna to przygotowane wyglądy, a nie symulacje starzenia ani korozji. Skala jest w milimetrach świata. Geometria, masa ani właściwości inżynierskie się nie zmieniają; szkło i pasywne elementy scenografii są pomijane.",
+  "render.aging_help": "Połącz do ośmiu warstw optycznych, w kolejności. Rdza i patyna to przygotowane wyglądy, a nie symulacje starzenia ani korozji. Geometria, masa ani właściwości inżynierskie się nie zmieniają; szkło i pasywne elementy scenografii są pomijane.",
   "render.aging_metallic": "Udział metaliczności warstwy",
   "render.aging_origin": "Początek wzoru · mm świata",
   "render.aging_patina": "Zielona patyna miedzi",

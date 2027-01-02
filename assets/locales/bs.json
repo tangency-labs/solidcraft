@@ -2536,7 +2536,7 @@
   "render.aging_empty": "Nema slojeva starenja: izvorne površine ostaju nepromijenjene.",
   "render.aging_fading": "Izblijedjeli premaz",
   "render.aging_grime": "Prljavština i mrlje",
-  "render.aging_help": "Kombinujte do osam optičkih slojeva, redom. Rđa i patina su autorski izgledi, a ne simulacije starenja ili korozije. Razmjer je u svjetskim milimetrima. Ne mijenjaju se geometrija, masa niti inženjerska svojstva; staklo i pasivne scene su isključeni.",
+  "render.aging_help": "Kombinujte do osam optičkih slojeva, redom. Rđa i patina su autorski izgledi, a ne simulacije starenja ili korozije. Ne mijenjaju se geometrija, masa niti inženjerska svojstva; staklo i pasivne scene su isključeni.",
   "render.aging_metallic": "Metalni udio sloja",
   "render.aging_origin": "Ishodište polja · svjetski mm",
   "render.aging_patina": "Bakarnozelena patina",

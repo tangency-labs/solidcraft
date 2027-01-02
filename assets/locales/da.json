@@ -5222,7 +5222,7 @@
   "render.aging_empty": "Ingen ældningslag: de oprindelige overflader forbliver uændrede.",
   "render.aging_fading": "Falmet belægning",
   "render.aging_grime": "Snavs og pletter",
-  "render.aging_help": "Kombinér op til otte optiske lag i rækkefølge. Rust og patina er designede udseender, ikke simuleringer af ældning eller korrosion. Skalaen er i mm i verdenskoordinater. Ingen geometri, masse eller teknisk egenskab ændres; glas og passive kulisser er udeladt.",
+  "render.aging_help": "Kombinér op til otte optiske lag i rækkefølge. Rust og patina er designede udseender, ikke simuleringer af ældning eller korrosion. Ingen geometri, masse eller teknisk egenskab ændres; glas og passive kulisser er udeladt.",
   "render.aging_metallic": "Lagets metalliske andel",
   "render.aging_origin": "Feltets nulpunkt · mm i verdenskoordinater",
   "render.aging_patina": "Kobbergrøn patina",

@@ -2537,7 +2537,7 @@
   "render.aging_empty": "Tiada lapisan penuaan: permukaan asal kekal tidak berubah.",
   "render.aging_fading": "Salutan pudar",
   "render.aging_grime": "Kotoran & kesan noda",
-  "render.aging_help": "Gabungkan sehingga lapan lapisan optik, mengikut urutan. Karat dan patina ialah penampilan yang direka, bukan simulasi usia/kakisan. Skala dalam milimeter dunia. Tiada geometri, jisim atau sifat kejuruteraan diubah; kaca dan pentas pasif dikecualikan.",
+  "render.aging_help": "Gabungkan sehingga lapan lapisan optik, mengikut urutan. Karat dan patina ialah penampilan yang direka, bukan simulasi usia/kakisan. Tiada geometri, jisim atau sifat kejuruteraan diubah; kaca dan pentas pasif dikecualikan.",
   "render.aging_metallic": "Pecahan logam lapisan",
   "render.aging_origin": "Titik asal medan · mm dunia",
   "render.aging_patina": "Patina hijau kuprum",

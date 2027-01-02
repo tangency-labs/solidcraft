@@ -3354,10 +3354,92 @@ pub fn password_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str)
     response
 }
 
+/// The unit a number field shows and reads a length in, which its owner keeps in millimetres.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LengthUnit {
+    /// A design unit: mm, cm, m, in or ft.
+    pub name: &'static str,
+    /// The places a length is shown with. A design in millimetres keeps the places the field's
+    /// `speed` gives.
+    pub decimals: u8,
+}
+
+/// What a bounded number field writes behind its number.
+#[derive(Clone, Copy)]
+enum NumberUnit<'a> {
+    Suffix(&'a str),
+    Length(LengthUnit),
+}
+
+/// How a bounded number field writes and reads its value.
+#[derive(Clone)]
+struct NumberText {
+    suffix: String,
+    /// What the field shows for a value of 1: units per millimetre for a length, else 1.
+    scale: f64,
+    /// The host's expressions and the unit of a length.
+    length: Option<(Arc<dyn Expressions>, LengthUnit)>,
+}
+
+impl NumberText {
+    fn new(ctx: &egui::Context, unit: NumberUnit<'_>) -> Self {
+        let unit = match unit {
+            NumberUnit::Suffix(suffix) => return Self { suffix: suffix.to_owned(), scale: 1.0, length: None },
+            NumberUnit::Length(unit) => unit,
+        };
+        let Some(host) = expressions(ctx) else {
+            return Self { suffix: " mm".to_owned(), scale: 1.0, length: None };
+        };
+        let (scale, name) = host.unit_scale(unit.name);
+        Self { suffix: format!(" {name}"), scale, length: Some((host, LengthUnit { name, ..unit })) }
+    }
+
+    /// The millimetre length `mm` in another unit with the design's decimals. One that would read 0
+    /// gets three significant digits: 3.5 mm is 0.0035 m, not 0.00 m. None for a number without a
+    /// unit and in millimetres, which the field writes itself.
+    fn in_unit(&self, mm: f64) -> Option<String> {
+        let (host, unit) = self.length.as_ref().filter(|_| self.scale != 1.0)?;
+        let text = host.length_number(mm, unit.name, unit.decimals);
+        if mm == 0.0 || parse_number(&text) != Some(0.0) {
+            return Some(text);
+        }
+        Some(format!("{:.2e}", mm * self.scale).parse::<f64>().map_or(text, |short| short.to_string()))
+    }
+
+    /// Every digit of `value`. A converted length has twelve, so the noise of the conversion
+    /// (0.30000000000000004) does not show.
+    fn every_digit(&self, value: f64) -> String {
+        if self.scale == 1.0 {
+            return value.to_string();
+        }
+        let shown = value * self.scale;
+        format!("{shown:.11e}").parse::<f64>().unwrap_or(shown).to_string()
+    }
+
+    /// The value typed as `text`: a number in the unit shown, or for a length also one with a unit.
+    fn read(&self, text: &str) -> Option<f64> {
+        let number = parse_number(text).map(|number| number / self.scale);
+        number.or_else(|| self.length.as_ref().and_then(|(host, _)| host.parse_length_mm(text, self.scale)))
+    }
+
+    /// Whether the unit at the end of `text` may still go on, as `20 m` does to `20 mm`.
+    fn unit_may_go_on(&self, text: &str) -> bool {
+        self.length.as_ref().is_some_and(|(host, _)| super::value_focus::pending_unit(host.as_ref(), text))
+    }
+}
+
 /// Bounded integer or decimal preference with its original drag step and unit suffix.
 /// Tokens: scope control/font tokens. Values and limits are caller data.
 pub fn number_field<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, speed: f64, suffix: &str) -> Response {
-    bounded_number_field(ui, value, range, speed, suffix, true, false)
+    bounded_number_field(ui, value, range, speed, NumberUnit::Suffix(suffix), true, false)
+}
+
+/// [`number_field`] for a length the caller keeps in millimetres, shown and typed in `unit`. A
+/// length typed with a unit ("10 mm", "0.5 in") keeps its own. A unit that may still go on ("20 m"
+/// on the way to "20 mm") is taken when the field is left. `range` and `speed` are in
+/// millimetres. In millimetres it looks as [`number_field`] with the suffix " mm" does.
+pub fn number_length_field(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusive<f64>, speed: f64, unit: LengthUnit) -> Response {
+    bounded_number_field(ui, value, range, speed, NumberUnit::Length(unit), true, false)
 }
 
 /// A bounded editor that preserves an existing out-of-range value until the person edits it.
@@ -3370,12 +3452,22 @@ pub fn number_field_preserving<T: egui::emath::Numeric>(
     speed: f64,
     suffix: &str,
 ) -> Response {
-    bounded_number_field(ui, value, range, speed, suffix, false, false)
+    bounded_number_field(ui, value, range, speed, NumberUnit::Suffix(suffix), false, false)
+}
+
+/// [`number_field_preserving`] for a length, as [`number_length_field`].
+pub fn number_length_field_preserving(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusive<f64>, speed: f64, unit: LengthUnit) -> Response {
+    bounded_number_field(ui, value, range, speed, NumberUnit::Length(unit), false, false)
 }
 
 /// A number editor for narrow columns that displays large magnitudes in scientific notation.
 pub fn compact_number_field(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusive<f64>, speed: f64, suffix: &str) -> Response {
-    bounded_number_field(ui, value, range, speed, suffix, true, true)
+    bounded_number_field(ui, value, range, speed, NumberUnit::Suffix(suffix), true, true)
+}
+
+/// [`compact_number_field`] for a length, as [`number_length_field`].
+pub fn compact_length_field(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusive<f64>, speed: f64, unit: LengthUnit) -> Response {
+    bounded_number_field(ui, value, range, speed, NumberUnit::Length(unit), true, true)
 }
 
 fn bounded_number_field<T: egui::emath::Numeric>(
@@ -3383,7 +3475,7 @@ fn bounded_number_field<T: egui::emath::Numeric>(
     value: &mut T,
     range: std::ops::RangeInclusive<T>,
     speed: f64,
-    suffix: &str,
+    unit: NumberUnit<'_>,
     clamp_existing: bool,
     compact: bool,
 ) -> Response {
@@ -3415,22 +3507,38 @@ fn bounded_number_field<T: egui::emath::Numeric>(
             }
         }
     }
-    let widget = egui::DragValue::new(value).range(range).clamp_existing_to_range(clamp_existing).speed(speed).suffix(suffix);
-    let mut response = if compact {
-        let ctx = ui.ctx().clone();
-        let format = move |value: f64, decimals| {
-            if ctx.memory(|memory| memory.has_focus(id)) {
-                value.to_string()
-            } else if value.abs() >= 1e6 {
-                format!("{value:.3e}")
-            } else {
-                egui::emath::format_with_decimals_in_range(value, decimals)
-            }
-        };
-        super::add_number(ui, widget, format, parse_number)
-    } else {
-        super::add_plain_number(ui, widget, parse_number)
+    let text = NumberText::new(ui.ctx(), unit);
+    let widget = egui::DragValue::new(value).range(range).clamp_existing_to_range(clamp_existing).speed(speed).suffix(text.suffix.as_str());
+    let editing = ui.memory(|memory| memory.has_focus(id));
+    let (ctx, plain) = (ui.ctx().clone(), ui.style().number_formatter.clone());
+    let (written, read) = (text.clone(), text.clone());
+    let format = move |value: f64, decimals: std::ops::RangeInclusive<usize>| {
+        if compact && ctx.memory(|memory| memory.has_focus(id)) {
+            written.every_digit(value)
+        } else if compact && (value * written.scale).abs() >= 1e6 {
+            format!("{:.3e}", value * written.scale)
+        } else if let Some(length) = written.in_unit(value) {
+            length
+        } else if compact {
+            egui::emath::format_with_decimals_in_range(value, decimals)
+        } else {
+            plain.format(value, decimals)
+        }
     };
+    let typing = ui.ctx().clone();
+    let parse = move |typed: &str| {
+        // A light is saved at every key, so `20 mm` must not be 20 m on the way (#46405). egui reads
+        // the text once more when the field has lost the keyboard: a unit that ends there is taken then.
+        if read.unit_may_go_on(typed) && typing.memory(|memory| memory.has_focus(id)) { None } else { read.read(typed) }
+    };
+    let mut response = super::add_number(ui, widget, format, parse);
+    // The click selected as many characters as the rounded text has. From now on the field shows
+    // every digit, so select those (#46405).
+    if compact && !editing && response.clicked() {
+        let mut state = egui::TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(&text.every_digit(value.to_f64()))));
+        state.store(ui.ctx(), response.id);
+    }
     if step_changed {
         response.mark_changed();
     }
@@ -3479,6 +3587,15 @@ fn step_whole(now: f64, lo: f64, hi: f64, delta: i64) -> Option<f64> {
 /// Each field retains the standard parser, bevel and focus behaviour. Tokens:
 /// number_field typography/chrome and the enclosing row's spacing.
 pub fn vector3_field(ui: &mut Ui, values: &mut [f64; 3], range: std::ops::RangeInclusive<f64>, suffix: &str) -> bool {
+    vector3(ui, values, |ui, value| number_field(ui, value, range.clone(), 0.01, suffix))
+}
+
+/// [`vector3_field`] for lengths, as [`number_length_field`].
+pub fn vector3_length_field(ui: &mut Ui, values: &mut [f64; 3], range: std::ops::RangeInclusive<f64>, unit: LengthUnit) -> bool {
+    vector3(ui, values, |ui, value| number_length_field(ui, value, range.clone(), 0.01, unit))
+}
+
+fn vector3(ui: &mut Ui, values: &mut [f64; 3], field: impl Fn(&mut Ui, &mut f64) -> Response) -> bool {
     let mut changed = false;
     let label = super::layout::label(ui).to_owned();
     ui.columns(3, |columns| {
@@ -3487,7 +3604,7 @@ pub fn vector3_field(ui: &mut Ui, values: &mut [f64; 3], range: std::ops::RangeI
             ui.spacing_mut().text_edit_width = width;
             ui.spacing_mut().interact_size.x = width;
             ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
-            let response = number_field(ui, value, range.clone(), 0.01, suffix);
+            let response = field(ui, value);
             solidcraft_ui_registry::publish_target(&format!("dialog:vector:{label}:{axis}"), response.rect);
             changed |= response.changed();
         }

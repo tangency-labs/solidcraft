@@ -18,6 +18,12 @@ pub(super) fn number(app: &SolveApp, ui: &mut egui::Ui, key: &str, value: &mut f
     let response = ui_kit::row(ui, app.tr_by_id(key), |ui| ui_kit::number_field(ui, value, range, speed, suffix));
     crate::scenario::publish_target(key, response.rect);
 }
+/// [`number`] for a length in millimetres, shown and typed in the design's unit.
+pub(super) fn length(app: &SolveApp, ui: &mut egui::Ui, key: &str, value: &mut f64, range: std::ops::RangeInclusive<f64>, speed: f64) {
+    let unit = crate::length_input::number_unit(app);
+    let response = ui_kit::row(ui, app.tr_by_id(key), |ui| ui_kit::number_length_field(ui, value, range, speed, unit));
+    crate::scenario::publish_target(key, response.rect);
+}
 fn slider(app: &SolveApp, ui: &mut egui::Ui, key: &str, value: &mut f64, range: std::ops::RangeInclusive<f64>, speed: f64, suffix: &str) {
     let label = match key {
         "render.flare_strength" => "render.children.flare",

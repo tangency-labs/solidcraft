@@ -5581,7 +5581,7 @@
   "render.aging_empty": "Nessuno strato di invecchiamento: le superfici originali restano invariate.",
   "render.aging_fading": "Rivestimento sbiadito",
   "render.aging_grime": "Sporco e macchie",
-  "render.aging_help": "Combina fino a otto strati ottici, in ordine. Ruggine e patina sono aspetti artistici, non simulazioni di invecchiamento o corrosione. La scala è in millimetri globali. Nessuna geometria, massa o proprietà ingegneristica viene modificata; vetro e scenografie passive sono esclusi.",
+  "render.aging_help": "Combina fino a otto strati ottici, in ordine. Ruggine e patina sono aspetti artistici, non simulazioni di invecchiamento o corrosione. Nessuna geometria, massa o proprietà ingegneristica viene modificata; vetro e scenografie passive sono esclusi.",
   "render.aging_metallic": "Frazione metallica dello strato",
   "render.aging_origin": "Origine del campo · mm globali",
   "render.aging_patina": "Patina verde rame",

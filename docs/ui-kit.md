@@ -457,6 +457,7 @@ table. Panel/Window/Confirm compositions also have dedicated geometry and intera
 | `value_pair` | Paired captions/expressions; optional independent field names | row/field tokens, `space_8` |
 | `fraction_field`, `scalar_field`, `mixed_scalar_field` | Locale-aware bounded dimensionless values; scalar fields fill their control column; the mixed variant accepts a translated placeholder | form control/font tokens |
 | `number_field` | Integer/decimal field with caller range, drag speed and suffix | form control/font tokens |
+| `number_length_field`, `number_length_field_preserving`, `compact_length_field`, `LengthUnit` | `number_field`, `number_field_preserving` and `compact_number_field` for a length the caller keeps in millimetres: shown and typed in the design's unit, with its decimals; a unit that may still go on (`20 m` on the way to `20 mm`) is taken when the field is left; in millimetres they look as the number fields with the suffix " mm". Range and drag speed are in millimetres | form control/font tokens |
 | `number_fields` | N numeric cells sharing a row's remaining width equally, including gaps; returns each field response in order | `control_height`, inherited item spacing, number-field tokens |
 | `length_field`, `angle_field` | Length in design units, angle in degrees | form control/font tokens |
 | `slider` + `Slider` options | One token-painted track/thumb over native slider/value interaction; optional step, caller formatting, whole-step manipulation and hidden value editor | `control_height`, `space_24/8/4/2`, form control/font tokens |
@@ -1183,7 +1184,7 @@ shared token paint and hit targets. All are exercised in the kit gallery.
 | Shared editor component | Behaviour |
 | --- | --- |
 | method_section | Compact, initially collapsed editor section with a method tag; unsupported contents remain inspectable and disabled, with a translated reason visible even when collapsed. Uses editor_section typography and spacing. |
-| vector3_field | Three bounded number fields divide the row's control column evenly, retaining the shared parser, focus and bevels. Used for RGB absorption and world-space origin/repeat vectors. |
+| vector3_field, vector3_length_field | Three bounded number fields divide the row's control column evenly, retaining the shared parser, focus and bevels. The length variant shows and takes the design's unit. Used for RGB absorption and world-space origin/repeat vectors. |
 | sphere_preview_with_source | Sample card with an interactive source tag, retaining the sphere, name, usage badge and trailing action. Appearance uses the tag to inspect its inheritance chain. |
 
 The compact `settings_choice_row` variant reuses the shared settings radio-card painter
