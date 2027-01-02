@@ -221,6 +221,11 @@ pub struct SaveResult {
     /// Absent when the cache was included, disabled, or the format does not support it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_not_saved: Option<String>,
+    /// The display meshes asked for with `preview: true` were left out, and why: a file browser
+    /// (Quick Look on macOS) then has no 3D model to show. Also one of `warnings`. Absent when they
+    /// were included, not asked for, or the design has no bodies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_not_saved: Option<String>,
     /// Save notices shown in the desktop app, including an omitted model cache, unless it was
     /// omitted only because a sketch is open (`cache_not_saved` alone says that).
     #[serde(default, skip_serializing_if = "Option::is_none")]

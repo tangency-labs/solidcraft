@@ -3137,6 +3137,13 @@ pub struct FeatureResult {
     /// (`Session::set_keep_failed_features`, #34504). Left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The material a Frame Member or an Endplate Connector gives its bodies, by name, or `member`
+    /// for plates that have their members'. Left out when it is not set, and by other features.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
+    /// The library entry given, when `entry` named the material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
     /// A fillet or chamfer made with `after` and `allow_errors: true`: the later features it
     /// broke; empty when it broke none. Left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]

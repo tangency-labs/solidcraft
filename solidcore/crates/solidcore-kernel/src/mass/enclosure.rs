@@ -1263,7 +1263,7 @@ impl SpanPoly {
         if is_span_non_rational(cn, ku, kv) {
             let mut hm = [[IZ; 4]; MAX_DIM * MAX_DIM];
             let hm_slice = hm.get_mut(..total)?;
-            let basis_ok = middle_derivatives_into(cn, ku, kv, u_mid, v_mid, true, hm_slice);
+            let basis_ok = middle_derivatives_into(cn, ku, kv, u_mid, v_mid, None, true, hm_slice);
             if !basis_ok {
                 return None;
             }
