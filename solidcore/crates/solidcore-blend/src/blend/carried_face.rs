@@ -842,6 +842,16 @@ fn sharp_drop(
     Ok(best)
 }
 
+/// The fraction `d / contact` of a carried-on round's requested size that fits without passing
+/// `sharp_drop` (`[d, from, to]`), or `None` when the inputs are not finite or `d` is not
+/// strictly inside `(0, contact[1])`.
+#[must_use]
+pub fn sharp_drop_fit_ratio(sharp_drop: Option<[f64; 3]>, contact: [f64; 2]) -> Option<f64> {
+    let [d, _, _] = sharp_drop?;
+    let level = contact[1];
+    (d.is_finite() && level.is_finite() && level > 0.0 && d > 0.0 && d < level).then_some(d / level)
+}
+
 /// The flat faces of the straight concave edge `e` that a round of radius `radius` can be
 /// carried on past, each with its slab: the face of the edge's blend edge use first. None
 /// where the construction does not apply: an edge that is not a straight line between two

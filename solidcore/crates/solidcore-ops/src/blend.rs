@@ -15084,6 +15084,11 @@ impl CarriedFace {
             )
         })
     }
+    /// The fraction of the requested size that fits without passing [`CarriedFace::sharp_drop`].
+    #[must_use]
+    pub fn sharp_drop_fit_ratio(&self) -> Option<f64> {
+        solidcore::blend::carried_face::sharp_drop_fit_ratio(self.sharp_drop, self.contact)
+    }
 }
 
 /// The flat faces of `body`'s edge at index `edge` that a round of radius `radius` can be

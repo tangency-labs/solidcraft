@@ -259,8 +259,9 @@ fn open_loops(body: &Body) -> Result<usize> {
 pub(crate) fn or_carried_on(plain: Result<Body>, body: &Body, edges: &[Vec3], reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Body> {
     match (plain, edges) {
         (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })), [pick]) => {
+            let hint = fit_from_error(&e);
             attempts::run_opt("app.carried_on.concave_overflow_round", || {
-                concave_overflow_round(body, *pick, reach, PastTurn::OtherSection, Beside::Read, blend)
+                concave_overflow_round_hint(body, *pick, reach, PastTurn::OtherSection, Beside::Read, hint, blend)
             })?
             .ok_or(e)
         }
@@ -576,9 +577,10 @@ fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
                 if crate::watch::cancelled() {
                     return Err(crate::watch::cancelled_error("fillet"));
                 }
+                let hint = fit_from_error(&e);
                 or_refused(e, || {
                     attempts::run_opt("app.fillet.concave_overflow_round", || {
-                        concave_rolling_round(body, *pick, radius, |carried| straight(carried, one(carried)?))
+                        concave_rolling_round_hint(body, *pick, radius, hint, |carried| straight(carried, one(carried)?))
                     })
                 })
                 .map(|b| (b, Vec::new()))
@@ -1119,16 +1121,45 @@ fn concave_overflow_round(
     beside: Beside,
     blend: impl Fn(&Body) -> Result<Body>,
 ) -> Result<Option<Body>> {
+    concave_overflow_round_hint(body, pick, reach, past_turn, beside, None, blend)
+}
+
+/// [`concave_overflow_round`], with `hint_fit` (the largest size that fits named by SMLib's own
+/// refusal, if any) so a cut-off carried-on round can report it ([`take_cut_off_round`]).
+fn concave_overflow_round_hint(
+    body: &Body,
+    pick: Vec3,
+    reach: f64,
+    past_turn: PastTurn,
+    beside: Beside,
+    hint_fit: Option<f64>,
+    blend: impl Fn(&Body) -> Result<Body>,
+) -> Result<Option<Body>> {
     // Each step checked as it is built: one whose result the check refuses fails that step, so
     // the caller never gets a body the feature's check refuses later.
-    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, reach, (false, past_turn, beside), blend)).0
+    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, reach, (false, past_turn, beside, hint_fit), blend)).0
 }
 
 /// [`concave_overflow_round`] of a round of `radius`, which rolls on over the end of a face lower than
 /// it ([`solidcore_ops::blend_over_holes`]).
+#[cfg(test)]
 fn concave_rolling_round(body: &Body, pick: Vec3, radius: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
-    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, radius, (true, PastTurn::Round, Beside::Read), blend))
-        .0
+    concave_rolling_round_hint(body, pick, radius, None, blend)
+}
+
+/// [`concave_overflow_round_hint`] of a round of `radius`, which rolls on over the end of a face
+/// lower than it ([`solidcore_ops::blend_over_holes`]).
+fn concave_rolling_round_hint(
+    body: &Body,
+    pick: Vec3,
+    radius: f64,
+    hint_fit: Option<f64>,
+    blend: impl Fn(&Body) -> Result<Body>,
+) -> Result<Option<Body>> {
+    crate::validation::validating(crate::Validation::EachStep, || {
+        carried_on_round(body, pick, radius, (true, PastTurn::Round, Beside::Read, hint_fit), blend)
+    })
+    .0
 }
 
 /// A step of [`carried_on_round`] that failed, why, and the failed call of the solidcore wrapper
@@ -1270,7 +1301,7 @@ fn straight_over_mouths_of(
         let on_carried = |carried: &Body| straight_over_mouths_of(carried, blend(carried)?, picks, (contact, beside), blend, left);
         let traced = |carried: &Traced| carried.blended(&[*pick], &[e], on_carried);
         for c in &found {
-            if let Some(b) = carried_on_found(body, (&[*c], &rec, e), (contact.reach(), PastTurn::SameSection, beside, false), traced)?
+            if let Some(b) = carried_on_found(body, (&[*c], &rec, e), (contact.reach(), PastTurn::SameSection, beside, false, None), traced)?
                 && mouths_run_on(body, *pick, contact, &b)?.is_none()
             {
                 return Ok(Some(b));
@@ -1328,7 +1359,7 @@ fn carried_on_round(
     body: &Body,
     pick: Vec3,
     reach: f64,
-    (rolls, past_turn, beside): (bool, PastTurn, Beside),
+    (rolls, past_turn, beside, hint_fit): (bool, PastTurn, Beside, Option<f64>),
     blend: impl Fn(&Body) -> Result<Body>,
 ) -> Result<Option<Body>> {
     // Where it applies: one edge picked, a body the kernel holds, and a face to carry on.
@@ -1369,6 +1400,7 @@ fn carried_on_round(
         }
         match over_holes {
             Ok(solidcore_ops::OverHoles::Built(c)) => {
+                record_cut_off_round(c.cut_off_ratio, hint_fit, reach);
                 return Ok(Some(carried_over_body(c, body, e)));
             }
             Ok(solidcore_ops::OverHoles::Refused) => return lost.take().map_or(Ok(None), |lost| Err(feature_lost(lost))),
@@ -1392,7 +1424,7 @@ fn carried_on_round(
         keep_found = no_ledge;
     }
     if !rolls {
-        return carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside, rolls), blend);
+        return carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside, rolls, hint_fit), blend);
     }
     let measured = |err| crate::body::ops_failure("measuring the ends of the two faces", err);
     // A ball that needs the ends of both faces: the face to carry on is the one that leaves no ledge,
@@ -1410,11 +1442,11 @@ fn carried_on_round(
         // Built all the same, for what stands in its way: where the round is refused for a boss or a hole
         // beside the edge, that refusal stands, and none is made on the other face instead
         // (solidcraft#38840). A body from here is not the round, or is made again below.
-        carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside, rolls), blend)?;
+        not_noting_cut_off_rounds(|| carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside, rolls, None), blend))?;
         keep_found.retain(|c| !ledged(c));
     }
     if !keep_found.is_empty()
-        && let Some(b) = carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside, rolls), blend)?
+        && let Some(b) = carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside, rolls, hint_fit), blend)?
     {
         return Ok(Some(b));
     }
@@ -1647,7 +1679,8 @@ fn size_that_builds(asked: f64, sized: impl Fn(f64) -> Result<()>, build: impl F
     // as the note says it, to six decimals, and never more than was named
     let six = |at: f64| (at * 1e6).floor() / 1e6;
     let named = named_fit(&why).map(six).filter(|at| *at > 0.0 && *at < asked)?;
-    let builds = |at: f64| !cancelled() && crate::validation::validating(crate::Validation::EachStep, || build(at)).0.is_ok();
+    let builds =
+        |at: f64| !cancelled() && not_noting_cut_off_rounds(|| crate::validation::validating(crate::Validation::EachStep, || build(at)).0).is_ok();
     if !builds(named) {
         return None;
     }
@@ -1682,6 +1715,57 @@ fn builds_without<T>(body: &Body, holes: &[solidcore_ops::OpenHole], blend: impl
     crate::validation::validating(crate::Validation::EachStep, || blend(&closed)).0.map(drop)
 }
 
+thread_local! {
+    /// `[largest_that_fits, asked]` of a carried-on round this thread built cut off at a sharp
+    /// edge beside its face ([`take_cut_off_round`], solidcraft#43654).
+    static CUT_OFF_ROUND: std::cell::Cell<Option<[f64; 2]>> = const { std::cell::Cell::new(None) };
+}
+
+/// `[largest, asked]` of a carried-on round this thread built cut off at a sharp edge beside its
+/// face, forgetting it. `largest` is the largest size that fits without being cut off (or `0.0`
+/// when none was determined), and `asked` is the requested size.
+#[must_use]
+pub fn take_cut_off_round() -> Option<[f64; 2]> {
+    CUT_OFF_ROUND.with(std::cell::Cell::take)
+}
+
+/// Run `f`, keeping whatever was noted for [`take_cut_off_round`] before and discarding any note
+/// from `f`: for trial builds (such as radius searches) whose result is not kept.
+fn not_noting_cut_off_rounds<T>(f: impl FnOnce() -> T) -> T {
+    let earlier = take_cut_off_round();
+    let made = f();
+    CUT_OFF_ROUND.with(|c| c.set(earlier));
+    made
+}
+
+/// Note a cut-off round whose largest fitting size is `largest` where `asked` was requested,
+/// keeping the tightest against its size when several edges in one feature are built.
+fn note_cut_off_round(largest: f64, asked: f64) {
+    CUT_OFF_ROUND.with(|c| {
+        if c.get().is_none_or(|[l, a]| largest * a < l * asked) {
+            c.set(Some([largest, asked]));
+        }
+    });
+}
+
+/// The largest size that fits named by SMLib's own `TooLarge` refusal, if any.
+fn fit_from_error(e: &KernelError) -> Option<f64> {
+    match e {
+        KernelError::TooLarge(why) => named_fit(why),
+        _ => None,
+    }
+}
+
+/// Record [`CUT_OFF_ROUND`] when a carried-on round was cut off at a sharp edge beside its face.
+fn record_cut_off_round(cut_off_ratio: Option<f64>, hint_fit: Option<f64>, asked: f64) {
+    let Some(ratio) = cut_off_ratio else { return };
+    let largest = hint_fit
+        .filter(|&f| f.is_finite() && f > 0.0 && f < asked)
+        .or_else(|| (ratio.is_finite() && ratio > 0.0 && ratio < 1.0).then_some(asked * ratio))
+        .unwrap_or(0.0);
+    note_cut_off_round(largest, asked);
+}
+
 /// The recipe [`solidcore_ops::carry_on`] on `body`'s edge `e` with its carried faces `found`, for a
 /// blend of `reach`.
 ///
@@ -1691,7 +1775,7 @@ fn builds_without<T>(body: &Body, holes: &[solidcore_ops::OpenHole], blend: impl
 fn carried_on_found(
     body: &Body,
     (found, rec, e): (&[solidcore_ops::CarriedFace], &Faces, usize),
-    (reach, past_turn, beside, rolls): (f64, PastTurn, Beside, bool),
+    (reach, past_turn, beside, rolls, hint_fit): (f64, PastTurn, Beside, bool, Option<f64>),
     blend: impl Fn(&Traced) -> Result<Traced>,
 ) -> Result<Option<Body>> {
     let asked = Traced::asked(body);
@@ -1733,7 +1817,10 @@ fn carried_on_found(
         STOPPED_PAST_TURNS.with(|n| n.set(n.get().saturating_add(1)));
     }
     match carried {
-        Ok(Some(c)) if lost.get().is_none() => Ok(Some(carried_over_body(c, body, e))),
+        Ok(Some(c)) if lost.get().is_none() => {
+            record_cut_off_round(c.cut_off_ratio, hint_fit, reach);
+            Ok(Some(carried_over_body(c, body, e)))
+        }
         Ok(_) => match (refused.into_inner(), lost.take()) {
             (Some((e, code)), _) => Err(crate::failure::remember(e, code)),
             (None, Some(lost)) => Err(feature_lost(lost)),
@@ -2576,7 +2663,7 @@ fn fillet_max_why_removing(body: &Body, edges: &[Vec3], radius: f64, hint: Optio
     let removed = std::cell::RefCell::new(Vec::new());
     let widths = || widths_beside(body, edges, solidcore_ops::Blend::Round);
     let blend = |r: f64| -> Result<Body> {
-        let (rounded, gone) = rounds.round(edges, r)?;
+        let (rounded, gone) = not_noting_cut_off_rounds(|| rounds.round(edges, r))?;
         if !gone.is_empty() {
             removed.borrow_mut().push((r, gone));
         }
@@ -10959,16 +11046,15 @@ mod tests {
         }
     }
 
-    /// tangency-labs/solidcraft#43654: a rib 10 mm high stands on a block's side 1 mm beside a
-    /// slot. A 2.5 mm fillet at the rib's foot is wider than that 1 mm strip: when the slot is
-    /// higher than the rib (10.01 mm), SMLib rests the round on the slot's edge (6.0220 mm³).
-    /// When the slot ends lower than the rib (9.99 mm or 9.0 mm), the kernel refuses the fillet
-    /// because the contact leaves the face partway, and carrying the face on must not fill the
-    /// slot and leave a vertical ridge along it without a message. A round that fits the 1 mm
-    /// strip (0.9 mm) and a chamfer (which is legitimately clipped flat at the slot wall) still
-    /// build.
+    /// tangency-labs/solidcraft#43654: a rib stands on a block beside a slot or a narrow strip of
+    /// plate. When the slot is higher than the rib (10.01 mm), SMLib rests the round on the slot's
+    /// edge (6.0220 mm³) with no cut-off note. When the slot ends lower than the rib (9.99, 9.0,
+    /// 5.0 mm) or on a plain plate with a narrower strip (5 mm for 85 mm, 3 mm for 15 mm, R4),
+    /// carrying the face on still builds the valid solid as on main, and records that the round
+    /// was cut off at that edge together with the largest size that fits. A round that fits the
+    /// strip and a chamfer clipped flat at the slot wall build without a cut-off note.
     #[test]
-    fn a_foot_round_beside_a_lower_slot_never_leaves_a_ridge_over_the_slot() {
+    fn a_foot_round_beside_a_lower_slot_or_narrow_strip_builds_and_notes_cutoff() {
         let make = |slot_top: f64| {
             let block = crate::box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 0.0, 20.0)).unwrap();
             let slot = crate::box_solid(Vec3::new(4.0, -5.0, -1.0), Vec3::new(8.0, 1.0, slot_top)).unwrap();
@@ -10978,38 +11064,83 @@ mod tests {
         };
         let pick = Vec3::new(3.0, 0.0, 5.0);
 
-        // Slot higher than the rib: rests on the slot's edge (exact volume 6.0220 mm³).
+        // Slot higher than the rib: rests on the slot's edge (exact volume 6.0220 mm³), no cut-off note.
         let higher = make(10.01);
         let v0 = crate::measure(&higher).unwrap().volume;
+        let _ = take_cut_off_round();
         let (built, gone) = fillet_removing(&higher, &[pick], 2.5, FilletTurn::Mitre).unwrap();
+        assert_eq!(take_cut_off_round(), None, "slot_top=10.01 rests on slot edge without cut-off");
         assert!(gone.is_empty());
         let added = crate::measure(&built).unwrap().volume - v0;
         assert!((added - 6.022025).abs() < 1e-4, "slot_top=10.01 added {added}");
 
-        // Slot lower than the rib (9.99, 9.0, 5.0 mm): must refuse with TooLarge instead of
-        // silently carrying the face across the slot and leaving a 0.5 mm ridge.
-        for slot_top in [9.99, 9.0, 5.0] {
-            let body = make(slot_top);
-            let err = fillet_removing(&body, &[pick], 2.5, FilletTurn::Mitre)
-                .expect_err(&format!("slot_top={slot_top}: round must not leave a ridge over the slot"));
-            assert!(matches!(err, KernelError::TooLarge(_)), "slot_top={slot_top}: expected TooLarge refusal, got {err:?}");
-            // Curvature (G2) round also refuses instead of leaving a ridge.
-            let g2 = fillet_g2(&body, &[pick], 2.5);
-            assert!(g2.is_err(), "slot_top={slot_top}: G2 round must not leave a ridge");
-            // A round that fits the 1 mm strip still builds cleanly.
-            let (fits, _) = fillet_removing(&body, &[pick], 0.9, FilletTurn::Mitre).unwrap();
-            assert!(fits.validity().is_empty(), "slot_top={slot_top}: r=0.9 invalid");
-            // A chamfer clipped flat at the slot wall still builds cleanly.
-            let ch = chamfer_carrying_face(&body, &[pick], 2.5).unwrap();
-            assert!(ch.validity().is_empty(), "slot_top={slot_top}: chamfer invalid");
+        // Slot ending almost flush with the rib (9.99 mm, inside main's straight-ledge band):
+        // main already refuses this cleanly with TooLarge naming 0.999 mm.
+        {
+            let almost_flush = make(9.99);
+            let err = fillet_removing(&almost_flush, &[pick], 2.5, FilletTurn::Mitre)
+                .expect_err("slot_top=9.99: main refuses straight full-length slot ledge");
+            assert!(matches!(err, KernelError::TooLarge(_)), "slot_top=9.99: expected TooLarge, got {err:?}");
         }
 
-        // Larger radii beside the 10.01 mm slot rest on its edge too, and leave no ridge. By hand:
+        // Slot lower than the rib (9.0, 5.0 mm): still builds a valid solid as on main, and notes
+        // the cut-off with the ~1 mm largest radius that fits (for circular and curvature rounds).
+        for slot_top in [9.0, 5.0] {
+            let body = make(slot_top);
+            let _ = take_cut_off_round();
+            let (built, gone) = fillet_removing(&body, &[pick], 2.5, FilletTurn::Mitre).unwrap();
+            assert!(gone.is_empty());
+            assert!(built.validity().is_empty(), "slot_top={slot_top}: circular round invalid");
+            let [largest, asked] = take_cut_off_round().expect(&format!("slot_top={slot_top}: expected cut-off note"));
+            assert!((asked - 2.5).abs() < 1e-9 && largest > 0.9 && largest <= 1.0 + 1e-6, "slot_top={slot_top}: [{largest}, {asked}]");
+
+            // Curvature (G2) round also builds and notes the cut-off.
+            let _ = take_cut_off_round();
+            let g2 = fillet_g2(&body, &[pick], 2.5).unwrap();
+            assert!(g2.validity().is_empty(), "slot_top={slot_top}: G2 round invalid");
+            let [largest_g2, asked_g2] = take_cut_off_round().expect(&format!("slot_top={slot_top}: expected G2 cut-off note"));
+            assert!(
+                (asked_g2 - 2.5).abs() < 1e-9 && largest_g2 > 0.9 && largest_g2 <= 1.0 + 1e-6,
+                "slot_top={slot_top}: G2 [{largest_g2}, {asked_g2}]"
+            );
+
+            // A round that fits the 1 mm strip builds cleanly with no cut-off note.
+            let _ = take_cut_off_round();
+            let (fits, _) = fillet_removing(&body, &[pick], 0.9, FilletTurn::Mitre).unwrap();
+            assert!(fits.validity().is_empty(), "slot_top={slot_top}: r=0.9 invalid");
+            assert_eq!(take_cut_off_round(), None, "slot_top={slot_top}: r=0.9 fits cleanly");
+
+            // A chamfer clipped flat at the slot wall builds cleanly with no round cut-off note.
+            let _ = take_cut_off_round();
+            let ch = chamfer_carrying_face(&body, &[pick], 2.5).unwrap();
+            assert!(ch.validity().is_empty(), "slot_top={slot_top}: chamfer invalid");
+            assert_eq!(take_cut_off_round(), None, "slot_top={slot_top}: chamfer should not set round cut-off");
+        }
+
+        // Plain plate with no slot: 100 mm rib on a plate whose strip beside the foot is 5 mm wide
+        // for 85 mm and 3 mm wide for the last 15 mm. R4 builds cut off along the narrow part
+        // (height 4 - sqrt(4² - 1²) = 0.1270 mm) and notes the ~3 mm largest radius that fits.
+        let wide_plate = crate::box_solid(Vec3::new(-10.0, -5.0, 0.0), Vec3::new(5.0, 0.0, 85.0)).unwrap();
+        let narrow_plate = crate::box_solid(Vec3::new(-10.0, -5.0, 85.0), Vec3::new(3.0, 0.0, 100.0)).unwrap();
+        let plate = crate::ops::boolean(&wide_plate, &narrow_plate, crate::BoolOp::Union).unwrap().unwrap();
+        let rib = crate::box_solid(Vec3::new(-4.0, -1.0, 0.0), Vec3::new(0.0, 10.0, 100.0)).unwrap();
+        let stepped = crate::ops::boolean(&plate, &rib, crate::BoolOp::Union).unwrap().unwrap();
+        let stepped_pick = Vec3::new(0.0, 0.0, 50.0);
+        let _ = take_cut_off_round();
+        let (built, gone) = fillet_removing(&stepped, &[stepped_pick], 4.0, FilletTurn::Mitre).unwrap();
+        assert!(gone.is_empty());
+        assert!(built.validity().is_empty(), "stepped plate R4 invalid");
+        let [largest, asked] = take_cut_off_round().expect("stepped plate R4 must note cut-off");
+        assert!((asked - 4.0).abs() < 1e-9 && largest > 2.9 && largest <= 3.0 + 1e-6, "stepped plate R4: [{largest}, {asked}]");
+
+        // Larger radii beside the 10.01 mm slot rest on its edge too, and leave no ridge or cut-off note. By hand:
         // the arc of radius r touches the rib and passes the slot's edge 1 mm away, so it meets the
         // rib h = sqrt(2r - 1) up, and the area under it is h less the integral of
         // sqrt(r² - (r - x)²) for x from 0 to 1; times the rib's 10 mm.
         for (r, exact) in [(2.8, 6.545565), (3.0, 6.873269)] {
+            let _ = take_cut_off_round();
             let (built, gone) = fillet_removing(&higher, &[pick], r, FilletTurn::Mitre).unwrap();
+            assert_eq!(take_cut_off_round(), None, "slot_top=10.01 r={r}");
             assert!(gone.is_empty(), "slot_top=10.01 r={r}");
             let added = crate::measure(&built).unwrap().volume - v0;
             assert!((added - exact).abs() < 1e-4, "slot_top=10.01 r={r} added {added}");

@@ -4500,6 +4500,93 @@ fn a_chamfer_over_two_bodies_that_cannot_keep_an_edge_cuts_past_and_says_so() {
     assert_eq!(bodies, past, "both bodies as `roll_past` cuts them");
 }
 
+/// tangency-labs/solidcraft#43654: a foot round wider than a narrow strip beside a rib (either on
+/// a stepped plate with no slot, or beside a slot ending lower than the rib) still builds the
+/// cut-off round as on `main` and attaches a Fillet warning saying it was cut off at an edge
+/// beside it and naming the largest size that fits. Rounds that fit the strip or rest cleanly on a
+/// higher slot's edge build with no warning.
+#[test]
+fn a_carried_on_round_cut_off_at_a_sharp_edge_warns_with_largest_fit() {
+    let add_box = |doc: &mut Document, min: Vec3, max: Vec3, op: Operation| {
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: crate::point_expr(min),
+                length: format!("{}", max.x - min.x).into(),
+                width: format!("{}", max.y - min.y).into(),
+                height: format!("{}", max.z - min.z).into(),
+                operation: op,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+    };
+    let add_fillet = |doc: &mut Document, pick: Vec3, radius: &str, style: crate::FilletStyle| {
+        doc.add_feature(
+            FeatureKind::Fillet {
+                faces: Vec::new(),
+                edges: vec![Position(pick)],
+                radius: radius.into(),
+                body: None,
+                style,
+                fit: Default::default(),
+                corner: Default::default(),
+                setbacks: Vec::new(),
+                turn: Default::default(),
+                tangent_chain: false,
+                edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
+            },
+            None,
+        )
+        .unwrap()
+    };
+
+    // Plain plate with no slot: 100 mm rib on a plate with a 5 mm strip for 85 mm and a 3 mm strip
+    // for the last 15 mm. R4 builds cut off along the narrow part and warns naming ~3 mm.
+    let eval_stepped = |radius: &str| {
+        let mut doc = Document::new("stepped");
+        add_box(&mut doc, Vec3::new(-10.0, -5.0, 0.0), Vec3::new(5.0, 0.0, 85.0), Operation::NewBody);
+        add_box(&mut doc, Vec3::new(-10.0, -5.0, 85.0), Vec3::new(3.0, 0.0, 100.0), Operation::Join);
+        add_box(&mut doc, Vec3::new(-4.0, -1.0, 0.0), Vec3::new(0.0, 10.0, 100.0), Operation::Join);
+        let id = add_fillet(&mut doc, Vec3::new(0.0, 0.0, 50.0), radius, crate::FilletStyle::Constant);
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        no_errors(&m);
+        m.result(id).and_then(|r| r.warning.clone())
+    };
+    let w4 = eval_stepped("4").expect("stepped plate R4 must attach a cut-off warning");
+    assert!(w4.contains("cut off at an edge beside it"), "{w4}");
+    let fit4 = kernel::named_fit(&w4).expect("warning must name the largest radius that fits");
+    assert!(fit4 > 2.9 && fit4 <= 3.0 + 1e-6, "stepped plate R4 fit={fit4}: {w4}");
+    assert_eq!(eval_stepped("2.5"), None, "stepped plate R2.5 fits cleanly with no warning");
+
+    // Rib beside a slot: slot ending lower than rib (9.0 mm) builds R2.5 cut off with a warning
+    // naming ~1 mm; slot higher than rib (10.01 mm) rests on the slot edge with no warning.
+    let eval_slot = |slot_top: f64, radius: &str, style: crate::FilletStyle| {
+        let mut doc = Document::new("slot");
+        add_box(&mut doc, Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 0.0, 20.0), Operation::NewBody);
+        add_box(&mut doc, Vec3::new(4.0, -5.0, -1.0), Vec3::new(8.0, 1.0, slot_top), Operation::Cut);
+        add_box(&mut doc, Vec3::new(-3.0, -1.0, 0.0), Vec3::new(3.0, 5.0, 10.0), Operation::Join);
+        let id = add_fillet(&mut doc, Vec3::new(3.0, 0.0, 5.0), radius, style);
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        no_errors(&m);
+        m.result(id).and_then(|r| r.warning.clone())
+    };
+    let w_low = eval_slot(9.0, "2.5", crate::FilletStyle::Constant).expect("lower slot R2.5 must warn");
+    assert!(w_low.contains("cut off at an edge beside it"), "{w_low}");
+    let fit_low = kernel::named_fit(&w_low).expect("lower slot warning must name fitting radius");
+    assert!(fit_low > 0.9 && fit_low <= 1.0 + 1e-6, "lower slot fit={fit_low}: {w_low}");
+    let w_g2 = eval_slot(9.0, "2.5", crate::FilletStyle::Curvature).expect("lower slot G2 R2.5 must warn");
+    assert!(w_g2.contains("cut off at an edge beside it"), "{w_g2}");
+    let fit_g2 = kernel::named_fit(&w_g2).expect("lower slot G2 warning must name fitting radius");
+    assert!(fit_g2 > 0.9 && fit_g2 <= 1.0 + 1e-6, "lower slot G2 fit={fit_g2}: {w_g2}");
+    assert_eq!(eval_slot(10.01, "2.5", crate::FilletStyle::Constant), None, "higher slot rests on slot edge without warning");
+}
+
 #[test]
 fn box_fillet_cut_timeline() {
     let (mut doc, _) = plate_doc();
