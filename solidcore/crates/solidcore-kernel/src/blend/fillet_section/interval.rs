@@ -6,5 +6,6 @@
 //! (tangency-labs/smlib@11ea2d9); see [`super`] for the table.
 
 pub use cad_geom::interval::{
-    box3, cmax, cmin, round_down, round_up, sin_cos_certified, tan_certified, Ivl,
+    atan2_enclosed, box3, cmax, cmin, round_down, round_up, sin_cos_certified, tan_certified, Ivl,
+    ATAN2_ERR,
 };

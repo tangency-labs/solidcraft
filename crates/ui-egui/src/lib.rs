@@ -134,6 +134,7 @@ pub mod dialogs_weld;
 pub mod dialogs_weld_library;
 pub mod dialogs_weld_part;
 pub mod dialogs_weld_several;
+mod dialogs_wrap;
 pub mod dim_view;
 #[cfg(test)]
 mod dimension_create_ui_tests;

@@ -7,7 +7,8 @@
 //! its offset there, the neutral surface: a developable surface's offset is developable (it has
 //! the same rulings and the same normal along each). [`rigid::Rigid2`] moves a chart's image in
 //! the flat without changing it, so the developments of neighbouring faces can be laid edge to
-//! edge. [`fold`] takes a flat region back onto its surface. [`tangent`] lays the plane or the
+//! edge. [`fold`] takes a flat region back onto its surface, and [`fold_curve`] any flat curve onto
+//! a cylinder or a cone. [`tangent`] lays the plane or the
 //! cylinder tangent to a piece along a ruling edge to edge with it.
 //!
 //! Classes (docs/definitions-and-certificates.md §5):
@@ -44,6 +45,7 @@
 //! | [`rigid`]            | (none)   |
 //! | [`flat`]             | (none)   |
 //! | [`fold`]             | (none)   |
+//! | [`fold_curve`]       | (none)   |
 //! | [`edge`]             | (none)   |
 //! | [`face`]             | (none)   |
 //! | [`inverse`]          | (none)   |
@@ -63,6 +65,7 @@ pub mod edge;
 pub mod face;
 pub mod flat;
 pub mod fold;
+pub mod fold_curve;
 pub mod hermite;
 pub mod inverse;
 pub(crate) mod patch;

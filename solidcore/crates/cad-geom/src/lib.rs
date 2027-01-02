@@ -94,6 +94,7 @@ pub mod fair_chain;
 pub mod fillet_reach;
 pub mod film_rays;
 pub mod flat_loop;
+pub mod flat_place;
 pub mod fold;
 pub mod foot_channel;
 pub mod foot_outline;

@@ -190,6 +190,9 @@ pub struct Built {
     /// What a previewed blind hole says when it goes right through ([`solidcraft_engine::doc::FeatureResult::hole_past_body_note`]),
     /// and what a hole asked to leave a least wall warns of: the Hole window shows it.
     pub hole_past_body: Option<String>,
+    /// The curves Wrap to Face previews run past the edge of the face, as its reply says
+    /// (`past_face`).
+    pub wrap_past_face: bool,
     /// How a previewed boundary surface meets the faces beside its sides with tangent or curvature
     /// continuity ([`solidcraft_engine::doc::Model::boundary_sides`]): its window shows each.
     pub boundary_sides: Vec<solidcraft_engine::doc::BoundarySide>,
@@ -524,6 +527,8 @@ pub struct PreviewState {
     pub sealed: Vec<String>,
     /// What the previewed hole says of its depth and its wall (see [`Built::hole_past_body`]).
     pub hole_past_body: Option<String>,
+    /// The previewed wrap runs past the edge of its face (see [`Built::wrap_past_face`]).
+    pub wrap_past_face: bool,
     /// How the previewed boundary surface meets its neighbours (see [`Built::boundary_sides`]).
     pub boundary_sides: Vec<solidcraft_engine::doc::BoundarySide>,
     /// A preview is being computed.
@@ -850,6 +855,7 @@ impl PreviewState {
         self.warning = None;
         self.sealed.clear();
         self.hole_past_body = None;
+        self.wrap_past_face = false;
         self.boundary_sides = Vec::new();
         self.applied = None;
         self.stopped = None;
@@ -1034,6 +1040,7 @@ impl PreviewState {
                 self.warning = b.warning;
                 self.sealed = b.sealed;
                 self.hole_past_body = b.hole_past_body;
+                self.wrap_past_face = b.wrap_past_face;
                 self.boundary_sides = b.boundary_sides;
                 self.applied = b.applied;
                 self.stopped = b.stopped;
@@ -1096,6 +1103,7 @@ impl PreviewState {
                 self.warning = None;
                 self.sealed.clear();
                 self.hole_past_body = None;
+                self.wrap_past_face = false;
                 self.boundary_sides = Vec::new();
                 self.applied = None;
                 self.stopped = None;
@@ -1166,13 +1174,17 @@ impl PreviewState {
             self.shown_key = None;
         }
         if self.shown_key != Some(key) {
-            self.sketches.clear();
+            let dropped_curves = !std::mem::take(&mut self.sketches).is_empty();
             if self.error.take().is_some() {
                 self.dropped_refusal = self.shown_key;
             }
             self.refused = None;
-            self.warning = None;
+            let dropped_note = self.warning.take().is_some();
             self.hole_past_body = None;
+            // The curves dropped, and what was said of the result, are computed again when their inputs come back.
+            if std::mem::take(&mut self.wrap_past_face) || dropped_curves || dropped_note {
+                self.shown_key = None;
+            }
             self.boundary_sides = Vec::new();
             self.grown = None;
             // A constraint's reply says how free its part is with the inputs it was for: with other
@@ -2245,6 +2257,10 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     // What the features warn of while they build: the sheet metal hardware dialog says so.
     let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
     b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+    // Wrap to Face is no feature with a warning: what it says of its curves is in its reply.
+    let wrap = cmds.iter().zip(&p.replies).find(|((command, _), _)| command == crate::dialogs_wrap::COMMAND);
+    b.warning = b.warning.take().or_else(|| crate::dialogs_wrap::said(wrap?.1));
+    b.wrap_past_face = wrap.is_some_and(|(_, reply)| crate::dialogs_wrap::past_face(reply));
     let sealed =
         |p: &solidcraft_engine::Preview| p.model.sealed_by_cut(&p.doc, p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64)));
     b.sealed = if all_copies.is_some() && features().any(|id| solidcraft_engine::doc::Model::may_seal(&p.doc, id)) {
@@ -2668,6 +2684,7 @@ fn preview_scene(sc: GpuScene) -> Built {
         warning: None,
         sealed: Vec::new(),
         hole_past_body: None,
+        wrap_past_face: false,
         boundary_sides: Vec::new(),
         bounds: Aabb3::EMPTY,
         applied: None,
@@ -3348,6 +3365,7 @@ fn build_scene(
         warning: None,
         sealed: Vec::new(),
         hole_past_body: None,
+        wrap_past_face: false,
         boundary_sides: Vec::new(),
         bounds: Aabb3::EMPTY,
         applied: None,
@@ -3688,7 +3706,7 @@ pub fn paint_sketches(app: &SolveApp, painter: &egui::Painter, proj: &crate::vie
                 | crate::dialogs::Kind::InsertDrawing(_)
                 | crate::dialogs::Kind::InsertAirfoil(_)
                 | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::OffsetCurve(_))
-                | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::Helix(_))
+                | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::Helix(_) | crate::dialogs_surface::Surf::Wrap(_))
         ) && d.previews()
     }) {
         return;
@@ -4209,6 +4227,7 @@ mod tests {
             warning: None,
             sealed: Vec::new(),
             hole_past_body: None,
+            wrap_past_face: false,
             boundary_sides: Vec::new(),
             bounds: Aabb3::EMPTY,
             applied: None,
@@ -4361,6 +4380,64 @@ mod tests {
         }
     }
 
+    /// Inputs A preview curves and a warning of them, B are being computed, and A come back before B's
+    /// result: A is computed again, and shows them again.
+    #[test]
+    fn previewed_curves_show_again_when_their_inputs_come_back() {
+        let mut h = crate::scenario::Harness::new();
+        let app = &mut h.app;
+        app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        app.run("sketch.line", json!({"points": [[0, 0], [5, 0]]})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+        let sketch = app.session.model.state().sketches[0].clone();
+        let shown = || SketchPreview { sketch: sketch.clone(), curves: vec![0], points: Vec::new(), wires: Vec::new() };
+        let built = || Built { sketches: vec![shown()], warning: Some("they lie over each other".into()), ..pose() };
+        let mut preview = PreviewState::default();
+        preview.apply(1, Ok(built()));
+        assert!(!preview.wrap_past_face);
+        let (_pending, receiver) = std::sync::mpsc::channel();
+        preview.running = Some((2, receiver));
+        preview.poll(2, None);
+        assert!(preview.sketches.is_empty() && preview.warning.is_none(), "they are of other inputs");
+        preview.poll(1, None);
+        assert_ne!(preview.shown_key, Some(1), "A must be computed again");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        preview.running = Some((1, receiver));
+        sender.send(WorkerResult::settled(Ok(built()))).unwrap();
+        preview.poll(1, None);
+        assert_eq!((preview.sketches.len(), preview.warning.is_some(), preview.shown_key), (1, true, Some(1)));
+        // Inputs that show no curves are not computed twice.
+        preview.apply(3, Ok(pose()));
+        preview.poll(4, None);
+        assert_eq!(preview.shown_key, Some(3));
+    }
+
+    /// Inputs A run past the face, B are being computed, and A come back before B's result: A is
+    /// computed again, and says it again.
+    #[test]
+    fn a_wrap_past_its_face_says_so_again_when_its_inputs_come_back() {
+        let built = || Built { wrap_past_face: true, ..pose() };
+        let mut preview = PreviewState::default();
+        preview.apply(1, Ok(built()));
+        assert!(preview.wrap_past_face);
+        let (pending, receiver) = std::sync::mpsc::channel();
+        preview.running = Some((2, receiver));
+        preview.poll(2, None);
+        assert!(!preview.wrap_past_face, "it was said of other inputs");
+        preview.poll(1, None);
+        assert!(preview.running.is_some(), "B's result is still to come");
+        assert_ne!(preview.shown_key, Some(1), "A must be computed again");
+        pending.send(WorkerResult::settled(Ok(pose()))).unwrap();
+        preview.poll(1, None);
+        assert!(preview.running.is_none() && !preview.wrap_past_face);
+        assert_ne!(preview.shown_key, Some(1));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        preview.running = Some((1, receiver));
+        sender.send(WorkerResult::settled(Ok(built()))).unwrap();
+        preview.poll(1, None);
+        assert!(preview.wrap_past_face);
+    }
+
     #[test]
     fn flange_corner_preview_metadata_is_current_only() {
         let sources = vec![[
@@ -4464,6 +4541,19 @@ mod tests {
         assert!(pv.placed.is_some(), "the same inputs keep their reply");
         pv.poll_at(2, None, 0.0);
         assert!(pv.placed.is_none(), "other inputs drop the old reply");
+    }
+
+    /// What a result says goes when its inputs change, and is there again when they come back, also where
+    /// nothing else of it was dropped: it is computed again.
+    #[test]
+    fn a_note_comes_back_with_its_inputs() {
+        let mut pv = PreviewState { shown_key: Some(1), warning: Some("they overlap".into()), ..PreviewState::default() };
+        pv.poll_at(1, None, 0.0);
+        assert!(pv.warning.is_some() && pv.shown_key == Some(1));
+        pv.poll_at(2, None, 0.0);
+        assert!(pv.warning.is_none());
+        pv.poll_at(1, None, 0.0);
+        assert_eq!(pv.shown_key, None, "the first inputs are computed again");
     }
 
     /// A pose for a value the slider has left gets 500 ms (#14264), and so does a loft for a

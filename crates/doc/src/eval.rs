@@ -10105,7 +10105,7 @@ impl PlacementReads {
                     self.sketch(doc, *sketch);
                 }
             }
-            L::OnSurface { sketch, body, .. } => {
+            L::OnSurface { sketch, body, .. } | L::WrappedOnFace { sketch, body, .. } => {
                 if pinned_sketches.contains(sketch) {
                     if doc.sketch(*sketch).is_ok_and(|sk| sk.wires.iter().any(|w| w.space == solidcraft_sketch::WireSpace::World)) {
                         self.components.insert(0);
@@ -10114,6 +10114,14 @@ impl PlacementReads {
                     self.sketch(doc, *sketch);
                 }
                 self.body(doc, st, body);
+                if let L::WrappedOnFace { place, .. } = source {
+                    // The face and what the sketch is placed by are found by name on whatever body has
+                    // them now: a split, a transfer or a join undone can put them on another component's.
+                    self.all = true;
+                    if let Some(anchor) = &place.anchor {
+                        self.link_with_pins(doc, st, anchor, pinned_sketches);
+                    }
+                }
             }
             L::Intersection { a, b } => {
                 self.link_with_pins(doc, st, a, pinned_sketches);
@@ -10786,6 +10794,9 @@ fn link_reads(st: &ModelState, source: &solidcraft_sketch::LinkSource, read: &mu
             read.sketches.push(*sketch);
             body(b, read)
         }
+        // Its face and what it is placed by are looked for by name on the other bodies too, once
+        // theirs has them no more: key on the whole model.
+        L::WrappedOnFace { .. } => None,
         L::Intersection { a, b } => {
             link_reads(st, a, read)?;
             link_reads(st, b, read)
@@ -42786,6 +42797,7 @@ mod sweep_faces;
 mod sweep_tools;
 pub use surface::adapted_loft_guide;
 pub(crate) use surface::blended_loft_wall_turned;
+pub(crate) use surface::{CHAIN_ENDS_MEET, CurveChain, named_curve_chains};
 pub use surface::{boundary_notice, keep_ruled_chain_side, plane_in_component};
 pub use surface::{patch_picks_kept, surface_edge_picks};
 pub use surface::{refined_symmetric_uses_half_walls, trying_faces_for};

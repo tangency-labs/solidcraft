@@ -907,8 +907,9 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         l.omit_edges.clear();
         l.curve_edges.clear();
     }
-    sk.set_link_wires(&link, &wires)?;
-    let update = sk.relink(&link, &geom, &new.curve_edges)?;
+    let gone = sk.set_link_wires(&link, &wires)?;
+    let mut update = sk.relink(&link, &geom, &new.curve_edges)?;
+    update.dropped.extend(gone);
     sketch_store::write(&mut doc, id, sk)?;
     s.set_doc(doc);
     let sk = sketch_store::read(&s.doc, id)?;

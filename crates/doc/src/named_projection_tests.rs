@@ -521,6 +521,7 @@ fn a_lost_projection_is_labelled_by_its_kind_and_its_curves_or_points() {
         points: points.iter().map(|p| p.to_string()).collect(),
         name: "shared:top".into(),
         from: Vec::new(),
+        asks: None,
     };
     assert_eq!(lost(&["l1", "l2", "l3", "l4", "a1", "a2"], &["p1"]).label(), "projected face of Source (curves l1, l2, l3, l4, …)");
     assert_eq!(lost(&["l1", "l2", "l3", "l4"], &[]).label(), "projected face of Source (curves l1, l2, l3, l4)");
@@ -551,6 +552,35 @@ fn a_lost_projection_is_labelled_by_its_kind_and_its_curves_or_points() {
     }
 }
 
+/// A wrapped sketch that lost a pick says which in words of its own, beside lost projections too, whose
+/// message comes first and is read back.
+#[test]
+fn a_lost_wrap_says_its_own_words() {
+    let lost = |what: &str, asks: Option<&str>| crate::LostProjection {
+        link: "j1".into(),
+        what: what.into(),
+        curves: Vec::new(),
+        points: Vec::new(),
+        name: String::new(),
+        from: Vec::new(),
+        asks: asks.map(str::to_string),
+    };
+    let wrap = lost("wrapped sketch of Bar", Some("the edge it is placed by is gone: pick another"));
+    let say = |links: Vec<crate::LostProjection>| crate::DocError::LostProjections { feature: "Marks".into(), links }.to_string();
+    assert_eq!(say(vec![wrap.clone()]), "Marks: the edge it is placed by is gone: pick another");
+    assert_eq!(crate::lost_projections_then_picks(&say(vec![wrap.clone()])), None);
+    let (one, other) = (lost("projected face of Bar", None), lost("projected face of Jar", None));
+    for plain in [vec![one.clone()], vec![one, other]] {
+        let alone = say(plain.clone());
+        let both = say([vec![wrap.clone()], plain.clone()].concat());
+        assert_eq!(both, format!("{alone}; the edge it is placed by is gone: pick another"));
+        let (projections, picks) = crate::lost_projections_then_picks(&both).unwrap();
+        assert_eq!((projections, picks), (alone.as_str(), "the edge it is placed by is gone: pick another"));
+        assert_eq!(crate::lost_projection_parts(projections).map(|t| (t.feature, t.count)), Some(("Marks", plain.len())));
+        assert_eq!(crate::lost_projections_then_picks(&alone), None);
+    }
+}
+
 /// A lost projection names the features that made its face, edge or vertex, in timeline order and
 /// each once, so the user knows which edit to look at (#5048); a feature no longer in the design
 /// is left out, and the message still reads back.
@@ -563,6 +593,7 @@ fn a_lost_projection_names_the_features_that_made_it() {
         points: points.iter().map(|p| p.to_string()).collect(),
         name: String::new(),
         from: from.iter().map(|f| f.to_string()).collect(),
+        asks: None,
     };
     let made = ["Extrude5", "Mirror2", "Revolve2"];
     assert_eq!(lost(&[], &["p1"], &made).label(), "projected vertex of Body1 (point p1; made by Extrude5, Mirror2, Revolve2)");
