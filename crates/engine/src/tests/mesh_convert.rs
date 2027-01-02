@@ -929,30 +929,69 @@ fn two_cubes_that_share_an_edge_are_refused_with_and_without_repair() {
 }
 
 /// Two cylinders of 24 sides, 10 mm thick and 5 mm high, that touch along a line still convert with
-/// the repair: 776.457 mm3 by hand, and the repair takes 0.367 off one of them at the line. The
-/// circles hold 785.398.
+/// the repair: 776.457 mm3 by hand, and the repair takes 0.367 off one of them at the line, which
+/// leaves their sides flat. The conversion takes corners nearer than 1e-7 of the mesh's diagonal for
+/// one, here 2.29e-6 mm. Nearer than that they are on one line too; a little farther apart they are
+/// left as given and come out as two round cylinders, 785.398 mm3.
 #[cfg(feature = "mesh-convert")]
 #[test]
 fn two_cylinders_that_touch_along_a_line_convert_with_the_repair() {
+    for (gap, faces, volume) in [(0., 54, 776.0897), (2e-6, 54, 776.0897), (3e-6, 6, 785.3982), (0.0005, 6, 785.3982)] {
+        let mut facets = Vec::new();
+        for (to, off) in [(1., 0.), (-1., gap)] {
+            let at = |i: u32, z: f64| {
+                let (sin, cos) = (std::f64::consts::TAU * f64::from(i % 24) / 24.).det_sin_cos();
+                [to * (5. * cos - 5.) + off, to * 5. * sin, z]
+            };
+            let (low, high) = ([to * -5. + off, 0., 0.], [to * -5. + off, 0., 5.]);
+            for i in 0..24 {
+                let (a, b, c, d) = (at(i, 0.), at(i + 1, 0.), at(i + 1, 5.), at(i, 5.));
+                facets.extend([[low, b, a], [high, d, c], [a, b, c], [a, c, d]]);
+            }
+        }
+        let mut s = mesh_of_facets(&facets);
+        run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": true}));
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh() && solid.validity().is_empty(), "{gap}");
+        let got = solidcraft_kernel::measure(solid).unwrap().volume;
+        assert!((got - volume).abs() < 1e-3, "{gap}: {got} for {volume}");
+        assert_eq!(solid.face_count(), faces, "{gap}");
+    }
+}
+
+/// A 10 mm cube with each side cut 10 x 10, and a speck 0.3 mm high on an edge between two facets of
+/// its top, converts to the cube, 6 faces and 1000 mm3, as it did before solids that touch along an
+/// edge were refused (#45543).
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_cube_with_a_speck_on_an_edge_of_its_facets_converts_with_the_repair() {
     let mut facets = Vec::new();
-    for to in [1., -1.] {
-        let at = |i: u32, z: f64| {
-            let (sin, cos) = (std::f64::consts::TAU * f64::from(i % 24) / 24.).det_sin_cos();
-            [to * (5. * cos - 5.), to * 5. * sin, z]
-        };
-        let (low, high) = ([to * -5., 0., 0.], [to * -5., 0., 5.]);
-        for i in 0..24 {
-            let (a, b, c, d) = (at(i, 0.), at(i + 1, 0.), at(i + 1, 5.), at(i, 5.));
-            facets.extend([[low, b, a], [high, d, c], [a, b, c], [a, c, d]]);
+    for axis in 0..3 {
+        for (side, out) in [(0., false), (10., true)] {
+            for i in 0..100 {
+                let (u, v) = (f64::from(i % 10), f64::from(i / 10));
+                let at = |du: f64, dv: f64| {
+                    let mut p = [side; 3];
+                    (p[(axis + 1) % 3], p[(axis + 2) % 3]) = (u + du, v + dv);
+                    p
+                };
+                let (a, b, c, d) = (at(0., 0.), at(1., 0.), at(1., 1.), at(0., 1.));
+                facets.extend(if out { [[a, b, c], [a, c, d]] } else { [[a, c, b], [a, d, c]] });
+            }
         }
     }
+    let (a, b, c, d) = ([4., 5., 10.], [5., 5., 10.], [4.5, 5.1, 10.3], [4.5, 4.9, 10.3]);
+    facets.extend([[a, b, d], [b, a, c], [a, d, c], [b, c, d]]);
     let mut s = mesh_of_facets(&facets);
     run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": true}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.results);
     let state = s.model.state();
     let solid = &state.body("Mesh").unwrap().body;
     assert!(!solid.is_mesh() && solid.validity().is_empty());
+    assert_eq!(solid.face_count(), 6);
     let got = solidcraft_kernel::measure(solid).unwrap().volume;
-    assert!((got - 776.457).abs() < 0.4, "{got}");
+    assert!((got - 1000.).abs() < 1e-6, "{got}");
 }
 
 /// #45543: the cubes 1/2048 mm apart, and two boxes of 756 and 528 mm3, convert to the two boxes

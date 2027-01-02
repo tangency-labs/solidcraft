@@ -5517,7 +5517,8 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "MeshConvertMethod::is_default")]
         method: MeshConvertMethod,
         /// Repair the mesh first, without moving it: holes filled over their own corners, doubled,
-        /// flipped and stray facets put right, edges of more than two facets left with two
+        /// flipped and stray facets put right, edges of more than two facets left with two, but for
+        /// those where solids only touch, which refuse the mesh
         /// (`format/pending/mesh-convert-repair.rs`). Off in designs from before it, which convert
         /// the mesh as it is.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
