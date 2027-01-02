@@ -12,7 +12,7 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::{self, Kind as ValueKind};
 use solidcraft_engine::doc::{Document, ModelState, naming};
 
-use crate::dialogs::Dialog;
+use crate::dialogs::{Dialog, Kind};
 
 /// Where the dialog keeps the parameter an arrow was pulled on: the field's own text and the
 /// parameter the pull changes.
@@ -59,13 +59,28 @@ fn bare_name(text: &str) -> Option<String> {
     }
 }
 
-/// An arrow has just written a number over the dialog's main value, which was `before`: put it
+/// The size that can drive a parameter. Extrude's main field is its axial distance.
+/// Thin hides the offset. Keep its text accessible for cleanup after Apply.
+fn size_text(d: &mut Dialog) -> Option<&mut String> {
+    if !matches!(d.kind, Kind::Extrude { .. }) {
+        return d.primary().map(|(_, _, text)| text);
+    }
+    match &mut d.kind {
+        Kind::Extrude { profile_offset, .. } => Some(profile_offset),
+        _ => None,
+    }
+}
+
+/// An arrow has just written a number over the dialog's size, which was `before`: put it
 /// where it belongs when `before` names a parameter.
 pub(crate) fn pulled(doc: &Document, d: &mut Dialog, before: &str) {
+    if matches!(d.kind, Kind::Extrude { thin: true, .. }) {
+        return;
+    }
     let defined = expr::definition(before).map(|(name, _)| name.to_string());
     let named = if defined.is_none() { parameter(doc, before) } else { None };
     let Some(name) = defined.or_else(|| named.clone()) else { return };
-    let Some((_, _, text)) = d.primary() else { return };
+    let Some(text) = size_text(d) else { return };
     if text == before || expr::definition(text).is_some() {
         return;
     }
@@ -81,7 +96,7 @@ fn pull_of(d: &mut Dialog) -> Option<(String, String, String)> {
     let pulled = d.extra.get(PULLED)?;
     let word = |key: &str| pulled.get(key).and_then(Value::as_str).map(str::to_owned);
     let (field, parameter) = (word("field")?, word("parameter")?);
-    let (_, _, text) = d.primary()?;
+    let text = size_text(d)?;
     let (name, value) = expr::definition(text)?;
     (name == parameter).then(|| (field, parameter, value.to_string()))
 }
@@ -91,20 +106,26 @@ fn pull_of(d: &mut Dialog) -> Option<(String, String, String)> {
 pub(crate) fn settle(d: &mut Dialog) {
     let pull = pull_of(d);
     d.extra.remove(PULLED);
-    if let (Some((field, ..)), Some((_, _, text))) = (pull, d.primary()) {
+    if let (Some((field, ..)), Some(text)) = (pull, size_text(d)) {
         *text = field;
     }
 }
 
+/// A hidden profile offset can still contain the temporary definition from a pull.
+/// Restore the name on Apply, but never send the change to the model for Thin.
+fn active(d: &Dialog) -> bool {
+    d.extra.contains_key(PULLED) && !matches!(d.kind, Kind::Extrude { thin: true, .. })
+}
+
 /// Whether OK changes a parameter besides the feature.
 pub(crate) fn changes(d: &Dialog) -> bool {
-    d.extra.contains_key(PULLED) && pull_of(&mut d.clone()).is_some()
+    active(d) && pull_of(&mut d.clone()).is_some()
 }
 
 /// The dialog as it makes its feature, and the command that sets the parameter pulled, which runs
 /// first. `None` when none was.
 pub(crate) fn split(doc: &Document, d: &Dialog) -> Option<(Dialog, (String, Value))> {
-    if !d.extra.contains_key(PULLED) {
+    if !active(d) {
         return None;
     }
     let mut own = d.clone();

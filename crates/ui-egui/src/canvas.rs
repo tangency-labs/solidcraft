@@ -1538,6 +1538,10 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     let mut handles = crate::place_gizmo::value_box_obstacles(app, d);
     handles.extend(crate::dialogs::section_triad(app, d).and_then(|t| crate::gizmo::handles_region(proj, &t)));
     let mut secondary_boxes = Vec::new();
+    if let Some((grip, field)) = size_arrows::profile_offset::show(app, ui, painter, proj, d, grid_ctx) {
+        handles.push(grip);
+        secondary_boxes.extend(field);
+    }
     // Two sides: the second distance gets its own arrow, the other way from the first side.
     // A second side through all or to an object has no distance to drag.
     let second_is_distance = !crate::dialogs::object_on(&d.inputs, crate::dialogs::TO_OBJECT2) && !matches!(d.kind, Kind::Extrude { all2: true, .. });
@@ -2267,6 +2271,7 @@ fn draw_secondary_boxes(ui: &mut egui::Ui, d: &mut Dialog, secondary_boxes: Vec<
     // knows every arrow, including the primary arrow drawn after the secondary direction.
     for field in secondary_boxes {
         let value = match (field.field, &mut d.kind) {
+            (SecondaryCanvasField::ProfileOffset, Kind::Extrude { profile_offset, .. }) => profile_offset,
             (SecondaryCanvasField::ExtrudeDistance2, Kind::Extrude { distance2, .. })
             | (SecondaryCanvasField::SketchOffsetDistance2, Kind::SketchModify(crate::sketch_modify_ui::Mod::Offset { distance2, .. })) => distance2,
             (SecondaryCanvasField::PatternExtent1, Kind::PatternRect { extent, .. }) => extent,
@@ -2282,6 +2287,7 @@ enum SecondaryCanvasField {
     ExtrudeDistance2,
     PatternExtent1,
     PatternSpacing2,
+    ProfileOffset,
     PatternExtent2,
     SketchOffsetDistance2,
 }
@@ -4022,7 +4028,8 @@ fn drag_arrow_to(
         let mut v = match &stopped {
             Some(stop) => stop.distance,
             None if free => v,
-            None => (v / step).round() * step,
+            // Rounded to zero from below it is -0.0, which the field would show as "-0.00 mm".
+            None => (v / step).round() * step + 0.0,
         };
         let least = if free { 1e-3 } else { step };
         let mut held = false;

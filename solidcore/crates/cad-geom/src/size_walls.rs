@@ -5,10 +5,12 @@
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
-use cad_values::Vec3;
+use cad_values::{Loop2, Plane, Seg2, Vec3};
 
 use crate::det::DetMath;
-use crate::vec_geom::Vec3Geom;
+use crate::plane_geom::PlaneGeom;
+use crate::profile::{Loop2Geom, Seg2Geom};
+use crate::vec_geom::{Vec2Geom, Vec3Geom};
 
 /// One wall a size moves. It stands `share` of the size from `base` along `dir` (unit), so moving
 /// the wall changes the size by `1 / share` of the way. `base` does not depend on the size itself.
@@ -29,6 +31,40 @@ impl SizeWall {
     pub fn at(&self, size: f64) -> Vec3 {
         self.base + self.dir * (size * self.share)
     }
+}
+
+/// Candidate walls for a signed offset of a closed sketch profile, with the length of
+/// the segment each stands on. Positive grows the region, so at a hole it points in.
+/// Either winding is valid. Sample more than one normal on a long arc so that a circle
+/// still offers a radial pull when one diameter points straight at the viewer.
+pub fn profile_walls(
+    plane: Plane,
+    ring: &Loop2,
+    hole: bool,
+) -> impl Iterator<Item = (SizeWall, f64)> + '_ {
+    let area = ring.signed_area();
+    let left = (area > 0.0) == hole;
+    ring.segs.iter().flat_map(move |seg| {
+        let length = seg.length();
+        let turns = matches!(seg, Seg2::Arc { sweep, .. } if sweep.abs() > FRAC_PI_2);
+        let positions: &[f64] = if turns { &[0.5, 0.25, 0.75] } else { &[0.5] };
+        positions.iter().filter_map(move |&t| {
+            if area == 0.0 || !area.is_finite() || !length.is_finite() {
+                return None;
+            }
+            let normal = seg.derivative(t).normalized()?.perp();
+            let dir = plane.dir_to_world(if left { normal } else { -normal });
+            let base = plane.to_world(seg.point_at(t));
+            Some((
+                SizeWall {
+                    base,
+                    dir,
+                    share: 1.0,
+                },
+                length,
+            ))
+        })
+    })
 }
 
 /// A box, or the box a wedge is made in: the point that places it, the unit axes its length, width
@@ -379,6 +415,51 @@ impl Cone {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_values::Vec2;
+
+    #[test]
+    fn profile_offset_grows_the_outside_and_shrinks_a_hole_in_either_winding() {
+        let circle = Loop2::circle(Vec2::ZERO, 5.0);
+        for ring in [&circle, &circle.reversed()] {
+            for hole in [false, true] {
+                let walls: Vec<_> = profile_walls(Plane::XY, ring, hole).collect();
+                assert!(walls.len() >= 2);
+                for (wall, _) in walls {
+                    for offset in [-1.0, 0.0, 1.0] {
+                        let p = wall.at(offset);
+                        assert_eq!(p.z, 0.0);
+                        let radius = if hole { 5.0 - offset } else { 5.0 + offset };
+                        assert!((p.length() - radius).abs() < 1e-10);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn profile_offset_is_per_side_in_the_sketch_plane() {
+        let rect = Loop2::polygon(&[
+            Vec2::new(-4.0, -3.0),
+            Vec2::new(4.0, -3.0),
+            Vec2::new(4.0, 3.0),
+            Vec2::new(-4.0, 3.0),
+        ]);
+        for ring in [&rect, &rect.reversed()] {
+            let walls: Vec<_> = profile_walls(Plane::XY, ring, false).collect();
+            assert_eq!(walls.len(), 4);
+            for (offset, width, height) in [(1.0, 10.0, 8.0), (0.0, 8.0, 6.0), (-1.0, 6.0, 4.0)] {
+                for (wall, length) in &walls {
+                    let p = wall.at(offset);
+                    assert_eq!(p.z, 0.0);
+                    if *length == 8.0 {
+                        assert_eq!((p.x, p.y.abs()), (0.0, height / 2.0));
+                    } else {
+                        assert_eq!((p.x.abs(), p.y), (width / 2.0, 0.0));
+                    }
+                }
+            }
+        }
+    }
 
     const WORLD: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
 
